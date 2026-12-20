@@ -23,6 +23,7 @@
 
 use std::cell::Cell;
 use std::marker::PhantomData;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -196,6 +197,7 @@ impl AdapterDrawer for PlainDrawer {}
 
 thread_local! {
     static ATTACHING_ADAPTER_DEVICE_TYPE: Cell<Option<wgpu::DeviceType>> = const { Cell::new(None) };
+    static ATTACHING_GPU_SESSION_ID: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
 /// Returns the active wgpu adapter's [`wgpu::DeviceType`] while [`App::open`] is running [`Drawer::attach`],
@@ -204,18 +206,35 @@ pub fn attaching_adapter_device_type() -> Option<wgpu::DeviceType> {
     ATTACHING_ADAPTER_DEVICE_TYPE.with(Cell::get)
 }
 
-struct AttachAdapterScope(Option<wgpu::DeviceType>);
+/// Returns the active [`Gpu::device_session_id`] while [`App`] is running [`Drawer::attach`],
+/// allowing renderers to reuse compiled `ShaderModule`s and `RenderPipeline`s across persistent-window
+/// map transitions without colliding across separate `wgpu::Instance`s.
+pub fn attaching_gpu_session_id() -> Option<u64> {
+    ATTACHING_GPU_SESSION_ID.with(Cell::get)
+}
+
+struct AttachAdapterScope {
+    prev_device_type: Option<wgpu::DeviceType>,
+    prev_session_id: Option<u64>,
+}
 
 impl AttachAdapterScope {
-    fn enter(device_type: wgpu::DeviceType) -> Self {
-        let prev = ATTACHING_ADAPTER_DEVICE_TYPE.with(|cell| cell.replace(Some(device_type)));
-        Self(prev)
+    fn enter(device_type: wgpu::DeviceType, session_id: Option<u64>) -> Self {
+        let prev_device_type =
+            ATTACHING_ADAPTER_DEVICE_TYPE.with(|cell| cell.replace(Some(device_type)));
+        let prev_session_id =
+            ATTACHING_GPU_SESSION_ID.with(|cell| cell.replace(session_id));
+        Self {
+            prev_device_type,
+            prev_session_id,
+        }
     }
 }
 
 impl Drop for AttachAdapterScope {
     fn drop(&mut self) {
-        ATTACHING_ADAPTER_DEVICE_TYPE.with(|cell| cell.set(self.0));
+        ATTACHING_ADAPTER_DEVICE_TYPE.with(|cell| cell.set(self.prev_device_type));
+        ATTACHING_GPU_SESSION_ID.with(|cell| cell.set(self.prev_session_id));
     }
 }
 
@@ -274,11 +293,53 @@ pub fn run_play_with_adapter<S: Simulation, D: AdapterDrawer + 'static>(
 /// its [`AdapterDrawer`], and its [`InputCollector`].
 pub type LoadedPlaySession<S, D> = (S, D, InputCollector);
 
+/// Optional startup intro controller attached to a [`PendingLoadingSession`] (e.g. lane W6-9
+/// `StartupIntroState`) so an animated splash/logo sequence presents seamlessly on frame 0 in the
+/// same OS window while the background map loader runs, handles skip input, and hands off cleanly
+/// to the loading screen or live gameplay the millisecond it completes (**UNVERIFIED** host seam).
+pub trait StartupIntroHook {
+    /// Returns `true` while the intro still owns presentation; returning `false` hands off
+    /// immediately to the loading screen (if still loading) or live gameplay (if ready).
+    fn is_active(&self) -> bool;
+    /// Forwards window input (e.g. Space/Enter/Escape/mouse click to skip) while active.
+    fn window_event(&mut self, _event: &WindowEvent) {}
+    /// Notifies the intro whether the background loader has signaled ready (`is_ready()`).
+    fn set_loader_ready(&mut self, _ready: bool) {}
+    /// Encodes one intro frame onto the swapchain `target`. Returning `Ok(false)` falls through to
+    /// [`LoadingScreenRenderer`] for this frame.
+    #[allow(clippy::too_many_arguments)]
+    fn encode(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        size: (u32, u32),
+        dt: Duration,
+        progress: &LoadingProgress,
+    ) -> Result<bool, String>;
+}
+
 /// Background map-loading job ready to attach to the single persistent OS [`Window`] and [`Gpu`]
 /// owned by [`run_play_persistent`] (AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**
 /// host presentation).
 pub struct PendingLoadingSession<S> {
     phase: LoadingPhase<S>,
+}
+
+impl<S> PendingLoadingSession<S> {
+    /// Attaches an optional [`StartupIntroHook`] (e.g. `StartupIntroState` from lane W6-9) that
+    /// presents on frame 0 in the same OS window while the background loader runs and hands off
+    /// cleanly once completed or skipped.
+    pub fn with_startup_intro(mut self, intro: Box<dyn StartupIntroHook>) -> Self {
+        self.phase.startup_intro = Some(intro);
+        self
+    }
+
+    /// Returns `true` as soon as the background loader has delivered its result (non-blocking).
+    pub fn is_ready(&self) -> bool {
+        self.phase.is_ready()
+    }
 }
 
 /// Callback invoked on the main thread when a session inside [`run_play_persistent`] finishes
@@ -303,12 +364,15 @@ where
     B: FnOnce(T) -> Result<LoadedPlaySession<S, D>, String> + 'static,
 {
     let (tx, rx) = mpsc::channel::<Result<T, String>>();
+    let ready_flag = Arc::new(AtomicBool::new(false));
+    let worker_ready = Arc::clone(&ready_flag);
     let worker_progress = progress.clone();
     let worker = std::thread::Builder::new()
         .name("ow-host-map-loader".to_string())
         .spawn(move || {
             let result = loader(worker_progress);
             let _ = tx.send(result);
+            worker_ready.store(true, Ordering::Release);
         })
         .map_err(|e| format!("cannot start the map loader thread: {e}"))?;
     let driver = ChannelLoadingDriver::<T, S, D, B> {
@@ -321,8 +385,10 @@ where
         phase: LoadingPhase {
             progress,
             renderer: None,
+            startup_intro: None,
             driver: Box::new(driver),
-            upload_frame_shown: false,
+            ready_flag,
+            frames_presented: 0,
             worker: Some(worker),
             last_frame: None,
         },
@@ -398,6 +464,28 @@ enum LoadingCheck {
     Failed(String),
 }
 
+/// Pure transition decision for one tick of [`App::frame_loading`]: zero artificial minimum-hold
+/// delay once the background loader signals ready (`LoadingCheck::Ready`) and any optional
+/// [`StartupIntroHook`] has finished or been skipped (**UNVERIFIED** host boot policy).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoadingFrameAction {
+    /// Render one live loading-screen or startup-intro frame immediately.
+    RenderLoading,
+    /// Loader is ready and no startup intro is active: attach and present gameplay immediately on
+    /// this frame with zero artificial hold.
+    TransitionNow,
+    /// Loader failed; stop cleanly with the reported error.
+    Fail,
+}
+
+fn decide_loading_frame_action(check: &LoadingCheck, intro_active: bool) -> LoadingFrameAction {
+    match check {
+        LoadingCheck::Failed(_) => LoadingFrameAction::Fail,
+        LoadingCheck::Ready if !intro_active => LoadingFrameAction::TransitionNow,
+        LoadingCheck::Ready | LoadingCheck::Pending => LoadingFrameAction::RenderLoading,
+    }
+}
+
 trait LoadingDriver<S> {
     fn try_take_ready(&mut self) -> LoadingCheck;
     fn build_session(&mut self) -> Result<(S, Box<dyn AdapterDrawer>, InputCollector), String>;
@@ -458,15 +546,36 @@ where
 struct LoadingPhase<S> {
     progress: LoadingProgress,
     renderer: Option<LoadingScreenRenderer>,
+    /// Optional startup intro hook (e.g. `StartupIntroState` from lane W6-9) rendered on frame 0
+    /// inside the same OS window while the background loader runs.
+    startup_intro: Option<Box<dyn StartupIntroHook>>,
     driver: Box<dyn LoadingDriver<S>>,
-    /// Set once the background payload arrives so one 95% "Uploading scene to GPU..." frame renders
-    /// before `Drawer::attach` blocks the main thread on GPU uploads.
-    upload_frame_shown: bool,
+    /// Set by the background loader thread immediately after sending its result so `about_to_wait`
+    /// wakes without any `SKIP_WAIT` sleep the millisecond loading finishes.
+    ready_flag: Arc<AtomicBool>,
+    /// Count of loading/intro frames already presented on this window.
+    frames_presented: u64,
     worker: Option<std::thread::JoinHandle<()>>,
     last_frame: Option<Instant>,
 }
 
 impl<S> LoadingPhase<S> {
+    fn is_ready(&self) -> bool {
+        self.ready_flag.load(Ordering::Acquire)
+    }
+
+    fn intro_active(&self) -> bool {
+        self.startup_intro
+            .as_ref()
+            .is_some_and(|intro| intro.is_active())
+    }
+
+    /// True when the background loader has delivered its result and no active startup intro is
+    /// holding the transition, so the event loop should wake immediately with zero hold.
+    fn ready_for_immediate_transition(&self) -> bool {
+        self.is_ready() && !self.intro_active()
+    }
+
     fn join_worker(&mut self) {
         self.progress.request_cancel();
         if let Some(handle) = self.worker.take() {
@@ -688,17 +797,21 @@ impl<D> CursorFallback<D> {
 
 /// Selects the winit [`ControlFlow`] for [`App::about_to_wait`].
 ///
-/// When uncapped (`!vsync`) and actively presenting (`!backing_off`), returns [`ControlFlow::Poll`] so Windows
-/// does not stall between frames on low-priority `WM_PAINT` wakeups. When VSync is enabled or after a skipped
-/// frame (`backing_off`), sleeps until the earliest of the backoff retry (`now + SKIP_WAIT`) and any `--frames`
-/// `deadline` (or [`ControlFlow::Wait`] when neither is set).
-fn select_control_flow(
+/// When a background loading session is already ready for immediate transition (`loading_ready`),
+/// returns [`ControlFlow::Poll`] regardless of VSync or backoff so the transition executes on the
+/// very next event-loop turn with zero delay. When uncapped (`!vsync`) and actively presenting
+/// (`!backing_off`), returns [`ControlFlow::Poll`] so Windows does not stall between frames on
+/// low-priority `WM_PAINT` wakeups. When VSync is enabled or after a skipped frame (`backing_off`),
+/// sleeps until the earliest of the backoff retry (`now + SKIP_WAIT`) and any `--frames` `deadline`
+/// (or [`ControlFlow::Wait`] when neither is set).
+fn select_control_flow_with_loading(
     vsync: bool,
     backing_off: bool,
+    loading_ready: bool,
     now: Instant,
     deadline: Option<Instant>,
 ) -> ControlFlow {
-    if !vsync && !backing_off {
+    if loading_ready || (!vsync && !backing_off) {
         return ControlFlow::Poll;
     }
     let retry = backing_off.then(|| now + SKIP_WAIT);
@@ -707,6 +820,16 @@ fn select_control_flow(
         (retry, deadline) => retry.or(deadline),
     };
     wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil)
+}
+
+#[cfg(test)]
+fn select_control_flow(
+    vsync: bool,
+    backing_off: bool,
+    now: Instant,
+    deadline: Option<Instant>,
+) -> ControlFlow {
+    select_control_flow_with_loading(vsync, backing_off, false, now, deadline)
 }
 
 /// Returns `true` when `(physical_key, modifiers)` matches the borderless fullscreen chord (`F11`
@@ -866,7 +989,9 @@ impl<S: Simulation> App<S> {
     }
 
     fn open(&mut self, event_loop: &ActiveEventLoop) {
-        let attributes = Window::default_attributes().with_title(WINDOW_TITLE);
+        let attributes = Window::default_attributes()
+            .with_title(WINDOW_TITLE)
+            .with_visible(true);
         let requested_size = self
             .drawer
             .as_ref()
@@ -880,6 +1005,7 @@ impl<S: Simulation> App<S> {
             Ok(window) => Arc::new(window),
             Err(e) => return self.stop(event_loop, Outcome::Failed(format!("cannot open the window: {e}"))),
         };
+        let size = window.inner_size();
         match Gpu::new(Arc::clone(&window), event_loop.owned_display_handle(), self.options.vsync) {
             Ok(gpu) => {
                 self.report.adapter = Some(gpu.adapter.clone());
@@ -889,22 +1015,29 @@ impl<S: Simulation> App<S> {
                 } else if let Some(drawer) = self.drawer.as_mut() {
                     let device_type = gpu.adapter_device_type();
                     drawer.configure_adapter(device_type);
-                    let _adapter_scope = AttachAdapterScope::enter(device_type);
+                    let _adapter_scope =
+                        AttachAdapterScope::enter(device_type, Some(gpu.device_session_id()));
                     if let Err(e) = drawer.attach(gpu.device(), gpu.queue(), gpu.format()) {
                         return self.stop(event_loop, Outcome::Failed(format!("attaching the renderer: {e}")));
                     }
                     drop(_adapter_scope);
                     drawer.configure_adapter(device_type);
                 }
-                let size = window.inner_size();
                 self.pending.push(HostCommand::Resized { width: size.width, height: size.height });
                 self.gpu = Some(gpu);
             }
             Err(e) => return self.stop(event_loop, Outcome::Failed(e.to_string())),
         }
         self.deadline = self.options.limit().map(|limit| Instant::now() + limit);
-        window.request_redraw();
-        self.window = Some(window);
+        self.window = Some(Arc::clone(&window));
+        // Present frame 0 of the live LoadingScreen / StartupIntro immediately upon window+swapchain
+        // bring-up instead of waiting for the first OS RedrawRequested round-trip (W6-5 instant-window boot).
+        if self.loading.is_some() && size.width > 0 && size.height > 0 {
+            self.frame_loading(event_loop);
+        }
+        if !event_loop.exiting() {
+            window.request_redraw();
+        }
     }
 
     /// Stops a `--frames` run past its deadline; true when it did.
@@ -1027,9 +1160,10 @@ impl<S: Simulation> App<S> {
         let Some(mut loading) = self.loading.take() else {
             return;
         };
-        // Worker has already delivered its payload; join it cleanly and release the loading renderer
-        // before uploading the full scene to the live wgpu device.
+        // Worker has already delivered its payload; join it cleanly and release the loading/intro
+        // renderers before uploading the full scene to the live wgpu device.
         loading.join_worker();
+        loading.startup_intro = None;
         loading.renderer = None;
         let (sim, mut drawer, input) = match loading.driver.build_session() {
             Ok(session) => session,
@@ -1040,7 +1174,7 @@ impl<S: Simulation> App<S> {
         };
         let device_type = gpu.adapter_device_type();
         drawer.configure_adapter(device_type);
-        let _adapter_scope = AttachAdapterScope::enter(device_type);
+        let _adapter_scope = AttachAdapterScope::enter(device_type, Some(gpu.device_session_id()));
         if let Err(e) = drawer.attach(gpu.device(), gpu.queue(), gpu.format()) {
             return self.stop(event_loop, Outcome::Failed(format!("attaching the renderer: {e}")));
         }
@@ -1060,32 +1194,40 @@ impl<S: Simulation> App<S> {
     }
 
     fn frame_loading(&mut self, event_loop: &ActiveEventLoop) {
-        let ready_to_attach = self
-            .loading
-            .as_ref()
-            .is_some_and(|loading| loading.upload_frame_shown);
-        if ready_to_attach {
-            self.finish_loading_and_attach(event_loop);
-            return;
-        }
         let check = match self.loading.as_mut() {
             Some(loading) => loading.driver.try_take_ready(),
             None => return,
         };
-        match check {
-            LoadingCheck::Failed(msg) => {
+        let loader_is_ready = matches!(check, LoadingCheck::Ready);
+        if let Some(loading) = self.loading.as_mut() {
+            if loader_is_ready {
+                loading.ready_flag.store(true, Ordering::Release);
+            }
+            if let Some(intro) = loading.startup_intro.as_mut() {
+                intro.set_loader_ready(loader_is_ready);
+            }
+        }
+        let intro_active = self
+            .loading
+            .as_ref()
+            .is_some_and(LoadingPhase::intro_active);
+        match decide_loading_frame_action(&check, intro_active) {
+            LoadingFrameAction::Fail => {
+                let msg = match check {
+                    LoadingCheck::Failed(msg) => msg,
+                    _ => "map loader failed".into(),
+                };
                 if let Some(mut loading) = self.loading.take() {
                     loading.join_worker();
                 }
                 return self.stop(event_loop, Outcome::Failed(msg));
             }
-            LoadingCheck::Ready => {
-                if let Some(loading) = self.loading.as_mut() {
-                    loading.progress.set_stage(0.95, "Uploading scene to GPU...");
-                    loading.upload_frame_shown = true;
-                }
+            LoadingFrameAction::TransitionNow => {
+                // Zero artificial minimum-hold delay: attach and present live gameplay immediately.
+                self.finish_loading_and_attach(event_loop);
+                return;
             }
-            LoadingCheck::Pending => {}
+            LoadingFrameAction::RenderLoading => {}
         }
         let now = Instant::now();
         let (Some(loading), Some(gpu)) = (self.loading.as_mut(), self.gpu.as_mut()) else {
@@ -1096,17 +1238,52 @@ impl<S: Simulation> App<S> {
             .map_or(Duration::ZERO, |last| now.duration_since(last));
         loading.last_frame = Some(now);
         let progress = loading.progress.clone();
-        let rendered = match loading.renderer.as_mut() {
-            Some(renderer) => gpu.render_with(&mut |_device, queue, encoder, view, size| {
-                renderer.encode(queue, encoder, view, size, dt, &progress);
-                Ok(())
-            }),
-            None => gpu.render([0.006, 0.022, 0.072, 1.0]),
-        };
+        let LoadingPhase {
+            renderer,
+            startup_intro,
+            ..
+        } = loading;
+        let rendered = gpu.render_with(&mut |device, queue, encoder, view, size| {
+            let mut intro_rendered = false;
+            if let Some(intro) = startup_intro.as_mut()
+                && intro.is_active()
+            {
+                intro_rendered = intro.encode(device, queue, encoder, view, size, dt, &progress)?;
+            }
+            if !intro_rendered {
+                if let Some(loading_renderer) = renderer.as_mut() {
+                    loading_renderer.encode(queue, encoder, view, size, dt, &progress);
+                } else {
+                    drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("loading clear"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color {
+                                    r: 0.006,
+                                    g: 0.022,
+                                    b: 0.072,
+                                    a: 1.0,
+                                }),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        ..Default::default()
+                    }));
+                }
+            }
+            Ok(())
+        });
         match rendered {
             Ok(FrameOutcome::Presented) => {
+                loading.frames_presented = loading.frames_presented.saturating_add(1);
+                // If an intro just completed during encode while the loader is already ready,
+                // schedule the immediate gameplay handoff on the very next turn.
+                let handoff_now = loading.ready_for_immediate_transition();
                 self.backing_off = false;
-                if loading.upload_frame_shown
+                if handoff_now
                     && let Some(window) = self.window.as_ref()
                 {
                     window.request_redraw();
@@ -1227,6 +1404,19 @@ impl<S: Simulation> ApplicationHandler for App<S> {
             // Swallow held key repeats of `F11` / `Alt+Enter` so `Enter` never leaks into menus.
             return;
         }
+        if let Some(loading) = self.loading.as_mut()
+            && !matches!(event, WindowEvent::RedrawRequested | WindowEvent::CloseRequested)
+            && let Some(intro) = loading.startup_intro.as_mut()
+            && intro.is_active()
+        {
+            intro.window_event(&event);
+            if !intro.is_active() && loading.is_ready() {
+                self.backing_off = false;
+                if let Some(window) = self.window.as_ref() {
+                    window.request_redraw();
+                }
+            }
+        }
         if let Some(drawer) = self.drawer.as_mut() {
             drawer.window_event(&event);
         }
@@ -1325,16 +1515,26 @@ impl<S: Simulation> ApplicationHandler for App<S> {
         if event_loop.exiting() || self.past_deadline(event_loop) {
             return;
         }
+        // Wake immediately with zero hold the millisecond a background loader signals ready
+        // (and any optional startup intro is inactive), even while VSync or backoff is active.
+        let loading_ready = self
+            .loading
+            .as_ref()
+            .is_some_and(LoadingPhase::ready_for_immediate_transition);
+        if loading_ready {
+            self.backing_off = false;
+        }
         // Poll immediately when uncapped (`--no-vsync`) and presenting so Windows never sleeps on
         // low-priority `WM_PAINT` wakeups; otherwise wake for backoff retries and any `--frames` deadline.
-        let flow = select_control_flow(
+        let flow = select_control_flow_with_loading(
             self.options.vsync,
             self.backing_off,
+            loading_ready,
             Instant::now(),
             self.deadline,
         );
         event_loop.set_control_flow(flow);
-        if !self.backing_off {
+        if !self.backing_off || loading_ready {
             if let Some(window) = &self.window {
                 window.request_redraw();
             }
@@ -1601,16 +1801,21 @@ mod tests {
     #[test]
     fn attach_adapter_scope_sets_and_restores_device_type() {
         assert_eq!(attaching_adapter_device_type(), None);
+        assert_eq!(attaching_gpu_session_id(), None);
         {
-            let _outer = AttachAdapterScope::enter(wgpu::DeviceType::IntegratedGpu);
+            let _outer = AttachAdapterScope::enter(wgpu::DeviceType::IntegratedGpu, Some(11));
             assert_eq!(attaching_adapter_device_type(), Some(wgpu::DeviceType::IntegratedGpu));
+            assert_eq!(attaching_gpu_session_id(), Some(11));
             {
-                let _inner = AttachAdapterScope::enter(wgpu::DeviceType::DiscreteGpu);
+                let _inner = AttachAdapterScope::enter(wgpu::DeviceType::DiscreteGpu, Some(22));
                 assert_eq!(attaching_adapter_device_type(), Some(wgpu::DeviceType::DiscreteGpu));
+                assert_eq!(attaching_gpu_session_id(), Some(22));
             }
             assert_eq!(attaching_adapter_device_type(), Some(wgpu::DeviceType::IntegratedGpu));
+            assert_eq!(attaching_gpu_session_id(), Some(11));
         }
         assert_eq!(attaching_adapter_device_type(), None);
+        assert_eq!(attaching_gpu_session_id(), None);
     }
 
     #[derive(Default)]
@@ -1723,6 +1928,7 @@ mod tests {
         let phase = LoadingPhase {
             progress,
             renderer: None,
+            startup_intro: None,
             driver: Box::new(ChannelLoadingDriver::<(), crate::sim::StubWorld, DummyDrawer, _> {
                 rx: Some(rx),
                 payload: None,
@@ -1735,7 +1941,8 @@ mod tests {
                 }),
                 _marker: PhantomData,
             }),
-            upload_frame_shown: false,
+            ready_flag: Arc::new(AtomicBool::new(false)),
+            frames_presented: 0,
             worker: Some(worker),
             last_frame: None,
         };
@@ -1852,6 +2059,115 @@ mod tests {
         assert!(
             !Grab::Refused("transient transition refusal".to_string()).is_grabbed(),
             "Grab::Refused must be treated as not-grabbed so sync_grab retries and keeps look gated cleanly"
+        );
+    }
+
+    #[test]
+    fn loading_transition_is_immediate_with_zero_artificial_hold_when_ready() {
+        // Pending renders loading screen immediately on frame 0.
+        assert_eq!(
+            decide_loading_frame_action(&LoadingCheck::Pending, false),
+            LoadingFrameAction::RenderLoading
+        );
+        // The millisecond loader signals Ready with no active intro, transition IMMEDIATELY (no extra hold frame).
+        assert_eq!(
+            decide_loading_frame_action(&LoadingCheck::Ready, false),
+            LoadingFrameAction::TransitionNow
+        );
+        // Errors propagate cleanly even while an intro is active.
+        assert_eq!(
+            decide_loading_frame_action(&LoadingCheck::Failed("bad map".into()), true),
+            LoadingFrameAction::Fail
+        );
+        assert_eq!(
+            decide_loading_frame_action(&LoadingCheck::Failed("bad map".into()), false),
+            LoadingFrameAction::Fail
+        );
+    }
+
+    #[test]
+    fn startup_intro_holds_transition_until_completed_or_skipped_then_hands_off_immediately() {
+        struct MockIntro {
+            active: bool,
+            observed_ready: bool,
+        }
+        impl StartupIntroHook for MockIntro {
+            fn is_active(&self) -> bool {
+                self.active
+            }
+            fn set_loader_ready(&mut self, ready: bool) {
+                self.observed_ready = ready;
+            }
+            fn encode(
+                &mut self,
+                _device: &wgpu::Device,
+                _queue: &wgpu::Queue,
+                _encoder: &mut wgpu::CommandEncoder,
+                _target: &wgpu::TextureView,
+                _size: (u32, u32),
+                _dt: Duration,
+                _progress: &LoadingProgress,
+            ) -> Result<bool, String> {
+                Ok(true)
+            }
+        }
+
+        // Active intro keeps rendering even after loader signals Ready, until intro finishes/skips.
+        assert_eq!(
+            decide_loading_frame_action(&LoadingCheck::Ready, true),
+            LoadingFrameAction::RenderLoading
+        );
+
+        let progress = LoadingProgress::new("WINDSHEAR WASTE", "TRAVELING");
+        let mut pending = spawn_loading_session(
+            progress,
+            |_prog| Ok(7u32),
+            |val| {
+                assert_eq!(val, 7);
+                Ok((
+                    crate::sim::StubWorld::new(),
+                    DummyDrawer,
+                    InputCollector::new(false),
+                ))
+            },
+        )
+        .expect("spawn_loading_session")
+        .with_startup_intro(Box::new(MockIntro {
+            active: true,
+            observed_ready: false,
+        }));
+
+        // Wait until background loader thread flips is_ready().
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !pending.is_ready() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(pending.is_ready(), "PendingLoadingSession::is_ready() must flip true immediately");
+        // While intro is active, ready_for_immediate_transition stays false.
+        assert!(!pending.phase.ready_for_immediate_transition());
+        // Once intro finishes or is skipped (cleared), handoff is immediate on the very next frame.
+        pending.phase.startup_intro = None;
+        assert!(pending.phase.ready_for_immediate_transition());
+        assert_eq!(
+            decide_loading_frame_action(&pending.phase.driver.try_take_ready(), pending.phase.intro_active()),
+            LoadingFrameAction::TransitionNow
+        );
+        pending.phase.join_worker();
+    }
+
+    #[test]
+    fn control_flow_polls_immediately_when_loading_ready_even_with_vsync_and_backoff() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(10);
+        // Even with VSync enabled and backing_off = true, loading_ready overrides to ControlFlow::Poll
+        // so the transition happens immediately with zero SKIP_WAIT delay.
+        assert_eq!(
+            select_control_flow_with_loading(true, true, true, now, Some(later)),
+            ControlFlow::Poll
+        );
+        assert_eq!(
+            select_control_flow_with_loading(true, false, true, now, None),
+            ControlFlow::Poll
         );
     }
 }

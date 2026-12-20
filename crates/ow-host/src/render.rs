@@ -69,11 +69,13 @@
 //! the headless context of the tests installs its own.
 
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::collections::BTreeSet;
+use std::num::NonZeroU64;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use ow_assets::bsp::BspSurfaceBatch;
 use ow_assets::terrain::TerrainMesh;
@@ -1408,8 +1410,28 @@ fn compute_daynight_lightmap_tint(sun_light: [f32; 3], sky_upper: [f32; 3]) -> (
 }
 
 /// Packs vertex buffer 2 (`VERTEX_LIGHT_BYTES = 16` per vertex: `[s0_bgra, s1_bgra, override_bgra, has_vcolor]`)
+/// directly into `out` (whose length must equal `count * 16`).
+fn pack_vertex_light_stream_into(
+    samples: Option<&[[u8; 8]]>,
+    override_colors: Option<&[[u8; 4]]>,
+    out: &mut [u8],
+) {
+    for (i, dst) in out.chunks_exact_mut(VERTEX_LIGHT_BYTES as usize).enumerate() {
+        let s = samples.and_then(|arr| arr.get(i)).copied().unwrap_or([0u8; 8]);
+        let (ov, flag) = match override_colors.and_then(|arr| arr.get(i)) {
+            Some(&bgra) => (bgra, 1u32),
+            None => ([255u8, 255, 255, 255], 0u32),
+        };
+        dst[0..8].copy_from_slice(&s);
+        dst[8..12].copy_from_slice(&ov);
+        dst[12..16].copy_from_slice(&flag.to_le_bytes());
+    }
+}
+
+/// Packs vertex buffer 2 (`VERTEX_LIGHT_BYTES = 16` per vertex: `[s0_bgra, s1_bgra, override_bgra, has_vcolor]`)
 /// whenever a [`crate::draw::LightingSlot`] carries per-vertex `FLightMap1D` samples and/or per-instance
 /// `OverrideVertexColors`. Returns `None` when neither stream is present or both are empty.
+#[cfg(test)]
 fn pack_vertex_light_stream(
     samples: Option<&[[u8; 8]]>,
     override_colors: Option<&[[u8; 4]]>,
@@ -1420,18 +1442,33 @@ fn pack_vertex_light_stream(
     if count == 0 {
         return None;
     }
-    let mut bytes = Vec::with_capacity(count * (VERTEX_LIGHT_BYTES as usize));
-    for i in 0..count {
-        let s = samples.and_then(|arr| arr.get(i)).copied().unwrap_or([0u8; 8]);
-        let (ov, flag) = match override_colors.and_then(|arr| arr.get(i)) {
-            Some(&bgra) => (bgra, 1u32),
-            None => ([255u8, 255, 255, 255], 0u32),
-        };
-        bytes.extend_from_slice(&s);
-        bytes.extend_from_slice(&ov);
-        bytes.extend_from_slice(&flag.to_le_bytes());
-    }
+    let mut bytes = vec![0u8; count * (VERTEX_LIGHT_BYTES as usize)];
+    pack_vertex_light_stream_into(samples, override_colors, &mut bytes);
     Some(bytes)
+}
+
+/// Packs one [`MeshData`]'s vertices directly into `out` (byte-identical to [`MeshData::vertex_bytes`]).
+fn pack_mesh_vertices_into(mesh: &MeshData, out: &mut [u8]) {
+    for (v, dst) in mesh.vertices.iter().zip(out.chunks_exact_mut(VERTEX_BYTES)) {
+        dst[0..4].copy_from_slice(&v.position[0].to_le_bytes());
+        dst[4..8].copy_from_slice(&v.position[1].to_le_bytes());
+        dst[8..12].copy_from_slice(&v.position[2].to_le_bytes());
+        dst[12..16].copy_from_slice(&v.normal[0].to_le_bytes());
+        dst[16..20].copy_from_slice(&v.normal[1].to_le_bytes());
+        dst[20..24].copy_from_slice(&v.normal[2].to_le_bytes());
+        dst[24..28].copy_from_slice(&v.uv[0].to_le_bytes());
+        dst[28..32].copy_from_slice(&v.uv[1].to_le_bytes());
+        dst[32..36].copy_from_slice(&v.lightmap_uv[0].to_le_bytes());
+        dst[36..40].copy_from_slice(&v.lightmap_uv[1].to_le_bytes());
+    }
+}
+
+/// Packs one [`MeshData`]'s little-endian `u32` indices directly into `out` (byte-identical to
+/// [`MeshData::index_bytes`]).
+fn pack_mesh_indices_into(mesh: &MeshData, out: &mut [u8]) {
+    for (&idx, dst) in mesh.indices.iter().zip(out.chunks_exact_mut(4)) {
+        dst.copy_from_slice(&idx.to_le_bytes());
+    }
 }
 
 /// CPU mirror of the exact compiled D3D9 quadratic SkyLight hemisphere (`fs_main`):
@@ -3349,9 +3386,1557 @@ struct Bound {
     stats: StateBindStats,
 }
 
+/// Subdirectory under the cache root holding versioned pre-decoded GPU texture/lightmap packs.
+pub const TEXTURE_CACHE_SUBDIR: &str = "tex_v1";
+
+const TEXTURE_CACHE_MAGIC: &[u8; 4] = b"OWTX";
+const TEXTURE_CACHE_VERSION: u32 = 1;
+/// Hard safety cap on a persisted texture pack file (512 MiB; **UNVERIFIED** host cap).
+const MAX_TEXTURE_CACHE_FILE_BYTES: usize = 512 * 1024 * 1024;
+const MAX_TEXTURE_CACHE_MANIFEST: usize = 4096;
+const MAX_TEXTURE_CACHE_ENTRIES: usize = 16384;
+const MAX_TEXTURE_CACHE_MIPS: usize = 32;
+/// Staging batch budget for batched `copy_buffer_to_texture` uploads (24 MiB; **UNVERIFIED** host tuning).
+const TEXTURE_STAGING_BATCH_BYTES: usize = 24 * 1024 * 1024;
+/// Staging offset alignment for batched texture copies (512 B satisfies WebGPU/Vulkan/DX12/Metal block alignment).
+const STAGING_OFFSET_ALIGN: usize = 512;
+/// Maximum arena chunk size for merged mesh vertex/index and per-vertex light buffers (64 MiB; **UNVERIFIED**).
+const MESH_ARENA_CHUNK_BYTES: u64 = 64 * 1024 * 1024;
+/// Byte alignment between consecutive mesh/vertex-light slices inside an arena buffer (multiple of 4/16).
+const ARENA_SLICE_ALIGN: u64 = 16;
+/// Bounded LRU capacity of the per-device shared shader/layout/pipeline cache (**UNVERIFIED** host tuning).
+const DEVICE_RESOURCE_CACHE_CAPACITY: usize = 2;
+const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV1A_PRIME: u64 = 0x0100_0000_01b3;
+
+static TEX_CACHE_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+static SHADER_MODULE_COMPILES: AtomicUsize = AtomicUsize::new(0);
+static RENDER_PIPELINE_COMPILES: AtomicUsize = AtomicUsize::new(0);
+
+fn fnv1a_64_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(FNV1A_PRIME);
+    }
+    hash
+}
+
+/// Source file identity `(path, len, mtime)` recorded in a [`GpuTextureDiskCache`] manifest so any
+/// modified, resized, or missing `.tfc`/package file invalidates cached packs immediately.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SourceFileStamp {
+    pub path: String,
+    pub len: u64,
+    pub mtime_secs: u64,
+    pub mtime_nanos: u32,
+}
+
+impl SourceFileStamp {
+    /// Captures `(path, len, mtime)` from filesystem metadata.
+    pub fn from_path(path: &Path) -> Result<Self, String> {
+        let meta = std::fs::metadata(path)
+            .map_err(|e| format!("stat {}: {e}", path.display()))?;
+        let modified = meta
+            .modified()
+            .map_err(|e| format!("mtime {}: {e}", path.display()))?;
+        let since_epoch = modified
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or(Duration::ZERO);
+        Ok(Self {
+            path: path.to_string_lossy().into_owned(),
+            len: meta.len(),
+            mtime_secs: since_epoch.as_secs(),
+            mtime_nanos: since_epoch.subsec_nanos(),
+        })
+    }
+
+    /// Returns `true` iff the file still exists on disk with identical byte length and mtime.
+    pub fn matches_disk(&self) -> bool {
+        let Ok(current) = Self::from_path(Path::new(&self.path)) else {
+            return false;
+        };
+        current.len == self.len
+            && current.mtime_secs == self.mtime_secs
+            && current.mtime_nanos == self.mtime_nanos
+    }
+}
+
+/// Pixel format stored inside a [`CachedGpuTexture`] entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CachedTextureFormat {
+    Rgba8,
+    Bc1,
+    Bc3,
+}
+
+impl CachedTextureFormat {
+    fn tag(self) -> u8 {
+        match self {
+            Self::Rgba8 => 0,
+            Self::Bc1 => 1,
+            Self::Bc3 => 2,
+        }
+    }
+
+    fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            0 => Some(Self::Rgba8),
+            1 => Some(Self::Bc1),
+            2 => Some(Self::Bc3),
+            _ => None,
+        }
+    }
+
+    fn expected_mip_bytes(self, width: u32, height: u32) -> Option<usize> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        match self {
+            Self::Rgba8 => (width as usize).checked_mul(height as usize)?.checked_mul(4),
+            Self::Bc1 => CompressedFormat::Bc1.expected_bytes(width, height).ok(),
+            Self::Bc3 => CompressedFormat::Bc3.expected_bytes(width, height).ok(),
+        }
+    }
+}
+
+/// One mip level inside a [`CachedGpuTexture`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedTextureMip {
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<u8>,
+}
+
+/// Pure-Rust GPU-ready pre-decoded texture/lightmap payload persisted by [`GpuTextureDiskCache`]
+/// (**UNVERIFIED** host cache representation).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedGpuTexture {
+    pub format: CachedTextureFormat,
+    pub mips: Vec<CachedTextureMip>,
+    /// Optional precomputed mip-0 opacity (`Some(true)` means every pixel has alpha 255).
+    pub opaque: Option<bool>,
+}
+
+impl CachedGpuTexture {
+    /// Extracts the uploadable mip chain from `gpu_tex` (respecting `max_dimension` and `prefer_bc`).
+    /// Returns `Some((cached, from_tfc))` when at least one valid mip fits `max_dimension`.
+    pub fn from_gpu_texture(
+        gpu_tex: GpuTexture,
+        max_dimension: u32,
+        prefer_bc: bool,
+    ) -> Option<(Self, bool)> {
+        match gpu_tex {
+            GpuTexture::Compressed(compressed) => {
+                let from_tfc = !compressed.cache_name.is_empty();
+                let chain = bc_mip_chain(&compressed, max_dimension);
+                if prefer_bc && !chain.is_empty() {
+                    let format = match compressed.format {
+                        CompressedFormat::Bc1 => CachedTextureFormat::Bc1,
+                        CompressedFormat::Bc3 => CachedTextureFormat::Bc3,
+                        _ => return None,
+                    };
+                    let mut mips = Vec::with_capacity(chain.len());
+                    for idx in chain {
+                        let m = &compressed.mips[idx];
+                        mips.push(CachedTextureMip {
+                            width: m.width,
+                            height: m.height,
+                            data: m.data.clone(),
+                        });
+                    }
+                    return Some((
+                        Self {
+                            format,
+                            mips,
+                            opaque: None,
+                        },
+                        from_tfc,
+                    ));
+                }
+                let rgba_asset = compressed.to_rgba().ok()?;
+                Self::from_rgba_asset(rgba_asset, max_dimension).map(|c| (c, from_tfc))
+            }
+            GpuTexture::Rgba(asset) => {
+                let from_tfc = !asset.cache_name.is_empty();
+                Self::from_rgba_asset(asset, max_dimension).map(|c| (c, from_tfc))
+            }
+            other => {
+                let rgba_asset = other.to_rgba().ok()?;
+                let from_tfc = !rgba_asset.cache_name.is_empty();
+                Self::from_rgba_asset(rgba_asset, max_dimension).map(|c| (c, from_tfc))
+            }
+        }
+    }
+
+    fn from_rgba_asset(asset: TextureAsset, max_dimension: u32) -> Option<Self> {
+        let chain = mip_chain(&asset, max_dimension);
+        if chain.is_empty() {
+            return None;
+        }
+        let mut mips = Vec::with_capacity(chain.len());
+        for idx in chain {
+            let m = &asset.mips[idx];
+            if Self::validate_rgba_len(m.width, m.height, m.rgba.len()).is_none() {
+                return None;
+            }
+            mips.push(CachedTextureMip {
+                width: m.width,
+                height: m.height,
+                data: m.rgba.clone(),
+            });
+        }
+        Some(Self {
+            format: CachedTextureFormat::Rgba8,
+            mips,
+            opaque: None,
+        })
+    }
+
+    fn validate_rgba_len(width: u32, height: u32, len: usize) -> Option<()> {
+        let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+        (expected == len && width > 0 && height > 0).then_some(())
+    }
+
+    fn total_payload_bytes(&self) -> usize {
+        self.mips.iter().map(|m| m.data.len()).sum()
+    }
+}
+
+/// Pure-Rust versioned on-disk cache for pre-decoded map texture/lightmap packs (`OWTX` v1, stored
+/// under `OPENWILLOW_CACHE_DIR/tex_v1` or `<repo_root>/local/cache/tex_v1/`).
+///
+/// Disabled by default under `#[cfg(test)]` unless an explicit directory is passed via
+/// [`GpuTextureDiskCache::at_dir`]; validates exact `(path, len, mtime)` source manifests and an
+/// FNV-1a-64 integrity checksum on every load (**UNVERIFIED** host cache format).
+#[derive(Debug, Clone)]
+pub struct GpuTextureDiskCache {
+    dir: PathBuf,
+}
+
+impl GpuTextureDiskCache {
+    /// Returns the default on-disk cache directory, or `None` in `#[cfg(test)]` or when
+    /// `OPENWILLOW_CACHE_DIR` is explicitly disabled (`"0"`, `"off"`, `"disable"`).
+    pub fn default_dir() -> Option<PathBuf> {
+        #[cfg(test)]
+        {
+            None
+        }
+        #[cfg(not(test))]
+        {
+            let env_override = std::env::var_os(crate::gpu::CACHE_DIR_ENV);
+            if let Some(raw) = env_override.as_deref()
+                && let Some(text) = raw.to_str()
+            {
+                let trimmed = text.trim();
+                if trimmed.eq_ignore_ascii_case("0")
+                    || trimmed.eq_ignore_ascii_case("off")
+                    || trimmed.eq_ignore_ascii_case("disable")
+                {
+                    return None;
+                }
+            }
+            let exe = std::env::current_exe().ok();
+            Some(
+                crate::gpu::resolve_cache_root(env_override.as_deref(), exe.as_deref())
+                    .join(TEXTURE_CACHE_SUBDIR),
+            )
+        }
+    }
+
+    /// Creates a cache rooted at an explicit directory (used in tests and custom callers).
+    pub fn at_dir(dir: impl Into<PathBuf>) -> Self {
+        Self { dir: dir.into() }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Computes a deterministic 64-bit hex cache key for all texture/lightmap/shadowmap candidate
+    /// paths referenced by `plan`.
+    pub fn plan_pack_key(plan: &DrawPlan) -> String {
+        let mut paths: BTreeSet<&str> = BTreeSet::new();
+        for slot in &plan.slots {
+            for c in &slot.diffuse {
+                paths.insert(c.path.as_str());
+            }
+            for c in &slot.normal_candidates {
+                paths.insert(c.path.as_str());
+            }
+            for c in &slot.emissive_candidates {
+                paths.insert(c.path.as_str());
+            }
+            for c in &slot.specular_candidates {
+                paths.insert(c.path.as_str());
+            }
+            if let Some(sky) = &slot.sky {
+                paths.insert(sky.strip.as_str());
+                paths.insert(sky.clouds.as_str());
+            }
+        }
+        for l in &plan.lightings {
+            for tex in &l.textures {
+                if let Some(p) = tex.as_deref() {
+                    paths.insert(p);
+                }
+            }
+            if let Some(p) = l.shadow.as_deref() {
+                paths.insert(p);
+            }
+        }
+        let mut h = FNV1A_OFFSET_BASIS;
+        h = fnv1a_64_update(h, &(plan.slots.len() as u64).to_le_bytes());
+        h = fnv1a_64_update(h, &(plan.lightings.len() as u64).to_le_bytes());
+        for p in paths {
+            h = fnv1a_64_update(h, p.as_bytes());
+            h = fnv1a_64_update(h, &[0]);
+        }
+        format!("texpack_{h:016x}")
+    }
+
+    /// Discovers deterministic `(path, len, mtime)` stamps for the installed game's `.tfc` files
+    /// when `OPENWILLOW_BL2` / `OW_BL2_ROOT` / `OW_GAME_DIR` / `BL2_GAME_DIR` points to a valid
+    /// install directory.
+    pub fn discover_install_source_stamps() -> Vec<SourceFileStamp> {
+        let root = ["OPENWILLOW_BL2", "OW_BL2_ROOT", "OW_GAME_DIR", "BL2_GAME_DIR"]
+            .into_iter()
+            .find_map(|k| std::env::var_os(k).filter(|v| !v.is_empty()))
+            .map(PathBuf::from);
+        let Some(root) = root else {
+            return Vec::new();
+        };
+        let cooked = if root.join("WillowGame").join("CookedPCConsole").is_dir() {
+            root.join("WillowGame").join("CookedPCConsole")
+        } else if root.join("CookedPCConsole").is_dir() {
+            root.join("CookedPCConsole")
+        } else if root.is_dir() {
+            root
+        } else {
+            return Vec::new();
+        };
+        let Ok(entries) = std::fs::read_dir(&cooked) else {
+            return Vec::new();
+        };
+        let mut paths = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let is_tfc = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("tfc"));
+            if is_tfc && path.is_file() {
+                paths.push(path);
+            }
+        }
+        paths.sort();
+        let mut stamps = Vec::with_capacity(paths.len());
+        for path in paths {
+            if let Ok(stamp) = SourceFileStamp::from_path(&path) {
+                stamps.push(stamp);
+            }
+        }
+        stamps
+    }
+
+    fn pack_path(&self, pack_key: &str) -> PathBuf {
+        self.dir.join(format!("{pack_key}.owtx"))
+    }
+
+    /// Loads a validated texture/lightmap pack from disk. Returns `None` on missing file, corrupt
+    /// header/body, version mismatch, checksum failure, or any stale `(path, len, mtime)` manifest
+    /// entry.
+    pub fn load_pack(
+        &self,
+        pack_key: &str,
+        expected_stamps: &[SourceFileStamp],
+    ) -> Option<DetMap<String, CachedGpuTexture>> {
+        let path = self.pack_path(pack_key);
+        let raw = std::fs::read(&path).ok()?;
+        if raw.len() < 16 || raw.len() > MAX_TEXTURE_CACHE_FILE_BYTES {
+            return None;
+        }
+        if &raw[0..4] != TEXTURE_CACHE_MAGIC {
+            return None;
+        }
+        let version = u32::from_le_bytes(raw[4..8].try_into().ok()?);
+        if version != TEXTURE_CACHE_VERSION {
+            return None;
+        }
+        let stored_checksum = u64::from_le_bytes(raw[8..16].try_into().ok()?);
+        let body = &raw[16..];
+        let mut calc = fnv1a_64_update(FNV1A_OFFSET_BASIS, &raw[4..8]);
+        calc = fnv1a_64_update(calc, body);
+        if calc != stored_checksum {
+            return None;
+        }
+
+        let mut pos = 0usize;
+        let read_u8 = |pos: &mut usize| -> Option<u8> {
+            let b = *body.get(*pos)?;
+            *pos += 1;
+            Some(b)
+        };
+        let read_u32 = |pos: &mut usize| -> Option<u32> {
+            let slice = body.get(*pos..*pos + 4)?;
+            *pos += 4;
+            Some(u32::from_le_bytes(slice.try_into().ok()?))
+        };
+        let read_u64 = |pos: &mut usize| -> Option<u64> {
+            let slice = body.get(*pos..*pos + 8)?;
+            *pos += 8;
+            Some(u64::from_le_bytes(slice.try_into().ok()?))
+        };
+        let read_str = |pos: &mut usize, max_len: usize| -> Option<String> {
+            let len = read_u32(pos)? as usize;
+            if len > max_len {
+                return None;
+            }
+            let bytes = body.get(*pos..*pos + len)?;
+            *pos += len;
+            std::str::from_utf8(bytes).ok().map(ToOwned::to_owned)
+        };
+
+        let manifest_count = read_u32(&mut pos)? as usize;
+        if manifest_count == 0 || manifest_count > MAX_TEXTURE_CACHE_MANIFEST {
+            return None;
+        }
+        let mut stored_stamps = Vec::with_capacity(manifest_count);
+        for _ in 0..manifest_count {
+            let stamp_path = read_str(&mut pos, 4096)?;
+            let len = read_u64(&mut pos)?;
+            let mtime_secs = read_u64(&mut pos)?;
+            let mtime_nanos = read_u32(&mut pos)?;
+            stored_stamps.push(SourceFileStamp {
+                path: stamp_path,
+                len,
+                mtime_secs,
+                mtime_nanos,
+            });
+        }
+        if !expected_stamps.is_empty() {
+            let mut sorted_expected = expected_stamps.to_vec();
+            sorted_expected.sort();
+            let mut sorted_stored = stored_stamps.clone();
+            sorted_stored.sort();
+            if sorted_expected != sorted_stored {
+                return None;
+            }
+        }
+        if !stored_stamps.iter().all(SourceFileStamp::matches_disk) {
+            return None;
+        }
+
+        let entry_count = read_u32(&mut pos)? as usize;
+        if entry_count > MAX_TEXTURE_CACHE_ENTRIES {
+            return None;
+        }
+        let mut map = DetMap::new();
+        for _ in 0..entry_count {
+            let key = read_str(&mut pos, 2048)?;
+            let fmt_tag = read_u8(&mut pos)?;
+            let format = CachedTextureFormat::from_tag(fmt_tag)?;
+            let opaque_tag = read_u8(&mut pos)?;
+            let opaque = match opaque_tag {
+                0 => None,
+                1 => Some(false),
+                2 => Some(true),
+                _ => return None,
+            };
+            let mip_count = read_u32(&mut pos)? as usize;
+            if mip_count == 0 || mip_count > MAX_TEXTURE_CACHE_MIPS {
+                return None;
+            }
+            let mut mips = Vec::with_capacity(mip_count);
+            for _ in 0..mip_count {
+                let width = read_u32(&mut pos)?;
+                let height = read_u32(&mut pos)?;
+                let data_len = read_u32(&mut pos)? as usize;
+                let expected_len = format.expected_mip_bytes(width, height)?;
+                if data_len != expected_len {
+                    return None;
+                }
+                let data = body.get(pos..pos + data_len)?.to_vec();
+                pos += data_len;
+                mips.push(CachedTextureMip {
+                    width,
+                    height,
+                    data,
+                });
+            }
+            map.insert(
+                key,
+                CachedGpuTexture {
+                    format,
+                    mips,
+                    opaque,
+                },
+            );
+        }
+        if pos != body.len() {
+            return None;
+        }
+        Some(map)
+    }
+
+    /// Persists `entries` alongside `stamps` atomically (temp file + rename) under `pack_key`.
+    pub fn save_pack(
+        &self,
+        pack_key: &str,
+        stamps: &[SourceFileStamp],
+        entries: &DetMap<String, CachedGpuTexture>,
+    ) -> Result<PathBuf, String> {
+        if stamps.is_empty() {
+            return Err("cannot save texture pack with empty source manifest".into());
+        }
+        if stamps.len() > MAX_TEXTURE_CACHE_MANIFEST {
+            return Err("texture pack source manifest exceeds limit".into());
+        }
+        if entries.is_empty() {
+            return Err("cannot save empty texture pack".into());
+        }
+        if entries.len() > MAX_TEXTURE_CACHE_ENTRIES {
+            return Err("texture pack entry count exceeds limit".into());
+        }
+        std::fs::create_dir_all(&self.dir)
+            .map_err(|e| format!("create texture cache dir {}: {e}", self.dir.display()))?;
+
+        let mut sorted_stamps = stamps.to_vec();
+        sorted_stamps.sort();
+        let mut sorted_entries: Vec<(&String, &CachedGpuTexture)> = entries.iter().collect();
+        sorted_entries.sort_by(|a, b| a.0.cmp(b.0));
+
+        let payload_est: usize = sorted_entries
+            .iter()
+            .map(|(k, v)| k.len() + 32 + v.total_payload_bytes())
+            .sum();
+        let mut out = Vec::with_capacity(64 + sorted_stamps.len() * 64 + payload_est);
+        out.extend_from_slice(TEXTURE_CACHE_MAGIC);
+        out.extend_from_slice(&TEXTURE_CACHE_VERSION.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes()); // checksum placeholder
+
+        let manifest_len =
+            u32::try_from(sorted_stamps.len()).map_err(|_| "manifest length overflow")?;
+        out.extend_from_slice(&manifest_len.to_le_bytes());
+        for s in &sorted_stamps {
+            let p_bytes = s.path.as_bytes();
+            let p_len = u32::try_from(p_bytes.len()).map_err(|_| "stamp path overflow")?;
+            out.extend_from_slice(&p_len.to_le_bytes());
+            out.extend_from_slice(p_bytes);
+            out.extend_from_slice(&s.len.to_le_bytes());
+            out.extend_from_slice(&s.mtime_secs.to_le_bytes());
+            out.extend_from_slice(&s.mtime_nanos.to_le_bytes());
+        }
+
+        let entry_len =
+            u32::try_from(sorted_entries.len()).map_err(|_| "entry count overflow")?;
+        out.extend_from_slice(&entry_len.to_le_bytes());
+        for (key, tex) in &sorted_entries {
+            if tex.mips.is_empty() || tex.mips.len() > MAX_TEXTURE_CACHE_MIPS {
+                return Err(format!("invalid mip count for cached texture {key}"));
+            }
+            let k_bytes = key.as_bytes();
+            let k_len = u32::try_from(k_bytes.len()).map_err(|_| "texture key overflow")?;
+            out.extend_from_slice(&k_len.to_le_bytes());
+            out.extend_from_slice(k_bytes);
+            out.push(tex.format.tag());
+            out.push(match tex.opaque {
+                None => 0,
+                Some(false) => 1,
+                Some(true) => 2,
+            });
+            let mip_len = u32::try_from(tex.mips.len()).map_err(|_| "mip count overflow")?;
+            out.extend_from_slice(&mip_len.to_le_bytes());
+            for mip in &tex.mips {
+                let expected = tex
+                    .format
+                    .expected_mip_bytes(mip.width, mip.height)
+                    .ok_or_else(|| format!("invalid mip dimensions for {key}"))?;
+                if mip.data.len() != expected {
+                    return Err(format!("mip byte size mismatch for {key}"));
+                }
+                let d_len = u32::try_from(mip.data.len()).map_err(|_| "mip bytes overflow")?;
+                out.extend_from_slice(&mip.width.to_le_bytes());
+                out.extend_from_slice(&mip.height.to_le_bytes());
+                out.extend_from_slice(&d_len.to_le_bytes());
+                out.extend_from_slice(&mip.data);
+            }
+        }
+        if out.len() > MAX_TEXTURE_CACHE_FILE_BYTES {
+            return Err(format!(
+                "texture pack of {} bytes exceeds {MAX_TEXTURE_CACHE_FILE_BYTES}-byte limit",
+                out.len()
+            ));
+        }
+
+        let mut calc = fnv1a_64_update(FNV1A_OFFSET_BASIS, &out[4..8]);
+        calc = fnv1a_64_update(calc, &out[16..]);
+        out[8..16].copy_from_slice(&calc.to_le_bytes());
+
+        let target = self.pack_path(pack_key);
+        let seq = TEX_CACHE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let tmp = self.dir.join(format!("{pack_key}.owtx.tmp.{pid}.{seq}"));
+        std::fs::write(&tmp, &out).map_err(|e| format!("write texture cache temp: {e}"))?;
+        if let Err(e) = std::fs::rename(&tmp, &target) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("commit texture cache pack: {e}"));
+        }
+        Ok(target)
+    }
+}
+
+/// Shared per-device GPU shader module, bind group layouts, pipeline layouts, samplers, 1x1
+/// fallback textures, and compiled render pipelines so multiple `SceneRenderer` instances on the
+/// same `wgpu::Device` (e.g. map transitions in persistent-window mode) compile WGSL and pipelines
+/// only ONCE (**UNVERIFIED** host caching optimization).
+///
+/// Keyed by [`crate::gpu::Gpu::device_session_id`] (never raw `wgpu::Device::eq`, which compares
+/// only `DeviceId` and can collide across separate `wgpu::Instance` hubs) and evicted automatically
+/// when `Gpu` drops.
+struct SharedDeviceResources {
+    device: wgpu::Device,
+    shader: wgpu::ShaderModule,
+    globals_layout: wgpu::BindGroupLayout,
+    material_layout: wgpu::BindGroupLayout,
+    lighting_layout: wgpu::BindGroupLayout,
+    layout: wgpu::PipelineLayout,
+    depth_prepass_layout: wgpu::PipelineLayout,
+    sampler: wgpu::Sampler,
+    /// Shared clamp-to-edge linear sampler used by both sky strips and baked lightmap/shadow atlases.
+    clamp_sampler: wgpu::Sampler,
+    grey: wgpu::TextureView,
+    white: wgpu::TextureView,
+    white_linear: wgpu::TextureView,
+    black_srgb: wgpu::TextureView,
+    flat_normal: wgpu::TextureView,
+    default_lighting: wgpu::BindGroup,
+    pipelines: Mutex<DetMap<(Pass, bool, bool), wgpu::RenderPipeline>>,
+    depth_prepass_pipelines: Mutex<DetMap<(bool, bool), wgpu::RenderPipeline>>,
+}
+
+/// Explicit RAII handle to compiled scene shaders, layouts, samplers, fallback textures, and
+/// render pipelines bound to one `wgpu::Device` (for headless multi-scene callers and tests).
+#[derive(Clone)]
+pub struct DeviceRenderCache(Arc<SharedDeviceResources>);
+
+impl DeviceRenderCache {
+    /// Compiles the scene WGSL shader module and allocates shared layouts/samplers/fallbacks ONCE
+    /// for `(device, queue)`.
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        Self(Arc::new(SharedDeviceResources::create(device, queue)))
+    }
+}
+
+static DEVICE_RESOURCE_CACHE: OnceLock<Mutex<Vec<(u64, Arc<SharedDeviceResources>)>>> =
+    OnceLock::new();
+
+/// Evicts the cached shared shader/pipeline resources for `session_id` (called by `Drop for Gpu`).
+pub(crate) fn evict_device_resource_cache(session_id: u64) {
+    if let Some(cache) = DEVICE_RESOURCE_CACHE.get() {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|(id, _)| *id != session_id);
+    }
+}
+
+/// Clears the process-wide shared per-device shader/pipeline resource cache.
+pub fn clear_device_resource_cache() {
+    if let Some(cache) = DEVICE_RESOURCE_CACHE.get() {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.clear();
+    }
+}
+
+/// Total number of scene WGSL `ShaderModule` compilations performed in this process.
+pub fn shader_module_compile_count() -> usize {
+    SHADER_MODULE_COMPILES.load(Ordering::Relaxed)
+}
+
+/// Total number of scene `RenderPipeline` compilations performed in this process.
+pub fn render_pipeline_compile_count() -> usize {
+    RENDER_PIPELINE_COMPILES.load(Ordering::Relaxed)
+}
+
+impl SharedDeviceResources {
+    fn get_or_create_for_session(
+        session_id: u64,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Arc<Self> {
+        let cache = DEVICE_RESOURCE_CACHE.get_or_init(|| Mutex::new(Vec::new()));
+        {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = guard
+                .iter()
+                .position(|(id, entry)| *id == session_id && entry.device == *device)
+            {
+                let (id, entry) = guard.remove(pos);
+                let out = Arc::clone(&entry);
+                guard.push((id, entry));
+                return out;
+            }
+        }
+        let created = Arc::new(Self::create(device, queue));
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = guard
+            .iter()
+            .position(|(id, entry)| *id == session_id && entry.device == *device)
+        {
+            let (id, entry) = guard.remove(pos);
+            let out = Arc::clone(&entry);
+            guard.push((id, entry));
+            return out;
+        }
+        guard.push((session_id, Arc::clone(&created)));
+        while guard.len() > DEVICE_RESOURCE_CACHE_CAPACITY {
+            guard.remove(0);
+        }
+        created
+    }
+
+    fn create(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        SHADER_MODULE_COMPILES.fetch_add(1, Ordering::Relaxed);
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("scene shader"),
+            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+        });
+        let uniform = |binding, visibility| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let texture_entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let globals_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("globals"),
+            entries: &[
+                uniform(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
+                uniform(1, wgpu::ShaderStages::FRAGMENT),
+            ],
+        });
+        let material_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("material"),
+            entries: &[
+                texture_entry(0),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                texture_entry(2),
+                uniform(3, wgpu::ShaderStages::FRAGMENT),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                texture_entry(5),
+                texture_entry(6),
+                texture_entry(7),
+            ],
+        });
+        let lighting_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("lighting"),
+            entries: &[
+                texture_entry(0),
+                texture_entry(1),
+                texture_entry(2),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("scene"),
+            bind_group_layouts: &[
+                Some(&globals_layout),
+                Some(&material_layout),
+                Some(&lighting_layout),
+            ],
+            immediate_size: 0,
+        });
+        let depth_prepass_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("scene depth prepass"),
+                bind_group_layouts: &[Some(&globals_layout)],
+                immediate_size: 0,
+            });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("material"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            address_mode_w: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            anisotropy_clamp: 8,
+            ..Default::default()
+        });
+        let clamp_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("clamp linear"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+        // Share deduplicated 1x1 fallback textures per device (`white_linear` serves both specular
+        // neutral fallback and fully-lit shadow fallback).
+        let grey =
+            upload_rgba(device, queue, &[(1, 1, &GREY[..])], true).create_view(&Default::default());
+        let white = upload_rgba(device, queue, &[(1, 1, &[255, 255, 255, 255][..])], true)
+            .create_view(&Default::default());
+        let white_linear = upload_rgba(device, queue, &[(1, 1, &[255, 255, 255, 255][..])], false)
+            .create_view(&Default::default());
+        let black_srgb = upload_rgba(device, queue, &[(1, 1, &[0, 0, 0, 255][..])], true)
+            .create_view(&Default::default());
+        let black_linear = upload_rgba(device, queue, &[(1, 1, &[0, 0, 0, 255][..])], false)
+            .create_view(&Default::default());
+        let flat_normal = upload_rgba(device, queue, &[(1, 1, &FLAT_NORMAL[..])], false)
+            .create_view(&Default::default());
+        let default_lighting = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("lighting"),
+            layout: &lighting_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&black_linear),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&black_linear),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&white_linear),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&clamp_sampler),
+                },
+            ],
+        });
+        Self {
+            device: device.clone(),
+            shader,
+            globals_layout,
+            material_layout,
+            lighting_layout,
+            layout,
+            depth_prepass_layout,
+            sampler,
+            clamp_sampler,
+            grey,
+            white,
+            white_linear,
+            black_srgb,
+            flat_normal,
+            default_lighting,
+            pipelines: Mutex::new(DetMap::new()),
+            depth_prepass_pipelines: Mutex::new(DetMap::new()),
+        }
+    }
+
+    fn build_depth_prepass_pipeline(&self, two_sided: bool, mirrored: bool) -> wgpu::RenderPipeline {
+        RENDER_PIPELINE_COMPILES.fetch_add(1, Ordering::Relaxed);
+        let front_face = if mirrored {
+            MIRRORED_FRONT_FACE
+        } else {
+            FRONT_FACE
+        };
+        let cull_mode = (!two_sided).then_some(wgpu::Face::Back);
+        self.device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("scene depth prepass"),
+                layout: Some(&self.depth_prepass_layout),
+                vertex: wgpu::VertexState {
+                    module: &self.shader,
+                    entry_point: Some("vs_depth_prepass"),
+                    compilation_options: Default::default(),
+                    buffers: &[
+                        Some(wgpu::VertexBufferLayout {
+                            array_stride: VERTEX_BYTES as u64,
+                            step_mode: wgpu::VertexStepMode::Vertex,
+                            attributes: &wgpu::vertex_attr_array![0 => Float32x3],
+                        }),
+                        Some(wgpu::VertexBufferLayout {
+                            array_stride: INSTANCE_BYTES,
+                            step_mode: wgpu::VertexStepMode::Instance,
+                            attributes: &wgpu::vertex_attr_array![
+                                3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4
+                            ],
+                        }),
+                    ],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face,
+                    cull_mode,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                fragment: None,
+                multiview_mask: None,
+                cache: None,
+            })
+    }
+
+    fn build_scene_pipeline(
+        &self,
+        pass: Pass,
+        two_sided: bool,
+        mirrored: bool,
+    ) -> wgpu::RenderPipeline {
+        RENDER_PIPELINE_COMPILES.fetch_add(1, Ordering::Relaxed);
+        let front_face = if mirrored {
+            MIRRORED_FRONT_FACE
+        } else {
+            FRONT_FACE
+        };
+        let cull_mode = (!two_sided && pass != Pass::Sky).then_some(wgpu::Face::Back);
+        let blend = match pass {
+            Pass::Sky | Pass::Opaque | Pass::Masked => wgpu::BlendState::REPLACE,
+            Pass::Translucent => wgpu::BlendState::ALPHA_BLENDING,
+            Pass::Additive => wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::One,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Add,
+                },
+                alpha: wgpu::BlendComponent::OVER,
+            },
+            Pass::Modulate => wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::Dst,
+                    dst_factor: wgpu::BlendFactor::Zero,
+                    operation: wgpu::BlendOperation::Add,
+                },
+                alpha: wgpu::BlendComponent::OVER,
+            },
+        };
+        let (write, compare) = match pass {
+            Pass::Opaque => (false, wgpu::CompareFunction::Equal),
+            Pass::Masked => (true, wgpu::CompareFunction::GreaterEqual),
+            Pass::Sky => (false, wgpu::CompareFunction::Always),
+            _ => (false, wgpu::CompareFunction::GreaterEqual),
+        };
+        self.device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("scene"),
+                layout: Some(&self.layout),
+                vertex: wgpu::VertexState {
+                    module: &self.shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[
+                        Some(wgpu::VertexBufferLayout {
+                            array_stride: VERTEX_BYTES as u64,
+                            step_mode: wgpu::VertexStepMode::Vertex,
+                            attributes: &wgpu::vertex_attr_array![
+                                0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 10 => Float32x2
+                            ],
+                        }),
+                        Some(wgpu::VertexBufferLayout {
+                            array_stride: INSTANCE_BYTES,
+                            step_mode: wgpu::VertexStepMode::Instance,
+                            attributes: &wgpu::vertex_attr_array![
+                                3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4,
+                                7 => Float32x4, 8 => Float32x4, 9 => Float32x4,
+                                11 => Float32x4, 12 => Float32x4, 13 => Float32x4, 14 => Float32x4
+                            ],
+                        }),
+                        Some(wgpu::VertexBufferLayout {
+                            array_stride: VERTEX_LIGHT_BYTES,
+                            step_mode: wgpu::VertexStepMode::Vertex,
+                            attributes: &wgpu::vertex_attr_array![15 => Uint32x4],
+                        }),
+                    ],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face,
+                    cull_mode,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(write),
+                    depth_compare: Some(compare),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &self.shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: SCENE_HDR_FORMAT,
+                        blend: Some(blend),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+    }
+}
+
+/// Byte sub-range within one merged GPU arena buffer.
+#[derive(Clone)]
+struct ArenaSlice {
+    arena: usize,
+    range: std::ops::Range<u64>,
+}
+
 struct GpuMesh {
-    vertices: wgpu::Buffer,
-    indices: wgpu::Buffer,
+    vertices: ArenaSlice,
+    indices: ArenaSlice,
+}
+
+/// One pending texture queued for parallel CPU staging and batched single-submit GPU upload.
+struct PendingTextureUpload {
+    tex_id: usize,
+    tex: CachedGpuTexture,
+    srgb: bool,
+    luma_as_alpha: bool,
+    need_alpha_check: bool,
+}
+
+struct StagedMipCopy {
+    mip_level: u32,
+    rel_offset: usize,
+    bytes_per_row: u32,
+    rows_per_image: u32,
+    copy_width: u32,
+    copy_height: u32,
+}
+
+struct StagedTexture {
+    tex_id: usize,
+    width: u32,
+    height: u32,
+    mip_level_count: u32,
+    format: wgpu::TextureFormat,
+    opaque: bool,
+    raw_upload_bytes: u64,
+    staged_bytes: Vec<u8>,
+    mip_copies: Vec<StagedMipCopy>,
+}
+
+fn align_up_usize(value: usize, align: usize) -> usize {
+    debug_assert!(align > 0 && align.is_power_of_two());
+    (value + align - 1) & !(align - 1)
+}
+
+fn stage_one_texture(job: PendingTextureUpload, supports_bc: bool) -> Option<StagedTexture> {
+    let PendingTextureUpload {
+        tex_id,
+        tex,
+        srgb,
+        luma_as_alpha,
+        need_alpha_check,
+    } = job;
+    let first = tex.mips.first()?;
+    let (base_w, base_h) = (first.width, first.height);
+    let can_bc = supports_bc
+        && !luma_as_alpha
+        && matches!(tex.format, CachedTextureFormat::Bc1 | CachedTextureFormat::Bc3)
+        && base_w >= 4
+        && base_h >= 4
+        && base_w % 4 == 0
+        && base_h % 4 == 0;
+    let align_bpr = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+
+    if can_bc {
+        let cf = match tex.format {
+            CachedTextureFormat::Bc1 => CompressedFormat::Bc1,
+            CachedTextureFormat::Bc3 => CompressedFormat::Bc3,
+            CachedTextureFormat::Rgba8 => return None,
+        };
+        let wgpu_format = wgpu_bc_format(cf, srgb)?;
+        let block_bytes = cf.block_bytes();
+        let opaque = if !need_alpha_check {
+            false
+        } else if let Some(cached_opaque) = tex.opaque {
+            cached_opaque
+        } else {
+            cf.has_alpha_below_255(&first.data, first.width, first.height)
+                .is_ok_and(|has| !has)
+        };
+        let mut raw_upload_bytes = 0u64;
+        let mut total_staged = 0usize;
+        for mip in &tex.mips {
+            if mip.width == 0 || mip.height == 0 {
+                return None;
+            }
+            let expected = cf.expected_bytes(mip.width, mip.height).ok()?;
+            if mip.data.len() != expected {
+                return None;
+            }
+            raw_upload_bytes += mip.data.len() as u64;
+            let blocks_x = mip.width.div_ceil(4) as usize;
+            let blocks_y = mip.height.div_ceil(4) as usize;
+            let padded_bpr = align_up_usize(blocks_x * block_bytes, align_bpr);
+            total_staged = align_up_usize(total_staged, STAGING_OFFSET_ALIGN) + padded_bpr * blocks_y;
+        }
+        let mut staged_bytes = Vec::with_capacity(total_staged);
+        let mut mip_copies = Vec::with_capacity(tex.mips.len());
+        for (level, mip) in tex.mips.iter().enumerate() {
+            let aligned_off = align_up_usize(staged_bytes.len(), STAGING_OFFSET_ALIGN);
+            staged_bytes.resize(aligned_off, 0u8);
+            let blocks_x = mip.width.div_ceil(4) as usize;
+            let blocks_y = mip.height.div_ceil(4) as usize;
+            let unpadded_bpr = blocks_x * block_bytes;
+            let padded_bpr = align_up_usize(unpadded_bpr, align_bpr);
+            if unpadded_bpr == padded_bpr {
+                staged_bytes.extend_from_slice(&mip.data);
+            } else {
+                let row_pad = padded_bpr - unpadded_bpr;
+                for row in 0..blocks_y {
+                    let src_start = row * unpadded_bpr;
+                    staged_bytes.extend_from_slice(&mip.data[src_start..src_start + unpadded_bpr]);
+                    staged_bytes.resize(staged_bytes.len() + row_pad, 0u8);
+                }
+            }
+            mip_copies.push(StagedMipCopy {
+                mip_level: u32::try_from(level).ok()?,
+                rel_offset: aligned_off,
+                bytes_per_row: u32::try_from(padded_bpr).ok()?,
+                rows_per_image: u32::try_from(blocks_y).ok()?,
+                copy_width: (blocks_x as u32) * 4,
+                copy_height: (blocks_y as u32) * 4,
+            });
+        }
+        return Some(StagedTexture {
+            tex_id,
+            width: base_w,
+            height: base_h,
+            mip_level_count: u32::try_from(tex.mips.len()).ok()?,
+            format: wgpu_format,
+            opaque,
+            raw_upload_bytes,
+            staged_bytes,
+            mip_copies,
+        });
+    }
+
+    // RGBA8 path (native RGBA8, non-BC GPU fallback decode from BC1/BC3, or `luma_as_alpha`).
+    let mut rgba_mips: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(tex.mips.len());
+    for mip in tex.mips {
+        if mip.width == 0 || mip.height == 0 {
+            return None;
+        }
+        let mut rgba = match tex.format {
+            CachedTextureFormat::Rgba8 => {
+                CachedGpuTexture::validate_rgba_len(mip.width, mip.height, mip.data.len())?;
+                mip.data
+            }
+            CachedTextureFormat::Bc1 => {
+                CompressedFormat::Bc1.decode_rgba(&mip.data, mip.width, mip.height).ok()?
+            }
+            CachedTextureFormat::Bc3 => {
+                CompressedFormat::Bc3.decode_rgba(&mip.data, mip.width, mip.height).ok()?
+            }
+        };
+        if luma_as_alpha {
+            for px in rgba.chunks_exact_mut(4) {
+                let peak = px[0].max(px[1]).max(px[2]);
+                let soft_a = (f32::from(peak) * 0.65).round().clamp(0.0, 255.0) as u8;
+                px[0] = 255;
+                px[1] = 255;
+                px[2] = 255;
+                px[3] = soft_a;
+            }
+        }
+        rgba_mips.push((mip.width, mip.height, rgba));
+    }
+    let opaque = if luma_as_alpha || !need_alpha_check {
+        false
+    } else if let Some(cached_opaque) = tex.opaque {
+        cached_opaque
+    } else {
+        rgba_mips
+            .first()
+            .is_some_and(|(_, _, rgba)| rgba.chunks_exact(4).all(|p| p[3] == 255))
+    };
+    let mut raw_upload_bytes = 0u64;
+    let mut total_staged = 0usize;
+    for (w, h, rgba) in &rgba_mips {
+        raw_upload_bytes += rgba.len() as u64;
+        let padded_bpr = align_up_usize((*w as usize) * 4, align_bpr);
+        total_staged = align_up_usize(total_staged, STAGING_OFFSET_ALIGN) + padded_bpr * (*h as usize);
+    }
+    let mut staged_bytes = Vec::with_capacity(total_staged);
+    let mut mip_copies = Vec::with_capacity(rgba_mips.len());
+    for (level, (w, h, rgba)) in rgba_mips.into_iter().enumerate() {
+        let aligned_off = align_up_usize(staged_bytes.len(), STAGING_OFFSET_ALIGN);
+        staged_bytes.resize(aligned_off, 0u8);
+        let unpadded_bpr = (w as usize) * 4;
+        let padded_bpr = align_up_usize(unpadded_bpr, align_bpr);
+        if unpadded_bpr == padded_bpr {
+            staged_bytes.extend_from_slice(&rgba);
+        } else {
+            let row_pad = padded_bpr - unpadded_bpr;
+            for row in 0..(h as usize) {
+                let src_start = row * unpadded_bpr;
+                staged_bytes.extend_from_slice(&rgba[src_start..src_start + unpadded_bpr]);
+                staged_bytes.resize(staged_bytes.len() + row_pad, 0u8);
+            }
+        }
+        mip_copies.push(StagedMipCopy {
+            mip_level: u32::try_from(level).ok()?,
+            rel_offset: aligned_off,
+            bytes_per_row: u32::try_from(padded_bpr).ok()?,
+            rows_per_image: h,
+            copy_width: w,
+            copy_height: h,
+        });
+    }
+    let format = if srgb {
+        wgpu::TextureFormat::Rgba8UnormSrgb
+    } else {
+        wgpu::TextureFormat::Rgba8Unorm
+    };
+    Some(StagedTexture {
+        tex_id,
+        width: base_w,
+        height: base_h,
+        mip_level_count: u32::try_from(mip_copies.len()).ok()?,
+        format,
+        opaque,
+        raw_upload_bytes,
+        staged_bytes,
+        mip_copies,
+    })
+}
+
+/// Stages a batch of pending textures across CPU cores in parallel (`std::thread::scope`) and
+/// uploads them via batched `copy_buffer_to_texture` staging chunks (1 staging buffer + 1 command
+/// encoder submit per chunk instead of 1 staging buffer per mip level).
+fn flush_texture_batch(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    supports_bc: bool,
+    max_buffer: u64,
+    pending: &mut Vec<PendingTextureUpload>,
+    finished_views: &mut [Option<(wgpu::TextureView, bool)>],
+    upload: &mut UploadStats,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let batch = std::mem::take(pending);
+    let staged_list: Vec<Option<StagedTexture>> = if batch.len() >= 2 {
+        let worker_count = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(4)
+            .clamp(1, 8)
+            .min(batch.len());
+        let mut results: Vec<Option<StagedTexture>> = (0..batch.len()).map(|_| None).collect();
+        let chunk_size = batch.len().div_ceil(worker_count);
+        let mut jobs_iter = batch.into_iter();
+        let mut job_chunks: Vec<Vec<PendingTextureUpload>> = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let chunk: Vec<_> = jobs_iter.by_ref().take(chunk_size).collect();
+            if !chunk.is_empty() {
+                job_chunks.push(chunk);
+            }
+        }
+        std::thread::scope(|scope| {
+            let mut rest = results.as_mut_slice();
+            for chunk in job_chunks {
+                let (out_slice, tail) = rest.split_at_mut(chunk.len());
+                rest = tail;
+                scope.spawn(move || {
+                    for (slot, job) in out_slice.iter_mut().zip(chunk.into_iter()) {
+                        *slot = stage_one_texture(job, supports_bc);
+                    }
+                });
+            }
+        });
+        results
+    } else {
+        batch
+            .into_iter()
+            .map(|job| stage_one_texture(job, supports_bc))
+            .collect()
+    };
+
+    let staged_ok: Vec<StagedTexture> = staged_list.into_iter().flatten().collect();
+    if staged_ok.is_empty() {
+        return;
+    }
+
+    let chunk_limit = max_buffer.min(TEXTURE_STAGING_BATCH_BYTES as u64) as usize;
+    let mut idx = 0usize;
+    while idx < staged_ok.len() {
+        // Group consecutive staged textures whose combined aligned bytes fit inside `chunk_limit`.
+        let start = idx;
+        let mut total_bytes = 0usize;
+        let mut offsets = Vec::new();
+        while idx < staged_ok.len() {
+            let item = &staged_ok[idx];
+            let aligned_base = align_up_usize(total_bytes, STAGING_OFFSET_ALIGN);
+            let next_total = aligned_base.saturating_add(item.staged_bytes.len());
+            if !offsets.is_empty() && next_total > chunk_limit {
+                break;
+            }
+            if offsets.is_empty() && (next_total as u64) > max_buffer {
+                // Single texture exceeds max_buffer_size; fall back cleanly to queue.write_texture per mip.
+                let texture = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("scene texture"),
+                    size: wgpu::Extent3d {
+                        width: item.width,
+                        height: item.height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: item.mip_level_count,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: item.format,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                for mc in &item.mip_copies {
+                    let mip_bytes = (mc.bytes_per_row as usize) * (mc.rows_per_image as usize);
+                    queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &texture,
+                            mip_level: mc.mip_level,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        &item.staged_bytes[mc.rel_offset..mc.rel_offset + mip_bytes],
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(mc.bytes_per_row),
+                            rows_per_image: Some(mc.rows_per_image),
+                        },
+                        wgpu::Extent3d {
+                            width: mc.copy_width,
+                            height: mc.copy_height,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                }
+                upload.texture_bytes += item.raw_upload_bytes;
+                upload.textures += 1;
+                finished_views[item.tex_id] =
+                    Some((texture.create_view(&Default::default()), item.opaque));
+                idx += 1;
+                break;
+            }
+            offsets.push(aligned_base);
+            total_bytes = next_total;
+            idx += 1;
+        }
+        if offsets.is_empty() {
+            continue;
+        }
+        let buf_size = align_up_usize(total_bytes.max(4), wgpu::COPY_BUFFER_ALIGNMENT as usize) as u64;
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("texture upload staging"),
+            size: buf_size,
+            usage: wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: true,
+        });
+        {
+            let mut mapped = staging
+                .get_mapped_range_mut(..)
+                .expect("mapped staging buffer");
+            for (item, &base) in staged_ok[start..start + offsets.len()].iter().zip(&offsets) {
+                mapped
+                    .slice(base..base + item.staged_bytes.len())
+                    .copy_from_slice(&item.staged_bytes);
+            }
+        }
+        staging.unmap();
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("batched texture upload"),
+        });
+        for (item, &base) in staged_ok[start..start + offsets.len()].iter().zip(&offsets) {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("scene texture"),
+                size: wgpu::Extent3d {
+                    width: item.width,
+                    height: item.height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: item.mip_level_count,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: item.format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            for mc in &item.mip_copies {
+                encoder.copy_buffer_to_texture(
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &staging,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: (base + mc.rel_offset) as u64,
+                            bytes_per_row: Some(mc.bytes_per_row),
+                            rows_per_image: Some(mc.rows_per_image),
+                        },
+                    },
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &texture,
+                        mip_level: mc.mip_level,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::Extent3d {
+                        width: mc.copy_width,
+                        height: mc.copy_height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+            upload.texture_bytes += item.raw_upload_bytes;
+            upload.textures += 1;
+            finished_views[item.tex_id] =
+                Some((texture.create_view(&Default::default()), item.opaque));
+        }
+        queue.submit([encoder.finish()]);
+    }
+}
+
+struct ArenaPlacement {
+    item_idx: usize,
+    offset: usize,
+    len: usize,
+}
+
+struct ArenaChunkPlan {
+    total_bytes: usize,
+    placements: Vec<ArenaPlacement>,
+}
+
+/// Plans deterministic 16-byte-aligned byte slices across one or more arena chunks bounded by
+/// `chunk_limit` (always `<= max_buffer`).
+fn plan_arena_chunks(
+    lengths: &[usize],
+    chunk_limit: u64,
+) -> (Vec<ArenaChunkPlan>, Vec<ArenaSlice>) {
+    let limit = usize::try_from(chunk_limit).unwrap_or(usize::MAX).max(16);
+    let mut chunks: Vec<ArenaChunkPlan> = Vec::new();
+    let mut slices: Vec<ArenaSlice> = Vec::with_capacity(lengths.len());
+    for (item_idx, &len) in lengths.iter().enumerate() {
+        if len == 0 {
+            slices.push(ArenaSlice {
+                arena: 0,
+                range: 0..0,
+            });
+            continue;
+        }
+        let need_new = match chunks.last() {
+            None => true,
+            Some(last) => {
+                let off = align_up_usize(last.total_bytes, ARENA_SLICE_ALIGN as usize);
+                off.saturating_add(len) > limit
+            }
+        };
+        if need_new {
+            chunks.push(ArenaChunkPlan {
+                total_bytes: 0,
+                placements: Vec::new(),
+            });
+        }
+        let arena_idx = chunks.len() - 1;
+        let chunk = chunks.last_mut().expect("chunk exists");
+        let off = align_up_usize(chunk.total_bytes, ARENA_SLICE_ALIGN as usize);
+        chunk.placements.push(ArenaPlacement {
+            item_idx,
+            offset: off,
+            len,
+        });
+        chunk.total_bytes = off + len;
+        slices.push(ArenaSlice {
+            arena: arena_idx,
+            range: (off as u64)..((off + len) as u64),
+        });
+    }
+    (chunks, slices)
+}
+
+/// Packs one [`ArenaChunkPlan`] in parallel across disjoint mutable sub-slices using
+/// `std::thread::scope` (zero `unsafe`, zero intermediate `Vec<u8>` allocations, deterministic
+/// byte output).
+fn pack_arena_chunk_parallel<F>(plan: &ArenaChunkPlan, pack_item: F) -> Vec<u8>
+where
+    F: Fn(usize, &mut [u8]) + Sync,
+{
+    let mut buf = vec![0u8; plan.total_bytes];
+    if plan.placements.is_empty() {
+        return buf;
+    }
+    let worker_count = if plan.placements.len() >= 8 && plan.total_bytes >= 64 * 1024 {
+        std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(4)
+            .clamp(1, 8)
+            .min(plan.placements.len())
+    } else {
+        usize::from(true)
+    };
+    if worker_count <= 1 {
+        for p in &plan.placements {
+            pack_item(p.item_idx, &mut buf[p.offset..p.offset + p.len]);
+        }
+        return buf;
+    }
+    let chunk_items = plan.placements.len().div_ceil(worker_count);
+    let mut remaining = buf.as_mut_slice();
+    let mut base_offset = 0usize;
+    let mut tasks: Vec<(usize, &mut [u8], &[ArenaPlacement])> = Vec::with_capacity(worker_count);
+    for group in plan.placements.chunks(chunk_items) {
+        let group_end = group.last().map_or(base_offset, |p| p.offset + p.len);
+        let take = group_end - base_offset;
+        let (head, tail) = remaining.split_at_mut(take);
+        tasks.push((base_offset, head, group));
+        remaining = tail;
+        base_offset = group_end;
+    }
+    std::thread::scope(|scope| {
+        let pack_ref = &pack_item;
+        for (slice_base, slice, group) in tasks {
+            scope.spawn(move || {
+                for p in group {
+                    let rel = p.offset - slice_base;
+                    pack_ref(p.item_idx, &mut slice[rel..rel + p.len]);
+                }
+            });
+        }
+    });
+    buf
 }
 
 struct GpuBatch {
@@ -3511,11 +5096,19 @@ pub struct SceneRenderer {
     sky_time_of_day: Option<f32>,
     material_groups: Vec<wgpu::BindGroup>,
     default_group: wgpu::BindGroup,
+    /// Deduplicated lighting bind groups referenced via `lighting_slot_group`.
     lighting_groups: Vec<wgpu::BindGroup>,
+    /// By lighting slot: index into `lighting_groups`.
+    lighting_slot_group: Vec<u32>,
     default_lighting: wgpu::BindGroup,
-    /// By lighting slot: a per-vertex light map's samples.
-    vertex_lights: Vec<Option<wgpu::Buffer>>,
+    /// Merged GPU arena buffers holding per-vertex light map / `OverrideVertexColors` streams.
+    vertex_light_arenas: Vec<wgpu::Buffer>,
+    /// By lighting slot: sub-slice inside `vertex_light_arenas`.
+    vertex_lights: Vec<Option<ArenaSlice>>,
     zero_light: wgpu::Buffer,
+    /// Merged GPU arena buffers holding static mesh vertices and indices.
+    vertex_arenas: Vec<wgpu::Buffer>,
+    index_arenas: Vec<wgpu::Buffer>,
     meshes: Vec<GpuMesh>,
     instances: Option<wgpu::Buffer>,
     dynamic_instances: DetMap<ExportKey, Vec<DynamicInstanceSlot>>,
@@ -3532,10 +5125,6 @@ pub struct SceneRenderer {
     last_state_binds: StateBindStats,
     pub upload: UploadStats,
 }
-
-/// Texture views by (object path, sRGB), each decoded once, with whether every texel of the largest uploaded level
-/// has alpha 255: `None` when it failed.
-type Uploaded = DetMap<(String, bool), Option<(wgpu::TextureView, bool)>>;
 
 /// Resolves one BSP batch's diffuse texture, optional normal map, and linear tint through `textures` using
 /// pre-resolved [`BspMaterialPaths`] (lane V4 wiring; UNVERIFIED).
@@ -3589,6 +5178,59 @@ impl SceneRenderer {
         lighting: Lighting,
         textures: &mut dyn FnMut(&str) -> Result<GpuTexture, String>,
     ) -> Result<SceneRenderer, String> {
+        let default_cache = GpuTextureDiskCache::default_dir().and_then(|dir| {
+            let stamps = GpuTextureDiskCache::discover_install_source_stamps();
+            (!stamps.is_empty()).then(|| (GpuTextureDiskCache::at_dir(dir), stamps))
+        });
+        let cache_arg = default_cache
+            .as_ref()
+            .map(|(cache, stamps)| (cache, stamps.as_slice()));
+        Self::new_with_gpu_textures_cached(
+            device, queue, format, plan, lighting, textures, cache_arg, None, false,
+        )
+    }
+
+    /// Uploads `plan` like [`SceneRenderer::new_with_gpu_textures`] using an explicit
+    /// [`GpuTextureDiskCache`] + source-file manifest `(cache, stamps)` and optional
+    /// [`DeviceRenderCache`] (used by tests and warm multi-map launchers; strict
+    /// `(path, len, mtime)` + checksum validation).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_gpu_textures_with_cache(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        plan: &DrawPlan,
+        lighting: Lighting,
+        textures: &mut dyn FnMut(&str) -> Result<GpuTexture, String>,
+        cache: &GpuTextureDiskCache,
+        stamps: &[SourceFileStamp],
+        device_cache: Option<&DeviceRenderCache>,
+    ) -> Result<SceneRenderer, String> {
+        Self::new_with_gpu_textures_cached(
+            device,
+            queue,
+            format,
+            plan,
+            lighting,
+            textures,
+            Some((cache, stamps)),
+            device_cache,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_gpu_textures_cached(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        plan: &DrawPlan,
+        lighting: Lighting,
+        textures: &mut dyn FnMut(&str) -> Result<GpuTexture, String>,
+        disk_cache: Option<(&GpuTextureDiskCache, &[SourceFileStamp])>,
+        device_cache: Option<&DeviceRenderCache>,
+        persist_inline_textures: bool,
+    ) -> Result<SceneRenderer, String> {
         if capture_order(format).is_none() {
             return Err(format!(
                 "the renderer draws into 8-bit RGBA or BGRA targets, not {format:?}"
@@ -3604,233 +5246,64 @@ impl SceneRenderer {
                 Ok(())
             }
         };
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("scene shader"),
-            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
-        });
-        let uniform = |binding, visibility| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        };
-        let texture_entry = |binding| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
-        };
-        let globals_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("globals"),
-            entries: &[
-                uniform(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
-                uniform(1, wgpu::ShaderStages::FRAGMENT),
-            ],
-        });
-        let material_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("material"),
-            entries: &[
-                texture_entry(0),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                texture_entry(2),
-                uniform(3, wgpu::ShaderStages::FRAGMENT),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                texture_entry(5),
-                texture_entry(6),
-                texture_entry(7),
-            ],
-        });
-        let lighting_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("lighting"),
-            entries: &[
-                texture_entry(0),
-                texture_entry(1),
-                texture_entry(2),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("scene"),
-            bind_group_layouts: &[
-                Some(&globals_layout),
-                Some(&material_layout),
-                Some(&lighting_layout),
-            ],
-            immediate_size: 0,
-        });
-        let depth_prepass_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("scene depth prepass"),
-                bind_group_layouts: &[Some(&globals_layout)],
-                immediate_size: 0,
-            });
-        let depth_prepass_pipeline = |two_sided: bool, mirrored: bool| {
-            let front_face = if mirrored {
-                MIRRORED_FRONT_FACE
-            } else {
-                FRONT_FACE
-            };
-            let cull_mode = (!two_sided).then_some(wgpu::Face::Back);
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("scene depth prepass"),
-                layout: Some(&depth_prepass_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_depth_prepass"),
-                    compilation_options: Default::default(),
-                    buffers: &[
-                        Some(wgpu::VertexBufferLayout {
-                            array_stride: VERTEX_BYTES as u64,
-                            step_mode: wgpu::VertexStepMode::Vertex,
-                            attributes: &wgpu::vertex_attr_array![0 => Float32x3],
-                        }),
-                        Some(wgpu::VertexBufferLayout {
-                            array_stride: INSTANCE_BYTES,
-                            step_mode: wgpu::VertexStepMode::Instance,
-                            attributes: &wgpu::vertex_attr_array![
-                                3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4
-                            ],
-                        }),
-                    ],
-                },
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    front_face,
-                    cull_mode,
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(true),
-                    depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
-                multisample: Default::default(),
-                fragment: None,
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        let pipeline = |pass: Pass, two_sided: bool, mirrored: bool| {
-            let front_face = if mirrored {
-                MIRRORED_FRONT_FACE
-            } else {
-                FRONT_FACE
-            };
-            let cull_mode = (!two_sided && pass != Pass::Sky).then_some(wgpu::Face::Back);
-            let blend = match pass {
-                Pass::Sky | Pass::Opaque | Pass::Masked => wgpu::BlendState::REPLACE,
-                Pass::Translucent => wgpu::BlendState::ALPHA_BLENDING,
-                Pass::Additive => wgpu::BlendState {
-                    color: wgpu::BlendComponent {
-                        src_factor: wgpu::BlendFactor::One,
-                        dst_factor: wgpu::BlendFactor::One,
-                        operation: wgpu::BlendOperation::Add,
-                    },
-                    alpha: wgpu::BlendComponent::OVER,
-                },
-                Pass::Modulate => wgpu::BlendState {
-                    color: wgpu::BlendComponent {
-                        src_factor: wgpu::BlendFactor::Dst,
-                        dst_factor: wgpu::BlendFactor::Zero,
-                        operation: wgpu::BlendOperation::Add,
-                    },
-                    alpha: wgpu::BlendComponent::OVER,
-                },
-            };
-            // Opaque geometry runs a vertex-only reverse-Z depth pre-pass first, so the main color
-            // pass tests `Equal` with depth writes disabled (zero fragment overdraw via hardware
-            // Early-Z). Alpha-tested masked geometry tests `GreaterEqual` and writes depth for
-            // non-discarded fragments; sky draws first with `Always` and no depth write so sky
-            // pixels keep `depth == 0.0` for post-process/ink sky bypass.
-            let (write, compare) = match pass {
-                Pass::Opaque => (false, wgpu::CompareFunction::Equal),
-                Pass::Masked => (true, wgpu::CompareFunction::GreaterEqual),
-                Pass::Sky => (false, wgpu::CompareFunction::Always),
-                _ => (false, wgpu::CompareFunction::GreaterEqual),
-            };
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("scene"),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_main"),
-                    compilation_options: Default::default(),
-                    buffers: &[
-                        Some(wgpu::VertexBufferLayout {
-                            array_stride: VERTEX_BYTES as u64,
-                            step_mode: wgpu::VertexStepMode::Vertex,
-                            attributes: &wgpu::vertex_attr_array![
-                                0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 10 => Float32x2
-                            ],
-                        }),
-                        Some(wgpu::VertexBufferLayout {
-                            array_stride: INSTANCE_BYTES,
-                            step_mode: wgpu::VertexStepMode::Instance,
-                            attributes: &wgpu::vertex_attr_array![
-                                3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4,
-                                7 => Float32x4, 8 => Float32x4, 9 => Float32x4,
-                                11 => Float32x4, 12 => Float32x4, 13 => Float32x4, 14 => Float32x4
-                            ],
-                        }),
-                        Some(wgpu::VertexBufferLayout {
-                            array_stride: VERTEX_LIGHT_BYTES,
-                            step_mode: wgpu::VertexStepMode::Vertex,
-                            attributes: &wgpu::vertex_attr_array![15 => Uint32x4],
-                        }),
-                    ],
-                },
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    front_face,
-                    cull_mode,
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(write),
-                    depth_compare: Some(compare),
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
-                multisample: Default::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("fs_main"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: SCENE_HDR_FORMAT,
-                        blend: Some(blend),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
+
+        // Pre-validate mesh vertex/index byte sizes before allocating GPU resources (preserves exact error checks).
+        let mut mesh_v_lens = Vec::with_capacity(plan.meshes.len());
+        let mut mesh_i_lens = Vec::with_capacity(plan.meshes.len());
+        let mut total_vertex_bytes = 0u64;
+        let mut total_index_bytes = 0u64;
+        for m in &plan.meshes {
+            let v_bytes = (m.vertices.len() as u64)
+                .checked_mul(VERTEX_BYTES as u64)
+                .ok_or("vertices size overflows")?;
+            let i_bytes = (m.indices.len() as u64)
+                .checked_mul(4)
+                .ok_or("indices size overflows")?;
+            fits("vertices", v_bytes)?;
+            fits("indices", i_bytes)?;
+            total_vertex_bytes += v_bytes;
+            total_index_bytes += i_bytes;
+            mesh_v_lens.push(v_bytes as usize);
+            mesh_i_lens.push(i_bytes as usize);
+        }
+
+        // Pre-validate per-vertex lightmap streams and longest mesh zero-light buffer.
+        let mut vlight_lens = Vec::with_capacity(plan.lightings.len());
+        let mut total_vertex_light_bytes = 0u64;
+        for l in &plan.lightings {
+            let count = l
+                .samples
+                .as_deref()
+                .map_or(0, |s| s.len())
+                .max(l.override_colors.as_deref().map_or(0, |c| c.len()));
+            let bytes = (count as u64)
+                .checked_mul(VERTEX_LIGHT_BYTES)
+                .ok_or("vertex light buffer size overflows")?;
+            fits("vertex light", bytes)?;
+            total_vertex_light_bytes += bytes;
+            vlight_lens.push(bytes as usize);
+        }
+        let longest = plan
+            .meshes
+            .iter()
+            .map(|m| m.vertices.len())
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let zero_bytes = (longest as u64)
+            .checked_mul(VERTEX_LIGHT_BYTES)
+            .ok_or("the zero light buffer's size overflows")?;
+        fits("the zero light buffer", zero_bytes)?;
+
+        // Reuse shared WGSL shader module, bind group layouts, pipeline layouts, samplers, and 1x1
+        // fallback textures via explicit `DeviceRenderCache` or active `Gpu` session ID (compiled
+        // ONCE per device session without ever colliding across separate `wgpu::Instance` hubs).
+        let shared = if let Some(explicit) = device_cache {
+            Arc::clone(&explicit.0)
+        } else if let Some(session_id) = crate::app::attaching_gpu_session_id() {
+            SharedDeviceResources::get_or_create_for_session(session_id, device, queue)
+        } else {
+            Arc::new(SharedDeviceResources::create(device, queue))
         };
 
         let globals = device.create_buffer(&wgpu::BufferDescriptor {
@@ -3847,7 +5320,7 @@ impl SceneRenderer {
         });
         let globals_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("globals"),
-            layout: &globals_layout,
+            layout: &shared.globals_layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -3859,219 +5332,139 @@ impl SceneRenderer {
                 },
             ],
         });
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("material"),
-            address_mode_u: wgpu::AddressMode::Repeat,
-            address_mode_v: wgpu::AddressMode::Repeat,
-            address_mode_w: wgpu::AddressMode::Repeat,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            anisotropy_clamp: 8,
-            ..Default::default()
-        });
-        let strip_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("sky strip"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            ..Default::default()
-        });
-        let group = |colour: &wgpu::TextureView,
-                     data: &wgpu::TextureView,
-                     normal: &wgpu::TextureView,
-                     emissive: &wgpu::TextureView,
-                     specular: &wgpu::TextureView,
-                     params: &[u8]| {
-            let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("material"),
-                contents: params,
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("material"),
-                layout: &material_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(colour),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(data),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::Sampler(&strip_sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: wgpu::BindingResource::TextureView(normal),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 6,
-                        resource: wgpu::BindingResource::TextureView(emissive),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 7,
-                        resource: wgpu::BindingResource::TextureView(specular),
-                    },
-                ],
-            })
-        };
 
         let mut upload = UploadStats::default();
-        let grey =
-            upload_rgba(device, queue, &[(1, 1, &GREY[..])], true).create_view(&Default::default());
-        let white = upload_rgba(device, queue, &[(1, 1, &[255, 255, 255, 255][..])], true)
-            .create_view(&Default::default());
-        let white_linear = upload_rgba(device, queue, &[(1, 1, &[255, 255, 255, 255][..])], false)
-            .create_view(&Default::default());
-        let black_srgb = upload_rgba(device, queue, &[(1, 1, &[0, 0, 0, 255][..])], true)
-            .create_view(&Default::default());
-        let flat_normal = upload_rgba(device, queue, &[(1, 1, &FLAT_NORMAL[..])], false)
-            .create_view(&Default::default());
-        let default_group = group(
-            &grey,
-            &grey,
-            &flat_normal,
-            &black_srgb,
-            &white_linear,
-            &material_bytes(None, Pass::Opaque, 0.0, [0.0; 3], false),
-        );
         let max_dimension = device.limits().max_texture_dimension_2d;
         let supports_bc = device
             .features()
             .contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
-        let mut uploaded: Uploaded = DetMap::new();
-        // Decodes and uploads `path` once per colour space (and optional radial luma-as-alpha
-        // conversion for translucent `Round_Sphere_Dif` fogsheets); `None` when it fails.
-        let mut fetch_with_mode = |path: &str,
-                                   srgb: bool,
-                                   luma_as_alpha: bool,
-                                   upload: &mut UploadStats|
-         -> Option<(wgpu::TextureView, bool)> {
-            let key = if luma_as_alpha {
-                (format!("{path}#luma_alpha"), srgb)
-            } else {
-                (path.to_string(), srgb)
-            };
-            if let Some(view) = uploaded.get(&key) {
-                return view.clone();
-            }
-            let upload_rgba_asset =
-                |t: &TextureAsset, upload: &mut UploadStats| -> Option<(wgpu::TextureView, bool)> {
-                    let chain = mip_chain(t, max_dimension);
-                    if chain.is_empty() {
-                        return None;
-                    }
-                    if luma_as_alpha {
-                        let converted: Vec<(u32, u32, Vec<u8>)> = chain
-                            .iter()
-                            .map(|&i| {
-                                let m = &t.mips[i];
-                                let mut buf = Vec::with_capacity(m.rgba.len());
-                                for px in m.rgba.chunks_exact(4) {
-                                    let peak = px[0].max(px[1]).max(px[2]);
-                                    let soft_a = (f32::from(peak) * 0.65).round().clamp(0.0, 255.0) as u8;
-                                    buf.extend_from_slice(&[255, 255, 255, soft_a]);
-                                }
-                                (m.width, m.height, buf)
-                            })
-                            .collect();
-                        let levels: Vec<(u32, u32, &[u8])> = converted
-                            .iter()
-                            .map(|(w, h, b)| (*w, *h, b.as_slice()))
-                            .collect();
-                        upload.texture_bytes += levels.iter().map(|l| l.2.len() as u64).sum::<u64>();
-                        upload.textures += 1;
-                        return Some((
-                            upload_rgba(device, queue, &levels, srgb).create_view(&Default::default()),
-                            false,
-                        ));
-                    }
-                    let levels: Vec<(u32, u32, &[u8])> = chain
-                        .iter()
-                        .map(|&i| (t.mips[i].width, t.mips[i].height, t.mips[i].rgba.as_slice()))
-                        .collect();
-                    upload.texture_bytes += levels.iter().map(|l| l.2.len() as u64).sum::<u64>();
-                    upload.textures += 1;
-                    let opaque = levels
-                        .first()
-                        .is_some_and(|l| l.2.chunks_exact(4).all(|p| p[3] == 255));
-                    Some((
-                        upload_rgba(device, queue, &levels, srgb).create_view(&Default::default()),
-                        opaque,
-                    ))
-                };
-            let view = match textures(path).ok() {
-                Some(GpuTexture::Compressed(compressed)) if supports_bc && !luma_as_alpha => {
-                    let chain = bc_mip_chain(&compressed, max_dimension);
-                    if !chain.is_empty()
-                        && let Some(wgpu_format) = wgpu_bc_format(compressed.format, srgb)
-                    {
-                        let levels: Vec<(u32, u32, &[u8])> = chain
-                            .iter()
-                            .map(|&i| {
-                                (
-                                    compressed.mips[i].width,
-                                    compressed.mips[i].height,
-                                    compressed.mips[i].data.as_slice(),
-                                )
-                            })
-                            .collect();
-                        let opaque = levels.first().is_some_and(|&(w, h, data)| {
-                            compressed
-                                .format
-                                .has_alpha_below_255(data, w, h)
-                                .is_ok_and(|has| !has)
-                        });
-                        upload.texture_bytes +=
-                            levels.iter().map(|l| l.2.len() as u64).sum::<u64>();
-                        upload.textures += 1;
-                        Some((
-                            upload_bc(device, queue, compressed.format, wgpu_format, &levels)
-                                .create_view(&Default::default()),
-                            opaque,
-                        ))
-                    } else {
-                        compressed
-                            .to_rgba()
-                            .ok()
-                            .and_then(|t| upload_rgba_asset(&t, upload))
-                    }
+
+        // Pre-scan translucent non-grafitto slots so opaque-alpha checks only run on textures that
+        // actually need `translucent_without_alpha` (~5% of textures instead of all 394).
+        let mut translucent_paths: DetSet<&str> = DetSet::new();
+        for slot in &plan.slots {
+            if Pass::of(Some(slot)) == Pass::Translucent
+                && !crate::material::is_grafitto_decal_slot(&slot.path)
+            {
+                for c in &slot.diffuse {
+                    translucent_paths.insert(c.path.as_str());
                 }
-                Some(GpuTexture::Rgba(t)) => upload_rgba_asset(&t, upload),
-                Some(other) => other
-                    .to_rgba()
-                    .ok()
-                    .and_then(|t| upload_rgba_asset(&t, upload)),
-                None => None,
-            };
-            if view.is_none() {
-                upload.textures_failed += 1;
             }
-            uploaded.insert(key, view.clone());
-            view
+        }
+
+        // Load warm on-disk pre-decoded texture/lightmap pack when enabled and manifest-verified.
+        let pack_key = disk_cache.map(|_| GpuTextureDiskCache::plan_pack_key(plan));
+        let mut warm_pack: Option<DetMap<String, CachedGpuTexture>> =
+            match (disk_cache, pack_key.as_deref()) {
+                (Some((cache, stamps)), Some(key)) => cache.load_pack(key, stamps),
+                _ => None,
+            };
+        let cache_was_hit = warm_pack.is_some();
+        let mut to_persist: DetMap<String, CachedGpuTexture> = DetMap::new();
+        let mut saw_tfc_texture = false;
+
+        // Resolve unique `(path, srgb, luma_as_alpha)` uploads and flush them in bounded parallel
+        // staging batches (~24 MiB) via `copy_buffer_to_texture` (eliminating ~3,800 individual
+        // StagingBuffer allocations from `queue.write_texture`).
+        let mut tex_key_to_id: DetMap<(String, bool, bool), Option<usize>> = DetMap::new();
+        let mut finished_views: Vec<Option<(wgpu::TextureView, bool)>> = Vec::new();
+        let mut pending_batch: Vec<PendingTextureUpload> = Vec::new();
+        let mut pending_batch_bytes: usize = 0;
+
+        let mut resolve_tex = |path: &str,
+                               srgb: bool,
+                               luma_as_alpha: bool,
+                               upload: &mut UploadStats,
+                               finished_views: &mut Vec<Option<(wgpu::TextureView, bool)>>,
+                               pending_batch: &mut Vec<PendingTextureUpload>,
+                               pending_batch_bytes: &mut usize|
+         -> Option<usize> {
+            let key = (path.to_string(), srgb, luma_as_alpha);
+            if let Some(existing) = tex_key_to_id.get(&key) {
+                return *existing;
+            }
+            let fetched: Option<(CachedGpuTexture, bool)> = if let Some(cached) =
+                warm_pack.as_mut().and_then(|m| m.get(path).cloned())
+            {
+                Some((cached, true))
+            } else {
+                textures(path).ok().and_then(|gpu_tex| {
+                    CachedGpuTexture::from_gpu_texture(
+                        gpu_tex,
+                        max_dimension,
+                        supports_bc && !luma_as_alpha,
+                    )
+                })
+            };
+            let Some((cached_tex, from_tfc)) = fetched else {
+                upload.textures_failed += 1;
+                tex_key_to_id.insert(key, None);
+                return None;
+            };
+            if from_tfc {
+                saw_tfc_texture = true;
+            }
+            if disk_cache.is_some()
+                && !cache_was_hit
+                && (persist_inline_textures || from_tfc)
+                && !to_persist.contains_key(path)
+            {
+                to_persist.insert(path.to_string(), cached_tex.clone());
+            }
+            let tex_id = finished_views.len();
+            finished_views.push(None);
+            let need_alpha_check = !luma_as_alpha && translucent_paths.contains(path);
+            let payload_bytes = cached_tex.total_payload_bytes();
+            pending_batch.push(PendingTextureUpload {
+                tex_id,
+                tex: cached_tex,
+                srgb,
+                luma_as_alpha,
+                need_alpha_check,
+            });
+            *pending_batch_bytes += payload_bytes;
+            tex_key_to_id.insert(key, Some(tex_id));
+            if *pending_batch_bytes >= TEXTURE_STAGING_BATCH_BYTES {
+                flush_texture_batch(
+                    device,
+                    queue,
+                    supports_bc,
+                    max_buffer,
+                    pending_batch,
+                    finished_views,
+                    upload,
+                );
+                *pending_batch_bytes = 0;
+            }
+            Some(tex_id)
         };
-        let mut material_groups = Vec::with_capacity(plan.slots.len());
+
+        #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+        enum TexRef {
+            Grey,
+            White,
+            WhiteLinear,
+            BlackSrgb,
+            FlatNormal,
+            Uploaded(usize),
+        }
+
+        struct PendingMaterialSlot {
+            colour: TexRef,
+            data: TexRef,
+            normal: TexRef,
+            emissive: TexRef,
+            specular: TexRef,
+            params: Vec<u8>,
+            check_translucent_opaque: Option<usize>,
+            pre_skipped: bool,
+        }
+
+        let mut pending_slots: Vec<PendingMaterialSlot> = Vec::with_capacity(plan.slots.len());
         let mut sky_complete = Vec::with_capacity(plan.slots.len());
-        let mut skipped = vec![false; plan.slots.len()];
-        for (index, slot) in plan.slots.iter().enumerate() {
+        for slot in &plan.slots {
             let pass = Pass::of(Some(slot));
             if let Some(sky) = &slot.sky {
-                // The strip is colour (sRGB), the clouds are data (linear), as the sky record samples them.
                 let params = material_bytes_with_sky_time_of_day(
                     Some(slot),
                     pass,
@@ -4080,32 +5473,47 @@ impl SceneRenderer {
                     false,
                     lighting.sky_time_of_day(),
                 );
-                let strip = fetch_with_mode(&sky.strip, true, false, &mut upload);
-                let clouds = fetch_with_mode(&sky.clouds, false, false, &mut upload);
+                let strip = resolve_tex(
+                    &sky.strip,
+                    true,
+                    false,
+                    &mut upload,
+                    &mut finished_views,
+                    &mut pending_batch,
+                    &mut pending_batch_bytes,
+                );
+                let clouds = resolve_tex(
+                    &sky.clouds,
+                    false,
+                    false,
+                    &mut upload,
+                    &mut finished_views,
+                    &mut pending_batch,
+                    &mut pending_batch_bytes,
+                );
                 sky_complete.push(strip.is_some() && clouds.is_some());
-                let strip = strip.map_or_else(|| grey.clone(), |s| s.0);
-                let clouds = clouds.map_or_else(|| grey.clone(), |c| c.0);
-                material_groups.push(group(
-                    &strip,
-                    &clouds,
-                    &flat_normal,
-                    &black_srgb,
-                    &white_linear,
-                    &params,
-                ));
+                pending_slots.push(PendingMaterialSlot {
+                    colour: strip.map_or(TexRef::Grey, TexRef::Uploaded),
+                    data: clouds.map_or(TexRef::Grey, TexRef::Uploaded),
+                    normal: TexRef::FlatNormal,
+                    emissive: TexRef::BlackSrgb,
+                    specular: TexRef::WhiteLinear,
+                    params,
+                    check_translucent_opaque: None,
+                    pre_skipped: false,
+                });
                 continue;
             }
             sky_complete.push(false);
 
-            // Resolve first usable non-stub tangent-space normal map (linear Rgba8Unorm); flat fallback disables perturbation.
             let non_stub_normals: Vec<_> = slot
                 .normal_candidates
                 .iter()
                 .filter(|c| !c.stub)
                 .cloned()
                 .collect();
-            let (normal_view, normal_strength) = if non_stub_normals.is_empty() {
-                (flat_normal.clone(), 0.0f32)
+            let (normal_ref, normal_strength) = if non_stub_normals.is_empty() {
+                (TexRef::FlatNormal, 0.0f32)
             } else {
                 let mut failed_nrm: Vec<String> = Vec::new();
                 let picked_nrm = loop {
@@ -4115,25 +5523,28 @@ impl SceneRenderer {
                         break None;
                     };
                     let path = pick.path.clone();
-                    match fetch_with_mode(&path, false, false, &mut upload) {
-                        Some((view, _)) => break Some(view),
+                    match resolve_tex(
+                        &path,
+                        false,
+                        false,
+                        &mut upload,
+                        &mut finished_views,
+                        &mut pending_batch,
+                        &mut pending_batch_bytes,
+                    ) {
+                        Some(id) => break Some(id),
                         None => failed_nrm.push(path),
                     }
                 };
                 match picked_nrm {
-                    Some(view) => {
+                    Some(id) => {
                         upload.normal_maps += 1;
-                        (view, 1.0f32)
+                        (TexRef::Uploaded(id), 1.0f32)
                     }
-                    None => (flat_normal.clone(), 0.0f32),
+                    None => (TexRef::FlatNormal, 0.0f32),
                 }
             };
 
-            // Resolve first usable non-stub emissive texture (sRGB); white fallback when emissive_color is set
-            // with zero emissive candidates (inspected constant/unlit recipes) OR on `Master_Switch` glowing
-            // dome slots (`Mati_Button_GreenGlow` / `Mati_Button_RedGlow` / `Mati_ButtonGlow`) whose cooked
-            // `p_emissive` parameter stays `StubBlack_Gray` while `sw_Emissive` / `sw_Glow` drives constant glow;
-            // black fallback otherwise.
             let sanitized_emissive = sanitize_rgb(slot.emissive_color, [0.0; 3]);
             let has_emissive_color = sanitized_emissive.iter().any(|&c| c > 0.0);
             let non_stub_emissive: Vec<_> = slot
@@ -4144,14 +5555,14 @@ impl SceneRenderer {
                 .collect();
             let allow_constant_over_stub =
                 crate::material::is_switch_dome_emissive_slot(&slot.path);
-            let (emissive_view, effective_emissive_color) = if !has_emissive_color {
-                (black_srgb.clone(), [0.0; 3])
+            let (emissive_ref, effective_emissive_color) = if !has_emissive_color {
+                (TexRef::BlackSrgb, [0.0; 3])
             } else if slot.emissive_candidates.is_empty()
                 || (non_stub_emissive.is_empty() && allow_constant_over_stub)
             {
-                (white.clone(), sanitized_emissive)
+                (TexRef::White, sanitized_emissive)
             } else if non_stub_emissive.is_empty() {
-                (black_srgb.clone(), [0.0; 3])
+                (TexRef::BlackSrgb, [0.0; 3])
             } else {
                 let mut failed_emis: Vec<String> = Vec::new();
                 let picked_emis = loop {
@@ -4161,30 +5572,36 @@ impl SceneRenderer {
                         break None;
                     };
                     let path = pick.path.clone();
-                    match fetch_with_mode(&path, true, false, &mut upload) {
-                        Some((view, _)) => break Some(view),
+                    match resolve_tex(
+                        &path,
+                        true,
+                        false,
+                        &mut upload,
+                        &mut finished_views,
+                        &mut pending_batch,
+                        &mut pending_batch_bytes,
+                    ) {
+                        Some(id) => break Some(id),
                         None => failed_emis.push(path),
                     }
                 };
                 match picked_emis {
-                    Some(view) => {
+                    Some(id) => {
                         upload.emissive_maps += 1;
-                        (view, sanitized_emissive)
+                        (TexRef::Uploaded(id), sanitized_emissive)
                     }
-                    None => (black_srgb.clone(), [0.0; 3]),
+                    None => (TexRef::BlackSrgb, [0.0; 3]),
                 }
             };
 
-            // Resolve first usable non-stub linear specular map (Bc1RgbaUnorm/Bc3RgbaUnorm/Rgba8Unorm);
-            // 1x1 white_linear neutral fallback keeps `specular_map.rgb * material.specular.rgb` clean when absent.
             let non_stub_spec: Vec<_> = slot
                 .specular_candidates
                 .iter()
                 .filter(|c| !c.stub)
                 .cloned()
                 .collect();
-            let (specular_view, has_specular_map) = if non_stub_spec.is_empty() {
-                (white_linear.clone(), false)
+            let (specular_ref, has_specular_map) = if non_stub_spec.is_empty() {
+                (TexRef::WhiteLinear, false)
             } else {
                 let mut failed_spec: Vec<String> = Vec::new();
                 let picked_spec = loop {
@@ -4194,22 +5611,32 @@ impl SceneRenderer {
                         break None;
                     };
                     let path = pick.path.clone();
-                    match fetch_with_mode(&path, false, false, &mut upload) {
-                        Some((view, _)) => break Some(view),
+                    match resolve_tex(
+                        &path,
+                        false,
+                        false,
+                        &mut upload,
+                        &mut finished_views,
+                        &mut pending_batch,
+                        &mut pending_batch_bytes,
+                    ) {
+                        Some(id) => break Some(id),
                         None => failed_spec.push(path),
                     }
                 };
                 match picked_spec {
-                    Some(view) => {
+                    Some(id) => {
                         upload.specular_maps += 1;
-                        (view, true)
+                        (TexRef::Uploaded(id), true)
                     }
-                    None => (white_linear.clone(), false),
+                    None => (TexRef::WhiteLinear, false),
                 }
             };
 
-            let recalibrated_emissive =
-                crate::material::bloom_recalibrated_emissive_color(&slot.path, effective_emissive_color);
+            let recalibrated_emissive = crate::material::bloom_recalibrated_emissive_color(
+                &slot.path,
+                effective_emissive_color,
+            );
             let params = material_bytes(
                 Some(slot),
                 pass,
@@ -4218,25 +5645,29 @@ impl SceneRenderer {
                 has_specular_map,
             );
             if slot.constant.is_some() {
-                material_groups.push(group(
-                    &white,
-                    &grey,
-                    &normal_view,
-                    &emissive_view,
-                    &specular_view,
-                    &params,
-                ));
+                pending_slots.push(PendingMaterialSlot {
+                    colour: TexRef::White,
+                    data: TexRef::Grey,
+                    normal: normal_ref,
+                    emissive: emissive_ref,
+                    specular: specular_ref,
+                    params,
+                    check_translucent_opaque: None,
+                    pre_skipped: false,
+                });
                 continue;
             }
             if slot.diffuse.is_empty() {
-                material_groups.push(group(
-                    &grey,
-                    &grey,
-                    &normal_view,
-                    &emissive_view,
-                    &specular_view,
-                    &params,
-                ));
+                pending_slots.push(PendingMaterialSlot {
+                    colour: TexRef::Grey,
+                    data: TexRef::Grey,
+                    normal: normal_ref,
+                    emissive: emissive_ref,
+                    specular: specular_ref,
+                    params,
+                    check_translucent_opaque: None,
+                    pre_skipped: false,
+                });
                 continue;
             }
             let is_world_map = crate::material::is_world_map_slot(&slot.path);
@@ -4252,26 +5683,26 @@ impl SceneRenderer {
                 let path = pick.path.clone();
                 let luma_as_alpha = pass == Pass::Translucent
                     && path.to_ascii_lowercase().ends_with("round_sphere_dif");
-                // Upload `WorldMap_Comp` as linear mask data (`srgb = false`) for exact R/G/B channel
-                // colorization in `fs_main` (`UNVERIFIED`).
                 let upload_srgb = !is_world_map;
-                match fetch_with_mode(&path, upload_srgb, luma_as_alpha, &mut upload) {
-                    Some((view, opaque)) => break Some((path, view, opaque)),
+                match resolve_tex(
+                    &path,
+                    upload_srgb,
+                    luma_as_alpha,
+                    &mut upload,
+                    &mut finished_views,
+                    &mut pending_batch,
+                    &mut pending_batch_bytes,
+                ) {
+                    Some(id) => break Some((path, id)),
                     None => failed.push(path),
                 }
             };
             match chosen {
-                Some((path, view, opaque)) => {
+                Some((path, colour_id)) => {
                     if best.as_deref() != Some(path.as_str()) {
                         upload.fallbacks += 1;
                     }
-                    if opaque && pass == Pass::Translucent && !is_grafitto_decal {
-                        upload.translucent_without_alpha += 1;
-                        if let Some(s) = skipped.get_mut(index) {
-                            *s = true;
-                        }
-                    }
-                    let data_view = if is_mountain_distant {
+                    let data_ref = if is_mountain_distant {
                         let snow_cand = slot.diffuse.iter().find(|c| {
                             c.path
                                 .rsplit_once(':')
@@ -4279,63 +5710,278 @@ impl SceneRenderer {
                                 .eq_ignore_ascii_case(crate::material::MAT_MOUNTAIN_SNOW_TEXTURE)
                         });
                         snow_cand
-                            .and_then(|c| fetch_with_mode(&c.path, true, false, &mut upload))
-                            .map(|(v, _)| v)
-                            .unwrap_or_else(|| view.clone())
+                            .and_then(|c| {
+                                resolve_tex(
+                                    &c.path,
+                                    true,
+                                    false,
+                                    &mut upload,
+                                    &mut finished_views,
+                                    &mut pending_batch,
+                                    &mut pending_batch_bytes,
+                                )
+                            })
+                            .map_or(TexRef::Uploaded(colour_id), TexRef::Uploaded)
                     } else {
-                        grey.clone()
+                        TexRef::Grey
                     };
-                    material_groups.push(group(
-                        &view,
-                        &data_view,
-                        &normal_view,
-                        &emissive_view,
-                        &specular_view,
-                        &params,
-                    ));
+                    let check_translucent_opaque =
+                        (pass == Pass::Translucent && !is_grafitto_decal).then_some(colour_id);
+                    pending_slots.push(PendingMaterialSlot {
+                        colour: TexRef::Uploaded(colour_id),
+                        data: data_ref,
+                        normal: normal_ref,
+                        emissive: emissive_ref,
+                        specular: specular_ref,
+                        params,
+                        check_translucent_opaque,
+                        pre_skipped: false,
+                    });
                 }
                 None => {
                     upload.grey_materials += 1;
-                    if pass.blended() {
+                    let pre_skipped = if pass.blended() {
                         upload.blended_undecoded += 1;
-                        if let Some(s) = skipped.get_mut(index) {
-                            *s = true;
-                        }
-                    }
-                    material_groups.push(group(
-                        &grey,
-                        &grey,
-                        &normal_view,
-                        &emissive_view,
-                        &specular_view,
-                        &params,
-                    ));
+                        true
+                    } else {
+                        false
+                    };
+                    pending_slots.push(PendingMaterialSlot {
+                        colour: TexRef::Grey,
+                        data: TexRef::Grey,
+                        normal: normal_ref,
+                        emissive: emissive_ref,
+                        specular: specular_ref,
+                        params,
+                        check_translucent_opaque: None,
+                        pre_skipped,
+                    });
                 }
             }
         }
-        upload.slots = material_groups.len();
 
-        // Lighting (lane H9): one group per lighting slot, the atlases linear; a per-vertex slot's samples in a
-        // vertex buffer of its own, every other draw reading a zero buffer as long as the longest mesh.
-        let light_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("lighting"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            ..Default::default()
-        });
-        let black = upload_rgba(device, queue, &[(1, 1, &[0, 0, 0, 255][..])], false)
-            .create_view(&Default::default());
-        let lit = upload_rgba(device, queue, &[(1, 1, &[255, 255, 255, 255][..])], false)
-            .create_view(&Default::default());
-        let lighting_group =
-            |c0: &wgpu::TextureView, c1: &wgpu::TextureView, shadow: &wgpu::TextureView| {
-                device.create_bind_group(&wgpu::BindGroupDescriptor {
+        // Resolve baked lightmap/shadowmap texture candidates into the same batched uploader.
+        struct PendingLightingSlot {
+            c0: Option<usize>,
+            c1: Option<usize>,
+            shadow: Option<usize>,
+        }
+        let mut pending_lightings = Vec::with_capacity(plan.lightings.len());
+        let mut lighting_ok = Vec::with_capacity(plan.lightings.len());
+        for l in &plan.lightings {
+            let mut fetch_opt = |key: &Option<String>, srgb: bool| match key {
+                Some(k) => resolve_tex(
+                    k,
+                    srgb,
+                    false,
+                    &mut upload,
+                    &mut finished_views,
+                    &mut pending_batch,
+                    &mut pending_batch_bytes,
+                )
+                .map(Some)
+                .ok_or(()),
+                None => Ok(None),
+            };
+            let c0 = fetch_opt(&l.textures[0], true);
+            let c1 = fetch_opt(&l.textures[1], true);
+            let shadow = fetch_opt(&l.shadow, false);
+            let light_ok = c0.is_ok() && c1.is_ok();
+            let shadow_ok = shadow.is_ok();
+            if !light_ok || !shadow_ok {
+                upload.lighting_failed += 1;
+            }
+            pending_lightings.push(PendingLightingSlot {
+                c0: c0.ok().flatten(),
+                c1: c1.ok().flatten(),
+                shadow: shadow.ok().flatten(),
+            });
+            lighting_ok.push((light_ok, shadow_ok));
+        }
+
+        // Final parallel texture staging + batched GPU copy submit.
+        flush_texture_batch(
+            device,
+            queue,
+            supports_bc,
+            max_buffer,
+            &mut pending_batch,
+            &mut finished_views,
+            &mut upload,
+        );
+        drop(warm_pack);
+
+        // Persist freshly decoded TFC/explicit texture pack to disk cache for future warm launches.
+        if let (Some((cache, stamps)), Some(key)) = (disk_cache, pack_key.as_deref())
+            && !cache_was_hit
+            && !to_persist.is_empty()
+            && (persist_inline_textures || saw_tfc_texture)
+        {
+            let _ = cache.save_pack(key, stamps, &to_persist);
+        }
+        drop(to_persist);
+
+        // Build ONE aligned material uniform arena buffer (instead of ~400 separate uniform buffers)
+        // and create deduplicated material bind groups.
+        let min_uniform_align = u64::from(device.limits().min_uniform_buffer_offset_alignment).max(1);
+        let mat_stride = MATERIAL_BYTES.div_ceil(min_uniform_align) * min_uniform_align;
+        let default_mat_params = material_bytes(None, Pass::Opaque, 0.0, [0.0; 3], false);
+        let uniform_chunk_cap =
+            ((max_buffer.min(16 * 1024 * 1024)) / mat_stride).max(1) * mat_stride;
+        let total_mat_entries = 1 + pending_slots.len();
+        let mut mat_uniform_chunks: Vec<Vec<u8>> = Vec::new();
+        let mut mat_uniform_locs: Vec<(usize, u64)> = Vec::with_capacity(total_mat_entries);
+        let mut push_mat_uniform = |params: &[u8]| {
+            let need_new = match mat_uniform_chunks.last() {
+                None => true,
+                Some(buf) => (buf.len() as u64) + mat_stride > uniform_chunk_cap,
+            };
+            if need_new {
+                mat_uniform_chunks.push(Vec::new());
+            }
+            let chunk_idx = mat_uniform_chunks.len() - 1;
+            let chunk = mat_uniform_chunks.last_mut().expect("uniform chunk");
+            let offset = chunk.len() as u64;
+            chunk.extend_from_slice(params);
+            chunk.resize((offset + mat_stride) as usize, 0u8);
+            mat_uniform_locs.push((chunk_idx, offset));
+        };
+        push_mat_uniform(&default_mat_params);
+        for slot in &pending_slots {
+            push_mat_uniform(&slot.params);
+        }
+        let mat_uniform_arenas: Vec<wgpu::Buffer> = mat_uniform_chunks
+            .iter()
+            .map(|bytes| {
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("material uniform arena"),
+                    contents: bytes,
+                    usage: wgpu::BufferUsages::UNIFORM,
+                })
+            })
+            .collect();
+        let mat_binding_size = NonZeroU64::new(MATERIAL_BYTES);
+        let view_of = |r: TexRef| -> &wgpu::TextureView {
+            match r {
+                TexRef::Grey => &shared.grey,
+                TexRef::White => &shared.white,
+                TexRef::WhiteLinear => &shared.white_linear,
+                TexRef::BlackSrgb => &shared.black_srgb,
+                TexRef::FlatNormal => &shared.flat_normal,
+                TexRef::Uploaded(id) => finished_views[id]
+                    .as_ref()
+                    .map_or(&shared.grey, |(v, _)| v),
+            }
+        };
+        let make_material_group = |colour: TexRef,
+                                   data: TexRef,
+                                   normal: TexRef,
+                                   emissive: TexRef,
+                                   specular: TexRef,
+                                   uniform_loc: (usize, u64)| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("material"),
+                layout: &shared.material_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(view_of(colour)),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&shared.sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(view_of(data)),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &mat_uniform_arenas[uniform_loc.0],
+                            offset: uniform_loc.1,
+                            size: mat_binding_size,
+                        }),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::Sampler(&shared.clamp_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::TextureView(view_of(normal)),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: wgpu::BindingResource::TextureView(view_of(emissive)),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: wgpu::BindingResource::TextureView(view_of(specular)),
+                    },
+                ],
+            })
+        };
+        let default_group = make_material_group(
+            TexRef::Grey,
+            TexRef::Grey,
+            TexRef::FlatNormal,
+            TexRef::BlackSrgb,
+            TexRef::WhiteLinear,
+            mat_uniform_locs[0],
+        );
+        let mut material_groups = Vec::with_capacity(pending_slots.len());
+        let mut skipped = vec![false; pending_slots.len()];
+        for (index, slot) in pending_slots.iter().enumerate() {
+            let mut is_skipped = slot.pre_skipped;
+            if let Some(colour_id) = slot.check_translucent_opaque
+                && finished_views[colour_id].as_ref().is_some_and(|(_, opaque)| *opaque)
+            {
+                upload.translucent_without_alpha += 1;
+                is_skipped = true;
+            }
+            skipped[index] = is_skipped;
+            material_groups.push(make_material_group(
+                slot.colour,
+                slot.data,
+                slot.normal,
+                slot.emissive,
+                slot.specular,
+                mat_uniform_locs[index + 1],
+            ));
+        }
+        upload.slots = material_groups.len();
+        drop(pending_slots);
+
+        // Deduplicate lighting bind groups by resolved `(c0, c1, shadow)` texture IDs so hundreds
+        // of per-vertex lightmap slots sharing fallback atlases create only ONE bind group.
+        let mut lighting_groups: Vec<wgpu::BindGroup> = Vec::new();
+        let mut lighting_slot_group: Vec<u32> = Vec::with_capacity(pending_lightings.len());
+        let mut lighting_dedup: DetMap<(Option<usize>, Option<usize>, Option<usize>), u32> =
+            DetMap::new();
+        for l in &pending_lightings {
+            let key = (l.c0, l.c1, l.shadow);
+            let gid = if let Some(&existing) = lighting_dedup.get(&key) {
+                existing
+            } else {
+                let c0 = l.c0.map_or(&shared.black_srgb, |id| {
+                    finished_views[id]
+                        .as_ref()
+                        .map_or(&shared.black_srgb, |(v, _)| v)
+                });
+                let c1 = l.c1.map_or(&shared.black_srgb, |id| {
+                    finished_views[id]
+                        .as_ref()
+                        .map_or(&shared.black_srgb, |(v, _)| v)
+                });
+                let shadow = l.shadow.map_or(&shared.white_linear, |id| {
+                    finished_views[id]
+                        .as_ref()
+                        .map_or(&shared.white_linear, |(v, _)| v)
+                });
+                let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("lighting"),
-                    layout: &lighting_layout,
+                    layout: &shared.lighting_layout,
                     entries: &[
                         wgpu::BindGroupEntry {
                             binding: 0,
@@ -4351,102 +5997,27 @@ impl SceneRenderer {
                         },
                         wgpu::BindGroupEntry {
                             binding: 3,
-                            resource: wgpu::BindingResource::Sampler(&light_sampler),
+                            resource: wgpu::BindingResource::Sampler(&shared.clamp_sampler),
                         },
                     ],
-                })
+                });
+                let new_id = u32::try_from(lighting_groups.len())
+                    .map_err(|_| "lighting bind group count overflows u32")?;
+                lighting_groups.push(group);
+                lighting_dedup.insert(key, new_id);
+                new_id
             };
-        let default_lighting = lighting_group(&black, &black, &lit);
-        let mut lighting_groups = Vec::with_capacity(plan.lightings.len());
-        // Per lighting slot: whether its light map and its shadow map are usable.
-        let mut lighting_ok = Vec::with_capacity(plan.lightings.len());
-        let mut vertex_lights = Vec::with_capacity(plan.lightings.len());
-        for l in &plan.lightings {
-            // `LightMapTexture2D` exports (`EnvironmentLightmap*`, `DominantBouncemap*`) inherit
-            // `Default__Texture.SRGB = true`, so upload c0/c1 as sRGB (hardware linear decode matching
-            // `FLightMap1D`'s `pow(..., 2.2)`), while keeping shadow maps linear.
-            let mut fetch_opt = |key: &Option<String>, srgb: bool| match key {
-                Some(k) => fetch_with_mode(k, srgb, false, &mut upload)
-                    .map(|(view, _)| Some(view))
-                    .ok_or(()),
-                None => Ok(None),
-            };
-            let c0 = fetch_opt(&l.textures[0], true);
-            let c1 = fetch_opt(&l.textures[1], true);
-            let shadow = fetch_opt(&l.shadow, false);
-            let light_ok = c0.is_ok() && c1.is_ok();
-            let shadow_ok = shadow.is_ok();
-            if !light_ok || !shadow_ok {
-                upload.lighting_failed += 1;
-            }
-            let c0 = c0.ok().flatten().unwrap_or_else(|| black_srgb.clone());
-            let c1 = c1.ok().flatten().unwrap_or_else(|| black_srgb.clone());
-            let shadow = shadow.ok().flatten().unwrap_or_else(|| lit.clone());
-            lighting_groups.push(lighting_group(&c0, &c1, &shadow));
-            lighting_ok.push((light_ok, shadow_ok));
-            vertex_lights.push(
-                pack_vertex_light_stream(l.samples.as_deref(), l.override_colors.as_deref()).map(
-                    |bytes| {
-                        upload.vertex_light_bytes += bytes.len() as u64;
-                        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                            label: Some("vertex light"),
-                            contents: &bytes,
-                            usage: wgpu::BufferUsages::VERTEX,
-                        })
-                    },
-                ),
-            );
+            lighting_slot_group.push(gid);
         }
-        upload.lightings = lighting_groups.len();
-        let longest = plan
-            .meshes
-            .iter()
-            .map(|m| m.vertices.len())
-            .max()
-            .unwrap_or(1)
-            .max(1);
-        let zero_bytes = (longest as u64)
-            .checked_mul(VERTEX_LIGHT_BYTES)
-            .ok_or("the zero light buffer's size overflows")?;
-        fits("the zero light buffer", zero_bytes)?;
-        let mut zero_data = Vec::with_capacity(zero_bytes as usize);
-        let default_vertex_light: [u8; 16] = [
-            0, 0, 0, 0, // s0 = 0
-            0, 0, 0, 0, // s1 = 0
-            255, 255, 255, 255, // override_bgra = 0xFFFFFFFF (neutral white)
-            0, 0, 0, 0, // has_vcolor = 0
-        ];
-        for _ in 0..longest {
-            zero_data.extend_from_slice(&default_vertex_light);
-        }
-        let zero_light = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("no vertex light"),
-            contents: &zero_data,
-            usage: wgpu::BufferUsages::VERTEX,
-        });
+        upload.lightings = lighting_slot_group.len();
+        upload.vertex_light_bytes = total_vertex_light_bytes;
+        upload.vertex_bytes = total_vertex_bytes;
+        upload.index_bytes = total_index_bytes;
+        upload.meshes = plan.meshes.len();
+        drop(pending_lightings);
+        drop(finished_views);
 
-        let mut meshes = Vec::with_capacity(plan.meshes.len());
-        for m in &plan.meshes {
-            let (vertices, indices) = (m.vertex_bytes(), m.index_bytes());
-            fits("vertices", vertices.len() as u64)?;
-            fits("indices", indices.len() as u64)?;
-            upload.vertex_bytes += vertices.len() as u64;
-            upload.index_bytes += indices.len() as u64;
-            meshes.push(GpuMesh {
-                vertices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("vertices"),
-                    contents: &vertices,
-                    usage: wgpu::BufferUsages::VERTEX,
-                }),
-                indices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("indices"),
-                    contents: &indices,
-                    usage: wgpu::BufferUsages::INDEX,
-                }),
-            });
-        }
-        upload.meshes = meshes.len();
-
+        // Build batch metadata and identify the exact set of pipeline variants needed by `plan`.
         let mesh_bounds: Vec<Option<([f32; 3], [f32; 3])>> =
             plan.meshes.iter().map(MeshData::local_bounds).collect();
         let mut dynamic_plan_batches: DetSet<usize> = DetSet::new();
@@ -4455,11 +6026,14 @@ impl SceneRenderer {
                 dynamic_plan_batches.insert(r.batch);
             }
         }
-        let mut instance_data = Vec::new();
+        let total_instances_est: usize = plan.batches.iter().map(|b| b.instances.len()).sum();
+        let mut instance_data =
+            Vec::with_capacity(total_instances_est.saturating_mul(INSTANCE_BYTES as usize));
         let mut batches = Vec::with_capacity(plan.batches.len());
         let mut batch_upload_info: DetMap<usize, (u64, bool, bool)> = DetMap::new();
-        let mut pipelines = DetMap::new();
-        let mut depth_prepass_pipelines = DetMap::new();
+        let mut needed_scene_keys: BTreeSet<(Pass, bool, bool)> = BTreeSet::new();
+        let mut needed_depth_keys: BTreeSet<(bool, bool)> = BTreeSet::new();
+
         for (plan_batch_index, b) in plan.batches.iter().enumerate() {
             let Some(range) = plan
                 .meshes
@@ -4488,14 +6062,9 @@ impl SceneRenderer {
             {
                 upload.sky_batches += 1;
             }
-            let pipeline_key = (pass, b.key.two_sided, b.key.mirrored);
-            pipelines
-                .entry(pipeline_key)
-                .or_insert_with(|| pipeline(pass, b.key.two_sided, b.key.mirrored));
+            needed_scene_keys.insert((pass, b.key.two_sided, b.key.mirrored));
             if pass == Pass::Opaque {
-                depth_prepass_pipelines
-                    .entry((b.key.two_sided, b.key.mirrored))
-                    .or_insert_with(|| depth_prepass_pipeline(b.key.two_sided, b.key.mirrored));
+                needed_depth_keys.insert((b.key.two_sided, b.key.mirrored));
             }
             let instance_offset = instance_data.len() as u64;
             let (light_ok, shadow_ok) = b
@@ -4601,6 +6170,225 @@ impl SceneRenderer {
         }
         upload.instance_bytes = instance_data.len() as u64;
         fits("instances", upload.instance_bytes)?;
+
+        // Check per-device pipeline cache and gather only missing variants to compile.
+        let mut pipelines: DetMap<(Pass, bool, bool), wgpu::RenderPipeline> = DetMap::new();
+        let mut missing_scene_keys = Vec::new();
+        {
+            let guard = shared.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+            for &k in &needed_scene_keys {
+                if let Some(p) = guard.get(&k) {
+                    pipelines.insert(k, p.clone());
+                } else {
+                    missing_scene_keys.push(k);
+                }
+            }
+        }
+        let mut depth_prepass_pipelines: DetMap<(bool, bool), wgpu::RenderPipeline> = DetMap::new();
+        let mut missing_depth_keys = Vec::new();
+        {
+            let guard = shared
+                .depth_prepass_pipelines
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for &k in &needed_depth_keys {
+                if let Some(p) = guard.get(&k) {
+                    depth_prepass_pipelines.insert(k, p.clone());
+                } else {
+                    missing_depth_keys.push(k);
+                }
+            }
+        }
+
+        // Plan merged arena chunks for mesh vertices, mesh indices, and per-vertex light streams.
+        let arena_limit = max_buffer.min(MESH_ARENA_CHUNK_BYTES);
+        let (v_chunks, v_slices) = plan_arena_chunks(&mesh_v_lens, arena_limit);
+        let (i_chunks, i_slices) = plan_arena_chunks(&mesh_i_lens, arena_limit);
+        let (vl_chunks, vl_slices) = plan_arena_chunks(&vlight_lens, arena_limit);
+
+        // Run parallel pipeline compilation CONCURRENTLY with parallel CPU arena packing for
+        // mesh vertices, mesh indices, and per-vertex lightmap streams (deterministic order).
+        let mut compiled_scene: Vec<((Pass, bool, bool), wgpu::RenderPipeline)> = Vec::new();
+        let mut compiled_depth: Vec<((bool, bool), wgpu::RenderPipeline)> = Vec::new();
+        let mut v_chunk_bytes: Vec<Vec<u8>> = Vec::new();
+        let mut i_chunk_bytes: Vec<Vec<u8>> = Vec::new();
+        let mut vl_chunk_bytes: Vec<Vec<u8>> = Vec::new();
+
+        std::thread::scope(|scope| {
+            let shared_ref = &shared;
+            let meshes_ref = &plan.meshes;
+            let lightings_ref = &plan.lightings;
+
+            let v_handle = scope.spawn(|| {
+                v_chunks
+                    .iter()
+                    .map(|c| {
+                        pack_arena_chunk_parallel(c, |idx, dst| {
+                            pack_mesh_vertices_into(&meshes_ref[idx], dst);
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            });
+            let i_handle = scope.spawn(|| {
+                i_chunks
+                    .iter()
+                    .map(|c| {
+                        pack_arena_chunk_parallel(c, |idx, dst| {
+                            pack_mesh_indices_into(&meshes_ref[idx], dst);
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            });
+            let vl_handle = scope.spawn(|| {
+                vl_chunks
+                    .iter()
+                    .map(|c| {
+                        pack_arena_chunk_parallel(c, |idx, dst| {
+                            let l = &lightings_ref[idx];
+                            pack_vertex_light_stream_into(
+                                l.samples.as_deref(),
+                                l.override_colors.as_deref(),
+                                dst,
+                            );
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            });
+
+            let total_missing = missing_scene_keys.len() + missing_depth_keys.len();
+            if total_missing >= 2 {
+                let mut scene_handles = Vec::with_capacity(missing_scene_keys.len());
+                for &(pass, two_sided, mirrored) in &missing_scene_keys {
+                    scene_handles.push(scope.spawn(move || {
+                        (
+                            (pass, two_sided, mirrored),
+                            shared_ref.build_scene_pipeline(pass, two_sided, mirrored),
+                        )
+                    }));
+                }
+                let mut depth_handles = Vec::with_capacity(missing_depth_keys.len());
+                for &(two_sided, mirrored) in &missing_depth_keys {
+                    depth_handles.push(scope.spawn(move || {
+                        (
+                            (two_sided, mirrored),
+                            shared_ref.build_depth_prepass_pipeline(two_sided, mirrored),
+                        )
+                    }));
+                }
+                for h in scene_handles {
+                    if let Ok(item) = h.join() {
+                        compiled_scene.push(item);
+                    }
+                }
+                for h in depth_handles {
+                    if let Ok(item) = h.join() {
+                        compiled_depth.push(item);
+                    }
+                }
+            } else {
+                for &(pass, two_sided, mirrored) in &missing_scene_keys {
+                    compiled_scene.push((
+                        (pass, two_sided, mirrored),
+                        shared_ref.build_scene_pipeline(pass, two_sided, mirrored),
+                    ));
+                }
+                for &(two_sided, mirrored) in &missing_depth_keys {
+                    compiled_depth.push((
+                        (two_sided, mirrored),
+                        shared_ref.build_depth_prepass_pipeline(two_sided, mirrored),
+                    ));
+                }
+            }
+
+            v_chunk_bytes = v_handle.join().unwrap_or_default();
+            i_chunk_bytes = i_handle.join().unwrap_or_default();
+            vl_chunk_bytes = vl_handle.join().unwrap_or_default();
+        });
+
+        if !compiled_scene.is_empty() {
+            let mut guard = shared.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+            for (k, p) in compiled_scene {
+                guard.insert(k, p.clone());
+                pipelines.insert(k, p);
+            }
+        }
+        if !compiled_depth.is_empty() {
+            let mut guard = shared
+                .depth_prepass_pipelines
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for (k, p) in compiled_depth {
+                guard.insert(k, p.clone());
+                depth_prepass_pipelines.insert(k, p);
+            }
+        }
+
+        // Upload merged vertex, index, vertex-light, zero-light, and instance buffers (typically
+        // 5 GPU buffers total instead of ~1,500 individual `create_buffer_init` calls).
+        let mut vertex_arenas: Vec<wgpu::Buffer> = v_chunk_bytes
+            .iter()
+            .map(|bytes| {
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("mesh vertex arena"),
+                    contents: bytes,
+                    usage: wgpu::BufferUsages::VERTEX,
+                })
+            })
+            .collect();
+        if vertex_arenas.is_empty() && !plan.meshes.is_empty() {
+            vertex_arenas.push(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("empty vertex arena"),
+                contents: &[0u8; 16],
+                usage: wgpu::BufferUsages::VERTEX,
+            }));
+        }
+        let mut index_arenas: Vec<wgpu::Buffer> = i_chunk_bytes
+            .iter()
+            .map(|bytes| {
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("mesh index arena"),
+                    contents: bytes,
+                    usage: wgpu::BufferUsages::INDEX,
+                })
+            })
+            .collect();
+        if index_arenas.is_empty() && !plan.meshes.is_empty() {
+            index_arenas.push(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("empty index arena"),
+                contents: &[0u8; 16],
+                usage: wgpu::BufferUsages::INDEX,
+            }));
+        }
+        let meshes: Vec<GpuMesh> = v_slices
+            .into_iter()
+            .zip(i_slices)
+            .map(|(vertices, indices)| GpuMesh { vertices, indices })
+            .collect();
+
+        let vertex_light_arenas: Vec<wgpu::Buffer> = vl_chunk_bytes
+            .iter()
+            .map(|bytes| {
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("vertex light arena"),
+                    contents: bytes,
+                    usage: wgpu::BufferUsages::VERTEX,
+                })
+            })
+            .collect();
+        let vertex_lights: Vec<Option<ArenaSlice>> = vl_slices
+            .into_iter()
+            .map(|slice| (!slice.range.is_empty()).then_some(slice))
+            .collect();
+
+        let mut zero_data = vec![0u8; zero_bytes as usize];
+        for dst in zero_data.chunks_exact_mut(VERTEX_LIGHT_BYTES as usize) {
+            dst[8..12].copy_from_slice(&[255, 255, 255, 255]);
+        }
+        let zero_light = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("no vertex light"),
+            contents: &zero_data,
+            usage: wgpu::BufferUsages::VERTEX,
+        });
         let instances = (!instance_data.is_empty()).then(|| {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("instances"),
@@ -4632,9 +6420,13 @@ impl SceneRenderer {
             material_groups,
             default_group,
             lighting_groups,
-            default_lighting,
+            lighting_slot_group,
+            default_lighting: shared.default_lighting.clone(),
+            vertex_light_arenas,
             vertex_lights,
             zero_light,
+            vertex_arenas,
+            index_arenas,
             meshes,
             instances,
             dynamic_instances,
@@ -5497,8 +7289,10 @@ impl SceneRenderer {
                     bound_pipeline = Some(pkey);
                 }
                 if bound_mesh != Some(b.key.mesh) {
-                    prepass.set_vertex_buffer(0, mesh.vertices.slice(..));
-                    prepass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+                    let vslice = self.vertex_arenas[mesh.vertices.arena].slice(mesh.vertices.range.clone());
+                    let islice = self.index_arenas[mesh.indices.arena].slice(mesh.indices.range.clone());
+                    prepass.set_vertex_buffer(0, vslice);
+                    prepass.set_index_buffer(islice, wgpu::IndexFormat::Uint32);
                     bound_mesh = Some(b.key.mesh);
                 }
                 let Ok(base) = u32::try_from(b.instance_offset / INSTANCE_BYTES) else {
@@ -5573,10 +7367,10 @@ impl SceneRenderer {
                 let resolved_lighting = b
                     .key
                     .lighting
-                    .filter(|&l| (l as usize) < self.lighting_groups.len());
+                    .and_then(|l| self.lighting_slot_group.get(l as usize).copied());
                 if bound.lighting != Some(resolved_lighting) {
                     let light_group = resolved_lighting
-                        .and_then(|l| self.lighting_groups.get(l as usize))
+                        .and_then(|gid| self.lighting_groups.get(gid as usize))
                         .unwrap_or(&self.default_lighting);
                     pass.set_bind_group(2, light_group, &[]);
                     bound.lighting = Some(resolved_lighting);
@@ -5587,17 +7381,26 @@ impl SceneRenderer {
                     .lighting
                     .filter(|&l| self.vertex_lights.get(l as usize).and_then(Option::as_ref).is_some());
                 if bound.vertex_light != Some(resolved_vertex_light) {
-                    let vertex_light = resolved_vertex_light
+                    match resolved_vertex_light
                         .and_then(|l| self.vertex_lights.get(l as usize))
                         .and_then(Option::as_ref)
-                        .unwrap_or(&self.zero_light);
-                    pass.set_vertex_buffer(2, vertex_light.slice(..));
+                    {
+                        Some(slice) => {
+                            let vl = self.vertex_light_arenas[slice.arena].slice(slice.range.clone());
+                            pass.set_vertex_buffer(2, vl);
+                        }
+                        None => {
+                            pass.set_vertex_buffer(2, self.zero_light.slice(..));
+                        }
+                    }
                     bound.vertex_light = Some(resolved_vertex_light);
                     bound.stats.vertex_light_binds += 1;
                 }
                 if bound.mesh != Some(b.key.mesh) {
-                    pass.set_vertex_buffer(0, mesh.vertices.slice(..));
-                    pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+                    let vslice = self.vertex_arenas[mesh.vertices.arena].slice(mesh.vertices.range.clone());
+                    let islice = self.index_arenas[mesh.indices.arena].slice(mesh.indices.range.clone());
+                    pass.set_vertex_buffer(0, vslice);
+                    pass.set_index_buffer(islice, wgpu::IndexFormat::Uint32);
                     bound.mesh = Some(b.key.mesh);
                     bound.stats.mesh_binds += 1;
                 }
@@ -5875,57 +7678,6 @@ fn wgpu_bc_format(format: CompressedFormat, srgb: bool) -> Option<wgpu::TextureF
         (CompressedFormat::Bc3, false) => Some(wgpu::TextureFormat::Bc3RgbaUnorm),
         _ => None,
     }
-}
-
-/// A block-compressed BC1 or BC3 texture with the given mip levels (largest first, base dimensions 4x4-aligned),
-/// sRGB for colour or linear for normal/data/lightmap textures.
-fn upload_bc(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    format: CompressedFormat,
-    wgpu_format: wgpu::TextureFormat,
-    levels: &[(u32, u32, &[u8])],
-) -> wgpu::Texture {
-    let (width, height) = levels.first().map_or((4, 4), |l| (l.0, l.1));
-    let block_bytes = format.block_bytes() as u32;
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("bc texture"),
-        size: wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: u32::try_from(levels.len().max(1)).unwrap_or(1),
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu_format,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
-    for (level, &(w, h, blocks)) in levels.iter().enumerate() {
-        let blocks_x = w.div_ceil(4);
-        let blocks_y = h.div_ceil(4);
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &texture,
-                mip_level: u32::try_from(level).unwrap_or(0),
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            blocks,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(blocks_x * block_bytes),
-                rows_per_image: Some(blocks_y),
-            },
-            wgpu::Extent3d {
-                width: blocks_x * 4,
-                height: blocks_y * 4,
-                depth_or_array_layers: 1,
-            },
-        );
-    }
-    texture
 }
 
 // ----------------------------------------------------------------------------------------------- the window hook
@@ -10119,5 +11871,585 @@ mod perf_gpu_tests {
         assert!(SHADER.contains("let fog_guard = max(twilight, hdr_blue_fog);"));
         assert!(SHADER.contains("let near_weight = fog_guard * (1.0 - smoothstep(0.04, 0.22, fog_res.factor));"));
         assert!(SHADER.contains("let cyan_baked_occ = sun_occluded && map_hdr_blue_fog > 0.05"));
+    }
+
+    #[test]
+    fn gpu_texture_disk_cache_roundtrip_manifest_invalidation_and_corruption_recovery() {
+        // Default disk cache is disabled in unit tests unless an explicit dir is supplied.
+        assert!(GpuTextureDiskCache::default_dir().is_none());
+
+        let seq = TEX_CACHE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "ow_tex_disk_cache_test_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let src_file = root.join("Textures.synthetic");
+        let cache_dir = root.join("tex_v1");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&src_file, b"synthetic-tfc-v1").unwrap();
+
+        let stamp = SourceFileStamp::from_path(&src_file).expect("source stamp");
+        assert!(stamp.matches_disk());
+
+        let mut entries: DetMap<String, CachedGpuTexture> = DetMap::new();
+        entries.insert(
+            "Pkg.TexRgba".into(),
+            CachedGpuTexture {
+                format: CachedTextureFormat::Rgba8,
+                mips: vec![
+                    CachedTextureMip {
+                        width: 2,
+                        height: 2,
+                        data: (0u8..16).map(|i| if i % 4 == 3 { 255 } else { (i + 1) * 10 }).collect(),
+                    },
+                    CachedTextureMip {
+                        width: 1,
+                        height: 1,
+                        data: vec![55, 65, 75, 255],
+                    },
+                ],
+                opaque: Some(true),
+            },
+        );
+        entries.insert(
+            "Pkg.TexBc1".into(),
+            CachedGpuTexture {
+                format: CachedTextureFormat::Bc1,
+                mips: vec![CachedTextureMip {
+                    width: 4,
+                    height: 4,
+                    data: vec![0x1f, 0xf8, 0x00, 0x00, 0xaa, 0x55, 0xaa, 0x55],
+                }],
+                opaque: Some(true),
+            },
+        );
+        entries.insert(
+            "Pkg.TexBc3".into(),
+            CachedGpuTexture {
+                format: CachedTextureFormat::Bc3,
+                mips: vec![CachedTextureMip {
+                    width: 4,
+                    height: 4,
+                    data: vec![0x80u8; 16],
+                }],
+                opaque: Some(false),
+            },
+        );
+
+        let cache = GpuTextureDiskCache::at_dir(&cache_dir);
+        let key = "texpack_synthetic_01";
+        let pack_path = cache
+            .save_pack(key, std::slice::from_ref(&stamp), &entries)
+            .expect("save pack");
+        let loaded = cache
+            .load_pack(key, std::slice::from_ref(&stamp))
+            .expect("round-trip load must succeed");
+        assert_eq!(loaded, entries);
+
+        // 1. Corrupting a payload byte triggers FNV-1a checksum rejection cleanly.
+        let orig_bytes = std::fs::read(&pack_path).unwrap();
+        let mut flipped = orig_bytes.clone();
+        let last_idx = flipped.len() - 1;
+        flipped[last_idx] ^= 0x01;
+        std::fs::write(&pack_path, &flipped).unwrap();
+        assert!(cache.load_pack(key, std::slice::from_ref(&stamp)).is_none());
+
+        // 2. Truncated pack file recovers cleanly as a cache miss.
+        std::fs::write(&pack_path, &orig_bytes[..20]).unwrap();
+        assert!(cache.load_pack(key, std::slice::from_ref(&stamp)).is_none());
+
+        // 3. Restore valid pack, then mutate source file size -> manifest check invalidates it.
+        std::fs::write(&pack_path, &orig_bytes).unwrap();
+        assert!(cache.load_pack(key, std::slice::from_ref(&stamp)).is_some());
+        std::fs::write(&src_file, b"synthetic-tfc-v2-resized-bytes").unwrap();
+        assert!(!stamp.matches_disk());
+        assert!(cache.load_pack(key, std::slice::from_ref(&stamp)).is_none());
+        let new_stamp = SourceFileStamp::from_path(&src_file).unwrap();
+        assert!(cache.load_pack(key, std::slice::from_ref(&new_stamp)).is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parallel_arena_packers_match_sequential_mesh_and_vertex_light_bytes() {
+        // Build 16 synthetic meshes (> parallel threshold) and verify arena slices match
+        // `MeshData::vertex_bytes()` and `MeshData::index_bytes()` byte-for-byte.
+        let mut meshes = Vec::with_capacity(16);
+        let mut v_lens = Vec::with_capacity(16);
+        let mut i_lens = Vec::with_capacity(16);
+        for m_idx in 0..16u32 {
+            let mut verts = Vec::with_capacity(120);
+            for v_idx in 0..120u32 {
+                let f = (m_idx * 1000 + v_idx) as f32;
+                verts.push(Vertex {
+                    position: [f, f + 1.0, f + 2.0],
+                    normal: [0.0, 0.0, 1.0],
+                    uv: [f * 0.01, f * 0.02],
+                    lightmap_uv: [0.25, 0.75],
+                });
+            }
+            let indices: Vec<u32> = (0..120).collect();
+            let mesh = MeshData {
+                path: format!("Mesh_{m_idx}"),
+                vertices: verts,
+                indices,
+                sections: vec![SectionRange {
+                    first_index: 0,
+                    index_count: 120,
+                }],
+                lightmap_uvs: true,
+            };
+            v_lens.push(mesh.vertices.len() * VERTEX_BYTES);
+            i_lens.push(mesh.indices.len() * 4);
+            meshes.push(mesh);
+        }
+
+        let (v_chunks, v_slices) = plan_arena_chunks(&v_lens, MESH_ARENA_CHUNK_BYTES);
+        assert_eq!(v_chunks.len(), 1);
+        let v_arena = pack_arena_chunk_parallel(&v_chunks[0], |idx, dst| {
+            pack_mesh_vertices_into(&meshes[idx], dst);
+        });
+        let (i_chunks, i_slices) = plan_arena_chunks(&i_lens, MESH_ARENA_CHUNK_BYTES);
+        assert_eq!(i_chunks.len(), 1);
+        let i_arena = pack_arena_chunk_parallel(&i_chunks[0], |idx, dst| {
+            pack_mesh_indices_into(&meshes[idx], dst);
+        });
+
+        for (idx, mesh) in meshes.iter().enumerate() {
+            let vs = &v_slices[idx];
+            assert_eq!(vs.range.start % ARENA_SLICE_ALIGN, 0);
+            assert_eq!(
+                &v_arena[vs.range.start as usize..vs.range.end as usize],
+                mesh.vertex_bytes().as_slice()
+            );
+            let is = &i_slices[idx];
+            assert_eq!(is.range.start % ARENA_SLICE_ALIGN, 0);
+            assert_eq!(
+                &i_arena[is.range.start as usize..is.range.end as usize],
+                mesh.index_bytes().as_slice()
+            );
+        }
+
+        // Verify per-vertex light arena packing matches `pack_vertex_light_stream` byte-for-byte.
+        let mut light_samples: Vec<Option<Vec<[u8; 8]>>> = Vec::new();
+        let mut light_overrides: Vec<Option<Vec<[u8; 4]>>> = Vec::new();
+        let mut vl_lens = Vec::new();
+        for l_idx in 0..16u8 {
+            let samples: Vec<[u8; 8]> = (0..300)
+                .map(|k| [l_idx, (k & 255) as u8, 10, 255, 20, 30, 40, 255])
+                .collect();
+            let ov: Option<Vec<[u8; 4]>> = if l_idx % 2 == 0 {
+                Some((0..300).map(|k| [(k & 255) as u8, 128, 64, 255]).collect())
+            } else {
+                None
+            };
+            vl_lens.push(300 * (VERTEX_LIGHT_BYTES as usize));
+            light_samples.push(Some(samples));
+            light_overrides.push(ov);
+        }
+        let (vl_chunks, vl_slices) = plan_arena_chunks(&vl_lens, MESH_ARENA_CHUNK_BYTES);
+        let vl_arena = pack_arena_chunk_parallel(&vl_chunks[0], |idx, dst| {
+            pack_vertex_light_stream_into(
+                light_samples[idx].as_deref(),
+                light_overrides[idx].as_deref(),
+                dst,
+            );
+        });
+        for idx in 0..16 {
+            let sl = &vl_slices[idx];
+            let expected = pack_vertex_light_stream(
+                light_samples[idx].as_deref(),
+                light_overrides[idx].as_deref(),
+            )
+            .unwrap();
+            assert_eq!(
+                &vl_arena[sl.range.start as usize..sl.range.end as usize],
+                expected.as_slice()
+            );
+        }
+    }
+
+    #[test]
+    fn shared_device_shader_and_warm_texture_cache_reuse_across_renderers() {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()
+        .or_else(|| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        });
+        let Some(adapter) = adapter else {
+            return;
+        };
+        let Ok((device, queue)) =
+            block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        else {
+            return;
+        };
+        let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&errors);
+        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+            if let Ok(mut list) = sink.lock() {
+                list.push(e.to_string());
+            }
+        }));
+
+        clear_device_resource_cache();
+        let mesh = unit_tri_mesh(20.0);
+        let affine = Placement::new([200.0, 0.0, 0.0], Rotator::default(), 1.0, [1.0; 3])
+            .affine()
+            .unwrap();
+        let instances = vec![Instance::new(&affine)];
+        let bounds = instances_world_bounds(mesh.local_bounds(), &instances);
+        let plan = DrawPlan {
+            meshes: vec![mesh],
+            slots: vec![MaterialSlot {
+                path: "Mats.CacheProbe".into(),
+                diffuse: vec![crate::draw::DiffuseCandidate {
+                    path: "Tex.CacheProbe".into(),
+                    priority: 100,
+                    stub: false,
+                }],
+                constant: None,
+                blend: Blend::Opaque,
+                unlit: false,
+                clip: crate::material::DEFAULT_CLIP,
+                sky: None,
+                normal_candidates: Vec::new(),
+                emissive_candidates: Vec::new(),
+                specular_candidates: Vec::new(),
+                diffuse_tint: [1.0; 3],
+                emissive_color: [0.0; 3],
+                specular_color: DEFAULT_DIELECTRIC_SPECULAR_COLOR,
+                specular_power: DEFAULT_SPECULAR_POWER,
+                snow_overlay: [0.0; 4],
+            }],
+            lightings: Vec::new(),
+            batches: vec![Batch {
+                key: BatchKey {
+                    mesh: 0,
+                    section: 0,
+                    material: Some(0),
+                    lighting: None,
+                    two_sided: true,
+                    mirrored: false,
+                },
+                instances,
+                bounds,
+            }],
+            dynamic_placements: DetMap::new(),
+            stats: Default::default(),
+        };
+
+        let seq = TEX_CACHE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "ow_renderer_cache_test_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let src_file = root.join("Mock.tfc");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&src_file, b"mock-tfc").unwrap();
+        let stamp = SourceFileStamp::from_path(&src_file).unwrap();
+        let cache = GpuTextureDiskCache::at_dir(root.join("tex_v1"));
+
+        // Seed a synthetic RGBA8 texture in a minimal UPK for the cold launch decoder callback.
+        let make_tex = || -> Result<GpuTexture, String> {
+            use ow_package::package::Package;
+            use ow_package::testkit::{PackageBuilder, words};
+            let mut b = PackageBuilder::new_empty();
+            b.names(["None"]);
+            let class = b.add_import("Core", "Class", 0, "Texture2D");
+            let mut payload = words(&[0]);
+            let detail = b.fname("EPixelFormat", 0);
+            let value = b.fname("PF_A8R8G8B8", 0);
+            payload.extend(b.tag_detail("Format", "ByteProperty", &detail, &value));
+            payload.extend(b.none());
+            payload.extend(vec![0u8; 16]);
+            payload.extend(words(&[1, 0, 16, 16, 0]));
+            for _ in 0..4 {
+                payload.extend_from_slice(&[20, 200, 40, 255]);
+            }
+            payload.extend(words(&[2, 2]));
+            b.add_export(class, "TexCacheProbe", payload);
+            let pkg = Package::from_decoded(Default::default(), "cache_probe".into(), b.build())
+                .map_err(|e| e.to_string())?;
+            ow_assets::texture::read_texture(
+                &pkg, 1, 4, &ow_package::props::NoArrayTypes, std::path::Path::new("."),
+            )
+            .map(GpuTexture::Rgba)
+            .map_err(|e| e.to_string())
+        };
+
+        let shaders_before = shader_module_compile_count();
+        let pipes_before = render_pipeline_compile_count();
+        let device_cache = DeviceRenderCache::new(&device, &queue);
+        let mut cold_decodes = 0usize;
+        let mut cold_src = |_path: &str| {
+            cold_decodes += 1;
+            make_tex()
+        };
+        let mut r1 = SceneRenderer::new_with_gpu_textures_with_cache(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &plan,
+            Lighting::viewer(),
+            &mut cold_src,
+            &cache,
+            std::slice::from_ref(&stamp),
+            Some(&device_cache),
+        )
+        .expect("cold renderer");
+        assert_eq!(cold_decodes, 1);
+        let shaders_after_cold = shader_module_compile_count();
+        let pipes_after_cold = render_pipeline_compile_count();
+        assert_eq!(
+            shaders_after_cold,
+            shaders_before + 1,
+            "first SceneRenderer on a device compiles WGSL ShaderModule exactly once"
+        );
+        assert!(
+            pipes_after_cold > pipes_before,
+            "first SceneRenderer compiles needed pipelines"
+        );
+
+        // Warm launch on the SAME device + disk cache: 0 shader compiles, 0 pipeline compiles,
+        // 0 texture decoder callbacks, and bit-identical capture output!
+        let mut warm_decodes = 0usize;
+        let mut warm_src = |_path: &str| -> Result<GpuTexture, String> {
+            warm_decodes += 1;
+            Err("warm cache must skip decoder callback".into())
+        };
+        let mut r2 = SceneRenderer::new_with_gpu_textures_with_cache(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &plan,
+            Lighting::viewer(),
+            &mut warm_src,
+            &cache,
+            std::slice::from_ref(&stamp),
+            Some(&device_cache),
+        )
+        .expect("warm renderer");
+        assert_eq!(warm_decodes, 0, "warm disk cache must skip texture decoding completely");
+        assert_eq!(
+            shader_module_compile_count(),
+            shaders_after_cold,
+            "second SceneRenderer on same device must reuse compiled ShaderModule"
+        );
+        assert_eq!(
+            render_pipeline_compile_count(),
+            pipes_after_cold,
+            "second SceneRenderer on same device must reuse compiled RenderPipelines"
+        );
+
+        let camera = FlyCamera::at([0.0; 3], Rotator::default());
+        let vp = camera.view_projection(32, 32).unwrap();
+        let img1 = r1.capture(&device, &queue, (32, 32), &vp, camera.position).unwrap();
+        let img2 = r2.capture(&device, &queue, (32, 32), &vp, camera.position).unwrap();
+        assert_eq!(img1, img2, "warm cached renderer must render bit-identically to cold upload");
+        assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn staged_texture_batch_packs_bc1_bc3_rgba_alignment_luma_alpha_and_fallback_decode() {
+        // 1. Native BC1 8x8 + 4x4 + 2x2 chain: verifies 256-byte row alignment, 512-byte mip offset
+        //    alignment, physical block copy extents, and selective alpha-check gating.
+        let bc1_tex = CachedGpuTexture {
+            format: CachedTextureFormat::Bc1,
+            mips: vec![
+                CachedTextureMip {
+                    width: 8,
+                    height: 8,
+                    // 4 blocks * 8 bytes; c0 > c1 (0xFFFF > 0x0000) => opaque BC1 blocks.
+                    data: [0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00].repeat(4),
+                },
+                CachedTextureMip {
+                    width: 4,
+                    height: 4,
+                    data: vec![0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+                },
+                CachedTextureMip {
+                    width: 2,
+                    height: 2,
+                    data: vec![0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+                },
+            ],
+            opaque: None,
+        };
+        let staged_bc1 = stage_one_texture(
+            PendingTextureUpload {
+                tex_id: 7,
+                tex: bc1_tex.clone(),
+                srgb: true,
+                luma_as_alpha: false,
+                need_alpha_check: true,
+            },
+            true,
+        )
+        .expect("BC1 staging");
+        assert_eq!(staged_bc1.tex_id, 7);
+        assert_eq!(staged_bc1.format, wgpu::TextureFormat::Bc1RgbaUnormSrgb);
+        assert_eq!(staged_bc1.mip_level_count, 3);
+        assert_eq!(staged_bc1.raw_upload_bytes, 32 + 8 + 8);
+        assert!(staged_bc1.opaque, "c0 > c1 BC1 blocks must report opaque when checked");
+        for mc in &staged_bc1.mip_copies {
+            assert_eq!(mc.rel_offset % STAGING_OFFSET_ALIGN, 0);
+            assert_eq!(mc.bytes_per_row % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT, 0);
+            assert_eq!(mc.copy_width % 4, 0);
+            assert_eq!(mc.copy_height % 4, 0);
+        }
+        assert_eq!(staged_bc1.mip_copies[2].copy_width, 4);
+        assert_eq!(staged_bc1.mip_copies[2].copy_height, 4);
+
+        // Skipping alpha check on non-translucent textures keeps opaque = false without scanning.
+        let staged_bc1_unchecked = stage_one_texture(
+            PendingTextureUpload {
+                tex_id: 8,
+                tex: bc1_tex.clone(),
+                srgb: false,
+                luma_as_alpha: false,
+                need_alpha_check: false,
+            },
+            true,
+        )
+        .expect("unchecked BC1 staging");
+        assert_eq!(staged_bc1_unchecked.format, wgpu::TextureFormat::Bc1RgbaUnorm);
+        assert!(!staged_bc1_unchecked.opaque);
+
+        // 2. Non-BC fallback decodes BC1 cleanly to RGBA8 with 256-byte row alignment.
+        let staged_fallback = stage_one_texture(
+            PendingTextureUpload {
+                tex_id: 9,
+                tex: bc1_tex,
+                srgb: true,
+                luma_as_alpha: false,
+                need_alpha_check: true,
+            },
+            false,
+        )
+        .expect("BC1->RGBA8 fallback staging");
+        assert_eq!(staged_fallback.format, wgpu::TextureFormat::Rgba8UnormSrgb);
+        assert_eq!(staged_fallback.raw_upload_bytes, (8 * 8 + 4 * 4 + 2 * 2) * 4);
+        assert!(staged_fallback.opaque);
+
+        // 3. `luma_as_alpha` transforms RGB peak * 0.65 into white-tinted alpha and forces opaque = false.
+        let staged_luma = stage_one_texture(
+            PendingTextureUpload {
+                tex_id: 10,
+                tex: CachedGpuTexture {
+                    format: CachedTextureFormat::Rgba8,
+                    mips: vec![CachedTextureMip {
+                        width: 2,
+                        height: 1,
+                        data: vec![100, 200, 50, 255, 0, 0, 0, 255],
+                    }],
+                    opaque: Some(true),
+                },
+                srgb: true,
+                luma_as_alpha: true,
+                need_alpha_check: true,
+            },
+            true,
+        )
+        .expect("luma_as_alpha staging");
+        assert!(!staged_luma.opaque);
+        assert_eq!(&staged_luma.staged_bytes[0..8], &[255, 255, 255, 130, 255, 255, 255, 0]);
+
+        // 4. Malformed mip dimensions / byte counts return None cleanly without panicking.
+        let bad_bc = CachedGpuTexture {
+            format: CachedTextureFormat::Bc3,
+            mips: vec![CachedTextureMip {
+                width: 4,
+                height: 4,
+                data: vec![0u8; 4], // expected 16 bytes
+            }],
+            opaque: None,
+        };
+        assert!(
+            stage_one_texture(
+                PendingTextureUpload {
+                    tex_id: 11,
+                    tex: bad_bc,
+                    srgb: true,
+                    luma_as_alpha: false,
+                    need_alpha_check: false,
+                },
+                true,
+            )
+            .is_none()
+        );
+        let bad_rgba = CachedGpuTexture {
+            format: CachedTextureFormat::Rgba8,
+            mips: vec![CachedTextureMip {
+                width: 4,
+                height: 4,
+                data: vec![0u8; 12], // expected 64 bytes
+            }],
+            opaque: None,
+        };
+        assert!(
+            stage_one_texture(
+                PendingTextureUpload {
+                    tex_id: 12,
+                    tex: bad_rgba,
+                    srgb: true,
+                    luma_as_alpha: false,
+                    need_alpha_check: false,
+                },
+                true,
+            )
+            .is_none()
+        );
+
+        // 5. `plan_pack_key` is deterministic and reflects texture path changes.
+        let plan_a = DrawPlan {
+            meshes: Vec::new(),
+            slots: vec![MaterialSlot {
+                path: "Mats.A".into(),
+                diffuse: vec![crate::draw::DiffuseCandidate {
+                    path: "Tex.A".into(),
+                    priority: 100,
+                    stub: false,
+                }],
+                constant: None,
+                blend: Blend::Opaque,
+                unlit: false,
+                clip: crate::material::DEFAULT_CLIP,
+                sky: None,
+                normal_candidates: Vec::new(),
+                emissive_candidates: Vec::new(),
+                specular_candidates: Vec::new(),
+                diffuse_tint: [1.0; 3],
+                emissive_color: [0.0; 3],
+                specular_color: DEFAULT_DIELECTRIC_SPECULAR_COLOR,
+                specular_power: DEFAULT_SPECULAR_POWER,
+                snow_overlay: [0.0; 4],
+            }],
+            lightings: Vec::new(),
+            batches: Vec::new(),
+            dynamic_placements: DetMap::new(),
+            stats: Default::default(),
+        };
+        let key_a1 = GpuTextureDiskCache::plan_pack_key(&plan_a);
+        let key_a2 = GpuTextureDiskCache::plan_pack_key(&plan_a);
+        assert_eq!(key_a1, key_a2);
+        let mut plan_b = plan_a;
+        plan_b.slots[0].diffuse[0].path = "Tex.B".into();
+        assert_ne!(key_a1, GpuTextureDiskCache::plan_pack_key(&plan_b));
+
+        // 6. Evicting an unknown session ID is a safe no-op.
+        evict_device_resource_cache(u64::MAX);
     }
 }
