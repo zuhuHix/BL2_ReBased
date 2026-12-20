@@ -64,6 +64,18 @@ const HIT: [u8; 4] = [230, 40, 40, 255];
 const NOT_YET: [u8; 4] = [255, 150, 30, 255];
 const BAR_BG: [u8; 4] = [24, 26, 30, 255];
 const HEALTH_FILL: [u8; 4] = [208, 46, 46, 255];
+/// Critical-health red warning triangle fill & dark outline colors mirrored next to the fallback
+/// bottom-left health bar when `health_frac <= CRITICAL_HEALTH_WARN_FRAC` (`<= 25%` HP, matching
+/// `ref_01.png` / `ref_angel_live.png`; **UNVERIFIED** host UI stand-in).
+const CRITICAL_HEALTH_TRIANGLE_FILL: [u8; 4] = [226, 28, 32, 255];
+const CRITICAL_HEALTH_TRIANGLE_OUTLINE: [u8; 4] = [14, 10, 12, 245];
+/// Health fraction threshold at or below which the fallback HUD mirrors BL2's critical-health red
+/// warning triangle (`<= 25%` HP while alive; **UNVERIFIED** native threshold).
+pub const CRITICAL_HEALTH_WARN_FRAC: f32 = 0.25;
+/// Crisp thin black stroke weight (px) for subtitle text in [`rects_dialog_subtitle`] (`1.25 px`,
+/// clamped within `1.0..=1.5` px to match BL2's thin black stroke on white letters in `ref_01.png`
+/// and `ref_angel_live.png`; **UNVERIFIED** host UI stand-in).
+pub const SUBTITLE_OUTLINE_WEIGHT_PX: f32 = 1.25;
 const SHIELD_FILL: [u8; 4] = [56, 166, 232, 255];
 const FFYL_FILL: [u8; 4] = [235, 160, 36, 255];
 const PROMPT_FILL: [u8; 4] = [235, 224, 120, 255];
@@ -604,6 +616,96 @@ fn push_shadowed_bitmap_text(out: &mut Vec<Rect>, x0: f32, y0: f32, scale: f32, 
     push_bitmap_text(out, x0, y0, scale, text, color);
 }
 
+/// Emits bitmap text with a crisp thin `1.0..=1.5 px` symmetric 4-cardinal black stroke matching
+/// Borderlands 2's subtitle stroke weight (`ref_01.png`, `ref_angel_live.png`; **UNVERIFIED** host
+/// UI stand-in).
+fn push_thin_outlined_subtitle_text(
+    out: &mut Vec<Rect>,
+    x0: f32,
+    y0: f32,
+    scale: f32,
+    text: &str,
+    color: [u8; 4],
+) {
+    let stroke = (SUBTITLE_OUTLINE_WEIGHT_PX * (scale / 1.6)).clamp(1.0, 1.5);
+    let stroke_alpha = scale_alpha(color[3], 0.92);
+    if stroke_alpha > 0 {
+        let stroke_col = [
+            DAMAGE_SHADOW_RGB[0],
+            DAMAGE_SHADOW_RGB[1],
+            DAMAGE_SHADOW_RGB[2],
+            stroke_alpha,
+        ];
+        for (dx, dy) in [(-stroke, 0.0), (stroke, 0.0), (0.0, -stroke), (0.0, stroke)] {
+            push_bitmap_text(out, x0 + dx, y0 + dy, scale, text, stroke_col);
+        }
+    }
+    push_bitmap_text(out, x0, y0, scale, text, color);
+}
+
+/// Returns `true` when player health is alive (`> 0`) and at or below [`CRITICAL_HEALTH_WARN_FRAC`]
+/// (`<= 25%` HP), mirroring BL2's red warning triangle next to the fallback health bar (**UNVERIFIED**).
+pub fn is_critical_health_frac(health: f32, max_health: f32) -> bool {
+    health.is_finite()
+        && max_health.is_finite()
+        && max_health > 0.0
+        && health > 0.0
+        && (health / max_health) <= CRITICAL_HEALTH_WARN_FRAC
+}
+
+/// Draws a compact dark-outlined red warning triangle (`!`) to the right of the bottom-left
+/// fallback health bar (`ref_01.png` / `ref_angel_live.png`; **UNVERIFIED** host stand-in).
+fn push_critical_health_warning_triangle(
+    out: &mut Vec<Rect>,
+    bar_x1: f32,
+    bar_y0: f32,
+    bar_y1: f32,
+    viewport_w: f32,
+) {
+    let tri_h = ((bar_y1 - bar_y0) * 1.6).clamp(14.0, 22.0);
+    let tri_half_w = tri_h * 0.56;
+    let cx = bar_x1 + 8.0 + tri_half_w;
+    if cx + tri_half_w + 2.0 > viewport_w {
+        return;
+    }
+    let cy = 0.5 * (bar_y0 + bar_y1);
+    let top_y = (cy - tri_h * 0.55).max(0.0);
+    let steps = 7usize;
+    let band_h = tri_h / (steps as f32);
+    // Dark outline silhouette pass (1.25 px expanded horizontally and vertically).
+    for i in 0..steps {
+        let frac = (i as f32 + 0.5) / (steps as f32);
+        let half = tri_half_w * frac + 1.25;
+        let ry0 = top_y + (i as f32) * band_h - if i == 0 { 1.25 } else { 0.0 };
+        let ry1 = top_y + ((i + 1) as f32) * band_h + if i + 1 == steps { 1.25 } else { 0.0 };
+        out.push(Rect::new(cx - half, ry0, cx + half, ry1, CRITICAL_HEALTH_TRIANGLE_OUTLINE));
+    }
+    // Red warning triangle interior pass.
+    for i in 0..steps {
+        let frac = (i as f32 + 0.5) / (steps as f32);
+        let half = (tri_half_w * frac).max(1.0);
+        let ry0 = top_y + (i as f32) * band_h;
+        let ry1 = top_y + ((i + 1) as f32) * band_h;
+        out.push(Rect::new(cx - half, ry0, cx + half, ry1, CRITICAL_HEALTH_TRIANGLE_FILL));
+    }
+    // Crisp dark exclamation mark (`!`) centered inside the red triangle.
+    let stem_w = (tri_h * 0.11).clamp(1.2, 2.2);
+    out.push(Rect::new(
+        cx - stem_w * 0.5,
+        top_y + tri_h * 0.28,
+        cx + stem_w * 0.5,
+        top_y + tri_h * 0.68,
+        CRITICAL_HEALTH_TRIANGLE_OUTLINE,
+    ));
+    out.push(Rect::new(
+        cx - stem_w * 0.5,
+        top_y + tri_h * 0.76,
+        cx + stem_w * 0.5,
+        top_y + tri_h * 0.88,
+        CRITICAL_HEALTH_TRIANGLE_OUTLINE,
+    ));
+}
+
 /// World-space floating combat damage number descriptor (lane WB1-FLOATING-DAMAGE-ENEMY-BARS-AND-SUBTITLES;
 /// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host UI stand-in).
 #[non_exhaustive]
@@ -1063,13 +1165,13 @@ pub fn rects_dialog_subtitle(width: u32, height: u32, subtitle: &DialogSubtitleV
     if let Some(sp) = speaker_fitted.as_deref() {
         let sp_w = text_width_5x7(sp, speaker_scale);
         let sp_x = x0 + ((x1 - x0) - sp_w) * 0.5;
-        push_shadowed_bitmap_text(&mut out, sp_x, cy, speaker_scale, sp, speaker_col);
+        push_thin_outlined_subtitle_text(&mut out, sp_x, cy, speaker_scale, sp, speaker_col);
         cy += speaker_h + line_gap;
     }
     for line in &wrapped {
         let lw = text_width_5x7(line, scale);
         let lx = x0 + ((x1 - x0) - lw) * 0.5;
-        push_shadowed_bitmap_text(&mut out, lx, cy, scale, line, text_col);
+        push_thin_outlined_subtitle_text(&mut out, lx, cy, scale, line, text_col);
         cy += line_h + line_gap;
     }
 
@@ -2837,6 +2939,9 @@ pub fn rects_first_person(
             if frac > 0.0 {
                 out.push(Rect::new(x0, y - 10.0, x0 + bar_w * frac, y, HEALTH_FILL));
             }
+            if is_critical_health_frac(hp, max_hp) {
+                push_critical_health_warning_triangle(&mut out, x0 + bar_w, y - 10.0, y, w);
+            }
             y -= 14.0;
         }
         if let (Some(sh), Some(max_sh)) = (hud.shield, hud.max_shield)
@@ -2948,6 +3053,9 @@ pub fn rects_with_hud(
         out.push(Rect::new(x0, y - 10.0, x0 + bar_w, y, BAR_BG));
         if frac > 0.0 {
             out.push(Rect::new(x0, y - 10.0, x0 + bar_w * frac, y, HEALTH_FILL));
+        }
+        if is_critical_health_frac(hp, max_hp) {
+            push_critical_health_warning_triangle(&mut out, x0 + bar_w, y - 10.0, y, w);
         }
         y -= 14.0;
     }
@@ -9621,6 +9729,102 @@ mod tests {
         assert!(
             hold.len() > pre_flavor.len() + 30,
             "delayed flavor tagline should add slab + glyph rects after BOSS_INTRO_FLAVOR_START"
+        );
+    }
+
+    #[test]
+    fn w7_4_critical_health_warning_triangle_and_thin_subtitle_stroke() {
+        // 1. Critical health threshold (`<= 25%` HP while alive) boundary validation.
+        assert!(is_critical_health_frac(10.0, 80.0));
+        assert!(is_critical_health_frac(25.0, 100.0));
+        assert!(!is_critical_health_frac(26.0, 100.0));
+        assert!(!is_critical_health_frac(0.0, 100.0));
+        assert!(!is_critical_health_frac(f32::NAN, 100.0));
+
+        // 2. Fallback HUD overlay mirrors red warning triangle right of health bar ONLY when `<= 25%` HP.
+        let vp = Mat4 {
+            cols: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        };
+        let mut hud_crit = HudSnapshot::default();
+        hud_crit.health = Some(10.0);
+        hud_crit.max_health = Some(80.0);
+        let r_crit = rects_with_hud(1280, 720, None, Some(&hud_crit), &vp);
+        assert_valid_overlay_bounds(&r_crit, 1280, 720);
+        let tri_rects: Vec<&Rect> = r_crit
+            .iter()
+            .filter(|r| r.srgb == CRITICAL_HEALTH_TRIANGLE_FILL)
+            .collect();
+        assert!(
+            tri_rects.len() >= 5,
+            "critical 10/80 HP must emit red warning triangle rects, got {}",
+            tri_rects.len()
+        );
+        let hp_bg = r_crit
+            .iter()
+            .find(|r| r.srgb == BAR_BG)
+            .expect("health bar background");
+        assert!(
+            tri_rects.iter().all(|r| r.x0 > hp_bg.x1),
+            "critical-health red warning triangle must sit to the right of the health bar"
+        );
+        // First-person HUD path with status bars also mirrors the red warning triangle.
+        let r_crit_fp = rects_first_person(1280, 720, None, Some(&hud_crit), None, true, true, &vp);
+        assert!(
+            r_crit_fp
+                .iter()
+                .any(|r| r.srgb == CRITICAL_HEALTH_TRIANGLE_FILL),
+            "first-person fallback HUD with status bars must mirror critical-health triangle"
+        );
+
+        let mut hud_ok = HudSnapshot::default();
+        hud_ok.health = Some(60.0);
+        hud_ok.max_health = Some(80.0);
+        let r_ok = rects_with_hud(1280, 720, None, Some(&hud_ok), &vp);
+        assert!(
+            !r_ok.iter().any(|r| r.srgb == CRITICAL_HEALTH_TRIANGLE_FILL),
+            "healthy 60/80 HP must not show critical-health warning triangle"
+        );
+
+        // 3. Subtitle text outline uses a crisp thin 1.0..=1.5 px symmetric black stroke around white glyphs.
+        assert!(
+            (1.0..=1.5).contains(&SUBTITLE_OUTLINE_WEIGHT_PX),
+            "subtitle outline weight must stay in 1.0..=1.5 px, got {SUBTITLE_OUTLINE_WEIGHT_PX}"
+        );
+        let sub = DialogSubtitleView::new("", "Synth subtitle line.", 2.0);
+        let r_sub = rects_dialog_subtitle(1280, 720, &sub);
+        assert_valid_overlay_bounds(&r_sub, 1280, 720);
+        let fg_rects: Vec<&Rect> = r_sub
+            .iter()
+            .filter(|r| {
+                [r.srgb[0], r.srgb[1], r.srgb[2]]
+                    == [SUBTITLE_TEXT[0], SUBTITLE_TEXT[1], SUBTITLE_TEXT[2]]
+            })
+            .collect();
+        let stroke_rects: Vec<&Rect> = r_sub
+            .iter()
+            .filter(|r| [r.srgb[0], r.srgb[1], r.srgb[2]] == DAMAGE_SHADOW_RGB)
+            .collect();
+        assert!(!fg_rects.is_empty());
+        assert_eq!(
+            stroke_rects.len(),
+            fg_rects.len() * 4,
+            "thin 4-cardinal subtitle stroke must emit 4 outline passes per foreground run"
+        );
+        // Verify stroke offset is strictly symmetric and within 1.0..=1.5 px around foreground glyph bounds.
+        let fg_min_x = fg_rects.iter().map(|r| r.x0).fold(f32::INFINITY, f32::min);
+        let fg_max_x = fg_rects.iter().map(|r| r.x1).fold(f32::NEG_INFINITY, f32::max);
+        let st_min_x = stroke_rects.iter().map(|r| r.x0).fold(f32::INFINITY, f32::min);
+        let st_max_x = stroke_rects.iter().map(|r| r.x1).fold(f32::NEG_INFINITY, f32::max);
+        let left_stroke = fg_min_x - st_min_x;
+        let right_stroke = st_max_x - fg_max_x;
+        assert!(
+            (1.0..=1.5).contains(&left_stroke) && (1.0..=1.5).contains(&right_stroke),
+            "thin subtitle stroke must span 1.0..=1.5 px on both sides (left={left_stroke:?}, right={right_stroke:?})"
         );
     }
 }

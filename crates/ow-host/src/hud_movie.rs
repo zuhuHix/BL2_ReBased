@@ -110,6 +110,17 @@ pub const HUD_ACTION_SKILL_UNLOCK_LEVEL: u32 = 5;
 /// (`docs/verification/NATIVE_HUD_BOOTUP.md:23-27`; **UNVERIFIED** live).
 pub const HUD_BOOTUP_COOLDOWN_SEC: f32 = 0.2;
 
+/// Player health fraction at or below which BL2's critical-health red warning triangle lights up
+/// next to `p1.health` (`<= 25%` HP, e.g., `10 HP` at Glacial opening in `ref_01.png` /
+/// `ref_angel_live.png`; `UI_HUD/HUD.swf` `Sprite 630` places the pulsing red warning triangle
+/// `Sprite 629 -> Sprite 628` across frames `67..=99`; threshold **UNVERIFIED** against native).
+pub const HUD_CRITICAL_HEALTH_FRAC: f32 = 0.25;
+
+/// Crisp thin black outline stroke offset (stage px) for native `$WillowBody` dialogue subtitles
+/// (`1.25 px`, matching BL2's crisp thin 1–1.5 px black stroke on white letters in `ref_01.png`
+/// and `ref_angel_live.png`; **UNVERIFIED** host calibration).
+pub const SUBTITLE_STROKE_OFFSET_PX: f64 = 1.25;
+
 /// Authored fade-out duration (seconds) for `p1.ring` `"fade"` (`f13..22` at 30 fps; **UNVERIFIED**
 /// host calibration constant).
 const HUD_RING_FADE_DURATION_SEC: f32 = 10.0 / 30.0;
@@ -599,6 +610,18 @@ pub fn bar_frame_down(fill: f32) -> u32 {
     let clamped = clamp01(fill);
     let frame = 1.0 + ((1.0 - clamped) * 99.0).round();
     (frame as u32).clamp(1, 100)
+}
+
+/// Returns `true` when the player is alive (`health > 0`) at critical health (`<= 25%` of
+/// `max_health`), lighting up `UI_HUD/HUD.swf`'s critical-health red warning triangle
+/// (`Sprite 629 -> Sprite 628` on `p1.health` frames `67..=99`) and pulsing `p1.health.flash`
+/// (**UNVERIFIED** native threshold).
+pub fn is_critical_health(health: f32, max_health: f32) -> bool {
+    health.is_finite()
+        && max_health.is_finite()
+        && max_health > 0.0
+        && health > 0.0
+        && (health / max_health) <= HUD_CRITICAL_HEALTH_FRAC
 }
 
 /// Maps a `0.0..=1.0` XP progress fraction to `p1.xpbar` frame `1..=100` (frame `N` is `N%` full).
@@ -3833,6 +3856,7 @@ struct AppliedHudCache {
     skill_icon_path: Option<String>,
     health_frame: Option<u32>,
     health_text: Option<String>,
+    critical_health_warning: Option<bool>,
     shield_bar: Option<BarTarget>,
     shield_visible: Option<bool>,
     shield_text: Option<String>,
@@ -3860,6 +3884,7 @@ struct AppliedHudCache {
     second_wind_count: u32,
     second_wind_active: bool,
     mission_tracker: Option<Option<MissionTrackerState>>,
+    mission_notifications_visible: Option<bool>,
     use_prompt: Option<Option<UsePromptState>>,
     hit_count: Option<u32>,
     level_up_count: Option<u32>,
@@ -4092,6 +4117,15 @@ pub struct Bl2HudDriver {
     scoped_ads: bool,
     sprinting: bool,
     hip_crosshair_hidden: bool,
+    /// True while player health is alive and critical (`<= 25%` HP) on a booted HUD so Ruffle
+    /// keeps advancing `p1.health`'s pulsing red warning triangle (`Sprite 629 -> Sprite 628`).
+    critical_health_warning_active: bool,
+    /// Optional gate controlling whether the top-right mission tracker (`p1.MissionNotifications`)
+    /// is unlocked for display once HUD bootup completes (defaults to `true` for backwards
+    /// compatibility; callers may hold `false` during pre-mission opening until mission HUD
+    /// activation so `"MY FIRST GUN"` does not clutter the minimap in `ref_01.png` /
+    /// `ref_angel_live.png`; **UNVERIFIED** live).
+    mission_tracker_unlocked: bool,
     avm_calls_total: u64,
 }
 
@@ -4157,6 +4191,8 @@ impl Bl2HudDriver {
             scoped_ads: false,
             sprinting: false,
             hip_crosshair_hidden: false,
+            critical_health_warning_active: false,
+            mission_tracker_unlocked: true,
             avm_calls_total: 0,
         }
     }
@@ -4283,6 +4319,31 @@ impl Bl2HudDriver {
             .is_some_and(|b| b.module == HudBootupModule::Health)
     }
 
+    /// True while the `p1.init` `"objective"` mission-tracker bootup sequence is playing.
+    pub fn is_objective_bootup_playing(&self) -> bool {
+        self.active_bootup_playing
+            .is_some_and(|b| b.module == HudBootupModule::Objective)
+    }
+
+    /// True while the critical-health red warning triangle (`<= 25%` HP) is actively lit on a
+    /// booted HUD (**UNVERIFIED** native threshold).
+    pub fn is_critical_health_warning_active(&self) -> bool {
+        self.critical_health_warning_active
+    }
+
+    /// Gates whether the top-right mission tracker (`p1.MissionNotifications`) is unlocked for
+    /// display after HUD bootup completes (defaults to `true` for backwards compatibility).
+    /// Setting `false` during pre-mission opening suppresses quest tracker clutter beneath the
+    /// minimap matching `ref_01.png` and `ref_angel_live.png` (**UNVERIFIED** live).
+    pub fn set_mission_tracker_unlocked(&mut self, unlocked: bool) {
+        self.mission_tracker_unlocked = unlocked;
+    }
+
+    /// Returns whether the top-right mission tracker is unlocked for display once HUD bootup is ready.
+    pub fn is_mission_tracker_unlocked(&self) -> bool {
+        self.mission_tracker_unlocked
+    }
+
     /// True while `p1.minimapEcho.echo` is finishing its 6-frame `"out"` close animation (`0.25 s`).
     pub fn is_echo_closing(&self) -> bool {
         self.echo_closing
@@ -4295,13 +4356,15 @@ impl Bl2HudDriver {
     }
 
     /// True while any driver-owned transient Flash timeline animation is still settling
-    /// (Angel entry static, `p1.ring` fade-out, one-shot `p1.xpbar.flash` / `p1.levelup` /
-    /// `p1.hit*` / `p1.secondwind` / `p1.shielddown`, training/cash close, or mission backdrop
-    /// width reconciliation; **UNVERIFIED** host calibration).
+    /// (Angel entry static, `p1.ring` fade-out, critical-health warning triangle `Sprite 628`,
+    /// one-shot `p1.xpbar.flash` / `p1.health.flash` / `p1.levelup` / `p1.hit*` / `p1.secondwind`
+    /// / `p1.shielddown`, training/cash close, or mission backdrop width reconciliation;
+    /// **UNVERIFIED** host calibration).
     pub fn has_active_transient_animation(&self) -> bool {
         self.angel_static_remaining_sec > 0.0
             || self.oneshot_anim_remaining_sec > 0.0
             || self.native_xp_remaining_sec > 0.0
+            || self.critical_health_warning_active
             || (self.ring_fading_out && self.ring_fade_remaining_sec > 0.0)
             || self.training_closing
             || self.cash_closing
@@ -4787,6 +4850,22 @@ impl Bl2HudDriver {
             });
         let health_bootup_in_flight =
             state.hud_booted && (self.is_health_bootup_playing() || health_bootup_starting);
+        let objective_bootup_starting = state.hud_booted
+            && state.hud_bootup.as_ref().is_some_and(|b| {
+                b.active
+                    && b.module == HudBootupModule::Objective
+                    && (!self.p1_keys.contains("init")
+                        || !self.played_init_frames.contains("objective"))
+                    && self.bootup_auto_dismissed.is_none_or(|d| {
+                        !(d.active && d.module == b.module && d.sequence_id == b.sequence_id)
+                    })
+            });
+        let objective_bootup_in_flight =
+            state.hud_booted && (self.is_objective_bootup_playing() || objective_bootup_starting);
+        let mission_tracker_ready = state.hud_booted
+            && !health_bootup_in_flight
+            && !objective_bootup_in_flight
+            && self.mission_tracker_unlocked;
         self.sync_hud_booted_chrome(player, state.hud_booted, health_bootup_starting)?;
 
         // Resolve effective class icon, character frame, icon path, active-duration drain, buffs,
@@ -4858,13 +4937,24 @@ impl Bl2HudDriver {
             }
         }
 
-        // 3. Health bar & rounded integer text (`HUD_PARITY.md`).
+        // 3. Health bar, rounded integer text & critical-health warning triangle (`HUD_PARITY.md`).
+        //    In `UI_HUD/HUD.swf`, `p1.health` (`Sprite 630` / `952`) places the pulsing red
+        //    warning triangle (`Sprite 629 -> Sprite 628`, 23-frame fade-in + `"loop"`) on frames
+        //    `67..=99` and removes it on frame `100`. Keeping any alive health (`health > 0`) on
+        //    frames `1..=99` and pulsing `p1.health.flash` + keeping transient animation stepping
+        //    active while `health_frac <= 0.25` lights up the red warning triangle cleanly
+        //    (matching `ref_01.png` / `ref_angel_live.png`; threshold **UNVERIFIED** native).
         let hp_fill = if state.max_health.is_finite() && state.max_health > 0.0 {
             state.health / state.max_health
         } else {
             0.0
         };
-        let hp_frame = bar_frame_down(hp_fill);
+        let hp_alive = state.health.is_finite() && state.health > 0.0 && state.max_health.is_finite() && state.max_health > 0.0;
+        let hp_frame = if hp_alive {
+            bar_frame_down(hp_fill).min(99)
+        } else {
+            bar_frame_down(hp_fill)
+        };
         if self.last.health_frame != Some(hp_frame) {
             self.goto_and_stop_frame(player, Some("p1.health"), hp_frame)?;
             self.last.health_frame = Some(hp_frame);
@@ -4873,6 +4963,20 @@ impl Bl2HudDriver {
         if self.last.health_text.as_deref() != Some(hp_text.as_str()) {
             self.set_text_field(player, "p1.health.health_disp", &hp_text)?;
             self.last.health_text = Some(hp_text);
+        }
+        let crit_health_active =
+            state.hud_booted && !health_bootup_in_flight && is_critical_health(state.health, state.max_health);
+        self.critical_health_warning_active = crit_health_active;
+        if self.last.critical_health_warning != Some(crit_health_active) {
+            if self.p1_keys.contains("health") {
+                if crit_health_active {
+                    let _ = self.goto_and_play_label(player, Some("p1.health.flash"), "go");
+                    self.oneshot_anim_remaining_sec = self.oneshot_anim_remaining_sec.max(0.8);
+                } else if self.last.critical_health_warning == Some(true) {
+                    let _ = self.goto_and_stop_label(player, Some("p1.health.flash"), "stop");
+                }
+            }
+            self.last.critical_health_warning = Some(crit_health_active);
         }
 
         // 4. Shield bar & rounded integer text (`"none"` when no shield equipped).
@@ -5249,15 +5353,17 @@ impl Bl2HudDriver {
         self.last.second_wind_active = state.second_wind_active;
 
         // 10. Mission tracker (`p1.MissionNotifications.Module1..6`).
-        //     Gate writes while a `mission_fanfare` is active OR while `p1.init` `"health"` bootup
-        //     is in flight (preventing naked tracker rows from floating in the top-right corner
-        //     before `p1.init` F335 reveals `p1.minimapEcho.minimap`; UNVERIFIED live).
-        let desired_mission_fanfare = if health_bootup_in_flight {
+        //     Gate writes and visibility cleanly on HUD bootup + mission module readiness:
+        //     suppress while pre-ECHO (`!state.hud_booted`), while `p1.init` `"health"` or
+        //     `"objective"` bootup is in flight, or while `mission_tracker_unlocked` is `false`
+        //     so quest tracker text never clutters the minimap during the opening before ECHO /
+        //     mission HUD activation (`ref_01.png`, `ref_angel_live.png`; **UNVERIFIED** live).
+        let desired_mission_fanfare = if !mission_tracker_ready {
             None
         } else {
             resolve_mission_fanfare(state.mission_fanfare.as_ref())
         };
-        let desired_mission_tracker = if health_bootup_in_flight {
+        let desired_mission_tracker = if !mission_tracker_ready {
             None
         } else {
             state.mission_tracker.clone()
@@ -5269,6 +5375,12 @@ impl Bl2HudDriver {
                 mission_tracker_applied = true;
             }
             self.last.mission_tracker = Some(desired_mission_tracker.clone());
+        }
+        if self.p1_keys.contains("MissionNotifications")
+            && self.last.mission_notifications_visible != Some(mission_tracker_ready)
+        {
+            self.set_bool(player, "p1.MissionNotifications._visible", mission_tracker_ready)?;
+            self.last.mission_notifications_visible = Some(mission_tracker_ready);
         }
 
         // 11. Interaction / use prompt (`p1.tools` + bound `desc` variable), falling back to the active
@@ -5441,7 +5553,7 @@ impl Bl2HudDriver {
             desired_mission_fanfare,
             desired_mission_tracker.as_ref(),
             mission_tracker_applied,
-            state.hud_booted && !health_bootup_in_flight,
+            mission_tracker_ready,
         )?;
         self.sync_hud_bootup(player, state)?;
         self.sync_dialog_subtitle(
@@ -7666,16 +7778,18 @@ impl Bl2HudDriver {
         duration_hint: Option<f32>,
     ) -> Result<(), MovieError> {
         const SUB_SHADOW_NAME: &str = "__ow_sub_shadow";
+        const SUB_OUTLINE_EXTRA: [(&str, f64, f64, f64); 3] = [
+            ("__ow_sub_outline_ul", 18_997.0, -SUBTITLE_STROKE_OFFSET_PX, -SUBTITLE_STROKE_OFFSET_PX),
+            ("__ow_sub_outline_ur", 18_998.0, SUBTITLE_STROKE_OFFSET_PX, -SUBTITLE_STROKE_OFFSET_PX),
+            ("__ow_sub_outline_dl", 18_999.0, -SUBTITLE_STROKE_OFFSET_PX, SUBTITLE_STROKE_OFFSET_PX),
+        ];
         const SUB_FG_NAME: &str = "__ow_sub_fg";
         // Top-down centered white `$WillowBody` size-22 subtitles anchored strictly below
-        // `p1.init`'s horizontal cyan progress bar (`y <= 508.0`), inside `x = 230..1050`
-        // (`SUBTITLE_BOX_W = 820.0`, centered at `640`) and `y = 532..644` (`SUBTITLE_BOX_H = 112.0`):
-        // - 1-line opening caption sits at `y ~= 532..561` (matching real BL2's `y = 537..561`,
-        //   `x = 284..994`).
-        // - 2-3 line captions expand downward (`y ~= 532..615`), staying 100% below `p1.init`,
-        //   strictly above `Hud3dWarp`'s bottom clusters (`y0 = 618.0`), and strictly above the
-        //   XP bar (`y = 661.0`). Longer captions paginate across timed segments with zero dropped
-        //   words (**UNVERIFIED** fitted host layout).
+        // `p1.init`'s horizontal cyan progress bar (`y <= 508.0`), inside `x = 120..1160`
+        // (`SUBTITLE_BOX_W = 1040.0`, centered at `640`) and `y = 532..644` (`SUBTITLE_BOX_H = 112.0`):
+        // - Crisp thin `1.25 px` black outline (`__ow_sub_shadow` + 3 opposing thin stroke fields)
+        //   matching BL2's crisp thin 1–1.5 px black stroke on white letters (`ref_01.png`,
+        //   `ref_angel_live.png`; **UNVERIFIED** fitted host layout).
         const MAX_METRIC_TIGHTEN_ITERS: usize = 4;
 
         if self.last.subtitle_fields_failed {
@@ -7698,6 +7812,9 @@ impl Bl2HudDriver {
             if !self.last.subtitle_fields_created {
                 self.last.dialog_subtitle = Some(None);
                 return Ok(());
+            }
+            for &(name, _, _, _) in &SUB_OUTLINE_EXTRA {
+                let _ = self.set_bool(player, &format!("{name}._visible"), false);
             }
             self.set_bool(player, &format!("{SUB_SHADOW_NAME}._visible"), false)?;
             self.set_bool(player, &format!("{SUB_FG_NAME}._visible"), false)?;
@@ -7735,8 +7852,8 @@ impl Bl2HudDriver {
                 &[
                     AsValue::String(SUB_SHADOW_NAME.to_string()),
                     AsValue::Number(19_000.0),
-                    AsValue::Number(SUBTITLE_BOX_X + 2.0),
-                    AsValue::Number(SUBTITLE_BOX_TOP_Y + 2.0),
+                    AsValue::Number(SUBTITLE_BOX_X + SUBTITLE_STROKE_OFFSET_PX),
+                    AsValue::Number(SUBTITLE_BOX_TOP_Y + SUBTITLE_STROKE_OFFSET_PX),
                     AsValue::Number(SUBTITLE_BOX_W),
                     AsValue::Number(SUBTITLE_BOX_H),
                 ],
@@ -7761,7 +7878,27 @@ impl Bl2HudDriver {
                 self.last.dialog_subtitle = Some(desired_rendered);
                 return Ok(());
             }
-            for field in [SUB_SHADOW_NAME, SUB_FG_NAME] {
+            for &(name, depth, dx, dy) in &SUB_OUTLINE_EXTRA {
+                let _ = self.invoke_raw(
+                    player,
+                    "createTextField",
+                    &[
+                        AsValue::String(name.to_string()),
+                        AsValue::Number(depth),
+                        AsValue::Number(SUBTITLE_BOX_X + dx),
+                        AsValue::Number(SUBTITLE_BOX_TOP_Y + dy),
+                        AsValue::Number(SUBTITLE_BOX_W),
+                        AsValue::Number(SUBTITLE_BOX_H),
+                    ],
+                );
+            }
+            for field in [
+                SUB_OUTLINE_EXTRA[0].0,
+                SUB_OUTLINE_EXTRA[1].0,
+                SUB_OUTLINE_EXTRA[2].0,
+                SUB_SHADOW_NAME,
+                SUB_FG_NAME,
+            ] {
                 let _ = self.set_bool(player, &format!("{field}.embedFonts"), true);
                 let _ = self.set_bool(player, &format!("{field}.multiline"), true);
                 let _ = self.set_bool(player, &format!("{field}.wordWrap"), true);
@@ -7770,7 +7907,14 @@ impl Bl2HudDriver {
                 let _ = self.set_bool(player, &format!("{field}.border"), false);
                 let _ = self.set_bool(player, &format!("{field}.background"), false);
             }
-            let _ = self.set_number(player, &format!("{SUB_SHADOW_NAME}._alpha"), 88.0);
+            for field in [
+                SUB_OUTLINE_EXTRA[0].0,
+                SUB_OUTLINE_EXTRA[1].0,
+                SUB_OUTLINE_EXTRA[2].0,
+                SUB_SHADOW_NAME,
+            ] {
+                let _ = self.set_number(player, &format!("{field}._alpha"), 94.0);
+            }
             self.last.subtitle_fields_created = true;
         }
 
@@ -7791,6 +7935,9 @@ impl Bl2HudDriver {
             let shadow_html = format!(
                 "<p align=\"center\"><font face=\"$WillowBody\" size=\"{SUBTITLE_FONT_SIZE_PX}\" color=\"#000000\"><b>{enc_line}</b></font></p>"
             );
+            for &(name, _, _, _) in &SUB_OUTLINE_EXTRA {
+                let _ = self.set_string(player, &format!("{name}.htmlText"), &shadow_html);
+            }
             self.set_string(player, &format!("{SUB_SHADOW_NAME}.htmlText"), &shadow_html)?;
             self.set_string(player, &format!("{SUB_FG_NAME}.htmlText"), &fg_html)?;
             rendered_page = page_text;
@@ -7834,8 +7981,12 @@ impl Bl2HudDriver {
         let _ = self.set_number(
             player,
             &format!("{SUB_SHADOW_NAME}._y"),
-            SUBTITLE_BOX_TOP_Y + 2.0,
+            SUBTITLE_BOX_TOP_Y + SUBTITLE_STROKE_OFFSET_PX,
         );
+        for &(name, _, _, dy) in &SUB_OUTLINE_EXTRA {
+            let _ = self.set_number(player, &format!("{name}._y"), SUBTITLE_BOX_TOP_Y + dy);
+            let _ = self.set_bool(player, &format!("{name}._visible"), true);
+        }
         self.set_bool(player, &format!("{SUB_SHADOW_NAME}._visible"), true)?;
         self.set_bool(player, &format!("{SUB_FG_NAME}._visible"), true)?;
         self.last.dialog_subtitle = Some(Some((key.0, rendered_page)));
@@ -7883,11 +8034,9 @@ impl Bl2HudDriver {
             }
         }
         if self.p1_keys.contains("MissionNotifications") {
-            self.set_bool(
-                player,
-                "p1.MissionNotifications._visible",
-                hud_booted && !health_bootup_starting,
-            )?;
+            let mn_vis = hud_booted && !health_bootup_starting && self.mission_tracker_unlocked;
+            self.set_bool(player, "p1.MissionNotifications._visible", mn_vis)?;
+            self.last.mission_notifications_visible = Some(mn_vis);
         }
         self.last.hud_booted = Some(hud_booted);
         Ok(())
@@ -8688,6 +8837,9 @@ impl Bl2HudDriver {
                                     "bullets" => self.last.bullets_visible = Some(false),
                                     "grenades" => self.last.grenades_visible = Some(false),
                                     "character" => self.last.character_visible = Some(false),
+                                    "MissionNotifications" => {
+                                        self.last.mission_notifications_visible = Some(false);
+                                    }
                                     "crosshairs" => {
                                         self.last.crosshairs_visible = Some(false);
                                         self.set_bool(player, "p1.crosshairs.outer._visible", false)?;
@@ -8701,6 +8853,11 @@ impl Bl2HudDriver {
                             self.set_bool(player, "p1.minimapEcho.minimap._visible", false)?;
                             self.last.show_minimap_inner = Some(false);
                         }
+                    } else if desired.module == HudBootupModule::Objective
+                        && self.p1_keys.contains("MissionNotifications")
+                    {
+                        self.set_bool(player, "p1.MissionNotifications._visible", false)?;
+                        self.last.mission_notifications_visible = Some(false);
                     }
                     if clip_path == "p1.init" {
                         self.played_init_frames.insert(play_label.to_ascii_lowercase());
@@ -8839,10 +8996,15 @@ impl Bl2HudDriver {
             if self.p1_keys.contains(clip) {
                 let vis = if clip == "crosshairs" {
                     state.hud_booted && state.weapon_out
+                } else if clip == "MissionNotifications" {
+                    state.hud_booted && self.mission_tracker_unlocked
                 } else {
                     state.hud_booted
                 };
                 self.set_bool(player, &format!("p1.{clip}._visible"), vis)?;
+                if clip == "MissionNotifications" {
+                    self.last.mission_notifications_visible = Some(vis);
+                }
                 if clip == "crosshairs" {
                     self.last.crosshairs_visible = Some(vis);
                     let outer_vis = vis && !self.is_hip_crosshair_hidden();
@@ -14891,11 +15053,17 @@ mod story_a1_hud_tests {
             other => panic!("expected Number for __ow_sub_shadow._y, got {other:?}"),
         };
         assert!((fg_x - SUBTITLE_BOX_X).abs() < 0.5, "SUB_X must be 120.0, got {fg_x}");
-        assert!((sh_x - (SUBTITLE_BOX_X + 2.0)).abs() < 0.5, "shadow X offset must be +2.0, got {sh_x}");
+        assert!(
+            (sh_x - (SUBTITLE_BOX_X + SUBTITLE_STROKE_OFFSET_PX)).abs() < 0.5,
+            "shadow X offset must be +{SUBTITLE_STROKE_OFFSET_PX}, got {sh_x}"
+        );
         assert!((fg_w - SUBTITLE_BOX_W).abs() < 0.5, "SUB_W must be 1040.0, got {fg_w}");
         assert!((fg_h - SUBTITLE_BOX_H).abs() < 0.5, "SUB_H must be 112.0, got {fg_h}");
         assert!((fg_y - SUBTITLE_BOX_TOP_Y).abs() < 0.5, "SUB_TOP_Y must be 532.0, got {fg_y}");
-        assert!((sh_y - (SUBTITLE_BOX_TOP_Y + 2.0)).abs() < 0.5, "shadow Y offset must be +2.0, got {sh_y} vs {fg_y}");
+        assert!(
+            (sh_y - (SUBTITLE_BOX_TOP_Y + SUBTITLE_STROKE_OFFSET_PX)).abs() < 0.5,
+            "shadow Y offset must be +{SUBTITLE_STROKE_OFFSET_PX}, got {sh_y} vs {fg_y}"
+        );
         let calls_after_first = driver.avm_calls_total();
 
         // Identical subtitle on next tick diff-skips with 0 extra AVM1 calls.
@@ -20012,6 +20180,141 @@ mod w2_killskill_badges_toasts_tests {
         assert!(
             max_cy > scy + 80.0,
             "200xp popup must drop smoothly downward toward p1.xpbar (start_y={scy:?}, max_y={max_cy:?})"
+        );
+    }
+
+    #[test]
+    fn w7_4_critical_health_warning_and_pre_boot_mission_tracker_suppression() {
+        // 1. Critical health predicate boundary checks (`<= 25%` HP while alive).
+        assert!(is_critical_health(10.0, 80.0));
+        assert!(is_critical_health(25.0, 100.0));
+        assert!(is_critical_health(0.1, 100.0));
+        assert!(!is_critical_health(25.1, 100.0));
+        assert!(!is_critical_health(0.0, 100.0));
+        assert!(!is_critical_health(-5.0, 100.0));
+        assert!(!is_critical_health(10.0, 0.0));
+        assert!(!is_critical_health(f32::NAN, 100.0));
+
+        // 2. Synthetic SWF with `p1.health`, `p1.MissionNotifications.Module1..6`, and `p1.init`.
+        let swf = super::build_synthetic_hud_swf_for_bootup_test();
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&ow_ui::movie::MovieDescriptor::new(
+                "UI_HUD/HUD_w7_4_crit_tracker.swf",
+                swf,
+            ))
+            .unwrap();
+        let mut driver = Bl2HudDriver::new(handle);
+        driver.set_apply_3d_turn(false);
+
+        // Pre-ECHO (`hud_booted == false`): mission tracker MUST NOT populate Module1..6 or show,
+        // and critical-health warning stays inactive while HUD is unbooted.
+        let mut state = Bl2HudState::default().with_hud_booted(false);
+        state.health = 10.0;
+        state.max_health = 80.0;
+        state.mission_tracker = Some(MissionTrackerState::new(
+            "Synth Opening Quest",
+            vec![MissionTrackerLine::new("Follow guide", false, false)],
+        ));
+        assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
+        assert!(!driver.is_critical_health_warning_active());
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.MissionNotifications._visible")
+                .unwrap(),
+            AsValue::Bool(false),
+            "pre-ECHO opening must keep MissionNotifications hidden"
+        );
+        assert_ne!(
+            player
+                .get_variable(handle, "p1.MissionNotifications.Module1.stopFrame")
+                .unwrap(),
+            AsValue::String("NoMovement".to_string()),
+            "pre-ECHO opening must not populate MissionNotifications Module1"
+        );
+
+        // Boot HUD with mission tracker still locked (`set_mission_tracker_unlocked(false)`):
+        // health bar lands on critical frame 75..=99 (`10/80 -> 88`) and activates warning animation,
+        // while MissionNotifications stays cleanly suppressed beneath the minimap!
+        driver.set_mission_tracker_unlocked(false);
+        assert!(!driver.is_mission_tracker_unlocked());
+        state.hud_booted = true;
+        assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
+        assert!(
+            driver.is_critical_health_warning_active(),
+            "10/80 HP on booted HUD must activate critical-health warning indicator"
+        );
+        assert!(
+            driver.has_active_transient_animation(),
+            "critical-health warning must keep Ruffle advancing the pulsing red triangle sprite"
+        );
+        assert_eq!(
+            driver.last.health_frame,
+            Some(bar_frame_down(10.0 / 80.0)),
+            "10/80 HP must land inside Sprite 629 red-triangle frame band (67..=99)"
+        );
+        assert!(
+            driver.last.health_frame.is_some_and(|f| (67..=99).contains(&f)),
+            "10/80 HP frame must stay in Sprite 629 critical band (67..=99)"
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.MissionNotifications._visible")
+                .unwrap(),
+            AsValue::Bool(false),
+            "locked mission tracker must keep MissionNotifications hidden after health boot"
+        );
+
+        // Barely-alive health (`0.1 / 100.0`) clamps to frame 99 (never 100 which removes Sprite 629).
+        state.health = 0.1;
+        state.max_health = 100.0;
+        assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
+        assert_eq!(
+            driver.last.health_frame,
+            Some(99),
+            "barely-alive health must stay on frame 99 so red warning triangle stays mounted"
+        );
+        assert!(driver.is_critical_health_warning_active());
+
+        // Unlocking mission tracker reveals & populates `p1.MissionNotifications.Module1`, and
+        // recovering above 25% HP deactivates the critical-health warning cleanly.
+        driver.set_mission_tracker_unlocked(true);
+        state.health = 65.0;
+        state.max_health = 100.0;
+        assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
+        assert!(!driver.is_critical_health_warning_active());
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.MissionNotifications._visible")
+                .unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.MissionNotifications.Module1.stopFrame")
+                .unwrap(),
+            AsValue::String("NoMovement".to_string())
+        );
+
+        // Objective module bootup (`HudBootupModule::Objective`) suppresses MissionNotifications
+        // while playing and restores cleanly on completion.
+        state.hud_bootup = Some(HudBootupHudState::for_module(HudBootupModule::Objective, 2));
+        assert!(driver.sync_after_advance(&mut player, &state, 1.0 / 24.0).unwrap());
+        assert!(driver.is_objective_bootup_playing());
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.MissionNotifications._visible")
+                .unwrap(),
+            AsValue::Bool(false),
+            "Objective bootup in flight must hide MissionNotifications until ready"
+        );
+        assert!(driver.sync_after_advance(&mut player, &state, 5.5).unwrap());
+        assert!(!driver.is_objective_bootup_playing());
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.MissionNotifications._visible")
+                .unwrap(),
+            AsValue::Bool(true)
         );
     }
 }
