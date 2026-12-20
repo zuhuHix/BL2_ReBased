@@ -419,19 +419,35 @@ fn is_menu_level(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     Ok(Value::Bool(false))
 }
 
+fn req_opt_bool(c: &NativeCall<'_>, idx: usize, name: &str, default: bool, what: &str) -> Result<bool, VmError> {
+    if !c.has(idx) {
+        return Ok(default);
+    }
+    match c.arg(idx)? {
+        Value::Bool(b) => Ok(*b),
+        Value::None => Ok(default),
+        other => Err(script(what, format!("{name} holds {}, expected bool", other.kind_name()))),
+    }
+}
+
+fn req_opt_obj(c: &NativeCall<'_>, idx: usize, name: &str, what: &str) -> Result<Option<ObjRef>, VmError> {
+    if !c.has(idx) {
+        return Ok(None);
+    }
+    match c.arg(idx)? {
+        Value::Object(o) => Ok(*o),
+        Value::None => Ok(None),
+        other => Err(script(what, format!("{name} holds {}, expected object", other.kind_name()))),
+    }
+}
+
 fn notify_match_started(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const WHAT: &str = "WorldInfo.NotifyMatchStarted";
     let _me = require_live_receiver(c.vm, c.this, "Engine.WorldInfo", WHAT)?;
-    let opt_bool = |idx: usize| -> bool {
-        match c.arg(idx) {
-            Ok(Value::Bool(b)) => *b,
-            _ => true,
-        }
-    };
     let event = crate::world::SequenceBringupEvent::MatchStarted {
-        activate_level_startup: opt_bool(0),
-        activate_level_beginning: opt_bool(1),
-        activate_level_loaded: opt_bool(2),
+        activate_level_startup: req_opt_bool(c, 0, "bShouldActivateLevelStartupEvents", true, WHAT)?,
+        activate_level_beginning: req_opt_bool(c, 1, "bShouldActivateLevelBeginningEvents", true, WHAT)?,
+        activate_level_loaded: req_opt_bool(c, 2, "bShouldActivateLevelLoadedEvents", true, WHAT)?,
     };
     crate::world::notify_level_sequence_bringup(c.vm, event)?;
     Ok(Value::None)
@@ -461,13 +477,20 @@ fn find_seq_objects_by_class(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         Value::None => None,
         other => return Err(script(WHAT, format!("DesiredClass holds {}, expected class", other.kind_name()))),
     };
-    let recursive = match c.arg(1) {
-        Ok(Value::Bool(b)) => *b,
-        _ => true,
-    };
-    let mut results: Vec<Value> = match c.arg(2) {
-        Ok(Value::Array(existing)) => existing.as_ref().clone(),
-        _ => Vec::new(),
+    let recursive = req_opt_bool(c, 1, "bRecursive", true, WHAT)?;
+    let mut results: Vec<Value> = if !c.has(2) {
+        Vec::new()
+    } else {
+        match c.arg(2)? {
+            Value::Array(existing) => existing.as_ref().clone(),
+            Value::None => Vec::new(),
+            other => {
+                return Err(script(
+                    WHAT,
+                    format!("OutputObjects holds {}, expected array", other.kind_name()),
+                ));
+            }
+        }
     };
     if let Some(target_cls) = target_class {
         let seq_cls = c.vm.space.classes.by_path("Engine.Sequence");
@@ -530,6 +553,7 @@ fn add_player_to_director_tracks(c: &mut NativeCall<'_>) -> Result<Value, VmErro
         return Err(NotYet::not_ported(format!("{WHAT} under ParityMode::Reference"), RECORD).into());
     }
     let _me = require_live_receiver(c.vm, c.this, "Engine.SeqAct_Interp", WHAT)?;
+    let _pc = req_opt_obj(c, 0, "PC", WHAT)?;
     // Host MatineeRuntime resolves local players when activating InterpGroupDirector tracks; during PostLogin
     // no director group is active yet (UNVERIFIED).
     Ok(Value::None)
@@ -541,6 +565,21 @@ fn sequence_event_check_activate(c: &mut NativeCall<'_>) -> Result<Value, VmErro
         return Err(NotYet::not_ported(format!("{WHAT} under ParityMode::Reference"), RECORD).into());
     }
     let _me = require_live_receiver(c.vm, c.this, "Engine.SequenceEvent", WHAT)?;
+    let _orig = req_opt_obj(c, 0, "InOriginator", WHAT)?;
+    let _inst = req_opt_obj(c, 1, "InInstigator", WHAT)?;
+    let _test = req_opt_bool(c, 2, "bTest", false, WHAT)?;
+    if c.has(3) {
+        match c.arg(3)? {
+            Value::Array(_) | Value::None => {}
+            other => {
+                return Err(script(
+                    WHAT,
+                    format!("ActivateIndices holds {}, expected array", other.kind_name()),
+                ));
+            }
+        }
+    }
+    let _push_top = req_opt_bool(c, 4, "bPushTop", false, WHAT)?;
     // Kismet event impulse dispatch belongs to the Phase 2B Kismet runtime (keep-existing binding so Phase 2B can
     // provide full CheckActivate dispatch without changing ow-world; UNVERIFIED).
     Ok(Value::Bool(false))

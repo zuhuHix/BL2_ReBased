@@ -831,7 +831,7 @@ fn read_move_inner(
             && !subs.is_empty()
         {
             if let Some(diag) = skipped.as_deref_mut() {
-                *diag.entry("InterpTrackMove.SubTracks".to_string()).or_insert(0) += 1;
+                crate::world::insert_capped_diag(diag, "InterpTrackMove.SubTracks".to_string(), 1);
             } else {
                 return Err(not_yet("an InterpTrackMove with sub-tracks".into()));
             }
@@ -851,7 +851,7 @@ fn read_move_inner(
             })
         {
             if let Some(diag) = skipped.as_deref_mut() {
-                *diag.entry("InterpTrackMove.LookupTrack".to_string()).or_insert(0) += 1;
+                crate::world::insert_capped_diag(diag, "InterpTrackMove.LookupTrack".to_string(), 1);
             } else {
                 return Err(not_yet("an InterpTrackMove with lookup keys (a key that names a group)".into()));
             }
@@ -862,7 +862,7 @@ fn read_move_inner(
         Some("IMF_RelativeToInitial") => MoveFrame::RelativeToInitial,
         other => {
             if let Some(diag) = skipped.as_deref_mut() {
-                *diag.entry(format!("InterpTrackMove.MoveFrame({other:?})")).or_insert(0) += 1;
+                crate::world::insert_capped_diag(diag, format!("InterpTrackMove.MoveFrame({other:?})"), 1);
                 MoveFrame::World
             } else {
                 return Err(not_yet(format!("an InterpTrackMove with MoveFrame {other:?}")));
@@ -875,7 +875,7 @@ fn read_move_inner(
         other => {
             if let Some(diag) = skipped.as_deref_mut() {
                 let label = other.unwrap_or("None");
-                *diag.entry(format!("InterpTrackMove.RotMode({label})")).or_insert(0) += 1;
+                crate::world::insert_capped_diag(diag, format!("InterpTrackMove.RotMode({label})"), 1);
                 RotMode::Ignore
             } else {
                 return Err(not_yet(format!("an InterpTrackMove with RotMode {other:?}")));

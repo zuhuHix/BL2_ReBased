@@ -25,8 +25,9 @@ use ow_world::world::mapload::load_map;
 use ow_world::world::{SequenceBringupEvent, World, set_level_sequence_bringup};
 
 use ow_host::world::{
-    Driver, MatineeBindings, WorldFrame, WorldLink, WorldTick, build_installed, install_physics_with_matinee,
-    matinee, play_balance, read_op_variables,
+    DIAG_OVERFLOW_KEY, Driver, HostLiveSetRotationPack, MAX_DIAG_KEYS, MatineeBindings, WorldFrame, WorldLink,
+    WorldTick, WorldTickDiagnostics, build_installed, install_physics_with_matinee, matinee, play_balance,
+    read_op_variables,
 };
 
 fn discover_cooked_dir() -> Option<PathBuf> {
@@ -550,7 +551,227 @@ fn synthetic_live_play_matinee_and_remote_role_diagnostics() {
     let mut vm_ref = Vm::new(ObjectSpace::new(), defs_ref, Rc::new(AttributeSystem::new_empty()), ParityMode::Reference);
     assert!(ow_world::world::enable_live_play_tick_policy(&mut vm_ref).is_err());
 
+    // LivePlayTickPolicy with WorldInfo.NetMode != 0 (e.g. NM_Client = 3) must FAIL CLOSED and still refuse RemoteRole == 2.
+    let wi = report.world_info;
+    let wi_cls = world.vm.space.heap.get(wi).unwrap().class;
+    let p_netmode = world.vm.space.prop(wi_cls, "NetMode").unwrap();
+    world.vm.space.write(wi, PropAddr::scalar(p_netmode), Value::Byte(3)).unwrap();
+    let err = world.tick(1.0 / 60.0).unwrap_err();
+    assert!(err.to_string().contains("RemoteRole"), "non-standalone NetMode must still refuse RemoteRole==2: {err}");
+
+    // read_op_variables in ParityMode::Reference stays strictly conservative (SeqVar_Named / SeqVar_External /
+    // SeqVar_ObjectList keep complete() == false).
+    let mut world_ref = World::new(vm_ref, play_balance().unwrap(), &[]).unwrap();
+    let report_ref = load_map(&mut world_ref, &PackageName::parse("ToyDiag_P").unwrap()).unwrap();
+    let seq_ref = report_ref.game_sequences[0];
+    let ext_ref = alloc(&mut world_ref.vm, "Engine.SeqVar_External", "ExtRef", Some(seq_ref));
+    let named_ref = alloc(&mut world_ref.vm, "Engine.SeqVar_Named", "NamedRef", Some(seq_ref));
+    let n_hero = world_ref.vm.space.names.intern("Hero");
+    set(&mut world_ref.vm, named_ref, "FindVarName", Value::Name(n_hero));
+    let op_ref = alloc(&mut world_ref.vm, "Engine.SeqAct_Interp", "InterpRef", Some(seq_ref));
+    let link_ty_ref = world_ref.vm.space.classes.struct_by_path("Engine.Object.SeqVarLink").unwrap();
+    let layout_ref = world_ref.vm.space.classes.struct_layout(link_ty_ref).unwrap();
+    let Value::Struct(z_ref) = layout_ref.zero().clone() else { panic!("link struct") };
+    let mut f_ref = z_ref.fields.clone();
+    let (v_idx_ref, _) = layout_ref.field(world_ref.vm.space.names.find("LinkedVariables").unwrap()).unwrap();
+    f_ref[usize::try_from(v_idx_ref).unwrap()] = Value::array(vec![
+        Value::Object(Some(named_ref)),
+        Value::Object(Some(ext_ref)),
+    ]);
+    set(
+        &mut world_ref.vm,
+        op_ref,
+        "VariableLinks",
+        Value::array(vec![Value::structure(link_ty_ref, f_ref)]),
+    );
+    let mut ref_bindings = MatineeBindings::default();
+    read_op_variables(&mut world_ref.vm, op_ref, &mut ref_bindings).unwrap();
+    assert!(!ref_bindings.complete(), "Reference mode must keep complete() == false on SeqVar_Named/External");
+    assert_eq!(ref_bindings.unreadable, 2);
+
+    // WorldTickDiagnostics enforces MAX_DIAG_KEYS cap and routes excess keys into "<overflow>".
+    let mut capped = WorldTickDiagnostics::default();
+    for i in 0..(MAX_DIAG_KEYS + 10) {
+        capped.record_deferred_physics(format!("key_{i}"));
+    }
+    assert_eq!(capped.deferred_physics.len(), MAX_DIAG_KEYS);
+    assert_eq!(capped.deferred_physics.get(DIAG_OVERFLOW_KEY), Some(&11));
+
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn synthetic_host_live_set_rotation_pack_rigidity_cycles_and_reference_invariance() {
+    let build_rot_world = |parity: ParityMode| {
+        let mut space = ObjectSpace::new();
+        let obj_cls = space.classes.define("Core.Object", None, vec![]).unwrap();
+        let vec_ty = space
+            .classes
+            .define_struct(
+                "Core.Object.Vector",
+                None,
+                vec![
+                    PropertyDecl::new(space.names.intern("X"), PropKind::Float),
+                    PropertyDecl::new(space.names.intern("Y"), PropKind::Float),
+                    PropertyDecl::new(space.names.intern("Z"), PropKind::Float),
+                ],
+            )
+            .unwrap();
+        let rot_ty = space
+            .classes
+            .define_struct(
+                "Core.Object.Rotator",
+                None,
+                vec![
+                    PropertyDecl::new(space.names.intern("Pitch"), PropKind::Int),
+                    PropertyDecl::new(space.names.intern("Yaw"), PropKind::Int),
+                    PropertyDecl::new(space.names.intern("Roll"), PropKind::Int),
+                ],
+            )
+            .unwrap();
+        let obj_prop = PropKind::Object { class: obj_cls };
+        let actor_cls = space
+            .classes
+            .define(
+                "Engine.Actor",
+                Some(obj_cls),
+                vec![
+                    PropertyDecl::new(space.names.intern("bDeleteMe"), PropKind::Bool),
+                    PropertyDecl::new(space.names.intern("bStatic"), PropKind::Bool),
+                    PropertyDecl::new(space.names.intern("bMovable"), PropKind::Bool),
+                    PropertyDecl::new(space.names.intern("bIgnoreBaseRotation"), PropKind::Bool),
+                    PropertyDecl::new(space.names.intern("BaseSkelComponent"), obj_prop.clone()),
+                    PropertyDecl::new(space.names.intern("Location"), PropKind::Struct(vec_ty)),
+                    PropertyDecl::new(space.names.intern("Rotation"), PropKind::Struct(rot_ty)),
+                    PropertyDecl::new(space.names.intern("RelativeLocation"), PropKind::Struct(vec_ty)),
+                    PropertyDecl::new(space.names.intern("RelativeRotation"), PropKind::Struct(rot_ty)),
+                    PropertyDecl::new(space.names.intern("Attached"), PropKind::Array(Box::new(obj_prop))),
+                ],
+            )
+            .unwrap();
+        let mut vm = Vm::new(
+            space,
+            DefStore::new_empty(),
+            Rc::new(AttributeSystem::new_empty()),
+            parity,
+        );
+        let p_new_rot = vm.space.names.intern("NewRotation");
+        let f_set_rot = vm
+            .declare_function(
+                FunctionDecl::native(
+                    ObjectPath::parse("Engine.Actor.SetRotation").unwrap(),
+                    "Actor.SetRotation(rotator)",
+                )
+                .with_owner(actor_cls)
+                .with_params(vec![PropertyDecl::new(p_new_rot, PropKind::Struct(rot_ty))]),
+            )
+            .unwrap();
+        let world = World::new(vm, play_balance().unwrap(), &[&HostLiveSetRotationPack]).unwrap();
+        (world, actor_cls, vec_ty, rot_ty, f_set_rot)
+    };
+
+    // 1. ParityMode::Reference leaves Engine.Actor.SetRotation unbound.
+    let (mut w_ref, actor_cls_ref, _, rot_ty_ref, f_ref) = build_rot_world(ParityMode::Reference);
+    assert!(!w_ref.vm.is_bound_unaudited(f_ref));
+    let a_ref = w_ref.vm.instantiate(actor_cls_ref, "RefActor").unwrap();
+    let rot_zero = Value::structure(rot_ty_ref, vec![Value::Int(0), Value::Int(16384), Value::Int(0)]);
+    assert!(w_ref.vm.call(f_ref, Some(a_ref), vec![rot_zero]).is_err());
+
+    // 2. ParityMode::Off propagates rigid location & rotation across multi-depth Attached children,
+    //    honors bIgnoreBaseRotation, handles self-attachment + cycles safely, and skips bStatic/bDeleteMe.
+    let (mut w, actor_cls, vec_ty, rot_ty, f_set_rot) = build_rot_world(ParityMode::Off);
+    let set = |vm: &mut Vm, o: ObjRef, name: &str, v: Value| {
+        let c = vm.space.heap.get(o).unwrap().class;
+        let p = vm.space.prop(c, name).unwrap();
+        vm.space.write(o, PropAddr::scalar(p), v).unwrap();
+    };
+    let get = |vm: &Vm, o: ObjRef, name: &str| {
+        let c = vm.space.heap.get(o).unwrap().class;
+        let p = vm.space.prop(c, name).unwrap();
+        vm.space.read(o, PropAddr::scalar(p)).unwrap().clone()
+    };
+    let vec_val = |x: f32, y: f32, z: f32| Value::structure(vec_ty, vec![Value::Float(x), Value::Float(y), Value::Float(z)]);
+    let rot_val = |p: i32, y: i32, r: i32| Value::structure(rot_ty, vec![Value::Int(p), Value::Int(y), Value::Int(r)]);
+
+    let root = w.vm.instantiate(actor_cls, "Root").unwrap();
+    let child = w.vm.instantiate(actor_cls, "Child").unwrap();
+    let grand = w.vm.instantiate(actor_cls, "Grand").unwrap();
+    let ign = w.vm.instantiate(actor_cls, "IgnoreRotChild").unwrap();
+    let dead = w.vm.instantiate(actor_cls, "DeletedChild").unwrap();
+    for a in [root, child, grand, ign, dead] {
+        set(&mut w.vm, a, "bMovable", Value::Bool(true));
+    }
+    set(&mut w.vm, root, "Location", vec_val(10.0, 0.0, 0.0));
+    set(&mut w.vm, child, "RelativeLocation", vec_val(10.0, 0.0, 0.0));
+    set(&mut w.vm, grand, "RelativeLocation", vec_val(5.0, 0.0, 0.0));
+    set(&mut w.vm, ign, "RelativeLocation", vec_val(10.0, 0.0, 0.0));
+    set(&mut w.vm, ign, "bIgnoreBaseRotation", Value::Bool(true));
+    set(&mut w.vm, ign, "Rotation", rot_val(0, 4096, 0));
+    set(&mut w.vm, dead, "bDeleteMe", Value::Bool(true));
+    set(&mut w.vm, dead, "RelativeLocation", vec_val(10.0, 0.0, 0.0));
+
+    // Attach self (root), child, ign, dead; attach grand and cycle back to root on child.
+    set(
+        &mut w.vm,
+        root,
+        "Attached",
+        Value::array(vec![
+            Value::Object(Some(root)),
+            Value::Object(Some(child)),
+            Value::Object(Some(ign)),
+            Value::Object(Some(dead)),
+        ]),
+    );
+    set(
+        &mut w.vm,
+        child,
+        "Attached",
+        Value::array(vec![Value::Object(Some(grand)), Value::Object(Some(root))]),
+    );
+
+    // Rotate root by +90 deg yaw (16384): X-axis maps to +Y.
+    let ok = w.vm.call(f_set_rot, Some(root), vec![rot_val(0, 16384, 0)]).unwrap().ret;
+    assert_eq!(ok, Value::Bool(true));
+
+    let read_xyz = |v: Value| {
+        let s = v.as_struct().unwrap();
+        let f = |i: usize| match s.fields[i] { Value::Float(x) => x, _ => panic!() };
+        [f(0), f(1), f(2)]
+    };
+    let read_pyr = |v: Value| {
+        let s = v.as_struct().unwrap();
+        let f = |i: usize| match s.fields[i] { Value::Int(x) => x, _ => panic!() };
+        [f(0), f(1), f(2)]
+    };
+
+    let child_loc = read_xyz(get(&w.vm, child, "Location"));
+    assert!((child_loc[0] - 10.0).abs() < 1e-3 && (child_loc[1] - 10.0).abs() < 1e-3, "{child_loc:?}");
+    let child_rot = read_pyr(get(&w.vm, child, "Rotation"));
+    assert_eq!(child_rot[1], 16384, "{child_rot:?}");
+
+    // Grandchild at RelativeLocation (5,0,0) of child (10,10,0) rotated +90 deg -> (10, 15, 0).
+    let grand_loc = read_xyz(get(&w.vm, grand, "Location"));
+    assert!((grand_loc[0] - 10.0).abs() < 1e-3 && (grand_loc[1] - 15.0).abs() < 1e-3, "{grand_loc:?}");
+    let grand_rot = read_pyr(get(&w.vm, grand, "Rotation"));
+    assert_eq!(grand_rot[1], 16384, "{grand_rot:?}");
+
+    // bIgnoreBaseRotation child moves in location but preserves its yaw (4096).
+    let ign_rot = read_pyr(get(&w.vm, ign, "Rotation"));
+    assert_eq!(ign_rot[1], 4096, "{ign_rot:?}");
+
+    // bDeleteMe child stays untouched at origin.
+    let dead_loc = read_xyz(get(&w.vm, dead, "Location"));
+    assert_eq!(dead_loc, [0.0, 0.0, 0.0]);
+
+    // bStatic actor after begin_play and bDeleteMe actor reject SetRotation cleanly without mutating Rotation.
+    w.actors().borrow_mut().begin_play();
+    let static_a = w.vm.instantiate(actor_cls, "StaticActor").unwrap();
+    set(&mut w.vm, static_a, "bStatic", Value::Bool(true));
+    set(&mut w.vm, static_a, "bMovable", Value::Bool(true));
+    assert_eq!(w.vm.call(f_set_rot, Some(static_a), vec![rot_val(0, 8192, 0)]).unwrap().ret, Value::Bool(false));
+    assert_eq!(read_pyr(get(&w.vm, static_a, "Rotation")), [0, 0, 0]);
+    assert_eq!(w.vm.call(f_set_rot, Some(dead), vec![rot_val(0, 8192, 0)]).unwrap().ret, Value::Bool(false));
+    assert_eq!(read_pyr(get(&w.vm, dead, "Rotation")), [0, 0, 0]);
 }
 
 #[test]
@@ -613,6 +834,36 @@ fn real_maps_tick_60_frames_and_discover_game_sequences() {
             failures.push(format!(
                 "{map}: ticks={}/60 halted={:?}",
                 last.ticks, last.halted
+            ));
+        }
+        if !last.time_seconds.is_some_and(|t| t >= 0.95) {
+            failures.push(format!(
+                "{map}: expected time_seconds >= 0.95 after 60 ticks, got {:?}",
+                last.time_seconds
+            ));
+        }
+        if !last.diagnostics.skipped_unreadable_vars.is_empty() {
+            failures.push(format!(
+                "{map}: expected 0 skipped_unreadable_vars, got {:?}",
+                last.diagnostics.skipped_unreadable_vars
+            ));
+        }
+        if !last.diagnostics.unresolved_classes.is_empty() {
+            failures.push(format!(
+                "{map}: expected 0 unresolved_classes, got {:?}",
+                last.diagnostics.unresolved_classes
+            ));
+        }
+        if !last.diagnostics.skipped_matinee_tracks.is_empty() {
+            failures.push(format!(
+                "{map}: expected 0 skipped_matinee_tracks, got {:?}",
+                last.diagnostics.skipped_matinee_tracks
+            ));
+        }
+        if !last.diagnostics.deferred_actor_ticks.is_empty() {
+            failures.push(format!(
+                "{map}: expected 0 deferred_actor_ticks, got {:?}",
+                last.diagnostics.deferred_actor_ticks
             ));
         }
     }

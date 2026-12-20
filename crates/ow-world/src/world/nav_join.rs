@@ -334,13 +334,11 @@ impl<'a> TailCursor<'a> {
 }
 
 /// Decodes the leading level tail prefix up through `GameSequences[]` (sections 1-3 of `ULevel::Serialize`).
-/// When `allow_minimal_synthetic` is true and the tail ends immediately after `URL.Protocol` (as in minimal
-/// synthetic test fixtures), returns `Ok(Vec::new())` with `cur` at EOF.
+/// Strict: every field, string length, array count, and export reference is bounds-checked against the export tail.
 fn decode_tail_through_game_sequences(
     pkg: &Package,
     level: i32,
     cur: &mut TailCursor<'_>,
-    allow_minimal_synthetic: bool,
 ) -> Result<Vec<i32>, String> {
     // 1. Level base actor list.
     let owner = cur.i32("Actors.Owner")?;
@@ -351,11 +349,7 @@ fn decode_tail_through_game_sequences(
     cur.skip_n(actor_count, 4, "Actors")?;
 
     // 2. Level URL: Protocol, Host, Map, Portal, Options[], Port, Valid.
-    cur.skip_string("URL.Protocol")?;
-    if allow_minimal_synthetic && cur.pos == cur.data.len() {
-        return Ok(Vec::new());
-    }
-    for field in ["URL.Host", "URL.Map", "URL.Portal"] {
+    for field in ["URL.Protocol", "URL.Host", "URL.Map", "URL.Portal"] {
         cur.skip_string(field)?;
     }
     let opt_count = cur.count("URL.Options")?;
@@ -399,7 +393,7 @@ fn decode_tail_through_game_sequences(
 
 /// Structurally decodes `GameSequences[]` (export indices of root `Engine.Sequence` / `Main_Sequence` objects)
 /// from level export `level`'s untagged tail in `pkg` (UNVERIFIED in game).
-/// Returns an empty list for minimal synthetic level fixtures that terminate immediately after `URL.Protocol`.
+/// Fails cleanly with `Err` on truncated tails, negative counts, overflow, import references, or out-of-bounds exports.
 pub fn decode_level_game_sequences(pkg: &Package, level: i32) -> Result<Vec<i32>, String> {
     let object = pkg.object(level).map_err(|e| e.to_string())?;
     let start = usize::try_from(object.offset).map_err(|_| "negative export offset".to_string())?;
@@ -411,7 +405,7 @@ pub fn decode_level_game_sequences(pkg: &Package, level: i32) -> Result<Vec<i32>
     let tail = pkg.data.get(tail_start..end).ok_or_else(|| "level tail past package data".to_string())?;
 
     let mut cur = TailCursor::new(tail);
-    decode_tail_through_game_sequences(pkg, level, &mut cur, true)
+    decode_tail_through_game_sequences(pkg, level, &mut cur)
 }
 
 /// Structurally decodes the six navigation, cover, and pylon list references from level export `level`'s untagged
@@ -428,7 +422,7 @@ pub fn decode_level_list_refs(pkg: &Package, level: i32) -> Result<LevelListRefs
     let tail = pkg.data.get(tail_start..end).ok_or_else(|| "level tail past package data".to_string())?;
 
     let mut cur = TailCursor::new(tail);
-    let _sequences = decode_tail_through_game_sequences(pkg, level, &mut cur, false)?;
+    let _sequences = decode_tail_through_game_sequences(pkg, level, &mut cur)?;
 
     // 4. Texture streaming instance maps.
     let tmap_count = cur.count("TextureToInstancesMap")?;

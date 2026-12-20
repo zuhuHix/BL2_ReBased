@@ -372,9 +372,9 @@ pub fn load_map(world: &mut World, map: &PackageName) -> Result<MapReport, MapEr
     })
 }
 
-/// Decodes and resolves `PersistentLevel.GameSequences[]` for one loaded level package, appending unique resolved
-/// handles to `out`. Any tail decode or handle resolution failure is logged explicitly to `vm.log` rather than
-/// silently discarded.
+/// Decodes and resolves `PersistentLevel.GameSequences[]` for one loaded level package, verifying that every
+/// resolved export derives from `Engine.Sequence` before appending unique handles to `out`. Any tail decode,
+/// handle resolution, or class mismatch failure is logged explicitly to `vm.log` rather than silently discarded.
 fn collect_level_game_sequences(
     vm: &mut ow_vm::api::Vm,
     package: PackageId,
@@ -393,9 +393,32 @@ fn collect_level_game_sequences(
             return;
         }
     };
+    if seq_indices.is_empty() {
+        return;
+    }
+    let Ok(seq_class) = vm.find_class("Engine.Sequence") else {
+        vm.log.push(format!(
+            "mapload: {level_name} GameSequences[] skipped ({} entries): Engine.Sequence class not found",
+            seq_indices.len()
+        ));
+        return;
+    };
     for r in seq_indices {
         match vm.defs.resolve_ref(&mut vm.space, package, r) {
             Ok(Some(handle)) => {
+                let is_seq = vm
+                    .space
+                    .heap
+                    .get(handle)
+                    .ok()
+                    .is_some_and(|obj| !obj.destroyed && vm.space.classes.is_child_of(obj.class, seq_class));
+                if !is_seq {
+                    let actual = class_path(vm, handle);
+                    vm.log.push(format!(
+                        "mapload: {level_name} GameSequences export {r} ({actual}) does not derive from Engine.Sequence; skipped"
+                    ));
+                    continue;
+                }
                 if !out.contains(&handle) {
                     out.push(handle);
                 }

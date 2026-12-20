@@ -617,3 +617,86 @@ fn skipped_link_property_and_undefined_stub_refuse_write_free() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn decode_level_game_sequences_validates_bounds_overflow_imports_and_oob() {
+    use ow_package::package::Package;
+    use ow_package::testkit::{Export, PackageBuilder};
+
+    let build_pkg = |tail_bytes: Vec<u8>| -> Package {
+        let mut p = PackageBuilder::new_empty();
+        p.names(["None"]);
+        let none = p.none();
+        let mut body = vec![0u8; 4];
+        body.extend_from_slice(&none);
+        body.extend_from_slice(&tail_bytes);
+        let level = p.add_export_with(Export::new(0, "PersistentLevel", body));
+        assert_eq!(level, 1);
+        let seq = p.add_export_with(Export::new(0, "Main_Sequence", vec![0u8; 12]));
+        assert_eq!(seq, 2);
+        let bytes = p.build();
+        Package::from_bytes(std::path::PathBuf::from("ToySeq.upk"), "ToySeq".into(), &bytes).unwrap()
+    };
+
+    let push_i32 = |b: &mut Vec<u8>, v: i32| b.extend_from_slice(&v.to_le_bytes());
+    let push_fstr = |b: &mut Vec<u8>, s: &str| {
+        if s.is_empty() {
+            push_i32(b, 0);
+        } else {
+            push_i32(b, (s.len() + 1) as i32);
+            b.extend_from_slice(s.as_bytes());
+            b.push(0);
+        }
+    };
+    let prefix_to_gs = |gs_count: i32, entries: &[i32]| -> Vec<u8> {
+        let mut t = Vec::new();
+        push_i32(&mut t, 1); // Actors.Owner = level(1)
+        push_i32(&mut t, 0); // Actors.Count
+        push_fstr(&mut t, "unreal"); // URL.Protocol
+        push_fstr(&mut t, ""); // URL.Host
+        push_fstr(&mut t, "Toy"); // URL.Map
+        push_fstr(&mut t, ""); // URL.Portal
+        push_i32(&mut t, 0); // URL.Options
+        push_i32(&mut t, 7777); // URL.Port
+        push_i32(&mut t, 1); // URL.Valid
+        push_i32(&mut t, 0); // Model
+        push_i32(&mut t, 0); // ModelComponents
+        push_i32(&mut t, gs_count);
+        for &e in entries {
+            push_i32(&mut t, e);
+        }
+        t
+    };
+
+    // 1. Valid GameSequences[2] = [0, 2] filters null and returns [2].
+    let valid = build_pkg(prefix_to_gs(2, &[0, 2]));
+    assert_eq!(decode_level_game_sequences(&valid, 1).unwrap(), vec![2]);
+
+    // 2. Truncated tail right after URL.Protocol must fail cleanly (no silent synthetic fallback).
+    let mut trunc_proto = Vec::new();
+    push_i32(&mut trunc_proto, 1);
+    push_i32(&mut trunc_proto, 0);
+    push_fstr(&mut trunc_proto, "unreal");
+    let err = decode_level_game_sequences(&build_pkg(trunc_proto), 1).unwrap_err();
+    assert!(err.contains("URL.Host"), "{err}");
+
+    // 3. Truncated mid-GameSequences[].
+    let err = decode_level_game_sequences(&build_pkg(prefix_to_gs(3, &[2])), 1).unwrap_err();
+    assert!(err.contains("GameSequences"), "{err}");
+
+    // 4. Negative gs_count.
+    let err = decode_level_game_sequences(&build_pkg(prefix_to_gs(-5, &[])), 1).unwrap_err();
+    assert!(err.contains("negative count"), "{err}");
+
+    // 5. Huge gs_count (byte count exceeds tail / overflow guard).
+    let err = decode_level_game_sequences(&build_pkg(prefix_to_gs(i32::MAX, &[])), 1).unwrap_err();
+    assert!(err.contains("GameSequences"), "{err}");
+
+    // 6. Import reference (r < 0) rejected.
+    let err = decode_level_game_sequences(&build_pkg(prefix_to_gs(1, &[-1])), 1).unwrap_err();
+    assert!(err.contains("import reference"), "{err}");
+
+    // 7. Out-of-bounds export index rejected.
+    let err = decode_level_game_sequences(&build_pkg(prefix_to_gs(1, &[99])), 1).unwrap_err();
+    assert!(err.contains("GameSequences entry (99)"), "{err}");
+}

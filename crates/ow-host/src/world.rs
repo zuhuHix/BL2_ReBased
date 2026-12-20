@@ -688,9 +688,31 @@ pub struct PlayBringUp {
     pub play_actor: PlayActor,
 }
 
+/// Maximum distinct keys stored in each `WorldTickDiagnostics` counter map so long 60+ minute sessions cannot
+/// grow unbounded; excess keys roll into [`DIAG_OVERFLOW_KEY`].
+pub const MAX_DIAG_KEYS: usize = 256;
+
+/// Overflow bucket key used when a `WorldTickDiagnostics` map reaches [`MAX_DIAG_KEYS`].
+pub const DIAG_OVERFLOW_KEY: &str = "<overflow>";
+
+/// Inserts or increments `key` by `delta` in `map` while enforcing the [`MAX_DIAG_KEYS`] cap.
+pub(crate) fn insert_capped_diag(map: &mut ow_core::DetMap<String, usize>, key: String, delta: usize) {
+    if delta == 0 {
+        return;
+    }
+    if let Some(slot) = map.get_mut(&key) {
+        *slot = slot.saturating_add(delta);
+    } else if map.len() + 1 < MAX_DIAG_KEYS {
+        map.insert(key, delta);
+    } else {
+        let slot = map.entry(DIAG_OVERFLOW_KEY.to_string()).or_insert(0);
+        *slot = slot.saturating_add(delta);
+    }
+}
+
 /// Structured live-play tick and Matinee scan diagnostics (`ParityMode::Off` only; UNVERIFIED).
 /// Every skipped/deferred Matinee variable, unresolved class, skipped track, deferred physics step, or deferred
-/// actor tick is counted here explicitly so nothing is ever silently swallowed.
+/// actor tick is counted here explicitly (each map bounded by [`MAX_DIAG_KEYS`]) so nothing is ever silently swallowed.
 #[non_exhaustive]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorldTickDiagnostics {
@@ -714,11 +736,23 @@ pub struct WorldTickDiagnostics {
 
 impl WorldTickDiagnostics {
     pub fn record_deferred_physics(&mut self, key: impl Into<String>) {
-        *self.deferred_physics.entry(key.into()).or_insert(0) += 1;
+        insert_capped_diag(&mut self.deferred_physics, key.into(), 1);
     }
 
     pub fn record_deferred_actor_tick(&mut self, key: impl Into<String>) {
-        *self.deferred_actor_ticks.entry(key.into()).or_insert(0) += 1;
+        insert_capped_diag(&mut self.deferred_actor_ticks, key.into(), 1);
+    }
+
+    pub fn record_skipped_matinee_track(&mut self, key: impl Into<String>) {
+        insert_capped_diag(&mut self.skipped_matinee_tracks, key.into(), 1);
+    }
+
+    pub fn record_skipped_unreadable_var(&mut self, key: impl Into<String>) {
+        insert_capped_diag(&mut self.skipped_unreadable_vars, key.into(), 1);
+    }
+
+    pub fn record_unresolved_class(&mut self, key: impl Into<String>) {
+        insert_capped_diag(&mut self.unresolved_classes, key.into(), 1);
     }
 
     pub fn summary_text(&self) -> String {
@@ -1185,7 +1219,7 @@ fn read_world_diagnostics(vm: &Vm) -> WorldTickDiagnostics {
         {
             s.matinee_activations = rt.activations();
             for (k, &v) in rt.skipped_diagnostics() {
-                *s.skipped_matinee_tracks.entry(k.clone()).or_insert(0) += v;
+                insert_capped_diag(&mut s.skipped_matinee_tracks, k.clone(), v);
             }
         }
         s
@@ -1193,7 +1227,7 @@ fn read_world_diagnostics(vm: &Vm) -> WorldTickDiagnostics {
         WorldTickDiagnostics::default()
     };
     for (k, v) in ow_world::world::live_play_tick_diagnostics(vm) {
-        *snap.deferred_actor_ticks.entry(k).or_insert(0) += v;
+        insert_capped_diag(&mut snap.deferred_actor_ticks, k, v);
     }
     snap
 }
@@ -1588,6 +1622,7 @@ pub fn read_op_variables(vm: &mut Vm, op: ObjRef, out: &mut MatineeBindings) -> 
         }
     }
     let op_has_sequence_outer = vm.space.heap.get(op).ok().and_then(|o| o.outer).is_some();
+    let decode_extended = vm.parity == ParityMode::Off;
     for var in variables {
         vm.defs.ensure_loaded(&mut vm.space, var).map_err(|e| e.to_string())?;
         let var_class_id = vm.space.heap.get(var).map_err(|e| e.to_string())?.class;
@@ -1608,71 +1643,75 @@ pub fn read_op_variables(vm: &mut Vm, op: ObjRef, out: &mut MatineeBindings) -> 
             }
             continue;
         }
-        if matinee::is_class_or_child(&vm.space, var_class_id, &class, matinee::OBJECT_LIST_VARIABLE_CLASS)
-            || matinee::is_class_or_child(&vm.space, var_class_id, &class, matinee::OBJECT_VOLUME_VARIABLE_CLASS)
-        {
-            if let Some(Value::Array(items)) = read(&vm.space, var, "ObjList") {
-                let mut bound_any = false;
-                for item in items.iter() {
-                    if let Value::Object(Some(actor)) = item {
-                        bind_actor(*actor, out);
-                        bound_any = true;
+        // Extended SeqVar_* decoding is Off-only so ParityMode::Reference remains strictly conservative
+        // (keeping MatineeBindings::complete() false on subclasses, SeqVar_Named, SeqVar_External, etc.).
+        if decode_extended {
+            if matinee::is_class_or_child(&vm.space, var_class_id, &class, matinee::OBJECT_LIST_VARIABLE_CLASS)
+                || matinee::is_class_or_child(&vm.space, var_class_id, &class, matinee::OBJECT_VOLUME_VARIABLE_CLASS)
+            {
+                if let Some(Value::Array(items)) = read(&vm.space, var, "ObjList") {
+                    let mut bound_any = false;
+                    for item in items.iter() {
+                        if let Value::Object(Some(actor)) = item {
+                            bind_actor(*actor, out);
+                            bound_any = true;
+                        }
                     }
-                }
-                if let Some(Value::Object(Some(actor))) = read(&vm.space, var, "ObjValue") {
-                    bind_actor(actor, out);
-                    bound_any = true;
-                }
-                if !bound_any {
-                    out.empty += 1;
-                }
-                continue;
-            }
-            // Subclass without a declared `ObjList` (e.g. minimal toy fixture): fall through to unreadable accounting.
-        } else if matinee::is_class_or_child(&vm.space, var_class_id, &class, matinee::NAMED_VARIABLE_CLASS) {
-            let find_name = match read(&vm.space, var, "FindVarName") {
-                Some(Value::Name(n)) => {
-                    let s = vm.space.names.text(n);
-                    (!s.is_empty() && s != "None").then(|| s.into_owned())
-                }
-                Some(Value::Str(s)) => (!s.is_empty() && s.as_ref() != "None").then(|| s.to_string()),
-                _ => None,
-            };
-            if op_has_sequence_outer || find_name.is_some() {
-                let mut bound_any = false;
-                if let Some(target_name) = find_name {
-                    for actor in matinee::resolve_named_variable_actors(&vm.space, op, &target_name) {
+                    if let Some(Value::Object(Some(actor))) = read(&vm.space, var, "ObjValue") {
                         bind_actor(actor, out);
                         bound_any = true;
                     }
+                    if !bound_any {
+                        out.empty += 1;
+                    }
+                    continue;
                 }
-                if !bound_any {
+                // Subclass without a declared `ObjList` (e.g. minimal toy fixture): fall through to unreadable accounting.
+            } else if matinee::is_class_or_child(&vm.space, var_class_id, &class, matinee::NAMED_VARIABLE_CLASS) {
+                let find_name = match read(&vm.space, var, "FindVarName") {
+                    Some(Value::Name(n)) => {
+                        let s = vm.space.names.text(n);
+                        (!s.is_empty() && s != "None").then(|| s.into_owned())
+                    }
+                    Some(Value::Str(s)) => (!s.is_empty() && s.as_ref() != "None").then(|| s.to_string()),
+                    _ => None,
+                };
+                if op_has_sequence_outer || find_name.is_some() {
+                    let mut bound_any = false;
+                    if let Some(target_name) = find_name {
+                        for actor in matinee::resolve_named_variable_actors(&vm.space, op, &target_name) {
+                            bind_actor(actor, out);
+                            bound_any = true;
+                        }
+                    }
+                    if !bound_any {
+                        out.empty += 1;
+                    }
+                    continue;
+                }
+                // Detached SeqVar_Named with neither owning Sequence nor FindVarName: fall through to unreadable.
+            } else if matinee::is_class_or_child(&vm.space, var_class_id, &class, matinee::PLAYER_VARIABLE_CLASS) {
+                let players = matinee::resolve_player_variable_actors(&vm.space, vm, var);
+                if players.is_empty() {
                     out.empty += 1;
+                } else {
+                    for actor in players {
+                        bind_actor(actor, out);
+                    }
+                }
+                continue;
+            } else if matinee::is_class_or_child(&vm.space, var_class_id, &class, matinee::EXTERNAL_VARIABLE_CLASS) {
+                let mut visited = ow_core::DetSet::new();
+                let resolved = matinee::resolve_external_variable_actors(vm, var, &mut visited);
+                if resolved.is_empty() {
+                    out.empty += 1;
+                } else {
+                    for actor in resolved {
+                        bind_actor(actor, out);
+                    }
                 }
                 continue;
             }
-            // Detached SeqVar_Named with neither owning Sequence nor FindVarName: fall through to unreadable.
-        } else if matinee::is_class_or_child(&vm.space, var_class_id, &class, matinee::PLAYER_VARIABLE_CLASS) {
-            let players = matinee::resolve_player_variable_actors(&vm.space, vm, var);
-            if players.is_empty() {
-                out.empty += 1;
-            } else {
-                for actor in players {
-                    bind_actor(actor, out);
-                }
-            }
-            continue;
-        } else if matinee::is_class_or_child(&vm.space, var_class_id, &class, matinee::EXTERNAL_VARIABLE_CLASS) {
-            let mut visited = ow_core::DetSet::new();
-            let resolved = matinee::resolve_external_variable_actors(vm, var, &mut visited);
-            if resolved.is_empty() {
-                out.empty += 1;
-            } else {
-                for actor in resolved {
-                    bind_actor(actor, out);
-                }
-            }
-            continue;
         }
 
         match read(&vm.space, var, "ObjValue") {
@@ -2824,13 +2863,17 @@ pub fn build_installed_with_packages(
         summary.player = read_player(&world.vm).map_err(|e| format!("reading the local player: {e}"))?;
         let packages = level_packages(&mut world.vm, &summary)?;
         let (bindings, graph) = scan_matinee_with_graph(&mut world.vm, &packages).map_err(|e| format!("{map}: {e}"))?;
-        let diag = WorldTickDiagnostics {
+        let mut diag = WorldTickDiagnostics {
             matinee_ops_scanned: bindings.ops,
             matinee_actors_bound: bindings.bound.len(),
-            skipped_unreadable_vars: bindings.skipped_unreadable_vars.clone(),
-            unresolved_classes: bindings.unresolved_classes.clone(),
             ..WorldTickDiagnostics::default()
         };
+        for (k, &v) in &bindings.skipped_unreadable_vars {
+            insert_capped_diag(&mut diag.skipped_unreadable_vars, k.clone(), v);
+        }
+        for (k, &v) in &bindings.unresolved_classes {
+            insert_capped_diag(&mut diag.unresolved_classes, k.clone(), v);
+        }
         let runtime = Rc::new(RefCell::new(
             matinee::MatineeRuntime::from_graph(&graph).with_live_play_diagnostics(true),
         ));
@@ -2865,8 +2908,9 @@ pub fn build_installed_with_packages(
 /// Live-play `ParityMode::Off` `Engine.Actor.SetRotation(rotator)` pack registered ahead of `ow_combat::hit::Pack`
 /// (which is keep-existing) inside [`build_installed_with_packages`] so actors with `Attached` children (e.g. a
 /// spawned Vault Hunter pawn rotated to match a rotated `PlayerStart` on `SouthernShelf_P`) rotate cleanly and
-/// propagate rigid transforms to resident non-skeletal attached children (UNVERIFIED in game).
-struct HostLiveSetRotationPack;
+/// propagate rigid transforms (location + rotation, honoring `bIgnoreBaseRotation`) across multi-depth, cycle-safe
+/// resident non-skeletal attached hierarchies (UNVERIFIED in game).
+pub struct HostLiveSetRotationPack;
 
 impl NativePack for HostLiveSetRotationPack {
     fn register(&self, vm: &mut Vm) -> Result<(), VmError> {
@@ -2881,6 +2925,219 @@ impl NativePack for HostLiveSetRotationPack {
         }
         Ok(())
     }
+}
+
+fn is_resident_actor(vm: &Vm, o: ObjRef) -> bool {
+    let Ok(obj) = vm.space.heap.get(o) else {
+        return false;
+    };
+    if obj.destroyed {
+        return false;
+    }
+    if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) {
+        return false;
+    }
+    !matches!(obj.origin, Origin::Export { .. } | Origin::Resource { .. })
+        || vm
+            .space
+            .classes
+            .get_layout(obj.class)
+            .is_some_and(|l| l.is_defined() && obj.slots.len() >= l.slot_count() as usize)
+}
+
+fn checked_opt_bool(vm: &Vm, o: ObjRef, name: &str, default: bool, what: &str) -> Result<bool, VmError> {
+    let cls = vm.space.heap.get(o)?.class;
+    let Some(prop) = vm.space.prop(cls, name) else {
+        return Ok(default);
+    };
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, prop) {
+        return Err(ow_core::NotYet::not_read(
+            format!("{what}: {}.{name} was skipped on decode (tainted default)", ow_attr::eval::class_path(&vm.space, o)),
+            ENGINE_RECORD,
+        )
+        .into());
+    }
+    let Some(decl) = vm.space.classes.decl(prop) else {
+        return Err(VmError::Script {
+            function: what.into(),
+            message: format!("{name} has no declaration"),
+        });
+    };
+    if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Bool) {
+        return Err(VmError::Script {
+            function: what.into(),
+            message: format!("{name} is not a scalar bool"),
+        });
+    }
+    match vm.space.read(o, PropAddr::scalar(prop))? {
+        Value::Bool(b) => Ok(*b),
+        other => Err(VmError::Script {
+            function: what.into(),
+            message: format!("{name} holds {}, expected bool", other.kind_name()),
+        }),
+    }
+}
+
+fn checked_vec3_prop(vm: &Vm, o: ObjRef, name: &str) -> Option<(ow_object::ids::PropId, [f32; 3])> {
+    let cls = vm.space.heap.get(o).ok()?.class;
+    let prop = vm.space.prop(cls, name)?;
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, prop) {
+        return None;
+    }
+    let decl = vm.space.classes.decl(prop)?;
+    if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Struct(_)) {
+        return None;
+    }
+    let val = vm.space.read(o, PropAddr::scalar(prop)).ok()?;
+    let xyz = vector_of(&vm.space, val)?;
+    Some((prop, xyz))
+}
+
+fn checked_rot_prop(vm: &Vm, o: ObjRef, name: &str) -> Option<(ow_object::ids::PropId, Rotator)> {
+    let cls = vm.space.heap.get(o).ok()?.class;
+    let prop = vm.space.prop(cls, name)?;
+    if vm.defs.is_skipped_or_inherited(&vm.space, o, prop) {
+        return None;
+    }
+    let decl = vm.space.classes.decl(prop)?;
+    if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Struct(_)) {
+        return None;
+    }
+    let val = vm.space.read(o, PropAddr::scalar(prop)).ok()?;
+    let rot = rotator_of(&vm.space, val)?;
+    Some((prop, rot))
+}
+
+fn write_checked_vec3(
+    space: &mut ObjectSpace,
+    actor: ObjRef,
+    prop: ow_object::ids::PropId,
+    next: [f32; 3],
+) -> Result<(), VmError> {
+    if !next.iter().all(|v| v.is_finite()) {
+        return Err(VmError::Script {
+            function: "Actor.SetRotation".into(),
+            message: "attached child location became non-finite".into(),
+        });
+    }
+    let old = space.read(actor, PropAddr::scalar(prop))?.clone();
+    let Some(s) = old.as_struct() else {
+        return Err(VmError::Script {
+            function: "Actor.SetRotation".into(),
+            message: "Location is not a struct".into(),
+        });
+    };
+    let Some(layout) = space.classes.struct_layout(s.ty) else {
+        return Err(VmError::Script {
+            function: "Actor.SetRotation".into(),
+            message: "Location has no struct layout".into(),
+        });
+    };
+    let mut fields = s.fields.clone();
+    for (axis, val) in ["X", "Y", "Z"].iter().zip(next) {
+        let Some(id) = space.names.find(axis) else {
+            return Err(VmError::Script {
+                function: "Actor.SetRotation".into(),
+                message: format!("Location struct missing {axis}"),
+            });
+        };
+        let Some((entry, decl)) = layout.field(id) else {
+            return Err(VmError::Script {
+                function: "Actor.SetRotation".into(),
+                message: format!("Location layout missing {axis}"),
+            });
+        };
+        if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Float) {
+            return Err(VmError::Script {
+                function: "Actor.SetRotation".into(),
+                message: format!("Location.{axis} is not a scalar float"),
+            });
+        }
+        let idx = usize::try_from(entry).map_err(|_| VmError::Script {
+            function: "Actor.SetRotation".into(),
+            message: format!("Location.{axis} field index out of range"),
+        })?;
+        let slot = fields.get_mut(idx).ok_or_else(|| VmError::Script {
+            function: "Actor.SetRotation".into(),
+            message: format!("Location slot {idx} missing"),
+        })?;
+        *slot = Value::Float(val);
+    }
+    let ty = s.ty;
+    space.write(
+        actor,
+        PropAddr::scalar(prop),
+        Value::Struct(Rc::new(ow_object::value::StructValue { ty, fields })),
+    )?;
+    Ok(())
+}
+
+fn write_checked_rotator(
+    space: &mut ObjectSpace,
+    actor: ObjRef,
+    prop: ow_object::ids::PropId,
+    rot: Rotator,
+) -> Result<(), VmError> {
+    let old = space.read(actor, PropAddr::scalar(prop))?.clone();
+    let Some(s) = old.as_struct() else {
+        return Err(VmError::Script {
+            function: "Actor.SetRotation".into(),
+            message: "Rotation is not a struct".into(),
+        });
+    };
+    let Some(layout) = space.classes.struct_layout(s.ty) else {
+        return Err(VmError::Script {
+            function: "Actor.SetRotation".into(),
+            message: "Rotation has no struct layout".into(),
+        });
+    };
+    let mut fields = s.fields.clone();
+    for (axis, val) in ["Pitch", "Yaw", "Roll"].iter().zip([rot.pitch, rot.yaw, rot.roll]) {
+        let Some(id) = space.names.find(axis) else {
+            return Err(VmError::Script {
+                function: "Actor.SetRotation".into(),
+                message: format!("Rotation struct missing {axis}"),
+            });
+        };
+        let Some((entry, decl)) = layout.field(id) else {
+            return Err(VmError::Script {
+                function: "Actor.SetRotation".into(),
+                message: format!("Rotation layout missing {axis}"),
+            });
+        };
+        if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Int) {
+            return Err(VmError::Script {
+                function: "Actor.SetRotation".into(),
+                message: format!("Rotation.{axis} is not a scalar int"),
+            });
+        }
+        let idx = usize::try_from(entry).map_err(|_| VmError::Script {
+            function: "Actor.SetRotation".into(),
+            message: format!("Rotation.{axis} field index out of range"),
+        })?;
+        let slot = fields.get_mut(idx).ok_or_else(|| VmError::Script {
+            function: "Actor.SetRotation".into(),
+            message: format!("Rotation slot {idx} missing"),
+        })?;
+        *slot = Value::Int(val);
+    }
+    let ty = s.ty;
+    space.write(
+        actor,
+        PropAddr::scalar(prop),
+        Value::Struct(Rc::new(ow_object::value::StructValue { ty, fields })),
+    )?;
+    Ok(())
+}
+
+fn mul_mat3_f64(a: &[[f64; 3]; 3], b: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    let mut out = [[0.0; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            out[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j];
+        }
+    }
+    out
 }
 
 fn host_live_set_rotation(c: &mut ow_vm::api::NativeCall<'_>) -> Result<Value, VmError> {
@@ -2900,23 +3157,23 @@ fn host_live_set_rotation(c: &mut ow_vm::api::NativeCall<'_>) -> Result<Value, V
     if obj.destroyed {
         return Ok(Value::Bool(false));
     }
+    if !is_resident_actor(c.vm, actor) {
+        return Err(ow_core::NotYet::not_read(
+            format!("{WHAT}: receiver {} is not resident (a load is a write)", ow_attr::eval::class_path(&c.vm.space, actor)),
+            ENGINE_RECORD,
+        )
+        .into());
+    }
     let cls = obj.class;
-    let flag_or = |name: &str, default: bool| -> bool {
-        c.vm.space
-            .prop(cls, name)
-            .and_then(|p| c.vm.space.read(actor, PropAddr::scalar(p)).ok())
-            .and_then(|v| match v {
-                Value::Bool(b) => Some(*b),
-                _ => None,
-            })
-            .unwrap_or(default)
-    };
+    let b_delete_me = checked_opt_bool(c.vm, actor, "bDeleteMe", false, WHAT)?;
+    let b_static = checked_opt_bool(c.vm, actor, "bStatic", false, WHAT)?;
+    let b_movable = checked_opt_bool(c.vm, actor, "bMovable", true, WHAT)?;
     let begun = c
         .vm
         .service::<ow_world::actors::Actors>()
         .and_then(|a| a.try_borrow().ok().map(|g| g.begun_play()))
         .unwrap_or(false);
-    if flag_or("bDeleteMe", false) || ((flag_or("bStatic", false) || !flag_or("bMovable", true)) && begun) {
+    if b_delete_me || ((b_static || !b_movable) && begun) {
         return Ok(Value::Bool(false));
     }
     if !c.has(0) {
@@ -2935,6 +3192,22 @@ fn host_live_set_rotation(c: &mut ow_vm::api::NativeCall<'_>) -> Result<Value, V
     let Some(rot_prop) = c.vm.space.prop(cls, "Rotation") else {
         return Ok(Value::Bool(false));
     };
+    if c.vm.defs.is_skipped_or_inherited(&c.vm.space, actor, rot_prop) {
+        return Err(ow_core::NotYet::not_read(
+            format!("{WHAT}: {}.Rotation was skipped on decode (tainted default)", ow_attr::eval::class_path(&c.vm.space, actor)),
+            ENGINE_RECORD,
+        )
+        .into());
+    }
+    let Some(rot_decl) = c.vm.space.classes.decl(rot_prop) else {
+        return Ok(Value::Bool(false));
+    };
+    if rot_decl.array_dim != 1 || !matches!(rot_decl.kind, PropKind::Struct(_)) {
+        return Err(VmError::Script {
+            function: WHAT.into(),
+            message: "Actor.Rotation is not a scalar struct".into(),
+        });
+    }
     let cur_rot = c
         .vm
         .space
@@ -2946,67 +3219,90 @@ fn host_live_set_rotation(c: &mut ow_vm::api::NativeCall<'_>) -> Result<Value, V
     }
     c.vm.space.write(actor, PropAddr::scalar(rot_prop), new_rot_val)?;
 
-    // Propagate rigid rotation to resident non-skeletal attached children (UNVERIFIED in game).
-    if let Ok((parent_loc, _)) = transform(&c.vm.space, actor) {
-        let attached: Vec<ObjRef> = match read(&c.vm.space, actor, "Attached") {
-            Some(Value::Array(items)) => items
-                .iter()
-                .filter_map(|v| match v {
-                    Value::Object(Some(r)) => Some(*r),
-                    _ => None,
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
-        if !attached.is_empty() {
-            let parent_axes = ow_world::world::physics::rotator_axes(new_rot);
+    // Multi-depth, cycle-safe rigid propagation to resident non-skeletal attached children (UNVERIFIED in game).
+    if let Some((_, root_loc)) = checked_vec3_prop(c.vm, actor, "Location") {
+        let mut visited: ow_core::DetSet<ObjRef> = ow_core::DetSet::new();
+        visited.insert(actor);
+        let mut queue: std::collections::VecDeque<(ObjRef, [f32; 3], [[f64; 3]; 3])> =
+            std::collections::VecDeque::new();
+        queue.push_back((actor, root_loc, ow_world::world::physics::rotator_axes(new_rot)));
+
+        while let Some((parent, parent_loc, parent_axes)) = queue.pop_front() {
+            let parent_cls = match c.vm.space.heap.get(parent) {
+                Ok(o) => o.class,
+                Err(_) => continue,
+            };
+            let Some(att_prop) = c.vm.space.prop(parent_cls, "Attached") else {
+                continue;
+            };
+            if c.vm.defs.is_skipped_or_inherited(&c.vm.space, parent, att_prop) {
+                continue;
+            }
+            let attached: Vec<ObjRef> = match c.vm.space.read(parent, PropAddr::scalar(att_prop)) {
+                Ok(Value::Array(items)) => items
+                    .iter()
+                    .filter_map(|v| match v {
+                        Value::Object(Some(r)) => Some(*r),
+                        _ => None,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
             for child in attached {
-                let Ok(cobj) = c.vm.space.heap.get(child) else {
+                if !visited.insert(child) {
                     continue;
-                };
-                if cobj.destroyed || c.vm.defs.is_unloaded(&c.vm.space, child) {
+                }
+                if !is_resident_actor(c.vm, child) {
+                    continue;
+                }
+                if checked_opt_bool(c.vm, child, "bDeleteMe", false, WHAT).unwrap_or(true) {
                     continue;
                 }
                 if read_scalar_object(&c.vm.space, child, "BaseSkelComponent").is_some() {
                     continue;
                 }
-                if let Some(rel_loc_val) = read(&c.vm.space, child, "RelativeLocation")
-                    && let Some(rel_loc) = vector_of(&c.vm.space, &rel_loc_val)
-                    && let Some(c_loc_prop) = c.vm.space.prop(cobj.class, "Location")
-                    && let Ok(old_loc) = c.vm.space.read(child, PropAddr::scalar(c_loc_prop)).cloned()
-                    && let Some(s) = old_loc.as_struct()
-                    && let Some(layout) = c.vm.space.classes.struct_layout(s.ty)
-                {
-                    let rl = [f64::from(rel_loc[0]), f64::from(rel_loc[1]), f64::from(rel_loc[2])];
-                    let off = [
-                        rl[0] * parent_axes[0][0] + rl[1] * parent_axes[1][0] + rl[2] * parent_axes[2][0],
-                        rl[0] * parent_axes[0][1] + rl[1] * parent_axes[1][1] + rl[2] * parent_axes[2][1],
-                        rl[0] * parent_axes[0][2] + rl[1] * parent_axes[1][2] + rl[2] * parent_axes[2][2],
-                    ];
-                    let next = [
-                        (f64::from(parent_loc[0]) + off[0]) as f32,
-                        (f64::from(parent_loc[1]) + off[1]) as f32,
-                        (f64::from(parent_loc[2]) + off[2]) as f32,
-                    ];
-                    if next.iter().all(|v| v.is_finite()) {
-                        let mut fields = s.fields.clone();
-                        for (axis, val) in ["X", "Y", "Z"].iter().zip(next) {
-                            if let Some(id) = c.vm.space.names.find(axis)
-                                && let Some((entry, _)) = layout.field(id)
-                                && let Ok(idx) = usize::try_from(entry)
-                                && let Some(slot) = fields.get_mut(idx)
-                            {
-                                *slot = Value::Float(val);
-                            }
-                        }
-                        let ty = s.ty;
-                        c.vm.space.write(
-                            child,
-                            PropAddr::scalar(c_loc_prop),
-                            Value::Struct(Rc::new(ow_object::value::StructValue { ty, fields })),
-                        )?;
-                    }
+                let Some((_, rel_loc)) = checked_vec3_prop(c.vm, child, "RelativeLocation") else {
+                    continue;
+                };
+                let Some((c_loc_prop, _)) = checked_vec3_prop(c.vm, child, "Location") else {
+                    continue;
+                };
+                let rl = [f64::from(rel_loc[0]), f64::from(rel_loc[1]), f64::from(rel_loc[2])];
+                let off = [
+                    rl[0] * parent_axes[0][0] + rl[1] * parent_axes[1][0] + rl[2] * parent_axes[2][0],
+                    rl[0] * parent_axes[0][1] + rl[1] * parent_axes[1][1] + rl[2] * parent_axes[2][1],
+                    rl[0] * parent_axes[0][2] + rl[1] * parent_axes[1][2] + rl[2] * parent_axes[2][2],
+                ];
+                let next_loc = [
+                    (f64::from(parent_loc[0]) + off[0]) as f32,
+                    (f64::from(parent_loc[1]) + off[1]) as f32,
+                    (f64::from(parent_loc[2]) + off[2]) as f32,
+                ];
+                if !next_loc.iter().all(|v| v.is_finite()) {
+                    continue;
                 }
+                write_checked_vec3(&mut c.vm.space, child, c_loc_prop, next_loc)?;
+
+                let ignore_base_rot =
+                    checked_opt_bool(c.vm, child, "bIgnoreBaseRotation", false, WHAT).unwrap_or(false);
+                let child_axes = if !ignore_base_rot
+                    && let Some((_, rel_rot)) = checked_rot_prop(c.vm, child, "RelativeRotation")
+                    && let Some((c_rot_prop, _)) = checked_rot_prop(c.vm, child, "Rotation")
+                {
+                    let composed = mul_mat3_f64(&ow_world::world::physics::rotator_axes(rel_rot), &parent_axes);
+                    let affine = crate::frame::Affine { rows: composed, translation: [0.0; 3] };
+                    if let Some(next_rot) = crate::frame::rotator_from_engine(&crate::frame::ToEngine::to_engine(&affine)) {
+                        write_checked_rotator(&mut c.vm.space, child, c_rot_prop, next_rot)?;
+                        ow_world::world::physics::rotator_axes(next_rot)
+                    } else {
+                        composed
+                    }
+                } else if let Some((_, cur_child_rot)) = checked_rot_prop(c.vm, child, "Rotation") {
+                    ow_world::world::physics::rotator_axes(cur_child_rot)
+                } else {
+                    parent_axes
+                };
+                queue.push_back((child, next_loc, child_axes));
             }
         }
     }

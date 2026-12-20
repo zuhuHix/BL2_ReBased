@@ -291,10 +291,26 @@ pub fn notify_level_sequence_bringup(vm: &mut Vm, event: SequenceBringupEvent) -
     Ok(true)
 }
 
+/// Cap on distinct diagnostic keys stored in `LivePlayTickPolicy::deferred_actor_ticks` so long sessions cannot
+/// grow unbounded (excess keys roll into `LIVE_PLAY_DIAG_OVERFLOW_KEY`).
+pub const MAX_LIVE_PLAY_DIAG_KEYS: usize = 256;
+pub const LIVE_PLAY_DIAG_OVERFLOW_KEY: &str = "<overflow>";
+
+fn record_capped_diag(map: &mut ow_core::DetMap<String, usize>, key: String) {
+    if let Some(count) = map.get_mut(&key) {
+        *count = count.saturating_add(1);
+    } else if map.len() + 1 < MAX_LIVE_PLAY_DIAG_KEYS {
+        map.insert(key, 1);
+    } else {
+        let slot = map.entry(LIVE_PLAY_DIAG_OVERFLOW_KEY.to_string()).or_insert(0);
+        *slot = slot.saturating_add(1);
+    }
+}
+
 /// Opt-in Off-only live-play tick policy installed by `ow-host` (`ParityMode::Off` only; UNVERIFIED).
 /// - In standalone single-player (`WorldInfo.NetMode == 0`), treats actors whose class defaults carry `RemoteRole == 2`
 ///   as authoritative instead of halting on the unread multiplayer `RemoteRole == 2` tick variant, recording exact
-///   per-class counts in `diagnostics`.
+///   per-class counts in `diagnostics` (capped at [`MAX_LIVE_PLAY_DIAG_KEYS`]).
 /// - Default off so all existing `ow-world` and `ow-host` strict unit tests remain 100% invariant.
 #[derive(Debug, Clone, Default)]
 pub struct LivePlayTickPolicy {
@@ -772,18 +788,43 @@ impl World {
         Ok(self.read_opt_scalar_bool(wi, "bStatusMenuOnly")?.unwrap_or(false))
     }
 
-    /// True when the world's `WorldInfo.NetMode` is `NM_Standalone` (`0`) or undeclared (single-player host).
+    /// True when the world's `WorldInfo` is live, resident, and either declares no `NetMode` property (minimal
+    /// synthetic fixture) or holds a non-skipped, scalar byte `NetMode == 0` (`NM_Standalone`). Fails closed (`false`)
+    /// on any borrow failure, missing/unloaded/destroyed `WorldInfo`, skipped/tainted default, wrong declaration kind,
+    /// non-zero `NetMode`, or read error.
     fn is_standalone_net_mode(&self) -> bool {
         let Ok(guard) = self.actors.try_borrow() else {
             return false;
         };
         let Some(wi) = guard.world_info() else {
+            return false;
+        };
+        if self.require_resident(wi, "WorldInfo").is_err() {
+            return false;
+        }
+        if is_destroyed(&self.vm.space, wi).unwrap_or(true) {
+            return false;
+        }
+        let Ok(obj) = self.vm.space.heap.get(wi) else {
+            return false;
+        };
+        let Some(prop) = self.vm.space.prop(obj.class, "NetMode") else {
+            // Minimal synthetic WorldInfo classes without a NetMode property default to standalone (0).
             return true;
         };
-        match byte(&self.vm.space, wi, "NetMode") {
-            Ok(mode) => mode == 0,
-            Err(_) => true,
+        if self.vm.defs.is_skipped_or_inherited(&self.vm.space, wi, prop) {
+            return false;
         }
+        let Some(decl) = self.vm.space.classes.decl(prop) else {
+            return false;
+        };
+        if decl.array_dim != 1 || !matches!(decl.kind, ow_object::layout::PropKind::Byte { .. }) {
+            return false;
+        }
+        matches!(
+            self.vm.space.read(wi, ow_object::ids::PropAddr::scalar(prop)),
+            Ok(Value::Byte(0))
+        )
     }
 
     /// One actor's tick (module documentation, step 3).
@@ -798,10 +839,10 @@ impl World {
                 if let Some(svc) = self.vm.service::<LivePlayTickPolicy>()
                     && let Ok(mut guard) = svc.try_borrow_mut()
                 {
-                    *guard
-                        .deferred_actor_ticks
-                        .entry(format!("{class}:RemoteRole==2(standalone-authoritative)"))
-                        .or_insert(0) += 1;
+                    record_capped_diag(
+                        &mut guard.deferred_actor_ticks,
+                        format!("{class}:RemoteRole==2(standalone-authoritative)"),
+                    );
                 }
             } else {
                 return Err(NotYet::not_read(

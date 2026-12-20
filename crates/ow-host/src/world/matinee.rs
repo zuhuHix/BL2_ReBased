@@ -765,10 +765,11 @@ impl MatineeRuntime {
         self.live_play_diagnostics = enabled;
         if enabled {
             for (why, &n) in &self.graph_incomplete {
-                *self
-                    .skipped_diagnostics
-                    .entry(format!("KismetGraph.incomplete:{why}"))
-                    .or_insert(0) += n;
+                super::insert_capped_diag(
+                    &mut self.skipped_diagnostics,
+                    format!("KismetGraph.incomplete:{why}"),
+                    n,
+                );
             }
         }
         self
@@ -949,10 +950,11 @@ impl MatineeRuntime {
                 let input = match Input::from_index(raw_idx) {
                     Some(i) => i,
                     None if self.live_play_diagnostics => {
-                        *self
-                            .skipped_diagnostics
-                            .entry(format!("SeqAct_Interp.UnknownInputLinkIdx({raw_idx})"))
-                            .or_insert(0) += 1;
+                        super::insert_capped_diag(
+                            &mut self.skipped_diagnostics,
+                            format!("SeqAct_Interp.UnknownInputLinkIdx({raw_idx})"),
+                            1,
+                        );
                         self.ops.get_mut(&op).unwrap().pending_at_load = false;
                         continue;
                     }
@@ -1020,14 +1022,14 @@ fn read_op_snapshot(
     let bad = |e: String| NotYet::not_read(format!("SeqAct_Interp property validation failed: {e}"), KISMET_RECORD);
     if opt_scalar_bool(space, op, "bIsSkipped", false).map_err(&bad)? {
         if let Some(diag) = skipped.as_deref_mut() {
-            *diag.entry("SeqAct_Interp.bIsSkipped".to_string()).or_insert(0) += 1;
+            super::insert_capped_diag(diag, "SeqAct_Interp.bIsSkipped".to_string(), 1);
             return Ok(None);
         }
         return Err(NotYet::not_read("SeqAct_Interp with bIsSkipped set", KISMET_RECORD).into());
     }
     if opt_scalar_bool(space, op, "bInterpForPathBuilding", false).map_err(&bad)? {
         if let Some(diag) = skipped.as_deref_mut() {
-            *diag.entry("SeqAct_Interp.bInterpForPathBuilding".to_string()).or_insert(0) += 1;
+            super::insert_capped_diag(diag, "SeqAct_Interp.bInterpForPathBuilding".to_string(), 1);
             return Ok(None);
         }
         return Err(NotYet::not_read("SeqAct_Interp with bInterpForPathBuilding set", KISMET_RECORD).into());
@@ -1036,7 +1038,7 @@ fn read_op_snapshot(
     let play_rate = opt_scalar_float(space, op, "PlayRate", 1.0).map_err(&bad)?;
     if play_rate < 0.0 {
         if let Some(diag) = skipped.as_deref_mut() {
-            *diag.entry("SeqAct_Interp.NegativePlayRate".to_string()).or_insert(0) += 1;
+            super::insert_capped_diag(diag, "SeqAct_Interp.NegativePlayRate".to_string(), 1);
             return Ok(None);
         }
         return Err(NotYet::not_read("SeqAct_Interp with negative PlayRate", KISMET_RECORD).into());
@@ -1121,6 +1123,12 @@ fn build_group_instances(
                         }
                     }
                 }
+                if let Some((&Value::Object(Some(actor)), decl)) = scalar_prop_opt(&vm.space, var, "ObjValue")
+                    .map_err(|e| NotYet::not_read(format!("SeqVar_ObjectList.ObjValue: {e}"), KISMET_RECORD))?
+                    && matches!(decl.kind, PropKind::Object { .. })
+                {
+                    group_actors.push((desc.clone(), actor));
+                }
             } else if is_class_or_child(&vm.space, var_class_id, &class, PLAYER_VARIABLE_CLASS) {
                 for actor in resolve_player_variable_actors(&vm.space, vm, var) {
                     group_actors.push((desc.clone(), actor));
@@ -1151,7 +1159,7 @@ fn build_group_instances(
                 }
             } else if !super::NO_ACTOR_VARIABLES.contains(&class.as_str()) {
                 if let Some(diag) = skipped.as_deref_mut() {
-                    *diag.entry(format!("SeqAct_Interp.UnreadVar:{class}")).or_insert(0) += 1;
+                    super::insert_capped_diag(diag, format!("SeqAct_Interp.UnreadVar:{class}"), 1);
                 } else {
                     return Err(NotYet::not_read(
                         format!("SeqAct_Interp linked variable of unread class {class}"),
@@ -1412,7 +1420,9 @@ pub(crate) fn resolve_named_variable_actors(space: &ObjectSpace, op: ObjRef, tar
                     continue;
                 }
                 let cpath = ow_attr::eval::class_path(space, *cand);
-                if is_class_or_child(space, obj.class, &cpath, OBJECT_LIST_VARIABLE_CLASS) {
+                if is_class_or_child(space, obj.class, &cpath, OBJECT_LIST_VARIABLE_CLASS)
+                    || is_class_or_child(space, obj.class, &cpath, OBJECT_VOLUME_VARIABLE_CLASS)
+                {
                     if let Ok(Some((Value::Array(list), _))) = scalar_prop_opt(space, *cand, "ObjList") {
                         for elem in list.iter() {
                             if let Value::Object(Some(a)) = elem
@@ -1421,6 +1431,11 @@ pub(crate) fn resolve_named_variable_actors(space: &ObjectSpace, op: ObjRef, tar
                                 out.push(*a);
                             }
                         }
+                    }
+                    if let Ok(Some((&Value::Object(Some(a)), _))) = scalar_prop_opt(space, *cand, "ObjValue")
+                        && !out.contains(&a)
+                    {
+                        out.push(a);
                     }
                 } else if is_class_or_child(space, obj.class, &cpath, super::OBJECT_VARIABLE_CLASS)
                     && let Ok(Some((&Value::Object(Some(a)), _))) = scalar_prop_opt(space, *cand, "ObjValue")
@@ -1543,6 +1558,11 @@ pub(crate) fn resolve_external_variable_actors(
                     }
                 }
             }
+            if let Ok(Some((&Value::Object(Some(a)), _))) = scalar_prop_opt(&vm.space, target, "ObjValue")
+                && !out.contains(&a)
+            {
+                out.push(a);
+            }
         } else if is_class_or_child(&vm.space, cls_id, &cpath, PLAYER_VARIABLE_CLASS) {
             for a in resolve_player_variable_actors(&vm.space, vm, target) {
                 if !out.contains(&a) {
@@ -1629,7 +1649,7 @@ fn instantiate_track(
             Some(diag) => match track::read_move_live_play(&vm.space, t, diag) {
                 Ok(p) => p,
                 Err(_) => {
-                    *diag.entry(format!("InterpTrack.ReadError:{t_class_path}")).or_insert(0) += 1;
+                    super::insert_capped_diag(diag, format!("InterpTrack.ReadError:{t_class_path}"), 1);
                     presentation_tracks.push(t_class_path.clone());
                     return Ok(BoundTrack { gate, inst: TrackInst::PresentationNoOp(t_class_path) });
                 }
@@ -1642,7 +1662,7 @@ fn instantiate_track(
                     Ok(pose) => pose,
                     Err(why) => {
                         if let Some(diag) = skipped.as_deref_mut() {
-                            *diag.entry(format!("InterpTrackMove.UnreadableActorTransform:{why}")).or_insert(0) += 1;
+                            super::insert_capped_diag(diag, format!("InterpTrackMove.UnreadableActorTransform:{why}"), 1);
                             return Ok(BoundTrack { gate, inst: TrackInst::PresentationNoOp(t_class_path) });
                         }
                         return Err(NotYet::not_read(
@@ -1654,7 +1674,7 @@ fn instantiate_track(
                 };
                 if let Err(err) = plan_attached_updates(vm, a, loc, rot) {
                     if let Some(diag) = skipped.as_deref_mut() {
-                        *diag.entry("InterpTrackMove.AttachedPreflightSkipped".to_string()).or_insert(0) += 1;
+                        super::insert_capped_diag(diag, "InterpTrackMove.AttachedPreflightSkipped".to_string(), 1);
                     } else {
                         return Err(err);
                     }
@@ -1663,7 +1683,7 @@ fn instantiate_track(
                     Ok(b) => b,
                     Err(err) => {
                         if let Some(diag) = skipped.as_deref_mut() {
-                            *diag.entry("InterpTrackMove.BaseTransformSkipped".to_string()).or_insert(0) += 1;
+                            super::insert_capped_diag(diag, "InterpTrackMove.BaseTransformSkipped".to_string(), 1);
                             None
                         } else {
                             return Err(err);
@@ -1753,7 +1773,7 @@ fn instantiate_track(
         let parsed = track::read_anim_control(&vm.space, t)?;
         if parsed.enable_root_motion && actor.is_some() {
             if let Some(diag) = skipped.as_deref_mut() {
-                *diag.entry("InterpTrackAnimControl.bEnableRootMotion".to_string()).or_insert(0) += 1;
+                super::insert_capped_diag(diag, "InterpTrackAnimControl.bEnableRootMotion".to_string(), 1);
             } else {
                 return Err(NotYet::layer_absent(
                     "InterpTrackAnimControl with bEnableRootMotion set",
@@ -1768,7 +1788,7 @@ fn instantiate_track(
     }
 
     if let Some(diag) = skipped.as_deref_mut() {
-        *diag.entry(format!("InterpTrack.Unsupported:{t_class_path}")).or_insert(0) += 1;
+        super::insert_capped_diag(diag, format!("InterpTrack.Unsupported:{t_class_path}"), 1);
         presentation_tracks.push(t_class_path.clone());
         return Ok(BoundTrack { gate, inst: TrackInst::PresentationNoOp(t_class_path) });
     }
@@ -2199,7 +2219,7 @@ fn update_interp(
                         Ok(b) => b,
                         Err(err) => {
                             if let Some(diag) = skipped.as_deref_mut() {
-                                *diag.entry("InterpTrackMove.BaseTransformSkipped".to_string()).or_insert(0) += 1;
+                                super::insert_capped_diag(diag, "InterpTrackMove.BaseTransformSkipped".to_string(), 1);
                                 None
                             } else {
                                 return Err(err);
@@ -2216,7 +2236,7 @@ fn update_interp(
                         Ok(u) => u,
                         Err(err) => {
                             if let Some(diag) = skipped.as_deref_mut() {
-                                *diag.entry("InterpTrackMove.AttachedUpdateSkipped".to_string()).or_insert(0) += 1;
+                                super::insert_capped_diag(diag, "InterpTrackMove.AttachedUpdateSkipped".to_string(), 1);
                                 Vec::new()
                             } else {
                                 return Err(err);
