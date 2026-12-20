@@ -412,3 +412,296 @@ fn real_install_bl2_shader_corpus_naga_validation() {
     );
     let _ = Path::new("");
 }
+
+#[test]
+#[ignore = "requires local Borderlands 2 installation (Menumap.upk + RefShaderCache-PC-D3D-SM3.upk)"]
+fn real_install_menumap_sm3_vs_wave8_capture() {
+    use ow_assets::scene::{Scene, SceneAssets};
+    use ow_core::{PackageName, ParityMode};
+    use ow_defs::DefStore;
+    use ow_defs::identity::IdentityPolicy;
+    use ow_host::bsp_draw::BspRenderer;
+    use ow_host::draw::DrawPlan;
+    use ow_host::frame;
+    use ow_host::lighting::{SceneLights, decode_color_grading_lut};
+    use ow_host::lightmap::{self, SceneLighting};
+    use ow_host::material::{MaterialLibrary, decode_texture};
+    use ow_host::movement::sanctuary::{landed_excluded_levels, resolve_map};
+    use ow_host::pause_movie::{
+        FrontEndPage, FrontEndPodiumPreview, VaultHunterClass, extract_menu_stage_from_package,
+    };
+    use ow_host::play::{NEAR, vertical_fov_deg_for};
+    use ow_host::render::{Lighting, SceneRenderer, resolve_bsp_material_input};
+    use ow_host::terrain_draw::TerrainRenderer;
+    use ow_object::heap::ObjectSpace;
+
+    let Some(cooked) = discover_bl2_cooked() else {
+        panic!("Borderlands 2 CookedPCConsole not found (set OPENWILLOW_BL2 / BL2_GAME_DIR)");
+    };
+    let install_root = cooked
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or(cooked.as_path());
+    let install = ow_host::find_install(install_root).expect("valid BL2 install");
+
+    let out_dir = std::env::var_os("OPENWILLOW_ORACLE_V3_OUT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .and_then(Path::parent)
+                .map(|r| r.join("local").join("scratch").join("sm3_live_renders"))
+                .unwrap_or_else(|| std::env::temp_dir().join("ow_sm3_live_renders"))
+        });
+    std::fs::create_dir_all(&out_dir).expect("create output dir");
+
+    // 1. Load Menumap scene & dynamically extract its front-end CameraActor pose.
+    let map_name = "Menumap";
+    let (map_pkg_name, map_path) =
+        resolve_map(&install.cooked, map_name).expect("resolve Menumap package");
+    let map_file = map_path
+        .clone()
+        .unwrap_or_else(|| install.cooked.join(format!("{map_pkg_name}.upk")));
+    let pkg_for_cam = Package::load(&map_file).expect("load Menumap.upk for stage camera");
+    let stage = extract_menu_stage_from_package(&pkg_for_cam)
+        .expect("Menumap must yield a MenuStageLayout");
+    let preview = FrontEndPodiumPreview {
+        class: VaultHunterClass::Siren,
+        display_name: "Maya",
+        class_title: "Siren",
+        action_skill_name: "Phaselock",
+        skill_trees: ["Motion", "Harmony", "Cataclysm"],
+        accent_rgb: [0.3, 0.7, 1.0],
+        camera_yaw_offset_deg: 0.0,
+    };
+    let (eye_f64, rot, hfov_deg) = stage.camera_for_front_end(FrontEndPage::Main, &preview, 0.0);
+    let eye = [eye_f64[0] as f32, eye_f64[1] as f32, eye_f64[2] as f32];
+    let (width, height) = (1280u32, 720u32);
+    let aspect = (width as f32) / (height as f32);
+    let vfov_deg = vertical_fov_deg_for(hfov_deg) as f32;
+    let view = frame::view_matrix(eye, rot).expect("finite Menumap view matrix");
+    let proj =
+        frame::perspective_reverse_z_infinite(vfov_deg, aspect, NEAR).expect("finite projection");
+    let view_proj = proj.mul(&view);
+
+    let mut defs = DefStore::open(
+        install.cooked.clone(),
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .expect("open DefStore");
+    let mut space = ObjectSpace::new();
+    let assets = SceneAssets::new(install.cooked.clone());
+    let pkg_name = PackageName::parse(&map_pkg_name).expect("valid package name");
+    let scene = Scene::load_at(&mut defs, &mut space, &assets, &pkg_name, map_path.as_deref())
+        .expect("load Menumap scene");
+
+    let excluded_levels = landed_excluded_levels(map_name);
+    let mut library = MaterialLibrary::read(&mut defs, &mut space, &scene);
+    let lights = SceneLights::read(&mut defs, &mut space, &scene);
+    let baked = SceneLighting::read(
+        &mut defs,
+        &scene,
+        lights.sun.as_ref().and_then(|s| s.light_guid),
+    );
+    let mut terrains = scene.decode_terrains_excluding(&mut defs, &excluded_levels);
+    library.prepare_terrain_textures(&mut defs, &mut space, &scene, &mut terrains.meshes);
+    let bsp = scene.decode_bsp_batches_excluding(
+        &mut defs,
+        &ow_assets::bsp::BspBatchOptions::default(),
+        &excluded_levels,
+    );
+    let bsp_materials = library.prepare_bsp_materials(&mut defs, &mut space, &scene, &bsp.batches);
+    let plan = DrawPlan::build_lit_excluding(&scene, Some(&library), Some(&baked), &excluded_levels);
+    let lighting = Lighting::from_scene(&lights);
+    let post_process_lut = lights
+        .post_process
+        .as_ref()
+        .and_then(|pp| decode_color_grading_lut(&mut defs, &scene, pp).ok().flatten());
+
+    // 2. Create headless wgpu device with BC textures enabled.
+    let instance = wgpu::Instance::default();
+    let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+        ..Default::default()
+    }))
+    .or_else(|_| {
+        block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            force_fallback_adapter: true,
+            ..Default::default()
+        }))
+    })
+    .expect("headless wgpu adapter");
+    let device_type = adapter.get_info().device_type;
+    let mut required_features = wgpu::Features::empty();
+    if adapter
+        .features()
+        .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+    {
+        required_features |= wgpu::Features::TEXTURE_COMPRESSION_BC;
+    }
+    let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("menumap-sm3-capture"),
+        required_features,
+        required_limits: adapter.limits(),
+        ..Default::default()
+    }))
+    .expect("headless wgpu device");
+
+    let mut renderer = {
+        let mut gpu_source = |path: &str| -> Result<ow_assets::texture::GpuTexture, String> {
+            if path.starts_with(lightmap::KEY_PREFIX) {
+                let (_, holder) = baked
+                    .textures
+                    .get(path)
+                    .ok_or_else(|| format!("{path} is not a lighting texture of the scene"))?;
+                return ow_assets::texture::read_lighting_texture_for_gpu(
+                    defs.packages().get(holder.package),
+                    holder.export,
+                    ow_object::prefix::PropertyPrefix::Ordinary.bytes(),
+                    &ow_package::props::NoArrayTypes,
+                    &scene.assets.tfc_root,
+                )
+                .map_err(|e| e.to_string());
+            }
+            let texture = scene
+                .textures
+                .get(path)
+                .or_else(|| library.textures.get(path))
+                .ok_or_else(|| format!("texture {path} not in scene or library"))?;
+            let holder = texture
+                .holder
+                .as_ref()
+                .ok_or_else(|| format!("no installed package holds {path}"))?;
+            ow_assets::texture::read_texture_for_gpu(
+                defs.packages().get(holder.package),
+                holder.export,
+                ow_object::prefix::PropertyPrefix::Ordinary.bytes(),
+                &ow_package::props::NoArrayTypes,
+                &scene.assets.tfc_root,
+            )
+            .map_err(|e| e.to_string())
+        };
+
+        SceneRenderer::new_with_gpu_textures(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &plan,
+            lighting,
+            &mut gpu_source,
+        )
+        .expect("build SceneRenderer for Menumap")
+    };
+    let mut rgba_source = |path: &str| -> Result<ow_assets::texture::TextureAsset, String> {
+        if path.starts_with(lightmap::KEY_PREFIX) {
+            baked.decode(&mut defs, &scene, path)
+        } else {
+            decode_texture(&mut defs, &scene, &library, path)
+        }
+    };
+    renderer.configure_for_device_type(device_type);
+    if !lights.dynamic_lights.is_empty() {
+        renderer.set_dynamic_lights(&queue, &lights.dynamic_lights);
+    }
+    let scene_fmt = renderer.scene_color_format();
+    if !terrains.meshes.is_empty() {
+        let terrain = TerrainRenderer::from_meshes(
+            &device,
+            &queue,
+            scene_fmt,
+            &terrains.meshes,
+            &mut rgba_source,
+        )
+        .expect("upload Menumap terrain");
+        renderer.set_terrain(Some(terrain));
+        renderer.sync_terrain_dynamic_lights_and_twilight(&queue);
+    }
+    if !bsp.batches.is_empty() {
+        let bsp_renderer = BspRenderer::from_batches(
+            &device,
+            &queue,
+            scene_fmt,
+            &bsp.batches,
+            |mat_path| {
+                let paths = mat_path.and_then(|p| bsp_materials.get(p));
+                resolve_bsp_material_input(paths, &mut rgba_source)
+            },
+        )
+        .expect("upload Menumap BSP");
+        renderer.set_bsp(Some(bsp_renderer));
+    }
+    let pp = lights.post_process_for_camera(eye);
+    renderer.set_post_process(&device, &queue, pp, post_process_lut.as_ref());
+
+    if let Some(stats) = renderer.sm3_runtime_stats() {
+        println!("Menumap {}", stats.log_line());
+    } else {
+        println!("Menumap sm3 runtime: NOT LOADED (set OPENWILLOW_SM3_SHADERS=1)");
+    }
+
+    let luma_stats = |rgba: &[u8]| -> (f64, f64, f64) {
+        let n = (rgba.len() / 4).max(1) as f64;
+        let mut sum = 0.0f64;
+        let mut dark = 0usize;
+        let mut bright = 0usize;
+        for px in rgba.chunks_exact(4) {
+            let y =
+                (0.2126 * f64::from(px[0]) + 0.7152 * f64::from(px[1]) + 0.0722 * f64::from(px[2]))
+                    / 255.0;
+            sum += y;
+            if y < 0.02 {
+                dark += 1;
+            }
+            if y > 0.95 {
+                bright += 1;
+            }
+        }
+        (sum / n, (dark as f64) / n, (bright as f64) / n)
+    };
+
+    // Capture WITH SM3 shaders enabled
+    renderer.set_sm3_shaders_enabled(true);
+    let rgba_sm3 = renderer
+        .capture(&device, &queue, (width, height), &view_proj, eye)
+        .expect("capture Menumap SM3");
+    let png_sm3 = ow_assets::png::encode(width, height, &rgba_sm3).expect("encode menumap_sm3.png");
+    let path_sm3 = out_dir.join("menumap_sm3.png");
+    std::fs::write(&path_sm3, png_sm3).expect("write menumap_sm3.png");
+    let (sm3_luma, sm3_dark, sm3_bright) = luma_stats(&rgba_sm3);
+
+    // Capture WITHOUT SM3 shaders (Wave 8 fallback) using live runtime toggle!
+    renderer.set_sm3_shaders_enabled(false);
+    let rgba_w8 = renderer
+        .capture(&device, &queue, (width, height), &view_proj, eye)
+        .expect("capture Menumap Wave 8");
+    let png_w8 = ow_assets::png::encode(width, height, &rgba_w8).expect("encode menumap_wave8.png");
+    let path_w8 = out_dir.join("menumap_wave8.png");
+    std::fs::write(&path_w8, png_w8).expect("write menumap_wave8.png");
+    let (w8_luma, w8_dark, w8_bright) = luma_stats(&rgba_w8);
+
+    use ow_core::fmt::fmt_f;
+    println!(
+        "Menumap SM3   ({}): mean_luma={}, dark(<2%)={}%, bright(>95%)={}%",
+        path_sm3.display(),
+        fmt_f(sm3_luma, 4),
+        fmt_f(sm3_dark * 100.0, 2),
+        fmt_f(sm3_bright * 100.0, 2)
+    );
+    println!(
+        "Menumap Wave8 ({}): mean_luma={}, dark(<2%)={}%, bright(>95%)={}%",
+        path_w8.display(),
+        fmt_f(w8_luma, 4),
+        fmt_f(w8_dark * 100.0, 2),
+        fmt_f(w8_bright * 100.0, 2)
+    );
+    assert!(
+        sm3_luma > 0.05 && sm3_luma < 0.95,
+        "Menumap SM3 render must be neither black nor blown out (mean_luma={})",
+        fmt_f(sm3_luma, 4)
+    );
+}

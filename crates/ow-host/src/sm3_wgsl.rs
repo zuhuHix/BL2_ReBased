@@ -40,7 +40,7 @@ pub const SM3_DISK_CACHE_SUBDIR: &str = "sm3_wgsl_v1";
 
 /// Hard upper bound on float4 constant array size in generated WGSL (`2048 * 16 = 32 KiB`,
 /// well inside `wgpu::Limits::default().max_uniform_buffer_binding_size` of 64 KiB).
-const MAX_CONST_ARRAY_LEN: u32 = 2048;
+pub const MAX_CONST_ARRAY_LEN: u32 = 2048;
 /// Hard safety cap on a single cached WGSL artifact read from disk (4 MiB).
 const MAX_DISK_CACHE_BLOB_BYTES: usize = 4 * 1024 * 1024;
 /// Hard safety cap on SM3 bytecode length (1 MiB).
@@ -2962,6 +2962,10 @@ impl<'a> SliceReader<'a> {
         Self { bytes, pos: 0 }
     }
 
+    fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.pos)
+    }
+
     fn require(&self, count: usize) -> Result<(), Sm3Error> {
         let end = self
             .pos
@@ -3012,6 +3016,10 @@ impl<'a> SliceReader<'a> {
         ]);
         self.pos += 4;
         Ok(v)
+    }
+
+    fn f32(&mut self) -> Result<f32, Sm3Error> {
+        Ok(f32::from_bits(self.u32()?))
     }
 
     fn guid(&mut self) -> Result<[u8; 16], Sm3Error> {
@@ -3172,15 +3180,302 @@ pub struct MeshMaterialShaderMapEntry {
     pub shaders: Vec<MaterialShaderRef>,
 }
 
-/// Cooked `FMaterialShaderMap` record linking a material's `BaseMaterialId` GUID and friendly name
-/// to its compiled vertex and pixel shader IDs.
+/// One static switch parameter inside a cooked `FStaticParameterSet` (`UNVERIFIED` structural read).
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sm3StaticSwitchParam {
+    pub name: String,
+    pub value: bool,
+    pub is_override: bool,
+}
+
+/// One static component mask parameter inside a cooked `FStaticParameterSet` (`UNVERIFIED` structural read).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sm3StaticMaskParam {
+    pub name: String,
+    pub r: bool,
+    pub g: bool,
+    pub b: bool,
+    pub a: bool,
+    pub is_override: bool,
+}
+
+/// Parsed `FStaticParameterSet` identifying a material permutation in `RefShaderCache` (`UNVERIFIED`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Sm3StaticParameterSet {
+    pub base_material_id: [u8; 16],
+    pub switches: Vec<Sm3StaticSwitchParam>,
+    pub component_masks: Vec<Sm3StaticMaskParam>,
+}
+
+/// Binary arithmetic operation inside `FMaterialUniformExpressionFoldedMath` (`UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sm3FoldedMathOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+impl Sm3FoldedMathOp {
+    fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Sm3FoldedMathOp::Add),
+            1 => Some(Sm3FoldedMathOp::Sub),
+            2 => Some(Sm3FoldedMathOp::Mul),
+            3 => Some(Sm3FoldedMathOp::Div),
+            _ => None,
+        }
+    }
+}
+
+/// Read-only material parameter source used when evaluating [`Sm3UniformExpr`] nodes.
+pub trait Sm3UniformParamLookup {
+    fn scalar_param(&self, name: &str) -> Option<f32>;
+    fn vector_param(&self, name: &str) -> Option<[f32; 4]>;
+}
+
+/// One node of a cooked UE3 `FMaterialUniformExpression` tree serialized inside
+/// `FMaterialShaderMap`'s `FUniformExpressionSet` (`UNVERIFIED` against live `Borderlands2.exe`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Sm3UniformExpr {
+    Constant {
+        value: [f32; 4],
+        value_type: u8,
+    },
+    VectorParameter {
+        name: String,
+        default: [f32; 4],
+    },
+    ScalarParameter {
+        name: String,
+        default: f32,
+    },
+    Texture {
+        texture_index: i32,
+    },
+    TextureParameter {
+        name: String,
+        texture_index: i32,
+    },
+    FlipBookTextureParameter {
+        texture_index: i32,
+    },
+    Time,
+    RealTime,
+    Sine {
+        input: Box<Sm3UniformExpr>,
+        is_cosine: bool,
+    },
+    Periodic(Box<Sm3UniformExpr>),
+    Frac(Box<Sm3UniformExpr>),
+    Floor(Box<Sm3UniformExpr>),
+    Ceil(Box<Sm3UniformExpr>),
+    Abs(Box<Sm3UniformExpr>),
+    Saturate(Box<Sm3UniformExpr>),
+    Fmod(Box<Sm3UniformExpr>, Box<Sm3UniformExpr>),
+    Max(Box<Sm3UniformExpr>, Box<Sm3UniformExpr>),
+    Clamp {
+        input: Box<Sm3UniformExpr>,
+        min: Box<Sm3UniformExpr>,
+        max: Box<Sm3UniformExpr>,
+    },
+    AppendVector {
+        a: Box<Sm3UniformExpr>,
+        b: Box<Sm3UniformExpr>,
+        num_components_a: u32,
+    },
+    FoldedMath {
+        a: Box<Sm3UniformExpr>,
+        b: Box<Sm3UniformExpr>,
+        op: Sm3FoldedMathOp,
+    },
+}
+
+impl Sm3UniformExpr {
+    /// Evaluates this uniform expression to a finite `vec4<f32>` using `params`, game `time`,
+    /// and `real_time` (`UNVERIFIED` against live `Borderlands2.exe`).
+    pub fn eval_vec4(
+        &self,
+        params: &dyn Sm3UniformParamLookup,
+        time: f32,
+        real_time: f32,
+    ) -> [f32; 4] {
+        let sanitize = |v: f32| if v.is_finite() { v } else { 0.0 };
+        let map4 = |a: [f32; 4], f: fn(f32) -> f32| {
+            [
+                sanitize(f(a[0])),
+                sanitize(f(a[1])),
+                sanitize(f(a[2])),
+                sanitize(f(a[3])),
+            ]
+        };
+        match self {
+            Sm3UniformExpr::Constant { value, .. } => [
+                sanitize(value[0]),
+                sanitize(value[1]),
+                sanitize(value[2]),
+                sanitize(value[3]),
+            ],
+            Sm3UniformExpr::VectorParameter { name, default } => {
+                let v = params.vector_param(name).unwrap_or(*default);
+                [
+                    sanitize(v[0]),
+                    sanitize(v[1]),
+                    sanitize(v[2]),
+                    sanitize(v[3]),
+                ]
+            }
+            Sm3UniformExpr::ScalarParameter { name, default } => {
+                let s = sanitize(params.scalar_param(name).unwrap_or(*default));
+                [s, s, s, s]
+            }
+            Sm3UniformExpr::Texture { .. }
+            | Sm3UniformExpr::TextureParameter { .. }
+            | Sm3UniformExpr::FlipBookTextureParameter { .. } => [0.0; 4],
+            Sm3UniformExpr::Time => {
+                let t = sanitize(time);
+                [t, t, t, t]
+            }
+            Sm3UniformExpr::RealTime => {
+                let t = sanitize(real_time);
+                [t, t, t, t]
+            }
+            Sm3UniformExpr::Sine { input, is_cosine } => {
+                let v = input.eval_vec4(params, time, real_time);
+                // UE3 FMaterialUniformExpressionSine evaluates sin/cos(2 * pi * x) (`UNVERIFIED`).
+                let tau = std::f64::consts::TAU;
+                if *is_cosine {
+                    [
+                        sanitize(ow_core::num::cos_f64(f64::from(v[0]) * tau) as f32),
+                        sanitize(ow_core::num::cos_f64(f64::from(v[1]) * tau) as f32),
+                        sanitize(ow_core::num::cos_f64(f64::from(v[2]) * tau) as f32),
+                        sanitize(ow_core::num::cos_f64(f64::from(v[3]) * tau) as f32),
+                    ]
+                } else {
+                    [
+                        sanitize(ow_core::num::sin_f64(f64::from(v[0]) * tau) as f32),
+                        sanitize(ow_core::num::sin_f64(f64::from(v[1]) * tau) as f32),
+                        sanitize(ow_core::num::sin_f64(f64::from(v[2]) * tau) as f32),
+                        sanitize(ow_core::num::sin_f64(f64::from(v[3]) * tau) as f32),
+                    ]
+                }
+            }
+            Sm3UniformExpr::Periodic(x) | Sm3UniformExpr::Frac(x) => {
+                let v = x.eval_vec4(params, time, real_time);
+                map4(v, |c| c - c.floor())
+            }
+            Sm3UniformExpr::Floor(x) => map4(x.eval_vec4(params, time, real_time), f32::floor),
+            Sm3UniformExpr::Ceil(x) => map4(x.eval_vec4(params, time, real_time), f32::ceil),
+            Sm3UniformExpr::Abs(x) => map4(x.eval_vec4(params, time, real_time), f32::abs),
+            Sm3UniformExpr::Saturate(x) => {
+                map4(x.eval_vec4(params, time, real_time), |c| c.clamp(0.0, 1.0))
+            }
+            Sm3UniformExpr::Fmod(a, b) => {
+                let va = a.eval_vec4(params, time, real_time);
+                let vb = b.eval_vec4(params, time, real_time);
+                let mut out = [0.0; 4];
+                for i in 0..4 {
+                    out[i] = if vb[i].abs() > 1e-8 {
+                        sanitize(va[i] % vb[i])
+                    } else {
+                        0.0
+                    };
+                }
+                out
+            }
+            Sm3UniformExpr::Max(a, b) => {
+                let va = a.eval_vec4(params, time, real_time);
+                let vb = b.eval_vec4(params, time, real_time);
+                [
+                    va[0].max(vb[0]),
+                    va[1].max(vb[1]),
+                    va[2].max(vb[2]),
+                    va[3].max(vb[3]),
+                ]
+            }
+            Sm3UniformExpr::Clamp { input, min, max } => {
+                let vi = input.eval_vec4(params, time, real_time);
+                let vmin = min.eval_vec4(params, time, real_time);
+                let vmax = max.eval_vec4(params, time, real_time);
+                let mut out = [0.0; 4];
+                for i in 0..4 {
+                    let lo = vmin[i].min(vmax[i]);
+                    let hi = vmin[i].max(vmax[i]);
+                    out[i] = sanitize(vi[i].clamp(lo, hi));
+                }
+                out
+            }
+            Sm3UniformExpr::AppendVector {
+                a,
+                b,
+                num_components_a,
+            } => {
+                let va = a.eval_vec4(params, time, real_time);
+                let vb = b.eval_vec4(params, time, real_time);
+                let na = (*num_components_a as usize).min(4);
+                let mut out = [0.0; 4];
+                for i in 0..4 {
+                    out[i] = if i < na { va[i] } else { vb[i - na] };
+                }
+                out
+            }
+            Sm3UniformExpr::FoldedMath { a, b, op } => {
+                let va = a.eval_vec4(params, time, real_time);
+                let vb = b.eval_vec4(params, time, real_time);
+                let mut out = [0.0; 4];
+                for i in 0..4 {
+                    out[i] = sanitize(match op {
+                        Sm3FoldedMathOp::Add => va[i] + vb[i],
+                        Sm3FoldedMathOp::Sub => va[i] - vb[i],
+                        Sm3FoldedMathOp::Mul => va[i] * vb[i],
+                        Sm3FoldedMathOp::Div => {
+                            if vb[i].abs() > 1e-8 {
+                                va[i] / vb[i]
+                            } else {
+                                0.0
+                            }
+                        }
+                    });
+                }
+                out
+            }
+        }
+    }
+
+    /// Evaluates this uniform expression to its `.x` scalar component.
+    pub fn eval_scalar(
+        &self,
+        params: &dyn Sm3UniformParamLookup,
+        time: f32,
+        real_time: f32,
+    ) -> f32 {
+        self.eval_vec4(params, time, real_time)[0]
+    }
+}
+
+/// Parsed `FUniformExpressionSet` serialized inside a cooked `FMaterialShaderMap` (`UNVERIFIED`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Sm3UniformExpressionSet {
+    pub pixel_vectors: Vec<Sm3UniformExpr>,
+    pub pixel_scalars: Vec<Sm3UniformExpr>,
+    pub textures_2d: Vec<Sm3UniformExpr>,
+    pub textures_cube: Vec<Sm3UniformExpr>,
+    pub vertex_vectors: Vec<Sm3UniformExpr>,
+    pub vertex_scalars: Vec<Sm3UniformExpr>,
+}
+
+/// Cooked `FMaterialShaderMap` record linking a material's `BaseMaterialId` GUID and friendly name
+/// to its compiled vertex and pixel shader IDs, static permutation parameters, and uniform
+/// expression bindings.
+#[derive(Debug, Clone, PartialEq)]
 pub struct MaterialShaderMapEntry {
     pub base_material_id: [u8; 16],
     pub material_id: [u8; 16],
     pub friendly_name: String,
     pub material_shaders: Vec<MaterialShaderRef>,
     pub mesh_shader_maps: Vec<MeshMaterialShaderMapEntry>,
+    pub static_params: Sm3StaticParameterSet,
+    pub uniform_expressions: Sm3UniformExpressionSet,
 }
 
 /// Parsed index of a UE3 `Engine.ShaderCache` export (e.g. `RefShaderCache-PC-D3D-SM3.upk` or a
@@ -3195,6 +3490,7 @@ pub struct RefShaderCacheIndex {
     pub material_maps: Vec<MaterialShaderMapEntry>,
     shader_by_id: BTreeMap<[u8; 16], usize>,
     mat_maps_by_guid: BTreeMap<[u8; 16], Vec<usize>>,
+    mat_maps_by_material_id: BTreeMap<[u8; 16], usize>,
 }
 
 impl RefShaderCacheIndex {
@@ -3285,6 +3581,19 @@ impl RefShaderCacheIndex {
             if let Some((sh_plat, sh_freq, code_rel, code_len)) =
                 locate_sm3_bytecode_in_fshader_body(body)
             {
+                let bytecode_start = export_offset
+                    .checked_add(r.pos)
+                    .and_then(|o| o.checked_add(code_rel))
+                    .ok_or_else(|| Sm3Error::CacheFormat("shader bytecode offset overflow".into()))?;
+                let bytecode_end = bytecode_start
+                    .checked_add(code_len)
+                    .ok_or_else(|| Sm3Error::CacheFormat("shader bytecode length overflow".into()))?;
+                if bytecode_end > pkg.data.len() {
+                    return Err(Sm3Error::CacheFormat(format!(
+                        "shader bytecode span {bytecode_start}..{bytecode_end} exceeds package size {}",
+                        pkg.data.len()
+                    )));
+                }
                 let idx = shaders.len();
                 shader_by_id.insert(shader_id, idx);
                 shaders.push(CachedShaderEntry {
@@ -3292,7 +3601,7 @@ impl RefShaderCacheIndex {
                     shader_id,
                     platform: sh_plat,
                     frequency: sh_freq,
-                    bytecode_start: export_offset + r.pos + code_rel,
+                    bytecode_start,
                     bytecode_len: code_len,
                 });
             }
@@ -3303,6 +3612,7 @@ impl RefShaderCacheIndex {
         let mut vertex_factory_crcs = Vec::new();
         let mut material_maps = Vec::new();
         let mut mat_maps_by_guid: BTreeMap<[u8; 16], Vec<usize>> = BTreeMap::new();
+        let mut mat_maps_by_material_id: BTreeMap<[u8; 16], usize> = BTreeMap::new();
 
         if r.pos < payload.len() {
             let num_vf = r.u32()? as usize;
@@ -3326,7 +3636,8 @@ impl RefShaderCacheIndex {
             }
             material_maps.reserve(num_mats);
             for _ in 0..num_mats {
-                let base_material_id = skip_static_parameter_set(&mut r)?;
+                let static_params = parse_static_parameter_set(&mut r, &pkg.names)?;
+                let base_material_id = static_params.base_material_id;
                 let _engine_ver = r.u32()?;
                 let _licensee_ver = r.u32()?;
                 let _unk_ver = r.u32()?;
@@ -3351,7 +3662,7 @@ impl RefShaderCacheIndex {
                         "unreasonable material shader count: {n_mat_sh}"
                     )));
                 }
-                let mut material_shaders = Vec::with_capacity(n_mat_sh);
+                let mut material_shaders = Vec::with_capacity(n_mat_sh.min(r.remaining() / 32));
                 for _ in 0..n_mat_sh {
                     let st = r.fname(&pkg.names)?;
                     let sid = r.guid()?;
@@ -3368,7 +3679,7 @@ impl RefShaderCacheIndex {
                         "unreasonable mesh shader map count: {n_mesh}"
                     )));
                 }
-                let mut mesh_shader_maps = Vec::with_capacity(n_mesh);
+                let mut mesh_shader_maps = Vec::with_capacity(n_mesh.min(r.remaining() / 12));
                 for _ in 0..n_mesh {
                     let nm_sh = r.u32()? as usize;
                     if nm_sh > 65_536 {
@@ -3376,7 +3687,7 @@ impl RefShaderCacheIndex {
                             "unreasonable mesh shader count: {nm_sh}"
                         )));
                     }
-                    let mut mshaders = Vec::with_capacity(nm_sh);
+                    let mut mshaders = Vec::with_capacity(nm_sh.min(r.remaining() / 32));
                     for _ in 0..nm_sh {
                         let st = r.fname(&pkg.names)?;
                         let sid = r.guid()?;
@@ -3396,17 +3707,30 @@ impl RefShaderCacheIndex {
                 let material_id = r.guid()?;
                 let friendly_name = r.fstring()?;
 
+                // Parse trailing FStaticParameterSet + FUniformExpressionSet when present within skip_rel.
+                let uniform_expressions = if r.pos < skip_rel {
+                    let mut tail_r = SliceReader::new(&payload[r.pos..skip_rel]);
+                    parse_material_shader_map_uniforms(&mut tail_r, &pkg.names).unwrap_or_default()
+                } else {
+                    Sm3UniformExpressionSet::default()
+                };
+
                 let map_idx = material_maps.len();
                 mat_maps_by_guid
                     .entry(base_material_id)
                     .or_default()
                     .push(map_idx);
+                mat_maps_by_material_id
+                    .entry(material_id)
+                    .or_insert(map_idx);
                 material_maps.push(MaterialShaderMapEntry {
                     base_material_id,
                     material_id,
                     friendly_name,
                     material_shaders,
                     mesh_shader_maps,
+                    static_params,
+                    uniform_expressions,
                 });
 
                 r.pos = skip_rel;
@@ -3422,18 +3746,32 @@ impl RefShaderCacheIndex {
             material_maps,
             shader_by_id,
             mat_maps_by_guid,
+            mat_maps_by_material_id,
         })
     }
 
-    /// Returns the raw D3D9 SM3 bytecode slice for `entry`.
+    /// Returns the raw D3D9 SM3 bytecode slice for `entry` (bounds-checked).
     pub fn shader_bytecode(&self, entry: &CachedShaderEntry) -> &[u8] {
-        &self.package.data[entry.bytecode_start..entry.bytecode_start + entry.bytecode_len]
+        entry
+            .bytecode_start
+            .checked_add(entry.bytecode_len)
+            .and_then(|end| self.package.data.get(entry.bytecode_start..end))
+            .unwrap_or(&[])
     }
 
     /// Looks up a shader entry by its 16-byte `FShaderId` GUID.
     pub fn find_shader_by_id(&self, id: &[u8; 16]) -> Option<&CachedShaderEntry> {
         let &idx = self.shader_by_id.get(id)?;
         self.shaders.get(idx)
+    }
+
+    /// Looks up the exact `FMaterialShaderMap` matching a material resource's `MaterialId` GUID.
+    pub fn find_material_map_by_material_id(
+        &self,
+        material_id: &[u8; 16],
+    ) -> Option<&MaterialShaderMapEntry> {
+        let &idx = self.mat_maps_by_material_id.get(material_id)?;
+        self.material_maps.get(idx)
     }
 
     /// Looks up all `FMaterialShaderMap` variants matching a material's `BaseMaterialId` GUID.
@@ -3491,15 +3829,58 @@ impl RefShaderCacheIndex {
     }
 }
 
-/// Skips an `FStaticParameterSet` (16-byte `BaseMaterialId` + 4 typed parameter arrays) and
-/// returns its `BaseMaterialId`.
-fn skip_static_parameter_set(r: &mut SliceReader<'_>) -> Result<[u8; 16], Sm3Error> {
+/// Parses an `FStaticParameterSet` (16-byte `BaseMaterialId` + 4 typed parameter arrays).
+fn parse_static_parameter_set(
+    r: &mut SliceReader<'_>,
+    names: &[String],
+) -> Result<Sm3StaticParameterSet, Sm3Error> {
     let base_material_id = r.guid()?;
     // 1. StaticSwitchParameters: FName(8) + bValue(4) + bOverride(4) + ExpressionGUID(16) = 32B
+    let sw_count = r.u32()? as usize;
+    if sw_count > 4096 {
+        return Err(Sm3Error::CacheFormat(format!(
+            "unreasonable StaticSwitchParameters count: {sw_count}"
+        )));
+    }
+    let mut switches = Vec::with_capacity(sw_count.min(r.remaining() / 32));
+    for _ in 0..sw_count {
+        let name = r.fname(names)?;
+        let value = r.u32()? != 0;
+        let is_override = r.u32()? != 0;
+        let _guid = r.guid()?;
+        switches.push(Sm3StaticSwitchParam {
+            name,
+            value,
+            is_override,
+        });
+    }
     // 2. StaticComponentMaskParameters: FName(8) + R/G/B/A(16) + bOverride(4) + GUID(16) = 44B
-    // 3. NormalParameters: FName(8) + CompressionSettings(1) + bOverride(4) + GUID(16) = 29B
-    // 4. TerrainLayerWeightParameters: FName(8) + WeightmapIndex(4) + bOverride(4) + GUID(16) = 32B
-    for stride in [32usize, 44, 29, 32] {
+    let mask_count = r.u32()? as usize;
+    if mask_count > 4096 {
+        return Err(Sm3Error::CacheFormat(format!(
+            "unreasonable StaticComponentMaskParameters count: {mask_count}"
+        )));
+    }
+    let mut component_masks = Vec::with_capacity(mask_count.min(r.remaining() / 44));
+    for _ in 0..mask_count {
+        let name = r.fname(names)?;
+        let mr = r.u32()? != 0;
+        let mg = r.u32()? != 0;
+        let mb = r.u32()? != 0;
+        let ma = r.u32()? != 0;
+        let is_override = r.u32()? != 0;
+        let _guid = r.guid()?;
+        component_masks.push(Sm3StaticMaskParam {
+            name,
+            r: mr,
+            g: mg,
+            b: mb,
+            a: ma,
+            is_override,
+        });
+    }
+    // 3. NormalParameters (29B), 4. TerrainLayerWeightParameters (32B)
+    for stride in [29usize, 32] {
         let count = r.u32()? as usize;
         if count > 4096 {
             return Err(Sm3Error::CacheFormat(format!(
@@ -3511,7 +3892,161 @@ fn skip_static_parameter_set(r: &mut SliceReader<'_>) -> Result<[u8; 16], Sm3Err
             .ok_or_else(|| Sm3Error::CacheFormat("StaticParameterSet byte overflow".into()))?;
         r.skip(skip)?;
     }
-    Ok(base_material_id)
+    Ok(Sm3StaticParameterSet {
+        base_material_id,
+        switches,
+        component_masks,
+    })
+}
+
+const MAX_UNIFORM_EXPR_DEPTH: usize = 64;
+
+fn parse_uniform_expr(
+    r: &mut SliceReader<'_>,
+    names: &[String],
+    depth: usize,
+) -> Result<Sm3UniformExpr, Sm3Error> {
+    if depth >= MAX_UNIFORM_EXPR_DEPTH {
+        return Err(Sm3Error::CacheFormat(
+            "FMaterialUniformExpression recursion limit exceeded".into(),
+        ));
+    }
+    let ty = r.fname(names)?;
+    match ty.as_str() {
+        "FMaterialUniformExpressionConstant" => {
+            let value = [r.f32()?, r.f32()?, r.f32()?, r.f32()?];
+            let value_type = r.u8()?;
+            Ok(Sm3UniformExpr::Constant { value, value_type })
+        }
+        "FMaterialUniformExpressionVectorParameter" => {
+            let name = r.fname(names)?;
+            let default = [r.f32()?, r.f32()?, r.f32()?, r.f32()?];
+            Ok(Sm3UniformExpr::VectorParameter { name, default })
+        }
+        "FMaterialUniformExpressionScalarParameter" => {
+            let name = r.fname(names)?;
+            let default = r.f32()?;
+            Ok(Sm3UniformExpr::ScalarParameter { name, default })
+        }
+        "FMaterialUniformExpressionTexture" => {
+            let texture_index = r.i32()?;
+            Ok(Sm3UniformExpr::Texture { texture_index })
+        }
+        "FMaterialUniformExpressionTextureParameter" => {
+            let name = r.fname(names)?;
+            let texture_index = r.i32()?;
+            Ok(Sm3UniformExpr::TextureParameter {
+                name,
+                texture_index,
+            })
+        }
+        "FMaterialUniformExpressionFlipBookTextureParameter" => {
+            let texture_index = r.i32()?;
+            Ok(Sm3UniformExpr::FlipBookTextureParameter { texture_index })
+        }
+        "FMaterialUniformExpressionTime" => Ok(Sm3UniformExpr::Time),
+        "FMaterialUniformExpressionRealTime" => Ok(Sm3UniformExpr::RealTime),
+        "FMaterialUniformExpressionSine" => {
+            let input = Box::new(parse_uniform_expr(r, names, depth + 1)?);
+            let is_cosine = r.u32()? != 0;
+            Ok(Sm3UniformExpr::Sine { input, is_cosine })
+        }
+        "FMaterialUniformExpressionPeriodic" => Ok(Sm3UniformExpr::Periodic(Box::new(
+            parse_uniform_expr(r, names, depth + 1)?,
+        ))),
+        "FMaterialUniformExpressionFrac" => Ok(Sm3UniformExpr::Frac(Box::new(
+            parse_uniform_expr(r, names, depth + 1)?,
+        ))),
+        "FMaterialUniformExpressionFloor" => Ok(Sm3UniformExpr::Floor(Box::new(
+            parse_uniform_expr(r, names, depth + 1)?,
+        ))),
+        "FMaterialUniformExpressionCeil" => Ok(Sm3UniformExpr::Ceil(Box::new(
+            parse_uniform_expr(r, names, depth + 1)?,
+        ))),
+        "FMaterialUniformExpressionAbs" => Ok(Sm3UniformExpr::Abs(Box::new(
+            parse_uniform_expr(r, names, depth + 1)?,
+        ))),
+        "FMaterialUniformExpressionSaturate" => Ok(Sm3UniformExpr::Saturate(Box::new(
+            parse_uniform_expr(r, names, depth + 1)?,
+        ))),
+        "FMaterialUniformExpressionFmod" => {
+            let a = Box::new(parse_uniform_expr(r, names, depth + 1)?);
+            let b = Box::new(parse_uniform_expr(r, names, depth + 1)?);
+            Ok(Sm3UniformExpr::Fmod(a, b))
+        }
+        "FMaterialUniformExpressionMax" => {
+            let a = Box::new(parse_uniform_expr(r, names, depth + 1)?);
+            let b = Box::new(parse_uniform_expr(r, names, depth + 1)?);
+            Ok(Sm3UniformExpr::Max(a, b))
+        }
+        "FMaterialUniformExpressionClamp" => {
+            let input = Box::new(parse_uniform_expr(r, names, depth + 1)?);
+            let min = Box::new(parse_uniform_expr(r, names, depth + 1)?);
+            let max = Box::new(parse_uniform_expr(r, names, depth + 1)?);
+            Ok(Sm3UniformExpr::Clamp { input, min, max })
+        }
+        "FMaterialUniformExpressionAppendVector" => {
+            let a = Box::new(parse_uniform_expr(r, names, depth + 1)?);
+            let b = Box::new(parse_uniform_expr(r, names, depth + 1)?);
+            let num_components_a = r.u32()?;
+            Ok(Sm3UniformExpr::AppendVector {
+                a,
+                b,
+                num_components_a,
+            })
+        }
+        "FMaterialUniformExpressionFoldedMath" => {
+            let a = Box::new(parse_uniform_expr(r, names, depth + 1)?);
+            let b = Box::new(parse_uniform_expr(r, names, depth + 1)?);
+            let op_raw = r.u8()?;
+            let op = Sm3FoldedMathOp::from_u8(op_raw).ok_or_else(|| {
+                Sm3Error::CacheFormat(format!("unknown FoldedMath op {op_raw}"))
+            })?;
+            Ok(Sm3UniformExpr::FoldedMath { a, b, op })
+        }
+        other => Err(Sm3Error::CacheFormat(format!(
+            "unsupported FMaterialUniformExpression type: {other}"
+        ))),
+    }
+}
+
+fn parse_uniform_expr_array(
+    r: &mut SliceReader<'_>,
+    names: &[String],
+) -> Result<Vec<Sm3UniformExpr>, Sm3Error> {
+    let count = r.u32()? as usize;
+    if count > 1024 {
+        return Err(Sm3Error::CacheFormat(format!(
+            "unreasonable UniformExpression array count: {count}"
+        )));
+    }
+    let mut out = Vec::with_capacity(count.min(r.remaining() / 8));
+    for _ in 0..count {
+        out.push(parse_uniform_expr(r, names, 0)?);
+    }
+    Ok(out)
+}
+
+fn parse_material_shader_map_uniforms(
+    r: &mut SliceReader<'_>,
+    names: &[String],
+) -> Result<Sm3UniformExpressionSet, Sm3Error> {
+    // Trailing FStaticParameterSet followed by the 6 FUniformExpressionSet arrays.
+    let _static_params = parse_static_parameter_set(r, names)?;
+    let pixel_vectors = parse_uniform_expr_array(r, names)?;
+    let pixel_scalars = parse_uniform_expr_array(r, names)?;
+    let textures_2d = parse_uniform_expr_array(r, names)?;
+    let textures_cube = parse_uniform_expr_array(r, names)?;
+    let vertex_vectors = parse_uniform_expr_array(r, names)?;
+    let vertex_scalars = parse_uniform_expr_array(r, names)?;
+    Ok(Sm3UniformExpressionSet {
+        pixel_vectors,
+        pixel_scalars,
+        textures_2d,
+        textures_cube,
+        vertex_vectors,
+        vertex_scalars,
+    })
 }
 
 /// One cooked global shader entry from `GlobalShaderCache-PC-D3D-SM3.bin`.
@@ -3899,6 +4434,9 @@ pub fn decode_compiled_shader_blob(raw: &[u8]) -> Option<CompiledSm3Shader> {
         _ => return None,
     };
     let const_buffer_len = take_u32(&mut pos)?;
+    if const_buffer_len > MAX_CONST_ARRAY_LEN {
+        return None;
+    }
     let instruction_count = take_u32(&mut pos)?;
     let wgsl = take_str(&mut pos)?;
 
@@ -3981,6 +4519,11 @@ pub fn decode_compiled_shader_blob(raw: &[u8]) -> Option<CompiledSm3Shader> {
         let dim = Sm3SamplerDim::from_u8(take_u8(&mut pos)?)?;
         let texture_binding = take_u32(&mut pos)?;
         let sampler_binding = take_u32(&mut pos)?;
+        let expected_tex = u32::from(slot).checked_mul(2)?;
+        let expected_smp = expected_tex.checked_add(1)?;
+        if texture_binding != expected_tex || sampler_binding != expected_smp {
+            return None;
+        }
         samplers_used.push(Sm3SamplerDecl {
             slot,
             dim,
@@ -4560,6 +5103,33 @@ mod tests {
         let last = bad.len() - 1;
         bad[last] ^= 0x01;
         assert!(decode_compiled_shader_blob(&bad).is_none());
+
+        // Reject const_buffer_len > MAX_CONST_ARRAY_LEN even with valid checksum
+        let mut oversized = compiled.clone();
+        oversized.const_buffer_len = MAX_CONST_ARRAY_LEN + 1;
+        let oversized_blob = encode_compiled_shader_blob(&oversized);
+        assert!(decode_compiled_shader_blob(&oversized_blob).is_none());
+
+        // Reject mismatched texture_binding / sampler_binding even with valid checksum
+        let mut bad_tex_bind = compiled.clone();
+        bad_tex_bind.samplers_used = vec![Sm3SamplerDecl {
+            slot: 2,
+            dim: Sm3SamplerDim::Tex2D,
+            texture_binding: 99,
+            sampler_binding: 5,
+        }];
+        let bad_tex_blob = encode_compiled_shader_blob(&bad_tex_bind);
+        assert!(decode_compiled_shader_blob(&bad_tex_blob).is_none());
+
+        let mut bad_smp_bind = compiled.clone();
+        bad_smp_bind.samplers_used = vec![Sm3SamplerDecl {
+            slot: 2,
+            dim: Sm3SamplerDim::Tex2D,
+            texture_binding: 4,
+            sampler_binding: 99,
+        }];
+        let bad_smp_blob = encode_compiled_shader_blob(&bad_smp_bind);
+        assert!(decode_compiled_shader_blob(&bad_smp_blob).is_none());
 
         // File-backed cache round-trip
         let dir = std::env::temp_dir().join(format!(

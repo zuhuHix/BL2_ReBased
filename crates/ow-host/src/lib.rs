@@ -62,6 +62,7 @@ pub mod bsp_draw;
 pub mod loadout;
 pub mod sanctuary_pillar;
 pub mod sanctuary_slice;
+pub mod sm3_runtime;
 pub mod sm3_wgsl;
 pub mod viewmodel;
 

@@ -103,6 +103,10 @@ use crate::material::{
 };
 pub use crate::postprocess::{DEFAULT_WORLD_INK_STRENGTH, SCENE_HDR_FORMAT};
 use crate::postprocess::PostProcessPass;
+use crate::sm3_runtime::{
+    Sm3BatchInput, Sm3BindStats, Sm3FallbackViews, Sm3FrameUniforms, Sm3PassKind,
+    Sm3RuntimeScene, Sm3ShaderLibrary, sm3_shaders_enabled_from_env,
+};
 use crate::terrain_draw::{TerrainCameraUniform, TerrainLightingUniform, TerrainRenderer};
 
 /// The front face of a draw whose transform does not mirror (module documentation).
@@ -4537,6 +4541,17 @@ impl Pass {
             _ => 0.0,
         }
     }
+
+    fn to_sm3_pass(self) -> Sm3PassKind {
+        match self {
+            Pass::Sky => Sm3PassKind::Sky,
+            Pass::Opaque => Sm3PassKind::Opaque,
+            Pass::Masked => Sm3PassKind::Masked,
+            Pass::Translucent => Sm3PassKind::Translucent,
+            Pass::Additive => Sm3PassKind::Additive,
+            Pass::Modulate => Sm3PassKind::Modulate,
+        }
+    }
 }
 
 /// Bytes of one material uniform: colour/tint, parameters, sky inputs, flags (incl. normal & rim strength),
@@ -7145,6 +7160,8 @@ pub struct SceneRenderer {
     last_visible_blended: usize,
     last_culled_blended: usize,
     last_state_binds: StateBindStats,
+    sm3_runtime: Option<Sm3RuntimeScene>,
+    sm3_shaders_enabled: bool,
     pub upload: UploadStats,
 }
 
@@ -8283,8 +8300,6 @@ impl SceneRenderer {
         upload.vertex_bytes = total_vertex_bytes;
         upload.index_bytes = total_index_bytes;
         upload.meshes = plan.meshes.len();
-        drop(pending_lightings);
-        drop(finished_views);
 
         // Build batch metadata and identify the exact set of pipeline variants needed by `plan`.
         let mesh_bounds: Vec<Option<([f32; 3], [f32; 3])>> =
@@ -8414,6 +8429,172 @@ impl SceneRenderer {
         for (gpu_idx, b) in batches.iter().enumerate() {
             plan_to_gpu_batch.insert(b.plan_batch_index, gpu_idx);
         }
+
+        // Optional clean-room runtime D3D9 SM3 -> WGSL material shader bridge (Lane SM3-LIVE-1;
+        // gated by `OPENWILLOW_SM3_SHADERS`, with zero cost when disabled and seamless per-batch
+        // fallback to Wave 8's WGSL pipeline for any unbound or incompatible shader).
+        let sm3_shaders_enabled = sm3_shaders_enabled_from_env();
+        let sm3_runtime = if sm3_shaders_enabled
+            && plan
+                .slots
+                .iter()
+                .any(|s| s.extra.as_deref().and_then(|e| e.sm3.as_ref()).is_some())
+            && let Some(sm3_lib) = Sm3ShaderLibrary::discover_default()
+        {
+            let lm_view_for = |opt_id: Option<usize>, fallback: &'static str| -> &wgpu::TextureView {
+                opt_id
+                    .and_then(|id| finished_views.get(id).and_then(Option::as_ref))
+                    .map(|(v, _)| v)
+                    .unwrap_or_else(|| match fallback {
+                        "white" => &shared.white_linear,
+                        _ => &shared.black_srgb,
+                    })
+            };
+            let mut sm3_inputs: Vec<Sm3BatchInput<'_>> = Vec::with_capacity(batches.len());
+            for (gpu_idx, b) in batches.iter().enumerate() {
+                let slot = b.key.material.and_then(|m| plan.slots.get(m as usize));
+                let (light_ok_b, shadow_ok_b) = b
+                    .key
+                    .lighting
+                    .and_then(|l| lighting_ok.get(l as usize))
+                    .copied()
+                    .unwrap_or((false, false));
+                let has_vertex_light = b
+                    .key
+                    .lighting
+                    .and_then(|l| plan.lightings.get(l as usize))
+                    .is_some_and(|ls| ls.samples.as_deref().is_some_and(|s| !s.is_empty()));
+                let first_inst = plan
+                    .batches
+                    .get(b.plan_batch_index)
+                    .and_then(|pb| pb.instances.first());
+                let (light_mode, shadow_mode, lm_scale_0, lm_scale_1) = match first_inst {
+                    Some(inst) => (
+                        inst.light.mode,
+                        inst.light.shadow,
+                        inst.light.scales[0],
+                        inst.light.scales[1],
+                    ),
+                    None => (
+                        LightMode::None,
+                        ShadowMode::None,
+                        [1.0, 1.0, 1.0],
+                        [1.0, 1.0, 1.0],
+                    ),
+                };
+                let (lm0_view, lm1_view, shadow_view) = match b
+                    .key
+                    .lighting
+                    .and_then(|l| pending_lightings.get(l as usize))
+                {
+                    Some(pl) => (
+                        lm_view_for(pl.c0, "black"),
+                        lm_view_for(pl.c1, "black"),
+                        lm_view_for(pl.shadow, "white"),
+                    ),
+                    None => (
+                        &shared.black_srgb,
+                        &shared.black_srgb,
+                        &shared.white_linear,
+                    ),
+                };
+                let object_center_radius = match b.bounding_sphere {
+                    Some((c, r)) => [c[0], c[1], c[2], r],
+                    None => [0.0, 0.0, 0.0, 100.0],
+                };
+                let is_borealis = slot.is_some_and(|s| is_borealis_aurora_slot(&s.path));
+                let slot_diffuse_path = slot
+                    .and_then(|s| pick_from(&s.diffuse, &|_| true))
+                    .map(|c| c.path.as_str());
+                sm3_inputs.push(Sm3BatchInput {
+                    batch_index: gpu_idx,
+                    material_index: b.key.material,
+                    slot,
+                    pass: b.pass.to_sm3_pass(),
+                    two_sided: b.key.two_sided,
+                    mirrored: b.key.mirrored,
+                    light_mode,
+                    shadow_mode,
+                    light_ok: light_ok_b,
+                    shadow_ok: shadow_ok_b,
+                    has_vertex_light,
+                    lightmap_scale_0: lm_scale_0,
+                    lightmap_scale_1: lm_scale_1,
+                    object_center_radius,
+                    is_borealis,
+                    is_decal: b.is_decal,
+                    lm0_view,
+                    lm1_view,
+                    shadow_view,
+                    slot_diffuse_path,
+                });
+            }
+            let fallbacks = Sm3FallbackViews {
+                grey_srgb: &shared.grey,
+                white_linear: &shared.white_linear,
+                repeat_sampler: &shared.sampler,
+                clamp_sampler: &shared.clamp_sampler,
+            };
+            let mut sm3_extra_views: DetMap<(String, bool), Option<wgpu::TextureView>> =
+                DetMap::new();
+            let sm3_scene = Sm3RuntimeScene::build(
+                device,
+                queue,
+                &shared.globals_layout,
+                &sm3_lib,
+                plan.slots.len(),
+                &sm3_inputs,
+                &fallbacks,
+                INSTANCE_BYTES,
+                VERTEX_LIGHT_BYTES,
+                DEPTH_FORMAT,
+                FRONT_FACE,
+                MIRRORED_FRONT_FACE,
+                |path, srgb| {
+                    let key = (path.to_string(), srgb);
+                    if let Some(existing) = sm3_extra_views.get(&key) {
+                        return existing.clone();
+                    }
+                    if let Some(Some(id)) = tex_key_to_id.get(&(path.to_string(), srgb, false))
+                        && let Some(Some((v, _))) = finished_views.get(*id)
+                    {
+                        let cloned = Some(v.clone());
+                        sm3_extra_views.insert(key, cloned.clone());
+                        return cloned;
+                    }
+                    // Decode & upload any additional SM3-only cooked texture on demand.
+                    let gpu_tex = textures(path).ok()?;
+                    let (cached_tex, _) =
+                        CachedGpuTexture::from_gpu_texture(gpu_tex, max_dimension, supports_bc)?;
+                    let mut one_views: Vec<Option<(wgpu::TextureView, bool)>> = vec![None];
+                    let mut one_batch = vec![PendingTextureUpload {
+                        tex_id: 0,
+                        tex: cached_tex,
+                        srgb,
+                        luma_as_alpha: false,
+                        need_alpha_check: false,
+                    }];
+                    let mut dummy_upload = UploadStats::default();
+                    flush_texture_batch(
+                        device,
+                        queue,
+                        supports_bc,
+                        max_buffer,
+                        &mut one_batch,
+                        &mut one_views,
+                        &mut dummy_upload,
+                    );
+                    let view = one_views.into_iter().next().flatten().map(|(v, _)| v);
+                    sm3_extra_views.insert(key, view.clone());
+                    view
+                },
+            );
+            Some(sm3_scene)
+        } else {
+            None
+        };
+        drop(pending_lightings);
+        drop(finished_views);
         let mut dynamic_instances: DetMap<ExportKey, Vec<DynamicInstanceSlot>> = DetMap::new();
         for (&export_key, refs) in &plan.dynamic_placements {
             let mut slots = Vec::with_capacity(refs.len());
@@ -8730,8 +8911,26 @@ impl SceneRenderer {
             last_visible_blended: 0,
             last_culled_blended: 0,
             last_state_binds: StateBindStats::default(),
+            sm3_runtime,
+            sm3_shaders_enabled,
             upload,
         })
+    }
+
+    /// Enables or disables live runtime SM3->WGSL material shader execution when an
+    /// [`Sm3RuntimeScene`] was bound at load time (`OPENWILLOW_SM3_SHADERS`).
+    pub fn set_sm3_shaders_enabled(&mut self, enabled: bool) {
+        self.sm3_shaders_enabled = enabled;
+    }
+
+    /// Returns whether live runtime SM3->WGSL material shaders are actively executing.
+    pub fn sm3_shaders_enabled(&self) -> bool {
+        self.sm3_shaders_enabled && self.sm3_runtime.is_some()
+    }
+
+    /// Returns binding statistics for the active runtime SM3->WGSL scene, if loaded.
+    pub fn sm3_runtime_stats(&self) -> Option<&Sm3BindStats> {
+        self.sm3_runtime.as_ref().map(|r| &r.stats)
     }
 
     /// Colour attachment format used by the offscreen world scene render pass (`Rgba16Float` HDR).
@@ -9792,6 +9991,47 @@ impl SceneRenderer {
                 has_borealis_effective,
             ),
         );
+        if self.sm3_shaders_enabled
+            && let Some(sm3) = &mut self.sm3_runtime
+        {
+            let (raw_u, raw_l) = eff_lighting
+                .fog
+                .raw_sky
+                .unwrap_or((eff_lighting.sky_upper, eff_lighting.sky_lower));
+            let lm_tint = eff_lighting
+                .fog
+                .lightmap_tint
+                .unwrap_or([1.0, 1.0, 1.0]);
+            let tod_spec = eff_lighting.fog.tod_specular_tint.unwrap_or(lm_tint);
+            let sdf = eff_lighting.fog.sdf_shadow_params;
+            let sm3_frame = Sm3FrameUniforms {
+                view_proj: *view_proj,
+                camera_pos: eye,
+                sun_dir: eff_lighting.sun_direction,
+                sun_color: eff_lighting.sun,
+                sky_upper: eff_lighting.sky_upper,
+                sky_lower: eff_lighting.sky_lower,
+                raw_sky_upper: raw_u,
+                raw_sky_lower: raw_l,
+                lightmap_tint: lm_tint,
+                tod_specular_tint: tod_spec,
+                sdf_shadow_params: sdf,
+                exposure: eff_lighting.exposure,
+                time_sec: if eff_lighting.fog.sky_time_sec.is_finite() {
+                    eff_lighting.fog.sky_time_sec
+                } else {
+                    0.0
+                },
+                sky_time_of_day_override: sky_tod,
+                sky_brightness_override: eff_lighting.fog.sky_brightness_override,
+                cloud_brightness_override: eff_lighting.fog.sky_cloud_brightness_override,
+                cloud_cap_opacity_override: eff_lighting.fog.sky_cloud_cap_opacity_override,
+                sun_spot_brightness_override: (eff_lighting.fog.sky_sun_spot_brightness.is_finite()
+                    && eff_lighting.fog.sky_sun_spot_brightness > 0.0)
+                    .then_some(eff_lighting.fog.sky_sun_spot_brightness),
+            };
+            sm3.update_uniforms(queue, &sm3_frame);
+        }
         // Terrain and BSP render unfogged into HDR SceneColor so pre-fog EdgeApply inks them
         // cleanly and fullscreen HeightFog Pass 4 applies identical exact BL2 fog across all passes.
         let mut unfogged_lighting = eff_lighting.with_fog(FogParams::disabled());
@@ -10215,17 +10455,103 @@ impl SceneRenderer {
                 // visible draw (batches are sorted by pass, pipeline state, material, lighting, and mesh).
                 pass.set_vertex_buffer(1, instances.slice(..));
                 let mut bound = Bound::default();
+                let sm3_active = if self.sm3_shaders_enabled {
+                    self.sm3_runtime.as_ref()
+                } else {
+                    None
+                };
+                let mut in_sm3_mode = false;
+                let mut draw_batch =
+                    |pass: &mut wgpu::RenderPass<'_>, bound: &mut Bound, batch_idx: usize| {
+                        let b = &self.batches[batch_idx];
+                        if let Some(sm3) = sm3_active
+                            && let Some(sm3_draw) = sm3.basepass(batch_idx)
+                        {
+                            let Some(mesh) = self.meshes.get(b.key.mesh as usize) else {
+                                return;
+                            };
+                            let Ok(base) = u32::try_from(b.instance_offset / INSTANCE_BYTES) else {
+                                return;
+                            };
+                            if !in_sm3_mode {
+                                pass.set_bind_group(2, &self.globals_group, &[]);
+                                bound.pipeline = None;
+                                bound.material = None;
+                                bound.lighting = None;
+                                in_sm3_mode = true;
+                            }
+                            pass.set_pipeline(&sm3_draw.pipeline.pipeline);
+                            pass.set_bind_group(0, &sm3_draw.uniform_group, &[]);
+                            pass.set_bind_group(1, &sm3_draw.sampler_group, &[]);
+                            bound.stats.pipeline_binds += 1;
+                            bound.stats.material_binds += 1;
+                            let resolved_vertex_light = b.key.lighting.filter(|&l| {
+                                self.vertex_lights
+                                    .get(l as usize)
+                                    .and_then(Option::as_ref)
+                                    .is_some()
+                            });
+                            if bound.vertex_light != Some(resolved_vertex_light) {
+                                match resolved_vertex_light
+                                    .and_then(|l| self.vertex_lights.get(l as usize))
+                                    .and_then(Option::as_ref)
+                                {
+                                    Some(slice) => {
+                                        let vl = self.vertex_light_arenas[slice.arena]
+                                            .slice(slice.range.clone());
+                                        pass.set_vertex_buffer(2, vl);
+                                    }
+                                    None => {
+                                        pass.set_vertex_buffer(2, self.zero_light.slice(..));
+                                    }
+                                }
+                                bound.vertex_light = Some(resolved_vertex_light);
+                                bound.stats.vertex_light_binds += 1;
+                            }
+                            if bound.mesh != Some(b.key.mesh) {
+                                let vslice = self.vertex_arenas[mesh.vertices.arena]
+                                    .slice(mesh.vertices.range.clone());
+                                let islice = self.index_arenas[mesh.indices.arena]
+                                    .slice(mesh.indices.range.clone());
+                                pass.set_vertex_buffer(0, vslice);
+                                pass.set_index_buffer(islice, wgpu::IndexFormat::Uint32);
+                                bound.mesh = Some(b.key.mesh);
+                                bound.stats.mesh_binds += 1;
+                            }
+                            let first = b.first_index;
+                            pass.draw_indexed(first..first + b.index_count, 0, base..base + b.instances);
+                            if sun_peak.is_finite()
+                                && sun_peak > 1e-4
+                                && let Some(sun_draw) = sm3.additive_sun(batch_idx)
+                            {
+                                pass.set_pipeline(&sun_draw.pipeline.pipeline);
+                                pass.set_bind_group(0, &sun_draw.uniform_group, &[]);
+                                pass.set_bind_group(1, &sun_draw.sampler_group, &[]);
+                                pass.draw_indexed(
+                                    first..first + b.index_count,
+                                    0,
+                                    base..base + b.instances,
+                                );
+                            }
+                        } else {
+                            if in_sm3_mode {
+                                pass.set_bind_group(0, &self.globals_group, &[]);
+                                bound.pipeline = None;
+                                bound.material = None;
+                                bound.lighting = None;
+                                in_sm3_mode = false;
+                            }
+                            draw(pass, bound, b, 0..b.instances);
+                        }
+                    };
                 for &batch_idx in &self.sky_visible_scratch {
-                    let b = &self.batches[batch_idx];
-                    draw(&mut pass, &mut bound, b, 0..b.instances);
+                    draw_batch(&mut pass, &mut bound, batch_idx);
                 }
                 for &batch_idx in &self.opaque_visible_scratch {
-                    let b = &self.batches[batch_idx];
-                    draw(&mut pass, &mut bound, b, 0..b.instances);
+                    draw_batch(&mut pass, &mut bound, batch_idx);
                 }
                 for &batch_idx in &self.masked_visible_scratch {
-                    let b = &self.batches[batch_idx];
-                    draw(&mut pass, &mut bound, b, 0..b.instances);
+                    draw_batch(&mut pass, &mut bound, batch_idx);
                 }
                 state_binds.pipeline_binds += bound.stats.pipeline_binds;
                 state_binds.material_binds += bound.stats.material_binds;
@@ -10367,8 +10693,79 @@ impl SceneRenderer {
             bpass.set_bind_group(0, &self.globals_group, &[]);
             bpass.set_vertex_buffer(1, instances.slice(..));
             let mut bound = Bound::default();
+            let sm3_active = if self.sm3_shaders_enabled {
+                self.sm3_runtime.as_ref()
+            } else {
+                None
+            };
+            let mut in_sm3_mode = false;
             for (i, k) in back_to_front(&self.blended_scratch, eye) {
                 if let Some(b) = self.batches.get(i) {
+                    if let Some(sm3) = sm3_active
+                        && let Some(sm3_draw) = sm3.basepass(i)
+                    {
+                        let Some(mesh) = self.meshes.get(b.key.mesh as usize) else {
+                            continue;
+                        };
+                        if !in_sm3_mode {
+                            bpass.set_bind_group(2, &self.globals_group, &[]);
+                            bound.pipeline = None;
+                            bound.material = None;
+                            bound.lighting = None;
+                            in_sm3_mode = true;
+                        }
+                        bpass.set_pipeline(&sm3_draw.pipeline.pipeline);
+                        bpass.set_bind_group(0, &sm3_draw.uniform_group, &[]);
+                        bpass.set_bind_group(1, &sm3_draw.sampler_group, &[]);
+                        bound.stats.pipeline_binds += 1;
+                        bound.stats.material_binds += 1;
+                        let resolved_vertex_light = b.key.lighting.filter(|&l| {
+                            self.vertex_lights
+                                .get(l as usize)
+                                .and_then(Option::as_ref)
+                                .is_some()
+                        });
+                        if bound.vertex_light != Some(resolved_vertex_light) {
+                            match resolved_vertex_light
+                                .and_then(|l| self.vertex_lights.get(l as usize))
+                                .and_then(Option::as_ref)
+                            {
+                                Some(slice) => {
+                                    let vl = self.vertex_light_arenas[slice.arena]
+                                        .slice(slice.range.clone());
+                                    bpass.set_vertex_buffer(2, vl);
+                                }
+                                None => {
+                                    bpass.set_vertex_buffer(2, self.zero_light.slice(..));
+                                }
+                            }
+                            bound.vertex_light = Some(resolved_vertex_light);
+                            bound.stats.vertex_light_binds += 1;
+                        }
+                        if bound.mesh != Some(b.key.mesh) {
+                            let vslice = self.vertex_arenas[mesh.vertices.arena]
+                                .slice(mesh.vertices.range.clone());
+                            let islice = self.index_arenas[mesh.indices.arena]
+                                .slice(mesh.indices.range.clone());
+                            bpass.set_vertex_buffer(0, vslice);
+                            bpass.set_index_buffer(islice, wgpu::IndexFormat::Uint32);
+                            bound.mesh = Some(b.key.mesh);
+                            bound.stats.mesh_binds += 1;
+                        }
+                        if let Ok(base) = u32::try_from(b.instance_offset / INSTANCE_BYTES) {
+                            let first = b.first_index;
+                            bpass.draw_indexed(first..first + b.index_count, 0, base + k..base + k + 1);
+                            visible_blended += 1;
+                        }
+                        continue;
+                    }
+                    if in_sm3_mode {
+                        bpass.set_bind_group(0, &self.globals_group, &[]);
+                        bound.pipeline = None;
+                        bound.material = None;
+                        bound.lighting = None;
+                        in_sm3_mode = false;
+                    }
                     let (Some(mesh), Some(pipeline)) = (
                         self.meshes.get(b.key.mesh as usize),
                         self.pipelines

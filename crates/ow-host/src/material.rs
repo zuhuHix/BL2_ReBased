@@ -1129,6 +1129,13 @@ impl StaticComponentMask {
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MicStaticParameters {
+    /// Compiled `FMaterialResource::Id` GUID for this MIC's static permutation (`UNVERIFIED`).
+    pub resource_id: Option<[u8; 16]>,
+    /// `FStaticParameterSet::BaseMaterialId` GUID of the parent base `Engine.Material` (`UNVERIFIED`).
+    pub base_material_id: Option<[u8; 16]>,
+    /// Exact 0-based `FMaterialResource::UniformExpressionTextures` package object refs for this
+    /// MIC's static permutation (`UNVERIFIED`).
+    pub cooked_texture_refs: Vec<i32>,
     /// `(parameter_name, value, override_flag)` entries.
     pub switches: Vec<(String, bool, bool)>,
     /// `(parameter_name, mask, override_flag)` entries.
@@ -1222,17 +1229,24 @@ pub fn decode_mic_static_parameters(
         return Err("MIC static resource has texture dependency map entries; not decoded".into());
     }
     let _max_tex_dep = cur.i32()?;
-    let _res_id = cur.take(16)?;
+    let res_id_slice = cur.take(16)?;
+    let mut resource_id = [0u8; 16];
+    resource_id.copy_from_slice(res_id_slice);
     let _user_texcoords = cur.i32()?;
     let tex_count = cur.count(4)?;
-    let _ = cur.take(tex_count * 4)?;
+    let mut cooked_texture_refs = Vec::with_capacity(tex_count);
+    for _ in 0..tex_count {
+        cooked_texture_refs.push(cur.i32()?);
+    }
     let _flag_words = cur.take(6 * 4)?;
     let lookup_count = cur.count(16)?;
     let _ = cur.take(lookup_count * 16)?;
     let _trailing_word = cur.i32()?;
 
     // 2. Static parameter set.
-    let _base_material_id = cur.take(16)?;
+    let base_id_slice = cur.take(16)?;
+    let mut base_material_id = [0u8; 16];
+    base_material_id.copy_from_slice(base_id_slice);
     let switch_count = cur.count(32)?;
     let mut switches = Vec::with_capacity(switch_count);
     for _ in 0..switch_count {
@@ -1275,9 +1289,58 @@ pub fn decode_mic_static_parameters(
         ));
     }
     Ok(MicStaticParameters {
+        resource_id: Some(resource_id),
+        base_material_id: Some(base_material_id),
+        cooked_texture_refs,
         switches,
         component_masks,
     })
+}
+
+/// Reads the 16-byte `FMaterial::Id` (`BaseMaterialId`) GUID from a cooked base `Engine.Material`'s
+/// untagged tail (`CompileErrors`, `TextureDependencyLengthMap`, `MaxTextureDependencyLength`, `Id`;
+/// **UNVERIFIED** against live `Borderlands2.exe`).
+pub fn cooked_material_guid(tail: &[u8]) -> Option<[u8; 16]> {
+    let mut pos = 0usize;
+    let read_i32 = |pos: &mut usize| -> Option<i32> {
+        let end = pos.checked_add(4)?;
+        let b = tail.get(*pos..end)?;
+        *pos = end;
+        Some(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let err_count = usize::try_from(read_i32(&mut pos)?).ok()?;
+    if err_count > 1024 {
+        return None;
+    }
+    for _ in 0..err_count {
+        let n = read_i32(&mut pos)?;
+        let bytes = if n > 0 {
+            usize::try_from(n).ok()?
+        } else if n < 0 {
+            usize::try_from(n.checked_neg()?).ok()?.checked_mul(2)?
+        } else {
+            0
+        };
+        let end = pos.checked_add(bytes)?;
+        if end > tail.len() {
+            return None;
+        }
+        pos = end;
+    }
+    let dep_count = usize::try_from(read_i32(&mut pos)?).ok()?;
+    if dep_count > 4096 {
+        return None;
+    }
+    pos = pos.checked_add(dep_count.checked_mul(8)?)?;
+    if pos > tail.len() {
+        return None;
+    }
+    let _max_tex_dep = read_i32(&mut pos)?;
+    let end = pos.checked_add(16)?;
+    let slice = tail.get(pos..end)?;
+    let mut guid = [0u8; 16];
+    guid.copy_from_slice(slice);
+    Some(guid)
 }
 
 /// Exact compiled `Master_World` `sw_Colorize = true` stacked `p_Masks` 3-zone colorizer metadata
@@ -1582,6 +1645,18 @@ pub struct MaterialInfo {
     /// skybox `BorealisMesh` ribbons are not extinguished by height fog; UNVERIFIED).
     pub allow_fog: bool,
     pub sky: Option<SkyInputs>,
+    /// Nearest static-permutation `FMaterialResource::Id` GUID (or base `Material` GUID) for runtime
+    /// SM3->WGSL shader lookup (`UNVERIFIED`).
+    pub sm3_material_id: Option<[u8; 16]>,
+    /// Base `Engine.Material`'s `BaseMaterialId` GUID for runtime SM3->WGSL shader lookup (`UNVERIFIED`).
+    pub sm3_base_material_id: Option<[u8; 16]>,
+    /// Named texture parameters resolved across the material chain (`(param_name, texture_path)`,
+    /// nearest child overriding parent/base defaults; `UNVERIFIED`).
+    pub named_textures: Vec<(String, String)>,
+    /// Exact 0-based `FMaterialResource::UniformExpressionTextures` paths (preserving `None` slots
+    /// so `FMaterialUniformExpressionTexture::TextureIndex` never shifts; prefers the nearest
+    /// static-permutation MIC's resource table over the base `Material`'s; `UNVERIFIED`).
+    pub sm3_cooked_textures: Vec<Option<String>>,
     /// Why part of the material could not be read; the rest keeps what was read.
     pub error: Option<String>,
 }
@@ -1616,6 +1691,10 @@ impl MaterialInfo {
             master_igloo_walls: None,
             allow_fog: true,
             sky: None,
+            sm3_material_id: None,
+            sm3_base_material_id: None,
+            named_textures: Vec::new(),
+            sm3_cooked_textures: Vec::new(),
             error: None,
         }
     }
@@ -5104,6 +5183,25 @@ impl Reader<'_> {
         if info.base.as_deref() == Some(SKY_MASTER) {
             info.sky = sky_inputs(eff_material, &info);
         }
+        // Record resolved named texture parameters (nearest chain depth wins per parameter name)
+        // for runtime SM3->WGSL uniform texture parameter evaluation (`UNVERIFIED`).
+        let mut named_by_depth: Vec<&scene::MaterialTexture> = eff_material
+            .textures
+            .iter()
+            .filter(|t| t.parameter.is_some())
+            .collect();
+        named_by_depth.sort_by_key(|t| t.depth);
+        for t in named_by_depth {
+            if let Some(param) = t.parameter.as_deref()
+                && !info
+                    .named_textures
+                    .iter()
+                    .any(|(n, _)| n.eq_ignore_ascii_case(param))
+            {
+                info.named_textures
+                    .push((param.to_string(), t.path.clone()));
+            }
+        }
         info
     }
 
@@ -5341,6 +5439,57 @@ impl Reader<'_> {
                     && let Ok(static_params) =
                         decode_mic_static_parameters(tail.bytes(), &tail.data.names)
                 {
+                    let tail_pkg = tail.package;
+                    if info.sm3_material_id.is_none() {
+                        info.sm3_material_id = static_params.resource_id;
+                    }
+                    if info.sm3_base_material_id.is_none() {
+                        info.sm3_base_material_id = static_params.base_material_id;
+                    }
+                    if info.sm3_cooked_textures.is_empty()
+                        && !static_params.cooked_texture_refs.is_empty()
+                    {
+                        let mut slots = Vec::with_capacity(static_params.cooked_texture_refs.len());
+                        for r in static_params.cooked_texture_refs {
+                            if r == 0 {
+                                slots.push(None);
+                                continue;
+                            }
+                            let resolved = self
+                                .resolve_cooked_ref(tail_pkg, r)
+                                .ok()
+                                .flatten()
+                                .and_then(|(package, index)| {
+                                    let pkg = self.defs.packages().get(package);
+                                    let entry = pkg.object(index).ok()?;
+                                    let class = match entry.class {
+                                        0 => String::from("Core.Class"),
+                                        c if c < 0 => pkg.path_of(c).ok()?,
+                                        c => format!("{}.{}", pkg.name, pkg.path_of(c).ok()?),
+                                    };
+                                    if !class.eq_ignore_ascii_case("Engine.Texture2D")
+                                        && !class.eq_ignore_ascii_case("Engine.TextureCube")
+                                    {
+                                        return None;
+                                    }
+                                    let path = scene::full_path(pkg, index).ok()?;
+                                    let holder = Some(Holder {
+                                        package,
+                                        file: pkg.name.clone(),
+                                        export: index,
+                                    });
+                                    if !self.scene.textures.contains_key(path.as_str())
+                                        && !self.extra.contains_key(path.as_str())
+                                    {
+                                        self.extra
+                                            .insert(path.clone(), SceneTexture { class, holder });
+                                    }
+                                    Some(path)
+                                });
+                            slots.push(resolved);
+                        }
+                        info.sm3_cooked_textures = slots;
+                    }
                     for (name, value, _override_flag) in static_params.switches {
                         if !info
                             .static_switches
@@ -5454,16 +5603,31 @@ impl Reader<'_> {
         let Some(tail) = self.defs.raw_tail(m) else {
             return Err("the base material has no untagged tail".into());
         };
+        if let Some(base_guid) = cooked_material_guid(tail.bytes()) {
+            if info.sm3_base_material_id.is_none() {
+                info.sm3_base_material_id = Some(base_guid);
+            }
+            if info.sm3_material_id.is_none() {
+                info.sm3_material_id = Some(base_guid);
+            }
+        }
         let tail_package = tail.package;
         let refs = cooked_texture_references(tail.bytes())?;
+        let populate_sm3_cooked = info.sm3_cooked_textures.is_empty();
         for r in refs {
             if r == 0 {
+                if populate_sm3_cooked {
+                    info.sm3_cooked_textures.push(None);
+                }
                 continue;
             }
             // Resolved as a package reference (`in_levels` first, then `PackageStore::resolve`, cached per library),
             // not through the store's identity by path: a texture may share its path with a material (Sanctuary's
             // `HangingWires_1A`), and the store would answer the material.
             let Some((package, index)) = self.resolve_cooked_ref(tail_package, r)? else {
+                if populate_sm3_cooked {
+                    info.sm3_cooked_textures.push(None);
+                }
                 continue;
             };
             let pkg = self.defs.packages().get(package);
@@ -5490,6 +5654,9 @@ impl Reader<'_> {
             {
                 // The tool refuses the whole list here ("not a supported texture").
                 info.cooked_textures.clear();
+                if populate_sm3_cooked {
+                    info.sm3_cooked_textures.clear();
+                }
                 return Err(format!("cooked texture {path} is a {class}"));
             }
             if !self.scene.textures.contains_key(path.as_str())
@@ -5497,6 +5664,9 @@ impl Reader<'_> {
             {
                 self.extra
                     .insert(path.clone(), SceneTexture { class, holder });
+            }
+            if populate_sm3_cooked {
+                info.sm3_cooked_textures.push(Some(path.clone()));
             }
             info.cooked_textures.push(path);
         }
