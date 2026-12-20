@@ -1915,7 +1915,17 @@ impl SceneLights {
         let mut active: Vec<(usize, f32, PostProcessOverrideMask, &PostProcessSettings)> = Vec::new();
         for (idx, vol) in self.post_process_volumes.iter().enumerate() {
             if vol.b_unbound {
-                active.push((idx, 1.0, PostProcessOverrideMask::all(), vol));
+                // Unbound PostProcessVolumes stored in `post_process_volumes` only override
+                // `tonemapper_scale` / `colorize` / `rim_shader_color` when they carry non-default
+                // authored values (mirroring `PostProcessOverrideMask::ue3_defaults()`), so an
+                // unbound grading volume never clobbers explicit `WorldInfo` exposure or colorize
+                // with neutral CDO defaults (**UNVERIFIED** host stacking guard).
+                let mut mask = PostProcessOverrideMask::ue3_defaults();
+                mask.tonemapper_scale = (vol.tonemapper_scale - 1.0).abs() > 1e-4;
+                mask.colorize = vol.colorize.iter().any(|&c| (c - 1.0).abs() > 1e-4);
+                mask.rim_shader_color = vol.rim_shader_color.is_some();
+                mask.color_grading_lut = vol.color_grading_lut.is_some();
+                active.push((idx, 1.0, mask, vol));
             }
         }
         let unbound_offset = self.post_process_volumes.len();
@@ -3500,8 +3510,12 @@ pub fn select_global_post_process(
 struct RawPostProcessTags {
     parsed_tags: bool,
     has_explicit_settings: bool,
+    explicit_tonemapper_scale: Option<f32>,
     explicit_colorize: Option<[f32; 3]>,
     explicit_rim_shader_color: Option<[f32; 3]>,
+    explicit_override_tonemapper: Option<bool>,
+    explicit_override_colorize: Option<bool>,
+    explicit_override_rim: Option<bool>,
     actor_entries: Option<Vec<PropEntry>>,
 }
 
@@ -3512,14 +3526,22 @@ fn inspect_serialized_pp_tags(pkg: &Package, index: i32, prop_name: &str) -> Raw
         return RawPostProcessTags {
             parsed_tags: false,
             has_explicit_settings: false,
+            explicit_tonemapper_scale: None,
             explicit_colorize: None,
             explicit_rim_shader_color: None,
+            explicit_override_tonemapper: None,
+            explicit_override_colorize: None,
+            explicit_override_rim: None,
             actor_entries: None,
         };
     };
     let mut has_explicit_settings = false;
+    let mut explicit_tonemapper_scale = None;
     let mut explicit_colorize = None;
     let mut explicit_rim_shader_color = None;
+    let mut explicit_override_tonemapper = None;
+    let mut explicit_override_colorize = None;
+    let mut explicit_override_rim = None;
     for e in &tagged.entries {
         if e.name == prop_name
             && let PropValue::Struct { fields, .. } = &e.value
@@ -3527,6 +3549,18 @@ fn inspect_serialized_pp_tags(pkg: &Package, index: i32, prop_name: &str) -> Raw
             has_explicit_settings = !fields.is_empty();
             for f in fields {
                 match (f.name.as_str(), &f.value) {
+                    ("bOverride_Scene_TonemapperScale", PropValue::Bool(b)) => {
+                        explicit_override_tonemapper = Some(*b);
+                    }
+                    ("bOverride_Scene_Colorize", PropValue::Bool(b)) => {
+                        explicit_override_colorize = Some(*b);
+                    }
+                    ("bOverride_OverrideRimShaderColor", PropValue::Bool(b)) => {
+                        explicit_override_rim = Some(*b);
+                    }
+                    ("Scene_TonemapperScale", PropValue::Float(v)) if v.is_finite() => {
+                        explicit_tonemapper_scale = Some(*v);
+                    }
                     ("Scene_Colorize", PropValue::Struct { fields: cf, .. }) => {
                         if let Some(rgb) = tagged_color_or_vec3_fields(cf)
                             && rgb[0].max(rgb[1]).max(rgb[2]) > 1e-4
@@ -3550,8 +3584,12 @@ fn inspect_serialized_pp_tags(pkg: &Package, index: i32, prop_name: &str) -> Raw
     RawPostProcessTags {
         parsed_tags: true,
         has_explicit_settings,
+        explicit_tonemapper_scale,
         explicit_colorize,
         explicit_rim_shader_color,
+        explicit_override_tonemapper,
+        explicit_override_colorize,
+        explicit_override_rim,
         actor_entries: Some(tagged.entries),
     }
 }
@@ -3753,13 +3791,24 @@ fn read_world_info_post_process(
         let mut settings = parse_post_process_struct(defs, space, scene, pp_val);
         let mask = parse_post_process_override_mask(space, pp_val, &raw);
         apply_raw_pp_metadata(&mut settings, &raw);
-        if !mask.colorize {
+        // `WorldInfo.DefaultPostProcessSettings` is the base level fallback rather than an overlay
+        // `PostProcessVolume`: preserve explicitly serialized `Scene_TonemapperScale`, `Scene_Colorize`,
+        // and `RimShader_Color` unless their corresponding `bOverride_*` tag was explicitly set to
+        // `false` (matching the raw-tagged fallback; **UNVERIFIED**).
+        let keep_colorize = mask.colorize
+            || (raw.explicit_colorize.is_some() && raw.explicit_override_colorize != Some(false));
+        let keep_tonemapper = mask.tonemapper_scale
+            || (raw.explicit_tonemapper_scale.is_some()
+                && raw.explicit_override_tonemapper != Some(false));
+        let keep_rim = mask.rim_shader_color
+            || (raw.explicit_rim_shader_color.is_some() && raw.explicit_override_rim != Some(false));
+        if !keep_colorize {
             settings.colorize = [1.0, 1.0, 1.0];
         }
-        if !mask.tonemapper_scale {
+        if !keep_tonemapper {
             settings.tonemapper_scale = 1.0;
         }
-        if !mask.rim_shader_color {
+        if !keep_rim {
             settings.rim_shader_color = None;
         }
         settings.source = format!("{level}:{path}");
@@ -3883,13 +3932,24 @@ fn read_post_process_volume(
         let mut settings = parse_post_process_struct(defs, space, scene, pp_val);
         let mask = parse_post_process_override_mask(space, pp_val, &raw);
         apply_raw_pp_metadata(&mut settings, &raw);
-        if !mask.colorize {
+        // `WorldInfo.DefaultPostProcessSettings` is the base level fallback rather than an overlay
+        // `PostProcessVolume`: preserve explicitly serialized `Scene_TonemapperScale`, `Scene_Colorize`,
+        // and `RimShader_Color` unless their corresponding `bOverride_*` tag was explicitly set to
+        // `false` (matching the raw-tagged fallback; **UNVERIFIED**).
+        let keep_colorize = mask.colorize
+            || (raw.explicit_colorize.is_some() && raw.explicit_override_colorize != Some(false));
+        let keep_tonemapper = mask.tonemapper_scale
+            || (raw.explicit_tonemapper_scale.is_some()
+                && raw.explicit_override_tonemapper != Some(false));
+        let keep_rim = mask.rim_shader_color
+            || (raw.explicit_rim_shader_color.is_some() && raw.explicit_override_rim != Some(false));
+        if !keep_colorize {
             settings.colorize = [1.0, 1.0, 1.0];
         }
-        if !mask.tonemapper_scale {
+        if !keep_tonemapper {
             settings.tonemapper_scale = 1.0;
         }
-        if !mask.rim_shader_color {
+        if !keep_rim {
             settings.rim_shader_color = None;
         }
         settings.source = format!("{level}:{path}");
@@ -5726,5 +5786,54 @@ mod wf4_tests {
         assert_eq!(bvol.settings.tonemapper_scale, 1.0);
         assert_eq!(bvol.settings.colorize, [1.0, 1.0, 1.0]);
         assert_eq!(bvol.settings.mid_tones, [1.0, 0.8, 0.6]);
+    }
+
+    #[test]
+    fn w6_7_unbound_volume_preserves_world_info_tonemapper_scale_and_colorize_when_unoverridden() {
+        let wi = PostProcessSettings {
+            source: "Synth:WorldInfo_0".into(),
+            b_unbound: true,
+            priority: 0.0,
+            tonemapper_scale: 1.5,
+            shadows: [0.025, 0.025, 0.025],
+            mid_tones: [1.1, 1.0, 1.0],
+            colorize: [1.04, 1.0, 0.96],
+            has_explicit_settings: true,
+            ..Default::default()
+        };
+        let unbound_overlay = PostProcessSettings {
+            source: "Synth:UnboundGrade_0".into(),
+            b_unbound: true,
+            priority: 1.0,
+            tonemapper_scale: 1.0, // default neutral -> must preserve WorldInfo 1.5
+            colorize: [1.0, 1.0, 1.0], // default neutral -> must preserve WorldInfo colorize
+            shadows: [0.01, -0.02, 0.0],
+            mid_tones: [1.2, 1.0, 0.8],
+            desaturation: 0.2,
+            has_explicit_settings: true,
+            ..Default::default()
+        };
+
+        let mut lights = SceneLights::default();
+        lights.world_info_post_process = Some(wi);
+        lights.post_process_volumes = vec![unbound_overlay];
+
+        let sampled = lights.post_process_for_camera([100.0, 200.0, 300.0]);
+        assert_eq!(sampled.source, "Synth:UnboundGrade_0");
+        assert!(
+            (sampled.tonemapper_scale - 1.5).abs() < 1e-5,
+            "unbound volume with default tonemapper_scale=1.0 must inherit WorldInfo 1.5, got {:?}",
+            sampled.tonemapper_scale
+        );
+        assert_eq!(sampled.colorize, [1.04, 1.0, 0.96]);
+        assert_eq!(sampled.shadows, [0.01, -0.02, 0.0]);
+        assert_eq!(sampled.mid_tones, [1.2, 1.0, 0.8]);
+        assert!((sampled.desaturation - 0.2).abs() < 1e-6);
+
+        // When the unbound volume explicitly authors a non-default tonemapper_scale (e.g. 0.85),
+        // it overrides WorldInfo cleanly.
+        lights.post_process_volumes[0].tonemapper_scale = 0.85;
+        let overridden = lights.post_process_for_camera([100.0, 200.0, 300.0]);
+        assert!((overridden.tonemapper_scale - 0.85).abs() < 1e-5);
     }
 }

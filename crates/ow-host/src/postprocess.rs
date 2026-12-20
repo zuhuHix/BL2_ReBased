@@ -33,22 +33,32 @@ pub const SCENE_HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Flo
 pub const LUT_WIDTH: u32 = 256;
 pub const LUT_HEIGHT: u32 = 16;
 
-/// Default reverse-Z SSAO strength in `[0.0, 1.0]` (**UNVERIFIED** host approximation; capped to keep
-/// crevice darkening subtle at ~0.28-0.36 max without crushing shadows).
-pub const DEFAULT_SSAO_STRENGTH: f32 = 0.34;
+/// Default reverse-Z SSAO strength in `[0.0, 1.0]` (**UNVERIFIED** host approximation; deepens
+/// concave rock crevices and architectural overhangs while keeping flat planes strictly unoccluded).
+pub const DEFAULT_SSAO_STRENGTH: f32 = 0.48;
 
 /// Default base pre-tonemap HDR exposure multiplier for world geometry, scaled by
-/// `Scene_TonemapperScale` (**UNVERIFIED** host calibration for `Tonemapper_Customizable`: aligns
-/// 18% middle grey with legacy host lighting calibration while keeping highlight rolloff rich up to
-/// `BL2_TONEMAPPER_RANGE = 14.0`).
-pub const DEFAULT_HDR_EXPOSURE_GAIN: f32 = 1.44;
+/// `Scene_TonemapperScale` (**UNVERIFIED** host calibration for `Tonemapper_Customizable`: lifts
+/// crisp directional sunlight separation while keeping diffuse walls below `Bloom_Threshold = 1.0`
+/// and highlight rolloff rich up to `BL2_TONEMAPPER_RANGE = 14.0`).
+pub const DEFAULT_HDR_EXPOSURE_GAIN: f32 = 1.58;
 
 /// Default pre-tonemap base exposure multiplier for sky pixels (`d <= 1e-6`), kept gentler than
-/// world geometry (`1.18` vs `1.44`, modulated smoothly by `Scene_TonemapperScale` via
+/// world geometry (`1.32` vs `1.58`, modulated smoothly by `Scene_TonemapperScale` via
 /// [`PostProcessConfig::effective_sky_exposure`]) so daytime `SouthernShelf_P` / `Sanctuary_P`
-/// skies stay radiant blue while `Glacial_P` twilight skies remain deep arctic without clipping
-/// (**UNVERIFIED**).
-pub const DEFAULT_SKY_EXPOSURE_GAIN: f32 = 1.18;
+/// skies stay bright radiant blue while `Glacial_P` twilight skies remain deep arctic without
+/// clipping (**UNVERIFIED**).
+pub const DEFAULT_SKY_EXPOSURE_GAIN: f32 = 1.32;
+
+/// Per-channel shadow-preserving filmic contrast S-curve strength applied in gamma `[0, 1]` space
+/// after `FLUTBlender` grading (`c_out = c + strength * c * (1 - c) * (c - pivot)`, strictly
+/// monotonic everywhere since `strength * max(pivot, 1 - pivot) < 1`; deepens lifted rock/overhang
+/// shadow troughs while boosting sunlit highlight contrast without crushing darks; **UNVERIFIED**).
+pub const FILMIC_CONTRAST_STRENGTH: f32 = 0.68;
+
+/// Neutral pivot of the per-channel filmic contrast S-curve in gamma `[0, 1]` space (`c < pivot`
+/// deepens shadows toward grounded navy/charcoal; `c > pivot` lifts sunlit highlights; **UNVERIFIED**).
+pub const FILMIC_CONTRAST_PIVOT: f32 = 0.54;
 
 /// BL2 `WillowScenePostProcess` default `TonemapperRange` (`14.0`; **UNVERIFIED** live calibration).
 pub const BL2_TONEMAPPER_RANGE: f32 = 14.0;
@@ -337,14 +347,14 @@ fn fs_ssao_half(in: VsOut) -> @location(0) vec4<f32> {
     let near_p = ssao.full_size_near_strength.z;
     let z_c = min(near_p / d_c, 12000.0);
     let ao_strength = ssao.full_size_near_strength.w;
-    let dist_fade = 1.0 - smoothstep(1400.0, 2800.0, z_c);
+    let dist_fade = 1.0 - smoothstep(2200.0, 4400.0, z_c);
     if (!(ao_strength > 1e-4) || dist_fade <= 1e-3) {
         return vec4<f32>(1.0, z_c, 0.0, 1.0);
     }
 
     let scale_y = max(full_h, 64.0) / 720.0;
-    let radius_px = clamp((2800.0 * scale_y) / max(z_c, 60.0), 3.0, 22.0);
-    let range_uu = clamp(z_c * 0.28, 48.0, 160.0);
+    let radius_px = clamp((4200.0 * scale_y) / max(z_c, 60.0), 3.5, 26.0);
+    let range_uu = clamp(z_c * 0.32, 56.0, 240.0);
     let bias_uu = max(2.5, z_c * 0.008);
 
     // Deterministic per-pixel rotation (interleaved gradient noise) to eliminate radial banding.
@@ -394,7 +404,7 @@ fn fs_ssao_half(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
     let avg_occ = occ_sum * 0.25;
-    let darkening = clamp(avg_occ * ao_strength * dist_fade, 0.0, 0.38);
+    let darkening = clamp(avg_occ * ao_strength * dist_fade, 0.0, 0.54);
     return vec4<f32>(1.0 - darkening, z_c, 0.0, 1.0);
 }
 "#;
@@ -558,6 +568,19 @@ fn apply_flut_blender_grade(c0: vec3<f32>) -> vec3<f32> {
         vec3<f32>(1.5),
     );
     return clamp(c3 * colorize, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+// Shadow-preserving C1-continuous, strictly-monotonic per-channel filmic contrast S-curve applied
+// in gamma [0, 1] space after FLUTBlender grading (f(0) = 0, f(1) = 1, f'(c) >= 0.63; deepens
+// lifted rock/overhang shadow troughs while enhancing directional sunlight contrast without
+// crushing darks to black; UNVERIFIED live calibration).
+const FILMIC_CONTRAST_STRENGTH: f32 = 0.68;
+const FILMIC_CONTRAST_PIVOT: f32 = 0.54;
+
+fn apply_filmic_contrast_s_curve(c: vec3<f32>) -> vec3<f32> {
+    let x = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    let delta = x * (vec3<f32>(1.0) - x) * (x - vec3<f32>(FILMIC_CONTRAST_PIVOT));
+    return clamp(x + delta * FILMIC_CONTRAST_STRENGTH, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 // Always-on gameplay Vignette_Gray corner falloff (mirroring WillowScenePostProcess.UberPostProcessEffect_0
@@ -1107,12 +1130,13 @@ fn fs_resolve(in: VsOut) -> @location(0) vec4<f32> {
                     z_world = min(pp.size_near_ink.z / d_c, 64000.0);
                 }
                 let z_c = min(z_world, 12000.0);
-                if (z_c < 2800.0) {
+                if (z_c < 4400.0) {
                     let ao_raw = sample_ssao_bilateral(in.uv, z_c);
-                    // Attenuate SSAO gently on already-dark shadow pixels so recessed overhangs and
-                    // doorways retain crisp contact shading without blacking out (UNVERIFIED).
+                    // Attenuate SSAO gently on ultra-dark shadow pixels (`hdr_luma ~ 0.005`) so
+                    // recessed doorways stay legible while rock shadow crevices (`0.012..0.035`)
+                    // receive strong crevice deepening (UNVERIFIED).
                     let hdr_luma = dot(scene_hdr, vec3<f32>(0.2126, 0.7152, 0.0722));
-                    let ao_luma_scale = mix(0.35, 1.0, smoothstep(0.002, 0.06, hdr_luma));
+                    let ao_luma_scale = mix(0.35, 1.0, smoothstep(0.003, 0.035, hdr_luma));
                     ao = 1.0 - (1.0 - ao_raw) * ao_luma_scale;
                 }
             }
@@ -1139,8 +1163,9 @@ fn fs_resolve(in: VsOut) -> @location(0) vec4<f32> {
         if (pp.flags.y > 0.5) {
             c0 = sample_lut_256x16_gamma(c0);
         }
-        // FLUTBlender grading ALWAYS runs after optional 256x16 LUT sampling.
-        var c4 = apply_flut_blender_grade(c0);
+        // FLUTBlender grading ALWAYS runs after optional 256x16 LUT sampling, followed by the
+        // shadow-preserving per-channel filmic contrast S-curve (UNVERIFIED live calibration).
+        var c4 = apply_filmic_contrast_s_curve(apply_flut_blender_grade(c0));
         c4 = apply_bl2_ink(c4, ink_alpha);
         // Always-on gameplay Vignette_Gray corner falloff (gated OFF when menu_backdrop or FFYL/down
         // override vignettes are active; UNVERIFIED live calibration).
@@ -1982,9 +2007,22 @@ pub fn eval_gameplay_vignette(uv: [f32; 2]) -> f32 {
     1.0 - vig_dark
 }
 
-/// CPU mirror of the WGSL BL2 `Tonemapper_Customizable` + `FLUTBlender` grading chain (converted to
-/// linear for `Rgba8UnormSrgb` swapchain output via exact IEC sRGB-to-linear transfer, including
-/// `effective_hdr_exposure` scaling) for deterministic unit verification (**UNVERIFIED** live).
+/// CPU mirror of the WGSL shadow-preserving per-channel filmic contrast S-curve
+/// (`apply_filmic_contrast_s_curve`; C1-continuous, `f(0) = 0`, `f(1) = 1`, strictly monotonic on
+/// `[0, 1]` with `f'(c) >= 1 - FILMIC_CONTRAST_STRENGTH * FILMIC_CONTRAST_PIVOT > 0.63`; **UNVERIFIED**).
+pub fn eval_filmic_contrast_s_curve_channel(c: f32) -> f32 {
+    if !c.is_finite() || c <= 0.0 {
+        return 0.0;
+    }
+    let x = c.clamp(0.0, 1.0);
+    let delta = x * (1.0 - x) * (x - FILMIC_CONTRAST_PIVOT);
+    (x + delta * FILMIC_CONTRAST_STRENGTH).clamp(0.0, 1.0)
+}
+
+/// CPU mirror of the WGSL BL2 `Tonemapper_Customizable` + `FLUTBlender` grading + filmic contrast
+/// S-curve chain (converted to linear for `Rgba8UnormSrgb` swapchain output via exact IEC
+/// sRGB-to-linear transfer, including `effective_hdr_exposure` scaling) for deterministic unit
+/// verification (**UNVERIFIED** live).
 pub fn eval_tonemap_and_grade_rgb(linear_rgb: [f32; 3], config: &PostProcessConfig) -> [f32; 3] {
     let exp = config.effective_hdr_exposure();
     let c0 = [
@@ -1993,16 +2031,21 @@ pub fn eval_tonemap_and_grade_rgb(linear_rgb: [f32; 3], config: &PostProcessConf
         eval_tonemap_customizable_channel(linear_rgb[2] * exp),
     ];
     let c4 = eval_flut_blender_grade_gamma(c0, &config.settings);
+    let c5 = [
+        eval_filmic_contrast_s_curve_channel(c4[0]),
+        eval_filmic_contrast_s_curve_channel(c4[1]),
+        eval_filmic_contrast_s_curve_channel(c4[2]),
+    ];
     [
-        srgb_to_linear_exact_f32(c4[0]),
-        srgb_to_linear_exact_f32(c4[1]),
-        srgb_to_linear_exact_f32(c4[2]),
+        srgb_to_linear_exact_f32(c5[0]),
+        srgb_to_linear_exact_f32(c5[1]),
+        srgb_to_linear_exact_f32(c5[2]),
     ]
 }
 
-/// CPU mirror of the WGSL BL2 `Tonemapper_Customizable` + `FLUTBlender` grading chain for sky
-/// pixels (`d_c <= 1e-6`, using [`PostProcessConfig::effective_sky_exposure`]) converted to linear
-/// for `Rgba8UnormSrgb` output via exact IEC sRGB-to-linear transfer (**UNVERIFIED** live).
+/// CPU mirror of the WGSL BL2 `Tonemapper_Customizable` + `FLUTBlender` grading + filmic contrast
+/// S-curve chain for sky pixels (`d_c <= 1e-6`, using [`PostProcessConfig::effective_sky_exposure`])
+/// converted to linear for `Rgba8UnormSrgb` output via exact IEC sRGB-to-linear transfer (**UNVERIFIED**).
 pub fn eval_tonemap_and_grade_sky_rgb(linear_rgb: [f32; 3], config: &PostProcessConfig) -> [f32; 3] {
     let exp = config.effective_sky_exposure();
     let c0 = [
@@ -2011,10 +2054,15 @@ pub fn eval_tonemap_and_grade_sky_rgb(linear_rgb: [f32; 3], config: &PostProcess
         eval_tonemap_customizable_channel(linear_rgb[2] * exp),
     ];
     let c4 = eval_flut_blender_grade_gamma(c0, &config.settings);
+    let c5 = [
+        eval_filmic_contrast_s_curve_channel(c4[0]),
+        eval_filmic_contrast_s_curve_channel(c4[1]),
+        eval_filmic_contrast_s_curve_channel(c4[2]),
+    ];
     [
-        srgb_to_linear_exact_f32(c4[0]),
-        srgb_to_linear_exact_f32(c4[1]),
-        srgb_to_linear_exact_f32(c4[2]),
+        srgb_to_linear_exact_f32(c5[0]),
+        srgb_to_linear_exact_f32(c5[1]),
+        srgb_to_linear_exact_f32(c5[2]),
     ]
 }
 
@@ -6909,5 +6957,109 @@ mod p5_09_env_postprocess_parity_tests {
             g_light[1] > g_inner[1] + 0.04 && g_light[2] > g_inner[2] + 0.05,
             "arctic twilight mid_tones=[1,0.8,0.6] must lift icy-cyan G & B over [1,1,0.8]: light={g_light:?} inner={g_inner:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod w6_7_contrast_crevice_tests {
+    //! Wave 6 Lane W6-7 synthetic unit tests verifying the shadow-preserving filmic contrast
+    //! S-curve, calibrated exposure gain, and extended-range half-res SSAO crevice parameters
+    //! across Sanctuary, Southern Shelf, and Glacial profiles (invented synthetic inputs only,
+    //! AGENTS.md rule 9; AI-assisted: Antigravity / Gemini 4 Neon).
+
+    use super::*;
+
+    #[test]
+    fn filmic_contrast_s_curve_is_strictly_monotonic_deepens_shadows_and_lifts_highlights() {
+        assert_eq!(eval_filmic_contrast_s_curve_channel(0.0), 0.0);
+        assert_eq!(eval_filmic_contrast_s_curve_channel(1.0), 1.0);
+        assert_eq!(eval_filmic_contrast_s_curve_channel(-0.5), 0.0);
+        assert_eq!(eval_filmic_contrast_s_curve_channel(f32::NAN), 0.0);
+        assert_eq!(eval_filmic_contrast_s_curve_channel(2.0), 1.0);
+        assert!(
+            (eval_filmic_contrast_s_curve_channel(FILMIC_CONTRAST_PIVOT) - FILMIC_CONTRAST_PIVOT)
+                .abs()
+                < 1e-6,
+            "curve must pass cleanly through pivot"
+        );
+
+        // Strictly monotonic across [0, 1] with smooth C1 derivative everywhere.
+        let mut prev = 0.0f32;
+        for step in 1..=200 {
+            let x = (step as f32) / 200.0;
+            let y = eval_filmic_contrast_s_curve_channel(x);
+            assert!(
+                y.is_finite() && y > prev,
+                "filmic S-curve must stay strictly monotonic at x={x:?}: {prev:?} -> {y:?}"
+            );
+            prev = y;
+        }
+
+        // Shadow troughs below pivot deepen smoothly without crushing to zero; highlights above
+        // pivot lift cleanly for crisper directional sunlight contrast.
+        let shadow_in = 0.22f32;
+        let shadow_out = eval_filmic_contrast_s_curve_channel(shadow_in);
+        assert!(
+            shadow_out > 0.14 && shadow_out < shadow_in - 0.02,
+            "shadow trough must deepen cleanly without crushing: {shadow_in:?} -> {shadow_out:?}"
+        );
+        let sun_in = 0.78f32;
+        let sun_out = eval_filmic_contrast_s_curve_channel(sun_in);
+        assert!(
+            sun_out > sun_in + 0.02 && sun_out < 0.88,
+            "sunlit highlight must lift cleanly below clip: {sun_in:?} -> {sun_out:?}"
+        );
+    }
+
+    #[test]
+    fn extended_ssao_and_contrast_preserve_sanctuary_southern_shelf_and_glacial_bounds() {
+        // Verify WGSL shader contracts for extended 4400 uu rock/plaza SSAO range and S-curve.
+        assert!(SSAO_SHADER.contains("smoothstep(2200.0, 4400.0, z_c)"));
+        assert!(SSAO_SHADER.contains("clamp(avg_occ * ao_strength * dist_fade, 0.0, 0.54)"));
+        let wgsl = resolve_shader_wgsl();
+        assert!(wgsl.contains("if (z_c < 4400.0)"));
+        assert!(wgsl.contains("apply_filmic_contrast_s_curve("));
+
+        // 1. Sanctuary Plaza sunlit vs shadowed dynamic range span exceeds legacy flat contrast
+        //    while keeping dark shadows legible (> 0.002 linear).
+        let mut sanc = PostProcessSettings::default();
+        sanc.shadows = [0.025, 0.025, 0.025];
+        sanc.mid_tones = [1.1, 1.0, 1.0];
+        sanc.tonemapper_scale = 1.5;
+        let sanc_cfg = PostProcessConfig::hdr(sanc);
+        let sanc_sun = eval_tonemap_and_grade_rgb([0.36, 0.34, 0.28], &sanc_cfg);
+        let sanc_shd = eval_tonemap_and_grade_rgb([0.025, 0.028, 0.032], &sanc_cfg);
+        assert!(sanc_sun[0] > 0.60 && sanc_sun[0] < 0.85, "sunlit plaza: {sanc_sun:?}");
+        assert!(sanc_shd[0] > 0.02 && sanc_shd[0] < 0.06, "shadowed plaza: {sanc_shd:?}");
+        assert!(sanc_sun[0] - sanc_shd[0] > 0.55);
+
+        // 2. Southern Shelf rock crevice stays deep navy (B > G > R, never grey-washed or black)
+        //    while sunlit snow stays crisp arctic bright.
+        let mut ss = PostProcessSettings::default();
+        ss.shadows = [0.01, -0.02, 0.0];
+        ss.mid_tones = [1.2, 1.0, 0.8];
+        ss.desaturation = 0.2;
+        ss.tonemapper_scale = 1.0;
+        let ss_cfg = PostProcessConfig::hdr(ss);
+        let ss_rock = eval_tonemap_and_grade_rgb([0.004, 0.007, 0.012], &ss_cfg);
+        let ss_snow = eval_tonemap_and_grade_rgb([0.35, 0.38, 0.42], &ss_cfg);
+        assert!(
+            ss_rock[2] > ss_rock[1] && ss_rock[1] > ss_rock[0] && ss_rock[2] > 0.015 && ss_rock[2] < 0.06,
+            "Southern Shelf rock crevice must sit in deep navy range: {ss_rock:?}"
+        );
+        assert!(
+            ss_snow[2] > 0.55 && ss_snow[2] < 0.85,
+            "Southern Shelf sunlit snow must stay bright below clip: {ss_snow:?}"
+        );
+
+        // 3. Glacial twilight midtones and dark embers stay legible with zero dark crush.
+        let mut glacial = PostProcessSettings::default();
+        glacial.mid_tones = [1.0, 1.0, 0.8];
+        glacial.tonemapper_scale = 1.0;
+        let gl_cfg = PostProcessConfig::hdr(glacial);
+        let gl_dark = eval_tonemap_and_grade_rgb([0.02, 0.02, 0.02], &gl_cfg);
+        let gl_snow = eval_tonemap_and_grade_rgb([0.18, 0.22, 0.28], &gl_cfg);
+        assert!(gl_dark[0] > 0.02 && gl_dark[2] > gl_dark[0], "glacial dark: {gl_dark:?}");
+        assert!(gl_snow[2] > 0.45 && gl_snow[2] < 0.70, "glacial snow: {gl_snow:?}");
     }
 }
