@@ -61,17 +61,17 @@ pub const PHASELOCK_VERTEX_BYTES: usize = 36;
 /// `anim_params` 16).
 const PHASELOCK_UNIFORM_BYTES: u64 = 128;
 
-/// Default bullet tracer lifetime in seconds (**UNVERIFIED** host approximation, ~0.08-0.15 s).
-pub const DEFAULT_TRACER_DURATION: f32 = 0.11;
+/// Default bullet tracer lifetime in seconds (**UNVERIFIED** host approximation, ~0.125 s).
+pub const DEFAULT_TRACER_DURATION: f32 = 0.125;
 /// Default bullet tracer half-width in uu (**UNVERIFIED** host approximation).
-pub const DEFAULT_TRACER_HALF_WIDTH: f32 = 1.25;
+pub const DEFAULT_TRACER_HALF_WIDTH: f32 = 2.05;
 /// Default linear RGB colour for bullet tracers (**UNVERIFIED** host approximation).
-pub const DEFAULT_TRACER_COLOR: [f32; 3] = [2.4, 1.75, 0.65];
+pub const DEFAULT_TRACER_COLOR: [f32; 3] = [3.2, 2.35, 0.90];
 
-/// Default muzzle flash lifetime in seconds (**UNVERIFIED** host approximation, ~0.04 s).
-pub const DEFAULT_MUZZLE_FLASH_DURATION: f32 = 0.042;
+/// Default muzzle flash lifetime in seconds (**UNVERIFIED** host approximation, ~0.048 s).
+pub const DEFAULT_MUZZLE_FLASH_DURATION: f32 = 0.048;
 /// Default linear RGB warm-amber muzzle flash colour (**UNVERIFIED** host approximation).
-pub const DEFAULT_MUZZLE_FLASH_COLOR: [f32; 3] = [3.2, 1.75, 0.45];
+pub const DEFAULT_MUZZLE_FLASH_COLOR: [f32; 3] = [3.8, 2.25, 0.65];
 
 /// Default impact spark burst lifetime in seconds (**UNVERIFIED** host approximation, ~0.18 s).
 pub const DEFAULT_SPARK_DURATION: f32 = 0.18;
@@ -478,28 +478,28 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     var mask = 0.0;
 
     if (shape < 0.5) {
-        // Bullet tracer beam: hot core + soft outer glow, tapered smoothly at tail, head, and sides (UNVERIFIED).
-        let core = exp(-uv.x * uv.x * 14.0);
-        let glow = exp(-uv.x * uv.x * 2.8) * 0.45;
-        let tail_taper = smoothstep(-1.0, -0.35, uv.y);
-        let head_taper = 1.0 - smoothstep(0.72, 1.0, uv.y);
-        let side_taper = 1.0 - smoothstep(0.75, 1.0, abs(uv.x));
+        // Bullet tracer beam: hot core + bright outer glow, tapered smoothly at tail, head, and sides (UNVERIFIED).
+        let core = exp(-uv.x * uv.x * 8.0);
+        let glow = exp(-uv.x * uv.x * 2.2) * 0.60;
+        let tail_taper = smoothstep(-1.0, -0.30, uv.y);
+        let head_taper = 1.0 - smoothstep(0.75, 1.0, uv.y);
+        let side_taper = 1.0 - smoothstep(0.78, 1.0, abs(uv.x));
         mask = (core + glow) * tail_taper * head_taper * side_taper;
-        rgb = mix(in.color.rgb, vec3<f32>(1.0, 0.98, 0.90) * 2.5, clamp(core * 0.65, 0.0, 1.0));
+        rgb = mix(in.color.rgb, vec3<f32>(1.0, 0.98, 0.92) * 3.0, clamp(core * 0.72, 0.0, 1.0));
     } else if (shape < 1.5) {
         // Muzzle flash warm-amber starburst billboard (UNVERIFIED).
         if (r >= 1.0) {
             discard;
         }
         let ang = select(0.0, atan2(uv.y, uv.x), r > 1e-5) + phase;
-        let spikes_a = pow(abs(cos(ang * 3.0)), 6.0);
-        let spikes_b = pow(abs(sin(ang * 2.0 + 0.5)), 8.0);
+        let spikes_a = pow(max(abs(cos(ang * 3.0)), 1e-6), 6.0);
+        let spikes_b = pow(max(abs(sin(ang * 2.0 + 0.5)), 1e-6), 8.0);
         let rays = spikes_a * 0.65 + spikes_b * 0.35;
-        let core = exp(-r * r * 11.0);
-        let flare = exp(-r * 2.9) * (0.35 + 0.65 * rays) * (1.0 - smoothstep(0.15, 1.0, r));
-        let outer_cut = 1.0 - smoothstep(0.75, 1.0, r);
+        let core = exp(-r * r * 9.5);
+        let flare = exp(-r * 2.5) * (0.42 + 0.58 * rays) * (1.0 - smoothstep(0.18, 1.0, r));
+        let outer_cut = 1.0 - smoothstep(0.78, 1.0, r);
         mask = clamp(core + flare, 0.0, 1.0) * outer_cut;
-        rgb = mix(in.color.rgb, vec3<f32>(1.0, 0.96, 0.85) * 3.0, clamp(core * 0.75, 0.0, 1.0));
+        rgb = mix(in.color.rgb, vec3<f32>(1.0, 0.97, 0.88) * 3.4, clamp(core * 0.78, 0.0, 1.0));
     } else if (shape < 2.5) {
         // Impact spark glow (UNVERIFIED).
         if (r >= 1.0) {
@@ -516,7 +516,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let core = exp(-x_n * x_n * 42.0);
         let halo = exp(-x_n * x_n * 9.5) * 0.26;
         let base_flare = exp(-t_h * 9.0) * 0.35;
-        let top_fade = pow(clamp(1.0 - t_h, 0.0, 1.0), 1.85);
+        let top_fade = pow(max(clamp(1.0 - t_h, 0.0, 1.0), 1e-6), 1.85);
         let bottom_fade = smoothstep(0.0, 0.03, t_h);
         let shimmer = 0.90 + 0.10 * sin(t_h * 18.0 - phase * 4.5);
         let side_fade = 1.0 - smoothstep(0.72, 1.0, abs(uv.x));
@@ -580,7 +580,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let groove = select(1.0, 0.72, uv.x < -0.48 && uv.x > -0.58);
         let cyl = 0.58 + 0.42 * cos(clamp(uv.y / 0.34, -1.0, 1.0) * 1.57);
         let glint_band = max(0.0, 1.0 - abs(uv.y - 0.08) * 5.2);
-        let glint = pow(glint_band, 3.0) * (0.65 + 0.35 * abs(sin(phase * 2.0)));
+        let glint = pow(max(glint_band, 1e-6), 3.0) * (0.65 + 0.35 * abs(sin(phase * 2.0)));
         mask = clamp(edge_x * edge_y, 0.0, 1.0);
         rgb = in.color.rgb * (cyl * groove) + vec3<f32>(1.0, 0.94, 0.72) * (glint * 1.6);
     } else if (shape < 9.5) {
@@ -632,7 +632,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let streak_a = 0.5 + 0.5 * sin(uv.x * 5.2 - phase * 2.4 + uv.y * 2.6);
         let streak_b = 0.5 + 0.5 * cos(uv.x * 8.4 - phase * 3.1 - uv.y * 4.2);
         let wisp = 0.50 + 0.32 * streak_a + 0.18 * streak_b;
-        mask = clamp(pow(radial, 1.85) * wisp, 0.0, 1.0);
+        mask = clamp(pow(max(radial, 1e-6), 1.85) * wisp, 0.0, 1.0);
         let highlight = 0.92 + 0.12 * clamp(uv.y * 0.5 + 0.5, 0.0, 1.0);
         rgb = in.color.rgb * highlight;
     } else if (shape < 13.5) {
@@ -682,7 +682,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let core = exp(-rn * rn * 28.0);
         let mid_halo = exp(-rn * rn * 7.5) * 0.62;
         let outer_aura = exp(-rn * rn * 3.2) * 0.24;
-        let edge_fade = pow(clamp(1.0 - rn * rn, 0.0, 1.0), 2.0);
+        let edge_fade = pow(max(clamp(1.0 - rn * rn, 0.0, 1.0), 1e-6), 2.0);
         mask = clamp((core + mid_halo + outer_aura) * edge_fade, 0.0, 1.0);
         let peak_c = max(in.color.r, max(in.color.g, in.color.b));
         let hot_core = in.color.rgb * 1.45 + vec3<f32>(0.08, 0.28, 0.32) * peak_c;
@@ -786,7 +786,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let crater = 1.0 - smoothstep(0.24, 0.44, jr);
         let rim = exp(-((jr - 0.44) * (jr - 0.44)) * 95.0);
         let scorch = (1.0 - smoothstep(0.32, 0.92, jr)) * 0.68;
-        let crack_wave = pow(abs(cos(ang * 3.5 + sin(r * 6.0 + phase) * 0.4)), 18.0);
+        let crack_wave = pow(max(abs(cos(ang * 3.5 + sin(r * 6.0 + phase) * 0.4)), 1e-6), 18.0);
         let cracks = crack_wave * smoothstep(0.25, 0.42, r) * (1.0 - smoothstep(0.55, 0.90, r)) * 0.65;
         let outer_cut = 1.0 - smoothstep(0.78, 0.96, r);
         mask = clamp((crater * 0.96 + rim * 0.72 + scorch + cracks) * outer_cut, 0.0, 1.0);
@@ -838,8 +838,8 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             discard;
         }
         let ang = select(0.0, atan2(uv.y, uv.x), r > 1e-5) + phase;
-        let crack_a = pow(abs(cos(ang * 3.0 + sin(r * 5.0 + phase) * 0.25)), 24.0);
-        let crack_b = pow(abs(sin(ang * 5.0 - r * 3.2 + phase * 1.7)), 32.0) * 0.75;
+        let crack_a = pow(max(abs(cos(ang * 3.0 + sin(r * 5.0 + phase) * 0.25)), 1e-6), 24.0);
+        let crack_b = pow(max(abs(sin(ang * 5.0 - r * 3.2 + phase * 1.7)), 1e-6), 32.0) * 0.75;
         let ring_fracture = exp(-((r - 0.48) * (r - 0.48)) * 75.0) * (0.65 + 0.35 * sin(ang * 6.0 + phase));
         let frost_core = (1.0 - smoothstep(0.08, 0.56, r)) * 0.68;
         let frost_halo = (1.0 - smoothstep(0.32, 0.92, r)) * 0.28;
@@ -2822,19 +2822,50 @@ impl VfxState {
         let elem_color = element.element_color_rgb();
         let muzzle_color = element.muzzle_color_rgb();
 
-        // 1. Tinted muzzle flash starburst.
+        // 1. Tinted muzzle flash starburst (crisp 10.5 uu primary flash + subtle barrel smoke wisp;
+        //    tighter 6.8 uu flash on secondary shotgun pellets so buckshot spreads read cleanly).
         let roll_rad = self.next_unit() * std::f32::consts::TAU;
         if self.muzzle_flashes.len() >= MAX_MUZZLE_FLASHES {
             self.muzzle_flashes.remove(0);
         }
         self.muzzle_flashes.push(MuzzleFlashEffect {
             position: muzzle_world,
-            half_size: 6.2,
+            half_size: if spawn_casing { 10.5 } else { 6.8 },
             color: muzzle_color,
             roll_rad,
             age: 0.0,
-            duration: DEFAULT_MUZZLE_FLASH_DURATION,
+            duration: 0.068,
         });
+        if spawn_casing {
+            let smoke_pos = [
+                (f64::from(muzzle_world[0]) + shot_dir[0] * 3.5) as f32,
+                (f64::from(muzzle_world[1]) + shot_dir[1] * 3.5) as f32,
+                (f64::from(muzzle_world[2]) + shot_dir[2] * 3.5) as f32,
+            ];
+            let smoke_roll = self.next_unit() * std::f32::consts::TAU;
+            let smoke_phase = self.next_unit() * std::f32::consts::TAU;
+            let smoke_spin = (self.next_unit() - 0.5) * 2.2;
+            self.push_combat_alpha_particle(CombatAlphaParticle {
+                position: smoke_pos,
+                velocity: [
+                    (shot_dir[0] * 36.0) as f32,
+                    (shot_dir[1] * 36.0) as f32,
+                    (shot_dir[2] * 36.0 + 18.0) as f32,
+                ],
+                gravity_z: 24.0,
+                drag: 3.2,
+                start_half_size: 3.6,
+                end_half_size: 11.5,
+                color: [0.58, 0.56, 0.54],
+                base_alpha: 0.34,
+                roll_rad: smoke_roll,
+                angular_vel: smoke_spin,
+                shape: SHAPE_SMOKE_WISP,
+                phase_seed: smoke_phase,
+                age: 0.0,
+                duration: 0.24,
+            });
+        }
 
         // 2. Tinted tracer beam.
         if self.tracers.len() >= MAX_TRACERS {
@@ -2846,7 +2877,7 @@ impl VfxState {
             color: elem_color,
             half_width: DEFAULT_TRACER_HALF_WIDTH,
             age: 0.0,
-            duration: DEFAULT_TRACER_DURATION,
+            duration: 0.145,
         });
 
         // 3. Tinted impact spark burst pointing back toward the shooter.
@@ -3630,8 +3661,8 @@ impl VfxState {
             (0.46 + core_rgb[2].min(4.0) * 0.02).clamp(0.0, 0.72),
         ];
         for (idx, (back_dist, start_sz, end_sz, dur_base, alpha, color, rise_z, drag)) in [
-            (6.0_f64, 5.5_f32, 19.0_f32, 0.55_f32, 0.54_f32, smoke_tint_warm, 36.0_f32, 2.4_f32),
-            (11.0_f64, 7.2_f32, 25.0_f32, 0.72_f32, 0.38_f32, [0.34, 0.35, 0.38], 28.0_f32, 2.8_f32),
+            (6.0_f64, 6.5_f32, 22.0_f32, 0.60_f32, 0.60_f32, smoke_tint_warm, 36.0_f32, 2.3_f32),
+            (11.0_f64, 8.2_f32, 27.0_f32, 0.78_f32, 0.44_f32, [0.38, 0.39, 0.42], 28.0_f32, 2.6_f32),
         ]
         .into_iter()
         .enumerate()
@@ -3759,24 +3790,46 @@ impl VfxState {
                 } else {
                     elem_color
                 };
-                let tail = tail_at(step_len.clamp(56.0, 170.0));
-                self.push_tracer_with_width(tail, pos, core_rgb, 2.4, 0.09);
+                let tail = tail_at(step_len.clamp(64.0, 190.0));
+                self.push_tracer_with_width(tail, pos, core_rgb, 3.2, 0.13);
                 self.push_spark(SparkEffect {
                     position: pos,
                     velocity: [(dir[0] * 18.0) as f32, (dir[1] * 18.0) as f32, (dir[2] * 18.0) as f32],
-                    half_size: 7.4,
+                    half_size: 9.2,
                     color: core_rgb,
                     shape: SHAPE_SPARK,
                     age: 0.0,
-                    duration: 0.08,
+                    duration: 0.10,
                 });
-                let _ = self.spawn_muzzle_flash(pos, 8.8);
+                let roll_rad = self.next_unit() * std::f32::consts::TAU;
+                if self.muzzle_flashes.len() >= MAX_MUZZLE_FLASHES {
+                    self.muzzle_flashes.remove(0);
+                }
+                self.muzzle_flashes.push(MuzzleFlashEffect {
+                    position: pos,
+                    half_size: 10.0,
+                    color: core_rgb,
+                    roll_rad,
+                    age: 0.0,
+                    duration: 0.085,
+                });
                 let _ = self.spawn_rocket_smoke_puff(pos, dir_f32, core_rgb);
             }
             ProjectileVfxKind::Rocket => {
-                let tail = tail_at(step_len.clamp(72.0, 210.0));
-                self.push_tracer_with_width(tail, pos, elem_color, 2.8, 0.11);
-                let _ = self.spawn_muzzle_flash(pos, 10.5);
+                let tail = tail_at(step_len.clamp(80.0, 220.0));
+                self.push_tracer_with_width(tail, pos, elem_color, 3.6, 0.14);
+                let roll_rad = self.next_unit() * std::f32::consts::TAU;
+                if self.muzzle_flashes.len() >= MAX_MUZZLE_FLASHES {
+                    self.muzzle_flashes.remove(0);
+                }
+                self.muzzle_flashes.push(MuzzleFlashEffect {
+                    position: pos,
+                    half_size: 11.5,
+                    color: elem_color,
+                    roll_rad,
+                    age: 0.0,
+                    duration: 0.09,
+                });
                 let _ = self.spawn_rocket_smoke_puff(pos, dir_f32, elem_color);
             }
             ProjectileVfxKind::Grenade => {
@@ -3859,16 +3912,16 @@ impl VfxState {
                 });
             }
             ProjectileVfxKind::BulletTracer => {
-                let tail = tail_at(step_len.clamp(36.0, 140.0));
+                let tail = tail_at(step_len.clamp(42.0, 160.0));
                 self.push_tracer_with_width(tail, pos, elem_color, DEFAULT_TRACER_HALF_WIDTH, DEFAULT_TRACER_DURATION);
                 self.push_spark(SparkEffect {
                     position: pos,
                     velocity: [(dir[0] * 10.0) as f32, (dir[1] * 10.0) as f32, (dir[2] * 10.0) as f32],
-                    half_size: 2.8,
+                    half_size: 3.8,
                     color: elem_color,
                     shape: SHAPE_SPARK,
                     age: 0.0,
-                    duration: 0.06,
+                    duration: 0.08,
                 });
             }
         }
@@ -5687,7 +5740,12 @@ fn push_beam(
         .or_else(|| normalize_f64(cross(unit_dir, camera_up)))
         .or_else(|| normalize_f64(cross(unit_dir, camera_right)))
         .unwrap_or(camera_right);
-    let w = f64::from(half_width);
+    let cam_dist = sqrt_f64(to_cam[0] * to_cam[0] + to_cam[1] * to_cam[1] + to_cam[2] * to_cam[2]);
+    let w = if is_tracer && cam_dist.is_finite() {
+        f64::from(half_width).max((cam_dist * 0.0022).clamp(0.0, 6.0))
+    } else {
+        f64::from(half_width)
+    };
     let off = [side[0] * w, side[1] * w, side[2] * w];
     let pt = |base: [f64; 3], sign: f64| -> [f32; 3] {
         [
@@ -7428,8 +7486,8 @@ mod glacial_vfx_tests {
     #[test]
     fn quad_shader_softens_snow_gust_and_guards_against_pitch_black_quads() {
         assert!(
-            QUAD_SHADER.contains("pow(radial, 1.85)"),
-            "SHAPE_SNOW_GUST must use pow(radial, 1.85) falloff"
+            QUAD_SHADER.contains("pow(max(radial, 1e-6), 1.85)"),
+            "SHAPE_SNOW_GUST must use guarded pow(max(radial, 1e-6), 1.85) falloff"
         );
         assert!(
             QUAD_SHADER.contains("shape < 15.5 && peak_rgb <= 0.005"),
@@ -7870,7 +7928,7 @@ mod phaselock_vfx_tests {
         assert!(QUAD_SHADER.contains("mix(1.0, 0.08, t_h)"));
         assert!(QUAD_SHADER.contains("exp(-x_n * x_n * 42.0)"));
         assert!(QUAD_SHADER.contains("exp(-x_n * x_n * 9.5) * 0.26"));
-        assert!(QUAD_SHADER.contains("pow(clamp(1.0 - t_h, 0.0, 1.0), 1.85)"));
+        assert!(QUAD_SHADER.contains("pow(max(clamp(1.0 - t_h, 0.0, 1.0), 1e-6), 1.85)"));
         assert!(QUAD_SHADER.contains("in.color.rgb * 1.25"));
     }
 
@@ -8433,5 +8491,61 @@ mod phaselock_vfx_tests {
             "Torgue gyrojet straight down crosshair must render unmistakable fiery core + smoke (gyro_lit={gyro_lit:?}, bare_lit={bare_lit:?})"
         );
         assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+    }
+
+    #[test]
+    fn all_wgsl_pow_bases_are_guarded_and_weapon_families_emit_crisp_muzzle_tracer_and_smoke() {
+        // 1. Every `pow(` in both `QUAD_SHADER` and `PHASELOCK_SHADER` must guard its base
+        //    with `max(..., 1e-6)` or pre-hoisted `rim_safe`.
+        for (name, src) in [("QUAD_SHADER", QUAD_SHADER), ("PHASELOCK_SHADER", PHASELOCK_SHADER)] {
+            for (line_idx, line) in src.lines().enumerate() {
+                let mut rest = line;
+                while let Some(pos) = rest.find("pow(") {
+                    let after = &rest[pos + 4..];
+                    assert!(
+                        after.starts_with("max(") || after.starts_with("rim_safe"),
+                        "{name}:{} has unguarded WGSL pow() base: {}",
+                        line_idx + 1,
+                        line.trim()
+                    );
+                    rest = after;
+                }
+            }
+        }
+
+        // 2. Starter pistol / SMG / shotgun shots emit crisp visible muzzle flashes + smoke wisp + bright tracers,
+        //    and Torgue gyrojets emit wide fiery exhaust ribbons + smoke trails.
+        let mut vfx = VfxState::new();
+        assert!(vfx.spawn_elemental_shot_fx(
+            [48.0, 8.0, 56.0],
+            [1800.0, 8.0, 56.0],
+            VfxElement::Kinetic,
+            true,
+        ));
+        assert_eq!(vfx.muzzle_flash_count(), 1);
+        assert_eq!(vfx.tracer_count(), 1);
+        assert!(
+            vfx.combat_alpha_particle_count() >= 1,
+            "primary shot must emit barrel gunsmoke wisp alongside muzzle flash"
+        );
+        assert!(
+            DEFAULT_MUZZLE_FLASH_DURATION >= 0.045
+                && DEFAULT_TRACER_HALF_WIDTH >= 2.0
+                && vfx.muzzle_flashes[0].duration >= 0.06
+                && vfx.tracers[0].duration >= 0.14,
+            "muzzle flash duration and tracer width must stay clearly visible at 30-60 fps"
+        );
+
+        let mut gyro = VfxState::new();
+        assert!(gyro.spawn_projectile_trail_fx(
+            [140.0, 0.0, 60.0],
+            [80.0, 0.0, 60.0],
+            [1.0, 0.0, 0.0],
+            ProjectileVfxKind::TorgueGyrojet,
+            VfxElement::Explosive,
+        ));
+        assert!(gyro.muzzle_flash_count() >= 1);
+        assert!(gyro.tracer_count() >= 1);
+        assert!(gyro.combat_alpha_particle_count() >= 2);
     }
 }

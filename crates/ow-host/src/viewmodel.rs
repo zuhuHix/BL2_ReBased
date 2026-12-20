@@ -2867,7 +2867,7 @@ pub fn ads_rig_camera_offset_for_arms_coaxial(
                 [
                     subtract_aligned(fallback[0], sx).clamp(VIEWMODEL_MIN_FORWARD_OFFSET_UU, 4.0),
                     (-ey - sy).clamp(-36.0, 36.0),
-                    (-ez - sz).clamp(-24.0, 24.0),
+                    (-ez - sz).clamp(-18.0, 14.0),
                 ]
             }
             _ => {
@@ -4460,10 +4460,40 @@ impl WeaponVisualSlot {
         Ok(())
     }
 
+    /// Finds the active weapon's cooked muzzle socket (`"Muzzle"` exact, case-insensitive
+    /// `"muzzle"`, or any barrel socket ending with / containing `"muzzle"`, e.g.
+    /// `"Pistol_Barrel_Bandit_Muzzle"`, `"SMG_Barrel_*_Muzzle"`, `"Shotgun_Barrel_*_Muzzle"`).
+    pub fn find_muzzle_socket(&self) -> Option<&ow_assets::gestalt_mesh::ResolvedGestaltSocket> {
+        self.assembled
+            .socket("Muzzle")
+            .or_else(|| {
+                self.assembled.sockets.iter().find_map(|(alias, s)| {
+                    (alias.eq_ignore_ascii_case("muzzle")
+                        || s.socket.socket_name.eq_ignore_ascii_case("muzzle"))
+                    .then_some(s)
+                })
+            })
+            .or_else(|| {
+                self.assembled.sockets.iter().find_map(|(alias, s)| {
+                    let a = alias.to_ascii_lowercase();
+                    let n = s.socket.socket_name.to_ascii_lowercase();
+                    (a.ends_with("muzzle") || n.ends_with("muzzle")).then_some(s)
+                })
+            })
+            .or_else(|| {
+                self.assembled.sockets.iter().find_map(|(alias, s)| {
+                    let a = alias.to_ascii_lowercase();
+                    let n = s.socket.socket_name.to_ascii_lowercase();
+                    (a.contains("muzzle") || n.contains("muzzle")).then_some(s)
+                })
+            })
+    }
+
     /// Computes this weapon's world-space muzzle position via [`socket_world_affine`] on its mapped `"Muzzle"`
-    /// socket when present (tracking animated barrel bones when [`Self::sync_action_animation`] is active).
+    /// (or barrel `*Muzzle`) socket when present (tracking animated barrel bones when
+    /// [`Self::sync_action_animation`] is active).
     pub fn muzzle_world_position(&self, weapon_world: &Affine) -> Option<[f32; 3]> {
-        let muzzle = self.assembled.socket("Muzzle")?;
+        let muzzle = self.find_muzzle_socket()?;
         let relative = Placement::new(
             muzzle.socket.relative_location,
             muzzle.socket.relative_rotation,
@@ -5033,19 +5063,36 @@ impl LoadoutVisuals {
         Ok(())
     }
 
-    /// Computes the active weapon's world-space muzzle position using `Muzzle` socket attachment, falling back to a
-    /// clean eye-forward offset when the socket or placement is unavailable.
+    /// Computes the active weapon's world-space muzzle position using `Muzzle` (or barrel `*Muzzle`)
+    /// socket attachment, ensuring the returned point stays safely ahead of the world near clip
+    /// plane (`>= 16.0 uu` along camera forward) so muzzle flashes and tracers never clip, and
+    /// falling back to an ADS-aware eye-forward offset when the socket or placement is unavailable.
     pub fn active_muzzle_world(&self, view: &ViewPose) -> [f32; 3] {
-        if let (Some(slot), Some(world)) = (self.active_slot(), self.last_weapon_world.as_ref())
-            && let Some(pos) = slot.muzzle_world_position(world)
-        {
-            return pos;
-        }
         let [fwd, right, up] = rotator_axes(view.rotation);
+        if let (Some(slot), Some(world)) = (self.active_slot(), self.last_weapon_world.as_ref())
+            && let Some(mut pos) = slot.muzzle_world_position(world)
+        {
+            let dx = f64::from(pos[0] - view.eye[0]);
+            let dy = f64::from(pos[1] - view.eye[1]);
+            let dz = f64::from(pos[2] - view.eye[2]);
+            let fwd_dist = dx * fwd[0] + dy * fwd[1] + dz * fwd[2];
+            if fwd_dist.is_finite() && fwd_dist < 16.0 {
+                let push = 16.0 - fwd_dist;
+                pos[0] += (fwd[0] * push) as f32;
+                pos[1] += (fwd[1] * push) as f32;
+                pos[2] += (fwd[2] * push) as f32;
+            }
+            if pos.iter().all(|c| c.is_finite()) {
+                return pos;
+            }
+        }
+        let ads = f64::from(self.combat_pose.sanitized().ads_blend);
+        let right_off = 11.0 * (1.0 - ads);
+        let up_off = -10.0 + 4.5 * ads;
         [
-            view.eye[0] + (fwd[0] * 48.0 + right[0] * 11.0 - up[0] * 10.0) as f32,
-            view.eye[1] + (fwd[1] * 48.0 + right[1] * 11.0 - up[1] * 10.0) as f32,
-            view.eye[2] + (fwd[2] * 48.0 + right[2] * 11.0 - up[2] * 10.0) as f32,
+            view.eye[0] + (fwd[0] * 48.0 + right[0] * right_off + up[0] * up_off) as f32,
+            view.eye[1] + (fwd[1] * 48.0 + right[1] * right_off + up[1] * up_off) as f32,
+            view.eye[2] + (fwd[2] * 48.0 + right[2] * right_off + up[2] * up_off) as f32,
         ]
     }
 }
@@ -5611,7 +5658,11 @@ fn assemble_slot_visual(
         master_gun_sections,
         masks_textures,
         pattern_textures,
-        has_muzzle_socket: assembled.socket("Muzzle").is_some(),
+        has_muzzle_socket: assembled.socket("Muzzle").is_some()
+            || assembled.sockets.iter().any(|(alias, s)| {
+                alias.to_ascii_lowercase().contains("muzzle")
+                    || s.socket.socket_name.to_ascii_lowercase().contains("muzzle")
+            }),
         note: if assembled.missing_fragments.is_empty() {
             None
         } else {
@@ -8650,5 +8701,83 @@ mod tests_p5_03_ads_parity {
                 );
             }
         }
+    }
+
+    #[test]
+    fn barrel_muzzle_socket_lookup_near_plane_clamp_and_ads_z_shoulder_guard() {
+        use ow_assets::skeletal::{Bone, BoneTransform, Influence, SkinSection, SkinVertex};
+        use ow_assets::skeletal_lods::{NativeSkeletalMesh, SkeletalSocket};
+
+        let id = [0.0f32, 0.0, 0.0, 1.0];
+        let mesh = SkeletalMesh::new(
+            vec![Bone::new("Barrel", None, BoneTransform::new(id, [0.0; 3]))],
+            vec![
+                SkinVertex::new([0.0, 0.0, 0.0], [0.0, 0.0], 0, vec![Influence::new(0, 1.0)]),
+                SkinVertex::new([1.0, 0.0, 0.0], [1.0, 0.0], 0, vec![Influence::new(0, 1.0)]),
+                SkinVertex::new([0.0, 1.0, 0.0], [0.0, 1.0], 0, vec![Influence::new(0, 1.0)]),
+            ],
+            vec![0, 1, 2],
+            vec![SkinSection::new(0, 0, 1)],
+            vec!["Mat0".to_string()],
+        );
+        let native = NativeSkeletalMesh::new(
+            mesh,
+            vec![[0.0, 0.0, 1.0]; 3],
+            vec!["Mat0".to_string()],
+            vec![SkeletalSocket::new(
+                "Pistol_Barrel_Torgue_Muzzle",
+                "Barrel",
+                [0.0, -2.0, 0.0],
+                Rotator::default(),
+                [1.0; 3],
+            )],
+            [0.0; 3],
+            [10.0; 3],
+        );
+        let mut assembled = native_skeletal_weapon_to_assembled(&native).expect("assembled");
+        // Remove the exact "Muzzle" alias so we explicitly test fallback lookup on "*_Muzzle".
+        assembled.sockets.remove("Muzzle");
+        let slot = WeaponVisualSlot::from_assembled(
+            "Synth Torgue Pistol",
+            WeaponFamily::Pistol,
+            assembled,
+            Vec::new(),
+        )
+        .expect("slot");
+        assert!(
+            slot.find_muzzle_socket().is_some(),
+            "barrel socket Pistol_Barrel_Torgue_Muzzle must resolve via find_muzzle_socket"
+        );
+
+        // Near-plane clamp keeps muzzle >= 16 uu ahead of camera eye even if weapon origin is very close.
+        let mut vis = LoadoutVisuals::new(vec![Some(slot)]);
+        vis.last_weapon_world = Some(
+            Placement::new([4.0, 0.0, 0.0], Rotator::new(0, 16384, 0), 1.0, [1.0; 3])
+                .affine()
+                .unwrap(),
+        );
+        let view = ViewPose {
+            eye: [0.0; 3],
+            rotation: Rotator::default(),
+            fly: false,
+        };
+        let muzzle = vis.active_muzzle_world(&view);
+        assert!(
+            muzzle[0] >= 15.99,
+            "active_muzzle_world must stay >= 16 uu ahead of camera near plane, got {muzzle:?}"
+        );
+
+        // ADS upward Z clamp caps extreme eye sockets at +14.0 uu so shoulders stay offscreen.
+        let (ads_pos, _) = ads_rig_camera_offset_for_arms_coaxial(
+            WeaponFamily::Pistol,
+            CombatViewmodelPose::new(1.0, 0.0, 0.0),
+            None,
+            Some([30.0, 5.0, -30.0]),
+            None,
+        );
+        assert!(
+            ads_pos[2] <= 14.01,
+            "ADS vertical shift must clamp <= 14.0 uu to prevent shoulder clipping, got {ads_pos:?}"
+        );
     }
 }

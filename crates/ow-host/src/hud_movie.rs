@@ -2304,6 +2304,18 @@ impl HudBootupModule {
         }
     }
 
+    /// 1-based start frame of this module's timeline segment in `UI_HUD/HUD.swf` `p1.init` (`Sprite 926`).
+    pub const fn start_frame(self) -> u32 {
+        match self {
+            Self::Health => 2,
+            Self::Weapon => 370,
+            Self::Grenade => 483,
+            Self::Skills => 599,
+            Self::Shield => 703,
+            Self::Objective => 806,
+        }
+    }
+
     /// Authored 24 fps playback duration ceiling (seconds, plus ~0.5 s safety margin so `p1.init`'s
     /// own F368 `"none"` / `fly_in_dismiss_frame_range` is the normal exit) for `UI_HUD/HUD.swf`
     /// Sprite `926` (`HUD.swf` header frame rate is `24.0 fps`; **UNVERIFIED** live).
@@ -3746,6 +3758,7 @@ struct AppliedEchoCaller {
 struct AppliedXpPopupSlot {
     amount: u32,
     y_tenth: i32,
+    scale_pct: u16,
     alpha_pct: u8,
 }
 
@@ -3933,6 +3946,7 @@ struct AppliedHudCache {
     xp_popups: Vec<AppliedXpPopupSlot>,
     native_xp_active: bool,
     native_xp_trigger: Option<(u32, f32)>,
+    native_xp_popup_count: usize,
     weapon_card_created: bool,
     weapon_card_failed: bool,
     weapon_card_visible: Option<bool>,
@@ -4104,9 +4118,16 @@ pub struct Bl2HudDriver {
     /// 38 frames @ 24 fps) so `sync_xp_popups` explicitly hides `p1.xp` upon completion and never
     /// leaves `"<N>xp"` frozen on screen.
     native_xp_remaining_sec: f32,
-    /// Latched to `true` once `p1.xp._currentframe >= 2.0` has been observed during the current
-    /// popup so returning to Frame 1 (`"stop"`) immediately hides `p1.xp` cleanly.
+    /// Elapsed seconds since the current native `p1.xp` popup triggered (for early stall detection
+    /// and immediate completion polling once F38 wraps back to F1 `"stop"`).
+    native_xp_elapsed_sec: f32,
+    /// Latched to `true` once `p1.xp._currentframe` advances past its launch frame during the
+    /// current popup so returning to Frame 1 (`"stop"`) immediately hides `p1.xp` cleanly.
     native_xp_saw_playing: bool,
+    /// Latched to `true` after one anti-stall kick if a queued Frame 1 `Stop()` froze `p1.xp`.
+    native_xp_stalled_retried: bool,
+    /// Total frame count cached for `p1.xp` (`>= 38` on real `UI_HUD/HUD.swf`).
+    native_xp_total_frames: f64,
     /// Per-`sequence_id` elapsed display timer for `p1.WorldDiscovery` so discovery banners
     /// auto-expire cleanly after [`HUD_WORLD_DISCOVERY_AUTO_EXPIRE_SEC`] (**UNVERIFIED** live).
     world_discovery_elapsed: Option<(u64, f32)>,
@@ -4193,7 +4214,10 @@ impl Bl2HudDriver {
             angel_static_remaining_sec: 0.0,
             oneshot_anim_remaining_sec: 0.0,
             native_xp_remaining_sec: 0.0,
+            native_xp_elapsed_sec: 0.0,
             native_xp_saw_playing: false,
+            native_xp_stalled_retried: false,
+            native_xp_total_frames: 0.0,
             world_discovery_elapsed: None,
             pending_mission_bkgd_widths: Vec::new(),
             mission_notifications_touched: false,
@@ -4670,6 +4694,7 @@ impl Bl2HudDriver {
             if self.native_xp_remaining_sec > 0.0 {
                 self.native_xp_remaining_sec =
                     (self.native_xp_remaining_sec - delta_seconds).max(0.0);
+                self.native_xp_elapsed_sec += delta_seconds;
             }
             if let Some(tr) = self.active_training.as_mut()
                 && tr.opened
@@ -4877,7 +4902,7 @@ impl Bl2HudDriver {
             && !health_bootup_in_flight
             && !objective_bootup_in_flight
             && self.mission_tracker_unlocked;
-        self.sync_hud_booted_chrome(player, state.hud_booted, health_bootup_starting)?;
+        self.sync_hud_booted_chrome(player, state.hud_booted, health_bootup_in_flight)?;
 
         // Resolve effective class icon, character frame, icon path, active-duration drain, buffs,
         // and shield-break pulse (explicit `apply_skill_class_state` overlay takes precedence over `state`).
@@ -7282,10 +7307,18 @@ impl Bl2HudDriver {
     /// Confirmed live in `ORACLE-LIVE-1` (`ref_xp_popup.png`, `ref_xp_popup_t2.png`,
     /// `ref_xp_popup_t3.png`, `glacial_world_truth.json` `xp_trace`):
     /// - Exact text format: `"<N>xp"` (lowercase `xp`, no `+` prefix, no space; white `#FFFFFF`
-    ///   `$WillowBody` size `21`, centered, with crisp dark outline).
-    /// - Trajectory: `p1.xp` pops visible below screen center (`F2..F6` elastic scale), holds
-    ///   steady (`F9..F20`), swoops downward into `p1.xpbar` (`F21..F32`), triggers
-    ///   `p1.xpbar.xpbkgd.gotoAndPlay("go")` on `F35`, and hides cleanly on `F38 -> F1 "stop"`.
+    /// Drives BL2's native 38-frame XP gain callout (`p1.xp`, Sprite `640`) when present on real
+    /// `UI_HUD/HUD.swf`, falling back to `_root.__ow_xp_popups` only on synthetic SWFs that omit
+    /// `p1.xp`.
+    ///
+    /// Confirmed live in `ORACLE-LIVE-1` (`ref_xp_popup.png`, `ref_xp_popup_t2.png`,
+    /// `ref_xp_popup_t3.png`, `glacial_world_truth.json` `xp_trace`):
+    /// - Format: `p1.xp.xp.xp.text = "<N>xp"` (lowercase `xp`, no `+`, no space, `#FFFFFF`
+    ///   `$WillowBody` size `21`, centered, `LEADING="6"`, crisp black outline via `GlowFilter`).
+    /// - Trajectory: `p1.xp` pops visible below screen center (`F6..F9` pure-white `140% -> 100%`
+    ///   elastic pop-in with zero yellow flash artifacts), holds steady (`F9..F20`), swoops
+    ///   downward into `p1.xpbar` while shrinking `100% -> 80%` (`F21..F32`), flashes white and
+    ///   triggers `p1.xpbar.xpbkgd.gotoAndPlay("go")` on `F35`, and hides cleanly on `F38 -> F1`.
     fn sync_xp_popups(
         &mut self,
         player: &mut RuffleMoviePlayer,
@@ -7296,15 +7329,21 @@ impl Bl2HudDriver {
         const ROOT_DEPTH: f64 = 19_200.0;
         const FIELD_W: f64 = 320.0;
         const FIELD_H: f64 = 38.0;
-        const CENTER_X: f64 = HUD_STAGE_CX - FIELD_W * 0.5;
+        // Live `ORACLE-LIVE-1` (`ref_xp_popup.png`, `glacial_world_truth.json` `xp_trace`):
+        // `p1._x (216.05) + p1.xp._x (291.95) + p1.xp.xp._x (-4.0) + 94.5 = 598.5` stage X.
+        const CENTER_X: f64 = 598.5;
         // Live `ORACLE-LIVE-1` (`ref_xp_popup.png` -> `t2` -> `t3`, `xp_trace`) vertical motion
-        // on 720p stage: starts just below crosshair (`y = 384`), holds across `t = 0.0..=0.50`,
+        // on 720p stage: starts below crosshair (`y = 384`), holds across `t = 0.0..=0.50`,
         // swoops downward into `p1.xpbar` (`y = 618`) across `t = 0.50..=0.86`, and absorbs/fades
         // across `t = 0.86..=1.0`.
         const START_Y: f64 = 384.0;
         const END_Y: f64 = 618.0;
         const STACK_STEP_Y: f64 = 26.0;
         const FONT_SIZE_PX: u32 = 21;
+        // Real 38-frame `UI_HUD/HUD.swf` `Sprite 640` Frame 6: `140%` elastic peak with pure white
+        // color transform (`mult=128, add=128` -> `#FFFFFF`, zero yellow pixels), settling smoothly
+        // `F6 -> F9` (100%), holding `F9..F20`, dropping `F21..F32`, flashing `F33..F37`, hiding `F38`.
+        const REAL_XP_START_FRAME: u32 = 6;
 
         let mut valid: Vec<(usize, u32, f32)> = Vec::with_capacity(popups.len().min(HUD_MAX_XP_POPUPS));
         if allow_visible {
@@ -7334,70 +7373,116 @@ impl Bl2HudDriver {
                 let _ = this.set_bool(p, "p1.xp._visible", false);
                 this.last.native_xp_active = false;
                 this.native_xp_remaining_sec = 0.0;
+                this.native_xp_elapsed_sec = 0.0;
                 this.native_xp_saw_playing = false;
+                this.native_xp_stalled_retried = false;
             };
             if !allow_visible {
                 if self.last.native_xp_active {
                     hide_native_xp(self, player);
                 }
                 self.last.native_xp_trigger = None;
+                self.last.native_xp_popup_count = 0;
                 return Ok(());
             }
 
-            // Only poll/hide once the animation ceiling expires (or nears completion), keeping
-            // zero per-tick AVM1 overhead while `p1.xp` animates natively across F9..F38 and
-            // guaranteeing `p1.xp` / `p1.xp.xp` ALWAYS hide cleanly on expiry (never sticking!).
+            // Poll `p1.xp._currentframe` cleanly once `>= 0.12 s` has elapsed so:
+            // 1. If a queued Frame 1 `Stop()` raced with trigger and stalled `p1.xp`, we kick it
+            //    forward once so it never freezes on screen.
+            // 2. As soon as `p1.xp` advances past its start frame and later wraps past F38 back
+            //    to Frame 1 (`"stop"`), we hide it on the exact completion tick.
+            // 3. When `native_xp_remaining_sec <= 0.0`, we unconditionally hide and rewind.
             if self.last.native_xp_active {
                 if self.native_xp_remaining_sec <= 0.0 {
                     hide_native_xp(self, player);
-                } else if self.native_xp_remaining_sec <= 0.30 {
+                } else if self.native_xp_total_frames >= 2.0 && self.native_xp_elapsed_sec >= 0.12 {
+                    let is_real_38 = self.native_xp_total_frames >= 38.0;
                     let cur_f = self
                         .get_number(player, "p1.xp._currentframe")
                         .ok()
                         .filter(|f| f.is_finite() && *f >= 1.0);
-                    if cur_f.is_some_and(|f| f >= 2.0) {
+                    let playing_threshold = if is_real_38 {
+                        f64::from(REAL_XP_START_FRAME) + 0.5
+                    } else {
+                        1.5
+                    };
+                    if cur_f.is_some_and(|f| f >= playing_threshold) {
                         self.native_xp_saw_playing = true;
                     }
                     if self.native_xp_saw_playing && cur_f.is_some_and(|f| f <= 1.5) {
                         hide_native_xp(self, player);
+                    } else if !self.native_xp_saw_playing
+                        && !self.native_xp_stalled_retried
+                        && cur_f.is_some_and(|f| f < playing_threshold)
+                    {
+                        self.native_xp_stalled_retried = true;
+                        let _ = self.set_bool(player, "p1.xp._visible", true);
+                        let _ = self.set_bool(player, "p1.xp.xp._visible", true);
+                        if is_real_38 {
+                            let _ = self.goto_and_play_frame(
+                                player,
+                                Some("p1.xp"),
+                                REAL_XP_START_FRAME + 1,
+                            );
+                        } else {
+                            let _ = self.goto_and_play_label(player, Some("p1.xp"), "go");
+                        }
                     }
                 }
             }
 
             let Some(&(_, newest_amount, newest_age)) = valid.first() else {
                 self.last.native_xp_trigger = None;
+                self.last.native_xp_popup_count = 0;
                 if self.last.native_xp_active && self.native_xp_remaining_sec <= 0.0 {
                     hide_native_xp(self, player);
                 }
                 return Ok(());
             };
+            let popup_count = valid.len();
             let is_new_event = match self.last.native_xp_trigger {
                 None => true,
                 Some((prev_amount, prev_age)) => {
                     newest_age + 0.005 < prev_age
                         || (newest_amount != prev_amount && newest_age <= 0.25)
+                        || (popup_count > self.last.native_xp_popup_count && newest_age <= 0.10)
                 }
             };
             self.last.native_xp_trigger = Some((newest_amount, newest_age));
+            self.last.native_xp_popup_count = popup_count;
             if !is_new_event {
                 return Ok(());
             }
 
             // Real `UI_HUD/HUD.swf` Sprite 640 (`38` frames):
-            // - F1 (`"stop"`) queues `Stop(); xp._visible = false;`. Calling `gotoAndStop("stop")`
-            //   followed by `gotoAndPlay("go")` in the same tick caused F1's queued `Stop()` to
-            //   freeze `p1.xp` on F2 (where PlaceObject2 has `cx = add(255,204,0)` bright yellow
-            //   `#FFCC00` shifted left of crosshair!).
-            // - F9 (`mat = (1, 1, -4, +30)`, `cx = identity`) is centered directly below the
-            //   crosshair in crisp pure white (`#FFFFFF`), holds F9..F20, drops smoothly into
-            //   `p1.xpbar` across F21..F32, flashes `p1.xpbar.xpbkgd` on F35, and loops to F1.
-            // Jump directly to F9 on the real 38-frame clip (keeping `"go"` on synthetic SWFs).
+            // - F1 (`"stop"`) is the ONLY frame carrying `PlaceObject2 flags=0x26 ch=639` (placing
+            //   `p1.xp.xp`); F38 executes `RemoveObject2 depth=1`. If `p1.xp.xp` was removed on F38,
+            //   step to F1 first so `ch=639` exists on depth 1 before playing from F6.
+            // - F6 (`scale = 140%`, pure-white `cx`, ZERO yellow pixels) plays the full elastic
+            //   pop-in (`F6..F9`), crisp white hold (`F9..F20`), smooth downward drop + shrink
+            //   into `p1.xpbar` (`F21..F32`), white absorb flash + `p1.xpbar.xpbkgd` pulse on F35
+            //   (`F33..F37`), and clean removal on `F38 -> F1`.
             let xp_text = format_xp_gain_text(newest_amount);
-            let xp_html = format_willow_body_html(&xp_text, FONT_SIZE_PX, "#FFFFFF", "center");
+            let xp_html = format!(
+                "<textformat indent=\"0\" leftmargin=\"0\" rightmargin=\"0\" leading=\"6\"><p align=\"center\"><font face=\"$WillowBody\" size=\"{FONT_SIZE_PX}\" color=\"#FFFFFF\" kerning=\"0\">{}</font></p></textformat>",
+                escape_card_html(&xp_text)
+            );
             let total_frames = self.get_number(player, "p1.xp._totalframes").unwrap_or(0.0);
+            let is_real_38 = total_frames.is_finite() && total_frames >= 38.0;
+            self.native_xp_total_frames = if total_frames.is_finite() { total_frames } else { 0.0 };
+            if is_real_38 {
+                let child_missing = self
+                    .get_string(player, "p1.xp.xp._name")
+                    .ok()
+                    .flatten()
+                    .is_none_or(|n| n.is_empty());
+                if child_missing {
+                    let _ = self.goto_and_stop_frame(player, Some("p1.xp"), 1);
+                }
+            }
             self.set_bool(player, "p1.xp._visible", true)?;
-            if total_frames.is_finite() && total_frames >= 38.0 {
-                self.goto_and_play_frame(player, Some("p1.xp"), 9)?;
+            if is_real_38 {
+                self.goto_and_play_frame(player, Some("p1.xp"), REAL_XP_START_FRAME)?;
             } else {
                 self.goto_and_play_label(player, Some("p1.xp"), "go")?;
             }
@@ -7407,20 +7492,26 @@ impl Bl2HudDriver {
             self.set_string(player, "p1.xp.xp.xp.htmlText", &xp_html)?;
             self.last.native_xp_active = true;
             self.native_xp_saw_playing = false;
-            // F9..F38 = 30 frames @ 24 fps = 1.25 s (+0.25 s safety margin = 1.50 s).
-            let dur = if total_frames.is_finite() && total_frames >= 38.0 {
-                1.50
+            self.native_xp_stalled_retried = false;
+            self.native_xp_elapsed_sec = 0.0;
+            // F6..F38 = 33 frames @ 24 fps = 1.375 s (+0.275 s safety margin = 1.65 s);
+            // keep `oneshot_anim_remaining_sec` covering F35's 19-frame `p1.xpbar.xpbkgd` pulse too.
+            let dur = if is_real_38 {
+                1.65
             } else {
                 HUD_NATIVE_XP_POPUP_DURATION_SEC
             };
             self.native_xp_remaining_sec = dur;
-            self.oneshot_anim_remaining_sec = self.oneshot_anim_remaining_sec.max(dur);
+            self.oneshot_anim_remaining_sec = self
+                .oneshot_anim_remaining_sec
+                .max(HUD_NATIVE_XP_POPUP_DURATION_SEC);
             return Ok(());
         }
 
         // Fallback path for synthetic SWFs without `p1.xp`: render live-matched `"<N>xp"`
-        // (`$WillowBody` 21 px `#FFFFFF` with crisp black shadow, zero background box) following
-        // the live `p1.xp` downward-drop trajectory (`y = 384 -> 618`) and fade curve.
+        // (`$WillowBody` 21 px `#FFFFFF` with crisp 4-way black outline + shadow, zero background
+        // box) following the live `p1.xp` elastic pop-in (`140% -> 100%`), hold, downward-drop
+        // (`y = 384 -> 618`, `100% -> 80%`), and absorb fade curve.
         let mut desired: Vec<AppliedXpPopupSlot> = Vec::with_capacity(valid.len());
         let mut prev_y: Option<f64> = None;
         for (_, amount, age) in valid {
@@ -7434,6 +7525,18 @@ impl Bl2HudDriver {
             if alpha_pct == 0 {
                 continue;
             }
+            let scale_f = if t <= 0.14 {
+                let u = (t / 0.14).clamp(0.0, 1.0);
+                140.0 - 40.0 * u * u
+            } else if t <= 0.50 {
+                100.0
+            } else if t <= 0.86 {
+                let u = ((t - 0.50) / 0.36).clamp(0.0, 1.0);
+                100.0 - 20.0 * u
+            } else {
+                80.0
+            };
+            let scale_pct = scale_f.round().clamp(50.0, 150.0) as u16;
             let raw_y = if t <= 0.50 {
                 START_Y
             } else if t <= 0.86 {
@@ -7451,6 +7554,7 @@ impl Bl2HudDriver {
             desired.push(AppliedXpPopupSlot {
                 amount,
                 y_tenth: (y * 10.0).round() as i32,
+                scale_pct,
                 alpha_pct,
             });
         }
@@ -7499,8 +7603,12 @@ impl Bl2HudDriver {
                     return Ok(());
                 }
                 for (field_name, f_depth, ox, oy) in [
-                    ("shadow", 1.0, 2.0, 2.0),
-                    ("fg", 2.0, 0.0, 0.0),
+                    ("out_l", 1.0, -1.5, 0.0),
+                    ("out_r", 2.0, 1.5, 0.0),
+                    ("out_u", 3.0, 0.0, -1.5),
+                    ("out_d", 4.0, 0.0, 1.5),
+                    ("shadow", 5.0, 1.5, 1.5),
+                    ("fg", 6.0, 0.0, 0.0),
                 ] {
                     if self
                         .invoke_raw(
@@ -7509,7 +7617,7 @@ impl Bl2HudDriver {
                             &[
                                 AsValue::String(field_name.to_string()),
                                 AsValue::Number(f_depth),
-                                AsValue::Number(ox),
+                                AsValue::Number(-FIELD_W * 0.5 + ox),
                                 AsValue::Number(oy),
                                 AsValue::Number(FIELD_W),
                                 AsValue::Number(FIELD_H),
@@ -7543,7 +7651,13 @@ impl Bl2HudDriver {
                     let xp_text = format_xp_gain_text(cur.amount);
                     let shadow_html = format_willow_body_html(&xp_text, FONT_SIZE_PX, "#000000", "center");
                     let fg_html = format_willow_body_html(&xp_text, FONT_SIZE_PX, "#FFFFFF", "center");
-                    self.set_string(player, &format!("{slot_path}.shadow.htmlText"), &shadow_html)?;
+                    for out_name in ["out_l", "out_r", "out_u", "out_d", "shadow"] {
+                        self.set_string(
+                            player,
+                            &format!("{slot_path}.{out_name}.htmlText"),
+                            &shadow_html,
+                        )?;
+                    }
                     self.set_string(player, &format!("{slot_path}.fg.htmlText"), &fg_html)?;
                 }
                 self.set_number(player, &format!("{slot_path}._x"), CENTER_X)?;
@@ -7551,6 +7665,16 @@ impl Bl2HudDriver {
                     player,
                     &format!("{slot_path}._y"),
                     f64::from(cur.y_tenth) / 10.0,
+                )?;
+                self.set_number(
+                    player,
+                    &format!("{slot_path}._xscale"),
+                    f64::from(cur.scale_pct),
+                )?;
+                self.set_number(
+                    player,
+                    &format!("{slot_path}._yscale"),
+                    f64::from(cur.scale_pct),
                 )?;
                 self.set_number(
                     player,
@@ -8709,7 +8833,22 @@ impl Bl2HudDriver {
         } else {
             None
         };
-        if current_init_frame.is_some_and(|f| f >= 2.0) {
+        let start_frame = playing.module.start_frame();
+        let total_init_frames = if clip_path == "p1.init" && current_init_frame.is_some() {
+            self.get_number(player, "p1.init._totalframes")
+                .ok()
+                .filter(|f| f.is_finite() && *f >= 1.0)
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        let is_real_init = total_init_frames >= 368.0;
+        let advanced_past_start = if is_real_init {
+            current_init_frame.is_some_and(|f| f > f64::from(start_frame) + 0.5)
+        } else {
+            current_init_frame.is_some_and(|f| f >= 2.0)
+        };
+        if advanced_past_start {
             self.bootup_saw_frame_gt_1 = true;
         }
         let returned_to_none = self.bootup_saw_frame_gt_1
@@ -8758,17 +8897,27 @@ impl Bl2HudDriver {
             && !self.bootup_saw_frame_gt_1
             && !self.bootup_frame1_retried
             && self.active_bootup_elapsed_sec >= 0.25
-            && current_init_frame.is_some_and(|f| (f - 1.0).abs() < 0.5)
+            && current_init_frame.is_some_and(|f| {
+                (f - 1.0).abs() < 0.5
+                    || (is_real_init && (f - f64::from(start_frame)).abs() < 0.5)
+            })
         {
             // Anti-stall recovery: if an earlier queued Frame 1 `Stop()` raced with
-            // `gotoAndPlay(label)` on the start tick, re-issue the jump once so `p1.init`
-            // visibly plays through its full timeline (**UNVERIFIED** host guard).
+            // `gotoAndPlay(label)` on the start tick (freezing `p1.init` either on Frame 1 or on
+            // the module's start frame such as Frame 2 `"health"`), re-issue the play jump once
+            // so `p1.init` visibly advances through its full timeline (**UNVERIFIED** host guard).
             self.bootup_frame1_retried = true;
             let _ = self.set_bool(player, "p1._visible", true);
             self.last.p1_visible = Some(true);
             let _ = self.set_bool(player, "p1.init._visible", true);
             let _ = self.set_number(player, "p1.init._alpha", 100.0);
-            let _ = self.goto_and_play_label(player, Some("p1.init"), playing.module.frame_label());
+            if is_real_init
+                && current_init_frame.is_some_and(|f| (f - f64::from(start_frame)).abs() < 0.5)
+            {
+                let _ = self.goto_and_play_frame(player, Some("p1.init"), start_frame + 1);
+            } else {
+                let _ = self.goto_and_play_label(player, Some("p1.init"), playing.module.frame_label());
+            }
         } else if clip_path == "p1.init" && self.bootup_subclip_scan_due {
             self.suppress_p1_init_bracket_subclips(player, playing.module);
         }
@@ -9009,6 +9158,7 @@ impl Bl2HudDriver {
     ) -> Result<(), MovieError> {
         for clip in [
             "health",
+            "health_icon",
             "xpbar",
             "levelClassMod",
             "triggeredSkills",
@@ -20842,6 +20992,205 @@ mod w2_killskill_badges_toasts_tests {
         assert_eq!(
             cardinal_sky_gaps, 0,
             "expected 0 cardinal stem gaps touching blue sky"
+        );
+    }
+
+    #[test]
+    fn xp_popup_elastic_frame6_start_stall_kick_f38_recovery_and_bootup_frame2_unstuck() {
+        // Synthetic SWF with 38-frame `p1.xp` + 918-frame `p1.init` verifying:
+        // 1. Native 38-frame `p1.xp` starts at Frame 6 (elastic 140% pure-white pop-in, zero yellow),
+        //    writes ORACLE-LIVE-1 `TEXTFORMAT ... LEADING="6"` `$WillowBody` size 21 `#FFFFFF`,
+        //    kicks to Frame 7 if stalled, re-triggers on back-to-back identical kills, and hides cleanly.
+        // 2. `p1.init` `"health"` recovers cleanly if stalled on Frame 2 (start frame) without
+        //    prematurely revealing core HUD chrome when `hud_booted` flips `false -> true`.
+        let swf = {
+            const OP_END: u8 = 0x00;
+            const OP_POP: u8 = 0x17;
+            const OP_GET_VAR: u8 = 0x1C;
+            const OP_INIT_OBJECT: u8 = 0x43;
+            const OP_GET_MEMBER: u8 = 0x4E;
+            const OP_SET_MEMBER: u8 = 0x4F;
+            const OP_CALL_METHOD: u8 = 0x52;
+            const OP_PUSH: u8 = 0x96;
+            const OP_DEFINE_FUNCTION: u8 = 0x9B;
+
+            struct A(Vec<u8>);
+            impl A {
+                fn op(&mut self, b: u8) { self.0.push(b); }
+                fn push_str(&mut self, s: &str) {
+                    let mut p = Vec::with_capacity(s.len() + 2);
+                    p.push(0); p.extend_from_slice(s.as_bytes()); p.push(0);
+                    self.op(OP_PUSH);
+                    self.0.extend_from_slice(&(p.len() as u16).to_le_bytes());
+                    self.0.extend_from_slice(&p);
+                }
+                fn push_i32(&mut self, v: i32) {
+                    let mut p = [0u8; 5]; p[0] = 7; p[1..5].copy_from_slice(&v.to_le_bytes());
+                    self.op(OP_PUSH); self.0.extend_from_slice(&5u16.to_le_bytes()); self.0.extend_from_slice(&p);
+                }
+                fn init_obj(&mut self, parent: &[&str], name: &str) {
+                    self.push_str("_root"); self.op(OP_GET_VAR);
+                    for seg in parent { self.push_str(seg); self.op(OP_GET_MEMBER); }
+                    self.push_str(name); self.push_i32(0); self.op(OP_INIT_OBJECT); self.op(OP_SET_MEMBER);
+                }
+                fn set_i32(&mut self, parent: &[&str], field: &str, v: i32) {
+                    self.push_str("_root"); self.op(OP_GET_VAR);
+                    for seg in parent { self.push_str(seg); self.op(OP_GET_MEMBER); }
+                    self.push_str(field); self.push_i32(v); self.op(OP_SET_MEMBER);
+                }
+                fn set_str(&mut self, parent: &[&str], field: &str, v: &str) {
+                    self.push_str("_root"); self.op(OP_GET_VAR);
+                    for seg in parent { self.push_str(seg); self.op(OP_GET_MEMBER); }
+                    self.push_str(field); self.push_str(v); self.op(OP_SET_MEMBER);
+                }
+                fn attach_recorder(&mut self, parent: &[&str], method: &str, store: &str) {
+                    let mut b = A(Vec::new());
+                    b.push_str("_root"); b.op(OP_GET_VAR);
+                    for seg in parent { b.push_str(seg); b.op(OP_GET_MEMBER); }
+                    b.push_str(store); b.push_str("arg"); b.op(OP_GET_VAR); b.op(OP_SET_MEMBER);
+                    b.op(OP_END);
+                    self.push_str("_root"); self.op(OP_GET_VAR);
+                    for seg in parent { self.push_str(seg); self.op(OP_GET_MEMBER); }
+                    self.push_str(method);
+                    let mut p = Vec::new();
+                    p.push(0); p.extend_from_slice(&1u16.to_le_bytes()); p.extend_from_slice(b"arg\0");
+                    p.extend_from_slice(&(b.0.len() as u16).to_le_bytes());
+                    self.0.push(OP_DEFINE_FUNCTION);
+                    self.0.extend_from_slice(&(p.len() as u16).to_le_bytes());
+                    self.0.extend_from_slice(&p); self.0.extend_from_slice(&b.0); self.op(OP_SET_MEMBER);
+                }
+            }
+
+            let mut a = A(Vec::new());
+            a.push_i32(1); a.push_str("p1"); a.push_i32(2);
+            a.push_str("_root"); a.op(OP_GET_VAR); a.push_str("createEmptyMovieClip"); a.op(OP_CALL_METHOD); a.op(OP_POP);
+
+            for clip in ["health", "health_icon", "xpbar", "levelClassMod", "crosshairs", "MissionNotifications"] {
+                a.init_obj(&["p1"], clip);
+            }
+            a.init_obj(&["p1", "crosshairs"], "outer");
+            a.init_obj(&["p1"], "xp");
+            a.set_i32(&["p1", "xp"], "_totalframes", 38);
+            a.set_i32(&["p1", "xp"], "_currentframe", 6);
+            a.attach_recorder(&["p1", "xp"], "gotoAndPlay", "playFrame");
+            a.attach_recorder(&["p1", "xp"], "gotoAndStop", "stopFrame");
+            a.init_obj(&["p1", "xp"], "xp");
+            a.set_str(&["p1", "xp", "xp"], "_name", "xp");
+            a.init_obj(&["p1", "xp", "xp"], "xp");
+
+            a.init_obj(&["p1"], "init");
+            a.set_i32(&["p1", "init"], "_totalframes", 918);
+            a.set_i32(&["p1", "init"], "_currentframe", 2);
+            a.attach_recorder(&["p1", "init"], "gotoAndPlay", "playFrame");
+            a.attach_recorder(&["p1", "init"], "gotoAndStop", "stopFrame");
+            a.init_obj(&["p1", "init"], "titleText");
+            a.init_obj(&["p1", "init", "titleText"], "text");
+            a.op(OP_END);
+
+            let mut tags = Vec::new();
+            tags.extend_from_slice(&((9u16 << 6) | 3).to_le_bytes());
+            tags.extend_from_slice(&[0u8, 0, 0]);
+            tags.extend_from_slice(&((12u16 << 6) | 0x3F).to_le_bytes());
+            tags.extend_from_slice(&(a.0.len() as u32).to_le_bytes());
+            tags.extend_from_slice(&a.0);
+            tags.extend_from_slice(&(1u16 << 6).to_le_bytes());
+            tags.extend_from_slice(&0u16.to_le_bytes());
+
+            let mut body = Vec::new();
+            body.push(0x00);
+            body.extend_from_slice(&(24u16 << 8).to_le_bytes());
+            body.extend_from_slice(&1u16.to_le_bytes());
+            body.extend_from_slice(&tags);
+
+            let total_len = (8 + body.len()) as u32;
+            let mut out = Vec::with_capacity(total_len as usize);
+            out.extend_from_slice(b"FWS"); out.push(8);
+            out.extend_from_slice(&total_len.to_le_bytes()); out.extend_from_slice(&body);
+            out
+        };
+
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&ow_ui::movie::MovieDescriptor::new("UI_HUD/HUD_xp_bootup_fix.swf", swf))
+            .unwrap();
+        let mut driver = Bl2HudDriver::new(handle);
+        driver.set_apply_3d_turn(false);
+
+        // 1. Pre-ECHO hidden -> start `Health` bootup while `hud_booted` flips `true`.
+        let mut state = Bl2HudState::default().with_hud_booted(false);
+        assert!(driver.tick(&mut player, &state, 1.0 / 24.0).unwrap());
+        state.hud_booted = true;
+        state.hud_bootup = Some(HudBootupHudState::for_module(HudBootupModule::Health, 1));
+        assert!(driver.sync_after_advance(&mut player, &state, 1.0 / 24.0).unwrap());
+        assert_eq!(
+            player.get_variable(handle, "p1.init.playFrame").unwrap(),
+            AsValue::String("health".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.health._visible").unwrap(),
+            AsValue::Bool(false),
+            "p1.health must stay hidden while p1.init health bootup is in flight"
+        );
+
+        // Simulate `p1.init` stuck on Frame 2 (start_frame) for 0.30 s -> anti-stall kicks to Frame 3!
+        assert!(driver.sync_after_advance(&mut player, &state, 0.30).unwrap());
+        assert_eq!(
+            player.get_variable(handle, "p1.init.playFrame").unwrap(),
+            AsValue::Number(3.0),
+            "p1.init stalled on Frame 2 must kick forward to Frame 3"
+        );
+
+        // Advance past F368 -> clean completion restores all HUD chrome including health_icon.
+        player.set_variable(handle, "p1.init._currentframe", AsValue::Number(368.0)).unwrap();
+        assert!(driver.sync_after_advance(&mut player, &state, 0.10).unwrap());
+        assert!(!driver.is_health_bootup_playing());
+        assert_eq!(player.get_variable(handle, "p1.health._visible").unwrap(), AsValue::Bool(true));
+        assert_eq!(player.get_variable(handle, "p1.health_icon._visible").unwrap(), AsValue::Bool(true));
+
+        // 2. Native 38-frame `p1.xp` trigger: starts at Frame 6 (elastic 140% pure-white pop-in).
+        state.hud_bootup = None;
+        state.xp_popups = vec![(250, 0.0)];
+        assert!(driver.sync_after_advance(&mut player, &state, 1.0 / 24.0).unwrap());
+        assert_eq!(
+            player.get_variable(handle, "p1.xp.playFrame").unwrap(),
+            AsValue::Number(6.0),
+            "38-frame native p1.xp must launch at Frame 6 for pure-white elastic pop-in"
+        );
+        let html = match player.get_variable(handle, "p1.xp.xp.xp.htmlText").unwrap() {
+            AsValue::String(s) => s,
+            other => panic!("expected htmlText String, got {other:?}"),
+        };
+        assert!(html.contains("leading=\"6\"") && html.contains("size=\"21\"") && html.contains("250xp"), "got {html}");
+
+        // Stalled on Frame 6 after 0.15 s -> kicks once to Frame 7 so it never freezes.
+        assert!(driver.sync_after_advance(&mut player, &state, 0.15).unwrap());
+        assert_eq!(
+            player.get_variable(handle, "p1.xp.playFrame").unwrap(),
+            AsValue::Number(7.0),
+            "stalled p1.xp on Frame 6 must kick once to Frame 7"
+        );
+
+        // Back-to-back identical 250xp kill (queue count rises from 1 -> 2 at age 0.0) re-triggers cleanly.
+        player.set_variable(handle, "p1.xp.playFrame", AsValue::Undefined).unwrap();
+        state.xp_popups = vec![(250, 0.0), (250, 0.02)];
+        assert!(driver.sync_after_advance(&mut player, &state, 1.0 / 24.0).unwrap());
+        assert_eq!(
+            player.get_variable(handle, "p1.xp.playFrame").unwrap(),
+            AsValue::Number(6.0),
+            "back-to-back identical-XP kill must retrigger p1.xp cleanly"
+        );
+
+        // Once p1.xp advances to Frame 15 and then wraps past F38 back to Frame 1, it hides immediately.
+        player.set_variable(handle, "p1.xp._currentframe", AsValue::Number(15.0)).unwrap();
+        assert!(driver.sync_after_advance(&mut player, &state, 0.20).unwrap());
+        assert_eq!(player.get_variable(handle, "p1.xp._visible").unwrap(), AsValue::Bool(true));
+        player.set_variable(handle, "p1.xp._currentframe", AsValue::Number(1.0)).unwrap();
+        state.xp_popups.clear();
+        assert!(driver.sync_after_advance(&mut player, &state, 0.10).unwrap());
+        assert_eq!(
+            player.get_variable(handle, "p1.xp._visible").unwrap(),
+            AsValue::Bool(false),
+            "p1.xp must hide immediately upon wrapping back to Frame 1"
         );
     }
 }
