@@ -965,7 +965,8 @@ fn synthetic_southern_shelf_progression_invariants() {
         MissionSaveStatus::Active
     );
 
-    // Path B: Clearing Bandits BEFORE talking to Hammerlock also triggers eye-repair cleanly once.
+    // Path B: Clearing Bandits BEFORE talking to Hammerlock keeps Claptrap blinded until
+    // the player actually talks to Hammerlock, which then triggers eye-repair cleanly once.
     let mut doors_b = make_doors();
     let mut ch2_b = EarlyCampaignController::for_map(
         "SouthernShelf_P",
@@ -985,6 +986,21 @@ fn synthetic_southern_shelf_progression_invariants() {
         let _ = ch2_b.apply_weapon_damage_at(pos, 55.0, 500.0, &mut doors_b);
     }
     assert!(ch2_b.save_state().has_story_flag(FLAG_LIARS_BERG_CLEARED));
+    assert!(
+        !ch2_b.save_state().has_story_flag(FLAG_HAMMERLOCK_MET),
+        "clearing bandits alone must not mark Hammerlock met before speaking with him"
+    );
+    assert!(
+        ch2_b.is_claptrap_blinded(),
+        "Claptrap must stay blinded across Liar's Berg combat until Sir Hammerlock repairs his eye"
+    );
+    let _ = ch2_b
+        .interact(
+            [syn_hammerlock[0] - 45.0, syn_hammerlock[1], syn_hammerlock[2]],
+            [1.0, 0.0, 0.0],
+            &mut doors_b,
+        )
+        .expect("interact with Sir Hammerlock after clearing bandits");
     assert!(ch2_b.save_state().has_story_flag(FLAG_HAMMERLOCK_MET));
     assert!(!ch2_b.is_claptrap_blinded());
     let f_b1 = ch2_b.step(0.05, origin, 0.0, &mut doors_b);

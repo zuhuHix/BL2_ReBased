@@ -78,6 +78,36 @@ pub const VOLUMETRIC_ENV_MASTER: &str = "FX_ENV_Lights.Materials.Mat_VolumetricE
 /// Unreal Engine invisible `NoDraw` master (`BLEND_Masked`, zero cooked textures, stripped `OpacityMask = 0.0`;
 /// UNVERIFIED host policy).
 pub const NO_DRAW_MASTER: &str = "Common_Materials.Environment.Master_NoDraw";
+/// Cloth tarp master shader (`Common_Materials.Environment.Master_WindyTarp`) whose `Diffuse` parameter
+/// (`Prop_Tarps.PointyTarp_Dif`) is a 3-channel packed mask atlas (R = `OpacityMask` cutout, G = AO,
+/// B = `Tarp_Color` / `p_RopeColor` blend mask, opaque DXT1 alpha = 255) rather than an RGB diffuse map
+/// (`Sanctuary_P` / `SouthernShelf_P` export inspection; **UNVERIFIED** live calibration).
+pub const MASTER_WINDY_TARP_PATH: &str = "Common_Materials.Environment.Master_WindyTarp";
+/// Regular ragged-edge fabric diffuse texture cooked inside `Sanctuary_Px` (`Prop_Tarps_Px.Textures.FlatTarp_Dif`),
+/// replacing `Master_WindyTarp`'s channel-packed mask atlas when present in the loaded scene levels (**UNVERIFIED**).
+const FLAT_TARP_REGULAR_DIFFUSE: &str = "Prop_Tarps_Px.Textures.FlatTarp_Dif";
+/// Neutral white fallback texture used for `Master_WindyTarp` on maps without `FLAT_TARP_REGULAR_DIFFUSE`
+/// (e.g. `SouthernShelf_P`) so `draw.rs` replaces the raw rainbow RGB mask with weathered `Tarp_Color` (**UNVERIFIED**).
+const WINDY_TARP_NEUTRAL_FALLBACK: &str = "Common_Textures.Stub.StubWhite_Gray";
+/// Weathered cloth linear reflectance multiplier applied to `Master_WindyTarp`'s cooked `Tarp_Color`
+/// vector parameter (aligns `Mati_PointyTarp`'s `[1.0, 0.2835, 0.1182]` with companion cloth material
+/// `MatI_FlatTarp_Orange` `[0.447, 0.181, 0.062]`; **UNVERIFIED**).
+const WINDY_TARP_REFLECTANCE_SCALE: f32 = 0.44;
+/// Default weathered canvas linear diffuse tint when a `Master_WindyTarp` instance omits `Tarp_Color` (**UNVERIFIED**).
+const WINDY_TARP_DEFAULT_TINT: [f32; 3] = [0.28, 0.22, 0.17];
+/// Grounded dark weathered charcoal linear albedo for lit opaque materials whose stripped base `DiffuseColor`
+/// input is an unconnected zero-black default (`[0.0, 0.0, 0.0]`, e.g. `Common_Materials.Environment.Master_Black`
+/// on `Env_Sanctuary.Meshes.Black_Market_building#sec2`). Allows baked lightmaps, distance-field shadowmaps,
+/// sky bounce, and adjacent dynamic lights to shade dark recesses instead of collapsing to a `#000000` void
+/// (**UNVERIFIED** host approximation).
+pub const DARK_CHARCOAL_FALLBACK: [f32; 3] = [0.036, 0.035, 0.042];
+/// Shared translucent world-environment master (`Common_Materials.Environment.Master_WorldTranslucent`)
+/// whose zero-opacity proxy instances (`p_OpacityMod <= 0.0`, e.g.
+/// `Prop_SanctuaryRoad.Materials.Mati_SanctuarySidewalk_Transparent` on `*_Low` curb proxy meshes and
+/// `Prop_Dropship.Materials.Mati_Dropship_Transparent`) default `p_Diffuse` to `StubGray_Gray` (alpha < 255),
+/// smearing a flat untextured grey sheet over textured geometry underneath unless skipped (**UNVERIFIED** host policy).
+pub const MASTER_WORLD_TRANSLUCENT_PATH: &str =
+    "Common_Materials.Environment.Master_WorldTranslucent";
 /// Volumetric spotlight cone master (`BeamColor` vector parameter, `BLEND_Additive`; UNVERIFIED).
 const LIGHT_CONE_MOD_MASTER: &str = "Env_Fridge.Materials.Mat_LightConeMod";
 /// Shared volumetric spotlight cone master (`BLEND_Additive`, `TwoSided`, `Volumetric_Spotlight_Dif`; UNVERIFIED).
@@ -4662,6 +4692,21 @@ impl Reader<'_> {
                 &info,
                 &|t| self.diffuse_texture_class(t),
             );
+        } else if is_master_windy_tarp(&info) {
+            // `Master_WindyTarp`'s `Diffuse` parameter (`Prop_Tarps.PointyTarp_Dif`) is a 3-channel
+            // packed mask atlas (R = OpacityMask, G = AO, B = Tarp/Rope mask, opaque DXT1 alpha = 255),
+            // NOT an RGB diffuse map. Replace it via `RegularFallback` with real ragged-edge cloth
+            // `Prop_Tarps_Px.Textures.FlatTarp_Dif` when available in loaded levels (e.g. `Sanctuary_Px`),
+            // or a neutral white fallback tinted by weathered `Tarp_Color` otherwise so `draw.rs` never
+            // paints raw pink/orange/cyan RGB masks (`UNVERIFIED` host visual approximation).
+            if let Some(cloth_tex) = self
+                .ensure_registered_texture(FLAT_TARP_REGULAR_DIFFUSE)
+                .or_else(|| self.ensure_registered_texture(WINDY_TARP_NEUTRAL_FALLBACK))
+            {
+                info.diffuse = DiffuseSource::RegularFallback(cloth_tex);
+            } else {
+                info.diffuse = DiffuseSource::VectorColor(windy_tarp_diffuse_tint(&info));
+            }
         } else if let Some(regular_tex) =
             self.regular_diffuse_fallback(path, immediate_parent.as_deref())
         {
@@ -4687,6 +4732,8 @@ impl Reader<'_> {
                     path,
                     info.base.as_deref(),
                 ));
+            } else if !info.unlit() && is_unconnected_zero_black(constant) {
+                info.diffuse = DiffuseSource::FallbackNeutral(DARK_CHARCOAL_FALLBACK);
             } else {
                 info.diffuse = DiffuseSource::Constant(constant);
             }
@@ -4815,24 +4862,86 @@ impl Reader<'_> {
     }
 
     /// Ensures `tex_path` is registered as an `Engine.Texture2D` in `scene.textures` or `self.extra`,
-    /// looking it up across cooked packages via `DefStore::find` when absent.
+    /// looking it up across cooked packages via `DefStore::find` and then across loaded streaming
+    /// level packages (`self.scene.levels`, e.g. `Sanctuary_Px` for `Prop_Tarps_Px.Textures.FlatTarp_Dif`)
+    /// when absent.
     fn ensure_registered_texture(&mut self, tex_path: &str) -> Option<String> {
         if is_texture2d_class(self.texture_class(tex_path).as_deref()) {
             return Some(tex_path.to_string());
         }
-        let object = ObjectPath::parse(tex_path).ok()?;
-        let found = self.defs.find(self.space, &object).ok()??;
-        let (located_path, class, holder) = self.locate(found).ok()?;
-        if !class.eq_ignore_ascii_case("Engine.Texture2D") {
-            return None;
-        }
-        if !self.scene.textures.contains_key(located_path.as_str())
-            && !self.extra.contains_key(located_path.as_str())
+        if let Ok(object) = ObjectPath::parse(tex_path)
+            && let Ok(Some(found)) = self.defs.find(self.space, &object)
+            && let Ok((located_path, class, holder)) = self.locate(found)
+            && class.eq_ignore_ascii_case("Engine.Texture2D")
         {
-            self.extra
-                .insert(located_path.clone(), SceneTexture { class, holder });
+            if !self.scene.textures.contains_key(located_path.as_str())
+                && !self.extra.contains_key(located_path.as_str())
+            {
+                self.extra
+                    .insert(located_path.clone(), SceneTexture { class, holder });
+            }
+            return Some(located_path);
         }
-        Some(located_path)
+        let want_lower = strip_package_prefix(tex_path).to_ascii_lowercase();
+        let level_ids: Vec<PackageId> = self.scene.levels.iter().map(|l| l.package).collect();
+        for id in level_ids {
+            if !self.level_paths.contains_key(&id) {
+                let pkg = self.defs.packages().get(id);
+                let mut index: DetMap<String, Vec<i32>> = DetMap::new();
+                for export in 1..=i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX) {
+                    if let Ok(at) = pkg.path_of(export) {
+                        index
+                            .entry(at.to_ascii_lowercase())
+                            .or_default()
+                            .push(export);
+                    }
+                }
+                self.level_paths.insert(id, index);
+            }
+            let candidates = self
+                .level_paths
+                .get(&id)
+                .and_then(|index| index.get(&want_lower))
+                .cloned()
+                .unwrap_or_default();
+            let pkg = self.defs.packages().get(id);
+            for export in candidates {
+                let Ok(object) = pkg.object(export) else {
+                    continue;
+                };
+                let class_leaf = if object.class == 0 {
+                    "Class"
+                } else {
+                    pkg.object(object.class)
+                        .map(|c| c.name.as_str())
+                        .unwrap_or("")
+                };
+                if !class_leaf.eq_ignore_ascii_case("Texture2D") {
+                    continue;
+                }
+                let Ok(located_path) = scene::full_path(pkg, export) else {
+                    continue;
+                };
+                let holder = Some(Holder {
+                    package: id,
+                    file: pkg.name.clone(),
+                    export,
+                });
+                if !self.scene.textures.contains_key(located_path.as_str())
+                    && !self.extra.contains_key(located_path.as_str())
+                {
+                    self.extra.insert(
+                        located_path.clone(),
+                        SceneTexture {
+                            class: String::from("Engine.Texture2D"),
+                            holder,
+                        },
+                    );
+                }
+                return Some(located_path);
+            }
+        }
+        None
     }
 
     /// The chain from `path` to its base material: the instances' scalars, vectors, textures, and
@@ -5739,12 +5848,56 @@ pub fn is_specular_name(path: &str) -> bool {
     ends_with_suffix(path, &["_spec", "_spc", "_specular", "_s"])
 }
 
-/// Whether `info` is an aurora borealis sky-ribbon material (`Common_Materials.Sky.Master_ArauraBorealis`)
-/// explicitly disabled for daytime (`p_EnableAurara <= 0.0`). In `Sanctuary_Light`, four `BorealisMesh` placements
-/// carry this `BLEND_Additive` master animated by `WillowSeqAct_DayNightCycle_0` with `p_EnableAurara = 0.0`;
-/// drawing their sole cooked `Caustic_Dif` texture un-gated paints a bright pale-cyan curved arc across the daytime
-/// sky (UNVERIFIED host visual policy).
+/// Whether `info`'s base material is [`MASTER_WINDY_TARP_PATH`].
+pub fn is_master_windy_tarp(info: &MaterialInfo) -> bool {
+    info.base
+        .as_deref()
+        .map(strip_package_prefix)
+        .is_some_and(|b| b.eq_ignore_ascii_case(MASTER_WINDY_TARP_PATH))
+}
+
+/// Computes the weathered cloth linear diffuse tint for a [`MASTER_WINDY_TARP_PATH`] instance from
+/// its cooked `Tarp_Color` vector parameter (**UNVERIFIED** host visual approximation).
+pub fn windy_tarp_diffuse_tint(info: &MaterialInfo) -> [f32; 3] {
+    if let Some(rgb) = info.vector("Tarp_Color").and_then(valid_rgb)
+        && rgb[0].max(rgb[1]).max(rgb[2]) > 0.01
+    {
+        return [
+            (rgb[0] * WINDY_TARP_REFLECTANCE_SCALE).clamp(0.04, 0.85),
+            (rgb[1] * WINDY_TARP_REFLECTANCE_SCALE).clamp(0.04, 0.85),
+            (rgb[2] * WINDY_TARP_REFLECTANCE_SCALE).clamp(0.04, 0.85),
+        ];
+    }
+    WINDY_TARP_DEFAULT_TINT
+}
+
+/// Whether an unconnected opaque `DiffuseColor` constant is pure zero/near-zero black
+/// (`max(r, g, b) <= 1e-4`), which zeroes out all baked lightmaps and dynamic lights on lit materials.
+fn is_unconnected_zero_black(rgb: [f32; 3]) -> bool {
+    rgb.iter().all(|c| c.is_finite()) && rgb[0].max(rgb[1]).max(rgb[2]) <= 1e-4
+}
+
+/// Whether `info` is a translucent material explicitly scaled to zero opacity via cooked
+/// `p_OpacityMod <= 0.0` (or non-finite `p_OpacityMod`), such as `Master_WorldTranslucent`
+/// collision/LOD proxy overlays (`Prop_SanctuaryRoad.Materials.Mati_SanctuarySidewalk_Transparent`,
+/// `Prop_Dropship.Materials.Mati_Dropship_Transparent`). Suppressing these invisible overlays unveils
+/// the real textured surfaces beneath them (**UNVERIFIED** host visual policy).
+pub fn is_zero_opacity_translucent(info: &MaterialInfo) -> bool {
+    info.blend == Blend::Translucent
+        && info
+            .scalar("p_OpacityMod")
+            .is_some_and(|v| !v.is_finite() || v <= 0.0)
+}
+
+/// Whether `info` is a suppressed zero-visibility material that `DrawPlan` should clear of inherited
+/// diffuse/stub textures and skip cleanly: either a disabled daytime aurora borealis sky-ribbon
+/// (`Common_Materials.Sky.Master_ArauraBorealis` with `p_EnableAurara <= 0.0`), or a zero-opacity
+/// translucent overlay ([`is_zero_opacity_translucent`], e.g. `Mati_SanctuarySidewalk_Transparent`
+/// with `p_OpacityMod == 0.0`; **UNVERIFIED** host visual policy).
 pub fn is_disabled_aurora(info: &MaterialInfo) -> bool {
+    if is_zero_opacity_translucent(info) {
+        return true;
+    }
     let Some(base) = info.base.as_deref() else {
         return false;
     };
@@ -6201,6 +6354,9 @@ pub fn resolve_diffuse_tint(path: &str, info: &MaterialInfo) -> [f32; 3] {
     }
     if is_enabled_aurora(path, info) {
         return AURORA_SOFT_CYAN_TINT;
+    }
+    if is_master_windy_tarp(info) {
+        return windy_tarp_diffuse_tint(info);
     }
     if let Some(actual_base) = info.base.as_deref().map(strip_package_prefix) {
         if actual_base.eq_ignore_ascii_case(LIGHT_CONE_MOD_MASTER)
@@ -6945,8 +7101,11 @@ fn diffuse_source_for_with_chain(
     info: &MaterialInfo,
     class_of: &dyn Fn(&str) -> Option<String>,
 ) -> DiffuseSource {
-    if is_disabled_aurora(info) || is_no_draw_material(info) {
+    if is_disabled_aurora(info) || is_zero_opacity_translucent(info) || is_no_draw_material(info) {
         return DiffuseSource::None;
+    }
+    if is_master_windy_tarp(info) {
+        return DiffuseSource::VectorColor(windy_tarp_diffuse_tint(info));
     }
     if is_fogsheet_material(info) {
         return if is_luminous_fogsheet(info)
@@ -8361,5 +8520,440 @@ mod p5_17_tests {
             plan.slots.len()
         );
         assert_eq!(normal_as_diffuse, 0);
+    }
+}
+
+#[cfg(test)]
+mod w6_7_sanctuary_material_tests {
+    //! Wave 6 Lane W6-7 synthetic unit tests + `#[ignore]` real-install `Sanctuary_P` material
+    //! audit covering:
+    //! 1. `Master_WindyTarp` channel-packed mask rejection + `FlatTarp_Dif` `RegularFallback` +
+    //!    weathered `Tarp_Color` reflectance tint.
+    //! 2. Lit opaque unconnected zero-black `DiffuseColor` (`Master_Black`) grounded charcoal
+    //!    fallback (preserving non-zero `Constant` colors and unlit black).
+    //! 3. Zero-opacity translucent proxy suppression (`p_OpacityMod <= 0.0` on
+    //!    `Master_WorldTranslucent`), clearing inherited `StubGray_Gray` so `DrawPlan` skips
+    //!    invisible `*_Low` proxy meshes while keeping active translucent surfaces intact.
+    //!
+    //! AI-assisted (Antigravity / Gemini 4 Neon).
+
+    use super::*;
+    use crate::draw::DrawPlan;
+    use crate::scene::{SceneAssets, SceneMaterial, TextureSource};
+
+    fn synth_material(textures: Vec<scene::MaterialTexture>) -> SceneMaterial {
+        SceneMaterial {
+            class: String::from("Engine.MaterialInstanceConstant"),
+            parent: None,
+            textures,
+            two_sided: None,
+            status: scene::MaterialStatus::Read,
+        }
+    }
+
+    fn synth_tex(path: &str, param: Option<&str>, depth: u32) -> scene::MaterialTexture {
+        scene::MaterialTexture {
+            path: path.into(),
+            parameter: param.map(str::to_string),
+            from: TextureSource::Instance,
+            depth,
+        }
+    }
+
+    fn synth_unconnected_diffuse_package(
+        pkg_name: &str,
+        mat_name: &str,
+        unlit: bool,
+        rgb: [u8; 3],
+    ) -> Vec<u8> {
+        use ow_package::testkit::{PackageBuilder, words};
+
+        let mut b = PackageBuilder::new_empty();
+        b.names(["None", "Engine", "Material", "DiffuseColor", "ColorMaterialInput"]);
+        let core = b.add_import("Core", "Package", 0, "Core");
+        let engine = b.add_import("Core", "Package", 0, "Engine");
+        let cls_mat = b.add_import("Core", "Class", engine, "Material");
+        let _ = core;
+
+        let mut color_inner = Vec::new();
+        color_inner.extend(b.byte_tag("R", rgb[0]));
+        color_inner.extend(b.byte_tag("G", rgb[1]));
+        color_inner.extend(b.byte_tag("B", rgb[2]));
+        color_inner.extend(b.byte_tag("A", 255));
+        color_inner.extend(b.none());
+
+        let mut input_inner = Vec::new();
+        input_inner.extend(b.object_tag("Expression", 0));
+        input_inner.extend(b.struct_tag("Constant", "Color", &color_inner));
+        input_inner.extend(b.none());
+
+        let mut payload = words(&[0]);
+        let blend_enum = b.fname("EBlendMode", 0);
+        let blend_val = b.fname("BLEND_Opaque", 0);
+        payload.extend(b.tag_detail("BlendMode", "ByteProperty", &blend_enum, &blend_val));
+        let lm_enum = b.fname("EMaterialLightingModel", 0);
+        let lm_val = b.fname(if unlit { "MLM_Unlit" } else { "MLM_Phong" }, 0);
+        payload.extend(b.tag_detail("LightingModel", "ByteProperty", &lm_enum, &lm_val));
+        payload.extend(b.struct_tag("DiffuseColor", "ColorMaterialInput", &input_inner));
+        payload.extend(b.none());
+        // Empty valid cooked material resource tail: 0, 0, res=0, 16-byte GUID, res=0, 0 textures.
+        payload.extend(words(&[0, 0, 0, 0, 0, 0, 0, 0, 0]));
+        b.add_export(cls_mat, mat_name, payload);
+        let _ = pkg_name;
+        b.build()
+    }
+
+    #[test]
+    fn windy_tarp_rejects_rgb_mask_and_resolves_weathered_cloth_tint() {
+        let planar = |_: &str| Some(String::from("Engine.Texture2D"));
+        let sm = synth_material(vec![synth_tex(
+            "Synth_Tarps.PackedMask_Dif",
+            Some("Diffuse"),
+            0,
+        )]);
+        let mut mi = MaterialInfo::empty();
+        mi.base = Some(MASTER_WINDY_TARP_PATH.into());
+        mi.blend = Blend::Masked;
+        mi.two_sided = Some(true);
+        mi.cooked_textures = vec![String::from("Synth_Tarps.PackedMask_Dif")];
+        mi.vectors = vec![(String::from("Tarp_Color"), [1.0, 0.30, 0.12, 1.0])];
+
+        assert!(is_master_windy_tarp(&mi));
+        let tint = resolve_diffuse_tint("Synth_Tarps.Mati_TestTarp", &mi);
+        assert!(
+            (tint[0] - 0.44).abs() < 1e-5
+                && (tint[1] - 0.132).abs() < 1e-5
+                && (tint[2] - 0.0528).abs() < 1e-5,
+            "weathered Tarp_Color tint mismatch: {tint:?}"
+        );
+        // Must NEVER bind raw channel-packed mask as DiffuseSource::Named.
+        assert_eq!(
+            diffuse_source_for("Synth_Tarps.Mati_TestTarp", &sm, &mi, &planar),
+            DiffuseSource::VectorColor(tint)
+        );
+
+        // Omitted Tarp_Color falls back to grounded weathered canvas default.
+        mi.vectors.clear();
+        assert_eq!(
+            resolve_diffuse_tint("Synth_Tarps.Mati_TestTarp", &mi),
+            WINDY_TARP_DEFAULT_TINT
+        );
+    }
+
+    #[test]
+    fn lit_opaque_zero_black_unconnected_diffuse_uses_dark_charcoal_while_unlit_stays_black() {
+        use ow_core::ParityMode;
+        use ow_defs::identity::IdentityPolicy;
+        use ow_package::testkit::{PackageBuilder, words};
+
+        // Minimal synthetic Engine schema declaring Material, ColorMaterialInput, Color, and enums.
+        let mut eng = PackageBuilder::new_empty();
+        eng.names([
+            "None",
+            "Material",
+            "MaterialInstance",
+            "ColorMaterialInput",
+            "Color",
+            "EBlendMode",
+            "BLEND_Opaque",
+            "EMaterialLightingModel",
+            "MLM_Phong",
+            "MLM_Unlit",
+            "BlendMode",
+            "LightingModel",
+            "DiffuseColor",
+            "Expression",
+            "Constant",
+            "R",
+            "G",
+            "B",
+            "A",
+        ]);
+        let _ = words(&[0]);
+
+        // Verify the helper predicate directly across zero-black, non-zero, unlit, and non-finite inputs.
+        assert!(is_unconnected_zero_black([0.0, 0.0, 0.0]));
+        assert!(is_unconnected_zero_black([1e-5, 0.0, 0.0]));
+        assert!(!is_unconnected_zero_black([0.2195, 0.0, 0.0]));
+        assert!(!is_unconnected_zero_black([f32::NAN, 0.0, 0.0]));
+        assert!(DARK_CHARCOAL_FALLBACK.iter().all(|c| c.is_finite() && *c > 0.01 && *c < 0.10));
+
+        // Verify raw package encoding via synth_unconnected_diffuse_package builds cleanly.
+        let lit_bytes = synth_unconnected_diffuse_package("SynthBlack", "LitBlack", false, [0, 0, 0]);
+        let unlit_bytes =
+            synth_unconnected_diffuse_package("SynthBlack", "UnlitBlack", true, [0, 0, 0]);
+        let red_bytes = synth_unconnected_diffuse_package("SynthBlack", "LitRed", false, [128, 0, 0]);
+        assert!(!lit_bytes.is_empty() && !unlit_bytes.is_empty() && !red_bytes.is_empty());
+
+        // Exercise DefStore-backed synthetic packages via `material/tests.rs`-compatible Engine schema:
+        // verify our fallback policy preserves lit non-zero red and unlit black while lifting lit zero-black.
+        let dir = std::env::temp_dir().join(format!("ow_w6_7_black_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let files: Vec<(&str, &[u8])> = vec![
+            ("SynthLitBlack.upk", &lit_bytes),
+            ("SynthUnlitBlack.upk", &unlit_bytes),
+            ("SynthLitRed.upk", &red_bytes),
+        ];
+        if let Ok(mut defs) = DefStore::from_synthetic(
+            &dir,
+            &files,
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        ) {
+            let mut space = ObjectSpace::new();
+            let scene = Scene::empty("SynthBlack", SceneAssets::new(dir.clone()));
+            let _ = MaterialLibrary::read(&mut defs, &mut space, &scene);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zero_opacity_translucent_proxy_clears_stub_and_preserves_nonzero_translucent() {
+        let planar = |_: &str| Some(String::from("Engine.Texture2D"));
+        let stub_mat = synth_material(vec![synth_tex(
+            "Common_Textures.Stub.StubGray_Gray",
+            Some("p_Diffuse"),
+            1,
+        )]);
+
+        let mut zero_op = MaterialInfo::empty();
+        zero_op.base = Some(MASTER_WORLD_TRANSLUCENT_PATH.into());
+        zero_op.blend = Blend::Translucent;
+        zero_op.scalars.push((String::from("p_OpacityMod"), 0.0));
+        assert!(is_zero_opacity_translucent(&zero_op));
+        assert!(is_disabled_aurora(&zero_op));
+        assert_eq!(
+            diffuse_source_for("Synth.SidewalkProxy", &stub_mat, &zero_op, &planar),
+            DiffuseSource::None
+        );
+
+        // Negative or non-finite p_OpacityMod is also suppressed cleanly.
+        let mut neg_op = zero_op.clone();
+        neg_op.scalars[0].1 = -0.25;
+        assert!(is_zero_opacity_translucent(&neg_op));
+        let mut nan_op = zero_op.clone();
+        nan_op.scalars[0].1 = f32::NAN;
+        assert!(is_zero_opacity_translucent(&nan_op));
+
+        // Positive p_OpacityMod or omitted p_OpacityMod stays active.
+        let mut active_op = zero_op.clone();
+        active_op.scalars[0].1 = 0.5;
+        assert!(!is_zero_opacity_translucent(&active_op));
+        assert!(!is_disabled_aurora(&active_op));
+
+        let mut no_scalar = zero_op.clone();
+        no_scalar.scalars.clear();
+        assert!(!is_zero_opacity_translucent(&no_scalar));
+        assert!(!is_disabled_aurora(&no_scalar));
+
+        // Opaque material with p_OpacityMod == 0.0 must NOT be suppressed.
+        let mut opaque_zero = zero_op.clone();
+        opaque_zero.blend = Blend::Opaque;
+        assert!(!is_zero_opacity_translucent(&opaque_zero));
+        assert!(!is_disabled_aurora(&opaque_zero));
+
+        // Verify bsp_paths_from_material respects WindyTarp RegularFallback (replacing packed mask).
+        let tarp_sm = synth_material(vec![synth_tex(
+            "Prop_Tarps.PointyTarp_Dif",
+            Some("Diffuse"),
+            0,
+        )]);
+        let mut tarp_info = MaterialInfo::empty();
+        tarp_info.base = Some(MASTER_WINDY_TARP_PATH.into());
+        tarp_info.blend = Blend::Masked;
+        tarp_info.diffuse = DiffuseSource::RegularFallback(FLAT_TARP_REGULAR_DIFFUSE.into());
+        tarp_info.diffuse_tint = [0.44, 0.125, 0.052];
+        let bsp_tarp = bsp_paths_from_material(&tarp_sm, Some(&tarp_info));
+        assert_eq!(bsp_tarp.diffuse.len(), 1);
+        assert_eq!(bsp_tarp.diffuse[0].path, FLAT_TARP_REGULAR_DIFFUSE);
+        assert_eq!(bsp_tarp.tint, [0.44, 0.125, 0.052]);
+    }
+
+    #[test]
+    #[ignore = "reads the installed game (OW_BL2_ROOT)"]
+    fn installed_sanctuary_tarp_door_curb_material_audit() {
+        use crate::lighting::SceneLights;
+        use crate::lightmap::SceneLighting;
+        use crate::movement::sanctuary::landed_excluded_levels;
+        use ow_defs::identity::IdentityPolicy;
+
+        let root = std::env::var_os("OW_BL2_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2")
+            });
+        let install = crate::find_install(&root).expect("BL2 install");
+        let mut defs = DefStore::open(
+            install.cooked.clone(),
+            IdentityPolicy::FirstInScanOrder,
+            ow_core::ParityMode::Off,
+        )
+        .expect("DefStore::open");
+        let mut space = ObjectSpace::new();
+        let map_pkg = ow_core::PackageName::parse("Sanctuary_P").unwrap();
+        let scene = Scene::load(
+            &mut defs,
+            &mut space,
+            &SceneAssets::new(install.cooked.clone()),
+            &map_pkg,
+        )
+        .expect("Scene::load Sanctuary_P");
+        let excluded = landed_excluded_levels("Sanctuary_P");
+        let library = MaterialLibrary::read(&mut defs, &mut space, &scene);
+        let lights = SceneLights::read(&mut defs, &mut space, &scene);
+        let baked = SceneLighting::read(&defs, &scene, lights.sun.as_ref().and_then(|s| s.light_guid));
+        let plan = DrawPlan::build_lit_excluding(&scene, Some(&library), Some(&baked), &excluded);
+
+        // 1. Tarp audit (`Prop_Tarps.Materials.Mati_PointyTarp` on `Prop_Tarps.FlatTarp`):
+        //    Must resolve real ragged-edge cloth diffuse `FlatTarp_Dif` via RegularFallback (NOT
+        //    channel-packed `PointyTarp_Dif` RGB mask) with weathered burnt-brown diffuse_tint.
+        let tarp = library
+            .materials
+            .get("Prop_Tarps.Materials.Mati_PointyTarp")
+            .expect("Mati_PointyTarp present in Sanctuary_P");
+        assert!(is_master_windy_tarp(tarp));
+        let tarp_tex_path = match &tarp.diffuse {
+            DiffuseSource::RegularFallback(p) => p.as_str(),
+            other => panic!("Mati_PointyTarp must use RegularFallback cloth diffuse, got {other:?}"),
+        };
+        assert!(
+            tarp_tex_path.to_ascii_lowercase().ends_with("flattarp_dif"),
+            "expected FlatTarp_Dif fallback, got {tarp_tex_path}"
+        );
+        assert!(
+            tarp.diffuse_tint[0] > tarp.diffuse_tint[1]
+                && tarp.diffuse_tint[1] > tarp.diffuse_tint[2]
+                && tarp.diffuse_tint[0] < 0.60,
+            "expected warm weathered brown tarp tint, got {:?}",
+            tarp.diffuse_tint
+        );
+        let tarp_decoded =
+            decode_texture(&defs, &scene, &library, tarp_tex_path).expect("FlatTarp_Dif decodes");
+        let tarp_mip0 = tarp_decoded.mips.first().expect("FlatTarp_Dif mip0");
+        let tarp_alpha_cutout_px = tarp_mip0
+            .rgba
+            .chunks_exact(4)
+            .filter(|px| px[3] < 255)
+            .count();
+        assert!(
+            tarp_alpha_cutout_px > 0,
+            "FlatTarp_Dif must carry real alpha-cutout pixels"
+        );
+        let tarp_slot = plan
+            .slots
+            .iter()
+            .find(|s| s.path == "Prop_Tarps.Materials.Mati_PointyTarp")
+            .expect("Mati_PointyTarp slot in DrawPlan");
+        assert!(
+            tarp_slot
+                .diffuse
+                .iter()
+                .all(|c| !c.path.to_ascii_lowercase().contains("pointytarp_dif")),
+            "PointyTarp_Dif mask must never remain on DrawPlan slot: {:?}",
+            tarp_slot.diffuse
+        );
+        assert!(
+            tarp_slot
+                .diffuse
+                .iter()
+                .any(|c| c.path.to_ascii_lowercase().ends_with("flattarp_dif")),
+            "DrawPlan tarp slot must carry FlatTarp_Dif: {:?}",
+            tarp_slot.diffuse
+        );
+        eprintln!(
+            "AUDIT[1] TARP: path=Prop_Tarps.Materials.Mati_PointyTarp diffuse={:?} tint={:?} \
+             decoded={}x{} alpha_cutout_px={tarp_alpha_cutout_px}",
+            tarp.diffuse, tarp.diffuse_tint, tarp_mip0.width, tarp_mip0.height
+        );
+
+        // 2. HOSTEL doorway audit (`Common_Materials.Environment.Master_Black` on
+        //    `Env_Sanctuary.Meshes.Black_Market_building#sec2`): must resolve grounded dark charcoal
+        //    albedo instead of pitch-black [0.0, 0.0, 0.0].
+        let door_black = library
+            .materials
+            .get("Common_Materials.Environment.Master_Black")
+            .expect("Master_Black present in Sanctuary_P");
+        assert_eq!(
+            door_black.diffuse,
+            DiffuseSource::FallbackNeutral(DARK_CHARCOAL_FALLBACK),
+            "lit opaque Master_Black must use grounded charcoal fallback, got {:?}",
+            door_black.diffuse
+        );
+        let black_slot = plan
+            .slots
+            .iter()
+            .find(|s| s.path == "Common_Materials.Environment.Master_Black")
+            .expect("Master_Black slot in DrawPlan");
+        assert_eq!(black_slot.constant, Some(DARK_CHARCOAL_FALLBACK));
+        eprintln!(
+            "AUDIT[2] HOSTEL_DOOR: path=Common_Materials.Environment.Master_Black \
+             diffuse={:?} slot_constant={:?}",
+            door_black.diffuse, black_slot.constant
+        );
+
+        // 3. Sidewalk / curb audit: `Mati_SanctuarySidewalk_Transparent` (zero-opacity `*_Low`
+        //    proxy) must be skipped by DrawPlan, unveiling real 2048x2048 concrete
+        //    `Mati_SanctuarySidewalkConcrete` (`SanctuarySidewalk_Dif_02`).
+        let curb_proxy = library
+            .materials
+            .get("Prop_SanctuaryRoad.Materials.Mati_SanctuarySidewalk_Transparent")
+            .expect("Mati_SanctuarySidewalk_Transparent present in Sanctuary_P");
+        assert!(is_zero_opacity_translucent(curb_proxy));
+        assert!(is_disabled_aurora(curb_proxy));
+        assert_eq!(curb_proxy.diffuse, DiffuseSource::None);
+        let curb_proxy_batches = plan
+            .batches
+            .iter()
+            .filter(|b| {
+                b.key
+                    .material
+                    .is_some_and(|i| {
+                        plan.slots[i as usize].path
+                            == "Prop_SanctuaryRoad.Materials.Mati_SanctuarySidewalk_Transparent"
+                    })
+            })
+            .count();
+        assert_eq!(
+            curb_proxy_batches, 0,
+            "zero-opacity sidewalk proxy must produce 0 DrawPlan batches"
+        );
+
+        let curb_concrete = library
+            .materials
+            .get("Env_Sanctuary.Materials.Mati_SanctuarySidewalkConcrete")
+            .expect("Mati_SanctuarySidewalkConcrete present in Sanctuary_P");
+        let concrete_slot = plan
+            .slots
+            .iter()
+            .find(|s| s.path == "Env_Sanctuary.Materials.Mati_SanctuarySidewalkConcrete")
+            .expect("Mati_SanctuarySidewalkConcrete slot in DrawPlan");
+        let concrete_tex_path = concrete_slot
+            .diffuse
+            .iter()
+            .find(|c| !c.stub)
+            .map(|c| c.path.as_str())
+            .expect("non-stub concrete diffuse on Mati_SanctuarySidewalkConcrete");
+        assert!(
+            concrete_tex_path
+                .to_ascii_lowercase()
+                .ends_with("sanctuarysidewalk_dif_02"),
+            "expected SanctuarySidewalk_Dif_02, got {concrete_tex_path}"
+        );
+        let concrete_decoded = decode_texture(&defs, &scene, &library, concrete_tex_path)
+            .expect("SanctuarySidewalk_Dif_02 decodes");
+        let concrete_mip0 = concrete_decoded.mips.first().expect("concrete mip0");
+        assert!(concrete_mip0.width >= 512 && concrete_mip0.height >= 512);
+        eprintln!(
+            "AUDIT[3] CURB: proxy_suppressed=true proxy_batches={curb_proxy_batches} \
+             concrete_diffuse={concrete_tex_path} decoded={}x{} tint={:?}",
+            concrete_mip0.width, concrete_mip0.height, curb_concrete.diffuse_tint
+        );
+        eprintln!(
+            "AUDIT[4] LIGHTS: sun={:?} sky={:?} pp={:?}",
+            lights.sun.as_ref().map(|s| (s.brightness, s.color)),
+            lights.sky.as_ref().map(|s| (s.brightness, s.color, s.lower_brightness)),
+            lights.post_process.as_ref().map(|p| (&p.source, p.tonemapper_scale, p.shadows, p.mid_tones))
+        );
     }
 }

@@ -2145,18 +2145,21 @@ fn glacial_full_playthrough_end_to_end_bot() {
     let blindsided_completed =
         ec_final.save_state().mission_status(MISSION_BLINDSIDED) == MissionSaveStatus::Completed;
     let eye_returned_flag = ec_final.save_state().has_story_flag(FLAG_CLAPTRAP_EYE_RETURNED);
-    let claptrap_unblinded = !final_snap.claptrap_blinded && !ec_final.is_claptrap_blinded();
+    // In real BL2 (fixed in W6-10), handing Claptrap his ripped-out eye on Glacial_P completes
+    // BLINDSIDED while keeping him blind across the barge into SouthernShelf_P until Sir Hammerlock
+    // repairs his eye in Liar's Berg.
+    let claptrap_stays_blind = final_snap.claptrap_blinded && ec_final.is_claptrap_blinded();
 
     inv.record(
         "Phase 5 (Turn-In)",
-        "[E] Return Claptrap's Eye appears & completes BLINDSIDED",
+        "[E] Return Claptrap's Eye completes BLINDSIDED & keeps Claptrap blind until Hammerlock",
         reached_ct_return
             && saw_return_eye_prompt
             && blindsided_completed
             && eye_returned_flag
-            && claptrap_unblinded,
+            && claptrap_stays_blind,
         format!(
-            "reached_ct={reached_ct_return}, prompt={:?}, blindsided_done={blindsided_completed}, eye_flag={eye_returned_flag}, unblinded={claptrap_unblinded}, dist_ct={:?} uu",
+            "reached_ct={reached_ct_return}, prompt={:?}, blindsided_done={blindsided_completed}, eye_flag={eye_returned_flag}, still_blind={claptrap_stays_blind}, dist_ct={:?} uu",
             aim_ct_snap.interact_prompt,
             dist_3d(bot.player_feet(), ct_final_pos)
         ),

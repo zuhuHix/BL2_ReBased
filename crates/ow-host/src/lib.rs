@@ -19,6 +19,7 @@ pub mod gear_visuals;
 pub mod gpu;
 pub mod loading_screen;
 pub mod sim;
+pub mod startup_intro;
 pub mod stats;
 pub mod ui;
 pub mod terrain_draw;

@@ -290,6 +290,33 @@ pub enum ProjectileKind {
     SplitChild,
 }
 
+/// Visual rendering archetype derived from a live [`ActiveProjectile`] so `vfx.rs` / `play/drawer.rs`
+/// can render distinct glowing projectile cores, exhaust ribbons, and smoke/elemental trails for
+/// Torgue gyrojets, rockets, thrown Tediore guns, E-Tech/elemental plasma bolts, and normal bullets
+/// (`UNVERIFIED` host visual classification).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProjectileVisualStyle {
+    /// Accelerating or explosive Torgue-style gyrojet (`LightBullet` / `SplitChild` with `air_friction < 0`
+    /// or `DamageElement::Explosive`): fiery yellow-orange glowing core + exhaust ribbon + smoke puffs.
+    TorgueGyrojet,
+    /// Dedicated launcher warhead (`ProjectileKind::Rocket`).
+    Rocket,
+    /// Tumbling Tediore reload-thrown weapon (`ProjectileKind::ThrownWeapon`).
+    TedioreThrow,
+    /// Non-normal elemental or wide-extent `LightBullet` / `SplitChild` (E-Tech darts, Maliwan plasma).
+    ElementalPlasma,
+    /// Standard kinetic bullet tracer (`LightBullet` / `SplitChild`).
+    BulletTracer,
+}
+
+/// True when `profile` launches a Torgue-style rocket-propelled gyrojet or explosive round
+/// (`WeaponFireKind::LightBullet` with accelerating negative `air_friction < 0.0` or
+/// `DamageElement::Explosive`; `UNVERIFIED` host visual classification).
+pub fn is_torgue_gyrojet_profile(profile: &WeaponFiringProfile) -> bool {
+    profile.fire_kind == WeaponFireKind::LightBullet
+        && (profile.air_friction < 0.0 || profile.element == DamageElement::Explosive)
+}
+
 /// One live projectile simulated by [`ProjectileWorld`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct ActiveProjectile {
@@ -325,6 +352,33 @@ pub struct ActiveProjectile {
     /// `Behavior_Explode.InstigatorSelfDamageScale` (`1.0` rockets/grenades, `0.5` Tediore throws; applied in
     /// `WillowPawn.AdjustDamage` when `owner_pawn == Some(target.pawn)`).
     instigator_self_damage_scale: f64,
+}
+
+impl ActiveProjectile {
+    /// True when this in-flight projectile is a Torgue-style rocket-propelled gyrojet or explosive round
+    /// (`kind == LightBullet | SplitChild` with negative accelerating `air_friction < 0.0` or
+    /// `DamageElement::Explosive`; `UNVERIFIED` host visual classification).
+    pub fn is_torgue_gyrojet(&self) -> bool {
+        matches!(self.kind, ProjectileKind::LightBullet | ProjectileKind::SplitChild)
+            && (self.air_friction < 0.0 || self.element == DamageElement::Explosive)
+    }
+
+    /// Classifies this projectile's visual presentation archetype for 3D VFX rendering (`UNVERIFIED`).
+    pub fn visual_style(&self) -> ProjectileVisualStyle {
+        match self.kind {
+            ProjectileKind::Rocket => ProjectileVisualStyle::Rocket,
+            ProjectileKind::ThrownWeapon => ProjectileVisualStyle::TedioreThrow,
+            ProjectileKind::LightBullet | ProjectileKind::SplitChild => {
+                if self.is_torgue_gyrojet() {
+                    ProjectileVisualStyle::TorgueGyrojet
+                } else if self.element != DamageElement::Normal || self.trace_extent_uu > 0.0 {
+                    ProjectileVisualStyle::ElementalPlasma
+                } else {
+                    ProjectileVisualStyle::BulletTracer
+                }
+            }
+        }
+    }
 }
 
 /// A direct impact from a projectile or instant-hit pellet against a pawn or world brush.
@@ -374,6 +428,32 @@ pub struct ProjectileRenderSample {
     pub element: DamageElement,
     pub age_s: f64,
     pub trace_extent_uu: f64,
+}
+
+impl ProjectileRenderSample {
+    /// Classifies this render sample into a [`ProjectileVisualStyle`] for `vfx.rs` / `play/drawer.rs`
+    /// (`UNVERIFIED` host visual classification).
+    pub fn visual_style(&self) -> ProjectileVisualStyle {
+        match self.kind {
+            ProjectileKind::Rocket => {
+                if matches!(self.element, DamageElement::Explosive) {
+                    ProjectileVisualStyle::TorgueGyrojet
+                } else {
+                    ProjectileVisualStyle::Rocket
+                }
+            }
+            ProjectileKind::ThrownWeapon => ProjectileVisualStyle::TedioreThrow,
+            ProjectileKind::LightBullet | ProjectileKind::SplitChild => {
+                if matches!(self.element, DamageElement::Explosive) {
+                    ProjectileVisualStyle::TorgueGyrojet
+                } else if !matches!(self.element, DamageElement::Normal) || self.trace_extent_uu > 0.0 {
+                    ProjectileVisualStyle::ElementalPlasma
+                } else {
+                    ProjectileVisualStyle::BulletTracer
+                }
+            }
+        }
+    }
 }
 
 /// Lightweight explosion VFX trigger emitted whenever a projectile or instant-hit impact splashes.
@@ -909,6 +989,12 @@ impl ProjectileWorld {
 
     pub fn active(&self) -> &[ActiveProjectile] {
         &self.projectiles
+    }
+
+    /// Returns current-tick [`ProjectileRenderSample`] visual snapshots for all active in-flight
+    /// projectiles (promoting Torgue gyrojets to rocket-orb + smoke-trail visuals; `UNVERIFIED`).
+    pub fn active_visuals(&self) -> Vec<ProjectileRenderSample> {
+        self.projectiles.iter().map(render_sample_of).collect()
     }
 
     pub fn len(&self) -> usize {
@@ -1601,9 +1687,20 @@ impl ProjectileWorld {
 }
 
 fn render_sample_of(p: &ActiveProjectile) -> ProjectileRenderSample {
+    // Torgue gyrojets (`LightBullet` / `SplitChild` with accelerating negative `AirFriction` or
+    // `DamageElement::Explosive`, e.g. Torgue explosive pistols, ARs, and shotguns) keep
+    // `ActiveProjectile::kind == LightBullet` and `splash_only == false` for direct + splash damage
+    // semantics while publishing `ProjectileKind::Rocket` visual samples so `play/drawer.rs` renders
+    // a visible fiery yellow-orange orb core, bright exhaust streak, and expanding smoke puffs
+    // instead of a bare 1.25 uu bullet tracer (`UNVERIFIED` host visual routing).
+    let visual_kind = if p.is_torgue_gyrojet() {
+        ProjectileKind::Rocket
+    } else {
+        p.kind
+    };
     ProjectileRenderSample {
         id: p.id,
-        kind: p.kind,
+        kind: visual_kind,
         pos: p.pos,
         prev_pos: p.prev_pos,
         vel: p.vel,
@@ -6009,5 +6106,111 @@ mod tests {
             .find(|h| h.target == owner)
             .expect("grenade must damage owner when allow_instigator_self_damage is enabled");
         assert!((self_hit.damage - 250.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn w6_12_torgue_gyrojet_emits_rocket_visual_samples_and_explosive_impact_while_keeping_direct_plus_splash() {
+        // Synthetic Torgue explosive pistol profile (speed=800 uu/s, AirFriction=-8.0, Explosive + splash).
+        let mut torgue_prof = WeaponFiringProfile::default_hitscan();
+        torgue_prof.fire_kind = WeaponFireKind::LightBullet;
+        torgue_prof.speed_uu_s = COOKED_TORGUE_PISTOL_GYROJET_SPEED_UU_S;
+        torgue_prof.air_friction = COOKED_TORGUE_PISTOL_AIR_FRICTION;
+        torgue_prof.element = DamageElement::Explosive;
+        torgue_prof.impact_splash = Some(SplashSpec {
+            radius: 120.0,
+            damage_scale: 0.85,
+            full_damage: false,
+            falloff: EXPLOSIVE_FALLOFF,
+            momentum: 180.0,
+            element: DamageElement::Explosive,
+        });
+        assert!(is_torgue_gyrojet_profile(&torgue_prof));
+
+        let mut pw = ProjectileWorld::new();
+        let wall = CollisionWorld::new(vec![wall_brush_at_x(520.0, 1)]);
+        let target_pawn = synth_obj_refs(1)[0];
+        let targets = [PawnTarget::cylinder(target_pawn, [510.0, 25.0, 60.0], 24.0, 60.0)];
+        let mut rng = GameRng::from_world_seed(61201, ParityMode::Off);
+        let mut pat = 0;
+
+        let muzzle = [0.0, 0.0, 60.0];
+        let instigator = 1;
+        let spread_deg = 0.0;
+        let base_damage = 80.0;
+        let spawned = pw.spawn_shot(
+            &torgue_prof,
+            muzzle,
+            Rotator::default(),
+            instigator,
+            spread_deg,
+            base_damage,
+            None,
+            &mut pat,
+            &mut rng,
+            &wall,
+            &targets,
+        );
+        assert_eq!(spawned.spawned_ids.len(), 1);
+        assert_eq!(pw.active()[0].kind, ProjectileKind::LightBullet);
+        assert!(pw.active()[0].is_torgue_gyrojet());
+        assert_eq!(pw.active()[0].visual_style(), ProjectileVisualStyle::TorgueGyrojet);
+
+        // `active_visuals()` immediately publishes `ProjectileKind::Rocket` visual samples for Torgue gyrojets.
+        let initial_vis = pw.active_visuals();
+        assert_eq!(initial_vis.len(), 1);
+        assert_eq!(initial_vis[0].kind, ProjectileKind::Rocket);
+        assert_eq!(initial_vis[0].element, DamageElement::Explosive);
+        assert_eq!(initial_vis[0].visual_style(), ProjectileVisualStyle::TorgueGyrojet);
+
+        // Step across flight ticks: render_samples preserve Rocket visual kind, then impact delivers
+        // direct + explosive splash + ExplosionVfxEvent.
+        let dt = 1.0 / 60.0;
+        let mut saw_flight_sample = false;
+        let mut saw_explosion = false;
+        let mut saw_direct = false;
+        let mut saw_splash = false;
+        for _ in 0..90 {
+            let rep = pw.step(dt, &wall, &targets, &mut rng);
+            if let Some(sample) = rep.render_samples.first() {
+                saw_flight_sample = true;
+                assert_eq!(sample.kind, ProjectileKind::Rocket);
+                assert_eq!(sample.element, DamageElement::Explosive);
+                assert_eq!(sample.visual_style(), ProjectileVisualStyle::TorgueGyrojet);
+            }
+            if !rep.explosions.is_empty() {
+                saw_explosion = true;
+                assert_eq!(rep.explosions[0].element, DamageElement::Explosive);
+                assert_eq!(rep.explosions[0].kind, ProjectileKind::LightBullet);
+                saw_direct = !rep.direct_hits.is_empty();
+                saw_splash = !rep.splash_hits.is_empty();
+                break;
+            }
+        }
+        assert!(saw_flight_sample, "Torgue gyrojet must emit live Rocket visual samples in flight");
+        assert!(saw_explosion, "Torgue gyrojet must emit explosive ExplosionVfxEvent on impact");
+        assert!(saw_direct, "Torgue gyrojet must keep LightBullet direct hit semantics");
+        assert!(saw_splash, "Torgue gyrojet must deliver explosive splash damage on impact");
+
+        // Non-Torgue elemental LightBullet keeps `ProjectileKind::LightBullet` + `ElementalPlasma` visual style,
+        // and kinetic LightBullet keeps `BulletTracer`.
+        let mut shock_prof = WeaponFiringProfile::default_hitscan();
+        shock_prof.fire_kind = WeaponFireKind::LightBullet;
+        shock_prof.speed_uu_s = 4_000.0;
+        shock_prof.element = DamageElement::Shock;
+        assert!(!is_torgue_gyrojet_profile(&shock_prof));
+        let mut kinetic_prof = WeaponFiringProfile::default_hitscan();
+        kinetic_prof.fire_kind = WeaponFireKind::LightBullet;
+        kinetic_prof.speed_uu_s = 12_000.0;
+        assert!(!is_torgue_gyrojet_profile(&kinetic_prof));
+
+        let empty = CollisionWorld::new(Vec::new());
+        pw.spawn_shot(&shock_prof, [0.0, 0.0, 60.0], Rotator::default(), 1, 0.0, 40.0, None, &mut pat, &mut rng, &empty, &[]);
+        pw.spawn_shot(&kinetic_prof, [0.0, 0.0, 60.0], Rotator::default(), 1, 0.0, 40.0, None, &mut pat, &mut rng, &empty, &[]);
+        let vis = pw.active_visuals();
+        assert_eq!(vis.len(), 2);
+        assert_eq!(vis[0].kind, ProjectileKind::LightBullet);
+        assert_eq!(vis[0].visual_style(), ProjectileVisualStyle::ElementalPlasma);
+        assert_eq!(vis[1].kind, ProjectileKind::LightBullet);
+        assert_eq!(vis[1].visual_style(), ProjectileVisualStyle::BulletTracer);
     }
 }

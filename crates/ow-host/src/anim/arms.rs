@@ -78,14 +78,26 @@ pub const ARMS_NEAR: f32 = 1.0;
 /// the rest dropped. Not the simulation's limit (`crate::play::MAX_STEPS_PER_FRAME`, 8): see the module notes.
 pub const MAX_POSE_STEPS: u32 = 240;
 
-/// Default horizontal first-person `ForegroundFOV` (`WeaponTypeDefinition.FirstPersonMeshFOV`) for Pistol,
-/// Shotgun, and Assault Rifle in degrees (`docs/verification/WEAPON_VISUALS.md` section 10,
-/// `docs/verification/NATIVE_WEAPON_VISUALS.md` section 4).
-pub const DEFAULT_FOREGROUND_FOV_DEG: f32 = 45.0;
-/// Cooked horizontal `FirstPersonMeshFOV` for SMGs in degrees (`docs/verification/WEAPON_VISUALS.md` section 10).
+/// Cooked & live-confirmed `FirstPersonMeshFOV` (`GetFOVAngleForeground() = 45.0°`).
+///
+/// In running `Borderlands2.exe`, world FOV widens during sprint (`58.7155° -> 76.7834°` VFOV / `90.0° -> 109.26°`
+/// HFOV), while foreground arms & weapon projection stays STRICTLY LOCKED at `45.0°` so `L_Clav`, `R_Clav`,
+/// `L_Upperarm`, and `R_Upperarm` stay well below the `720 px` bottom screen edge.
+/// Note on horizontal vs vertical convention (**UNVERIFIED** direct projection-matrix read): `ORACLE-LIVE-2`
+/// `sprint_viewmodel_truth.json` logged `GetFOVAngleForeground = 45.0` alongside a derived `fg_hfov_16x9_deg`
+/// assuming vertical FOV, whereas live BL2 framing (`ref_pistol_hip_baseline.png` / `ref_pistol_sprint.png`) and
+/// Wave 5 match treating `45.0°` as **horizontal** FOV (`26.2313°` 16:9 VFOV via `vertical_fov_deg_for_render`) so
+/// the pistol fills the lower-right cleanly with zero forearm or left-shoulder cap on screen.
+pub const FIRST_PERSON_MESH_VFOV_DEG: f32 = 45.0;
+/// Default first-person foreground horizontal `FirstPersonMeshFOV` (`45.0°` HFOV -> `26.2313°` 16:9 VFOV) for
+/// Pistol, Shotgun, and Assault Rifle in degrees (`docs/verification/WEAPON_VISUALS.md` section 10,
+/// `docs/verification/NATIVE_WEAPON_VISUALS.md` section 4; HFOV-vs-VFOV projection matrix **UNVERIFIED** live).
+pub const DEFAULT_FOREGROUND_FOV_DEG: f32 = FIRST_PERSON_MESH_VFOV_DEG;
+/// Cooked first-person `FirstPersonMeshFOV` for SMGs in degrees (`docs/verification/WEAPON_VISUALS.md` section 10;
+/// live SMG confirmation **UNVERIFIED**).
 pub const SMG_FOREGROUND_FOV_DEG: f32 = 50.0;
-/// Cooked horizontal `GlobalsDefinition.UnarmedFirstPersonFOV` in degrees
-/// (`docs/verification/NATIVE_WEAPON_VISUALS.md` section 4).
+/// Cooked `GlobalsDefinition.UnarmedFirstPersonFOV` in degrees
+/// (`docs/verification/NATIVE_WEAPON_VISUALS.md` section 4; live confirmation **UNVERIFIED**).
 pub const UNARMED_FOREGROUND_FOV_DEG: f32 = 60.0;
 /// Offset of Maya's `Hands_Siren` `Camera` bone from the arms origin in the idle clip `[forward, right, up]` uu
 /// (`docs/verification/WEAPON_VISUALS.md` section 10). Because [`Arms::placement`] pins the `Camera` bone to the eye,
@@ -136,10 +148,13 @@ pub const PHASELOCK_TATTOO_GLOW_DURATION_SECS: f64 = 1.0;
 /// **UNVERIFIED** host smoothing to prevent frame-0 popping).
 const PHASELOCK_INTERRUPT_CROSSFADE_SECS: f64 = 0.06;
 
-/// Returns Borderlands 2's horizontal first-person `ForegroundFOV` in degrees for `(family, unarmed)`:
-/// - Unarmed: `60.0°` (`GlobalsDefinition.UnarmedFirstPersonFOV`, `NATIVE_WEAPON_VISUALS.md` section 4)
-/// - Pistol / Shotgun / AssaultRifle: `45.0°` (cooked `WeaponTypeDefinition.FirstPersonMeshFOV`, `WEAPON_VISUALS.md` section 10)
-/// - SMG: `50.0°` (cooked `WeaponTypeDefinition.FirstPersonMeshFOV`, `WEAPON_VISUALS.md` section 10)
+/// Returns Borderlands 2's cooked first-person `FirstPersonMeshFOV` in degrees for `(family, unarmed)`
+/// (rendered as horizontal FOV via [`viewmodel_projection_matrix_hfov`] -> `26.2313°` 16:9 VFOV at `45.0°`,
+/// matching live BL2 screenshot framing & Wave 5; direct projection-matrix convention **UNVERIFIED** live):
+/// - Pistol / Shotgun / AssaultRifle: `45.0°` (cooked `WeaponTypeDefinition.FirstPersonMeshFOV`; live Pistol
+///   hipfire & sprint `GetFOVAngleForeground() = 45.0` confirmed in `ORACLE-LIVE-2` `sprint_viewmodel_truth.json`)
+/// - SMG: `50.0°` (cooked `WeaponTypeDefinition.FirstPersonMeshFOV`, `WEAPON_VISUALS.md` section 10; live **UNVERIFIED**)
+/// - Unarmed: `60.0°` (`GlobalsDefinition.UnarmedFirstPersonFOV`, `NATIVE_WEAPON_VISUALS.md` section 4; live **UNVERIFIED**)
 /// - SniperRifle / Launcher: `45.0°` (**UNVERIFIED** host default matching base weapon `FirstPersonMeshFOV`)
 pub const fn foreground_fov_for_stance(family: WeaponFamily, unarmed: bool) -> f32 {
     if unarmed {
@@ -153,6 +168,84 @@ pub const fn foreground_fov_for_stance(family: WeaponFamily, unarmed: bool) -> f
         // UNVERIFIED host default matching base weapon FirstPersonMeshFOV.
         WeaponFamily::SniperRifle | WeaponFamily::Launcher => DEFAULT_FOREGROUND_FOV_DEG,
     }
+}
+
+/// Canonical foreground viewmodel `FirstPersonMeshFOV` in degrees (rendered as horizontal FOV via
+/// [`viewmodel_projection_matrix_hfov`] -> `26.2313°` 16:9 VFOV):
+/// - Strictly locked at `45.0°` during hipfire AND sprint, NEVER inheriting world sprint FOV kick.
+/// - Only narrows linearly toward `zoomed_fov` during ADS (`ads_blend > 0.0`) when `zoomed_fov` is finite and
+///   narrower than `45.0°` (ADS foreground narrowing behaviour **UNVERIFIED** live).
+pub fn foreground_viewmodel_vfov_deg(ads_blend: f32, zoomed_vfov: Option<f32>) -> f32 {
+    foreground_viewmodel_vfov_from_base(FIRST_PERSON_MESH_VFOV_DEG, ads_blend, zoomed_vfov)
+}
+
+/// Stance-aware variant of [`foreground_viewmodel_vfov_deg`] anchored at [`foreground_fov_for_stance`] (`45.0°`
+/// Pistol/Shotgun/AR/Sniper/Launcher, `50.0°` SMG, `60.0°` Unarmed), never widening on sprint and only narrowing
+/// during ADS if `zoomed_vfov < base`.
+pub fn foreground_viewmodel_vfov_deg_for_stance(
+    family: WeaponFamily,
+    unarmed: bool,
+    ads_blend: f32,
+    zoomed_vfov: Option<f32>,
+) -> f32 {
+    let base = foreground_fov_for_stance(family, unarmed);
+    if unarmed {
+        return base;
+    }
+    foreground_viewmodel_vfov_from_base(base, ads_blend, zoomed_vfov)
+}
+
+fn foreground_viewmodel_vfov_from_base(base_vfov: f32, ads_blend: f32, zoomed_vfov: Option<f32>) -> f32 {
+    let base = if base_vfov.is_finite() {
+        base_vfov.clamp(10.0, 120.0)
+    } else {
+        FIRST_PERSON_MESH_VFOV_DEG
+    };
+    let ads = if ads_blend.is_finite() {
+        ads_blend.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if ads <= 1e-6 {
+        return base;
+    }
+    match zoomed_vfov {
+        Some(z) if z.is_finite() && z < base => {
+            let target = z.clamp(10.0, base);
+            base + (target - base) * ads
+        }
+        _ => base,
+    }
+}
+
+/// Builds a foreground reverse-Z infinite-far projection [`Mat4`] using an explicit **vertical** FOV
+/// (`vfov_deg`, `10.0..=120.0`) with the [`ARMS_NEAR`] (`1.0 uu`) near plane.
+///
+/// Returns `None` for zero viewport dimensions or non-finite `vfov_deg`.
+pub fn viewmodel_projection_matrix(size: (u32, u32), vfov_deg: f32) -> Option<Mat4> {
+    if size.0 == 0 || size.1 == 0 || !vfov_deg.is_finite() {
+        return None;
+    }
+    let aspect = size.0 as f32 / size.1 as f32;
+    let clamped_vfov = vfov_deg.clamp(10.0, 120.0);
+    crate::frame::perspective_reverse_z_infinite(clamped_vfov, aspect, ARMS_NEAR)
+}
+
+/// Builds the foreground viewmodel reverse-Z infinite-far projection [`Mat4`] from a **horizontal**
+/// `FirstPersonMeshFOV` (`hfov_deg`, e.g. `45.0°` HFOV -> `26.2313°` VFOV at 16:9 via
+/// `crate::play::vertical_fov_deg_for_render`, matching Wave 5 and live BL2 `ref_pistol_hip_baseline.png` /
+/// `ref_pistol_sprint.png` framing with zero visible forearm/shoulder; direct projection matrix **UNVERIFIED**)
+/// with the [`ARMS_NEAR`] (`1.0 uu`) near plane.
+///
+/// Returns `None` for zero viewport dimensions or non-finite `hfov_deg`.
+pub fn viewmodel_projection_matrix_hfov(size: (u32, u32), hfov_deg: f32) -> Option<Mat4> {
+    if size.0 == 0 || size.1 == 0 || !hfov_deg.is_finite() {
+        return None;
+    }
+    let aspect = size.0 as f32 / size.1 as f32;
+    let clamped_hfov = f64::from(hfov_deg.clamp(10.0, 120.0));
+    let vfov_deg = crate::play::vertical_fov_deg_for_render(clamped_hfov) as f32;
+    crate::frame::perspective_reverse_z_infinite(vfov_deg, aspect, ARMS_NEAR)
 }
 
 /// Canonical lowercase manufacturer key for Borderlands 2's 8 weapon manufacturers (`"bandit"`, `"dahl"`,
@@ -709,22 +802,26 @@ impl NativeHandsClips {
     }
 }
 
-/// Additional per-family ADS sight clips (`Sight_Idle`, `Sight_Walk_F`) and per-manufacturer reload clips
-/// (`Reload_<Manufacturer>` + `_Fast` variants) bound from `GD_Siren_Streaming_SF.upk` (**UNVERIFIED** live).
+/// Additional per-family ADS sight clips (`Sight_Idle`, `Sight_Walk_F`), per-family armed sprint clip (`Sprint`,
+/// confirmed active in `ORACLE-LIVE-2` `sprint_viewmodel_truth.json`), and per-manufacturer reload clips
+/// (`Reload_<Manufacturer>` + `_Fast` variants) bound from `GD_Siren_Streaming_SF.upk`.
 ///
 /// Kept separate from [`NativeWeaponClips`] / [`NativeHandsClips`] so existing struct literals remain compatible.
 #[derive(Debug, Clone, Default)]
 pub struct NativeWeaponExtendedClips {
     pub sight_idle: Option<BoundClip>,
     pub sight_walk_f: Option<BoundClip>,
+    /// Armed first-person locomotion sprint clip (`Sprint` / fallback `Run_F`, e.g. `1st_Person_Pistol.Sprint`,
+    /// live-confirmed active in `ORACLE-LIVE-2` `sprint_viewmodel_truth.json` with upright right-hand pistol carry).
+    pub sprint: Option<BoundClip>,
     /// Standard reload clips keyed by canonical lowercase manufacturer name (see [`canonical_weapon_manufacturer_key`]).
     pub reload_by_manufacturer: DetMap<String, BoundClip>,
     /// Fast reload clip variants (`Reload_<Manufacturer>_Fast`) keyed by canonical lowercase manufacturer name.
     pub reload_fast_by_manufacturer: DetMap<String, BoundClip>,
 }
 
-/// Collection of extended per-family native clips (ADS `Sight_Idle` / `Sight_Walk_F` and all 33 per-manufacturer
-/// `Reload_<Manufacturer>` + `_Fast` clips) bound onto Maya's `Hands_Siren` skeleton (**UNVERIFIED** live).
+/// Collection of extended per-family native clips (ADS `Sight_Idle` / `Sight_Walk_F`, armed `Sprint`, and all 33
+/// per-manufacturer `Reload_<Manufacturer>` + `_Fast` clips) bound onto Maya's `Hands_Siren` skeleton.
 #[derive(Debug, Clone, Default)]
 pub struct NativeHandsExtendedClips {
     pub by_family: DetMap<WeaponFamily, NativeWeaponExtendedClips>,
@@ -737,6 +834,12 @@ impl NativeHandsExtendedClips {
 
     pub fn sight_walk_f_for(&self, family: WeaponFamily) -> Option<&BoundClip> {
         self.by_family.get(&family).and_then(|w| w.sight_walk_f.as_ref())
+    }
+
+    /// Returns the armed per-family `Sprint` locomotion clip (confirmed active on `Hands_Siren` during sprint in
+    /// `ORACLE-LIVE-2` `sprint_viewmodel_truth.json`), if bound.
+    pub fn sprint_for(&self, family: WeaponFamily) -> Option<&BoundClip> {
+        self.by_family.get(&family).and_then(|w| w.sprint.as_ref())
     }
 
     /// Selects the per-manufacturer reload clip for `(family, manufacturer)`, preferring `_Fast` when
@@ -1758,6 +1861,14 @@ impl Arms {
         if self.unarmed || !self.has_native_clips() {
             return None;
         }
+        // When an armed native `Sprint` clip is actively driving the hands (`ORACLE-LIVE-2` `Hands_Siren.Sprint`),
+        // do not fight its upright barrel carry posture with hipfire horizontal barrel straightening.
+        if self.sprinting
+            && self.ads_blend <= 1e-4
+            && self.native_extended_clips.sprint_for(self.weapon_family).is_some()
+        {
+            return None;
+        }
         let fade = self.alignment_action_fade();
         if fade <= 1e-6 {
             return None;
@@ -1927,12 +2038,15 @@ impl Arms {
                 self.native_action_elapsed = 0.0;
                 self.native_action_duration = 0.0;
                 self.native_idle_time = 0.0;
-            } else if self.unarmed
-                && self.active_action == ArmsAction::Idle
-                && self
-                    .native_clips
-                    .as_ref()
-                    .is_some_and(|n| n.unarmed_sprint.is_some())
+            } else if self.active_action == ArmsAction::Idle
+                && ((self.unarmed
+                    && self
+                        .native_clips
+                        .as_ref()
+                        .is_some_and(|n| n.unarmed_sprint.is_some()))
+                    || (!self.unarmed
+                        && self.ads_blend <= 1e-4
+                        && self.native_extended_clips.sprint_for(self.weapon_family).is_some()))
             {
                 if let Some(prev) = self.native_last_locals.clone() {
                     self.native_transition_from = Some(prev);
@@ -1943,6 +2057,11 @@ impl Arms {
             }
             self.sprinting = sprinting;
         }
+    }
+
+    /// Whether Maya's arms are currently in the sprint locomotion state.
+    pub fn is_sprinting(&self) -> bool {
+        self.sprinting
     }
 
     /// The current action-to-slot/clip mapping.
@@ -2461,6 +2580,10 @@ impl Arms {
                 } else {
                     native.unarmed_idle.as_ref()
                 }
+            } else if self.sprinting && self.ads_blend <= 1e-4 {
+                self.native_extended_clips
+                    .sprint_for(self.weapon_family)
+                    .or_else(|| native.idle_for(self.weapon_family))
             } else {
                 native.idle_for(self.weapon_family)
             };
@@ -3254,9 +3377,15 @@ impl ArmsLayer {
         self.arms.is_unarmed()
     }
 
-    /// Updates whether the player is actively sprinting (drives unarmed `Sprint` / `Run_F` clip).
+    /// Updates whether the player is actively sprinting (drives armed `Hands_Siren.Sprint` and unarmed `Sprint`
+    /// locomotion clips).
     pub fn set_sprinting(&mut self, sprinting: bool) {
         self.arms.set_sprinting(sprinting);
+    }
+
+    /// Whether Maya's first-person arms are currently in the sprint locomotion state.
+    pub fn is_sprinting(&self) -> bool {
+        self.arms.is_sprinting()
     }
 
     /// Whether the underlying arms use procedural 2-bone IK fallback rather than real `.upk` / `.psa` clips.
@@ -3521,24 +3650,44 @@ impl ArmsLayer {
         whole_steps(&mut self.carry, delta, crate::play::step_seconds())
     }
 
-    /// First-person arms view-projection for an explicit horizontal `ForegroundFOV` in degrees (`10.0..=120.0`)
-    /// with the [`ARMS_NEAR`] near plane, through `crate::play::view_projection_fov_render`.
+    /// First-person arms view-projection for an explicit **vertical** FOV in degrees (`10.0..=120.0`)
+    /// with the [`ARMS_NEAR`] (`1.0 uu`) near plane via [`viewmodel_projection_matrix`].
+    pub fn view_projection_with_vfov(
+        view: &ViewPose,
+        size: (u32, u32),
+        vfov_deg: f64,
+    ) -> Option<Mat4> {
+        if !vfov_deg.is_finite() {
+            return None;
+        }
+        let projection = viewmodel_projection_matrix(size, vfov_deg as f32)?;
+        Some(projection.mul(&crate::frame::view_matrix(view.eye, view.rotation)?))
+    }
+
+    /// First-person arms view-projection for an explicit foreground **horizontal** `FirstPersonMeshFOV` in
+    /// degrees (`10.0..=120.0`, e.g. `45.0°` HFOV -> `26.2313°` 16:9 VFOV, strictly decoupled from world sprint
+    /// FOV kick) with the [`ARMS_NEAR`] near plane via [`viewmodel_projection_matrix_hfov`].
     pub fn view_projection_with_fov(
         view: &ViewPose,
         size: (u32, u32),
-        horiz_fov_deg: f64,
+        hfov_deg: f64,
     ) -> Option<Mat4> {
-        crate::play::view_projection_fov_render(view, size.0, size.1, ARMS_NEAR, horiz_fov_deg)
+        if !hfov_deg.is_finite() {
+            return None;
+        }
+        let projection = viewmodel_projection_matrix_hfov(size, hfov_deg as f32)?;
+        Some(projection.mul(&crate::frame::view_matrix(view.eye, view.rotation)?))
     }
 
-    /// The arms' default view-projection: Borderlands 2's cooked `45.0°` horizontal `ForegroundFOV`
-    /// ([`DEFAULT_FOREGROUND_FOV_DEG`]) with the [`ARMS_NEAR`] plane. `None` for a zero size or an invalid view.
+    /// The arms' default view-projection: `45.0°` horizontal `FirstPersonMeshFOV` (`26.2313°` 16:9 VFOV,
+    /// [`DEFAULT_FOREGROUND_FOV_DEG`]) with the [`ARMS_NEAR`] plane. `None` for a zero size or an invalid view.
     pub fn view_projection(view: &ViewPose, size: (u32, u32)) -> Option<Mat4> {
         Self::view_projection_with_fov(view, size, f64::from(DEFAULT_FOREGROUND_FOV_DEG))
     }
 
-    /// View-projection matrix for this [`ArmsLayer`]'s active stance (`45°` Pistol/Shotgun/AR, `50°` SMG, `60°`
-    /// Unarmed, or explicit [`ArmsLayer::set_viewmodel_fov_deg`] override).
+    /// View-projection matrix for this [`ArmsLayer`]'s active stance (`45°` HFOV Pistol/Shotgun/AR/Sniper/Launcher,
+    /// `50°` HFOV SMG, `60°` HFOV Unarmed, or explicit [`ArmsLayer::set_viewmodel_fov_deg`] override) — strictly
+    /// decoupled from world sprint FOV kick.
     pub fn active_view_projection(&self, view: &ViewPose, size: (u32, u32)) -> Option<Mat4> {
         Self::view_projection_with_fov(view, size, f64::from(self.effective_viewmodel_fov_deg()))
     }
@@ -5555,5 +5704,169 @@ mod phaselock_arms_tests {
         let _ = layer.arms_mut().advance_steps(45, 1.0 / 60.0).unwrap();
         assert_eq!(layer.active_action_anim_state(), (ArmsAction::Idle, 0.0, 0.0));
         assert_eq!(layer.active_reload_framing_lift(), [0.0; 3]);
+    }
+
+    #[test]
+    fn foreground_viewmodel_vfov_locks_at_45_deg_for_hipfire_and_sprint_keeping_shoulders_offscreen() {
+        // 1. Canonical FirstPersonMeshFOV stays strictly locked at 45.0 deg VFOV during hipfire and sprint,
+        //    never inheriting widened world sprint FOV (76.7834 deg VFOV), and only narrows on ADS zoom.
+        assert_eq!(FIRST_PERSON_MESH_VFOV_DEG, 45.0);
+        assert_eq!(DEFAULT_FOREGROUND_FOV_DEG, 45.0);
+        assert_eq!(foreground_viewmodel_vfov_deg(0.0, None), 45.0);
+        assert_eq!(foreground_viewmodel_vfov_deg(0.0, Some(76.7834)), 45.0);
+        assert_eq!(foreground_viewmodel_vfov_deg(1.0, Some(76.7834)), 45.0);
+        assert_eq!(foreground_viewmodel_vfov_deg(0.0, Some(25.0)), 45.0);
+        assert_eq!(foreground_viewmodel_vfov_deg(0.5, Some(25.0)), 35.0);
+        assert_eq!(foreground_viewmodel_vfov_deg(1.0, Some(25.0)), 25.0);
+        assert_eq!(foreground_viewmodel_vfov_deg(f32::NAN, Some(f32::NAN)), 45.0);
+        assert_eq!(
+            foreground_viewmodel_vfov_deg_for_stance(WeaponFamily::Smg, false, 0.0, Some(76.78)),
+            50.0
+        );
+        assert_eq!(
+            foreground_viewmodel_vfov_deg_for_stance(WeaponFamily::Pistol, true, 1.0, Some(25.0)),
+            60.0
+        );
+        assert!(viewmodel_projection_matrix((0, 720), 45.0).is_none());
+        assert!(viewmodel_projection_matrix((1280, 0), 45.0).is_none());
+        assert!(viewmodel_projection_matrix((1280, 720), f32::NAN).is_none());
+        assert!(viewmodel_projection_matrix_hfov((0, 720), 45.0).is_none());
+        assert!(viewmodel_projection_matrix_hfov((1280, 0), 45.0).is_none());
+        assert!(viewmodel_projection_matrix_hfov((1280, 720), f32::NAN).is_none());
+
+        // 2. Verify locked 45.0 deg horizontal FirstPersonMeshFOV (26.2313 deg 16:9 VFOV) vs widened
+        //    world sprint FOV (109.26 deg HFOV / 76.7834 deg VFOV) at 1280x720:
+        //    At locked 45.0 deg HFOV, all four clavicle/upper-arm joints match exact expected offscreen
+        //    pixel Y values far below y = 720.0, whereas widened world sprint VFOV pulls all four above y = 720.0.
+        let view = ViewPose {
+            eye: [0.0; 3],
+            rotation: Rotator::default(),
+            fly: false,
+        };
+        let vp_fg = ArmsLayer::view_projection(&view, (1280, 720)).expect("45 deg HFOV vp");
+        let vp_world_sprint =
+            ArmsLayer::view_projection_with_vfov(&view, (1280, 720), 76.783409).expect("sprint world vp");
+        let project_y = |vp: &Mat4, cam: [f32; 3]| -> f64 {
+            let c = vp.apply([cam[0], cam[1], cam[2], 1.0]);
+            let ndc_y = f64::from(c[1]) / f64::from(c[3]);
+            (0.5 - ndc_y * 0.5) * 720.0
+        };
+
+        let sprint_shoulder_joints: [(&str, [f32; 3], f64); 4] = [
+            ("L_Clav", [55.3554, -2.1630, -25.0315], 1058.69),
+            ("R_Clav", [49.1235, 6.1221, -24.9945], 1146.16),
+            ("R_Upperarm", [37.1581, 16.5426, -23.3243], 1329.86),
+            ("L_Upperarm", [43.2435, -12.0092, -28.3327], 1372.33),
+        ];
+        for (name, cam_pos, expected_fg_y) in sprint_shoulder_joints {
+            let fg_y = project_y(&vp_fg, cam_pos);
+            let world_y = project_y(&vp_world_sprint, cam_pos);
+            assert!(
+                fg_y > 720.0,
+                "{name} must stay strictly below y=720 at locked 45 deg HFOV, got y={fg_y:?}"
+            );
+            assert!(
+                (fg_y - expected_fg_y).abs() < 0.1,
+                "{name} at 45 deg HFOV (26.2313 deg VFOV) must match y={expected_fg_y:?}, got y={fg_y:?}"
+            );
+            assert!(
+                world_y < 720.0,
+                "{name} at widened 76.78 deg world sprint VFOV pulls onto screen (y={world_y:?})"
+            );
+        }
+
+        // 3. Armed `Hands_Siren.Sprint` clip switches cleanly on `set_sprinting(true)` and yields to ADS.
+        use crate::anim::tree::{Kind, Node};
+        use ow_core::OrderedMap;
+        let id = [0.0, 0.0, 0.0, 1.0];
+        let mesh = SkeletalMesh::new(
+            vec![
+                Bone::new("Camera", None, BoneTransform::new(id, [0.0; 3])),
+                Bone::new("R_Weapon_Bone", Some(0), BoneTransform::new(id, [70.0, 12.0, -13.0])),
+            ],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let skeleton = Skeleton::new(&mesh).expect("skeleton");
+        let mut nodes: OrderedMap<i32, Node> = OrderedMap::new();
+        nodes.insert(
+            1,
+            Node::new("Syn.Root", "Engine.AnimTree", Kind::Root, Vec::new()),
+        );
+        let tree = TreeDef::new("Syn.Tree", 1, nodes);
+        let make_clip = |name: &str, wb_z: f32| -> BoundClip {
+            BoundClip::new(
+                name,
+                30.0,
+                6,
+                vec![
+                    Some(vec![BoneTransform::new(id, [0.0; 3]); 6]),
+                    Some(vec![BoneTransform::new(id, [72.0, 15.0, wb_z]); 6]),
+                ],
+            )
+        };
+        let mut by_family = DetMap::new();
+        by_family.insert(
+            WeaponFamily::Pistol,
+            NativeWeaponClips {
+                idle: Some(make_clip("Idle", -14.0)),
+                fire: None,
+                reload: None,
+                equip: None,
+            },
+        );
+        let mut ext_by_family = DetMap::new();
+        ext_by_family.insert(
+            WeaponFamily::Pistol,
+            NativeWeaponExtendedClips {
+                sprint: Some(make_clip("Sprint", -6.0)),
+                ..NativeWeaponExtendedClips::default()
+            },
+        );
+        let arms = Arms::from_native_clips(
+            mesh,
+            skeleton,
+            tree,
+            ClipLibrary::new(),
+            Vec::new(),
+            0,
+            NativeHandsClips {
+                by_family,
+                anim_set_count: 1,
+                sequence_count: 2,
+                ..NativeHandsClips::default()
+            },
+        )
+        .expect("arms");
+        let mut layer = ArmsLayer::new(arms).with_native_extended_clips(NativeHandsExtendedClips {
+            by_family: ext_by_family,
+        });
+        layer.set_unarmed(false);
+        layer.set_weapon_family(WeaponFamily::Pistol);
+
+        let idle_pose = layer.arms_mut().advance_steps(10, 1.0 / 60.0).unwrap();
+        assert!((idle_pose.model[1].translation[2] - (-14.0)).abs() < 1e-3);
+        assert!(!layer.is_sprinting());
+
+        layer.set_sprinting(true);
+        assert!(layer.is_sprinting());
+        let sprint_pose = layer.arms_mut().advance_steps(15, 1.0 / 60.0).unwrap();
+        assert!(
+            (sprint_pose.model[1].translation[2] - (-6.0)).abs() < 1e-3,
+            "armed sprint must sample bound Sprint clip (z=-6), got {:?}",
+            sprint_pose.model[1].translation
+        );
+        // Active projection stays strictly locked at 45.0 deg VFOV during sprint.
+        assert_eq!(layer.effective_viewmodel_fov_deg(), 45.0);
+        assert_eq!(
+            layer.active_view_projection(&view, (1280, 720)),
+            ArmsLayer::view_projection(&view, (1280, 720))
+        );
+
+        layer.set_sprinting(false);
+        let back_idle = layer.arms_mut().advance_steps(15, 1.0 / 60.0).unwrap();
+        assert!((back_idle.model[1].translation[2] - (-14.0)).abs() < 1e-3);
     }
 }

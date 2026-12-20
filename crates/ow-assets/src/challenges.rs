@@ -250,6 +250,18 @@ static CHALLENGES_CACHE: OnceLock<RwLock<BTreeMap<FileFingerprint, CachedChallen
 static CHALLENGES_CACHE_SEQ: AtomicU64 = AtomicU64::new(1);
 #[cfg(test)]
 static CHALLENGES_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static CHALLENGES_DISK_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+
+/// Versioned binary disk cache framing for extracted `Startup.upk` `ChallengeDefinition` tables
+/// (lane W6-4, AI-assisted (Antigravity / Gemini 4 Neon); `UNVERIFIED` host cache format).
+const CHALLENGES_DISK_CACHE_MAGIC: &[u8; 8] = b"OWCHLG01";
+const CHALLENGES_DISK_CACHE_VERSION: u32 = 1;
+const CHALLENGES_DISK_CACHE_HEADER_LEN: usize = 8 + 4 + 8;
+const CHALLENGES_DISK_CACHE_MAX_BYTES: u64 = 16 * 1024 * 1024;
+const CHALLENGES_DISK_CACHE_MAX_DEFS: usize = 65_536;
+const CHALLENGES_DISK_CACHE_MAX_LEVELS_PER_DEF: usize = 256;
+const CHALLENGES_DISK_CACHE_MAX_STR_BYTES: usize = 64 * 1024;
 
 fn challenges_cache() -> &'static RwLock<BTreeMap<FileFingerprint, CachedChallenges>> {
     CHALLENGES_CACHE.get_or_init(|| RwLock::new(BTreeMap::new()))
@@ -348,7 +360,337 @@ pub fn clear_challenges_cache() {
         lock.write().unwrap_or_else(|e| e.into_inner()).clear();
     }
     #[cfg(test)]
-    CHALLENGES_CACHE_HITS.store(0, AtomicOrdering::Relaxed);
+    {
+        CHALLENGES_CACHE_HITS.store(0, AtomicOrdering::Relaxed);
+        CHALLENGES_DISK_CACHE_HITS.store(0, AtomicOrdering::Relaxed);
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ Versioned on-disk meta cache
+
+fn parse_disable_disk_cache_flag(val: Option<&std::ffi::OsStr>) -> bool {
+    val.and_then(|s| s.to_str())
+        .map(str::trim)
+        .is_some_and(|s| matches!(s, "1" | "true" | "TRUE" | "yes" | "YES"))
+}
+
+fn disk_cache_disabled_by_env() -> bool {
+    parse_disable_disk_cache_flag(std::env::var_os("OPENWILLOW_DISABLE_DISK_CACHE").as_deref())
+}
+
+fn find_repo_root_from(start: &Path) -> Option<PathBuf> {
+    let mut cur = Some(start);
+    for _ in 0..16 {
+        let dir = cur?;
+        if dir.join("Cargo.toml").is_file() && dir.join("crates").is_dir() {
+            return Some(dir.to_path_buf());
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+fn resolve_default_disk_cache_dir_from(
+    disable_env: Option<&std::ffi::OsStr>,
+    cache_dir_env: Option<&std::ffi::OsStr>,
+    cwd: Option<&Path>,
+    exe_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    if parse_disable_disk_cache_flag(disable_env) {
+        return None;
+    }
+    if let Some(dir) = cache_dir_env.filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    let repo_root = cwd
+        .and_then(find_repo_root_from)
+        .or_else(|| exe_dir.and_then(find_repo_root_from))?;
+    Some(repo_root.join("local").join("cache").join("meta_v1"))
+}
+
+fn default_disk_cache_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        None
+    }
+    #[cfg(not(test))]
+    {
+        let disable = std::env::var_os("OPENWILLOW_DISABLE_DISK_CACHE");
+        let explicit_env = std::env::var_os("OPENWILLOW_CACHE_DIR");
+        let cwd = std::env::current_dir().ok();
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        resolve_default_disk_cache_dir_from(
+            disable.as_deref(),
+            explicit_env.as_deref(),
+            cwd.as_deref(),
+            exe_dir.as_deref(),
+        )
+    }
+}
+
+struct BinWriter {
+    buf: Vec<u8>,
+}
+
+impl BinWriter {
+    fn new() -> Self {
+        Self { buf: Vec::new() }
+    }
+
+    fn write_u32(&mut self, v: u32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn write_u64(&mut self, v: u64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn write_i128(&mut self, v: i128) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn write_str(&mut self, s: &str) -> Option<()> {
+        let len = u32::try_from(s.len()).ok()?;
+        if s.len() > CHALLENGES_DISK_CACHE_MAX_STR_BYTES {
+            return None;
+        }
+        self.write_u32(len);
+        self.buf.extend_from_slice(s.as_bytes());
+        Some(())
+    }
+}
+
+struct BinReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> BinReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
+
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        if self.remaining() < n {
+            return None;
+        }
+        let slice = &self.data[self.pos..self.pos + n];
+        self.pos += n;
+        Some(slice)
+    }
+
+    fn read_u32(&mut self) -> Option<u32> {
+        let b: [u8; 4] = self.take(4)?.try_into().ok()?;
+        Some(u32::from_le_bytes(b))
+    }
+
+    fn read_u64(&mut self) -> Option<u64> {
+        let b: [u8; 8] = self.take(8)?.try_into().ok()?;
+        Some(u64::from_le_bytes(b))
+    }
+
+    fn read_i128(&mut self) -> Option<i128> {
+        let b: [u8; 16] = self.take(16)?.try_into().ok()?;
+        Some(i128::from_le_bytes(b))
+    }
+
+    fn read_str(&mut self) -> Option<String> {
+        let len = usize::try_from(self.read_u32()?).ok()?;
+        if len > CHALLENGES_DISK_CACHE_MAX_STR_BYTES {
+            return None;
+        }
+        let bytes = self.take(len)?;
+        std::str::from_utf8(bytes).ok().map(str::to_string)
+    }
+}
+
+fn challenges_disk_cache_path(cache_dir: &Path, key: &FileFingerprint) -> PathBuf {
+    let key_hash = fnv1a_64(key.path.to_string_lossy().as_bytes());
+    cache_dir.join(format!("challenges_{key_hash:016x}.bin"))
+}
+
+fn encode_challenges_disk_cache(
+    key: &FileFingerprint,
+    defs: &[ExtractedChallengeDef],
+) -> Option<Vec<u8>> {
+    if defs.len() > CHALLENGES_DISK_CACHE_MAX_DEFS {
+        return None;
+    }
+    let mut body = BinWriter::new();
+    // Sorted source manifest (1 entry: Startup.upk).
+    body.write_u32(1);
+    body.write_str(&key.path.to_string_lossy())?;
+    body.write_u64(key.file_len);
+    body.write_i128(key.modified_nanos);
+    body.write_u64(key.content_hash);
+
+    // Payload: extracted ChallengeDefinition list in exact deterministic order.
+    body.write_u32(u32::try_from(defs.len()).ok()?);
+    for def in defs {
+        body.write_str(&def.object_path)?;
+        body.write_str(&def.name)?;
+        body.write_str(&def.description)?;
+        body.write_str(&def.category)?;
+        if def.levels.len() > CHALLENGES_DISK_CACHE_MAX_LEVELS_PER_DEF {
+            return None;
+        }
+        body.write_u32(u32::try_from(def.levels.len()).ok()?);
+        for lvl in &def.levels {
+            body.write_u32(lvl.goal_value);
+            body.write_u32(lvl.reward_points);
+        }
+    }
+
+    let total_len = CHALLENGES_DISK_CACHE_HEADER_LEN.checked_add(body.buf.len())?;
+    if total_len as u64 > CHALLENGES_DISK_CACHE_MAX_BYTES {
+        return None;
+    }
+    let checksum = fnv1a_64(&body.buf);
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(CHALLENGES_DISK_CACHE_MAGIC);
+    out.extend_from_slice(&CHALLENGES_DISK_CACHE_VERSION.to_le_bytes());
+    out.extend_from_slice(&checksum.to_le_bytes());
+    out.extend_from_slice(&body.buf);
+    Some(out)
+}
+
+fn decode_challenges_disk_cache(
+    raw: &[u8],
+    expected_key: &FileFingerprint,
+) -> Option<Vec<ExtractedChallengeDef>> {
+    if raw.len() < CHALLENGES_DISK_CACHE_HEADER_LEN
+        || raw.len() as u64 > CHALLENGES_DISK_CACHE_MAX_BYTES
+    {
+        return None;
+    }
+    if &raw[0..8] != CHALLENGES_DISK_CACHE_MAGIC {
+        return None;
+    }
+    let version = u32::from_le_bytes(raw[8..12].try_into().ok()?);
+    if version != CHALLENGES_DISK_CACHE_VERSION {
+        return None;
+    }
+    let stored_checksum = u64::from_le_bytes(raw[12..20].try_into().ok()?);
+    let body = &raw[CHALLENGES_DISK_CACHE_HEADER_LEN..];
+    if fnv1a_64(body) != stored_checksum {
+        return None;
+    }
+
+    let mut r = BinReader::new(body);
+    let source_count = r.read_u32()?;
+    if source_count != 1 {
+        return None;
+    }
+    let src_path = r.read_str()?;
+    let src_len = r.read_u64()?;
+    let src_mtime = r.read_i128()?;
+    let src_hash = r.read_u64()?;
+    if src_path != expected_key.path.to_string_lossy()
+        || src_len != expected_key.file_len
+        || src_mtime != expected_key.modified_nanos
+        || src_hash != expected_key.content_hash
+    {
+        return None;
+    }
+
+    let def_count = usize::try_from(r.read_u32()?).ok()?;
+    if def_count > CHALLENGES_DISK_CACHE_MAX_DEFS || r.remaining() < def_count.saturating_mul(20) {
+        return None;
+    }
+    let mut defs = Vec::with_capacity(def_count);
+    for _ in 0..def_count {
+        let object_path = r.read_str()?;
+        let name = r.read_str()?;
+        let description = r.read_str()?;
+        let category = r.read_str()?;
+        let level_count = usize::try_from(r.read_u32()?).ok()?;
+        if level_count > CHALLENGES_DISK_CACHE_MAX_LEVELS_PER_DEF
+            || r.remaining() < level_count.saturating_mul(8)
+        {
+            return None;
+        }
+        let mut levels = Vec::with_capacity(level_count);
+        for _ in 0..level_count {
+            let goal_value = r.read_u32()?;
+            let reward_points = r.read_u32()?;
+            levels.push(ExtractedChallengeLevel {
+                goal_value,
+                reward_points,
+            });
+        }
+        defs.push(ExtractedChallengeDef {
+            object_path,
+            name,
+            description,
+            category,
+            levels,
+        });
+    }
+    if r.remaining() != 0 {
+        return None;
+    }
+    Some(defs)
+}
+
+fn load_challenges_disk_cache(
+    cache_dir: &Path,
+    expected_key: &FileFingerprint,
+) -> Option<Vec<ExtractedChallengeDef>> {
+    let path = challenges_disk_cache_path(cache_dir, expected_key);
+    let meta = std::fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > CHALLENGES_DISK_CACHE_MAX_BYTES {
+        return None;
+    }
+    let raw = std::fs::read(&path).ok()?;
+    let defs = decode_challenges_disk_cache(&raw, expected_key)?;
+    #[cfg(test)]
+    CHALLENGES_DISK_CACHE_HITS.fetch_add(1, AtomicOrdering::Relaxed);
+    Some(defs)
+}
+
+fn write_atomic_cache_file(path: &Path, bytes: &[u8]) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("challenges.bin");
+    let tmp_path = parent.join(format!(
+        "{file_name}.{}.{}.tmp",
+        std::process::id(),
+        next_cache_seq()
+    ));
+    if std::fs::write(&tmp_path, bytes).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return;
+    }
+    if std::fs::rename(&tmp_path, path).is_err() {
+        let _ = std::fs::remove_file(path);
+        if std::fs::rename(&tmp_path, path).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+    }
+}
+
+fn save_challenges_disk_cache(
+    cache_dir: &Path,
+    key: &FileFingerprint,
+    defs: &[ExtractedChallengeDef],
+) {
+    if let Some(bytes) = encode_challenges_disk_cache(key, defs) {
+        let path = challenges_disk_cache_path(cache_dir, key);
+        write_atomic_cache_file(&path, &bytes);
+    }
 }
 
 /// Decodes a UE3 `AttributeInitializationData` struct (`BadassPointReward` / `BPReward`) into
@@ -570,11 +912,23 @@ pub fn extract_challenges_from_package(
 /// player's installed `CookedPCConsole` directory (`cooked`, resolved case-insensitively via
 /// `ow_core::install`).
 ///
-/// Results are cached in a bounded thread-safe process-wide table keyed by normalized `Startup.upk`
+/// Results are cached in a bounded thread-safe process-wide table AND (outside `#[cfg(test)]`,
+/// unless `OPENWILLOW_DISABLE_DISK_CACHE=1`) in a versioned on-disk binary cache under
+/// `OPENWILLOW_CACHE_DIR` or `<repo_root>/local/cache/meta_v1/`, keyed by normalized `Startup.upk`
 /// path, byte length, `mtime`, and (for files `<= 256 KiB`) an FNV-1a 64-bit content fingerprint.
 /// Errors are never cached.
 pub fn extract_challenges_from_cooked(
     cooked: &Path,
+) -> Result<Vec<ExtractedChallengeDef>, ChallengeExtractError> {
+    let disk_dir = default_disk_cache_dir();
+    extract_challenges_from_cooked_with_cache_dir(cooked, disk_dir.as_deref())
+}
+
+/// Same as [`extract_challenges_from_cooked`], using an explicit on-disk cache directory when
+/// `cache_dir` is `Some` (bypassed when `OPENWILLOW_DISABLE_DISK_CACHE=1`).
+pub fn extract_challenges_from_cooked_with_cache_dir(
+    cooked: &Path,
+    cache_dir: Option<&Path>,
 ) -> Result<Vec<ExtractedChallengeDef>, ChallengeExtractError> {
     let startup_path = install::resolve_or_join(cooked, "Startup.upk")?;
     let cache_key = fingerprint_file(&startup_path);
@@ -583,9 +937,23 @@ pub fn extract_challenges_from_cooked(
     {
         return Ok((*cached).clone());
     }
+    let effective_disk_dir = if disk_cache_disabled_by_env() {
+        None
+    } else {
+        cache_dir
+    };
+    if let (Some(dir), Some(key)) = (effective_disk_dir, cache_key.as_ref())
+        && let Some(disk_defs) = load_challenges_disk_cache(dir, key)
+    {
+        cache_insert_challenges(key.clone(), Arc::new(disk_defs.clone()));
+        return Ok(disk_defs);
+    }
     let startup = Package::load(&startup_path)?;
     let extracted = extract_challenges_from_package(&startup)?;
     if let Some(key) = cache_key {
+        if let Some(dir) = effective_disk_dir {
+            save_challenges_disk_cache(dir, &key, &extracted);
+        }
         cache_insert_challenges(key, Arc::new(extracted.clone()));
     }
     Ok(extracted)
@@ -1056,5 +1424,217 @@ mod tests {
         assert!(multi_tier >= 50, "expected >= 50 multi-tier challenges, got {multi_tier}");
         assert_eq!(positive_goals, total_tiers);
         assert_eq!(positive_rewards, total_tiers);
+    }
+
+    #[test]
+    fn synthetic_challenges_disk_cache_roundtrip_stale_mtime_and_corruption_recovery() {
+        let _guard = global_cache_test_guard();
+        clear_challenges_cache();
+
+        let dir = ScratchDir::new("disk_roundtrip");
+        let cache_dir = ScratchDir::new("disk_cache_out");
+        let startup_path = dir.0.join("Startup.upk");
+
+        let bytes_v1 = build_synthetic_startup_challenge_bytes("Alpha Drill", "Cat Alpha", 10, 5);
+        std::fs::write(&startup_path, &bytes_v1).expect("write v1 Startup.upk");
+
+        // 1. Cold load writes versioned binary disk cache.
+        let cold = extract_challenges_from_cooked_with_cache_dir(&dir.0, Some(&cache_dir.0))
+            .expect("cold extract");
+        assert_eq!(CHALLENGES_DISK_CACHE_HITS.load(AtomicOrdering::Relaxed), 0);
+        assert_eq!(cold.len(), 1);
+
+        let key_v1 = fingerprint_file(&startup_path).expect("fingerprint v1");
+        let cache_file = challenges_disk_cache_path(&cache_dir.0, &key_v1);
+        assert!(cache_file.is_file(), "disk cache file must be created atomically");
+
+        // 2. Clearing in-memory cache forces warm load from disk cache (bit-for-bit identical).
+        clear_challenges_cache();
+        let warm = extract_challenges_from_cooked_with_cache_dir(&dir.0, Some(&cache_dir.0))
+            .expect("warm extract from disk cache");
+        assert_eq!(CHALLENGES_DISK_CACHE_HITS.load(AtomicOrdering::Relaxed), 1);
+        assert_eq!(cold, warm, "warm disk cache output must be bit-identical to cold extract");
+
+        // 3. Stale mtime invalidation: advance mtime by +10s without changing content -> cache misses and refreshes.
+        clear_challenges_cache();
+        let bumped_mtime = SystemTime::now() + std::time::Duration::from_secs(10);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&startup_path)
+            .expect("open for mtime bump")
+            .set_modified(bumped_mtime)
+            .expect("set_modified");
+        let after_mtime = extract_challenges_from_cooked_with_cache_dir(&dir.0, Some(&cache_dir.0))
+            .expect("extract after stale mtime");
+        assert_eq!(
+            CHALLENGES_DISK_CACHE_HITS.load(AtomicOrdering::Relaxed),
+            0,
+            "stale mtime must invalidate disk cache"
+        );
+        assert_eq!(cold, after_mtime);
+
+        // Next call after refresh must hit disk cache again.
+        clear_challenges_cache();
+        let warm_refreshed = extract_challenges_from_cooked_with_cache_dir(&dir.0, Some(&cache_dir.0))
+            .expect("warm extract after refresh");
+        assert_eq!(CHALLENGES_DISK_CACHE_HITS.load(AtomicOrdering::Relaxed), 1);
+        assert_eq!(cold, warm_refreshed);
+
+        // 4. Corruption recovery: bad magic, wrong version, checksum bit-flip, truncation, trailing byte, absurd count.
+        let valid_blob = std::fs::read(&cache_file).expect("read valid cache blob");
+        let mut corrupt_cases: Vec<(&str, Vec<u8>)> = Vec::new();
+        let mut bad_magic = valid_blob.clone();
+        bad_magic[0] ^= 0xFF;
+        corrupt_cases.push(("bad_magic", bad_magic));
+
+        let mut bad_version = valid_blob.clone();
+        bad_version[8..12].copy_from_slice(&99u32.to_le_bytes());
+        corrupt_cases.push(("bad_version", bad_version));
+
+        let mut bit_flip = valid_blob.clone();
+        let last_idx = bit_flip.len() - 1;
+        bit_flip[last_idx] ^= 0x01;
+        corrupt_cases.push(("checksum_bit_flip", bit_flip));
+
+        corrupt_cases.push(("truncated", valid_blob[..valid_blob.len() / 2].to_vec()));
+
+        let mut trailing = valid_blob.clone();
+        trailing.push(0xAA);
+        corrupt_cases.push(("trailing_byte", trailing));
+
+        // Craft a valid-checksum payload with an absurdly huge defs_count to verify OOM bounds guard.
+        let key_now = fingerprint_file(&startup_path).expect("fingerprint now");
+        let mut malicious_body = BinWriter::new();
+        malicious_body.write_u32(1);
+        malicious_body.write_str(&key_now.path.to_string_lossy()).unwrap();
+        malicious_body.write_u64(key_now.file_len);
+        malicious_body.write_i128(key_now.modified_nanos);
+        malicious_body.write_u64(key_now.content_hash);
+        malicious_body.write_u32(u32::MAX);
+        let mut malicious = Vec::new();
+        malicious.extend_from_slice(CHALLENGES_DISK_CACHE_MAGIC);
+        malicious.extend_from_slice(&CHALLENGES_DISK_CACHE_VERSION.to_le_bytes());
+        malicious.extend_from_slice(&fnv1a_64(&malicious_body.buf).to_le_bytes());
+        malicious.extend_from_slice(&malicious_body.buf);
+        corrupt_cases.push(("oversized_count", malicious));
+
+        for (label, bad_bytes) in corrupt_cases {
+            clear_challenges_cache();
+            std::fs::write(&cache_file, &bad_bytes).expect("write corrupt cache file");
+            let recovered = extract_challenges_from_cooked_with_cache_dir(&dir.0, Some(&cache_dir.0))
+                .expect("corrupt cache must fall back to cold extraction cleanly");
+            assert_eq!(
+                CHALLENGES_DISK_CACHE_HITS.load(AtomicOrdering::Relaxed),
+                0,
+                "corrupt case {label} must not count as disk cache hit"
+            );
+            assert_eq!(recovered, cold, "corrupt case {label} must recover exact data");
+
+            // Self-healed cache must hit on the next warm load.
+            clear_challenges_cache();
+            let healed = extract_challenges_from_cooked_with_cache_dir(&dir.0, Some(&cache_dir.0))
+                .expect("healed warm load");
+            assert_eq!(
+                CHALLENGES_DISK_CACHE_HITS.load(AtomicOrdering::Relaxed),
+                1,
+                "cache must self-heal after {label}"
+            );
+            assert_eq!(healed, cold);
+        }
+
+        // 5. Same-size content rewrite invalidates disk cache too.
+        clear_challenges_cache();
+        let bytes_v2 = build_synthetic_startup_challenge_bytes("Omega Drill", "Cat Omega", 20, 9);
+        assert_eq!(bytes_v1.len(), bytes_v2.len());
+        std::fs::write(&startup_path, &bytes_v2).expect("write v2 Startup.upk");
+        let after_v2 = extract_challenges_from_cooked_with_cache_dir(&dir.0, Some(&cache_dir.0))
+            .expect("v2 extract");
+        assert_eq!(CHALLENGES_DISK_CACHE_HITS.load(AtomicOrdering::Relaxed), 0);
+        assert_eq!(after_v2[0].name, "Omega Drill");
+    }
+
+    #[test]
+    fn synthetic_challenges_disk_cache_env_flags_and_dir_resolution() {
+        use std::ffi::OsStr;
+
+        assert!(parse_disable_disk_cache_flag(Some(OsStr::new("1"))));
+        assert!(parse_disable_disk_cache_flag(Some(OsStr::new("true"))));
+        assert!(parse_disable_disk_cache_flag(Some(OsStr::new("YES"))));
+        assert!(!parse_disable_disk_cache_flag(Some(OsStr::new("0"))));
+        assert!(!parse_disable_disk_cache_flag(Some(OsStr::new(""))));
+        assert!(!parse_disable_disk_cache_flag(None));
+
+        let repo = ScratchDir::new("repo_root_resolve");
+        std::fs::write(repo.0.join("Cargo.toml"), "[workspace]\n").unwrap();
+        std::fs::create_dir_all(repo.0.join("crates").join("ow-assets")).unwrap();
+        let nested = repo.0.join("crates").join("ow-assets");
+
+        // Disabled overrides everything.
+        assert_eq!(
+            resolve_default_disk_cache_dir_from(
+                Some(OsStr::new("1")),
+                Some(OsStr::new("/tmp/custom")),
+                Some(&nested),
+                None,
+            ),
+            None
+        );
+        // Explicit OPENWILLOW_CACHE_DIR wins over repo root.
+        assert_eq!(
+            resolve_default_disk_cache_dir_from(
+                None,
+                Some(OsStr::new("/tmp/custom_cache")),
+                Some(&nested),
+                None,
+            ),
+            Some(PathBuf::from("/tmp/custom_cache"))
+        );
+        // Repo root discovery yields <repo_root>/local/cache/meta_v1.
+        assert_eq!(
+            resolve_default_disk_cache_dir_from(None, None, Some(&nested), None),
+            Some(repo.0.join("local").join("cache").join("meta_v1"))
+        );
+        // In #[cfg(test)], default_disk_cache_dir() is disabled by default.
+        assert_eq!(default_disk_cache_dir(), None);
+    }
+
+    #[test]
+    #[ignore = "benchmarks cold vs warm on-disk challenges cache on installed Borderlands 2 Startup.upk"]
+    fn real_install_challenges_disk_cache_benchmark() {
+        let _guard = global_cache_test_guard();
+        let install_root = std::env::var_os("OPENWILLOW_BL2")
+            .or_else(|| std::env::var_os("OW_BL2_ROOT"))
+            .map(PathBuf::from)
+            .expect("set OPENWILLOW_BL2 or OW_BL2_ROOT");
+        let cooked = install::cooked_or_join(&install_root).expect("resolve CookedPCConsole");
+        let cache_dir = ScratchDir::new("real_bench");
+
+        clear_challenges_cache();
+        Package::clear_load_cache();
+        let t0 = std::time::Instant::now();
+        let cold = extract_challenges_from_cooked_with_cache_dir(&cooked, Some(&cache_dir.0))
+            .expect("cold challenges extract");
+        let cold_us = t0.elapsed().as_micros();
+
+        clear_challenges_cache();
+        Package::clear_load_cache();
+        let t1 = std::time::Instant::now();
+        let warm = extract_challenges_from_cooked_with_cache_dir(&cooked, Some(&cache_dir.0))
+            .expect("warm challenges disk-cache load");
+        let warm_us = t1.elapsed().as_micros();
+
+        println!(
+            "challenges benchmark: defs={}, cold={}.{:03} ms, warm={}.{:03} ms, disk_hits={}",
+            cold.len(),
+            cold_us / 1000,
+            cold_us % 1000,
+            warm_us / 1000,
+            warm_us % 1000,
+            CHALLENGES_DISK_CACHE_HITS.load(AtomicOrdering::Relaxed),
+        );
+        assert_eq!(cold, warm, "warm disk cache challenges must match cold extraction bit-for-bit");
+        assert!(cold.len() >= 100);
+        assert_eq!(CHALLENGES_DISK_CACHE_HITS.load(AtomicOrdering::Relaxed), 1);
+        assert!(warm_us < 20_000, "warm challenges disk cache load too slow: {warm_us} us");
     }
 }

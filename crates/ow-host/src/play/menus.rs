@@ -12,6 +12,9 @@ use ow_save::model::{
 
 use crate::inventory::{BackpackItem, ItemMark};
 use crate::loadout::GestaltParts;
+use crate::play::ui_layer::{
+    BackgroundMenuExtractConfig, BackgroundMenuKind, BackgroundMenuPollReport,
+};
 use crate::vendor_movie::BlackMarketSduRow;
 use crate::weapon_firing_data::SplashSpec;
 
@@ -1463,6 +1466,86 @@ impl PlayWorld {
         &self.pause_menu
     }
 
+    /// Returns the currently open secondary menu slot (if any) so host callers can trigger
+    /// on-demand background readiness ONLY for the menu the player actually opened
+    /// (Wave 6 Lane W6-3, AI-assisted (Antigravity / Gemini 4 Neon)).
+    pub fn active_open_menu_kind(&self) -> Option<BackgroundMenuKind> {
+        if self.front_end_menu.open || self.pause_menu.open {
+            return Some(BackgroundMenuKind::Pause);
+        }
+        if self.fast_travel_menu.open {
+            return Some(BackgroundMenuKind::FastTravel);
+        }
+        if self.vendors.is_open() {
+            return Some(BackgroundMenuKind::Vendor);
+        }
+        if self.inventory.is_open() {
+            return Some(match self.active_status_tab {
+                StatusMenuTab::Skills => BackgroundMenuKind::Skills,
+                StatusMenuTab::Map => BackgroundMenuKind::Map,
+                StatusMenuTab::MissionLog => BackgroundMenuKind::Missions,
+                StatusMenuTab::Inventory | StatusMenuTab::BadassRank => {
+                    BackgroundMenuKind::StatusMenu
+                }
+            });
+        }
+        None
+    }
+
+    /// Queues parallel background extraction for all secondary menus in `--play` mode
+    /// (`StatusMenu`, `Skills`, `Map`, `Missions`, `Vendor`, `Pause`, `FastTravel`, `Scope`) so
+    /// Frame 1 ONLY waits for `UI_HUD` (Wave 6 Lane W6-3, AI-assisted (Antigravity / Gemini 4 Neon)).
+    pub fn queue_secondary_menus_for_play(
+        &self,
+        ui: &mut WindowedUiLayer,
+        install_root: &Path,
+        cooked_dir: &Path,
+        map_upk: Option<&Path>,
+    ) {
+        let config = BackgroundMenuExtractConfig::for_play_mode(
+            install_root.to_path_buf(),
+            cooked_dir.to_path_buf(),
+            self.map_label.clone(),
+            map_upk.map(Path::to_path_buf),
+            self.player_level.max(1),
+        );
+        ui.queue_background_menu_config(config);
+    }
+
+    /// Queues parallel background extraction for all secondary menus in `--front-end` mode
+    /// (excluding `Pause` / `TitleMenusClik`, which is Frame 1 primary on the title screen;
+    /// Wave 6 Lane W6-3).
+    pub fn queue_secondary_menus_for_front_end(
+        &self,
+        ui: &mut WindowedUiLayer,
+        install_root: &Path,
+        cooked_dir: &Path,
+        map_upk: Option<&Path>,
+    ) {
+        let config = BackgroundMenuExtractConfig::for_front_end_mode(
+            install_root.to_path_buf(),
+            cooked_dir.to_path_buf(),
+            self.map_label.clone(),
+            map_upk.map(Path::to_path_buf),
+            self.player_level.max(1),
+        );
+        ui.queue_background_menu_config(config);
+    }
+
+    /// Polls any completed background secondary menus non-blockingly and, if the player currently
+    /// has a secondary menu open, ensures that single menu is ready immediately via on-demand
+    /// fallback (Wave 6 Lane W6-3).
+    pub fn poll_and_prepare_active_menu(
+        &self,
+        ui: &mut WindowedUiLayer,
+    ) -> BackgroundMenuPollReport {
+        let report = ui.poll_background_menu_loads();
+        if let Some(active) = self.active_open_menu_kind() {
+            let _ = ui.prepare_menu_for_open(active);
+        }
+        report
+    }
+
     /// Queues a native Scaleform Vending Machine click directly (for host tests without a window).
     pub fn push_vendor_click(&mut self, action: VendorClickAction) {
         self.pending_vendor_clicks.push(action);
@@ -2705,35 +2788,46 @@ impl PlayWorld {
 /// Applies ordered [`StatusMenuAction`] commands emitted by [`PlayWorld`] onto [`WindowedUiLayer`]
 /// (tab switching plus Maya Skills Tree navigation, allocation, and respec; lane A6, **UNVERIFIED**).
 pub fn apply_status_menu_actions(ui: &mut WindowedUiLayer, actions: &[StatusMenuAction]) {
+    if actions.is_empty() {
+        return;
+    }
+    let _ = ui.poll_background_menu_loads();
     for &action in actions {
         match action {
             StatusMenuAction::SetTab(tab) => {
+                ui.ensure_status_tab_background_ready(tab);
                 let _ = ui.set_status_tab(tab);
             }
             StatusMenuAction::SkillCycleTree(delta) => {
+                ui.ensure_status_tab_background_ready(StatusMenuTab::Skills);
                 if delta != 0 && !ui.skill_tree().is_overview_mode() {
                     let _ = ui.skill_tree_mut().cycle_tree(delta as isize);
                 }
             }
             StatusMenuAction::SkillSelectTree(tree_idx) => {
+                ui.ensure_status_tab_background_ready(StatusMenuTab::Skills);
                 if !ui.skill_tree().is_overview_mode() {
                     let _ = ui.skill_tree_mut().select_tree(usize::from(tree_idx));
                 }
             }
             StatusMenuAction::SkillMoveCursor(delta) => {
+                ui.ensure_status_tab_background_ready(StatusMenuTab::Skills);
                 if delta != 0 && !ui.skill_tree().is_overview_mode() {
                     let _ = ui.skill_tree_mut().move_cursor(delta as isize);
                 }
             }
             StatusMenuAction::SkillSpend => {
+                ui.ensure_status_tab_background_ready(StatusMenuTab::Skills);
                 if !ui.skill_tree().is_overview_mode() {
                     let _ = ui.skill_tree_mut().allocate_selected();
                 }
             }
             StatusMenuAction::SkillRespec => {
+                ui.ensure_status_tab_background_ready(StatusMenuTab::Skills);
                 let _ = ui.skill_tree_mut().refund_all();
             }
             StatusMenuAction::SkillToggleOverview => {
+                ui.ensure_status_tab_background_ready(StatusMenuTab::Skills);
                 let _ = ui.skill_tree_mut().toggle_overview();
             }
             StatusMenuAction::MapPan { dx, dy } => {
@@ -2830,6 +2924,9 @@ pub(super) fn sync_status_menu_views_with_mission(
     inv_view: &InventoryOverlayView,
     sanctuary_mission_log: Option<&MissionLogTabView>,
 ) {
+    let _ = ui.poll_background_menu_loads();
+    ui.ensure_status_tab_background_ready(ui.active_status_tab());
+
     // 1. Seed MayaSkillTreeState available points once per player level change without clobbering
     //    spent points or pre-configured pools.
     let raw_level = hud
@@ -3776,5 +3873,84 @@ mod tests {
                 .iter()
                 .any(|p| p.pool_key == "Grenade" && p.current == 4 && p.max == 5 && p.sdu_level == 2)
         );
+    }
+
+    #[test]
+    fn w6_3_menus_active_open_menu_kind_and_on_demand_background_readiness() {
+        use crate::play::ui_layer::{BackgroundMenuExtractors, BackgroundMenuKind};
+        use ow_assets::swf_movie::{PauseMenuSwfBundle, StatusMenuSwfBundle};
+
+        let mut world = PlayWorld::new(
+            test_world(),
+            test_mover(),
+            None,
+            Rc::new(RefCell::new(PlayStats::default())),
+        );
+        assert_eq!(world.active_open_menu_kind(), None);
+
+        world.pause_menu.open = true;
+        assert_eq!(world.active_open_menu_kind(), Some(BackgroundMenuKind::Pause));
+        world.pause_menu.open = false;
+
+        world.fast_travel_menu.open = true;
+        assert_eq!(
+            world.active_open_menu_kind(),
+            Some(BackgroundMenuKind::FastTravel)
+        );
+        world.fast_travel_menu.open = false;
+
+        let _ = world.inventory.open(Some(0));
+        world.active_status_tab = StatusMenuTab::Inventory;
+        assert_eq!(
+            world.active_open_menu_kind(),
+            Some(BackgroundMenuKind::StatusMenu)
+        );
+        world.active_status_tab = StatusMenuTab::Skills;
+        assert_eq!(world.active_open_menu_kind(), Some(BackgroundMenuKind::Skills));
+        world.active_status_tab = StatusMenuTab::Map;
+        assert_eq!(world.active_open_menu_kind(), Some(BackgroundMenuKind::Map));
+        world.active_status_tab = StatusMenuTab::MissionLog;
+        assert_eq!(
+            world.active_open_menu_kind(),
+            Some(BackgroundMenuKind::Missions)
+        );
+
+        // Verify `prepare_menu_for_open`, `poll_and_prepare_active_menu`, and
+        // `apply_status_menu_actions` trigger on-demand readiness cleanly for background-queued
+        // secondary menus.
+        let mut ui = WindowedUiLayer::new();
+        let empty_swf = vec![b'F', b'W', b'S', 9, 12, 0, 0, 0, 0, 0, 30, 0];
+        let pause_swf = empty_swf.clone();
+        let status_swf = empty_swf;
+        let extractors = BackgroundMenuExtractors::new()
+            .with_pause(move || {
+                let mut assets = BTreeMap::new();
+                assets.insert(
+                    "UI_FrontEnd_TitleMenusClik/TitleMenusClik.swf".to_string(),
+                    pause_swf.clone(),
+                );
+                Ok(PauseMenuSwfBundle::from_parts(pause_swf, assets, Vec::new()))
+            })
+            .with_status_menu(move || {
+                let mut assets = BTreeMap::new();
+                assets.insert("UI_StatusMenu/StatusMenu.swf".to_string(), status_swf.clone());
+                Ok(StatusMenuSwfBundle::from_parts(
+                    status_swf,
+                    assets,
+                    Vec::new(),
+                    0,
+                ))
+            });
+        ui.queue_background_menu_extractors(extractors);
+
+        world.pause_menu.open = true;
+        let _ = world.poll_and_prepare_active_menu(&mut ui);
+        assert!(ui.has_bl2_pause());
+        assert!(ui.prepare_menu_for_open(BackgroundMenuKind::Pause));
+
+        apply_status_menu_actions(&mut ui, &[StatusMenuAction::SetTab(StatusMenuTab::Skills)]);
+        assert_eq!(ui.active_status_tab(), StatusMenuTab::Skills);
+        assert!(ui.has_bl2_inventory());
+        assert_eq!(ui.poll_background_menu_loads().pending_remaining, 0);
     }
 }

@@ -65,7 +65,7 @@ pub const DEFAULT_UNIFIED_SAVE_SLOT: u32 = 1;
 pub const USAGE: &str = "usage: ow-host --game <Borderlands 2 install folder> [--window | --frames N [--time-limit S]] [--no-vsync]\n       \
                          [--map NAME [--size WxH] [--screenshot PATH]]\n       \
                          ow-host --game <Borderlands 2 install folder> --walk\n       \
-                         ow-host --game <Borderlands 2 install folder> [--map NAME] --play [--play-script FILE] [--weapon FILE] [--roll-gun QUERY]... [--arms DIR] [--pawn NAME DIR X Y Z YAW]... [--world-pawns DIR]... [--ui-swf FILE]... [--no-ui] [--no-world] [--fov DEG] [--save-slot N] [--import-bl2-save FILE] [--front-end] [--size WxH] [--screenshot PATH] [--no-vsync]\n       \
+                         ow-host --game <Borderlands 2 install folder> [--map NAME] --play [--play-script FILE] [--weapon FILE] [--roll-gun QUERY]... [--arms DIR] [--pawn NAME DIR X Y Z YAW]... [--world-pawns DIR]... [--ui-swf FILE]... [--no-ui] [--no-world] [--fov DEG] [--save-slot N] [--import-bl2-save FILE] [--front-end] [--skip-intro] [--size WxH] [--screenshot PATH] [--no-vsync]\n       \
                          ow-host --game <Borderlands 2 install folder> --map NAME --play-script FILE [--weapon FILE] [--roll-gun QUERY]... [--ui-swf FILE]... [--no-world] [--save-slot N] [--import-bl2-save FILE] [--front-end]\n       \
                          ow-host --slice-gate [--cooked DIR | --game DIR] [--windowed [--size WxH] [--no-vsync]] [--past-errors] [--ui-swf FILE]...\n       \
                          ow-host --headless-probe";
@@ -138,6 +138,9 @@ pub enum Command {
         /// Start in the native BL2 Front-End Main Menu / Character Select (`TitleMenusClik.swf`;
         /// default `false`; lane WAB-INT, UNVERIFIED).
         front_end: bool,
+        /// Skip the Borderlands 2 startup intro sequence (`2K_logo` -> `Gearbox_logo` -> `Attract`;
+        /// default `false`; lane W6-9, **UNVERIFIED**).
+        skip_intro: bool,
     },
     /// The script through the play simulation with no window.
     PlayHeadless {
@@ -204,6 +207,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
     let mut save_slot: Option<u32> = None;
     let mut import_bl2_save: Option<PathBuf> = None;
     let mut front_end = false;
+    let mut skip_intro = false;
     let mut slice_gate = false;
     let mut cooked: Option<PathBuf> = None;
     let mut windowed = false;
@@ -364,6 +368,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
                 }
             }
             "--front-end" => front_end = set_once(front_end, "--front-end")?,
+            "--skip-intro" => skip_intro = set_once(skip_intro, "--skip-intro")?,
             "--slice-gate" => slice_gate = set_once(slice_gate, "--slice-gate")?,
             "--windowed" => windowed = set_once(windowed, "--windowed")?,
             "--past-errors" => past_errors = set_once(past_errors, "--past-errors")?,
@@ -413,6 +418,9 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
     if front_end && !play {
         return Err("--front-end needs --play".into());
     }
+    if skip_intro && !play {
+        return Err("--skip-intro needs --play".into());
+    }
     if !slice_gate && (cooked.is_some() || windowed || past_errors) {
         return Err("--cooked, --windowed and --past-errors need --slice-gate".into());
     }
@@ -442,6 +450,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
             || save_slot.is_some()
             || import_bl2_save.is_some()
             || front_end
+            || skip_intro
         {
             return Err("--headless-probe takes no other argument".into());
         }
@@ -466,6 +475,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
             || save_slot.is_some()
             || import_bl2_save.is_some()
             || front_end
+            || skip_intro
         {
             return Err("--slice-gate takes only --cooked/--game, --windowed, --past-errors, --ui-swf, --size and --no-vsync".into());
         }
@@ -537,6 +547,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
                 save_slot: effective_save_slot,
                 import_bl2_save,
                 front_end: effective_front_end,
+                skip_intro,
             });
         }
         if no_vsync || size.is_some() || screenshot.is_some() {
@@ -693,6 +704,7 @@ mod tests {
                 save_slot: None,
                 import_bl2_save: None,
                 front_end: false,
+                skip_intro: false,
             })
         );
         assert_eq!(
@@ -716,6 +728,7 @@ mod tests {
                 save_slot: None,
                 import_bl2_save: None,
                 front_end: false,
+                skip_intro: false,
             })
         );
         assert_eq!(
@@ -739,6 +752,7 @@ mod tests {
                 save_slot: None,
                 import_bl2_save: None,
                 front_end: false,
+                skip_intro: false,
             })
         );
         assert_eq!(
@@ -810,6 +824,7 @@ mod tests {
                 save_slot: None,
                 import_bl2_save: None,
                 front_end: false,
+                skip_intro: false,
             })
         );
         assert!(matches!(
@@ -988,6 +1003,7 @@ mod tests {
                 save_slot: None,
                 import_bl2_save: None,
                 front_end: true,
+                skip_intro: false,
             })
         );
         assert!(matches!(
@@ -1028,6 +1044,7 @@ mod tests {
                 save_slot: Some(DEFAULT_UNIFIED_SAVE_SLOT),
                 import_bl2_save: None,
                 front_end: true,
+                skip_intro: false,
             })
         );
         // Optional window/render flags work without `--map` on unified boot.
@@ -1116,6 +1133,33 @@ mod tests {
             &["--game", "X", "--play", "--import-bl2-save"],
             &["--game", "X", "--play", "--import-bl2-save", ""],
             &["--game", "X", "--play", "--import-bl2-save", "a.sav", "--import-bl2-save", "b.sav"],
+        ] {
+            assert!(p(bad).is_err(), "{bad:?} was accepted");
+        }
+    }
+
+    #[test]
+    fn skip_intro_flag_defaults_false_and_validates_combinations() {
+        assert!(matches!(
+            p(&["--game", "X", "--play"]),
+            Ok(Command::Play { skip_intro: false, .. })
+        ));
+        assert!(matches!(
+            p(&["--game", "X", "--play", "--skip-intro"]),
+            Ok(Command::Play { skip_intro: true, .. })
+        ));
+        assert!(matches!(
+            p(&["--game", "X", "--map", "Glacial_P", "--play", "--skip-intro"]),
+            Ok(Command::Play { ref map, skip_intro: true, .. }) if map == "Glacial_P"
+        ));
+        for bad in [
+            &["--game", "X", "--skip-intro"][..],
+            &["--game", "X", "--window", "--skip-intro"],
+            &["--game", "X", "--walk", "--skip-intro"],
+            &["--slice-gate", "--skip-intro"],
+            &["--headless-probe", "--skip-intro"],
+            &["--game", "X", "--map", "Glacial_P", "--play-script", "w.txt", "--skip-intro"],
+            &["--game", "X", "--play", "--skip-intro", "--skip-intro"],
         ] {
             assert!(p(bad).is_err(), "{bad:?} was accepted");
         }

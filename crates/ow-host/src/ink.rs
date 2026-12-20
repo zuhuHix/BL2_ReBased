@@ -31,7 +31,7 @@
 //! 5. **Thresholded multiplicative darkening.** When `factor <= 244.0 / 255.0`, the pixel darkens
 //!    via `scene.rgb *= factor`; weaker gradients remain untouched, eliminating floor banding.
 
-use ow_core::num::{sqrt_f64, tan_f64};
+use ow_core::num::{exp_f64, pow_f32, sqrt_f64, tan_f64};
 
 use crate::camera::{FOV_DEG, NEAR};
 use crate::frame::Mat4;
@@ -68,6 +68,28 @@ pub const WILLOW_INK_4TAP_V_COEFF: f32 = 3.6;
 pub const WILLOW_INK_FLAT_REJECT_RATIO: f32 = 0.985;
 /// Linear depth ceiling (uu) at or above which ink is suppressed as sky (`z_c >= 65000.0`).
 pub const WILLOW_INK_SKY_DEPTH_UU: f32 = 65_000.0;
+/// Distance (uu) where smooth atmospheric far-horizon ink dissolve begins so foreground rocks,
+/// crates, weapons, characters, and midground ridges (`<= 2400 uu`) keep 100% crisp comic ink
+/// (**UNVERIFIED** live calibration).
+pub const WILLOW_INK_DIST_FADE_START_UU: f32 = 2_400.0;
+/// Distance (uu) where smooth atmospheric far-horizon ink dissolve reaches `0.0` so distant
+/// icebergs and fjord cliffs dissolve seamlessly into pale horizon fog instead of keeping harsh
+/// pitch-black outlines (**UNVERIFIED** live calibration).
+pub const WILLOW_INK_DIST_FADE_END_UU: f32 = 9_500.0;
+/// Default distance (uu) where primary volumetric/height fog starts attenuating world ink
+/// outlines when callers supply `fog_start <= 0.0` (**UNVERIFIED** live calibration).
+pub const WILLOW_INK_FOG_START_UU: f32 = 550.0;
+/// Foreground protection floor (uu) for dual-fog ink attenuation so `< 500 uu` silhouettes stay
+/// 100% crisp even when a height-fog layer starts at `0.0` (**UNVERIFIED** live calibration).
+pub const WILLOW_INK_FOG_FOREGROUND_PROTECT_UU: f32 = 500.0;
+/// Optical-depth scale multiplier for dual-fog transmittance ink dissolve (**UNVERIFIED** live).
+pub const WILLOW_INK_FOG_OPTICAL_SCALE: f32 = 0.95;
+/// Power curve exponent applied to atmospheric fog transmittance when dissolving distant world
+/// ink outlines (**UNVERIFIED** live calibration).
+pub const WILLOW_INK_FOG_POWER_EXPONENT: f32 = 2.2;
+/// Maximum linear view distance (uu) evaluated by dual-fog ink attenuation (`< WILLOW_INK_SKY_DEPTH_UU`;
+/// **UNVERIFIED** live calibration).
+pub const WILLOW_INK_FOG_MAX_DEPTH_UU: f32 = 64_000.0;
 /// Minimum multiplicative darkening factor applied at full ink alpha so comic strokes stay soft
 /// tinted charcoal rather than crushing to pure `#000000` (`UNVERIFIED` live calibration).
 pub const WILLOW_INK_MIN_FACTOR: f32 = 0.14;
@@ -124,6 +146,74 @@ fn ink_rel_depth_two_sided(d_c: f32, d_i: f32, d_sky: f32) -> f32 {
     return d_c / d_eff - 1.0;
 }
 
+// Smooth atmospheric far-horizon ink dissolve in direct reverse-Z depth space:
+// - Foreground & midground (`z <= 2400 uu`, `d_c >= near_plane / 2400.0`): exact `1.0` with zero divisions.
+// - Distant cliffs & icebergs (`2400..9500 uu`): smooth C1 polynomial dissolve to `0.0` (zero `pow(0, y)` hazard)
+//   so far ridges never float with harsh pitch-black outlines in pale blue horizon fog (UNVERIFIED live).
+fn ink_far_distance_atten(d_c: f32, near_plane: f32) -> f32 {
+    if (!(d_c > 1e-6) || !(near_plane > 1e-4)) {
+        return 0.0;
+    }
+    let d_fade_start = near_plane * (1.0 / 2400.0);
+    if (d_c >= d_fade_start) {
+        return 1.0;
+    }
+    let d_fade_end = near_plane * (1.0 / 9500.0);
+    if (d_c <= d_fade_end) {
+        return 0.0;
+    }
+    let z_c = near_plane / d_c;
+    let t = clamp((z_c - 2400.0) / (9500.0 - 2400.0), 0.0, 1.0);
+    let u = clamp(1.0 - t, 0.0, 1.0);
+    let s = u * u * (3.0 - 2.0 * u);
+    return s * u;
+}
+
+// Reusable dual-fog atmospheric transmittance ink dissolve for reverse-Z depth `d_c`:
+// preserves `< 500 uu` foreground silhouettes at `1.0`, dissolves distant outlines smoothly toward
+// `0.0` proportional to combined primary + secondary Beer-Lambert transmittance, and strictly
+// guards `pow()` against zero bases (UNVERIFIED live calibration).
+fn ink_dual_fog_transmittance_atten(
+    d_c: f32,
+    near_plane: f32,
+    fog_density: f32,
+    fog_start: f32,
+    fog_max_opacity: f32,
+    sec_density: f32,
+    sec_start: f32,
+    sec_max_opacity: f32,
+) -> f32 {
+    if (!(d_c > 1e-6) || !(near_plane > 1e-4)) {
+        return 0.0;
+    }
+    let f1_d = max(fog_density, 0.0);
+    let f1_max = clamp(fog_max_opacity, 0.0, 1.0);
+    let f2_d = max(sec_density, 0.0);
+    let f2_max = clamp(sec_max_opacity, 0.0, 1.0);
+    if ((f1_d <= 1e-6 || f1_max <= 1e-6) && (f2_d <= 1e-6 || f2_max <= 1e-6)) {
+        return 1.0;
+    }
+    let z_ink = min(near_plane / d_c, 64000.0);
+    var fog_t1 = 0.0;
+    if (f1_d > 1e-6 && f1_max > 1e-6) {
+        let f1_start = select(max(fog_start, 500.0), 550.0, fog_start <= 0.0);
+        let tau_1 = min(f1_d * max(z_ink - f1_start, 0.0) * 0.95, 20.0);
+        fog_t1 = min(1.0 - exp(-tau_1), f1_max);
+    }
+    var fog_t2 = 0.0;
+    if (f2_d > 1e-6 && f2_max > 1e-6) {
+        let f2_start = max(sec_start, 500.0);
+        let tau_2 = min(f2_d * max(z_ink - f2_start, 0.0) * 0.95, 20.0);
+        fog_t2 = min(1.0 - exp(-tau_2), f2_max);
+    }
+    let transmittance = clamp((1.0 - fog_t1) * (1.0 - fog_t2), 0.0, 1.0);
+    return select(
+        pow(max(transmittance, 1e-6), 2.2),
+        0.0,
+        transmittance <= 1e-4,
+    );
+}
+
 // Integrated-GPU fast 4-tap cardinal cross Sobel one-sided reverse-Z comic ink at ±2 texels:
 // cuts depth texture bandwidth by 50% (4 loads vs 8) while preserving exact horizontal (`12.0`)
 // and vertical (`3.6`) axis-aligned silhouette/floor response (UNVERIFIED host performance profile).
@@ -136,6 +226,10 @@ fn compute_bl2_ink_alpha_4tap(
 ) -> f32 {
     let d_sky_cutoff = near_plane * (1.0 / 65000.0);
     if (!(d_c > 1e-6) || d_c <= d_sky_cutoff || strength <= 1e-4) {
+        return 0.0;
+    }
+    let dist_atten = ink_far_distance_atten(d_c, near_plane);
+    if (dist_atten <= 1e-4) {
         return 0.0;
     }
 
@@ -161,7 +255,7 @@ fn compute_bl2_ink_alpha_4tap(
     let gy = 3.6 * (rel_b - rel_t);
     let g = sqrt(gx * gx + gy * gy);
     let edge = smoothstep(0.22, 1.28, g);
-    return clamp(edge * strength, 0.0, 1.0);
+    return clamp(edge * dist_atten * strength, 0.0, 1.0);
 }
 
 // BL2 FEdgeDetectionPostProcessBlendPixelShader: 8-tap one-sided relative-depth 3x3 Sobel at ±2 texels
@@ -185,6 +279,10 @@ fn compute_bl2_ink_alpha(
     let _unused = width + height + inv_fx + inv_fy + normal_weight + detail_weight;
     let d_sky_cutoff = near_plane * (1.0 / 65000.0);
     if (!(d_c > 1e-6) || d_c <= d_sky_cutoff || strength <= 1e-4) {
+        return 0.0;
+    }
+    let dist_atten = ink_far_distance_atten(d_c, near_plane);
+    if (dist_atten <= 1e-4) {
         return 0.0;
     }
 
@@ -225,7 +323,7 @@ fn compute_bl2_ink_alpha(
            - (1.2 * rel_tl + 1.2 * rel_t + 1.2 * rel_tr);
     let g = sqrt(gx * gx + gy * gy);
     let edge = smoothstep(0.22, 1.28, g);
-    return clamp(edge * strength, 0.0, 1.0);
+    return clamp(edge * dist_atten * strength, 0.0, 1.0);
 }
 
 // Multiplicative darkening floored at 0.14 (tinted charcoal, never #000000 crush) with BL2's
@@ -316,6 +414,101 @@ fn compute_bl2_foreground_ink_alpha(
 }
 "#;
 
+/// CPU mirror of WGSL `ink_far_distance_atten`: returns exact `1.0` for foreground/midground
+/// distances (`<= WILLOW_INK_DIST_FADE_START_UU = 2400 uu`), dissolves smoothly to `0.0` across
+/// `2400..9500 uu` so distant icebergs and fjord cliffs never keep harsh pitch-black outlines, and
+/// returns `0.0` for sky or non-finite distances (**UNVERIFIED** live calibration).
+pub fn eval_willow_ink_distance_atten(z_uu: f32) -> f32 {
+    if !z_uu.is_finite() || z_uu <= 0.0 || z_uu >= WILLOW_INK_DIST_FADE_END_UU {
+        return 0.0;
+    }
+    if z_uu <= WILLOW_INK_DIST_FADE_START_UU {
+        return 1.0;
+    }
+    let span = WILLOW_INK_DIST_FADE_END_UU - WILLOW_INK_DIST_FADE_START_UU;
+    let t = ((z_uu - WILLOW_INK_DIST_FADE_START_UU) / span).clamp(0.0, 1.0);
+    let u = (1.0 - t).clamp(0.0, 1.0);
+    let s = u * u * (3.0 - 2.0 * u);
+    (s * u).clamp(0.0, 1.0)
+}
+
+/// CPU mirror of WGSL `ink_dual_fog_transmittance_atten`: combines primary and optional secondary
+/// Beer-Lambert atmospheric fog transmittance past `fog_start` (with `< 500 uu` foreground
+/// protection) and dissolves distant silhouettes smoothly toward `0.0` with no dark outline floor
+/// (**UNVERIFIED** live calibration).
+#[allow(clippy::too_many_arguments)]
+pub fn eval_willow_ink_fog_attenuation(
+    z_uu: f32,
+    fog_density: f32,
+    fog_start_uu: f32,
+    fog_max_opacity: f32,
+    secondary_density: f32,
+    secondary_start_uu: f32,
+    secondary_max_opacity: f32,
+) -> f32 {
+    if !z_uu.is_finite() || z_uu <= 0.0 {
+        return 0.0;
+    }
+    let f1_d = if fog_density.is_finite() && fog_density > 0.0 {
+        fog_density
+    } else {
+        0.0
+    };
+    let f1_max = if fog_max_opacity.is_finite() {
+        fog_max_opacity.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let f2_d = if secondary_density.is_finite() && secondary_density > 0.0 {
+        secondary_density
+    } else {
+        0.0
+    };
+    let f2_max = if secondary_max_opacity.is_finite() {
+        secondary_max_opacity.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if (f1_d <= 1e-6 || f1_max <= 1e-6) && (f2_d <= 1e-6 || f2_max <= 1e-6) {
+        return 1.0;
+    }
+    let z = z_uu.min(WILLOW_INK_FOG_MAX_DEPTH_UU);
+    let fog_t1 = if f1_d > 1e-6 && f1_max > 1e-6 {
+        let f1_start = if fog_start_uu.is_finite() && fog_start_uu > 0.0 {
+            fog_start_uu.max(WILLOW_INK_FOG_FOREGROUND_PROTECT_UU)
+        } else {
+            WILLOW_INK_FOG_START_UU
+        };
+        let tau_1 = (f64::from(f1_d)
+            * f64::from((z - f1_start).max(0.0))
+            * f64::from(WILLOW_INK_FOG_OPTICAL_SCALE))
+        .min(20.0);
+        ((1.0 - exp_f64(-tau_1)) as f32).min(f1_max)
+    } else {
+        0.0
+    };
+    let fog_t2 = if f2_d > 1e-6 && f2_max > 1e-6 {
+        let f2_start = if secondary_start_uu.is_finite() && secondary_start_uu > 0.0 {
+            secondary_start_uu.max(WILLOW_INK_FOG_FOREGROUND_PROTECT_UU)
+        } else {
+            WILLOW_INK_FOG_FOREGROUND_PROTECT_UU
+        };
+        let tau_2 = (f64::from(f2_d)
+            * f64::from((z - f2_start).max(0.0))
+            * f64::from(WILLOW_INK_FOG_OPTICAL_SCALE))
+        .min(20.0);
+        ((1.0 - exp_f64(-tau_2)) as f32).min(f2_max)
+    } else {
+        0.0
+    };
+    let transmittance = ((1.0 - fog_t1) * (1.0 - fog_t2)).clamp(0.0, 1.0);
+    if transmittance <= 1e-4 {
+        0.0
+    } else {
+        pow_f32(transmittance.max(1e-6), WILLOW_INK_FOG_POWER_EXPONENT).clamp(0.0, 1.0)
+    }
+}
+
 /// CPU mirror of WGSL `ink_rel_depth_one_sided`: computes the one-sided relative depth ratio
 /// directly from reverse-Z depths `d_c` and `d_i` (`d_c / max(d_i, d_sky) - 1.0`, clamped to `>= 0`)
 /// without dividing `near_plane / d_i` (**UNVERIFIED**).
@@ -355,6 +548,14 @@ pub fn eval_willow_ink_edge_reverse_z(
     if !(d_c > 1e-6) || d_c <= d_sky_cutoff {
         return 0.0;
     }
+    let dist_atten = if d_c >= near_plane * (1.0 / WILLOW_INK_DIST_FADE_START_UU) {
+        1.0
+    } else {
+        eval_willow_ink_distance_atten(near_plane / d_c)
+    };
+    if dist_atten <= 1e-4 {
+        return 0.0;
+    }
     let all_finite = d_neighbors_3x3.iter().all(|d| d.is_finite());
     if all_finite {
         let d_min = d_neighbors_3x3.iter().copied().fold(f32::INFINITY, f32::min);
@@ -383,7 +584,7 @@ pub fn eval_willow_ink_edge_reverse_z(
     let g = sqrt_f64(gx * gx + gy * gy) as f32;
     let u = ((g - 0.22) / (1.28 - 0.22)).clamp(0.0, 1.0);
     let edge = u * u * (3.0 - 2.0 * u);
-    (edge * strength).clamp(0.0, 1.0)
+    (edge * dist_atten * strength).clamp(0.0, 1.0)
 }
 
 /// CPU mirror of [`compute_bl2_ink_alpha_4tap`] evaluated directly in reverse-Z depth space
@@ -406,6 +607,14 @@ pub fn eval_willow_ink_edge_reverse_z_4tap(
     if !(d_c > 1e-6) || d_c <= d_sky_cutoff {
         return 0.0;
     }
+    let dist_atten = if d_c >= near_plane * (1.0 / WILLOW_INK_DIST_FADE_START_UU) {
+        1.0
+    } else {
+        eval_willow_ink_distance_atten(near_plane / d_c)
+    };
+    if dist_atten <= 1e-4 {
+        return 0.0;
+    }
     if d_cardinal.iter().all(|d| d.is_finite()) {
         let d_min = d_cardinal.iter().copied().fold(f32::INFINITY, f32::min);
         if d_min > 1e-6 && d_min >= d_c * WILLOW_INK_FLAT_REJECT_RATIO {
@@ -421,7 +630,7 @@ pub fn eval_willow_ink_edge_reverse_z_4tap(
     let g = sqrt_f64(gx * gx + gy * gy) as f32;
     let u = ((g - 0.22) / (1.28 - 0.22)).clamp(0.0, 1.0);
     let edge = u * u * (3.0 - 2.0 * u);
-    (edge * strength).clamp(0.0, 1.0)
+    (edge * dist_atten * strength).clamp(0.0, 1.0)
 }
 
 /// CPU mirror of BL2's 8-tap one-sided relative-depth 3x3 Sobel (`compute_bl2_ink_alpha`) for
@@ -433,6 +642,10 @@ pub fn eval_willow_ink_edge(z_c: f32, z_neighbors_3x3: [f32; 8], strength: f32) 
         || !strength.is_finite()
         || strength <= 1e-4
     {
+        return 0.0;
+    }
+    let dist_atten = eval_willow_ink_distance_atten(z_c);
+    if dist_atten <= 1e-4 {
         return 0.0;
     }
     let inv_zc = 1.0 / f64::from(z_c.max(1e-4));
@@ -465,7 +678,7 @@ pub fn eval_willow_ink_edge(z_c: f32, z_neighbors_3x3: [f32; 8], strength: f32) 
     let g = sqrt_f64(gx * gx + gy * gy) as f32;
     let u = ((g - 0.22) / (1.28 - 0.22)).clamp(0.0, 1.0);
     let edge = u * u * (3.0 - 2.0 * u);
-    (edge * strength).clamp(0.0, 1.0)
+    (edge * dist_atten * strength).clamp(0.0, 1.0)
 }
 
 /// CPU mirror of BL2's `FForegroundEdgeDetectionPostProcessBlendPixelShader` two-sided 8-tap
@@ -2233,6 +2446,390 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {{
         assert!((40..=62).contains(&px(63, 50)), "foreground silhouette must be inked, got {}", px(63, 50));
         assert!(px(65, 50) >= 200, "background side must have zero halo, got {}", px(65, 50));
         assert!(px(30, 50) >= 200, "flat interior must stay un-inked, got {}", px(30, 50));
+
+        drop(data);
+        readback.unmap();
+        assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+    }
+
+    #[test]
+    fn w6_8_distant_cliff_and_iceberg_ink_dissolves_into_horizon_fog_with_guarded_wgsl_pow() {
+        // 1. Every WGSL pow() across BL2_INK_HELPERS_WGSL & BL2_FOREGROUND_INK_HELPERS_WGSL guards
+        //    its base with max(..., 1e-6) — zero pow(0.0, y) hazards.
+        for (name, src) in [
+            ("BL2_INK_HELPERS_WGSL", BL2_INK_HELPERS_WGSL),
+            ("BL2_FOREGROUND_INK_HELPERS_WGSL", BL2_FOREGROUND_INK_HELPERS_WGSL),
+        ] {
+            let code_only: String = src
+                .lines()
+                .map(|line| line.split("//").next().unwrap_or(""))
+                .collect::<Vec<_>>()
+                .join("\n");
+            for (idx, chunk) in code_only.split("pow(").skip(1).enumerate() {
+                assert!(
+                    chunk.starts_with("max(") && chunk.contains("1e-6"),
+                    "{name} pow() #{idx} must guard base with max(..., 1e-6): {chunk:?}"
+                );
+            }
+        }
+        assert!(BL2_INK_HELPERS_WGSL.contains("fn ink_far_distance_atten("));
+        assert!(BL2_INK_HELPERS_WGSL.contains("fn ink_dual_fog_transmittance_atten("));
+
+        // 2. Smooth atmospheric far-distance dissolve: foreground/midground <= 2400 uu stay 1.0,
+        //    mid-distant icebergs soften monotonically, and far fjord cliffs >= 9500 uu dissolve to 0.0.
+        assert_eq!(eval_willow_ink_distance_atten(200.0), 1.0);
+        assert_eq!(eval_willow_ink_distance_atten(1_800.0), 1.0);
+        assert_eq!(eval_willow_ink_distance_atten(2_400.0), 1.0);
+        let d_4000 = eval_willow_ink_distance_atten(4_000.0);
+        let d_5500 = eval_willow_ink_distance_atten(5_500.0);
+        let d_7500 = eval_willow_ink_distance_atten(7_500.0);
+        assert!(
+            d_4000 < 0.80 && d_4000 > d_5500 && d_5500 > d_7500 && d_7500 < 0.08,
+            "monotonic atmospheric dissolve failed: 4000={d_4000:?} 5500={d_5500:?} 7500={d_7500:?}"
+        );
+        assert_eq!(eval_willow_ink_distance_atten(9_500.0), 0.0);
+        assert_eq!(eval_willow_ink_distance_atten(20_000.0), 0.0);
+        assert_eq!(eval_willow_ink_distance_atten(f32::NAN), 0.0);
+
+        // 3. Direct reverse-Z 8-tap & 4-tap mirrors agree with linear eval_willow_ink_edge across
+        //    foreground, mid-distant iceberg, and far cliff silhouettes against sky.
+        let near = 10.0f32;
+        for zc in [300.0f32, 1_800.0, 4_500.0, 6_500.0, 9_500.0, 15_000.0] {
+            let lin = eval_willow_ink_edge(zc, [zc, zc, 65_536.0, zc, 65_536.0, zc, zc, 65_536.0], 1.0);
+            let dc = near / zc;
+            let rev8 = eval_willow_ink_edge_reverse_z(dc, [dc, dc, 0.0, dc, 0.0, dc, dc, 0.0], near, 1.0);
+            let rev4 = eval_willow_ink_edge_reverse_z_4tap(dc, [dc, dc, 0.0, dc], near, 1.0);
+            assert!(
+                (rev8 - lin).abs() < 1e-4 && (rev4 - lin).abs() < 1e-4,
+                "z={zc:?}: lin={lin:?} rev8={rev8:?} rev4={rev4:?}"
+            );
+        }
+
+        // 4. Dual-fog transmittance attenuation preserves < 500 uu foreground at 1.0 and dissolves
+        //    fogged distant silhouettes cleanly to 0.0 without a pitch-black floor.
+        assert_eq!(
+            eval_willow_ink_fog_attenuation(300.0, 0.0003, 0.0, 0.9, 0.0004, 0.0, 0.85),
+            1.0
+        );
+        let mid_fog = eval_willow_ink_fog_attenuation(2_000.0, 0.0003, 550.0, 0.9, 0.0004, 500.0, 0.85);
+        let far_fog = eval_willow_ink_fog_attenuation(8_000.0, 0.0003, 550.0, 0.9, 0.0004, 500.0, 0.85);
+        assert!(mid_fog < 0.20 && far_fog < 0.01, "mid_fog={mid_fog:?} far_fog={far_fog:?}");
+        assert_eq!(eval_willow_ink_fog_attenuation(f32::NAN, 0.001, 0.0, 1.0, 0.0, 0.0, 0.0), 0.0);
+
+        // 5. Headless GPU pixel readback verifying foreground rock (z=300) & midground ridge (z=1800)
+        //    keep crisp charcoal ink, mid-far iceberg (z=5200) softens cleanly, far fjord cliff
+        //    (z=11000) dissolves completely, and ink_dual_fog_transmittance_atten compiles & runs cleanly.
+        use crate::executor::block_on;
+
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()
+        .or_else(|| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        });
+        let Some(adapter) = adapter else {
+            return;
+        };
+        let Ok((device, queue)) =
+            block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        else {
+            return;
+        };
+        let errors = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = std::sync::Arc::clone(&errors);
+        device.on_uncaptured_error(std::sync::Arc::new(move |e: wgpu::Error| {
+            if let Ok(mut list) = sink.lock() {
+                list.push(e.to_string());
+            }
+        }));
+
+        let (w, h) = (128u32, 128u32);
+        const BANDS_SEED_WGSL: &str = r#"
+@vertex
+fn vs(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
+    let x = f32((idx & 1u) << 2u) - 1.0;
+    let y = f32((idx & 2u) << 1u) - 1.0;
+    return vec4<f32>(x, y, 0.0, 1.0);
+}
+struct Out { @location(0) col: vec4<f32>, @builtin(frag_depth) depth: f32 };
+@fragment
+fn fs(@builtin(position) pos: vec4<f32>) -> Out {
+    var out: Out;
+    out.col = vec4<f32>(0.78, 0.84, 0.92, 1.0);
+    // 4 horizontal silhouette bands (left half = cliff/iceberg, right half = sky d=0):
+    //   y < 32:   far fjord cliff (z = 11000 uu)
+    //   32..64:   mid-far iceberg (z = 5200 uu)
+    //   64..96:   midground ridge (z = 1800 uu)
+    //   y >= 96:  foreground rock (z = 300 uu)
+    var z = 300.0;
+    if (pos.y < 32.0) {
+        z = 11000.0;
+    } else if (pos.y < 64.0) {
+        z = 5200.0;
+    } else if (pos.y < 96.0) {
+        z = 1800.0;
+    }
+    out.depth = select(0.0, 10.0 / z, pos.x < 64.0);
+    return out;
+}
+"#;
+        let eval_fog_ink_wgsl = format!(
+            r#"
+@group(0) @binding(0) var scene_depth: texture_depth_2d;
+@vertex
+fn vs(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {{
+    let x = f32((idx & 1u) << 2u) - 1.0;
+    let y = f32((idx & 2u) << 1u) - 1.0;
+    return vec4<f32>(x, y, 0.0, 1.0);
+}}
+{BL2_INK_HELPERS_WGSL}
+@fragment
+fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {{
+    let max_c = vec2<i32>({w} - 1, {h} - 1);
+    let c = ink_clamp_coord(vec2<i32>(pos.xy), max_c);
+    let d_c = ink_load_depth(c, max_c);
+    let base_alpha = compute_bl2_ink_alpha(c, max_c, d_c, f32({w}), f32({h}), 10.0, 1.0, 1.0, 1.0, 1.0, 0.24);
+    let fog_atten = ink_dual_fog_transmittance_atten(d_c, 10.0, 0.000015, 1000.0, 0.85, 0.0, 0.0, 0.0);
+    let rgb = apply_bl2_ink(vec3<f32>(0.80, 0.84, 0.90), base_alpha * fog_atten);
+    return vec4<f32>(rgb, 1.0);
+}}
+"#
+        );
+
+        let seed_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("w6-8 ink fog seed"),
+            source: wgpu::ShaderSource::Wgsl(BANDS_SEED_WGSL.into()),
+        });
+        let eval_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("w6-8 ink fog eval"),
+            source: wgpu::ShaderSource::Wgsl(eval_fog_ink_wgsl.into()),
+        });
+        let seed_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("w6-8 ink seed pipe"),
+            layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("w6-8 ink seed layout"),
+                bind_group_layouts: &[],
+                immediate_size: 0,
+            })),
+            vertex: wgpu::VertexState {
+                module: &seed_mod,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: crate::render::DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &seed_mod,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("w6-8 ink fog bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Depth,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        });
+        let eval_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("w6-8 ink fog pipe"),
+            layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("w6-8 ink fog layout"),
+                bind_group_layouts: &[Some(&bgl)],
+                immediate_size: 0,
+            })),
+            vertex: wgpu::VertexState {
+                module: &eval_mod,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &eval_mod,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let dummy_col = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("w6-8 ink dummy"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("w6-8 ink depth"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: crate::render::DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let out_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("w6-8 ink out"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let dummy_view = dummy_col.create_view(&Default::default());
+        let depth_view = depth_tex.create_view(&Default::default());
+        let out_view = out_tex.create_view(&Default::default());
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("w6-8 ink bg"),
+            layout: &bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&depth_view),
+            }],
+        });
+
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded = (w * 4).div_ceil(align) * align;
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("w6-8 ink readback"),
+            size: (padded * h) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&Default::default());
+        {
+            let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("w6-8 seed depth"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &dummy_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            rp.set_pipeline(&seed_pipe);
+            rp.draw(0..3, 0..1);
+        }
+        {
+            let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("w6-8 eval fog ink"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &out_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+            rp.set_pipeline(&eval_pipe);
+            rp.set_bind_group(0, &bg, &[]);
+            rp.draw(0..3, 0..1);
+        }
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &out_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        queue.submit([enc.finish()]);
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let data = slice.get_mapped_range().unwrap();
+        let px_r = |x: u32, y: u32| -> u8 { data[(y * padded + x * 4) as usize] };
+
+        let fg_edge = px_r(63, 112);   // z = 300 uu foreground rock
+        let mid_edge = px_r(63, 80);   // z = 1800 uu midground ridge
+        let berg_edge = px_r(63, 48);  // z = 5200 uu mid-far iceberg
+        let cliff_edge = px_r(63, 16); // z = 11000 uu far fjord cliff
+        let interior = px_r(30, 112);  // un-inked bright interior (~204)
+
+        assert!(interior >= 200, "interior must stay un-inked (~204), got {interior:?}");
+        assert!((40..=62).contains(&fg_edge), "foreground rock must keep crisp charcoal ink: {fg_edge:?}");
+        assert!((40..=70).contains(&mid_edge), "midground ridge must keep crisp comic ink: {mid_edge:?}");
+        assert!(
+            berg_edge > fg_edge + 60 && berg_edge < interior - 10,
+            "mid-far iceberg (z=5200) must soften cleanly into atmospheric haze: berg={berg_edge:?} fg={fg_edge:?} int={interior:?}"
+        );
+        assert!(
+            cliff_edge >= interior.saturating_sub(2),
+            "far fjord cliff (z=11000) must dissolve completely into horizon fog: cliff={cliff_edge:?} int={interior:?}"
+        );
 
         drop(data);
         readback.unmap();

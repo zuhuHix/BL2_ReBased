@@ -24,7 +24,8 @@ use ow_package::props::{self, ArrayScope, ArrayTyper, ElementType, PropEntry, Pr
 
 use crate::anim_seq::load_anim_set;
 use crate::animation::{AnimSequence, AnimSet, BoundClip};
-use crate::skeletal::{BoneTransform, SkeletalMesh, conjugate};
+use crate::mesh::read_mesh;
+use crate::skeletal::{Bone, BoneTransform, Influence, SkinSection, SkinVertex, SkeletalMesh, conjugate};
 use crate::skeletal_lods::{
     NativeSkeletalMesh, SKELETAL_MESH_PROPERTY_OFFSET, bind_sequence_by_bone_name,
     lod0_to_skeletal_mesh,
@@ -827,10 +828,66 @@ pub struct StoryCreatureMaterialColors {
     pub emissive_scale: f32,
 }
 
+/// 3D rigid hand/socket prop attached to a story actor skeleton during scripted or combat beats
+/// (e.g. Claptrap's snow-digging shovel during Act 1 `ClaptrapIntro`, ECHO communicator during
+/// Act 2 `Claptrap_Introduction`, and Knuckle Dragger's ripped-out Claptrap eye starting at
+/// `ToggleEyeOff`; AI-assisted (Antigravity / Gemini 4 Neon)).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum StoryHeldPropKind {
+    #[default]
+    None,
+    /// Claptrap's snow-digging shovel (`Prop_Tools.Meshes.Shovel` on `Bone_FingerR_A`).
+    Shovel,
+    /// Claptrap's ECHO communicator (`prop_interactive.Meshes.Echo_Communicator` on `RightHand` -> `Bone_FingerR_A`).
+    EchoDevice,
+    /// Claptrap's ripped-out eye held by Knuckle Dragger (`Char_ClapTrap.Meshes.ClapTrapEye` on
+    /// `lFinger43`, confirmed live in `ORACLE-LIVE-2` `eye_rip_truth.json`).
+    ClaptrapEye,
+}
+
+/// Dynamically extracted cooked 3D rigid prop (`StaticMesh`, diffuse/normal RGBA8 textures,
+/// parent skeleton bone binding, optional `SkeletalMeshSocket` transform, and
+/// `StaticMeshComponent` local transform) for rendering on an animated story actor skeleton
+/// (zero hardcoded export indices or world coordinates; AI-assisted (Antigravity / Gemini 4 Neon)).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoryHeldPropAsset {
+    pub kind: StoryHeldPropKind,
+    pub mesh_export: String,
+    /// Optional cooked `SkeletalMeshSocket.SocketName` (e.g. `"RightHand"`, `"R_Hand_Front"`).
+    pub socket_name: Option<String>,
+    /// Resolved skeleton bone name (e.g. `"Bone_FingerR_A"`, `"rHand1"`).
+    pub bone_name: String,
+    /// Resolved index into the parent actor's `SkeletalMesh::bones`.
+    pub bone_index: usize,
+    /// Socket `RelativeLocation` in parent bone space (`[0.0; 3]` for direct-bone attachments).
+    pub socket_location: [f32; 3],
+    /// Socket `RelativeRotation` in UE3 rotator units `[pitch, yaw, roll]` (`[0; 3]` for direct bone).
+    pub socket_rotation_ru: [i32; 3],
+    /// Socket scale (`[1.0; 3]` matching live `SkeletalMeshComponent.Attachments` confirmed in
+    /// `oracle_v2/claptrap_props_and_path.json`).
+    pub socket_scale: [f32; 3],
+    /// `StaticMeshComponent.Translation` relative to the socket/bone frame.
+    pub component_translation: [f32; 3],
+    /// `StaticMeshComponent.Rotation` in UE3 rotator units `[pitch, yaw, roll]`.
+    pub component_rotation_ru: [i32; 3],
+    /// Combined `StaticMeshComponent.Scale * Scale3D` applied in prop local space.
+    pub component_scale: [f32; 3],
+    /// Single-bone rigid `SkeletalMesh` converted 1:1 from LOD 0 of the cooked `StaticMesh` so
+    /// `StoryActorLayer` reuses `SkinnedSharedPipelines` cleanly with zero extra GPU pipelines.
+    pub mesh: SkeletalMesh,
+    /// Per-material-slot decoded RGBA8 diffuse textures parallel to `mesh.materials`.
+    pub material_diffuses: Vec<Option<(u32, u32, Vec<u8>)>>,
+    /// Per-material-slot decoded RGBA8 tangent-space normal maps parallel to `mesh.materials`.
+    pub material_normals: Vec<Option<(u32, u32, Vec<u8>)>>,
+}
+
 /// Complete decoded opening-cast character asset: native LOD 0 skeletal mesh, optional primary
 /// and per-material-slot RGBA8 diffuse/normal/mask textures, optional `Master_Creature` 3-zone
-/// color palettes, bound animation clips keyed by [`StoryAnimRole`], and vertical bounds computed
-/// directly from decoded vertices for flush ground placement.
+/// color palettes, bound animation clips keyed by [`StoryAnimRole`], dynamically extracted 3D
+/// held props, and vertical bounds computed directly from decoded vertices for flush ground
+/// placement.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoadedStoryActorAsset {
@@ -858,6 +915,9 @@ pub struct LoadedStoryActorAsset {
     /// optional `p_EmissiveColor`/`p_EmissiveScale`; **UNVERIFIED**).
     pub material_creature_colors: Vec<Option<StoryCreatureMaterialColors>>,
     pub clips: DetMap<StoryAnimRole, LoadedStoryActorClip>,
+    /// Dynamically extracted 3D rigid props attached to this actor's skeleton (`Shovel`,
+    /// `EchoDevice`, `ClaptrapEye`; empty when none apply or packages omit them).
+    pub held_props: Vec<StoryHeldPropAsset>,
     /// Unscaled mesh height (`max_z - min_z` in uu) computed from decoded vertices.
     pub bounds_height_uu: f32,
     /// Unscaled lowest vertex Z coordinate (`min_z` in uu) so callers can place feet flush on
@@ -866,6 +926,11 @@ pub struct LoadedStoryActorAsset {
 }
 
 impl LoadedStoryActorAsset {
+    /// Returns the dynamically extracted 3D held prop matching `kind`, if loaded for this actor.
+    pub fn held_prop(&self, kind: StoryHeldPropKind) -> Option<&StoryHeldPropAsset> {
+        self.held_props.iter().find(|p| p.kind == kind)
+    }
+
     /// Lowest vertex Z offset scaled by [`StoryActorArchetype::default_scale`].
     pub fn scaled_ground_offset_z_uu(&self) -> f32 {
         self.ground_offset_z_uu * self.archetype.default_scale()
@@ -5065,16 +5130,23 @@ fn load_clips_for_mesh(
             // Pin horizontal XY root drift to `(0, 0)` on `IntroDig` (`Anim_Glacial_Claptrap.ClaptrapIntro`)
             // and all interactive clips at the actor's live world anchor (`WillowAIMoveNode_18`) while
             // keeping vertical bounce and digging/shovel motion (fixing Claptrap rolling `+198 uu` behind
-            // the camera by `t = 4 s`; `UNVERIFIED` host stabilization). Skip root-motion rebasing
-            // completely for `EyeRip` (`Titlecard_Knuckledragger`) and `EyeRipVictim`
+            // the camera by `t = 4 s`; `UNVERIFIED` host stabilization). Preserve authored root yaw on
+            // `IntroDig` and `IntroSpeech` (matching live `Borderlands2.exe` `WillowAIPawn_0` constant
+            // pawn yaw across both acts so Claptrap digs sideways at the corpse and turns smoothly to
+            // face the player with zero Act 1 -> Act 2 snap). Skip root-motion rebasing completely for
+            // `EyeRip` (`Titlecard_Knuckledragger`) and `EyeRipVictim`
             // (`Titlecard_Knuckledragger_Claptrap`) so their paired `InterpData_11` Matinee XYZ/yaw motion
             // stays mutually synchronized relative to `SkeletalMeshActor_{1,3}`. `TitleCard` rebases
             // cleanly and aligns heading to the freeze-pose roar window.
             let is_title_card = role == StoryAnimRole::TitleCard;
             let is_eye_rip = matches!(role, StoryAnimRole::EyeRip | StoryAnimRole::EyeRipVictim);
+            let preserve_authored_yaw = matches!(
+                role,
+                StoryAnimRole::TitleCard | StoryAnimRole::IntroDig | StoryAnimRole::IntroSpeech
+            );
             if !is_eye_rip {
                 let cinematic = false;
-                rebase_root_motion_inner(mesh, &mut bound, cinematic, !is_title_card);
+                rebase_root_motion_inner(mesh, &mut bound, cinematic, !preserve_authored_yaw);
                 if is_title_card {
                     let _ = align_title_card_freeze_heading(
                         mesh,
@@ -5115,6 +5187,650 @@ fn load_clips_for_mesh(
         clips.clear();
     }
     clips
+}
+
+/// Extracts a finite 3-element float vector (`X`, `Y`, `Z`) from a tagged `Vector` struct property.
+fn prop_struct_vec3(val: &PropValue) -> Option<[f32; 3]> {
+    let PropValue::Struct { fields, .. } = val else {
+        return None;
+    };
+    let mut x = None;
+    let mut y = None;
+    let mut z = None;
+    for f in fields {
+        if let PropValue::Float(v) = f.value
+            && v.is_finite()
+        {
+            if f.name.eq_ignore_ascii_case("X") {
+                x = Some(v);
+            } else if f.name.eq_ignore_ascii_case("Y") {
+                y = Some(v);
+            } else if f.name.eq_ignore_ascii_case("Z") {
+                z = Some(v);
+            }
+        }
+    }
+    Some([x?, y?, z?])
+}
+
+/// Extracts `[pitch, yaw, roll]` in UE3 rotator units from a tagged `Rotator` struct property.
+fn prop_struct_rotator(val: &PropValue) -> Option<[i32; 3]> {
+    let PropValue::Struct { fields, .. } = val else {
+        return None;
+    };
+    let mut pitch = None;
+    let mut yaw = None;
+    let mut roll = None;
+    for f in fields {
+        if let PropValue::Int(v) = f.value {
+            if f.name.eq_ignore_ascii_case("Pitch") {
+                pitch = Some(v);
+            } else if f.name.eq_ignore_ascii_case("Yaw") {
+                yaw = Some(v);
+            } else if f.name.eq_ignore_ascii_case("Roll") {
+                roll = Some(v);
+            }
+        }
+    }
+    Some([pitch?, yaw?, roll?])
+}
+
+/// Converts LOD 0 of a decoded UE3 [`crate::mesh::MeshAsset`] into a single-bone rigid
+/// [`SkeletalMesh`] (plus full material paths parallel to `mesh.materials`) with strict bounds
+/// checks so [`StoryHeldPropAsset`] renders directly through `SkinnedSharedPipelines`.
+pub fn static_mesh_lod0_to_rigid_skeletal_mesh(
+    asset: &crate::mesh::MeshAsset,
+) -> Option<(SkeletalMesh, Vec<String>)> {
+    let lod = asset.lods.first()?;
+    if lod.vertices.is_empty() || lod.indices.len() < 3 {
+        return None;
+    }
+    let vert_count = lod.vertices.len();
+    let mut vertices = Vec::with_capacity(vert_count);
+    for (idx, v) in lod.vertices.iter().enumerate() {
+        if !v.position.iter().all(|c| c.is_finite()) {
+            return None;
+        }
+        let uv = v
+            .uvs
+            .first()
+            .copied()
+            .filter(|uv| uv[0].is_finite() && uv[1].is_finite())
+            .unwrap_or([0.0, 0.0]);
+        vertices.push(SkinVertex::new(
+            v.position,
+            uv,
+            idx,
+            vec![Influence::new(0, 1.0)],
+        ));
+    }
+
+    let mut material_paths: Vec<String> = Vec::new();
+    let mut material_leaves: Vec<String> = Vec::new();
+    let mut mat_map: DetMap<String, usize> = DetMap::new();
+    let mut sections: Vec<SkinSection> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
+
+    for sec in &lod.sections {
+        let face_count = usize::try_from(sec.face_count).ok()?;
+        let first_idx = usize::try_from(sec.first_index).ok()?;
+        let idx_count = face_count.checked_mul(3)?;
+        let end_idx = first_idx.checked_add(idx_count)?;
+        if face_count == 0 || end_idx > lod.indices.len() {
+            continue;
+        }
+        let raw_mat = sec.material_path.trim();
+        let mat_key = if raw_mat.is_empty() || raw_mat.eq_ignore_ascii_case("none") {
+            "PropDefault".to_string()
+        } else {
+            raw_mat.to_string()
+        };
+        let lower_key = mat_key.to_ascii_lowercase();
+        let mat_slot = if let Some(&slot) = mat_map.get(&lower_key) {
+            slot
+        } else {
+            let slot = material_paths.len();
+            material_paths.push(mat_key.clone());
+            let leaf = mat_key.rsplit('.').next().unwrap_or(&mat_key).to_string();
+            material_leaves.push(leaf);
+            mat_map.insert(lower_key, slot);
+            slot
+        };
+        let out_first = indices.len();
+        for &vi in &lod.indices[first_idx..end_idx] {
+            if usize::try_from(vi).ok().is_none_or(|u| u >= vert_count) {
+                return None;
+            }
+            indices.push(vi);
+        }
+        sections.push(SkinSection::new(mat_slot, out_first, face_count));
+    }
+
+    if sections.is_empty() {
+        let tri_count = lod.indices.len() / 3;
+        if tri_count == 0 {
+            return None;
+        }
+        let usable = tri_count * 3;
+        for &vi in &lod.indices[..usable] {
+            if usize::try_from(vi).ok().is_none_or(|u| u >= vert_count) {
+                return None;
+            }
+            indices.push(vi);
+        }
+        material_paths.push("PropDefault".to_string());
+        material_leaves.push("PropDefault".to_string());
+        sections.push(SkinSection::new(0, 0, tri_count));
+    }
+
+    let bones = vec![Bone::new("PropRoot", None, BoneTransform::IDENTITY)];
+    let mesh = SkeletalMesh::new(bones, vertices, indices, sections, material_leaves);
+    Some((mesh, material_paths))
+}
+
+/// Locates a cooked `SkeletalMeshSocket` export attached to `mesh_export` (matched by socket name
+/// and skeletal-mesh outer path leaf, case-insensitive) and returns `(bone_name, rel_loc, rel_rot_ru)`.
+fn find_skeletal_mesh_socket(
+    pkgs: &[&Package],
+    mesh_export: &str,
+    socket_name: &str,
+) -> Option<(String, [f32; 3], [i32; 3])> {
+    let mesh_leaf = mesh_export
+        .rsplit('.')
+        .next()
+        .unwrap_or(mesh_export)
+        .to_ascii_lowercase();
+    for &pkg in pkgs {
+        for idx in 1..=pkg.exports.len() {
+            let Ok(exp) = i32::try_from(idx) else { break };
+            let Some(cls) = export_class_leaf(pkg, exp) else {
+                continue;
+            };
+            if !cls.eq_ignore_ascii_case("SkeletalMeshSocket") {
+                continue;
+            }
+            let Ok(path) = pkg.path_of(exp) else { continue };
+            if !mesh_leaf.is_empty() && !path.to_ascii_lowercase().contains(&mesh_leaf) {
+                continue;
+            }
+            let Ok(walked) = props::read_tagged(
+                pkg,
+                exp,
+                SKELETAL_MESH_PROPERTY_OFFSET,
+                &props::NoArrayTypes,
+            ) else {
+                continue;
+            };
+            let mut found_socket: Option<String> = None;
+            let mut found_bone: Option<String> = None;
+            let mut loc = [0.0f32; 3];
+            let mut rot = [0i32; 3];
+            for entry in &walked.entries {
+                if entry.index != 0 {
+                    continue;
+                }
+                if entry.name.eq_ignore_ascii_case("SocketName")
+                    && let PropValue::Name(ref s) = entry.value
+                {
+                    found_socket = Some(s.clone());
+                } else if entry.name.eq_ignore_ascii_case("BoneName")
+                    && let PropValue::Name(ref b) = entry.value
+                {
+                    found_bone = Some(b.clone());
+                } else if entry.name.eq_ignore_ascii_case("RelativeLocation")
+                    && let Some(v) = prop_struct_vec3(&entry.value)
+                {
+                    loc = v;
+                } else if entry.name.eq_ignore_ascii_case("RelativeRotation")
+                    && let Some(r) = prop_struct_rotator(&entry.value)
+                {
+                    rot = r;
+                }
+            }
+            if found_socket
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case(socket_name))
+                && let Some(bone) = found_bone
+                && !bone.is_empty()
+                && !bone.eq_ignore_ascii_case("none")
+            {
+                return Some((bone, loc, rot));
+            }
+        }
+    }
+    None
+}
+
+/// Scans loaded packages for a cooked `StaticMeshComponent` referencing `mesh_leaf`, preferring
+/// exports whose object path contains any substring in `preferred_outers`. Returns
+/// `(static_mesh_path, translation, rotation_ru, combined_scale)`.
+fn find_static_mesh_component_for_prop(
+    pkgs: &[&Package],
+    mesh_leaf: &str,
+    preferred_outers: &[&str],
+) -> Option<(String, [f32; 3], [i32; 3], [f32; 3])> {
+    let mut best: Option<(u32, String, [f32; 3], [i32; 3], [f32; 3])> = None;
+    for &pkg in pkgs {
+        for idx in 1..=pkg.exports.len() {
+            let Ok(exp) = i32::try_from(idx) else { break };
+            let Some(cls) = export_class_leaf(pkg, exp) else {
+                continue;
+            };
+            if !cls.eq_ignore_ascii_case("StaticMeshComponent") {
+                continue;
+            }
+            let Ok(exp_path) = pkg.path_of(exp) else { continue };
+            let exp_path_lower = exp_path.to_ascii_lowercase();
+            let mut outer_rank = 0u32;
+            for (i, pref) in preferred_outers.iter().enumerate() {
+                if exp_path_lower.contains(&pref.to_ascii_lowercase()) {
+                    outer_rank = (preferred_outers.len() - i) as u32 + 1;
+                    break;
+                }
+            }
+            let walked = props::read_tagged(pkg, exp, 8, &props::NoArrayTypes)
+                .or_else(|_| props::read_tagged(pkg, exp, 4, &props::NoArrayTypes));
+            let Ok(walked) = walked else { continue };
+
+            let mut mesh_path: Option<String> = None;
+            let mut translation = [0.0f32; 3];
+            let mut rotation = [0i32; 3];
+            let mut uniform_scale = 1.0f32;
+            let mut scale3d = [1.0f32; 3];
+            for entry in &walked.entries {
+                if entry.index != 0 {
+                    continue;
+                }
+                if entry.name.eq_ignore_ascii_case("StaticMesh")
+                    && let PropValue::Object(obj_ref) = entry.value
+                    && obj_ref != 0
+                    && let Ok(p) = pkg.path_of(obj_ref)
+                {
+                    mesh_path = Some(p);
+                } else if entry.name.eq_ignore_ascii_case("Translation")
+                    && let Some(v) = prop_struct_vec3(&entry.value)
+                {
+                    translation = v;
+                } else if entry.name.eq_ignore_ascii_case("Rotation")
+                    && let Some(r) = prop_struct_rotator(&entry.value)
+                {
+                    rotation = r;
+                } else if entry.name.eq_ignore_ascii_case("Scale")
+                    && let PropValue::Float(s) = entry.value
+                    && s.is_finite()
+                    && s.abs() > 1e-4
+                {
+                    uniform_scale = s;
+                } else if entry.name.eq_ignore_ascii_case("Scale3D")
+                    && let Some(v) = prop_struct_vec3(&entry.value)
+                    && v.iter().all(|c| c.abs() > 1e-4)
+                {
+                    scale3d = v;
+                }
+            }
+            let Some(ref mp) = mesh_path else { continue };
+            let leaf = mp.rsplit('.').next().unwrap_or(mp);
+            if !leaf.eq_ignore_ascii_case(mesh_leaf) {
+                continue;
+            }
+            let combined_scale = [
+                scale3d[0] * uniform_scale,
+                scale3d[1] * uniform_scale,
+                scale3d[2] * uniform_scale,
+            ];
+            let score = outer_rank * 10
+                + u32::from(
+                    translation.iter().any(|c| c.abs() > 1e-4)
+                        || rotation.iter().any(|&c| c != 0)
+                        || (uniform_scale - 1.0).abs() > 1e-4,
+                );
+            if best.as_ref().is_none_or(|b| score > b.0) {
+                best = Some((score, mp.clone(), translation, rotation, combined_scale));
+            }
+        }
+    }
+    best.map(|(_, mp, t, r, s)| (mp, t, r, s))
+}
+
+/// Finds a `StaticMesh` export across loaded `pkgs` matching `preferred_path` or `leaf_name`.
+fn find_static_mesh_export(
+    pkgs: &[&Package],
+    preferred_path: Option<&str>,
+    leaf_name: &str,
+) -> Option<(usize, i32, String)> {
+    let mut leaf_fallback: Option<(usize, i32, String)> = None;
+    for (pkg_idx, &pkg) in pkgs.iter().enumerate() {
+        for idx in 1..=pkg.exports.len() {
+            let Ok(exp) = i32::try_from(idx) else { break };
+            let Some(cls) = export_class_leaf(pkg, exp) else {
+                continue;
+            };
+            if !cls.eq_ignore_ascii_case("StaticMesh") {
+                continue;
+            }
+            let Ok(path) = pkg.path_of(exp) else { continue };
+            if preferred_path.is_some_and(|pref| path.eq_ignore_ascii_case(pref)) {
+                return Some((pkg_idx, exp, path));
+            }
+            let leaf = path.rsplit('.').next().unwrap_or(&path);
+            if leaf.eq_ignore_ascii_case(leaf_name) && leaf_fallback.is_none() {
+                leaf_fallback = Some((pkg_idx, exp, path));
+            }
+        }
+    }
+    leaf_fallback
+}
+
+/// Dynamically finds an `InterpActor` export attached to a skeleton bone (`BaseBoneName`) whose
+/// `StaticMeshComponent` references a `StaticMesh` matching `mesh_leaf` (e.g., `Glacial_Dynamic.upk`
+/// `InterpActor_20`: `Char_ClapTrap.Meshes.ClapTrapEye` attached to Knuckle Dragger's `lFinger43`
+/// with live-confirmed `RelativeLocation` / `RelativeRotation`, `ORACLE-LIVE-2` `eye_rip_truth.json`).
+/// Returns `(mesh_path, base_bone_name, rel_loc, rel_rot_ru, actor_scale3d, comp_trans, comp_rot_ru, comp_scale3d)`.
+#[allow(clippy::type_complexity)]
+fn find_bone_attached_interp_actor_for_prop(
+    pkgs: &[&Package],
+    mesh_leaf: &str,
+) -> Option<(String, String, [f32; 3], [i32; 3], [f32; 3], [f32; 3], [i32; 3], [f32; 3])> {
+    for &pkg in pkgs {
+        for idx in 1..=pkg.exports.len() {
+            let Ok(exp) = i32::try_from(idx) else { break };
+            let Some(cls) = export_class_leaf(pkg, exp) else {
+                continue;
+            };
+            if !cls.eq_ignore_ascii_case("InterpActor") {
+                continue;
+            }
+            let walked = props::read_tagged(pkg, exp, 26, &props::NoArrayTypes)
+                .or_else(|_| props::read_tagged(pkg, exp, 4, &props::NoArrayTypes))
+                .or_else(|_| props::read_tagged(pkg, exp, 8, &props::NoArrayTypes));
+            let Ok(walked) = walked else { continue };
+
+            let mut base_bone: Option<String> = None;
+            let mut rel_loc = [0.0f32; 3];
+            let mut rel_rot = [0i32; 3];
+            let mut draw_scale = 1.0f32;
+            let mut draw_scale3d = [1.0f32; 3];
+            let mut smc_ref: i32 = 0;
+
+            for entry in &walked.entries {
+                if entry.index != 0 {
+                    continue;
+                }
+                if entry.name.eq_ignore_ascii_case("BaseBoneName") {
+                    if let PropValue::Name(n) = &entry.value {
+                        let s = n.trim();
+                        if !s.is_empty() && !s.eq_ignore_ascii_case("None") {
+                            base_bone = Some(s.to_string());
+                        }
+                    }
+                } else if entry.name.eq_ignore_ascii_case("RelativeLocation")
+                    && let Some(v) = prop_struct_vec3(&entry.value)
+                {
+                    rel_loc = v;
+                } else if entry.name.eq_ignore_ascii_case("RelativeRotation")
+                    && let Some(r) = prop_struct_rotator(&entry.value)
+                {
+                    rel_rot = r;
+                } else if entry.name.eq_ignore_ascii_case("DrawScale")
+                    && let PropValue::Float(s) = entry.value
+                    && s.is_finite()
+                    && s.abs() > 1e-4
+                {
+                    draw_scale = s;
+                } else if entry.name.eq_ignore_ascii_case("DrawScale3D")
+                    && let Some(v) = prop_struct_vec3(&entry.value)
+                    && v.iter().all(|c| c.abs() > 1e-4)
+                {
+                    draw_scale3d = v;
+                } else if entry.name.eq_ignore_ascii_case("StaticMeshComponent")
+                    && let PropValue::Object(obj_ref) = entry.value
+                    && obj_ref > 0
+                {
+                    smc_ref = obj_ref;
+                }
+            }
+
+            let Some(bone_name) = base_bone else { continue };
+            if smc_ref <= 0 {
+                continue;
+            }
+            let smc_walked = props::read_tagged(pkg, smc_ref, 8, &props::NoArrayTypes)
+                .or_else(|_| props::read_tagged(pkg, smc_ref, 4, &props::NoArrayTypes));
+            let Ok(smc_walked) = smc_walked else { continue };
+
+            let mut mesh_path: Option<String> = None;
+            let mut comp_t = [0.0f32; 3];
+            let mut comp_r = [0i32; 3];
+            let mut comp_s = 1.0f32;
+            let mut comp_s3 = [1.0f32; 3];
+            for entry in &smc_walked.entries {
+                if entry.index != 0 {
+                    continue;
+                }
+                if entry.name.eq_ignore_ascii_case("StaticMesh")
+                    && let PropValue::Object(obj_ref) = entry.value
+                    && obj_ref != 0
+                    && let Ok(p) = pkg.path_of(obj_ref)
+                {
+                    mesh_path = Some(p);
+                } else if entry.name.eq_ignore_ascii_case("Translation")
+                    && let Some(v) = prop_struct_vec3(&entry.value)
+                {
+                    comp_t = v;
+                } else if entry.name.eq_ignore_ascii_case("Rotation")
+                    && let Some(r) = prop_struct_rotator(&entry.value)
+                {
+                    comp_r = r;
+                } else if entry.name.eq_ignore_ascii_case("Scale")
+                    && let PropValue::Float(s) = entry.value
+                    && s.is_finite()
+                    && s.abs() > 1e-4
+                {
+                    comp_s = s;
+                } else if entry.name.eq_ignore_ascii_case("Scale3D")
+                    && let Some(v) = prop_struct_vec3(&entry.value)
+                    && v.iter().all(|c| c.abs() > 1e-4)
+                {
+                    comp_s3 = v;
+                }
+            }
+            let Some(mp) = mesh_path else { continue };
+            let leaf = mp.rsplit('.').next().unwrap_or(&mp);
+            if !leaf.eq_ignore_ascii_case(mesh_leaf) {
+                continue;
+            }
+            let actor_scale = [
+                draw_scale3d[0] * draw_scale,
+                draw_scale3d[1] * draw_scale,
+                draw_scale3d[2] * draw_scale,
+            ];
+            let comp_scale = [comp_s3[0] * comp_s, comp_s3[1] * comp_s, comp_s3[2] * comp_s];
+            return Some((mp, bone_name, rel_loc, rel_rot, actor_scale, comp_t, comp_r, comp_scale));
+        }
+    }
+    None
+}
+
+/// Dynamically extracts all cooked 3D held props (`Shovel` + `EchoDevice` for Claptrap,
+/// `ClaptrapEye` for Knuckle Dragger) from `pkgs` using `InterpActor.BaseBoneName`,
+/// `StaticMeshComponent`, `SkeletalMeshSocket`, `StaticMesh`, and material texture chains
+/// (zero hardcoded export indices or world coordinates; confirmed live in `ORACLE-LIVE-2`).
+fn extract_held_props_for_actor_cached(
+    pkgs: &[&Package],
+    archetype: StoryActorArchetype,
+    mesh_export: &str,
+    mesh: &SkeletalMesh,
+    tfc_dir: Option<&Path>,
+    tex_cache: &mut DetMap<(usize, i32), Option<(u32, u32, Vec<u8>)>>,
+) -> Vec<StoryHeldPropAsset> {
+    struct PropSpec {
+        kind: StoryHeldPropKind,
+        mesh_leaf: &'static str,
+        preferred_outers: &'static [&'static str],
+        socket_name: Option<&'static str>,
+        fallback_bone: &'static str,
+        /// When `true`, prefer a bone-attached `InterpActor` (`BaseBoneName` + `RelativeLocation`
+        /// + `RelativeRotation`, e.g. `Glacial_Dynamic.upk` `InterpActor_20` on `lFinger43`),
+        /// falling back to the hand socket origin if absent.
+        prefer_bone_attached_interp_actor: bool,
+    }
+
+    let specs: &[PropSpec] = match archetype {
+        StoryActorArchetype::Claptrap => &[
+            PropSpec {
+                kind: StoryHeldPropKind::Shovel,
+                mesh_leaf: "Shovel",
+                preferred_outers: &["pawn_claptrap", "bodyclass_npcclaptrap"],
+                socket_name: None,
+                fallback_bone: "Bone_FingerR_A",
+                prefer_bone_attached_interp_actor: false,
+            },
+            PropSpec {
+                kind: StoryHeldPropKind::EchoDevice,
+                mesh_leaf: "Echo_Communicator",
+                preferred_outers: &["pawn_claptrap", "bodyclass_npcclaptrap"],
+                socket_name: Some("RightHand"),
+                fallback_bone: "Bone_FingerR_A",
+                prefer_bone_attached_interp_actor: false,
+            },
+        ],
+        StoryActorArchetype::BossKnuckleDragger => &[PropSpec {
+            kind: StoryHeldPropKind::ClaptrapEye,
+            mesh_leaf: "ClapTrapEye",
+            preferred_outers: &["interpactor_20", "bodyclass_primalbeast_knuckledragger"],
+            socket_name: Some("R_Hand_Front"),
+            fallback_bone: "lFinger43",
+            prefer_bone_attached_interp_actor: true,
+        }],
+        _ => return Vec::new(),
+    };
+
+    let mut out = Vec::new();
+    for spec in specs {
+        let interp_attach = if spec.prefer_bone_attached_interp_actor {
+            find_bone_attached_interp_actor_for_prop(pkgs, spec.mesh_leaf)
+        } else {
+            None
+        };
+        let comp = if interp_attach.is_none() {
+            find_static_mesh_component_for_prop(pkgs, spec.mesh_leaf, spec.preferred_outers)
+        } else {
+            None
+        };
+        let preferred_mesh_path = interp_attach
+            .as_ref()
+            .map(|a| a.0.as_str())
+            .or_else(|| comp.as_ref().map(|c| c.0.as_str()));
+        let Some((sm_pkg_idx, sm_exp, sm_path)) =
+            find_static_mesh_export(pkgs, preferred_mesh_path, spec.mesh_leaf)
+        else {
+            continue;
+        };
+        let Ok(static_mesh) = read_mesh(
+            pkgs[sm_pkg_idx],
+            sm_exp,
+            SKELETAL_MESH_PROPERTY_OFFSET,
+            &props::NoArrayTypes,
+        ) else {
+            continue;
+        };
+        let Some((prop_mesh, mat_paths)) = static_mesh_lod0_to_rigid_skeletal_mesh(&static_mesh)
+        else {
+            continue;
+        };
+
+        let (
+            resolved_bone_name,
+            resolved_socket_name,
+            socket_location,
+            socket_rotation_ru,
+            socket_scale,
+            component_translation,
+            component_rotation_ru,
+            component_scale,
+        ) = if let Some((_, bone_name, rel_loc, rel_rot, actor_scale, comp_t, comp_r, comp_s)) =
+            interp_attach
+        {
+            (
+                bone_name,
+                None,
+                rel_loc,
+                rel_rot,
+                actor_scale,
+                comp_t,
+                comp_r,
+                comp_s,
+            )
+        } else {
+            let (bone_name, sock_loc, sock_rot) = if let Some(sock_name) = spec.socket_name {
+                find_skeletal_mesh_socket(pkgs, mesh_export, sock_name)
+                    .unwrap_or_else(|| (spec.fallback_bone.to_string(), [0.0; 3], [0; 3]))
+            } else {
+                (spec.fallback_bone.to_string(), [0.0; 3], [0; 3])
+            };
+            let (ct, cr, cs) = if let Some((_, t, r, s)) = comp {
+                if spec.prefer_bone_attached_interp_actor {
+                    ([0.0, 0.0, 0.0], [0, 0, 0], s)
+                } else {
+                    (t, r, s)
+                }
+            } else {
+                ([0.0, 0.0, 0.0], [0, 0, 0], [1.0, 1.0, 1.0])
+            };
+            (
+                bone_name,
+                spec.socket_name.map(str::to_string),
+                sock_loc,
+                sock_rot,
+                [1.0, 1.0, 1.0],
+                ct,
+                cr,
+                cs,
+            )
+        };
+
+        let Some(bone_index) = mesh
+            .bones
+            .iter()
+            .position(|b| b.name.eq_ignore_ascii_case(&resolved_bone_name))
+            .or_else(|| {
+                mesh.bones
+                    .iter()
+                    .position(|b| b.name.eq_ignore_ascii_case(spec.fallback_bone))
+            })
+        else {
+            continue;
+        };
+
+        let mut material_diffuses = Vec::with_capacity(mat_paths.len());
+        let mut material_normals = Vec::with_capacity(mat_paths.len());
+        for mp in &mat_paths {
+            material_diffuses.push(decode_material_diffuse_rgba_with_cache(
+                pkgs, mp, tfc_dir, tex_cache,
+            ));
+            let nrm = resolve_normal_texture_path_from_material(pkgs, mp)
+                .and_then(|tp| decode_diffuse_rgba_with_cache(pkgs, &tp, tfc_dir, tex_cache));
+            material_normals.push(nrm);
+        }
+
+        out.push(StoryHeldPropAsset {
+            kind: spec.kind,
+            mesh_export: sm_path,
+            socket_name: resolved_socket_name,
+            bone_name: mesh.bones[bone_index].name.clone(),
+            bone_index,
+            socket_location,
+            socket_rotation_ru,
+            socket_scale,
+            component_translation,
+            component_rotation_ru,
+            component_scale,
+            mesh: prop_mesh,
+            material_diffuses,
+            material_normals,
+        });
+    }
+    out
 }
 
 fn load_story_actor_from_packages_cached(
@@ -5180,6 +5896,14 @@ fn load_story_actor_from_packages_cached(
     )
     .or_else(|| material_diffuses.iter().find_map(Clone::clone));
     let clips = load_clips_for_mesh(pkgs, &mesh.mesh, hints.anim_sets, anim_cache);
+    let held_props = extract_held_props_for_actor_cached(
+        pkgs,
+        archetype,
+        &mesh_export,
+        &mesh.mesh,
+        tfc_dir,
+        tex_cache,
+    );
     let ground_offset_z_uu = refine_ground_offset_from_idle_clip(
         &mesh.mesh,
         &clips,
@@ -5198,6 +5922,7 @@ fn load_story_actor_from_packages_cached(
         material_masks,
         material_creature_colors,
         clips,
+        held_props,
         bounds_height_uu,
         ground_offset_z_uu,
     })
@@ -7508,6 +8233,7 @@ mod tests {
             material_masks: Vec::new(),
             material_creature_colors: Vec::new(),
             clips,
+            held_props: Vec::new(),
             bounds_height_uu: 176.0,
             ground_offset_z_uu: 0.0,
         };
@@ -8296,6 +9022,229 @@ mod tests {
         assert!(
             max_xy_drift < 45.0,
             "Claptrap IntroDig must stay anchored without drifting out of frame, got max_xy={max_xy_drift:?}"
+        );
+    }
+
+    #[test]
+    fn static_mesh_lod0_to_rigid_skeletal_mesh_converts_and_enforces_bounds() {
+        use crate::mesh::{MeshAsset, MeshLod, MeshSection, MeshVertex};
+
+        let mut asset = MeshAsset::default();
+        asset.path = "SynthProp.Meshes.Tool".to_string();
+        let mut lod = MeshLod::default();
+        for p in [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]] {
+            let mut v = MeshVertex::default();
+            v.position = p;
+            v.uvs = vec![[0.25, 0.75]];
+            lod.vertices.push(v);
+        }
+        lod.indices = vec![0, 1, 2];
+        let mut sec = MeshSection::default();
+        sec.material_path = "SynthProp.Materials.Mat_Tool".to_string();
+        sec.first_index = 0;
+        sec.face_count = 1;
+        lod.sections = vec![sec];
+        asset.lods = vec![lod];
+
+        let (skel, mats) = static_mesh_lod0_to_rigid_skeletal_mesh(&asset)
+            .expect("valid synthetic StaticMesh LOD0 must convert cleanly");
+        assert_eq!(skel.bones.len(), 1);
+        assert_eq!(skel.vertices.len(), 3);
+        assert_eq!(skel.indices, vec![0, 1, 2]);
+        assert_eq!(skel.sections.len(), 1);
+        assert_eq!(skel.materials, vec!["Mat_Tool".to_string()]);
+        assert_eq!(mats, vec!["SynthProp.Materials.Mat_Tool".to_string()]);
+
+        // Out-of-range index must be rejected strictly (Rule 5).
+        let mut bad_idx = asset.clone();
+        bad_idx.lods[0].indices[2] = 99;
+        assert!(static_mesh_lod0_to_rigid_skeletal_mesh(&bad_idx).is_none());
+
+        // Non-finite position must be rejected strictly.
+        let mut bad_pos = asset;
+        bad_pos.lods[0].vertices[0].position[1] = f32::NAN;
+        assert!(static_mesh_lod0_to_rigid_skeletal_mesh(&bad_pos).is_none());
+    }
+
+    #[test]
+    #[ignore = "requires local BL2 install; verifies dynamic Shovel, EchoDevice, ClaptrapEye prop extraction and Claptrap Act1->Act2 yaw alignment"]
+    fn real_install_extracts_claptrap_shovel_echo_and_kd_eye_props_and_verifies_intro_alignment() {
+        let root = std::env::var_os("OW_BL2_ROOT")
+            .or_else(|| std::env::var_os("OPENWILLOW_BL2"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2")
+            });
+        let Some(cooked) = install::cooked_folder(&root).ok().flatten() else {
+            eprintln!("skipping: local BL2 CookedPCConsole not found");
+            return;
+        };
+        let cast = load_story_cast_for_map(
+            &cooked,
+            "Glacial_P",
+            &[
+                StoryActorArchetype::Claptrap,
+                StoryActorArchetype::BossKnuckleDragger,
+            ],
+        );
+
+        let ct = cast
+            .get(&StoryActorArchetype::Claptrap)
+            .expect("Claptrap must load from Glacial_P");
+        let shovel = ct
+            .held_prop(StoryHeldPropKind::Shovel)
+            .expect("Claptrap must dynamically extract Shovel prop");
+        assert!(
+            shovel.mesh_export.to_ascii_lowercase().contains("shovel"),
+            "unexpected Shovel mesh export: {:?}",
+            shovel.mesh_export
+        );
+        assert_eq!(shovel.bone_name, "Bone_FingerR_A");
+        assert!(shovel.mesh.vertices.len() > 20 && shovel.mesh.indices.len() >= 30);
+        assert!(
+            shovel.material_diffuses.iter().any(Option::is_some),
+            "Shovel must decode a diffuse texture"
+        );
+        eprintln!(
+            "[W6-10 PROP] Shovel: export={:?} bone={}({}) verts={} tris={} compT={:?} compR={:?} compS={:?} dif={}",
+            shovel.mesh_export,
+            shovel.bone_name,
+            shovel.bone_index,
+            shovel.mesh.vertices.len(),
+            shovel.mesh.indices.len() / 3,
+            shovel.component_translation,
+            shovel.component_rotation_ru,
+            shovel.component_scale,
+            shovel.material_diffuses.iter().filter(|d| d.is_some()).count(),
+        );
+
+        let echo = ct
+            .held_prop(StoryHeldPropKind::EchoDevice)
+            .expect("Claptrap must dynamically extract EchoDevice prop");
+        assert!(
+            echo.mesh_export.to_ascii_lowercase().contains("echo"),
+            "unexpected EchoDevice mesh export: {:?}",
+            echo.mesh_export
+        );
+        assert_eq!(echo.socket_name.as_deref(), Some("RightHand"));
+        assert_eq!(echo.bone_name, "Bone_FingerR_A");
+        assert!(echo.mesh.vertices.len() > 20 && echo.mesh.indices.len() >= 30);
+        assert!(
+            echo.material_diffuses.iter().any(Option::is_some),
+            "EchoDevice must decode a diffuse texture"
+        );
+        eprintln!(
+            "[W6-10 PROP] EchoDevice: export={:?} socket={:?} bone={}({}) verts={} tris={} sockT={:?} sockR={:?} compT={:?} compR={:?} compS={:?} dif={}",
+            echo.mesh_export,
+            echo.socket_name,
+            echo.bone_name,
+            echo.bone_index,
+            echo.mesh.vertices.len(),
+            echo.mesh.indices.len() / 3,
+            echo.socket_location,
+            echo.socket_rotation_ru,
+            echo.component_translation,
+            echo.component_rotation_ru,
+            echo.component_scale,
+            echo.material_diffuses.iter().filter(|d| d.is_some()).count(),
+        );
+
+        // Verify Knuckle Dragger extracts ClapTrapEye dynamically on lFinger43 (`ORACLE-LIVE-2`
+        // `eye_rip_truth.json` `InterpActor_20`: `BaseBoneName = lFinger43`, `RelLoc`, `RelRot`).
+        let kd = cast
+            .get(&StoryActorArchetype::BossKnuckleDragger)
+            .expect("Knuckle Dragger must load from Glacial_P");
+        let eye = kd
+            .held_prop(StoryHeldPropKind::ClaptrapEye)
+            .expect("Knuckle Dragger must dynamically extract ClaptrapEye prop");
+        assert!(
+            eye.mesh_export.to_ascii_lowercase().contains("claptrapeye"),
+            "unexpected ClaptrapEye export: {:?}",
+            eye.mesh_export
+        );
+        assert!(
+            eye.bone_name.eq_ignore_ascii_case("lFinger43"),
+            "expected lFinger43, got {:?}",
+            eye.bone_name
+        );
+        assert!(
+            (eye.socket_location[0] - 17.7949).abs() < 0.05,
+            "expected live lFinger43 RelativeLocation.X ~= 17.7949, got {:?}",
+            eye.socket_location
+        );
+        assert!(eye.mesh.vertices.len() > 12 && eye.mesh.indices.len() >= 18);
+        eprintln!(
+            "[W6-10 PROP] ClaptrapEye: export={:?} socket={:?} bone={}({}) verts={} tris={} sockT={:?} sockR={:?} sockS={:?} compS={:?} dif={}",
+            eye.mesh_export,
+            eye.socket_name,
+            eye.bone_name,
+            eye.bone_index,
+            eye.mesh.vertices.len(),
+            eye.mesh.indices.len() / 3,
+            eye.socket_location,
+            eye.socket_rotation_ru,
+            eye.socket_scale,
+            eye.component_scale,
+            eye.material_diffuses.iter().filter(|d| d.is_some()).count(),
+        );
+
+        // Diagnostic check of Claptrap IntroDig (Act 1) -> IntroSpeech (Act 2) alignment.
+        let ct_mesh = &ct.mesh.mesh;
+        let b_body = ct_mesh
+            .bones
+            .iter()
+            .position(|b| b.name.eq_ignore_ascii_case("Bone_Body"))
+            .expect("Bone_Body");
+        let bind_w = eval_mesh_bone_poses_at_frame(
+            ct_mesh,
+            &ct.clips.get(&StoryAnimRole::Idle).expect("Idle").bound,
+            0,
+        );
+        let idle_fwd = quat_rotate_vec_f64(bind_w[b_body].0, [0.0, 0.0, 1.0]);
+        let idle_yaw = ow_core::num::atan2_f64(idle_fwd[1], idle_fwd[0]).to_degrees();
+        let intro_dig = ct.clips.get(&StoryAnimRole::IntroDig).expect("IntroDig");
+        let intro_speech = ct
+            .clips
+            .get(&StoryAnimRole::IntroSpeech)
+            .expect("IntroSpeech");
+        let yaw_at = |clip: &BoundClip, f: usize| -> f64 {
+            let w = eval_mesh_bone_poses_at_frame(ct_mesh, clip, f);
+            // Measure horizontal forward direction via Bone_WheelFulcrum or Bone_Body local axis
+            let q = w[b_body].0;
+            // Compute local axis pointing along +X in bind pose
+            let bind_b = ct_mesh.bones[b_body].bind;
+            let _ = bind_b;
+            let q_idle_inv = quat_conj_f64(bind_w[b_body].0);
+            let q_rel = quat_mul_f64(q, q_idle_inv);
+            let fwd = quat_rotate_vec_f64(q_rel, [1.0, 0.0, 0.0]);
+            ow_core::num::atan2_f64(fwd[1], fwd[0]).to_degrees()
+        };
+        let dig_f0 = yaw_at(&intro_dig.bound, 0);
+        let dig_mid = yaw_at(&intro_dig.bound, intro_dig.bound.frame_count / 2);
+        let dig_end = yaw_at(
+            &intro_dig.bound,
+            intro_dig.bound.frame_count.saturating_sub(1),
+        );
+        let sp_f0 = yaw_at(&intro_speech.bound, 0);
+        let sp_mid = yaw_at(&intro_speech.bound, intro_speech.bound.frame_count / 2);
+        let sp_end = yaw_at(
+            &intro_speech.bound,
+            intro_speech.bound.frame_count.saturating_sub(1),
+        );
+        eprintln!(
+            "[W6-10 ALIGN] idle_ref={idle_yaw:?}deg | IntroDig(f0={dig_f0:?}, mid={dig_mid:?}, end={dig_end:?}) | IntroSpeech(f0={sp_f0:?}, mid={sp_mid:?}, end={sp_end:?})"
+        );
+        // Act 1 end heading must match Act 2 start heading smoothly (within 25 deg)!
+        let mut diff = (dig_end - sp_f0) % 360.0;
+        if diff > 180.0 {
+            diff -= 360.0;
+        }
+        if diff < -180.0 {
+            diff += 360.0;
+        }
+        assert!(
+            diff.abs() < 25.0,
+            "Act 1 IntroDig end yaw ({dig_end:?} deg) must align smoothly with Act 2 IntroSpeech start yaw ({sp_f0:?} deg), delta={diff:?} deg"
         );
     }
 }

@@ -65,16 +65,18 @@
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::UNIX_EPOCH;
 
-use crate::mesh::{MeshAsset, read_mesh};
+use crate::mesh::{MeshAsset, MeshLod, MeshSection, MeshVertex, read_mesh};
 use crate::texture::{AssetError, TextureAsset, read_texture};
 use ow_core::num::{atan2_f64, cos_f64, sin_f64, sqrt_f64};
 use ow_core::units::Rotator;
 use ow_core::{
-    DetMap, DetSet, FixedHashMap, NotYet, OrderedMap, PackageName, ParityMode,
+    DetMap, DetSet, FixedHashMap, FixedHashSet, Missing, NotYet, OrderedMap, PackageName,
+    ParityMode,
 };
 use ow_defs::DefStore;
 use ow_defs::identity::IdentityPolicy;
@@ -87,9 +89,12 @@ use ow_object::prefix::PropertyPrefix;
 use ow_object::reflect::{ClassKey, ReflectError};
 use ow_object::value::Value;
 use ow_package::PackageId;
+use ow_package::header::HeaderError;
 use ow_package::package::{Package, PackageError};
 use ow_package::props::{self, NoArrayTypes, PropError, PropValue};
+use ow_package::reader::ReadError;
 use ow_package::store::StoreError;
+use ow_package::tables::TableError;
 
 /// The record a `NotYet` of this module names.
 pub const RECORD: &str = "docs/decisions/2026-11/2026-11-16-46-rust-host-scene-loading-stage-1-sanctuary-as-plain-data.md";
@@ -1382,7 +1387,26 @@ impl Scene {
     /// [`Scene::load`] with the persistent level read from `file` when given (review r2 of #675: the file a caller
     /// already selected, so two files whose names differ only in case are not looked up again by name). The levels
     /// it streams are loaded by name as before.
+    ///
+    /// Outside `#[cfg(test)]`, transparently uses the validated on-disk binary scene cache under
+    /// `OPENWILLOW_CACHE_DIR/scene_v1` (or `<repo_root>/local/cache/scene_v1`) unless
+    /// `OPENWILLOW_DISABLE_DISK_CACHE` is set, overlays are active, or the cooked root lies under the OS temp dir.
     pub fn load_at(
+        defs: &mut DefStore,
+        space: &mut ObjectSpace,
+        assets: &SceneAssets,
+        map: &PackageName,
+        file: Option<&std::path::Path>,
+    ) -> Result<Scene, SceneError> {
+        #[cfg(not(test))]
+        if let Some(cache_dir) = auto_scene_cache_dir_for_store(defs) {
+            return Scene::load_at_with_cache_dir(defs, space, assets, map, file, Some(&cache_dir));
+        }
+        Scene::load_at_cold(defs, space, assets, map, file)
+    }
+
+    /// Cold uncached scene load (always reads directly from the packages without consulting or writing disk cache).
+    fn load_at_cold(
         defs: &mut DefStore,
         space: &mut ObjectSpace,
         assets: &SceneAssets,
@@ -1401,6 +1425,181 @@ impl Scene {
             loader.level(level)?;
         }
         Ok(loader.scene)
+    }
+
+    /// Loads map `map` using an explicit on-disk binary cache directory (`cache_dir`). Passing `None` runs a cold
+    /// load without reading or writing disk cache. Works in both production and `#[cfg(test)]`.
+    pub fn load_at_with_cache_dir(
+        defs: &mut DefStore,
+        space: &mut ObjectSpace,
+        assets: &SceneAssets,
+        map: &PackageName,
+        file: Option<&Path>,
+        cache_dir: Option<&Path>,
+    ) -> Result<Scene, SceneError> {
+        Scene::load_at_with_cache_status(defs, space, assets, map, file, cache_dir).map(|(s, _)| s)
+    }
+
+    /// Loads map `map` controlled by [`SceneDiskCacheConfig`].
+    pub fn load_at_with_cache_config(
+        defs: &mut DefStore,
+        space: &mut ObjectSpace,
+        assets: &SceneAssets,
+        map: &PackageName,
+        file: Option<&Path>,
+        config: &SceneDiskCacheConfig,
+    ) -> Result<Scene, SceneError> {
+        let dir = config.enabled.then_some(config.cache_dir.as_path());
+        Scene::load_at_with_cache_dir(defs, space, assets, map, file, dir)
+    }
+
+    /// Like [`Scene::load_at_with_cache_dir`], also returning `true` when satisfied from a validated binary cache
+    /// hit and `false` when a cold load ran.
+    pub fn load_at_with_cache_status(
+        defs: &mut DefStore,
+        space: &mut ObjectSpace,
+        assets: &SceneAssets,
+        map: &PackageName,
+        file: Option<&Path>,
+        cache_dir: Option<&Path>,
+    ) -> Result<(Scene, bool), SceneError> {
+        let Some(cache_dir) = cache_dir else {
+            return Scene::load_at_cold(defs, space, assets, map, file).map(|s| (s, false));
+        };
+        if scene_disk_cache_disabled_by_env() {
+            return Scene::load_at_cold(defs, space, assets, map, file).map(|s| (s, false));
+        }
+        let Some(context_hash) = compute_scene_cache_context_hash(defs, map, file) else {
+            return Scene::load_at_cold(defs, space, assets, map, file).map(|s| (s, false));
+        };
+        let cache_path = scene_cache_file_path(cache_dir, map.as_str(), context_hash);
+
+        if let Ok(scene) = try_load_scene_from_cache(&cache_path, context_hash, defs, assets) {
+            return Ok((scene, true));
+        }
+
+        let scene = Scene::load_at_cold(defs, space, assets, map, file)?;
+        let _ = save_scene_to_cache(&cache_path, context_hash, &scene, defs, file);
+        Ok((scene, false))
+    }
+
+    /// Convenience one-shot cached loader: opens a [`DefStore`] over `cooked_dir` (`FirstInScanOrder`,
+    /// `ParityMode::Off`), creates an [`ObjectSpace`], and loads `map_name` using `cache_dir` (or
+    /// [`Scene::default_cache_dir`] when `cache_dir` is `None`).
+    pub fn load_at_cached(
+        cooked_dir: &Path,
+        map_name: &str,
+        cache_dir: Option<&Path>,
+    ) -> Result<(Scene, DefStore, ObjectSpace), SceneError> {
+        let parsed = PackageName::parse(map_name).map_err(|_| SceneError::BadLevelName {
+            level: map_name.to_string(),
+            name: map_name.to_string(),
+        })?;
+        let mut defs = DefStore::open(
+            cooked_dir.to_path_buf(),
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )?;
+        let mut space = ObjectSpace::new();
+        let assets = SceneAssets::new(cooked_dir.to_path_buf());
+        let default_dir = if cache_dir.is_none() {
+            Scene::default_cache_dir()
+        } else {
+            None
+        };
+        let effective_dir = cache_dir.or(default_dir.as_deref());
+        let scene = Scene::load_at_with_cache_dir(
+            &mut defs,
+            &mut space,
+            &assets,
+            &parsed,
+            None,
+            effective_dir,
+        )?;
+        Ok((scene, defs, space))
+    }
+
+    /// Resolves the default on-disk binary scene cache directory (`OPENWILLOW_CACHE_DIR/scene_v1`, else
+    /// `<repo_root>/local/cache/scene_v1`, else OS local cache dir). Strictly returns `None` under `#[cfg(test)]`
+    /// or when `OPENWILLOW_DISABLE_DISK_CACHE` is set so unit tests remain hermetic.
+    pub fn default_cache_dir() -> Option<PathBuf> {
+        if cfg!(test) || scene_disk_cache_disabled_by_env() {
+            return None;
+        }
+        resolve_scene_cache_dir()
+    }
+
+    /// Serializes this [`Scene`]'s plain data payload into a deterministic little-endian binary buffer.
+    pub fn serialize_binary(&self) -> Result<Vec<u8>, SceneCacheError> {
+        encode_scene_payload(self)
+    }
+
+    /// Deserializes a [`Scene`] payload produced by [`Scene::serialize_binary`], restoring `assets` and validating
+    /// every collection count against strict bounded allocation limits.
+    pub fn deserialize_binary(
+        bytes: &[u8],
+        assets: SceneAssets,
+    ) -> Result<Scene, SceneCacheError> {
+        decode_scene_payload(bytes, assets)
+    }
+
+    /// Computes a deterministic 64-bit fingerprint covering the scene's map identity, geometry counts, and every
+    /// source `.upk` file referenced by its levels, meshes, and textures (`(path, file_len, modified_nanos,
+    /// small_file_fnv1a <= 256 KiB)`). Produces the exact same value on both cold and disk-cached warm loads,
+    /// suitable for keying downstream caches such as
+    /// [`crate::movement::collide::CollisionWorld::load_or_build_cached`].
+    pub fn source_fingerprint(&self, defs: &DefStore) -> Option<u64> {
+        let (hydrate_paths, _) = build_compact_hydrate_table(self, defs).ok()?;
+        let mut unique_paths: DetSet<String> = DetSet::new();
+        for p in hydrate_paths {
+            unique_paths.insert(p);
+        }
+        let sorted_paths: Vec<String> = unique_paths.into_iter().collect();
+        let stamps: Vec<Option<SourceFileStamp>> = if sorted_paths.len() >= 8 {
+            parallel_map(&sorted_paths, |p| stamp_source_file(Path::new(p)))
+        } else {
+            sorted_paths
+                .iter()
+                .map(|p| stamp_source_file(Path::new(p)))
+                .collect()
+        };
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        h = fnv1a_update(h, self.map.to_ascii_lowercase().as_bytes());
+        h = fnv1a_update(h, &(self.placements.len() as u64).to_le_bytes());
+        h = fnv1a_update(h, &(self.meshes.len() as u64).to_le_bytes());
+        h = fnv1a_update(h, &(self.terrains.len() as u64).to_le_bytes());
+        h = fnv1a_update(h, &(self.models.len() as u64).to_le_bytes());
+        h = fnv1a_update(h, &(stamps.len() as u64).to_le_bytes());
+        for maybe_entry in stamps {
+            let entry = maybe_entry?;
+            h = fnv1a_update(
+                h,
+                normalized_key_for_path(Path::new(&entry.path)).as_bytes(),
+            );
+            h = fnv1a_update(h, &[0]);
+            h = fnv1a_update(h, &entry.file_len.to_le_bytes());
+            h = fnv1a_update(h, &entry.modified_nanos.to_le_bytes());
+            h = fnv1a_update(h, &[u8::from(entry.has_small_hash)]);
+            h = fnv1a_update(h, &entry.small_fnv1a.to_le_bytes());
+        }
+        Some(h)
+    }
+
+    /// Computes a bit-exact 64-bit canonical content digest over every field of this [`Scene`] (every placement,
+    /// decoded mesh vertex/index/section, material, texture, player start, light, terrain, BSP model, and gap),
+    /// canonicalizing transient `PackageStore` slot IDs to their resolved `(source_path, file, export)` in `defs`.
+    pub fn canonical_digest(&self, defs: &DefStore) -> Result<u64, SceneCacheError> {
+        let (hydrate_packages, id_to_compact) = build_compact_hydrate_table(self, defs)?;
+        let payload = encode_scene_payload_with_remap(self, Some(&id_to_compact))?;
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        h = fnv1a_update(h, &(hydrate_packages.len() as u64).to_le_bytes());
+        for p in &hydrate_packages {
+            h = fnv1a_update(h, normalized_key_for_path(Path::new(p)).as_bytes());
+            h = fnv1a_update(h, &[0]);
+        }
+        h = fnv1a_update(h, &(payload.len() as u64).to_le_bytes());
+        h = fnv1a_update(h, &scene_checksum64(&payload).to_le_bytes());
+        Ok(h)
     }
 
     /// Decodes texture `path` (a key of [`Scene::textures`]) with `ow_assets::texture::read_texture`, from 4 bytes in,
@@ -4027,6 +4226,7 @@ impl<'a> Loader<'a> {
                         && entry.outer > 0
                         && let Ok(owner_class) = class_cache.class_of(pkg, entry.outer)
                         && (owner_class == MESH_COLLECTION
+                            || owner_class == "Engine.Level"
                             || PLACED_OWNER_CLASSES.contains(&owner_class))
                     {
                         refs.push((*pid, mesh_ref));
@@ -8475,4 +8675,3614 @@ fn evaluate_body_composition(
         }
     }
     first_inactive
+}
+
+// =================================================================================================
+// On-disk binary Scene cache (pure Rust, zero external crates, checksummed & manifest-validated)
+// =================================================================================================
+
+/// Magic header for on-disk binary [`Scene`] cache files.
+pub const SCENE_CACHE_MAGIC: [u8; 8] = *b"OWSCEN01";
+
+/// Explicit wire format version for on-disk [`Scene`] cache files.
+pub const SCENE_CACHE_FORMAT_VERSION: u32 = 1;
+
+const fn mix_u64(mut h: u64, v: u64) -> u64 {
+    h ^= v;
+    h = h.wrapping_mul(0x0100_0000_01b3);
+    h
+}
+
+const fn mix_str_const(mut h: u64, s: &str) -> u64 {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        h ^= bytes[i] as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+        i += 1;
+    }
+    mix_u64(h, 0xff)
+}
+
+/// Compile-time schema hash invalidating cached scenes whenever format constants or placement rules change.
+pub const SCENE_CACHE_SCHEMA_HASH: u64 = {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    h = mix_u64(h, SCENE_CACHE_FORMAT_VERSION as u64);
+    h = mix_str_const(h, RECORD);
+    h = mix_u64(h, COLLECTION_ENTRY as u64);
+    h = mix_u64(h, AFFINE_TOLERANCE.to_bits() as u64);
+    h = mix_u64(h, MAX_MATERIAL_CHAIN as u64);
+    let mut i = 0usize;
+    while i < PLACED_OWNER_CLASSES.len() {
+        h = mix_str_const(h, PLACED_OWNER_CLASSES[i]);
+        i += 1;
+    }
+    let mut i = 0usize;
+    while i < PREVIEW_OWNER_CLASSES.len() {
+        h = mix_str_const(h, PREVIEW_OWNER_CLASSES[i]);
+        i += 1;
+    }
+    let mut i = 0usize;
+    while i < DEDUPLICATED_OWNER_CLASSES.len() {
+        h = mix_str_const(h, DEDUPLICATED_OWNER_CLASSES[i]);
+        i += 1;
+    }
+    let mut i = 0usize;
+    while i < DUPLICATE_FLAGS.len() {
+        h = mix_str_const(h, DUPLICATE_FLAGS[i]);
+        i += 1;
+    }
+    let mut i = 0usize;
+    while i < TEXTURE_CLASSES.len() {
+        h = mix_str_const(h, TEXTURE_CLASSES[i]);
+        i += 1;
+    }
+    h
+};
+
+const SCENE_CACHE_HEADER_BYTES: usize = 68;
+/// Small files (`<= 256 KiB`) carry an exact full-file FNV-1a 64-bit hash for NTFS/ext4 coarse-mtime safety.
+const SMALL_FILE_FINGERPRINT_MAX_BYTES: u64 = 256 * 1024;
+const MAX_SCENE_CACHE_FILE_BYTES: u64 = 512 * 1024 * 1024;
+
+// Strict bounded allocation guards preventing OOM/panic on any corrupted or crafted cache file.
+const MAX_CACHE_STRING_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CACHE_MANIFEST_FILES: usize = 32_768;
+const MAX_CACHE_LEVELS: usize = 4_096;
+const MAX_CACHE_PLACEMENTS: usize = 2_000_000;
+const MAX_CACHE_SOCKETS: usize = 262_144;
+const MAX_CACHE_EXCLUDED: usize = 2_000_000;
+const MAX_CACHE_MESHES: usize = 262_144;
+const MAX_CACHE_MATERIALS: usize = 262_144;
+const MAX_CACHE_TEXTURES: usize = 262_144;
+const MAX_CACHE_PLAYER_STARTS: usize = 65_536;
+const MAX_CACHE_LIGHTS: usize = 65_536;
+const MAX_CACHE_TERRAINS: usize = 65_536;
+const MAX_CACHE_MODELS: usize = 65_536;
+const MAX_CACHE_GAPS: usize = 1_000_000;
+const MAX_CACHE_MAT_SLOTS: usize = 4_096;
+const MAX_CACHE_SWITCH_CONDS: usize = 256;
+const MAX_CACHE_LODS_PER_MESH: usize = 32;
+const MAX_CACHE_SECTIONS_PER_LOD: usize = 4_096;
+const MAX_CACHE_VERTICES_PER_LOD: usize = 4_000_000;
+const MAX_CACHE_INDICES_PER_LOD: usize = 12_000_000;
+const MAX_CACHE_UV_SETS: usize = 8;
+const MAX_CACHE_MAT_TEXTURES: usize = 4_096;
+const MAX_CACHE_PROP_ERROR_DEPTH: usize = 64;
+
+/// Known `&'static str` layer messages emitted by [`Scene::load_at`] in [`Missing::LayerAbsent`].
+const KNOWN_LAYER_ABSENT: [&str; 3] = [
+    "an ow-assets reader for the class",
+    "an ow-assets Terrain reader",
+    "an ow-assets Model reader",
+];
+
+/// Explicit configuration for the on-disk binary [`Scene`] cache.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SceneDiskCacheConfig {
+    /// Directory where `.owscene` cache files are stored.
+    pub cache_dir: PathBuf,
+    /// When `false`, disables both cache reads and writes.
+    pub enabled: bool,
+}
+
+impl SceneDiskCacheConfig {
+    pub fn new(cache_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            cache_dir: cache_dir.into(),
+            enabled: true,
+        }
+    }
+
+    pub fn disabled() -> Self {
+        Self {
+            cache_dir: PathBuf::new(),
+            enabled: false,
+        }
+    }
+}
+
+/// Why an on-disk binary [`Scene`] cache entry could not be read or encoded.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SceneCacheError {
+    Io(String),
+    BadMagic,
+    VersionMismatch { found: u32, expected: u32 },
+    SchemaMismatch { found: u64, expected: u64 },
+    ContextMismatch { found: u64, expected: u64 },
+    ChecksumMismatch { section: &'static str, found: u64, expected: u64 },
+    StaleSource { path: String },
+    Truncated,
+    TrailingBytes,
+    CorruptData(String),
+    UnsupportedValue(String),
+}
+
+impl fmt::Display for SceneCacheError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SceneCacheError::Io(msg) => write!(f, "scene cache I/O error: {msg}"),
+            SceneCacheError::BadMagic => f.write_str("scene cache magic mismatch"),
+            SceneCacheError::VersionMismatch { found, expected } => {
+                write!(f, "scene cache version mismatch (found {found}, expected {expected})")
+            }
+            SceneCacheError::SchemaMismatch { found, expected } => {
+                write!(f, "scene cache schema mismatch (found {found:016x}, expected {expected:016x})")
+            }
+            SceneCacheError::ContextMismatch { found, expected } => {
+                write!(f, "scene cache context mismatch (found {found:016x}, expected {expected:016x})")
+            }
+            SceneCacheError::ChecksumMismatch {
+                section,
+                found,
+                expected,
+            } => {
+                write!(
+                    f,
+                    "scene cache {section} checksum mismatch (found {found:016x}, expected {expected:016x})"
+                )
+            }
+            SceneCacheError::StaleSource { path } => {
+                write!(f, "scene cache invalidated by modified source package: {path}")
+            }
+            SceneCacheError::Truncated => f.write_str("scene cache is truncated"),
+            SceneCacheError::TrailingBytes => f.write_str("scene cache has unexpected trailing bytes"),
+            SceneCacheError::CorruptData(msg) => write!(f, "corrupt scene cache: {msg}"),
+            SceneCacheError::UnsupportedValue(msg) => write!(f, "unsupported scene cache value: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for SceneCacheError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SourceFileStamp {
+    path: String,
+    file_len: u64,
+    modified_nanos: u128,
+    has_small_hash: bool,
+    small_fnv1a: u64,
+}
+
+#[derive(Debug, Clone)]
+struct SceneCacheManifest {
+    source_files: Vec<SourceFileStamp>,
+    hydrate_packages: Vec<String>,
+}
+
+fn fnv1a_update(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    fnv1a_update(0xcbf2_9ce4_8422_2325, bytes)
+}
+
+/// Fast 4-lane 64-bit FNV-1a / SplitMix64 kernel over one slice (zero unsafe, zero external crates).
+fn scene_checksum64_stripe(bytes: &[u8]) -> u64 {
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut h0: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h1: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut h2: u64 = 0xbf58_476d_1ce4_e5b9;
+    let mut h3: u64 = 0x94d0_49bb_1331_11eb;
+
+    let (blocks, rem) = bytes.as_chunks::<32>();
+    for blk in blocks {
+        let w0 = u64::from_le_bytes([blk[0], blk[1], blk[2], blk[3], blk[4], blk[5], blk[6], blk[7]]);
+        let w1 = u64::from_le_bytes([blk[8], blk[9], blk[10], blk[11], blk[12], blk[13], blk[14], blk[15]]);
+        let w2 = u64::from_le_bytes([blk[16], blk[17], blk[18], blk[19], blk[20], blk[21], blk[22], blk[23]]);
+        let w3 = u64::from_le_bytes([blk[24], blk[25], blk[26], blk[27], blk[28], blk[29], blk[30], blk[31]]);
+        h0 = (h0 ^ w0).wrapping_mul(PRIME);
+        h1 = (h1 ^ w1).wrapping_mul(PRIME);
+        h2 = (h2 ^ w2).wrapping_mul(PRIME);
+        h3 = (h3 ^ w3).wrapping_mul(PRIME);
+    }
+
+    let mut acc = h0 ^ h1.rotate_left(13) ^ h2.rotate_left(29) ^ h3.rotate_left(47);
+    for &b in rem {
+        acc = (acc ^ u64::from(b)).wrapping_mul(PRIME);
+    }
+    acc ^= bytes.len() as u64;
+    acc = (acc ^ (acc >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    acc = (acc ^ (acc >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    acc ^ (acc >> 31)
+}
+
+/// Deterministic 8-stripe 64-bit checksum (parallelized via `std::thread::scope` for buffers `>= 256 KiB`;
+/// bit-identical regardless of thread count).
+fn scene_checksum64(bytes: &[u8]) -> u64 {
+    const STRIPES: usize = 8;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let stride = bytes.len().div_ceil(STRIPES).max(1);
+    let mut ranges = [(0usize, 0usize); STRIPES];
+    let mut start = 0usize;
+    for slot in &mut ranges {
+        let end = start.saturating_add(stride).min(bytes.len());
+        *slot = (start, end);
+        start = end;
+    }
+    let stripe_hashes: [u64; STRIPES] = if bytes.len() >= 256 * 1024 {
+        let mut out = [0u64; STRIPES];
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = ranges
+                .iter()
+                .map(|&(lo, hi)| {
+                    let s = &bytes[lo..hi];
+                    scope.spawn(move || scene_checksum64_stripe(s))
+                })
+                .collect();
+            for (slot, h) in out.iter_mut().zip(handles) {
+                *slot = h.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+            }
+        });
+        out
+    } else {
+        let mut out = [0u64; STRIPES];
+        for (i, &(lo, hi)) in ranges.iter().enumerate() {
+            out[i] = scene_checksum64_stripe(&bytes[lo..hi]);
+        }
+        out
+    };
+    let mut acc = 0xcbf2_9ce4_8422_2325u64 ^ (bytes.len() as u64);
+    for h in stripe_hashes {
+        acc = (acc ^ h).wrapping_mul(PRIME);
+    }
+    acc = (acc ^ (acc >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    acc = (acc ^ (acc >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    acc ^ (acc >> 31)
+}
+
+fn scene_disk_cache_disabled_by_env() -> bool {
+    let Some(val) = std::env::var_os("OPENWILLOW_DISABLE_DISK_CACHE") else {
+        return false;
+    };
+    let s = val.to_string_lossy();
+    let trimmed = s.trim();
+    !trimmed.is_empty()
+        && trimmed != "0"
+        && !trimmed.eq_ignore_ascii_case("false")
+        && !trimmed.eq_ignore_ascii_case("no")
+}
+
+fn find_scene_repo_root_from(start: &Path) -> Option<PathBuf> {
+    let mut cur = start;
+    loop {
+        if cur.join("Cargo.toml").is_file() && cur.join("AGENTS.md").is_file() {
+            return Some(cur.to_path_buf());
+        }
+        cur = cur.parent()?;
+    }
+}
+
+fn resolve_scene_cache_dir() -> Option<PathBuf> {
+    if let Some(env_dir) = std::env::var_os("OPENWILLOW_CACHE_DIR")
+        && !env_dir.is_empty()
+    {
+        return Some(PathBuf::from(env_dir).join("scene_v1"));
+    }
+    if let Ok(cwd) = std::env::current_dir()
+        && let Some(root) = find_scene_repo_root_from(&cwd)
+    {
+        return Some(root.join("local").join("cache").join("scene_v1"));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+        && let Some(root) = find_scene_repo_root_from(parent)
+    {
+        return Some(root.join("local").join("cache").join("scene_v1"));
+    }
+    #[cfg(windows)]
+    {
+        if let Some(base) = std::env::var_os("LOCALAPPDATA")
+            && !base.is_empty()
+        {
+            return Some(PathBuf::from(base).join("OpenWillow").join("cache").join("scene_v1"));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(base) = std::env::var_os("XDG_CACHE_HOME")
+            && !base.is_empty()
+        {
+            return Some(PathBuf::from(base).join("openwillow").join("scene_v1"));
+        }
+        if let Some(base) = std::env::var_os("HOME")
+            && !base.is_empty()
+        {
+            return Some(PathBuf::from(base).join(".cache").join("openwillow").join("scene_v1"));
+        }
+    }
+    Some(std::env::temp_dir().join("openwillow-cache").join("scene_v1"))
+}
+
+#[cfg(not(test))]
+fn auto_scene_cache_dir_for_store(defs: &DefStore) -> Option<PathBuf> {
+    if scene_disk_cache_disabled_by_env() {
+        return None;
+    }
+    if defs.overlay_status(OverlayId::new(0)).is_some() {
+        return None;
+    }
+    let root = defs.packages().root();
+    if root.as_os_str().is_empty() {
+        return None;
+    }
+    // Keep synthetic external integration tests running against temp-dir fixtures hermetic unless
+    // `OPENWILLOW_CACHE_DIR` was explicitly set.
+    let explicit_env = std::env::var_os("OPENWILLOW_CACHE_DIR")
+        .is_some_and(|v| !v.is_empty());
+    if !explicit_env {
+        let tmp = std::env::temp_dir();
+        let norm_tmp = std::path::absolute(&tmp).unwrap_or(tmp);
+        if root.starts_with(&norm_tmp) {
+            return None;
+        }
+    }
+    resolve_scene_cache_dir()
+}
+
+fn normalized_key_for_path(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    if cfg!(windows) {
+        raw.to_ascii_lowercase()
+    } else {
+        raw
+    }
+}
+
+fn compute_scene_cache_context_hash(
+    defs: &DefStore,
+    map: &PackageName,
+    file: Option<&Path>,
+) -> Option<u64> {
+    if defs.overlay_status(OverlayId::new(0)).is_some() {
+        return None;
+    }
+    let root = defs.packages().root();
+    if root.as_os_str().is_empty() {
+        return None;
+    }
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    h = fnv1a_update(h, normalized_key_for_path(root).as_bytes());
+    h = fnv1a_update(h, &[0]);
+    h = fnv1a_update(h, map.as_str().to_ascii_lowercase().as_bytes());
+    h = fnv1a_update(h, &[0]);
+    if let Some(f) = file {
+        let abs = std::path::absolute(f).unwrap_or_else(|_| f.to_path_buf());
+        h = fnv1a_update(h, &[1]);
+        h = fnv1a_update(h, normalized_key_for_path(&abs).as_bytes());
+    } else {
+        h = fnv1a_update(h, &[0]);
+    }
+    h = fnv1a_update(h, &[0]);
+    match defs.policy() {
+        IdentityPolicy::FirstInScanOrder => {
+            h = fnv1a_update(h, &[1]);
+        }
+        IdentityPolicy::Loaded(set) => {
+            h = fnv1a_update(h, &[2]);
+            h = fnv1a_update(h, &(set.packages.len() as u64).to_le_bytes());
+            for p in &set.packages {
+                h = fnv1a_update(h, p.as_str().to_ascii_lowercase().as_bytes());
+                h = fnv1a_update(h, &[0]);
+            }
+        }
+        _ => return None,
+    }
+    match defs.mode() {
+        ParityMode::Off => h = fnv1a_update(h, &[0]),
+        ParityMode::Reference => h = fnv1a_update(h, &[1]),
+    }
+    let scan_order = defs.packages().scan_order();
+    h = fnv1a_update(h, &(scan_order.len() as u64).to_le_bytes());
+    for p in scan_order {
+        h = fnv1a_update(h, normalized_key_for_path(p).as_bytes());
+        h = fnv1a_update(h, &[0]);
+    }
+    Some(h)
+}
+
+fn scene_cache_file_path(cache_dir: &Path, map_name: &str, context_hash: u64) -> PathBuf {
+    let stem: String = map_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let stem = if stem.is_empty() {
+        "scene".to_string()
+    } else {
+        stem
+    };
+    cache_dir.join(format!("{stem}_{context_hash:016x}.owscene"))
+}
+
+fn stamp_source_file(path: &Path) -> Option<SourceFileStamp> {
+    let path_str = path.to_str()?.to_string();
+    if path_str.is_empty() {
+        return None;
+    }
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let file_len = meta.len();
+    let modified_nanos = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_nanos();
+    let (has_small_hash, small_fnv1a) = if file_len <= SMALL_FILE_FINGERPRINT_MAX_BYTES {
+        let bytes = std::fs::read(path).ok()?;
+        if bytes.len() as u64 != file_len {
+            return None;
+        }
+        (true, fnv1a_64(&bytes))
+    } else {
+        (false, 0)
+    };
+    Some(SourceFileStamp {
+        path: path_str,
+        file_len,
+        modified_nanos,
+        has_small_hash,
+        small_fnv1a,
+    })
+}
+
+fn verify_source_file_stamp(expected: &SourceFileStamp) -> bool {
+    let path = Path::new(&expected.path);
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() != expected.file_len {
+        return false;
+    }
+    let Ok(modified) = meta.modified() else {
+        return false;
+    };
+    let Ok(dur) = modified.duration_since(UNIX_EPOCH) else {
+        return false;
+    };
+    if dur.as_nanos() != expected.modified_nanos {
+        return false;
+    }
+    if expected.file_len <= SMALL_FILE_FINGERPRINT_MAX_BYTES {
+        if !expected.has_small_hash {
+            return false;
+        }
+        let Ok(bytes) = std::fs::read(path) else {
+            return false;
+        };
+        bytes.len() as u64 == expected.file_len && fnv1a_64(&bytes) == expected.small_fnv1a
+    } else {
+        !expected.has_small_hash
+    }
+}
+
+fn collect_source_manifest(
+    defs: &DefStore,
+    explicit_file: Option<&Path>,
+) -> Option<Vec<SourceFileStamp>> {
+    let packages = defs.packages();
+    let mut unique_paths: DetSet<String> = DetSet::new();
+    for id in 0..packages.loaded_count() {
+        let src = &packages.get(id as PackageId).source;
+        let s = src.to_str()?;
+        if s.is_empty() {
+            return None;
+        }
+        unique_paths.insert(s.to_string());
+    }
+    if let Some(f) = explicit_file {
+        let abs = std::path::absolute(f).unwrap_or_else(|_| f.to_path_buf());
+        let s = abs.to_str()?;
+        if !s.is_empty() {
+            unique_paths.insert(s.to_string());
+        }
+    }
+    if unique_paths.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(unique_paths.len());
+    for p in unique_paths {
+        out.push(stamp_source_file(Path::new(&p))?);
+    }
+    // `DetSet` iterates in strictly ascending lexicographical order.
+    Some(out)
+}
+
+/// Builds the compact deduplicated list of `.upk` paths actually referenced by `scene.levels`,
+/// `scene.meshes[*].holder`, and `scene.textures[*].holder` (in deterministic first-seen order), plus the mapping
+/// from `defs` `PackageId` -> compact `0..K` index for cache serialization. Unreferenced script/material-only UPKs
+/// remain in `manifest.source_files` for full staleness checking without paying decompression cost on warm hits.
+fn build_compact_hydrate_table(
+    scene: &Scene,
+    defs: &DefStore,
+) -> Result<(Vec<String>, FixedHashMap<PackageId, PackageId>), SceneCacheError> {
+    let packages = defs.packages();
+    let loaded_count = packages.loaded_count();
+    let mut hydrate_packages: Vec<String> = Vec::new();
+    let mut path_to_compact: FixedHashMap<String, PackageId> = FixedHashMap::default();
+    let mut id_to_compact: FixedHashMap<PackageId, PackageId> = FixedHashMap::default();
+
+    let mut register = |pkg_id: PackageId| -> Result<(), SceneCacheError> {
+        if id_to_compact.contains_key(&pkg_id) {
+            return Ok(());
+        }
+        if (pkg_id as usize) >= loaded_count {
+            return Err(SceneCacheError::CorruptData(format!(
+                "referenced PackageId {pkg_id} exceeds loaded package count {loaded_count}"
+            )));
+        }
+        let src = packages.get(pkg_id).source.to_str().ok_or_else(|| {
+            SceneCacheError::UnsupportedValue("non-UTF-8 package path".into())
+        })?;
+        if src.is_empty() {
+            return Err(SceneCacheError::UnsupportedValue("empty package source path".into()));
+        }
+        let compact_id = if let Some(&existing) = path_to_compact.get(src) {
+            existing
+        } else {
+            let next_id = hydrate_packages.len() as PackageId;
+            hydrate_packages.push(src.to_string());
+            path_to_compact.insert(src.to_string(), next_id);
+            next_id
+        };
+        id_to_compact.insert(pkg_id, compact_id);
+        Ok(())
+    };
+
+    for lvl in &scene.levels {
+        register(lvl.package)?;
+    }
+    for mesh in scene.meshes.values() {
+        if let Some(holder) = &mesh.holder {
+            register(holder.package)?;
+        }
+    }
+    for tex in scene.textures.values() {
+        if let Some(holder) = &tex.holder {
+            register(holder.package)?;
+        }
+    }
+    Ok((hydrate_packages, id_to_compact))
+}
+
+fn remap_scene_package_ids(scene: &mut Scene, remap: &[PackageId]) -> Result<(), SceneCacheError> {
+    let map_id = |id: PackageId| -> Result<PackageId, SceneCacheError> {
+        remap.get(id as usize).copied().ok_or_else(|| {
+            SceneCacheError::CorruptData(format!(
+                "cached PackageId {id} out of range for hydrate table length {}",
+                remap.len()
+            ))
+        })
+    };
+    for lvl in &mut scene.levels {
+        lvl.package = map_id(lvl.package)?;
+    }
+    for (_, mesh) in scene.meshes.iter_mut() {
+        if let Some(holder) = &mut mesh.holder {
+            holder.package = map_id(holder.package)?;
+        }
+    }
+    for (_, tex) in scene.textures.iter_mut() {
+        if let Some(holder) = &mut tex.holder {
+            holder.package = map_id(holder.package)?;
+        }
+    }
+    Ok(())
+}
+
+fn save_scene_to_cache(
+    cache_path: &Path,
+    context_hash: u64,
+    scene: &Scene,
+    defs: &DefStore,
+    explicit_file: Option<&Path>,
+) -> Result<(), SceneCacheError> {
+    let source_files = collect_source_manifest(defs, explicit_file)
+        .ok_or_else(|| SceneCacheError::UnsupportedValue("un-stampable source packages".into()))?;
+    let (hydrate_packages, id_to_compact) = build_compact_hydrate_table(scene, defs)?;
+
+    let manifest = SceneCacheManifest {
+        source_files,
+        hydrate_packages,
+    };
+    let manifest_bytes = encode_scene_manifest(&manifest);
+    let payload_bytes = encode_scene_payload_with_remap(scene, Some(&id_to_compact))?;
+    let manifest_checksum = scene_checksum64(&manifest_bytes);
+    let payload_checksum = scene_checksum64(&payload_bytes);
+
+    let total_len = SCENE_CACHE_HEADER_BYTES
+        .saturating_add(manifest_bytes.len())
+        .saturating_add(payload_bytes.len());
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(&SCENE_CACHE_MAGIC);
+    out.extend_from_slice(&SCENE_CACHE_FORMAT_VERSION.to_le_bytes());
+    out.extend_from_slice(&SCENE_CACHE_SCHEMA_HASH.to_le_bytes());
+    out.extend_from_slice(&context_hash.to_le_bytes());
+    out.extend_from_slice(&(manifest_bytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(&manifest_checksum.to_le_bytes());
+    out.extend_from_slice(&(payload_bytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(&payload_checksum.to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes());
+    debug_assert_eq!(out.len(), SCENE_CACHE_HEADER_BYTES);
+    out.extend_from_slice(&manifest_bytes);
+    out.extend_from_slice(&payload_bytes);
+
+    write_scene_file_atomic(cache_path, &out)
+}
+
+fn try_load_scene_from_cache(
+    cache_path: &Path,
+    expected_context_hash: u64,
+    defs: &mut DefStore,
+    assets: &SceneAssets,
+) -> Result<Scene, SceneCacheError> {
+    let meta = std::fs::metadata(cache_path).map_err(|e| SceneCacheError::Io(e.to_string()))?;
+    if !meta.is_file() {
+        return Err(SceneCacheError::Io("scene cache path is not a regular file".into()));
+    }
+    if meta.len() > MAX_SCENE_CACHE_FILE_BYTES {
+        return Err(SceneCacheError::CorruptData(format!(
+            "scene cache file size {} exceeds cap {MAX_SCENE_CACHE_FILE_BYTES}",
+            meta.len()
+        )));
+    }
+    let bytes = std::fs::read(cache_path).map_err(|e| SceneCacheError::Io(e.to_string()))?;
+    if bytes.len() < SCENE_CACHE_HEADER_BYTES {
+        return Err(SceneCacheError::Truncated);
+    }
+    if bytes[0..8] != SCENE_CACHE_MAGIC {
+        return Err(SceneCacheError::BadMagic);
+    }
+    let version = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    if version != SCENE_CACHE_FORMAT_VERSION {
+        return Err(SceneCacheError::VersionMismatch {
+            found: version,
+            expected: SCENE_CACHE_FORMAT_VERSION,
+        });
+    }
+    let schema = read_u64_le(&bytes[12..20]);
+    if schema != SCENE_CACHE_SCHEMA_HASH {
+        return Err(SceneCacheError::SchemaMismatch {
+            found: schema,
+            expected: SCENE_CACHE_SCHEMA_HASH,
+        });
+    }
+    let context_hash = read_u64_le(&bytes[20..28]);
+    if context_hash != expected_context_hash {
+        return Err(SceneCacheError::ContextMismatch {
+            found: context_hash,
+            expected: expected_context_hash,
+        });
+    }
+    let manifest_len_u64 = read_u64_le(&bytes[28..36]);
+    let manifest_checksum = read_u64_le(&bytes[36..44]);
+    let payload_len_u64 = read_u64_le(&bytes[44..52]);
+    let payload_checksum = read_u64_le(&bytes[52..60]);
+    let reserved_flags = read_u64_le(&bytes[60..68]);
+    if reserved_flags != 0 {
+        return Err(SceneCacheError::CorruptData(format!(
+            "non-zero reserved header flags {reserved_flags:016x}"
+        )));
+    }
+
+    let manifest_len = usize::try_from(manifest_len_u64).map_err(|_| SceneCacheError::Truncated)?;
+    let payload_len = usize::try_from(payload_len_u64).map_err(|_| SceneCacheError::Truncated)?;
+    let manifest_end = SCENE_CACHE_HEADER_BYTES
+        .checked_add(manifest_len)
+        .ok_or(SceneCacheError::Truncated)?;
+    let total_expected = manifest_end
+        .checked_add(payload_len)
+        .ok_or(SceneCacheError::Truncated)?;
+    if bytes.len() < total_expected {
+        return Err(SceneCacheError::Truncated);
+    }
+    if bytes.len() > total_expected {
+        return Err(SceneCacheError::TrailingBytes);
+    }
+
+    let manifest_bytes = &bytes[SCENE_CACHE_HEADER_BYTES..manifest_end];
+    let actual_manifest_sum = scene_checksum64(manifest_bytes);
+    if actual_manifest_sum != manifest_checksum {
+        return Err(SceneCacheError::ChecksumMismatch {
+            section: "manifest",
+            found: actual_manifest_sum,
+            expected: manifest_checksum,
+        });
+    }
+    let manifest = decode_scene_manifest(manifest_bytes)?;
+    if manifest.source_files.is_empty() {
+        return Err(SceneCacheError::CorruptData("empty source manifest".into()));
+    }
+
+    // Validate every source package file before verifying or deserializing the scene payload.
+    if manifest.source_files.len() >= 8 {
+        let checks = parallel_map(&manifest.source_files, verify_source_file_stamp);
+        for (stamp, ok) in manifest.source_files.iter().zip(checks) {
+            if !ok {
+                return Err(SceneCacheError::StaleSource {
+                    path: stamp.path.clone(),
+                });
+            }
+        }
+    } else {
+        for stamp in &manifest.source_files {
+            if !verify_source_file_stamp(stamp) {
+                return Err(SceneCacheError::StaleSource {
+                    path: stamp.path.clone(),
+                });
+            }
+        }
+    }
+
+    let payload_bytes = &bytes[manifest_end..total_expected];
+    let actual_payload_sum = scene_checksum64(payload_bytes);
+    if actual_payload_sum != payload_checksum {
+        return Err(SceneCacheError::ChecksumMismatch {
+            section: "payload",
+            found: actual_payload_sum,
+            expected: payload_checksum,
+        });
+    }
+
+    // Build size-ordered unique hydration list (largest UPK first for LPT scheduling).
+    // Every path in `hydrate_packages` must have been validated in `manifest.source_files`.
+    let mut size_by_path: FixedHashMap<&str, u64> = FixedHashMap::default();
+    for stamp in &manifest.source_files {
+        size_by_path.insert(stamp.path.as_str(), stamp.file_len);
+    }
+    let mut seen_hydrate: FixedHashSet<&str> = FixedHashSet::default();
+    let mut unique_hydrate: Vec<(u64, usize, &str)> = Vec::new();
+    for (idx, p) in manifest.hydrate_packages.iter().enumerate() {
+        let Some(&sz) = size_by_path.get(p.as_str()) else {
+            return Err(SceneCacheError::CorruptData(format!(
+                "hydrate package {p} absent from validated source manifest"
+            )));
+        };
+        if seen_hydrate.insert(p.as_str()) {
+            unique_hydrate.push((sz, idx, p.as_str()));
+        }
+    }
+    unique_hydrate.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let scheduled_paths: Vec<&str> = unique_hydrate.into_iter().map(|(_, _, p)| p).collect();
+
+    // Overlap Scene binary payload decoding with parallel Package::load hydration (up to 16 bounded workers for
+    // I/O + LZO1X across referenced packages; deterministic adoption order below).
+    let hydrate_workers = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .clamp(1, 16)
+        .min(scheduled_paths.len().max(1));
+    let (scene_res, loaded_pkgs) = std::thread::scope(|scope| {
+        let decode_handle = scope.spawn(|| decode_scene_payload(payload_bytes, assets.clone()));
+        let loaded: Vec<Result<Arc<Package>, PackageError>> = if hydrate_workers <= 1 {
+            scheduled_paths
+                .iter()
+                .map(|&p| Package::load(Path::new(p)))
+                .collect()
+        } else {
+            let next = AtomicUsize::new(0);
+            let next_ref = &next;
+            let paths_ref = &scheduled_paths;
+            let per_worker: Vec<Vec<(usize, Result<Arc<Package>, PackageError>)>> =
+                std::thread::scope(|inner| {
+                    let handles: Vec<_> = (0..hydrate_workers)
+                        .map(|_| {
+                            inner.spawn(move || {
+                                let mut local = Vec::new();
+                                loop {
+                                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                                    if idx >= paths_ref.len() {
+                                        break;
+                                    }
+                                    local.push((idx, Package::load(Path::new(paths_ref[idx]))));
+                                }
+                                local
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+                        .collect()
+                });
+            let mut slots: Vec<Option<Result<Arc<Package>, PackageError>>> =
+                (0..scheduled_paths.len()).map(|_| None).collect();
+            for batch in per_worker {
+                for (idx, res) in batch {
+                    slots[idx] = Some(res);
+                }
+            }
+            slots
+                .into_iter()
+                .map(|s| s.expect("every hydrate package was processed"))
+                .collect()
+        };
+        let scene_res = decode_handle
+            .join()
+            .unwrap_or_else(|e| std::panic::resume_unwind(e));
+        (scene_res, loaded)
+    });
+
+    let mut scene = scene_res?;
+    let mut pkg_map: FixedHashMap<&str, Arc<Package>> = FixedHashMap::default();
+    for (path_str, res) in scheduled_paths.into_iter().zip(loaded_pkgs) {
+        let pkg = res.map_err(|e| SceneCacheError::Io(format!("hydrate {path_str}: {e}")))?;
+        pkg_map.insert(path_str, pkg);
+    }
+
+    let store = defs.code_mut().1;
+    let mut remap = Vec::with_capacity(manifest.hydrate_packages.len());
+    for path_str in &manifest.hydrate_packages {
+        let pkg = pkg_map
+            .get(path_str.as_str())
+            .ok_or_else(|| SceneCacheError::CorruptData("missing hydrated package".into()))?;
+        let new_id = store
+            .adopt(Arc::clone(pkg))
+            .map_err(|e| SceneCacheError::Io(format!("adopt {path_str}: {e}")))?;
+        remap.push(new_id);
+    }
+
+    remap_scene_package_ids(&mut scene, &remap)?;
+    Ok(scene)
+}
+
+fn write_scene_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), SceneCacheError> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    if let Some(parent) = target.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| SceneCacheError::Io(e.to_string()))?;
+    }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "scene".to_string());
+    let tmp_path = target.with_file_name(format!("{file_name}.tmp.{}.{seq}", std::process::id()));
+    if let Err(e) = std::fs::write(&tmp_path, bytes) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(SceneCacheError::Io(e.to_string()));
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, target) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(SceneCacheError::Io(e.to_string()));
+    }
+    Ok(())
+}
+
+#[inline]
+fn read_u64_le(bytes: &[u8]) -> u64 {
+    u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ])
+}
+
+struct BinWriter {
+    buf: Vec<u8>,
+}
+
+impl BinWriter {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(cap),
+        }
+    }
+
+    #[inline]
+    fn u8(&mut self, v: u8) {
+        self.buf.push(v);
+    }
+
+    #[inline]
+    fn bool(&mut self, v: bool) {
+        self.buf.push(u8::from(v));
+    }
+
+    #[inline]
+    fn u16(&mut self, v: u16) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    #[inline]
+    fn u32(&mut self, v: u32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    #[inline]
+    fn i32(&mut self, v: i32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    #[inline]
+    fn u64(&mut self, v: u64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    #[inline]
+    fn u128(&mut self, v: u128) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    #[inline]
+    fn f32(&mut self, v: f32) {
+        self.u32(v.to_bits());
+    }
+
+    #[inline]
+    fn f64(&mut self, v: f64) {
+        self.u64(v.to_bits());
+    }
+
+    #[inline]
+    fn str(&mut self, s: &str) {
+        self.u32(u32::try_from(s.len()).expect("string length fits u32"));
+        self.buf.extend_from_slice(s.as_bytes());
+    }
+
+    #[inline]
+    fn opt_str(&mut self, s: &Option<String>) {
+        match s {
+            Some(v) => {
+                self.u8(1);
+                self.str(v);
+            }
+            None => self.u8(0),
+        }
+    }
+
+    #[inline]
+    fn vec3_f32(&mut self, v: [f32; 3]) {
+        self.f32(v[0]);
+        self.f32(v[1]);
+        self.f32(v[2]);
+    }
+
+    #[inline]
+    fn rotator(&mut self, r: Rotator) {
+        self.i32(r.pitch);
+        self.i32(r.yaw);
+        self.i32(r.roll);
+    }
+
+    #[inline]
+    fn actor_pose(&mut self, p: ActorPose) {
+        self.vec3_f32(p.location);
+        self.rotator(p.rotation);
+        self.f32(p.draw_scale);
+        self.vec3_f32(p.draw_scale3d);
+    }
+
+    #[inline]
+    fn component_pose(&mut self, p: ComponentPose) {
+        self.vec3_f32(p.translation);
+        self.rotator(p.rotation);
+        self.f32(p.scale);
+        self.vec3_f32(p.scale3d);
+    }
+
+    #[inline]
+    fn export_key(&mut self, k: ExportKey) {
+        self.u32(k.level);
+        self.i32(k.export);
+    }
+}
+
+struct BinReader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> BinReader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    #[inline]
+    fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.pos)
+    }
+
+    #[inline]
+    fn take(&mut self, n: usize) -> Result<&'a [u8], SceneCacheError> {
+        let end = self.pos.checked_add(n).ok_or(SceneCacheError::Truncated)?;
+        if end > self.bytes.len() {
+            return Err(SceneCacheError::Truncated);
+        }
+        let slice = &self.bytes[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    #[inline]
+    fn u8(&mut self) -> Result<u8, SceneCacheError> {
+        Ok(self.take(1)?[0])
+    }
+
+    #[inline]
+    fn bool(&mut self) -> Result<bool, SceneCacheError> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            other => Err(SceneCacheError::CorruptData(format!(
+                "invalid bool byte {other}"
+            ))),
+        }
+    }
+
+    #[inline]
+    fn u32(&mut self) -> Result<u32, SceneCacheError> {
+        let b = self.take(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    #[inline]
+    fn i32(&mut self) -> Result<i32, SceneCacheError> {
+        let b = self.take(4)?;
+        Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    #[inline]
+    fn u64(&mut self) -> Result<u64, SceneCacheError> {
+        let b = self.take(8)?;
+        Ok(read_u64_le(b))
+    }
+
+    #[inline]
+    fn u128(&mut self) -> Result<u128, SceneCacheError> {
+        let b = self.take(16)?;
+        Ok(u128::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12],
+            b[13], b[14], b[15],
+        ]))
+    }
+
+    #[inline]
+    fn f32(&mut self) -> Result<f32, SceneCacheError> {
+        Ok(f32::from_bits(self.u32()?))
+    }
+
+    #[inline]
+    fn f64(&mut self) -> Result<f64, SceneCacheError> {
+        Ok(f64::from_bits(self.u64()?))
+    }
+
+    #[inline]
+    fn read_count(
+        &mut self,
+        max_cap: usize,
+        min_bytes_per_item: usize,
+        what: &str,
+    ) -> Result<usize, SceneCacheError> {
+        let count = self.u32()? as usize;
+        if count > max_cap {
+            return Err(SceneCacheError::CorruptData(format!(
+                "{what} count {count} exceeds cap {max_cap}"
+            )));
+        }
+        let min_bytes = count
+            .checked_mul(min_bytes_per_item)
+            .ok_or_else(|| SceneCacheError::CorruptData(format!("{what} byte size overflow")))?;
+        if min_bytes > self.remaining() {
+            return Err(SceneCacheError::Truncated);
+        }
+        Ok(count)
+    }
+
+    #[inline]
+    fn str(&mut self) -> Result<String, SceneCacheError> {
+        let len = self.read_count(MAX_CACHE_STRING_BYTES, 1, "string")?;
+        let raw = self.take(len)?;
+        let text = std::str::from_utf8(raw)
+            .map_err(|_| SceneCacheError::CorruptData("invalid UTF-8 string".into()))?;
+        Ok(text.to_string())
+    }
+
+    #[inline]
+    fn opt_str(&mut self) -> Result<Option<String>, SceneCacheError> {
+        match self.u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(self.str()?)),
+            other => Err(SceneCacheError::CorruptData(format!(
+                "invalid option string tag {other}"
+            ))),
+        }
+    }
+
+    #[inline]
+    fn vec3_f32(&mut self) -> Result<[f32; 3], SceneCacheError> {
+        Ok([self.f32()?, self.f32()?, self.f32()?])
+    }
+
+    #[inline]
+    fn rotator(&mut self) -> Result<Rotator, SceneCacheError> {
+        Ok(Rotator::new(self.i32()?, self.i32()?, self.i32()?))
+    }
+
+    #[inline]
+    fn actor_pose(&mut self) -> Result<ActorPose, SceneCacheError> {
+        Ok(ActorPose {
+            location: self.vec3_f32()?,
+            rotation: self.rotator()?,
+            draw_scale: self.f32()?,
+            draw_scale3d: self.vec3_f32()?,
+        })
+    }
+
+    #[inline]
+    fn component_pose(&mut self) -> Result<ComponentPose, SceneCacheError> {
+        Ok(ComponentPose {
+            translation: self.vec3_f32()?,
+            rotation: self.rotator()?,
+            scale: self.f32()?,
+            scale3d: self.vec3_f32()?,
+        })
+    }
+
+    #[inline]
+    fn export_key(&mut self) -> Result<ExportKey, SceneCacheError> {
+        Ok(ExportKey {
+            level: self.u32()?,
+            export: self.i32()?,
+        })
+    }
+
+    #[inline]
+    fn holder(&mut self) -> Result<Holder, SceneCacheError> {
+        Ok(Holder {
+            package: self.u32()?,
+            file: self.str()?,
+            export: self.i32()?,
+        })
+    }
+
+    #[inline]
+    fn opt_holder(&mut self) -> Result<Option<Holder>, SceneCacheError> {
+        match self.u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(self.holder()?)),
+            other => Err(SceneCacheError::CorruptData(format!(
+                "invalid option holder tag {other}"
+            ))),
+        }
+    }
+
+    fn finish(&self) -> Result<(), SceneCacheError> {
+        if self.pos != self.bytes.len() {
+            return Err(SceneCacheError::TrailingBytes);
+        }
+        Ok(())
+    }
+}
+
+fn encode_scene_manifest(manifest: &SceneCacheManifest) -> Vec<u8> {
+    let mut w = BinWriter::with_capacity(
+        manifest.source_files.len().saturating_mul(96)
+            + manifest.hydrate_packages.len().saturating_mul(64)
+            + 16,
+    );
+    w.u32(manifest.source_files.len() as u32);
+    for entry in &manifest.source_files {
+        w.str(&entry.path);
+        w.u64(entry.file_len);
+        w.u128(entry.modified_nanos);
+        w.bool(entry.has_small_hash);
+        w.u64(entry.small_fnv1a);
+    }
+    w.u32(manifest.hydrate_packages.len() as u32);
+    for p in &manifest.hydrate_packages {
+        w.str(p);
+    }
+    w.buf
+}
+
+fn decode_scene_manifest(bytes: &[u8]) -> Result<SceneCacheManifest, SceneCacheError> {
+    let mut r = BinReader::new(bytes);
+    let src_count = r.read_count(MAX_CACHE_MANIFEST_FILES, 37, "manifest source files")?;
+    let mut source_files: Vec<SourceFileStamp> = Vec::with_capacity(src_count);
+    for _ in 0..src_count {
+        let path = r.str()?;
+        let file_len = r.u64()?;
+        let modified_nanos = r.u128()?;
+        let has_small_hash = r.bool()?;
+        let small_fnv1a = r.u64()?;
+        if let Some(prev) = source_files.last()
+            && prev.path >= path
+        {
+            return Err(SceneCacheError::CorruptData(
+                "manifest source paths are not strictly sorted".into(),
+            ));
+        }
+        source_files.push(SourceFileStamp {
+            path,
+            file_len,
+            modified_nanos,
+            has_small_hash,
+            small_fnv1a,
+        });
+    }
+    let hyd_count = r.read_count(MAX_CACHE_MANIFEST_FILES, 4, "manifest hydrate packages")?;
+    let mut hydrate_packages = Vec::with_capacity(hyd_count);
+    for _ in 0..hyd_count {
+        hydrate_packages.push(r.str()?);
+    }
+    r.finish()?;
+    Ok(SceneCacheManifest {
+        source_files,
+        hydrate_packages,
+    })
+}
+
+fn write_not_yet(w: &mut BinWriter, ny: &NotYet) -> Result<(), SceneCacheError> {
+    if ny.record != RECORD {
+        return Err(SceneCacheError::UnsupportedValue(format!(
+            "unrecognized NotYet record {:?}",
+            ny.record
+        )));
+    }
+    w.str(ny.what.as_ref());
+    match ny.missing {
+        Missing::NotRead => w.u8(0),
+        Missing::NotPorted => w.u8(1),
+        Missing::LayerAbsent(layer) => {
+            let idx = KNOWN_LAYER_ABSENT
+                .iter()
+                .position(|&s| s == layer)
+                .ok_or_else(|| {
+                    SceneCacheError::UnsupportedValue(format!(
+                        "unrecognized Missing::LayerAbsent({layer:?})"
+                    ))
+                })?;
+            w.u8(2);
+            w.u8(idx as u8);
+        }
+        Missing::NeedsRealGame(q) => {
+            w.u8(3);
+            w.u8(q);
+        }
+        other => {
+            return Err(SceneCacheError::UnsupportedValue(format!(
+                "unsupported Missing variant {other:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn read_not_yet(r: &mut BinReader<'_>) -> Result<NotYet, SceneCacheError> {
+    let what = r.str()?;
+    let missing = match r.u8()? {
+        0 => Missing::NotRead,
+        1 => Missing::NotPorted,
+        2 => {
+            let idx = usize::from(r.u8()?);
+            let layer = *KNOWN_LAYER_ABSENT.get(idx).ok_or_else(|| {
+                SceneCacheError::CorruptData(format!("invalid LayerAbsent index {idx}"))
+            })?;
+            Missing::LayerAbsent(layer)
+        }
+        3 => Missing::NeedsRealGame(r.u8()?),
+        other => {
+            return Err(SceneCacheError::CorruptData(format!(
+                "invalid Missing tag {other}"
+            )));
+        }
+    };
+    Ok(NotYet::new(what, missing, RECORD))
+}
+
+fn write_read_error(w: &mut BinWriter, e: ReadError) -> Result<(), SceneCacheError> {
+    let tag = match e {
+        ReadError::Truncated => 0,
+        ReadError::StringTooLarge => 1,
+        ReadError::UnterminatedString => 2,
+        ReadError::InvalidSurrogate => 3,
+        ReadError::InvalidTableBounds => 4,
+        ReadError::InvalidName => 5,
+        ReadError::InvalidReference => 6,
+        other => {
+            return Err(SceneCacheError::UnsupportedValue(format!(
+                "unsupported ReadError {other:?}"
+            )));
+        }
+    };
+    w.u8(tag);
+    Ok(())
+}
+
+fn read_read_error(r: &mut BinReader<'_>) -> Result<ReadError, SceneCacheError> {
+    match r.u8()? {
+        0 => Ok(ReadError::Truncated),
+        1 => Ok(ReadError::StringTooLarge),
+        2 => Ok(ReadError::UnterminatedString),
+        3 => Ok(ReadError::InvalidSurrogate),
+        4 => Ok(ReadError::InvalidTableBounds),
+        5 => Ok(ReadError::InvalidName),
+        6 => Ok(ReadError::InvalidReference),
+        other => Err(SceneCacheError::CorruptData(format!(
+            "invalid ReadError tag {other}"
+        ))),
+    }
+}
+
+fn write_package_error(w: &mut BinWriter, e: &PackageError) -> Result<(), SceneCacheError> {
+    match e {
+        PackageError::Open => w.u8(0),
+        PackageError::OuterChain => w.u8(1),
+        PackageError::Read(re) => {
+            w.u8(2);
+            write_read_error(w, *re)?;
+        }
+        PackageError::Header(he) => {
+            w.u8(3);
+            match he {
+                HeaderError::Read(re) => {
+                    w.u8(0);
+                    write_read_error(w, *re)?;
+                }
+                HeaderError::BadTag => w.u8(1),
+                HeaderError::BadVersion => w.u8(2),
+                HeaderError::BadHeaderSize => w.u8(3),
+                other => {
+                    return Err(SceneCacheError::UnsupportedValue(format!(
+                        "unsupported HeaderError {other:?}"
+                    )));
+                }
+            }
+        }
+        PackageError::Table(te) => {
+            w.u8(4);
+            match te {
+                TableError::Read(re) => {
+                    w.u8(0);
+                    write_read_error(w, *re)?;
+                }
+                TableError::PayloadBounds => w.u8(1),
+                TableError::NetObjectCount => w.u8(2),
+                other => {
+                    return Err(SceneCacheError::UnsupportedValue(format!(
+                        "unsupported TableError {other:?}"
+                    )));
+                }
+            }
+        }
+        other => {
+            return Err(SceneCacheError::UnsupportedValue(format!(
+                "unsupported PackageError {other:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn read_package_error(r: &mut BinReader<'_>) -> Result<PackageError, SceneCacheError> {
+    match r.u8()? {
+        0 => Ok(PackageError::Open),
+        1 => Ok(PackageError::OuterChain),
+        2 => Ok(PackageError::Read(read_read_error(r)?)),
+        3 => {
+            let he = match r.u8()? {
+                0 => HeaderError::Read(read_read_error(r)?),
+                1 => HeaderError::BadTag,
+                2 => HeaderError::BadVersion,
+                3 => HeaderError::BadHeaderSize,
+                other => {
+                    return Err(SceneCacheError::CorruptData(format!(
+                        "invalid HeaderError tag {other}"
+                    )));
+                }
+            };
+            Ok(PackageError::Header(he))
+        }
+        4 => {
+            let te = match r.u8()? {
+                0 => TableError::Read(read_read_error(r)?),
+                1 => TableError::PayloadBounds,
+                2 => TableError::NetObjectCount,
+                other => {
+                    return Err(SceneCacheError::CorruptData(format!(
+                        "invalid TableError tag {other}"
+                    )));
+                }
+            };
+            Ok(PackageError::Table(te))
+        }
+        other => Err(SceneCacheError::CorruptData(format!(
+            "invalid PackageError tag {other}"
+        ))),
+    }
+}
+
+fn write_prop_error(w: &mut BinWriter, e: &PropError, depth: usize) -> Result<(), SceneCacheError> {
+    if depth > MAX_CACHE_PROP_ERROR_DEPTH {
+        return Err(SceneCacheError::UnsupportedValue("PropError nesting too deep".into()));
+    }
+    match e {
+        PropError::Package(pe) => {
+            w.u8(0);
+            write_package_error(w, pe)?;
+        }
+        PropError::NotPositiveExport => w.u8(1),
+        PropError::OffsetPastExport => w.u8(2),
+        PropError::TooDeep => w.u8(3),
+        PropError::NegativeSizeOrIndex => w.u8(4),
+        PropError::InvalidBool => w.u8(5),
+        PropError::NonFiniteFloat => w.u8(6),
+        PropError::NonFiniteStructFloat => w.u8(7),
+        PropError::InvalidBoxValidity => w.u8(8),
+        PropError::InvalidArrayCount => w.u8(9),
+        PropError::UnsupportedElementType => w.u8(10),
+        PropError::SizeMismatch => w.u8(11),
+        PropError::InStruct { ty, error } => {
+            w.u8(12);
+            w.str(ty);
+            write_prop_error(w, error, depth + 1)?;
+        }
+        other => {
+            return Err(SceneCacheError::UnsupportedValue(format!(
+                "unsupported PropError {other:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn read_prop_error(r: &mut BinReader<'_>, depth: usize) -> Result<PropError, SceneCacheError> {
+    if depth > MAX_CACHE_PROP_ERROR_DEPTH {
+        return Err(SceneCacheError::CorruptData("PropError nesting exceeds cap".into()));
+    }
+    match r.u8()? {
+        0 => Ok(PropError::Package(read_package_error(r)?)),
+        1 => Ok(PropError::NotPositiveExport),
+        2 => Ok(PropError::OffsetPastExport),
+        3 => Ok(PropError::TooDeep),
+        4 => Ok(PropError::NegativeSizeOrIndex),
+        5 => Ok(PropError::InvalidBool),
+        6 => Ok(PropError::NonFiniteFloat),
+        7 => Ok(PropError::NonFiniteStructFloat),
+        8 => Ok(PropError::InvalidBoxValidity),
+        9 => Ok(PropError::InvalidArrayCount),
+        10 => Ok(PropError::UnsupportedElementType),
+        11 => Ok(PropError::SizeMismatch),
+        12 => {
+            let ty = r.str()?;
+            let error = Box::new(read_prop_error(r, depth + 1)?);
+            Ok(PropError::InStruct { ty, error })
+        }
+        other => Err(SceneCacheError::CorruptData(format!(
+            "invalid PropError tag {other}"
+        ))),
+    }
+}
+
+fn write_asset_error(w: &mut BinWriter, e: &AssetError) -> Result<(), SceneCacheError> {
+    use AssetError as E;
+    match e {
+        E::Read(re) => {
+            w.u8(0);
+            write_read_error(w, *re)?;
+        }
+        E::Package(pe) => {
+            w.u8(1);
+            write_package_error(w, pe)?;
+        }
+        E::Props(pe) => {
+            w.u8(2);
+            write_prop_error(w, pe, 0)?;
+        }
+        E::ZeroStride => w.u8(10),
+        E::NegativeCount => w.u8(11),
+        E::ArrayPastPayload => w.u8(12),
+        E::BulkArrayStride => w.u8(13),
+        E::NonFiniteCoordinate => w.u8(14),
+        E::NonFiniteHalf => w.u8(15),
+        E::OpenOutput => w.u8(16),
+        E::WriteOutput => w.u8(17),
+        E::CreateMipDirectory => w.u8(18),
+        E::PngDimensions => w.u8(19),
+        E::PngBufferSize => w.u8(20),
+        E::TextureDimensions => w.u8(21),
+        E::ArgbSize => w.u8(22),
+        E::G8Size => w.u8(23),
+        E::DxtSize => w.u8(24),
+        E::NegativePropertySize => w.u8(25),
+        E::PropertyPastPayload => w.u8(26),
+        E::NotTexture => w.u8(27),
+        E::UnsupportedFormat => w.u8(28),
+        E::TerrainFormat => w.u8(29),
+        E::MipCount => w.u8(30),
+        E::BulkFlags => w.u8(31),
+        E::MipDimensions => w.u8(32),
+        E::InlineMipPastPayload => w.u8(33),
+        E::DecodedSize => w.u8(34),
+        E::CompressedLimit => w.u8(35),
+        E::DecodedLimit => w.u8(36),
+        E::NoResidentMip => w.u8(37),
+        E::MipUnavailable => w.u8(38),
+        E::TfcName => w.u8(39),
+        E::TfcOpen => w.u8(40),
+        E::TfcRange => w.u8(41),
+        E::TfcTooLarge => w.u8(42),
+        E::TfcRead => w.u8(43),
+        E::NotStaticMesh => w.u8(44),
+        E::SourceLod => w.u8(45),
+        E::LodCount => w.u8(46),
+        E::Ps3Section => w.u8(47),
+        E::PositionStream => w.u8(48),
+        E::PositionBulkStride => w.u8(49),
+        E::PositionCount => w.u8(50),
+        E::UvStream => w.u8(51),
+        E::UvBulkStride => w.u8(52),
+        E::UvBulkCount => w.u8(53),
+        E::ColorStream => w.u8(54),
+        E::ColorBulkStride => w.u8(55),
+        E::ColorBulkCount => w.u8(56),
+        E::LodVertexCount => w.u8(57),
+        E::IndexWidth => w.u8(58),
+        E::NonTriangle => w.u8(59),
+        E::IndexRange => w.u8(60),
+        E::SectionRange => w.u8(61),
+        E::LodUnavailable => w.u8(62),
+        E::NoUvSet => w.u8(63),
+        E::NotLightingTexture => w.u8(64),
+        E::LightingTrailer => w.u8(65),
+        other => {
+            return Err(SceneCacheError::UnsupportedValue(format!(
+                "unsupported AssetError {other:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn read_asset_error(r: &mut BinReader<'_>) -> Result<AssetError, SceneCacheError> {
+    use AssetError as E;
+    match r.u8()? {
+        0 => Ok(E::Read(read_read_error(r)?)),
+        1 => Ok(E::Package(read_package_error(r)?)),
+        2 => Ok(E::Props(read_prop_error(r, 0)?)),
+        10 => Ok(E::ZeroStride),
+        11 => Ok(E::NegativeCount),
+        12 => Ok(E::ArrayPastPayload),
+        13 => Ok(E::BulkArrayStride),
+        14 => Ok(E::NonFiniteCoordinate),
+        15 => Ok(E::NonFiniteHalf),
+        16 => Ok(E::OpenOutput),
+        17 => Ok(E::WriteOutput),
+        18 => Ok(E::CreateMipDirectory),
+        19 => Ok(E::PngDimensions),
+        20 => Ok(E::PngBufferSize),
+        21 => Ok(E::TextureDimensions),
+        22 => Ok(E::ArgbSize),
+        23 => Ok(E::G8Size),
+        24 => Ok(E::DxtSize),
+        25 => Ok(E::NegativePropertySize),
+        26 => Ok(E::PropertyPastPayload),
+        27 => Ok(E::NotTexture),
+        28 => Ok(E::UnsupportedFormat),
+        29 => Ok(E::TerrainFormat),
+        30 => Ok(E::MipCount),
+        31 => Ok(E::BulkFlags),
+        32 => Ok(E::MipDimensions),
+        33 => Ok(E::InlineMipPastPayload),
+        34 => Ok(E::DecodedSize),
+        35 => Ok(E::CompressedLimit),
+        36 => Ok(E::DecodedLimit),
+        37 => Ok(E::NoResidentMip),
+        38 => Ok(E::MipUnavailable),
+        39 => Ok(E::TfcName),
+        40 => Ok(E::TfcOpen),
+        41 => Ok(E::TfcRange),
+        42 => Ok(E::TfcTooLarge),
+        43 => Ok(E::TfcRead),
+        44 => Ok(E::NotStaticMesh),
+        45 => Ok(E::SourceLod),
+        46 => Ok(E::LodCount),
+        47 => Ok(E::Ps3Section),
+        48 => Ok(E::PositionStream),
+        49 => Ok(E::PositionBulkStride),
+        50 => Ok(E::PositionCount),
+        51 => Ok(E::UvStream),
+        52 => Ok(E::UvBulkStride),
+        53 => Ok(E::UvBulkCount),
+        54 => Ok(E::ColorStream),
+        55 => Ok(E::ColorBulkStride),
+        56 => Ok(E::ColorBulkCount),
+        57 => Ok(E::LodVertexCount),
+        58 => Ok(E::IndexWidth),
+        59 => Ok(E::NonTriangle),
+        60 => Ok(E::IndexRange),
+        61 => Ok(E::SectionRange),
+        62 => Ok(E::LodUnavailable),
+        63 => Ok(E::NoUvSet),
+        64 => Ok(E::NotLightingTexture),
+        65 => Ok(E::LightingTrailer),
+        other => Err(SceneCacheError::CorruptData(format!(
+            "invalid AssetError tag {other}"
+        ))),
+    }
+}
+
+fn write_mesh_asset(w: &mut BinWriter, mesh: &MeshAsset) {
+    w.str(&mesh.path);
+    w.i32(mesh.body_setup);
+    w.u32(mesh.lods.len() as u32);
+    for lod in &mesh.lods {
+        w.u32(lod.index_width);
+        w.u32(lod.uv_set_count as u32);
+        w.u32(lod.sections.len() as u32);
+        for sec in &lod.sections {
+            w.i32(sec.material);
+            w.str(&sec.material_path);
+            w.bool(sec.enable_collision);
+            w.u32(sec.first_index);
+            w.u32(sec.face_count);
+            w.u32(sec.min_vertex);
+            w.u32(sec.max_vertex);
+        }
+
+        // Packed vertex encoding when all vertices share `lod.uv_set_count` (fast bulk path).
+        let uniform_uvs = lod.uv_set_count <= MAX_CACHE_UV_SETS
+            && lod.vertices.iter().all(|v| v.uvs.len() == lod.uv_set_count);
+        let no_colors = lod
+            .vertices
+            .iter()
+            .all(|v| !v.has_color && v.color == [0; 4]);
+        w.u32(lod.vertices.len() as u32);
+        if uniform_uvs && no_colors {
+            w.u8(1);
+            for v in &lod.vertices {
+                w.vec3_f32(v.position);
+                w.vec3_f32(v.normal);
+                for uv in &v.uvs {
+                    w.f32(uv[0]);
+                    w.f32(uv[1]);
+                }
+            }
+        } else if uniform_uvs {
+            w.u8(2);
+            for v in &lod.vertices {
+                w.vec3_f32(v.position);
+                w.vec3_f32(v.normal);
+                for uv in &v.uvs {
+                    w.f32(uv[0]);
+                    w.f32(uv[1]);
+                }
+                w.buf.extend_from_slice(&v.color);
+                w.bool(v.has_color);
+            }
+        } else {
+            w.u8(0);
+            for v in &lod.vertices {
+                w.vec3_f32(v.position);
+                w.vec3_f32(v.normal);
+                w.u32(v.uvs.len() as u32);
+                for uv in &v.uvs {
+                    w.f32(uv[0]);
+                    w.f32(uv[1]);
+                }
+                w.buf.extend_from_slice(&v.color);
+                w.bool(v.has_color);
+            }
+        }
+
+        // Compact 16-bit index encoding when every index fits u16 (lossless `u32::from`).
+        let fits_u16 = lod.indices.iter().all(|&i| i <= u32::from(u16::MAX));
+        w.u32(lod.indices.len() as u32);
+        if fits_u16 {
+            w.u8(1);
+            for &idx in &lod.indices {
+                w.u16(idx as u16);
+            }
+        } else {
+            w.u8(0);
+            for &idx in &lod.indices {
+                w.u32(idx);
+            }
+        }
+    }
+}
+
+#[inline]
+fn f32_le_slice(b: &[u8]) -> f32 {
+    f32::from_bits(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+fn read_mesh_asset(r: &mut BinReader<'_>) -> Result<MeshAsset, SceneCacheError> {
+    let path = r.str()?;
+    let body_setup = r.i32()?;
+    let lod_count = r.read_count(MAX_CACHE_LODS_PER_MESH, 20, "mesh LODs")?;
+    let mut lods = Vec::with_capacity(lod_count);
+    for _ in 0..lod_count {
+        let index_width = r.u32()?;
+        let uv_set_count = r.u32()? as usize;
+        if uv_set_count > MAX_CACHE_UV_SETS {
+            return Err(SceneCacheError::CorruptData(format!(
+                "mesh uv_set_count {uv_set_count} exceeds cap {MAX_CACHE_UV_SETS}"
+            )));
+        }
+        let sec_count = r.read_count(MAX_CACHE_SECTIONS_PER_LOD, 25, "mesh sections")?;
+        let mut sections = Vec::with_capacity(sec_count);
+        for _ in 0..sec_count {
+            let material = r.i32()?;
+            let material_path = r.str()?;
+            let enable_collision = r.bool()?;
+            let first_index = r.u32()?;
+            let face_count = r.u32()?;
+            let min_vertex = r.u32()?;
+            let max_vertex = r.u32()?;
+            sections.push(MeshSection {
+                material,
+                material_path,
+                enable_collision,
+                first_index,
+                face_count,
+                min_vertex,
+                max_vertex,
+            });
+        }
+
+        let vert_count = r.u32()? as usize;
+        if vert_count > MAX_CACHE_VERTICES_PER_LOD {
+            return Err(SceneCacheError::CorruptData(format!(
+                "mesh vertex count {vert_count} exceeds cap {MAX_CACHE_VERTICES_PER_LOD}"
+            )));
+        }
+        let vert_mode = r.u8()?;
+        let vertices = match vert_mode {
+            1 => {
+                let stride = 24usize + uv_set_count * 8;
+                let total_bytes = vert_count
+                    .checked_mul(stride)
+                    .ok_or_else(|| SceneCacheError::CorruptData("vertex byte size overflow".into()))?;
+                let raw = r.take(total_bytes)?;
+                let mut verts = Vec::with_capacity(vert_count);
+                if uv_set_count == 1 {
+                    let (chunks, _) = raw.as_chunks::<32>();
+                    for c in chunks {
+                        verts.push(MeshVertex {
+                            position: [f32_le_slice(&c[0..4]), f32_le_slice(&c[4..8]), f32_le_slice(&c[8..12])],
+                            normal: [f32_le_slice(&c[12..16]), f32_le_slice(&c[16..20]), f32_le_slice(&c[20..24])],
+                            uvs: vec![[f32_le_slice(&c[24..28]), f32_le_slice(&c[28..32])]],
+                            color: [0; 4],
+                            has_color: false,
+                        });
+                    }
+                } else {
+                    for c in raw.chunks_exact(stride) {
+                        let mut uvs = Vec::with_capacity(uv_set_count);
+                        let (uv_chunks, _) = c[24..].as_chunks::<8>();
+                        for uv in uv_chunks {
+                            uvs.push([f32_le_slice(&uv[0..4]), f32_le_slice(&uv[4..8])]);
+                        }
+                        verts.push(MeshVertex {
+                            position: [f32_le_slice(&c[0..4]), f32_le_slice(&c[4..8]), f32_le_slice(&c[8..12])],
+                            normal: [f32_le_slice(&c[12..16]), f32_le_slice(&c[16..20]), f32_le_slice(&c[20..24])],
+                            uvs,
+                            color: [0; 4],
+                            has_color: false,
+                        });
+                    }
+                }
+                verts
+            }
+            2 => {
+                let stride = 29usize + uv_set_count * 8;
+                let total_bytes = vert_count
+                    .checked_mul(stride)
+                    .ok_or_else(|| SceneCacheError::CorruptData("vertex byte size overflow".into()))?;
+                let raw = r.take(total_bytes)?;
+                let mut verts = Vec::with_capacity(vert_count);
+                let uv_end = 24 + uv_set_count * 8;
+                for c in raw.chunks_exact(stride) {
+                    let mut uvs = Vec::with_capacity(uv_set_count);
+                    let (uv_chunks, _) = c[24..uv_end].as_chunks::<8>();
+                    for uv in uv_chunks {
+                        uvs.push([f32_le_slice(&uv[0..4]), f32_le_slice(&uv[4..8])]);
+                    }
+                    let color = [c[uv_end], c[uv_end + 1], c[uv_end + 2], c[uv_end + 3]];
+                    let has_color = match c[uv_end + 4] {
+                        0 => false,
+                        1 => true,
+                        other => {
+                            return Err(SceneCacheError::CorruptData(format!(
+                                "invalid vertex has_color byte {other}"
+                            )));
+                        }
+                    };
+                    verts.push(MeshVertex {
+                        position: [f32_le_slice(&c[0..4]), f32_le_slice(&c[4..8]), f32_le_slice(&c[8..12])],
+                        normal: [f32_le_slice(&c[12..16]), f32_le_slice(&c[16..20]), f32_le_slice(&c[20..24])],
+                        uvs,
+                        color,
+                        has_color,
+                    });
+                }
+                verts
+            }
+            0 => {
+                let min_bytes = vert_count
+                    .checked_mul(33)
+                    .ok_or_else(|| SceneCacheError::CorruptData("vertex byte size overflow".into()))?;
+                if min_bytes > r.remaining() {
+                    return Err(SceneCacheError::Truncated);
+                }
+                let mut verts = Vec::with_capacity(vert_count);
+                for _ in 0..vert_count {
+                    let position = r.vec3_f32()?;
+                    let normal = r.vec3_f32()?;
+                    let uv_len = r.read_count(MAX_CACHE_UV_SETS, 8, "vertex UVs")?;
+                    let mut uvs = Vec::with_capacity(uv_len);
+                    for _ in 0..uv_len {
+                        uvs.push([r.f32()?, r.f32()?]);
+                    }
+                    let cb = r.take(4)?;
+                    let color = [cb[0], cb[1], cb[2], cb[3]];
+                    let has_color = r.bool()?;
+                    verts.push(MeshVertex {
+                        position,
+                        normal,
+                        uvs,
+                        color,
+                        has_color,
+                    });
+                }
+                verts
+            }
+            other => {
+                return Err(SceneCacheError::CorruptData(format!(
+                    "invalid vertex encoding mode {other}"
+                )));
+            }
+        };
+
+        let idx_count = r.u32()? as usize;
+        if idx_count > MAX_CACHE_INDICES_PER_LOD {
+            return Err(SceneCacheError::CorruptData(format!(
+                "mesh index count {idx_count} exceeds cap {MAX_CACHE_INDICES_PER_LOD}"
+            )));
+        }
+        let idx_mode = r.u8()?;
+        let indices = match idx_mode {
+            1 => {
+                let total_bytes = idx_count
+                    .checked_mul(2)
+                    .ok_or_else(|| SceneCacheError::CorruptData("index byte size overflow".into()))?;
+                let raw = r.take(total_bytes)?;
+                let mut out = Vec::with_capacity(idx_count);
+                let (chunks, _) = raw.as_chunks::<2>();
+                for c in chunks {
+                    out.push(u32::from(u16::from_le_bytes(*c)));
+                }
+                out
+            }
+            0 => {
+                let total_bytes = idx_count
+                    .checked_mul(4)
+                    .ok_or_else(|| SceneCacheError::CorruptData("index byte size overflow".into()))?;
+                let raw = r.take(total_bytes)?;
+                let mut out = Vec::with_capacity(idx_count);
+                let (chunks, _) = raw.as_chunks::<4>();
+                for c in chunks {
+                    out.push(u32::from_le_bytes(*c));
+                }
+                out
+            }
+            other => {
+                return Err(SceneCacheError::CorruptData(format!(
+                    "invalid index encoding mode {other}"
+                )));
+            }
+        };
+
+        lods.push(MeshLod {
+            vertices,
+            indices,
+            sections,
+            index_width,
+            uv_set_count,
+        });
+    }
+    Ok(MeshAsset {
+        path,
+        body_setup,
+        lods,
+    })
+}
+
+fn encode_scene_payload(scene: &Scene) -> Result<Vec<u8>, SceneCacheError> {
+    encode_scene_payload_with_remap(scene, None)
+}
+
+fn encode_scene_payload_with_remap(
+    scene: &Scene,
+    pkg_remap: Option<&FixedHashMap<PackageId, PackageId>>,
+) -> Result<Vec<u8>, SceneCacheError> {
+    let map_pkg = |id: PackageId| -> Result<PackageId, SceneCacheError> {
+        match pkg_remap {
+            Some(m) => m.get(&id).copied().ok_or_else(|| {
+                SceneCacheError::CorruptData(format!(
+                    "unmapped PackageId {id} during scene serialization"
+                ))
+            }),
+            None => Ok(id),
+        }
+    };
+    let mut w = BinWriter::with_capacity(64 * 1024);
+    w.str(&scene.map);
+
+    // 1. Levels
+    w.u32(scene.levels.len() as u32);
+    for lvl in &scene.levels {
+        w.str(&lvl.name);
+        w.u32(map_pkg(lvl.package)?);
+    }
+
+    // 2. Placements
+    w.u32(scene.placements.len() as u32);
+    for (&key, p) in scene.placements.iter() {
+        w.export_key(key);
+        w.str(&p.path);
+        w.str(&p.owner_class);
+        w.str(&p.mesh);
+        match p.pose {
+            Pose::Attached { actor, component } => {
+                w.u8(0);
+                w.actor_pose(actor);
+                w.component_pose(component);
+            }
+            Pose::Collection {
+                matrix,
+                scale3d,
+                scale,
+                scale_source,
+            } => {
+                w.u8(1);
+                for &m in &matrix {
+                    w.f32(m);
+                }
+                w.vec3_f32(scale3d);
+                w.f32(scale);
+                w.u8(match scale_source {
+                    ScaleSource::Component => 0,
+                    ScaleSource::CollectionTail => 1,
+                });
+            }
+        }
+        w.u8(u8::from(p.hidden.hidden_game) | (u8::from(p.hidden.owner_hidden) << 1));
+        w.u32(p.materials.len() as u32);
+        for mat in &p.materials {
+            w.opt_str(mat);
+        }
+    }
+
+    // 3. Interactive component states
+    w.u32(scene.interactive_component_states.len() as u32);
+    for (&key, st) in scene.interactive_component_states.iter() {
+        w.export_key(key);
+        w.str(&st.definition);
+        match st.body_composition_index {
+            Some(idx) => {
+                w.u8(1);
+                w.i32(idx);
+            }
+            None => w.u8(0),
+        }
+        w.bool(st.always_visible);
+        w.u32(st.switch_conditions.len() as u32);
+        for cond in &st.switch_conditions {
+            w.str(&cond.switch_name);
+            w.i32(cond.body_composition_index);
+            w.i32(cond.required_value);
+            w.i32(cond.initial_value);
+        }
+    }
+
+    // 4. Interactive object sockets
+    w.u32(scene.interactive_object_sockets.len() as u32);
+    for sock in &scene.interactive_object_sockets {
+        w.u32(sock.level);
+        w.str(&sock.actor_path);
+        w.str(&sock.definition);
+        w.str(&sock.component_name);
+        w.str(&sock.socket_name);
+        w.actor_pose(sock.actor_pose);
+        w.component_pose(sock.component_pose);
+        w.vec3_f32(sock.world_location);
+        w.rotator(sock.world_rotation);
+        for row in &sock.world_affine.rows {
+            for &c in row {
+                w.f64(c);
+            }
+        }
+        for &c in &sock.world_affine.translation {
+            w.f64(c);
+        }
+    }
+
+    // 5. Excluded components
+    w.u32(scene.excluded.len() as u32);
+    for (&key, ex) in scene.excluded.iter() {
+        w.export_key(key);
+        w.str(&ex.path);
+        match &ex.reason {
+            Exclusion::NoStaticMesh => w.u8(0),
+            Exclusion::MissionItemPreview => w.u8(1),
+            Exclusion::DuplicateComponent => w.u8(2),
+            Exclusion::UnsupportedOwner(s) => {
+                w.u8(3);
+                w.str(s);
+            }
+            Exclusion::CollectionUnreadable(s) => {
+                w.u8(4);
+                w.str(s);
+            }
+            Exclusion::LoadFailed(s) => {
+                w.u8(5);
+                w.str(s);
+            }
+        }
+    }
+
+    // 6. Meshes
+    w.u32(scene.meshes.len() as u32);
+    for (path, mesh) in scene.meshes.iter() {
+        w.str(path);
+        match &mesh.holder {
+            Some(h) => {
+                w.u8(1);
+                w.u32(map_pkg(h.package)?);
+                w.str(&h.file);
+                w.i32(h.export);
+            }
+            None => w.u8(0),
+        }
+        match &mesh.status {
+            MeshStatus::Decoded(asset) => {
+                w.u8(0);
+                write_mesh_asset(&mut w, asset);
+            }
+            MeshStatus::NotYet(ny) => {
+                w.u8(1);
+                write_not_yet(&mut w, ny)?;
+            }
+            MeshStatus::Refused(err) => {
+                w.u8(2);
+                write_asset_error(&mut w, err)?;
+            }
+        }
+        w.u32(mesh.section_materials.len() as u32);
+        for sm in &mesh.section_materials {
+            w.opt_str(sm);
+        }
+    }
+
+    // 7. Materials
+    w.u32(scene.materials.len() as u32);
+    for (path, mat) in scene.materials.iter() {
+        w.str(path);
+        w.str(&mat.class);
+        w.opt_str(&mat.parent);
+        w.u32(mat.textures.len() as u32);
+        for tex in &mat.textures {
+            w.str(&tex.path);
+            w.opt_str(&tex.parameter);
+            w.u8(match tex.from {
+                TextureSource::Instance => 0,
+                TextureSource::Expression => 1,
+            });
+            w.u32(tex.depth);
+        }
+        w.u8(match mat.two_sided {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        });
+        match &mat.status {
+            MaterialStatus::Read => w.u8(0),
+            MaterialStatus::NotYet(ny) => {
+                w.u8(1);
+                write_not_yet(&mut w, ny)?;
+            }
+            MaterialStatus::Failed(reason) => {
+                w.u8(2);
+                w.str(reason);
+            }
+        }
+    }
+
+    // 8. Textures
+    w.u32(scene.textures.len() as u32);
+    for (path, tex) in scene.textures.iter() {
+        w.str(path);
+        w.str(&tex.class);
+        match &tex.holder {
+            Some(h) => {
+                w.u8(1);
+                w.u32(map_pkg(h.package)?);
+                w.str(&h.file);
+                w.i32(h.export);
+            }
+            None => w.u8(0),
+        }
+    }
+
+    // 9. Player starts
+    w.u32(scene.player_starts.len() as u32);
+    for (&key, ps) in scene.player_starts.iter() {
+        w.export_key(key);
+        w.str(&ps.path);
+        w.str(&ps.class);
+        w.actor_pose(ps.pose);
+    }
+
+    // 10. Lights
+    w.u32(scene.lights.len() as u32);
+    for (cls, count) in scene.lights.iter() {
+        w.str(cls);
+        w.u32(count.total);
+        w.u32(count.in_collections);
+    }
+
+    // 11. Terrains
+    w.u32(scene.terrains.len() as u32);
+    for (&key, tr) in scene.terrains.iter() {
+        w.export_key(key);
+        w.str(&tr.path);
+        w.actor_pose(tr.pose);
+        w.u32(tr.components);
+    }
+
+    // 12. Models (BSP)
+    w.u32(scene.models.len() as u32);
+    for (&level_idx, lm) in scene.models.iter() {
+        w.u32(level_idx);
+        w.u32(lm.models);
+        w.u32(lm.components);
+    }
+
+    // 13. Gaps
+    w.u32(scene.gaps.len() as u32);
+    for gap in &scene.gaps {
+        w.u8(match gap.part {
+            GapPart::Mesh => 0,
+            GapPart::Material => 1,
+            GapPart::Texture => 2,
+            GapPart::Terrain => 3,
+            GapPart::Bsp => 4,
+            GapPart::Collection => 5,
+        });
+        w.str(&gap.object);
+        write_not_yet(&mut w, &gap.not_yet)?;
+    }
+
+    Ok(w.buf)
+}
+
+fn decode_scene_payload(bytes: &[u8], assets: SceneAssets) -> Result<Scene, SceneCacheError> {
+    let mut r = BinReader::new(bytes);
+    let map = r.str()?;
+
+    // 1. Levels
+    let level_count = r.read_count(MAX_CACHE_LEVELS, 8, "levels")?;
+    let mut levels = Vec::with_capacity(level_count);
+    for _ in 0..level_count {
+        let name = r.str()?;
+        let package = r.u32()?;
+        levels.push(SceneLevel { name, package });
+    }
+
+    // 2. Placements
+    let placement_count = r.read_count(MAX_CACHE_PLACEMENTS, 90, "placements")?;
+    let mut placements = OrderedMap::new();
+    for _ in 0..placement_count {
+        let key = r.export_key()?;
+        let path = r.str()?;
+        let owner_class = r.str()?;
+        let mesh = r.str()?;
+        let pose = match r.u8()? {
+            0 => Pose::Attached {
+                actor: r.actor_pose()?,
+                component: r.component_pose()?,
+            },
+            1 => {
+                let mut matrix = [0.0f32; 16];
+                for m in &mut matrix {
+                    *m = r.f32()?;
+                }
+                let scale3d = r.vec3_f32()?;
+                let scale = r.f32()?;
+                let scale_source = match r.u8()? {
+                    0 => ScaleSource::Component,
+                    1 => ScaleSource::CollectionTail,
+                    other => {
+                        return Err(SceneCacheError::CorruptData(format!(
+                            "invalid ScaleSource tag {other}"
+                        )));
+                    }
+                };
+                Pose::Collection {
+                    matrix,
+                    scale3d,
+                    scale,
+                    scale_source,
+                }
+            }
+            other => {
+                return Err(SceneCacheError::CorruptData(format!(
+                    "invalid Pose tag {other}"
+                )));
+            }
+        };
+        let hidden_bits = r.u8()?;
+        if hidden_bits > 3 {
+            return Err(SceneCacheError::CorruptData(format!(
+                "invalid HiddenFlags bits {hidden_bits}"
+            )));
+        }
+        let hidden = HiddenFlags {
+            hidden_game: (hidden_bits & 1) != 0,
+            owner_hidden: (hidden_bits & 2) != 0,
+        };
+        let mat_count = r.read_count(MAX_CACHE_MAT_SLOTS, 1, "placement materials")?;
+        let mut materials = Vec::with_capacity(mat_count);
+        for _ in 0..mat_count {
+            materials.push(r.opt_str()?);
+        }
+        placements.insert(
+            key,
+            Placement {
+                path,
+                owner_class,
+                mesh,
+                pose,
+                hidden,
+                materials,
+            },
+        );
+    }
+
+    // 3. Interactive component states
+    let ics_count = r.read_count(MAX_CACHE_PLACEMENTS, 18, "interactive component states")?;
+    let mut interactive_component_states = OrderedMap::new();
+    for _ in 0..ics_count {
+        let key = r.export_key()?;
+        let definition = r.str()?;
+        let body_composition_index = match r.u8()? {
+            0 => None,
+            1 => Some(r.i32()?),
+            other => {
+                return Err(SceneCacheError::CorruptData(format!(
+                    "invalid body_composition_index tag {other}"
+                )));
+            }
+        };
+        let always_visible = r.bool()?;
+        let cond_count = r.read_count(MAX_CACHE_SWITCH_CONDS, 16, "switch conditions")?;
+        let mut switch_conditions = Vec::with_capacity(cond_count);
+        for _ in 0..cond_count {
+            switch_conditions.push(BodyCompositionSwitchCondition {
+                switch_name: r.str()?,
+                body_composition_index: r.i32()?,
+                required_value: r.i32()?,
+                initial_value: r.i32()?,
+            });
+        }
+        interactive_component_states.insert(
+            key,
+            InteractiveComponentState {
+                definition,
+                body_composition_index,
+                always_visible,
+                switch_conditions,
+            },
+        );
+    }
+
+    // 4. Interactive object sockets
+    let sock_count = r.read_count(MAX_CACHE_SOCKETS, 200, "interactive object sockets")?;
+    let mut interactive_object_sockets = Vec::with_capacity(sock_count);
+    for _ in 0..sock_count {
+        let level = r.u32()?;
+        let actor_path = r.str()?;
+        let definition = r.str()?;
+        let component_name = r.str()?;
+        let socket_name = r.str()?;
+        let actor_pose = r.actor_pose()?;
+        let component_pose = r.component_pose()?;
+        let world_location = r.vec3_f32()?;
+        let world_rotation = r.rotator()?;
+        let mut rows = [[0.0f64; 3]; 3];
+        for row in &mut rows {
+            for c in row {
+                *c = r.f64()?;
+            }
+        }
+        let translation = [r.f64()?, r.f64()?, r.f64()?];
+        interactive_object_sockets.push(InteractiveObjectSocket {
+            level,
+            actor_path,
+            definition,
+            component_name,
+            socket_name,
+            actor_pose,
+            component_pose,
+            world_location,
+            world_rotation,
+            world_affine: crate::placement::Affine { rows, translation },
+        });
+    }
+
+    // 5. Excluded
+    let ex_count = r.read_count(MAX_CACHE_EXCLUDED, 13, "excluded components")?;
+    let mut excluded = OrderedMap::new();
+    for _ in 0..ex_count {
+        let key = r.export_key()?;
+        let path = r.str()?;
+        let reason = match r.u8()? {
+            0 => Exclusion::NoStaticMesh,
+            1 => Exclusion::MissionItemPreview,
+            2 => Exclusion::DuplicateComponent,
+            3 => Exclusion::UnsupportedOwner(r.str()?),
+            4 => Exclusion::CollectionUnreadable(r.str()?),
+            5 => Exclusion::LoadFailed(r.str()?),
+            other => {
+                return Err(SceneCacheError::CorruptData(format!(
+                    "invalid Exclusion tag {other}"
+                )));
+            }
+        };
+        excluded.insert(key, Excluded { path, reason });
+    }
+
+    // 6. Meshes
+    let mesh_count = r.read_count(MAX_CACHE_MESHES, 10, "meshes")?;
+    let mut meshes = OrderedMap::new();
+    for _ in 0..mesh_count {
+        let path = r.str()?;
+        let holder = r.opt_holder()?;
+        let status = match r.u8()? {
+            0 => MeshStatus::Decoded(read_mesh_asset(&mut r)?),
+            1 => MeshStatus::NotYet(read_not_yet(&mut r)?),
+            2 => MeshStatus::Refused(read_asset_error(&mut r)?),
+            other => {
+                return Err(SceneCacheError::CorruptData(format!(
+                    "invalid MeshStatus tag {other}"
+                )));
+            }
+        };
+        let sec_mat_count = r.read_count(MAX_CACHE_MAT_SLOTS, 1, "mesh section materials")?;
+        let mut section_materials = Vec::with_capacity(sec_mat_count);
+        for _ in 0..sec_mat_count {
+            section_materials.push(r.opt_str()?);
+        }
+        meshes.insert(
+            path,
+            SceneMesh {
+                holder,
+                status,
+                section_materials,
+            },
+        );
+    }
+
+    // 7. Materials
+    let mat_count = r.read_count(MAX_CACHE_MATERIALS, 15, "materials")?;
+    let mut materials = OrderedMap::new();
+    for _ in 0..mat_count {
+        let path = r.str()?;
+        let class = r.str()?;
+        let parent = r.opt_str()?;
+        let tex_count = r.read_count(MAX_CACHE_MAT_TEXTURES, 10, "material textures")?;
+        let mut textures = Vec::with_capacity(tex_count);
+        for _ in 0..tex_count {
+            let tpath = r.str()?;
+            let parameter = r.opt_str()?;
+            let from = match r.u8()? {
+                0 => TextureSource::Instance,
+                1 => TextureSource::Expression,
+                other => {
+                    return Err(SceneCacheError::CorruptData(format!(
+                        "invalid TextureSource tag {other}"
+                    )));
+                }
+            };
+            let depth = r.u32()?;
+            textures.push(MaterialTexture {
+                path: tpath,
+                parameter,
+                from,
+                depth,
+            });
+        }
+        let two_sided = match r.u8()? {
+            0 => None,
+            1 => Some(false),
+            2 => Some(true),
+            other => {
+                return Err(SceneCacheError::CorruptData(format!(
+                    "invalid two_sided tag {other}"
+                )));
+            }
+        };
+        let status = match r.u8()? {
+            0 => MaterialStatus::Read,
+            1 => MaterialStatus::NotYet(read_not_yet(&mut r)?),
+            2 => MaterialStatus::Failed(r.str()?),
+            other => {
+                return Err(SceneCacheError::CorruptData(format!(
+                    "invalid MaterialStatus tag {other}"
+                )));
+            }
+        };
+        materials.insert(
+            path,
+            SceneMaterial {
+                class,
+                parent,
+                textures,
+                two_sided,
+                status,
+            },
+        );
+    }
+
+    // 8. Textures
+    let tex_count = r.read_count(MAX_CACHE_TEXTURES, 9, "textures")?;
+    let mut textures = OrderedMap::new();
+    for _ in 0..tex_count {
+        let path = r.str()?;
+        let class = r.str()?;
+        let holder = r.opt_holder()?;
+        textures.insert(path, SceneTexture { class, holder });
+    }
+
+    // 9. Player starts
+    let ps_count = r.read_count(MAX_CACHE_PLAYER_STARTS, 56, "player starts")?;
+    let mut player_starts = OrderedMap::new();
+    for _ in 0..ps_count {
+        let key = r.export_key()?;
+        let path = r.str()?;
+        let class = r.str()?;
+        let pose = r.actor_pose()?;
+        player_starts.insert(key, PlayerStart { path, class, pose });
+    }
+
+    // 10. Lights
+    let light_count = r.read_count(MAX_CACHE_LIGHTS, 12, "lights")?;
+    let mut lights = OrderedMap::new();
+    for _ in 0..light_count {
+        let cls = r.str()?;
+        let total = r.u32()?;
+        let in_collections = r.u32()?;
+        lights.insert(
+            cls,
+            LightCount {
+                total,
+                in_collections,
+            },
+        );
+    }
+
+    // 11. Terrains
+    let terrain_count = r.read_count(MAX_CACHE_TERRAINS, 56, "terrains")?;
+    let mut terrains = OrderedMap::new();
+    for _ in 0..terrain_count {
+        let key = r.export_key()?;
+        let path = r.str()?;
+        let pose = r.actor_pose()?;
+        let components = r.u32()?;
+        terrains.insert(
+            key,
+            TerrainActor {
+                path,
+                pose,
+                components,
+            },
+        );
+    }
+
+    // 12. Models
+    let model_count = r.read_count(MAX_CACHE_MODELS, 12, "models")?;
+    let mut models = OrderedMap::new();
+    for _ in 0..model_count {
+        let level_idx = r.u32()?;
+        let m_count = r.u32()?;
+        let c_count = r.u32()?;
+        models.insert(
+            level_idx,
+            LevelModels {
+                models: m_count,
+                components: c_count,
+            },
+        );
+    }
+
+    // 13. Gaps
+    let gap_count = r.read_count(MAX_CACHE_GAPS, 10, "gaps")?;
+    let mut gaps = Vec::with_capacity(gap_count);
+    for _ in 0..gap_count {
+        let part = match r.u8()? {
+            0 => GapPart::Mesh,
+            1 => GapPart::Material,
+            2 => GapPart::Texture,
+            3 => GapPart::Terrain,
+            4 => GapPart::Bsp,
+            5 => GapPart::Collection,
+            other => {
+                return Err(SceneCacheError::CorruptData(format!(
+                    "invalid GapPart tag {other}"
+                )));
+            }
+        };
+        let object = r.str()?;
+        let not_yet = read_not_yet(&mut r)?;
+        gaps.push(Gap {
+            part,
+            object,
+            not_yet,
+        });
+    }
+
+    r.finish()?;
+    Ok(Scene {
+        map,
+        assets,
+        levels,
+        placements,
+        interactive_component_states,
+        interactive_object_sockets,
+        excluded,
+        meshes,
+        materials,
+        textures,
+        player_starts,
+        lights,
+        terrains,
+        models,
+        gaps,
+    })
+}
+
+#[cfg(test)]
+mod disk_cache_tests {
+    use super::*;
+    use ow_package::testkit::reflect::Declarations;
+    use ow_package::testkit::{Export, PackageBuilder, ints, words};
+    use std::fmt::Write as _;
+
+    struct DebugDigest {
+        hash: u64,
+        bytes: u64,
+    }
+
+    impl DebugDigest {
+        fn of(value: &dyn fmt::Debug) -> (u64, u64) {
+            let mut d = Self {
+                hash: 0xcbf2_9ce4_8422_2325,
+                bytes: 0,
+            };
+            let _ = write!(d, "{value:?}");
+            (d.hash, d.bytes)
+        }
+    }
+
+    impl fmt::Write for DebugDigest {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            for b in s.bytes() {
+                self.hash ^= u64::from(b);
+                self.hash = self.hash.wrapping_mul(0x0100_0000_01b3);
+            }
+            self.bytes += s.len() as u64;
+            Ok(())
+        }
+    }
+
+    struct ScratchDir(PathBuf);
+
+    impl ScratchDir {
+        fn new(label: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "ow-scene-disk-cache-{label}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create scratch dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn f32s(values: &[f32]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    fn synthetic_mesh_bytes(p: &mut PackageBuilder, material: i32, scale: f32) -> Vec<u8> {
+        let mut native = vec![0u8; 28 + 4 + 24];
+        native.extend(words(&[6, 0, 8, 0, 18, 0, 0, 0, 1]));
+        native.extend(words(&[0, 0, 0, 0, 1]));
+        native.extend(material.to_le_bytes());
+        native.extend(words(&[0, 0, 1, 0, 1, 0, 2, 0, 0]));
+        native.push(0);
+        native.extend(words(&[12, 3, 12, 3]));
+        native.extend(f32s(&[0.0, 0.0, 0.0, scale, 0.0, 0.0, 0.0, scale, 0.0]));
+        native.extend(words(&[1, 16, 3, 1, 16, 3]));
+        for v in 0..3u32 {
+            native.extend([255, 128, 128, 255, 128, 128, 255, 255]);
+            native.extend(f32s(&[v as f32 * 0.5, 0.25]));
+        }
+        native.extend(words(&[0, 0]));
+        native.extend(words(&[3, 2, 3]));
+        for i in 0..3u16 {
+            native.extend(i.to_le_bytes());
+        }
+        let mut out = ints(&[0]);
+        out.extend(p.none());
+        out.extend(native);
+        out
+    }
+
+    fn build_synthetic_map_fixture(root: &Path, loc_x: f32, extra_pad: usize) {
+        let core = {
+            let mut d = Declarations::new(&["Float", "Int"]);
+            let object = d.cls("Object", 0);
+            d.default_object(object, "Object");
+            let vector = d.struct_in(object, "Vector", 0, None);
+            for f in ["Z", "Y", "X"] {
+                d.prop("Float", vector, f, 0);
+            }
+            let rotator = d.struct_in(object, "Rotator", 0, None);
+            for f in ["Roll", "Yaw", "Pitch"] {
+                d.prop("Int", rotator, f, 0);
+            }
+            let component = d.cls("Component", object);
+            d.default_object(component, "Component");
+            let package = d.cls("Package", object);
+            d.default_object(package, "Package");
+            d.build()
+        };
+        let engine = {
+            let mut d = Declarations::new(&["Bool", "Float", "Struct", "Object", "Array", "Name"]);
+            let core_imp = d.p.add_import("Core", "Package", 0, "Core");
+            let object = d.p.add_import("Core", "Class", core_imp, "Object");
+            let component = d.p.add_import("Core", "Class", core_imp, "Component");
+            let vector = d.p.add_import("Core", "ScriptStruct", object, "Vector");
+            let rotator = d.p.add_import("Core", "ScriptStruct", object, "Rotator");
+            let one = f32s(&[1.0, 1.0, 1.0]);
+
+            let actor = d.cls("Actor", object);
+            d.prop("Struct", actor, "Location", vector);
+            d.prop("Struct", actor, "Rotation", rotator);
+            d.prop("Float", actor, "DrawScale", 0);
+            d.prop("Struct", actor, "DrawScale3D", vector);
+            d.prop("Bool", actor, "bHidden", 0);
+            let mut cdo = ints(&[0]);
+            cdo.extend(d.p.float_tag("DrawScale", 1.0));
+            cdo.extend(d.p.struct_tag("DrawScale3D", "Vector", &one));
+            cdo.extend_from_slice(&d.none);
+            d.p.add_export(actor, "Default__Actor", cdo);
+
+            let actor_component = d.cls("ActorComponent", component);
+            d.default_object(actor_component, "ActorComponent");
+            let primitive = d.cls("PrimitiveComponent", actor_component);
+            for flag in DUPLICATE_FLAGS {
+                d.prop("Bool", primitive, flag, 0);
+            }
+            d.prop("Struct", primitive, "Translation", vector);
+            d.prop("Struct", primitive, "Rotation", rotator);
+            d.prop("Float", primitive, "Scale", 0);
+            d.prop("Struct", primitive, "Scale3D", vector);
+            let mut cdo = ints(&[0]);
+            cdo.extend(d.p.float_tag("Scale", 1.0));
+            cdo.extend(d.p.struct_tag("Scale3D", "Vector", &one));
+            cdo.extend_from_slice(&d.none);
+            d.p.add_export(primitive, "Default__PrimitiveComponent", cdo);
+
+            let smc = d.cls("StaticMeshComponent", primitive);
+            d.prop("Object", smc, "StaticMesh", object);
+            d.array_of(smc, "Materials", "Object", object);
+            d.default_object(smc, "StaticMeshComponent");
+
+            let streaming = d.cls("LevelStreaming", object);
+            d.prop("Name", streaming, "PackageName", 0);
+            d.default_object(streaming, "LevelStreaming");
+            for (name, super_ref) in [
+                ("StaticMeshActor", actor),
+                ("PlayerStart", actor),
+                ("LightComponent", actor_component),
+                ("Terrain", actor),
+                ("Level", object),
+                ("World", object),
+            ] {
+                let cls = d.cls(name, super_ref);
+                d.default_object(cls, name);
+            }
+            let mat_if = d.cls("MaterialInterface", object);
+            d.default_object(mat_if, "MaterialInterface");
+            let mat = d.cls("Material", mat_if);
+            d.array_of(mat, "Expressions", "Object", object);
+            d.default_object(mat, "Material");
+            let mat_inst = d.cls("MaterialInstance", mat_if);
+            d.prop("Object", mat_inst, "Parent", mat_if);
+            d.default_object(mat_inst, "MaterialInstance");
+            d.build()
+        };
+
+        let mut p = PackageBuilder::new_empty();
+        let core_imp = p.add_import("Core", "Package", 0, "Core");
+        let eng_imp = p.add_import("Core", "Package", 0, "Engine");
+        let pkg_cls = p.add_import("Core", "Class", core_imp, "Package");
+        let world_cls = p.add_import("Core", "Class", eng_imp, "World");
+        let level_cls = p.add_import("Core", "Class", eng_imp, "Level");
+        let sma_cls = p.add_import("Core", "Class", eng_imp, "StaticMeshActor");
+        let smc_cls = p.add_import("Core", "Class", eng_imp, "StaticMeshComponent");
+        let sm_cls = p.add_import("Core", "Class", eng_imp, "StaticMesh");
+        let mat_cls = p.add_import("Core", "Class", eng_imp, "Material");
+        let ps_cls = p.add_import("Core", "Class", eng_imp, "PlayerStart");
+
+        let add = |p: &mut PackageBuilder, cls: i32, name: &str, outer: i32, data: Vec<u8>| {
+            let mut e = Export::new(cls, name, data);
+            e.outer = outer;
+            p.add_export_with(e)
+        };
+        let empty = |p: &mut PackageBuilder| {
+            let mut b = vec![0u8; 4];
+            b.extend(p.none());
+            b
+        };
+        let world_data = empty(&mut p);
+        let world = add(&mut p, world_cls, "TheWorld", 0, world_data);
+        let level_data = empty(&mut p);
+        let level = add(&mut p, level_cls, "PersistentLevel", world, level_data);
+
+        let group_data = empty(&mut p);
+        let group = add(&mut p, pkg_cls, "CacheSynth", 0, group_data);
+        let mut mat_data = empty(&mut p);
+        mat_data.extend(vec![0u8; extra_pad]);
+        let mat = add(&mut p, mat_cls, "Mat_Cache", group, mat_data);
+        let mesh_data = synthetic_mesh_bytes(&mut p, mat, 42.0);
+        let mesh = add(&mut p, sm_cls, "Mesh_Cache", group, mesh_data);
+
+        let mut actor_data = vec![0u8; 26];
+        actor_data.extend(p.struct_tag("Location", "Vector", &f32s(&[loc_x, 20.0, 30.0])));
+        actor_data.extend(p.none());
+        let actor = add(&mut p, sma_cls, "StaticMeshActor_0", level, actor_data);
+        let mut comp_data = vec![0u8; 8];
+        comp_data.extend(p.object_tag("StaticMesh", mesh));
+        comp_data.extend(p.none());
+        add(&mut p, smc_cls, "StaticMeshComponent_0", actor, comp_data);
+
+        let mut ps_data = vec![0u8; 26];
+        ps_data.extend(p.struct_tag("Location", "Vector", &f32s(&[0.0, 0.0, 100.0])));
+        ps_data.extend(p.none());
+        add(&mut p, ps_cls, "PlayerStart_0", level, ps_data);
+
+        let map_bytes = p.build();
+
+        std::fs::create_dir_all(root).expect("create cooked dir");
+        std::fs::write(root.join("Core.upk"), core).expect("write Core.upk");
+        std::fs::write(root.join("Engine.upk"), engine).expect("write Engine.upk");
+        std::fs::write(root.join("CacheMap_P.upk"), map_bytes).expect("write CacheMap_P.upk");
+    }
+
+    #[test]
+    fn scene_payload_binary_roundtrip_preserves_every_field_bit_for_bit() {
+        assert!(
+            Scene::default_cache_dir().is_none(),
+            "default auto-cache dir must be disabled under cfg(test)"
+        );
+
+        let mut scene = Scene::empty("SynthAll_P", SceneAssets::new("unused_tfc_root"));
+        scene.levels.push(SceneLevel {
+            name: "SynthAll_P".into(),
+            package: 0,
+        });
+        scene.levels.push(SceneLevel {
+            name: "SynthAll_Sub".into(),
+            package: 3,
+        });
+        scene.placements.insert(
+            ExportKey { level: 0, export: 10 },
+            Placement {
+                path: "TheWorld.PersistentLevel.SMA_0.SMC_0".into(),
+                owner_class: "Engine.StaticMeshActor".into(),
+                mesh: "Pkg.MeshA".into(),
+                pose: Pose::Attached {
+                    actor: ActorPose {
+                        location: [1.5, -2.25, 3.75],
+                        rotation: Rotator::new(100, -200, 300),
+                        draw_scale: 1.25,
+                        draw_scale3d: [1.0, 2.0, 0.5],
+                    },
+                    component: ComponentPose {
+                        translation: [0.0, 4.0, -8.0],
+                        rotation: Rotator::new(0, 16384, 0),
+                        scale: 0.75,
+                        scale3d: [1.0, 1.0, 1.0],
+                    },
+                },
+                hidden: HiddenFlags {
+                    hidden_game: true,
+                    owner_hidden: false,
+                },
+                materials: vec![Some("Pkg.MatA".into()), None],
+            },
+        );
+        scene.placements.insert(
+            ExportKey { level: 1, export: 22 },
+            Placement {
+                path: "TheWorld.PersistentLevel.SMCA_0.SMC_1".into(),
+                owner_class: "Engine.StaticMeshCollectionActor".into(),
+                mesh: "Pkg.MeshB".into(),
+                pose: Pose::Collection {
+                    matrix: [
+                        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 10.0, 20.0,
+                        30.0, 1.0,
+                    ],
+                    scale3d: [1.5, 1.5, 1.5],
+                    scale: 2.0,
+                    scale_source: ScaleSource::CollectionTail,
+                },
+                hidden: HiddenFlags {
+                    hidden_game: false,
+                    owner_hidden: true,
+                },
+                materials: Vec::new(),
+            },
+        );
+        scene.interactive_component_states.insert(
+            ExportKey { level: 0, export: -1 },
+            InteractiveComponentState {
+                definition: "Pkg.DefLocker".into(),
+                body_composition_index: Some(4),
+                always_visible: false,
+                switch_conditions: vec![BodyCompositionSwitchCondition {
+                    switch_name: "Glow".into(),
+                    body_composition_index: 2,
+                    required_value: 1,
+                    initial_value: 1,
+                }],
+            },
+        );
+        scene.interactive_object_sockets.push(InteractiveObjectSocket {
+            level: 0,
+            actor_path: "TheWorld.PersistentLevel.WIO_0".into(),
+            definition: "Pkg.DefLocker".into(),
+            component_name: "SocketComponent_0".into(),
+            socket_name: "Item1".into(),
+            actor_pose: ActorPose {
+                location: [10.0, 20.0, 30.0],
+                rotation: Rotator::new(0, 8192, 0),
+                draw_scale: 1.0,
+                draw_scale3d: [1.0; 3],
+            },
+            component_pose: ComponentPose {
+                translation: [1.0, 2.0, 3.0],
+                rotation: Rotator::default(),
+                scale: 1.0,
+                scale3d: [1.0; 3],
+            },
+            world_location: [11.0, 22.0, 33.0],
+            world_rotation: Rotator::new(0, 8192, 0),
+            world_affine: crate::placement::Affine::IDENTITY,
+        });
+        scene.excluded.insert(
+            ExportKey { level: 0, export: 50 },
+            Excluded {
+                path: "TheWorld.PersistentLevel.Ex_0".into(),
+                reason: Exclusion::UnsupportedOwner("Engine.KActor".into()),
+            },
+        );
+        scene.meshes.insert(
+            "Pkg.MeshA".into(),
+            SceneMesh {
+                holder: Some(Holder {
+                    package: 0,
+                    file: "SynthAll_P".into(),
+                    export: 7,
+                }),
+                status: MeshStatus::Decoded(MeshAsset {
+                    path: "Pkg.MeshA".into(),
+                    body_setup: 9,
+                    lods: vec![
+                        MeshLod {
+                            vertices: vec![
+                                MeshVertex {
+                                    position: [0.0, 0.0, 0.0],
+                                    normal: [0.0, 0.0, 1.0],
+                                    uvs: vec![[0.0, 0.0]],
+                                    color: [0; 4],
+                                    has_color: false,
+                                },
+                                MeshVertex {
+                                    position: [10.0, 0.0, 0.0],
+                                    normal: [0.0, 0.0, 1.0],
+                                    uvs: vec![[1.0, 0.0]],
+                                    color: [0; 4],
+                                    has_color: false,
+                                },
+                                MeshVertex {
+                                    position: [0.0, 10.0, 0.0],
+                                    normal: [0.0, 0.0, 1.0],
+                                    uvs: vec![[0.0, 1.0]],
+                                    color: [0; 4],
+                                    has_color: false,
+                                },
+                            ],
+                            indices: vec![0, 1, 2],
+                            sections: vec![MeshSection {
+                                material: 5,
+                                material_path: "Pkg.MatA".into(),
+                                enable_collision: true,
+                                first_index: 0,
+                                face_count: 1,
+                                min_vertex: 0,
+                                max_vertex: 2,
+                            }],
+                            index_width: 2,
+                            uv_set_count: 1,
+                        },
+                        MeshLod {
+                            vertices: vec![MeshVertex {
+                                position: [1.0, 2.0, 3.0],
+                                normal: [0.0, 1.0, 0.0],
+                                uvs: vec![[0.1, 0.2], [0.3, 0.4]],
+                                color: [10, 20, 30, 255],
+                                has_color: true,
+                            }],
+                            indices: vec![70_000, 70_001, 70_002],
+                            sections: Vec::new(),
+                            index_width: 4,
+                            uv_set_count: 2,
+                        },
+                    ],
+                }),
+                section_materials: vec![Some("Pkg.MatA".into())],
+            },
+        );
+        scene.meshes.insert(
+            "Pkg.MeshB".into(),
+            SceneMesh {
+                holder: Some(Holder {
+                    package: 3,
+                    file: "SynthAll_Sub".into(),
+                    export: 11,
+                }),
+                status: MeshStatus::Refused(AssetError::LodCount),
+                section_materials: Vec::new(),
+            },
+        );
+        scene.meshes.insert(
+            "Pkg.MeshMissing".into(),
+            SceneMesh {
+                holder: None,
+                status: MeshStatus::NotYet(no_holder("StaticMesh")),
+                section_materials: Vec::new(),
+            },
+        );
+        scene.materials.insert(
+            "Pkg.MatA".into(),
+            SceneMaterial {
+                class: "Engine.MaterialInstanceConstant".into(),
+                parent: Some("Pkg.Master".into()),
+                textures: vec![
+                    MaterialTexture {
+                        path: "Pkg.TexDif".into(),
+                        parameter: Some("Diffuse".into()),
+                        from: TextureSource::Instance,
+                        depth: 0,
+                    },
+                    MaterialTexture {
+                        path: "Pkg.TexExpr".into(),
+                        parameter: None,
+                        from: TextureSource::Expression,
+                        depth: 1,
+                    },
+                ],
+                two_sided: Some(true),
+                status: MaterialStatus::Read,
+            },
+        );
+        scene.textures.insert(
+            "Pkg.TexDif".into(),
+            SceneTexture {
+                class: "Engine.Texture2D".into(),
+                holder: Some(Holder {
+                    package: 0,
+                    file: "SynthAll_P".into(),
+                    export: 99,
+                }),
+            },
+        );
+        scene.player_starts.insert(
+            ExportKey { level: 0, export: 3 },
+            PlayerStart {
+                path: "TheWorld.PersistentLevel.PlayerStart_0".into(),
+                class: "Engine.PlayerStart".into(),
+                pose: ActorPose {
+                    location: [0.0, 0.0, 120.0],
+                    rotation: Rotator::new(0, 4096, 0),
+                    draw_scale: 1.0,
+                    draw_scale3d: [1.0; 3],
+                },
+            },
+        );
+        scene.lights.insert(
+            "Engine.PointLightComponent".into(),
+            LightCount {
+                total: 12,
+                in_collections: 4,
+            },
+        );
+        scene.terrains.insert(
+            ExportKey { level: 1, export: 8 },
+            TerrainActor {
+                path: "TheWorld.PersistentLevel.Terrain_0".into(),
+                pose: ActorPose {
+                    location: [-1024.0, -1024.0, 0.0],
+                    rotation: Rotator::default(),
+                    draw_scale: 1.0,
+                    draw_scale3d: [256.0, 256.0, 256.0],
+                },
+                components: 4,
+            },
+        );
+        scene.models.insert(
+            0,
+            LevelModels {
+                models: 1,
+                components: 6,
+            },
+        );
+        scene.gaps.push(Gap {
+            part: GapPart::Terrain,
+            object: "SynthAll_Sub:TheWorld.PersistentLevel.Terrain_0".into(),
+            not_yet: NotYet::layer_absent(
+                "terrain height and layer data",
+                "an ow-assets Terrain reader",
+                RECORD,
+            ),
+        });
+
+        let encoded = scene.serialize_binary().expect("serialize_binary");
+        let decoded = Scene::deserialize_binary(&encoded, SceneAssets::new("unused_tfc_root"))
+            .expect("deserialize_binary");
+        assert_eq!(decoded, scene);
+        assert_eq!(DebugDigest::of(&decoded), DebugDigest::of(&scene));
+    }
+
+    #[test]
+    fn scene_disk_cache_cold_warm_stale_invalidation_and_corruption_recovery() {
+        let scratch = ScratchDir::new("e2e");
+        let cooked = scratch.0.join("cooked");
+        let cache_dir = scratch.0.join("cache");
+        build_synthetic_map_fixture(&cooked, 123.0, 0);
+
+        let map = PackageName::parse("CacheMap_P").expect("map name");
+        let load_with = |cooked_dir: &Path, cdir: &Path| {
+            let mut defs = DefStore::open(
+                cooked_dir.to_path_buf(),
+                IdentityPolicy::FirstInScanOrder,
+                ParityMode::Off,
+            )
+            .expect("DefStore::open");
+            let mut space = ObjectSpace::new();
+            let assets = SceneAssets::new(cooked_dir);
+            let (scene, hit) =
+                Scene::load_at_with_cache_status(&mut defs, &mut space, &assets, &map, None, Some(cdir))
+                    .expect("load_at_with_cache_status");
+            (scene, defs, hit)
+        };
+
+        // 1. Cold load populates disk cache atomically with zero leftover `.tmp.` files.
+        let (cold_scene, _defs_cold, hit1) = load_with(&cooked, &cache_dir);
+        assert!(!hit1, "first load must miss and write cache");
+        let cache_files: Vec<PathBuf> = std::fs::read_dir(&cache_dir)
+            .expect("read cache_dir")
+            .filter_map(|e| e.ok().map(|d| d.path()))
+            .collect();
+        assert_eq!(cache_files.len(), 1, "expected exactly 1 .owscene file, got {cache_files:?}");
+        assert!(
+            cache_files[0]
+                .extension()
+                .is_some_and(|e| e == "owscene"),
+            "unexpected cache file extension: {:?}",
+            cache_files[0]
+        );
+        let cache_file = cache_files[0].clone();
+
+        // 2. Warm load hits cache with bit-identical Scene + exact Debug digest + valid DefStore handles.
+        let (warm_scene, defs_warm, hit2) = load_with(&cooked, &cache_dir);
+        assert!(hit2, "second load must hit validated binary disk cache");
+        assert_eq!(warm_scene, cold_scene);
+        assert_eq!(DebugDigest::of(&warm_scene), DebugDigest::of(&cold_scene));
+        assert_eq!(
+            warm_scene.source_fingerprint(&defs_warm),
+            cold_scene.source_fingerprint(&_defs_cold),
+            "source_fingerprint must match across cold and warm cached loads"
+        );
+        // Verify hydrated PackageIds actually index valid packages in defs_warm.
+        for lvl in &warm_scene.levels {
+            assert_eq!(defs_warm.packages().get(lvl.package).name, lvl.name);
+        }
+        for mesh in warm_scene.meshes.values() {
+            if let Some(h) = &mesh.holder {
+                assert_eq!(defs_warm.packages().get(h.package).name, h.file);
+            }
+        }
+
+        // Also test convenience `Scene::load_at_cached` API.
+        let (conv_scene, _conv_defs, _conv_space) =
+            Scene::load_at_cached(&cooked, "CacheMap_P", Some(&cache_dir)).expect("load_at_cached");
+        assert_eq!(conv_scene, cold_scene);
+
+        // 3. Same-size in-place modification on small file (<= 256 KiB) invalidates via FNV-1a even if mtime ties!
+        build_synthetic_map_fixture(&cooked, 777.0, 0);
+        let (rebuilt_same_size, _, hit3) = load_with(&cooked, &cache_dir);
+        assert!(!hit3, "in-place same-size UPK rewrite must invalidate via small-file FNV-1a");
+        let loc_x = match rebuilt_same_size.placements.values().next().unwrap().pose {
+            Pose::Attached { actor, .. } => actor.location[0],
+            _ => panic!("expected Attached pose"),
+        };
+        assert_eq!(loc_x, 777.0);
+        let (warm_after_rewrite, _, hit4) = load_with(&cooked, &cache_dir);
+        assert!(hit4, "updated cache must hit after rewrite");
+        assert_eq!(warm_after_rewrite, rebuilt_same_size);
+
+        // 4. Size-changing modification invalidates cleanly.
+        build_synthetic_map_fixture(&cooked, 999.0, 64);
+        let (rebuilt_bigger, _, hit5) = load_with(&cooked, &cache_dir);
+        assert!(!hit5, "resized source UPK must invalidate cache");
+        let loc_x2 = match rebuilt_bigger.placements.values().next().unwrap().pose {
+            Pose::Attached { actor, .. } => actor.location[0],
+            _ => panic!("expected Attached pose"),
+        };
+        assert_eq!(loc_x2, 999.0);
+
+        // 5. Corruption recovery: bit-flip in payload, truncation, bad magic, and forged-checksum absurd count.
+        let good_bytes = std::fs::read(&cache_file).expect("read good cache");
+
+        // 5a. Bit flip inside payload.
+        let mut flipped = good_bytes.clone();
+        let last_idx = flipped.len() - 1;
+        flipped[last_idx] ^= 0x80;
+        std::fs::write(&cache_file, &flipped).expect("write flipped");
+        let (healed_1, _, hit_flip) = load_with(&cooked, &cache_dir);
+        assert!(!hit_flip, "bit-flipped payload must miss and heal");
+        assert_eq!(healed_1, rebuilt_bigger);
+
+        // 5b. Truncated file.
+        std::fs::write(&cache_file, &good_bytes[..24]).expect("write truncated");
+        let (healed_2, _, hit_trunc) = load_with(&cooked, &cache_dir);
+        assert!(!hit_trunc, "truncated cache must miss and heal");
+        assert_eq!(healed_2, rebuilt_bigger);
+
+        // 5c. Forged-checksum bogus count must fail cleanly via bounded allocation guard without OOM/panic.
+        let mut bogus_payload = Vec::new();
+        bogus_payload.extend_from_slice(&0u32.to_le_bytes()); // empty map string
+        bogus_payload.extend_from_slice(&u32::MAX.to_le_bytes()); // absurd level count
+        assert!(matches!(
+            Scene::deserialize_binary(&bogus_payload, SceneAssets::new(&cooked)),
+            Err(SceneCacheError::CorruptData(_))
+        ));
+
+        // 5d. Verify healed cache hits again cleanly.
+        let (final_warm, _, hit_final) = load_with(&cooked, &cache_dir);
+        assert!(hit_final, "healed cache must hit cleanly");
+        assert_eq!(final_warm, rebuilt_bigger);
+    }
+
+    #[test]
+    #[ignore = "requires local Borderlands 2 installation (OPENWILLOW_BL2 / OW_BL2_ROOT / Steam default)"]
+    fn real_install_glacial_scene_and_collision_disk_cache_cold_vs_warm_benchmark() {
+        use crate::movement::collide::{CollisionWorld, Shape};
+        use crate::movement::level::{self, CollisionOptions};
+        use std::time::Instant;
+
+        let cooked = std::env::var_os("OW_BL2_ROOT")
+            .or_else(|| std::env::var_os("OPENWILLOW_BL2"))
+            .map(PathBuf::from)
+            .and_then(|r| ow_core::install::cooked_or_join(&r).ok())
+            .or_else(|| {
+                [
+                    r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2",
+                    r"D:\SteamLibrary\steamapps\common\Borderlands 2",
+                ]
+                .into_iter()
+                .find_map(|p| ow_core::install::cooked_or_join(Path::new(p)).ok())
+            })
+            .expect("local Borderlands 2 CookedPCConsole directory not found");
+
+        let scratch = ScratchDir::new("glacial-bench");
+        let scene_cache_dir = scratch.0.join("scene_v1");
+        let coll_cache_path = scratch.0.join("collision_v1").join("glacial_p.owcbvh");
+        let map = PackageName::parse("Glacial_P").expect("parse Glacial_P");
+        let map_file = ow_core::install::resolve(&cooked, "Glacial_P.upk")
+            .expect("resolve Glacial_P.upk");
+
+        // --- 1. COLD Scene::load_at (empty Package::load cache & empty disk cache) ---
+        Package::clear_load_cache();
+        ow_package::PackageStore::clear_global_index_cache();
+        DefStore::clear_file_index_cache();
+
+        let t_defs_cold = Instant::now();
+        let mut defs_cold = DefStore::open(
+            cooked.clone(),
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .expect("DefStore::open cold");
+        let defs_open_cold_ms = t_defs_cold.elapsed().as_secs_f64() * 1000.0;
+
+        let t_cold_scene = Instant::now();
+        let mut space_cold = ObjectSpace::new();
+        let assets = SceneAssets::new(cooked.clone());
+        let (scene_cold, hit_cold) = Scene::load_at_with_cache_status(
+            &mut defs_cold,
+            &mut space_cold,
+            &assets,
+            &map,
+            map_file.as_deref(),
+            Some(&scene_cache_dir),
+        )
+        .expect("cold Scene::load_at Glacial_P");
+        let cold_scene_ms = t_cold_scene.elapsed().as_secs_f64() * 1000.0;
+        assert!(!hit_cold, "cold run must miss disk cache");
+
+        let (cold_debug_digest, cold_debug_bytes) = DebugDigest::of(&scene_cold);
+        let cold_canonical = scene_cold
+            .canonical_digest(&defs_cold)
+            .expect("cold canonical_digest");
+        let source_fp = scene_cold
+            .source_fingerprint(&defs_cold)
+            .expect("Glacial_P source_fingerprint");
+
+        // --- 2. COLD CollisionWorld build (full_play) ---
+        let coll_opts = CollisionOptions::full_play(Vec::new());
+        let t_cold_coll = Instant::now();
+        let (coll_cold, coll_hit_cold) =
+            CollisionWorld::load_or_build_cached_with_status(&coll_cache_path, source_fp, || {
+                level::build_with_options(&scene_cold, &mut defs_cold, &mut space_cold, &coll_opts)
+                    .world
+            });
+        let cold_coll_ms = t_cold_coll.elapsed().as_secs_f64() * 1000.0;
+        assert!(!coll_hit_cold, "cold collision run must miss disk cache");
+
+        // --- 3. WARM Scene::load_at (in-process warm Package::load cache) ---
+        let t_defs_inproc = Instant::now();
+        let mut defs_warm_inproc = DefStore::open(
+            cooked.clone(),
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .expect("DefStore::open warm inproc");
+        let defs_open_inproc_ms = t_defs_inproc.elapsed().as_secs_f64() * 1000.0;
+        let t_warm_scene_inproc = Instant::now();
+        let mut space_warm_inproc = ObjectSpace::new();
+        let (scene_warm_inproc, hit_warm_inproc) = Scene::load_at_with_cache_status(
+            &mut defs_warm_inproc,
+            &mut space_warm_inproc,
+            &assets,
+            &map,
+            map_file.as_deref(),
+            Some(&scene_cache_dir),
+        )
+        .expect("warm inproc Scene::load_at Glacial_P");
+        let warm_scene_inproc_ms = t_warm_scene_inproc.elapsed().as_secs_f64() * 1000.0;
+        assert!(hit_warm_inproc, "warm in-process run must hit disk cache");
+
+        // --- 4. WARM Scene::load_at (FRESH-PROCESS simulation: Package::load cache CLEARED!) ---
+        Package::clear_load_cache();
+        ow_package::PackageStore::clear_global_index_cache();
+        DefStore::clear_file_index_cache();
+
+        let t_defs_fresh = Instant::now();
+        let mut defs_warm_fresh = DefStore::open(
+            cooked.clone(),
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .expect("DefStore::open warm fresh");
+        let defs_open_fresh_ms = t_defs_fresh.elapsed().as_secs_f64() * 1000.0;
+        let t_warm_scene_fresh = Instant::now();
+        let mut space_warm_fresh = ObjectSpace::new();
+        let (scene_warm_fresh, hit_warm_fresh) = Scene::load_at_with_cache_status(
+            &mut defs_warm_fresh,
+            &mut space_warm_fresh,
+            &assets,
+            &map,
+            map_file.as_deref(),
+            Some(&scene_cache_dir),
+        )
+        .expect("warm fresh Scene::load_at Glacial_P");
+        let warm_scene_fresh_ms = t_warm_scene_fresh.elapsed().as_secs_f64() * 1000.0;
+        assert!(hit_warm_fresh, "warm fresh-process run must hit disk cache");
+
+        // --- 5. WARM CollisionWorld load from binary SAH-BVH disk cache ---
+        let source_fp_warm = scene_warm_fresh
+            .source_fingerprint(&defs_warm_fresh)
+            .expect("warm Glacial_P source_fingerprint");
+        assert_eq!(
+            source_fp_warm, source_fp,
+            "Glacial_P source_fingerprint must stay identical across cold and warm Scene loads"
+        );
+        let t_warm_coll = Instant::now();
+        let (coll_warm, coll_hit_warm) =
+            CollisionWorld::load_or_build_cached_with_status(&coll_cache_path, source_fp_warm, || {
+                panic!("warm collision load must hit disk cache")
+            });
+        let warm_coll_ms = t_warm_coll.elapsed().as_secs_f64() * 1000.0;
+        assert!(coll_hit_warm, "warm collision run must hit disk cache");
+
+        // --- 6. Verify bit-for-bit Scene equivalence, canonical digest, downstream reads, and 2,000 traces ---
+        let assert_scene_equivalent = |label: &str, warm: &Scene, defs_w: &DefStore| {
+            assert_eq!(warm.map, scene_cold.map, "{label}: map mismatch");
+            assert_eq!(warm.assets, scene_cold.assets, "{label}: assets mismatch");
+            assert_eq!(warm.placements, scene_cold.placements, "{label}: placements mismatch");
+            assert_eq!(
+                warm.interactive_component_states,
+                scene_cold.interactive_component_states,
+                "{label}: interactive_component_states mismatch"
+            );
+            assert_eq!(
+                warm.interactive_object_sockets,
+                scene_cold.interactive_object_sockets,
+                "{label}: interactive_object_sockets mismatch"
+            );
+            assert_eq!(warm.excluded, scene_cold.excluded, "{label}: excluded mismatch");
+            assert_eq!(warm.materials, scene_cold.materials, "{label}: materials mismatch");
+            assert_eq!(warm.player_starts, scene_cold.player_starts, "{label}: player_starts mismatch");
+            assert_eq!(warm.lights, scene_cold.lights, "{label}: lights mismatch");
+            assert_eq!(warm.terrains, scene_cold.terrains, "{label}: terrains mismatch");
+            assert_eq!(warm.models, scene_cold.models, "{label}: models mismatch");
+            assert_eq!(warm.gaps, scene_cold.gaps, "{label}: gaps mismatch");
+
+            assert_eq!(warm.levels.len(), scene_cold.levels.len(), "{label}: levels len");
+            for (wl, cl) in warm.levels.iter().zip(&scene_cold.levels) {
+                assert_eq!(wl.name, cl.name, "{label}: level name mismatch");
+                assert_eq!(
+                    defs_w.packages().get(wl.package).source,
+                    defs_cold.packages().get(cl.package).source,
+                    "{label}: level {} source path mismatch",
+                    cl.name
+                );
+            }
+            assert_eq!(warm.meshes.len(), scene_cold.meshes.len(), "{label}: meshes len");
+            for ((wk, wm), (ck, cm)) in warm.meshes.iter().zip(scene_cold.meshes.iter()) {
+                assert_eq!(wk, ck, "{label}: mesh key order mismatch");
+                assert_eq!(wm.status, cm.status, "{label}: mesh {ck} status/geometry mismatch");
+                assert_eq!(
+                    wm.section_materials, cm.section_materials,
+                    "{label}: mesh {ck} section_materials mismatch"
+                );
+                match (&wm.holder, &cm.holder) {
+                    (Some(wh), Some(ch)) => {
+                        assert_eq!(wh.file, ch.file, "{label}: mesh {ck} holder file");
+                        assert_eq!(wh.export, ch.export, "{label}: mesh {ck} holder export");
+                        assert_eq!(
+                            defs_w.packages().get(wh.package).source,
+                            defs_cold.packages().get(ch.package).source,
+                            "{label}: mesh {ck} holder source"
+                        );
+                    }
+                    (None, None) => {}
+                    _ => panic!("{label}: mesh {ck} holder presence mismatch"),
+                }
+            }
+            assert_eq!(warm.textures.len(), scene_cold.textures.len(), "{label}: textures len");
+            for ((wk, wt), (ck, ct)) in warm.textures.iter().zip(scene_cold.textures.iter()) {
+                assert_eq!(wk, ck, "{label}: texture key order mismatch");
+                assert_eq!(wt.class, ct.class, "{label}: texture {ck} class mismatch");
+                match (&wt.holder, &ct.holder) {
+                    (Some(wh), Some(ch)) => {
+                        assert_eq!(wh.file, ch.file, "{label}: texture {ck} holder file");
+                        assert_eq!(wh.export, ch.export, "{label}: texture {ck} holder export");
+                        assert_eq!(
+                            defs_w.packages().get(wh.package).source,
+                            defs_cold.packages().get(ch.package).source,
+                            "{label}: texture {ck} holder source"
+                        );
+                    }
+                    (None, None) => {}
+                    _ => panic!("{label}: texture {ck} holder presence mismatch"),
+                }
+            }
+        };
+
+        assert_scene_equivalent("warm_inproc", &scene_warm_inproc, &defs_warm_inproc);
+        assert_scene_equivalent("warm_fresh", &scene_warm_fresh, &defs_warm_fresh);
+        let warm_inproc_canonical = scene_warm_inproc
+            .canonical_digest(&defs_warm_inproc)
+            .expect("warm_inproc canonical_digest");
+        let warm_fresh_canonical = scene_warm_fresh
+            .canonical_digest(&defs_warm_fresh)
+            .expect("warm_fresh canonical_digest");
+        assert_eq!(warm_inproc_canonical, cold_canonical);
+        assert_eq!(warm_fresh_canonical, cold_canonical);
+        assert_eq!(scene_warm_inproc, scene_warm_fresh);
+
+        // Verify hydrated `defs_warm_fresh` supports on-demand texture decode, terrain decode, and collision flags.
+        let first_tex = scene_warm_fresh
+            .textures
+            .iter()
+            .find(|(_, t)| t.holder.is_some() && is_texture_class(&t.class))
+            .map(|(k, _)| k.clone())
+            .expect("Glacial_P decodable texture");
+        let tex_cold = scene_cold.decode_texture(&defs_cold, &first_tex).expect("cold decode_texture");
+        let tex_warm = scene_warm_fresh
+            .decode_texture(&defs_warm_fresh, &first_tex)
+            .expect("warm decode_texture");
+        assert_eq!(tex_warm, tex_cold, "warm hydrated decode_texture must match cold bit-for-bit");
+        assert_eq!(
+            scene_warm_fresh.decode_terrains(&defs_warm_fresh).total_triangles(),
+            scene_cold.decode_terrains(&defs_cold).total_triangles(),
+            "warm hydrated decode_terrains must match cold"
+        );
+
+        assert_eq!(coll_warm, coll_cold, "warm CollisionWorld differs from cold");
+
+        // Verify 2,000 swept traces around Glacial_P's cooked PlayerStart match bit-for-bit.
+        let ps = scene_cold
+            .player_starts
+            .values()
+            .next()
+            .expect("Glacial_P PlayerStart");
+        let origin = [
+            f64::from(ps.pose.location[0]),
+            f64::from(ps.pose.location[1]),
+            f64::from(ps.pose.location[2]),
+        ];
+        let shapes = [
+            Shape::Cylinder {
+                radius: 42.0,
+                half_height: 80.0,
+            },
+            Shape::Capsule {
+                radius: 36.0,
+                half_height: 78.0,
+            },
+            Shape::Cylinder {
+                radius: 0.0,
+                half_height: 0.0,
+            },
+        ];
+        let mut rng_state = 0x5EED_CAFE_61AC_1A10u64;
+        let mut next_f64 = |lo: f64, hi: f64| -> f64 {
+            let mut x = rng_state;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            rng_state = x;
+            let u = (x >> 11) as f64 / ((1u64 << 53) as f64);
+            lo + (hi - lo) * u
+        };
+        let mut trace_hits = 0usize;
+        for step in 0..2_000usize {
+            let shape = &shapes[step % shapes.len()];
+            let start = [
+                origin[0] + next_f64(-600.0, 600.0),
+                origin[1] + next_f64(-600.0, 600.0),
+                origin[2] + next_f64(-100.0, 300.0),
+            ];
+            let end = [
+                start[0] + next_f64(-500.0, 500.0),
+                start[1] + next_f64(-500.0, 500.0),
+                start[2] + next_f64(-400.0, 200.0),
+            ];
+            let hc = coll_cold.trace(shape, start, end);
+            let hw = coll_warm.trace(shape, start, end);
+            assert_eq!(hw.brush, hc.brush, "trace {step} brush mismatch");
+            assert_eq!(hw.start_solid, hc.start_solid, "trace {step} start_solid mismatch");
+            assert_eq!(
+                hw.fraction.to_bits(),
+                hc.fraction.to_bits(),
+                "trace {step} fraction bits mismatch"
+            );
+            for k in 0..3 {
+                assert_eq!(hw.end[k].to_bits(), hc.end[k].to_bits());
+                assert_eq!(hw.normal[k].to_bits(), hc.normal[k].to_bits());
+            }
+            if hw.blocked() {
+                trace_hits += 1;
+            }
+        }
+        assert!(trace_hits > 50, "expected real geometry hits on Glacial_P, got {trace_hits}");
+
+        let scene_cache_bytes: u64 = std::fs::read_dir(&scene_cache_dir)
+            .expect("read scene_cache_dir")
+            .filter_map(|e| e.ok().and_then(|d| d.metadata().ok()).map(|m| m.len()))
+            .sum();
+        let coll_cache_bytes = std::fs::metadata(&coll_cache_path)
+            .expect("coll cache metadata")
+            .len();
+
+        let fmt2 = |v: f64| ow_core::fmt::fmt_f(v, 2);
+        eprintln!("================================================================================");
+        eprintln!(" [W6-2] REAL-INSTALL Glacial_P BINARY DISK CACHE COLD vs WARM BENCHMARK");
+        eprintln!("================================================================================");
+        eprintln!(
+            "DefStore::open (cold / warm_inproc / fresh)    : {} / {} / {} ms",
+            fmt2(defs_open_cold_ms),
+            fmt2(defs_open_inproc_ms),
+            fmt2(defs_open_fresh_ms),
+        );
+        eprintln!(
+            "Scene::load_at COLD                            : {} ms (canonical={cold_canonical:016x}, debug={cold_debug_digest:016x} over {cold_debug_bytes} B)",
+            fmt2(cold_scene_ms)
+        );
+        eprintln!(
+            "Scene::load_at WARM (in-process pkg cache)     : {} ms (canonical={warm_inproc_canonical:016x})",
+            fmt2(warm_scene_inproc_ms)
+        );
+        eprintln!(
+            "Scene::load_at WARM (fresh-process cold pkgs)  : {} ms (canonical={warm_fresh_canonical:016x})",
+            fmt2(warm_scene_fresh_ms)
+        );
+        eprintln!(
+            "CollisionWorld COLD build (full_play)          : {} ms (brushes={}, planes={}, bvh_nodes={})",
+            fmt2(cold_coll_ms),
+            coll_cold.brushes().len(),
+            coll_cold.plane_arena().len(),
+            coll_cold.bvh_node_count(),
+        );
+        eprintln!(
+            "CollisionWorld WARM load (SAH-BVH disk cache)  : {} ms (2000/2000 bit-exact traces, hits={trace_hits})",
+            fmt2(warm_coll_ms)
+        );
+        eprintln!(
+            "TOTAL COLD (Scene::load_at + CollisionWorld)   : {} ms",
+            fmt2(cold_scene_ms + cold_coll_ms)
+        );
+        eprintln!(
+            "TOTAL WARM (fresh-process Scene + Collision)   : {} ms",
+            fmt2(warm_scene_fresh_ms + warm_coll_ms)
+        );
+        eprintln!(
+            "TOTAL WARM (in-process Scene + Collision)      : {} ms",
+            fmt2(warm_scene_inproc_ms + warm_coll_ms)
+        );
+        eprintln!(
+            "Cache disk sizes & hydrated pkgs               : scene={} KiB, collision={} KiB, cold_pkgs={}, warm_hydrated_pkgs={}",
+            scene_cache_bytes / 1024,
+            coll_cache_bytes / 1024,
+            defs_cold.packages().loaded_count(),
+            defs_warm_fresh.packages().loaded_count(),
+        );
+        eprintln!("================================================================================");
+    }
 }

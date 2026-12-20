@@ -545,7 +545,9 @@ impl ArrayTyper for KismetArrayTyper {
                 Some(ElementType::Struct("SeqOpOutputInputLink".to_string()))
             }
             "LinkedVariables" if scope.owner == "SeqVarLink" => Some(ElementType::Object),
-            "SequenceObjects" | "Targets" | "InterpGroups" | "InterpTracks" => Some(ElementType::Object),
+            "SequenceObjects" | "Targets" | "ObjList" | "InterpGroups" | "InterpTracks" => {
+                Some(ElementType::Object)
+            }
             "Points" if scope.owner == "InterpCurveVector" => {
                 Some(ElementType::Struct("InterpCurvePointVector".to_string()))
             }
@@ -658,8 +660,12 @@ pub fn extract_map_kismet_graph(pkg: &Package) -> MapKismetGraph {
     graph
 }
 
-/// Loads a persistent map `.upk` (and any `LevelStreaming*` sublevels) from `cooked` and merges
-/// extracted Kismet nodes, triggers, and Matinee tracks into a single [`MapKismetGraph`].
+/// Maximum number of streaming sublevel packages visited during BFS extraction.
+const MAX_COOKED_STREAMING_PACKAGES: usize = 64;
+
+/// Loads a persistent map `.upk` (and any transitive `LevelStreaming*` sublevels via BFS) from
+/// `cooked` and merges extracted Kismet nodes, triggers, and Matinee tracks into a single
+/// [`MapKismetGraph`].
 ///
 /// Returns `None` if the persistent map package cannot be found or loaded.
 pub fn extract_map_kismet_graph_from_cooked(cooked: &Path, map_stem: &str) -> Option<MapKismetGraph> {
@@ -668,10 +674,20 @@ pub fn extract_map_kismet_graph_from_cooked(cooked: &Path, map_stem: &str) -> Op
     let mut merged = extract_map_kismet_graph(&root_pkg);
     let mut seen_packages: DetSet<String> = DetSet::new();
     seen_packages.insert(root_pkg.name.to_ascii_lowercase());
+    if let Some(stem) = root_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+    {
+        seen_packages.insert(stem);
+    }
 
-    let sublevels = discover_streaming_sublevels(&root_pkg);
-    for sub in sublevels {
-        if merged.nodes.len() >= MAX_KISMET_NODES {
+    let mut sublevel_queue: VecDeque<String> =
+        discover_streaming_sublevels(&root_pkg).into_iter().collect();
+    let mut visited_count = 1usize;
+
+    while let Some(sub) = sublevel_queue.pop_front() {
+        if merged.nodes.len() >= MAX_KISMET_NODES || visited_count >= MAX_COOKED_STREAMING_PACKAGES
+        {
             merged.truncated = true;
             break;
         }
@@ -688,6 +704,10 @@ pub fn extract_map_kismet_graph_from_cooked(cooked: &Path, map_stem: &str) -> Op
         let Ok(sub_pkg) = Package::load(&sub_path) else {
             continue;
         };
+        visited_count += 1;
+        for nested in discover_streaming_sublevels(&sub_pkg) {
+            sublevel_queue.push_back(nested);
+        }
         let sub_graph = extract_map_kismet_graph(&sub_pkg);
         let id_offset = merged.nodes.len() as NodeId;
         if sub_graph.truncated {
@@ -922,32 +942,83 @@ fn extract_output_links(entries: &[PropEntry], export_to_node: &DetMap<i32, Node
 fn extract_variable_links(pkg: &Package, entries: &[PropEntry]) -> (Vec<String>, Vec<(String, i32)>) {
     let mut labels = Vec::new();
     let mut refs = Vec::new();
-    let Some(PropValue::Array(var_links)) = find_prop(entries, "VariableLinks") else {
-        return (labels, refs);
-    };
-    for link_val in var_links {
-        let PropValue::Struct { fields, .. } = link_val else {
-            continue;
-        };
-        let desc = find_text_prop(fields, "LinkDesc").unwrap_or_default();
-        let Some(PropValue::Array(linked_vars)) = find_prop(fields, "LinkedVariables") else {
-            continue;
-        };
-        for var in linked_vars {
-            let PropValue::Object(var_ref) = var else {
+    if let Some(PropValue::Array(var_links)) = find_prop(entries, "VariableLinks") {
+        for link_val in var_links {
+            let PropValue::Struct { fields, .. } = link_val else {
                 continue;
             };
-            if *var_ref == 0 {
+            let desc = find_text_prop(fields, "LinkDesc").unwrap_or_default();
+            let Some(PropValue::Array(linked_vars)) = find_prop(fields, "LinkedVariables") else {
+                continue;
+            };
+            for var in linked_vars {
+                let PropValue::Object(var_ref) = var else {
+                    continue;
+                };
+                if *var_ref == 0 {
+                    continue;
+                }
+                let resolved_list = resolve_seq_var_labels(pkg, *var_ref);
+                if !resolved_list.is_empty() {
+                    labels.extend(resolved_list);
+                } else {
+                    let fallback = pkg
+                        .path_of(*var_ref)
+                        .unwrap_or_else(|_| format!("ref:{var_ref}"));
+                    labels.push(fallback);
+                }
+                refs.push((desc.clone(), *var_ref));
+            }
+        }
+    }
+    if let Some(PropValue::Array(targets)) = find_prop(entries, "Targets") {
+        for tgt in targets {
+            let PropValue::Object(tgt_ref) = *tgt else {
+                continue;
+            };
+            if tgt_ref == 0 {
                 continue;
             }
-            let resolved_label = resolve_seq_var_label(pkg, *var_ref)
-                .or_else(|| pkg.path_of(*var_ref).ok())
-                .unwrap_or_else(|| format!("ref:{var_ref}"));
-            labels.push(resolved_label);
-            refs.push((desc.clone(), *var_ref));
+            let resolved_list = resolve_seq_var_labels(pkg, tgt_ref);
+            if !resolved_list.is_empty() {
+                for lbl in resolved_list {
+                    if !labels.contains(&lbl) {
+                        labels.push(lbl);
+                    }
+                }
+            } else if let Ok(path) = pkg.path_of(tgt_ref)
+                && !labels.contains(&path)
+            {
+                labels.push(path);
+            }
+            refs.push(("Target".to_string(), tgt_ref));
         }
     }
     (labels, refs)
+}
+
+fn resolve_seq_var_labels(pkg: &Package, var_ref: i32) -> Vec<String> {
+    if var_ref <= 0 {
+        return pkg.path_of(var_ref).into_iter().collect();
+    }
+    let Some(entries) = read_kismet_props(pkg, var_ref) else {
+        return pkg.path_of(var_ref).into_iter().collect();
+    };
+    if let Some(PropValue::Array(items)) = find_prop(&entries, "ObjList") {
+        let mut out = Vec::new();
+        for item in items {
+            if let PropValue::Object(obj_ref) = *item
+                && obj_ref != 0
+                && let Ok(path) = pkg.path_of(obj_ref)
+            {
+                out.push(path);
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    resolve_seq_var_label(pkg, var_ref).into_iter().collect()
 }
 
 fn resolve_seq_var_label(pkg: &Package, var_ref: i32) -> Option<String> {
@@ -959,6 +1030,16 @@ fn resolve_seq_var_label(pkg: &Package, var_ref: i32) -> Option<String> {
         && let Ok(path) = pkg.path_of(obj_ref)
     {
         return Some(path);
+    }
+    if let Some(PropValue::Array(items)) = find_prop(&entries, "ObjList") {
+        for item in items {
+            if let PropValue::Object(obj_ref) = *item
+                && obj_ref != 0
+                && let Ok(path) = pkg.path_of(obj_ref)
+            {
+                return Some(path);
+            }
+        }
     }
     if let Some(s) = find_text_prop(&entries, "StrValue") {
         return Some(s);
@@ -1111,6 +1192,18 @@ fn classify_extracted_node(
             volume_id,
             center,
             half_extents,
+            once_only,
+        };
+    }
+
+    if leaf == "SeqEvent_Used" || leaf.ends_with("SeqEvent_Used") {
+        let max_triggers = find_int_prop(entries, "MaxTriggerCount").unwrap_or(0);
+        let once_only = max_triggers == 1;
+        let originator = find_object_prop(entries, "Originator")
+            .and_then(|orig| pkg.path_of(orig).ok())
+            .unwrap_or_else(|| obj_path.to_string());
+        return KismetNodeKind::RemoteEvent {
+            event_name: format!("used:{originator}"),
             once_only,
         };
     }
@@ -2963,6 +3056,48 @@ impl StandInBuilder {
         );
     }
 
+    fn remote_event(&mut self, id: NodeId, name: &str, event_name: &str, next: Option<NodeId>) {
+        self.node(
+            id,
+            name,
+            "Engine.SeqEvent_RemoteEvent",
+            KismetNodeKind::RemoteEvent {
+                event_name: event_name.to_string(),
+                once_only: false,
+            },
+            next,
+        );
+    }
+
+    fn unlock_and_open_door(
+        &mut self,
+        unlock_id: NodeId,
+        open_id: NodeId,
+        prefix: &str,
+        door_tag: &str,
+        next: Option<NodeId>,
+    ) {
+        self.node(
+            unlock_id,
+            &format!("{prefix}_Unlock"),
+            "WillowGame.WillowSeqAct_UnlockDoor",
+            KismetNodeKind::EmitCommand(StoryKismetCommand::UnlockDoor {
+                tag: door_tag.to_string(),
+            }),
+            Some(open_id),
+        );
+        self.node(
+            open_id,
+            &format!("{prefix}_Open"),
+            "WillowGame.WillowSeqAct_SetDoorOpen",
+            KismetNodeKind::EmitCommand(StoryKismetCommand::SetDoorOpen {
+                tag: door_tag.to_string(),
+                open: true,
+            }),
+            next,
+        );
+    }
+
     fn finish(self) -> MapKismetGraph {
         self.graph
     }
@@ -3242,6 +3377,37 @@ pub fn build_glacial_kismet_graph_with_anchors(anchors: &GlacialKismetAnchors) -
         None,
     );
 
+    // Beat 7 (W6-13 4-map scripted door audit): bind every real Glacial_Dynamic Kismet door tag
+    // cleanly to its real remote-event trigger without unlocking early on `Ep1_OpenIgloo`,
+    // `Ep1_AddedSecurity`, or `interact:pistol_cabinet`.
+    b.remote_event(29, "Glacial_OnFrontDoorOpen", "glacial_front_door_open", Some(30));
+    b.unlock_and_open_door(30, 31, "Glacial_FrontDoor", "glacial_front_door", Some(32));
+    b.unlock_and_open_door(32, 33, "Glacial_SideDoor", "glacial_side_door", None);
+    b.remote_event(34, "Glacial_OnEp1ActiveLoad", "Ep1_ActiveLoad", Some(30));
+
+    // Power Switch (`GenericButton` -> `BugBuildingsDoor` / `glacial_gate`).
+    b.remote_event(35, "Glacial_OnPowerSwitchGateOpen", "glacial_gate_open", Some(36));
+    b.unlock_and_open_door(36, 37, "Glacial_PowerSwitchDoor", "glacial_gate", None);
+
+    // Blind Claptrap shelter exit gates (`DoggyDoor`, `FlyntMainGate`, `BanditDoorVar2Door` rear).
+    b.remote_event(38, "Glacial_OnBackExitOpen", "glacial_back_exit_open", Some(39));
+    b.unlock_and_open_door(39, 40, "Glacial_DoggyDoor", "glacial_doggy_door", Some(41));
+    b.unlock_and_open_door(41, 42, "Glacial_CourtyardGate", "glacial_courtyard_gate", Some(43));
+    b.unlock_and_open_door(43, 44, "Glacial_BackExit", "glacial_back_exit", None);
+    b.remote_event(45, "Glacial_OnEp2OpenBackDoorLoad", "Ep2_OpenBackDoor_Load", Some(39));
+
+    // BLINDSIDED Frostbite Crevasse `HyperionContainerDoor` (`SeqAct_Interp_16`, `Ep2_Defend3_Load`)
+    // and canyon boulder blockade (`SlateBoulder*`).
+    b.remote_event(46, "Glacial_OnCrevasseContainerOpen", "glacial_crevasse_container_open", Some(47));
+    b.unlock_and_open_door(47, 48, "Glacial_CrevasseBoulder", "glacial_crevasse_boulder", Some(49));
+    b.unlock_and_open_door(49, 50, "Glacial_CrevasseContainer", "glacial_crevasse_container", None);
+    b.remote_event(51, "Glacial_OnEp2Defend3Load", "Ep2_Defend3_Load", Some(47));
+
+    // Barge exit gate (`DropshipDoorFront` -> `Ep2_OpenBarge1_Load` / `windshear_exit_gate_open`).
+    b.remote_event(52, "Glacial_OnEp2OpenBarge1Load", "Ep2_OpenBarge1_Load", Some(53));
+    b.unlock_and_open_door(53, 54, "Glacial_WindshearBargeExit", "windshear_exit_gate", None);
+    b.remote_event(55, "Glacial_OnWindshearExitGateOpen", "windshear_exit_gate_open", Some(53));
+
     b.finish()
 }
 
@@ -3482,6 +3648,70 @@ pub fn build_southern_shelf_kismet_graph_with_anchors(
         objective_id: "travel_to_three_horns_divide".to_string(),
     }), None);
 
+    // Beat 10 (W6-13 4-map scripted door audit): bind real SouthernShelf_Dynamic door tags
+    // (`liars_berg_barrier`, `boom_bewm_gate`, `flynt_ship_elevator`, `flynt_deck_exit_gate`) to
+    // their exact cooked/host trigger events.
+    b.node(48, "Shelf_OnLiarsBergFuseBox", "Engine.SeqEvent_RemoteEvent", KismetNodeKind::RemoteEvent {
+        event_name: "interact:liars_berg_fuse_box".to_string(),
+        once_only: false,
+    }, Some(49));
+    b.node(49, "Shelf_UnlockLiarsBergBarrier", "WillowGame.WillowSeqAct_UnlockDoor", KismetNodeKind::EmitCommand(StoryKismetCommand::UnlockDoor {
+        tag: "liars_berg_barrier".to_string(),
+    }), Some(50));
+    b.node(50, "Shelf_OpenLiarsBergBarrier", "WillowGame.WillowSeqAct_SetDoorOpen", KismetNodeKind::EmitCommand(StoryKismetCommand::SetDoorOpen {
+        tag: "liars_berg_barrier".to_string(),
+        open: true,
+    }), None);
+    b.node(51, "Shelf_OnLiarsBergBarrierRemote", "Engine.SeqEvent_RemoteEvent", KismetNodeKind::RemoteEvent {
+        event_name: "liars_berg_barrier_open".to_string(),
+        once_only: false,
+    }, Some(49));
+
+    b.node(52, "Shelf_OnEp2cCannonFired", "Engine.SeqEvent_RemoteEvent", KismetNodeKind::RemoteEvent {
+        event_name: "Ep2c_CannonFired".to_string(),
+        once_only: false,
+    }, Some(53));
+    b.node(53, "Shelf_UnlockBoomBewmMainGate", "WillowGame.WillowSeqAct_UnlockDoor", KismetNodeKind::EmitCommand(StoryKismetCommand::UnlockDoor {
+        tag: "boom_bewm_gate".to_string(),
+    }), Some(54));
+    b.node(54, "Shelf_OpenBoomBewmMainGate", "WillowGame.WillowSeqAct_SetDoorOpen", KismetNodeKind::EmitCommand(StoryKismetCommand::SetDoorOpen {
+        tag: "boom_bewm_gate".to_string(),
+        open: true,
+    }), None);
+    b.node(55, "Shelf_OnBoomBewmWaveDefeated", "Engine.SeqEvent_RemoteEvent", KismetNodeKind::RemoteEvent {
+        event_name: "enemy_defeated:boom_bewm_wave".to_string(),
+        once_only: false,
+    }, Some(53));
+    b.node(56, "Shelf_OnBoomBewmGateRemote", "Engine.SeqEvent_RemoteEvent", KismetNodeKind::RemoteEvent {
+        event_name: "boom_bewm_gate_open".to_string(),
+        once_only: false,
+    }, Some(53));
+
+    b.node(57, "Shelf_OnFlyntElevatorActivated", "Engine.SeqEvent_RemoteEvent", KismetNodeKind::RemoteEvent {
+        event_name: "flynt_elevator_activated".to_string(),
+        once_only: false,
+    }, Some(58));
+    b.node(58, "Shelf_UnlockFlyntElevator", "WillowGame.WillowSeqAct_UnlockDoor", KismetNodeKind::EmitCommand(StoryKismetCommand::UnlockDoor {
+        tag: "flynt_ship_elevator".to_string(),
+    }), Some(59));
+    b.node(59, "Shelf_OpenFlyntElevator", "WillowGame.WillowSeqAct_SetDoorOpen", KismetNodeKind::EmitCommand(StoryKismetCommand::SetDoorOpen {
+        tag: "flynt_ship_elevator".to_string(),
+        open: true,
+    }), None);
+    b.node(60, "Shelf_OnFlyntElevatorLeverInteract", "Engine.SeqEvent_RemoteEvent", KismetNodeKind::RemoteEvent {
+        event_name: "interact:flynt_elevator_lever".to_string(),
+        once_only: false,
+    }, Some(58));
+
+    b.node(61, "Shelf_OnEp2cOpenBackFlyntDoor", "Engine.SeqEvent_RemoteEvent", KismetNodeKind::RemoteEvent {
+        event_name: "Ep2c_OpenBackFlyntDoor".to_string(),
+        once_only: false,
+    }, Some(36));
+    b.node(62, "Shelf_OnCaptainFlyntWaveDefeated", "Engine.SeqEvent_RemoteEvent", KismetNodeKind::RemoteEvent {
+        event_name: "enemy_defeated:captain_flynt_wave".to_string(),
+        once_only: false,
+    }, Some(36));
+
     b.finish()
 }
 
@@ -3678,6 +3908,91 @@ pub fn build_sanctuary_kismet_graph_with_anchors(anchors: &SanctuaryKismetAnchor
         once_only: false,
     }, Some(37));
 
+    // Beat 7 (W6-13 4-map scripted door audit): real Sanctuary_Dynamic remote-event triggers for
+    // SanctuaryGate (`OpenSanctuaryGate` / `Ep8_GateOpen` / `CloseGate`), Marcus's door
+    // (`RE_Ep14_OpenMarcusDoor` / `RE_Ep14_CloseMarcusDoor`), Scooter's garage (`SetGarageLastFrame`),
+    // Roland's HQ door (`SetDoortoLastFrame`), and Scooter's quest door (`PoeticLicense_GavePoem`).
+    b.node(42, "Sanctuary_OnOpenSanctuaryGate", "Engine.SeqEvent_RemoteEvent", KismetNodeKind::RemoteEvent {
+        event_name: "OpenSanctuaryGate".to_string(),
+        once_only: false,
+    }, Some(43));
+    b.node(43, "Sanctuary_UnlockMainGate", "WillowGame.WillowSeqAct_UnlockDoor", KismetNodeKind::EmitCommand(StoryKismetCommand::UnlockDoor {
+        tag: "sanctuary_main_gate".to_string(),
+    }), Some(44));
+    b.node(44, "Sanctuary_OpenMainGate", "WillowGame.WillowSeqAct_SetDoorOpen", KismetNodeKind::EmitCommand(StoryKismetCommand::SetDoorOpen {
+        tag: "sanctuary_main_gate".to_string(),
+        open: true,
+    }), None);
+    b.node(45, "Sanctuary_OnEp8GateOpen", "Engine.SeqEvent_RemoteEvent", KismetNodeKind::RemoteEvent {
+        event_name: "Ep8_GateOpen".to_string(),
+        once_only: false,
+    }, Some(43));
+    b.node(46, "Sanctuary_OnCloseGate", "Engine.SeqEvent_RemoteEvent", KismetNodeKind::RemoteEvent {
+        event_name: "CloseGate".to_string(),
+        once_only: false,
+    }, Some(47));
+    b.node(47, "Sanctuary_CloseMainGate", "WillowGame.WillowSeqAct_SetDoorOpen", KismetNodeKind::EmitCommand(StoryKismetCommand::SetDoorOpen {
+        tag: "sanctuary_main_gate".to_string(),
+        open: false,
+    }), None);
+
+    b.node(48, "Sanctuary_OnEp14OpenMarcusDoor", "Engine.SeqEvent_RemoteEvent", KismetNodeKind::RemoteEvent {
+        event_name: "RE_Ep14_OpenMarcusDoor".to_string(),
+        once_only: false,
+    }, Some(9));
+    b.node(49, "Sanctuary_OnEp14CloseMarcusDoor", "Engine.SeqEvent_RemoteEvent", KismetNodeKind::RemoteEvent {
+        event_name: "RE_Ep14_CloseMarcusDoor".to_string(),
+        once_only: false,
+    }, Some(50));
+    b.node(50, "Sanctuary_CloseFiringRangeGate", "WillowGame.WillowSeqAct_SetDoorOpen", KismetNodeKind::EmitCommand(StoryKismetCommand::SetDoorOpen {
+        tag: "sanctuary_firing_range_gate".to_string(),
+        open: false,
+    }), None);
+
+    b.node(51, "Sanctuary_OnSetGarageLastFrame", "Engine.SeqEvent_RemoteEvent", KismetNodeKind::RemoteEvent {
+        event_name: "SetGarageLastFrame".to_string(),
+        once_only: false,
+    }, Some(52));
+    b.node(52, "Sanctuary_UnlockScootersGarage", "WillowGame.WillowSeqAct_UnlockDoor", KismetNodeKind::EmitCommand(StoryKismetCommand::UnlockDoor {
+        tag: "scooters_garage_door".to_string(),
+    }), Some(53));
+    b.node(53, "Sanctuary_OpenScootersGarage", "WillowGame.WillowSeqAct_SetDoorOpen", KismetNodeKind::EmitCommand(StoryKismetCommand::SetDoorOpen {
+        tag: "scooters_garage_door".to_string(),
+        open: true,
+    }), None);
+    b.node(54, "Sanctuary_OnScootersGarageRemote", "Engine.SeqEvent_RemoteEvent", KismetNodeKind::RemoteEvent {
+        event_name: "sanctuary:scooters_garage_open".to_string(),
+        once_only: false,
+    }, Some(52));
+
+    b.node(55, "Sanctuary_OnSetDoorToLastFrame", "Engine.SeqEvent_RemoteEvent", KismetNodeKind::RemoteEvent {
+        event_name: "SetDoortoLastFrame".to_string(),
+        once_only: false,
+    }, Some(56));
+    b.node(56, "Sanctuary_UnlockRolandHqDoor", "WillowGame.WillowSeqAct_UnlockDoor", KismetNodeKind::EmitCommand(StoryKismetCommand::UnlockDoor {
+        tag: "roland_hq_door".to_string(),
+    }), Some(57));
+    b.node(57, "Sanctuary_OpenRolandHqDoor", "WillowGame.WillowSeqAct_SetDoorOpen", KismetNodeKind::EmitCommand(StoryKismetCommand::SetDoorOpen {
+        tag: "roland_hq_door".to_string(),
+        open: true,
+    }), None);
+    b.node(58, "Sanctuary_OnRolandHqRemote", "Engine.SeqEvent_RemoteEvent", KismetNodeKind::RemoteEvent {
+        event_name: "sanctuary:roland_hq_door_open".to_string(),
+        once_only: false,
+    }, Some(56));
+
+    b.node(59, "Sanctuary_OnPoeticLicenseGavePoem", "Engine.SeqEvent_RemoteEvent", KismetNodeKind::RemoteEvent {
+        event_name: "PoeticLicense_GavePoem".to_string(),
+        once_only: false,
+    }, Some(60));
+    b.node(60, "Sanctuary_UnlockPoeticDoor", "WillowGame.WillowSeqAct_UnlockDoor", KismetNodeKind::EmitCommand(StoryKismetCommand::UnlockDoor {
+        tag: "scooters_poetic_door".to_string(),
+    }), Some(61));
+    b.node(61, "Sanctuary_OpenPoeticDoor", "WillowGame.WillowSeqAct_SetDoorOpen", KismetNodeKind::EmitCommand(StoryKismetCommand::SetDoorOpen {
+        tag: "scooters_poetic_door".to_string(),
+        open: true,
+    }), None);
+
     b.finish()
 }
 
@@ -3847,6 +4162,12 @@ pub fn build_three_horns_kismet_graph_with_anchors(
         }),
         None,
     );
+
+    // Beat 5 (W6-13 4-map scripted door audit): cooked `Ep3_OpenSanctuaryGate` & host
+    // `sanctuary_outer_gate_open` trigger `sanctuary_outer_gate` + `sanctuary_main_gate`.
+    b.remote_event(18, "Ice_OnSanctuaryOuterGateOpen", "sanctuary_outer_gate_open", Some(19));
+    b.unlock_and_open_door(19, 20, "Ice_SanctuaryOuterGate", "sanctuary_outer_gate", Some(14));
+    b.remote_event(21, "Ice_OnEp3OpenSanctuaryGate", "Ep3_OpenSanctuaryGate", Some(19));
 
     b.finish()
 }
@@ -5738,5 +6059,257 @@ mod tests {
             c,
             StoryKismetCommand::UnlockDoor { tag } if tag == "guarded_gate"
         )));
+    }
+
+    #[test]
+    fn w6_13_cooked_extractor_decodes_object_list_targets_used_event_and_transitive_sublevels() {
+        // Synthetic 3-tier streaming chain (`Root_P` -> `SubA` -> `SubB`) exercising:
+        //  1. `SeqVar_ObjectList.ObjList` multi-target decoding into `variable_links`.
+        //  2. `SeqAct_Toggle` targeting an actor via `Targets` array (without `VariableLinks`).
+        //  3. `SeqEvent_Used` classified as `RemoteEvent("used:<Originator>")`.
+        //  4. Transitive BFS `LevelStreamingKismet` loading from `Root_P` -> `SubA` -> `SubB`.
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "ow_host_w6_13_kismet_bfs_{:?}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+
+        // Root_P -> LevelStreamingKismet -> SubA
+        {
+            let mut b = PackageBuilder::new_empty();
+            let eng = b.add_import("Core", "Package", 0, "Engine");
+            let cls_ls = b.add_import("Core", "Class", eng, "LevelStreamingKismet");
+            let cls_loaded = b.add_import("Core", "Class", eng, "SeqEvent_LevelLoaded");
+
+            let mut ls = ints(&[0]);
+            ls.extend(b.name_tag("PackageName", "SubA"));
+            ls.extend(b.none());
+            b.add_export_with(Export::new(cls_ls, "LevelStreamingKismet_0", ls));
+
+            let mut ld = ints(&[0]);
+            ld.extend(b.none());
+            b.add_export_with(Export::new(cls_loaded, "SeqEvent_LevelLoaded_0", ld));
+
+            std::fs::write(tmp_dir.join("Root_P.upk"), b.build()).expect("write Root_P");
+        }
+
+        // SubA -> LevelStreamingKismet -> SubB + SeqVar_ObjectList + SeqEvent_Used + SeqAct_Toggle(Targets)
+        {
+            let mut b = PackageBuilder::new_empty();
+            let eng = b.add_import("Core", "Package", 0, "Engine");
+            let cls_ls = b.add_import("Core", "Class", eng, "LevelStreamingKismet");
+            let cls_ia = b.add_import("Core", "Class", eng, "InterpActor");
+            let cls_svol = b.add_import("Core", "Class", eng, "SeqVar_ObjectList");
+            let cls_toggle = b.add_import("Core", "Class", eng, "SeqAct_Toggle");
+            let cls_used = b.add_import("Core", "Class", eng, "SeqEvent_Used");
+
+            let mut ls = ints(&[0]);
+            ls.extend(b.name_tag("PackageName", "SubB"));
+            ls.extend(b.none());
+            b.add_export_with(Export::new(cls_ls, "LevelStreamingKismet_0", ls));
+
+            let mut ia_body = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+            ia_body.extend(b.none());
+            let gate_a = b.add_export_with(Export::new(cls_ia, "SynthGate_A", ia_body.clone()));
+            let gate_b = b.add_export_with(Export::new(cls_ia, "SynthGate_B", ia_body));
+
+            let mut list_bytes = Vec::new();
+            list_bytes.extend(gate_a.to_le_bytes());
+            list_bytes.extend(gate_b.to_le_bytes());
+            let mut svol = ints(&[0]);
+            svol.extend(b.array_tag("ObjList", 2, &list_bytes));
+            svol.extend(b.none());
+            let svol_ref = b.add_export_with(Export::new(cls_svol, "SeqVar_ObjectList_0", svol));
+
+            let mut vlink = Vec::new();
+            vlink.extend(b.str_tag("LinkDesc", "Gates"));
+            vlink.extend(b.array_tag("LinkedVariables", 1, &svol_ref.to_le_bytes()));
+            vlink.extend(b.none());
+
+            let mut tog = ints(&[0]);
+            tog.extend(b.array_tag("Targets", 1, &gate_a.to_le_bytes()));
+            tog.extend(b.array_tag("VariableLinks", 1, &vlink));
+            tog.extend(b.none());
+            let tog_ref = b.add_export_with(Export::new(cls_toggle, "SeqAct_Toggle_Gate", tog));
+
+            let mut out_target = Vec::new();
+            out_target.extend(b.object_tag("LinkedOp", tog_ref));
+            out_target.extend(b.int_tag("InputLinkIdx", TOGGLE_INPUT_ON as i32));
+            out_target.extend(b.none());
+            let mut out_link = Vec::new();
+            out_link.extend(b.array_tag("Links", 1, &out_target));
+            out_link.extend(b.none());
+
+            let mut used = ints(&[0]);
+            used.extend(b.object_tag("Originator", gate_a));
+            used.extend(b.int_tag("MaxTriggerCount", 1));
+            used.extend(b.array_tag("OutputLinks", 1, &out_link));
+            used.extend(b.none());
+            b.add_export_with(Export::new(cls_used, "SeqEvent_Used_0", used));
+
+            std::fs::write(tmp_dir.join("SubA.upk"), b.build()).expect("write SubA");
+        }
+
+        // SubB (2 hops away from Root_P!) -> SeqEvent_RemoteEvent("TransitiveLeaf")
+        {
+            let mut b = PackageBuilder::new_empty();
+            let eng = b.add_import("Core", "Package", 0, "Engine");
+            let cls_re = b.add_import("Core", "Class", eng, "SeqEvent_RemoteEvent");
+            let mut re = ints(&[0]);
+            re.extend(b.name_tag("EventName", "TransitiveLeaf"));
+            re.extend(b.none());
+            b.add_export_with(Export::new(cls_re, "SeqEvent_RemoteEvent_Leaf", re));
+
+            std::fs::write(tmp_dir.join("SubB.upk"), b.build()).expect("write SubB");
+        }
+
+        let graph = extract_map_kismet_graph_from_cooked(&tmp_dir, "Root_P")
+            .expect("extract transitive graph");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        // 1. Transitive 2-hop sublevel `SubB` node must be extracted via BFS.
+        assert!(
+            graph.nodes.iter().any(|n| matches!(
+                &n.kind,
+                KismetNodeKind::RemoteEvent { event_name, .. } if event_name == "TransitiveLeaf"
+            )),
+            "BFS must load 2-hop streaming sublevel SubB"
+        );
+
+        // 2. `SeqVar_ObjectList` decoded BOTH `SynthGate_A` and `SynthGate_B` onto Toggle node.
+        let toggle_node = graph
+            .nodes
+            .iter()
+            .find(|n| n.name == "SeqAct_Toggle_Gate")
+            .expect("toggle node extracted");
+        assert!(toggle_node.variable_links.iter().any(|l| l.contains("SynthGate_A")));
+        assert!(toggle_node.variable_links.iter().any(|l| l.contains("SynthGate_B")));
+        assert!(matches!(
+            &toggle_node.kind,
+            KismetNodeKind::ToggleAction {
+                target_kind: KismetToggleTargetKind::Door,
+                ..
+            }
+        ));
+
+        // 3. `SeqEvent_Used` classified as executable `RemoteEvent("used:SynthGate_A")` and fires toggle!
+        let origin = [0.0f32; 3];
+        let mut runner = StoryKismetRunner::new(graph);
+        let _ = runner.step(0.0, origin, &[]);
+        let cmds = runner.step(0.016, origin, &[StoryKismetSignal::RemoteEvent("used:SynthGate_A".to_string())]);
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                StoryKismetCommand::OpenDoor { tag } if tag.contains("SynthGate_A")
+            )),
+            "SeqEvent_Used must fire linked SeqAct_Toggle door command, got {cmds:?}"
+        );
+    }
+
+    #[test]
+    fn w6_13_four_map_scripted_door_triggers_map_cleanly_without_premature_unlocks() {
+        let origin = [0.0f32; 3];
+        // 1. Glacial_P: `Ep1_OpenIgloo`, `Ep1_AddedSecurity`, and `interact:pistol_cabinet` must
+        //    NOT unlock any doors prematurely; real triggers (`glacial_front_door_open`,
+        //    `glacial_gate_open`, `Ep2_OpenBackDoor_Load`, `Ep2_Defend3_Load`,
+        //    `Ep2_OpenBarge1_Load`) unlock & open their exact doors!
+        let mut glacial = StoryKismetRunner::for_early_game_map("Glacial_P");
+        let _ = glacial.step(0.0, origin, &[]);
+        let early_sigs = [
+            StoryKismetSignal::RemoteEvent("Ep1_OpenIgloo".to_string()),
+            StoryKismetSignal::RemoteEvent("Ep1_AddedSecurity".to_string()),
+            StoryKismetSignal::InteractableActivated {
+                tag: "pistol_cabinet".to_string(),
+            },
+        ];
+        let early = glacial.step(0.1, origin, &early_sigs);
+        assert!(
+            !early
+                .iter()
+                .any(|c| matches!(c, StoryKismetCommand::UnlockDoor { .. } | StoryKismetCommand::SetDoorOpen { .. })),
+            "early Ep1 signals must NEVER prematurely unlock/open doors: {early:?}"
+        );
+
+        let crevasse = glacial.step(0.1, origin, &[StoryKismetSignal::RemoteEvent("Ep2_Defend3_Load".to_string())]);
+        assert!(crevasse.iter().any(|c| matches!(
+            c,
+            StoryKismetCommand::SetDoorOpen { tag, open: true } if tag == "glacial_crevasse_container"
+        )));
+
+        let sw = glacial.step(0.1, origin, &[StoryKismetSignal::RemoteEvent("glacial_gate_open".to_string())]);
+        assert!(sw.iter().any(|c| matches!(
+            c,
+            StoryKismetCommand::SetDoorOpen { tag, open: true } if tag == "glacial_gate"
+        )));
+
+        let barge = glacial.step(0.1, origin, &[StoryKismetSignal::RemoteEvent("Ep2_OpenBarge1_Load".to_string())]);
+        assert!(barge.iter().any(|c| matches!(
+            c,
+            StoryKismetCommand::SetDoorOpen { tag, open: true } if tag == "windshear_exit_gate"
+        )));
+
+        // 2. SouthernShelf_P: fuse box, Boom Bewm cannon gate, Flynt elevator, back door.
+        let mut shelf = StoryKismetRunner::for_early_game_map("SouthernShelf_P");
+        let _ = shelf.step(0.0, origin, &[]);
+        let shelf_sigs = [
+            StoryKismetSignal::InteractableActivated {
+                tag: "liars_berg_fuse_box".to_string(),
+            },
+            StoryKismetSignal::RemoteEvent("Ep2c_CannonFired".to_string()),
+            StoryKismetSignal::RemoteEvent("flynt_elevator_activated".to_string()),
+            StoryKismetSignal::RemoteEvent("Ep2c_OpenBackFlyntDoor".to_string()),
+        ];
+        let shelf_cmds = shelf.step(0.1, origin, &shelf_sigs);
+        for expected_tag in [
+            "liars_berg_barrier",
+            "boom_bewm_gate",
+            "flynt_ship_elevator",
+            "flynt_deck_exit_gate",
+        ] {
+            assert!(
+                shelf_cmds.iter().any(|c| matches!(
+                    c,
+                    StoryKismetCommand::SetDoorOpen { tag, open: true } if tag == expected_tag
+                )),
+                "SouthernShelf_P must open {expected_tag}, got {shelf_cmds:?}"
+            );
+        }
+
+        // 3. Ice_P: `Ep3_OpenSanctuaryGate` & `sanctuary_outer_gate_open`.
+        let mut ice = StoryKismetRunner::for_early_game_map("Ice_P");
+        let _ = ice.step(0.0, origin, &[]);
+        let ice_cmds = ice.step(0.1, origin, &[StoryKismetSignal::RemoteEvent("Ep3_OpenSanctuaryGate".to_string())]);
+        assert!(ice_cmds.iter().any(|c| matches!(
+            c,
+            StoryKismetCommand::SetDoorOpen { tag, open: true } if tag == "sanctuary_outer_gate"
+        )));
+
+        // 4. Sanctuary_P: main gate, Marcus firing range door, Scooter garage, Roland HQ, poetic door.
+        let mut sanc = StoryKismetRunner::for_early_game_map("Sanctuary_P");
+        let _ = sanc.step(0.0, origin, &[]);
+        let sanc_sigs = [
+            StoryKismetSignal::RemoteEvent("OpenSanctuaryGate".to_string()),
+            StoryKismetSignal::RemoteEvent("RE_Ep14_OpenMarcusDoor".to_string()),
+            StoryKismetSignal::RemoteEvent("SetGarageLastFrame".to_string()),
+            StoryKismetSignal::RemoteEvent("SetDoortoLastFrame".to_string()),
+            StoryKismetSignal::RemoteEvent("PoeticLicense_GavePoem".to_string()),
+        ];
+        let sanc_cmds = sanc.step(0.1, origin, &sanc_sigs);
+        for expected_tag in [
+            "sanctuary_main_gate",
+            "sanctuary_firing_range_gate",
+            "scooters_garage_door",
+            "roland_hq_door",
+            "scooters_poetic_door",
+        ] {
+            assert!(
+                sanc_cmds.iter().any(|c| matches!(
+                    c,
+                    StoryKismetCommand::SetDoorOpen { tag, open: true } if tag == expected_tag
+                )),
+                "Sanctuary_P must open {expected_tag}, got {sanc_cmds:?}"
+            );
+        }
     }
 }

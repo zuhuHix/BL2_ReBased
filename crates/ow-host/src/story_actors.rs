@@ -27,11 +27,13 @@ use ow_assets::animation::BoundClip;
 use ow_assets::skeletal::{Influence, SkinSection, SkinVertex, SkeletalMesh};
 use ow_assets::story_cast::{
     LoadedStoryActorAsset, StoryActorArchetype, StoryAnimRole, StoryCreatureMaterialColors,
-    align_root_track_to_bind_convention, load_story_cast_for_map,
+    StoryHeldPropAsset, StoryHeldPropKind, align_root_track_to_bind_convention,
+    load_story_cast_for_map,
 };
 use ow_assets::texture::{GpuTexture, read_texture};
 use ow_core::DetMap;
 use ow_core::num::{acos_f64, atan2_f64, cos_f64, sin_f64, sqrt_f64};
+use ow_core::units::Rotator;
 use ow_package::package::Package;
 use ow_package::props::NoArrayTypes;
 
@@ -48,7 +50,7 @@ use crate::anim::skin::skin_matrices;
 use crate::early_campaign::{
     CookedAnchorPose, CookedSanctuaryAnchors, SANCTUARY_AMBIENT_PATROL_SPEED_UU_PER_SEC,
 };
-use crate::frame::{Affine, Mat4, ToEngine};
+use crate::frame::{Affine, Mat4, Placement, ToEngine};
 use crate::render::Lighting;
 
 /// Maximum active story actors prepared and drawn in a single frame (sized to carry Sanctuary's
@@ -2010,6 +2012,236 @@ impl ShadowBounds {
     }
 }
 
+/// Cooked Act 1 `ClaptrapIntro` elapsed time (seconds) when Claptrap detaches his snow-digging
+/// shovel (`Glacial_Dynamic.upk` `SeqAct_Delay_1.Duration = 22.75 s`; confirmed live in
+/// `oracle_v2/claptrap_props_and_path.json`: attached through `17.39 s`, detached by `22.84 s`).
+pub const CLAPTRAP_SHOVEL_DETACH_SEC: f32 = 22.75;
+
+/// Cooked Act 2 `Claptrap_Introduction` elapsed time (seconds) when Claptrap picks up the ECHO
+/// communicator from the snow (`Ak_Play_Seq_Ep01_Claptrap_Pickup_Echo = 13.037 s`; live
+/// `oracle_v2/claptrap_props_and_path.json` shows `Echo_Communicator` attached by `13.16 s`;
+/// `12.60 s` lead-in for host framing is **UNVERIFIED**).
+pub const CLAPTRAP_ECHO_PICKUP_VISIBLE_START_SEC: f32 = 12.60;
+
+/// Cooked Act 2 `Claptrap_Introduction` elapsed time (seconds) when Claptrap finishes handing the
+/// ECHO communicator to the Vault Hunter (`early_campaign::OPENING_ACT2_ECHO_HANDOVER_SEC = 14.80 s`,
+/// matching live detach at `anim_t = 15.28 s` in `oracle_v2/claptrap_props_and_path.json` right as
+/// `p1.init` bootup triggers).
+pub const CLAPTRAP_ECHO_HANDOVER_DETACH_SEC: f32 = 14.80;
+
+/// Cooked Eye-Rip Matinee (`InterpData_11`) `ToggleEyeOff` (`8.20 s` Matinee time -> `7.70 s` into
+/// the `0.50 s`-offset `EyeRip` animation track) when Knuckle Dragger rips Claptrap's eye out and
+/// begins holding it in his left hand (`lFinger43`, confirmed live in `ORACLE-LIVE-2`).
+pub const KD_EYE_RIP_HOLD_START_SEC: f32 = 7.70;
+
+/// Precomposes a [`StoryHeldPropAsset`]'s cooked `StaticMeshComponent` transform (`Translation`,
+/// `Rotation`, `Scale`) followed by its `SkeletalMeshSocket` / `InterpActor.Relative*` transform
+/// (`RelativeLocation`, `RelativeRotation`, `RelativeScale`) into a single UE3 row-vector [`Affine`]
+/// in parent-bone local space (`component_affine.then(&socket_affine)`).
+pub fn held_prop_local_in_bone_affine(prop: &StoryHeldPropAsset) -> Option<Affine> {
+    if !prop.component_translation.iter().all(|c| c.is_finite())
+        || !prop.component_scale.iter().all(|c| c.is_finite())
+        || !prop.socket_location.iter().all(|c| c.is_finite())
+        || !prop.socket_scale.iter().all(|c| c.is_finite())
+    {
+        return None;
+    }
+    let comp_place = Placement::new(
+        prop.component_translation,
+        Rotator::new(
+            prop.component_rotation_ru[0],
+            prop.component_rotation_ru[1],
+            prop.component_rotation_ru[2],
+        ),
+        1.0,
+        prop.component_scale,
+    );
+    let sock_place = Placement::new(
+        prop.socket_location,
+        Rotator::new(
+            prop.socket_rotation_ru[0],
+            prop.socket_rotation_ru[1],
+            prop.socket_rotation_ru[2],
+        ),
+        1.0,
+        prop.socket_scale,
+    );
+    let comp_aff = comp_place.affine()?;
+    let sock_aff = sock_place.affine()?;
+    let combined = comp_aff.then(&sock_aff);
+    combined.is_finite().then_some(combined)
+}
+
+/// Computes the engine-space world matrix placing a rigid bone-attached 3D prop on an animated
+/// story actor: `actor_world_mat * (prop_local_in_bone.then(bone_model_affine)).to_engine()`.
+pub fn compute_held_prop_world_matrix(
+    actor_world_mat: &Mat4,
+    bone_model_affine: &Affine,
+    prop_local_in_bone: &Affine,
+) -> Option<Mat4> {
+    if !actor_world_mat.is_finite()
+        || !bone_model_affine.is_finite()
+        || !prop_local_in_bone.is_finite()
+    {
+        return None;
+    }
+    let prop_in_actor = prop_local_in_bone.then(bone_model_affine);
+    if !prop_in_actor.is_finite() {
+        return None;
+    }
+    let world = actor_world_mat.mul(&prop_in_actor.to_engine());
+    world.is_finite().then_some(world)
+}
+
+/// Automatically infers which cooked 3D rigid prop (`Shovel`, `EchoDevice`, `ClaptrapEye`, or
+/// `None`) a [`StoryActorDrawInstance`] should hold when no explicit per-actor override is set.
+/// Works out-of-the-box with untouched `play/drawer.rs` callers while preserving exact cooked
+/// attachment windows (`Shovel` on Act 1 `IntroDig < 22.75 s`, `EchoDevice` on Act 2
+/// `IntroSpeech 12.60..15.28 s`, `ClaptrapEye` on Knuckle Dragger `EyeRip >= 8.20 s` and live
+/// combat while `claptrap_blinded`; combat hand carry is **UNVERIFIED**).
+pub fn infer_story_actor_held_prop(
+    inst: &StoryActorDrawInstance,
+    claptrap_blinded: bool,
+) -> StoryHeldPropKind {
+    let t = if inst.anim_time_sec.is_finite() && inst.anim_time_sec >= 0.0 {
+        inst.anim_time_sec
+    } else {
+        0.0
+    };
+    match inst.archetype {
+        StoryActorArchetype::Claptrap => match inst.anim_role {
+            StoryAnimRole::IntroDig if t < CLAPTRAP_SHOVEL_DETACH_SEC => StoryHeldPropKind::Shovel,
+            StoryAnimRole::IntroSpeech
+                if (CLAPTRAP_ECHO_PICKUP_VISIBLE_START_SEC..CLAPTRAP_ECHO_HANDOVER_DETACH_SEC)
+                    .contains(&t) =>
+            {
+                StoryHeldPropKind::EchoDevice
+            }
+            _ => StoryHeldPropKind::None,
+        },
+        StoryActorArchetype::BossKnuckleDragger => match inst.anim_role {
+            StoryAnimRole::EyeRip if t >= KD_EYE_RIP_HOLD_START_SEC => {
+                StoryHeldPropKind::ClaptrapEye
+            }
+            StoryAnimRole::Death | StoryAnimRole::TitleCard | StoryAnimRole::EyeRip => {
+                StoryHeldPropKind::None
+            }
+            _ if claptrap_blinded || inst.id == "knuckle_dragger" => {
+                StoryHeldPropKind::ClaptrapEye
+            }
+            _ => StoryHeldPropKind::None,
+        },
+        _ => StoryHeldPropKind::None,
+    }
+}
+
+/// CPU template for one rigid 3D bone-attached prop uploaded lazily alongside a
+/// [`StoryActorTemplate`] (reuses [`SkinnedSharedPipelines`] with a single identity bone).
+struct HeldPropTemplate {
+    kind: StoryHeldPropKind,
+    bone_index: usize,
+    local_in_bone: Affine,
+    mesh: SkeletalMesh,
+    normals: Vec<[f32; 3]>,
+    material_diffuses: Vec<Option<GpuTexture>>,
+    material_normals: Vec<Option<GpuTexture>>,
+    fallback_color: [f32; 3],
+}
+
+impl HeldPropTemplate {
+    fn from_asset(archetype: StoryActorArchetype, asset: StoryHeldPropAsset) -> Option<Self> {
+        if asset.mesh.vertices.is_empty() || asset.mesh.bones.is_empty() {
+            return None;
+        }
+        let local_in_bone = held_prop_local_in_bone_affine(&asset)?;
+        let normals = bind_normals(&asset.mesh);
+        let prefix = format!("{}_{:?}", archetype.display_name(), asset.kind);
+        let material_diffuses = convert_rgba_slots_to_gpu(
+            &prefix,
+            "dif",
+            asset.material_diffuses,
+            STORY_ACTOR_MIP_CAP,
+        );
+        let material_normals = convert_rgba_slots_to_gpu(
+            &prefix,
+            "nrm",
+            asset.material_normals,
+            STORY_ACTOR_MIP_CAP,
+        );
+        let fallback_color = match asset.kind {
+            StoryHeldPropKind::Shovel => [0.36, 0.32, 0.28],
+            StoryHeldPropKind::EchoDevice => [0.24, 0.32, 0.38],
+            StoryHeldPropKind::ClaptrapEye => [0.12, 0.52, 0.68],
+            _ => [0.45, 0.45, 0.45],
+        };
+        Some(Self {
+            kind: asset.kind,
+            bone_index: asset.bone_index,
+            local_in_bone,
+            mesh: asset.mesh,
+            normals,
+            material_diffuses,
+            material_normals,
+            fallback_color,
+        })
+    }
+
+    fn build_skinned_slot(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        shared: Arc<SkinnedSharedPipelines>,
+    ) -> Result<SkinnedMesh, String> {
+        let count = self
+            .mesh
+            .sections
+            .iter()
+            .map(|s| s.material.saturating_add(1))
+            .max()
+            .unwrap_or(0)
+            .max(self.mesh.materials.len())
+            .max(1);
+        let specs: Vec<SkinnedMaterialSpec> = (0..count)
+            .map(|i| {
+                let mat_name = self.mesh.materials.get(i).map(String::as_str).unwrap_or("");
+                let lower = mat_name.to_ascii_lowercase();
+                let emissive_color = if self.kind == StoryHeldPropKind::ClaptrapEye
+                    && (lower.contains("lens") || lower.contains("eye"))
+                {
+                    // Subtle cyan optic glint on Claptrap's ripped-out eye in Knuckle Dragger's hand (**UNVERIFIED**).
+                    [0.05, 0.65, 0.95]
+                } else {
+                    [0.0, 0.0, 0.0]
+                };
+                SkinnedMaterialSpec {
+                    base: SkinnedMaterialInput {
+                        emissive_color,
+                        color_fallback: self.fallback_color,
+                        alpha_clip: None,
+                        ..SkinnedMaterialInput::default()
+                    },
+                    gpu_diffuse: self.material_diffuses.get(i).and_then(Clone::clone),
+                    gpu_normal: self.material_normals.get(i).and_then(Clone::clone),
+                    ink_strength: STORY_ACTOR_INK_STRENGTH,
+                    rim_strength: STORY_ACTOR_RIM_STRENGTH,
+                    specular_intensity: STORY_ACTOR_SPECULAR_INTENSITY,
+                    specular_power: STORY_ACTOR_SPECULAR_POWER,
+                    ..SkinnedMaterialSpec::default()
+                }
+            })
+            .collect();
+        SkinnedMesh::new_with_shared_pipelines_and_mip_cap(
+            device,
+            queue,
+            shared,
+            &self.mesh,
+            Some(&self.normals),
+            &specs,
+            Some(STORY_ACTOR_MIP_CAP),
+        )
+    }
+}
+
 /// CPU template built once per loaded [`StoryActorArchetype`] after dropping raw full-res RGBA bytes.
 struct StoryActorTemplate {
     shadow_bounds: ShadowBounds,
@@ -2047,6 +2279,7 @@ struct StoryActorTemplate {
     /// (`bind_bone_min_z - ground_offset_z_uu`; **UNVERIFIED** host helper).
     foot_clearance_below_lowest_bone_uu: f32,
     clips: DetMap<StoryAnimRole, BoundClip>,
+    held_props: Vec<HeldPropTemplate>,
     ground_offset_z_uu: f32,
     default_scale: f32,
     fallback_color: [f32; 3],
@@ -2266,6 +2499,7 @@ impl StoryActorTemplate {
             Vec::new(),
             Vec::new(),
             clips,
+            Vec::new(),
             ground_offset_z_uu,
         )
     }
@@ -2280,6 +2514,7 @@ impl StoryActorTemplate {
         material_masks_rgba: Vec<Option<(u32, u32, Vec<u8>)>>,
         material_creature_colors: Vec<Option<StoryCreatureMaterialColors>>,
         mut clips: DetMap<StoryAnimRole, BoundClip>,
+        held_prop_assets: Vec<StoryHeldPropAsset>,
         ground_offset_z_uu: f32,
     ) -> Option<Self> {
         if mesh.vertices.is_empty() || mesh.bones.is_empty() || mesh.bones.len() > MAX_BONES {
@@ -2391,6 +2626,11 @@ impl StoryActorTemplate {
         } else {
             1.0
         };
+        let held_props: Vec<HeldPropTemplate> = held_prop_assets
+            .into_iter()
+            .filter(|p| p.bone_index < skeleton.bone_count())
+            .filter_map(|p| HeldPropTemplate::from_asset(archetype, p))
+            .collect();
         Some(Self {
             shadow_bounds,
             archetype,
@@ -2409,10 +2649,15 @@ impl StoryActorTemplate {
             bind_bone_center_xy,
             foot_clearance_below_lowest_bone_uu,
             clips,
+            held_props,
             ground_offset_z_uu: safe_ground,
             default_scale,
             fallback_color: story_actor_fallback_color(archetype),
         })
+    }
+
+    fn held_prop(&self, kind: StoryHeldPropKind) -> Option<&HeldPropTemplate> {
+        self.held_props.iter().find(|p| p.kind == kind)
     }
 
     fn material_slot_count(&self) -> usize {
@@ -2634,11 +2879,12 @@ struct StoryActorRuntimeState {
     last_seen_frame: u64,
 }
 
-/// CPU-evaluated per-frame actor pose, skin palette, and projected ground shadow.
+/// CPU-evaluated per-frame actor pose, skin palette, bone model affines, and projected ground shadow.
 struct EvaluatedStoryActor {
     world_mat: Mat4,
     effective_scale: f32,
     palette: Vec<Mat4>,
+    bone_models: Vec<Affine>,
     ground_shadow: Option<crate::vfx::GroundShadowVisual>,
 }
 
@@ -2896,6 +3142,7 @@ fn evaluate_actor_frame_cpu(
         world_mat,
         effective_scale,
         palette,
+        bone_models: final_pose.model,
         ground_shadow,
     })
 }
@@ -2911,7 +3158,9 @@ pub struct StoryActorLayer {
     templates: DetMap<StoryActorArchetype, StoryActorTemplate>,
     shared_pipelines: Option<Arc<SkinnedSharedPipelines>>,
     pools: DetMap<StoryActorArchetype, Vec<SkinnedMesh>>,
+    prop_pools: DetMap<(StoryActorArchetype, StoryHeldPropKind), Vec<SkinnedMesh>>,
     active_draws: Vec<(StoryActorArchetype, usize)>,
+    active_prop_draws: Vec<(StoryActorArchetype, StoryHeldPropKind, usize)>,
     active_glow_flares: Vec<crate::vfx::GlowFlareVisual>,
     active_ground_shadows: Vec<crate::vfx::GroundShadowVisual>,
     /// Per-instance cross-fade, Claptrap wheel spin, and grounded floor-Z tracking keyed by
@@ -2920,9 +3169,12 @@ pub struct StoryActorLayer {
     /// Optional explicit per-actor grounded floor-Z overrides (uu) supplied by integration callers
     /// for Matinee / elevated actors (**UNVERIFIED** host shadow calibration).
     ground_z_overrides: DetMap<String, f32>,
+    /// Optional explicit per-actor 3D held prop overrides (`None` value hides automatic prop).
+    held_prop_overrides: DetMap<String, StoryHeldPropKind>,
     /// Monotonic prepare-pass counter used to prune stale `actor_states` entries.
     frame_counter: u64,
-    /// True while Claptrap's eye is missing during Chapter 1's `BLINDSIDED` beat (`ToggleEyeOff`).
+    /// True while Claptrap's eye is missing during Chapter 1's `BLINDSIDED` beat and Chapter 2
+    /// `SouthernShelf_P` prior to Sir Hammerlock's eye repair (`ToggleEyeOff`).
     claptrap_blinded: bool,
     /// Last applied eye-hidden material state for Claptrap's cached GPU pool slot.
     last_claptrap_eye_hidden: bool,
@@ -2943,15 +3195,34 @@ impl StoryActorLayer {
             templates: DetMap::new(),
             shared_pipelines: None,
             pools: DetMap::new(),
+            prop_pools: DetMap::new(),
             active_draws: Vec::new(),
+            active_prop_draws: Vec::new(),
             active_glow_flares: Vec::new(),
             active_ground_shadows: Vec::new(),
             actor_states: DetMap::new(),
             ground_z_overrides: DetMap::new(),
+            held_prop_overrides: DetMap::new(),
             frame_counter: 0,
             claptrap_blinded: false,
             last_claptrap_eye_hidden: false,
         }
+    }
+
+    /// Sets an explicit 3D held prop override for `actor_id` (`StoryHeldPropKind::None` forces no
+    /// prop; call [`Self::clear_actor_held_prop`] to return to automatic inference).
+    pub fn set_actor_held_prop(&mut self, actor_id: impl Into<String>, prop: StoryHeldPropKind) {
+        self.held_prop_overrides.insert(actor_id.into(), prop);
+    }
+
+    /// Removes any explicit 3D held prop override for `actor_id`, restoring automatic inference.
+    pub fn clear_actor_held_prop(&mut self, actor_id: &str) {
+        self.held_prop_overrides.remove(actor_id);
+    }
+
+    /// Number of bone-attached 3D held props prepared for [`Self::draw`] on the current frame.
+    pub fn active_held_prop_draw_count(&self) -> usize {
+        self.active_prop_draws.len()
     }
 
     /// Updates whether Claptrap is currently blinded (`BLINDSIDED` beat), suppressing his cyan iris
@@ -3053,11 +3324,13 @@ impl StoryActorLayer {
                 asset.material_masks,
                 asset.material_creature_colors,
                 clips,
+                asset.held_props,
                 asset.ground_offset_z_uu,
             ) {
                 self.templates.insert(archetype, template);
                 // Drop stale GPU slots if an archetype was reloaded.
                 self.pools.remove(&archetype);
+                self.prop_pools.retain(|(arch, _), _| *arch != archetype);
             }
         }
     }
@@ -3269,6 +3542,7 @@ impl StoryActorLayer {
         F: FnMut(&StoryActorDrawInstance, [f32; 2]) -> Option<f32>,
     {
         self.active_draws.clear();
+        self.active_prop_draws.clear();
         self.active_glow_flares.clear();
         self.active_ground_shadows.clear();
         self.poll_background_load();
@@ -3288,6 +3562,7 @@ impl StoryActorLayer {
                 scene_format,
             )));
             self.pools.clear();
+            self.prop_pools.clear();
         }
         let shared = Arc::clone(
             self.shared_pipelines
@@ -3307,6 +3582,8 @@ impl StoryActorLayer {
             self.collect_grounded_refs(instances, &selected_indices, &mut ground_z_fn);
 
         let mut used_slots: DetMap<StoryActorArchetype, usize> = DetMap::new();
+        let mut used_prop_slots: DetMap<(StoryActorArchetype, StoryHeldPropKind), usize> =
+            DetMap::new();
 
         for idx in selected_indices {
             let inst = &instances[idx];
@@ -3347,7 +3624,9 @@ impl StoryActorLayer {
                     || matches!(
                         inst.anim_role,
                         StoryAnimRole::BlindIdle | StoryAnimRole::BlindMove
-                    ));
+                    )
+                    || (inst.anim_role == StoryAnimRole::EyeRipVictim
+                        && inst.anim_time_sec >= KD_EYE_RIP_HOLD_START_SEC));
             if inst.archetype == StoryActorArchetype::Claptrap
                 && claptrap_eye_hidden != self.last_claptrap_eye_hidden
             {
@@ -3413,6 +3692,52 @@ impl StoryActorLayer {
                 self.active_ground_shadows.push(shadow);
             }
 
+            // Prepare any active bone-attached rigid 3D hand/socket prop (`Shovel`, `EchoDevice`,
+            // `ClaptrapEye`) directly on the evaluated parent bone so `StoryActorLayer::draw`
+            // renders it automatically with zero extra wiring in `play/drawer.rs`.
+            let any_claptrap_blind = self.claptrap_blinded
+                || instances.iter().any(|i| {
+                    i.visible
+                        && i.archetype == StoryActorArchetype::Claptrap
+                        && (matches!(i.anim_role, StoryAnimRole::BlindIdle | StoryAnimRole::BlindMove)
+                            || (i.anim_role == StoryAnimRole::EyeRipVictim
+                                && i.anim_time_sec >= KD_EYE_RIP_HOLD_START_SEC))
+                });
+            let desired_prop = self
+                .held_prop_overrides
+                .get(&inst.id)
+                .copied()
+                .unwrap_or_else(|| infer_story_actor_held_prop(inst, any_claptrap_blind));
+            if desired_prop != StoryHeldPropKind::None
+                && let Some(prop_tpl) = template.held_prop(desired_prop)
+                && let Some(bone_model) = eval.bone_models.get(prop_tpl.bone_index)
+                && let Some(prop_world_mat) =
+                    compute_held_prop_world_matrix(&world_mat, bone_model, &prop_tpl.local_in_bone)
+            {
+                let prop_key = (inst.archetype, desired_prop);
+                let prop_slot_idx = *used_prop_slots.get(&prop_key).unwrap_or(&0);
+                if prop_slot_idx < MAX_SLOTS_PER_ARCHETYPE {
+                    let prop_pool = self.prop_pools.entry(prop_key).or_default();
+                    if prop_pool.len() <= prop_slot_idx
+                        && let Ok(new_prop_slot) =
+                            prop_tpl.build_skinned_slot(device, queue, Arc::clone(&shared))
+                    {
+                        prop_pool.push(new_prop_slot);
+                    }
+                    if let Some(prop_slot) = prop_pool.get_mut(prop_slot_idx)
+                        && prop_slot
+                            .skin(queue, encoder, &[Mat4::IDENTITY], &prop_world_mat)
+                            .is_ok()
+                    {
+                        prop_slot.set_foot_grounding(None);
+                        prop_slot.set_story_actor_view(queue, vp, &inst_lighting);
+                        used_prop_slots.insert(prop_key, prop_slot_idx + 1);
+                        self.active_prop_draws
+                            .push((inst.archetype, desired_prop, prop_slot_idx));
+                    }
+                }
+            }
+
             *used_slots.entry(inst.archetype).or_insert(0) = slot_idx + 1;
             self.active_draws.push((inst.archetype, slot_idx));
         }
@@ -3432,12 +3757,21 @@ impl StoryActorLayer {
         &self.active_ground_shadows
     }
 
-    /// Draws every story actor prepared during the most recent [`Self::prepare`] call into the
-    /// scene render pass.
+    /// Draws every story actor (and its bone-attached 3D held props) prepared during the most
+    /// recent [`Self::prepare`] call into the scene render pass.
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
         for &(archetype, slot_idx) in &self.active_draws {
             if let Some(slot) = self.pools.get(&archetype).and_then(|p| p.get(slot_idx)) {
                 slot.draw_in(pass);
+            }
+        }
+        for &(archetype, prop_kind, prop_slot_idx) in &self.active_prop_draws {
+            if let Some(prop_slot) = self
+                .prop_pools
+                .get(&(archetype, prop_kind))
+                .and_then(|p| p.get(prop_slot_idx))
+            {
+                prop_slot.draw_in(pass);
             }
         }
     }
@@ -5001,6 +5335,7 @@ mod tests {
                 asset.material_masks.clone(),
                 asset.material_creature_colors.clone(),
                 clips,
+                asset.held_props.clone(),
                 asset.ground_offset_z_uu,
             )
             .unwrap_or_else(|| panic!("[{arch:?}] StoryActorTemplate::from_full_parts returned None"));
@@ -5544,6 +5879,7 @@ mod tests {
             vec![Some((2, 2, msk4))],
             vec![Some(colors)],
             DetMap::new(),
+            Vec::new(),
             0.0,
         )
         .expect("template builds");
@@ -6473,5 +6809,134 @@ mod tests {
             ct_min_z >= -5.0 && ct_min_z <= 5.0 && ct_max_z >= 145.0,
             "Claptrap BlindIdle must stand upright grounded on wheel, got Z={ct_min_z:?}..{ct_max_z:?}"
         );
+    }
+
+    #[test]
+    fn held_prop_bone_socket_transform_composes_and_infers_lifecycle_cleanly() {
+        // 1. Verify exact component -> socket -> bone -> actor world matrix composition.
+        let bone_model = Affine {
+            rows: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            translation: [10.0, 20.0, 30.0],
+        };
+        let prop_local = Affine {
+            rows: [[0.5, 0.0, 0.0], [0.0, 0.5, 0.0], [0.0, 0.0, 0.5]],
+            translation: [4.0, -2.0, 6.0],
+        };
+        let actor_world = story_actor_world_matrix([100.0, 200.0, 50.0], 0.0, 1.0, 0.0)
+            .expect("actor world mat");
+        let prop_world = compute_held_prop_world_matrix(&actor_world, &bone_model, &prop_local)
+            .expect("prop world mat");
+        // Origin of prop lands at actor(100,200,50) + bone(10,20,30) + local(4,-2,6) = (114,218,86).
+        let origin = prop_world.apply([0.0, 0.0, 0.0, 1.0]);
+        assert!((origin[0] - 114.0).abs() < 1e-4, "got {origin:?}");
+        assert!((origin[1] - 218.0).abs() < 1e-4, "got {origin:?}");
+        assert!((origin[2] - 86.0).abs() < 1e-4, "got {origin:?}");
+        // Point (2,0,0) in prop local space scales by 0.5 -> +1 along X -> (115, 218, 86).
+        let tip = prop_world.apply([2.0, 0.0, 0.0, 1.0]);
+        assert!((tip[0] - 115.0).abs() < 1e-4, "got {tip:?}");
+        assert!((tip[1] - 218.0).abs() < 1e-4, "got {tip:?}");
+        assert!((tip[2] - 86.0).abs() < 1e-4, "got {tip:?}");
+
+        // Non-finite inputs must be rejected strictly.
+        let bad_bone = Affine {
+            rows: bone_model.rows,
+            translation: [f64::NAN, 0.0, 0.0],
+        };
+        assert!(compute_held_prop_world_matrix(&actor_world, &bad_bone, &prop_local).is_none());
+
+        // 2. Verify automatic prop inference lifecycle for Claptrap & Knuckle Dragger.
+        let mut ct = StoryActorDrawInstance::new(
+            "claptrap",
+            StoryActorArchetype::Claptrap,
+            [0.0; 3],
+            0.0,
+        );
+        ct.anim_role = StoryAnimRole::IntroDig;
+        ct.anim_time_sec = 5.0;
+        assert_eq!(infer_story_actor_held_prop(&ct, false), StoryHeldPropKind::Shovel);
+        ct.anim_time_sec = CLAPTRAP_SHOVEL_DETACH_SEC;
+        assert_eq!(infer_story_actor_held_prop(&ct, false), StoryHeldPropKind::None);
+
+        ct.anim_role = StoryAnimRole::IntroSpeech;
+        ct.anim_time_sec = 6.0;
+        assert_eq!(infer_story_actor_held_prop(&ct, false), StoryHeldPropKind::None);
+        ct.anim_time_sec = 13.5;
+        assert_eq!(
+            infer_story_actor_held_prop(&ct, false),
+            StoryHeldPropKind::EchoDevice
+        );
+        ct.anim_time_sec = CLAPTRAP_ECHO_HANDOVER_DETACH_SEC;
+        assert_eq!(infer_story_actor_held_prop(&ct, false), StoryHeldPropKind::None);
+
+        let mut kd = StoryActorDrawInstance::new(
+            "eye_rip_knuckle_dragger_prop",
+            StoryActorArchetype::BossKnuckleDragger,
+            [0.0; 3],
+            0.0,
+        );
+        kd.anim_role = StoryAnimRole::EyeRip;
+        kd.anim_time_sec = KD_EYE_RIP_HOLD_START_SEC - 0.2;
+        assert_eq!(infer_story_actor_held_prop(&kd, false), StoryHeldPropKind::None);
+        kd.anim_time_sec = KD_EYE_RIP_HOLD_START_SEC;
+        assert_eq!(
+            infer_story_actor_held_prop(&kd, true),
+            StoryHeldPropKind::ClaptrapEye
+        );
+        kd.anim_role = StoryAnimRole::Move;
+        assert_eq!(
+            infer_story_actor_held_prop(&kd, true),
+            StoryHeldPropKind::ClaptrapEye
+        );
+        kd.anim_role = StoryAnimRole::Death;
+        assert_eq!(infer_story_actor_held_prop(&kd, true), StoryHeldPropKind::None);
+        kd.anim_role = StoryAnimRole::Move;
+        assert_eq!(infer_story_actor_held_prop(&kd, false), StoryHeldPropKind::None);
+        kd.id = "knuckle_dragger".to_string();
+        assert_eq!(
+            infer_story_actor_held_prop(&kd, false),
+            StoryHeldPropKind::ClaptrapEye
+        );
+    }
+
+    #[test]
+    fn blind_claptrap_suppresses_eye_emissive_while_keeping_antenna_beacon() {
+        let mesh = SkeletalMesh::new(
+            vec![
+                Bone::new("Bone_ROOT", None, BoneTransform::IDENTITY),
+                Bone::new("Bone_Body", Some(0), BoneTransform::IDENTITY),
+                Bone::new("Bone_AntennaC", Some(1), BoneTransform::IDENTITY),
+            ],
+            vec![
+                SkinVertex::new([0.0, 0.0, 0.0], [0.0, 0.0], 0, vec![Influence::new(1, 1.0)]),
+                SkinVertex::new([10.0, 0.0, 0.0], [1.0, 0.0], 1, vec![Influence::new(1, 1.0)]),
+                SkinVertex::new([0.0, 0.0, 50.0], [0.0, 1.0], 2, vec![Influence::new(2, 1.0)]),
+            ],
+            vec![0, 1, 2],
+            vec![
+                SkinSection::new(0, 0, 1),
+                SkinSection::new(1, 0, 1),
+            ],
+            vec![
+                "Mati_ClapTrapBody".to_string(),
+                "Mati_ClapTrapLensScripted".to_string(),
+            ],
+        );
+        let tpl = StoryActorTemplate::from_parts(
+            StoryActorArchetype::Claptrap,
+            mesh,
+            None,
+            Vec::new(),
+            DetMap::new(),
+            0.0,
+        )
+        .expect("synthetic Claptrap template");
+
+        let lit_specs = tpl.material_specs_with_claptrap_eye_hidden(false);
+        let blind_specs = tpl.material_specs_with_claptrap_eye_hidden(true);
+        // Slot 1 is `Mati_ClapTrapLensScripted`: lit when sighted, zero emissive when blinded.
+        assert!(lit_specs[1].base.emissive_color[2] > 0.1);
+        assert_eq!(blind_specs[1].base.emissive_color, [0.0, 0.0, 0.0]);
+        // Slot 2 is synthesized antenna beacon: stays lit even while blinded.
+        assert!(blind_specs[2].base.emissive_color[1] > 1.0);
     }
 }

@@ -7,9 +7,11 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 
 use ow_assets::mission_log::MissionLogBundle;
 use ow_assets::skill_tree::{SkillTreeBundle, VaultHunterId};
@@ -787,6 +789,424 @@ struct PendingBl2Pause {
 struct PendingBl2FastTravel {
     descriptor: MovieDescriptor,
     virtual_assets: BTreeMap<String, Vec<u8>>,
+}
+
+/// Secondary Scaleform UI menu slot that can be extracted off the main thread AFTER Frame 1
+/// is live (Wave 6 Lane W6-3, AI-assisted (Antigravity / Gemini 4 Neon)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BackgroundMenuKind {
+    StatusMenu,
+    Skills,
+    Map,
+    Missions,
+    Vendor,
+    Pause,
+    FastTravel,
+    Scope,
+}
+
+/// Extracted SWF/data payload delivered by a background menu extractor for one
+/// [`BackgroundMenuKind`] slot.
+#[derive(Debug)]
+pub enum BackgroundMenuPayload {
+    StatusMenu(StatusMenuSwfBundle),
+    Skills {
+        bundle: SkillTreeBundle,
+        player_level: u32,
+    },
+    Map(TacticalMapBundle),
+    Missions(MissionLogBundle),
+    Vendor(VendingMachineSwfBundle),
+    Pause(PauseMenuSwfBundle),
+    FastTravel(FastTravelSwfBundle),
+    Scope(ScopeSwfBundle),
+}
+
+/// Type-erased `Send + 'static` extractor closure for one secondary menu bundle.
+pub type MenuExtractorFn<T> = Box<dyn FnOnce() -> Result<T, String> + Send + 'static>;
+
+/// Pluggable secondary menu extractors handed to
+/// [`WindowedUiLayer::queue_background_menu_extractors`].
+///
+/// Frame 1 only needs `UI_HUD` (in `--play` mode) or `TitleMenusClik` (in `--front-end` mode);
+/// every secondary menu extractor in this struct runs in parallel on background worker threads
+/// after Frame 1 is live, with instant on-demand synchronous fallback if the player opens a menu
+/// before the background worker finishes it.
+#[derive(Default)]
+pub struct BackgroundMenuExtractors {
+    pub status_menu: Option<MenuExtractorFn<StatusMenuSwfBundle>>,
+    pub skills: Option<(u32, MenuExtractorFn<SkillTreeBundle>)>,
+    pub map: Option<MenuExtractorFn<TacticalMapBundle>>,
+    pub missions: Option<MenuExtractorFn<MissionLogBundle>>,
+    pub vendor: Option<MenuExtractorFn<VendingMachineSwfBundle>>,
+    pub pause: Option<MenuExtractorFn<PauseMenuSwfBundle>>,
+    pub fast_travel: Option<MenuExtractorFn<FastTravelSwfBundle>>,
+    pub scope: Option<MenuExtractorFn<ScopeSwfBundle>>,
+}
+
+impl BackgroundMenuExtractors {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_status_menu<F>(mut self, f: F) -> Self
+    where
+        F: FnOnce() -> Result<StatusMenuSwfBundle, String> + Send + 'static,
+    {
+        self.status_menu = Some(Box::new(f));
+        self
+    }
+
+    pub fn with_skills<F>(mut self, player_level: u32, f: F) -> Self
+    where
+        F: FnOnce() -> Result<SkillTreeBundle, String> + Send + 'static,
+    {
+        self.skills = Some((player_level.max(1), Box::new(f)));
+        self
+    }
+
+    pub fn with_map<F>(mut self, f: F) -> Self
+    where
+        F: FnOnce() -> Result<TacticalMapBundle, String> + Send + 'static,
+    {
+        self.map = Some(Box::new(f));
+        self
+    }
+
+    pub fn with_missions<F>(mut self, f: F) -> Self
+    where
+        F: FnOnce() -> Result<MissionLogBundle, String> + Send + 'static,
+    {
+        self.missions = Some(Box::new(f));
+        self
+    }
+
+    pub fn with_vendor<F>(mut self, f: F) -> Self
+    where
+        F: FnOnce() -> Result<VendingMachineSwfBundle, String> + Send + 'static,
+    {
+        self.vendor = Some(Box::new(f));
+        self
+    }
+
+    pub fn with_pause<F>(mut self, f: F) -> Self
+    where
+        F: FnOnce() -> Result<PauseMenuSwfBundle, String> + Send + 'static,
+    {
+        self.pause = Some(Box::new(f));
+        self
+    }
+
+    pub fn with_fast_travel<F>(mut self, f: F) -> Self
+    where
+        F: FnOnce() -> Result<FastTravelSwfBundle, String> + Send + 'static,
+    {
+        self.fast_travel = Some(Box::new(f));
+        self
+    }
+
+    pub fn with_scope<F>(mut self, f: F) -> Self
+    where
+        F: FnOnce() -> Result<ScopeSwfBundle, String> + Send + 'static,
+    {
+        self.scope = Some(Box::new(f));
+        self
+    }
+
+    pub fn len(&self) -> usize {
+        usize::from(self.status_menu.is_some())
+            + usize::from(self.skills.is_some())
+            + usize::from(self.map.is_some())
+            + usize::from(self.missions.is_some())
+            + usize::from(self.vendor.is_some())
+            + usize::from(self.pause.is_some())
+            + usize::from(self.fast_travel.is_some())
+            + usize::from(self.scope.is_some())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Configuration describing installed game directories for parallel background extraction of
+/// secondary BL2 Scaleform menus after Frame 1.
+#[derive(Debug, Clone)]
+pub struct BackgroundMenuExtractConfig {
+    pub install_root: PathBuf,
+    pub cooked_dir: PathBuf,
+    pub loc_dir: Option<PathBuf>,
+    pub map_name: String,
+    pub map_upk: Option<PathBuf>,
+    pub skill_level: u32,
+    pub include_status_menu: bool,
+    pub include_skills: bool,
+    pub include_map: bool,
+    pub include_missions: bool,
+    pub include_vendor: bool,
+    pub include_pause: bool,
+    pub include_fast_travel: bool,
+    pub include_scope: bool,
+}
+
+impl BackgroundMenuExtractConfig {
+    /// Builds a config for `--play` mode: Frame 1 only needs `UI_HUD`, while all 8 secondary
+    /// menus (`StatusMenu`, `Skills`, `Map`, `Missions`, `Vendor`, `Pause`, `FastTravel`, `Scope`)
+    /// extract in parallel on background worker threads.
+    pub fn for_play_mode(
+        install_root: PathBuf,
+        cooked_dir: PathBuf,
+        map_name: impl Into<String>,
+        map_upk: Option<PathBuf>,
+        skill_level: u32,
+    ) -> Self {
+        let loc_dir = cooked_dir
+            .parent()
+            .and_then(|parent| ow_core::install::resolve(parent, "Localization/INT").ok().flatten())
+            .filter(|dir| dir.is_dir());
+        let has_map_upk = map_upk.is_some();
+        Self {
+            install_root,
+            cooked_dir,
+            loc_dir,
+            map_name: map_name.into(),
+            map_upk,
+            skill_level: skill_level.max(1),
+            include_status_menu: true,
+            include_skills: true,
+            include_map: true,
+            include_missions: true,
+            include_vendor: true,
+            include_pause: true,
+            include_fast_travel: has_map_upk,
+            include_scope: true,
+        }
+    }
+
+    /// Builds a config for `--front-end` mode: Frame 1 only needs `TitleMenusClik`, while the
+    /// remaining secondary menus extract in the background.
+    pub fn for_front_end_mode(
+        install_root: PathBuf,
+        cooked_dir: PathBuf,
+        map_name: impl Into<String>,
+        map_upk: Option<PathBuf>,
+        skill_level: u32,
+    ) -> Self {
+        let mut cfg = Self::for_play_mode(install_root, cooked_dir, map_name, map_upk, skill_level);
+        cfg.include_pause = false;
+        cfg
+    }
+
+    pub fn with_loc_dir(mut self, loc_dir: Option<PathBuf>) -> Self {
+        self.loc_dir = loc_dir;
+        self
+    }
+
+    /// Converts this config into pluggable [`BackgroundMenuExtractors`] backed by `ow-assets`'s
+    /// disk-cached SWF bundle and metadata loaders.
+    pub fn into_extractors(self) -> BackgroundMenuExtractors {
+        let mut ex = BackgroundMenuExtractors::new();
+        if self.include_status_menu {
+            let cooked = self.cooked_dir.clone();
+            let loc = self.loc_dir.clone();
+            ex = ex.with_status_menu(move || {
+                ow_assets::swf_movie::convert_status_menu_bundle_with_loc(&cooked, loc.as_deref())
+                    .map_err(|e| e.to_string())
+            });
+        }
+        if self.include_skills {
+            let cooked = self.cooked_dir.clone();
+            let loc = self.loc_dir.clone();
+            let level = self.skill_level.max(1);
+            ex = ex.with_skills(level, move || {
+                ow_assets::skill_tree::extract_siren_skill_tree_bundle(&cooked, loc.as_deref())
+                    .map_err(|e| e.to_string())
+            });
+        }
+        if self.include_map {
+            let cooked = self.cooked_dir.clone();
+            let map = self.map_name.clone();
+            ex = ex.with_map(move || {
+                ow_assets::tactical_map::extract_tactical_map_bundle(&cooked, &map)
+                    .map_err(|e| e.to_string())
+            });
+        }
+        if self.include_missions {
+            let cooked = self.cooked_dir.clone();
+            let loc = self.loc_dir.clone();
+            ex = ex.with_missions(move || {
+                ow_assets::mission_log::extract_mission_log_bundle(&cooked, loc.as_deref())
+                    .map_err(|e| e.to_string())
+            });
+        }
+        if self.include_vendor {
+            let root = self.install_root.clone();
+            let map_upk = self.map_upk.clone();
+            ex = ex.with_vendor(move || {
+                ow_assets::swf_movie::prepare_vending_machine_swf_bundle(&root, map_upk.as_deref())
+                    .map_err(|e| e.to_string())
+            });
+        }
+        if self.include_pause {
+            let root = self.install_root.clone();
+            ex = ex.with_pause(move || {
+                ow_assets::swf_movie::prepare_pause_menu_swf_bundle(&root)
+                    .map_err(|e| e.to_string())
+            });
+        }
+        if self.include_fast_travel
+            && let Some(map_upk) = self.map_upk.clone()
+        {
+            let root = self.install_root.clone();
+            ex = ex.with_fast_travel(move || {
+                ow_assets::swf_movie::prepare_fast_travel_swf_bundle(&root, &map_upk)
+                    .map_err(|e| e.to_string())
+            });
+        }
+        if self.include_scope {
+            let root = self.install_root;
+            ex = ex.with_scope(move || {
+                ow_assets::swf_movie::prepare_scope_swf_bundle(&root).map_err(|e| e.to_string())
+            });
+        }
+        ex
+    }
+}
+
+/// Summary returned by [`WindowedUiLayer::poll_background_menu_loads`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BackgroundMenuPollReport {
+    /// Secondary menu kinds newly attached to dormant slots during this poll.
+    pub attached: Vec<BackgroundMenuKind>,
+    /// Secondary menu kinds whose extractor returned an error during this poll.
+    pub failed: Vec<(BackgroundMenuKind, String)>,
+    /// Number of background menu extractors still pending or in flight.
+    pub pending_remaining: usize,
+}
+
+type BoxedPayloadExtractor =
+    Box<dyn FnOnce() -> Result<BackgroundMenuPayload, String> + Send + 'static>;
+
+enum MenuJobState {
+    Pending(BoxedPayloadExtractor),
+    InProgress,
+    Ready(Result<BackgroundMenuPayload, String>),
+    Attached,
+}
+
+struct MenuJobSlot {
+    state: Mutex<MenuJobState>,
+    condvar: Condvar,
+}
+
+struct MenuJobPanicGuard<'a> {
+    slot: &'a MenuJobSlot,
+    completed: bool,
+}
+
+impl Drop for MenuJobPanicGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            let mut guard = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(*guard, MenuJobState::InProgress) {
+                *guard = MenuJobState::Ready(Err("background menu extractor panicked".to_string()));
+                self.slot.condvar.notify_all();
+            }
+        }
+    }
+}
+
+impl MenuJobSlot {
+    fn new(extractor: BoxedPayloadExtractor) -> Self {
+        Self {
+            state: Mutex::new(MenuJobState::Pending(extractor)),
+            condvar: Condvar::new(),
+        }
+    }
+
+    /// Claims a `Pending` extractor for execution by either a background worker or an on-demand
+    /// main-thread fallback. Returns `None` if already claimed, finished, or attached.
+    fn try_claim(&self) -> Option<BoxedPayloadExtractor> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*guard, MenuJobState::Pending(_)) {
+            let prev = std::mem::replace(&mut *guard, MenuJobState::InProgress);
+            if let MenuJobState::Pending(f) = prev {
+                return Some(f);
+            }
+        }
+        None
+    }
+
+    /// Executes `extractor` outside the slot lock with panic protection, stores the result,
+    /// and notifies any on-demand waiter.
+    fn run_claimed(&self, extractor: BoxedPayloadExtractor) {
+        let mut panic_guard = MenuJobPanicGuard {
+            slot: self,
+            completed: false,
+        };
+        let result = extractor();
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = MenuJobState::Ready(result);
+        panic_guard.completed = true;
+        self.condvar.notify_all();
+    }
+
+    /// Non-blocking take of a completed `Ready` result.
+    fn try_take_ready(&self) -> Option<Result<BackgroundMenuPayload, String>> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*guard, MenuJobState::Ready(_)) {
+            let prev = std::mem::replace(&mut *guard, MenuJobState::Attached);
+            if let MenuJobState::Ready(res) = prev {
+                return Some(res);
+            }
+        }
+        None
+    }
+
+    /// Ensures this single slot has completed:
+    /// - If still `Pending`, claims and runs it synchronously right now (zero wait for other slots).
+    /// - If `InProgress` on a background worker, waits only on this slot's condvar.
+    /// - If `Ready`, takes the result immediately.
+    /// - If already `Attached`, returns `None`.
+    fn run_or_wait_take(&self) -> Option<Result<BackgroundMenuPayload, String>> {
+        if let Some(extractor) = self.try_claim() {
+            let mut panic_guard = MenuJobPanicGuard {
+                slot: self,
+                completed: false,
+            };
+            let result = extractor();
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = MenuJobState::Attached;
+            panic_guard.completed = true;
+            self.condvar.notify_all();
+            return Some(result);
+        }
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while matches!(*guard, MenuJobState::InProgress) {
+            guard = self.condvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        if matches!(*guard, MenuJobState::Ready(_)) {
+            let prev = std::mem::replace(&mut *guard, MenuJobState::Attached);
+            if let MenuJobState::Ready(res) = prev {
+                return Some(res);
+            }
+        }
+        None
+    }
+}
+
+struct BackgroundMenuState {
+    slots: BTreeMap<BackgroundMenuKind, Arc<MenuJobSlot>>,
+    ready_rx: mpsc::Receiver<BackgroundMenuKind>,
+    pending_kinds: BTreeSet<BackgroundMenuKind>,
+    cancelled: Arc<AtomicBool>,
+    _worker_handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for BackgroundMenuState {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
 }
 
 /// Structured outcome returned by [`WindowedUiLayer::handle_status_tab_click_outcome`].
@@ -1815,11 +2235,17 @@ impl HudTextureCache {
 /// (`LoadOp::Load` premultiplied-alpha pass over the 3D scene).
 pub struct WindowedUiLayer {
     compositor: Option<UiCompositor>,
+    device: Option<wgpu::Device>,
     queue: Option<wgpu::Queue>,
     target_format: Option<wgpu::TextureFormat>,
     titlecard_renderer: Option<TitleCardTextureRenderer>,
     last_boss_card_used_cooked: bool,
     player: Option<RuffleMoviePlayer>,
+    background_menus: Option<BackgroundMenuState>,
+    background_menu_errors: BTreeMap<BackgroundMenuKind, String>,
+    stashed_bg_skills: Option<(SkillTreeBundle, u32)>,
+    stashed_bg_map: Option<TacticalMapBundle>,
+    stashed_bg_missions: Option<MissionLogBundle>,
     pending_movies: Vec<MovieDescriptor>,
     pending_bl2_hud: Option<PendingBl2Hud>,
     pending_hud_minimap: Option<HudMinimapMetadata>,
@@ -1930,11 +2356,17 @@ impl WindowedUiLayer {
     pub fn new() -> Self {
         Self {
             compositor: None,
+            device: None,
             queue: None,
             target_format: None,
             titlecard_renderer: None,
             last_boss_card_used_cooked: false,
             player: None,
+            background_menus: None,
+            background_menu_errors: BTreeMap::new(),
+            stashed_bg_skills: None,
+            stashed_bg_map: None,
+            stashed_bg_missions: None,
             pending_movies: Vec::new(),
             pending_bl2_hud: None,
             pending_hud_minimap: None,
@@ -2284,9 +2716,11 @@ impl WindowedUiLayer {
         self
     }
 
-    /// True when a native BL2 `UI_Scopes.Scopes` bundle is queued or loaded.
+    /// True when a native BL2 `UI_Scopes.Scopes` bundle is queued, extracting in background, or loaded.
     pub fn has_bl2_scope(&self) -> bool {
-        self.pending_bl2_scope.is_some() || self.bl2_scope.is_some()
+        self.pending_bl2_scope.is_some()
+            || self.bl2_scope.is_some()
+            || self.is_background_menu_pending(BackgroundMenuKind::Scope)
     }
 
     /// True when the native BL2 `UI_Scopes.Scopes` driver has booted and cached a scope texture.
@@ -2757,16 +3191,504 @@ impl WindowedUiLayer {
         self.bl2_fast_travel.as_ref()
     }
 
+    /// Queues parallel background extraction for secondary Scaleform menus (`StatusMenu`,
+    /// `Skills`, `Map`, `Missions`, `Vendor`, `Pause`, `FastTravel`, `Scope`) so Frame 1 never
+    /// blocks waiting on unopened menus (Wave 6 Lane W6-3, AI-assisted (Antigravity / Gemini 4 Neon)).
+    ///
+    /// Completed menus attach into their dormant slots via [`Self::poll_background_menu_loads`]
+    /// with zero main-thread stutter and zero Ruffle boot overhead until first open. If the player
+    /// opens any menu before its background worker finishes, [`Self::ensure_background_menu_ready`]
+    /// claims or awaits ONLY that single menu slot synchronously.
+    pub fn queue_background_menu_extractors(&mut self, extractors: BackgroundMenuExtractors) {
+        if extractors.is_empty() {
+            return;
+        }
+        // Drain any completed menus from an earlier batch before replacing the coordinator.
+        let _ = self.poll_background_menu_loads();
+        if let Some(prev) = self.background_menus.take() {
+            prev.cancelled.store(true, Ordering::Release);
+        }
+
+        // Ordered by likelihood of early player open (`StatusMenu` and `Pause` first).
+        let mut ordered_jobs: Vec<(BackgroundMenuKind, Arc<MenuJobSlot>)> = Vec::with_capacity(8);
+        let mut slots: BTreeMap<BackgroundMenuKind, Arc<MenuJobSlot>> = BTreeMap::new();
+        let mut pending_kinds: BTreeSet<BackgroundMenuKind> = BTreeSet::new();
+
+        let mut push_job = |kind: BackgroundMenuKind, f: BoxedPayloadExtractor| {
+            let slot = Arc::new(MenuJobSlot::new(f));
+            self.background_menu_errors.remove(&kind);
+            pending_kinds.insert(kind);
+            slots.insert(kind, Arc::clone(&slot));
+            ordered_jobs.push((kind, slot));
+        };
+
+        if let Some(f) = extractors.status_menu {
+            push_job(
+                BackgroundMenuKind::StatusMenu,
+                Box::new(move || f().map(BackgroundMenuPayload::StatusMenu)),
+            );
+        }
+        if let Some(f) = extractors.pause {
+            push_job(
+                BackgroundMenuKind::Pause,
+                Box::new(move || f().map(BackgroundMenuPayload::Pause)),
+            );
+        }
+        if let Some((player_level, f)) = extractors.skills {
+            push_job(
+                BackgroundMenuKind::Skills,
+                Box::new(move || {
+                    f().map(|bundle| BackgroundMenuPayload::Skills {
+                        bundle,
+                        player_level,
+                    })
+                }),
+            );
+        }
+        if let Some(f) = extractors.map {
+            push_job(
+                BackgroundMenuKind::Map,
+                Box::new(move || f().map(BackgroundMenuPayload::Map)),
+            );
+        }
+        if let Some(f) = extractors.missions {
+            push_job(
+                BackgroundMenuKind::Missions,
+                Box::new(move || f().map(BackgroundMenuPayload::Missions)),
+            );
+        }
+        if let Some(f) = extractors.vendor {
+            push_job(
+                BackgroundMenuKind::Vendor,
+                Box::new(move || f().map(BackgroundMenuPayload::Vendor)),
+            );
+        }
+        if let Some(f) = extractors.fast_travel {
+            push_job(
+                BackgroundMenuKind::FastTravel,
+                Box::new(move || f().map(BackgroundMenuPayload::FastTravel)),
+            );
+        }
+        if let Some(f) = extractors.scope {
+            push_job(
+                BackgroundMenuKind::Scope,
+                Box::new(move || f().map(BackgroundMenuPayload::Scope)),
+            );
+        }
+
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
+        let worker_count = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(1, 4)
+            .min(ordered_jobs.len());
+
+        let worker_handle = std::thread::Builder::new()
+            .name("ow-ui-bg-menus".to_string())
+            .spawn(move || {
+                let next_idx = AtomicUsize::new(0);
+                let jobs_ref = &ordered_jobs;
+                let tx_ref = &ready_tx;
+                let cancel_ref = &worker_cancelled;
+                std::thread::scope(|scope| {
+                    for _ in 0..worker_count {
+                        let idx_ref = &next_idx;
+                        scope.spawn(move || loop {
+                            if cancel_ref.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let idx = idx_ref.fetch_add(1, Ordering::Relaxed);
+                            if idx >= jobs_ref.len() {
+                                break;
+                            }
+                            let (kind, ref slot) = jobs_ref[idx];
+                            if let Some(extractor) = slot.try_claim() {
+                                slot.run_claimed(extractor);
+                                let _ = tx_ref.send(kind);
+                            }
+                        });
+                    }
+                });
+            })
+            .ok();
+
+        self.background_menus = Some(BackgroundMenuState {
+            slots,
+            ready_rx,
+            pending_kinds,
+            cancelled,
+            _worker_handle: worker_handle,
+        });
+    }
+
+    /// Builder variant of [`Self::queue_background_menu_extractors`].
+    pub fn with_background_menu_extractors(
+        mut self,
+        extractors: BackgroundMenuExtractors,
+    ) -> Self {
+        self.queue_background_menu_extractors(extractors);
+        self
+    }
+
+    /// Configures `cooked_dir` (when unset) and starts parallel background extraction for the
+    /// secondary menus selected by `config`.
+    pub fn queue_background_menu_config(&mut self, config: BackgroundMenuExtractConfig) {
+        if self.cooked_dir.is_none() {
+            self.cooked_dir = Some(config.cooked_dir.clone());
+        }
+        self.queue_background_menu_extractors(config.into_extractors());
+    }
+
+    /// Builder variant of [`Self::queue_background_menu_config`].
+    pub fn with_background_menu_config(mut self, config: BackgroundMenuExtractConfig) -> Self {
+        self.queue_background_menu_config(config);
+        self
+    }
+
+    /// Number of background menu extractors still queued or in flight.
+    pub fn background_menu_pending_count(&self) -> usize {
+        self.background_menus
+            .as_ref()
+            .map_or(0, |bg| bg.pending_kinds.len())
+    }
+
+    /// True when `kind` has an unfinished background extractor queued on this layer.
+    pub fn is_background_menu_pending(&self, kind: BackgroundMenuKind) -> bool {
+        self.background_menus
+            .as_ref()
+            .is_some_and(|bg| bg.pending_kinds.contains(&kind))
+    }
+
+    /// Last background extraction error recorded for `kind`, if its extractor failed.
+    pub fn background_menu_error(&self, kind: BackgroundMenuKind) -> Option<&str> {
+        self.background_menu_errors.get(&kind).map(String::as_str)
+    }
+
+    /// Applies a completed [`SkillTreeBundle`] into `self.status_tabs.skills` (preserving any
+    /// points already allocated by the player if they opened Skills before background delivery)
+    /// and queues the native Skills movie whenever `StatusMenu` base bytes are ready.
+    fn attach_background_skills(&mut self, bundle: SkillTreeBundle, player_level: u32) {
+        let existing_spent = self.status_tabs.skills.total_points_spent();
+        if existing_spent == 0 {
+            let level = player_level.max(self.status_tabs.skills.player_level()).max(1);
+            let prev_avail = self.status_tabs.skills.available_points();
+            let mut next = MayaSkillTreeState::from_skill_tree_bundle(&bundle, level);
+            if prev_avail > next.available_points() {
+                next.set_available_points(prev_avail);
+            }
+            self.status_tabs.skills = next;
+        }
+        if let (Some(swf_bytes), Some(base_assets)) = (
+            self.status_swf_bytes.as_ref(),
+            self.status_base_virtual_assets.as_ref(),
+        ) {
+            let mut merged = base_assets.clone();
+            merged.extend(bundle.virtual_assets.clone());
+            self.set_bl2_skills_movie(
+                MovieDescriptor::new("UI_StatusMenu/StatusMenu.swf", swf_bytes.clone()),
+                merged,
+                &bundle,
+            );
+        } else {
+            self.stashed_bg_skills = Some((bundle, player_level));
+        }
+    }
+
+    fn attach_background_map(&mut self, bundle: TacticalMapBundle) {
+        // Immediately hook HUD minimap metadata even if `StatusMenu` hasn't finished yet.
+        let minimap_meta = HudMinimapMetadata::from_bundle(&bundle);
+        if let Some(pending_hud) = self.pending_bl2_hud.as_mut() {
+            for (k, v) in &bundle.virtual_assets {
+                pending_hud
+                    .virtual_assets
+                    .entry(k.clone())
+                    .or_insert_with(|| v.clone());
+            }
+        }
+        if let Some(player) = self.player.as_mut() {
+            let _ = player.register_virtual_assets(bundle.virtual_assets.clone());
+        }
+        if let Some(driver) = self.bl2_hud.as_mut() {
+            driver.set_minimap_metadata(minimap_meta);
+            self.hud_cache.cadence.invalidate();
+        } else {
+            self.pending_hud_minimap = Some(minimap_meta);
+        }
+
+        if let (Some(swf_bytes), Some(base_assets)) = (
+            self.status_swf_bytes.as_ref(),
+            self.status_base_virtual_assets.as_ref(),
+        ) {
+            let mut merged = base_assets.clone();
+            merged.extend(bundle.virtual_assets.clone());
+            self.set_bl2_map_movie(
+                MovieDescriptor::new("UI_StatusMenu/StatusMenu.swf", swf_bytes.clone()),
+                merged,
+                &bundle,
+            );
+        } else {
+            self.stashed_bg_map = Some(bundle);
+        }
+    }
+
+    fn attach_background_missions(&mut self, bundle: MissionLogBundle) {
+        if let (Some(swf_bytes), Some(base_assets)) = (
+            self.status_swf_bytes.as_ref(),
+            self.status_base_virtual_assets.as_ref(),
+        ) {
+            self.set_bl2_missions_movie(
+                MovieDescriptor::new("UI_StatusMenu/StatusMenu.swf", swf_bytes.clone()),
+                base_assets.clone(),
+                bundle,
+            );
+        } else {
+            self.stashed_bg_missions = Some(bundle);
+        }
+    }
+
+    fn attach_background_payload(&mut self, payload: BackgroundMenuPayload) {
+        match payload {
+            BackgroundMenuPayload::StatusMenu(bundle) => {
+                let swf_bytes = bundle.status_menu_swf.clone();
+                let base_assets = bundle.virtual_assets.clone();
+                self.set_bl2_inventory(bundle);
+                if self.pending_bl2_challenges.is_none() && self.challenges_movie.is_none() {
+                    self.set_bl2_challenges_movie(
+                        MovieDescriptor::new("UI_StatusMenu/StatusMenu.swf", swf_bytes),
+                        base_assets,
+                    );
+                }
+                if let Some((skills_bundle, level)) = self.stashed_bg_skills.take() {
+                    self.attach_background_skills(skills_bundle, level);
+                }
+                if let Some(map_bundle) = self.stashed_bg_map.take() {
+                    self.attach_background_map(map_bundle);
+                }
+                if let Some(mission_bundle) = self.stashed_bg_missions.take() {
+                    self.attach_background_missions(mission_bundle);
+                }
+            }
+            BackgroundMenuPayload::Skills {
+                bundle,
+                player_level,
+            } => {
+                self.attach_background_skills(bundle, player_level);
+            }
+            BackgroundMenuPayload::Map(bundle) => {
+                self.attach_background_map(bundle);
+            }
+            BackgroundMenuPayload::Missions(bundle) => {
+                self.attach_background_missions(bundle);
+            }
+            BackgroundMenuPayload::Vendor(bundle) => {
+                self.queue_bl2_vendor_movie(
+                    MovieDescriptor::new(
+                        "UI_VendingMachine/VendingMachineInterface.swf",
+                        bundle.vending_swf,
+                    ),
+                    bundle.virtual_assets,
+                );
+            }
+            BackgroundMenuPayload::Pause(bundle) => {
+                self.queue_bl2_pause_movie(
+                    MovieDescriptor::new(
+                        "UI_FrontEnd_TitleMenusClik/TitleMenusClik.swf",
+                        bundle.pause_swf,
+                    ),
+                    bundle.virtual_assets,
+                );
+            }
+            BackgroundMenuPayload::FastTravel(bundle) => {
+                self.queue_bl2_fast_travel_movie(
+                    MovieDescriptor::new(
+                        "UI_FastTravelStation/FastTravelStation.swf",
+                        bundle.fast_travel_swf,
+                    ),
+                    bundle.virtual_assets,
+                );
+            }
+            BackgroundMenuPayload::Scope(bundle) => {
+                self.queue_bl2_scope_bundle(bundle);
+            }
+        }
+    }
+
+    /// Strictly non-blocking poll draining any secondary menu bundles finished by the background
+    /// worker threads and attaching them into their dormant slots (zero Ruffle boot cost).
+    pub fn poll_background_menu_loads(&mut self) -> BackgroundMenuPollReport {
+        let mut report = BackgroundMenuPollReport::default();
+        let mut completed: Vec<(BackgroundMenuKind, Result<BackgroundMenuPayload, String>)> =
+            Vec::new();
+        let mut all_done = false;
+
+        if let Some(bg) = self.background_menus.as_mut() {
+            while let Ok(kind) = bg.ready_rx.try_recv() {
+                if let Some(slot) = bg.slots.get(&kind)
+                    && let Some(res) = slot.try_take_ready()
+                {
+                    bg.pending_kinds.remove(&kind);
+                    completed.push((kind, res));
+                }
+            }
+            // Also check any slot that transitioned to `Ready` just before channel notification.
+            let remaining_snapshot: Vec<BackgroundMenuKind> =
+                bg.pending_kinds.iter().copied().collect();
+            for kind in remaining_snapshot {
+                if let Some(slot) = bg.slots.get(&kind)
+                    && let Some(res) = slot.try_take_ready()
+                {
+                    bg.pending_kinds.remove(&kind);
+                    completed.push((kind, res));
+                }
+            }
+            report.pending_remaining = bg.pending_kinds.len();
+            all_done = bg.pending_kinds.is_empty();
+        }
+
+        if all_done {
+            self.background_menus = None;
+        }
+
+        for (kind, res) in completed {
+            match res {
+                Ok(payload) => {
+                    self.attach_background_payload(payload);
+                    report.attached.push(kind);
+                }
+                Err(err) => {
+                    self.background_menu_errors.insert(kind, err.clone());
+                    report.failed.push((kind, err));
+                }
+            }
+        }
+        report
+    }
+
+    /// On-demand readiness barrier for ONE specific secondary menu (`kind`):
+    /// - First drains any already-completed background loads via [`Self::poll_background_menu_loads`].
+    /// - If `kind` is still `Pending` in the background queue, claims and executes ONLY `kind`'s
+    ///   extractor synchronously right now (zero waiting for unrelated menus).
+    /// - If `kind` is already `InProgress` on a background worker, waits for ONLY `kind` to finish.
+    /// - Returns `true` when `kind` is now queued or booted on this layer, or `false` if unavailable
+    ///   or extraction failed.
+    pub fn ensure_background_menu_ready(&mut self, kind: BackgroundMenuKind) -> bool {
+        let _ = self.poll_background_menu_loads();
+        let slot_opt = self.background_menus.as_ref().and_then(|bg| {
+            bg.pending_kinds
+                .contains(&kind)
+                .then(|| bg.slots.get(&kind).cloned())
+                .flatten()
+        });
+        if let Some(slot) = slot_opt {
+            let outcome = slot.run_or_wait_take();
+            if let Some(bg) = self.background_menus.as_mut() {
+                bg.pending_kinds.remove(&kind);
+                if bg.pending_kinds.is_empty() {
+                    self.background_menus = None;
+                }
+            }
+            if let Some(res) = outcome {
+                match res {
+                    Ok(payload) => {
+                        self.attach_background_payload(payload);
+                    }
+                    Err(err) => {
+                        self.background_menu_errors.insert(kind, err);
+                    }
+                }
+            }
+        }
+        match kind {
+            BackgroundMenuKind::StatusMenu => {
+                self.pending_bl2_inventory.is_some() || self.inventory_movie.is_some()
+            }
+            BackgroundMenuKind::Skills => {
+                self.pending_bl2_skills.is_some()
+                    || self.skills_movie.is_some()
+                    || self.stashed_bg_skills.is_some()
+            }
+            BackgroundMenuKind::Map => {
+                self.pending_bl2_map.is_some()
+                    || self.map_movie.is_some()
+                    || self.stashed_bg_map.is_some()
+            }
+            BackgroundMenuKind::Missions => {
+                self.pending_bl2_missions.is_some()
+                    || self.missions_movie.is_some()
+                    || self.stashed_bg_missions.is_some()
+            }
+            BackgroundMenuKind::Vendor => {
+                self.pending_bl2_vendor.is_some() || self.vendor_movie.is_some()
+            }
+            BackgroundMenuKind::Pause => {
+                self.pending_bl2_pause.is_some() || self.pause_movie.is_some()
+            }
+            BackgroundMenuKind::FastTravel => {
+                self.pending_bl2_fast_travel.is_some() || self.fast_travel_movie.is_some()
+            }
+            BackgroundMenuKind::Scope => {
+                self.pending_bl2_scope.is_some() || self.scope_movie.is_some()
+            }
+        }
+    }
+
+    /// Ensures `StatusMenu` (plus the active sub-tab extractor for `Skills`, `Map`, or
+    /// `MissionLog`) is ready before opening or switching StatusMenu tabs.
+    pub fn ensure_status_tab_background_ready(&mut self, tab: StatusMenuTab) {
+        let _ = self.ensure_background_menu_ready(BackgroundMenuKind::StatusMenu);
+        match tab {
+            StatusMenuTab::Skills => {
+                let _ = self.ensure_background_menu_ready(BackgroundMenuKind::Skills);
+            }
+            StatusMenuTab::Map => {
+                let _ = self.ensure_background_menu_ready(BackgroundMenuKind::Map);
+            }
+            StatusMenuTab::MissionLog => {
+                let _ = self.ensure_background_menu_ready(BackgroundMenuKind::Missions);
+            }
+            StatusMenuTab::Inventory | StatusMenuTab::BadassRank => {}
+        }
+    }
+
+    /// Ensures `kind` (plus `StatusMenu` for sub-tabs `Skills`, `Map`, and `Missions`) is ready
+    /// immediately when the player opens that menu before background extraction completes.
+    /// Returns `true` if the target menu slot is queued or booted.
+    pub fn prepare_menu_for_open(&mut self, kind: BackgroundMenuKind) -> bool {
+        match kind {
+            BackgroundMenuKind::Skills => {
+                self.ensure_status_tab_background_ready(StatusMenuTab::Skills);
+                self.has_bl2_skills() || self.has_bl2_inventory()
+            }
+            BackgroundMenuKind::Map => {
+                self.ensure_status_tab_background_ready(StatusMenuTab::Map);
+                self.has_bl2_map() || self.has_bl2_inventory()
+            }
+            BackgroundMenuKind::Missions => {
+                self.ensure_status_tab_background_ready(StatusMenuTab::MissionLog);
+                self.has_bl2_missions() || self.has_bl2_inventory()
+            }
+            other => self.ensure_background_menu_ready(other),
+        }
+    }
+
     pub fn has_bl2_vendor(&self) -> bool {
-        self.pending_bl2_vendor.is_some() || self.bl2_vendor.is_some()
+        self.pending_bl2_vendor.is_some()
+            || self.bl2_vendor.is_some()
+            || self.is_background_menu_pending(BackgroundMenuKind::Vendor)
     }
 
     pub fn has_bl2_pause(&self) -> bool {
-        self.pending_bl2_pause.is_some() || self.bl2_pause.is_some()
+        self.pending_bl2_pause.is_some()
+            || self.bl2_pause.is_some()
+            || self.is_background_menu_pending(BackgroundMenuKind::Pause)
     }
 
     pub fn has_bl2_fast_travel(&self) -> bool {
-        self.pending_bl2_fast_travel.is_some() || self.bl2_fast_travel.is_some()
+        self.pending_bl2_fast_travel.is_some()
+            || self.bl2_fast_travel.is_some()
+            || self.is_background_menu_pending(BackgroundMenuKind::FastTravel)
     }
 
     /// Displays Borderlands 2's native blue `p1.training` HUD notice box (e.g. post-respawn
@@ -3469,29 +4391,42 @@ impl WindowedUiLayer {
         self.bl2_hud.is_some() || self.pending_bl2_hud.is_some()
     }
 
-    /// True when this UI layer owns a queued (dormant) or attached [`Bl2InventoryDriver`].
+    /// True when this UI layer owns a queued (dormant), background-extracting, or attached [`Bl2InventoryDriver`].
     pub fn has_bl2_inventory(&self) -> bool {
-        self.bl2_inventory.is_some() || self.pending_bl2_inventory.is_some()
+        self.bl2_inventory.is_some()
+            || self.pending_bl2_inventory.is_some()
+            || self.is_background_menu_pending(BackgroundMenuKind::StatusMenu)
     }
 
-    /// True when this UI layer owns a queued (dormant) or attached [`Bl2SkillsDriver`].
+    /// True when this UI layer owns a queued (dormant), background-extracting, or attached [`Bl2SkillsDriver`].
     pub fn has_bl2_skills(&self) -> bool {
-        self.bl2_skills.is_some() || self.pending_bl2_skills.is_some()
+        self.bl2_skills.is_some()
+            || self.pending_bl2_skills.is_some()
+            || self.stashed_bg_skills.is_some()
+            || self.is_background_menu_pending(BackgroundMenuKind::Skills)
     }
 
-    /// True when this UI layer owns a queued (dormant) or attached [`Bl2MapDriver`].
+    /// True when this UI layer owns a queued (dormant), background-extracting, or attached [`Bl2MapDriver`].
     pub fn has_bl2_map(&self) -> bool {
-        self.bl2_map.is_some() || self.pending_bl2_map.is_some()
+        self.bl2_map.is_some()
+            || self.pending_bl2_map.is_some()
+            || self.stashed_bg_map.is_some()
+            || self.is_background_menu_pending(BackgroundMenuKind::Map)
     }
 
-    /// True when this UI layer owns a queued (dormant) or attached [`Bl2MissionsDriver`].
+    /// True when this UI layer owns a queued (dormant), background-extracting, or attached [`Bl2MissionsDriver`].
     pub fn has_bl2_missions(&self) -> bool {
-        self.bl2_missions.is_some() || self.pending_bl2_missions.is_some()
+        self.bl2_missions.is_some()
+            || self.pending_bl2_missions.is_some()
+            || self.stashed_bg_missions.is_some()
+            || self.is_background_menu_pending(BackgroundMenuKind::Missions)
     }
 
-    /// True when this UI layer owns a queued (dormant) or attached [`Bl2ChallengesDriver`].
+    /// True when this UI layer owns a queued (dormant), background-extracting, or attached [`Bl2ChallengesDriver`].
     pub fn has_bl2_challenges(&self) -> bool {
-        self.bl2_challenges.is_some() || self.pending_bl2_challenges.is_some()
+        self.bl2_challenges.is_some()
+            || self.pending_bl2_challenges.is_some()
+            || self.is_background_menu_pending(BackgroundMenuKind::StatusMenu)
     }
 
     /// True when the native BL2 `UI_StatusMenu.StatusMenu` `"skills"` movie is lazily loaded on
@@ -3725,10 +4660,14 @@ impl WindowedUiLayer {
     ///   gameplay `active_handles` (0.0 ms closed gameplay overhead once warmed).
     /// - Returns `true` once loaded, booted, and settled (`self.is_inventory_prewarmed()`).
     pub fn prewarm_inventory_step(&mut self, viewport_size: (u32, u32), max_ticks: usize) -> bool {
+        let _ = self.poll_background_menu_loads();
         if self.is_inventory_prewarmed() {
             return true;
         }
-        if self.inventory_boot_failed || self.player.is_none() {
+        if self.inventory_boot_failed {
+            return false;
+        }
+        if self.inventory_movie.is_none() && self.pending_bl2_inventory.is_none() {
             return false;
         }
         let render_size = if viewport_size.0 > 0 && viewport_size.1 > 0 {
@@ -3736,6 +4675,9 @@ impl WindowedUiLayer {
         } else {
             self.last_size
         };
+        if !self.ensure_wgpu_player(render_size) {
+            return false;
+        }
         if self.inventory_movie.is_none() {
             let _ = self.load_inventory_movie_only(render_size);
             return false;
@@ -3884,6 +4826,7 @@ impl WindowedUiLayer {
             || self.fast_travel_movie.is_some()
             || self.pending_bl2_scope.is_some()
             || self.scope_movie.is_some()
+            || self.background_menu_pending_count() > 0
     }
 
     pub fn watch_variable(&mut self, handle: MovieHandle, path: impl Into<String>) {
@@ -3895,8 +4838,59 @@ impl WindowedUiLayer {
         }
     }
 
-    /// Attaches [`UiCompositor`] on `device` for `format`, initializes [`RuffleMoviePlayer::new_wgpu`] when
-    /// movies are queued (or keeps a caller-provided player), and loads queued SWF descriptors.
+    /// Lazily initializes [`RuffleMoviePlayer::new_wgpu`] using the `device` / `queue` stored
+    /// during [`Self::attach`]. Deferred until either an immediate Frame 1 movie (`UI_HUD` or
+    /// `--ui-swf`) attaches OR a dormant/background menu opens for the first time, keeping
+    /// Frame 1 GPU/CPU startup instantaneous when no immediate HUD movie is active.
+    fn ensure_wgpu_player(&mut self, render_size: (u32, u32)) -> bool {
+        if self.player.is_some() {
+            return true;
+        }
+        let (Some(device), Some(queue)) = (self.device.as_ref(), self.queue.as_ref()) else {
+            return false;
+        };
+        let target_size = (render_size.0.max(1), render_size.1.max(1));
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()
+        .or_else(|| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        });
+        let Some(adapter) = adapter else {
+            self.last_error =
+                Some("no GPU or fallback adapter available for Ruffle wgpu UI".to_string());
+            return false;
+        };
+        match RuffleMoviePlayer::new_wgpu(
+            instance,
+            adapter,
+            device.clone(),
+            queue.clone(),
+            target_size,
+        ) {
+            Ok(player) => {
+                self.player = Some(player);
+                true
+            }
+            Err(e) => {
+                self.last_error = Some(format!("creating wgpu Ruffle movie player: {e}"));
+                false
+            }
+        }
+    }
+
+    /// Attaches [`UiCompositor`] on `device` for `format`, initializes [`RuffleMoviePlayer::new_wgpu`]
+    /// immediately ONLY when Frame 1 movies (`UI_HUD` or explicit `--ui-swf` movies) are queued
+    /// (deferring unopened modal menu Ruffle initialization until first open or idle prewarm),
+    /// and boots queued Frame 1 descriptors.
     pub fn attach(
         &mut self,
         device: &wgpu::Device,
@@ -3916,6 +4910,7 @@ impl WindowedUiLayer {
         self.cached_scope_layer = None;
         self.prewarm_inventory_key = None;
         self.compositor = Some(UiCompositor::new(device, format));
+        self.device = Some(device.clone());
         self.queue = Some(queue.clone());
         self.target_format = Some(format);
         self.titlecard_renderer = None;
@@ -3928,44 +4923,19 @@ impl WindowedUiLayer {
         self.fast_travel_last_size = render_size;
         self.scope_last_size = render_size;
 
-        let created_wgpu_player = self.player.is_none()
-            && (!self.pending_movies.is_empty()
-                || self.pending_bl2_hud.is_some()
-                || self.pending_bl2_inventory.is_some()
-                || self.pending_bl2_skills.is_some()
-                || self.pending_bl2_map.is_some()
-                || self.pending_bl2_missions.is_some()
-                || self.pending_bl2_challenges.is_some()
-                || self.pending_bl2_vendor.is_some()
-                || self.pending_bl2_pause.is_some()
-                || self.pending_bl2_fast_travel.is_some()
-                || self.pending_bl2_scope.is_some());
+        // Only create `RuffleMoviePlayer::new_wgpu` synchronously before Frame 1 when a Frame 1
+        // movie (`UI_HUD` or `--ui-swf`) is actually queued; dormant secondary menus (`StatusMenu`,
+        // `Pause`, `Vendor`, `FastTravel`, `Skills`, `Map`, `Missions`, `Scope`) initialize
+        // lazily via `ensure_wgpu_player` on first open or idle prewarm.
+        let has_immediate_frame1_movies =
+            !self.pending_movies.is_empty() || self.pending_bl2_hud.is_some();
+        let created_wgpu_player = self.player.is_none() && has_immediate_frame1_movies;
         if created_wgpu_player {
-            let instance = wgpu::Instance::new(
-                wgpu::InstanceDescriptor::new_without_display_handle_from_env(),
-            );
-            let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                ..Default::default()
-            }))
-            .ok()
-            .or_else(|| {
-                block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                    force_fallback_adapter: true,
-                    ..Default::default()
-                }))
-                .ok()
-            })
-            .ok_or_else(|| "no GPU or fallback adapter available for Ruffle wgpu UI".to_string())?;
-            let player = RuffleMoviePlayer::new_wgpu(
-                instance,
-                adapter,
-                device.clone(),
-                queue.clone(),
-                render_size,
-            )
-            .map_err(|e| format!("creating wgpu Ruffle movie player: {e}"))?;
-            self.player = Some(player);
+            if !self.ensure_wgpu_player(render_size) {
+                return Err(self.last_error.clone().unwrap_or_else(|| {
+                    "no GPU or fallback adapter available for Ruffle wgpu UI".to_string()
+                }));
+            }
         }
 
         if let Some(player) = self.player.as_mut() {
@@ -4059,6 +5029,12 @@ impl WindowedUiLayer {
         if self.inventory_boot_failed {
             return false;
         }
+        if self.pending_bl2_inventory.is_none() {
+            return false;
+        }
+        if !self.ensure_wgpu_player(size) {
+            return false;
+        }
         let (Some(player), Some(mut pending)) =
             (self.player.as_mut(), self.pending_bl2_inventory.take())
         else {
@@ -4145,6 +5121,9 @@ impl WindowedUiLayer {
         }
         let freshly_loaded = self.skills_movie.is_none() && self.bl2_skills.is_none();
         if freshly_loaded {
+            if self.pending_bl2_skills.is_none() || !self.ensure_wgpu_player(size) {
+                return;
+            }
             let (Some(player), Some(mut pending)) =
                 (self.player.as_mut(), self.pending_bl2_skills.take())
             else {
@@ -4221,6 +5200,9 @@ impl WindowedUiLayer {
         }
         let freshly_loaded = self.map_movie.is_none() && self.bl2_map.is_none();
         if freshly_loaded {
+            if self.pending_bl2_map.is_none() || !self.ensure_wgpu_player(size) {
+                return;
+            }
             let (Some(player), Some(mut pending)) =
                 (self.player.as_mut(), self.pending_bl2_map.take())
             else {
@@ -4297,6 +5279,9 @@ impl WindowedUiLayer {
         }
         let freshly_loaded = self.missions_movie.is_none() && self.bl2_missions.is_none();
         if freshly_loaded {
+            if self.pending_bl2_missions.is_none() || !self.ensure_wgpu_player(size) {
+                return;
+            }
             let (Some(player), Some(mut pending)) =
                 (self.player.as_mut(), self.pending_bl2_missions.take())
             else {
@@ -4374,6 +5359,9 @@ impl WindowedUiLayer {
         }
         let freshly_loaded = self.challenges_movie.is_none() && self.bl2_challenges.is_none();
         if freshly_loaded {
+            if self.pending_bl2_challenges.is_none() || !self.ensure_wgpu_player(size) {
+                return;
+            }
             let (Some(player), Some(mut pending)) =
                 (self.player.as_mut(), self.pending_bl2_challenges.take())
             else {
@@ -4472,10 +5460,15 @@ impl WindowedUiLayer {
         inventory_ui: Option<&InventoryOverlayView>,
     ) -> Result<Option<UiSnapshot>, String> {
         if self.front_end_open {
+            let _ = self.poll_background_menu_loads();
             self.hud_cache.invalidate();
             return Ok(None);
         }
+        let _ = self.poll_background_menu_loads();
         let inventory_open = inventory_ui.is_some();
+        if inventory_open {
+            self.ensure_status_tab_background_ready(self.status_tabs.active_tab());
+        }
 
         // Lane L6-5: When an active boss intro card has cooked `Prop_TitleCard_02` textures
         // available for `card.boss_id`, composite them directly onto the swapchain and keep
@@ -5146,8 +6139,18 @@ impl WindowedUiLayer {
         if self.vendor_boot_failed || size.0 == 0 || size.1 == 0 {
             return Ok(false);
         }
+        let _ = self.poll_background_menu_loads();
+        if self.vendor_movie.is_none()
+            && self.bl2_vendor.is_none()
+            && self.pending_bl2_vendor.is_none()
+        {
+            let _ = self.ensure_background_menu_ready(BackgroundMenuKind::Vendor);
+        }
         let render_size = self.ui_render_size(size);
         if self.vendor_movie.is_none() && self.bl2_vendor.is_none() {
+            if self.pending_bl2_vendor.is_none() || !self.ensure_wgpu_player(render_size) {
+                return Ok(false);
+            }
             let (Some(player), Some(mut pending)) =
                 (self.player.as_mut(), self.pending_bl2_vendor.take())
             else {
@@ -5315,12 +6318,22 @@ impl WindowedUiLayer {
         if self.pause_boot_failed || !state.open || size.0 == 0 || size.1 == 0 {
             return Ok(false);
         }
+        let _ = self.poll_background_menu_loads();
+        if self.pause_movie.is_none()
+            && self.bl2_pause.is_none()
+            && self.pending_bl2_pause.is_none()
+        {
+            let _ = self.ensure_background_menu_ready(BackgroundMenuKind::Pause);
+        }
         let render_size = self.ui_render_size(size);
         if self.last_front_end_state.take().is_some() {
             self.cached_pause_layer = None;
         }
         self.front_end_open = false;
         if self.pause_movie.is_none() && self.bl2_pause.is_none() {
+            if self.pending_bl2_pause.is_none() || !self.ensure_wgpu_player(render_size) {
+                return Ok(false);
+            }
             let (Some(player), Some(mut pending)) =
                 (self.player.as_mut(), self.pending_bl2_pause.take())
             else {
@@ -5490,9 +6503,19 @@ impl WindowedUiLayer {
         if self.pause_boot_failed || !state.open || size.0 == 0 || size.1 == 0 {
             return Ok(false);
         }
+        let _ = self.poll_background_menu_loads();
+        if self.pause_movie.is_none()
+            && self.bl2_pause.is_none()
+            && self.pending_bl2_pause.is_none()
+        {
+            let _ = self.ensure_background_menu_ready(BackgroundMenuKind::Pause);
+        }
         let render_size = self.ui_render_size(size);
         self.front_end_open = true;
         if self.pause_movie.is_none() && self.bl2_pause.is_none() {
+            if self.pending_bl2_pause.is_none() || !self.ensure_wgpu_player(render_size) {
+                return Ok(false);
+            }
             let (Some(player), Some(mut pending)) =
                 (self.player.as_mut(), self.pending_bl2_pause.take())
             else {
@@ -5665,8 +6688,18 @@ impl WindowedUiLayer {
         if self.fast_travel_boot_failed || !state.open || size.0 == 0 || size.1 == 0 {
             return Ok(false);
         }
+        let _ = self.poll_background_menu_loads();
+        if self.fast_travel_movie.is_none()
+            && self.bl2_fast_travel.is_none()
+            && self.pending_bl2_fast_travel.is_none()
+        {
+            let _ = self.ensure_background_menu_ready(BackgroundMenuKind::FastTravel);
+        }
         let render_size = self.ui_render_size(size);
         if self.fast_travel_movie.is_none() && self.bl2_fast_travel.is_none() {
+            if self.pending_bl2_fast_travel.is_none() || !self.ensure_wgpu_player(render_size) {
+                return Ok(false);
+            }
             let (Some(player), Some(mut pending)) =
                 (self.player.as_mut(), self.pending_bl2_fast_travel.take())
             else {
@@ -5828,8 +6861,18 @@ impl WindowedUiLayer {
         if self.scope_boot_failed || !state.alpha.is_finite() || state.alpha <= 0.01 || size.0 == 0 || size.1 == 0 {
             return Ok(false);
         }
+        let _ = self.poll_background_menu_loads();
+        if self.scope_movie.is_none()
+            && self.bl2_scope.is_none()
+            && self.pending_bl2_scope.is_none()
+        {
+            let _ = self.ensure_background_menu_ready(BackgroundMenuKind::Scope);
+        }
         let render_size = self.ui_render_size(size);
         if self.scope_movie.is_none() && self.bl2_scope.is_none() {
+            if self.pending_bl2_scope.is_none() || !self.ensure_wgpu_player(render_size) {
+                return Ok(false);
+            }
             let (Some(player), Some(bundle)) = (self.player.as_mut(), self.pending_bl2_scope.take()) else {
                 return Ok(false);
             };
@@ -9123,5 +10166,268 @@ mod tests {
             false,
             0.0,
         ));
+    }
+
+    fn synthetic_empty_swf() -> Vec<u8> {
+        vec![b'F', b'W', b'S', 9, 12, 0, 0, 0, 0, 0, 30, 0]
+    }
+
+    fn synthetic_status_bundle() -> StatusMenuSwfBundle {
+        let swf = build_synthetic_status_menu_swf(2);
+        let mut virtual_assets = BTreeMap::new();
+        virtual_assets.insert("UI_StatusMenu/StatusMenu.swf".to_string(), swf.clone());
+        StatusMenuSwfBundle::from_parts(swf, virtual_assets, Vec::new(), 0)
+    }
+
+    fn synthetic_tactical_map_bundle() -> TacticalMapBundle {
+        TacticalMapBundle {
+            map_name: "SynthMap_P".to_string(),
+            display_name: "Synth Map".to_string(),
+            movie_url: "/ package/UI_TacticalMap_Synth/SynthMap_P".to_string(),
+            centre: [0.0, 0.0],
+            fog_blobs: Vec::new(),
+            landmarks: Vec::new(),
+            virtual_assets: BTreeMap::new(),
+        }
+    }
+
+    fn synthetic_mission_log_bundle() -> MissionLogBundle {
+        MissionLogBundle {
+            presentation: ow_assets::mission_log::MissionPresentationTable::default(),
+            list: ow_assets::mission_log::MissionListConfig::default(),
+            difficulty: ow_assets::mission_log::MissionDifficultyThresholds::default(),
+            strings: ow_assets::mission_log::MissionLogStrings::default(),
+            markup: ow_assets::mission_log::MissionLogMarkup::default(),
+        }
+    }
+
+    #[test]
+    fn background_menu_extractors_attach_seamlessly_and_keep_movies_dormant_until_open() {
+        let mut layer = WindowedUiLayer::with_player(RuffleMoviePlayer::new_headless());
+        let empty = synthetic_empty_swf();
+        let vendor_swf = empty.clone();
+        let pause_swf = empty.clone();
+        let ft_swf = empty.clone();
+        let scope_swf = empty.clone();
+
+        let extractors = BackgroundMenuExtractors::new()
+            .with_status_menu(|| Ok(synthetic_status_bundle()))
+            .with_map(|| Ok(synthetic_tactical_map_bundle()))
+            .with_missions(|| Ok(synthetic_mission_log_bundle()))
+            .with_vendor(move || {
+                let mut virtual_assets = BTreeMap::new();
+                virtual_assets.insert(
+                    "UI_VendingMachine/VendingMachineInterface.swf".to_string(),
+                    vendor_swf.clone(),
+                );
+                Ok(VendingMachineSwfBundle::from_parts(
+                    vendor_swf,
+                    virtual_assets,
+                    Vec::new(),
+                ))
+            })
+            .with_pause(move || {
+                let mut virtual_assets = BTreeMap::new();
+                virtual_assets.insert(
+                    "UI_FrontEnd_TitleMenusClik/TitleMenusClik.swf".to_string(),
+                    pause_swf.clone(),
+                );
+                Ok(PauseMenuSwfBundle::from_parts(
+                    pause_swf,
+                    virtual_assets,
+                    Vec::new(),
+                ))
+            })
+            .with_fast_travel(move || {
+                let mut virtual_assets = BTreeMap::new();
+                virtual_assets.insert(
+                    "UI_FastTravelStation/FastTravelStation.swf".to_string(),
+                    ft_swf.clone(),
+                );
+                Ok(FastTravelSwfBundle::from_parts(
+                    ft_swf,
+                    virtual_assets,
+                    Vec::new(),
+                ))
+            })
+            .with_scope(move || {
+                let mut virtual_assets = BTreeMap::new();
+                virtual_assets.insert("UI_Scopes/Scopes.swf".to_string(), scope_swf.clone());
+                Ok(ScopeSwfBundle::from_parts(
+                    scope_swf,
+                    virtual_assets,
+                    Vec::new(),
+                ))
+            });
+
+        assert_eq!(extractors.len(), 7);
+        layer.queue_background_menu_extractors(extractors);
+
+        // Immediately after queueing, secondary menus report availability without blocking Frame 1
+        // or loading any Ruffle movies yet.
+        assert!(!layer.has_active_hud_movies());
+        assert!(layer.has_active_movies());
+        assert!(layer.has_bl2_inventory());
+        assert!(layer.has_bl2_vendor());
+        assert!(layer.has_bl2_pause());
+        assert!(layer.has_bl2_fast_travel());
+        assert!(layer.has_bl2_scope());
+        assert_eq!(layer.player().unwrap().movie_count(), 0);
+
+        // Poll until all 7 background extractors attach into dormant slots.
+        let mut attached_total = 0usize;
+        for _ in 0..200 {
+            let report = layer.poll_background_menu_loads();
+            attached_total += report.attached.len();
+            assert!(report.failed.is_empty(), "unexpected bg error: {:?}", report.failed);
+            if report.pending_remaining == 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        assert_eq!(layer.background_menu_pending_count(), 0);
+        assert_eq!(attached_total, 7);
+        assert!(layer.pending_bl2_inventory.is_some());
+        assert!(layer.pending_bl2_challenges.is_some());
+        assert!(layer.pending_bl2_map.is_some());
+        assert!(layer.pending_bl2_missions.is_some());
+        assert!(layer.pending_bl2_vendor.is_some());
+        assert!(layer.pending_bl2_pause.is_some());
+        assert!(layer.pending_bl2_fast_travel.is_some());
+        assert!(layer.pending_bl2_scope.is_some());
+        // Still zero movies booted in Ruffle until opened or prewarmed!
+        assert_eq!(layer.player().unwrap().movie_count(), 0);
+        assert!(!layer.is_bl2_inventory_ready());
+        assert!(!layer.is_bl2_pause_ready());
+        assert!(!layer.is_bl2_vendor_ready());
+        assert!(!layer.is_bl2_fast_travel_ready());
+        assert!(!layer.is_bl2_scope_ready());
+    }
+
+    #[test]
+    fn background_menu_on_demand_fallback_and_early_subtab_stash_and_errors() {
+        // Gate StatusMenu behind a barrier so Map finishes FIRST (testing out-of-order stash)
+        // and Vendor/Pause can be claimed synchronously on-demand while StatusMenu is in flight!
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_bg = Arc::clone(&gate);
+        let pause_runs = Arc::new(AtomicUsize::new(0));
+        let pause_runs_bg = Arc::clone(&pause_runs);
+
+        let mut layer = WindowedUiLayer::with_player(RuffleMoviePlayer::new_headless());
+        let empty = synthetic_empty_swf();
+
+        let extractors = BackgroundMenuExtractors::new()
+            .with_status_menu(move || {
+                let (lock, cv) = &*gate_bg;
+                let mut open = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !*open {
+                    open = cv.wait(open).unwrap_or_else(|e| e.into_inner());
+                }
+                Ok(synthetic_status_bundle())
+            })
+            .with_map(|| Ok(synthetic_tactical_map_bundle()))
+            .with_pause(move || {
+                pause_runs_bg.fetch_add(1, Ordering::SeqCst);
+                let mut virtual_assets = BTreeMap::new();
+                virtual_assets.insert(
+                    "UI_FrontEnd_TitleMenusClik/TitleMenusClik.swf".to_string(),
+                    empty.clone(),
+                );
+                Ok(PauseMenuSwfBundle::from_parts(
+                    empty,
+                    virtual_assets,
+                    Vec::new(),
+                ))
+            })
+            .with_vendor(|| Err("synthetic vendor unavailable".to_string()));
+
+        layer.queue_background_menu_extractors(extractors);
+
+        // Request Pause on-demand while StatusMenu is still blocked on `gate`: must NOT block on
+        // StatusMenu and must execute the Pause extractor exactly once!
+        assert!(layer.ensure_background_menu_ready(BackgroundMenuKind::Pause));
+        assert!(layer.pending_bl2_pause.is_some());
+        assert_eq!(pause_runs.load(Ordering::SeqCst), 1);
+
+        // Failed Vendor extractor records its error cleanly without panicking.
+        assert!(!layer.ensure_background_menu_ready(BackgroundMenuKind::Vendor));
+        assert_eq!(
+            layer.background_menu_error(BackgroundMenuKind::Vendor),
+            Some("synthetic vendor unavailable")
+        );
+
+        // Ensure Map arrives BEFORE StatusMenu releases -> stashed cleanly until StatusMenu arrives.
+        assert!(layer.ensure_background_menu_ready(BackgroundMenuKind::Map));
+        assert!(layer.stashed_bg_map.is_some());
+        assert!(layer.pending_bl2_map.is_none());
+
+        // Release StatusMenu gate and wait via on-demand readiness -> attaches BOTH StatusMenu
+        // AND the stashed Map bundle immediately!
+        {
+            let (lock, cv) = &*gate;
+            let mut open = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *open = true;
+            cv.notify_all();
+        }
+        layer.ensure_status_tab_background_ready(StatusMenuTab::Map);
+        assert!(layer.pending_bl2_inventory.is_some());
+        assert!(layer.pending_bl2_challenges.is_some());
+        assert!(layer.pending_bl2_map.is_some());
+        assert!(layer.stashed_bg_map.is_none());
+        assert_eq!(layer.background_menu_pending_count(), 0);
+    }
+
+    #[test]
+    fn attach_defers_wgpu_player_creation_when_only_dormant_menus_are_queued() {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()
+        .or_else(|| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        });
+        let Some(adapter) = adapter else {
+            return;
+        };
+        let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("ui_layer deferred player test"),
+            required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+            ..Default::default()
+        })) else {
+            return;
+        };
+
+        let mut layer = WindowedUiLayer::new().with_bl2_inventory_movie(
+            MovieDescriptor::new(
+                "UI_StatusMenu/StatusMenu.swf",
+                build_synthetic_status_menu_swf(2),
+            ),
+            BTreeMap::new(),
+        );
+        layer
+            .attach(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb, (128, 72))
+            .expect("attach with only dormant inventory");
+
+        // No Frame 1 HUD movie -> Ruffle wgpu player creation is deferred!
+        assert!(
+            layer.player().is_none(),
+            "attach() must defer RuffleMoviePlayer::new_wgpu when only unopened menus are queued"
+        );
+        assert!(layer.has_bl2_inventory());
+        assert!(!layer.has_active_hud_movies());
+
+        // Triggering idle prewarm lazily creates the wgpu player and boots StatusMenu cleanly.
+        assert!(!layer.prewarm_inventory_step((128, 72), 2));
+        assert!(layer.player().is_some());
+        assert!(layer.prewarm_inventory_step((128, 72), 2));
+        assert!(layer.is_inventory_prewarmed());
     }
 }

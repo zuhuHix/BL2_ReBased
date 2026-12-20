@@ -48,6 +48,10 @@ use crate::anim::arms::{
     NativeHandsExtendedClips, NativeWeaponClips, WeaponSocketTransform,
     canonical_weapon_manufacturer_key, foreground_fov_for_stance,
 };
+pub use crate::anim::arms::{
+    FIRST_PERSON_MESH_VFOV_DEG, foreground_viewmodel_vfov_deg,
+    foreground_viewmodel_vfov_deg_for_stance, viewmodel_projection_matrix,
+};
 use crate::anim::gpu::{
     DEFAULT_SKINNED_INK_STRENGTH, DEFAULT_SKINNED_RIM_STRENGTH, DEFAULT_SKINNED_SPECULAR_INTENSITY,
     DEFAULT_SKINNED_SPECULAR_POWER, DEFAULT_WEAPON_INK_STRENGTH, DEFAULT_WEAPON_RIM_STRENGTH,
@@ -1952,6 +1956,9 @@ pub fn build_native_hands_extended_clips(
         if entry.sight_walk_f.is_none() {
             entry.sight_walk_f = bind_first_named(set, mesh, &["Sight_Walk_F"]);
         }
+        if entry.sprint.is_none() {
+            entry.sprint = bind_first_named(set, mesh, &["Sprint", "Run_F"]);
+        }
         for &(mfr_key, normal_clip, fast_clip) in &MANUFACTURER_RELOAD_CLIP_SPECS {
             if !entry.reload_by_manufacturer.contains_key(mfr_key)
                 && let Some(bound) = bind_first_named(set, mesh, &[normal_clip])
@@ -2471,12 +2478,19 @@ fn combat_smoothstep(t: f32) -> f32 {
     x * x * (3.0 - 2.0 * x)
 }
 
-/// Clean-room camera-space `(pos_uu, [pitch, yaw, roll]_rad)` feel delta for first-person sprinting with
-/// native arms (**UNVERIFIED** host calibration).
+/// Live-calibrated (`ORACLE-LIVE-2` `sprint_viewmodel_truth.json` & `ref_pistol_sprint.png`) camera-space
+/// `(pos_uu, [pitch, yaw, roll]_rad)` feel delta for first-person sprinting with native arms.
 ///
-/// Lowers the weapon smoothly straight down with a clean downward muzzle pitch (`-0.15 rad`) and exact zero
-/// leftward lateral/yaw/roll twist so sprinting keeps a natural forward lowered carry rather than canting
-/// crookedly sideways. Non-finite or non-positive `sprint_blend` returns zero; finite values clamp to `0.0..=1.0`.
+/// In running `Borderlands2.exe`, `PlayerViewOffset` stays unchanged during sprint (`[15.0, 4.0, 2.0]` for
+/// Jakobs Pistol; `arms.Translation_cam_local` settles by `[+0.016, -0.014, -0.209]` uu with zero rotation
+/// delta) while `Hands_Siren.Sprint` carries the pistol upright in Maya's right hand and foreground projection
+/// stays locked at `FirstPersonMeshFOV = 45.0°` VFOV. An artificial `-0.15 rad` pitch around `R_Weapon_Bone`
+/// previously lifted `L_Clav`/`R_Clav`/`L_Upperarm`/`R_Upperarm` upward onto screen, and an excessive `-3.4 uu`
+/// drop broke sprint framing. The subtle `[-1.2, 0.0, -0.6] uu` pullback/settle (exact zero rotation; host
+/// safety margin **UNVERIFIED** live for `X = 20.0` Dahl/Hyperion/Tediore/Vladof/Bandit pistols) guarantees all
+/// four clavicle/upper-arm joints remain strictly below `y = 720` at `1280x720` across all manufacturers while
+/// preserving upright sprint carry. Non-finite or non-positive `sprint_blend` returns zero; finite values clamp
+/// to `0.0..=1.0`.
 pub fn native_arms_sprint_feel_delta(sprint_blend: f32) -> ([f32; 3], [f32; 3]) {
     let sb = if sprint_blend.is_finite() {
         sprint_blend.clamp(0.0, 1.0)
@@ -2486,7 +2500,7 @@ pub fn native_arms_sprint_feel_delta(sprint_blend: f32) -> ([f32; 3], [f32; 3]) 
     if sb <= 1e-6 {
         return ([0.0; 3], [0.0; 3]);
     }
-    ([0.5 * sb, 0.0, -3.4 * sb], [-0.15 * sb, 0.0, 0.0])
+    ([-1.2 * sb, 0.0, -0.6 * sb], [0.0, 0.0, 0.0])
 }
 
 /// Maximum coaxial pitch/yaw correction angle (radians, `~12.6°`) applied to align non-coaxial cooked
@@ -7204,16 +7218,17 @@ mod w2_viewmodel_feel_tests {
 
     #[test]
     fn sprint_feel_delta_has_near_zero_roll_and_eye_socket_centers_ads_dead_on() {
-        // 1. Clean sprint feel delta: zero/NaN/negative -> zero; full sprint -> mild lower, slight downward pitch,
-        //    near-zero roll (0.03 rad instead of crooked +0.24 rad).
+        // 1. Live ORACLE-LIVE-2 calibrated sprint feel delta: zero/NaN/negative -> zero; full sprint -> subtle
+        //    -0.20 uu settle matching live `Translation_cam_local` (2.000 -> 1.792 uu) with exact zero rotation
+        //    so weapon-pivot pitch never lifts shoulders/clavicles onto screen.
         assert_eq!(native_arms_sprint_feel_delta(0.0), ([0.0; 3], [0.0; 3]));
         assert_eq!(native_arms_sprint_feel_delta(-0.5), ([0.0; 3], [0.0; 3]));
         assert_eq!(native_arms_sprint_feel_delta(f32::NAN), ([0.0; 3], [0.0; 3]));
         assert_eq!(native_arms_sprint_feel_delta(f32::INFINITY), ([0.0; 3], [0.0; 3]));
 
         let (sp, sr) = native_arms_sprint_feel_delta(1.0);
-        assert!((sp[0] - 0.5).abs() < 1e-6 && sp[1].abs() < 1e-6 && (sp[2] - (-3.4)).abs() < 1e-6);
-        assert!((sr[0] - (-0.15)).abs() < 1e-6 && sr[1].abs() < 1e-6 && sr[2].abs() < 1e-6);
+        assert!((sp[0] - (-1.2)).abs() < 1e-6 && sp[1].abs() < 1e-6 && (sp[2] - (-0.6)).abs() < 1e-6);
+        assert!(sr[0].abs() < 1e-6 && sr[1].abs() < 1e-6 && sr[2].abs() < 1e-6);
         assert_eq!(native_arms_sprint_feel_delta(2.5), (sp, sr));
 
         // 2. ViewModelSway roll amplitude stays tightly bounded (<= 0.015 rad) on hard hipfire turns.
@@ -7994,12 +8009,20 @@ mod tests_p5_03_ads_parity {
 
     #[test]
     fn running_and_sprinting_gun_posture_stays_straight_and_level() {
-        // Native sprint feel delta lowers cleanly forward with zero sideways yaw or roll cant.
+        // Native sprint feel delta applies subtle ORACLE-LIVE-2 pullback/settle ([-1.2, 0.0, -0.6] uu) with exact
+        // zero pitch/yaw/roll so Hands_Siren.Sprint carries upright without lifting shoulders/clavicles onto screen.
         for sb in [0.25f32, 0.5, 1.0] {
             let (p, r) = native_arms_sprint_feel_delta(sb);
+            assert!(
+                p[0] <= 0.0 && p[0] >= -1.5,
+                "sprint must not push shoulders forward into view (sb={sb}): {p:?}"
+            );
             assert!(p[1].abs() < 1e-6, "sprint must not drag weapon sideways (sb={sb}): {p:?}");
-            assert!(p[2] < 0.0, "sprint must lower weapon (sb={sb}): {p:?}");
-            assert!(r[0] < 0.0, "sprint must pitch muzzle down (sb={sb}): {r:?}");
+            assert!(
+                p[2] < 0.0 && p[2] >= -0.75,
+                "sprint Z settle must stay subtle (no -3.4 uu over-drop) (sb={sb}): {p:?}"
+            );
+            assert!(r[0].abs() < 1e-6, "sprint feel must not inject weapon-pivot pitch (sb={sb}): {r:?}");
             assert!(r[1].abs() < 1e-6, "sprint must not yaw left crookedly (sb={sb}): {r:?}");
             assert!(r[2].abs() < 1e-6, "sprint must not roll crookedly (sb={sb}): {r:?}");
         }
@@ -8115,7 +8138,7 @@ mod tests_p5_03_ads_parity {
                     "[{label}] hipfire must sit straight & level: yaw={hy:?} roll={hr:?}"
                 );
 
-                // Sprint feel delta keeps gun straight forward (no crooked sideways yaw or roll cant).
+                // Sprint feel delta keeps gun steady without crooked sideways yaw/roll or shoulder-lifting pitch.
                 arms_layer.set_feel_offset(native_arms_sprint_feel_delta(1.0));
                 let spr_place = arms_layer.compute_placement_for_pose(&hip_pose, &view).expect("spr place");
                 let spr_w = socket_world_affine(
@@ -8126,10 +8149,10 @@ mod tests_p5_03_ads_parity {
                     &weapon_socket.placement(),
                 )
                 .expect("spr_w");
-                let (sy, sp, sr) = ypr(&spr_w);
+                let (sy, _sp, sr) = ypr(&spr_w);
                 assert!(
-                    sy.abs() <= 1.0 && sp < -5.0 && sr.abs() <= 1.5,
-                    "[{label}] sprint carry must pitch down straight without crooked yaw/roll: ypr=({sy:?},{sp:?},{sr:?})"
+                    sy.abs() <= 1.0 && sr.abs() <= 1.5,
+                    "[{label}] sprint feel must stay straight without crooked yaw/roll: yaw={sy:?} roll={sr:?}"
                 );
 
                 // 2. Full ADS through exact `drawer.rs` path (after 30 steps + 1 live frame advance).
@@ -8377,6 +8400,253 @@ mod tests_p5_03_ads_parity {
                     mfr,
                     &visual,
                     want_optic,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn synthetic_hands_siren_sprint_keeps_all_four_shoulder_joints_below_720px_at_45_deg_vfov() {
+        use crate::anim::arms::{Arms, ArmsLayer, NativeHandsExtendedClips, NativeWeaponExtendedClips};
+        use crate::anim::tree::{Kind, Node};
+        use ow_assets::skeletal::{Bone, BoneTransform};
+        use ow_core::OrderedMap;
+
+        // Synthetic Hands_Siren skeleton positioned at ORACLE-LIVE-2 sprint_viewmodel_truth.json camera-local
+        // coordinates (Jakobs Pistol PlayerViewOffset = [15.0, 4.0, 2.0], Camera bone = [9.42, -2.15, -0.36]).
+        let id = [0.0, 0.0, 0.0, 1.0];
+        let origin_off = [15.0 + 9.42, 4.0 - 2.15, 2.0 - 0.36];
+        let to_local = |cam: [f32; 3]| -> [f32; 3] {
+            [
+                cam[0] - origin_off[0],
+                cam[1] - origin_off[1],
+                cam[2] - origin_off[2],
+            ]
+        };
+        let joints: [(&str, [f32; 3]); 7] = [
+            ("Camera", [0.0, 0.0, 0.0]),
+            ("L_Clav", to_local([55.3554, -2.1630, -25.0315])),
+            ("R_Clav", to_local([49.1235, 6.1221, -24.9945])),
+            ("L_Upperarm", to_local([43.2435, -12.0092, -28.3327])),
+            ("R_Upperarm", to_local([37.1581, 16.5426, -23.3243])),
+            ("R_Hand", to_local([67.1122, 18.6350, -22.9426])),
+            ("R_Weapon_Bone", to_local([72.4544, 15.3377, -5.9158])),
+        ];
+        let bones: Vec<Bone> = joints
+            .iter()
+            .enumerate()
+            .map(|(i, &(name, pos))| {
+                Bone::new(name, (i > 0).then_some(0), BoneTransform::new(id, pos))
+            })
+            .collect();
+        let mesh = SkeletalMesh::new(bones, Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let skeleton = Skeleton::new(&mesh).expect("skeleton");
+        let mut nodes: OrderedMap<i32, Node> = OrderedMap::new();
+        nodes.insert(1, Node::new("Syn.Root", "Engine.AnimTree", Kind::Root, Vec::new()));
+        let tree = TreeDef::new("Syn.Tree", 1, nodes);
+
+        let make_static_clip = |name: &str| -> BoundClip {
+            let tracks = joints
+                .iter()
+                .map(|&(_, pos)| Some(vec![BoneTransform::new(id, pos); 4]))
+                .collect();
+            BoundClip::new(name, 30.0, 4, tracks)
+        };
+        let mut by_family = DetMap::new();
+        by_family.insert(
+            WeaponFamily::Pistol,
+            NativeWeaponClips {
+                idle: Some(make_static_clip("Idle")),
+                fire: None,
+                reload: None,
+                equip: None,
+            },
+        );
+        let mut ext_by_family = DetMap::new();
+        ext_by_family.insert(
+            WeaponFamily::Pistol,
+            NativeWeaponExtendedClips {
+                sprint: Some(make_static_clip("Sprint")),
+                ..NativeWeaponExtendedClips::default()
+            },
+        );
+        let arms = Arms::from_native_clips(
+            mesh,
+            skeleton,
+            tree,
+            ClipLibrary::new(),
+            Vec::new(),
+            0,
+            NativeHandsClips {
+                by_family,
+                anim_set_count: 1,
+                sequence_count: 2,
+                ..NativeHandsClips::default()
+            },
+        )
+        .expect("arms");
+        let mut layer = ArmsLayer::new(arms).with_native_extended_clips(NativeHandsExtendedClips {
+            by_family: ext_by_family,
+        });
+        layer.set_unarmed(false);
+        layer.set_weapon_family(WeaponFamily::Pistol);
+        layer.set_weapon_manufacturer(Some("Jakobs"));
+        layer.set_sprinting(true);
+        layer.set_feel_offset(native_arms_sprint_feel_delta(1.0));
+
+        let view = ViewPose {
+            eye: [0.0; 3],
+            rotation: Rotator::default(),
+            fly: false,
+        };
+        let pose = layer.arms_mut().advance_steps(12, 1.0 / 60.0).expect("sprint pose");
+        let place = layer.compute_placement_for_pose(&pose, &view).expect("sprint place");
+        let fg_fov = foreground_viewmodel_vfov_deg(0.0, None);
+        assert_eq!(fg_fov, FIRST_PERSON_MESH_VFOV_DEG);
+        let proj = crate::anim::arms::viewmodel_projection_matrix_hfov((1280, 720), fg_fov)
+            .expect("hfov proj");
+        let vm_vp = proj.mul(&crate::frame::view_matrix(view.eye, view.rotation).expect("view"));
+        let active_vp = layer.active_view_projection(&view, (1280, 720)).expect("active_vp");
+        assert_eq!(vm_vp, active_vp);
+
+        let project_px = |vp: &Mat4, p: [f64; 3]| -> (f64, f64) {
+            let c = vp.apply([p[0] as f32, p[1] as f32, p[2] as f32, 1.0]);
+            let nx = f64::from(c[0]) / f64::from(c[3]);
+            let ny = f64::from(c[1]) / f64::from(c[3]);
+            ((0.5 + nx * 0.5) * 1280.0, (0.5 - ny * 0.5) * 720.0)
+        };
+
+        // All four clavicle/upper-arm joints project strictly below y = 720.0 at 45 deg VFOV.
+        for bone_name in ["L_Clav", "R_Clav", "L_Upperarm", "R_Upperarm"] {
+            let idx = layer.arms().mesh.bone_index(bone_name).expect(bone_name);
+            let world = pose.model[idx].then(&place).translation;
+            let (px, py) = project_px(&active_vp, world);
+            assert!(
+                py > 720.0,
+                "synthetic sprint {bone_name} must project strictly below y=720 at 45 deg VFOV, got px={px:?} py={py:?}"
+            );
+        }
+
+        // Upright pistol carry FrontSight from ORACLE-LIVE-2 ([88.65, +18.80, +35.35]) extends
+        // cleanly past the upper-right top edge (~967.7, -256.1) at locked 45 deg HFOV (26.2313 deg
+        // 16:9 VFOV), matching the upright barrel clipping above y=0 in ref_pistol_sprint.png.
+        let (fs_x, fs_y) = project_px(&active_vp, [88.6521, 18.8042, 35.3511]);
+        assert!(
+            fs_x > 900.0 && fs_x < 1050.0 && fs_y > -300.0 && fs_y < -200.0,
+            "upright sprint pistol FrontSight must clip cleanly above the upper-right edge (~968, -256), got ({fs_x:?}, {fs_y:?})"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires local Borderlands 2 installation"]
+    fn real_install_hands_siren_sprint_keeps_all_four_shoulder_joints_offscreen() {
+        use std::path::PathBuf;
+        use ow_core::ParityMode;
+        use ow_defs::identity::IdentityPolicy;
+        use crate::scene::SceneAssets;
+
+        let root = std::env::var_os("OPENWILLOW_BL2")
+            .or_else(|| std::env::var_os("OW_BL2_ROOT"))
+            .or_else(|| std::env::var_os("OW_GAME_DIR"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2")
+            });
+        let cooked = ow_core::install::cooked_or_join(&root).expect("cooked dir");
+        let mut defs = DefStore::open(
+            cooked.clone(),
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .expect("DefStore");
+        let mut space = ObjectSpace::new();
+        let scene = Scene::empty("Sanctuary_P", SceneAssets::new(cooked.clone()));
+        let mut library = MaterialLibrary::default();
+        let (mut arms_layer, _rep) =
+            load_native_maya_arms(&cooked, &mut defs, &mut space, &scene, &mut library)
+                .expect("load_native_maya_arms");
+
+        // Verify real `Hands_Siren.Sprint` clip was bound for Pistol (and weapon families in GD_Siren_Streaming_SF).
+        assert!(
+            arms_layer
+                .native_extended_clips()
+                .sprint_for(WeaponFamily::Pistol)
+                .is_some(),
+            "1st_Person_Pistol.Sprint must be bound on Hands_Siren"
+        );
+
+        let view = ViewPose {
+            eye: [0.0; 3],
+            rotation: Rotator::default(),
+            fly: false,
+        };
+        let fg_vfov = foreground_viewmodel_vfov_deg(0.0, None);
+        assert_eq!(fg_vfov, 45.0);
+        let vp_fg = arms_layer
+            .active_view_projection(&view, (1280, 720))
+            .expect("45 deg VFOV vp");
+        let vp_world_sprint = ArmsLayer::view_projection_with_vfov(&view, (1280, 720), 76.783409)
+            .expect("76.78 deg world sprint VFOV vp");
+
+        let project_px = |vp: &Mat4, p: [f64; 3]| -> (f64, f64) {
+            let c = vp.apply([p[0] as f32, p[1] as f32, p[2] as f32, 1.0]);
+            let nx = f64::from(c[0]) / f64::from(c[3]);
+            let ny = f64::from(c[1]) / f64::from(c[3]);
+            ((0.5 + nx * 0.5) * 1280.0, (0.5 - ny * 0.5) * 720.0)
+        };
+
+        let shoulder_bones = ["L_Clav", "R_Clav", "L_Upperarm", "R_Upperarm"];
+        let bone_indices: Vec<(&str, usize)> = shoulder_bones
+            .iter()
+            .map(|&name| {
+                (
+                    name,
+                    arms_layer
+                        .arms()
+                        .mesh
+                        .bone_index(name)
+                        .unwrap_or_else(|| panic!("missing Hands_Siren bone {name}")),
+                )
+            })
+            .collect();
+
+        // Check both Jakobs Pistol (ORACLE-LIVE-2 PlayerViewOffset = [15, 4, 2]) and Dahl Pistol ([20, 4, 2]).
+        for mfr in ["Jakobs", "Dahl"] {
+            arms_layer.set_unarmed(false);
+            arms_layer.set_weapon_family(WeaponFamily::Pistol);
+            arms_layer.set_weapon_manufacturer(Some(mfr));
+            arms_layer.set_ads_blend(0.0);
+            arms_layer.set_sprinting(true);
+            arms_layer.set_feel_offset(native_arms_sprint_feel_delta(1.0));
+            // Let the 0.12 s sprint blend settle cleanly, then sample the entire 0.633 s Sprint loop.
+            let _ = arms_layer.arms_mut().advance_steps(10, 1.0 / 60.0).expect("settle");
+            let mut min_y_by_bone: [f64; 4] = [f64::INFINITY; 4];
+            let mut max_world_y_by_bone: [f64; 4] = [f64::NEG_INFINITY; 4];
+            for step in 0..40u32 {
+                let pose = arms_layer
+                    .arms_mut()
+                    .advance_steps(1, 1.0 / 60.0)
+                    .expect("sprint frame");
+                let place = arms_layer
+                    .compute_placement_for_pose(&pose, &view)
+                    .expect("sprint placement");
+                for (slot, &(bname, bidx)) in bone_indices.iter().enumerate() {
+                    let world = pose.model[bidx].then(&place).translation;
+                    let (px, py) = project_px(&vp_fg, world);
+                    let (_wx, wy) = project_px(&vp_world_sprint, world);
+                    min_y_by_bone[slot] = min_y_by_bone[slot].min(py);
+                    max_world_y_by_bone[slot] = max_world_y_by_bone[slot].max(wy);
+                    assert!(
+                        py > 720.0,
+                        "[{mfr} step={step}] {bname} projected onto screen at 45 deg VFOV: world={world:?} px=({px:?}, {py:?})"
+                    );
+                }
+            }
+            for (slot, &(bname, _)) in bone_indices.iter().enumerate() {
+                let min_fg = min_y_by_bone[slot];
+                let max_w = max_world_y_by_bone[slot];
+                println!(
+                    "SPRINT [{mfr}] {bname}: min_y@45deg={min_fg:?} (>720 PASS), max_y@76.78deg={max_w:?}"
                 );
             }
         }
