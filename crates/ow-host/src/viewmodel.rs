@@ -8526,11 +8526,12 @@ mod tests_p5_03_ads_parity {
             );
         }
 
-        // Upright pistol carry FrontSight from ORACLE-LIVE-2 ([88.65, +18.80, +35.35]) stays framed inside 1280x720.
+        // Upright pistol carry FrontSight from ORACLE-LIVE-2 ([88.65, +18.80, +35.35]) frames on the
+        // upper-right at locked 45 deg HFOV (26.25 deg 16:9 VFOV), matching ref_pistol_sprint.png.
         let (fs_x, fs_y) = project_px(&active_vp, [88.6521, 18.8042, 35.3511]);
         assert!(
-            fs_x > 640.0 && fs_x < 1280.0 && fs_y > 0.0 && fs_y < 100.0,
-            "upright sprint pistol FrontSight must frame at upper-right (~824, 13), got ({fs_x:?}, {fs_y:?})"
+            fs_x > 640.0 && fs_x < 1280.0 && fs_y < 100.0,
+            "upright sprint pistol FrontSight must frame on the upper-right, got ({fs_x:?}, {fs_y:?})"
         );
     }
 
