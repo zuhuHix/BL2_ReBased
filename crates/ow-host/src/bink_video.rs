@@ -1,0 +1,1478 @@
+//! Owner: lane NEXT-1 (`lane/next-1-real-bik-movies-and-loading-screens`).
+//! Streaming Bink 1 (`.bik`) video & optional audio player backed by an external local `ffmpeg`
+//! subprocess (Option B, maintainer approval 2026-12-20; `THIRD_PARTY.md`).
+//!
+//! AI-assisted (Antigravity / Gemini 4 Neon).
+//!
+//! **Clean-room, Process-Safety & Verification Notes (`AGENTS.md` rules 1, 7, 10, 11):**
+//! - Zero Gearbox files, video frames, or third-party binaries are committed or linked. All `.bik`
+//!   movies are read strictly at runtime from the player's own installed Borderlands 2 folder.
+//! - Zero new Cargo dependencies: invokes the user's installed `ffmpeg` executable as a separate
+//!   subprocess (discovered via `OPENWILLOW_FFMPEG` or `PATH`) and plays optional decoded stereo
+//!   `f32le` PCM through `ow-host`'s existing `cpal` dependency.
+//! - **Process safety (Rule 10):** stores the exact `std::process::Child` handle(s) it spawned and
+//!   explicitly calls `child.kill()` + `child.wait()` ONLY on its own child handle(s) in `stop()`
+//!   and `Drop` — never kills by image name and never leaks orphaned `ffmpeg` subprocesses.
+//! - **Bink 1 vs Bink 2:** Bink 1 (`BIK*`, e.g. `2K_logo.bik`, `Gearbox_logo.bik`, `NVidia.bik`,
+//!   `Loading.bik`, `Attract.bik`, `MegaIntro.bik`, `TC_*.bik`, `Ep10_AngelEvent.bik`) is decoded
+//!   natively by `ffmpeg`. Bink 2 (`KB2*`, e.g. `Loading_4K.bik`, `Attract_4K.bik`, UHD-pack
+//!   `VO_*_echo_Angel.bik`) is rejected cleanly before spawning `ffmpeg` (`UnsupportedBink2`) so
+//!   callers degrade gracefully.
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::fs::File;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{SampleFormat, Stream, StreamConfig};
+use ow_core::install;
+
+use crate::loading_screen::resolve_movies_dir;
+
+/// Environment variable allowing explicit override of the `ffmpeg` executable path
+/// (set to `"none"` or `"0"` to disable external decoding cleanly).
+pub const FFMPEG_ENV_VAR: &str = "OPENWILLOW_FFMPEG";
+
+/// Minimum header size (bytes) required to parse a Bink 1 (`BIK*`) video header.
+pub const BINK1_HEADER_MIN_BYTES: usize = 36;
+
+/// Hard upper dimension cap (`4096x4096`) enforced on parsed Bink 1 headers before allocating
+/// frame buffers or spawning `ffmpeg`.
+pub const MAX_BINK_DIM: u32 = 4096;
+
+/// Minimum and maximum playback FPS accepted/clamped for Bink 1 streams.
+pub const MIN_BINK_FPS: f64 = 1.0;
+pub const MAX_BINK_FPS: f64 = 120.0;
+
+/// Bounded video frame ring buffer capacity so memory stays compact (~22 MiB max at 720p RGBA).
+pub const MAX_RING_FRAMES: usize = 6;
+
+/// Target sample rate (Hz) requested from `ffmpeg` for stereo `f32le` audio playback.
+const AUDIO_DECODE_SAMPLE_RATE: u32 = 48_000;
+
+/// Maximum buffered interleaved stereo audio samples (~0.6 s at 48 kHz stereo = ~230 KiB).
+const MAX_AUDIO_RING_SAMPLES: usize = (AUDIO_DECODE_SAMPLE_RATE as usize) * 2 * 6 / 10;
+
+/// Windows `CREATE_NO_WINDOW` creation flag preventing console window flashes when spawning
+/// `ffmpeg` from a windowed GUI host.
+#[cfg(windows)]
+const WIN_CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Errors returned when opening or seeking a Bink 1 movie stream.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BinkOpenError {
+    /// `ffmpeg` was not found on `PATH` (or was disabled via `OPENWILLOW_FFMPEG`).
+    Unavailable(String),
+    /// The target `.bik` file does not exist or could not be opened.
+    Io(String),
+    /// The file is Bink 2 (`KB2*`), which external `ffmpeg` cannot decode.
+    UnsupportedBink2 { fourcc: [u8; 4], path: PathBuf },
+    /// The file header is truncated, malformed, or outside strict safety bounds.
+    InvalidHeader(String),
+    /// Failed to spawn the `ffmpeg` child process.
+    SpawnFailed(String),
+}
+
+impl fmt::Display for BinkOpenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unavailable(msg) => write!(f, "ffmpeg unavailable: {msg}"),
+            Self::Io(msg) => write!(f, "bink I/O error: {msg}"),
+            Self::UnsupportedBink2 { fourcc, path } => write!(
+                f,
+                "unsupported Bink 2 codec ({}) in {}",
+                String::from_utf8_lossy(fourcc),
+                path.display()
+            ),
+            Self::InvalidHeader(msg) => write!(f, "invalid Bink 1 header: {msg}"),
+            Self::SpawnFailed(msg) => write!(f, "failed to spawn ffmpeg: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for BinkOpenError {}
+
+/// Parsed 36-byte Bink 1 (`BIK*`) header metadata with strict safety bounds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Bink1Header {
+    pub fourcc: [u8; 4],
+    pub width: u32,
+    pub height: u32,
+    pub frame_count: u32,
+    pub fps_num: u32,
+    pub fps_den: u32,
+    /// Clamped playback frame rate in `[1.0, 120.0]`.
+    pub fps: f64,
+    /// Optional Bink 1 audio track count (offset 40..44 when >= 44 header bytes are available).
+    pub audio_tracks: Option<u32>,
+}
+
+impl Bink1Header {
+    /// Exact byte size of one decoded RGBA8 frame (`width * height * 4`).
+    pub fn frame_byte_len(&self) -> Option<usize> {
+        (self.width as usize)
+            .checked_mul(self.height as usize)?
+            .checked_mul(4)
+    }
+
+    /// Playback frame rate as `f32`, clamped to `1.0..=120.0`.
+    pub fn fps_f32(&self) -> f32 {
+        self.fps as f32
+    }
+
+    /// Approximate total movie duration in seconds.
+    pub fn duration_sec(&self) -> f64 {
+        (f64::from(self.frame_count) / self.fps).max(0.0)
+    }
+}
+
+/// Parses a 36-byte (or 44-byte) Bink 1 (`BIK*`) header in pure Rust with strict bounds
+/// (`1..=4096` width/height, `frame_count >= 1`, `fps` clamped `1..=120`).
+pub fn parse_bink1_header(bytes: &[u8]) -> Result<Bink1Header, BinkOpenError> {
+    if bytes.len() < BINK1_HEADER_MIN_BYTES {
+        return Err(BinkOpenError::InvalidHeader(format!(
+            "header too short ({} < {} bytes)",
+            bytes.len(),
+            BINK1_HEADER_MIN_BYTES
+        )));
+    }
+    let fourcc = [bytes[0], bytes[1], bytes[2], bytes[3]];
+    if &fourcc[0..3] == b"KB2" {
+        return Err(BinkOpenError::UnsupportedBink2 {
+            fourcc,
+            path: PathBuf::new(),
+        });
+    }
+    if &fourcc[0..3] != b"BIK" {
+        return Err(BinkOpenError::InvalidHeader(format!(
+            "unrecognized magic {:?}",
+            fourcc
+        )));
+    }
+
+    let frame_count = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    let width = u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    let height = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);
+    let fps_num = u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]);
+    let fps_den = u32::from_le_bytes([bytes[32], bytes[33], bytes[34], bytes[35]]);
+
+    if width == 0 || height == 0 || width > MAX_BINK_DIM || height > MAX_BINK_DIM {
+        return Err(BinkOpenError::InvalidHeader(format!(
+            "dimensions {width}x{height} out of bounds (1..={MAX_BINK_DIM})"
+        )));
+    }
+    if frame_count == 0 {
+        return Err(BinkOpenError::InvalidHeader("frame_count is 0".into()));
+    }
+    if fps_num == 0 || fps_den == 0 {
+        return Err(BinkOpenError::InvalidHeader(format!(
+            "invalid fps ratio {fps_num}/{fps_den}"
+        )));
+    }
+
+    let raw_fps = f64::from(fps_num) / f64::from(fps_den);
+    if !raw_fps.is_finite() || raw_fps <= 0.0 {
+        return Err(BinkOpenError::InvalidHeader(format!(
+            "non-finite fps {fps_num}/{fps_den}"
+        )));
+    }
+    let fps = raw_fps.clamp(MIN_BINK_FPS, MAX_BINK_FPS);
+    let audio_tracks = if bytes.len() >= 44 {
+        Some(u32::from_le_bytes([
+            bytes[40], bytes[41], bytes[42], bytes[43],
+        ]))
+    } else {
+        None
+    };
+
+    Ok(Bink1Header {
+        fourcc,
+        width,
+        height,
+        frame_count,
+        fps_num,
+        fps_den,
+        fps,
+        audio_tracks,
+    })
+}
+
+/// Reads and parses the Bink 1 (`BIK*`) header from the first 44 bytes of `path`.
+pub fn read_bink1_header(path: &Path) -> Result<Bink1Header, BinkOpenError> {
+    let mut file = File::open(path)
+        .map_err(|e| BinkOpenError::Io(format!("{}: {e}", path.display())))?;
+    let mut buf = [0u8; 44];
+    let n = file
+        .read(&mut buf)
+        .map_err(|e| BinkOpenError::Io(format!("{}: {e}", path.display())))?;
+    match parse_bink1_header(&buf[..n]) {
+        Err(BinkOpenError::UnsupportedBink2 { fourcc, .. }) => {
+            Err(BinkOpenError::UnsupportedBink2 {
+                fourcc,
+                path: path.to_path_buf(),
+            })
+        }
+        other => other,
+    }
+}
+
+/// Returns `true` when `path` exists and begins with a valid Bink 1 (`BIK*`) header.
+pub fn is_bink1_file(path: &Path) -> bool {
+    read_bink1_header(path).is_ok()
+}
+
+/// Discovers an external `ffmpeg` executable via `OPENWILLOW_FFMPEG` (override) or `PATH`.
+///
+/// Setting `OPENWILLOW_FFMPEG` to `"none"`, `"0"`, `"off"`, or a nonexistent path cleanly reports
+/// `None` so callers degrade gracefully without launching a subprocess.
+pub fn find_ffmpeg_executable() -> Option<PathBuf> {
+    if let Some(override_val) = std::env::var_os(FFMPEG_ENV_VAR) {
+        let s = override_val.to_string_lossy();
+        let trimmed = s.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("none")
+            || trimmed == "0"
+            || trimmed.eq_ignore_ascii_case("off")
+        {
+            return None;
+        }
+        let path = PathBuf::from(trimmed);
+        if path.is_file() {
+            return Some(path);
+        }
+        return find_on_path(trimmed);
+    }
+
+    #[cfg(windows)]
+    const NAMES: [&str; 2] = ["ffmpeg.exe", "ffmpeg"];
+    #[cfg(not(windows))]
+    const NAMES: [&str; 1] = ["ffmpeg"];
+
+    for name in NAMES {
+        if let Some(found) = find_on_path(name) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn find_on_path(exe_name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = dir.join(exe_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Resolves a Borderlands 2 movie stem (e.g. `"2K_logo"`, `"Gearbox_logo"`, `"NVidia"`,
+/// `"Loading"`, `"Attract"`, `"MegaIntro"`, `"Ep10_AngelEvent"`, or `"VO_*_echo_Angel"`) inside
+/// `<install_root>/WillowGame/Movies/`, **strictly preferring Bink 1 (`BIK*`) `.bik` over
+/// `*_4K.bik`**.
+///
+/// If `<stem>.bik` is absent, falls back to `<stem>_4K.bik` ONLY if that file is also Bink 1
+/// (`BIK*`); Bink 2 (`KB2*`) files are never returned.
+pub fn resolve_bink1_movie(install_root_or_movies: &Path, stem_or_name: &str) -> Option<PathBuf> {
+    let movies_dir = resolve_movies_dir(install_root_or_movies)?;
+    let trimmed = stem_or_name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let leaf = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    let no_ext = if leaf.len() > 4 && leaf[leaf.len() - 4..].eq_ignore_ascii_case(".bik") {
+        &leaf[..leaf.len() - 4]
+    } else {
+        leaf
+    };
+    let base_stem = if no_ext.len() > 3 && no_ext[no_ext.len() - 3..].eq_ignore_ascii_case("_4k") {
+        &no_ext[..no_ext.len() - 3]
+    } else {
+        no_ext
+    };
+
+    let candidates = [
+        format!("{base_stem}.bik"),
+        format!("{no_ext}.bik"),
+        format!("{base_stem}_4K.bik"),
+    ];
+    for candidate in candidates {
+        if let Ok(Some(path)) = install::resolve_child(&movies_dir, &candidate)
+            && path.is_file()
+            && is_bink1_file(&path)
+        {
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// Playback configuration for [`BinkVideoPlayer`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BinkVideoOptions {
+    /// Loop continuously (`-stream_loop -1`, e.g. for `Loading.bik`).
+    pub looping: bool,
+    /// Enable parallel stereo audio decoding through `cpal` when an output device is present.
+    pub enable_audio: bool,
+    /// Linear audio playback volume (`0.0..=1.0`, default `1.0`).
+    pub volume: f32,
+    /// Initial seek offset in seconds (`>= 0.0`).
+    pub start_sec: f64,
+}
+
+impl Default for BinkVideoOptions {
+    fn default() -> Self {
+        Self {
+            looping: false,
+            enable_audio: true,
+            volume: 1.0,
+            start_sec: 0.0,
+        }
+    }
+}
+
+impl BinkVideoOptions {
+    /// One-shot playback with audio enabled (default for startup logos and cutscenes).
+    pub const fn oneshot_with_audio() -> Self {
+        Self {
+            looping: false,
+            enable_audio: true,
+            volume: 1.0,
+            start_sec: 0.0,
+        }
+    }
+
+    /// Silent looping playback (default for `Loading.bik` and screen-space holograms).
+    pub const fn looping_silent() -> Self {
+        Self {
+            looping: true,
+            enable_audio: false,
+            volume: 0.0,
+            start_sec: 0.0,
+        }
+    }
+
+    /// One-shot silent playback (useful for headless tests and muted streams).
+    pub const fn oneshot_silent() -> Self {
+        Self {
+            looping: false,
+            enable_audio: false,
+            volume: 0.0,
+            start_sec: 0.0,
+        }
+    }
+}
+
+/// One decoded RGBA8 video frame (`width * height * 4` bytes, top-to-bottom sRGB).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BinkFrame {
+    pub width: u32,
+    pub height: u32,
+    pub frame_index: u64,
+    pub rgba: Vec<u8>,
+}
+
+struct VideoRing {
+    frames: VecDeque<BinkFrame>,
+    free_buffers: Vec<Vec<u8>>,
+    eof: bool,
+    stop: bool,
+    failed: bool,
+}
+
+impl VideoRing {
+    fn new() -> Self {
+        Self {
+            frames: VecDeque::with_capacity(MAX_RING_FRAMES),
+            free_buffers: Vec::with_capacity(MAX_RING_FRAMES),
+            eof: false,
+            stop: false,
+            failed: false,
+        }
+    }
+}
+
+struct AudioRing {
+    samples: VecDeque<f32>,
+    stop: bool,
+    eof: bool,
+}
+
+impl AudioRing {
+    fn new() -> Self {
+        Self {
+            samples: VecDeque::with_capacity(MAX_AUDIO_RING_SAMPLES),
+            stop: false,
+            eof: false,
+        }
+    }
+}
+
+struct BinkAudioHandle {
+    ring: Arc<(Mutex<AudioRing>, Condvar)>,
+    child: Arc<Mutex<Option<Child>>>,
+    reader: Option<JoinHandle<()>>,
+    stream: Option<Stream>,
+    stopped: Arc<AtomicBool>,
+}
+
+impl BinkAudioHandle {
+    fn start(
+        ffmpeg: &Path,
+        bik_path: &Path,
+        looping: bool,
+        start_sec: f64,
+        volume: f32,
+    ) -> Option<Self> {
+        let host = cpal::default_host();
+        let device = host.default_output_device()?;
+        let default_cfg = device.default_output_config().ok()?;
+        let out_rate = default_cfg.sample_rate();
+        let out_channels = usize::from(default_cfg.channels());
+        if out_rate == 0 || out_channels == 0 {
+            return None;
+        }
+        let sample_format = default_cfg.sample_format();
+        let stream_config: StreamConfig = default_cfg.into();
+
+        let mut cmd = Command::new(ffmpeg);
+        configure_child_command(&mut cmd);
+        cmd.arg("-hide_banner").arg("-loglevel").arg("error");
+        if looping {
+            cmd.arg("-stream_loop").arg("-1");
+        }
+        cmd.arg("-i").arg(bik_path);
+        if start_sec.is_finite() && start_sec > 0.001 {
+            cmd.arg("-ss").arg(ow_core::fmt::fmt_f(start_sec, 3));
+        }
+        cmd.args([
+            "-vn",
+            "-f",
+            "f32le",
+            "-ac",
+            "2",
+            "-ar",
+            &AUDIO_DECODE_SAMPLE_RATE.to_string(),
+            "-",
+        ]);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+
+        let mut child = cmd.spawn().ok()?;
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        };
+
+        let ring = Arc::new((Mutex::new(AudioRing::new()), Condvar::new()));
+        let child_slot = Arc::new(Mutex::new(Some(child)));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let vol = if volume.is_finite() {
+            volume.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+
+        let reader_ring = Arc::clone(&ring);
+        let reader_child = Arc::clone(&child_slot);
+        let reader_stopped = Arc::clone(&stopped);
+        let Ok(reader) = thread::Builder::new()
+            .name("ow-bink-audio".to_string())
+            .spawn(move || {
+                audio_reader_loop(stdout, reader_ring, reader_child, reader_stopped);
+            })
+        else {
+            stopped.store(true, Ordering::Release);
+            kill_and_reap_child(&child_slot);
+            return None;
+        };
+
+        let cb_ring = Arc::clone(&ring);
+        let cb_stopped = Arc::clone(&stopped);
+        let Some(stream) = build_cpal_audio_stream(
+            &device,
+            stream_config,
+            sample_format,
+            out_rate,
+            out_channels,
+            vol,
+            cb_ring,
+            cb_stopped,
+        ) else {
+            let mut handle = Self {
+                ring,
+                child: child_slot,
+                reader: Some(reader),
+                stream: None,
+                stopped,
+            };
+            handle.stop();
+            return None;
+        };
+        if stream.play().is_err() {
+            let mut handle = Self {
+                ring,
+                child: child_slot,
+                reader: Some(reader),
+                stream: Some(stream),
+                stopped,
+            };
+            handle.stop();
+            return None;
+        }
+
+        Some(Self {
+            ring,
+            child: child_slot,
+            reader: Some(reader),
+            stream: Some(stream),
+            stopped,
+        })
+    }
+
+    fn stop(&mut self) {
+        self.stopped.store(true, Ordering::Release);
+        // Drop the cpal output stream first so audio silences immediately.
+        self.stream = None;
+        {
+            let (lock, cvar) = &*self.ring;
+            if let Ok(mut guard) = lock.lock() {
+                guard.stop = true;
+                guard.samples.clear();
+                cvar.notify_all();
+            }
+        }
+        kill_and_reap_child(&self.child);
+        if let Some(handle) = self.reader.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for BinkAudioHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn audio_reader_loop(
+    mut stdout: std::process::ChildStdout,
+    ring: Arc<(Mutex<AudioRing>, Condvar)>,
+    child_slot: Arc<Mutex<Option<Child>>>,
+    stopped: Arc<AtomicBool>,
+) {
+    let mut byte_buf = [0u8; 4096];
+    let mut leftover = [0u8; 4];
+    let mut leftover_len = 0usize;
+
+    loop {
+        if stopped.load(Ordering::Acquire) {
+            break;
+        }
+        let n = match stdout.read(&mut byte_buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => break,
+        };
+        if stopped.load(Ordering::Acquire) {
+            break;
+        }
+
+        let mut samples_chunk = Vec::with_capacity((leftover_len + n) / 4);
+        let mut idx = 0usize;
+        if leftover_len > 0 {
+            let need = 4 - leftover_len;
+            if n < need {
+                leftover[leftover_len..leftover_len + n].copy_from_slice(&byte_buf[..n]);
+                leftover_len += n;
+                continue;
+            }
+            leftover[leftover_len..4].copy_from_slice(&byte_buf[..need]);
+            let s = f32::from_le_bytes(leftover);
+            samples_chunk.push(if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 });
+            leftover_len = 0;
+            idx = need;
+        }
+        while idx + 4 <= n {
+            let s = f32::from_le_bytes([
+                byte_buf[idx],
+                byte_buf[idx + 1],
+                byte_buf[idx + 2],
+                byte_buf[idx + 3],
+            ]);
+            samples_chunk.push(if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 });
+            idx += 4;
+        }
+        if idx < n {
+            leftover_len = n - idx;
+            leftover[..leftover_len].copy_from_slice(&byte_buf[idx..n]);
+        }
+
+        let (lock, cvar) = &*ring;
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        while !guard.stop && guard.samples.len() >= MAX_AUDIO_RING_SAMPLES {
+            guard = match cvar.wait(guard) {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+        }
+        if guard.stop {
+            break;
+        }
+        guard.samples.extend(samples_chunk);
+    }
+
+    drop(stdout);
+    {
+        let (lock, cvar) = &*ring;
+        if let Ok(mut guard) = lock.lock() {
+            guard.eof = true;
+            cvar.notify_all();
+        }
+    }
+    if stopped.load(Ordering::Acquire) {
+        kill_and_reap_child(&child_slot);
+    } else {
+        reap_child_if_present(&child_slot);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_cpal_audio_stream(
+    device: &cpal::Device,
+    config: StreamConfig,
+    sample_format: SampleFormat,
+    out_rate: u32,
+    out_channels: usize,
+    volume: f32,
+    ring: Arc<(Mutex<AudioRing>, Condvar)>,
+    stopped: Arc<AtomicBool>,
+) -> Option<Stream> {
+    let step = f64::from(AUDIO_DECODE_SAMPLE_RATE) / f64::from(out_rate.max(1));
+    let mut frac_pos = 0.0_f64;
+    let mut prev_l = 0.0_f32;
+    let mut prev_r = 0.0_f32;
+    let mut cur_l = 0.0_f32;
+    let mut cur_r = 0.0_f32;
+    let mut primed = false;
+
+    let mut next_stereo_frame = move || -> (f32, f32) {
+        if stopped.load(Ordering::Acquire) {
+            return (0.0, 0.0);
+        }
+        let (lock, cvar) = &*ring;
+        let Ok(mut guard) = lock.try_lock() else {
+            return (0.0, 0.0);
+        };
+        if !primed {
+            if guard.samples.len() >= 4 {
+                prev_l = guard.samples.pop_front().unwrap_or(0.0);
+                prev_r = guard.samples.pop_front().unwrap_or(0.0);
+                cur_l = guard.samples.pop_front().unwrap_or(0.0);
+                cur_r = guard.samples.pop_front().unwrap_or(0.0);
+                primed = true;
+            } else {
+                return (0.0, 0.0);
+            }
+        }
+        while frac_pos >= 1.0 {
+            prev_l = cur_l;
+            prev_r = cur_r;
+            if guard.samples.len() >= 2 {
+                cur_l = guard.samples.pop_front().unwrap_or(0.0);
+                cur_r = guard.samples.pop_front().unwrap_or(0.0);
+            } else {
+                cur_l = 0.0;
+                cur_r = 0.0;
+            }
+            frac_pos -= 1.0;
+        }
+        let t = frac_pos as f32;
+        let l = (prev_l + (cur_l - prev_l) * t) * volume;
+        let r = (prev_r + (cur_r - prev_r) * t) * volume;
+        frac_pos += step;
+        if guard.samples.len() < MAX_AUDIO_RING_SAMPLES / 2 {
+            cvar.notify_one();
+        }
+        (l.clamp(-1.0, 1.0), r.clamp(-1.0, 1.0))
+    };
+
+    let err_fn = |_err| {};
+    match sample_format {
+        SampleFormat::F32 => device
+            .build_output_stream(
+                config,
+                move |data: &mut [f32], _| {
+                    for frame in data.chunks_exact_mut(out_channels) {
+                        let (l, r) = next_stereo_frame();
+                        if out_channels == 1 {
+                            frame[0] = (l + r) * 0.5;
+                        } else {
+                            frame[0] = l;
+                            frame[1] = r;
+                            for extra in &mut frame[2..] {
+                                *extra = 0.0;
+                            }
+                        }
+                    }
+                },
+                err_fn,
+                None,
+            )
+            .ok(),
+        SampleFormat::I16 => device
+            .build_output_stream(
+                config,
+                move |data: &mut [i16], _| {
+                    for frame in data.chunks_exact_mut(out_channels) {
+                        let (l, r) = next_stereo_frame();
+                        if out_channels == 1 {
+                            frame[0] = (((l + r) * 0.5) * 32767.0) as i16;
+                        } else {
+                            frame[0] = (l * 32767.0) as i16;
+                            frame[1] = (r * 32767.0) as i16;
+                            for extra in &mut frame[2..] {
+                                *extra = 0;
+                            }
+                        }
+                    }
+                },
+                err_fn,
+                None,
+            )
+            .ok(),
+        SampleFormat::U16 => device
+            .build_output_stream(
+                config,
+                move |data: &mut [u16], _| {
+                    for frame in data.chunks_exact_mut(out_channels) {
+                        let (l, r) = next_stereo_frame();
+                        let to_u16 = |v: f32| -> u16 {
+                            (((v.clamp(-1.0, 1.0) * 0.5) + 0.5) * 65535.0) as u16
+                        };
+                        if out_channels == 1 {
+                            frame[0] = to_u16((l + r) * 0.5);
+                        } else {
+                            frame[0] = to_u16(l);
+                            frame[1] = to_u16(r);
+                            for extra in &mut frame[2..] {
+                                *extra = 32768;
+                            }
+                        }
+                    }
+                },
+                err_fn,
+                None,
+            )
+            .ok(),
+        _ => None,
+    }
+}
+
+fn configure_child_command(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        cmd.creation_flags(WIN_CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
+    }
+}
+
+/// Strictly kills and reaps ONLY the exact `Child` process stored in `slot` (`AGENTS.md` Rule 10).
+fn kill_and_reap_child(slot: &Arc<Mutex<Option<Child>>>) {
+    let mut guard = match slot.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if let Some(mut child) = guard.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+fn reap_child_if_present(slot: &Arc<Mutex<Option<Child>>>) {
+    let mut guard = match slot.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if let Some(mut child) = guard.take() {
+        let _ = child.wait();
+    }
+}
+
+fn video_reader_loop(
+    mut stdout: std::process::ChildStdout,
+    header: Bink1Header,
+    frame_bytes: usize,
+    ring: Arc<(Mutex<VideoRing>, Condvar)>,
+    child_slot: Arc<Mutex<Option<Child>>>,
+    stopped: Arc<AtomicBool>,
+) {
+    let mut frame_index: u64 = 0;
+
+    loop {
+        if stopped.load(Ordering::Acquire) {
+            break;
+        }
+
+        // Wait for space in the bounded ring buffer (backpressure keeps RAM tiny) and recycle an
+        // existing frame buffer when available.
+        let mut buf = {
+            let (lock, cvar) = &*ring;
+            let mut guard = match lock.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            while !guard.stop && guard.frames.len() >= MAX_RING_FRAMES {
+                guard = match cvar.wait(guard) {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+            }
+            if guard.stop {
+                break;
+            }
+            match guard.free_buffers.pop() {
+                Some(mut recycled) if recycled.len() == frame_bytes => {
+                    recycled.resize(frame_bytes, 0);
+                    recycled
+                }
+                _ => vec![0u8; frame_bytes],
+            }
+        };
+
+        if let Err(err) = stdout.read_exact(&mut buf) {
+            let (lock, cvar) = &*ring;
+            if let Ok(mut guard) = lock.lock() {
+                guard.eof = true;
+                if err.kind() != std::io::ErrorKind::UnexpectedEof && frame_index == 0 {
+                    guard.failed = true;
+                }
+                cvar.notify_all();
+            }
+            break;
+        }
+
+        let frame = BinkFrame {
+            width: header.width,
+            height: header.height,
+            frame_index,
+            rgba: buf,
+        };
+        frame_index = frame_index.saturating_add(1);
+
+        let (lock, cvar) = &*ring;
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard.stop {
+            break;
+        }
+        guard.frames.push_back(frame);
+        cvar.notify_all();
+    }
+
+    drop(stdout);
+    {
+        let (lock, cvar) = &*ring;
+        if let Ok(mut guard) = lock.lock() {
+            guard.eof = true;
+            cvar.notify_all();
+        }
+    }
+    if stopped.load(Ordering::Acquire) {
+        kill_and_reap_child(&child_slot);
+    } else {
+        reap_child_if_present(&child_slot);
+    }
+}
+
+/// Streaming Bink 1 (`.bik`) video player powered by a bounded external `ffmpeg` subprocess and
+/// native-FPS ring buffer, with optional stereo audio playback via `cpal`.
+pub struct BinkVideoPlayer {
+    ffmpeg_path: PathBuf,
+    bik_path: PathBuf,
+    header: Bink1Header,
+    options: BinkVideoOptions,
+    ring: Arc<(Mutex<VideoRing>, Condvar)>,
+    video_child: Arc<Mutex<Option<Child>>>,
+    video_reader: Option<JoinHandle<()>>,
+    video_stopped: Arc<AtomicBool>,
+    audio: Option<BinkAudioHandle>,
+    current_frame: Option<BinkFrame>,
+    clock_start: Option<Instant>,
+    elapsed_sec: f64,
+    frames_presented: u64,
+    finished: bool,
+    stopped_by_user: bool,
+}
+
+impl BinkVideoPlayer {
+    /// Opens a Bink 1 (`.bik`) file at `bik_path` using `ffmpeg` discovered on `PATH` (or
+    /// `OPENWILLOW_FFMPEG`). Returns `Err(BinkOpenError::Unavailable(_))` cleanly when `ffmpeg` is
+    /// missing, or `Err(BinkOpenError::UnsupportedBink2 { .. })` when given a Bink 2 (`KB2*`) file.
+    pub fn open(bik_path: &Path, options: BinkVideoOptions) -> Result<Self, BinkOpenError> {
+        let header = read_bink1_header(bik_path)?;
+        let Some(ffmpeg_path) = find_ffmpeg_executable() else {
+            return Err(BinkOpenError::Unavailable(
+                "ffmpeg executable not found on PATH or OPENWILLOW_FFMPEG".into(),
+            ));
+        };
+        Self::open_with_ffmpeg(ffmpeg_path, bik_path.to_path_buf(), header, options)
+    }
+
+    /// Resolves `stem` inside `<install_root>/WillowGame/Movies/` (preferring Bink 1 `.bik` over
+    /// `*_4K.bik`) and opens a [`BinkVideoPlayer`] if available.
+    pub fn open_from_install(
+        install_root_or_movies: &Path,
+        stem: &str,
+        options: BinkVideoOptions,
+    ) -> Result<Self, BinkOpenError> {
+        let Some(bik_path) = resolve_bink1_movie(install_root_or_movies, stem) else {
+            return Err(BinkOpenError::Io(format!(
+                "no Bink 1 (.bik) movie found for stem {:?} under {}",
+                stem,
+                install_root_or_movies.display()
+            )));
+        };
+        Self::open(&bik_path, options)
+    }
+
+    fn open_with_ffmpeg(
+        ffmpeg_path: PathBuf,
+        bik_path: PathBuf,
+        header: Bink1Header,
+        options: BinkVideoOptions,
+    ) -> Result<Self, BinkOpenError> {
+        let mut player = Self {
+            ffmpeg_path,
+            bik_path,
+            header,
+            options,
+            ring: Arc::new((Mutex::new(VideoRing::new()), Condvar::new())),
+            video_child: Arc::new(Mutex::new(None)),
+            video_reader: None,
+            video_stopped: Arc::new(AtomicBool::new(false)),
+            audio: None,
+            current_frame: None,
+            clock_start: None,
+            elapsed_sec: 0.0,
+            frames_presented: 0,
+            finished: false,
+            stopped_by_user: false,
+        };
+        player.start_subprocesses(options.start_sec)?;
+        Ok(player)
+    }
+
+    fn start_subprocesses(&mut self, start_sec: f64) -> Result<(), BinkOpenError> {
+        let frame_bytes = self.header.frame_byte_len().ok_or_else(|| {
+            BinkOpenError::InvalidHeader("frame buffer size overflow".into())
+        })?;
+
+        let mut cmd = Command::new(&self.ffmpeg_path);
+        configure_child_command(&mut cmd);
+        cmd.arg("-hide_banner").arg("-loglevel").arg("error");
+        if self.options.looping {
+            cmd.arg("-stream_loop").arg("-1");
+        }
+        cmd.arg("-i").arg(&self.bik_path);
+        if start_sec.is_finite() && start_sec > 0.001 {
+            cmd.arg("-ss").arg(ow_core::fmt::fmt_f(start_sec, 3));
+        }
+        cmd.args(["-an", "-f", "rawvideo", "-pix_fmt", "rgba", "-"]);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+
+        let mut child = cmd.spawn().map_err(|e| {
+            BinkOpenError::SpawnFailed(format!("{}: {e}", self.ffmpeg_path.display()))
+        })?;
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(BinkOpenError::SpawnFailed(
+                "ffmpeg stdout pipe unavailable".into(),
+            ));
+        };
+
+        self.ring = Arc::new((Mutex::new(VideoRing::new()), Condvar::new()));
+        self.video_child = Arc::new(Mutex::new(Some(child)));
+        self.video_stopped = Arc::new(AtomicBool::new(false));
+        self.current_frame = None;
+        self.clock_start = None;
+        self.elapsed_sec = 0.0;
+        self.frames_presented = 0;
+        self.finished = false;
+        self.stopped_by_user = false;
+
+        let ring = Arc::clone(&self.ring);
+        let child_slot = Arc::clone(&self.video_child);
+        let stopped = Arc::clone(&self.video_stopped);
+        let header = self.header;
+        let reader = thread::Builder::new()
+            .name("ow-bink-video".to_string())
+            .spawn(move || {
+                video_reader_loop(stdout, header, frame_bytes, ring, child_slot, stopped);
+            })
+            .map_err(|e| {
+                kill_and_reap_child(&self.video_child);
+                BinkOpenError::SpawnFailed(format!("failed to spawn video reader thread: {e}"))
+            })?;
+        self.video_reader = Some(reader);
+
+        // Start optional stereo audio stream if enabled and file does not explicitly declare 0 audio tracks.
+        let want_audio = self.options.enable_audio
+            && self.options.volume > 0.001
+            && self.header.audio_tracks != Some(0);
+        if want_audio {
+            self.audio = BinkAudioHandle::start(
+                &self.ffmpeg_path,
+                &self.bik_path,
+                self.options.looping,
+                start_sec,
+                self.options.volume,
+            );
+        }
+
+        Ok(())
+    }
+
+    /// Parsed Bink 1 container header.
+    pub const fn header(&self) -> Bink1Header {
+        self.header
+    }
+
+    /// Path of the active `.bik` file.
+    pub fn path(&self) -> &Path {
+        &self.bik_path
+    }
+
+    /// Whether this player was configured to loop continuously.
+    pub const fn is_looping(&self) -> bool {
+        self.options.looping
+    }
+
+    /// Returns `true` when playback has finished (EOF reached and ring buffer drained for
+    /// non-looping playback, or explicitly stopped).
+    pub const fn is_finished(&self) -> bool {
+        self.finished || self.stopped_by_user
+    }
+
+    /// Most recently presented frame, if at least one frame has been decoded.
+    pub fn current_frame(&self) -> Option<&BinkFrame> {
+        self.current_frame.as_ref()
+    }
+
+    /// Total number of video frames presented since start/restart.
+    pub const fn frames_presented(&self) -> u64 {
+        self.frames_presented
+    }
+
+    /// Elapsed playback time in seconds since the first decoded frame arrived.
+    pub const fn elapsed_sec(&self) -> f64 {
+        self.elapsed_sec
+    }
+
+    /// Polls for the latest frame paced to exact native Bink FPS using wall-clock time since the
+    /// first decoded frame arrived. Never blocks the render thread.
+    pub fn poll_frame(&mut self) -> Option<&BinkFrame> {
+        if self.stopped_by_user {
+            return None;
+        }
+        let now = Instant::now();
+        let elapsed = match self.clock_start {
+            Some(start) => now.duration_since(start).as_secs_f64(),
+            None => 0.0,
+        };
+        self.poll_at_elapsed(elapsed, now)
+    }
+
+    /// Polls for the latest frame paced by explicit frame delta `dt_sec` (useful for deterministic
+    /// host stepping or offscreen captures). Never blocks the render thread.
+    pub fn poll_frame_dt(&mut self, dt_sec: f32) -> Option<&BinkFrame> {
+        if self.stopped_by_user {
+            return None;
+        }
+        let now = Instant::now();
+        if self.clock_start.is_some() && dt_sec.is_finite() && dt_sec > 0.0 {
+            self.elapsed_sec += f64::from(dt_sec.min(1.0));
+        }
+        self.poll_at_elapsed(self.elapsed_sec, now)
+    }
+
+    fn poll_at_elapsed(&mut self, elapsed: f64, now: Instant) -> Option<&BinkFrame> {
+        let fps = self.header.fps;
+        let (lock, cvar) = &*self.ring;
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+
+        if self.clock_start.is_none() {
+            if let Some(first) = guard.frames.pop_front() {
+                self.clock_start = Some(now);
+                self.elapsed_sec = 0.0;
+                self.frames_presented = 1;
+                if let Some(old) = self.current_frame.replace(first)
+                    && guard.free_buffers.len() < MAX_RING_FRAMES
+                {
+                    guard.free_buffers.push(old.rgba);
+                }
+                cvar.notify_one();
+            } else if guard.eof {
+                self.finished = true;
+            }
+            return self.current_frame.as_ref();
+        }
+
+        self.elapsed_sec = elapsed;
+        let target_frame_num = ((elapsed * fps).floor().max(0.0) as u64).saturating_add(1);
+        let mut popped_any = false;
+        while self.frames_presented < target_frame_num {
+            let Some(next) = guard.frames.pop_front() else {
+                break;
+            };
+            self.frames_presented = self.frames_presented.saturating_add(1);
+            if let Some(old) = self.current_frame.replace(next)
+                && guard.free_buffers.len() < MAX_RING_FRAMES
+            {
+                guard.free_buffers.push(old.rgba);
+            }
+            popped_any = true;
+        }
+        if popped_any {
+            cvar.notify_one();
+        }
+
+        if !self.options.looping
+            && guard.eof
+            && guard.frames.is_empty()
+            && self.frames_presented < target_frame_num
+        {
+            self.finished = true;
+        }
+
+        self.current_frame.as_ref()
+    }
+
+    /// Waits up to `timeout` for at least one decoded frame to become available (helpful for
+    /// synchronous GPU tests and frame-0 startup readiness).
+    pub fn wait_for_frame(&mut self, timeout: Duration) -> Option<&BinkFrame> {
+        if self.stopped_by_user {
+            return None;
+        }
+        if self.current_frame.is_some() {
+            return self.current_frame.as_ref();
+        }
+        let deadline = Instant::now() + timeout;
+        {
+            let (lock, cvar) = &*self.ring;
+            let mut guard = match lock.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            while guard.frames.is_empty() && !guard.eof && !guard.stop {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let rem = deadline.saturating_duration_since(now);
+                let (next_guard, wait_res) = match cvar.wait_timeout(guard, rem) {
+                    Ok(v) => v,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                guard = next_guard;
+                if wait_res.timed_out() {
+                    break;
+                }
+            }
+        }
+        self.poll_frame()
+    }
+
+    /// Seeks playback to `seconds` (`>= 0.0`) by cleanly restarting our tracked `ffmpeg`
+    /// subprocess(es) at that timestamp.
+    pub fn seek(&mut self, seconds: f64) -> Result<(), BinkOpenError> {
+        let clamped = if seconds.is_finite() && seconds > 0.0 {
+            seconds
+        } else {
+            0.0
+        };
+        self.stop();
+        self.options.start_sec = clamped;
+        self.start_subprocesses(clamped)
+    }
+
+    /// Restarts playback cleanly from frame 0.
+    pub fn restart(&mut self) -> Result<(), BinkOpenError> {
+        self.seek(0.0)
+    }
+
+    /// Immediately stops playback, silences audio, kills & reaps ONLY the exact `ffmpeg` child
+    /// PID(s) spawned by this player, and joins its background reader thread(s).
+    pub fn stop(&mut self) {
+        self.stopped_by_user = true;
+        self.video_stopped.store(true, Ordering::Release);
+        if let Some(mut audio) = self.audio.take() {
+            audio.stop();
+        }
+        {
+            let (lock, cvar) = &*self.ring;
+            if let Ok(mut guard) = lock.lock() {
+                guard.stop = true;
+                guard.frames.clear();
+                guard.free_buffers.clear();
+                cvar.notify_all();
+            }
+        }
+        kill_and_reap_child(&self.video_child);
+        if let Some(handle) = self.video_reader.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for BinkVideoPlayer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Decodes a single RGBA8 frame at `seek_sec` seconds from a Bink 1 `.bik` file via a bounded
+/// one-shot `ffmpeg` subprocess (strictly reaped on completion or error).
+pub fn decode_bink1_single_frame(
+    bik_path: &Path,
+    seek_sec: f64,
+) -> Result<BinkFrame, BinkOpenError> {
+    let mut player = BinkVideoPlayer::open(
+        bik_path,
+        BinkVideoOptions {
+            looping: false,
+            enable_audio: false,
+            volume: 0.0,
+            start_sec: if seek_sec.is_finite() && seek_sec > 0.0 {
+                seek_sec
+            } else {
+                0.0
+            },
+        },
+    )?;
+    let frame = player
+        .wait_for_frame(Duration::from_secs(10))
+        .cloned()
+        .ok_or_else(|| {
+            BinkOpenError::Io(format!(
+                "timed out or reached EOF before decoding a frame from {}",
+                bik_path.display()
+            ))
+        });
+    player.stop();
+    frame
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn synthetic_bink_header(
+        magic: [u8; 4],
+        frames: u32,
+        width: u32,
+        height: u32,
+        fps_num: u32,
+        fps_den: u32,
+        audio_tracks: u32,
+    ) -> [u8; 44] {
+        let mut buf = [0u8; 44];
+        buf[0..4].copy_from_slice(&magic);
+        buf[8..12].copy_from_slice(&frames.to_le_bytes());
+        buf[20..24].copy_from_slice(&width.to_le_bytes());
+        buf[24..28].copy_from_slice(&height.to_le_bytes());
+        buf[28..32].copy_from_slice(&fps_num.to_le_bytes());
+        buf[32..36].copy_from_slice(&fps_den.to_le_bytes());
+        buf[40..44].copy_from_slice(&audio_tracks.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn parse_bink1_header_validates_bounds_and_rejects_bink2() {
+        let valid = synthetic_bink_header(*b"BIKi", 164, 1280, 720, 30000, 1001, 1);
+        let hdr = parse_bink1_header(&valid).expect("valid BIKi header");
+        assert_eq!(hdr.fourcc, *b"BIKi");
+        assert_eq!(hdr.width, 1280);
+        assert_eq!(hdr.height, 720);
+        assert_eq!(hdr.frame_count, 164);
+        assert!((hdr.fps - 29.97002997).abs() < 1e-4);
+        assert_eq!(hdr.audio_tracks, Some(1));
+        assert_eq!(hdr.frame_byte_len(), Some(1280 * 720 * 4));
+
+        // FPS clamping within 1..=120.
+        let fast = synthetic_bink_header(*b"BIKi", 10, 320, 180, 500, 1, 0);
+        assert_eq!(parse_bink1_header(&fast).unwrap().fps, MAX_BINK_FPS);
+        let slow = synthetic_bink_header(*b"BIKi", 10, 320, 180, 1, 5, 0);
+        assert_eq!(parse_bink1_header(&slow).unwrap().fps, MIN_BINK_FPS);
+
+        // Bink 2 (`KB2j`) is cleanly rejected as UnsupportedBink2.
+        let b2 = synthetic_bink_header(*b"KB2j", 180, 3840, 2160, 30, 1, 1);
+        assert!(matches!(
+            parse_bink1_header(&b2),
+            Err(BinkOpenError::UnsupportedBink2 { .. })
+        ));
+
+        // Oversized dimensions (> 4096) rejected.
+        let huge = synthetic_bink_header(*b"BIKi", 10, 4097, 720, 30, 1, 0);
+        assert!(matches!(
+            parse_bink1_header(&huge),
+            Err(BinkOpenError::InvalidHeader(_))
+        ));
+
+        // Zero dims / zero frames / zero fps / truncated rejected.
+        let zero_w = synthetic_bink_header(*b"BIKi", 10, 0, 720, 30, 1, 0);
+        assert!(parse_bink1_header(&zero_w).is_err());
+        let zero_f = synthetic_bink_header(*b"BIKi", 0, 320, 180, 30, 1, 0);
+        assert!(parse_bink1_header(&zero_f).is_err());
+        let zero_den = synthetic_bink_header(*b"BIKi", 10, 320, 180, 30, 0, 0);
+        assert!(parse_bink1_header(&zero_den).is_err());
+        assert!(parse_bink1_header(&valid[..20]).is_err());
+    }
+
+    #[test]
+    fn resolve_bink1_movie_prefers_bink1_over_4k_and_skips_kb2() {
+        let dir = std::env::temp_dir().join(format!(
+            "ow-bink-resolve-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let movies = dir.join("WillowGame").join("Movies");
+        fs::create_dir_all(&movies).unwrap();
+
+        let b1 = synthetic_bink_header(*b"BIKi", 70, 1280, 720, 30, 1, 0);
+        let b1_4k = synthetic_bink_header(*b"BIKi", 181, 1920, 1088, 30, 1, 1);
+        let b2_4k = synthetic_bink_header(*b"KB2j", 71, 3840, 2160, 30, 1, 0);
+
+        fs::write(movies.join("Loading.bik"), b1).unwrap();
+        fs::write(movies.join("Loading_4K.bik"), b2_4k).unwrap();
+        fs::write(movies.join("Only4kBink1_4K.bik"), b1_4k).unwrap();
+        fs::write(movies.join("OnlyBink2.bik"), b2_4k).unwrap();
+
+        // Prefers standard Bink 1 `Loading.bik` even when `Loading_4K.bik` is present or requested.
+        let got = resolve_bink1_movie(&dir, "Loading").expect("must find Loading.bik");
+        assert_eq!(got.file_name().unwrap(), "Loading.bik");
+        let got_4k_req =
+            resolve_bink1_movie(&dir, "Loading_4K.bik").expect("must fall back to BIK1 Loading.bik");
+        assert_eq!(got_4k_req.file_name().unwrap(), "Loading.bik");
+
+        // Falls back to `_4K.bik` if it is itself Bink 1 (`BIK*`) and standard `.bik` is absent.
+        let only4k = resolve_bink1_movie(&dir, "Only4kBink1").expect("BIK1 _4K fallback");
+        assert_eq!(only4k.file_name().unwrap(), "Only4kBink1_4K.bik");
+
+        // Never returns a Bink 2 (`KB2*`) file.
+        assert!(resolve_bink1_movie(&dir, "OnlyBink2").is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_file_and_bink2_return_clean_errors_without_spawning() {
+        let dir = std::env::temp_dir().join(format!(
+            "ow-bink-err-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let missing = dir.join("nope.bik");
+        assert!(matches!(
+            BinkVideoPlayer::open(&missing, BinkVideoOptions::oneshot_silent()),
+            Err(BinkOpenError::Io(_))
+        ));
+
+        let b2_path = dir.join("fake_kb2.bik");
+        let b2 = synthetic_bink_header(*b"KB2j", 100, 960, 540, 30, 1, 0);
+        fs::write(&b2_path, b2).unwrap();
+        assert!(matches!(
+            BinkVideoPlayer::open(&b2_path, BinkVideoOptions::oneshot_silent()),
+            Err(BinkOpenError::UnsupportedBink2 { .. })
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "reads installed Borderlands 2 .bik movies via local ffmpeg"]
+    fn real_install_bink1_streams_frames_loops_and_stops_cleanly() {
+        let root = std::env::var_os("OW_BL2_ROOT")
+            .or_else(|| std::env::var_os("OPENWILLOW_BL2"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2")
+            });
+        assert!(root.is_dir(), "BL2 install not found at {:?}", root);
+        assert!(
+            find_ffmpeg_executable().is_some(),
+            "local ffmpeg must be on PATH for real-install Bink test"
+        );
+
+        // 1. Resolve Bink 1 movies strictly over KB2 4K variants.
+        for stem in ["2K_logo", "Gearbox_logo", "NVidia", "Loading", "Attract", "Ep10_AngelEvent"] {
+            let p = resolve_bink1_movie(&root, stem)
+                .unwrap_or_else(|| panic!("expected Bink 1 movie for stem {stem}"));
+            let hdr = read_bink1_header(&p).expect("Bink 1 header must parse");
+            assert_eq!(&hdr.fourcc[0..3], b"BIK");
+            eprintln!(
+                "[real-install bink] stem={stem} path={:?} {}x{} frames={} fps={}",
+                p.file_name(),
+                hdr.width,
+                hdr.height,
+                hdr.frame_count,
+                ow_core::fmt::fmt_f(hdr.fps, 2)
+            );
+        }
+
+        // 2. Decode real frames from Loading.bik in looping mode, restart, and stop cleanly.
+        let mut player = BinkVideoPlayer::open_from_install(
+            &root,
+            "Loading",
+            BinkVideoOptions::looping_silent(),
+        )
+        .expect("Loading.bik must open via ffmpeg");
+        let first = player
+            .wait_for_frame(Duration::from_secs(5))
+            .expect("Loading.bik must decode frame 0")
+            .clone();
+        assert_eq!(first.width, 1280);
+        assert_eq!(first.height, 720);
+        assert_eq!(first.rgba.len(), 1280 * 720 * 4);
+        assert!(!player.is_finished());
+        player.restart().expect("restart must succeed");
+        let after_restart = player
+            .wait_for_frame(Duration::from_secs(5))
+            .expect("Loading.bik must decode after restart");
+        assert_eq!(after_restart.width, 1280);
+        player.stop();
+        assert!(player.is_finished());
+    }
+}

@@ -3172,6 +3172,21 @@ impl WindowedUiLayer {
         self.compositor.as_ref()
     }
 
+    /// Preferred render-pass texture format used by the attached [`UiCompositor`] for Scaleform
+    /// sRGB-space blending (`Bgra8Unorm` / `Rgba8Unorm` when direct non-sRGB blending is available).
+    pub fn ui_composite_format(&self) -> Option<wgpu::TextureFormat> {
+        self.compositor.as_ref().map(UiCompositor::composite_format)
+    }
+
+    /// Returns `true` when the attached [`UiCompositor`] routes Scaleform compositing through the
+    /// direct non-sRGB (`fs_srgb_target`) sRGB-space blend path (matching BL2's live-confirmed
+    /// `ORACLE-LIVE-3` `WillowHUDGFxMovie_4.bEnableGammaCorrection = False`).
+    pub fn uses_direct_srgb_blend(&self) -> bool {
+        self.compositor
+            .as_ref()
+            .is_some_and(UiCompositor::uses_direct_srgb_blend)
+    }
+
     pub fn bl2_hud_driver(&self) -> Option<&Bl2HudDriver> {
         self.bl2_hud.as_ref()
     }
@@ -4926,6 +4941,11 @@ impl WindowedUiLayer {
         self.cached_fast_travel_layer = None;
         self.cached_scope_layer = None;
         self.prewarm_inventory_key = None;
+        // `UiCompositor::new(device, format)` compiles direct non-sRGB (`fs_srgb_target`)
+        // pipelines for `non_srgb_companion_format(format)` alongside legacy sRGB fallback so
+        // live swapchains (with companion `view_formats`) and `COPY_SRC` offscreen captures
+        // composite BL2 Scaleform UI directly in sRGB space (`D3DRS_SRGBWRITEENABLE = FALSE`,
+        // live-confirmed `ORACLE-LIVE-3` `WillowHUDGFxMovie_4.bEnableGammaCorrection = False`).
         self.compositor = Some(UiCompositor::new(device, format));
         self.device = Some(device.clone());
         self.queue = Some(queue.clone());
@@ -4959,7 +4979,16 @@ impl WindowedUiLayer {
             if !created_wgpu_player && player.is_wgpu() {
                 let _ = player.resize_all(render_size.0, render_size.1);
             }
-            if let Some(pending) = self.pending_bl2_hud.take() {
+            if let Some(mut pending) = self.pending_bl2_hud.take() {
+                // Lift `HUD.swf`'s small dark outer `blur=2.0` text outline `GlowFilter` tags in
+                // memory to compensate for Ruffle 0.7.1's narrower `(blur * scale - 1.0) / 2.0`
+                // box-blur radius vs Scaleform's symmetric `FS2_FBox2Shadow` (**UNVERIFIED**).
+                if let Ok((lifted_bytes, _)) = crate::ui::lift_swf_small_dark_glow_filters(
+                    &pending.descriptor.bytes,
+                    crate::ui::HUD_RUFFLE_DARK_GLOW_LIFT_BLUR_PX,
+                ) {
+                    pending.descriptor.bytes = lifted_bytes;
+                }
                 let handle = player
                     .load_with_virtual_assets(&pending.descriptor, pending.virtual_assets)
                     .map_err(|e| format!("loading native BL2 HUD movie {}: {e}", pending.descriptor.path))?;

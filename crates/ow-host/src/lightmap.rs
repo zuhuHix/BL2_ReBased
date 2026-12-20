@@ -146,13 +146,173 @@ impl ArrayTyper for IrrelevantLightsTyper {
     }
 }
 
-/// The coefficient slots of a texture light map.
+/// The coefficient slots serialized in a texture light map (`0` = environment bounce, `1` = dominant directional
+/// bounce; slot `2` is unused on `460/460` sampled BL2 `StaticMeshComponent`s).
 pub const COEFFICIENTS: usize = 3;
+/// Number of active BL2 directional lightmap texture channels (`LightMapTextures[0..2]`).
+pub const ACTIVE_LIGHTMAP_CHANNELS: usize = 2;
 /// Bytes of one per-vertex light map sample: two `FColor`s (B, G, R, A each).
 pub const SAMPLE_BYTES: usize = 8;
 /// The key prefix of a lighting texture in a renderer's texture source: `lightmap:<file>.<path>` (light map atlases
 /// are top-level objects of each level file, so their bare paths repeat across levels).
 pub const KEY_PREFIX: &str = "lightmap:";
+/// Default UE3 `LightmassSettings.ShadowExponent` (`P_z`, `basepass_fog_sky_spec.md` §1.5).
+pub const DEFAULT_SHADOW_EXPONENT: f32 = 2.0;
+/// Default UE3 `LightmassDirectionalLightSettings.LightSourceAngle` in degrees (`UNVERIFIED` fallback when omitted).
+pub const DEFAULT_LIGHT_SOURCE_ANGLE: f32 = 1.0;
+/// Lower clamp on BL2's SDF shadow `PenumbraSize` (`basepass_fog_sky_spec.md` §1.5).
+pub const MIN_PENUMBRA_SIZE: f32 = 0.001;
+/// Upper clamp on BL2's SDF shadow `PenumbraSize` (`basepass_fog_sky_spec.md` §1.5).
+pub const MAX_PENUMBRA_SIZE: f32 = 1.0;
+
+/// Signed-Distance-Field `ShadowMap2D` decode parameters (`FSignedDistanceFieldShadowTexturePolicy`;
+/// `basepass_fog_sky_spec.md` §1.5).
+///
+/// GPU decode: `vis = pow(saturate((d + p_x) * p_y), shadow_exponent)`.
+/// `penumbra_size` (`clamp(LightSourceAngle / 3.0, 0.001, 1.0)` for directional lights,
+/// `clamp(LightSourceRadius * 0.01, 0.001, 1.0)` for point lights) and `shadow_exponent` (`P_z`)
+/// are proved against BL2's executable light builder; the per-mesh `TransitionScale` mapping into
+/// `(p_x, p_y)` remains `UNVERIFIED`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SdfShadowParameters {
+    /// `LightmassSettings.LightSourceAngle` in degrees (directional lights; `0.0` for point lights).
+    pub light_source_angle: f32,
+    /// `PenumbraSize` clamped to `[0.001, 1.0]`.
+    pub penumbra_size: f32,
+    /// `LightmassSettings.ShadowExponent` (`P_z`, default `2.0`).
+    pub shadow_exponent: f32,
+    /// Distance-field remap bias `P_x = -0.5 + 0.5 / p_y` (`UNVERIFIED` per-mesh `TransitionScale`).
+    pub p_x: f32,
+    /// Distance-field remap scale `P_y = 1.0 / penumbra_size` (`UNVERIFIED` per-mesh `TransitionScale`).
+    pub p_y: f32,
+}
+
+impl SdfShadowParameters {
+    /// Constructs directional-light SDF parameters from `LightmassSettings.LightSourceAngle` (degrees)
+    /// and `LightmassSettings.ShadowExponent` (`basepass_fog_sky_spec.md` §1.5).
+    pub fn from_directional_light(light_source_angle: f32, shadow_exponent: f32) -> Self {
+        let angle = if light_source_angle.is_finite() && light_source_angle >= 0.0 {
+            light_source_angle
+        } else {
+            DEFAULT_LIGHT_SOURCE_ANGLE
+        };
+        let exponent = if shadow_exponent.is_finite() && shadow_exponent > 0.0 {
+            shadow_exponent
+        } else {
+            DEFAULT_SHADOW_EXPONENT
+        };
+        let penumbra_size = (angle / 3.0).clamp(MIN_PENUMBRA_SIZE, MAX_PENUMBRA_SIZE);
+        let p_y = 1.0 / penumbra_size;
+        let p_x = -0.5 + 0.5 / p_y;
+        Self {
+            light_source_angle: angle,
+            penumbra_size,
+            shadow_exponent: exponent,
+            p_x,
+            p_y,
+        }
+    }
+
+    /// Constructs point-light SDF parameters from `LightmassSettings.LightSourceRadius`
+    /// and `LightmassSettings.ShadowExponent` (`basepass_fog_sky_spec.md` §1.5).
+    pub fn from_point_light(light_source_radius: f32, shadow_exponent: f32) -> Self {
+        let radius = if light_source_radius.is_finite() && light_source_radius >= 0.0 {
+            light_source_radius
+        } else {
+            0.0
+        };
+        let exponent = if shadow_exponent.is_finite() && shadow_exponent > 0.0 {
+            shadow_exponent
+        } else {
+            DEFAULT_SHADOW_EXPONENT
+        };
+        let penumbra_size = (radius * 0.01).clamp(MIN_PENUMBRA_SIZE, MAX_PENUMBRA_SIZE);
+        let p_y = 1.0 / penumbra_size;
+        let p_x = -0.5 + 0.5 / p_y;
+        Self {
+            light_source_angle: 0.0,
+            penumbra_size,
+            shadow_exponent: exponent,
+            p_x,
+            p_y,
+        }
+    }
+
+    /// Evaluates `pow(saturate((distance + p_x) * p_y), shadow_exponent)` for one SDF texel sample `d`.
+    pub fn evaluate(&self, distance: f32) -> f32 {
+        if !distance.is_finite() {
+            return 1.0;
+        }
+        let remapped = ((distance + self.p_x) * self.p_y).clamp(0.0, 1.0);
+        ow_core::num::pow_f32(remapped, self.shadow_exponent)
+    }
+}
+
+impl Default for SdfShadowParameters {
+    fn default() -> Self {
+        Self::from_directional_light(DEFAULT_LIGHT_SOURCE_ANGLE, DEFAULT_SHADOW_EXPONENT)
+    }
+}
+
+/// Decoded per-vertex `ShadowMap1D` shadow buffer (`FShadowVertexBufferPolicy`).
+///
+/// Binary layout recovered from installed BL2 level packages (`Sanctuary_P`, `SouthernShelf_P`, `Glacial_P`)
+/// and verified with exact tail-consumption oracles: `i32` sample count, `count` `f32` per-vertex visibility
+/// samples, and a trailing 16-byte `FGuid` (`LightGuid`). Live-frame visual parity remains `UNVERIFIED`.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShadowMap1D {
+    /// Per-vertex shadow visibility samples (`0.0` occluded .. `1.0` lit).
+    pub samples: Vec<f32>,
+    /// The shadow-casting light's `LightGuid` (`[A, B, C, D]`).
+    pub light_guid: [i32; 4],
+}
+
+/// Parses a `ShadowMap1D` export's untagged binary tail (`count: i32`, `samples: [f32; count]`,
+/// `light_guid: [i32; 4]`). Refuses any non-finite float, negative/overflowing count, or unconsumed bytes.
+pub fn parse_shadow_map_1d_tail(tail: &[u8]) -> Result<ShadowMap1D, String> {
+    let mut c = Cursor { bytes: tail, at: 0 };
+    let count = c.count(4)?;
+    let mut samples = Vec::with_capacity(count);
+    for _ in 0..count {
+        samples.push(c.float()?);
+    }
+    let light_guid = [c.word()?, c.word()?, c.word()?, c.word()?];
+    if c.at != tail.len() {
+        return Err(format!(
+            "{} bytes left after ShadowMap1D tail",
+            tail.len() - c.at
+        ));
+    }
+    Ok(ShadowMap1D {
+        samples,
+        light_guid,
+    })
+}
+
+/// Reads and validates a `ShadowMap1D` export from `pkg`.
+pub fn read_shadow_map_1d(pkg: &Package, export: i32) -> Result<ShadowMap1D, String> {
+    let class = class_of(pkg, export)?;
+    if class != "ShadowMap1D" {
+        return Err(format!("a ShadowMap1D reference to a {class}"));
+    }
+    let object = pkg.object(export).map_err(|e| e.to_string())?;
+    let offset = usize::try_from(object.offset).map_err(|_| "a negative export offset")?;
+    let size = usize::try_from(object.size).map_err(|_| "a negative export size")?;
+    let tagged = props::read_tagged(pkg, export, PropertyPrefix::Ordinary.bytes(), &NoArrayTypes)
+        .map_err(|e| e.to_string())?;
+    let end = offset
+        .checked_add(size)
+        .ok_or("the ShadowMap1D export's end overflows")?;
+    let tail_at = offset
+        .checked_add(tagged.end)
+        .ok_or("the ShadowMap1D tail's position overflows")?;
+    let tail = pkg
+        .data
+        .get(tail_at..end)
+        .ok_or("the ShadowMap1D tail is past the data")?;
+    parse_shadow_map_1d_tail(tail)
+}
 
 /// A light map as a component's LOD serializes it (references unresolved).
 #[non_exhaustive]
@@ -396,6 +556,26 @@ pub enum LightMap {
     },
 }
 
+impl LightMap {
+    /// Returns the two active BL2 directional lightmap per-component scale vectors (`LightMapScale[0..2]`:
+    /// slot 0 environment bounce, slot 1 dominant directional bounce). BL2 has no `LightMapAdd` bias and
+    /// `0/460` sampled SMCs use slot 2 (`basepass_fog_sky_spec.md` §1.1).
+    pub fn active_scales(&self) -> [[f32; 3]; ACTIVE_LIGHTMAP_CHANNELS] {
+        match self {
+            Self::Texture { scales, .. } | Self::Vertex { scales, .. } => [scales[0], scales[1]],
+        }
+    }
+
+    /// Returns the two active BL2 directional lightmap texture keys (`LightMapTextures[0..2]`), or `None`
+    /// for a per-vertex light map. Never reads empty slot 2.
+    pub fn active_textures(&self) -> Option<[Option<&str>; ACTIVE_LIGHTMAP_CHANNELS]> {
+        match self {
+            Self::Texture { textures, .. } => Some([textures[0].as_deref(), textures[1].as_deref()]),
+            Self::Vertex { .. } => None,
+        }
+    }
+}
+
 /// The dominant directional light's shadow map of a component.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
@@ -405,8 +585,8 @@ pub struct ShadowMap {
     /// The component's rectangle in the shadow atlas: `uv * uv_scale + uv_bias`.
     pub uv_scale: [f32; 2],
     pub uv_bias: [f32; 2],
-    /// `bIsShadowFactorTexture` (class default true): false on every Sanctuary shadow map, whose textures look like
-    /// distance fields (UNVERIFIED reading).
+    /// `bIsShadowFactorTexture` (class default true): false on SDF shadow maps (`FSignedDistanceFieldShadowTexturePolicy`),
+    /// true on direct linear factor maps (`FShadowTexturePolicy`).
     pub shadow_factor: bool,
 }
 
@@ -444,10 +624,16 @@ pub struct LightingCensus {
     /// Decoded meshes whose tags did not read, or whose `LightMapCoordinateIndex` is negative: no light-map UV set
     /// is known for them, so their components' light maps are not applied (first reasons in `errors`).
     pub uv_set_unread: usize,
-    /// Per-vertex shadow buffers (`ShadowMap1D`), not read.
+    /// Per-vertex shadow buffer references (`ShadowMap1D`) found on LOD 0 of placed components.
     pub shadow_vertex_buffers: usize,
+    /// Total `ShadowMap1D` exports decoded cleanly across the scene's loaded levels.
+    pub shadow_1d_decoded: usize,
+    /// Placed components whose LOD 0 carries a decoded dominant-sun `ShadowMap1D`.
+    pub shadow_1d_sun: usize,
+    /// `ShadowMap1D` exports refused by strict tail validation.
+    pub shadow_1d_refused: usize,
     /// Components whose `IrrelevantLights` lists the dominant directional light's `LightGuid` (and carry no
-    /// overriding sun shadow map), so direct dominant sun/moon light is occluded (`visible = 0.0`).
+    /// overriding sun shadow map or sun `ShadowMap1D`), so direct dominant sun/moon light is occluded (`visible = 0.0`).
     pub sun_occluded: usize,
 }
 
@@ -458,10 +644,19 @@ pub struct SceneLighting {
     /// By placement key (the component's export).
     pub components: OrderedMap<ExportKey, ComponentLight>,
     /// Placement keys whose `StaticMeshComponent.IrrelevantLights` lists the dominant directional light's
-    /// `LightGuid` (with no overriding sun shadow map), so direct dominant sun/moon light is occluded.
+    /// `LightGuid` (with no overriding sun shadow map or sun `ShadowMap1D`), so direct dominant sun/moon light is occluded.
     pub sun_occluded: DetSet<ExportKey>,
     /// Lighting textures by key ([`KEY_PREFIX`]), with their class and holder.
     pub textures: OrderedMap<String, (String, Holder)>,
+    /// Decoded per-vertex `ShadowMap1D` exports across all loaded scene levels, keyed by `(level, export)`.
+    pub shadow_maps_1d: OrderedMap<ExportKey, ShadowMap1D>,
+    /// Dominant-sun per-vertex `ShadowMap1D` buffers attached to placed components, keyed by placement [`ExportKey`].
+    pub component_shadow_1d: OrderedMap<ExportKey, ShadowMap1D>,
+    /// Non-dominant per-vertex `ShadowMap1D` buffers attached to placed components, keyed by placement [`ExportKey`].
+    pub component_other_shadow_1ds: OrderedMap<ExportKey, Vec<ShadowMap1D>>,
+    /// Dominant directional light's SDF `ShadowMap2D` parameters (`LightSourceAngle` -> `PenumbraSize`,
+    /// `ShadowExponent`), extracted from `DominantDirectionalLightComponent.LightmassSettings`.
+    pub sun_sdf_params: SdfShadowParameters,
     /// Each decoded mesh's `LightMapCoordinateIndex`; 0 where the mesh does not serialize it (UNVERIFIED default: on
     /// Sanctuary 377 meshes serialize 1, 2 serialize 2 and none serializes 0, which fits a property serialized only
     /// when it differs from a default of 0). A mesh whose tags did not read is absent ([`LightingCensus::uv_set_unread`]).
@@ -489,14 +684,25 @@ struct PlacementReadOutcome {
     /// Texture references discovered in exact visit order before completion or refusal:
     /// `(canonical_key, class_name, holder)`.
     discovered_textures: Vec<(String, String, Holder)>,
-    result: Result<(ComponentLight, bool), String>,
+    result: Result<(ComponentLight, Option<ShadowMap1D>, Vec<ShadowMap1D>, bool), String>,
 }
 
 impl SceneLighting {
     /// Returns `true` when placement `key` lists the dominant directional light in `IrrelevantLights`
-    /// (with no overriding sun shadow map), so direct dominant sun/moon light is fully occluded.
+    /// (with no overriding sun shadow map or sun `ShadowMap1D`), so direct dominant sun/moon light is fully occluded.
     pub fn is_sun_occluded(&self, key: &ExportKey) -> bool {
         self.sun_occluded.contains(key)
+    }
+
+    /// Returns the decoded dominant-sun per-vertex [`ShadowMap1D`] for placement `key`, if any.
+    pub fn shadow_1d_for(&self, key: &ExportKey) -> Option<&ShadowMap1D> {
+        self.component_shadow_1d.get(key)
+    }
+
+    /// Returns the dominant directional light's [`SdfShadowParameters`] (`LightSourceAngle` ->
+    /// `PenumbraSize` and `ShadowExponent`) for decoding SDF `ShadowMap2D` textures.
+    pub fn sun_sdf_params(&self) -> SdfShadowParameters {
+        self.sun_sdf_params
     }
 
     /// Reads every placement's component of `scene` (loaded through `defs`); `sun_guid` is the dominant directional
@@ -527,6 +733,49 @@ impl SceneLighting {
         threshold: usize,
     ) -> SceneLighting {
         let mut out = SceneLighting::default();
+        out.sun_sdf_params = read_sun_sdf_params(packages, scene, sun_guid);
+
+        // Decode all `ShadowMap1D` exports across loaded scene levels once (in deterministic order) so both
+        // `SceneLighting::shadow_maps_1d` and per-component LOD 0 `shadow_vertex_buffers` share them cleanly.
+        let mut sm1d_jobs: Vec<(ExportKey, &str, PackageId)> = Vec::new();
+        for (lvl_idx, level) in scene.levels.iter().enumerate() {
+            let Ok(lvl_u32) = u32::try_from(lvl_idx) else {
+                continue;
+            };
+            let pkg = packages.get(level.package);
+            let export_count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
+            for exp in 1..=export_count {
+                if class_of(pkg, exp).is_ok_and(|c| c == "ShadowMap1D") {
+                    sm1d_jobs.push((
+                        ExportKey {
+                            level: lvl_u32,
+                            export: exp,
+                        },
+                        level.name.as_str(),
+                        level.package,
+                    ));
+                }
+            }
+        }
+        let sm1d_results = parallel_map_with_threshold(&sm1d_jobs, threshold, |&(key, _, package)| {
+            read_shadow_map_1d(packages.get(package), key.export)
+        });
+        for ((key, level_name, _), res) in sm1d_jobs.into_iter().zip(sm1d_results) {
+            match res {
+                Ok(sm1d) => {
+                    out.census.shadow_1d_decoded += 1;
+                    out.shadow_maps_1d.insert(key, sm1d);
+                }
+                Err(e) => {
+                    out.census.shadow_1d_refused += 1;
+                    if out.errors.len() < KEPT_ERRORS {
+                        out.errors
+                            .push(format!("{level_name}:{} (ShadowMap1D): {e}", key.export));
+                    }
+                }
+            }
+        }
+
         let mesh_jobs: Vec<(&str, &Holder)> = scene
             .meshes
             .iter()
@@ -577,12 +826,21 @@ impl SceneLighting {
             placement_jobs.push((*key, level.name.as_str(), level.package));
         }
 
+        let sm1d_map = &out.shadow_maps_1d;
         let placement_outcomes = parallel_map_with_state(
             &placement_jobs,
             threshold,
             BTreeMap::<(PackageId, i32), CachedTexMeta>::new,
             |tex_cache, &(key, _level_name, package)| {
-                read_component_readonly(packages, package, key.export, sun_guid, tex_cache)
+                read_component_readonly(
+                    packages,
+                    package,
+                    key.level,
+                    key.export,
+                    sun_guid,
+                    sm1d_map,
+                    tex_cache,
+                )
             },
         );
 
@@ -598,7 +856,7 @@ impl SceneLighting {
                 }
             }
             match outcome.result {
-                Ok((light, sun_occluded)) => {
+                Ok((light, shadow_1d, other_shadow_1ds, sun_occluded)) => {
                     out.census.parsed += 1;
                     match &light.light_map {
                         Some(LightMap::Texture { .. }) => out.census.texture_light_maps += 1,
@@ -606,6 +864,13 @@ impl SceneLighting {
                         None => out.census.no_light_map += 1,
                     }
                     out.census.shadowed += usize::from(light.shadow.is_some());
+                    if let Some(sm1d) = shadow_1d {
+                        out.census.shadow_1d_sun += 1;
+                        out.component_shadow_1d.insert(key, sm1d);
+                    }
+                    if !other_shadow_1ds.is_empty() {
+                        out.component_other_shadow_1ds.insert(key, other_shadow_1ds);
+                    }
                     if sun_occluded {
                         out.census.sun_occluded += 1;
                         out.sun_occluded.insert(key);
@@ -900,13 +1165,64 @@ fn resolve_texture_ref(
     Ok(key)
 }
 
+/// Extracts the dominant directional light's `LightmassSettings` (`LightSourceAngle` and `ShadowExponent`)
+/// from the loaded scene's `DominantDirectionalLightComponent`, falling back to [`SdfShadowParameters::default`].
+fn read_sun_sdf_params(
+    packages: &PackageStore,
+    scene: &Scene,
+    sun_guid: Option<[i32; 4]>,
+) -> SdfShadowParameters {
+    let mut fallback: Option<SdfShadowParameters> = None;
+    for level in &scene.levels {
+        let pkg = packages.get(level.package);
+        let export_count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
+        for exp in 1..=export_count {
+            if !class_of(pkg, exp).is_ok_and(|c| c == "DominantDirectionalLightComponent") {
+                continue;
+            }
+            let Ok((_, entries)) = crate::lighting::anchored_tags(
+                pkg,
+                exp,
+                crate::lighting::DIRECTIONAL_ANCHOR,
+                &["Brightness", "LightColor"],
+            ) else {
+                continue;
+            };
+            let params = sdf_params_from_light_entries(&entries);
+            if sun_guid.is_some() && guid_of(&entries, "LightGuid") == sun_guid {
+                return params;
+            }
+            if fallback.is_none() {
+                fallback = Some(params);
+            }
+        }
+    }
+    fallback.unwrap_or_default()
+}
+
+/// Extracts [`SdfShadowParameters`] from a directional light component's decoded properties
+/// (`LightmassSettings.LightSourceAngle` and `LightmassSettings.ShadowExponent`).
+pub fn sdf_params_from_light_entries(entries: &[PropEntry]) -> SdfShadowParameters {
+    let lm = struct_fields(entries, "LightmassSettings");
+    let angle = lm
+        .and_then(|f| float_of(f, "LightSourceAngle"))
+        .unwrap_or(DEFAULT_LIGHT_SOURCE_ANGLE);
+    let exponent = lm
+        .and_then(|f| float_of(f, "ShadowExponent"))
+        .unwrap_or(DEFAULT_SHADOW_EXPONENT);
+    SdfShadowParameters::from_directional_light(angle, exponent)
+}
+
 /// Pure read-only parse of LOD 0 of component `export` of `package`, plus whether `IrrelevantLights` occludes the
 /// dominant sun.
+#[allow(clippy::too_many_arguments)]
 fn read_component_readonly(
     packages: &PackageStore,
     package: PackageId,
+    level: u32,
     export: i32,
     sun_guid: Option<[i32; 4]>,
+    sm1d_map: &OrderedMap<ExportKey, ShadowMap1D>,
     tex_cache: &mut BTreeMap<(PackageId, i32), CachedTexMeta>,
 ) -> PlacementReadOutcome {
     let mut outcome = PlacementReadOutcome {
@@ -915,27 +1231,32 @@ fn read_component_readonly(
         other_shadow_maps: 0,
         second_sun_shadow_maps: 0,
         discovered_textures: Vec::new(),
-        result: Ok((ComponentLight::default(), false)),
+        result: Ok((ComponentLight::default(), None, Vec::new(), false)),
     };
     outcome.result = read_component_body(
         packages,
         package,
+        level,
         export,
         sun_guid,
+        sm1d_map,
         tex_cache,
         &mut outcome,
     );
     outcome
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_component_body(
     packages: &PackageStore,
     package: PackageId,
+    level: u32,
     export: i32,
     sun_guid: Option<[i32; 4]>,
+    sm1d_map: &OrderedMap<ExportKey, ShadowMap1D>,
     tex_cache: &mut BTreeMap<(PackageId, i32), CachedTexMeta>,
     outcome: &mut PlacementReadOutcome,
-) -> Result<(ComponentLight, bool), String> {
+) -> Result<(ComponentLight, Option<ShadowMap1D>, Vec<ShadowMap1D>, bool), String> {
     let pkg = packages.get(package);
     let object = pkg.object(export).map_err(|e| e.to_string())?;
     let offset = usize::try_from(object.offset).map_err(|_| "a negative export offset")?;
@@ -960,7 +1281,7 @@ fn read_component_body(
         .ok_or("the tail is past the data")?;
     let lods = parse_lods(tail, tail_at)?;
     let Some(lod) = lods.first() else {
-        return Ok((ComponentLight::default(), irrelevant_sun));
+        return Ok((ComponentLight::default(), None, Vec::new(), irrelevant_sun));
     };
     outcome.shadow_vertex_buffers += lod.shadow_vertex_buffers.len();
     outcome.override_colors += usize::from(lod.override_colors.is_some());
@@ -990,9 +1311,12 @@ fn read_component_body(
             ..
         } => {
             let mut keys: [Option<String>; COEFFICIENTS] = Default::default();
-            for (k, &t) in keys.iter_mut().zip(textures) {
+            // BL2 uses a 2-texture directional lightmap (`LightMapTextures[0..2]`; slot 2 is empty on
+            // `460/460` sampled SMCs, `basepass_fog_sky_spec.md` §1.1); never resolve slot 2.
+            for idx in 0..ACTIVE_LIGHTMAP_CHANNELS {
+                let t = textures[idx];
                 if t != 0 {
-                    *k = Some(resolve_texture_ref(
+                    keys[idx] = Some(resolve_texture_ref(
                         pkg,
                         package,
                         t,
@@ -1002,9 +1326,10 @@ fn read_component_body(
                     )?);
                 }
             }
+            let active_scales = [scales[0], scales[1], [0.0; 3]];
             Some(LightMap::Texture {
                 textures: keys,
-                scales: *scales,
+                scales: active_scales,
                 uv_scale: *uv_scale,
                 uv_bias: *uv_bias,
             })
@@ -1055,20 +1380,22 @@ fn read_component_body(
                 .unwrap_or(true),
         });
     }
-    let mut sun_shadow_1d = false;
-    if irrelevant_sun && shadow.is_none() && let Some(g) = sun_guid {
-        for &r in &lod.shadow_vertex_buffers {
-            if class_of(pkg, r).is_ok_and(|c| c == "ShadowMap1D")
-                && let Ok(sm1d) =
-                    props::read_tagged(pkg, r, PropertyPrefix::Ordinary.bytes(), &NoArrayTypes)
-                && guid_of(&sm1d.entries, "LightGuid") == Some(g)
-            {
-                sun_shadow_1d = true;
-                break;
+    let mut shadow_1d: Option<ShadowMap1D> = None;
+    let mut other_shadow_1ds: Vec<ShadowMap1D> = Vec::new();
+    for &r in &lod.shadow_vertex_buffers {
+        let decoded = sm1d_map
+            .get(&ExportKey { level, export: r })
+            .cloned()
+            .or_else(|| read_shadow_map_1d(pkg, r).ok());
+        if let Some(sm1d) = decoded {
+            if sun_guid.is_some_and(|g| sm1d.light_guid == g) && shadow_1d.is_none() {
+                shadow_1d = Some(sm1d);
+            } else {
+                other_shadow_1ds.push(sm1d);
             }
         }
     }
-    let sun_occluded = irrelevant_sun && shadow.is_none() && !sun_shadow_1d;
+    let sun_occluded = irrelevant_sun && shadow.is_none() && shadow_1d.is_none();
     let override_colors = lod.override_colors.clone();
     Ok((
         ComponentLight {
@@ -1076,6 +1403,8 @@ fn read_component_body(
             shadow,
             override_colors,
         },
+        shadow_1d,
+        other_shadow_1ds,
         sun_occluded,
     ))
 }
@@ -1319,5 +1648,148 @@ mod l6_7_tests {
             None
         );
         assert_eq!(IrrelevantLightsTyper.element(&top, "Materials"), None);
+    }
+
+    #[test]
+    fn shadow_map_1d_tail_round_trips_and_rejects_malformed_bytes() {
+        let samples = vec![0.0_f32, 0.25, 0.5, 1.0, 1.15];
+        let guid: [i32; 4] = [-878806432, 1105740691, 1852789930, 1925150941];
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(samples.len() as i32).to_le_bytes());
+        for &s in &samples {
+            bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        for &w in &guid {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+
+        let decoded = parse_shadow_map_1d_tail(&bytes).expect("valid ShadowMap1D tail");
+        assert_eq!(decoded.samples, samples);
+        assert_eq!(decoded.light_guid, guid);
+
+        // Truncated tail rejected.
+        assert!(parse_shadow_map_1d_tail(&bytes[..bytes.len() - 1]).is_err());
+        // Trailing byte rejected.
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(parse_shadow_map_1d_tail(&trailing).is_err());
+        // Non-finite float rejected.
+        let mut nan = bytes.clone();
+        nan[4..8].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(parse_shadow_map_1d_tail(&nan).is_err());
+        // Negative count rejected.
+        let mut neg = bytes.clone();
+        neg[0..4].copy_from_slice(&(-1i32).to_le_bytes());
+        assert!(parse_shadow_map_1d_tail(&neg).is_err());
+    }
+
+    #[test]
+    fn sdf_shadow_parameters_and_two_slot_lightmap_scales_match_bl2_spec() {
+        // LightSourceAngle = 1.5 -> PenumbraSize = clamp(1.5 / 3.0, 0.001, 1.0) = 0.5, P_z = 8.0.
+        let sdf = SdfShadowParameters::from_directional_light(1.5, 8.0);
+        assert!((sdf.penumbra_size - 0.5).abs() < 1e-6);
+        assert!((sdf.shadow_exponent - 8.0).abs() < 1e-6);
+        assert!((sdf.p_y - 2.0).abs() < 1e-6);
+        assert!((sdf.p_x - (-0.25)).abs() < 1e-6);
+        // At d = 0.5, (d + P_x) * P_y = 0.5, vis = 0.5^8 = 1/256.
+        assert!((sdf.evaluate(0.5) - (1.0 / 256.0)).abs() < 1e-6);
+        assert_eq!(sdf.evaluate(0.0), 0.0);
+        assert_eq!(sdf.evaluate(1.0), 1.0);
+
+        // Clamping: angle = 0.0 -> min penumbra 0.001; angle = 10.0 -> max penumbra 1.0.
+        assert_eq!(SdfShadowParameters::from_directional_light(0.0, 2.0).penumbra_size, MIN_PENUMBRA_SIZE);
+        assert_eq!(SdfShadowParameters::from_directional_light(10.0, 2.0).penumbra_size, MAX_PENUMBRA_SIZE);
+
+        // Extract from decoded LightmassSettings PropEntry struct.
+        let entries = vec![PropEntry::new(
+            "LightmassSettings",
+            0,
+            PropValue::Struct {
+                ty: "LightmassDirectionalLightSettings".into(),
+                fields: vec![
+                    PropEntry::new("LightSourceAngle", 0, PropValue::Float(2.4), None),
+                    PropEntry::new("ShadowExponent", 0, PropValue::Float(8.0), None),
+                ],
+                start: 0,
+            },
+            None,
+        )];
+        let parsed = sdf_params_from_light_entries(&entries);
+        assert!((parsed.penumbra_size - 0.8).abs() < 1e-6);
+        assert!((parsed.shadow_exponent - 8.0).abs() < 1e-6);
+
+        // LightMap::active_scales & active_textures expose strictly slots 0..1 (no slot 2, no LightMapAdd).
+        let lm = LightMap::Texture {
+            textures: [Some("lm0".into()), Some("lm1".into()), None],
+            scales: [[1.0; 3], [4.25; 3], [0.0; 3]],
+            uv_scale: [0.5, 0.5],
+            uv_bias: [0.0, 0.0],
+        };
+        assert_eq!(lm.active_scales(), [[1.0; 3], [4.25; 3]]);
+        assert_eq!(lm.active_textures(), Some([Some("lm0"), Some("lm1")]));
+    }
+
+    #[test]
+    #[ignore = "reads the installed game (OW_BL2_ROOT)"]
+    fn w8_4_real_install_shadowmap1d_and_sdf_three_map_audit() {
+        use crate::lighting::SceneLights;
+        use crate::scene::SceneAssets;
+        use ow_defs::identity::IdentityPolicy;
+        use ow_object::heap::ObjectSpace;
+        use std::path::PathBuf;
+
+        let root = std::env::var_os("OW_BL2_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2")
+            });
+        let install = crate::find_install(&root).expect("BL2 install");
+        let mut total_sm1d = 0usize;
+        let mut total_sun_sm1d = 0usize;
+        for (map, expected_exp) in [
+            ("Glacial_P", 8.0_f32),
+            ("SouthernShelf_P", 8.0_f32),
+            ("Sanctuary_P", 2.0_f32),
+        ] {
+            let mut defs = DefStore::open(
+                install.cooked.clone(),
+                IdentityPolicy::FirstInScanOrder,
+                ow_core::ParityMode::Off,
+            )
+            .expect("DefStore");
+            let mut space = ObjectSpace::new();
+            let pkg = ow_core::PackageName::parse(map).unwrap();
+            let scene = Scene::load(&mut defs, &mut space, &SceneAssets::new(install.cooked.clone()), &pkg)
+                .expect("Scene::load");
+            let lights = SceneLights::read(&mut defs, &mut space, &scene);
+            let guid = lights.sun.as_ref().and_then(|s| s.light_guid);
+            let baked = SceneLighting::read(&defs, &scene, guid);
+            assert_eq!(
+                baked.census.shadow_1d_refused, 0,
+                "{map}: ShadowMap1D refusals: {:?}",
+                baked.errors
+            );
+            assert!(
+                (baked.sun_sdf_params.shadow_exponent - expected_exp).abs() < 1e-4,
+                "{map}: expected ShadowExponent={expected_exp}, got {:?}",
+                baked.sun_sdf_params
+            );
+            eprintln!(
+                "W8-4 SHADOW AUDIT {map}: shadow_1d_decoded={} component_sun_sm1d={} shadow_vertex_buffers={} sdf={:?}",
+                baked.census.shadow_1d_decoded,
+                baked.census.shadow_1d_sun,
+                baked.census.shadow_vertex_buffers,
+                baked.sun_sdf_params
+            );
+            total_sm1d += baked.census.shadow_1d_decoded;
+            total_sun_sm1d += baked.census.shadow_1d_sun;
+        }
+        eprintln!(
+            "W8-4 SHADOW AUDIT TOTAL: total_sm1d={total_sm1d}, total_component_sun_sm1d={total_sun_sm1d}"
+        );
+        assert!(
+            total_sm1d > 400,
+            "expected > 400 ShadowMap1D instances decoded across Glacial_P/SouthernShelf_P/Sanctuary_P, got {total_sm1d}"
+        );
     }
 }

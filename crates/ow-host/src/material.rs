@@ -56,8 +56,9 @@ use ow_package::PackageId;
 use ow_package::props::{self, NoArrayTypes, PropEntry, PropValue};
 
 use crate::draw::{
-    Channel, DecalProjection, DiffuseCandidate, channel_for_parameter, diffuse_candidates,
-    emissive_candidates, is_allowlisted_decal_material, normal_candidates, specular_candidates,
+    Channel, DecalMaterialSpec, DecalProjection, DiffuseCandidate, channel_for_parameter,
+    decal_material_spec, diffuse_candidates, emissive_candidates, is_supported_decal_material,
+    normal_candidates, specular_candidates,
 };
 use crate::scene::{
     self, Holder, Scene, SceneMaterial, SceneTexture, read, read_bool, read_float, read_object,
@@ -95,12 +96,12 @@ const WINDY_TARP_NEUTRAL_FALLBACK: &str = "Common_Textures.Stub.StubWhite_Gray";
 const WINDY_TARP_REFLECTANCE_SCALE: f32 = 0.44;
 /// Default weathered canvas linear diffuse tint when a `Master_WindyTarp` instance omits `Tarp_Color` (**UNVERIFIED**).
 const WINDY_TARP_DEFAULT_TINT: [f32; 3] = [0.28, 0.22, 0.17];
-/// Grounded dark weathered warm-charcoal linear albedo for lit opaque materials whose stripped base
-/// `DiffuseColor` input is an unconnected zero-black default (`[0.0, 0.0, 0.0]`, e.g.
-/// `Common_Materials.Environment.Master_Black` on `Env_Sanctuary.Meshes.Black_Market_building#sec2`
-/// and Sanctuary `HOSTEL` doorway recesses). Uses a neutral-warm charcoal without cool blue bias so
-/// baked lightmaps, sky bounce, and adjacent neon lights shade dark recesses instead of collapsing
-/// to a pitch-black navy void (`UNVERIFIED` host visual calibration).
+/// Pure linear black output `(0.0, 0.0, 0.0)` matching compiled `Common_Materials.Environment.Master_Black`
+/// (`basepass_fog_sky_spec.md` §2.4; live-frame parity `UNVERIFIED`).
+pub const MASTER_BLACK_PATH: &str = "Common_Materials.Environment.Master_Black";
+pub const MASTER_BLACK_LINEAR: [f32; 3] = [0.0, 0.0, 0.0];
+/// Legacy dark charcoal constant retained for backwards-compatible public API surface;
+/// `Common_Materials.Environment.Master_Black` now emits exact [`MASTER_BLACK_LINEAR`] (`[0.0, 0.0, 0.0]`).
 pub const DARK_CHARCOAL_FALLBACK: [f32; 3] = [0.068, 0.064, 0.056];
 /// Shared translucent world-environment master (`Common_Materials.Environment.Master_WorldTranslucent`)
 /// whose zero-opacity proxy instances (`p_OpacityMod <= 0.0`, e.g.
@@ -157,10 +158,24 @@ pub const MASTER_WORLD_PATH: &str = "Common_Materials.Environment.Master_World";
 /// Base path for BL2's shared rock/cliff master shader (`Mati_GlacierRocks*`, `Mati_SlateRock*`,
 /// `Mati_AridRock`, etc.).
 pub const MASTER_ROCKS_PATH: &str = "Common_Materials.Environment.Master_Rocks";
-/// Grounded cool charcoal-slate linear diffuse multiplier for shadowed arctic glacier rock cliffs
-/// (`Master_Rocks` carrying `GlacierRock` with default identity `p_DiffMod = [1, 1, 1]`, fitted to
-/// `ref_04.png` Southern Shelf cliff shadow contrast; `UNVERIFIED` host visual calibration).
-const ARCTIC_GLACIER_ROCK_TINT_LINEAR: [f32; 3] = [0.60, 0.64, 0.72];
+/// Exact compiled `Master_Rocks` world-XY snow diffuse UV base scale (`basepass_fog_sky_spec.md` §2.1).
+pub const MASTER_ROCKS_SNOW_UV_BASE_SCALE: f32 = 0.0003;
+/// Exact compiled `Master_Rocks` world-XY snow edge-noise UV base scale (`basepass_fog_sky_spec.md` §2.1).
+pub const MASTER_ROCKS_NOISE_UV_BASE_SCALE: f32 = 0.003;
+/// Exact compiled `Master_Rocks` upward slope power exponent (`pow(d_up, 25.0) * 100.0`; §2.1).
+pub const MASTER_ROCKS_SLOPE_EXPONENT: f32 = 25.0;
+/// Exact compiled `Master_Rocks` upward slope scale (`pow(d_up, 25.0) * 100.0`; §2.1).
+pub const MASTER_ROCKS_SLOPE_SCALE: f32 = 100.0;
+/// Exact compiled `Master_Rocks` default snow-cap `p_VertexPaintNoiseMod` `(10.0, -1.0)` (§2.1).
+pub const MASTER_ROCKS_DEFAULT_SNOW_NOISE_MOD: [f32; 2] = [10.0, -1.0];
+/// Exact compiled `Master_Rocks` default `sw_VertexPaint` `p_VertexNoiseUVMod` (`8.0`; §2.1).
+pub const MASTER_ROCKS_DEFAULT_VP_NOISE_UV_MOD: f32 = 8.0;
+/// Exact compiled `Master_Rocks` default `sw_VertexPaint` `p_VertexPaintNoiseMod` `(6.0, -1.0)` (§2.1).
+pub const MASTER_ROCKS_DEFAULT_VP_NOISE_MOD: [f32; 2] = [6.0, -1.0];
+/// Exact compiled `Master_World` default `p_HighlightsIntensity` (`2.0`; `basepass_fog_sky_spec.md` §2.2).
+pub const MASTER_WORLD_DEFAULT_HIGHLIGHTS_INTENSITY: f32 = 2.0;
+/// Exact compiled `Master_World` default `p_ShadowsIntensity` (`2.0`; `basepass_fog_sky_spec.md` §2.2).
+pub const MASTER_WORLD_DEFAULT_SHADOWS_INTENSITY: f32 = 2.0;
 /// Sanctuary plaza cobblestone/road material (`Env_Sanctuary.Materials.Mat_IceRoadSanctuary`).
 const MAT_ICE_ROAD_SANCTUARY_PATH: &str = "Env_Sanctuary.Materials.Mat_IceRoadSanctuary";
 /// Grounded cool slate-asphalt linear diffuse multiplier for `Mat_IceRoadSanctuary` so sunlit
@@ -201,16 +216,15 @@ const MAT_FROZEN_LAKE_SNOW_COVERAGE: f32 = 0.65;
 /// tinted by `p_DiffuseColor` (UNVERIFIED host visual approximation).
 const ICE_ROCK_MASTER: &str = "Prop_Skybox.MoveMe.Master_IceRock";
 /// Claptrap's Place igloo wall master (`Glacial_P.upk` verified: carries `IceBlocks_Dif`, `IceBlocks_Nrm`,
-/// `p_InternalGlowTexture = Prop_Skybox.MoveMe.Ice_Dif`, and `p_DiffuseColor = [0.959, 0.994, 1.110]`).
-const IGLOO_WALLS_MASTER: &str = "Prop_Igloo.Materials.Master_IglooWalls";
-/// Cool glacial blue-ice linear absorption multiplier applied to `Master_IglooWalls` / `Master_IglooWallsNoGlow`
-/// over neutral grey `IceBlocks_Dif` (fitted to real BL2 `ref_02.png` & `04_switch_fov90.png` igloo-vs-metal
-/// chromaticity; strongly absorbs warm indoor fire-barrel/desk-lamp red lightmaps so Claptrap's Place ice
-/// blocks read as cool snowy glacial ice instead of flat smooth peach slabs; UNVERIFIED host calibration).
-const IGLOO_WALLS_ICE_TINT_LINEAR: [f32; 3] = [0.18, 0.50, 0.84];
-/// Calibrated snow-cap coverage for `Master_IglooWalls` / `Master_IglooWallsNoGlow` when `cooked_textures`
-/// explicitly carries `Prop_Terrain.Textures.Snow_Dif` (`UNVERIFIED` host visual calibration).
-const IGLOO_WALLS_SNOW_COVERAGE: f32 = 0.68;
+/// `Snow_Dif`, `p_InternalGlowTexture = Prop_Skybox.MoveMe.Ice_Dif`, and `p_DiffuseColor = [0.9589, 0.994, 1.11]`).
+pub const MASTER_IGLOO_WALLS_PATH: &str = "Prop_Igloo.Materials.Master_IglooWalls";
+const IGLOO_WALLS_MASTER: &str = MASTER_IGLOO_WALLS_PATH;
+/// Exact compiled `Master_IglooWalls` default `p_DiffuseColor` (`basepass_fog_sky_spec.md` §2.3).
+pub const MASTER_IGLOO_WALLS_DEFAULT_DIFFUSE_COLOR: [f32; 3] = [0.9589, 0.994, 1.11];
+/// Exact compiled `Master_IglooWalls` multiplicative `IceBlocks_Dif` factor (`3.0 * IceBlocks_Dif * Snow_Dif * p_DiffuseColor`; §2.3).
+pub const MASTER_IGLOO_WALLS_DIFFUSE_MULTIPLIER: f32 = 3.0;
+/// Exact compiled `Master_IglooWalls` default `p_InternalGlowRadiusScale` (`1.3`; §2.3).
+pub const MASTER_IGLOO_WALLS_DEFAULT_GLOW_RADIUS_SCALE: f32 = 1.3;
 /// Glacial ice-pack material whose cooked textures include bright cyan `Ice_Dif` alongside `SnowDrift_01_Dif`
 /// (UNVERIFIED host visual approximation).
 const MAT_ICE_PATH: &str = "Prop_Skybox.MoveMe.Mat_Ice";
@@ -225,10 +239,6 @@ const MAT_ICE_NO_EMISSIVE_TINT_LINEAR: [f32; 3] = [0.16, 0.38, 0.64];
 /// Glacial ice-falls material (`Glacial_P.upk` verified: carries cooked `p_DiffuseColor = [0.212, 0.292, 0.360]`
 /// over `DirtySnow_Dif` + `Falls_Nrm`).
 const MAT_ICE_FALLS_PATH: &str = "Prop_IcePack.Material.Mat_IceFalls";
-/// Partial single-multiplier blend weight for `Master_World` `sw_Colorize = true` instances whose primary painted
-/// zone is driven by cooked `p_AColorMidtone` (keeps unpainted trim/bolts readable without per-pixel `p_Masks`
-/// sampling while preserving distinct painted variants across maps; UNVERIFIED host approximation).
-const MASTER_WORLD_COLORIZE_BLEND: f32 = 0.55;
 /// Radial sphere falloff texture (`border_max_rgb == 0`, white center) used to approximate
 /// [`VOLUMETRIC_ENV_MASTER`] additively without hard quad edges (UNVERIFIED).
 const VOLUMETRIC_ENV_SPHERE_TEX: &str = "FX_Shared_Gradients.Textures.Round_Sphere_Dif";
@@ -592,7 +602,6 @@ const SNOW_CAPPED_GLACIER_BASES: &[&str] = &[
     "Env_Glacial.Materials.Mat_GlacierLightEmissiveVertexPaintLight",
     "Prop_Skybox.MoveMe.Master_IceRock",
     "Prop_Skybox.MoveMe.Mat_Ice",
-    IGLOO_WALLS_MASTER,
 ];
 
 /// Ported from `tools/prepare_level.py` `INSPECTED_SCENE_MATERIAL_RECIPES` (UNVERIFIED host visual approximations).
@@ -1271,6 +1280,250 @@ pub fn decode_mic_static_parameters(
     })
 }
 
+/// Exact compiled `Master_World` `sw_Colorize = true` stacked `p_Masks` 3-zone colorizer metadata
+/// (`basepass_fog_sky_spec.md` §2.2; proved against compiled SM3 shader, live-frame parity `UNVERIFIED`).
+///
+/// Upper half of `p_Masks` `(u, 0.5*v)` holds highlight (`r`) and shadow (`g`) weights multiplied by
+/// `highlights_intensity` / `shadows_intensity` (default `2.0`); lower half `(u, 0.5*v + 0.5)` holds
+/// sequential Zone A/B/C blend weights `(r, g, b)` composited starting from `(1, 1, 1)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MasterWorldColorizeParams {
+    /// Cooked `p_Masks` texture path, when bound on the material chain.
+    pub masks_texture: Option<String>,
+    pub highlights_intensity: f32,
+    pub shadows_intensity: f32,
+    pub midtone_a: [f32; 3],
+    pub hilight_a: [f32; 3],
+    pub shadow_a: [f32; 3],
+    pub midtone_b: [f32; 3],
+    pub hilight_b: [f32; 3],
+    pub shadow_b: [f32; 3],
+    pub midtone_c: [f32; 3],
+    pub hilight_c: [f32; 3],
+    pub shadow_c: [f32; 3],
+}
+
+impl MasterWorldColorizeParams {
+    /// Evaluates the exact compiled 3-zone stacked `p_Masks` colorizer multiplier `T_3` for upper-half
+    /// sample `m_top` and lower-half sample `m_bot` (`basepass_fog_sky_spec.md` §2.2.4).
+    pub fn evaluate(&self, m_top: [f32; 3], m_bot: [f32; 3]) -> [f32; 3] {
+        let lerp3 = |a: [f32; 3], b: [f32; 3], t: f32| -> [f32; 3] {
+            [
+                a[0] + (b[0] - a[0]) * t,
+                a[1] + (b[1] - a[1]) * t,
+                a[2] + (b[2] - a[2]) * t,
+            ]
+        };
+        let w_hi = (m_top[0] * self.highlights_intensity).clamp(0.0, 1.0);
+        let w_sh = (m_top[1] * self.shadows_intensity).clamp(0.0, 1.0);
+        let zone_a = lerp3(lerp3(self.midtone_a, self.hilight_a, w_hi), self.shadow_a, w_sh);
+        let zone_b = lerp3(lerp3(self.midtone_b, self.hilight_b, w_hi), self.shadow_b, w_sh);
+        let zone_c = lerp3(lerp3(self.midtone_c, self.hilight_c, w_hi), self.shadow_c, w_sh);
+        let t1 = lerp3([1.0, 1.0, 1.0], zone_a, m_bot[0].clamp(0.0, 1.0));
+        let t2 = lerp3(t1, zone_b, m_bot[1].clamp(0.0, 1.0));
+        lerp3(t2, zone_c, m_bot[2].clamp(0.0, 1.0))
+    }
+}
+
+/// Exact compiled `Master_Rocks` snow-on-top, vertex-paint, and height-fade metadata
+/// (`basepass_fog_sky_spec.md` §2.1; proved against compiled SM3 shader, live-frame parity `UNVERIFIED`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MasterRocksParams {
+    pub diff_uv_mod: [f32; 2],
+    pub normal_uv_mod: [f32; 2],
+    pub normal_mod: [f32; 3],
+    pub diff_mod: [f32; 3],
+    /// `sw_EnableSnowOnTop = true`.
+    pub enable_snow_on_top: bool,
+    /// `p_SnowDiffuse` (typically `Prop_Terrain.Textures.Snow_Dif`).
+    pub snow_diffuse_texture: Option<String>,
+    pub snow_color: [f32; 3],
+    pub snow_amount: [f32; 3],
+    /// Multiplier for world-XY snow diffuse UV (`world_xy * snow_uv_scale * 0.0003`).
+    pub snow_uv_scale: f32,
+    /// Multiplier for world-XY snow edge-noise UV (`world_xy * snow_noise_uv_scale * 0.003`).
+    pub snow_noise_uv_scale: f32,
+    /// Sharp upward-slope exponent (`25.0`).
+    pub slope_exponent: f32,
+    /// Sharp upward-slope scale (`100.0`).
+    pub slope_scale: f32,
+    /// Edge breakup noise texture (`p_VertexPaintNoise`, typically `WaterHqNoise_Gray`).
+    pub noise_texture: Option<String>,
+    /// Channel mask sampled from `noise_texture` (`p_VertexPaintNoiseChan`, default B).
+    pub noise_channel: StaticComponentMask,
+    /// Snow edge-noise scale/bias (`p_VertexPaintNoiseMod`, default `[10.0, -1.0]`).
+    pub snow_noise_mod: [f32; 2],
+    /// `sw_VertexPaint = true` (red-channel `vc.r` diffuse + normal blend).
+    pub enable_vertex_paint: bool,
+    /// Secondary diffuse (`p_DiffuseVertexPaint` / `p_DiffuseB`).
+    pub vertex_paint_diffuse_texture: Option<String>,
+    /// Secondary normal (`p_NormalVertexPaint`).
+    pub vertex_paint_normal_texture: Option<String>,
+    pub vertex_paint_dif_mod: [f32; 3],
+    /// UV0 multiplier for vertex-paint noise (`p_VertexNoiseUVMod`, default `8.0`).
+    pub vertex_noise_uv_mod: f32,
+    /// Vertex-paint edge-noise scale/bias (`p_VertexPaintNoiseMod`, default `[6.0, -1.0]`).
+    pub vertex_paint_noise_mod: [f32; 2],
+    /// `sw_HeightFade = true`.
+    pub enable_height_fade: bool,
+    pub fade_width: f32,
+    pub fade_height: f32,
+    pub diffuse_fade_texture: Option<String>,
+    pub diffuse_fade_mod: [f32; 3],
+}
+
+impl MasterRocksParams {
+    /// World-space planar snow diffuse UV: `world_xy * snow_uv_scale * 0.0003`.
+    pub fn snow_world_uv(&self, world_xy: [f32; 2]) -> [f32; 2] {
+        let s = self.snow_uv_scale * MASTER_ROCKS_SNOW_UV_BASE_SCALE;
+        [world_xy[0] * s, world_xy[1] * s]
+    }
+
+    /// World-space planar snow noise UV: `world_xy * snow_noise_uv_scale * 0.003`.
+    pub fn noise_world_uv(&self, world_xy: [f32; 2]) -> [f32; 2] {
+        let s = self.snow_noise_uv_scale * MASTER_ROCKS_NOISE_UV_BASE_SCALE;
+        [world_xy[0] * s, world_xy[1] * s]
+    }
+
+    /// Evaluates the exact `Master_Rocks` upward snow-cap mask `m_snow` with sharp `pow(d_up, 25)*100`
+    /// threshold and triangle-wave edge noise breakup (`basepass_fog_sky_spec.md` §2.1.3).
+    pub fn snow_mask(&self, d_up: f32, noise_val: f32) -> f32 {
+        let d = d_up.clamp(0.0, 1.0);
+        let m_base = if d > 1e-6 {
+            (ow_core::num::pow_f32(d, self.slope_exponent) * self.slope_scale).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let b_edge = 1.0 - (2.0 * m_base - 1.0).abs();
+        (m_base + b_edge * (noise_val * self.snow_noise_mod[0] + self.snow_noise_mod[1]))
+            .clamp(0.0, 1.0)
+    }
+
+    /// Evaluates the exact `Master_Rocks` `sw_VertexPaint` mask `m_vp` driven by `vc.r` and
+    /// triangle-wave edge noise breakup (`basepass_fog_sky_spec.md` §2.1.4).
+    pub fn vertex_paint_mask(&self, vc_r: f32, noise_val: f32) -> f32 {
+        let r = vc_r.clamp(0.0, 1.0);
+        let b_vp = 1.0 - (2.0 * r - 1.0).abs();
+        (r + b_vp * (noise_val * self.vertex_paint_noise_mod[0] + self.vertex_paint_noise_mod[1]))
+            .clamp(0.0, 1.0)
+    }
+
+    /// Evaluates `sw_VertexPaint` dual diffuse + normal blend prior to `p_DiffMod` / `p_NormalMod`
+    /// (`basepass_fog_sky_spec.md` §2.1.4).
+    pub fn blend_vertex_paint(
+        &self,
+        diff_a: [f32; 3],
+        diff_b: [f32; 3],
+        norm_a: [f32; 3],
+        norm_b: [f32; 3],
+        vc_r: f32,
+        noise_val: f32,
+    ) -> ([f32; 3], [f32; 3]) {
+        let m = self.vertex_paint_mask(vc_r, noise_val);
+        let lerp3 = |a: [f32; 3], b: [f32; 3]| -> [f32; 3] {
+            [
+                a[0] + (b[0] - a[0]) * m,
+                a[1] + (b[1] - a[1]) * m,
+                a[2] + (b[2] - a[2]) * m,
+            ]
+        };
+        let diff_b_mod = [
+            diff_b[0] * self.vertex_paint_dif_mod[0],
+            diff_b[1] * self.vertex_paint_dif_mod[1],
+            diff_b[2] * self.vertex_paint_dif_mod[2],
+        ];
+        let blended_diff = lerp3(diff_a, diff_b_mod);
+        let rock_diff = [
+            blended_diff[0] * self.diff_mod[0],
+            blended_diff[1] * self.diff_mod[1],
+            blended_diff[2] * self.diff_mod[2],
+        ];
+        let blended_norm = lerp3(norm_a, norm_b);
+        (rock_diff, blended_norm)
+    }
+}
+
+/// Exact compiled `Master_IglooWalls` (`Glacial_P` `ref_02`) material parameters
+/// (`basepass_fog_sky_spec.md` §2.3; proved against compiled SM3 shader, live-frame parity `UNVERIFIED`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MasterIglooWallsParams {
+    pub ice_blocks_diffuse: Option<String>,
+    pub ice_blocks_normal: Option<String>,
+    pub snow_detail_diffuse: Option<String>,
+    pub internal_glow_texture: Option<String>,
+    pub simple_reflect_texture: Option<String>,
+    /// `p_DiffuseUVScale` applied to `Snow_Dif` (`uv0 * diffuse_uv_scale`).
+    pub diffuse_uv_scale: [f32; 2],
+    /// `p_DiffuseColor` (default `[0.9589, 0.994, 1.11]`).
+    pub diffuse_color: [f32; 3],
+    /// Fixed `3.0` multiplier on `IceBlocks_Dif`.
+    pub diffuse_multiplier: f32,
+    /// `p_NormalMod` applied to `IceBlocks_Nrm`.
+    pub normal_mod: [f32; 3],
+    /// `p_InternalGlowColor` (`[0, 0, 0]` on `Master_IglooWallsNoGlow`).
+    pub internal_glow_color: [f32; 3],
+    /// `p_InternalGlowRadiusScale` (default `1.3`).
+    pub internal_glow_radius_scale: f32,
+    pub has_internal_glow: bool,
+}
+
+impl MasterIglooWallsParams {
+    /// Exact compiled `Master_IglooWalls` diffuse:
+    /// `(3.0 * IceBlocks_Dif(uv0)) * Snow_Dif(uv0 * p_DiffuseUVScale) * p_DiffuseColor` (§2.3.2).
+    pub fn evaluate_diffuse(&self, ice_blocks_rgb: [f32; 3], snow_rgb: [f32; 3]) -> [f32; 3] {
+        [
+            self.diffuse_multiplier * ice_blocks_rgb[0] * snow_rgb[0] * self.diffuse_color[0],
+            self.diffuse_multiplier * ice_blocks_rgb[1] * snow_rgb[1] * self.diffuse_color[1],
+            self.diffuse_multiplier * ice_blocks_rgb[2] * snow_rgb[2] * self.diffuse_color[2],
+        ]
+    }
+
+    /// Exact compiled `Master_IglooWalls` emissive: radial internal `Ice_Dif` glow + cubic spark reflection,
+    /// modulated by `TimeOfDayLightColor.rgb * TimeOfDayLightColor.a / 3.0` and clamped to `4.0` (§2.3.3).
+    pub fn evaluate_emissive(
+        &self,
+        ice_dif_rgb: [f32; 3],
+        ice_blocks_rgb: [f32; 3],
+        simple_reflect_rgb: [f32; 3],
+        dist_from_center: f32,
+        object_radius: f32,
+        tod_light_rgba: [f32; 4],
+    ) -> [f32; 3] {
+        let denom = (object_radius * self.internal_glow_radius_scale).max(1e-4);
+        let ratio = dist_from_center.max(0.0) / denom;
+        let r_base = (1.0 - ratio * ratio).max(0.0);
+        let r2 = r_base * r_base;
+        let g_rad = r2 * r2 * r2;
+        let e_int = if self.has_internal_glow {
+            [
+                ice_dif_rgb[0] * self.internal_glow_color[0] * g_rad,
+                ice_dif_rgb[1] * self.internal_glow_color[1] * g_rad,
+                ice_dif_rgb[2] * self.internal_glow_color[2] * g_rad,
+            ]
+        } else {
+            [0.0; 3]
+        };
+        let spark_base = ice_blocks_rgb[0] * ice_blocks_rgb[2] * 3.4;
+        let spark2 = spark_base * spark_base;
+        let m_spark = spark2 * spark2;
+        let e_refl = [
+            0.02 * simple_reflect_rgb[0] * m_spark,
+            0.02 * simple_reflect_rgb[1] * m_spark,
+            0.02 * simple_reflect_rgb[2] * m_spark,
+        ];
+        let tod_scale = [
+            tod_light_rgba[0] * tod_light_rgba[3] / 3.0,
+            tod_light_rgba[1] * tod_light_rgba[3] / 3.0,
+            tod_light_rgba[2] * tod_light_rgba[3] / 3.0,
+        ];
+        [
+            ((e_int[0] + e_refl[0]) * tod_scale[0]).clamp(0.0, 4.0),
+            ((e_int[1] + e_refl[1]) * tod_scale[1]).clamp(0.0, 4.0),
+            ((e_int[2] + e_refl[2]) * tod_scale[2]).clamp(0.0, 4.0),
+        ]
+    }
+}
+
 /// What the packages say about one material.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
@@ -1310,14 +1563,20 @@ pub struct MaterialInfo {
     pub diffuse_tint: [f32; 3],
     /// Linear RGB emissive colour / multiplier (default `[0.0, 0.0, 0.0]`; UNVERIFIED host approximation).
     pub emissive_color: [f32; 3],
-    /// Linear RGB specular colour (from `p_SpecColor_SpecPow` / `SpecularColor`, or dielectric default; UNVERIFIED).
+    /// Linear RGB specular colour (zero on `Master_World`, `Master_Rocks`, and `Master_Black`; UNVERIFIED).
     pub specular_color: [f32; 3],
-    /// Blinn-Phong specular exponent clamped to `[4.0, 128.0]` (default `24.0`; UNVERIFIED).
+    /// Phong/Blinn-Phong specular exponent clamped to `[4.0, 128.0]` (default `24.0`; UNVERIFIED).
     pub specular_power: f32,
     /// World-up snow top-coating `[linear_r, linear_g, linear_b, coverage]` (`coverage == 0.0` disables;
     /// driven strictly by cooked `sw_EnableSnowOnTop` / `p_SnowColor` / `p_SnowAmount` or cooked snow-capped
     /// glacier/ice-rock bases; UNVERIFIED host approximation).
     pub snow_overlay: [f32; 4],
+    /// Exact stacked `p_Masks` 3-zone colorize metadata for `Master_World` (`sw_Colorize = true`).
+    pub master_world_colorize: Option<MasterWorldColorizeParams>,
+    /// Exact `Master_Rocks` snow-on-top, vertex-paint, and height-fade parameters.
+    pub master_rocks: Option<MasterRocksParams>,
+    /// Exact `Master_IglooWalls` (`IceBlocks_Dif`, `Snow_Dif`, `p_DiffuseUVScale`, `p_DiffuseColor`, `Ice_Dif`) parameters.
+    pub master_igloo_walls: Option<MasterIglooWallsParams>,
     /// Whether UE3 distance/height fog affects this material (`true` by default; `false` when cooked
     /// `bAllowFog == false` on the base `Material` or for enabled aurora borealis sky ribbons so
     /// skybox `BorealisMesh` ribbons are not extinguished by height fog; UNVERIFIED).
@@ -1352,6 +1611,9 @@ impl MaterialInfo {
             specular_color: DEFAULT_DIELECTRIC_SPECULAR_COLOR,
             specular_power: DEFAULT_SPECULAR_POWER,
             snow_overlay: [0.0, 0.0, 0.0, 0.0],
+            master_world_colorize: None,
+            master_rocks: None,
+            master_igloo_walls: None,
             allow_fog: true,
             sky: None,
             error: None,
@@ -1413,6 +1675,38 @@ impl MaterialInfo {
             .as_deref()
             .map(strip_package_prefix)
             .is_some_and(|b| b.eq_ignore_ascii_case(MASTER_WORLD_PATH))
+    }
+
+    /// Whether this `Master_World` chain explicitly enables `sw_VertexPaint = true`
+    /// (`basepass_fog_sky_spec.md` §2.2.5: `Master_World` reads `OverrideVertexColors` ONLY when `sw_VertexPaint = true`).
+    pub fn is_master_world_vertex_paint_enabled(&self) -> bool {
+        self.is_master_world() && self.static_switch("sw_VertexPaint") == Some(true)
+    }
+
+    /// Whether this material chain's base is [`MASTER_ROCKS_PATH`].
+    pub fn is_master_rocks(&self) -> bool {
+        self.base
+            .as_deref()
+            .map(strip_package_prefix)
+            .is_some_and(|b| b.eq_ignore_ascii_case(MASTER_ROCKS_PATH))
+    }
+
+    /// Whether this material chain's base is [`MASTER_IGLOO_WALLS_PATH`].
+    pub fn is_master_igloo_walls(&self) -> bool {
+        self.base
+            .as_deref()
+            .map(strip_package_prefix)
+            .is_some_and(|b| b.eq_ignore_ascii_case(MASTER_IGLOO_WALLS_PATH))
+    }
+
+    /// Whether `path` or this material chain's base is [`MASTER_BLACK_PATH`].
+    pub fn is_master_black(&self, path: &str) -> bool {
+        strip_package_prefix(path).eq_ignore_ascii_case(MASTER_BLACK_PATH)
+            || self
+                .base
+                .as_deref()
+                .map(strip_package_prefix)
+                .is_some_and(|b| b.eq_ignore_ascii_case(MASTER_BLACK_PATH))
     }
 
     /// Computes additive host shading hints (grounded fallback surface tint, translucent glass/water
@@ -3115,9 +3409,11 @@ pub struct MaterialLibrary {
     pub materials: OrderedMap<String, MaterialInfo>,
     /// Textures named only by a cooked list, by object path.
     pub textures: OrderedMap<String, SceneTexture>,
-    /// Allowlisted `DecalActor` / `DecalComponent` projections extracted from `scene.levels`
-    /// (default-deny for unverified decal materials; `UNVERIFIED` host approximation).
+    /// Valid `DecalActor` / `DecalComponent` projections extracted from `scene.levels`
+    /// (`BLEND_Modulate`, `BLEND_Translucent`, `BLEND_Additive`, `BLEND_Masked`; live-frame parity `UNVERIFIED`).
     pub decals: Vec<DecalProjection>,
+    /// Exact per-material decal blend/lighting/channel specs keyed by lowercased decal material object path.
+    pub decal_specs: OrderedMap<String, DecalMaterialSpec>,
     /// Bounded LRU cache of decoded textures (transparent to `PartialEq`).
     decoded_cache: SharedDecodedTextureCache,
     /// Bounded LRU cache of native GPU-ready (`GpuTexture`) payloads (transparent to `PartialEq`).
@@ -3135,6 +3431,7 @@ impl PartialEq for MaterialLibrary {
         self.materials == other.materials
             && self.textures == other.textures
             && self.decals == other.decals
+            && self.decal_specs == other.decal_specs
     }
 }
 
@@ -3173,7 +3470,9 @@ impl MaterialLibrary {
             };
             library.materials.insert(path.clone(), info);
         }
-        library.decals = read_allowlisted_decals(defs, scene, &mut library.textures);
+        let (decals, decal_specs) = read_scene_decals(defs, space, scene, &mut library.textures);
+        library.decals = decals;
+        library.decal_specs = decal_specs;
         library
     }
 
@@ -4737,7 +5036,11 @@ impl Reader<'_> {
             );
         }
         // `unconnected_diffuse_constant`: an opaque material with no diffuse and an empty cooked list.
-        if info.diffuse == DiffuseSource::None
+        if info.is_master_black(path) {
+            // Exact compiled `Master_Black` outputs pure linear `(0.0, 0.0, 0.0)` with zero specular
+            // and zero emissive (`basepass_fog_sky_spec.md` §2.4).
+            info.diffuse = DiffuseSource::Constant(MASTER_BLACK_LINEAR);
+        } else if info.diffuse == DiffuseSource::None
             && info.blend == Blend::Opaque
             && info.cooked_textures.is_empty()
             && info.error.is_none()
@@ -4783,7 +5086,11 @@ impl Reader<'_> {
             self.texture_class(t)
         });
         info.diffuse_tint = resolve_diffuse_tint(path, &info);
-        info.emissive_color = resolve_emissive_color(path, &info);
+        info.emissive_color = if info.is_master_black(path) {
+            [0.0, 0.0, 0.0]
+        } else {
+            resolve_emissive_color(path, &info)
+        };
         info.specular_color = resolve_specular_color_for(path, &info);
         let spec_pow = resolve_specular_power_for(path, &info);
         // Pack `allow_fog == false` into the sign bit of `specular_power` (strictly positive `[4..=128]`
@@ -4791,6 +5098,9 @@ impl Reader<'_> {
         // fog bypass into `MaterialSlot` without changing alpha/blend or `MaterialSlot`'s layout (UNVERIFIED).
         info.specular_power = if info.allow_fog { spec_pow } else { -spec_pow };
         info.snow_overlay = resolve_snow_overlay(eff_material, &info);
+        info.master_world_colorize = resolve_master_world_colorize_params(eff_material, &info);
+        info.master_rocks = resolve_master_rocks_params(eff_material, &info);
+        info.master_igloo_walls = resolve_master_igloo_walls_params(path, eff_material, &info);
         if info.base.as_deref() == Some(SKY_MASTER) {
             info.sky = sky_inputs(eff_material, &info);
         }
@@ -6403,20 +6713,14 @@ pub fn resolve_diffuse_tint(path: &str, info: &MaterialInfo) -> [f32; 3] {
             return rgb;
         }
         if actual_base.eq_ignore_ascii_case(IGLOO_WALLS_MASTER) {
-            // Cooked `Master_IglooWalls` / `Master_IglooWallsNoGlow` combine neutral grey `IceBlocks_Dif`
-            // with glacial blue `Ice_Dif` and cooked `p_DiffuseColor` (default `[0.959, 0.994, 1.110]`);
-            // apply cool blue-ice absorption so indoor firelight does not turn ice walls salmon-peach
-            // (`UNVERIFIED` host approximation fitted to real BL2 `04_switch_fov90.png`).
-            let p_diff = info
+            // Exact compiled `Master_IglooWalls` / `Master_IglooWallsNoGlow` diffuse uses cooked
+            // `p_DiffuseColor` (default `[0.9589, 0.994, 1.11]`) over `(3 * IceBlocks_Dif) * Snow_Dif`
+            // with zero hardcoded blue tint override (`basepass_fog_sky_spec.md` §2.3).
+            return info
                 .vector("p_DiffuseColor")
                 .and_then(valid_rgb)
-                .filter(|rgb| rgb.iter().all(|&c| (0.05..=2.0).contains(&c)))
-                .unwrap_or([1.0, 1.0, 1.0]);
-            return [
-                (p_diff[0] * IGLOO_WALLS_ICE_TINT_LINEAR[0]).clamp(0.05, 1.5),
-                (p_diff[1] * IGLOO_WALLS_ICE_TINT_LINEAR[1]).clamp(0.05, 1.5),
-                (p_diff[2] * IGLOO_WALLS_ICE_TINT_LINEAR[2]).clamp(0.05, 1.5),
-            ];
+                .filter(|rgb| rgb.iter().all(|&c| (0.0..=4.0).contains(&c)))
+                .unwrap_or(MASTER_IGLOO_WALLS_DEFAULT_DIFFUSE_COLOR);
         }
         if short.eq_ignore_ascii_case(MAT_ICE_PATH)
             && actual_base.eq_ignore_ascii_case(MAT_ICE_PATH)
@@ -6460,65 +6764,288 @@ pub fn resolve_diffuse_tint(path: &str, info: &MaterialInfo) -> [f32; 3] {
             }
         }
     }
-    if !info.unlit()
-        && matches!(info.blend, Blend::Opaque | Blend::Masked)
-        && info
-            .base
-            .as_deref()
-            .map(strip_package_prefix)
-            .is_some_and(|b| b.eq_ignore_ascii_case(MASTER_ROCKS_PATH))
-        && is_arctic_glacier_rock_material(short, info)
-    {
-        return ARCTIC_GLACIER_ROCK_TINT_LINEAR;
-    }
-    if let Some(rgb) = resolve_master_world_colorize_tint(info) {
-        return rgb;
-    }
     [1.0, 1.0, 1.0]
 }
 
-/// Whether a `Master_Rocks` instance represents shadowed arctic glacier rock cliffs (such as
-/// `Mati_GlacierRocks*` / `GlacierRock` diffuse) that should keep deep slate albedo rather than
-/// untinted `[1, 1, 1]` diffuse (`UNVERIFIED` host visual calibration).
-fn is_arctic_glacier_rock_material(short_path: &str, info: &MaterialInfo) -> bool {
-    let lower = short_path.to_ascii_lowercase();
-    if lower.contains("glacierrock") || lower.contains("glacier_rock") {
-        return true;
-    }
-    info.normal_candidates
+/// Finds the nearest non-stub texture bound to any of `param_names` on `material`, or falls back to
+/// the first cooked texture on `info` whose object path ends with any of `cooked_suffixes` (ignoring ASCII case).
+fn resolve_chain_texture_param(
+    material: &SceneMaterial,
+    info: &MaterialInfo,
+    param_names: &[&str],
+    cooked_suffixes: &[&str],
+) -> Option<String> {
+    if let Some(found) = material
+        .textures
         .iter()
-        .any(|n| n.to_ascii_lowercase().contains("glacierrock"))
+        .filter(|t| {
+            t.parameter.as_deref().is_some_and(|p| {
+                param_names
+                    .iter()
+                    .any(|want| p.eq_ignore_ascii_case(want))
+            }) && !is_stub_texture(&t.path)
+        })
+        .min_by_key(|t| t.depth)
+    {
+        return Some(found.path.clone());
+    }
+    info.cooked_textures
+        .iter()
+        .find(|t| {
+            let short = strip_package_prefix(t);
+            let leaf = short.rsplit('.').next().unwrap_or(short);
+            cooked_suffixes
+                .iter()
+                .any(|want| short.eq_ignore_ascii_case(want) || leaf.eq_ignore_ascii_case(want))
+                && !is_stub_texture(t)
+        })
+        .cloned()
 }
 
-/// Bounded single-multiplier diffuse tint for `Common_Materials.Environment.Master_World` instances with
-/// cooked `sw_Colorize = true` and a non-identity `p_AColorMidtone` (Zone A primary painted surface) when
-/// `p_DiffMod` is default white (`[1, 1, 1]`). Blends partially toward `p_AColorMidtone` so painted props
-/// (Hyperion containers, trash compactors, wrecked vehicles, bandit houses/flags) show their authentic
-/// variant hues without crushing unpainted steel trim to black (`UNVERIFIED` host approximation).
-fn resolve_master_world_colorize_tint(info: &MaterialInfo) -> Option<[f32; 3]> {
-    if info.unlit()
-        || !matches!(info.blend, Blend::Opaque | Blend::Masked)
-        || !info.is_master_world()
-        || info.static_switch("sw_Colorize") != Some(true)
+/// Extracts exact stacked `p_Masks` 3-zone colorizer metadata for `Master_World` instances with
+/// `sw_Colorize = true` (`basepass_fog_sky_spec.md` §2.2.4; live-frame parity `UNVERIFIED`).
+pub fn resolve_master_world_colorize_params(
+    material: &SceneMaterial,
+    info: &MaterialInfo,
+) -> Option<MasterWorldColorizeParams> {
+    if !info.is_master_world() || info.static_switch("sw_Colorize") != Some(true) {
+        return None;
+    }
+    let vec_rgb = |names: &[&str], default: [f32; 3]| -> [f32; 3] {
+        names
+            .iter()
+            .find_map(|n| info.vector(n).and_then(valid_rgb))
+            .unwrap_or(default)
+    };
+    let scalar_or = |names: &[&str], default: f32| -> f32 {
+        names
+            .iter()
+            .find_map(|n| info.scalar(n).filter(|v| v.is_finite()))
+            .unwrap_or(default)
+    };
+    let midtone_a = vec_rgb(&["p_AColorMidtone", "p_MidtoneA"], [1.0, 1.0, 1.0]);
+    let hilight_a = vec_rgb(&["p_AColorHilight", "p_AColorHighlight", "p_HilightA"], midtone_a);
+    let shadow_a = vec_rgb(&["p_AColorShadow", "p_ShadowA"], midtone_a);
+    let midtone_b = vec_rgb(&["p_BColorMidtone", "p_MidtoneB"], [1.0, 1.0, 1.0]);
+    let hilight_b = vec_rgb(&["p_BColorHilight", "p_BColorHighlight", "p_HilightB"], midtone_b);
+    let shadow_b = vec_rgb(&["p_BColorShadow", "p_ShadowB"], midtone_b);
+    let midtone_c = vec_rgb(&["p_CColorMidtone", "p_MidtoneC"], [1.0, 1.0, 1.0]);
+    let hilight_c = vec_rgb(&["p_CColorHilight", "p_CColorHighlight", "p_HilightC"], midtone_c);
+    let shadow_c = vec_rgb(&["p_CColorShadow", "p_ShadowC"], midtone_c);
+    let masks_texture = resolve_chain_texture_param(material, info, &["p_Masks", "Masks"], &[]);
+    Some(MasterWorldColorizeParams {
+        masks_texture,
+        highlights_intensity: scalar_or(
+            &["p_HighlightsIntensity", "p_HighlightIntensity"],
+            MASTER_WORLD_DEFAULT_HIGHLIGHTS_INTENSITY,
+        ),
+        shadows_intensity: scalar_or(
+            &["p_ShadowsIntensity", "p_ShadowIntensity"],
+            MASTER_WORLD_DEFAULT_SHADOWS_INTENSITY,
+        ),
+        midtone_a,
+        hilight_a,
+        shadow_a,
+        midtone_b,
+        hilight_b,
+        shadow_b,
+        midtone_c,
+        hilight_c,
+        shadow_c,
+    })
+}
+
+/// Extracts exact `Master_Rocks` snow-on-top, vertex-paint, and height-fade parameters
+/// (`basepass_fog_sky_spec.md` §2.1; live-frame parity `UNVERIFIED`).
+pub fn resolve_master_rocks_params(
+    material: &SceneMaterial,
+    info: &MaterialInfo,
+) -> Option<MasterRocksParams> {
+    if !info.is_master_rocks() {
+        return None;
+    }
+    let vec2_or = |name: &str, default: [f32; 2]| -> [f32; 2] {
+        info.vector(name)
+            .filter(|v| v[0].is_finite() && v[1].is_finite())
+            .map(|v| [v[0], v[1]])
+            .unwrap_or(default)
+    };
+    let vec3_or = |name: &str, default: [f32; 3]| -> [f32; 3] {
+        info.vector(name)
+            .and_then(valid_rgb)
+            .unwrap_or(default)
+    };
+    let scalar_or = |names: &[&str], default: f32| -> f32 {
+        names
+            .iter()
+            .find_map(|n| info.scalar(n).filter(|v| v.is_finite()))
+            .unwrap_or(default)
+    };
+    let enable_snow_on_top = info.static_switch("sw_EnableSnowOnTop") == Some(true);
+    let enable_vertex_paint = info.static_switch("sw_VertexPaint") == Some(true);
+    let enable_height_fade = info.static_switch("sw_HeightFade") == Some(true);
+    let snow_diffuse_texture = resolve_chain_texture_param(
+        material,
+        info,
+        &["p_SnowDiffuse"],
+        &["Prop_Terrain.Textures.Snow_Dif", "Snow_Dif"],
+    );
+    let noise_texture = resolve_chain_texture_param(
+        material,
+        info,
+        &["p_VertexPaintNoise"],
+        &["WaterHqNoise_Gray"],
+    );
+    let noise_channel = info
+        .static_mask("p_VertexPaintNoiseChan")
+        .unwrap_or(StaticComponentMask {
+            r: false,
+            g: false,
+            b: true,
+            a: false,
+        });
+    let cooked_noise_mod = info
+        .vector("p_VertexPaintNoiseMod")
+        .filter(|v| v[0].is_finite() && v[1].is_finite())
+        .map(|v| [v[0], v[1]]);
+    let vertex_paint_diffuse_texture = resolve_chain_texture_param(
+        material,
+        info,
+        &["p_DiffuseVertexPaint", "p_DiffuseB"],
+        &[],
+    );
+    let vertex_paint_normal_texture = resolve_chain_texture_param(
+        material,
+        info,
+        &["p_NormalVertexPaint", "p_NormalB"],
+        &[],
+    );
+    let diffuse_fade_texture =
+        resolve_chain_texture_param(material, info, &["p_DiffuseFade"], &[]);
+    Some(MasterRocksParams {
+        diff_uv_mod: vec2_or("p_Diff_UVMod", [1.0, 1.0]),
+        normal_uv_mod: vec2_or("p_Normal_UVMod", [1.0, 1.0]),
+        normal_mod: vec3_or("p_NormalMod", [1.0, 1.0, 1.0]),
+        diff_mod: vec3_or("p_DiffMod", [1.0, 1.0, 1.0]),
+        enable_snow_on_top,
+        snow_diffuse_texture,
+        snow_color: vec3_or("p_SnowColor", [1.0, 1.0, 1.0]),
+        snow_amount: vec3_or("p_SnowAmount", [1.0, 1.0, 1.0]),
+        snow_uv_scale: scalar_or(&["p_SnowUVScale"], 1.0),
+        snow_noise_uv_scale: scalar_or(&["p_SnowNoiseUVScale"], 1.0),
+        slope_exponent: MASTER_ROCKS_SLOPE_EXPONENT,
+        slope_scale: MASTER_ROCKS_SLOPE_SCALE,
+        noise_texture,
+        noise_channel,
+        snow_noise_mod: cooked_noise_mod.unwrap_or(MASTER_ROCKS_DEFAULT_SNOW_NOISE_MOD),
+        enable_vertex_paint,
+        vertex_paint_diffuse_texture,
+        vertex_paint_normal_texture,
+        vertex_paint_dif_mod: vec3_or("p_VertexPaintDifMod", [1.0, 1.0, 1.0]),
+        vertex_noise_uv_mod: scalar_or(
+            &["p_VertexNoiseUVMod", "p_VertexNoiseMod"],
+            MASTER_ROCKS_DEFAULT_VP_NOISE_UV_MOD,
+        ),
+        vertex_paint_noise_mod: cooked_noise_mod.unwrap_or(MASTER_ROCKS_DEFAULT_VP_NOISE_MOD),
+        enable_height_fade,
+        fade_width: scalar_or(&["p_FadeWidth"], 0.0003),
+        fade_height: scalar_or(&["p_FadeHeight"], -1.1),
+        diffuse_fade_texture,
+        diffuse_fade_mod: vec3_or("p_DiffuseFadeMod", [1.0, 1.0, 1.0]),
+    })
+}
+
+/// Extracts exact `Master_IglooWalls` (`Glacial_P` `ref_02`) parameters (`IceBlocks_Dif`, `Snow_Dif`,
+/// `p_DiffuseUVScale`, `p_DiffuseColor`, `Ice_Dif` glow parameters; `basepass_fog_sky_spec.md` §2.3).
+pub fn resolve_master_igloo_walls_params(
+    path: &str,
+    material: &SceneMaterial,
+    info: &MaterialInfo,
+) -> Option<MasterIglooWallsParams> {
+    let is_igloo = info.is_master_igloo_walls()
+        || strip_package_prefix(path).eq_ignore_ascii_case(MASTER_IGLOO_WALLS_PATH);
+    if !is_igloo {
+        return None;
+    }
+    let short_lower = strip_package_prefix(path).to_ascii_lowercase();
+    let is_no_glow = short_lower.contains("noglow");
+    let diffuse_uv_scale = if let Some(v) = info
+        .vector("p_DiffuseUVScale")
+        .filter(|v| v[0].is_finite() && v[1].is_finite() && v[0].abs() > 1e-4 && v[1].abs() > 1e-4)
     {
-        return None;
-    }
-    let rgb = info.vector("p_AColorMidtone").and_then(valid_rgb)?;
-    if rgb[0].max(rgb[1]).max(rgb[2]) <= 0.01 {
-        return None;
-    }
-    let is_identity = (rgb[0] - 1.0).abs() <= 1e-3
-        && (rgb[1] - 1.0).abs() <= 1e-3
-        && (rgb[2] - 1.0).abs() <= 1e-3;
-    if is_identity {
-        return None;
-    }
-    let t = MASTER_WORLD_COLORIZE_BLEND;
-    Some([
-        1.0 + (rgb[0].clamp(0.0, 1.4) - 1.0) * t,
-        1.0 + (rgb[1].clamp(0.0, 1.4) - 1.0) * t,
-        1.0 + (rgb[2].clamp(0.0, 1.4) - 1.0) * t,
-    ])
+        [v[0], v[1]]
+    } else if let Some(s) = info
+        .scalar("p_DiffuseUVScale")
+        .filter(|s| s.is_finite() && s.abs() > 1e-4)
+    {
+        [s, s]
+    } else {
+        [1.0, 1.0]
+    };
+    let diffuse_color = info
+        .vector("p_DiffuseColor")
+        .and_then(valid_rgb)
+        .filter(|rgb| rgb.iter().all(|&c| (0.0..=4.0).contains(&c)))
+        .unwrap_or(MASTER_IGLOO_WALLS_DEFAULT_DIFFUSE_COLOR);
+    let normal_mod = info
+        .vector("p_NormalMod")
+        .and_then(valid_rgb)
+        .unwrap_or([1.0, 1.0, 1.0]);
+    let internal_glow_color = if is_no_glow {
+        [0.0, 0.0, 0.0]
+    } else {
+        info.vector("p_InternalGlowColor")
+            .and_then(valid_rgb)
+            .unwrap_or([0.0, 0.0, 0.0])
+    };
+    let internal_glow_radius_scale = info
+        .scalar("p_InternalGlowRadiusScale")
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(MASTER_IGLOO_WALLS_DEFAULT_GLOW_RADIUS_SCALE);
+    let has_internal_glow = !is_no_glow
+        && internal_glow_color[0]
+            .max(internal_glow_color[1])
+            .max(internal_glow_color[2])
+            > 1e-4;
+    Some(MasterIglooWallsParams {
+        ice_blocks_diffuse: resolve_chain_texture_param(
+            material,
+            info,
+            &["p_Diffuse", "IceBlocks_Dif"],
+            &["Prop_Igloo.Textures.IceBlocks_Dif", "IceBlocks_Dif"],
+        ),
+        ice_blocks_normal: resolve_chain_texture_param(
+            material,
+            info,
+            &["p_Normal", "IceBlocks_Nrm"],
+            &["Prop_Igloo.Textures.IceBlocks_Nrm", "IceBlocks_Nrm"],
+        ),
+        snow_detail_diffuse: resolve_chain_texture_param(
+            material,
+            info,
+            &["p_SnowDiffuse", "Snow_Dif"],
+            &["Prop_Terrain.Textures.Snow_Dif", "Snow_Dif"],
+        ),
+        internal_glow_texture: resolve_chain_texture_param(
+            material,
+            info,
+            &["p_InternalGlowTexture"],
+            &["Prop_Skybox.MoveMe.Ice_Dif", "Ice_Dif"],
+        ),
+        simple_reflect_texture: resolve_chain_texture_param(
+            material,
+            info,
+            &["P_SimpleReflect"],
+            &["R2Tex_SnowTempCubeStaticNegY"],
+        ),
+        diffuse_uv_scale,
+        diffuse_color,
+        diffuse_multiplier: MASTER_IGLOO_WALLS_DIFFUSE_MULTIPLIER,
+        normal_mod,
+        internal_glow_color,
+        internal_glow_radius_scale,
+        has_internal_glow,
+    })
 }
 
 /// Whether `slot_path` names a glowing power-breaker / `GenericButton` dome material
@@ -6702,79 +7229,47 @@ pub fn resolve_specular_color(info: &MaterialInfo) -> [f32; 3] {
     resolve_specular_color_for("", info)
 }
 
-/// Path-aware variant of [`resolve_specular_color`] adding clean-room calibration for:
-/// - `sw_specular == false` on `Master_World` (matte `[0.06, 0.06, 0.06]` dielectric floor);
-/// - unmapped `Master_World` `sw_specular == true` concrete/sidewalk/road surfaces (prevents raw
-///   `[1.0, 1.0, 1.0]` white specular blowout over sunlit Sanctuary sidewalks/roads);
-/// - unmapped corrugated metal awnings (`Mati_Metal_Awning`, warm sunlit metallic highlight);
-/// - `Master_IglooWalls` (crystalline ice specular) and `Master_Rocks` (matte arctic stone);
-/// all **UNVERIFIED** host visual approximations.
+/// Path-aware variant of [`resolve_specular_color`] implementing exact compiled BL2 specular rules
+/// (`basepass_fog_sky_spec.md` §2; live-frame parity `UNVERIFIED`):
+/// - `Master_World`: strictly `[0.0, 0.0, 0.0]` across `125/125` compiled MSMs (no invented `0.12`
+///   dielectric specular or inherited base `p_SpecColor_SpecPow`);
+/// - `Master_Rocks` and `Master_Black`: strictly `[0.0, 0.0, 0.0]` across all compiled permutations;
+/// - Any material with `sw_specular == false`: strictly `[0.0, 0.0, 0.0]`;
+/// - Other materials with explicit specular colour vectors or a non-stub specular texture keep them;
+///   only unknown-base synthetic materials fall back to [`DEFAULT_DIELECTRIC_SPECULAR_COLOR`].
 pub fn resolve_specular_color_for(path: &str, info: &MaterialInfo) -> [f32; 3] {
+    if info.is_master_black(path) || info.is_master_rocks() || info.is_master_world() {
+        return [0.0, 0.0, 0.0];
+    }
     if info.static_switch("sw_specular") == Some(false) {
-        return [0.06, 0.06, 0.06];
+        return [0.0, 0.0, 0.0];
     }
     let has_spec_map = info.specular_candidates.iter().any(|t| !is_stub_texture(t));
-    let short_lower = object_short_name(path).to_ascii_lowercase();
     for &param in SPECULAR_COLOR_PARAMS {
         if let Some(rgb) = info.vector(param).and_then(valid_rgb) {
-            let clamped = [rgb[0].min(2.0), rgb[1].min(2.0), rgb[2].min(2.0)];
-            if info.is_master_world() && !has_spec_map && !path.is_empty() {
-                if short_lower.contains("awning") || short_lower.contains("metalroof") {
-                    // Warm sunlit corrugated metal specular matching `ref_05.png` HOSTEL awning (UNVERIFIED).
-                    return [
-                        (clamped[0] * 0.72).clamp(0.18, 1.45),
-                        (clamped[1] * 0.65).clamp(0.16, 1.32),
-                        (clamped[2] * 0.56).clamp(0.14, 1.15),
-                    ];
-                }
-                if classify_fallback_surface(path, info.base.as_deref())
-                    == FallbackSurfaceKind::ConcreteSlate
-                    || short_lower.contains("sidewalk")
-                    || short_lower.contains("road")
-                {
-                    // Temper unmapped white `p_SpecColor_SpecPow = [1,1,1]` on matte concrete/sidewalks
-                    // so sunlit Sanctuary ground does not blow out to creamy white (UNVERIFIED).
-                    return [
-                        (clamped[0] * 0.18).min(0.24),
-                        (clamped[1] * 0.18).min(0.24),
-                        (clamped[2] * 0.18).min(0.24),
-                    ];
-                }
-            }
-            return clamped;
+            return [rgb[0].min(2.0), rgb[1].min(2.0), rgb[2].min(2.0)];
         }
     }
     if has_spec_map {
         return DEFAULT_MAPPED_SPECULAR_COLOR;
     }
-    if let Some(base) = info.base.as_deref().map(strip_package_prefix) {
-        if base.eq_ignore_ascii_case(IGLOO_WALLS_MASTER) {
-            return [0.32, 0.44, 0.56];
-        }
-        if base.eq_ignore_ascii_case(MASTER_ROCKS_PATH) {
-            return [0.07, 0.08, 0.10];
-        }
+    if info.base.is_none() {
+        return DEFAULT_DIELECTRIC_SPECULAR_COLOR;
     }
-    DEFAULT_DIELECTRIC_SPECULAR_COLOR
+    [0.0, 0.0, 0.0]
 }
 
-/// Resolves Blinn-Phong specular power from `SpecularPower` / `p_specpow` scalars or `p_SpecColor_SpecPow.w`,
+/// Resolves specular power from `SpecularPower` / `p_specpow` scalars or `p_SpecColor_SpecPow.w`,
 /// clamped to `[4.0, 128.0]` with default `24.0` (UNVERIFIED host approximation).
-///
-/// Respects cooked `Master_World` static switch `sw_specular == false` so disabled specular defaults do not
-/// force a wide `15.0` sheen onto matte surfaces.
 pub fn resolve_specular_power(info: &MaterialInfo) -> f32 {
     resolve_specular_power_for("", info)
 }
 
-/// Path-aware variant of [`resolve_specular_power`] pairing with [`resolve_specular_color_for`]
-/// (`UNVERIFIED` host visual calibration).
-pub fn resolve_specular_power_for(path: &str, info: &MaterialInfo) -> f32 {
+/// Path-aware variant of [`resolve_specular_power`] pairing with [`resolve_specular_color_for`].
+pub fn resolve_specular_power_for(_path: &str, info: &MaterialInfo) -> f32 {
     if info.static_switch("sw_specular") == Some(false) {
         return DEFAULT_SPECULAR_POWER;
     }
-    let has_spec_map = info.specular_candidates.iter().any(|t| !is_stub_texture(t));
-    let short_lower = object_short_name(path).to_ascii_lowercase();
     let raw_pow = SPECULAR_POWER_PARAMS
         .iter()
         .find_map(|&param| info.scalar(param).filter(|v| v.is_finite() && *v > 0.0))
@@ -6784,28 +7279,7 @@ pub fn resolve_specular_power_for(path: &str, info: &MaterialInfo) -> f32 {
                 .filter(|v| v.is_finite() && *v > 0.0)
         });
     if let Some(p) = raw_pow {
-        let clamped = p.clamp(MIN_SPECULAR_POWER, MAX_SPECULAR_POWER);
-        if info.is_master_world() && !has_spec_map && !path.is_empty() {
-            if short_lower.contains("awning") || short_lower.contains("metalroof") {
-                return clamped.min(32.0);
-            }
-            if classify_fallback_surface(path, info.base.as_deref())
-                == FallbackSurfaceKind::ConcreteSlate
-                || short_lower.contains("sidewalk")
-                || short_lower.contains("road")
-            {
-                return clamped.max(28.0);
-            }
-        }
-        return clamped;
-    }
-    if let Some(base) = info.base.as_deref().map(strip_package_prefix) {
-        if base.eq_ignore_ascii_case(IGLOO_WALLS_MASTER) {
-            return 42.0;
-        }
-        if base.eq_ignore_ascii_case(MASTER_ROCKS_PATH) {
-            return 28.0;
-        }
+        return p.clamp(MIN_SPECULAR_POWER, MAX_SPECULAR_POWER);
     }
     DEFAULT_SPECULAR_POWER
 }
@@ -6899,8 +7373,6 @@ pub fn resolve_snow_overlay(material: &SceneMaterial, info: &MaterialInfo) -> [f
         if has_cooked_snow {
             let coverage = if base.eq_ignore_ascii_case(MAT_FROZEN_LAKE_PATH) {
                 MAT_FROZEN_LAKE_SNOW_COVERAGE
-            } else if base.eq_ignore_ascii_case(IGLOO_WALLS_MASTER) {
-                IGLOO_WALLS_SNOW_COVERAGE
             } else {
                 1.0
             };
@@ -7972,15 +8444,39 @@ mod decoded_cache_tests {
     }
 }
 
-/// Extracts allowlisted `DecalActor` / `DecalComponent` projection quads from `scene.levels`
-/// (starting with `Prop_Decals.DMat_GrafittoBurrito`, strict default-deny for all unverified decal
-/// materials; `UNVERIFIED` host approximation). Registers each allowlisted `DecalMaterial`'s sole
-/// cooked `Engine.Texture2D` into `extra_textures` so `decode_texture` resolves it automatically.
-fn read_allowlisted_decals(
-    defs: &DefStore,
+/// Picks the best primary non-stub, non-normal decal diffuse texture from a list of `(tex_path, tex_cls, holder)`
+/// candidates, preferring explicit `_Dif`/`_Diff`/`_Comp` textures over auxiliary/normal maps.
+fn pick_primary_decal_texture(
+    candidates: &[(String, String, Holder)],
+) -> Option<&(String, String, Holder)> {
+    let valid: Vec<&(String, String, Holder)> = candidates
+        .iter()
+        .filter(|(p, _, _)| !is_stub_texture(p) && !is_normal_like_name(p))
+        .collect();
+    if let Some(dif) = valid.iter().find(|(p, _, _)| is_diffuse_name(p)) {
+        return Some(*dif);
+    }
+    if let Some(first) = valid.first() {
+        return Some(*first);
+    }
+    candidates.iter().find(|(p, _, _)| !is_normal_like_name(p))
+}
+
+fn is_normal_like_name(path: &str) -> bool {
+    ends_with_suffix(path, &["_n", "_nm", "_nrm", "_norm", "normal", "_normalmap", "_bumpmap"])
+}
+
+/// Extracts ALL valid `DecalActor` / `DecalComponent` projection quads and their exact
+/// [`DecalMaterialSpec`]s (`BLEND_Modulate`, `BLEND_Translucent`, `BLEND_Additive`, `BLEND_Masked`)
+/// from `scene.levels`, supporting both `DecalMaterial` and `MaterialInstanceConstant` decal chains
+/// (`basepass_fog_sky_spec.md` §3; live-frame parity `UNVERIFIED`). Registers every resolved decal
+/// `Engine.Texture2D` into `extra_textures` so `decode_texture` resolves it automatically.
+fn read_scene_decals(
+    defs: &mut DefStore,
+    space: &mut ObjectSpace,
     scene: &Scene,
     extra_textures: &mut OrderedMap<String, SceneTexture>,
-) -> Vec<DecalProjection> {
+) -> (Vec<DecalProjection>, OrderedMap<String, DecalMaterialSpec>) {
     fn prop_float(entries: &[PropEntry], name: &str) -> Option<f32> {
         entries.iter().find_map(|e| match (e.name.as_str(), &e.value) {
             (n, PropValue::Float(f)) if n == name && f.is_finite() => Some(*f),
@@ -7990,6 +8486,12 @@ fn read_allowlisted_decals(
     fn prop_bool(entries: &[PropEntry], name: &str) -> Option<bool> {
         entries.iter().find_map(|e| match (e.name.as_str(), &e.value) {
             (n, PropValue::Bool(b)) if n == name => Some(*b),
+            _ => None,
+        })
+    }
+    fn prop_enum<'a>(entries: &'a [PropEntry], name: &str) -> Option<&'a str> {
+        entries.iter().find_map(|e| match (e.name.as_str(), &e.value) {
+            (n, PropValue::Enum(s)) if n == name => Some(s.as_str()),
             _ => None,
         })
     }
@@ -8011,8 +8513,21 @@ fn read_allowlisted_decals(
         ])
     }
 
-    // Index allowlisted DecalMaterial exports across loaded levels to resolve their sole cooked Texture2D.
-    let mut decal_tex_by_mat: DetMap<String, String> = DetMap::new();
+    // Map of lowercased object path -> `(tex_path, DecalMaterialSpec)`.
+    let mut decal_info_by_mat: DetMap<String, (String, DecalMaterialSpec)> = DetMap::new();
+    let mut register_tex = |tex_path: &str, tex_cls: &str, holder: Holder| {
+        if !scene.textures.contains_key(tex_path) && !extra_textures.contains_key(tex_path) {
+            extra_textures.insert(
+                tex_path.to_string(),
+                SceneTexture {
+                    class: tex_cls.to_string(),
+                    holder: Some(holder),
+                },
+            );
+        }
+    };
+
+    // Pass 1: index all `DecalMaterial` exports across loaded scene levels.
     for level in &scene.levels {
         let pkg = defs.packages().get(level.package);
         let count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
@@ -8026,60 +8541,97 @@ fn read_allowlisted_decals(
                 continue;
             }
             let Ok(mat_path) = pkg.path_of(exp) else { continue };
-            if !is_allowlisted_decal_material(&mat_path) {
+            if !is_supported_decal_material(&mat_path) {
                 continue;
             }
             let key = mat_path.to_ascii_lowercase();
-            if decal_tex_by_mat.contains_key(&key) {
+            if decal_info_by_mat.contains_key(&key) {
                 continue;
             }
-            let Ok(tagged) = props::read_tagged(pkg, exp, PropertyPrefix::Ordinary.bytes(), &NoArrayTypes) else {
+            let Ok(tagged) =
+                props::read_tagged(pkg, exp, PropertyPrefix::Ordinary.bytes(), &NoArrayTypes)
+            else {
                 continue;
             };
-            let (Ok(offset), Ok(size)) = (usize::try_from(obj.offset), usize::try_from(obj.size)) else {
+            let blend_override = prop_enum(&tagged.entries, "BlendMode").and_then(Blend::from_name);
+            let unlit_override = prop_enum(&tagged.entries, "LightingModel")
+                .map(|lm| lm.eq_ignore_ascii_case("MLM_Unlit"));
+            let (Ok(offset), Ok(size)) = (usize::try_from(obj.offset), usize::try_from(obj.size))
+            else {
                 continue;
             };
-            let Some(end) = offset.checked_add(size) else { continue };
-            let Some(tail_at) = offset.checked_add(tagged.end) else { continue };
-            let Some(tail) = pkg.data.get(tail_at..end) else { continue };
-            let Ok(refs) = cooked_texture_references(tail) else { continue };
-            if refs.len() != 1 || refs[0] <= 0 {
+            let Some(end) = offset.checked_add(size) else {
                 continue;
-            }
-            let tex_exp = refs[0];
-            let Ok(tex_obj) = pkg.object(tex_exp) else { continue };
-            if tex_obj.class == 0 {
+            };
+            let Some(tail_at) = offset.checked_add(tagged.end) else {
                 continue;
-            }
-            let Ok(tex_cls) = pkg.path_of(tex_obj.class) else { continue };
-            if !scene::is_texture_class(&tex_cls) {
+            };
+            let Some(tail) = pkg.data.get(tail_at..end) else {
                 continue;
-            }
-            let Ok(tex_path) = scene::full_path(pkg, tex_exp) else { continue };
-            if !scene.textures.contains_key(tex_path.as_str())
-                && !extra_textures.contains_key(tex_path.as_str())
-            {
-                extra_textures.insert(
-                    tex_path.clone(),
-                    SceneTexture {
-                        class: tex_cls,
-                        holder: Some(Holder {
-                            package: level.package,
-                            file: pkg.name.clone(),
-                            export: tex_exp,
-                        }),
+            };
+            let Ok(refs) = cooked_texture_references(tail) else {
+                continue;
+            };
+            let mut candidates: Vec<(String, String, Holder)> = Vec::new();
+            for &r in &refs {
+                if r <= 0 {
+                    continue;
+                }
+                let Ok(tex_obj) = pkg.object(r) else { continue };
+                if tex_obj.class == 0 {
+                    continue;
+                }
+                let Ok(tex_cls) = pkg.path_of(tex_obj.class) else {
+                    continue;
+                };
+                if !scene::is_texture_class(&tex_cls) {
+                    continue;
+                }
+                let Ok(tex_path) = scene::full_path(pkg, r) else {
+                    continue;
+                };
+                candidates.push((
+                    tex_path,
+                    tex_cls,
+                    Holder {
+                        package: level.package,
+                        file: pkg.name.clone(),
+                        export: r,
                     },
-                );
+                ));
             }
-            decal_tex_by_mat.insert(key, tex_path);
+            if let Some((tex_path, tex_cls, holder)) = pick_primary_decal_texture(&candidates) {
+                register_tex(tex_path, tex_cls, holder.clone());
+                let spec = decal_material_spec(
+                    &mat_path,
+                    blend_override,
+                    unlit_override,
+                    None,
+                    None,
+                    None,
+                );
+                decal_info_by_mat.insert(key, (tex_path.clone(), spec));
+            }
         }
     }
 
-    if decal_tex_by_mat.is_empty() {
-        return Vec::new();
+    // Pass 2: collect all placed `DecalActor` / `DecalComponent` instances across `scene.levels`.
+    struct RawDecalComp {
+        level: String,
+        mat_path: String,
+        hit_location: [f32; 3],
+        hit_normal: [f32; 3],
+        hit_tangent: [f32; 3],
+        hit_binormal: [f32; 3],
+        width: f32,
+        height: f32,
+        tile_x: f32,
+        tile_y: f32,
+        offset_x: f32,
+        offset_y: f32,
+        decal_rotation_deg: f32,
     }
-
-    let mut out = Vec::new();
+    let mut raw_decals: Vec<RawDecalComp> = Vec::new();
     for level in &scene.levels {
         let pkg = defs.packages().get(level.package);
         let count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
@@ -8115,7 +8667,11 @@ fn read_allowlisted_decals(
                 continue;
             }
             let Ok(comp_cls) = pkg.path_of(comp_obj.class) else { continue };
-            if !comp_cls.rsplit('.').next().is_some_and(|c| c == "DecalComponent") {
+            if !comp_cls
+                .rsplit('.')
+                .next()
+                .is_some_and(|c| c == "DecalComponent")
+            {
                 continue;
             }
             let Ok(comp_tagged) =
@@ -8130,12 +8686,9 @@ fn read_allowlisted_decals(
                 continue;
             };
             let Ok(mat_path) = pkg.path_of(mat_ref) else { continue };
-            if !is_allowlisted_decal_material(&mat_path) {
+            if !is_supported_decal_material(&mat_path) {
                 continue;
             }
-            let Some(tex_path) = decal_tex_by_mat.get(&mat_path.to_ascii_lowercase()) else {
-                continue;
-            };
             let Some(hit_location) = prop_vector(&comp_tagged.entries, "HitLocation")
                 .or_else(|| prop_vector(&actor_tagged.entries, "Location"))
             else {
@@ -8155,11 +8708,11 @@ fn read_allowlisted_decals(
             let tile_y = prop_float(&comp_tagged.entries, "TileY").unwrap_or(1.0);
             let offset_x = prop_float(&comp_tagged.entries, "OffsetX").unwrap_or(0.0);
             let offset_y = prop_float(&comp_tagged.entries, "OffsetY").unwrap_or(0.0);
-            let decal_rotation_deg = prop_float(&comp_tagged.entries, "DecalRotation").unwrap_or(0.0);
-            out.push(DecalProjection {
+            let decal_rotation_deg =
+                prop_float(&comp_tagged.entries, "DecalRotation").unwrap_or(0.0);
+            raw_decals.push(RawDecalComp {
                 level: level.name.clone(),
-                material: mat_path,
-                texture: tex_path.clone(),
+                mat_path,
                 hit_location,
                 hit_normal,
                 hit_tangent,
@@ -8174,7 +8727,232 @@ fn read_allowlisted_decals(
             });
         }
     }
-    out
+
+    // Pass 3: resolve any remaining decal materials (MIC decal chains such as `Mat_BloodDecal_*`,
+    // `Mat_Blood_Pool_INST*`, `Mati_TinyTina_Bandaid`, or cross-package `DecalMaterial`s) via `DefStore`.
+    let classes = (
+        defs.class_id(space, "Engine.MaterialInstance"),
+        defs.class_id(space, "Engine.Material"),
+    );
+    let mut unresolved: Vec<String> = Vec::new();
+    for raw in &raw_decals {
+        let key = raw.mat_path.to_ascii_lowercase();
+        if !decal_info_by_mat.contains_key(&key)
+            && !unresolved.iter().any(|u| u.eq_ignore_ascii_case(&raw.mat_path))
+        {
+            unresolved.push(raw.mat_path.clone());
+        }
+    }
+    if let (Ok(inst_cls), Ok(base_cls)) = classes {
+        for mat_path in unresolved {
+            if let Some((tex_path, spec)) =
+                resolve_mic_or_external_decal_material(defs, space, scene, inst_cls, base_cls, &mat_path, extra_textures)
+            {
+                decal_info_by_mat.insert(mat_path.to_ascii_lowercase(), (tex_path, spec));
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(raw_decals.len());
+    let mut specs: OrderedMap<String, DecalMaterialSpec> = OrderedMap::new();
+    for raw in raw_decals {
+        let key = raw.mat_path.to_ascii_lowercase();
+        let Some((tex_path, spec)) = decal_info_by_mat.get(&key) else {
+            continue;
+        };
+        if !specs.contains_key(key.as_str()) {
+            specs.insert(key, *spec);
+        }
+        out.push(DecalProjection {
+            level: raw.level,
+            material: raw.mat_path,
+            texture: tex_path.clone(),
+            hit_location: raw.hit_location,
+            hit_normal: raw.hit_normal,
+            hit_tangent: raw.hit_tangent,
+            hit_binormal: raw.hit_binormal,
+            width: raw.width,
+            height: raw.height,
+            tile_x: raw.tile_x,
+            tile_y: raw.tile_y,
+            offset_x: raw.offset_x,
+            offset_y: raw.offset_y,
+            decal_rotation_deg: raw.decal_rotation_deg,
+        });
+    }
+    (out, specs)
+}
+
+/// Resolves a `MaterialInstanceConstant` or cross-package `DecalMaterial` chain via `DefStore` +
+/// `ObjectSpace`, extracting its primary non-stub, non-normal `Texture2D`, `BlendMode`, `LightingModel`,
+/// `Brightness`, `Color_Multiplier`, and `Opacity`.
+fn resolve_mic_or_external_decal_material(
+    defs: &mut DefStore,
+    space: &mut ObjectSpace,
+    scene: &Scene,
+    instance_class: ClassId,
+    base_class: ClassId,
+    mat_path: &str,
+    extra_textures: &mut OrderedMap<String, SceneTexture>,
+) -> Option<(String, DecalMaterialSpec)> {
+    let object = ObjectPath::parse(mat_path).ok()?;
+    let mut cursor = defs.find(space, &object).ok()?;
+    let mut visited: Vec<ObjRef> = Vec::new();
+    let mut candidates: Vec<(String, String, Holder)> = Vec::new();
+    let mut blend_override: Option<Blend> = None;
+    let mut unlit_override: Option<bool> = None;
+    let mut brightness_override: Option<f32> = None;
+    let mut color_mult_override: Option<[f32; 3]> = None;
+    let mut opacity_override: Option<f32> = None;
+
+    for _ in 0..MAX_CHAIN {
+        let Some(m) = cursor else { break };
+        if visited.contains(&m) {
+            break;
+        }
+        visited.push(m);
+        if defs.ensure_loaded(space, m).is_err() {
+            break;
+        }
+        let Ok(obj_class) = space.heap.get(m).map(|obj| obj.class) else {
+            break;
+        };
+        if space.classes.is_child_of(obj_class, instance_class) {
+            if let Ok(Some(Value::Array(items))) = read(space, m, "TextureParameterValues") {
+                for item in items.iter() {
+                    if let Some(Value::Object(Some(tex_ref))) =
+                        struct_field(space, item, "ParameterValue")
+                        && let Ok(tex_obj) = space.heap.get(*tex_ref)
+                        && let Origin::Export { package, index } | Origin::Resource { package, index } =
+                            tex_obj.origin
+                        && index > 0
+                    {
+                        let pkg = defs.packages().get(package);
+                        if let Ok(tex_path) = scene::full_path(pkg, index) {
+                            let tex_cls = space
+                                .classes
+                                .get_layout(tex_obj.class)
+                                .map(|l| l.path().as_str().to_string())
+                                .unwrap_or_else(|| "Engine.Texture2D".to_string());
+                            if scene::is_texture_class(&tex_cls) {
+                                candidates.push((
+                                    tex_path,
+                                    tex_cls,
+                                    Holder {
+                                        package,
+                                        file: pkg.name.clone(),
+                                        export: index,
+                                    },
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Ok(Some(Value::Array(items))) = read(space, m, "ScalarParameterValues") {
+                for item in items.iter() {
+                    let pname = match struct_field(space, item, "ParameterName") {
+                        Some(Value::Name(n)) => space.names.text(*n),
+                        _ => continue,
+                    };
+                    if let Some(Value::Float(v)) = struct_field(space, item, "ParameterValue")
+                        && v.is_finite()
+                    {
+                        if pname.eq_ignore_ascii_case("Brightness") && brightness_override.is_none()
+                        {
+                            brightness_override = Some(*v);
+                        } else if pname.eq_ignore_ascii_case("Opacity")
+                            && opacity_override.is_none()
+                        {
+                            opacity_override = Some(*v);
+                        }
+                    }
+                }
+            }
+            if let Ok(Some(Value::Array(items))) = read(space, m, "VectorParameterValues") {
+                for item in items.iter() {
+                    let pname = match struct_field(space, item, "ParameterName") {
+                        Some(Value::Name(n)) => space.names.text(*n),
+                        _ => continue,
+                    };
+                    if pname.eq_ignore_ascii_case("Color_Multiplier")
+                        && color_mult_override.is_none()
+                        && let Some(val) = struct_field(space, item, "ParameterValue")
+                        && let Some(rgba) = read_linear_color(space, val)
+                        && let Some(rgb) = valid_rgb(rgba)
+                    {
+                        color_mult_override = Some(rgb);
+                    }
+                }
+            }
+            cursor = read_object(space, m, "Parent").ok().flatten();
+        } else if space.classes.is_child_of(obj_class, base_class) {
+            if blend_override.is_none() {
+                blend_override = enum_name(space, m, "BlendMode")
+                    .ok()
+                    .flatten()
+                    .as_deref()
+                    .and_then(Blend::from_name);
+            }
+            if unlit_override.is_none() {
+                unlit_override = enum_name(space, m, "LightingModel")
+                    .ok()
+                    .flatten()
+                    .map(|lm| lm.eq_ignore_ascii_case("MLM_Unlit"));
+            }
+            if candidates.is_empty()
+                && let Some(tail) = defs.raw_tail(m)
+                && let Ok(refs) = cooked_texture_references(tail.bytes())
+            {
+                let package = tail.package;
+                let pkg = defs.packages().get(package);
+                for r in refs {
+                    if r > 0
+                        && let Ok(tex_obj) = pkg.object(r)
+                        && tex_obj.class != 0
+                        && let Ok(tex_cls) = pkg.path_of(tex_obj.class)
+                        && scene::is_texture_class(&tex_cls)
+                        && let Ok(tex_path) = scene::full_path(pkg, r)
+                    {
+                        candidates.push((
+                            tex_path,
+                            tex_cls,
+                            Holder {
+                                package,
+                                file: pkg.name.clone(),
+                                export: r,
+                            },
+                        ));
+                    }
+                }
+            }
+            break;
+        } else {
+            break;
+        }
+    }
+
+    let (tex_path, tex_cls, holder) = pick_primary_decal_texture(&candidates)?;
+    if !scene.textures.contains_key(tex_path.as_str())
+        && !extra_textures.contains_key(tex_path.as_str())
+    {
+        extra_textures.insert(
+            tex_path.clone(),
+            SceneTexture {
+                class: tex_cls.clone(),
+                holder: Some(holder.clone()),
+            },
+        );
+    }
+    let spec = decal_material_spec(
+        mat_path,
+        blend_override,
+        unlit_override,
+        brightness_override,
+        color_mult_override,
+        opacity_override,
+    );
+    Some((tex_path.clone(), spec))
 }
 
 #[cfg(test)]
@@ -8399,9 +9177,10 @@ mod p5_17_tests {
         igloo.base = Some(IGLOO_WALLS_MASTER.into());
         igloo.vectors = vec![("p_DiffuseColor".into(), [0.96, 0.99, 1.11, 1.0])];
         let igloo_tint = resolve_diffuse_tint("Prop_Igloo.Materials.Master_IglooWallsNoGlow", &igloo);
-        assert!(
-            igloo_tint[0] < 0.35 && igloo_tint[0] < igloo_tint[1] && igloo_tint[1] < igloo_tint[2],
-            "igloo walls must absorb red firelight with cool glacial blue-ice tint, got {igloo_tint:?}"
+        assert_eq!(
+            igloo_tint,
+            [0.96, 0.99, 1.11],
+            "igloo walls must preserve exact cooked p_DiffuseColor without hardcoded blue tint override"
         );
 
         let mut ice_no_em = MaterialInfo::empty();
@@ -8432,45 +9211,60 @@ mod p5_17_tests {
     }
 
     #[test]
-    fn master_world_sw_colorize_resolves_bounded_zone_a_tint_and_respects_p_diffmod() {
+    fn master_world_sw_colorize_extracts_exact_stacked_p_masks_metadata_and_respects_p_diffmod() {
+        let empty_mat = SceneMaterial {
+            class: "Engine.MaterialInstanceConstant".into(),
+            parent: Some(MASTER_WORLD_PATH.into()),
+            textures: vec![scene::MaterialTexture {
+                path: "Prop_Containers.Textures.Container_Masks".into(),
+                parameter: Some("p_Masks".into()),
+                from: scene::TextureSource::Instance,
+                depth: 0,
+            }],
+            two_sided: None,
+            status: crate::scene::MaterialStatus::Read,
+        };
         let mut yellow = MaterialInfo::empty();
         yellow.base = Some(MASTER_WORLD_PATH.into());
         yellow.static_switches = vec![("sw_Colorize".into(), true)];
         yellow.vectors = vec![
             ("p_DiffMod".into(), [1.0, 1.0, 1.0, 1.0]),
             ("p_AColorMidtone".into(), [0.68, 0.43, 0.0, 1.0]),
+            ("p_BColorMidtone".into(), [0.20, 0.40, 0.80, 1.0]),
+            ("p_CColorMidtone".into(), [0.90, 0.10, 0.10, 1.0]),
         ];
-        let y_tint = resolve_diffuse_tint("Synth.Mati_ContainerYellow", &yellow);
-        assert!(
-            y_tint[0] > y_tint[1] && y_tint[1] > y_tint[2] && y_tint[2] >= 0.40,
-            "sw_Colorize yellow container must tint warm yellow without crushing zero B channel, got {y_tint:?}"
-        );
-
-        let mut red = yellow.clone();
-        red.vectors = vec![
-            ("p_DiffMod".into(), [1.0, 1.0, 1.0, 1.0]),
-            ("p_AColorMidtone".into(), [0.39, 0.11, 0.07, 1.0]),
-        ];
-        let r_tint = resolve_diffuse_tint("Synth.Mati_ContainerRed", &red);
-        assert!(
-            r_tint[0] > r_tint[1] + 0.10 && r_tint != y_tint,
-            "sw_Colorize red variant must differ distinctly from yellow, got {r_tint:?}"
-        );
-
-        // Disabled sw_Colorize stays neutral [1, 1, 1].
-        let mut off = yellow.clone();
-        off.static_switches = vec![("sw_Colorize".into(), false)];
-        assert_eq!(resolve_diffuse_tint("Synth.Mati_SingleBed", &off), [1.0, 1.0, 1.0]);
-
-        // Identity p_AColorMidtone stays neutral [1, 1, 1].
-        let mut identity_a = yellow.clone();
-        identity_a.vectors = vec![("p_AColorMidtone".into(), [1.0, 1.0, 1.0, 1.0])];
+        // No flat 0.55 uniform tint washout on resolve_diffuse_tint when p_DiffMod is identity.
         assert_eq!(
-            resolve_diffuse_tint("Synth.Mati_Carpet", &identity_a),
+            resolve_diffuse_tint("Synth.Mati_ContainerYellow", &yellow),
             [1.0, 1.0, 1.0]
         );
+        // Exact stacked p_Masks 3-zone metadata is extracted instead.
+        let col = resolve_master_world_colorize_params(&empty_mat, &yellow)
+            .expect("sw_Colorize = true must extract MasterWorldColorizeParams");
+        assert_eq!(
+            col.masks_texture.as_deref(),
+            Some("Prop_Containers.Textures.Container_Masks")
+        );
+        assert_eq!(col.highlights_intensity, 2.0);
+        assert_eq!(col.shadows_intensity, 2.0);
+        let approx = |a: [f32; 3], b: [f32; 3]| {
+            (a[0] - b[0]).abs() < 1e-5 && (a[1] - b[1]).abs() < 1e-5 && (a[2] - b[2]).abs() < 1e-5
+        };
+        // Unpainted pixel (m_bot = 0,0,0) stays pure (1, 1, 1).
+        assert!(approx(col.evaluate([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]), [1.0, 1.0, 1.0]));
+        // Pure Zone A pixel evaluates p_AColorMidtone.
+        assert!(approx(col.evaluate([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]), [0.68, 0.43, 0.0]));
+        // Pure Zone B pixel evaluates p_BColorMidtone.
+        assert!(approx(col.evaluate([0.0, 0.0, 0.0], [0.0, 1.0, 0.0]), [0.20, 0.40, 0.80]));
+        // Pure Zone C pixel evaluates p_CColorMidtone.
+        assert!(approx(col.evaluate([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]), [0.90, 0.10, 0.10]));
 
-        // Explicit non-identity p_DiffMod takes precedence over sw_Colorize.
+        // Disabled sw_Colorize produces None.
+        let mut off = yellow.clone();
+        off.static_switches = vec![("sw_Colorize".into(), false)];
+        assert!(resolve_master_world_colorize_params(&empty_mat, &off).is_none());
+
+        // Explicit non-identity p_DiffMod still resolves on resolve_diffuse_tint.
         let mut custom_mod = yellow;
         custom_mod.vectors.push(("p_DiffMod".into(), [0.43, 0.51, 0.54, 1.0]));
         custom_mod.vectors.remove(0);
@@ -9009,24 +9803,27 @@ mod w6_7_sanctuary_material_tests {
         );
 
         // 2. HOSTEL doorway audit (`Common_Materials.Environment.Master_Black` on
-        //    `Env_Sanctuary.Meshes.Black_Market_building#sec2`): must resolve grounded dark charcoal
-        //    albedo instead of pitch-black [0.0, 0.0, 0.0].
+        //    `Env_Sanctuary.Meshes.Black_Market_building#sec2`): must emit exact pure linear black
+        //    `[0.0, 0.0, 0.0]` with zero specular and zero emissive (`basepass_fog_sky_spec.md` §2.4).
         let door_black = library
             .materials
             .get("Common_Materials.Environment.Master_Black")
             .expect("Master_Black present in Sanctuary_P");
         assert_eq!(
             door_black.diffuse,
-            DiffuseSource::FallbackNeutral(DARK_CHARCOAL_FALLBACK),
-            "lit opaque Master_Black must use grounded charcoal fallback, got {:?}",
+            DiffuseSource::Constant(MASTER_BLACK_LINEAR),
+            "Master_Black must emit pure linear black [0, 0, 0], got {:?}",
             door_black.diffuse
         );
+        assert_eq!(door_black.specular_color, [0.0, 0.0, 0.0]);
+        assert_eq!(door_black.emissive_color, [0.0, 0.0, 0.0]);
         let black_slot = plan
             .slots
             .iter()
             .find(|s| s.path == "Common_Materials.Environment.Master_Black")
             .expect("Master_Black slot in DrawPlan");
-        assert_eq!(black_slot.constant, Some(DARK_CHARCOAL_FALLBACK));
+        assert_eq!(black_slot.constant, Some(MASTER_BLACK_LINEAR));
+        assert_eq!(black_slot.specular_color, [0.0, 0.0, 0.0]);
         eprintln!(
             "AUDIT[2] HOSTEL_DOOR: path=Common_Materials.Environment.Master_Black \
              diffuse={:?} slot_constant={:?}",
@@ -9139,21 +9936,30 @@ mod w7_3_material_parity_tests {
         ];
 
         let tint = resolve_diffuse_tint("Prop_Igloo.Materials.Master_IglooWallsNoGlow", &igloo);
-        assert!(
-            tint[0] < 0.22 && tint[0] < tint[1] * 0.45 && tint[1] < tint[2],
-            "igloo ice blocks must strongly absorb red indoor firelight (R < 0.22, R < G < B), got {tint:?}"
+        assert_eq!(
+            tint,
+            [0.959, 0.994, 1.110],
+            "Master_IglooWalls must preserve cooked p_DiffuseColor without hardcoded blue tint override"
         );
-        let snow = resolve_snow_overlay(&empty_scene_mat(), &igloo);
-        assert!(
-            (snow[3] - IGLOO_WALLS_SNOW_COVERAGE).abs() < 1e-5,
-            "Master_IglooWalls with cooked Snow_Dif must resolve calibrated snow-cap overlay, got {snow:?}"
+        // No synthetic snow-cap hack on Master_IglooWalls; Snow_Dif multiplies via MasterIglooWallsParams.
+        assert_eq!(resolve_snow_overlay(&empty_scene_mat(), &igloo), [0.0; 4]);
+        let igloo_params = resolve_master_igloo_walls_params(
+            "Prop_Igloo.Materials.Master_IglooWallsNoGlow",
+            &empty_scene_mat(),
+            &igloo,
+        )
+        .expect("MasterIglooWallsParams must resolve");
+        assert_eq!(igloo_params.diffuse_color, [0.959, 0.994, 1.110]);
+        assert_eq!(igloo_params.diffuse_multiplier, 3.0);
+        assert_eq!(
+            igloo_params.ice_blocks_diffuse.as_deref(),
+            Some("Prop_Igloo.Textures.IceBlocks_Dif")
         );
-        let spec_col = resolve_specular_color_for("Prop_Igloo.Materials.Master_IglooWallsNoGlow", &igloo);
-        let spec_pow = resolve_specular_power_for("Prop_Igloo.Materials.Master_IglooWallsNoGlow", &igloo);
-        assert!(
-            spec_col[2] > spec_col[0] && spec_col[2] >= 0.45 && spec_pow >= 40.0,
-            "Master_IglooWalls must carry crisp crystalline ice specular, got col={spec_col:?} pow={spec_pow}"
+        assert_eq!(
+            igloo_params.snow_detail_diffuse.as_deref(),
+            Some("Prop_Terrain.Textures.Snow_Dif")
         );
+        assert!(!igloo_params.has_internal_glow);
 
         let mut shard = MaterialInfo::empty();
         shard.base = Some(MAT_ICE_NO_EMISSIVE_PATH.into());
@@ -9195,10 +10001,10 @@ mod w7_3_material_parity_tests {
         glacier_rock.normal_candidates = vec!["Prop_Glacier.Textures.GlacierRock_Nrm".into()];
 
         let tint = resolve_diffuse_tint("Prop_Glacier.Materials.Mati_GlacierRocks", &glacier_rock);
-        assert_eq!(tint, ARCTIC_GLACIER_ROCK_TINT_LINEAR);
-        assert!(
-            tint[0] < 0.65 && tint[0] < tint[1] && tint[1] < tint[2],
-            "arctic glacier rocks must deepen diffuse albedo into cool charcoal-slate, got {tint:?}"
+        assert_eq!(
+            tint,
+            [1.0, 1.0, 1.0],
+            "Master_Rocks with p_DiffMod=[1,1,1] keeps exact cooked p_DiffMod"
         );
         let snow = resolve_snow_overlay(&sm, &glacier_rock);
         assert!(
@@ -9206,10 +10012,19 @@ mod w7_3_material_parity_tests {
             "Master_Rocks sw_EnableSnowOnTop coverage must cap at 1.0 so steep crevices stay crisp, got {snow:?}"
         );
         let spec_col = resolve_specular_color_for("Prop_Glacier.Materials.Mati_GlacierRocks", &glacier_rock);
-        let spec_pow = resolve_specular_power_for("Prop_Glacier.Materials.Mati_GlacierRocks", &glacier_rock);
-        assert!(
-            spec_col[0] < 0.10 && spec_col[2] <= 0.12 && spec_pow >= 24.0,
-            "Master_Rocks without specular map must stay matte stone, got col={spec_col:?} pow={spec_pow}"
+        assert_eq!(
+            spec_col,
+            [0.0, 0.0, 0.0],
+            "Master_Rocks must have strictly zero specular across all compiled permutations"
+        );
+        let rocks = resolve_master_rocks_params(&sm, &glacier_rock)
+            .expect("MasterRocksParams must extract");
+        assert!(rocks.enable_snow_on_top);
+        assert_eq!(rocks.slope_exponent, 25.0);
+        assert_eq!(rocks.slope_scale, 100.0);
+        assert_eq!(
+            rocks.snow_diffuse_texture.as_deref(),
+            Some("Prop_Terrain.Textures.Snow_Dif")
         );
 
         // Arid desert rocks with explicit p_DiffMod keep their cooked value untouched.
@@ -9225,52 +10040,40 @@ mod w7_3_material_parity_tests {
 
     #[test]
     fn ow_05_sanctuary_doorway_awning_road_and_disabled_specular_parity() {
-        // 1. HOSTEL doorway Master_Black fallback is warm-neutral dark charcoal (R >= G > B, no navy tint).
-        assert!(
-            DARK_CHARCOAL_FALLBACK[0] >= DARK_CHARCOAL_FALLBACK[1]
-                && DARK_CHARCOAL_FALLBACK[1] > DARK_CHARCOAL_FALLBACK[2]
-                && DARK_CHARCOAL_FALLBACK[0] > 0.055
-                && DARK_CHARCOAL_FALLBACK[0] < 0.10,
-            "DARK_CHARCOAL_FALLBACK must be warm-neutral dark charcoal without navy bias, got {DARK_CHARCOAL_FALLBACK:?}"
+        // 1. HOSTEL doorway Master_Black emits exact pure linear black [0, 0, 0] with zero specular.
+        let mut master_black = MaterialInfo::empty();
+        master_black.base = Some(MASTER_BLACK_PATH.into());
+        assert_eq!(
+            resolve_specular_color_for(MASTER_BLACK_PATH, &master_black),
+            [0.0, 0.0, 0.0]
         );
+        assert_eq!(MASTER_BLACK_LINEAR, [0.0, 0.0, 0.0]);
 
-        // 2. Master_World with sw_specular == false suppresses base default p_SpecColor_SpecPow=[1,1,1,15].
+        // 2. Master_World emits zero specular across all 125/125 compiled MSMs (both sw_specular=false and true).
         let mut matte_wall = MaterialInfo::empty();
         matte_wall.base = Some(MASTER_WORLD_PATH.into());
         matte_wall.static_switches = vec![("sw_specular".into(), false)];
         matte_wall.vectors = vec![("p_SpecColor_SpecPow".into(), [1.0, 1.0, 1.0, 15.0])];
         let wall_spec = resolve_specular_color_for("Prop_SancBuildings.Material.Mati_SancBuild4c", &matte_wall);
         let wall_pow = resolve_specular_power_for("Prop_SancBuildings.Material.Mati_SancBuild4c", &matte_wall);
-        assert!(
-            wall_spec[0] <= 0.08 && wall_pow == DEFAULT_SPECULAR_POWER,
-            "sw_specular=false must suppress [1,1,1,15] base default specular, got col={wall_spec:?} pow={wall_pow}"
-        );
+        assert_eq!(wall_spec, [0.0, 0.0, 0.0]);
+        assert_eq!(wall_pow, DEFAULT_SPECULAR_POWER);
 
-        // 3. Unmapped Sanctuary concrete sidewalk (sw_specular == true, no specular map) attenuates specular.
         let mut sidewalk = MaterialInfo::empty();
         sidewalk.base = Some(MASTER_WORLD_PATH.into());
         sidewalk.static_switches = vec![("sw_specular".into(), true)];
         sidewalk.vectors = vec![("p_SpecColor_SpecPow".into(), [1.0, 1.0, 1.0, 20.0])];
         let sw_spec = resolve_specular_color_for("Env_Sanctuary.Materials.Mati_SanctuarySidewalkConcrete", &sidewalk);
-        let sw_pow = resolve_specular_power_for("Env_Sanctuary.Materials.Mati_SanctuarySidewalkConcrete", &sidewalk);
-        assert!(
-            sw_spec[0] <= 0.24 && sw_pow >= 28.0,
-            "unmapped concrete sidewalk specular must stay muted, got col={sw_spec:?} pow={sw_pow}"
-        );
+        assert_eq!(sw_spec, [0.0, 0.0, 0.0]);
 
-        // 4. Corrugated metal awning (sw_specular == true, p_SpecColor_SpecPow=[2,2,2,75]) gets warm metal sheen.
         let mut awning = MaterialInfo::empty();
         awning.base = Some(MASTER_WORLD_PATH.into());
         awning.static_switches = vec![("sw_specular".into(), true)];
         awning.vectors = vec![("p_SpecColor_SpecPow".into(), [2.0, 2.0, 2.0, 75.0])];
         let aw_spec = resolve_specular_color_for("Env_Interlude.Materials.Mati_Metal_Awning", &awning);
-        let aw_pow = resolve_specular_power_for("Env_Interlude.Materials.Mati_Metal_Awning", &awning);
-        assert!(
-            aw_spec[0] > aw_spec[1] && aw_spec[1] > aw_spec[2] && aw_spec[0] > 1.0 && aw_pow <= 32.0,
-            "HOSTEL metal awning must carry warm broad metallic specular, got col={aw_spec:?} pow={aw_pow}"
-        );
+        assert_eq!(aw_spec, [0.0, 0.0, 0.0]);
 
-        // 5. Sanctuary plaza road resolves grounded cool-slate tint.
+        // 3. Sanctuary plaza road resolves grounded cool-slate tint.
         let mut road = MaterialInfo::empty();
         road.base = Some(MAT_ICE_ROAD_SANCTUARY_PATH.into());
         road.blend = Blend::Opaque;
@@ -9309,7 +10112,12 @@ mod w7_3_material_parity_tests {
             .materials
             .get("Prop_Igloo.Materials.Master_IglooWallsNoGlow")
             .expect("Master_IglooWallsNoGlow");
-        assert!(igloo.diffuse_tint[0] < 0.22 && igloo.snow_overlay[3] > 0.5 && igloo.specular_power >= 40.0);
+        let igloo_p = igloo
+            .master_igloo_walls
+            .as_ref()
+            .expect("MasterIglooWallsParams populated on Master_IglooWallsNoGlow");
+        assert!(igloo_p.ice_blocks_diffuse.is_some() && igloo_p.snow_detail_diffuse.is_some());
+        assert_eq!(igloo.snow_overlay[3], 0.0);
 
         // SouthernShelf_P (ow_04)
         let shelf = load_lib("SouthernShelf_P");
@@ -9317,8 +10125,14 @@ mod w7_3_material_parity_tests {
             .materials
             .get("Prop_Glacier.Materials.Mati_GlacierRocks")
             .expect("Mati_GlacierRocks");
-        assert_eq!(rock.diffuse_tint, ARCTIC_GLACIER_ROCK_TINT_LINEAR);
-        assert!(rock.snow_overlay[3] <= 1.0 && rock.specular_color[0] < 0.10);
+        assert_eq!(rock.specular_color, [0.0, 0.0, 0.0]);
+        let rocks_p = rock
+            .master_rocks
+            .as_ref()
+            .expect("MasterRocksParams populated on Mati_GlacierRocks");
+        assert!(rocks_p.enable_snow_on_top);
+        assert_eq!(rocks_p.slope_exponent, 25.0);
+        assert_eq!(rocks_p.slope_scale, 100.0);
 
         // Sanctuary_P (ow_05)
         let sanc = load_lib("Sanctuary_P");
@@ -9326,21 +10140,208 @@ mod w7_3_material_parity_tests {
             .materials
             .get("Common_Materials.Environment.Master_Black")
             .expect("Master_Black");
-        assert_eq!(black.diffuse, DiffuseSource::FallbackNeutral(DARK_CHARCOAL_FALLBACK));
-        let awning = sanc
-            .materials
-            .get("Env_Interlude.Materials.Mati_Metal_Awning")
-            .expect("Mati_Metal_Awning");
-        assert!(awning.specular_color[0] > awning.specular_color[2] && awning.specular_power <= 32.0);
-        let sw = sanc
-            .materials
-            .get("Env_Sanctuary.Materials.Mati_SanctuarySidewalkConcrete")
-            .expect("Mati_SanctuarySidewalkConcrete");
-        assert!(sw.specular_color[0] <= 0.24 && sw.specular_power >= 28.0);
-        let wall = sanc
-            .materials
-            .get("Prop_SancBuildings.Material.Mati_SancBuild4c")
-            .expect("Mati_SancBuild4c");
-        assert!(wall.specular_color[0] <= 0.08);
+        assert_eq!(black.diffuse, DiffuseSource::Constant(MASTER_BLACK_LINEAR));
+        assert_eq!(black.specular_color, [0.0, 0.0, 0.0]);
+        assert_eq!(black.emissive_color, [0.0, 0.0, 0.0]);
+        for mw_name in [
+            "Env_Interlude.Materials.Mati_Metal_Awning",
+            "Env_Sanctuary.Materials.Mati_SanctuarySidewalkConcrete",
+            "Prop_SancBuildings.Material.Mati_SancBuild4c",
+        ] {
+            let m = sanc.materials.get(mw_name).expect(mw_name);
+            assert_eq!(m.specular_color, [0.0, 0.0, 0.0], "{mw_name} must have zero specular");
+        }
+    }
+}
+
+#[cfg(test)]
+mod w8_4_exact_master_material_tests {
+    //! Wave 8 Lane W8-4 synthetic unit tests for exact `Master_World`, `Master_Rocks`,
+    //! `Master_IglooWalls`, and `Master_Black` compiled shader equations (`basepass_fog_sky_spec.md` §2).
+
+    use super::*;
+    use crate::scene::{MaterialStatus, MaterialTexture, SceneMaterial, TextureSource};
+
+    #[test]
+    fn master_world_zero_specular_stacked_colorize_and_vertex_paint_gate() {
+        let mut mw = MaterialInfo::empty();
+        mw.base = Some(MASTER_WORLD_PATH.into());
+        mw.static_switches = vec![
+            ("sw_Colorize".into(), true),
+            ("sw_VertexPaint".into(), false),
+            ("sw_specular".into(), true),
+        ];
+        mw.vectors = vec![
+            ("p_AColorMidtone".into(), [0.5, 0.2, 0.1, 1.0]),
+            ("p_AColorHilight".into(), [1.0, 0.8, 0.6, 1.0]),
+            ("p_AColorShadow".into(), [0.1, 0.05, 0.02, 1.0]),
+            ("p_BColorMidtone".into(), [0.2, 0.6, 0.8, 1.0]),
+            ("p_CColorMidtone".into(), [0.9, 0.9, 0.1, 1.0]),
+        ];
+        mw.scalars = vec![
+            ("p_HighlightsIntensity".into(), 2.0),
+            ("p_ShadowsIntensity".into(), 2.0),
+        ];
+        assert_eq!(resolve_specular_color_for("Synth.MW", &mw), [0.0, 0.0, 0.0]);
+        assert!(!mw.is_master_world_vertex_paint_enabled());
+
+        mw.static_switches[1].1 = true;
+        assert!(mw.is_master_world_vertex_paint_enabled());
+
+        let sm = SceneMaterial {
+            class: "Engine.MaterialInstanceConstant".into(),
+            parent: Some(MASTER_WORLD_PATH.into()),
+            textures: vec![MaterialTexture {
+                path: "Synth.Wall_Masks".into(),
+                parameter: Some("p_Masks".into()),
+                from: TextureSource::Instance,
+                depth: 0,
+            }],
+            two_sided: None,
+            status: MaterialStatus::Read,
+        };
+        let col = resolve_master_world_colorize_params(&sm, &mw).expect("colorize params");
+        // w_hi = saturate(0.5 * 2.0) = 1.0, w_sh = 0.0 -> Zone A evaluates pure hilight [1.0, 0.8, 0.6].
+        let hi = col.evaluate([0.5, 0.0, 0.0], [1.0, 0.0, 0.0]);
+        assert!((hi[0] - 1.0).abs() < 1e-5 && (hi[1] - 0.8).abs() < 1e-5 && (hi[2] - 0.6).abs() < 1e-5);
+        // w_sh = saturate(0.5 * 2.0) = 1.0 -> Zone A evaluates pure shadow [0.1, 0.05, 0.02].
+        let sh = col.evaluate([0.0, 0.5, 0.0], [1.0, 0.0, 0.0]);
+        assert!((sh[0] - 0.1).abs() < 1e-5 && (sh[1] - 0.05).abs() < 1e-5 && (sh[2] - 0.02).abs() < 1e-5);
+    }
+
+    #[test]
+    fn master_rocks_exact_world_xy_snow_slope_and_vertex_paint_blend() {
+        let sm = SceneMaterial {
+            class: "Engine.MaterialInstanceConstant".into(),
+            parent: Some(MASTER_ROCKS_PATH.into()),
+            textures: vec![
+                MaterialTexture {
+                    path: "Prop_Terrain.Textures.Snow_Dif".into(),
+                    parameter: Some("p_SnowDiffuse".into()),
+                    from: TextureSource::Expression,
+                    depth: 1,
+                },
+                MaterialTexture {
+                    path: "Common_Textures.Noise.WaterHqNoise_Gray".into(),
+                    parameter: Some("p_VertexPaintNoise".into()),
+                    from: TextureSource::Expression,
+                    depth: 1,
+                },
+                MaterialTexture {
+                    path: "Prop_Glacier.Textures.GlacierSnow_Dif".into(),
+                    parameter: Some("p_DiffuseVertexPaint".into()),
+                    from: TextureSource::Instance,
+                    depth: 0,
+                },
+                MaterialTexture {
+                    path: "Prop_Glacier.Textures.GlacierSnow_Nrm".into(),
+                    parameter: Some("p_NormalVertexPaint".into()),
+                    from: TextureSource::Instance,
+                    depth: 0,
+                },
+            ],
+            two_sided: None,
+            status: MaterialStatus::Read,
+        };
+        let mut rocks = MaterialInfo::empty();
+        rocks.base = Some(MASTER_ROCKS_PATH.into());
+        rocks.static_switches = vec![
+            ("sw_EnableSnowOnTop".into(), true),
+            ("sw_VertexPaint".into(), true),
+        ];
+        rocks.scalars = vec![
+            ("p_SnowUVScale".into(), 2.0),
+            ("p_SnowNoiseUVScale".into(), 1.5),
+        ];
+        rocks.vectors = vec![
+            ("p_DiffMod".into(), [0.9, 0.9, 1.0, 1.0]),
+            ("p_VertexPaintDifMod".into(), [0.8, 0.8, 0.8, 1.0]),
+        ];
+
+        assert_eq!(resolve_specular_color_for("Synth.Rock", &rocks), [0.0, 0.0, 0.0]);
+        let p = resolve_master_rocks_params(&sm, &rocks).expect("MasterRocksParams");
+        assert_eq!(p.snow_diffuse_texture.as_deref(), Some("Prop_Terrain.Textures.Snow_Dif"));
+        assert_eq!(p.noise_texture.as_deref(), Some("Common_Textures.Noise.WaterHqNoise_Gray"));
+        assert_eq!(p.vertex_paint_diffuse_texture.as_deref(), Some("Prop_Glacier.Textures.GlacierSnow_Dif"));
+        assert_eq!(p.vertex_paint_normal_texture.as_deref(), Some("Prop_Glacier.Textures.GlacierSnow_Nrm"));
+        // World-XY planar UVs: 0.0003 * 2.0 and 0.003 * 1.5
+        let s_uv = p.snow_world_uv([1000.0, 2000.0]);
+        assert!((s_uv[0] - 0.6).abs() < 1e-5 && (s_uv[1] - 1.2).abs() < 1e-5);
+        let n_uv = p.noise_world_uv([1000.0, 2000.0]);
+        assert!((n_uv[0] - 4.5).abs() < 1e-5 && (n_uv[1] - 9.0).abs() < 1e-5);
+        // Steep cliff face (d_up = 0.5): 0.5^25 * 100 ~= 0.0 -> snow mask near 0.
+        assert!(p.snow_mask(0.5, 0.5) < 1e-3);
+        // Flat top ledge (d_up = 0.98): 0.98^25 * 100 > 1.0 -> saturated 1.0.
+        assert!((p.snow_mask(0.98, 0.5) - 1.0).abs() < 1e-5);
+        // Vertex paint vc.r = 1.0 selects diffuse B * p_VertexPaintDifMod * p_DiffMod and normal B.
+        let (diff, norm) = p.blend_vertex_paint(
+            [0.2, 0.2, 0.2],
+            [1.0, 1.0, 1.0],
+            [0.0, 0.0, 1.0],
+            [0.5, 0.5, 0.7],
+            1.0,
+            0.5,
+        );
+        assert!((diff[0] - 0.72).abs() < 1e-5 && (diff[2] - 0.80).abs() < 1e-5);
+        assert!((norm[0] - 0.5).abs() < 1e-5 && (norm[2] - 0.7).abs() < 1e-5);
+    }
+
+    #[test]
+    fn master_igloo_walls_exact_diffuse_and_radial_internal_glow() {
+        let sm = SceneMaterial {
+            class: "Engine.Material".into(),
+            parent: None,
+            textures: Vec::new(),
+            two_sided: None,
+            status: MaterialStatus::Read,
+        };
+        let mut igloo = MaterialInfo::empty();
+        igloo.base = Some(MASTER_IGLOO_WALLS_PATH.into());
+        igloo.cooked_textures = vec![
+            "Prop_Igloo.Textures.IceBlocks_Nrm".into(),
+            "Prop_Igloo.Textures.R2Tex_SnowTempCubeStaticNegY".into(),
+            "Prop_Skybox.MoveMe.Ice_Dif".into(),
+            "Prop_Igloo.Textures.IceBlocks_Dif".into(),
+            "Prop_Terrain.Textures.Snow_Dif".into(),
+        ];
+        igloo.vectors = vec![
+            ("p_DiffuseColor".into(), [0.9589, 0.994, 1.11, 1.0]),
+            ("p_DiffuseUVScale".into(), [4.0, 4.0, 0.0, 0.0]),
+            ("p_InternalGlowColor".into(), [0.2, 0.6, 1.0, 1.0]),
+        ];
+        igloo.scalars = vec![("p_InternalGlowRadiusScale".into(), 1.3)];
+
+        let p = resolve_master_igloo_walls_params(MASTER_IGLOO_WALLS_PATH, &sm, &igloo)
+            .expect("MasterIglooWallsParams");
+        assert_eq!(p.diffuse_uv_scale, [4.0, 4.0]);
+        assert_eq!(p.diffuse_color, [0.9589, 0.994, 1.11]);
+        assert!(p.has_internal_glow);
+        assert_eq!(p.internal_glow_texture.as_deref(), Some("Prop_Skybox.MoveMe.Ice_Dif"));
+        assert_eq!(p.snow_detail_diffuse.as_deref(), Some("Prop_Terrain.Textures.Snow_Dif"));
+
+        // Exact 3x IceBlocks_Dif * Snow_Dif * p_DiffuseColor
+        let diff = p.evaluate_diffuse([0.5, 0.5, 0.5], [0.4, 0.4, 0.4]);
+        assert!((diff[0] - 3.0 * 0.5 * 0.4 * 0.9589).abs() < 1e-5);
+        assert!((diff[2] - 3.0 * 0.5 * 0.4 * 1.11).abs() < 1e-5);
+
+        // Radial glow peaks at center (dist=0 -> g_rad=1) and vanishes past R * 1.3.
+        let em_center = p.evaluate_emissive(
+            [0.5, 0.8, 1.0],
+            [0.2, 0.2, 0.2],
+            [0.0, 0.0, 0.0],
+            0.0,
+            100.0,
+            [1.0, 1.0, 1.0, 3.0],
+        );
+        assert!((em_center[2] - 1.0).abs() < 1e-4);
+        let em_far = p.evaluate_emissive(
+            [0.5, 0.8, 1.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            200.0,
+            100.0,
+            [1.0, 1.0, 1.0, 3.0],
+        );
+        assert_eq!(em_far, [0.0, 0.0, 0.0]);
     }
 }

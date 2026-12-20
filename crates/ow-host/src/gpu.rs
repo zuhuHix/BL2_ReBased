@@ -411,6 +411,30 @@ pub struct Gpu {
     pub adapter: AdapterSummary,
 }
 
+/// Returns the companion non-sRGB swapchain view format (`Bgra8Unorm` for `Bgra8UnormSrgb`,
+/// `Rgba8Unorm` for `Rgba8UnormSrgb`) when `format` is sRGB and the adapter supports
+/// [`wgpu::DownlevelFlags::SURFACE_VIEW_FORMATS`].
+///
+/// Allows Scaleform UI compositing directly onto a non-sRGB swapchain view in sRGB space
+/// (`D3DRS_SRGBWRITEENABLE = FALSE`, matching live-confirmed `ORACLE-LIVE-3`
+/// `WillowHUDGFxMovie_4.bEnableGammaCorrection = False`).
+pub fn surface_non_srgb_view_formats(
+    format: wgpu::TextureFormat,
+    downlevel_flags: wgpu::DownlevelFlags,
+) -> Vec<wgpu::TextureFormat> {
+    if !format.is_srgb()
+        || !downlevel_flags.contains(wgpu::DownlevelFlags::SURFACE_VIEW_FORMATS)
+    {
+        return Vec::new();
+    }
+    let companion = crate::ui::non_srgb_companion_format(format);
+    if companion != format {
+        vec![companion]
+    } else {
+        Vec::new()
+    }
+}
+
 impl Gpu {
     pub fn new(window: Arc<Window>, display: OwnedDisplayHandle, vsync: bool) -> Result<Gpu, GpuError> {
         let total_started = Instant::now();
@@ -521,7 +545,24 @@ impl Gpu {
         if let Some(&srgb) = surface.get_capabilities(&adapter).formats.iter().find(|f| f.is_srgb()) {
             config.format = srgb;
         }
-        surface.configure(&device, &config);
+        // Request the companion non-sRGB swapchain view format (e.g. `Bgra8Unorm` for
+        // `Bgra8UnormSrgb`) so `UiCompositor` can blend BL2 Scaleform HUD directly in sRGB space
+        // (`D3DRS_SRGBWRITEENABLE = FALSE`; live-confirmed `ORACLE-LIVE-3`). Gracefully fall back
+        // to empty `view_formats` if a backend/driver rejects companion surface views.
+        config.view_formats = surface_non_srgb_view_formats(
+            config.format,
+            adapter.get_downlevel_capabilities().flags,
+        );
+        if !config.view_formats.is_empty() {
+            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            surface.configure(&device, &config);
+            if block_on(scope.pop()).is_some() {
+                config.view_formats.clear();
+                surface.configure(&device, &config);
+            }
+        } else {
+            surface.configure(&device, &config);
+        }
         let surface_config = surface_started.elapsed();
         let startup_timings = GpuStartupTimings {
             instance_and_adapter,
@@ -634,6 +675,31 @@ impl Gpu {
     /// The surface's texture format, which a renderer's pipelines target.
     pub fn format(&self) -> wgpu::TextureFormat {
         self.config.format
+    }
+
+    /// Returns `true` when the swapchain surface is configured with a non-sRGB companion view
+    /// format (`Bgra8Unorm` / `Rgba8Unorm`) so UI compositing can blend directly in sRGB space.
+    pub fn supports_non_srgb_surface_view(&self) -> bool {
+        let companion = crate::ui::non_srgb_companion_format(self.config.format);
+        self.config.format.is_srgb()
+            && companion != self.config.format
+            && self.config.view_formats.contains(&companion)
+    }
+
+    /// Preferred render-target format for Scaleform sRGB-space UI compositing on this surface
+    /// (`Bgra8Unorm` / `Rgba8Unorm` when available, else [`Self::format`]).
+    pub fn ui_target_format(&self) -> wgpu::TextureFormat {
+        if self.supports_non_srgb_surface_view() {
+            crate::ui::non_srgb_companion_format(self.config.format)
+        } else {
+            self.config.format
+        }
+    }
+
+    /// Creates a non-sRGB [`wgpu::TextureView`] aliasing `texture` when `texture` is sRGB and its
+    /// `view_formats` allows its non-sRGB companion (`Bgra8Unorm` / `Rgba8Unorm`).
+    pub fn create_non_srgb_view(&self, texture: &wgpu::Texture) -> Option<wgpu::TextureView> {
+        crate::ui::try_create_non_srgb_view_for_texture(&self.device, texture)
     }
 
     /// Clears the next frame to `clear` (linear RGBA) and presents it.
@@ -865,5 +931,33 @@ mod tests {
         assert_eq!(load_pipeline_cache_blob(&path, "vk_key_1"), None);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn surface_non_srgb_view_formats_selects_companion_only_when_supported() {
+        let supported = wgpu::DownlevelFlags::SURFACE_VIEW_FORMATS;
+        assert_eq!(
+            surface_non_srgb_view_formats(wgpu::TextureFormat::Bgra8UnormSrgb, supported),
+            vec![wgpu::TextureFormat::Bgra8Unorm]
+        );
+        assert_eq!(
+            surface_non_srgb_view_formats(wgpu::TextureFormat::Rgba8UnormSrgb, supported),
+            vec![wgpu::TextureFormat::Rgba8Unorm]
+        );
+        // Without SURFACE_VIEW_FORMATS support, gracefully returns empty so surface.configure never fails.
+        assert!(
+            surface_non_srgb_view_formats(
+                wgpu::TextureFormat::Bgra8UnormSrgb,
+                wgpu::DownlevelFlags::empty()
+            )
+            .is_empty()
+        );
+        // Non-sRGB surface formats need no companion view format.
+        assert!(
+            surface_non_srgb_view_formats(wgpu::TextureFormat::Bgra8Unorm, supported).is_empty()
+        );
+        assert!(
+            surface_non_srgb_view_formats(wgpu::TextureFormat::Rgba8Unorm, supported).is_empty()
+        );
     }
 }

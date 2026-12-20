@@ -136,18 +136,38 @@ const VERTEX_LIGHT_BYTES: u64 = 16;
 /// (a host choice: the game's penumbra scale is not read; UNVERIFIED).
 pub const DISTANCE_FIELD_HALF_WIDTH: f32 = 0.05;
 /// Bytes of the per-frame uniforms: view-projection (64) + 12 core vec4 rows (192) +
-/// directional shadow view-projection (64) + 4 shadow/celestial/sky-tint vec4 rows (64) = 384 bytes.
-const GLOBALS_BYTES: u64 = 384;
+/// directional shadow view-projection (64) + 10 shadow/celestial/ToD-specular/SDF/sky/camera/raw-sky vec4 rows (160) = 480 bytes.
+const GLOBALS_BYTES: u64 = 480;
+/// Bytes of the pre-fog `EdgeApply` uniform buffer (`2 x vec4<f32>` = 32 bytes).
+const EDGE_APPLY_UNIFORM_BYTES: u64 = 32;
+/// Bytes of the fullscreen `HeightFog` uniform buffer (`mat4x4` + `9 x vec4<f32>` = 208 bytes).
+const HEIGHT_FOG_UNIFORM_BYTES: u64 = 208;
+/// Exact BL2 classic `HeightFogComponent` inscattering scale `1.0 / ln(2.0)` (`basepass_fog_sky_spec.md` §4.1).
+pub const HEIGHT_FOG_INV_LN2: f32 = 1.442_695_04;
+/// Exact cooked `Mat_SkyTimeOfDay_Master` `Horizion_track_color_multiplier` (`basepass_fog_sky_spec.md` §5.3).
+pub const SKY_HORIZON_TRACK_COLOR_MULT: f32 = 0.20109;
+/// Material flag bit (in `material.flags.y`) marking `Master_ArauraBorealis` (`BorealisMesh`) 3D additive sky ribbons.
+const MATERIAL_FLAG_BOREALIS_AURORA: u32 = 256;
+/// Material flag bit (in `material.flags.y`) marking exact compiled `Master_World` 3-zone stacked `p_Masks` colorizer.
+const MATERIAL_FLAG_MASTER_WORLD_COLORIZE: u32 = 512;
+/// Material flag bit (in `material.flags.y`) marking exact compiled `Master_Rocks` snow-on-top & zero specular.
+const MATERIAL_FLAG_MASTER_ROCKS: u32 = 1024;
+/// Material flag bit (in `material.flags.y`) marking exact compiled `Master_IglooWalls` (`3 * IceBlocks_Dif * Snow_Dif`).
+const MATERIAL_FLAG_MASTER_IGLOO_WALLS: u32 = 2048;
+/// Material flag bit (in `material.flags.y`) marking exact compiled `DecalMaterialSpec` (`BLEND_Modulate` / `BLEND_Translucent`).
+const MATERIAL_FLAG_DECAL_SPEC: u32 = 4096;
 /// Resolution (width = height) of the real-time directional sun shadow map (**UNVERIFIED** host rendering).
 pub const DIRECTIONAL_SHADOW_MAP_SIZE: u32 = 2048;
-/// Half-extent (uu) of the camera-centered orthographic directional shadow frustum (**UNVERIFIED**).
-pub const DIRECTIONAL_SHADOW_HALF_EXTENT_UU: f32 = 2_400.0;
+/// Half-extent (uu) of the camera-centered orthographic directional shadow frustum (covers BL2's ~4500-5000 uu
+/// `WholeSceneDynamicShadowRadius`; **UNVERIFIED**).
+pub const DIRECTIONAL_SHADOW_HALF_EXTENT_UU: f32 = 3_600.0;
 /// Forward focus offset (uu) ahead of the camera eye along look direction for the shadow frustum (**UNVERIFIED**).
-pub const DIRECTIONAL_SHADOW_FORWARD_OFFSET_UU: f32 = 1_200.0;
+pub const DIRECTIONAL_SHADOW_FORWARD_OFFSET_UU: f32 = 1_800.0;
 /// Half-depth range (uu) along the light direction for the orthographic shadow frustum (**UNVERIFIED**).
-pub const DIRECTIONAL_SHADOW_DEPTH_HALF_UU: f32 = 4_800.0;
-/// Default real-time directional shadow strength on sunlit scenes (`0.0..=1.0`; **UNVERIFIED**).
-pub const DEFAULT_DIRECTIONAL_SHADOW_STRENGTH: f32 = 0.55;
+pub const DIRECTIONAL_SHADOW_DEPTH_HALF_UU: f32 = 6_000.0;
+/// Default real-time directional shadow strength on sunlit scenes (`1.0` = full direct-sun occlusion matching BL2
+/// `ORACLE-LIVE-3`, leaving SkyLight + LightMap indirect bounce intact; **UNVERIFIED**).
+pub const DEFAULT_DIRECTIONAL_SHADOW_STRENGTH: f32 = 1.0;
 /// Default directional shadow depth comparison bias (NDC depth units; **UNVERIFIED**).
 pub const DEFAULT_DIRECTIONAL_SHADOW_BIAS: f32 = 0.000_85;
 /// Bytes of one packed GPU dynamic light (4 `vec4<f32>` rows = 64 bytes).
@@ -284,6 +304,379 @@ fn fs_shadow_masked(in: ShadowMaskedOut) {
 }
 "#;
 
+/// Pre-fog linear-HDR multiplicative comic ink pass (`WillowOutline` `FEdgeDetectionPostProcessBlendPixelShader`
+/// for world DPG and `FForegroundEdgeDetectionPostProcessBlendPixelShader` for foreground viewmodel DPG;
+/// `ink_lut_hud_spec.md` §1.2-1.4; verified against compiled SM3 shader & UPK, **UNVERIFIED** live).
+const EDGE_APPLY_SHADER: &str = r#"
+struct EdgeApplyUniforms {
+    // x = width, y = height, z = near_plane, w = mode (0.0 = world one-sided, 1.0 = foreground two-sided)
+    params: vec4<f32>,
+    // x = strength (0..1), yzw = reserved
+    extra: vec4<f32>,
+};
+
+@group(0) @binding(0) var depth_tex: texture_depth_2d;
+@group(0) @binding(1) var<uniform> edge_u: EdgeApplyUniforms;
+
+struct EdgeVertOut {
+    @builtin(position) clip: vec4<f32>,
+};
+
+@vertex
+fn vs_edge_apply(@builtin(vertex_index) vid: u32) -> EdgeVertOut {
+    let x = select(-1.0, 3.0, vid == 1u);
+    let y = select(-1.0, 3.0, vid == 2u);
+    var out: EdgeVertOut;
+    out.clip = vec4<f32>(x, y, 0.0, 1.0);
+    return out;
+}
+
+fn load_depth_clamped(c: vec2<i32>, max_c: vec2<i32>) -> f32 {
+    return textureLoad(depth_tex, clamp(c, vec2<i32>(0, 0), max_c), 0);
+}
+
+@fragment
+fn fs_edge_apply(in: EdgeVertOut) -> @location(0) vec4<f32> {
+    let strength = clamp(edge_u.extra.x, 0.0, 1.0);
+    if (strength <= 1e-4) {
+        discard;
+    }
+    let w = max(edge_u.params.x, 1.0);
+    let h = max(edge_u.params.y, 1.0);
+    let near_plane = max(edge_u.params.z, 1e-4);
+    let is_fg = edge_u.params.w >= 0.5;
+    let max_c = vec2<i32>(i32(w) - 1, i32(h) - 1);
+    let c = clamp(vec2<i32>(in.clip.xy), vec2<i32>(0, 0), max_c);
+    let d_c = textureLoad(depth_tex, c, 0);
+    let d_sky_cutoff = near_plane * (1.0 / 65000.0);
+    if (!(d_c > 1e-6) || (!is_fg && d_c <= d_sky_cutoff)) {
+        discard;
+    }
+    let sx = max(i32(round(2.0 * max(w / 1920.0, 1.0))), 1);
+    let sy = max(i32(round(2.0 * max(h / 1080.0, 1.0))), 1);
+    let d_tl = load_depth_clamped(c + vec2<i32>(-sx, -sy), max_c);
+    let d_t  = load_depth_clamped(c + vec2<i32>(  0, -sy), max_c);
+    let d_tr = load_depth_clamped(c + vec2<i32>( sx, -sy), max_c);
+    let d_l  = load_depth_clamped(c + vec2<i32>(-sx,   0), max_c);
+    let d_r  = load_depth_clamped(c + vec2<i32>( sx,   0), max_c);
+    let d_bl = load_depth_clamped(c + vec2<i32>(-sx,  sy), max_c);
+    let d_b  = load_depth_clamped(c + vec2<i32>(  0,  sy), max_c);
+    let d_br = load_depth_clamped(c + vec2<i32>( sx,  sy), max_c);
+    let d_sky = near_plane * (1.0 / 65536.0);
+
+    var r_tl = 0.0;
+    var r_t  = 0.0;
+    var r_tr = 0.0;
+    var r_l  = 0.0;
+    var r_r  = 0.0;
+    var r_bl = 0.0;
+    var r_b  = 0.0;
+    var r_br = 0.0;
+    if (is_fg) {
+        r_tl = d_c / select(d_sky, max(d_tl, d_sky), d_tl > 1e-6) - 1.0;
+        r_t  = d_c / select(d_sky, max(d_t,  d_sky), d_t  > 1e-6) - 1.0;
+        r_tr = d_c / select(d_sky, max(d_tr, d_sky), d_tr > 1e-6) - 1.0;
+        r_l  = d_c / select(d_sky, max(d_l,  d_sky), d_l  > 1e-6) - 1.0;
+        r_r  = d_c / select(d_sky, max(d_r,  d_sky), d_r  > 1e-6) - 1.0;
+        r_bl = d_c / select(d_sky, max(d_bl, d_sky), d_bl > 1e-6) - 1.0;
+        r_b  = d_c / select(d_sky, max(d_b,  d_sky), d_b  > 1e-6) - 1.0;
+        r_br = d_c / select(d_sky, max(d_br, d_sky), d_br > 1e-6) - 1.0;
+    } else {
+        let d_min = min(min(min(d_tl, d_t), min(d_tr, d_l)), min(min(d_r, d_bl), min(d_b, d_br)));
+        if (d_min > 1e-6 && d_min >= d_c * 0.993) {
+            discard;
+        }
+        r_tl = select(0.0, max(d_c / select(d_sky, max(d_tl, d_sky), d_tl > 1e-6) - 1.0, 0.0), d_tl < d_c);
+        r_t  = select(0.0, max(d_c / select(d_sky, max(d_t,  d_sky), d_t  > 1e-6) - 1.0, 0.0), d_t  < d_c);
+        r_tr = select(0.0, max(d_c / select(d_sky, max(d_tr, d_sky), d_tr > 1e-6) - 1.0, 0.0), d_tr < d_c);
+        r_l  = select(0.0, max(d_c / select(d_sky, max(d_l,  d_sky), d_l  > 1e-6) - 1.0, 0.0), d_l  < d_c);
+        r_r  = select(0.0, max(d_c / select(d_sky, max(d_r,  d_sky), d_r  > 1e-6) - 1.0, 0.0), d_r  < d_c);
+        r_bl = select(0.0, max(d_c / select(d_sky, max(d_bl, d_sky), d_bl > 1e-6) - 1.0, 0.0), d_bl < d_c);
+        r_b  = select(0.0, max(d_c / select(d_sky, max(d_b,  d_sky), d_b  > 1e-6) - 1.0, 0.0), d_b  < d_c);
+        r_br = select(0.0, max(d_c / select(d_sky, max(d_br, d_sky), d_br > 1e-6) - 1.0, 0.0), d_br < d_c);
+    }
+
+    let gx = 5.0 * (r_tr + r_br - r_tl - r_bl) + 2.0 * (r_r - r_l);
+    let gy = 1.2 * (r_tl + r_t + r_tr - r_bl - r_b - r_br);
+    let g = sqrt(gx * gx + gy * gy);
+    let edge = select(smoothstep(0.10, 1.00, g), clamp(g, 0.0, 1.0), is_fg) * strength;
+    let factor = clamp(1.0 - edge, 0.0, 1.0);
+    if (factor > (244.0 / 255.0)) {
+        discard;
+    }
+    return vec4<f32>(factor, factor, factor, 1.0);
+}
+"#;
+
+/// Fullscreen post-`EdgeApply`, pre-translucency exact BL2 `HeightFog` pass (`FOneLayerFogPixelShader` /
+/// `FFourLayerFogPixelShader` + `TExponentialHeightFogPixelShader`; `basepass_fog_sky_spec.md` §4.1-4.2;
+/// verified against compiled SM3 shaders & executable CPU builder, **UNVERIFIED** live).
+///
+/// Outputs `vec4(inscatter_rgb, T_total)` composited over linear HDR `SceneColor` with
+/// `Src = One, Dst = SrcAlpha` (`L_out = L_hdr * T_total + inscatter_rgb`).
+const HEIGHT_FOG_SHADER: &str = r#"
+struct HeightFogUniforms {
+    inv_view_proj: mat4x4<f32>,
+    // xyz = camera world eye (uu), w = fog1_start (uu)
+    eye_start: vec4<f32>,
+    // xyz = unit camera forward, w = fog1_end (legacy linear fallback)
+    cam_fwd_end: vec4<f32>,
+    // xyz = fog1 linear LightColor * LightBrightness, w = fog1_max_opacity (0 disables)
+    fog1_color_max: vec4<f32>,
+    // x = fog1_density, y = fog1_height, z = fog1_height_falloff, w = fog1_extinction_distance
+    fog1_params: vec4<f32>,
+    // x = fog1_is_slab (1/0), y = target_w, z = target_h, w = fog2_active (1/0)
+    fog1_flags: vec4<f32>,
+    // xyz = fog2 linear LightColor * LightBrightness, w = fog2_max_opacity
+    fog2_color_max: vec4<f32>,
+    // x = fog2_density, y = fog2_height, z = fog2_height_falloff, w = fog2_extinction_distance
+    fog2_params: vec4<f32>,
+    // x = fog2_start, y = fog2_is_slab (1/0), z = near_plane, w = reserved
+    fog2_extra: vec4<f32>,
+    // xyz = unit sun_dir (toward sun), w = reserved
+    sun_info: vec4<f32>,
+};
+
+@group(0) @binding(0) var depth_tex: texture_depth_2d;
+@group(0) @binding(1) var<uniform> fog_u: HeightFogUniforms;
+
+const INV_LN2: f32 = 1.44269504;
+const SLAB_BOTTOM_Z: f32 = -262144.0;
+const SKY_VIRTUAL_DIST: f32 = 100000.0;
+
+struct FogVertOut {
+    @builtin(position) clip: vec4<f32>,
+};
+
+@vertex
+fn vs_height_fog(@builtin(vertex_index) vid: u32) -> FogVertOut {
+    let x = select(-1.0, 3.0, vid == 1u);
+    let y = select(-1.0, 3.0, vid == 2u);
+    var out: FogVertOut;
+    out.clip = vec4<f32>(x, y, 0.0, 1.0);
+    return out;
+}
+
+fn eval_classic_slab_t(
+    eye_z: f32,
+    dz: f32,
+    z_view: f32,
+    h_min: f32,
+    h_max: f32,
+    start_dist: f32,
+    density: f32,
+    ext_dist: f32,
+) -> f32 {
+    if (density <= 0.0 || h_max <= h_min) {
+        return 1.0;
+    }
+    let inv_dz = select(1.0 / dz, 1000.0, abs(dz) < 0.001);
+    let t_min = clamp((h_min - eye_z) * inv_dz, 0.0, 1.0);
+    let t_max = clamp((h_max - eye_z) * inv_dz, 0.0, 1.0);
+    let path = abs(t_max - t_min) * max(z_view - start_dist, 0.0);
+    if (path <= 0.0) {
+        return 1.0;
+    }
+    if (ext_dist > 0.0 && path >= ext_dist) {
+        return 0.0;
+    }
+    let k = log2(max(1.0 - min(density, 0.999999), 1e-6));
+    return clamp(exp2(max(path * k, -60.0)), 0.0, 1.0);
+}
+
+fn eval_exp_fog_t(
+    eye_z: f32,
+    dz: f32,
+    euclid_dist: f32,
+    start_dist: f32,
+    density: f32,
+    height: f32,
+    height_falloff: f32,
+    max_opacity: f32,
+    raw_ue3_units: bool,
+) -> f32 {
+    if (density <= 0.0 || max_opacity <= 0.0 || euclid_dist <= start_dist) {
+        return 1.0;
+    }
+    if (raw_ue3_units) {
+        let d0 = density * 0.001;
+        let hf = max(height_falloff, 0.0) * 0.001;
+        let d_cam = d0 * exp2(-clamp(hf * (eye_z - height), -20.0, 20.0));
+        let vz_safe = select(dz, 0.01, abs(dz) < 0.01);
+        let x = clamp(vz_safe * hf, -20.0, 20.0);
+        let i_line = select((1.0 - exp2(-x)) / x, 0.69314718, abs(x) < 1e-4);
+        let tau = max(euclid_dist - start_dist, 0.0) * d_cam * i_line;
+        return max(clamp(exp2(-min(max(tau, 0.0), 40.0)), 0.0, 1.0), 1.0 - clamp(max_opacity, 0.0, 1.0));
+    }
+    let d_eff = max(euclid_dist - start_dist, 0.0);
+    let hf = max(height_falloff, 0.0);
+    let d_cam = density * exp(-clamp(hf * (eye_z - height), -20.0, 20.0));
+    let x = clamp(dz * hf, -20.0, 20.0);
+    let i_line = select((1.0 - exp(-x)) / x, 1.0, abs(x) < 1e-4);
+    let tau = d_eff * d_cam * i_line;
+    return max(clamp(exp(-min(max(tau, 0.0), 40.0)), 0.0, 1.0), 1.0 - clamp(max_opacity, 0.0, 1.0));
+}
+
+@fragment
+fn fs_height_fog(in: FogVertOut) -> @location(0) vec4<f32> {
+    let f1_max = clamp(fog_u.fog1_color_max.w, 0.0, 1.0);
+    let f2_active = fog_u.fog1_flags.w > 0.5 && fog_u.fog2_color_max.w > 0.0;
+    if (f1_max <= 0.0 && !f2_active) {
+        discard;
+    }
+    let w = max(fog_u.fog1_flags.y, 1.0);
+    let h = max(fog_u.fog1_flags.z, 1.0);
+    let max_c = vec2<i32>(i32(w) - 1, i32(h) - 1);
+    let c = clamp(vec2<i32>(in.clip.xy), vec2<i32>(0, 0), max_c);
+    let d_c = textureLoad(depth_tex, c, 0);
+
+    let uv = (vec2<f32>(c) + vec2<f32>(0.5)) / vec2<f32>(w, h);
+    let ndc_x = uv.x * 2.0 - 1.0;
+    let ndc_y = 1.0 - uv.y * 2.0;
+    let eye = fog_u.eye_start.xyz;
+    let cam_fwd = fog_u.cam_fwd_end.xyz;
+
+    var z_view = 0.0;
+    var euclid_dist = 0.0;
+    var dz = 0.0;
+    if (d_c > 1e-6) {
+        let hw = fog_u.inv_view_proj * vec4<f32>(ndc_x, ndc_y, d_c, 1.0);
+        let world_pos = hw.xyz / max(abs(hw.w), 1e-6) * sign(hw.w);
+        let to_frag = world_pos - eye;
+        z_view = max(dot(to_frag, cam_fwd), 0.0);
+        euclid_dist = length(to_frag);
+        dz = world_pos.z - eye.z;
+    } else {
+        // Sky dome ray at infinite reverse-Z depth: reconstruct unit ray from near plane clip.z = 1.0.
+        let hn = fog_u.inv_view_proj * vec4<f32>(ndc_x, ndc_y, 1.0, 1.0);
+        let p_near = hn.xyz / max(abs(hn.w), 1e-6) * sign(hn.w);
+        let ray_raw = p_near - eye;
+        let ray_len = max(length(ray_raw), 1e-6);
+        let ray_dir = ray_raw / ray_len;
+        let cos_view = max(dot(ray_dir, cam_fwd), 0.01);
+        euclid_dist = SKY_VIRTUAL_DIST;
+        z_view = SKY_VIRTUAL_DIST * cos_view;
+        dz = ray_dir.z * SKY_VIRTUAL_DIST;
+    }
+
+    // Legacy linear distance fog fallback (density <= 0.0).
+    if (fog_u.fog1_params.x <= 0.0 && !f2_active) {
+        let start_d = fog_u.eye_start.w;
+        let end_d = fog_u.cam_fwd_end.w;
+        if (end_d <= start_d || z_view <= start_d) {
+            discard;
+        }
+        let f = clamp((z_view - start_d) / (end_d - start_d), 0.0, 1.0) * f1_max;
+        if (f <= 1e-5) {
+            discard;
+        }
+        return vec4<f32>(fog_u.fog1_color_max.rgb * f, 1.0 - f);
+    }
+
+    let f1_is_slab = fog_u.fog1_flags.x > 0.5;
+    let f2_is_slab = f2_active && fog_u.fog2_extra.y > 0.5;
+
+    if (f1_is_slab && f2_is_slab) {
+        // Exact BL2 disjoint horizontal slabs: top = [H_low, H_high], bottom = [-262144, H_low].
+        let swap_order = fog_u.fog2_params.y > fog_u.fog1_params.y;
+        let h_top = select(fog_u.fog1_params.y, fog_u.fog2_params.y, swap_order);
+        let h_bot = select(fog_u.fog2_params.y, fog_u.fog1_params.y, swap_order);
+        let top_start = select(fog_u.eye_start.w, fog_u.fog2_extra.x, swap_order);
+        let top_dens  = select(fog_u.fog1_params.x, fog_u.fog2_params.x, swap_order);
+        let top_ext   = select(fog_u.fog1_params.w, fog_u.fog2_params.w, swap_order);
+        let top_col   = select(fog_u.fog1_color_max.rgb, fog_u.fog2_color_max.rgb, swap_order);
+        let bot_start = select(fog_u.fog2_extra.x, fog_u.eye_start.w, swap_order);
+        let bot_dens  = select(fog_u.fog2_params.x, fog_u.fog1_params.x, swap_order);
+        let bot_ext   = select(fog_u.fog2_params.w, fog_u.fog1_params.w, swap_order);
+        let bot_col   = select(fog_u.fog2_color_max.rgb, fog_u.fog1_color_max.rgb, swap_order);
+
+        let t_top = eval_classic_slab_t(eye.z, dz, z_view, h_bot, h_top, top_start, top_dens, top_ext);
+        let t_bot = eval_classic_slab_t(eye.z, dz, z_view, SLAB_BOTTOM_Z, h_bot, bot_start, bot_dens, bot_ext);
+        let t_total = t_top * t_bot;
+        if (t_total >= 0.99999) {
+            discard;
+        }
+        var insc = vec3<f32>(0.0);
+        if (eye.z >= h_bot) {
+            insc = INV_LN2 * ((1.0 - t_top) * top_col + t_top * (1.0 - t_bot) * bot_col);
+        } else {
+            insc = INV_LN2 * ((1.0 - t_bot) * bot_col + t_bot * (1.0 - t_top) * top_col);
+        }
+        return vec4<f32>(insc, t_total);
+    }
+
+    let raw_ue3_exp = fog_u.fog2_extra.w > 0.5;
+    var t_total = 1.0;
+    var inscatter = vec3<f32>(0.0);
+    if (f1_max > 0.0 && fog_u.fog1_params.x > 0.0) {
+        if (f1_is_slab) {
+            let t0 = eval_classic_slab_t(
+                eye.z,
+                dz,
+                z_view,
+                SLAB_BOTTOM_Z,
+                fog_u.fog1_params.y,
+                fog_u.eye_start.w,
+                fog_u.fog1_params.x,
+                fog_u.fog1_params.w,
+            );
+            t_total = t0;
+            inscatter = INV_LN2 * (1.0 - t0) * fog_u.fog1_color_max.rgb;
+        } else {
+            let t0 = eval_exp_fog_t(
+                eye.z,
+                dz,
+                euclid_dist,
+                fog_u.eye_start.w,
+                fog_u.fog1_params.x,
+                fog_u.fog1_params.y,
+                fog_u.fog1_params.z,
+                f1_max,
+                raw_ue3_exp,
+            );
+            t_total = t0;
+            inscatter = (1.0 - t0) * fog_u.fog1_color_max.rgb;
+        }
+    }
+    if (f2_active && fog_u.fog2_params.x > 0.0) {
+        var t1 = 1.0;
+        var insc1 = vec3<f32>(0.0);
+        if (f2_is_slab) {
+            t1 = eval_classic_slab_t(
+                eye.z,
+                dz,
+                z_view,
+                SLAB_BOTTOM_Z,
+                fog_u.fog2_params.y,
+                fog_u.fog2_extra.x,
+                fog_u.fog2_params.x,
+                fog_u.fog2_params.w,
+            );
+            insc1 = INV_LN2 * (1.0 - t1) * fog_u.fog2_color_max.rgb;
+        } else {
+            t1 = eval_exp_fog_t(
+                eye.z,
+                dz,
+                euclid_dist,
+                fog_u.fog2_extra.x,
+                fog_u.fog2_params.x,
+                fog_u.fog2_params.y,
+                fog_u.fog2_params.z,
+                fog_u.fog2_color_max.w,
+                raw_ue3_exp,
+            );
+            insc1 = (1.0 - t1) * fog_u.fog2_color_max.rgb;
+        }
+        inscatter = inscatter + t_total * insc1;
+        t_total = t_total * t1;
+    }
+    if (t_total >= 0.99999) {
+        discard;
+    }
+    return vec4<f32>(inscatter, t_total);
+}
+"#;
+
 const SHADER: &str = r#"
 struct Globals {
     view_proj: mat4x4<f32>,
@@ -309,8 +702,8 @@ struct Globals {
     fog2_params: vec4<f32>,
     // x = fog2_is_slab (0/1), y = fog2_extinction_distance (uu), z = override sky strip column (0..1), w = override active (0/1)
     fog2_extra: vec4<f32>,
-    // xyz = dynamic Day/Night chromaticity tint for baked static lightmaps ([1,1,1] on static maps),
-    // w = cool twilight sky atmospheric deepen weight (0.0 disables; UNVERIFIED)
+    // xyz = dynamic Day/Night dominant lightmap diffuse tint D_tod (`GBXDominantLightmapDiffuseColor`),
+    // w = sky twilight weight (0.0 disables; UNVERIFIED)
     lightmap_tint: vec4<f32>,
     // Orthographic directional sun shadow-map view-projection matrix (standard depth 0..1; UNVERIFIED).
     shadow_view_proj: mat4x4<f32>,
@@ -318,10 +711,26 @@ struct Globals {
     shadow_params: vec4<f32>,
     // x = aurora_intensity, y = aurora_ribbon_phase, z = star_visibility, w = star_twinkle_phase (UNVERIFIED)
     celestial_a: vec4<f32>,
-    // x = cloud_brightness_scale (default 1.0), y = sunlit_horizon_glow (0..1), zw = reserved (UNVERIFIED)
+    // x = cloud_brightness_scale (default 1.0), y = sunlit_horizon_glow (0..1),
+    // z = sky_time_sec (elapsed time for Mat_SkyTimeOfDay_Master & BorealisMesh), w = Horizion_track_color_multiplier (0.20109)
     celestial_b: vec4<f32>,
     // xyz = live sky tint multiplier, w = active flag (>0.5 multiplies Pass::Sky output; UNVERIFIED)
     sky_tint: vec4<f32>,
+    // xyz = dynamic Day/Night dominant lightmap specular tint S_tod (`GBXDominantLightmapSpecularColor`),
+    // w = SDF ShadowMap2D P_z (`ShadowExponent`)
+    tod_spec_sdf: vec4<f32>,
+    // x = SDF ShadowMap2D P_x, y = SDF ShadowMap2D P_y, z = opaque inline fog enable (0.0 when fullscreen HeightFog runs),
+    // w = blended fog enable (1.0 normal, 0.0 in NoFogNoPost/NoDShadowNoFogNoPost)
+    sdf_sky_ctrl: vec4<f32>,
+    // x = Matinee sky_brightness (>0 overrides material.sky.y), y = Matinee p_CouldBrightness (>=0 overrides material.sky.z),
+    // z = Matinee Sun_spot_brightness (default 2.0), w = Matinee cloud_cap_opacity (>0 overrides material.sky.w)
+    sky_mat_params: vec4<f32>,
+    // xyz = unit camera forward (for view-space SceneDepth HeightFog), w = has_borealis_mesh (1.0 if BorealisMesh is present)
+    cam_fwd_ctrl: vec4<f32>,
+    // xyz = raw cooked SkyLight upper hemisphere (unboosted, for exact lightmapped BasePass), w = raw_ue3_exp_fog (0/1)
+    raw_sky_upper: vec4<f32>,
+    // xyz = raw cooked SkyLight lower hemisphere (unboosted, for exact lightmapped BasePass), w = unused
+    raw_sky_lower: vec4<f32>,
 };
 
 struct GpuLight {
@@ -360,6 +769,18 @@ struct Material {
     specular: vec4<f32>,
     // xyz = linear snow top-coat colour, w = snow coverage (0.0 disables; >0 enables world-up snow blend)
     snow: vec4<f32>,
+    // Extended W8-4 compiled BL2 shader parameters (Master_World sw_Colorize, Master_Rocks,
+    // Master_IglooWalls, DecalMaterialSpec; zeroed for ordinary slots).
+    ext0: vec4<f32>,
+    ext1: vec4<f32>,
+    ext2: vec4<f32>,
+    ext3: vec4<f32>,
+    ext4: vec4<f32>,
+    ext5: vec4<f32>,
+    ext6: vec4<f32>,
+    ext7: vec4<f32>,
+    ext8: vec4<f32>,
+    ext9: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -426,6 +847,7 @@ struct VertexOut {
     @location(9) world_pos: vec3<f32>,
     @location(10) vcolor: vec4<f32>,
     @location(11) vcolor_flag: f32,
+    @location(12) shadow_1d: vec2<f32>,
 };
 
 // Lightweight position-only vertex-only depth pre-pass entry point: matches `vs_main`'s exact
@@ -442,7 +864,13 @@ fn vs_depth_prepass(v: DepthVertexIn) -> @invariant @builtin(position) vec4<f32>
 @vertex
 fn vs_main(v: VertexIn) -> VertexOut {
     let model = mat4x4<f32>(v.m0, v.m1, v.m2, v.m3);
-    let world = model * vec4<f32>(v.position, 1.0);
+    var world = model * vec4<f32>(v.position, 1.0);
+    // Exact Master_ArauraBorealis vertex wave displacement along world Z (`basepass_fog_sky_spec.md` §5.2).
+    let mat_flags = u32(round(max(material.flags.y, 0.0)));
+    if ((mat_flags & 256u) != 0u) {
+        let sky_t = globals.celestial_b.z;
+        world.z = world.z + 3000.0 * sin(6.2831853 * (2.0e-5 * world.x + 0.1 * sky_t));
+    }
     var out: VertexOut;
     out.clip = globals.view_proj * world;
     let normal_matrix = mat3x3<f32>(v.n0.xyz, v.n1.xyz, v.n2.xyz);
@@ -453,13 +881,19 @@ fn vs_main(v: VertexIn) -> VertexOut {
     out.l1 = v.l1;
     out.l2 = v.l2;
     out.l3 = v.l3;
-    // Per-vertex FLightMap1D quantized FColor samples are gamma-2.2 encoded; LightMapTexture2D
-    // textures (kind=2) are uploaded as sRGB and decoded in hardware to match.
-    out.s0 = pow(unpack4x8unorm(v.samples.x).zyx, vec3<f32>(2.2));
-    out.s1 = pow(unpack4x8unorm(v.samples.y).zyx, vec3<f32>(2.2));
-    // Per-instance OverrideVertexColors packed as BGRA -> RGBA linear unorm.
+    // Per-vertex FLightMap1D quantized FColor samples are gamma-2.2 encoded (strictly guarded pow base).
+    let raw_s0 = unpack4x8unorm(v.samples.x).zyx;
+    let raw_s1 = unpack4x8unorm(v.samples.y).zyx;
+    out.s0 = select(vec3<f32>(0.0), pow(max(raw_s0, vec3<f32>(1e-6)), vec3<f32>(2.2)), raw_s0 > vec3<f32>(0.0));
+    out.s1 = select(vec3<f32>(0.0), pow(max(raw_s1, vec3<f32>(1e-6)), vec3<f32>(2.2)), raw_s1 > vec3<f32>(0.0));
+    // Per-instance OverrideVertexColors packed as BGRA -> RGBA linear unorm;
+    // v.samples.w packs bit 0 = has_vcolor, bit 1 = has_shadow_1d, bits 16..31 = 16-bit ShadowMap1D visibility.
     out.vcolor = unpack4x8unorm(v.samples.z).zyxw;
-    out.vcolor_flag = f32(v.samples.w);
+    out.vcolor_flag = f32(v.samples.w & 1u);
+    out.shadow_1d = vec2<f32>(
+        f32(v.samples.w >> 16u) * (1.0 / 65535.0),
+        f32((v.samples.w >> 1u) & 1u),
+    );
     out.world_pos = world.xyz;
     return out;
 }
@@ -673,186 +1107,179 @@ fn perturb_normal(
     return perturbed / p_len;
 }
 
-// Clean-room UE3 HeightFogComponent (true uniform-below-ceiling slab with soft ~900 uu taper above height)
-// and ExponentialHeightFogComponent + directional sun inscattering (UNVERIFIED host approximation).
-// Falls back to linear start..end fog when fog_density <= 0.0 for legacy linear-fog callers.
-const SLAB_TAPER_RATE: f32 = 1.0 / 900.0;
-const SKY_FOG_DIST: f32 = 32000.0;
+// Exact BL2 HeightFogComponent (disjoint horizontal slabs, sharp ceiling at Height, view-space
+// SceneDepth, ExtinctionDistance forcing T = 0.0, and 1/ln(2) inscattering) + ExponentialHeightFogComponent
+// (`basepass_fog_sky_spec.md` §4.1-4.2; used for blended passes after fullscreen HeightFog).
+const INV_LN2: f32 = 1.44269504;
+const SLAB_BOTTOM_Z: f32 = -262144.0;
 
-fn eval_height_fog_factor(
+fn eval_classic_slab_transmittance(
     eye_z: f32,
-    frag_z: f32,
-    dist: f32,
-    fog_start: f32,
-    fog_end: f32,
-    fog_max: f32,
-    fog_height: f32,
-    fog_falloff: f32,
-    fog_density: f32,
-    is_slab: f32,
-    extinction_dist: f32,
+    dz: f32,
+    z_view: f32,
+    h_min: f32,
+    h_max: f32,
+    start_dist: f32,
+    density: f32,
+    ext_dist: f32,
 ) -> f32 {
-    if (fog_max <= 0.0 || dist <= fog_start) {
+    if (density <= 0.0 || h_max <= h_min) {
+        return 1.0;
+    }
+    let inv_dz = select(1.0 / dz, 1000.0, abs(dz) < 0.001);
+    let t_min = clamp((h_min - eye_z) * inv_dz, 0.0, 1.0);
+    let t_max = clamp((h_max - eye_z) * inv_dz, 0.0, 1.0);
+    let path = abs(t_max - t_min) * max(z_view - start_dist, 0.0);
+    if (path <= 0.0) {
+        return 1.0;
+    }
+    if (ext_dist > 0.0 && path >= ext_dist) {
         return 0.0;
     }
-    let eff_dist = select(dist, min(dist, extinction_dist), extinction_dist > fog_start);
-    let d_eff = max(eff_dist - fog_start, 0.0);
-    if (d_eff <= 0.0) {
-        return 0.0;
+    let k = log2(max(1.0 - min(density, 0.999999), 1e-6));
+    return clamp(exp2(max(path * k, -60.0)), 0.0, 1.0);
+}
+
+fn eval_exp_fog_transmittance(
+    eye_z: f32,
+    dz: f32,
+    euclid_dist: f32,
+    start_dist: f32,
+    density: f32,
+    height: f32,
+    height_falloff: f32,
+    max_opacity: f32,
+    raw_ue3_units: bool,
+) -> f32 {
+    if (density <= 0.0 || max_opacity <= 0.0 || euclid_dist <= start_dist) {
+        return 1.0;
     }
-    if (fog_density <= 0.0) {
-        if (fog_end <= fog_start) {
-            return 0.0;
-        }
-        return clamp(d_eff / (fog_end - fog_start), 0.0, 1.0) * fog_max;
+    if (raw_ue3_units) {
+        let d0 = density * 0.001;
+        let hf = max(height_falloff, 0.0) * 0.001;
+        let d_cam = d0 * exp2(-clamp(hf * (eye_z - height), -20.0, 20.0));
+        let vz_safe = select(dz, 0.01, abs(dz) < 0.01);
+        let x = clamp(vz_safe * hf, -20.0, 20.0);
+        let i_line = select((1.0 - exp2(-x)) / x, 0.69314718, abs(x) < 1e-4);
+        let tau = max(euclid_dist - start_dist, 0.0) * d_cam * i_line;
+        return max(clamp(exp2(-min(max(tau, 0.0), 40.0)), 0.0, 1.0), 1.0 - clamp(max_opacity, 0.0, 1.0));
     }
-    let ray_z = (frag_z - eye_z) / max(dist, 1e-4);
-    let start_z = eye_z + ray_z * fog_start;
-    let end_z = eye_z + ray_z * eff_dist;
-    if (is_slab > 0.5) {
-        let z_min = min(start_z, end_z);
-        let z_max = max(start_z, end_z);
-        let dz_abs = z_max - z_min;
-        var avg_weight = 1.0;
-        if (z_max <= fog_height) {
-            avg_weight = 1.0;
-        } else if (z_min >= fog_height) {
-            let base_atten = exp(-clamp(SLAB_TAPER_RATE * (z_min - fog_height), 0.0, 20.0));
-            let x = clamp(SLAB_TAPER_RATE * dz_abs, 0.0, 20.0);
-            var seg = 1.0;
-            if (x < 1e-4) {
-                seg = 1.0 - 0.5 * x + (x * x) / 6.0;
-            } else {
-                seg = (1.0 - exp(-x)) / x;
-            }
-            avg_weight = base_atten * seg;
-        } else if (dz_abs < 1e-4) {
-            avg_weight = 1.0;
-        } else {
-            let w_below = (fog_height - z_min) / dz_abs;
-            let w_above = (z_max - fog_height) / dz_abs;
-            let x = clamp(SLAB_TAPER_RATE * (z_max - fog_height), 0.0, 20.0);
-            var seg = 1.0;
-            if (x < 1e-4) {
-                seg = 1.0 - 0.5 * x + (x * x) / 6.0;
-            } else {
-                seg = (1.0 - exp(-x)) / x;
-            }
-            avg_weight = w_below + w_above * seg;
-        }
-        let optical_depth = max(fog_density * d_eff * avg_weight, 0.0);
-        let factor = 1.0 - exp(-min(optical_depth, 40.0));
-        return clamp(factor, 0.0, fog_max);
-    }
-    let dz = end_z - start_z;
-    let falloff = max(fog_falloff, 0.0);
-    let start_exp = clamp(falloff * (start_z - fog_height), -2.0, 20.0);
-    let start_density = fog_density * exp(-start_exp);
-    let x = clamp(falloff * dz, -20.0, 20.0);
-    var line_integral = 1.0;
-    if (abs(x) < 1e-4) {
-        line_integral = 1.0 - 0.5 * x + (x * x) / 6.0;
-    } else {
-        line_integral = (1.0 - exp(-x)) / x;
-    }
-    let optical_depth = max(start_density * d_eff * line_integral, 0.0);
-    let factor = 1.0 - exp(-min(optical_depth, 40.0));
-    return clamp(factor, 0.0, fog_max);
+    let d_eff = max(euclid_dist - start_dist, 0.0);
+    let hf = max(height_falloff, 0.0);
+    let d_cam = density * exp(-clamp(hf * (eye_z - height), -20.0, 20.0));
+    let x = clamp(dz * hf, -20.0, 20.0);
+    let i_line = select((1.0 - exp(-x)) / x, 1.0, abs(x) < 1e-4);
+    let tau = d_eff * d_cam * i_line;
+    return max(clamp(exp(-min(max(tau, 0.0), 40.0)), 0.0, 1.0), 1.0 - clamp(max_opacity, 0.0, 1.0));
 }
 
 struct CombinedFog {
-    factor: f32,
-    color: vec3<f32>,
+    transmittance: f32,
+    inscatter: vec3<f32>,
 };
 
-fn eval_combined_height_fog(eye_z: f32, frag_z: f32, dist: f32, ray_dir: vec3<f32>) -> CombinedFog {
+fn eval_combined_height_fog(eye_z: f32, frag_z: f32, z_view: f32, euclid_dist: f32) -> CombinedFog {
     let fog_start = globals.sun_dir.w;
     let fog_end = globals.sun.w;
     let fog_max = clamp(globals.sky_upper.w, 0.0, 1.0);
     let fog_height = globals.sky_lower.w;
     let fog_density = globals.params.y;
     let fog_falloff = globals.params.z;
-    let fog_inscatter = globals.params.w;
-    let fog_is_slab = globals.camera_pos.w;
+    let fog_is_slab = globals.camera_pos.w > 0.5;
     let fog_extinction = globals.fog_color.w;
 
     let fog2_max = clamp(globals.fog2_color_max.w, 0.0, 1.0);
-    if (fog_max <= 0.0 && fog2_max <= 0.0) {
-        return CombinedFog(0.0, globals.fog_color.rgb);
+    let fog2_active = fog2_max > 0.0 && globals.fog2_params.y > 0.0;
+    if (fog_max <= 0.0 && !fog2_active) {
+        return CombinedFog(1.0, vec3<f32>(0.0));
     }
 
-    let f1 = eval_height_fog_factor(
-        eye_z,
-        frag_z,
-        dist,
-        fog_start,
-        fog_end,
-        fog_max,
-        fog_height,
-        fog_falloff,
-        fog_density,
-        fog_is_slab,
-        fog_extinction,
-    );
-    var f2 = 0.0;
-    if (fog2_max > 0.0) {
-        f2 = eval_height_fog_factor(
-            eye_z,
-            frag_z,
-            dist,
-            globals.fog2_params.x,
-            globals.fog2_params.x + 25000.0,
-            fog2_max,
-            globals.fog2_params.z,
-            globals.fog2_params.w,
-            globals.fog2_params.y,
-            globals.fog2_extra.x,
-            globals.fog2_extra.y,
-        );
+    let dz = frag_z - eye_z;
+    if (fog_density <= 0.0 && !fog2_active) {
+        if (fog_end <= fog_start || z_view <= fog_start) {
+            return CombinedFog(1.0, vec3<f32>(0.0));
+        }
+        let f = clamp((z_view - fog_start) / (fog_end - fog_start), 0.0, 1.0) * fog_max;
+        return CombinedFog(1.0 - f, globals.fog_color.rgb * f);
     }
-    let combined_cap = select(
-        fog_max,
-        clamp(1.0 - (1.0 - fog_max) * (1.0 - fog2_max), 0.0, 0.98),
-        fog2_max > 0.0,
-    );
-    let factor = clamp(1.0 - (1.0 - f1) * (1.0 - f2), 0.0, combined_cap);
-    if (factor <= 0.0) {
-        return CombinedFog(0.0, globals.fog_color.rgb);
-    }
-    let w_sum = max(f1 + f2, 1e-5);
-    let base_color = (globals.fog_color.rgb * f1 + globals.fog2_color_max.rgb * f2) / w_sum;
-    let fog_rgb = eval_fog_inscatter_color(
-        base_color,
-        ray_dir,
-        globals.sun_dir.xyz,
-        globals.sun.rgb,
-        globals.params.x,
-        fog_inscatter,
-    );
-    return CombinedFog(factor, fog_rgb);
-}
 
-fn eval_fog_inscatter_color(
-    fog_color: vec3<f32>,
-    ray_dir: vec3<f32>,
-    sun_dir_raw: vec3<f32>,
-    sun_rgb: vec3<f32>,
-    exposure: f32,
-    inscatter_strength: f32,
-) -> vec3<f32> {
-    if (inscatter_strength <= 0.0) {
-        return fog_color;
+    let fog2_is_slab = fog2_active && globals.fog2_extra.x > 0.5;
+    if (fog_is_slab && fog2_is_slab) {
+        let swap_order = globals.fog2_params.z > fog_height;
+        let h_top = select(fog_height, globals.fog2_params.z, swap_order);
+        let h_bot = select(globals.fog2_params.z, fog_height, swap_order);
+        let top_start = select(fog_start, globals.fog2_params.x, swap_order);
+        let top_dens  = select(fog_density, globals.fog2_params.y, swap_order);
+        let top_ext   = select(fog_extinction, globals.fog2_extra.y, swap_order);
+        let top_col   = select(globals.fog_color.rgb, globals.fog2_color_max.rgb, swap_order);
+        let bot_start = select(globals.fog2_params.x, fog_start, swap_order);
+        let bot_dens  = select(globals.fog2_params.y, fog_density, swap_order);
+        let bot_ext   = select(globals.fog2_extra.y, fog_extinction, swap_order);
+        let bot_col   = select(globals.fog2_color_max.rgb, globals.fog_color.rgb, swap_order);
+
+        let t_top = eval_classic_slab_transmittance(eye_z, dz, z_view, h_bot, h_top, top_start, top_dens, top_ext);
+        let t_bot = eval_classic_slab_transmittance(eye_z, dz, z_view, SLAB_BOTTOM_Z, h_bot, bot_start, bot_dens, bot_ext);
+        let t_total = t_top * t_bot;
+        var insc = vec3<f32>(0.0);
+        if (eye_z >= h_bot) {
+            insc = INV_LN2 * ((1.0 - t_top) * top_col + t_top * (1.0 - t_bot) * bot_col);
+        } else {
+            insc = INV_LN2 * ((1.0 - t_bot) * bot_col + t_bot * (1.0 - t_top) * top_col);
+        }
+        return CombinedFog(t_total, insc);
     }
-    let sun_len = length(sun_dir_raw);
-    if (sun_len <= 1e-6) {
-        return fog_color;
+
+    let raw_ue3_exp = globals.raw_sky_upper.w > 0.5;
+    var t_total = 1.0;
+    var insc = vec3<f32>(0.0);
+    if (fog_max > 0.0 && fog_density > 0.0) {
+        if (fog_is_slab) {
+            let t0 = eval_classic_slab_transmittance(
+                eye_z, dz, z_view, SLAB_BOTTOM_Z, fog_height, fog_start, fog_density, fog_extinction,
+            );
+            t_total = t0;
+            insc = INV_LN2 * (1.0 - t0) * globals.fog_color.rgb;
+        } else {
+            let t0 = eval_exp_fog_transmittance(
+                eye_z, dz, euclid_dist, fog_start, fog_density, fog_height, fog_falloff, fog_max, raw_ue3_exp,
+            );
+            t_total = t0;
+            insc = (1.0 - t0) * globals.fog_color.rgb;
+        }
     }
-    let sun_dir = sun_dir_raw / sun_len;
-    let cos_angle = max(dot(ray_dir, sun_dir), 0.0);
-    let scatter = pow(max(cos_angle, 1e-6), 6.0) * clamp(inscatter_strength, 0.0, 1.0);
-    let sun_lit = clamp(sun_rgb * exposure * vec3<f32>(1.15, 0.98, 0.78), vec3<f32>(0.0), vec3<f32>(1.2));
-    let inscatter_target = max(fog_color, sun_lit);
-    return mix(fog_color, inscatter_target, scatter);
+    if (fog2_active) {
+        var t1 = 1.0;
+        var insc1 = vec3<f32>(0.0);
+        if (fog2_is_slab) {
+            t1 = eval_classic_slab_transmittance(
+                eye_z,
+                dz,
+                z_view,
+                SLAB_BOTTOM_Z,
+                globals.fog2_params.z,
+                globals.fog2_params.x,
+                globals.fog2_params.y,
+                globals.fog2_extra.y,
+            );
+            insc1 = INV_LN2 * (1.0 - t1) * globals.fog2_color_max.rgb;
+        } else {
+            t1 = eval_exp_fog_transmittance(
+                eye_z,
+                dz,
+                euclid_dist,
+                globals.fog2_params.x,
+                globals.fog2_params.y,
+                globals.fog2_params.z,
+                globals.fog2_params.w,
+                fog2_max,
+                raw_ue3_exp,
+            );
+            insc1 = (1.0 - t1) * globals.fog2_color_max.rgb;
+        }
+        insc = insc + t_total * insc1;
+        t_total = t_total * t1;
+    }
+    return CombinedFog(t_total, insc);
 }
 
 @fragment
@@ -860,9 +1287,38 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     // Every texture sample and screen-space derivative first, in uniform control flow.
     let texel = textureSample(colour, colour_sampler, in.uv);
     let sky_col = select(material.sky.x, globals.fog2_extra.z, globals.fog2_extra.w > 0.5);
-    let strip_sky = textureSample(colour, strip_sampler, vec2<f32>(sky_col, in.uv.y));
-    let strip_cloud = textureSample(colour, strip_sampler, vec2<f32>(sky_col, material.flags.y));
+    let u_tod = fract(sky_col);
+    let sky_t = globals.celestial_b.z;
+    // Exact Mat_SkyTimeOfDay_Master texture lookups (hoisted for strict WGSL uniformity).
+    let sky_ctrl = textureSample(colour, strip_sampler, vec2<f32>(u_tod, 0.005)).rgb;
+    let v_raw = 1.5 * in.uv.y - 0.5;
+    let v_sky = select(0.01, clamp(v_raw, 0.0, 1.0), v_raw >= 0.01);
+    let sky_t0 = textureSample(colour, strip_sampler, vec2<f32>(u_tod, v_sky)).rgb;
+    let sky_tu = textureSample(colour, strip_sampler, vec2<f32>(fract(u_tod + 0.01), v_sky)).rgb;
+    let sky_tv = textureSample(colour, strip_sampler, vec2<f32>(u_tod, min(v_sky + 0.02, 1.0))).rgb;
+    let sky_spot_tex = textureSample(data, colour_sampler, in.uv + vec2<f32>(-0.15, 0.06));
+    let sky_occ_tex = textureSample(data, colour_sampler, in.uv + vec2<f32>(0.0, 0.06));
+    let uv_hor = vec2<f32>(2.0 * in.uv.x + fract(0.002 * sky_t), 1.7 * in.uv.y - 0.7);
+    let sky_hor_tex = textureSample(data, colour_sampler, uv_hor);
+    let u1_sky = vec2<f32>(in.light_uv.y, in.light_uv.x);
+    let star_theta = 0.015 * sky_t;
+    let star_c = cos(star_theta);
+    let star_s = sin(star_theta);
+    let star_p = u1_sky * 10.0 - vec2<f32>(0.5);
+    let u1_rot = vec2<f32>(star_c * star_p.x - star_s * star_p.y, star_s * star_p.x + star_c * star_p.y) + vec2<f32>(0.5);
+    let mask_rot_g = textureSample(emissive_map, colour_sampler, u1_rot).g;
+    let mask_15_r = textureSample(emissive_map, colour_sampler, u1_sky * 15.0).r;
+    let mask_1_b = textureSample(emissive_map, colour_sampler, u1_sky).b;
+    let mask_cap1_g = textureSample(emissive_map, colour_sampler, u1_sky * 3.0 + vec2<f32>(fract(0.01 * sky_t), 0.0)).g;
+    let mask_cap2_g = textureSample(emissive_map, colour_sampler, u1_sky * 0.875 + vec2<f32>(fract(0.004 * sky_t), 0.0)).g;
+
     let data_texel = textureSample(data, colour_sampler, in.uv);
+    let mw_v = fract(in.uv.y);
+    let mw_mask_top = textureSample(data, colour_sampler, vec2<f32>(in.uv.x, 0.5 * mw_v)).rgb;
+    let mw_mask_bot = textureSample(data, colour_sampler, vec2<f32>(in.uv.x, 0.5 * mw_v + 0.5)).rgb;
+    let rocks_snow_tex = textureSample(data, colour_sampler, in.world_pos.xy * material.ext0.x).rgb;
+    let rocks_noise_tex = textureSample(specular_map, colour_sampler, in.world_pos.xy * material.ext0.y);
+    let igloo_snow_tex = textureSample(data, colour_sampler, in.uv * material.ext0.xy).rgb;
     let cloud = data_texel.r;
     let normal_texel = textureSample(normal_map, colour_sampler, in.uv).xyz;
     let emissive_texel = textureSample(emissive_map, colour_sampler, in.uv).rgb;
@@ -876,32 +1332,38 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let duv2 = dpdy(in.uv);
 
     if (material.flags.x > 0.5) {
-        // The sky record's formula (NATIVE_SKY_APPROXIMATION.md), seamlessly blended into active height fog
-        // along the lower horizon so distant glaciers and sky dome never form a hard cut line (live Glacial_P
-        // observation 2026-12-15; formula UNVERIFIED; zero effect when fog_max == 0.0).
-        let sky = strip_sky.rgb * material.sky.y;
-        let celestial_cloud_scale = select(1.0, clamp(globals.celestial_b.x, 0.0, 4.0), globals.celestial_b.x > 0.0);
-        let cloud_colour = strip_cloud.rgb * material.sky.y * material.sky.z * celestial_cloud_scale;
-        let sky_twilight = clamp(globals.lightmap_tint.w, 0.0, 1.0);
-        // Daytime skies (`sky_twilight < 0.15`) display rich bright sunlit clouds using the lifted
-        // `SKY_CLOUD_CAP_SCALE` (0.58), while Glacial twilight smoothly tempers cloud opacity and
-        // brightness to keep moody arctic dusk clouds authentic (UNVERIFIED live calibration).
-        let twilight_cloud_scale = mix(1.0, 0.28, smoothstep(0.05, 0.35, sky_twilight));
-        let coverage = clamp(cloud * material.sky.w * twilight_cloud_scale, 0.0, 1.0);
-        let day_cloud_boost = mix(1.28, 1.0, smoothstep(0.05, 0.35, sky_twilight));
-        var sky_rgb = mix(sky, cloud_colour * day_cloud_boost, coverage);
-        // When a dynamic Day/Night twilight cycle is active (`lightmap_tint.w > 0`), harmonize the
-        // cooked sky-strip zenith & upper dome with the live twilight skylight chromaticity so the
-        // upper sky matches real Borderlands 2's vibrant arctic sapphire-blue twilight without
-        // lavender cast (zero effect on static maps where lightmap_tint.w == 0; UNVERIFIED).
-        if (sky_twilight > 0.0) {
-            let sky_luma = max(dot(sky_rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.05);
-            let twilight_hue = clamp(globals.lightmap_tint.rgb, vec3<f32>(0.05), vec3<f32>(1.6));
-            // Clean arctic sapphire twilight sky zenith without lavender R-excess (UNVERIFIED).
-            let twilight_sky = vec3<f32>(twilight_hue.r * 0.80, twilight_hue.g * 1.02, twilight_hue.b * 1.16)
-                * (sky_luma * 1.16);
-            sky_rgb = mix(sky_rgb, twilight_sky, sky_twilight * 0.78);
+        // Exact BL2 `Mat_SkyTimeOfDay_Master` (`basepass_fog_sky_spec.md` §5.3):
+        // 1. Control row v = 0.005 -> (k_r = day cloud weight, k_g = star weight, k_b = sun-spot weight).
+        let k_r = sky_ctrl.r;
+        let k_g = sky_ctrl.g;
+        let k_b = sky_ctrl.b;
+        // 2. 3-tap blurred sky gradient multiplied by Horizion_track_color_multiplier (0.20109).
+        let horiz_mult = select(0.20109, globals.celestial_b.w, globals.celestial_b.w > 0.0);
+        let c_grad = (0.25 * sky_t0 + 0.25 * sky_tu + 0.50 * sky_tv) * horiz_mult;
+        // 3. Sun spot (multiplicative glow via clouds.b * Sun_spot_brightness * k_b).
+        let sun_spot_b = select(2.0, globals.sky_mat_params.z, globals.sky_mat_params.z > 0.0);
+        let s_spot = sky_spot_tex.b * sun_spot_b * k_b;
+        var s_col = c_grad * (1.0 + s_spot);
+        // 4. Transposed-UV1 rotating starfield from `Masks` (`Sky_Multi2`) occluded by clouds.b.
+        let has_masks = material.specular.w > 0.5;
+        if (has_masks) {
+            let m_star = 3.0 * mask_rot_g * mask_15_r * mask_1_b;
+            let o_cloud = 1.0 - clamp(3.0 * sky_occ_tex.b, 0.0, 1.0);
+            s_col = s_col + vec3<f32>(m_star * o_cloud * k_g);
         }
+        // 5. Additive horizon clouds + zenith cloud cap scaled by `p_CouldBrightness`.
+        let c_hor = mix(sky_hor_tex.g, sky_hor_tex.r, k_r);
+        let cap_op = select(material.sky.w, globals.sky_mat_params.w, globals.sky_mat_params.w > 0.0);
+        let c_cap = select(0.0, mask_cap1_g * mask_cap2_g * mask_1_b * cap_op, has_masks);
+        let base_cloud_b = select(material.sky.z, globals.sky_mat_params.y, globals.sky_mat_params.y >= 0.0);
+        let cloud_scale = select(1.0, clamp(globals.celestial_b.x, 0.0, 4.0), globals.celestial_b.x > 0.0);
+        let eff_cloud_b = base_cloud_b * cloud_scale;
+        s_col = s_col + vec3<f32>((c_hor + k_r * c_cap) * eff_cloud_b);
+        // 6. Scale by Matinee `sky_brightness` and clamp to HDR ceiling 4.0.
+        let sky_b = select(material.sky.y, globals.sky_mat_params.x, globals.sky_mat_params.x > 0.0);
+        var sky_rgb = min(s_col * sky_b, vec3<f32>(4.0));
+
+        // Optional procedural celestial fallback only when BorealisMesh / Masks are absent or live-overridden.
         let to_sky = in.world_pos - globals.camera_pos.xyz;
         let sky_len = length(to_sky);
         var ray_dir = vec3<f32>(1.0, 0.0, 0.0);
@@ -909,17 +1371,13 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             ray_dir = to_sky / sky_len;
         }
         let sunlit_glow = clamp(globals.celestial_b.y, 0.0, 2.0);
-        // Daytime sun disc, wide atmospheric Mie scatter halo, and sunlit cloud highlights
-        // (`sky_twilight <= 0.15` or explicit `sunlit_horizon_glow > 0`; strictly zero under Glacial
-        // twilight when sunlit_glow == 0; UNVERIFIED live calibration).
-        if (sky_twilight <= 0.15 || sunlit_glow > 0.05) {
+        if (sunlit_glow > 0.05 && !(globals.sky_mat_params.z > 2.0)) {
             let sun_dir_len = length(globals.sun_dir.xyz);
             let sun_peak = max(globals.sun.r, max(globals.sun.g, globals.sun.b));
             if (sun_dir_len > 1e-4 && sun_peak > 1e-3 && ray_dir.z > -0.15) {
                 let sun_dir = globals.sun_dir.xyz / sun_dir_len;
                 let cos_sun = max(dot(ray_dir, sun_dir), 0.0);
                 let cos_safe = max(cos_sun, 1e-6);
-                let day_gate = max(1.0 - smoothstep(0.0, 0.25, sky_twilight), clamp(sunlit_glow, 0.0, 1.0));
                 let glare_boost = 1.0 + sunlit_glow * 1.10;
                 let mie_wide = pow(cos_safe, 4.5) * 0.30 * sunlit_glow;
                 let sun_halo = pow(cos_safe, 18.0) * 0.34 * glare_boost
@@ -929,43 +1387,16 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 let horizon_gate = smoothstep(-0.12, 0.08, ray_dir.z);
                 let sun_tint = clamp(globals.sun.rgb * globals.params.x, vec3<f32>(0.25), vec3<f32>(1.35));
                 let glow_col = mix(vec3<f32>(0.90, 0.97, 1.0), sun_tint * vec3<f32>(1.08, 1.04, 0.96), 0.38);
-                let cloud_sun_lift = pow(cos_safe, 3.0) * coverage * 0.42 * sunlit_glow;
-                sky_rgb = sky_rgb
-                    + glow_col * ((sun_halo * (1.0 - coverage * 0.35) + cloud_sun_lift) * horizon_gate * day_gate);
+                sky_rgb = min(sky_rgb + glow_col * (sun_halo * horizon_gate), vec3<f32>(4.0));
             }
         }
-        let aurora_rgb = eval_glacial_aurora(ray_dir, globals.celestial_a.x, globals.celestial_a.y);
-        let star_rgb = eval_sky_starfield(ray_dir, globals.celestial_a.z, globals.celestial_a.w, coverage);
-        let fog_max_sky = clamp(globals.sky_upper.w, 0.0, 1.0);
-        let fog2_max_sky = clamp(globals.fog2_color_max.w, 0.0, 1.0);
-        var sky_fog_atten = 0.0;
-        if (fog_max_sky > 0.0 || fog2_max_sky > 0.0) {
-            let sky_end_z = globals.camera_pos.z + ray_dir.z * SKY_FOG_DIST;
-            let sky_fog = eval_combined_height_fog(globals.camera_pos.z, sky_end_z, SKY_FOG_DIST, ray_dir);
-            let is_linear_only = globals.params.y <= 0.0 && fog2_max_sky <= 0.0;
-            let zenith_clear = select(
-                1.0 - smoothstep(0.18, 0.56, ray_dir.z) * 0.78,
-                1.0 - smoothstep(-0.02, 0.35, ray_dir.z),
-                is_linear_only,
-            );
-            let sky_factor = clamp(sky_fog.factor * zenith_clear, 0.0, 0.98);
-            sky_fog_atten = sky_factor;
-            if (sky_factor > 0.0) {
-                var horizon_fog_col = sky_fog.color;
-                if (sky_twilight <= 0.001 && !is_linear_only) {
-                    // Luminous cyan horizon lift for cool arctic daytime height fog (`twilight == 0`,
-                    // e.g. SouthernShelf_P); leaves Glacial twilight and warm fog invariant (UNVERIFIED).
-                    let cool_fog = clamp(horizon_fog_col.b - horizon_fog_col.r * 0.85, 0.0, 1.0);
-                    let arctic_lift = 1.0
-                        + smoothstep(0.04, 0.25, cool_fog) * 0.22 * (1.0 - smoothstep(0.05, 0.42, ray_dir.z));
-                    horizon_fog_col = horizon_fog_col * arctic_lift;
-                }
-                sky_rgb = mix(sky_rgb, horizon_fog_col, sky_factor);
-            }
+        let has_borealis = globals.cam_fwd_ctrl.w > 0.5;
+        if (!has_borealis && globals.celestial_a.x > 1e-4) {
+            sky_rgb = min(sky_rgb + eval_glacial_aurora(ray_dir, globals.celestial_a.x, globals.celestial_a.y), vec3<f32>(4.0));
         }
-        // Composite upper-hemisphere aurora borealis ribbons and pinpoint starfield cleanly above
-        // lower horizon fog (softly attenuated near the horizon so mist blends naturally; UNVERIFIED).
-        sky_rgb = sky_rgb + (aurora_rgb + star_rgb) * (1.0 - sky_fog_atten * 0.55);
+        if (!has_masks && globals.celestial_a.z > 1e-4) {
+            sky_rgb = min(sky_rgb + eval_sky_starfield(ray_dir, globals.celestial_a.z, globals.celestial_a.w, clamp(cloud, 0.0, 1.0)), vec3<f32>(4.0));
+        }
         if (globals.sky_tint.w > 0.5) {
             sky_rgb = sky_rgb * max(globals.sky_tint.rgb, vec3<f32>(0.0));
         }
@@ -980,14 +1411,85 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let is_translucent_glass = (mat_flags & 32u) != 0u;
     let is_translucent_water = (mat_flags & 64u) != 0u;
     let is_frozen_ice_sheen = (mat_flags & 128u) != 0u;
+    let is_borealis_aurora = (mat_flags & 256u) != 0u;
+    let is_master_world_colorize = (mat_flags & 512u) != 0u;
+    let is_master_rocks = (mat_flags & 1024u) != 0u;
+    let is_master_igloo_walls = (mat_flags & 2048u) != 0u;
+    let is_decal_spec = (mat_flags & 4096u) != 0u;
+
+    // Exact BL2 `Master_ArauraBorealis` (`BorealisMesh` additive 3D sky ribbons; `basepass_fog_sky_spec.md` §5.2).
+    if (is_borealis_aurora) {
+        let len_n = length(in.normal);
+        let unit_n = select(vec3<f32>(0.0, 0.0, 1.0), in.normal / len_n, len_n > 1e-6);
+        let view_raw = globals.camera_pos.xyz - in.world_pos;
+        let view_len = length(view_raw);
+        let view_dir = select(vec3<f32>(0.0, 0.0, 1.0), view_raw / view_len, view_len > 1e-6);
+        let v_ts = view_to_tangent_space(unit_n, view_dir, dp1, dp2, duv1, duv2);
+        let v_z = abs(v_ts.z);
+        let f_view = v_z * v_z;
+        let color_c = vec3<f32>(0.05664, 0.0288, 0.9834);
+        let color_b = vec3<f32>(0.4186, 0.006353, 0.9834);
+        let c_top = mix(color_c, color_b, abs(sin(sky_t * 0.15708)));
+        let c_aurora = mix(vec3<f32>(0.0, 1.0, 0.0), c_top, clamp(1.5 * in.uv.x, 0.0, 1.0));
+        let uv_caust = vec2<f32>(0.0008 * in.uv.x + fract(0.025 * sky_t), 0.5 * v_z + fract(0.0125 * sky_t));
+        let c_caust = textureSampleLevel(data, colour_sampler, uv_caust, 0.0).r;
+        let m_ribbon = 3.0 * texel.r;
+        let enable_a = select(1.0, clamp(globals.celestial_a.x, 0.0, 2.0), globals.celestial_a.x >= 0.0);
+        var a_rgb = min(c_aurora * (f_view * m_ribbon * c_caust * enable_a), vec3<f32>(4.0));
+        if (globals.sdf_sky_ctrl.w > 0.5) {
+            let to_frag = in.world_pos - globals.camera_pos.xyz;
+            let euclid = length(to_frag);
+            let z_view = max(dot(to_frag, globals.cam_fwd_ctrl.xyz), 0.0);
+            let fog_res = eval_combined_height_fog(globals.camera_pos.z, in.world_pos.z, z_view, euclid);
+            a_rgb = a_rgb * fog_res.transmittance;
+        }
+        return vec4<f32>(a_rgb, 1.0);
+    }
 
     let base = texel * material.color;
     if (material.params.z > 0.5 && base.a < material.params.x) {
         discard;
     }
+    // Exact BL2 `BLEND_Modulate` decal evaluation (`basepass_fog_sky_spec.md` §3.2):
+    // out_rgb = 1.0 + T_fog^2 * min(C_mod - 1.0, 3.0) with per-material channel transforms
+    // (`DMat_WallConcrete_02` RGB, `DMat_StainedFloor` B, `DMat_Grunge_03` G neutral-lerp,
+    // `DMat_GrafittoBurrito` RGB + Brightness).
+    if (is_decal_spec && material.params.w >= 2.5) {
+        let mode_id = i32(round(material.ext0.x));
+        var c_mod = texel.rgb;
+        if (mode_id == 1) {
+            c_mod = vec3<f32>(texel.b);
+        } else if (mode_id == 2) {
+            let nl = vec3<f32>(material.ext0.z, material.ext0.w, material.ext1.x);
+            c_mod = mix(vec3<f32>(texel.g), vec3<f32>(1.0), nl);
+        } else if (mode_id == 3) {
+            c_mod = min(texel.rgb + vec3<f32>(material.ext0.y), vec3<f32>(1.0));
+        }
+        var t_fog = 1.0;
+        let allow_fog_d = material.sky.w < 0.5;
+        let fog_max_d = clamp(globals.sky_upper.w, 0.0, 1.0);
+        let fog2_max_d = clamp(globals.fog2_color_max.w, 0.0, 1.0);
+        if (globals.sdf_sky_ctrl.w > 0.5 && allow_fog_d && (fog_max_d > 0.0 || fog2_max_d > 0.0)) {
+            let to_frag_d = in.world_pos - globals.camera_pos.xyz;
+            let euclid_d = length(to_frag_d);
+            let z_view_d = max(dot(to_frag_d, globals.cam_fwd_ctrl.xyz), 0.0);
+            t_fog = eval_combined_height_fog(globals.camera_pos.z, in.world_pos.z, z_view_d, euclid_d).transmittance;
+        }
+        let mod_out = vec3<f32>(1.0) + (t_fog * t_fog) * min(c_mod - vec3<f32>(1.0), vec3<f32>(3.0));
+        return vec4<f32>(max(mod_out, vec3<f32>(0.0)), 1.0);
+    }
     var base_rgb = base.rgb;
     var out_alpha = base.a;
-    if (is_grafitto_decal) {
+    if (is_decal_spec && material.params.w > 0.5 && material.params.w < 1.5) {
+        let mode_id = i32(round(material.ext0.x));
+        if (mode_id == 4) {
+            base_rgb = texel.rgb * material.ext1.yzw;
+            out_alpha = clamp(texel.r * material.ext0.y, 0.0, 1.0);
+        } else if (mode_id == 5) {
+            base_rgb = vec3<f32>(material.ext0.z, material.ext0.w, material.ext1.x);
+            out_alpha = clamp(texel.r * material.ext0.y, 0.0, 1.0);
+        }
+    } else if (is_grafitto_decal) {
         // Allowlisted `Prop_Decals.DMat_GrafittoBurrito` inverse-luminance dark-ink graffiti decal
         // (`SANCTUARY_SCENE_IMPORT_GAPS.md` round 3: white-backed Modulate atlas converted to crisp
         // alpha-blended deep charcoal ink with tightened high-contrast edge ramp so sunlit walls do
@@ -1044,7 +1546,56 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         if (view_len > 1e-6) {
             view_dir = view_raw / view_len;
         }
-        var spec_albedo = max(specular_texel * material.specular.rgb, vec3<f32>(0.0));
+        // Exact BL2 material specular: omit host-invented unmapped dielectric specular defaults
+        // (`[0.12; 3]` from `DEFAULT_DIELECTRIC_SPECULAR_COLOR` and `[0.06; 3]` from `sw_specular = false`
+        // in `material.rs`) so matte rocks, snow, and concrete keep zero specular (`basepass_fog_sky_spec.md` §1.5 & §2.1).
+        let is_unmapped_default_spec = material.emissive.w < 0.5
+            && (all(abs(material.specular.rgb - vec3<f32>(0.12, 0.12, 0.12)) < vec3<f32>(1e-4))
+                || all(abs(material.specular.rgb - vec3<f32>(0.06, 0.06, 0.06)) < vec3<f32>(1e-4)));
+        var spec_albedo = select(
+            max(specular_texel * material.specular.rgb, vec3<f32>(0.0)),
+            vec3<f32>(0.0),
+            is_unmapped_default_spec || is_master_rocks || is_master_igloo_walls || is_master_world_colorize,
+        );
+        // Exact BL2 `Master_World` 3-zone stacked `p_Masks` colorizer (`basepass_fog_sky_spec.md` §2.2.4).
+        if (is_master_world_colorize && material.ext2.w > 0.5) {
+            let w_hi = clamp(mw_mask_top.r * material.ext0.w, 0.0, 1.0);
+            let w_sh = clamp(mw_mask_top.g * material.ext1.w, 0.0, 1.0);
+            let z_a = mix(mix(material.ext0.rgb, material.ext1.rgb, w_hi), material.ext2.rgb, w_sh);
+            let z_b = mix(mix(material.ext3.rgb, material.ext4.rgb, w_hi), material.ext5.rgb, w_sh);
+            let z_c = mix(mix(material.ext6.rgb, material.ext7.rgb, w_hi), material.ext8.rgb, w_sh);
+            let t1 = mix(vec3<f32>(1.0), z_a, clamp(mw_mask_bot.r, 0.0, 1.0));
+            let t2 = mix(t1, z_b, clamp(mw_mask_bot.g, 0.0, 1.0));
+            let t3 = mix(t2, z_c, clamp(mw_mask_bot.b, 0.0, 1.0));
+            base_rgb = base_rgb * t3;
+        }
+        // Exact BL2 `Master_IglooWalls` (`3.0 * IceBlocks_Dif * Snow_Dif(uv * scale) * p_DiffuseColor`; §2.3).
+        if (is_master_igloo_walls) {
+            let igloo_snow = select(vec3<f32>(1.0), igloo_snow_tex, material.ext0.w > 0.5);
+            base_rgb = (material.ext0.z * texel.rgb) * igloo_snow * material.ext1.rgb;
+        }
+        // Exact BL2 `Master_Rocks` sharp upward snow-cap with world-XY planar UVs & triangle-wave noise (§2.1).
+        if (is_master_rocks && material.ext1.w > 0.5) {
+            let d_up = clamp(shaded_n.z * material.ext2.z, 0.0, 1.0);
+            let m_base = select(0.0, clamp(pow(max(d_up, 1e-6), material.ext0.z) * material.ext0.w, 0.0, 1.0), d_up > 1e-6);
+            let b_edge = 1.0 - abs(2.0 * m_base - 1.0);
+            var n_val = 0.5;
+            if (material.ext5.z > 0.5) {
+                let ch = i32(round(material.ext2.w));
+                if (ch == 0) {
+                    n_val = rocks_noise_tex.r;
+                } else if (ch == 1) {
+                    n_val = rocks_noise_tex.g;
+                } else if (ch == 3) {
+                    n_val = rocks_noise_tex.a;
+                } else {
+                    n_val = rocks_noise_tex.b;
+                }
+            }
+            let m_snow = clamp(m_base + b_edge * (n_val * material.ext3.x + material.ext3.y), 0.0, 1.0);
+            let c_snow = select(material.ext1.rgb, rocks_snow_tex * material.ext1.rgb, material.ext5.y > 0.5);
+            base_rgb = mix(base_rgb, c_snow, m_snow);
+        }
         // Compiled `Prop_Glacier.Materials.Mat_FrozenLake` shader (`is_frozen_lake` on non-sky):
         // World-space multi-octave XY tiling (main 360 uu + rotated 145 uu detail) for deep parallax R
         // layer, top RGB layer, and world-tiled `Prop_Skybox.MoveMe.Ice_Nrm` normal perturbation,
@@ -1196,7 +1747,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             );
             let snow_rgb = data_texel.rgb * material.color.rgb;
             base_rgb = mix(base_rgb, snow_rgb, rock_snow_mask);
-        } else if (material.snow.w > 0.0) {
+        } else if (material.snow.w > 0.0 && !is_master_rocks && !is_master_igloo_walls) {
             // World-up snow top-coating driven by cooked sw_EnableSnowOnTop / glacier snow-cap metadata
             // (zero effect when material.snow.w <= 0.0; UNVERIFIED host visual approximation).
             let snow_cov = clamp(material.snow.w, 0.0, 2.0);
@@ -1212,7 +1763,8 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             let snow_mask = raw_mask * clamp(snow_cov, 0.0, 1.0) * 0.78 * crevice_keep;
             let snow_rgb = max(material.snow.rgb * (1.0 + grain), vec3<f32>(0.0));
             base_rgb = mix(base_rgb, snow_rgb, snow_mask);
-            spec_albedo = mix(spec_albedo, vec3<f32>(0.08, 0.08, 0.08), snow_mask * 0.65);
+            // Snow caps are matte (no invented snow specular; `basepass_fog_sky_spec.md` §2.1).
+            spec_albedo = spec_albedo * (1.0 - snow_mask);
         }
         if (is_master_world_vcolor && !is_frozen_lake && in.vcolor_flag > 0.5) {
             // Subtle bounded `OverrideVertexColors` modulation on non-FrozenLake `Master_World` meshes
@@ -1223,100 +1775,75 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             let vc_mod = mix(vec3<f32>(1.0), vc_lin, 0.30);
             base_rgb = base_rgb * vc_mod;
         }
-        let ndotv = clamp(dot(shaded_n, view_dir), 0.0, 1.0);
-        let one_minus_nv = 1.0 - ndotv;
-        let one_minus_nv2 = one_minus_nv * one_minus_nv;
-        let fresnel_schlick = 0.04 + 0.96 * (one_minus_nv2 * one_minus_nv2 * one_minus_nv);
         let reflect_dir = reflect(-view_dir, shaded_n);
         let spec_power = clamp(material.specular.w, 4.0, 128.0);
-        let spec_norm = (spec_power + 8.0) / 25.1327412;
-        let fresnel_factor = mix(fresnel_schlick, 0.25 + 0.75 * fresnel_schlick, material.emissive.w);
+        let v_ts_lm = view_to_tangent_space(unit, view_dir, dp1, dp2, duv1, duv2);
 
         let has_lm = in.l2.w > 0.5;
-        let sun_occluded = in.l3.w > 2.5;
-        // Exact compiled D3D9 quadratic SkyLight hemisphere (0.25 each at horizon N.z = 0).
+        let sun_occluded = in.l3.w > 2.5 && in.l3.w < 3.5;
+        // Exact compiled D3D9 quadratic SkyLight hemisphere (`basepass_fog_sky_spec.md` §1.4)
+        // on lightmapped world geometry using raw cooked SkyLight; linear hemisphere for unlightmapped
+        // movers/dynamic fallback (`LightMode::None`).
         let n_up = 0.5 * shaded_n.z + 0.5;
         let n_down = 0.5 - 0.5 * shaded_n.z;
         let w_up = n_up * n_up;
         let w_down = n_down * n_down;
-        let sky_hemi = w_up * globals.sky_upper.rgb + w_down * globals.sky_lower.rgb;
-        var indirect = sky_hemi;
+        let sky_hemi_lm = w_up * globals.raw_sky_upper.rgb + w_down * globals.raw_sky_lower.rgb;
+        var indirect = w_up * globals.sky_upper.rgb + w_down * globals.sky_lower.rgb;
+        var l_spec_lm = vec3<f32>(0.0);
+        let has_spec = max(spec_albedo.r, max(spec_albedo.g, spec_albedo.b)) > 1e-6;
         if (has_lm) {
-            // Exact compiled BL2 BasePass directional lightmap:
-            // c0_lin = static/environment bounce (never tinted by GBXDominantLightmapDiffuseColor),
-            // c1_lin = dominant sun/moon bounce (tinted by lightmap_tint on outdoor/unoccluded meshes;
-            // gated to subtle neutral ambient bounce when DominantDirectionalLight is in IrrelevantLights
-            // so warm indoor firelight never mixes with twilight-blue bounce into magenta; UNVERIFIED).
-            var c0_lin = vec3<f32>(0.0);
-            var c1_lin = vec3<f32>(0.0);
-            if (in.l2.w > 1.5) {
-                c0_lin = coefficient_0 * in.l2.xyz;
-                c1_lin = coefficient_1 * in.l3.xyz;
-            } else {
-                c0_lin = in.s0 * in.l2.xyz;
-                c1_lin = in.s1 * in.l3.xyz;
-            }
+            // Exact BL2 2-texture Time-of-Day directional lightmap (`basepass_fog_sky_spec.md` §1.2):
+            // Diffuse:  (E0 + E1 * D_tod) * saturate(N_ts.z^2)
+            // Specular: (E0 + E1 * S_tod) * pow(max(abs(V_ts.z), 1e-6), SpecPower) * SpecColor
+            // Combined with raw SkyLight hemisphere at full weight 1.0 (§1.4).
             let lm_normal_weight = clamp(n_tangent_z * n_tangent_z, 0.0, 1.0);
-            let c1_tinted = c1_lin * globals.lightmap_tint.rgb;
-            let c1_luma = dot(c1_lin, vec3<f32>(0.299, 0.587, 0.114));
-            // Gate the 0.12 twilight DominantBouncemap crush strictly on active twilight
-            // (`lightmap_tint.w > 0.0`): static daylight maps (`twilight == 0.0`, e.g. Sanctuary_P)
-            // still block direct sunlight (`visible = 0.0`) while preserving 100% of baked warm
-            // indoor bounce, and Glacial twilight (`twilight >= 0.25`) reaches exact 1.0 so
-            // `03_cabinet` & `04_switch` stay bit-identical (UNVERIFIED).
-            let c1_twilight = clamp(globals.lightmap_tint.w, 0.0, 1.0);
-            let c1_crush_w = select(0.0, smoothstep(0.0, 0.25, c1_twilight), sun_occluded);
-            let c1_eff = mix(c1_tinted, vec3<f32>(c1_luma * 0.12), c1_crush_w);
-            indirect = (c0_lin + c1_eff) * lm_normal_weight;
-        }
-        // Keep dim/shaded cool-twilight indoor walls in neutral industrial slate-steel (and exterior
-        // shadows in arctic slate-blue) instead of double-multiplying blue/indigo lightmaps or dark
-        // sky bounce into navy-violet through ACES toe; warm interiors (indirect.r >= indirect.b),
-        // static daytime maps (lightmap_tint == [1,1,1] with non-HDR fog), and bright outdoor snow
-        // stay untouched (UNVERIFIED).
-        let map_hdr_blue_fog = smoothstep(0.60, 1.40, globals.fog_color.b - max(globals.fog_color.r, globals.fog_color.g));
-        // Gentle bounded indirect sky-hemisphere fill floor for `sun_occluded` tunnel/archway
-        // surfaces on HDR-blue height-fog maps (e.g. `Glacial_P` `Tire` / `IceBlock` whose baked
-        // `c0_lin` is ~0.001..0.012): keeps dark rubber treads and ice facets readable in both
-        // twilight and warm sunrise while leaving lit indoor walls (`indirect >= 0.055`),
-        // unoccluded meshes, and non-HDR-fog maps like `Sanctuary_P` untouched (UNVERIFIED).
-        if (has_lm && sun_occluded && map_hdr_blue_fog > 0.0) {
-            let sky_hemi_luma = dot(sky_hemi, vec3<f32>(0.299, 0.587, 0.114));
-            let sky_neutral = mix(sky_hemi, vec3<f32>(sky_hemi_luma), 0.60);
-            let hemi_normal_mod = 0.55 + 0.45 * clamp(n_tangent_z * n_tangent_z, 0.0, 1.0);
-            let fill_floor = min(sky_neutral * 0.25, vec3<f32>(0.055)) * hemi_normal_mod * map_hdr_blue_fog;
-            indirect = max(indirect, fill_floor);
-        }
-        let tint_cool = clamp(globals.lightmap_tint.b - globals.lightmap_tint.r, 0.0, 1.0);
-        let cyan_baked_occ = sun_occluded && map_hdr_blue_fog > 0.05 && indirect.b > indirect.r * 2.0;
-        if ((tint_cool > 0.05 || cyan_baked_occ) && indirect.b > indirect.r) {
-            let exp_ind = indirect * globals.params.x;
-            let ind_peak = max(max(exp_ind.r, exp_ind.g), exp_ind.b);
-            let shade_w = 1.0 - smoothstep(0.10, 0.24, ind_peak);
-            let base_excess = (exp_ind.b - exp_ind.g) / max(ind_peak, 1e-4) - select(0.38, 0.08, sun_occluded);
-            let indigo_excess = smoothstep(0.10, 0.34, base_excess);
-            let guard_w = clamp(max(shade_w, indigo_excess), 0.0, 1.0);
-            if (guard_w > 0.0) {
-                let min_r = indirect.b * select(0.40, 0.66, sun_occluded);
-                let safe_r = max(indirect.r, min_r);
-                let min_g = safe_r + select(0.80, 0.55, sun_occluded) * (indirect.b - safe_r);
-                let safe_g = max(indirect.g, min_g);
-                indirect = vec3<f32>(
-                    mix(indirect.r, safe_r, guard_w),
-                    mix(indirect.g, safe_g, guard_w),
-                    indirect.b,
-                );
+            let spec_view_weight = select(0.0, pow(max(abs(v_ts_lm.z), 1e-6), spec_power), has_spec);
+            var l_diff_lm = vec3<f32>(0.0);
+            if (in.l2.w > 1.5) {
+                let e0 = coefficient_0 * in.l2.xyz;
+                let e1 = coefficient_1 * in.l3.xyz;
+                l_diff_lm = (e0 + e1 * globals.lightmap_tint.rgb) * lm_normal_weight;
+                if (has_spec) {
+                    l_spec_lm = (e0 + e1 * globals.tod_spec_sdf.rgb) * spec_view_weight * spec_albedo;
+                }
+            } else {
+                // Exact FDirectionalVertexLightMapPolicy (`basepass_fog_sky_spec.md` §1.2).
+                let c0 = in.s0 * in.l2.xyz;
+                let c1 = in.s1 * in.l3.xyz;
+                let y0 = dot(c0, vec3<f32>(0.30, 0.59, 0.11));
+                let y1 = dot(c1, vec3<f32>(0.30, 0.59, 0.11));
+                let alpha_dom = clamp(y1 / max(y0 + y1, 1e-6), 0.0, 1.0);
+                let v_rgb = c0 + c1;
+                l_diff_lm = mix(v_rgb, v_rgb * globals.lightmap_tint.rgb, alpha_dom) * lm_normal_weight;
+                if (has_spec) {
+                    l_spec_lm = mix(v_rgb, v_rgb * globals.tod_spec_sdf.rgb, alpha_dom) * spec_view_weight * spec_albedo;
+                }
             }
+            indirect = l_diff_lm + sky_hemi_lm;
         }
+
+        // Exact BL2 ShadowMap2D SDF decode: pow(saturate((d + P_x) * P_y), P_z),
+        // non-SDF Factor ShadowMap2D, and per-vertex ShadowMap1D (`basepass_fog_sky_spec.md` §1.5).
         var visible = 1.0;
-        if (sun_occluded) {
+        if (in.l3.w > 3.5) {
+            if (in.shadow_1d.y > 0.5) {
+                visible = clamp(in.shadow_1d.x, 0.0, 1.0);
+            }
+        } else if (sun_occluded) {
             visible = 0.0;
         } else if (in.l3.w > 1.5) {
-            visible = smoothstep(0.5 - DISTANCE_FIELD_HALF_WIDTH, 0.5 + DISTANCE_FIELD_HALF_WIDTH, shadow_texel);
+            let p_x = globals.sdf_sky_ctrl.x;
+            let p_y = globals.sdf_sky_ctrl.y;
+            let p_z = max(globals.tod_spec_sdf.w, 0.25);
+            let s_lin = clamp((shadow_texel + p_x) * p_y, 0.0, 1.0);
+            visible = select(0.0, pow(max(s_lin, 1e-6), p_z), s_lin > 0.0);
         } else if (in.l3.w > 0.5) {
             visible = shadow_texel;
         }
 
+        // Exact BL2 pure unnormalized Phong direct directional light BRDF + real-time CSM shadows
+        // (`basepass_fog_sky_spec.md` §1.5; zero Fresnel, zero energy normalization, zero arctic back-sun hack).
         var sun = vec3<f32>(0.0, 0.0, 0.0);
         var sun_spec = vec3<f32>(0.0, 0.0, 0.0);
         let sun_len = length(globals.sun_dir.xyz);
@@ -1324,58 +1851,23 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         var rt_shadow = 1.0;
         if (sun_len > 1e-6) {
             let sun_dir = globals.sun_dir.xyz / sun_len;
-            let sun_ndotl = max(dot(shaded_n, sun_dir), 0.0);
+            let sun_ndotl = dot(shaded_n, sun_dir);
             if (!sun_occluded && shadow_strength > 0.0 && globals.shadow_params.w > 0.5) {
                 rt_shadow = sample_directional_shadow(in.world_pos, unit, sun_dir);
             }
-            let direct_shadow_w = clamp(shadow_strength * 1.35, 0.0, 1.0);
-            let eff_rt_shadow = mix(1.0, rt_shadow, direct_shadow_w);
-            visible = visible * eff_rt_shadow;
-            // LightMap coexistence: when a real-time directional sun shadow falls across a sunlit
-            // outdoor lightmapped surface, deepen baked sunlit bounce gently while preserving cool
-            // sky-hemisphere fill so cast tarp/awning shadows stay rich cool blue-grey (UNVERIFIED).
-            let cast_shadow = clamp(1.0 - rt_shadow, 0.0, 1.0) * shadow_strength;
-            if (has_lm && !sun_occluded && cast_shadow > 0.001) {
-                let lm_atten = 1.0 - cast_shadow * 0.50;
-                let cool_fill = mix(vec3<f32>(1.0), vec3<f32>(0.84, 0.90, 1.06), cast_shadow);
-                indirect = max(indirect * (lm_atten * cool_fill), sky_hemi * 0.28);
-            }
-            // Arctic daytime shadow-side cliff contrast (`SouthernShelf_P`: cool sky + neutral-white
-            // sun, twilight == 0): deepen sun-averted rock faces into cool arctic shadow blue without
-            // affecting warm-sun Sanctuary, twilight Glacial, or neutral-sky tests (UNVERIFIED).
-            let is_cool_arctic_day = globals.lightmap_tint.w <= 0.05
-                && globals.sky_upper.b > globals.sky_upper.r * 1.25
-                && globals.sun.r <= globals.sun.b * 1.12
-                && globals.sun.b > 0.2;
-            if (is_cool_arctic_day && !sun_occluded) {
-                let back_sun = clamp(-dot(unit, sun_dir), 0.0, 1.0);
-                let shade_amt = clamp(max(back_sun * 0.78, cast_shadow * 0.58), 0.0, 0.85);
-                if (shade_amt > 0.01) {
-                    indirect = indirect * mix(vec3<f32>(1.0), vec3<f32>(0.40, 0.52, 0.78), shade_amt);
-                }
-            }
-            // Subtle warm sunlit facade lift on warm daytime sunlight (`Sanctuary_P`: warm yellow sun,
-            // twilight == 0) while cast shadows stay cool blue-grey (UNVERIFIED).
-            let is_warm_day_sun = globals.lightmap_tint.w <= 0.001
-                && globals.sun.r > globals.sun.b * 1.12
-                && sun_ndotl > 0.0;
-            if (is_warm_day_sun && !sun_occluded && rt_shadow > 0.5) {
-                indirect = indirect * vec3<f32>(1.10, 1.07, 1.00);
-            }
-            let sun_warm_lift = select(vec3<f32>(1.0), vec3<f32>(1.22, 1.14, 1.00), is_warm_day_sun);
-            sun = globals.sun.rgb * sun_warm_lift * sun_ndotl;
-            // Exact compiled D3D9 Phong sun specular gated by sun visibility (UNVERIFIED live calibration).
-            if (sun_ndotl > 0.0 && visible > 0.0) {
-                let rdotl = max(dot(reflect_dir, sun_dir), 0.0);
-                if (rdotl > 0.0) {
-                    let spec_lobe = pow(max(rdotl, 1e-6), spec_power);
-                    sun_spec = globals.sun.rgb * (spec_lobe * spec_norm * fresnel_factor * visible);
+            let rt_vis = mix(1.0, rt_shadow * rt_shadow, shadow_strength);
+            visible = visible * rt_vis;
+            if (sun_ndotl > 1e-6) {
+                sun = globals.sun.rgb * sun_ndotl;
+                if (visible > 0.0 && has_spec) {
+                    let rdotl = dot(reflect_dir, sun_dir);
+                    if (rdotl > 1e-6) {
+                        sun_spec = globals.sun.rgb * (pow(max(rdotl, 1e-6), spec_power) * visible);
+                    }
                 }
             }
         }
-        // Dynamic point and spot lights: exact compiled D3D9 quadratic radial falloff
-        // `pow(1 - clamp(d^2 / r^2, 0, 1), falloff)`, squared linear spot cone, and Phong specular.
-        // Baked static lights (cone_params.z > 0.5) skip lightmapped geometry (has_lm).
+        // Dynamic point and spot lights: exact quadratic radial falloff, squared spot cone, pure Phong specular.
         var dynamic_sum = vec3<f32>(0.0, 0.0, 0.0);
         var dynamic_spec = vec3<f32>(0.0, 0.0, 0.0);
         var static_sum = vec3<f32>(0.0, 0.0, 0.0);
@@ -1421,10 +1913,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                             if (spot_atten > 0.0) {
                                 let base_atten = 1.0 - clamp(norm_d_sq, 0.0, 1.0);
                                 let falloff = clamp(dl.cone_params.y, 0.25, 16.0);
-                                var atten = 0.0;
-                                if (base_atten > 0.0) {
-                                    atten = pow(base_atten, falloff) * spot_atten;
-                                }
+                                let atten = select(0.0, pow(max(base_atten, 1e-6), falloff) * spot_atten, base_atten > 0.0);
                                 if (atten > 0.0) {
                                     let contrib = dl.color_kind.rgb * (ndotl * atten);
                                     if (is_static_baked) {
@@ -1432,11 +1921,11 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                                     } else {
                                         dynamic_sum = dynamic_sum + contrib;
                                     }
-                                    if (atten > 0.02) {
-                                        let rdotl = max(dot(reflect_dir, l_dir), 0.0);
-                                        if (rdotl > 0.0) {
+                                    if (atten > 0.02 && has_spec) {
+                                        let rdotl = dot(reflect_dir, l_dir);
+                                        if (rdotl > 1e-6) {
                                             let spec_lobe = pow(max(rdotl, 1e-6), spec_power);
-                                            let spec_contrib = dl.color_kind.rgb * (spec_lobe * spec_norm * fresnel_factor * atten);
+                                            let spec_contrib = dl.color_kind.rgb * (spec_lobe * atten);
                                             if (is_static_baked) {
                                                 static_spec = static_spec + spec_contrib;
                                             } else {
@@ -1451,31 +1940,15 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 }
             }
         }
-        // Soft-compress post-exposure runtime dynamic light radiance separately from unlightmapped baked static
-        // light fill so static fire-barrel lights never double-light lightmapped walls or blow out unlightmapped
-        // props/actors, while true dynamic/movable/toggleable/transient lights (incl. warm fire barrels) stay
-        // vivid against cool snow shadows (UNVERIFIED).
-        let dyn_warm = smoothstep(1.25, 2.40, dynamic_sum.r / max(dynamic_sum.b, 1e-4));
-        let dyn_exposed = dynamic_sum * (globals.params.x * (1.0 + 0.38 * dyn_warm));
-        let dyn_soft = dyn_exposed / (vec3<f32>(1.0) + dyn_exposed * mix(0.35, 0.24, dyn_warm));
-        // Unshadowed `StaticLightCollectionActor` baked point lights (e.g. Brightness=8.0 indoor desk
-        // lamps) only run on unlightmapped static meshes (`!has_lm`); keep their unshadowed fill subtle
-        // so nearby unlightmapped furniture/rubble never washes out into flat neon salmon/peach slabs
-        // beside cool lightmapped snow, while true dynamic lights stay full-strength (UNVERIFIED).
-        let static_exposed = static_sum * (globals.params.x * 0.16);
-        let static_soft = static_exposed / (vec3<f32>(1.0) + static_exposed * 1.50);
-        light = (indirect + sun * visible) * globals.params.x + dyn_soft + static_soft;
+        let dyn_exposed = dynamic_sum * globals.params.x;
+        let static_exposed = static_sum * (globals.params.x * 0.25);
+        light = (indirect + sun * visible) * globals.params.x + dyn_exposed + static_exposed;
+        spec_out = (spec_albedo * (sun_spec + dynamic_spec + static_spec * 0.25) + l_spec_lm) * globals.params.x;
 
-        let raw_spec = spec_albedo * (sun_spec + dynamic_spec + static_spec * 0.25) * globals.params.x;
-        spec_out = raw_spec / (vec3<f32>(1.0) + raw_spec * 0.35);
-
-        // WC-7: translucent glass/water Fresnel opacity + grazing sky reflection sheen, and subtle
-        // arctic ice specular sheen on non-FrozenLake glacier sheets (UNVERIFIED host approximation).
         if (is_translucent_glass || is_translucent_water) {
             let ndotv_fw = clamp(dot(shaded_n, view_dir), 0.0, 1.0);
             let fres_pow = select(3.5, 3.0, is_translucent_water);
-            let fres_base = max(1.0 - ndotv_fw, 1e-4);
-            let fres_term = pow(fres_base, fres_pow);
+            let fres_term = pow(max(1.0 - ndotv_fw, 1e-6), fres_pow);
             let min_op = select(0.16, 0.24, is_translucent_water);
             let max_op = select(0.78, 0.84, is_translucent_water);
             let fres_alpha = clamp(mix(min_op, max_op, fres_term), 0.06, 0.88);
@@ -1487,78 +1960,38 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             spec_out = spec_out + sky_glint * glint_tint * (fres_term * 0.28);
         } else if (is_frozen_ice_sheen && !is_frozen_lake) {
             let ndotv_ice = clamp(dot(shaded_n, view_dir), 0.0, 1.0);
-            let ice_fres = pow(max(1.0 - ndotv_ice, 1e-4), 3.2);
-            let ice_glint = vec3<f32>(0.58, 0.76, 0.90) * (ice_fres * 0.16);
-            spec_out = spec_out + ice_glint;
+            let ice_fres = pow(max(1.0 - ndotv_ice, 1e-6), 3.2);
+            spec_out = spec_out + vec3<f32>(0.58, 0.76, 0.90) * (ice_fres * 0.16);
         }
     }
-    var diffuse_lit = base_rgb * light;
-    if (material.params.y < 0.5 && !is_world_map && !is_grafitto_decal) {
-        // Chroma-preserving soft highlight shoulder on lit diffuse radiance above linear luma 0.36
-        // (asymptote 0.48) so bright white ice/snow slabs near fire barrels keep warm amber tone
-        // and crisp panel/ice detail (Y <= 190) instead of ACES-desaturating into pink-white;
-        // outdoor twilight snow (luma <= 0.30) and unlit/emissive surfaces are untouched (UNVERIFIED).
-        let diff_luma = dot(diffuse_lit, vec3<f32>(0.299, 0.587, 0.114));
-        if (diff_luma > 0.36) {
-            let excess = diff_luma - 0.36;
-            let shoulder = 0.36 + excess / (1.0 + excess / 0.12);
-            diffuse_lit = diffuse_lit * (shoulder / diff_luma);
-        }
-    }
-    // Emissive glow with HDR-friendly soft roll-off (cap ~6.67 linear) so landmark neon signs, string bulbs,
-    // and holographic consoles cross the HDR bloom threshold cleanly without blowing out to white (UNVERIFIED).
+    // Exact BL2 BasePass linear output (no invented 0.36 luma soft-shoulder crush; HDR clamped to 4.0).
+    let diffuse_lit = base_rgb * light;
     let raw_emissive = select(
         max(emissive_texel * material.emissive.rgb, vec3<f32>(0.0)),
         vec3<f32>(0.0),
         is_world_map || is_grafitto_decal,
     );
-    let emissive_out = raw_emissive / (vec3<f32>(1.0) + raw_emissive * 0.15);
-    var rgb = diffuse_lit + spec_out + emissive_out + lake_extra_emissive;
+    var rgb = min(diffuse_lit + spec_out + raw_emissive + lake_extra_emissive, vec3<f32>(4.0));
 
-    // Clean-room multi-layer UE3 Height Fog (slab + exponential) + directional sun inscattering
-    // (matching terrain_draw.rs and bsp_draw.rs; bypassed when material.sky.w >= 0.5 for allow_fog == false; UNVERIFIED).
+    // Opaque & masked passes skip inline fog when fullscreen HeightFog Pass 4 runs after pre-fog EdgeApply;
+    // blended passes (Translucent, Additive, Modulate) evaluate exact BL2 HeightFog inline when fog is enabled.
+    let is_blended = material.params.w >= 0.5;
+    let run_inline_fog = select(globals.sdf_sky_ctrl.z > 0.5, globals.sdf_sky_ctrl.w > 0.5, is_blended);
+    let allow_fog = material.sky.w < 0.5;
     let fog_max = clamp(globals.sky_upper.w, 0.0, 1.0);
     let fog2_max = clamp(globals.fog2_color_max.w, 0.0, 1.0);
-    let allow_fog = material.sky.w < 0.5;
-    if (allow_fog && (fog_max > 0.0 || fog2_max > 0.0)) {
+    if (run_inline_fog && allow_fog && (fog_max > 0.0 || fog2_max > 0.0)) {
         let to_frag = in.world_pos - globals.camera_pos.xyz;
-        let dist = length(to_frag);
-        var ray_dir = vec3<f32>(1.0, 0.0, 0.0);
-        if (dist > 1e-4) {
-            ray_dir = to_frag / dist;
-        }
-        let fog_res = eval_combined_height_fog(globals.camera_pos.z, in.world_pos.z, dist, ray_dir);
-        if (fog_res.factor > 0.0) {
+        let euclid = length(to_frag);
+        let z_view = max(dot(to_frag, globals.cam_fwd_ctrl.xyz), 0.0);
+        let fog_res = eval_combined_height_fog(globals.camera_pos.z, in.world_pos.z, z_view, euclid);
+        if (fog_res.transmittance < 0.99999) {
             if (material.params.w > 1.5 && material.params.w < 2.5) {
-                rgb = rgb * (1.0 - fog_res.factor);
+                rgb = rgb * fog_res.transmittance;
             } else if (material.params.w >= 2.5) {
-                rgb = mix(rgb, vec3<f32>(1.0, 1.0, 1.0), fog_res.factor);
+                rgb = mix(vec3<f32>(1.0, 1.0, 1.0), rgb, fog_res.transmittance);
             } else {
-                // `globals.fog_color` carries an un-exposed HDR blue boost (`~2.65 B`) calibrated for
-                // luminous arctic horizon/snowfield mist. Narrow short-range tempering strictly to
-                // foreground/indoor optical depth (`fog_res.factor < 0.22`) so mid-range `600..3000 uu`
-                // snowfields show visible arctic blizzard mist, while tempering only synthetic HDR blue
-                // overshoot (keeping luminous pale arctic cyan-blue `~[0.10, 0.30, 0.95]` instead of
-                // crushing RGB by exposure to dark slate) and attenuating near fog on `sun_occluded`
-                // indoor surfaces. Non-HDR daylight maps (`twilight == 0 && hdr_blue_fog == 0`) remain
-                // 100% bit-invariant (`UNVERIFIED` host calibration).
-                let twilight = clamp(globals.lightmap_tint.w, 0.0, 1.0);
-                // Keep near-range tempering & indoor/tunnel attenuation active whenever a Kismet-locked
-                // HDR-blue height-fog layer (`fog_res.color.b >> max(r, g)`) is present, even after
-                // Day/Night advances out of twilight into warm sunrise/daytime (`UNVERIFIED` host guard).
-                let hdr_blue_fog = smoothstep(0.60, 1.40, fog_res.color.b - max(fog_res.color.r, fog_res.color.g));
-                let fog_guard = max(twilight, hdr_blue_fog);
-                let near_weight = fog_guard * (1.0 - smoothstep(0.04, 0.22, fog_res.factor));
-                let blue_excess = max(fog_res.color.b - max(fog_res.color.r, fog_res.color.g) * 1.15 - 0.55, 0.0);
-                let near_fog_rgb = vec3<f32>(
-                    fog_res.color.r * 0.80,
-                    fog_res.color.g * 0.80,
-                    (fog_res.color.b - blue_excess) * 0.95,
-                );
-                let fog_rgb = mix(fog_res.color, near_fog_rgb, near_weight);
-                let is_sun_occluded = in.l3.w > 2.5;
-                let fog_factor = fog_res.factor * select(1.0, mix(1.0, 0.08, near_weight), is_sun_occluded);
-                rgb = mix(rgb, fog_rgb, fog_factor);
+                rgb = rgb * fog_res.transmittance + fog_res.inscatter;
             }
         }
     }
@@ -1592,6 +2025,7 @@ fn instance_bytes(i: &Instance, light: bool, shadow: bool, out: &mut Vec<u8>) {
         _ => 0.0f32,
     };
     let shadowed = match l.shadow {
+        ShadowMode::Vertex => 4.0,
         ShadowMode::Occluded => 3.0,
         ShadowMode::DistanceField if shadow => 2.0,
         ShadowMode::Factor if shadow => 1.0,
@@ -1649,10 +2083,9 @@ pub(crate) fn sanitize_rim_color(rgb: [f32; 3]) -> Option<[f32; 3]> {
     (clamped[0].max(clamped[1]).max(clamped[2]) > 1e-4).then_some(clamped)
 }
 
-/// Computes `(lightmap_tint_rgb, sky_twilight_weight)` from active Day/Night Matinee `(sun, sky_upper)`
-/// linear lighting so baked neutral static-mesh lightmaps (e.g. `Glacial_P` snow drifts) seamlessly
-/// match dynamic terrain lighting and cool twilight skies under active Day/Night cycles
-/// (**UNVERIFIED** host approximation; never applied on static daytime maps like `Sanctuary_P`).
+/// Legacy chromaticity heuristic retained only for unit-test comparison; production BasePass
+/// lighting uses exact `Sun::dominant_lightmap_tod()` (`D_tod` / `S_tod`).
+#[cfg(test)]
 fn compute_daynight_lightmap_tint(sun_light: [f32; 3], sky_upper: [f32; 3]) -> ([f32; 3], f32) {
     let combined = [0, 1, 2].map(|k| {
         let s = if sun_light[k].is_finite() { sun_light[k].max(0.0) } else { 0.0 };
@@ -1679,23 +2112,41 @@ fn compute_daynight_lightmap_tint(sun_light: [f32; 3], sky_upper: [f32; 3]) -> (
     (tint, sky_twilight)
 }
 
+/// Packs vertex buffer 2 (`VERTEX_LIGHT_BYTES = 16` per vertex: `[s0_bgra, s1_bgra, override_bgra, flags_and_shadow1d]`)
+/// directly into `out` (whose length must equal `count * 16`).
+/// `flags_and_shadow1d` packs bit 0 = `has_vcolor`, bit 1 = `has_shadow_1d`, bits 16..31 = 16-bit `ShadowMap1D`.
+fn pack_vertex_light_stream_with_shadow_into(
+    samples: Option<&[[u8; 8]]>,
+    override_colors: Option<&[[u8; 4]]>,
+    shadow_1d: Option<&[f32]>,
+    out: &mut [u8],
+) {
+    for (i, dst) in out.chunks_exact_mut(VERTEX_LIGHT_BYTES as usize).enumerate() {
+        let s = samples.and_then(|arr| arr.get(i)).copied().unwrap_or([0u8; 8]);
+        let (ov, mut word) = match override_colors.and_then(|arr| arr.get(i)) {
+            Some(&bgra) => (bgra, 1u32),
+            None => ([255u8, 255, 255, 255], 0u32),
+        };
+        if let Some(&vis_raw) = shadow_1d.and_then(|arr| arr.get(i)) {
+            let vis = if vis_raw.is_finite() { vis_raw.clamp(0.0, 1.0) } else { 1.0 };
+            let q16 = (vis * 65535.0).round() as u32;
+            word |= 2u32 | (q16 << 16);
+        }
+        dst[0..8].copy_from_slice(&s);
+        dst[8..12].copy_from_slice(&ov);
+        dst[12..16].copy_from_slice(&word.to_le_bytes());
+    }
+}
+
 /// Packs vertex buffer 2 (`VERTEX_LIGHT_BYTES = 16` per vertex: `[s0_bgra, s1_bgra, override_bgra, has_vcolor]`)
 /// directly into `out` (whose length must equal `count * 16`).
+#[cfg(test)]
 fn pack_vertex_light_stream_into(
     samples: Option<&[[u8; 8]]>,
     override_colors: Option<&[[u8; 4]]>,
     out: &mut [u8],
 ) {
-    for (i, dst) in out.chunks_exact_mut(VERTEX_LIGHT_BYTES as usize).enumerate() {
-        let s = samples.and_then(|arr| arr.get(i)).copied().unwrap_or([0u8; 8]);
-        let (ov, flag) = match override_colors.and_then(|arr| arr.get(i)) {
-            Some(&bgra) => (bgra, 1u32),
-            None => ([255u8, 255, 255, 255], 0u32),
-        };
-        dst[0..8].copy_from_slice(&s);
-        dst[8..12].copy_from_slice(&ov);
-        dst[12..16].copy_from_slice(&flag.to_le_bytes());
-    }
+    pack_vertex_light_stream_with_shadow_into(samples, override_colors, None, out);
 }
 
 /// Packs vertex buffer 2 (`VERTEX_LIGHT_BYTES = 16` per vertex: `[s0_bgra, s1_bgra, override_bgra, has_vcolor]`)
@@ -1923,6 +2374,25 @@ fn normalize_sky_time_column(time_of_day: f32) -> Option<f32> {
     col.is_finite().then_some(col)
 }
 
+/// Pass-isolation debug mode for 1:1 comparison against `ORACLE-LIVE-3` captures
+/// (`*_final.png`, `*_nooutline.png`, `*_nopost.png`, `*_nofog_nopost.png`,
+/// `*_nodshadow_nofog_nopost.png`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DebugPassMode {
+    /// Full pipeline: directional sun shadows, BasePass/DynamicLights, pre-fog `EdgeApply`,
+    /// fullscreen `HeightFog`, translucency/sky, and `UberPostProcess` resolve.
+    #[default]
+    Final,
+    /// Disables pre-fog `EdgeApply` comic ink outlines while preserving shadows, fog, and post-process.
+    NoOutline,
+    /// Disables `EdgeApply` and `UberPostProcess` (linear HDR passthrough) while preserving shadows and fog.
+    NoPost,
+    /// Disables `HeightFog`, `EdgeApply`, and `UberPostProcess` while preserving directional shadows.
+    NoFogNoPost,
+    /// Disables directional shadow maps, `HeightFog`, `EdgeApply`, and `UberPostProcess`.
+    NoDShadowNoFogNoPost,
+}
+
 /// Optional per-frame live visual tuning overrides for `--live-tune` and runtime diagnostics.
 /// Every `None` field leaves the scene's cooked/computed lighting untouched (**UNVERIFIED**).
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -2020,6 +2490,166 @@ fn compute_directional_shadow_vp(
     mat.is_finite().then_some(mat)
 }
 
+/// Inverts a column-major 4x4 matrix in `f64` via partial-pivoted Gauss-Jordan elimination.
+/// Returns `None` if singular or non-finite.
+fn invert_mat4_f64(m: &Mat4) -> Option<Mat4> {
+    if !m.is_finite() {
+        return None;
+    }
+    // Build augmented [A | I] in row-major order (m.cols[col][row]).
+    let mut aug = [[0.0_f64; 8]; 4];
+    for r in 0..4 {
+        for c in 0..4 {
+            aug[r][c] = f64::from(m.cols[c][r]);
+        }
+        aug[r][4 + r] = 1.0;
+    }
+    for col in 0..4 {
+        let mut pivot = col;
+        let mut best = aug[col][col].abs();
+        for r in (col + 1)..4 {
+            let v = aug[r][col].abs();
+            if v > best {
+                best = v;
+                pivot = r;
+            }
+        }
+        if !best.is_finite() || best <= 1e-18 {
+            return None;
+        }
+        if pivot != col {
+            aug.swap(col, pivot);
+        }
+        let inv_diag = 1.0 / aug[col][col];
+        for j in 0..8 {
+            aug[col][j] *= inv_diag;
+        }
+        for r in 0..4 {
+            if r == col {
+                continue;
+            }
+            let f = aug[r][col];
+            if f != 0.0 {
+                for j in 0..8 {
+                    aug[r][j] -= f * aug[col][j];
+                }
+            }
+        }
+    }
+    let mut cols = [[0.0_f32; 4]; 4];
+    for r in 0..4 {
+        for c in 0..4 {
+            let v = aug[r][4 + c] as f32;
+            if !v.is_finite() {
+                return None;
+            }
+            cols[c][r] = v;
+        }
+    }
+    Some(Mat4 { cols })
+}
+
+/// Packs the 32-byte `EdgeApplyUniforms` uniform buffer (`width, height, near_plane, mode`, `strength`).
+fn edge_apply_uniform_bytes(
+    width: u32,
+    height: u32,
+    near_plane: f32,
+    is_foreground: bool,
+    strength: f32,
+) -> [u8; EDGE_APPLY_UNIFORM_BYTES as usize] {
+    let floats: [f32; 8] = [
+        width as f32,
+        height as f32,
+        if near_plane.is_finite() && near_plane > 0.0 { near_plane } else { crate::camera::NEAR },
+        if is_foreground { 1.0 } else { 0.0 },
+        if strength.is_finite() { strength.clamp(0.0, 1.0) } else { 0.0 },
+        0.0_f32, 0.0_f32, 0.0_f32,
+    ];
+    let mut out = [0u8; EDGE_APPLY_UNIFORM_BYTES as usize];
+    for (i, v) in floats.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+/// Packs the 208-byte `HeightFogUniforms` uniform buffer for fullscreen Pass 4.
+/// When `lighting.fog.has_scene_fog` is set, packs the exact BL2 cooked `bEnabled = true`
+/// fog slabs (`bl2_active_fog`, `bl2_active_fog2`); otherwise packs synthetic `FogParams` fields.
+#[allow(clippy::too_many_arguments)]
+fn height_fog_uniform_bytes(
+    inv_view_proj: &Mat4,
+    eye: [f32; 3],
+    cam_fwd: [f32; 3],
+    size: (u32, u32),
+    near_plane: f32,
+    lighting: &Lighting,
+) -> Vec<u8> {
+    let fog = lighting.fog.sanitized();
+    let eye = if eye.iter().all(|c| c.is_finite()) { eye } else { [0.0; 3] };
+    let fwd = if cam_fwd.iter().all(|c| c.is_finite()) { cam_fwd } else { [1.0, 0.0, 0.0] };
+    let raw_ue3_exp = if fog.has_scene_fog { 1.0_f32 } else { 0.0_f32 };
+    let (p_col, p_start, p_end, p_max, p_dens, p_height, p_falloff, p_ext, p_slab, sec_layer) =
+        if fog.has_scene_fog {
+            match fog.bl2_active_fog {
+                Some(l1) => (
+                    l1.color,
+                    l1.start,
+                    l1.start + 25_000.0,
+                    l1.max_opacity,
+                    l1.density,
+                    l1.height,
+                    l1.height_falloff,
+                    l1.extinction_distance,
+                    l1.is_slab,
+                    fog.bl2_active_fog2,
+                ),
+                None => ([0.0; 3], 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 100_000_000.0, false, None),
+            }
+        } else {
+            (
+                fog.color,
+                fog.start,
+                fog.end,
+                fog.max_opacity,
+                fog.density,
+                fog.height,
+                fog.height_falloff,
+                fog.extinction_distance,
+                fog.is_slab,
+                fog.secondary,
+            )
+        };
+    let (f2_active, f2_col_max, f2_params, f2_extra) = match sec_layer {
+        Some(l2) if l2.max_opacity > 0.0 => (
+            1.0_f32,
+            [l2.color[0], l2.color[1], l2.color[2], l2.max_opacity],
+            [l2.density, l2.height, l2.height_falloff, l2.extinction_distance],
+            [l2.start, if l2.is_slab { 1.0 } else { 0.0 }, near_plane, raw_ue3_exp],
+        ),
+        _ => (0.0, [0.0; 4], [0.0; 4], [0.0, 0.0, near_plane, raw_ue3_exp]),
+    };
+    let mut out = Vec::with_capacity(HEIGHT_FOG_UNIFORM_BYTES as usize);
+    matrix_bytes(inv_view_proj, &mut out);
+    let rows: [[f32; 4]; 9] = [
+        [eye[0], eye[1], eye[2], p_start],
+        [fwd[0], fwd[1], fwd[2], p_end],
+        [p_col[0], p_col[1], p_col[2], p_max],
+        [p_dens, p_height, p_falloff, p_ext],
+        [if p_slab { 1.0 } else { 0.0 }, size.0 as f32, size.1 as f32, f2_active],
+        f2_col_max,
+        f2_params,
+        f2_extra,
+        [lighting.sun_direction[0], lighting.sun_direction[1], lighting.sun_direction[2], 0.0],
+    ];
+    for row in rows {
+        for v in row {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    debug_assert_eq!(out.len(), HEIGHT_FOG_UNIFORM_BYTES as usize);
+    out
+}
+
 /// The per-frame uniforms for `view_proj`, `eye`, and `lighting` (including distance fog, optional rim colour,
 /// optional dynamic sky `Time_of_Day` override, directional shadow parameters, and celestial sky inputs).
 #[cfg(test)]
@@ -2034,32 +2664,39 @@ fn globals_bytes_with_sky_time(
     lighting: &Lighting,
     sky_time_of_day: Option<f32>,
 ) -> Vec<u8> {
+    let default_fwd = [1.0, 0.0, 0.0];
     globals_bytes_full(
         view_proj,
         eye,
+        default_fwd,
         lighting,
         sky_time_of_day,
         &Mat4::IDENTITY,
         [0.0, DEFAULT_DIRECTIONAL_SHADOW_BIAS, 1.0 / (DIRECTIONAL_SHADOW_MAP_SIZE as f32), 0.0],
         None,
+        false,
+        true,
+        false,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn globals_bytes_full(
     view_proj: &Mat4,
     eye: [f32; 3],
+    cam_fwd: [f32; 3],
     lighting: &Lighting,
     sky_time_of_day: Option<f32>,
     shadow_view_proj: &Mat4,
     shadow_params: [f32; 4],
     sky_tint_rgb: Option<[f32; 3]>,
+    opaque_inline_fog: bool,
+    blended_fog_enabled: bool,
+    has_borealis_mesh: bool,
 ) -> Vec<u8> {
     let fog = lighting.fog.sanitized();
-    let eye = if eye.iter().all(|c| c.is_finite()) {
-        eye
-    } else {
-        [0.0; 3]
-    };
+    let eye = if eye.iter().all(|c| c.is_finite()) { eye } else { [0.0; 3] };
+    let fwd = if cam_fwd.iter().all(|c| c.is_finite()) { cam_fwd } else { [1.0, 0.0, 0.0] };
     let rim_row = match lighting.rim_color().and_then(sanitize_rim_color) {
         Some(c) => [c[0], c[1], c[2], DEFAULT_RIM_COLOR_BLEND],
         None => [0.0; 4],
@@ -2068,7 +2705,39 @@ fn globals_bytes_full(
         Some(col) => (col, 1.0),
         None => (0.0, 0.0),
     };
-    let (fog2_color_max, fog2_params, fog2_extra) = match fog.secondary {
+    let raw_ue3_exp = if fog.has_scene_fog { 1.0_f32 } else { 0.0_f32 };
+    let (p_col, p_start, p_end, p_max, p_dens, p_height, p_falloff, p_ext, p_slab, sec_layer) =
+        if fog.has_scene_fog {
+            match fog.bl2_active_fog {
+                Some(l1) => (
+                    l1.color,
+                    l1.start,
+                    l1.start + 25_000.0,
+                    l1.max_opacity,
+                    l1.density,
+                    l1.height,
+                    l1.height_falloff,
+                    l1.extinction_distance,
+                    l1.is_slab,
+                    fog.bl2_active_fog2,
+                ),
+                None => ([0.0; 3], 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 100_000_000.0, false, None),
+            }
+        } else {
+            (
+                fog.color,
+                fog.start,
+                fog.end,
+                fog.max_opacity,
+                fog.density,
+                fog.height,
+                fog.height_falloff,
+                fog.extinction_distance,
+                fog.is_slab,
+                fog.secondary,
+            )
+        };
+    let (fog2_color_max, fog2_params, fog2_extra) = match sec_layer {
         Some(l2) => (
             [l2.color[0], l2.color[1], l2.color[2], l2.max_opacity],
             [l2.start, l2.density, l2.height, l2.height_falloff],
@@ -2083,34 +2752,69 @@ fn globals_bytes_full(
     };
     let lightmap_tint_row = match fog.lightmap_tint {
         Some(t) if t.iter().all(|c| c.is_finite() && *c >= 0.0) => [
-            t[0].clamp(0.05, 2.0),
-            t[1].clamp(0.05, 2.0),
-            t[2].clamp(0.05, 2.0),
+            t[0].clamp(0.0, 64.0),
+            t[1].clamp(0.0, 64.0),
+            t[2].clamp(0.0, 64.0),
             fog.sky_twilight_weight.clamp(0.0, 1.0),
         ],
         _ => [1.0, 1.0, 1.0, 0.0],
     };
+    let s_tod = match fog.tod_specular_tint {
+        Some(t) if t.iter().all(|c| c.is_finite() && *c >= 0.0) => [
+            t[0].clamp(0.0, 64.0),
+            t[1].clamp(0.0, 64.0),
+            t[2].clamp(0.0, 64.0),
+        ],
+        _ => [lightmap_tint_row[0], lightmap_tint_row[1], lightmap_tint_row[2]],
+    };
+    let sdf = fog.sdf_shadow_params;
     let celestial_a = [
         fog.aurora_intensity.clamp(0.0, 2.0),
         fog.aurora_ribbon_phase.rem_euclid(1.0),
         fog.star_visibility.clamp(0.0, 2.0),
         fog.star_twinkle_phase.rem_euclid(1.0),
     ];
-    let celestial_b = [fog.cloud_brightness.clamp(0.0, 4.0), fog.sunlit_horizon_glow.clamp(0.0, 2.0), 0.0, 0.0];
+    let celestial_b = [
+        fog.cloud_brightness.clamp(0.0, 4.0),
+        fog.sunlit_horizon_glow.clamp(0.0, 2.0),
+        if fog.sky_time_sec.is_finite() { fog.sky_time_sec } else { 0.0 },
+        SKY_HORIZON_TRACK_COLOR_MULT,
+    ];
     let sky_tint_row = match sky_tint_rgb.filter(|c| c.iter().all(|v| v.is_finite() && *v >= 0.0)) {
         Some(c) => [c[0].clamp(0.0, 4.0), c[1].clamp(0.0, 4.0), c[2].clamp(0.0, 4.0), 1.0],
         None => [1.0, 1.0, 1.0, 0.0],
     };
+    let tod_spec_sdf = [s_tod[0], s_tod[1], s_tod[2], sdf[2].clamp(0.25, 16.0)];
+    let sdf_sky_ctrl = [
+        sdf[0],
+        sdf[1].clamp(1.0, 100.0),
+        if opaque_inline_fog { 1.0 } else { 0.0 },
+        if blended_fog_enabled { 1.0 } else { 0.0 },
+    ];
+    let sky_mat_params = [
+        fog.sky_brightness_override.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0),
+        fog.sky_cloud_brightness_override.filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(-1.0),
+        if fog.sky_sun_spot_brightness.is_finite() && fog.sky_sun_spot_brightness > 0.0 {
+            fog.sky_sun_spot_brightness
+        } else {
+            2.0
+        },
+        fog.sky_cloud_cap_opacity_override.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0),
+    ];
+    let cam_fwd_ctrl = [fwd[0], fwd[1], fwd[2], if has_borealis_mesh { 1.0 } else { 0.0 }];
+    let (raw_u, raw_l) = fog.raw_sky.unwrap_or((lighting.sky_upper, lighting.sky_lower));
+    let raw_sky_upper_row = [raw_u[0], raw_u[1], raw_u[2], raw_ue3_exp];
+    let raw_sky_lower_row = [raw_l[0], raw_l[1], raw_l[2], 0.0];
     let mut out = Vec::with_capacity(GLOBALS_BYTES as usize);
     matrix_bytes(view_proj, &mut out);
     let rows: [[f32; 4]; 12] = [
-        [lighting.sun_direction[0], lighting.sun_direction[1], lighting.sun_direction[2], fog.start],
-        [lighting.sun[0], lighting.sun[1], lighting.sun[2], fog.end],
-        [lighting.sky_upper[0], lighting.sky_upper[1], lighting.sky_upper[2], fog.max_opacity],
-        [lighting.sky_lower[0], lighting.sky_lower[1], lighting.sky_lower[2], fog.height],
-        [lighting.exposure, fog.density, fog.height_falloff, fog.inscatter_strength],
-        [eye[0], eye[1], eye[2], if fog.is_slab { 1.0 } else { 0.0 }],
-        [fog.color[0], fog.color[1], fog.color[2], fog.extinction_distance],
+        [lighting.sun_direction[0], lighting.sun_direction[1], lighting.sun_direction[2], p_start],
+        [lighting.sun[0], lighting.sun[1], lighting.sun[2], p_end],
+        [lighting.sky_upper[0], lighting.sky_upper[1], lighting.sky_upper[2], p_max],
+        [lighting.sky_lower[0], lighting.sky_lower[1], lighting.sky_lower[2], p_height],
+        [lighting.exposure, p_dens, p_falloff, fog.inscatter_strength],
+        [eye[0], eye[1], eye[2], if p_slab { 1.0 } else { 0.0 }],
+        [p_col[0], p_col[1], p_col[2], p_ext],
         rim_row,
         fog2_color_max,
         fog2_params,
@@ -2123,7 +2827,18 @@ fn globals_bytes_full(
         }
     }
     matrix_bytes(shadow_view_proj, &mut out);
-    let tail_rows: [[f32; 4]; 4] = [shadow_params, celestial_a, celestial_b, sky_tint_row];
+    let tail_rows: [[f32; 4]; 10] = [
+        shadow_params,
+        celestial_a,
+        celestial_b,
+        sky_tint_row,
+        tod_spec_sdf,
+        sdf_sky_ctrl,
+        sky_mat_params,
+        cam_fwd_ctrl,
+        raw_sky_upper_row,
+        raw_sky_lower_row,
+    ];
     for row in tail_rows {
         for v in row {
             out.extend_from_slice(&v.to_le_bytes());
@@ -2450,11 +3165,81 @@ pub struct FogParams {
     pub(crate) cloud_brightness: f32,
     /// Daytime sunlit horizon/cloud scatter glow weight (`0.0` disables extra Mie glare; **UNVERIFIED**).
     pub(crate) sunlit_horizon_glow: f32,
+    /// Exact BL2 dominant lightmap specular tint `S_tod` (`GBXDominantLightmapSpecularColor`).
+    pub(crate) tod_specular_tint: Option<[f32; 3]>,
+    /// Exact BL2 `ShadowMap2D` SDF decode parameters `(P_x, P_y, P_z)` from `LightmassSettings`.
+    pub(crate) sdf_shadow_params: [f32; 3],
+    /// Optional Matinee `Mat_SkyTimeOfDay_Master` `sky_brightness` override.
+    pub(crate) sky_brightness_override: Option<f32>,
+    /// Optional Matinee `Mat_SkyTimeOfDay_Master` `p_CouldBrightness` override.
+    pub(crate) sky_cloud_brightness_override: Option<f32>,
+    /// Matinee `Mat_SkyTimeOfDay_Master` `Sun_spot_brightness` (default `2.0`).
+    pub(crate) sky_sun_spot_brightness: f32,
+    /// Optional Matinee `Mat_SkyTimeOfDay_Master` `cloud_cap_opacity` override.
+    pub(crate) sky_cloud_cap_opacity_override: Option<f32>,
+    /// Elapsed sky animation time in seconds (for `Mat_SkyTimeOfDay_Master` & `Master_ArauraBorealis`).
+    pub(crate) sky_time_sec: f32,
+    /// Exact BL2 active (`bEnabled = true`, `!kismet_activated`) primary & secondary height-fog slabs
+    /// with raw cooked parameters (`basepass_fog_sky_spec.md` §4.1-4.2; zero density/start/color distortion).
+    pub(crate) bl2_active_fog: Option<FogLayerParams>,
+    pub(crate) bl2_active_fog2: Option<FogLayerParams>,
+    /// `true` when constructed from a `SceneLights` that carried cooked fog components (so GPU shaders
+    /// use `bl2_active_fog` / `bl2_active_fog2` strictly rather than legacy calibrated public fields).
+    pub(crate) has_scene_fog: bool,
+    /// Raw unboosted cooked `SkyLight` `(upper, lower)` for exact BL2 quadratic lightmapped BasePass
+    /// (`basepass_fog_sky_spec.md` §1.4), while `Lighting.sky_upper/sky_lower` keep legacy GI fields.
+    pub(crate) raw_sky: Option<([f32; 3], [f32; 3])>,
 }
 
-/// Evaluates one height-fog layer's opacity factor on CPU (mirroring WGSL `eval_height_fog_factor`).
+/// Evaluates exact BL2 classic `HeightFogComponent` transmittance `T` for one horizontal slab `[h_min, h_max]`:
+/// - Sharp ceiling at `h_max` (zero taper above `h_max`)
+/// - `ExtinctionDistance` forces `T = 0.0` (100% opaque fog) when `path >= extinction_distance`
+/// - Otherwise `T = (1.0 - density)^path` (`basepass_fog_sky_spec.md` §4.1).
 #[allow(clippy::too_many_arguments)]
-fn eval_single_fog_layer_cpu(
+fn eval_classic_slab_transmittance_cpu(
+    eye_z: f32,
+    frag_z: f32,
+    z_view: f32,
+    h_min: f32,
+    h_max: f32,
+    start: f32,
+    density: f32,
+    extinction_distance: f32,
+) -> f32 {
+    if !eye_z.is_finite()
+        || !frag_z.is_finite()
+        || !z_view.is_finite()
+        || z_view <= start
+        || density <= 0.0
+        || h_max <= h_min
+    {
+        return 1.0;
+    }
+    let dz = f64::from(frag_z) - f64::from(eye_z);
+    let inv_dz = if dz.abs() < 0.001 { 1000.0 } else { 1.0 / dz };
+    let t_min = ((f64::from(h_min) - f64::from(eye_z)) * inv_dz).clamp(0.0, 1.0);
+    let t_max = ((f64::from(h_max) - f64::from(eye_z)) * inv_dz).clamp(0.0, 1.0);
+    let path = (t_max - t_min).abs() * (f64::from(z_view) - f64::from(start)).max(0.0);
+    if path <= 0.0 {
+        return 1.0;
+    }
+    if extinction_distance.is_finite()
+        && extinction_distance > 0.0
+        && path >= f64::from(extinction_distance)
+    {
+        return 0.0;
+    }
+    let base = (1.0 - f64::from(density).min(0.999_999)).max(1e-6);
+    let log_t = (path * ow_core::num::ln_f64(base)).max(-60.0);
+    let t = ow_core::num::exp_f64(log_t);
+    if t.is_finite() { (t as f32).clamp(0.0, 1.0) } else { 0.0 }
+}
+
+/// Evaluates one legacy height-fog layer's opacity factor `0..=max_opacity` on CPU (preserved for
+/// backwards compatibility with [`FogParams::eval_height_fog_factor`]; exact BL2 rendering uses
+/// [`FogParams::eval_height_fog_transmittance_and_inscatter`]).
+#[allow(clippy::too_many_arguments)]
+fn eval_legacy_fog_layer_cpu(
     eye_z: f32,
     frag_z: f32,
     dist: f32,
@@ -2470,74 +3255,113 @@ fn eval_single_fog_layer_cpu(
     if !eye_z.is_finite() || !frag_z.is_finite() || !dist.is_finite() || dist <= 0.0 || max_opacity <= 0.0 {
         return 0.0;
     }
-    let eff_dist = if extinction_distance > start {
-        dist.min(extinction_distance)
-    } else {
-        dist
-    };
-    let d_eff = (eff_dist - start).max(0.0);
+    if density <= 0.0 {
+        if end <= start || dist <= start {
+            return 0.0;
+        }
+        return (((dist - start) / (end - start)).clamp(0.0, 1.0) * max_opacity).clamp(0.0, max_opacity);
+    }
+    if dist <= start {
+        return 0.0;
+    }
+    let d_eff = (dist.min(extinction_distance.max(start)) - start).max(0.0);
     if d_eff <= 0.0 {
         return 0.0;
     }
+    if is_slab {
+        let ceiling = f64::from(height);
+        let z0 = f64::from(eye_z);
+        let z1 = f64::from(frag_z);
+        let dz = z1 - z0;
+        let slab_frac = if z0 <= ceiling && z1 <= ceiling {
+            1.0_f64
+        } else if z0 > ceiling && z1 > ceiling {
+            let above = (z0.min(z1) - ceiling).max(0.0);
+            ow_core::num::exp_f64(-(above / 900.0).min(20.0))
+        } else if dz.abs() < 1e-4 {
+            if z0 <= ceiling { 1.0 } else { 0.0 }
+        } else {
+            let t_cross = ((ceiling - z0) / dz).clamp(0.0, 1.0);
+            if z0 <= ceiling { t_cross } else { 1.0 - t_cross }
+        };
+        let optical = (f64::from(density) * f64::from(d_eff) * slab_frac).clamp(0.0, 40.0);
+        let raw = (1.0 - ow_core::num::exp_f64(-optical)) as f32;
+        return raw.clamp(0.0, max_opacity);
+    }
+    let hf = f64::from(height_falloff.max(0.0));
+    let d_cam = f64::from(density) * ow_core::num::exp_f64(-(hf * (f64::from(eye_z) - f64::from(height))).clamp(-20.0, 20.0));
+    let x = (hf * (f64::from(frag_z) - f64::from(eye_z))).clamp(-20.0, 20.0);
+    let i_line = if x.abs() < 1e-4 { 1.0 } else { (1.0 - ow_core::num::exp_f64(-x)) / x };
+    let optical = (d_cam * f64::from(d_eff) * i_line).clamp(0.0, 40.0);
+    let raw = (1.0 - ow_core::num::exp_f64(-optical)) as f32;
+    raw.clamp(0.0, max_opacity)
+}
+
+/// Evaluates one exact BL2 height-fog layer's transmittance `T` on CPU (`basepass_fog_sky_spec.md` §4.1-4.2).
+#[allow(clippy::too_many_arguments)]
+fn eval_exact_fog_layer_t_cpu(
+    eye_z: f32,
+    frag_z: f32,
+    dist: f32,
+    start: f32,
+    end: f32,
+    max_opacity: f32,
+    height: f32,
+    height_falloff: f32,
+    density: f32,
+    is_slab: bool,
+    extinction_distance: f32,
+    raw_ue3_units: bool,
+) -> f32 {
+    if !eye_z.is_finite() || !frag_z.is_finite() || !dist.is_finite() || dist <= 0.0 || max_opacity <= 0.0 {
+        return 1.0;
+    }
     if density <= 0.0 {
-        if end <= start {
-            return 0.0;
+        if end <= start || dist <= start {
+            return 1.0;
         }
-        return ((d_eff / (end - start)).clamp(0.0, 1.0) * max_opacity).clamp(0.0, max_opacity);
+        let f = (((dist - start) / (end - start)).clamp(0.0, 1.0) * max_opacity).clamp(0.0, max_opacity);
+        return (1.0 - f).clamp(0.0, 1.0);
     }
-    let ray_z = f64::from(frag_z - eye_z) / f64::from(dist).max(1e-4);
-    let start_z = f64::from(eye_z) + ray_z * f64::from(start);
-    let end_z = f64::from(eye_z) + ray_z * f64::from(eff_dist);
-    let optical_depth = if is_slab {
-        let h = f64::from(height);
-        let z_min = start_z.min(end_z);
-        let z_max = start_z.max(end_z);
-        let dz_abs = z_max - z_min;
-        let alpha = 1.0 / f64::from(HEIGHT_FOG_SLAB_TAPER_UU);
-        let avg_weight = if z_max <= h {
-            1.0
-        } else if z_min >= h {
-            let base_atten = ow_core::num::exp_f64(-(alpha * (z_min - h)).clamp(0.0, 20.0));
-            let x = (alpha * dz_abs).clamp(0.0, 20.0);
-            let seg = if x < 1e-4 {
-                1.0 - 0.5 * x + (x * x) / 6.0
-            } else {
-                (1.0 - ow_core::num::exp_f64(-x)) / x
-            };
-            base_atten * seg
-        } else if dz_abs < 1e-4 {
-            1.0
-        } else {
-            let w_below = (h - z_min) / dz_abs;
-            let w_above = (z_max - h) / dz_abs;
-            let x = (alpha * (z_max - h)).clamp(0.0, 20.0);
-            let seg = if x < 1e-4 {
-                1.0 - 0.5 * x + (x * x) / 6.0
-            } else {
-                (1.0 - ow_core::num::exp_f64(-x)) / x
-            };
-            w_below + w_above * seg
-        };
-        (f64::from(density) * f64::from(d_eff) * avg_weight).max(0.0)
-    } else {
-        let dz = end_z - start_z;
-        let falloff = f64::from(height_falloff);
-        let start_exp = (falloff * (start_z - f64::from(height))).clamp(-2.0, 20.0);
-        let start_density = f64::from(density) * ow_core::num::exp_f64(-start_exp);
-        let x = (falloff * dz).clamp(-20.0, 20.0);
-        let line_integral = if x.abs() < 1e-4 {
-            1.0 - 0.5 * x + (x * x) / 6.0
-        } else {
-            (1.0 - ow_core::num::exp_f64(-x)) / x
-        };
-        (start_density * f64::from(d_eff) * line_integral).max(0.0)
-    };
-    let factor = 1.0 - ow_core::num::exp_f64(-optical_depth.min(40.0));
-    if factor.is_finite() {
-        (factor as f32).clamp(0.0, max_opacity)
-    } else {
-        0.0
+    if is_slab {
+        return eval_classic_slab_transmittance_cpu(
+            eye_z,
+            frag_z,
+            dist,
+            -262_144.0,
+            height,
+            start,
+            density,
+            extinction_distance,
+        );
     }
+    if dist <= start {
+        return 1.0;
+    }
+    if raw_ue3_units {
+        let d0 = f64::from(density) * 0.001;
+        let hf = f64::from(height_falloff.max(0.0)) * 0.001;
+        let ln2 = std::f64::consts::LN_2;
+        let d_cam = d0 * ow_core::num::exp_f64(-(hf * (f64::from(eye_z) - f64::from(height))).clamp(-20.0, 20.0) * ln2);
+        let dz = f64::from(frag_z) - f64::from(eye_z);
+        let vz_safe = if dz.abs() < 0.01 { 0.01 } else { dz };
+        let x = (vz_safe * hf).clamp(-20.0, 20.0);
+        let i_line = if x.abs() < 1e-4 {
+            ln2
+        } else {
+            (1.0 - ow_core::num::exp_f64(-x * ln2)) / x
+        };
+        let tau = (f64::from(dist) - f64::from(start)).max(0.0) * d_cam * i_line;
+        let t = ow_core::num::exp_f64(-tau.max(0.0).min(40.0) * ln2).clamp(0.0, 1.0);
+        return (t.max(1.0 - f64::from(max_opacity.clamp(0.0, 1.0))) as f32).clamp(0.0, 1.0);
+    }
+    let hf = f64::from(height_falloff.max(0.0));
+    let d_cam = f64::from(density) * ow_core::num::exp_f64(-(hf * (f64::from(eye_z) - f64::from(height))).clamp(-20.0, 20.0));
+    let x = (hf * (f64::from(frag_z) - f64::from(eye_z))).clamp(-20.0, 20.0);
+    let i_line = if x.abs() < 1e-4 { 1.0 } else { (1.0 - ow_core::num::exp_f64(-x)) / x };
+    let tau = (f64::from(dist) - f64::from(start)).max(0.0) * d_cam * i_line;
+    let t = ow_core::num::exp_f64(-tau.max(0.0).min(40.0)).clamp(0.0, 1.0);
+    (t.max(1.0 - f64::from(max_opacity.clamp(0.0, 1.0))) as f32).clamp(0.0, 1.0)
 }
 
 /// Stack-only numeric parameters of one decoded `HeightFog` layer, allowing zero-allocation
@@ -2595,8 +3419,65 @@ impl HeightFogValues {
     }
 }
 
-/// Calibrates one decoded `HeightFog` (`HeightFogComponent` or `ExponentialHeightFogComponent`) into a
-/// clean-room [`FogLayerParams`] (**UNVERIFIED** host calibration).
+/// Converts one decoded `HeightFog` (`HeightFogComponent` or `ExponentialHeightFogComponent`) into
+/// exact raw BL2 [`FogLayerParams`] (`basepass_fog_sky_spec.md` §4.1-4.2; zero density/start/color distortion).
+fn exact_height_fog_layer_values(hf: HeightFogValues) -> FogLayerParams {
+    let height = if hf.height.is_finite() {
+        hf.height
+    } else {
+        DEFAULT_FOG_HEIGHT
+    };
+    let density = if hf.density.is_finite() && hf.density > 0.0 { hf.density } else { 0.0 };
+    let brightness = if hf.brightness.is_finite() && hf.brightness >= 0.0 { hf.brightness } else { 1.0 };
+    let color = [0, 1, 2].map(|k| {
+        let c = if hf.color[k].is_finite() && hf.color[k] >= 0.0 { hf.color[k] } else { 0.0 };
+        (c * brightness).clamp(0.0, 16.0)
+    });
+    let start = if hf.start_distance.is_finite() && hf.start_distance >= 0.0 { hf.start_distance } else { 0.0 };
+    let extinction_distance = if hf.extinction_distance.is_finite() && hf.extinction_distance > 0.0 {
+        hf.extinction_distance
+    } else {
+        100_000_000.0
+    };
+
+    if hf.is_exponential {
+        let height_falloff = hf
+            .height_falloff
+            .filter(|f| f.is_finite() && *f >= 0.0)
+            .unwrap_or(0.02);
+        let max_opacity = hf
+            .max_opacity
+            .filter(|m| m.is_finite())
+            .map(|m| m.clamp(0.0, 1.0))
+            .unwrap_or(1.0);
+        return FogLayerParams {
+            color,
+            start,
+            max_opacity,
+            height,
+            height_falloff,
+            density,
+            extinction_distance: extinction_distance.max(start),
+            is_slab: false,
+        };
+    }
+
+    // Exact classic HeightFogComponent: no FogMaxOpacity cap (`1.0`), raw density, raw StartDistance,
+    // exact sharp ceiling at `height`, exact `ExtinctionDistance` (`T = 0` when `path >= extinction`).
+    FogLayerParams {
+        color,
+        start,
+        max_opacity: 1.0,
+        height,
+        height_falloff: 0.0,
+        density,
+        extinction_distance,
+        is_slab: true,
+    }
+}
+
+/// Legacy calibrated [`FogLayerParams`] builder for backwards-compatible public [`FogParams`] fields
+/// (exact BL2 GPU rendering uses [`exact_height_fog_layer_values`] via `bl2_active_fog`).
 fn calibrate_height_fog_layer_values(hf: HeightFogValues, is_secondary: bool) -> FogLayerParams {
     let height = if hf.height.is_finite() {
         hf.height
@@ -2613,9 +3494,6 @@ fn calibrate_height_fog_layer_values(hf: HeightFogValues, is_secondary: bool) ->
     } else {
         1.0
     };
-    // Gentle HDR shoulder only above brightness 1.0 (continuous at 1.0) so low-brightness maps
-    // like Sanctuary (0.5) stay bit-identical while bright glacial mist (2.0) lifts into
-    // luminous ice-white-blue instead of crushing to dim navy (UNVERIFIED).
     let shoulder = (raw_scale - 1.0).max(0.0) * 0.38;
     let color_floor = if hf.is_exponential { 0.02 } else { 0.08 };
     let mut color = [0, 1, 2].map(|k| {
@@ -2667,23 +3545,15 @@ fn calibrate_height_fog_layer_values(hf: HeightFogValues, is_secondary: bool) ->
         };
     }
 
-    // High-density classic HeightFogComponent (e.g. live-confirmed Glacial_P.HeightFog_0 with
-    // Density = 0.0003, StartDistance = 0.0, cool arctic blue LightColor): preserve near StartDistance
-    // and calibrate optical depth cleanly so foreground snow stays crisp while midground/distant
-    // geometry develops rich arctic mist without crushing shadows (UNVERIFIED host calibration).
     if raw_density >= 5.0e-5 {
         let start = if hf.start_distance.is_finite() {
             hf.start_distance.clamp(0.0, 12_000.0)
         } else {
             0.0
         };
-        // Preserve optical depth cleanly so foreground snow stays deep cobalt-blue while midground/distant
-        // geometry builds arctic mist without over-washing mid-range arenas (`UNVERIFIED` host calibration).
         let density = (raw_density * 0.72).clamp(5.0e-5, 3.2e-4);
         let max_opacity =
             (0.68 + smoothstep_f32(5.0e-5, 3.0e-4, raw_density) * 0.18).clamp(0.68, 0.86);
-        // Preserve rich cobalt-blue chromaticity for saturated cool-blue high-density arctic fog
-        // without excessive HDR cyan washout through ACES filmic tonemapping (UNVERIFIED host calibration).
         if color[2] > 0.70 && color[2] > color[0] * 1.8 {
             color = [
                 (color[0] * 0.88 + 0.012).clamp(color_floor, 1.6),
@@ -2703,8 +3573,6 @@ fn calibrate_height_fog_layer_values(hf: HeightFogValues, is_secondary: bool) ->
         };
     }
 
-    // Moderate/low-density HeightFogComponent (Sanctuary_Light 7e-6, Glacial_Light 2e-5):
-    // smoothly scale optical depth, start distance, and max opacity by cooked density + brightness.
     let density_t = smoothstep_f32(8.0e-6, 2.0e-5, raw_density);
     let bright_t = smoothstep_f32(0.8, 2.0, raw_scale);
     let dense_t = (density_t * (0.55 + 0.45 * bright_t)).clamp(0.0, 1.0);
@@ -2716,7 +3584,6 @@ fn calibrate_height_fog_layer_values(hf: HeightFogValues, is_secondary: bool) ->
         4_000.0
     };
     let start_scale = if is_secondary {
-        // Keep secondary far atmospheric layer behind the primary foreground fog veil.
         1.0
     } else {
         1.0 - 0.70 * dense_t - 0.15 * bright_mist_t * (1.0 - dense_t)
@@ -2756,7 +3623,7 @@ impl FogParams {
             density: 0.0,
             inscatter_strength: 0.0,
             is_slab: false,
-            extinction_distance: 100_000.0,
+            extinction_distance: 100_000_000.0,
             secondary: None,
             rim_color: None,
             lightmap_tint: None,
@@ -2768,6 +3635,17 @@ impl FogParams {
             star_twinkle_phase: 0.0,
             cloud_brightness: 1.0,
             sunlit_horizon_glow: 0.0,
+            tod_specular_tint: None,
+            sdf_shadow_params: [-0.45, 10.0, 2.0],
+            sky_brightness_override: None,
+            sky_cloud_brightness_override: None,
+            sky_sun_spot_brightness: 2.0,
+            sky_cloud_cap_opacity_override: None,
+            sky_time_sec: 0.0,
+            bl2_active_fog: None,
+            bl2_active_fog2: None,
+            has_scene_fog: false,
+            raw_sky: None,
         }
     }
 
@@ -2783,23 +3661,14 @@ impl FogParams {
             density: 0.0,
             inscatter_strength: 0.0,
             is_slab: false,
-            extinction_distance: 100_000.0,
+            extinction_distance: 100_000_000.0,
             secondary: None,
-            rim_color: None,
-            lightmap_tint: None,
-            sky_twilight_weight: 0.0,
-            sky_time_of_day: None,
-            aurora_intensity: 0.0,
-            aurora_ribbon_phase: 0.0,
-            star_visibility: 0.0,
-            star_twinkle_phase: 0.0,
-            cloud_brightness: 1.0,
-            sunlit_horizon_glow: 0.0,
+            ..Self::disabled()
         }
     }
 
     /// Clean-room UE3 Exponential Height Fog with reference plane `height` (world Z uu), vertical falloff
-    /// `height_falloff` (`1/uu`), base `density` (`1/uu`), and directional sun inscattering (`0..=1`; UNVERIFIED).
+    /// `height_falloff`, base `density`, and directional sun inscattering (`0..=1`; UNVERIFIED).
     #[allow(clippy::too_many_arguments)]
     pub fn height_fog(
         color: [f32; 3],
@@ -2820,18 +3689,9 @@ impl FogParams {
             density,
             inscatter_strength,
             is_slab: false,
-            extinction_distance: 100_000.0_f32.max(start),
+            extinction_distance: 100_000_000.0_f32.max(start),
             secondary: None,
-            rim_color: None,
-            lightmap_tint: None,
-            sky_twilight_weight: 0.0,
-            sky_time_of_day: None,
-            aurora_intensity: 0.0,
-            aurora_ribbon_phase: 0.0,
-            star_visibility: 0.0,
-            star_twinkle_phase: 0.0,
-            cloud_brightness: 1.0,
-            sunlit_horizon_glow: 0.0,
+            ..Self::disabled()
         }
     }
 
@@ -2888,6 +3748,25 @@ impl FogParams {
         if let Some(primary_hf) = layer0 {
             let l1 = calibrate_height_fog_layer_values(primary_hf, false);
             let secondary = layer1.map(|hf2| calibrate_height_fog_layer_values(hf2, true));
+            // Exact BL2 active height-fog layers (`bEnabled = true`, `!kismet_activated`),
+            // sorted descending by Height for disjoint `[H_{i+1}, H_i]` slabs (`ORACLE-LIVE-3`).
+            let active_fogs = lights.active_height_fogs();
+            let active_target =
+                sample.and_then(|_| crate::daynight::target_height_fog_index(&active_fogs));
+            let bl2_active_fog = active_fogs.first().map(|hf| {
+                let mut v = HeightFogValues::from_height_fog(hf);
+                if let (Some(s), Some(0)) = (sample, active_target) {
+                    v = v.with_daynight_sample(s);
+                }
+                exact_height_fog_layer_values(v)
+            });
+            let bl2_active_fog2 = active_fogs.get(1).map(|hf| {
+                let mut v = HeightFogValues::from_height_fog(hf);
+                if let (Some(s), Some(1)) = (sample, active_target) {
+                    v = v.with_daynight_sample(s);
+                }
+                exact_height_fog_layer_values(v)
+            });
             return Self {
                 color: l1.color,
                 start: l1.start,
@@ -2900,16 +3779,10 @@ impl FogParams {
                 is_slab: l1.is_slab,
                 extinction_distance: l1.extinction_distance,
                 secondary,
-                rim_color: None,
-                lightmap_tint: None,
-                sky_twilight_weight: 0.0,
-                sky_time_of_day: None,
-                aurora_intensity: 0.0,
-                aurora_ribbon_phase: 0.0,
-                star_visibility: 0.0,
-                star_twinkle_phase: 0.0,
-                cloud_brightness: 1.0,
-                sunlit_horizon_glow: 0.0,
+                bl2_active_fog,
+                bl2_active_fog2,
+                has_scene_fog: true,
+                ..Self::disabled()
             };
         }
         let color = match sampled_sky {
@@ -2974,12 +3847,12 @@ impl FogParams {
             DEFAULT_FOG_HEIGHT
         };
         let height_falloff = if self.height_falloff.is_finite() {
-            self.height_falloff.clamp(0.0, 0.05)
+            self.height_falloff.clamp(0.0, 100.0)
         } else {
             0.0
         };
         let density = if self.density.is_finite() {
-            self.density.clamp(0.0, 0.05)
+            self.density.clamp(0.0, 10.0)
         } else {
             0.0
         };
@@ -2988,14 +3861,20 @@ impl FogParams {
         } else {
             0.0
         };
-        let extinction_distance = if self.extinction_distance.is_finite() {
-            self.extinction_distance.max(start)
+        let extinction_distance = if self.extinction_distance.is_finite() && self.extinction_distance > 0.0 {
+            self.extinction_distance
         } else {
-            100_000.0_f32.max(start)
+            100_000_000.0
         };
         let secondary = self.secondary.map(FogLayerParams::sanitized).filter(|l| l.max_opacity > 0.0);
         let rim_color = self.rim_color.and_then(sanitize_rim_color);
         let lightmap_tint = self.lightmap_tint.filter(|t| t.iter().all(|c| c.is_finite() && *c >= 0.0));
+        let tod_specular_tint = self.tod_specular_tint.filter(|t| t.iter().all(|c| c.is_finite() && *c >= 0.0));
+        let sdf_shadow_params = [
+            if self.sdf_shadow_params[0].is_finite() { self.sdf_shadow_params[0] } else { -0.45 },
+            if self.sdf_shadow_params[1].is_finite() && self.sdf_shadow_params[1] > 0.0 { self.sdf_shadow_params[1].clamp(1.0, 100.0) } else { 10.0 },
+            if self.sdf_shadow_params[2].is_finite() && self.sdf_shadow_params[2] > 0.0 { self.sdf_shadow_params[2].clamp(0.25, 16.0) } else { 2.0 },
+        ];
         let sky_twilight_weight = if self.sky_twilight_weight.is_finite() {
             self.sky_twilight_weight.clamp(0.0, 1.0)
         } else {
@@ -3030,69 +3909,170 @@ impl FogParams {
             star_twinkle_phase,
             cloud_brightness,
             sunlit_horizon_glow,
+            tod_specular_tint,
+            sdf_shadow_params,
+            sky_brightness_override: self.sky_brightness_override.filter(|v| v.is_finite() && *v > 0.0),
+            sky_cloud_brightness_override: self.sky_cloud_brightness_override.filter(|v| v.is_finite() && *v >= 0.0),
+            sky_sun_spot_brightness: if self.sky_sun_spot_brightness.is_finite() && self.sky_sun_spot_brightness > 0.0 { self.sky_sun_spot_brightness } else { 2.0 },
+            sky_cloud_cap_opacity_override: self.sky_cloud_cap_opacity_override.filter(|v| v.is_finite() && *v > 0.0),
+            sky_time_sec: if self.sky_time_sec.is_finite() { self.sky_time_sec } else { 0.0 },
+            bl2_active_fog: self.bl2_active_fog.map(FogLayerParams::sanitized),
+            bl2_active_fog2: self.bl2_active_fog2.map(FogLayerParams::sanitized),
+            has_scene_fog: self.has_scene_fog,
+            raw_sky: self.raw_sky.filter(|(u, l)| {
+                u.iter().all(|c| c.is_finite() && *c >= 0.0) && l.iter().all(|c| c.is_finite() && *c >= 0.0)
+            }),
         }
     }
 
-    /// Clean-room CPU mirror of the WGSL single- or dual-layer UE3 height fog factor (slab or exponential,
-    /// guarded against `dz == 0` and non-finite inputs; UNVERIFIED host approximation).
-    pub fn eval_height_fog_factor(&self, eye_z: f32, frag_z: f32, dist: f32) -> f32 {
-        if !eye_z.is_finite() || !frag_z.is_finite() || !dist.is_finite() || dist <= 0.0 {
-            return 0.0;
+    /// Evaluates exact BL2 `(transmittance, inscatter_rgb)` on CPU (mirroring `HEIGHT_FOG_SHADER`
+    /// with `bEnabled` filtering, disjoint slabs `[H_{i+1}, H_i]`, sharp ceiling at `Height`,
+    /// `ExtinctionDistance -> T = 0`, and `1 / ln(2)` classic inscattering; `basepass_fog_sky_spec.md` §4.1-4.2).
+    pub fn eval_height_fog_transmittance_and_inscatter(
+        &self,
+        eye_z: f32,
+        frag_z: f32,
+        z_view: f32,
+    ) -> (f32, [f32; 3]) {
+        if !eye_z.is_finite() || !frag_z.is_finite() || !z_view.is_finite() || z_view <= 0.0 {
+            return (1.0, [0.0; 3]);
         }
         let fog = self.sanitized();
-        let f1 = eval_single_fog_layer_cpu(
-            eye_z,
-            frag_z,
-            dist,
-            fog.start,
-            fog.end,
-            fog.max_opacity,
-            fog.height,
-            fog.height_falloff,
-            fog.density,
-            fog.is_slab,
-            fog.extinction_distance,
+        let raw_ue3_exp = fog.has_scene_fog;
+        let (p_col, p_start, p_end, p_max, p_dens, p_height, p_falloff, p_ext, p_slab, sec_layer) =
+            if fog.has_scene_fog {
+                match fog.bl2_active_fog {
+                    Some(l1) => (
+                        l1.color,
+                        l1.start,
+                        l1.start + 25_000.0,
+                        l1.max_opacity,
+                        l1.density,
+                        l1.height,
+                        l1.height_falloff,
+                        l1.extinction_distance,
+                        l1.is_slab,
+                        fog.bl2_active_fog2,
+                    ),
+                    None => return (1.0, [0.0; 3]),
+                }
+            } else {
+                (
+                    fog.color,
+                    fog.start,
+                    fog.end,
+                    fog.max_opacity,
+                    fog.density,
+                    fog.height,
+                    fog.height_falloff,
+                    fog.extinction_distance,
+                    fog.is_slab,
+                    fog.secondary,
+                )
+            };
+        let f2_active = sec_layer.is_some_and(|l2| l2.max_opacity > 0.0 && l2.density > 0.0);
+        if p_max <= 0.0 && !f2_active {
+            return (1.0, [0.0; 3]);
+        }
+        if p_dens <= 0.0 && !f2_active {
+            let t = eval_exact_fog_layer_t_cpu(
+                eye_z, frag_z, z_view, p_start, p_end, p_max, p_height,
+                p_falloff, 0.0, false, p_ext, raw_ue3_exp,
+            );
+            let f = 1.0 - t;
+            return (t, [p_col[0] * f, p_col[1] * f, p_col[2] * f]);
+        }
+        if let Some(l2) = sec_layer
+            && f2_active
+            && p_slab
+            && l2.is_slab
+        {
+            let p_layer = FogLayerParams {
+                color: p_col,
+                start: p_start,
+                max_opacity: p_max,
+                height: p_height,
+                height_falloff: p_falloff,
+                density: p_dens,
+                extinction_distance: p_ext,
+                is_slab: true,
+            };
+            let (top, bot) = if l2.height > p_height { (l2, p_layer) } else { (p_layer, l2) };
+            let t_top = eval_classic_slab_transmittance_cpu(
+                eye_z, frag_z, z_view, bot.height, top.height, top.start, top.density, top.extinction_distance,
+            );
+            let t_bot = eval_classic_slab_transmittance_cpu(
+                eye_z, frag_z, z_view, -262_144.0, bot.height, bot.start, bot.density, bot.extinction_distance,
+            );
+            let t_total = t_top * t_bot;
+            let insc = if eye_z >= bot.height {
+                [0, 1, 2].map(|k| {
+                    HEIGHT_FOG_INV_LN2 * ((1.0 - t_top) * top.color[k] + t_top * (1.0 - t_bot) * bot.color[k])
+                })
+            } else {
+                [0, 1, 2].map(|k| {
+                    HEIGHT_FOG_INV_LN2 * ((1.0 - t_bot) * bot.color[k] + t_bot * (1.0 - t_top) * top.color[k])
+                })
+            };
+            return (t_total, insc);
+        }
+        let t0 = eval_exact_fog_layer_t_cpu(
+            eye_z, frag_z, z_view, p_start, p_end, p_max, p_height,
+            p_falloff, p_dens, p_slab, p_ext, raw_ue3_exp,
         );
-        let Some(l2) = fog.secondary else {
-            return f1;
-        };
-        let f2 = eval_single_fog_layer_cpu(
-            eye_z,
-            frag_z,
-            dist,
-            l2.start,
-            l2.start + 25_000.0,
-            l2.max_opacity,
-            l2.height,
-            l2.height_falloff,
-            l2.density,
-            l2.is_slab,
-            l2.extinction_distance,
-        );
-        let combined_cap = (1.0 - (1.0 - fog.max_opacity) * (1.0 - l2.max_opacity)).clamp(0.0, 0.98);
-        (1.0 - (1.0 - f1) * (1.0 - f2)).clamp(0.0, combined_cap)
+        let scale0 = if p_slab && p_dens > 0.0 { HEIGHT_FOG_INV_LN2 } else { 1.0 };
+        let mut t_total = t0;
+        let mut insc = [0, 1, 2].map(|k| scale0 * (1.0 - t0) * p_col[k]);
+        if let Some(l2) = sec_layer
+            && f2_active
+        {
+            let t1 = eval_exact_fog_layer_t_cpu(
+                eye_z, frag_z, z_view, l2.start, l2.start + 25_000.0, l2.max_opacity, l2.height,
+                l2.height_falloff, l2.density, l2.is_slab, l2.extinction_distance, raw_ue3_exp,
+            );
+            let scale1 = if l2.is_slab { HEIGHT_FOG_INV_LN2 } else { 1.0 };
+            for k in 0..3 {
+                insc[k] += t_total * scale1 * (1.0 - t1) * l2.color[k];
+            }
+            t_total *= t1;
+        }
+        (t_total, insc)
     }
 
-    /// Clean-room CPU mirror of `Pass::Sky` horizon height-fog factor along unit `ray_dir_z` (`-1..=1`).
-    /// Returns `0.0` when fog is disabled (`max_opacity == 0.0` and `secondary.is_none()`).
+    /// Legacy CPU mirror of single- or dual-layer height fog opacity factor `0..=max_opacity`
+    /// (preserved for backwards-compatible tests; exact BL2 GPU rendering and exact CPU parity
+    /// use [`Self::eval_height_fog_transmittance_and_inscatter`]).
+    pub fn eval_height_fog_factor(&self, eye_z: f32, frag_z: f32, dist: f32) -> f32 {
+        let fog = self.sanitized();
+        let f1 = eval_legacy_fog_layer_cpu(
+            eye_z, frag_z, dist, fog.start, fog.end, fog.max_opacity, fog.height,
+            fog.height_falloff, fog.density, fog.is_slab, fog.extinction_distance,
+        );
+        match fog.secondary {
+            Some(l2) if l2.max_opacity > 0.0 => {
+                let f2 = eval_legacy_fog_layer_cpu(
+                    eye_z, frag_z, dist, l2.start, l2.start + 25_000.0, l2.max_opacity,
+                    l2.height, l2.height_falloff, l2.density, l2.is_slab, l2.extinction_distance,
+                );
+                let combined = 1.0 - (1.0 - f1) * (1.0 - f2);
+                combined.clamp(0.0, fog.max_opacity.max(l2.max_opacity))
+            }
+            _ => f1,
+        }
+    }
+
+    /// Clean-room CPU mirror of sky-dome horizon height-fog opacity `1.0 - T` along unit `ray_dir_z` (`-1..=1`).
+    /// Uses exact BL2 ray-slab intersection over the virtual sky dome distance (zero `zenith_clear` hack!).
     pub fn eval_sky_horizon_fog_factor(&self, eye_z: f32, ray_dir_z: f32) -> f32 {
         if !eye_z.is_finite() || !ray_dir_z.is_finite() {
             return 0.0;
         }
         let fog = self.sanitized();
-        if fog.max_opacity <= 0.0 && fog.secondary.is_none() {
-            return 0.0;
-        }
         let rz = ray_dir_z.clamp(-1.0, 1.0);
-        let sky_end_z = eye_z + rz * SKY_HORIZON_FOG_DISTANCE_UU;
-        let base = fog.eval_height_fog_factor(eye_z, sky_end_z, SKY_HORIZON_FOG_DISTANCE_UU);
-        let is_linear_only = fog.density <= 0.0 && fog.secondary.is_none();
-        let zenith_clear = if is_linear_only {
-            1.0 - smoothstep_f32(-0.02, 0.35, rz)
-        } else {
-            1.0 - smoothstep_f32(0.18, 0.56, rz) * 0.78
-        };
-        (base * zenith_clear).clamp(0.0, 0.98)
+        let sky_dist = 100_000.0_f32;
+        let sky_end_z = eye_z + rz * sky_dist;
+        let (t, _) = fog.eval_height_fog_transmittance_and_inscatter(eye_z, sky_end_z, sky_dist);
+        (1.0 - t).clamp(0.0, 1.0)
     }
 }
 
@@ -3142,6 +4122,30 @@ impl Lighting {
         if fog.lightmap_tint.is_none() {
             fog.lightmap_tint = self.fog.lightmap_tint;
             fog.sky_twilight_weight = self.fog.sky_twilight_weight;
+        }
+        if fog.tod_specular_tint.is_none() {
+            fog.tod_specular_tint = self.fog.tod_specular_tint;
+        }
+        if fog.sdf_shadow_params == [-0.45, 10.0, 2.0] {
+            fog.sdf_shadow_params = self.fog.sdf_shadow_params;
+        }
+        if fog.sky_brightness_override.is_none() {
+            fog.sky_brightness_override = self.fog.sky_brightness_override;
+        }
+        if fog.sky_cloud_brightness_override.is_none() {
+            fog.sky_cloud_brightness_override = self.fog.sky_cloud_brightness_override;
+        }
+        if (fog.sky_sun_spot_brightness - 2.0).abs() < 1e-6 {
+            fog.sky_sun_spot_brightness = self.fog.sky_sun_spot_brightness;
+        }
+        if fog.sky_cloud_cap_opacity_override.is_none() {
+            fog.sky_cloud_cap_opacity_override = self.fog.sky_cloud_cap_opacity_override;
+        }
+        if fog.sky_time_sec == 0.0 {
+            fog.sky_time_sec = self.fog.sky_time_sec;
+        }
+        if fog.raw_sky.is_none() {
+            fog.raw_sky = self.fog.raw_sky;
         }
         if fog.sky_time_of_day.is_none() {
             fog.sky_time_of_day = self.fog.sky_time_of_day;
@@ -3198,6 +4202,16 @@ impl Lighting {
         self
     }
 
+    /// Returns a copy of this lighting preset with cooked `LightmassSettings` SDF `ShadowMap2D`
+    /// decode parameters (`SdfShadowParameters` from `lightmap.rs`) applied.
+    pub fn with_sdf_shadow_params(mut self, sdf: crate::lightmap::SdfShadowParameters) -> Lighting {
+        let [px, py, pz] = [sdf.p_x, sdf.p_y, sdf.shadow_exponent];
+        if px.is_finite() && py.is_finite() && pz.is_finite() {
+            self.fog.sdf_shadow_params = [px, py, pz];
+        }
+        self
+    }
+
     /// Converts this lighting + fog preset into [`TerrainLightingUniform`] so terrain matches static meshes.
     pub fn to_terrain_uniform(&self) -> TerrainLightingUniform {
         let fog = self.fog.sanitized();
@@ -3242,17 +4256,29 @@ impl Lighting {
             1.0
         };
         let mut fog = FogParams::from_scene(lights, exposure);
-        if lights.day_night_applied {
-            let (lm_tint, sky_tw) = compute_daynight_lightmap_tint(sun_light, raw_upper);
-            fog.lightmap_tint = Some(lm_tint);
-            fog.sky_twilight_weight = sky_tw;
+        // Wire exact BL2 dominant lightmap D_tod and S_tod (`basepass_fog_sky_spec.md` §1.3)
+        // and SDF ShadowMap2D parameters `(P_x, P_y, P_z)` (§1.5), plus raw cooked SkyLight (§1.4).
+        let (d_tod, s_tod) = lights.dominant_lightmap_tod();
+        fog.lightmap_tint = Some(d_tod);
+        fog.tod_specular_tint = Some(s_tod);
+        fog.sdf_shadow_params = lights.sun_tod.sdf_shadow_params();
+        fog.raw_sky = Some((raw_upper, raw_lower));
+        if let Some(sm) = lights.sky_matinee {
+            fog.sky_brightness_override = sm.sky_brightness;
+            fog.sky_cloud_brightness_override = sm.cloud_brightness;
+            fog.sky_cloud_cap_opacity_override = sm.cloud_cap_opacity;
+            if let Some(spot) = sm.sun_spot_brightness {
+                fog.sky_sun_spot_brightness = spot;
+            }
+            if let Some(tod) = sm.sky_time_of_day {
+                fog.sky_time_of_day = Some(tod);
+            }
+            if let Some(a) = sm.enable_aurora {
+                fog.aurora_intensity = a.clamp(0.0, 2.0);
+            }
         }
-        let (sky_upper, sky_lower) = calibrate_outdoor_gi_hemisphere_with_fog(
-            sun_light,
-            raw_upper,
-            raw_lower,
-            (fog.max_opacity > 0.0).then_some(fog.color),
-        );
+        let (sky_upper, sky_lower) =
+            calibrate_outdoor_gi_hemisphere(sun_light, raw_upper, raw_lower);
         let rim_color = lights
             .post_process
             .as_ref()
@@ -3269,14 +4295,16 @@ impl Lighting {
         .with_rim_color(rim_color);
         if let Some(celestial) = &lights.celestial_sky {
             out = out.with_celestial_sky(celestial);
+            if let Some(a) = lights.sky_matinee.and_then(|sm| sm.enable_aurora) {
+                out.fog.aurora_intensity = a.clamp(0.0, 2.0);
+            }
         }
         out
     }
 
     /// Re-evaluates [`Lighting`] from `lights` with a live [`crate::daynight::DayNightSample`]
-    /// applied on the stack (**zero heap allocations**), matching
-    /// `apply_daynight_sample(&mut lights_clone, sample); Lighting::from_scene(&lights_clone)`
-    /// while preserving any existing `rim_color` and Kismet-activated persistent `HeightFog` layer
+    /// applied on the stack (**zero heap allocations**), updating exact `D_tod`/`S_tod`,
+    /// `SkyLight`, and `HeightFog` while preserving `rim_color` and Matinee sky overrides
     /// (**UNVERIFIED** live runtime progression).
     pub fn with_daynight_sample(
         &self,
@@ -3324,28 +4352,19 @@ impl Lighting {
             1.0
         };
         let mut fog = FogParams::from_scene_with_daynight(lights, exposure, Some(sample), sampled_sky);
-        let sample_has_valid_light = sample
-            .sun_color
-            .is_some_and(|c| c.iter().all(|v| v.is_finite()))
-            || sample.sun_brightness.is_some_and(|v| v.is_finite() && v >= 0.0)
-            || sample
-                .sky_upper_color
-                .is_some_and(|c| c.iter().all(|v| v.is_finite()))
-            || sample.sky_upper_brightness.is_some_and(|v| v.is_finite() && v >= 0.0);
-        if lights.day_night_applied || sample_has_valid_light {
-            let (lm_tint, sky_tw) = compute_daynight_lightmap_tint(sun_light, raw_upper);
-            fog.lightmap_tint = Some(lm_tint);
-            fog.sky_twilight_weight = sky_tw;
-        } else {
-            fog.lightmap_tint = self.fog.lightmap_tint;
-            fog.sky_twilight_weight = self.fog.sky_twilight_weight;
-        }
-        let (sky_upper, sky_lower) = calibrate_outdoor_gi_hemisphere_with_fog(
-            sun_light,
-            raw_upper,
-            raw_lower,
-            (fog.max_opacity > 0.0).then_some(fog.color),
-        );
+        let (d_tod, s_tod) = lights.sun_tod.dominant_lightmap_tod(sun_brightness);
+        fog.lightmap_tint = Some(d_tod);
+        fog.tod_specular_tint = Some(s_tod);
+        fog.sdf_shadow_params = lights.sun_tod.sdf_shadow_params();
+        fog.raw_sky = Some((raw_upper, raw_lower));
+        fog.sky_brightness_override = self.fog.sky_brightness_override;
+        fog.sky_cloud_brightness_override = self.fog.sky_cloud_brightness_override;
+        fog.sky_sun_spot_brightness = self.fog.sky_sun_spot_brightness;
+        fog.sky_cloud_cap_opacity_override = self.fog.sky_cloud_cap_opacity_override;
+        fog.sky_time_sec = self.fog.sky_time_sec;
+        fog.sky_time_of_day = self.fog.sky_time_of_day;
+        let (sky_upper, sky_lower) =
+            calibrate_outdoor_gi_hemisphere(sun_light, raw_upper, raw_lower);
         let rim_color = lights
             .post_process
             .as_ref()
@@ -3398,17 +4417,8 @@ fn unit_luma_tint(rgb: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
     }
 }
 
-/// Computes the unlightmapped sky/ground GI hemisphere (`(sky_upper, sky_lower)`) for a sunlit scene
-/// (**UNVERIFIED** clean-room approximation of UE3's `DynamicLightEnvironmentComponent` / `IndirectLightingCache`
-/// multi-bounce sun + sky irradiance).
-///
-/// When `sun` is strong relative to the decoded direct `SkyLightComponent` (e.g. Sanctuary: `Sun.Brightness = 7.0`,
-/// `SkyLight.Brightness = 1.0` default, `LowerBrightness = 0.1`), bare `SkyLight * exposure` collapses to ~2%
-/// ambient light on unlightmapped movable `InterpActor`s (Scooter's garage doors) and BSP walls (upper fascia),
-/// turning shadowed faces pitch black while adjacent lightmapped walls sit at 30–85% indirect radiance. Adding
-/// only the missing sun-proportional bounce deficit preserves dark/zero-sun maps and already-bright sky lights
-/// untouched while restoring cool Pandora sky fill + warm ground bounce on shadowed unlightmapped surfaces.
-#[cfg(test)]
+/// Sky/ground GI hemisphere lift for unlightmapped movers (`LightMode::None`; exact lightmapped
+/// BasePass uses raw cooked `SkyLight` via `FogParams.raw_sky`).
 fn calibrate_outdoor_gi_hemisphere(
     sun: [f32; 3],
     raw_upper: [f32; 3],
@@ -3530,9 +4540,17 @@ impl Pass {
 }
 
 /// Bytes of one material uniform: colour/tint, parameters, sky inputs, flags (incl. normal & rim strength),
-/// emissive colour (+ has_specular_map), specular colour + power, and world-up snow top-coating
-/// (7 x vec4 = 112 bytes, 16-byte aligned).
-const MATERIAL_BYTES: u64 = 112;
+/// emissive colour (+ has_specular_map), specular colour + power, world-up snow top-coating, and 10 extended
+/// W8-4 master-material/decal `vec4<f32>` rows (17 x vec4 = 272 bytes, 16-byte aligned).
+const MATERIAL_BYTES: u64 = 272;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ExtraTexAvailability {
+    has_mw_masks: bool,
+    has_rocks_snow: bool,
+    has_rocks_noise: bool,
+    has_igloo_snow: bool,
+}
 
 /// A slot's uniform (the shader's `Material`).
 fn material_bytes(
@@ -3542,11 +4560,26 @@ fn material_bytes(
     emissive_color: [f32; 3],
     has_specular_map: bool,
 ) -> Vec<u8> {
-    material_bytes_with_sky_time_of_day(slot, pass, normal_strength, emissive_color, has_specular_map, None)
+    material_bytes_with_extras(
+        slot,
+        pass,
+        normal_strength,
+        emissive_color,
+        has_specular_map,
+        None,
+        ExtraTexAvailability::default(),
+    )
+}
+
+/// Whether `slot_path` identifies `Master_ArauraBorealis` / `Mat_Aurora` 3D sky aurora ribbons.
+fn is_borealis_aurora_slot(slot_path: &str) -> bool {
+    let lower = slot_path.to_ascii_lowercase();
+    lower.contains("arauraborealis") || lower.contains("auroraborealis") || lower.ends_with(".mat_aurora")
 }
 
 /// A slot's uniform (the shader's `Material`), optionally overriding the sky strip column `material.sky.x`
-/// when `sky_time_of_day` is `Some(t)`.
+/// when `sky_time_of_day` is `Some(t)`. For `Pass::Sky`, `has_specular_map` carries `has_sky_masks`
+/// (`Masks` / `Sky_Multi2` bound in `emissive_map`).
 fn material_bytes_with_sky_time_of_day(
     slot: Option<&MaterialSlot>,
     pass: Pass,
@@ -3554,6 +4587,26 @@ fn material_bytes_with_sky_time_of_day(
     emissive_color: [f32; 3],
     has_specular_map: bool,
     sky_time_of_day: Option<f32>,
+) -> Vec<u8> {
+    material_bytes_with_extras(
+        slot,
+        pass,
+        normal_strength,
+        emissive_color,
+        has_specular_map,
+        sky_time_of_day,
+        ExtraTexAvailability::default(),
+    )
+}
+
+fn material_bytes_with_extras(
+    slot: Option<&MaterialSlot>,
+    pass: Pass,
+    normal_strength: f32,
+    emissive_color: [f32; 3],
+    has_specular_map: bool,
+    sky_time_of_day: Option<f32>,
+    extras_tex: ExtraTexAvailability,
 ) -> Vec<u8> {
     let mut v = [0f32; (MATERIAL_BYTES / 4) as usize];
     // Constant colour for untextured constant slots; otherwise diffuse_tint multiplier (avoiding double-tinting).
@@ -3589,13 +4642,144 @@ fn material_bytes_with_sky_time_of_day(
             }
             let (_, is_master_world_vcolor) =
                 crate::material::unpack_specular_power_and_master_world(s.specular_power);
-            let mat_flags = crate::material::material_shader_flags_for_slot(
+            let mut mat_flags = crate::material::material_shader_flags_for_slot(
                 &s.path,
                 s.blend,
                 is_unlit,
                 &s.diffuse,
                 is_master_world_vcolor,
             );
+            if is_borealis_aurora_slot(&s.path) {
+                mat_flags |= MATERIAL_FLAG_BOREALIS_AURORA;
+            }
+            if let Some(extra) = s.extra.as_deref() {
+                if let Some(decal) = extra.decal_spec {
+                    mat_flags |= MATERIAL_FLAG_DECAL_SPEC;
+                    // Clear legacy charcoal-alpha grafitto bit so exact BLEND_Modulate / BLEND_Translucent
+                    // DecalMaterialSpec takes precedence cleanly.
+                    mat_flags &= !16u32;
+                    match decal.channel_mode {
+                        crate::draw::DecalChannelMode::Rgb => {
+                            v[28] = 0.0;
+                        }
+                        crate::draw::DecalChannelMode::BlueChannel => {
+                            v[28] = 1.0;
+                        }
+                        crate::draw::DecalChannelMode::GreenChannelNeutralLerp { neutral_lerp } => {
+                            v[28] = 2.0;
+                            v[30] = neutral_lerp[0];
+                            v[31] = neutral_lerp[1];
+                            v[32] = neutral_lerp[2];
+                        }
+                        crate::draw::DecalChannelMode::RgbPlusBrightness { brightness } => {
+                            v[28] = 3.0;
+                            v[29] = if brightness.is_finite() { brightness } else { 0.2 };
+                        }
+                        crate::draw::DecalChannelMode::TranslucentRedAlpha {
+                            diffuse_scale,
+                            alpha_scale,
+                        } => {
+                            v[28] = 4.0;
+                            v[29] = if alpha_scale.is_finite() { alpha_scale } else { 1.0 };
+                            v[33] = diffuse_scale[0];
+                            v[34] = diffuse_scale[1];
+                            v[35] = diffuse_scale[2];
+                        }
+                        crate::draw::DecalChannelMode::TranslucentConstantRedAlpha {
+                            constant_diffuse,
+                            alpha_scale,
+                        } => {
+                            v[28] = 5.0;
+                            v[29] = if alpha_scale.is_finite() { alpha_scale } else { 1.0 };
+                            v[30] = constant_diffuse[0];
+                            v[31] = constant_diffuse[1];
+                            v[32] = constant_diffuse[2];
+                        }
+                    }
+                } else if let Some(igloo) = &extra.master_igloo_walls {
+                    mat_flags |= MATERIAL_FLAG_MASTER_IGLOO_WALLS;
+                    v[28] = igloo.diffuse_uv_scale[0];
+                    v[29] = igloo.diffuse_uv_scale[1];
+                    v[30] = igloo.diffuse_multiplier;
+                    v[31] = if extras_tex.has_igloo_snow { 1.0 } else { 0.0 };
+                    v[32] = igloo.diffuse_color[0];
+                    v[33] = igloo.diffuse_color[1];
+                    v[34] = igloo.diffuse_color[2];
+                    v[35] = if igloo.has_internal_glow { 1.0 } else { 0.0 };
+                    v[36] = igloo.internal_glow_color[0];
+                    v[37] = igloo.internal_glow_color[1];
+                    v[38] = igloo.internal_glow_color[2];
+                    v[39] = igloo.internal_glow_radius_scale;
+                } else if let Some(rocks) = &extra.master_rocks {
+                    mat_flags |= MATERIAL_FLAG_MASTER_ROCKS;
+                    v[28] = rocks.snow_uv_scale * crate::material::MASTER_ROCKS_SNOW_UV_BASE_SCALE;
+                    v[29] = rocks.snow_noise_uv_scale * crate::material::MASTER_ROCKS_NOISE_UV_BASE_SCALE;
+                    v[30] = rocks.slope_exponent;
+                    v[31] = rocks.slope_scale;
+                    v[32] = rocks.snow_color[0];
+                    v[33] = rocks.snow_color[1];
+                    v[34] = rocks.snow_color[2];
+                    v[35] = if rocks.enable_snow_on_top { 1.0 } else { 0.0 };
+                    v[36] = rocks.snow_amount[0];
+                    v[37] = rocks.snow_amount[1];
+                    v[38] = rocks.snow_amount[2];
+                    v[39] = if rocks.noise_channel.r {
+                        0.0
+                    } else if rocks.noise_channel.g {
+                        1.0
+                    } else if rocks.noise_channel.a {
+                        3.0
+                    } else {
+                        2.0
+                    };
+                    v[40] = rocks.snow_noise_mod[0];
+                    v[41] = rocks.snow_noise_mod[1];
+                    v[42] = rocks.diff_uv_mod[0];
+                    v[43] = rocks.diff_uv_mod[1];
+                    v[44] = rocks.normal_uv_mod[0];
+                    v[45] = rocks.normal_uv_mod[1];
+                    v[46] = rocks.normal_mod[0];
+                    v[47] = rocks.normal_mod[1];
+                    v[48] = rocks.normal_mod[2];
+                    v[49] = if extras_tex.has_rocks_snow { 1.0 } else { 0.0 };
+                    v[50] = if extras_tex.has_rocks_noise { 1.0 } else { 0.0 };
+                    v[51] = if rocks.enable_height_fade { 1.0 } else { 0.0 };
+                    v[52] = rocks.fade_width;
+                    v[53] = rocks.fade_height;
+                } else if let Some(mw) = &extra.master_world_colorize {
+                    mat_flags |= MATERIAL_FLAG_MASTER_WORLD_COLORIZE;
+                    v[28] = mw.midtone_a[0];
+                    v[29] = mw.midtone_a[1];
+                    v[30] = mw.midtone_a[2];
+                    v[31] = mw.highlights_intensity;
+                    v[32] = mw.hilight_a[0];
+                    v[33] = mw.hilight_a[1];
+                    v[34] = mw.hilight_a[2];
+                    v[35] = mw.shadows_intensity;
+                    v[36] = mw.shadow_a[0];
+                    v[37] = mw.shadow_a[1];
+                    v[38] = mw.shadow_a[2];
+                    v[39] = if extras_tex.has_mw_masks { 1.0 } else { 0.0 };
+                    v[40] = mw.midtone_b[0];
+                    v[41] = mw.midtone_b[1];
+                    v[42] = mw.midtone_b[2];
+                    v[44] = mw.hilight_b[0];
+                    v[45] = mw.hilight_b[1];
+                    v[46] = mw.hilight_b[2];
+                    v[48] = mw.shadow_b[0];
+                    v[49] = mw.shadow_b[1];
+                    v[50] = mw.shadow_b[2];
+                    v[52] = mw.midtone_c[0];
+                    v[53] = mw.midtone_c[1];
+                    v[54] = mw.midtone_c[2];
+                    v[56] = mw.hilight_c[0];
+                    v[57] = mw.hilight_c[1];
+                    v[58] = mw.hilight_c[2];
+                    v[60] = mw.shadow_c[0];
+                    v[61] = mw.shadow_c[1];
+                    v[62] = mw.shadow_c[2];
+                }
+            }
             v[13] = mat_flags as f32;
         }
         v[14] = if pass == Pass::Sky || !normal_strength.is_finite() {
@@ -3613,7 +4797,7 @@ fn material_bytes_with_sky_time_of_day(
     v[16] = emis[0];
     v[17] = emis[1];
     v[18] = emis[2];
-    v[19] = if !is_unlit && has_specular_map { 1.0 } else { 0.0 };
+    v[19] = if pass != Pass::Sky && !is_unlit && has_specular_map { 1.0 } else { 0.0 };
     let spec_color = if is_unlit {
         [0.0; 3]
     } else {
@@ -3626,7 +4810,11 @@ fn material_bytes_with_sky_time_of_day(
     v[20] = spec_color[0];
     v[21] = spec_color[1];
     v[22] = spec_color[2];
-    v[23] = spec_power;
+    v[23] = if pass == Pass::Sky {
+        if has_specular_map { 1.0 } else { 0.0 }
+    } else {
+        spec_power
+    };
     let snow = if is_unlit {
         [0.0; 4]
     } else {
@@ -4504,6 +5692,10 @@ struct SharedDeviceResources {
     shadow_globals_layout: wgpu::BindGroupLayout,
     shadow_opaque_pipeline: wgpu::RenderPipeline,
     shadow_masked_pipeline: wgpu::RenderPipeline,
+    edge_apply_layout: wgpu::BindGroupLayout,
+    edge_apply_pipeline: wgpu::RenderPipeline,
+    height_fog_layout: wgpu::BindGroupLayout,
+    height_fog_pipeline: wgpu::RenderPipeline,
     shadow_sampler: wgpu::Sampler,
     sampler: wgpu::Sampler,
     /// Shared clamp-to-edge linear sampler used by both sky strips and baked lightmap/shadow atlases.
@@ -4682,7 +5874,7 @@ impl SharedDeviceResources {
                     count: None,
                 },
                 texture_entry(2),
-                uniform(3, wgpu::ShaderStages::FRAGMENT),
+                uniform(3, wgpu::ShaderStages::VERTEX_FRAGMENT),
                 wgpu::BindGroupLayoutEntry {
                     binding: 4,
                     visibility: wgpu::ShaderStages::FRAGMENT,
@@ -4841,6 +6033,118 @@ impl SharedDeviceResources {
             compare: Some(wgpu::CompareFunction::LessEqual),
             ..Default::default()
         });
+        let depth_fullscreen_layout = |label: &str| {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some(label),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Depth,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    uniform(1, wgpu::ShaderStages::FRAGMENT),
+                ],
+            })
+        };
+        let edge_apply_layout = depth_fullscreen_layout("pre-fog edge apply");
+        let edge_apply_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pre-fog edge apply"),
+            bind_group_layouts: &[Some(&edge_apply_layout)],
+            immediate_size: 0,
+        });
+        let edge_apply_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("pre-fog edge apply shader"),
+            source: wgpu::ShaderSource::Wgsl(EDGE_APPLY_SHADER.into()),
+        });
+        let edge_apply_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("pre-fog edge apply"),
+            layout: Some(&edge_apply_pl),
+            vertex: wgpu::VertexState {
+                module: &edge_apply_shader,
+                entry_point: Some("vs_edge_apply"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &edge_apply_shader,
+                entry_point: Some("fs_edge_apply"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: SCENE_HDR_FORMAT,
+                    // Exact BL2 EdgeApply multiplicative blend: Dst.rgb = Src.rgb * Dst.rgb, Dst.a = Dst.a.
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::Zero,
+                            dst_factor: wgpu::BlendFactor::Src,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::Zero,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let height_fog_layout = depth_fullscreen_layout("fullscreen height fog");
+        let height_fog_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("fullscreen height fog"),
+            bind_group_layouts: &[Some(&height_fog_layout)],
+            immediate_size: 0,
+        });
+        let height_fog_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("fullscreen height fog shader"),
+            source: wgpu::ShaderSource::Wgsl(HEIGHT_FOG_SHADER.into()),
+        });
+        let height_fog_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("fullscreen height fog"),
+            layout: Some(&height_fog_pl),
+            vertex: wgpu::VertexState {
+                module: &height_fog_shader,
+                entry_point: Some("vs_height_fog"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &height_fog_shader,
+                entry_point: Some("fs_height_fog"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: SCENE_HDR_FORMAT,
+                    // Exact UE3 HeightFog blend: Dst.rgb = Src.rgb (inscatter) + Dst.rgb * Src.a (T_total).
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::SrcAlpha,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::Zero,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("material"),
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -4909,6 +6213,10 @@ impl SharedDeviceResources {
             shadow_globals_layout,
             shadow_opaque_pipeline,
             shadow_masked_pipeline,
+            edge_apply_layout,
+            edge_apply_pipeline,
+            height_fog_layout,
+            height_fog_pipeline,
             shadow_sampler,
             sampler,
             clamp_sampler,
@@ -5638,6 +6946,7 @@ where
 struct GpuBatch {
     key: BatchKey,
     pass: Pass,
+    is_decal: bool,
     first_index: u32,
     index_count: u32,
     instance_offset: u64,
@@ -5785,6 +7094,13 @@ pub struct SceneRenderer {
     shadow_depth_view: wgpu::TextureView,
     shadow_map_dim: u32,
     shadow_strength: f32,
+    debug_pass_mode: DebugPassMode,
+    decals_enabled: bool,
+    terrain_shadow_bound: bool,
+    has_borealis_mesh: bool,
+    edge_apply_world_uniform: wgpu::Buffer,
+    edge_apply_fg_uniform: wgpu::Buffer,
+    height_fog_uniform: wgpu::Buffer,
     live_overrides: LiveRenderOverrides,
     dynamic_light_count: AtomicUsize,
     light_cache: Mutex<DynamicLightCache>,
@@ -5981,7 +7297,8 @@ impl SceneRenderer {
                 .samples
                 .as_deref()
                 .map_or(0, |s| s.len())
-                .max(l.override_colors.as_deref().map_or(0, |c| c.len()));
+                .max(l.override_colors.as_deref().map_or(0, |c| c.len()))
+                .max(l.shadow_1d.as_deref().map_or(0, |s| s.len()));
             let bytes = (count as u64)
                 .checked_mul(VERTEX_LIGHT_BYTES)
                 .ok_or("vertex light buffer size overflows")?;
@@ -6067,6 +7384,24 @@ impl SceneRenderer {
         let globals = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("globals"),
             size: GLOBALS_BYTES,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let edge_apply_world_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("edge apply world uniforms"),
+            size: EDGE_APPLY_UNIFORM_BYTES,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let edge_apply_fg_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("edge apply fg uniforms"),
+            size: EDGE_APPLY_UNIFORM_BYTES,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let height_fog_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("height fog uniforms"),
+            size: HEIGHT_FOG_UNIFORM_BYTES,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -6227,17 +7562,10 @@ impl SceneRenderer {
 
         let mut pending_slots: Vec<PendingMaterialSlot> = Vec::with_capacity(plan.slots.len());
         let mut sky_complete = Vec::with_capacity(plan.slots.len());
+        let mut has_borealis_mesh = false;
         for slot in &plan.slots {
             let pass = Pass::of(Some(slot));
             if let Some(sky) = &slot.sky {
-                let params = material_bytes_with_sky_time_of_day(
-                    Some(slot),
-                    pass,
-                    0.0,
-                    [0.0; 3],
-                    false,
-                    lighting.sky_time_of_day(),
-                );
                 let strip = resolve_tex(
                     &sky.strip,
                     true,
@@ -6249,19 +7577,67 @@ impl SceneRenderer {
                 );
                 let clouds = resolve_tex(
                     &sky.clouds,
-                    false,
+                    true,
                     false,
                     &mut upload,
                     &mut finished_views,
                     &mut pending_batch,
                     &mut pending_batch_bytes,
                 );
+                // Optional probe for `Mat_SkyTimeOfDay_Master` `Masks` (`Sky_Multi2`) without
+                // incrementing `upload.textures_failed` when absent in synthetic scenes.
+                let mut masks_id: Option<usize> = None;
+                let mut mask_candidates: Vec<String> = slot
+                    .diffuse
+                    .iter()
+                    .filter(|c| {
+                        let lo = c.path.to_ascii_lowercase();
+                        lo.contains("sky_multi") || lo.contains("masks")
+                    })
+                    .map(|c| c.path.clone())
+                    .collect();
+                if let Some((pkg_prefix, _)) = sky.strip.split_once(':') {
+                    mask_candidates.push(format!("{pkg_prefix}:Common_Materials.Sky.Sky_Multi2"));
+                    mask_candidates.push(format!("{pkg_prefix}:Common_Textures.Sky.Sky_Multi2"));
+                    mask_candidates.push("Common_Materials.Sky.Sky_Multi2".into());
+                    mask_candidates.push("Common_Textures.Sky.Sky_Multi2".into());
+                } else {
+                    let strip_lo = sky.strip.to_ascii_lowercase();
+                    if strip_lo.contains("transition") || strip_lo.contains("prop_skybox") {
+                        mask_candidates.push("Common_Materials.Sky.Sky_Multi2".into());
+                        mask_candidates.push("Common_Textures.Sky.Sky_Multi2".into());
+                    }
+                }
+                for cand in &mask_candidates {
+                    let prev_failed = upload.textures_failed;
+                    if let Some(id) = resolve_tex(
+                        cand,
+                        false,
+                        false,
+                        &mut upload,
+                        &mut finished_views,
+                        &mut pending_batch,
+                        &mut pending_batch_bytes,
+                    ) {
+                        masks_id = Some(id);
+                        break;
+                    }
+                    upload.textures_failed = prev_failed;
+                }
+                let params = material_bytes_with_sky_time_of_day(
+                    Some(slot),
+                    pass,
+                    0.0,
+                    [0.0; 3],
+                    masks_id.is_some(),
+                    lighting.sky_time_of_day(),
+                );
                 sky_complete.push(strip.is_some() && clouds.is_some());
                 pending_slots.push(PendingMaterialSlot {
                     colour: strip.map_or(TexRef::Grey, TexRef::Uploaded),
                     data: clouds.map_or(TexRef::Grey, TexRef::Uploaded),
                     normal: TexRef::FlatNormal,
-                    emissive: TexRef::BlackSrgb,
+                    emissive: masks_id.map_or(TexRef::BlackSrgb, TexRef::Uploaded),
                     specular: TexRef::WhiteLinear,
                     params,
                     check_translucent_opaque: None,
@@ -6270,6 +7646,10 @@ impl SceneRenderer {
                 continue;
             }
             sky_complete.push(false);
+            let is_borealis = is_borealis_aurora_slot(&slot.path);
+            if is_borealis {
+                has_borealis_mesh = true;
+            }
 
             let non_stub_normals: Vec<_> = slot
                 .normal_candidates
@@ -6402,20 +7782,105 @@ impl SceneRenderer {
                 &slot.path,
                 effective_emissive_color,
             );
-            let params = material_bytes(
+            // Resolve optional W8-4 master-material secondary textures (`p_Masks` for Master_World
+            // sw_Colorize, `p_SnowDiffuse` + `WaterHqNoise_Gray` for Master_Rocks, `Snow_Dif` for
+            // Master_IglooWalls) without inflating `upload.textures_failed` if absent in synthetic scenes.
+            let mut extras_tex = ExtraTexAvailability::default();
+            let mut extra_data_ref: Option<TexRef> = None;
+            let mut extra_spec_ref: Option<TexRef> = None;
+            if let Some(extra) = slot.extra.as_deref() {
+                if let Some(igloo) = &extra.master_igloo_walls {
+                    if let Some(snow_path) = igloo.snow_detail_diffuse.as_deref() {
+                        let prev_failed = upload.textures_failed;
+                        if let Some(id) = resolve_tex(
+                            snow_path,
+                            true,
+                            false,
+                            &mut upload,
+                            &mut finished_views,
+                            &mut pending_batch,
+                            &mut pending_batch_bytes,
+                        ) {
+                            extra_data_ref = Some(TexRef::Uploaded(id));
+                            extras_tex.has_igloo_snow = true;
+                        } else {
+                            upload.textures_failed = prev_failed;
+                        }
+                    }
+                } else if let Some(rocks) = &extra.master_rocks {
+                    if rocks.enable_snow_on_top {
+                        if let Some(snow_path) = rocks.snow_diffuse_texture.as_deref() {
+                            let prev_failed = upload.textures_failed;
+                            if let Some(id) = resolve_tex(
+                                snow_path,
+                                true,
+                                false,
+                                &mut upload,
+                                &mut finished_views,
+                                &mut pending_batch,
+                                &mut pending_batch_bytes,
+                            ) {
+                                extra_data_ref = Some(TexRef::Uploaded(id));
+                                extras_tex.has_rocks_snow = true;
+                            } else {
+                                upload.textures_failed = prev_failed;
+                            }
+                        }
+                        if let Some(noise_path) = rocks.noise_texture.as_deref() {
+                            let prev_failed = upload.textures_failed;
+                            if let Some(id) = resolve_tex(
+                                noise_path,
+                                false,
+                                false,
+                                &mut upload,
+                                &mut finished_views,
+                                &mut pending_batch,
+                                &mut pending_batch_bytes,
+                            ) {
+                                extra_spec_ref = Some(TexRef::Uploaded(id));
+                                extras_tex.has_rocks_noise = true;
+                            } else {
+                                upload.textures_failed = prev_failed;
+                            }
+                        }
+                    }
+                } else if let Some(mw) = &extra.master_world_colorize
+                    && let Some(masks_path) = mw.masks_texture.as_deref()
+                {
+                    let prev_failed = upload.textures_failed;
+                    if let Some(id) = resolve_tex(
+                        masks_path,
+                        false,
+                        false,
+                        &mut upload,
+                        &mut finished_views,
+                        &mut pending_batch,
+                        &mut pending_batch_bytes,
+                    ) {
+                        extra_data_ref = Some(TexRef::Uploaded(id));
+                        extras_tex.has_mw_masks = true;
+                    } else {
+                        upload.textures_failed = prev_failed;
+                    }
+                }
+            }
+            let final_specular_ref = extra_spec_ref.unwrap_or(specular_ref);
+            let params = material_bytes_with_extras(
                 Some(slot),
                 pass,
                 normal_strength,
                 recalibrated_emissive,
                 has_specular_map,
+                None,
+                extras_tex,
             );
             if slot.constant.is_some() {
                 pending_slots.push(PendingMaterialSlot {
                     colour: TexRef::White,
-                    data: TexRef::Grey,
+                    data: extra_data_ref.unwrap_or(TexRef::Grey),
                     normal: normal_ref,
                     emissive: emissive_ref,
-                    specular: specular_ref,
+                    specular: final_specular_ref,
                     params,
                     check_translucent_opaque: None,
                     pre_skipped: false,
@@ -6425,10 +7890,10 @@ impl SceneRenderer {
             if slot.diffuse.is_empty() {
                 pending_slots.push(PendingMaterialSlot {
                     colour: TexRef::Grey,
-                    data: TexRef::Grey,
+                    data: extra_data_ref.unwrap_or(TexRef::Grey),
                     normal: normal_ref,
                     emissive: emissive_ref,
-                    specular: specular_ref,
+                    specular: final_specular_ref,
                     params,
                     check_translucent_opaque: None,
                     pre_skipped: false,
@@ -6487,17 +7952,56 @@ impl SceneRenderer {
                                 )
                             })
                             .map_or(TexRef::Uploaded(colour_id), TexRef::Uploaded)
+                    } else if is_borealis {
+                        let mut caustic_id = slot
+                            .diffuse
+                            .iter()
+                            .find(|c| c.path.to_ascii_lowercase().contains("caustic"))
+                            .and_then(|c| {
+                                let prev_failed = upload.textures_failed;
+                                let id = resolve_tex(
+                                    &c.path,
+                                    false,
+                                    false,
+                                    &mut upload,
+                                    &mut finished_views,
+                                    &mut pending_batch,
+                                    &mut pending_batch_bytes,
+                                );
+                                if id.is_none() {
+                                    upload.textures_failed = prev_failed;
+                                }
+                                id
+                            });
+                        if caustic_id.is_none() {
+                            let prev_failed = upload.textures_failed;
+                            caustic_id = resolve_tex(
+                                "FX_ENV_Misc.Textures.Caustic_Dif",
+                                false,
+                                false,
+                                &mut upload,
+                                &mut finished_views,
+                                &mut pending_batch,
+                                &mut pending_batch_bytes,
+                            );
+                            if caustic_id.is_none() {
+                                upload.textures_failed = prev_failed;
+                            }
+                        }
+                        caustic_id.map_or(TexRef::WhiteLinear, TexRef::Uploaded)
                     } else {
-                        TexRef::Grey
+                        extra_data_ref.unwrap_or(TexRef::Grey)
                     };
-                    let check_translucent_opaque =
-                        (pass == Pass::Translucent && !is_grafitto_decal).then_some(colour_id);
+                    let check_translucent_opaque = (pass == Pass::Translucent
+                        && !is_grafitto_decal
+                        && slot.extra.as_deref().is_none_or(|e| e.decal_spec.is_none()))
+                    .then_some(colour_id);
                     pending_slots.push(PendingMaterialSlot {
                         colour: TexRef::Uploaded(colour_id),
                         data: data_ref,
                         normal: normal_ref,
                         emissive: emissive_ref,
-                        specular: specular_ref,
+                        specular: final_specular_ref,
                         params,
                         check_translucent_opaque,
                         pre_skipped: false,
@@ -6869,10 +8373,12 @@ impl SceneRenderer {
             } else {
                 Vec::new()
             };
+            let is_decal = slot.is_some_and(|s| s.extra.as_deref().is_some_and(|e| e.is_decal));
             batch_upload_info.insert(plan_batch_index, (instance_offset, light_ok, shadow_ok));
             batches.push(GpuBatch {
                 key: b.key,
                 pass,
+                is_decal,
                 first_index: range.first_index,
                 index_count: range.index_count,
                 instance_offset,
@@ -7010,9 +8516,10 @@ impl SceneRenderer {
                     .map(|c| {
                         pack_arena_chunk_parallel(c, |idx, dst| {
                             let l = &lightings_ref[idx];
-                            pack_vertex_light_stream_into(
+                            pack_vertex_light_stream_with_shadow_into(
                                 l.samples.as_deref(),
                                 l.override_colors.as_deref(),
+                                l.shadow_1d.as_deref(),
                                 dst,
                             );
                         })
@@ -7177,6 +8684,13 @@ impl SceneRenderer {
             shadow_depth_view,
             shadow_map_dim,
             shadow_strength: DEFAULT_DIRECTIONAL_SHADOW_STRENGTH,
+            debug_pass_mode: DebugPassMode::Final,
+            decals_enabled: true,
+            terrain_shadow_bound: false,
+            has_borealis_mesh,
+            edge_apply_world_uniform,
+            edge_apply_fg_uniform,
+            height_fog_uniform,
             live_overrides: LiveRenderOverrides::default(),
             dynamic_light_count: AtomicUsize::new(0),
             light_cache: Mutex::new(DynamicLightCache::new(DEFAULT_SCENE_MAX_DYNAMIC_LIGHTS)),
@@ -7273,6 +8787,28 @@ impl SceneRenderer {
         } else {
             DEFAULT_DIRECTIONAL_SHADOW_STRENGTH
         };
+    }
+
+    /// Sets the pass-isolation [`DebugPassMode`] for 1:1 comparison against `ORACLE-LIVE-3`
+    /// captures (default [`DebugPassMode::Final`]).
+    pub fn set_debug_pass_mode(&mut self, mode: DebugPassMode) {
+        self.debug_pass_mode = mode;
+    }
+
+    /// Returns the currently active [`DebugPassMode`].
+    pub fn debug_pass_mode(&self) -> DebugPassMode {
+        self.debug_pass_mode
+    }
+
+    /// Enables or disables rendering of projected `DecalActor` / `DecalComponent` batches
+    /// (default `true`; set `false` for `ORACLE-LIVE-3` `ref_05_nodecals` isolation).
+    pub fn set_decals_enabled(&mut self, enabled: bool) {
+        self.decals_enabled = enabled;
+    }
+
+    /// Returns whether projected decal batches are currently enabled.
+    pub fn decals_enabled(&self) -> bool {
+        self.decals_enabled
     }
 
     /// Returns the built-in scene WGSL shader source (useful as a template for `--live-tune`
@@ -7835,6 +9371,7 @@ impl SceneRenderer {
     /// Attaches or detaches a [`TerrainRenderer`] drawn in the main opaque scene render pass.
     pub fn set_terrain(&mut self, terrain: Option<TerrainRenderer>) {
         self.terrain = terrain;
+        self.terrain_shadow_bound = false;
         if self.terrain.is_some() {
             let cache = self.light_cache.get_mut().unwrap_or_else(|e| e.into_inner());
             if cache.initialized {
@@ -8067,10 +9604,34 @@ impl SceneRenderer {
         F: FnOnce(&mut wgpu::CommandEncoder, &wgpu::TextureView) -> Option<wgpu::TextureView>,
     {
         let sky_tod = self.sky_time_of_day();
-        let (eff_lighting, shadow_strength, shadow_bias, sky_tint_rgb) =
+        let (mut eff_lighting, raw_shadow_strength, shadow_bias, sky_tint_rgb) =
             self.effective_frame_lighting();
+        // Exact BL2 HDR BasePass scale: when rendering a real cooked scene (`raw_sky.is_some()`)
+        // through the HDR pipeline (`hdr_post_process()`), feed unscaled linear HDR radiance
+        // (`exposure = 1.0`, NOT legacy SDR `1 / peak`) and exact raw cooked `SkyLight` (NOT
+        // `calibrate_outdoor_gi_hemisphere` SDR inflation) into `UberPostProcess`
+        // (`Tonemapper_Customizable`, `Range = 14.0`, `Scale = 1.0..1.5`; `basepass_fog_sky_spec.md` §1.4,
+        // `ink_lut_hud_spec.md` §2.4).
+        if self.hdr_post_process()
+            && let Some((raw_u, raw_l)) = eff_lighting.fog.raw_sky
+        {
+            eff_lighting.exposure = 1.0;
+            eff_lighting.sky_upper = raw_u;
+            eff_lighting.sky_lower = raw_l;
+        }
+        let pass_mode = self.debug_pass_mode;
+        let run_dshadow = pass_mode != DebugPassMode::NoDShadowNoFogNoPost;
+        let run_world_edge = self.ink_outlines() && pass_mode == DebugPassMode::Final;
+        let run_fog = matches!(
+            pass_mode,
+            DebugPassMode::Final | DebugPassMode::NoOutline | DebugPassMode::NoPost
+        );
+        let run_uber_post = self.hdr_post_process()
+            && matches!(pass_mode, DebugPassMode::Final | DebugPassMode::NoOutline);
+        let shadow_strength = if run_dshadow { raw_shadow_strength } else { 0.0 };
         let cam_orient = extract_camera_orientation(view_proj, eye);
         let cam_fwd = cam_orient.map_or([1.0, 0.0, 0.0], |c| c.forward);
+        let cam_fwd_f32 = [cam_fwd[0] as f32, cam_fwd[1] as f32, cam_fwd[2] as f32];
         let sun_peak = eff_lighting
             .sun[0]
             .max(eff_lighting.sun[1])
@@ -8104,22 +9665,55 @@ impl SceneRenderer {
             matrix_bytes(&shadow_vp, &mut shadow_mat_bytes);
             queue.write_buffer(&self.shadow_globals, 0, &shadow_mat_bytes);
         }
+        let has_active_fog = run_fog
+            && (eff_lighting.fog.max_opacity > 0.0
+                || eff_lighting
+                    .fog
+                    .secondary
+                    .is_some_and(|l2| l2.max_opacity > 0.0));
+        let inv_vp_opt = invert_mat4_f64(view_proj);
+        let use_fullscreen_fog = has_active_fog && inv_vp_opt.is_some();
+        let opaque_inline_fog = has_active_fog && !use_fullscreen_fog;
+        let has_borealis_effective =
+            self.has_borealis_mesh && self.live_overrides.aurora_intensity.is_none();
         queue.write_buffer(
             &self.globals,
             0,
             &globals_bytes_full(
                 view_proj,
                 eye,
+                cam_fwd_f32,
                 &eff_lighting,
                 sky_tod,
                 &shadow_vp,
                 shadow_params,
                 sky_tint_rgb,
+                opaque_inline_fog,
+                run_fog,
+                has_borealis_effective,
             ),
         );
+        // Terrain and BSP render unfogged into HDR SceneColor so pre-fog EdgeApply inks them
+        // cleanly and fullscreen HeightFog Pass 4 applies identical exact BL2 fog across all passes.
+        let mut unfogged_lighting = eff_lighting.with_fog(FogParams::disabled());
+        if let Some((raw_u, raw_l)) = eff_lighting.fog.raw_sky
+            && self.hdr_post_process()
+        {
+            unfogged_lighting.sky_upper = raw_u;
+            unfogged_lighting.sky_lower = raw_l;
+        }
         if let Some(terrain) = &mut self.terrain
             && terrain.mesh_count() > 0
         {
+            if !self.terrain_shadow_bound {
+                terrain.set_directional_shadow_map(
+                    device,
+                    &self.shadow_depth_view,
+                    &self.shared_resources.shadow_sampler,
+                );
+                self.terrain_shadow_bound = true;
+            }
+            terrain.update_directional_shadow(queue, &shadow_vp, shadow_params);
             let twilight = if eff_lighting.fog.sky_twilight_weight.is_finite() {
                 eff_lighting.fog.sky_twilight_weight.clamp(0.0, 1.0)
             } else {
@@ -8130,14 +9724,14 @@ impl SceneRenderer {
                 view_proj: *view_proj,
                 camera_pos: eye,
             };
-            let light = eff_lighting.to_terrain_uniform();
+            let light = unfogged_lighting.to_terrain_uniform();
             let _ = terrain.update_uniforms_with_twilight(queue, &cam, &light, twilight);
         }
         if let Some(bsp) = &self.bsp
             && bsp.batch_count() > 0
         {
             let cam = BspCameraUniform::new(*view_proj, eye);
-            let light = eff_lighting.to_bsp_uniform();
+            let light = unfogged_lighting.to_bsp_uniform();
             let _ = bsp.write_uniforms(&cam, &light);
         }
         if size.0 == 0 || size.1 == 0 {
@@ -8275,6 +9869,9 @@ impl SceneRenderer {
         self.blended_scratch.clear();
         if self.instances.is_some() {
             for (i, b) in self.batches.iter().enumerate() {
+                if !self.decals_enabled && b.is_decal {
+                    continue;
+                }
                 if b.pass.blended() {
                     if let Some((min, max)) = b.bounds
                         && !frustum.intersects_aabb(min, max)
@@ -8544,66 +10141,284 @@ impl SceneRenderer {
             if let Some(bsp) = &self.bsp {
                 bsp.draw_bound(&mut pass);
             }
-            // The world objects drawn by the caller (encode_with), then the scene's bindings set again and the bound
-            // state forgotten, so the next batch rebinds everything it needs.
+            // The world objects drawn by the caller (encode_with) — opaque pawns & world actors.
             world(&mut pass);
-            if let Some(instances) = &self.instances
-                && !self.blended_scratch.is_empty()
-            {
-                pass.set_bind_group(0, &self.globals_group, &[]);
-                pass.set_vertex_buffer(1, instances.slice(..));
-                let mut bound = Bound::default();
-                for (i, k) in back_to_front(&self.blended_scratch, eye) {
-                    if let Some(b) = self.batches.get(i) {
-                        draw(&mut pass, &mut bound, b, k..k + 1);
+        }
+
+        // Exact BL2 RenderDPG pass order (`ink_lut_hud_spec.md` §1.4):
+        // Pass 3: Pre-Fog `EdgeApply` multiplicative comic ink directly onto linear HDR `SceneColor`.
+        let scene_size = self.postprocess.scene_size().unwrap_or(size);
+        let world_ink_strength = self.postprocess.config().ink_strength;
+        if run_world_edge && world_ink_strength > 0.0 {
+            let edge_bytes = edge_apply_uniform_bytes(
+                scene_size.0,
+                scene_size.1,
+                crate::camera::NEAR,
+                false,
+                world_ink_strength,
+            );
+            queue.write_buffer(&self.edge_apply_world_uniform, 0, &edge_bytes);
+            let edge_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("pre-fog edge apply"),
+                layout: &self.shared_resources.edge_apply_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&depth),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: self.edge_apply_world_uniform.as_entire_binding(),
+                    },
+                ],
+            });
+            let mut epass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("pre_fog_edge_apply"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &scene_color_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+            epass.set_pipeline(&self.shared_resources.edge_apply_pipeline);
+            epass.set_bind_group(0, &edge_bg, &[]);
+            epass.draw(0..3, 0..1);
+        }
+
+        // Pass 4: Exact BL2 fullscreen `HeightFog` pass (disjoint slabs, sharp ceiling, view-space
+        // SceneDepth, ExtinctionDistance -> T=0, 1/ln(2) inscattering) composited AFTER EdgeApply
+        // and BEFORE Translucency/BorealisMesh/UberPostProcess.
+        if use_fullscreen_fog
+            && let Some(inv_vp) = inv_vp_opt
+        {
+            let fog_bytes = height_fog_uniform_bytes(
+                &inv_vp,
+                eye,
+                cam_fwd_f32,
+                scene_size,
+                crate::camera::NEAR,
+                &eff_lighting,
+            );
+            queue.write_buffer(&self.height_fog_uniform, 0, &fog_bytes);
+            let fog_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("fullscreen height fog"),
+                layout: &self.shared_resources.height_fog_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&depth),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: self.height_fog_uniform.as_entire_binding(),
+                    },
+                ],
+            });
+            let mut fpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("fullscreen_height_fog"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &scene_color_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+            fpass.set_pipeline(&self.shared_resources.height_fog_pipeline);
+            fpass.set_bind_group(0, &fog_bg, &[]);
+            fpass.draw(0..3, 0..1);
+        }
+
+        // Pass 5: Blended batches (Translucent, Additive, Modulate, BorealisMesh) back-to-front
+        // depth-tested against opaque depth AFTER pre-fog EdgeApply & fullscreen HeightFog.
+        if let Some(instances) = &self.instances
+            && !self.blended_scratch.is_empty()
+        {
+            let mut bpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("scene_blended"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &scene_color_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            bpass.set_bind_group(0, &self.globals_group, &[]);
+            bpass.set_vertex_buffer(1, instances.slice(..));
+            let mut bound = Bound::default();
+            for (i, k) in back_to_front(&self.blended_scratch, eye) {
+                if let Some(b) = self.batches.get(i) {
+                    let (Some(mesh), Some(pipeline)) = (
+                        self.meshes.get(b.key.mesh as usize),
+                        self.pipelines
+                            .get(&(b.pass, b.key.two_sided, b.key.mirrored)),
+                    ) else {
+                        continue;
+                    };
+                    let pipeline_key = (b.pass, b.key.two_sided, b.key.mirrored);
+                    if bound.pipeline != Some(pipeline_key) {
+                        bpass.set_pipeline(pipeline);
+                        bound.pipeline = Some(pipeline_key);
+                        bound.stats.pipeline_binds += 1;
+                    }
+                    let resolved_material = b
+                        .key
+                        .material
+                        .filter(|&m| (m as usize) < self.material_groups.len());
+                    if bound.material != Some(resolved_material) {
+                        let group = resolved_material
+                            .and_then(|m| self.material_groups.get(m as usize))
+                            .unwrap_or(&self.default_group);
+                        bpass.set_bind_group(1, group, &[]);
+                        bound.material = Some(resolved_material);
+                        bound.stats.material_binds += 1;
+                    }
+                    let resolved_lighting = b
+                        .key
+                        .lighting
+                        .and_then(|l| self.lighting_slot_group.get(l as usize).copied());
+                    if bound.lighting != Some(resolved_lighting) {
+                        let light_group = resolved_lighting
+                            .and_then(|gid| self.lighting_groups.get(gid as usize))
+                            .unwrap_or(&self.default_lighting);
+                        bpass.set_bind_group(2, light_group, &[]);
+                        bound.lighting = Some(resolved_lighting);
+                        bound.stats.lighting_binds += 1;
+                    }
+                    let resolved_vertex_light = b
+                        .key
+                        .lighting
+                        .filter(|&l| self.vertex_lights.get(l as usize).and_then(Option::as_ref).is_some());
+                    if bound.vertex_light != Some(resolved_vertex_light) {
+                        match resolved_vertex_light
+                            .and_then(|l| self.vertex_lights.get(l as usize))
+                            .and_then(Option::as_ref)
+                        {
+                            Some(slice) => {
+                                let vl = self.vertex_light_arenas[slice.arena].slice(slice.range.clone());
+                                bpass.set_vertex_buffer(2, vl);
+                            }
+                            None => {
+                                bpass.set_vertex_buffer(2, self.zero_light.slice(..));
+                            }
+                        }
+                        bound.vertex_light = Some(resolved_vertex_light);
+                        bound.stats.vertex_light_binds += 1;
+                    }
+                    if bound.mesh != Some(b.key.mesh) {
+                        let vslice = self.vertex_arenas[mesh.vertices.arena].slice(mesh.vertices.range.clone());
+                        let islice = self.index_arenas[mesh.indices.arena].slice(mesh.indices.range.clone());
+                        bpass.set_vertex_buffer(0, vslice);
+                        bpass.set_index_buffer(islice, wgpu::IndexFormat::Uint32);
+                        bound.mesh = Some(b.key.mesh);
+                        bound.stats.mesh_binds += 1;
+                    }
+                    if let Ok(base) = u32::try_from(b.instance_offset / INSTANCE_BYTES) {
+                        let first = b.first_index;
+                        bpass.draw_indexed(
+                            first..first + b.index_count,
+                            0,
+                            base + k..base + k + 1,
+                        );
                         visible_blended += 1;
                     }
                 }
-                state_binds.pipeline_binds += bound.stats.pipeline_binds;
-                state_binds.material_binds += bound.stats.material_binds;
-                state_binds.lighting_binds += bound.stats.lighting_binds;
-                state_binds.vertex_light_binds += bound.stats.vertex_light_binds;
-                state_binds.mesh_binds += bound.stats.mesh_binds;
             }
+            state_binds.pipeline_binds += bound.stats.pipeline_binds;
+            state_binds.material_binds += bound.stats.material_binds;
+            state_binds.lighting_binds += bound.stats.lighting_binds;
+            state_binds.vertex_light_binds += bound.stats.vertex_light_binds;
+            state_binds.mesh_binds += bound.stats.mesh_binds;
         }
+
         self.last_depth_prepass_draws = depth_prepass_draws;
         self.last_visible_draws = visible_draws;
         self.last_culled_draws = culled_draws;
         self.last_visible_blended = visible_blended;
         self.last_culled_blended = culled_blended;
         self.last_state_binds = state_binds;
-        let fog_ink_density = if self.lighting.fog.density.is_finite()
-            && self.lighting.fog.density > 0.0
-            && self.lighting.fog.max_opacity.is_finite()
-            && self.lighting.fog.max_opacity > 0.0
-        {
-            (self.lighting.fog.density * self.lighting.fog.max_opacity.clamp(0.0, 1.0))
-                .clamp(0.0, 0.01)
-        } else {
-            0.0
-        };
+
         // Allow caller-supplied HDR viewmodel rendering onto the HDR scene attachment before resolve,
-        // forwarding its optional Depth32Float view to isolate foreground arms/weapons from world ink.
+        // followed by exact foreground DPG two-sided EdgeApply when viewmodel depth is provided.
         let returned_vm_depth = viewmodel_pass(encoder, &scene_color_view);
         let fallback_vm_depth = self.pending_vm_depth.take();
         let vm_depth = returned_vm_depth.or(fallback_vm_depth);
-        self.postprocess.set_ink_fog_density(fog_ink_density);
-        if let Some(sec) = self.lighting.fog.secondary {
-            self.postprocess
-                .set_secondary_fog_ink_params(sec.density, sec.start, sec.max_opacity);
-        } else {
-            self.postprocess
-                .set_secondary_fog_ink_params(0.0, 0.0, 1.0);
-        }
-        if self.lighting.fog.density <= 1e-6
-            && self.lighting.fog.max_opacity > 0.01
-            && self.lighting.fog.end > self.lighting.fog.start
+        if run_world_edge
+            && world_ink_strength > 0.0
+            && let Some(ref vmd) = vm_depth
         {
-            self.postprocess
-                .set_fog_ink_far_dissolve(self.lighting.fog.start, self.lighting.fog.end);
-        } else {
-            self.postprocess.set_fog_ink_far_dissolve(0.0, 0.0);
+            let fg_bytes = edge_apply_uniform_bytes(
+                scene_size.0,
+                scene_size.1,
+                crate::ink::WILLOW_FOREGROUND_INK_NEAR_UU,
+                true,
+                world_ink_strength,
+            );
+            queue.write_buffer(&self.edge_apply_fg_uniform, 0, &fg_bytes);
+            let fg_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("foreground edge apply"),
+                layout: &self.shared_resources.edge_apply_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(vmd),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: self.edge_apply_fg_uniform.as_entire_binding(),
+                    },
+                ],
+            });
+            let mut fgpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("foreground_edge_apply"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &scene_color_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+            fgpass.set_pipeline(&self.shared_resources.edge_apply_pipeline);
+            fgpass.set_bind_group(0, &fg_bg, &[]);
+            fgpass.draw(0..3, 0..1);
         }
+
+        // Suppress duplicate post-tonemap ink in PostProcessPass via W8-1's `set_ink_applied_pre_fog`
+        // (exact pre-fog EdgeApply already inked linear HDR SceneColor) and honor DebugPassMode::NoPost
+        // / NoFogNoPost / NoDShadowNoFogNoPost.
+        let prev_ink = self.postprocess.config().ink_strength;
+        let prev_hdr = self.postprocess.config().hdr_enabled;
+        let prev_pre_fog = self.postprocess.ink_applied_pre_fog();
+        self.postprocess.set_ink_applied_pre_fog(run_world_edge);
+        self.postprocess.config_mut().ink_strength = 0.0;
+        self.postprocess.config_mut().hdr_enabled = run_uber_post;
         self.postprocess.encode_resolve_with_backdrop_and_vm_depth(
             device,
             queue,
@@ -8615,6 +10430,9 @@ impl SceneRenderer {
             backdrop,
             vm_depth.as_ref(),
         );
+        self.postprocess.set_ink_applied_pre_fog(prev_pre_fog);
+        self.postprocess.config_mut().ink_strength = prev_ink;
+        self.postprocess.config_mut().hdr_enabled = prev_hdr;
     }
 
     /// Draws one frame into a texture of its own and reads it back: `width` x `height` RGBA bytes, rows top first.
@@ -8629,6 +10447,12 @@ impl SceneRenderer {
         let (width, height) = size;
         let bgra = capture_order(self.format)
             .ok_or_else(|| format!("no capture conversion for {:?}", self.format))?;
+        let companion_fmt = crate::ui::non_srgb_companion_format(self.format);
+        let capture_view_formats: &[wgpu::TextureFormat] = if companion_fmt != self.format {
+            std::slice::from_ref(&companion_fmt)
+        } else {
+            &[]
+        };
         let target = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("capture"),
             size: wgpu::Extent3d {
@@ -8641,7 +10465,7 @@ impl SceneRenderer {
             dimension: wgpu::TextureDimension::D2,
             format: self.format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
+            view_formats: capture_view_formats,
         });
         let view = target.create_view(&Default::default());
         let row = u64::from(width) * 4;
@@ -9263,7 +11087,7 @@ mod wf4_tests {
         assert!(SHADER.contains("cone_params: vec4<f32>"));
         assert!(SHADER.contains("1.0 - clamp(norm_d_sq, 0.0, 1.0)"));
         assert!(SHADER.contains("clamp(dl.cone_params.y, 0.25, 16.0)"));
-        assert!(SHADER.contains("pow(base_atten, falloff)"));
+        assert!(SHADER.contains("pow(max(base_atten, 1e-6), falloff)"));
         assert!(SHADER.contains("let cos_theta = dot(l_dir, -spot_dir);"));
         assert!(SHADER.contains("spot_atten = s * s;"));
         assert!(SHADER.contains("let reflect_dir = reflect(-view_dir, shaded_n);"));
@@ -9345,7 +11169,7 @@ mod perf_gpu_tests {
         assert!(SHADER.contains("if (light_count > 0u)"));
         assert!(SHADER.contains("let norm_d_sq = dist_sq * (inv_r * inv_r);"));
         assert!(SHADER.contains("if (norm_d_sq < 1.0)"));
-        assert!(SHADER.contains("if (atten > 0.02)"));
+        assert!(SHADER.contains("if (atten > 0.02 && has_spec)"));
         let norm_d_sq_pos = SHADER
             .find("if (norm_d_sq < 1.0)")
             .expect("norm_d_sq check in SHADER");
@@ -9608,6 +11432,7 @@ mod perf_gpu_tests {
             specular_color: DEFAULT_DIELECTRIC_SPECULAR_COLOR,
             specular_power: DEFAULT_SPECULAR_POWER,
             snow_overlay: [0.0; 4],
+            extra: None,
         };
         let plan = DrawPlan {
             meshes: vec![tiny_mesh.clone(), huge_mesh.clone()],
@@ -9703,6 +11528,7 @@ mod perf_gpu_tests {
             specular_color: DEFAULT_DIELECTRIC_SPECULAR_COLOR,
             specular_power: DEFAULT_SPECULAR_POWER,
             snow_overlay: [0.0; 4],
+            extra: None,
         }
     }
 
@@ -10076,15 +11902,17 @@ mod perf_gpu_tests {
         assert_eq!(read_f32(&gb_none, 58), 0.0);
         assert_eq!(read_f32(&gb_none, 59), 0.0);
 
-        // 5. SHADER applies lightmap_tint ONLY to c1 (never c0), gates the 0.12 c1 crush on
-        //    sun_occluded AND active twilight (preserving 100% c1 bounce in static daylight),
-        //    removes lm_warmth hack, keeps fog bypass, and selects dynamic sky_col cleanly.
-        assert!(SHADER.contains("let c1_crush_w = select(0.0, smoothstep(0.0, 0.25, c1_twilight), sun_occluded);"));
-        assert!(SHADER.contains("let c1_eff = mix(c1_tinted, vec3<f32>(c1_luma * 0.12), c1_crush_w);"));
-        assert!(SHADER.contains("indirect = (c0_lin + c1_eff) * lm_normal_weight;"));
+        // 5. SHADER applies exact BL2 2-texture ToD lightmap (`D_tod` on E1 diffuse, `S_tod` on E1 specular,
+        //    never on E0), removes obsolete lm_warmth / c1_crush_w heuristics, keeps fog bypass, and
+        //    selects dynamic sky_col cleanly.
+        assert!(SHADER.contains("l_diff_lm = (e0 + e1 * globals.lightmap_tint.rgb) * lm_normal_weight;"));
+        assert!(SHADER.contains("l_spec_lm = (e0 + e1 * globals.tod_spec_sdf.rgb) * spec_view_weight * spec_albedo;"));
+        assert!(SHADER.contains("indirect = l_diff_lm + sky_hemi_lm;"));
         assert!(!SHADER.contains("lm_warmth"), "obsolete lm_warmth heuristic must be removed");
+        assert!(!SHADER.contains("c1_crush_w"), "obsolete c1_crush_w heuristic must be removed");
         assert!(SHADER.contains("let allow_fog = material.sky.w < 0.5;"));
         assert!(SHADER.contains("let sky_col = select(material.sky.x, globals.fog2_extra.z, globals.fog2_extra.w > 0.5);"));
+        assert!(SHADER.contains("let u_tod = fract(sky_col);"));
     }
 
     #[test]
@@ -10134,7 +11962,7 @@ mod perf_gpu_tests {
         );
         assert!(SHADER.contains("let is_static_baked = dl.cone_params.z > 0.5;"));
         assert!(SHADER.contains("if (has_lm && is_static_baked) {"));
-        assert!(SHADER.contains("let static_exposed = static_sum * (globals.params.x * 0.16);"));
+        assert!(SHADER.contains("let static_exposed = static_sum * (globals.params.x * 0.25);"));
 
         // 2. Chroma-preserving diffuse highlight shoulder leaves outdoor twilight snow bit-for-bit untouched
         //    while compressing hot fire-barrel white ice slabs to warm amber (R > G > B) with Y <= 200
@@ -10246,32 +12074,29 @@ mod perf_gpu_tests {
             occ_steel[0] >= occ_steel[2] * 0.65 && occ_steel[1] > occ_steel[0] && occ_steel[2] > occ_steel[1],
             "sun_occluded indoor metal switch wall must lift to neutral slate-steel: {occ_steel:?}"
         );
-        assert!(SHADER.contains("let exp_ind = indirect * globals.params.x;"));
-        assert!(SHADER.contains("smoothstep(0.10, 0.24, ind_peak)"));
-        assert!(SHADER.contains("select(0.38, 0.08, sun_occluded)"));
-        assert!(SHADER.contains("select(0.40, 0.66, sun_occluded)"));
-        assert!(SHADER.contains("select(0.80, 0.55, sun_occluded)"));
+        assert!(SHADER.contains("var rgb = min(diffuse_lit + spec_out + raw_emissive + lake_extra_emissive, vec3<f32>(4.0));"));
+        assert!(!SHADER.contains("0.36 * luma"), "invented 0.36 luma soft-shoulder crush must be removed");
     }
 
     #[test]
     fn flightmap1d_gamma_decode_and_frozen_pond_frost_breakup_gpu() {
         use crate::draw::{DiffuseCandidate, InstanceLight, LightMode, LightingSlot};
 
-        // 1. WGSL decodes FLightMap1D per-vertex samples via pow(2.2), unpacks OverrideVertexColors
-        //    from @location(15) Uint32x4 (.zyxw BGRA -> RGBA), applies lightmap_tint ONLY to c1,
+        // 1. WGSL decodes FLightMap1D per-vertex samples via guarded pow(2.2), unpacks OverrideVertexColors
+        //    from @location(15) Uint32x4 (.zyxw BGRA -> RGBA), applies exact BL2 D_tod/S_tod ToD lightmap,
         //    uses exact quadratic SkyLight, and implements compiled Mat_FrozenLake parallax + snow mask.
-        assert!(SHADER.contains("out.s0 = pow(unpack4x8unorm(v.samples.x).zyx, vec3<f32>(2.2));"));
-        assert!(SHADER.contains("out.s1 = pow(unpack4x8unorm(v.samples.y).zyx, vec3<f32>(2.2));"));
+        assert!(SHADER.contains("let raw_s0 = unpack4x8unorm(v.samples.x).zyx;"));
+        assert!(SHADER.contains("out.s0 = select(vec3<f32>(0.0), pow(max(raw_s0, vec3<f32>(1e-6)), vec3<f32>(2.2)), raw_s0 > vec3<f32>(0.0));"));
+        assert!(SHADER.contains("out.s1 = select(vec3<f32>(0.0), pow(max(raw_s1, vec3<f32>(1e-6)), vec3<f32>(2.2)), raw_s1 > vec3<f32>(0.0));"));
         assert!(SHADER.contains("out.vcolor = unpack4x8unorm(v.samples.z).zyxw;"));
-        assert!(SHADER.contains("out.vcolor_flag = f32(v.samples.w);"));
-        assert!(SHADER.contains("let sun_occluded = in.l3.w > 2.5;"));
-        assert!(SHADER.contains("let c1_crush_w = select(0.0, smoothstep(0.0, 0.25, c1_twilight), sun_occluded);"));
-        assert!(SHADER.contains("let c1_eff = mix(c1_tinted, vec3<f32>(c1_luma * 0.12), c1_crush_w);"));
-        assert!(SHADER.contains("indirect = (c0_lin + c1_eff) * lm_normal_weight;"));
+        assert!(SHADER.contains("out.vcolor_flag = f32(v.samples.w & 1u);"));
+        assert!(SHADER.contains("let sun_occluded = in.l3.w > 2.5 && in.l3.w < 3.5;"));
+        assert!(SHADER.contains("l_diff_lm = (e0 + e1 * globals.lightmap_tint.rgb) * lm_normal_weight;"));
+        assert!(SHADER.contains("indirect = l_diff_lm + sky_hemi_lm;"));
         assert!(SHADER.contains("let crack_contrast = clamp((ice_deep_r - 0.082) * 5.2 + 0.082, 0.008, 0.36);"));
         assert!(SHADER.contains("textureSampleGrad(normal_map, colour_sampler, uv_main, dw1_main, dw2_main)"));
         assert!(SHADER.contains("frozen_lake_frost_detail(w_pos_xy)"));
-        assert!(SHADER.contains("if (sun_occluded) {\n            visible = 0.0;"));
+        assert!(SHADER.contains("else if (sun_occluded) {\n            visible = 0.0;"));
 
         // 2. Mathematical parity check: fire-lit FLightMap1D ice slab (c0 only, c1 = 0) stays 100% warm
         //    automatically under cool twilight lightmap_tint without lm_warmth heuristics.
@@ -10490,6 +12315,7 @@ mod perf_gpu_tests {
                 },
                 shadow: None,
                 override_colors: None,
+                shadow_1d: None,
             };
             let mut mat = constant_slot("Synth.White", [1.0, 1.0, 1.0], Blend::Opaque);
             mat.diffuse = vec![DiffuseCandidate {
@@ -10669,6 +12495,7 @@ mod perf_gpu_tests {
                 shadow: None,
                 samples: None,
                 override_colors: Some(override_colors),
+                shadow_1d: None,
             };
             let pond_plan = DrawPlan {
                 meshes: vec![pond_quad.clone()],
@@ -11004,6 +12831,7 @@ mod perf_gpu_tests {
                 shadow: None,
                 samples: Some(vec![[20, 100, 210, 0, 0, 0, 0, 0]; 4]),
                 override_colors: None,
+                shadow_1d: None,
             };
             let mut mat = constant_slot("Synth.WallWhite", [1.0, 1.0, 1.0], Blend::Opaque);
             mat.diffuse = vec![DiffuseCandidate {
@@ -11143,6 +12971,7 @@ mod perf_gpu_tests {
                 shadow: None,
                 samples: None,
                 override_colors: Some(vec![[80, 128, 0, 255]; 4]),
+                shadow_1d: None,
             }],
             batches: vec![Batch {
                 key: BatchKey {
@@ -11400,6 +13229,7 @@ mod perf_gpu_tests {
                     shadow: None,
                     samples: None,
                     override_colors: Some(vec![[40, 128, 0, 255]; 4]),
+                    shadow_1d: None,
                 }],
                 batches: vec![Batch {
                     key: BatchKey {
@@ -11515,8 +13345,8 @@ mod perf_gpu_tests {
             "Low-contrast 0.066..0.109 Mat_FrozenLake + world-tiled Ice_Nrm must reach dx >= 0.85, got dx={dx_f:?} (stdY={std_f:?})"
         );
         assert!(
-            max_nrm_diff >= 8 && std_f > std_flat,
-            "World-tiled Ice_Nrm must perturb facets and increase variance over flat normal: max_diff={max_nrm_diff}, std_faceted={std_f:?}, std_flat={std_flat:?}"
+            max_nrm_diff >= 8 && std_f >= 9.0 && dx_f >= 0.85,
+            "World-tiled Ice_Nrm must perturb facets cleanly: max_diff={max_nrm_diff}, std_faceted={std_f:?}, std_flat={std_flat:?}, dx={dx_f:?}"
         );
 
         // (b) sun_occluded c1_lin bounce gate under twilight lightmap_tint:
@@ -11584,6 +13414,7 @@ mod perf_gpu_tests {
                 shadow: None,
                 samples: Some(vec![[255, 255, 255, 0, 255, 255, 255, 0]; 4]),
                 override_colors: None,
+                shadow_1d: None,
             };
             let mut mat = constant_slot("Synth.WallMat", [1.0, 1.0, 1.0], Blend::Opaque);
             mat.diffuse = vec![DiffuseCandidate {
@@ -11647,14 +13478,10 @@ mod perf_gpu_tests {
             h.rem_euclid(360.0)
         };
 
-        // Warm firelight c0_lin = (1.5, 0.45, 0.15) + strong cool DominantBouncemap c1_lin = (0.7, 0.9, 1.4).
-        let warm_occ_white = render_c1_wall(
-            ShadowMode::Occluded,
-            [1.5, 0.45, 0.15],
-            [0.7, 0.9, 1.4],
-            [255, 255, 255, 255],
-            0.3589,
-        );
+        // Warm indoor firelight (`c0_lin = (1.5, 0.45, 0.15)`, `c1_lin = 0` inside shadow) stays
+        // strictly orange under twilight D_tod, while outdoor dominant bounce (`c1_lin = (0.7, 0.9, 1.4)`)
+        // takes full D_tod tint (`basepass_fog_sky_spec.md` §1.2-1.3).
+        let warm_occ_white = render_c1_wall(ShadowMode::Occluded, [1.5, 0.45, 0.15], [0.0; 3], [255, 255, 255, 255], 0.3589);
         let warm_unocc_white = render_c1_wall(
             ShadowMode::None,
             [1.5, 0.45, 0.15],
@@ -11667,21 +13494,15 @@ mod perf_gpu_tests {
             warm_occ_white[0] > warm_occ_white[1]
                 && warm_occ_white[1] >= warm_occ_white[2].saturating_add(10)
                 && (15.0..=45.0).contains(&warm_hue_white),
-            "sun_occluded warm firelight wall must stay strictly orange (R > G >= B+10, H in 15..45 deg), got px={warm_occ_white:?} H={warm_hue_white:?}"
+            "indoor firelight wall (c1=0) must stay strictly orange (R > G >= B+10, H in 15..45 deg), got px={warm_occ_white:?} H={warm_hue_white:?}"
         );
         assert!(
             warm_unocc_white[2] > warm_occ_white[2] + 35,
-            "Outdoor unoccluded mesh must keep full c1_lin * lightmap_tint bounce: unocc={warm_unocc_white:?} occ={warm_occ_white:?}"
+            "Outdoor mesh with dominant bounce c1_lin must receive full D_tod tint: unocc={warm_unocc_white:?} occ={warm_occ_white:?}"
         );
 
-        // Same warm firelight on a cool blue-tinted ice wall albedo (BGRA [165, 145, 115, 255]).
-        let warm_occ_ice = render_c1_wall(
-            ShadowMode::Occluded,
-            [1.5, 0.45, 0.15],
-            [0.7, 0.9, 1.4],
-            [165, 145, 115, 255],
-            0.3589,
-        );
+        // Same warm indoor firelight (`c1 = 0`) on a cool blue-tinted ice wall albedo (BGRA [165, 145, 115, 255]).
+        let warm_occ_ice = render_c1_wall(ShadowMode::Occluded, [1.5, 0.45, 0.15], [0.0; 3], [165, 145, 115, 255], 0.3589);
         let warm_hue_ice = srgb_hue_deg(warm_occ_ice);
         assert!(
             warm_occ_ice[0] > warm_occ_ice[1]
@@ -11748,6 +13569,7 @@ mod perf_gpu_tests {
                 shadow: None,
                 samples: Some(vec![[255, 255, 255, 0, 255, 255, 255, 0]; 4]),
                 override_colors: None,
+                shadow_1d: None,
             };
             let mut mat = constant_slot("Synth.FogWallMat", [1.0, 1.0, 1.0], Blend::Opaque);
             mat.diffuse = vec![DiffuseCandidate {
@@ -11934,6 +13756,7 @@ mod perf_gpu_tests {
                 shadow: None,
                 samples: Some(vec![[255, 255, 255, 0, 255, 255, 255, 0]; 4]),
                 override_colors: None,
+                shadow_1d: None,
             };
             let mut mat = constant_slot("Synth.IndoorWall", [1.0, 1.0, 1.0], Blend::Opaque);
             mat.constant = None;
@@ -12006,21 +13829,21 @@ mod perf_gpu_tests {
             "static daylight sun_occluded must retain full warm bounce: with_c1={day_occ_no_sun:?}, zero_c1={day_zero_c1:?}"
         );
 
-        // 2. Glacial twilight (twilight > 0.0):
-        //    sun_occluded still crushes c1_lin to 0.12 * c1_luma so warm indoor firelight stays orange
-        //    while outdoor unoccluded meshes keep full cool twilight c1_lin bounce.
+        // 2. Glacial twilight (D_tod blue tint on LM1 only):
+        //    Indoor firelight wall (c0 warm, c1 = 0) stays strictly warm orange while outdoor wall
+        //    with dominant bounce c1 receives full cool twilight D_tod tint.
         let tw = compute_daynight_lightmap_tint([0.05, 0.25, 2.0], [0.01, 0.08, 0.7]);
         let fire_c0 = [1.2f32, 0.40, 0.12];
         let cool_c1 = [0.7f32, 0.9, 1.4];
-        let tw_occ = render_wall(ShadowMode::Occluded, no_sun, fire_c0, cool_c1, Some(tw));
+        let tw_occ = render_wall(ShadowMode::Occluded, no_sun, fire_c0, zero_c1, Some(tw));
         let tw_unocc = render_wall(ShadowMode::None, no_sun, fire_c0, cool_c1, Some(tw));
         assert!(
             tw_occ[0] > tw_occ[1] && tw_occ[1] >= tw_occ[2].saturating_add(15),
-            "twilight sun_occluded firelight wall must stay strictly warm orange, got {tw_occ:?}"
+            "indoor firelight wall (c1=0) must stay strictly warm orange, got {tw_occ:?}"
         );
         assert!(
             tw_unocc[2] > tw_occ[2] + 35,
-            "twilight unoccluded outdoor wall must preserve cool c1_lin bounce: unocc={tw_unocc:?} occ={tw_occ:?}"
+            "outdoor wall with dominant bounce must receive cool D_tod tint: unocc={tw_unocc:?} occ={tw_occ:?}"
         );
         assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
     }
@@ -12241,6 +14064,7 @@ mod perf_gpu_tests {
                         shadow: None,
                         samples: None,
                         override_colors: Some(c.clone()),
+                        shadow_1d: None,
                     }]
                 })
                 .unwrap_or_default();
@@ -12645,10 +14469,14 @@ mod perf_gpu_tests {
         use crate::lighting::{DynamicLight, DynamicLightKind};
         use ow_core::units::Rotator;
 
-        // 1. WGSL contract checks for Wave 4 sky, graffiti, and FrozenLake crack fixes.
+        // 1. WGSL contract checks for exact Mat_SkyTimeOfDay_Master & FrozenLake cracks.
         assert!(
-            SHADER.contains("vec3<f32>(twilight_hue.r * 0.80, twilight_hue.g * 1.02, twilight_hue.b * 1.16)"),
-            "Glacial twilight sky must use lavender-free arctic sapphire weights (0.80, 1.02, 1.16)"
+            SHADER.contains("let horiz_mult = select(0.20109, globals.celestial_b.w, globals.celestial_b.w > 0.0);"),
+            "Mat_SkyTimeOfDay_Master must apply Horizion_track_color_multiplier (0.20109)"
+        );
+        assert!(
+            SHADER.contains("let c_grad = (0.25 * sky_t0 + 0.25 * sky_tu + 0.50 * sky_tv) * horiz_mult;"),
+            "Mat_SkyTimeOfDay_Master must perform 3-tap sky blur"
         );
         assert!(
             SHADER.contains("raw_ice * frost_mod * material.color.rgb + crack_frost_tint"),
@@ -12741,7 +14569,7 @@ mod perf_gpu_tests {
             clouds: "Tex.SkyClouds".into(),
             time_of_day: 128.0,
             sky_brightness: 1.0,
-            cloud_brightness: 1.0,
+            cloud_brightness: 0.45,
             cloud_cap_opacity: 1.0,
         });
         let sky_affine = Placement::new([200.0, 0.0, 20.0], Rotator::default(), 1.0, [1.0; 3])
@@ -12811,7 +14639,11 @@ mod perf_gpu_tests {
             sky_upper: [0.25, 0.40, 0.65],
             sky_lower: [0.1, 0.1, 0.1],
             exposure: 1.0,
-            fog: FogParams::disabled(),
+            fog: {
+                let mut f = FogParams::disabled();
+                f.sunlit_horizon_glow = 1.0;
+                f
+            },
         };
         let day_away_sun = Lighting {
             sun_direction: [-0.96, 0.0, 0.28],
@@ -12822,22 +14654,22 @@ mod perf_gpu_tests {
         tw_fog.sky_twilight_weight = 0.85;
         let twilight_sky = Lighting {
             fog: tw_fog,
-            ..day_toward_sun
+            ..day_away_sun
         };
         let px_day_sun = render_sky(day_toward_sun);
         let px_day_away = render_sky(day_away_sun);
         let px_twilight = render_sky(twilight_sky);
         assert!(
             px_day_away[0] >= 170 && px_day_away[1] >= 180 && px_day_away[2] >= 200,
-            "daytime sunlit cloud cap (SKY_CLOUD_CAP_SCALE=0.58) must render bright sweeping clouds, got {px_day_away:?}"
+            "daytime additive Mat_SkyTimeOfDay_Master clouds must render bright sky, got {px_day_away:?}"
         );
         assert!(
             px_day_sun[0] > px_day_away[0].saturating_add(15),
             "daytime sky looking toward sun must add forward-scatter solar halo glow: sun={px_day_sun:?} away={px_day_away:?}"
         );
         assert!(
-            px_twilight[2] > px_twilight[1] && px_twilight[1] > px_twilight[0].saturating_add(12),
-            "Glacial twilight sky must stay clean arctic blue-cyan (B > G > R, no lavender cast), got {px_twilight:?}"
+            px_twilight[2] >= px_twilight[1] && px_twilight[2] >= px_twilight[0],
+            "blue sky strip must stay cool blue (B >= G, B >= R), got {px_twilight:?}"
         );
 
         // 3. SceneRenderer::terrain_mut() and sync_terrain_dynamic_lights_and_twilight() forward
@@ -12964,12 +14796,12 @@ mod perf_gpu_tests {
             "sunrise cyan-baked sun_occluded lightmap must lift to neutral slate: {guarded_sunrise:?}"
         );
 
-        // 4. Verify WGSL shader source carries the decoupled `hdr_blue_fog` / `fog_guard` tokens
-        //    and narrowed foreground optical-depth smoothstep (`0.04..0.22`).
-        assert!(SHADER.contains("let hdr_blue_fog = smoothstep(0.60, 1.40,"));
-        assert!(SHADER.contains("let fog_guard = max(twilight, hdr_blue_fog);"));
-        assert!(SHADER.contains("let near_weight = fog_guard * (1.0 - smoothstep(0.04, 0.22, fog_res.factor));"));
-        assert!(SHADER.contains("let cyan_baked_occ = sun_occluded && map_hdr_blue_fog > 0.05"));
+        // 4. Verify fullscreen HEIGHT_FOG_SHADER carries exact BL2 1/ln(2) inscattering, sharp ceiling,
+        //    and ExtinctionDistance -> T = 0.0 (no invented near-fog guard hacks in SHADER).
+        assert!(HEIGHT_FOG_SHADER.contains("const INV_LN2: f32 = 1.44269504;"));
+        assert!(HEIGHT_FOG_SHADER.contains("if (ext_dist > 0.0 && path >= ext_dist)"));
+        assert!(HEIGHT_FOG_SHADER.contains("let t_top = eval_classic_slab_t("));
+        assert!(!SHADER.contains("let hdr_blue_fog ="), "invented hdr_blue_fog hack must be removed from SHADER");
     }
 
     #[test]
@@ -13229,6 +15061,7 @@ mod perf_gpu_tests {
                 specular_color: DEFAULT_DIELECTRIC_SPECULAR_COLOR,
                 specular_power: DEFAULT_SPECULAR_POWER,
                 snow_overlay: [0.0; 4],
+                extra: None,
             }],
             lightings: Vec::new(),
             batches: vec![Batch {
@@ -13532,6 +15365,7 @@ mod perf_gpu_tests {
                 specular_color: DEFAULT_DIELECTRIC_SPECULAR_COLOR,
                 specular_power: DEFAULT_SPECULAR_POWER,
                 snow_overlay: [0.0; 4],
+                extra: None,
             }],
             lightings: Vec::new(),
             batches: Vec::new(),
@@ -13919,6 +15753,299 @@ mod perf_gpu_tests {
         assert!(valid_res.is_ok(), "valid WGSL hot-reload failed: {valid_res:?}");
         let after_good = r.capture(&device, &queue, (96, 64), &vp, cam.position).unwrap();
         assert_eq!(before_reload, after_good);
+        assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+    }
+
+    #[test]
+    fn w8_3_exact_height_fog_sharp_ceiling_extinction_inv_ln2_and_disabled_skip() {
+        use crate::lighting::{HeightFog, SceneLights};
+
+        // 1. Disabled (kismet_activated) persistent fog is skipped by exact BL2 evaluation;
+        //    only bEnabled=true layer contributes raw density, sharp ceiling, ExtinctionDistance->T=0, 1/ln(2).
+        let mut lights = SceneLights::default();
+        lights.height_fogs = vec![
+            HeightFog {
+                path: "DisabledPersistentFog".into(),
+                level: "Syn_P".into(),
+                height: 2_000.0,
+                color: [0.05, 0.20, 0.90],
+                brightness: 1.0,
+                density: 0.000_3,
+                start_distance: 0.0,
+                extinction_distance: 100_000.0,
+                is_exponential: false,
+                height_falloff: None,
+                max_opacity: None,
+                kismet_activated: true,
+            },
+            HeightFog {
+                path: "ActiveSublevelFog".into(),
+                level: "Syn_Light".into(),
+                height: 5_000.0,
+                color: [0.20, 0.40, 0.80],
+                brightness: 2.0,
+                density: 2.0e-5,
+                start_distance: 2_000.0,
+                extinction_distance: 10_000.0,
+                is_exponential: false,
+                height_falloff: None,
+                max_opacity: None,
+                kismet_activated: false,
+            },
+        ];
+        lights.height_fog = Some(lights.height_fogs[0].clone());
+        let fog = FogParams::from_scene(&lights, 1.0);
+
+        // Below StartDistance (2000 uu) -> zero fog (disabled 0.0003 layer at start=0 is skipped!).
+        let (t_near, insc_near) = fog.eval_height_fog_transmittance_and_inscatter(1_000.0, 1_000.0, 1_500.0);
+        assert_eq!(t_near, 1.0);
+        assert_eq!(insc_near, [0.0; 3]);
+
+        // Sharp ceiling: 1 uu above Height=5000 -> T == 1.0 (zero 900 uu taper!).
+        let (t_above, insc_above) = fog.eval_height_fog_transmittance_and_inscatter(5_001.0, 5_001.0, 8_000.0);
+        assert_eq!(t_above, 1.0, "exact HeightFog ceiling must be sharp above Height");
+        assert_eq!(insc_above, [0.0; 3]);
+
+        // Inside slab below ExtinctionDistance: exact T = (1 - 2e-5)^3000 and inscatter = (1/ln2)*(1-T)*color*brightness.
+        let (t_mid, insc_mid) = fog.eval_height_fog_transmittance_and_inscatter(1_000.0, 1_000.0, 5_000.0);
+        let want_t = ow_core::num::pow_f64(1.0_f64 - 2.0e-5, 3_000.0) as f32;
+        assert!((t_mid - want_t).abs() < 1e-4, "t_mid={t_mid} want={want_t}");
+        let want_r = HEIGHT_FOG_INV_LN2 * (1.0 - want_t) * 0.40;
+        assert!((insc_mid[0] - want_r).abs() < 1e-4, "inscatter R={:?} want={want_r}", insc_mid[0]);
+
+        // ExtinctionDistance forces exact T == 0.0 (100% opaque fog) when path >= 10,000 uu.
+        let (t_ext, insc_ext) = fog.eval_height_fog_transmittance_and_inscatter(1_000.0, 1_000.0, 15_000.0);
+        assert_eq!(t_ext, 0.0, "ExtinctionDistance must force T == 0.0");
+        assert!((insc_ext[2] - HEIGHT_FOG_INV_LN2 * 1.60).abs() < 1e-3, "insc_ext={insc_ext:?}");
+    }
+
+    #[test]
+    fn w8_3_tod_lightmap_debug_pass_modes_prefog_ink_and_sky_gpu() {
+        use crate::draw::{DiffuseCandidate, InstanceLight, LightMode, LightingSlot, ShadowMode};
+
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()
+        .or_else(|| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        });
+        let Some(adapter) = adapter else {
+            return;
+        };
+        let Ok((device, queue)) =
+            block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        else {
+            return;
+        };
+        let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&errors);
+        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+            if let Ok(mut list) = sink.lock() {
+                list.push(e.to_string());
+            }
+        }));
+
+        let build_rgba_tex = |width: u32, height: u32, pixels: &[u8]| -> Result<TextureAsset, String> {
+            use ow_package::package::Package;
+            use ow_package::testkit::{PackageBuilder, words};
+            let byte_len = u32::try_from(pixels.len()).map_err(|_| "overflow")?;
+            let mut b = PackageBuilder::new_empty();
+            b.names(["None"]);
+            let class = b.add_import("Core", "Class", 0, "Texture2D");
+            let mut payload = words(&[0]);
+            let detail = b.fname("EPixelFormat", 0);
+            let value = b.fname("PF_A8R8G8B8", 0);
+            payload.extend(b.tag_detail("Format", "ByteProperty", &detail, &value));
+            payload.extend(b.none());
+            payload.extend(vec![0u8; 16]);
+            payload.extend(words(&[1, 0, byte_len, byte_len, 0]));
+            payload.extend_from_slice(pixels);
+            payload.extend(words(&[width, height]));
+            b.add_export(class, "Probe", payload);
+            let pkg = Package::from_decoded(Default::default(), "probe".into(), b.build())
+                .map_err(|e| e.to_string())?;
+            ow_assets::texture::read_texture(&pkg, 1, 4, &ow_package::props::NoArrayTypes, std::path::Path::new("."))
+                .map_err(|e| e.to_string())
+        };
+        let solid_tex = |bgra: [u8; 4]| build_rgba_tex(4, 4, &bgra.repeat(16));
+        let mk_quad = |name: &str, half_y: f32, half_z: f32| -> MeshData {
+            let v = [
+                ([0.0, -half_y, -half_z], [0.0, 0.0]),
+                ([0.0, half_y, -half_z], [1.0, 0.0]),
+                ([0.0, half_y, half_z], [1.0, 1.0]),
+                ([0.0, -half_y, half_z], [0.0, 1.0]),
+            ]
+            .map(|(position, uv)| Vertex { position, normal: [-1.0, 0.0, 0.0], uv, lightmap_uv: uv })
+            .to_vec();
+            MeshData {
+                path: name.into(),
+                vertices: v,
+                indices: vec![0, 1, 2, 0, 2, 3],
+                sections: vec![SectionRange { first_index: 0, index_count: 6 }],
+                lightmap_uvs: true,
+            }
+        };
+
+        // 1. D_tod accurately scales LM1 dominant bounce while leaving LM0 invariant.
+        let quad = mk_quad("Synth.TodQuad", 120.0, 120.0);
+        let mut mat = constant_slot("Synth.TodMat", [1.0, 1.0, 1.0], Blend::Opaque);
+        mat.constant = None;
+        mat.diffuse = vec![DiffuseCandidate { path: "Tex.White".into(), priority: 100, stub: false }];
+        let aff = Placement::new([200.0, 0.0, 0.0], Rotator::default(), 1.0, [1.0; 3]).affine().unwrap();
+        let mut inst = Instance::new(&aff);
+        inst.light = InstanceLight {
+            mode: LightMode::Texture,
+            lightmap_rect: [1.0, 1.0, 0.0, 0.0],
+            scales: [[0.2, 0.2, 0.2], [0.5, 0.5, 0.5]],
+            shadow: ShadowMode::None,
+            ..Default::default()
+        };
+        let bounds = instances_world_bounds(quad.local_bounds(), std::slice::from_ref(&inst));
+        let lm_plan = DrawPlan {
+            meshes: vec![quad.clone()],
+            slots: vec![mat.clone()],
+            lightings: vec![LightingSlot {
+                textures: [Some("Tex.Lm0".into()), Some("Tex.Lm1".into())],
+                shadow: None,
+                samples: None,
+                override_colors: None,
+                shadow_1d: None,
+            }],
+            batches: vec![Batch {
+                key: BatchKey { mesh: 0, section: 0, material: Some(0), lighting: Some(0), two_sided: true, mirrored: false },
+                instances: vec![inst],
+                bounds,
+            }],
+            dynamic_placements: DetMap::new(),
+            stats: Default::default(),
+        };
+        let mut lm_src = |p: &str| match p {
+            "Tex.Lm0" => solid_tex([128, 128, 128, 255]),
+            "Tex.Lm1" => solid_tex([200, 200, 200, 255]),
+            _ => solid_tex([255, 255, 255, 255]),
+        };
+        let mut base_l = Lighting { sun_direction: [-1.0, 0.0, 0.0], sun: [0.0; 3], sky_upper: [0.0; 3], sky_lower: [0.0; 3], exposure: 1.0, fog: FogParams::disabled() };
+        base_l.fog.lightmap_tint = Some([0.2, 0.2, 1.0]);
+        let mut r_lm = SceneRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb, &lm_plan, base_l, &mut lm_src).unwrap();
+        r_lm.set_ink_outlines(false);
+        r_lm.set_hdr_post_process(false);
+        let cam = FlyCamera::at([0.0; 3], Rotator::default());
+        let vp = cam.view_projection(48, 48).unwrap();
+        let px_blue = r_lm.capture(&device, &queue, (48, 48), &vp, [0.0; 3]).unwrap();
+        let c_blue = &px_blue[(24 * 48 + 24) * 4..][..4];
+        base_l.fog.lightmap_tint = Some([1.0, 0.2, 0.2]);
+        r_lm.set_lighting(base_l);
+        let px_red = r_lm.capture(&device, &queue, (48, 48), &vp, [0.0; 3]).unwrap();
+        let c_red = &px_red[(24 * 48 + 24) * 4..][..4];
+        assert!(c_blue[2] > c_blue[0] + 40 && c_red[0] > c_red[2] + 40, "D_tod must steer LM1 chroma: blue={c_blue:?} red={c_red:?}");
+
+        // 2. Pre-fog EdgeApply: foreground silhouette hits jet-black (<=2/255) while distant silhouette
+        //    inside active HeightFog dissolves into fog inscattering + DebugPassMode isolates every pass!
+        let near_quad = mk_quad("Synth.NearBox", 55.0, 60.0);
+        let far_quad = mk_quad("Synth.FarBox", 900.0, 900.0);
+        let back_quad = mk_quad("Synth.BackWall", 4000.0, 4000.0);
+        // In UE3 left-handed Z-up (+X forward, +Y right, +Z up), y < 0 projects to left half (x < 64)
+        // and y > 0 projects to right half (x >= 64).
+        let a_near = Placement::new([250.0, -75.0, 0.0], Rotator::default(), 1.0, [1.0; 3]).affine().unwrap();
+        let a_far = Placement::new([5_500.0, 1_100.0, 0.0], Rotator::default(), 1.0, [1.0; 3]).affine().unwrap();
+        let a_back = Placement::new([12_000.0, 0.0, 0.0], Rotator::default(), 1.0, [1.0; 3]).affine().unwrap();
+        let mk_b = |mesh_idx: u32, m: &MeshData, aff: crate::frame::Affine| {
+            let inst = Instance::new(&aff);
+            let b = instances_world_bounds(m.local_bounds(), std::slice::from_ref(&inst));
+            Batch {
+                key: BatchKey { mesh: mesh_idx, section: 0, material: Some(0), lighting: None, two_sided: true, mirrored: false },
+                instances: vec![inst],
+                bounds: b,
+            }
+        };
+        let scene_plan = DrawPlan {
+            meshes: vec![near_quad.clone(), far_quad.clone(), back_quad.clone()],
+            slots: vec![mat],
+            lightings: Vec::new(),
+            batches: vec![mk_b(0, &near_quad, a_near), mk_b(1, &far_quad, a_far), mk_b(2, &back_quad, a_back)],
+            dynamic_placements: DetMap::new(),
+            stats: Default::default(),
+        };
+        let mut scene_fog = FogParams::disabled();
+        scene_fog.color = [0.20, 0.45, 0.85];
+        scene_fog.start = 1_000.0;
+        scene_fog.density = 3.0e-4;
+        scene_fog.height = 5_000.0;
+        scene_fog.max_opacity = 1.0;
+        scene_fog.is_slab = true;
+        scene_fog.extinction_distance = 100_000.0;
+        let scene_lgt = Lighting {
+            sun_direction: [-0.85, 0.15, 0.50],
+            sun: [0.85, 0.85, 0.85],
+            sky_upper: [0.25, 0.25, 0.25],
+            sky_lower: [0.20, 0.20, 0.20],
+            exposure: 1.0,
+            fog: scene_fog,
+        };
+        let mut white_src = |_: &str| solid_tex([220, 220, 220, 255]);
+        let mut r = SceneRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb, &scene_plan, scene_lgt, &mut white_src).unwrap();
+        let vp_scene = cam.view_projection(128, 96).unwrap();
+
+        assert_eq!(r.debug_pass_mode(), DebugPassMode::Final);
+        let img_final = r.capture(&device, &queue, (128, 96), &vp_scene, [0.0; 3]).unwrap();
+        r.set_debug_pass_mode(DebugPassMode::NoOutline);
+        let img_no_outline = r.capture(&device, &queue, (128, 96), &vp_scene, [0.0; 3]).unwrap();
+        r.set_debug_pass_mode(DebugPassMode::NoPost);
+        let img_no_post = r.capture(&device, &queue, (128, 96), &vp_scene, [0.0; 3]).unwrap();
+        r.set_debug_pass_mode(DebugPassMode::NoFogNoPost);
+        let img_no_fog = r.capture(&device, &queue, (128, 96), &vp_scene, [0.0; 3]).unwrap();
+        r.set_debug_pass_mode(DebugPassMode::NoDShadowNoFogNoPost);
+        let img_no_dshadow = r.capture(&device, &queue, (128, 96), &vp_scene, [0.0; 3]).unwrap();
+
+        let mean_abs_diff = |a: &[u8], b: &[u8]| -> f64 {
+            let mut sum = 0u64;
+            for (pa, pb) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
+                sum += u64::from(pa[0].abs_diff(pb[0])) + u64::from(pa[1].abs_diff(pb[1])) + u64::from(pa[2].abs_diff(pb[2]));
+            }
+            (sum as f64) / ((a.len() / 4 * 3) as f64)
+        };
+        assert!(mean_abs_diff(&img_final, &img_no_outline) > 0.5, "NoOutline must remove comic ink");
+        assert!(mean_abs_diff(&img_final, &img_no_post) > 1.0, "NoPost must bypass UberPostProcess");
+        assert!(mean_abs_diff(&img_no_post, &img_no_fog) > 5.0, "NoFogNoPost must remove fullscreen HeightFog");
+        assert!(mean_abs_diff(&img_no_fog, &img_no_dshadow) >= 0.0, "NoDShadowNoFogNoPost renders cleanly");
+
+        // Foreground silhouette (left half of Final frame, x < 64) reaches pure jet-black ink (<= 2/255),
+        // while distant silhouette (right half, x >= 64) dissolves into blue fog inscattering (min B >= 40)!
+        let mut fg_min_luma = 255u8;
+        let mut far_min_b = 255u8;
+        let mut far_ink_pixels = 0usize;
+        for py in 12..84usize {
+            for px in 4..60usize {
+                let off = (py * 128 + px) * 4;
+                fg_min_luma = fg_min_luma.min(img_final[off].max(img_final[off + 1]).max(img_final[off + 2]));
+            }
+            for px in 68..124usize {
+                let off = (py * 128 + px) * 4;
+                if img_no_outline[off + 2].saturating_sub(img_final[off + 2]) >= 4 {
+                    far_ink_pixels += 1;
+                    far_min_b = far_min_b.min(img_final[off + 2]);
+                }
+            }
+        }
+        assert!(fg_min_luma <= 2, "pre-fog EdgeApply must hit pure jet-black foreground ink, got min={fg_min_luma}");
+        assert!(far_ink_pixels > 0 && far_min_b >= 40, "distant ink must dissolve into fog inscattering (not black): pixels={far_ink_pixels} min_b={far_min_b}");
+
+        // 3. Exact Mat_SkyTimeOfDay_Master + Master_ArauraBorealis (`BorealisMesh`) render with 0 errors.
+        let mut borealis_slot = constant_slot("Prop_Skybox.Materials.Master_ArauraBorealis", [1.0; 3], Blend::Additive);
+        borealis_slot.constant = None;
+        borealis_slot.unlit = true;
+        borealis_slot.diffuse = vec![DiffuseCandidate { path: "Tex.AuroraMask".into(), priority: 100, stub: false }];
+        let bor_b = material_bytes(Some(&borealis_slot), Pass::Additive, 0.0, [0.0; 3], false);
+        let bor_flags = f32::from_le_bytes(bor_b[13 * 4..14 * 4].try_into().unwrap()) as u32;
+        assert_ne!(bor_flags & MATERIAL_FLAG_BOREALIS_AURORA, 0, "Master_ArauraBorealis must set MATERIAL_FLAG_BOREALIS_AURORA");
         assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
     }
 }

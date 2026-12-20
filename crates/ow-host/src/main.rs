@@ -258,13 +258,12 @@ fn has_warm_gpu_texture_pack(cooked: &Path, plan: &DrawPlan) -> bool {
 }
 
 /// Live `StartupIntroHook` combining Borderlands 2's authentic startup intro (`StartupIntroState` +
-/// `StartupIntroPass`: `2K_logo` -> `Gearbox_logo` -> optional `Attract`) with Borderlands 2's real
-/// `LT_<Map>_SF.upk` loading screen backdrop (`LoadingScreenRenderer::load_backdrop_from_install`)
-/// and `< 150 ms` warm-cache instant bypass (`should_bypass_instant_load`; Wave 6 W6-1 / W6-5 / W6-9).
+/// `StartupIntroPass`: `2K_logo.bik` -> `Gearbox_logo.bik` -> `NVidia.bik`) with Borderlands 2's
+/// real `LT_<Map>_SF.upk` / `LT_Generic_SF.upk` + live `Loading.bik` loading screen
+/// (`LoadingScreenRenderer::load_backdrop_from_install`; Lane NEXT-1).
 struct Bl2IntroAndLoadingHook {
     install_root: PathBuf,
     map_name: String,
-    progress: LoadingProgress,
     intro_state: StartupIntroState,
     intro_pass: Option<(wgpu::TextureFormat, StartupIntroPass)>,
     loading_renderer: Option<(wgpu::TextureFormat, LoadingScreenRenderer)>,
@@ -275,7 +274,7 @@ impl Bl2IntroAndLoadingHook {
     fn new(
         install_root: PathBuf,
         map_name: String,
-        progress: LoadingProgress,
+        _progress: LoadingProgress,
         skip_intro: bool,
     ) -> Self {
         let config = if skip_intro {
@@ -287,7 +286,6 @@ impl Bl2IntroAndLoadingHook {
         Self {
             install_root,
             map_name,
-            progress,
             intro_state,
             intro_pass: None,
             loading_renderer: None,
@@ -301,11 +299,9 @@ impl StartupIntroHook for Bl2IntroAndLoadingHook {
         if !self.intro_state.is_complete() {
             return true;
         }
-        // Intro is complete (or skipped via `--skip-intro` / map transition). Stay active ONLY
-        // while the background loader is still running so our `LoadingScreenRenderer` displays the
-        // real `LT_<Map>_SF.upk` backdrop; the instant `progress.is_ready()` flips true, yield
-        // immediately so `app.rs` transitions to Frame 1 with zero hold/flash!
-        !(self.loader_ready || self.progress.is_ready())
+        // Stay active until `app.rs` confirms the worker payload has actually arrived
+        // (`self.loader_ready == true`), preventing any fallback to an uninitialized renderer!
+        !self.loader_ready
     }
 
     fn window_event(&mut self, event: &winit::event::WindowEvent) {
@@ -355,7 +351,7 @@ impl StartupIntroHook for Bl2IntroAndLoadingHook {
         let format = target.texture().format();
         if !self.intro_state.is_complete() {
             self.intro_state.tick(dt.as_secs_f32());
-            if self.intro_state.is_complete() && (self.loader_ready || progress.is_ready()) {
+            if self.intro_state.is_complete() && self.loader_ready {
                 return Ok(false);
             }
             if !self.intro_state.is_complete() {
@@ -373,7 +369,7 @@ impl StartupIntroHook for Bl2IntroAndLoadingHook {
             }
         }
 
-        if self.loader_ready || progress.is_ready() {
+        if self.loader_ready {
             return Ok(false);
         }
 
@@ -383,18 +379,21 @@ impl StartupIntroHook for Bl2IntroAndLoadingHook {
             .is_none_or(|(fmt, _)| *fmt != format);
         if needs_new {
             let mut renderer = LoadingScreenRenderer::new(device, format);
-            let _ = renderer.load_backdrop_from_install(
+            if !renderer.load_backdrop_from_install(
                 device,
                 queue,
                 &self.install_root,
                 &self.map_name,
-            );
+            ) {
+                eprintln!(
+                    "ow-host: failed to load BL2 loading backdrop or Loading.bik for map {:?} from {}",
+                    self.map_name,
+                    self.install_root.display()
+                );
+            }
             self.loading_renderer = Some((format, renderer));
         }
         if let Some((_, renderer)) = self.loading_renderer.as_mut() {
-            if renderer.should_bypass_instant_load(progress) {
-                return Ok(false);
-            }
             renderer.encode(queue, encoder, target, size, dt, progress);
             return Ok(true);
         }
@@ -1439,14 +1438,8 @@ fn should_use_animated_loading_screen(window: Option<&PlayWindow>, scripted: boo
     window.is_some_and(|w| w.screenshot.is_none()) && !scripted
 }
 
-fn loading_screen_subtitle(is_menu_map: bool, front_end: bool, transition_depth: usize) -> &'static str {
-    if is_menu_map || front_end {
-        "OPENWILLOW ENGINE — FRONT-END"
-    } else if transition_depth > 0 {
-        "DIGISTRUCT FAST TRAVEL"
-    } else {
-        "BORDERLANDS 2 — DIGISTRUCT LOADING"
-    }
+fn loading_screen_subtitle(_is_menu_map: bool, _front_end: bool, _transition_depth: usize) -> &'static str {
+    ""
 }
 
 fn update_loading_stage(progress: Option<&LoadingProgress>, fraction: f32, stage: &str) {
@@ -6660,17 +6653,8 @@ mod tests {
         assert!(!should_use_animated_loading_screen(None, false));
         assert!(!should_use_animated_loading_screen(None, true));
 
-        assert_eq!(
-            loading_screen_subtitle(true, true, 0),
-            "OPENWILLOW ENGINE — FRONT-END"
-        );
-        assert_eq!(
-            loading_screen_subtitle(false, false, 1),
-            "DIGISTRUCT FAST TRAVEL"
-        );
-        assert_eq!(
-            loading_screen_subtitle(false, false, 0),
-            "BORDERLANDS 2 — DIGISTRUCT LOADING"
-        );
+        assert_eq!(loading_screen_subtitle(true, true, 0), "");
+        assert_eq!(loading_screen_subtitle(false, false, 1), "");
+        assert_eq!(loading_screen_subtitle(false, false, 0), "");
     }
 }

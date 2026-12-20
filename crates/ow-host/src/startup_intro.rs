@@ -1,84 +1,53 @@
-//! Owner: lane W6-1 (`lane/w6-1-real-bl2-loading-screen-and-startup-intro`).
-//! Authentic Borderlands 2 startup intro sequence (`2K_logo[_4K].bik` -> `Gearbox_logo[_4K].bik`
-//! -> optional skippable `Attract[_4K].bik` -> `Complete`), dynamic movie discovery from the
-//! player's own Borderlands 2 install, Bink 1/2 container header inspection, future live video
-//! frame push hook (`push_video_frame`), and self-contained `wgpu` render pass
-//! ([`StartupIntroPass`]) supporting both `Rgba8UnormSrgb` and `Rgba8Unorm` with zero per-frame
-//! `BindGroup` churn.
+//! Owner: lane W6-1 / NEXT-1 (`lane/next-1-real-bik-movies-and-loading-screens`).
+//! Authentic Borderlands 2 startup intro sequence (`2K_logo.bik` -> `Gearbox_logo.bik` ->
+//! `NVidia.bik` -> optional skippable `Attract.bik` -> `Complete`) backed by real Bink 1 (`.bik`)
+//! streaming playback via [`crate::bink_video::BinkVideoPlayer`] and a clean fullscreen
+//! aspect-preserving `wgpu` video presentation pass ([`StartupIntroPass`]).
 //!
 //! AI-assisted (Antigravity / Gemini 4 Neon).
 //!
-//! **Clean-room & Verification Status (`AGENTS.md` rules 1, 7, & 11):**
+//! **Clean-room & Verification Status (`AGENTS.md` rules 1, 7, 10, 11):**
 //! - **Observed read-only from installed Borderlands 2 `WillowGame/Movies/`:**
-//!   - `2K_logo_4K.bik` (`BIKi`, `1920x1088`, 181 frames @ 30 fps) / `2K_logo.bik` (`BIKi`, `1280x720`, 164 frames)
-//!   - `Gearbox_logo_4K.bik` (`BIKi`, `1920x1088`, 232 frames @ 30 fps) / `Gearbox_logo.bik` (`BIKi`, `1280x720`, 164 frames)
-//!   - `Attract_4K.bik` (`KB2j`, `3840x2160`, 5459 frames @ 29.97 fps) / `Attract.bik` (`BIKi`, `1280x720`, 5460 frames) + `Attract.txt`
-//!   - `Loading_4K.bik` (`KB2j`, `3840x2160`, 71 frames) / `Loading.bik` (`BIKi`, `1280x720`, 70 frames)
-//! - **UNVERIFIED in the running game:** the clean-room animated Borderlands-styled splash title
-//!   cards, fallback splash durations (`3.0 s` / `3.2 s` / `6.0 s`), fade envelope curves, skip
-//!   prompt layout, and video letterbox framing are host-authored stand-ins until confirmed
-//!   against a live `Borderlands2.exe` session or paired with a live Bink 1/2 decoder bridge.
-//! - Zero Gearbox/2K assets, movie bytes, or game-derived payloads are embedded in this repository.
+//!   - `2K_logo.bik` (`BIKi`, `1280x720`, 164 frames @ 29.997 fps, stereo audio)
+//!   - `Gearbox_logo.bik` (`BIKi`, `1280x720`, 164 frames @ 29.68 fps, stereo audio)
+//!   - `NVidia.bik` (`BIKi`, `1280x720`, 200 frames @ 30.0 fps)
+//!   - `Attract.bik` (`BIKi`, `1280x720`, 5460 frames @ 29.97 fps) + `Attract.txt`
+//!   - `Loading.bik` (`BIKi`, `1280x720`, 70 frames @ 29.97 fps)
+//! - **Zero fake procedural splash cards:** if local `ffmpeg` is absent or a stage's Bink 1 `.bik`
+//!   file is missing, that stage skips cleanly (`Complete`) instead of showing fake placeholder
+//!   splash cards or blocky 5x7 text overlays.
+//! - Zero Gearbox/2K assets, video frames, or third-party binaries are embedded in this repository.
 
-use std::fmt::Write as _;
 use std::fs::File;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use ow_core::install;
-use ow_core::num::{cos_f64, sin_f64, sqrt_f64};
 
+use crate::bink_video::{
+    BinkVideoOptions, BinkVideoPlayer, find_ffmpeg_executable, resolve_bink1_movie,
+};
 use crate::loading_screen::resolve_movies_dir;
-use crate::overlay::{Overlay, Rect};
 
 /// Minimum valid Bink 1 (`BIK*`) / Bink 2 (`KB2*`) header bytes required to inspect resolution,
 /// frame count, and frame rate.
 const BINK_HEADER_MIN_BYTES: usize = 36;
 
-/// Safety cap on pushed RGBA8 video frame dimensions (`8K` upper guard).
-const MAX_VIDEO_DIM: u32 = 8192;
+/// Safety cap on pushed RGBA8 video frame dimensions (`4096x4096` upper guard).
+const MAX_VIDEO_DIM: u32 = 4096;
 
 /// Uniform buffer size in bytes (`3 x vec4<f32>` = 48 bytes).
 const INTRO_UNIFORMS_BYTES: u64 = 48;
 
-/// Pre-allocated HUD rect scratch capacity on [`StartupIntroPass`] to avoid per-frame allocations
-/// (**UNVERIFIED** host tuning).
-const INTRO_HUD_SCRATCH_CAPACITY: usize = 3072;
-
-/// Clean-room splash title card durations when no live video decoder frames are being pushed
-/// (**UNVERIFIED** host stand-in timing).
-pub const DEFAULT_PUBLISHER_CARD_DURATION_SEC: f32 = 3.0;
-pub const DEFAULT_DEVELOPER_CARD_DURATION_SEC: f32 = 3.2;
-pub const DEFAULT_ATTRACT_CARD_DURATION_SEC: f32 = 6.0;
-
-/// Fade-in / fade-out duration in seconds at stage boundaries (**UNVERIFIED** host stand-in).
-const STAGE_FADE_SEC: f32 = 0.35;
-
-/// Comic ink & splash typography palette (**UNVERIFIED** host stand-in).
-const INK_BLACK: [u8; 4] = [4, 6, 10, 248];
-const SPLASH_GOLD: [u8; 4] = [250, 198, 44, 255];
-const SPLASH_CRIMSON: [u8; 4] = [214, 38, 42, 255];
-const SPLASH_CYAN: [u8; 4] = [64, 214, 250, 255];
-const SPLASH_WHITE: [u8; 4] = [248, 250, 255, 255];
-const SPLASH_SUBTEXT: [u8; 4] = [212, 224, 238, 255];
-const SPLASH_OUTLINE: [u8; 4] = [5, 7, 12, 246];
-const SPLASH_SHADOW: [u8; 4] = [3, 5, 10, 208];
-const PROMPT_BG: [u8; 4] = [8, 12, 20, 226];
-const PROMPT_BORDER: [u8; 4] = [250, 198, 44, 240];
-const PROMPT_TEXT: [u8; 4] = [242, 246, 252, 255];
-const BAR_TRACK: [u8; 4] = [14, 18, 28, 210];
-const BAR_FILL: [u8; 4] = [250, 198, 44, 245];
-const LETTERBOX_BLACK: [u8; 4] = [3, 4, 7, 255];
-
-/// Self-contained WGSL shader rendering either a live pushed RGBA8 video frame (aspect-preserving
-/// `contain` letterbox/pillarbox framing) or an animated clean-room Borderlands-styled splash
-/// backdrop per [`IntroStage`] (**UNVERIFIED** host visual stand-in).
+/// Clean fullscreen letterboxed/pillarboxed video presentation WGSL shader.
 ///
-/// Every `pow()` base is strictly guarded with `max(..., 1e-6)` and every division is bounded so
-/// zero `NaN` or `Inf` pixels can ever be emitted.
+/// Renders ONLY real decoded video frames aspect-preserving (`contain`) on pure matte black —
+/// zero fake procedural splash cards, zero sunburst stand-ins, and exact IEC 61966-2-1 sRGB
+/// encoding on linear (`Rgba8Unorm`) render targets.
 const STARTUP_INTRO_SHADER: &str = r#"
 struct IntroUniforms {
-    // x = stage_time_sec, y = stage_progress (0..1), z = stage_id (0=Pub, 1=Dev, 2=Attract, 3=Done), w = fade (0..1)
+    // x = stage_time_sec, y = stage_progress (0..1), z = stage_id, w = fade (0..1)
     stage_info: vec4<f32>,
     // x = srgb_target (1.0 if sRGB else 0.0), y = vp_aspect (w/h), z = has_video (0/1), w = height_px
     flags: vec4<f32>,
@@ -105,16 +74,16 @@ fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
     return out;
 }
 
+fn lin_to_srgb_ch(c: f32) -> f32 {
+    let v = clamp(c, 0.0, 1.0);
+    if (v <= 0.0031308) {
+        return v * 12.92;
+    }
+    return 1.055 * pow(max(v, 1e-6), 1.0 / 2.4) - 0.055;
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let t = u.stage_info.x;
-    let progress = clamp(u.stage_info.y, 0.0, 1.0);
-    let stage_id = u.stage_info.z;
-    let fade = clamp(u.stage_info.w, 0.0, 1.0);
-    let aspect = max(u.flags.y, 0.1);
-    let height_px = max(u.flags.w, 1.0);
-
-    // Always sample the video texture in uniform control flow for contain-fitted screen rect.
     let rect_span = max(u.video_rect.zw - u.video_rect.xy, vec2<f32>(0.0001));
     let local_uv = (in.uv - u.video_rect.xy) / rect_span;
     let clamped_uv = clamp(local_uv, vec2<f32>(0.0), vec2<f32>(1.0));
@@ -123,111 +92,70 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         * step(local_uv.x, 1.0)
         * step(0.0, local_uv.y)
         * step(local_uv.y, 1.0);
-    let video_rgb = video_sample.rgb * inside_video;
+    let has_video = clamp(u.flags.z, 0.0, 1.0);
+    let fade = clamp(u.stage_info.w, 0.0, 1.0);
 
-    // Centered aspect-corrected coordinates for clean-room Borderlands-styled splash backdrop.
-    let p = vec2<f32>((in.uv.x * 2.0 - 1.0) * aspect, in.uv.y * 2.0 - 1.0);
-    let r = length(p);
-    let safe_r = max(r, 0.0005);
-    let angle = select(atan2(p.y, p.x), 0.0, r < 0.0005);
-
-    // Animated diagonal comic spotlight sweep across the backdrop.
-    let sweep_center = -1.35 + progress * 2.70;
-    let diag = p.x * 0.72 + p.y * 0.38 - sweep_center;
-    let sweep = exp(-diag * diag * 5.5) * 0.34;
-
-    // Radial cel-shaded sunburst beams (all pow bases strictly guarded >= 1e-6).
-    let ray_wave = 0.5 + 0.5 * cos(angle * 12.0 - t * 0.45);
-    let rays = pow(max(ray_wave, 1e-6), 6.0) * smoothstep(0.18, 0.95, safe_r) * 0.24;
-
-    // Subtle concentric comic ring pulse around the emblem focal center.
-    let ring_dist = abs(safe_r - (0.52 + 0.04 * sin(t * 1.9)));
-    let ring_glow = exp(-ring_dist * ring_dist * 42.0) * 0.28;
-
-    // Stage-distinct clean-room Borderlands palettes (linear RGB; UNVERIFIED stand-in).
-    var base_dark = vec3<f32>(0.015, 0.010, 0.014);
-    var mid_glow = vec3<f32>(0.360, 0.030, 0.036);
-    var accent_col = vec3<f32>(0.880, 0.220, 0.080);
-
-    if (stage_id > 0.5 && stage_id < 1.5) {
-        // DeveloperLogo: industrial warm gold & gunmetal comic workshop palette.
-        base_dark = vec3<f32>(0.016, 0.014, 0.012);
-        mid_glow = vec3<f32>(0.320, 0.195, 0.025);
-        accent_col = vec3<f32>(0.960, 0.680, 0.110);
-    } else if (stage_id >= 1.5 && stage_id < 2.5) {
-        // AttractMovie: Pandora crimson-amber horizon with electric Vault rim.
-        base_dark = vec3<f32>(0.012, 0.016, 0.032);
-        mid_glow = vec3<f32>(0.340, 0.120, 0.035);
-        accent_col = vec3<f32>(0.980, 0.560, 0.100);
-    }
-
-    let center_glow = exp(-safe_r * 1.65);
-    let vig = 1.0 - smoothstep(0.55, 1.75, safe_r) * 0.68;
-    let scan = 0.965 + 0.035 * sin(in.uv.y * height_px * 1.5707963);
-
-    var splash = mix(base_dark, mid_glow, clamp(center_glow * 0.85, 0.0, 1.0));
-    splash += accent_col * (sweep + rays + ring_glow);
-    splash *= vig * scan;
-
-    // Soft highlight rolloff.
-    splash = splash / (splash + vec3<f32>(0.75, 0.75, 0.75)) * 1.32;
-    splash = clamp(splash, vec3<f32>(0.0), vec3<f32>(1.0));
-
-    // Completed stage renders clean matte black.
-    let active_mask = select(1.0, 0.0, stage_id >= 2.5);
-    var color = mix(splash, video_rgb, clamp(u.flags.z, 0.0, 1.0)) * fade * active_mask;
+    var color = video_sample.rgb * inside_video * has_video * fade;
 
     // Encode linear -> sRGB only on linear targets (`Rgba8Unorm`); sRGB targets encode automatically.
     if (u.flags.x < 0.5) {
-        let inv_gamma = vec3<f32>(1.0 / 2.2);
-        let encoded = pow(max(color, vec3<f32>(1e-6)), inv_gamma);
-        color = select(encoded, vec3<f32>(0.0), color <= vec3<f32>(1e-6));
+        color = vec3<f32>(
+            lin_to_srgb_ch(color.r),
+            lin_to_srgb_ch(color.g),
+            lin_to_srgb_ch(color.b),
+        );
     }
 
     return vec4<f32>(color, 1.0);
 }
 "#;
 
-/// Ordered stages of the authentic Borderlands 2 startup intro sequence.
+/// Ordered stages of Borderlands 2's authentic startup intro sequence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IntroStage {
-    /// Publisher splash (`2K_logo_4K.bik` -> `2K_logo.bik`).
+    /// Publisher logo (`2K_logo.bik`).
     PublisherLogo,
-    /// Developer splash (`Gearbox_logo_4K.bik` -> `Gearbox_logo.bik`).
+    /// Developer logo (`Gearbox_logo.bik`).
     DeveloperLogo,
-    /// Optional skippable opening intro (`Attract_4K.bik` -> `Attract.bik`).
+    /// Partner logo (`NVidia.bik`).
+    NvidiaLogo,
+    /// Optional skippable opening intro (`Attract.bik`).
     AttractMovie,
-    /// Intro finished; host proceeds to the main menu or map load.
+    /// Intro finished; host proceeds to the loading screen / main menu / gameplay.
     Complete,
 }
 
 impl IntroStage {
-    /// Numeric shader identifier (`0.0`, `1.0`, `2.0`, `3.0`).
+    /// Numeric shader identifier (`0.0`, `1.0`, `2.0`, `3.0`, `4.0`).
     const fn shader_id(self) -> f32 {
         match self {
             Self::PublisherLogo => 0.0,
             Self::DeveloperLogo => 1.0,
-            Self::AttractMovie => 2.0,
-            Self::Complete => 3.0,
+            Self::NvidiaLogo => 2.0,
+            Self::AttractMovie => 3.0,
+            Self::Complete => 4.0,
         }
     }
 
-    /// Clean-room fallback splash card duration when no live video stream is active (**UNVERIFIED**).
-    pub const fn default_card_duration_sec(self) -> f32 {
+    /// Canonical movie stem inside `WillowGame/Movies/` (Bink 1 `.bik` preferred over `*_4K.bik`).
+    pub const fn movie_stem(self) -> Option<&'static str> {
         match self {
-            Self::PublisherLogo => DEFAULT_PUBLISHER_CARD_DURATION_SEC,
-            Self::DeveloperLogo => DEFAULT_DEVELOPER_CARD_DURATION_SEC,
-            Self::AttractMovie => DEFAULT_ATTRACT_CARD_DURATION_SEC,
-            Self::Complete => 0.0,
+            Self::PublisherLogo => Some("2K_logo"),
+            Self::DeveloperLogo => Some("Gearbox_logo"),
+            Self::NvidiaLogo => Some("NVidia"),
+            Self::AttractMovie => Some("Attract"),
+            Self::Complete => None,
         }
     }
 
-    /// Preferred (`_4K.bik`) and fallback (`.bik`) filenames inside `WillowGame/Movies/`.
+    /// Candidate filenames inside `WillowGame/Movies/`, strictly preferring Bink 1 (`.bik`)
+    /// before `_4K.bik`.
     pub const fn movie_candidates(self) -> &'static [&'static str] {
         match self {
-            Self::PublisherLogo => &["2K_logo_4K.bik", "2K_logo.bik"],
-            Self::DeveloperLogo => &["Gearbox_logo_4K.bik", "Gearbox_logo.bik"],
-            Self::AttractMovie => &["Attract_4K.bik", "Attract.bik"],
+            Self::PublisherLogo => &["2K_logo.bik", "2K_logo_4K.bik"],
+            Self::DeveloperLogo => &["Gearbox_logo.bik", "Gearbox_logo_4K.bik"],
+            Self::NvidiaLogo => &["NVidia.bik", "NVidia_4K.bik"],
+            Self::AttractMovie => &["Attract.bik", "Attract_4K.bik"],
             Self::Complete => &[],
         }
     }
@@ -248,7 +176,7 @@ pub struct BinkHeaderMetadata {
 }
 
 /// Parses the 36-byte Bink 1 (`BIK*`) or Bink 2 (`KB2*`) header from `bytes`, returning `None`
-/// for unrecognized magic bytes, zero dimensions, or invalid frame rate fields.
+/// for unrecognized magic bytes, zero/oversized dimensions, or invalid frame rate fields.
 pub fn parse_bink_header(bytes: &[u8]) -> Option<BinkHeaderMetadata> {
     if bytes.len() < BINK_HEADER_MIN_BYTES {
         return None;
@@ -311,87 +239,90 @@ pub struct DiscoveredIntroMovie {
     pub subtitle_script_path: Option<PathBuf>,
 }
 
-/// Result of dynamically discovering startup movies inside `<BL2>/WillowGame/Movies/`
-/// (preferring `_4K.bik` when installed, falling back to standard `.bik`).
+/// Result of dynamically discovering Bink 1 (`.bik`) startup movies inside
+/// `<BL2>/WillowGame/Movies/` (strictly preferring Bink 1 `.bik` over `*_4K.bik` so external
+/// `ffmpeg` decodes them natively).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DiscoveredStartupMovies {
     pub movies_dir: Option<PathBuf>,
     pub publisher_logo: Option<DiscoveredIntroMovie>,
     pub developer_logo: Option<DiscoveredIntroMovie>,
+    pub nvidia_logo: Option<DiscoveredIntroMovie>,
     pub attract_movie: Option<DiscoveredIntroMovie>,
     pub loading_movie: Option<PathBuf>,
 }
 
 impl DiscoveredStartupMovies {
-    /// Dynamically scans `<install_root>/WillowGame/Movies` (or Aspyr Linux lowercase equivalent,
-    /// or a direct `Movies` directory) for Borderlands 2 startup `.bik` movies, preferring `_4K.bik`
-    /// variants when available. Never panics on missing folders or partial installs.
+    /// Dynamically scans `<install_root>/WillowGame/Movies` (Windows or Aspyr Linux lowercase
+    /// layout, or a direct `Movies` directory) for Borderlands 2 Bink 1 (`.bik`) startup movies.
+    /// Never panics on missing folders or partial installs.
     pub fn discover(install_root_or_movies: &Path) -> Self {
         let Some(movies_dir) = resolve_movies_dir(install_root_or_movies) else {
             return Self::default();
         };
 
         let find_stage = |stage: IntroStage, sub_txt: Option<&str>| -> Option<DiscoveredIntroMovie> {
-            for &name in stage.movie_candidates() {
-                if let Ok(Some(path)) = install::resolve_child(&movies_dir, name)
-                    && path.is_file()
-                {
-                    let is_4k = name.to_ascii_lowercase().contains("_4k.");
-                    let header = read_bink_header(&path);
-                    let subtitle_script_path = sub_txt.and_then(|txt| {
-                        install::resolve_child(&movies_dir, txt)
-                            .ok()
-                            .flatten()
-                            .filter(|p| p.is_file())
-                    });
-                    return Some(DiscoveredIntroMovie {
-                        stage,
-                        path,
-                        is_4k_variant: is_4k,
-                        header,
-                        subtitle_script_path,
-                    });
-                }
-            }
-            None
+            let stem = stage.movie_stem()?;
+            let path = resolve_bink1_movie(&movies_dir, stem)?;
+            let is_4k = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_ascii_lowercase().contains("_4k."))
+                .unwrap_or(false);
+            let header = read_bink_header(&path);
+            let subtitle_script_path = sub_txt.and_then(|txt| {
+                install::resolve_child(&movies_dir, txt)
+                    .ok()
+                    .flatten()
+                    .filter(|p| p.is_file())
+            });
+            Some(DiscoveredIntroMovie {
+                stage,
+                path,
+                is_4k_variant: is_4k,
+                header,
+                subtitle_script_path,
+            })
         };
 
-        let loading_movie = ["Loading_4K.bik", "Loading.bik"].iter().find_map(|&name| {
-            install::resolve_child(&movies_dir, name)
-                .ok()
-                .flatten()
-                .filter(|p| p.is_file())
-        });
+        let publisher_logo = find_stage(IntroStage::PublisherLogo, None);
+        let developer_logo = find_stage(IntroStage::DeveloperLogo, None);
+        let nvidia_logo = find_stage(IntroStage::NvidiaLogo, None);
+        let attract_movie = find_stage(IntroStage::AttractMovie, Some("Attract.txt"));
+        let loading_movie = resolve_bink1_movie(&movies_dir, "Loading");
 
         Self {
-            movies_dir: Some(movies_dir.clone()),
-            publisher_logo: find_stage(IntroStage::PublisherLogo, None),
-            developer_logo: find_stage(IntroStage::DeveloperLogo, None),
-            attract_movie: find_stage(IntroStage::AttractMovie, Some("Attract.txt")),
+            movies_dir: Some(movies_dir),
+            publisher_logo,
+            developer_logo,
+            nvidia_logo,
+            attract_movie,
             loading_movie,
         }
     }
 
-    /// Returns the discovered movie descriptor for `stage`, if installed.
+    /// Returns the discovered movie descriptor for `stage`, if installed as a decodable Bink 1 file.
     pub fn movie_for_stage(&self, stage: IntroStage) -> Option<&DiscoveredIntroMovie> {
         match stage {
             IntroStage::PublisherLogo => self.publisher_logo.as_ref(),
             IntroStage::DeveloperLogo => self.developer_logo.as_ref(),
+            IntroStage::NvidiaLogo => self.nvidia_logo.as_ref(),
             IntroStage::AttractMovie => self.attract_movie.as_ref(),
             IntroStage::Complete => None,
         }
     }
 }
 
-/// Configuration controlling Borderlands 2 startup intro playback (**UNVERIFIED** host flags).
+/// Configuration controlling Borderlands 2 startup intro playback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StartupIntroConfig {
     /// Skips all startup intro stages immediately when `true`.
     pub skip_intro: bool,
-    /// Plays the optional skippable opening `Attract[_4K].bik` stage after `Gearbox_logo`.
+    /// Plays the optional skippable opening `Attract.bik` stage after `NVidia.bik`.
     pub play_attract: bool,
     /// Instant-boot fast path: bypasses startup logos straight into menu/gameplay when `true`.
     pub instant_boot: bool,
+    /// Plays decoded `.bik` audio tracks alongside video when an OS audio device is available.
+    pub enable_audio: bool,
 }
 
 impl Default for StartupIntroConfig {
@@ -401,21 +332,23 @@ impl Default for StartupIntroConfig {
 }
 
 impl StartupIntroConfig {
-    /// Standard authentic startup sequence: `2K_logo` -> `Gearbox_logo` -> `Complete`.
+    /// Standard authentic startup sequence: `2K_logo.bik` -> `Gearbox_logo.bik` -> `NVidia.bik` -> `Complete`.
     pub const fn standard() -> Self {
         Self {
             skip_intro: false,
             play_attract: false,
             instant_boot: false,
+            enable_audio: true,
         }
     }
 
-    /// Full opening sequence including the skippable `Attract` movie.
+    /// Full opening sequence including the skippable `Attract.bik` movie.
     pub const fn with_attract() -> Self {
         Self {
             skip_intro: false,
             play_attract: true,
             instant_boot: false,
+            enable_audio: true,
         }
     }
 
@@ -425,6 +358,7 @@ impl StartupIntroConfig {
             skip_intro: false,
             play_attract: false,
             instant_boot: true,
+            enable_audio: false,
         }
     }
 
@@ -434,6 +368,7 @@ impl StartupIntroConfig {
             skip_intro: true,
             play_attract: false,
             instant_boot: false,
+            enable_audio: false,
         }
     }
 
@@ -443,17 +378,21 @@ impl StartupIntroConfig {
     }
 }
 
-/// Mutable state machine tracking the Borderlands 2 startup intro sequence, active discovered
-/// movie path, skippable stage transitions, and optional pushed RGBA8 video frames from a future
-/// live Bink 1/2 decoder bridge (**UNVERIFIED** host state machine).
-#[derive(Debug, Clone)]
+/// Mutable state machine driving real Borderlands 2 Bink 1 startup movie playback
+/// (`2K_logo.bik` -> `Gearbox_logo.bik` -> `NVidia.bik` -> optional `Attract.bik` -> `Complete`).
+///
+/// When `ffmpeg` is missing or a stage's `.bik` file is unavailable, that stage skips cleanly
+/// without ever showing fake placeholder splash cards.
 pub struct StartupIntroState {
     config: StartupIntroConfig,
     discovered: DiscoveredStartupMovies,
     stage: IntroStage,
     stage_elapsed_sec: f32,
     total_elapsed_sec: f32,
-    // Reusable RGBA8 video frame buffer pushed by a future live Bink 1/2 decoder bridge.
+    auto_bink_playback: bool,
+    active_player: Option<BinkVideoPlayer>,
+    last_player_frame_index: Option<u64>,
+    // Reusable RGBA8 video frame buffer pushed from `BinkVideoPlayer` or direct frame feed.
     frame_width: u32,
     frame_height: u32,
     frame_rgba: Vec<u8>,
@@ -461,8 +400,23 @@ pub struct StartupIntroState {
     frame_generation: u64,
 }
 
+impl std::fmt::Debug for StartupIntroState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StartupIntroState")
+            .field("config", &self.config)
+            .field("stage", &self.stage)
+            .field("stage_elapsed_sec", &self.stage_elapsed_sec)
+            .field("total_elapsed_sec", &self.total_elapsed_sec)
+            .field("has_active_player", &self.active_player.is_some())
+            .field("has_video_frame", &self.has_video_frame)
+            .field("frame_size", &(self.frame_width, self.frame_height))
+            .finish()
+    }
+}
+
 impl StartupIntroState {
-    /// Creates a new startup intro state machine from `config` and pre-discovered movies.
+    /// Creates a manual-frame startup intro state machine from `config` and `discovered` (does not
+    /// spawn `ffmpeg` automatically; intended for unit tests pushing explicit video frames).
     pub fn new(config: StartupIntroConfig, discovered: DiscoveredStartupMovies) -> Self {
         let initial_stage = if config.should_bypass() {
             IntroStage::Complete
@@ -475,6 +429,9 @@ impl StartupIntroState {
             stage: initial_stage,
             stage_elapsed_sec: 0.0,
             total_elapsed_sec: 0.0,
+            auto_bink_playback: false,
+            active_player: None,
+            last_player_frame_index: None,
             frame_width: 0,
             frame_height: 0,
             frame_rgba: Vec::new(),
@@ -483,10 +440,23 @@ impl StartupIntroState {
         }
     }
 
-    /// Discovers installed startup movies under `install_root` and initializes the intro sequence.
+    /// Discovers installed Bink 1 startup movies under `install_root` and starts live
+    /// [`BinkVideoPlayer`] playback for the first available stage.
+    ///
+    /// If `ffmpeg` is missing or no playable Bink 1 startup movie exists, transitions immediately
+    /// to [`IntroStage::Complete`] (zero fake splash cards!).
     pub fn from_install(config: StartupIntroConfig, install_root: &Path) -> Self {
         let discovered = DiscoveredStartupMovies::discover(install_root);
-        Self::new(config, discovered)
+        let mut state = Self::new(config, discovered);
+        state.auto_bink_playback = true;
+        if state.stage != IntroStage::Complete {
+            if find_ffmpeg_executable().is_none() {
+                state.stage = IntroStage::Complete;
+            } else {
+                state.start_or_skip_current_stage();
+            }
+        }
+        state
     }
 
     /// Returns the active [`IntroStage`].
@@ -497,6 +467,11 @@ impl StartupIntroState {
     /// Returns `true` once the startup intro sequence has reached [`IntroStage::Complete`].
     pub const fn is_complete(&self) -> bool {
         matches!(self.stage, IntroStage::Complete)
+    }
+
+    /// Returns `true` when a live [`BinkVideoPlayer`] is actively streaming the current stage.
+    pub fn has_live_player(&self) -> bool {
+        self.active_player.is_some()
     }
 
     /// Returns the discovered movie file path for the currently active stage, if installed.
@@ -531,22 +506,25 @@ impl StartupIntroState {
         self.total_elapsed_sec
     }
 
-    /// Duration in seconds of the currently active stage: uses the discovered `.bik` header
-    /// duration when live video frames are actively pushed, otherwise uses the snappy clean-room
-    /// splash title card duration (**UNVERIFIED** stand-in timing).
+    /// Duration in seconds of the currently active `.bik` stage (from its Bink header).
     pub fn stage_duration_sec(&self) -> f32 {
         if self.stage == IntroStage::Complete {
             return 0.0;
         }
-        if self.has_video_frame
-            && let Some(movie) = self.discovered.movie_for_stage(self.stage)
+        if let Some(ref player) = self.active_player {
+            let dur = player.header().duration_sec() as f32;
+            if dur.is_finite() && dur > 0.1 {
+                return dur;
+            }
+        }
+        if let Some(movie) = self.discovered.movie_for_stage(self.stage)
             && let Some(hdr) = movie.header
             && hdr.duration_sec.is_finite()
-            && hdr.duration_sec > 0.25
+            && hdr.duration_sec > 0.1
         {
             return hdr.duration_sec;
         }
-        self.stage.default_card_duration_sec()
+        0.0
     }
 
     /// Normalized stage completion fraction (`0.0..=1.0`, NaN-safe).
@@ -556,43 +534,81 @@ impl StartupIntroState {
         }
         let dur = self.stage_duration_sec();
         if !dur.is_finite() || dur <= 0.0 {
-            1.0
+            0.0
         } else {
             (self.stage_elapsed_sec / dur).clamp(0.0, 1.0)
         }
     }
 
-    /// Smooth fade envelope (`0.0..=1.0`) at the start and end of each stage (**UNVERIFIED**).
-    pub fn stage_fade_factor(&self) -> f32 {
-        if self.stage == IntroStage::Complete {
-            return 0.0;
+    /// Waits up to `timeout` for the active `BinkVideoPlayer` to deliver its first decoded frame
+    /// (useful for deterministic frame-0 captures and GPU tests).
+    pub fn wait_for_first_frame(&mut self, timeout: Duration) -> bool {
+        let Some(ref mut player) = self.active_player else {
+            return self.has_video_frame;
+        };
+        if let Some(frame) = player.wait_for_frame(timeout).cloned() {
+            self.last_player_frame_index = Some(frame.frame_index);
+            return self.push_video_frame(frame.width, frame.height, &frame.rgba);
         }
-        let dur = self.stage_duration_sec().max(0.01);
-        let fade_window = STAGE_FADE_SEC.min(dur * 0.35);
-        let fade_in = (self.stage_elapsed_sec / fade_window).clamp(0.0, 1.0);
-        let remaining = (dur - self.stage_elapsed_sec).max(0.0);
-        let fade_out = (remaining / fade_window).clamp(0.0, 1.0);
-        fade_in.min(fade_out)
+        false
     }
 
-    /// Advances the intro sequence by `dt_sec` seconds, transitioning cleanly to the next stage
-    /// once the active stage finishes. Ignores negative, zero, or non-finite steps safely.
+    /// Advances the intro sequence by `dt_sec` seconds, polling the live [`BinkVideoPlayer`] for
+    /// new RGBA8 frames and transitioning cleanly to the next movie once the active movie ends.
+    ///
+    /// Ignores negative or non-finite `dt_sec` safely (`0.0` still polls newly arrived frames).
     pub fn tick(&mut self, dt_sec: f32) -> IntroStage {
-        if self.stage == IntroStage::Complete || !dt_sec.is_finite() || dt_sec <= 0.0 {
-            return self.stage;
+        if self.stage == IntroStage::Complete {
+            return IntroStage::Complete;
         }
-        let step = dt_sec.min(600.0);
+        let step = if dt_sec.is_finite() && dt_sec > 0.0 {
+            dt_sec.min(60.0)
+        } else {
+            0.0
+        };
         self.stage_elapsed_sec += step;
         self.total_elapsed_sec += step;
+
+        if self.active_player.is_some() {
+            let polled = if let Some(ref mut player) = self.active_player {
+                let maybe_frame = player.poll_frame().and_then(|f| {
+                    if self.last_player_frame_index != Some(f.frame_index) {
+                        Some(f.clone())
+                    } else {
+                        None
+                    }
+                });
+                let finished = player.is_finished();
+                (maybe_frame, finished)
+            } else {
+                (None, true)
+            };
+
+            if let Some(frame) = polled.0 {
+                self.last_player_frame_index = Some(frame.frame_index);
+                self.push_video_frame(frame.width, frame.height, &frame.rgba);
+            }
+            if polled.1 {
+                self.advance_stage();
+            }
+            return self.stage;
+        }
+
+        // Manual-frame mode (tests pushing synthetic frames directly without `BinkVideoPlayer`).
+        if self.auto_bink_playback {
+            // No live player available -> skip immediately instead of showing a fake splash card!
+            self.advance_stage();
+            return self.stage;
+        }
         let dur = self.stage_duration_sec();
-        if dur <= 0.0 || self.stage_elapsed_sec >= dur {
+        if dur > 0.0 && self.stage_elapsed_sec >= dur {
             self.advance_stage();
         }
         self.stage
     }
 
-    /// Immediately skips the active stage and advances to the next stage in sequence (clearing any
-    /// previously pushed video frame so stale frames never flash across stage transitions).
+    /// Immediately skips the active movie (killing its `ffmpeg` child and silencing audio) and
+    /// starts the next movie in sequence.
     pub fn skip_current(&mut self) -> IntroStage {
         if self.stage == IntroStage::Complete {
             return IntroStage::Complete;
@@ -601,17 +617,19 @@ impl StartupIntroState {
         self.stage
     }
 
-    /// Immediately skips all remaining intro stages and enters [`IntroStage::Complete`].
+    /// Immediately skips all remaining intro movies (killing any active `ffmpeg` child and
+    /// silencing audio) and enters [`IntroStage::Complete`].
     pub fn skip_all(&mut self) {
+        self.stop_active_player();
         self.stage = IntroStage::Complete;
         self.stage_elapsed_sec = 0.0;
         self.clear_video_frame();
     }
 
-    /// Future live Bink 1/2 video decoder hook: pushes one decoded RGBA8 video frame `(width,
-    /// height, rgba)` into the active stage, reusing the internal byte buffer when dimensions stay
-    /// constant. Returns `false` without mutating state if the intro is complete, dimensions are
-    /// zero/oversized, or `rgba.len() != width * height * 4`.
+    /// Pushes one decoded RGBA8 video frame `(width, height, rgba)` into the active stage, reusing
+    /// the internal byte buffer when dimensions stay constant. Returns `false` without mutating
+    /// state if the intro is complete, dimensions are zero/oversized, or
+    /// `rgba.len() != width * height * 4`.
     pub fn push_video_frame(&mut self, width: u32, height: u32, rgba: &[u8]) -> bool {
         if self.stage == IntroStage::Complete {
             return false;
@@ -637,7 +655,7 @@ impl StartupIntroState {
         true
     }
 
-    /// Clears any currently pushed video frame, reverting to the animated splash card fallback.
+    /// Clears any currently pushed video frame.
     pub fn clear_video_frame(&mut self) {
         self.has_video_frame = false;
         self.frame_width = 0;
@@ -664,10 +682,18 @@ impl StartupIntroState {
         ))
     }
 
-    fn advance_stage(&mut self) {
-        self.stage = match self.stage {
+    fn stop_active_player(&mut self) {
+        if let Some(mut player) = self.active_player.take() {
+            player.stop();
+        }
+        self.last_player_frame_index = None;
+    }
+
+    fn next_stage(&self, current: IntroStage) -> IntroStage {
+        match current {
             IntroStage::PublisherLogo => IntroStage::DeveloperLogo,
-            IntroStage::DeveloperLogo => {
+            IntroStage::DeveloperLogo => IntroStage::NvidiaLogo,
+            IntroStage::NvidiaLogo => {
                 if self.config.play_attract {
                     IntroStage::AttractMovie
                 } else {
@@ -675,14 +701,62 @@ impl StartupIntroState {
                 }
             }
             IntroStage::AttractMovie | IntroStage::Complete => IntroStage::Complete,
-        };
+        }
+    }
+
+    fn start_or_skip_current_stage(&mut self) {
+        self.stop_active_player();
+        self.clear_video_frame();
+        self.stage_elapsed_sec = 0.0;
+
+        while self.stage != IntroStage::Complete {
+            let Some(movie) = self.discovered.movie_for_stage(self.stage).cloned() else {
+                // Missing `.bik` for this stage -> skip straight to the next stage (zero fake cards).
+                self.stage = self.next_stage(self.stage);
+                continue;
+            };
+            let opts = BinkVideoOptions {
+                looping: false,
+                enable_audio: self.config.enable_audio,
+                volume: 1.0,
+                start_sec: 0.0,
+            };
+            match BinkVideoPlayer::open(&movie.path, opts) {
+                Ok(player) => {
+                    self.active_player = Some(player);
+                    return;
+                }
+                Err(err) => {
+                    eprintln!(
+                        "startup_intro: skipping {:?} ({}): {err}",
+                        self.stage,
+                        movie.path.display()
+                    );
+                    self.stage = self.next_stage(self.stage);
+                }
+            }
+        }
+    }
+
+    fn advance_stage(&mut self) {
+        self.stop_active_player();
+        self.stage = self.next_stage(self.stage);
         self.stage_elapsed_sec = 0.0;
         self.clear_video_frame();
+        if self.auto_bink_playback && self.stage != IntroStage::Complete {
+            self.start_or_skip_current_stage();
+        }
+    }
+}
+
+impl Drop for StartupIntroState {
+    fn drop(&mut self) {
+        self.stop_active_player();
     }
 }
 
 /// Computes aspect-preserving `contain` destination rectangle `[u0, v0, u1, v1]` in normalized
-/// screen UV space (`[0.0, 1.0]`) so live 16:9 / 4K intro videos never stretch or crop logos.
+/// screen UV space (`[0.0, 1.0]`) so live 16:9 intro videos never stretch or crop logos.
 pub fn compute_video_contain_uv_rect(viewport: (u32, u32), video_size: (u32, u32)) -> [f32; 4] {
     let (vp_w, vp_h) = viewport;
     let (vid_w, vid_h) = video_size;
@@ -695,523 +769,18 @@ pub fn compute_video_contain_uv_rect(viewport: (u32, u32), video_size: (u32, u32
         return [0.0, 0.0, 1.0, 1.0];
     }
     if vp_aspect > vid_aspect {
-        // Viewport wider than video -> pillarbox symmetrically on X.
         let frac_w = (vid_aspect / vp_aspect).clamp(0.02, 1.0);
         let pad_x = ((1.0 - frac_w) * 0.5).clamp(0.0, 0.49);
         [pad_x, 0.0, (1.0 - pad_x).clamp(pad_x + 0.01, 1.0), 1.0]
     } else {
-        // Viewport taller than video -> letterbox symmetrically on Y.
         let frac_h = (vp_aspect / vid_aspect).clamp(0.02, 1.0);
         let pad_y = ((1.0 - frac_h) * 0.5).clamp(0.0, 0.49);
         [0.0, pad_y, 1.0, (1.0 - pad_y).clamp(pad_y + 0.01, 1.0)]
     }
 }
 
-// -----------------------------------------------------------------------------------------------
-// Clean-room splash title card geometry & comic typography (`UNVERIFIED` host stand-in)
-// -----------------------------------------------------------------------------------------------
-
-fn glyph_5x7(ch: char) -> [u8; 7] {
-    match ch.to_ascii_uppercase() {
-        'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
-        'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
-        'C' => [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110],
-        'D' => [0b11100, 0b10010, 0b10001, 0b10001, 0b10001, 0b10010, 0b11100],
-        'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
-        'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
-        'G' => [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01111],
-        'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
-        'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
-        'J' => [0b00111, 0b00010, 0b00010, 0b00010, 0b00010, 0b10010, 0b01100],
-        'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
-        'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
-        'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
-        'N' => [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001],
-        'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
-        'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
-        'Q' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101],
-        'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
-        'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
-        'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
-        'U' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
-        'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
-        'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001],
-        'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
-        'Y' => [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
-        'Z' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
-        '0' => [0b01110, 0b10011, 0b10101, 0b10101, 0b11001, 0b10001, 0b01110],
-        '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
-        '2' => [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111],
-        '3' => [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
-        '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
-        '5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
-        '6' => [0b01110, 0b10000, 0b11110, 0b10001, 0b10001, 0b10001, 0b01110],
-        '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
-        '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
-        '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00001, 0b01110],
-        '/' => [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000],
-        '[' => [0b01110, 0b01000, 0b01000, 0b01000, 0b01000, 0b01000, 0b01110],
-        ']' => [0b01110, 0b00010, 0b00010, 0b00010, 0b00010, 0b00010, 0b01110],
-        '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
-        '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100],
-        ':' => [0b00000, 0b00100, 0b00100, 0b00000, 0b00100, 0b00100, 0b00000],
-        _ => [0; 7],
-    }
-}
-
-fn text_width_5x7(text: &str, scale: f32) -> f32 {
-    let count = text.chars().count();
-    if count == 0 {
-        0.0
-    } else {
-        (count as f32) * 6.0 * scale - scale
-    }
-}
-
-fn modulate_alpha(color: [u8; 4], alpha_scale: f32) -> [u8; 4] {
-    let s = if alpha_scale.is_finite() {
-        alpha_scale.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let a = ((f32::from(color[3]) * s) + 0.5).floor().clamp(0.0, 255.0) as u8;
-    [color[0], color[1], color[2], a]
-}
-
-fn push_bitmap_text_runs(
-    out: &mut Vec<Rect>,
-    x0: f32,
-    y0: f32,
-    scale: f32,
-    expand: f32,
-    text: &str,
-    color: [u8; 4],
-) {
-    if color[3] == 0 {
-        return;
-    }
-    let mut cursor_x = x0;
-    let advance = 6.0 * scale;
-    for ch in text.chars() {
-        let rows = glyph_5x7(ch);
-        for (ry, &bits) in rows.iter().enumerate() {
-            if bits == 0 {
-                continue;
-            }
-            let py0 = y0 + (ry as f32) * scale - expand;
-            let py1 = y0 + (ry as f32 + 1.0) * scale + expand;
-            let mut col = 0u8;
-            while col < 5 {
-                let mask = 1u8 << (4 - col);
-                if (bits & mask) != 0 {
-                    let start = col;
-                    while col < 5 && (bits & (1u8 << (4 - col))) != 0 {
-                        col += 1;
-                    }
-                    out.push(Rect::new(
-                        cursor_x + f32::from(start) * scale - expand,
-                        py0,
-                        cursor_x + f32::from(col) * scale + expand,
-                        py1,
-                        color,
-                    ));
-                } else {
-                    col += 1;
-                }
-            }
-        }
-        cursor_x += advance;
-    }
-}
-
-fn push_outlined_text(
-    out: &mut Vec<Rect>,
-    x0: f32,
-    y0: f32,
-    scale: f32,
-    text: &str,
-    color: [u8; 4],
-    fade: f32,
-) {
-    if text.is_empty() || fade <= 0.01 {
-        return;
-    }
-    let outline_pad = (scale * 0.42).clamp(0.85, 2.6);
-    let shadow = (scale * 0.65).clamp(1.0, 3.0);
-    push_bitmap_text_runs(
-        out,
-        x0 + shadow,
-        y0 + shadow,
-        scale,
-        outline_pad * 0.4,
-        text,
-        modulate_alpha(SPLASH_SHADOW, fade),
-    );
-    push_bitmap_text_runs(
-        out,
-        x0,
-        y0,
-        scale,
-        outline_pad,
-        text,
-        modulate_alpha(SPLASH_OUTLINE, fade),
-    );
-    push_bitmap_text_runs(out, x0, y0, scale, 0.0, text, modulate_alpha(color, fade));
-}
-
-fn push_outlined_segment(
-    out: &mut Vec<Rect>,
-    ax: f32,
-    ay: f32,
-    bx: f32,
-    by: f32,
-    thickness: f32,
-    color: [u8; 4],
-    fade: f32,
-) {
-    let dx = bx - ax;
-    let dy = by - ay;
-    let dist = sqrt_f64(f64::from(dx) * f64::from(dx) + f64::from(dy) * f64::from(dy)) as f32;
-    let half = (thickness * 0.5).max(1.0);
-    let step = (thickness * 0.5).max(1.2);
-    let count = ((dist / step).ceil() as usize).clamp(1, 28);
-    let ink_col = modulate_alpha(INK_BLACK, fade);
-    let fill_col = modulate_alpha(color, fade);
-    let oh = half + 1.5;
-    for i in 0..=count {
-        let t = (i as f32) / (count as f32);
-        let px = ax + dx * t;
-        let py = ay + dy * t;
-        out.push(Rect::new(px - oh, py - oh, px + oh, py + oh, ink_col));
-    }
-    for i in 0..=count {
-        let t = (i as f32) / (count as f32);
-        let px = ax + dx * t;
-        let py = ay + dy * t;
-        out.push(Rect::new(px - half, py - half, px + half, py + half, fill_col));
-    }
-}
-
-/// Draws a clean-room geometric stage emblem (crimson diamond frame for Publisher, rotating cog
-/// ring for Developer, Vault arch emblem for Attract; **UNVERIFIED** host visual stand-in).
-fn push_stage_emblem(
-    out: &mut Vec<Rect>,
-    stage: IntroStage,
-    cx: f32,
-    cy: f32,
-    radius: f32,
-    elapsed_sec: f32,
-    fade: f32,
-) {
-    if !radius.is_finite() || radius < 12.0 || fade <= 0.01 {
-        return;
-    }
-    let ink = modulate_alpha(INK_BLACK, fade);
-    let safe_t = if elapsed_sec.is_finite() && elapsed_sec >= 0.0 {
-        elapsed_sec
-    } else {
-        0.0
-    };
-
-    match stage {
-        IntroStage::PublisherLogo => {
-            // Bold comic-inked crimson shield frame with twin horizontal accent wings.
-            let bw = radius * 1.45;
-            let bh = radius * 0.92;
-            let stroke = (radius * 0.14).clamp(2.5, 6.0);
-            out.push(Rect::new(
-                cx - bw - 3.0,
-                cy - bh - 3.0,
-                cx + bw + 3.0,
-                cy + bh + 3.0,
-                ink,
-            ));
-            out.push(Rect::new(
-                cx - bw,
-                cy - bh,
-                cx + bw,
-                cy + bh,
-                modulate_alpha([24, 10, 14, 240], fade),
-            ));
-            let rim = modulate_alpha(SPLASH_CRIMSON, fade);
-            out.push(Rect::new(cx - bw, cy - bh, cx + bw, cy - bh + stroke, rim));
-            out.push(Rect::new(cx - bw, cy + bh - stroke, cx + bw, cy + bh, rim));
-            out.push(Rect::new(cx - bw, cy - bh, cx - bw + stroke, cy + bh, rim));
-            out.push(Rect::new(cx + bw - stroke, cy - bh, cx + bw, cy + bh, rim));
-            // Inner gold corner pips.
-            let pip = (stroke * 1.4).max(4.0);
-            let gold = modulate_alpha(SPLASH_GOLD, fade);
-            out.push(Rect::new(cx - bw + stroke, cy - bh + stroke, cx - bw + stroke + pip, cy - bh + stroke + pip, gold));
-            out.push(Rect::new(cx + bw - stroke - pip, cy + bh - stroke - pip, cx + bw - stroke, cy + bh - stroke, gold));
-        }
-        IntroStage::DeveloperLogo => {
-            // Animated clean-room industrial gear-tooth ring in Borderlands gold.
-            let teeth = 12usize;
-            let spin = f64::from(safe_t) * 0.85;
-            let ring_r = radius * 0.88;
-            let tooth_r = radius * 1.06;
-            let pip_half = (radius * 0.13).clamp(2.5, 6.5);
-            let gold = modulate_alpha(SPLASH_GOLD, fade);
-            for i in 0..teeth {
-                let a = spin + ((i as f64) / (teeth as f64)) * std::f64::consts::TAU;
-                let tx = cx + (cos_f64(a) as f32) * tooth_r;
-                let ty = cy + (sin_f64(a) as f32) * tooth_r;
-                out.push(Rect::new(tx - pip_half - 1.5, ty - pip_half - 1.5, tx + pip_half + 1.5, ty + pip_half + 1.5, ink));
-                out.push(Rect::new(tx - pip_half, ty - pip_half, tx + pip_half, ty + pip_half, gold));
-            }
-            // Inner ring pips.
-            let segs = 20usize;
-            let rim_half = (radius * 0.09).clamp(2.0, 4.5);
-            let steel = modulate_alpha([196, 208, 222, 245], fade);
-            for i in 0..segs {
-                let a = -spin * 0.5 + ((i as f64) / (segs as f64)) * std::f64::consts::TAU;
-                let px = cx + (cos_f64(a) as f32) * ring_r;
-                let py = cy + (sin_f64(a) as f32) * ring_r;
-                out.push(Rect::new(px - rim_half - 1.0, py - rim_half - 1.0, px + rim_half + 1.0, py + rim_half + 1.0, ink));
-                out.push(Rect::new(px - rim_half, py - rim_half, px + rim_half, py + rim_half, steel));
-            }
-        }
-        IntroStage::AttractMovie => {
-            // Iconic Borderlands Vault ring + inverted-V arch in crimson/gold.
-            let segs = 24usize;
-            let ring_r = radius * 0.94;
-            let dot_half = (radius * 0.10).clamp(2.2, 5.2);
-            let ring_col = modulate_alpha(SPLASH_CRIMSON, fade);
-            for i in 0..segs {
-                let a = ((i as f64) / (segs as f64)) * std::f64::consts::TAU;
-                let px = cx + (cos_f64(a) as f32) * ring_r;
-                let py = cy + (sin_f64(a) as f32) * ring_r;
-                out.push(Rect::new(px - dot_half - 1.5, py - dot_half - 1.5, px + dot_half + 1.5, py + dot_half + 1.5, ink));
-                out.push(Rect::new(px - dot_half, py - dot_half, px + dot_half, py + dot_half, ring_col));
-            }
-            let strut = (radius * 0.18).clamp(3.0, 7.5);
-            push_outlined_segment(
-                out,
-                cx - radius * 0.58,
-                cy + radius * 0.56,
-                cx,
-                cy - radius * 0.68,
-                strut,
-                SPLASH_GOLD,
-                fade,
-            );
-            push_outlined_segment(
-                out,
-                cx + radius * 0.58,
-                cy + radius * 0.56,
-                cx,
-                cy - radius * 0.68,
-                strut,
-                SPLASH_GOLD,
-                fade,
-            );
-        }
-        IntroStage::Complete => {}
-    }
-}
-
-/// Builds the comic-outlined splash title card and `[SPACE / ESC / CLICK] SKIP` prompt quads
-/// strictly clamped inside `(0..width, 0..height)` (**UNVERIFIED** host visual stand-in).
-pub fn build_intro_overlay_rects(
-    viewport: (u32, u32),
-    state: &StartupIntroState,
-    out: &mut Vec<Rect>,
-    text_scratch: &mut String,
-) {
-    out.clear();
-    let (width, height) = viewport;
-    if width == 0 || height == 0 || state.is_complete() {
-        return;
-    }
-
-    let (w, h) = (width as f32, height as f32);
-    let ui_scale = (h / 720.0).clamp(0.45, 1.8);
-    let fade = state.stage_fade_factor();
-    let has_video = state.video_frame().is_some();
-
-    if !has_video {
-        // Dramatic widescreen comic letterbox bars on the attract card.
-        if state.active_stage() == IntroStage::AttractMovie {
-            let bar_h = (h * 0.08).clamp(6.0, 96.0);
-            out.push(Rect::new(0.0, 0.0, w, bar_h, LETTERBOX_BLACK));
-            out.push(Rect::new(0.0, h - bar_h, w, h, LETTERBOX_BLACK));
-        }
-
-        let cx = w * 0.5;
-        let emblem_r = (56.0 * ui_scale).clamp(18.0, h * 0.16);
-        let emblem_cy = h * 0.36;
-        push_stage_emblem(
-            out,
-            state.active_stage(),
-            cx,
-            emblem_cy,
-            emblem_r,
-            state.stage_elapsed_sec(),
-            fade,
-        );
-
-        let (title, subtitle, accent) = match state.active_stage() {
-            IntroStage::PublisherLogo => ("2K", "PRESENTS", SPLASH_CRIMSON),
-            IntroStage::DeveloperLogo => ("GEARBOX SOFTWARE", "STUDIO INTRO", SPLASH_GOLD),
-            IntroStage::AttractMovie => ("BORDERLANDS 2", "OPENING INTRO SEQUENCE", SPLASH_GOLD),
-            IntroStage::Complete => ("", "", SPLASH_WHITE),
-        };
-
-        let title_scale = (5.2 * ui_scale).clamp(1.8, 7.6);
-        let title_w = text_width_5x7(title, title_scale);
-        let title_y = emblem_cy + emblem_r + (26.0 * ui_scale);
-        push_outlined_text(
-            out,
-            (cx - title_w * 0.5).max(8.0),
-            title_y,
-            title_scale,
-            title,
-            SPLASH_WHITE,
-            fade,
-        );
-
-        // Accent rule beneath title.
-        let rule_hw = (title_w * 0.45).clamp(32.0, w * 0.32);
-        let rule_y = title_y + 7.0 * title_scale + (12.0 * ui_scale);
-        let rule_h = (3.5 * ui_scale).clamp(2.0, 5.5);
-        out.push(Rect::new(
-            cx - rule_hw - 1.5,
-            rule_y - 1.5,
-            cx + rule_hw + 1.5,
-            rule_y + rule_h + 1.5,
-            modulate_alpha(INK_BLACK, fade),
-        ));
-        out.push(Rect::new(
-            cx - rule_hw,
-            rule_y,
-            cx + rule_hw,
-            rule_y + rule_h,
-            modulate_alpha(accent, fade),
-        ));
-
-        // Subtitle + optional discovered `.bik` metadata tag (own-words technical readout).
-        let sub_scale = (2.0 * ui_scale).clamp(1.0, 3.2);
-        let sub_y = rule_y + rule_h + (12.0 * ui_scale);
-        text_scratch.clear();
-        text_scratch.push_str(subtitle);
-        if let Some(movie) = state.active_movie()
-            && let Some(hdr) = movie.header
-        {
-            let _ = write!(text_scratch, " - {}X{}", hdr.width, hdr.height);
-        }
-        let sub_w = text_width_5x7(text_scratch, sub_scale);
-        push_outlined_text(
-            out,
-            (cx - sub_w * 0.5).max(8.0),
-            sub_y,
-            sub_scale,
-            text_scratch,
-            SPLASH_SUBTEXT,
-            fade,
-        );
-    }
-
-    // Subtle bottom stage progress rail.
-    let rail_margin = (w * 0.05).clamp(12.0, 64.0);
-    let rail_h = (5.0 * ui_scale).clamp(3.0, 8.0);
-    let rail_y1 = (h - (16.0 * ui_scale).clamp(8.0, 28.0)).max(rail_h + 2.0);
-    let rail_y0 = rail_y1 - rail_h;
-    let rail_w = (w - rail_margin * 2.0).max(8.0);
-    out.push(Rect::new(
-        rail_margin - 1.0,
-        rail_y0 - 1.0,
-        rail_margin + rail_w + 1.0,
-        rail_y1 + 1.0,
-        INK_BLACK,
-    ));
-    out.push(Rect::new(
-        rail_margin,
-        rail_y0,
-        rail_margin + rail_w,
-        rail_y1,
-        BAR_TRACK,
-    ));
-    let fill_w = rail_w * state.stage_progress();
-    if fill_w > 0.5 {
-        let fill_col = if state.active_stage() == IntroStage::PublisherLogo {
-            SPLASH_CRIMSON
-        } else if state.active_stage() == IntroStage::AttractMovie {
-            SPLASH_CYAN
-        } else {
-            BAR_FILL
-        };
-        out.push(Rect::new(
-            rail_margin,
-            rail_y0,
-            rail_margin + fill_w,
-            rail_y1,
-            fill_col,
-        ));
-    }
-
-    // Bottom-right `[SPACE / ESC / CLICK] SKIP` comic prompt pill with gentle breathing pulse.
-    let prompt = "[SPACE / ESC / CLICK] SKIP";
-    let prompt_scale = (1.55 * ui_scale).clamp(0.95, 2.3);
-    let prompt_w = text_width_5x7(prompt, prompt_scale);
-    let prompt_h = 7.0 * prompt_scale;
-    let pad_x = (12.0 * ui_scale).clamp(6.0, 20.0);
-    let pad_y = (7.0 * ui_scale).clamp(4.0, 12.0);
-    let box_w = prompt_w + pad_x * 2.0;
-    let box_h = prompt_h + pad_y * 2.0;
-    let box_x1 = (w - rail_margin).max(box_w + 4.0);
-    let box_x0 = (box_x1 - box_w).max(4.0);
-    let box_y1 = (rail_y0 - (10.0 * ui_scale).clamp(5.0, 16.0)).max(box_h + 4.0);
-    let box_y0 = (box_y1 - box_h).max(2.0);
-    let pulse = 0.78 + 0.22 * (sin_f64(f64::from(state.total_elapsed_sec()) * 3.0) as f32);
-
-    out.push(Rect::new(
-        box_x0 - 2.0,
-        box_y0 - 2.0,
-        box_x1 + 2.0,
-        box_y1 + 2.0,
-        INK_BLACK,
-    ));
-    out.push(Rect::new(box_x0, box_y0, box_x1, box_y1, PROMPT_BG));
-    out.push(Rect::new(
-        box_x0,
-        box_y0,
-        box_x1,
-        box_y0 + 2.0,
-        modulate_alpha(PROMPT_BORDER, pulse),
-    ));
-    out.push(Rect::new(
-        box_x0,
-        box_y1 - 1.5,
-        box_x1,
-        box_y1,
-        modulate_alpha(SPLASH_CYAN, 0.7),
-    ));
-    push_outlined_text(
-        out,
-        box_x0 + pad_x,
-        box_y0 + pad_y,
-        prompt_scale,
-        prompt,
-        PROMPT_TEXT,
-        pulse,
-    );
-
-    // Clamp strictly inside `(0..w, 0..h)`.
-    out.retain_mut(|r| {
-        if !(r.x0.is_finite() && r.y0.is_finite() && r.x1.is_finite() && r.y1.is_finite()) {
-            return false;
-        }
-        r.x0 = r.x0.clamp(0.0, w);
-        r.x1 = r.x1.clamp(0.0, w);
-        r.y0 = r.y0.clamp(0.0, h);
-        r.y1 = r.y1.clamp(0.0, h);
-        r.x1 > r.x0 && r.y1 > r.y0
-    });
-}
-
-/// Self-contained `wgpu` render pass for the Borderlands 2 startup intro sequence supporting both
-/// `Rgba8UnormSrgb` and `Rgba8Unorm` targets with zero per-frame `BindGroup` churn (**UNVERIFIED**
-/// host rendering pass).
+/// Self-contained `wgpu` video presentation pass for real Borderlands 2 startup `.bik` movies
+/// supporting both `Rgba8UnormSrgb` and `Rgba8Unorm` targets with zero per-frame `BindGroup` churn.
 pub struct StartupIntroPass {
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
@@ -1225,19 +794,15 @@ pub struct StartupIntroPass {
     bound_to_video: bool,
     bind_group: wgpu::BindGroup,
     bind_group_rebuilds: u64,
-    overlay: Overlay,
     srgb_target: bool,
-    // Persistent CPU scratch keeping live intro frames strictly zero-allocation.
-    hud_scratch: Vec<Rect>,
-    text_scratch: String,
 }
 
 impl StartupIntroPass {
-    /// Compiles the startup intro WGSL pipeline and creates persistent GPU resources targeting
-    /// `format` (handles both `Rgba8UnormSrgb` and linear `Rgba8Unorm` surfaces).
+    /// Compiles the startup intro WGSL video pipeline and creates persistent GPU resources
+    /// targeting `format` (handles both `Rgba8UnormSrgb` and linear `Rgba8Unorm` surfaces).
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("startup intro backdrop and video shader"),
+            label: Some("startup intro video shader"),
             source: wgpu::ShaderSource::Wgsl(STARTUP_INTRO_SHADER.into()),
         });
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1343,7 +908,6 @@ impl StartupIntroPass {
             &fallback_view,
             &sampler,
         );
-        let overlay = Overlay::new(device, format);
 
         Self {
             pipeline,
@@ -1358,10 +922,7 @@ impl StartupIntroPass {
             bound_to_video: false,
             bind_group,
             bind_group_rebuilds: 0,
-            overlay,
             srgb_target: format.is_srgb(),
-            hud_scratch: Vec::with_capacity(INTRO_HUD_SCRATCH_CAPACITY),
-            text_scratch: String::with_capacity(128),
         }
     }
 
@@ -1393,40 +954,52 @@ impl StartupIntroPass {
     }
 
     /// Number of times the internal `BindGroup` had to be rebuilt (due to video resolution change
-    /// or video-to-fallback toggle). Constant-resolution playback performs zero per-frame rebuilds.
+    /// or video-to-black toggle). Constant-resolution playback performs zero per-frame rebuilds.
     pub const fn bind_group_rebuilds(&self) -> u64 {
         self.bind_group_rebuilds
     }
 
-    /// Returns `true` when a live pushed video texture is currently bound.
+    /// Returns `true` when a live video texture is currently bound.
     pub const fn has_live_video_texture(&self) -> bool {
         self.bound_to_video
     }
 
-    /// Synchronizes any newly pushed video frame from `state` into the persistent GPU texture,
-    /// rebuilding the `BindGroup` ONLY when video dimensions change or when switching between live
-    /// video and splash fallback (zero per-frame BindGroup churn).
-    fn sync_video_texture(
+    /// Uploads one decoded RGBA8 video frame directly to the persistent GPU texture, reusing the
+    /// texture and `BindGroup` whenever `(width, height)` is unchanged (zero per-frame churn).
+    pub fn push_video_frame(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        state: &StartupIntroState,
-    ) -> Option<(u32, u32)> {
-        let Some((w, h, rgba, generation)) = state.video_frame() else {
-            if self.bound_to_video {
-                self.bind_group = Self::create_bind_group(
-                    device,
-                    &self.bind_group_layout,
-                    &self.uniforms,
-                    &self.fallback_view,
-                    &self.sampler,
-                );
-                self.bound_to_video = false;
-                self.bind_group_rebuilds = self.bind_group_rebuilds.saturating_add(1);
-            }
-            return None;
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> bool {
+        if width == 0 || height == 0 || width > MAX_VIDEO_DIM || height > MAX_VIDEO_DIM {
+            return false;
+        }
+        let Some(expected) = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+        else {
+            return false;
         };
+        if rgba.len() != expected {
+            return false;
+        }
+        let next_gen = self.uploaded_generation.wrapping_add(1).max(1);
+        self.upload_video_frame_inner(device, queue, width, height, rgba, next_gen);
+        true
+    }
 
+    fn upload_video_frame_inner(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        w: u32,
+        h: u32,
+        rgba: &[u8],
+        generation: u64,
+    ) {
         let need_new_tex = self.video_tex.is_none() || self.video_size != (w, h);
         if need_new_tex {
             let size = wgpu::Extent3d {
@@ -1497,13 +1070,34 @@ impl StartupIntroPass {
             );
             self.uploaded_generation = generation;
         }
+    }
 
+    fn sync_video_texture(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        state: &StartupIntroState,
+    ) -> Option<(u32, u32)> {
+        let Some((w, h, rgba, generation)) = state.video_frame() else {
+            if self.bound_to_video {
+                self.bind_group = Self::create_bind_group(
+                    device,
+                    &self.bind_group_layout,
+                    &self.uniforms,
+                    &self.fallback_view,
+                    &self.sampler,
+                );
+                self.bound_to_video = false;
+                self.bind_group_rebuilds = self.bind_group_rebuilds.saturating_add(1);
+            }
+            return None;
+        };
+        self.upload_video_frame_inner(device, queue, w, h, rgba, generation);
         Some((w, h))
     }
 
-    /// Encodes one startup intro frame (live pushed RGBA8 video frame OR animated clean-room
-    /// Borderlands-styled splash title card + `[SPACE / ESC / CLICK] SKIP` prompt) into `target`.
-    /// Handles zero-sized viewports cleanly without encoding a pass.
+    /// Encodes one fullscreen letterboxed video frame into `target` (pure matte black when no
+    /// frame has arrived yet or the intro is complete — zero fake splash cards).
     pub fn encode(
         &mut self,
         device: &wgpu::Device,
@@ -1522,12 +1116,13 @@ impl StartupIntroPass {
             Some(dims) => compute_video_contain_uv_rect(size, dims),
             None => [0.0, 0.0, 1.0, 1.0],
         };
+        let active_fade = if state.is_complete() { 0.0 } else { 1.0 };
 
         let uniform_floats: [f32; 12] = [
             state.stage_elapsed_sec(),
             state.stage_progress(),
             state.active_stage().shader_id(),
-            state.stage_fade_factor(),
+            active_fade,
             if self.srgb_target { 1.0 } else { 0.0 },
             vp_aspect,
             if video_dims.is_some() { 1.0 } else { 0.0 },
@@ -1543,36 +1138,29 @@ impl StartupIntroPass {
         }
         queue.write_buffer(&self.uniforms, 0, &uniform_bytes);
 
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("startup intro backdrop pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.bind_group, &[]);
-            pass.draw(0..3, 0..1);
-        }
-
-        build_intro_overlay_rects(size, state, &mut self.hud_scratch, &mut self.text_scratch);
-        if !self.hud_scratch.is_empty() {
-            self.overlay
-                .encode(queue, encoder, target, size, &self.hud_scratch);
-        }
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("startup intro video pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.draw(0..3, 0..1);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bink_video::decode_bink1_single_frame;
     use crate::executor::block_on;
     use std::fs;
     use std::sync::{Arc, Mutex};
@@ -1612,7 +1200,6 @@ mod tests {
         assert_eq!(parsed2.height, 2160);
         assert!((parsed2.duration_sec - 10.01).abs() < 0.05);
 
-        // Corrupt magic, truncated buffer, zero fps_den, or zero size must return None safely.
         assert!(parse_bink_header(&b1[..16]).is_none());
         let bad_magic = make_synthetic_bink_header(*b"NOPE", 60, 1280, 720, 30, 1);
         assert!(parse_bink_header(&bad_magic).is_none());
@@ -1623,7 +1210,7 @@ mod tests {
     }
 
     #[test]
-    fn startup_movie_discovery_prefers_4k_and_falls_back_to_standard_bik() {
+    fn startup_movie_discovery_prefers_bink1_over_4k_and_skips_kb2() {
         let tmp = std::env::temp_dir().join(format!(
             "ow_startup_intro_discovery_{}",
             std::process::id()
@@ -1632,35 +1219,39 @@ mod tests {
         let movies = tmp.join("WillowGame").join("Movies");
         fs::create_dir_all(&movies).unwrap();
 
-        let h_hd = make_synthetic_bink_header(*b"BIKi", 150, 1280, 720, 30, 1);
-        let h_4k = make_synthetic_bink_header(*b"KB2j", 240, 3840, 2160, 30, 1);
+        let h_b1 = make_synthetic_bink_header(*b"BIKi", 164, 1280, 720, 30, 1);
+        let h_b1_4k = make_synthetic_bink_header(*b"BIKi", 181, 1920, 1088, 30, 1);
+        let h_kb2 = make_synthetic_bink_header(*b"KB2j", 240, 3840, 2160, 30, 1);
 
-        // Publisher has both standard and 4K -> must prefer 4K.
-        fs::write(movies.join("2K_logo.bik"), h_hd).unwrap();
-        fs::write(movies.join("2K_logo_4K.bik"), h_4k).unwrap();
-        // Developer has only standard -> must fall back cleanly.
-        fs::write(movies.join("Gearbox_logo.bik"), h_hd).unwrap();
-        // Attract has 4K + subtitle cue sheet.
-        fs::write(movies.join("Attract_4K.bik"), h_4k).unwrap();
+        // Publisher has both standard BIKi and 4K BIKi -> must prefer standard `2K_logo.bik`.
+        fs::write(movies.join("2K_logo.bik"), h_b1).unwrap();
+        fs::write(movies.join("2K_logo_4K.bik"), h_b1_4k).unwrap();
+        // Developer has only standard BIKi.
+        fs::write(movies.join("Gearbox_logo.bik"), h_b1).unwrap();
+        // NVidia has BIKi standard + KB2j 4K -> must select BIKi `NVidia.bik`.
+        fs::write(movies.join("NVidia.bik"), h_b1).unwrap();
+        fs::write(movies.join("NVidia_4K.bik"), h_kb2).unwrap();
+        // Attract has ONLY KB2j -> must be skipped (`None`).
+        fs::write(movies.join("Attract_4K.bik"), h_kb2).unwrap();
         fs::write(movies.join("Attract.txt"), "1\n10,15,SyntheticCue\n").unwrap();
-        fs::write(movies.join("Loading.bik"), h_hd).unwrap();
+        fs::write(movies.join("Loading.bik"), h_b1).unwrap();
+        fs::write(movies.join("Loading_4K.bik"), h_kb2).unwrap();
 
         let discovered = DiscoveredStartupMovies::discover(&tmp);
         assert!(discovered.movies_dir.is_some());
 
-        let pub_mov = discovered.publisher_logo.as_ref().expect("publisher movie");
-        assert!(pub_mov.is_4k_variant);
+        let pub_mov = discovered.publisher_logo.as_ref().expect("2K_logo.bik");
+        assert!(!pub_mov.is_4k_variant);
         assert!(
             pub_mov
                 .path
                 .file_name()
                 .unwrap()
                 .to_string_lossy()
-                .eq_ignore_ascii_case("2K_logo_4K.bik")
+                .eq_ignore_ascii_case("2K_logo.bik")
         );
-        assert_eq!(pub_mov.header.unwrap().width, 3840);
 
-        let dev_mov = discovered.developer_logo.as_ref().expect("developer movie");
+        let dev_mov = discovered.developer_logo.as_ref().expect("Gearbox_logo.bik");
         assert!(!dev_mov.is_4k_variant);
         assert!(
             dev_mov
@@ -1670,100 +1261,101 @@ mod tests {
                 .to_string_lossy()
                 .eq_ignore_ascii_case("Gearbox_logo.bik")
         );
-        assert_eq!(dev_mov.header.unwrap().width, 1280);
 
-        let attr_mov = discovered.attract_movie.as_ref().expect("attract movie");
-        assert!(attr_mov.is_4k_variant);
-        assert!(attr_mov.subtitle_script_path.is_some());
-        assert!(discovered.loading_movie.is_some());
+        let nv_mov = discovered.nvidia_logo.as_ref().expect("NVidia.bik");
+        assert!(!nv_mov.is_4k_variant);
+        assert!(
+            nv_mov
+                .path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .eq_ignore_ascii_case("NVidia.bik")
+        );
 
-        // Missing folder returns empty discovery cleanly.
-        let empty = DiscoveredStartupMovies::discover(&tmp.join("does_not_exist"));
-        assert!(empty.movies_dir.is_none());
-        assert!(empty.publisher_logo.is_none());
+        // KB2-only Attract is rejected cleanly instead of failing at decode time.
+        assert!(discovered.attract_movie.is_none());
+        assert_eq!(
+            discovered
+                .loading_movie
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str()),
+            Some("Loading.bik")
+        );
+
+        // Missing folder degrades cleanly: `from_install` completes immediately (zero fake cards).
+        let missing_state =
+            StartupIntroState::from_install(StartupIntroConfig::standard(), &tmp.join("missing"));
+        assert!(missing_state.is_complete());
 
         let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
-    fn startup_intro_state_machine_handles_configs_ticks_skips_and_video_frames() {
+    fn startup_intro_state_machine_handles_boot_order_skips_and_video_frames() {
         let mut discovered = DiscoveredStartupMovies::default();
         discovered.publisher_logo = Some(DiscoveredIntroMovie {
             stage: IntroStage::PublisherLogo,
-            path: PathBuf::from("2K_logo_4K.bik"),
-            is_4k_variant: true,
-            header: parse_bink_header(&make_synthetic_bink_header(*b"BIKi", 180, 1920, 1088, 30, 1)),
+            path: PathBuf::from("2K_logo.bik"),
+            is_4k_variant: false,
+            header: parse_bink_header(&make_synthetic_bink_header(*b"BIKi", 180, 1280, 720, 30, 1)),
             subtitle_script_path: None,
         });
         discovered.developer_logo = Some(DiscoveredIntroMovie {
             stage: IntroStage::DeveloperLogo,
-            path: PathBuf::from("Gearbox_logo_4K.bik"),
-            is_4k_variant: true,
-            header: parse_bink_header(&make_synthetic_bink_header(*b"BIKi", 210, 1920, 1088, 30, 1)),
+            path: PathBuf::from("Gearbox_logo.bik"),
+            is_4k_variant: false,
+            header: parse_bink_header(&make_synthetic_bink_header(*b"BIKi", 180, 1280, 720, 30, 1)),
+            subtitle_script_path: None,
+        });
+        discovered.nvidia_logo = Some(DiscoveredIntroMovie {
+            stage: IntroStage::NvidiaLogo,
+            path: PathBuf::from("NVidia.bik"),
+            is_4k_variant: false,
+            header: parse_bink_header(&make_synthetic_bink_header(*b"BIKi", 180, 1280, 720, 30, 1)),
             subtitle_script_path: None,
         });
         discovered.attract_movie = Some(DiscoveredIntroMovie {
             stage: IntroStage::AttractMovie,
-            path: PathBuf::from("Attract_4K.bik"),
-            is_4k_variant: true,
-            header: parse_bink_header(&make_synthetic_bink_header(*b"KB2j", 300, 3840, 2160, 30, 1)),
+            path: PathBuf::from("Attract.bik"),
+            is_4k_variant: false,
+            header: parse_bink_header(&make_synthetic_bink_header(*b"BIKi", 300, 1280, 720, 30, 1)),
             subtitle_script_path: None,
         });
 
         // 1. `skip_intro` and `instant_boot` start immediately at Complete.
-        let skipped = StartupIntroState::new(StartupIntroConfig::skipped(), discovered.clone());
-        assert!(skipped.is_complete());
-        assert_eq!(skipped.active_stage(), IntroStage::Complete);
-        assert!(skipped.active_movie_path().is_none());
+        assert!(StartupIntroState::new(StartupIntroConfig::skipped(), discovered.clone()).is_complete());
+        assert!(StartupIntroState::new(StartupIntroConfig::instant_boot(), discovered.clone()).is_complete());
 
-        let instant = StartupIntroState::new(StartupIntroConfig::instant_boot(), discovered.clone());
-        assert!(instant.is_complete());
-        assert_eq!(instant.active_stage(), IntroStage::Complete);
+        // 2. Standard order: PublisherLogo -> DeveloperLogo -> NvidiaLogo -> Complete.
+        let mut state = StartupIntroState::new(StartupIntroConfig::standard(), discovered.clone());
+        assert_eq!(state.active_stage(), IntroStage::PublisherLogo);
+        assert_eq!(state.skip_current(), IntroStage::DeveloperLogo);
+        assert_eq!(state.skip_current(), IntroStage::NvidiaLogo);
+        assert_eq!(state.skip_current(), IntroStage::Complete);
+        assert!(state.is_complete());
 
-        // 2. Standard sequence (`play_attract: false`): PublisherLogo -> DeveloperLogo -> Complete.
-        let mut std_state =
-            StartupIntroState::new(StartupIntroConfig::standard(), discovered.clone());
-        assert_eq!(std_state.active_stage(), IntroStage::PublisherLogo);
-        assert_eq!(std_state.active_movie_path(), Some(Path::new("2K_logo_4K.bik")));
-        // Non-finite and negative ticks are ignored cleanly.
-        assert_eq!(std_state.tick(f32::NAN), IntroStage::PublisherLogo);
-        assert_eq!(std_state.tick(-2.0), IntroStage::PublisherLogo);
-        assert_eq!(std_state.stage_elapsed_sec(), 0.0);
-
-        // Advance through PublisherLogo -> DeveloperLogo -> Complete.
-        assert_eq!(std_state.tick(1.5), IntroStage::PublisherLogo);
-        assert!((std_state.stage_progress() - 0.5).abs() < 1e-4);
-        assert_eq!(std_state.tick(2.0), IntroStage::DeveloperLogo);
-        assert_eq!(std_state.active_movie_path(), Some(Path::new("Gearbox_logo_4K.bik")));
-        assert_eq!(std_state.tick(3.5), IntroStage::Complete);
-        assert!(std_state.is_complete());
-        assert!(std_state.active_movie_path().is_none());
-
-        // 3. Full attract sequence with `skip_current()`, `push_video_frame()`, and `skip_all()`.
-        let mut attract_state =
+        // 3. Full attract order + `push_video_frame` validation + `skip_all`.
+        let mut attract =
             StartupIntroState::new(StartupIntroConfig::with_attract(), discovered.clone());
         let frame_rgba = vec![200u8; 16 * 9 * 4];
-        assert!(attract_state.push_video_frame(16, 9, &frame_rgba));
-        assert!(attract_state.video_frame().is_some());
-        // With live video pushed, stage duration switches to the `.bik` header duration (6.0 s).
-        assert!((attract_state.stage_duration_sec() - 6.0).abs() < 1e-3);
-        // Invalid video frames are rejected without altering state.
-        assert!(!attract_state.push_video_frame(0, 9, &[]));
-        assert!(!attract_state.push_video_frame(16, 9, &[0u8; 12]));
+        assert!(attract.push_video_frame(16, 9, &frame_rgba));
+        assert!(attract.video_frame().is_some());
+        assert!(!attract.push_video_frame(0, 9, &[]));
+        assert!(!attract.push_video_frame(16, 9, &[0u8; 12]));
 
-        // `skip_current` advances to DeveloperLogo and clears stale PublisherLogo video frame.
-        assert_eq!(attract_state.skip_current(), IntroStage::DeveloperLogo);
-        assert!(attract_state.video_frame().is_none());
-        assert_eq!(attract_state.skip_current(), IntroStage::AttractMovie);
-        assert_eq!(attract_state.active_movie_path(), Some(Path::new("Attract_4K.bik")));
-        attract_state.skip_all();
-        assert!(attract_state.is_complete());
-        // Pushing video frame once complete is safely refused.
-        assert!(!attract_state.push_video_frame(16, 9, &frame_rgba));
+        assert_eq!(attract.skip_current(), IntroStage::DeveloperLogo);
+        assert!(attract.video_frame().is_none());
+        assert_eq!(attract.skip_current(), IntroStage::NvidiaLogo);
+        assert_eq!(attract.skip_current(), IntroStage::AttractMovie);
+        attract.skip_all();
+        assert!(attract.is_complete());
+        assert!(!attract.push_video_frame(16, 9, &frame_rgba));
     }
 
     #[test]
-    fn startup_intro_wgpu_pass_readback_covers_srgb_linear_video_frames_and_zero_churn() {
+    fn startup_intro_wgpu_pass_renders_video_frames_with_zero_fake_splash_cards_and_zero_churn() {
         let instance =
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -1808,7 +1400,6 @@ mod tests {
                 let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("startup intro readback encoder"),
                 });
-                // Zero-size viewport must be a safe no-op.
                 pass.encode(&device, &queue, &mut encoder, target_view, (0, 0), state);
                 pass.encode(&device, &queue, &mut encoder, target_view, (w, h), state);
                 encoder.copy_texture_to_buffer(
@@ -1873,46 +1464,21 @@ mod tests {
                 mapped_at_creation: false,
             });
 
-            // 1. Render PublisherLogo, DeveloperLogo, and AttractMovie clean-room splash cards.
+            // 1. With no live video frame pushed, renders pure black (ZERO fake procedural splash cards!).
             let mut state = StartupIntroState::new(
-                StartupIntroConfig::with_attract(),
+                StartupIntroConfig::standard(),
                 DiscoveredStartupMovies::default(),
             );
-            state.tick(1.0); // mid-stage (fade = 1.0)
-            let pub_px = render_and_readback(&mut pass, &target_tex, &target_view, &readback, &state);
-            let pub_lit = pub_px
-                .chunks_exact(4)
-                .filter(|px| px[0] > 18 || px[1] > 18 || px[2] > 18)
-                .count();
+            let no_vid_px =
+                render_and_readback(&mut pass, &target_tex, &target_view, &readback, &state);
             assert!(
-                pub_lit > 4000,
-                "PublisherLogo splash card must render visible content on {:?}, got {}",
-                format,
-                pub_lit
-            );
-            assert_eq!(pass.bind_group_rebuilds(), 0);
-
-            state.skip_current();
-            state.tick(1.2);
-            let dev_px = render_and_readback(&mut pass, &target_tex, &target_view, &readback, &state);
-            assert_ne!(
-                pub_px, dev_px,
-                "DeveloperLogo splash card should differ visually from PublisherLogo on {:?}",
+                no_vid_px.chunks_exact(4).all(|px| px[0] == 0 && px[1] == 0 && px[2] == 0),
+                "without live video frame, must render pure black (zero fake splash cards) on {:?}",
                 format
             );
             assert_eq!(pass.bind_group_rebuilds(), 0);
 
-            state.skip_current();
-            state.tick(1.5);
-            let attr_px = render_and_readback(&mut pass, &target_tex, &target_view, &readback, &state);
-            assert_ne!(
-                dev_px, attr_px,
-                "AttractMovie splash card should differ visually from DeveloperLogo on {:?}",
-                format
-            );
-
-            // 2. Push 10 consecutive frames of constant-resolution video -> exactly 1 BindGroup
-            //    rebuild on first frame, ZERO per-frame churn on frames 2..=10!
+            // 2. Push 10 consecutive constant-resolution video frames -> 1 BindGroup rebuild, 0 churn.
             let mut green_frame = vec![0u8; 32 * 18 * 4];
             for px in green_frame.chunks_exact_mut(4) {
                 px.copy_from_slice(&[24, 224, 96, 255]);
@@ -1922,7 +1488,6 @@ mod tests {
             assert!(pass.has_live_video_texture());
             assert_eq!(pass.bind_group_rebuilds(), 1);
 
-            // Center pixel must clearly reflect the bright green live video frame.
             let center_off = ((h as usize / 2) * (w as usize) + (w as usize / 2)) * 4;
             assert!(
                 vid_px[center_off + 1] > vid_px[center_off].saturating_add(80)
@@ -1932,7 +1497,6 @@ mod tests {
                 &vid_px[center_off..center_off + 4]
             );
 
-            // Subsequent frames at same resolution must cause ZERO additional BindGroup rebuilds!
             for frame_idx in 0..9u8 {
                 let b_val = 60u8.saturating_add(frame_idx.saturating_mul(16));
                 for px in green_frame.chunks_exact_mut(4) {
@@ -1941,13 +1505,9 @@ mod tests {
                 assert!(state.push_video_frame(32, 18, &green_frame));
                 let _ = render_and_readback(&mut pass, &target_tex, &target_view, &readback, &state);
             }
-            assert_eq!(
-                pass.bind_group_rebuilds(),
-                1,
-                "constant-resolution video frames must trigger ZERO per-frame BindGroup rebuilds"
-            );
+            assert_eq!(pass.bind_group_rebuilds(), 1);
 
-            // 3. Completed state renders cleanly to matte black.
+            // 3. Complete renders matte black.
             state.skip_all();
             let done_px = render_and_readback(&mut pass, &target_tex, &target_view, &readback, &state);
             assert!(
@@ -1966,8 +1526,8 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "reads the installed Borderlands 2 WillowGame/Movies/*.bik startup movies"]
-    fn real_install_startup_intro_discovers_bl2_movies_and_headers() {
+    #[ignore = "reads installed Borderlands 2 WillowGame/Movies/*.bik and streams live frames"]
+    fn real_install_startup_intro_discovers_and_streams_bl2_bink1_movies() {
         let root = std::env::var_os("OW_BL2_ROOT")
             .or_else(|| std::env::var_os("OPENWILLOW_BL2"))
             .map(PathBuf::from)
@@ -1977,61 +1537,44 @@ mod tests {
         assert!(root.is_dir(), "BL2 install folder not found at {:?}", root);
 
         let discovered = DiscoveredStartupMovies::discover(&root);
-        assert!(discovered.movies_dir.is_some());
-
         let pub_mov = discovered
             .publisher_logo
             .as_ref()
-            .expect("2K_logo[_4K].bik must be discovered");
+            .expect("2K_logo.bik must be discovered");
         let dev_mov = discovered
             .developer_logo
             .as_ref()
-            .expect("Gearbox_logo[_4K].bik must be discovered");
+            .expect("Gearbox_logo.bik must be discovered");
+        let nv_mov = discovered
+            .nvidia_logo
+            .as_ref()
+            .expect("NVidia.bik must be discovered");
         let attr_mov = discovered
             .attract_movie
             .as_ref()
-            .expect("Attract[_4K].bik must be discovered");
-        assert!(
-            discovered.loading_movie.is_some(),
-            "Loading[_4K].bik must be discovered"
-        );
+            .expect("Attract.bik must be discovered");
+        assert!(discovered.loading_movie.is_some());
 
-        let pub_hdr = pub_mov.header.expect("2K_logo Bink header must parse");
-        let dev_hdr = dev_mov.header.expect("Gearbox_logo Bink header must parse");
-        let attr_hdr = attr_mov.header.expect("Attract Bink header must parse");
-        assert!(pub_hdr.width >= 1280 && pub_hdr.height >= 720 && pub_hdr.duration_sec > 1.0);
-        assert!(dev_hdr.width >= 1280 && dev_hdr.height >= 720 && dev_hdr.duration_sec > 1.0);
-        assert!(attr_hdr.width >= 1280 && attr_hdr.height >= 720 && attr_hdr.duration_sec > 30.0);
+        // Verify live frame decode from 2K_logo.bik and Gearbox_logo.bik.
+        let f_2k = decode_bink1_single_frame(&pub_mov.path, 2.5).expect("2K_logo frame");
+        let f_gbx = decode_bink1_single_frame(&dev_mov.path, 3.0).expect("Gearbox_logo frame");
+        assert_eq!((f_2k.width, f_2k.height), (1280, 720));
+        assert_eq!((f_gbx.width, f_gbx.height), (1280, 720));
 
-        let mut state = StartupIntroState::from_install(StartupIntroConfig::with_attract(), &root);
+        // Live state machine (silent for test) opens 2K -> skips to Gearbox -> NVidia -> Attract -> Complete.
+        let mut cfg = StartupIntroConfig::with_attract();
+        cfg.enable_audio = false;
+        let mut state = StartupIntroState::from_install(cfg, &root);
         assert_eq!(state.active_stage(), IntroStage::PublisherLogo);
-        assert_eq!(state.active_movie_path(), Some(pub_mov.path.as_path()));
+        assert!(state.wait_for_first_frame(Duration::from_secs(5)));
+        assert!(state.video_frame().is_some());
         assert_eq!(state.skip_current(), IntroStage::DeveloperLogo);
         assert_eq!(state.active_movie_path(), Some(dev_mov.path.as_path()));
+        assert_eq!(state.skip_current(), IntroStage::NvidiaLogo);
+        assert_eq!(state.active_movie_path(), Some(nv_mov.path.as_path()));
         assert_eq!(state.skip_current(), IntroStage::AttractMovie);
         assert_eq!(state.active_movie_path(), Some(attr_mov.path.as_path()));
         state.skip_all();
         assert!(state.is_complete());
-
-        eprintln!(
-            "[real-install startup_intro] pub={:?} ({}x{}, {:?}s, 4k={}) dev={:?} ({}x{}, {:?}s, 4k={}) attract={:?} ({}x{}, {:?}s, bink2={}, txt={:?}) loading={:?}",
-            pub_mov.path.file_name(),
-            pub_hdr.width,
-            pub_hdr.height,
-            pub_hdr.duration_sec,
-            pub_mov.is_4k_variant,
-            dev_mov.path.file_name(),
-            dev_hdr.width,
-            dev_hdr.height,
-            dev_hdr.duration_sec,
-            dev_mov.is_4k_variant,
-            attr_mov.path.file_name(),
-            attr_hdr.width,
-            attr_hdr.height,
-            attr_hdr.duration_sec,
-            attr_hdr.is_bink2,
-            attr_mov.subtitle_script_path.as_ref().and_then(|p| p.file_name()),
-            discovered.loading_movie.as_ref().and_then(|p| p.file_name()),
-        );
     }
 }

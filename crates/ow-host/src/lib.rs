@@ -13,6 +13,7 @@ pub mod angel_vog;
 pub mod app;
 pub mod args;
 pub mod audio;
+pub mod bink_video;
 pub mod early_campaign;
 pub mod executor;
 pub mod gear_visuals;
@@ -61,6 +62,7 @@ pub mod bsp_draw;
 pub mod loadout;
 pub mod sanctuary_pillar;
 pub mod sanctuary_slice;
+pub mod sm3_wgsl;
 pub mod viewmodel;
 
 /// The code packages every Borderlands 2 install holds in its cooked folder. Only their presence is checked; nothing

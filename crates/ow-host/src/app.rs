@@ -1031,7 +1031,10 @@ impl<S: Simulation> App<S> {
                 self.report.adapter = Some(gpu.adapter.clone());
                 self.report.present_mode = Some(format!("{:?}", gpu.present_mode()));
                 if let Some(loading) = self.loading.as_mut() {
-                    loading.renderer = Some(LoadingScreenRenderer::new(gpu.device(), gpu.format()));
+                    if loading.startup_intro.is_none() {
+                        loading.renderer =
+                            Some(LoadingScreenRenderer::new(gpu.device(), gpu.format()));
+                    }
                 } else if let Some(drawer) = self.drawer.as_mut() {
                     let device_type = gpu.adapter_device_type();
                     drawer.configure_adapter(device_type);
@@ -1157,7 +1160,9 @@ impl<S: Simulation> App<S> {
         self.on_session_finished = Some(handler);
         match next {
             Ok(Some(mut pending)) => {
-                if let Some(gpu) = self.gpu.as_ref() {
+                if pending.phase.startup_intro.is_none()
+                    && let Some(gpu) = self.gpu.as_ref()
+                {
                     pending.phase.renderer =
                         Some(LoadingScreenRenderer::new(gpu.device(), gpu.format()));
                 }
@@ -1265,28 +1270,26 @@ impl<S: Simulation> App<S> {
         } = loading;
         let rendered = gpu.render_with(&mut |device, queue, encoder, view, size| {
             let mut intro_rendered = false;
+            let has_intro_hook = startup_intro.is_some();
             if let Some(intro) = startup_intro.as_mut()
                 && intro.is_active()
             {
                 intro_rendered = intro.encode(device, queue, encoder, view, size, dt, &progress)?;
             }
             if !intro_rendered {
-                if let Some(loading_renderer) = renderer.as_mut() {
+                if !has_intro_hook
+                    && let Some(loading_renderer) = renderer.as_mut()
+                {
                     loading_renderer.encode(queue, encoder, view, size, dt, &progress);
                 } else {
                     drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("loading clear"),
+                        label: Some("loading matte black clear"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                             view,
                             depth_slice: None,
                             resolve_target: None,
                             ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color {
-                                    r: 0.006,
-                                    g: 0.022,
-                                    b: 0.072,
-                                    a: 1.0,
-                                }),
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                                 store: wgpu::StoreOp::Store,
                             },
                         })],
