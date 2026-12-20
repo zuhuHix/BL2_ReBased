@@ -17,6 +17,7 @@ pub mod early_campaign;
 pub mod executor;
 pub mod gear_visuals;
 pub mod gpu;
+pub mod live_tune;
 pub mod loading_screen;
 pub mod sim;
 pub mod startup_intro;

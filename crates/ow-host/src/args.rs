@@ -50,6 +50,12 @@
 //!   `DIR`; a pawn whose mesh has no export there is reported and not drawn.
 //! - `ow-host --headless-probe`: creates a wgpu instance and adapter with no window and prints the adapter. It reads
 //!   nothing from any install, so it takes no `--game`.
+//! - `--live-tune` and `--live-tune-file FILE` (with `--play`, Wave 7 Lane W7-5; **UNVERIFIED** host dev tooling):
+//!   enables real-time hot-reload tuning from `local/live_tune.json` (or `FILE`), including optional WGSL shader
+//!   overrides and `F9` / `capture_now` snapshot + camera telemetry dumps.
+//! - `--camera X,Y,Z,PITCH_DEG,YAW_DEG,ROLL_DEG` and `--camera-u16 X,Y,Z,PITCH_U16,YAW_U16,ROLL_U16` (with `--play`
+//!   or `--map NAME --window/--frames`, Wave 7 Lane W7-5; **UNVERIFIED** host dev tooling): launches directly at an
+//!   exact Twin-Camera bookmark pose.
 //!
 //! Every window run needs `--game`: the host never runs without the player's installed game (AGENTS.md rule 11),
 //! even while it draws nothing from it.
@@ -63,9 +69,9 @@ use std::path::PathBuf;
 pub const DEFAULT_UNIFIED_SAVE_SLOT: u32 = 1;
 
 pub const USAGE: &str = "usage: ow-host --game <Borderlands 2 install folder> [--window | --frames N [--time-limit S]] [--no-vsync]\n       \
-                         [--map NAME [--size WxH] [--screenshot PATH]]\n       \
+                         [--map NAME [--size WxH] [--screenshot PATH] [--camera X,Y,Z,PITCH,YAW,ROLL | --camera-u16 X,Y,Z,PITCH_U16,YAW_U16,ROLL_U16]]\n       \
                          ow-host --game <Borderlands 2 install folder> --walk\n       \
-                         ow-host --game <Borderlands 2 install folder> [--map NAME] --play [--play-script FILE] [--weapon FILE] [--roll-gun QUERY]... [--arms DIR] [--pawn NAME DIR X Y Z YAW]... [--world-pawns DIR]... [--ui-swf FILE]... [--no-ui] [--no-world] [--fov DEG] [--save-slot N] [--import-bl2-save FILE] [--front-end] [--skip-intro] [--size WxH] [--screenshot PATH] [--no-vsync]\n       \
+                         ow-host --game <Borderlands 2 install folder> [--map NAME] --play [--play-script FILE] [--weapon FILE] [--roll-gun QUERY]... [--arms DIR] [--pawn NAME DIR X Y Z YAW]... [--world-pawns DIR]... [--ui-swf FILE]... [--no-ui] [--no-world] [--fov DEG] [--save-slot N] [--import-bl2-save FILE] [--front-end] [--skip-intro] [--live-tune] [--live-tune-file FILE] [--camera X,Y,Z,PITCH,YAW,ROLL | --camera-u16 X,Y,Z,PITCH_U16,YAW_U16,ROLL_U16] [--size WxH] [--screenshot PATH] [--no-vsync]\n       \
                          ow-host --game <Borderlands 2 install folder> --map NAME --play-script FILE [--weapon FILE] [--roll-gun QUERY]... [--ui-swf FILE]... [--no-world] [--save-slot N] [--import-bl2-save FILE] [--front-end]\n       \
                          ow-host --slice-gate [--cooked DIR | --game DIR] [--windowed [--size WxH] [--no-vsync]] [--past-errors] [--ui-swf FILE]...\n       \
                          ow-host --headless-probe";
@@ -174,6 +180,41 @@ pub enum Command {
     },
 }
 
+/// Full parsed CLI result: the primary [`Command`] plus optional live-tuning and exact camera
+/// launch overrides (Wave 7 Lane W7-5; **UNVERIFIED** host dev tooling).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedArgs {
+    pub command: Command,
+    /// Path to the hot-reloaded `live_tune.json` file when `--live-tune` or `--live-tune-file`
+    /// was given (`None` when disabled; `--live-tune` defaults to
+    /// [`crate::live_tune::DEFAULT_LIVE_TUNE_PATH`]).
+    pub live_tune: Option<PathBuf>,
+    /// Exact camera pose `[x, y, z, pitch_deg, yaw_deg, roll_deg]` from `--camera`.
+    pub camera: Option<[f32; 6]>,
+    /// Exact camera pose `(eye_xyz, [pitch_u16, yaw_u16, roll_u16])` from `--camera-u16`.
+    pub camera_u16: Option<([f32; 3], [u16; 3])>,
+}
+
+impl ParsedArgs {
+    /// Returns the requested camera pose as `[x, y, z, pitch_deg, yaw_deg, roll_deg]`,
+    /// converting `--camera-u16` via [`crate::live_tune::u16_rotator_to_signed_deg`] when set.
+    pub fn effective_camera_deg(&self) -> Option<[f32; 6]> {
+        if let Some(cam) = self.camera {
+            return Some(cam);
+        }
+        self.camera_u16.map(|(eye, rot)| {
+            [
+                eye[0],
+                eye[1],
+                eye[2],
+                crate::live_tune::u16_rotator_to_signed_deg(rot[0]) as f32,
+                crate::live_tune::u16_rotator_to_signed_deg(rot[1]) as f32,
+                crate::live_tune::u16_rotator_to_signed_deg(rot[2]) as f32,
+            ]
+        })
+    }
+}
+
 /// `WxH` with both parts positive whole numbers.
 fn parse_size(text: &str) -> Option<(u32, u32)> {
     let (w, h) = text.split_once(['x', 'X'])?;
@@ -181,8 +222,82 @@ fn parse_size(text: &str) -> Option<(u32, u32)> {
     (w > 0 && h > 0).then_some((w, h))
 }
 
+fn parse_camera_deg(text: &str) -> Result<[f32; 6], String> {
+    let parts: Vec<&str> = text.split(',').map(str::trim).collect();
+    if parts.len() != 6 {
+        return Err(format!(
+            "--camera needs 6 comma-separated numbers (x,y,z,pitch_deg,yaw_deg,roll_deg), got {}",
+            parts.len()
+        ));
+    }
+    let parse_bounded = |idx: usize, label: &str, min: f64, max: f64| -> Result<f32, String> {
+        let raw = parts[idx];
+        let val = raw
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= min && *v <= max)
+            .ok_or_else(|| {
+                format!("--camera {label} must be a finite number in {min}..={max}, not {raw:?}")
+            })?;
+        Ok(val as f32)
+    };
+    Ok([
+        parse_bounded(0, "x", -1.0e7, 1.0e7)?,
+        parse_bounded(1, "y", -1.0e7, 1.0e7)?,
+        parse_bounded(2, "z", -1.0e7, 1.0e7)?,
+        parse_bounded(3, "pitch_deg", -90.0, 90.0)?,
+        parse_bounded(4, "yaw_deg", -360.0, 360.0)?,
+        parse_bounded(5, "roll_deg", -360.0, 360.0)?,
+    ])
+}
+
+fn parse_camera_u16(text: &str) -> Result<([f32; 3], [u16; 3]), String> {
+    let parts: Vec<&str> = text.split(',').map(str::trim).collect();
+    if parts.len() != 6 {
+        return Err(format!(
+            "--camera-u16 needs 6 comma-separated values (x,y,z,pitch_u16,yaw_u16,roll_u16), got {}",
+            parts.len()
+        ));
+    }
+    let parse_coord = |idx: usize, label: &str| -> Result<f32, String> {
+        let raw = parts[idx];
+        let val = raw
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && v.abs() <= 1.0e7)
+            .ok_or_else(|| {
+                format!("--camera-u16 {label} must be a finite coordinate in -1e7..=1e7, not {raw:?}")
+            })?;
+        Ok(val as f32)
+    };
+    let parse_u16 = |idx: usize, label: &str| -> Result<u16, String> {
+        let raw = parts[idx];
+        raw.parse::<u16>().map_err(|_| {
+            format!("--camera-u16 {label} must be an integer in 0..=65535, not {raw:?}")
+        })
+    };
+    Ok((
+        [
+            parse_coord(0, "x")?,
+            parse_coord(1, "y")?,
+            parse_coord(2, "z")?,
+        ],
+        [
+            parse_u16(3, "pitch_u16")?,
+            parse_u16(4, "yaw_u16")?,
+            parse_u16(5, "roll_u16")?,
+        ],
+    ))
+}
+
 /// Parses the arguments after the program name. The error is a one-line reason; print [`USAGE`] after it.
 pub fn parse(args: &[OsString]) -> Result<Command, String> {
+    parse_full(args).map(|parsed| parsed.command)
+}
+
+/// Parses the arguments after the program name and also returns live-tune and exact-camera launch
+/// overrides (`--live-tune`, `--live-tune-file`, `--camera`, `--camera-u16`; Wave 7 Lane W7-5).
+pub fn parse_full(args: &[OsString]) -> Result<ParsedArgs, String> {
     let mut game: Option<PathBuf> = None;
     let mut window = false;
     let mut frames: Option<u32> = None;
@@ -208,6 +323,10 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
     let mut import_bl2_save: Option<PathBuf> = None;
     let mut front_end = false;
     let mut skip_intro = false;
+    let mut live_tune_flag = false;
+    let mut live_tune_file: Option<PathBuf> = None;
+    let mut camera: Option<[f32; 6]> = None;
+    let mut camera_u16: Option<([f32; 3], [u16; 3])> = None;
     let mut slice_gate = false;
     let mut cooked: Option<PathBuf> = None;
     let mut windowed = false;
@@ -369,6 +488,42 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
             }
             "--front-end" => front_end = set_once(front_end, "--front-end")?,
             "--skip-intro" => skip_intro = set_once(skip_intro, "--skip-intro")?,
+            "--live-tune" => live_tune_flag = set_once(live_tune_flag, "--live-tune")?,
+            "--live-tune-file" => {
+                let path = it.next().ok_or("--live-tune-file needs a file path")?;
+                if path.is_empty()
+                    || path.to_str().is_some_and(|s| s.trim().is_empty())
+                {
+                    return Err("--live-tune-file needs a non-empty file path".into());
+                }
+                if live_tune_file.replace(PathBuf::from(path)).is_some() {
+                    return Err("--live-tune-file given twice".into());
+                }
+            }
+            "--camera" => {
+                let raw = it
+                    .next()
+                    .ok_or("--camera needs x,y,z,pitch_deg,yaw_deg,roll_deg")?;
+                let text = raw
+                    .to_str()
+                    .ok_or("--camera value must be valid UTF-8")?;
+                let parsed = parse_camera_deg(text)?;
+                if camera.replace(parsed).is_some() {
+                    return Err("--camera given twice".into());
+                }
+            }
+            "--camera-u16" => {
+                let raw = it
+                    .next()
+                    .ok_or("--camera-u16 needs x,y,z,pitch_u16,yaw_u16,roll_u16")?;
+                let text = raw
+                    .to_str()
+                    .ok_or("--camera-u16 value must be valid UTF-8")?;
+                let parsed = parse_camera_u16(text)?;
+                if camera_u16.replace(parsed).is_some() {
+                    return Err("--camera-u16 given twice".into());
+                }
+            }
             "--slice-gate" => slice_gate = set_once(slice_gate, "--slice-gate")?,
             "--windowed" => windowed = set_once(windowed, "--windowed")?,
             "--past-errors" => past_errors = set_once(past_errors, "--past-errors")?,
@@ -418,6 +573,19 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
     if front_end && !play {
         return Err("--front-end needs --play".into());
     }
+    let live_tune = live_tune_file.or_else(|| {
+        live_tune_flag.then(|| PathBuf::from(crate::live_tune::DEFAULT_LIVE_TUNE_PATH))
+    });
+    let has_camera = camera.is_some() || camera_u16.is_some();
+    if camera.is_some() && camera_u16.is_some() {
+        return Err("--camera and --camera-u16 exclude each other".into());
+    }
+    if live_tune.is_some() && !play {
+        return Err("--live-tune and --live-tune-file need --play".into());
+    }
+    if has_camera && !(play || (map.is_some() && (window || frames.is_some()))) {
+        return Err("--camera and --camera-u16 need --play or --map with --window/--frames".into());
+    }
     if skip_intro && !play {
         return Err("--skip-intro needs --play".into());
     }
@@ -451,10 +619,17 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
             || import_bl2_save.is_some()
             || front_end
             || skip_intro
+            || live_tune.is_some()
+            || has_camera
         {
             return Err("--headless-probe takes no other argument".into());
         }
-        return Ok(Command::HeadlessProbe);
+        return Ok(ParsedArgs {
+            command: Command::HeadlessProbe,
+            live_tune: None,
+            camera: None,
+            camera_u16: None,
+        });
     }
     if slice_gate {
         if window
@@ -476,6 +651,8 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
             || import_bl2_save.is_some()
             || front_end
             || skip_intro
+            || live_tune.is_some()
+            || has_camera
         {
             return Err("--slice-gate takes only --cooked/--game, --windowed, --past-errors, --ui-swf, --size and --no-vsync".into());
         }
@@ -485,22 +662,41 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
         if !windowed && (no_vsync || size.is_some()) {
             return Err("--no-vsync and --size with --slice-gate need --windowed".into());
         }
-        return Ok(Command::SliceGate {
-            game,
-            cooked,
-            windowed,
-            past_errors,
-            ui_swfs,
-            vsync: !no_vsync,
-            size,
+        return Ok(ParsedArgs {
+            command: Command::SliceGate {
+                game,
+                cooked,
+                windowed,
+                past_errors,
+                ui_swfs,
+                vsync: !no_vsync,
+                size,
+            },
+            live_tune: None,
+            camera: None,
+            camera_u16: None,
         });
     }
     let game = game.ok_or("--game is required")?;
     if walk {
-        if window || frames.is_some() || time_limit.is_some() || no_vsync || map.is_some() || play || play_script.is_some() {
+        if window
+            || frames.is_some()
+            || time_limit.is_some()
+            || no_vsync
+            || map.is_some()
+            || play
+            || play_script.is_some()
+            || live_tune.is_some()
+            || has_camera
+        {
             return Err("--walk takes only --game".into());
         }
-        return Ok(Command::Walk { game });
+        return Ok(ParsedArgs {
+            command: Command::Walk { game },
+            live_tune: None,
+            camera: None,
+            camera_u16: None,
+        });
     }
     if play || play_script.is_some() {
         let unified_default_boot =
@@ -528,43 +724,53 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
             return Err("--play runs until it is closed or its script ends: no --window, --frames or --time-limit".into());
         }
         if play {
-            return Ok(Command::Play {
-                game,
-                map,
-                script: play_script,
-                vsync: !no_vsync,
-                size,
-                screenshot,
-                weapon,
-                roll_guns,
-                arms,
-                pawns,
-                world: !no_world,
-                world_pawns,
-                ui_swfs,
-                no_ui,
-                fov_deg: fov_deg.unwrap_or(crate::play::PLAY_DEFAULT_FOV_DEG),
-                save_slot: effective_save_slot,
-                import_bl2_save,
-                front_end: effective_front_end,
-                skip_intro,
+            return Ok(ParsedArgs {
+                command: Command::Play {
+                    game,
+                    map,
+                    script: play_script,
+                    vsync: !no_vsync,
+                    size,
+                    screenshot,
+                    weapon,
+                    roll_guns,
+                    arms,
+                    pawns,
+                    world: !no_world,
+                    world_pawns,
+                    ui_swfs,
+                    no_ui,
+                    fov_deg: fov_deg.unwrap_or(crate::play::PLAY_DEFAULT_FOV_DEG),
+                    save_slot: effective_save_slot,
+                    import_bl2_save,
+                    front_end: effective_front_end,
+                    skip_intro,
+                },
+                live_tune,
+                camera,
+                camera_u16,
             });
         }
         if no_vsync || size.is_some() || screenshot.is_some() {
             return Err("--play-script without --play opens no window: no --no-vsync, --size or --screenshot".into());
         }
         let script = play_script.ok_or("--play-script needs a file")?;
-        return Ok(Command::PlayHeadless {
-            game,
-            map,
-            script,
-            weapon,
-            roll_guns,
-            world: !no_world,
-            ui_swfs,
-            save_slot,
-            import_bl2_save,
-            front_end,
+        return Ok(ParsedArgs {
+            command: Command::PlayHeadless {
+                game,
+                map,
+                script,
+                weapon,
+                roll_guns,
+                world: !no_world,
+                ui_swfs,
+                save_slot,
+                import_bl2_save,
+                front_end,
+            },
+            live_tune: None,
+            camera: None,
+            camera_u16: None,
         });
     }
     if window && frames.is_some() {
@@ -582,15 +788,38 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
                 "--screenshot is taken on frame {SCREENSHOT_FRAME}: --frames must be at least that"
             ));
         }
-        return Ok(Command::Scene { game, map, frames, vsync: !no_vsync, time_limit, size, screenshot });
+        return Ok(ParsedArgs {
+            command: Command::Scene {
+                game,
+                map,
+                frames,
+                vsync: !no_vsync,
+                time_limit,
+                size,
+                screenshot,
+            },
+            live_tune: None,
+            camera,
+            camera_u16,
+        });
     }
     if window || frames.is_some() {
-        return Ok(Command::Window { game, frames, vsync: !no_vsync, time_limit });
+        return Ok(ParsedArgs {
+            command: Command::Window { game, frames, vsync: !no_vsync, time_limit },
+            live_tune: None,
+            camera: None,
+            camera_u16: None,
+        });
     }
     if no_vsync {
         return Err("--no-vsync needs --window or --frames".into());
     }
-    Ok(Command::Check { game })
+    Ok(ParsedArgs {
+        command: Command::Check { game },
+        live_tune: None,
+        camera: None,
+        camera_u16: None,
+    })
 }
 
 /// The presented frame a `--screenshot` is taken on (lane H2): a `--frames` run must present at least this many (the
@@ -1162,6 +1391,157 @@ mod tests {
             &["--game", "X", "--play", "--skip-intro", "--skip-intro"],
         ] {
             assert!(p(bad).is_err(), "{bad:?} was accepted");
+        }
+    }
+
+    #[test]
+    fn live_tune_and_camera_cli_flags_parse_defaults_and_reject_invalid() {
+        let pf = |args: &[&str]| {
+            parse_full(&args.iter().map(OsString::from).collect::<Vec<_>>())
+        };
+
+        // `--live-tune` defaults to `local/live_tune.json`.
+        let default_lt = pf(&["--game", "X", "--play", "--live-tune"]).expect("default live-tune");
+        assert_eq!(
+            default_lt.live_tune,
+            Some(PathBuf::from(crate::live_tune::DEFAULT_LIVE_TUNE_PATH))
+        );
+        assert_eq!(default_lt.camera, None);
+        assert_eq!(default_lt.camera_u16, None);
+        assert!(matches!(default_lt.command, Command::Play { .. }));
+
+        // `--live-tune-file` works standalone and overrides `--live-tune`.
+        let custom_lt = pf(&[
+            "--game",
+            "X",
+            "--map",
+            "SynthArena_P",
+            "--play",
+            "--live-tune-file",
+            "local/custom_tune.json",
+        ])
+        .expect("custom live-tune-file");
+        assert_eq!(
+            custom_lt.live_tune,
+            Some(PathBuf::from("local/custom_tune.json"))
+        );
+
+        let both_lt = pf(&[
+            "--game",
+            "X",
+            "--map",
+            "SynthArena_P",
+            "--play",
+            "--live-tune",
+            "--live-tune-file",
+            "local/override_tune.json",
+        ])
+        .expect("live-tune + live-tune-file");
+        assert_eq!(
+            both_lt.live_tune,
+            Some(PathBuf::from("local/override_tune.json"))
+        );
+
+        // `--camera` with `--play` and with `--map ... --frames`.
+        let cam_play = pf(&[
+            "--game",
+            "X",
+            "--map",
+            "SynthArena_P",
+            "--play",
+            "--camera",
+            "100.5, -200.25, 300, -12.5, 90, 0",
+        ])
+        .expect("play --camera");
+        assert_eq!(cam_play.camera, Some([100.5, -200.25, 300.0, -12.5, 90.0, 0.0]));
+        assert_eq!(cam_play.effective_camera_deg(), cam_play.camera);
+        assert!(matches!(cam_play.command, Command::Play { .. }));
+
+        let cam_scene = pf(&[
+            "--game",
+            "X",
+            "--map",
+            "SynthArena_P",
+            "--frames",
+            "60",
+            "--camera",
+            "10,20,30,0,180,0",
+        ])
+        .expect("scene --camera");
+        assert_eq!(cam_scene.camera, Some([10.0, 20.0, 30.0, 0.0, 180.0, 0.0]));
+        assert!(matches!(cam_scene.command, Command::Scene { .. }));
+
+        // `--camera-u16` parses exact UE3 rotator units and converts via effective_camera_deg().
+        let cam_u16 = pf(&[
+            "--game",
+            "X",
+            "--map",
+            "SynthArena_P",
+            "--play",
+            "--camera-u16",
+            "50.0, -75.0, 120.0, 63714, 16384, 0",
+        ])
+        .expect("play --camera-u16");
+        assert_eq!(
+            cam_u16.camera_u16,
+            Some(([50.0, -75.0, 120.0], [63714, 16384, 0]))
+        );
+        let eff = cam_u16.effective_camera_deg().expect("effective deg");
+        assert_eq!([eff[0], eff[1], eff[2]], [50.0, -75.0, 120.0]);
+        assert!(eff[3] < 0.0, "63714 wraps to negative signed pitch");
+        assert!((eff[4] - 90.0).abs() < 1e-4);
+        assert_eq!(eff[5], 0.0);
+
+        // `parse()` stays 100% backwards-compatible and accepts the new flags too.
+        assert!(matches!(
+            p(&[
+                "--game",
+                "X",
+                "--map",
+                "SynthArena_P",
+                "--play",
+                "--live-tune",
+                "--camera",
+                "0,0,100,0,0,0",
+            ]),
+            Ok(Command::Play { ref map, .. }) if map == "SynthArena_P"
+        ));
+
+        for bad in [
+            &["--game", "X", "--live-tune"][..],
+            &["--game", "X", "--window", "--live-tune"],
+            &["--game", "X", "--walk", "--live-tune"],
+            &["--slice-gate", "--live-tune"],
+            &["--headless-probe", "--live-tune"],
+            &["--game", "X", "--map", "S", "--play-script", "w.txt", "--live-tune"],
+            &["--game", "X", "--play", "--live-tune", "--live-tune"],
+            &["--game", "X", "--play", "--live-tune-file"],
+            &["--game", "X", "--play", "--live-tune-file", ""],
+            &["--game", "X", "--play", "--live-tune-file", "   "],
+            &["--game", "X", "--play", "--live-tune-file", "a.json", "--live-tune-file", "b.json"],
+            &["--game", "X", "--camera", "0,0,0,0,0,0"],
+            &["--game", "X", "--window", "--camera", "0,0,0,0,0,0"],
+            &["--game", "X", "--walk", "--camera", "0,0,0,0,0,0"],
+            &["--slice-gate", "--camera", "0,0,0,0,0,0"],
+            &["--headless-probe", "--camera", "0,0,0,0,0,0"],
+            &["--game", "X", "--map", "S", "--play-script", "w.txt", "--camera", "0,0,0,0,0,0"],
+            &["--game", "X", "--play", "--camera"],
+            &["--game", "X", "--play", "--camera", "0,0,0,0,0"],
+            &["--game", "X", "--play", "--camera", "0,0,0,0,0,0,0"],
+            &["--game", "X", "--play", "--camera", "nan,0,0,0,0,0"],
+            &["--game", "X", "--play", "--camera", "0,inf,0,0,0,0"],
+            &["--game", "X", "--play", "--camera", "0,0,0,95,0,0"],
+            &["--game", "X", "--play", "--camera", "1e9,0,0,0,0,0"],
+            &["--game", "X", "--play", "--camera", "0,0,0,0,0,0", "--camera", "1,1,1,0,0,0"],
+            &["--game", "X", "--play", "--camera-u16"],
+            &["--game", "X", "--play", "--camera-u16", "0,0,0,0,0"],
+            &["--game", "X", "--play", "--camera-u16", "0,0,0,-1,0,0"],
+            &["--game", "X", "--play", "--camera-u16", "0,0,0,65536,0,0"],
+            &["--game", "X", "--play", "--camera-u16", "0,0,0,12.5,0,0"],
+            &["--game", "X", "--play", "--camera-u16", "0,0,0,0,0,0", "--camera-u16", "1,1,1,0,0,0"],
+            &["--game", "X", "--play", "--camera", "0,0,0,0,0,0", "--camera-u16", "0,0,0,0,0,0"],
+        ] {
+            assert!(pf(bad).is_err(), "{bad:?} was accepted");
         }
     }
 
