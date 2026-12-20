@@ -2143,8 +2143,13 @@ pub fn infer_story_actor_held_prop(
             StoryAnimRole::EyeRip if t >= KD_EYE_RIP_HOLD_START_SEC => {
                 StoryHeldPropKind::ClaptrapEye
             }
-            StoryAnimRole::Death | StoryAnimRole::TitleCard | StoryAnimRole::EyeRip => {
-                StoryHeldPropKind::None
+            StoryAnimRole::Death | StoryAnimRole::EyeRip => StoryHeldPropKind::None,
+            StoryAnimRole::TitleCard => {
+                if claptrap_blinded {
+                    StoryHeldPropKind::ClaptrapEye
+                } else {
+                    StoryHeldPropKind::None
+                }
             }
             _ if claptrap_blinded || inst.id == "knuckle_dragger" => {
                 StoryHeldPropKind::ClaptrapEye
@@ -2898,6 +2903,7 @@ struct StoryActorRuntimeState {
     last_clip_name: Option<String>,
     last_anim_time_sec: f32,
     last_feet_pos_uu: [f32; 3],
+    rendered_yaw_rad: f32,
     last_matinee_driven: bool,
     last_locals: Vec<Local>,
     blend_from_locals: Option<Vec<Local>>,
@@ -2935,6 +2941,30 @@ fn infer_anim_dt_sec(prev_t: f32, curr_t: f32) -> f32 {
     }
 }
 
+fn smooth_visual_yaw_rad(current_yaw: f32, target_yaw: f32, dt_sec: f32) -> f32 {
+    if !target_yaw.is_finite() {
+        return if current_yaw.is_finite() { current_yaw } else { 0.0 };
+    }
+    if !current_yaw.is_finite() {
+        return target_yaw;
+    }
+    if !dt_sec.is_finite() || dt_sec <= 0.0 {
+        return current_yaw;
+    }
+    let tau = std::f64::consts::TAU;
+    let diff = (f64::from(target_yaw) - f64::from(current_yaw) + std::f64::consts::PI)
+        .rem_euclid(tau)
+        - std::f64::consts::PI;
+    // Fast visual slew (6.5 rad/s, tau=0.08 s) passes already-slewed gameplay yaw through cleanly
+    // while smoothing raw instant 90/180-deg patrol corner snaps (**UNVERIFIED** host smoothing).
+    let max_step = (6.5 * f64::from(dt_sec)).min(std::f64::consts::PI);
+    let alpha = (f64::from(dt_sec) / (f64::from(dt_sec) + 0.08)).clamp(0.0, 1.0);
+    let step = (diff * alpha).clamp(-max_step, max_step);
+    let next =
+        (f64::from(current_yaw) + step + std::f64::consts::PI).rem_euclid(tau) - std::f64::consts::PI;
+    next as f32
+}
+
 #[allow(clippy::too_many_arguments)]
 fn evaluate_actor_frame_cpu(
     template: &StoryActorTemplate,
@@ -2955,12 +2985,6 @@ fn evaluate_actor_frame_cpu(
     // Matinee-driven actors carry exact UE3 `SkeletalMeshActor.Location` origins and must
     // land verbatim without subtracting `ground_offset_z_uu` (lane W6B-INT-WIRE-ALL).
     let ground_offset_z_uu = inst.effective_ground_offset_z_uu(template.ground_offset_z_uu);
-    let world_mat = story_actor_world_matrix(
-        inst.feet_pos_uu,
-        inst.yaw_rad,
-        effective_scale,
-        ground_offset_z_uu,
-    )?;
 
     let (clip_name_ref, target_locals) =
         template.sample_clip_locals(inst.anim_role, inst.anim_time_sec);
@@ -2968,7 +2992,7 @@ fn evaluate_actor_frame_cpu(
     let safe_anim_time = sanitize_nonneg_sec(inst.anim_time_sec);
     let clean_explicit_dt = explicit_dt_sec.map(sanitize_nonneg_sec);
 
-    let (blended_locals, wheel_angle_rad, mut cached_grounded_z, mut min_matinee_z) =
+    let (blended_locals, rendered_yaw_rad, wheel_angle_rad, mut cached_grounded_z, mut min_matinee_z) =
         if let Some(state) = actor_states.get_mut(&inst.id) {
             let dist_3d = dist_3d_f64(state.last_feet_pos_uu, inst.feet_pos_uu);
             let dist_xy = dist_xy_f64(
@@ -2994,6 +3018,7 @@ fn evaluate_actor_frame_cpu(
             if archetype_changed || teleported || cinematic_cut {
                 state.blend_from_locals = None;
                 state.blend_elapsed_sec = 0.0;
+                state.rendered_yaw_rad = inst.yaw_rad;
                 if archetype_changed || teleported {
                     state.wheel_angle_rad = 0.0;
                     state.min_matinee_feet_z_uu = None;
@@ -3009,6 +3034,19 @@ fn evaluate_actor_frame_cpu(
                 state.blend_elapsed_sec = clean_explicit_dt.unwrap_or(0.0);
             } else if state.blend_from_locals.is_some() {
                 state.blend_elapsed_sec += step_dt_sec;
+            }
+
+            if inst.archetype == StoryActorArchetype::Claptrap
+                && !inst.matinee_driven
+                && !is_cinematic_cut_role(inst.anim_role)
+                && !archetype_changed
+                && !teleported
+                && !cinematic_cut
+            {
+                state.rendered_yaw_rad =
+                    smooth_visual_yaw_rad(state.rendered_yaw_rad, inst.yaw_rad, step_dt_sec);
+            } else {
+                state.rendered_yaw_rad = inst.yaw_rad;
             }
 
             let blended = if let Some(ref from_locals) = state.blend_from_locals {
@@ -3045,7 +3083,7 @@ fn evaluate_actor_frame_cpu(
                 let d_angle = claptrap_wheel_delta_angle_rad(
                     [state.last_feet_pos_uu[0], state.last_feet_pos_uu[1]],
                     [inst.feet_pos_uu[0], inst.feet_pos_uu[1]],
-                    inst.yaw_rad,
+                    state.rendered_yaw_rad,
                     effective_scale,
                     speed_dt,
                 );
@@ -3066,6 +3104,7 @@ fn evaluate_actor_frame_cpu(
 
             (
                 blended,
+                state.rendered_yaw_rad,
                 state.wheel_angle_rad,
                 state.last_grounded_z_uu,
                 state.min_matinee_feet_z_uu,
@@ -3080,6 +3119,7 @@ fn evaluate_actor_frame_cpu(
                     last_clip_name: clip_name_owned,
                     last_anim_time_sec: safe_anim_time,
                     last_feet_pos_uu: inst.feet_pos_uu,
+                    rendered_yaw_rad: inst.yaw_rad,
                     last_matinee_driven: inst.matinee_driven,
                     last_locals: target_locals.clone(),
                     blend_from_locals: None,
@@ -3090,8 +3130,15 @@ fn evaluate_actor_frame_cpu(
                     last_seen_frame: frame_counter,
                 },
             );
-            (target_locals, 0.0, init_grounded, None)
+            (target_locals, inst.yaw_rad, 0.0, init_grounded, None)
         };
+
+    let world_mat = story_actor_world_matrix(
+        inst.feet_pos_uu,
+        rendered_yaw_rad,
+        effective_scale,
+        ground_offset_z_uu,
+    )?;
 
     let mut final_locals = blended_locals;
     if inst.archetype == StoryActorArchetype::Claptrap
@@ -3162,7 +3209,7 @@ fn evaluate_actor_frame_cpu(
         visual_xy,
         ground_z_uu,
         height_above_ground,
-        inst.yaw_rad,
+        rendered_yaw_rad,
         effective_scale,
         sun_direction,
     );
@@ -3281,6 +3328,11 @@ impl StoryActorLayer {
     /// Returns the accumulated procedural wheel roll angle (radians) for `actor_id`, if tracked.
     pub fn actor_wheel_angle_rad(&self, actor_id: &str) -> Option<f64> {
         self.actor_states.get(actor_id).map(|s| s.wheel_angle_rad)
+    }
+
+    /// Returns the smoothed visual yaw angle (radians) currently applied to `actor_id`, if tracked.
+    pub fn actor_rendered_yaw_rad(&self, actor_id: &str) -> Option<f32> {
+        self.actor_states.get(actor_id).map(|s| s.rendered_yaw_rad)
     }
 
     /// Returns the active animation cross-fade alpha (`0.0..1.0`) for `actor_id`, or `None` when
@@ -3747,11 +3799,16 @@ impl StoryActorLayer {
                 let prop_slot_idx = *used_prop_slots.get(&prop_key).unwrap_or(&0);
                 if prop_slot_idx < MAX_SLOTS_PER_ARCHETYPE {
                     let prop_pool = self.prop_pools.entry(prop_key).or_default();
-                    if prop_pool.len() <= prop_slot_idx
-                        && let Ok(new_prop_slot) =
-                            prop_tpl.build_skinned_slot(device, queue, Arc::clone(&shared))
-                    {
-                        prop_pool.push(new_prop_slot);
+                    if prop_pool.len() <= prop_slot_idx {
+                        match prop_tpl.build_skinned_slot(device, queue, Arc::clone(&shared)) {
+                            Ok(new_prop_slot) => prop_pool.push(new_prop_slot),
+                            Err(err) => {
+                                eprintln!(
+                                    "[story_actors] failed to build held prop {:?} for {:?}: {err}",
+                                    desired_prop, inst.archetype
+                                );
+                            }
+                        }
                     }
                     if let Some(prop_slot) = prop_pool.get_mut(prop_slot_idx)
                         && prop_slot
@@ -6843,6 +6900,33 @@ mod tests {
             ct_min_z >= -5.0 && ct_min_z <= 5.0 && ct_max_z >= 145.0,
             "Claptrap BlindIdle must stand upright grounded on wheel, got Z={ct_min_z:?}..{ct_max_z:?}"
         );
+
+        // 4. Verify cooked held prop alignment (Shovel, EchoDevice, ClaptrapEye) grips parent hand bone.
+        let assert_prop_aligned = |label: &str, tpl: &StoryActorTemplate, role: StoryAnimRole, t: f32, kind: StoryHeldPropKind| {
+            let prop = tpl.held_prop(kind).unwrap_or_else(|| panic!("missing prop {label}"));
+            let clip = select_story_clip(&tpl.clips, role).unwrap_or_else(|| panic!("missing clip {label}"));
+            let (ts, wrap) = story_anim_playback(role, t);
+            let pose = tpl.skeleton.sample(clip, ts, wrap).expect("sample prop clip");
+            let bone_m = pose.model[prop.bone_index];
+            let prop_m = prop.local_in_bone.then(&bone_m);
+            let mut min_dist_to_bone = f64::INFINITY;
+            for v in &prop.mesh.vertices {
+                let p = prop_m.to_engine().apply([v.position[0], v.position[1], v.position[2], 1.0]);
+                let dx = f64::from(p[0]) - bone_m.translation[0];
+                let dy = f64::from(p[1]) - bone_m.translation[1];
+                let dz = f64::from(p[2]) - bone_m.translation[2];
+                min_dist_to_bone = min_dist_to_bone.min(sqrt_f64(dx * dx + dy * dy + dz * dz));
+            }
+            assert!(
+                min_dist_to_bone <= 15.0,
+                "{label} must sit gripped at parent bone {} (min_dist_to_bone={min_dist_to_bone:.2} uu)",
+                tpl.skeleton.names[prop.bone_index]
+            );
+        };
+        assert_prop_aligned("Shovel@t0", ct_tmpl, StoryAnimRole::IntroDig, 0.0, StoryHeldPropKind::Shovel);
+        assert_prop_aligned("Shovel@t10", ct_tmpl, StoryAnimRole::IntroDig, 10.0, StoryHeldPropKind::Shovel);
+        assert_prop_aligned("Echo@t13.5", ct_tmpl, StoryAnimRole::IntroSpeech, 13.5, StoryHeldPropKind::EchoDevice);
+        assert_prop_aligned("Eye@t8.5", kd_tmpl, StoryAnimRole::EyeRip, 8.5, StoryHeldPropKind::ClaptrapEye);
     }
 
     #[test]
@@ -6930,6 +7014,25 @@ mod tests {
             infer_story_actor_held_prop(&kd, false),
             StoryHeldPropKind::ClaptrapEye
         );
+        kd.anim_role = StoryAnimRole::TitleCard;
+        assert_eq!(
+            infer_story_actor_held_prop(&kd, true),
+            StoryHeldPropKind::ClaptrapEye
+        );
+        assert_eq!(
+            infer_story_actor_held_prop(&kd, false),
+            StoryHeldPropKind::None
+        );
+
+        // 3. Verify Claptrap visual yaw smoothing slews smoothly across sudden 90-deg heading snaps.
+        let mut cur = 0.0f32;
+        for _ in 0..4 {
+            let next = smooth_visual_yaw_rad(cur, std::f32::consts::FRAC_PI_2, 0.05);
+            let step = (next - cur).abs();
+            assert!(step > 0.05 && step <= 6.5 * 0.05 + 1e-4, "smooth step={step}");
+            cur = next;
+        }
+        assert!(cur < std::f32::consts::FRAC_PI_2 - 0.1, "must not snap in 4 ticks: {cur}");
     }
 
     #[test]
