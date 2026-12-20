@@ -377,6 +377,8 @@ pub fn classify_door_interactivity(door: &Door) -> DoorInteractivityClass {
         || mesh_lower.contains("corrugatedgate")
         || mesh_lower.contains("bugbuildingsdoor")
         || mesh_lower.contains("bugbuildingslongdoor")
+        || mesh_lower.contains("sanctuarygate")
+        || mesh_lower.contains("transitionwall")
     {
         return DoorInteractivityClass::SwitchOrPowerGate;
     }
@@ -427,6 +429,12 @@ fn default_policy_for_door(door: &Door) -> DoorInteractionPolicy {
     }
 }
 
+/// Maximum number of streaming sublevel packages scanned per [`DoorsState::from_scene`] call.
+const MAX_OWNERSHIP_SCAN_PACKAGES: usize = 64;
+
+/// Maximum outer / `Base` / `Attached` chain hops walked when resolving actor ownership.
+const MAX_OWNERSHIP_CHAIN_HOPS: usize = 8;
+
 struct DoorKismetArrayTyper;
 
 impl props::ArrayTyper for DoorKismetArrayTyper {
@@ -435,40 +443,196 @@ impl props::ArrayTyper for DoorKismetArrayTyper {
         scope: &props::ArrayScope<'_>,
         property: &str,
     ) -> Option<props::ElementType> {
-        if !scope.path.is_empty() {
+        if scope.path.is_empty() {
+            if property.eq_ignore_ascii_case("ObjList")
+                || property.eq_ignore_ascii_case("Targets")
+                || property.eq_ignore_ascii_case("Attached")
+                || property.eq_ignore_ascii_case("GeneratedEvents")
+                || property.eq_ignore_ascii_case("InterpGroups")
+                || property.eq_ignore_ascii_case("InterpTracks")
+            {
+                return Some(props::ElementType::Object);
+            }
+            if property.eq_ignore_ascii_case("VariableLinks") {
+                return Some(props::ElementType::Struct("SeqVarLink".to_string()));
+            }
             return None;
         }
-        if property.eq_ignore_ascii_case("ObjList") {
-            Some(props::ElementType::Object)
-        } else {
-            None
+        if scope.owner.eq_ignore_ascii_case("SeqVarLink")
+            && property.eq_ignore_ascii_case("LinkedVariables")
+        {
+            return Some(props::ElementType::Object);
         }
+        None
     }
 }
 
-fn is_interp_actor_export(pkg: &Package, export_idx: i32) -> bool {
+fn is_door_owner_actor_export(pkg: &Package, export_idx: i32) -> bool {
     let Ok(obj) = pkg.object(export_idx) else {
         return false;
     };
     pkg.path_of(obj.class)
-        .is_ok_and(|cls| cls == "Engine.InterpActor")
+        .is_ok_and(|cls| cls == "Engine.InterpActor" || cls == "WillowGame.WillowInteractiveObject")
 }
 
-/// Dynamically scanned per-package `Engine.InterpActor` door ownership & usability flags.
+/// Walks `obj.outer` upward (bounded) to resolve the owning `Engine.InterpActor` or
+/// `WillowGame.WillowInteractiveObject` export for a placement or component export.
+fn resolve_owning_door_actor(pkg: &Package, export_idx: i32) -> Option<i32> {
+    let mut cur = export_idx;
+    for _ in 0..MAX_OWNERSHIP_CHAIN_HOPS {
+        if cur <= 0 {
+            return None;
+        }
+        if is_door_owner_actor_export(pkg, cur) {
+            return Some(cur);
+        }
+        let Ok(obj) = pkg.object(cur) else {
+            return None;
+        };
+        if obj.outer <= 0 || obj.outer == cur {
+            return None;
+        }
+        cur = obj.outer;
+    }
+    None
+}
+
+fn read_ownership_props(
+    pkg: &Package,
+    export_idx: i32,
+    actor_first: bool,
+) -> Option<Vec<props::PropEntry>> {
+    let prefixes = if actor_first {
+        [
+            PropertyPrefix::PlacedActor.bytes(),
+            PropertyPrefix::Ordinary.bytes(),
+            PropertyPrefix::Component.bytes(),
+        ]
+    } else {
+        [
+            PropertyPrefix::Ordinary.bytes(),
+            PropertyPrefix::PlacedActor.bytes(),
+            PropertyPrefix::Component.bytes(),
+        ]
+    };
+    for prefix in prefixes {
+        if let Ok(stream) = props::read_tagged(pkg, export_idx, prefix, &DoorKismetArrayTyper) {
+            return Some(stream.entries);
+        }
+        if let Ok(stream) = props::read_tagged(pkg, export_idx, prefix, &NoArrayTypes) {
+            return Some(stream.entries);
+        }
+    }
+    None
+}
+
+fn prop_text_value(entry: &props::PropEntry) -> Option<&str> {
+    match &entry.value {
+        PropValue::Str(s) if !s.is_empty() => Some(s.as_str()),
+        PropValue::Name(s) if !s.is_empty() && !s.eq_ignore_ascii_case("None") => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+/// Dynamically scanned per-package `Engine.InterpActor` / `WillowInteractiveObject` door ownership,
+/// cross-sublevel Kismet link, attachment, and usability flags.
 #[derive(Default)]
 struct CookedDoorOwnershipScan {
+    /// Local actor exports (`target > 0` in THIS package) owned by Kismet (`SeqVar_Object`,
+    /// `SeqVar_ObjectList`, `SeqAct_Interp`, `SeqAct_Toggle`, `SeqAct_ToggleHidden`,
+    /// `SeqAct_ChangeCollision`, `SeqAct_ApplyBehavior`, `WillowSeqAct_*`, or attached parent).
     kismet_owned: DetSet<i32>,
+    /// Cross-package import paths (`target < 0` resolved via `pkg.path_of(target)`, lowercased)
+    /// owned by Kismet in another streaming sublevel (includes the target package prefix so
+    /// unrelated sublevels sharing `InterpActor_0` never falsely collide).
+    cross_kismet_paths: DetSet<String>,
+    /// `VarName` (lowercased) -> local actor export indices declared on `SeqVar_Object` /
+    /// `SeqVar_ObjectList` inside this package, for cross-sublevel `SeqVar_Named` resolution.
+    named_var_actors: DetMap<String, Vec<i32>>,
+    /// `FindVarName` (lowercased) consumed by `SeqVar_Named` inside any Kismet op in this package.
+    named_var_consumers: DetSet<String>,
+    /// Local attachment graph (`child_actor -> parent_actors`) from `Base` / `Attached` properties,
+    /// so gates attached to a Kismet-driven parent mover inherit Kismet ownership.
+    attached_parents: DetMap<i32, DetSet<i32>>,
+    /// Local actor exports with `bCanBeUsedByPlayer == false`, `bCanBeUsed == false`, or a
+    /// `NonInteractive` / `NoUse` tag.
     non_usable: DetSet<i32>,
+    /// Local actor exports carrying cooked `bIsInitiallyOpen == true`.
     initially_open: DetSet<i32>,
+    /// Local actor exports referenced as `Originator` of an enabled `SeqEvent_Used` /
+    /// `WillowSeqEvent_Used` (kept distinct from Kismet-driven `SeqAct_Interp` doors).
+    used_event_originators: DetSet<i32>,
+    /// Streaming sublevel `PackageName`s discovered on `LevelStreaming*` exports in this package.
+    streaming_sublevels: Vec<String>,
 }
 
-/// Dynamically inspects a cooked level `.upk` package read-only for `Engine.InterpActor` exports
-/// owned by Kismet (`SeqVar_Object.ObjValue` / `SeqVar_ObjectList.ObjList`) or carrying explicit
-/// usability / initial-state flags (`bCanBeUsedByPlayer == false`, `bCanBeUsed == false`,
-/// `bIsInitiallyOpen == true`, or `NonInteractive` tag). Zero hardcoded export indices or map
-/// coordinates (`AGENTS.md` Rule 1).
+/// Records an object reference from a Kismet variable or action onto `scan`.
+fn record_kismet_target_ref(
+    pkg: &Package,
+    target: i32,
+    var_name: Option<&str>,
+    scan: &mut CookedDoorOwnershipScan,
+) {
+    if target > 0 {
+        if let Some(owner) = resolve_owning_door_actor(pkg, target) {
+            scan.kismet_owned.insert(owner);
+            if let Some(vn) = var_name {
+                scan.named_var_actors
+                    .entry(vn.to_ascii_lowercase())
+                    .or_default()
+                    .push(owner);
+            }
+        }
+    } else if target < 0
+        && let Ok(path) = pkg.path_of(target)
+    {
+        let low = path.to_ascii_lowercase();
+        if !low.is_empty() {
+            scan.cross_kismet_paths.insert(low);
+        }
+    }
+}
+
+/// Propagates `kismet_owned` across `attached_parents` (`Base` / `Attached` chains) inside a single
+/// scanned package (bounded fixed-point).
+fn propagate_attached_kismet_ownership(scan: &mut CookedDoorOwnershipScan) {
+    if scan.attached_parents.is_empty() || scan.kismet_owned.is_empty() {
+        return;
+    }
+    for _ in 0..MAX_OWNERSHIP_CHAIN_HOPS {
+        let mut newly_owned = Vec::new();
+        for (&child, parents) in &scan.attached_parents {
+            if !scan.kismet_owned.contains(&child)
+                && parents.iter().any(|p| scan.kismet_owned.contains(p))
+            {
+                newly_owned.push(child);
+            }
+        }
+        if newly_owned.is_empty() {
+            break;
+        }
+        for child in newly_owned {
+            scan.kismet_owned.insert(child);
+        }
+    }
+}
+
+/// Dynamically inspects a cooked level `.upk` package read-only for `Engine.InterpActor` and
+/// `WillowGame.WillowInteractiveObject` door exports owned by Kismet (`SeqVar_Object`,
+/// `SeqVar_ObjectList`, `SeqVar_Named`, `SeqAct_Interp` with `InterpData`, `SeqAct_Toggle`,
+/// `SeqAct_ToggleHidden`, `SeqAct_ChangeCollision`, `SeqAct_ApplyBehavior`, `WillowSeqAct_*`,
+/// `Base`/`Attached` chains), `SeqEvent_Used` originators, `LevelStreaming*` sublevels, or
+/// explicit usability / initial-state flags (`bCanBeUsedByPlayer`, `bCanBeUsed`,
+/// `bIsInitiallyOpen`, `Tag`). Zero hardcoded export indices or map coordinates (`AGENTS.md`
+/// Rule 1).
 fn scan_package_kismet_door_ownership(pkg: &Package) -> CookedDoorOwnershipScan {
     let mut scan = CookedDoorOwnershipScan::default();
+
+    // Pass 1: index `SeqVar_Object`, `SeqVar_ObjectList`, `SeqVar_Named`, `LevelStreaming*`, and
+    // actor metadata (`Base`/`Attached`, usability, `bIsInitiallyOpen`).
+    let mut seq_var_local_targets: DetMap<i32, Vec<i32>> = DetMap::new();
+    let mut seq_var_cross_targets: DetMap<i32, Vec<String>> = DetMap::new();
+    let mut seq_var_named_lookup: DetMap<i32, String> = DetMap::new();
 
     for idx in 1..=(pkg.exports.len() as i32) {
         let Ok(obj) = pkg.object(idx) else {
@@ -477,63 +641,100 @@ fn scan_package_kismet_door_ownership(pkg: &Package) -> CookedDoorOwnershipScan 
         let Ok(cls) = pkg.path_of(obj.class) else {
             continue;
         };
-        if cls == "Engine.SeqVar_Object" {
-            if let Ok(stream) =
-                props::read_tagged(pkg, idx, PropertyPrefix::Ordinary.bytes(), &NoArrayTypes)
-            {
-                for entry in &stream.entries {
+        let leaf = cls.rsplit('.').next().unwrap_or(&cls);
+
+        if leaf.starts_with("LevelStreaming") {
+            if let Some(entries) = read_ownership_props(pkg, idx, false) {
+                for entry in &entries {
+                    if entry.name.eq_ignore_ascii_case("PackageName")
+                        && let Some(sub) = prop_text_value(entry)
+                    {
+                        scan.streaming_sublevels.push(sub.to_string());
+                    }
+                }
+            }
+        } else if cls == "Engine.SeqVar_Object" {
+            if let Some(entries) = read_ownership_props(pkg, idx, false) {
+                let var_name = entries
+                    .iter()
+                    .find(|e| e.name.eq_ignore_ascii_case("VarName"))
+                    .and_then(prop_text_value);
+                for entry in &entries {
                     if entry.name.eq_ignore_ascii_case("ObjValue")
                         && let PropValue::Object(target) = entry.value
-                        && target > 0
-                        && is_interp_actor_export(pkg, target)
+                        && target != 0
                     {
-                        scan.kismet_owned.insert(target);
+                        record_kismet_target_ref(pkg, target, var_name, &mut scan);
+                        if target > 0 {
+                            if let Some(owner) = resolve_owning_door_actor(pkg, target) {
+                                seq_var_local_targets.entry(idx).or_default().push(owner);
+                            }
+                        } else if let Ok(path) = pkg.path_of(target) {
+                            seq_var_cross_targets
+                                .entry(idx)
+                                .or_default()
+                                .push(path.to_ascii_lowercase());
+                        }
                     }
                 }
             }
         } else if cls == "Engine.SeqVar_ObjectList" {
-            if let Ok(stream) = props::read_tagged(
-                pkg,
-                idx,
-                PropertyPrefix::Ordinary.bytes(),
-                &DoorKismetArrayTyper,
-            ) {
-                for entry in &stream.entries {
+            if let Some(entries) = read_ownership_props(pkg, idx, false) {
+                let var_name = entries
+                    .iter()
+                    .find(|e| e.name.eq_ignore_ascii_case("VarName"))
+                    .and_then(prop_text_value);
+                for entry in &entries {
                     if entry.name.eq_ignore_ascii_case("ObjList")
                         && let PropValue::Array(items) = &entry.value
                     {
                         for item in items {
                             if let PropValue::Object(target) = *item
-                                && target > 0
-                                && is_interp_actor_export(pkg, target)
+                                && target != 0
                             {
-                                scan.kismet_owned.insert(target);
+                                record_kismet_target_ref(pkg, target, var_name, &mut scan);
+                                if target > 0 {
+                                    if let Some(owner) = resolve_owning_door_actor(pkg, target) {
+                                        seq_var_local_targets.entry(idx).or_default().push(owner);
+                                    }
+                                } else if let Ok(path) = pkg.path_of(target) {
+                                    seq_var_cross_targets
+                                        .entry(idx)
+                                        .or_default()
+                                        .push(path.to_ascii_lowercase());
+                                }
                             }
                         }
                     }
                 }
             }
-        } else if cls == "Engine.InterpActor"
-            && let Ok(stream) =
-                props::read_tagged(pkg, idx, PropertyPrefix::PlacedActor.bytes(), &NoArrayTypes)
-        {
-            for entry in &stream.entries {
-                if (entry.name.eq_ignore_ascii_case("bCanBeUsedByPlayer")
-                    || entry.name.eq_ignore_ascii_case("bCanBeUsed"))
-                    && matches!(entry.value, PropValue::Bool(false))
-                {
-                    scan.non_usable.insert(idx);
-                } else if entry.name.eq_ignore_ascii_case("bIsInitiallyOpen")
-                    && matches!(entry.value, PropValue::Bool(true))
-                {
-                    scan.initially_open.insert(idx);
-                } else if entry.name.eq_ignore_ascii_case("Tag") {
-                    let tag_str = match &entry.value {
-                        PropValue::Name(n) => Some(n.as_str()),
-                        PropValue::Str(s) => Some(s.as_str()),
-                        _ => None,
-                    };
-                    if let Some(tag) = tag_str {
+        } else if cls == "Engine.SeqVar_Named" {
+            if let Some(entries) = read_ownership_props(pkg, idx, false) {
+                for entry in &entries {
+                    if entry.name.eq_ignore_ascii_case("FindVarName")
+                        && let Some(find_name) = prop_text_value(entry)
+                    {
+                        let low = find_name.to_ascii_lowercase();
+                        seq_var_named_lookup.insert(idx, low.clone());
+                        scan.named_var_consumers.insert(low);
+                    }
+                }
+            }
+        } else if cls == "Engine.InterpActor" || cls == "WillowGame.WillowInteractiveObject" {
+            if let Some(entries) = read_ownership_props(pkg, idx, true) {
+                for entry in &entries {
+                    if (entry.name.eq_ignore_ascii_case("bCanBeUsedByPlayer")
+                        || entry.name.eq_ignore_ascii_case("bCanBeUsed"))
+                        && matches!(entry.value, PropValue::Bool(false))
+                    {
+                        scan.non_usable.insert(idx);
+                    } else if entry.name.eq_ignore_ascii_case("bIsInitiallyOpen")
+                        && matches!(entry.value, PropValue::Bool(true))
+                    {
+                        scan.initially_open.insert(idx);
+                    } else if entry.name.eq_ignore_ascii_case("Tag")
+                        && let Some(tag) = prop_text_value(entry)
+                    {
                         let low = tag.to_ascii_lowercase();
                         if low.contains("noninteractive")
                             || low.contains("non_interactive")
@@ -541,17 +742,200 @@ fn scan_package_kismet_door_ownership(pkg: &Package) -> CookedDoorOwnershipScan 
                         {
                             scan.non_usable.insert(idx);
                         }
+                    } else if entry.name.eq_ignore_ascii_case("Base")
+                        && let PropValue::Object(base_ref) = entry.value
+                        && base_ref > 0
+                        && base_ref != idx
+                        && let Some(parent_owner) = resolve_owning_door_actor(pkg, base_ref)
+                    {
+                        scan.attached_parents
+                            .entry(idx)
+                            .or_default()
+                            .insert(parent_owner);
+                    } else if entry.name.eq_ignore_ascii_case("Attached")
+                        && let PropValue::Array(items) = &entry.value
+                    {
+                        for item in items {
+                            if let PropValue::Object(child_ref) = *item
+                                && child_ref > 0
+                                && child_ref != idx
+                                && let Some(child_owner) = resolve_owning_door_actor(pkg, child_ref)
+                            {
+                                scan.attached_parents
+                                    .entry(child_owner)
+                                    .or_default()
+                                    .insert(idx);
+                            }
+                        }
                     }
                 }
             }
         }
     }
 
+    // Pass 2: inspect `SeqAct_*` / `WillowSeqAct_*` / `GearboxSeqAct_*` (`Targets`,
+    // `VariableLinks`, `SeqAct_Interp` `InterpData` tracks, `SeqAct_Toggle`, etc.) and
+    // `SeqEvent_Used` / `WillowSeqEvent_Used`.
+    for idx in 1..=(pkg.exports.len() as i32) {
+        let Ok(obj) = pkg.object(idx) else {
+            continue;
+        };
+        let Ok(cls) = pkg.path_of(obj.class) else {
+            continue;
+        };
+        let leaf = cls.rsplit('.').next().unwrap_or(&cls);
+
+        if leaf == "SeqEvent_Used" || leaf.ends_with("SeqEvent_Used") {
+            if let Some(entries) = read_ownership_props(pkg, idx, false) {
+                let enabled = entries
+                    .iter()
+                    .find(|e| e.name.eq_ignore_ascii_case("bEnabled"))
+                    .and_then(|e| match e.value {
+                        PropValue::Bool(b) => Some(b),
+                        _ => None,
+                    })
+                    .unwrap_or(true);
+                if enabled {
+                    for entry in &entries {
+                        if entry.name.eq_ignore_ascii_case("Originator")
+                            && let PropValue::Object(orig) = entry.value
+                            && orig > 0
+                            && let Some(owner) = resolve_owning_door_actor(pkg, orig)
+                        {
+                            scan.used_event_originators.insert(owner);
+                        }
+                    }
+                }
+            }
+        } else if leaf.starts_with("SeqAct_")
+            || leaf.starts_with("WillowSeqAct_")
+            || leaf.starts_with("GearboxSeqAct_")
+        {
+            let Some(entries) = read_ownership_props(pkg, idx, false) else {
+                continue;
+            };
+            for entry in &entries {
+                if entry.name.eq_ignore_ascii_case("Targets")
+                    && let PropValue::Array(items) = &entry.value
+                {
+                    for item in items {
+                        if let PropValue::Object(target) = *item
+                            && target != 0
+                        {
+                            record_kismet_target_ref(pkg, target, None, &mut scan);
+                        }
+                    }
+                } else if entry.name.eq_ignore_ascii_case("VariableLinks")
+                    && let PropValue::Array(vlinks) = &entry.value
+                {
+                    for vlink in vlinks {
+                        let PropValue::Struct { fields, .. } = vlink else {
+                            continue;
+                        };
+                        let link_desc = fields
+                            .iter()
+                            .find(|f| f.name.eq_ignore_ascii_case("LinkDesc"))
+                            .and_then(prop_text_value)
+                            .unwrap_or("");
+                        let Some(PropValue::Array(linked)) = fields
+                            .iter()
+                            .find(|f| f.name.eq_ignore_ascii_case("LinkedVariables"))
+                            .map(|f| &f.value)
+                        else {
+                            continue;
+                        };
+                        for lv in linked {
+                            let PropValue::Object(vref) = *lv else {
+                                continue;
+                            };
+                            if vref == 0 {
+                                continue;
+                            }
+                            if vref < 0 {
+                                record_kismet_target_ref(pkg, vref, None, &mut scan);
+                                continue;
+                            }
+                            if let Some(owners) = seq_var_local_targets.get(&vref) {
+                                for &owner in owners {
+                                    scan.kismet_owned.insert(owner);
+                                }
+                            }
+                            if let Some(cross_paths) = seq_var_cross_targets.get(&vref) {
+                                for cp in cross_paths {
+                                    scan.cross_kismet_paths.insert(cp.clone());
+                                }
+                            }
+                            if let Some(find_name) = seq_var_named_lookup.get(&vref) {
+                                scan.named_var_consumers.insert(find_name.clone());
+                            }
+                            // Direct actor reference stored in `VariableLinks` (or `InterpData` check).
+                            if !link_desc.eq_ignore_ascii_case("Data")
+                                && let Some(owner) = resolve_owning_door_actor(pkg, vref)
+                            {
+                                scan.kismet_owned.insert(owner);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Resolve intra-package `SeqVar_Named` references and `Base`/`Attached` parent ownership.
+    let local_named_consumers: Vec<String> = scan.named_var_consumers.iter().cloned().collect();
+    for consumer in &local_named_consumers {
+        if let Some(owners) = scan.named_var_actors.get(consumer) {
+            for &owner in owners {
+                scan.kismet_owned.insert(owner);
+            }
+        }
+    }
+    propagate_attached_kismet_ownership(&mut scan);
+
     scan
 }
 
-/// Applies cooked Kismet ownership, initial-open state, and explicit non-usability metadata from
-/// loaded level packages onto `doors` and `interactivity`.
+fn strip_upk_ext_ascii(name: &str) -> &str {
+    let bytes = name.as_bytes();
+    if bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".upk") {
+        &name[..name.len() - 4]
+    } else {
+        name
+    }
+}
+
+/// Returns true when a cross-package import path (from `target < 0` in another sublevel) names
+/// `actor_path_low` inside package `pkg_low` without matching unrelated sublevels that happen to
+/// reuse `TheWorld.PersistentLevel.InterpActor_<N>`.
+fn cross_kismet_path_matches(
+    cross_paths: &DetSet<String>,
+    pkg_low: &str,
+    actor_path_low: &str,
+) -> bool {
+    if cross_paths.is_empty() || pkg_low.is_empty() || actor_path_low.is_empty() {
+        return false;
+    }
+    let qualified = format!("{pkg_low}.{actor_path_low}");
+    if cross_paths.contains(&qualified) {
+        return true;
+    }
+    if let Some(leaf) = actor_path_low.rsplit('.').next() {
+        let short_qualified = format!("{pkg_low}.{leaf}");
+        if cross_paths.contains(&short_qualified) {
+            return true;
+        }
+        let prefix = format!("{pkg_low}.");
+        let suffix = format!(".{leaf}");
+        return cross_paths
+            .iter()
+            .any(|p| p.starts_with(&prefix) && p.ends_with(&suffix));
+    }
+    false
+}
+
+/// Applies cooked Kismet ownership, initial-open state, strict closed collision invariants, and
+/// explicit non-usability metadata from ALL streaming sublevel packages (`*_P`, `*_Dynamic`,
+/// `*_Px`, etc.) onto `doors` and `interactivity`.
 fn apply_cooked_kismet_door_ownership(
     scene: &Scene,
     collision: &LevelCollision,
@@ -559,9 +943,14 @@ fn apply_cooked_kismet_door_ownership(
     interactivity: &mut [DoorInteractionPolicy],
 ) {
     let has_collision_world = !collision.world.brushes().is_empty();
-    let mut levels_to_scan: DetSet<u32> = DetSet::new();
 
-    for (door, policy) in doors.iter().zip(interactivity.iter_mut()) {
+    for (door, policy) in doors.iter_mut().zip(interactivity.iter_mut()) {
+        // Every door starts strictly closed with solid collision until cooked `bIsInitiallyOpen`
+        // or an explicit Kismet/story command opens it (never half-open on spawn).
+        door.phase = DoorPhase::Closed;
+        door.progress = 0.0;
+        door.collision_enabled = true;
+
         if has_collision_world && door.collision_source.is_none() && policy.class.allows_player_use()
         {
             // On a populated collision world, a non-colliding `InterpActor` door prop (e.g.
@@ -570,10 +959,9 @@ fn apply_cooked_kismet_door_ownership(
             policy.player_interactive = false;
             policy.show_locked_prompt = false;
         }
-        levels_to_scan.insert(door.key.level);
     }
 
-    if levels_to_scan.is_empty() {
+    if doors.is_empty() {
         return;
     }
 
@@ -582,16 +970,44 @@ fn apply_cooked_kismet_door_ownership(
         return;
     }
 
-    let mut level_scans: DetMap<u32, (CookedDoorOwnershipScan, DetMap<i32, i32>)> = DetMap::new();
-    for &lvl in &levels_to_scan {
-        let Some(level_info) = scene.levels.get(lvl as usize) else {
-            continue;
-        };
-        let level_name = level_info.name.trim();
-        if level_name.is_empty() {
+    // BFS across ALL streaming sublevels (`scene.levels` + `scene.map_name` + transitive
+    // `LevelStreaming*` `PackageName`s) so Kismet ops living in a sublevel with zero doors
+    // (`*_P`, `*_Dynamic`, `*_Px`, `*_Combat`, etc.) are never missed.
+    let mut pkg_queue: Vec<String> = Vec::new();
+    if !scene.map.trim().is_empty() {
+        pkg_queue.push(scene.map.trim().to_string());
+    }
+    for lvl in &scene.levels {
+        if !lvl.name.trim().is_empty() {
+            pkg_queue.push(lvl.name.trim().to_string());
+        }
+    }
+
+    let mut seen_stems: DetSet<String> = DetSet::new();
+    let mut scans_by_stem: DetMap<String, CookedDoorOwnershipScan> = DetMap::new();
+    let mut level_comp_to_owner: DetMap<u32, (String, DetMap<i32, (i32, String)>)> = DetMap::new();
+
+    let mut door_levels: DetMap<String, Vec<u32>> = DetMap::new();
+    for (lvl_idx, lvl) in scene.levels.iter().enumerate() {
+        let stem = strip_upk_ext_ascii(lvl.name.trim()).to_ascii_lowercase();
+        if !stem.is_empty() {
+            door_levels.entry(stem).or_default().push(lvl_idx as u32);
+        }
+    }
+
+    let mut cursor = 0usize;
+    while cursor < pkg_queue.len() && scans_by_stem.len() < MAX_OWNERSHIP_SCAN_PACKAGES {
+        let raw = pkg_queue[cursor].clone();
+        cursor += 1;
+        let base = strip_upk_ext_ascii(raw.trim());
+        if base.is_empty() {
             continue;
         }
-        let upk_name = format!("{level_name}.upk");
+        let stem_low = base.to_ascii_lowercase();
+        if !seen_stems.insert(stem_low.clone()) {
+            continue;
+        }
+        let upk_name = format!("{base}.upk");
         let resolved = ow_core::install::resolve(cooked, &upk_name)
             .ok()
             .flatten()
@@ -605,49 +1021,96 @@ fn apply_cooked_kismet_door_ownership(
         let Ok(pkg) = Package::load(&upk_path) else {
             continue;
         };
+
         let scan = scan_package_kismet_door_ownership(&pkg);
-        let mut comp_to_owner: DetMap<i32, i32> = DetMap::new();
-        for door in doors.iter() {
-            if door.key.level == lvl
-                && let Ok(obj) = pkg.object(door.key.export)
-            {
-                let owner = if obj.outer > 0 && is_interp_actor_export(&pkg, obj.outer) {
-                    obj.outer
-                } else if is_interp_actor_export(&pkg, door.key.export) {
-                    door.key.export
-                } else {
-                    0
-                };
-                if owner > 0 {
-                    comp_to_owner.insert(door.key.export, owner);
+        for sub in &scan.streaming_sublevels {
+            if !sub.trim().is_empty() {
+                pkg_queue.push(sub.clone());
+            }
+        }
+
+        if let Some(lvl_indices) = door_levels.get(&stem_low) {
+            for &lvl_idx in lvl_indices {
+                let mut comp_to_owner: DetMap<i32, (i32, String)> = DetMap::new();
+                for door in doors.iter() {
+                    if door.key.level == lvl_idx
+                        && let Some(owner) = resolve_owning_door_actor(&pkg, door.key.export)
+                    {
+                        let actor_path_low = pkg
+                            .path_of(owner)
+                            .unwrap_or_default()
+                            .to_ascii_lowercase();
+                        comp_to_owner.insert(door.key.export, (owner, actor_path_low));
+                    }
+                }
+                level_comp_to_owner.insert(lvl_idx, (stem_low.clone(), comp_to_owner));
+            }
+        }
+
+        scans_by_stem.insert(stem_low, scan);
+    }
+
+    // Cross-sublevel resolution pass:
+    // 1) Union `cross_kismet_paths` (negative imports) and `named_var_consumers` (`SeqVar_Named`).
+    // 2) Propagate cross-sublevel `SeqVar_Named` consumers into matching `named_var_actors`,
+    //    then re-propagate `Base`/`Attached` chains inside every sublevel.
+    let mut all_cross_kismet_paths: DetSet<String> = DetSet::new();
+    let mut all_named_var_consumers: DetSet<String> = DetSet::new();
+    for scan in scans_by_stem.values() {
+        for p in &scan.cross_kismet_paths {
+            all_cross_kismet_paths.insert(p.clone());
+        }
+        for name in &scan.named_var_consumers {
+            all_named_var_consumers.insert(name.clone());
+        }
+    }
+    for scan in scans_by_stem.values_mut() {
+        for consumer in &all_named_var_consumers {
+            if let Some(owners) = scan.named_var_actors.get(consumer) {
+                for &owner in owners {
+                    scan.kismet_owned.insert(owner);
                 }
             }
         }
-        level_scans.insert(lvl, (scan, comp_to_owner));
+        propagate_attached_kismet_ownership(scan);
     }
 
     for (door, policy) in doors.iter_mut().zip(interactivity.iter_mut()) {
-        let Some((scan, comp_to_owner)) = level_scans.get(&door.key.level) else {
+        let Some((stem_low, comp_to_owner)) = level_comp_to_owner.get(&door.key.level) else {
             continue;
         };
-        let Some(&owner_actor) = comp_to_owner.get(&door.key.export) else {
+        let Some(scan) = scans_by_stem.get(stem_low) else {
             continue;
         };
-        if scan.initially_open.contains(&owner_actor) && !door.is_locked() {
+        let Some((owner_actor, actor_path_low)) = comp_to_owner.get(&door.key.export) else {
+            continue;
+        };
+
+        if scan.initially_open.contains(owner_actor) && !door.is_locked() {
             door.phase = DoorPhase::Open;
             door.progress = 1.0;
+            door.collision_enabled = false;
+            let open_affine = door.affine_at(1.0);
+            door.refresh_world_bounds(&open_affine);
         }
-        if !policy.class.allows_player_use() {
-            continue;
-        }
-        if scan.non_usable.contains(&owner_actor) {
+
+        let is_kismet_owned = scan.kismet_owned.contains(owner_actor)
+            || cross_kismet_path_matches(&all_cross_kismet_paths, stem_low, actor_path_low);
+
+        if scan.non_usable.contains(owner_actor) {
             policy.class = DoorInteractivityClass::NonInteractive;
             policy.player_interactive = false;
             policy.show_locked_prompt = false;
-        } else if scan.kismet_owned.contains(&owner_actor) {
-            policy.class = DoorInteractivityClass::KismetScripted;
+            continue;
+        }
+
+        if is_kismet_owned {
+            if policy.class.allows_player_use() {
+                policy.class = DoorInteractivityClass::KismetScripted;
+            }
             policy.player_interactive = false;
-            policy.show_locked_prompt = door.story_tag.is_some();
+            policy.show_locked_prompt =
+                policy.class != DoorInteractivityClass::NonInteractive && door.story_tag.is_some();
         }
     }
 }
@@ -1832,7 +2295,7 @@ pub fn infer_door_motion(
     }
 
     // Vertical-slide doors: shutters, garages, rollups, hatches, blast doors, `FlyntMainGate`,
-    // and non-cellbar, non-sliding gates (UNVERIFIED calibration).
+    // `HyperionContainerDoor`, and non-cellbar, non-sliding gates (UNVERIFIED calibration).
     let is_cellbars = lower.contains("cellbars") || lower.contains("cell_bars");
     let vertical_keyword = lower.contains("garage")
         || lower.contains("rollup")
@@ -1843,6 +2306,7 @@ pub fn infer_door_motion(
         || lower.contains("lift")
         || lower.contains("panelhouseplatform")
         || lower.contains("flyntmaingate")
+        || lower.contains("hyperioncontainerdoor")
         || (lower.contains("gate")
             && !is_cellbars
             && !lower.contains("sliding")
@@ -1854,6 +2318,8 @@ pub fn infer_door_motion(
         let (up_axis, sign, span) = local_up_axis(rest_affine, [dx, dy, dz]);
         let travel = if lower.contains("panelhouseplatform") {
             (span * 0.88).max(384.0)
+        } else if lower.contains("hyperioncontainerdoor") {
+            span * 0.92
         } else {
             span * 0.88
         };
@@ -1877,13 +2343,14 @@ pub fn infer_door_motion(
     };
     let thick_axis = if width_axis == horiz[0] { horiz[1] } else { horiz[0] };
 
-    // Horizontal sliding doors (e.g., sliding cell bars, `NewHavenDoor`, `DropshipDoorFront`):
-    // slide laterally along the wider horizontal axis (UNVERIFIED calibration).
+    // Horizontal sliding doors (e.g., sliding cell bars, `NewHavenDoor`, `DropshipDoorFront`,
+    // `TransitionWallBase`): slide laterally along the wider horizontal axis (UNVERIFIED calibration).
     if lower.contains("sliding")
         || lower.contains("slide")
         || lower.contains("newhavendoor")
         || lower.contains("dropshipdoorfront")
         || lower.contains("dropshipdoor")
+        || lower.contains("transitionwall")
     {
         let w_min = local_min[width_axis];
         let w_max = local_max[width_axis];
@@ -5295,5 +5762,959 @@ mod p3_door_parity_tests {
             Rotator::new(0, 0, 0),
         );
         assert_eq!(prompt_i1, None, "Kismet-owned door must never show [E] Open prompt");
+    }
+
+    #[test]
+    fn w6_13_cross_sublevel_kismet_attached_toggle_and_closed_collision_audit() {
+        use ow_assets::scene::SceneLevel;
+        use ow_package::testkit::{Export, PackageBuilder};
+
+        // Synthetic 3-sublevel map verifying:
+        // 1. `SynthMulti_P`: declares `LevelStreamingKismet` -> `SynthMulti_SubDoors` &
+        //    `SynthMulti_SubKismet`, and owns an UNREFERENCED `InterpActor_0` (`MetalDoor_01`).
+        //    Even though `SynthMulti_SubDoors` ALSO has an `InterpActor_0` that IS Kismet-owned,
+        //    `SynthMulti_P:InterpActor_0` must stay `PlayerUsable` (zero false cross-sublevel
+        //    name collisions!).
+        // 2. `SynthMulti_SubDoors`:
+        //    - `InterpActor_0` (`MetalDoor_01`): declared via `SeqVar_Object(VarName="CrossGate")`
+        //      and consumed by `SeqVar_Named(FindVarName="CrossGate")` inside `SynthMulti_SubKismet`
+        //      (a sublevel with ZERO doors!) -> `KismetScripted`, closed, solid collision, no `[E]`.
+        //    - `InterpActor_1` (`MetalDoor_01`): `Base = InterpActor_9` (parent mover targeted by
+        //      `SeqAct_Interp`) -> inherits `KismetScripted`, closed, solid collision, no `[E]`.
+        //    - `InterpActor_2` (`MetalDoor_01`): targeted directly by `SeqAct_Toggle.Targets` ->
+        //      `KismetScripted`, closed, solid collision, no `[E]`.
+        //    - `InterpActor_3` (`MetalDoor_01`): unreferenced + `bIsInitiallyOpen = true` ->
+        //      `PlayerUsable`, starts `DoorPhase::Open`, `progress = 1.0`, `collision_enabled = false`,
+        //      and refreshed open world bounds (`world_min != rest_world_min`).
+        //    - `InterpActor_4` (`HyperionContainerDoor`): colliding -> `SwitchOrPowerGate`,
+        //      vertical `DoorMotion::Slide`, `player_interactive = false`, strictly closed
+        //      (`progress = 0.0`, `collision_enabled = true`).
+        // 3. `SynthMulti_SubKismet`: ZERO doors, holds `SeqAct_Interp` -> `SeqVar_Named("CrossGate")`.
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "ow_host_w6_13_multi_sublevel_doors_{:?}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+
+        let make_smc = |b: &mut PackageBuilder, cls_smc: i32, name: &str, owner: i32| -> i32 {
+            let mut ex = Export::new(cls_smc, name, b.none());
+            ex.outer = owner;
+            b.add_export_with(ex)
+        };
+
+        // --- Package 1: SynthMulti_P.upk ---
+        let p_smc0 = {
+            let mut b = PackageBuilder::new_empty();
+            let eng = b.add_import("Core", "Package", 0, "Engine");
+            let cls_ia = b.add_import("Core", "Class", eng, "InterpActor");
+            let cls_smc = b.add_import("Core", "Class", eng, "StaticMeshComponent");
+            let cls_ls = b.add_import("Core", "Class", eng, "LevelStreamingKismet");
+
+            let mut plain = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+            plain.extend(b.none());
+            let ia0 = b.add_export_with(Export::new(cls_ia, "InterpActor_0", plain));
+            let smc0 = make_smc(&mut b, cls_smc, "StaticMeshComponent_0", ia0);
+
+            for (i, sub) in ["SynthMulti_SubDoors", "SynthMulti_SubKismet"]
+                .iter()
+                .enumerate()
+            {
+                let mut ls_body = vec![0u8; PropertyPrefix::Ordinary.bytes()];
+                ls_body.extend(b.name_tag("PackageName", sub));
+                ls_body.extend(b.none());
+                b.add_export_with(Export::new(
+                    cls_ls,
+                    &format!("LevelStreamingKismet_{i}"),
+                    ls_body,
+                ));
+            }
+            std::fs::write(tmp_dir.join("SynthMulti_P.upk"), b.build()).expect("write P");
+            smc0
+        };
+
+        // --- Package 2: SynthMulti_SubDoors.upk ---
+        let (d_smc0, d_smc1, d_smc2, d_smc3, d_smc4) = {
+            let mut b = PackageBuilder::new_empty();
+            let eng = b.add_import("Core", "Package", 0, "Engine");
+            let cls_ia = b.add_import("Core", "Class", eng, "InterpActor");
+            let cls_smc = b.add_import("Core", "Class", eng, "StaticMeshComponent");
+            let cls_svo = b.add_import("Core", "Class", eng, "SeqVar_Object");
+            let cls_interp = b.add_import("Core", "Class", eng, "SeqAct_Interp");
+            let cls_toggle = b.add_import("Core", "Class", eng, "SeqAct_Toggle");
+
+            let mut plain = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+            plain.extend(b.none());
+
+            // InterpActor_0: named cross-sublevel gate.
+            let ia0 = b.add_export_with(Export::new(cls_ia, "InterpActor_0", plain.clone()));
+            let smc0 = make_smc(&mut b, cls_smc, "StaticMeshComponent_0", ia0);
+
+            // Parent mover InterpActor_9 + child gate InterpActor_1 (`Base = ia9`).
+            let ia9 = b.add_export_with(Export::new(cls_ia, "InterpActor_9", plain.clone()));
+            let mut ia1_body = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+            ia1_body.extend(b.object_tag("Base", ia9));
+            ia1_body.extend(b.none());
+            let ia1 = b.add_export_with(Export::new(cls_ia, "InterpActor_1", ia1_body));
+            let smc1 = make_smc(&mut b, cls_smc, "StaticMeshComponent_1", ia1);
+
+            // InterpActor_2: targeted directly by `SeqAct_Toggle.Targets`.
+            let ia2 = b.add_export_with(Export::new(cls_ia, "InterpActor_2", plain.clone()));
+            let smc2 = make_smc(&mut b, cls_smc, "StaticMeshComponent_2", ia2);
+
+            // InterpActor_3: unreferenced + `bIsInitiallyOpen = true`.
+            let mut ia3_body = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+            ia3_body.extend(b.bool_tag("bIsInitiallyOpen", true));
+            ia3_body.extend(b.none());
+            let ia3 = b.add_export_with(Export::new(cls_ia, "InterpActor_3", ia3_body));
+            let smc3 = make_smc(&mut b, cls_smc, "StaticMeshComponent_3", ia3);
+
+            // InterpActor_4: HyperionContainerDoor.
+            let ia4 = b.add_export_with(Export::new(cls_ia, "InterpActor_4", plain));
+            let smc4 = make_smc(&mut b, cls_smc, "StaticMeshComponent_4", ia4);
+
+            // `SeqVar_Object` naming `ia0` as `"CrossGate"` (consumed in `SynthMulti_SubKismet`).
+            let mut svo0 = vec![0u8; PropertyPrefix::Ordinary.bytes()];
+            svo0.extend(b.name_tag("VarName", "CrossGate"));
+            svo0.extend(b.object_tag("ObjValue", ia0));
+            svo0.extend(b.none());
+            let _ = b.add_export_with(Export::new(cls_svo, "SeqVar_Object_Cross", svo0));
+
+            // `SeqAct_Interp` targeting parent mover `ia9` directly via `VariableLinks`.
+            let mut vlink = Vec::new();
+            vlink.extend(b.str_tag("LinkDesc", "ParentMover"));
+            vlink.extend(b.array_tag("LinkedVariables", 1, &ia9.to_le_bytes()));
+            vlink.extend(b.none());
+            let mut interp_body = vec![0u8; PropertyPrefix::Ordinary.bytes()];
+            interp_body.extend(b.array_tag("VariableLinks", 1, &vlink));
+            interp_body.extend(b.none());
+            let _ = b.add_export_with(Export::new(cls_interp, "SeqAct_Interp_Parent", interp_body));
+
+            // `SeqAct_Toggle` targeting `ia2` via `Targets`.
+            let mut tog_body = vec![0u8; PropertyPrefix::Ordinary.bytes()];
+            tog_body.extend(b.array_tag("Targets", 1, &ia2.to_le_bytes()));
+            tog_body.extend(b.none());
+            let _ = b.add_export_with(Export::new(cls_toggle, "SeqAct_Toggle_0", tog_body));
+
+            std::fs::write(tmp_dir.join("SynthMulti_SubDoors.upk"), b.build())
+                .expect("write SubDoors");
+            (smc0, smc1, smc2, smc3, smc4)
+        };
+
+        // --- Package 3: SynthMulti_SubKismet.upk (ZERO doors, holds cross-level SeqVar_Named) ---
+        {
+            let mut b = PackageBuilder::new_empty();
+            let eng = b.add_import("Core", "Package", 0, "Engine");
+            let cls_svn = b.add_import("Core", "Class", eng, "SeqVar_Named");
+            let cls_interp = b.add_import("Core", "Class", eng, "SeqAct_Interp");
+
+            let mut svn_body = vec![0u8; PropertyPrefix::Ordinary.bytes()];
+            svn_body.extend(b.name_tag("FindVarName", "CrossGate"));
+            svn_body.extend(b.none());
+            let svn = b.add_export_with(Export::new(cls_svn, "SeqVar_Named_0", svn_body));
+
+            let mut vlink = Vec::new();
+            vlink.extend(b.str_tag("LinkDesc", "CrossDoor"));
+            vlink.extend(b.array_tag("LinkedVariables", 1, &svn.to_le_bytes()));
+            vlink.extend(b.none());
+            let mut interp_body = vec![0u8; PropertyPrefix::Ordinary.bytes()];
+            interp_body.extend(b.array_tag("VariableLinks", 1, &vlink));
+            interp_body.extend(b.none());
+            let _ = b.add_export_with(Export::new(cls_interp, "SeqAct_Interp_Cross", interp_body));
+
+            std::fs::write(tmp_dir.join("SynthMulti_SubKismet.upk"), b.build())
+                .expect("write SubKismet");
+        }
+
+        let mut scene = Scene::empty("SynthMulti_P", SceneAssets::new(tmp_dir.clone()));
+        scene.levels.push(SceneLevel {
+            name: "SynthMulti_P".to_string(),
+            package: 0,
+        });
+        scene.levels.push(SceneLevel {
+            name: "SynthMulti_SubDoors".to_string(),
+            package: 1,
+        });
+
+        let metal_mesh = "SynthProps.Meshes.MetalDoor_01";
+        let container_mesh = "Prop_Containers.Meshes.HyperionContainerDoor";
+        scene.meshes.insert(
+            metal_mesh.to_string(),
+            synthetic_box_mesh([-8.0, -50.0, 0.0], [8.0, 50.0, 200.0]),
+        );
+        scene.meshes.insert(
+            container_mesh.to_string(),
+            synthetic_box_mesh([-12.0, -120.0, 0.0], [12.0, 120.0, 380.0]),
+        );
+
+        let entries: [(u32, i32, &str, &str, f32); 6] = [
+            (0, p_smc0, "TheWorld.PersistentLevel.InterpActor_0.StaticMeshComponent_0", metal_mesh, 200.0),
+            (1, d_smc0, "TheWorld.PersistentLevel.InterpActor_0.StaticMeshComponent_0", metal_mesh, 700.0),
+            (1, d_smc1, "TheWorld.PersistentLevel.InterpActor_1.StaticMeshComponent_1", metal_mesh, 1200.0),
+            (1, d_smc2, "TheWorld.PersistentLevel.InterpActor_2.StaticMeshComponent_2", metal_mesh, 1700.0),
+            (1, d_smc3, "TheWorld.PersistentLevel.InterpActor_3.StaticMeshComponent_3", metal_mesh, 2200.0),
+            (1, d_smc4, "TheWorld.PersistentLevel.InterpActor_4.StaticMeshComponent_4", container_mesh, 2700.0),
+        ];
+
+        let mut brushes = Vec::new();
+        let mut sources = DetMap::new();
+        for (slot, &(lvl, exp, path, mesh, x)) in entries.iter().enumerate() {
+            let key = ExportKey { level: lvl, export: exp };
+            scene.placements.insert(
+                key,
+                Placement {
+                    path: path.to_string(),
+                    owner_class: "Engine.InterpActor".to_string(),
+                    mesh: mesh.to_string(),
+                    pose: attached_pose([x, 0.0, 0.0]),
+                    hidden: HiddenFlags::default(),
+                    materials: Vec::new(),
+                },
+            );
+            let src_id = 500 + slot as u32;
+            let x64 = f64::from(x);
+            brushes.push(
+                Brush::from_hull(
+                    &[
+                        [x64 - 8.0, -50.0, 0.0],
+                        [x64 + 8.0, -50.0, 0.0],
+                        [x64 - 8.0, 50.0, 0.0],
+                        [x64 - 8.0, -50.0, 200.0],
+                    ],
+                    &[],
+                    src_id,
+                )
+                .unwrap(),
+            );
+            sources.insert(key, src_id);
+        }
+        let collision = LevelCollision::from_world(CollisionWorld::new(brushes), sources);
+
+        let mut state = DoorsState::from_scene(&scene, &collision);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        assert_eq!(state.len(), 6);
+        let idx_for = |lvl: u32, exp: i32| -> usize {
+            state
+                .doors()
+                .iter()
+                .position(|d| d.key == ExportKey { level: lvl, export: exp })
+                .expect("expected door")
+        };
+        let i_p0 = idx_for(0, p_smc0);
+        let i_d0 = idx_for(1, d_smc0);
+        let i_d1 = idx_for(1, d_smc1);
+        let i_d2 = idx_for(1, d_smc2);
+        let i_d3 = idx_for(1, d_smc3);
+        let i_d4 = idx_for(1, d_smc4);
+
+        // 1. Unreferenced `SynthMulti_P:InterpActor_0` must NOT collide with `SubDoors:InterpActor_0`.
+        assert_eq!(state.door_interactivity_class(i_p0), Some(DoorInteractivityClass::PlayerUsable));
+        assert!(state.is_player_interactive(i_p0));
+        assert_eq!(state.doors()[i_p0].phase, DoorPhase::Closed);
+        assert_eq!(state.doors()[i_p0].progress, 0.0);
+        assert!(state.doors()[i_p0].collision_enabled);
+
+        // 2. Cross-sublevel `SeqVar_Named` door -> KismetScripted, strictly closed & solid.
+        assert_eq!(state.door_interactivity_class(i_d0), Some(DoorInteractivityClass::KismetScripted));
+        assert!(!state.is_player_interactive(i_d0));
+        assert_eq!(state.doors()[i_d0].phase, DoorPhase::Closed);
+        assert_eq!(state.doors()[i_d0].progress, 0.0);
+        assert!(state.doors()[i_d0].collision_enabled);
+        assert_eq!(state.try_toggle_index(i_d0), None);
+
+        // 3. `Base`-attached child of Kismet parent mover -> KismetScripted, strictly closed & solid.
+        assert_eq!(state.door_interactivity_class(i_d1), Some(DoorInteractivityClass::KismetScripted));
+        assert!(!state.is_player_interactive(i_d1));
+        assert_eq!(state.doors()[i_d1].phase, DoorPhase::Closed);
+        assert!(state.doors()[i_d1].collision_enabled);
+        assert_eq!(state.try_toggle_index(i_d1), None);
+
+        // 4. `SeqAct_Toggle.Targets` door -> KismetScripted, strictly closed & solid.
+        assert_eq!(state.door_interactivity_class(i_d2), Some(DoorInteractivityClass::KismetScripted));
+        assert!(!state.is_player_interactive(i_d2));
+        assert_eq!(state.doors()[i_d2].phase, DoorPhase::Closed);
+        assert!(state.doors()[i_d2].collision_enabled);
+        assert_eq!(state.try_toggle_index(i_d2), None);
+
+        // 5. Cooked `bIsInitiallyOpen = true` -> Open, progress 1.0, collision disabled, bounds refreshed.
+        assert_eq!(state.door_interactivity_class(i_d3), Some(DoorInteractivityClass::PlayerUsable));
+        assert_eq!(state.doors()[i_d3].phase, DoorPhase::Open);
+        assert_eq!(state.doors()[i_d3].progress, 1.0);
+        assert!(!state.doors()[i_d3].collision_enabled);
+        assert_ne!(state.doors()[i_d3].world_min, state.doors()[i_d3].rest_world_min);
+
+        // 6. `HyperionContainerDoor` -> SwitchOrPowerGate, vertical Slide, no `[E]`, strictly closed & solid.
+        assert_eq!(
+            state.door_interactivity_class(i_d4),
+            Some(DoorInteractivityClass::SwitchOrPowerGate)
+        );
+        assert!(!state.is_player_interactive(i_d4));
+        assert_eq!(state.doors()[i_d4].phase, DoorPhase::Closed);
+        assert_eq!(state.doors()[i_d4].progress, 0.0);
+        assert!(state.doors()[i_d4].collision_enabled);
+        assert!(
+            matches!(state.doors()[i_d4].motion, DoorMotion::Slide { delta_local } if delta_local[2] > 200.0),
+            "HyperionContainerDoor must slide cleanly vertically instead of hinging sideways: {:?}",
+            state.doors()[i_d4].motion
+        );
+        assert_eq!(
+            state.update_aim(&collision.world, [2600.0, 0.0, 100.0], Rotator::default()),
+            None,
+            "HyperionContainerDoor must never surface [E] Open"
+        );
+        assert_eq!(state.try_toggle_index(i_d4), None);
+        assert_eq!(
+            state.set_open_index(i_d4, true),
+            Some(DoorAudioCue::Open),
+            "Kismet/story remote command must still open HyperionContainerDoor"
+        );
+    }
+
+    #[test]
+    #[ignore = "needs installed Borderlands 2 CookedPCConsole"]
+    fn w6_13_four_map_cooked_door_ownership_and_kismet_audit() {
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::path::PathBuf;
+
+        let root = std::env::var_os("OW_BL2_ROOT")
+            .or_else(|| std::env::var_os("BL2_DIR"))
+            .or_else(|| std::env::var_os("OW_GAME_DIR"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2")
+            });
+        let Ok(install) = crate::find_install(&root) else {
+            eprintln!("Skipping 4-map audit: BL2 install not found at {}", root.display());
+            return;
+        };
+
+        struct AuditArrayTyper;
+        impl props::ArrayTyper for AuditArrayTyper {
+            fn element(
+                &self,
+                scope: &props::ArrayScope<'_>,
+                property: &str,
+            ) -> Option<props::ElementType> {
+                match property {
+                    "ObjList"
+                    | "Targets"
+                    | "Attached"
+                    | "GeneratedEvents"
+                    | "InterpGroups"
+                    | "InterpTracks" => Some(props::ElementType::Object),
+                    "VariableLinks" => Some(props::ElementType::Struct("SeqVarLink".to_string())),
+                    "LinkedVariables" if scope.owner == "SeqVarLink" => {
+                        Some(props::ElementType::Object)
+                    }
+                    "Points" if scope.owner == "InterpCurveVector" => {
+                        Some(props::ElementType::Struct("InterpCurvePointVector".to_string()))
+                    }
+                    _ => None,
+                }
+            }
+        }
+
+        let read_entries = |pkg: &Package, idx: i32, actor_first: bool| -> Vec<props::PropEntry> {
+            let prefixes = if actor_first {
+                [
+                    PropertyPrefix::PlacedActor.bytes(),
+                    PropertyPrefix::Ordinary.bytes(),
+                    PropertyPrefix::Component.bytes(),
+                ]
+            } else {
+                [
+                    PropertyPrefix::Ordinary.bytes(),
+                    PropertyPrefix::PlacedActor.bytes(),
+                    PropertyPrefix::Component.bytes(),
+                ]
+            };
+            for pref in prefixes {
+                if let Ok(s) = props::read_tagged(pkg, idx, pref, &AuditArrayTyper) {
+                    return s.entries;
+                }
+                if let Ok(s) = props::read_tagged(pkg, idx, pref, &NoArrayTypes) {
+                    return s.entries;
+                }
+            }
+            Vec::new()
+        };
+
+        let prop_str = |entries: &[props::PropEntry], name: &str| -> Option<String> {
+            entries
+                .iter()
+                .find(|e| e.name.eq_ignore_ascii_case(name))
+                .and_then(|e| match &e.value {
+                    PropValue::Str(s) if !s.is_empty() => Some(s.clone()),
+                    PropValue::Name(s) if !s.is_empty() && !s.eq_ignore_ascii_case("None") => {
+                        Some(s.clone())
+                    }
+                    PropValue::Enum(s) if !s.is_empty() => Some(s.clone()),
+                    _ => None,
+                })
+        };
+        let prop_bool = |entries: &[props::PropEntry], name: &str| -> Option<bool> {
+            entries
+                .iter()
+                .find(|e| e.name.eq_ignore_ascii_case(name))
+                .and_then(|e| match &e.value {
+                    PropValue::Bool(b) => Some(*b),
+                    _ => None,
+                })
+        };
+        let prop_obj = |entries: &[props::PropEntry], name: &str| -> Option<i32> {
+            entries
+                .iter()
+                .find(|e| e.name.eq_ignore_ascii_case(name))
+                .and_then(|e| match &e.value {
+                    PropValue::Object(r) if *r != 0 => Some(*r),
+                    _ => None,
+                })
+        };
+        let prop_float = |entries: &[props::PropEntry], name: &str| -> Option<f32> {
+            entries
+                .iter()
+                .find(|e| e.name.eq_ignore_ascii_case(name))
+                .and_then(|e| match &e.value {
+                    PropValue::Float(f) if f.is_finite() => Some(*f),
+                    _ => None,
+                })
+        };
+
+        for map_stem in ["Glacial_P", "SouthernShelf_P", "Ice_P", "Sanctuary_P"] {
+            let (resolved_name, map_file) =
+                ow_assets::movement::sanctuary::resolve_map(&install.cooked, map_stem)
+                    .expect("resolve map");
+            let loaded = ow_assets::movement::sanctuary::load_for_play_at(
+                &install.cooked,
+                &resolved_name,
+                map_file.as_deref(),
+            )
+            .expect("load_for_play_at");
+
+            let level_names: Vec<String> =
+                loaded.scene.levels.iter().map(|l| l.name.clone()).collect();
+            println!(
+                "\n================================================================================"
+            );
+            println!(
+                "MAP AUDIT: {map_stem} (levels={}: {level_names:?})",
+                level_names.len()
+            );
+            println!(
+                "================================================================================"
+            );
+
+            // Load EVERY sublevel package in scene.levels + transitive LevelStreaming* packages.
+            let mut pkg_queue: Vec<String> = level_names.clone();
+            let mut seen_stems: BTreeSet<String> = BTreeSet::new();
+            let mut pkgs: Vec<(String, std::sync::Arc<Package>)> = Vec::new();
+            let mut cursor = 0usize;
+            while cursor < pkg_queue.len() {
+                let raw = pkg_queue[cursor].clone();
+                cursor += 1;
+                let base = raw.trim().strip_suffix(".upk").unwrap_or(raw.trim());
+                let stem_low = base.to_ascii_lowercase();
+                if !seen_stems.insert(stem_low) {
+                    continue;
+                }
+                let upk_name = format!("{base}.upk");
+                let resolved = ow_core::install::resolve(&install.cooked, &upk_name)
+                    .ok()
+                    .flatten()
+                    .or_else(|| {
+                        let p = install.cooked.join(&upk_name);
+                        p.is_file().then_some(p)
+                    });
+                let Some(path) = resolved else {
+                    continue;
+                };
+                let Ok(pkg) = Package::load(&path) else {
+                    continue;
+                };
+                for idx in 1..=(pkg.exports.len() as i32) {
+                    let Ok(obj) = pkg.object(idx) else { continue };
+                    let Ok(cls) = pkg.path_of(obj.class) else { continue };
+                    if cls.rsplit('.').next().is_some_and(|l| l.starts_with("LevelStreaming")) {
+                        let ents = read_entries(&pkg, idx, false);
+                        if let Some(sub) = prop_str(&ents, "PackageName") {
+                            pkg_queue.push(sub);
+                        }
+                    }
+                }
+                pkgs.push((base.to_string(), pkg));
+            }
+
+            // Aggregate Kismet refs keyed by (pkg_name_low, actor_path_low) AND by actor_path_low.
+            let mut kismet_refs_by_actor: BTreeMap<(String, String), BTreeSet<String>> =
+                BTreeMap::new();
+            let mut used_events_by_actor: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+            let mut interp_actors_meta: BTreeMap<(String, String), String> = BTreeMap::new();
+            let mut wio_doorlike: Vec<String> = Vec::new();
+
+            for (pkg_name, pkg) in &pkgs {
+                let pkg_low = pkg_name.to_ascii_lowercase();
+                // Pre-index SeqVar_Object / SeqVar_ObjectList targets inside this package.
+                let mut var_targets: BTreeMap<i32, Vec<String>> = BTreeMap::new();
+                let mut var_by_name: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+                for idx in 1..=(pkg.exports.len() as i32) {
+                    let Ok(obj) = pkg.object(idx) else { continue };
+                    let Ok(cls) = pkg.path_of(obj.class) else { continue };
+                    let leaf = cls.rsplit('.').next().unwrap_or(&cls);
+                    if leaf == "SeqVar_Object" {
+                        let ents = read_entries(pkg, idx, false);
+                        let vname = prop_str(&ents, "VarName");
+                        if let Some(t) = prop_obj(&ents, "ObjValue")
+                            && let Ok(tpath) = pkg.path_of(t)
+                        {
+                            let tl = tpath.to_ascii_lowercase();
+                            var_targets.entry(idx).or_default().push(tl.clone());
+                            if let Some(vn) = vname {
+                                var_by_name
+                                    .entry(vn.to_ascii_lowercase())
+                                    .or_default()
+                                    .push(tl.clone());
+                            }
+                            let label = format!("{pkg_name}:SeqVar_Object({})", obj.name);
+                            kismet_refs_by_actor
+                                .entry((pkg_low.clone(), tl.clone()))
+                                .or_default()
+                                .insert(label.clone());
+                            if t < 0 {
+                                kismet_refs_by_actor
+                                    .entry(("*".to_string(), tl))
+                                    .or_default()
+                                    .insert(label);
+                            }
+                        }
+                    } else if leaf == "SeqVar_ObjectList" {
+                        let ents = read_entries(pkg, idx, false);
+                        let vname = prop_str(&ents, "VarName");
+                        for e in &ents {
+                            if e.name.eq_ignore_ascii_case("ObjList")
+                                && let PropValue::Array(items) = &e.value
+                            {
+                                for item in items {
+                                    if let PropValue::Object(t) = *item
+                                        && t != 0
+                                        && let Ok(tpath) = pkg.path_of(t)
+                                    {
+                                        let tl = tpath.to_ascii_lowercase();
+                                        var_targets.entry(idx).or_default().push(tl.clone());
+                                        if let Some(ref vn) = vname {
+                                            var_by_name
+                                                .entry(vn.to_ascii_lowercase())
+                                                .or_default()
+                                                .push(tl.clone());
+                                        }
+                                        let label =
+                                            format!("{pkg_name}:SeqVar_ObjectList({})", obj.name);
+                                        kismet_refs_by_actor
+                                            .entry((pkg_low.clone(), tl.clone()))
+                                            .or_default()
+                                            .insert(label.clone());
+                                        if t < 0 {
+                                            kismet_refs_by_actor
+                                                .entry(("*".to_string(), tl))
+                                                .or_default()
+                                                .insert(label);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Second pass: SeqAct_*, SeqEvent_*, InterpActor, WillowInteractiveObject.
+                for idx in 1..=(pkg.exports.len() as i32) {
+                    let Ok(obj) = pkg.object(idx) else { continue };
+                    let Ok(cls) = pkg.path_of(obj.class) else { continue };
+                    let leaf = cls.rsplit('.').next().unwrap_or(&cls);
+                    let obj_path = pkg.path_of(idx).unwrap_or_else(|_| obj.name.clone());
+
+                    if leaf == "SeqEvent_Used" || leaf.ends_with("SeqEvent_Used") {
+                        let ents = read_entries(pkg, idx, false);
+                        let enabled = prop_bool(&ents, "bEnabled").unwrap_or(true);
+                        let aim = prop_bool(&ents, "bAimToInteract");
+                        let text = prop_str(&ents, "InteractText").unwrap_or_default();
+                        if let Some(orig) = prop_obj(&ents, "Originator")
+                            && let Ok(opath) = pkg.path_of(orig)
+                        {
+                            let ol = opath.to_ascii_lowercase();
+                            let desc = format!(
+                                "{pkg_name}:{leaf}({})[en={enabled},aim={aim:?},txt={text:?}]",
+                                obj.name
+                            );
+                            used_events_by_actor
+                                .entry((pkg_low.clone(), ol.clone()))
+                                .or_default()
+                                .push(desc.clone());
+                            if orig < 0 {
+                                used_events_by_actor
+                                    .entry(("*".to_string(), ol))
+                                    .or_default()
+                                    .push(desc);
+                            }
+                        }
+                    } else if leaf.starts_with("SeqAct_")
+                        || leaf.starts_with("WillowSeqAct_")
+                        || leaf.starts_with("GearboxSeqAct_")
+                    {
+                        let ents = read_entries(pkg, idx, false);
+                        let mut linked_actors: BTreeSet<String> = BTreeSet::new();
+                        let mut interp_len_str = String::new();
+                        for e in &ents {
+                            if e.name.eq_ignore_ascii_case("Targets")
+                                && let PropValue::Array(items) = &e.value
+                            {
+                                for item in items {
+                                    if let PropValue::Object(t) = *item
+                                        && t != 0
+                                        && let Ok(tp) = pkg.path_of(t)
+                                    {
+                                        linked_actors.insert(tp.to_ascii_lowercase());
+                                    }
+                                }
+                            } else if e.name.eq_ignore_ascii_case("VariableLinks")
+                                && let PropValue::Array(vlinks) = &e.value
+                            {
+                                for vl in vlinks {
+                                    let PropValue::Struct { fields, .. } = vl else { continue };
+                                    let desc = prop_str(fields, "LinkDesc").unwrap_or_default();
+                                    for fe in fields {
+                                        if fe.name.eq_ignore_ascii_case("LinkedVariables")
+                                            && let PropValue::Array(lvs) = &fe.value
+                                        {
+                                            for lv in lvs {
+                                                let PropValue::Object(vr) = *lv else { continue };
+                                                if vr <= 0 {
+                                                    continue;
+                                                }
+                                                if desc.eq_ignore_ascii_case("Data") {
+                                                    let dents = read_entries(pkg, vr, false);
+                                                    if let Some(len) =
+                                                        prop_float(&dents, "InterpLength")
+                                                    {
+                                                        let fpos =
+                                                            prop_float(&ents, "ForceStartPosition");
+                                                        let bforce =
+                                                            prop_bool(&ents, "bForceStartPos");
+                                                        interp_len_str = format!(
+                                                            "[len={len:?},fpos={fpos:?},bf={bforce:?}]"
+                                                        );
+                                                    }
+                                                }
+                                                if let Some(ts) = var_targets.get(&vr) {
+                                                    for t in ts {
+                                                        linked_actors.insert(t.clone());
+                                                    }
+                                                } else if let Ok(vobj) = pkg.object(vr)
+                                                    && let Ok(vcls) = pkg.path_of(vobj.class)
+                                                    && vcls.ends_with("SeqVar_Named")
+                                                {
+                                                    let vents = read_entries(pkg, vr, false);
+                                                    if let Some(fnm) =
+                                                        prop_str(&vents, "FindVarName")
+                                                        && let Some(ts) = var_by_name
+                                                            .get(&fnm.to_ascii_lowercase())
+                                                    {
+                                                        for t in ts {
+                                                            linked_actors.insert(t.clone());
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !linked_actors.is_empty() {
+                            let tag_lbl = format!("{pkg_name}:{leaf}({}){interp_len_str}", obj.name);
+                            for tl in linked_actors {
+                                kismet_refs_by_actor
+                                    .entry((pkg_low.clone(), tl))
+                                    .or_default()
+                                    .insert(tag_lbl.clone());
+                            }
+                        }
+                    } else if cls == "Engine.InterpActor"
+                        && obj_path.starts_with("TheWorld.PersistentLevel.")
+                    {
+                        let ents = read_entries(pkg, idx, true);
+                        let tag = prop_str(&ents, "Tag");
+                        let hidden = prop_bool(&ents, "bHidden");
+                        let blk = prop_bool(&ents, "bBlockActors");
+                        let col = prop_bool(&ents, "bCollideActors");
+                        let can_use = prop_bool(&ents, "bCanBeUsedByPlayer")
+                            .or_else(|| prop_bool(&ents, "bCanBeUsed"));
+                        let init_open = prop_bool(&ents, "bIsInitiallyOpen");
+                        let ctype = prop_str(&ents, "CollisionType");
+                        let base_ref = prop_obj(&ents, "Base")
+                            .and_then(|r| pkg.path_of(r).ok());
+                        if let Some(ref bp) = base_ref {
+                            kismet_refs_by_actor
+                                .entry((pkg_low.clone(), obj_path.to_ascii_lowercase()))
+                                .or_default()
+                                .insert(format!("{pkg_name}:Base({bp})"));
+                        }
+                        for e in &ents {
+                            if e.name.eq_ignore_ascii_case("Attached")
+                                && let PropValue::Array(items) = &e.value
+                            {
+                                for item in items {
+                                    if let PropValue::Object(ch) = *item
+                                        && ch > 0
+                                        && let Ok(chp) = pkg.path_of(ch)
+                                    {
+                                        kismet_refs_by_actor
+                                            .entry((pkg_low.clone(), chp.to_ascii_lowercase()))
+                                            .or_default()
+                                            .insert(format!("{pkg_name}:AttachedTo({})", obj.name));
+                                    }
+                                }
+                            }
+                        }
+                        let gen_ev_count = ents
+                            .iter()
+                            .find(|e| e.name.eq_ignore_ascii_case("GeneratedEvents"))
+                            .and_then(|e| match &e.value {
+                                PropValue::Array(a) => Some(a.len()),
+                                _ => None,
+                            })
+                            .unwrap_or(0);
+                        interp_actors_meta.insert(
+                            (pkg_low.clone(), obj_path.to_ascii_lowercase()),
+                            format!(
+                                "tag={tag:?} hid={hidden:?} blk={blk:?} col={col:?} ctype={ctype:?} canUse={can_use:?} initOpen={init_open:?} genEv={gen_ev_count}"
+                            ),
+                        );
+                    } else if cls == "WillowGame.WillowInteractiveObject"
+                        && obj_path.starts_with("TheWorld.PersistentLevel.")
+                    {
+                        let ents = read_entries(pkg, idx, true);
+                        let def_path = prop_obj(&ents, "InteractiveObjectDefinition")
+                            .and_then(|r| pkg.path_of(r).ok())
+                            .unwrap_or_default();
+                        let dl = def_path.to_ascii_lowercase();
+                        let door_kw = [
+                            "door", "gate", "shutter", "hatch", "vault", "garage", "elevator",
+                            "lift", "barrier", "switch", "lever", "button", "fuse", "blocker",
+                            "cell",
+                        ];
+                        if door_kw.iter().any(|kw| dl.contains(kw)) {
+                            let hid = prop_bool(&ents, "bHidden");
+                            let can_use = prop_bool(&ents, "bCanBeUsedByPlayer")
+                                .or_else(|| prop_bool(&ents, "bCanBeUsed"));
+                            let init_open = prop_bool(&ents, "bIsInitiallyOpen");
+                            let tag = prop_str(&ents, "Tag");
+                            wio_doorlike.push(format!(
+                                "  WIO[{pkg_name}] {obj_path} def={def_path} hid={hid:?} canUse={can_use:?} initOpen={init_open:?} tag={tag:?}"
+                            ));
+                        }
+                    }
+                }
+            }
+
+            let doors = DoorsState::from_scene(&loaded.scene, &loaded.collision);
+            println!(
+                "--- DISCOVERED DOORS ({}) via DoorsState::from_scene ---",
+                doors.len()
+            );
+            let mut discovered_actor_paths: BTreeSet<(String, String)> = BTreeSet::new();
+            let mut class_counts: BTreeMap<String, usize> = BTreeMap::new();
+            for (i, d) in doors.doors().iter().enumerate() {
+                let lvl_name = loaded
+                    .scene
+                    .levels
+                    .get(d.key.level as usize)
+                    .map(|l| l.name.as_str())
+                    .unwrap_or("?");
+                let lvl_low = lvl_name.to_ascii_lowercase();
+                let actor_path = d
+                    .path
+                    .rsplit_once('.')
+                    .map(|(a, _)| a)
+                    .unwrap_or(d.path.as_str());
+                let actor_low = actor_path.to_ascii_lowercase();
+                discovered_actor_paths.insert((lvl_low.clone(), actor_low.clone()));
+                let cls = doors.door_interactivity_class(i).unwrap();
+                *class_counts.entry(format!("{cls:?}")).or_default() += 1;
+                let krefs: Vec<String> = kismet_refs_by_actor
+                    .get(&(lvl_low.clone(), actor_low.clone()))
+                    .into_iter()
+                    .flatten()
+                    .chain(
+                        kismet_refs_by_actor
+                            .get(&("*".to_string(), actor_low.clone()))
+                            .into_iter()
+                            .flatten(),
+                    )
+                    .cloned()
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                let used: Vec<String> = used_events_by_actor
+                    .get(&(lvl_low.clone(), actor_low.clone()))
+                    .into_iter()
+                    .flatten()
+                    .chain(
+                        used_events_by_actor
+                            .get(&("*".to_string(), actor_low.clone()))
+                            .into_iter()
+                            .flatten(),
+                    )
+                    .cloned()
+                    .collect();
+                let meta = interp_actors_meta
+                    .get(&(lvl_low, actor_low))
+                    .map(String::as_str)
+                    .unwrap_or("<no-meta>");
+                let ext = [
+                    (d.rest_world_max[0] - d.rest_world_min[0]).abs(),
+                    (d.rest_world_max[1] - d.rest_world_min[1]).abs(),
+                    (d.rest_world_max[2] - d.rest_world_min[2]).abs(),
+                ];
+                let motion_tag = match d.motion {
+                    DoorMotion::Hinged { .. } => "Hinged",
+                    DoorMotion::Slide { .. } => "Slide",
+                };
+                println!(
+                    "  [{i:02}] lvl={lvl_name} actor={actor_path} mesh={} col={:?} colEn={} motion={motion_tag} class={cls:?} playerE={} showLocked={} phase={:?} prog={:?} ext={ext:?} | {meta} | kismet={krefs:?} | used={used:?}",
+                    d.mesh,
+                    d.collision_source,
+                    d.collision_enabled,
+                    doors.is_player_interactive(i),
+                    doors.shows_locked_prompt(i),
+                    d.phase,
+                    d.progress,
+                );
+                // Every non-initially-open door must start strictly closed with solid collision.
+                assert_eq!(d.phase, DoorPhase::Closed, "{map_stem} door {actor_path} must start Closed");
+                assert_eq!(d.progress, 0.0, "{map_stem} door {actor_path} must start at progress 0.0");
+                assert!(d.collision_enabled, "{map_stem} door {actor_path} must start with solid collision");
+            }
+            println!("  CLASS SUMMARY: {class_counts:?}");
+
+            // Per-map strict door ownership invariants.
+            let player_usable_count = class_counts.get("PlayerUsable").copied().unwrap_or(0);
+            match map_stem {
+                "Glacial_P" => {
+                    assert_eq!(player_usable_count, 0, "Glacial_P must have 0 PlayerUsable doors");
+                    let container_idx = doors
+                        .doors()
+                        .iter()
+                        .position(|d| d.mesh.to_ascii_lowercase().contains("hyperioncontainerdoor"))
+                        .expect("Glacial_P colliding HyperionContainerDoor must be discovered");
+                    assert_eq!(
+                        doors.door_interactivity_class(container_idx),
+                        Some(DoorInteractivityClass::SwitchOrPowerGate)
+                    );
+                    assert!(!doors.is_player_interactive(container_idx));
+                    assert!(matches!(
+                        doors.doors()[container_idx].motion,
+                        DoorMotion::Slide { .. }
+                    ));
+                    assert!(doors.doors()[container_idx].collision_source.is_some());
+                }
+                "SouthernShelf_P" => {
+                    assert_eq!(
+                        player_usable_count, 0,
+                        "SouthernShelf_P InterpActor doors must all be scripted/elevator/gates"
+                    );
+                    assert!(
+                        class_counts.get("Elevator").copied().unwrap_or(0) >= 1,
+                        "SouthernShelf_P must classify Flynt ship platform as Elevator"
+                    );
+                }
+                "Ice_P" => {
+                    assert_eq!(player_usable_count, 0, "Ice_P must have 0 PlayerUsable doors");
+                }
+                "Sanctuary_P" => {
+                    assert_eq!(
+                        player_usable_count, 1,
+                        "Sanctuary_P must have exactly 1 PlayerUsable InterpActor door (CellBarsSliding)"
+                    );
+                    let pu_idx = (0..doors.len())
+                        .find(|&i| doors.is_player_interactive(i))
+                        .expect("CellBarsSliding door");
+                    assert!(
+                        doors.doors()[pu_idx]
+                            .mesh
+                            .to_ascii_lowercase()
+                            .contains("cellbarssliding"),
+                        "only CellBarsSliding may be PlayerUsable in Sanctuary_P, got {}",
+                        doors.doors()[pu_idx].mesh
+                    );
+                }
+                _ => {}
+            }
+
+            // Print ALL other door/gate-like InterpActor placements in scene NOT in DoorsState.
+            println!("--- OTHER INTERPACTOR PLACEMENTS (NOT IN DoorsState) ---");
+            for (key, pl) in loaded.scene.placements.iter() {
+                if pl.owner_class != "Engine.InterpActor" {
+                    continue;
+                }
+                let lvl_name = loaded
+                    .scene
+                    .levels
+                    .get(key.level as usize)
+                    .map(|l| l.name.as_str())
+                    .unwrap_or("?");
+                let lvl_low = lvl_name.to_ascii_lowercase();
+                let actor_path = pl
+                    .path
+                    .rsplit_once('.')
+                    .map(|(a, _)| a)
+                    .unwrap_or(pl.path.as_str());
+                let actor_low = actor_path.to_ascii_lowercase();
+                if discovered_actor_paths.contains(&(lvl_low.clone(), actor_low.clone())) {
+                    continue;
+                }
+                let ml = pl.mesh.to_ascii_lowercase();
+                let is_interesting = [
+                    "door", "gate", "hatch", "shutter", "vault", "garage", "rollup", "cell",
+                    "elevator", "lift", "platform", "boulder", "barrier", "bridge", "container",
+                    "dropship", "block", "wall", "fence",
+                ]
+                .iter()
+                .any(|kw| ml.contains(kw));
+                if !is_interesting {
+                    continue;
+                }
+                let col_src = loaded.collision.placement_source(key);
+                let krefs: Vec<String> = kismet_refs_by_actor
+                    .get(&(lvl_low.clone(), actor_low.clone()))
+                    .into_iter()
+                    .flatten()
+                    .chain(
+                        kismet_refs_by_actor
+                            .get(&("*".to_string(), actor_low.clone()))
+                            .into_iter()
+                            .flatten(),
+                    )
+                    .cloned()
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                let meta = interp_actors_meta
+                    .get(&(lvl_low, actor_low))
+                    .map(String::as_str)
+                    .unwrap_or("<no-meta>");
+                println!(
+                    "  SKIPPED lvl={lvl_name} actor={actor_path} mesh={} hid={} col={col_src:?} | {meta} | kismet={krefs:?}",
+                    pl.mesh,
+                    pl.is_hidden()
+                );
+            }
+
+            println!("--- DOOR/GATE/SWITCH WILLOWINTERACTIVEOBJECTS ({}) ---", wio_doorlike.len());
+            for line in &wio_doorlike {
+                println!("{line}");
+            }
+        }
     }
 }
