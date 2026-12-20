@@ -148,13 +148,14 @@ pub const PHASELOCK_TATTOO_GLOW_DURATION_SECS: f64 = 1.0;
 /// **UNVERIFIED** host smoothing to prevent frame-0 popping).
 const PHASELOCK_INTERRUPT_CROSSFADE_SECS: f64 = 0.06;
 
-/// Returns Borderlands 2's first-person foreground vertical FOV (`FirstPersonMeshFOV`) in degrees for
-/// `(family, unarmed)`:
-/// - Pistol / Shotgun / AssaultRifle: `45.0°` VFOV (`72.7344°` 16:9 HFOV; confirmed live on Pistol hipfire &
-///   sprint in `ORACLE-LIVE-2` `sprint_viewmodel_truth.json`, cooked `WeaponTypeDefinition.FirstPersonMeshFOV`)
-/// - SMG: `50.0°` VFOV (cooked `WeaponTypeDefinition.FirstPersonMeshFOV`, `WEAPON_VISUALS.md` section 10; live **UNVERIFIED**)
-/// - Unarmed: `60.0°` VFOV (`GlobalsDefinition.UnarmedFirstPersonFOV`, `NATIVE_WEAPON_VISUALS.md` section 4; live **UNVERIFIED**)
-/// - SniperRifle / Launcher: `45.0°` VFOV (**UNVERIFIED** host default matching base weapon `FirstPersonMeshFOV`)
+/// Returns Borderlands 2's cooked first-person `FirstPersonMeshFOV` in degrees for `(family, unarmed)`
+/// (rendered as horizontal FOV via [`viewmodel_projection_matrix_hfov`] -> `26.2313°` 16:9 VFOV at `45.0°`,
+/// matching live BL2 screenshot framing & Wave 5; direct projection-matrix convention **UNVERIFIED** live):
+/// - Pistol / Shotgun / AssaultRifle: `45.0°` (cooked `WeaponTypeDefinition.FirstPersonMeshFOV`; live Pistol
+///   hipfire & sprint `GetFOVAngleForeground() = 45.0` confirmed in `ORACLE-LIVE-2` `sprint_viewmodel_truth.json`)
+/// - SMG: `50.0°` (cooked `WeaponTypeDefinition.FirstPersonMeshFOV`, `WEAPON_VISUALS.md` section 10; live **UNVERIFIED**)
+/// - Unarmed: `60.0°` (`GlobalsDefinition.UnarmedFirstPersonFOV`, `NATIVE_WEAPON_VISUALS.md` section 4; live **UNVERIFIED**)
+/// - SniperRifle / Launcher: `45.0°` (**UNVERIFIED** host default matching base weapon `FirstPersonMeshFOV`)
 pub const fn foreground_fov_for_stance(family: WeaponFamily, unarmed: bool) -> f32 {
     if unarmed {
         return UNARMED_FOREGROUND_FOV_DEG;
@@ -5729,6 +5730,9 @@ mod phaselock_arms_tests {
         assert!(viewmodel_projection_matrix((0, 720), 45.0).is_none());
         assert!(viewmodel_projection_matrix((1280, 0), 45.0).is_none());
         assert!(viewmodel_projection_matrix((1280, 720), f32::NAN).is_none());
+        assert!(viewmodel_projection_matrix_hfov((0, 720), 45.0).is_none());
+        assert!(viewmodel_projection_matrix_hfov((1280, 0), 45.0).is_none());
+        assert!(viewmodel_projection_matrix_hfov((1280, 720), f32::NAN).is_none());
 
         // 2. Verify locked 45.0 deg horizontal FirstPersonMeshFOV (26.2313 deg 16:9 VFOV) vs widened
         //    world sprint FOV (109.26 deg HFOV / 76.7834 deg VFOV) at 1280x720:
