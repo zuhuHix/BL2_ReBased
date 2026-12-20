@@ -608,6 +608,21 @@ pub struct PlayDrawer {
     /// Opened loot container IDs already emitted through `VfxState::spawn_loot_open_fx` so each
     /// container open triggers dust/shimmer exactly once (**UNVERIFIED**).
     pub(super) opened_container_vfx_ids: std::collections::BTreeSet<u32>,
+    /// Shared real BL2 Mission Turn-In / Accept modal state (`UI_Mission.MissionInterface`, Wave 6 W6-11 / W6-9).
+    pub(super) mission_turn_in: Option<super::MissionTurnInHandle>,
+    /// Non-blocking background `UI_Mission.MissionInterface` SWF bundle receiver (loaded after Frame 1).
+    pub(super) mission_turn_in_swf_rx:
+        Option<std::sync::mpsc::Receiver<Result<crate::missions_movie::MissionTurnInSwfBundle, String>>>,
+    /// Cached converted `UI_Mission.MissionInterface` SWF bundle ready to mount on first open.
+    pub(super) mission_turn_in_bundle: Option<crate::missions_movie::MissionTurnInSwfBundle>,
+    /// Live `Bl2MissionTurnInDriver` mounted on `WindowedUiLayer`'s wgpu `RuffleMoviePlayer`.
+    pub(super) mission_turn_in_driver: Option<crate::missions_movie::Bl2MissionTurnInDriver>,
+    /// Dedicated premultiplied-alpha compositor for `Bl2MissionTurnInDriver`.
+    pub(super) mission_turn_in_compositor: Option<crate::ui::UiCompositor>,
+    /// Optional process-start `Instant` for `OPENWILLOW_PROFILE_STARTUP=1` Frame 1 `TOTAL_WALL_MS` reporting.
+    pub(super) startup_wall_t0: Option<Instant>,
+    /// Ensures Frame 1 `TOTAL_WALL_MS` logs at most once per session.
+    pub(super) startup_profile_logged_frame1: bool,
 }
 
 impl PlayDrawer {
@@ -785,7 +800,134 @@ impl PlayDrawer {
             player_sprinting: false,
             last_phaselock_orb_remaining: 0.0,
             opened_container_vfx_ids: std::collections::BTreeSet::new(),
+            mission_turn_in: None,
+            mission_turn_in_swf_rx: None,
+            mission_turn_in_bundle: None,
+            mission_turn_in_driver: None,
+            mission_turn_in_compositor: None,
+            startup_wall_t0: None,
+            startup_profile_logged_frame1: false,
         }
+    }
+
+    /// Attaches the shared [`super::MissionTurnInHandle`] so [`PlayDrawer`] renders Borderlands 2's
+    /// real `UI_Mission.MissionInterface` (or [`crate::missions_movie::MissionTurnInFallbackOverlay`])
+    /// over the 3D scene whenever a mission turn-in is active (Wave 6 W6-11 / W6-9).
+    pub fn with_mission_turn_in_handle(mut self, handle: super::MissionTurnInHandle) -> PlayDrawer {
+        self.mission_turn_in = Some(handle);
+        self
+    }
+
+    /// Attaches the process startup `Instant` so `OPENWILLOW_PROFILE_STARTUP=1` prints exact
+    /// Frame-1 end-to-end `TOTAL_WALL_MS` on first present (Wave 6 W6-9).
+    pub fn with_startup_wall_t0(mut self, t0: Instant) -> PlayDrawer {
+        self.startup_wall_t0 = Some(t0);
+        self
+    }
+
+    /// Returns `true` when the BL2 Mission Turn-In modal is currently open.
+    fn mission_turn_in_is_open(&self) -> bool {
+        self.mission_turn_in
+            .as_ref()
+            .is_some_and(|h| h.borrow().is_open())
+    }
+
+    /// Returns the currently open secondary menu slot (if any) for `W6-3` background menu warming
+    /// and immediate on-demand preparation.
+    fn active_background_menu_kind(&self, scope_active: bool) -> Option<super::ui_layer::BackgroundMenuKind> {
+        use super::ui_layer::BackgroundMenuKind;
+        if self.front_end_menu.is_some() || self.pause_menu.is_some() {
+            return Some(BackgroundMenuKind::Pause);
+        }
+        if self.fast_travel_menu.is_some() {
+            return Some(BackgroundMenuKind::FastTravel);
+        }
+        if self.vendor_ui.is_some() {
+            return Some(BackgroundMenuKind::Vendor);
+        }
+        if self.inventory_ui.is_some() {
+            return Some(match self.active_status_tab {
+                StatusMenuTab::Skills => BackgroundMenuKind::Skills,
+                StatusMenuTab::Map => BackgroundMenuKind::Map,
+                StatusMenuTab::MissionLog => BackgroundMenuKind::Missions,
+                StatusMenuTab::Inventory | StatusMenuTab::BadassRank => BackgroundMenuKind::StatusMenu,
+            });
+        }
+        if scope_active {
+            return Some(BackgroundMenuKind::Scope);
+        }
+        None
+    }
+
+    /// Polls any background `UI_Mission.MissionInterface` SWF bundle, lazily mounts
+    /// [`crate::missions_movie::Bl2MissionTurnInDriver`] onto `WindowedUiLayer`'s wgpu
+    /// `RuffleMoviePlayer`, ticks/syncs `state`, and composites onto `target`. Returns `Ok(true)`
+    /// when native Scaleform rendered the modal, `Ok(false)` when callers should draw the fallback
+    /// overlay (`MissionTurnInFallbackOverlay`).
+    #[allow(clippy::too_many_arguments)]
+    fn encode_mission_turn_in_modal(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        size: (u32, u32),
+        dt_sec: f32,
+    ) -> Result<bool, String> {
+        if let Some(rx) = self.mission_turn_in_swf_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(Ok(bundle)) => {
+                    self.mission_turn_in_bundle = Some(bundle);
+                    self.mission_turn_in_swf_rx = None;
+                }
+                Ok(Err(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.mission_turn_in_swf_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        let Some(handle) = self.mission_turn_in.as_ref() else {
+            return Ok(false);
+        };
+        let state = handle.borrow().clone();
+        if !state.is_open() {
+            return Ok(false);
+        }
+        let Some(format) = self.format else {
+            return Ok(false);
+        };
+        if self.mission_turn_in_driver.is_none()
+            && let Some(bundle) = self.mission_turn_in_bundle.take()
+            && let Some(ui) = self.ui.as_mut()
+            && let Some(player) = ui.player_mut()
+        {
+            let desc = ow_ui::movie::MovieDescriptor::new(
+                crate::missions_movie::MISSION_INTERFACE_VIRTUAL_PATH,
+                bundle.mission_swf,
+            );
+            if let Ok(movie) = player.load_with_virtual_assets(&desc, bundle.virtual_assets) {
+                let mut driver = crate::missions_movie::Bl2MissionTurnInDriver::new(movie);
+                let _ = driver.boot(player);
+                self.mission_turn_in_driver = Some(driver);
+            }
+        }
+        let (Some(driver), Some(ui)) = (self.mission_turn_in_driver.as_mut(), self.ui.as_mut()) else {
+            return Ok(false);
+        };
+        let Some(player) = ui.player_mut() else {
+            return Ok(false);
+        };
+        let _ = player.resize(driver.movie(), size.0.max(1), size.1.max(1));
+        if driver.tick(player, &state, dt_sec).is_err() {
+            return Ok(false);
+        }
+        let Ok(movie_view) = player.render_to_texture_view(driver.movie()) else {
+            return Ok(false);
+        };
+        let compositor = self
+            .mission_turn_in_compositor
+            .get_or_insert_with(|| crate::ui::UiCompositor::new(device, format));
+        compositor.encode(device, encoder, target, &movie_view);
+        Ok(true)
     }
 
     /// Sets or clears an active live `World` Matinee director camera override (from
@@ -1048,17 +1190,27 @@ impl PlayDrawer {
         }
         let next_t = (dn.elapsed_sec + dt_sec.min(0.25) * dn.time_scale).rem_euclid(dur);
         dn.elapsed_sec = if next_t == 0.0 { 0.0 } else { next_t };
-        let use_extended = dn
+        let preset = crate::daynight::PandoraSkyPreset::for_map(&self.map_name);
+        let sim_elapsed = self.vfx_sim_time.as_secs_f64();
+        let has_extended = dn
             .base_lights
             .day_night_extended
             .as_ref()
-            .is_some_and(|ext| ext.track_count() > 0)
-            && !crate::daynight::should_apply_initial_on_load(&self.map_name);
+            .is_some_and(|ext| ext.track_count() > 0);
+        let use_extended =
+            has_extended && !crate::daynight::should_apply_initial_on_load(&self.map_name);
         if use_extended
-            && let Some(ext_sample) = dn.base_lights.sample_day_night_extended(dn.elapsed_sec)
+            && let Some(ext) = dn.base_lights.day_night_extended.as_ref()
         {
+            let (ext_sample, _atmo, celestial) = dn.cycle.sample_celestial_extended_at(
+                ext,
+                preset,
+                dn.elapsed_sec,
+                sim_elapsed,
+            );
             let mut sampled_lights = (*dn.base_lights).clone();
             crate::daynight::apply_daynight_extended_sample(&mut sampled_lights, &ext_sample);
+            sampled_lights.celestial_sky = Some(celestial);
             let rim = self.lighting.rim_color();
             let next_lighting = Lighting::from_scene(&sampled_lights).with_rim_color(rim);
             self.lighting = next_lighting;
@@ -1070,6 +1222,22 @@ impl PlayDrawer {
         }
         let sample = dn.cycle.sample_at(dn.elapsed_sec);
         let next_lighting = self.lighting.with_daynight_sample(&dn.base_lights, &sample);
+        if has_extended
+            && let Some(ext) = dn.base_lights.day_night_extended.as_ref()
+        {
+            let (ext_sample, _atmo, celestial) = dn.cycle.sample_celestial_extended_at(
+                ext,
+                preset,
+                dn.elapsed_sec,
+                sim_elapsed,
+            );
+            let _ = (&ext_sample, celestial.aurora_intensity, celestial.star_visibility, celestial.cloud_brightness, celestial.sunlit_horizon_glow);
+            if let Some(sky_tod) = ext_sample.base.sky_time_of_day {
+                if let Some(renderer) = self.renderer.as_mut() {
+                    renderer.set_sky_time_of_day(Some(sky_tod));
+                }
+            }
+        }
         self.lighting = next_lighting;
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.set_lighting(next_lighting);
@@ -2613,7 +2781,9 @@ impl PlayDrawer {
             if !boss_card_active && !self.directional_damage.is_empty() {
                 wd3.push_directional_damage(size, &self.directional_damage);
             }
-            if !bl2_hud_ready
+            let suppress_fallback_xp =
+                bl2_hud_ready || self.ui.as_ref().is_some_and(WindowedUiLayer::has_bl2_hud);
+            if !suppress_fallback_xp
                 && !boss_card_active
                 && (!self.xp_popups.is_empty() || self.level_up_banner.is_some())
             {
@@ -2730,96 +2900,45 @@ pub(super) fn append_down_and_toast_overlay_rects(
     }
 }
 
-/// Feeds live [`ProjectileWorld`] render samples (glowing elemental/normal bullets, rockets, spinning Tediore
-/// throws) and [`ExplosionVfxEvent`] flash bursts into [`VfxState`]'s existing 3D quad/billboard VFX pipeline
-/// (zero overhead when empty; clean-room host visual approximation, **UNVERIFIED**).
+/// Maps a [`crate::projectiles::ProjectileVisualStyle`] onto [`crate::vfx::ProjectileVfxKind`]
+/// so Torgue gyrojets, rockets, thrown Tediore guns, E-Tech/elemental plasma, and standard tracers
+/// all route through `W6-12`'s unified visible projectile FX pipeline (**UNVERIFIED**).
+const fn projectile_visual_style_to_vfx_kind(
+    style: crate::projectiles::ProjectileVisualStyle,
+) -> crate::vfx::ProjectileVfxKind {
+    use crate::projectiles::ProjectileVisualStyle;
+    use crate::vfx::ProjectileVfxKind;
+    match style {
+        ProjectileVisualStyle::TorgueGyrojet => ProjectileVfxKind::TorgueGyrojet,
+        ProjectileVisualStyle::Rocket => ProjectileVfxKind::Rocket,
+        ProjectileVisualStyle::TedioreThrow => ProjectileVfxKind::TedioreThrow,
+        ProjectileVisualStyle::ElementalPlasma => ProjectileVfxKind::EtechPlasma,
+        ProjectileVisualStyle::BulletTracer => ProjectileVfxKind::BulletTracer,
+    }
+}
+
+/// Feeds live [`ProjectileWorld`] render samples (Torgue gyrojets, rockets, spinning Tediore
+/// throws, elemental plasma, and normal bullets) and [`ExplosionVfxEvent`] detonations into
+/// [`VfxState`]'s `W6-12` visible 3D projectile trail & explosion VFX pipeline (zero overhead
+/// when empty; clean-room host visual approximation, **UNVERIFIED**).
 pub fn render_projectile_visual_frame(vfx: &mut VfxState, frame: &ProjectileVisualFrame) {
     if frame.is_empty() {
         return;
     }
     for sample in &frame.samples {
         let pos = [sample.pos[0] as f32, sample.pos[1] as f32, sample.pos[2] as f32];
-        if !pos.iter().all(|c| c.is_finite()) {
+        let prev_pos = [
+            sample.prev_pos[0] as f32,
+            sample.prev_pos[1] as f32,
+            sample.prev_pos[2] as f32,
+        ];
+        if !pos.iter().all(|c| c.is_finite()) || !prev_pos.iter().all(|c| c.is_finite()) {
             continue;
         }
-        let color = element_vfx_color(sample.element);
-        let delta = [
-            sample.pos[0] - sample.prev_pos[0],
-            sample.pos[1] - sample.prev_pos[1],
-            sample.pos[2] - sample.prev_pos[2],
-        ];
-        let step_len = length(delta);
-        let dir = normalize(sample.vel)
-            .or_else(|| normalize(delta))
-            .unwrap_or([1.0, 0.0, 0.0]);
-        match sample.kind {
-            ProjectileKind::LightBullet | ProjectileKind::SplitChild => {
-                let tail_len = step_len.clamp(36.0, 140.0);
-                let tail = [
-                    (sample.pos[0] - dir[0] * tail_len) as f32,
-                    (sample.pos[1] - dir[1] * tail_len) as f32,
-                    (sample.pos[2] - dir[2] * tail_len) as f32,
-                ];
-                vfx.spawn_tracer(tail, pos, color);
-            }
-            ProjectileKind::Rocket => {
-                let tail_len = step_len.clamp(72.0, 210.0);
-                let tail = [
-                    (sample.pos[0] - dir[0] * tail_len) as f32,
-                    (sample.pos[1] - dir[1] * tail_len) as f32,
-                    (sample.pos[2] - dir[2] * tail_len) as f32,
-                ];
-                vfx.spawn_tracer(tail, pos, color);
-                vfx.spawn_muzzle_flash(pos, 10.5);
-                let _ = vfx.spawn_rocket_smoke_puff(
-                    pos,
-                    [dir[0] as f32, dir[1] as f32, dir[2] as f32],
-                    color,
-                );
-            }
-            ProjectileKind::ThrownWeapon => {
-                let tail_len = step_len.clamp(28.0, 72.0);
-                let tail = [
-                    (sample.pos[0] - dir[0] * tail_len) as f32,
-                    (sample.pos[1] - dir[1] * tail_len) as f32,
-                    (sample.pos[2] - dir[2] * tail_len) as f32,
-                ];
-                vfx.spawn_tracer(tail, pos, color);
-                // Spinning cross-beams perpendicular to flight axis representing the tumbling thrown Tediore gun.
-                let ref_up = if dir[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
-                let u = normalize([
-                    ref_up[1] * dir[2] - ref_up[2] * dir[1],
-                    ref_up[2] * dir[0] - ref_up[0] * dir[2],
-                    ref_up[0] * dir[1] - ref_up[1] * dir[0],
-                ])
-                .unwrap_or([0.0, 1.0, 0.0]);
-                let v = [
-                    dir[1] * u[2] - dir[2] * u[1],
-                    dir[2] * u[0] - dir[0] * u[2],
-                    dir[0] * u[1] - dir[1] * u[0],
-                ];
-                let ang = sample.age_s * 18.0;
-                let (sa, ca) = (sin_f64(ang), cos_f64(ang));
-                let arm = 18.0;
-                let ax = [
-                    (u[0] * ca + v[0] * sa) * arm,
-                    (u[1] * ca + v[1] * sa) * arm,
-                    (u[2] * ca + v[2] * sa) * arm,
-                ];
-                let bx = [
-                    (-u[0] * sa + v[0] * ca) * arm,
-                    (-u[1] * sa + v[1] * ca) * arm,
-                    (-u[2] * sa + v[2] * ca) * arm,
-                ];
-                let a0 = [(sample.pos[0] - ax[0]) as f32, (sample.pos[1] - ax[1]) as f32, (sample.pos[2] - ax[2]) as f32];
-                let a1 = [(sample.pos[0] + ax[0]) as f32, (sample.pos[1] + ax[1]) as f32, (sample.pos[2] + ax[2]) as f32];
-                let b0 = [(sample.pos[0] - bx[0]) as f32, (sample.pos[1] - bx[1]) as f32, (sample.pos[2] - bx[2]) as f32];
-                let b1 = [(sample.pos[0] + bx[0]) as f32, (sample.pos[1] + bx[1]) as f32, (sample.pos[2] + bx[2]) as f32];
-                vfx.spawn_tracer(a0, a1, color);
-                vfx.spawn_tracer(b0, b1, color);
-                vfx.spawn_muzzle_flash(pos, 7.5);
-            }
-        }
+        let vel_dir = [sample.vel[0] as f32, sample.vel[1] as f32, sample.vel[2] as f32];
+        let vfx_kind = projectile_visual_style_to_vfx_kind(sample.visual_style());
+        let vfx_elem = damage_element_to_vfx(sample.element);
+        let _ = vfx.spawn_projectile_trail_fx(pos, prev_pos, vel_dir, vfx_kind, vfx_elem);
     }
     for exp in &frame.explosions {
         let origin = [exp.origin[0] as f32, exp.origin[1] as f32, exp.origin[2] as f32];
@@ -2827,45 +2946,13 @@ pub fn render_projectile_visual_frame(vfx: &mut VfxState, frame: &ProjectileVisu
         if !origin.iter().all(|c| c.is_finite()) {
             continue;
         }
-        let color = element_vfx_color(exp.element);
-        let flash_size = if exp.radius.is_finite() && exp.radius > 0.0 {
-            (exp.radius as f32 * 0.35).clamp(18.0, 96.0)
+        let radius_uu = if exp.radius.is_finite() && exp.radius > 0.0 {
+            exp.radius as f32
         } else {
-            32.0
+            96.0
         };
-        vfx.spawn_muzzle_flash(origin, flash_size);
-        let ray_len = if exp.radius.is_finite() && exp.radius > 0.0 {
-            (exp.radius * 0.45).clamp(24.0, 120.0)
-        } else {
-            48.0
-        };
-        const SPOKES: [[f64; 3]; 8] = [
-            [1.0, 0.0, 0.25],
-            [-1.0, 0.0, 0.25],
-            [0.0, 1.0, 0.25],
-            [0.0, -1.0, 0.25],
-            [0.707, 0.707, 0.45],
-            [-0.707, 0.707, 0.45],
-            [0.707, -0.707, 0.45],
-            [-0.707, -0.707, 0.45],
-        ];
-        for spoke in SPOKES {
-            if let Some(dir) = normalize(spoke) {
-                let tip = [
-                    (exp.origin[0] + dir[0] * ray_len) as f32,
-                    (exp.origin[1] + dir[1] * ray_len) as f32,
-                    (exp.origin[2] + dir[2] * ray_len) as f32,
-                ];
-                vfx.spawn_tracer(origin, tip, color);
-            }
-        }
-        vfx.spawn_impact(origin, normal);
-        let scorch_r = if exp.radius.is_finite() && exp.radius > 0.0 {
-            (exp.radius as f32 * 0.14).clamp(18.0, 64.0)
-        } else {
-            28.0
-        };
-        let _ = vfx.spawn_impact_decal(origin, normal, scorch_r, crate::vfx::ImpactDecalKind::ScorchRing);
+        let vfx_elem = damage_element_to_vfx(exp.element);
+        let _ = vfx.spawn_projectile_explosion_fx(origin, normal, radius_uu, vfx_elem);
     }
     for &(pos, normal, elem) in &frame.impacts {
         let vfx_elem = damage_element_to_vfx(elem);
@@ -2903,6 +2990,11 @@ pub fn render_projectile_visual_frame(vfx: &mut VfxState, frame: &ProjectileVisu
     }
 }
 
+/// Duration (seconds) over which newly launched physical projectiles (e.g. Torgue gyrojets)
+/// visually blend smoothly from the 3D weapon `Muzzle` socket onto their eye-aimed simulation
+/// trajectory (`W6-12` / `W6-9`; **UNVERIFIED** host presentation polish).
+const PROJECTILE_MUZZLE_BLEND_SEC: f64 = 0.08;
+
 pub(super) fn render_projectile_visual_frame_with_muzzle(
     vfx: &mut VfxState,
     frame: &ProjectileVisualFrame,
@@ -2917,9 +3009,27 @@ pub(super) fn render_projectile_visual_frame_with_muzzle(
         vfx.spawn_muzzle_flash(m, 10.5);
     }
     let mut adjusted = frame.clone();
-    if let Some(m) = muzzle {
+    if let Some(m) = muzzle
+        && m.iter().all(|c| c.is_finite())
+    {
+        let m64 = [f64::from(m[0]), f64::from(m[1]), f64::from(m[2])];
         for (start, _, _) in &mut adjusted.elemental_tracers {
             *start = m;
+        }
+        for sample in &mut adjusted.samples {
+            if sample.age_s.is_finite()
+                && sample.age_s >= 0.0
+                && sample.age_s < PROJECTILE_MUZZLE_BLEND_SEC
+            {
+                let t = (sample.age_s / PROJECTILE_MUZZLE_BLEND_SEC).clamp(0.0, 1.0);
+                let prev_t = ((sample.age_s - 0.016).max(0.0) / PROJECTILE_MUZZLE_BLEND_SEC)
+                    .clamp(0.0, 1.0);
+                for axis in 0..3 {
+                    sample.pos[axis] = m64[axis] + (sample.pos[axis] - m64[axis]) * t;
+                    sample.prev_pos[axis] =
+                        m64[axis] + (sample.prev_pos[axis] - m64[axis]) * prev_t;
+                }
+            }
         }
     }
     render_projectile_visual_frame(vfx, &adjusted);
@@ -3090,8 +3200,21 @@ fn encode_viewmodel_pass<'a>(
         .as_ref()
         .map(LoadoutVisuals::active_family)
         .unwrap_or(WeaponFamily::Pistol);
+    let arms_unarmed_pre = arms
+        .as_ref()
+        .is_some_and(crate::anim::arms::ArmsLayer::is_unarmed);
+    let pose = combat_viewmodel_pose.sanitized();
+    // Lock foreground FirstPersonMeshFOV strictly to 45.0 deg VFOV for Pistol/Shotgun/AR/Sniper/Launcher
+    // (50.0 deg SMG, 60.0 deg Unarmed) across BOTH hipfire and sprint so world sprint FOV kick never
+    // exposes Maya's shoulder stump (`ORACLE-LIVE-2` `sprint_viewmodel_truth.json`, Wave 6 W6-11 / W6-9).
+    let locked_vm_vfov = crate::anim::arms::foreground_viewmodel_vfov_deg_for_stance(
+        weapon_family,
+        arms_unarmed_pre,
+        pose.ads_blend,
+        None,
+    );
     if let Some(arms) = arms.as_mut() {
-        let pose = combat_viewmodel_pose.sanitized();
+        arms.set_viewmodel_fov_deg(Some(locked_vm_vfov));
         let locked_arms_feel = if pose.is_neutral() {
             feel_offset
         } else {
@@ -3157,6 +3280,7 @@ fn encode_viewmodel_pass<'a>(
         {
             weapons.sync_action_animation(action, elapsed, duration);
         }
+        weapons.set_viewmodel_fov_deg(Some(locked_vm_vfov));
         weapons.encode_with_arms_mode(
             device,
             queue,
@@ -3692,21 +3816,76 @@ impl Drawer for PlayDrawer {
         let mut textures = self.textures.take().ok_or("the scene is attached already")?;
         let mut gpu_textures = self.gpu_textures.take();
         let post_process_lut = self.post_process_lut.take();
+        let owtx_cache = crate::render::GpuTextureDiskCache::default_dir().and_then(|dir| {
+            let stamps = self
+                .cooked
+                .as_deref()
+                .map(collect_cooked_tfc_source_stamps)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(crate::render::GpuTextureDiskCache::discover_install_source_stamps);
+            (!stamps.is_empty()).then(|| (crate::render::GpuTextureDiskCache::at_dir(dir), stamps))
+        });
+        let used_owtx_cache = owtx_cache.is_some();
         let mut renderer = if let Some(gpu_textures) = &mut gpu_textures {
-            SceneRenderer::new_with_gpu_textures(
-                device,
-                queue,
-                format,
-                &plan,
-                self.lighting,
-                gpu_textures,
-            )?
+            if let Some((ref cache, ref stamps)) = owtx_cache {
+                SceneRenderer::new_with_gpu_textures_with_cache(
+                    device,
+                    queue,
+                    format,
+                    &plan,
+                    self.lighting,
+                    gpu_textures,
+                    cache,
+                    stamps,
+                    None,
+                )?
+            } else {
+                SceneRenderer::new_with_gpu_textures(
+                    device,
+                    queue,
+                    format,
+                    &plan,
+                    self.lighting,
+                    gpu_textures,
+                )?
+            }
         } else {
             SceneRenderer::new(device, queue, format, &plan, self.lighting, &mut textures)?
         };
+        // Spawn background `UI_Mission.MissionInterface` SWF extraction off-thread so interactive
+        // mission turn-ins display real BL2 Scaleform with zero Frame 1 cost (Wave 6 W6-11 / W6-9).
+        if self.mission_turn_in.is_some()
+            && self.mission_turn_in_swf_rx.is_none()
+            && self.mission_turn_in_bundle.is_none()
+            && self.ui.is_some()
+            && let Some(cooked_dir) = self.cooked.clone()
+        {
+            let (tx, rx) = std::sync::mpsc::channel();
+            if std::thread::Builder::new()
+                .name("ow-mission-turnin-swf".into())
+                .spawn(move || {
+                    let res = crate::missions_movie::prepare_mission_turnin_swf_bundle(&cooked_dir)
+                        .map_err(|e| e.to_string());
+                    let _ = tx.send(res);
+                })
+                .is_ok()
+            {
+                self.mission_turn_in_swf_rx = Some(rx);
+            }
+        }
+        let profile_startup = std::env::var_os("OPENWILLOW_PROFILE_STARTUP")
+            .is_some_and(|v| !v.is_empty() && v != "0");
+        if profile_startup {
+            eprintln!(
+                "[STARTUP_PROFILE] STAGE gpu_scene_upload_ms={} (owtx_cache={})",
+                ow_core::fmt::fmt_f(started.elapsed().as_secs_f64() * 1000.0, 2),
+                used_owtx_cache,
+            );
+        }
         // Release GPU texture decoder closure & CPU DrawPlan buffers immediately after static mesh upload!
         drop(gpu_textures);
         drop(plan);
+        let t_pp = Instant::now();
         // Auto-wire real GPU DeviceType (honoring OW_GPU_PROFILE) before initial dynamic-light upload.
         if self.adapter_device_type.is_none()
             && let Some(detected) = crate::app::attaching_adapter_device_type()
@@ -3731,6 +3910,8 @@ impl Drawer for PlayDrawer {
         if !self.dynamic_lights.is_empty() {
             renderer.set_dynamic_lights(queue, &self.dynamic_lights);
         }
+        let pp_ms = t_pp.elapsed().as_secs_f64() * 1000.0;
+        let t_terrain = Instant::now();
         let scene_fmt = renderer.scene_color_format();
         let initial_light_cap = renderer.max_dynamic_lights();
         let initial_twilight = self.lighting.fog.sky_twilight_weight.clamp(0.0, 1.0);
@@ -3755,6 +3936,7 @@ impl Drawer for PlayDrawer {
             (0, 0)
         };
         drop(terrain_meshes);
+        let terrain_ms = t_terrain.elapsed().as_secs_f64() * 1000.0;
         let bsp_batches = std::mem::take(&mut self.bsp_batches);
         let bsp_materials = std::mem::take(&mut self.bsp_materials);
         let (uploaded_bsp_batches, uploaded_bsp_tris) = if !bsp_batches.is_empty() {
@@ -3786,6 +3968,7 @@ impl Drawer for PlayDrawer {
         // Release the remaining CPU texture decoder closure (and its captured DefStore/Scene/MaterialLibrary/
         // SceneLighting/pillar/FT buffers) immediately before the first gameplay frame!
         drop(textures);
+        let t_arms = Instant::now();
         if let Some(arms) = &mut self.arms {
             arms.attach_with_queue(device, queue, scene_fmt)?;
         }
@@ -3798,12 +3981,24 @@ impl Drawer for PlayDrawer {
         if let Some(pawns) = &mut self.pawns {
             pawns.attach(device, scene_fmt)?;
         }
+        let arms_weap_vfx_ms = t_arms.elapsed().as_secs_f64() * 1000.0;
+        let t_ui = Instant::now();
         if let Some(ui) = &mut self.ui {
             if let Some(effective) = self.adapter_device_type {
                 ui.set_integrated_gpu(is_integrated_or_cpu_device(effective));
             }
             let initial_size = self.window.unwrap_or(crate::ui::DEFAULT_VIEWPORT_SIZE);
             ui.attach(device, queue, format, initial_size)?;
+        }
+        let ui_attach_ms = t_ui.elapsed().as_secs_f64() * 1000.0;
+        if profile_startup {
+            eprintln!(
+                "[STARTUP_PROFILE] STAGE attach_sub_ms pp={} terrain={} arms_weap_vfx={} ui_attach={}",
+                ow_core::fmt::fmt_f(pp_ms, 2),
+                ow_core::fmt::fmt_f(terrain_ms, 2),
+                ow_core::fmt::fmt_f(arms_weap_vfx_ms, 2),
+                ow_core::fmt::fmt_f(ui_attach_ms, 2),
+            );
         }
         self.format = Some(format);
         let mut report = self.report.borrow_mut();
@@ -5062,6 +5257,7 @@ impl Drawer for PlayDrawer {
         let in_respawn_cinematic = self.down_phase == DownPhase::Respawning
             || self.rerez_visual.is_some()
             || self.down_post_process.new_u_tunnel_alpha > 0.05;
+        let mission_turn_in_open = self.mission_turn_in_is_open();
         let backdrop = if self.inventory_ui.is_some() {
             self.inv_presentation
                 .backdrop_for_tab(self.inventory_ui.as_deref(), wants_inv_3d)
@@ -5070,7 +5266,10 @@ impl Drawer for PlayDrawer {
             front_end_menu_backdrop()
         } else if self.pause_menu.is_some() {
             pause_menu_backdrop()
-        } else if self.vendor_ui.is_some() || self.fast_travel_menu.is_some() {
+        } else if self.vendor_ui.is_some()
+            || self.fast_travel_menu.is_some()
+            || mission_turn_in_open
+        {
             InventoryBackdropParams::inventory()
         } else {
             self.inv_presentation.backdrop_for_tab(None, wants_inv_3d)
@@ -5084,6 +5283,7 @@ impl Drawer for PlayDrawer {
             || self.vendor_ui.is_some()
             || self.pause_menu.is_some()
             || self.fast_travel_menu.is_some()
+            || mission_turn_in_open
             || in_respawn_cinematic
             || matches!(self.down_phase, DownPhase::BleedingOut | DownPhase::Respawning);
         let perf_scene_start = perf_log.then(Instant::now);
@@ -5283,6 +5483,25 @@ impl Drawer for PlayDrawer {
             self.advance_world_discovery_timer(dt.as_secs_f32())
         };
         let perf_ui_start = perf_log.then(Instant::now);
+        // Poll completed W6-3 background secondary menus non-blockingly and prepare any menu the
+        // player just opened on demand (zero Frame 1 block; immediate open even before warming finishes).
+        let scope_active_for_bg =
+            effective_scope_overlay.as_ref().is_some_and(|s| s.alpha > 0.01);
+        let active_bg_menu = self.active_background_menu_kind(scope_active_for_bg);
+        if let Some(ui) = self.ui.as_mut() {
+            let _ = ui.poll_background_menu_loads();
+            if let Some(kind) = active_bg_menu {
+                let _ = ui.prepare_menu_for_open(kind);
+            }
+        }
+        let mut bl2_mission_turn_in_ready = false;
+        if mission_turn_in_open
+            && self.front_end_menu.is_none()
+            && self.pause_menu.is_none()
+        {
+            bl2_mission_turn_in_ready =
+                self.encode_mission_turn_in_modal(device, encoder, target, size, dt.as_secs_f32())?;
+        }
         if let Some(ui) = &mut self.ui {
             if let Some(ref fe_state) = self.front_end_menu {
                 bl2_front_end_ready =
@@ -5290,6 +5509,8 @@ impl Drawer for PlayDrawer {
             } else if let Some(ref pause_state) = self.pause_menu {
                 bl2_pause_ready =
                     ui.encode_pause(device, queue, encoder, target, size, pause_state)?;
+            } else if mission_turn_in_open {
+                // Real BL2 `UI_Mission.MissionInterface` modal already encoded above.
             } else if let Some(ref ft_state) = self.fast_travel_menu {
                 bl2_fast_travel_ready =
                     ui.encode_fast_travel(device, queue, encoder, target, size, ft_state)?;
@@ -5532,6 +5753,34 @@ impl Drawer for PlayDrawer {
                 } else {
                     crate::overlay::rects_pause_menu_overlay(size.0, size.1, pause_state)
                 }
+            } else if mission_turn_in_open {
+                if bl2_mission_turn_in_ready {
+                    Vec::new()
+                } else if let Some(fb) = self
+                    .mission_turn_in
+                    .as_ref()
+                    .and_then(|h| h.borrow().fallback_overlay())
+                {
+                    let mut r = crate::overlay::rects_status_toast(
+                        size.0,
+                        size.1,
+                        &format!("{}: {}", fb.header, fb.title),
+                    );
+                    let mut detail = fb.tooltips.clone();
+                    if let Some(ref gear) = fb.gear_summary {
+                        detail = format!("{gear}  |  {detail}");
+                    } else if let Some(ref xp) = fb.xp_text {
+                        detail = format!("{xp}  |  {detail}");
+                    }
+                    r.extend(crate::overlay::rects_interact_prompt(
+                        size.0,
+                        size.1,
+                        &detail,
+                    ));
+                    r
+                } else {
+                    Vec::new()
+                }
             } else if self.fast_travel_menu.is_some() {
                 if bl2_fast_travel_ready {
                     Vec::new()
@@ -5626,7 +5875,9 @@ impl Drawer for PlayDrawer {
                     if !boss_card_active && !self.directional_damage.is_empty() {
                         wd3.push_directional_damage(size, &self.directional_damage);
                     }
-                    if !bl2_hud_ready
+                    let suppress_fallback_xp =
+                        bl2_hud_ready || self.ui.as_ref().is_some_and(WindowedUiLayer::has_bl2_hud);
+                    if !suppress_fallback_xp
                         && !boss_card_active
                         && (!self.xp_popups.is_empty() || self.level_up_banner.is_some())
                     {
@@ -5718,6 +5969,23 @@ impl Drawer for PlayDrawer {
     fn presented(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Result<(), String> {
         let now = Instant::now();
         self.presented += 1;
+        if self.presented == 1
+            && !self.startup_profile_logged_frame1
+            && let Some(t0) = self.startup_wall_t0
+        {
+            self.startup_profile_logged_frame1 = true;
+            if std::env::var_os("OPENWILLOW_PROFILE_STARTUP")
+                .is_some_and(|v| !v.is_empty() && v != "0")
+            {
+                eprintln!(
+                    "[STARTUP_PROFILE] TOTAL_WALL_MS={}",
+                    ow_core::fmt::fmt_f(
+                        now.saturating_duration_since(t0).as_secs_f64() * 1000.0,
+                        2,
+                    )
+                );
+            }
+        }
         {
             let mut report = self.report.borrow_mut();
             let interval = self.last_present.map(|last| now.duration_since(last));
@@ -5761,6 +6029,34 @@ impl crate::app::AdapterDrawer for PlayDrawer {
     fn configure_adapter(&mut self, device_type: wgpu::DeviceType) {
         PlayDrawer::configure_adapter(self, device_type);
     }
+}
+
+/// Collects deterministic sorted `(path, len, mtime)` source stamps for all `.tfc` files inside
+/// `cooked_dir` so `W6-5`'s [`crate::render::GpuTextureDiskCache`] works whenever `--game <install>`
+/// is passed (even without an `OPENWILLOW_BL2` environment variable; Wave 6 W6-9).
+pub fn collect_cooked_tfc_source_stamps(cooked_dir: &Path) -> Vec<crate::render::SourceFileStamp> {
+    let Ok(entries) = std::fs::read_dir(cooked_dir) else {
+        return Vec::new();
+    };
+    let mut paths = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_tfc = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("tfc"));
+        if is_tfc && path.is_file() {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+    let mut stamps = Vec::with_capacity(paths.len());
+    for path in paths {
+        if let Ok(stamp) = crate::render::SourceFileStamp::from_path(&path) {
+            stamps.push(stamp);
+        }
+    }
+    stamps
 }
 
 /// Linear RGB tint for transient GPU combat lights spawned from [`VfxElement`] flashes/bursts
