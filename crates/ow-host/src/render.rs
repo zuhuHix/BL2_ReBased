@@ -146,6 +146,9 @@ const GLOBALS_BYTES: u64 = 480;
 const EDGE_APPLY_UNIFORM_BYTES: u64 = 32;
 /// Bytes of the fullscreen `HeightFog` uniform buffer (`mat4x4` + `9 x vec4<f32>` = 208 bytes).
 const HEIGHT_FOG_UNIFORM_BYTES: u64 = 208;
+/// Bytes of the screen-space directional CSM `LightAttenuationTexture` resolve uniform buffer
+/// (`2 x mat4x4<f32>` + `3 x vec4<f32>` = 176 bytes).
+const LIGHT_ATTENUATION_UNIFORM_BYTES: u64 = 176;
 /// Exact BL2 classic `HeightFogComponent` inscattering scale `1.0 / ln(2.0)` (`basepass_fog_sky_spec.md` §4.1).
 pub const HEIGHT_FOG_INV_LN2: f32 = 1.442_695_04;
 /// Exact cooked `Mat_SkyTimeOfDay_Master` `Horizion_track_color_multiplier` (`basepass_fog_sky_spec.md` §5.3).
@@ -678,6 +681,128 @@ fn fs_height_fog(in: FogVertOut) -> @location(0) vec4<f32> {
         discard;
     }
     return vec4<f32>(inscatter, t_total);
+}
+"#;
+
+/// Screen-space directional CSM shadow resolve pass producing `LightAttenuationTexture`
+/// (`Rgba8Unorm`) for compiled SM3 `TBasePassPixelShaderFDirectionalLightLightMapPolicy` &
+/// `TLightPixelShaderFDirectionalLightPolicy` shaders (**UNVERIFIED** against live `Borderlands2.exe`).
+///
+/// Reconstructs world position and minimum-depth-delta geometric normal from the reverse-Z
+/// infinite depth pre-pass, then evaluates the exact same normal-offset + slope-scaled bias +
+/// 3x3 PCF + edge-fade directional shadow lookup as Wave 8's `sample_directional_shadow`.
+/// Writes `(vis, vis, vis, vis)` (sky / depth == 0 writes `(1.0, 1.0, 1.0, 1.0)`).
+const LIGHT_ATTENUATION_SHADER: &str = r#"
+struct LightAttenuationUniforms {
+    inv_view_proj: mat4x4<f32>,
+    shadow_view_proj: mat4x4<f32>,
+    // xyz = camera world eye (uu), w = target_w
+    eye_w: vec4<f32>,
+    // xyz = unit sun_dir (toward sun), w = target_h
+    sun_dir_h: vec4<f32>,
+    // x = shadow_strength (0..1), y = depth_bias, z = 1.0 / shadow_map_size, w = shadow_active (0/1)
+    shadow_params: vec4<f32>,
+};
+
+@group(0) @binding(0) var scene_depth_tex: texture_depth_2d;
+@group(0) @binding(1) var dir_shadow_map: texture_depth_2d;
+@group(0) @binding(2) var dir_shadow_sampler: sampler_comparison;
+@group(0) @binding(3) var<uniform> la_u: LightAttenuationUniforms;
+
+struct LightAttenVertOut {
+    @builtin(position) clip: vec4<f32>,
+};
+
+@vertex
+fn vs_light_attenuation(@builtin(vertex_index) vid: u32) -> LightAttenVertOut {
+    let x = select(-1.0, 3.0, vid == 1u);
+    let y = select(-1.0, 3.0, vid == 2u);
+    var out: LightAttenVertOut;
+    out.clip = vec4<f32>(x, y, 0.0, 1.0);
+    return out;
+}
+
+fn la_reconstruct_world(coord: vec2<i32>, depth: f32, size: vec2<f32>) -> vec3<f32> {
+    let uv = (vec2<f32>(coord) + vec2<f32>(0.5)) / size;
+    let ndc_x = uv.x * 2.0 - 1.0;
+    let ndc_y = 1.0 - uv.y * 2.0;
+    let hw = la_u.inv_view_proj * vec4<f32>(ndc_x, ndc_y, depth, 1.0);
+    let w_sign = select(-1.0, 1.0, hw.w >= 0.0);
+    return hw.xyz / max(abs(hw.w), 1e-6) * w_sign;
+}
+
+@fragment
+fn fs_light_attenuation(in: LightAttenVertOut) -> @location(0) vec4<f32> {
+    if (la_u.shadow_params.w < 0.5 || la_u.shadow_params.x <= 0.0) {
+        return vec4<f32>(1.0, 1.0, 1.0, 1.0);
+    }
+    let w = max(la_u.eye_w.w, 1.0);
+    let h = max(la_u.sun_dir_h.w, 1.0);
+    let size = vec2<f32>(w, h);
+    let max_c = vec2<i32>(i32(w) - 1, i32(h) - 1);
+    let c = clamp(vec2<i32>(in.clip.xy), vec2<i32>(0, 0), max_c);
+    let d_c = textureLoad(scene_depth_tex, c, 0);
+    if (d_c <= 1e-6) {
+        return vec4<f32>(1.0, 1.0, 1.0, 1.0);
+    }
+
+    let world_pos = la_reconstruct_world(c, d_c, size);
+    let c_l = clamp(c + vec2<i32>(-1, 0), vec2<i32>(0, 0), max_c);
+    let c_r = clamp(c + vec2<i32>(1, 0), vec2<i32>(0, 0), max_c);
+    let c_u = clamp(c + vec2<i32>(0, -1), vec2<i32>(0, 0), max_c);
+    let c_d = clamp(c + vec2<i32>(0, 1), vec2<i32>(0, 0), max_c);
+    let d_l = textureLoad(scene_depth_tex, c_l, 0);
+    let d_r = textureLoad(scene_depth_tex, c_r, 0);
+    let d_u = textureLoad(scene_depth_tex, c_u, 0);
+    let d_d = textureLoad(scene_depth_tex, c_d, 0);
+
+    var dx_vec = vec3<f32>(0.0, 0.0, 0.0);
+    if (d_l > 1e-6 && (d_r <= 1e-6 || abs(d_l - d_c) < abs(d_r - d_c))) {
+        dx_vec = world_pos - la_reconstruct_world(c_l, d_l, size);
+    } else if (d_r > 1e-6) {
+        dx_vec = la_reconstruct_world(c_r, d_r, size) - world_pos;
+    }
+
+    var dy_vec = vec3<f32>(0.0, 0.0, 0.0);
+    if (d_u > 1e-6 && (d_d <= 1e-6 || abs(d_u - d_c) < abs(d_d - d_c))) {
+        dy_vec = world_pos - la_reconstruct_world(c_u, d_u, size);
+    } else if (d_d > 1e-6) {
+        dy_vec = la_reconstruct_world(c_d, d_d, size) - world_pos;
+    }
+
+    let sun_len = length(la_u.sun_dir_h.xyz);
+    let sun_dir = select(vec3<f32>(0.0, 0.0, 1.0), la_u.sun_dir_h.xyz / max(sun_len, 1e-6), sun_len > 1e-6);
+    var raw_n = cross(dx_vec, dy_vec);
+    let to_eye = la_u.eye_w.xyz - world_pos;
+    if (dot(raw_n, to_eye) < 0.0) {
+        raw_n = -raw_n;
+    }
+    let n_len = length(raw_n);
+    let geom_n = select(sun_dir, raw_n / max(n_len, 1e-6), n_len > 1e-6);
+
+    let n_dot_l = clamp(dot(geom_n, sun_dir), 0.0, 1.0);
+    let normal_offset = geom_n * (3.5 + 9.0 * (1.0 - n_dot_l));
+    let sc = la_u.shadow_view_proj * vec4<f32>(world_pos + normal_offset, 1.0);
+    let uv = vec2<f32>(sc.x * 0.5 + 0.5, 0.5 - sc.y * 0.5);
+    if (uv.x <= 0.002 || uv.x >= 0.998 || uv.y <= 0.002 || uv.y >= 0.998 || sc.z <= 0.0005 || sc.z >= 0.9995) {
+        return vec4<f32>(1.0, 1.0, 1.0, 1.0);
+    }
+    let depth_bias = la_u.shadow_params.y * (1.0 + 2.0 * (1.0 - n_dot_l));
+    let cmp_z = clamp(sc.z - depth_bias, 0.0, 1.0);
+    let texel = la_u.shadow_params.z;
+    var sum = 0.0;
+    for (var oy = -1; oy <= 1; oy = oy + 1) {
+        for (var ox = -1; ox <= 1; ox = ox + 1) {
+            let offset = vec2<f32>(f32(ox), f32(oy)) * texel;
+            sum = sum + textureSampleCompareLevel(dir_shadow_map, dir_shadow_sampler, uv + offset, cmp_z);
+        }
+    }
+    let pcf = sum * (1.0 / 9.0);
+    let edge_d = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+    let edge_fade = smoothstep(0.002, 0.06, edge_d);
+    let raw_vis = mix(1.0, pcf, edge_fade);
+    let vis = mix(1.0, raw_vis, clamp(la_u.shadow_params.x, 0.0, 1.0));
+    return vec4<f32>(vis, vis, vis, vis);
 }
 "#;
 
@@ -2651,6 +2776,39 @@ fn height_fog_uniform_bytes(
         }
     }
     debug_assert_eq!(out.len(), HEIGHT_FOG_UNIFORM_BYTES as usize);
+    out
+}
+
+/// Packs the 176-byte `LightAttenuationUniforms` buffer for the screen-space directional CSM
+/// resolve pass (`LIGHT_ATTENUATION_SHADER`; **UNVERIFIED**).
+fn light_attenuation_uniform_bytes(
+    inv_view_proj: &Mat4,
+    shadow_view_proj: &Mat4,
+    eye: [f32; 3],
+    sun_dir: [f32; 3],
+    size: (u32, u32),
+    shadow_params: [f32; 4],
+) -> Vec<u8> {
+    let safe_mat = |m: &Mat4| {
+        if m.cols.iter().flatten().all(|v| v.is_finite()) { *m } else { Mat4::IDENTITY }
+    };
+    let eye = if eye.iter().all(|c| c.is_finite()) { eye } else { [0.0; 3] };
+    let sun = if sun_dir.iter().all(|c| c.is_finite()) { sun_dir } else { [0.0, 0.0, 1.0] };
+    let sp = shadow_params.map(|v| if v.is_finite() { v } else { 0.0 });
+    let mut out = Vec::with_capacity(LIGHT_ATTENUATION_UNIFORM_BYTES as usize);
+    matrix_bytes(&safe_mat(inv_view_proj), &mut out);
+    matrix_bytes(&safe_mat(shadow_view_proj), &mut out);
+    let rows: [[f32; 4]; 3] = [
+        [eye[0], eye[1], eye[2], size.0 as f32],
+        [sun[0], sun[1], sun[2], size.1 as f32],
+        sp,
+    ];
+    for row in rows {
+        for v in row {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    debug_assert_eq!(out.len(), LIGHT_ATTENUATION_UNIFORM_BYTES as usize);
     out
 }
 
@@ -5711,6 +5869,8 @@ struct SharedDeviceResources {
     edge_apply_pipeline: wgpu::RenderPipeline,
     height_fog_layout: wgpu::BindGroupLayout,
     height_fog_pipeline: wgpu::RenderPipeline,
+    light_attenuation_layout: wgpu::BindGroupLayout,
+    light_attenuation_pipeline: wgpu::RenderPipeline,
     shadow_sampler: wgpu::Sampler,
     sampler: wgpu::Sampler,
     /// Shared clamp-to-edge linear sampler used by both sky strips and baked lightmap/shadow atlases.
@@ -6160,6 +6320,75 @@ impl SharedDeviceResources {
             multiview_mask: None,
             cache: None,
         });
+        let light_attenuation_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("screen-space light attenuation"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Depth,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Depth,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                        count: None,
+                    },
+                    uniform(3, wgpu::ShaderStages::FRAGMENT),
+                ],
+            });
+        let light_attenuation_pl =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("screen-space light attenuation"),
+                bind_group_layouts: &[Some(&light_attenuation_layout)],
+                immediate_size: 0,
+            });
+        let light_attenuation_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("screen-space light attenuation shader"),
+            source: wgpu::ShaderSource::Wgsl(LIGHT_ATTENUATION_SHADER.into()),
+        });
+        let light_attenuation_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("screen-space light attenuation"),
+                layout: Some(&light_attenuation_pl),
+                vertex: wgpu::VertexState {
+                    module: &light_attenuation_shader,
+                    entry_point: Some("vs_light_attenuation"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &light_attenuation_shader,
+                    entry_point: Some("fs_light_attenuation"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("material"),
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -6232,6 +6461,8 @@ impl SharedDeviceResources {
             edge_apply_pipeline,
             height_fog_layout,
             height_fog_pipeline,
+            light_attenuation_layout,
+            light_attenuation_pipeline,
             shadow_sampler,
             sampler,
             clamp_sampler,
@@ -7095,6 +7326,12 @@ struct DynamicInstanceSlot {
     instance_index: usize,
 }
 
+struct LightAttenuationTarget {
+    size: (u32, u32),
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+}
+
 /// The uploaded scene and the pipelines that draw it.
 pub struct SceneRenderer {
     format: wgpu::TextureFormat,
@@ -7116,6 +7353,8 @@ pub struct SceneRenderer {
     edge_apply_world_uniform: wgpu::Buffer,
     edge_apply_fg_uniform: wgpu::Buffer,
     height_fog_uniform: wgpu::Buffer,
+    light_attenuation_uniform: wgpu::Buffer,
+    light_attenuation_target: Option<LightAttenuationTarget>,
     live_overrides: LiveRenderOverrides,
     dynamic_light_count: AtomicUsize,
     light_cache: Mutex<DynamicLightCache>,
@@ -7419,6 +7658,12 @@ impl SceneRenderer {
         let height_fog_uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("height fog uniforms"),
             size: HEIGHT_FOG_UNIFORM_BYTES,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let light_attenuation_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("light attenuation uniforms"),
+            size: LIGHT_ATTENUATION_UNIFORM_BYTES,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -8532,6 +8777,7 @@ impl SceneRenderer {
             let fallbacks = Sm3FallbackViews {
                 grey_srgb: &shared.grey,
                 white_linear: &shared.white_linear,
+                light_attenuation: &shared.white_linear,
                 repeat_sampler: &shared.sampler,
                 clamp_sampler: &shared.clamp_sampler,
             };
@@ -8872,6 +9118,8 @@ impl SceneRenderer {
             edge_apply_world_uniform,
             edge_apply_fg_uniform,
             height_fog_uniform,
+            light_attenuation_uniform,
+            light_attenuation_target: None,
             live_overrides: LiveRenderOverrides::default(),
             dynamic_light_count: AtomicUsize::new(0),
             light_cache: Mutex::new(DynamicLightCache::new(DEFAULT_SCENE_MAX_DYNAMIC_LIGHTS)),
@@ -8931,6 +9179,67 @@ impl SceneRenderer {
     /// Returns binding statistics for the active runtime SM3->WGSL scene, if loaded.
     pub fn sm3_runtime_stats(&self) -> Option<&Sm3BindStats> {
         self.sm3_runtime.as_ref().map(|r| &r.stats)
+    }
+
+    /// Reads back the current screen-space `LightAttenuationTexture` (`Rgba8Unorm`) as raw
+    /// `(width, height, rgba_bytes)`, if allocated.
+    pub fn readback_light_attenuation_rgba(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Option<(u32, u32, Vec<u8>)> {
+        let target = self.light_attenuation_target.as_ref()?;
+        let (width, height) = target.size;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let bpr = (width * 4).div_ceil(align) * align;
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("light attenuation readback"),
+            size: u64::from(bpr) * u64::from(height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("light attenuation readback"),
+        });
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &target._texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bpr),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([enc.finish()]);
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().ok()?.ok()?;
+        let mapped = slice.get_mapped_range().ok()?;
+        let row_bytes = (width as usize) * 4;
+        let mut out = Vec::with_capacity(row_bytes * (height as usize));
+        for y in 0..(height as usize) {
+            let start = y * (bpr as usize);
+            out.extend_from_slice(&mapped[start..start + row_bytes]);
+        }
+        drop(mapped);
+        staging.unmap();
+        Some((width, height, out))
     }
 
     /// Colour attachment format used by the offscreen world scene render pass (`Rgba16Float` HDR).
@@ -10022,6 +10331,7 @@ impl SceneRenderer {
                 } else {
                     0.0
                 },
+                receive_dynamic_shadows: shadow_active && inv_vp_opt.is_some(),
                 sky_time_of_day_override: sky_tod,
                 sky_brightness_override: eff_lighting.fog.sky_brightness_override,
                 cloud_brightness_override: eff_lighting.fog.sky_cloud_brightness_override,
@@ -10341,6 +10651,164 @@ impl SceneRenderer {
             false
         };
 
+        // Pass 1.5: Screen-space directional CSM `LightAttenuationTexture` resolve pass for
+        // live SM3 material shaders (`TBasePassPixelShaderFDirectionalLightLightMapPolicy` &
+        // `TLightPixelShaderFDirectionalLightPolicy`; **UNVERIFIED** against live `Borderlands2.exe`).
+        // Reconstructs world position from the depth pre-pass and resolves 3x3 PCF directional
+        // shadows into a viewport-sized `Rgba8Unorm` target bound as `LightAttenuationTexture`.
+        let scene_size = self.postprocess.scene_size().unwrap_or(size);
+        if self.sm3_shaders_enabled
+            && self.sm3_runtime.is_some()
+            && scene_size.0 > 0
+            && scene_size.1 > 0
+        {
+            let needs_alloc = self
+                .light_attenuation_target
+                .as_ref()
+                .is_none_or(|t| t.size != scene_size);
+            if needs_alloc {
+                let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+                let tex = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("sm3 light attenuation"),
+                    size: wgpu::Extent3d {
+                        width: scene_size.0,
+                        height: scene_size.1,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                });
+                let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+                let err = crate::executor::block_on(scope.pop());
+                if let Some(e) = err {
+                    eprintln!("render: light_attenuation texture validation error: {e}");
+                    if let Some(sm3) = self.sm3_runtime.as_mut() {
+                        let _ = sm3.rebind_light_attenuation(
+                            device,
+                            &self.shared_resources.white_linear,
+                            &self.shared_resources.sampler,
+                            &self.shared_resources.clamp_sampler,
+                        );
+                    }
+                    self.light_attenuation_target = None;
+                } else {
+                    let rebound = self.sm3_runtime.as_mut().is_none_or(|sm3| {
+                        sm3.rebind_light_attenuation(
+                            device,
+                            &view,
+                            &self.shared_resources.sampler,
+                            &self.shared_resources.clamp_sampler,
+                        )
+                    });
+                    if rebound {
+                        self.light_attenuation_target = Some(LightAttenuationTarget {
+                            size: scene_size,
+                            _texture: tex,
+                            view,
+                        });
+                    } else if let Some(sm3) = self.sm3_runtime.as_mut() {
+                        let _ = sm3.rebind_light_attenuation(
+                            device,
+                            &self.shared_resources.white_linear,
+                            &self.shared_resources.sampler,
+                            &self.shared_resources.clamp_sampler,
+                        );
+                        self.light_attenuation_target = None;
+                    }
+                }
+            }
+
+            if let Some(target) = self.light_attenuation_target.as_ref() {
+                let mut resolved = false;
+                if ran_depth_prepass
+                    && shadow_active
+                    && let Some(inv_vp) = inv_vp_opt
+                {
+                    let la_bytes = light_attenuation_uniform_bytes(
+                        &inv_vp,
+                        &shadow_vp,
+                        eye,
+                        eff_lighting.sun_direction,
+                        scene_size,
+                        shadow_params,
+                    );
+                    queue.write_buffer(&self.light_attenuation_uniform, 0, &la_bytes);
+                    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+                    let la_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("screen-space light attenuation"),
+                        layout: &self.shared_resources.light_attenuation_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::TextureView(&depth),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(
+                                    &self.shadow_depth_view,
+                                ),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::Sampler(
+                                    &self.shared_resources.shadow_sampler,
+                                ),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: self.light_attenuation_uniform.as_entire_binding(),
+                            },
+                        ],
+                    });
+                    let bg_err = crate::executor::block_on(scope.pop());
+                    if let Some(e) = bg_err {
+                        eprintln!("render: light_attenuation bind group validation error: {e}");
+                    } else {
+                        let mut lapass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("light_attenuation_pass"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &target.view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            ..Default::default()
+                        });
+                        lapass.set_pipeline(&self.shared_resources.light_attenuation_pipeline);
+                        lapass.set_bind_group(0, &la_bg, &[]);
+                        lapass.draw(0..3, 0..1);
+                        resolved = true;
+                    }
+                }
+                if !resolved {
+                    let _clear_la = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("light_attenuation_clear"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &target.view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+
         // Pass 2: Main HDR colour pass, loading the pre-filled reverse-Z depth buffer when the
         // opaque depth pre-pass ran.
         {
@@ -10572,7 +11040,6 @@ impl SceneRenderer {
 
         // Exact BL2 RenderDPG pass order (`ink_lut_hud_spec.md` §1.4):
         // Pass 3: Pre-Fog `EdgeApply` multiplicative comic ink directly onto linear HDR `SceneColor`.
-        let scene_size = self.postprocess.scene_size().unwrap_or(size);
         let world_ink_strength = self.postprocess.config().ink_strength;
         if run_world_edge && world_ink_strength > 0.0 {
             let edge_bytes = edge_apply_uniform_bytes(
@@ -16543,5 +17010,70 @@ mod perf_gpu_tests {
         let bor_flags = f32::from_le_bytes(bor_b[13 * 4..14 * 4].try_into().unwrap()) as u32;
         assert_ne!(bor_flags & MATERIAL_FLAG_BOREALIS_AURORA, 0, "Master_ArauraBorealis must set MATERIAL_FLAG_BOREALIS_AURORA");
         assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+    }
+
+    #[test]
+    fn phase1b_light_attenuation_resolve_shader_uniforms_and_pipeline_validate() {
+        let eye = [10.0, 20.0, 30.0];
+        let sun = [0.0, 0.0, 1.0];
+        let full_size = (1280, 720);
+        let small_size = (64, 64);
+        let shadow_params = [1.0, DEFAULT_DIRECTIONAL_SHADOW_BIAS, 1.0 / 2048.0, 1.0];
+        let bytes = light_attenuation_uniform_bytes(
+            &Mat4::IDENTITY,
+            &Mat4::IDENTITY,
+            eye,
+            sun,
+            full_size,
+            shadow_params,
+        );
+        assert_eq!(bytes.len(), LIGHT_ATTENUATION_UNIFORM_BYTES as usize);
+        let bad_eye = [f32::NAN, 0.0, 0.0];
+        let bad_sun = [f32::INFINITY, 0.0, 0.0];
+        let bad_params = [f32::NAN, f32::NEG_INFINITY, 0.0, 1.0];
+        let mut bad_mat = Mat4::IDENTITY;
+        bad_mat.cols[0][0] = f32::NAN;
+        let nonfinite = light_attenuation_uniform_bytes(
+            &bad_mat,
+            &bad_mat,
+            bad_eye,
+            bad_sun,
+            small_size,
+            bad_params,
+        );
+        assert_eq!(nonfinite.len(), LIGHT_ATTENUATION_UNIFORM_BYTES as usize);
+        for chunk in nonfinite.chunks_exact(4) {
+            let v = f32::from_le_bytes(chunk.try_into().unwrap());
+            assert!(v.is_finite(), "non-finite inputs must sanitize cleanly");
+        }
+
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()
+        .or_else(|| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        });
+        let Some(adapter) = adapter else {
+            return;
+        };
+        let Ok((device, queue)) =
+            block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        else {
+            return;
+        };
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let _shared = SharedDeviceResources::create(&device, &queue);
+        assert!(
+            block_on(scope.pop()).is_none(),
+            "SharedDeviceResources including light_attenuation_pipeline must validate with zero wgpu errors"
+        );
     }
 }

@@ -42,16 +42,15 @@ use crate::sm3_wgsl::{
 /// Wave 8's WGSL fallback pipeline.
 pub const SM3_SHADERS_ENV: &str = "OPENWILLOW_SM3_SHADERS";
 
-/// Default toggle when [`SM3_SHADERS_ENV`] is unset (`false` = opt-in until real-install
-/// `ORACLE-LIVE-3` scoreboard confirms equal-or-better visual parity with zero regressions).
-pub const SM3_SHADERS_DEFAULT_ENABLED: bool = false;
+/// Default toggle when [`SM3_SHADERS_ENV`] is unset (`true` = live runtime SM3->WGSL shaders
+/// with screen-space CSM `LightAttenuationTexture` shadows enabled by default after `ORACLE-LIVE-3`
+/// + `Menumap` parity validation; set `OPENWILLOW_SM3_SHADERS=0` to opt out to Wave 8 WGSL).
+pub const SM3_SHADERS_DEFAULT_ENABLED: bool = true;
 
-/// Returns whether runtime SM3->WGSL shaders are enabled according to [`SM3_SHADERS_ENV`].
-pub fn sm3_shaders_enabled_from_env() -> bool {
-    let Some(raw) = std::env::var_os(SM3_SHADERS_ENV) else {
-        return SM3_SHADERS_DEFAULT_ENABLED;
-    };
-    let Some(text) = raw.to_str() else {
+/// Parses an optional [`SM3_SHADERS_ENV`] string value, defaulting to
+/// [`SM3_SHADERS_DEFAULT_ENABLED`] when unset or unrecognized.
+pub fn parse_sm3_shaders_env_value(raw: Option<&str>) -> bool {
+    let Some(text) = raw else {
         return SM3_SHADERS_DEFAULT_ENABLED;
     };
     match text.trim().to_ascii_lowercase().as_str() {
@@ -59,6 +58,12 @@ pub fn sm3_shaders_enabled_from_env() -> bool {
         "0" | "off" | "false" | "no" => false,
         _ => SM3_SHADERS_DEFAULT_ENABLED,
     }
+}
+
+/// Returns whether runtime SM3->WGSL shaders are enabled according to [`SM3_SHADERS_ENV`].
+pub fn sm3_shaders_enabled_from_env() -> bool {
+    let raw = std::env::var_os(SM3_SHADERS_ENV);
+    parse_sm3_shaders_env_value(raw.as_deref().and_then(|s| s.to_str()))
 }
 
 /// Render pass classification for SM3 runtime pipeline state selection (mirrors `render::Pass`
@@ -680,15 +685,20 @@ pub fn generate_adapter_vs_wgsl(
             (Sm3Semantic::TexCoord, 2, _) => "vec4<f32>(lm_uv.x, lm_uv.y, sh_uv.x, sh_uv.y)",
             (Sm3Semantic::TexCoord, 3, _) => "vec4<f32>(ts_cam.x, ts_cam.y, ts_cam.z, 1.0)",
             (Sm3Semantic::TexCoord, 4, Sm3AdapterMode::AdditiveSunLight) => {
-                "vec4<f32>(ts_cam.x, ts_cam.y, ts_cam.z, 1.0)"
+                "vec4<f32>(ts_sun.x, ts_sun.y, ts_sun.z, 1.0)"
             }
             (Sm3Semantic::TexCoord, 4, _) => "clip",
             (Sm3Semantic::TexCoord, 5, Sm3AdapterMode::AdditiveSunLight) => {
                 "vec4<f32>(ts_up.x, ts_up.y, ts_up.z, shadow_1d)"
             }
             (Sm3Semantic::TexCoord, 5, _) => "vec4<f32>(ts_up.x, ts_up.y, ts_up.z, 0.0)",
+            (Sm3Semantic::TexCoord, 6, Sm3AdapterMode::AdditiveSunLight) => {
+                "vec4<f32>(ts_cam.x, ts_cam.y, ts_cam.z, 0.0)"
+            }
             (Sm3Semantic::TexCoord, 6, _) => "vec4<f32>(ts_sun.x, ts_sun.y, ts_sun.z, 0.0)",
-            (Sm3Semantic::TexCoord, 7, Sm3AdapterMode::AdditiveSunLight) => "clip",
+            (Sm3Semantic::TexCoord, 7, Sm3AdapterMode::AdditiveSunLight) => {
+                "vec4<f32>(world.x, world.y, world.z, clip.w)"
+            }
             (Sm3Semantic::TexCoord, 7, _) => "vec4<f32>(0.0, 0.0, 0.0, 1.0)",
             _ => "vec4<f32>(0.0, 0.0, 0.0, 1.0)",
         };
@@ -718,6 +728,9 @@ pub struct Sm3FrameUniforms {
     pub sdf_shadow_params: [f32; 3],
     pub exposure: f32,
     pub time_sec: f32,
+    /// Whether `bReceiveDynamicShadows` should be enabled in SM3 directional light pixel shaders
+    /// (`true` when `light_attenuation_pass` is active for the current frame; **UNVERIFIED**).
+    pub receive_dynamic_shadows: bool,
     pub sky_time_of_day_override: Option<f32>,
     pub sky_brightness_override: Option<f32>,
     pub cloud_brightness_override: Option<f32>,
@@ -1088,7 +1101,13 @@ pub fn pack_sm3_constants(
             }
             Sm3ParamRegSet::Bool => {
                 if base < b_regs.len() {
-                    b_regs[base] = 0;
+                    b_regs[base] = if param.name.eq_ignore_ascii_case("bReceiveDynamicShadows")
+                        && frame.receive_dynamic_shadows
+                    {
+                        1
+                    } else {
+                        0
+                    };
                 }
             }
             Sm3ParamRegSet::Int4 | Sm3ParamRegSet::Sampler => {}
@@ -1125,6 +1144,9 @@ pub enum Sm3SamplerSource {
     LightMap0,
     LightMap1,
     ShadowMap,
+    /// Screen-space directional CSM shadow visibility resolve target (`LightAttenuationTexture`,
+    /// `Rgba8Unorm`, linear clamp; **UNVERIFIED** against live `Borderlands2.exe`).
+    LightAttenuation,
     MaterialTex2D {
         path: String,
         srgb: bool,
@@ -1216,10 +1238,10 @@ pub fn resolve_sampler_sources(
                 }
             }
             Some(p) if p.name.eq_ignore_ascii_case("ShadowTexture") => Sm3SamplerSource::ShadowMap,
-            Some(p)
-                if p.name.eq_ignore_ascii_case("LightAttenuationTexture")
-                    || p.name.eq_ignore_ascii_case("NvStereoFixTexture") =>
-            {
+            Some(p) if p.name.eq_ignore_ascii_case("LightAttenuationTexture") => {
+                Sm3SamplerSource::LightAttenuation
+            }
+            Some(p) if p.name.eq_ignore_ascii_case("NvStereoFixTexture") => {
                 Sm3SamplerSource::FallbackWhiteLinear
             }
             Some(p) => {
@@ -1614,6 +1636,10 @@ pub struct Sm3DrawBinding {
     pub pipeline: Arc<CompiledSm3Pipeline>,
     pub uniform_group: wgpu::BindGroup,
     pub sampler_group: wgpu::BindGroup,
+    /// Retained per-slot sampler plan when this shader samples `LightAttenuationTexture`,
+    /// allowing `SceneRenderer` to rebind the viewport-sized resolve target cleanly on creation
+    /// or resize (`None` view = substitute current `light_attenuation_view`).
+    light_attenuation_rebind: Option<Vec<(u32, u32, Option<wgpu::TextureView>, bool)>>,
     compiled_ps: Arc<CompiledSm3Shader>,
     uniform_expressions: Sm3UniformExpressionSet,
     material_data: Sm3MaterialData,
@@ -1650,6 +1676,9 @@ pub struct Sm3BatchInput<'a> {
 pub struct Sm3FallbackViews<'a> {
     pub grey_srgb: &'a wgpu::TextureView,
     pub white_linear: &'a wgpu::TextureView,
+    /// Screen-space directional CSM `LightAttenuationTexture` view (initially `white_linear`
+    /// fallback until the viewport resolve target is allocated and rebound).
+    pub light_attenuation: &'a wgpu::TextureView,
     pub repeat_sampler: &'a wgpu::Sampler,
     pub clamp_sampler: &'a wgpu::Sampler,
 }
@@ -1715,6 +1744,7 @@ impl Sm3RuntimeScene {
             is_additive_sun: bool,
             pipeline: Arc<CompiledSm3Pipeline>,
             sampler_group: wgpu::BindGroup,
+            light_attenuation_rebind: Option<Vec<(u32, u32, Option<wgpu::TextureView>, bool)>>,
             compiled_ps: Arc<CompiledSm3Shader>,
             uniform_expressions: Sm3UniformExpressionSet,
             material_data: Sm3MaterialData,
@@ -1755,11 +1785,24 @@ impl Sm3RuntimeScene {
                 || slot.sky.is_some()
                 || input.pass == Sm3PassKind::Sky
                 || input.pass == Sm3PassKind::Modulate;
-            let wanted_policy = if is_unlit {
+            // For unlightmapped lit opaque/masked batches, prefer BasePass NoLightMap +
+            // AdditiveSun (`TLightPixelShaderFDirectionalLightPolicyFNoStaticShadowingPolicy`)
+            // when available so they receive screen-space CSM shadows via `LightAttenuationTexture`
+            // (`TBasePassPixelShaderFDirectionalLightLightMapPolicySkyLight` does not sample
+            // `LightAttenuationTexture`; **UNVERIFIED**).
+            let is_tex_lm = input.light_mode == LightMode::Texture && input.light_ok;
+            let is_vert_lm = input.light_mode == LightMode::Vertex && input.has_vertex_light;
+            let unlit_plus_sun = !is_unlit
+                && !is_tex_lm
+                && !is_vert_lm
+                && matches!(input.pass, Sm3PassKind::Opaque | Sm3PassKind::Masked)
+                && select_basepass_ps_ref(shader_map, Sm3LightPolicy::NoLightMap).is_some()
+                && select_additive_sun_ps_ref(shader_map, ShadowMode::None, false).is_some();
+            let wanted_policy = if is_unlit || unlit_plus_sun {
                 Sm3LightPolicy::NoLightMap
-            } else if input.light_mode == LightMode::Texture && input.light_ok {
+            } else if is_tex_lm {
                 Sm3LightPolicy::DirectionalTextureLm
-            } else if input.light_mode == LightMode::Vertex && input.has_vertex_light {
+            } else if is_vert_lm {
                 Sm3LightPolicy::DirectionalVertexLm
             } else {
                 Sm3LightPolicy::DirectionalLit
@@ -1825,7 +1868,7 @@ impl Sm3RuntimeScene {
                 continue;
             };
 
-            let Some(sampler_group) = build_sampler_bind_group_safe(
+            let Some((sampler_group, light_attenuation_rebind)) = build_sampler_bind_group_safe(
                 device,
                 &compiled_pipe.sampler_layout,
                 &compiled_ps,
@@ -1842,7 +1885,6 @@ impl Sm3RuntimeScene {
             ) else {
                 continue;
             };
-            total_arena_bytes = next_arena_bytes;
             let use_raw_sky = matches!(
                 eff_policy,
                 Sm3LightPolicy::DirectionalTextureLm | Sm3LightPolicy::DirectionalVertexLm
@@ -1855,27 +1897,36 @@ impl Sm3RuntimeScene {
                 is_sky: input.pass == Sm3PassKind::Sky,
                 two_sided_sign: 1.0,
             };
-            pending.push(PendingDraw {
+            let base_draw = PendingDraw {
                 batch_index: input.batch_index,
                 is_additive_sun: false,
                 pipeline: compiled_pipe,
                 sampler_group,
+                light_attenuation_rebind,
                 compiled_ps,
                 uniform_expressions: shader_map.uniform_expressions.clone(),
                 material_data: sm3_data.clone(),
                 batch_uniforms,
                 arena_offset,
                 uniform_bytes,
-            });
-            bound_batches += 1;
-            if let Some(m) = input.material_index {
-                bound_mat_indices.insert(m);
-            }
+            };
 
-            if use_raw_sky
+            let mut sun_draw: Option<(PendingDraw, usize)> = None;
+            if (use_raw_sky || unlit_plus_sun)
                 && matches!(input.pass, Sm3PassKind::Opaque | Sm3PassKind::Masked)
-                && let Some(sun_ref) =
-                    select_additive_sun_ps_ref(shader_map, input.shadow_mode, input.shadow_ok)
+                && let Some(sun_ref) = select_additive_sun_ps_ref(
+                    shader_map,
+                    if unlit_plus_sun {
+                        ShadowMode::None
+                    } else {
+                        input.shadow_mode
+                    },
+                    if unlit_plus_sun {
+                        false
+                    } else {
+                        input.shadow_ok
+                    },
+                )
                 && let Ok((sun_ps, sun_cached)) = library.get_or_compile_shader(&sun_ref.shader_id)
             {
                 if seen_shader_ids.insert(sun_ref.shader_id) {
@@ -1897,14 +1948,14 @@ impl Sm3RuntimeScene {
                 if let Some((_, _, _, sun_ub)) = sm3_constants_layout(&sun_ps)
                     && (sun_ub as u64) <= max_uniform_binding_size
                     && let Some((sun_off, next_sun_arena)) = (if sun_ub > 0 {
-                        align_up(total_arena_bytes, min_align).and_then(|off| {
+                        align_up(next_arena_bytes, min_align).and_then(|off| {
                             align_up(sun_ub, min_align)
                                 .and_then(|span| off.checked_add(span))
                                 .filter(|&next| (next as u64) <= max_buffer_size)
                                 .map(|next| (off, next))
                         })
                     } else {
-                        Some((0, total_arena_bytes))
+                        Some((0, next_arena_bytes))
                     })
                     && let Some(sun_pipe) = pipeline_cache.get_or_build(
                         device,
@@ -1917,7 +1968,7 @@ impl Sm3RuntimeScene {
                         front_face_normal,
                         front_face_mirrored,
                     )
-                    && let Some(sun_smp) = build_sampler_bind_group_safe(
+                    && let Some((sun_smp, sun_la_rebind)) = build_sampler_bind_group_safe(
                         device,
                         &sun_pipe.sampler_layout,
                         &sun_ps,
@@ -1933,21 +1984,43 @@ impl Sm3RuntimeScene {
                         &mut resolve_cached_view,
                     )
                 {
-                    total_arena_bytes = next_sun_arena;
-                    pending.push(PendingDraw {
-                        batch_index: input.batch_index,
-                        is_additive_sun: true,
-                        pipeline: sun_pipe,
-                        sampler_group: sun_smp,
-                        compiled_ps: sun_ps,
-                        uniform_expressions: shader_map.uniform_expressions.clone(),
-                        material_data: sm3_data.clone(),
-                        batch_uniforms,
-                        arena_offset: sun_off,
-                        uniform_bytes: sun_ub,
-                    });
-                    additive_sun_batches += 1;
+                    sun_draw = Some((
+                        PendingDraw {
+                            batch_index: input.batch_index,
+                            is_additive_sun: true,
+                            pipeline: sun_pipe,
+                            sampler_group: sun_smp,
+                            light_attenuation_rebind: sun_la_rebind,
+                            compiled_ps: sun_ps,
+                            uniform_expressions: shader_map.uniform_expressions.clone(),
+                            material_data: sm3_data.clone(),
+                            batch_uniforms,
+                            arena_offset: sun_off,
+                            uniform_bytes: sun_ub,
+                        },
+                        next_sun_arena,
+                    ));
                 }
+            }
+
+            // Atomic commit for `unlit_plus_sun`: never emit a `NoLightMap` basepass without its
+            // paired `AdditiveSun` pass (otherwise the batch would drop all directional sunlight;
+            // skip and fall back cleanly to Wave 8 instead).
+            if unlit_plus_sun && sun_draw.is_none() {
+                continue;
+            }
+
+            total_arena_bytes = sun_draw
+                .as_ref()
+                .map_or(next_arena_bytes, |(_, next_sun)| *next_sun);
+            pending.push(base_draw);
+            bound_batches += 1;
+            if let Some(m) = input.material_index {
+                bound_mat_indices.insert(m);
+            }
+            if let Some((sun_item, _)) = sun_draw {
+                pending.push(sun_item);
+                additive_sun_batches += 1;
             }
         }
 
@@ -2016,6 +2089,7 @@ impl Sm3RuntimeScene {
                 pipeline: item.pipeline,
                 uniform_group,
                 sampler_group: item.sampler_group,
+                light_attenuation_rebind: item.light_attenuation_rebind,
                 compiled_ps: item.compiled_ps,
                 uniform_expressions: item.uniform_expressions,
                 material_data: item.material_data,
@@ -2101,6 +2175,86 @@ impl Sm3RuntimeScene {
             .get(batch_index)
             .and_then(Option::as_ref)
     }
+
+    /// Number of bound SM3 draw stages (BasePass + AdditiveSun) whose compiled pixel shader
+    /// samples `LightAttenuationTexture`.
+    pub fn light_attenuation_binding_count(&self) -> usize {
+        self.basepass_by_batch
+            .iter()
+            .chain(self.additive_sun_by_batch.iter())
+            .flatten()
+            .filter(|b| b.light_attenuation_rebind.is_some())
+            .count()
+    }
+
+    /// Rebinds `LightAttenuationTexture` across every bound SM3 draw stage that requests it
+    /// (called once on initial viewport allocation and again on viewport resize).
+    ///
+    /// Wrapped in a balanced `wgpu::ErrorFilter::Validation` scope so any unexpected validation
+    /// failure preserves the previous valid bind groups (white fallback) with zero panics.
+    pub fn rebind_light_attenuation(
+        &mut self,
+        device: &wgpu::Device,
+        light_attenuation_view: &wgpu::TextureView,
+        repeat_sampler: &wgpu::Sampler,
+        clamp_sampler: &wgpu::Sampler,
+    ) -> bool {
+        let mut rebuilt: Vec<(bool, usize, wgpu::BindGroup)> = Vec::new();
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        for (is_sun, slice) in [
+            (false, self.basepass_by_batch.as_slice()),
+            (true, self.additive_sun_by_batch.as_slice()),
+        ] {
+            for (idx, maybe_binding) in slice.iter().enumerate() {
+                let Some(binding) = maybe_binding.as_ref() else {
+                    continue;
+                };
+                let Some(plan) = binding.light_attenuation_rebind.as_ref() else {
+                    continue;
+                };
+                let mut entries: Vec<wgpu::BindGroupEntry<'_>> =
+                    Vec::with_capacity(plan.len() * 2);
+                for (tex_binding, smp_binding, saved_view, clamped) in plan {
+                    let view = saved_view.as_ref().unwrap_or(light_attenuation_view);
+                    let sampler = if *clamped {
+                        clamp_sampler
+                    } else {
+                        repeat_sampler
+                    };
+                    entries.push(wgpu::BindGroupEntry {
+                        binding: *tex_binding,
+                        resource: wgpu::BindingResource::TextureView(view),
+                    });
+                    entries.push(wgpu::BindGroupEntry {
+                        binding: *smp_binding,
+                        resource: wgpu::BindingResource::Sampler(sampler),
+                    });
+                }
+                let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("sm3 ps samplers (light attenuation)"),
+                    layout: &binding.pipeline.sampler_layout,
+                    entries: &entries,
+                });
+                rebuilt.push((is_sun, idx, group));
+            }
+        }
+        let err = crate::executor::block_on(scope.pop());
+        if let Some(e) = err {
+            eprintln!("sm3 runtime: rebind_light_attenuation validation error: {e}");
+            return false;
+        }
+        for (is_sun, idx, group) in rebuilt {
+            let slot = if is_sun {
+                self.additive_sun_by_batch.get_mut(idx)
+            } else {
+                self.basepass_by_batch.get_mut(idx)
+            };
+            if let Some(Some(binding)) = slot {
+                binding.sampler_group = group;
+            }
+        }
+        true
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2118,7 +2272,10 @@ fn build_sampler_bind_group_safe<F>(
     cube_fallback: &wgpu::TextureView,
     tex3d_fallback: &wgpu::TextureView,
     resolve_tex: &mut F,
-) -> Option<wgpu::BindGroup>
+) -> Option<(
+    wgpu::BindGroup,
+    Option<Vec<(u32, u32, Option<wgpu::TextureView>, bool)>>,
+)>
 where
     F: FnMut(&str, bool) -> Option<wgpu::TextureView>,
 {
@@ -2126,6 +2283,9 @@ where
     if sources.len() != compiled_ps.samplers_used.len() {
         return None;
     }
+    let uses_light_attenuation = sources
+        .iter()
+        .any(|(_, _, s)| matches!(s, Sm3SamplerSource::LightAttenuation));
     let mut owned_views: Vec<Option<wgpu::TextureView>> = Vec::with_capacity(sources.len());
     let mut is_clamped: Vec<bool> = Vec::with_capacity(sources.len());
     for (_, _, src) in &sources {
@@ -2141,6 +2301,7 @@ where
             Sm3SamplerSource::LightMap0
             | Sm3SamplerSource::LightMap1
             | Sm3SamplerSource::ShadowMap
+            | Sm3SamplerSource::LightAttenuation
             | Sm3SamplerSource::FallbackWhiteLinear
             | Sm3SamplerSource::FallbackCube
             | Sm3SamplerSource::Fallback3D => {
@@ -2155,6 +2316,8 @@ where
     }
 
     let mut entries: Vec<wgpu::BindGroupEntry<'_>> = Vec::with_capacity(sources.len() * 2);
+    let mut rebind_plan: Option<Vec<(u32, u32, Option<wgpu::TextureView>, bool)>> =
+        uses_light_attenuation.then(|| Vec::with_capacity(sources.len()));
     for (i, ((decl, (_, _, src)), clamped)) in compiled_ps
         .samplers_used
         .iter()
@@ -2166,6 +2329,7 @@ where
             Sm3SamplerSource::LightMap0 => lm0_view,
             Sm3SamplerSource::LightMap1 => lm1_view,
             Sm3SamplerSource::ShadowMap => shadow_view,
+            Sm3SamplerSource::LightAttenuation => fallbacks.light_attenuation,
             Sm3SamplerSource::MaterialTex2D { srgb, .. } => owned_views[i]
                 .as_ref()
                 .unwrap_or(if *srgb {
@@ -2178,6 +2342,19 @@ where
             Sm3SamplerSource::FallbackWhiteLinear => fallbacks.white_linear,
             Sm3SamplerSource::FallbackGreySrgb => fallbacks.grey_srgb,
         };
+        if let Some(plan) = rebind_plan.as_mut() {
+            let saved_view = if matches!(src, Sm3SamplerSource::LightAttenuation) {
+                None
+            } else {
+                Some(view.clone())
+            };
+            plan.push((
+                decl.texture_binding,
+                decl.sampler_binding,
+                saved_view,
+                *clamped,
+            ));
+        }
         let sampler = if *clamped {
             fallbacks.clamp_sampler
         } else {
@@ -2200,7 +2377,11 @@ where
         entries: &entries,
     });
     let err = crate::executor::block_on(scope.pop());
-    if err.is_none() { Some(group) } else { None }
+    if err.is_none() {
+        Some((group, rebind_plan))
+    } else {
+        None
+    }
 }
 
 fn create_fallback_cube_texture(
@@ -2504,6 +2685,7 @@ mod tests {
             sdf_shadow_params: [-0.3, 4.0, 1.0],
             exposure: 1.0,
             time_sec: 1.0,
+            receive_dynamic_shadows: true,
             sky_time_of_day_override: None,
             sky_brightness_override: None,
             cloud_brightness_override: None,
@@ -2785,6 +2967,7 @@ mod tests {
             sdf_shadow_params: [0.0; 3],
             exposure: 1.0,
             time_sec: 0.0,
+            receive_dynamic_shadows: false,
             sky_time_of_day_override: None,
             sky_brightness_override: None,
             cloud_brightness_override: None,
@@ -2838,5 +3021,246 @@ mod tests {
         assert!(!is_runtime_compatible_ps(&huge_ps));
         assert_eq!(align_up(usize::MAX - 1, 256), None);
         assert_eq!(align_up(257, 256), Some(512));
+    }
+
+    #[test]
+    fn light_attenuation_sampler_resolves_and_rebinds_cleanly_on_resize() {
+        let (device, queue) = create_headless_device();
+        let globals_layout = make_test_globals_layout(&device);
+        let mut compiled_ps = compile_sm3_to_wgsl(&build_synthetic_ps_bytecode()).unwrap();
+        compiled_ps.param_map = vec![
+            Sm3ParamBinding {
+                name: "LightAttenuationTexture".into(),
+                reg_set: Sm3ParamRegSet::Sampler,
+                base_index: 0,
+                num_registers: 1,
+            },
+            Sm3ParamBinding {
+                name: "NvStereoFixTexture".into(),
+                reg_set: Sm3ParamRegSet::Sampler,
+                base_index: 1,
+                num_registers: 1,
+            },
+        ];
+        let exprs = Sm3UniformExpressionSet::default();
+        let mat = Sm3MaterialData::default();
+        let resolved = resolve_sampler_sources(&compiled_ps, &exprs, &mat, None);
+        assert_eq!(resolved.len(), 2);
+        assert_eq!(resolved[0].2, Sm3SamplerSource::LightAttenuation);
+        assert_eq!(resolved[1].2, Sm3SamplerSource::FallbackWhiteLinear);
+
+        let mut cache = Sm3PipelineCache::new();
+        let key = Sm3PipelineKey {
+            shader_id: [0xCC; 16],
+            pass: Sm3PassKind::AdditiveSun,
+            mode: Sm3AdapterMode::AdditiveSunLight,
+            two_sided: false,
+            mirrored: false,
+            is_borealis: false,
+            target_format: SCENE_HDR_FORMAT,
+        };
+        let pipe = cache
+            .get_or_build(
+                &device,
+                &globals_layout,
+                key,
+                &compiled_ps,
+                176,
+                16,
+                wgpu::TextureFormat::Depth32Float,
+                wgpu::FrontFace::Ccw,
+                wgpu::FrontFace::Cw,
+            )
+            .expect("synthetic LightAttenuation pipeline must compile");
+
+        let make_rgba8_view = |w: u32, h: u32| -> (wgpu::Texture, wgpu::TextureView) {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("synth light attenuation"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            (tex, view)
+        };
+        let (_t0, v_white) = make_rgba8_view(1, 1);
+        let (_t1, v_64) = make_rgba8_view(64, 64);
+        let (_t2, v_128) = make_rgba8_view(128, 72);
+        let smp_repeat = device.create_sampler(&wgpu::SamplerDescriptor::default());
+        let smp_clamp = device.create_sampler(&wgpu::SamplerDescriptor::default());
+        let (cube_t, cube_v) = create_fallback_cube_texture(&device, &queue);
+        let (tex3d_t, tex3d_v) = create_fallback_3d_texture(&device, &queue);
+        let fallbacks = Sm3FallbackViews {
+            grey_srgb: &v_white,
+            white_linear: &v_white,
+            light_attenuation: &v_white,
+            repeat_sampler: &smp_repeat,
+            clamp_sampler: &smp_clamp,
+        };
+        let (sampler_group, rebind_plan) = build_sampler_bind_group_safe(
+            &device,
+            &pipe.sampler_layout,
+            &compiled_ps,
+            &exprs,
+            &mat,
+            None,
+            &v_white,
+            &v_white,
+            &v_white,
+            &fallbacks,
+            &cube_v,
+            &tex3d_v,
+            &mut |_, _| None,
+        )
+        .expect("initial LightAttenuation sampler bind group must build");
+        assert!(rebind_plan.is_some());
+
+        let (_, _, _, uniform_bytes) = sm3_constants_layout(&compiled_ps).unwrap();
+        let ubuf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("synth uniform"),
+            size: (uniform_bytes.max(16)) as u64,
+            usage: wgpu::BufferUsages::UNIFORM,
+            mapped_at_creation: false,
+        });
+        let uniform_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("synth uniform group"),
+            layout: &pipe.uniform_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: ubuf.as_entire_binding(),
+            }],
+        });
+        let mut scene = Sm3RuntimeScene {
+            stats: Sm3BindStats::default(),
+            basepass_by_batch: vec![],
+            additive_sun_by_batch: vec![Some(Sm3DrawBinding {
+                pipeline: pipe,
+                uniform_group,
+                sampler_group,
+                light_attenuation_rebind: rebind_plan,
+                compiled_ps: Arc::new(compiled_ps),
+                uniform_expressions: exprs.clone(),
+                material_data: mat.clone(),
+                batch_uniforms: Sm3BatchUniforms::default(),
+                arena_offset: 0,
+                uniform_bytes: 0,
+            })],
+            uniform_arena: None,
+            uniform_staging: Vec::new(),
+            _fallback_cube_tex: cube_t,
+            _fallback_3d_tex: tex3d_t,
+        };
+        assert_eq!(scene.light_attenuation_binding_count(), 1);
+        assert!(scene.rebind_light_attenuation(&device, &v_64, &smp_repeat, &smp_clamp));
+        assert!(scene.rebind_light_attenuation(&device, &v_128, &smp_repeat, &smp_clamp));
+
+        // Verify SM3 is enabled by default and `bReceiveDynamicShadows` + AdditiveSunLight
+        // varyings (`TexCoord4=ts_sun`, `TexCoord6=ts_cam`, `TexCoord7=vec4(world.xyz, clip.w)`)
+        // pack and emit cleanly.
+        assert!(SM3_SHADERS_DEFAULT_ENABLED);
+        let mut sun_ps = compile_sm3_to_wgsl(&build_synthetic_ps_bytecode()).unwrap();
+        sun_ps.const_buffer_len = 2;
+        sun_ps.const_slots_used = vec![0, 1];
+        sun_ps.bool_regs_used = vec![0, 1];
+        sun_ps.inputs = vec![
+            Sm3InputSemantic {
+                semantic: Sm3Semantic::TexCoord,
+                usage_index: 4,
+                reg: 0,
+                write_mask: 0xF,
+                wgsl_location: Some(0),
+            },
+            Sm3InputSemantic {
+                semantic: Sm3Semantic::TexCoord,
+                usage_index: 6,
+                reg: 1,
+                write_mask: 0xF,
+                wgsl_location: Some(1),
+            },
+            Sm3InputSemantic {
+                semantic: Sm3Semantic::TexCoord,
+                usage_index: 7,
+                reg: 2,
+                write_mask: 0xF,
+                wgsl_location: Some(2),
+            },
+        ];
+        sun_ps.param_map = vec![
+            Sm3ParamBinding {
+                name: "bReceiveDynamicShadows".into(),
+                reg_set: Sm3ParamRegSet::Bool,
+                base_index: 0,
+                num_registers: 1,
+            },
+            Sm3ParamBinding {
+                name: "bEnableDistanceShadowFading".into(),
+                reg_set: Sm3ParamRegSet::Bool,
+                base_index: 1,
+                num_registers: 1,
+            },
+        ];
+        let adapter_vs = generate_adapter_vs_wgsl(&sun_ps, Sm3AdapterMode::AdditiveSunLight, false);
+        assert!(adapter_vs.contains("out.o0 = vec4<f32>(ts_sun.x, ts_sun.y, ts_sun.z, 1.0);"));
+        assert!(adapter_vs.contains("out.o1 = vec4<f32>(ts_cam.x, ts_cam.y, ts_cam.z, 0.0);"));
+        assert!(adapter_vs.contains("out.o2 = vec4<f32>(world.x, world.y, world.z, clip.w);"));
+
+        let (_, _, has_b, total_bytes) = sm3_constants_layout(&sun_ps).unwrap();
+        assert!(has_b);
+        assert_eq!(total_bytes, 2 * 16 + 4 * 16);
+        let mut frame = Sm3FrameUniforms {
+            view_proj: Mat4::IDENTITY,
+            camera_pos: [0.0; 3],
+            sun_dir: [0.0, 0.0, 1.0],
+            sun_color: [1.0; 3],
+            sky_upper: [0.5; 3],
+            sky_lower: [0.2; 3],
+            raw_sky_upper: [0.5; 3],
+            raw_sky_lower: [0.2; 3],
+            lightmap_tint: [1.0; 3],
+            tod_specular_tint: [1.0; 3],
+            sdf_shadow_params: [0.0; 3],
+            exposure: 1.0,
+            time_sec: 0.0,
+            receive_dynamic_shadows: true,
+            sky_time_of_day_override: None,
+            sky_brightness_override: None,
+            cloud_brightness_override: None,
+            cloud_cap_opacity_override: None,
+            sun_spot_brightness_override: None,
+        };
+        let mut buf = vec![0u8; total_bytes];
+        pack_sm3_constants(&sun_ps, &exprs, &mat, &frame, &Sm3BatchUniforms::default(), &mut buf);
+        assert_eq!(u32::from_le_bytes(buf[32..36].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(buf[36..40].try_into().unwrap()), 0);
+        frame.receive_dynamic_shadows = false;
+        pack_sm3_constants(&sun_ps, &exprs, &mat, &frame, &Sm3BatchUniforms::default(), &mut buf);
+        assert_eq!(u32::from_le_bytes(buf[32..36].try_into().unwrap()), 0);
+    }
+
+    #[test]
+    fn sm3_env_flag_defaults_enabled_and_honors_opt_out_values() {
+        assert!(SM3_SHADERS_DEFAULT_ENABLED);
+        assert!(parse_sm3_shaders_env_value(None));
+        for on_val in ["1", "on", "ON", "true", " True ", "yes", "unknown_value"] {
+            assert!(
+                parse_sm3_shaders_env_value(Some(on_val)),
+                "expected {on_val:?} to evaluate true"
+            );
+        }
+        for off_val in ["0", "off", "OFF", "false", " False ", "no", "NO"] {
+            assert!(
+                !parse_sm3_shaders_env_value(Some(off_val)),
+                "expected {off_val:?} to evaluate false"
+            );
+        }
     }
 }
