@@ -19,17 +19,22 @@
 //!   - `FX_ENV_VOG.Textures.Echo_Masks` packs a tight inner oval portrait mask in `R` and a softer
 //!     outer halo/vignette mask in `G` (`B` is unused/zero); `FX_ENV_VOG.Textures.electric_light`
 //!     provides wave (`R`), ethereal plasma (`G`), and scanline/electric static (`B`).
-//!   - `Prop_Electronics.Textures.Tex_StaticAngelMonitor` (`Glacial_Dynamic.upk`, `256x256`) serves
-//!     as the real cooked photographic Angel portrait fallback when live Bink 2 video frames are
-//!     unavailable; [`AngelVogState::push_video_frame`] accepts live RGBA8 frames from a future
-//!     Bink 2 decoder bridge.
-//! - **UNVERIFIED in the running game:** the host WGSL shader calibration (exact `VOG_Echo_Master`
-//!   material node blending weights, scanline frequency/contrast, scrolling `electric_light` UV
-//!   speeds, horizontal chromatic aberration fringe, subtle flicker curve, `ESPSM_FitToVertical`
-//!   upper-center screen scale/anchor, Lilith violet fallback tint, and synthetic procedural
-//!   fallback textures when cooked assets are absent) remains **`UNVERIFIED`** until visually
-//!   confirmed against a live `ref_angel_live.png` capture from `Borderlands2.exe`.
+//!   - `Prop_Electronics.Textures.Tex_StaticAngelMonitor` (`Glacial_Dynamic.upk`, `256x256`,
+//!     `PF_DXT1`) is a 2-row x 3-channel (6-frame) monochrome flipbook atlas (two stacked
+//!     `256x128` widescreen portraits across `R`/`G`/`B` over a bright studio backdrop, with a
+//!     strong horizontal seam at `y = height / 2`); [`AngelVogPass`] unpacks a single clean
+//!     portrait frame (`G` channel, top half) into a `4:3` monochrome RGBA texture with a clean
+//!     exterior silhouette alpha matte when live Bink 2 video frames are unavailable, while
+//!     [`AngelVogState::push_video_frame`] accepts live RGBA8 frames from a future Bink 2 decoder
+//!     bridge.
+//! - **UNVERIFIED in the running game:** the host WGSL shader calibration (monochrome cyan-blue
+//!   holographic grading ramp calibrated visually against `ref_angel_live.png`, halftone
+//!   dot-matrix density/radius, scanline frequency/contrast, scrolling `electric_light` UV speeds,
+//!   silhouette matte extraction/crown-neck feathering on `Tex_StaticAngelMonitor`, Lilith violet
+//!   fallback tint, and synthetic procedural fallback textures when cooked assets are absent)
+//!   remains **`UNVERIFIED`** against the compiled D3D9 `VOG_Echo_Master` pixel shader.
 
+use std::collections::VecDeque;
 use std::num::NonZeroU64;
 
 use ow_assets::vog_assets::{
@@ -567,13 +572,16 @@ impl AngelVogState {
 /// Screen-space `Part_VoG_Echo` translucent cyan-blue hologram WGSL shader.
 ///
 /// Combines:
-/// - `video_tex`: live RGBA8 video frame (`VOG_Movie`) or cooked `Tex_StaticAngelMonitor` fallback
+/// - `video_tex`: live RGBA8 video frame (`VOG_Movie`) or unpacked `4:3` monochrome
+///   `Tex_StaticAngelMonitor` portrait (RGB = monochrome luminance, A = silhouette matte)
 /// - `mask_tex`: cooked `FX_ENV_VOG.Textures.Echo_Masks` (`R` = inner oval portrait mask, `G` =
-///   softer outer cyan halo mask, `B` = unused)
+///   outer halo mask, `B` = unused)
 /// - `static_tex`: cooked `FX_ENV_VOG.Textures.electric_light` (`R` = horizontal phase wave, `G` =
 ///   ethereal plasma wisps, `B` = high-frequency electric static/scanline noise)
 ///
-/// **UNVERIFIED** host shader calibration until visually confirmed against live `ref_angel_live.png`.
+/// **UNVERIFIED** host shader calibration visually tuned against `ref_angel_live.png` (pure
+/// glowing monochrome cyan-blue ramp, crisp halftone dot-matrix strictly inside the portrait
+/// silhouette with zero outer box/halo haze, and zero WGSL `pow(0.0, y)` hazards).
 const ANGEL_VOG_SHADER: &str = r#"
 struct AngelVogUniform {
     // xy = center_px, zw = half_size_px
@@ -582,7 +590,8 @@ struct AngelVogUniform {
     view_time: vec4<f32>,
     // xyz = linear HDR Hue (cooked Angel_Echo_INST: 1.5, 1.8, 3.0), w = flicker
     hue: vec4<f32>,
-    // x = static_amount (0.3), y = scan_lines_amount (0.1), z = chroma_shift_uv, w = is_live_video
+    // x = static_amount (0.3), y = scan_lines_amount (0.1), z = chroma_shift_uv,
+    // w = video_mode (0.0 = pre-keyed silhouette fallback, 1.0 = live video, 2.0 = opaque fallback)
     fx_params: vec4<f32>,
 };
 
@@ -633,14 +642,13 @@ fn eval_angel_vog(uv: vec2<f32>) -> vec4<f32> {
     let static_amt = clamp(u.fx_params.x, 0.0, 2.0);
     let scan_amt = clamp(u.fx_params.y, 0.0, 2.0);
     let chroma_uv = clamp(u.fx_params.z, 0.0, 0.04);
+    let video_mode = u.fx_params.w;
 
-    // 1. Sample cooked `Echo_Masks` (`R` = inner oval portrait, `G` = wider soft halo, `B` = unused).
-    // Apply a tiny DXT1 floor smoothstep so near-zero outer edges drop cleanly to 0.0 (no box border).
+    // 1. Sample cooked `Echo_Masks` (`R` = inner oval portrait mask) and dual-scrolling
+    // `electric_light` (`VOG_static` / `Lilith_Ethereal`) layers.
     let mask_sample = textureSample(mask_tex, clamp_sampler, uv);
-    let inner_mask = smoothstep(0.03, 0.96, mask_sample.r);
-    let outer_mask = smoothstep(0.04, 0.94, mask_sample.g);
+    let inner_mask = smoothstep(0.03, 0.72, mask_sample.r);
 
-    // 2. Dual-scrolling `electric_light` (`VOG_static` / `Lilith_Ethereal`) layers.
     let static_uv_a = vec2<f32>(
         fract(uv.x * 1.15 + sin(t * 2.1) * 0.035),
         fract(uv.y * 1.35 - t * 0.62),
@@ -652,61 +660,99 @@ fn eval_angel_vog(uv: vec2<f32>) -> vec4<f32> {
     let s1 = textureSample(static_tex, wrap_sampler, static_uv_a);
     let s2 = textureSample(static_tex, wrap_sampler, static_uv_b);
 
-    // Subtle horizontal holographic jitter driven by `electric_light` static surges.
-    let jitter_pulse = smoothstep(0.76, 0.98, s1.b * s2.b);
-    let jitter_x = (s1.r - 0.5) * 0.016 * static_amt * jitter_pulse;
+    // Subtle horizontal holographic jitter driven by `electric_light` surges (never tears face).
+    let jitter_pulse = smoothstep(0.82, 0.99, s1.b * s2.b);
+    let jitter_x = (s1.r - 0.5) * 0.010 * static_amt * jitter_pulse;
     let base_uv = clamp(vec2<f32>(uv.x + jitter_x, uv.y), vec2<f32>(0.0), vec2<f32>(1.0));
 
-    // 3. Portrait / live video sample with subtle RGB chromatic aberration fringe (stronger near rim).
-    let edge_fringe = chroma_uv * (0.65 + 0.85 * (1.0 - inner_mask));
-    let uv_r = clamp(base_uv + vec2<f32>(edge_fringe, 0.0), vec2<f32>(0.0), vec2<f32>(1.0));
-    let uv_b = clamp(base_uv - vec2<f32>(edge_fringe, 0.0), vec2<f32>(0.0), vec2<f32>(1.0));
-    let vid_r = textureSample(video_tex, clamp_sampler, uv_r).r;
-    let vid_g = textureSample(video_tex, clamp_sampler, base_uv).g;
-    let vid_b = textureSample(video_tex, clamp_sampler, uv_b).b;
-    let vid_rgb = vec3<f32>(vid_r, vid_g, vid_b);
+    // 2. Sample portrait / live video luminance cleanly (strictly monochrome -> zero warm/pink
+    // skin-tone bleed; `sqrt(max(..., 0.0))` converts linear sRGB fetch to perceptual brightness
+    // with zero WGSL `pow(0.0, y)` hazard).
+    let vid = textureSample(video_tex, clamp_sampler, base_uv);
+    let lin_luma = clamp(dot(vid.rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+    let luma = sqrt(lin_luma);
 
-    // Holographic projection colorization: preserve facial contrast while shifting cleanly into
-    // `Angel_Echo_INST.Hue` (`[1.5, 1.8, 3.0]` cyan-blue) + subtle chromatic edge separation.
-    let luma = dot(vid_rgb, vec3<f32>(0.299, 0.587, 0.114));
-    let desat_portrait = mix(vec3<f32>(luma), vid_rgb, 0.34);
-    let hue_norm = u.hue.rgb * 0.42;
-    let portrait_lit = desat_portrait * hue_norm;
+    // Subtle horizontal edge luminance gradient for crisp holographic contour shimmer (monochrome).
+    let uv_l = clamp(base_uv - vec2<f32>(chroma_uv, 0.0), vec2<f32>(0.0), vec2<f32>(1.0));
+    let uv_r = clamp(base_uv + vec2<f32>(chroma_uv, 0.0), vec2<f32>(0.0), vec2<f32>(1.0));
+    let vid_l = textureSample(video_tex, clamp_sampler, uv_l);
+    let vid_r = textureSample(video_tex, clamp_sampler, uv_r);
+    let luma_l = sqrt(clamp(dot(vid_l.rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, 1.0));
+    let luma_r = sqrt(clamp(dot(vid_r.rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, 1.0));
+    let chroma_edge = abs(luma_r - luma_l);
 
-    // 4. Fine horizontal ECHO scanlines + slow vertical refresh wave (`ScanLinesAmount`) +
-    // BL2 halftone dot-matrix projection grid (observed in live `ref_angel_live.png`, host
-    // dot-grid density/contrast UNVERIFIED against compiled D3D9 shader bytecode).
-    let scan_phase = uv.y * 190.0 + t * 14.0;
+    // 3. Clean silhouette cutout (zero outer dot-grid box or foggy halo rectangle!).
+    // - `video_mode < 0.5`: unpacked `Tex_StaticAngelMonitor` / procedural portrait whose `A`
+    //   channel holds the tight head/hair/neck silhouette matte (keeping dark hair visible while
+    //   dropping all background sky pixels strictly to `0.0`).
+    // - `video_mode >= 0.5`: live RGBA video frame or opaque fallback; gate by both `vid.a`,
+    //   foreground luminance (`smoothstep(0.08, 0.28, luma)` so dark background drops to `0.0`),
+    //   and tight `Echo_Masks.r` (never filling the broad `Echo_Masks.g` outer box).
+    var sil: f32;
+    if (video_mode < 0.5) {
+        let edge_keep = mix(0.72, 1.0, smoothstep(0.02, 0.35, mask_sample.r));
+        sil = clamp(vid.a * edge_keep, 0.0, 1.0);
+    } else {
+        let luma_fg = smoothstep(0.08, 0.28, luma);
+        sil = clamp(vid.a * luma_fg * inner_mask, 0.0, 1.0);
+    }
+    if (sil <= 0.004) {
+        return vec4<f32>(0.0);
+    }
+
+    // 4. Crisp glowing monochrome cyan-blue holographic grading driven strictly by `u.hue.rgb`
+    // (calibrated visually against `ref_angel_live.png`: deep cobalt hair `#0D3494` -> rich
+    // electric blue facial shadows `#2864FF` -> vibrant cyan midtones `#38B8FF` -> luminous
+    // cyan-white highlights `#C8F8FF`; falls back smoothly to hue-derived monochrome such as
+    // Lilith siren-violet when `Hue` is not cyan-dominant; UNVERIFIED host calibration).
+    let max_h = max(max(u.hue.r, u.hue.g), max(u.hue.b, 0.001));
+    let h1 = clamp(u.hue.rgb / max_h, vec3<f32>(0.0), vec3<f32>(1.0));
+    let h2 = h1 * h1;
+    let h4 = h2 * h2;
+    let is_cyan = smoothstep(0.25, 0.45, h1.b - h1.r);
+
+    let hair_col   = mix(h4 * 0.38, vec3<f32>(0.022, 0.078, 0.380), is_cyan);
+    let shadow_col = mix(h4,        vec3<f32>(0.026, 0.190, 1.000), is_cyan);
+    let mid_col    = mix(h2,        vec3<f32>(0.065, 0.620, 1.000), is_cyan);
+    let hi_col     = mix(mix(h1, vec3<f32>(1.0), 0.65), vec3<f32>(0.680, 0.990, 1.000), is_cyan);
+
+    let hair_to_face = smoothstep(0.16, 0.40, luma);
+    let face_mid = smoothstep(0.24, 0.74, luma);
+    let face_hi = smoothstep(0.52, 0.92, luma);
+
+    // 5. Crisp halftone dot-matrix projection grid strictly inside `sil` (`84x63` cells gives an
+    // exact 4.0 px dot pitch at 720p and 6.0 px at 1080p with zero Moire beating, matching
+    // `ref_angel_live.png`; UNVERIFIED against compiled D3D9 shader bytecode) + fine horizontal
+    // ECHO scanlines + subtle silhouette-edge electric shimmer.
+    let dot_cell = fract(base_uv * vec2<f32>(84.0, 63.0)) - vec2<f32>(0.5, 0.5);
+    let dot_r = length(dot_cell);
+    let dot_rad = 0.27 + 0.17 * face_mid;
+    let dot_disc = 1.0 - smoothstep(dot_rad - 0.09, dot_rad + 0.09, dot_r);
+    let dot_vis = dot_disc * (0.20 + 0.80 * hair_to_face);
+
+    let scan_phase = uv.y * 220.0 + t * 12.0;
     let scan_wave = 0.5 + 0.5 * sin(scan_phase);
     let scan_bar_d = fract(uv.y - t * 0.28) - 0.5;
-    let scan_bar = exp(-(scan_bar_d * scan_bar_d) * 48.0);
-    let scan_mod = 1.0 - scan_amt * 0.55 * (1.0 - scan_wave) + scan_amt * 0.45 * scan_bar;
+    let scan_bar = exp(-(scan_bar_d * scan_bar_d) * 64.0);
+    let scan_mod = 1.0 - scan_amt * 0.45 * (1.0 - scan_wave) + scan_amt * 0.22 * scan_bar;
 
-    let dot_cell = fract(base_uv * vec2<f32>(64.0, 48.0)) - vec2<f32>(0.5, 0.5);
-    let dot_r = length(dot_cell);
-    let dot_disc = 1.0 - smoothstep(0.26, 0.46, dot_r);
-    let dot_rgb_mod = mix(0.68, 1.24, dot_disc);
-    let dot_alpha_mod = mix(0.76, 1.0, dot_disc);
+    let electric_shimmer = (s1.b * 0.55 + s2.b * 0.45 - 0.5) * 0.10 * static_amt;
+    let rim_band = sil * (1.0 - sil) * 4.0;
+    let rim_wisps = (s1.g * s2.g) * rim_band * (0.20 + 0.28 * static_amt);
 
-    // 5. Electric static speckles + ethereal outer cyan plasma glow (`StaticAmount`).
-    let electric_static = (s1.b * 0.60 + s2.b * 0.40) * static_amt;
-    let ethereal_cloud = (s1.g * s2.g) * (0.45 + 0.55 * static_amt);
-    let halo_ring = clamp(outer_mask - inner_mask * 0.55, 0.0, 1.0);
+    var base_c = mix(hair_col, shadow_col, hair_to_face);
+    base_c = mix(base_c, mid_col, face_mid * 0.48);
+    var dot_c = mix(shadow_col, mid_col, face_mid);
+    dot_c = mix(dot_c, hi_col, face_hi);
 
-    var rgb = portrait_lit * scan_mod * dot_rgb_mod;
-    rgb += u.hue.rgb * (0.18 * electric_static + 0.24 * ethereal_cloud * halo_ring + 0.10 * scan_bar * outer_mask);
-    // Crisp cyan-white holographic highlight edge along chromatic fringe delta.
-    let chroma_delta = abs(vid_r - vid_b);
-    rgb += vec3<f32>(0.18, 0.55, 0.85) * chroma_delta * 0.35 * inner_mask;
-
-    // Soft HDR tone compression to prevent clipping bright cyan highlights into flat white.
-    rgb = (rgb / (rgb + vec3<f32>(0.68))) * 1.32;
+    var rgb = mix(base_c, dot_c, dot_vis) * clamp(scan_mod + electric_shimmer, 0.78, 1.18);
+    rgb += mid_col * (rim_wisps + chroma_edge * 0.18 * hair_to_face);
     rgb = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
 
-    // 6. Translucent vignette alpha composition (zero rectangular border!).
-    let mask_alpha = clamp(max(inner_mask * 0.90, outer_mask * 0.52), 0.0, 1.0);
-    let static_alpha_mod = 0.90 + 0.10 * (s1.b * 0.5 + s2.g * 0.5);
-    let alpha = clamp(mask_alpha * static_alpha_mod * dot_alpha_mod * u.view_time.z * u.hue.w, 0.0, 0.94);
+    // 6. Translucent silhouette alpha: silky cobalt hair (~0.52), vivid glowing face (~0.84..0.94),
+    // and strictly `0.0` outside the portrait silhouette.
+    let alpha_fill = 0.54 + 0.36 * hair_to_face + 0.08 * dot_vis;
+    let alpha = clamp(sil * alpha_fill * u.view_time.z * u.hue.w, 0.0, 0.95);
 
     return vec4<f32>(rgb, alpha);
 }
@@ -837,20 +883,451 @@ fn build_procedural_static_rgba(width: u32, height: u32) -> Vec<u8> {
     out
 }
 
-/// Procedural neutral silver-cyan portrait fallback when neither a live video frame nor cooked
-/// `Tex_StaticAngelMonitor` has been uploaded (**UNVERIFIED** stand-in).
+/// Smooth Hermite interpolation (`0.0..=1.0`, safe even when `edge0 > edge1`).
+fn smoothstep_f64(edge0: f64, edge1: f64, x: f64) -> f64 {
+    let denom = edge1 - edge0;
+    if denom.abs() < 1.0e-12 {
+        return if x >= edge1 { 1.0 } else { 0.0 };
+    }
+    let t = ((x - edge0) / denom).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Detects whether `mon` is Borderlands 2's 2-row x 3-channel packed `Tex_StaticAngelMonitor`
+/// monochrome flipbook atlas (`256x256` with two stacked `256x128` widescreen panels packed
+/// independently across `R`/`G`/`B` over a bright studio backdrop, creating a sharp horizontal
+/// discontinuity at `y = height / 2`).
+fn is_packed_angel_monitor_atlas(mon: &DecodedVogTexture) -> bool {
+    let w = mon.width as usize;
+    let h = mon.height as usize;
+    if w < 64 || h < 64 || !h.is_multiple_of(2) || mon.rgba.len() != w * h * 4 {
+        return false;
+    }
+    let half_h = h / 2;
+
+    // 1. Measure RGB L1 jump across the horizontal mid-seam `half_h - 1 -> half_h` vs average jump.
+    let mut mid_diff: u64 = 0;
+    for x in 0..w {
+        let i0 = ((half_h - 1) * w + x) * 4;
+        let i1 = (half_h * w + x) * 4;
+        for c in 0..3 {
+            mid_diff += u64::from(mon.rgba[i0 + c].abs_diff(mon.rgba[i1 + c]));
+        }
+    }
+    let mid_avg = mid_diff / (w as u64);
+
+    let mut other_diff: u64 = 0;
+    let mut other_rows: u64 = 0;
+    let step = (h / 32).max(1);
+    let mut y = 0usize;
+    while y + 1 < h {
+        if y != half_h - 1 {
+            let mut row_d: u64 = 0;
+            for x in 0..w {
+                let i0 = (y * w + x) * 4;
+                let i1 = ((y + 1) * w + x) * 4;
+                for c in 0..3 {
+                    row_d += u64::from(mon.rgba[i0 + c].abs_diff(mon.rgba[i1 + c]));
+                }
+            }
+            other_diff += row_d / (w as u64);
+            other_rows += 1;
+        }
+        y += step;
+    }
+    let other_avg = other_diff / other_rows.max(1);
+    if mid_avg < 48 || mid_avg < other_avg.saturating_mul(3) {
+        return false;
+    }
+
+    // 2. Verify top panel (`0..half_h`, G channel) has bright outer left/right backdrop borders
+    // and darker interior portrait features (silhouette structure).
+    let border_w = (w / 16).max(2);
+    let mut border_sum: u64 = 0;
+    let mut border_cnt: u64 = 0;
+    let mut inner_min: u8 = 255;
+    for row in 0..half_h {
+        for col in 0..w {
+            let g = mon.rgba[(row * w + col) * 4 + 1];
+            if col < border_w || col >= w - border_w {
+                border_sum += u64::from(g);
+                border_cnt += 1;
+            } else if col >= w / 4 && col < (w * 3) / 4 && g < inner_min {
+                inner_min = g;
+            }
+        }
+    }
+    let border_avg = border_sum / border_cnt.max(1);
+    border_avg >= 140 && inner_min <= 115
+}
+
+/// Unpacks one seamless monochrome portrait frame (`G` channel, top `w x (h/2)` panel) from the
+/// 2-row x 3-channel `Tex_StaticAngelMonitor` flipbook atlas into a `4:3` RGBA8 buffer (`RGB` =
+/// monochrome luminance, `A` = tight exterior-keyed head/hair/neck silhouette matte with smooth
+/// crown dome and bottom neck feathering; **UNVERIFIED** host image-processing calibration).
+fn unpack_packed_angel_monitor_atlas(mon: &DecodedVogTexture) -> (u32, u32, Vec<u8>) {
+    let w = mon.width as usize;
+    let h = (mon.height / 2) as usize;
+    let mut raw = vec![0.0_f64; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            raw[y * w + x] = f64::from(mon.rgba[(y * w + x) * 4 + 1]) / 255.0;
+        }
+    }
+
+    // 1. 3x3 box smooth to suppress DXT1 block noise during silhouette segmentation.
+    let mut sm = vec![0.0_f64; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let mut s = 0.0;
+            for dy in -1_isize..=1 {
+                let yy = (y as isize + dy).clamp(0, (h - 1) as isize) as usize;
+                for dx in -1_isize..=1 {
+                    let xx = (x as isize + dx).clamp(0, (w - 1) as isize) as usize;
+                    s += raw[yy * w + xx];
+                }
+            }
+            sm[y * w + x] = s / 9.0;
+        }
+    }
+
+    // 2. Locate upper hair span and mid-face eye span to center the protective face-core ellipse
+    // (prevents overexposed cheek rim-lighting from leaking exterior backdrop flood-fill inward).
+    let margin_x = (w * 5) / 32;
+    let upper_h = ((h * 3) / 16).max(1);
+    let mut hair_min_x = w;
+    let mut hair_max_x = 0usize;
+    for y in 0..upper_h {
+        for x in margin_x..w.saturating_sub(margin_x) {
+            if sm[y * w + x] < 0.42 {
+                hair_min_x = hair_min_x.min(x);
+                hair_max_x = hair_max_x.max(x);
+            }
+        }
+    }
+    let (cx_head, half_head_w) = if hair_min_x < hair_max_x {
+        (
+            (hair_min_x + hair_max_x) as f64 * 0.5,
+            ((hair_max_x - hair_min_x) as f64 * 0.5).max(w as f64 * 0.11),
+        )
+    } else {
+        (w as f64 * 0.5, w as f64 * 0.17)
+    };
+
+    let eye_y0 = (h * 21) / 64;
+    let eye_y1 = ((h * 34) / 64).min(h);
+    let eye_x0 = (cx_head - w as f64 * 0.17).clamp(0.0, (w - 1) as f64) as usize;
+    let eye_x1 = (cx_head + w as f64 * 0.14).clamp(0.0, (w - 1) as f64) as usize;
+    let mut eye_min_x = w;
+    let mut eye_max_x = 0usize;
+    for y in eye_y0..eye_y1 {
+        for x in eye_x0..=eye_x1 {
+            if sm[y * w + x] < 0.40 {
+                eye_min_x = eye_min_x.min(x);
+                eye_max_x = eye_max_x.max(x);
+            }
+        }
+    }
+    let face_cx = if eye_min_x < eye_max_x {
+        (eye_min_x + eye_max_x) as f64 * 0.5
+    } else {
+        cx_head
+    };
+
+    let in_face_core = |nx: usize, ny: usize| -> bool {
+        let min_y = (h / 32).max(1);
+        if ny < min_y || ny >= h {
+            return false;
+        }
+        let t = ny as f64 / (h.saturating_sub(1).max(1) as f64);
+        let rx = if t < 0.62 {
+            let ry_t = (t - 0.36) / 0.38;
+            let rad = (1.0 - (ry_t * ry_t * 0.35).min(1.0)).max(0.0);
+            half_head_w * 0.72 * sqrt_f64(rad)
+        } else if t < 0.88 {
+            let u = (t - 0.62) / 0.26;
+            half_head_w * (0.70 * (1.0 - u) + 0.42 * u)
+        } else {
+            half_head_w * 0.40
+        };
+        (nx as f64 - face_cx).abs() <= rx
+    };
+
+    // 3. Exterior bright studio backdrop flood-fill seeded along left & right frame borders.
+    let mut is_bg = vec![false; w * h];
+    let mut queue: VecDeque<(usize, usize)> = VecDeque::with_capacity(h * 4);
+    for y in 0..h {
+        for x in [0usize, 1, w.saturating_sub(2), w.saturating_sub(1)] {
+            if x < w && !is_bg[y * w + x] {
+                is_bg[y * w + x] = true;
+                queue.push_back((x, y));
+            }
+        }
+    }
+    let lower_jaw_y = (h * 15) / 32;
+    while let Some((x, y)) = queue.pop_front() {
+        for (dx, dy) in [(-1_isize, 0_isize), (1, 0), (0, -1), (0, 1)] {
+            let nx_i = x as isize + dx;
+            let ny_i = y as isize + dy;
+            if nx_i < 0 || ny_i < 0 || nx_i >= w as isize || ny_i >= h as isize {
+                continue;
+            }
+            let nx = nx_i as usize;
+            let ny = ny_i as usize;
+            let idx = ny * w + nx;
+            if is_bg[idx] || in_face_core(nx, ny) {
+                continue;
+            }
+            let thresh = if ny > lower_jaw_y { 0.72 } else { 0.62 };
+            if sm[idx] >= thresh {
+                is_bg[idx] = true;
+                queue.push_back((nx, ny));
+            }
+        }
+    }
+
+    let mut fg = vec![0.0_f64; w * h];
+    for i in 0..(w * h) {
+        fg[i] = if is_bg[i] { 0.0 } else { 1.0 };
+    }
+
+    // 4. Bridge shallow concave rim-light notches along the left & lower-right jawline contours
+    // via 2D monotonic convex hull chords, then close any narrow interior face/temple gaps.
+    let max_left_bridge = ((w * 18) / 256).max(3) as isize;
+    let max_right_bridge = ((w * 12) / 256).max(2) as isize;
+    let right_jaw_y = (h * 9) / 16;
+    for is_left in [true, false] {
+        let mut edges: Vec<Option<usize>> = vec![None; h];
+        for (y, slot) in edges.iter_mut().enumerate() {
+            if is_left {
+                for x in 0..w {
+                    if fg[y * w + x] > 0.5 {
+                        *slot = Some(x);
+                        break;
+                    }
+                }
+            } else {
+                for x in (0..w).rev() {
+                    if fg[y * w + x] > 0.5 {
+                        *slot = Some(x);
+                        break;
+                    }
+                }
+            }
+        }
+        let mut hull: Vec<(usize, usize)> = Vec::with_capacity(h);
+        for (y, edge) in edges.iter().enumerate() {
+            let Some(x) = *edge else {
+                continue;
+            };
+            while hull.len() >= 2 {
+                let (y1, x1) = hull[hull.len() - 2];
+                let (y2, x2) = hull[hull.len() - 1];
+                let cross = (y2 as isize - y1 as isize) * (x as isize - x1 as isize)
+                    - (x2 as isize - x1 as isize) * (y as isize - y1 as isize);
+                let pop = if is_left { cross <= 0 } else { cross >= 0 };
+                if pop {
+                    hull.pop();
+                } else {
+                    break;
+                }
+            }
+            hull.push((y, x));
+        }
+        for seg in hull.windows(2) {
+            let (ya, xa) = seg[0];
+            let (yb, xb) = seg[1];
+            if yb <= ya + 1 {
+                continue;
+            }
+            let span = (yb - ya) as f64;
+            for y in (ya + 1)..yb {
+                let t = (y - ya) as f64 / span;
+                let hx = ((xa as f64) * (1.0 - t) + (xb as f64) * t).round() as isize;
+                if let Some(cur_x) = edges[y] {
+                    let cur_i = cur_x as isize;
+                    if is_left && cur_i > hx && cur_i - hx <= max_left_bridge {
+                        let x0 = hx.clamp(0, (w - 1) as isize) as usize;
+                        for x in x0..cur_x {
+                            fg[y * w + x] = 1.0;
+                        }
+                    } else if !is_left
+                        && y >= right_jaw_y
+                        && hx > cur_i
+                        && hx - cur_i <= max_right_bridge
+                    {
+                        let x1 = hx.clamp(0, (w - 1) as isize) as usize;
+                        for x in (cur_x + 1)..=x1 {
+                            fg[y * w + x] = 1.0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Close any small enclosed gaps inside the head/temple silhouette while preserving wispy
+    // right-side hair gaps beyond `face_cx + half_head_w * 0.90`.
+    let right_fill_cap = (face_cx + half_head_w * 0.90).clamp(0.0, (w - 1) as f64) as usize;
+    for y in 0..h {
+        let mut lx: Option<usize> = None;
+        let mut rx: Option<usize> = None;
+        for x in 0..=right_fill_cap {
+            if fg[y * w + x] > 0.5 {
+                if lx.is_none() {
+                    lx = Some(x);
+                }
+                rx = Some(x);
+            }
+        }
+        if let (Some(l), Some(r)) = (lx, rx) {
+            for x in l..=r {
+                fg[y * w + x] = 1.0;
+            }
+        }
+    }
+
+    // 5. Two passes of 3x3 box blur for a silky anti-aliased silhouette boundary.
+    let mut cur = fg;
+    let mut nxt = vec![0.0_f64; w * h];
+    for _ in 0..2 {
+        for y in 0..h {
+            for x in 0..w {
+                let mut s = 0.0;
+                for dy in -1_isize..=1 {
+                    let yy = (y as isize + dy).clamp(0, (h - 1) as isize) as usize;
+                    for dx in -1_isize..=1 {
+                        let xx = (x as isize + dx).clamp(0, (w - 1) as isize) as usize;
+                        s += cur[yy * w + xx];
+                    }
+                }
+                nxt[y * w + x] = s / 9.0;
+            }
+        }
+        std::mem::swap(&mut cur, &mut nxt);
+    }
+
+    // 6. Embed the `w x h` portrait cleanly into a `4:3` (`w x (w*3/4)`) RGBA8 buffer matching
+    // cooked `Part_VoG_Echo` `StartSize = (13.3333, 10.0)` with a seamless arched hair-crown dome
+    // and smooth bottom neck fade (zero flat top/bottom crop, zero chin seam).
+    let top_rows = ((h * 10) / 128).max(2);
+    let mut top_min_x = w;
+    let mut top_max_x = 0usize;
+    for y in 0..top_rows {
+        for x in 0..w {
+            if cur[y * w + x] > 0.35 {
+                top_min_x = top_min_x.min(x);
+                top_max_x = top_max_x.max(x);
+            }
+        }
+    }
+    let crown_cx = if top_min_x < top_max_x {
+        (top_min_x + top_max_x) as f64 * 0.5
+    } else {
+        face_cx
+    };
+    let crown_rx = if top_min_x < top_max_x {
+        ((top_max_x - top_min_x) as f64 * 0.5).max(w as f64 * 0.095)
+    } else {
+        half_head_w
+    };
+
+    let out_w = w;
+    let out_h = ((w * 3) / 4).max(h);
+    let y_off = ((out_h.saturating_sub(h)) * 9) / 16;
+    let crown_h = (h as f64 * (22.0 / 128.0)).clamp(4.0, y_off as f64);
+    let shoulder_h = (h as f64 * (14.0 / 128.0)).max(2.0);
+    let neck_fade_start = h as f64 * (98.0 / 128.0);
+    let neck_fade_end = (h.saturating_sub(1)) as f64;
+
+    let mut out = vec![0u8; out_w * out_h * 4];
+    for oy in 0..out_h {
+        let sy_i = oy as isize - y_off as isize;
+        for ox in 0..out_w {
+            let (v, a) = if sy_i >= 0 && (sy_i as usize) < h {
+                let sy = sy_i as usize;
+                let v = raw[sy * w + ox];
+                let mut a = cur[sy * w + ox];
+                if (sy as f64) < shoulder_h {
+                    let dx = (ox as f64 - crown_cx) / (crown_rx * 1.02);
+                    let dy = (shoulder_h - sy as f64) / (shoulder_h + crown_h);
+                    let dome_r = sqrt_f64(dx * dx + dy * dy);
+                    a *= smoothstep_f64(1.04, 0.86, dome_r);
+                }
+                if (sy as f64) > neck_fade_start {
+                    a *= smoothstep_f64(neck_fade_end, neck_fade_start, sy as f64);
+                }
+                (v, a)
+            } else if sy_i < 0 && (-sy_i as f64) <= crown_h {
+                let up = -sy_i as f64;
+                let dx = (ox as f64 - crown_cx) / (crown_rx * 1.02);
+                let dy = (shoulder_h + up) / (shoulder_h + crown_h);
+                let dome_r = sqrt_f64(dx * dx + dy * dy);
+                if dome_r < 1.04 {
+                    let row_half_scale = sqrt_f64((1.0 - (dy * dy).min(0.99)).max(0.08));
+                    let src_x = (crown_cx + (ox as f64 - crown_cx) / row_half_scale * 0.92)
+                        .round()
+                        .clamp(0.0, (w - 1) as f64) as usize;
+                    let t_up = (up / crown_h).clamp(0.0, 1.0);
+                    let cap_a = smoothstep_f64(1.04, 0.82, dome_r)
+                        * smoothstep_f64(1.0, 0.62, t_up);
+                    let row0_v = raw[src_x];
+                    let target_v = (row0_v * 0.45).min(0.20);
+                    let v_hair = row0_v * (1.0 - t_up) + target_v * t_up;
+                    (v_hair, cap_a)
+                } else {
+                    (0.0, 0.0)
+                }
+            } else {
+                (0.0, 0.0)
+            };
+
+            let vi = (v.clamp(0.0, 1.0) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            let ai = (a.clamp(0.0, 1.0) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            let idx = (oy * out_w + ox) * 4;
+            out[idx] = vi;
+            out[idx + 1] = vi;
+            out[idx + 2] = vi;
+            out[idx + 3] = ai;
+        }
+    }
+
+    (out_w as u32, out_h as u32, out)
+}
+
+/// Prepares `Tex_StaticAngelMonitor` (or synthetic monitor fallback) for GPU upload.
+///
+/// Returns `(width, height, rgba, has_prekeyed_alpha)`. When `mon` matches the 2-row x 3-channel
+/// packed monitor atlas signature, unpacks one seamless `4:3` monochrome silhouette portrait;
+/// otherwise uploads `mon` directly without altering synthetic/custom fixtures.
+fn prepare_fallback_monitor_rgba(mon: &DecodedVogTexture) -> (u32, u32, Vec<u8>, bool) {
+    if is_packed_angel_monitor_atlas(mon) {
+        let (w, h, rgba) = unpack_packed_angel_monitor_atlas(mon);
+        (w, h, rgba, true)
+    } else {
+        (mon.width, mon.height, mon.rgba.clone(), false)
+    }
+}
+
+/// Procedural neutral monochrome portrait silhouette fallback when neither a live video frame nor
+/// cooked `Tex_StaticAngelMonitor` has been uploaded (**UNVERIFIED** stand-in).
 fn build_procedural_portrait_rgba(width: u32, height: u32) -> Vec<u8> {
     let mut out = vec![0u8; (width * height * 4) as usize];
     for y in 0..height {
         let ny = ((y as f64 + 0.5) / height as f64) * 2.0 - 1.0;
         for x in 0..width {
             let nx = ((x as f64 + 0.5) / width as f64) * 2.0 - 1.0;
-            let radial = (1.0 - sqrt_f64(nx * nx + ny * ny) * 0.65).clamp(0.25, 1.0);
+            let head_d = sqrt_f64((nx / 0.44) * (nx / 0.44) + ((ny + 0.08) / 0.62) * ((ny + 0.08) / 0.62));
+            let neck_d = sqrt_f64((nx / 0.24) * (nx / 0.24) + ((ny - 0.52) / 0.34) * ((ny - 0.52) / 0.34));
+            let sil = smoothstep_f64(1.0, 0.78, head_d).max(smoothstep_f64(1.0, 0.72, neck_d));
+            let lum = (0.85 - head_d * 0.42).clamp(0.18, 0.92);
+            let vi = (lum * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            let ai = (sil * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
             let i = ((y * width + x) * 4) as usize;
-            out[i] = (145.0 * radial).clamp(0.0, 255.0) as u8;
-            out[i + 1] = (195.0 * radial).clamp(0.0, 255.0) as u8;
-            out[i + 2] = (235.0 * radial).clamp(0.0, 255.0) as u8;
-            out[i + 3] = 255;
+            out[i] = vi;
+            out[i + 1] = vi;
+            out[i + 2] = vi;
+            out[i + 3] = ai;
         }
     }
     out
@@ -877,6 +1354,7 @@ pub struct AngelVogPass {
     _static_tex: wgpu::Texture,
     static_view: wgpu::TextureView,
     has_cooked_monitor_fallback: bool,
+    fallback_has_prekeyed_alpha: bool,
 }
 
 impl AngelVogPass {
@@ -1022,29 +1500,36 @@ impl AngelVogPass {
             mapped_at_creation: false,
         });
 
-        let (fallback_video_tex, fallback_video_view, has_cooked_monitor_fallback) =
-            if let Some(mon) = assets.and_then(|a| a.static_angel_monitor.as_ref()) {
-                let (t, v) = upload_decoded_tex(
-                    device,
-                    queue,
-                    "ow-host angel vog static monitor",
-                    mon,
-                    wgpu::TextureFormat::Rgba8UnormSrgb,
-                );
-                (t, v, true)
-            } else {
-                let rgba = build_procedural_portrait_rgba(32, 32);
-                let (t, v) = upload_rgba_texture(
-                    device,
-                    queue,
-                    "ow-host angel vog fallback portrait",
-                    32,
-                    32,
-                    &rgba,
-                    wgpu::TextureFormat::Rgba8UnormSrgb,
-                );
-                (t, v, false)
-            };
+        let (
+            fallback_video_tex,
+            fallback_video_view,
+            has_cooked_monitor_fallback,
+            fallback_has_prekeyed_alpha,
+        ) = if let Some(mon) = assets.and_then(|a| a.static_angel_monitor.as_ref()) {
+            let (fw, fh, frgba, prekeyed) = prepare_fallback_monitor_rgba(mon);
+            let (t, v) = upload_rgba_texture(
+                device,
+                queue,
+                "ow-host angel vog static monitor",
+                fw,
+                fh,
+                &frgba,
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+            );
+            (t, v, true, prekeyed)
+        } else {
+            let rgba = build_procedural_portrait_rgba(48, 36);
+            let (t, v) = upload_rgba_texture(
+                device,
+                queue,
+                "ow-host angel vog fallback portrait",
+                48,
+                36,
+                &rgba,
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+            );
+            (t, v, false, true)
+        };
 
         let (mask_tex, mask_view) = if let Some(a) = assets {
             upload_decoded_tex(
@@ -1115,6 +1600,7 @@ impl AngelVogPass {
             _static_tex: static_tex,
             static_view,
             has_cooked_monitor_fallback,
+            fallback_has_prekeyed_alpha,
         }
     }
 
@@ -1147,16 +1633,20 @@ impl AngelVogPass {
         self.static_view = static_view;
 
         if let Some(mon) = assets.static_angel_monitor.as_ref() {
-            let (tex, view) = upload_decoded_tex(
+            let (fw, fh, frgba, prekeyed) = prepare_fallback_monitor_rgba(mon);
+            let (tex, view) = upload_rgba_texture(
                 device,
                 queue,
                 "ow-host angel vog static monitor",
-                mon,
+                fw,
+                fh,
+                &frgba,
                 wgpu::TextureFormat::Rgba8UnormSrgb,
             );
             self._fallback_video_tex = tex;
             self.fallback_video_view = view;
             self.has_cooked_monitor_fallback = true;
+            self.fallback_has_prekeyed_alpha = prekeyed;
         }
 
         let active_video_view = if self.bound_live_generation.is_some()
@@ -1317,6 +1807,13 @@ impl AngelVogPass {
         let inv_h = 1.0 / viewport.1 as f32;
         let hue = state.caller_hue();
         let mat = state.material();
+        let video_mode = if state.has_live_video_frame() {
+            1.0
+        } else if self.fallback_has_prekeyed_alpha {
+            0.0
+        } else {
+            2.0
+        };
         let uniforms = pack_uniforms([
             [
                 rect.center_px[0],
@@ -1330,7 +1827,7 @@ impl AngelVogPass {
                 sanitize_non_neg(mat.static_amount, 2.0, 0.3),
                 sanitize_non_neg(mat.scan_lines_amount, 2.0, 0.1),
                 DEFAULT_VOG_CHROMA_SHIFT_UV,
-                if state.has_live_video_frame() { 1.0 } else { 0.0 },
+                video_mode,
             ],
         ]);
         queue.write_buffer(&self.uniform_buf, 0, &uniforms);
@@ -1896,6 +2393,258 @@ mod tests {
                 "clearing live video frame must restore static monitor fallback identically"
             );
         }
+
+        let errs = gpu_errors.lock().unwrap();
+        assert!(
+            errs.is_empty(),
+            "AngelVogPass must trigger zero wgpu validation errors, got {:?}",
+            *errs
+        );
+    }
+
+    /// Builds a synthetic `64x64` 2-row x 3-channel packed portrait flipbook atlas matching the
+    /// structural layout of `Tex_StaticAngelMonitor` (bright studio backdrop outside a centered
+    /// head-and-neck silhouette in top half `G` channel, distinct shifted `R`/`B` channels, and a
+    /// sharp horizontal panel discontinuity at `y = 32`).
+    fn make_synthetic_packed_monitor_atlas() -> DecodedVogTexture {
+        let w = 64usize;
+        let h = 64usize;
+        let mut rgba = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                if y < 32 {
+                    // Top half (`64x32`): bright white studio backdrop (`242`) around a centered
+                    // portrait oval (`x ~ 20..44`) with dark hair (`32`), mid-lit face (`185`),
+                    // and dark jawline/contour (`52`).
+                    let nx = (x as f64 - 32.0) / 11.5;
+                    let ny = (y as f64 - 14.0) / 14.0;
+                    let d = sqrt_f64(nx * nx + ny * ny);
+                    let in_neck = (x as f64 - 32.0).abs() <= 5.5 && y >= 22;
+                    let g_val: u8 = if y < 6 && d <= 1.0 {
+                        32 // dark hair crown
+                    } else if d <= 0.72 {
+                        185 // illuminated face interior
+                    } else if d <= 1.0 || in_neck {
+                        52 // dark hair/jawline/neck silhouette contour
+                    } else {
+                        242 // bright overexposed studio backdrop
+                    };
+                    // Divergent R and B channels (simulating shifted channel-packed frames) so any
+                    // raw RGB leak would produce warm pink/magenta contamination.
+                    let r_val: u8 = if x > 10 && x < 54 { 235 } else { 245 };
+                    let b_val: u8 = if x > 14 && x < 50 { 95 } else { 240 };
+                    rgba[i] = r_val;
+                    rgba[i + 1] = g_val;
+                    rgba[i + 2] = b_val;
+                    rgba[i + 3] = 255;
+                } else {
+                    // Bottom half (`64x32`): distinct dark/warm lower panel creating a large
+                    // horizontal seam at `y = 31 -> 32`.
+                    rgba[i] = 45;
+                    rgba[i + 1] = 35;
+                    rgba[i + 2] = 60;
+                    rgba[i + 3] = 255;
+                }
+            }
+        }
+        DecodedVogTexture::new(
+            w as u32,
+            h as u32,
+            rgba,
+            "Synth.Tex_StaticAngelMonitor",
+            "PF_DXT1",
+            0,
+            false,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn packed_angel_monitor_atlas_unpacks_seamless_4x3_silhouette_without_chin_seam() {
+        let atlas = make_synthetic_packed_monitor_atlas();
+        assert!(
+            is_packed_angel_monitor_atlas(&atlas),
+            "2-row bright-backdrop packed flipbook atlas must be detected"
+        );
+
+        // Flat synthetic monitor texture is NOT misclassified as a packed atlas.
+        let flat = make_synthetic_assets().static_angel_monitor.unwrap();
+        assert!(!is_packed_angel_monitor_atlas(&flat));
+
+        let (uw, uh, unpacked, prekeyed) = prepare_fallback_monitor_rgba(&atlas);
+        assert!(prekeyed);
+        assert_eq!((uw, uh), (64, 48), "unpacked portrait must preserve 4:3 quad aspect");
+        assert_eq!(unpacked.len(), 64 * 48 * 4);
+
+        // 1. Strictly monochrome RGB (`r == g == b`) -> zero warm/pink channel-mismatch ghosting.
+        for px in unpacked.chunks_exact(4) {
+            assert_eq!(px[0], px[1]);
+            assert_eq!(px[1], px[2]);
+        }
+
+        let px_at = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 64 + x) * 4;
+            [unpacked[i], unpacked[i + 1], unpacked[i + 2], unpacked[i + 3]]
+        };
+
+        // 2. Exterior bright studio backdrop on left/right margins and top/bottom edges is 100%
+        // keyed out (`alpha == 0`), eliminating the soft foggy dot-grid box border.
+        assert_eq!(px_at(2, 24)[3], 0, "left studio backdrop must drop to alpha=0");
+        assert_eq!(px_at(61, 24)[3], 0, "right studio backdrop must drop to alpha=0");
+        assert_eq!(px_at(32, 0)[3], 0, "top padding margin must stay transparent");
+        assert_eq!(px_at(32, 47)[3], 0, "bottom neck margin must taper cleanly to alpha=0");
+
+        // 3. Center face interior stays solid opaque (`alpha >= 240`) with zero horizontal chin seam.
+        let face_center = px_at(32, 23);
+        assert!(
+            face_center[3] >= 240,
+            "face interior must stay solid foreground, got {:?}",
+            face_center
+        );
+        for y in 20..27 {
+            let a = px_at(32, y)[0];
+            let b = px_at(32, y + 1)[0];
+            assert!(
+                a.abs_diff(b) < 30,
+                "unpacked face center must have zero horizontal chin seam at row {:?} ({:?} -> {:?})",
+                y,
+                a,
+                b
+            );
+        }
+    }
+
+    #[test]
+    fn wgpu_angel_vog_crisp_cyan_silhouette_zero_pink_leak_and_dark_bg_cutout() {
+        let Some((device, queue, gpu_errors)) = request_test_device() else {
+            return;
+        };
+
+        let mut assets = make_synthetic_assets();
+        assets.static_angel_monitor = Some(make_synthetic_packed_monitor_atlas());
+
+        let mut state = AngelVogState::from_assets(&assets);
+        state.begin_call(VogCaller::Angel, Some("Happy"));
+        state.tick(0.5);
+        assert!(state.is_visible());
+
+        // Neutral dark-grey clear background so any cyan vs pink/warm channel shift is unambiguous.
+        let clear = wgpu::Color {
+            r: 0.10,
+            g: 0.10,
+            b: 0.10,
+            a: 1.0,
+        };
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let mut pass = AngelVogPass::new(&device, &queue, format, Some(&assets));
+
+        // Capture idle background reference.
+        let mut idle_state = state.clone();
+        idle_state.reset();
+        let (_, idle_px) = render_and_readback(&device, &queue, &mut pass, &idle_state, format, clear);
+        let px = |buf: &[u8], x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 256 + x) * 4;
+            [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+        };
+        let bg_ref = px(&idle_px, 128, 31);
+
+        // 1. Packed monitor atlas path: crisp cyan-blue face, zero foggy outer dot box!
+        let (drew_atlas, atlas_px) =
+            render_and_readback(&device, &queue, &mut pass, &state, format, clear);
+        assert!(drew_atlas);
+
+        // Outer quad margin well inside `Echo_Masks.g` (previously foggy box border at `x = 128 +/- 26`)
+        // must remain byte-identical to background because the unpacked silhouette drops to alpha=0!
+        assert_eq!(
+            px(&atlas_px, 100, 31),
+            bg_ref,
+            "left outer quad region outside head silhouette must stay untouched (no foggy dot box)"
+        );
+        assert_eq!(
+            px(&atlas_px, 156, 31),
+            bg_ref,
+            "right outer quad region outside head silhouette must stay untouched (no foggy dot box)"
+        );
+        assert_eq!(px(&atlas_px, 2, 2), bg_ref);
+        assert_eq!(px(&atlas_px, 250, 140), bg_ref);
+
+        // Lit pixels across Angel's face center (`x = 124..132, y = 27..35`) must be strictly
+        // electric cyan-blue (`B > G > R`, zero pink/warm skin leak!).
+        let mut lit_face_pixels = 0usize;
+        for y in 27..=35 {
+            for x in 124..=132 {
+                let p = px(&atlas_px, x, y);
+                if p != bg_ref {
+                    lit_face_pixels += 1;
+                    assert!(
+                        p[2] > p[1] && p[1] > p[0],
+                        "Angel hologram face pixel ({:?},{:?}) must be strictly cyan-blue (B > G > R), got {:?}",
+                        x,
+                        y,
+                        p
+                    );
+                    assert!(
+                        p[2].saturating_sub(p[0]) >= 35,
+                        "Angel hologram must not wash out to pale grey-pink, got {:?}",
+                        p
+                    );
+                }
+            }
+        }
+        assert!(
+            lit_face_pixels >= 25,
+            "expected solid lit cyan face pixels at center, got {:?}",
+            lit_face_pixels
+        );
+
+        // 2. Live RGBA video frame with dark background (`[10, 10, 10, 255]`) outside a bright
+        // warm coral-pink inner disc (`[255, 110, 90, 255]`): dark background must cut cleanly to
+        // alpha=0 AND warm pink input must still grade strictly to monochrome electric cyan-blue!
+        let lw = 32usize;
+        let lh = 24usize;
+        let mut live_rgba = vec![0u8; lw * lh * 4];
+        for y in 0..lh {
+            for x in 0..lw {
+                let i = (y * lw + x) * 4;
+                let dx = (x as f64 - 16.0) / 5.5;
+                let dy = (y as f64 - 12.0) / 5.5;
+                if dx * dx + dy * dy <= 1.0 {
+                    live_rgba[i..i + 4].copy_from_slice(&[255, 110, 90, 255]);
+                } else {
+                    live_rgba[i..i + 4].copy_from_slice(&[10, 10, 10, 255]);
+                }
+            }
+        }
+        assert!(state.push_video_frame(lw as u32, lh as u32, live_rgba));
+        let (drew_live, live_px) =
+            render_and_readback(&device, &queue, &mut pass, &state, format, clear);
+        assert!(drew_live);
+
+        // Dark live-video background inside the quad stays untouched (no foggy dot-grid box!).
+        assert_eq!(
+            px(&live_px, 104, 31),
+            bg_ref,
+            "dark background pixels in live video must drop cleanly to transparent"
+        );
+        assert_eq!(
+            px(&live_px, 152, 31),
+            bg_ref,
+            "dark background pixels in live video must drop cleanly to transparent"
+        );
+
+        // Bright warm-pink live-video center grades strictly to electric cyan-blue (`B > G > R`).
+        let live_center = px(&live_px, 128, 31);
+        assert!(
+            live_center[2] > live_center[1] && live_center[1] > live_center[0],
+            "warm coral live video must grade strictly to cyan-blue (B > G > R), got {:?}",
+            live_center
+        );
+        assert!(
+            live_center[2].saturating_sub(live_center[0]) >= 35,
+            "live video cyan grading must prevent pale grey-pink wash, got {:?}",
+            live_center
+        );
 
         let errs = gpu_errors.lock().unwrap();
         assert!(

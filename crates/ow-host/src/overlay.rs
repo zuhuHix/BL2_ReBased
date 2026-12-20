@@ -934,12 +934,15 @@ impl DialogSubtitleView {
 }
 
 /// Builds a translucent bottom-center Borderlands-style speaker + subtitle banner positioned above the
-/// bottom XP bar (lane WB1-FLOATING-DAMAGE-ENEMY-BARS-AND-SUBTITLES; AI-assisted (Antigravity / Gemini 4 Neon);
+/// bottom XP bar (lane WB1-FLOATING-DAMAGE-ENEMY-BARS-AND-SUBTITLES; widened in W6-6 to ~82% viewport
+/// width to match live `ref_angel_live.png`'s single-line span; AI-assisted (Antigravity / Gemini 4 Neon);
 /// **UNVERIFIED** host UI stand-in layout, dimensions, colors, and fade).
 ///
-/// Wraps `subtitle.line` cleanly across up to 2 lines and returns an empty `Vec` when `line.trim().is_empty()`,
+/// Wraps `subtitle.line` cleanly across up to 3 lines (fitting typical ~95-100 char captions on a
+/// single crisp line at 1280x720) and returns an empty `Vec` when `line.trim().is_empty()`,
 /// `remaining_sec <= 0.0` (or non-finite), or either viewport dimension is `0`.
 pub fn rects_dialog_subtitle(width: u32, height: u32, subtitle: &DialogSubtitleView) -> Vec<Rect> {
+    const SUBTITLE_MAX_WIDTH_FRAC: f32 = 0.82;
     let line_trimmed = subtitle.line.trim();
     if width == 0
         || height == 0
@@ -967,7 +970,9 @@ pub fn rects_dialog_subtitle(width: u32, height: u32, subtitle: &DialogSubtitleV
     let pad_y = (8.0 * (scale / 1.6)).max(4.0);
 
     let side_margin = (w * 0.04).clamp(4.0, 24.0).min(w * 0.25);
-    let max_panel_w = (w - side_margin * 2.0).min(860.0).min(w * 0.78).max(1.0);
+    let max_panel_w = (w - side_margin * 2.0)
+        .min(w * SUBTITLE_MAX_WIDTH_FRAC)
+        .max(1.0);
     let inner_max_w = (max_panel_w - pad_x * 2.0).max(char_adv);
     let max_chars = ((inner_max_w + scale) / char_adv).floor().max(1.0) as usize;
 
@@ -1058,13 +1063,13 @@ pub fn rects_dialog_subtitle(width: u32, height: u32, subtitle: &DialogSubtitleV
     if let Some(sp) = speaker_fitted.as_deref() {
         let sp_w = text_width_5x7(sp, speaker_scale);
         let sp_x = x0 + ((x1 - x0) - sp_w) * 0.5;
-        push_bitmap_text(&mut out, sp_x, cy, speaker_scale, sp, speaker_col);
+        push_shadowed_bitmap_text(&mut out, sp_x, cy, speaker_scale, sp, speaker_col);
         cy += speaker_h + line_gap;
     }
     for line in &wrapped {
         let lw = text_width_5x7(line, scale);
         let lx = x0 + ((x1 - x0) - lw) * 0.5;
-        push_bitmap_text(&mut out, lx, cy, scale, line, text_col);
+        push_shadowed_bitmap_text(&mut out, lx, cy, scale, line, text_col);
         cy += line_h + line_gap;
     }
 
@@ -8058,6 +8063,34 @@ mod tests {
         let r_no_sp = rects_dialog_subtitle(1280, 720, &no_speaker);
         assert!(!r_no_sp.is_empty());
         assert_valid_overlay_bounds(&r_no_sp, 1280, 720);
+
+        // Wide ~96-char synthetic caption fits cleanly on ONE single line spanning ~75-82% of
+        // a 1280x720 viewport (matching real BL2's ~80% single-line span in `ref_angel_live.png`).
+        let wide_single = DialogSubtitleView::new(
+            "Synth Speaker",
+            "Signal calibration is almost ready -- keep moving toward the beacon and I will guide your path.",
+            3.0,
+        );
+        assert!(wide_single.line.chars().count() >= 92 && wide_single.line.chars().count() <= 102);
+        let r_wide = rects_dialog_subtitle(1280, 720, &wide_single);
+        assert_valid_overlay_bounds(&r_wide, 1280, 720);
+        let wide_bg = r_wide[0];
+        let wide_w = wide_bg.x1 - wide_bg.x0;
+        let wide_h = wide_bg.y1 - wide_bg.y0;
+        let short_h = bg.y1 - bg.y0;
+        assert!(
+            (wide_h - short_h).abs() < 0.5,
+            "95-char caption must stay on a single line (short_h={short_h:?}, wide_h={wide_h:?})"
+        );
+        assert!(
+            wide_w >= 1280.0 * 0.72 && wide_w <= 1280.0 * 0.83,
+            "single-line wide caption width ({wide_w:?}) should span ~75-82% of 1280 px viewport"
+        );
+        // Dark drop-shadow glyphs are emitted behind the text for crisp readability over bright sky/snow.
+        assert!(
+            r_wide.iter().any(|r| [r.srgb[0], r.srgb[1], r.srgb[2]] == DAMAGE_SHADOW_RGB),
+            "subtitle text must include crisp dark drop shadows"
+        );
     }
 
     fn centroid_of(rects: &[Rect], pred: impl Fn(&Rect) -> bool) -> (f32, f32) {
