@@ -1528,14 +1528,115 @@ fn play_world_live_bullymong_emits_enemy_clip_and_ballistic_thrown_rock_vfx() {
         sim.projectile_world().active_thrown_rock_visuals().is_empty(),
         "enemy-thrown boulders must live in enemy_projectile_world, never in player projectile_world"
     );
-    if let Some(dir) = sim.world_encounters() {
-        for enemy in dir.enemies().values() {
-            assert!(
-                (enemy.hp - enemy.max_hp).abs() < 1e-3,
-                "Bullymong must take zero self/friendly-fire damage from its own rock throw (hp={}, max_hp={})",
-                enemy.hp,
-                enemy.max_hp
-            );
+    let dir = sim
+        .world_encounters()
+        .expect("world encounters must remain active");
+    assert!(
+        !dir.enemies().is_empty(),
+        "test Bullymong must remain alive in world_encounters"
+    );
+    for enemy in dir.enemies().values() {
+        assert!(
+            (enemy.hp - enemy.max_hp).abs() < 1e-3,
+            "Bullymong must take zero self/friendly-fire damage from its own rock throw (hp={}, max_hp={})",
+            enemy.hp,
+            enemy.max_hp
+        );
+    }
+}
+
+/// Regression test: a missed Bullymong boulder that strikes world geometry (`DirectHitEvent` with
+/// `target: None`) outside its splash radius must deal ZERO damage to Maya, and its despawn must
+/// flush an empty `thrown_rocks` slice over `ActionBridge`.
+#[test]
+fn missed_boulder_hitting_world_floor_deals_zero_player_damage() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    use ow_host::movement::mover::{MovementParams, Mover};
+    use ow_host::play::{ActionBridge, PlayStats, PlayWorld};
+    use ow_host::sim::Simulation;
+
+    let world = CollisionWorld::new(vec![box_brush(
+        [-4096.0, -4096.0, -64.0],
+        [4096.0, 4096.0, 0.0],
+    )]);
+    let mover = Mover::spawn(
+        MovementParams::maya(),
+        [0.0, 0.0, 96.0],
+        Rotator::new(0, 0, 0),
+    );
+    let director = WorldEncounterDirector::new(
+        vec![synth_spawn(
+            "missed_boulder_zone",
+            [760.0, 0.0, 76.0],
+            WorldEnemyKind::BullymongAdult,
+        )],
+        99,
+    );
+
+    let bridge = ActionBridge::default();
+    let mut sim = PlayWorld::new(
+        world,
+        mover,
+        None,
+        Rc::new(RefCell::new(PlayStats::default())),
+    )
+    .with_action_bridge(bridge.clone())
+    .with_world_encounters(director);
+
+    let dt = Duration::from_secs_f64(1.0 / 60.0);
+    let initial_hp = sim.host_health();
+    assert!(initial_hp > 0.0, "Maya must start with positive health");
+
+    // Step until the Bullymong launches a ballistic boulder toward Maya's original position.
+    let mut launched = false;
+    for _ in 0..480 {
+        sim.step(&[], dt).expect("PlayWorld step must succeed");
+        let _ = bridge.take_projectile_visuals();
+        if !sim.enemy_projectile_world().active_thrown_rock_visuals().is_empty() {
+            launched = true;
+            break;
         }
     }
+    assert!(launched, "Bullymong must launch a ballistic boulder");
+
+    // Dodge Maya 520 uu sideways (well outside the 110 uu boulder splash radius) so the boulder
+    // strikes the open floor (`TraceTarget::World`, `DirectHitEvent.target == None`).
+    assert!(
+        sim.apply_camera_pose_deg([0.0, 520.0, 160.0, 0.0, 0.0, 0.0]),
+        "dodging Maya sideways must succeed"
+    );
+
+    let mut boulder_cleared = false;
+    let mut saw_empty_rocks_flush = false;
+    for _ in 0..360 {
+        sim.step(&[], dt).expect("PlayWorld step must succeed");
+        let empty_now = sim.enemy_projectile_world().is_empty();
+        if let Some(frame) = bridge.take_projectile_visuals() {
+            if empty_now && frame.thrown_rocks.is_empty() {
+                saw_empty_rocks_flush = true;
+            }
+        }
+        if empty_now {
+            boulder_cleared = true;
+            break;
+        }
+    }
+
+    assert!(
+        boulder_cleared,
+        "missed ballistic boulder must impact the world floor and despawn"
+    );
+    assert!(
+        saw_empty_rocks_flush,
+        "PlayWorld must flush an empty thrown_rocks slice over ActionBridge once the boulder clears"
+    );
+    assert!(
+        (sim.host_health() - initial_hp).abs() < 1e-3,
+        "missed boulder hitting world geometry outside splash radius must deal 0 damage to Maya (got hp={}, expected {})",
+        sim.host_health(),
+        initial_hp
+    );
 }

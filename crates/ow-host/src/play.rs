@@ -796,6 +796,10 @@ pub struct PlayWorld {
     projectile_damage_log: Vec<ProjectileDamageEvent>,
     /// Most recent tick's active projectile render samples (accessible headlessly and published to [`PlayDrawer`]).
     last_projectile_samples: Vec<ProjectileRenderSample>,
+    /// True when the previous tick published at least one live enemy-thrown rock so the next
+    /// tick flushes an empty `thrown_rocks` slice over [`ActionBridge`] if the last rock despawns
+    /// without an explosion.
+    last_thrown_rocks_non_empty: bool,
     /// Most recent frame's projectile explosion VFX events (accessible headlessly and published to [`PlayDrawer`]).
     last_projectile_explosions: Vec<ExplosionVfxEvent>,
     /// Interactive Sanctuary Fire Mission controller (lane SL3, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
@@ -1559,6 +1563,7 @@ impl PlayWorld {
             pending_vm_projectile_hits: Vec::new(),
             projectile_damage_log: Vec::new(),
             last_projectile_samples: Vec::new(),
+            last_thrown_rocks_non_empty: false,
             last_projectile_explosions: Vec::new(),
             sanctuary_mission: None,
             sanctuary_mission_synced_rev: 0,
@@ -12224,7 +12229,10 @@ impl Simulation for PlayWorld {
                 bridge.set_vendor_details(None);
                 bridge.set_vendor_thumbs(None);
             }
-            if !frame_projectile_visuals.is_empty() || !self.last_projectile_samples.is_empty() {
+            if !frame_projectile_visuals.is_empty()
+                || !self.last_projectile_samples.is_empty()
+                || self.last_thrown_rocks_non_empty
+            {
                 bridge.push_projectile_visuals(frame_projectile_visuals.clone());
             }
             if !drained_wave5_vfx.is_empty() {
@@ -12263,6 +12271,7 @@ impl Simulation for PlayWorld {
         };
         self.last_status_menu_actions = frame_status_menu_actions;
         self.last_projectile_samples = frame_projectile_visuals.samples;
+        self.last_thrown_rocks_non_empty = !frame_projectile_visuals.thrown_rocks.is_empty();
         self.last_projectile_explosions = frame_projectile_visuals.explosions;
         self.sync_sanctuary_range_snapshots();
         if self.loadout.is_some() {

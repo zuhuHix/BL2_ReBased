@@ -2190,13 +2190,22 @@ impl PlayWorld {
                 &player_target,
                 &mut self.loadout_rng,
             );
+            let mut direct_hit_ids: Vec<u64> = Vec::new();
             for dh in &rock_rep.direct_hits {
-                if dh.damage.is_finite() && dh.damage > 0.0 {
+                if dh.target == Some(self.target_registry.player_obj)
+                    && dh.damage.is_finite()
+                    && dh.damage > 0.0
+                {
+                    direct_hit_ids.push(dh.projectile_id);
                     hits_to_apply.push((dh.damage as f32, dh.point));
                 }
             }
             for sh in &rock_rep.splash_hits {
-                if sh.damage.is_finite() && sh.damage > 0.0 {
+                if sh.target == self.target_registry.player_obj
+                    && !direct_hit_ids.contains(&sh.projectile_id)
+                    && sh.damage.is_finite()
+                    && sh.damage > 0.0
+                {
                     hits_to_apply.push((sh.damage as f32, sh.origin));
                 }
             }
