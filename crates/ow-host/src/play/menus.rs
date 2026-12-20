@@ -1147,17 +1147,34 @@ impl PlayWorld {
                         }
                         inventory_mutated = true;
                     } else {
-                        // Legacy save with empty `weapons`: preserve starter loadout, apply active slot.
-                        let target_slot = usize::from(normalized.world.active_weapon_slot);
-                        if let Some(loadout) = self.loadout.as_mut()
-                            && target_slot < loadout.len()
-                        {
-                            loadout.select_key((target_slot + 1) as u8);
-                            if let Some(slot) = loadout.active_slot() {
-                                self.gun = slot.gun.clone();
-                                self.pending_gun_swap = Some(slot.gun.clone());
+                        // Legacy save with empty `weapons`: preserve starter loadout on non-opening
+                        // maps, but keep pre-gun Windshear Waste strictly unarmed (0 weapons).
+                        let is_unarmed_windshear = !normalized.campaign.is_default_empty()
+                            && normalized.campaign.chapter
+                                == ow_save::CampaignChapter::WindshearWaste
+                            && !normalized
+                                .campaign
+                                .has_story_flag(ow_save::campaign::FLAG_FIRST_GUN_LOOTED)
+                            && !normalized
+                                .campaign
+                                .has_story_flag(crate::early_campaign::FLAG_GOT_FIRST_GUN);
+                        if is_unarmed_windshear {
+                            self.loadout = None;
+                            self.pending_gun_swap = None;
+                            self.inventory.backpack.retain(|item| !item.is_weapon());
+                            inventory_mutated = true;
+                        } else {
+                            let target_slot = usize::from(normalized.world.active_weapon_slot);
+                            if let Some(loadout) = self.loadout.as_mut()
+                                && target_slot < loadout.len()
+                            {
+                                loadout.select_key((target_slot + 1) as u8);
+                                if let Some(slot) = loadout.active_slot() {
+                                    self.gun = slot.gun.clone();
+                                    self.pending_gun_swap = Some(slot.gun.clone());
+                                }
+                                self.sync_ads_weapon_optic();
                             }
-                            self.sync_ads_weapon_optic();
                         }
                     }
 
@@ -1343,7 +1360,26 @@ impl PlayWorld {
         // - A fresh opening New Game handoff from `Menumap_P` -> `Glacial_P` keeps Chapter 1's Lv 1
         //   profile (`90 HP`, `0` shield, `0/0` grenades, `$0`, `0` Eridium).
         // - Any progressed / continued save clears `campaign_start_profile` and restores
-        //   level-scaled vitals while preserving restored equipped shields & grenade SDU caps.
+        //   level-scaled vitals while keeping `host_shield == 0.0` whenever no shield is equipped
+        //   in `inventory.equipped_gear[Shield]` (only synthetic legacy empty-gear Sanctuary saves
+        //   with no `ammo_pools` and no `OWHD` extension retain `PLAY_FALLBACK_SHIELD`).
+        let target_map_for_shield = if !normalized.campaign.current_map.trim().is_empty() {
+            normalized.campaign.current_map.as_str()
+        } else if !normalized.world.last_map_name.trim().is_empty() {
+            normalized.world.last_map_name.as_str()
+        } else {
+            self.map_label.as_str()
+        };
+        let is_glacial_target = normalized.campaign.chapter
+            == ow_save::CampaignChapter::WindshearWaste
+            || (normalized.campaign.chapter != ow_save::CampaignChapter::Sanctuary
+                && !crate::loadout::CampaignStartProfile::for_map(target_map_for_shield)
+                    .equip_starter_shield);
+        let is_legacy_sanctuary_empty_gear = normalized.gear.is_empty()
+            && normalized.ammo_pools.is_empty()
+            && normalized.campaign.chapter == ow_save::CampaignChapter::Sanctuary
+            && !normalized.has_host_detail_extension()
+            && !is_glacial_target;
         let is_fresh_new_game_opening = normalized.character.level <= 1
             && normalized.character.experience == 0
             && normalized.wallet.money == 0
@@ -1358,6 +1394,9 @@ impl PlayWorld {
         if is_fresh_new_game_opening {
             let opening_profile =
                 crate::loadout::CampaignStartProfile::for_map(NEW_GAME_OPENING_MAP_NAME);
+            self.inventory.clear_for_new_game(&opening_profile);
+            self.loadout = None;
+            self.pending_gun_swap = None;
             self.apply_campaign_start_profile(&opening_profile);
         } else if had_campaign_profile {
             self.campaign_start_profile = None;
@@ -1370,7 +1409,7 @@ impl PlayWorld {
                 self.last_equipped_shield_id = None;
                 self.sync_equipped_shield_base_stats(true);
                 self.recompute_equipped_gear_stats(true);
-            } else if normalized.gear.is_empty() {
+            } else if is_legacy_sanctuary_empty_gear {
                 self.host_base_max_shield = crate::hud_movie::PLAY_FALLBACK_SHIELD;
                 let restored_shield = (self.host_base_max_shield
                     * self.live_skill_mods.shield_capacity_multiplier())
@@ -1380,46 +1419,51 @@ impl PlayWorld {
                 self.sync_equipped_shield_base_stats(true);
                 self.recompute_equipped_gear_stats(true);
             } else {
+                self.last_equipped_shield_id = None;
                 self.host_base_max_shield = 0.0;
                 self.host_max_shield = 0.0;
                 self.host_shield = 0.0;
                 self.host_shield_delay_timer = 0.0;
                 self.recompute_equipped_gear_stats(true);
             }
-            // Preserve restored grenade SDU capacity & count instead of overwriting with
-            // `PLAY_FALLBACK_GRENADES` (lane WA-10).
+            // Preserve restored grenade SDU capacity & count (including `0/0` in early Glacial_P)
+            // instead of overwriting with `PLAY_FALLBACK_GRENADES` (lane WA-10 / FIX-PLAYTEST-1).
             match restored_grenade_state {
-                Some((cur, max, sdu_level)) if max > 0 || sdu_level > 0 => {
-                    let sdu_cap = self
-                        .black_market
-                        .row(BlackMarketSduKind::Grenade)
-                        .map_or(crate::hud_movie::PLAY_FALLBACK_GRENADES, |r| {
-                            r.current_capacity
-                        });
-                    let gear_bonus =
-                        u32::from(self.equipped_gear_stats.grenade.max_grenades_bonus);
+                Some((cur, max, sdu_level)) => {
                     let eff_max = if sdu_level > 0 {
+                        let sdu_cap = self
+                            .black_market
+                            .row(BlackMarketSduKind::Grenade)
+                            .map_or(crate::hud_movie::PLAY_FALLBACK_GRENADES, |r| {
+                                r.current_capacity
+                            });
+                        let gear_bonus =
+                            u32::from(self.equipped_gear_stats.grenade.max_grenades_bonus);
                         max.max(sdu_cap.saturating_add(gear_bonus)).clamp(1, 30)
                     } else {
-                        max.clamp(1, 30)
+                        max.min(30)
                     };
                     let eff_cur = cur.min(eff_max);
                     self.grenade_max = eff_max;
                     self.grenade_count = eff_cur;
                     self.inventory.set_grenades(
                         i32::try_from(eff_cur).unwrap_or(0),
-                        i32::try_from(eff_max).unwrap_or(3),
+                        i32::try_from(eff_max).unwrap_or(0),
                     );
                 }
-                _ => {
+                None => {
                     let gear_bonus =
                         u32::from(self.equipped_gear_stats.grenade.max_grenades_bonus);
-                    let default_grenades = crate::hud_movie::PLAY_FALLBACK_GRENADES
-                        .saturating_add(gear_bonus)
-                        .clamp(1, 30);
+                    let default_grenades = if is_glacial_target && gear_bonus == 0 {
+                        0
+                    } else {
+                        crate::hud_movie::PLAY_FALLBACK_GRENADES
+                            .saturating_add(gear_bonus)
+                            .clamp(1, 30)
+                    };
                     self.grenade_max = default_grenades;
                     self.grenade_count = default_grenades;
-                    let g_i32 = i32::try_from(default_grenades).unwrap_or(3);
+                    let g_i32 = i32::try_from(default_grenades).unwrap_or(0);
                     self.inventory.set_grenades(g_i32, g_i32);
                 }
             }
@@ -1429,6 +1473,18 @@ impl PlayWorld {
                 hud.shield = Some(self.host_shield);
                 hud.max_shield = Some(self.host_max_shield);
                 hud.exp_level = Some(self.player_level as i32);
+            }
+        } else if self.inventory.equipped_gear[GearSlotKind::Shield.index()].is_none()
+            && !is_legacy_sanctuary_empty_gear
+        {
+            self.last_equipped_shield_id = None;
+            self.host_base_max_shield = 0.0;
+            self.host_max_shield = 0.0;
+            self.host_shield = 0.0;
+            self.host_shield_delay_timer = 0.0;
+            if let Some(hud) = self.last_hud.as_mut() {
+                hud.shield = Some(0.0);
+                hud.max_shield = Some(0.0);
             }
         }
     }
@@ -1622,11 +1678,8 @@ impl PlayWorld {
                     let drained = self.campaign_missions.drain_dialog_toasts();
                     let display = drained.last().cloned().unwrap_or(toast);
                     self.push_audio_cue(PlayAudioCue::MissionAccept);
-                    self.set_dialog_subtitle(
-                        marker.npc_name,
-                        display.clone(),
-                        Self::DIALOG_SUBTITLE_DURATION_SEC,
-                    );
+                    let sub_dur = Self::dialog_subtitle_duration_sec(&display, None);
+                    self.set_dialog_subtitle(marker.npc_name, display.clone(), sub_dur);
                     self.set_status_toast(display);
                     return true;
                 }
@@ -1646,11 +1699,8 @@ impl PlayWorld {
                         )
                     });
                     self.push_audio_cue(PlayAudioCue::MissionComplete);
-                    self.set_dialog_subtitle(
-                        marker.npc_name,
-                        display.clone(),
-                        Self::DIALOG_SUBTITLE_DURATION_SEC,
-                    );
+                    let sub_dur = Self::dialog_subtitle_duration_sec(&display, None);
+                    self.set_dialog_subtitle(marker.npc_name, display.clone(), sub_dur);
                     self.set_status_toast(display);
                     return true;
                 }
@@ -2333,8 +2383,8 @@ impl PlayWorld {
             PauseMenuAction::QuitToDesktop => {
                 self.pause_menu.open = false;
                 self.pause_menu.status_note = None;
-                let save = self.export_host_save(self.save_slot_id.unwrap_or(0), &self.map_label);
                 if !is_front_end_menu_map(&self.map_label) {
+                    let save = self.export_host_save(self.save_slot_id.unwrap_or(0), &self.map_label);
                     // Real BL2 lifecycle: Pause `SAVE & QUIT` during live gameplay saves progress on
                     // the current gameplay map and transitions back to the live 3D `Menumap` Main Menu
                     // (lane UNIFIED-BOOT, AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED).
@@ -2360,8 +2410,6 @@ impl PlayWorld {
                         bridge.set_session_save(save);
                         bridge.set_map_transition(req);
                     }
-                } else if let Some(bridge) = self.action_bridge.as_ref() {
-                    bridge.set_session_save(save);
                 }
                 self.quit_requested = true;
             }
@@ -2469,6 +2517,10 @@ impl PlayWorld {
                 self.select_vault_hunter(class);
                 self.saved_campaign_state = Some(CampaignSaveState::new_game_opening());
                 self.pause_menu.class_icon = Some(class.player_list_class_icon_url().to_string());
+                self.saved_skill_allocations.clear();
+                self.saved_sanctuary_mission_state = None;
+                self.saved_play_time_offset_sec = 0.0;
+                self.player_experience = 0;
                 if is_front_end_menu_map(&self.map_label) {
                     // Boot straight into Windshear Waste (`Glacial_P`), falling back to
                     // `DEFAULT_LIVE_PLAY_MAP_NAME` ONLY if `cooked_dir` is attached AND
@@ -2490,17 +2542,41 @@ impl PlayWorld {
                     } else {
                         NEW_GAME_OPENING_MAP_NAME.to_string()
                     };
-                    self.player_experience = 0;
                     let opening_profile =
                         crate::loadout::CampaignStartProfile::for_map(&target_map);
+                    // Discard any prior sandbox loadout, gear, shield, or backpack items so
+                    // `Menumap` -> `NEW GAME` -> `Glacial_P` writes a clean Lv 1 unarmed save.
+                    self.loadout = None;
+                    self.pending_gun_swap = None;
+                    self.inventory.clear_for_new_game(&opening_profile);
+                    self.last_equipped_shield_id = None;
+                    self.host_base_max_shield = 0.0;
+                    self.host_max_shield = 0.0;
+                    self.host_shield = 0.0;
+                    self.host_shield_delay_timer = 0.0;
+                    self.visited_teleporters = vec![target_map.clone()];
+                    self.last_travel_station = target_map.clone();
                     self.apply_campaign_start_profile(&opening_profile);
+                    self.recompute_equipped_gear_stats(false);
                     self.trigger_menumap_live_transition(target_map);
                     return;
                 }
-                self.player_experience = 0;
                 let current_profile =
                     crate::loadout::CampaignStartProfile::for_map(&self.map_label);
+                if current_profile.starts_unarmed || !current_profile.equip_starter_shield {
+                    self.loadout = None;
+                    self.pending_gun_swap = None;
+                    self.inventory.clear_for_new_game(&current_profile);
+                    self.last_equipped_shield_id = None;
+                    self.host_base_max_shield = 0.0;
+                    self.host_max_shield = 0.0;
+                    self.host_shield = 0.0;
+                    self.host_shield_delay_timer = 0.0;
+                }
+                self.visited_teleporters = vec![self.map_label.clone()];
+                self.last_travel_station = self.map_label.clone();
                 self.apply_campaign_start_profile(&current_profile);
+                self.recompute_equipped_gear_stats(false);
                 if is_early_campaign_story_map(&self.map_label) {
                     self.rebuild_early_campaign_for_current_map();
                 }

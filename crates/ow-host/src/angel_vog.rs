@@ -813,7 +813,8 @@ struct AngelVogUniform {
     // x = dot_grid_cols (84.0), y = dot_grid_rows (63.0), z = square_cell_fill (0.74),
     // w = core_white_boost (0.38)
     led_params: vec4<f32>,
-    // x = brightness (1.0), y = alpha_scale (1.0), z = reserved, w = reserved
+    // x = brightness (1.0), y = alpha_scale (1.0), z = flipbook_frame_count (1.0 or 6.0),
+    // w = flipbook_frame_pos (0.0..frame_count)
     live_scale: vec4<f32>,
 };
 
@@ -859,6 +860,25 @@ fn lin_to_srgb_ch(c: f32) -> f32 {
     return 1.055 * pow(max(v, 1e-6), 1.0 / 2.4) - 0.055;
 }
 
+fn sample_portrait_video(uv: vec2<f32>, frame_count: f32, frame_pos: f32) -> vec4<f32> {
+    if (frame_count <= 1.5) {
+        return textureSample(video_tex, clamp_sampler, uv);
+    }
+    let fc = floor(frame_count + 0.5);
+    let wrapped = frame_pos - floor(frame_pos / fc) * fc;
+    let f0 = floor(wrapped);
+    let f1 = select(f0 + 1.0, 0.0, f0 + 1.0 >= fc);
+    let blend = smoothstep(0.18, 0.82, fract(wrapped));
+    let ux = clamp(uv.x, 0.004, 0.996);
+    let uv0 = vec2<f32>((f0 + ux) / fc, uv.y);
+    let uv1 = vec2<f32>((f1 + ux) / fc, uv.y);
+    return mix(
+        textureSample(video_tex, clamp_sampler, uv0),
+        textureSample(video_tex, clamp_sampler, uv1),
+        blend,
+    );
+}
+
 fn eval_angel_vog(uv: vec2<f32>) -> vec4<f32> {
     let t = u.view_time.w;
     let static_amt = clamp(u.fx_params.x, 0.0, 2.0);
@@ -872,6 +892,8 @@ fn eval_angel_vog(uv: vec2<f32>) -> vec4<f32> {
     let core_white_boost = clamp(u.led_params.w, 0.0, 1.5);
     let brightness = clamp(u.live_scale.x, 0.1, 4.0);
     let alpha_scale = clamp(u.live_scale.y, 0.0, 2.0);
+    let flipbook_frames = max(u.live_scale.z, 1.0);
+    let flipbook_pos = max(u.live_scale.w, 0.0);
 
     // 1. Sample cooked `Echo_Masks` (`R` = inner oval portrait mask) and dual-scrolling
     // `electric_light` (`VOG_static` / `Lilith_Ethereal`) layers.
@@ -889,30 +911,34 @@ fn eval_angel_vog(uv: vec2<f32>) -> vec4<f32> {
     let s1 = textureSample(static_tex, wrap_sampler, static_uv_a);
     let s2 = textureSample(static_tex, wrap_sampler, static_uv_b);
 
-    // Subtle horizontal holographic jitter driven by `electric_light` surges (never tears face).
+    // Subtle horizontal holographic jitter driven by `electric_light` surges (never tears face),
+    // plus subtle organic speaking head-sway when animating the 6-frame `Tex_StaticAngelMonitor` flipbook.
     let jitter_pulse = smoothstep(0.82, 0.99, s1.b * s2.b);
     let jitter_x = (s1.r - 0.5) * 0.010 * static_amt * jitter_pulse;
-    let base_uv = clamp(vec2<f32>(uv.x + jitter_x, uv.y), vec2<f32>(0.0), vec2<f32>(1.0));
+    let sway_amp = select(0.0, 1.0, flipbook_frames > 1.5);
+    let sway_x = sin(t * 1.85) * 0.013 * sway_amp;
+    let sway_y = cos(t * 2.40) * 0.008 * sway_amp;
+    let base_uv = clamp(vec2<f32>(uv.x + jitter_x + sway_x, uv.y + sway_y), vec2<f32>(0.0), vec2<f32>(1.0));
 
     // 2. Sample portrait / live video luminance cleanly (strictly monochrome -> zero warm/pink
     // skin-tone bleed; `sqrt(max(..., 0.0))` converts linear sRGB fetch to perceptual brightness
     // with zero WGSL `pow(0.0, y)` hazard).
-    let vid = textureSample(video_tex, clamp_sampler, base_uv);
+    let vid = sample_portrait_video(base_uv, flipbook_frames, flipbook_pos);
     let lin_luma = clamp(dot(vid.rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
     let luma = sqrt(max(lin_luma, 0.0));
 
     // Cell-quantized luminance for crisp per-LED pixel uniformity inside the square LED matrix.
     let grid_dims = vec2<f32>(grid_cols, grid_rows);
     let cell_uv = clamp((floor(base_uv * grid_dims) + vec2<f32>(0.5, 0.5)) / grid_dims, vec2<f32>(0.0), vec2<f32>(1.0));
-    let vid_cell = textureSample(video_tex, clamp_sampler, cell_uv);
+    let vid_cell = sample_portrait_video(cell_uv, flipbook_frames, flipbook_pos);
     let cell_luma = sqrt(max(clamp(dot(vid_cell.rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, 1.0), 0.0));
     let led_luma = mix(luma, cell_luma, 0.65);
 
     // Subtle horizontal edge luminance gradient for crisp holographic contour shimmer (monochrome).
     let uv_l = clamp(base_uv - vec2<f32>(chroma_uv, 0.0), vec2<f32>(0.0), vec2<f32>(1.0));
     let uv_r = clamp(base_uv + vec2<f32>(chroma_uv, 0.0), vec2<f32>(0.0), vec2<f32>(1.0));
-    let vid_l = textureSample(video_tex, clamp_sampler, uv_l);
-    let vid_r = textureSample(video_tex, clamp_sampler, uv_r);
+    let vid_l = sample_portrait_video(uv_l, flipbook_frames, flipbook_pos);
+    let vid_r = sample_portrait_video(uv_r, flipbook_frames, flipbook_pos);
     let luma_l = sqrt(max(clamp(dot(vid_l.rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, 1.0), 0.0));
     let luma_r = sqrt(max(clamp(dot(vid_r.rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, 1.0), 0.0));
     let chroma_edge = abs(luma_r - luma_l);
@@ -1209,17 +1235,24 @@ fn is_packed_angel_monitor_atlas(mon: &DecodedVogTexture) -> bool {
     border_avg >= 140 && inner_min <= 115
 }
 
-/// Unpacks one seamless monochrome portrait frame (`G` channel, top `w x (h/2)` panel) from the
-/// 2-row x 3-channel `Tex_StaticAngelMonitor` flipbook atlas into a `4:3` RGBA8 buffer (`RGB` =
-/// monochrome luminance, `A` = tight exterior-keyed head/hair/neck silhouette matte with smooth
-/// crown dome and bottom neck feathering; **UNVERIFIED** host image-processing calibration).
-fn unpack_packed_angel_monitor_atlas(mon: &DecodedVogTexture) -> (u32, u32, Vec<u8>) {
+/// Unpacks one seamless monochrome portrait frame (`row_idx` in `0..2`, `channel_idx` in `0..3` for
+/// `R`/`G`/`B`) from the 2-row x 3-channel `Tex_StaticAngelMonitor` flipbook atlas into a `4:3`
+/// RGBA8 buffer (`RGB` = monochrome luminance, `A` = tight exterior-keyed head/hair/neck silhouette
+/// matte with smooth crown dome and bottom neck feathering; **UNVERIFIED** host calibration).
+fn unpack_packed_angel_monitor_frame(
+    mon: &DecodedVogTexture,
+    row_idx: usize,
+    channel_idx: usize,
+) -> (u32, u32, Vec<u8>) {
     let w = mon.width as usize;
     let h = (mon.height / 2) as usize;
+    let y_base = (row_idx.min(1)) * h;
+    let ch = channel_idx.min(2);
     let mut raw = vec![0.0_f64; w * h];
     for y in 0..h {
+        let src_y = y_base + y;
         for x in 0..w {
-            raw[y * w + x] = f64::from(mon.rgba[(y * w + x) * 4 + 1]) / 255.0;
+            raw[y * w + x] = f64::from(mon.rgba[(src_y * w + x) * 4 + ch]) / 255.0;
         }
     }
 
@@ -1301,15 +1334,24 @@ fn unpack_packed_angel_monitor_atlas(mon: &DecodedVogTexture) -> (u32, u32, Vec<
         (nx as f64 - face_cx).abs() <= rx
     };
 
-    // 3. Exterior bright studio backdrop flood-fill seeded along left & right frame borders.
+    // 3. Exterior bright studio backdrop flood-fill seeded along left, right, and outer top
+    // frame borders (so row-1 frames never leave upper-corner DXT1 artifacts un-keyed).
     let mut is_bg = vec![false; w * h];
-    let mut queue: VecDeque<(usize, usize)> = VecDeque::with_capacity(h * 4);
+    let mut queue: VecDeque<(usize, usize)> = VecDeque::with_capacity(h * 4 + w);
     for y in 0..h {
         for x in [0usize, 1, w.saturating_sub(2), w.saturating_sub(1)] {
             if x < w && !is_bg[y * w + x] {
                 is_bg[y * w + x] = true;
                 queue.push_back((x, y));
             }
+        }
+    }
+    let top_hair_l = (cx_head - half_head_w * 1.15).clamp(0.0, (w - 1) as f64) as usize;
+    let top_hair_r = (cx_head + half_head_w * 1.15).clamp(0.0, (w - 1) as f64) as usize;
+    for x in 0..w {
+        if (x < top_hair_l || x > top_hair_r) && sm[x] >= 0.56 && !is_bg[x] {
+            is_bg[x] = true;
+            queue.push_back((x, 0));
         }
     }
     let lower_jaw_y = (h * 15) / 32;
@@ -1543,17 +1585,107 @@ fn unpack_packed_angel_monitor_atlas(mon: &DecodedVogTexture) -> (u32, u32, Vec<
     (out_w as u32, out_h as u32, out)
 }
 
+/// Returns `true` when panel `(row_idx, channel_idx)` of a packed `Tex_StaticAngelMonitor` atlas
+/// contains a valid bright-backdrop monochrome portrait (bright left/right studio margins and
+/// darker interior portrait features, filtering out unpopulated/noise channels in single-channel
+/// test fixtures).
+fn is_valid_atlas_portrait_channel(
+    mon: &DecodedVogTexture,
+    row_idx: usize,
+    channel_idx: usize,
+) -> bool {
+    let w = mon.width as usize;
+    let half_h = (mon.height / 2) as usize;
+    let y_base = (row_idx.min(1)) * half_h;
+    let ch = channel_idx.min(2);
+    let border_w = (w / 16).max(2);
+    let mut border_sum: u64 = 0;
+    let mut border_cnt: u64 = 0;
+    let mut inner_min: u8 = 255;
+    let mut inner_max: u8 = 0;
+    for row in 0..half_h {
+        let src_y = y_base + row;
+        for col in 0..w {
+            let v = mon.rgba[(src_y * w + col) * 4 + ch];
+            if col < border_w || col >= w - border_w {
+                border_sum += u64::from(v);
+                border_cnt += 1;
+            } else if col >= w / 4 && col < (w * 3) / 4 {
+                inner_min = inner_min.min(v);
+                inner_max = inner_max.max(v);
+            }
+        }
+    }
+    let border_avg = border_sum / border_cnt.max(1);
+    border_avg >= 90 && inner_min <= 135 && inner_max.saturating_sub(inner_min) >= 24
+}
+
+/// Unpacks all valid monochrome portrait frames (`2 rows x 3 channels: G, R, B`) from
+/// Borderlands 2's `Tex_StaticAngelMonitor` flipbook atlas into `4:3` RGBA8 frames with exterior
+/// silhouette alpha mattes. Frame `0` is `(row=0, G)` so `t = 0.0` always opens on the canonical
+/// centered portrait while advancing cleanly across all populated frames (all 6 on real cooked
+/// `Tex_StaticAngelMonitor`). Returns `None` if `mon` does not match the packed atlas signature.
+pub fn unpack_all_angel_monitor_frames(
+    mon: &DecodedVogTexture,
+) -> Option<Vec<(u32, u32, Vec<u8>)>> {
+    if !is_packed_angel_monitor_atlas(mon) {
+        return None;
+    }
+    let mut frames = Vec::with_capacity(6);
+    for (row, ch) in [(0, 1), (0, 0), (0, 2), (1, 1), (1, 0), (1, 2)] {
+        if is_valid_atlas_portrait_channel(mon, row, ch) {
+            frames.push(unpack_packed_angel_monitor_frame(mon, row, ch));
+        }
+    }
+    if frames.is_empty() {
+        frames.push(unpack_packed_angel_monitor_frame(mon, 0, 1));
+    }
+    Some(frames)
+}
+
+/// Computes the continuous flipbook animation frame cursor (`0.0..frame_count`) for `phase_sec`,
+/// advancing at natural speaking cadence (~`4.6 fps` with subtle phrase rhythm modulation) across
+/// all unpacked `Tex_StaticAngelMonitor` frames (**UNVERIFIED** host calibration).
+pub fn flipbook_frame_cursor(phase_sec: f32, frame_count: u32) -> f32 {
+    if frame_count <= 1 || !phase_sec.is_finite() {
+        return 0.0;
+    }
+    let t = phase_sec.max(0.0);
+    let cadence = t * 4.6 + 0.35 * (sin_f64(f64::from(t) * 2.1) as f32);
+    cadence.rem_euclid(frame_count as f32)
+}
+
 /// Prepares `Tex_StaticAngelMonitor` (or synthetic monitor fallback) for GPU upload.
 ///
-/// Returns `(width, height, rgba, has_prekeyed_alpha)`. When `mon` matches the 2-row x 3-channel
-/// packed monitor atlas signature, unpacks one seamless `4:3` monochrome silhouette portrait;
-/// otherwise uploads `mon` directly without altering synthetic/custom fixtures.
-fn prepare_fallback_monitor_rgba(mon: &DecodedVogTexture) -> (u32, u32, Vec<u8>, bool) {
-    if is_packed_angel_monitor_atlas(mon) {
-        let (w, h, rgba) = unpack_packed_angel_monitor_atlas(mon);
-        (w, h, rgba, true)
+/// Returns `(width, height, rgba, has_prekeyed_alpha, frame_count)`. When `mon` matches the
+/// 2-row x 3-channel packed monitor atlas signature, unpacks all valid `4:3` monochrome
+/// silhouette portrait frames (all 6 on cooked `Tex_StaticAngelMonitor`) and packs them into a
+/// seamless horizontal flipbook strip so Angel visibly animates on UHD Bink 2 (`KB2j`) installs;
+/// otherwise uploads `mon` directly (`frame_count = 1`) without altering synthetic/custom fixtures.
+fn prepare_fallback_monitor_rgba(mon: &DecodedVogTexture) -> (u32, u32, Vec<u8>, bool, u32) {
+    if let Some(frames) = unpack_all_angel_monitor_frames(mon)
+        && let Some(&(fw, fh, _)) = frames.first()
+        && !frames.is_empty()
+    {
+        let frame_count = frames.len() as u32;
+        if frame_count == 1 {
+            let (w, h, rgba) = frames.into_iter().next().unwrap();
+            return (w, h, rgba, true, 1);
+        }
+        let strip_w = fw * frame_count;
+        let mut strip = vec![0u8; (strip_w * fh * 4) as usize];
+        for (fi, &(_, _, ref rgba)) in frames.iter().enumerate() {
+            let x_off = fi * (fw as usize);
+            for y in 0..(fh as usize) {
+                let src_row = y * (fw as usize) * 4;
+                let dst_row = (y * (strip_w as usize) + x_off) * 4;
+                strip[dst_row..dst_row + (fw as usize) * 4]
+                    .copy_from_slice(&rgba[src_row..src_row + (fw as usize) * 4]);
+            }
+        }
+        (strip_w, fh, strip, true, frame_count)
     } else {
-        (mon.width, mon.height, mon.rgba.clone(), false)
+        (mon.width, mon.height, mon.rgba.clone(), false, 1)
     }
 }
 
@@ -1603,6 +1735,7 @@ pub struct AngelVogPass {
     static_view: wgpu::TextureView,
     has_cooked_monitor_fallback: bool,
     fallback_has_prekeyed_alpha: bool,
+    fallback_frame_count: u32,
     live_overrides: AngelVogLiveOverrides,
 }
 
@@ -1754,8 +1887,9 @@ impl AngelVogPass {
             fallback_video_view,
             has_cooked_monitor_fallback,
             fallback_has_prekeyed_alpha,
+            fallback_frame_count,
         ) = if let Some(mon) = assets.and_then(|a| a.static_angel_monitor.as_ref()) {
-            let (fw, fh, frgba, prekeyed) = prepare_fallback_monitor_rgba(mon);
+            let (fw, fh, frgba, prekeyed, frame_count) = prepare_fallback_monitor_rgba(mon);
             let (t, v) = upload_rgba_texture(
                 device,
                 queue,
@@ -1765,7 +1899,7 @@ impl AngelVogPass {
                 &frgba,
                 wgpu::TextureFormat::Rgba8UnormSrgb,
             );
-            (t, v, true, prekeyed)
+            (t, v, true, prekeyed, frame_count)
         } else {
             let rgba = build_procedural_portrait_rgba(48, 36);
             let (t, v) = upload_rgba_texture(
@@ -1777,7 +1911,7 @@ impl AngelVogPass {
                 &rgba,
                 wgpu::TextureFormat::Rgba8UnormSrgb,
             );
-            (t, v, false, true)
+            (t, v, false, true, 1)
         };
 
         let (mask_tex, mask_view) = if let Some(a) = assets {
@@ -1850,6 +1984,7 @@ impl AngelVogPass {
             static_view,
             has_cooked_monitor_fallback,
             fallback_has_prekeyed_alpha,
+            fallback_frame_count,
             live_overrides: AngelVogLiveOverrides::default(),
         }
     }
@@ -1894,7 +2029,7 @@ impl AngelVogPass {
         self.static_view = static_view;
 
         if let Some(mon) = assets.static_angel_monitor.as_ref() {
-            let (fw, fh, frgba, prekeyed) = prepare_fallback_monitor_rgba(mon);
+            let (fw, fh, frgba, prekeyed, frame_count) = prepare_fallback_monitor_rgba(mon);
             let (tex, view) = upload_rgba_texture(
                 device,
                 queue,
@@ -1908,6 +2043,7 @@ impl AngelVogPass {
             self.fallback_video_view = view;
             self.has_cooked_monitor_fallback = true;
             self.fallback_has_prekeyed_alpha = prekeyed;
+            self.fallback_frame_count = frame_count;
         }
 
         let active_video_view = if self.bound_live_generation.is_some()
@@ -1943,6 +2079,12 @@ impl AngelVogPass {
     /// Returns `true` when cooked `Prop_Electronics.Textures.Tex_StaticAngelMonitor` was uploaded.
     pub fn has_cooked_monitor_fallback(&self) -> bool {
         self.has_cooked_monitor_fallback
+    }
+
+    /// Number of animation frames unpacked into the fallback portrait texture (`6` when cooked
+    /// `Tex_StaticAngelMonitor` 2x3 flipbook atlas was unpacked, `1` for single-frame fixtures).
+    pub fn fallback_frame_count(&self) -> u32 {
+        self.fallback_frame_count
     }
 
     /// Synchronizes the GPU video texture slot with `state.live_video_frame()`, reusing the
@@ -2078,6 +2220,12 @@ impl AngelVogPass {
         let (brightness, dot_grid_cols, square_cell_fill, core_white_boost, alpha_scale) =
             self.live_overrides.resolve();
         let dot_grid_rows = (dot_grid_cols * 0.75).clamp(12.0, 192.0);
+        let (flipbook_count, flipbook_pos) = if state.has_live_video_frame() {
+            (1.0_f32, 0.0_f32)
+        } else {
+            let count = self.fallback_frame_count.max(1);
+            (count as f32, flipbook_frame_cursor(state.phase_sec(), count))
+        };
         let uniforms = pack_uniforms([
             [
                 rect.center_px[0],
@@ -2094,7 +2242,7 @@ impl AngelVogPass {
                 video_mode,
             ],
             [dot_grid_cols, dot_grid_rows, square_cell_fill, core_white_boost],
-            [brightness, alpha_scale, 0.0, 0.0],
+            [brightness, alpha_scale, flipbook_count, flipbook_pos],
         ]);
         queue.write_buffer(&self.uniform_buf, 0, &uniforms);
 
@@ -2738,20 +2886,26 @@ mod tests {
         let flat = make_synthetic_assets().static_angel_monitor.unwrap();
         assert!(!is_packed_angel_monitor_atlas(&flat));
 
-        let (uw, uh, unpacked, prekeyed) = prepare_fallback_monitor_rgba(&atlas);
+        let (uw, uh, strip, prekeyed, frame_count) = prepare_fallback_monitor_rgba(&atlas);
         assert!(prekeyed);
-        assert_eq!((uw, uh), (64, 48), "unpacked portrait must preserve 4:3 quad aspect");
-        assert_eq!(unpacked.len(), 64 * 48 * 4);
+        assert_eq!(frame_count, 1, "single-channel synthetic atlas must keep only the valid G portrait channel");
+        assert_eq!(
+            (uw, uh),
+            (64, 48),
+            "unpacked portrait must preserve 4:3 per-frame quad aspect"
+        );
+        assert_eq!(strip.len(), 64 * 48 * 4);
 
-        // 1. Strictly monochrome RGB (`r == g == b`) -> zero warm/pink channel-mismatch ghosting.
-        for px in unpacked.chunks_exact(4) {
+        // 1. Strictly monochrome RGB (`r == g == b`) across all 6 frames -> zero warm/pink bleed.
+        for px in strip.chunks_exact(4) {
             assert_eq!(px[0], px[1]);
             assert_eq!(px[1], px[2]);
         }
 
+        // Frame 0 in the strip is `(row=0, G)`, the canonical centered portrait.
         let px_at = |x: usize, y: usize| -> [u8; 4] {
-            let i = (y * 64 + x) * 4;
-            [unpacked[i], unpacked[i + 1], unpacked[i + 2], unpacked[i + 3]]
+            let i = (y * (uw as usize) + x) * 4;
+            [strip[i], strip[i + 1], strip[i + 2], strip[i + 3]]
         };
 
         // 2. Exterior bright studio backdrop on left/right margins and top/bottom edges is 100%

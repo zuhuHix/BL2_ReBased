@@ -2004,7 +2004,11 @@ fn run_weapon_and_vendor_worker(
     phase2_rx: std::sync::mpsc::Receiver<ParallelVendorPhase2Req>,
 ) -> Option<Box<ParallelVendorPhase2Out>> {
     use ow_host::play;
-    let campaign_profile = ow_host::loadout::CampaignStartProfile::for_map(&map);
+    let campaign_profile = if is_menu_map {
+        ow_host::loadout::CampaignStartProfile::for_map("Glacial_P")
+    } else {
+        ow_host::loadout::CampaignStartProfile::for_map(&map)
+    };
     let mut session = ow_host::loadout::WeaponRollSession::open(&cooked);
     let spec_ref = parsed_weapon_spec.as_ref();
     let phase1_res: Result<Box<ParallelLoadoutPhase1>, String> = (|| {
@@ -3572,7 +3576,11 @@ fn prepare_windowed_play_map(
         return Err((ExitCode::SUCCESS, String::new()));
     }
 
-    let campaign_profile = ow_host::loadout::CampaignStartProfile::for_map(&map);
+    let campaign_profile = if is_menu_map {
+        ow_host::loadout::CampaignStartProfile::for_map("Glacial_P")
+    } else {
+        ow_host::loadout::CampaignStartProfile::for_map(&map)
+    };
     let already_has_first_gun = !front_end
         && carryover_save.as_ref().is_some_and(|s| {
             s.campaign
@@ -5114,8 +5122,8 @@ fn prepare_windowed_play_map(
         return Err((ExitCode::SUCCESS, String::new()));
     }
     update_loading_stage(progress, 0.80, "Finalizing world & inventory...");
-    let inventory_state = if fast_menu_mode {
-        ow_host::inventory::InventoryState::with_campaign_profile(&campaign_profile, Vec::new())
+    let inventory_state = if fast_menu_mode || is_menu_map {
+        ow_host::inventory::InventoryState::empty_front_end()
     } else {
         let mut starter_backpack_weapons = Vec::new();
         if campaign_profile.include_starter_backpack_weapons {
@@ -5779,6 +5787,7 @@ fn assemble_windowed_play_session(
     .with_fov_deg(window.fov_deg)
     .with_map_name(map.clone())
     .with_cooked(Some(install.cooked.clone()))
+    .with_angel_vog_movies_root(&install.root)
     .with_inventory_prewarm(!fast_menu_mode);
     if let Some(starter_visual) = prewarmed_starter_pistol_visual {
         drawer = drawer.with_prewarmed_weapon_slot(starter_visual);
