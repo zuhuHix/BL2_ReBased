@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -98,11 +99,31 @@ struct SubtitleCatalogCacheKey {
 }
 
 fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3_u64);
+    const PRIME_128: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b_u128;
+    const PRIME_64: u64 = 0x0000_0100_0000_01b3_u64;
+    let mut h0 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d_u128;
+    let mut h1 = 0x9e37_79b9_7f4a_7c15_bf58_476d_1ce4_e5b9_u128;
+    let mut h2 = 0x94d0_49bb_1331_11eb_cbf2_9ce4_8422_2325_u128;
+    let mut h3 = 0xff51_afd7_ed55_8ccd_c4ce_b9fe_1a85_ec53_u128;
+    let (blocks, rem_bytes) = bytes.as_chunks::<16>();
+    let (quads, rem_blocks) = blocks.as_chunks::<4>();
+    for &[b0, b1, b2, b3] in quads {
+        h0 = (h0 ^ u128::from_le_bytes(b0)).wrapping_mul(PRIME_128);
+        h1 = (h1 ^ u128::from_le_bytes(b1)).wrapping_mul(PRIME_128);
+        h2 = (h2 ^ u128::from_le_bytes(b2)).wrapping_mul(PRIME_128);
+        h3 = (h3 ^ u128::from_le_bytes(b3)).wrapping_mul(PRIME_128);
     }
+    let mut acc = h0 ^ h1.rotate_left(29) ^ h2.rotate_left(61) ^ h3.rotate_left(97);
+    for &b in rem_blocks {
+        acc = (acc ^ u128::from_le_bytes(b)).wrapping_mul(PRIME_128);
+    }
+    let mut hash = (acc as u64) ^ ((acc >> 64) as u64) ^ (bytes.len() as u64);
+    for &b in rem_bytes {
+        hash = (hash ^ u64::from(b)).wrapping_mul(PRIME_64);
+    }
+    hash ^= hash >> 33;
+    hash = hash.wrapping_mul(0xff51_afd7_ed55_8ccd_u64);
+    hash ^= hash >> 33;
     hash
 }
 
@@ -208,6 +229,515 @@ pub fn clear_localization_cache() {
     };
     drop(dropped_files);
     drop(dropped_catalogs);
+    #[cfg(test)]
+    LOC_DISK_CACHE_HITS.store(0, AtomicOrdering::Relaxed);
+}
+
+// ------------------------------------------------------------------------------------------------ Versioned on-disk meta cache
+
+/// Versioned binary disk cache framing for [`GameTextCatalog`] (lane W6-4, AI-assisted
+/// (Antigravity / Gemini 4 Neon); `UNVERIFIED` host cache format).
+const LOC_DISK_CACHE_MAGIC: &[u8; 8] = b"OWLOCC01";
+const LOC_DISK_CACHE_VERSION: u32 = 1;
+const LOC_DISK_CACHE_HEADER_LEN: usize = 8 + 4 + 8;
+const LOC_DISK_CACHE_MAX_BYTES: u64 = 32 * 1024 * 1024;
+const LOC_DISK_CACHE_MAX_SOURCES: usize = 4_096;
+const LOC_DISK_CACHE_MAX_MAP_ENTRIES: usize = 131_072;
+const LOC_DISK_CACHE_MAX_STR_BYTES: usize = 256 * 1024;
+
+static LOC_DISK_CACHE_SEQ: AtomicU64 = AtomicU64::new(1);
+#[cfg(test)]
+static LOC_DISK_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+
+fn parse_disable_disk_cache_flag(val: Option<&std::ffi::OsStr>) -> bool {
+    val.and_then(|s| s.to_str())
+        .map(str::trim)
+        .is_some_and(|s| matches!(s, "1" | "true" | "TRUE" | "yes" | "YES"))
+}
+
+fn disk_cache_disabled_by_env() -> bool {
+    parse_disable_disk_cache_flag(std::env::var_os("OPENWILLOW_DISABLE_DISK_CACHE").as_deref())
+}
+
+fn find_repo_root_from(start: &Path) -> Option<PathBuf> {
+    let mut cur = Some(start);
+    for _ in 0..16 {
+        let dir = cur?;
+        if dir.join("Cargo.toml").is_file() && dir.join("crates").is_dir() {
+            return Some(dir.to_path_buf());
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+fn resolve_default_disk_cache_dir_from(
+    disable_env: Option<&std::ffi::OsStr>,
+    cache_dir_env: Option<&std::ffi::OsStr>,
+    cwd: Option<&Path>,
+    exe_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    if parse_disable_disk_cache_flag(disable_env) {
+        return None;
+    }
+    if let Some(dir) = cache_dir_env.filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    let repo_root = cwd
+        .and_then(find_repo_root_from)
+        .or_else(|| exe_dir.and_then(find_repo_root_from))?;
+    Some(repo_root.join("local").join("cache").join("meta_v1"))
+}
+
+fn default_disk_cache_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        None
+    }
+    #[cfg(not(test))]
+    {
+        let disable = std::env::var_os("OPENWILLOW_DISABLE_DISK_CACHE");
+        let explicit_env = std::env::var_os("OPENWILLOW_CACHE_DIR");
+        let cwd = std::env::current_dir().ok();
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        resolve_default_disk_cache_dir_from(
+            disable.as_deref(),
+            explicit_env.as_deref(),
+            cwd.as_deref(),
+            exe_dir.as_deref(),
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct DiskSourceEntry {
+    path: String,
+    file_len: u64,
+    modified_nanos: i128,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GameTextDiskManifest {
+    cache_key_hash: u64,
+    map_order_hash: u64,
+    sources: Vec<DiskSourceEntry>,
+}
+
+fn normalize_disk_path_string(path: &Path) -> String {
+    let norm = fs::canonicalize(path)
+        .or_else(|_| std::path::absolute(path))
+        .unwrap_or_else(|_| path.to_path_buf());
+    norm.to_string_lossy().into_owned()
+}
+
+fn stat_disk_source(path: &Path) -> DiskSourceEntry {
+    let norm_str = normalize_disk_path_string(path);
+    match fs::metadata(path) {
+        Ok(meta) if meta.is_file() => {
+            let modified_nanos = meta
+                .modified()
+                .ok()
+                .map(system_time_to_nanos)
+                .unwrap_or(0);
+            DiskSourceEntry {
+                path: norm_str,
+                file_len: meta.len(),
+                modified_nanos,
+            }
+        }
+        _ => DiskSourceEntry {
+            path: norm_str,
+            file_len: u64::MAX,
+            modified_nanos: 0,
+        },
+    }
+}
+
+fn build_game_text_disk_manifest(cooked_dir: &Path, map_pkg_paths: &[PathBuf]) -> GameTextDiskManifest {
+    let mut sources: Vec<DiskSourceEntry> = Vec::new();
+    if let Some(int_dir) = find_localization_int_dir(cooked_dir) {
+        if let Ok(read_dir) = fs::read_dir(&int_dir) {
+            for entry in read_dir.flatten() {
+                let p = entry.path();
+                if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                    let lower = n.to_ascii_lowercase();
+                    lower.starts_with("ake_vo_") && lower.ends_with(".int")
+                }) {
+                    sources.push(stat_disk_source(&p));
+                }
+            }
+        }
+        for file_name in ["GD_LevelTravelStations.int", "GD_FastTravelStations.int"] {
+            if let Some(p) = find_child_ci(&int_dir, file_name) {
+                sources.push(stat_disk_source(&p));
+            }
+        }
+    }
+    if let Ok(Some(startup)) = install::resolve(cooked_dir, "Startup.upk") {
+        sources.push(stat_disk_source(&startup));
+    }
+
+    let mut order_buf: Vec<u8> = Vec::new();
+    let cooked_norm = normalize_disk_path_string(cooked_dir);
+    let mut key_buf: Vec<u8> = Vec::with_capacity(cooked_norm.len() + 64);
+    key_buf.extend_from_slice(cooked_norm.as_bytes());
+    key_buf.push(0);
+
+    for p in map_pkg_paths {
+        let entry = stat_disk_source(p);
+        order_buf.extend_from_slice(entry.path.as_bytes());
+        order_buf.push(0);
+        key_buf.extend_from_slice(entry.path.as_bytes());
+        key_buf.push(0);
+        sources.push(entry);
+    }
+
+    sources.sort();
+    sources.dedup();
+
+    GameTextDiskManifest {
+        cache_key_hash: fnv1a_64(&key_buf),
+        map_order_hash: fnv1a_64(&order_buf),
+        sources,
+    }
+}
+
+struct LocBinWriter {
+    buf: Vec<u8>,
+}
+
+impl LocBinWriter {
+    fn new() -> Self {
+        Self { buf: Vec::new() }
+    }
+
+    fn write_u32(&mut self, v: u32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn write_u64(&mut self, v: u64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn write_i128(&mut self, v: i128) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn write_str(&mut self, s: &str) -> Option<()> {
+        if s.len() > LOC_DISK_CACHE_MAX_STR_BYTES {
+            return None;
+        }
+        self.write_u32(u32::try_from(s.len()).ok()?);
+        self.buf.extend_from_slice(s.as_bytes());
+        Some(())
+    }
+
+    fn write_str_map(&mut self, map: &DetMap<String, String>) -> Option<()> {
+        if map.len() > LOC_DISK_CACHE_MAX_MAP_ENTRIES {
+            return None;
+        }
+        self.write_u32(u32::try_from(map.len()).ok()?);
+        for (k, v) in map {
+            self.write_str(k)?;
+            self.write_str(v)?;
+        }
+        Some(())
+    }
+}
+
+struct LocBinReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> LocBinReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
+
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        if self.remaining() < n {
+            return None;
+        }
+        let slice = &self.data[self.pos..self.pos + n];
+        self.pos += n;
+        Some(slice)
+    }
+
+    fn read_u32(&mut self) -> Option<u32> {
+        let b: [u8; 4] = self.take(4)?.try_into().ok()?;
+        Some(u32::from_le_bytes(b))
+    }
+
+    fn read_u64(&mut self) -> Option<u64> {
+        let b: [u8; 8] = self.take(8)?.try_into().ok()?;
+        Some(u64::from_le_bytes(b))
+    }
+
+    fn read_i128(&mut self) -> Option<i128> {
+        let b: [u8; 16] = self.take(16)?.try_into().ok()?;
+        Some(i128::from_le_bytes(b))
+    }
+
+    fn read_str(&mut self) -> Option<String> {
+        let len = usize::try_from(self.read_u32()?).ok()?;
+        if len > LOC_DISK_CACHE_MAX_STR_BYTES {
+            return None;
+        }
+        let bytes = self.take(len)?;
+        std::str::from_utf8(bytes).ok().map(str::to_string)
+    }
+
+    fn read_str_map(&mut self) -> Option<DetMap<String, String>> {
+        let count = usize::try_from(self.read_u32()?).ok()?;
+        if count > LOC_DISK_CACHE_MAX_MAP_ENTRIES || self.remaining() < count.saturating_mul(8) {
+            return None;
+        }
+        let mut out = DetMap::new();
+        for _ in 0..count {
+            let k = self.read_str()?;
+            let v = self.read_str()?;
+            out.insert(k, v);
+        }
+        Some(out)
+    }
+}
+
+fn loc_disk_cache_path(cache_dir: &Path, manifest: &GameTextDiskManifest) -> PathBuf {
+    cache_dir.join(format!("localization_{:016x}.bin", manifest.cache_key_hash))
+}
+
+fn encode_game_text_disk_cache(
+    manifest: &GameTextDiskManifest,
+    catalog: &GameTextCatalog,
+) -> Option<Vec<u8>> {
+    if manifest.sources.len() > LOC_DISK_CACHE_MAX_SOURCES
+        || catalog.missions.missions.len() > LOC_DISK_CACHE_MAX_MAP_ENTRIES
+        || catalog.map_text.discovery_areas.len() > MAX_WORLD_DISCOVERY_AREAS
+    {
+        return None;
+    }
+    let mut body = LocBinWriter::new();
+    body.write_u64(manifest.map_order_hash);
+    body.write_u32(u32::try_from(manifest.sources.len()).ok()?);
+    for src in &manifest.sources {
+        body.write_str(&src.path)?;
+        body.write_u64(src.file_len);
+        body.write_i128(src.modified_nanos);
+    }
+
+    // 1. Subtitles
+    body.write_str_map(&catalog.subtitles.entries)?;
+
+    // 2. Missions
+    body.write_u32(u32::try_from(catalog.missions.missions.len()).ok()?);
+    for (key, entry) in &catalog.missions.missions {
+        body.write_str(key)?;
+        body.write_str(&entry.mission_name)?;
+        body.write_str(&entry.mission_description)?;
+        body.write_str(&entry.turn_in_description)?;
+        body.write_str(&entry.turn_in_location)?;
+        body.write_str_map(&entry.objectives)?;
+    }
+
+    // 3. MapTextCatalog
+    body.write_str_map(&catalog.map_text.interaction_prompts)?;
+    body.write_u32(u32::try_from(catalog.map_text.discovery_areas.len()).ok()?);
+    for area in &catalog.map_text.discovery_areas {
+        body.write_str(&area.display_name)?;
+        body.write_u32(area.location_uu[0].to_bits());
+        body.write_u32(area.location_uu[1].to_bits());
+        body.write_u32(area.location_uu[2].to_bits());
+        body.write_u32(area.radius_uu.to_bits());
+    }
+    body.write_str_map(&catalog.map_text.mission_items)?;
+    body.write_str_map(&catalog.map_text.station_names)?;
+    body.write_str_map(&catalog.map_text.boss_display_names)?;
+    body.write_str_map(&catalog.map_text.titlecard_textures)?;
+
+    let total_len = LOC_DISK_CACHE_HEADER_LEN.checked_add(body.buf.len())?;
+    if total_len as u64 > LOC_DISK_CACHE_MAX_BYTES {
+        return None;
+    }
+    let checksum = fnv1a_64(&body.buf);
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(LOC_DISK_CACHE_MAGIC);
+    out.extend_from_slice(&LOC_DISK_CACHE_VERSION.to_le_bytes());
+    out.extend_from_slice(&checksum.to_le_bytes());
+    out.extend_from_slice(&body.buf);
+    Some(out)
+}
+
+fn decode_game_text_disk_cache(
+    raw: &[u8],
+    expected: &GameTextDiskManifest,
+) -> Option<GameTextCatalog> {
+    if raw.len() < LOC_DISK_CACHE_HEADER_LEN || raw.len() as u64 > LOC_DISK_CACHE_MAX_BYTES {
+        return None;
+    }
+    if &raw[0..8] != LOC_DISK_CACHE_MAGIC {
+        return None;
+    }
+    let version = u32::from_le_bytes(raw[8..12].try_into().ok()?);
+    if version != LOC_DISK_CACHE_VERSION {
+        return None;
+    }
+    let stored_checksum = u64::from_le_bytes(raw[12..20].try_into().ok()?);
+    let body = &raw[LOC_DISK_CACHE_HEADER_LEN..];
+    if fnv1a_64(body) != stored_checksum {
+        return None;
+    }
+
+    let mut r = LocBinReader::new(body);
+    let map_order_hash = r.read_u64()?;
+    if map_order_hash != expected.map_order_hash {
+        return None;
+    }
+    let source_count = usize::try_from(r.read_u32()?).ok()?;
+    if source_count != expected.sources.len() || source_count > LOC_DISK_CACHE_MAX_SOURCES {
+        return None;
+    }
+    for exp_src in &expected.sources {
+        let path = r.read_str()?;
+        let file_len = r.read_u64()?;
+        let modified_nanos = r.read_i128()?;
+        if path != exp_src.path
+            || file_len != exp_src.file_len
+            || modified_nanos != exp_src.modified_nanos
+        {
+            return None;
+        }
+    }
+
+    let subtitles = SubtitleCatalog {
+        entries: Arc::new(r.read_str_map()?),
+    };
+
+    let mission_count = usize::try_from(r.read_u32()?).ok()?;
+    if mission_count > LOC_DISK_CACHE_MAX_MAP_ENTRIES || r.remaining() < mission_count.saturating_mul(24) {
+        return None;
+    }
+    let mut missions_map = DetMap::new();
+    for _ in 0..mission_count {
+        let key = r.read_str()?;
+        let mission_name = r.read_str()?;
+        let mission_description = r.read_str()?;
+        let turn_in_description = r.read_str()?;
+        let turn_in_location = r.read_str()?;
+        let objectives = r.read_str_map()?;
+        missions_map.insert(
+            key,
+            MissionTextEntry {
+                mission_name,
+                mission_description,
+                turn_in_description,
+                turn_in_location,
+                objectives,
+            },
+        );
+    }
+
+    let interaction_prompts = r.read_str_map()?;
+    let area_count = usize::try_from(r.read_u32()?).ok()?;
+    if area_count > MAX_WORLD_DISCOVERY_AREAS || r.remaining() < area_count.saturating_mul(20) {
+        return None;
+    }
+    let mut discovery_areas = Vec::with_capacity(area_count);
+    for _ in 0..area_count {
+        let display_name = r.read_str()?;
+        let x = f32::from_bits(r.read_u32()?);
+        let y = f32::from_bits(r.read_u32()?);
+        let z = f32::from_bits(r.read_u32()?);
+        let radius_uu = f32::from_bits(r.read_u32()?);
+        if !x.is_finite() || !y.is_finite() || !z.is_finite() || !radius_uu.is_finite() {
+            return None;
+        }
+        discovery_areas.push(CookedDiscoveryArea {
+            display_name,
+            location_uu: [x, y, z],
+            radius_uu,
+        });
+    }
+    let mission_items = r.read_str_map()?;
+    let station_names = r.read_str_map()?;
+    let boss_display_names = r.read_str_map()?;
+    let titlecard_textures = r.read_str_map()?;
+
+    if r.remaining() != 0 {
+        return None;
+    }
+    Some(GameTextCatalog {
+        subtitles,
+        missions: MissionTextCatalog {
+            missions: missions_map,
+        },
+        map_text: MapTextCatalog {
+            interaction_prompts,
+            discovery_areas,
+            mission_items,
+            station_names,
+            boss_display_names,
+            titlecard_textures,
+        },
+    })
+}
+
+fn write_atomic_loc_cache_file(path: &Path, bytes: &[u8]) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("localization.bin");
+    let seq = LOC_DISK_CACHE_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+    let tmp_path = parent.join(format!("{file_name}.{}.{seq}.tmp", std::process::id()));
+    if fs::write(&tmp_path, bytes).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return;
+    }
+    if fs::rename(&tmp_path, path).is_err() {
+        let _ = fs::remove_file(path);
+        if fs::rename(&tmp_path, path).is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+    }
+}
+
+fn load_game_text_disk_cache(
+    cache_dir: &Path,
+    manifest: &GameTextDiskManifest,
+) -> Option<GameTextCatalog> {
+    let path = loc_disk_cache_path(cache_dir, manifest);
+    let meta = fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > LOC_DISK_CACHE_MAX_BYTES {
+        return None;
+    }
+    let raw = fs::read(&path).ok()?;
+    let catalog = decode_game_text_disk_cache(&raw, manifest)?;
+    #[cfg(test)]
+    LOC_DISK_CACHE_HITS.fetch_add(1, AtomicOrdering::Relaxed);
+    Some(catalog)
+}
+
+fn save_game_text_disk_cache(
+    cache_dir: &Path,
+    manifest: &GameTextDiskManifest,
+    catalog: &GameTextCatalog,
+) {
+    if let Some(bytes) = encode_game_text_disk_cache(manifest, catalog) {
+        let path = loc_disk_cache_path(cache_dir, manifest);
+        write_atomic_loc_cache_file(&path, &bytes);
+    }
 }
 
 #[cfg(test)]
@@ -1608,7 +2138,35 @@ pub struct GameTextCatalog {
 impl GameTextCatalog {
     /// Loads subtitles (`Localization/INT/Ake_VO_*.int`), cooked missions (`Startup.upk`), and
     /// map-local prompts/discovery areas/items (`map_pkg_paths`) from the installed game.
+    ///
+    /// Outside `#[cfg(test)]` (and unless `OPENWILLOW_DISABLE_DISK_CACHE=1`), reads/writes a
+    /// versioned binary disk cache under `OPENWILLOW_CACHE_DIR` or `<repo_root>/local/cache/meta_v1/`
+    /// validated against a sorted `(path, len, mtime)` source manifest and FNV-1a 64-bit checksum.
     pub fn load_for_map(cooked_dir: &Path, map_pkg_paths: &[PathBuf]) -> Self {
+        let disk_dir = default_disk_cache_dir();
+        Self::load_for_map_with_cache_dir(cooked_dir, map_pkg_paths, disk_dir.as_deref())
+    }
+
+    /// Same as [`Self::load_for_map`], using an explicit on-disk cache directory when `cache_dir`
+    /// is `Some` (bypassed when `OPENWILLOW_DISABLE_DISK_CACHE=1`).
+    pub fn load_for_map_with_cache_dir(
+        cooked_dir: &Path,
+        map_pkg_paths: &[PathBuf],
+        cache_dir: Option<&Path>,
+    ) -> Self {
+        let effective_disk_dir = if disk_cache_disabled_by_env() {
+            None
+        } else {
+            cache_dir
+        };
+        let manifest = effective_disk_dir
+            .map(|_| build_game_text_disk_manifest(cooked_dir, map_pkg_paths));
+        if let (Some(dir), Some(m)) = (effective_disk_dir, manifest.as_ref())
+            && let Some(cached) = load_game_text_disk_cache(dir, m)
+        {
+            return cached;
+        }
+
         let subtitles = SubtitleCatalog::load_from_game(cooked_dir);
         let startup_pkg = install::resolve(cooked_dir, "Startup.upk")
             .ok()
@@ -1632,11 +2190,15 @@ impl GameTextCatalog {
         }
         let refs: Vec<&Package> = opened.iter().map(Arc::as_ref).collect();
         let map_text = MapTextCatalog::load_from_packages(&refs, Some(cooked_dir));
-        Self {
+        let catalog = Self {
             subtitles,
             missions,
             map_text,
+        };
+        if let (Some(dir), Some(m)) = (effective_disk_dir, manifest.as_ref()) {
+            save_game_text_disk_cache(dir, m, &catalog);
         }
+        catalog
     }
 
     /// Resolves the verbatim subtitle for a Wwise VO event name, or `None` when not found.
@@ -1679,13 +2241,12 @@ impl GameTextCatalog {
     }
 }
 
-fn export_class_leaf(pkg: &Package, exp: i32) -> Option<String> {
+fn export_class_leaf(pkg: &Package, exp: i32) -> Option<&str> {
     let entry = pkg.object(exp).ok()?;
     if entry.class == 0 {
         return None;
     }
-    let class_path = pkg.path_of(entry.class).ok()?;
-    Some(class_path.rsplit('.').next().unwrap_or(&class_path).to_string())
+    pkg.object(entry.class).ok().map(|c| c.name.as_str())
 }
 
 fn strip_ai_class_prefix(leaf: &str) -> Option<&str> {
@@ -2463,5 +3024,262 @@ Subtitles[1]=(Text=\"Follow [npc]Bot[-npc] now.\",Time=2.5)
             boom_bewm.len(),
             flynt.len(),
         );
+    }
+
+    #[test]
+    fn game_text_catalog_disk_cache_roundtrip_stale_mtime_and_corruption_recovery() {
+        let _guard = loc_cache_test_guard();
+        clear_localization_cache();
+
+        let dir = LocTempDir::new("disk-cache-roundtrip");
+        let cache_dir = LocTempDir::new("disk-cache-store");
+        let cooked = dir.0.join("WillowGame").join("CookedPCConsole");
+        let int_dir = dir.0.join("WillowGame").join("Localization").join("INT");
+        fs::create_dir_all(&cooked).unwrap();
+        fs::create_dir_all(&int_dir).unwrap();
+
+        let vo_path = int_dir.join("Ake_VO_SynthMeta.int");
+        fs::write(
+            &vo_path,
+            encode_utf16le_bom(
+                "[vo_synth_meta_01]\nSubtitles[0]=(Text=\"Disk cached subtitle!\",Time=0)\n",
+            ),
+        )
+        .unwrap();
+        let st_path = int_dir.join("GD_FastTravelStations.int");
+        fs::write(
+            &st_path,
+            encode_utf16le_bom("[SynthOutpost]\nStationDisplayName=\"Frost Outpost\"\n"),
+        )
+        .unwrap();
+
+        // Synthetic Startup.upk with one MissionDefinition and one InteractionIconDefinition.
+        let mut sb = PackageBuilder::new_empty();
+        let cls_mission = sb.add_import("WillowGame", "Class", 0, "MissionDefinition");
+        let cls_icon = sb.add_import("WillowGame", "Class", 0, "InteractionIconDefinition");
+        let mut m_payload = vec![0u8; 4];
+        m_payload.extend_from_slice(&sb.str_tag("MissionName", "Synth Disk Mission"));
+        m_payload.extend_from_slice(&sb.none());
+        sb.add_export(cls_mission, "M_SynthDisk", m_payload);
+        let mut i_payload = vec![0u8; 4];
+        i_payload.extend_from_slice(&sb.str_tag("Text", "OPEN CRATE"));
+        i_payload.extend_from_slice(&sb.none());
+        sb.add_export(cls_icon, "Icon_SynthCrate", i_payload);
+        let startup_path = cooked.join("Startup.upk");
+        fs::write(&startup_path, sb.build()).unwrap();
+
+        // Synthetic map package with a WorldDiscoveryArea.
+        let mut mb = PackageBuilder::new_empty();
+        let cls_pkg = mb.add_import("Core", "Class", 0, "Package");
+        let cls_area = mb.add_import("WillowGame", "Class", 0, "WorldDiscoveryArea");
+        let world_ref = mb.add_export(cls_pkg, "TheWorld", Vec::new());
+        let level_ref = mb.add_export_with(Export {
+            outer: world_ref,
+            ..Export::new(cls_pkg, "PersistentLevel", Vec::new())
+        });
+        let mut loc_body = Vec::with_capacity(12);
+        for c in [123.5f32, -456.25, 78.0] {
+            loc_body.extend_from_slice(&c.to_le_bytes());
+        }
+        let mut area_payload = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+        area_payload.extend_from_slice(&mb.str_tag("WorldAreaDisplayName", "Frozen Ridge"));
+        area_payload.extend_from_slice(&mb.struct_tag("Location", "Vector", &loc_body));
+        area_payload.extend_from_slice(&mb.float_tag("WorldAreaRadius", 900.0));
+        area_payload.extend_from_slice(&mb.none());
+        mb.add_export_with(Export {
+            outer: level_ref,
+            ..Export::new(cls_area, "WorldDiscoveryArea_0", area_payload)
+        });
+        let map_path = cooked.join("SynthMap_P.upk");
+        fs::write(&map_path, mb.build()).unwrap();
+
+        let map_pkgs = vec![map_path.clone()];
+
+        // 1. Cold load populates disk cache.
+        let cold = GameTextCatalog::load_for_map_with_cache_dir(&cooked, &map_pkgs, Some(&cache_dir.0));
+        assert_eq!(LOC_DISK_CACHE_HITS.load(AtomicOrdering::Relaxed), 0);
+        assert_eq!(cold.subtitle_for_event("Ak_Play_VO_Synth_Meta_01"), Some("Disk cached subtitle!"));
+        assert_eq!(cold.mission_title_or("M_SynthDisk", ""), "Synth Disk Mission");
+        assert_eq!(cold.interaction_prompt_or("Icon_SynthCrate", ""), "OPEN CRATE");
+        assert_eq!(cold.map_text.station_name("SynthOutpost"), Some("Frost Outpost"));
+        assert_eq!(cold.map_text.discovery_areas.len(), 1);
+        assert_eq!(cold.map_text.discovery_areas[0].location_uu, [123.5, -456.25, 78.0]);
+
+        // 2. Warm load after clearing in-memory caches hits disk cache and matches bit-for-bit.
+        clear_localization_cache();
+        Package::clear_load_cache();
+        let warm = GameTextCatalog::load_for_map_with_cache_dir(&cooked, &map_pkgs, Some(&cache_dir.0));
+        assert_eq!(LOC_DISK_CACHE_HITS.load(AtomicOrdering::Relaxed), 1);
+        assert_eq!(cold, warm);
+        assert_eq!(
+            cold.map_text.discovery_areas[0].location_uu.map(f32::to_bits),
+            warm.map_text.discovery_areas[0].location_uu.map(f32::to_bits)
+        );
+        assert_eq!(
+            cold.map_text.discovery_areas[0].radius_uu.to_bits(),
+            warm.map_text.discovery_areas[0].radius_uu.to_bits()
+        );
+
+        // 3. Stale mtime invalidation on .int source forces fresh rebuild.
+        clear_localization_cache();
+        fs::write(
+            &vo_path,
+            encode_utf16le_bom(
+                "[vo_synth_meta_01]\nSubtitles[0]=(Text=\"Updated subtitle v2!\",Time=0)\n",
+            ),
+        )
+        .unwrap();
+        let bumped = SystemTime::now() + std::time::Duration::from_secs(10);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&vo_path)
+            .unwrap()
+            .set_modified(bumped)
+            .unwrap();
+        let after_stale =
+            GameTextCatalog::load_for_map_with_cache_dir(&cooked, &map_pkgs, Some(&cache_dir.0));
+        assert_eq!(LOC_DISK_CACHE_HITS.load(AtomicOrdering::Relaxed), 0);
+        assert_eq!(
+            after_stale.subtitle_for_event("Ak_Play_VO_Synth_Meta_01"),
+            Some("Updated subtitle v2!")
+        );
+
+        // 4. Corruption recovery (bad magic, version mismatch, checksum flip, truncation, trailing byte).
+        let manifest = build_game_text_disk_manifest(&cooked, &map_pkgs);
+        let cache_file = loc_disk_cache_path(&cache_dir.0, &manifest);
+        let valid_blob = fs::read(&cache_file).expect("cache file must exist");
+
+        let mut bad_magic = valid_blob.clone();
+        bad_magic[0] ^= 0xAA;
+        let mut bad_ver = valid_blob.clone();
+        bad_ver[8..12].copy_from_slice(&42u32.to_le_bytes());
+        let mut flipped = valid_blob.clone();
+        let last = flipped.len() - 1;
+        flipped[last] ^= 0x04;
+        let truncated = valid_blob[..valid_blob.len() / 2].to_vec();
+        let mut trailing = valid_blob.clone();
+        trailing.push(0x55);
+
+        for (label, bad) in [
+            ("bad_magic", bad_magic),
+            ("bad_ver", bad_ver),
+            ("checksum_flip", flipped),
+            ("truncated", truncated),
+            ("trailing", trailing),
+        ] {
+            clear_localization_cache();
+            fs::write(&cache_file, &bad).unwrap();
+            let recovered =
+                GameTextCatalog::load_for_map_with_cache_dir(&cooked, &map_pkgs, Some(&cache_dir.0));
+            assert_eq!(
+                LOC_DISK_CACHE_HITS.load(AtomicOrdering::Relaxed),
+                0,
+                "corrupt case {label} must miss disk cache"
+            );
+            assert_eq!(recovered, after_stale, "corrupt case {label} must recover exact catalog");
+
+            // Next load must hit the self-healed disk cache.
+            clear_localization_cache();
+            let healed =
+                GameTextCatalog::load_for_map_with_cache_dir(&cooked, &map_pkgs, Some(&cache_dir.0));
+            assert_eq!(
+                LOC_DISK_CACHE_HITS.load(AtomicOrdering::Relaxed),
+                1,
+                "disk cache must self-heal after {label}"
+            );
+            assert_eq!(healed, after_stale);
+        }
+    }
+
+    #[test]
+    fn game_text_catalog_disk_cache_env_flags_and_dir_resolution() {
+        use std::ffi::OsStr;
+        assert!(parse_disable_disk_cache_flag(Some(OsStr::new("1"))));
+        assert!(parse_disable_disk_cache_flag(Some(OsStr::new("true"))));
+        assert!(!parse_disable_disk_cache_flag(Some(OsStr::new("0"))));
+        assert!(!parse_disable_disk_cache_flag(None));
+        assert_eq!(default_disk_cache_dir(), None);
+
+        let repo = LocTempDir::new("repo-root-loc");
+        fs::write(repo.0.join("Cargo.toml"), "[workspace]\n").unwrap();
+        fs::create_dir_all(repo.0.join("crates").join("ow-assets")).unwrap();
+        let nested = repo.0.join("crates").join("ow-assets");
+        assert_eq!(
+            resolve_default_disk_cache_dir_from(None, None, Some(&nested), None),
+            Some(repo.0.join("local").join("cache").join("meta_v1"))
+        );
+        assert_eq!(
+            resolve_default_disk_cache_dir_from(
+                None,
+                Some(OsStr::new("/tmp/ow_loc_cache")),
+                Some(&nested),
+                None,
+            ),
+            Some(PathBuf::from("/tmp/ow_loc_cache"))
+        );
+        assert_eq!(
+            resolve_default_disk_cache_dir_from(
+                Some(OsStr::new("1")),
+                Some(OsStr::new("/tmp/ow_loc_cache")),
+                Some(&nested),
+                None,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    #[ignore = "benchmarks cold vs warm on-disk GameTextCatalog cache on installed Glacial_P"]
+    fn real_install_glacial_localization_disk_cache_benchmark() {
+        let _guard = loc_cache_test_guard();
+        let root = std::env::var_os("OPENWILLOW_BL2")
+            .or_else(|| std::env::var_os("OW_BL2_ROOT"))
+            .map(PathBuf::from)
+            .expect("set OPENWILLOW_BL2 or OW_BL2_ROOT");
+        let cooked = install::cooked_or_join(&root).expect("BL2 CookedPCConsole");
+        let map_pkgs: Vec<PathBuf> = [
+            "Glacial_P.upk",
+            "Glacial_Audio.upk",
+            "Glacial_Dynamic.upk",
+            "Glacial_FX.upk",
+            "Glacial_Light.upk",
+            "Glacial_Px.upk",
+            "Glacial_Skybox.upk",
+            "Glacial_Tundra.upk",
+        ]
+        .into_iter()
+        .filter_map(|f| install::resolve(&cooked, f).ok().flatten())
+        .collect();
+        let cache_dir = LocTempDir::new("real-glacial-bench");
+
+        clear_localization_cache();
+        Package::clear_load_cache();
+        let t0 = std::time::Instant::now();
+        let cold = GameTextCatalog::load_for_map_with_cache_dir(&cooked, &map_pkgs, Some(&cache_dir.0));
+        let cold_us = t0.elapsed().as_micros();
+
+        clear_localization_cache();
+        Package::clear_load_cache();
+        let t1 = std::time::Instant::now();
+        let warm = GameTextCatalog::load_for_map_with_cache_dir(&cooked, &map_pkgs, Some(&cache_dir.0));
+        let warm_us = t1.elapsed().as_micros();
+
+        println!(
+            "localization Glacial_P benchmark: subtitles={}, missions={}, prompts={}, discovery_areas={}, cold={}.{:03} ms, warm={}.{:03} ms, disk_hits={}",
+            cold.subtitles.len(),
+            cold.missions.len(),
+            cold.map_text.interaction_prompts.len(),
+            cold.map_text.discovery_areas.len(),
+            cold_us / 1000,
+            cold_us % 1000,
+            warm_us / 1000,
+            warm_us % 1000,
+            LOC_DISK_CACHE_HITS.load(AtomicOrdering::Relaxed),
+        );
+        assert_eq!(cold, warm, "warm disk cache GameTextCatalog must match cold load bit-for-bit");
+        assert!(cold.subtitles.len() >= 1_000);
+        assert!(cold.missions.len() >= 100);
+        assert_eq!(LOC_DISK_CACHE_HITS.load(AtomicOrdering::Relaxed), 1);
+        assert!(warm_us < 20_000, "warm localization disk cache too slow: {warm_us} us");
     }
 }
