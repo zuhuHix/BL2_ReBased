@@ -1207,8 +1207,26 @@ fn blend_index(blend: Blend) -> usize {
 }
 
 /// Extended compiled BL2 material parameters carried on [`MaterialSlot::extra`] for
-/// `Master_World` 3-zone `sw_Colorize`, `Master_Rocks`, `Master_IglooWalls`, and `DecalMaterialSpec`
-/// (`basepass_fog_sky_spec.md` §2–§3; live-frame parity `UNVERIFIED`).
+/// Cooked material GUIDs, texture/scalar/vector parameter overrides, and static permutation metadata
+/// exported from [`MaterialLibrary`] onto [`MaterialSlot`] for runtime SM3->WGSL shader binding
+/// (Lane SM3-LIVE-1; `UNVERIFIED` against live `Borderlands2.exe`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Sm3MaterialData {
+    pub material_id: Option<[u8; 16]>,
+    pub base_material_id: Option<[u8; 16]>,
+    pub base_path: Option<String>,
+    pub cooked_textures: Vec<Option<String>>,
+    pub named_textures: Vec<(String, String)>,
+    pub scalars: Vec<(String, f32)>,
+    pub vectors: Vec<(String, [f32; 4])>,
+    pub static_switches: Vec<(String, bool)>,
+    pub static_component_masks: Vec<(String, crate::material::StaticComponentMask)>,
+}
+
+/// Optional extended compiled BL2 master-material and decal shader metadata carried on
+/// [`MaterialSlot`] only for slots that need it (`Master_World` 3-zone `sw_Colorize`,
+/// `Master_Rocks`, `Master_IglooWalls`, `DecalMaterialSpec`, and `Sm3MaterialData`;
+/// live-frame parity `UNVERIFIED`).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct MaterialSlotExtra {
     pub master_world_colorize: Option<crate::material::MasterWorldColorizeParams>,
@@ -1216,6 +1234,7 @@ pub struct MaterialSlotExtra {
     pub master_igloo_walls: Option<crate::material::MasterIglooWallsParams>,
     pub decal_spec: Option<DecalMaterialSpec>,
     pub is_decal: bool,
+    pub sm3: Option<Box<Sm3MaterialData>>,
 }
 
 /// How a section's material is drawn (module documentation).
@@ -1297,9 +1316,28 @@ impl MaterialSlot {
             slot.diffuse_tint = info.diffuse_tint;
             slot.emissive_color = info.emissive_color;
             slot.specular_color = info.specular_color;
+            let sm3_data = (info.sm3_material_id.is_some() || info.sm3_base_material_id.is_some())
+                .then(|| {
+                    Box::new(Sm3MaterialData {
+                        material_id: info.sm3_material_id,
+                        base_material_id: info.sm3_base_material_id,
+                        base_path: info.base.clone(),
+                        cooked_textures: if !info.sm3_cooked_textures.is_empty() {
+                            info.sm3_cooked_textures.clone()
+                        } else {
+                            info.cooked_textures.iter().cloned().map(Some).collect()
+                        },
+                        named_textures: info.named_textures.clone(),
+                        scalars: info.scalars.clone(),
+                        vectors: info.vectors.clone(),
+                        static_switches: info.static_switches.clone(),
+                        static_component_masks: info.static_component_masks.clone(),
+                    })
+                });
             if info.master_world_colorize.is_some()
                 || info.master_rocks.is_some()
                 || info.master_igloo_walls.is_some()
+                || sm3_data.is_some()
             {
                 slot.extra = Some(Box::new(MaterialSlotExtra {
                     master_world_colorize: info.master_world_colorize.clone(),
@@ -1307,6 +1345,7 @@ impl MaterialSlot {
                     master_igloo_walls: info.master_igloo_walls.clone(),
                     decal_spec: None,
                     is_decal: false,
+                    sm3: sm3_data,
                 }));
             }
             slot.specular_power = if info.is_master_world_vertex_paint_enabled()
@@ -3050,6 +3089,7 @@ pub fn append_decal_quads_with_specs(
                     master_igloo_walls: None,
                     decal_spec: Some(spec),
                     is_decal: true,
+                    sm3: None,
                 })),
             });
             u32::try_from(plan.slots.len() - 1).unwrap_or(u32::MAX)
