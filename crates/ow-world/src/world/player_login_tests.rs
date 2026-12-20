@@ -100,6 +100,9 @@ fn reference_mode_leaves_every_player_login_binding_unbound() {
         IS_MENU_LEVEL_KEY,
         NOTIFY_MATCH_STARTED_KEY,
         GET_GAME_SEQUENCE_KEY,
+        FIND_SEQ_OBJECTS_BY_CLASS_KEY,
+        ADD_PLAYER_TO_DIRECTOR_TRACKS_KEY,
+        SEQUENCE_EVENT_CHECK_ACTIVATE_KEY,
         HAS_CLIENT_LOADED_KEY,
         GET_PLAYER_NET_ADDR_KEY,
         IS_PRIMARY_PLAYER_KEY,
@@ -485,4 +488,168 @@ fn set_anchor_refuses_short_navigation_point_write_free() {
     vm.call(f_set_anchor, Some(pawn), vec![Value::Object(Some(dead_nav))]).unwrap();
     assert_eq!(get_prop(vm, pawn, "Anchor"), Value::Object(None));
     assert_eq!(get_prop(vm, dead_nav, "AnchoredPawn"), Value::Object(None));
+}
+
+#[test]
+fn game_sequence_find_objects_and_match_started_hook_work_in_off() {
+    use std::cell::RefCell;
+
+    let (mut w, obj_cls, actor_cls) = new_world(ParityMode::Off);
+    let obj_prop = PropKind::Object { class: obj_cls };
+    let wi_cls = def_class(&mut w.vm, "Engine.WorldInfo", Some(actor_cls), vec![]);
+    let seq_obj_cls = def_class(&mut w.vm, "Engine.SequenceObject", Some(obj_cls), vec![]);
+    let seq_op_cls = def_class(&mut w.vm, "Engine.SequenceOp", Some(seq_obj_cls), vec![]);
+    let seq_cls = def_class(
+        &mut w.vm,
+        "Engine.Sequence",
+        Some(seq_op_cls),
+        vec![("SequenceObjects", PropKind::Array(Box::new(obj_prop.clone())))],
+    );
+    let interp_cls = def_class(&mut w.vm, "Engine.SeqAct_Interp", Some(seq_op_cls), vec![]);
+    let evt_cls = def_class(&mut w.vm, "Engine.SequenceEvent", Some(seq_op_cls), vec![]);
+
+    let f_get_seq = add_native(&mut w.vm, wi_cls, "Engine.WorldInfo.GetGameSequence", GET_GAME_SEQUENCE_KEY, vec![]);
+    let f_notify = add_native(
+        &mut w.vm,
+        wi_cls,
+        "Engine.WorldInfo.NotifyMatchStarted",
+        NOTIFY_MATCH_STARTED_KEY,
+        vec![("a", PropKind::Bool), ("b", PropKind::Bool), ("c", PropKind::Bool)],
+    );
+    let p_desired = w.vm.space.names.intern("DesiredClass");
+    let p_recursive = w.vm.space.names.intern("bRecursive");
+    let out_arr = w.vm.space.names.intern("OutputObjects");
+    let f_find = w
+        .vm
+        .declare_function(
+            FunctionDecl::native(
+                ObjectPath::parse("Engine.Sequence.FindSeqObjectsByClass").unwrap(),
+                FIND_SEQ_OBJECTS_BY_CLASS_KEY,
+            )
+            .with_owner(seq_cls)
+            .with_params(vec![
+                PropertyDecl::new(p_desired, PropKind::Class { meta: seq_obj_cls }),
+                PropertyDecl::new(p_recursive, PropKind::Bool),
+                PropertyDecl::new(out_arr, PropKind::Array(Box::new(obj_prop)))
+                    .with_flags(PropertyDecl::PARAM | PropertyDecl::OUT),
+            ]),
+        )
+        .unwrap();
+    let f_add_dir = add_native(
+        &mut w.vm,
+        interp_cls,
+        "Engine.SeqAct_Interp.AddPlayerToDirectorTracks",
+        ADD_PLAYER_TO_DIRECTOR_TRACKS_KEY,
+        vec![("PC", PropKind::Object { class: actor_cls })],
+    );
+    let f_chk_act = add_native(
+        &mut w.vm,
+        evt_cls,
+        "Engine.SequenceEvent.CheckActivate",
+        SEQUENCE_EVENT_CHECK_ACTIVATE_KEY,
+        vec![
+            ("Orig", PropKind::Object { class: actor_cls }),
+            ("Inst", PropKind::Object { class: actor_cls }),
+            ("bTest", PropKind::Bool),
+            ("Idx", PropKind::Array(Box::new(PropKind::Int))),
+            ("bPushTop", PropKind::Bool),
+        ],
+    );
+
+    let wi = w.vm.instantiate(wi_cls, "WI_0").unwrap();
+    let main_seq = w.vm.instantiate(seq_cls, "Main_Sequence").unwrap();
+    let sub_seq = w.vm.instantiate(seq_cls, "Sub_Sequence").unwrap();
+    let op1 = w.vm.instantiate(interp_cls, "Interp_0").unwrap();
+    let op2 = w.vm.instantiate(interp_cls, "Interp_1").unwrap();
+    let evt = w.vm.instantiate(evt_cls, "Evt_0").unwrap();
+    set_prop(
+        &mut w.vm,
+        sub_seq,
+        "SequenceObjects",
+        Value::array(vec![Value::Object(Some(op2))]),
+    );
+    set_prop(
+        &mut w.vm,
+        main_seq,
+        "SequenceObjects",
+        Value::array(vec![Value::Object(Some(op1)), Value::Object(Some(sub_seq)), Value::Object(Some(evt))]),
+    );
+
+    // Before recording sequences, GetGameSequence returns None.
+    assert_eq!(ret(&mut w.vm, f_get_seq, Some(wi), vec![]), Value::Object(None));
+    w.record_game_sequences([main_seq]).unwrap();
+    assert_eq!(w.game_sequences(), &[main_seq]);
+    assert_eq!(w.primary_game_sequence(), Some(main_seq));
+    assert_eq!(ret(&mut w.vm, f_get_seq, Some(wi), vec![]), Value::Object(Some(main_seq)));
+
+    // FindSeqObjectsByClass non-recursive vs recursive.
+    let res_flat = w
+        .vm
+        .call(
+            f_find,
+            Some(main_seq),
+            vec![Value::Class(Some(interp_cls)), Value::Bool(false), Value::array(vec![])],
+        )
+        .unwrap();
+    assert_eq!(res_flat.outs.len(), 3);
+    assert_eq!(res_flat.outs[2], Value::array(vec![Value::Object(Some(op1))]));
+
+    let res_rec = w
+        .vm
+        .call(
+            f_find,
+            Some(main_seq),
+            vec![Value::Class(Some(interp_cls)), Value::Bool(true), Value::array(vec![])],
+        )
+        .unwrap();
+    assert_eq!(
+        res_rec.outs[2],
+        Value::array(vec![Value::Object(Some(op1)), Value::Object(Some(op2))])
+    );
+
+    // AddPlayerToDirectorTracks & CheckActivate succeed cleanly on live receivers.
+    assert_eq!(ret(&mut w.vm, f_add_dir, Some(op1), vec![Value::Object(None)]), Value::None);
+    assert_eq!(
+        ret(
+            &mut w.vm,
+            f_chk_act,
+            Some(evt),
+            vec![
+                Value::Object(None),
+                Value::Object(None),
+                Value::Bool(false),
+                Value::array(vec![]),
+                Value::Bool(false),
+            ]
+        ),
+        Value::Bool(false)
+    );
+
+    // NotifyMatchStarted invokes LevelSequenceBringupHook with loaded sequences.
+    let seen: Rc<RefCell<Vec<(Vec<ObjRef>, crate::world::SequenceBringupEvent)>>> = Rc::new(RefCell::new(Vec::new()));
+    let seen_cb = Rc::clone(&seen);
+    crate::world::set_level_sequence_bringup(
+        &mut w.vm,
+        Rc::new(move |_vm, seqs, ev| {
+            seen_cb.borrow_mut().push((seqs.to_vec(), ev));
+            Ok(())
+        }),
+    )
+    .unwrap();
+    w.vm
+        .call(f_notify, Some(wi), vec![Value::Bool(true), Value::Bool(true), Value::Bool(false)])
+        .unwrap();
+    let log = seen.borrow();
+    assert_eq!(log.len(), 1);
+    assert_eq!(
+        log[0],
+        (
+            vec![main_seq],
+            crate::world::SequenceBringupEvent::MatchStarted {
+                activate_level_startup: true,
+                activate_level_beginning: true,
+                activate_level_loaded: false,
+            }
+        )
+    );
 }

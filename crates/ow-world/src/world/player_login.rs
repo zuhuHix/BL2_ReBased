@@ -45,6 +45,9 @@ pub const IS_CONSOLE_BUILD_KEY: &str = "WorldInfo.IsConsoleBuild(byte)";
 pub const IS_MENU_LEVEL_KEY: &str = "WorldInfo.IsMenuLevel(string)";
 pub const NOTIFY_MATCH_STARTED_KEY: &str = "WorldInfo.NotifyMatchStarted(bool,bool,bool)";
 pub const GET_GAME_SEQUENCE_KEY: &str = "WorldInfo.GetGameSequence()";
+pub const FIND_SEQ_OBJECTS_BY_CLASS_KEY: &str = "Sequence.FindSeqObjectsByClass(class,bool,array)";
+pub const ADD_PLAYER_TO_DIRECTOR_TRACKS_KEY: &str = "SeqAct_Interp.AddPlayerToDirectorTracks(object)";
+pub const SEQUENCE_EVENT_CHECK_ACTIVATE_KEY: &str = "SequenceEvent.CheckActivate(object,object,bool,array,bool)";
 pub const HAS_CLIENT_LOADED_KEY: &str = "PlayerController.HasClientLoadedCurrentWorld()";
 pub const GET_PLAYER_NET_ADDR_KEY: &str = "PlayerController.GetPlayerNetworkAddress()";
 pub const IS_PRIMARY_PLAYER_KEY: &str = "PlayerController.IsPrimaryPlayer()";
@@ -133,13 +136,16 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     if vm.parity != ParityMode::Off {
         return Ok(());
     }
-    let engine_bindings: [(&str, ow_vm::api::NativeFn); 24] = [
+    let engine_bindings: [(&str, ow_vm::api::NativeFn); 27] = [
         (GET_NEXT_PLAYER_ID_KEY, Rc::new(get_next_player_id)),
         (IS_IN_SEAMLESS_TRAVEL_KEY, Rc::new(is_in_seamless_travel)),
         (IS_CONSOLE_BUILD_KEY, Rc::new(is_console_build)),
         (IS_MENU_LEVEL_KEY, Rc::new(is_menu_level)),
         (NOTIFY_MATCH_STARTED_KEY, Rc::new(notify_match_started)),
         (GET_GAME_SEQUENCE_KEY, Rc::new(get_game_sequence)),
+        (FIND_SEQ_OBJECTS_BY_CLASS_KEY, Rc::new(find_seq_objects_by_class)),
+        (ADD_PLAYER_TO_DIRECTOR_TRACKS_KEY, Rc::new(add_player_to_director_tracks)),
+        (SEQUENCE_EVENT_CHECK_ACTIVATE_KEY, Rc::new(sequence_event_check_activate)),
         (HAS_CLIENT_LOADED_KEY, Rc::new(has_client_loaded_current_world)),
         (GET_PLAYER_NET_ADDR_KEY, Rc::new(get_player_network_address)),
         (IS_PRIMARY_PLAYER_KEY, Rc::new(is_primary_player)),
@@ -416,14 +422,128 @@ fn is_menu_level(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 fn notify_match_started(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const WHAT: &str = "WorldInfo.NotifyMatchStarted";
     let _me = require_live_receiver(c.vm, c.this, "Engine.WorldInfo", WHAT)?;
-    // Kismet level-loaded / beginning / startup sequence activation is LayerAbsent (UNVERIFIED).
+    let opt_bool = |idx: usize| -> bool {
+        match c.arg(idx) {
+            Ok(Value::Bool(b)) => *b,
+            _ => true,
+        }
+    };
+    let event = crate::world::SequenceBringupEvent::MatchStarted {
+        activate_level_startup: opt_bool(0),
+        activate_level_beginning: opt_bool(1),
+        activate_level_loaded: opt_bool(2),
+    };
+    crate::world::notify_level_sequence_bringup(c.vm, event)?;
     Ok(Value::None)
 }
 
 fn get_game_sequence(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const WHAT: &str = "WorldInfo.GetGameSequence";
     let _me = require_live_receiver(c.vm, c.this, "Engine.WorldInfo", WHAT)?;
-    Ok(Value::Object(None))
+    let primary = match c.vm.service::<crate::world::GameSequences>() {
+        Some(svc) => svc
+            .try_borrow()
+            .map_err(|_| VmError::ServiceBorrowed("GameSequences"))?
+            .primary(),
+        None => None,
+    };
+    Ok(Value::Object(primary))
+}
+
+fn find_seq_objects_by_class(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    const WHAT: &str = "Sequence.FindSeqObjectsByClass";
+    if c.vm.parity != ParityMode::Off {
+        return Err(NotYet::not_ported(format!("{WHAT} under ParityMode::Reference"), RECORD).into());
+    }
+    let root = require_live_receiver(c.vm, c.this, "Engine.Sequence", WHAT)?;
+    let target_class = match c.arg(0)? {
+        Value::Class(cls) => *cls,
+        Value::None => None,
+        other => return Err(script(WHAT, format!("DesiredClass holds {}, expected class", other.kind_name()))),
+    };
+    let recursive = match c.arg(1) {
+        Ok(Value::Bool(b)) => *b,
+        _ => true,
+    };
+    let mut results: Vec<Value> = match c.arg(2) {
+        Ok(Value::Array(existing)) => existing.as_ref().clone(),
+        _ => Vec::new(),
+    };
+    if let Some(target_cls) = target_class {
+        let seq_cls = c.vm.space.classes.by_path("Engine.Sequence");
+        let mut visited = ow_core::DetSet::new();
+        let mut stack = vec![root];
+        while let Some(seq) = stack.pop() {
+            if !visited.insert(seq) {
+                continue;
+            }
+            if c.vm.defs.ensure_loaded(&mut c.vm.space, seq).is_err() {
+                continue;
+            }
+            let Ok(seq_obj) = c.vm.space.heap.get(seq) else {
+                continue;
+            };
+            if seq_obj.destroyed {
+                continue;
+            }
+            let Some(prop) = c.vm.space.prop(seq_obj.class, "SequenceObjects") else {
+                continue;
+            };
+            let items: Vec<ObjRef> = match c.vm.space.read(seq, PropAddr::scalar(prop)) {
+                Ok(Value::Array(arr)) => arr
+                    .iter()
+                    .filter_map(|v| match v {
+                        Value::Object(Some(r)) => Some(*r),
+                        _ => None,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            for item in items {
+                let Ok(obj) = c.vm.space.heap.get(item) else {
+                    continue;
+                };
+                if obj.destroyed {
+                    continue;
+                }
+                let item_cls = obj.class;
+                if c.vm.space.classes.is_child_of(item_cls, target_cls) {
+                    if c.vm.defs.ensure_loaded(&mut c.vm.space, item).is_ok() {
+                        results.push(Value::Object(Some(item)));
+                    }
+                }
+                if recursive && seq_cls.is_some_and(|sc| c.vm.space.classes.is_child_of(item_cls, sc)) {
+                    stack.push(item);
+                }
+            }
+        }
+    }
+    if c.arg_count() > 2 {
+        c.set_out(2, Value::array(results))?;
+    }
+    Ok(Value::None)
+}
+
+fn add_player_to_director_tracks(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    const WHAT: &str = "SeqAct_Interp.AddPlayerToDirectorTracks";
+    if c.vm.parity != ParityMode::Off {
+        return Err(NotYet::not_ported(format!("{WHAT} under ParityMode::Reference"), RECORD).into());
+    }
+    let _me = require_live_receiver(c.vm, c.this, "Engine.SeqAct_Interp", WHAT)?;
+    // Host MatineeRuntime resolves local players when activating InterpGroupDirector tracks; during PostLogin
+    // no director group is active yet (UNVERIFIED).
+    Ok(Value::None)
+}
+
+fn sequence_event_check_activate(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    const WHAT: &str = "SequenceEvent.CheckActivate";
+    if c.vm.parity != ParityMode::Off {
+        return Err(NotYet::not_ported(format!("{WHAT} under ParityMode::Reference"), RECORD).into());
+    }
+    let _me = require_live_receiver(c.vm, c.this, "Engine.SequenceEvent", WHAT)?;
+    // Kismet event impulse dispatch belongs to the Phase 2B Kismet runtime (keep-existing binding so Phase 2B can
+    // provide full CheckActivate dispatch without changing ow-world; UNVERIFIED).
+    Ok(Value::Bool(false))
 }
 
 fn is_primary_player(c: &mut NativeCall<'_>) -> Result<Value, VmError> {

@@ -93,8 +93,14 @@ pub const DIRECTOR_GROUP_CLASS: &str = "Engine.InterpGroupDirector";
 pub const AI_GROUP_CLASS: &str = "Engine.InterpGroupAI";
 /// Multi-actor Kismet object list variable (`ObjList[]`; UNVERIFIED in game).
 pub const OBJECT_LIST_VARIABLE_CLASS: &str = "Engine.SeqVar_ObjectList";
+/// Volume-backed Kismet object list variable (inherits `SeqVar_ObjectList`; UNVERIFIED in game).
+pub const OBJECT_VOLUME_VARIABLE_CLASS: &str = "Engine.SeqVar_ObjectVolume";
 /// Named Kismet variable (`FindVarName`; UNVERIFIED in game).
 pub const NAMED_VARIABLE_CLASS: &str = "Engine.SeqVar_Named";
+/// Player-targeting Kismet variable (UNVERIFIED in game).
+pub const PLAYER_VARIABLE_CLASS: &str = "Engine.SeqVar_Player";
+/// Subsequence external variable portal (`VariableLabel`; UNVERIFIED in game).
+pub const EXTERNAL_VARIABLE_CLASS: &str = "Engine.SeqVar_External";
 /// The movement track class.
 pub const MOVE_TRACK_CLASS: &str = "Engine.InterpTrackMove";
 /// The event track class.
@@ -688,8 +694,17 @@ pub struct MatineeRuntime {
     op_order: Vec<ObjRef>,
     graph_complete: bool,
     graph_incomplete_reason: Option<String>,
+    graph_incomplete: DetMap<String, usize>,
     initialized_load_ops: bool,
     last_presentation: MatineePresentationFrame,
+    /// When true (live-play `ParityMode::Off` only), unsupported track classes, `bIsSkipped` /
+    /// `bInterpForPathBuilding`, `SubTracks` / `IMR_LookAtGroup`, and unrelated graph incompleteness degrade
+    /// gracefully into structured `skipped_diagnostics` counters instead of halting Tick 1 (UNVERIFIED).
+    live_play_diagnostics: bool,
+    /// Total `SeqAct_Interp` activations executed by this runtime.
+    activations: usize,
+    /// Structured counts of skipped/deferred Matinee features in live-play `ParityMode::Off`.
+    skipped_diagnostics: DetMap<String, usize>,
 }
 
 /// The `InputLinkIdx` on an incoming link to `op` whose source is a level-load event or reachable from one
@@ -734,9 +749,44 @@ impl MatineeRuntime {
             op_order,
             graph_complete,
             graph_incomplete_reason,
+            graph_incomplete: graph.incomplete.clone(),
             initialized_load_ops: false,
             last_presentation: MatineePresentationFrame::default(),
+            live_play_diagnostics: false,
+            activations: 0,
+            skipped_diagnostics: DetMap::new(),
         }
+    }
+
+    /// Enables or disables live-play `ParityMode::Off` diagnostic fallbacks for unsupported Matinee tracks,
+    /// `bIsSkipped` / `bInterpForPathBuilding`, `SubTracks` / `IMR_LookAtGroup`, and unrelated graph incompleteness
+    /// (UNVERIFIED). Has no effect in `ParityMode::Reference`, which always refuses strictly.
+    pub fn with_live_play_diagnostics(mut self, enabled: bool) -> Self {
+        self.live_play_diagnostics = enabled;
+        if enabled {
+            for (why, &n) in &self.graph_incomplete {
+                *self
+                    .skipped_diagnostics
+                    .entry(format!("KismetGraph.incomplete:{why}"))
+                    .or_insert(0) += n;
+            }
+        }
+        self
+    }
+
+    /// Whether live-play diagnostic fallbacks are enabled on this runtime.
+    pub fn is_live_play_diagnostics(&self) -> bool {
+        self.live_play_diagnostics
+    }
+
+    /// Total `SeqAct_Interp` activations executed by this runtime.
+    pub fn activations(&self) -> usize {
+        self.activations
+    }
+
+    /// Structured counts of Matinee tracks/flags/variables skipped or degraded during live-play `ParityMode::Off`.
+    pub fn skipped_diagnostics(&self) -> &DetMap<String, usize> {
+        &self.skipped_diagnostics
     }
 
     /// Registers a single `SeqAct_Interp` op directly (useful for synthetic unit tests).
@@ -772,7 +822,8 @@ impl MatineeRuntime {
     /// Returns `Ok(true)` if any binding op is active/pending-at-load, `Ok(false)` if all are inactive, or
     /// `Err(NotYet)` if the graph is incomplete, an op is unmanaged, or an unmanaged op is already marked `bIsPlaying`.
     pub fn check_actor_ops(&self, vm: &Vm, class: &str, ops: &DetSet<ObjRef>) -> Result<bool, NotYet> {
-        if !self.graph_complete {
+        let live_off = self.live_play_diagnostics && vm.parity == ParityMode::Off;
+        if !self.graph_complete && !live_off {
             let why = self.graph_incomplete_reason.as_deref().unwrap_or("unknown");
             return Err(NotYet::not_read(
                 format!("how the Matinee op binding an interpolating {class} starts: the Kismet graph is incomplete ({why})"),
@@ -782,6 +833,9 @@ impl MatineeRuntime {
         let mut any_active = false;
         for &op in ops {
             let Some(state) = self.ops.get(&op) else {
+                if live_off {
+                    continue;
+                }
                 return Err(NotYet::layer_absent(
                     format!("the Matinee playback that moves a bound interpolating {class}"),
                     "Kismet and Matinee playback in the world",
@@ -795,6 +849,9 @@ impl MatineeRuntime {
                 let heap_playing = opt_scalar_bool(&vm.space, op, "bIsPlaying", false)
                     .map_err(|e| NotYet::not_read(format!("SeqAct_Interp.bIsPlaying: {e}"), KISMET_RECORD))?;
                 if heap_playing {
+                    if live_off {
+                        continue;
+                    }
                     return Err(NotYet::not_read(
                         format!(
                             "a SeqAct_Interp binding {class} that is already marked bIsPlaying outside MatineeRuntime"
@@ -818,6 +875,7 @@ impl MatineeRuntime {
             )
             .into());
         }
+        let live_off = self.live_play_diagnostics;
         let Some(entry) = self.ops.get_mut(&op) else {
             return Err(NotYet::layer_absent(
                 "activating a SeqAct_Interp op not registered in MatineeRuntime",
@@ -838,8 +896,22 @@ impl MatineeRuntime {
             return Ok(());
         }
         let mark = WriteMark::now(vm);
-        let result = activate_inactive(vm, entry, input, &mut self.last_presentation);
-        result.map_err(|e| mark.mark_all(vm, e))
+        let result = activate_inactive(
+            vm,
+            entry,
+            input,
+            &mut self.last_presentation,
+            live_off.then_some(&mut self.skipped_diagnostics),
+        );
+        match result {
+            Ok(activated) => {
+                if activated {
+                    self.activations += 1;
+                }
+                Ok(())
+            }
+            Err(e) => Err(mark.mark_all(vm, e)),
+        }
     }
 
     /// Advances all active `SeqAct_Interp` ops by `dt` seconds (`UpdateOp` -> `StepInterp` -> `UpdateInterp` ->
@@ -874,15 +946,28 @@ impl MatineeRuntime {
                     continue;
                 }
                 let raw_idx = self.ops[&op].load_input_idx;
-                let input = Input::from_index(raw_idx).ok_or_else(|| {
-                    NotYet::not_read(
-                        format!("SeqAct_Interp level-load activation with unknown InputLinkIdx {raw_idx}"),
-                        KISMET_RECORD,
-                    )
-                })?;
+                let input = match Input::from_index(raw_idx) {
+                    Some(i) => i,
+                    None if self.live_play_diagnostics => {
+                        *self
+                            .skipped_diagnostics
+                            .entry(format!("SeqAct_Interp.UnknownInputLinkIdx({raw_idx})"))
+                            .or_insert(0) += 1;
+                        self.ops.get_mut(&op).unwrap().pending_at_load = false;
+                        continue;
+                    }
+                    None => {
+                        return Err(NotYet::not_read(
+                            format!("SeqAct_Interp level-load activation with unknown InputLinkIdx {raw_idx}"),
+                            KISMET_RECORD,
+                        )
+                        .into());
+                    }
+                };
                 self.activate(vm, op, input)?;
             }
         }
+        let live_off = self.live_play_diagnostics;
         let order = self.op_order.clone();
         for op in order {
             let Some(state) = self.ops.get_mut(&op) else {
@@ -891,7 +976,13 @@ impl MatineeRuntime {
             if !state.active {
                 continue;
             }
-            update_op(vm, state, dt, &mut self.last_presentation)?;
+            update_op(
+                vm,
+                state,
+                dt,
+                &mut self.last_presentation,
+                live_off.then_some(&mut self.skipped_diagnostics),
+            )?;
         }
         if let Some(cam) = &mut self.last_presentation.director_camera {
             cam.fade_alpha = self.last_presentation.fade_alpha;
@@ -920,21 +1011,38 @@ struct OpSnapshot {
     client_side_only: bool,
 }
 
-fn read_op_snapshot(space: &ObjectSpace, op: ObjRef, fallback_position: f32) -> Result<OpSnapshot, VmError> {
+fn read_op_snapshot(
+    space: &ObjectSpace,
+    op: ObjRef,
+    fallback_position: f32,
+    mut skipped: Option<&mut DetMap<String, usize>>,
+) -> Result<Option<OpSnapshot>, VmError> {
     let bad = |e: String| NotYet::not_read(format!("SeqAct_Interp property validation failed: {e}"), KISMET_RECORD);
     if opt_scalar_bool(space, op, "bIsSkipped", false).map_err(&bad)? {
+        if let Some(diag) = skipped.as_deref_mut() {
+            *diag.entry("SeqAct_Interp.bIsSkipped".to_string()).or_insert(0) += 1;
+            return Ok(None);
+        }
         return Err(NotYet::not_read("SeqAct_Interp with bIsSkipped set", KISMET_RECORD).into());
     }
     if opt_scalar_bool(space, op, "bInterpForPathBuilding", false).map_err(&bad)? {
+        if let Some(diag) = skipped.as_deref_mut() {
+            *diag.entry("SeqAct_Interp.bInterpForPathBuilding".to_string()).or_insert(0) += 1;
+            return Ok(None);
+        }
         return Err(NotYet::not_read("SeqAct_Interp with bInterpForPathBuilding set", KISMET_RECORD).into());
     }
     let position = opt_scalar_float(space, op, "Position", fallback_position).map_err(&bad)?;
     let play_rate = opt_scalar_float(space, op, "PlayRate", 1.0).map_err(&bad)?;
     if play_rate < 0.0 {
+        if let Some(diag) = skipped.as_deref_mut() {
+            *diag.entry("SeqAct_Interp.NegativePlayRate".to_string()).or_insert(0) += 1;
+            return Ok(None);
+        }
         return Err(NotYet::not_read("SeqAct_Interp with negative PlayRate", KISMET_RECORD).into());
     }
     let force_start_position = opt_scalar_float(space, op, "ForceStartPosition", 0.0).map_err(&bad)?;
-    Ok(OpSnapshot {
+    Ok(Some(OpSnapshot {
         position,
         play_rate,
         playing: opt_scalar_bool(space, op, "bIsPlaying", false).map_err(&bad)?,
@@ -951,7 +1059,7 @@ fn read_op_snapshot(space: &ObjectSpace, op: ObjRef, fallback_position: f32) -> 
         fire_complete_on_last_frame: opt_scalar_bool(space, op, "bFireCompleteEventWhenJumpToLastFrame", false)
             .map_err(&bad)?,
         client_side_only: opt_scalar_bool(space, op, "bClientSideOnly", false).map_err(&bad)?,
-    })
+    }))
 }
 
 /// Loads and validates `InterpData`, all non-folder `InterpGroups`, their tracks, and bound group actors for `op`
@@ -960,6 +1068,7 @@ fn build_group_instances(
     vm: &mut Vm,
     op: ObjRef,
     start_position: f32,
+    mut skipped: Option<&mut DetMap<String, usize>>,
 ) -> Result<(Option<ObjRef>, f32, Vec<GroupInst>, Vec<String>), VmError> {
     let links = match scalar_prop_opt(&vm.space, op, "VariableLinks")
         .map_err(|e| NotYet::not_read(format!("SeqAct_Interp.VariableLinks: {e}"), KISMET_RECORD))?
@@ -999,7 +1108,9 @@ fn build_group_instances(
                 }
                 continue;
             }
-            if is_class_or_child(&vm.space, var_class_id, &class, OBJECT_LIST_VARIABLE_CLASS) {
+            if is_class_or_child(&vm.space, var_class_id, &class, OBJECT_LIST_VARIABLE_CLASS)
+                || is_class_or_child(&vm.space, var_class_id, &class, OBJECT_VOLUME_VARIABLE_CLASS)
+            {
                 if let Some((Value::Array(items), decl)) = scalar_prop_opt(&vm.space, var, "ObjList")
                     .map_err(|e| NotYet::not_read(format!("SeqVar_ObjectList.ObjList: {e}"), KISMET_RECORD))?
                     && matches!(decl.kind, PropKind::Array(_))
@@ -1009,6 +1120,15 @@ fn build_group_instances(
                             group_actors.push((desc.clone(), *actor));
                         }
                     }
+                }
+            } else if is_class_or_child(&vm.space, var_class_id, &class, PLAYER_VARIABLE_CLASS) {
+                for actor in resolve_player_variable_actors(&vm.space, vm, var) {
+                    group_actors.push((desc.clone(), actor));
+                }
+            } else if is_class_or_child(&vm.space, var_class_id, &class, EXTERNAL_VARIABLE_CLASS) {
+                let mut visited = DetSet::new();
+                for actor in resolve_external_variable_actors(vm, var, &mut visited) {
+                    group_actors.push((desc.clone(), actor));
                 }
             } else if class == super::OBJECT_VARIABLE_CLASS {
                 if let Some((&Value::Object(Some(actor)), decl)) = scalar_prop_opt(&vm.space, var, "ObjValue")
@@ -1030,11 +1150,15 @@ fn build_group_instances(
                     }
                 }
             } else if !super::NO_ACTOR_VARIABLES.contains(&class.as_str()) {
-                return Err(NotYet::not_read(
-                    format!("SeqAct_Interp linked variable of unread class {class}"),
-                    KISMET_RECORD,
-                )
-                .into());
+                if let Some(diag) = skipped.as_deref_mut() {
+                    *diag.entry(format!("SeqAct_Interp.UnreadVar:{class}")).or_insert(0) += 1;
+                } else {
+                    return Err(NotYet::not_read(
+                        format!("SeqAct_Interp linked variable of unread class {class}"),
+                        KISMET_RECORD,
+                    )
+                    .into());
+                }
             }
         }
     }
@@ -1168,7 +1292,15 @@ fn build_group_instances(
                 if gate.skipped_by_group() {
                     continue;
                 }
-                let bound = instantiate_track(vm, t, gate, actor, start_position, &mut presentation_tracks)?;
+                let bound = instantiate_track(
+                    vm,
+                    t,
+                    gate,
+                    actor,
+                    start_position,
+                    &mut presentation_tracks,
+                    skipped.as_deref_mut(),
+                )?;
                 tracks.push(bound);
             }
             groups.push(GroupInst {
@@ -1253,7 +1385,7 @@ fn read_group_anim_sets(space: &ObjectSpace, group: ObjRef) -> Vec<String> {
 
 /// Resolves a `SeqVar_Named` (`FindVarName`) against resident `SequenceObjects` in `op`'s owning `Sequence` chain
 /// without triggering lazy loads (UNVERIFIED in game).
-fn resolve_named_variable_actors(space: &ObjectSpace, op: ObjRef, target_name: &str) -> Vec<ObjRef> {
+pub(crate) fn resolve_named_variable_actors(space: &ObjectSpace, op: ObjRef, target_name: &str) -> Vec<ObjRef> {
     let mut out = Vec::new();
     let mut cur = space.heap.get(op).ok().and_then(|o| o.outer);
     let mut guard = 0usize;
@@ -1303,8 +1435,137 @@ fn resolve_named_variable_actors(space: &ObjectSpace, op: ObjRef, target_name: &
     out
 }
 
-fn is_class_or_child(space: &ObjectSpace, class_id: ow_object::ids::ClassId, class_path: &str, target: &str) -> bool {
+pub(crate) fn is_class_or_child(
+    space: &ObjectSpace,
+    class_id: ow_object::ids::ClassId,
+    class_path: &str,
+    target: &str,
+) -> bool {
     class_path == target || space.classes.by_path(target).is_some_and(|c| space.classes.is_child_of(class_id, c))
+}
+
+/// Resolves a `SeqVar_Player` variable: binds any explicit `ObjValue` and live local player pawns/controllers from
+/// `Actors::local_players()` (UNVERIFIED in game).
+pub(crate) fn resolve_player_variable_actors(space: &ObjectSpace, vm: &Vm, var: ObjRef) -> Vec<ObjRef> {
+    let mut out = Vec::new();
+    if let Ok(Some((&Value::Object(Some(a)), _))) = scalar_prop_opt(space, var, "ObjValue") {
+        out.push(a);
+    }
+    if let Ok(actors) = ow_world::actors::actors_of(vm)
+        && let Ok(guard) = actors.try_borrow()
+    {
+        for &ctrl in guard.local_players() {
+            if space.heap.get(ctrl).is_ok_and(|o| !o.destroyed) {
+                if let Some(pawn) = super::read_scalar_object(space, ctrl, "Pawn")
+                    && space.heap.get(pawn).is_ok_and(|o| !o.destroyed)
+                    && !out.contains(&pawn)
+                {
+                    out.push(pawn);
+                }
+                if !out.contains(&ctrl) {
+                    out.push(ctrl);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Resolves a `SeqVar_External` subsequence portal by walking up to its outer `Sequence`'s `VariableLinks` matching
+/// `VariableLabel` (or `VarName`), cycle-safe via `visited` (UNVERIFIED in game).
+pub(crate) fn resolve_external_variable_actors(
+    vm: &mut Vm,
+    var: ObjRef,
+    visited: &mut DetSet<ObjRef>,
+) -> Vec<ObjRef> {
+    if !visited.insert(var) {
+        return Vec::new();
+    }
+    let label = match scalar_prop_opt(&vm.space, var, "VariableLabel") {
+        Ok(Some((v, _))) => text_of(vm, v).filter(|s| !s.is_empty() && s != "None"),
+        _ => None,
+    }
+    .or_else(|| match scalar_prop_opt(&vm.space, var, "VarName") {
+        Ok(Some((v, _))) => text_of(vm, v).filter(|s| !s.is_empty() && s != "None"),
+        _ => None,
+    });
+    let Some(label) = label else {
+        return Vec::new();
+    };
+    let Some(seq) = vm.space.heap.get(var).ok().and_then(|o| o.outer) else {
+        return Vec::new();
+    };
+    let linked: Vec<ObjRef> = match read(&vm.space, seq, "VariableLinks") {
+        Some(Value::Array(links)) => {
+            let mut found = Vec::new();
+            for link in links.iter() {
+                let desc = field(&vm.space, link, "LinkDesc").and_then(|v| text_of(vm, v));
+                if !desc.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(&label)) {
+                    continue;
+                }
+                if let Some(Value::Array(vars)) = field(&vm.space, link, "LinkedVariables") {
+                    for v in vars.iter() {
+                        if let Value::Object(Some(r)) = v {
+                            found.push(*r);
+                        }
+                    }
+                }
+            }
+            found
+        }
+        _ => Vec::new(),
+    };
+    let mut out = Vec::new();
+    for target in linked {
+        if vm.defs.ensure_loaded(&mut vm.space, target).is_err() {
+            continue;
+        }
+        let Ok(obj) = vm.space.heap.get(target) else {
+            continue;
+        };
+        let cls_id = obj.class;
+        let cpath = ow_attr::eval::class_path(&vm.space, target);
+        if is_class_or_child(&vm.space, cls_id, &cpath, EXTERNAL_VARIABLE_CLASS) {
+            for a in resolve_external_variable_actors(vm, target, visited) {
+                if !out.contains(&a) {
+                    out.push(a);
+                }
+            }
+        } else if is_class_or_child(&vm.space, cls_id, &cpath, OBJECT_LIST_VARIABLE_CLASS)
+            || is_class_or_child(&vm.space, cls_id, &cpath, OBJECT_VOLUME_VARIABLE_CLASS)
+        {
+            if let Ok(Some((Value::Array(items), _))) = scalar_prop_opt(&vm.space, target, "ObjList") {
+                for item in items.iter() {
+                    if let Value::Object(Some(a)) = item
+                        && !out.contains(a)
+                    {
+                        out.push(*a);
+                    }
+                }
+            }
+        } else if is_class_or_child(&vm.space, cls_id, &cpath, PLAYER_VARIABLE_CLASS) {
+            for a in resolve_player_variable_actors(&vm.space, vm, target) {
+                if !out.contains(&a) {
+                    out.push(a);
+                }
+            }
+        } else if is_class_or_child(&vm.space, cls_id, &cpath, NAMED_VARIABLE_CLASS) {
+            if let Ok(Some((v, _))) = scalar_prop_opt(&vm.space, target, "FindVarName")
+                && let Some(find_name) = text_of(vm, v).filter(|s| !s.is_empty() && s != "None")
+            {
+                for a in resolve_named_variable_actors(&vm.space, seq, &find_name) {
+                    if !out.contains(&a) {
+                        out.push(a);
+                    }
+                }
+            }
+        } else if let Ok(Some((&Value::Object(Some(a)), _))) = scalar_prop_opt(&vm.space, target, "ObjValue")
+            && !out.contains(&a)
+        {
+            out.push(a);
+        }
+    }
+    out
 }
 
 fn resolve_director_players(
@@ -1357,20 +1618,58 @@ fn instantiate_track(
     actor: Option<ObjRef>,
     start_position: f32,
     presentation_tracks: &mut Vec<String>,
+    mut skipped: Option<&mut DetMap<String, usize>>,
 ) -> Result<BoundTrack, VmError> {
     let t_class_id = vm.space.heap.get(t)?.class;
     let t_class_path = ow_attr::eval::class_path(&vm.space, t);
     let leaf = t_class_path.rsplit('.').next().unwrap_or_default();
 
     if is_class_or_child(&vm.space, t_class_id, &t_class_path, MOVE_TRACK_CLASS) {
-        let parsed = track::read_move(&vm.space, t)?;
+        let parsed = match skipped.as_deref_mut() {
+            Some(diag) => match track::read_move_live_play(&vm.space, t, diag) {
+                Ok(p) => p,
+                Err(_) => {
+                    *diag.entry(format!("InterpTrack.ReadError:{t_class_path}")).or_insert(0) += 1;
+                    presentation_tracks.push(t_class_path.clone());
+                    return Ok(BoundTrack { gate, inst: TrackInst::PresentationNoOp(t_class_path) });
+                }
+            },
+            None => track::read_move(&vm.space, t)?,
+        };
         let inst = match actor {
             Some(a) if !vm.space.heap.get(a)?.destroyed => {
-                let (loc, rot) = transform(&vm.space, a).map_err(|why| {
-                    NotYet::not_read(format!("Matinee group actor transform unreadable: {why}"), KISMET_RECORD)
-                })?;
-                let _ = plan_attached_updates(vm, a, loc, rot)?;
-                let base = read_base_transform(&vm.space, a)?;
+                let (loc, rot) = match transform(&vm.space, a) {
+                    Ok(pose) => pose,
+                    Err(why) => {
+                        if let Some(diag) = skipped.as_deref_mut() {
+                            *diag.entry(format!("InterpTrackMove.UnreadableActorTransform:{why}")).or_insert(0) += 1;
+                            return Ok(BoundTrack { gate, inst: TrackInst::PresentationNoOp(t_class_path) });
+                        }
+                        return Err(NotYet::not_read(
+                            format!("Matinee group actor transform unreadable: {why}"),
+                            KISMET_RECORD,
+                        )
+                        .into());
+                    }
+                };
+                if let Err(err) = plan_attached_updates(vm, a, loc, rot) {
+                    if let Some(diag) = skipped.as_deref_mut() {
+                        *diag.entry("InterpTrackMove.AttachedPreflightSkipped".to_string()).or_insert(0) += 1;
+                    } else {
+                        return Err(err);
+                    }
+                }
+                let base = match read_base_transform(&vm.space, a) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        if let Some(diag) = skipped.as_deref_mut() {
+                            *diag.entry("InterpTrackMove.BaseTransformSkipped".to_string()).or_insert(0) += 1;
+                            None
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                };
                 parsed.init_inst(start_position, loc, rot, base)?
             }
             _ => track::MoveTrackInst { track: parsed, initial: track::RigidTransform::IDENTITY },
@@ -1448,20 +1747,30 @@ fn instantiate_track(
         presentation_tracks.push(t_class_path.clone());
         return Ok(BoundTrack { gate, inst: TrackInst::PresentationNoOp(t_class_path) });
     }
-    // Mixed animation presentation track (§5.6): refuse bEnableRootMotion as LayerAbsent; standard playback
-    // without root motion emits structured AnimControlCommand outputs.
+    // Mixed animation presentation track (§5.6): refuse bEnableRootMotion as LayerAbsent in strict mode;
+    // in live-play ParityMode::Off, log structured diagnostic and continue emitting AnimControlCommand outputs.
     if is_class_or_child(&vm.space, t_class_id, &t_class_path, ANIM_CONTROL_TRACK_CLASS) {
         let parsed = track::read_anim_control(&vm.space, t)?;
         if parsed.enable_root_motion && actor.is_some() {
-            return Err(NotYet::layer_absent(
-                "InterpTrackAnimControl with bEnableRootMotion set",
-                "skeletal animation root-motion layer",
-                track::TICK1_RECORD,
-            )
-            .into());
+            if let Some(diag) = skipped.as_deref_mut() {
+                *diag.entry("InterpTrackAnimControl.bEnableRootMotion".to_string()).or_insert(0) += 1;
+            } else {
+                return Err(NotYet::layer_absent(
+                    "InterpTrackAnimControl with bEnableRootMotion set",
+                    "skeletal animation root-motion layer",
+                    track::TICK1_RECORD,
+                )
+                .into());
+            }
         }
         presentation_tracks.push(t_class_path);
         return Ok(BoundTrack { gate, inst: TrackInst::AnimControl(parsed) });
+    }
+
+    if let Some(diag) = skipped.as_deref_mut() {
+        *diag.entry(format!("InterpTrack.Unsupported:{t_class_path}")).or_insert(0) += 1;
+        presentation_tracks.push(t_class_path.clone());
+        return Ok(BoundTrack { gate, inst: TrackInst::PresentationNoOp(t_class_path) });
     }
 
     Err(NotYet::not_read(format!("Matinee playback of unread track class {t_class_path}"), KISMET_RECORD).into())
@@ -1608,8 +1917,11 @@ fn activate_inactive(
     state: &mut OpRuntime,
     input: Input,
     presentation: &mut MatineePresentationFrame,
-) -> Result<(), VmError> {
-    let snap = read_op_snapshot(&vm.space, state.op, state.position)?;
+    mut skipped: Option<&mut DetMap<String, usize>>,
+) -> Result<bool, VmError> {
+    let Some(snap) = read_op_snapshot(&vm.space, state.op, state.position, skipped.as_deref_mut())? else {
+        return Ok(false);
+    };
     // Rewind Position to 0 BEFORE building group instances when Play arrives with bRewindOnPlay
     // (NATIVE_KISMET_MATINEE.md, lines 59-60).
     let start_pos = if input == Input::Play && snap.rewind_on_play && (!snap.playing || snap.rewind_if_already_playing) {
@@ -1617,7 +1929,8 @@ fn activate_inactive(
     } else {
         snap.position
     };
-    let (interp_data, interp_length, groups, presentation_tracks) = build_group_instances(vm, state.op, start_pos)?;
+    let (interp_data, interp_length, groups, presentation_tracks) =
+        build_group_instances(vm, state.op, start_pos, skipped.as_deref_mut())?;
 
     // Commit validated snapshot & group instances.
     state.position = start_pos;
@@ -1654,7 +1967,7 @@ fn activate_inactive(
 
     match input {
         Input::Play => {
-            run_play_action(vm, state, presentation)?;
+            run_play_action(vm, state, presentation, skipped.as_deref_mut())?;
         }
         Input::Reverse => {
             state.playing = true;
@@ -1669,7 +1982,7 @@ fn activate_inactive(
         Input::LastFrame => {
             state.last_frame_event_fired = true;
             state.skip_next_update = true;
-            update_interp(vm, state, state.interp_length, true, true, presentation)?;
+            update_interp(vm, state, state.interp_length, true, true, presentation, skipped.as_deref_mut())?;
             state.playing = false;
             state.paused = false;
         }
@@ -1677,7 +1990,7 @@ fn activate_inactive(
     }
 
     sync_op_to_heap(vm, state)?;
-    Ok(())
+    Ok(true)
 }
 
 /// The "Play" action (`NATIVE_KISMET_MATINEE.md`, lines 92-95).
@@ -1685,9 +1998,10 @@ fn run_play_action(
     vm: &mut Vm,
     state: &mut OpRuntime,
     presentation: &mut MatineePresentationFrame,
+    mut skipped: Option<&mut DetMap<String, usize>>,
 ) -> Result<(), VmError> {
     if state.force_start_pos && !state.playing {
-        update_interp(vm, state, state.force_start_position, true, false, presentation)?;
+        update_interp(vm, state, state.force_start_position, true, false, presentation, skipped.as_deref_mut())?;
     } else if state.rewind_on_play && (!state.playing || state.rewind_if_already_playing) {
         if state.no_reset_on_rewind {
             for g in &mut state.groups {
@@ -1706,7 +2020,7 @@ fn run_play_action(
                 }
             }
         }
-        update_interp(vm, state, 0.0, true, false, presentation)?;
+        update_interp(vm, state, 0.0, true, false, presentation, skipped.as_deref_mut())?;
     }
     state.playing = true;
     state.paused = false;
@@ -1720,6 +2034,7 @@ fn update_op(
     state: &mut OpRuntime,
     dt: f32,
     presentation: &mut MatineePresentationFrame,
+    mut skipped: Option<&mut DetMap<String, usize>>,
 ) -> Result<(), VmError> {
     if state.skip_next_update {
         state.skip_next_update = false;
@@ -1730,7 +2045,7 @@ fn update_op(
     if state.playing && inputs[Input::Pause.index()] {
         state.paused = !state.paused;
     } else if inputs[Input::Play.index()] {
-        run_play_action(vm, state, presentation)?;
+        run_play_action(vm, state, presentation, skipped.as_deref_mut())?;
     } else if inputs[Input::Reverse.index()] {
         state.playing = true;
         state.reverse = true;
@@ -1750,7 +2065,7 @@ fn update_op(
     for slot in &mut state.pending_inputs[0..5] {
         *slot = false;
     }
-    step_interp(vm, state, dt, presentation)?;
+    step_interp(vm, state, dt, presentation, skipped.as_deref_mut())?;
     sync_op_to_heap(vm, state)?;
     Ok(())
 }
@@ -1778,6 +2093,7 @@ fn step_interp(
     state: &mut OpRuntime,
     dt: f32,
     presentation: &mut MatineePresentationFrame,
+    mut skipped: Option<&mut DetMap<String, usize>>,
 ) -> Result<(), VmError> {
     if !state.playing || state.paused || state.interp_data.is_none() {
         return Ok(());
@@ -1794,35 +2110,35 @@ fn step_interp(
     if !state.reverse {
         let new_pos = state.position + delta;
         if new_pos <= length {
-            update_interp(vm, state, new_pos, false, false, presentation)?;
+            update_interp(vm, state, new_pos, false, false, presentation, skipped.as_deref_mut())?;
         } else if !state.looping {
-            update_interp(vm, state, length, false, false, presentation)?;
+            update_interp(vm, state, length, false, false, presentation, skipped.as_deref_mut())?;
             state.playing = false;
             state.paused = false;
         } else {
-            update_interp(vm, state, length, false, false, presentation)?;
-            update_interp(vm, state, 0.0, true, false, presentation)?;
+            update_interp(vm, state, length, false, false, presentation, skipped.as_deref_mut())?;
+            update_interp(vm, state, 0.0, true, false, presentation, skipped.as_deref_mut())?;
             if length > 0.0 {
                 let rem = new_pos.rem_euclid(length);
                 let wrapped = if rem.is_finite() { rem.clamp(0.0, length) } else { 0.0 };
-                update_interp(vm, state, wrapped, false, false, presentation)?;
+                update_interp(vm, state, wrapped, false, false, presentation, skipped.as_deref_mut())?;
             }
         }
     } else {
         let new_pos = state.position - delta;
         if new_pos >= 0.0 {
-            update_interp(vm, state, new_pos, false, false, presentation)?;
+            update_interp(vm, state, new_pos, false, false, presentation, skipped.as_deref_mut())?;
         } else if !state.looping {
-            update_interp(vm, state, 0.0, false, false, presentation)?;
+            update_interp(vm, state, 0.0, false, false, presentation, skipped.as_deref_mut())?;
             state.playing = false;
             state.paused = false;
         } else {
-            update_interp(vm, state, 0.0, false, false, presentation)?;
-            update_interp(vm, state, length, true, false, presentation)?;
+            update_interp(vm, state, 0.0, false, false, presentation, skipped.as_deref_mut())?;
+            update_interp(vm, state, length, true, false, presentation, skipped.as_deref_mut())?;
             if length > 0.0 {
                 let rem = new_pos.rem_euclid(length);
                 let wrapped = if rem.is_finite() { rem.clamp(0.0, length) } else { 0.0 };
-                update_interp(vm, state, wrapped, false, false, presentation)?;
+                update_interp(vm, state, wrapped, false, false, presentation, skipped.as_deref_mut())?;
             }
         }
     }
@@ -1837,6 +2153,7 @@ fn update_interp(
     jump: bool,
     last_frame_only: bool,
     presentation: &mut MatineePresentationFrame,
+    mut skipped: Option<&mut DetMap<String, usize>>,
 ) -> Result<(), VmError> {
     let length = state.interp_length;
     let clamped = new_pos.clamp(0.0, length);
@@ -1878,14 +2195,34 @@ fn update_interp(
                     let (_, current_rot) = transform(&vm.space, actor).map_err(|why| {
                         NotYet::not_read(format!("Matinee actor transform unreadable: {why}"), KISMET_RECORD)
                     })?;
-                    let base = read_base_transform(&vm.space, actor)?;
+                    let base = match read_base_transform(&vm.space, actor) {
+                        Ok(b) => b,
+                        Err(err) => {
+                            if let Some(diag) = skipped.as_deref_mut() {
+                                *diag.entry("InterpTrackMove.BaseTransformSkipped".to_string()).or_insert(0) += 1;
+                                None
+                            } else {
+                                return Err(err);
+                            }
+                        }
+                    };
                     let (new_loc, new_rot) = move_inst.eval_pose(clamped, current_rot, base)?;
                     let effective_rot = if move_inst.track.rot_mode == track::RotMode::Ignore {
                         current_rot
                     } else {
                         new_rot
                     };
-                    let attached_updates = plan_attached_updates(vm, actor, new_loc, effective_rot)?;
+                    let attached_updates = match plan_attached_updates(vm, actor, new_loc, effective_rot) {
+                        Ok(u) => u,
+                        Err(err) => {
+                            if let Some(diag) = skipped.as_deref_mut() {
+                                *diag.entry("InterpTrackMove.AttachedUpdateSkipped".to_string()).or_insert(0) += 1;
+                                Vec::new()
+                            } else {
+                                return Err(err);
+                            }
+                        }
+                    };
                     write_actor_pose(&mut vm.space, actor, new_loc, new_rot, move_inst.track.rot_mode)?;
                     apply_attached_updates(&mut vm.space, &attached_updates)?;
                 }

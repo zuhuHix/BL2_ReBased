@@ -195,6 +195,135 @@ pub fn run_tick_hooks(vm: &mut Vm, dt: f32) -> Result<(), VmError> {
     Ok(())
 }
 
+/// Root `Engine.Sequence` (`Main_Sequence`) objects retained from loaded levels' `PersistentLevel.GameSequences[]`
+/// (persistent level first, then streaming sublevels in load order; UNVERIFIED in game). Stored as a VM service so
+/// natives such as `WorldInfo.GetGameSequence()` and Kismet bring-up hooks can read them from `&Vm`.
+#[derive(Debug, Clone, Default)]
+pub struct GameSequences {
+    sequences: Vec<ObjRef>,
+}
+
+impl GameSequences {
+    /// All loaded level root sequences, persistent level first.
+    pub fn list(&self) -> &[ObjRef] {
+        &self.sequences
+    }
+
+    /// Primary root sequence (`PersistentLevel.GameSequences[0]`, typically `Main_Sequence`), if loaded.
+    pub fn primary(&self) -> Option<ObjRef> {
+        self.sequences.first().copied()
+    }
+
+    /// Appends `seq` if not already recorded.
+    pub fn push_unique(&mut self, seq: ObjRef) {
+        if !self.sequences.contains(&seq) {
+            self.sequences.push(seq);
+        }
+    }
+}
+
+/// Lifecycle event passed to a registered [`LevelSequenceBringupHook`] (UNVERIFIED in game).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SequenceBringupEvent {
+    /// Invoked during `bring_up_for_play` right after `WorldInfo.bBegunPlay` and `Actors::begin_play`
+    /// (corresponding to `PersistentLevel.GameSequences[0].BeginPlay()`).
+    BeginPlay,
+    /// Invoked by `Engine.WorldInfo.NotifyMatchStarted(bool, bool, bool)`.
+    MatchStarted {
+        activate_level_startup: bool,
+        activate_level_beginning: bool,
+        activate_level_loaded: bool,
+    },
+}
+
+/// Off-only hook invoked during `bring_up_for_play` and `WorldInfo.NotifyMatchStarted` so a Kismet runtime
+/// (e.g. Phase 2B `KismetRuntime::begin_play()`) can attach cleanly without modifying `ow-world` (UNVERIFIED).
+pub type LevelSequenceBringupHook = Rc<dyn Fn(&mut Vm, &[ObjRef], SequenceBringupEvent) -> Result<(), VmError>>;
+
+/// VM service storing the optional [`LevelSequenceBringupHook`].
+#[derive(Default)]
+pub struct LevelSequenceBringup {
+    hook: Option<LevelSequenceBringupHook>,
+}
+
+/// Installs (or replaces) the Off-only [`LevelSequenceBringupHook`] on `vm`. No-op in `ParityMode::Reference`.
+pub fn set_level_sequence_bringup(vm: &mut Vm, hook: LevelSequenceBringupHook) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(());
+    }
+    let svc = match vm.service::<LevelSequenceBringup>() {
+        Some(s) => s,
+        None => vm.add_service(LevelSequenceBringup::default())?,
+    };
+    let mut guard = svc
+        .try_borrow_mut()
+        .map_err(|_| VmError::ServiceBorrowed("ow_world::world::LevelSequenceBringup"))?;
+    guard.hook = Some(hook);
+    Ok(())
+}
+
+/// Invokes the registered [`LevelSequenceBringupHook`] (if any) with the world's loaded `GameSequences[]`.
+/// Returns `Ok(true)` if a hook ran, or `Ok(false)` in `ParityMode::Reference` or when no hook is installed.
+pub fn notify_level_sequence_bringup(vm: &mut Vm, event: SequenceBringupEvent) -> Result<bool, VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(false);
+    }
+    let Some(svc) = vm.service::<LevelSequenceBringup>() else {
+        return Ok(false);
+    };
+    let hook = svc
+        .try_borrow()
+        .map_err(|_| VmError::ServiceBorrowed("ow_world::world::LevelSequenceBringup"))?
+        .hook
+        .clone();
+    let Some(hook) = hook else {
+        return Ok(false);
+    };
+    let seqs: Vec<ObjRef> = match vm.service::<GameSequences>() {
+        Some(gs) => gs
+            .try_borrow()
+            .map_err(|_| VmError::ServiceBorrowed("GameSequences"))?
+            .list()
+            .to_vec(),
+        None => Vec::new(),
+    };
+    hook(vm, &seqs, event)?;
+    Ok(true)
+}
+
+/// Opt-in Off-only live-play tick policy installed by `ow-host` (`ParityMode::Off` only; UNVERIFIED).
+/// - In standalone single-player (`WorldInfo.NetMode == 0`), treats actors whose class defaults carry `RemoteRole == 2`
+///   as authoritative instead of halting on the unread multiplayer `RemoteRole == 2` tick variant, recording exact
+///   per-class counts in `diagnostics`.
+/// - Default off so all existing `ow-world` and `ow-host` strict unit tests remain 100% invariant.
+#[derive(Debug, Clone, Default)]
+pub struct LivePlayTickPolicy {
+    /// Per-class / per-reason diagnostic counters recorded during live-play ticks (`"<class>:<reason>" -> count`).
+    pub deferred_actor_ticks: ow_core::DetMap<String, usize>,
+}
+
+/// Enables [`LivePlayTickPolicy`] on `vm` in `ParityMode::Off`. Refuses under `ParityMode::Reference`.
+pub fn enable_live_play_tick_policy(vm: &mut Vm) -> Result<Rc<RefCell<LivePlayTickPolicy>>, VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(NotYet::not_ported(
+            "LivePlayTickPolicy under ParityMode::Reference",
+            RECORD,
+        )
+        .into());
+    }
+    if let Some(svc) = vm.service::<LivePlayTickPolicy>() {
+        return Ok(svc);
+    }
+    vm.add_service(LivePlayTickPolicy::default())
+}
+
+/// Returns a snapshot of live-play actor-tick diagnostics recorded on `vm` (empty when policy is not enabled).
+pub fn live_play_tick_diagnostics(vm: &Vm) -> ow_core::DetMap<String, usize> {
+    vm.service::<LivePlayTickPolicy>()
+        .and_then(|s| s.try_borrow().ok().map(|g| g.deferred_actor_ticks.clone()))
+        .unwrap_or_default()
+}
+
 /// The balance inputs of this world and its region stages (decision 2026-11-15-18: the store of stages is the
 /// caller's, because the controller field the game keeps them in is not read). A VM service.
 #[non_exhaustive]
@@ -272,6 +401,8 @@ pub struct World {
     actors: Rc<RefCell<Actors>>,
     timers: Rc<RefCell<Timers>>,
     balance: Rc<RefCell<BalanceState>>,
+    game_sequences: Vec<ObjRef>,
+    game_sequences_service: Rc<RefCell<GameSequences>>,
     state_step: Option<ActorStep>,
     physics_step: Option<ActorStep>,
 }
@@ -317,6 +448,7 @@ impl World {
             )?;
         let timers = vm.add_service(Timers::new())?;
         let balance = vm.add_service(balance)?;
+        let game_sequences_service = vm.add_service(GameSequences::default())?;
         let walk: ActorWalkFn = Rc::new(|vm: &Vm, which| {
             let list = actors_of(vm)?;
             let list = list
@@ -337,6 +469,8 @@ impl World {
             actors,
             timers,
             balance,
+            game_sequences: Vec::new(),
+            game_sequences_service,
             state_step: None,
             physics_step: None,
         })
@@ -356,6 +490,36 @@ impl World {
 
     pub fn balance(&self) -> Rc<RefCell<BalanceState>> {
         self.balance.clone()
+    }
+
+    /// Loaded level root `Engine.Sequence` (`Main_Sequence`) objects from `PersistentLevel.GameSequences[]`
+    /// (persistent level first, then streaming sublevels in load order; UNVERIFIED in game).
+    pub fn game_sequences(&self) -> &[ObjRef] {
+        &self.game_sequences
+    }
+
+    /// Primary root `Engine.Sequence` (`PersistentLevel.GameSequences[0]`, typically `Main_Sequence`), if loaded.
+    pub fn primary_game_sequence(&self) -> Option<ObjRef> {
+        self.game_sequences.first().copied()
+    }
+
+    /// Records loaded level root `Engine.Sequence` handles on both `World` and the `GameSequences` VM service,
+    /// preserving insertion order and skipping duplicates.
+    pub fn record_game_sequences(
+        &mut self,
+        sequences: impl IntoIterator<Item = ObjRef>,
+    ) -> Result<(), WorldError> {
+        let mut svc = self
+            .game_sequences_service
+            .try_borrow_mut()
+            .map_err(|_| VmError::ServiceBorrowed("GameSequences"))?;
+        for seq in sequences {
+            if !self.game_sequences.contains(&seq) {
+                self.game_sequences.push(seq);
+                svc.push_unique(seq);
+            }
+        }
+        Ok(())
     }
 
     /// The state-code step of an actor in a state (lane W5-STATES); set once.
@@ -608,15 +772,44 @@ impl World {
         Ok(self.read_opt_scalar_bool(wi, "bStatusMenuOnly")?.unwrap_or(false))
     }
 
+    /// True when the world's `WorldInfo.NetMode` is `NM_Standalone` (`0`) or undeclared (single-player host).
+    fn is_standalone_net_mode(&self) -> bool {
+        let Ok(guard) = self.actors.try_borrow() else {
+            return false;
+        };
+        let Some(wi) = guard.world_info() else {
+            return true;
+        };
+        match byte(&self.vm.space, wi, "NetMode") {
+            Ok(mode) => mode == 0,
+            Err(_) => true,
+        }
+    }
+
     /// One actor's tick (module documentation, step 3).
     fn tick_actor(&mut self, actor: ObjRef, dt: f32) -> Result<(), WorldError> {
         let space = &self.vm.space;
         if byte(space, actor, "RemoteRole")? == REMOTE_ROLE_VARIANT {
-            return Err(NotYet::not_read(
-                "the tick variant of an actor whose RemoteRole is 2",
-                RECORD,
-            )
-            .into());
+            let allow_standalone = self.vm.parity == ParityMode::Off
+                && self.vm.service::<LivePlayTickPolicy>().is_some()
+                && self.is_standalone_net_mode();
+            if allow_standalone {
+                let class = ow_attr::eval::class_path(&self.vm.space, actor);
+                if let Some(svc) = self.vm.service::<LivePlayTickPolicy>()
+                    && let Ok(mut guard) = svc.try_borrow_mut()
+                {
+                    *guard
+                        .deferred_actor_ticks
+                        .entry(format!("{class}:RemoteRole==2(standalone-authoritative)"))
+                        .or_insert(0) += 1;
+                }
+            } else {
+                return Err(NotYet::not_read(
+                    "the tick variant of an actor whose RemoteRole is 2",
+                    RECORD,
+                )
+                .into());
+            }
         }
         if byte(space, actor, "Role")? == 0 {
             let mode = physics(space, actor)?;
