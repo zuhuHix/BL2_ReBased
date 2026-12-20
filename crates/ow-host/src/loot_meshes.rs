@@ -3961,7 +3961,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let aura = exp(-x_n * x_n * 3.4) * 0.24;
         let base_bloom = 1.0 + exp(-t_h * 7.5) * 0.45;
         let bottom_fade = smoothstep(0.0, 0.05, t_h);
-        let top_fade = pow(clamp(1.0 - t_h, 0.0, 1.0), 1.65);
+        let top_fade = pow(max(clamp(1.0 - t_h, 0.0, 1.0), 1e-6), 1.65);
         let side_fade = 1.0 - smoothstep(0.75, 1.0, abs(uv.x));
         let shimmer = 0.93 + 0.07 * sin(t_h * 16.0 - phase * 3.5);
         mask = clamp((core + inner + aura) * base_bloom * bottom_fade * top_fade * side_fade * shimmer, 0.0, 1.0);
@@ -3971,7 +3971,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         if (r >= 1.0) {
             discard;
         }
-        let d_star = pow(abs(uv.x), 0.72) + pow(abs(uv.y), 0.72);
+        let d_star = pow(max(abs(uv.x), 1e-6), 0.72) + pow(max(abs(uv.y), 1e-6), 0.72);
         let star = exp(-d_star * 5.2);
         let center = exp(-r * r * 20.0) * 0.75;
         let outer_cut = 1.0 - smoothstep(0.50, 1.0, r);

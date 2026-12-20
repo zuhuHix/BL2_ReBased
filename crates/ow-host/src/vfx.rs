@@ -839,7 +839,9 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let facet_poly = max(abs(uv.x) * 1.25 + abs(uv.y) * 0.68, abs(uv.y) * 1.05 + abs(uv.x) * 0.42);
         let crystal = 1.0 - smoothstep(0.54, 0.86, facet_poly);
         let ridge = exp(-((facet_poly - 0.60) * (facet_poly - 0.60)) * 90.0);
-        let glint = pow(max(0.5 + 0.5 * cos(ang * 4.0 + phase * 3.2), 0.0), 4.0) * 0.55;
+        let glint_base = max(0.5 + 0.5 * cos(ang * 4.0 + phase * 3.2), 0.0);
+        let glint_sq = glint_base * glint_base;
+        let glint = (glint_sq * glint_sq) * 0.55;
         let outer_cut = 1.0 - smoothstep(0.76, 0.98, r);
         mask = clamp((crystal * 0.82 + ridge * 0.75 + glint * crystal) * outer_cut, 0.0, 1.0);
         let deep_slag = in.color.rgb * vec3<f32>(0.55, 0.32, 0.85);
@@ -866,8 +868,16 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             discard;
         }
         let ang = select(0.0, atan2(uv.y, uv.x), r > 1e-5) + phase;
-        let major_spikes = pow(abs(cos(ang * 2.0)), 14.0);
-        let minor_spikes = pow(abs(cos(ang * 2.0 + 0.78539816)), 18.0) * 0.68;
+        let c_maj = abs(cos(ang * 2.0));
+        let c_maj2 = c_maj * c_maj;
+        let c_maj4 = c_maj2 * c_maj2;
+        let c_maj8 = c_maj4 * c_maj4;
+        let major_spikes = c_maj8 * c_maj4 * c_maj2;
+        let c_min = abs(cos(ang * 2.0 + 0.78539816));
+        let c_min2 = c_min * c_min;
+        let c_min4 = c_min2 * c_min2;
+        let c_min8 = c_min4 * c_min4;
+        let minor_spikes = (c_min8 * c_min8 * c_min2) * 0.68;
         let star = (major_spikes + minor_spikes) * exp(-r * 2.35);
         let pinpoint = exp(-r * r * 28.0);
         let ring_hint = exp(-((r - 0.46) * (r - 0.46)) * 64.0) * 0.34;
@@ -1020,13 +1030,14 @@ fn fs_phaselock(in: VertexOut) -> @location(0) vec4<f32> {
     if (in.part < 0.5) {
         // Inner 3D energy core: live-confirmed dark-violet sphere with near-black center and blue-violet
         // helical wisps (REALGAME_GROUND_TRUTH.md 1.5-4.5 s hold capture; shader curves UNVERIFIED).
-        let fresnel_soft = pow(rim, 1.55);
-        let fresnel_edge = pow(rim, 2.95);
+        let rim_safe = max(rim, 1e-6);
+        let fresnel_soft = pow(rim_safe, 1.55);
+        let fresnel_edge = pow(rim_safe, 2.95);
         let center_void = smoothstep(0.20, 0.88, ndotv);
         let helix_a = max(0.5 + 0.5 * sin(in.uv.x * TAU * 4.0 + in.uv.y * TAU * 3.0 - t * 4.8), 0.0);
         let helix_b = max(0.5 + 0.5 * sin(in.uv.x * TAU * 3.0 - in.uv.y * TAU * 5.0 + t * 3.6), 0.0);
-        let plasma = pow(max(helix_a * 0.62 + helix_b * 0.38, 0.0), 1.75);
-        let cyan_vein = pow(clamp(helix_a * helix_b, 0.0, 1.0), 2.8);
+        let plasma = pow(max(helix_a * 0.62 + helix_b * 0.38, 1e-6), 1.75);
+        let cyan_vein = pow(max(clamp(helix_a * helix_b, 0.0, 1.0), 1e-6), 2.8);
 
         let near_black_violet = deep_violet * 0.14;
         rgb = mix(deep_violet, siren_magenta, clamp(0.28 + plasma * 0.64, 0.0, 1.0));

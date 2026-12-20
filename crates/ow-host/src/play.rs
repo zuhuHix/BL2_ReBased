@@ -456,8 +456,10 @@ struct Wave5BridgeChannel {
 static WAVE5_BRIDGE_CHANNELS: std::sync::OnceLock<
     std::sync::Mutex<BTreeMap<usize, Wave5BridgeChannel>>,
 > = std::sync::OnceLock::new();
+// Start at 2 so the first live `publish_wave5_user_options()` call strictly exceeds
+// `PlayDrawer::apply_user_options()`'s initial sentinel (`last_applied_options_rev = 1`).
 static WAVE5_OPTIONS_REV_SEQ: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(1);
+    std::sync::atomic::AtomicU64::new(2);
 
 fn wave5_bridge_key(bridge: &ActionBridge) -> usize {
     std::sync::Arc::as_ptr(&bridge.pending_user_options) as usize
@@ -7100,6 +7102,11 @@ impl PlayWorld {
     /// Connects an [`ActionBridge`] populated by [`InputCollector::take`] so interactive `E`/`R`/`F` presses reach
     /// [`PlayWorld::step`] alongside [`HostCommand::PlayActions`].
     pub fn with_action_bridge(mut self, bridge: ActionBridge) -> PlayWorld {
+        if let Some(prev) = self.action_bridge.as_ref()
+            && wave5_bridge_key(prev) != wave5_bridge_key(&bridge)
+        {
+            remove_wave5_bridge_channel(prev);
+        }
         bridge.set_user_options(&self.user_options);
         if self.user_options_fov_override {
             let _ = publish_wave5_user_options(&bridge, self.user_options);
