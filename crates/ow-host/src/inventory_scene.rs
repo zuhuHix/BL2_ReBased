@@ -3191,6 +3191,7 @@ mod tests {
             specular_color: crate::material::DEFAULT_DIELECTRIC_SPECULAR_COLOR,
             specular_power: crate::material::DEFAULT_SPECULAR_POWER,
             snow_overlay: [0.0; 4],
+            extra: None,
         };
         let identity = Placement::new([0.0; 3], Rotator::default(), 1.0, [1.0; 3])
             .affine()

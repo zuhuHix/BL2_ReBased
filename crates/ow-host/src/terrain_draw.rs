@@ -113,6 +113,12 @@ struct LightBuffer {
     lights: array<GpuLight, 128>,
 };
 
+struct ShadowUniforms {
+    shadow_view_proj: mat4x4<f32>,
+    // x = shadow_strength (0..1), y = depth bias, z = 1.0 / shadow_map_size, w = shadow_active (0/1)
+    shadow_params: vec4<f32>,
+};
+
 struct LayerParams {
     // xy = uv scale, zw = uv pan
     uv_scale_pan: array<vec4<f32>, 4>,
@@ -122,6 +128,9 @@ struct LayerParams {
 
 @group(0) @binding(0) var<uniform> frame: FrameUniforms;
 @group(0) @binding(1) var<uniform> dynamic_lights: LightBuffer;
+@group(0) @binding(2) var dir_shadow_map: texture_depth_2d;
+@group(0) @binding(3) var dir_shadow_sampler: sampler_comparison;
+@group(0) @binding(4) var<uniform> shadow_u: ShadowUniforms;
 @group(1) @binding(0) var layer_tex_0: texture_2d<f32>;
 @group(1) @binding(1) var layer_tex_1: texture_2d<f32>;
 @group(1) @binding(2) var layer_tex_2: texture_2d<f32>;
@@ -307,6 +316,34 @@ fn perturb_terrain_normal(
     return perturbed / p_len;
 }
 
+// 3x3 PCF directional sun shadow map lookup matching render.rs (UNVERIFIED).
+fn sample_terrain_directional_shadow(world_pos: vec3<f32>, geom_n: vec3<f32>, sun_dir: vec3<f32>) -> f32 {
+    if (shadow_u.shadow_params.w < 0.5 || shadow_u.shadow_params.x <= 0.0) {
+        return 1.0;
+    }
+    let n_dot_l = clamp(dot(geom_n, sun_dir), 0.0, 1.0);
+    let normal_offset = geom_n * (3.5 + 9.0 * (1.0 - n_dot_l));
+    let sc = shadow_u.shadow_view_proj * vec4<f32>(world_pos + normal_offset, 1.0);
+    let uv = vec2<f32>(sc.x * 0.5 + 0.5, 0.5 - sc.y * 0.5);
+    if (uv.x <= 0.002 || uv.x >= 0.998 || uv.y <= 0.002 || uv.y >= 0.998 || sc.z <= 0.0005 || sc.z >= 0.9995) {
+        return 1.0;
+    }
+    let depth_bias = shadow_u.shadow_params.y * (1.0 + 2.0 * (1.0 - n_dot_l));
+    let cmp_z = clamp(sc.z - depth_bias, 0.0, 1.0);
+    let texel = shadow_u.shadow_params.z;
+    var sum = 0.0;
+    for (var oy = -1; oy <= 1; oy = oy + 1) {
+        for (var ox = -1; ox <= 1; ox = ox + 1) {
+            let offset = vec2<f32>(f32(ox), f32(oy)) * texel;
+            sum = sum + textureSampleCompareLevel(dir_shadow_map, dir_shadow_sampler, uv + offset, cmp_z);
+        }
+    }
+    let pcf = sum * (1.0 / 9.0);
+    let edge_d = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+    let edge_fade = smoothstep(0.002, 0.06, edge_d);
+    return mix(1.0, pcf, edge_fade);
+}
+
 @fragment
 fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     // Sample all four diffuse and normal layer textures in uniform control flow for valid derivatives.
@@ -349,6 +386,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     if (n_len > 1e-6) {
         unit_n = n / n_len;
     }
+    let geom_n = unit_n;
     let view_raw = frame.camera_pos_exposure.xyz - in.world_pos;
     let view_len = length(view_raw);
     var view_dir = vec3<f32>(0.0, 0.0, 1.0);
@@ -434,13 +472,15 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     if (sun_len > 1e-6) {
         let sun_dir = frame.sun_dir_fog_start.xyz / sun_len;
         let sun_ndotl = max(dot(unit_n, sun_dir), 0.0);
-        sun_term = frame.sun_color_fog_end.rgb * sun_ndotl;
-        // Exact compiled D3D9 Phong sun specular matching render.rs (UNVERIFIED live calibration).
-        if (sun_ndotl > 0.0) {
+        let rt_shadow = sample_terrain_directional_shadow(in.world_pos, geom_n, sun_dir);
+        let shadow_strength = clamp(shadow_u.shadow_params.x, 0.0, 1.0);
+        let sun_vis = mix(1.0, rt_shadow * rt_shadow, shadow_strength);
+        sun_term = frame.sun_color_fog_end.rgb * (sun_ndotl * sun_vis);
+        if (sun_ndotl > 0.0 && sun_vis > 0.0) {
             let rdotl = max(dot(reflect_dir, sun_dir), 0.0);
             if (rdotl > 0.0) {
                 let spec_lobe = pow(rdotl, spec_power);
-                sun_spec = frame.sun_color_fog_end.rgb * (spec_lobe * spec_norm * fresnel_schlick);
+                sun_spec = frame.sun_color_fog_end.rgb * (spec_lobe * spec_norm * fresnel_schlick * sun_vis);
             }
         }
     }
@@ -523,24 +563,13 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
 
     let exposure = frame.camera_pos_exposure.w;
     let dyn_exposed = dynamic_sum * exposure;
-    let dyn_soft = dyn_exposed / (vec3<f32>(1.0) + dyn_exposed * 0.35);
-    let static_exposed = static_sum * (exposure * 0.50);
-    let static_soft = static_exposed / (vec3<f32>(1.0) + static_exposed * 0.75);
-    let light = (sky_term + sun_term) * exposure + dyn_soft + static_soft;
+    let static_exposed = static_sum * (exposure * 0.25);
+    let light = (sky_term + sun_term) * exposure + dyn_exposed + static_exposed;
 
-    let raw_spec = vec3<f32>(0.10) * (sun_spec + dynamic_spec + static_spec * 0.25) * exposure;
-    let spec_out = raw_spec / (vec3<f32>(1.0) + raw_spec * 0.35);
-
-    var diffuse_lit = albedo * light;
-    // Chroma-preserving soft highlight shoulder on lit diffuse radiance above linear luma 0.36
-    // (asymptote 0.48) matching render.rs (UNVERIFIED).
-    let diff_luma = dot(diffuse_lit, vec3<f32>(0.299, 0.587, 0.114));
-    if (diff_luma > 0.36) {
-        let excess = diff_luma - 0.36;
-        let shoulder = 0.36 + excess / (1.0 + excess / 0.12);
-        diffuse_lit = diffuse_lit * (shoulder / diff_luma);
-    }
-    var lit = diffuse_lit + spec_out;
+    // Exact BL2 terrain BasePass linear HDR output (clamped at 4.0; no invented 0.36 shoulder crush,
+    // subtle grazing Phong specular via Fresnel; `basepass_fog_sky_spec.md` §1.4-1.5).
+    let spec_total = (sun_spec + dynamic_spec + static_spec * 0.25) * (exposure * 0.22);
+    var lit = min(albedo * light + spec_total, vec3<f32>(4.0));
 
     let fog_start = frame.sun_dir_fog_start.w;
     let fog_end = frame.sun_color_fog_end.w;
@@ -1786,8 +1815,11 @@ struct TerrainCullState {
 pub struct TerrainRenderer {
     format: wgpu::TextureFormat,
     pipeline: wgpu::RenderPipeline,
+    frame_layout: wgpu::BindGroupLayout,
     frame_buffer: wgpu::Buffer,
     lights_buffer: wgpu::Buffer,
+    shadow_buffer: wgpu::Buffer,
+    _fallback_shadow_tex: wgpu::Texture,
     frame_group: wgpu::BindGroup,
     meshes: Vec<GpuTerrainMesh>,
     texture_cache: BTreeMap<TerrainTextureCacheKey, Arc<wgpu::TextureView>>,
@@ -1912,6 +1944,23 @@ impl TerrainRenderer {
             entries: &[
                 uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
                 uniform_entry(1, wgpu::ShaderStages::FRAGMENT),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
+                uniform_entry(4, wgpu::ShaderStages::FRAGMENT),
             ],
         });
         let layer_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -2000,6 +2049,33 @@ impl TerrainRenderer {
             contents: &zero_lights,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
+        let shadow_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("terrain directional shadow uniforms"),
+            contents: &[0u8; 80],
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let fallback_shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("terrain fallback directional shadow depth"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let fallback_shadow_view = fallback_shadow_tex.create_view(&Default::default());
+        let fallback_shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("terrain fallback shadow sampler"),
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
         let frame_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("terrain frame bind group"),
             layout: &frame_layout,
@@ -2011,6 +2087,18 @@ impl TerrainRenderer {
                 wgpu::BindGroupEntry {
                     binding: 1,
                     resource: lights_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&fallback_shadow_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&fallback_shadow_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: shadow_buffer.as_entire_binding(),
                 },
             ],
         });
@@ -2279,8 +2367,11 @@ impl TerrainRenderer {
         Ok(TerrainRenderer {
             format,
             pipeline,
+            frame_layout,
             frame_buffer,
             lights_buffer,
+            shadow_buffer,
+            _fallback_shadow_tex: fallback_shadow_tex,
             frame_group,
             meshes: gpu_meshes,
             texture_cache,
@@ -2289,6 +2380,65 @@ impl TerrainRenderer {
             dynamic_light_count: 0,
             twilight_weight: 0.0,
         })
+    }
+
+    /// Binds an external directional sun shadow depth map and comparison sampler (e.g. from
+    /// [`crate::render::SceneRenderer`]) so terrain receives real-time dynamic sun shadows.
+    pub fn set_directional_shadow_map(
+        &mut self,
+        device: &wgpu::Device,
+        shadow_view: &wgpu::TextureView,
+        shadow_sampler: &wgpu::Sampler,
+    ) {
+        self.frame_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("terrain frame bind group (shadowed)"),
+            layout: &self.frame_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.frame_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.lights_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(shadow_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(shadow_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: self.shadow_buffer.as_entire_binding(),
+                },
+            ],
+        });
+    }
+
+    /// Writes the current frame's directional sun shadow-map projection matrix and parameters
+    /// (`[shadow_strength, bias, inv_dim, active]`) into the terrain GPU shadow uniform buffer.
+    pub fn update_directional_shadow(
+        &self,
+        queue: &wgpu::Queue,
+        shadow_view_proj: &Mat4,
+        shadow_params: [f32; 4],
+    ) {
+        let mut bytes = [0u8; 80];
+        let mut pos = 0usize;
+        for col in &shadow_view_proj.cols {
+            for &v in col {
+                bytes[pos..pos + 4].copy_from_slice(&v.to_le_bytes());
+                pos += 4;
+            }
+        }
+        for &v in &shadow_params {
+            bytes[pos..pos + 4].copy_from_slice(&v.to_le_bytes());
+            pos += 4;
+        }
+        queue.write_buffer(&self.shadow_buffer, 0, &bytes);
     }
 
     /// Upload statistics for the uploaded terrain meshes and layer textures.
@@ -2870,7 +3020,8 @@ mod compiled_shader_tests {
         assert!(TERRAIN_SHADER.contains("struct GpuLight"));
         assert!(TERRAIN_SHADER.contains("struct LightBuffer"));
         assert!(TERRAIN_SHADER.contains("@group(0) @binding(1) var<uniform> dynamic_lights: LightBuffer;"));
-        assert!(TERRAIN_SHADER.contains("if (diff_luma > 0.36)"));
+        assert!(TERRAIN_SHADER.contains("sample_terrain_directional_shadow("));
+        assert!(TERRAIN_SHADER.contains("min(albedo * light + spec_total, vec3<f32>(4.0))"));
         assert!(TERRAIN_SHADER.contains("smoothstep(0.04, 0.22, fog_factor)"));
         assert!(TERRAIN_SHADER.contains("max(fog_rgb.r, fog_rgb.g) * 1.15 - 0.55"));
         assert!(TERRAIN_SHADER.contains("@group(1) @binding(6) var layer_nrm_0: texture_2d<f32>;"));

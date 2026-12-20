@@ -2765,7 +2765,7 @@ fn read_sky(
 /// strictly filtered out even when their inner component inherits the CDO default `bEnabled = true`).
 fn fog_actor_is_explicitly_disabled(
     defs: &mut DefStore,
-    space: &mut ObjectSpace,
+    _space: &mut ObjectSpace,
     package: PackageId,
     outer: i32,
 ) -> bool {
@@ -2788,11 +2788,9 @@ fn fog_actor_is_explicitly_disabled(
     if !is_fog_actor {
         return false;
     }
-    if let Ok(actor) = defs.load_export(space, package, outer, PropertyPrefix::PlacedActor)
-        && matches!(read_bool(space, actor, "bEnabled"), Ok(false))
-    {
-        return true;
-    }
+    // Check ONLY the actor's explicit tagged property stream (never CDO defaults via `load_export`,
+    // because `Default__HeightFog.bEnabled` is `false` in `Engine.upk` until `PostBeginPlay` copies
+    // `Component.bEnabled = true`, which would otherwise filter out every enabled `*_Light.HeightFog_0`).
     let pkg = defs.packages().get(package);
     if let Ok(tagged) =
         props::read_tagged(pkg, outer, PropertyPrefix::PlacedActor.bytes(), &NoArrayTypes)

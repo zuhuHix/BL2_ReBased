@@ -141,6 +141,7 @@ fn slot(diffuse: Vec<DiffuseCandidate>) -> MaterialSlot {
         specular_color: crate::material::DEFAULT_DIELECTRIC_SPECULAR_COLOR,
         specular_power: crate::material::DEFAULT_SPECULAR_POWER,
         snow_overlay: [0.0; 4],
+        extra: None,
     }
 }
 
@@ -871,6 +872,7 @@ fn light_maps_and_shadow_maps_light_the_surface_as_the_fit_says() {
         shadow: Some(format!("Tex.{texel}")),
         samples: None,
         override_colors: None,
+        shadow_1d: None,
     };
     let light = InstanceLight {
         mode: LightMode::Texture,
@@ -891,6 +893,7 @@ fn light_maps_and_shadow_maps_light_the_surface_as_the_fit_says() {
         shadow: Some("Tex.3".into()),
         samples: None,
         override_colors: None,
+        shadow_1d: None,
     };
     let sky = Lighting {
         sky_upper: [0.502; 3],
@@ -2231,6 +2234,7 @@ fn specular_rim_and_height_fog_render_without_validation_errors() {
             shadow: Some(format!("Tex.{shadow_tex}")),
             samples: None,
             override_colors: None,
+            shadow_1d: None,
         }];
         p.batches[0].key.material = Some(0);
         p.batches[0].key.lighting = Some(0);
@@ -2489,6 +2493,7 @@ fn dynamic_lights_illuminate_lightmapped_surfaces_at_scene_exposure() {
         shadow: None,
         samples: None,
         override_colors: None,
+        shadow_1d: None,
     }];
     p.batches[0].key.material = Some(0);
     p.batches[0].key.lighting = Some(0);

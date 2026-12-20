@@ -1034,6 +1034,8 @@ pub enum ShadowMode {
     DistanceField,
     /// Dominant directional sun/moon light is fully occluded (`visible = 0.0`, from `IrrelevantLights`).
     Occluded,
+    /// Per-vertex dominant-sun `ShadowMap1D` visibility samples (`FShadowVertexBufferPolicy`).
+    Vertex,
 }
 
 /// An instance's baked lighting (module documentation).
@@ -1086,6 +1088,9 @@ pub struct LightingSlot {
     /// Per-instance artist-painted vertex colours (`[B, G, R, A]`), one per LOD 0 vertex of the batch's mesh
     /// (UNVERIFIED rendering combine).
     pub override_colors: Option<Vec<[u8; 4]>>,
+    /// Per-vertex dominant-sun `ShadowMap1D` visibility samples (`0.0..=1.0`), one per LOD 0 vertex of the
+    /// batch's mesh (`FShadowVertexBufferPolicy`; `basepass_fog_sky_spec.md` §1.5).
+    pub shadow_1d: Option<Vec<f32>>,
 }
 
 /// One instanced draw: a mesh section and its placements, in placement order.
@@ -1201,6 +1206,18 @@ fn blend_index(blend: Blend) -> usize {
     }
 }
 
+/// Extended compiled BL2 material parameters carried on [`MaterialSlot::extra`] for
+/// `Master_World` 3-zone `sw_Colorize`, `Master_Rocks`, `Master_IglooWalls`, and `DecalMaterialSpec`
+/// (`basepass_fog_sky_spec.md` §2–§3; live-frame parity `UNVERIFIED`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MaterialSlotExtra {
+    pub master_world_colorize: Option<crate::material::MasterWorldColorizeParams>,
+    pub master_rocks: Option<crate::material::MasterRocksParams>,
+    pub master_igloo_walls: Option<crate::material::MasterIglooWallsParams>,
+    pub decal_spec: Option<DecalMaterialSpec>,
+    pub is_decal: bool,
+}
+
 /// How a section's material is drawn (module documentation).
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
@@ -1233,6 +1250,8 @@ pub struct MaterialSlot {
     pub specular_power: f32,
     /// World-up snow top-coating `[linear_r, linear_g, linear_b, coverage]` (`coverage == 0.0` disables; UNVERIFIED).
     pub snow_overlay: [f32; 4],
+    /// Optional extended compiled BL2 master-material / decal shader metadata (`None` for ordinary slots).
+    pub extra: Option<Box<MaterialSlotExtra>>,
 }
 
 impl MaterialSlot {
@@ -1268,6 +1287,7 @@ impl MaterialSlot {
             },
             specular_power: DEFAULT_SPECULAR_POWER,
             snow_overlay: [0.0, 0.0, 0.0, 0.0],
+            extra: None,
         };
         if let Some(info) = info {
             slot.blend = info.blend;
@@ -1277,6 +1297,18 @@ impl MaterialSlot {
             slot.diffuse_tint = info.diffuse_tint;
             slot.emissive_color = info.emissive_color;
             slot.specular_color = info.specular_color;
+            if info.master_world_colorize.is_some()
+                || info.master_rocks.is_some()
+                || info.master_igloo_walls.is_some()
+            {
+                slot.extra = Some(Box::new(MaterialSlotExtra {
+                    master_world_colorize: info.master_world_colorize.clone(),
+                    master_rocks: info.master_rocks.clone(),
+                    master_igloo_walls: info.master_igloo_walls.clone(),
+                    decal_spec: None,
+                    is_decal: false,
+                }));
+            }
             slot.specular_power = if info.is_master_world_vertex_paint_enabled()
                 && !info.unlit()
                 && matches!(info.blend, Blend::Opaque | Blend::Masked)
@@ -1593,6 +1625,9 @@ impl DrawPlan {
                 };
             }
             let mesh = &meshes[mesh_id as usize];
+            let sm1d_opt = lighting
+                .and_then(|l| l.shadow_1d_for(key))
+                .filter(|s| s.samples.len() == mesh.vertices.len());
             let lighting_id = match lighting.and_then(|l| l.components.get(key)) {
                 Some(light) => {
                     let mut slot = LightingSlot::default();
@@ -1638,6 +1673,10 @@ impl DrawPlan {
                             shadow.uv_bias[1],
                         ];
                         stats.shadowed += 1;
+                    } else if let Some(sm1d) = sm1d_opt {
+                        slot.shadow_1d = Some(sm1d.samples.clone());
+                        instance.light.shadow = ShadowMode::Vertex;
+                        stats.shadowed += 1;
                     } else if light.shadow.is_some() {
                         stats.shadow_no_uvs += 1;
                     }
@@ -1648,9 +1687,12 @@ impl DrawPlan {
                     }
                     if slot == LightingSlot::default() {
                         None
-                    } else if slot.samples.is_some() || slot.override_colors.is_some() {
-                        // Per-vertex samples and per-instance override vertex colours belong to this component alone;
-                        // keep any texture light map and shadow map on the same slot intact.
+                    } else if slot.samples.is_some()
+                        || slot.override_colors.is_some()
+                        || slot.shadow_1d.is_some()
+                    {
+                        // Per-vertex samples, ShadowMap1D, and per-instance override vertex colours belong
+                        // to this component alone; keep any texture light map and shadow map on the same slot intact.
                         lightings.push(slot);
                         Some(u32::try_from(lightings.len() - 1).unwrap_or(u32::MAX))
                     } else {
@@ -1665,7 +1707,20 @@ impl DrawPlan {
                         }))
                     }
                 }
-                None => None,
+                None => {
+                    if let Some(sm1d) = sm1d_opt {
+                        let slot = LightingSlot {
+                            shadow_1d: Some(sm1d.samples.clone()),
+                            ..Default::default()
+                        };
+                        instance.light.shadow = ShadowMode::Vertex;
+                        stats.shadowed += 1;
+                        lightings.push(slot);
+                        Some(u32::try_from(lightings.len() - 1).unwrap_or(u32::MAX))
+                    } else {
+                        None
+                    }
+                }
             };
             if matches!(instance.light.shadow, ShadowMode::None)
                 && lighting.is_some_and(|l| l.is_sun_occluded(key))
@@ -2989,6 +3044,13 @@ pub fn append_decal_quads_with_specs(
                 specular_color: [0.0, 0.0, 0.0],
                 specular_power: DEFAULT_SPECULAR_POWER,
                 snow_overlay: [0.0, 0.0, 0.0, 0.0],
+                extra: Some(Box::new(MaterialSlotExtra {
+                    master_world_colorize: None,
+                    master_rocks: None,
+                    master_igloo_walls: None,
+                    decal_spec: Some(spec),
+                    is_decal: true,
+                })),
             });
             u32::try_from(plan.slots.len() - 1).unwrap_or(u32::MAX)
         });
@@ -3614,6 +3676,7 @@ mod l6_7_tests {
             specular_color: DEFAULT_DIELECTRIC_SPECULAR_COLOR,
             specular_power: DEFAULT_SPECULAR_POWER,
             snow_overlay: [0.0; 4],
+            extra: None,
         };
         let id = Instance::new(&Affine::IDENTITY);
         let front_bounds = instances_world_bounds(front_wall.local_bounds(), std::slice::from_ref(&id));

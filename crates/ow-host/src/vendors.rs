@@ -3767,6 +3767,7 @@ impl VendorsState {
                     specular_color: crate::material::DEFAULT_DIELECTRIC_SPECULAR_COLOR,
                     specular_power: crate::material::DEFAULT_SPECULAR_POWER,
                     snow_overlay: [0.0; 4],
+                    extra: None,
                 });
 
                 let face_id = u32::try_from(plan.slots.len()).ok();
@@ -3786,6 +3787,7 @@ impl VendorsState {
                     specular_color: crate::material::DEFAULT_DIELECTRIC_SPECULAR_COLOR,
                     specular_power: crate::material::DEFAULT_SPECULAR_POWER,
                     snow_overlay: [0.0; 4],
+                    extra: None,
                 });
 
                 let eye_id = u32::try_from(plan.slots.len()).ok();
@@ -3805,6 +3807,7 @@ impl VendorsState {
                     specular_color: crate::material::DEFAULT_DIELECTRIC_SPECULAR_COLOR,
                     specular_power: crate::material::DEFAULT_SPECULAR_POWER,
                     snow_overlay: [0.0; 4],
+                    extra: None,
                 });
 
                 [body_id, face_id, eye_id]

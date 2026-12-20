@@ -50,7 +50,7 @@ use ow_host::material::{MaterialLibrary, decode_texture};
 use ow_host::movement::sanctuary::{landed_excluded_levels, resolve_map};
 use ow_host::play::{self, NEAR, vertical_fov_deg_for};
 use ow_host::render::{
-    FogParams, Lighting, LiveRenderOverrides, SceneRenderer, resolve_bsp_material_input,
+    Lighting, LiveRenderOverrides, SceneRenderer, resolve_bsp_material_input,
 };
 use ow_host::terrain_draw::TerrainRenderer;
 
@@ -3690,6 +3690,18 @@ struct OracleV3PassEntry {
     recorded_pct_px_gt5: Option<f64>,
 }
 
+/// Live Time-of-Day clock telemetry recorded alongside an `ORACLE-LIVE-3` bookmark so the
+/// harness can synchronize the map's own cooked `DayNightCycle` to the exact same Matinee phase
+/// as the live BL2 capture (zero hardcoded map constants).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+struct OracleV3LiveTodTelemetry {
+    sun_brightness: Option<f32>,
+    sky_brightness: Option<f32>,
+    sky_color_linear: Option<[f32; 3]>,
+    fog_start: Option<f32>,
+    fog_brightness: Option<f32>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct OracleV3Bookmark {
     id: String,
@@ -3704,6 +3716,7 @@ struct OracleV3Bookmark {
     yaw_u16: u16,
     roll_u16: u16,
     recorded_vfov_deg: Option<f64>,
+    live_tod: OracleV3LiveTodTelemetry,
     passes: BTreeMap<String, OracleV3PassEntry>,
 }
 
@@ -3940,6 +3953,51 @@ impl OracleV3PassManifest {
                 );
             }
 
+            let telem_obj = b.get("telemetry").and_then(JsonValue::as_object);
+            let mut live_tod = OracleV3LiveTodTelemetry::default();
+            if let Some(tel) = telem_obj {
+                if let Some(lights_obj) = tel.get("lights").and_then(JsonValue::as_object) {
+                    if let Some(dls) = lights_obj.get("directional_lights").and_then(JsonValue::as_array)
+                        && let Some(dl) = dls.iter().filter_map(JsonValue::as_object).find(|d| {
+                            d.get("owner").and_then(JsonValue::as_str).is_some()
+                                && d.get("bEnabled").and_then(JsonValue::as_bool).unwrap_or(true)
+                        })
+                    {
+                        live_tod.sun_brightness =
+                            dl.get("Brightness").and_then(JsonValue::as_f64).map(|v| v as f32);
+                    }
+                    if let Some(sls) = lights_obj.get("sky_lights").and_then(JsonValue::as_array)
+                        && let Some(sl) = sls.iter().filter_map(JsonValue::as_object).find(|s| {
+                            s.get("owner").and_then(JsonValue::as_str).is_some()
+                                && s.get("bEnabled").and_then(JsonValue::as_bool).unwrap_or(true)
+                        })
+                    {
+                        live_tod.sky_brightness =
+                            sl.get("Brightness").and_then(JsonValue::as_f64).map(|v| v as f32);
+                        if let Some(col) = sl.get("LightColor").and_then(JsonValue::as_array)
+                            && col.len() >= 3
+                        {
+                            let r = col[0].as_f64().unwrap_or(255.0).clamp(0.0, 255.0) as u8;
+                            let g = col[1].as_f64().unwrap_or(255.0).clamp(0.0, 255.0) as u8;
+                            let bl = col[2].as_f64().unwrap_or(255.0).clamp(0.0, 255.0) as u8;
+                            live_tod.sky_color_linear =
+                                Some(ow_host::lighting::linear_color([r, g, bl]));
+                        }
+                    }
+                }
+                if let Some(fog_obj) = tel.get("fog").and_then(JsonValue::as_object)
+                    && let Some(hfs) = fog_obj.get("height_fogs").and_then(JsonValue::as_array)
+                    && let Some(hf) = hfs.iter().filter_map(JsonValue::as_object).find(|h| {
+                        h.get("bEnabled").and_then(JsonValue::as_bool).unwrap_or(false)
+                    })
+                {
+                    live_tod.fog_start =
+                        hf.get("StartDistance").and_then(JsonValue::as_f64).map(|v| v as f32);
+                    live_tod.fog_brightness =
+                        hf.get("LightBrightness").and_then(JsonValue::as_f64).map(|v| v as f32);
+                }
+            }
+
             bookmarks.push(OracleV3Bookmark {
                 id,
                 label,
@@ -3953,6 +4011,7 @@ impl OracleV3PassManifest {
                 yaw_u16,
                 roll_u16,
                 recorded_vfov_deg,
+                live_tod,
                 passes,
             });
         }
@@ -4071,10 +4130,12 @@ impl OracleV3HudManifest {
 }
 
 fn discover_oracle_v3_passes_dir() -> Option<PathBuf> {
-    if let Some(explicit) = std::env::var_os("OPENWILLOW_ORACLE_V3_PASSES_DIR") {
-        let dir = PathBuf::from(explicit);
-        if dir.join("passes_telemetry.json").is_file() {
-            return Some(dir);
+    for var in ["OPENWILLOW_ORACLE_V3_PASSES_DIR", "OPENWILLOW_ORACLE_V3_DIR"] {
+        if let Some(explicit) = std::env::var_os(var) {
+            let dir = PathBuf::from(explicit);
+            if dir.join("passes_telemetry.json").is_file() {
+                return Some(dir);
+            }
         }
     }
     let repo_root = repo_root_from_manifest();
@@ -4117,12 +4178,8 @@ fn oracle_v3_skip_render_requested() -> bool {
         .unwrap_or(false)
 }
 
-/// Applies one `ORACLE-LIVE-3` pass decomposition mode to `SceneRenderer` using existing
-/// `origin/main` public renderer toggles.
-///
-/// `W8-6` integration point: once `W8-3` lands `DebugPassMode::{Final, NoOutline, NoPost,
-/// NoFogNoPost, NoDShadowNoFogNoPost}`, dispatch directly to `renderer.set_debug_pass_mode(...)`
-/// right here.
+/// Applies one `ORACLE-LIVE-3` pass decomposition mode to `SceneRenderer` using `W8-3`'s
+/// [`ow_host::render::DebugPassMode`] and `W8-6`'s [`SceneRenderer::set_decals_enabled`].
 fn apply_oracle_pass_mode(
     renderer: &mut SceneRenderer,
     device: &wgpu::Device,
@@ -4137,45 +4194,105 @@ fn apply_oracle_pass_mode(
         lighting = lighting.with_rim_color(Some(rim));
     }
     renderer.set_post_process(device, queue, pp, lut);
+    renderer.set_lighting(lighting);
+    renderer.set_hdr_post_process(true);
+    renderer.set_live_render_overrides(LiveRenderOverrides::default());
     match pass {
-        OraclePassKind::Final | OraclePassKind::NoDecals => {
-            renderer.set_lighting(lighting);
-            renderer.set_hdr_post_process(true);
+        OraclePassKind::Final => {
+            renderer.set_debug_pass_mode(ow_host::render::DebugPassMode::Final);
+            renderer.set_decals_enabled(true);
             renderer.set_ink_outlines(true);
-            renderer.set_live_render_overrides(LiveRenderOverrides::default());
+        }
+        OraclePassKind::NoDecals => {
+            renderer.set_debug_pass_mode(ow_host::render::DebugPassMode::Final);
+            renderer.set_decals_enabled(false);
+            renderer.set_ink_outlines(true);
         }
         OraclePassKind::NoOutline => {
-            renderer.set_lighting(lighting);
-            renderer.set_hdr_post_process(true);
+            renderer.set_debug_pass_mode(ow_host::render::DebugPassMode::NoOutline);
+            renderer.set_decals_enabled(true);
             renderer.set_ink_outlines(false);
-            renderer.set_live_render_overrides(LiveRenderOverrides::default());
         }
         OraclePassKind::NoPost => {
-            renderer.set_lighting(lighting);
-            renderer.set_hdr_post_process(false);
+            renderer.set_debug_pass_mode(ow_host::render::DebugPassMode::NoPost);
+            renderer.set_decals_enabled(true);
             renderer.set_ink_outlines(false);
-            renderer.set_live_render_overrides(LiveRenderOverrides::default());
         }
         OraclePassKind::NoFogNoPost => {
-            renderer.set_lighting(lighting.with_fog(FogParams::disabled()));
-            renderer.set_hdr_post_process(false);
+            renderer.set_debug_pass_mode(ow_host::render::DebugPassMode::NoFogNoPost);
+            renderer.set_decals_enabled(true);
             renderer.set_ink_outlines(false);
-            renderer.set_live_render_overrides(LiveRenderOverrides {
-                fog_density_scale: Some(0.0),
-                ..Default::default()
-            });
         }
         OraclePassKind::NoDShadowNoFogNoPost => {
-            renderer.set_lighting(lighting.with_fog(FogParams::disabled()));
-            renderer.set_hdr_post_process(false);
+            renderer.set_debug_pass_mode(ow_host::render::DebugPassMode::NoDShadowNoFogNoPost);
+            renderer.set_decals_enabled(true);
             renderer.set_ink_outlines(false);
-            renderer.set_live_render_overrides(LiveRenderOverrides {
-                fog_density_scale: Some(0.0),
-                shadow_strength: Some(0.0),
-                ..Default::default()
-            });
         }
     }
+}
+
+/// Synchronizes `base_lights` along the map's own cooked `DayNightCycle` to the cycle timestamp `t`
+/// whose cooked curves best match the live `ORACLE-LIVE-3` bookmark's recorded `SkyLight` / `Sun` /
+/// `HeightFog` telemetry. Returns `(synced_lighting, matched_cycle_t)`.
+fn sync_lighting_to_live_tod(
+    base_lights: &SceneLights,
+    baked: &SceneLighting,
+    live: OracleV3LiveTodTelemetry,
+) -> (Lighting, Option<f32>) {
+    let has_target = live.sun_brightness.is_some()
+        || live.sky_brightness.is_some()
+        || live.fog_start.is_some();
+    let Some(cycle) = base_lights.day_night.as_ref().filter(|_| has_target) else {
+        return (
+            Lighting::from_scene(base_lights).with_sdf_shadow_params(baked.sun_sdf_params()),
+            None,
+        );
+    };
+    let dur = cycle.duration.max(1.0);
+    let steps = 400usize;
+    let mut best_t = 0.0f32;
+    let mut best_err = f64::INFINITY;
+    for i in 0..steps {
+        let t = (i as f32 / steps as f32) * dur;
+        let s = cycle.sample_at(t);
+        let mut err = 0.0f64;
+        if let (Some(target), Some(val)) = (live.sun_brightness, s.sun_brightness) {
+            let d = f64::from(val - target) / f64::from(target.abs().max(0.5));
+            err += d * d * 4.0;
+        }
+        if let (Some(target), Some(val)) = (live.sky_brightness, s.sky_upper_brightness) {
+            let d = f64::from(val - target) / f64::from(target.abs().max(0.25));
+            err += d * d * 3.0;
+        }
+        if let (Some(target), Some(val)) = (live.sky_color_linear, s.sky_upper_color) {
+            for k in 0..3 {
+                let d = f64::from(val[k] - target[k]);
+                err += d * d * 4.0;
+            }
+        }
+        if let (Some(target), Some(val)) = (live.fog_start, s.fog_start) {
+            let d = f64::from(val - target) / 2000.0;
+            err += d * d * 2.0;
+        }
+        if let (Some(target), Some(val)) = (live.fog_brightness, s.fog_brightness) {
+            let d = f64::from(val - target);
+            err += d * d * 1.0;
+        }
+        if err < best_err {
+            best_err = err;
+            best_t = t;
+        }
+    }
+    let mut synced = base_lights.clone();
+    let ext_sample = match base_lights.day_night_extended.as_ref() {
+        Some(ext) => cycle.sample_extended_at(ext, best_t),
+        None => cycle.sample_extended_at(&ow_host::daynight::DayNightExtendedCurves::default(), best_t),
+    };
+    ow_host::daynight::apply_daynight_extended_sample(&mut synced, &ext_sample);
+    // Keep sky celestial state consistent with the matched cooked Matinee phase.
+    synced.celestial_sky = None;
+    let lit = Lighting::from_scene(&synced).with_sdf_shadow_params(baked.sun_sdf_params());
+    (lit, Some(best_t))
 }
 
 /// Renders every requested `(bookmark, pass)` for an already-loaded map through
@@ -4224,7 +4341,7 @@ fn render_oracle_v3_map_passes_headless(
         }
     }
 
-    let base_lighting = Lighting::from_scene(&lights);
+    let base_lighting = Lighting::from_scene(&lights).with_sdf_shadow_params(baked.sun_sdf_params());
     let post_process_lut = lights
         .post_process
         .as_ref()
@@ -4326,11 +4443,12 @@ fn render_oracle_v3_map_passes_headless(
 
     let mut captures = BTreeMap::new();
     for &(bm, cam) in shots {
+        let (shot_lighting, _matched_t) = sync_lighting_to_live_tod(&lights, &baked, bm.live_tod);
         let vp = cam
             .view_projection()
             .ok_or_else(|| format!("non-finite view-projection for {}", bm.id))?;
         let [w, h] = cam.resolution;
-        for pass in OraclePassKind::DECOMP_PASSES {
+        for pass in OraclePassKind::ALL_KNOWN {
             if bm.pass_file(pass).is_none() {
                 continue;
             }
@@ -4339,7 +4457,7 @@ fn render_oracle_v3_map_passes_headless(
                 &mut renderer,
                 &gpu.device,
                 &gpu.queue,
-                &base_lighting,
+                &shot_lighting,
                 pp,
                 post_process_lut.as_ref(),
                 pass,
