@@ -5453,7 +5453,8 @@ struct ManagedStoryActor {
     /// Remaining seconds before Claptrap may emit another servo/foley gesture cue (`>= 1.6 s`;
     /// **UNVERIFIED** anti-stacking cooldown).
     servo_audio_cooldown_sec: f32,
-    /// Step cursor cycling through `CLAPTRAP_SERVO_POOL`.
+    /// Step cursor cycling through `CLAPTRAP_SERVO_POOL` (retained for future ambient tuning).
+    #[allow(dead_code)]
     servo_audio_step: u8,
     /// Waiting/beckon state for Claptrap escort pacing (**UNVERIFIED**).
     waiting_for_player: bool,
