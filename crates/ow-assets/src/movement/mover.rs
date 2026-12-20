@@ -681,18 +681,69 @@ impl Mover {
         let p = self.params;
         let shape = self.active_shape();
         let start = self.location;
-        let up = world.trace(&shape, start, add(start, [0.0, 0.0, p.max_step_height]));
+        if let Some((pos, floor_n, climb)) =
+            Self::try_step_up_height(world, &shape, p, start, across, p.max_step_height, events)
+        {
+            self.location = pos;
+            self.floor_normal = floor_n;
+            return Some(climb);
+        }
+        None
+    }
+
+    fn try_step_up_height(
+        world: &CollisionWorld,
+        shape: &Shape,
+        p: MovementParams,
+        start: V3,
+        across: V3,
+        step_height: f64,
+        events: &mut TickEvents,
+    ) -> Option<(V3, V3, f64)> {
+        let mut up = world.trace(shape, start, add(start, [0.0, 0.0, step_height]));
         events.start_solid |= up.start_solid;
-        let lifted = up.end[2] - start[2];
+        let mut lifted = up.end[2] - start[2];
+        let mut backed_off = false;
+
+        // A tilted floor panel / ramp lip (e.g. `Prop_Panels.HullPanel` tilted 4 deg) has a thin
+        // front edge whose normal points slightly downward (`-0.5 < n.z < 0.0`). When flush
+        // against that lip, tracing straight up immediately hits the bevel at `t = 0` (`lifted = 0`)
+        // and blocks walking unless the player jumps. Back off a few uu along the bevel's horizontal
+        // normal before lifting, then sweep forward past `start + across` (preserving wall/ceiling
+        // refusal because real ceilings have `n.z <= -0.5` and walls still block `over`/`down`;
+        // UNVERIFIED host tuning).
+        if up.blocked() && up.normal[2] < 0.0 && up.normal[2] > -0.5 && lifted < step_height - SKIN {
+            let horiz_vec = horizontal(up.normal);
+            let horiz_len = length(horiz_vec);
+            if let Some(horiz_n) = normalize(horiz_vec) {
+                let backoff = (step_height * (-up.normal[2]) / horiz_len.max(1e-6) + 2.0 * SKIN)
+                    .clamp(2.0 * SKIN, 12.0);
+                let back = world.trace(shape, start, add(start, scale(horiz_n, backoff)));
+                if !back.start_solid {
+                    let up_back = world.trace(shape, back.end, add(back.end, [0.0, 0.0, step_height]));
+                    let lifted_back = up_back.end[2] - start[2];
+                    if !up_back.start_solid && lifted_back > lifted + SKIN {
+                        up = up_back;
+                        lifted = lifted_back;
+                        backed_off = true;
+                    }
+                }
+            }
+        }
+
         if lifted <= SKIN {
             return None;
         }
-        let over = world.trace(&shape, up.end, add(up.end, across));
+        let over_target = [start[0] + across[0], start[1] + across[1], up.end[2]];
+        let over = world.trace(shape, up.end, over_target);
         events.start_solid |= over.start_solid;
-        if length(horizontal(sub(over.end, up.end))) < 0.5 * length(across).min(1.0) {
+        let net_horiz = horizontal(sub(over.end, start));
+        if length(net_horiz) < 0.5 * length(across).min(1.0)
+            || (backed_off && dot(net_horiz, across) <= 0.0)
+        {
             return None;
         }
-        let down = world.trace(&shape, over.end, sub(over.end, [0.0, 0.0, lifted + 2.0 * SKIN]));
+        let down = world.trace(shape, over.end, sub(over.end, [0.0, 0.0, lifted + 2.0 * SKIN]));
         events.start_solid |= down.start_solid;
         if down.start_solid || !down.blocked() {
             return None;
@@ -713,14 +764,19 @@ impl Mover {
             if across_len >= STEP_BEVEL_PROBE_UU {
                 return None;
             }
-            let probe_over = world.trace(&shape, up.end, add(up.end, scale(dir, STEP_BEVEL_PROBE_UU)));
+            let probe_target = [
+                start[0] + dir[0] * STEP_BEVEL_PROBE_UU,
+                start[1] + dir[1] * STEP_BEVEL_PROBE_UU,
+                up.end[2],
+            ];
+            let probe_over = world.trace(shape, up.end, probe_target);
             if probe_over.start_solid
-                || length(horizontal(sub(probe_over.end, up.end))) < across_len + 1.0
+                || length(horizontal(sub(probe_over.end, start))) < across_len + 1.0
             {
                 return None;
             }
             let probe_down = world.trace(
-                &shape,
+                shape,
                 probe_over.end,
                 sub(probe_over.end, [0.0, 0.0, lifted + 2.0 * SKIN]),
             );
@@ -732,16 +788,12 @@ impl Mover {
             }
             let target_z = down.end[2].max(probe_down.end[2]);
             let stepped_pos = [over.end[0], over.end[1], target_z];
-            if world.trace(&shape, stepped_pos, stepped_pos).start_solid {
+            if world.trace(shape, stepped_pos, stepped_pos).start_solid {
                 return None;
             }
-            self.location = stepped_pos;
-            self.floor_normal = probe_down.normal;
-            return Some(target_z - start[2]);
+            return Some((stepped_pos, probe_down.normal, target_z - start[2]));
         }
-        self.location = down.end;
-        self.floor_normal = down.normal;
-        Some(down.end[2] - start[2])
+        Some((down.end, down.normal, down.end[2] - start[2]))
     }
 
     /// After a walking move: down by up to `MaxStepHeight` onto a walkable floor, else falling (stand-in).

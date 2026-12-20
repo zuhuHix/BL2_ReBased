@@ -5265,11 +5265,11 @@ impl PlayWorld {
             let origin = drop_spec.origin;
             let perched = drop_spec.is_perched();
             let attachment_socket = drop_spec.attachment_socket;
-            let (spawn_pos, spawn_yaw_deg, spawn_pitch_deg) = if perched
+            let (spawn_pos, spawn_yaw_deg, spawn_pitch_deg, spawn_basis) = if perched
                 && let Some(sock) = attachment_socket
-                && let Some((sock_pos, sock_yaw, sock_pitch)) = self
+                && let Some((sock_pos, sock_yaw, sock_pitch, sock_basis)) = self
                     .container_socket_poses
-                    .evaluate_socket_world_pose(
+                    .evaluate_socket_world_pose_with_basis(
                         mesh_hint,
                         container_pos,
                         container_yaw_rad,
@@ -5280,9 +5280,9 @@ impl PlayWorld {
                 && sock_yaw.is_finite()
                 && sock_pitch.is_finite()
             {
-                (sock_pos, sock_yaw, sock_pitch)
+                (sock_pos, sock_yaw, sock_pitch, Some(sock_basis))
             } else {
-                (origin, container_yaw_deg, 0.0)
+                (origin, container_yaw_deg, 0.0, None)
             };
             let rest_pos = [
                 origin[0] + drop_spec.velocity[0] * 0.38,
@@ -5293,7 +5293,7 @@ impl PlayWorld {
                 |loot: &mut LootWorldState,
                  kind: LootPickupKind,
                  flavor: Option<crate::loot::StaticPickupFlavor>| {
-                    if let Some(sock) = attachment_socket {
+                    let pid = if let Some(sock) = attachment_socket {
                         loot.spawn_perched_container_pickup(
                             spawn_pos,
                             spawn_yaw_deg,
@@ -5303,7 +5303,7 @@ impl PlayWorld {
                             container_id,
                             sock,
                             initial_open_fraction,
-                        );
+                        )
                     } else {
                         loot.spawn_perched_pickup(
                             spawn_pos,
@@ -5312,7 +5312,10 @@ impl PlayWorld {
                             kind,
                             flavor,
                             None,
-                        );
+                        )
+                    };
+                    if let Some(basis) = spawn_basis {
+                        loot.set_pickup_orientation(pid, Some(basis));
                     }
                 };
             match drop_spec.item_kind {
@@ -5489,17 +5492,18 @@ impl PlayWorld {
         }
         let containers = &self.loot_containers;
         let socket_poses = &self.container_socket_poses;
-        let _ = self.loot.sync_perched_container_pickups(|cid, sock| {
+        let _ = self.loot.sync_perched_container_pickups_with_basis(|cid, sock| {
             let container = containers.get(cid)?;
             let open_frac = containers.linear_open_fraction_at(cid, now_s);
-            let (pos, yaw_deg, pitch_deg) = socket_poses.evaluate_socket_world_pose(
-                container.mesh_hint,
-                container.pos,
-                container.yaw_rad,
-                sock,
-                open_frac,
-            )?;
-            Some((open_frac, pos, yaw_deg, pitch_deg))
+            let (pos, yaw_deg, pitch_deg, basis) = socket_poses
+                .evaluate_socket_world_pose_with_basis(
+                    container.mesh_hint,
+                    container.pos,
+                    container.yaw_rad,
+                    sock,
+                    open_frac,
+                )?;
+            Some((open_frac, pos, yaw_deg, pitch_deg, Some(basis)))
         });
     }
 
@@ -16700,6 +16704,7 @@ mod tests_wave5_p5_19 {
             position: [120.0, 0.0, 40.0],
             yaw_deg: 0.0,
             pitch_deg: 0.0,
+            orientation: None,
             scale: 1.0,
             kind: LootPickup3dKind::Weapon {
                 slot: Box::new(reflex_slot),

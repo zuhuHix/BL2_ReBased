@@ -706,6 +706,10 @@ pub struct LootPickup3dVisual {
     pub position: [f32; 3],
     pub yaw_deg: f32,
     pub pitch_deg: f32,
+    /// Optional full orthonormal 3D world basis `[fwd, right, up]` preserved directly from cooked
+    /// `SkeletalMeshSocket` poses on tilted/rotated containers (preserving `Roll` and avoiding
+    /// `Pitch = +/-90 deg` gimbal lock; **UNVERIFIED**).
+    pub orientation: Option<[[f32; 3]; 3]>,
     pub scale: f32,
     pub kind: LootPickup3dKind,
     /// Active vertical rarity beam descriptor (`None` while suppressed behind a closed container
@@ -839,6 +843,9 @@ pub struct LootPickup {
     /// Resting pitch angle in degrees (`0.0` for flat ground drops, socket pitch for perched items;
     /// **UNVERIFIED**).
     pub pitch_deg: f32,
+    /// Optional full orthonormal 3D world basis `[fwd, right, up]` from a cooked container socket
+    /// (preserves `Roll`, container 3D tilt, and gimbal-free vertical mounts; **UNVERIFIED**).
+    pub orientation: Option<[[f32; 3]; 3]>,
     /// `true` for stationary socket-perched pickups (e.g. Chapter 1 starter pistol inside
     /// `Ep1_WeaponLocker`) that never bounce or scatter.
     pub perched: bool,
@@ -1094,6 +1101,7 @@ impl LootPickup {
             position: self.position,
             yaw_deg: self.current_yaw_deg(),
             pitch_deg: self.pitch_deg,
+            orientation: self.orientation,
             scale,
             kind,
             beam,
@@ -1558,6 +1566,7 @@ impl LootWorldState {
             source_container,
             yaw_deg,
             pitch_deg: 0.0,
+            orientation: None,
             perched: false,
             suppress_beam: false,
             non_interactive: false,
@@ -1743,6 +1752,7 @@ impl LootWorldState {
             source_container,
             yaw_deg,
             pitch_deg: 0.0,
+            orientation: None,
             perched: false,
             suppress_beam: false,
             non_interactive: false,
@@ -1795,6 +1805,7 @@ impl LootWorldState {
             source_container,
             yaw_deg: safe_yaw,
             pitch_deg: safe_pitch,
+            orientation: None,
             perched: true,
             suppress_beam: false,
             non_interactive: false,
@@ -1859,6 +1870,26 @@ impl LootWorldState {
         true
     }
 
+    /// Sets or clears the full 3D orthonormal world orientation basis `[fwd, right, up]` for live
+    /// pickup `id` (used for container socket mounts so tilted lockers and rolled sockets stay
+    /// rigidly aligned). Returns `true` if `id` was found.
+    pub fn set_pickup_orientation(
+        &mut self,
+        id: u64,
+        orientation: Option<[[f32; 3]; 3]>,
+    ) -> bool {
+        let Some(p) = self.pickups.iter_mut().find(|p| p.id == id) else {
+            return false;
+        };
+        if let Some(basis) = orientation
+            && !basis.iter().all(|row| row.iter().all(|c| c.is_finite()))
+        {
+            return false;
+        }
+        p.orientation = orientation;
+        true
+    }
+
     /// Binds an existing pickup `id` to container socket `(container_id, socket_name)`. Returns
     /// `true` if `id` was found.
     pub fn set_pickup_container_socket(
@@ -1885,6 +1916,19 @@ impl LootWorldState {
     where
         F: FnMut(u32, &str) -> Option<(f32, [f32; 3], f32, f32)>,
     {
+        self.sync_perched_container_pickups_with_basis(|cid, sock| {
+            let (open_frac, pos, yaw_deg, pitch_deg) = eval_socket(cid, sock)?;
+            Some((open_frac, pos, yaw_deg, pitch_deg, None))
+        })
+    }
+
+    /// Like [`Self::sync_perched_container_pickups`], but also updates each perched pickup's full
+    /// 3D orthonormal socket orientation basis `[fwd, right, up]` so tilted lockers and rolled
+    /// sockets remain aligned without gimbal lock (**UNVERIFIED**).
+    pub fn sync_perched_container_pickups_with_basis<F>(&mut self, mut eval_socket: F) -> usize
+    where
+        F: FnMut(u32, &str) -> Option<(f32, [f32; 3], f32, f32, Option<[[f32; 3]; 3]>)>,
+    {
         let mut updated = 0usize;
         let mut clear_aimed = false;
         let aimed_id = match self.aimed {
@@ -1895,7 +1939,7 @@ impl LootWorldState {
             let Some((cid, sock)) = p.container_socket.as_ref() else {
                 continue;
             };
-            let Some((open_frac, pos, yaw_deg, pitch_deg)) = eval_socket(*cid, sock) else {
+            let Some((open_frac, pos, yaw_deg, pitch_deg, orientation)) = eval_socket(*cid, sock) else {
                 continue;
             };
             if !pos.iter().all(|c| c.is_finite()) || !yaw_deg.is_finite() || !pitch_deg.is_finite() {
@@ -1904,6 +1948,11 @@ impl LootWorldState {
             p.position = pos;
             p.yaw_deg = yaw_deg.rem_euclid(360.0);
             p.pitch_deg = pitch_deg.clamp(-90.0, 90.0);
+            if let Some(basis) = orientation
+                && basis.iter().all(|row| row.iter().all(|c| c.is_finite()))
+            {
+                p.orientation = Some(basis);
+            }
             let revealed =
                 open_frac.is_finite() && open_frac >= PERCHED_CONTAINER_REVEAL_FRACTION;
             p.suppress_beam = !revealed;
@@ -6907,6 +6956,7 @@ mod cooked_globals_tests {
             source_container: None,
             yaw_deg: 0.0,
             pitch_deg: 0.0,
+            orientation: None,
             perched: false,
             suppress_beam: false,
             non_interactive: false,
