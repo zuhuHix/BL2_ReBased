@@ -141,19 +141,32 @@ pub enum EnemyAnimClipKind {
 }
 
 impl EnemyAnimClipKind {
+    /// All enemy combat clip categories in deterministic diagnostic order.
+    pub const ALL: [Self; 9] = [
+        Self::Idle,
+        Self::Run,
+        Self::MeleeWindup,
+        Self::MeleeStrike,
+        Self::Leap,
+        Self::ThrowRock,
+        Self::HitStagger,
+        Self::PhaselockLifted,
+        Self::Death,
+    ];
+
     /// Whether this combat clip loops continuously (`Wrap::Loop`) or clamps at its final frame
     /// (`Wrap::Clamp`, notably [`Self::Death`]; **UNVERIFIED** host mapping).
     pub const fn is_looping(self) -> bool {
         matches!(self, Self::Idle | Self::Run | Self::PhaselockLifted)
     }
 
-    /// Default crossfade duration in seconds when transitioning into this clip (**UNVERIFIED** host stand-in).
+    /// Default crossfade duration in seconds when transitioning into this clip (`0.12–0.15 s` for
+    /// combat & locomotion transitions so enemies never snap or pop; **UNVERIFIED** host stand-in).
     pub const fn default_crossfade_s(self) -> f32 {
         match self {
-            Self::HitStagger => 0.06,
-            Self::MeleeStrike => 0.08,
-            Self::Death => 0.10,
-            Self::MeleeWindup | Self::Leap | Self::ThrowRock => 0.12,
+            Self::HitStagger => 0.08,
+            Self::Death => 0.12,
+            Self::MeleeWindup | Self::MeleeStrike | Self::Leap | Self::ThrowRock => 0.14,
             Self::Idle | Self::Run | Self::PhaselockLifted => DEFAULT_ENEMY_CLIP_CROSSFADE_S,
         }
     }
@@ -179,6 +192,9 @@ fn select_enemy_clip_direct(kind: EnemyAnimClipKind, lower_clips: &[String]) -> 
         EnemyAnimClipKind::Idle => {
             let ex = [
                 "leap_idle",
+                "idle_injured",
+                "idle_turn",
+                "idle_patrol_turn",
                 "phaselock",
                 "phase_lock",
                 "downed",
@@ -203,18 +219,20 @@ fn select_enemy_clip_direct(kind: EnemyAnimClipKind, lower_clips: &[String]) -> 
                 &ex,
             )
             .or_else(|| match_clip_patterns(lower_clips, &["idle", "stand", "alert", "ready"], &ex))
-            .or_else(|| match_clip_patterns(lower_clips, &["idle"], &[]))
+            .or_else(|| match_clip_patterns(lower_clips, &["idle"], &["leap_idle"]))
         }
         EnemyAnimClipKind::Run => {
-            let ex = ["death", "dead", "phaselock", "phase_lock", "idle"];
+            let ex = ["death", "dead", "phaselock", "phase_lock", "idle", "run_how"];
             match_clip_patterns(
                 lower_clips,
                 &[
+                    "run_f_var",
                     "run_f",
                     "run_fwd",
                     "run_forward",
                     "sprint_f",
                     "sprint",
+                    "patrol_f",
                     "charge",
                     "gallop",
                     "lope",
@@ -224,7 +242,7 @@ fn select_enemy_clip_direct(kind: EnemyAnimClipKind, lower_clips: &[String]) -> 
             .or_else(|| {
                 match_clip_patterns(
                     lower_clips,
-                    &["run", "chase", "jog", "move_f", "walk_f", "walk"],
+                    &["run", "chase", "jog", "move_f", "walk_f", "walk", "patrol"],
                     &ex,
                 )
             })
@@ -242,7 +260,8 @@ fn select_enemy_clip_direct(kind: EnemyAnimClipKind, lower_clips: &[String]) -> 
                     "melee_prep",
                     "attack_start",
                     "swing_start",
-                    "roar",
+                    "attack_telegraph",
+                    "telegraph",
                 ],
                 &ex,
             )
@@ -251,6 +270,7 @@ fn select_enemy_clip_direct(kind: EnemyAnimClipKind, lower_clips: &[String]) -> 
                     lower_clips,
                     &[
                         "attack_melee",
+                        "attack_punch",
                         "melee",
                         "claw",
                         "swipe",
@@ -259,6 +279,7 @@ fn select_enemy_clip_direct(kind: EnemyAnimClipKind, lower_clips: &[String]) -> 
                         "axe",
                         "swing",
                         "grab",
+                        "roar",
                     ],
                     &ex,
                 )
@@ -270,6 +291,7 @@ fn select_enemy_clip_direct(kind: EnemyAnimClipKind, lower_clips: &[String]) -> 
                 "throw",
                 "rock",
                 "windup",
+                "telegraph",
                 "death",
                 "dead",
                 "phaselock",
@@ -319,13 +341,16 @@ fn select_enemy_clip_direct(kind: EnemyAnimClipKind, lower_clips: &[String]) -> 
             })
         }
         EnemyAnimClipKind::Leap => {
-            let ex = ["death", "dead", "phaselock", "phase_lock"];
+            let ex = ["death", "dead", "phaselock", "phase_lock", "spawn_denleap"];
             match_clip_patterns(
                 lower_clips,
                 &[
+                    "attack_leap_start",
                     "attack_leap",
                     "leap_start",
+                    "attack_leap_idle",
                     "leap_idle",
+                    "attack_leap_end",
                     "leap_end",
                     "leap_attack",
                     "pounce",
@@ -340,6 +365,7 @@ fn select_enemy_clip_direct(kind: EnemyAnimClipKind, lower_clips: &[String]) -> 
             match_clip_patterns(
                 lower_clips,
                 &[
+                    "attack_throwrock",
                     "throwrock",
                     "throw_rock",
                     "attack_throw",
@@ -347,6 +373,7 @@ fn select_enemy_clip_direct(kind: EnemyAnimClipKind, lower_clips: &[String]) -> 
                     "throw_ice",
                     "throw_boulder",
                     "throw_grenade",
+                    "throw_var",
                     "hurl",
                 ],
                 &ex,
@@ -365,6 +392,7 @@ fn select_enemy_clip_direct(kind: EnemyAnimClipKind, lower_clips: &[String]) -> 
                 "dead",
                 "melee_hit",
                 "attack_hit",
+                "hitwall",
                 "loop",
                 "idle",
                 "walk",
@@ -411,10 +439,21 @@ fn select_enemy_clip_direct(kind: EnemyAnimClipKind, lower_clips: &[String]) -> 
             })
         }
         EnemyAnimClipKind::PhaselockLifted => {
-            let ex = ["death", "dead"];
+            let ex = [
+                "death",
+                "dead",
+                "phaselock_fall",
+                "phaselock_land",
+                "phase_lock_fall",
+                "phase_lock_land",
+            ];
             match_clip_patterns(
                 lower_clips,
                 &[
+                    "phaselock_loop",
+                    "phase_lock_loop",
+                    "phaselock_lift",
+                    "phase_lock_lift",
                     "phaselock",
                     "phase_lock",
                     "phased",
@@ -433,7 +472,7 @@ fn select_enemy_clip_direct(kind: EnemyAnimClipKind, lower_clips: &[String]) -> 
             })
         }
         EnemyAnimClipKind::Death => {
-            // Prefer grounded front/back collapse animations over gib/vaporize/explosion clips
+            // Prefer grounded directional/collapse animations over elemental/gib/vaporize clips
             // (**UNVERIFIED** host mapping).
             let gore_ex = [
                 "gib",
@@ -451,6 +490,8 @@ fn select_enemy_clip_direct(kind: EnemyAnimClipKind, lower_clips: &[String]) -> 
                 &[
                     "death_front",
                     "death_back",
+                    "death_left",
+                    "death_right",
                     "death_collapse",
                     "fall_dead",
                     "death_ragdoll",
@@ -480,6 +521,22 @@ fn select_enemy_clip_direct(kind: EnemyAnimClipKind, lower_clips: &[String]) -> 
             })
         }
     }
+}
+
+/// Resolves every [`EnemyAnimClipKind`] directly against `available_clips` without silent fallback
+/// to `Idle`, returning `(kind, Some(clip_name))` or `(kind, None)` in [`EnemyAnimClipKind::ALL`] order.
+pub fn resolve_enemy_clip_table(
+    available_clips: &[&str],
+) -> Vec<(EnemyAnimClipKind, Option<String>)> {
+    EnemyAnimClipKind::ALL
+        .into_iter()
+        .map(|kind| {
+            let matched = select_enemy_clip_direct_name(kind, available_clips)
+                .and_then(|idx| available_clips.get(idx))
+                .map(|s| (*s).to_string());
+            (kind, matched)
+        })
+        .collect()
 }
 
 /// Deterministically selects the best direct `AnimSequence` clip match for `kind` without falling
@@ -529,18 +586,36 @@ pub fn select_enemy_clip_name(kind: EnemyAnimClipKind, available_clips: &[&str])
 }
 
 /// Canonical enemy clip names probed against [`ClipLibrary::find`] when a [`Pawn`] is assembled
-/// via [`Pawn::from_parts`] without an explicit `.psa` clip list (**UNVERIFIED** host list).
+/// via [`Pawn::from_parts`] without an explicit `.psa` clip list (includes cooked `Anim_PrimalBeast.Unarmed`
+/// sequence names from `Glacial_P.upk` plus Bandit/Psycho/Loader names; **UNVERIFIED** host list).
 const CANONICAL_ENEMY_CLIP_PROBES: &[&str] = &[
     "Idle",
+    "Idle_var1",
     "Idle_Unarmed",
     "Idle_Combat",
     "Combat_Idle",
+    "Idle_Injured",
     "Run",
     "Run_F",
+    "Run_F_var1",
+    "Run_F_var4",
     "Run_Fwd",
+    "Sprint",
+    "Patrol_F",
+    "Run_L",
+    "Run_R",
+    "Run_B",
     "Walk_F",
     "Attack_Melee",
     "Attack_Melee_Var1",
+    "Attack_Telegraph_GroundPound",
+    "Attack_Punch_var1",
+    "Attack_Punch_var2",
+    "Attack_punch_var3",
+    "Attack_Punch_var4",
+    "Attack_Punch_var5",
+    "Grab_var1",
+    "Roar_var1",
     "Melee_Windup",
     "Melee_Strike",
     "Attack_Leap_Start",
@@ -550,19 +625,33 @@ const CANONICAL_ENEMY_CLIP_PROBES: &[&str] = &[
     "Leap_Idle",
     "Leap_End",
     "Attack_ThrowRock_var1",
+    "Attack_ThrowRock_var2",
+    "Attack_ThrowRock_var3",
     "Attack_ThrowRock_var4",
+    "Throw_var1",
     "Hit_React",
     "Hit_Stagger",
     "HardFlinch_Crit_Head",
+    "HardFlinch_L_var1",
+    "Hardflinch_L_var2",
+    "HardFlinch_R_var1",
+    "HardFlinch_R_var2",
     "Flinch",
     "Stagger",
     "PhaseLock_Loop",
+    "PhaseLock_Lift",
     "Phase_Lock_Lift",
     "Death",
     "Death_Front",
     "Death_Back",
+    "Death_Left_var1",
+    "Death_Right_var1",
+    "Death_Critical",
     "Death_Collapse",
     "Death_Shield",
+    "Death_Fire_var1",
+    "Death_Corrosive_var1",
+    "Death_Shock_var1",
     "Death_Var1",
 ];
 
@@ -1903,6 +1992,27 @@ pub struct PawnDef {
     pub component_placement: Placement,
 }
 
+impl PawnDef {
+    /// Builds a [`PawnDef`] from explicit parts (usable by integration tests and dynamic spawners).
+    pub fn new(
+        archetype: impl Into<String>,
+        component: impl Into<String>,
+        mesh: impl Into<String>,
+        anim_sets: Vec<String>,
+        tree: impl Into<String>,
+        component_placement: Placement,
+    ) -> Self {
+        Self {
+            archetype: archetype.into(),
+            component: component.into(),
+            mesh: mesh.into(),
+            anim_sets,
+            tree: tree.into(),
+            component_placement,
+        }
+    }
+}
+
 fn bad(what: &str, why: impl std::fmt::Display) -> String {
     format!("{what}: {why}")
 }
@@ -2321,6 +2431,91 @@ impl Pawn {
     /// The resolved `AnimSequence` clip name matched for the active [`EnemyAnimClipKind`], if any.
     pub fn resolved_clip_name(&self) -> Option<&str> {
         self.resolved_clip_name.as_deref()
+    }
+
+    /// Playback duration (seconds) of the currently resolved enemy combat `AnimSequence`, if any.
+    pub fn resolved_clip_duration_s(&self) -> Option<f32> {
+        let name = self.resolved_clip_name.as_deref()?;
+        let (_, info) = self.clips.find(name)?;
+        let len = info.length() as f32;
+        (len.is_finite() && len > 0.0).then_some(len)
+    }
+
+    /// Resolves every [`EnemyAnimClipKind`] directly against this pawn's loaded `ClipLibrary`
+    /// (without silent fallback to `Idle`), returning `(kind, Some(clip_name))` or `(kind, None)`.
+    pub fn resolve_all_enemy_clips(&self) -> Vec<(EnemyAnimClipKind, Option<String>)> {
+        let refs: Vec<&str> = self.available_clips.iter().map(String::as_str).collect();
+        EnemyAnimClipKind::ALL
+            .into_iter()
+            .map(|kind| {
+                let matched = select_enemy_clip_direct_name(kind, &refs)
+                    .and_then(|idx| self.available_clips.get(idx))
+                    .filter(|name| self.clips.find(name).is_some())
+                    .cloned();
+                (kind, matched)
+            })
+            .collect()
+    }
+
+    /// Computes the world-space position of the first skeleton bone whose name matches any
+    /// case-insensitive substring in `bone_hints`, using the pawn's latest evaluated pose and
+    /// world [`Pawn::placement`] (**UNVERIFIED** host helper).
+    pub fn bone_world_position(&self, bone_hints: &[&str]) -> Option<[f32; 3]> {
+        let pose = self.last_pose.as_ref()?;
+        let world = self.placement()?;
+        let lower_hints: Vec<String> = bone_hints.iter().map(|h| h.to_ascii_lowercase()).collect();
+        for hint in &lower_hints {
+            for (idx, bone) in self.mesh.bones.iter().enumerate() {
+                if bone.name.to_ascii_lowercase().contains(hint)
+                    && let Some(model_pos) = pose.bone_position(idx)
+                {
+                    let wp = world.point(model_pos);
+                    if wp.iter().all(|c| c.is_finite()) {
+                        return Some([wp[0] as f32, wp[1] as f32, wp[2] as f32]);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// World-space position of this pawn's throwing hand/forearm bone (e.g. `R_Hand_Rear`, `rHand`,
+    /// `RightHand`, `R_Forearm`) from the current evaluated pose so rock projectiles release cleanly
+    /// from the animated raised hand rather than the feet (**UNVERIFIED** host helper).
+    pub fn hand_throw_world_position(&self) -> Option<[f32; 3]> {
+        const HAND_HINTS: &[&str] = &[
+            "r_hand_rear",
+            "l_hand_rear",
+            "r_hand",
+            "rhand",
+            "righthand",
+            "hand_r",
+            "r_forearm",
+            "rforearm",
+            "forearm",
+            "hand",
+        ];
+        self.bone_world_position(HAND_HINTS)
+    }
+
+    /// Synchronizes this pawn's placement and active [`EnemyAnimClipKind`] from a live
+    /// [`crate::ai::WorldEnemyInstance`], crossfading smoothly between Idle, Run, Melee, Leap,
+    /// ThrowRock, HitStagger, PhaselockLifted, and Death (**UNVERIFIED** host helper).
+    pub fn sync_from_world_enemy(&mut self, enemy: &crate::ai::WorldEnemyInstance) {
+        if let Some(place) = actor_placement(
+            [
+                enemy.location[0] as f32,
+                enemy.location[1] as f32,
+                enemy.location[2] as f32,
+            ],
+            f64::from(enemy.yaw_deg),
+        ) {
+            self.actor = place;
+        }
+        let (clip_kind, clip_time) = enemy.recommended_anim_clip();
+        if self.enemy_clip != Some(clip_kind) {
+            self.set_enemy_clip(Some(clip_kind), clip_time);
+        }
     }
 
     /// Returns `true` when this pawn has a direct cooked `AnimSequence` match for `kind` inside

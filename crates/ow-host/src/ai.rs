@@ -1666,21 +1666,41 @@ pub const ENEMY_SHIELD_RECHARGE_DELAY_SEC: f32 = 4.0;
 /// Fraction of max shield recharged per second once recharge starts (HOST STAND-IN, UNVERIFIED).
 pub const ENEMY_SHIELD_RECHARGE_RATE_FRAC: f32 = 0.20;
 
-/// Minimum floor normal Z treated as walkable by world encounter AI (HOST STAND-IN, UNVERIFIED in game).
-pub const AI_WALKABLE_FLOOR_Z: f64 = 0.65;
+/// Minimum floor normal Z treated as walkable by world encounter AI (`normal.z >= 0.50`, ~60 deg slopes
+/// so steep Glacial snow ridges stay walkable without leaving pawns hovering; HOST STAND-IN, UNVERIFIED in game).
+pub const AI_WALKABLE_FLOOR_Z: f64 = 0.50;
 
 /// Maximum single-step stair/curb climb height (uu) for world encounter AI.
 /// Calibrated to cooked `Default__WillowAIPawn.MaxStepHeight = 70.0` (`WillowGame.upk`; UNVERIFIED live).
 pub const AI_MAX_STEP_HEIGHT_UU: f64 = BL2_AI_MAX_STEP_HEIGHT_UU;
 
-/// Downward floor snap probe distance (uu) while grounded on slopes/stairs (HOST STAND-IN, UNVERIFIED in game).
-pub const AI_FLOOR_SNAP_DOWN_UU: f64 = 64.0;
+/// Downward floor snap probe distance (uu) while grounded on slopes/stairs (matches `AI_MAX_STEP_HEIGHT_UU`
+/// plus skin margin so descending steps and Glacial crests never leave pawns floating; HOST STAND-IN, UNVERIFIED).
+pub const AI_FLOOR_SNAP_DOWN_UU: f64 = 72.0;
 
 /// Downward floor search distance (uu) when grounding perched spawns or checking ledges (HOST STAND-IN, UNVERIFIED).
-pub const AI_GROUND_RECOVERY_DOWN_UU: f64 = 480.0;
+pub const AI_GROUND_RECOVERY_DOWN_UU: f64 = 1024.0;
 
-/// Downward gravity magnitude (uu/s^2) for falling AI enemies after Phaselock/knockback (HOST STAND-IN, UNVERIFIED).
-pub const AI_GRAVITY_UU_S2: f64 = 500.0;
+/// Downward gravity magnitude (uu/s^2) for falling AI enemies after Phaselock/knockback/leaps
+/// (matches real-gravity `BOULDER_GRAVITY_UU_S2 = 980.0`; HOST STAND-IN, UNVERIFIED).
+pub const AI_GRAVITY_UU_S2: f64 = 980.0;
+
+/// Maximum physical leap apex height (uu) above the launch floor so leaping Bullymongs/Skags never fly into
+/// the sky on long or uphill arcs (HOST STAND-IN guardrail, UNVERIFIED in game).
+pub const MAX_BULLYMONG_LEAP_APEX_UU: f64 = 220.0;
+
+/// Maximum allowed airborne duration (seconds) for any Bullymong/ground-enemy leap arc before forcing a clean
+/// swept floor landing (HOST STAND-IN guardrail, UNVERIFIED in game).
+pub const MAX_BULLYMONG_LEAP_AIRBORNE_SEC: f32 = 1.35;
+
+/// Total animation-driven rock throw clip duration (seconds) for Bullymong / Knuckle Dragger boulder throws
+/// (`0..release_sec` wind-up, release at `BULLYMONG_THROW_RELEASE_FRAC`, `release_sec..total` follow-through;
+/// HOST STAND-IN, UNVERIFIED live).
+pub const BULLYMONG_THROW_DURATION_SEC: f32 = 1.36;
+
+/// Normalized clip fraction (`0.50` = 50% wind-up, 50% follow-through) at which a Bullymong releases its
+/// thrown boulder from its raised hand/forearm world position (HOST STAND-IN, UNVERIFIED live).
+pub const BULLYMONG_THROW_RELEASE_FRAC: f32 = 0.50;
 
 /// Maximum falling speed (uu/s) for AI vertical integration (HOST STAND-IN, UNVERIFIED in game).
 pub const AI_TERMINAL_FALL_SPEED_UU_S: f64 = 2000.0;
@@ -3363,11 +3383,24 @@ pub enum EnemyCombatAction {
         remaining_sec: f32,
         target: [f64; 3],
     },
-    /// Active ballistic leap flight using BL2's fixed-speed custom-gravity solver.
+    /// Active ballistic leap flight using BL2's fixed-speed custom-gravity solver with strict apex (`<= 220 uu`)
+    /// and airborne duration (`<= 1.35 s`) physical safety caps.
     Leaping {
         remaining_flight_sec: f32,
         velocity_uu_s: [f64; 3],
         gravity_uu_s2: f64,
+        start_z: f64,
+        elapsed_flight_sec: f32,
+    },
+    /// Animation-driven Bullymong / Knuckle Dragger rock throw: plays wind-up (`0..release_sec`), releases
+    /// a visible ballistic rock projectile at `release_sec` from the raised hand/forearm world position, and
+    /// finishes follow-through (`release_sec..total_sec`) before returning to chase/idle (HOST STAND-IN, UNVERIFIED).
+    ThrowRock {
+        elapsed_sec: f32,
+        release_sec: f32,
+        total_sec: f32,
+        released: bool,
+        target: [f64; 3],
     },
     /// Active Bandit / Loader multi-shot weapon burst (`AIBurstCount = 3..=5`, `FireRate = 0.15 s` cooked).
     RangedBurst {
@@ -3494,6 +3527,82 @@ impl WorldEnemyInstance {
     /// True while this enemy is alive and executing a telegraphed melee windup.
     pub fn is_winding_up_melee(&self) -> bool {
         self.is_alive() && matches!(self.combat_action, EnemyCombatAction::MeleeWindup { .. })
+    }
+
+    /// True while this enemy is alive and executing an animation-driven rock throw (wind-up or follow-through).
+    pub fn is_throwing_rock(&self) -> bool {
+        self.is_alive() && matches!(self.combat_action, EnemyCombatAction::ThrowRock { .. })
+    }
+
+    /// True for non-flying ground enemy classes that must remain collision-swept onto walkable floors every tick.
+    pub const fn is_ground_enemy(&self) -> bool {
+        true
+    }
+
+    /// World-space raised hand/forearm rock release origin computed from `location`, `yaw_deg`, and the
+    /// archetype's collision cylinder (raised above shoulder height, never out of the feet; HOST STAND-IN, UNVERIFIED).
+    pub fn hand_throw_origin(&self) -> [f64; 3] {
+        let (radius, half_h) = self.archetype.collision_cylinder_uu();
+        let yaw_rad = f64::from(self.yaw_deg) * (std::f64::consts::PI / 180.0);
+        let fwd_x = cos_f64(yaw_rad);
+        let fwd_y = sin_f64(yaw_rad);
+        // Right-hand lateral offset perpendicular to forward yaw direction.
+        let right_x = -fwd_y;
+        let right_y = fwd_x;
+        let fwd_off = radius * 0.65;
+        let side_off = radius * 0.55;
+        let up_off = (half_h * 0.90).max(40.0);
+        [
+            self.location[0] + fwd_x * fwd_off + right_x * side_off,
+            self.location[1] + fwd_y * fwd_off + right_y * side_off,
+            self.location[2] + up_off,
+        ]
+    }
+
+    /// Maps this enemy's live AI & combat action state onto the canonical cooked [`crate::anim::pawns::EnemyAnimClipKind`]
+    /// and playback time in seconds so skeletal pawns never freeze in Idle during attacks, leaps, or throws
+    /// (HOST STAND-IN, UNVERIFIED in game).
+    pub fn recommended_anim_clip(&self) -> (crate::anim::pawns::EnemyAnimClipKind, f32) {
+        use crate::anim::pawns::EnemyAnimClipKind;
+        if !self.is_alive() {
+            return (EnemyAnimClipKind::Death, 0.0);
+        }
+        match self.combat_action {
+            EnemyCombatAction::Idle => (EnemyAnimClipKind::Idle, 0.0),
+            EnemyCombatAction::Approaching | EnemyCombatAction::Leashing => (EnemyAnimClipKind::Run, 0.0),
+            EnemyCombatAction::MeleeWindup { remaining_sec, total_sec } => {
+                (EnemyAnimClipKind::MeleeWindup, (total_sec - remaining_sec).max(0.0))
+            }
+            EnemyCombatAction::MeleeRecovery { remaining_sec } => {
+                let profile = self.archetype.combat_profile();
+                let elapsed = (profile.melee_recovery_sec - remaining_sec).max(0.0);
+                (EnemyAnimClipKind::MeleeStrike, elapsed)
+            }
+            EnemyCombatAction::LeapWindup { remaining_sec, .. } => {
+                let profile = self.archetype.combat_profile();
+                let elapsed = (profile.leap_launch_windup_sec - remaining_sec).max(0.0);
+                (EnemyAnimClipKind::Leap, elapsed)
+            }
+            EnemyCombatAction::Leaping { elapsed_flight_sec, .. } => {
+                (EnemyAnimClipKind::Leap, elapsed_flight_sec.max(0.0))
+            }
+            EnemyCombatAction::ThrowRock { elapsed_sec, .. } => {
+                (EnemyAnimClipKind::ThrowRock, elapsed_sec.max(0.0))
+            }
+            EnemyCombatAction::RangedBurst { .. } => (EnemyAnimClipKind::MeleeStrike, 0.0),
+            EnemyCombatAction::CoverPeek { peeking, .. } => {
+                if peeking {
+                    (EnemyAnimClipKind::Run, 0.0)
+                } else {
+                    (EnemyAnimClipKind::Idle, 0.0)
+                }
+            }
+            EnemyCombatAction::Staggered { .. } => (EnemyAnimClipKind::HitStagger, 0.0),
+            EnemyCombatAction::Phaselocked => (EnemyAnimClipKind::PhaselockLifted, 0.0),
+            EnemyCombatAction::CorpseSettling { .. } | EnemyCombatAction::CorpseSettled => {
+                (EnemyAnimClipKind::Death, 0.0)
+            }
+        }
     }
 
     /// True once a dead enemy has finished settling onto the floor and is permanently locked.
@@ -4887,14 +4996,14 @@ impl WorldEncounterDirector {
                             next.yaw_deg = yaw_deg_from_xy(ux, uy);
                         }
                         next.combat_action = EnemyCombatAction::Leashing;
-                    } else if let Some(dir) = unit_dir_3d(next.location, next.home_location) {
-                        let step_dist = (speed * dt_f64).min(dist_home);
+                    } else if let Some((ux, uy)) = unit_dir_2d(next.location, next.home_location) {
+                        let step_dist = (speed * dt_f64).min(horiz_home);
                         next.location = [
-                            next.location[0] + dir[0] * step_dist,
-                            next.location[1] + dir[1] * step_dist,
-                            next.location[2] + dir[2] * step_dist,
+                            next.location[0] + ux * step_dist,
+                            next.location[1] + uy * step_dist,
+                            next.grounded_z,
                         ];
-                        next.yaw_deg = yaw_deg_from_xy(dir[0], dir[1]);
+                        next.yaw_deg = yaw_deg_from_xy(ux, uy);
                         next.combat_action = EnemyCombatAction::Leashing;
                     }
                 } else if next.stagger_remaining_sec > 0.0 {
@@ -4923,19 +5032,24 @@ impl WorldEncounterDirector {
                         remaining_sec -= dt_sec;
                         if remaining_sec > 0.0 {
                             next.combat_action = EnemyCombatAction::LeapWindup { remaining_sec, target };
-                        } else if let Some(arc) = solve_bl2_fixed_speed_arc(
+                        } else if let Some(raw_arc) = solve_bl2_fixed_speed_arc(
                             next.location,
                             target,
                             profile.leap_speed_uu_s,
                             profile.leap_angle_pct,
                         ) {
-                            next.grounded_z = next.location[2];
+                            let (bounded_vel, bounded_g, bounded_t) =
+                                clamp_leap_arc_to_physical_bounds(next.location, target, raw_arc);
+                            let start_z = next.location[2];
+                            next.grounded_z = start_z;
                             next.airborne = true;
-                            next.vertical_velocity_uu_s = arc.initial_velocity[2];
+                            next.vertical_velocity_uu_s = bounded_vel[2];
                             next.combat_action = EnemyCombatAction::Leaping {
-                                remaining_flight_sec: arc.flight_time_sec as f32,
-                                velocity_uu_s: arc.initial_velocity,
-                                gravity_uu_s2: arc.gravity_uu_s2,
+                                remaining_flight_sec: bounded_t,
+                                velocity_uu_s: bounded_vel,
+                                gravity_uu_s2: bounded_g,
+                                start_z,
+                                elapsed_flight_sec: 0.0,
                             };
                             skip_default_gravity = true;
                         } else {
@@ -4947,22 +5061,39 @@ impl WorldEncounterDirector {
                     mut remaining_flight_sec,
                     mut velocity_uu_s,
                     gravity_uu_s2,
+                    start_z,
+                    mut elapsed_flight_sec,
                 } = next.combat_action
                 {
                     skip_default_gravity = true;
+                    let eff_g = gravity_uu_s2.max(AI_GRAVITY_UU_S2);
+                    let max_leap_z = start_z + MAX_BULLYMONG_LEAP_APEX_UU;
                     let mut landed = false;
+                    let mut timed_out = false;
                     let mut rem = dt_f64;
                     while rem > 1e-9 {
                         let sub = rem.min(0.05);
                         rem -= sub;
                         remaining_flight_sec -= sub as f32;
+                        elapsed_flight_sec += sub as f32;
                         let dx = velocity_uu_s[0] * sub;
                         let dy = velocity_uu_s[1] * sub;
                         if let Some(world) = collision {
-                            let (moved, hit_wall) =
-                                move_enemy_horizontal_with_slide(world, &shape, next.location, [dx, dy]);
-                            next.location = moved;
-                            if hit_wall {
+                            // Pure horizontal airborne sweep (no stair step-up or ramp-boost lifting Z
+                            // past the leap's physical apex cap!).
+                            let h_target = [next.location[0] + dx, next.location[1] + dy, next.location[2]];
+                            let h_hit = world.trace(&shape, next.location, h_target);
+                            if !h_hit.start_solid {
+                                next.location = h_hit.end;
+                                if h_hit.blocked() {
+                                    if h_hit.normal[2] >= AI_WALKABLE_FLOOR_Z && velocity_uu_s[2] <= 0.0 {
+                                        landed = true;
+                                        break;
+                                    }
+                                    velocity_uu_s[0] *= 0.25;
+                                    velocity_uu_s[1] *= 0.25;
+                                }
+                            } else {
                                 velocity_uu_s[0] *= 0.25;
                                 velocity_uu_s[1] *= 0.25;
                             }
@@ -4970,9 +5101,14 @@ impl WorldEncounterDirector {
                             next.location[0] += dx;
                             next.location[1] += dy;
                         }
-                        let dz = velocity_uu_s[2] * sub - 0.5 * gravity_uu_s2 * sub * sub;
+                        let mut dz = velocity_uu_s[2] * sub - 0.5 * eff_g * sub * sub;
                         velocity_uu_s[2] =
-                            (velocity_uu_s[2] - gravity_uu_s2 * sub).max(-AI_TERMINAL_FALL_SPEED_UU_S);
+                            (velocity_uu_s[2] - eff_g * sub).max(-AI_TERMINAL_FALL_SPEED_UU_S);
+                        // Strict physical apex cap (`<= MAX_BULLYMONG_LEAP_APEX_UU` above launch floor).
+                        if next.location[2] + dz > max_leap_z {
+                            dz = (max_leap_z - next.location[2]).max(0.0);
+                            velocity_uu_s[2] = velocity_uu_s[2].min(0.0);
+                        }
                         if let Some(world) = collision {
                             let z_target = [next.location[0], next.location[1], next.location[2] + dz];
                             let hit = world.trace(&shape, next.location, z_target);
@@ -4982,6 +5118,7 @@ impl WorldEncounterDirector {
                                     landed = true;
                                     break;
                                 } else if dz > 0.0 {
+                                    // Swept ceiling hit: kill upward velocity so gravity pulls pawn straight down.
                                     velocity_uu_s[2] = 0.0;
                                 }
                             } else if !hit.start_solid {
@@ -5010,13 +5147,27 @@ impl WorldEncounterDirector {
                                 break;
                             }
                         }
-                        if remaining_flight_sec <= -0.5 {
+                        if elapsed_flight_sec >= MAX_BULLYMONG_LEAP_AIRBORNE_SEC || remaining_flight_sec <= -0.35 {
+                            timed_out = true;
                             landed = true;
                             break;
                         }
                     }
 
                     if landed {
+                        // NEVER freeze in mid-air on wall-hit or timeout: sweep cleanly onto the walkable floor!
+                        if let Some(world) = collision {
+                            if let Some(snapped) = snap_grounded_enemy_to_floor(world, &shape, next.location) {
+                                next.location = snapped;
+                            } else if timed_out {
+                                next.location =
+                                    ground_after_leap_timeout(world, &shape, next.location, next.grounded_z);
+                            } else {
+                                next.location = ground_spawn_point(world, &shape, next.location);
+                            }
+                        } else {
+                            next.location[2] = next.grounded_z;
+                        }
                         next.airborne = false;
                         next.vertical_velocity_uu_s = 0.0;
                         next.grounded_z = next.location[2];
@@ -5058,7 +5209,95 @@ impl WorldEncounterDirector {
                         next.combat_action = EnemyCombatAction::Leaping {
                             remaining_flight_sec,
                             velocity_uu_s,
-                            gravity_uu_s2,
+                            gravity_uu_s2: eff_g,
+                            start_z,
+                            elapsed_flight_sec,
+                        };
+                    }
+                } else if let EnemyCombatAction::ThrowRock {
+                    mut elapsed_sec,
+                    release_sec,
+                    total_sec,
+                    mut released,
+                    mut target,
+                } = next.combat_action
+                {
+                    // Animation-driven rock throw: play wind-up (`0..release_sec`), release boulder at the exact
+                    // release frame from the raised hand/forearm world position, and finish follow-through.
+                    if !released {
+                        target = player_location;
+                        if let Some((ux, uy)) = unit_dir_2d(next.location, target) {
+                            next.yaw_deg = yaw_deg_from_xy(ux, uy);
+                        }
+                    }
+                    elapsed_sec += dt_sec;
+                    if !released && elapsed_sec + 1e-4 >= release_sec {
+                        released = true;
+                        let eye = next.eye_location();
+                        let raw_hand = next.hand_throw_origin();
+                        let hand_origin = if let Some(world) = collision {
+                            let hand_hit = world.trace(&AI_LOS_PROBE_SHAPE, eye, raw_hand);
+                            if hand_hit.start_solid || hand_hit.blocked() {
+                                hand_hit.end
+                            } else {
+                                raw_hand
+                            }
+                        } else {
+                            raw_hand
+                        };
+                        let release_los = match collision {
+                            Some(world) => {
+                                has_line_of_sight_world(world, eye, player_eye)
+                                    || has_line_of_sight_world(world, hand_origin, player_eye)
+                            }
+                            None => true,
+                        };
+                        next.has_los_to_player = release_los;
+                        if release_los {
+                            let aim_target = [target[0], target[1], target[2] + 48.0];
+                            if let Some((vel, flight_t)) = solve_ballistic_velocity(
+                                hand_origin,
+                                aim_target,
+                                f64::from(BOULDER_NOMINAL_SPEED_UU_S),
+                                f64::from(BOULDER_GRAVITY_UU_S2),
+                            ) {
+                                let launch_speed =
+                                    sqrt_f64(vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]);
+                                if launch_speed.is_finite() && launch_speed > 1e-3 {
+                                    report.projectiles.push(EnemyProjectileShot {
+                                        attacker_id: next.entity_id,
+                                        origin: [
+                                            hand_origin[0] as f32,
+                                            hand_origin[1] as f32,
+                                            hand_origin[2] as f32,
+                                        ],
+                                        direction: [
+                                            (vel[0] / launch_speed) as f32,
+                                            (vel[1] / launch_speed) as f32,
+                                            (vel[2] / launch_speed) as f32,
+                                        ],
+                                        speed_uu: launch_speed as f32,
+                                        initial_velocity: [vel[0] as f32, vel[1] as f32, vel[2] as f32],
+                                        gravity_uu_s2: BOULDER_GRAVITY_UU_S2,
+                                        flight_time_sec: flight_t as f32,
+                                        is_ballistic: true,
+                                        damage: (next.archetype.damage() * 0.85).max(4.0),
+                                        element: next.archetype.attack_element(),
+                                    });
+                                }
+                            }
+                        }
+                        next.boulder_cooldown_sec = next.archetype.boulder_cooldown_sec();
+                    }
+                    if elapsed_sec + 1e-4 >= total_sec {
+                        next.combat_action = EnemyCombatAction::Approaching;
+                    } else {
+                        next.combat_action = EnemyCombatAction::ThrowRock {
+                            elapsed_sec,
+                            release_sec,
+                            total_sec,
+                            released,
+                            target,
                         };
                     }
                 } else if let EnemyCombatAction::MeleeRecovery { mut remaining_sec } = next.combat_action {
@@ -5209,9 +5448,10 @@ impl WorldEncounterDirector {
                                             cur_dist = dist_3d(next.location, player_location);
                                         }
                                     }
-                                } else if let Some(dir) = unit_dir_3d(next.location, player_location) {
-                                    next.yaw_deg = yaw_deg_from_xy(dir[0], dir[1]);
-                                    if cur_dist > attack_range {
+                                } else if let Some((ux, uy)) = unit_dir_2d(next.location, player_location) {
+                                    next.yaw_deg = yaw_deg_from_xy(ux, uy);
+                                    let horiz_dist = dist_2d(next.location, player_location);
+                                    if horiz_dist > attack_range {
                                         let speed_mult = if next.archetype.can_throw_boulder()
                                             && !next.injured_crawl
                                             && cur_dist <= attack_range * 2.5
@@ -5221,12 +5461,12 @@ impl WorldEncounterDirector {
                                             1.0
                                         };
                                         let desired_gap = attack_range * 0.85;
-                                        let max_move = (cur_dist - desired_gap).max(0.0);
+                                        let max_move = (horiz_dist - desired_gap).max(0.0);
                                         let step_dist = (eff_speed * speed_mult * dt_f64).min(max_move);
                                         next.location = [
-                                            next.location[0] + dir[0] * step_dist,
-                                            next.location[1] + dir[1] * step_dist,
-                                            next.location[2] + dir[2] * step_dist,
+                                            next.location[0] + ux * step_dist,
+                                            next.location[1] + uy * step_dist,
+                                            next.grounded_z,
                                         ];
                                         cur_dist = dist_3d(next.location, player_location);
                                     }
@@ -5286,43 +5526,28 @@ impl WorldEncounterDirector {
                                     };
                                 } else if post_los
                                     && next.archetype.can_throw_boulder()
-                                    && cur_dist >= BOULDER_MIN_RANGE_UU
+                                    && !next.airborne
+                                    && cur_dist
+                                        >= if next.archetype == WorldEnemyKind::BullymongMonglet {
+                                            // Cooked `AIDef_PrimalBeastBaby`: close grab inside 480 uu, backup throw >= 512 uu.
+                                            512.0
+                                        } else {
+                                            BOULDER_MIN_RANGE_UU
+                                        }
                                     && cur_dist <= BOULDER_MAX_RANGE_UU
                                     && next.boulder_cooldown_sec <= 0.0
                                 {
-                                    // Parabolic Bullymong / Knuckle Dragger boulder throw (UNVERIFIED).
-                                    let origin = next.eye_location();
-                                    let aim_target =
-                                        [player_location[0], player_location[1], player_location[2] + 48.0];
-                                    if let Some((vel, flight_t)) = solve_ballistic_velocity(
-                                        origin,
-                                        aim_target,
-                                        f64::from(BOULDER_NOMINAL_SPEED_UU_S),
-                                        f64::from(BOULDER_GRAVITY_UU_S2),
-                                    ) {
-                                        let launch_speed =
-                                            sqrt_f64(vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]);
-                                        if launch_speed.is_finite() && launch_speed > 1e-3 {
-                                            report.projectiles.push(EnemyProjectileShot {
-                                                attacker_id: next.entity_id,
-                                                origin: [origin[0] as f32, origin[1] as f32, origin[2] as f32],
-                                                direction: [
-                                                    (vel[0] / launch_speed) as f32,
-                                                    (vel[1] / launch_speed) as f32,
-                                                    (vel[2] / launch_speed) as f32,
-                                                ],
-                                                speed_uu: launch_speed as f32,
-                                                initial_velocity: [vel[0] as f32, vel[1] as f32, vel[2] as f32],
-                                                gravity_uu_s2: BOULDER_GRAVITY_UU_S2,
-                                                flight_time_sec: flight_t as f32,
-                                                is_ballistic: true,
-                                                damage: (next.archetype.damage() * 0.85).max(4.0),
-                                                element: next.archetype.attack_element(),
-                                            });
-                                            next.boulder_cooldown_sec = next.archetype.boulder_cooldown_sec();
-                                        }
-                                    }
-                                    next.combat_action = EnemyCombatAction::Approaching;
+                                    // Enter animation-driven rock throw wind-up (`0..release_sec`), releasing
+                                    // the boulder strictly at the release frame rather than out of Idle/Approaching.
+                                    let total_sec = BULLYMONG_THROW_DURATION_SEC;
+                                    let release_sec = total_sec * BULLYMONG_THROW_RELEASE_FRAC;
+                                    next.combat_action = EnemyCombatAction::ThrowRock {
+                                        elapsed_sec: 0.0,
+                                        release_sec,
+                                        total_sec,
+                                        released: false,
+                                        target: player_location,
+                                    };
                                 } else {
                                     next.combat_action = EnemyCombatAction::Approaching;
                                 }
@@ -5420,35 +5645,31 @@ impl WorldEncounterDirector {
                                         next.strafe_dir = -next.strafe_dir;
                                     }
                                 }
-                            } else if let Some(dir) = unit_dir_3d(next.location, player_location) {
-                                next.yaw_deg = yaw_deg_from_xy(dir[0], dir[1]);
-                                if dist_player > max_pref {
-                                    let step_dist = (speed * dt_f64).min(dist_player - max_pref);
+                            } else if let Some((ux, uy)) = unit_dir_2d(next.location, player_location) {
+                                next.yaw_deg = yaw_deg_from_xy(ux, uy);
+                                let horiz_dist = dist_2d(next.location, player_location);
+                                if horiz_dist > max_pref {
+                                    let step_dist = (speed * dt_f64).min(horiz_dist - max_pref);
                                     next.location = [
-                                        next.location[0] + dir[0] * step_dist,
-                                        next.location[1] + dir[1] * step_dist,
-                                        next.location[2] + dir[2] * step_dist,
+                                        next.location[0] + ux * step_dist,
+                                        next.location[1] + uy * step_dist,
+                                        next.grounded_z,
                                     ];
-                                } else if dist_player < min_pref {
-                                    let step_dist = (speed * 0.65 * dt_f64).min(min_pref - dist_player);
+                                } else if horiz_dist < min_pref {
+                                    let step_dist = (speed * 0.65 * dt_f64).min(min_pref - horiz_dist);
                                     next.location = [
-                                        next.location[0] - dir[0] * step_dist,
-                                        next.location[1] - dir[1] * step_dist,
-                                        next.location[2],
+                                        next.location[0] - ux * step_dist,
+                                        next.location[1] - uy * step_dist,
+                                        next.grounded_z,
                                     ];
                                 } else {
                                     // Lateral strafe perpendicular to player horizontal vector.
-                                    let horiz = sqrt_f64(dir[0] * dir[0] + dir[1] * dir[1]);
-                                    if horiz > 1e-6 {
-                                        let perp_x = -dir[1] / horiz;
-                                        let perp_y = dir[0] / horiz;
-                                        let step_dist = speed * 0.45 * dt_f64 * f64::from(next.strafe_dir);
-                                        next.location = [
-                                            next.location[0] + perp_x * step_dist,
-                                            next.location[1] + perp_y * step_dist,
-                                            next.location[2],
-                                        ];
-                                    }
+                                    let step_dist = speed * 0.45 * dt_f64 * f64::from(next.strafe_dir);
+                                    next.location = [
+                                        next.location[0] - uy * step_dist,
+                                        next.location[1] + ux * step_dist,
+                                        next.grounded_z,
+                                    ];
                                 }
                             }
 
@@ -5573,7 +5794,47 @@ impl WorldEncounterDirector {
                 }
             }
 
-            // 3e. Vertical gravity integration (falling after Phaselock/knockback/ledge) & walkable floor snapping.
+            // 3e. Every-tick strict collision-swept grounding & real-gravity vertical integration.
+            //     Grounded non-Phaselocked enemies snap onto walkable floors (`normal.z >= 0.50`) every tick;
+            //     stepping over a drop transitions to gravity fall immediately on the same tick;
+            //     without `CollisionWorld`, grounded enemies stay clamped to `grounded_z` and never drift upward.
+            if !skip_default_gravity && !next.airborne && next.vertical_velocity_uu_s.abs() <= 1e-6 {
+                if let Some(world) = collision {
+                    if let Some(snapped) = snap_grounded_enemy_to_floor(world, &shape, next.location) {
+                        next.location = snapped;
+                        next.grounded_z = snapped[2];
+                    } else if let Some((floor_z, _)) = probe_walkable_floor_z(
+                        world,
+                        next.location,
+                        shape.half_height(),
+                        AI_MAX_STEP_HEIGHT_UU,
+                        AI_GROUND_RECOVERY_DOWN_UU,
+                    ) {
+                        let expected_center_z = floor_z + shape.half_height() + SKIN;
+                        if (next.location[2] - expected_center_z).abs() <= AI_FLOOR_SNAP_DOWN_UU {
+                            if let Some(grounded) =
+                                resting_center_on_floor(world, &shape, next.location[0], next.location[1], floor_z)
+                            {
+                                next.location = grounded;
+                                next.grounded_z = grounded[2];
+                            }
+                        } else if next.location[2] > expected_center_z {
+                            // Stepped off a drop onto a lower walkable surface: fall under gravity immediately.
+                            next.airborne = true;
+                        } else if let Some(grounded) =
+                            resting_center_on_floor(world, &shape, next.location[0], next.location[1], floor_z)
+                        {
+                            // Recovered from slight slope dip below walkable surface.
+                            next.location = grounded;
+                            next.grounded_z = grounded[2];
+                        }
+                    }
+                } else {
+                    // Floorless unit-test mode: ground enemies never drift upward off `grounded_z`.
+                    next.location[2] = next.grounded_z;
+                }
+            }
+
             if !skip_default_gravity && (next.airborne || next.vertical_velocity_uu_s.abs() > 1e-6) {
                 let mut vz = next.vertical_velocity_uu_s;
                 let mut rem = dt_f64;
@@ -5627,24 +5888,6 @@ impl WorldEncounterDirector {
                 }
                 next.vertical_velocity_uu_s = vz;
                 next.knockback_velocity_uu_s[2] = vz;
-            } else if !skip_default_gravity
-                && let Some(world) = collision
-            {
-                if let Some(snapped) = snap_grounded_enemy_to_floor(world, &shape, next.location) {
-                    next.location = snapped;
-                    next.grounded_z = snapped[2];
-                } else if probe_walkable_floor_z(
-                    world,
-                    next.location,
-                    shape.half_height(),
-                    16.0,
-                    AI_GROUND_RECOVERY_DOWN_UU,
-                )
-                .is_some()
-                {
-                    // Stepped off a drop onto a lower walkable surface: transition to gravity fall.
-                    next.airborne = true;
-                }
             }
 
             if next.location.iter().all(|c| c.is_finite()) && next.yaw_deg.is_finite() {
@@ -5939,10 +6182,81 @@ fn resting_center_on_floor(world: &CollisionWorld, shape: &Shape, x: f64, y: f64
     None
 }
 
+/// Clamps a solved Bullymong/ground-enemy leap arc to strict physical safety bounds:
+/// - gravity `>= AI_GRAVITY_UU_S2` (`980 uu/s^2`),
+/// - airborne duration `<= MAX_BULLYMONG_LEAP_AIRBORNE_SEC` (`1.35 s`),
+/// - peak apex `<= MAX_BULLYMONG_LEAP_APEX_UU` (`220 uu`) above launch floor `origin[2]`.
+///
+/// Guarantees a leaping enemy can never fly unboundedly into the sky on long or uphill arcs
+/// (HOST STAND-IN guardrail, UNVERIFIED in game).
+fn clamp_leap_arc_to_physical_bounds(
+    origin: [f64; 3],
+    target: [f64; 3],
+    arc: Bl2FixedSpeedArc,
+) -> ([f64; 3], f64, f32) {
+    let max_t_for_apex = sqrt_f64((8.0 * MAX_BULLYMONG_LEAP_APEX_UU) / AI_GRAVITY_UU_S2);
+    let max_t = max_t_for_apex.min(f64::from(MAX_BULLYMONG_LEAP_AIRBORNE_SEC));
+    let mut t = arc.flight_time_sec.clamp(0.18, max_t);
+    let mut vx = arc.initial_velocity[0];
+    let mut vy = arc.initial_velocity[1];
+    let mut g = arc.gravity_uu_s2.max(AI_GRAVITY_UU_S2);
+    let dz = (target[2] - origin[2]).clamp(-AI_GROUND_RECOVERY_DOWN_UU, MAX_BULLYMONG_LEAP_APEX_UU * 0.90);
+
+    // Re-solve vertical velocity for `(dz, t, g)` and cap apex strictly to `<= MAX_BULLYMONG_LEAP_APEX_UU`.
+    let mut vz = (dz / t) + 0.5 * g * t;
+    let apex = if vz > 0.0 { (vz * vz) / (2.0 * g) } else { 0.0 };
+    if apex > MAX_BULLYMONG_LEAP_APEX_UU {
+        // Compute the exact gravity `g_cap >= AI_GRAVITY_UU_S2` keeping apex <= MAX_BULLYMONG_LEAP_APEX_UU.
+        let target_apex = MAX_BULLYMONG_LEAP_APEX_UU;
+        let flat_g = (8.0 * target_apex) / (t * t);
+        if flat_g >= AI_GRAVITY_UU_S2 {
+            g = flat_g;
+            vz = ((dz / t) + 0.5 * g * t).min(sqrt_f64(2.0 * g * target_apex));
+        } else {
+            g = AI_GRAVITY_UU_S2;
+            t = t.min(max_t_for_apex);
+            vz = ((dz / t) + 0.5 * g * t).min(sqrt_f64(2.0 * g * target_apex));
+        }
+    }
+
+    // Keep horizontal launch speed finite and sane if flight time was clamped.
+    let h_speed = sqrt_f64(vx * vx + vy * vy);
+    if !h_speed.is_finite() {
+        vx = 0.0;
+        vy = 0.0;
+    } else if h_speed > BL2_BULLYMONG_LEAP_SPEED_ADULT_UU_S {
+        let scale = BL2_BULLYMONG_LEAP_SPEED_ADULT_UU_S / h_speed;
+        vx *= scale;
+        vy *= scale;
+    }
+    ([vx, vy, vz], g, t as f32)
+}
+
+/// Sweeps a leaping enemy cleanly down onto the nearest walkable floor on leap timeout/wall-stall,
+/// falling back to `fallback_grounded_z` only when no floor brush exists beneath it (HOST STAND-IN, UNVERIFIED).
+fn ground_after_leap_timeout(
+    world: &CollisionWorld,
+    shape: &Shape,
+    pos: V3,
+    fallback_grounded_z: f64,
+) -> V3 {
+    let down = world.trace(shape, pos, [pos[0], pos[1], pos[2] - AI_GROUND_RECOVERY_DOWN_UU]);
+    if !down.start_solid && down.blocked() && down.normal[2] >= AI_WALKABLE_FLOOR_Z {
+        return down.end;
+    }
+    let hh = shape.half_height();
+    if let Some((floor_z, _)) = probe_walkable_floor_z(world, pos, hh, AI_MAX_STEP_HEIGHT_UU, AI_GROUND_RECOVERY_DOWN_UU)
+        && let Some(grounded) = resting_center_on_floor(world, shape, pos[0], pos[1], floor_z)
+    {
+        return grounded;
+    }
+    [pos[0], pos[1], pos[2].min(fallback_grounded_z)]
+}
+
 /// Grounds a newly spawned enemy location onto walkable collision geometry if present (HOST STAND-IN, UNVERIFIED).
 fn ground_spawn_point(world: &CollisionWorld, shape: &Shape, loc: V3) -> V3 {
     let hh = shape.half_height();
-    if let Some((floor_z, _)) = probe_walkable_floor_z(world, loc, hh, 110.0, AI_GROUND_RECOVERY_DOWN_UU)
+    if let Some((floor_z, _)) = probe_walkable_floor_z(world, loc, hh, 256.0, 2048.0)
         && let Some(grounded) = resting_center_on_floor(world, shape, loc[0], loc[1], floor_z)
     {
         return grounded;
@@ -5979,13 +6293,12 @@ fn snap_grounded_enemy_to_floor(world: &CollisionWorld, shape: &Shape, pos: V3) 
     if !down.start_solid && down.blocked() && down.normal[2] >= AI_WALKABLE_FLOOR_Z {
         return Some(down.end);
     }
-    if down.start_solid {
-        let hh = shape.half_height();
-        if let Some((floor_z, _)) = probe_walkable_floor_z(world, pos, hh, 48.0, AI_FLOOR_SNAP_DOWN_UU)
-            && let Some(grounded) = resting_center_on_floor(world, shape, pos[0], pos[1], floor_z)
-        {
-            return Some(grounded);
-        }
+    // Also retry with the thin/footprint floor probe when the cylinder grazed a steep edge or started flush.
+    let hh = shape.half_height();
+    if let Some((floor_z, _)) = probe_walkable_floor_z(world, pos, hh, 48.0, AI_FLOOR_SNAP_DOWN_UU)
+        && let Some(grounded) = resting_center_on_floor(world, shape, pos[0], pos[1], floor_z)
+    {
+        return Some(grounded);
     }
     None
 }
