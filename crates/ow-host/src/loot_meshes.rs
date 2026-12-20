@@ -11,12 +11,13 @@
 //! instance cap, fallback tints, and opening animation selection are **UNVERIFIED** host heuristics.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
 use ow_assets::anim_seq::load_anim_set;
 use ow_assets::animation::BoundClip;
 use ow_assets::gestalt_mesh::AssembledGestaltMesh;
 use ow_assets::mesh::read_mesh;
+use ow_assets::placement::{HALF_TURN, component_to_world, normalize_axis};
 use ow_assets::skeletal::{Bone, BoneTransform, Influence, SkeletalMesh, SkinSection, SkinVertex};
 use ow_assets::skeletal_lods::{
     NativeSkeletalMesh, SkeletalSocket, bind_sequence_by_bone_name, lod0_to_skeletal_mesh,
@@ -26,10 +27,15 @@ use ow_assets::story_cast::{
     extract_material_normals_for_skeletal_mesh_from_packages,
 };
 use ow_assets::texture::{GpuTexture, read_texture};
-use ow_core::num::{atan2_f64, cos_f64, sin_f64, sqrt_f64};
+use ow_core::num::{
+    atan2_f64, cos_f64, exp_f64, pow_f64, round_half_even, sin_f64, sqrt_f64, trunc_i32_f64,
+    trunc_i64_wrap_i32,
+};
+use ow_core::units::Rotator;
 use ow_core::{DetMap, DetSet};
 use ow_package::package::Package;
-use ow_package::props::{self, ArrayScope, ArrayTyper, ElementType, NoArrayTypes, PropValue};
+use ow_package::props::{self, ArrayScope, ArrayTyper, ElementType, NoArrayTypes, PropEntry, PropValue};
+use ow_package::tables::RF_TEMPLATE_MASK;
 
 use crate::anim::gpu::{
     DEFAULT_WEAPON_INK_STRENGTH, DEFAULT_WEAPON_RIM_STRENGTH, MAX_BONES, SkinnedMaterialInput,
@@ -55,7 +61,7 @@ use crate::play::{GearSlotBuilder, WeaponSlotBuilder};
 use crate::render::{DEPTH_FORMAT, FRONT_FACE, Lighting};
 use crate::story_actors::{
     STORY_ACTOR_INK_STRENGTH, STORY_ACTOR_RIM_STRENGTH, STORY_ACTOR_SPECULAR_INTENSITY,
-    STORY_ACTOR_SPECULAR_POWER, rgba_to_gpu_texture, story_actor_world_matrix,
+    STORY_ACTOR_SPECULAR_POWER, rgba_to_gpu_texture,
 };
 use crate::viewmodel::WeaponVisualSlot;
 
@@ -500,6 +506,732 @@ pub fn load_loot_container_templates(
     load_loot_container_templates_from_packages(&pkg_refs, Some(cooked_dir))
 }
 
+/// Cooked UE3 actor placement transform for a world loot container (`Location`, full 3D
+/// `Rotation(Pitch, Yaw, Roll)`, `DrawScale`, `DrawScale3D`).
+///
+/// Preserves pitched/rolled terrain and barge placements (such as the tilted `Glacial_P` exit
+/// barge deck) that yaw-only world matrices previously flattened into the floor (**UNVERIFIED**
+/// against live runtime actor updates).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ContainerActorTransform {
+    pub location: [f32; 3],
+    pub rotation: Rotator,
+    pub draw_scale: f32,
+    pub draw_scale3d: [f32; 3],
+}
+
+impl Default for ContainerActorTransform {
+    fn default() -> Self {
+        Self {
+            location: [0.0; 3],
+            rotation: Rotator::default(),
+            draw_scale: 1.0,
+            draw_scale3d: [1.0; 3],
+        }
+    }
+}
+
+impl ContainerActorTransform {
+    /// Builds a horizontal yaw-only actor transform from `(pos_uu, yaw_rad)`.
+    pub fn from_pos_yaw(pos_uu: [f32; 3], yaw_rad: f32) -> Option<Self> {
+        if !pos_uu.iter().all(|c| c.is_finite()) || !yaw_rad.is_finite() {
+            return None;
+        }
+        let yaw_units = normalize_axis(trunc_i64_wrap_i32(round_half_even(
+            f64::from(yaw_rad) * (HALF_TURN / std::f64::consts::PI),
+        )));
+        Some(Self {
+            location: pos_uu,
+            rotation: Rotator::new(0, yaw_units, 0),
+            draw_scale: 1.0,
+            draw_scale3d: [1.0; 3],
+        })
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.location.iter().all(|c| c.is_finite())
+            && self.draw_scale.is_finite()
+            && self.draw_scale != 0.0
+            && self.draw_scale3d.iter().all(|c| c.is_finite() && *c != 0.0)
+    }
+
+    pub fn to_placement(&self) -> Placement {
+        Placement::new(
+            self.location,
+            self.rotation,
+            self.draw_scale,
+            self.draw_scale3d,
+        )
+    }
+
+    pub fn yaw_rad(&self) -> f64 {
+        f64::from(normalize_axis(self.rotation.yaw)) * (std::f64::consts::PI / HALF_TURN)
+    }
+}
+
+/// Cooked UE3 `SkeletalMeshComponent` sub-transform (`Translation`, `Rotation`, `Scale`,
+/// `Scale3D`) extracted from an `InteractiveObjectDefinition` or placed actor sub-component
+/// (e.g. `BullymongPile` `Translation.Z = +26.75`, `CardboardBox` `Scale = 2.5`; **UNVERIFIED**
+/// runtime component override parity).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ContainerComponentTransform {
+    pub translation: [f32; 3],
+    pub rotation: Rotator,
+    pub scale: f32,
+    pub scale3d: [f32; 3],
+}
+
+impl Default for ContainerComponentTransform {
+    fn default() -> Self {
+        Self {
+            translation: [0.0; 3],
+            rotation: Rotator::default(),
+            scale: 1.0,
+            scale3d: [1.0; 3],
+        }
+    }
+}
+
+impl ContainerComponentTransform {
+    pub fn is_valid(&self) -> bool {
+        self.translation.iter().all(|c| c.is_finite())
+            && self.scale.is_finite()
+            && self.scale != 0.0
+            && self.scale3d.iter().all(|c| c.is_finite() && *c != 0.0)
+    }
+
+    pub fn is_identity(&self) -> bool {
+        self.translation.iter().all(|c| c.abs() < 1e-6)
+            && normalize_axis(self.rotation.pitch) == 0
+            && normalize_axis(self.rotation.yaw) == 0
+            && normalize_axis(self.rotation.roll) == 0
+            && (self.scale - 1.0).abs() < 1e-6
+            && self.scale3d.iter().all(|c| (*c - 1.0).abs() < 1e-6)
+    }
+
+    pub fn to_placement(&self) -> Placement {
+        Placement::new(self.translation, self.rotation, self.scale, self.scale3d)
+    }
+}
+
+fn component_placement_with_lift(
+    component: &ContainerComponentTransform,
+    ground_lift_z_uu: f32,
+) -> Option<Placement> {
+    if !component.is_valid() || !ground_lift_z_uu.is_finite() {
+        return None;
+    }
+    let mut comp_pl = component.to_placement();
+    // Apply bounded anti-z-fighting floor lift along the container's local +Z axis ONLY when the
+    // cooked `SkeletalMeshComponent` has no explicit vertical offset (leaving definitions such as
+    // `BullymongPile` with `Translation.Z = +26.75` untouched; **UNVERIFIED** host heuristic).
+    if ground_lift_z_uu > 0.0 && component.translation[2].abs() < 1e-3 {
+        let comp_z_scale = (f64::from(component.scale) * f64::from(component.scale3d[2])).abs();
+        let lift = f64::from(ground_lift_z_uu) * comp_z_scale;
+        if lift.is_finite() {
+            comp_pl.location[2] = (f64::from(comp_pl.location[2]) + lift) as f32;
+        }
+    }
+    Some(comp_pl)
+}
+
+/// Composes a loot container's full UE3 world [`Affine`] from its cooked actor placement
+/// (`Location`, `Rotation(Pitch, Yaw, Roll)`, `DrawScale`, `DrawScale3D`), its cooked
+/// `SkeletalMeshComponent` sub-transform (`Translation`, `Rotation`, `Scale`, `Scale3D`), and an
+/// optional bounded flat-bottom `ground_lift_z_uu` along local `+Z`, using exact UE3
+/// [`component_to_world`] composition order (`component` first, then `actor`).
+pub fn compose_container_world_affine(
+    actor: &ContainerActorTransform,
+    component: &ContainerComponentTransform,
+    ground_lift_z_uu: f32,
+) -> Option<Affine> {
+    if !actor.is_valid() {
+        return None;
+    }
+    let comp_pl = component_placement_with_lift(component, ground_lift_z_uu)?;
+    let actor_pl = actor.to_placement();
+    component_to_world(&comp_pl, &actor_pl)
+}
+
+/// Composes an attached child actor placement on top of a `Base` parent actor's world transform
+/// using UE3 `RelativeLocation`/`RelativeRotation` order (`child` first, then `base`).
+pub fn compose_attached_actor_affine(
+    child_relative: &ContainerActorTransform,
+    base_world: &Affine,
+) -> Option<Affine> {
+    if !child_relative.is_valid() || !base_world.is_finite() {
+        return None;
+    }
+    let world = child_relative.to_placement().affine()?.then(base_world);
+    world.is_finite().then_some(world)
+}
+
+fn compose_container_world_affine_from_pos_yaw(
+    pos_uu: [f32; 3],
+    yaw_rad: f32,
+    component: &ContainerComponentTransform,
+    ground_lift_z_uu: f32,
+) -> Option<Affine> {
+    let actor_affine = container_world_affine(pos_uu, yaw_rad)?;
+    if component.is_identity() && ground_lift_z_uu <= 0.0 {
+        return Some(actor_affine);
+    }
+    let comp_pl = component_placement_with_lift(component, ground_lift_z_uu)?;
+    let world = comp_pl.affine()?.then(&actor_affine);
+    world.is_finite().then_some(world)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct StoredContainerActor {
+    actor: ContainerActorTransform,
+    resolved_affine: Option<Affine>,
+    component_override: Option<ContainerComponentTransform>,
+}
+
+const CONTAINER_BUCKET_INV_CELL_UU: f64 = 0.25; // 4 uu spatial bucket cells
+const CONTAINER_POS_MATCH_MAX_DIST_SQ_UU: f64 = 0.25; // <= 0.5 uu position match tolerance
+const CONTAINER_YAW_MATCH_MAX_RAD: f64 = 0.025; // ~1.43 deg wrapped yaw tolerance
+
+fn container_bucket_key(pos_uu: [f32; 3]) -> Option<[i32; 3]> {
+    if !pos_uu.iter().all(|c| c.is_finite()) {
+        return None;
+    }
+    let q = |v: f32| trunc_i32_f64(round_half_even(f64::from(v) * CONTAINER_BUCKET_INV_CELL_UU));
+    Some([q(pos_uu[0]), q(pos_uu[1]), q(pos_uu[2])])
+}
+
+fn wrapped_angle_diff_rad(a: f64, b: f64) -> f64 {
+    let tau = std::f64::consts::TAU;
+    let pi = std::f64::consts::PI;
+    (a - b + pi).rem_euclid(tau) - pi
+}
+
+/// Map-scoped lookup table of cooked full-3D UE3 container actor transforms (`Location`,
+/// `Rotation(Pitch, Yaw, Roll)`, `DrawScale`, `DrawScale3D`, optional `Base` attachment chain) and
+/// per-archetype `InteractiveObjectDefinition` `SkeletalMeshComponent` transforms (`Translation`,
+/// `Rotation`, `Scale`, `Scale3D`).
+///
+/// Shared identically by [`LootContainerMeshLayer`] (for 3D skeletal mesh, status LED, and cavity
+/// backing placement) and [`ContainerSocketPoseTable`] (for perched pickup socket evaluation) so
+/// tilted and scaled containers and their tray/shelf pickups stay rigidly aligned (**UNVERIFIED**
+/// runtime parity).
+#[derive(Debug, Clone, Default)]
+pub struct CookedContainerTransformTable {
+    actor_buckets: DetMap<[i32; 3], Vec<StoredContainerActor>>,
+    component_by_hint: DetMap<LootContainerMeshHint, ContainerComponentTransform>,
+    actor_count: usize,
+}
+
+impl CookedContainerTransformTable {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.actor_count == 0 && self.component_by_hint.is_empty()
+    }
+
+    pub fn actor_count(&self) -> usize {
+        self.actor_count
+    }
+
+    pub fn component_count(&self) -> usize {
+        self.component_by_hint.len()
+    }
+
+    /// Inserts a cooked placed container actor transform into the spatial bucket table.
+    pub fn insert_actor_transform(&mut self, actor: ContainerActorTransform) {
+        self.insert_actor_record(StoredContainerActor {
+            actor,
+            resolved_affine: None,
+            component_override: None,
+        });
+    }
+
+    fn insert_actor_record(&mut self, rec: StoredContainerActor) {
+        if !rec.actor.is_valid() {
+            return;
+        }
+        let Some(key) = container_bucket_key(rec.actor.location) else {
+            return;
+        };
+        self.actor_buckets.entry(key).or_default().push(rec);
+        self.actor_count = self.actor_count.saturating_add(1);
+    }
+
+    /// Inserts or replaces the cooked `SkeletalMeshComponent` transform for archetype `hint`.
+    pub fn insert_component_transform(
+        &mut self,
+        hint: LootContainerMeshHint,
+        component: ContainerComponentTransform,
+    ) {
+        if component.is_valid() {
+            self.component_by_hint.insert(hint, component);
+        }
+    }
+
+    /// Returns the cooked `SkeletalMeshComponent` transform for archetype `hint` (identity when
+    /// absent).
+    pub fn component_transform(&self, hint: LootContainerMeshHint) -> ContainerComponentTransform {
+        self.component_by_hint.get(&hint).copied().unwrap_or_default()
+    }
+
+    fn find_actor_record(&self, pos_uu: [f32; 3], yaw_rad: f32) -> Option<&StoredContainerActor> {
+        if self.actor_count == 0 || !yaw_rad.is_finite() {
+            return None;
+        }
+        let center = container_bucket_key(pos_uu)?;
+        let query_yaw = f64::from(yaw_rad);
+        let mut best: Option<(f64, f64, bool, &StoredContainerActor)> = None;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    let key = [
+                        center[0].saturating_add(dx),
+                        center[1].saturating_add(dy),
+                        center[2].saturating_add(dz),
+                    ];
+                    let Some(bucket) = self.actor_buckets.get(&key) else {
+                        continue;
+                    };
+                    for rec in bucket {
+                        let ex = f64::from(rec.actor.location[0]) - f64::from(pos_uu[0]);
+                        let ey = f64::from(rec.actor.location[1]) - f64::from(pos_uu[1]);
+                        let ez = f64::from(rec.actor.location[2]) - f64::from(pos_uu[2]);
+                        let d2 = ex * ex + ey * ey + ez * ez;
+                        if !d2.is_finite() || d2 > CONTAINER_POS_MATCH_MAX_DIST_SQ_UU {
+                            continue;
+                        }
+                        let dyaw = wrapped_angle_diff_rad(rec.actor.yaw_rad(), query_yaw).abs();
+                        if !dyaw.is_finite() || dyaw > CONTAINER_YAW_MATCH_MAX_RAD {
+                            continue;
+                        }
+                        let has_extra = normalize_axis(rec.actor.rotation.pitch) != 0
+                            || normalize_axis(rec.actor.rotation.roll) != 0
+                            || (rec.actor.draw_scale - 1.0).abs() > 1e-5
+                            || rec.actor.draw_scale3d.iter().any(|s| (*s - 1.0).abs() > 1e-5)
+                            || rec.resolved_affine.is_some()
+                            || rec.component_override.is_some();
+                        let better = match best {
+                            None => true,
+                            Some((bd2, bdyaw, b_extra, _)) => {
+                                d2 + 1e-6 < bd2
+                                    || ((d2 - bd2).abs() <= 1e-6 && dyaw + 1e-6 < bdyaw)
+                                    || ((d2 - bd2).abs() <= 1e-6
+                                        && (dyaw - bdyaw).abs() <= 1e-6
+                                        && has_extra
+                                        && !b_extra)
+                            }
+                        };
+                        if better {
+                            best = Some((d2, dyaw, has_extra, rec));
+                        }
+                    }
+                }
+            }
+        }
+        best.map(|(_, _, _, rec)| rec)
+    }
+
+    /// Looks up the full cooked UE3 actor placement matching `(pos_uu, yaw_rad)`.
+    pub fn find_actor_transform(
+        &self,
+        pos_uu: [f32; 3],
+        yaw_rad: f32,
+    ) -> Option<ContainerActorTransform> {
+        self.find_actor_record(pos_uu, yaw_rad).map(|r| r.actor)
+    }
+
+    /// Resolves the exact composed UE3 world [`Affine`] for a container of archetype `hint` at
+    /// `(pos_uu, yaw_rad)` with optional flat-bottom `ground_lift_z_uu`.
+    ///
+    /// Uses the cooked full-3D actor transform (`Pitch`/`Yaw`/`Roll`/`DrawScale`/`DrawScale3D` +
+    /// optional `Base` attachment) and `SkeletalMeshComponent` sub-transform whenever present in
+    /// this table, falling back cleanly to `(pos_uu, yaw_rad)` composed with any archetype
+    /// component transform.
+    pub fn resolve_world_affine(
+        &self,
+        hint: LootContainerMeshHint,
+        pos_uu: [f32; 3],
+        yaw_rad: f32,
+        ground_lift_z_uu: f32,
+    ) -> Option<Affine> {
+        if let Some(rec) = self.find_actor_record(pos_uu, yaw_rad) {
+            let comp = rec
+                .component_override
+                .unwrap_or_else(|| self.component_transform(hint));
+            if let Some(base_aff) = rec.resolved_affine {
+                let comp_pl = component_placement_with_lift(&comp, ground_lift_z_uu)?;
+                let world = comp_pl.affine()?.then(&base_aff);
+                return world.is_finite().then_some(world);
+            }
+            return compose_container_world_affine(&rec.actor, &comp, ground_lift_z_uu);
+        }
+        let comp = self.component_transform(hint);
+        compose_container_world_affine_from_pos_yaw(pos_uu, yaw_rad, &comp, ground_lift_z_uu)
+    }
+}
+
+fn read_prop_vec3_opt(entries: &[PropEntry], name: &str) -> Option<[f32; 3]> {
+    let PropValue::Struct { fields, .. } = &entries.iter().find(|e| e.name == name)?.value else {
+        return None;
+    };
+    let axis = |k: &str| match fields.iter().find(|f| f.name == k).map(|f| &f.value) {
+        Some(PropValue::Float(v)) if v.is_finite() => Some(*v),
+        _ => None,
+    };
+    Some([axis("X")?, axis("Y")?, axis("Z")?])
+}
+
+fn read_prop_rotator_opt(entries: &[PropEntry], name: &str) -> Option<Rotator> {
+    let PropValue::Struct { fields, .. } = &entries.iter().find(|e| e.name == name)?.value else {
+        return None;
+    };
+    let axis = |k: &str| match fields.iter().find(|f| f.name == k).map(|f| &f.value) {
+        Some(PropValue::Int(v)) => *v,
+        _ => 0,
+    };
+    Some(Rotator::new(axis("Pitch"), axis("Yaw"), axis("Roll")))
+}
+
+fn read_prop_float_opt(entries: &[PropEntry], name: &str) -> Option<f32> {
+    match entries.iter().find(|e| e.name == name).map(|e| &e.value) {
+        Some(PropValue::Float(v)) if v.is_finite() => Some(*v),
+        _ => None,
+    }
+}
+
+fn read_prop_bool_opt(entries: &[PropEntry], name: &str) -> Option<bool> {
+    match entries.iter().find(|e| e.name == name).map(|e| &e.value) {
+        Some(PropValue::Bool(v)) => Some(*v),
+        _ => None,
+    }
+}
+
+fn read_prop_object_opt(entries: &[PropEntry], name: &str) -> Option<i32> {
+    match entries.iter().find(|e| e.name == name).map(|e| &e.value) {
+        Some(PropValue::Object(r)) if *r != 0 => Some(*r),
+        _ => None,
+    }
+}
+
+fn read_tagged_with_fallback(pkg: &Package, exp: i32, primary_off: usize) -> Option<Vec<PropEntry>> {
+    if let Ok(stream) = props::read_tagged(pkg, exp, primary_off, &NoArrayTypes) {
+        return Some(stream.entries);
+    }
+    if primary_off != 4
+        && let Ok(stream) = props::read_tagged(pkg, exp, 4, &NoArrayTypes)
+    {
+        return Some(stream.entries);
+    }
+    None
+}
+
+fn read_component_transform_from_entries(entries: &[PropEntry]) -> Option<ContainerComponentTransform> {
+    let comp = ContainerComponentTransform {
+        translation: read_prop_vec3_opt(entries, "Translation").unwrap_or([0.0; 3]),
+        rotation: read_prop_rotator_opt(entries, "Rotation").unwrap_or_default(),
+        scale: read_prop_float_opt(entries, "Scale").unwrap_or(1.0),
+        scale3d: read_prop_vec3_opt(entries, "Scale3D").unwrap_or([1.0; 3]),
+    };
+    comp.is_valid().then_some(comp)
+}
+
+fn resolve_actor_base_chain_affine(
+    pkg: &Package,
+    exp: i32,
+    depth: usize,
+    visited: &mut DetSet<i32>,
+) -> Option<Affine> {
+    if depth >= 8 || exp <= 0 || !visited.insert(exp) {
+        return None;
+    }
+    let entries = read_tagged_with_fallback(pkg, exp, 26)?;
+    let location_opt = read_prop_vec3_opt(&entries, "Location");
+    let rotation_opt = read_prop_rotator_opt(&entries, "Rotation");
+    let draw_scale = read_prop_float_opt(&entries, "DrawScale").unwrap_or(1.0);
+    let draw_scale3d = read_prop_vec3_opt(&entries, "DrawScale3D").unwrap_or([1.0; 3]);
+    let rel_loc = read_prop_vec3_opt(&entries, "RelativeLocation");
+    let rel_rot = read_prop_rotator_opt(&entries, "RelativeRotation");
+    let base_ref = read_prop_object_opt(&entries, "Base").filter(|&r| r > 0);
+
+    let loc_is_absent_or_zero = location_opt
+        .is_none_or(|l| l[0].abs() < 1e-6 && l[1].abs() < 1e-6 && l[2].abs() < 1e-6);
+    if let Some(base_exp) = base_ref
+        && (rel_loc.is_some() || rel_rot.is_some())
+        && loc_is_absent_or_zero
+        && let Some(base_aff) = resolve_actor_base_chain_affine(pkg, base_exp, depth + 1, visited)
+    {
+        let rel_tx = ContainerActorTransform {
+            location: rel_loc.unwrap_or([0.0; 3]),
+            rotation: rel_rot.unwrap_or_default(),
+            draw_scale,
+            draw_scale3d,
+        };
+        return compose_attached_actor_affine(&rel_tx, &base_aff);
+    }
+
+    let tx = ContainerActorTransform {
+        location: location_opt.unwrap_or([0.0; 3]),
+        rotation: rotation_opt.unwrap_or_default(),
+        draw_scale,
+        draw_scale3d,
+    };
+    if !tx.is_valid() {
+        return None;
+    }
+    tx.to_placement().affine()
+}
+
+fn export_is_under_iodef(pkg: &Package, exp: i32) -> bool {
+    let mut cur = exp;
+    for _ in 0..5 {
+        let Ok(obj) = pkg.object(cur) else {
+            return false;
+        };
+        if obj.outer <= 0 {
+            return false;
+        }
+        cur = obj.outer;
+        if let Some(cls) = export_class_leaf(pkg, cur)
+            && (cls.eq_ignore_ascii_case("InteractiveObjectDefinition")
+                || cls.eq_ignore_ascii_case("WillowInteractiveObjectDefinition")
+                || cls.eq_ignore_ascii_case("InteractiveObjectBalanceDefinition"))
+        {
+            return true;
+        }
+        if let Ok(path) = pkg.path_of(cur)
+            && path.starts_with("TheWorld.PersistentLevel")
+        {
+            return false;
+        }
+    }
+    false
+}
+
+/// Extracts cooked full-3D container actor transforms (`Location`, `Rotation(Pitch, Yaw, Roll)`,
+/// `DrawScale`, `DrawScale3D`, optional `Base` attachment chain) and per-archetype
+/// `InteractiveObjectDefinition` `SkeletalMeshComponent` transforms (`Translation`, `Rotation`,
+/// `Scale`, `Scale3D`) from loaded UE3 map/sublevel packages (**UNVERIFIED** host extraction).
+pub fn extract_cooked_container_transforms_from_packages(
+    pkgs: &[&Package],
+) -> CookedContainerTransformTable {
+    let mut table = CookedContainerTransformTable::new();
+
+    // Map each `LootContainerMeshHint`'s cooked `SkeletalMesh` leaves (lowercase) to
+    // `(hint, leaf_priority)` where priority `0` is the primary archetype mesh.
+    let mut mesh_leaf_to_hints: DetMap<String, Vec<(LootContainerMeshHint, usize)>> = DetMap::new();
+    for &hint in LootContainerMeshHint::ALL {
+        for (prio, &leaf) in hint.skeletal_mesh_leaves().iter().enumerate() {
+            mesh_leaf_to_hints
+                .entry(leaf.to_ascii_lowercase())
+                .or_default()
+                .push((hint, prio));
+        }
+    }
+    let mut best_comp_prio: DetMap<LootContainerMeshHint, (usize, bool)> = DetMap::new();
+
+    for &pkg in pkgs {
+        for (zero_idx, entry) in pkg.exports.iter().enumerate() {
+            let Ok(exp) = i32::try_from(zero_idx + 1) else {
+                break;
+            };
+            let Some(cls) = export_class_leaf(pkg, exp) else {
+                continue;
+            };
+
+            // 1. Per-archetype `InteractiveObjectDefinition` `SkeletalMeshComponent` transforms
+            //    (e.g. `BullymongPile` `Translation.Z = +26.75`, `CardboardBox` `Scale = 2.5`).
+            if cls.eq_ignore_ascii_case("SkeletalMeshComponent") && export_is_under_iodef(pkg, exp) {
+                let Some(entries) = read_tagged_with_fallback(pkg, exp, 8) else {
+                    continue;
+                };
+                let Some(mesh_ref) = read_prop_object_opt(&entries, "SkeletalMesh") else {
+                    continue;
+                };
+                let Ok(mesh_path) = pkg.path_of(mesh_ref) else {
+                    continue;
+                };
+                let mesh_leaf = mesh_path
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or(&mesh_path)
+                    .to_ascii_lowercase();
+                let Some(targets) = mesh_leaf_to_hints.get(&mesh_leaf) else {
+                    continue;
+                };
+                let Some(comp) = read_component_transform_from_entries(&entries) else {
+                    continue;
+                };
+                let non_identity = !comp.is_identity();
+                for &(hint, prio) in targets {
+                    let replace = match best_comp_prio.get(&hint).copied() {
+                        None => true,
+                        Some((prev_prio, prev_non_id)) => {
+                            prio < prev_prio || (prio == prev_prio && non_identity && !prev_non_id)
+                        }
+                    };
+                    if replace {
+                        best_comp_prio.insert(hint, (prio, non_identity));
+                        table.insert_component_transform(hint, comp);
+                    }
+                }
+                continue;
+            }
+
+            // 2. Placed container actor full 3D transforms (`PopulationOpportunityPoint`,
+            //    `WillowInteractiveObject`, `InteractiveObject`, `DynamicSMActor`).
+            if (entry.object_flags & RF_TEMPLATE_MASK) != 0 {
+                continue;
+            }
+            let is_opp = cls.eq_ignore_ascii_case("WillowPopulationOpportunityPoint")
+                || cls.eq_ignore_ascii_case("PopulationOpportunityPoint");
+            let is_wio = cls.eq_ignore_ascii_case("WillowInteractiveObject")
+                || cls.eq_ignore_ascii_case("InteractiveObject")
+                || cls.eq_ignore_ascii_case("DynamicSMActor");
+            if !is_opp && !is_wio {
+                continue;
+            }
+            let Ok(obj_path) = pkg.path_of(exp) else {
+                continue;
+            };
+            if obj_path.split('.').any(|seg| seg.starts_with("Default__")) {
+                continue;
+            }
+            let Some(entries) = read_tagged_with_fallback(pkg, exp, 26) else {
+                continue;
+            };
+            if is_wio && read_prop_bool_opt(&entries, "bHidden") == Some(true) {
+                continue;
+            }
+
+            let location_opt = read_prop_vec3_opt(&entries, "Location");
+            let rotation_opt = read_prop_rotator_opt(&entries, "Rotation");
+            let draw_scale = read_prop_float_opt(&entries, "DrawScale").unwrap_or(1.0);
+            let draw_scale3d = read_prop_vec3_opt(&entries, "DrawScale3D").unwrap_or([1.0; 3]);
+            let rel_loc = read_prop_vec3_opt(&entries, "RelativeLocation");
+            let rel_rot = read_prop_rotator_opt(&entries, "RelativeRotation");
+            let base_ref = read_prop_object_opt(&entries, "Base").filter(|&r| r > 0);
+
+            let mut resolved_affine: Option<Affine> = None;
+            let mut actor = ContainerActorTransform {
+                location: location_opt.unwrap_or([0.0; 3]),
+                rotation: rotation_opt.unwrap_or_default(),
+                draw_scale,
+                draw_scale3d,
+            };
+            let loc_is_absent_or_zero = location_opt
+                .is_none_or(|l| l[0].abs() < 1e-6 && l[1].abs() < 1e-6 && l[2].abs() < 1e-6);
+            if let Some(base_exp) = base_ref
+                && (rel_loc.is_some() || rel_rot.is_some())
+                && loc_is_absent_or_zero
+            {
+                let mut visited = DetSet::new();
+                visited.insert(exp);
+                if let Some(base_aff) =
+                    resolve_actor_base_chain_affine(pkg, base_exp, 1, &mut visited)
+                {
+                    let rel_tx = ContainerActorTransform {
+                        location: rel_loc.unwrap_or([0.0; 3]),
+                        rotation: rel_rot.unwrap_or_default(),
+                        draw_scale,
+                        draw_scale3d,
+                    };
+                    if let Some(composed) = compose_attached_actor_affine(&rel_tx, &base_aff) {
+                        actor.location = [
+                            composed.translation[0] as f32,
+                            composed.translation[1] as f32,
+                            composed.translation[2] as f32,
+                        ];
+                        let fwd = composed.rows[0];
+                        let yaw_rad = atan2_f64(fwd[1], fwd[0]);
+                        actor.rotation.yaw = normalize_axis(trunc_i64_wrap_i32(round_half_even(
+                            yaw_rad * (HALF_TURN / std::f64::consts::PI),
+                        )));
+                        resolved_affine = Some(composed);
+                    }
+                }
+            } else if location_opt.is_none() {
+                continue;
+            }
+
+            let component_override = if is_wio {
+                read_prop_object_opt(&entries, "SkeletalMeshComponent")
+                    .filter(|&r| r > 0 && r != exp)
+                    .and_then(|comp_exp| read_tagged_with_fallback(pkg, comp_exp, 8))
+                    .and_then(|comp_entries| read_component_transform_from_entries(&comp_entries))
+                    .filter(|c| !c.is_identity())
+            } else {
+                None
+            };
+
+            if actor.is_valid() {
+                table.insert_actor_record(StoredContainerActor {
+                    actor,
+                    resolved_affine,
+                    component_override,
+                });
+            }
+        }
+    }
+
+    table
+}
+
+fn templates_content_fingerprint(templates: &LoadedLootContainerTemplates) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    for (&hint, tmpl) in templates {
+        mix(&mut h, (hint as u64).wrapping_add(1));
+        mix(&mut h, tmpl.mesh.vertices.len() as u64);
+        mix(&mut h, tmpl.mesh.bones.len() as u64);
+        mix(&mut h, tmpl.mesh.indices.len() as u64);
+        mix(&mut h, tmpl.sockets.len() as u64);
+        for v in tmpl.mesh.vertices.iter().take(4) {
+            mix(&mut h, u64::from(v.position[0].to_bits()));
+            mix(&mut h, u64::from(v.position[1].to_bits()));
+            mix(&mut h, u64::from(v.position[2].to_bits()));
+        }
+        if let Some((_, dur)) = tmpl.open_clip.as_ref() {
+            mix(&mut h, u64::from(dur.to_bits()));
+        }
+    }
+    h
+}
+
+const COOKED_TRANSFORM_CACHE_CAPACITY: usize = 8;
+
+fn cooked_transform_cache() -> &'static Mutex<Vec<(u64, CookedContainerTransformTable)>> {
+    static CACHE: OnceLock<Mutex<Vec<(u64, CookedContainerTransformTable)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn store_cached_cooked_transforms(fingerprint: u64, table: CookedContainerTransformTable) {
+    if table.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = cooked_transform_cache().lock() {
+        if let Some(pos) = guard.iter().position(|(fp, _)| *fp == fingerprint) {
+            guard.remove(pos);
+        } else if guard.len() >= COOKED_TRANSFORM_CACHE_CAPACITY {
+            guard.remove(0);
+        }
+        guard.push((fingerprint, table));
+    }
+}
+
+fn take_cached_cooked_transforms(fingerprint: u64) -> Option<CookedContainerTransformTable> {
+    let guard = cooked_transform_cache().lock().ok()?;
+    guard
+        .iter()
+        .rev()
+        .find(|(fp, _)| *fp == fingerprint)
+        .map(|(_, tbl)| tbl.clone())
+}
+
 /// Package-slice entry point for [`load_loot_container_templates`] (used by tests as well).
 pub fn load_loot_container_templates_from_packages(
     pkgs: &[&Package],
@@ -551,6 +1283,12 @@ pub fn load_loot_container_templates_from_packages(
                 open_clip,
             },
         );
+    }
+    if !out.is_empty() {
+        let cooked_transforms = extract_cooked_container_transforms_from_packages(pkgs);
+        if !cooked_transforms.is_empty() {
+            store_cached_cooked_transforms(templates_content_fingerprint(&out), cooked_transforms);
+        }
     }
     out
 }
@@ -1425,18 +2163,46 @@ pub fn transform_local_point_with_skin(
 }
 
 /// Transforms a bind-space direction vector `local_d` through `skin_mat` and `world_mat` and
+/// returns `(unit_dir, world_length)`, or `None` if degenerate or non-finite.
+fn transform_local_dir_and_scale_with_skin(
+    world_mat: &Mat4,
+    skin_mat: &Mat4,
+    local_d: [f32; 3],
+) -> Option<([f32; 3], f32)> {
+    if !local_d.iter().all(|c| c.is_finite()) {
+        return None;
+    }
+    let skinned = skin_mat.apply([local_d[0], local_d[1], local_d[2], 0.0]);
+    let world = world_mat.apply([skinned[0], skinned[1], skinned[2], 0.0]);
+    if !world[0].is_finite() || !world[1].is_finite() || !world[2].is_finite() {
+        return None;
+    }
+    let len = sqrt_f64(
+        f64::from(world[0]) * f64::from(world[0])
+            + f64::from(world[1]) * f64::from(world[1])
+            + f64::from(world[2]) * f64::from(world[2]),
+    );
+    if !(len.is_finite() && len > 1e-6) {
+        return None;
+    }
+    let unit = [
+        (f64::from(world[0]) / len) as f32,
+        (f64::from(world[1]) / len) as f32,
+        (f64::from(world[2]) / len) as f32,
+    ];
+    let len_f32 = len as f32;
+    (unit.iter().all(|c| c.is_finite()) && len_f32.is_finite() && len_f32 > 0.0)
+        .then_some((unit, len_f32))
+}
+
+/// Transforms a bind-space direction vector `local_d` through `skin_mat` and `world_mat` and
 /// unit-normalizes it, returning `None` if degenerate or non-finite.
 pub fn transform_local_dir_with_skin(
     world_mat: &Mat4,
     skin_mat: &Mat4,
     local_d: [f32; 3],
 ) -> Option<[f32; 3]> {
-    if !local_d.iter().all(|c| c.is_finite()) {
-        return None;
-    }
-    let skinned = skin_mat.apply([local_d[0], local_d[1], local_d[2], 0.0]);
-    let world = world_mat.apply([skinned[0], skinned[1], skinned[2], 0.0]);
-    normalize_vec3([world[0], world[1], world[2]])
+    transform_local_dir_and_scale_with_skin(world_mat, skin_mat, local_d).map(|(dir, _)| dir)
 }
 
 fn fallback_color_for_hint(hint: LootContainerMeshHint) -> [f32; 3] {
@@ -1475,6 +2241,36 @@ fn container_world_affine(pos_uu: [f32; 3], yaw_rad: f32) -> Option<Affine> {
         ],
     };
     affine.is_finite().then_some(affine)
+}
+
+fn fallback_interior_shelf_pose_affine(
+    hint: LootContainerMeshHint,
+    world_affine: &Affine,
+    socket_name: &str,
+) -> Option<([f32; 3], f32, f32)> {
+    if !world_affine.is_finite() {
+        return None;
+    }
+    let (local_off, local_yaw_deg, local_pitch_deg) =
+        hint.fallback_socket_local_pose(Some(socket_name), 0, 1);
+    let ly = f64::from(local_yaw_deg).to_radians();
+    let lp = f64::from(local_pitch_deg).to_radians();
+    let (sy, cy) = (sin_f64(ly), cos_f64(ly));
+    let (sp, cp) = (sin_f64(lp), cos_f64(lp));
+    let local_aff = Affine {
+        rows: [
+            [cp * cy, cp * sy, sp],
+            [-sy, cy, 0.0],
+            [-sp * cy, -sp * sy, cp],
+        ],
+        translation: [
+            f64::from(local_off[0]),
+            f64::from(local_off[1]),
+            f64::from(local_off[2]),
+        ],
+    };
+    let composed = local_aff.then(world_affine);
+    affine_to_world_pose_deg(&composed)
 }
 
 fn fallback_interior_shelf_pose(
@@ -1530,23 +2326,24 @@ fn affine_to_world_pose_deg(world: &Affine) -> Option<([f32; 3], f32, f32)> {
     Some((pos, yaw_deg, pitch_deg))
 }
 
-fn eval_socket_pose_on_skeleton(
+fn eval_socket_pose_on_skeleton_affine(
     hint: LootContainerMeshHint,
     skeleton: &Skeleton,
     sockets: &[SkeletalSocket],
     open_clip: Option<&(BoundClip, f32)>,
-    actor_pos_uu: [f32; 3],
-    actor_yaw_rad: f32,
+    world_affine: &Affine,
     socket_name: &str,
     open_fraction: f32,
 ) -> Option<([f32; 3], f32, f32)> {
-    let actor_affine = container_world_affine(actor_pos_uu, actor_yaw_rad)?;
+    if !world_affine.is_finite() {
+        return None;
+    }
     let sock = sockets
         .iter()
         .find(|s| s.socket_name.eq_ignore_ascii_case(socket_name))
         .or_else(|| sockets.first());
     let Some(sock) = sock else {
-        return fallback_interior_shelf_pose(hint, actor_pos_uu, actor_yaw_rad, socket_name);
+        return fallback_interior_shelf_pose_affine(hint, world_affine, socket_name);
     };
     let pose = if let Some((clip, dur)) = open_clip {
         let frac = if open_fraction.is_finite() {
@@ -1567,12 +2364,35 @@ fn eval_socket_pose_on_skeleton(
         1.0,
         sock.relative_scale,
     );
-    if let Some(world) = socket_world_affine(skeleton, &pose, &actor_affine, &sock.bone_name, &relative)
+    if let Some(world) =
+        socket_world_affine(skeleton, &pose, world_affine, &sock.bone_name, &relative)
         && let Some(out) = affine_to_world_pose_deg(&world)
     {
         return Some(out);
     }
-    fallback_interior_shelf_pose(hint, actor_pos_uu, actor_yaw_rad, socket_name)
+    fallback_interior_shelf_pose_affine(hint, world_affine, socket_name)
+}
+
+fn eval_socket_pose_on_skeleton(
+    hint: LootContainerMeshHint,
+    skeleton: &Skeleton,
+    sockets: &[SkeletalSocket],
+    open_clip: Option<&(BoundClip, f32)>,
+    actor_pos_uu: [f32; 3],
+    actor_yaw_rad: f32,
+    socket_name: &str,
+    open_fraction: f32,
+) -> Option<([f32; 3], f32, f32)> {
+    let actor_affine = container_world_affine(actor_pos_uu, actor_yaw_rad)?;
+    eval_socket_pose_on_skeleton_affine(
+        hint,
+        skeleton,
+        sockets,
+        open_clip,
+        &actor_affine,
+        socket_name,
+        open_fraction,
+    )
 }
 
 /// Pure CPU helper evaluating `actor_world * bone_open_pose * socket_local` for a cooked
@@ -1626,13 +2446,28 @@ struct ContainerSocketEntry {
 #[derive(Debug, Clone, Default)]
 pub struct ContainerSocketPoseTable {
     entries: DetMap<LootContainerMeshHint, ContainerSocketEntry>,
+    cooked_transforms: CookedContainerTransformTable,
 }
 
 impl ContainerSocketPoseTable {
     pub fn new() -> Self {
         Self {
             entries: DetMap::new(),
+            cooked_transforms: CookedContainerTransformTable::new(),
         }
+    }
+
+    pub fn with_cooked_transforms(mut self, transforms: CookedContainerTransformTable) -> Self {
+        self.cooked_transforms = transforms;
+        self
+    }
+
+    pub fn register_cooked_transforms(&mut self, transforms: CookedContainerTransformTable) {
+        self.cooked_transforms = transforms;
+    }
+
+    pub fn cooked_transforms(&self) -> &CookedContainerTransformTable {
+        &self.cooked_transforms
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1670,6 +2505,9 @@ impl ContainerSocketPoseTable {
         for tmpl in templates.values() {
             let _ = table.insert_template(tmpl);
         }
+        if let Some(cached) = take_cached_cooked_transforms(templates_content_fingerprint(templates)) {
+            table.cooked_transforms = cached;
+        }
         table
     }
 
@@ -1691,8 +2529,36 @@ impl ContainerSocketPoseTable {
             .unwrap_or(&[])
     }
 
-    /// Evaluates `actor_world * bone_open_pose(open_fraction) * socket_local` for `socket_name`,
+    /// Evaluates `actor_world * component_local * bone_open_pose(open_fraction) * socket_local`
+    /// using an explicit full 3D [`ContainerActorTransform`] and [`ContainerComponentTransform`],
     /// returning `(world_pos_uu, yaw_deg, pitch_deg)`.
+    pub fn evaluate_socket_world_pose_with_transform(
+        &self,
+        hint: LootContainerMeshHint,
+        actor: &ContainerActorTransform,
+        component: &ContainerComponentTransform,
+        socket_name: &str,
+        open_fraction: f32,
+    ) -> Option<([f32; 3], f32, f32)> {
+        let world_affine = compose_container_world_affine(actor, component, 0.0)?;
+        if let Some(entry) = self.entries.get(&hint) {
+            eval_socket_pose_on_skeleton_affine(
+                hint,
+                &entry.skeleton,
+                &entry.sockets,
+                entry.open_clip.as_ref(),
+                &world_affine,
+                socket_name,
+                open_fraction,
+            )
+        } else {
+            fallback_interior_shelf_pose_affine(hint, &world_affine, socket_name)
+        }
+    }
+
+    /// Evaluates `actor_world * bone_open_pose(open_fraction) * socket_local` for `socket_name`,
+    /// composing full cooked 3D actor rotation/scale and `SkeletalMeshComponent` transforms when
+    /// present in [`Self::cooked_transforms`], returning `(world_pos_uu, yaw_deg, pitch_deg)`.
     pub fn evaluate_socket_world_pose(
         &self,
         hint: LootContainerMeshHint,
@@ -1701,19 +2567,36 @@ impl ContainerSocketPoseTable {
         socket_name: &str,
         open_fraction: f32,
     ) -> Option<([f32; 3], f32, f32)> {
+        if self.cooked_transforms.is_empty() {
+            if let Some(entry) = self.entries.get(&hint) {
+                return eval_socket_pose_on_skeleton(
+                    hint,
+                    &entry.skeleton,
+                    &entry.sockets,
+                    entry.open_clip.as_ref(),
+                    actor_pos_uu,
+                    actor_yaw_rad,
+                    socket_name,
+                    open_fraction,
+                );
+            }
+            return fallback_interior_shelf_pose(hint, actor_pos_uu, actor_yaw_rad, socket_name);
+        }
+        let world_affine =
+            self.cooked_transforms
+                .resolve_world_affine(hint, actor_pos_uu, actor_yaw_rad, 0.0)?;
         if let Some(entry) = self.entries.get(&hint) {
-            eval_socket_pose_on_skeleton(
+            eval_socket_pose_on_skeleton_affine(
                 hint,
                 &entry.skeleton,
                 &entry.sockets,
                 entry.open_clip.as_ref(),
-                actor_pos_uu,
-                actor_yaw_rad,
+                &world_affine,
                 socket_name,
                 open_fraction,
             )
         } else {
-            fallback_interior_shelf_pose(hint, actor_pos_uu, actor_yaw_rad, socket_name)
+            fallback_interior_shelf_pose_affine(hint, &world_affine, socket_name)
         }
     }
 
@@ -1776,6 +2659,7 @@ pub fn load_container_socket_poses_from_packages(pkgs: &[&Package]) -> Container
             },
         );
     }
+    table.cooked_transforms = extract_cooked_container_transforms_from_packages(pkgs);
     table
 }
 
@@ -2468,6 +3352,11 @@ pub struct LootContainerMeshLayer {
     /// Registered world placements keyed by container key (`object_path` or `id.to_string()`),
     /// backing [`Self::container_socket_world_pose`].
     container_poses: DetMap<String, (LootContainerMeshHint, [f32; 3], f32)>,
+    /// Cooked full-3D UE3 actor transforms (`Pitch`/`Yaw`/`Roll`/`DrawScale`/`DrawScale3D` +
+    /// `Base`) and per-archetype `SkeletalMeshComponent` transforms (`Translation`/`Rotation`/
+    /// `Scale`/`Scale3D`) populated automatically on [`Self::ingest_loaded`] or via
+    /// [`Self::register_cooked_transforms`].
+    cooked_transforms: CookedContainerTransformTable,
     last_skin_dispatches: usize,
     total_skin_dispatches: u64,
 }
@@ -2485,9 +3374,37 @@ impl LootContainerMeshLayer {
             overlay_uniform_bytes: Vec::with_capacity(LOOT_OVERLAY_UNIFORM_BYTES),
             overlay_gpu_allocations: 0,
             container_poses: DetMap::new(),
+            cooked_transforms: CookedContainerTransformTable::new(),
             last_skin_dispatches: 0,
             total_skin_dispatches: 0,
         }
+    }
+
+    /// Registers a map-scoped [`CookedContainerTransformTable`] supplying full UE3 3D actor
+    /// rotations/scales and `SkeletalMeshComponent` sub-transforms for [`Self::prepare`] and
+    /// socket evaluation.
+    pub fn register_cooked_transforms(&mut self, transforms: CookedContainerTransformTable) {
+        self.cooked_transforms = transforms;
+    }
+
+    /// Returns the active [`CookedContainerTransformTable`] used during container rendering and
+    /// socket evaluation.
+    pub fn cooked_transforms(&self) -> &CookedContainerTransformTable {
+        &self.cooked_transforms
+    }
+
+    /// Resolves the exact UE3 world [`Affine`] that [`Self::prepare`] uses for a container of
+    /// archetype `hint` at `(pos_uu, yaw_rad)`, including cooked 3D rotation, component offset/
+    /// scale, and bounded flat-bottom `ground_lift_z_uu`.
+    pub fn resolve_container_world_affine(
+        &self,
+        hint: LootContainerMeshHint,
+        pos_uu: [f32; 3],
+        yaw_rad: f32,
+    ) -> Option<Affine> {
+        let lift = self.template_ground_lift_z_uu(hint);
+        self.cooked_transforms
+            .resolve_world_affine(hint, pos_uu, yaw_rad, lift)
     }
 
     /// Compute skinning dispatches recorded during the most recent [`Self::prepare`] call.
@@ -2562,19 +3479,36 @@ impl LootContainerMeshLayer {
         socket_name: &str,
         open_fraction: f32,
     ) -> Option<([f32; 3], f32, f32)> {
+        if self.cooked_transforms.is_empty() {
+            if let Some(tmpl) = self.templates.get(&hint) {
+                return eval_socket_pose_on_skeleton(
+                    hint,
+                    &tmpl.skeleton,
+                    &tmpl.sockets,
+                    tmpl.open_clip.as_ref(),
+                    actor_pos_uu,
+                    actor_yaw_rad,
+                    socket_name,
+                    open_fraction,
+                );
+            }
+            return fallback_interior_shelf_pose(hint, actor_pos_uu, actor_yaw_rad, socket_name);
+        }
+        let world_affine =
+            self.cooked_transforms
+                .resolve_world_affine(hint, actor_pos_uu, actor_yaw_rad, 0.0)?;
         if let Some(tmpl) = self.templates.get(&hint) {
-            eval_socket_pose_on_skeleton(
+            eval_socket_pose_on_skeleton_affine(
                 hint,
                 &tmpl.skeleton,
                 &tmpl.sockets,
                 tmpl.open_clip.as_ref(),
-                actor_pos_uu,
-                actor_yaw_rad,
+                &world_affine,
                 socket_name,
                 open_fraction,
             )
         } else {
-            fallback_interior_shelf_pose(hint, actor_pos_uu, actor_yaw_rad, socket_name)
+            fallback_interior_shelf_pose_affine(hint, &world_affine, socket_name)
         }
     }
 
@@ -2602,6 +3536,7 @@ impl LootContainerMeshLayer {
                 },
             );
         }
+        table.cooked_transforms = self.cooked_transforms.clone();
         table
     }
 
@@ -2631,6 +3566,9 @@ impl LootContainerMeshLayer {
 
     /// Ingests decoded loot container templates produced by [`LootContainerMeshLoadHandle`].
     pub fn ingest_loaded(&mut self, loaded: LoadedLootContainerTemplates) {
+        if let Some(cached) = take_cached_cooked_transforms(templates_content_fingerprint(&loaded)) {
+            self.cooked_transforms = cached;
+        }
         for (hint, tmpl) in loaded {
             if let Some(gpu_tmpl) = GpuLootTemplate::from_loaded(tmpl) {
                 self.pools.remove(&hint);
@@ -2768,13 +3706,21 @@ impl LootContainerMeshLayer {
             // Pass 2: reuse any unclaimed slot or allocate a fresh slot on demand.
             for (pos, &c_idx) in indices.iter().enumerate() {
                 let c = &containers[c_idx];
-                // Apply bounded anti-z-fighting floor lift for flat-bottomed containers (`0.0` for
-                // intentionally buried skirts/posts such as BullymongPile / Mailbox).
-                let Some(world_mat) =
-                    story_actor_world_matrix(c.pos, c.yaw_rad, 1.0, -tmpl.ground_lift_z_uu)
-                else {
+                // Compose full cooked UE3 actor 3D rotation/scale + `SkeletalMeshComponent`
+                // offset/scale + bounded flat-bottom floor lift (`0.0` for intentionally buried
+                // skirts/posts or definitions with cooked component Z offsets).
+                let Some(world_affine) = self.cooked_transforms.resolve_world_affine(
+                    hint,
+                    c.pos,
+                    c.yaw_rad,
+                    tmpl.ground_lift_z_uu,
+                ) else {
                     continue;
                 };
+                let world_mat = world_affine.to_engine();
+                if !world_mat.is_finite() {
+                    continue;
+                }
                 let slot_idx = if let Some(si) = assignments[pos] {
                     si
                 } else if let Some(free_si) = claimed.iter().position(|&used| !used) {
@@ -2865,19 +3811,25 @@ impl LootContainerMeshLayer {
                             .get(led.bone_idx)
                             .copied()
                             .unwrap_or(Mat4::IDENTITY);
-                        let (Some(center), Some(normal), Some(tu), Some(tv)) = (
+                        let (
+                            Some(center),
+                            Some((normal, scale_n)),
+                            Some((tu, scale_u)),
+                            Some((tv, scale_v)),
+                        ) = (
                             transform_local_point_with_skin(&world_mat, &skin_mat, led.local_center),
-                            transform_local_dir_with_skin(&world_mat, &skin_mat, led.local_normal),
-                            transform_local_dir_with_skin(&world_mat, &skin_mat, led.local_tangent_u),
-                            transform_local_dir_with_skin(&world_mat, &skin_mat, led.local_tangent_v),
+                            transform_local_dir_and_scale_with_skin(&world_mat, &skin_mat, led.local_normal),
+                            transform_local_dir_and_scale_with_skin(&world_mat, &skin_mat, led.local_tangent_u),
+                            transform_local_dir_and_scale_with_skin(&world_mat, &skin_mat, led.local_tangent_v),
                         ) else {
                             continue;
                         };
                         if led.draw_bezel {
+                            let bezel_standoff = 0.14 * scale_n;
                             let bezel_center = [
-                                center[0] - normal[0] * 0.14,
-                                center[1] - normal[1] * 0.14,
-                                center[2] - normal[2] * 0.14,
+                                center[0] - normal[0] * bezel_standoff,
+                                center[1] - normal[1] * bezel_standoff,
+                                center[2] - normal[2] * bezel_standoff,
                             ];
                             push_overlay_quad(
                                 &mut self.overlay_verts,
@@ -2885,8 +3837,8 @@ impl LootContainerMeshLayer {
                                 normal,
                                 tu,
                                 tv,
-                                led.half_u * 1.38,
-                                led.half_v * 1.45,
+                                led.half_u * 1.38 * scale_u,
+                                led.half_v * 1.45 * scale_v,
                                 LOOT_LED_BEZEL_COLOR,
                                 false,
                             );
@@ -2897,8 +3849,8 @@ impl LootContainerMeshLayer {
                             normal,
                             tu,
                             tv,
-                            led.half_u,
-                            led.half_v,
+                            led.half_u * scale_u,
+                            led.half_v * scale_v,
                             led_rgb,
                             true,
                         );
@@ -2915,11 +3867,16 @@ impl LootContainerMeshLayer {
                         .get(cavity.bone_idx)
                         .copied()
                         .unwrap_or(Mat4::IDENTITY);
-                    if let (Some(center), Some(normal), Some(tu), Some(tv)) = (
+                    if let (
+                        Some(center),
+                        Some((normal, _)),
+                        Some((tu, scale_u)),
+                        Some((tv, scale_v)),
+                    ) = (
                         transform_local_point_with_skin(&world_mat, &skin_mat, cavity.center),
-                        transform_local_dir_with_skin(&world_mat, &skin_mat, [0.0, 0.0, 1.0]),
-                        transform_local_dir_with_skin(&world_mat, &skin_mat, [1.0, 0.0, 0.0]),
-                        transform_local_dir_with_skin(&world_mat, &skin_mat, [0.0, 1.0, 0.0]),
+                        transform_local_dir_and_scale_with_skin(&world_mat, &skin_mat, [0.0, 0.0, 1.0]),
+                        transform_local_dir_and_scale_with_skin(&world_mat, &skin_mat, [1.0, 0.0, 0.0]),
+                        transform_local_dir_and_scale_with_skin(&world_mat, &skin_mat, [0.0, 1.0, 0.0]),
                     ) {
                         push_overlay_quad(
                             &mut self.overlay_verts,
@@ -2927,8 +3884,8 @@ impl LootContainerMeshLayer {
                             normal,
                             tu,
                             tv,
-                            cavity.half_x,
-                            cavity.half_y,
+                            cavity.half_x * scale_u,
+                            cavity.half_y * scale_v,
                             LOOT_CAVITY_BACKING_COLOR,
                             false,
                         );
@@ -3161,8 +4118,11 @@ pub struct LootBeamFxProfile {
     pub sparkle_radius_uu: f32,
 }
 
-/// Classifies the additive beam halo/aura/sparkle style for a 3D world pickup (`Weapon`/`Gear`,
-/// `Eridium`, `Health`, `Cash`, `Ammo`/`Grenade`; **UNVERIFIED** host calibration).
+/// Classifies the razor-thin additive beam halo/aura/sparkle style for a 3D world pickup
+/// (`Weapon`/`Gear`, `Eridium`, `Health`, `Cash`, `Ammo`/`Grenade`), calibrated against live
+/// Borderlands 2 captures so the beam reads as a crisp `~3 uu` vertical rarity laser shaft with a
+/// compact `~4–6 uu` base glow that keeps weapon textures underneath 100% readable (**UNVERIFIED**
+/// host calibration).
 pub fn classify_pickup_beam_fx_profile(
     kind: &LootPickup3dKind,
     beam: &LootBeamVisual,
@@ -3170,62 +4130,111 @@ pub fn classify_pickup_beam_fx_profile(
     let label = beam.rarity_label.trim().to_ascii_lowercase();
     if matches!(kind, LootPickup3dKind::Weapon { .. } | LootPickup3dKind::Gear { .. }) {
         return LootBeamFxProfile {
-            base_pool_radius_uu: (beam.radius * 3.8).clamp(7.5, 13.5),
-            spire_half_width_uu: (beam.radius * 1.65).clamp(2.8, 6.2),
-            base_pool_alpha: 0.72,
-            spire_alpha: 0.56,
+            base_pool_radius_uu: (beam.radius * 1.70).clamp(4.0, 6.0),
+            spire_half_width_uu: (beam.radius * 0.85).clamp(1.6, 3.0),
+            base_pool_alpha: 0.44,
+            spire_alpha: 0.78,
             emit_top_sparkle: true,
-            sparkle_height_frac: 0.78,
-            sparkle_radius_uu: (beam.radius * 2.0).clamp(4.0, 7.2),
+            sparkle_height_frac: 0.82,
+            sparkle_radius_uu: (beam.radius * 1.10).clamp(2.2, 3.8),
         };
     }
     match label.as_str() {
         "eridium" => LootBeamFxProfile {
-            base_pool_radius_uu: (beam.radius * 3.5).clamp(7.5, 11.0),
-            spire_half_width_uu: (beam.radius * 1.55).clamp(3.2, 5.2),
-            base_pool_alpha: 0.70,
-            spire_alpha: 0.54,
+            base_pool_radius_uu: (beam.radius * 1.65).clamp(3.8, 5.4),
+            spire_half_width_uu: (beam.radius * 0.82).clamp(1.7, 2.7),
+            base_pool_alpha: 0.44,
+            spire_alpha: 0.72,
             emit_top_sparkle: true,
-            sparkle_height_frac: 0.76,
-            sparkle_radius_uu: (beam.radius * 1.85).clamp(4.0, 6.0),
+            sparkle_height_frac: 0.80,
+            sparkle_radius_uu: (beam.radius * 1.05).clamp(2.0, 3.4),
         },
         "health" => LootBeamFxProfile {
-            base_pool_radius_uu: 6.8,
-            spire_half_width_uu: 3.0,
-            base_pool_alpha: 0.64,
-            spire_alpha: 0.48,
+            base_pool_radius_uu: 4.2,
+            spire_half_width_uu: 1.9,
+            base_pool_alpha: 0.40,
+            spire_alpha: 0.50,
             emit_top_sparkle: false,
             sparkle_height_frac: 0.0,
             sparkle_radius_uu: 0.0,
         },
         "cash" => LootBeamFxProfile {
-            base_pool_radius_uu: 6.2,
-            spire_half_width_uu: 2.7,
-            base_pool_alpha: 0.58,
-            spire_alpha: 0.44,
+            base_pool_radius_uu: 3.8,
+            spire_half_width_uu: 1.7,
+            base_pool_alpha: 0.36,
+            spire_alpha: 0.46,
             emit_top_sparkle: false,
             sparkle_height_frac: 0.0,
             sparkle_radius_uu: 0.0,
         },
         "ammo" | "grenade" => LootBeamFxProfile {
-            base_pool_radius_uu: 5.4,
-            spire_half_width_uu: 2.4,
-            base_pool_alpha: 0.46,
-            spire_alpha: 0.36,
+            base_pool_radius_uu: 3.2,
+            spire_half_width_uu: 1.45,
+            base_pool_alpha: 0.30,
+            spire_alpha: 0.38,
             emit_top_sparkle: false,
             sparkle_height_frac: 0.0,
             sparkle_radius_uu: 0.0,
         },
         _ => LootBeamFxProfile {
-            base_pool_radius_uu: (beam.radius * 3.4).clamp(6.0, 12.0),
-            spire_half_width_uu: (beam.radius * 1.5).clamp(2.5, 5.6),
-            base_pool_alpha: 0.62,
-            spire_alpha: 0.48,
+            base_pool_radius_uu: (beam.radius * 1.60).clamp(3.5, 5.6),
+            spire_half_width_uu: (beam.radius * 0.80).clamp(1.5, 2.8),
+            base_pool_alpha: 0.40,
+            spire_alpha: 0.52,
             emit_top_sparkle: beam.height >= 85.0,
-            sparkle_height_frac: 0.78,
-            sparkle_radius_uu: (beam.radius * 1.8).clamp(3.5, 6.2),
+            sparkle_height_frac: 0.82,
+            sparkle_radius_uu: (beam.radius * 1.00).clamp(2.0, 3.4),
         },
     }
+}
+
+/// CPU mirror of `LOOT_BEAM_FX_SHADER` Mode 1 (razor-thin vertical laser shaft) evaluated at
+/// horizontal quad UV `uv_x` (`-1.0..=1.0`) and normalized height `t_h` (`0.0..=1.0`, ignoring
+/// deterministic shimmer ripple; **UNVERIFIED** host calibration).
+pub fn eval_loot_beam_spire_mask(uv_x: f32, t_h: f32) -> f32 {
+    if !uv_x.is_finite() || !t_h.is_finite() {
+        return 0.0;
+    }
+    let ax = uv_x.abs();
+    if ax >= 1.0 {
+        return 0.0;
+    }
+    let h = f64::from(t_h.clamp(0.0, 1.0));
+    let width_scale = (1.0 + (0.32 - 1.0) * h).max(0.32);
+    let x_n = f64::from(uv_x) / width_scale;
+    let x2 = x_n * x_n;
+    let core = exp_f64(-x2 * 22.0);
+    let fringe = exp_f64(-x2 * 7.5) * 0.52;
+    let aura = exp_f64(-x2 * 3.8) * 0.05;
+    let base_pinch = 1.0 + exp_f64(-h * 11.0) * 0.14;
+    let bottom_u = (h / 0.04).clamp(0.0, 1.0);
+    let bottom_fade = bottom_u * bottom_u * (3.0 - 2.0 * bottom_u);
+    let top_fade = pow_f64((1.0 - h).clamp(0.0, 1.0).max(1e-6), 1.45);
+    let side_u = ((f64::from(ax) - 0.70) / 0.30).clamp(0.0, 1.0);
+    let side_fade = 1.0 - side_u * side_u * (3.0 - 2.0 * side_u);
+    ((core + fringe + aura) * base_pinch * bottom_fade * top_fade * side_fade).clamp(0.0, 1.0) as f32
+}
+
+/// CPU mirror of `LOOT_BEAM_FX_SHADER` Mode 0 (compact gentle base glow + subtle glint) evaluated
+/// at billboard UV `(uv_x, uv_y)` in `[-1.0, 1.0]^2` (**UNVERIFIED** host calibration).
+pub fn eval_loot_beam_base_pool_mask(uv_x: f32, uv_y: f32) -> f32 {
+    if !uv_x.is_finite() || !uv_y.is_finite() {
+        return 0.0;
+    }
+    let r = sqrt_f64(f64::from(uv_x) * f64::from(uv_x) + f64::from(uv_y) * f64::from(uv_y));
+    if !r.is_finite() || r >= 1.0 {
+        return 0.0;
+    }
+    let cut_u = ((r - 0.25) / 0.75).clamp(0.0, 1.0);
+    let outer_cut = 1.0 - cut_u * cut_u * (3.0 - 2.0 * cut_u);
+    let r2 = r * r;
+    let pool = exp_f64(-r2 * 8.0) * 0.34;
+    let core = exp_f64(-r2 * 38.0) * 0.66;
+    let ax = f64::from(uv_x.abs());
+    let ay = f64::from(uv_y.abs());
+    let cross_h = exp_f64(-ay * 22.0) * exp_f64(-ax * 4.5) * 0.20;
+    let cross_v = exp_f64(-ax * 22.0) * exp_f64(-ay * 5.0) * 0.14;
+    ((pool + core + cross_h + cross_v) * outer_cut).clamp(0.0, 1.0) as f32
 }
 
 #[derive(Debug, Clone)]
@@ -3938,45 +4947,49 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var mask = 0.0;
 
     if (mode < 0.5) {
-        // Soft glowing base halo pool + crisp BL2 lens-flare glint cleanly above pickup silhouette
-        // (mirrors cooked `Part_ItemLocatorStick` Emitter 3 `Mat_LensFlare`; UNVERIFIED).
+        // Compact gentle base glow + pinpoint BL2 glint right at the beam foot so weapon textures
+        // underneath stay 100% crisp and readable (mirrors `Mat_LensFlare`; UNVERIFIED).
         if (r >= 1.0) {
             discard;
         }
-        let outer_cut = 1.0 - smoothstep(0.32, 1.0, r);
-        let pool = exp(-r * r * 5.0) * 0.50;
-        let core = exp(-r * r * 26.0) * 0.88;
-        let cross_h = exp(-abs(uv.y) * 15.0) * exp(-abs(uv.x) * 3.0) * 0.36;
-        let cross_v = exp(-abs(uv.x) * 15.0) * exp(-abs(uv.y) * 3.4) * 0.22;
+        let outer_cut = 1.0 - smoothstep(0.25, 1.0, r);
+        let pool = exp(-r * r * 8.0) * 0.34;
+        let core = exp(-r * r * 38.0) * 0.66;
+        let cross_h = exp(-abs(uv.y) * 22.0) * exp(-abs(uv.x) * 4.5) * 0.20;
+        let cross_v = exp(-abs(uv.x) * 22.0) * exp(-abs(uv.y) * 5.0) * 0.14;
         mask = clamp((pool + core + cross_h + cross_v) * outer_cut, 0.0, 1.0);
-        rgb = mix(base_rgb * 1.15, vec3<f32>(1.0, 0.99, 0.96) * 1.65, clamp(core * 0.72, 0.0, 1.0));
+        let tinted_core = mix(base_rgb, vec3<f32>(1.0, 0.99, 0.97), 0.42);
+        rgb = mix(base_rgb * 0.96, tinted_core * 1.16, clamp(core * 0.62, 0.0, 1.0));
     } else if (mode < 1.5) {
-        // Crisp narrow bright white-hot core + rarity-colored tapered vertical spire + soft outer aura
+        // Razor-thin crisp BL2 vertical rarity laser shaft: tight Gaussian core + vivid rarity
+        // outer fringe with restrained HDR drive so bloom never blows out the weapon below
         // (mirrors cooked `Part_ItemLocatorStick` `ItemStick` `Mat_ItemStick`; UNVERIFIED).
         let t_h = clamp((uv.y + 1.0) * 0.5, 0.0, 1.0);
-        let width_scale = mix(1.0, 0.12, t_h);
-        let x_n = uv.x / max(width_scale, 0.12);
-        let core = exp(-x_n * x_n * 54.0);
-        let inner = exp(-x_n * x_n * 14.0) * 0.52;
-        let aura = exp(-x_n * x_n * 3.4) * 0.24;
-        let base_bloom = 1.0 + exp(-t_h * 7.5) * 0.45;
-        let bottom_fade = smoothstep(0.0, 0.05, t_h);
-        let top_fade = pow(max(clamp(1.0 - t_h, 0.0, 1.0), 1e-6), 1.65);
-        let side_fade = 1.0 - smoothstep(0.75, 1.0, abs(uv.x));
-        let shimmer = 0.93 + 0.07 * sin(t_h * 16.0 - phase * 3.5);
-        mask = clamp((core + inner + aura) * base_bloom * bottom_fade * top_fade * side_fade * shimmer, 0.0, 1.0);
-        rgb = mix(base_rgb * 1.18, vec3<f32>(1.0, 0.99, 0.96) * 1.60, clamp(core * 0.62, 0.0, 1.0));
+        let width_scale = mix(1.0, 0.32, t_h);
+        let x_n = uv.x / max(width_scale, 0.32);
+        let core = exp(-x_n * x_n * 22.0);
+        let fringe = exp(-x_n * x_n * 7.5) * 0.52;
+        let aura = exp(-x_n * x_n * 3.8) * 0.05;
+        let base_pinch = 1.0 + exp(-t_h * 11.0) * 0.14;
+        let bottom_fade = smoothstep(0.0, 0.04, t_h);
+        let top_fade = pow(max(clamp(1.0 - t_h, 0.0, 1.0), 1e-6), 1.45);
+        let side_fade = 1.0 - smoothstep(0.70, 1.0, abs(uv.x));
+        let shimmer = 0.95 + 0.05 * sin(t_h * 18.0 - phase * 3.5);
+        mask = clamp((core + fringe + aura) * base_pinch * bottom_fade * top_fade * side_fade * shimmer, 0.0, 1.0);
+        let hot_core = mix(base_rgb, vec3<f32>(1.0, 0.99, 0.97), 0.56);
+        rgb = mix(base_rgb * 1.32, hot_core * 1.68, clamp(core * 0.78, 0.0, 1.0));
     } else {
-        // Subtle 4-point top diamond sparkle near tapering spire tip (`Material_StickFlareFade`; UNVERIFIED).
+        // Delicate tiny 4-point top diamond sparkle near tapering spire tip (`Material_StickFlareFade`; UNVERIFIED).
         if (r >= 1.0) {
             discard;
         }
         let d_star = pow(max(abs(uv.x), 1e-6), 0.72) + pow(max(abs(uv.y), 1e-6), 0.72);
-        let star = exp(-d_star * 5.2);
-        let center = exp(-r * r * 20.0) * 0.75;
-        let outer_cut = 1.0 - smoothstep(0.50, 1.0, r);
+        let star = exp(-d_star * 6.4);
+        let center = exp(-r * r * 28.0) * 0.65;
+        let outer_cut = 1.0 - smoothstep(0.45, 1.0, r);
         mask = clamp((star + center) * outer_cut, 0.0, 1.0);
-        rgb = mix(base_rgb * 1.25, vec3<f32>(1.0, 0.99, 0.96) * 1.75, clamp(center * 0.80, 0.0, 1.0));
+        let sparkle_core = mix(base_rgb, vec3<f32>(1.0, 0.99, 0.97), 0.65);
+        rgb = mix(base_rgb * 1.12, sparkle_core * 1.28, clamp(center * 0.75, 0.0, 1.0));
     }
 
     let alpha = clamp(mask * in.color_alpha.a, 0.0, 1.0);
@@ -4144,7 +5157,7 @@ fn emit_pickup_beam_fx_vertices(
                 (sp_corner(1.0, 1.0), [1.0, 1.0]),
                 (sp_corner(-1.0, 1.0), [-1.0, 1.0]),
             ],
-            [rgb[0], rgb[1], rgb[2], 0.62],
+            [rgb[0], rgb[1], rgb[2], 0.48],
             [2.0, phase],
         );
     }
@@ -4812,9 +5825,11 @@ impl WorldPickupMeshLayer {
                 continue;
             };
             let mut render_pos = p.position;
-            // Lift flat pickups whose cooked origin sits above their bottom face (`min_z < 0`) so
-            // they sit flush ON TOP of open container trays and floor surfaces without clipping.
-            if p.pitch_deg.abs() < 15.0 && tmpl.ground_lift_z_uu > 0.0 {
+            // Lift flat/sloped-tray pickups whose cooked origin sits above their bottom face
+            // (`min_z < 0`) so they sit flush ON TOP of open container trays (including tilted
+            // ramps/barges up to ~35 deg) and floor surfaces without clipping, while leaving
+            // vertical weapon-rack slots (`|pitch| >= 40 deg`) untouched (**UNVERIFIED**).
+            if p.pitch_deg.abs() < 40.0 && tmpl.ground_lift_z_uu > 0.0 {
                 render_pos[2] += tmpl.ground_lift_z_uu * p.scale;
             }
             let Some(world_mat) = world_pickup_matrix(render_pos, p.yaw_deg, p.pitch_deg, p.scale)
@@ -4948,6 +5963,7 @@ impl Default for WorldPickupMeshLayer {
 mod tests {
     use super::*;
     use crate::interact::LootContainerKind;
+    use crate::story_actors::story_actor_world_matrix;
 
     #[test]
     fn loot_container_mesh_hint_covers_glacial_archetypes_and_fallbacks() {
@@ -6789,7 +7805,20 @@ mod tests {
         };
         let wep_prof = classify_pickup_beam_fx_profile(&weapon_kind, &leg_beam);
         assert!(wep_prof.emit_top_sparkle);
-        assert!(wep_prof.base_pool_radius_uu >= 10.0);
+        assert!(
+            (4.0..=6.0).contains(&wep_prof.base_pool_radius_uu),
+            "weapon base glow must stay compact (~4-6 uu) without blowing out the receiver: {:?}",
+            wep_prof.base_pool_radius_uu
+        );
+        assert!(
+            (1.6..=3.0).contains(&wep_prof.spire_half_width_uu),
+            "weapon spire half-width must stay razor-thin (~1.6-3.0 uu): {:?}",
+            wep_prof.spire_half_width_uu
+        );
+        assert!(
+            wep_prof.sparkle_radius_uu <= 3.8 && wep_prof.base_pool_alpha <= 0.50,
+            "delicate top sparkle and restrained base glow prevent bloom blowout: {wep_prof:?}"
+        );
 
         let static_kind = |col: [f32; 3]| LootPickup3dKind::StaticPickup {
             spec: GearVisualSpec::cash_pickup(),
@@ -7003,5 +8032,810 @@ mod tests {
 
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
         assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+    }
+
+    #[test]
+    fn w6_8_razor_thin_loot_beam_profile_has_sharp_core_falloff_compact_base_and_guarded_wgsl_pow() {
+        use crate::loadout::{GestaltParts, LoadoutSlot, WeaponFamily};
+        use crate::loot::{LOOT_BEAM_COLOR_LEGENDARY, LOOT_BEAM_COLOR_VERY_RARE, LootBeamVisual};
+        use crate::weapon::WeaponStats;
+
+        // 1. Every WGSL pow() in LOOT_BEAM_FX_SHADER guards its base with max(..., 1e-6).
+        for (idx, chunk) in LOOT_BEAM_FX_SHADER.split("pow(").skip(1).enumerate() {
+            assert!(
+                chunk.starts_with("max(") && chunk.contains("1e-6"),
+                "LOOT_BEAM_FX_SHADER pow() #{idx} must guard base with max(..., 1e-6): {chunk:?}"
+            );
+        }
+
+        // 2. Razor-thin vertical laser shaft profile: bright crisp centerline dropping sharply off-axis.
+        let center_mid = eval_loot_beam_spire_mask(0.0, 0.25);
+        let core_edge = eval_loot_beam_spire_mask(0.25, 0.25);
+        let half_quad = eval_loot_beam_spire_mask(0.50, 0.25);
+        let outer_quad = eval_loot_beam_spire_mask(0.85, 0.25);
+        assert!(center_mid > 0.65, "beam centerline must stay vivid: {center_mid:?}");
+        assert!(
+            core_edge < center_mid * 0.50,
+            "tight Gaussian core must fall off crisply off-axis: center={center_mid:?} edge={core_edge:?}"
+        );
+        assert!(
+            half_quad < 0.04 && outer_quad < 0.005,
+            "razor-thin shaft must drop near zero halfway across quad (no fuzzy flare): half={half_quad:?} outer={outer_quad:?}"
+        );
+        // Smooth vertical taper toward tip; non-finite inputs sanitize to 0.0.
+        let tip_near = eval_loot_beam_spire_mask(0.0, 0.90);
+        assert!(tip_near < center_mid * 0.15, "spire tip must taper delicately: {tip_near:?}");
+        assert_eq!(eval_loot_beam_spire_mask(f32::NAN, 0.5), 0.0);
+        assert_eq!(eval_loot_beam_spire_mask(0.0, f32::INFINITY), 0.0);
+
+        // 3. Compact gentle base pool: bright pinpoint center dropping cleanly before r = 0.65.
+        let pool_center = eval_loot_beam_base_pool_mask(0.0, 0.0);
+        let pool_mid = eval_loot_beam_base_pool_mask(0.55, 0.0);
+        let pool_edge = eval_loot_beam_base_pool_mask(0.95, 0.0);
+        assert!(pool_center > 0.85, "base center glint must stay defined: {pool_center:?}");
+        assert!(pool_mid < 0.06, "base glow must stay compact without whitewashing gun receiver: {pool_mid:?}");
+        assert!(pool_edge < 0.005 && eval_loot_beam_base_pool_mask(1.0, 0.0) == 0.0);
+        assert_eq!(eval_loot_beam_base_pool_mask(f32::NAN, 0.0), 0.0);
+
+        // 4. Headless GPU pixel readback verifying razor-thin shaft luminance drops sharply off-center.
+        let Some((device, queue, errors)) = headless_gpu_for_loot_tests() else {
+            return;
+        };
+        let (w, h) = (128u32, 128u32);
+        let out_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("w6-8 beam readback color"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("w6-8 beam readback depth"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let out_view = out_tex.create_view(&Default::default());
+        let depth_view = depth_tex.create_view(&Default::default());
+
+        let mut renderer = LootBeamFxRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        let weapon_kind = LootPickup3dKind::Weapon {
+            slot: Box::new(LoadoutSlot::new(
+                "Synth Epic Launcher",
+                "SynthBandit",
+                WeaponFamily::Launcher,
+                "Epic",
+                5,
+                WeaponStats::new(100.0, 0.8, Some(1.0), Some(6000.0)),
+                GestaltParts::default(),
+            )),
+        };
+        let beam = LootBeamVisual {
+            position: [0.0, 0.0, 0.0],
+            color_rgb: LOOT_BEAM_COLOR_VERY_RARE,
+            height: 120.0,
+            radius: 3.0,
+            rarity_label: "Epic".into(),
+        };
+        // Camera looking along +X at beam centered at (0, 0, 0..120), framed tightly so shaft fills height.
+        let eye = [-60.0_f32, 0.0, 50.0];
+        let view = crate::frame::view_matrix(eye, ow_core::units::Rotator::default()).unwrap();
+        let proj = crate::frame::perspective_reverse_z_infinite(60.0, 1.0, 2.0).unwrap();
+        let vp = proj.mul(&view);
+
+        let mut verts = Vec::new();
+        emit_pickup_beam_fx_vertices(&mut verts, 7, [0.0, 0.0, 0.0], &weapon_kind, &beam, None, eye);
+        assert_eq!(verts.len(), 18, "Epic weapon emits base + spire + sparkle");
+
+        // Also check Legendary profile stays compact.
+        let leg_beam = LootBeamVisual {
+            position: [0.0, 0.0, 0.0],
+            color_rgb: LOOT_BEAM_COLOR_LEGENDARY,
+            height: 168.0,
+            radius: 3.5,
+            rarity_label: "Legendary".into(),
+        };
+        let leg_prof = classify_pickup_beam_fx_profile(&weapon_kind, &leg_beam);
+        assert!(leg_prof.base_pool_radius_uu <= 6.0 && leg_prof.spire_half_width_uu <= 3.0);
+
+        let mut v_bytes = Vec::new();
+        let mut u_bytes = Vec::new();
+        renderer.upload(&queue, &vp, &verts, &mut v_bytes, &mut u_bytes);
+
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded = (w * 4).div_ceil(align) * align;
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("w6-8 beam readback"),
+            size: (padded * h) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("w6-8 beam fx render"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &out_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            renderer.draw_in(&mut pass);
+        }
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &out_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([enc.finish()]);
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let data = slice.get_mapped_range().unwrap();
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let off = (y * padded + x * 4) as usize;
+            [data[off], data[off + 1], data[off + 2], data[off + 3]]
+        };
+
+        // Mid-shaft row (y = 64): center column x = 63..64 is vivid violet-purple, while 8 px off-axis
+        // drops to pure black (razor-thin laser shaft, zero fuzzy wide flare!).
+        let center_px = px(64, 64);
+        let center_peak = center_px[0].max(center_px[1]).max(center_px[2]);
+        let off_axis_px = px(72, 64);
+        let off_axis_peak = off_axis_px[0].max(off_axis_px[1]).max(off_axis_px[2]);
+        assert!(
+            center_peak >= 80 && center_px[2] > center_px[1],
+            "Epic laser shaft center must glow vivid purple: {center_px:?}"
+        );
+        assert!(
+            off_axis_peak <= 6,
+            "razor-thin shaft must stay completely clean 8 px off centerline: {off_axis_px:?}"
+        );
+
+        drop(data);
+        readback.unmap();
+        assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+    }
+
+    #[test]
+    fn w6_8_container_world_transform_composes_3d_rotation_component_offset_scale_and_socket_alignment()
+    {
+        // Synthetic unit test (AGENTS.md rule 9): invented sloped deck (~13.3 deg roll),
+        // invented split-wing ammo crate + standing locker + scaled/offset component definitions.
+        let deck_roll_units: i32 = 2420; // ~13.29 deg roll around +X
+        let deck_rot = Rotator::new(0, 0, deck_roll_units);
+        let deck_axes = ow_assets::placement::rotator_axes(deck_rot);
+        let deck_origin = [500.0_f32, -250.0, 1200.0];
+        let deck_normal = deck_axes[2]; // unit normal of the tilted deck plane
+
+        // Signed height of a world point above the tilted deck plane through `deck_origin`.
+        let signed_height_above_deck = |wp: [f64; 3]| -> f64 {
+            (wp[0] - f64::from(deck_origin[0])) * deck_normal[0]
+                + (wp[1] - f64::from(deck_origin[1])) * deck_normal[1]
+                + (wp[2] - f64::from(deck_origin[2])) * deck_normal[2]
+        };
+
+        // 1. Wide ammo crate (`y in [-65, +65], z in [0, 60]`) with an unfolded right wing tray
+        //    bone `TrayWing` carrying socket `AmmoWing` at local `[0, 65, 58]`.
+        let crate_mesh = SkeletalMesh::new(
+            vec![
+                Bone::new("Root", None, BoneTransform::new([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0])),
+                Bone::new(
+                    "TrayWing",
+                    Some(0),
+                    BoneTransform::new([0.0, 0.0, 0.0, 1.0], [0.0, 65.0, 58.0]),
+                ),
+            ],
+            vec![
+                SkinVertex::new([-25.0, -65.0, 0.0], [0.0, 0.0], 0, vec![Influence::new(0, 1.0)]),
+                SkinVertex::new([25.0, -65.0, 0.0], [1.0, 0.0], 1, vec![Influence::new(0, 1.0)]),
+                SkinVertex::new([25.0, 65.0, 0.0], [1.0, 1.0], 2, vec![Influence::new(0, 1.0)]),
+                SkinVertex::new([-25.0, 65.0, 0.0], [0.0, 1.0], 3, vec![Influence::new(0, 1.0)]),
+                SkinVertex::new([0.0, 65.0, 58.0], [0.5, 0.5], 4, vec![Influence::new(1, 1.0)]),
+            ],
+            vec![0, 1, 2, 0, 2, 3, 1, 2, 4],
+            vec![SkinSection::new(0, 0, 3)],
+            vec!["SynthCrateMat".to_string()],
+        );
+        let crate_sockets = vec![SkeletalSocket::new(
+            "AmmoWing",
+            "TrayWing",
+            [0.0, 0.0, 0.0],
+            Rotator::default(),
+            [1.0, 1.0, 1.0],
+        )];
+        let crate_tmpl = LoadedLootContainerTemplate {
+            hint: LootContainerMeshHint::HyperionAmmo,
+            mesh: crate_mesh.clone(),
+            normals: Vec::new(),
+            material_diffuses: vec![None],
+            material_normals: vec![None],
+            material_emissives: vec![None],
+            sockets: crate_sockets,
+            open_clip: None,
+        };
+
+        let actor_tx = ContainerActorTransform {
+            location: deck_origin,
+            rotation: deck_rot,
+            draw_scale: 1.0,
+            draw_scale3d: [1.0, 1.0, 1.0],
+        };
+        let identity_comp = ContainerComponentTransform::default();
+
+        // Yaw-only transform sinks > 14 uu into the 13.3 deg tilted deck at y = +/-65.
+        let yaw_only = container_world_affine(deck_origin, 0.0).expect("yaw-only affine");
+        let yaw_min_h = crate_mesh.vertices[..4]
+            .iter()
+            .map(|v| {
+                let wp = yaw_only.point([
+                    f64::from(v.position[0]),
+                    f64::from(v.position[1]),
+                    f64::from(v.position[2]),
+                ]);
+                signed_height_above_deck(wp)
+            })
+            .fold(f64::INFINITY, f64::min);
+        assert!(
+            yaw_min_h < -14.0,
+            "yaw-only placement must reproduce severe >14 uu slope sink, got {yaw_min_h:?}"
+        );
+
+        // Full 3D UE3 transform keeps every base corner flush (0.0 uu sink) and lifts cleanly
+        // along the tilted deck normal when flat-bottom `ground_lift_z_uu` is supplied.
+        let full_aff = compose_container_world_affine(&actor_tx, &identity_comp, 0.15)
+            .expect("full 3D affine");
+        for v in &crate_mesh.vertices[..4] {
+            let wp = full_aff.point([
+                f64::from(v.position[0]),
+                f64::from(v.position[1]),
+                f64::from(v.position[2]),
+            ]);
+            let h = signed_height_above_deck(wp);
+            assert!(
+                (h - 0.15).abs() < 1e-3,
+                "tilted crate corner must sit flush at +0.15 uu along deck normal, got {h:?}"
+            );
+        }
+
+        // 2. Register into `CookedContainerTransformTable` together with a Z-offset component
+        //    (like BullymongPile `+26.75`) and a 2.5x scaled component (like CardboardBox `2.5`),
+        //    and verify BOTH `LootContainerMeshLayer` and `ContainerSocketPoseTable` agree.
+        let mut cooked_table = CookedContainerTransformTable::new();
+        cooked_table.insert_actor_transform(actor_tx);
+        cooked_table.insert_component_transform(
+            LootContainerMeshHint::BullymongPile,
+            ContainerComponentTransform {
+                translation: [0.0, 0.0, 26.75],
+                rotation: Rotator::default(),
+                scale: 1.0,
+                scale3d: [1.0, 1.0, 1.0],
+            },
+        );
+        cooked_table.insert_component_transform(
+            LootContainerMeshHint::CardboardBox,
+            ContainerComponentTransform {
+                translation: [0.0, 0.0, 0.0],
+                rotation: Rotator::default(),
+                scale: 2.5,
+                scale3d: [1.0, 1.0, 1.0],
+            },
+        );
+
+        let mut loaded = LoadedLootContainerTemplates::new();
+        loaded.insert(LootContainerMeshHint::HyperionAmmo, crate_tmpl.clone());
+        let mut layer = LootContainerMeshLayer::new();
+        layer.ingest_loaded(loaded);
+        layer.register_cooked_transforms(cooked_table.clone());
+
+        let socket_table = layer.socket_pose_table();
+        let (sock_pos_layer, sock_yaw_layer, sock_pitch_layer) = layer
+            .socket_world_pose_for_placement(
+                LootContainerMeshHint::HyperionAmmo,
+                deck_origin,
+                0.0,
+                "AmmoWing",
+                1.0,
+            )
+            .expect("layer socket pose");
+        let (sock_pos_table, sock_yaw_table, sock_pitch_table) = socket_table
+            .evaluate_socket_world_pose(
+                LootContainerMeshHint::HyperionAmmo,
+                deck_origin,
+                0.0,
+                "AmmoWing",
+                1.0,
+            )
+            .expect("table socket pose");
+        assert_eq!(sock_pos_layer, sock_pos_table);
+        assert_eq!(sock_yaw_layer, sock_yaw_table);
+        assert_eq!(sock_pitch_layer, sock_pitch_table);
+
+        // Socket must land dead-on the tilted wing tray vertex (`[0, 65, 58]` under `full_aff`
+        // without micro-lift) — diverging by >14 uu in Z from the old yaw-only bug.
+        let full_no_lift = compose_container_world_affine(&actor_tx, &identity_comp, 0.0)
+            .expect("full affine no lift");
+        let expected_wing = full_no_lift.point([0.0, 65.0, 58.0]);
+        let dx = f64::from(sock_pos_table[0]) - expected_wing[0];
+        let dy = f64::from(sock_pos_table[1]) - expected_wing[1];
+        let dz = f64::from(sock_pos_table[2]) - expected_wing[2];
+        let err = sqrt_f64(dx * dx + dy * dy + dz * dz);
+        assert!(
+            err < 1e-3,
+            "tilted pickup socket must match tilted tray bone within 1e-3 uu, got err={err:?}"
+        );
+        let yaw_only_z = f64::from(deck_origin[2]) + 58.0;
+        assert!(
+            (f64::from(sock_pos_table[2]) - yaw_only_z).abs() > 12.0,
+            "tilted wing socket Z ({:?}) must reflect the 13.3 deg roll vs flat {yaw_only_z:?}",
+            sock_pos_table[2]
+        );
+
+        // 3. Component `Translation.Z = +26.75` must NOT double-apply `ground_lift_z_uu`.
+        let pile_aff = cooked_table
+            .resolve_world_affine(LootContainerMeshHint::BullymongPile, [10.0, 20.0, 100.0], 0.0, 0.5)
+            .expect("pile affine");
+        assert!(
+            (pile_aff.translation[2] - 126.75).abs() < 1e-4,
+            "explicit component Z translation must not double-lift: {:?}",
+            pile_aff.translation
+        );
+
+        // 4. Component `Scale = 2.5` scales mesh local `[0, 0, 20]` to `+50 uu` above actor origin.
+        let box_aff = cooked_table
+            .resolve_world_affine(LootContainerMeshHint::CardboardBox, [10.0, 20.0, 100.0], 0.0, 0.0)
+            .expect("cardboard affine");
+        let top = box_aff.point([0.0, 0.0, 20.0]);
+        assert!(
+            (top[2] - 150.0).abs() < 1e-4,
+            "2.5x component scale must scale 20 uu height to 50 uu: {top:?}"
+        );
+
+        // 5. `Base` attachment composition: child at relative `[0, 10, 0]` on tilted `Base` moves
+        //    along the tilted base's Y axis (losing Z proportional to sin(roll)).
+        let base_aff = actor_tx.to_placement().affine().expect("base affine");
+        let child_rel = ContainerActorTransform {
+            location: [0.0, 40.0, 0.0],
+            rotation: Rotator::default(),
+            draw_scale: 1.0,
+            draw_scale3d: [1.0, 1.0, 1.0],
+        };
+        let attached = compose_attached_actor_affine(&child_rel, &base_aff).expect("attached");
+        let expected_attached_z = f64::from(deck_origin[2]) + 40.0 * deck_axes[1][2];
+        assert!(
+            (attached.translation[2] - expected_attached_z).abs() < 1e-3,
+            "Base-attached child must inherit base tilt: {:?} vs {expected_attached_z:?}",
+            attached.translation
+        );
+
+        // 6. Invalid / zero-scale / non-finite transforms are rejected cleanly.
+        assert!(
+            compose_container_world_affine(
+                &ContainerActorTransform {
+                    draw_scale: 0.0,
+                    ..actor_tx
+                },
+                &identity_comp,
+                0.0
+            )
+            .is_none()
+        );
+        assert!(
+            compose_container_world_affine(
+                &actor_tx,
+                &ContainerComponentTransform {
+                    scale3d: [1.0, f32::NAN, 1.0],
+                    ..identity_comp
+                },
+                0.0
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    #[ignore = "reads the installed game (OW_BL2_ROOT / OPENWILLOW_BL2)"]
+    fn w6_8_real_install_glacial_container_grounding_audit() {
+        use crate::interact::extract_map_loot_container_registry_from_packages;
+        use ow_assets::placement::{Placement as AssetPlacement, Ue3Matrix};
+        use ow_assets::scene::{MeshStatus, Pose as ScenePose, Scene, SceneAssets};
+        use ow_core::PackageName;
+        use ow_defs::DefStore;
+        use ow_object::heap::ObjectSpace;
+
+        let root = std::env::var_os("OW_BL2_ROOT")
+            .or_else(|| std::env::var_os("OPENWILLOW_BL2"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2")
+            });
+        let cooked = ow_core::install::cooked_or_join(&root).expect("BL2 CookedPCConsole");
+        let pkgs: Vec<PathBuf> = ["Glacial_P.upk", "Glacial_Dynamic.upk"]
+            .into_iter()
+            .filter_map(|f| ow_core::install::resolve(&cooked, f).ok().flatten())
+            .collect();
+        assert!(!pkgs.is_empty(), "expected Glacial_P/Glacial_Dynamic packages");
+
+        // Exercise the exact live runtime wiring for BOTH render (`LootContainerMeshLayer`) and
+        // socket (`ContainerSocketPoseTable`) paths.
+        let loaded = load_loot_container_templates(&cooked, &pkgs);
+        let mut layer = LootContainerMeshLayer::new();
+        layer.ingest_loaded(loaded);
+        let socket_poses = load_container_socket_poses_for_cooked_dir(&cooked, &pkgs);
+        let reg = extract_map_loot_container_registry_from_packages(&cooked, &pkgs);
+
+        // Verify automatic cooked transform extraction populated both placed actors and
+        // `InteractiveObjectDefinition` `SkeletalMeshComponent` offsets/scales.
+        assert!(
+            layer.cooked_transforms().actor_count() >= 20,
+            "expected cooked placed container transforms in layer, got {}",
+            layer.cooked_transforms().actor_count()
+        );
+        assert_eq!(
+            layer.cooked_transforms().actor_count(),
+            socket_poses.cooked_transforms().actor_count(),
+            "render layer and socket pose table must load identical cooked actor counts"
+        );
+        let pile_comp = layer
+            .cooked_transforms()
+            .component_transform(LootContainerMeshHint::BullymongPile);
+        assert!(
+            (pile_comp.translation[2] - 26.75).abs() < 0.25,
+            "expected cooked BullymongPile SkeletalMeshComponent.Translation.Z ~= +26.75, got {:?}",
+            pile_comp.translation
+        );
+        let box_comp = layer
+            .cooked_transforms()
+            .component_transform(LootContainerMeshHint::CardboardBox);
+        assert!(
+            (box_comp.scale - 2.5).abs() < 0.05,
+            "expected cooked CardboardBox SkeletalMeshComponent.Scale ~= 2.5, got {:?}",
+            box_comp.scale
+        );
+
+        // Load Glacial_P Scene and locate tilted barge (`Dropship` / `DropshipLow`) triangles
+        // dynamically (zero hardcoded coordinates or export indices).
+        let mut defs = DefStore::open(
+            cooked.clone(),
+            ow_defs::identity::IdentityPolicy::FirstInScanOrder,
+            ow_core::ParityMode::Off,
+        )
+        .expect("DefStore");
+        let mut space = ObjectSpace::new();
+        let assets = SceneAssets::new(cooked.clone());
+        let map_name = PackageName::parse("Glacial_P").expect("Glacial_P");
+        let scene =
+            Scene::load(&mut defs, &mut space, &assets, &map_name).expect("Scene::load Glacial_P");
+
+        let mut barge_tris: Vec<([f32; 3], [f32; 3], [f32; 3])> = Vec::new();
+        let mut barge_min = [f32::INFINITY; 3];
+        let mut barge_max = [f32::NEG_INFINITY; 3];
+        for pl in scene.placements.values() {
+            if pl.is_hidden() {
+                continue;
+            }
+            let mesh_short = pl.mesh.rsplit('.').next().unwrap_or(&pl.mesh);
+            if !mesh_short.eq_ignore_ascii_case("Dropship")
+                && !mesh_short.eq_ignore_ascii_case("DropshipLow")
+            {
+                continue;
+            }
+            let world = match pl.pose {
+                ScenePose::Attached { actor, component } => {
+                    let ap = AssetPlacement::new(
+                        actor.location,
+                        actor.rotation,
+                        actor.draw_scale,
+                        actor.draw_scale3d,
+                    );
+                    let cp = AssetPlacement::new(
+                        component.translation,
+                        component.rotation,
+                        component.scale,
+                        component.scale3d,
+                    );
+                    component_to_world(&cp, &ap)
+                }
+                ScenePose::Collection {
+                    matrix,
+                    scale3d,
+                    scale,
+                    ..
+                } => {
+                    let s = [scale3d[0] * scale, scale3d[1] * scale, scale3d[2] * scale];
+                    let ue = Ue3Matrix {
+                        x_plane: [matrix[0], matrix[1], matrix[2], matrix[3]],
+                        y_plane: [matrix[4], matrix[5], matrix[6], matrix[7]],
+                        z_plane: [matrix[8], matrix[9], matrix[10], matrix[11]],
+                        w_plane: [matrix[12], matrix[13], matrix[14], matrix[15]],
+                    };
+                    Affine::from_ue3_matrix(&ue, s)
+                }
+            };
+            let Some(world) = world else { continue };
+            let Some(scene_mesh) = scene.meshes.get(&pl.mesh) else {
+                continue;
+            };
+            let MeshStatus::Decoded(ref mesh_asset) = scene_mesh.status else {
+                continue;
+            };
+            let Some(lod) = mesh_asset.lods.first() else {
+                continue;
+            };
+            let mut w_verts: Vec<[f32; 3]> = Vec::with_capacity(lod.vertices.len());
+            for v in &lod.vertices {
+                let w = world.point([
+                    f64::from(v.position[0]),
+                    f64::from(v.position[1]),
+                    f64::from(v.position[2]),
+                ]);
+                let wp = [w[0] as f32, w[1] as f32, w[2] as f32];
+                for k in 0..3 {
+                    barge_min[k] = barge_min[k].min(wp[k]);
+                    barge_max[k] = barge_max[k].max(wp[k]);
+                }
+                w_verts.push(wp);
+            }
+            for tri in lod.indices.chunks_exact(3) {
+                let (Some(&a), Some(&b), Some(&d)) = (
+                    w_verts.get(tri[0] as usize),
+                    w_verts.get(tri[1] as usize),
+                    w_verts.get(tri[2] as usize),
+                ) else {
+                    continue;
+                };
+                barge_tris.push((a, b, d));
+            }
+        }
+        assert!(
+            !barge_tris.is_empty(),
+            "expected visible Dropship/DropshipLow triangles in Glacial_P"
+        );
+
+        let floor_z_at = |x: f32, y: f32, ref_z: f32| -> Option<f32> {
+            let mut best: Option<f32> = None;
+            for &(a, b, d) in &barge_tris {
+                let denom = (b[1] - d[1]) * (a[0] - d[0]) + (d[0] - b[0]) * (a[1] - d[1]);
+                if denom.abs() < 1e-6 {
+                    continue;
+                }
+                let u = ((b[1] - d[1]) * (x - d[0]) + (d[0] - b[0]) * (y - d[1])) / denom;
+                let v = ((d[1] - a[1]) * (x - d[0]) + (a[0] - d[0]) * (y - d[1])) / denom;
+                let w = 1.0 - u - v;
+                if u >= -1e-4 && v >= -1e-4 && w >= -1e-4 {
+                    let z = u * a[2] + v * b[2] + w * d[2];
+                    if (z - ref_z).abs() < 180.0
+                        && best.is_none_or(|bz| (z - ref_z).abs() < (bz - ref_z).abs())
+                    {
+                        best = Some(z);
+                    }
+                }
+            }
+            best
+        };
+
+        let mut barge_hyperion_checked = 0usize;
+        let mut socket_checks = 0usize;
+        for c in reg.containers() {
+            if !matches!(
+                c.mesh_hint,
+                LootContainerMeshHint::HyperionAmmo
+                    | LootContainerMeshHint::HyperionChest
+                    | LootContainerMeshHint::HyperionMinibox
+                    | LootContainerMeshHint::HyperionSmallBox
+            ) {
+                continue;
+            }
+            if c.pos[0] < barge_min[0]
+                || c.pos[0] > barge_max[0]
+                || c.pos[1] < barge_min[1]
+                || c.pos[1] > barge_max[1]
+                || floor_z_at(c.pos[0], c.pos[1], c.pos[2]).is_none()
+            {
+                continue;
+            }
+            let Some(tmpl) = layer.templates.get(&c.mesh_hint) else {
+                continue;
+            };
+            let cooked_tx = layer
+                .cooked_transforms()
+                .find_actor_transform(c.pos, c.yaw_rad)
+                .expect("barge container must have cooked actor transform");
+            assert!(
+                normalize_axis(cooked_tx.rotation.pitch) != 0
+                    || normalize_axis(cooked_tx.rotation.roll) != 0,
+                "barge {:?} container must preserve non-zero cooked Pitch/Roll: {:?}",
+                c.mesh_hint,
+                cooked_tx.rotation
+            );
+
+            let (_, m1) = evaluate_container_pose(
+                &tmpl.skeleton,
+                tmpl.open_clip.as_ref(),
+                c.mesh_hint,
+                1.0,
+                0.0,
+            );
+            let pts1 = cpu_skin(&tmpl.mesh, &m1).expect("skin open");
+            let lowest_local_z = pts1
+                .iter()
+                .map(|p| p[2])
+                .filter(|z| z.is_finite())
+                .fold(f32::INFINITY, f32::min);
+
+            let yaw_aff = container_world_affine(c.pos, c.yaw_rad).expect("yaw affine");
+            let full_aff = layer
+                .resolve_container_world_affine(c.mesh_hint, c.pos, c.yaw_rad)
+                .expect("full resolved affine");
+
+            let measure_sink = |aff: &Affine| -> f32 {
+                let mut worst_sink = 0.0_f32;
+                for (vi, p) in pts1.iter().enumerate() {
+                    if vi % 3 != 0 && p[2] > lowest_local_z + 12.0 {
+                        continue;
+                    }
+                    let wp = aff.point([f64::from(p[0]), f64::from(p[1]), f64::from(p[2])]);
+                    if let Some(fz) = floor_z_at(wp[0] as f32, wp[1] as f32, c.pos[2]) {
+                        let clearance = (wp[2] as f32) - fz;
+                        if clearance < 0.0 {
+                            worst_sink = worst_sink.max(-clearance);
+                        }
+                    }
+                }
+                worst_sink
+            };
+
+            let yaw_sink = measure_sink(&yaw_aff);
+            let full_sink = measure_sink(&full_aff);
+            eprintln!(
+                "  barge {:?}: yaw_sink={:?} uu -> full_3d_sink={:?} uu (rot={:?})",
+                c.mesh_hint, yaw_sink, full_sink, cooked_tx.rotation
+            );
+            assert!(
+                full_sink <= 6.5,
+                "tilted barge {:?} must not sink >6.5 uu into floor, got {full_sink:?} (yaw-only was {yaw_sink:?})",
+                c.mesh_hint
+            );
+            if yaw_sink > 6.0 {
+                assert!(
+                    full_sink + 4.0 < yaw_sink,
+                    "full 3D transform must eliminate slope sink on {:?}: yaw={yaw_sink:?}, full={full_sink:?}",
+                    c.mesh_hint
+                );
+            }
+
+            // Verify every cooked pickup socket on opened tilted barge containers matches the
+            // render layer bit-for-bit AND stays aligned with its tilted unfolded tray/shelf bone.
+            for sock in socket_poses.sockets(c.mesh_hint) {
+                let p_table = socket_poses
+                    .evaluate_socket_world_pose(c.mesh_hint, c.pos, c.yaw_rad, &sock.socket_name, 1.0)
+                    .expect("socket_poses pose");
+                let p_layer = layer
+                    .socket_world_pose_for_placement(
+                        c.mesh_hint,
+                        c.pos,
+                        c.yaw_rad,
+                        &sock.socket_name,
+                        1.0,
+                    )
+                    .expect("layer pose");
+                for k in 0..3 {
+                    assert!(
+                        (p_table.0[k] - p_layer.0[k]).abs() < 1e-3,
+                        "socket {:?} mismatch between table and layer: {:?} vs {:?}",
+                        sock.socket_name,
+                        p_table.0,
+                        p_layer.0
+                    );
+                }
+                if let Some(bone_idx) = tmpl
+                    .skeleton
+                    .names
+                    .iter()
+                    .position(|n| n.eq_ignore_ascii_case(&sock.bone_name))
+                {
+                    let mut bmin = [f32::INFINITY; 3];
+                    let mut bmax = [f32::NEG_INFINITY; 3];
+                    let mut bone_verts = 0usize;
+                    for (vi, v) in tmpl.mesh.vertices.iter().enumerate() {
+                        let dom = v
+                            .influences
+                            .iter()
+                            .max_by(|a, b| a.weight.total_cmp(&b.weight))
+                            .map(|inf| inf.bone);
+                        if dom == Some(bone_idx) {
+                            let wp = full_aff.point([
+                                f64::from(pts1[vi][0]),
+                                f64::from(pts1[vi][1]),
+                                f64::from(pts1[vi][2]),
+                            ]);
+                            for k in 0..3 {
+                                bmin[k] = bmin[k].min(wp[k] as f32);
+                                bmax[k] = bmax[k].max(wp[k] as f32);
+                            }
+                            bone_verts += 1;
+                        }
+                    }
+                    if bone_verts > 0 {
+                        // Opened socket must sit within a modest 18 uu margin of its own tilted
+                        // tray/shelf bone's rendered world AABB (zero off-plane/lid float).
+                        let margin = 18.0_f32;
+                        for k in 0..3 {
+                            assert!(
+                                p_table.0[k] >= bmin[k] - margin && p_table.0[k] <= bmax[k] + margin,
+                                "socket {:?} on {:?} bone {:?} drifted outside tilted bone AABB: pos={:?}, aabb=[{:?}..{:?}]",
+                                sock.socket_name,
+                                c.mesh_hint,
+                                sock.bone_name,
+                                p_table.0,
+                                bmin,
+                                bmax
+                            );
+                        }
+                        socket_checks += 1;
+                    }
+                }
+            }
+            barge_hyperion_checked += 1;
+        }
+
+        assert!(
+            barge_hyperion_checked >= 6,
+            "expected at least 6 Hyperion barge containers audited, got {barge_hyperion_checked}"
+        );
+        assert!(
+            socket_checks >= 12,
+            "expected at least 12 tilted barge tray/shelf socket checks, got {socket_checks}"
+        );
     }
 }

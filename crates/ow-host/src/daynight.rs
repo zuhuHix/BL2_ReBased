@@ -33,7 +33,7 @@
 //!   Hyperion eye beacon pulse, Elpis moon orbit/phasing & night moonlight directional fill;
 //!   Lane WC-8) remain **UNVERIFIED** artistic host models.
 
-use ow_core::num::{asin_f64, cos_f64, sin_f64, sqrt_f64};
+use ow_core::num::{asin_f64, cos_f64, exp_f64, sin_f64, sqrt_f64};
 use ow_defs::DefStore;
 use ow_object::heap::ObjectSpace;
 use ow_object::prefix::PropertyPrefix;
@@ -1157,6 +1157,25 @@ impl DayNightCycle {
         let atmosphere = evaluate_pandora_lighting(preset, hour);
         let celestial = CelestialSkyState::from_atmosphere(&atmosphere, elapsed_sec);
         (sample, atmosphere, celestial)
+    }
+
+    /// Evaluates the cooked core + extended curves (`p_EnableAurara`, `p_CouldBrightness`,
+    /// `cloud_cap_opacity`, `Sun_spot_brightness`, `Time_of_Day`) together with the matched
+    /// Pandoran biome atmosphere and celestial sky state at `time_sec` and `elapsed_sec`
+    /// (**UNVERIFIED**).
+    pub fn sample_celestial_extended_at(
+        &self,
+        extended: &DayNightExtendedCurves,
+        preset: PandoraSkyPreset,
+        time_sec: f32,
+        elapsed_sec: f64,
+    ) -> (DayNightExtendedSample, PandoraLightingSample, CelestialSkyState) {
+        let ext_sample = self.sample_extended_at(extended, time_sec);
+        let hour = cycle_fraction_to_hour(ext_sample.base.normalized_time);
+        let atmosphere = evaluate_pandora_lighting(preset, hour);
+        let celestial = CelestialSkyState::from_atmosphere(&atmosphere, elapsed_sec)
+            .with_cooked_extended(&ext_sample);
+        (ext_sample, atmosphere, celestial)
     }
 
     /// Evaluates both the core [`DayNightCycle`] and extended [`DayNightExtendedCurves`] at
@@ -2344,6 +2363,20 @@ pub const MIN_NIGHT_SKY_LOWER_BRIGHTNESS: f32 = 0.10;
 /// moon Elpis in the sky dome (**UNVERIFIED** artistic host scale).
 pub const ELPIS_BASE_ANGULAR_RADIUS_RAD: f32 = 0.145;
 
+/// Translucent emerald-green/cyan-teal primary aurora borealis ribbon tint for `Glacial_P`'s
+/// arctic twilight sky (calibrated against live captures; **UNVERIFIED** host visual approximation).
+pub const AURORA_GLACIAL_PRIMARY_RGB: [f32; 3] = [0.18, 0.92, 0.72];
+
+/// Translucent violet-cyan secondary aurora borealis curtain accent tint for `Glacial_P`'s arctic
+/// twilight sky (calibrated against live captures; **UNVERIFIED** host visual approximation).
+pub const AURORA_GLACIAL_SECONDARY_RGB: [f32; 3] = [0.46, 0.34, 0.96];
+
+/// Subtle cyan-teal primary aurora ribbon tint for temperate Pandoran highlands (**UNVERIFIED**).
+pub const AURORA_HIGHLANDS_PRIMARY_RGB: [f32; 3] = [0.22, 0.76, 0.72];
+
+/// Subtle violet secondary aurora accent tint for temperate Pandoran highlands (**UNVERIFIED**).
+pub const AURORA_HIGHLANDS_SECONDARY_RGB: [f32; 3] = [0.50, 0.36, 0.88];
+
 /// Semantic Pandoran day/night period along the 24-hour clock (**UNVERIFIED**).
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -2493,6 +2526,16 @@ pub struct PandoraLightingSample {
     pub cloud_coverage: f32,
     /// Linear RGB cloud layer tint.
     pub cloud_tint_rgb: [f32; 3],
+    /// Smooth sunlit cloud brightness multiplier (`> 1.0` in crisp daytime, lifted on
+    /// `ArcticGlacial` midday for `SouthernShelf_P`'s bright sunlit sky; **UNVERIFIED**).
+    pub cloud_brightness: f32,
+    /// Smooth `[0.0, 1.0]` sunlit horizon/cloud scatter glow peaking in crisp daytime (**UNVERIFIED**).
+    pub sunlit_horizon_glow: f32,
+    /// Smooth `[0.0, 1.0]` aurora borealis ribbon prominence (strong in `ArcticGlacial` twilight
+    /// and night; `0.0` in bright daytime; **UNVERIFIED**).
+    pub aurora_intensity: f32,
+    /// Smooth `[0.0, 1.0]` crisp pinpoint starfield visibility in twilight & night skies (**UNVERIFIED**).
+    pub star_visibility: f32,
     /// Smooth `[0.0, 1.0]` night darkness factor (`1.0` at deep night, `0.0` at full midday).
     pub night_factor: f32,
 }
@@ -2523,6 +2566,28 @@ pub struct CelestialSkyState {
     pub cloud_coverage: f32,
     /// Linear RGB cloud layer tint.
     pub cloud_tint_rgb: [f32; 3],
+    /// Smooth sunlit cloud brightness multiplier (boosted in `ArcticGlacial` daytime for
+    /// `SouthernShelf_P`'s luminous sunlit clouds; **UNVERIFIED**).
+    pub cloud_brightness: f32,
+    /// Smooth `[0.0, 1.0]` sunlit horizon/cloud scatter glow peaking in crisp daytime (**UNVERIFIED**).
+    pub sunlit_horizon_glow: f32,
+    /// Smooth `[0.0, 1.0]` translucent aurora borealis ribbon intensity (modulated by cooked
+    /// `p_EnableAurara` when attached; **UNVERIFIED**).
+    pub aurora_intensity: f32,
+    /// Linear RGB primary aurora borealis ribbon tint (emerald-green / cyan-teal on `Glacial_P`;
+    /// **UNVERIFIED**).
+    pub aurora_primary_rgb: [f32; 3],
+    /// Linear RGB secondary aurora borealis curtain accent tint (violet / cyan on `Glacial_P`;
+    /// **UNVERIFIED**).
+    pub aurora_secondary_rgb: [f32; 3],
+    /// Wrapped `[0.0, 1.0)` slow aurora ribbon undulation phase computed in `f64` precision
+    /// (**UNVERIFIED**).
+    pub aurora_ribbon_phase: f32,
+    /// Smooth `[0.0, 1.0]` crisp pinpoint starfield visibility across the upper twilight/night sky
+    /// (**UNVERIFIED**).
+    pub star_visibility: f32,
+    /// Wrapped `[0.0, 1.0)` gentle star scintillation phase computed in `f64` precision (**UNVERIFIED**).
+    pub star_twinkle_phase: f32,
     /// Unit direction toward Hyperion's orbital Helios H-station (`Z > 0`, gentle orbital libration).
     pub helios_dir: [f32; 3],
     /// Smooth `[0.25, 1.0]` pulsing Hyperion central eye beacon intensity.
@@ -2683,6 +2748,16 @@ impl CelestialSkyState {
         let phase_scale = 0.55 + 0.45 * f64::from(elpis_phase_0_to_1);
         let moonlight_brightness = (f64::from(moonlight_weight) * moon_peak_brightness * phase_scale) as f32;
 
+        // 5. Arctic aurora borealis ribbon palette & drift phase + pinpoint starfield twinkle phase
+        //    wrapped in f64 precision so long sessions stay drift-free (UNVERIFIED host calibration).
+        let (aurora_primary_rgb, aurora_secondary_rgb) = match atmosphere.preset {
+            PandoraSkyPreset::ArcticGlacial => (AURORA_GLACIAL_PRIMARY_RGB, AURORA_GLACIAL_SECONDARY_RGB),
+            PandoraSkyPreset::PandoranHighlands => (AURORA_HIGHLANDS_PRIMARY_RGB, AURORA_HIGHLANDS_SECONDARY_RGB),
+            PandoraSkyPreset::Default => (AURORA_HIGHLANDS_PRIMARY_RGB, AURORA_HIGHLANDS_SECONDARY_RGB),
+        };
+        let aurora_ribbon_phase = wrap_unit_phase_f64(safe_elapsed, 1.0 / 92.0, 0.13);
+        let star_twinkle_phase = wrap_unit_phase_f64(safe_elapsed, 1.0 / 11.5, 0.29);
+
         Self {
             hour: atmosphere.hour,
             period: atmosphere.period,
@@ -2694,6 +2769,14 @@ impl CelestialSkyState {
             cloud_uv_offset_secondary,
             cloud_coverage: atmosphere.cloud_coverage,
             cloud_tint_rgb: atmosphere.cloud_tint_rgb,
+            cloud_brightness: atmosphere.cloud_brightness,
+            sunlit_horizon_glow: atmosphere.sunlit_horizon_glow,
+            aurora_intensity: atmosphere.aurora_intensity,
+            aurora_primary_rgb,
+            aurora_secondary_rgb,
+            aurora_ribbon_phase,
+            star_visibility: atmosphere.star_visibility,
+            star_twinkle_phase,
             helios_dir,
             helios_beacon_pulse,
             helios_beacon_color_rgb,
@@ -2706,6 +2789,98 @@ impl CelestialSkyState {
             moonlight_color_rgb,
             moonlight_brightness,
         }
+    }
+
+    /// Refines this [`CelestialSkyState`] using decoded cooked UE3 Matinee extended parameters
+    /// (`p_EnableAurara`, `SkyColor.Time_of_Day`, `p_CouldBrightness`, `cloud_cap_opacity`, and
+    /// `Sun_spot_brightness`; **UNVERIFIED** host visual calibration):
+    /// - When cooked `enable_aurora` (`p_EnableAurara`) is present:
+    ///   - `<= 1e-4` cleanly suppresses daytime aurora (`aurora_intensity = 0.0`).
+    ///   - `> 1e-4` drives translucent green/violet/cyan aurora ribbons (preserving `Glacial_P`'s
+    ///     signature arctic aurora even when `GLACIAL_INITIAL_CYCLE_FRACTION = 0.2095` sits at
+    ///     cooked `Time_of_Day ~ 125` twilight!).
+    /// - When cooked `sky_time_of_day` indicates deep twilight/night (strip axis around `64.0`),
+    ///   lifts `star_visibility` cleanly into the arctic twilight starfield range and tempers
+    ///   `sunlit_horizon_glow`; in crisp daytime (strip axis around `192.0`), boosts sunlit cloud
+    ///   brightness and horizon scatter glow (matching `SouthernShelf_P`'s bright daytime sky).
+    pub fn with_cooked_extended(&self, ext: &DayNightExtendedSample) -> Self {
+        let mut out = *self;
+
+        let cooked_twilight = ext
+            .base
+            .sky_time_of_day
+            .filter(|v| v.is_finite())
+            .map(sky_strip_axis_twilight_factor);
+
+        if let Some(tw) = cooked_twilight {
+            let day_w = (1.0 - tw).clamp(0.0, 1.0);
+            if tw > 0.35 {
+                let star_floor = match out.preset {
+                    PandoraSkyPreset::ArcticGlacial => 0.78 * tw,
+                    PandoraSkyPreset::PandoranHighlands => 0.62 * tw,
+                    PandoraSkyPreset::Default => 0.65 * tw,
+                };
+                out.star_visibility = out.star_visibility.max(star_floor).clamp(0.0, 1.0);
+                out.sunlit_horizon_glow = (out.sunlit_horizon_glow * day_w).clamp(0.0, 1.0);
+            } else if day_w > 0.65 {
+                // Crisp daytime sky (e.g. SouthernShelf_P at strip axis ~192): suppress stars and
+                // boost sunlit arctic cloud / horizon glow.
+                out.star_visibility = (out.star_visibility * (1.0 - day_w)).clamp(0.0, 1.0);
+                if matches!(out.preset, PandoraSkyPreset::ArcticGlacial) {
+                    out.cloud_brightness = out.cloud_brightness.max(1.38 * day_w);
+                    out.sunlit_horizon_glow = out.sunlit_horizon_glow.max(0.84 * day_w).clamp(0.0, 1.0);
+                }
+            }
+        }
+
+        if let Some(raw_aurora) = ext.enable_aurora.filter(|v| v.is_finite()) {
+            let a = raw_aurora.clamp(0.0, 1.0);
+            if a <= 1e-4 {
+                out.aurora_intensity = 0.0;
+            } else {
+                let biome_gain = match out.preset {
+                    PandoraSkyPreset::ArcticGlacial => 0.92,
+                    PandoraSkyPreset::PandoranHighlands => 0.62,
+                    PandoraSkyPreset::Default => 0.55,
+                };
+                out.aurora_intensity = (a * biome_gain).clamp(0.0, 1.0);
+                if matches!(out.preset, PandoraSkyPreset::ArcticGlacial) {
+                    out.aurora_primary_rgb = AURORA_GLACIAL_PRIMARY_RGB;
+                    out.aurora_secondary_rgb = AURORA_GLACIAL_SECONDARY_RGB;
+                    // Active Glacial aurora accompanies a readable twilight starfield.
+                    out.star_visibility = out.star_visibility.max(a * 0.72).clamp(0.0, 1.0);
+                }
+            }
+        } else if let Some(tw) = cooked_twilight
+            && matches!(out.preset, PandoraSkyPreset::ArcticGlacial)
+            && tw > 0.50
+        {
+            out.aurora_intensity = out.aurora_intensity.max((tw - 0.35) * 1.30).clamp(0.0, 0.90);
+        }
+
+        if let Some(cb) = ext.cloud_brightness.filter(|v| v.is_finite() && *v >= 0.0) {
+            // Cooked `p_CouldBrightness` modulates cloud luminance; preserve crisp sunlit lift in
+            // bright daytime while honoring cooked twilight dimming.
+            let day_scale = cooked_twilight.map_or(1.0, |tw| 1.0 + 0.35 * (1.0 - tw));
+            let cooked_lift = (0.85 + cb * 0.65).clamp(0.35, 1.85) * day_scale;
+            out.cloud_brightness = (0.5 * out.cloud_brightness + 0.5 * cooked_lift).clamp(0.30, 2.0);
+        }
+
+        if let Some(cap) = ext.cloud_cap_opacity.filter(|v| v.is_finite()) {
+            let cap_clamped = cap.clamp(0.0, 1.0);
+            out.cloud_coverage = (out.cloud_coverage * (0.45 + 0.55 * cap_clamped)).clamp(0.0, 1.0);
+        }
+
+        if let Some(spot) = ext.sun_spot_brightness.filter(|v| v.is_finite() && *v >= 0.0) {
+            let spot_norm = (spot / 45.0).clamp(0.0, 1.0);
+            let day_gate = cooked_twilight.map_or(1.0, |tw| (1.0 - tw).clamp(0.0, 1.0));
+            out.sunlit_horizon_glow = out
+                .sunlit_horizon_glow
+                .max(spot_norm * 0.92 * day_gate)
+                .clamp(0.0, 1.0);
+        }
+
+        out
     }
 
     /// Computes the smoothly crossfaded dominant directional light `(dir_toward_light, color_rgb,
@@ -2873,6 +3048,10 @@ pub fn evaluate_pandora_lighting(preset: PandoraSkyPreset, hour_0_to_24: f32) ->
     let fog_density_scale = eval_f(|k| k.fog_density_scale).max(0.05);
     let cloud_coverage = eval_f(|k| k.cloud_coverage).clamp(0.0, 1.0);
     let cloud_tint_rgb = eval_rgb(|k| k.cloud_tint_rgb);
+    let cloud_brightness = eval_f(|k| k.cloud_brightness).clamp(0.25, 2.0);
+    let sunlit_horizon_glow = eval_f(|k| k.sunlit_horizon_glow).clamp(0.0, 1.0);
+    let aurora_intensity = eval_f(|k| k.aurora_intensity).clamp(0.0, 1.0);
+    let star_visibility = eval_f(|k| k.star_visibility).clamp(0.0, 1.0);
 
     PandoraLightingSample {
         hour,
@@ -2894,8 +3073,99 @@ pub fn evaluate_pandora_lighting(preset: PandoraSkyPreset, hour_0_to_24: f32) ->
         fog_density_scale,
         cloud_coverage,
         cloud_tint_rgb,
+        cloud_brightness,
+        sunlit_horizon_glow,
+        aurora_intensity,
+        star_visibility,
         night_factor,
     }
+}
+
+/// Maps a host sky-strip column (`0.0..256.0`, produced by [`sky_time_of_day_to_strip_axis`]) to a
+/// smooth `[0.0, 1.0]` twilight/night factor where `64.0` (`Time_of_Day = 125`, `Glacial_P` deep
+/// arctic twilight) yields `1.0` and `192.0` (`Time_of_Day = 75`/`175`, `SouthernShelf_P` midday)
+/// yields `0.0` (**UNVERIFIED** host calibration).
+pub fn sky_strip_axis_twilight_factor(strip_axis_0_to_256: f32) -> f32 {
+    if !strip_axis_0_to_256.is_finite() {
+        return 0.0;
+    }
+    let wrapped = wrap_f64_period(f64::from(strip_axis_0_to_256), f64::from(SKY_STRIP_TIME_AXIS));
+    // Cosine centered at 64.0 (deep twilight = +1.0) and 192.0 (bright midday = -1.0).
+    let angle = ((wrapped - 64.0) / f64::from(SKY_STRIP_TIME_AXIS)) * std::f64::consts::TAU;
+    let raw = 0.5 + 0.5 * cos_f64(angle);
+    smootherstep_f64(0.18, 0.86, raw) as f32
+}
+
+/// Evaluates the translucent green/cyan + violet arching aurora borealis ribbon RGB radiance at
+/// sky-dome direction `(azimuth_rad, elevation_rad)` from `state` (**UNVERIFIED** host visual
+/// approximation calibrated to `Glacial_P`'s arching sky ribbons).
+///
+/// Returns `[0.0, 0.0, 0.0]` whenever `aurora_intensity <= 1e-4`, below horizon (`elevation <= 0.06`),
+/// or for non-finite inputs.
+pub fn evaluate_glacial_aurora_ribbon(
+    azimuth_rad: f32,
+    elevation_rad: f32,
+    state: &CelestialSkyState,
+) -> [f32; 3] {
+    if !azimuth_rad.is_finite()
+        || !elevation_rad.is_finite()
+        || !state.aurora_intensity.is_finite()
+        || state.aurora_intensity <= 1e-4
+    {
+        return [0.0, 0.0, 0.0];
+    }
+    let el = f64::from(elevation_rad);
+    if el <= 0.06 || el >= 1.48 {
+        return [0.0, 0.0, 0.0];
+    }
+    let az = f64::from(azimuth_rad);
+    let phase = f64::from(state.aurora_ribbon_phase) * std::f64::consts::TAU;
+
+    // Primary arching emerald-green/cyan curtain meandering across the upper arctic sky dome.
+    let arch_el_1 = 0.44 + 0.14 * sin_f64(az * 1.85 + phase) + 0.06 * cos_f64(az * 3.6 - phase * 1.4);
+    let d1 = el - arch_el_1;
+    // Asymmetric vertical curtain: crisp luminous lower edge fading upward into a soft veil.
+    let width1 = if d1 >= 0.0 { 0.18 } else { 0.055 };
+    let curtain1 = exp_f64(-(d1 * d1) / (width1 * width1));
+    let ripple1 = 0.65 + 0.35 * sin_f64(az * 7.0 + phase * 2.0 + sin_f64(az * 2.5));
+
+    // Secondary higher violet-cyan ribbon arcing slightly offset from the primary green curtain.
+    let arch_el_2 = 0.62 + 0.12 * cos_f64(az * 1.45 - phase * 0.8 + 0.9) + 0.05 * sin_f64(az * 4.1 + phase);
+    let d2 = el - arch_el_2;
+    let width2 = if d2 >= 0.0 { 0.16 } else { 0.065 };
+    let curtain2 = exp_f64(-(d2 * d2) / (width2 * width2)) * 0.72;
+    let ripple2 = 0.60 + 0.40 * cos_f64(az * 5.5 - phase * 1.7);
+
+    let horizon_gate = smootherstep_f64(0.08, 0.24, el) * smootherstep_f64(1.42, 1.05, el);
+    let intensity = f64::from(state.aurora_intensity.clamp(0.0, 1.0)) * horizon_gate;
+    let w1 = curtain1 * ripple1 * intensity;
+    let w2 = (curtain2 * ripple2 + curtain1 * smootherstep_f64(0.03, 0.22, d1) * 0.42) * intensity;
+
+    let p = state.aurora_primary_rgb;
+    let s = state.aurora_secondary_rgb;
+    [
+        (f64::from(p[0].max(0.0)) * w1 + f64::from(s[0].max(0.0)) * w2) as f32,
+        (f64::from(p[1].max(0.0)) * w1 + f64::from(s[1].max(0.0)) * w2) as f32,
+        (f64::from(p[2].max(0.0)) * w1 + f64::from(s[2].max(0.0)) * w2) as f32,
+    ]
+}
+
+/// Evaluates the horizon-faded pinpoint starfield density (`0.0..=1.0`) at sky elevation
+/// `elevation_rad` from `state` (**UNVERIFIED** host visual approximation).
+pub fn evaluate_sky_star_density(elevation_rad: f32, state: &CelestialSkyState) -> f32 {
+    if !elevation_rad.is_finite() || !state.star_visibility.is_finite() || state.star_visibility <= 1e-4
+    {
+        return 0.0;
+    }
+    let el = f64::from(elevation_rad);
+    if el <= 0.04 {
+        return 0.0;
+    }
+    let horizon_clear = smootherstep_f64(0.05, 0.36, el);
+    // Keep stars subtly visible through thin arctic clouds while attenuating under heavy overcast.
+    let cloud_atten = 1.0 - 0.55 * f64::from(state.cloud_coverage.clamp(0.0, 1.0));
+    (f64::from(state.star_visibility.clamp(0.0, 1.0)) * horizon_clear * cloud_atten).clamp(0.0, 1.0)
+        as f32
 }
 
 /// Evaluates [`evaluate_pandora_lighting`] using [`PandoraSkyPreset::for_map`] (**UNVERIFIED**).
@@ -3175,6 +3445,10 @@ struct PandoraPeriodKeyframe {
     fog_density_scale: f32,
     cloud_coverage: f32,
     cloud_tint_rgb: [f32; 3],
+    cloud_brightness: f32,
+    sunlit_horizon_glow: f32,
+    aurora_intensity: f32,
+    star_visibility: f32,
 }
 
 fn eval_period_table_scalar(
@@ -3212,7 +3486,8 @@ fn preset_keyframes(preset: PandoraSkyPreset) -> &'static [PandoraPeriodKeyframe
 }
 
 /// Crisp icy-blue arctic day/night curve keyframes for `Glacial_P` / `SouthernShelf_P` / `Ice_P`
-/// (invented artistic host curves; **UNVERIFIED**).
+/// with enhanced sunlit daytime cloud/horizon glow (`SouthernShelf_P`) and twilight/night emerald-
+/// violet aurora + starfield (`Glacial_P`; invented artistic host curves; **UNVERIFIED**).
 const ARCTIC_GLACIAL_KEYFRAMES: [PandoraPeriodKeyframe; 7] = [
     PandoraPeriodKeyframe {
         hour: 0.0,
@@ -3228,6 +3503,10 @@ const ARCTIC_GLACIAL_KEYFRAMES: [PandoraPeriodKeyframe; 7] = [
         fog_density_scale: 1.18,
         cloud_coverage: 0.28,
         cloud_tint_rgb: [0.18, 0.30, 0.56],
+        cloud_brightness: 0.52,
+        sunlit_horizon_glow: 0.0,
+        aurora_intensity: 0.84,
+        star_visibility: 0.95,
     },
     PandoraPeriodKeyframe {
         hour: 4.5,
@@ -3243,6 +3522,10 @@ const ARCTIC_GLACIAL_KEYFRAMES: [PandoraPeriodKeyframe; 7] = [
         fog_density_scale: 1.22,
         cloud_coverage: 0.36,
         cloud_tint_rgb: [0.32, 0.46, 0.72],
+        cloud_brightness: 0.72,
+        sunlit_horizon_glow: 0.18,
+        aurora_intensity: 0.56,
+        star_visibility: 0.58,
     },
     PandoraPeriodKeyframe {
         hour: 6.5,
@@ -3253,11 +3536,15 @@ const ARCTIC_GLACIAL_KEYFRAMES: [PandoraPeriodKeyframe; 7] = [
         sky_lower_color: [0.16, 0.28, 0.48],
         sky_lower_brightness: 0.32,
         sky_zenith_tint: [0.16, 0.36, 0.70],
-        sky_horizon_tint: [0.58, 0.68, 0.86],
+        sky_horizon_tint: [0.66, 0.76, 0.92],
         fog_color_tint: [0.42, 0.58, 0.82],
         fog_density_scale: 1.08,
-        cloud_coverage: 0.46,
-        cloud_tint_rgb: [0.68, 0.76, 0.90],
+        cloud_coverage: 0.52,
+        cloud_tint_rgb: [0.78, 0.85, 0.96],
+        cloud_brightness: 1.12,
+        sunlit_horizon_glow: 0.58,
+        aurora_intensity: 0.0,
+        star_visibility: 0.0,
     },
     PandoraPeriodKeyframe {
         hour: 12.0,
@@ -3268,11 +3555,15 @@ const ARCTIC_GLACIAL_KEYFRAMES: [PandoraPeriodKeyframe; 7] = [
         sky_lower_color: [0.24, 0.38, 0.56],
         sky_lower_brightness: 0.36,
         sky_zenith_tint: [0.22, 0.48, 0.88],
-        sky_horizon_tint: [0.68, 0.82, 0.98],
+        sky_horizon_tint: [0.82, 0.91, 1.00],
         fog_color_tint: [0.58, 0.74, 0.94],
         fog_density_scale: 0.88,
-        cloud_coverage: 0.56,
-        cloud_tint_rgb: [0.88, 0.94, 1.00],
+        cloud_coverage: 0.64,
+        cloud_tint_rgb: [0.98, 0.99, 1.02],
+        cloud_brightness: 1.42,
+        sunlit_horizon_glow: 0.88,
+        aurora_intensity: 0.0,
+        star_visibility: 0.0,
     },
     PandoraPeriodKeyframe {
         hour: 17.0,
@@ -3283,11 +3574,15 @@ const ARCTIC_GLACIAL_KEYFRAMES: [PandoraPeriodKeyframe; 7] = [
         sky_lower_color: [0.18, 0.30, 0.50],
         sky_lower_brightness: 0.32,
         sky_zenith_tint: [0.16, 0.36, 0.72],
-        sky_horizon_tint: [0.56, 0.66, 0.84],
+        sky_horizon_tint: [0.64, 0.74, 0.90],
         fog_color_tint: [0.42, 0.58, 0.82],
         fog_density_scale: 1.00,
-        cloud_coverage: 0.48,
-        cloud_tint_rgb: [0.74, 0.80, 0.92],
+        cloud_coverage: 0.52,
+        cloud_tint_rgb: [0.82, 0.88, 0.96],
+        cloud_brightness: 1.18,
+        sunlit_horizon_glow: 0.62,
+        aurora_intensity: 0.0,
+        star_visibility: 0.0,
     },
     PandoraPeriodKeyframe {
         hour: 19.0,
@@ -3303,6 +3598,10 @@ const ARCTIC_GLACIAL_KEYFRAMES: [PandoraPeriodKeyframe; 7] = [
         fog_density_scale: 1.12,
         cloud_coverage: 0.38,
         cloud_tint_rgb: [0.44, 0.56, 0.82],
+        cloud_brightness: 0.78,
+        sunlit_horizon_glow: 0.24,
+        aurora_intensity: 0.28,
+        star_visibility: 0.22,
     },
     PandoraPeriodKeyframe {
         hour: 21.25,
@@ -3318,6 +3617,10 @@ const ARCTIC_GLACIAL_KEYFRAMES: [PandoraPeriodKeyframe; 7] = [
         fog_density_scale: 1.16,
         cloud_coverage: 0.30,
         cloud_tint_rgb: [0.18, 0.38, 0.72],
+        cloud_brightness: 0.58,
+        sunlit_horizon_glow: 0.04,
+        aurora_intensity: 0.88,
+        star_visibility: 0.78,
     },
 ];
 
@@ -3338,6 +3641,10 @@ const PANDORAN_HIGHLANDS_KEYFRAMES: [PandoraPeriodKeyframe; 7] = [
         fog_density_scale: 1.14,
         cloud_coverage: 0.30,
         cloud_tint_rgb: [0.20, 0.24, 0.40],
+        cloud_brightness: 0.50,
+        sunlit_horizon_glow: 0.0,
+        aurora_intensity: 0.18,
+        star_visibility: 0.86,
     },
     PandoraPeriodKeyframe {
         hour: 4.5,
@@ -3353,6 +3660,10 @@ const PANDORAN_HIGHLANDS_KEYFRAMES: [PandoraPeriodKeyframe; 7] = [
         fog_density_scale: 1.20,
         cloud_coverage: 0.40,
         cloud_tint_rgb: [0.44, 0.38, 0.52],
+        cloud_brightness: 0.70,
+        sunlit_horizon_glow: 0.16,
+        aurora_intensity: 0.08,
+        star_visibility: 0.46,
     },
     PandoraPeriodKeyframe {
         hour: 6.5,
@@ -3368,6 +3679,10 @@ const PANDORAN_HIGHLANDS_KEYFRAMES: [PandoraPeriodKeyframe; 7] = [
         fog_density_scale: 1.06,
         cloud_coverage: 0.50,
         cloud_tint_rgb: [0.94, 0.70, 0.48],
+        cloud_brightness: 1.05,
+        sunlit_horizon_glow: 0.48,
+        aurora_intensity: 0.0,
+        star_visibility: 0.0,
     },
     PandoraPeriodKeyframe {
         hour: 12.0,
@@ -3383,6 +3698,10 @@ const PANDORAN_HIGHLANDS_KEYFRAMES: [PandoraPeriodKeyframe; 7] = [
         fog_density_scale: 0.85,
         cloud_coverage: 0.62,
         cloud_tint_rgb: [0.96, 0.94, 0.90],
+        cloud_brightness: 1.22,
+        sunlit_horizon_glow: 0.62,
+        aurora_intensity: 0.0,
+        star_visibility: 0.0,
     },
     PandoraPeriodKeyframe {
         hour: 17.0,
@@ -3398,6 +3717,10 @@ const PANDORAN_HIGHLANDS_KEYFRAMES: [PandoraPeriodKeyframe; 7] = [
         fog_density_scale: 0.98,
         cloud_coverage: 0.58,
         cloud_tint_rgb: [0.98, 0.72, 0.40],
+        cloud_brightness: 1.10,
+        sunlit_horizon_glow: 0.54,
+        aurora_intensity: 0.0,
+        star_visibility: 0.0,
     },
     PandoraPeriodKeyframe {
         hour: 19.0,
@@ -3413,6 +3736,10 @@ const PANDORAN_HIGHLANDS_KEYFRAMES: [PandoraPeriodKeyframe; 7] = [
         fog_density_scale: 1.08,
         cloud_coverage: 0.48,
         cloud_tint_rgb: [0.94, 0.48, 0.28],
+        cloud_brightness: 0.82,
+        sunlit_horizon_glow: 0.26,
+        aurora_intensity: 0.0,
+        star_visibility: 0.14,
     },
     PandoraPeriodKeyframe {
         hour: 21.25,
@@ -3428,6 +3755,10 @@ const PANDORAN_HIGHLANDS_KEYFRAMES: [PandoraPeriodKeyframe; 7] = [
         fog_density_scale: 1.12,
         cloud_coverage: 0.36,
         cloud_tint_rgb: [0.42, 0.30, 0.44],
+        cloud_brightness: 0.56,
+        sunlit_horizon_glow: 0.04,
+        aurora_intensity: 0.10,
+        star_visibility: 0.54,
     },
 ];
 
@@ -3448,6 +3779,10 @@ const DEFAULT_PANDORA_KEYFRAMES: [PandoraPeriodKeyframe; 7] = [
         fog_density_scale: 1.10,
         cloud_coverage: 0.24,
         cloud_tint_rgb: [0.18, 0.22, 0.36],
+        cloud_brightness: 0.48,
+        sunlit_horizon_glow: 0.0,
+        aurora_intensity: 0.0,
+        star_visibility: 0.88,
     },
     PandoraPeriodKeyframe {
         hour: 4.5,
@@ -3463,6 +3798,10 @@ const DEFAULT_PANDORA_KEYFRAMES: [PandoraPeriodKeyframe; 7] = [
         fog_density_scale: 1.16,
         cloud_coverage: 0.32,
         cloud_tint_rgb: [0.42, 0.38, 0.48],
+        cloud_brightness: 0.68,
+        sunlit_horizon_glow: 0.14,
+        aurora_intensity: 0.0,
+        star_visibility: 0.48,
     },
     PandoraPeriodKeyframe {
         hour: 6.5,
@@ -3478,6 +3817,10 @@ const DEFAULT_PANDORA_KEYFRAMES: [PandoraPeriodKeyframe; 7] = [
         fog_density_scale: 1.04,
         cloud_coverage: 0.40,
         cloud_tint_rgb: [0.90, 0.72, 0.50],
+        cloud_brightness: 1.02,
+        sunlit_horizon_glow: 0.44,
+        aurora_intensity: 0.0,
+        star_visibility: 0.0,
     },
     PandoraPeriodKeyframe {
         hour: 12.0,
@@ -3493,6 +3836,10 @@ const DEFAULT_PANDORA_KEYFRAMES: [PandoraPeriodKeyframe; 7] = [
         fog_density_scale: 0.86,
         cloud_coverage: 0.48,
         cloud_tint_rgb: [0.94, 0.92, 0.86],
+        cloud_brightness: 1.15,
+        sunlit_horizon_glow: 0.55,
+        aurora_intensity: 0.0,
+        star_visibility: 0.0,
     },
     PandoraPeriodKeyframe {
         hour: 17.0,
@@ -3508,6 +3855,10 @@ const DEFAULT_PANDORA_KEYFRAMES: [PandoraPeriodKeyframe; 7] = [
         fog_density_scale: 0.96,
         cloud_coverage: 0.44,
         cloud_tint_rgb: [0.94, 0.72, 0.44],
+        cloud_brightness: 1.04,
+        sunlit_horizon_glow: 0.48,
+        aurora_intensity: 0.0,
+        star_visibility: 0.0,
     },
     PandoraPeriodKeyframe {
         hour: 19.0,
@@ -3523,6 +3874,10 @@ const DEFAULT_PANDORA_KEYFRAMES: [PandoraPeriodKeyframe; 7] = [
         fog_density_scale: 1.06,
         cloud_coverage: 0.36,
         cloud_tint_rgb: [0.88, 0.50, 0.32],
+        cloud_brightness: 0.78,
+        sunlit_horizon_glow: 0.22,
+        aurora_intensity: 0.0,
+        star_visibility: 0.16,
     },
     PandoraPeriodKeyframe {
         hour: 21.25,
@@ -3538,6 +3893,10 @@ const DEFAULT_PANDORA_KEYFRAMES: [PandoraPeriodKeyframe; 7] = [
         fog_density_scale: 1.10,
         cloud_coverage: 0.28,
         cloud_tint_rgb: [0.38, 0.30, 0.44],
+        cloud_brightness: 0.54,
+        sunlit_horizon_glow: 0.03,
+        aurora_intensity: 0.0,
+        star_visibility: 0.56,
     },
 ];
 
@@ -5294,5 +5653,186 @@ mod tests {
         assert!(ext.enable_aurora.is_some());
         let ext_mid = cycle.sample_extended_at(&ext, 5.0);
         assert!((ext_mid.enable_aurora.unwrap() - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn w6_8_glacial_aurora_and_starfield_vs_southern_shelf_sunlit_cloud_sky_evaluation() {
+        // 1. Glacial_P arctic twilight (21.25h) & midnight (0.0h) exhibit vivid green/cyan/violet
+        //    aurora borealis ribbons + crisp pinpoint stars, whereas SouthernShelf_P daytime
+        //    (12.0h) exhibits lifted sunlit clouds, luminous horizon glow, and zero aurora/stars.
+        let glacial_twilight = CelestialSkyState::evaluate_for_map("Glacial_P", 21.25, 18.0);
+        let glacial_night = CelestialSkyState::evaluate_for_map("Glacial_P", 0.0, 18.0);
+        let southern_day = CelestialSkyState::evaluate_for_map("SouthernShelf_P", 12.0, 18.0);
+
+        assert!(
+            glacial_twilight.aurora_intensity >= 0.80 && glacial_night.aurora_intensity >= 0.80,
+            "Glacial twilight/night must drive strong aurora ribbons: twi={:?} night={:?}",
+            glacial_twilight.aurora_intensity,
+            glacial_night.aurora_intensity
+        );
+        assert!(
+            glacial_twilight.star_visibility >= 0.70 && glacial_night.star_visibility >= 0.90,
+            "Glacial twilight/night must expose pinpoint starfield: twi={:?} night={:?}",
+            glacial_twilight.star_visibility,
+            glacial_night.star_visibility
+        );
+        assert_eq!(glacial_twilight.aurora_primary_rgb, AURORA_GLACIAL_PRIMARY_RGB);
+        assert_eq!(glacial_twilight.aurora_secondary_rgb, AURORA_GLACIAL_SECONDARY_RGB);
+        assert!(
+            glacial_twilight.aurora_primary_rgb[1] > glacial_twilight.aurora_primary_rgb[0] * 3.0,
+            "primary Glacial aurora must carry translucent emerald-cyan tint: {:?}",
+            glacial_twilight.aurora_primary_rgb
+        );
+        assert!(
+            glacial_twilight.aurora_secondary_rgb[2] > glacial_twilight.aurora_secondary_rgb[1] * 2.0,
+            "secondary Glacial aurora must carry violet-cyan accent: {:?}",
+            glacial_twilight.aurora_secondary_rgb
+        );
+
+        // SouthernShelf_P sunlit midday sky: brighter sunlit clouds & horizon glow, zero aurora/stars.
+        assert_eq!(southern_day.aurora_intensity, 0.0);
+        assert_eq!(southern_day.star_visibility, 0.0);
+        assert!(
+            southern_day.cloud_brightness >= 1.35 && southern_day.sunlit_horizon_glow >= 0.80,
+            "SouthernShelf daytime must lift sunlit cloud & horizon glow: bright={:?} glow={:?}",
+            southern_day.cloud_brightness,
+            southern_day.sunlit_horizon_glow
+        );
+        assert!(
+            southern_day.cloud_tint_rgb[0] >= 0.95
+                && southern_day.cloud_tint_rgb[1] >= 0.95
+                && southern_day.sky_horizon_tint[0] >= 0.80,
+            "SouthernShelf daytime horizon and clouds must stay luminous: cloud={:?} horizon={:?}",
+            southern_day.cloud_tint_rgb,
+            southern_day.sky_horizon_tint
+        );
+        // Stronger sunlit cloud/horizon glow than temperate highlands fallback.
+        let highlands_day = CelestialSkyState::evaluate_for_map("Sanctuary_P", 12.0, 18.0);
+        assert!(southern_day.cloud_brightness > highlands_day.cloud_brightness);
+        assert!(southern_day.sunlit_horizon_glow > highlands_day.sunlit_horizon_glow);
+
+        // 2. Aurora ribbon & starfield spatial evaluators: active in upper twilight sky, exact 0
+        //    below horizon and in daytime, safe on NaN/Inf.
+        let mut peak_green = 0.0f32;
+        let mut peak_violet = 0.0f32;
+        for step in 0..16 {
+            let az = (step as f32) * 0.39;
+            let mid_arch = evaluate_glacial_aurora_ribbon(az, 0.46, &glacial_twilight);
+            let upper_arch = evaluate_glacial_aurora_ribbon(az, 0.64, &glacial_twilight);
+            peak_green = peak_green.max(mid_arch[1]);
+            peak_violet = peak_violet.max(upper_arch[2]);
+            assert!(mid_arch.iter().all(|c| c.is_finite() && *c >= 0.0));
+        }
+        assert!(peak_green > 0.45 && peak_violet > 0.35, "aurora arches must glow green={peak_green:?} violet={peak_violet:?}");
+        assert_eq!(evaluate_glacial_aurora_ribbon(0.5, -0.1, &glacial_twilight), [0.0, 0.0, 0.0]);
+        assert_eq!(evaluate_glacial_aurora_ribbon(0.5, 0.5, &southern_day), [0.0, 0.0, 0.0]);
+        assert_eq!(evaluate_glacial_aurora_ribbon(f32::NAN, 0.5, &glacial_twilight), [0.0, 0.0, 0.0]);
+
+        let star_zenith = evaluate_sky_star_density(1.1, &glacial_twilight);
+        let star_horizon = evaluate_sky_star_density(0.02, &glacial_twilight);
+        assert!(star_zenith > 0.50 && star_horizon == 0.0, "zenith={star_zenith:?} horizon={star_horizon:?}");
+        assert_eq!(evaluate_sky_star_density(1.1, &southern_day), 0.0);
+        assert_eq!(evaluate_sky_star_density(f32::INFINITY, &glacial_twilight), 0.0);
+
+        // 3. Cooked `p_EnableAurara` + `SkyColor.Time_of_Day` wiring on a synthetic 200 s cycle:
+        //    even at GLACIAL_INITIAL_CYCLE_FRACTION (t = 41.90 s), cooked `Time_of_Day = 125`
+        //    (strip axis 64.0) + `p_EnableAurara = 1.0` activate aurora & starfield cleanly, while
+        //    SouthernShelf daytime (`t = 0.0`, `Time_of_Day = 75`, `p_EnableAurara = 0.0`) disables
+        //    aurora & stars and keeps bright sunlit clouds!
+        let cycle = DayNightCycle {
+            duration: 200.0,
+            sun_color: None,
+            sun_brightness: None,
+            sky_upper_color: None,
+            sky_upper_brightness: None,
+            sky_lower_color: None,
+            sky_lower_brightness: None,
+            fog_color: None,
+            fog_density: None,
+            fog_brightness: None,
+            fog_start: None,
+            fog_height: None,
+            sky_time_of_day: Some(FloatCurve {
+                points: vec![
+                    FloatKeyframe { time: 0.0, value: 75.0 },
+                    FloatKeyframe { time: 41.9, value: 125.0 },
+                    FloatKeyframe { time: 200.0, value: 175.0 },
+                ],
+            }),
+        };
+        let ext = DayNightExtendedCurves {
+            enable_aurora: Some(FloatCurve {
+                points: vec![
+                    FloatKeyframe { time: 0.0, value: 0.0 },
+                    FloatKeyframe { time: 41.9, value: 1.0 },
+                    FloatKeyframe { time: 200.0, value: 0.0 },
+                ],
+            }),
+            cloud_brightness: Some(FloatCurve {
+                points: vec![
+                    FloatKeyframe { time: 0.0, value: 0.9 },
+                    FloatKeyframe { time: 41.9, value: 0.25 },
+                    FloatKeyframe { time: 200.0, value: 0.9 },
+                ],
+            }),
+            cloud_cap_opacity: Some(FloatCurve {
+                points: vec![
+                    FloatKeyframe { time: 0.0, value: 1.0 },
+                    FloatKeyframe { time: 41.9, value: 0.4 },
+                    FloatKeyframe { time: 200.0, value: 1.0 },
+                ],
+            }),
+            sun_spot_brightness: Some(FloatCurve {
+                points: vec![
+                    FloatKeyframe { time: 0.0, value: 45.0 },
+                    FloatKeyframe { time: 41.9, value: 2.0 },
+                    FloatKeyframe { time: 200.0, value: 45.0 },
+                ],
+            }),
+            ..Default::default()
+        };
+
+        assert!((sky_strip_axis_twilight_factor(64.0) - 1.0).abs() < 1e-4);
+        assert!(sky_strip_axis_twilight_factor(192.0) < 1e-4);
+        assert_eq!(sky_strip_axis_twilight_factor(f32::NAN), 0.0);
+
+        let (ext_glac, _, sky_glac) = cycle.sample_celestial_extended_at(
+            &ext,
+            PandoraSkyPreset::ArcticGlacial,
+            cycle.initial_time_for_map("Glacial_P"),
+            100_000.0,
+        );
+        assert!((ext_glac.enable_aurora.unwrap() - 1.0).abs() < 1e-4);
+        assert!(
+            sky_glac.aurora_intensity >= 0.85 && sky_glac.star_visibility >= 0.70,
+            "Glacial opening twilight with cooked p_EnableAurara=1 must activate aurora & stars: {sky_glac:?}"
+        );
+        assert!((0.0..1.0).contains(&sky_glac.aurora_ribbon_phase));
+        assert!((0.0..1.0).contains(&sky_glac.star_twinkle_phase));
+
+        let (ext_ss, _, sky_ss) = cycle.sample_celestial_extended_at(
+            &ext,
+            PandoraSkyPreset::ArcticGlacial,
+            cycle.initial_time_for_map("SouthernShelf_P"),
+            100_000.0,
+        );
+        assert_eq!(ext_ss.enable_aurora, Some(0.0));
+        assert_eq!(sky_ss.aurora_intensity, 0.0);
+        assert_eq!(sky_ss.star_visibility, 0.0);
+        assert!(
+            sky_ss.cloud_brightness >= 1.40 && sky_ss.sunlit_horizon_glow >= 0.85,
+            "SouthernShelf daytime must keep bright sunlit cloud & horizon glow: {sky_ss:?}"
+        );
+
+        // 4. C0/C1 continuity across midnight for new aurora/star/cloud fields.
+        let before = evaluate_pandora_lighting(PandoraSkyPreset::ArcticGlacial, 23.99);
+        let zero = evaluate_pandora_lighting(PandoraSkyPreset::ArcticGlacial, 0.0);
+        let after = evaluate_pandora_lighting(PandoraSkyPreset::ArcticGlacial, 0.01);
+        assert!((before.aurora_intensity - zero.aurora_intensity).abs() < 0.01);
+        assert!((zero.aurora_intensity - after.aurora_intensity).abs() < 0.01);
+        assert!((before.star_visibility - zero.star_visibility).abs() < 0.01);
+        assert!((zero.star_visibility - after.star_visibility).abs() < 0.01);
+        assert!((before.cloud_brightness - zero.cloud_brightness).abs() < 0.01);
+        assert!((zero.cloud_brightness - after.cloud_brightness).abs() < 0.01);
     }
 }
