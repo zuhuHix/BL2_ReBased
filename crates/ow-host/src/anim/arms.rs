@@ -78,23 +78,26 @@ pub const ARMS_NEAR: f32 = 1.0;
 /// the rest dropped. Not the simulation's limit (`crate::play::MAX_STEPS_PER_FRAME`, 8): see the module notes.
 pub const MAX_POSE_STEPS: u32 = 240;
 
-/// Live-confirmed (`ORACLE-LIVE-2` `sprint_viewmodel_truth.json`) vertical first-person foreground FOV
-/// (`WeaponTypeDefinition.FirstPersonMeshFOV` / `GetFOVAngleForeground() = 45.0°` VFOV, `72.7344°` 16:9 HFOV).
+/// Cooked & live-confirmed `FirstPersonMeshFOV` (`GetFOVAngleForeground() = 45.0°`).
 ///
 /// In running `Borderlands2.exe`, world FOV widens during sprint (`58.7155° -> 76.7834°` VFOV / `90.0° -> 109.26°`
-/// HFOV), while foreground arms & weapon projection stays STRICTLY LOCKED at `45.0°` VFOV so `L_Clav`, `R_Clav`,
-/// `L_Upperarm`, and `R_Upperarm` remain `33–209 px` below the `720 px` bottom screen edge.
+/// HFOV), while foreground arms & weapon projection stays STRICTLY LOCKED at `45.0°` so `L_Clav`, `R_Clav`,
+/// `L_Upperarm`, and `R_Upperarm` stay well below the `720 px` bottom screen edge.
+/// Note on horizontal vs vertical convention (**UNVERIFIED** direct projection-matrix read): `ORACLE-LIVE-2`
+/// `sprint_viewmodel_truth.json` logged `GetFOVAngleForeground = 45.0` alongside a derived `fg_hfov_16x9_deg`
+/// assuming vertical FOV, whereas live BL2 framing (`ref_pistol_hip_baseline.png` / `ref_pistol_sprint.png`) and
+/// Wave 5 match treating `45.0°` as **horizontal** FOV (`26.2313°` 16:9 VFOV via `vertical_fov_deg_for_render`) so
+/// the pistol fills the lower-right cleanly with zero forearm or left-shoulder cap on screen.
 pub const FIRST_PERSON_MESH_VFOV_DEG: f32 = 45.0;
-/// Default first-person foreground vertical FOV (`WeaponTypeDefinition.FirstPersonMeshFOV`) for Pistol,
-/// Shotgun, and Assault Rifle in degrees (confirmed live as `45.0°` VFOV / `72.7344°` 16:9 HFOV in
-/// `ORACLE-LIVE-2` `sprint_viewmodel_truth.json`; `docs/verification/WEAPON_VISUALS.md` section 10,
-/// `docs/verification/NATIVE_WEAPON_VISUALS.md` section 4).
+/// Default first-person foreground horizontal `FirstPersonMeshFOV` (`45.0°` HFOV -> `26.2313°` 16:9 VFOV) for
+/// Pistol, Shotgun, and Assault Rifle in degrees (`docs/verification/WEAPON_VISUALS.md` section 10,
+/// `docs/verification/NATIVE_WEAPON_VISUALS.md` section 4; HFOV-vs-VFOV projection matrix **UNVERIFIED** live).
 pub const DEFAULT_FOREGROUND_FOV_DEG: f32 = FIRST_PERSON_MESH_VFOV_DEG;
 /// Cooked first-person `FirstPersonMeshFOV` for SMGs in degrees (`docs/verification/WEAPON_VISUALS.md` section 10;
-/// live SMG VFOV confirmation **UNVERIFIED**).
+/// live SMG confirmation **UNVERIFIED**).
 pub const SMG_FOREGROUND_FOV_DEG: f32 = 50.0;
 /// Cooked `GlobalsDefinition.UnarmedFirstPersonFOV` in degrees
-/// (`docs/verification/NATIVE_WEAPON_VISUALS.md` section 4; live VFOV confirmation **UNVERIFIED**).
+/// (`docs/verification/NATIVE_WEAPON_VISUALS.md` section 4; live confirmation **UNVERIFIED**).
 pub const UNARMED_FOREGROUND_FOV_DEG: f32 = 60.0;
 /// Offset of Maya's `Hands_Siren` `Camera` bone from the arms origin in the idle clip `[forward, right, up]` uu
 /// (`docs/verification/WEAPON_VISUALS.md` section 10). Because [`Arms::placement`] pins the `Camera` bone to the eye,
@@ -166,18 +169,18 @@ pub const fn foreground_fov_for_stance(family: WeaponFamily, unarmed: bool) -> f
     }
 }
 
-/// Canonical foreground viewmodel **vertical** FOV in degrees (`ORACLE-LIVE-2` `sprint_viewmodel_truth.json`):
-/// - Strictly locked at [`FIRST_PERSON_MESH_VFOV_DEG`] (`45.0°` VFOV / `72.7344°` 16:9 HFOV) during hipfire AND
-///   sprint, NEVER inheriting world sprint FOV kick (`58.7155° -> 76.7834°` VFOV).
-/// - Only narrows linearly toward `zoomed_vfov` during ADS (`ads_blend > 0.0`) when `zoomed_vfov` is finite and
-///   narrower than [`FIRST_PERSON_MESH_VFOV_DEG`] (ADS foreground narrowing behaviour **UNVERIFIED** live).
+/// Canonical foreground viewmodel `FirstPersonMeshFOV` in degrees (rendered as horizontal FOV via
+/// [`viewmodel_projection_matrix_hfov`] -> `26.2313°` 16:9 VFOV):
+/// - Strictly locked at `45.0°` during hipfire AND sprint, NEVER inheriting world sprint FOV kick.
+/// - Only narrows linearly toward `zoomed_fov` during ADS (`ads_blend > 0.0`) when `zoomed_fov` is finite and
+///   narrower than `45.0°` (ADS foreground narrowing behaviour **UNVERIFIED** live).
 pub fn foreground_viewmodel_vfov_deg(ads_blend: f32, zoomed_vfov: Option<f32>) -> f32 {
     foreground_viewmodel_vfov_from_base(FIRST_PERSON_MESH_VFOV_DEG, ads_blend, zoomed_vfov)
 }
 
 /// Stance-aware variant of [`foreground_viewmodel_vfov_deg`] anchored at [`foreground_fov_for_stance`] (`45.0°`
 /// Pistol/Shotgun/AR/Sniper/Launcher, `50.0°` SMG, `60.0°` Unarmed), never widening on sprint and only narrowing
-/// during ADS if `zoomed_vfov < base_vfov`.
+/// during ADS if `zoomed_vfov < base`.
 pub fn foreground_viewmodel_vfov_deg_for_stance(
     family: WeaponFamily,
     unarmed: bool,
@@ -214,18 +217,32 @@ fn foreground_viewmodel_vfov_from_base(base_vfov: f32, ads_blend: f32, zoomed_vf
     }
 }
 
-/// Builds the foreground viewmodel reverse-Z infinite-far projection [`Mat4`] from BL2's horizontal
-/// `FirstPersonMeshFOV` (`fov_deg`, e.g. `45.0°` HFOV -> `26.25°` VFOV at 16:9, matching Wave 5's
-/// `view_projection_fov_render` and live BL2 `ref_pistol_hip_baseline.png` / `ref_pistol_sprint.png`
-/// framing with zero visible forearm/shoulder) using the [`ARMS_NEAR`] (`1.0 uu`) near plane.
+/// Builds a foreground reverse-Z infinite-far projection [`Mat4`] using an explicit **vertical** FOV
+/// (`vfov_deg`, `10.0..=120.0`) with the [`ARMS_NEAR`] (`1.0 uu`) near plane.
 ///
-/// Returns `None` for zero viewport dimensions or non-finite `fov_deg`.
-pub fn viewmodel_projection_matrix(size: (u32, u32), fov_deg: f32) -> Option<Mat4> {
-    if size.0 == 0 || size.1 == 0 || !fov_deg.is_finite() {
+/// Returns `None` for zero viewport dimensions or non-finite `vfov_deg`.
+pub fn viewmodel_projection_matrix(size: (u32, u32), vfov_deg: f32) -> Option<Mat4> {
+    if size.0 == 0 || size.1 == 0 || !vfov_deg.is_finite() {
         return None;
     }
     let aspect = size.0 as f32 / size.1 as f32;
-    let clamped_hfov = f64::from(fov_deg.clamp(10.0, 120.0));
+    let clamped_vfov = vfov_deg.clamp(10.0, 120.0);
+    crate::frame::perspective_reverse_z_infinite(clamped_vfov, aspect, ARMS_NEAR)
+}
+
+/// Builds the foreground viewmodel reverse-Z infinite-far projection [`Mat4`] from a **horizontal**
+/// `FirstPersonMeshFOV` (`hfov_deg`, e.g. `45.0°` HFOV -> `26.2313°` VFOV at 16:9 via
+/// `crate::play::vertical_fov_deg_for_render`, matching Wave 5 and live BL2 `ref_pistol_hip_baseline.png` /
+/// `ref_pistol_sprint.png` framing with zero visible forearm/shoulder; direct projection matrix **UNVERIFIED**)
+/// with the [`ARMS_NEAR`] (`1.0 uu`) near plane.
+///
+/// Returns `None` for zero viewport dimensions or non-finite `hfov_deg`.
+pub fn viewmodel_projection_matrix_hfov(size: (u32, u32), hfov_deg: f32) -> Option<Mat4> {
+    if size.0 == 0 || size.1 == 0 || !hfov_deg.is_finite() {
+        return None;
+    }
+    let aspect = size.0 as f32 / size.1 as f32;
+    let clamped_hfov = f64::from(hfov_deg.clamp(10.0, 120.0));
     let vfov_deg = crate::play::vertical_fov_deg_for_render(clamped_hfov) as f32;
     crate::frame::perspective_reverse_z_infinite(vfov_deg, aspect, ARMS_NEAR)
 }
@@ -3632,8 +3649,7 @@ impl ArmsLayer {
         whole_steps(&mut self.carry, delta, crate::play::step_seconds())
     }
 
-    /// First-person arms view-projection for an explicit **vertical** `ForegroundFOV` in degrees (`10.0..=120.0`,
-    /// e.g. `45.0°` VFOV = `72.7344°` 16:9 HFOV confirmed live in `ORACLE-LIVE-2` `sprint_viewmodel_truth.json`)
+    /// First-person arms view-projection for an explicit **vertical** FOV in degrees (`10.0..=120.0`)
     /// with the [`ARMS_NEAR`] (`1.0 uu`) near plane via [`viewmodel_projection_matrix`].
     pub fn view_projection_with_vfov(
         view: &ViewPose,
@@ -3647,29 +3663,32 @@ impl ArmsLayer {
         Some(projection.mul(&crate::frame::view_matrix(view.eye, view.rotation)?))
     }
 
-    /// First-person arms view-projection for an explicit foreground **vertical** FOV in degrees (`10.0..=120.0`,
-    /// strictly locked at `45.0°` VFOV during hipfire and sprint per `ORACLE-LIVE-2` `sprint_viewmodel_truth.json`)
-    /// with the [`ARMS_NEAR`] near plane.
+    /// First-person arms view-projection for an explicit foreground **horizontal** `FirstPersonMeshFOV` in
+    /// degrees (`10.0..=120.0`, e.g. `45.0°` HFOV -> `26.2313°` 16:9 VFOV, strictly decoupled from world sprint
+    /// FOV kick) with the [`ARMS_NEAR`] near plane via [`viewmodel_projection_matrix_hfov`].
     pub fn view_projection_with_fov(
         view: &ViewPose,
         size: (u32, u32),
-        vfov_deg: f64,
+        hfov_deg: f64,
     ) -> Option<Mat4> {
-        Self::view_projection_with_vfov(view, size, vfov_deg)
+        if !hfov_deg.is_finite() {
+            return None;
+        }
+        let projection = viewmodel_projection_matrix_hfov(size, hfov_deg as f32)?;
+        Some(projection.mul(&crate::frame::view_matrix(view.eye, view.rotation)?))
     }
 
-    /// The arms' default view-projection: Borderlands 2's live-confirmed `45.0°` vertical `FirstPersonMeshFOV`
-    /// ([`FIRST_PERSON_MESH_VFOV_DEG`] / [`DEFAULT_FOREGROUND_FOV_DEG`], `72.7344°` 16:9 HFOV) with the
-    /// [`ARMS_NEAR`] plane. `None` for a zero size or an invalid view.
+    /// The arms' default view-projection: `45.0°` horizontal `FirstPersonMeshFOV` (`26.2313°` 16:9 VFOV,
+    /// [`DEFAULT_FOREGROUND_FOV_DEG`]) with the [`ARMS_NEAR`] plane. `None` for a zero size or an invalid view.
     pub fn view_projection(view: &ViewPose, size: (u32, u32)) -> Option<Mat4> {
-        Self::view_projection_with_vfov(view, size, f64::from(FIRST_PERSON_MESH_VFOV_DEG))
+        Self::view_projection_with_fov(view, size, f64::from(DEFAULT_FOREGROUND_FOV_DEG))
     }
 
-    /// View-projection matrix for this [`ArmsLayer`]'s active stance (`45°` VFOV Pistol/Shotgun/AR/Sniper/Launcher,
-    /// `50°` VFOV SMG, `60°` VFOV Unarmed, or explicit [`ArmsLayer::set_viewmodel_fov_deg`] override) — strictly
-    /// decoupled from world sprint FOV kick (`ORACLE-LIVE-2` `sprint_viewmodel_truth.json`).
+    /// View-projection matrix for this [`ArmsLayer`]'s active stance (`45°` HFOV Pistol/Shotgun/AR/Sniper/Launcher,
+    /// `50°` HFOV SMG, `60°` HFOV Unarmed, or explicit [`ArmsLayer::set_viewmodel_fov_deg`] override) — strictly
+    /// decoupled from world sprint FOV kick.
     pub fn active_view_projection(&self, view: &ViewPose, size: (u32, u32)) -> Option<Mat4> {
-        Self::view_projection_with_vfov(view, size, f64::from(self.effective_viewmodel_fov_deg()))
+        Self::view_projection_with_fov(view, size, f64::from(self.effective_viewmodel_fov_deg()))
     }
 
     /// Computes the world placement [`Affine`] for `pose` seen from `view`, applying:
@@ -5711,42 +5730,40 @@ mod phaselock_arms_tests {
         assert!(viewmodel_projection_matrix((1280, 0), 45.0).is_none());
         assert!(viewmodel_projection_matrix((1280, 720), f32::NAN).is_none());
 
-        // 2. Verify locked 45.0 deg horizontal FirstPersonMeshFOV (26.25 deg 16:9 VFOV) vs widened
-        //    world sprint FOV (109.26 deg HFOV / 76.78 deg VFOV) at 1280x720:
-        //    At locked 45.0 deg HFOV, all four clavicle/upper-arm joints project far below y = 720.0
-        //    (and Maya's hipfire pistol/hands framing matches real BL2 ref_pistol_hip_baseline.png with
-        //    zero forearm/shoulder on screen), whereas widened world sprint FOV pulls all four above y = 720.0.
+        // 2. Verify locked 45.0 deg horizontal FirstPersonMeshFOV (26.2313 deg 16:9 VFOV) vs widened
+        //    world sprint FOV (109.26 deg HFOV / 76.7834 deg VFOV) at 1280x720:
+        //    At locked 45.0 deg HFOV, all four clavicle/upper-arm joints match exact expected offscreen
+        //    pixel Y values far below y = 720.0, whereas widened world sprint VFOV pulls all four above y = 720.0.
         let view = ViewPose {
             eye: [0.0; 3],
             rotation: Rotator::default(),
             fly: false,
         };
         let vp_fg = ArmsLayer::view_projection(&view, (1280, 720)).expect("45 deg HFOV vp");
-        let vp_world_sprint = crate::frame::perspective_reverse_z_infinite(
-            76.783409,
-            1280.0 / 720.0,
-            ARMS_NEAR,
-        )
-        .expect("sprint world proj")
-        .mul(&crate::frame::view_matrix(view.eye, view.rotation).expect("view"));
+        let vp_world_sprint =
+            ArmsLayer::view_projection_with_vfov(&view, (1280, 720), 76.783409).expect("sprint world vp");
         let project_y = |vp: &Mat4, cam: [f32; 3]| -> f64 {
             let c = vp.apply([cam[0], cam[1], cam[2], 1.0]);
             let ndc_y = f64::from(c[1]) / f64::from(c[3]);
             (0.5 - ndc_y * 0.5) * 720.0
         };
 
-        let sprint_shoulder_joints: [(&str, [f32; 3]); 4] = [
-            ("L_Clav", [55.3554, -2.1630, -25.0315]),
-            ("R_Clav", [49.1235, 6.1221, -24.9945]),
-            ("R_Upperarm", [37.1581, 16.5426, -23.3243]),
-            ("L_Upperarm", [43.2435, -12.0092, -28.3327]),
+        let sprint_shoulder_joints: [(&str, [f32; 3], f64); 4] = [
+            ("L_Clav", [55.3554, -2.1630, -25.0315], 1058.69),
+            ("R_Clav", [49.1235, 6.1221, -24.9945], 1146.16),
+            ("R_Upperarm", [37.1581, 16.5426, -23.3243], 1329.86),
+            ("L_Upperarm", [43.2435, -12.0092, -28.3327], 1372.33),
         ];
-        for (name, cam_pos) in sprint_shoulder_joints {
+        for (name, cam_pos, expected_fg_y) in sprint_shoulder_joints {
             let fg_y = project_y(&vp_fg, cam_pos);
             let world_y = project_y(&vp_world_sprint, cam_pos);
             assert!(
-                fg_y > 1000.0,
-                "{name} must stay far below y=720 at locked 45 deg HFOV, got y={fg_y:?}"
+                fg_y > 720.0,
+                "{name} must stay strictly below y=720 at locked 45 deg HFOV, got y={fg_y:?}"
+            );
+            assert!(
+                (fg_y - expected_fg_y).abs() < 0.1,
+                "{name} at 45 deg HFOV (26.2313 deg VFOV) must match y={expected_fg_y:?}, got y={fg_y:?}"
             );
             assert!(
                 world_y < 720.0,

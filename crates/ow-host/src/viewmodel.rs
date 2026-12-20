@@ -8501,9 +8501,10 @@ mod tests_p5_03_ads_parity {
         };
         let pose = layer.arms_mut().advance_steps(12, 1.0 / 60.0).expect("sprint pose");
         let place = layer.compute_placement_for_pose(&pose, &view).expect("sprint place");
-        let fg_vfov = foreground_viewmodel_vfov_deg(0.0, None);
-        assert_eq!(fg_vfov, FIRST_PERSON_MESH_VFOV_DEG);
-        let proj = viewmodel_projection_matrix((1280, 720), fg_vfov).expect("proj");
+        let fg_fov = foreground_viewmodel_vfov_deg(0.0, None);
+        assert_eq!(fg_fov, FIRST_PERSON_MESH_VFOV_DEG);
+        let proj = crate::anim::arms::viewmodel_projection_matrix_hfov((1280, 720), fg_fov)
+            .expect("hfov proj");
         let vm_vp = proj.mul(&crate::frame::view_matrix(view.eye, view.rotation).expect("view"));
         let active_vp = layer.active_view_projection(&view, (1280, 720)).expect("active_vp");
         assert_eq!(vm_vp, active_vp);
@@ -8526,12 +8527,13 @@ mod tests_p5_03_ads_parity {
             );
         }
 
-        // Upright pistol carry FrontSight from ORACLE-LIVE-2 ([88.65, +18.80, +35.35]) frames on the
-        // upper-right at locked 45 deg HFOV (26.25 deg 16:9 VFOV), matching ref_pistol_sprint.png.
+        // Upright pistol carry FrontSight from ORACLE-LIVE-2 ([88.65, +18.80, +35.35]) extends
+        // cleanly past the upper-right top edge (~967.7, -256.1) at locked 45 deg HFOV (26.2313 deg
+        // 16:9 VFOV), matching the upright barrel clipping above y=0 in ref_pistol_sprint.png.
         let (fs_x, fs_y) = project_px(&active_vp, [88.6521, 18.8042, 35.3511]);
         assert!(
-            fs_x > 640.0 && fs_x < 1280.0 && fs_y < 100.0,
-            "upright sprint pistol FrontSight must frame on the upper-right, got ({fs_x:?}, {fs_y:?})"
+            fs_x > 900.0 && fs_x < 1050.0 && fs_y > -300.0 && fs_y < -200.0,
+            "upright sprint pistol FrontSight must clip cleanly above the upper-right edge (~968, -256), got ({fs_x:?}, {fs_y:?})"
         );
     }
 
