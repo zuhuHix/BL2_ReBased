@@ -193,8 +193,6 @@ pub(super) struct ActiveEnemyProjectile {
     pub(super) origin: [f32; 3],
     pub(super) position: [f64; 3],
     pub(super) velocity: [f64; 3],
-    pub(super) gravity_uu_s2: f64,
-    pub(super) is_ballistic: bool,
     pub(super) damage: f32,
     pub(super) element: Option<crate::ai::ElementalDotKind>,
     pub(super) remaining_sec: f32,
@@ -309,6 +307,7 @@ pub(super) struct HostCombatTarget {
 pub(super) struct HostTargetRegistry {
     pub(super) space: ObjectSpace,
     pub(super) dummy_cls: ClassId,
+    pub(super) player_obj: ObjRef,
     pub(super) targets: Vec<HostCombatTarget>,
 }
 
@@ -319,7 +318,10 @@ impl HostTargetRegistry {
             .classes
             .define("OpenWillow.HostCombatTarget", None, Vec::new())
             .expect("synthetic HostCombatTarget class");
-        Self { space, dummy_cls, targets: Vec::new() }
+        let player_obj = space
+            .alloc(dummy_cls, "HostPlayerTarget", None, Origin::Runtime)
+            .expect("allocate HostPlayerTarget");
+        Self { space, dummy_cls, player_obj, targets: Vec::new() }
     }
 
     pub(super) fn register(
@@ -1703,10 +1705,8 @@ impl PlayWorld {
             }
             frame_visuals.explosions.extend(rep.explosions);
             frame_visuals.samples = rep.render_samples;
-            frame_visuals.thrown_rocks = self.projectile_world.active_thrown_rock_visuals();
         } else {
             frame_visuals.samples.clear();
-            frame_visuals.thrown_rocks.clear();
         }
         let dot_ticks = self.status_tracker.step(dt);
         for tick in &dot_ticks {
@@ -2104,15 +2104,36 @@ impl PlayWorld {
             );
         }
 
-        // Spawn in-flight projectiles fired by ranged enemies (ballistic Bullymong boulders route
-        // directly into `ProjectileWorld::spawn_from_enemy_shot` for gravity, CollisionWorld sweep,
-        // tumble visual samples, and impact shatter).
-        for shot in report.projectiles {
+        // Spawn in-flight projectiles fired by ranged enemies:
+        // - Ballistic Bullymong boulders go EXCLUSIVELY into `self.enemy_projectile_world` (single
+        //   authoritative simulation stepped strictly against `CollisionWorld` + player cylinder so
+        //   they never self-hit enemies, never credit player weapons, and never double-render).
+        // - Straight ranged shots continue on `self.enemy_projectiles`.
+        for mut shot in report.projectiles {
             if !shot.origin.iter().all(|c| c.is_finite())
                 || !shot.direction.iter().all(|c| c.is_finite())
                 || !shot.speed_uu.is_finite()
                 || shot.speed_uu <= 0.0
             {
+                continue;
+            }
+            if shot.is_ballistic {
+                let v_len_sq = shot.initial_velocity[0] * shot.initial_velocity[0]
+                    + shot.initial_velocity[1] * shot.initial_velocity[1]
+                    + shot.initial_velocity[2] * shot.initial_velocity[2];
+                if !shot.initial_velocity.iter().all(|c| c.is_finite()) || v_len_sq <= 1.0 {
+                    shot.initial_velocity = [
+                        shot.direction[0] * shot.speed_uu,
+                        shot.direction[1] * shot.speed_uu,
+                        shot.direction[2] * shot.speed_uu,
+                    ];
+                }
+                if self.enemy_projectile_world.spawn_from_enemy_shot(&shot, None).is_none() {
+                    eprintln!(
+                        "combat: failed to spawn ballistic enemy projectile at {:?} (speed={})",
+                        shot.origin, shot.speed_uu
+                    );
+                }
                 continue;
             }
             if self.enemy_projectiles.len() >= MAX_ACTIVE_ENEMY_PROJECTILES {
@@ -2125,51 +2146,14 @@ impl PlayWorld {
                 Some(crate::ai::ElementalDotKind::Slag) => DamageElement::Slag,
                 None => DamageElement::Normal,
             };
-            let (velocity, gravity_uu_s2, lifetime_sec) = if shot.is_ballistic {
-                let _ = self.projectile_world.spawn_from_enemy_shot(&shot, None);
-                let g = if shot.gravity_uu_s2.is_finite() && shot.gravity_uu_s2 > 0.0 {
-                    f64::from(shot.gravity_uu_s2)
-                } else {
-                    f64::from(crate::ai::BOULDER_GRAVITY_UU_S2)
-                };
-                let vel = if shot.initial_velocity.iter().all(|c| c.is_finite())
-                    && (shot.initial_velocity[0] * shot.initial_velocity[0]
-                        + shot.initial_velocity[1] * shot.initial_velocity[1]
-                        + shot.initial_velocity[2] * shot.initial_velocity[2])
-                        > 1.0
-                {
-                    [
-                        f64::from(shot.initial_velocity[0]),
-                        f64::from(shot.initial_velocity[1]),
-                        f64::from(shot.initial_velocity[2]),
-                    ]
-                } else {
-                    [
-                        f64::from(shot.direction[0]) * f64::from(shot.speed_uu),
-                        f64::from(shot.direction[1]) * f64::from(shot.speed_uu),
-                        f64::from(shot.direction[2]) * f64::from(shot.speed_uu),
-                    ]
-                };
-                (vel, g, 5.0_f32)
-            } else {
-                let end = [
-                    shot.origin[0] + shot.direction[0] * 240.0,
-                    shot.origin[1] + shot.direction[1] * 240.0,
-                    shot.origin[2] + shot.direction[2] * 240.0,
-                ];
-                frame_visuals
-                    .elemental_tracers
-                    .push((shot.origin, end, tracer_elem));
-                (
-                    [
-                        f64::from(shot.direction[0]) * f64::from(shot.speed_uu),
-                        f64::from(shot.direction[1]) * f64::from(shot.speed_uu),
-                        f64::from(shot.direction[2]) * f64::from(shot.speed_uu),
-                    ],
-                    0.0,
-                    ENEMY_PROJ_MAX_LIFETIME_SEC,
-                )
-            };
+            let end = [
+                shot.origin[0] + shot.direction[0] * 240.0,
+                shot.origin[1] + shot.direction[1] * 240.0,
+                shot.origin[2] + shot.direction[2] * 240.0,
+            ];
+            frame_visuals
+                .elemental_tracers
+                .push((shot.origin, end, tracer_elem));
             self.enemy_projectiles.push(ActiveEnemyProjectile {
                 origin: shot.origin,
                 position: [
@@ -2177,30 +2161,57 @@ impl PlayWorld {
                     f64::from(shot.origin[1]),
                     f64::from(shot.origin[2]),
                 ],
-                velocity,
-                gravity_uu_s2,
-                is_ballistic: shot.is_ballistic,
+                velocity: [
+                    f64::from(shot.direction[0]) * f64::from(shot.speed_uu),
+                    f64::from(shot.direction[1]) * f64::from(shot.speed_uu),
+                    f64::from(shot.direction[2]) * f64::from(shot.speed_uu),
+                ],
                 damage: shot.damage,
                 element: shot.element,
-                remaining_sec: lifetime_sec,
+                remaining_sec: ENEMY_PROJ_MAX_LIFETIME_SEC,
             });
         }
-        frame_visuals.thrown_rocks = self.projectile_world.active_thrown_rock_visuals();
 
-        // Advance active enemy projectiles (applying gravity + CollisionWorld trace for ballistic
-        // boulders) and check player collision.
+        // Advance enemy ballistic boulders (`self.enemy_projectile_world`) strictly against
+        // `CollisionWorld` + the player cylinder (never enemy targets!).
         let mut hits_to_apply: Vec<(f32, [f64; 3])> = Vec::new();
         let dt_f64 = f64::from(dt_sec);
         let player_center = [player_loc[0], player_loc[1], player_loc[2] + 40.0];
+        if !self.enemy_projectile_world.is_empty() {
+            let player_target = [PawnTarget::cylinder(
+                self.target_registry.player_obj,
+                player_center,
+                PLAYER_ENEMY_PROJ_HIT_RADIUS_UU,
+                80.0,
+            )];
+            let rock_rep = self.enemy_projectile_world.step(
+                dt_f64,
+                &self.world,
+                &player_target,
+                &mut self.loadout_rng,
+            );
+            for dh in &rock_rep.direct_hits {
+                if dh.damage.is_finite() && dh.damage > 0.0 {
+                    hits_to_apply.push((dh.damage as f32, dh.point));
+                }
+            }
+            for sh in &rock_rep.splash_hits {
+                if sh.damage.is_finite() && sh.damage > 0.0 {
+                    hits_to_apply.push((sh.damage as f32, sh.origin));
+                }
+            }
+            frame_visuals.explosions.extend(rock_rep.explosions);
+            frame_visuals.thrown_rocks = self.enemy_projectile_world.active_thrown_rock_visuals();
+        } else {
+            frame_visuals.thrown_rocks.clear();
+        }
+
+        // Advance active non-ballistic enemy projectiles and check player collision.
         let hit_r2 = PLAYER_ENEMY_PROJ_HIT_RADIUS_UU * PLAYER_ENEMY_PROJ_HIT_RADIUS_UU;
-        let world_ref = &self.world;
         self.enemy_projectiles.retain_mut(|proj| {
             proj.remaining_sec -= dt_sec;
             if proj.remaining_sec <= 0.0 {
                 return false;
-            }
-            if proj.is_ballistic && proj.gravity_uu_s2 > 0.0 {
-                proj.velocity[2] -= proj.gravity_uu_s2 * dt_f64;
             }
             let next = [
                 proj.position[0] + proj.velocity[0] * dt_f64,
@@ -2216,19 +2227,6 @@ impl PlayWorld {
                     [f64::from(proj.origin[0]), f64::from(proj.origin[1]), f64::from(proj.origin[2])],
                 ));
                 return false;
-            }
-            if proj.is_ballistic && !world_ref.brushes().is_empty() {
-                let tr = world_ref.trace(
-                    &ow_assets::movement::collide::Shape::Cylinder {
-                        radius: 12.0,
-                        half_height: 12.0,
-                    },
-                    proj.position,
-                    next,
-                );
-                if tr.fraction < 1.0 || tr.start_solid {
-                    return false;
-                }
             }
             proj.position = next;
             true

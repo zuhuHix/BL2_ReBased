@@ -9183,8 +9183,6 @@ fn l5_g1_glacial_single_combat_owner_boss_intro_freeze_and_health_gate() {
         origin: [player_stand[0] as f32 + 120.0, player_stand[1] as f32, player_stand[2] as f32 + 40.0],
         position: [player_stand[0] + 10.0, player_stand[1], player_stand[2] + 40.0],
         velocity: [-600.0, 0.0, 0.0],
-        gravity_uu_s2: 0.0,
-        is_ballistic: false,
         damage: 40.0,
         element: None,
         remaining_sec: 2.0,

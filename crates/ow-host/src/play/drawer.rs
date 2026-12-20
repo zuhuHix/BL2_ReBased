@@ -3274,6 +3274,9 @@ pub fn render_projectile_visual_frame(vfx: &mut VfxState, frame: &ProjectileVisu
         return;
     }
     for sample in &frame.samples {
+        if sample.kind == crate::projectiles::ProjectileKind::ThrownRock {
+            continue;
+        }
         let pos = [sample.pos[0] as f32, sample.pos[1] as f32, sample.pos[2] as f32];
         let prev_pos = [
             sample.prev_pos[0] as f32,
@@ -3296,7 +3299,10 @@ pub fn render_projectile_visual_frame(vfx: &mut VfxState, frame: &ProjectileVisu
             rock.prev_pos[2] as f32,
         ];
         let vel_dir = [rock.vel[0] as f32, rock.vel[1] as f32, rock.vel[2] as f32];
-        if !pos.iter().all(|c| c.is_finite()) || !prev_pos.iter().all(|c| c.is_finite()) {
+        if !pos.iter().all(|c| c.is_finite())
+            || !prev_pos.iter().all(|c| c.is_finite())
+            || !vel_dir.iter().all(|c| c.is_finite())
+        {
             continue;
         }
         let elem = if rock.is_ice_rock {

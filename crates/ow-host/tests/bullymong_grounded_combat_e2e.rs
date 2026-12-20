@@ -1435,7 +1435,7 @@ fn play_world_live_bullymong_emits_enemy_clip_and_ballistic_thrown_rock_vfx() {
     use ow_host::anim::pawns::PawnPoseState;
     use ow_host::movement::mover::{MovementParams, Mover};
     use ow_host::play::{
-        ActionBridge, PlayStats, PlayWorld, ProjectileVisualFrame, render_projectile_visual_frame,
+        ActionBridge, PlayStats, PlayWorld, render_projectile_visual_frame,
     };
     use ow_host::sim::Simulation;
     use ow_host::vfx::VfxState;
@@ -1462,7 +1462,7 @@ fn play_world_live_bullymong_emits_enemy_clip_and_ballistic_thrown_rock_vfx() {
         None,
         Rc::new(RefCell::new(PlayStats::default())),
     )
-    .with_action_bridge(bridge)
+    .with_action_bridge(bridge.clone())
     .with_world_encounters(director);
 
     let dt = Duration::from_secs_f64(1.0 / 60.0);
@@ -1470,9 +1470,10 @@ fn play_world_live_bullymong_emits_enemy_clip_and_ballistic_thrown_rock_vfx() {
     let mut saw_throw_rock_clip = false;
     let mut saw_live_thrown_rock = false;
     let mut rendered_vfx_quads = 0usize;
+    let mut post_throw_ticks = 0usize;
     let mut vfx = VfxState::new();
 
-    for _ in 0..480 {
+    for _ in 0..540 {
         let snap = sim.step(&[], dt).expect("PlayWorld step must succeed");
         if let Some(pawns) = snap.pawn_snapshots.as_deref() {
             for p in pawns {
@@ -1488,18 +1489,21 @@ fn play_world_live_bullymong_emits_enemy_clip_and_ballistic_thrown_rock_vfx() {
                 }
             }
         }
-        let rocks = sim.projectile_world().active_thrown_rock_visuals();
-        if !rocks.is_empty() {
-            saw_live_thrown_rock = true;
-            let mut frame = ProjectileVisualFrame::default();
-            frame.thrown_rocks = rocks;
-            render_projectile_visual_frame(&mut vfx, &frame);
-            rendered_vfx_quads = rendered_vfx_quads.max(
-                vfx.tracer_count() + vfx.spark_count() + vfx.combat_alpha_particle_count(),
-            );
+        // Drain the actual `PlayWorld -> PlayDrawer` ActionBridge handoff!
+        if let Some(frame) = bridge.take_projectile_visuals() {
+            if !frame.thrown_rocks.is_empty() {
+                saw_live_thrown_rock = true;
+                render_projectile_visual_frame(&mut vfx, &frame);
+                rendered_vfx_quads = rendered_vfx_quads.max(
+                    vfx.tracer_count() + vfx.spark_count() + vfx.combat_alpha_particle_count(),
+                );
+            }
         }
-        if saw_throw_rock_clip && saw_live_thrown_rock && rendered_vfx_quads > 0 {
-            break;
+        if saw_live_thrown_rock {
+            post_throw_ticks += 1;
+            if post_throw_ticks >= 30 {
+                break;
+            }
         }
     }
 
@@ -1513,10 +1517,25 @@ fn play_world_live_bullymong_emits_enemy_clip_and_ballistic_thrown_rock_vfx() {
     );
     assert!(
         saw_live_thrown_rock,
-        "PlayWorld must spawn ballistic Bullymong rocks into ProjectileWorld::active_thrown_rock_visuals()"
+        "PlayWorld must publish ballistic Bullymong rocks over ActionBridge::take_projectile_visuals()"
     );
     assert!(
         rendered_vfx_quads > 0,
         "render_projectile_visual_frame must spawn visible boulder/dust VFX quads for live thrown rocks"
     );
+    // Verify enemy-thrown boulders NEVER self-damage the thrower or leak into player weapon stats!
+    assert!(
+        sim.projectile_world().active_thrown_rock_visuals().is_empty(),
+        "enemy-thrown boulders must live in enemy_projectile_world, never in player projectile_world"
+    );
+    if let Some(dir) = sim.world_encounters() {
+        for enemy in dir.enemies().values() {
+            assert!(
+                (enemy.hp - enemy.max_hp).abs() < 1e-3,
+                "Bullymong must take zero self/friendly-fire damage from its own rock throw (hp={}, max_hp={})",
+                enemy.hp,
+                enemy.max_hp
+            );
+        }
+    }
 }

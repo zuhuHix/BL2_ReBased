@@ -775,6 +775,10 @@ pub struct PlayWorld {
     ads_held: bool,
     /// Deterministic Wave-1 projectile world (light bullets, gyrojets, rockets, Tediore throws, bounces/splits; lane W2B).
     projectile_world: ProjectileWorld,
+    /// Dedicated authoritative [`ProjectileWorld`] for enemy ballistic projectiles (e.g. Bullymong
+    /// thrown boulders), stepped strictly against `CollisionWorld` + the player cylinder so enemy
+    /// boulders can never friendly-fire/self-hit enemies or credit the player's weapon (`UNVERIFIED`).
+    enemy_projectile_world: ProjectileWorld,
     /// Deterministic Wave-1 per-target elemental DOT (`0.33 s` clock) & Slag `2x` tracker (lane W2B).
     status_tracker: TargetStatusTracker,
     /// `FiringPatternLines` cursor advanced per pellet by [`ProjectileWorld::spawn_shot`] (reset on weapon switch).
@@ -1546,6 +1550,7 @@ impl PlayWorld {
             locked_phaselock_enemy: None,
             ads_held: false,
             projectile_world: ProjectileWorld::new(),
+            enemy_projectile_world: ProjectileWorld::new(),
             status_tracker: TargetStatusTracker::new(),
             projectile_pattern_index: 0,
             empty_collision: CollisionWorld::new(Vec::new()),
@@ -7499,6 +7504,12 @@ impl PlayWorld {
     /// Read-only view of the live [`ProjectileWorld`] simulation.
     pub fn projectile_world(&self) -> &ProjectileWorld {
         &self.projectile_world
+    }
+
+    /// Read-only view of the dedicated enemy ballistic [`ProjectileWorld`] (e.g. Bullymong thrown
+    /// ice/rock boulders; **UNVERIFIED** host simulation).
+    pub fn enemy_projectile_world(&self) -> &ProjectileWorld {
+        &self.enemy_projectile_world
     }
 
     /// Read-only view of the live elemental [`TargetStatusTracker`].

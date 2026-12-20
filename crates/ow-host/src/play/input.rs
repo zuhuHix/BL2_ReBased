@@ -613,6 +613,7 @@ impl ActionBridge {
         }
         if let Ok(mut slot) = self.projectile_visuals.lock() {
             slot.samples = frame.samples;
+            slot.thrown_rocks = frame.thrown_rocks;
             extend_capped(&mut slot.explosions, frame.explosions, MAX_QUEUED_EXPLOSIONS);
             extend_capped(&mut slot.impacts, frame.impacts, MAX_QUEUED_IMPACTS);
             extend_capped(&mut slot.elemental_tracers, frame.elemental_tracers, MAX_QUEUED_TRACERS);
