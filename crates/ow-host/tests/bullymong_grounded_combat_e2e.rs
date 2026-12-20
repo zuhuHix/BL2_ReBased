@@ -1588,6 +1588,7 @@ fn missed_boulder_hitting_world_floor_deals_zero_player_damage() {
 
     let dt = Duration::from_secs_f64(1.0 / 60.0);
     let initial_hp = sim.host_health();
+    let initial_shield = sim.host_shield();
     assert!(initial_hp > 0.0, "Maya must start with positive health");
 
     // Step until the Bullymong launches a ballistic boulder toward Maya's original position.
@@ -1611,8 +1612,12 @@ fn missed_boulder_hitting_world_floor_deals_zero_player_damage() {
 
     let mut boulder_cleared = false;
     let mut saw_empty_rocks_flush = false;
+    let mut min_hp = sim.host_health();
+    let mut min_shield = sim.host_shield();
     for _ in 0..360 {
         sim.step(&[], dt).expect("PlayWorld step must succeed");
+        min_hp = min_hp.min(sim.host_health());
+        min_shield = min_shield.min(sim.host_shield());
         let empty_now = sim.enemy_projectile_world().is_empty();
         if let Some(frame) = bridge.take_projectile_visuals() {
             if empty_now && frame.thrown_rocks.is_empty() {
@@ -1634,9 +1639,18 @@ fn missed_boulder_hitting_world_floor_deals_zero_player_damage() {
         "PlayWorld must flush an empty thrown_rocks slice over ActionBridge once the boulder clears"
     );
     assert!(
-        (sim.host_health() - initial_hp).abs() < 1e-3,
-        "missed boulder hitting world geometry outside splash radius must deal 0 damage to Maya (got hp={}, expected {})",
+        (min_hp - initial_hp).abs() < 1e-3 && (sim.host_health() - initial_hp).abs() < 1e-3,
+        "missed boulder hitting world geometry outside splash radius must deal 0 health damage to Maya (min_hp={}, end_hp={}, expected {})",
+        min_hp,
         sim.host_health(),
         initial_hp
+    );
+    assert!(
+        (min_shield - initial_shield).abs() < 1e-3
+            && (sim.host_shield() - initial_shield).abs() < 1e-3,
+        "missed boulder hitting world geometry outside splash radius must deal 0 shield damage to Maya (min_shield={}, end_shield={}, expected {})",
+        min_shield,
+        sim.host_shield(),
+        initial_shield
     );
 }
