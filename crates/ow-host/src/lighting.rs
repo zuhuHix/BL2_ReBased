@@ -1886,6 +1886,7 @@ impl SceneLights {
         {
             lights.day_night = Some(cycle);
             lights.day_night_extended = Some(extended);
+            lights.celestial_sky = lights.initial_celestial_sky_for_map(&scene.map);
         }
         if crate::daynight::should_apply_initial_on_load(&scene.map)
             && let Some(sample) = lights
@@ -1975,6 +1976,28 @@ impl SceneLights {
             blended = blend_post_process_masked(&blended, settings, mask, weight);
         }
         blended.sanitized()
+    }
+
+    /// Evaluates the initial [`crate::daynight::CelestialSkyState`] (aurora borealis intensity,
+    /// twilight starfield visibility, sunlit cloud brightness, and solar horizon scatter glow) for
+    /// `map_name` from the decoded cooked `day_night` + `day_night_extended` Matinee curves at
+    /// `initial_time_for_map(map_name)` (**UNVERIFIED** host visual calibration).
+    pub fn initial_celestial_sky_for_map(
+        &self,
+        map_name: &str,
+    ) -> Option<crate::daynight::CelestialSkyState> {
+        let cycle = self.day_night.as_ref()?;
+        let init_t = cycle.initial_time_for_map(map_name);
+        let preset = crate::daynight::PandoraSkyPreset::for_map(map_name);
+        if let Some(ext) = self.day_night_extended.as_ref() {
+            let (_, _, celestial) = cycle.sample_celestial_extended_at(ext, preset, init_t, 0.0);
+            Some(celestial)
+        } else {
+            let empty = crate::daynight::DayNightExtendedCurves::default();
+            let (_, _, celestial) =
+                cycle.sample_celestial_extended_at(&empty, preset, init_t, 0.0);
+            Some(celestial)
+        }
     }
 
     /// Evaluates the full extended Day/Night Matinee snapshot (core 12 tracks + Sanctuary extended
@@ -2067,8 +2090,15 @@ impl SceneLights {
         elapsed_sec: f64,
     ) -> crate::daynight::CelestialSkyState {
         if let Some(cycle) = self.day_night.clone() {
-            let (sample, atmosphere, celestial) =
-                cycle.sample_celestial_at(preset, time_sec, elapsed_sec);
+            let (sample, atmosphere, celestial) = if let Some(ext) = self.day_night_extended.as_ref()
+                && ext.track_count() > 0
+            {
+                let (ext_sample, atmo, cel) =
+                    cycle.sample_celestial_extended_at(ext, preset, time_sec, elapsed_sec);
+                (ext_sample.base, atmo, cel)
+            } else {
+                cycle.sample_celestial_at(preset, time_sec, elapsed_sec)
+            };
             self.apply_cooked_sample_with_celestial(&cycle, &sample, time_sec, &atmosphere, &celestial);
             celestial
         } else {
@@ -5835,5 +5865,76 @@ mod wf4_tests {
         lights.post_process_volumes[0].tonemapper_scale = 0.85;
         let overridden = lights.post_process_for_camera([100.0, 200.0, 300.0]);
         assert!((overridden.tonemapper_scale - 0.85).abs() < 1e-5);
+    }
+
+    #[test]
+    fn w7_1_initial_celestial_sky_for_map_populates_glacial_aurora_and_southern_shelf_sun_glow() {
+        use crate::daynight::{
+            DayNightCycle, DayNightExtendedCurves, FloatCurve, FloatKeyframe,
+        };
+        let mut lights = SceneLights::default();
+        lights.day_night = Some(DayNightCycle {
+            duration: 200.0,
+            sun_color: None,
+            sun_brightness: None,
+            sky_upper_color: None,
+            sky_upper_brightness: None,
+            sky_lower_color: None,
+            sky_lower_brightness: None,
+            fog_color: None,
+            fog_density: None,
+            fog_brightness: None,
+            fog_start: None,
+            fog_height: None,
+            sky_time_of_day: Some(FloatCurve {
+                points: vec![
+                    FloatKeyframe { time: 0.0, value: 192.0 },
+                    FloatKeyframe { time: 41.9, value: 64.0 },
+                    FloatKeyframe { time: 200.0, value: 192.0 },
+                ],
+            }),
+        });
+        lights.day_night_extended = Some(DayNightExtendedCurves {
+            enable_aurora: Some(FloatCurve {
+                points: vec![
+                    FloatKeyframe { time: 0.0, value: 0.0 },
+                    FloatKeyframe { time: 41.9, value: 1.0 },
+                    FloatKeyframe { time: 200.0, value: 0.0 },
+                ],
+            }),
+            sun_spot_brightness: Some(FloatCurve {
+                points: vec![
+                    FloatKeyframe { time: 0.0, value: 40.0 },
+                    FloatKeyframe { time: 41.9, value: 0.0 },
+                ],
+            }),
+            ..Default::default()
+        });
+
+        let glacial = lights
+            .initial_celestial_sky_for_map("Glacial_P")
+            .expect("Glacial celestial sky");
+        assert!(
+            glacial.aurora_intensity > 0.70,
+            "Glacial twilight must enable aurora: {:?}",
+            glacial.aurora_intensity
+        );
+        assert!(
+            glacial.star_visibility > 0.60,
+            "Glacial twilight must enable pinpoint stars: {:?}",
+            glacial.star_visibility
+        );
+
+        let shelf = lights
+            .initial_celestial_sky_for_map("SouthernShelf_P")
+            .expect("SouthernShelf celestial sky");
+        assert_eq!(shelf.aurora_intensity, 0.0, "daytime SouthernShelf must suppress aurora");
+        assert!(shelf.star_visibility < 0.05, "daytime SouthernShelf must suppress stars");
+        assert!(
+            shelf.cloud_brightness >= 1.35 && shelf.sunlit_horizon_glow >= 0.80,
+            "daytime SouthernShelf must boost sunlit clouds & horizon glow: cb={} glow={}",
+            shelf.cloud_brightness,
+            shelf.sunlit_horizon_glow
+        );
     }
 }
