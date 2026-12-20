@@ -28,9 +28,11 @@
 //! same brushes and the same trace give the exact same bits as an ascending-index brute-force scan.
 
 use super::geom::{V3, add, cross, dot, floor_index, is_finite, normalize, scale, sub};
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::ops::{Deref, Index};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ow_core::DetSet;
 use ow_core::num::sqrt_f64;
@@ -61,6 +63,119 @@ pub const BVH_STACK_CAP: usize = 64;
 
 /// Relative SAH traversal cost per interior node step (**UNVERIFIED** host heuristic).
 const SAH_TRAVERSAL_COST: f64 = 1.0;
+
+/// Magic header for on-disk binary [`CollisionWorld`] SAH-BVH cache files.
+pub const COLLISION_CACHE_MAGIC: [u8; 8] = *b"OWCBVH01";
+
+/// Explicit binary layout version for on-disk [`CollisionWorld`] cache files.
+pub const COLLISION_CACHE_FORMAT_VERSION: u32 = 1;
+
+const fn mix_schema_u64(mut h: u64, v: u64) -> u64 {
+    h ^= v;
+    h = h.wrapping_mul(0x0100_0000_01b3);
+    h
+}
+
+/// Build-schema hash tying cached SAH-BVH layouts to the exact builder and geometry constants.
+pub const COLLISION_CACHE_SCHEMA_HASH: u64 = {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    h = mix_schema_u64(h, COLLISION_CACHE_FORMAT_VERSION as u64);
+    h = mix_schema_u64(h, SAH_BUCKETS as u64);
+    h = mix_schema_u64(h, BVH_LEAF_MAX as u64);
+    h = mix_schema_u64(h, BVH_MAX_UNSPLIT_LEAF as u64);
+    h = mix_schema_u64(h, BVH_MAX_DEPTH as u64);
+    h = mix_schema_u64(h, WORLD_BOUND.to_bits());
+    h = mix_schema_u64(h, SKIN.to_bits());
+    h = mix_schema_u64(h, PLANE_TAG_FULL as u64);
+    h
+};
+
+const COLLISION_CACHE_HEADER_BYTES: usize = 44;
+const COLLISION_PLANE_CHUNKS: usize = 8;
+const COLLISION_CACHE_COUNTS_BYTES: usize = 20 + COLLISION_PLANE_CHUNKS * 8;
+const COLLISION_PARALLEL_FILE_LOAD_BYTES: usize = 128 * 1024;
+const PACKED_BRUSH_WIRE_BYTES: usize = 59;
+const BVH_NODE_WIRE_BYTES: usize = 56;
+const U32_WIRE_BYTES: usize = 4;
+
+const S_OCT_CANONICAL: f64 = std::f64::consts::FRAC_1_SQRT_2;
+/// The 10 canonical bevel/octant unit normals shared by over half of all brush planes; matched by exact IEEE-754
+/// bit equality so canonical plane encoding is 100% lossless (`-0.0` vs `+0.0` preserved).
+const CANONICAL_PLANE_NORMALS: [V3; 10] = [
+    [1.0, 0.0, 0.0],
+    [-1.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0],
+    [0.0, -1.0, 0.0],
+    [0.0, 0.0, 1.0],
+    [0.0, 0.0, -1.0],
+    [S_OCT_CANONICAL, S_OCT_CANONICAL, 0.0],
+    [S_OCT_CANONICAL, -S_OCT_CANONICAL, 0.0],
+    [-S_OCT_CANONICAL, S_OCT_CANONICAL, 0.0],
+    [-S_OCT_CANONICAL, -S_OCT_CANONICAL, 0.0],
+];
+/// Exact negated copy of the immediately preceding plane in the chunk (`(-prev.n, -prev.d)`, 0 float bytes).
+const PLANE_TAG_NEG_PREV: u8 = 10;
+/// Horizontal normal (`n[2].to_bits() == (+0.0f64).to_bits()`, 24 float bytes: `nx, ny, d`).
+const PLANE_TAG_HORIZ_XY_POS0: u8 = 11;
+/// Horizontal normal (`n[2].to_bits() == (-0.0f64).to_bits()`, 24 float bytes: `nx, ny, d`).
+const PLANE_TAG_HORIZ_XY_NEG0: u8 = 12;
+/// Arbitrary 3D plane (32 float bytes: `nx, ny, nz, d`).
+const PLANE_TAG_FULL: u8 = 13;
+
+/// Strict upper bounds guarding `Vec::with_capacity` when decoding untrusted/corrupt cache files.
+const MAX_COLLISION_CACHE_FILE_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_CACHED_BRUSHES: usize = 8_000_000;
+const MAX_CACHED_PLANES: usize = 128_000_000;
+const MAX_CACHED_BVH_NODES: usize = 16_000_000;
+const MAX_CACHED_BVH_INDICES: usize = 8_000_000;
+const MAX_CACHED_DISABLED_SOURCES: usize = 1_000_000;
+
+/// Why a [`CollisionWorld`] binary disk cache could not be read or written.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CollisionCacheError {
+    Io(String),
+    BadMagic,
+    VersionMismatch { found: u32, expected: u32 },
+    SchemaMismatch { found: u64, expected: u64 },
+    FingerprintMismatch { found: u64, expected: u64 },
+    ChecksumMismatch { found: u64, expected: u64 },
+    Truncated,
+    TrailingBytes,
+    CorruptData(String),
+}
+
+impl std::fmt::Display for CollisionCacheError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CollisionCacheError::Io(msg) => write!(f, "collision cache I/O error: {msg}"),
+            CollisionCacheError::BadMagic => f.write_str("collision cache magic mismatch"),
+            CollisionCacheError::VersionMismatch { found, expected } => {
+                write!(f, "collision cache version mismatch (found {found}, expected {expected})")
+            }
+            CollisionCacheError::SchemaMismatch { found, expected } => {
+                write!(f, "collision cache schema mismatch (found {found:016x}, expected {expected:016x})")
+            }
+            CollisionCacheError::FingerprintMismatch { found, expected } => {
+                write!(
+                    f,
+                    "collision cache source fingerprint mismatch (found {found:016x}, expected {expected:016x})"
+                )
+            }
+            CollisionCacheError::ChecksumMismatch { found, expected } => {
+                write!(
+                    f,
+                    "collision cache payload checksum mismatch (found {found:016x}, expected {expected:016x})"
+                )
+            }
+            CollisionCacheError::Truncated => f.write_str("collision cache is truncated"),
+            CollisionCacheError::TrailingBytes => f.write_str("collision cache has unexpected trailing bytes"),
+            CollisionCacheError::CorruptData(msg) => write!(f, "corrupt collision cache: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for CollisionCacheError {}
 
 /// Vertical overlap band (uu) for horizontal pawn-pawn separation ([`resolve_pawn_separation`]; matches two standing
 /// 80-uu half-height pawn cylinders; **UNVERIFIED** host heuristic).
@@ -825,6 +940,1243 @@ impl CollisionWorld {
         }
         best
     }
+
+    /// Serializes this [`CollisionWorld`] (packed brushes, bit-exact canonical-normal-compacted plane arena split
+    /// across 8 parallel chunks, pre-built 3D SAH BVH nodes and leaf indices, plus any disabled source tags) into a
+    /// self-verifying little-endian binary blob tagged with `source_fingerprint`.
+    pub fn serialize_binary(&self, source_fingerprint: u64) -> Vec<u8> {
+        let disabled = self.disabled_sources.snapshot();
+        let brush_bytes = self.brushes.len().saturating_mul(PACKED_BRUSH_WIRE_BYTES);
+        let node_bytes = self.bvh_nodes.len().saturating_mul(BVH_NODE_WIRE_BYTES);
+        let index_bytes = self.bvh_indices.len().saturating_mul(U32_WIRE_BYTES);
+        let disabled_bytes = disabled.len().saturating_mul(U32_WIRE_BYTES);
+
+        // Encode the plane arena across 8 deterministic chunks in parallel (lossless bit-exact normal packing).
+        let total_planes = self.planes.len();
+        let chunk_stride = total_planes.div_ceil(COLLISION_PLANE_CHUNKS).max(1);
+        let mut chunk_ranges = [(0usize, 0usize); COLLISION_PLANE_CHUNKS];
+        let mut start = 0usize;
+        for slot in &mut chunk_ranges {
+            let end = start.saturating_add(chunk_stride).min(total_planes);
+            *slot = (start, end);
+            start = end;
+        }
+        let encoded_plane_chunks: Vec<Vec<u8>> = if total_planes >= 8_192 {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = chunk_ranges
+                    .iter()
+                    .map(|&(lo, hi)| {
+                        let slice = &self.planes[lo..hi];
+                        scope.spawn(move || encode_plane_chunk(slice))
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+                    .collect()
+            })
+        } else {
+            chunk_ranges
+                .iter()
+                .map(|&(lo, hi)| encode_plane_chunk(&self.planes[lo..hi]))
+                .collect()
+        };
+        let plane_bytes: usize = encoded_plane_chunks.iter().map(Vec::len).sum();
+
+        let payload_len = COLLISION_CACHE_COUNTS_BYTES
+            .saturating_add(brush_bytes)
+            .saturating_add(plane_bytes)
+            .saturating_add(node_bytes)
+            .saturating_add(index_bytes)
+            .saturating_add(disabled_bytes);
+
+        let mut out = Vec::with_capacity(COLLISION_CACHE_HEADER_BYTES.saturating_add(payload_len));
+        // Reserve header; filled once payload checksum is computed.
+        out.resize(COLLISION_CACHE_HEADER_BYTES, 0);
+
+        out.extend_from_slice(&(self.brushes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(self.planes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(self.bvh_nodes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(self.bvh_indices.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(disabled.len() as u32).to_le_bytes());
+        for (i, &(lo, hi)) in chunk_ranges.iter().enumerate() {
+            out.extend_from_slice(&((hi - lo) as u32).to_le_bytes());
+            out.extend_from_slice(&(encoded_plane_chunks[i].len() as u32).to_le_bytes());
+        }
+
+        for b in &self.brushes {
+            for &c in &b.lo {
+                out.extend_from_slice(&c.to_bits().to_le_bytes());
+            }
+            for &c in &b.hi {
+                out.extend_from_slice(&c.to_bits().to_le_bytes());
+            }
+            out.extend_from_slice(&b.source.to_le_bytes());
+            out.extend_from_slice(&b.plane_start.to_le_bytes());
+            out.extend_from_slice(&b.plane_len.to_le_bytes());
+            out.push(u8::from(b.in_bounds));
+        }
+
+        for chunk in &encoded_plane_chunks {
+            out.extend_from_slice(chunk);
+        }
+
+        for n in &self.bvh_nodes {
+            for &c in &n.lo {
+                out.extend_from_slice(&c.to_bits().to_le_bytes());
+            }
+            for &c in &n.hi {
+                out.extend_from_slice(&c.to_bits().to_le_bytes());
+            }
+            out.extend_from_slice(&n.first_or_right.to_le_bytes());
+            out.extend_from_slice(&n.count.to_le_bytes());
+        }
+
+        for &idx in &self.bvh_indices {
+            out.extend_from_slice(&idx.to_le_bytes());
+        }
+
+        for &src in &disabled {
+            out.extend_from_slice(&src.to_le_bytes());
+        }
+
+        let (actual_payload_len, checksum) = {
+            let payload = &out[COLLISION_CACHE_HEADER_BYTES..];
+            (payload.len() as u64, collision_checksum64(payload))
+        };
+        out[0..8].copy_from_slice(&COLLISION_CACHE_MAGIC);
+        out[8..12].copy_from_slice(&COLLISION_CACHE_FORMAT_VERSION.to_le_bytes());
+        out[12..20].copy_from_slice(&COLLISION_CACHE_SCHEMA_HASH.to_le_bytes());
+        out[20..28].copy_from_slice(&source_fingerprint.to_le_bytes());
+        out[28..36].copy_from_slice(&actual_payload_len.to_le_bytes());
+        out[36..44].copy_from_slice(&checksum.to_le_bytes());
+        out
+    }
+
+    /// Deserializes and strictly validates a [`CollisionWorld`] from a binary blob produced by
+    /// [`CollisionWorld::serialize_binary`]. Verifies magic, format version, schema hash, optional
+    /// `expected_fingerprint`, exact payload length, full 64-bit payload checksum, bounded allocation limits,
+    /// plane-slice bounds, finite indexed planes, and acyclic BVH preorder + depth invariants before returning.
+    pub fn deserialize_binary(
+        bytes: &[u8],
+        expected_fingerprint: Option<u64>,
+    ) -> Result<CollisionWorld, CollisionCacheError> {
+        let header = parse_collision_header(bytes, bytes.len(), expected_fingerprint)?;
+        let payload = &bytes[COLLISION_CACHE_HEADER_BYTES..];
+        let actual_checksum = collision_checksum64(payload);
+        if actual_checksum != header.expected_checksum {
+            return Err(CollisionCacheError::ChecksumMismatch {
+                found: actual_checksum,
+                expected: header.expected_checksum,
+            });
+        }
+        let layout = parse_collision_section_layout(payload, header.payload_len)?;
+        decode_validated_collision_payload(payload, &layout, None)
+    }
+
+    /// Writes this [`CollisionWorld`] atomically to `cache_path` (creating parent directories if needed) via a unique
+    /// sibling `.tmp` file + rename so partial writes are never visible to readers.
+    pub fn save_cache_file(
+        &self,
+        cache_path: &Path,
+        source_fingerprint: u64,
+    ) -> Result<(), CollisionCacheError> {
+        let bytes = self.serialize_binary(source_fingerprint);
+        write_file_atomic(cache_path, &bytes)
+    }
+
+    /// Loads and validates a [`CollisionWorld`] from `cache_path`.
+    ///
+    /// For large caches (`>= 128 KiB`), validates the 128-byte header + section bounds up front, then pipelines
+    /// parallel 8-stripe file reads and 8-stripe checksumming alongside pre-allocating the flat plane arena and
+    /// decoding/validating brushes and BVH nodes before decoding the 8 plane chunks in parallel.
+    pub fn load_cache_file(
+        cache_path: &Path,
+        expected_fingerprint: Option<u64>,
+    ) -> Result<CollisionWorld, CollisionCacheError> {
+        let meta = std::fs::metadata(cache_path)
+            .map_err(|e| CollisionCacheError::Io(e.to_string()))?;
+        if !meta.is_file() {
+            return Err(CollisionCacheError::Io("cache path is not a regular file".into()));
+        }
+        if meta.len() > MAX_COLLISION_CACHE_FILE_BYTES {
+            return Err(CollisionCacheError::CorruptData(format!(
+                "cache file size {} exceeds cap {MAX_COLLISION_CACHE_FILE_BYTES}",
+                meta.len()
+            )));
+        }
+        let file_len = usize::try_from(meta.len())
+            .map_err(|_| CollisionCacheError::CorruptData("cache file length overflows usize".into()))?;
+        if file_len < COLLISION_PARALLEL_FILE_LOAD_BYTES {
+            let mut file = std::fs::File::open(cache_path)
+                .map_err(|e| CollisionCacheError::Io(e.to_string()))?;
+            let mut bytes = vec![0u8; file_len];
+            file.read_exact(&mut bytes)
+                .map_err(|e| CollisionCacheError::Io(e.to_string()))?;
+            return Self::deserialize_binary(&bytes, expected_fingerprint);
+        }
+
+        const PREFIX_BYTES: usize = COLLISION_CACHE_HEADER_BYTES + COLLISION_CACHE_COUNTS_BYTES;
+        let mut prefix = [0u8; PREFIX_BYTES];
+        {
+            let mut file = std::fs::File::open(cache_path)
+                .map_err(|e| CollisionCacheError::Io(e.to_string()))?;
+            file.read_exact(&mut prefix)
+                .map_err(|e| CollisionCacheError::Io(e.to_string()))?;
+        }
+        let header = parse_collision_header(&prefix[..COLLISION_CACHE_HEADER_BYTES], file_len, expected_fingerprint)?;
+        let layout = parse_collision_section_layout(&prefix[COLLISION_CACHE_HEADER_BYTES..], header.payload_len)?;
+
+        // Demand-zeroed buffer (instant on Windows/Linux via `alloc_zeroed`; pages faulted in parallel by workers).
+        let mut payload = vec![0u8; header.payload_len];
+        let stripe_ranges = collision_stripe_ranges(header.payload_len);
+        let plane_count = layout.plane_count;
+
+        std::thread::scope(|outer| {
+            // Overlap single-threaded `Plane` arena initialization with 8-way parallel file read + checksum +
+            // brush/BVH decode + BVH validation.
+            let planes_handle = outer.spawn(move || vec![Plane { n: [0.0; 3], d: 0.0 }; plane_count]);
+
+            // Inner scope holds `&mut payload` strictly until all 8 parallel stripe readers + checksums finish.
+            let stripe_hashes = std::thread::scope(
+                |read_scope| -> Result<[u64; COLLISION_CHECKSUM_STRIPES], CollisionCacheError> {
+                    let mut rest = payload.as_mut_slice();
+                    let mut read_handles = Vec::with_capacity(COLLISION_CHECKSUM_STRIPES);
+                    for &(lo, hi) in &stripe_ranges {
+                        let len = hi - lo;
+                        let (dst, tail) = rest.split_at_mut(len);
+                        rest = tail;
+                        let file_offset = (COLLISION_CACHE_HEADER_BYTES + lo) as u64;
+                        read_handles.push(read_scope.spawn(move || -> Result<u64, CollisionCacheError> {
+                            if !dst.is_empty() {
+                                let mut f = std::fs::File::open(cache_path)
+                                    .map_err(|e| CollisionCacheError::Io(e.to_string()))?;
+                                f.seek(SeekFrom::Start(file_offset))
+                                    .map_err(|e| CollisionCacheError::Io(e.to_string()))?;
+                                f.read_exact(dst)
+                                    .map_err(|e| CollisionCacheError::Io(e.to_string()))?;
+                            }
+                            Ok(collision_checksum64_stripe(dst))
+                        }));
+                    }
+                    let mut out = [0u64; COLLISION_CHECKSUM_STRIPES];
+                    for (slot, h) in out.iter_mut().zip(read_handles) {
+                        *slot = h.join().unwrap_or_else(|e| std::panic::resume_unwind(e))?;
+                    }
+                    Ok(out)
+                },
+            )?;
+
+            let actual_checksum = combine_collision_checksum64(header.payload_len, stripe_hashes);
+            if actual_checksum != header.expected_checksum {
+                return Err(CollisionCacheError::ChecksumMismatch {
+                    found: actual_checksum,
+                    expected: header.expected_checksum,
+                });
+            }
+            if payload[..COLLISION_CACHE_COUNTS_BYTES] != prefix[COLLISION_CACHE_HEADER_BYTES..] {
+                return Err(CollisionCacheError::CorruptData(
+                    "collision cache file changed while being read".into(),
+                ));
+            }
+
+            let sections = layout.slices(&payload);
+            let brush_slice = sections.brushes;
+            let brush_count = layout.brush_count;
+            let (brushes, bvh_nodes, bvh_indices) = std::thread::scope(|decode_scope| {
+                let brush_handle =
+                    decode_scope.spawn(move || decode_brushes_slice(brush_slice, brush_count, plane_count));
+                let (bvh_nodes, bvh_indices) = decode_nodes_and_indices_slice(
+                    sections.bvh_nodes,
+                    sections.bvh_indices,
+                    layout.bvh_node_count,
+                    layout.bvh_index_count,
+                );
+                let brushes = brush_handle
+                    .join()
+                    .unwrap_or_else(|e| std::panic::resume_unwind(e))?;
+                validate_cached_bvh(&brushes, &bvh_nodes, &bvh_indices)?;
+                Ok::<_, CollisionCacheError>((brushes, bvh_nodes, bvh_indices))
+            })?;
+
+            let mut planes = planes_handle
+                .join()
+                .unwrap_or_else(|e| std::panic::resume_unwind(e));
+            let all_planes_finite =
+                decode_plane_chunks_parallel(&sections.plane_chunks, &layout.chunk_meta, &mut planes)?;
+            finish_collision_world(
+                brushes,
+                planes,
+                bvh_nodes,
+                bvh_indices,
+                sections.disabled,
+                layout.disabled_count,
+                all_planes_finite,
+            )
+        })
+    }
+
+    /// Loads a validated [`CollisionWorld`] from `cache_path` when `source_fingerprint` matches and
+    /// `OPENWILLOW_DISABLE_DISK_CACHE` is not set; otherwise invokes `builder`, writes the cache atomically via
+    /// sibling `.tmp` + rename (best-effort), and returns the freshly built world.
+    pub fn load_or_build_cached<F>(
+        cache_path: &Path,
+        source_fingerprint: u64,
+        builder: F,
+    ) -> CollisionWorld
+    where
+        F: FnOnce() -> CollisionWorld,
+    {
+        Self::load_or_build_cached_with_status(cache_path, source_fingerprint, builder).0
+    }
+
+    /// Like [`CollisionWorld::load_or_build_cached`], also returning `true` on a validated disk-cache hit and `false`
+    /// when `builder` ran.
+    pub fn load_or_build_cached_with_status<F>(
+        cache_path: &Path,
+        source_fingerprint: u64,
+        builder: F,
+    ) -> (CollisionWorld, bool)
+    where
+        F: FnOnce() -> CollisionWorld,
+    {
+        if !collision_disk_cache_disabled_by_env()
+            && let Ok(world) = Self::load_cache_file(cache_path, Some(source_fingerprint))
+        {
+            return (world, true);
+        }
+        let world = builder();
+        if !collision_disk_cache_disabled_by_env() {
+            let _ = world.save_cache_file(cache_path, source_fingerprint);
+        }
+        (world, false)
+    }
+
+    /// Resolves the default on-disk collision cache directory (`OPENWILLOW_CACHE_DIR/collision_v1`, else
+    /// `<repo_root>/local/cache/collision_v1`, else OS local cache directory). Strictly returns `None` under
+    /// `#[cfg(test)]` or when `OPENWILLOW_DISABLE_DISK_CACHE` is set so unit tests stay hermetic.
+    pub fn default_cache_dir() -> Option<PathBuf> {
+        if cfg!(test) || collision_disk_cache_disabled_by_env() {
+            return None;
+        }
+        resolve_collision_cache_dir()
+    }
+
+    /// Computes a deterministic cache file path inside [`CollisionWorld::default_cache_dir`] for `map_name` and
+    /// `source_fingerprint`.
+    pub fn default_cache_path(map_name: &str, source_fingerprint: u64) -> Option<PathBuf> {
+        let dir = Self::default_cache_dir()?;
+        let stem: String = map_name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c.to_ascii_lowercase() } else { '_' })
+            .collect();
+        let stem = if stem.is_empty() { "map".to_string() } else { stem };
+        Some(dir.join(format!("{stem}_{source_fingerprint:016x}.owcbvh")))
+    }
+}
+
+struct CollisionHeader {
+    payload_len: usize,
+    expected_checksum: u64,
+}
+
+struct CollisionSectionLayout {
+    brush_count: usize,
+    plane_count: usize,
+    bvh_node_count: usize,
+    bvh_index_count: usize,
+    disabled_count: usize,
+    chunk_meta: [(usize, usize); COLLISION_PLANE_CHUNKS],
+    brush_bytes: usize,
+    node_bytes: usize,
+    index_bytes: usize,
+    disabled_bytes: usize,
+}
+
+struct CollisionSectionSlices<'a> {
+    brushes: &'a [u8],
+    plane_chunks: [&'a [u8]; COLLISION_PLANE_CHUNKS],
+    bvh_nodes: &'a [u8],
+    bvh_indices: &'a [u8],
+    disabled: &'a [u8],
+}
+
+impl CollisionSectionLayout {
+    fn slices<'a>(&self, payload: &'a [u8]) -> CollisionSectionSlices<'a> {
+        let mut cursor = COLLISION_CACHE_COUNTS_BYTES;
+        let brushes = &payload[cursor..cursor + self.brush_bytes];
+        cursor += self.brush_bytes;
+        let mut plane_chunks = [&[][..]; COLLISION_PLANE_CHUNKS];
+        for (i, &(_, c_bytes)) in self.chunk_meta.iter().enumerate() {
+            plane_chunks[i] = &payload[cursor..cursor + c_bytes];
+            cursor += c_bytes;
+        }
+        let bvh_nodes = &payload[cursor..cursor + self.node_bytes];
+        cursor += self.node_bytes;
+        let bvh_indices = &payload[cursor..cursor + self.index_bytes];
+        cursor += self.index_bytes;
+        let disabled = &payload[cursor..cursor + self.disabled_bytes];
+        CollisionSectionSlices {
+            brushes,
+            plane_chunks,
+            bvh_nodes,
+            bvh_indices,
+            disabled,
+        }
+    }
+}
+
+fn parse_collision_header(
+    header_bytes: &[u8],
+    total_file_bytes: usize,
+    expected_fingerprint: Option<u64>,
+) -> Result<CollisionHeader, CollisionCacheError> {
+    if header_bytes.len() < COLLISION_CACHE_HEADER_BYTES || total_file_bytes < COLLISION_CACHE_HEADER_BYTES {
+        return Err(CollisionCacheError::Truncated);
+    }
+    if header_bytes[0..8] != COLLISION_CACHE_MAGIC {
+        return Err(CollisionCacheError::BadMagic);
+    }
+    let version = u32::from_le_bytes([header_bytes[8], header_bytes[9], header_bytes[10], header_bytes[11]]);
+    if version != COLLISION_CACHE_FORMAT_VERSION {
+        return Err(CollisionCacheError::VersionMismatch {
+            found: version,
+            expected: COLLISION_CACHE_FORMAT_VERSION,
+        });
+    }
+    let schema = u64::from_le_bytes([
+        header_bytes[12],
+        header_bytes[13],
+        header_bytes[14],
+        header_bytes[15],
+        header_bytes[16],
+        header_bytes[17],
+        header_bytes[18],
+        header_bytes[19],
+    ]);
+    if schema != COLLISION_CACHE_SCHEMA_HASH {
+        return Err(CollisionCacheError::SchemaMismatch {
+            found: schema,
+            expected: COLLISION_CACHE_SCHEMA_HASH,
+        });
+    }
+    let fingerprint = u64::from_le_bytes([
+        header_bytes[20],
+        header_bytes[21],
+        header_bytes[22],
+        header_bytes[23],
+        header_bytes[24],
+        header_bytes[25],
+        header_bytes[26],
+        header_bytes[27],
+    ]);
+    if let Some(expected) = expected_fingerprint
+        && fingerprint != expected
+    {
+        return Err(CollisionCacheError::FingerprintMismatch {
+            found: fingerprint,
+            expected,
+        });
+    }
+    let payload_len_u64 = u64::from_le_bytes([
+        header_bytes[28],
+        header_bytes[29],
+        header_bytes[30],
+        header_bytes[31],
+        header_bytes[32],
+        header_bytes[33],
+        header_bytes[34],
+        header_bytes[35],
+    ]);
+    let expected_checksum = u64::from_le_bytes([
+        header_bytes[36],
+        header_bytes[37],
+        header_bytes[38],
+        header_bytes[39],
+        header_bytes[40],
+        header_bytes[41],
+        header_bytes[42],
+        header_bytes[43],
+    ]);
+    let payload_len = usize::try_from(payload_len_u64).map_err(|_| CollisionCacheError::Truncated)?;
+    let actual_payload_len = total_file_bytes - COLLISION_CACHE_HEADER_BYTES;
+    if actual_payload_len < payload_len {
+        return Err(CollisionCacheError::Truncated);
+    }
+    if actual_payload_len > payload_len {
+        return Err(CollisionCacheError::TrailingBytes);
+    }
+    Ok(CollisionHeader {
+        payload_len,
+        expected_checksum,
+    })
+}
+
+fn parse_collision_section_layout(
+    counts_prefix: &[u8],
+    payload_len: usize,
+) -> Result<CollisionSectionLayout, CollisionCacheError> {
+    if counts_prefix.len() < COLLISION_CACHE_COUNTS_BYTES || payload_len < COLLISION_CACHE_COUNTS_BYTES {
+        return Err(CollisionCacheError::Truncated);
+    }
+    let brush_count = u32::from_le_bytes([counts_prefix[0], counts_prefix[1], counts_prefix[2], counts_prefix[3]]) as usize;
+    let plane_count = u32::from_le_bytes([counts_prefix[4], counts_prefix[5], counts_prefix[6], counts_prefix[7]]) as usize;
+    let bvh_node_count = u32::from_le_bytes([counts_prefix[8], counts_prefix[9], counts_prefix[10], counts_prefix[11]]) as usize;
+    let bvh_index_count = u32::from_le_bytes([counts_prefix[12], counts_prefix[13], counts_prefix[14], counts_prefix[15]]) as usize;
+    let disabled_count = u32::from_le_bytes([counts_prefix[16], counts_prefix[17], counts_prefix[18], counts_prefix[19]]) as usize;
+
+    if brush_count > MAX_CACHED_BRUSHES {
+        return Err(CollisionCacheError::CorruptData(format!(
+            "brush count {brush_count} exceeds cap {MAX_CACHED_BRUSHES}"
+        )));
+    }
+    if plane_count > MAX_CACHED_PLANES {
+        return Err(CollisionCacheError::CorruptData(format!(
+            "plane count {plane_count} exceeds cap {MAX_CACHED_PLANES}"
+        )));
+    }
+    if bvh_node_count > MAX_CACHED_BVH_NODES {
+        return Err(CollisionCacheError::CorruptData(format!(
+            "BVH node count {bvh_node_count} exceeds cap {MAX_CACHED_BVH_NODES}"
+        )));
+    }
+    if bvh_index_count > MAX_CACHED_BVH_INDICES {
+        return Err(CollisionCacheError::CorruptData(format!(
+            "BVH index count {bvh_index_count} exceeds cap {MAX_CACHED_BVH_INDICES}"
+        )));
+    }
+    if disabled_count > MAX_CACHED_DISABLED_SOURCES {
+        return Err(CollisionCacheError::CorruptData(format!(
+            "disabled source count {disabled_count} exceeds cap {MAX_CACHED_DISABLED_SOURCES}"
+        )));
+    }
+
+    let mut chunk_meta = [(0usize, 0usize); COLLISION_PLANE_CHUNKS];
+    let mut sum_chunk_planes = 0usize;
+    let mut plane_bytes = 0usize;
+    for (i, slot) in chunk_meta.iter_mut().enumerate() {
+        let base = 20 + i * 8;
+        let c_planes = u32::from_le_bytes([
+            counts_prefix[base],
+            counts_prefix[base + 1],
+            counts_prefix[base + 2],
+            counts_prefix[base + 3],
+        ]) as usize;
+        let c_bytes = u32::from_le_bytes([
+            counts_prefix[base + 4],
+            counts_prefix[base + 5],
+            counts_prefix[base + 6],
+            counts_prefix[base + 7],
+        ]) as usize;
+        if c_bytes < c_planes {
+            return Err(CollisionCacheError::CorruptData(format!(
+                "plane chunk {i} byte length {c_bytes} too small for {c_planes} plane tags"
+            )));
+        }
+        sum_chunk_planes = sum_chunk_planes
+            .checked_add(c_planes)
+            .ok_or_else(|| CollisionCacheError::CorruptData("plane count sum overflow".into()))?;
+        plane_bytes = plane_bytes
+            .checked_add(c_bytes)
+            .ok_or_else(|| CollisionCacheError::CorruptData("plane byte sum overflow".into()))?;
+        *slot = (c_planes, c_bytes);
+    }
+    if sum_chunk_planes != plane_count {
+        return Err(CollisionCacheError::CorruptData(format!(
+            "plane chunk count sum {sum_chunk_planes} != plane_count {plane_count}"
+        )));
+    }
+
+    let brush_bytes = brush_count
+        .checked_mul(PACKED_BRUSH_WIRE_BYTES)
+        .ok_or_else(|| CollisionCacheError::CorruptData("brush byte size overflow".into()))?;
+    let node_bytes = bvh_node_count
+        .checked_mul(BVH_NODE_WIRE_BYTES)
+        .ok_or_else(|| CollisionCacheError::CorruptData("BVH node byte size overflow".into()))?;
+    let index_bytes = bvh_index_count
+        .checked_mul(U32_WIRE_BYTES)
+        .ok_or_else(|| CollisionCacheError::CorruptData("BVH index byte size overflow".into()))?;
+    let disabled_bytes = disabled_count
+        .checked_mul(U32_WIRE_BYTES)
+        .ok_or_else(|| CollisionCacheError::CorruptData("disabled source byte size overflow".into()))?;
+
+    let expected_payload = COLLISION_CACHE_COUNTS_BYTES
+        .checked_add(brush_bytes)
+        .and_then(|v| v.checked_add(plane_bytes))
+        .and_then(|v| v.checked_add(node_bytes))
+        .and_then(|v| v.checked_add(index_bytes))
+        .and_then(|v| v.checked_add(disabled_bytes))
+        .ok_or_else(|| CollisionCacheError::CorruptData("payload size overflow".into()))?;
+    if expected_payload != payload_len {
+        return Err(CollisionCacheError::CorruptData(format!(
+            "section byte sum {expected_payload} does not match payload length {payload_len}"
+        )));
+    }
+
+    Ok(CollisionSectionLayout {
+        brush_count,
+        plane_count,
+        bvh_node_count,
+        bvh_index_count,
+        disabled_count,
+        chunk_meta,
+        brush_bytes,
+        node_bytes,
+        index_bytes,
+        disabled_bytes,
+    })
+}
+
+fn decode_brushes_slice(
+    brush_slice: &[u8],
+    brush_count: usize,
+    plane_count: usize,
+) -> Result<Vec<PackedBrush>, CollisionCacheError> {
+    let mut brushes = Vec::with_capacity(brush_count);
+    let (brush_chunks, brush_rem) = brush_slice.as_chunks::<PACKED_BRUSH_WIRE_BYTES>();
+    debug_assert!(brush_rem.is_empty());
+    for c in brush_chunks {
+        let lo = [f64_le(&c[0..8]), f64_le(&c[8..16]), f64_le(&c[16..24])];
+        let hi = [f64_le(&c[24..32]), f64_le(&c[32..40]), f64_le(&c[40..48])];
+        let source = u32::from_le_bytes([c[48], c[49], c[50], c[51]]);
+        let plane_start = u32::from_le_bytes([c[52], c[53], c[54], c[55]]);
+        let plane_len = u16::from_le_bytes([c[56], c[57]]);
+        let in_bounds = match c[58] {
+            0 => false,
+            1 => true,
+            other => {
+                return Err(CollisionCacheError::CorruptData(format!(
+                    "invalid PackedBrush in_bounds tag {other}"
+                )));
+            }
+        };
+        let end_plane = (plane_start as usize)
+            .checked_add(plane_len as usize)
+            .ok_or_else(|| CollisionCacheError::CorruptData("brush plane range overflow".into()))?;
+        if end_plane > plane_count {
+            return Err(CollisionCacheError::CorruptData(format!(
+                "brush plane range {plane_start}..{end_plane} exceeds plane count {plane_count}"
+            )));
+        }
+        if in_bounds {
+            let ordered = lo[0] <= hi[0] && lo[1] <= hi[1] && lo[2] <= hi[2];
+            if !in_bound(lo) || !in_bound(hi) || !ordered {
+                return Err(CollisionCacheError::CorruptData(
+                    "indexed brush has out-of-bound or unordered AABB".into(),
+                ));
+            }
+        }
+        brushes.push(PackedBrush {
+            lo,
+            hi,
+            source,
+            plane_start,
+            plane_len,
+            in_bounds,
+        });
+    }
+    Ok(brushes)
+}
+
+fn decode_nodes_and_indices_slice(
+    node_slice: &[u8],
+    index_slice: &[u8],
+    bvh_node_count: usize,
+    bvh_index_count: usize,
+) -> (Vec<BvhNode>, Vec<u32>) {
+    let mut bvh_nodes = Vec::with_capacity(bvh_node_count);
+    let (node_chunks, node_rem) = node_slice.as_chunks::<BVH_NODE_WIRE_BYTES>();
+    debug_assert!(node_rem.is_empty());
+    for c in node_chunks {
+        bvh_nodes.push(BvhNode {
+            lo: [f64_le(&c[0..8]), f64_le(&c[8..16]), f64_le(&c[16..24])],
+            hi: [f64_le(&c[24..32]), f64_le(&c[32..40]), f64_le(&c[40..48])],
+            first_or_right: u32::from_le_bytes([c[48], c[49], c[50], c[51]]),
+            count: u32::from_le_bytes([c[52], c[53], c[54], c[55]]),
+        });
+    }
+    let mut bvh_indices = Vec::with_capacity(bvh_index_count);
+    let (index_chunks, index_rem) = index_slice.as_chunks::<U32_WIRE_BYTES>();
+    debug_assert!(index_rem.is_empty());
+    for c in index_chunks {
+        bvh_indices.push(u32::from_le_bytes(*c));
+    }
+    (bvh_nodes, bvh_indices)
+}
+
+fn decode_plane_chunks_parallel(
+    plane_chunk_slices: &[&[u8]; COLLISION_PLANE_CHUNKS],
+    chunk_meta: &[(usize, usize); COLLISION_PLANE_CHUNKS],
+    planes: &mut [Plane],
+) -> Result<bool, CollisionCacheError> {
+    if planes.len() >= 8_192 {
+        std::thread::scope(|scope| {
+            let mut rest = planes;
+            let mut handles = Vec::with_capacity(COLLISION_PLANE_CHUNKS);
+            for i in 0..COLLISION_PLANE_CHUNKS {
+                let (c_planes, _) = chunk_meta[i];
+                let (dst, tail) = rest.split_at_mut(c_planes);
+                rest = tail;
+                let src = plane_chunk_slices[i];
+                if c_planes > 0 {
+                    handles.push(scope.spawn(move || decode_plane_chunk_into(src, dst)));
+                } else if !src.is_empty() {
+                    return Err(CollisionCacheError::CorruptData(
+                        "non-empty bytes for empty plane chunk".into(),
+                    ));
+                }
+            }
+            let mut all_finite = true;
+            for h in handles {
+                all_finite &= h.join().unwrap_or_else(|e| std::panic::resume_unwind(e))?;
+            }
+            Ok(all_finite)
+        })
+    } else {
+        let mut rest = planes;
+        let mut all_finite = true;
+        for i in 0..COLLISION_PLANE_CHUNKS {
+            let (c_planes, _) = chunk_meta[i];
+            let (dst, tail) = rest.split_at_mut(c_planes);
+            rest = tail;
+            all_finite &= decode_plane_chunk_into(plane_chunk_slices[i], dst)?;
+        }
+        Ok(all_finite)
+    }
+}
+
+fn finish_collision_world(
+    brushes: Vec<PackedBrush>,
+    planes: Vec<Plane>,
+    bvh_nodes: Vec<BvhNode>,
+    bvh_indices: Vec<u32>,
+    disabled_slice: &[u8],
+    disabled_count: usize,
+    all_planes_finite: bool,
+) -> Result<CollisionWorld, CollisionCacheError> {
+    // Only scan indexed brushes individually if any chunk observed a non-finite plane (e.g. an unindexed
+    // hand-made out-of-bounds brush or a forged corrupt cache).
+    if !all_planes_finite {
+        for b in &brushes {
+            if b.in_bounds {
+                let s = b.plane_start as usize;
+                let e = s + b.plane_len as usize;
+                for p in &planes[s..e] {
+                    if !is_finite(p.n) || !p.d.is_finite() {
+                        return Err(CollisionCacheError::CorruptData(
+                            "indexed brush contains non-finite plane".into(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let disabled_sources = DisabledSources::new();
+    if disabled_count > 0 {
+        let (dis_chunks, dis_rem) = disabled_slice.as_chunks::<U32_WIRE_BYTES>();
+        debug_assert!(dis_rem.is_empty());
+        for c in dis_chunks {
+            disabled_sources.set_enabled(u32::from_le_bytes(*c), false);
+        }
+    }
+
+    Ok(CollisionWorld {
+        brushes,
+        planes,
+        bvh_nodes,
+        bvh_indices,
+        disabled_sources,
+    })
+}
+
+fn decode_validated_collision_payload(
+    payload: &[u8],
+    layout: &CollisionSectionLayout,
+    preallocated_planes: Option<Vec<Plane>>,
+) -> Result<CollisionWorld, CollisionCacheError> {
+    let sections = layout.slices(payload);
+    let mut planes = preallocated_planes
+        .unwrap_or_else(|| vec![Plane { n: [0.0; 3], d: 0.0 }; layout.plane_count]);
+    let (brushes, bvh_nodes, bvh_indices, all_planes_finite) = if layout.plane_count >= 8_192 {
+        std::thread::scope(|scope| {
+            let mut rest = planes.as_mut_slice();
+            let mut plane_handles = Vec::with_capacity(COLLISION_PLANE_CHUNKS);
+            for i in 0..COLLISION_PLANE_CHUNKS {
+                let (c_planes, _) = layout.chunk_meta[i];
+                let (dst, tail) = rest.split_at_mut(c_planes);
+                rest = tail;
+                let src = sections.plane_chunks[i];
+                if c_planes > 0 {
+                    plane_handles.push(scope.spawn(move || decode_plane_chunk_into(src, dst)));
+                } else if !src.is_empty() {
+                    return Err(CollisionCacheError::CorruptData(
+                        "non-empty bytes for empty plane chunk".into(),
+                    ));
+                }
+            }
+            let brush_slice = sections.brushes;
+            let brush_count = layout.brush_count;
+            let plane_count = layout.plane_count;
+            let brush_handle = scope.spawn(move || decode_brushes_slice(brush_slice, brush_count, plane_count));
+            let (bvh_nodes, bvh_indices) = decode_nodes_and_indices_slice(
+                sections.bvh_nodes,
+                sections.bvh_indices,
+                layout.bvh_node_count,
+                layout.bvh_index_count,
+            );
+            let brushes = brush_handle
+                .join()
+                .unwrap_or_else(|e| std::panic::resume_unwind(e))?;
+            validate_cached_bvh(&brushes, &bvh_nodes, &bvh_indices)?;
+            let mut all_finite = true;
+            for h in plane_handles {
+                all_finite &= h.join().unwrap_or_else(|e| std::panic::resume_unwind(e))?;
+            }
+            Ok::<_, CollisionCacheError>((brushes, bvh_nodes, bvh_indices, all_finite))
+        })?
+    } else {
+        let all_finite =
+            decode_plane_chunks_parallel(&sections.plane_chunks, &layout.chunk_meta, &mut planes)?;
+        let brushes = decode_brushes_slice(sections.brushes, layout.brush_count, layout.plane_count)?;
+        let (bvh_nodes, bvh_indices) = decode_nodes_and_indices_slice(
+            sections.bvh_nodes,
+            sections.bvh_indices,
+            layout.bvh_node_count,
+            layout.bvh_index_count,
+        );
+        validate_cached_bvh(&brushes, &bvh_nodes, &bvh_indices)?;
+        (brushes, bvh_nodes, bvh_indices, all_finite)
+    };
+
+    finish_collision_world(
+        brushes,
+        planes,
+        bvh_nodes,
+        bvh_indices,
+        sections.disabled,
+        layout.disabled_count,
+        all_planes_finite,
+    )
+}
+
+#[inline]
+fn f64_le(bytes: &[u8]) -> f64 {
+    f64::from_bits(u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]))
+}
+
+#[inline]
+fn plane_wire_tag(p: Plane, prev: Option<Plane>) -> u8 {
+    let b0 = p.n[0].to_bits();
+    let b1 = p.n[1].to_bits();
+    let b2 = p.n[2].to_bits();
+    for (idx, c) in CANONICAL_PLANE_NORMALS.iter().enumerate() {
+        if b0 == c[0].to_bits() && b1 == c[1].to_bits() && b2 == c[2].to_bits() {
+            return idx as u8;
+        }
+    }
+    if let Some(q) = prev
+        && b0 == (-q.n[0]).to_bits()
+        && b1 == (-q.n[1]).to_bits()
+        && b2 == (-q.n[2]).to_bits()
+        && p.d.to_bits() == (-q.d).to_bits()
+    {
+        return PLANE_TAG_NEG_PREV;
+    }
+    if b2 == 0.0f64.to_bits() {
+        return PLANE_TAG_HORIZ_XY_POS0;
+    }
+    if b2 == (-0.0f64).to_bits() {
+        return PLANE_TAG_HORIZ_XY_NEG0;
+    }
+    PLANE_TAG_FULL
+}
+
+fn encode_plane_chunk(planes: &[Plane]) -> Vec<u8> {
+    if planes.is_empty() {
+        return Vec::new();
+    }
+    let mut tags = Vec::with_capacity(planes.len());
+    let mut float_bytes = 0usize;
+    let mut prev: Option<Plane> = None;
+    for &p in planes {
+        let tag = plane_wire_tag(p, prev);
+        tags.push(tag);
+        float_bytes += match tag {
+            0..=9 => 8,
+            PLANE_TAG_NEG_PREV => 0,
+            PLANE_TAG_HORIZ_XY_POS0 | PLANE_TAG_HORIZ_XY_NEG0 => 24,
+            _ => 32,
+        };
+        prev = Some(p);
+    }
+    let mut out = Vec::with_capacity(planes.len().saturating_add(float_bytes));
+    out.extend_from_slice(&tags);
+    for (p, &tag) in planes.iter().zip(&tags) {
+        match tag {
+            0..=9 => {
+                out.extend_from_slice(&p.d.to_bits().to_le_bytes());
+            }
+            PLANE_TAG_NEG_PREV => {}
+            PLANE_TAG_HORIZ_XY_POS0 | PLANE_TAG_HORIZ_XY_NEG0 => {
+                out.extend_from_slice(&p.n[0].to_bits().to_le_bytes());
+                out.extend_from_slice(&p.n[1].to_bits().to_le_bytes());
+                out.extend_from_slice(&p.d.to_bits().to_le_bytes());
+            }
+            _ => {
+                out.extend_from_slice(&p.n[0].to_bits().to_le_bytes());
+                out.extend_from_slice(&p.n[1].to_bits().to_le_bytes());
+                out.extend_from_slice(&p.n[2].to_bits().to_le_bytes());
+                out.extend_from_slice(&p.d.to_bits().to_le_bytes());
+            }
+        }
+    }
+    out
+}
+
+fn decode_plane_chunk_into(src: &[u8], dst: &mut [Plane]) -> Result<bool, CollisionCacheError> {
+    if dst.is_empty() {
+        if !src.is_empty() {
+            return Err(CollisionCacheError::CorruptData(
+                "non-empty bytes for empty plane chunk".into(),
+            ));
+        }
+        return Ok(true);
+    }
+    if src.len() < dst.len() {
+        return Err(CollisionCacheError::Truncated);
+    }
+    let (tags, mut data) = src.split_at(dst.len());
+    let mut prev: Option<Plane> = None;
+    let mut all_finite = true;
+    for (slot, &tag) in dst.iter_mut().zip(tags) {
+        let plane = match tag {
+            0..=9 => {
+                if data.len() < 8 {
+                    return Err(CollisionCacheError::Truncated);
+                }
+                let d = f64_le(&data[0..8]);
+                data = &data[8..];
+                all_finite &= d.is_finite();
+                Plane {
+                    n: CANONICAL_PLANE_NORMALS[usize::from(tag)],
+                    d,
+                }
+            }
+            PLANE_TAG_NEG_PREV => {
+                let Some(q) = prev else {
+                    return Err(CollisionCacheError::CorruptData(
+                        "PLANE_TAG_NEG_PREV at index 0 of plane chunk".into(),
+                    ));
+                };
+                Plane {
+                    n: [-q.n[0], -q.n[1], -q.n[2]],
+                    d: -q.d,
+                }
+            }
+            PLANE_TAG_HORIZ_XY_POS0 | PLANE_TAG_HORIZ_XY_NEG0 => {
+                if data.len() < 24 {
+                    return Err(CollisionCacheError::Truncated);
+                }
+                let nx = f64_le(&data[0..8]);
+                let ny = f64_le(&data[8..16]);
+                let d = f64_le(&data[16..24]);
+                data = &data[24..];
+                all_finite &= nx.is_finite() & ny.is_finite() & d.is_finite();
+                let nz = if tag == PLANE_TAG_HORIZ_XY_POS0 { 0.0 } else { -0.0 };
+                Plane { n: [nx, ny, nz], d }
+            }
+            PLANE_TAG_FULL => {
+                if data.len() < 32 {
+                    return Err(CollisionCacheError::Truncated);
+                }
+                let nx = f64_le(&data[0..8]);
+                let ny = f64_le(&data[8..16]);
+                let nz = f64_le(&data[16..24]);
+                let d = f64_le(&data[24..32]);
+                data = &data[32..];
+                all_finite &= nx.is_finite() & ny.is_finite() & nz.is_finite() & d.is_finite();
+                Plane { n: [nx, ny, nz], d }
+            }
+            other => {
+                return Err(CollisionCacheError::CorruptData(format!(
+                    "invalid plane normal tag {other}"
+                )));
+            }
+        };
+        *slot = plane;
+        prev = Some(plane);
+    }
+    if !data.is_empty() {
+        return Err(CollisionCacheError::TrailingBytes);
+    }
+    Ok(all_finite)
+}
+
+const COLLISION_CHECKSUM_STRIPES: usize = 8;
+
+#[inline]
+fn collision_stripe_ranges(len: usize) -> [(usize, usize); COLLISION_CHECKSUM_STRIPES] {
+    let stride = len.div_ceil(COLLISION_CHECKSUM_STRIPES).max(1);
+    let mut ranges = [(0usize, 0usize); COLLISION_CHECKSUM_STRIPES];
+    let mut start = 0usize;
+    for slot in &mut ranges {
+        let end = start.saturating_add(stride).min(len);
+        *slot = (start, end);
+        start = end;
+    }
+    ranges
+}
+
+#[inline]
+fn combine_collision_checksum64(len: usize, stripe_hashes: [u64; COLLISION_CHECKSUM_STRIPES]) -> u64 {
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut acc = 0xcbf2_9ce4_8422_2325u64 ^ (len as u64);
+    for h in stripe_hashes {
+        acc = (acc ^ h).wrapping_mul(PRIME);
+    }
+    acc = (acc ^ (acc >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    acc = (acc ^ (acc >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    acc ^ (acc >> 31)
+}
+
+/// Fast 4-lane 64-bit FNV-1a / SplitMix64 kernel over one slice (zero unsafe, zero external crates).
+fn collision_checksum64_stripe(bytes: &[u8]) -> u64 {
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut h0: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h1: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut h2: u64 = 0xbf58_476d_1ce4_e5b9;
+    let mut h3: u64 = 0x94d0_49bb_1331_11eb;
+
+    let (blocks, rem) = bytes.as_chunks::<32>();
+    for blk in blocks {
+        let w0 = u64::from_le_bytes([blk[0], blk[1], blk[2], blk[3], blk[4], blk[5], blk[6], blk[7]]);
+        let w1 = u64::from_le_bytes([blk[8], blk[9], blk[10], blk[11], blk[12], blk[13], blk[14], blk[15]]);
+        let w2 = u64::from_le_bytes([blk[16], blk[17], blk[18], blk[19], blk[20], blk[21], blk[22], blk[23]]);
+        let w3 = u64::from_le_bytes([blk[24], blk[25], blk[26], blk[27], blk[28], blk[29], blk[30], blk[31]]);
+        h0 = (h0 ^ w0).wrapping_mul(PRIME);
+        h1 = (h1 ^ w1).wrapping_mul(PRIME);
+        h2 = (h2 ^ w2).wrapping_mul(PRIME);
+        h3 = (h3 ^ w3).wrapping_mul(PRIME);
+    }
+
+    let mut acc = h0 ^ h1.rotate_left(13) ^ h2.rotate_left(29) ^ h3.rotate_left(47);
+    for &b in rem {
+        acc = (acc ^ u64::from(b)).wrapping_mul(PRIME);
+    }
+    acc ^= bytes.len() as u64;
+    acc = (acc ^ (acc >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    acc = (acc ^ (acc >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    acc ^ (acc >> 31)
+}
+
+/// Deterministic 8-stripe 64-bit payload checksum (parallelized via `std::thread::scope` for payloads `>= 256 KiB`;
+/// produces the exact same bits regardless of thread count).
+fn collision_checksum64(bytes: &[u8]) -> u64 {
+    let ranges = collision_stripe_ranges(bytes.len());
+    let stripe_hashes: [u64; COLLISION_CHECKSUM_STRIPES] = if bytes.len() >= 256 * 1024 {
+        let mut out = [0u64; COLLISION_CHECKSUM_STRIPES];
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = ranges
+                .iter()
+                .map(|&(lo, hi)| {
+                    let s = &bytes[lo..hi];
+                    scope.spawn(move || collision_checksum64_stripe(s))
+                })
+                .collect();
+            for (slot, h) in out.iter_mut().zip(handles) {
+                *slot = h.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+            }
+        });
+        out
+    } else {
+        let mut out = [0u64; COLLISION_CHECKSUM_STRIPES];
+        for (i, &(lo, hi)) in ranges.iter().enumerate() {
+            out[i] = collision_checksum64_stripe(&bytes[lo..hi]);
+        }
+        out
+    };
+    combine_collision_checksum64(bytes.len(), stripe_hashes)
+}
+
+/// Validates every BVH node, leaf range, brush index, preorder acyclicity, and stack depth bound `<= BVH_MAX_DEPTH`
+/// in O(N) using a fixed stack (zero heap allocations).
+fn validate_cached_bvh(
+    brushes: &[PackedBrush],
+    bvh_nodes: &[BvhNode],
+    bvh_indices: &[u32],
+) -> Result<(), CollisionCacheError> {
+    if bvh_nodes.is_empty() {
+        if !bvh_indices.is_empty() {
+            return Err(CollisionCacheError::CorruptData(
+                "empty BVH cannot have non-empty bvh_indices".into(),
+            ));
+        }
+        return Ok(());
+    }
+
+    for &idx in bvh_indices {
+        let Some(brush) = brushes.get(idx as usize) else {
+            return Err(CollisionCacheError::CorruptData(format!(
+                "bvh_indices entry {idx} out of range for {} brushes",
+                brushes.len()
+            )));
+        };
+        if !brush.in_bounds {
+            return Err(CollisionCacheError::CorruptData(format!(
+                "bvh_indices entry {idx} references an unindexed out-of-bounds brush"
+            )));
+        }
+    }
+
+    let mut stack = [(0usize, 0usize); BVH_STACK_CAP];
+    let mut sp = 1usize;
+    stack[0] = (0, 0);
+    let mut visited = 0usize;
+
+    while sp > 0 {
+        sp -= 1;
+        let (node_idx, depth) = stack[sp];
+        if depth > BVH_MAX_DEPTH {
+            return Err(CollisionCacheError::CorruptData(format!(
+                "BVH depth {depth} exceeds BVH_MAX_DEPTH ({BVH_MAX_DEPTH})"
+            )));
+        }
+        let node = &bvh_nodes[node_idx];
+        let ordered = node.lo[0] <= node.hi[0] && node.lo[1] <= node.hi[1] && node.lo[2] <= node.hi[2];
+        if !is_finite(node.lo) || !is_finite(node.hi) || !ordered {
+            return Err(CollisionCacheError::CorruptData(format!(
+                "BVH node {node_idx} has non-finite or unordered AABB"
+            )));
+        }
+        visited += 1;
+        if node.count > 0 {
+            let first = node.first_or_right as usize;
+            let last = first
+                .checked_add(node.count as usize)
+                .ok_or_else(|| CollisionCacheError::CorruptData("BVH leaf index range overflow".into()))?;
+            if last > bvh_indices.len() {
+                return Err(CollisionCacheError::CorruptData(format!(
+                    "BVH leaf {node_idx} range {first}..{last} exceeds bvh_indices length {}",
+                    bvh_indices.len()
+                )));
+            }
+        } else {
+            let left = node_idx + 1;
+            let right = node.first_or_right as usize;
+            if left >= bvh_nodes.len() || right <= left || right >= bvh_nodes.len() {
+                return Err(CollisionCacheError::CorruptData(format!(
+                    "BVH interior node {node_idx} has invalid children (left={left}, right={right}, len={})",
+                    bvh_nodes.len()
+                )));
+            }
+            if sp + 2 > BVH_STACK_CAP {
+                return Err(CollisionCacheError::CorruptData(
+                    "BVH traversal stack capacity exceeded during validation".into(),
+                ));
+            }
+            stack[sp] = (right, depth + 1);
+            stack[sp + 1] = (left, depth + 1);
+            sp += 2;
+        }
+    }
+
+    if visited != bvh_nodes.len() {
+        return Err(CollisionCacheError::CorruptData(format!(
+            "BVH has unreachable nodes (visited {visited} of {})",
+            bvh_nodes.len()
+        )));
+    }
+    Ok(())
+}
+
+fn collision_disk_cache_disabled_by_env() -> bool {
+    let Some(val) = std::env::var_os("OPENWILLOW_DISABLE_DISK_CACHE") else {
+        return false;
+    };
+    let s = val.to_string_lossy();
+    let trimmed = s.trim();
+    !trimmed.is_empty()
+        && trimmed != "0"
+        && !trimmed.eq_ignore_ascii_case("false")
+        && !trimmed.eq_ignore_ascii_case("no")
+}
+
+fn find_repo_root_from(start: &Path) -> Option<PathBuf> {
+    let mut cur = start;
+    loop {
+        if cur.join("Cargo.toml").is_file() && cur.join("AGENTS.md").is_file() {
+            return Some(cur.to_path_buf());
+        }
+        cur = cur.parent()?;
+    }
+}
+
+fn resolve_collision_cache_dir() -> Option<PathBuf> {
+    if let Some(env_dir) = std::env::var_os("OPENWILLOW_CACHE_DIR")
+        && !env_dir.is_empty()
+    {
+        return Some(PathBuf::from(env_dir).join("collision_v1"));
+    }
+    if let Ok(cwd) = std::env::current_dir()
+        && let Some(root) = find_repo_root_from(&cwd)
+    {
+        return Some(root.join("local").join("cache").join("collision_v1"));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+        && let Some(root) = find_repo_root_from(parent)
+    {
+        return Some(root.join("local").join("cache").join("collision_v1"));
+    }
+    #[cfg(windows)]
+    {
+        if let Some(base) = std::env::var_os("LOCALAPPDATA")
+            && !base.is_empty()
+        {
+            return Some(PathBuf::from(base).join("OpenWillow").join("cache").join("collision_v1"));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(base) = std::env::var_os("XDG_CACHE_HOME")
+            && !base.is_empty()
+        {
+            return Some(PathBuf::from(base).join("openwillow").join("collision_v1"));
+        }
+        if let Some(base) = std::env::var_os("HOME")
+            && !base.is_empty()
+        {
+            return Some(PathBuf::from(base).join(".cache").join("openwillow").join("collision_v1"));
+        }
+    }
+    Some(std::env::temp_dir().join("openwillow-cache").join("collision_v1"))
+}
+
+fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), CollisionCacheError> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    if let Some(parent) = target.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| CollisionCacheError::Io(e.to_string()))?;
+    }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "cache".to_string());
+    let tmp_path = target.with_file_name(format!("{file_name}.tmp.{}.{seq}", std::process::id()));
+    if let Err(e) = std::fs::write(&tmp_path, bytes) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(CollisionCacheError::Io(e.to_string()));
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, target) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(CollisionCacheError::Io(e.to_string()));
+    }
+    Ok(())
 }
 
 /// Half the surface area of an axis-aligned box (`dx*dy + dy*dz + dz*dx`), proportional to SAH area.
@@ -1661,5 +3013,332 @@ mod tests {
         assert_eq!(resolve_pawn_separation(pos, 42.0, &[other], 0.0), pos);
         assert_eq!(resolve_pawn_separation(pos, 42.0, &[other], -5.0), pos);
         assert_eq!(resolve_pawn_separation(pos, 42.0, &[([f64::NAN, 0.0, 0.0], 42.0)], 10.0), pos);
+    }
+
+    struct TempCacheDir(PathBuf);
+
+    impl TempCacheDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "ow-collide-cache-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempCacheDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn build_synthetic_rich_world() -> (CollisionWorld, Vec<Brush>) {
+        let mut rng = Rng(0xC011_1DE0_CAFE_0001);
+        let mut brushes = Vec::with_capacity(560);
+        for i in 0..200u32 {
+            let cx = rng.f64_range(-2500.0, 2500.0);
+            let cy = rng.f64_range(-2500.0, 2500.0);
+            let cz = rng.f64_range(-600.0, 1000.0);
+            let hx = rng.f64_range(12.0, 100.0);
+            let hy = rng.f64_range(40.0, 200.0);
+            let hz = rng.f64_range(60.0, 240.0);
+            let yaw = rng.f64_range(-std::f64::consts::PI, std::f64::consts::PI);
+            brushes.push(make_rotated_box([cx, cy, cz], [hx, hy, hz], yaw, i % 24));
+        }
+        for i in 0..160u32 {
+            let ox = rng.f64_range(-2200.0, 2200.0);
+            let oy = rng.f64_range(-2200.0, 2200.0);
+            let oz = rng.f64_range(-400.0, 800.0);
+            brushes.push(make_wedge(
+                [ox, oy, oz],
+                rng.f64_range(100.0, 320.0),
+                rng.f64_range(100.0, 320.0),
+                rng.f64_range(40.0, 220.0),
+                24 + (i % 12),
+            ));
+        }
+        for i in 0..190u32 {
+            let cx = rng.f64_range(-2400.0, 2400.0);
+            let cy = rng.f64_range(-2400.0, 2400.0);
+            let cz = rng.f64_range(-300.0, 700.0);
+            let yaw = rng.f64_range(-std::f64::consts::PI, std::f64::consts::PI);
+            let a = add([cx, cy, cz], rotate_z([-60.0, -8.0, 0.0], yaw));
+            let b = add([cx, cy, cz], rotate_z([-44.0, -6.0, 180.0], yaw));
+            let c = add([cx, cy, cz], rotate_z([-52.0, -2.0, 181.0], yaw));
+            brushes.push(Brush::from_triangle(a, b, c, 36 + (i % 12)).expect("tri"));
+        }
+        // Include an out-of-bounds brush so unindexed brush preservation is tested too.
+        brushes.push(Brush {
+            planes: Vec::new(),
+            lo: [-2_000_000.0; 3],
+            hi: [2_000_000.0; 3],
+            source: 999,
+        });
+        let world = CollisionWorld::new(brushes.clone());
+        (world, brushes)
+    }
+
+    #[test]
+    fn collision_world_binary_cache_roundtrip_is_bit_identical_and_matches_traces() {
+        assert!(
+            CollisionWorld::default_cache_dir().is_none(),
+            "default auto-cache dir must be disabled under cfg(test)"
+        );
+
+        // 1. Empty world round-trip.
+        let empty = CollisionWorld::new(Vec::new());
+        let empty_bytes = empty.serialize_binary(0x1234_5678);
+        let empty_reloaded =
+            CollisionWorld::deserialize_binary(&empty_bytes, Some(0x1234_5678)).expect("empty decode");
+        assert_eq!(empty_reloaded, empty);
+
+        // 2. Rich 550+ brush world with disabled sources + 300 swept traces before/after disk reload.
+        let (world, _brushes) = build_synthetic_rich_world();
+        world.set_source_enabled(3, false);
+        world.set_source_enabled(27, false);
+
+        let dir = TempCacheDir::new("roundtrip");
+        let cache_path = dir.0.join("nested").join("synth_world.owcbvh");
+        let fp = 0xDEAD_BEEF_CAFE_0042u64;
+
+        let mut build_calls = 0usize;
+        let (cold_world, hit1) = CollisionWorld::load_or_build_cached_with_status(&cache_path, fp, || {
+            build_calls += 1;
+            world.clone()
+        });
+        assert!(!hit1, "first load must miss and populate cache");
+        assert_eq!(build_calls, 1);
+        assert!(cache_path.is_file(), "cache file must be created atomically");
+
+        // Verify zero leftover `.tmp` files in the cache directory.
+        let leftover_tmps: Vec<_> = std::fs::read_dir(cache_path.parent().unwrap())
+            .expect("read cache dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftover_tmps.is_empty(), "atomic save left temp files: {leftover_tmps:?}");
+
+        let (warm_world, hit2) = CollisionWorld::load_or_build_cached_with_status(&cache_path, fp, || {
+            build_calls += 1;
+            panic!("builder must not run on warm cache hit");
+        });
+        assert!(hit2, "second load must hit validated disk cache");
+        assert_eq!(build_calls, 1);
+        assert_eq!(warm_world, cold_world);
+        assert_eq!(warm_world.brushes().len(), cold_world.brushes().len());
+        assert_eq!(warm_world.plane_arena().len(), cold_world.plane_arena().len());
+        assert_eq!(warm_world.bvh_node_count(), cold_world.bvh_node_count());
+        assert_eq!(warm_world.disabled_source_count(), 2);
+        assert!(!warm_world.is_source_enabled(3));
+        assert!(!warm_world.is_source_enabled(27));
+
+        let mut rng = Rng(0xA11C_E001_BEEF_9999);
+        let shapes = [
+            Shape::Cylinder { radius: 42.0, half_height: 80.0 },
+            Shape::Capsule { radius: 36.0, half_height: 78.0 },
+            Shape::Cylinder { radius: 0.0, half_height: 0.0 },
+        ];
+        let mut hits = 0usize;
+        for step in 0..300usize {
+            let shape = &shapes[step % shapes.len()];
+            let start = [
+                rng.f64_range(-2800.0, 2800.0),
+                rng.f64_range(-2800.0, 2800.0),
+                rng.f64_range(-700.0, 1100.0),
+            ];
+            let end = [
+                start[0] + rng.f64_range(-1000.0, 1000.0),
+                start[1] + rng.f64_range(-1000.0, 1000.0),
+                start[2] + rng.f64_range(-600.0, 600.0),
+            ];
+            let h_cold = cold_world.trace(shape, start, end);
+            let h_warm = warm_world.trace(shape, start, end);
+            assert_hit_bit_exact(h_warm, h_cold, &format!("cached_trace_{step}"));
+            if h_warm.blocked() {
+                hits += 1;
+            }
+        }
+        assert!(hits > 30, "expected meaningful hit coverage in trace parity test, got {hits}");
+    }
+
+    #[test]
+    fn collision_world_cache_invalidates_stale_fingerprint_and_recovers_from_corruption() {
+        let dir = TempCacheDir::new("corrupt-stale");
+        let cache_path = dir.0.join("world.owcbvh");
+        let world_a = CollisionWorld::new(vec![
+            make_cuboid([-100.0, -100.0, -10.0], [100.0, 100.0, 10.0], 1),
+            make_cuboid([200.0, -50.0, 0.0], [260.0, 50.0, 120.0], 2),
+        ]);
+        let world_b = CollisionWorld::new(vec![
+            make_cuboid([-500.0, -500.0, -20.0], [500.0, 500.0, 0.0], 7),
+        ]);
+
+        let bytes = world_a.serialize_binary(0x1111);
+        assert_eq!(
+            CollisionWorld::deserialize_binary(&bytes, Some(0x2222)),
+            Err(CollisionCacheError::FingerprintMismatch {
+                found: 0x1111,
+                expected: 0x2222,
+            })
+        );
+
+        // Bad magic
+        let mut bad_magic = bytes.clone();
+        bad_magic[0] ^= 0xFF;
+        assert_eq!(
+            CollisionWorld::deserialize_binary(&bad_magic, Some(0x1111)),
+            Err(CollisionCacheError::BadMagic)
+        );
+
+        // Version mismatch
+        let mut bad_ver = bytes.clone();
+        bad_ver[8..12].copy_from_slice(&99u32.to_le_bytes());
+        assert_eq!(
+            CollisionWorld::deserialize_binary(&bad_ver, Some(0x1111)),
+            Err(CollisionCacheError::VersionMismatch {
+                found: 99,
+                expected: COLLISION_CACHE_FORMAT_VERSION,
+            })
+        );
+
+        // Schema mismatch
+        let mut bad_schema = bytes.clone();
+        bad_schema[12] ^= 0x01;
+        assert!(matches!(
+            CollisionWorld::deserialize_binary(&bad_schema, Some(0x1111)),
+            Err(CollisionCacheError::SchemaMismatch { .. })
+        ));
+
+        // Truncated header & payload
+        assert_eq!(
+            CollisionWorld::deserialize_binary(&bytes[..16], Some(0x1111)),
+            Err(CollisionCacheError::Truncated)
+        );
+        assert_eq!(
+            CollisionWorld::deserialize_binary(&bytes[..bytes.len() - 1], Some(0x1111)),
+            Err(CollisionCacheError::Truncated)
+        );
+
+        // Trailing bytes
+        let mut trailing = bytes.clone();
+        trailing.push(0xAA);
+        assert_eq!(
+            CollisionWorld::deserialize_binary(&trailing, Some(0x1111)),
+            Err(CollisionCacheError::TrailingBytes)
+        );
+
+        // Single-bit flip in payload caught by checksum before parsing.
+        let mut flipped = bytes.clone();
+        let mid = COLLISION_CACHE_HEADER_BYTES + 12;
+        flipped[mid] ^= 0x04;
+        assert!(matches!(
+            CollisionWorld::deserialize_binary(&flipped, Some(0x1111)),
+            Err(CollisionCacheError::ChecksumMismatch { .. })
+        ));
+
+        // Forged checksum with absurd brush_count must hit bounded allocation guard without OOM/panic.
+        let mut bogus_counts = vec![0u8; COLLISION_CACHE_HEADER_BYTES + COLLISION_CACHE_COUNTS_BYTES];
+        bogus_counts[0..8].copy_from_slice(&COLLISION_CACHE_MAGIC);
+        bogus_counts[8..12].copy_from_slice(&COLLISION_CACHE_FORMAT_VERSION.to_le_bytes());
+        bogus_counts[12..20].copy_from_slice(&COLLISION_CACHE_SCHEMA_HASH.to_le_bytes());
+        bogus_counts[20..28].copy_from_slice(&0x1111u64.to_le_bytes());
+        bogus_counts[28..36].copy_from_slice(&(COLLISION_CACHE_COUNTS_BYTES as u64).to_le_bytes());
+        bogus_counts[COLLISION_CACHE_HEADER_BYTES..COLLISION_CACHE_HEADER_BYTES + 4]
+            .copy_from_slice(&u32::MAX.to_le_bytes());
+        let forged_sum = collision_checksum64(&bogus_counts[COLLISION_CACHE_HEADER_BYTES..]);
+        bogus_counts[36..44].copy_from_slice(&forged_sum.to_le_bytes());
+        assert!(matches!(
+            CollisionWorld::deserialize_binary(&bogus_counts, Some(0x1111)),
+            Err(CollisionCacheError::CorruptData(_))
+        ));
+
+        // Forged checksum with cyclic BVH interior node (`right == 0`) must be rejected by validator.
+        let mut cyclic_payload = Vec::new();
+        cyclic_payload.extend_from_slice(&0u32.to_le_bytes()); // brushes
+        cyclic_payload.extend_from_slice(&0u32.to_le_bytes()); // planes
+        cyclic_payload.extend_from_slice(&2u32.to_le_bytes()); // bvh_nodes
+        cyclic_payload.extend_from_slice(&0u32.to_le_bytes()); // bvh_indices
+        cyclic_payload.extend_from_slice(&0u32.to_le_bytes()); // disabled
+        cyclic_payload.resize(COLLISION_CACHE_COUNTS_BYTES, 0); // 8 empty plane chunks
+        for _ in 0..2 {
+            for c in [0.0f64, 0.0, 0.0, 1.0, 1.0, 1.0] {
+                cyclic_payload.extend_from_slice(&c.to_bits().to_le_bytes());
+            }
+            cyclic_payload.extend_from_slice(&0u32.to_le_bytes()); // invalid right == 0
+            cyclic_payload.extend_from_slice(&0u32.to_le_bytes()); // interior node
+        }
+        let mut cyclic_blob = vec![0u8; COLLISION_CACHE_HEADER_BYTES];
+        cyclic_blob[0..8].copy_from_slice(&COLLISION_CACHE_MAGIC);
+        cyclic_blob[8..12].copy_from_slice(&COLLISION_CACHE_FORMAT_VERSION.to_le_bytes());
+        cyclic_blob[12..20].copy_from_slice(&COLLISION_CACHE_SCHEMA_HASH.to_le_bytes());
+        cyclic_blob[20..28].copy_from_slice(&0x1111u64.to_le_bytes());
+        cyclic_blob[28..36].copy_from_slice(&(cyclic_payload.len() as u64).to_le_bytes());
+        let cyc_sum = collision_checksum64(&cyclic_payload);
+        cyclic_blob[36..44].copy_from_slice(&cyc_sum.to_le_bytes());
+        cyclic_blob.extend_from_slice(&cyclic_payload);
+        assert!(matches!(
+            CollisionWorld::deserialize_binary(&cyclic_blob, Some(0x1111)),
+            Err(CollisionCacheError::CorruptData(_))
+        ));
+
+        // End-to-end recovery via `load_or_build_cached`:
+        // 1) Write corrupt bytes to disk -> silently rebuilds and atomically overwrites with valid cache.
+        std::fs::write(&cache_path, &flipped).expect("write corrupt cache");
+        let (recovered, hit_corrupt) =
+            CollisionWorld::load_or_build_cached_with_status(&cache_path, 0x1111, || world_a.clone());
+        assert!(!hit_corrupt, "corrupt file must fall back to builder");
+        assert_eq!(recovered, world_a);
+        let (reloaded_a, hit_after_heal) =
+            CollisionWorld::load_or_build_cached_with_status(&cache_path, 0x1111, || {
+                panic!("healed cache must hit")
+            });
+        assert!(hit_after_heal);
+        assert_eq!(reloaded_a, world_a);
+
+        // 2) Stale fingerprint -> misses, rebuilds world_b, overwrites cache atomically, then hits on world_b.
+        let (rebuilt_b, hit_stale) =
+            CollisionWorld::load_or_build_cached_with_status(&cache_path, 0x2222, || world_b.clone());
+        assert!(!hit_stale, "stale fingerprint must trigger rebuild");
+        assert_eq!(rebuilt_b, world_b);
+        let (reloaded_b, hit_b) =
+            CollisionWorld::load_or_build_cached_with_status(&cache_path, 0x2222, || {
+                panic!("updated cache must hit")
+            });
+        assert!(hit_b);
+        assert_eq!(reloaded_b, world_b);
+
+        // 3) Large-file (>= COLLISION_PARALLEL_FILE_LOAD_BYTES) parallel pipelined `load_cache_file` path:
+        //    verify round-trip, stale fingerprint rejection, and payload bit-flip detection.
+        let (rich_world, _) = build_synthetic_rich_world();
+        let rich_path = dir.0.join("rich_world.owcbvh");
+        let rich_fp = 0xCAFE_BABE_1234_5678u64;
+        rich_world.save_cache_file(&rich_path, rich_fp).expect("save rich cache");
+        let rich_len = std::fs::metadata(&rich_path).expect("rich metadata").len() as usize;
+        assert!(
+            rich_len >= COLLISION_PARALLEL_FILE_LOAD_BYTES,
+            "synthetic rich world cache ({rich_len} B) must exercise parallel load_cache_file path"
+        );
+        let rich_loaded = CollisionWorld::load_cache_file(&rich_path, Some(rich_fp)).expect("parallel load");
+        assert_eq!(rich_loaded, rich_world);
+        assert_eq!(
+            CollisionWorld::load_cache_file(&rich_path, Some(rich_fp ^ 1)),
+            Err(CollisionCacheError::FingerprintMismatch {
+                found: rich_fp,
+                expected: rich_fp ^ 1,
+            })
+        );
+        let mut rich_corrupt = std::fs::read(&rich_path).expect("read rich cache");
+        let flip_at = rich_corrupt.len() / 2;
+        rich_corrupt[flip_at] ^= 0x80;
+        std::fs::write(&rich_path, &rich_corrupt).expect("write corrupt rich cache");
+        assert!(matches!(
+            CollisionWorld::load_cache_file(&rich_path, Some(rich_fp)),
+            Err(CollisionCacheError::ChecksumMismatch { .. })
+        ));
     }
 }
