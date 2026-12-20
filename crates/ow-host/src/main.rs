@@ -14,12 +14,393 @@ use std::process::ExitCode;
 use std::rc::Rc;
 use std::time::Instant;
 
-use ow_host::app::{self, Outcome, RunOptions};
+use ow_host::app::{self, Outcome, RunOptions, StartupIntroHook};
 use ow_host::args::{self, Command};
 use ow_host::gpu;
-use ow_host::loading_screen::{LoadingProgress, friendly_map_title};
+use ow_host::loading_screen::{LoadingProgress, LoadingScreenRenderer, friendly_map_title};
 use ow_host::sim::StubWorld;
+use ow_host::startup_intro::{StartupIntroConfig, StartupIntroPass, StartupIntroState};
 use ow_host::stats::millis;
+
+fn profile_startup_enabled() -> bool {
+    std::env::var_os("OPENWILLOW_PROFILE_STARTUP")
+        .is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+/// Computes a deterministic FNV-1a-64 cache fingerprint for `full_play` collision combining
+/// `Scene::source_fingerprint`, excluded sublevel names, and synthesized interactive-def count
+/// so `full_play` `.owcbvh` caches never collide with `walk_default` caches (Wave 6 W6-2 / W6-9).
+fn collision_play_fingerprint(
+    base_fp: u64,
+    excluded_levels: &[String],
+    synthesized_iodefs: usize,
+) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ base_fp;
+    let mix = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    mix(&mut h, b"full_play_v1");
+    mix(&mut h, &(synthesized_iodefs as u64).to_le_bytes());
+    for lvl in excluded_levels {
+        mix(&mut h, lvl.to_ascii_lowercase().as_bytes());
+        mix(&mut h, &[0]);
+    }
+    h
+}
+
+/// Reconstructs `LevelCollision::placement_sources` in O(brushes) directly from a disk-cached
+/// `CollisionWorld` and `Scene` (`brush.source == placement_idx` for `0..scene.placements.len()`;
+/// Wave 6 W6-2 / W6-9).
+fn reconstruct_placement_sources_from_world(
+    scene: &Scene,
+    world: &ow_host::movement::collide::CollisionWorld,
+) -> ow_core::DetMap<ow_assets::scene::ExportKey, u32> {
+    let keys: Vec<ow_assets::scene::ExportKey> = scene.placements.keys().copied().collect();
+    let mut seen = vec![false; keys.len()];
+    let mut sources = ow_core::DetMap::new();
+    for brush in world.brushes() {
+        let idx = brush.source as usize;
+        if idx < keys.len() && !seen[idx] {
+            seen[idx] = true;
+            sources.insert(keys[idx], brush.source);
+        }
+    }
+    sources
+}
+
+struct CachedPlayLoad {
+    loaded: ow_host::movement::sanctuary::Loaded,
+    scene_cache_hit: bool,
+    collision_cache_hit: bool,
+    scene_ms: f64,
+    collision_ms: f64,
+    prewarm_ms: f64,
+    pinned_packages: Vec<std::sync::Arc<ow_package::package::Package>>,
+}
+
+/// Parallel-decompresses every unique level `.upk` referenced by `scene.levels` into the
+/// process-wide `Package::load` cache and returns strong `Arc` pins so downstream `MaterialLibrary`,
+/// `SceneLights`, `SceneLighting`, and `GameplayWorldLink` reuse them without sequential disk I/O
+/// after a warm `Scene` binary cache hit (Wave 6 W6-9).
+fn prewarm_scene_level_packages(
+    cooked: &Path,
+    store: &ow_package::PackageStore,
+    level_names: &[String],
+) -> Vec<std::sync::Arc<ow_package::package::Package>> {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut seen: ow_core::DetSet<PathBuf> = ow_core::DetSet::new();
+    for level_name in level_names {
+        let trimmed = level_name.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let resolved = store
+            .paths_named(trimmed)
+            .first()
+            .cloned()
+            .or_else(|| {
+                let candidate = cooked.join(format!("{trimmed}.upk"));
+                candidate.is_file().then_some(candidate)
+            });
+        if let Some(path) = resolved
+            && seen.insert(path.clone())
+        {
+            paths.push(path);
+        }
+    }
+    if paths.len() <= 1 {
+        return paths
+            .into_iter()
+            .filter_map(|p| ow_package::package::Package::load(&p).ok())
+            .collect();
+    }
+    std::thread::scope(|s| {
+        let handles: Vec<_> = paths
+            .iter()
+            .map(|p| s.spawn(move || ow_package::package::Package::load(p).ok()))
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok().flatten())
+            .collect()
+    })
+}
+
+/// Disk-cached equivalent of `sanctuary::load_for_play_at` using `W6-2`'s `Scene` binary cache
+/// (`Scene::load_at_with_cache_status`) and `CollisionWorld` SAH-BVH binary cache
+/// (`CollisionWorld::load_cache_file` / `save_cache_file`), falling back silently to a cold load
+/// on any miss, mismatch, or test environment (Wave 6 W6-2 / W6-9; **UNVERIFIED**).
+fn load_for_play_at_cached(
+    cooked: &Path,
+    map: &str,
+    file: Option<&Path>,
+) -> Result<CachedPlayLoad, String> {
+    use ow_host::movement::collide::CollisionWorld;
+    use ow_host::movement::level::{self, CollisionOptions, LevelCollision};
+    use ow_host::movement::sanctuary;
+
+    let started = Instant::now();
+    let mut defs = DefStore::open(
+        cooked.to_path_buf(),
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .map_err(|e| format!("definition store: {e}"))?;
+    let mut space = ow_object::heap::ObjectSpace::new();
+    let assets = SceneAssets::new(cooked.to_path_buf());
+    let name = PackageName::parse(map).map_err(|e| format!("{map}: {e:?}"))?;
+    let cache_dir = Scene::default_cache_dir();
+    let (mut scene, scene_cache_hit) = Scene::load_at_with_cache_status(
+        &mut defs,
+        &mut space,
+        &assets,
+        &name,
+        file,
+        cache_dir.as_deref(),
+    )
+    .map_err(|e| format!("scene: {e}"))?;
+    let prewarm_started = Instant::now();
+    let pinned_packages = if scene_cache_hit {
+        let level_names: Vec<String> = scene.levels.iter().map(|l| l.name.clone()).collect();
+        prewarm_scene_level_packages(cooked, defs.packages(), &level_names)
+    } else {
+        Vec::new()
+    };
+    let prewarm_ms = prewarm_started.elapsed().as_secs_f64() * 1000.0;
+    let synthesized_iodefs = scene
+        .synthesize_interactive_object_definition_placements(&mut defs, &mut space)
+        .unwrap_or(0);
+    let scene_time = started.elapsed();
+
+    let excluded_levels = sanctuary::landed_excluded_levels(map);
+    let options = CollisionOptions::full_play(excluded_levels.clone());
+    let built = Instant::now();
+    let play_fp = scene
+        .source_fingerprint(&defs)
+        .map(|base_fp| collision_play_fingerprint(base_fp, &excluded_levels, synthesized_iodefs));
+    let cache_path = play_fp.and_then(|fp| CollisionWorld::default_cache_path(map, fp));
+
+    let (collision, collision_cache_hit) = if let (Some(fp), Some(path)) = (play_fp, cache_path.as_deref())
+        && let Ok(world) = CollisionWorld::load_cache_file(path, Some(fp))
+    {
+        let placement_sources = reconstruct_placement_sources_from_world(&scene, &world);
+        (LevelCollision::from_world(world, placement_sources), true)
+    } else {
+        let built_col = level::build_with_options(&scene, &mut defs, &mut space, &options);
+        if let (Some(fp), Some(path)) = (play_fp, cache_path.as_deref()) {
+            let _ = built_col.world.save_cache_file(path, fp);
+        }
+        (built_col, false)
+    };
+    let build_time = built.elapsed();
+
+    let mut text = String::new();
+    if synthesized_iodefs > 0 {
+        let _ = std::fmt::Write::write_fmt(
+            &mut text,
+            format_args!(
+                "scene: {map}, {} levels, {} placements (+{synthesized_iodefs} interactive-def), loaded in {} s (cache={scene_cache_hit}); collision built in {} s (cache={collision_cache_hit})\n",
+                scene.levels.len(),
+                scene.placements.len(),
+                ow_core::fmt::fmt_f(scene_time.as_secs_f64(), 2),
+                ow_core::fmt::fmt_f(build_time.as_secs_f64(), 2),
+            ),
+        );
+    } else {
+        let _ = std::fmt::Write::write_fmt(
+            &mut text,
+            format_args!(
+                "scene: {map}, {} levels, {} placements, loaded in {} s (cache={scene_cache_hit}); collision built in {} s (cache={collision_cache_hit})\n",
+                scene.levels.len(),
+                scene.placements.len(),
+                ow_core::fmt::fmt_f(scene_time.as_secs_f64(), 2),
+                ow_core::fmt::fmt_f(build_time.as_secs_f64(), 2),
+            ),
+        );
+    }
+    Ok(CachedPlayLoad {
+        loaded: sanctuary::Loaded {
+            scene,
+            defs,
+            space,
+            collision,
+            text,
+        },
+        scene_cache_hit,
+        collision_cache_hit,
+        scene_ms: scene_time.as_secs_f64() * 1000.0,
+        collision_ms: build_time.as_secs_f64() * 1000.0,
+        prewarm_ms,
+        pinned_packages,
+    })
+}
+
+/// Returns `true` when `W6-5`'s on-disk `OWTX` GPU texture pack for `plan` already exists on disk
+/// with valid `.tfc` stamps so `prepare_windowed_play_map` can skip redundant parallel CPU `.tfc`
+/// pre-decoding (`PlayDrawer::attach` will load straight from `.owtx`, falling back cleanly to
+/// `gpu_source` if the file turns out stale or corrupt; Wave 6 W6-5 / W6-9).
+fn has_warm_gpu_texture_pack(cooked: &Path, plan: &DrawPlan) -> bool {
+    let Some(dir) = ow_host::render::GpuTextureDiskCache::default_dir() else {
+        return false;
+    };
+    let stamps = ow_host::play::collect_cooked_tfc_source_stamps(cooked);
+    if stamps.is_empty() {
+        return false;
+    }
+    let key = ow_host::render::GpuTextureDiskCache::plan_pack_key(plan);
+    let pack_path = dir.join(format!("{key}.owtx"));
+    std::fs::metadata(&pack_path)
+        .map(|m| m.is_file() && m.len() >= 16)
+        .unwrap_or(false)
+}
+
+/// Live `StartupIntroHook` combining Borderlands 2's authentic startup intro (`StartupIntroState` +
+/// `StartupIntroPass`: `2K_logo` -> `Gearbox_logo` -> optional `Attract`) with Borderlands 2's real
+/// `LT_<Map>_SF.upk` loading screen backdrop (`LoadingScreenRenderer::load_backdrop_from_install`)
+/// and `< 150 ms` warm-cache instant bypass (`should_bypass_instant_load`; Wave 6 W6-1 / W6-5 / W6-9).
+struct Bl2IntroAndLoadingHook {
+    install_root: PathBuf,
+    map_name: String,
+    progress: LoadingProgress,
+    intro_state: StartupIntroState,
+    intro_pass: Option<(wgpu::TextureFormat, StartupIntroPass)>,
+    loading_renderer: Option<(wgpu::TextureFormat, LoadingScreenRenderer)>,
+    loader_ready: bool,
+}
+
+impl Bl2IntroAndLoadingHook {
+    fn new(
+        install_root: PathBuf,
+        map_name: String,
+        progress: LoadingProgress,
+        skip_intro: bool,
+    ) -> Self {
+        let config = if skip_intro {
+            StartupIntroConfig::skipped()
+        } else {
+            StartupIntroConfig::standard()
+        };
+        let intro_state = StartupIntroState::from_install(config, &install_root);
+        Self {
+            install_root,
+            map_name,
+            progress,
+            intro_state,
+            intro_pass: None,
+            loading_renderer: None,
+            loader_ready: false,
+        }
+    }
+}
+
+impl StartupIntroHook for Bl2IntroAndLoadingHook {
+    fn is_active(&self) -> bool {
+        if !self.intro_state.is_complete() {
+            return true;
+        }
+        // Intro is complete (or skipped via `--skip-intro` / map transition). Stay active ONLY
+        // while the background loader is still running so our `LoadingScreenRenderer` displays the
+        // real `LT_<Map>_SF.upk` backdrop; the instant `progress.is_ready()` flips true, yield
+        // immediately so `app.rs` transitions to Frame 1 with zero hold/flash!
+        !(self.loader_ready || self.progress.is_ready())
+    }
+
+    fn window_event(&mut self, event: &winit::event::WindowEvent) {
+        use winit::event::{ElementState, MouseButton, WindowEvent};
+        use winit::keyboard::{KeyCode, PhysicalKey};
+
+        if self.intro_state.is_complete() {
+            return;
+        }
+        match event {
+            WindowEvent::KeyboardInput { event: key_ev, .. }
+                if key_ev.state == ElementState::Pressed && !key_ev.repeat =>
+            {
+                match key_ev.physical_key {
+                    PhysicalKey::Code(KeyCode::Escape) => self.intro_state.skip_all(),
+                    PhysicalKey::Code(KeyCode::Space | KeyCode::Enter | KeyCode::NumpadEnter) => {
+                        let _ = self.intro_state.skip_current();
+                    }
+                    _ => {}
+                }
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } => {
+                let _ = self.intro_state.skip_current();
+            }
+            _ => {}
+        }
+    }
+
+    fn set_loader_ready(&mut self, ready: bool) {
+        self.loader_ready = ready;
+    }
+
+    fn encode(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        size: (u32, u32),
+        dt: Duration,
+        progress: &LoadingProgress,
+    ) -> Result<bool, String> {
+        let format = target.texture().format();
+        if !self.intro_state.is_complete() {
+            self.intro_state.tick(dt.as_secs_f32());
+            if self.intro_state.is_complete() && (self.loader_ready || progress.is_ready()) {
+                return Ok(false);
+            }
+            if !self.intro_state.is_complete() {
+                let needs_new = self
+                    .intro_pass
+                    .as_ref()
+                    .is_none_or(|(fmt, _)| *fmt != format);
+                if needs_new {
+                    self.intro_pass = Some((format, StartupIntroPass::new(device, format)));
+                }
+                if let Some((_, pass)) = self.intro_pass.as_mut() {
+                    pass.encode(device, queue, encoder, target, size, &self.intro_state);
+                }
+                return Ok(true);
+            }
+        }
+
+        if self.loader_ready || progress.is_ready() {
+            return Ok(false);
+        }
+
+        let needs_new = self
+            .loading_renderer
+            .as_ref()
+            .is_none_or(|(fmt, _)| *fmt != format);
+        if needs_new {
+            let mut renderer = LoadingScreenRenderer::new(device, format);
+            let _ = renderer.load_backdrop_from_install(
+                device,
+                queue,
+                &self.install_root,
+                &self.map_name,
+            );
+            self.loading_renderer = Some((format, renderer));
+        }
+        if let Some((_, renderer)) = self.loading_renderer.as_mut() {
+            if renderer.should_bypass_instant_load(progress) {
+                return Ok(false);
+            }
+            renderer.encode(queue, encoder, target, size, dt, progress);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
 
 use ow_core::{PackageName, ParityMode};
 use ow_defs::DefStore;
@@ -40,6 +421,7 @@ const CLASSIC_RESPAWN_USAGE_NOTE: &str =
     "       optional --play flag: [--classic-respawn] (use authentic 12.3 s BL2 respawn & 1.8 s Fast Travel timings instead of default FastWarp 2.4 s / 0.55 s; UNVERIFIED)";
 
 fn main() -> ExitCode {
+    let process_start_t0 = Instant::now();
     let mut raw: Vec<std::ffi::OsString> = Vec::new();
     let mut classic_respawn = false;
     for arg in std::env::args_os().skip(1) {
@@ -115,6 +497,7 @@ fn main() -> ExitCode {
             save_slot,
             import_bl2_save,
             front_end,
+            skip_intro,
         } => match check(&game) {
             Ok(()) => play(
                 &game,
@@ -134,6 +517,8 @@ fn main() -> ExitCode {
                     no_ui,
                     fov_deg,
                     respawn_speed_mode,
+                    skip_intro,
+                    startup_wall_t0: process_start_t0,
                 }),
                 save_slot,
                 import_bl2_save.as_deref(),
@@ -287,8 +672,16 @@ fn scene_window(
     };
     let mut space = ow_object::heap::ObjectSpace::new();
     let assets = SceneAssets::new(install.cooked.clone());
-    let scene = match Scene::load_at(&mut defs, &mut space, &assets, &name, map_file.as_deref()) {
-        Ok(scene) => scene,
+    let scene_cache_dir = Scene::default_cache_dir();
+    let scene = match Scene::load_at_with_cache_status(
+        &mut defs,
+        &mut space,
+        &assets,
+        &name,
+        map_file.as_deref(),
+        scene_cache_dir.as_deref(),
+    ) {
+        Ok((scene, _)) => scene,
         Err(e) => {
             eprintln!("ow-host: loading {map}: {e}");
             return ExitCode::from(1);
@@ -792,6 +1185,10 @@ struct PlayWindow {
     /// Respawn & voluntary Fast Travel timing mode (`FastWarp` default in `--play`, `ClassicBl2` with `--classic-respawn`;
     /// Wave 2 Q4, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
     respawn_speed_mode: ow_host::down::RespawnSpeedMode,
+    /// Skip Borderlands 2's startup intro sequence (`--skip-intro`; Wave 6 W6-1 / W6-9).
+    skip_intro: bool,
+    /// Process-entry `Instant` for `OPENWILLOW_PROFILE_STARTUP=1` Frame 1 wall-clock reporting.
+    startup_wall_t0: Instant,
 }
 
 /// Hard upper bound on consecutive cross-map Fast Travel transitions to guard against runaway loops (lane WAB-INT).
@@ -891,6 +1288,7 @@ where
     let mut it = current_args.into_iter();
     let mut replaced_map = false;
     let mut has_front_end = false;
+    let mut has_skip_intro = false;
     let mut replaced_save_slot = false;
     while let Some(arg) = it.next() {
         match arg.to_str() {
@@ -904,6 +1302,12 @@ where
                 if target_is_front_end && !has_front_end {
                     next_args.push(arg);
                     has_front_end = true;
+                }
+            }
+            Some("--skip-intro") => {
+                if !has_skip_intro {
+                    next_args.push(arg);
+                    has_skip_intro = true;
                 }
             }
             Some("--save-slot") => {
@@ -930,6 +1334,9 @@ where
     }
     if target_is_front_end && !has_front_end {
         next_args.push(std::ffi::OsString::from("--front-end"));
+    }
+    if !has_skip_intro {
+        next_args.push(std::ffi::OsString::from("--skip-intro"));
     }
     if let Some(slot) = save_slot
         && !replaced_save_slot
@@ -1366,15 +1773,11 @@ fn play(
 }
 
 struct PreloadedUiSwfs {
+    /// Frame 1 primary HUD bundle (`UI_HUD.HUD`, ~5-10 ms warm from `W6-3` `OWSWFC01` disk cache).
+    /// All secondary menus (`StatusMenu`, `Skills`, `Map`, `Missions`, `Vendor`, `Pause`,
+    /// `FastTravel`, `Scope`) are queued lazily in background threads via `W6-3`'s
+    /// `PlayWorld::queue_secondary_menus_for_play` so Frame 1 never blocks on unopened menus!
     hud: (Result<ow_assets::swf_movie::HudSwfBundle, String>, Duration),
-    status_menu: (Result<ow_assets::swf_movie::StatusMenuSwfBundle, String>, Duration),
-    skill_tree: Option<(Result<ow_assets::skill_tree::SkillTreeBundle, String>, Duration)>,
-    tactical_map: Option<(Result<ow_assets::tactical_map::TacticalMapBundle, String>, Duration)>,
-    mission_log: Option<(Result<ow_assets::mission_log::MissionLogBundle, String>, Duration)>,
-    vendor: (Result<ow_assets::swf_movie::VendingMachineSwfBundle, String>, Duration),
-    pause: (Result<ow_assets::swf_movie::PauseMenuSwfBundle, String>, Duration),
-    fast_travel: Option<(Result<ow_assets::swf_movie::FastTravelSwfBundle, String>, Duration)>,
-    scope: (Result<ow_assets::swf_movie::ScopeSwfBundle, String>, Duration),
 }
 
 struct PreloadedUiAndMeta {
@@ -1390,7 +1793,7 @@ fn preload_ui_and_meta(
     install_root: &Path,
     cooked: &Path,
     map: &str,
-    map_upk: Option<&Path>,
+    _map_upk: Option<&Path>,
     want_ui_swfs: bool,
     is_sanctuary_map: bool,
 ) -> Box<PreloadedUiAndMeta> {
@@ -1401,165 +1804,81 @@ fn preload_ui_and_meta(
     let loc_ref = loc_dir.as_deref();
     let (ui_swfs, challenges, travel_destinations, sanctuary_mission_def, respawn_loc, campaign_missions) =
         std::thread::scope(|scope| {
-            // Worker A: HUD + StatusMenu + StatusMenu sub-tabs (Skill Tree, Tactical Map, Mission Log).
-            let swf_primary_h = scope.spawn(move || {
+            // Worker A: Frame-1 primary HUD ONLY (`UI_HUD.HUD`, disk-cached by W6-3 `OWSWFC01`).
+            // All secondary menus warm off-thread after Frame 1 via `queue_secondary_menus_for_play`.
+            let swf_hud_h = scope.spawn(move || {
                 if !want_ui_swfs {
                     return None;
                 }
-                let (hud, status_menu) = std::thread::scope(|s2| {
-                    let h1 = s2.spawn(|| {
-                        let hud_t = Instant::now();
-                        (
-                            ow_assets::swf_movie::convert_hud_bundle(cooked, loc_ref)
-                                .map_err(|e| e.to_string()),
-                            hud_t.elapsed(),
-                        )
-                    });
-                    let h2 = s2.spawn(|| {
-                        let inv_t = Instant::now();
-                        (
-                            ow_assets::swf_movie::convert_status_menu_bundle_with_loc(cooked, loc_ref)
-                                .map_err(|e| e.to_string()),
-                            inv_t.elapsed(),
-                        )
-                    });
-                    (h1.join().unwrap(), h2.join().unwrap())
-                });
-                let (skill_tree, tactical_map, mission_log) = if status_menu.0.is_ok() {
-                    std::thread::scope(|s2| {
-                        let sk_h = s2.spawn(|| {
-                            let sk_t = Instant::now();
-                            (
-                                ow_assets::skill_tree::extract_siren_skill_tree_bundle(cooked, loc_ref)
-                                    .map_err(|e| e.to_string()),
-                                sk_t.elapsed(),
-                            )
-                        });
-                        let mp_h = s2.spawn(|| {
-                            let mp_t = Instant::now();
-                            (
-                                ow_assets::tactical_map::extract_tactical_map_bundle(cooked, map)
-                                    .map_err(|e| e.to_string()),
-                                mp_t.elapsed(),
-                            )
-                        });
-                        let ms_h = s2.spawn(|| {
-                            let ms_t = Instant::now();
-                            (
-                                ow_assets::mission_log::extract_mission_log_bundle(cooked, loc_ref)
-                                    .map_err(|e| e.to_string()),
-                                ms_t.elapsed(),
-                            )
-                        });
-                        (
-                            Some(sk_h.join().unwrap()),
-                            Some(mp_h.join().unwrap()),
-                            Some(ms_h.join().unwrap()),
-                        )
-                    })
-                } else {
-                    (None, None, None)
-                };
-                Some((hud, status_menu, skill_tree, tactical_map, mission_log))
+                let hud_t = Instant::now();
+                let hud = (
+                    ow_assets::swf_movie::convert_hud_bundle(cooked, loc_ref)
+                        .map_err(|e| e.to_string()),
+                    hud_t.elapsed(),
+                );
+                Some(PreloadedUiSwfs { hud })
             });
 
-            // Worker B: Secondary SWF bundles (Vendor, Pause, FastTravel, Scope).
-            let swf_secondary_h = scope.spawn(move || {
-                if !want_ui_swfs {
-                    return None;
-                }
-                let ven_t = Instant::now();
-                let vendor = (
-                    ow_assets::swf_movie::prepare_vending_machine_swf_bundle(install_root, map_upk)
-                        .map_err(|e| e.to_string()),
-                    ven_t.elapsed(),
-                );
-                let pau_t = Instant::now();
-                let pause = (
-                    ow_assets::swf_movie::prepare_pause_menu_swf_bundle(install_root)
-                        .map_err(|e| e.to_string()),
-                    pau_t.elapsed(),
-                );
-                let fast_travel = map_upk.map(|p| {
-                    let ft_t = Instant::now();
-                    (
-                        ow_assets::swf_movie::prepare_fast_travel_swf_bundle(install_root, p)
-                            .map_err(|e| e.to_string()),
-                        ft_t.elapsed(),
-                    )
-                });
-                let sc_t = Instant::now();
-                let scope_b = (
-                    ow_assets::swf_movie::prepare_scope_swf_bundle(install_root)
-                        .map_err(|e| e.to_string()),
-                    sc_t.elapsed(),
-                );
-                Some((vendor, pause, fast_travel, scope_b))
-            });
-
-            // Worker C: Cooked campaign missions hydration (off main thread!) + Challenges + Travel destinations.
+            // Worker B: Disk-cached challenges (`OWCHLG01`) + travel destinations (`OWFTDS01`) +
+            // campaign missions hydration (W6-4).
             let meta_h = scope.spawn(move || {
-                let mut runner = ow_host::sanctuary_slice::CampaignMissionRunner::new();
-                let _ = runner.hydrate_from_cooked(cooked);
-                let challenges = ow_assets::challenges::extract_challenges_from_cooked(cooked)
-                    .map_err(|e| e.to_string());
-                let mut travel_destinations =
-                    ow_host::fast_travel_station::discover_installed_travel_destinations_sorted(cooked);
-                let current_map_stem = map
-                    .strip_suffix("_P")
-                    .or_else(|| map.strip_suffix("_p"))
-                    .unwrap_or(map);
-                for dest in &mut travel_destinations {
-                    let pkg_stem = dest
-                        .map_package_name
-                        .strip_suffix("_P")
-                        .or_else(|| dest.map_package_name.strip_suffix("_p"))
-                        .unwrap_or(&dest.map_package_name);
-                    dest.is_current_map = dest.map_package_name.eq_ignore_ascii_case(map)
-                        || pkg_stem.eq_ignore_ascii_case(current_map_stem)
-                        || dest.station_id.eq_ignore_ascii_case(current_map_stem);
-                }
-                let (sanctuary_mission_def, respawn_loc) = if is_sanctuary_map {
-                    let def = ow_assets::mission_log::extract_mission_definition(
-                        cooked,
-                        ow_host::sanctuary_slice::SANCTUARY_FIRE_MISSION_PATH,
-                    )
-                    .map_err(|e| e.to_string());
-                    let loc = ow_host::down::HostPlayDownRuntime::load_respawn_localization(install_root);
-                    (Some(def), Some(loc))
-                } else {
-                    (None, None)
-                };
-                (
-                    challenges,
-                    travel_destinations,
-                    sanctuary_mission_def,
-                    respawn_loc,
-                    runner,
-                )
+                let (challenges, travel_destinations, runner, sanctuary_extra) =
+                    std::thread::scope(|s2| {
+                        let ch_h = s2.spawn(|| {
+                            ow_assets::challenges::extract_challenges_from_cooked(cooked)
+                                .map_err(|e| e.to_string())
+                        });
+                        let td_h = s2.spawn(|| {
+                            let mut td = ow_host::fast_travel_station::discover_installed_travel_destinations_sorted(cooked);
+                            let current_map_stem = map
+                                .strip_suffix("_P")
+                                .or_else(|| map.strip_suffix("_p"))
+                                .unwrap_or(map);
+                            for dest in &mut td {
+                                let pkg_stem = dest
+                                    .map_package_name
+                                    .strip_suffix("_P")
+                                    .or_else(|| dest.map_package_name.strip_suffix("_p"))
+                                    .unwrap_or(&dest.map_package_name);
+                                dest.is_current_map = dest.map_package_name.eq_ignore_ascii_case(map)
+                                    || pkg_stem.eq_ignore_ascii_case(current_map_stem)
+                                    || dest.station_id.eq_ignore_ascii_case(current_map_stem);
+                            }
+                            td
+                        });
+                        let run_h = s2.spawn(|| {
+                            let mut runner = ow_host::sanctuary_slice::CampaignMissionRunner::new();
+                            let _ = runner.hydrate_from_cooked(cooked);
+                            runner
+                        });
+                        let sanc_h = s2.spawn(|| {
+                            if is_sanctuary_map {
+                                let def = ow_assets::mission_log::extract_mission_definition(
+                                    cooked,
+                                    ow_host::sanctuary_slice::SANCTUARY_FIRE_MISSION_PATH,
+                                )
+                                .map_err(|e| e.to_string());
+                                let loc = ow_host::down::HostPlayDownRuntime::load_respawn_localization(
+                                    install_root,
+                                );
+                                (Some(def), Some(loc))
+                            } else {
+                                (None, None)
+                            }
+                        });
+                        (
+                            ch_h.join().unwrap(),
+                            td_h.join().unwrap(),
+                            run_h.join().unwrap(),
+                            sanc_h.join().unwrap(),
+                        )
+                    });
+                (challenges, travel_destinations, sanctuary_extra.0, sanctuary_extra.1, runner)
             });
 
-            let primary = swf_primary_h.join().unwrap();
-            let secondary = swf_secondary_h.join().unwrap();
+            let ui_swfs = swf_hud_h.join().unwrap();
             let (challenges, travel_destinations, sanctuary_mission_def, respawn_loc, runner) =
                 meta_h.join().unwrap();
-            let ui_swfs = match (primary, secondary) {
-                (
-                    Some((hud, status_menu, skill_tree, tactical_map, mission_log)),
-                    Some((vendor, pause, fast_travel, scope_b)),
-                ) => Some(PreloadedUiSwfs {
-                    hud,
-                    status_menu,
-                    skill_tree,
-                    tactical_map,
-                    mission_log,
-                    vendor,
-                    pause,
-                    fast_travel,
-                    scope: scope_b,
-                }),
-                _ => None,
-            };
             (
                 ui_swfs,
                 challenges,
@@ -2101,6 +2420,7 @@ struct WindowedPlayLoadReq {
 struct PreparedWindowedPlayMap {
     install: ow_host::Install,
     map: String,
+    map_upk_path: Option<PathBuf>,
     campaign_profile: ow_host::loadout::CampaignStartProfile,
     fast_menu_mode: bool,
     front_end: bool,
@@ -2116,6 +2436,11 @@ struct PreparedWindowedPlayMap {
     gun: ow_host::weapon::Gun,
     fast_travel_stations: ow_host::fast_travel_station::FastTravelStationsState,
     gameplay_link: Option<ow_host::play::world_sync::GameplayWorldLink>,
+    pending_gameplay_rx: Option<
+        std::sync::mpsc::Receiver<
+            Result<(ow_host::play::world_sync::GameplayWorldLink, ow_host::world::LoadSummary), String>,
+        >,
+    >,
     package_store: ow_package::store::PackageStore,
     scene: Scene,
     library: MaterialLibrary,
@@ -2366,7 +2691,12 @@ fn run_persistent_windowed_play(
                 friendly_map_title(&map),
                 loading_screen_subtitle(is_menu_map, front_end, hop_index),
             );
+            let _ = progress.load_bl2_assets(&install.root, &map);
             progress.set_stage(0.05, "Loading level geometry...");
+            let progress_for_hook = progress.clone();
+            let hook_install_root = install.root.clone();
+            let hook_map_name = map.clone();
+            let skip_intro_for_hop = window.skip_intro || hop_index > 0;
 
             let stats = Rc::new(RefCell::new(PlayStats::default()));
             let draw = Rc::new(RefCell::new(PlayDrawReport::default()));
@@ -2380,7 +2710,7 @@ fn run_persistent_windowed_play(
             });
 
             let window_for_build = window.clone();
-            app::spawn_loading_session(
+            let pending = app::spawn_loading_session(
                 progress,
                 move |prog| prepare_windowed_play_map(req, Some(&prog)).map_err(|(_, msg)| msg),
                 move |prepared| {
@@ -2394,7 +2724,13 @@ fn run_persistent_windowed_play(
                         action_bridge,
                     ))
                 },
-            )
+            )?;
+            Ok(pending.with_startup_intro(Box::new(Bl2IntroAndLoadingHook::new(
+                hook_install_root,
+                hook_map_name,
+                progress_for_hook,
+                skip_intro_for_hop,
+            ))))
         }
     };
 
@@ -2605,19 +2941,20 @@ fn play_single_map(
             friendly_map_title(&map),
             loading_screen_subtitle(is_menu_map, front_end, env_depth),
         );
+        let _ = progress.load_bl2_assets(&req.install.root, &map);
         progress.set_stage(0.05, "Loading level geometry...");
+        let progress_for_hook = progress.clone();
+        let hook_install_root = req.install.root.clone();
+        let hook_map_name = map.clone();
+        let skip_intro_for_run = window.skip_intro || env_depth > 0;
         let window_for_build = window.clone();
         let stats_for_build = Rc::clone(&stats);
         let draw_for_build = Rc::clone(&draw);
         let bridge_for_build = action_bridge.clone();
         let attached_for_build = Rc::clone(&session_attached);
-        match app::run_play_with_loading(
-            options,
-            window.size,
+        let pending = app::spawn_loading_session(
             progress,
-            move |prog| {
-                prepare_windowed_play_map(req, Some(&prog)).map_err(|(_, msg)| msg)
-            },
+            move |prog| prepare_windowed_play_map(req, Some(&prog)).map_err(|(_, msg)| msg),
             move |prepared| {
                 attached_for_build.set(true);
                 Ok(assemble_windowed_play_session(
@@ -2629,7 +2966,18 @@ fn play_single_map(
                     bridge_for_build,
                 ))
             },
-        ) {
+        )
+        .map(|session| {
+            session.with_startup_intro(Box::new(Bl2IntroAndLoadingHook::new(
+                hook_install_root,
+                hook_map_name,
+                progress_for_hook,
+                skip_intro_for_run,
+            )))
+        });
+        match pending.and_then(|session| {
+            app::run_play_persistent(options, window.size, session, |_sim| Ok(None))
+        }) {
             Ok(report) => print_run(&report, options),
             Err(e) => {
                 eprintln!("ow-host: {e}");
@@ -3194,6 +3542,8 @@ fn prepare_windowed_play_map(
         scripted,
     } = req;
 
+    let profile_startup = profile_startup_enabled();
+    let prepare_started = Instant::now();
     update_loading_stage(progress, 0.05, "Loading level geometry...");
     if loading_cancelled(progress) {
         return Err((ExitCode::SUCCESS, String::new()));
@@ -3311,12 +3661,25 @@ fn prepare_windowed_play_map(
         None
     };
 
-    let loaded = match sanctuary::load_for_play_at(&install.cooked, &map, map_file.as_deref()) {
+    let cached_play_load = match load_for_play_at_cached(&install.cooked, &map, map_file.as_deref()) {
         Ok(loaded) => loaded,
         Err(e) => {
             return Err((ExitCode::from(1), format!("ow-host: loading {map}: {e}")));
         }
     };
+    let _pinned_warm_sublevels = cached_play_load.pinned_packages;
+    if profile_startup {
+        eprintln!(
+            "[STARTUP_PROFILE] STAGE scene_ms={} (cache_hit={}) prewarm_sublevels_ms={} (count={}) collision_ms={} (cache_hit={})",
+            ow_core::fmt::fmt_f(cached_play_load.scene_ms, 2),
+            cached_play_load.scene_cache_hit,
+            ow_core::fmt::fmt_f(cached_play_load.prewarm_ms, 2),
+            _pinned_warm_sublevels.len(),
+            ow_core::fmt::fmt_f(cached_play_load.collision_ms, 2),
+            cached_play_load.collision_cache_hit,
+        );
+    }
+    let loaded = cached_play_load.loaded;
     if loading_cancelled(progress) {
         return Err((ExitCode::SUCCESS, String::new()));
     }
@@ -3804,6 +4167,11 @@ fn prepare_windowed_play_map(
 
     // The map as a Wave-2 GameplayWorld (lane H-PLAY-SYNC), on its own thread, in Off: the slice gate counts only there.
     let skip_menu_world = fast_menu_mode && window.world_pawns.is_empty();
+    let mut pending_gameplay_rx: Option<
+        std::sync::mpsc::Receiver<
+            Result<(GameplayWorldLink, ow_host::world::LoadSummary), String>,
+        >,
+    > = None;
     let mut gameplay = if on_world && !skip_menu_world {
         let (nav_map, nav_problems) = ow_host::nav::NavMap::from_scene(&scene, &defs);
         if !nav_problems.is_empty() {
@@ -3825,8 +4193,20 @@ fn prepare_windowed_play_map(
             )?;
             Ok((gw.with_fov_deg(gameplay_fov_deg), summary))
         });
-        if use_parallel_startup {
-            // Overlap 5s GameplayWorld bring-up with materials/lights/arms/3D weapons/DrawPlan on the loader thread!
+        if use_parallel_startup && !scripted && window.world_pawns.is_empty() {
+            // Non-blocking Wave 6 W6-9 instant-launch: run `ParityMode::Off` GameplayWorld bring-up
+            // off-thread and attach cleanly on the first `PlayWorld::step()` tick after completion
+            // so Frame 1 never blocks on world VM bring-up!
+            let (gw_tx, gw_rx) = std::sync::mpsc::channel();
+            let _ = std::thread::Builder::new()
+                .name("ow-world-bringup".into())
+                .spawn(move || {
+                    let _ = gw_tx.send(GameplayWorldLink::spawn(build));
+                });
+            pending_gameplay_rx = Some(gw_rx);
+            None
+        } else if use_parallel_startup {
+            // Overlap GameplayWorld bring-up with materials/lights/arms/3D weapons/DrawPlan on the loader thread!
             startup_workers.async_world_handle = Some(std::thread::spawn(move || GameplayWorldLink::spawn(build)));
             None
         } else {
@@ -3855,317 +4235,586 @@ fn prepare_windowed_play_map(
     if loading_cancelled(progress) {
         return Err((ExitCode::SUCCESS, String::new()));
     }
-    update_loading_stage(progress, 0.35, "Building lighting & materials...");
-    // Drawn with the materials, lights, terrain, and BSP as `scene_window` draws them (lanes H8/V4/F1); drawing never feeds the simulation.
+    update_loading_stage(progress, 0.35, "Building lighting, arms & world...");
+    // Wave 6 W6-9 parallel CPU startup stage (`std::thread::scope`): run independent map-load CPU
+    // stages concurrently while preserving 100% deterministic merge order (`BTreeMap`/`DetMap` only):
+    //   Branch A: `MaterialLibrary::read` + `SceneLights::read` + `SceneLighting::read` + terrain + BSP
+    //   Branch B: Maya first-person `ArmsLayer` + 3D Gestalt `LoadoutVisuals` (on a cloned `PackageStore`)
+    //   Branch C: `DoorsState` + `AmbientVfxState` + `LevelTravelPortalSet` + cooked chapter anchors
     let excluded_levels = sanctuary::landed_excluded_levels(&map);
-    let read_started = Instant::now();
-    let mut library = MaterialLibrary::read(&mut defs, &mut space, &scene);
-    if !library.decals.is_empty() {
-        println!(
-            "allowlisted graffiti decals: {} projection(s) decoded for DrawPlan",
-            library.decals.len()
-        );
-    }
-    let mut lights = SceneLights::read(&mut defs, &mut space, &scene);
-    let lighting = Lighting::from_scene(&lights);
     let spawn_eye = mover.eye();
     let spawn_eye_f32 = [spawn_eye[0] as f32, spawn_eye[1] as f32, spawn_eye[2] as f32];
-    let has_bounded_pp = !lights.bounded_post_process_volumes.is_empty();
-    let post_process = if has_bounded_pp {
-        println!(
-            "post-process volumes: {} bounded volume(s) wired for per-camera stacking",
-            lights.bounded_post_process_volumes.len()
-        );
-        Some(lights.post_process_for_camera(spawn_eye_f32))
-    } else {
-        lights.post_process.clone()
-    };
-    let post_process_lut = match post_process.as_ref() {
-        Some(pp) => {
-            println!("{}", pp.summary());
-            match ow_host::lighting::decode_color_grading_lut(&defs, &scene, pp) {
-                Ok(Some(tex)) => {
-                    let (w, h) = tex.mips.first().map_or((0, 0), |m| (m.width, m.height));
-                    println!("post-process LUT decoded: {w}x{h} ({} mips)", tex.mips.len());
-                    Some(tex)
+    let has_dlc_roots = !ow_core::install::dlc_content_roots(&install.cooked).is_empty();
+    let pkgs_for_arms = defs.packages().preview_clone();
+    let pkgs_for_world_aux = defs.packages().preview_clone();
+    let parallel_stage_started = Instant::now();
+
+    let (mat_light_res, arms_weapons_res, aux_res) = std::thread::scope(|scope| {
+        let scene_ref = &scene;
+        let excluded_ref = &excluded_levels;
+        let map_ref = &map;
+        let install_ref = &install;
+        let window_ref = &window;
+        let play_loadout_ref = &play_loadout;
+        let starter_pistol_ref = &starter_pistol_slot;
+        let collision_ref = &collision;
+
+        // Branch B: Native Maya first-person arms + 3D Gestalt weapons (isolated DefStore/ObjectSpace).
+        let arms_h = scope.spawn(move || -> Result<_, (ExitCode, String)> {
+            let arms_stage_t = Instant::now();
+            let mut local_defs = DefStore::new(
+                pkgs_for_arms,
+                IdentityPolicy::FirstInScanOrder,
+                ParityMode::Off,
+            );
+            let mut local_space = ow_object::heap::ObjectSpace::new();
+            let mut local_library = MaterialLibrary::default();
+            let mut arms = match &window_ref.arms {
+                Some(dir) => match ow_host::anim::arms::load(
+                    &mut local_defs,
+                    &mut local_space,
+                    std::slice::from_ref(dir),
+                ) {
+                    Ok(arms) => {
+                        let arm_mats = ow_host::viewmodel::resolve_arms_materials(
+                            &install_ref.cooked,
+                            &arms.mesh.materials,
+                            &mut local_defs,
+                            &mut local_space,
+                            scene_ref,
+                            &mut local_library,
+                            None,
+                        );
+                        let diff_n = arm_mats.iter().filter(|m| m.diffuse.is_some()).count();
+                        let nrm_n = arm_mats.iter().filter(|m| m.normal.is_some()).count();
+                        println!(
+                            "arms: {} bones, {} vertices, {} triangles, {} materials ({} diffuse, {} normal), posed by {}",
+                            arms.skeleton.bone_count(),
+                            arms.mesh.vertices.len(),
+                            arms.mesh.triangle_count(),
+                            arm_mats.len(),
+                            diff_n,
+                            nrm_n,
+                            ow_host::anim::tree::report::HANDS_TREE
+                        );
+                        Some(ow_host::anim::arms::ArmsLayer::new(arms).with_materials(arm_mats))
+                    }
+                    Err(e) => {
+                        return Err((
+                            ExitCode::from(1),
+                            format!("ow-host: loading the arms from {}: {e}", dir.display()),
+                        ));
+                    }
+                },
+                None if fast_menu_mode => None,
+                None => {
+                    let arms_started = Instant::now();
+                    match ow_host::viewmodel::load_native_maya_arms(
+                        &install_ref.cooked,
+                        &mut local_defs,
+                        &mut local_space,
+                        scene_ref,
+                        &mut local_library,
+                    ) {
+                        Ok((layer, rep)) => {
+                            println!(
+                                "arms (native {} in {} ms): {} bones, {} vertices, {} triangles, {} materials ({} diffuse, {} normal, procedural_pose={})",
+                                rep.source,
+                                millis(arms_started.elapsed()),
+                                rep.bones,
+                                rep.vertices,
+                                rep.triangles,
+                                rep.materials,
+                                rep.diffuse_textures,
+                                rep.normal_textures,
+                                rep.procedural_pose,
+                            );
+                            Some(layer)
+                        }
+                        Err(e) => {
+                            println!("arms (native): unavailable ({e})");
+                            None
+                        }
+                    }
                 }
-                Ok(None) => None,
-                Err(e) => {
-                    println!("post-process LUT decode note: {e}");
-                    None
+            };
+            if play_loadout_ref.as_ref().is_some_and(ow_host::loadout::PlayLoadout::is_empty)
+                && let Some(ref mut a) = arms
+            {
+                a.set_unarmed(true);
+            }
+            let mut dlc_weapon_ctx: Option<Box<DlcWeaponContext>> = None;
+            let mut dlc_weapon_failed = false;
+            let mut prewarmed_starter_pistol_visual: Option<ow_host::viewmodel::WeaponVisualSlot> =
+                None;
+            let weapon_visuals = play_loadout_ref.as_ref().map(|loadout| {
+                if loadout.is_empty() {
+                    if let Some(starter_slot) = starter_pistol_ref.as_ref() {
+                        let prewarm_started = Instant::now();
+                        let mut base_cache = ow_core::DetMap::new();
+                        match ow_host::viewmodel::assemble_weapon_slot_visual(
+                            0,
+                            starter_slot,
+                            &mut local_defs,
+                            &mut local_space,
+                            scene_ref,
+                            &mut local_library,
+                            &mut base_cache,
+                        ) {
+                            Ok((visual, rep)) => {
+                                println!(
+                                    "weapons (3D Gestalt): unarmed start; pre-warmed starter pistol {} ({} verts, {} tris, {} mats in {} ms)",
+                                    rep.title,
+                                    rep.vertices,
+                                    rep.triangles,
+                                    rep.materials,
+                                    millis(prewarm_started.elapsed()),
+                                );
+                                prewarmed_starter_pistol_visual = Some(visual.with_key(
+                                    ow_host::viewmodel::WeaponVisualKey::from_slot(starter_slot),
+                                ));
+                            }
+                            Err(e) => {
+                                println!(
+                                    "weapons (3D Gestalt): unarmed start (starter pistol pre-warm skipped: {e})"
+                                );
+                            }
+                        }
+                    } else {
+                        println!(
+                            "weapons (3D Gestalt): unarmed start (waiting for Ep1_WeaponLocker pickup)"
+                        );
+                    }
+                    return ow_host::viewmodel::LoadoutVisuals::new(Vec::new());
                 }
-            }
-        }
-        None => {
-            println!("post-process: none decoded (using clean-room defaults)");
-            None
-        }
-    };
-    let baked = SceneLighting::read(&defs, &scene, lights.sun.as_ref().and_then(|s| s.light_guid));
-    let mut terrains = scene.decode_terrains_excluding(&defs, &excluded_levels);
-    library.prepare_terrain_textures(&mut defs, &mut space, &scene, &mut terrains.meshes);
-    let bsp = scene.decode_bsp_batches_excluding(
-        &defs,
-        &ow_assets::bsp::BspBatchOptions::default(),
-        &excluded_levels,
-    );
-    let bsp_materials = library.prepare_bsp_materials(&mut defs, &mut space, &scene, &bsp.batches);
-    let dynamic_lights = std::mem::take(&mut lights.dynamic_lights);
-    let bounded_pp_lights = has_bounded_pp.then(|| Box::new(lights.clone()));
-    let extended_track_count = lights
-        .day_night_extended
-        .as_ref()
-        .map_or(0, ow_host::daynight::DayNightExtendedCurves::track_count);
-    let day_night_runtime = if let Some(cycle) = lights.day_night.clone() {
-        let start_t = cycle.initial_time_for_map(&map);
-        let live_enabled = !is_menu_map
-            && (ow_host::daynight::should_apply_initial_on_load(&map) || extended_track_count > 0);
-        println!(
-            "day/night (PERF-1 / S2-2): decoded {} core + {} extended Matinee tracks (duration {}s, start {}s, live={})",
-            cycle.track_count(),
-            extended_track_count,
-            ow_core::fmt::fmt_f(f64::from(cycle.sanitized_duration()), 1),
-            ow_core::fmt::fmt_f(f64::from(start_t), 2),
-            live_enabled,
-        );
-        if live_enabled {
-            Some((Box::new(lights), cycle, start_t))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    println!(
-        "materials and lights read in {} ms: {} materials, {} dynamic lights; exposure {}; {} components with baked lighting",
-        millis(read_started.elapsed()),
-        library.materials.len(),
-        dynamic_lights.len(),
-        lighting.exposure,
-        baked.components.len()
-    );
-    println!(
-        "terrain: {} meshes, {} tris; bsp: {} batches, {} tris",
-        terrains.meshes.len(),
-        terrains.total_triangles(),
-        bsp.batches.len(),
-        bsp.total_triangles()
-    );
-    // Maya's first-person arms (lane H6-SKIN / G4): `--arms DIR` loads UModel `.psk`/`.psa` clips + Siren textures;
-    // with no `--arms` flag, decodes `GD_Siren_Streaming_SF.upk` -> `Char_Siren.Hands_Siren` natively with textures.
-    let mut arms = match &window.arms {
-        Some(dir) => match ow_host::anim::arms::load(&mut defs, &mut space, std::slice::from_ref(dir)) {
-            Ok(arms) => {
-                let arm_mats = ow_host::viewmodel::resolve_arms_materials(
-                    &install.cooked,
-                    &arms.mesh.materials,
-                    &mut defs,
-                    &mut space,
-                    &scene,
-                    &mut library,
-                    None,
-                );
-                let diff_n = arm_mats.iter().filter(|m| m.diffuse.is_some()).count();
-                let nrm_n = arm_mats.iter().filter(|m| m.normal.is_some()).count();
-                println!(
-                    "arms: {} bones, {} vertices, {} triangles, {} materials ({} diffuse, {} normal), posed by {}",
-                    arms.skeleton.bone_count(),
-                    arms.mesh.vertices.len(),
-                    arms.mesh.triangle_count(),
-                    arm_mats.len(),
-                    diff_n,
-                    nrm_n,
-                    ow_host::anim::tree::report::HANDS_TREE
-                );
-                Some(ow_host::anim::arms::ArmsLayer::new(arms).with_materials(arm_mats))
-            }
-            Err(e) => {
-                return Err((ExitCode::from(1), format!("ow-host: loading the arms from {}: {e}", dir.display())));
-            }
-        },
-        None if fast_menu_mode => None,
-        None => {
-            let arms_started = Instant::now();
-            match ow_host::viewmodel::load_native_maya_arms(
-                &install.cooked,
-                &mut defs,
-                &mut space,
-                &scene,
-                &mut library,
-            ) {
-                Ok((layer, rep)) => {
-                    println!(
-                        "arms (native {} in {} ms): {} bones, {} vertices, {} triangles, {} materials ({} diffuse, {} normal, procedural_pose={})",
-                        rep.source,
-                        millis(arms_started.elapsed()),
-                        rep.bones,
-                        rep.vertices,
-                        rep.triangles,
-                        rep.materials,
-                        rep.diffuse_textures,
-                        rep.normal_textures,
-                        rep.procedural_pose,
+                let weap_started = Instant::now();
+                let (visuals, reports) = if loadout_used_dlc_scope && has_dlc_roots {
+                    match DlcWeaponContext::open(&install_ref.cooked) {
+                        Ok(mut ctx) => {
+                            let res = ow_host::viewmodel::load_loadout_visuals(
+                                loadout,
+                                &mut ctx.defs,
+                                &mut ctx.space,
+                                &ctx.scene,
+                                &mut ctx.library,
+                            );
+                            dlc_weapon_ctx = Some(ctx);
+                            res
+                        }
+                        Err(e) => {
+                            println!("weapons (DLC DefStore fallback unavailable): {e}");
+                            dlc_weapon_failed = true;
+                            ow_host::viewmodel::load_loadout_visuals(
+                                loadout,
+                                &mut local_defs,
+                                &mut local_space,
+                                scene_ref,
+                                &mut local_library,
+                            )
+                        }
+                    }
+                } else {
+                    let (base_visuals, base_reports) = ow_host::viewmodel::load_loadout_visuals(
+                        loadout,
+                        &mut local_defs,
+                        &mut local_space,
+                        scene_ref,
+                        &mut local_library,
                     );
-                    Some(layer)
+                    let needs_dlc_fallback = has_dlc_roots
+                        && loadout
+                            .slots
+                            .iter()
+                            .enumerate()
+                            .zip(base_reports.iter())
+                            .any(|((idx, slot), rep)| {
+                                slot_needs_dlc_fallback(slot, base_visuals.slot(idx), rep)
+                            });
+                    if needs_dlc_fallback {
+                        match DlcWeaponContext::open(&install_ref.cooked) {
+                            Ok(mut ctx) => {
+                                let res = ow_host::viewmodel::load_loadout_visuals(
+                                    loadout,
+                                    &mut ctx.defs,
+                                    &mut ctx.space,
+                                    &ctx.scene,
+                                    &mut ctx.library,
+                                );
+                                dlc_weapon_ctx = Some(ctx);
+                                res
+                            }
+                            Err(e) => {
+                                println!("weapons (DLC DefStore fallback unavailable): {e}");
+                                dlc_weapon_failed = true;
+                                (base_visuals, base_reports)
+                            }
+                        }
+                    } else {
+                        (base_visuals, base_reports)
+                    }
+                };
+                println!(
+                    "weapons (3D Gestalt): assembled {}/{} slots in {} ms",
+                    visuals.assembled_count(),
+                    visuals.slot_count(),
+                    millis(weap_started.elapsed()),
+                );
+                for rep in &reports {
+                    match &rep.note {
+                        Some(note) if rep.vertices == 0 => {
+                            println!(
+                                "  [{}] {} ({}): skipped ({note})",
+                                rep.slot_index + 1,
+                                rep.title,
+                                rep.weapon_type
+                            );
+                        }
+                        _ => {
+                            println!(
+                                "  [{}] {} ({}): {} verts, {} tris, {} sections, {} mats ({} diffuse, {} normal), muzzle={}",
+                                rep.slot_index + 1,
+                                rep.title,
+                                rep.weapon_type,
+                                rep.vertices,
+                                rep.triangles,
+                                rep.sections,
+                                rep.materials,
+                                rep.diffuse_textures,
+                                rep.normal_textures,
+                                rep.has_muzzle_socket,
+                            );
+                        }
+                    }
                 }
-                Err(e) => {
-                    println!("arms (native): unavailable ({e})");
+                visuals
+            });
+            let dlc_packages = dlc_weapon_ctx
+                .take()
+                .map(|ctx| ctx.defs.packages().preview_clone());
+            Ok((
+                arms,
+                weapon_visuals,
+                prewarmed_starter_pistol_visual,
+                dlc_packages,
+                dlc_weapon_failed,
+                local_library.textures,
+                arms_stage_t.elapsed(),
+            ))
+        });
+
+        // Branch C: Doors + AmbientVfx + StoryPortals + Cooked Chapter Anchors.
+        let aux_h = scope.spawn(move || {
+            let aux_defs = DefStore::new(
+                pkgs_for_world_aux,
+                IdentityPolicy::FirstInScanOrder,
+                ParityMode::Off,
+            );
+            let doors = if fast_menu_mode {
+                ow_host::doors::DoorsState::empty()
+            } else {
+                let d = ow_host::doors::DoorsState::from_scene(scene_ref, collision_ref);
+                println!("doors: {} interactive door(s) discovered", d.len());
+                d
+            };
+            let ambient_vfx = ow_host::ambient_vfx::AmbientVfxState::from_scene_excluding(
+                &aux_defs,
+                scene_ref,
+                excluded_ref,
+            );
+            let biome_snow = ow_host::fast_travel_station::map_zone_profile_for(map_ref)
+                .atmosphere_hint()
+                .snowfall_intensity;
+            let snow = ambient_vfx.snowfall_intensity().max(biome_snow);
+            let ambient_vfx = ambient_vfx.with_snowfall_intensity(snow);
+            println!("{}", ambient_vfx.summary());
+
+            let story_portals = if !is_menu_map {
+                ow_host::fast_travel_station::LevelTravelPortalSet::from_scene_or_builtin(
+                    scene_ref,
+                    &aux_defs,
+                    map_ref,
+                )
+            } else {
+                ow_host::fast_travel_station::LevelTravelPortalSet::empty()
+            };
+            if !story_portals.portals().is_empty() {
+                println!(
+                    "story portals (STORY-C3): {} portal(s) ready for {map_ref}",
+                    story_portals.portals().len(),
+                );
+            }
+
+            let map_leaf_lower = map_ref
+                .trim()
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(map_ref)
+                .to_ascii_lowercase();
+            let map_stem_lower = map_leaf_lower
+                .strip_suffix(".upk")
+                .unwrap_or(&map_leaf_lower);
+            let (cooked_ch1_anchors, cooked_eye_rip_matinee) = if !is_menu_map
+                && matches!(
+                    map_stem_lower,
+                    "glacial_p" | "glacial" | "glacialintro_p" | "glacialintro" | "windshearwaste"
+                ) {
+                let anchors = ow_host::early_campaign::discover_cooked_chapter1_anchors(scene_ref);
+                let eye_rip =
+                    ow_host::early_campaign::discover_cooked_chapter1_eye_rip_matinee(scene_ref);
+                println!(
+                    "chapter1 anchors: claptrap_hub={}, pistol_cabinet={}, power_switch={}, knuckle_dragger={}, eye_rip_matinee={}",
+                    anchors.claptrap_hub.is_some(),
+                    anchors.pistol_cabinet.is_some(),
+                    anchors.power_switch.is_some(),
+                    anchors.knuckle_dragger.is_some(),
+                    eye_rip.is_some(),
+                );
+                (Some(anchors), eye_rip)
+            } else {
+                (None, None)
+            };
+            let cooked_ch2_anchors = if !is_menu_map
+                && matches!(map_stem_lower, "southernshelf_p" | "southernshelf" | "liarsberg")
+            {
+                let anchors = ow_host::early_campaign::discover_cooked_chapter2_anchors(scene_ref);
+                println!(
+                    "chapter2 anchors: hammerlock={}, boom_bewm={}, captain_flynt={}, liars_berg_switch={}",
+                    anchors.hammerlock.is_some(),
+                    anchors.boom_bewm_arena.is_some(),
+                    anchors.captain_flynt_arena.is_some(),
+                    anchors.liars_berg_switch.is_some(),
+                );
+                Some(anchors)
+            } else {
+                None
+            };
+            let cooked_ch3_anchors = if !is_menu_map
+                && matches!(map_stem_lower, "ice_p" | "ice" | "threehornsdivide")
+            {
+                let anchors = ow_host::early_campaign::discover_cooked_chapter3_anchors(scene_ref);
+                println!(
+                    "chapter3 anchors: catch_a_ride={}, reiss_camp={}, sanctuary_gate={}",
+                    anchors.catch_a_ride_terminal.is_some(),
+                    anchors.reiss_camp.is_some(),
+                    anchors.sanctuary_gate.is_some(),
+                );
+                Some(anchors)
+            } else {
+                None
+            };
+            let cooked_sanctuary_anchors = if !is_menu_map
+                && matches!(map_stem_lower, "sanctuary_p" | "sanctuary" | "sanctuaryair_p")
+            {
+                let anchors =
+                    ow_host::early_campaign::discover_cooked_sanctuary_anchors_from_scene(scene_ref);
+                let named_npcs = [
+                    anchors.marcus.is_some(),
+                    anchors.hammerlock.is_some(),
+                    anchors.claptrap.is_some(),
+                    anchors.roland.is_some(),
+                    anchors.lilith.is_some(),
+                    anchors.tannis.is_some(),
+                    anchors.zed.is_some(),
+                    anchors.scooter.is_some(),
+                    anchors.moxxi.is_some(),
+                    anchors.crazy_earl.is_some(),
+                ]
+                .into_iter()
+                .filter(|&b| b)
+                .count();
+                println!(
+                    "sanctuary anchors: npcs={named_npcs}/10, firing_range={}, patrol_loops={}",
+                    anchors.firing_range_anchor.is_some(),
+                    anchors.patrol_loops.len(),
+                );
+                Some(anchors)
+            } else {
+                None
+            };
+            (
+                doors,
+                ambient_vfx,
+                story_portals,
+                cooked_ch1_anchors,
+                cooked_eye_rip_matinee,
+                cooked_ch2_anchors,
+                cooked_ch3_anchors,
+                cooked_sanctuary_anchors,
+            )
+        });
+
+        // Branch A: Materials, Lights, PostProcess LUT, Lightmaps, Terrain, BSP run on the current
+        // loader thread concurrently with Branch B (`arms_h`) and Branch C (`aux_h`), keeping `!Send`
+        // `&mut DefStore` / `&mut ObjectSpace` strictly on this thread.
+        let mat_light_res = {
+            let read_started = Instant::now();
+            let mut library = MaterialLibrary::read(&mut defs, &mut space, scene_ref);
+            if !library.decals.is_empty() {
+                println!(
+                    "allowlisted graffiti decals: {} projection(s) decoded for DrawPlan",
+                    library.decals.len()
+                );
+            }
+            let mut lights = SceneLights::read(&mut defs, &mut space, scene_ref);
+            let lighting = Lighting::from_scene(&lights);
+            let has_bounded_pp = !lights.bounded_post_process_volumes.is_empty();
+            let post_process = if has_bounded_pp {
+                println!(
+                    "post-process volumes: {} bounded volume(s) wired for per-camera stacking",
+                    lights.bounded_post_process_volumes.len()
+                );
+                Some(lights.post_process_for_camera(spawn_eye_f32))
+            } else {
+                lights.post_process.clone()
+            };
+            let post_process_lut = match post_process.as_ref() {
+                Some(pp) => {
+                    println!("{}", pp.summary());
+                    match ow_host::lighting::decode_color_grading_lut(&defs, scene_ref, pp) {
+                        Ok(Some(tex)) => {
+                            let (w, h) = tex.mips.first().map_or((0, 0), |m| (m.width, m.height));
+                            println!("post-process LUT decoded: {w}x{h} ({} mips)", tex.mips.len());
+                            Some(tex)
+                        }
+                        Ok(None) => None,
+                        Err(e) => {
+                            println!("post-process LUT decode note: {e}");
+                            None
+                        }
+                    }
+                }
+                None => {
+                    println!("post-process: none decoded (using clean-room defaults)");
                     None
                 }
-            }
+            };
+            let baked =
+                SceneLighting::read(&defs, scene_ref, lights.sun.as_ref().and_then(|s| s.light_guid));
+            let mut terrains = scene_ref.decode_terrains_excluding(&defs, excluded_ref);
+            library.prepare_terrain_textures(&mut defs, &mut space, scene_ref, &mut terrains.meshes);
+            let bsp = scene_ref.decode_bsp_batches_excluding(
+                &defs,
+                &ow_assets::bsp::BspBatchOptions::default(),
+                excluded_ref,
+            );
+            let bsp_materials =
+                library.prepare_bsp_materials(&mut defs, &mut space, scene_ref, &bsp.batches);
+            let dynamic_lights = std::mem::take(&mut lights.dynamic_lights);
+            let bounded_pp_lights = has_bounded_pp.then(|| Box::new(lights.clone()));
+            let extended_track_count = lights
+                .day_night_extended
+                .as_ref()
+                .map_or(0, ow_host::daynight::DayNightExtendedCurves::track_count);
+            let day_night_runtime = if let Some(cycle) = lights.day_night.clone() {
+                let start_t = cycle.initial_time_for_map(map_ref);
+                let live_enabled = !is_menu_map
+                    && (ow_host::daynight::should_apply_initial_on_load(map_ref)
+                        || extended_track_count > 0);
+                println!(
+                    "day/night (PERF-1 / S2-2): decoded {} core + {} extended Matinee tracks (duration {}s, start {}s, live={})",
+                    cycle.track_count(),
+                    extended_track_count,
+                    ow_core::fmt::fmt_f(f64::from(cycle.sanitized_duration()), 1),
+                    ow_core::fmt::fmt_f(f64::from(start_t), 2),
+                    live_enabled,
+                );
+                if live_enabled {
+                    Some((Box::new(lights), cycle, start_t))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            println!(
+                "materials and lights read in {} ms: {} materials, {} dynamic lights; exposure {}; {} components with baked lighting",
+                millis(read_started.elapsed()),
+                library.materials.len(),
+                dynamic_lights.len(),
+                lighting.exposure,
+                baked.components.len()
+            );
+            println!(
+                "terrain: {} meshes, {} tris; bsp: {} batches, {} tris",
+                terrains.meshes.len(),
+                terrains.total_triangles(),
+                bsp.batches.len(),
+                bsp.total_triangles()
+            );
+            (
+                library,
+                lighting,
+                post_process,
+                post_process_lut,
+                baked,
+                terrains,
+                bsp,
+                bsp_materials,
+                dynamic_lights,
+                bounded_pp_lights,
+                day_night_runtime,
+                read_started.elapsed(),
+            )
+        };
+
+        (
+            mat_light_res,
+            arms_h.join().unwrap(),
+            aux_h.join().unwrap(),
+        )
+    });
+
+    let (
+        mut library,
+        lighting,
+        post_process,
+        post_process_lut,
+        baked,
+        terrains,
+        bsp,
+        bsp_materials,
+        dynamic_lights,
+        bounded_pp_lights,
+        day_night_runtime,
+        mat_elapsed,
+    ) = mat_light_res;
+    let (
+        arms,
+        weapon_visuals,
+        prewarmed_starter_pistol_visual,
+        dlc_packages,
+        dlc_weapon_failed,
+        arms_extra_textures,
+        arms_elapsed,
+    ) = arms_weapons_res?;
+    for (k, v) in arms_extra_textures {
+        if !library.textures.contains_key(&k) {
+            library.textures.insert(k, v);
         }
-    };
-    if play_loadout.as_ref().is_some_and(ow_host::loadout::PlayLoadout::is_empty)
-        && let Some(ref mut a) = arms
-    {
-        a.set_unarmed(true);
+    }
+    let (
+        doors,
+        ambient_vfx,
+        story_portals,
+        cooked_ch1_anchors,
+        cooked_eye_rip_matinee,
+        cooked_ch2_anchors,
+        cooked_ch3_anchors,
+        cooked_sanctuary_anchors,
+    ) = aux_res;
+    if profile_startup {
+        eprintln!(
+            "[STARTUP_PROFILE] STAGE parallel_mat_arms_aux_ms={} (mat_ms={}, arms_weap_ms={})",
+            ow_core::fmt::fmt_f(parallel_stage_started.elapsed().as_secs_f64() * 1000.0, 2),
+            ow_core::fmt::fmt_f(mat_elapsed.as_secs_f64() * 1000.0, 2),
+            ow_core::fmt::fmt_f(arms_elapsed.as_secs_f64() * 1000.0, 2),
+        );
     }
     if loading_cancelled(progress) {
         return Err((ExitCode::SUCCESS, String::new()));
     }
-    update_loading_stage(progress, 0.52, "Preparing world, weapons & UI...");
-    // Assemble 3D Gestalt weapons for Maya's rolled loadout (lane G4 / A1).
-    // Default `--play` (Startup-only, no DLC weapons) stays on Sanctuary's `install.cooked` `DefStore` so
-    // startup time never regresses; when DLC weapons are present (or a slot with a skin material resolves to
-    // 0 diffuse textures on `install.cooked`), lazily open a dedicated `content_root` `DefStore` +
-    // `SceneAssets(install.cooked)` context (matching `inventory_thumbs.rs`).
-    let has_dlc_roots = !ow_core::install::dlc_content_roots(&install.cooked).is_empty();
-    let mut dlc_weapon_ctx: Option<Box<DlcWeaponContext>> = None;
-    let mut dlc_weapon_failed = false;
-    let mut prewarmed_starter_pistol_visual: Option<ow_host::viewmodel::WeaponVisualSlot> = None;
-    let weapon_visuals = play_loadout.as_ref().map(|loadout| {
-        if loadout.is_empty() {
-            if let Some(starter_slot) = starter_pistol_slot.as_ref() {
-                let prewarm_started = Instant::now();
-                let mut base_cache = ow_core::DetMap::new();
-                match ow_host::viewmodel::assemble_weapon_slot_visual(
-                    0,
-                    starter_slot,
-                    &mut defs,
-                    &mut space,
-                    &scene,
-                    &mut library,
-                    &mut base_cache,
-                ) {
-                    Ok((visual, rep)) => {
-                        println!(
-                            "weapons (3D Gestalt): unarmed start; pre-warmed starter pistol {} ({} verts, {} tris, {} mats in {} ms)",
-                            rep.title,
-                            rep.vertices,
-                            rep.triangles,
-                            rep.materials,
-                            millis(prewarm_started.elapsed()),
-                        );
-                        prewarmed_starter_pistol_visual = Some(
-                            visual.with_key(ow_host::viewmodel::WeaponVisualKey::from_slot(starter_slot)),
-                        );
-                    }
-                    Err(e) => {
-                        println!(
-                            "weapons (3D Gestalt): unarmed start (starter pistol pre-warm skipped: {e})"
-                        );
-                    }
-                }
-            } else {
-                println!("weapons (3D Gestalt): unarmed start (waiting for Ep1_WeaponLocker pickup)");
-            }
-            return ow_host::viewmodel::LoadoutVisuals::new(Vec::new());
-        }
-        let weap_started = Instant::now();
-        let (visuals, reports) = if loadout_used_dlc_scope && has_dlc_roots {
-            match DlcWeaponContext::open(&install.cooked) {
-                Ok(mut ctx) => {
-                    let res = ow_host::viewmodel::load_loadout_visuals(
-                        loadout,
-                        &mut ctx.defs,
-                        &mut ctx.space,
-                        &ctx.scene,
-                        &mut ctx.library,
-                    );
-                    dlc_weapon_ctx = Some(ctx);
-                    res
-                }
-                Err(e) => {
-                    println!("weapons (DLC DefStore fallback unavailable): {e}");
-                    dlc_weapon_failed = true;
-                    ow_host::viewmodel::load_loadout_visuals(
-                        loadout,
-                        &mut defs,
-                        &mut space,
-                        &scene,
-                        &mut library,
-                    )
-                }
-            }
-        } else {
-            let (base_visuals, base_reports) = ow_host::viewmodel::load_loadout_visuals(
-                loadout,
-                &mut defs,
-                &mut space,
-                &scene,
-                &mut library,
-            );
-            let needs_dlc_fallback = has_dlc_roots
-                && loadout
-                    .slots
-                    .iter()
-                    .enumerate()
-                    .zip(base_reports.iter())
-                    .any(|((idx, slot), rep)| slot_needs_dlc_fallback(slot, base_visuals.slot(idx), rep));
-            if needs_dlc_fallback {
-                match DlcWeaponContext::open(&install.cooked) {
-                    Ok(mut ctx) => {
-                        let res = ow_host::viewmodel::load_loadout_visuals(
-                            loadout,
-                            &mut ctx.defs,
-                            &mut ctx.space,
-                            &ctx.scene,
-                            &mut ctx.library,
-                        );
-                        dlc_weapon_ctx = Some(ctx);
-                        res
-                    }
-                    Err(e) => {
-                        println!("weapons (DLC DefStore fallback unavailable): {e}");
-                        dlc_weapon_failed = true;
-                        (base_visuals, base_reports)
-                    }
-                }
-            } else {
-                (base_visuals, base_reports)
-            }
-        };
-        println!(
-            "weapons (3D Gestalt): assembled {}/{} slots in {} ms",
-            visuals.assembled_count(),
-            visuals.slot_count(),
-            millis(weap_started.elapsed()),
-        );
-        for rep in &reports {
-            match &rep.note {
-                Some(note) if rep.vertices == 0 => {
-                    println!("  [{}] {} ({}): skipped ({note})", rep.slot_index + 1, rep.title, rep.weapon_type);
-                }
-                _ => {
-                    println!(
-                        "  [{}] {} ({}): {} verts, {} tris, {} sections, {} mats ({} diffuse, {} normal), muzzle={}",
-                        rep.slot_index + 1,
-                        rep.title,
-                        rep.weapon_type,
-                        rep.vertices,
-                        rep.triangles,
-                        rep.sections,
-                        rep.materials,
-                        rep.diffuse_textures,
-                        rep.normal_textures,
-                        rep.has_muzzle_socket,
-                    );
-                }
-            }
-        }
-        visuals
-    });
-    // Join background GameplayWorld bring-up before checking world_pawns / building PlayWorld.
+    update_loading_stage(progress, 0.58, "Preparing world, weapons & UI...");
+    // Join background GameplayWorld bring-up when required synchronously (scripted / `--world-pawns`).
     if let Some(handle) = startup_workers.async_world_handle.take() {
         gameplay = match handle.join() {
             Ok(Ok((link, summary))) => {
@@ -4242,20 +4891,6 @@ fn prepare_windowed_play_map(
         return Err((ExitCode::SUCCESS, String::new()));
     }
     update_loading_stage(progress, 0.65, "Preparing world, weapons & UI...");
-    let doors = if fast_menu_mode {
-        ow_host::doors::DoorsState::empty()
-    } else {
-        let doors = ow_host::doors::DoorsState::from_scene(&scene, &collision);
-        println!("doors: {} interactive door(s) discovered", doors.len());
-        doors
-    };
-    let ambient_vfx = ow_host::ambient_vfx::AmbientVfxState::from_scene_excluding(&defs, &scene, &excluded_levels);
-    let biome_snow = ow_host::fast_travel_station::map_zone_profile_for(&map)
-        .atmosphere_hint()
-        .snowfall_intensity;
-    let snow = ambient_vfx.snowfall_intensity().max(biome_snow);
-    let ambient_vfx = ambient_vfx.with_snowfall_intensity(snow);
-    println!("{}", ambient_vfx.summary());
     let (loot_state, mut vendors_state, pre_wd2_registry, pre_container_socket_poses, pre_text_catalog) = if fast_menu_mode {
         (
             ow_host::loot::LootWorldState::empty(),
@@ -4787,137 +5422,49 @@ fn prepare_windowed_play_map(
         container_socket_poses.len(),
     );
 
-    // Extract cooked physical level-travel portals before dropping `defs` (falling back cleanly to
-    // built-in early-game portals when absent; lane STORY-C3, AI-assisted (Antigravity / Gemini 4
-    // Neon); UNVERIFIED).
-    let story_portals = if !is_menu_map {
-        ow_host::fast_travel_station::LevelTravelPortalSet::from_scene_or_builtin(
-            &scene,
-            &defs,
-            &map,
-        )
-    } else {
-        ow_host::fast_travel_station::LevelTravelPortalSet::empty()
-    };
-    if !story_portals.portals().is_empty() {
-        println!(
-            "story portals (STORY-C3): {} portal(s) ready for {map}",
-            story_portals.portals().len(),
-        );
-    }
-
-    let map_leaf_lower = map
-        .trim()
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(&map)
-        .to_ascii_lowercase();
-    let map_stem_lower = map_leaf_lower
-        .strip_suffix(".upk")
-        .unwrap_or(&map_leaf_lower);
-    let (cooked_ch1_anchors, cooked_eye_rip_matinee) = if !is_menu_map
-        && matches!(
-            map_stem_lower,
-            "glacial_p" | "glacial" | "glacialintro_p" | "glacialintro" | "windshearwaste"
-        ) {
-        let anchors = ow_host::early_campaign::discover_cooked_chapter1_anchors(&scene);
-        let eye_rip = ow_host::early_campaign::discover_cooked_chapter1_eye_rip_matinee(&scene);
-        println!(
-            "chapter1 anchors: claptrap_hub={}, pistol_cabinet={}, power_switch={}, knuckle_dragger={}, eye_rip_matinee={}",
-            anchors.claptrap_hub.is_some(),
-            anchors.pistol_cabinet.is_some(),
-            anchors.power_switch.is_some(),
-            anchors.knuckle_dragger.is_some(),
-            eye_rip.is_some(),
-        );
-        (Some(anchors), eye_rip)
-    } else {
-        (None, None)
-    };
-    let cooked_ch2_anchors = if !is_menu_map
-        && matches!(map_stem_lower, "southernshelf_p" | "southernshelf" | "liarsberg")
-    {
-        let anchors = ow_host::early_campaign::discover_cooked_chapter2_anchors(&scene);
-        println!(
-            "chapter2 anchors: hammerlock={}, boom_bewm={}, captain_flynt={}, liars_berg_switch={}",
-            anchors.hammerlock.is_some(),
-            anchors.boom_bewm_arena.is_some(),
-            anchors.captain_flynt_arena.is_some(),
-            anchors.liars_berg_switch.is_some(),
-        );
-        Some(anchors)
-    } else {
-        None
-    };
-    let cooked_ch3_anchors = if !is_menu_map
-        && matches!(map_stem_lower, "ice_p" | "ice" | "threehornsdivide")
-    {
-        let anchors = ow_host::early_campaign::discover_cooked_chapter3_anchors(&scene);
-        println!(
-            "chapter3 anchors: catch_a_ride={}, reiss_camp={}, sanctuary_gate={}",
-            anchors.catch_a_ride_terminal.is_some(),
-            anchors.reiss_camp.is_some(),
-            anchors.sanctuary_gate.is_some(),
-        );
-        Some(anchors)
-    } else {
-        None
-    };
-    let cooked_sanctuary_anchors = if !is_menu_map
-        && matches!(map_stem_lower, "sanctuary_p" | "sanctuary" | "sanctuaryair_p")
-    {
-        let anchors = ow_host::early_campaign::discover_cooked_sanctuary_anchors_from_scene(&scene);
-        let named_npcs = [
-            anchors.marcus.is_some(),
-            anchors.hammerlock.is_some(),
-            anchors.claptrap.is_some(),
-            anchors.roland.is_some(),
-            anchors.lilith.is_some(),
-            anchors.tannis.is_some(),
-            anchors.zed.is_some(),
-            anchors.scooter.is_some(),
-            anchors.moxxi.is_some(),
-            anchors.crazy_earl.is_some(),
-        ]
-        .into_iter()
-        .filter(|&b| b)
-        .count();
-        println!(
-            "sanctuary anchors: npcs={named_npcs}/10, firing_range={}, patrol_loops={}",
-            anchors.firing_range_anchor.is_some(),
-            anchors.patrol_loops.len(),
-        );
-        Some(anchors)
-    } else {
-        None
-    };
-
     // Move warm `PackageStore` handles (`Arc<Package>` refs) across the thread boundary while
     // dropping `!Send` `DefStore` instances right here on the loader thread.
     let package_store = defs.packages().preview_clone();
     drop(defs);
 
-    // Pre-decode primary `DrawPlan` GPU textures across CPU cores in parallel before `PlayDrawer::attach`
-    // so main-thread GPU upload doesn't stall serially on LZO / `.tfc` streaming reads.
+    // Pre-decode primary `DrawPlan` GPU textures across CPU cores in parallel ONLY when `W6-5`'s
+    // on-disk `OWTX` texture pack is cold; warm runs load straight from `.owtx` in `PlayDrawer::attach`!
     let tex_predecode_started = Instant::now();
-    let predecoded_gpu_textures = predecode_plan_gpu_textures_parallel(
-        &package_store,
-        &scene,
-        &library,
-        &baked,
-        &plan,
-        &[
-            &pillar_textures,
-            &skeletal_prop_textures,
-            &vendor_textures,
-            &ft_textures,
-        ],
-    );
-    println!(
-        "gpu textures (parallel pre-decode): {} texture(s) ready in {} ms",
-        predecoded_gpu_textures.len(),
-        millis(tex_predecode_started.elapsed()),
-    );
+    let warm_owtx = has_warm_gpu_texture_pack(&install.cooked, &plan);
+    let predecoded_gpu_textures = if warm_owtx {
+        ow_core::DetMap::new()
+    } else {
+        predecode_plan_gpu_textures_parallel(
+            &package_store,
+            &scene,
+            &library,
+            &baked,
+            &plan,
+            &[
+                &pillar_textures,
+                &skeletal_prop_textures,
+                &vendor_textures,
+                &ft_textures,
+            ],
+        )
+    };
+    if warm_owtx {
+        println!("gpu textures (W6-5 OWTX disk cache): warm pack found; skipped CPU pre-decode");
+    } else {
+        println!(
+            "gpu textures (parallel pre-decode): {} texture(s) ready in {} ms",
+            predecoded_gpu_textures.len(),
+            millis(tex_predecode_started.elapsed()),
+        );
+    }
+    if profile_startup {
+        eprintln!(
+            "[STARTUP_PROFILE] STAGE tex_predecode_ms={} (skipped_warm_owtx={}) prepare_total_ms={}",
+            ow_core::fmt::fmt_f(tex_predecode_started.elapsed().as_secs_f64() * 1000.0, 2),
+            warm_owtx,
+            ow_core::fmt::fmt_f(prepare_started.elapsed().as_secs_f64() * 1000.0, 2),
+        );
+    }
 
     // Spawn background pre-warm for the 11 common static world-pickup 3D meshes (ammo/cash/health/eridium)
     // directly from the already-open `Arc<Package>` handles (`0` extra disk reads, `0 ms` render-thread stall
@@ -4938,17 +5485,18 @@ fn prepare_windowed_play_map(
         None
     };
 
-    let dlc_packages = dlc_weapon_ctx
-        .take()
-        .map(|ctx| ctx.defs.packages().preview_clone());
     drop(pre_ui_meta);
     drop(startup_workers);
     drop(wd2_level_names);
 
     update_loading_stage(progress, 0.90, "Uploading to GPU...");
+    if let Some(p) = progress {
+        p.mark_ready();
+    }
     Ok(Box::new(PreparedWindowedPlayMap {
         install,
         map,
+        map_upk_path,
         campaign_profile,
         fast_menu_mode,
         front_end,
@@ -4964,6 +5512,7 @@ fn prepare_windowed_play_map(
         gun,
         fast_travel_stations,
         gameplay_link: gameplay.map(|(link, _)| link),
+        pending_gameplay_rx,
         package_store,
         scene,
         library,
@@ -5040,9 +5589,11 @@ fn assemble_windowed_play_session(
     use ow_host::play::world_sync::GameplayStep;
     use ow_host::play::{InputCollector, PlayDrawer, PlayWorld};
 
+    let assemble_started = Instant::now();
     let PreparedWindowedPlayMap {
         install,
         map,
+        map_upk_path,
         campaign_profile,
         fast_menu_mode,
         front_end,
@@ -5058,6 +5609,7 @@ fn assemble_windowed_play_session(
         gun,
         fast_travel_stations,
         gameplay_link,
+        pending_gameplay_rx,
         package_store,
         scene,
         library,
@@ -5460,6 +6012,7 @@ fn assemble_windowed_play_session(
         }));
     }
 
+    let mut deferred_ui_layer: Option<WindowedUiLayer> = None;
     if window.no_ui {
         println!("hud: Ruffle UI disabled (--no-ui); using legacy overlay");
     } else if !ui_movies.is_empty() {
@@ -5475,7 +6028,7 @@ fn assemble_windowed_play_session(
                         pause_bundle.pause_swf.len() / 1024,
                         millis(elapsed),
                     );
-                    let mut layer = WindowedUiLayer::new();
+                    let mut layer = WindowedUiLayer::new().with_cooked_dir(install.cooked.clone());
                     layer.queue_bl2_pause_movie(
                         ow_ui::movie::MovieDescriptor::new(
                             "UI_FrontEnd_TitleMenusClik/TitleMenusClik.swf",
@@ -5483,7 +6036,7 @@ fn assemble_windowed_play_session(
                         ),
                         pause_bundle.virtual_assets,
                     );
-                    drawer = drawer.with_ui(layer.with_cooked_dir(install.cooked.clone()));
+                    deferred_ui_layer = Some(layer);
                 }
                 Err(e) => {
                     println!(
@@ -5493,241 +6046,25 @@ fn assemble_windowed_play_session(
             }
         }
     } else if let Some(pre) = pre_ui_swfs {
-        let mut ui_layer = match pre.hud {
+        let layer = match pre.hud {
             (Ok(bundle), elapsed) => {
                 println!(
-                    "hud: loaded native BL2 UI_HUD.HUD ({} movies, {} virtual SWF assets, {} KiB in {} ms)",
+                    "hud (W6-3 Frame 1 primary): loaded native BL2 UI_HUD.HUD ({} movies, {} virtual SWF assets, {} KiB in {} ms); queueing secondary menus in background",
                     bundle.reports.len(),
                     bundle.virtual_assets.len(),
                     bundle.hud_swf.len() / 1024,
                     millis(elapsed),
                 );
-                Some(WindowedUiLayer::with_bl2_hud(bundle))
+                WindowedUiLayer::with_bl2_hud(bundle).with_cooked_dir(install.cooked.clone())
             }
             (Err(e), _) => {
                 println!(
-                    "hud: native BL2 UI_HUD.HUD unavailable ({e}); falling back to legacy overlay"
+                    "hud: native BL2 UI_HUD.HUD unavailable ({e}); falling back to legacy overlay (secondary menus queued in background)"
                 );
-                None
+                WindowedUiLayer::new().with_cooked_dir(install.cooked.clone())
             }
         };
-        match pre.status_menu {
-            (Ok(inv_bundle), elapsed) => {
-                println!(
-                    "inventory ui: loaded native BL2 UI_StatusMenu.StatusMenu ({} movies, {} virtual SWF assets, {} KiB in {} ms)",
-                    inv_bundle.movies.len(),
-                    inv_bundle.virtual_assets.len(),
-                    inv_bundle.status_menu_swf.len() / 1024,
-                    millis(elapsed),
-                );
-                let status_swf_bytes = inv_bundle.status_menu_swf.clone();
-                let status_virtual_assets = inv_bundle.virtual_assets.clone();
-                let mut skills_virtual_assets = status_virtual_assets.clone();
-                let mut layer = match ui_layer {
-                    Some(layer) => layer.with_bl2_inventory(inv_bundle),
-                    None => WindowedUiLayer::new().with_bl2_inventory(inv_bundle),
-                };
-                if let Some((sk_res, sk_elapsed)) = pre.skill_tree {
-                    match sk_res {
-                        Ok(skill_bundle) => {
-                            let branch_count = skill_bundle.branches.len();
-                            let skill_count: usize = skill_bundle
-                                .branches
-                                .iter()
-                                .flat_map(|b| &b.tiers)
-                                .map(|t| t.skills.len())
-                                .sum();
-                            let asset_count = skill_bundle.virtual_assets.len();
-                            skills_virtual_assets.extend(skill_bundle.virtual_assets.clone());
-                            let skill_level = if !front_end {
-                                carryover_save
-                                    .as_ref()
-                                    .map_or(campaign_profile.level, |s| s.character.level.max(1))
-                            } else {
-                                campaign_profile.level
-                            };
-                            *layer.skill_tree_mut() =
-                                ow_host::inventory_movie::MayaSkillTreeState::from_skill_tree_bundle(
-                                    &skill_bundle,
-                                    skill_level,
-                                );
-                            layer = layer.with_bl2_skills_movie(
-                                ow_ui::movie::MovieDescriptor::new(
-                                    "UI_StatusMenu/StatusMenu.swf",
-                                    status_swf_bytes.clone(),
-                                ),
-                                skills_virtual_assets,
-                                skill_bundle,
-                            );
-                            println!(
-                                "skills ui: extracted native Siren skill tree ({branch_count} branches, {skill_count} skills, {asset_count} virtual SWF assets in {} ms)",
-                                millis(sk_elapsed),
-                            );
-                        }
-                        Err(e) => {
-                            println!(
-                                "skills ui: native Siren skill tree unavailable ({e}); using fallback projection"
-                            );
-                        }
-                    }
-                }
-                if let Some((map_res, map_elapsed)) = pre.tactical_map {
-                    match map_res {
-                        Ok(map_bundle) => {
-                            let lm_count = map_bundle.landmarks.len();
-                            let blob_count = map_bundle.fog_blobs.len();
-                            let asset_count = map_bundle.virtual_assets.len();
-                            let mut map_virtual_assets = status_virtual_assets.clone();
-                            map_virtual_assets.extend(map_bundle.virtual_assets.clone());
-                            layer = layer.with_bl2_map_movie(
-                                ow_ui::movie::MovieDescriptor::new(
-                                    "UI_StatusMenu/StatusMenu.swf",
-                                    status_swf_bytes.clone(),
-                                ),
-                                map_virtual_assets,
-                                &map_bundle,
-                            );
-                            println!(
-                                "map ui: extracted native tactical map ({lm_count} landmarks, {blob_count} fog blobs, {asset_count} virtual SWF assets in {} ms)",
-                                millis(map_elapsed),
-                            );
-                        }
-                        Err(e) => {
-                            println!(
-                                "map ui: native tactical map unavailable ({e}); using fallback projection"
-                            );
-                        }
-                    }
-                }
-                if let Some((ms_res, ms_elapsed)) = pre.mission_log {
-                    match ms_res {
-                        Ok(mission_bundle) => {
-                            let entries = mission_bundle.list.entries;
-                            layer = layer.with_bl2_missions_movie(
-                                ow_ui::movie::MovieDescriptor::new(
-                                    "UI_StatusMenu/StatusMenu.swf",
-                                    status_swf_bytes.clone(),
-                                ),
-                                status_virtual_assets.clone(),
-                                mission_bundle,
-                            );
-                            println!(
-                                "missions ui: extracted native Mission Log presentation ({entries} visible rows in {} ms)",
-                                millis(ms_elapsed),
-                            );
-                        }
-                        Err(e) => {
-                            println!(
-                                "missions ui: native Mission Log unavailable ({e}); using fallback projection"
-                            );
-                        }
-                    }
-                }
-                layer = layer.with_bl2_challenges_movie(
-                    ow_ui::movie::MovieDescriptor::new(
-                        "UI_StatusMenu/StatusMenu.swf",
-                        status_swf_bytes,
-                    ),
-                    status_virtual_assets,
-                );
-                ui_layer = Some(layer);
-            }
-            (Err(e), _) => {
-                println!(
-                    "inventory ui: native BL2 UI_StatusMenu.StatusMenu unavailable ({e}); using ECHO overlay"
-                );
-            }
-        }
-        match pre.vendor {
-            (Ok(vendor_bundle), elapsed) => {
-                println!(
-                    "vendor ui: queued native BL2 UI_VendingMachine ({} movies, {} virtual SWF assets, {} KiB in {} ms)",
-                    vendor_bundle.movies.len(),
-                    vendor_bundle.virtual_assets.len(),
-                    vendor_bundle.vending_swf.len() / 1024,
-                    millis(elapsed),
-                );
-                let mut layer = ui_layer.unwrap_or_else(WindowedUiLayer::new);
-                layer.queue_bl2_vendor_movie(
-                    ow_ui::movie::MovieDescriptor::new(
-                        "UI_VendingMachine/VendingMachineInterface.swf",
-                        vendor_bundle.vending_swf,
-                    ),
-                    vendor_bundle.virtual_assets,
-                );
-                ui_layer = Some(layer);
-            }
-            (Err(e), _) => {
-                println!(
-                    "vendor ui: native BL2 UI_VendingMachine unavailable ({e}); using fallback overlay"
-                );
-            }
-        }
-        match pre.pause {
-            (Ok(pause_bundle), elapsed) => {
-                println!(
-                    "pause ui: queued native BL2 TitleMenusClik ({} movies, {} virtual SWF assets, {} KiB in {} ms)",
-                    pause_bundle.movies.len(),
-                    pause_bundle.virtual_assets.len(),
-                    pause_bundle.pause_swf.len() / 1024,
-                    millis(elapsed),
-                );
-                let mut layer = ui_layer.unwrap_or_else(WindowedUiLayer::new);
-                layer.queue_bl2_pause_movie(
-                    ow_ui::movie::MovieDescriptor::new(
-                        "UI_FrontEnd_TitleMenusClik/TitleMenusClik.swf",
-                        pause_bundle.pause_swf,
-                    ),
-                    pause_bundle.virtual_assets,
-                );
-                ui_layer = Some(layer);
-            }
-            (Err(e), _) => {
-                println!(
-                    "pause ui: native BL2 TitleMenusClik unavailable ({e}); using fallback overlay"
-                );
-            }
-        }
-        if let Some((ft_res, ft_elapsed)) = pre.fast_travel {
-            match ft_res {
-                Ok(ft_bundle) => {
-                    println!(
-                        "fast travel ui: queued native BL2 UI_FastTravelStation ({} virtual SWF assets, {} KiB in {} ms)",
-                        ft_bundle.virtual_assets.len(),
-                        ft_bundle.fast_travel_swf.len() / 1024,
-                        millis(ft_elapsed),
-                    );
-                    let layer = ui_layer
-                        .unwrap_or_else(WindowedUiLayer::new)
-                        .with_bl2_fast_travel(ft_bundle);
-                    ui_layer = Some(layer);
-                }
-                Err(e) => {
-                    println!(
-                        "fast travel ui: native BL2 UI_FastTravelStation unavailable ({e}); using fallback"
-                    );
-                }
-            }
-        }
-        if let Some(layer) = ui_layer {
-            drawer = drawer.with_ui(layer.with_cooked_dir(install.cooked.clone()));
-        }
-        match pre.scope {
-            (Ok(scope_bundle), elapsed) => {
-                println!(
-                    "scope ui: queued native BL2 UI_Scopes.Scopes ({} virtual SWF assets, {} KiB in {} ms)",
-                    scope_bundle.virtual_assets.len(),
-                    scope_bundle.scope_swf.len() / 1024,
-                    millis(elapsed),
-                );
-                drawer = drawer.with_scope_swf_bundle(scope_bundle);
-            }
-            (Err(e), _) => {
-                println!(
-                    "scope ui: native BL2 UI_Scopes.Scopes unavailable ({e}); using procedural scope fallback"
-                );
-            }
-        }
+        deferred_ui_layer = Some(layer);
     }
 
     let audio = if scripted {
@@ -5751,7 +6088,8 @@ fn assemble_windowed_play_session(
     );
     drawer = drawer
         .with_audio(audio)
-        .with_action_bridge(action_bridge.clone());
+        .with_action_bridge(action_bridge.clone())
+        .with_startup_wall_t0(window.startup_wall_t0);
 
     let mut sim = PlayWorld::new(collision_world, mover, None, stats)
         .with_gun(gun, labels, !scripted)
@@ -5767,7 +6105,9 @@ fn assemble_windowed_play_session(
         .with_inventory(inventory_state)
         .with_map_name(map)
         .with_save_slot(save_slot)
-        .with_fov_deg(window.fov_deg);
+        .with_fov_deg(window.fov_deg)
+        .with_mission_turn_in_modal(!scripted && !fast_menu_mode);
+    drawer = drawer.with_mission_turn_in_handle(sim.mission_turn_in_handle());
     if !fast_menu_mode {
         if let Some(runner) = prehydrated_campaign_missions {
             sim = sim.with_prehydrated_campaign_missions(runner);
@@ -5838,6 +6178,26 @@ fn assemble_windowed_play_session(
             sim.import_host_save(save);
         }
     }
+    // Queue all secondary Scaleform menus lazily in background threads via W6-3 so Frame 1 ONLY
+    // waits for `UI_HUD` (or `TitleMenusClik` on `Menumap`), while opening any menu works on demand!
+    if let Some(mut ui_layer) = deferred_ui_layer {
+        if fast_menu_mode {
+            sim.queue_secondary_menus_for_front_end(
+                &mut ui_layer,
+                &install.root,
+                &install.cooked,
+                map_upk_path.as_deref(),
+            );
+        } else {
+            sim.queue_secondary_menus_for_play(
+                &mut ui_layer,
+                &install.root,
+                &install.cooked,
+                map_upk_path.as_deref(),
+            );
+        }
+        drawer = drawer.with_ui(ui_layer);
+    }
     if !fast_menu_mode
         && let Some(prewarm_view) = sim.build_prewarm_inventory_view()
     {
@@ -5848,8 +6208,16 @@ fn assemble_windowed_play_session(
     }
     if let Some(link) = gameplay_link {
         sim = sim.with_gameplay_world(Box::new(link) as Box<dyn GameplayStep>);
+    } else if let Some(rx) = pending_gameplay_rx {
+        sim = sim.with_pending_gameplay_world(rx);
     }
     sim.set_native_arms_active(native_arms_active);
+    if profile_startup_enabled() {
+        eprintln!(
+            "[STARTUP_PROFILE] STAGE assemble_session_ms={}",
+            ow_core::fmt::fmt_f(assemble_started.elapsed().as_secs_f64() * 1000.0, 2)
+        );
+    }
     let input = InputCollector::new(!scripted).with_action_bridge(action_bridge);
     (sim, drawer, input)
 }
@@ -6231,6 +6599,8 @@ mod tests {
             no_ui: false,
             fov_deg: 90.0,
             respawn_speed_mode: ow_host::down::RespawnSpeedMode::FastWarp,
+            skip_intro: false,
+            startup_wall_t0: Instant::now(),
         };
         let screenshot_window = PlayWindow {
             screenshot: Some(PathBuf::from("shot.png")),

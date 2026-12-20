@@ -148,7 +148,7 @@ use crate::loot::{
 };
 use crate::material::BspMaterialPaths;
 use crate::movement::collide::{CollisionWorld, Shape};
-use crate::movement::geom::{V3, ZERO, floor_index, length, normalize};
+use crate::movement::geom::{V3, ZERO, floor_index};
 use crate::movement::mover::{MoveInput, MovementParams, Mover, Physics};
 use crate::movement::walk::{PathDigest, ScriptCursor, Segment};
 use crate::play::script::{PlayScript, SegmentActions};
@@ -421,7 +421,9 @@ pub use combat::{
 };
 #[allow(unused_imports)]
 use combat::*;
-pub use drawer::{PlayDrawer, render_projectile_visual_frame};
+pub use drawer::{
+    PlayDrawer, collect_cooked_tfc_source_stamps, render_projectile_visual_frame,
+};
 #[allow(unused_imports)]
 use drawer::*;
 pub use input::{
@@ -667,6 +669,14 @@ pub struct PlayWorld {
     loaded: Option<Box<dyn WorldTick>>,
     /// Full Wave-2 gameplay world sync pipeline (lane H-PLAY-SYNC, `ParityMode::Off` only).
     gameplay: Option<Box<dyn GameplayStep>>,
+    /// Optional non-blocking background `GameplayWorldLink` receiver (Wave 6 W6-9 instant-launch):
+    /// allows Frame 1 to present immediately while `ParityMode::Off` world bring-up finishes off-thread
+    /// and attaches on the first `step()` tick after completion (`UNVERIFIED`).
+    pending_gameplay_world: Option<
+        std::sync::mpsc::Receiver<
+            Result<(world_sync::GameplayWorldLink, crate::world::LoadSummary), String>,
+        >,
+    >,
     /// Optional standalone headless Ruffle UI host (for `--no-world --ui-swf` or headless UI tests).
     headless_ui: Option<HeadlessUiHost>,
     last_pawn_snapshots: Option<Vec<WorldPawnSnapshot>>,
@@ -1070,6 +1080,47 @@ pub struct PlayWorld {
     /// Smooth `Menumap` front-end camera rig built via [`rerez_maya::MenumapCameraRig::from_stage`]
     /// preserving live-confirmed `+11.25 deg` pitch and `90.0 deg` horizontal FOV (Wave 5 P5-02B / P5-19).
     menumap_camera_rig: Option<rerez_maya::MenumapCameraRig>,
+    /// Shared real BL2 Mission Turn-In / Accept modal state (`UI_Mission.MissionInterface`, Wave 6 W6-11 / W6-9).
+    mission_turn_in: MissionTurnInHandle,
+    /// When `true` (interactive desktop `--play`), searching `Ep1_WeaponLocker` (`My First Gun`) or
+    /// turning in a ready mission opens the authentic 2-page `UI_Mission.MissionInterface` modal
+    /// before committing rewards (`false` in headless/E2E bots so single-`[E]` scripts stay intact;
+    /// Wave 6 W6-9, **UNVERIFIED**).
+    mission_turn_in_modal_enabled: bool,
+    /// Deferred mission turn-in commit action awaiting `[Enter]` on Page 2 (`RewardsConfirm`) of
+    /// [`Self::mission_turn_in`].
+    pending_mission_turn_in: Option<PendingMissionTurnIn>,
+    /// Active post-turn-in HUD bootup trigger (e.g. `"weapon"` module on `My First Gun` reward grant,
+    /// paired with remaining display duration in seconds; Wave 6 W6-9 / `ORACLE-LIVE-2`).
+    turn_in_hud_bootup_override: Option<(HudBootupHudState, f32)>,
+    /// Monotonic sequence counter for [`Self::turn_in_hud_bootup_override`].
+    turn_in_hud_bootup_seq: u64,
+}
+
+/// Shared handle exposing [`crate::missions_movie::MissionTurnInState`] between [`PlayWorld`] and
+/// [`PlayDrawer`] without altering `sim::Snapshot` (Wave 6 W6-9).
+pub type MissionTurnInHandle = Rc<RefCell<crate::missions_movie::MissionTurnInState>>;
+
+/// Deferred commit payload held while the player reviews Page 1 (`ReviewTurnIn`) and Page 2
+/// (`RewardsConfirm`) of Borderlands 2's `UI_Mission.MissionInterface` modal (Wave 6 W6-9).
+#[derive(Debug, Clone)]
+enum PendingMissionTurnIn {
+    /// Chapter 1 `Ep1_WeaponLocker` (`My First Gun`) reward turn-in.
+    EarlyCampaignPistolCabinet {
+        player_feet: [f32; 3],
+        forward: [f32; 3],
+    },
+    /// Sanctuary Marcus `Rock, Paper, Genocide: Fire Weapons!` turn-in.
+    SanctuaryFireMission {
+        eye: [f64; 3],
+        rot: Rotator,
+    },
+    /// Data-driven `CampaignMissionRunner` NPC `?` turn-in target.
+    CampaignNpcMarker {
+        mission_id: String,
+        npc_name: String,
+        is_story: bool,
+    },
 }
 
 /// Per-frame accumulator for [`EarlyCampaignController::step`] outputs stepped inside each fixed
@@ -1415,6 +1466,7 @@ impl PlayWorld {
             echo: false,
             loaded: None,
             gameplay: None,
+            pending_gameplay_world: None,
             headless_ui: None,
             last_pawn_snapshots: None,
             last_hud: None,
@@ -1614,7 +1666,38 @@ impl PlayWorld {
             pending_wave5_vfx: Wave5VfxQueues::default(),
             eye_rip_audio_stage: 0,
             menumap_camera_rig: None,
+            mission_turn_in: Rc::new(RefCell::new(
+                crate::missions_movie::MissionTurnInState::new(),
+            )),
+            mission_turn_in_modal_enabled: false,
+            pending_mission_turn_in: None,
+            turn_in_hud_bootup_override: None,
+            turn_in_hud_bootup_seq: 900_000,
         }
+    }
+
+    /// Enables or disables the two-page BL2 `UI_Mission.MissionInterface` turn-in modal for
+    /// interactive desktop `--play` sessions (Wave 6 W6-9 / W6-11).
+    pub fn with_mission_turn_in_modal(mut self, enabled: bool) -> Self {
+        self.mission_turn_in_modal_enabled = enabled;
+        self
+    }
+
+    /// Returns a cloned [`MissionTurnInHandle`] shared with [`PlayDrawer`] to render real
+    /// `UI_Mission.MissionInterface` (or [`crate::missions_movie::MissionTurnInFallbackOverlay`]).
+    pub fn mission_turn_in_handle(&self) -> MissionTurnInHandle {
+        Rc::clone(&self.mission_turn_in)
+    }
+
+    /// True when the BL2 Mission Turn-In / Accept modal is currently open.
+    pub fn mission_turn_in_is_open(&self) -> bool {
+        self.mission_turn_in.borrow().is_open()
+    }
+
+    /// Opens the BL2 Mission Turn-In modal directly on Page 1 (`ReviewTurnIn`; useful for live
+    /// wiring and deterministic unit tests).
+    pub fn open_mission_turn_in(&mut self, view: crate::missions_movie::MissionTurnInView) {
+        self.mission_turn_in.borrow_mut().open_turn_in(view);
     }
 
     /// Configures the map display label surfaced in the Pause Menu header (Wave 2), initializes
@@ -2995,6 +3078,26 @@ impl PlayWorld {
         ];
         let [fwd_d, _, _] = rotator_axes(self.mover.view);
         let forward = [fwd_d[0] as f32, fwd_d[1] as f32, fwd_d[2] as f32];
+        // Interactive two-page `UI_Mission.MissionInterface` turn-in screen on `Ep1_WeaponLocker`
+        // (`My First Gun`, Wave 6 W6-11 / W6-9): opens Page 1 (`ReviewTurnIn`) before committing
+        // the weapon grant so `[Escape]` cancels cleanly and `[Enter]` -> `[Enter]` grants the
+        // reward pistol, triggers `"weapon"` HUD bootup, and flashes `p1.xpbar` without a kill `+XP` popup.
+        if self.mission_turn_in_modal_enabled
+            && !self.mission_turn_in.borrow().is_open()
+            && self.should_open_pistol_cabinet_turn_in_modal(player_feet)
+        {
+            let view = self.build_my_first_gun_turn_in_view();
+            self.mission_turn_in.borrow_mut().open_turn_in(view);
+            self.pending_mission_turn_in = Some(PendingMissionTurnIn::EarlyCampaignPistolCabinet {
+                player_feet,
+                forward,
+            });
+            {
+                let mut stats = self.stats.borrow_mut();
+                stats.interact_uses = stats.interact_uses.saturating_add(1);
+            }
+            return true;
+        }
         let outcome = match self.early_campaign.as_mut() {
             Some(ec) => ec.interact(player_feet, forward, &mut self.doors),
             None => None,
@@ -3006,12 +3109,146 @@ impl PlayWorld {
             let mut stats = self.stats.borrow_mut();
             stats.interact_uses = stats.interact_uses.saturating_add(1);
         }
+        self.apply_early_campaign_interact_outcome(
+            outcome,
+            frame_arms_action,
+            starter_pistol_granted_this_step,
+            false,
+        );
+        true
+    }
+
+    fn should_open_pistol_cabinet_turn_in_modal(&self, player_feet: [f32; 3]) -> bool {
+        let Some(ec) = self.early_campaign.as_ref() else {
+            return false;
+        };
+        if ec
+            .save_state()
+            .has_story_flag(crate::early_campaign::FLAG_GOT_FIRST_GUN)
+            || !ec.is_pistol_cabinet_unlocked()
+        {
+            return false;
+        }
+        let Some(cab) = ec
+            .interactables()
+            .get_by_id(crate::early_campaign::INTERACTABLE_PISTOL_CABINET)
+        else {
+            return false;
+        };
+        if cab.state != crate::doors::StoryInteractableState::Ready {
+            return false;
+        }
+        let dx = f64::from(cab.position_uu[0] - player_feet[0]);
+        let dy = f64::from(cab.position_uu[1] - player_feet[1]);
+        let dz = f64::from(cab.position_uu[2] - player_feet[2]);
+        let dist = sqrt_f64(dx * dx + dy * dy + dz * dz);
+        let range = f64::from(cab.hit_radius_uu.max(180.0));
+        dist.is_finite() && dist <= range
+    }
+
+    fn build_my_first_gun_turn_in_view(&self) -> crate::missions_movie::MissionTurnInView {
+        let gear_reward = Some(match self.pre_rolled_starter_pistol.as_ref() {
+            Some(slot) => {
+                let mut stats_rows = Vec::new();
+                if let Ok(ws) = slot.gun.stats() {
+                    stats_rows.push((
+                        "Damage".to_string(),
+                        ow_core::fmt::fmt_f(ws.damage.max(1.0), 0),
+                    ));
+                    let fire_rate = if ws.fire_interval > 1e-4 {
+                        1.0 / ws.fire_interval
+                    } else {
+                        0.0
+                    };
+                    stats_rows.push((
+                        "Fire Rate".to_string(),
+                        ow_core::fmt::fmt_f(fire_rate, 1),
+                    ));
+                    if let Some(clip) = ws.clip_size {
+                        stats_rows.push(("Magazine Size".to_string(), clip.to_string()));
+                    }
+                    if let Some(reload) = ws.reload_time {
+                        stats_rows.push((
+                            "Reload Speed".to_string(),
+                            ow_core::fmt::fmt_f(reload, 1),
+                        ));
+                    }
+                }
+                crate::missions_movie::MissionTurnInGearReward {
+                    name: slot.formatted_title(),
+                    rarity_label: slot.rarity_name.clone(),
+                    rarity_color_hex: "#FFFFFF".to_string(),
+                    item_type: slot.weapon_type.label().to_string(),
+                    manufacturer: slot.manufacturer.clone(),
+                    level: slot.level.max(1),
+                    stats: stats_rows,
+                    special_text: None,
+                    sell_value: 14,
+                }
+            }
+            None => crate::missions_movie::MissionTurnInGearReward {
+                name: "Basic Repeater".to_string(),
+                rarity_label: "Common".to_string(),
+                rarity_color_hex: "#FFFFFF".to_string(),
+                item_type: "Pistol".to_string(),
+                manufacturer: "Dahl".to_string(),
+                level: 1,
+                stats: vec![
+                    ("Damage".to_string(), "15".to_string()),
+                    ("Fire Rate".to_string(), "4.5".to_string()),
+                    ("Magazine Size".to_string(), "12".to_string()),
+                ],
+                special_text: None,
+                sell_value: 14,
+            },
+        });
+        let title = self
+            .text_catalog
+            .as_ref()
+            .map(|c| c.mission_title_or("M_Ep1_Champion", "My First Gun").to_string())
+            .unwrap_or_else(|| "My First Gun".to_string());
+        crate::missions_movie::MissionTurnInView {
+            title,
+            is_story: true,
+            level: 1,
+            difficulty: "normal".to_string(),
+            summary: "Collect your starter weapon from the cabinet.".to_string(),
+            description: "Take the pistol inside to equip your first firearm and initialize your weapon HUD."
+                .to_string(),
+            turn_in_giver: "Cabinet".to_string(),
+            xp_reward: 65,
+            cash_reward: 0,
+            gear_reward,
+            is_accept_vs_turnin: false,
+        }
+    }
+
+    fn apply_early_campaign_interact_outcome(
+        &mut self,
+        outcome: crate::early_campaign::EarlyCampaignInteractOutcome,
+        frame_arms_action: &mut Option<ArmsAction>,
+        starter_pistol_granted_this_step: &mut bool,
+        trigger_weapon_bootup: bool,
+    ) {
         if outcome.grant_starter_pistol && !*starter_pistol_granted_this_step {
             *starter_pistol_granted_this_step = true;
             self.ensure_starter_pistol_equipped(frame_arms_action);
+            if trigger_weapon_bootup {
+                self.turn_in_hud_bootup_seq = self.turn_in_hud_bootup_seq.wrapping_add(1);
+                let bootup = HudBootupHudState::for_module(
+                    crate::hud_movie::HudBootupModule::Weapon,
+                    self.turn_in_hud_bootup_seq,
+                );
+                self.turn_in_hud_bootup_override = Some((
+                    bootup,
+                    crate::hud_movie::HudBootupModule::Weapon.duration_sec(),
+                ));
+            }
         }
         if outcome.xp_reward > 0 {
-            self.award_player_xp(outcome.xp_reward);
+            // Plot mission turn-in XP advances progression & triggers `p1.xpbar.flash` WITHOUT
+            // spawning a floating `p1.xp` kill popup (`ORACLE-LIVE-2` `mission_turnin_truth.json`).
+            self.award_player_xp_with_popup(outcome.xp_reward, false);
         }
         if outcome.cash_reward > 0 {
             self.player_money = self.player_money.saturating_add(outcome.cash_reward);
@@ -3024,7 +3261,79 @@ impl PlayWorld {
         {
             self.trigger_early_campaign_level_travel(target);
         }
-        true
+    }
+
+    fn commit_pending_mission_turn_in(
+        &mut self,
+        pending: PendingMissionTurnIn,
+        frame_arms_action: &mut Option<ArmsAction>,
+        starter_pistol_granted_this_step: &mut bool,
+        early_campaign_dirty_after_step: &mut bool,
+    ) {
+        match pending {
+            PendingMissionTurnIn::EarlyCampaignPistolCabinet {
+                player_feet,
+                forward,
+            } => {
+                let outcome = self
+                    .early_campaign
+                    .as_mut()
+                    .and_then(|ec| ec.interact(player_feet, forward, &mut self.doors));
+                if let Some(outcome) = outcome {
+                    self.apply_early_campaign_interact_outcome(
+                        outcome,
+                        frame_arms_action,
+                        starter_pistol_granted_this_step,
+                        true,
+                    );
+                    *early_campaign_dirty_after_step = true;
+                }
+            }
+            PendingMissionTurnIn::SanctuaryFireMission { eye, rot } => {
+                if let Some(interaction) = self
+                    .sanctuary_mission
+                    .as_mut()
+                    .and_then(|m| m.try_interact(eye, rot))
+                    && interaction.completed
+                {
+                    self.apply_sanctuary_mission_completion(
+                        interaction.reward_xp,
+                        interaction.reward_credits,
+                        interaction.reward_drop_pos,
+                        interaction.status_toast,
+                    );
+                }
+            }
+            PendingMissionTurnIn::CampaignNpcMarker {
+                mission_id,
+                npc_name,
+                is_story,
+            } => {
+                if let Some(payout) = self.campaign_missions.turn_in_mission(&mission_id) {
+                    self.player_money = self.player_money.saturating_add(payout.money);
+                    self.player_eridium = self.player_eridium.saturating_add(payout.eridium);
+                    if payout.xp > 0 {
+                        // Plot mission turn-ins flash `p1.xpbar` without spawning a floating
+                        // `p1.xp` kill popup (`ORACLE-LIVE-2` `hud_bootup_truth.json`).
+                        self.award_player_xp_with_popup(payout.xp, !is_story);
+                    }
+                    let drained = self.campaign_missions.drain_dialog_toasts();
+                    let display = drained.last().cloned().unwrap_or_else(|| {
+                        format!(
+                            "Mission Complete: {} (+{} XP, +${})",
+                            payout.mission_title, payout.xp, payout.money
+                        )
+                    });
+                    self.push_audio_cue(PlayAudioCue::MissionComplete);
+                    self.set_dialog_subtitle(
+                        npc_name,
+                        display.clone(),
+                        Self::DIALOG_SUBTITLE_DURATION_SEC,
+                    );
+                    self.set_status_toast(display);
+                }
+            }
+        }
     }
 
     /// Selects fallback native `p1.ring` ([`TargetEnemyHudState`]) and `p1.bossModule`
@@ -4220,18 +4529,28 @@ impl PlayWorld {
     /// Awards XP, emits a floating `+XP` popup, and triggers a celebratory `"LEVEL UP!"` banner +
     /// skill point + full heal when crossing a level threshold (lane WD-INT / WD3; **UNVERIFIED**).
     fn award_player_xp(&mut self, xp: u32) {
+        self.award_player_xp_with_popup(xp, true);
+    }
+
+    /// Awards XP with explicit control over floating `p1.xp` kill popups: combat kills pass
+    /// `emit_floating_popup = true`, while plot mission turn-ins pass `false` (`ORACLE-LIVE-2`
+    /// `hud_bootup_truth.json` / `mission_turnin_truth.json`: plot turn-in XP flashes `p1.xpbar`
+    /// without spawning a floating kill `+XP` popup).
+    fn award_player_xp_with_popup(&mut self, xp: u32, emit_floating_popup: bool) {
         if xp == 0 {
             return;
         }
         self.player_experience = self.player_experience.saturating_add(i64::from(xp));
-        if self.xp_popups.len() >= 6 {
-            self.xp_popups.remove(0);
+        if emit_floating_popup {
+            if self.xp_popups.len() >= 6 {
+                self.xp_popups.remove(0);
+            }
+            self.xp_popups.push(XpPopupEntry {
+                xp_amount: xp,
+                age_s: 0.0,
+                max_age_s: XP_POPUP_DURATION_S,
+            });
         }
-        self.xp_popups.push(XpPopupEntry {
-            xp_amount: xp,
-            age_s: 0.0,
-            max_age_s: XP_POPUP_DURATION_S,
-        });
         self.push_audio_cue(PlayAudioCue::XpGain);
         let mut leveled_up = false;
         while self.player_level < MAX_LEVEL {
@@ -6186,7 +6505,7 @@ impl PlayWorld {
     ) {
         self.player_money = self.player_money.saturating_add(reward_credits);
         if reward_xp > 0 {
-            self.award_player_xp(reward_xp);
+            self.award_player_xp_with_popup(reward_xp, false);
         }
         if let Some(drop_pos) = reward_drop_pos {
             self.spawn_range_weapon_drop(drop_pos);
@@ -7137,6 +7456,24 @@ impl PlayWorld {
     /// syncs H4 `Mover` <-> world player pawn, gates inputs/movement/view through `DownConstraints`,
     /// and drives AI, weapon combat, interact/Phaselock, down-state/respawn, pawn snapshots, and headless UI.
     pub fn with_gameplay_world(mut self, gameplay: Box<dyn GameplayStep>) -> PlayWorld {
+        self.attach_gameplay_world(gameplay);
+        self
+    }
+
+    /// Attaches a non-blocking background `GameplayWorldLink` receiver (Wave 6 W6-9 instant-launch):
+    /// Frame 1 presents immediately while `ParityMode::Off` world bring-up finishes off-thread and
+    /// attaches automatically on the first `step()` tick after completion (`UNVERIFIED`).
+    pub fn with_pending_gameplay_world(
+        mut self,
+        rx: std::sync::mpsc::Receiver<
+            Result<(world_sync::GameplayWorldLink, crate::world::LoadSummary), String>,
+        >,
+    ) -> PlayWorld {
+        self.pending_gameplay_world = Some(rx);
+        self
+    }
+
+    fn attach_gameplay_world(&mut self, gameplay: Box<dyn GameplayStep>) {
         let initial_frame = gameplay.initial_frame();
         let initial_pawns = gameplay.initial_pawn_snapshots();
         let initial_constraints = gameplay.initial_down_constraints();
@@ -7155,7 +7492,37 @@ impl PlayWorld {
             stats.ui = initial_ui;
         }
         self.gameplay = Some(gameplay);
-        self
+    }
+
+    fn poll_pending_gameplay_world(&mut self) {
+        let outcome = match self.pending_gameplay_world.as_ref() {
+            Some(rx) => match rx.try_recv() {
+                Ok(res) => Some(Ok(res)),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err(())),
+            },
+            None => return,
+        };
+        let Some(outcome) = outcome else {
+            return;
+        };
+        self.pending_gameplay_world = None;
+        match outcome {
+            Ok(Ok((link, summary))) => {
+                print!("{}", summary.text());
+                self.attach_gameplay_world(Box::new(link) as Box<dyn GameplayStep>);
+            }
+            Ok(Err(e)) => {
+                eprintln!(
+                    "world: async bring-up stopped ({e}); continuing windowed --play on scene collision + loadout runtime (UNVERIFIED fallback)"
+                );
+            }
+            Err(()) => {
+                eprintln!(
+                    "world: async bring-up thread exited; continuing windowed --play on scene collision + loadout runtime (UNVERIFIED fallback)"
+                );
+            }
+        }
     }
 
     /// Attaches a standalone headless Ruffle UI host (used when running without a `GameplayWorld`, e.g.
@@ -8682,6 +9049,7 @@ impl Simulation for PlayWorld {
                 self.apply_skill_modifiers(mods);
             }
         }
+        self.poll_pending_gameplay_world();
         let dt = step_seconds();
         self.sim_time = self.sim_time.saturating_add(real_dt);
         self.accumulator += real_dt.as_secs_f64();
@@ -8939,9 +9307,76 @@ impl Simulation for PlayWorld {
             }
 
             self.inventory.step(DEFAULT_STEP_SECONDS);
+            if let Some((_, rem)) = self.turn_in_hud_bootup_override.as_mut() {
+                *rem -= DEFAULT_STEP_SECONDS;
+                if !rem.is_finite() || *rem <= 0.0 {
+                    self.turn_in_hud_bootup_override = None;
+                }
+            }
+
+            // Interaction priority #1a0: Real BL2 Mission Turn-In / Accept modal (`UI_Mission.MissionInterface`,
+            // Wave 6 W6-11 / W6-9).
+            let mission_turn_in_was_open =
+                self.mission_turn_in.borrow().is_open() && self.fly.is_none();
+            if mission_turn_in_was_open {
+                input = MoveInput::default();
+                held = false;
+                self.fire = false;
+                self.fire_latched = false;
+                self.turn = (0, 0);
+                self.ads_held = false;
+                self.interact_held = false;
+                actions.reload = false;
+                actions.slot_select = None;
+                slot_cycle = 0;
+
+                if ui_nav != 0 {
+                    let delta = ui_nav.saturating_mul(crate::missions_movie::MISSION_DESC_SCROLL_STEP);
+                    let _ = self.mission_turn_in.borrow_mut().on_scroll(delta);
+                }
+                if ui_sort != 0 {
+                    let delta = ui_sort.saturating_mul(crate::missions_movie::MISSION_DESC_SCROLL_STEP);
+                    let _ = self.mission_turn_in.borrow_mut().on_scroll(delta);
+                }
+                if ui_inspect || actions.phaselock {
+                    let _ = self.mission_turn_in.borrow_mut().on_inspect();
+                }
+                let modal_action = if ui_confirm || ui_skill_confirm {
+                    self.mission_turn_in.borrow_mut().on_confirm()
+                } else if ui_cancel {
+                    // Escape cancels Page 1 (`ReviewTurnIn`), and is strictly a no-op on Page 2
+                    // (`RewardsConfirm`) per `ORACLE-LIVE-2` `mission_turnin_truth.json`.
+                    self.mission_turn_in.borrow_mut().on_cancel()
+                } else {
+                    crate::missions_movie::MissionTurnInAction::None
+                };
+                match modal_action {
+                    crate::missions_movie::MissionTurnInAction::AdvanceToRewards => {
+                        self.push_audio_cue(PlayAudioCue::MissionComplete);
+                    }
+                    crate::missions_movie::MissionTurnInAction::AcceptAndComplete => {
+                        if let Some(pending) = self.pending_mission_turn_in.take() {
+                            self.commit_pending_mission_turn_in(
+                                pending,
+                                &mut frame_arms_action,
+                                &mut starter_pistol_granted_this_step,
+                                &mut early_campaign_dirty_after_step,
+                            );
+                        }
+                    }
+                    crate::missions_movie::MissionTurnInAction::Cancel => {
+                        self.pending_mission_turn_in = None;
+                    }
+                    crate::missions_movie::MissionTurnInAction::InspectReward
+                    | crate::missions_movie::MissionTurnInAction::None => {}
+                }
+                actions.interact = false;
+                actions.phaselock = false;
+            }
 
             // Interaction priority #1a: Fast Travel Station modal (`UI_FastTravelStation`).
-            let fast_travel_was_open = self.fast_travel_menu.open && self.fly.is_none();
+            let fast_travel_was_open =
+                !mission_turn_in_was_open && self.fast_travel_menu.open && self.fly.is_none();
             if fast_travel_was_open {
                 input = MoveInput::default();
                 held = false;
@@ -8983,7 +9418,10 @@ impl Simulation for PlayWorld {
 
             // Interaction priority #1: when the interactive vendor menu is open, pause movement/mouselook/firing
             // and consume W/S/Up/Down, Tab/A/D/Left/Right, Enter/E, mouse clicks, and Esc exclusively for the shop!
-            let vendor_was_open = !fast_travel_was_open && self.vendors.is_open() && self.fly.is_none();
+            let vendor_was_open = !mission_turn_in_was_open
+                && !fast_travel_was_open
+                && self.vendors.is_open()
+                && self.fly.is_none();
             if vendor_was_open {
                 input = MoveInput::default();
                 held = false;
@@ -9516,9 +9954,10 @@ impl Simulation for PlayWorld {
                 }
             }
 
-            // Interaction priority #1c: Escape (when neither Fast Travel, Vendor nor Inventory/StatusMenu is open)
+            // Interaction priority #1c: Escape (when neither Mission Turn-In, Fast Travel, Vendor nor Inventory/StatusMenu is open)
             // or scripted `pause` opens the Pause Menu cleanly and pauses this step!
-            if !fast_travel_was_open
+            if !mission_turn_in_was_open
+                && !fast_travel_was_open
                 && !vendor_was_open
                 && !inventory_was_open
                 && self.fly.is_none()
@@ -9775,6 +10214,7 @@ impl Simulation for PlayWorld {
                 // (`play/input.rs` P5-04 / P5-19; interactive mode only).
                 if self.script.is_none()
                     && self.fly.is_none()
+                    && !mission_turn_in_was_open
                     && !fast_travel_was_open
                     && !vendor_was_open
                     && !inventory_was_open
@@ -9850,7 +10290,8 @@ impl Simulation for PlayWorld {
             }
 
             let unarmed_start_of_step = self.is_unarmed();
-            let step_modal_open = vendor_was_open || inventory_was_open;
+            let step_modal_open =
+                mission_turn_in_was_open || vendor_was_open || inventory_was_open;
             if let Some(script_ads) = self.script_ads_override {
                 self.ads_held = script_ads;
             }
@@ -10591,6 +11032,7 @@ impl Simulation for PlayWorld {
             // Give Up progress decays cleanly instead of freezing mid-bar.
             if self.host_down.phase() == DownPhase::Downed {
                 let holding_give_up = self.interact_held
+                    && !mission_turn_in_was_open
                     && !fast_travel_was_open
                     && !vendor_was_open
                     && !inventory_was_open
@@ -10620,6 +11062,10 @@ impl Simulation for PlayWorld {
                 .host_down
                 .step_combat_feedback(DEFAULT_STEP_SECONDS, hp_frac, shield_frac);
             if self.is_in_respawn_cinematic() {
+                if self.mission_turn_in.borrow().is_open() {
+                    self.mission_turn_in.borrow_mut().close();
+                    self.pending_mission_turn_in = None;
+                }
                 if self.inventory.is_open() {
                     let _ = self.inventory.close();
                 }
@@ -10953,6 +11399,40 @@ impl Simulation for PlayWorld {
                         }
                         // Priority #4: Sanctuary Fire Mission giver (Marcus).
                         else if mission_aim.is_some()
+                            && self.mission_turn_in_modal_enabled
+                            && !self.mission_turn_in.borrow().is_open()
+                            && self
+                                .sanctuary_mission
+                                .as_ref()
+                                .is_some_and(|m| m.stage() == SanctuaryFireMissionStage::ReadyToTurnIn)
+                        {
+                            if let Some(m) = self.sanctuary_mission.as_ref() {
+                                let view = crate::missions_movie::MissionTurnInView {
+                                    title: m.mission_title().to_string(),
+                                    is_story: false,
+                                    level: self.player_level.max(1),
+                                    difficulty: "normal".to_string(),
+                                    summary: "Report back to Marcus to collect your mission reward."
+                                        .to_string(),
+                                    description: "Target practice complete. Confirm to receive your XP and credit payout."
+                                        .to_string(),
+                                    turn_in_giver: "Marcus".to_string(),
+                                    xp_reward: m.reward_xp(),
+                                    cash_reward: m.reward_credits(),
+                                    gear_reward: None,
+                                    is_accept_vs_turnin: false,
+                                };
+                                self.mission_turn_in.borrow_mut().open_turn_in(view);
+                                self.pending_mission_turn_in =
+                                    Some(PendingMissionTurnIn::SanctuaryFireMission { eye, rot });
+                                {
+                                    let mut stats = self.stats.borrow_mut();
+                                    stats.interact_uses = stats.interact_uses.saturating_add(1);
+                                }
+                                interact_consumed = true;
+                            }
+                        }
+                        else if mission_aim.is_some()
                             && let Some(interaction) = self
                                 .sanctuary_mission
                                 .as_mut()
@@ -11007,13 +11487,86 @@ impl Simulation for PlayWorld {
                             interact_consumed = true;
                         }
                         // Priority #5c: Data-driven CampaignMissionRunner NPC `!`/`?` marker accept/turn-in
-                        // (lane PHASE-BC-LIVE-WIRE; UNVERIFIED).
-                        else if self.try_interact_campaign_npc_marker() {
+                        // (lane PHASE-BC-LIVE-WIRE + W6-9; UNVERIFIED). When the unlocked Chapter 1
+                        // `Ep1_WeaponLocker` is right in front of the player, let Priority #6 open its
+                        // two-page turn-in screen instead of letting an adjacent NPC `!` marker shadow it.
+                        else if {
+                            let half_h = self.player_capsule_half_height();
+                            let p_feet = [
+                                self.mover.location[0] as f32,
+                                self.mover.location[1] as f32,
+                                (self.mover.location[2] - half_h) as f32,
+                            ];
+                            !(self.mission_turn_in_modal_enabled
+                                && self.should_open_pistol_cabinet_turn_in_modal(p_feet))
+                        } {
+                            if self.mission_turn_in_modal_enabled
+                                && !self.mission_turn_in.borrow().is_open()
+                                && let Some(marker) = self.nearest_campaign_npc_marker_in_range()
+                                && marker.kind == crate::sanctuary_slice::NpcMarkerKind::TurnInQuestion
                             {
-                                let mut stats = self.stats.borrow_mut();
-                                stats.interact_uses = stats.interact_uses.saturating_add(1);
+                                let (title, is_story, level, summary, description, xp_reward, cash_reward) =
+                                    if let Some(def) = self.campaign_missions.mission(&marker.mission_id) {
+                                        let desc = if def.turn_in_summary.is_empty() {
+                                            def.summary.clone()
+                                        } else {
+                                            def.turn_in_summary.clone()
+                                        };
+                                        (
+                                            def.title.clone(),
+                                            def.is_plot,
+                                            def.level.max(1),
+                                            def.summary.clone(),
+                                            desc,
+                                            def.reward_xp,
+                                            def.reward_money,
+                                        )
+                                    } else {
+                                        (
+                                            marker.mission_id.clone(),
+                                            false,
+                                            self.player_level.max(1),
+                                            format!("Turn in to {}.", marker.npc_name),
+                                            format!(
+                                                "Mission objectives complete. Confirm with {} to collect your reward.",
+                                                marker.npc_name
+                                            ),
+                                            0,
+                                            0,
+                                        )
+                                    };
+                                let view = crate::missions_movie::MissionTurnInView {
+                                    title,
+                                    is_story,
+                                    level,
+                                    difficulty: "normal".to_string(),
+                                    summary,
+                                    description,
+                                    turn_in_giver: marker.npc_name.clone(),
+                                    xp_reward,
+                                    cash_reward,
+                                    gear_reward: None,
+                                    is_accept_vs_turnin: false,
+                                };
+                                self.mission_turn_in.borrow_mut().open_turn_in(view);
+                                self.pending_mission_turn_in =
+                                    Some(PendingMissionTurnIn::CampaignNpcMarker {
+                                        mission_id: marker.mission_id,
+                                        npc_name: marker.npc_name,
+                                        is_story,
+                                    });
+                                {
+                                    let mut stats = self.stats.borrow_mut();
+                                    stats.interact_uses = stats.interact_uses.saturating_add(1);
+                                }
+                                interact_consumed = true;
+                            } else if self.try_interact_campaign_npc_marker() {
+                                {
+                                    let mut stats = self.stats.borrow_mut();
+                                    stats.interact_uses = stats.interact_uses.saturating_add(1);
+                                }
+                                interact_consumed = true;
                             }
-                            interact_consumed = true;
                         }
                     }
 
@@ -11323,7 +11876,10 @@ impl Simulation for PlayWorld {
         let world_discovery = ec_accum.world_discovery;
         let echo_caller = ec_accum.echo_caller;
         let mission_fanfare = ec_accum.mission_fanfare;
-        let hud_bootup = ec_accum.hud_bootup;
+        let hud_bootup = self
+            .turn_in_hud_bootup_override
+            .map(|(state, _)| state)
+            .or(ec_accum.hud_bootup);
         let boss_intro_card = ec_accum.boss_intro_card;
         let story_dialog_requests = ec_accum.story_dialog_requests;
         let mut story_world_sfx_events = ec_accum.story_world_sfx_events;
@@ -11461,6 +12017,7 @@ impl Simulation for PlayWorld {
             self.loadout_revision,
         );
         let modal_now = (self.front_end_menu.open
+            || self.mission_turn_in.borrow().is_open()
             || self.vendors.is_open()
             || self.inventory.is_open()
             || self.pause_menu.open
@@ -16161,6 +16718,159 @@ mod tests_wave5_p5_19 {
             (snap_menu.effective_fov_deg.expect("menumap fov") - 90.0).abs() < 1e-2,
             "MenumapCameraRig must apply confirmed 90.0 deg horizontal FOV, got {:?}",
             snap_menu.effective_fov_deg
+        );
+    }
+
+    #[test]
+    fn mission_turn_in_modal_two_page_flow_and_no_floating_kill_xp_on_plot_turnin() {
+        use crate::early_campaign::{
+            CookedChapter1Anchors, FLAG_EYE_RIP_COMPLETED, FLAG_GOT_FIRST_GUN,
+            INTERACTABLE_PISTOL_CABINET,
+        };
+        use crate::missions_movie::MissionTurnInPhase;
+
+        let cab_pos = [120.0, 0.0, 0.0];
+        let anchors = CookedChapter1Anchors {
+            pistol_cabinet: Some(cab_pos),
+            ..CookedChapter1Anchors::default()
+        };
+        let mut sim = PlayWorld::new(
+            open_floor_world(),
+            Mover::spawn(MovementParams::maya(), [0.0, 0.0, 78.0], Rotator::new(0, 0, 0)),
+            None,
+            Rc::new(RefCell::new(PlayStats::default())),
+        )
+        .with_map_name("Glacial_P")
+        .with_cooked_chapter1_anchors(anchors)
+        .with_campaign_start_profile(&crate::loadout::CampaignStartProfile::for_map("Glacial_P"))
+        .with_mission_turn_in_modal(true);
+
+        // Seed save state with Eye-Rip completed so Ep1_WeaponLocker is unlocked while still unarmed.
+        let mut save = sim.export_host_save(0, "Glacial_P");
+        save.campaign.mark_story_flag(FLAG_EYE_RIP_COMPLETED);
+        sim.import_host_save(&save);
+
+        let dt = Duration::from_millis(20);
+        let _ = sim.step(&[], dt).expect("init step");
+        sim.early_campaign
+            .as_mut()
+            .expect("early_campaign")
+            .skip_opening_cinematic();
+        let _ = sim.step(&[], dt).expect("post-skip step");
+        assert!(sim.is_unarmed(), "fresh Glacial_P must start unarmed");
+        assert!(
+            sim.early_campaign()
+                .unwrap()
+                .interactables()
+                .get_by_id(INTERACTABLE_PISTOL_CABINET)
+                .is_some()
+        );
+        assert!(
+            sim.early_campaign().unwrap().is_pistol_cabinet_unlocked(),
+            "Ep1_WeaponLocker must be unlocked after FLAG_EYE_RIP_COMPLETED"
+        );
+
+        let handle = sim.mission_turn_in_handle();
+        let xp_before = sim.player_experience;
+
+        // 1. Press [E] near cabinet -> opens Page 1 (`ReviewTurnIn`) WITHOUT committing yet.
+        let _ = sim
+            .step(
+                &[HostCommand::PlayActions(PlayActions {
+                    interact: true,
+                    ..PlayActions::default()
+                })],
+                dt,
+            )
+            .expect("interact open turnin");
+        assert_eq!(handle.borrow().phase(), MissionTurnInPhase::ReviewTurnIn);
+        assert!(sim.is_unarmed(), "weapon must not be granted until Page 2 Accept");
+
+        // 2. Press [Escape] on Page 1 -> cancels cleanly with zero state committed.
+        let _ = sim
+            .step(
+                &[HostCommand::PlayActions(PlayActions {
+                    ui_cancel: true,
+                    ..PlayActions::default()
+                })],
+                dt,
+            )
+            .expect("cancel page 1");
+        assert_eq!(handle.borrow().phase(), MissionTurnInPhase::Closed);
+        assert!(sim.is_unarmed());
+
+        // 3. Re-open with [E] -> press [Enter] -> advances to Page 2 (`RewardsConfirm`).
+        let _ = sim
+            .step(
+                &[HostCommand::PlayActions(PlayActions {
+                    interact: true,
+                    ..PlayActions::default()
+                })],
+                dt,
+            )
+            .expect("re-open turnin");
+        assert_eq!(handle.borrow().phase(), MissionTurnInPhase::ReviewTurnIn);
+
+        let _ = sim
+            .step(
+                &[HostCommand::PlayActions(PlayActions {
+                    ui_confirm: true,
+                    ..PlayActions::default()
+                })],
+                dt,
+            )
+            .expect("advance to rewards");
+        assert_eq!(handle.borrow().phase(), MissionTurnInPhase::RewardsConfirm);
+
+        // 4. Press [Escape] on Page 2 (`RewardsConfirm`) -> strictly no-op!
+        let _ = sim
+            .step(
+                &[HostCommand::PlayActions(PlayActions {
+                    ui_cancel: true,
+                    ..PlayActions::default()
+                })],
+                dt,
+            )
+            .expect("escape noop on rewards");
+        assert_eq!(
+            handle.borrow().phase(),
+            MissionTurnInPhase::RewardsConfirm,
+            "Escape must be strictly ignored on RewardsConfirm"
+        );
+
+        // 5. Press [Enter] on Page 2 -> closes modal, equips reward weapon, triggers `"weapon"`
+        //    HUD bootup, grants plot XP WITHOUT spawning a floating `p1.xp` kill popup!
+        let snap_after = sim
+            .step(
+                &[HostCommand::PlayActions(PlayActions {
+                    ui_confirm: true,
+                    ..PlayActions::default()
+                })],
+                dt,
+            )
+            .expect("accept rewards");
+        assert_eq!(handle.borrow().phase(), MissionTurnInPhase::Closed);
+        assert!(!sim.is_unarmed(), "starter pistol must be equipped on Accept");
+        assert!(
+            sim.early_campaign()
+                .unwrap()
+                .save_state()
+                .has_story_flag(FLAG_GOT_FIRST_GUN),
+            "FLAG_GOT_FIRST_GUN must be set after turn-in accept"
+        );
+        assert!(
+            snap_after.hud_bootup.is_some_and(|b| {
+                b.active && b.module == crate::hud_movie::HudBootupModule::Weapon
+            }),
+            "My First Gun turn-in must trigger `weapon` HUD bootup"
+        );
+        assert!(
+            sim.player_experience > xp_before || sim.player_level > 1,
+            "plot mission turn-in must award XP"
+        );
+        assert!(
+            snap_after.xp_popups.is_empty(),
+            "plot mission turn-in must NOT spawn a floating p1.xp kill popup"
         );
     }
 }
