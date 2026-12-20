@@ -116,10 +116,21 @@ pub const HUD_BOOTUP_COOLDOWN_SEC: f32 = 0.2;
 /// `Sprite 629 -> Sprite 628` across frames `67..=99`; threshold **UNVERIFIED** against native).
 pub const HUD_CRITICAL_HEALTH_FRAC: f32 = 0.25;
 
-/// Crisp thin black outline stroke offset (stage px) for native `$WillowBody` dialogue subtitles
-/// (`1.25 px`, matching BL2's crisp thin 1–1.5 px black stroke on white letters in `ref_01.png`
-/// and `ref_angel_live.png`; **UNVERIFIED** host calibration).
-pub const SUBTITLE_STROKE_OFFSET_PX: f64 = 1.25;
+/// Diagonal component (stage px) of the continuous 8-direction opaque `#000000` outline ring for
+/// native `$WillowBody` dialogue subtitles (`±1.5 px` on NE/NW/SE/SW -> `2.12 px` radius, paired
+/// with [`SUBTITLE_STROKE_CARDINAL_OFFSET_PX`] = `±2.0 px` on N/S/E/W at `_alpha = 100.0`, closing
+/// all cardinal stem gaps and hitting exact `0/255` jet-black per `ref_01.png` /
+/// `ref_angel_live.png`; **UNVERIFIED** host calibration).
+pub const SUBTITLE_STROKE_OFFSET_PX: f64 = 1.5;
+
+/// Cardinal component (stage px) of the continuous 8-direction opaque `#000000` subtitle outline
+/// (`±2.0 px` on N/S/E/W; **UNVERIFIED** host calibration).
+pub const SUBTITLE_STROKE_CARDINAL_OFFSET_PX: f64 = 2.0;
+
+/// Opacity (`0..=100`) applied to all 8 subtitle outline `TextField` copies (`100.0` = fully
+/// opaque `#000000` so bright backgrounds cannot bleed into `48/255` grey; **UNVERIFIED** host
+/// calibration).
+pub const SUBTITLE_OUTLINE_ALPHA: f64 = 100.0;
 
 /// Authored fade-out duration (seconds) for `p1.ring` `"fade"` (`f13..22` at 30 fps; **UNVERIFIED**
 /// host calibration constant).
@@ -7778,7 +7789,11 @@ impl Bl2HudDriver {
         duration_hint: Option<f32>,
     ) -> Result<(), MovieError> {
         const SUB_SHADOW_NAME: &str = "__ow_sub_shadow";
-        const SUB_OUTLINE_EXTRA: [(&str, f64, f64, f64); 3] = [
+        const SUB_OUTLINE_EXTRA: [(&str, f64, f64, f64); 7] = [
+            ("__ow_sub_outline_n", 18_993.0, 0.0, -SUBTITLE_STROKE_CARDINAL_OFFSET_PX),
+            ("__ow_sub_outline_s", 18_994.0, 0.0, SUBTITLE_STROKE_CARDINAL_OFFSET_PX),
+            ("__ow_sub_outline_w", 18_995.0, -SUBTITLE_STROKE_CARDINAL_OFFSET_PX, 0.0),
+            ("__ow_sub_outline_e", 18_996.0, SUBTITLE_STROKE_CARDINAL_OFFSET_PX, 0.0),
             ("__ow_sub_outline_ul", 18_997.0, -SUBTITLE_STROKE_OFFSET_PX, -SUBTITLE_STROKE_OFFSET_PX),
             ("__ow_sub_outline_ur", 18_998.0, SUBTITLE_STROKE_OFFSET_PX, -SUBTITLE_STROKE_OFFSET_PX),
             ("__ow_sub_outline_dl", 18_999.0, -SUBTITLE_STROKE_OFFSET_PX, SUBTITLE_STROKE_OFFSET_PX),
@@ -7787,8 +7802,9 @@ impl Bl2HudDriver {
         // Top-down centered white `$WillowBody` size-22 subtitles anchored strictly below
         // `p1.init`'s horizontal cyan progress bar (`y <= 508.0`), inside `x = 120..1160`
         // (`SUBTITLE_BOX_W = 1040.0`, centered at `640`) and `y = 532..644` (`SUBTITLE_BOX_H = 112.0`):
-        // - Crisp thin `1.25 px` black outline (`__ow_sub_shadow` + 3 opposing thin stroke fields)
-        //   matching BL2's crisp thin 1–1.5 px black stroke on white letters (`ref_01.png`,
+        // - Continuous 8-direction opaque (`_alpha = 100.0`) `~2 px` jet-black outline
+        //   (`N/S/E/W` at `±2.0 px` + `NE/NW/SE/SW` at `±1.5 px` via `__ow_sub_shadow` + 7 extra
+        //   fields) eliminating cardinal stem gaps and grey bleed (`ref_01.png`,
         //   `ref_angel_live.png`; **UNVERIFIED** fitted host layout).
         const MAX_METRIC_TIGHTEN_ITERS: usize = 4;
 
@@ -7892,13 +7908,11 @@ impl Bl2HudDriver {
                     ],
                 );
             }
-            for field in [
-                SUB_OUTLINE_EXTRA[0].0,
-                SUB_OUTLINE_EXTRA[1].0,
-                SUB_OUTLINE_EXTRA[2].0,
-                SUB_SHADOW_NAME,
-                SUB_FG_NAME,
-            ] {
+            for field in SUB_OUTLINE_EXTRA
+                .iter()
+                .map(|&(name, _, _, _)| name)
+                .chain([SUB_SHADOW_NAME, SUB_FG_NAME])
+            {
                 let _ = self.set_bool(player, &format!("{field}.embedFonts"), true);
                 let _ = self.set_bool(player, &format!("{field}.multiline"), true);
                 let _ = self.set_bool(player, &format!("{field}.wordWrap"), true);
@@ -7907,13 +7921,12 @@ impl Bl2HudDriver {
                 let _ = self.set_bool(player, &format!("{field}.border"), false);
                 let _ = self.set_bool(player, &format!("{field}.background"), false);
             }
-            for field in [
-                SUB_OUTLINE_EXTRA[0].0,
-                SUB_OUTLINE_EXTRA[1].0,
-                SUB_OUTLINE_EXTRA[2].0,
-                SUB_SHADOW_NAME,
-            ] {
-                let _ = self.set_number(player, &format!("{field}._alpha"), 94.0);
+            for field in SUB_OUTLINE_EXTRA
+                .iter()
+                .map(|&(name, _, _, _)| name)
+                .chain([SUB_SHADOW_NAME])
+            {
+                let _ = self.set_number(player, &format!("{field}._alpha"), SUBTITLE_OUTLINE_ALPHA);
             }
             self.last.subtitle_fields_created = true;
         }
@@ -7977,13 +7990,22 @@ impl Bl2HudDriver {
             active.repaginate(next_budget);
         }
 
+        // Explicitly set `_x` as well as `_y` because AVM1 `createTextField` truncates fractional
+        // coordinates to integers whereas `_x`/`_y` properties preserve exact 1/20-px twips.
+        let _ = self.set_number(player, &format!("{SUB_FG_NAME}._x"), SUBTITLE_BOX_X);
         let _ = self.set_number(player, &format!("{SUB_FG_NAME}._y"), SUBTITLE_BOX_TOP_Y);
+        let _ = self.set_number(
+            player,
+            &format!("{SUB_SHADOW_NAME}._x"),
+            SUBTITLE_BOX_X + SUBTITLE_STROKE_OFFSET_PX,
+        );
         let _ = self.set_number(
             player,
             &format!("{SUB_SHADOW_NAME}._y"),
             SUBTITLE_BOX_TOP_Y + SUBTITLE_STROKE_OFFSET_PX,
         );
-        for &(name, _, _, dy) in &SUB_OUTLINE_EXTRA {
+        for &(name, _, dx, dy) in &SUB_OUTLINE_EXTRA {
+            let _ = self.set_number(player, &format!("{name}._x"), SUBTITLE_BOX_X + dx);
             let _ = self.set_number(player, &format!("{name}._y"), SUBTITLE_BOX_TOP_Y + dy);
             let _ = self.set_bool(player, &format!("{name}._visible"), true);
         }
@@ -15083,6 +15105,93 @@ mod story_a1_hud_tests {
         );
     }
 
+    #[test]
+    fn native_dialog_subtitle_creates_8_direction_opaque_outline_without_cardinal_gaps() {
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new(
+                "UI_HUD/HUD.swf",
+                build_story_hud_swf(false),
+            ))
+            .unwrap();
+        let mut driver = Bl2HudDriver::new(handle);
+        driver.set_apply_3d_turn(false);
+
+        let mut state = Bl2HudState::default();
+        assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
+
+        state.dialog_subtitle = Some(("Speaker".to_string(), "H I T E O S".to_string()));
+        assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
+
+        let expected_fields: [(&str, f64, f64); 8] = [
+            ("__ow_sub_outline_n", 0.0, -SUBTITLE_STROKE_CARDINAL_OFFSET_PX),
+            ("__ow_sub_outline_s", 0.0, SUBTITLE_STROKE_CARDINAL_OFFSET_PX),
+            ("__ow_sub_outline_w", -SUBTITLE_STROKE_CARDINAL_OFFSET_PX, 0.0),
+            ("__ow_sub_outline_e", SUBTITLE_STROKE_CARDINAL_OFFSET_PX, 0.0),
+            ("__ow_sub_outline_ul", -SUBTITLE_STROKE_OFFSET_PX, -SUBTITLE_STROKE_OFFSET_PX),
+            ("__ow_sub_outline_ur", SUBTITLE_STROKE_OFFSET_PX, -SUBTITLE_STROKE_OFFSET_PX),
+            ("__ow_sub_outline_dl", -SUBTITLE_STROKE_OFFSET_PX, SUBTITLE_STROKE_OFFSET_PX),
+            ("__ow_sub_shadow", SUBTITLE_STROKE_OFFSET_PX, SUBTITLE_STROKE_OFFSET_PX),
+        ];
+
+        for (name, dx, dy) in expected_fields {
+            assert_eq!(
+                player.get_variable(handle, &format!("{name}._visible")).unwrap(),
+                AsValue::Bool(true),
+                "{name} must be visible when subtitle is active"
+            );
+            let alpha = match player.get_variable(handle, &format!("{name}._alpha")).unwrap() {
+                AsValue::Number(v) => v,
+                other => panic!("expected Number for {name}._alpha, got {other:?}"),
+            };
+            assert!(
+                (alpha - 100.0).abs() < 0.01,
+                "{name}._alpha must be 100.0 opaque jet-black (not 94.0), got {alpha}"
+            );
+            let x = match player.get_variable(handle, &format!("{name}._x")).unwrap() {
+                AsValue::Number(v) => v,
+                other => panic!("expected Number for {name}._x, got {other:?}"),
+            };
+            let y = match player.get_variable(handle, &format!("{name}._y")).unwrap() {
+                AsValue::Number(v) => v,
+                other => panic!("expected Number for {name}._y, got {other:?}"),
+            };
+            assert!(
+                (x - (SUBTITLE_BOX_X + dx)).abs() < 0.25,
+                "{name}._x must equal {} ({dx:+}), got {x}",
+                SUBTITLE_BOX_X + dx
+            );
+            assert!(
+                (y - (SUBTITLE_BOX_TOP_Y + dy)).abs() < 0.25,
+                "{name}._y must equal {} ({dy:+}), got {y}",
+                SUBTITLE_BOX_TOP_Y + dy
+            );
+            let html = match player.get_variable(handle, &format!("{name}.htmlText")).unwrap() {
+                AsValue::String(s) => s,
+                other => panic!("expected String for {name}.htmlText, got {other:?}"),
+            };
+            assert!(
+                html.to_ascii_lowercase().contains("#000000"),
+                "{name} must render pure #000000 stroke HTML, got {html:?}"
+            );
+        }
+
+        // Clearing subtitle hides all 8 outline fields and foreground cleanly.
+        state.dialog_subtitle = None;
+        assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
+        for (name, _, _) in expected_fields {
+            assert_eq!(
+                player.get_variable(handle, &format!("{name}._visible")).unwrap(),
+                AsValue::Bool(false),
+                "{name} must hide when subtitle clears"
+            );
+        }
+        assert_eq!(
+            player.get_variable(handle, "__ow_sub_fg._visible").unwrap(),
+            AsValue::Bool(false)
+        );
+    }
+
     /// Synthetic 1-frame AVM1 SWF for Lane P3-HUD testing: real `_root` + `p1` MovieClips,
     /// pre-ECHO chrome clips (`health`, `shield`, `xpbar`, `levelClassMod`, `character` with
     /// `cooldown.icon.placeholderTexture.loadMovie`, `bullets`, `grenades`, `minimapEcho`,
@@ -20315,6 +20424,424 @@ mod w2_killskill_badges_toasts_tests {
                 .get_variable(handle, "p1.MissionNotifications._visible")
                 .unwrap(),
             AsValue::Bool(true)
+        );
+    }
+
+    /// Real-install WGPU HUD pixel proof comparing direct non-sRGB sRGB-space Scaleform HUD
+    /// compositing (`ORACLE-LIVE-3` `bEnableGammaCorrection = False`) vs legacy linear-space
+    /// blending over bright snow `(128, 128, 128)` and `hud_over_bright.png` sky `(58, 98, 160)`,
+    /// plus verifying the 8-direction opaque `0/255` subtitle outline has zero cardinal stem gaps.
+    ///
+    /// Run with:
+    /// `cargo test -p ow-host --lib hud_movie::tests::real_bl2_hud_srgb_compositing_and_subtitle_outline_pixel_proof -- --ignored --nocapture --test-threads=1`
+    #[test]
+    #[ignore = "requires installed Borderlands 2 packages (Startup.upk)"]
+    fn real_bl2_hud_srgb_compositing_and_subtitle_outline_pixel_proof() {
+        use crate::executor::block_on;
+        use crate::ui::{Hud3dWarp, UiCompositor, UiScaleMode};
+        use ow_ui::movie::MovieDescriptor;
+        use std::path::PathBuf;
+
+        let root = std::env::var_os("OW_BL2_ROOT")
+            .or_else(|| std::env::var_os("OPENWILLOW_BL2"))
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .or_else(|| {
+                [
+                    PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2"),
+                    PathBuf::from(r"D:\SteamLibrary\steamapps\common\Borderlands 2"),
+                ]
+                .into_iter()
+                .find(|p| p.is_dir())
+            })
+            .expect("Borderlands 2 install not found (set OW_BL2_ROOT or OPENWILLOW_BL2)");
+        let cooked = root.join("WillowGame").join("CookedPCConsole");
+        let bundle = ow_assets::swf_movie::convert_hud_bundle(&cooked, None)
+            .expect("convert_hud_bundle must succeed on local BL2 install");
+
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .expect("GPU adapter required");
+        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("real bl2 hud srgb pixel proof"),
+            required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+            ..Default::default()
+        }))
+        .expect("wgpu device required");
+
+        let (w, h) = (1280u32, 720u32);
+        let (rw, rh) = (w * 2, h * 2);
+        let mut player = RuffleMoviePlayer::new_wgpu(
+            instance,
+            adapter,
+            device.clone(),
+            queue.clone(),
+            (rw, rh),
+        )
+        .expect("new_wgpu");
+
+        let (lifted_hud_swf, lifted_glow_count) = crate::ui::lift_swf_small_dark_glow_filters(
+            &bundle.hud_swf,
+            crate::ui::HUD_RUFFLE_DARK_GLOW_LIFT_BLUR_PX,
+        )
+        .expect("lift_swf_small_dark_glow_filters must succeed on real HUD.swf");
+        println!(
+            "Lifted {lifted_glow_count} small dark outer GlowFilter tags in HUD.swf to blur={} px (UNVERIFIED Ruffle calibration)",
+            crate::ui::HUD_RUFFLE_DARK_GLOW_LIFT_BLUR_PX
+        );
+        assert!(
+            lifted_glow_count > 0,
+            "expected at least one dark outer blur=2 GlowFilter tag in real HUD.swf"
+        );
+        let desc = MovieDescriptor::new("UI_HUD/HUD.swf", lifted_hud_swf);
+        let handle = player
+            .load_with_virtual_assets(&desc, bundle.virtual_assets)
+            .expect("load real HUD.swf");
+        let _ = player.set_scale_mode(handle, UiScaleMode::ExactFit);
+
+        let mut driver = Bl2HudDriver::new(handle);
+        driver.set_gpu_hud_warp(true);
+        driver.set_use_screen_space_vog_overlay(true);
+
+        let mut state = Bl2HudState::default();
+        state.health = 163_264.0;
+        state.max_health = 163_264.0;
+        state.shield = Some(49_372.0);
+        state.max_shield = Some(49_372.0);
+        state.weapon_out = true;
+        state.level = 55;
+        state.xp_fraction = 0.08;
+        state.ammo_in_clip = 54;
+        state.ammo_clip_size = 64;
+        state.ammo_reserve = Some(914);
+        state.grenades = 7;
+        state.grenades_max = 9;
+        state.class_mod_text = "Legendary Siren".to_string();
+        state.dialog_subtitle = Some((
+            "Angel".to_string(),
+            "H I T E O S - Keep moving forward, Vault Hunter!".to_string(),
+        ));
+
+        // Pre-warm past `HUD.swf`'s `"INITIALIZING..."` + boot-in white flare (`45` frames,
+        // matching `HUD_PREWARM_FRAMES` in `play/ui_layer.rs`).
+        for _ in 0..45 {
+            driver
+                .tick(&mut player, &state, 1.0 / 30.0)
+                .expect("HUD tick");
+        }
+        let hud_view = player
+            .render_to_texture_view(handle)
+            .expect("render HUD.swf to texture");
+
+        let srgb_to_lin = |c: u8| -> f64 {
+            let s = f64::from(c) / 255.0;
+            if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ow_core::num::pow_f64((s + 0.055) / 1.055, 2.4)
+            }
+        };
+
+        let render_and_read = |bg_srgb: [u8; 3], bg_alpha: f64, use_direct_srgb: bool| -> Vec<u8> {
+            let (fmt, view_fmts): (wgpu::TextureFormat, &[wgpu::TextureFormat]) = if use_direct_srgb
+            {
+                (
+                    wgpu::TextureFormat::Rgba8UnormSrgb,
+                    &[wgpu::TextureFormat::Rgba8Unorm],
+                )
+            } else {
+                (wgpu::TextureFormat::Rgba8Unorm, &[])
+            };
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("hud proof target"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: fmt,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: view_fmts,
+            });
+            let view = tex.create_view(&Default::default());
+            let mut comp = UiCompositor::new(&device, fmt);
+            let warp = Hud3dWarp::default_bl2_gameplay();
+            let _ = comp.update_hud_warp_uniform(&queue, &warp);
+            let warp_bg = comp.create_hud_warp_bind_group(&device, &hud_view);
+
+            let clear = if fmt.is_srgb() {
+                wgpu::Color {
+                    r: srgb_to_lin(bg_srgb[0]),
+                    g: srgb_to_lin(bg_srgb[1]),
+                    b: srgb_to_lin(bg_srgb[2]),
+                    a: bg_alpha,
+                }
+            } else {
+                wgpu::Color {
+                    r: f64::from(bg_srgb[0]) / 255.0,
+                    g: f64::from(bg_srgb[1]) / 255.0,
+                    b: f64::from(bg_srgb[2]) / 255.0,
+                    a: bg_alpha,
+                }
+            };
+            let mut enc = device.create_command_encoder(&Default::default());
+            drop(enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("clear hud proof bg"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(clear),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            }));
+            comp.encode_hud_warp_bind_group(&mut enc, &view, &warp_bg);
+
+            let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+            let padded = (w * 4).div_ceil(align) * align;
+            let rb = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("hud proof readback"),
+                size: u64::from(padded) * u64::from(h),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            enc.copy_texture_to_buffer(
+                tex.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &rb,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(padded),
+                        rows_per_image: Some(h),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
+            queue.submit([enc.finish()]);
+            let slice = rb.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |r| {
+                let _ = tx.send(r);
+            });
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            rx.recv().unwrap().unwrap();
+            let mapped = slice.get_mapped_range().unwrap();
+            let mut out = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h {
+                let src_off = (y * padded) as usize;
+                let dst_off = (y * w * 4) as usize;
+                out[dst_off..dst_off + (w * 4) as usize]
+                    .copy_from_slice(&mapped[src_off..src_off + (w * 4) as usize]);
+            }
+            drop(mapped);
+            rb.unmap();
+            out
+        };
+
+        let lin_to_srgb_u8 = |lin: f64| -> u8 {
+            let c = lin.clamp(0.0, 1.0);
+            let s = if c <= 0.003_130_8 {
+                c * 12.92
+            } else {
+                1.055 * ow_core::num::pow_f64(c, 1.0 / 2.4) - 0.055
+            };
+            (s * 255.0).round().clamp(0.0, 255.0) as u8
+        };
+
+        // Render raw premultiplied warped HUD over transparent black to compute the exact
+        // legacy linear-space BEFORE reference on the identical rendered frame.
+        let raw_hud_rgba = render_and_read([0, 0, 0], 0.0, false);
+        let simulate_legacy_linear = |bg_srgb: [u8; 3]| -> Vec<u8> {
+            let bg_lin = [
+                srgb_to_lin(bg_srgb[0]),
+                srgb_to_lin(bg_srgb[1]),
+                srgb_to_lin(bg_srgb[2]),
+            ];
+            let mut out = vec![0u8; raw_hud_rgba.len()];
+            for (src, dst) in raw_hud_rgba
+                .chunks_exact(4)
+                .zip(out.chunks_exact_mut(4))
+            {
+                let a = f64::from(src[3]) / 255.0;
+                for c in 0..3 {
+                    let src_lin = if a > 1.0e-5 {
+                        let unpremul = (f64::from(src[c]) / 255.0 / a).clamp(0.0, 1.0);
+                        let lin = if unpremul <= 0.04045 {
+                            unpremul / 12.92
+                        } else {
+                            ow_core::num::pow_f64((unpremul + 0.055) / 1.055, 2.4)
+                        };
+                        lin * a
+                    } else {
+                        0.0
+                    };
+                    dst[c] = lin_to_srgb_u8(src_lin + bg_lin[c] * (1.0 - a));
+                }
+                dst[3] = 255;
+            }
+            out
+        };
+
+        let measure = |label: &str, rgba: &[u8]| {
+            println!("=== {label} ===");
+            for (rname, y0, y1, x0, x1) in [
+                ("xpbar_full (625..695, 430..850)", 625u32, 695u32, 430u32, 850u32),
+                ("lv_digits  (640..695, 440..660)", 640, 695, 440, 660),
+                ("health_bar (600..695, 60..280)", 600, 695, 60, 280),
+                ("ammo_bar   (600..695, 1000..1240)", 600, 695, 1000, 1240),
+                ("subtitle   (530..610, 200..1080)", 530, 610, 200, 1080),
+            ] {
+                let mut lumas = Vec::new();
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let i = ((y * w + x) * 4) as usize;
+                        let l = 0.299 * f32::from(rgba[i])
+                            + 0.587 * f32::from(rgba[i + 1])
+                            + 0.114 * f32::from(rgba[i + 2]);
+                        lumas.push(l);
+                    }
+                }
+                lumas.sort_by(|a, b| a.total_cmp(b));
+                let n = lumas.len();
+                let p1 = lumas[n / 100];
+                let p5 = lumas[(n * 5) / 100];
+                let p10 = lumas[(n * 10) / 100];
+                let lt10_bp = (lumas.iter().filter(|&&v| v < 10.0).count() * 10_000) / n;
+                let lt25_bp = (lumas.iter().filter(|&&v| v < 25.0).count() * 10_000) / n;
+                let p1_t = (p1 * 10.0).round() as i32;
+                let p5_t = (p5 * 10.0).round() as i32;
+                let p10_t = (p10 * 10.0).round() as i32;
+                println!(
+                    "  {rname:32}: p1={}.{} p5={}.{} p10={}.{} <10={}.{:02}% <25={}.{:02}%",
+                    p1_t / 10,
+                    p1_t % 10,
+                    p5_t / 10,
+                    p5_t % 10,
+                    p10_t / 10,
+                    p10_t % 10,
+                    lt10_bp / 100,
+                    lt10_bp % 100,
+                    lt25_bp / 100,
+                    lt25_bp % 100,
+                );
+            }
+        };
+
+        let snow_before = simulate_legacy_linear([128, 128, 128]);
+        let sky_before = simulate_legacy_linear([58, 98, 160]);
+        let snow_rgba = render_and_read([128, 128, 128], 1.0, true);
+        let sky_rgba = render_and_read([58, 98, 160], 1.0, true);
+        measure("BEFORE legacy linear blend over bright snow (128,128,128)", &snow_before);
+        measure("AFTER  direct sRGB   blend over bright snow (128,128,128)", &snow_rgba);
+        measure("BEFORE legacy linear blend over oracle sky  (58,98,160)", &sky_before);
+        measure("AFTER  direct sRGB   blend over oracle sky  (58,98,160)", &sky_rgba);
+
+        // Save PNGs under repo-root ignored `local/scratch/w8_2_hud_pixel_proof/` for visual inspection.
+        let out_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("local")
+            .join("scratch")
+            .join("w8_2_hud_pixel_proof");
+        if std::fs::create_dir_all(&out_dir).is_ok() {
+            if let Ok(png) = ow_assets::png::encode(w, h, &sky_rgba) {
+                let _ = std::fs::write(out_dir.join("ow_hud_over_sky_srgb.png"), png);
+            }
+            if let Ok(png) = ow_assets::png::encode(w, h, &sky_before) {
+                let _ = std::fs::write(out_dir.join("ow_hud_over_sky_before_linear.png"), png);
+            }
+            if let Ok(png) = ow_assets::png::encode(w, h, &snow_rgba) {
+                let _ = std::fs::write(out_dir.join("ow_hud_over_snow_srgb.png"), png);
+            }
+        }
+
+        // Verify XP bar border `p5` hits jet-black (`<= 20.0`, vs `56.0` before in linear space)
+        // over bright snow `(128,128,128)` AND over oracle sky `(58,98,160)`.
+        let xp_p5 = |rgba: &[u8]| -> f32 {
+            let mut lumas = Vec::new();
+            for y in 625u32..695 {
+                for x in 430u32..850 {
+                    let i = ((y * w + x) * 4) as usize;
+                    lumas.push(
+                        0.299 * f32::from(rgba[i])
+                            + 0.587 * f32::from(rgba[i + 1])
+                            + 0.114 * f32::from(rgba[i + 2]),
+                    );
+                }
+            }
+            lumas.sort_by(|a, b| a.total_cmp(b));
+            lumas[(lumas.len() * 5) / 100]
+        };
+        let snow_xp_p5 = xp_p5(&snow_rgba);
+        let sky_xp_p5 = xp_p5(&sky_rgba);
+        assert!(
+            snow_xp_p5 <= 20.0,
+            "p1.xpbar p5 over bright snow (128,128,128) must be <= 20.0 (matching BL2 13.8), got {snow_xp_p5}"
+        );
+        assert!(
+            sky_xp_p5 <= 16.0,
+            "p1.xpbar p5 over oracle sky (58,98,160) must be <= 16.0 (matching hud_over_bright 10.9), got {sky_xp_p5}"
+        );
+
+        // Verify subtitle 8-direction opaque outline produces solid 0/255 jet-black halo around
+        // white glyph pixels in ALL 4 cardinal directions (zero stem gaps): check against
+        // `sky_rgba` (where sky background is saturated blue `(58, 98, 160)`, `B - R = +102`,
+        // cleanly distinguishable from neutral white-to-black AA pixels where `|B - R| <= 12`).
+        let mut white_glyph_pixels = 0usize;
+        let mut cardinal_sky_gaps = 0usize;
+        let mut sub_jet_black_pixels = 0usize;
+        for y in 532u32..600 {
+            for x in 200u32..1080 {
+                let i = ((y * w + x) * 4) as usize;
+                let l = 0.299 * f32::from(sky_rgba[i])
+                    + 0.587 * f32::from(sky_rgba[i + 1])
+                    + 0.114 * f32::from(sky_rgba[i + 2]);
+                if l < 2.0 {
+                    sub_jet_black_pixels += 1;
+                }
+                if l > 235.0 {
+                    white_glyph_pixels += 1;
+                    // No blue sky pixel (`B - R >= 35`) may touch any white glyph pixel cardinally!
+                    for (dx, dy) in [(-1i32, 0), (1, 0), (0, -1), (0, 1)] {
+                        let nx = (x as i32 + dx) as u32;
+                        let ny = (y as i32 + dy) as u32;
+                        let ni = ((ny * w + nx) * 4) as usize;
+                        let b_minus_r = i32::from(sky_rgba[ni + 2]) - i32::from(sky_rgba[ni]);
+                        if b_minus_r >= 35 {
+                            cardinal_sky_gaps += 1;
+                        }
+                    }
+                }
+            }
+        }
+        println!(
+            "Subtitle outline check over oracle sky: white_px={white_glyph_pixels}, jet_black_0_px={sub_jet_black_pixels}, cardinal_sky_gaps={cardinal_sky_gaps}"
+        );
+        assert!(
+            white_glyph_pixels > 200,
+            "expected rendered subtitle white glyph pixels, got {white_glyph_pixels}"
+        );
+        assert!(
+            sub_jet_black_pixels > 500,
+            "expected solid 0/255 jet-black subtitle outline pixels, got {sub_jet_black_pixels}"
+        );
+        assert_eq!(
+            cardinal_sky_gaps, 0,
+            "expected 0 cardinal stem gaps touching blue sky"
         );
     }
 }

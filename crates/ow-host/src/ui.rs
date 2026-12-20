@@ -1408,6 +1408,205 @@ pub fn rewrite_swf_stage_rect(
     Ok(out)
 }
 
+/// Target `GlowFilter` blur radius (stage px) applied in memory to small dark outer outline
+/// glows (`blur <= 2.5 px`, `strength >= 2.0`) inside `UI_HUD/HUD.swf` to compensate for Ruffle
+/// 0.7.1's `radius = (blur * scale - 1.0) / 2.0` kernel width vs Scaleform's symmetric
+/// `[-fsize..+fsize]` `FS2_FBox2Shadow` kernel (`blur = 3.5` yields `1.5 px` @ 2x / `1.25 px` @
+/// 1x; **UNVERIFIED** Ruffle kernel calibration).
+pub const HUD_RUFFLE_DARK_GLOW_LIFT_BLUR_PX: f64 = 3.5;
+
+/// Selectively rewrites small dark outer `GlowFilter` tags (`blur <= 2.5 px`, `strength >= 2.0`,
+/// dark RGB `<= 16`, opaque alpha `>= 200`) inside top-level and `DefineSprite`-nested
+/// `PlaceObject3` tags in memory to `target_blur_px`, leaving all other SWF tags byte-identical.
+///
+/// **UNVERIFIED** Ruffle 0.7.1 kernel-width calibration: compensates for Ruffle's narrower
+/// `(blur * scale - 1.0) / 2.0` glow box-blur radius vs Scaleform GFx's `FS2_FBox2Shadow` outline.
+/// Returns `(rewritten_swf_bytes, lifted_filter_count)`.
+pub fn lift_swf_small_dark_glow_filters(
+    raw: &[u8],
+    target_blur_px: f64,
+) -> Result<(Vec<u8>, usize), MovieError> {
+    if !target_blur_px.is_finite() || target_blur_px <= 0.0 || target_blur_px > 32.0 {
+        return Err(MovieError::InvalidArgument {
+            operation: "lift_swf_small_dark_glow_filters",
+            reason: format!("target_blur_px {target_blur_px} must be finite and in (0, 32]"),
+        });
+    }
+    if raw.len() < 8 {
+        return Err(MovieError::Backend(format!(
+            "SWF/GFX payload too short ({} bytes, need at least 8)",
+            raw.len()
+        )));
+    }
+    let container = match &raw[0..3] {
+        b"FWS" => SwfContainerKind::Fws,
+        b"CWS" => SwfContainerKind::Cws,
+        b"GFX" => SwfContainerKind::Gfx,
+        b"CFX" => SwfContainerKind::Cfx,
+        other => {
+            return Err(MovieError::Backend(format!(
+                "unsupported SWF/GFX header signature {:02X} {:02X} {:02X}",
+                other[0], other[1], other[2]
+            )));
+        }
+    };
+    if raw[3] == 0 {
+        return Err(MovieError::Backend(
+            "invalid SWF/GFX version 0".to_string(),
+        ));
+    }
+    let mut standard = raw.to_vec();
+    match container {
+        SwfContainerKind::Gfx => standard[0..3].copy_from_slice(b"FWS"),
+        SwfContainerKind::Cfx => standard[0..3].copy_from_slice(b"CWS"),
+        SwfContainerKind::Fws | SwfContainerKind::Cws => {}
+    }
+    let swf_buf = swf_read::decompress_swf(&standard[..])
+        .map_err(|e| MovieError::Backend(format!("failed to decode SWF/GFX stream: {e}")))?;
+    let header: Header = swf_buf.header.swf_header().clone();
+    let version = header.version;
+    let target_fixed = ruffle_core::swf::Fixed16::from_f64(target_blur_px);
+
+    let (rewritten_tags, lifted) =
+        rewrite_glow_tags_recursive(&swf_buf.data, version, target_fixed, 0)?;
+    if lifted == 0 {
+        return Ok((raw.to_vec(), 0));
+    }
+
+    let mut out_header = header;
+    out_header.compression = Compression::None;
+    let mut out = Vec::with_capacity(rewritten_tags.len() + 32);
+    swf_write::write_swf_raw_tags(&out_header, &rewritten_tags, &mut out).map_err(|e| {
+        MovieError::Backend(format!("failed to serialize glow-lifted SWF: {e}"))
+    })?;
+    Ok((out, lifted))
+}
+
+fn rewrite_glow_tags_recursive(
+    tags: &[u8],
+    swf_version: u8,
+    target_blur: ruffle_core::swf::Fixed16,
+    depth: usize,
+) -> Result<(Vec<u8>, usize), MovieError> {
+    if depth > 4 {
+        return Ok((tags.to_vec(), 0));
+    }
+    let mut pos = 0usize;
+    let mut out = Vec::with_capacity(tags.len());
+    let mut lifted = 0usize;
+    let mut saw_end = false;
+
+    while pos < tags.len() {
+        if pos + 2 > tags.len() {
+            return Err(MovieError::Backend("truncated SWF tag header".to_string()));
+        }
+        let tag_start = pos;
+        let code_len = u16::from_le_bytes([tags[pos], tags[pos + 1]]);
+        pos += 2;
+        let code = code_len >> 6;
+        let short_len = (code_len & 0x3F) as usize;
+        let body_len = if short_len == 0x3F {
+            if pos + 4 > tags.len() {
+                return Err(MovieError::Backend(
+                    "truncated SWF long tag length".to_string(),
+                ));
+            }
+            let len = u32::from_le_bytes([tags[pos], tags[pos + 1], tags[pos + 2], tags[pos + 3]])
+                as usize;
+            pos += 4;
+            len
+        } else {
+            short_len
+        };
+        let next = pos
+            .checked_add(body_len)
+            .ok_or_else(|| MovieError::Backend("SWF tag length overflow".to_string()))?;
+        if next > tags.len() {
+            return Err(MovieError::Backend(format!(
+                "truncated SWF tag {code}: body needs {body_len} bytes, only {} remain",
+                tags.len() - pos
+            )));
+        }
+        let body = &tags[pos..next];
+
+        if code == TagCode::PlaceObject3 as u16 {
+            let mut reader = swf_read::Reader::new(body, swf_version);
+            if let Ok(mut po) = reader.read_place_object_2_or_3(3) {
+                let mut tag_modified = false;
+                if let Some(filters) = po.filters.as_mut() {
+                    for filter in filters.iter_mut() {
+                        if let ruffle_core::swf::Filter::GlowFilter(glow) = filter {
+                            let is_dark_outer_outline = !glow.is_inner()
+                                && !glow.is_knockout()
+                                && glow.color.r <= 16
+                                && glow.color.g <= 16
+                                && glow.color.b <= 16
+                                && glow.color.a >= 200
+                                && glow.strength.to_f64() >= 2.0;
+                            if is_dark_outer_outline {
+                                let bx = glow.blur_x.to_f64();
+                                let by = glow.blur_y.to_f64();
+                                if bx > 0.0
+                                    && bx <= 2.5
+                                    && by > 0.0
+                                    && by <= 2.5
+                                    && (glow.blur_x < target_blur || glow.blur_y < target_blur)
+                                {
+                                    glow.blur_x = target_blur;
+                                    glow.blur_y = target_blur;
+                                    tag_modified = true;
+                                    lifted += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                if tag_modified {
+                    swf_write::write_tag(
+                        &ruffle_core::swf::Tag::PlaceObject(Box::new(po)),
+                        swf_version,
+                        &mut out,
+                    )
+                    .map_err(|e| {
+                        MovieError::Backend(format!("failed to rewrite PlaceObject3 tag: {e}"))
+                    })?;
+                } else {
+                    out.extend_from_slice(&tags[tag_start..next]);
+                }
+            } else {
+                out.extend_from_slice(&tags[tag_start..next]);
+            }
+        } else if code == TagCode::DefineSprite as u16 && body.len() >= 4 {
+            let (child_tags, child_lifted) =
+                rewrite_glow_tags_recursive(&body[4..], swf_version, target_blur, depth + 1)?;
+            if child_lifted > 0 {
+                let mut new_body = Vec::with_capacity(4 + child_tags.len());
+                new_body.extend_from_slice(&body[..4]);
+                new_body.extend_from_slice(&child_tags);
+                out.extend_from_slice(&encode_swf_tag(code, &new_body));
+                lifted += child_lifted;
+            } else {
+                out.extend_from_slice(&tags[tag_start..next]);
+            }
+        } else {
+            out.extend_from_slice(&tags[tag_start..next]);
+        }
+
+        pos = next;
+        if code == 0 {
+            saw_end = true;
+            break;
+        }
+    }
+
+    if !saw_end {
+        return Err(MovieError::Backend(
+            "SWF tag stream missing terminating End tag".to_string(),
+        ));
+    }
+    Ok((out, lifted))
+}
+
 /// Validates raw SWF / Scaleform GFX bytes and normalizes `GFX`/`CFX` headers in memory to standard
 /// uncompressed `FWS` bytes. For AVM1 movies, injects a small frame-1 `DoAction` bridge so
 /// `get_variable`, `set_variable`, `invoke`, and the three Scaleform `_global` hooks work synchronously.
@@ -4096,21 +4295,234 @@ pub fn clamp_scissor_rect(rect: [u32; 4], target_size: (u32, u32)) -> Option<[u3
     }
 }
 
+/// Returns the non-sRGB companion texture format for an sRGB render target (`Bgra8UnormSrgb ->
+/// Bgra8Unorm`, `Rgba8UnormSrgb -> Rgba8Unorm`, or `format.remove_srgb_suffix()` for any other
+/// sRGB format), leaving already non-sRGB formats unchanged.
+///
+/// Used so `UiCompositor` composites BL2 Scaleform UI directly in sRGB space
+/// (`D3DRS_SRGBWRITEENABLE = FALSE`), matching live-confirmed `ORACLE-LIVE-3`
+/// (`WillowHUDGFxMovie_4.bEnableGammaCorrection = False`, `hud_over_bright.png` `p5 = 10.9` /
+/// `ref_01.png` `p5 = 13.8`).
+pub fn non_srgb_companion_format(format: wgpu::TextureFormat) -> wgpu::TextureFormat {
+    match format {
+        wgpu::TextureFormat::Bgra8UnormSrgb => wgpu::TextureFormat::Bgra8Unorm,
+        wgpu::TextureFormat::Rgba8UnormSrgb => wgpu::TextureFormat::Rgba8Unorm,
+        other => other.remove_srgb_suffix(),
+    }
+}
+
+/// Attempts to create a non-sRGB [`wgpu::TextureView`] (`Bgra8Unorm` / `Rgba8Unorm`) aliasing an
+/// sRGB `texture` whose `view_formats` includes its non-sRGB companion.
+///
+/// Returns `None` without leaking any uncaptured wgpu validation error when `texture` is already
+/// non-sRGB (caller can draw onto its default view directly) or when `texture` was created
+/// without the companion format in `view_formats`.
+pub fn try_create_non_srgb_view_for_texture(
+    device: &wgpu::Device,
+    texture: &wgpu::Texture,
+) -> Option<wgpu::TextureView> {
+    let format = texture.format();
+    if !format.is_srgb() {
+        return None;
+    }
+    let companion = non_srgb_companion_format(format);
+    if companion == format {
+        return None;
+    }
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let view = texture.create_view(&wgpu::TextureViewDescriptor {
+        label: Some("ow-host ui non-srgb view"),
+        format: Some(companion),
+        ..Default::default()
+    });
+    match crate::executor::block_on(scope.pop()) {
+        None => Some(view),
+        Some(_) => None,
+    }
+}
+
+/// Attempts to create a non-sRGB [`wgpu::TextureView`] aliasing `target`'s backing texture when
+/// `target` is an sRGB render target configured with its non-sRGB companion in `view_formats`.
+pub fn try_create_non_srgb_view(
+    device: &wgpu::Device,
+    target: &wgpu::TextureView,
+) -> Option<wgpu::TextureView> {
+    try_create_non_srgb_view_for_texture(device, target.texture())
+}
+
+const SRGB_BRIDGE_BLIT_SHADER: &str = r#"
+@group(0) @binding(0) var blit_tex: texture_2d<f32>;
+
+@vertex
+fn vs_blit(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
+    var pos = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0),
+    );
+    return vec4<f32>(pos[idx], 0.0, 1.0);
+}
+
+@fragment
+fn fs_blit(@builtin(position) frag_coord: vec4<f32>) -> @location(0) vec4<f32> {
+    return textureLoad(blit_tex, vec2<i32>(frag_coord.xy), 0);
+}
+"#;
+
+struct CompositorPipelines {
+    pipeline: wgpu::RenderPipeline,
+    tilted_pipeline: wgpu::RenderPipeline,
+    hud_warp_pipeline: wgpu::RenderPipeline,
+}
+
+impl CompositorPipelines {
+    fn build(
+        device: &wgpu::Device,
+        target_format: wgpu::TextureFormat,
+        shader: &wgpu::ShaderModule,
+        pipeline_layout: &wgpu::PipelineLayout,
+        tilted_shader: &wgpu::ShaderModule,
+        tilted_pipeline_layout: &wgpu::PipelineLayout,
+        hud_warp_shader: &wgpu::ShaderModule,
+        hud_warp_pipeline_layout: &wgpu::PipelineLayout,
+    ) -> Self {
+        let fragment_entry = if target_format.is_srgb() {
+            "fs_linear_target"
+        } else {
+            "fs_srgb_target"
+        };
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ow-host ui compositor"),
+            layout: Some(pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: shader,
+                entry_point: Some(fragment_entry),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let tilted_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ow-host ui compositor tilted"),
+            layout: Some(tilted_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: tilted_shader,
+                entry_point: Some("vs_tilted"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: tilted_shader,
+                entry_point: Some(fragment_entry),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let hud_warp_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ow-host ui compositor hud warp"),
+            layout: Some(hud_warp_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: hud_warp_shader,
+                entry_point: Some("vs_hud_warp"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: hud_warp_shader,
+                entry_point: Some(fragment_entry),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        Self {
+            pipeline,
+            tilted_pipeline,
+            hud_warp_pipeline,
+        }
+    }
+}
+
+struct SrgbBridgeScratch {
+    width: u32,
+    height: u32,
+    texture: wgpu::Texture,
+    non_srgb_view: wgpu::TextureView,
+    srgb_bind_group: wgpu::BindGroup,
+}
+
+struct DirectSrgbCompositor {
+    format: wgpu::TextureFormat,
+    pipelines: CompositorPipelines,
+    blit_pipeline: wgpu::RenderPipeline,
+    blit_bind_group_layout: wgpu::BindGroupLayout,
+    bridge_scratch: Mutex<Option<SrgbBridgeScratch>>,
+}
+
 /// Fullscreen premultiplied-alpha compositor for blitting Ruffle UI movie textures over `ow-host`'s
 /// 3D scene target in a single render pass (`LoadOp::Load`, no depth attachment).
 ///
 /// Supports flat fullscreen layers ([`Self::encode`], [`Self::encode_many`]), optional 3D ECHO
 /// perspective-tilted menu planes ([`Self::encode_with_tilt`], [`Self::encode_many_with_tilts`]),
 /// and multi-region 3x3 homography gameplay HUD perspective warping ([`Self::encode_hud_warped`]).
+///
+/// When targeting an sRGB surface/offscreen format (`Bgra8UnormSrgb` / `Rgba8UnormSrgb`), the
+/// compositor prefers blending directly in sRGB space onto a non-sRGB companion `TextureView`
+/// (`Bgra8Unorm` / `Rgba8Unorm`) via `fs_srgb_target` + `PREMULTIPLIED_ALPHA_BLENDING` (matching
+/// BL2's `bEnableGammaCorrection = False` / `D3DRS_SRGBWRITEENABLE = FALSE`, confirmed in
+/// `ORACLE-LIVE-3`), bridging via a scratch copy for `COPY_SRC` offscreen capture targets lacking
+/// `view_formats`, and falling back gracefully to legacy `fs_linear_target` otherwise.
 pub struct UiCompositor {
     device: wgpu::Device,
-    pipeline: wgpu::RenderPipeline,
+    pipelines: CompositorPipelines,
+    srgb_direct: Option<DirectSrgbCompositor>,
     bind_group_layout: wgpu::BindGroupLayout,
-    tilted_pipeline: wgpu::RenderPipeline,
     tilted_bind_group_layout: wgpu::BindGroupLayout,
     tilt_uniform: wgpu::Buffer,
     last_tilt_bytes: Option<[u8; 48]>,
-    hud_warp_pipeline: wgpu::RenderPipeline,
     hud_warp_bind_group_layout: wgpu::BindGroupLayout,
     hud_warp_uniform: wgpu::Buffer,
     last_hud_warp_bytes: Option<[u8; HUD_WARP_UNIFORM_BYTES]>,
@@ -4119,7 +4531,9 @@ pub struct UiCompositor {
 }
 
 impl UiCompositor {
-    /// Builds the compositor pipeline targeting `target_format` (handles both sRGB and non-sRGB targets).
+    /// Builds the compositor pipeline targeting `target_format` (handles both sRGB and non-sRGB
+    /// targets, preferring direct non-sRGB sRGB-space blending whenever the target texture allows
+    /// a non-sRGB view or `COPY_SRC` bridge).
     pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ow-host ui compositor shader"),
@@ -4150,40 +4564,6 @@ impl UiCompositor {
             label: Some("ow-host ui compositor pipeline layout"),
             bind_group_layouts: &[Some(&bind_group_layout)],
             immediate_size: 0,
-        });
-        let fragment_entry = if target_format.is_srgb() {
-            "fs_linear_target"
-        } else {
-            "fs_srgb_target"
-        };
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("ow-host ui compositor"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some(fragment_entry),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: target_format,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
         });
         let tilted_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ow-host ui compositor tilted shader"),
@@ -4227,35 +4607,6 @@ impl UiCompositor {
                 bind_group_layouts: &[Some(&tilted_bind_group_layout)],
                 immediate_size: 0,
             });
-        let tilted_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("ow-host ui compositor tilted"),
-            layout: Some(&tilted_pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &tilted_shader,
-                entry_point: Some("vs_tilted"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &tilted_shader,
-                entry_point: Some(fragment_entry),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: target_format,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
         let initial_tilt = encode_tilt_uniform_bytes(Menu3dTilt::identity(), false);
         let tilt_uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ow-host ui menu3d tilt uniform"),
@@ -4315,35 +4666,91 @@ impl UiCompositor {
                 bind_group_layouts: &[Some(&hud_warp_bind_group_layout)],
                 immediate_size: 0,
             });
-        let hud_warp_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("ow-host ui compositor hud warp"),
-            layout: Some(&hud_warp_pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &hud_warp_shader,
-                entry_point: Some("vs_hud_warp"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &hud_warp_shader,
-                entry_point: Some(fragment_entry),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: target_format,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let pipelines = CompositorPipelines::build(
+            device,
+            target_format,
+            &shader,
+            &pipeline_layout,
+            &tilted_shader,
+            &tilted_pipeline_layout,
+            &hud_warp_shader,
+            &hud_warp_pipeline_layout,
+        );
+        let companion = non_srgb_companion_format(target_format);
+        let srgb_direct = if target_format.is_srgb() && companion != target_format {
+            let direct_pipelines = CompositorPipelines::build(
+                device,
+                companion,
+                &shader,
+                &pipeline_layout,
+                &tilted_shader,
+                &tilted_pipeline_layout,
+                &hud_warp_shader,
+                &hud_warp_pipeline_layout,
+            );
+            let blit_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("ow-host ui srgb bridge blit shader"),
+                source: wgpu::ShaderSource::Wgsl(SRGB_BRIDGE_BLIT_SHADER.into()),
+            });
+            let blit_bind_group_layout =
+                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("ow-host ui srgb bridge blit layout"),
+                    entries: &[wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    }],
+                });
+            let blit_pipeline_layout =
+                device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("ow-host ui srgb bridge blit pipeline layout"),
+                    bind_group_layouts: &[Some(&blit_bind_group_layout)],
+                    immediate_size: 0,
+                });
+            let blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("ow-host ui srgb bridge blit"),
+                layout: Some(&blit_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &blit_shader,
+                    entry_point: Some("vs_blit"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &blit_shader,
+                    entry_point: Some("fs_blit"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: target_format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            });
+            Some(DirectSrgbCompositor {
+                format: companion,
+                pipelines: direct_pipelines,
+                blit_pipeline,
+                blit_bind_group_layout,
+                bridge_scratch: Mutex::new(None),
+            })
+        } else {
+            None
+        };
         let initial_hud_warp = encode_hud_warp_uniform_bytes(&Hud3dWarp::identity());
         let hud_warp_uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ow-host ui hud3d warp uniform"),
@@ -4371,13 +4778,12 @@ impl UiCompositor {
         });
         Self {
             device: device.clone(),
-            pipeline,
+            pipelines,
+            srgb_direct,
             bind_group_layout,
-            tilted_pipeline,
             tilted_bind_group_layout,
             tilt_uniform,
             last_tilt_bytes: Some(initial_tilt),
-            hud_warp_pipeline,
             hud_warp_bind_group_layout,
             hud_warp_uniform,
             last_hud_warp_bytes: Some(initial_hud_warp),
@@ -4386,9 +4792,144 @@ impl UiCompositor {
         }
     }
 
-    /// Surface/target texture format this compositor was compiled for.
+    /// Surface/target texture format this compositor was constructed for.
     pub fn target_format(&self) -> wgpu::TextureFormat {
         self.target_format
+    }
+
+    /// Preferred render-pass texture format used for Scaleform sRGB-space blending (`Bgra8Unorm` /
+    /// `Rgba8Unorm` when direct non-sRGB compositing is available, otherwise [`Self::target_format`]).
+    pub fn composite_format(&self) -> wgpu::TextureFormat {
+        self.srgb_direct
+            .as_ref()
+            .map_or(self.target_format, |direct| direct.format)
+    }
+
+    /// Returns `true` when this compositor has a direct non-sRGB (`fs_srgb_target`) sRGB-space
+    /// blending pipeline compiled (either natively on a non-sRGB target or via companion views on
+    /// an sRGB target).
+    pub fn uses_direct_srgb_blend(&self) -> bool {
+        !self.target_format.is_srgb() || self.srgb_direct.is_some()
+    }
+
+    /// Executes `draw` against the best available target view:
+    /// 1. Native non-sRGB target (`!self.target_format.is_srgb()`): renders directly onto `target`
+    ///    with `fs_srgb_target` + `PREMULTIPLIED_ALPHA_BLENDING`.
+    /// 2. sRGB target with companion non-sRGB `view_formats` (live swapchain / offscreen targets):
+    ///    creates a zero-copy non-sRGB view on `target.texture()` and blends directly in sRGB space.
+    /// 3. sRGB `COPY_SRC` offscreen capture target lacking `view_formats` (e.g. `capture_with`):
+    ///    copies `target.texture()` into a companion-enabled scratch texture, blends in sRGB space,
+    ///    and blits back losslessly (`REPLACE`) onto `target`.
+    /// 4. Legacy sRGB target lacking both `view_formats` and `COPY_SRC`: falls back gracefully to
+    ///    `fs_linear_target` directly on `target` with zero validation errors.
+    fn with_resolved_target<F>(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        draw: F,
+    ) where
+        F: FnOnce(&mut wgpu::CommandEncoder, &wgpu::TextureView, &CompositorPipelines),
+    {
+        let Some(ref direct) = self.srgb_direct else {
+            draw(encoder, target, &self.pipelines);
+            return;
+        };
+        if let Some(non_srgb_view) = try_create_non_srgb_view(&self.device, target) {
+            draw(encoder, &non_srgb_view, &direct.pipelines);
+            return;
+        }
+        let tex = target.texture();
+        let width = tex.width();
+        let height = tex.height();
+        if tex.format() == self.target_format
+            && tex.usage().contains(wgpu::TextureUsages::COPY_SRC)
+            && width > 0
+            && height > 0
+            && let Ok(mut guard) = direct.bridge_scratch.lock()
+        {
+            let needs_alloc = guard
+                .as_ref()
+                .is_none_or(|s| s.width != width || s.height != height);
+            if needs_alloc {
+                let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+                let scratch_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("ow-host ui srgb bridge scratch"),
+                    size: wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: self.target_format,
+                    usage: wgpu::TextureUsages::COPY_DST
+                        | wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[direct.format],
+                });
+                let non_srgb_view = scratch_tex.create_view(&wgpu::TextureViewDescriptor {
+                    label: Some("ow-host ui srgb bridge scratch non-srgb view"),
+                    format: Some(direct.format),
+                    ..Default::default()
+                });
+                let srgb_view = scratch_tex.create_view(&wgpu::TextureViewDescriptor {
+                    label: Some("ow-host ui srgb bridge scratch srgb view"),
+                    format: Some(self.target_format),
+                    ..Default::default()
+                });
+                let srgb_bind_group =
+                    self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("ow-host ui srgb bridge blit bind group"),
+                        layout: &direct.blit_bind_group_layout,
+                        entries: &[wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&srgb_view),
+                        }],
+                    });
+                if crate::executor::block_on(scope.pop()).is_none() {
+                    *guard = Some(SrgbBridgeScratch {
+                        width,
+                        height,
+                        texture: scratch_tex,
+                        non_srgb_view,
+                        srgb_bind_group,
+                    });
+                } else {
+                    *guard = None;
+                }
+            }
+            if let Some(ref scratch) = *guard {
+                encoder.copy_texture_to_texture(
+                    tex.as_image_copy(),
+                    scratch.texture.as_image_copy(),
+                    wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                draw(encoder, &scratch.non_srgb_view, &direct.pipelines);
+                let mut blit_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("ow-host ui srgb bridge blit"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: target,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+                blit_pass.set_pipeline(&direct.blit_pipeline);
+                blit_pass.set_bind_group(0, &scratch.srgb_bind_group, &[]);
+                blit_pass.draw(0..3, 0..1);
+                return;
+            }
+        }
+        draw(encoder, target, &self.pipelines);
     }
 
     /// Creates a reusable bind group for one movie texture view.
@@ -4420,22 +4961,24 @@ impl UiCompositor {
         target: &wgpu::TextureView,
         bind_group: &wgpu::BindGroup,
     ) {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("ow-host ui composite"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: target,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            ..Default::default()
+        self.with_resolved_target(encoder, target, |encoder, resolved, pipelines| {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ow-host ui composite"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: resolved,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&pipelines.pipeline);
+            pass.set_bind_group(0, bind_group, &[]);
+            pass.draw(0..3, 0..1);
         });
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, bind_group, &[]);
-        pass.draw(0..3, 0..1);
     }
 
     /// One-call convenience helper: composites `movie_view` over `target` with premultiplied alpha.
@@ -4505,30 +5048,32 @@ impl UiCompositor {
         if layers.is_empty() {
             return;
         }
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("ow-host ui composite cached layers"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: target,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            ..Default::default()
-        });
-        for &(group, is_tilted) in layers {
-            if is_tilted {
-                pass.set_pipeline(&self.tilted_pipeline);
-                pass.set_bind_group(0, group, &[]);
-                pass.draw(0..6, 0..1);
-            } else {
-                pass.set_pipeline(&self.pipeline);
-                pass.set_bind_group(0, group, &[]);
-                pass.draw(0..3, 0..1);
+        self.with_resolved_target(encoder, target, |encoder, resolved, pipelines| {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ow-host ui composite cached layers"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: resolved,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            for &(group, is_tilted) in layers {
+                if is_tilted {
+                    pass.set_pipeline(&pipelines.tilted_pipeline);
+                    pass.set_bind_group(0, group, &[]);
+                    pass.draw(0..6, 0..1);
+                } else {
+                    pass.set_pipeline(&pipelines.pipeline);
+                    pass.set_bind_group(0, group, &[]);
+                    pass.draw(0..3, 0..1);
+                }
             }
-        }
+        });
     }
 
     /// Composites pre-built [`CachedLayerRef`] entries over `target` (`target_size = (width, height)`)
@@ -4549,38 +5094,40 @@ impl UiCompositor {
         if layers.is_empty() || target_w == 0 || target_h == 0 {
             return;
         }
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("ow-host ui composite cached scissored layers"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: target,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            ..Default::default()
-        });
-        for layer in layers {
-            let [sx, sy, sw, sh] = match layer.scissor_rect {
-                Some(rect) => match clamp_scissor_rect(rect, target_size) {
-                    Some(clamped) => clamped,
-                    None => continue,
-                },
-                None => [0, 0, target_w, target_h],
-            };
-            pass.set_scissor_rect(sx, sy, sw, sh);
-            if layer.is_tilted {
-                pass.set_pipeline(&self.tilted_pipeline);
-                pass.set_bind_group(0, layer.bind_group, &[]);
-                pass.draw(0..6, 0..1);
-            } else {
-                pass.set_pipeline(&self.pipeline);
-                pass.set_bind_group(0, layer.bind_group, &[]);
-                pass.draw(0..3, 0..1);
+        self.with_resolved_target(encoder, target, |encoder, resolved, pipelines| {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ow-host ui composite cached scissored layers"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: resolved,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            for layer in layers {
+                let [sx, sy, sw, sh] = match layer.scissor_rect {
+                    Some(rect) => match clamp_scissor_rect(rect, target_size) {
+                        Some(clamped) => clamped,
+                        None => continue,
+                    },
+                    None => [0, 0, target_w, target_h],
+                };
+                pass.set_scissor_rect(sx, sy, sw, sh);
+                if layer.is_tilted {
+                    pass.set_pipeline(&pipelines.tilted_pipeline);
+                    pass.set_bind_group(0, layer.bind_group, &[]);
+                    pass.draw(0..6, 0..1);
+                } else {
+                    pass.set_pipeline(&pipelines.pipeline);
+                    pass.set_bind_group(0, layer.bind_group, &[]);
+                    pass.draw(0..3, 0..1);
+                }
             }
-        }
+        });
     }
 
     /// Composites `movie_view` over `target` with `tilt` and optional right-edge fade mask
@@ -4712,24 +5259,26 @@ impl UiCompositor {
             .iter()
             .map(|view| self.create_bind_group(device, view))
             .collect();
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("ow-host ui composite layers"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: target,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            ..Default::default()
+        self.with_resolved_target(encoder, target, |encoder, resolved, pipelines| {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ow-host ui composite layers"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: resolved,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&pipelines.pipeline);
+            for group in &groups {
+                pass.set_bind_group(0, group, &[]);
+                pass.draw(0..3, 0..1);
+            }
         });
-        pass.set_pipeline(&self.pipeline);
-        for group in &groups {
-            pass.set_bind_group(0, group, &[]);
-            pass.draw(0..3, 0..1);
-        }
     }
 
     /// Creates a reusable bind group for one gameplay HUD texture view bound to this compositor's
@@ -4780,22 +5329,24 @@ impl UiCompositor {
         target: &wgpu::TextureView,
         bind_group: &wgpu::BindGroup,
     ) {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("ow-host ui composite hud warped"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: target,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            ..Default::default()
+        self.with_resolved_target(encoder, target, |encoder, resolved, pipelines| {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ow-host ui composite hud warped"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: resolved,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&pipelines.hud_warp_pipeline);
+            pass.set_bind_group(0, bind_group, &[]);
+            pass.draw(0..3, 0..1);
         });
-        pass.set_pipeline(&self.hud_warp_pipeline);
-        pass.set_bind_group(0, bind_group, &[]);
-        pass.draw(0..3, 0..1);
     }
 
     /// Composites `source_view` over `target` applying the multi-region 3x3 GPU perspective
@@ -5652,12 +6203,13 @@ mod stage_layout_tests {
         assert!(left_full > 240, "fade disabled left must stay white, got {left_full}");
         assert!(right_full > 240, "fade disabled right (Compare/Inspect) must stay white, got {right_full}");
 
-        // Combined yaw + pitch + scale + half-alpha must attenuate output cleanly on sRGB target
-        // (linear 0.5 encodes to sRGB ~188, well below 240 and well above 0).
+        // Combined yaw + pitch + scale + half-alpha must attenuate output cleanly in BL2
+        // Scaleform sRGB-space blending (`D3DRS_SRGBWRITEENABLE = FALSE`, live-confirmed
+        // `ORACLE-LIVE-3` `bEnableGammaCorrection = False`): `0.5 * 255 = ~128` sRGB.
         let (left_half, right_half) = render_and_sample(&mut compositor, alpha_changed, true);
         assert!(
-            (150..215).contains(&left_half),
-            "half-alpha tilted center pixel should be attenuated (~188 sRGB), got {left_half}"
+            (115..140).contains(&left_half),
+            "half-alpha tilted center pixel should be attenuated in sRGB space (~128 sRGB), got {left_half}"
         );
         assert!(
             right_half < 5,
@@ -6957,5 +7509,439 @@ mod combat_callout_styling_tests {
         let out = evaluate_combat_callout_batch(&batch, 1);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].kind, CombatCalloutKind::Critical);
+    }
+
+    #[test]
+    fn non_srgb_companion_format_maps_srgb_targets_and_preserves_unorm() {
+        assert_eq!(
+            non_srgb_companion_format(wgpu::TextureFormat::Bgra8UnormSrgb),
+            wgpu::TextureFormat::Bgra8Unorm
+        );
+        assert_eq!(
+            non_srgb_companion_format(wgpu::TextureFormat::Rgba8UnormSrgb),
+            wgpu::TextureFormat::Rgba8Unorm
+        );
+        assert_eq!(
+            non_srgb_companion_format(wgpu::TextureFormat::Bgra8Unorm),
+            wgpu::TextureFormat::Bgra8Unorm
+        );
+        assert_eq!(
+            non_srgb_companion_format(wgpu::TextureFormat::Rgba8Unorm),
+            wgpu::TextureFormat::Rgba8Unorm
+        );
+    }
+
+    /// Verifies BL2 Scaleform sRGB-space HUD compositing (`D3DRS_SRGBWRITEENABLE = FALSE`,
+    /// live-confirmed `ORACLE-LIVE-3` `WillowHUDGFxMovie_4.bEnableGammaCorrection = False`):
+    /// compositing a semi-transparent black HUD border (`alpha = 230/256 ≈ 229/255`, matching
+    /// `p1.xpbar`) over bright snow (`128/255` sRGB) produces `<= 16/255` jet-black (`~13/255`,
+    /// matching `ref_01.png` `p5 = 13.8`) across:
+    /// 1. Direct non-sRGB companion view on an `Rgba8UnormSrgb` target (`view_formats: &[Rgba8Unorm]`);
+    /// 2. `COPY_SRC` offscreen capture bridge (`Rgba8UnormSrgb` with `view_formats: &[]`);
+    /// 3. Native `Rgba8Unorm` non-sRGB target;
+    /// while legacy `Rgba8UnormSrgb` without `view_formats` or `COPY_SRC` still encodes cleanly
+    /// with zero wgpu validation errors.
+    #[test]
+    fn wgpu_srgb_compositing_dark_hud_border_over_bright_snow_hits_jet_black() {
+        use crate::executor::block_on;
+
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()
+        .or_else(|| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        });
+        let Some(adapter) = adapter else {
+            return;
+        };
+        let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("ui srgb dark hud border test"),
+            required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+            ..Default::default()
+        })) else {
+            return;
+        };
+        let validation_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+        let (w, h) = (16u32, 16u32);
+        // Premultiplied black HUD border pixel matching `p1.xpbar` (`alpha = 230/256 -> 229/255`).
+        let mut border_rgba = vec![0u8; (w * h * 4) as usize];
+        for px in border_rgba.chunks_exact_mut(4) {
+            px.copy_from_slice(&[0, 0, 0, 229]);
+        }
+        let src_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("dark hud border src"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            src_tex.as_image_copy(),
+            &border_rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(h),
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        let src_view = src_tex.create_view(&Default::default());
+
+        // Bright snow `128/255` sRGB -> `srgb_to_linear(128/255) = 0.2158605`.
+        let snow_srgb = 128.0_f64 / 255.0;
+        let snow_lin = ow_core::num::pow_f64((snow_srgb + 0.055) / 1.055, 2.4);
+
+        let read_center_rgba = |target_tex: &wgpu::Texture| -> [u8; 4] {
+            let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+            let padded = (w * 4).div_ceil(align) * align;
+            let readback = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("srgb hud test readback"),
+                size: u64::from(padded) * u64::from(h),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut enc = device.create_command_encoder(&Default::default());
+            enc.copy_texture_to_buffer(
+                target_tex.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &readback,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(padded),
+                        rows_per_image: Some(h),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
+            queue.submit([enc.finish()]);
+            let slice = readback.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx.send(res);
+            });
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            rx.recv().unwrap().unwrap();
+            let mapped = slice.get_mapped_range().unwrap();
+            let off = ((h / 2) * padded + (w / 2) * 4) as usize;
+            let px = [mapped[off], mapped[off + 1], mapped[off + 2], mapped[off + 3]];
+            drop(mapped);
+            readback.unmap();
+            px
+        };
+
+        // Case 1: sRGB target with companion non-sRGB `view_formats` (live swapchain / offscreen).
+        let srgb_comp = UiCompositor::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
+        assert_eq!(srgb_comp.target_format(), wgpu::TextureFormat::Rgba8UnormSrgb);
+        assert_eq!(srgb_comp.composite_format(), wgpu::TextureFormat::Rgba8Unorm);
+        assert!(srgb_comp.uses_direct_srgb_blend());
+
+        let direct_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("srgb target with companion view_format"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[wgpu::TextureFormat::Rgba8Unorm],
+        });
+        let direct_srgb_view = direct_tex.create_view(&Default::default());
+        assert!(
+            try_create_non_srgb_view(&device, &direct_srgb_view).is_some(),
+            "companion view_formats texture must yield a direct non-sRGB TextureView"
+        );
+        let mut enc = device.create_command_encoder(&Default::default());
+        drop(enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("clear snow srgb direct"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &direct_srgb_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: snow_lin,
+                        g: snow_lin,
+                        b: snow_lin,
+                        a: 1.0,
+                    }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        }));
+        srgb_comp.encode(&device, &mut enc, &direct_srgb_view, &src_view);
+        queue.submit([enc.finish()]);
+        let direct_px = read_center_rgba(&direct_tex);
+        assert!(
+            direct_px[0] <= 16 && direct_px[1] <= 16 && direct_px[2] <= 16,
+            "direct non-sRGB companion sRGB blend must produce <= 16/255 jet-black (expected ~13/255), got {direct_px:?}"
+        );
+
+        // Case 2: `COPY_SRC` sRGB offscreen capture target without `view_formats` (capture_with).
+        let bridge_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("srgb capture_with target without view_formats"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let bridge_view = bridge_tex.create_view(&Default::default());
+        assert!(
+            try_create_non_srgb_view(&device, &bridge_view).is_none(),
+            "texture with empty view_formats must return None cleanly from try_create_non_srgb_view"
+        );
+        let mut enc = device.create_command_encoder(&Default::default());
+        drop(enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("clear snow srgb bridge"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &bridge_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: snow_lin,
+                        g: snow_lin,
+                        b: snow_lin,
+                        a: 1.0,
+                    }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        }));
+        srgb_comp.encode(&device, &mut enc, &bridge_view, &src_view);
+        queue.submit([enc.finish()]);
+        let bridge_px = read_center_rgba(&bridge_tex);
+        assert!(
+            bridge_px[0] <= 16 && bridge_px[1] <= 16 && bridge_px[2] <= 16,
+            "COPY_SRC sRGB bridge blend must produce <= 16/255 jet-black (expected ~13/255), got {bridge_px:?}"
+        );
+        assert_eq!(
+            bridge_px, direct_px,
+            "capture bridge sRGB blend must match direct non-sRGB view pixel-for-pixel"
+        );
+
+        // Case 3: Native non-sRGB `Rgba8Unorm` target.
+        let unorm_comp = UiCompositor::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        assert_eq!(unorm_comp.composite_format(), wgpu::TextureFormat::Rgba8Unorm);
+        assert!(unorm_comp.uses_direct_srgb_blend());
+        let unorm_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("native unorm target"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let unorm_view = unorm_tex.create_view(&Default::default());
+        let mut enc = device.create_command_encoder(&Default::default());
+        drop(enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("clear snow unorm"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &unorm_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: snow_srgb,
+                        g: snow_srgb,
+                        b: snow_srgb,
+                        a: 1.0,
+                    }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        }));
+        unorm_comp.encode(&device, &mut enc, &unorm_view, &src_view);
+        queue.submit([enc.finish()]);
+        let unorm_px = read_center_rgba(&unorm_tex);
+        assert!(
+            unorm_px[0] <= 16 && unorm_px[1] <= 16 && unorm_px[2] <= 16,
+            "native Rgba8Unorm sRGB blend must produce <= 16/255 jet-black, got {unorm_px:?}"
+        );
+
+        // Case 4: Legacy `Rgba8UnormSrgb` without `view_formats` or `COPY_SRC` falls back cleanly.
+        let legacy_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("legacy srgb target without view_formats or copy_src"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let legacy_view = legacy_tex.create_view(&Default::default());
+        let mut enc = device.create_command_encoder(&Default::default());
+        srgb_comp.encode(&device, &mut enc, &legacy_view, &src_view);
+        queue.submit([enc.finish()]);
+
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let validation_err = block_on(validation_scope.pop());
+        assert!(
+            validation_err.is_none(),
+            "unexpected wgpu validation error across sRGB/non-sRGB compositor paths: {validation_err:?}"
+        );
+    }
+
+    #[test]
+    fn lift_swf_small_dark_glow_filters_lifts_dark_outer_2px_glows_only() {
+        use ruffle_core::swf::{
+            self, Color, FileAttributes, Filter, Fixed16, Fixed8, GlowFilter, GlowFilterFlags,
+            PlaceObject, PlaceObjectAction, Sprite, Tag,
+        };
+
+        let dark_outline = GlowFilter {
+            color: Color::BLACK,
+            blur_x: Fixed16::from_f64(2.0),
+            blur_y: Fixed16::from_f64(2.0),
+            strength: Fixed8::from_f64(5.0),
+            flags: GlowFilterFlags::from_passes(1),
+        };
+        let bright_cyan_glow = GlowFilter {
+            color: Color {
+                r: 0,
+                g: 220,
+                b: 255,
+                a: 255,
+            },
+            blur_x: Fixed16::from_f64(2.0),
+            blur_y: Fixed16::from_f64(2.0),
+            strength: Fixed8::from_f64(5.0),
+            flags: GlowFilterFlags::from_passes(1),
+        };
+        let sprite = Sprite {
+            id: 1,
+            num_frames: 1,
+            tags: vec![Tag::PlaceObject(Box::new(PlaceObject {
+                version: 3,
+                action: PlaceObjectAction::Place(2),
+                depth: 1,
+                matrix: None,
+                color_transform: None,
+                ratio: None,
+                name: None,
+                clip_depth: None,
+                class_name: None,
+                filters: Some(vec![
+                    Filter::GlowFilter(Box::new(dark_outline)),
+                    Filter::GlowFilter(Box::new(bright_cyan_glow)),
+                ]),
+                background_color: None,
+                blend_mode: None,
+                clip_actions: None,
+                has_image: false,
+                is_bitmap_cached: None,
+                is_visible: None,
+                amf_data: None,
+            }))],
+        };
+        let header = Header {
+            compression: Compression::None,
+            version: 9,
+            stage_size: Rectangle {
+                x_min: Twips::ZERO,
+                x_max: Twips::from_pixels(1280.0),
+                y_min: Twips::ZERO,
+                y_max: Twips::from_pixels(720.0),
+            },
+            frame_rate: Fixed8::from_f32(30.0),
+            num_frames: 1,
+        };
+        let tags = [
+            Tag::FileAttributes(FileAttributes::empty()),
+            Tag::DefineSprite(sprite),
+            Tag::ShowFrame,
+        ];
+        let mut raw = Vec::new();
+        swf::write_swf(&header, &tags, &mut raw).expect("write synthetic glow SWF");
+
+        let (rewritten, lifted) =
+            lift_swf_small_dark_glow_filters(&raw, HUD_RUFFLE_DARK_GLOW_LIFT_BLUR_PX)
+                .expect("lift glow filters");
+        assert_eq!(lifted, 1, "must lift only the dark outer 2px outline glow");
+
+        let parsed = swf_read::decompress_swf(&rewritten[..]).expect("decompress rewritten");
+        let swf_parsed = swf_read::parse_swf(&parsed).expect("parse rewritten");
+        let mut saw_dark = false;
+        let mut saw_cyan = false;
+        for tag in swf_parsed.tags {
+            if let Tag::DefineSprite(s) = tag {
+                for sub in s.tags {
+                    if let Tag::PlaceObject(po) = sub
+                        && let Some(filters) = po.filters
+                    {
+                        for f in filters {
+                            if let Filter::GlowFilter(g) = f {
+                                if g.color == Color::BLACK {
+                                    assert!(
+                                        (g.blur_x.to_f64() - HUD_RUFFLE_DARK_GLOW_LIFT_BLUR_PX)
+                                            .abs()
+                                            < 0.01
+                                    );
+                                    assert!(
+                                        (g.blur_y.to_f64() - HUD_RUFFLE_DARK_GLOW_LIFT_BLUR_PX)
+                                            .abs()
+                                            < 0.01
+                                    );
+                                    saw_dark = true;
+                                } else {
+                                    assert!((g.blur_x.to_f64() - 2.0).abs() < 0.01);
+                                    saw_cyan = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(saw_dark && saw_cyan);
+        assert!(lift_swf_small_dark_glow_filters(&raw, 0.0).is_err());
     }
 }
