@@ -359,6 +359,25 @@ pub enum ImpactDecalKind {
     IceCrack,
 }
 
+/// Physical projectile visual archetype for [`VfxState::spawn_projectile_trail_fx`]
+/// (`UNVERIFIED` clean-room host visual presentation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProjectileVfxKind {
+    /// Torgue rocket-propelled explosive gyrojet (pistol / AR / shotgun): blazing yellow-orange core
+    /// orb + fiery exhaust ribbon + expanding smoky-grey smoke puffs.
+    TorgueGyrojet,
+    /// Rocket launcher warhead: large HDR warhead glow + bright thruster ribbon + heavy smoke contrail.
+    Rocket,
+    /// Thrown ballistic grenade: bright pulsing fuse orb + elemental trail streak + subtle smoke wisp.
+    Grenade,
+    /// Tediore reload-thrown spinning weapon: glowing tumbling cross-beams + fiery core + exhaust trail.
+    TedioreThrow,
+    /// E-Tech dart / plasma caster / Maliwan elemental bolt: vivid glowing elemental orb + plasma tail.
+    EtechPlasma,
+    /// Standard kinetic/elemental light bullet: glowing tracer streak + crisp tip glow.
+    BulletTracer,
+}
+
 const SHAPE_TRACER: f32 = 0.0;
 const SHAPE_MUZZLE: f32 = 1.0;
 const SHAPE_SPARK: f32 = 2.0;
@@ -524,7 +543,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let billow_a = 0.5 + 0.5 * sin(p.x * 2.1 + phase * 1.15) * cos(p.y * 2.3 - phase * 0.85);
         let billow_b = 0.5 + 0.5 * sin((p.x - p.y) * 3.4 - phase * 1.65) * cos((p.x + p.y) * 2.9 + phase * 1.25);
         let cloud = 0.52 + 0.32 * billow_a + 0.16 * billow_b;
-        let edge_soft = pow(radial, 1.55);
+        let edge_soft = pow(max(radial, 1e-6), 1.55);
         mask = clamp(edge_soft * cloud, 0.0, 1.0);
         let top_light = 0.86 + 0.18 * clamp(uv.y * 0.5 + 0.5, 0.0, 1.0);
         rgb = in.color.rgb * top_light;
@@ -627,7 +646,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let x_n = (uv.x - sway) / max(width_scale, 0.16);
         let body = exp(-x_n * x_n * 3.6);
         let bottom_fade = smoothstep(0.0, 0.22, t_h);
-        let top_fade = pow(clamp(1.0 - t_h, 0.0, 1.0), 1.35);
+        let top_fade = pow(max(clamp(1.0 - t_h, 0.0, 1.0), 1e-6), 1.35);
         let lick = 0.76 + 0.24 * sin(t_h * 11.0 - phase * 9.0 + uv.x * 4.0);
         let edge = 1.0 - smoothstep(0.45, 1.0, r);
         let core = exp(-x_n * x_n * 10.5) * (1.0 - smoothstep(0.10, 0.72, t_h));
@@ -640,7 +659,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             discard;
         }
         let t_h = clamp((uv.y + 1.0) * 0.5, 0.0, 1.0);
-        let half_w = mix(0.42, 0.12, pow(t_h, 1.35));
+        let half_w = mix(0.42, 0.12, pow(max(t_h, 1e-6), 1.35));
         let dx = uv.x / max(half_w, 0.08);
         let dy = (uv.y + 0.12) * 1.22;
         let dr = length(vec2<f32>(dx, dy));
@@ -700,8 +719,8 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let p = uv * 2.8;
         let swirl_a = 0.5 + 0.5 * sin(p.x * 2.4 + phase * 2.2) * cos(p.y * 2.6 - phase * 1.9);
         let swirl_b = 0.5 + 0.5 * cos((p.x + p.y) * 3.8 - phase * 3.1);
-        let bubble = pow(clamp(swirl_a * swirl_b, 0.0, 1.0), 2.4) * 0.65;
-        let mist = pow(radial, 1.45) * (0.48 + 0.34 * swirl_a + 0.18 * swirl_b);
+        let bubble = pow(max(clamp(swirl_a * swirl_b, 0.0, 1.0), 1e-6), 2.4) * 0.65;
+        let mist = pow(max(radial, 1e-6), 1.45) * (0.48 + 0.34 * swirl_a + 0.18 * swirl_b);
         mask = clamp(mist + bubble * radial, 0.0, 1.0);
         let toxic_core = vec3<f32>(1.45, 3.45, 0.42);
         rgb = mix(in.color.rgb, toxic_core, clamp(bubble * 0.85 + (1.0 - r) * 0.25, 0.0, 1.0));
@@ -715,7 +734,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let bloom = exp(-rn * rn * 5.4) * 0.65;
         let halo = exp(-rn * rn * 2.2) * 0.28;
         let pulse = 0.88 + 0.12 * sin(phase * 7.5);
-        let edge = pow(clamp(1.0 - rn * rn, 0.0, 1.0), 1.8);
+        let edge = pow(max(clamp(1.0 - rn * rn, 0.0, 1.0), 1e-6), 1.8);
         mask = clamp((core + bloom + halo) * pulse * edge, 0.0, 1.0);
         let heart = vec3<f32>(3.35, 1.95, 2.85);
         rgb = mix(in.color.rgb, heart, clamp(core * 0.72, 0.0, 1.0));
@@ -1026,11 +1045,11 @@ fn fs_phaselock(in: VertexOut) -> @location(0) vec4<f32> {
 
     var rgb = siren_magenta;
     var layer_alpha = 0.0;
+    let rim_safe = max(rim, 1e-6);
 
     if (in.part < 0.5) {
         // Inner 3D energy core: live-confirmed dark-violet sphere with near-black center and blue-violet
         // helical wisps (REALGAME_GROUND_TRUTH.md 1.5-4.5 s hold capture; shader curves UNVERIFIED).
-        let rim_safe = max(rim, 1e-6);
         let fresnel_soft = pow(rim_safe, 1.55);
         let fresnel_edge = pow(rim_safe, 2.95);
         let center_void = smoothstep(0.20, 0.88, ndotv);
@@ -1053,9 +1072,9 @@ fn fs_phaselock(in: VertexOut) -> @location(0) vec4<f32> {
         let speed_boost = 1.0 + collapse * 0.85;
         let pulse_a = max(0.5 + 0.5 * sin(in.uv.x * TAU * 3.0 - dir * t * 6.4 * speed_boost), 0.0);
         let pulse_b = max(0.5 + 0.5 * sin(in.uv.x * TAU * 9.0 + dir * t * 9.2 * speed_boost + in.uv.y * TAU * 2.0), 0.0);
-        let filament = pow(clamp(pulse_a * pulse_b, 0.0, 1.0), 2.2);
-        let energy = 0.34 + 0.44 * pow(pulse_a, 1.6) + 0.22 * pulse_b;
-        let tube_rim = pow(rim, 1.35);
+        let filament = pow(max(clamp(pulse_a * pulse_b, 0.0, 1.0), 1e-6), 2.2);
+        let energy = 0.34 + 0.44 * pow(max(pulse_a, 1e-6), 1.6) + 0.22 * pulse_b;
+        let tube_rim = pow(rim_safe, 1.35);
 
         let base_ring = mix(siren_magenta, deep_violet * 1.18, is_ring_b * 0.45);
         let cyan_mix = clamp((0.20 + 0.40 * is_ring_b) * (pulse_a * pulse_a) + 0.22 * filament + 0.18 * tube_rim, 0.0, 0.78);
@@ -1065,13 +1084,13 @@ fn fs_phaselock(in: VertexOut) -> @location(0) vec4<f32> {
         // Outer translucent containment bubble sphere: blue-violet hold wisps that brighten into a
         // shrinking cyan-white release ring during late SphereCollapse outro
         // (REALGAME_GROUND_TRUTH.md 4.7-5.5 s captures & Part_SirenASEnemyOrbEnd; shader curves UNVERIFIED).
-        let crisp_rim = pow(rim, 2.75);
-        let soft_shell = pow(rim, 1.35) * 0.22;
+        let crisp_rim = pow(rim_safe, 2.75);
+        let soft_shell = pow(rim_safe, 1.35) * 0.22;
         let release_flash = smoothstep(0.28, 0.62, collapse);
         let frill = 1.0 + collapse * 0.32 * sin(in.uv.x * TAU * 11.0 + in.uv.y * TAU * 7.0 - t * 6.0);
         let band_a = max(0.5 + 0.5 * sin(in.uv.y * TAU * 5.0 + in.uv.x * TAU * 2.0 - t * 2.9), 0.0);
         let band_b = max(0.5 + 0.5 * cos(in.uv.y * TAU * 8.0 - in.uv.x * TAU * 3.0 + t * 2.1), 0.0);
-        let arcane_band = pow(band_a, 3.8) * 0.65 + pow(band_b, 4.8) * 0.35;
+        let arcane_band = pow(max(band_a, 1e-6), 3.8) * 0.65 + pow(max(band_b, 1e-6), 4.8) * 0.35;
 
         rgb = mix(deep_violet, siren_magenta, clamp(crisp_rim * 0.68 + arcane_band * 0.42, 0.0, 1.0));
         rgb = mix(
@@ -3567,7 +3586,7 @@ impl VfxState {
 
         // 1. Glowing amber/elemental exhaust core right behind the nozzle.
         let core_pos = behind(2.5);
-        let core_size = 5.2 + self.next_unit() * 1.6;
+        let core_size = 6.2 + self.next_unit() * 1.8;
         let core_dur = 0.09 + self.next_unit() * 0.04;
         self.push_spark(SparkEffect {
             position: core_pos,
@@ -3648,6 +3667,240 @@ impl VfxState {
                 duration,
             });
         }
+        true
+    }
+
+    fn push_tracer_with_width(
+        &mut self,
+        start: [f32; 3],
+        end: [f32; 3],
+        color: [f32; 3],
+        half_width: f32,
+        duration: f32,
+    ) {
+        if !is_finite_3(start)
+            || !is_finite_3(end)
+            || !is_non_negative_3(color)
+            || !half_width.is_finite()
+            || half_width <= 0.0
+            || !duration.is_finite()
+            || duration <= 0.0
+        {
+            return;
+        }
+        let dx = f64::from(end[0] - start[0]);
+        let dy = f64::from(end[1] - start[1]);
+        let dz = f64::from(end[2] - start[2]);
+        let d2 = dx * dx + dy * dy + dz * dz;
+        if !d2.is_finite() || d2 <= 1e-4 {
+            return;
+        }
+        if self.tracers.len() >= MAX_TRACERS {
+            self.tracers.remove(0);
+        }
+        self.tracers.push(TracerEffect {
+            start,
+            end,
+            color,
+            half_width,
+            age: 0.0,
+            duration,
+        });
+    }
+
+    /// Spawns a vivid in-flight projectile core & trail sample for any physical projectile archetype
+    /// (`TorgueGyrojet`, `Rocket`, `Grenade`, `TedioreThrow`, `EtechPlasma`, `BulletTracer`), ensuring
+    /// unmistakable glowing camera-facing cores + trailing smoke/elemental wisps even when fired directly
+    /// down the player's sightline (**UNVERIFIED** host approximation).
+    ///
+    /// Rejects non-finite coordinates or directions (`false`).
+    pub fn spawn_projectile_trail_fx(
+        &mut self,
+        pos: [f32; 3],
+        prev_pos: [f32; 3],
+        vel_dir: [f32; 3],
+        kind: ProjectileVfxKind,
+        element: VfxElement,
+    ) -> bool {
+        if !is_finite_3(pos) || !is_finite_3(prev_pos) || !is_finite_3(vel_dir) {
+            return false;
+        }
+        let delta = [
+            f64::from(pos[0] - prev_pos[0]),
+            f64::from(pos[1] - prev_pos[1]),
+            f64::from(pos[2] - prev_pos[2]),
+        ];
+        let step_len = sqrt_f64(delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]);
+        let dir = normalize_f64([f64::from(vel_dir[0]), f64::from(vel_dir[1]), f64::from(vel_dir[2])])
+            .or_else(|| normalize_f64(delta))
+            .unwrap_or([1.0, 0.0, 0.0]);
+        let dir_f32 = [dir[0] as f32, dir[1] as f32, dir[2] as f32];
+
+        let tail_at = |len: f64| -> [f32; 3] {
+            [
+                (f64::from(pos[0]) - dir[0] * len) as f32,
+                (f64::from(pos[1]) - dir[1] * len) as f32,
+                (f64::from(pos[2]) - dir[2] * len) as f32,
+            ]
+        };
+
+        let elem_color = match (kind, element) {
+            (ProjectileVfxKind::TorgueGyrojet, VfxElement::Kinetic) => {
+                VfxElement::Explosive.element_color_rgb()
+            }
+            _ => element.element_color_rgb(),
+        };
+
+        match kind {
+            ProjectileVfxKind::TorgueGyrojet => {
+                // Blazing yellow-orange gyrojet fiery core + glowing exhaust streak + billowing smoke puffs.
+                let core_rgb = if element == VfxElement::Kinetic || element == VfxElement::Explosive {
+                    [3.95, 2.55, 0.42]
+                } else {
+                    elem_color
+                };
+                let tail = tail_at(step_len.clamp(56.0, 170.0));
+                self.push_tracer_with_width(tail, pos, core_rgb, 2.4, 0.09);
+                self.push_spark(SparkEffect {
+                    position: pos,
+                    velocity: [(dir[0] * 18.0) as f32, (dir[1] * 18.0) as f32, (dir[2] * 18.0) as f32],
+                    half_size: 7.4,
+                    color: core_rgb,
+                    shape: SHAPE_SPARK,
+                    age: 0.0,
+                    duration: 0.08,
+                });
+                let _ = self.spawn_muzzle_flash(pos, 8.8);
+                let _ = self.spawn_rocket_smoke_puff(pos, dir_f32, core_rgb);
+            }
+            ProjectileVfxKind::Rocket => {
+                let tail = tail_at(step_len.clamp(72.0, 210.0));
+                self.push_tracer_with_width(tail, pos, elem_color, 2.8, 0.11);
+                let _ = self.spawn_muzzle_flash(pos, 10.5);
+                let _ = self.spawn_rocket_smoke_puff(pos, dir_f32, elem_color);
+            }
+            ProjectileVfxKind::Grenade => {
+                let tail = tail_at(step_len.clamp(22.0, 64.0));
+                self.push_tracer_with_width(tail, pos, elem_color, 1.8, 0.08);
+                self.push_spark(SparkEffect {
+                    position: pos,
+                    velocity: [0.0, 0.0, 0.0],
+                    half_size: 5.8,
+                    color: elem_color,
+                    shape: SHAPE_HEALING_ORB,
+                    age: 0.0,
+                    duration: 0.09,
+                });
+                let roll = self.next_unit() * std::f32::consts::TAU;
+                let phase_seed = self.next_unit() * std::f32::consts::TAU;
+                self.push_combat_alpha_particle(CombatAlphaParticle {
+                    position: tail_at(4.0),
+                    velocity: [(-dir[0] * 18.0) as f32, (-dir[1] * 18.0) as f32, 22.0],
+                    gravity_z: 18.0,
+                    drag: 2.4,
+                    start_half_size: 4.0,
+                    end_half_size: 13.0,
+                    color: [0.42, 0.44, 0.48],
+                    base_alpha: 0.40,
+                    roll_rad: roll,
+                    angular_vel: 1.5,
+                    shape: SHAPE_SMOKE_WISP,
+                    phase_seed,
+                    age: 0.0,
+                    duration: 0.42,
+                });
+            }
+            ProjectileVfxKind::TedioreThrow => {
+                let tail = tail_at(step_len.clamp(28.0, 72.0));
+                self.push_tracer_with_width(tail, pos, elem_color, 2.0, 0.09);
+                let (u, v) = orthonormal_basis(dir);
+                let ang = f64::from(self.elapsed) * 18.0;
+                let (sa, ca) = (sin_f64(ang), cos_f64(ang));
+                let arm = 18.0;
+                let ax = [
+                    (u[0] * ca + v[0] * sa) * arm,
+                    (u[1] * ca + v[1] * sa) * arm,
+                    (u[2] * ca + v[2] * sa) * arm,
+                ];
+                let bx = [
+                    (-u[0] * sa + v[0] * ca) * arm,
+                    (-u[1] * sa + v[1] * ca) * arm,
+                    (-u[2] * sa + v[2] * ca) * arm,
+                ];
+                let a0 = [(f64::from(pos[0]) - ax[0]) as f32, (f64::from(pos[1]) - ax[1]) as f32, (f64::from(pos[2]) - ax[2]) as f32];
+                let a1 = [(f64::from(pos[0]) + ax[0]) as f32, (f64::from(pos[1]) + ax[1]) as f32, (f64::from(pos[2]) + ax[2]) as f32];
+                let b0 = [(f64::from(pos[0]) - bx[0]) as f32, (f64::from(pos[1]) - bx[1]) as f32, (f64::from(pos[2]) - bx[2]) as f32];
+                let b1 = [(f64::from(pos[0]) + bx[0]) as f32, (f64::from(pos[1]) + bx[1]) as f32, (f64::from(pos[2]) + bx[2]) as f32];
+                self.push_tracer_with_width(a0, a1, elem_color, 1.8, 0.08);
+                self.push_tracer_with_width(b0, b1, elem_color, 1.8, 0.08);
+                let _ = self.spawn_muzzle_flash(pos, 7.8);
+                let _ = self.spawn_rocket_smoke_puff(pos, dir_f32, elem_color);
+            }
+            ProjectileVfxKind::EtechPlasma => {
+                let tail = tail_at(step_len.clamp(42.0, 140.0));
+                self.push_tracer_with_width(tail, pos, elem_color, 2.2, 0.09);
+                self.push_spark(SparkEffect {
+                    position: pos,
+                    velocity: [(dir[0] * 14.0) as f32, (dir[1] * 14.0) as f32, (dir[2] * 14.0) as f32],
+                    half_size: 6.4,
+                    color: elem_color,
+                    shape: SHAPE_HEALING_ORB,
+                    age: 0.0,
+                    duration: 0.09,
+                });
+                self.push_spark(SparkEffect {
+                    position: tail_at(8.0),
+                    velocity: [(-dir[0] * 35.0) as f32, (-dir[1] * 35.0) as f32, (-dir[2] * 35.0) as f32],
+                    half_size: 2.6,
+                    color: elem_color,
+                    shape: SHAPE_SPARK,
+                    age: 0.0,
+                    duration: 0.14,
+                });
+            }
+            ProjectileVfxKind::BulletTracer => {
+                let tail = tail_at(step_len.clamp(36.0, 140.0));
+                self.push_tracer_with_width(tail, pos, elem_color, DEFAULT_TRACER_HALF_WIDTH, DEFAULT_TRACER_DURATION);
+                self.push_spark(SparkEffect {
+                    position: pos,
+                    velocity: [(dir[0] * 10.0) as f32, (dir[1] * 10.0) as f32, (dir[2] * 10.0) as f32],
+                    half_size: 2.8,
+                    color: elem_color,
+                    shape: SHAPE_SPARK,
+                    age: 0.0,
+                    duration: 0.06,
+                });
+            }
+        }
+        true
+    }
+
+    /// Spawns a complete concussive projectile impact detonation (bright blast flash + expanding
+    /// elemental/explosive shockwave ring + radial embers + billowing charred smoke + persistent
+    /// `ScorchRing` surface decal; **UNVERIFIED** host approximation).
+    ///
+    /// Rejects non-finite coordinates/normals or non-positive/non-finite `radius_uu` (`false`).
+    pub fn spawn_projectile_explosion_fx(
+        &mut self,
+        origin: [f32; 3],
+        normal: [f32; 3],
+        radius_uu: f32,
+        element: VfxElement,
+    ) -> bool {
+        if !is_finite_3(origin)
+            || !is_finite_3(normal)
+            || !radius_uu.is_finite()
+            || radius_uu <= 0.0
+        {
+            return false;
+        }
+        let clamped_r = radius_uu.clamp(24.0, 900.0);
+        let flash_size = (clamped_r * 0.35).clamp(18.0, 96.0);
+        let scorch_r = (clamped_r * 0.16).clamp(18.0, 64.0);
+        let _ = self.spawn_muzzle_flash(origin, flash_size);
+        let _ = self.spawn_elemental_burst(origin, element, clamped_r);
+        let _ = self.spawn_elemental_impact(origin, normal, element);
+        let _ = self.spawn_impact_decal(origin, normal, scorch_r, ImpactDecalKind::ScorchRing);
         true
     }
 
@@ -5301,6 +5554,11 @@ fn push_billboard(
     *quads += 1;
 }
 
+/// Minimum distance ahead of the camera (uu) used to clamp tracer tails that start behind or
+/// inside the near clip plane (`camera::NEAR = 10.0 uu`) so newly fired projectiles never wrap
+/// behind `clip.w <= 0` (**UNVERIFIED** host visibility guard).
+const TRACER_NEAR_CLAMP_UU: f64 = 12.0;
+
 #[allow(clippy::too_many_arguments)]
 fn push_beam(
     out: &mut Vec<u8>,
@@ -5325,13 +5583,32 @@ fn push_beam(
     let Some(color) = sanitize_glow_color(color) else {
         return;
     };
-    let s = [
+    let mut s = [
         f64::from(start[0]),
         f64::from(start[1]),
         f64::from(start[2]),
     ];
     let e = [f64::from(end[0]), f64::from(end[1]), f64::from(end[2])];
+    let is_tracer = style[0] < 0.5;
+    let cam_fwd = normalize_f64(cross(camera_right, camera_up));
+    if is_tracer && let Some(fwd) = cam_fwd {
+        let zs = (s[0] - camera_pos[0]) * fwd[0]
+            + (s[1] - camera_pos[1]) * fwd[1]
+            + (s[2] - camera_pos[2]) * fwd[2];
+        let ze = (e[0] - camera_pos[0]) * fwd[0]
+            + (e[1] - camera_pos[1]) * fwd[1]
+            + (e[2] - camera_pos[2]) * fwd[2];
+        if ze > TRACER_NEAR_CLAMP_UU && zs < TRACER_NEAR_CLAMP_UU {
+            let t_clip = ((TRACER_NEAR_CLAMP_UU - zs) / (ze - zs)).clamp(0.0, 0.92);
+            s = [
+                s[0] + (e[0] - s[0]) * t_clip,
+                s[1] + (e[1] - s[1]) * t_clip,
+                s[2] + (e[2] - s[2]) * t_clip,
+            ];
+        }
+    }
     let dir = [e[0] - s[0], e[1] - s[1], e[2] - s[2]];
+    let seg_len = sqrt_f64(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
     let Some(unit_dir) = normalize_f64(dir) else {
         return;
     };
@@ -5345,6 +5622,67 @@ fn push_beam(
         camera_pos[1] - mid[1],
         camera_pos[2] - mid[2],
     ];
+    let to_cam_dir = normalize_f64(to_cam);
+    if is_tracer && let Some(view_dir) = to_cam_dir {
+        let cr = cross(unit_dir, view_dir);
+        let sin_theta = sqrt_f64(cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]);
+        let projected_len = seg_len * sin_theta;
+        let min_projected_span = (f64::from(half_width) * 4.5).max(8.0);
+        // Projectiles spawned from the camera eye along the view ray lie nearly end-on
+        // (`sin_theta -> 0`), causing a bare ribbon quad to collapse to ~0 screen pixels.
+        // Expand end-on tracers into a camera-facing glowing projectile orb/streak at `end`
+        // (1 single `SHAPE_TRACER` quad; `UNVERIFIED` host visibility fix).
+        if projected_len < min_projected_span {
+            let dot_uv = unit_dir[0] * view_dir[0]
+                + unit_dir[1] * view_dir[1]
+                + unit_dir[2] * view_dir[2];
+            let perp = [
+                unit_dir[0] - view_dir[0] * dot_uv,
+                unit_dir[1] - view_dir[1] * dot_uv,
+                unit_dir[2] - view_dir[2] * dot_uv,
+            ];
+            let axis_len = normalize_f64(perp).unwrap_or(camera_up);
+            let axis_side = normalize_f64(cross(axis_len, view_dir)).unwrap_or(camera_right);
+            let core_r = (f64::from(half_width) * 2.6).max(3.4);
+            let half_l = core_r.max(projected_len * 0.5);
+            let base_s = [
+                e[0] - axis_len[0] * half_l,
+                e[1] - axis_len[1] * half_l,
+                e[2] - axis_len[2] * half_l,
+            ];
+            let base_e = [
+                e[0] + axis_len[0] * half_l,
+                e[1] + axis_len[1] * half_l,
+                e[2] + axis_len[2] * half_l,
+            ];
+            let off = [
+                axis_side[0] * core_r,
+                axis_side[1] * core_r,
+                axis_side[2] * core_r,
+            ];
+            let pt = |base: [f64; 3], sign: f64| -> [f32; 3] {
+                [
+                    (base[0] + off[0] * sign) as f32,
+                    (base[1] + off[1] * sign) as f32,
+                    (base[2] + off[2] * sign) as f32,
+                ]
+            };
+            let corners = [
+                (pt(base_s, -1.0), [-1.0, -1.0]),
+                (pt(base_s, 1.0), [1.0, -1.0]),
+                (pt(base_e, 1.0), [1.0, 1.0]),
+                (pt(base_e, -1.0), [-1.0, 1.0]),
+            ];
+            if corners.iter().any(|(p, _)| !is_finite_3(*p)) {
+                return;
+            }
+            for (p, uv) in corners {
+                push_vertex(out, p, uv, color, style);
+            }
+            *quads += 1;
+            return;
+        }
+    }
     let side = normalize_f64(cross(unit_dir, to_cam))
         .or_else(|| normalize_f64(cross(unit_dir, camera_up)))
         .or_else(|| normalize_f64(cross(unit_dir, camera_right)))
@@ -7871,6 +8209,229 @@ mod phaselock_vfx_tests {
 
         let lit = rgba.chunks_exact(4).filter(|p| p[0] > 20 || p[1] > 20 || p[2] > 20).count();
         assert!(lit > 80, "expected visible P5-14 VFX pixels, got {lit:?}");
+        assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+    }
+
+    #[test]
+    fn w6_12_torgue_gyrojet_and_all_physical_projectiles_emit_visible_cores_trails_and_explosions() {
+        // 1. Non-finite guards reject invalid projectile trail and explosion inputs cleanly.
+        let mut guard = VfxState::new();
+        assert!(!guard.spawn_projectile_trail_fx(
+            [f32::NAN, 0.0, 0.0],
+            [0.0; 3],
+            [1.0, 0.0, 0.0],
+            ProjectileVfxKind::TorgueGyrojet,
+            VfxElement::Explosive,
+        ));
+        assert!(!guard.spawn_projectile_explosion_fx(
+            [100.0, 0.0, 50.0],
+            [-1.0, 0.0, 0.0],
+            0.0,
+            VfxElement::Explosive,
+        ));
+        assert!(guard.is_empty());
+
+        // 2. End-on tracer fired straight down the camera view ray (+X from eye [0,0,60]) MUST expand
+        // into a camera-facing quad with non-zero vertical AND horizontal extent (not a 0-height sliver!).
+        let mut end_on = VfxState::new();
+        assert!(end_on.spawn_tracer(
+            [-12.0, 0.0, 60.0], // starts behind camera on frame 1 of a slow gyrojet!
+            [40.0, 0.0, 60.0],
+            VfxElement::Explosive.element_color_rgb(),
+        ));
+        let (end_bytes, end_quads) =
+            build_vfx_vertices([0.0, 0.0, 60.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], &end_on).unwrap();
+        assert_eq!(end_quads, 1, "end-on tracer must emit exactly 1 SHAPE_TRACER quad");
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        let mut min_z = f32::INFINITY;
+        let mut max_z = f32::NEG_INFINITY;
+        for v in 0..4usize {
+            let off = v * VFX_VERTEX_BYTES;
+            let px = read_f32_le(&end_bytes, off);
+            let py = read_f32_le(&end_bytes, off + 4);
+            let pz = read_f32_le(&end_bytes, off + 8);
+            assert!(px > 10.0, "end-on tracer vertices must stay in front of near clip: x={px:?}");
+            min_y = min_y.min(py);
+            max_y = max_y.max(py);
+            min_z = min_z.min(pz);
+            max_z = max_z.max(pz);
+        }
+        assert!(
+            (max_y - min_y) >= 6.0 && (max_z - min_z) >= 6.0,
+            "end-on tracer must span >= 6 uu in both screen axes (dy={:?}, dz={:?})",
+            max_y - min_y,
+            max_z - min_z
+        );
+
+        // 3. Torgue gyrojet emits glowing yellow-orange core + starburst + tracer + expanding smoke puffs,
+        // and explosion emits concussive shockwave ring + blast smoke + scorch decal.
+        let mut gyro = VfxState::with_preallocated_budgets();
+        assert!(gyro.spawn_projectile_trail_fx(
+            [110.0, 0.0, 60.0],
+            [90.0, 0.0, 60.0],
+            [1.0, 0.0, 0.0],
+            ProjectileVfxKind::TorgueGyrojet,
+            VfxElement::Explosive,
+        ));
+        let (g_add, g_add_q) =
+            build_vfx_vertices([0.0, 0.0, 60.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], &gyro).unwrap();
+        let (g_alpha, g_alpha_q) =
+            build_combat_alpha_vfx_vertices([0.0, 0.0, 60.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], &gyro)
+                .unwrap();
+        assert!(g_add_q >= 5, "Torgue gyrojet must emit tracer + flash + fiery core + exhaust + ember, got {g_add_q:?}");
+        assert!(g_alpha_q >= 2, "Torgue gyrojet must emit expanding smoke trail puffs, got {g_alpha_q:?}");
+        assert_eq!(g_add.len(), g_add_q * 4 * VFX_VERTEX_BYTES);
+        assert_eq!(g_alpha.len(), g_alpha_q * 4 * VFX_VERTEX_BYTES);
+
+        assert!(gyro.spawn_projectile_explosion_fx(
+            [240.0, 0.0, 60.0],
+            [-1.0, 0.0, 0.0],
+            120.0,
+            VfxElement::Explosive,
+        ));
+        assert!(gyro.burst_ring_count() >= 2, "explosive impact must emit shockwave rings");
+        assert!(gyro.impact_decal_count() >= 1, "explosive impact must emit ScorchRing decal");
+
+        // 4. Every remaining physical projectile archetype produces visible quads.
+        for (kind, elem) in [
+            (ProjectileVfxKind::Rocket, VfxElement::Fire),
+            (ProjectileVfxKind::Grenade, VfxElement::Corrosive),
+            (ProjectileVfxKind::TedioreThrow, VfxElement::Explosive),
+            (ProjectileVfxKind::EtechPlasma, VfxElement::Shock),
+            (ProjectileVfxKind::BulletTracer, VfxElement::Slag),
+        ] {
+            let mut s = VfxState::new();
+            assert!(s.spawn_projectile_trail_fx(
+                [140.0, 0.0, 60.0],
+                [115.0, 0.0, 60.0],
+                [1.0, 0.0, 0.0],
+                kind,
+                elem,
+            ));
+            let (_, q) =
+                build_vfx_vertices([0.0, 0.0, 60.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], &s).unwrap();
+            assert!(q >= 2, "projectile {kind:?} must emit >= 2 visible quads, got {q:?}");
+        }
+
+        // 5. Verify hoisted `rim_safe` & guarded fractional `pow()` bases in `fs_phaselock`.
+        assert!(PHASELOCK_SHADER.contains("let rim_safe = max(rim, 1e-6);"));
+        assert!(!PHASELOCK_SHADER.contains("pow(rim,"));
+        assert!(!PHASELOCK_SHADER.contains("pow(pulse_a,"));
+        assert!(!PHASELOCK_SHADER.contains("pow(band_a,"));
+        assert!(!PHASELOCK_SHADER.contains("pow(band_b,"));
+    }
+
+    #[test]
+    fn w6_12_end_on_torgue_gyrojet_renders_visible_pixels_straight_down_crosshair_on_wgpu() {
+        let Some((device, queue, errors)) = headless() else {
+            return;
+        };
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let mut renderer = VfxRenderer::new(&device, format).unwrap();
+        let camera = FlyCamera::at([0.0, 0.0, 60.0], Rotator::default());
+        let vp = camera.view_projection(64, 64).unwrap();
+        let cam_pos = [0.0, 0.0, 60.0];
+        let cam_right = [0.0, 1.0, 0.0];
+        let cam_up = [0.0, 0.0, 1.0];
+
+        // 1. Even a bare end-on tracer directly along the +X camera ray renders visible pixels!
+        let mut bare = VfxState::new();
+        bare.spawn_tracer([20.0, 0.0, 60.0], [90.0, 0.0, 60.0], VfxElement::Explosive.element_color_rgb());
+        renderer.update(&queue, &vp, cam_pos, cam_right, cam_up, &bare).unwrap();
+
+        let depth_view = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("w6_12 end-on tracer depth"),
+                size: wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: DEPTH_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+
+        let bare_rgba = capture_with(&device, &queue, format, (64, 64), &mut |encoder, view| {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("w6_12 end-on tracer pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            renderer.draw(&mut pass);
+            Ok(())
+        })
+        .unwrap();
+        let bare_lit = bare_rgba
+            .chunks_exact(4)
+            .filter(|p| p[0] > 40 && p[1] > 20)
+            .count();
+        assert!(
+            bare_lit >= 4,
+            "end-on crosshair tracer must rasterize visible pixels instead of 0-area sliver, got {bare_lit:?}"
+        );
+
+        // 2. Full Torgue gyrojet trail fired straight down +X renders prominent fiery yellow-orange core + smoke.
+        let mut gyro = VfxState::new();
+        gyro.spawn_projectile_trail_fx(
+            [105.0, 0.0, 60.0],
+            [85.0, 0.0, 60.0],
+            [1.0, 0.0, 0.0],
+            ProjectileVfxKind::TorgueGyrojet,
+            VfxElement::Explosive,
+        );
+        renderer.update(&queue, &vp, cam_pos, cam_right, cam_up, &gyro).unwrap();
+        let gyro_rgba = capture_with(&device, &queue, format, (64, 64), &mut |encoder, view| {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("w6_12 gyrojet pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            renderer.draw(&mut pass);
+            Ok(())
+        })
+        .unwrap();
+        let gyro_lit = gyro_rgba
+            .chunks_exact(4)
+            .filter(|p| p[0] > 60 && p[1] > 35)
+            .count();
+        assert!(
+            gyro_lit >= 15 && gyro_lit > bare_lit,
+            "Torgue gyrojet straight down crosshair must render unmistakable fiery core + smoke (gyro_lit={gyro_lit:?}, bare_lit={bare_lit:?})"
+        );
         assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
     }
 }

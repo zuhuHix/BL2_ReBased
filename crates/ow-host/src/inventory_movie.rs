@@ -186,6 +186,17 @@ const BAND_FRAME_PAD: f64 = 22.0;
 const CARD_TEXT_SIZE: u32 = 16;
 const PROJECTILE_COUNT_SIZE: u32 = 10;
 const FUN_STATS_OVERLAP: f64 = 6.0;
+/// Extra vertical padding (card-local px) added to `funstats._height` above `funstats.textHeight`
+/// so Flash/Ruffle's `TextField` box never clips descenders or wrapped bottom lines (2 px top +
+/// 2 px bottom gutter + descender clearance; UNVERIFIED host layout guard).
+const FUN_STATS_FIELD_HEIGHT_PAD: f64 = 10.0;
+/// Minimum vertical clearance (card-local px) preserved between `funstats` text bottom and the
+/// top pixel of the bottom-row icons (`manufacturer`, `typeIcon`, `elementalIcon`) so single-line
+/// and multi-line fun stats never overlap or clip into the manufacturer logo row (UNVERIFIED).
+const FUN_STATS_BOTTOM_CLEARANCE: f64 = 12.0;
+/// Subtle negative leading (px) applied to host-formatted multi-line `fun_stats` HTML so
+/// multi-line trait blocks stay compact above the manufacturer logo row (UNVERIFIED).
+const FUN_STATS_LEADING: i32 = -2;
 const ARROW_VALUE_GAP: f64 = 2.0;
 const FRAME_INSET: f64 = 0.896;
 
@@ -433,7 +444,7 @@ pub fn format_card_fun_stats_html(
         return (String::new(), false);
     }
     let unique_rarity = rarity_sort_rank(&item.rarity_name) >= 5;
-    let mut out_html = String::new();
+    let mut rendered_lines: Vec<String> = Vec::with_capacity(fun_lines.len());
     for (i, raw_line) in fun_lines.iter().enumerate() {
         let (explicit_red, line) = if let Some(stripped) = raw_line.strip_prefix("[RED]") {
             (true, stripped.trim())
@@ -450,13 +461,43 @@ pub fn format_card_fun_stats_html(
         } else {
             CARD_PLAIN_TEXT_COLOUR
         };
-        out_html.push_str(&format!(
-            "• <font color=\"#{col:06x}\">{}</font>\n",
+        rendered_lines.push(format!(
+            "• <font color=\"#{col:06x}\">{}</font>",
             escape_flash_html(line)
         ));
     }
-    let has = !out_html.is_empty();
-    (out_html, has)
+    if rendered_lines.is_empty() {
+        return (String::new(), false);
+    }
+    let joined = rendered_lines.join("\n");
+    let out_html = format!("<textformat leading=\"{FUN_STATS_LEADING}\">{joined}</textformat>");
+    (out_html, true)
+}
+
+/// Computes `(needed_field_height, bottom_row_shift)` in card-local pixels so `ItemCard.funstats`
+/// never clips its bottom line inside its `TextField` box and never overlaps the visual top of
+/// `manufacturer`, `typeIcon`, or `elementalIcon` (`UNVERIFIED` host layout guard).
+pub fn compute_fun_stats_layout_shift(
+    text_height: f64,
+    fun_y: Option<f64>,
+    min_bottom_child_top: Option<f64>,
+) -> (f64, f64) {
+    if !(text_height.is_finite() && text_height > 0.0) {
+        return (0.0, 0.0);
+    }
+    let needed_field_h = text_height + FUN_STATS_FIELD_HEIGHT_PAD;
+    let mut extra = (text_height - FUN_STATS_OVERLAP).max(0.0);
+    if let (Some(fy), Some(child_top)) = (fun_y, min_bottom_child_top)
+        && fy.is_finite()
+        && child_top.is_finite()
+    {
+        let fun_bottom = fy + text_height + FUN_STATS_BOTTOM_CLEARANCE;
+        let needed = (fun_bottom - child_top).max(0.0);
+        if needed > extra {
+            extra = needed;
+        }
+    }
+    (needed_field_h, extra)
 }
 
 /// Recorded stock compare card tween arguments (`tools/hud_overlay/inventory.js` `compareTween`; UNVERIFIED).
@@ -5458,18 +5499,56 @@ impl Bl2InventoryDriver {
         if !(text_height.is_finite() && text_height > 0.0 && dyn_height.is_finite()) {
             return Ok(());
         }
-        let extra = (text_height - FUN_STATS_OVERLAP).max(0.0);
-        for child in ["manufacturer", "typeIcon", "elementalIcon"] {
-            let cy = self.get_number(player, &format!("{card}.{child}._y"))?;
-            if cy.is_finite() {
-                self.set_number(player, &format!("{card}.{child}._y"), cy + extra)?;
+
+        // Measure `funstats._y` and the true visual top edge (`min(child._y, bounds.y_min)`) of
+        // every visible bottom-row clip (`manufacturer`, `typeIcon`, `elementalIcon`) in card-local
+        // space so centered/upward-extending logos (e.g. TORGUE logo & Explosive icon) never clip
+        // into the bottom line of `funstats` (`UNVERIFIED` host layout guard).
+        let raw_fun_y = self.get_number(player, &format!("{card}.funstats._y"))?;
+        let fun_y = raw_fun_y.is_finite().then_some(raw_fun_y);
+        let mut min_child_top: Option<f64> = None;
+        if fun_y.is_some() {
+            for child in ["manufacturer", "typeIcon", "elementalIcon"] {
+                let vis = self.get_bool_opt(player, &format!("{card}.{child}._visible"))?;
+                if vis == Some(false) {
+                    continue;
+                }
+                let cy = self.get_number(player, &format!("{card}.{child}._y"))?;
+                let child_top = match self.read_bounds_in(player, &format!("{card}.{child}"), card)? {
+                    Some(b) if b.y_min.is_finite() && b.height() > 0.5 => {
+                        if cy.is_finite() {
+                            cy.min(b.y_min)
+                        } else {
+                            b.y_min
+                        }
+                    }
+                    _ => cy,
+                };
+                if child_top.is_finite() {
+                    min_child_top = Some(min_child_top.map_or(child_top, |cur| cur.min(child_top)));
+                }
             }
         }
-        self.invoke_raw(
-            player,
-            &format!("{card}.SetDirectHeight"),
-            &[AsValue::Number(dyn_height + extra)],
-        )?;
+
+        let (needed_field_h, extra) =
+            compute_fun_stats_layout_shift(text_height, fun_y, min_child_top);
+        let cur_field_h = self.get_number(player, &format!("{card}.funstats._height"))?;
+        if !cur_field_h.is_finite() || cur_field_h < needed_field_h {
+            self.set_number(player, &format!("{card}.funstats._height"), needed_field_h)?;
+        }
+        if extra > 0.0 {
+            for child in ["manufacturer", "typeIcon", "elementalIcon"] {
+                let cy = self.get_number(player, &format!("{card}.{child}._y"))?;
+                if cy.is_finite() {
+                    self.set_number(player, &format!("{card}.{child}._y"), cy + extra)?;
+                }
+            }
+            self.invoke_raw(
+                player,
+                &format!("{card}.SetDirectHeight"),
+                &[AsValue::Number(dyn_height + extra)],
+            )?;
+        }
         Ok(())
     }
 
@@ -5872,6 +5951,19 @@ impl Bl2InventoryDriver {
         Ok(match val {
             AsValue::Number(n) => n,
             _ => f64::NAN,
+        })
+    }
+
+    fn get_bool_opt(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        path: &str,
+    ) -> Result<Option<bool>, MovieError> {
+        let val = player.get_variable(self.movie, path)?;
+        self.avm_calls_total += 1;
+        Ok(match val {
+            AsValue::Bool(b) => Some(b),
+            _ => None,
         })
     }
 }
@@ -6386,6 +6478,10 @@ mod tests {
             a.attach_recorder(&["inventory", card], "SetDirectHeight", "directH");
             a.init_child_obj(&["inventory", card], "titleLine");
             a.set_num(&["inventory", card, "titleLine"], "bottomScroll", 1);
+            a.init_child_obj(&["inventory", card], "funstats");
+            a.init_child_obj(&["inventory", card], "manufacturer");
+            a.init_child_obj(&["inventory", card], "typeIcon");
+            a.init_child_obj(&["inventory", card], "elementalIcon");
             a.init_child_obj(&["inventory", card], "valueClip");
             a.init_child_obj(&["inventory", card], "eridiumCounter");
             for s in 1..=7 {
@@ -8667,5 +8763,273 @@ mod tests {
             calls_after_fav_sync,
             "unchanged view after mark update must issue 0 AVM1 calls"
         );
+    }
+
+    #[test]
+    fn w6_12_item_card_fun_stats_never_clips_or_overlaps_manufacturer_logo_row() {
+        // 1. Pure layout solver expands `funstats._height` and shifts bottom-row icons cleanly
+        //    below `funstats._y + textHeight + FUN_STATS_BOTTOM_CLEARANCE` for single-line,
+        //    wrapped, and multi-line fun stats.
+        let (field_h_single, shift_single) =
+            compute_fun_stats_layout_shift(20.0, Some(220.0), Some(232.0));
+        assert!(
+            field_h_single >= 20.0 + FUN_STATS_FIELD_HEIGHT_PAD,
+            "funstats._height must include gutter/descender padding: {field_h_single:?}"
+        );
+        assert!(
+            232.0 + shift_single >= 220.0 + 20.0 + FUN_STATS_BOTTOM_CLEARANCE - 1e-6,
+            "single-line explosive trait must clear manufacturer top: shift={shift_single:?}"
+        );
+
+        let (field_h_multi, shift_multi) =
+            compute_fun_stats_layout_shift(62.0, Some(220.0), Some(236.0));
+        assert!(field_h_multi >= 62.0 + FUN_STATS_FIELD_HEIGHT_PAD);
+        assert!(
+            236.0 + shift_multi >= 220.0 + 62.0 + FUN_STATS_BOTTOM_CLEARANCE - 1e-6,
+            "multi-line traits + red text must clear manufacturer top: shift={shift_multi:?}"
+        );
+
+        // Non-finite or zero text height stays a safe no-op.
+        assert_eq!(compute_fun_stats_layout_shift(0.0, Some(220.0), Some(230.0)), (0.0, 0.0));
+        assert_eq!(compute_fun_stats_layout_shift(f64::NAN, Some(220.0), Some(230.0)), (0.0, 0.0));
+
+        // 2. Host-formatted HTML trims trailing newline and applies compact negative leading, while
+        //    preserving explicit `extras_markup` verbatim.
+        let view = sample_inventory_view(false, false);
+        let mut torgue_card = view.selected_card.clone().unwrap();
+        torgue_card.title = "Synth Explosive Hand Cannon".to_string();
+        torgue_card.manufacturer = "Torgue".to_string();
+        torgue_card.element = Some("explosive".to_string());
+        torgue_card.rarity_name = "Uncommon".to_string();
+        torgue_card.flavor = Some("Deals bonus explosive damage".to_string());
+        let (fmt_html, has_fmt) = format_card_fun_stats_html(&torgue_card, None);
+        assert!(has_fmt);
+        assert!(fmt_html.contains("leading=\"-2\""), "expected compact leading=-2: {fmt_html}");
+        assert!(
+            !fmt_html.ends_with('\n'),
+            "fun_stats HTML must not carry trailing blank newline: {fmt_html:?}"
+        );
+        let raw_markup = "• <font color=\"#FFFFFF\">Deals bonus explosive damage</font>";
+        let (pass_html, has_pass) = format_card_fun_stats_html(&torgue_card, Some(raw_markup));
+        assert!(has_pass);
+        assert_eq!(pass_html, raw_markup);
+
+        // 3. Drive `populate_item_card` on synthetic mock SWF with tight initial manufacturer &
+        //    elementalIcon placement and cramped `funstats._height`: verify `fit_fun_stats` grows
+        //    `funstats._height`, pushes manufacturer/typeIcon/elementalIcon cleanly below
+        //    `funstats._y + textHeight + FUN_STATS_BOTTOM_CLEARANCE`, and grows `SetDirectHeight`.
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new(
+                "UI_StatusMenu/ClipGuardInv.swf",
+                build_synthetic_mock_status_menu_swf(),
+            ))
+            .unwrap();
+        let mut driver = Bl2InventoryDriver::new(handle);
+        let _ = driver.tick(&mut player, &view, 1.0 / 30.0).unwrap();
+
+        // Seed tight mock `ItemCard` geometry simulating Ruffle's missing `numLines`:
+        // `funstats` sits at y=224 with textHeight=34 (wrapped `"• Deals bonus explosive damage"`),
+        // cramped `_height=20`, while `manufacturer` and `elementalIcon` sit right below at y=236!
+        for (path, val) in [
+            ("inventory.mainCard.dynamicHeight", 280.0),
+            ("inventory.mainCard.funstats._y", 224.0),
+            ("inventory.mainCard.funstats._height", 20.0),
+            ("inventory.mainCard.funstats.textHeight", 34.0),
+            ("inventory.mainCard.manufacturer._y", 236.0),
+            ("inventory.mainCard.typeIcon._y", 238.0),
+            ("inventory.mainCard.elementalIcon._y", 236.0),
+        ] {
+            player
+                .set_variable(handle, path, AsValue::Number(val))
+                .expect("mock property must set cleanly");
+        }
+        driver
+            .populate_item_card(
+                &mut player,
+                "inventory.mainCard",
+                Some(&torgue_card),
+                None,
+                "highlight",
+                8,
+                CardPresentationExtras {
+                    element: Some("explosive"),
+                    fun_stats_markup: Some(raw_markup),
+                },
+            )
+            .unwrap();
+
+        assert_eq!(
+            player.get_variable(handle, "inventory.mainCard.funStats").unwrap(),
+            AsValue::String(raw_markup.to_string())
+        );
+        let mut num_var = |path: &str| -> f64 {
+            match player.get_variable(handle, path).unwrap() {
+                AsValue::Number(n) => n,
+                other => panic!("expected number for {path}, got {other:?}"),
+            }
+        };
+        let new_field_h = num_var("inventory.mainCard.funstats._height");
+        let mfr_y = num_var("inventory.mainCard.manufacturer._y");
+        let type_y = num_var("inventory.mainCard.typeIcon._y");
+        let elem_y = num_var("inventory.mainCard.elementalIcon._y");
+        let direct_h = num_var("inventory.mainCard.directH");
+        let expected_bottom = 224.0 + 34.0 + FUN_STATS_BOTTOM_CLEARANCE;
+        assert!(
+            new_field_h >= 34.0 + FUN_STATS_FIELD_HEIGHT_PAD - 1e-6,
+            "funstats._height must expand above textHeight + pad: {new_field_h:?}"
+        );
+        assert!(
+            mfr_y >= expected_bottom - 1e-6 && elem_y >= expected_bottom - 1e-6 && type_y >= expected_bottom - 1e-6,
+            "bottom logo/icon row must clear funstats bottom ({expected_bottom:?}): mfr={mfr_y:?} elem={elem_y:?} type={type_y:?}"
+        );
+        assert!(
+            direct_h >= 280.0 + (expected_bottom - 236.0) - 1e-6,
+            "SetDirectHeight must grow card height by the full clearance shift: {direct_h:?}"
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn real_bl2_statusmenu_torgue_fun_stats_zero_clipping_on_wgpu() {
+        let Some(cooked) = resolve_bl2_cooked_dir() else {
+            return;
+        };
+        let hud_bundle = ow_assets::swf_movie::convert_hud_bundle(&cooked, None)
+            .expect("convert_hud_bundle must succeed on real install");
+        let status_bundle = ow_assets::swf_movie::convert_status_menu_bundle(&cooked)
+            .expect("convert_status_menu_bundle must succeed on real install");
+
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = crate::executor::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()
+        .or_else(|| {
+            crate::executor::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        })
+        .expect("no GPU or fallback adapter available");
+        let (device, queue) = crate::executor::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("ow-host real torgue funstats proof"),
+            required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+            ..Default::default()
+        }))
+        .expect("failed to request wgpu device");
+
+        let (w, h) = (1280u32, 720u32);
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let overlay = crate::overlay::Overlay::new(&device, format);
+        let mut ui_layer = crate::play::ui_layer::WindowedUiLayer::with_bl2_hud(hud_bundle)
+            .with_bl2_inventory(status_bundle);
+        ui_layer
+            .attach(&device, &queue, format, (w, h))
+            .expect("attach must succeed");
+
+        // 1. Single-line explosive pistol card with raw fun_stats_markup (synthetic fixture).
+        let mut view = sample_inventory_view(false, false);
+        let mut card = view.selected_card.clone().unwrap();
+        card.title = "Synth Heavy Cannon".to_string();
+        card.manufacturer = "Torgue".to_string();
+        card.rarity_name = "Uncommon".to_string();
+        card.rarity_color = [0.16, 0.85, 0.22];
+        card.element = Some("explosive".to_string());
+        card.flavor = Some("Deals bonus explosive damage".to_string());
+        card.fun_stats_markup =
+            Some("• <font color=\"#FFFFFF\">Deals bonus explosive damage</font>".to_string());
+        view.selected_card = Some(card.clone());
+        let single_rgba =
+            render_inventory_frame(&device, &queue, &mut ui_layer, &overlay, w, h, Some(&view), 8);
+
+        let inv_handle = ui_layer.bl2_inventory_driver().unwrap().movie();
+        let inspect_card = |player: &mut RuffleMoviePlayer, label: &str| {
+            let num = |p: &mut RuffleMoviePlayer, path: &str| -> f64 {
+                match p.get_variable(inv_handle, path).unwrap() {
+                    AsValue::Number(v) => v,
+                    _ => f64::NAN,
+                }
+            };
+            let fy = num(player, "inventory.mainCard.funstats._y");
+            let fh = num(player, "inventory.mainCard.funstats._height");
+            let fth = num(player, "inventory.mainCard.funstats.textHeight");
+            let my = num(player, "inventory.mainCard.manufacturer._y");
+            let ey = num(player, "inventory.mainCard.elementalIcon._y");
+            let ty = num(player, "inventory.mainCard.typeIcon._y");
+            let fb = player.get_bounds_in(inv_handle, "inventory.mainCard.funstats", "inventory.mainCard").unwrap();
+            let mb = player.get_bounds_in(inv_handle, "inventory.mainCard.manufacturer", "inventory.mainCard").unwrap();
+            let eb = player.get_bounds_in(inv_handle, "inventory.mainCard.elementalIcon", "inventory.mainCard").unwrap();
+            let tb = player.get_bounds_in(inv_handle, "inventory.mainCard.typeIcon", "inventory.mainCard").unwrap();
+            let bb = player.get_bounds_in(inv_handle, "inventory.mainCard.bkgd", "inventory.mainCard").unwrap();
+            eprintln!(
+                "{label}: fun_y={fy:?} fun_h={fh:?} textH={fth:?} mfr_y={my:?} elem_y={ey:?} type_y={ty:?} | fun_b={fb:?} mfr_b={mb:?} elem_b={eb:?} type_b={tb:?} bkgd_b={bb:?}"
+            );
+            assert!(fh >= fth + 6.0, "{label}: funstats._height ({fh:?}) must exceed textHeight ({fth:?})");
+            let fun_bottom = fy + fth;
+            if let Some(b) = mb {
+                assert!(
+                    b.y_min >= fun_bottom + 4.0,
+                    "{label}: manufacturer top ({:?}) overlaps funstats bottom ({fun_bottom:?})",
+                    b.y_min
+                );
+            }
+            if let Some(b) = eb {
+                assert!(
+                    b.y_min >= fun_bottom + 4.0,
+                    "{label}: elementalIcon top ({:?}) overlaps funstats bottom ({fun_bottom:?})",
+                    b.y_min
+                );
+            }
+            if let Some(b) = tb {
+                assert!(
+                    b.y_min >= fun_bottom + 4.0,
+                    "{label}: typeIcon top ({:?}) overlaps funstats bottom ({fun_bottom:?})",
+                    b.y_min
+                );
+            }
+        };
+        inspect_card(ui_layer.player_mut().unwrap(), "TORGUE_SINGLE");
+
+        // 2. Multi-line card with synthetic red flavor line + multiple traits.
+        let mut multi_view = view.clone();
+        let mut multi_card = card;
+        multi_card.rarity_name = "Legendary".to_string();
+        multi_card.rarity_color = [1.0, 0.56, 0.08];
+        multi_card.flavor = Some(
+            "Synthetic red flavor quote line.; +50% Weapon Damage; Consumes 3 ammo per shot; Deals bonus explosive damage"
+                .to_string(),
+        );
+        multi_card.fun_stats_markup = None;
+        multi_view.selected_card = Some(multi_card);
+        let multi_rgba = render_inventory_frame(
+            &device,
+            &queue,
+            &mut ui_layer,
+            &overlay,
+            w,
+            h,
+            Some(&multi_view),
+            8,
+        );
+        inspect_card(ui_layer.player_mut().unwrap(), "TORGUE_MULTI");
+
+        if let Ok(dump_dir) = std::env::var("OW_DUMP_INVENTORY_PNG") {
+            let dir = std::path::PathBuf::from(dump_dir);
+            std::fs::create_dir_all(&dir).expect("create dump dir");
+            std::fs::write(
+                dir.join("w6_12_torgue_single.png"),
+                ow_assets::png::encode(w, h, &single_rgba).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("w6_12_torgue_multi.png"),
+                ow_assets::png::encode(w, h, &multi_rgba).unwrap(),
+            )
+            .unwrap();
+        }
     }
 }
