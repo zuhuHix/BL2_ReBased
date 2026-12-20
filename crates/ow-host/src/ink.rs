@@ -68,14 +68,28 @@ pub const WILLOW_INK_4TAP_V_COEFF: f32 = 3.6;
 pub const WILLOW_INK_FLAT_REJECT_RATIO: f32 = 0.985;
 /// Linear depth ceiling (uu) at or above which ink is suppressed as sky (`z_c >= 65000.0`).
 pub const WILLOW_INK_SKY_DEPTH_UU: f32 = 65_000.0;
-/// Distance (uu) where smooth atmospheric far-horizon ink dissolve begins so foreground rocks,
-/// crates, weapons, characters, and midground ridges (`<= 2400 uu`) keep 100% crisp comic ink
-/// (**UNVERIFIED** live calibration).
-pub const WILLOW_INK_DIST_FADE_START_UU: f32 = 2_400.0;
+/// Distance (uu) where smooth atmospheric far-horizon ink dissolve begins so close and midground
+/// rocks, crates, weapons, characters, and architectural seams (`<= 2000 uu`) keep 100% crisp
+/// comic ink (**UNVERIFIED** live calibration).
+pub const WILLOW_INK_DIST_FADE_START_UU: f32 = 2_000.0;
 /// Distance (uu) where smooth atmospheric far-horizon ink dissolve reaches `0.0` so distant
-/// icebergs and fjord cliffs dissolve seamlessly into pale horizon fog instead of keeping harsh
-/// pitch-black outlines (**UNVERIFIED** live calibration).
-pub const WILLOW_INK_DIST_FADE_END_UU: f32 = 9_500.0;
+/// icebergs, fogged train ribs, and fjord cliffs dissolve seamlessly into pale horizon fog
+/// (**UNVERIFIED** live calibration).
+pub const WILLOW_INK_DIST_FADE_END_UU: f32 = 8_000.0;
+/// Extra sky-edge atmospheric fade weight applied past [`WILLOW_INK_DIST_FADE_START_UU`] when a
+/// silhouette borders sky (`d_i <= d_sky_cutoff`), softening distant fogged metal/ridge crests
+/// against the sky without affecting `< 2000 uu` silhouettes (**UNVERIFIED** host shader calibration).
+pub const WILLOW_INK_SKY_EDGE_FADE_WEIGHT: f32 = 0.65;
+/// Lower bound of the reverse-Z opposing-pair convexity gate (`2 * d_c - d_a - d_b` over local
+/// depth step): flat grazing snow-cliff planes have exact `0.0` convexity in affine reverse-Z
+/// space, suppressing thick smudgy black blobs on grazing slopes (**UNVERIFIED** host calibration).
+pub const WILLOW_INK_GRAZING_CURV_LO: f32 = 0.22;
+/// Upper bound of the reverse-Z opposing-pair convexity gate: true silhouettes, 90-degree
+/// architectural corners, and sharp rock crests reach `0.90..=1.0`, preserving crisp 1-2 px
+/// uniform comic ink strokes (**UNVERIFIED** host shader calibration).
+pub const WILLOW_INK_GRAZING_CURV_HI: f32 = 0.52;
+/// Bytes of the [`InkPass`] GPU uniform buffer (32-byte [`InkParams`] + 16-byte live-tune row).
+pub const INK_PASS_PARAMS_BYTES: u64 = 48;
 /// Default distance (uu) where primary volumetric/height fog starts attenuating world ink
 /// outlines when callers supply `fog_start <= 0.0` (**UNVERIFIED** live calibration).
 pub const WILLOW_INK_FOG_START_UU: f32 = 550.0;
@@ -146,27 +160,73 @@ fn ink_rel_depth_two_sided(d_c: f32, d_i: f32, d_sky: f32) -> f32 {
     return d_c / d_eff - 1.0;
 }
 
-// Smooth atmospheric far-horizon ink dissolve in direct reverse-Z depth space:
-// - Foreground & midground (`z <= 2400 uu`, `d_c >= near_plane / 2400.0`): exact `1.0` with zero divisions.
-// - Distant cliffs & icebergs (`2400..9500 uu`): smooth C1 polynomial dissolve to `0.0` (zero `pow(0, y)` hazard)
-//   so far ridges never float with harsh pitch-black outlines in pale blue horizon fog (UNVERIFIED live).
-fn ink_far_distance_atten(d_c: f32, near_plane: f32) -> f32 {
+// Reverse-Z opposing-pair non-planarity / convexity ratio `(2*d_c - d_a - d_b) / step_far`:
+// Reverse-Z depth (`near / z`) is strictly affine across any flat 3D plane at any grazing angle,
+// so flat grazing snow cliffs evaluate to `0.0` (suppressing thick smudgy black blobs) while true
+// silhouettes, sharp rock crests, and 90-degree architectural corners evaluate to `~1.0`
+// (`UNVERIFIED` host shader calibration).
+fn ink_pair_convexity(d_c: f32, d_a: f32, d_b: f32, d_sky: f32) -> f32 {
+    let da = select(d_sky, max(d_a, d_sky), d_a > 1e-6);
+    let db = select(d_sky, max(d_b, d_sky), d_b > 1e-6);
+    let step_far = max(max(d_c - da, d_c - db), 0.0);
+    if (step_far <= 1e-7) {
+        return 0.0;
+    }
+    let lap = max(2.0 * d_c - da - db, 0.0);
+    return clamp(lap / step_far, 0.0, 1.0);
+}
+
+// Smooth grazing-angle anti-blob gate controlled by `normal_threshold_scale` (`1.0` = default
+// `0.22..0.52` convexity band, `0.0` = bypass grazing suppression; `UNVERIFIED` host calibration).
+fn ink_grazing_gate(curv: f32, normal_threshold_scale: f32) -> f32 {
+    if (normal_threshold_scale <= 1e-4) {
+        return 1.0;
+    }
+    let lo = clamp(0.22 * normal_threshold_scale, 0.0, 0.88);
+    let hi = clamp(lo + 0.30, lo + 0.04, 1.0);
+    return smoothstep(lo, hi, curv);
+}
+
+// Parameterized smooth atmospheric far-horizon ink dissolve in direct reverse-Z depth space:
+// - Close & midground (`z <= fade_start_uu`, default `2000 uu`): exact `1.0` with zero divisions.
+// - Distant ridges & sky-bordering structures (`fade_start_uu..fade_end_uu`, default `2000..8000 uu`):
+//   smooth C1 polynomial dissolve to `0.0` (zero `pow(0, y)` hazard) with extra sky-edge softening
+//   when `borders_sky` is true so distant fogged ribs dissolve into atmospheric fog (UNVERIFIED live).
+fn ink_far_distance_atten_range(
+    d_c: f32,
+    near_plane: f32,
+    fade_start_uu: f32,
+    fade_end_uu: f32,
+    borders_sky: bool,
+) -> f32 {
     if (!(d_c > 1e-6) || !(near_plane > 1e-4)) {
         return 0.0;
     }
-    let d_fade_start = near_plane * (1.0 / 2400.0);
+    let start_uu = max(fade_start_uu, 1.0);
+    let end_uu = max(fade_end_uu, start_uu + 1.0);
+    let d_fade_start = near_plane / start_uu;
     if (d_c >= d_fade_start) {
         return 1.0;
     }
-    let d_fade_end = near_plane * (1.0 / 9500.0);
+    let d_fade_end = near_plane / end_uu;
     if (d_c <= d_fade_end) {
         return 0.0;
     }
     let z_c = near_plane / d_c;
-    let t = clamp((z_c - 2400.0) / (9500.0 - 2400.0), 0.0, 1.0);
+    let t = clamp((z_c - start_uu) / (end_uu - start_uu), 0.0, 1.0);
     let u = clamp(1.0 - t, 0.0, 1.0);
     let s = u * u * (3.0 - 2.0 * u);
-    return s * u;
+    let base = s * u;
+    if (borders_sky) {
+        let sky_mul = 1.0 - 0.65 * t;
+        return clamp(base * sky_mul, 0.0, 1.0);
+    }
+    return base;
+}
+
+// Smooth atmospheric far-horizon ink dissolve at default `2000..8000 uu` range (UNVERIFIED live).
+fn ink_far_distance_atten(d_c: f32, near_plane: f32) -> f32 {
+    return ink_far_distance_atten_range(d_c, near_plane, 2000.0, 8000.0, false);
 }
 
 // Reusable dual-fog atmospheric transmittance ink dissolve for reverse-Z depth `d_c`:
@@ -216,7 +276,8 @@ fn ink_dual_fog_transmittance_atten(
 
 // Integrated-GPU fast 4-tap cardinal cross Sobel one-sided reverse-Z comic ink at ±2 texels:
 // cuts depth texture bandwidth by 50% (4 loads vs 8) while preserving exact horizontal (`12.0`)
-// and vertical (`3.6`) axis-aligned silhouette/floor response (UNVERIFIED host performance profile).
+// and vertical (`3.6`) axis-aligned silhouette/floor response plus grazing-angle anti-blobbing
+// and far sky-edge horizon softening (UNVERIFIED host performance profile).
 fn compute_bl2_ink_alpha_4tap(
     c: vec2<i32>,
     max_c: vec2<i32>,
@@ -228,8 +289,7 @@ fn compute_bl2_ink_alpha_4tap(
     if (!(d_c > 1e-6) || d_c <= d_sky_cutoff || strength <= 1e-4) {
         return 0.0;
     }
-    let dist_atten = ink_far_distance_atten(d_c, near_plane);
-    if (dist_atten <= 1e-4) {
+    if (ink_far_distance_atten_range(d_c, near_plane, 2000.0, 8000.0, false) <= 1e-4) {
         return 0.0;
     }
 
@@ -246,6 +306,20 @@ fn compute_bl2_ink_alpha_4tap(
     }
 
     let d_sky = near_plane * (1.0 / 65536.0);
+    let curv = max(
+        ink_pair_convexity(d_c, d_l, d_r, d_sky),
+        ink_pair_convexity(d_c, d_t, d_b, d_sky),
+    );
+    let grazing_gate = ink_grazing_gate(curv, 1.0);
+    if (grazing_gate <= 1e-4) {
+        return 0.0;
+    }
+    let borders_sky = d_min <= d_sky_cutoff;
+    let dist_atten = ink_far_distance_atten_range(d_c, near_plane, 2000.0, 8000.0, borders_sky);
+    if (dist_atten <= 1e-4) {
+        return 0.0;
+    }
+
     let rel_t = ink_rel_depth_one_sided(d_c, d_t, d_sky);
     let rel_l = ink_rel_depth_one_sided(d_c, d_l, d_sky);
     let rel_r = ink_rel_depth_one_sided(d_c, d_r, d_sky);
@@ -254,13 +328,14 @@ fn compute_bl2_ink_alpha_4tap(
     let gx = 12.0 * (rel_r - rel_l);
     let gy = 3.6 * (rel_b - rel_t);
     let g = sqrt(gx * gx + gy * gy);
-    let edge = smoothstep(0.22, 1.28, g);
+    let edge = smoothstep(0.22, 1.28, g) * grazing_gate;
     return clamp(edge * dist_atten * strength, 0.0, 1.0);
 }
 
 // BL2 FEdgeDetectionPostProcessBlendPixelShader: 8-tap one-sided relative-depth 3x3 Sobel at ±2 texels
 // (`HFilterAxisCoeff = 2.0`, `HFilterDiagCoeff = 5.0`, `VFilterAxisCoeff = 1.2`, `VFilterDiagCoeff = 1.2`)
-// using direct reverse-Z depth ratios (`d_c / max(d_i, d_sky) - 1.0`, eliminating per-neighbor `near / d_i`).
+// using direct reverse-Z depth ratios (`d_c / max(d_i, d_sky) - 1.0`, eliminating per-neighbor `near / d_i`),
+// reverse-Z affine-plane grazing anti-blobbing, and tightened sky-edge horizon softening.
 // Unused parameters (`width`, `height`, `inv_fx`, `inv_fy`, `normal_weight`, `detail_weight`) are
 // preserved for signature compatibility with resolve and standalone callers (UNVERIFIED live).
 fn compute_bl2_ink_alpha(
@@ -281,8 +356,7 @@ fn compute_bl2_ink_alpha(
     if (!(d_c > 1e-6) || d_c <= d_sky_cutoff || strength <= 1e-4) {
         return 0.0;
     }
-    let dist_atten = ink_far_distance_atten(d_c, near_plane);
-    if (dist_atten <= 1e-4) {
+    if (ink_far_distance_atten_range(d_c, near_plane, 2000.0, 8000.0, false) <= 1e-4) {
         return 0.0;
     }
 
@@ -305,8 +379,26 @@ fn compute_bl2_ink_alpha(
         return 0.0;
     }
 
-    // One-sided direct reverse-Z depth ratio: closer neighbors clamp to 0 so ink only strokes foreground sides.
     let d_sky = near_plane * (1.0 / 65536.0);
+    let curv_hv = max(
+        ink_pair_convexity(d_c, d_l, d_r, d_sky),
+        ink_pair_convexity(d_c, d_t, d_b, d_sky),
+    );
+    let curv_diag = max(
+        ink_pair_convexity(d_c, d_tl, d_br, d_sky),
+        ink_pair_convexity(d_c, d_tr, d_bl, d_sky),
+    );
+    let grazing_gate = ink_grazing_gate(max(curv_hv, curv_diag), 1.0);
+    if (grazing_gate <= 1e-4) {
+        return 0.0;
+    }
+    let borders_sky = d_min <= d_sky_cutoff;
+    let dist_atten = ink_far_distance_atten_range(d_c, near_plane, 2000.0, 8000.0, borders_sky);
+    if (dist_atten <= 1e-4) {
+        return 0.0;
+    }
+
+    // One-sided direct reverse-Z depth ratio: closer neighbors clamp to 0 so ink only strokes foreground sides.
     let rel_tl = ink_rel_depth_one_sided(d_c, d_tl, d_sky);
     let rel_t  = ink_rel_depth_one_sided(d_c, d_t,  d_sky);
     let rel_tr = ink_rel_depth_one_sided(d_c, d_tr, d_sky);
@@ -322,7 +414,7 @@ fn compute_bl2_ink_alpha(
     let gy = (1.2 * rel_bl + 1.2 * rel_b + 1.2 * rel_br)
            - (1.2 * rel_tl + 1.2 * rel_t + 1.2 * rel_tr);
     let g = sqrt(gx * gx + gy * gy);
-    let edge = smoothstep(0.22, 1.28, g);
+    let edge = smoothstep(0.22, 1.28, g) * grazing_gate;
     return clamp(edge * dist_atten * strength, 0.0, 1.0);
 }
 
@@ -334,6 +426,153 @@ fn apply_bl2_ink(rgb: vec3<f32>, ink_alpha: f32) -> vec3<f32> {
         return rgb;
     }
     return rgb * factor;
+}
+
+// Live-tune parameterized 4-tap cardinal cross Sobel comic ink (`InkLiveOverrides`; UNVERIFIED).
+fn compute_bl2_ink_alpha_4tap_tuned(
+    c: vec2<i32>,
+    max_c: vec2<i32>,
+    d_c: f32,
+    near_plane: f32,
+    strength: f32,
+    depth_threshold_scale: f32,
+    normal_threshold_scale: f32,
+    far_fade_start_uu: f32,
+    far_fade_end_uu: f32,
+) -> f32 {
+    let d_sky_cutoff = near_plane * (1.0 / 65000.0);
+    if (!(d_c > 1e-6) || d_c <= d_sky_cutoff || strength <= 1e-4) {
+        return 0.0;
+    }
+    if (ink_far_distance_atten_range(d_c, near_plane, far_fade_start_uu, far_fade_end_uu, false) <= 1e-4) {
+        return 0.0;
+    }
+
+    let d_t = ink_load_depth(c + vec2<i32>( 0, -2), max_c);
+    let d_l = ink_load_depth(c + vec2<i32>(-2,  0), max_c);
+    let d_r = ink_load_depth(c + vec2<i32>( 2,  0), max_c);
+    let d_b = ink_load_depth(c + vec2<i32>( 0,  2), max_c);
+
+    let d_scale = clamp(depth_threshold_scale, 0.1, 4.0);
+    let flat_ratio = clamp(1.0 - 0.015 * min(d_scale, 1.0), 0.985, 0.999);
+    let d_min = min(min(d_t, d_b), min(d_l, d_r));
+    if (d_min > 1e-6 && d_min >= d_c * flat_ratio) {
+        return 0.0;
+    }
+
+    let d_sky = near_plane * (1.0 / 65536.0);
+    let curv = max(
+        ink_pair_convexity(d_c, d_l, d_r, d_sky),
+        ink_pair_convexity(d_c, d_t, d_b, d_sky),
+    );
+    let grazing_gate = ink_grazing_gate(curv, normal_threshold_scale);
+    if (grazing_gate <= 1e-4) {
+        return 0.0;
+    }
+    let borders_sky = d_min <= d_sky_cutoff;
+    let dist_atten = ink_far_distance_atten_range(
+        d_c,
+        near_plane,
+        far_fade_start_uu,
+        far_fade_end_uu,
+        borders_sky,
+    );
+    if (dist_atten <= 1e-4) {
+        return 0.0;
+    }
+
+    let rel_t = ink_rel_depth_one_sided(d_c, d_t, d_sky);
+    let rel_l = ink_rel_depth_one_sided(d_c, d_l, d_sky);
+    let rel_r = ink_rel_depth_one_sided(d_c, d_r, d_sky);
+    let rel_b = ink_rel_depth_one_sided(d_c, d_b, d_sky);
+
+    let gx = 12.0 * (rel_r - rel_l);
+    let gy = 3.6 * (rel_b - rel_t);
+    let g = sqrt(gx * gx + gy * gy);
+    let edge = smoothstep(0.22 * d_scale, 1.28 * d_scale, g) * grazing_gate;
+    return clamp(edge * dist_atten * strength, 0.0, 1.0);
+}
+
+// Live-tune parameterized 8-tap one-sided relative-depth 3x3 Sobel comic ink (`InkLiveOverrides`; UNVERIFIED).
+fn compute_bl2_ink_alpha_tuned(
+    c: vec2<i32>,
+    max_c: vec2<i32>,
+    d_c: f32,
+    near_plane: f32,
+    strength: f32,
+    depth_threshold_scale: f32,
+    normal_threshold_scale: f32,
+    far_fade_start_uu: f32,
+    far_fade_end_uu: f32,
+) -> f32 {
+    let d_sky_cutoff = near_plane * (1.0 / 65000.0);
+    if (!(d_c > 1e-6) || d_c <= d_sky_cutoff || strength <= 1e-4) {
+        return 0.0;
+    }
+    if (ink_far_distance_atten_range(d_c, near_plane, far_fade_start_uu, far_fade_end_uu, false) <= 1e-4) {
+        return 0.0;
+    }
+
+    let d_tl = ink_load_depth(c + vec2<i32>(-2, -2), max_c);
+    let d_t  = ink_load_depth(c + vec2<i32>( 0, -2), max_c);
+    let d_tr = ink_load_depth(c + vec2<i32>( 2, -2), max_c);
+    let d_l  = ink_load_depth(c + vec2<i32>(-2,  0), max_c);
+    let d_r  = ink_load_depth(c + vec2<i32>( 2,  0), max_c);
+    let d_bl = ink_load_depth(c + vec2<i32>(-2,  2), max_c);
+    let d_b  = ink_load_depth(c + vec2<i32>( 0,  2), max_c);
+    let d_br = ink_load_depth(c + vec2<i32>( 2,  2), max_c);
+
+    let d_scale = clamp(depth_threshold_scale, 0.1, 4.0);
+    let flat_ratio = clamp(1.0 - 0.015 * min(d_scale, 1.0), 0.985, 0.999);
+    let d_min = min(
+        min(min(d_tl, d_t), min(d_tr, d_l)),
+        min(min(d_r, d_bl), min(d_b, d_br)),
+    );
+    if (d_min > 1e-6 && d_min >= d_c * flat_ratio) {
+        return 0.0;
+    }
+
+    let d_sky = near_plane * (1.0 / 65536.0);
+    let curv_hv = max(
+        ink_pair_convexity(d_c, d_l, d_r, d_sky),
+        ink_pair_convexity(d_c, d_t, d_b, d_sky),
+    );
+    let curv_diag = max(
+        ink_pair_convexity(d_c, d_tl, d_br, d_sky),
+        ink_pair_convexity(d_c, d_tr, d_bl, d_sky),
+    );
+    let grazing_gate = ink_grazing_gate(max(curv_hv, curv_diag), normal_threshold_scale);
+    if (grazing_gate <= 1e-4) {
+        return 0.0;
+    }
+    let borders_sky = d_min <= d_sky_cutoff;
+    let dist_atten = ink_far_distance_atten_range(
+        d_c,
+        near_plane,
+        far_fade_start_uu,
+        far_fade_end_uu,
+        borders_sky,
+    );
+    if (dist_atten <= 1e-4) {
+        return 0.0;
+    }
+
+    let rel_tl = ink_rel_depth_one_sided(d_c, d_tl, d_sky);
+    let rel_t  = ink_rel_depth_one_sided(d_c, d_t,  d_sky);
+    let rel_tr = ink_rel_depth_one_sided(d_c, d_tr, d_sky);
+    let rel_l  = ink_rel_depth_one_sided(d_c, d_l,  d_sky);
+    let rel_r  = ink_rel_depth_one_sided(d_c, d_r,  d_sky);
+    let rel_bl = ink_rel_depth_one_sided(d_c, d_bl, d_sky);
+    let rel_b  = ink_rel_depth_one_sided(d_c, d_b,  d_sky);
+    let rel_br = ink_rel_depth_one_sided(d_c, d_br, d_sky);
+
+    let gx = (5.0 * rel_tr + 2.0 * rel_r + 5.0 * rel_br)
+           - (5.0 * rel_tl + 2.0 * rel_l + 5.0 * rel_bl);
+    let gy = (1.2 * rel_bl + 1.2 * rel_b + 1.2 * rel_br)
+           - (1.2 * rel_tl + 1.2 * rel_t + 1.2 * rel_tr);
+    let g = sqrt(gx * gx + gy * gy);
+    let edge = smoothstep(0.22 * d_scale, 1.28 * d_scale, g) * grazing_gate;
+    return clamp(edge * dist_atten * strength, 0.0, 1.0);
 }
 "#;
 
@@ -414,22 +653,173 @@ fn compute_bl2_foreground_ink_alpha(
 }
 "#;
 
-/// CPU mirror of WGSL `ink_far_distance_atten`: returns exact `1.0` for foreground/midground
-/// distances (`<= WILLOW_INK_DIST_FADE_START_UU = 2400 uu`), dissolves smoothly to `0.0` across
-/// `2400..9500 uu` so distant icebergs and fjord cliffs never keep harsh pitch-black outlines, and
-/// returns `0.0` for sky or non-finite distances (**UNVERIFIED** live calibration).
-pub fn eval_willow_ink_distance_atten(z_uu: f32) -> f32 {
-    if !z_uu.is_finite() || z_uu <= 0.0 || z_uu >= WILLOW_INK_DIST_FADE_END_UU {
+/// Real-time `--live-tune` overrides for Borderlands 2 screen-space comic ink outlines
+/// (**UNVERIFIED** host live calibration). Any `None` field falls back to the active [`InkParams`]
+/// / [`crate::postprocess::PostProcessConfig`] defaults; setting [`InkLiveOverrides::default()`]
+/// cleanly reverts to baseline behaviour.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct InkLiveOverrides {
+    /// Override overall world & foreground ink strength in `0.0..=2.0`.
+    pub ink_strength: Option<f32>,
+    /// Multiplier applied to the relative-depth Sobel smoothstep thresholds in `0.1..=4.0`
+    /// (`1.0` = default, `< 1.0` = denser / more sensitive lines, `> 1.0` = sparser / crisper).
+    pub depth_threshold_scale: Option<f32>,
+    /// Multiplier applied to the grazing-angle planar convexity anti-blob gate in `0.0..=3.0`
+    /// (`1.0` = default snow-cliff anti-blobbing, `0.0` = disable grazing suppression, `> 1.0` =
+    /// stricter silhouette-only creases).
+    pub normal_threshold_scale: Option<f32>,
+    /// Override distance (uu) where atmospheric far-horizon ink dissolve begins (`1.0..=64000.0`).
+    pub far_fade_start_uu: Option<f32>,
+    /// Override distance (uu) where atmospheric far-horizon ink dissolve reaches `0.0`
+    /// (clamped strictly above `far_fade_start_uu`, up to `65000.0`).
+    pub far_fade_end_uu: Option<f32>,
+}
+
+impl InkLiveOverrides {
+    /// Returns `true` when all override fields are `None` (no live overrides active).
+    pub const fn is_empty(&self) -> bool {
+        self.ink_strength.is_none()
+            && self.depth_threshold_scale.is_none()
+            && self.normal_threshold_scale.is_none()
+            && self.far_fade_start_uu.is_none()
+            && self.far_fade_end_uu.is_none()
+    }
+
+    /// Returns a copy with every present field clamped to safe finite GPU bounds (dropping
+    /// non-finite values to `None`).
+    pub fn sanitized(self) -> Self {
+        let finite_clamp = |opt: Option<f32>, lo: f32, hi: f32| {
+            opt.and_then(|v| v.is_finite().then(|| v.clamp(lo, hi)))
+        };
+        Self {
+            ink_strength: finite_clamp(self.ink_strength, 0.0, 2.0),
+            depth_threshold_scale: finite_clamp(self.depth_threshold_scale, 0.1, 4.0),
+            normal_threshold_scale: finite_clamp(self.normal_threshold_scale, 0.0, 3.0),
+            far_fade_start_uu: finite_clamp(self.far_fade_start_uu, 1.0, 64_000.0),
+            far_fade_end_uu: finite_clamp(self.far_fade_end_uu, 2.0, WILLOW_INK_SKY_DEPTH_UU),
+        }
+    }
+
+    /// Resolved Sobel depth-threshold scale (`1.0` when unset).
+    pub fn resolved_depth_threshold_scale(&self) -> f32 {
+        self.sanitized().depth_threshold_scale.unwrap_or(1.0)
+    }
+
+    /// Resolved grazing-angle normal/convexity threshold scale (`1.0` when unset).
+    pub fn resolved_normal_threshold_scale(&self) -> f32 {
+        self.sanitized().normal_threshold_scale.unwrap_or(1.0)
+    }
+
+    /// Resolved `(far_fade_start_uu, far_fade_end_uu)` guaranteeing `end > start`
+    /// (defaults to `(WILLOW_INK_DIST_FADE_START_UU, WILLOW_INK_DIST_FADE_END_UU)`).
+    pub fn resolved_far_fade_range(&self) -> (f32, f32) {
+        let s = self.sanitized();
+        let start = s.far_fade_start_uu.unwrap_or(WILLOW_INK_DIST_FADE_START_UU);
+        let raw_end = s.far_fade_end_uu.unwrap_or(WILLOW_INK_DIST_FADE_END_UU);
+        let end = raw_end.max(start + 1.0).min(WILLOW_INK_SKY_DEPTH_UU);
+        (start.min(end - 1.0).max(1.0), end)
+    }
+
+    /// Applies any present [`Self::ink_strength`] override onto `params` and sanitizes.
+    pub fn apply_to_ink_params(&self, mut params: InkParams) -> InkParams {
+        if let Some(strength) = self.sanitized().ink_strength {
+            params.strength = strength;
+        }
+        params.sanitized()
+    }
+}
+
+/// CPU mirror of WGSL `ink_pair_convexity`: returns `0.0` on any flat affine grazing plane in
+/// reverse-Z and `1.0` on true silhouettes and 90-degree corners (**UNVERIFIED** host calibration).
+pub fn eval_willow_ink_pair_convexity(d_c: f32, d_a: f32, d_b: f32, near_plane: f32) -> f32 {
+    if !d_c.is_finite() || !(d_c > 1e-6) || !near_plane.is_finite() || !(near_plane > 0.0) {
         return 0.0;
     }
-    if z_uu <= WILLOW_INK_DIST_FADE_START_UU {
+    let d_sky = near_plane * (1.0 / 65_536.0);
+    let da = if d_a.is_finite() && d_a > 1e-6 {
+        d_a.max(d_sky)
+    } else {
+        d_sky
+    };
+    let db = if d_b.is_finite() && d_b > 1e-6 {
+        d_b.max(d_sky)
+    } else {
+        d_sky
+    };
+    let step_far = (d_c - da).max(d_c - db).max(0.0);
+    if step_far <= 1e-7 {
+        return 0.0;
+    }
+    let lap = (2.0 * d_c - da - db).max(0.0);
+    (lap / step_far).clamp(0.0, 1.0)
+}
+
+/// CPU mirror of WGSL `ink_grazing_gate`: smoothstep anti-blob gate controlled by
+/// `normal_threshold_scale` (**UNVERIFIED** host calibration).
+pub fn eval_willow_ink_grazing_gate(curv: f32, normal_threshold_scale: f32) -> f32 {
+    if !normal_threshold_scale.is_finite() || normal_threshold_scale <= 1e-4 {
         return 1.0;
     }
-    let span = WILLOW_INK_DIST_FADE_END_UU - WILLOW_INK_DIST_FADE_START_UU;
-    let t = ((z_uu - WILLOW_INK_DIST_FADE_START_UU) / span).clamp(0.0, 1.0);
+    if !curv.is_finite() {
+        return 0.0;
+    }
+    let lo = (WILLOW_INK_GRAZING_CURV_LO * normal_threshold_scale).clamp(0.0, 0.88);
+    let hi = (lo + (WILLOW_INK_GRAZING_CURV_HI - WILLOW_INK_GRAZING_CURV_LO))
+        .clamp(lo + 0.04, 1.0);
+    let t = ((curv - lo) / (hi - lo)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// CPU mirror of WGSL `ink_far_distance_atten_range`: returns exact `1.0` for close/midground
+/// distances (`<= fade_start_uu`), dissolves smoothly to `0.0` at `fade_end_uu`, and applies extra
+/// sky-edge atmospheric softening when `borders_sky` is true (**UNVERIFIED** live calibration).
+pub fn eval_willow_ink_distance_atten_range(
+    z_uu: f32,
+    fade_start_uu: f32,
+    fade_end_uu: f32,
+    borders_sky: bool,
+) -> f32 {
+    if !z_uu.is_finite() || z_uu <= 0.0 {
+        return 0.0;
+    }
+    let start_uu = if fade_start_uu.is_finite() {
+        fade_start_uu.max(1.0)
+    } else {
+        WILLOW_INK_DIST_FADE_START_UU
+    };
+    let end_uu = if fade_end_uu.is_finite() {
+        fade_end_uu.max(start_uu + 1.0)
+    } else {
+        WILLOW_INK_DIST_FADE_END_UU.max(start_uu + 1.0)
+    };
+    if z_uu >= end_uu {
+        return 0.0;
+    }
+    if z_uu <= start_uu {
+        return 1.0;
+    }
+    let t = ((z_uu - start_uu) / (end_uu - start_uu)).clamp(0.0, 1.0);
     let u = (1.0 - t).clamp(0.0, 1.0);
     let s = u * u * (3.0 - 2.0 * u);
-    (s * u).clamp(0.0, 1.0)
+    let base = (s * u).clamp(0.0, 1.0);
+    if borders_sky {
+        (base * (1.0 - WILLOW_INK_SKY_EDGE_FADE_WEIGHT * t)).clamp(0.0, 1.0)
+    } else {
+        base
+    }
+}
+
+/// CPU mirror of WGSL `ink_far_distance_atten`: returns exact `1.0` for close/midground
+/// distances (`<= WILLOW_INK_DIST_FADE_START_UU = 2000 uu`), dissolves smoothly to `0.0` across
+/// `2000..8000 uu` so distant icebergs, fogged ribs, and fjord cliffs dissolve seamlessly into
+/// pale horizon fog, and returns `0.0` for sky or non-finite distances (**UNVERIFIED** live).
+pub fn eval_willow_ink_distance_atten(z_uu: f32) -> f32 {
+    eval_willow_ink_distance_atten_range(
+        z_uu,
+        WILLOW_INK_DIST_FADE_START_UU,
+        WILLOW_INK_DIST_FADE_END_UU,
+        false,
+    )
 }
 
 /// CPU mirror of WGSL `ink_dual_fog_transmittance_atten`: combines primary and optional secondary
@@ -528,19 +918,21 @@ pub fn eval_willow_ink_rel_depth_reverse_z(d_c: f32, d_i: f32, near_plane: f32) 
     (d_c / d_eff - 1.0).max(0.0)
 }
 
-/// CPU mirror of [`compute_bl2_ink_alpha`] evaluated directly in reverse-Z depth space
+/// CPU mirror of [`compute_bl2_ink_alpha_tuned`] evaluated directly in reverse-Z depth space
 /// (`d_neighbors_3x3` order: `[tl, t, tr, l, r, bl, b, br]`; **UNVERIFIED**).
-pub fn eval_willow_ink_edge_reverse_z(
+pub fn eval_willow_ink_edge_reverse_z_tuned(
     d_c: f32,
     d_neighbors_3x3: [f32; 8],
     near_plane: f32,
     strength: f32,
+    overrides: InkLiveOverrides,
 ) -> f32 {
+    let eff_strength = overrides.sanitized().ink_strength.unwrap_or(strength);
     if !d_c.is_finite()
         || !near_plane.is_finite()
         || !(near_plane > 0.0)
-        || !strength.is_finite()
-        || strength <= 1e-4
+        || !eff_strength.is_finite()
+        || eff_strength <= 1e-4
     {
         return 0.0;
     }
@@ -548,20 +940,41 @@ pub fn eval_willow_ink_edge_reverse_z(
     if !(d_c > 1e-6) || d_c <= d_sky_cutoff {
         return 0.0;
     }
-    let dist_atten = if d_c >= near_plane * (1.0 / WILLOW_INK_DIST_FADE_START_UU) {
-        1.0
-    } else {
-        eval_willow_ink_distance_atten(near_plane / d_c)
-    };
-    if dist_atten <= 1e-4 {
+    let (fade_start, fade_end) = overrides.resolved_far_fade_range();
+    if eval_willow_ink_distance_atten_range(near_plane / d_c, fade_start, fade_end, false) <= 1e-4 {
         return 0.0;
     }
+    let d_scale = overrides.resolved_depth_threshold_scale();
+    let flat_ratio = (1.0 - 0.015 * d_scale.min(1.0)).clamp(WILLOW_INK_FLAT_REJECT_RATIO, 0.999);
     let all_finite = d_neighbors_3x3.iter().all(|d| d.is_finite());
-    if all_finite {
-        let d_min = d_neighbors_3x3.iter().copied().fold(f32::INFINITY, f32::min);
-        if d_min > 1e-6 && d_min >= d_c * WILLOW_INK_FLAT_REJECT_RATIO {
-            return 0.0;
-        }
+    let d_min = if all_finite {
+        d_neighbors_3x3.iter().copied().fold(f32::INFINITY, f32::min)
+    } else {
+        0.0
+    };
+    if all_finite && d_min > 1e-6 && d_min >= d_c * flat_ratio {
+        return 0.0;
+    }
+    let curv_hv = eval_willow_ink_pair_convexity(d_c, d_neighbors_3x3[3], d_neighbors_3x3[4], near_plane)
+        .max(eval_willow_ink_pair_convexity(d_c, d_neighbors_3x3[1], d_neighbors_3x3[6], near_plane));
+    let curv_diag = eval_willow_ink_pair_convexity(d_c, d_neighbors_3x3[0], d_neighbors_3x3[7], near_plane)
+        .max(eval_willow_ink_pair_convexity(d_c, d_neighbors_3x3[2], d_neighbors_3x3[5], near_plane));
+    let grazing_gate = eval_willow_ink_grazing_gate(
+        curv_hv.max(curv_diag),
+        overrides.resolved_normal_threshold_scale(),
+    );
+    if grazing_gate <= 1e-4 {
+        return 0.0;
+    }
+    let borders_sky = d_min <= d_sky_cutoff;
+    let dist_atten = eval_willow_ink_distance_atten_range(
+        near_plane / d_c,
+        fade_start,
+        fade_end,
+        borders_sky,
+    );
+    if dist_atten <= 1e-4 {
+        return 0.0;
     }
     let [r_tl, r_t, r_tr, r_l, r_r, r_bl, r_b, r_br] = [
         f64::from(eval_willow_ink_rel_depth_reverse_z(d_c, d_neighbors_3x3[0], near_plane)),
@@ -582,9 +995,28 @@ pub fn eval_willow_ink_edge_reverse_z(
     let gy = (v_diag * r_bl + v_axis * r_b + v_diag * r_br)
         - (v_diag * r_tl + v_axis * r_t + v_diag * r_tr);
     let g = sqrt_f64(gx * gx + gy * gy) as f32;
-    let u = ((g - 0.22) / (1.28 - 0.22)).clamp(0.0, 1.0);
-    let edge = u * u * (3.0 - 2.0 * u);
-    (edge * dist_atten * strength).clamp(0.0, 1.0)
+    let lo = 0.22 * d_scale;
+    let hi = 1.28 * d_scale;
+    let u = ((g - lo) / (hi - lo)).clamp(0.0, 1.0);
+    let edge = u * u * (3.0 - 2.0 * u) * grazing_gate;
+    (edge * dist_atten * eff_strength).clamp(0.0, 1.0)
+}
+
+/// CPU mirror of [`compute_bl2_ink_alpha`] evaluated directly in reverse-Z depth space
+/// (`d_neighbors_3x3` order: `[tl, t, tr, l, r, bl, b, br]`; **UNVERIFIED**).
+pub fn eval_willow_ink_edge_reverse_z(
+    d_c: f32,
+    d_neighbors_3x3: [f32; 8],
+    near_plane: f32,
+    strength: f32,
+) -> f32 {
+    eval_willow_ink_edge_reverse_z_tuned(
+        d_c,
+        d_neighbors_3x3,
+        near_plane,
+        strength,
+        InkLiveOverrides::default(),
+    )
 }
 
 /// CPU mirror of [`compute_bl2_ink_alpha_4tap`] evaluated directly in reverse-Z depth space
@@ -607,19 +1039,33 @@ pub fn eval_willow_ink_edge_reverse_z_4tap(
     if !(d_c > 1e-6) || d_c <= d_sky_cutoff {
         return 0.0;
     }
-    let dist_atten = if d_c >= near_plane * (1.0 / WILLOW_INK_DIST_FADE_START_UU) {
-        1.0
-    } else {
-        eval_willow_ink_distance_atten(near_plane / d_c)
-    };
-    if dist_atten <= 1e-4 {
+    if eval_willow_ink_distance_atten(near_plane / d_c) <= 1e-4 {
         return 0.0;
     }
-    if d_cardinal.iter().all(|d| d.is_finite()) {
-        let d_min = d_cardinal.iter().copied().fold(f32::INFINITY, f32::min);
-        if d_min > 1e-6 && d_min >= d_c * WILLOW_INK_FLAT_REJECT_RATIO {
-            return 0.0;
-        }
+    let all_finite = d_cardinal.iter().all(|d| d.is_finite());
+    let d_min = if all_finite {
+        d_cardinal.iter().copied().fold(f32::INFINITY, f32::min)
+    } else {
+        0.0
+    };
+    if all_finite && d_min > 1e-6 && d_min >= d_c * WILLOW_INK_FLAT_REJECT_RATIO {
+        return 0.0;
+    }
+    let curv = eval_willow_ink_pair_convexity(d_c, d_cardinal[1], d_cardinal[2], near_plane)
+        .max(eval_willow_ink_pair_convexity(d_c, d_cardinal[0], d_cardinal[3], near_plane));
+    let grazing_gate = eval_willow_ink_grazing_gate(curv, 1.0);
+    if grazing_gate <= 1e-4 {
+        return 0.0;
+    }
+    let borders_sky = d_min <= d_sky_cutoff;
+    let dist_atten = eval_willow_ink_distance_atten_range(
+        near_plane / d_c,
+        WILLOW_INK_DIST_FADE_START_UU,
+        WILLOW_INK_DIST_FADE_END_UU,
+        borders_sky,
+    );
+    if dist_atten <= 1e-4 {
+        return 0.0;
     }
     let r_t = f64::from(eval_willow_ink_rel_depth_reverse_z(d_c, d_cardinal[0], near_plane));
     let r_l = f64::from(eval_willow_ink_rel_depth_reverse_z(d_c, d_cardinal[1], near_plane));
@@ -629,56 +1075,44 @@ pub fn eval_willow_ink_edge_reverse_z_4tap(
     let gy = f64::from(WILLOW_INK_4TAP_V_COEFF) * (r_b - r_t);
     let g = sqrt_f64(gx * gx + gy * gy) as f32;
     let u = ((g - 0.22) / (1.28 - 0.22)).clamp(0.0, 1.0);
-    let edge = u * u * (3.0 - 2.0 * u);
+    let edge = u * u * (3.0 - 2.0 * u) * grazing_gate;
     (edge * dist_atten * strength).clamp(0.0, 1.0)
 }
 
 /// CPU mirror of BL2's 8-tap one-sided relative-depth 3x3 Sobel (`compute_bl2_ink_alpha`) for
 /// deterministic unit testing (`z_neighbors_3x3` order: `[tl, t, tr, l, r, bl, b, br]`; **UNVERIFIED**).
 pub fn eval_willow_ink_edge(z_c: f32, z_neighbors_3x3: [f32; 8], strength: f32) -> f32 {
+    eval_willow_ink_edge_tuned(z_c, z_neighbors_3x3, strength, InkLiveOverrides::default())
+}
+
+/// CPU mirror of [`compute_bl2_ink_alpha_tuned`] in linear view-depth space (`z_neighbors_3x3`
+/// order: `[tl, t, tr, l, r, bl, b, br]`; **UNVERIFIED**).
+pub fn eval_willow_ink_edge_tuned(
+    z_c: f32,
+    z_neighbors_3x3: [f32; 8],
+    strength: f32,
+    overrides: InkLiveOverrides,
+) -> f32 {
+    let eff_strength = overrides.sanitized().ink_strength.unwrap_or(strength);
     if !z_c.is_finite()
         || z_c <= 0.0
         || z_c >= WILLOW_INK_SKY_DEPTH_UU
-        || !strength.is_finite()
-        || strength <= 1e-4
+        || !eff_strength.is_finite()
+        || eff_strength <= 1e-4
     {
         return 0.0;
     }
-    let dist_atten = eval_willow_ink_distance_atten(z_c);
-    if dist_atten <= 1e-4 {
-        return 0.0;
-    }
-    let inv_zc = 1.0 / f64::from(z_c.max(1e-4));
-    let rel = |zi: f32| -> f64 {
-        let z = if zi.is_finite() && zi > 0.0 {
-            zi.min(65_536.0)
+    let near = NEAR;
+    let to_d = |zi: f32| -> f32 {
+        if zi.is_finite() && zi > 0.0 && zi < WILLOW_INK_SKY_DEPTH_UU {
+            near / zi
         } else {
-            65_536.0
-        };
-        f64::from(z.max(z_c)) * inv_zc - 1.0
+            0.0
+        }
     };
-    let [r_tl, r_t, r_tr, r_l, r_r, r_bl, r_b, r_br] = [
-        rel(z_neighbors_3x3[0]),
-        rel(z_neighbors_3x3[1]),
-        rel(z_neighbors_3x3[2]),
-        rel(z_neighbors_3x3[3]),
-        rel(z_neighbors_3x3[4]),
-        rel(z_neighbors_3x3[5]),
-        rel(z_neighbors_3x3[6]),
-        rel(z_neighbors_3x3[7]),
-    ];
-    let h_axis = f64::from(WILLOW_INK_H_AXIS_COEFF);
-    let h_diag = f64::from(WILLOW_INK_H_DIAG_COEFF);
-    let v_axis = f64::from(WILLOW_INK_V_AXIS_COEFF);
-    let v_diag = f64::from(WILLOW_INK_V_DIAG_COEFF);
-    let gx = (h_diag * r_tr + h_axis * r_r + h_diag * r_br)
-        - (h_diag * r_tl + h_axis * r_l + h_diag * r_bl);
-    let gy = (v_diag * r_bl + v_axis * r_b + v_diag * r_br)
-        - (v_diag * r_tl + v_axis * r_t + v_diag * r_tr);
-    let g = sqrt_f64(gx * gx + gy * gy) as f32;
-    let u = ((g - 0.22) / (1.28 - 0.22)).clamp(0.0, 1.0);
-    let edge = u * u * (3.0 - 2.0 * u);
-    (edge * dist_atten * strength).clamp(0.0, 1.0)
+    let d_c = near / z_c;
+    let dn = z_neighbors_3x3.map(to_d);
+    eval_willow_ink_edge_reverse_z_tuned(d_c, dn, near, eff_strength, overrides)
 }
 
 /// CPU mirror of BL2's `FForegroundEdgeDetectionPostProcessBlendPixelShader` two-sided 8-tap
@@ -1043,6 +1477,216 @@ pub fn create_ink_pipeline(
         multiview_mask: None,
         cache: None,
     })
+}
+
+/// Composes the complete standalone WGSL shader module for [`InkPass`] with live-tune uniform support.
+fn bl2_ink_pass_wgsl() -> String {
+    const PASS_BINDINGS_WGSL: &str = r#"
+struct InkPassParams {
+    width: u32,
+    height: u32,
+    near_plane: f32,
+    strength: f32,
+    inv_fx: f32,
+    inv_fy: f32,
+    normal_weight: f32,
+    detail_weight: f32,
+    // x = depth_threshold_scale, y = normal_threshold_scale, z = far_fade_start_uu, w = far_fade_end_uu
+    live_tune: vec4<f32>,
+};
+
+@group(0) @binding(0) var scene_color: texture_2d<f32>;
+@group(0) @binding(1) var scene_depth: texture_depth_2d;
+@group(0) @binding(2) var<uniform> ink: InkPassParams;
+
+@vertex
+fn vs_ink(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
+    let x = f32((idx & 1u) << 2u) - 1.0;
+    let y = f32((idx & 2u) << 1u) - 1.0;
+    return vec4<f32>(x, y, 0.0, 1.0);
+}
+"#;
+    const PASS_ENTRY_WGSL: &str = r#"
+@fragment
+fn fs_ink(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let max_c = vec2<i32>(max(i32(ink.width) - 1, 0), max(i32(ink.height) - 1, 0));
+    let c = ink_clamp_coord(vec2<i32>(pos.xy), max_c);
+    let center = textureLoad(scene_color, c, 0);
+    let d_c = ink_load_depth(c, max_c);
+    let ink_alpha = compute_bl2_ink_alpha_tuned(
+        c,
+        max_c,
+        d_c,
+        ink.near_plane,
+        ink.strength,
+        ink.live_tune.x,
+        ink.live_tune.y,
+        ink.live_tune.z,
+        ink.live_tune.w,
+    );
+    return vec4<f32>(apply_bl2_ink(center.rgb, ink_alpha), center.a);
+}
+"#;
+    format!("{PASS_BINDINGS_WGSL}\n{BL2_INK_HELPERS_WGSL}\n{PASS_ENTRY_WGSL}")
+}
+
+/// Standalone screen-space comic ink render pass wired to [`InkLiveOverrides`] so `--live-tune`
+/// can dial ink strength, depth/normal thresholds, and far-horizon fade live at 60 FPS
+/// (**UNVERIFIED** host calibration).
+pub struct InkPass {
+    layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::RenderPipeline,
+    params_buf: wgpu::Buffer,
+    live_overrides: InkLiveOverrides,
+}
+
+impl InkPass {
+    /// Creates a standalone [`InkPass`] targeting `format` with neutral [`InkLiveOverrides`].
+    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        let layout = ink_bind_group_layout(device);
+        let wgsl = bl2_ink_pass_wgsl();
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("comic ink pass shader"),
+            source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("comic ink pass"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("comic ink pass"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_ink"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_ink"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let params_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("comic ink pass params"),
+            size: INK_PASS_PARAMS_BYTES,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self {
+            layout,
+            pipeline,
+            params_buf,
+            live_overrides: InkLiveOverrides::default(),
+        }
+    }
+
+    /// Updates the live-tune ink overrides applied on subsequent [`Self::encode`] calls.
+    pub fn set_live_overrides(&mut self, overrides: InkLiveOverrides) {
+        self.live_overrides = overrides.sanitized();
+    }
+
+    /// Returns the currently active live-tune ink overrides.
+    pub fn live_overrides(&self) -> InkLiveOverrides {
+        self.live_overrides
+    }
+
+    /// Clears all live-tune ink overrides back to baseline defaults.
+    pub fn clear_live_overrides(&mut self) {
+        self.live_overrides = InkLiveOverrides::default();
+    }
+
+    /// Packs the 48-byte GPU uniform payload combining `params` with active [`InkLiveOverrides`].
+    pub fn pack_uniform_bytes(&self, params: InkParams) -> [u8; INK_PASS_PARAMS_BYTES as usize] {
+        let effective = self.live_overrides.apply_to_ink_params(params);
+        let depth_scale = self.live_overrides.resolved_depth_threshold_scale();
+        let normal_scale = self.live_overrides.resolved_normal_threshold_scale();
+        let (fade_start, fade_end) = self.live_overrides.resolved_far_fade_range();
+        let mut out = [0u8; INK_PASS_PARAMS_BYTES as usize];
+        out[0..32].copy_from_slice(&effective.to_bytes());
+        out[32..36].copy_from_slice(&depth_scale.to_le_bytes());
+        out[36..40].copy_from_slice(&normal_scale.to_le_bytes());
+        out[40..44].copy_from_slice(&fade_start.to_le_bytes());
+        out[44..48].copy_from_slice(&fade_end.to_le_bytes());
+        out
+    }
+
+    /// Encodes the standalone comic ink pass into `target` using the active [`InkLiveOverrides`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        scene_color: &wgpu::TextureView,
+        scene_depth: &wgpu::TextureView,
+        target: &wgpu::TextureView,
+        params: InkParams,
+    ) {
+        let bytes = self.pack_uniform_bytes(params);
+        queue.write_buffer(&self.params_buf, 0, &bytes);
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("comic ink pass group"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(scene_color),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(scene_depth),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.params_buf.as_entire_binding(),
+                },
+            ],
+        });
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("comic ink pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            ..Default::default()
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    /// Returns the underlying bind group layout.
+    pub fn layout(&self) -> &wgpu::BindGroupLayout {
+        &self.layout
+    }
+
+    /// Returns the underlying render pipeline.
+    pub fn pipeline(&self) -> &wgpu::RenderPipeline {
+        &self.pipeline
+    }
 }
 
 #[cfg(test)]
@@ -2475,11 +3119,11 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {{
         assert!(BL2_INK_HELPERS_WGSL.contains("fn ink_far_distance_atten("));
         assert!(BL2_INK_HELPERS_WGSL.contains("fn ink_dual_fog_transmittance_atten("));
 
-        // 2. Smooth atmospheric far-distance dissolve: foreground/midground <= 2400 uu stay 1.0,
-        //    mid-distant icebergs soften monotonically, and far fjord cliffs >= 9500 uu dissolve to 0.0.
+        // 2. Smooth atmospheric far-distance dissolve: close/midground <= 2000 uu stay 1.0,
+        //    mid-distant icebergs soften monotonically, and far fjord cliffs >= 8000 uu dissolve to 0.0.
         assert_eq!(eval_willow_ink_distance_atten(200.0), 1.0);
         assert_eq!(eval_willow_ink_distance_atten(1_800.0), 1.0);
-        assert_eq!(eval_willow_ink_distance_atten(2_400.0), 1.0);
+        assert_eq!(eval_willow_ink_distance_atten(2_000.0), 1.0);
         let d_4000 = eval_willow_ink_distance_atten(4_000.0);
         let d_5500 = eval_willow_ink_distance_atten(5_500.0);
         let d_7500 = eval_willow_ink_distance_atten(7_500.0);
@@ -2487,6 +3131,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {{
             d_4000 < 0.80 && d_4000 > d_5500 && d_5500 > d_7500 && d_7500 < 0.08,
             "monotonic atmospheric dissolve failed: 4000={d_4000:?} 5500={d_5500:?} 7500={d_7500:?}"
         );
+        assert_eq!(eval_willow_ink_distance_atten(8_000.0), 0.0);
         assert_eq!(eval_willow_ink_distance_atten(9_500.0), 0.0);
         assert_eq!(eval_willow_ink_distance_atten(20_000.0), 0.0);
         assert_eq!(eval_willow_ink_distance_atten(f32::NAN), 0.0);
@@ -2833,6 +3478,387 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {{
 
         drop(data);
         readback.unmap();
+        assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+    }
+
+    #[test]
+    fn w7_2_grazing_snow_cliff_suppresses_blobs_while_keeping_crisp_silhouette_and_far_sky_dissolve() {
+        // 1. CPU mirror: flat grazing snow-cliff reverse-Z plane (`d(x) = d0 - slope * x`) produces
+        //    exact 0.0 convexity and 0.0 ink across the entire slope, while its silhouette against sky
+        //    produces full 1.0 crisp ink!
+        let near = 10.0f32;
+        let d_cliff = |x: i32| -> f32 {
+            // Perspective-exact affine reverse-Z plane receding steeply from z=300 uu toward z=1100 uu.
+            let d0 = near / 300.0;
+            let slope = 0.000_45;
+            (d0 - (x as f32) * slope).max(near / 2000.0)
+        };
+        let d_mid = d_cliff(20);
+        let d_l = d_cliff(18);
+        let d_r = d_cliff(22);
+        assert!(
+            eval_willow_ink_pair_convexity(d_mid, d_l, d_r, near) <= 1e-4,
+            "flat affine grazing snow cliff must have ~0 convexity"
+        );
+        let grazing_interior = eval_willow_ink_edge_reverse_z(
+            d_mid,
+            [d_l, d_mid, d_r, d_l, d_r, d_l, d_mid, d_r],
+            near,
+            1.0,
+        );
+        assert_eq!(
+            grazing_interior, 0.0,
+            "grazing snow cliff interior must produce ZERO ink blobbing, got {grazing_interior}"
+        );
+
+        // True silhouette at the right edge of the same grazing cliff (sky d=0 to the right) stays 1.0!
+        let cliff_silhouette = eval_willow_ink_edge_reverse_z(
+            d_mid,
+            [d_l, d_mid, 0.0, d_l, 0.0, d_l, d_mid, 0.0],
+            near,
+            1.0,
+        );
+        assert_eq!(
+            cliff_silhouette, 1.0,
+            "grazing snow cliff outer silhouette must keep crisp 1.0 ink"
+        );
+
+        // 2. Far sky-edge dissolve: > 2000 uu sky-bordering silhouettes soften strictly faster than
+        //    interior depth seams, while <= 2000 uu stays 1.0.
+        assert_eq!(eval_willow_ink_distance_atten_range(1_999.0, 2_000.0, 8_000.0, true), 1.0);
+        let interior_4500 = eval_willow_ink_distance_atten_range(4_500.0, 2_000.0, 8_000.0, false);
+        let sky_4500 = eval_willow_ink_distance_atten_range(4_500.0, 2_000.0, 8_000.0, true);
+        assert!(
+            sky_4500 < interior_4500 * 0.80 && sky_4500 > 0.0,
+            "distant sky-edge must soften faster than interior seam: sky={sky_4500} int={interior_4500}"
+        );
+        assert_eq!(eval_willow_ink_distance_atten_range(8_000.0, 2_000.0, 8_000.0, true), 0.0);
+
+        // 3. InkLiveOverrides sanitization & deterministic CPU mirror control.
+        let dirty = InkLiveOverrides {
+            ink_strength: Some(5.0),
+            depth_threshold_scale: Some(f32::NAN),
+            normal_threshold_scale: Some(-1.0),
+            far_fade_start_uu: Some(1_000.0),
+            far_fade_end_uu: Some(500.0), // inverted: resolved_far_fade_range enforces end > start
+        };
+        let clean = dirty.sanitized();
+        assert_eq!(clean.ink_strength, Some(2.0));
+        assert_eq!(clean.depth_threshold_scale, None);
+        assert_eq!(clean.normal_threshold_scale, Some(0.0));
+        let (fs, fe) = clean.resolved_far_fade_range();
+        assert!(fe > fs, "resolved far fade end must exceed start: ({fs}, {fe})");
+
+        // Disabling grazing suppression via normal_threshold_scale=0.0 reveals grazing gradient on demand.
+        let unguarded = eval_willow_ink_edge_reverse_z_tuned(
+            d_mid,
+            [d_l, d_mid, d_r, d_l, d_r, d_l, d_mid, d_r],
+            near,
+            1.0,
+            InkLiveOverrides {
+                normal_threshold_scale: Some(0.0),
+                ..Default::default()
+            },
+        );
+        assert!(
+            unguarded > 0.10,
+            "normal_threshold_scale=0.0 override must bypass grazing suppression, got {unguarded}"
+        );
+
+        // 4. Headless GPU readback through InkPass:
+        //    - Bottom band (y >= 64): steep grazing snow cliff (x in [16..80]) bordering sky (x >= 80)
+        //    - Middle band (32 <= y < 64): close/midground pillar (z = 1200 uu) bordering sky (x >= 80)
+        //    - Top band (y < 32): distant fogged train rib (z = 6000 uu) bordering sky (x >= 80)
+        use crate::executor::block_on;
+
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()
+        .or_else(|| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        });
+        let Some(adapter) = adapter else {
+            return;
+        };
+        let Ok((device, queue)) =
+            block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        else {
+            return;
+        };
+        let errors = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = std::sync::Arc::clone(&errors);
+        device.on_uncaptured_error(std::sync::Arc::new(move |e: wgpu::Error| {
+            if let Ok(mut list) = sink.lock() {
+                list.push(e.to_string());
+            }
+        }));
+
+        let (w, h) = (128u32, 96u32);
+        const CLIFF_SEED_WGSL: &str = r#"
+@vertex
+fn vs(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
+    let x = f32((idx & 1u) << 2u) - 1.0;
+    let y = f32((idx & 2u) << 1u) - 1.0;
+    return vec4<f32>(x, y, 0.0, 1.0);
+}
+struct Out { @location(0) col: vec4<f32>, @builtin(frag_depth) depth: f32 };
+@fragment
+fn fs(@builtin(position) pos: vec4<f32>) -> Out {
+    var out: Out;
+    out.col = vec4<f32>(0.82, 0.85, 0.90, 1.0);
+    if (pos.x >= 80.0) {
+        out.depth = 0.0; // sky
+        return out;
+    }
+    if (pos.y < 32.0) {
+        // Distant sky-bordering train rib at z = 6000 uu.
+        out.depth = 10.0 / 6000.0;
+    } else if (pos.y < 64.0) {
+        // Close/midground architectural pillar at z = 1200 uu.
+        out.depth = 10.0 / 1200.0;
+    } else {
+        // Steep affine reverse-Z grazing snow cliff receding from z=260 uu (x=0) to z=1100 uu (x=80).
+        let t = clamp(pos.x / 80.0, 0.0, 1.0);
+        out.depth = mix(10.0 / 260.0, 10.0 / 1100.0, t);
+    }
+    return out;
+}
+"#;
+        let seed_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("w7-2 cliff seed"),
+            source: wgpu::ShaderSource::Wgsl(CLIFF_SEED_WGSL.into()),
+        });
+        let seed_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("w7-2 cliff seed pipe"),
+            layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("w7-2 cliff seed layout"),
+                bind_group_layouts: &[],
+                immediate_size: 0,
+            })),
+            vertex: wgpu::VertexState {
+                module: &seed_mod,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: crate::render::DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &seed_mod,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let color_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("w7-2 ink color"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("w7-2 ink depth"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: crate::render::DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let out_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("w7-2 ink out"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let color_view = color_tex.create_view(&Default::default());
+        let depth_view = depth_tex.create_view(&Default::default());
+        let out_view = out_tex.create_view(&Default::default());
+
+        let mut ink_pass = InkPass::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        let base_params = InkParams::with_default_fov(w, h, 10.0, DEFAULT_WORLD_INK_STRENGTH);
+
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded = (w * 4).div_ceil(align) * align;
+        let read_ink = |pass: &InkPass| -> Vec<u8> {
+            let readback = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("w7-2 ink readback"),
+                size: (padded * h) as u64,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut enc = device.create_command_encoder(&Default::default());
+            {
+                let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("w7-2 seed cliff"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &color_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(0.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+                rp.set_pipeline(&seed_pipe);
+                rp.draw(0..3, 0..1);
+            }
+            pass.encode(&device, &queue, &mut enc, &color_view, &depth_view, &out_view, base_params);
+            enc.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &out_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &readback,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(padded),
+                        rows_per_image: Some(h),
+                    },
+                },
+                wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            );
+            queue.submit([enc.finish()]);
+            let slice = readback.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |r| {
+                let _ = tx.send(r);
+            });
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            rx.recv().unwrap().unwrap();
+            let data = slice.get_mapped_range().unwrap();
+            let mut out = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h as usize {
+                let s_off = y * padded as usize;
+                let d_off = y * (w as usize) * 4;
+                out[d_off..d_off + (w as usize) * 4]
+                    .copy_from_slice(&data[s_off..s_off + (w as usize) * 4]);
+            }
+            drop(data);
+            readback.unmap();
+            out
+        };
+        let px_r = |buf: &[u8], x: u32, y: u32| -> u8 { buf[((y * w + x) * 4) as usize] };
+
+        let baseline = read_ink(&ink_pass);
+        let snow_uninked = px_r(&baseline, 20, 80);
+        assert!(snow_uninked >= 205, "un-inked snow must stay ~209, got {snow_uninked}");
+
+        // Grazing snow cliff interior (x=40..75) must have ZERO thick smudgy black blobs!
+        for x in [40u32, 55, 68, 74] {
+            let v = px_r(&baseline, x, 80);
+            assert!(
+                v.abs_diff(snow_uninked) <= 2,
+                "grazing snow cliff interior x={x} must not blob, got {v} vs {snow_uninked}"
+            );
+        }
+        // Grazing snow cliff silhouette (x=78, 79) stays crisp 2 px charcoal stroke!
+        let cliff_edge = px_r(&baseline, 79, 80);
+        assert!(
+            (40..=66).contains(&cliff_edge),
+            "grazing snow cliff silhouette must stay crisp thin charcoal stroke, got {cliff_edge}"
+        );
+        // Close/midground pillar (z = 1200 uu < 2000 uu) keeps crisp silhouette ink!
+        let mid_edge = px_r(&baseline, 79, 48);
+        assert!(
+            (40..=66).contains(&mid_edge),
+            "midground 1200 uu pillar silhouette must stay razor-sharp, got {mid_edge}"
+        );
+        // Distant sky-edge train rib (z = 6000 uu) dissolves smoothly into atmospheric haze!
+        let far_sky_edge = px_r(&baseline, 79, 16);
+        assert!(
+            far_sky_edge > mid_edge + 120,
+            "far 6000 uu sky-edge rib must dissolve smoothly into haze: far={far_sky_edge}, mid={mid_edge}"
+        );
+
+        // Live override: ink_strength = 0.0 removes silhouette ink cleanly.
+        ink_pass.set_live_overrides(InkLiveOverrides {
+            ink_strength: Some(0.0),
+            ..Default::default()
+        });
+        let no_ink = read_ink(&ink_pass);
+        assert!(
+            px_r(&no_ink, 79, 48).abs_diff(snow_uninked) <= 2,
+            "ink_strength=0.0 override must remove silhouette ink"
+        );
+
+        // Live override: tightening far_fade_start/end dissolves the 1200 uu pillar completely!
+        ink_pass.set_live_overrides(InkLiveOverrides {
+            far_fade_start_uu: Some(400.0),
+            far_fade_end_uu: Some(1_000.0),
+            ..Default::default()
+        });
+        let tight_fade = read_ink(&ink_pass);
+        assert!(
+            px_r(&tight_fade, 79, 48).abs_diff(snow_uninked) <= 2,
+            "far_fade 400..1000 override must dissolve 1200 uu pillar silhouette"
+        );
+
+        // Live override: normal_threshold_scale = 0.0 bypasses grazing anti-blob gate visibly.
+        ink_pass.set_live_overrides(InkLiveOverrides {
+            normal_threshold_scale: Some(0.0),
+            ..Default::default()
+        });
+        let no_grazing_gate = read_ink(&ink_pass);
+        assert!(
+            px_r(&no_grazing_gate, 74, 80) + 15 < snow_uninked,
+            "normal_threshold_scale=0.0 override must reveal grazing slope ink at x=74: got {} vs {snow_uninked}",
+            px_r(&no_grazing_gate, 74, 80)
+        );
+
+        // Clearing overrides reverts GPU output bit-for-bit identical to baseline!
+        ink_pass.clear_live_overrides();
+        assert_eq!(ink_pass.live_overrides(), InkLiveOverrides::default());
+        let reverted = read_ink(&ink_pass);
+        assert_eq!(
+            reverted, baseline,
+            "clearing InkLiveOverrides must revert GPU output bit-for-bit to baseline"
+        );
+
         assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
     }
 }
