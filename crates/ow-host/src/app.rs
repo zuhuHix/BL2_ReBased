@@ -861,6 +861,26 @@ fn is_fullscreen_toggle_key(event: &KeyEvent, modifiers: ModifiersState) -> bool
     is_fullscreen_toggle_input(event.physical_key, event.state, event.repeat, modifiers)
 }
 
+/// Returns `true` when a key input is the live-tune `F9` snapshot + camera telemetry hotkey
+/// (`Pressed`, non-repeat `KeyCode::F9`; Wave 7 W7-6; **UNVERIFIED** host dev tooling).
+fn is_live_tune_snapshot_input(
+    physical_key: PhysicalKey,
+    state: ElementState,
+    repeat: bool,
+) -> bool {
+    state == ElementState::Pressed
+        && !repeat
+        && matches!(physical_key, PhysicalKey::Code(KeyCode::F9))
+}
+
+/// Returns `true` when `event` is a `KeyCode::F9` press/repeat reserved for live-tune snapshots
+/// so it forwards directly to [`Drawer::window_event`] without leaking into gameplay/menu inputs
+/// (Wave 7 W7-6; **UNVERIFIED** host dev tooling).
+fn is_live_tune_snapshot_key_chord(event: &KeyEvent) -> bool {
+    event.state == ElementState::Pressed
+        && matches!(event.physical_key, PhysicalKey::Code(KeyCode::F9))
+}
+
 struct App<S> {
     options: RunOptions,
     sim: Option<S>,
@@ -1419,6 +1439,18 @@ impl<S: Simulation> ApplicationHandler for App<S> {
         }
         if let Some(drawer) = self.drawer.as_mut() {
             drawer.window_event(&event);
+        }
+        // `F9` snapshot + camera telemetry hotkey is handled directly by `PlayDrawer::window_event`
+        // (and suppressed from gameplay/menu input so it never leaks into menus; Wave 7 W7-6).
+        if let WindowEvent::KeyboardInput { event: ref key_ev, .. } = event
+            && is_live_tune_snapshot_key_chord(key_ev)
+        {
+            if is_live_tune_snapshot_input(key_ev.physical_key, key_ev.state, key_ev.repeat)
+                && let Some(window) = self.window.as_ref()
+            {
+                window.request_redraw();
+            }
+            return;
         }
         let was_drag = self.input.as_ref().is_some_and(InputCollector::is_drag_looking);
         if let Some(input) = self.input.as_mut() {
@@ -2169,5 +2201,29 @@ mod tests {
             select_control_flow_with_loading(true, false, true, now, None),
             ControlFlow::Poll
         );
+    }
+
+    #[test]
+    fn live_tune_f9_snapshot_key_triggers_on_non_repeat_press_only() {
+        assert!(is_live_tune_snapshot_input(
+            PhysicalKey::Code(KeyCode::F9),
+            ElementState::Pressed,
+            false,
+        ));
+        assert!(!is_live_tune_snapshot_input(
+            PhysicalKey::Code(KeyCode::F9),
+            ElementState::Pressed,
+            true,
+        ));
+        assert!(!is_live_tune_snapshot_input(
+            PhysicalKey::Code(KeyCode::F9),
+            ElementState::Released,
+            false,
+        ));
+        assert!(!is_live_tune_snapshot_input(
+            PhysicalKey::Code(KeyCode::F11),
+            ElementState::Pressed,
+            false,
+        ));
     }
 }
