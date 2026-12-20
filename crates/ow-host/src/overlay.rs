@@ -72,10 +72,6 @@ const CRITICAL_HEALTH_TRIANGLE_OUTLINE: [u8; 4] = [14, 10, 12, 245];
 /// Health fraction threshold at or below which the fallback HUD mirrors BL2's critical-health red
 /// warning triangle (`<= 25%` HP while alive; **UNVERIFIED** native threshold).
 pub const CRITICAL_HEALTH_WARN_FRAC: f32 = 0.25;
-/// Crisp thin black stroke weight (px) for subtitle text in [`rects_dialog_subtitle`] (`1.25 px`,
-/// clamped within `1.0..=1.5` px to match BL2's thin black stroke on white letters in `ref_01.png`
-/// and `ref_angel_live.png`; **UNVERIFIED** host UI stand-in).
-pub const SUBTITLE_OUTLINE_WEIGHT_PX: f32 = 1.25;
 const SHIELD_FILL: [u8; 4] = [56, 166, 232, 255];
 const FFYL_FILL: [u8; 4] = [235, 160, 36, 255];
 const PROMPT_FILL: [u8; 4] = [235, 224, 120, 255];
@@ -155,9 +151,6 @@ const STATUS_BADGE_SHK: [u8; 4] = [68, 212, 248, 255];
 const STATUS_BADGE_COR: [u8; 4] = [92, 224, 78, 255];
 const STATUS_BADGE_LOCK: [u8; 4] = [242, 92, 222, 255];
 const STATUS_BADGE_TEXT: [u8; 4] = [12, 14, 18, 255];
-
-const SUBTITLE_SPEAKER: [u8; 4] = [250, 214, 72, 255];
-const SUBTITLE_TEXT: [u8; 4] = [252, 252, 255, 255];
 
 // Lane WD3-MINIMAP-HITMARKER-AND-DAMAGE-INDICATORS & UI-PARITY-C
 // (AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED host stand-in dimensions, colors, fade curves,
@@ -614,33 +607,6 @@ fn push_shadowed_bitmap_text(out: &mut Vec<Rect>, x0: f32, y0: f32, scale: f32, 
     push_bitmap_text(out, x0, y0, scale, text, color);
 }
 
-/// Emits bitmap text with a crisp thin `1.0..=1.5 px` symmetric 4-cardinal black stroke matching
-/// Borderlands 2's subtitle stroke weight (`ref_01.png`, `ref_angel_live.png`; **UNVERIFIED** host
-/// UI stand-in).
-fn push_thin_outlined_subtitle_text(
-    out: &mut Vec<Rect>,
-    x0: f32,
-    y0: f32,
-    scale: f32,
-    text: &str,
-    color: [u8; 4],
-) {
-    let stroke = (SUBTITLE_OUTLINE_WEIGHT_PX * (scale / 1.6)).clamp(1.0, 1.5);
-    let stroke_alpha = scale_alpha(color[3], 0.92);
-    if stroke_alpha > 0 {
-        let stroke_col = [
-            DAMAGE_SHADOW_RGB[0],
-            DAMAGE_SHADOW_RGB[1],
-            DAMAGE_SHADOW_RGB[2],
-            stroke_alpha,
-        ];
-        for (dx, dy) in [(-stroke, 0.0), (stroke, 0.0), (0.0, -stroke), (0.0, stroke)] {
-            push_bitmap_text(out, x0 + dx, y0 + dy, scale, text, stroke_col);
-        }
-    }
-    push_bitmap_text(out, x0, y0, scale, text, color);
-}
-
 /// Returns `true` when player health is alive (`> 0`) and at or below [`CRITICAL_HEALTH_WARN_FRAC`]
 /// (`<= 25%` HP), mirroring BL2's red warning triangle next to the fallback health bar (**UNVERIFIED**).
 pub fn is_critical_health_frac(health: f32, max_health: f32) -> bool {
@@ -1031,122 +997,6 @@ impl DialogSubtitleView {
             remaining_sec,
         }
     }
-}
-
-/// Builds compact, boxless bottom-center Borderlands 2 dialogue subtitles positioned cleanly above
-/// the bottom XP bar (matching `ref_angel_live.png`: clean white text with a crisp `1.0..=1.5 px`
-/// black outline, compact inline speaker prefix `Angel: ...` / `Claptrap: ...`, and NO bulky dark
-/// background box, cyan borders, or thick left bar; **UNVERIFIED** host UI stand-in).
-///
-/// Wraps cleanly across up to 3 lines (fitting typical ~95-100 char captions on a single crisp line
-/// at 1280x720) and returns an empty `Vec` when `line.trim().is_empty()`, `remaining_sec <= 0.0`
-/// (or non-finite), or either viewport dimension is `0`.
-pub fn rects_dialog_subtitle(width: u32, height: u32, subtitle: &DialogSubtitleView) -> Vec<Rect> {
-    const SUBTITLE_MAX_WIDTH_FRAC: f32 = 0.84;
-    let line_trimmed = subtitle.line.trim();
-    if width == 0
-        || height == 0
-        || line_trimmed.is_empty()
-        || !subtitle.remaining_sec.is_finite()
-        || subtitle.remaining_sec <= 0.0
-    {
-        return Vec::new();
-    }
-    let (w, h) = (width as f32, height as f32);
-    // Compact BL2 subtitle proportion (~65% of the legacy 1.6x 5x7 scale at 720p, scaling cleanly
-    // with viewport height: ~1.05 at 720p, ~1.575 at 1080p, clamped for tiny/4K viewports).
-    let scale: f32 = ((h / 720.0) * 1.05).clamp(0.85, 2.2);
-    let char_adv = 6.0 * scale;
-    let line_h = 7.0 * scale;
-    let line_gap = (4.0 * (scale / 1.05)).clamp(2.5, 8.0);
-
-    let side_margin = (w * 0.04).clamp(4.0, 24.0).min(w * 0.25);
-    let max_text_w = (w - side_margin * 2.0)
-        .min(w * SUBTITLE_MAX_WIDTH_FRAC)
-        .max(char_adv);
-    let max_chars = ((max_text_w + scale) / char_adv).floor().max(1.0) as usize;
-
-    // Inline compact speaker prefix (`Angel: <text>` / `Claptrap: <text>`) so a 1-line subtitle
-    // stays a single clean line instead of doubling height with a separate speaker header row.
-    let speaker_trimmed = subtitle.speaker.trim();
-    let speaker_prefix = if speaker_trimmed.is_empty() {
-        String::new()
-    } else {
-        format!("{speaker_trimmed}: ")
-    };
-    let full_text = if speaker_prefix.is_empty() {
-        line_trimmed.to_string()
-    } else {
-        format!("{speaker_prefix}{line_trimmed}")
-    };
-
-    let mut wrapped = wrap_lines(&full_text, max_chars, 3);
-    if wrapped.is_empty() {
-        return Vec::new();
-    }
-    // Append ellipsis on the final line if additional words were dropped past the 3-line limit.
-    let rendered_words: usize = wrapped.iter().map(|l| l.split_whitespace().count()).sum();
-    let total_words = full_text.split_whitespace().count();
-    if total_words > rendered_words
-        && let Some(last) = wrapped.last_mut()
-        && max_chars >= 4
-    {
-        if last.chars().count() + 3 <= max_chars {
-            last.push_str("...");
-        } else {
-            let trimmed_tail: String = last.chars().take(max_chars - 3).collect();
-            *last = format!("{trimmed_tail}...");
-        }
-    }
-
-    let lines_block_h =
-        (wrapped.len() as f32) * line_h + ((wrapped.len().saturating_sub(1)) as f32) * line_gap;
-
-    // Keep ~13% bottom clearance so the clean outlined text sits right above the bottom XP bar,
-    // matching `ref_angel_live.png`'s vertical band.
-    let bottom_clearance = (h * 0.13).clamp(16.0, 128.0).min((h - lines_block_h).max(0.0));
-    let y1 = (h - bottom_clearance).clamp(lines_block_h.min(h), h);
-    let y0 = (y1 - lines_block_h).max(0.0);
-
-    let fade = if subtitle.remaining_sec < 0.25 {
-        (subtitle.remaining_sec / 0.25).clamp(0.15, 1.0)
-    } else {
-        1.0
-    };
-    let speaker_col = [
-        SUBTITLE_SPEAKER[0],
-        SUBTITLE_SPEAKER[1],
-        SUBTITLE_SPEAKER[2],
-        scale_alpha(SUBTITLE_SPEAKER[3], fade),
-    ];
-    let text_col = [
-        SUBTITLE_TEXT[0],
-        SUBTITLE_TEXT[1],
-        SUBTITLE_TEXT[2],
-        scale_alpha(SUBTITLE_TEXT[3], fade),
-    ];
-
-    let mut out = Vec::with_capacity(96);
-    let mut cy = y0;
-    for (idx, line) in wrapped.iter().enumerate() {
-        let lw = text_width_5x7(line, scale);
-        let lx = ((w - lw) * 0.5).max(0.0);
-        if idx == 0 && !speaker_prefix.is_empty() && line.starts_with(&speaker_prefix) {
-            let rest = &line[speaker_prefix.len()..];
-            let sp_label = speaker_prefix.trim_end();
-            push_thin_outlined_subtitle_text(&mut out, lx, cy, scale, sp_label, speaker_col);
-            if !rest.is_empty() {
-                let rest_x = lx + (speaker_prefix.chars().count() as f32) * char_adv;
-                push_thin_outlined_subtitle_text(&mut out, rest_x, cy, scale, rest, text_col);
-            }
-        } else {
-            push_thin_outlined_subtitle_text(&mut out, lx, cy, scale, line, text_col);
-        }
-        cy += line_h + line_gap;
-    }
-
-    clamp_rects_to_viewport(&mut out, width, height);
-    out
 }
 
 /// Builds a crisp centered upper-middle Fight-For-Your-Life or Second Wind overlay banner
@@ -8095,107 +7945,11 @@ mod tests {
     }
 
     #[test]
-    fn rects_dialog_subtitle_centers_above_xp_bar_wraps_and_rejects_empty_or_expired() {
-        // Empty, whitespace-only, expired, NaN, and zero viewport return empty.
-        assert!(rects_dialog_subtitle(1280, 720, &DialogSubtitleView::new("Synth NPC", "", 2.0)).is_empty());
-        assert!(rects_dialog_subtitle(1280, 720, &DialogSubtitleView::new("Synth NPC", "   \t", 2.0)).is_empty());
-        assert!(rects_dialog_subtitle(1280, 720, &DialogSubtitleView::new("Synth NPC", "Synthetic line.", 0.0)).is_empty());
-        assert!(rects_dialog_subtitle(1280, 720, &DialogSubtitleView::new("Synth NPC", "Synthetic line.", -1.0)).is_empty());
-        assert!(rects_dialog_subtitle(1280, 720, &DialogSubtitleView::new("Synth NPC", "Synthetic line.", f32::NAN)).is_empty());
-        assert!(rects_dialog_subtitle(0, 720, &DialogSubtitleView::new("Synth NPC", "Synthetic line.", 2.0)).is_empty());
-        assert!(rects_dialog_subtitle(1280, 0, &DialogSubtitleView::new("Synth NPC", "Synthetic line.", 2.0)).is_empty());
-
-        // Single-line subtitle: compact boxless outlined text centered above XP bar and below interact prompt.
-        let bounds_of = |rects: &[Rect]| -> (f32, f32, f32, f32) {
-            let mut x0 = f32::INFINITY;
-            let mut y0 = f32::INFINITY;
-            let mut x1 = f32::NEG_INFINITY;
-            let mut y1 = f32::NEG_INFINITY;
-            for r in rects {
-                x0 = x0.min(r.x0);
-                y0 = y0.min(r.y0);
-                x1 = x1.max(r.x1);
-                y1 = y1.max(r.y1);
-            }
-            (x0, y0, x1, y1)
-        };
-        let short = DialogSubtitleView::new("Synth Speaker", "Check the perimeter relay station.", 3.5);
-        let r_short = rects_dialog_subtitle(1280, 720, &short);
-        assert!(r_short.len() > 25, "expected outlined speaker + text glyphs");
-        assert_valid_overlay_bounds(&r_short, 1280, 720);
-        // No bulky background box, no cyan borders, no thick left bar (only text & outline rects).
-        assert!(
-            r_short.iter().all(|r| {
-                let rgb = [r.srgb[0], r.srgb[1], r.srgb[2]];
-                rgb == DAMAGE_SHADOW_RGB
-                    || rgb == [SUBTITLE_TEXT[0], SUBTITLE_TEXT[1], SUBTITLE_TEXT[2]]
-                    || rgb == [SUBTITLE_SPEAKER[0], SUBTITLE_SPEAKER[1], SUBTITLE_SPEAKER[2]]
-            }),
-            "subtitle must emit only crisp outlined text glyphs (no bulky background box or borders)"
-        );
-        let (sx0, sy0, sx1, sy1) = bounds_of(&r_short);
-        let mid_x = 0.5 * (sx0 + sx1);
-        assert!((mid_x - 640.0).abs() < 4.0, "expected centered x near 640, got {mid_x}");
-        let short_h = sy1 - sy0;
-        assert!(
-            short_h <= 18.0,
-            "single-line 720p subtitle height ({short_h:?} px) must stay compact (<= 18 px)"
-        );
-        let prompt_bg = rects_interact_prompt(1280, 720, "[E] Talk")[0];
-        assert!(sy0 > prompt_bg.y1, "subtitle y0={sy0} must stay below interact prompt {prompt_bg:?}");
-        assert!(sy1 < 720.0 * 0.92, "subtitle y1={sy1} must stay above the bottom XP bar");
-
-        // Long line wraps across 2 lines (strictly taller) and stays strictly inside viewport bounds.
-        let long = DialogSubtitleView::new(
-            "Synth Speaker",
-            "This is a long synthetic dialog line designed to exceed the single line horizontal budget and wrap cleanly onto a second line without overflowing the screen and continue for another full clause so it definitely wraps.",
-            2.5,
-        );
-        let r_long = rects_dialog_subtitle(1280, 720, &long);
-        assert_valid_overlay_bounds(&r_long, 1280, 720);
-        let (_, ly0, _, ly1) = bounds_of(&r_long);
-        assert!(
-            (ly1 - ly0) > short_h + 6.0,
-            "wrapped 2-line subtitle ({}) should be taller than 1-line subtitle ({short_h})",
-            ly1 - ly0
-        );
-        assert!(ly1 < 720.0 * 0.92);
-
-        // Narrow viewport and empty speaker stay strictly within viewport bounds.
-        let r_narrow = rects_dialog_subtitle(320, 180, &long);
-        assert!(!r_narrow.is_empty());
-        assert_valid_overlay_bounds(&r_narrow, 320, 180);
-
-        let no_speaker = DialogSubtitleView::new("", "Ambient broadcast without speaker prefix.", 1.5);
-        let r_no_sp = rects_dialog_subtitle(1280, 720, &no_speaker);
-        assert!(!r_no_sp.is_empty());
-        assert_valid_overlay_bounds(&r_no_sp, 1280, 720);
-
-        // Wide ~96-char synthetic caption fits cleanly on ONE single compact line at 1280x720.
-        let wide_single = DialogSubtitleView::new(
-            "Synth Speaker",
-            "Signal calibration is almost ready -- keep moving toward the beacon and I will guide your path.",
-            3.0,
-        );
-        assert!(wide_single.line.chars().count() >= 92 && wide_single.line.chars().count() <= 102);
-        let r_wide = rects_dialog_subtitle(1280, 720, &wide_single);
-        assert_valid_overlay_bounds(&r_wide, 1280, 720);
-        let (wx0, wy0, wx1, wy1) = bounds_of(&r_wide);
-        let wide_w = wx1 - wx0;
-        let wide_h = wy1 - wy0;
-        assert!(
-            (wide_h - short_h).abs() < 0.5,
-            "95-char caption must stay on a single line (short_h={short_h:?}, wide_h={wide_h:?})"
-        );
-        assert!(
-            wide_w >= 1280.0 * 0.45 && wide_w <= 1280.0 * 0.85,
-            "single-line wide caption width ({wide_w:?}) should stay cleanly within viewport budget"
-        );
-        // Dark drop-shadow outline glyphs are emitted behind the text for crisp readability over bright sky/snow.
-        assert!(
-            r_wide.iter().any(|r| [r.srgb[0], r.srgb[1], r.srgb[2]] == DAMAGE_SHADOW_RGB),
-            "subtitle text must include crisp dark drop shadows"
-        );
+    fn dialog_subtitle_view_preserves_speaker_line_and_remaining_sec() {
+        let sub = DialogSubtitleView::new("Synth Speaker", "Check the perimeter relay station.", 3.5);
+        assert_eq!(sub.speaker, "Synth Speaker");
+        assert_eq!(sub.line, "Check the perimeter relay station.");
+        assert!((sub.remaining_sec - 3.5).abs() < 1e-6);
     }
 
     fn centroid_of(rects: &[Rect], pred: impl Fn(&Rect) -> bool) -> (f32, f32) {
@@ -9785,43 +9539,6 @@ mod tests {
         assert!(
             !r_ok.iter().any(|r| r.srgb == CRITICAL_HEALTH_TRIANGLE_FILL),
             "healthy 60/80 HP must not show critical-health warning triangle"
-        );
-
-        // 3. Subtitle text outline uses a crisp thin 1.0..=1.5 px symmetric black stroke around white glyphs.
-        assert!(
-            (1.0..=1.5).contains(&SUBTITLE_OUTLINE_WEIGHT_PX),
-            "subtitle outline weight must stay in 1.0..=1.5 px, got {SUBTITLE_OUTLINE_WEIGHT_PX}"
-        );
-        let sub = DialogSubtitleView::new("", "Synth subtitle line.", 2.0);
-        let r_sub = rects_dialog_subtitle(1280, 720, &sub);
-        assert_valid_overlay_bounds(&r_sub, 1280, 720);
-        let fg_rects: Vec<&Rect> = r_sub
-            .iter()
-            .filter(|r| {
-                [r.srgb[0], r.srgb[1], r.srgb[2]]
-                    == [SUBTITLE_TEXT[0], SUBTITLE_TEXT[1], SUBTITLE_TEXT[2]]
-            })
-            .collect();
-        let stroke_rects: Vec<&Rect> = r_sub
-            .iter()
-            .filter(|r| [r.srgb[0], r.srgb[1], r.srgb[2]] == DAMAGE_SHADOW_RGB)
-            .collect();
-        assert!(!fg_rects.is_empty());
-        assert_eq!(
-            stroke_rects.len(),
-            fg_rects.len() * 4,
-            "thin 4-cardinal subtitle stroke must emit 4 outline passes per foreground run"
-        );
-        // Verify stroke offset is strictly symmetric and within 1.0..=1.5 px around foreground glyph bounds.
-        let fg_min_x = fg_rects.iter().map(|r| r.x0).fold(f32::INFINITY, f32::min);
-        let fg_max_x = fg_rects.iter().map(|r| r.x1).fold(f32::NEG_INFINITY, f32::max);
-        let st_min_x = stroke_rects.iter().map(|r| r.x0).fold(f32::INFINITY, f32::min);
-        let st_max_x = stroke_rects.iter().map(|r| r.x1).fold(f32::NEG_INFINITY, f32::max);
-        let left_stroke = fg_min_x - st_min_x;
-        let right_stroke = st_max_x - fg_max_x;
-        assert!(
-            (1.0..=1.5).contains(&left_stroke) && (1.0..=1.5).contains(&right_stroke),
-            "thin subtitle stroke must span 1.0..=1.5 px on both sides (left={left_stroke:?}, right={right_stroke:?})"
         );
     }
 }

@@ -697,9 +697,6 @@ pub struct PlayDrawer {
     /// Compact Catch-A-Ride driving HUD telemetry while seated in a vehicle (`None` on foot;
     /// lane PHASE-BC-LIVE-WIRE, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
     pub(super) driving_vehicle_hud: Option<crate::sim::DrivingVehicleHudSnapshot>,
-    /// Last NPC subtitle speaker name routed through `PlayAudioBridge::try_play_npc_voice` so one line
-    /// triggers one voice attempt without per-frame spam (lane WFG-INT / WF3).
-    pub(super) last_npc_subtitle_speaker: Option<String>,
     /// True once a real `VoiceOverBus` story/ECHO dialog line has been queued or played on `self.audio`,
     /// letting `resolved_echo_and_subtitle` treat `audio.engine().active_dialog()` as authoritative
     /// without letting stale fallback timers resurrect finished ECHO banners (UNVERIFIED host sync).
@@ -925,7 +922,6 @@ impl PlayDrawer {
             active_podium_class: VaultHunterClass::Siren,
             biome_atmosphere: None,
             driving_vehicle_hud: None,
-            last_npc_subtitle_speaker: None,
             audio_saw_story_dialog: false,
             status_vfx_accum: 0.0,
             fov_deg: PLAY_DEFAULT_FOV_DEG,
@@ -3069,40 +3065,38 @@ impl PlayDrawer {
             }
             let boss_card_active = self.boss_intro_card.is_some();
             let mut subtitle_top_y: Option<f32> = None;
-            let live_overlay_sub = self
+            let live_audio_sub_active = self
                 .audio
                 .as_ref()
                 .and_then(|a| a.engine().active_dialog())
-                .filter(|line| !line.subtitle_text.trim().is_empty())
-                .map(|line| {
-                    let rem = if line.has_audio {
-                        (line.remaining_sec + crate::audio::cues::SUBTITLE_CLIP_TAIL_PAD_SEC)
-                            .clamp(0.1, crate::audio::cues::SUBTITLE_CLIP_MAX_SEC)
-                    } else {
-                        line.remaining_sec.max(0.1)
-                    };
-                    crate::overlay::DialogSubtitleView::new(
-                        line.speaker.clone(),
-                        line.subtitle_text.clone(),
-                        rem,
-                    )
-                });
-            let active_overlay_sub = live_overlay_sub.as_ref().or(self.dialog_subtitle.as_ref());
-            if !boss_card_active
-                && let Some(sub) = active_overlay_sub
-            {
-                if bl2_hud_ready {
-                    // Rendered natively in `$WillowBody` inside `HUD.swf`; reserve its top band
-                    // (`SUB_BOTTOM_Y - SUB_H = 566.0 - 100.0 = 466.0` on 720p; **UNVERIFIED**) so
-                    // `+XP` / level-up banners lift cleanly above wide subtitles.
-                    subtitle_top_y = Some(size.1 as f32 * (466.0 / 720.0));
+                .is_some_and(|line| !line.subtitle_text.trim().is_empty());
+            let live_audio_pending = self
+                .audio
+                .as_ref()
+                .is_some_and(|a| a.engine().has_pending_dialog_audio());
+            let subtitle_active = if self.audio.is_some() {
+                if live_audio_sub_active {
+                    true
+                } else if live_audio_pending || self.audio_saw_story_dialog {
+                    false
                 } else {
-                    let sub_rects = crate::overlay::rects_dialog_subtitle(size.0, size.1, sub);
-                    if let Some(min_y0) = sub_rects.iter().map(|rc| rc.y0).reduce(f32::min) {
-                        subtitle_top_y = Some(min_y0);
-                    }
-                    r.extend(sub_rects);
+                    self.dialog_subtitle
+                        .as_ref()
+                        .is_some_and(|s| !s.line.trim().is_empty() && s.remaining_sec > 0.0)
                 }
+            } else {
+                self.dialog_subtitle
+                    .as_ref()
+                    .is_some_and(|s| !s.line.trim().is_empty() && s.remaining_sec > 0.0)
+            };
+            if !boss_card_active && subtitle_active && bl2_hud_ready {
+                // Single calibrated subtitle path inside `hud_movie.rs` (`$WillowBody`); reserve
+                // its exported ceiling so `+XP` / level-up banners clear wide subtitles.
+                subtitle_top_y = Some(
+                    size.1 as f32
+                        * (crate::hud_movie::SUBTITLE_MIN_TOP_Y as f32
+                            / crate::hud_movie::HUD_STAGE_HEIGHT as f32),
+                );
             }
             let mut wd3 = OverlayRenderer::new();
             if !bl2_scope_ready
@@ -4906,50 +4900,21 @@ impl Drawer for PlayDrawer {
             }) {
                 let _ = audio.try_play_npc_voice(PlayAudioCue::NpcVoiceMarcus, now_s, listener_pos);
             }
-            let current_speaker = snapshot
-                .dialog_subtitle
-                .as_ref()
-                .map(|sub| sub.speaker.trim().to_string())
-                .filter(|s| !s.is_empty());
-            // Suppress generic NPC fallback bark whenever a real Wwise story VO line is queued or
-            // currently playing so Claptrap never speaks two overlapping lines simultaneously.
+            // Mark story VO ownership as soon as any story dialog is queued or active so
+            // `resolve_live_echo_and_subtitle` uses `VoiceOverBus` as the sole authority.
             let story_vo_busy = !snapshot.story_dialog_requests.is_empty()
-                || audio.engine().active_dialog().is_some();
+                || audio.engine().active_dialog().is_some()
+                || audio.engine().has_pending_dialog_audio();
             if story_vo_busy {
                 self.audio_saw_story_dialog = true;
             }
-            if current_speaker != self.last_npc_subtitle_speaker {
-                if !story_vo_busy
-                    && let Some(ref speaker) = current_speaker
-                    && let Some(voice_cue) = npc_voice_cue_for_speaker(speaker)
-                {
-                    let _ = audio.try_play_npc_voice(voice_cue, now_s, listener_pos);
-                }
-                self.last_npc_subtitle_speaker = current_speaker;
-            }
             // Drive Wwise ECHO / story VO dialog queue & VoiceOverBus cleanly without stalling
-            // (lane STORY-C3, AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED).
+            // or injecting random NPC banter fallbacks (lane STORY-C3 / Phase 1A; UNVERIFIED).
             let _ = audio.engine_mut().tick_dialog(audio_dt);
             for req in &snapshot.story_dialog_requests {
-                let speaker = req.speaker.clone();
                 let _ = audio.engine_mut().enqueue_dialog(req.clone());
-                let has_vo_audio = audio
-                    .engine()
-                    .active_dialog()
-                    .is_some_and(|line| line.has_audio);
-                if !has_vo_audio
-                    && let Some(voice_cue) = npc_voice_cue_for_speaker(&speaker)
-                {
-                    let _ = audio.try_play_npc_voice(voice_cue, now_s, listener_pos);
-                }
             }
             self.report.borrow_mut().audio = Some(audio.stats());
-        } else {
-            self.last_npc_subtitle_speaker = snapshot
-                .dialog_subtitle
-                .as_ref()
-                .map(|sub| sub.speaker.trim().to_string())
-                .filter(|s| !s.is_empty());
         }
         // Synchronize screen-space Angel / Lilith `Part_VoG_Echo` hologram state from live Wwise
         // dialog / ECHO caller / subtitle and advance its `0.5 s` fade opacity & shader phase
@@ -6303,37 +6268,36 @@ impl Drawer for PlayDrawer {
                 }
                 let boss_card_active = self.boss_intro_card.is_some();
                 let mut subtitle_top_y: Option<f32> = None;
-                let live_overlay_sub = self
+                let live_audio_sub_active = self
                     .audio
                     .as_ref()
                     .and_then(|a| a.engine().active_dialog())
-                    .filter(|line| !line.subtitle_text.trim().is_empty())
-                    .map(|line| {
-                        let rem = if line.has_audio {
-                            (line.remaining_sec + crate::audio::cues::SUBTITLE_CLIP_TAIL_PAD_SEC)
-                                .clamp(0.1, crate::audio::cues::SUBTITLE_CLIP_MAX_SEC)
-                        } else {
-                            line.remaining_sec.max(0.1)
-                        };
-                        crate::overlay::DialogSubtitleView::new(
-                            line.speaker.clone(),
-                            line.subtitle_text.clone(),
-                            rem,
-                        )
-                    });
-                let active_overlay_sub = live_overlay_sub.as_ref().or(self.dialog_subtitle.as_ref());
-                if !boss_card_active
-                    && let Some(sub) = active_overlay_sub
-                {
-                    if bl2_hud_ready {
-                        subtitle_top_y = Some(size.1 as f32 * (466.0 / 720.0));
+                    .is_some_and(|line| !line.subtitle_text.trim().is_empty());
+                let live_audio_pending = self
+                    .audio
+                    .as_ref()
+                    .is_some_and(|a| a.engine().has_pending_dialog_audio());
+                let subtitle_active = if self.audio.is_some() {
+                    if live_audio_sub_active {
+                        true
+                    } else if live_audio_pending || self.audio_saw_story_dialog {
+                        false
                     } else {
-                        let sub_rects = crate::overlay::rects_dialog_subtitle(size.0, size.1, sub);
-                        if let Some(min_y0) = sub_rects.iter().map(|rc| rc.y0).reduce(f32::min) {
-                            subtitle_top_y = Some(min_y0);
-                        }
-                        r.extend(sub_rects);
+                        self.dialog_subtitle
+                            .as_ref()
+                            .is_some_and(|s| !s.line.trim().is_empty() && s.remaining_sec > 0.0)
                     }
+                } else {
+                    self.dialog_subtitle
+                        .as_ref()
+                        .is_some_and(|s| !s.line.trim().is_empty() && s.remaining_sec > 0.0)
+                };
+                if !boss_card_active && subtitle_active && bl2_hud_ready {
+                    subtitle_top_y = Some(
+                        size.1 as f32
+                            * (crate::hud_movie::SUBTITLE_MIN_TOP_Y as f32
+                                / crate::hud_movie::HUD_STAGE_HEIGHT as f32),
+                    );
                 }
                 let bl2_minimap_ready = self
                     .ui
@@ -6617,27 +6581,6 @@ const fn vfx_element_light_rgb(elem: VfxElement) -> [f32; 3] {
         VfxElement::Corrosive => [0.35, 1.0, 0.22],
         VfxElement::Explosive => [1.0, 0.65, 0.15],
         VfxElement::Slag => [0.75, 0.22, 1.0],
-    }
-}
-
-/// Maps a Sanctuary NPC speaker label to its Wwise NPC voice bark cue (`NpcVoice*`), if recognized
-/// (lane WFG-INT / WF3; AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
-fn npc_voice_cue_for_speaker(speaker: &str) -> Option<PlayAudioCue> {
-    let lower = speaker.trim().to_ascii_lowercase();
-    if lower.contains("marcus") {
-        Some(PlayAudioCue::NpcVoiceMarcus)
-    } else if lower.contains("moxxi") {
-        Some(PlayAudioCue::NpcVoiceMoxxi)
-    } else if lower.contains("scooter") {
-        Some(PlayAudioCue::NpcVoiceScooter)
-    } else if lower.contains("claptrap") {
-        Some(PlayAudioCue::NpcVoiceClaptrap)
-    } else if lower.contains("roland") {
-        Some(PlayAudioCue::NpcVoiceRoland)
-    } else if lower.contains("lilith") {
-        Some(PlayAudioCue::NpcVoiceLilith)
-    } else {
-        None
     }
 }
 
@@ -8116,6 +8059,7 @@ mod tests {
                 subtitle_text: "Synthetic follow line".to_string(),
                 portrait_hint: None,
                 wem_source_id: None,
+                ak_event_id: None,
                 event_name: Some("VO_SYNTH_FOLLOW".to_string()),
                 is_echo: false,
                 priority: 92,
@@ -8130,6 +8074,7 @@ mod tests {
                 subtitle_text: "Synthetic angel echo line".to_string(),
                 portrait_hint: Some("Echo-Angel".to_string()),
                 wem_source_id: None,
+                ak_event_id: None,
                 event_name: Some("VO_SYNTH_ANGEL".to_string()),
                 is_echo: true,
                 priority: 90,
@@ -8174,17 +8119,33 @@ mod tests {
         assert_eq!(sub_1, Some(("Angel".to_string(), "Synthetic angel echo line".to_string())));
         assert_eq!(dur_1, Some(8.5));
 
-        // Advance past Angel's full 8.5s clip: ECHO clears cleanly even if a fallback banner still lingers.
+        // Advance past Angel's full 8.5s clip: ECHO and subtitle BOTH clear cleanly even if a
+        // stale fallback banner/subtitle still lingers (single subtitle authority).
         let _ = q.advance(9.0);
-        let (echo_2, _, _) = resolve_live_echo_and_subtitle(
+        let (echo_2, sub_2, dur_2) = resolve_live_echo_and_subtitle(
             true,
             true,
             q.active_dialog(),
             q.pending_count() > 0,
             Some(&stale_fallback),
-            None,
+            Some(("Angel".to_string(), "Stale fallback subtitle".to_string())),
         );
         assert!(echo_2.is_none(), "finished Wwise ECHO must not be resurrected by stale fallback");
+        assert!(sub_2.is_none(), "stale fallback subtitle must never leak after audio_saw_story_dialog");
+        assert!(dur_2.is_none());
+
+        // Async decode gap (`live_line == None`, `live_pending == true`): NEVER leak fallback subtitle.
+        let (echo_gap, sub_gap, dur_gap) = resolve_live_echo_and_subtitle(
+            true,
+            false,
+            None,
+            true,
+            Some(&stale_fallback),
+            Some(("Claptrap".to_string(), "Out-of-sync fallback".to_string())),
+        );
+        assert!(echo_gap.is_none());
+        assert!(sub_gap.is_none(), "fallback subtitle must never leak during async decode gap");
+        assert!(dur_gap.is_none());
 
         // Headless/no-audio fallback still works when audio_attached == false.
         let (echo_hl, sub_hl, dur_hl) = resolve_live_echo_and_subtitle(
@@ -8261,7 +8222,7 @@ fn resolve_live_echo_and_subtitle(
             return (echo, subtitle, duration);
         }
         if live_pending || audio_saw_story_dialog {
-            return (None, fallback_subtitle, None);
+            return (None, None, None);
         }
     }
     (fallback_echo.cloned(), fallback_subtitle, None)

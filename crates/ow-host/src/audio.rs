@@ -633,6 +633,8 @@ pub struct DialogLineRequest {
     pub subtitle_text: String,
     pub portrait_hint: Option<String>,
     pub wem_source_id: Option<u32>,
+    /// Optional cooked `AkEvent.ShortId` for exact numeric Wwise HIRC event resolution.
+    pub ak_event_id: Option<u32>,
     pub event_name: Option<String>,
     pub is_echo: bool,
     pub priority: u8,
@@ -648,6 +650,8 @@ pub struct ActiveDialogLine {
     pub subtitle_text: String,
     pub portrait_hint: Option<String>,
     pub wem_source_id: Option<u32>,
+    /// Optional cooked `AkEvent.ShortId` copied from [`DialogLineRequest::ak_event_id`].
+    pub ak_event_id: Option<u32>,
     pub event_name: Option<String>,
     pub is_echo: bool,
     pub priority: u8,
@@ -925,6 +929,7 @@ impl DialogQueueState {
             subtitle_text: request.subtitle_text,
             portrait_hint: request.portrait_hint,
             wem_source_id: request.wem_source_id,
+            ak_event_id: request.ak_event_id,
             event_name: request.event_name,
             is_echo: request.is_echo,
             priority: request.priority,
@@ -1958,6 +1963,7 @@ enum DecodeJob {
     DialogLine {
         line_id: u64,
         wem_source_id: Option<u32>,
+        ak_event_id: Option<u32>,
         event_name: Option<String>,
         speaker: String,
         is_echo: bool,
@@ -2051,6 +2057,7 @@ impl AsyncDecodeWorker {
                         DecodeJob::DialogLine {
                             line_id,
                             wem_source_id,
+                            ak_event_id,
                             event_name,
                             speaker,
                             is_echo,
@@ -2060,6 +2067,7 @@ impl AsyncDecodeWorker {
                                 store.as_deref(),
                                 &vo_catalog,
                                 wem_source_id,
+                                ak_event_id,
                                 event_name.as_deref(),
                                 &speaker,
                                 is_echo,
@@ -2149,24 +2157,54 @@ fn decode_dialog_from_sources(
     store: Option<&WwiseAudioStore>,
     vo_catalog: &WwiseVoCatalog,
     wem_source_id: Option<u32>,
+    ak_event_id: Option<u32>,
     event_name: Option<&str>,
     speaker: &str,
     is_echo: bool,
     pick_counter: u64,
     output_sample_rate: u32,
 ) -> (Option<Arc<PcmClip>>, Option<DialogCacheTarget>) {
+    let trimmed_event = event_name.map(str::trim).filter(|ev| !ev.is_empty());
+    let has_explicit_target =
+        wem_source_id.is_some() || ak_event_id.is_some() || trimmed_event.is_some();
+
     if let Some(source_id) = wem_source_id
-        && let Some(clip) = decode_vo_from_sources(store, vo_catalog, source_id, output_sample_rate, is_echo)
+        && let Some(clip) =
+            decode_vo_from_sources(store, vo_catalog, source_id, output_sample_rate, is_echo)
     {
         return (Some(clip), Some(DialogCacheTarget::VoSource(source_id, is_echo)));
     }
-    if let Some(ev) = event_name
-        && !ev.is_empty()
+    if let Some(event_id) = ak_event_id
+        && let Some(res) = decode_first_event_id_source(
+            store,
+            vo_catalog,
+            event_id,
+            is_echo,
+            pick_counter,
+            output_sample_rate,
+        )
     {
-        if let Some(res) = decode_first_event_source(store, vo_catalog, ev, is_echo, pick_counter, output_sample_rate) {
-            return res;
-        }
+        return res;
     }
+    if let Some(ev) = trimmed_event
+        && let Some(res) = decode_first_event_source(
+            store,
+            vo_catalog,
+            ev,
+            is_echo,
+            pick_counter,
+            output_sample_rate,
+        )
+    {
+        return res;
+    }
+    if has_explicit_target {
+        eprintln!(
+            "ow-host audio: explicit dialog VO failed to resolve (speaker={speaker:?}, wem_source_id={wem_source_id:?}, ak_event_id={ak_event_id:?}, event_name={trimmed_event:?}); refusing random-banter fallback"
+        );
+        return (None, None);
+    }
+    // Generic NPC chatter only (when NO wem_source_id, ak_event_id, or event_name was specified).
     let candidates = speaker_vo_event_candidates(speaker);
     if !candidates.is_empty() {
         let start = (pick_counter as usize) % candidates.len();
@@ -2180,6 +2218,57 @@ fn decode_dialog_from_sources(
         }
     }
     (None, None)
+}
+
+fn decode_first_event_id_source(
+    store: Option<&WwiseAudioStore>,
+    vo_catalog: &WwiseVoCatalog,
+    event_id: u32,
+    is_echo: bool,
+    pick_counter: u64,
+    output_sample_rate: u32,
+) -> Option<(Option<Arc<PcmClip>>, Option<DialogCacheTarget>)> {
+    let mut sources: Vec<WwiseSourceRef> = Vec::new();
+    if let Some(s) = store {
+        for layer in s.resolve_event_action_layers_by_id(event_id, &[SWITCH_FIRST_PERSON]) {
+            if !layer.is_empty() {
+                let start = (pick_counter as usize) % layer.len();
+                for offset in 0..layer.len() {
+                    sources.push(layer[(start + offset) % layer.len()]);
+                }
+                break;
+            }
+        }
+        if sources.is_empty() {
+            let by_id = s.resolve_event_by_id_with_switches(event_id, &[SWITCH_FIRST_PERSON]);
+            if !by_id.is_empty() {
+                let start = (pick_counter as usize) % by_id.len();
+                for offset in 0..by_id.len() {
+                    sources.push(by_id[(start + offset) % by_id.len()]);
+                }
+            }
+        }
+    }
+    if sources.is_empty() && !vo_catalog.is_empty() {
+        let vo_sources = vo_catalog.resolve_event_by_id(event_id);
+        if !vo_sources.is_empty() {
+            let start = (pick_counter as usize) % vo_sources.len();
+            for offset in 0..vo_sources.len() {
+                sources.push(vo_sources[(start + offset) % vo_sources.len()]);
+            }
+        }
+    }
+    for src in sources {
+        if let Some(clip) = decode_clip_from_sources(store, vo_catalog, src, output_sample_rate, is_echo) {
+            let target = if is_echo {
+                DialogCacheTarget::VoSource(src.source_id, true)
+            } else {
+                DialogCacheTarget::Clip(src)
+            };
+            return Some((Some(clip), Some(target)));
+        }
+    }
+    None
 }
 
 fn decode_first_event_source(
@@ -2891,6 +2980,7 @@ impl AudioEngine {
             let has_sources = self.store.is_some() || !self.vo_catalog.is_empty();
             let line_id = request.line_id;
             let wem_source_id = request.wem_source_id;
+            let ak_event_id = request.ak_event_id;
             let event_name = request.event_name.clone();
             let speaker = request.speaker.clone();
             let is_echo = request.is_echo;
@@ -2904,6 +2994,7 @@ impl AudioEngine {
                     DecodeJob::DialogLine {
                         line_id,
                         wem_source_id,
+                        ak_event_id,
                         event_name,
                         speaker,
                         is_echo,
@@ -4094,7 +4185,23 @@ impl AudioEngine {
         {
             return Some(Arc::clone(clip));
         }
-        if let Some(event_name) = request.event_name.as_deref()
+        if let Some(event_id) = request.ak_event_id
+            && let Some(store) = self.store.as_deref()
+        {
+            for layer in store.resolve_event_action_layers_by_id(event_id, &[SWITCH_FIRST_PERSON]) {
+                for src in layer {
+                    if let Some(clip) = self.vo_clip_cache.get(&(src.source_id, request.is_echo)) {
+                        return Some(Arc::clone(clip));
+                    }
+                    if !request.is_echo
+                        && let Some(clip) = self.clip_cache.get(&src)
+                    {
+                        return Some(Arc::clone(clip));
+                    }
+                }
+            }
+        }
+        if let Some(event_name) = request.event_name.as_deref().map(str::trim)
             && !event_name.is_empty()
         {
             if let Some(sw_key) = SwitchKey::from_slice(&[SWITCH_FIRST_PERSON])
@@ -4153,14 +4260,39 @@ impl AudioEngine {
     }
 
     fn resolve_dialog_clip(&mut self, request: &DialogLineRequest) -> Option<Arc<PcmClip>> {
+        let trimmed_event = request.event_name.as_deref().map(str::trim).filter(|ev| !ev.is_empty());
+        let has_explicit_target =
+            request.wem_source_id.is_some() || request.ak_event_id.is_some() || trimmed_event.is_some();
+
         if let Some(source_id) = request.wem_source_id
             && let Some(clip) = self.load_or_decode_vo_by_source_id(source_id, request.is_echo)
         {
             return Some(clip);
         }
-        if let Some(event_name) = request.event_name.as_deref()
-            && !event_name.is_empty()
-        {
+        if let Some(event_id) = request.ak_event_id {
+            let pick = self.pick_counter;
+            self.pick_counter = self.pick_counter.wrapping_add(1);
+            if let Some((Some(clip), target)) = decode_first_event_id_source(
+                self.store.as_deref(),
+                &self.vo_catalog,
+                event_id,
+                request.is_echo,
+                pick,
+                self.output_sample_rate,
+            ) {
+                match target {
+                    Some(DialogCacheTarget::VoSource(sid, echo)) => {
+                        let _ = self.insert_vo_clip_cache((sid, echo), Arc::clone(&clip));
+                    }
+                    Some(DialogCacheTarget::Clip(src)) => {
+                        let _ = self.insert_clip_cache(src, Arc::clone(&clip));
+                    }
+                    None => {}
+                }
+                return Some(clip);
+            }
+        }
+        if let Some(event_name) = trimmed_event {
             if let Some(clip) = self.resolve_and_decode_next_layers(event_name, &[SWITCH_FIRST_PERSON]).into_iter().next() {
                 if request.is_echo {
                     return Some(Arc::new(apply_echo_radio_filter(&clip)));
@@ -4182,9 +4314,14 @@ impl AudioEngine {
                 }
             }
         }
-        // Fallback: when a story/campaign DialogLineRequest omits an explicit Wwise event or
-        // source ID, resolve a speaker-matched localized BL2 voice-over event (round-robin
-        // across real Wwise VO pools so characters like Claptrap audibly speak).
+        if has_explicit_target {
+            eprintln!(
+                "ow-host audio: explicit dialog VO failed to resolve (speaker={:?}, wem_source_id={:?}, ak_event_id={:?}, event_name={:?}); refusing random-banter fallback",
+                request.speaker, request.wem_source_id, request.ak_event_id, trimmed_event
+            );
+            return None;
+        }
+        // Generic NPC chatter only (when NO wem_source_id, ak_event_id, or event_name was specified).
         let candidates = speaker_vo_event_candidates(&request.speaker);
         if !candidates.is_empty() {
             let start = (self.pick_counter as usize) % candidates.len();
@@ -4771,6 +4908,7 @@ mod dialog_tests {
             subtitle_text: format!("Synthetic line {line_id}"),
             portrait_hint: Some(speaker.to_string()),
             wem_source_id: None,
+            ak_event_id: None,
             event_name: None,
             is_echo,
             priority,
@@ -6204,5 +6342,140 @@ mod p5_13_audio_tests {
             "P5-13 REAL BL2 GLACIAL EYE-RIP, LOOT & COMBAT WWISE VERIFICATION: {verified_p513}/{} CUES PASSED",
             PlayAudioCue::ALL_P5_13.len()
         );
+    }
+
+    #[test]
+    fn explicit_dialog_event_never_falls_back_to_random_banter_sync_and_async() {
+        let dir = std::env::temp_dir().join(format!(
+            "ow-host-phase1a-no-banter-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let cooked = dir.join("WillowGame").join("CookedPCConsole");
+        fs::create_dir_all(&cooked).unwrap();
+
+        // Populate ONLY generic Claptrap banter (`Play_VOCT_Claptrap_Quest_New`) plus one real
+        // story event stored under `_live_`.
+        let banter_pcm: Vec<i16> = (0..4_800).map(|i| if (i / 12) % 2 == 0 { 9_000 } else { -9_000 }).collect();
+        let story_pcm: Vec<i16> = (0..9_600).map(|i| if (i / 24) % 2 == 0 { 14_000 } else { -14_000 }).collect();
+        let pck = build_synth_pck(&[
+            ("Play_VOCT_Claptrap_Quest_New", &banter_pcm),
+            ("Play_vo_ep2_pt1_07d_live_claptrap", &story_pcm),
+        ]);
+        fs::write(cooked.join("Audio_Banks.pck"), pck).unwrap();
+
+        // 1. Synchronous decode: missing explicit event for Claptrap MUST NOT play banter!
+        let mut sync_engine = AudioEngine::new_headless(Some(&cooked), 48_000);
+        let missing_req = DialogLineRequest {
+            line_id: 1,
+            speaker: "Claptrap".to_string(),
+            subtitle_text: "Synthetic missing story line".to_string(),
+            portrait_hint: Some("Claptrap".to_string()),
+            wem_source_id: None,
+            ak_event_id: None,
+            event_name: Some("Ak_Play_VO_Ep2_Pt1_999_EchoX_Claptrap".to_string()),
+            is_echo: false,
+            priority: 90,
+            fallback_duration_sec: 2.5,
+        };
+        assert_eq!(sync_engine.enqueue_dialog(missing_req), DialogEnqueueOutcome::StartedImmediately);
+        assert!(
+            !sync_engine.active_dialog().expect("active").has_audio,
+            "unresolvable explicit event_name must NEVER silently fall back to Claptrap banter (sync)"
+        );
+
+        // Missing explicit ak_event_id MUST NOT play banter either!
+        let missing_id_req = DialogLineRequest {
+            line_id: 2,
+            speaker: "Claptrap".to_string(),
+            subtitle_text: "Synthetic missing ShortId".to_string(),
+            portrait_hint: Some("Claptrap".to_string()),
+            wem_source_id: None,
+            ak_event_id: Some(0xDEAD_BEEF),
+            event_name: None,
+            is_echo: false,
+            priority: 95,
+            fallback_duration_sec: 2.0,
+        };
+        assert!(matches!(
+            sync_engine.enqueue_dialog(missing_id_req),
+            DialogEnqueueOutcome::Preempted { .. }
+        ));
+        assert!(
+            !sync_engine.active_dialog().expect("active").has_audio,
+            "unresolvable explicit ak_event_id must NEVER fall back to Claptrap banter"
+        );
+
+        // 2. Delivery-tag match (`_EchoX_` -> `_live_`) AND exact `ak_event_id` BOTH resolve real PCM!
+        let delivery_req = DialogLineRequest {
+            line_id: 3,
+            speaker: "Claptrap".to_string(),
+            subtitle_text: "Synthetic delivery tag line".to_string(),
+            portrait_hint: Some("Claptrap".to_string()),
+            wem_source_id: None,
+            ak_event_id: None,
+            event_name: Some("Ak_Play_VO_Ep2_Pt1_07d_EchoX_Claptrap".to_string()),
+            is_echo: false,
+            priority: 96,
+            fallback_duration_sec: 2.0,
+        };
+        let _ = sync_engine.enqueue_dialog(delivery_req);
+        let active_delivery = sync_engine.active_dialog().expect("active delivery line");
+        assert!(active_delivery.has_audio, "_EchoX_ must resolve to cooked _live_ event");
+        assert!(
+            (active_delivery.total_duration_sec - 0.20).abs() < 0.03,
+            "expected 0.20s story clip (not 0.10s banter), got {}",
+            active_delivery.total_duration_sec
+        );
+
+        let short_id = ow_assets::wwise::fnv1_32("Play_vo_ep2_pt1_07d_live_claptrap");
+        let short_id_req = DialogLineRequest {
+            line_id: 4,
+            speaker: "Claptrap".to_string(),
+            subtitle_text: "Synthetic ShortId line".to_string(),
+            portrait_hint: Some("Claptrap".to_string()),
+            wem_source_id: None,
+            ak_event_id: Some(short_id),
+            event_name: None,
+            is_echo: false,
+            priority: 97,
+            fallback_duration_sec: 2.0,
+        };
+        let _ = sync_engine.enqueue_dialog(short_id_req);
+        let active_id = sync_engine.active_dialog().expect("active ShortId line");
+        assert!(active_id.has_audio, "exact ak_event_id must resolve directly to real .wem clip");
+        assert_eq!(active_id.ak_event_id, Some(short_id));
+        assert!((active_id.total_duration_sec - 0.20).abs() < 0.03);
+
+        // 3. Asynchronous decode worker: missing explicit event MUST NOT play banter!
+        let mut async_engine = AudioEngine::new_headless(Some(&cooked), 48_000).with_async_decode(true);
+        let missing_async = DialogLineRequest {
+            line_id: 10,
+            speaker: "Claptrap".to_string(),
+            subtitle_text: "Synthetic missing async line".to_string(),
+            portrait_hint: Some("Claptrap".to_string()),
+            wem_source_id: None,
+            ak_event_id: None,
+            event_name: Some("Ak_Play_VO_Ep2_Pt1_998_EchoX_Claptrap".to_string()),
+            is_echo: false,
+            priority: 90,
+            fallback_duration_sec: 2.5,
+        };
+        assert_eq!(async_engine.enqueue_dialog(missing_async), DialogEnqueueOutcome::StartedImmediately);
+        for _ in 0..50 {
+            let _ = async_engine.tick_dialog(0.005);
+            if !async_engine.has_pending_dialog_audio() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!async_engine.has_pending_dialog_audio());
+        assert!(
+            !async_engine.active_dialog().expect("active async").has_audio,
+            "unresolvable explicit event_name must NEVER silently fall back to Claptrap banter (async)"
+        );
+        drop(async_engine);
+        drop(sync_engine);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

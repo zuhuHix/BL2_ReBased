@@ -5184,6 +5184,7 @@ mod p5_13_cues_tests {
             subtitle_text: "Synthetic panic line".to_string(),
             portrait_hint: Some("Claptrap".to_string()),
             wem_source_id: None,
+            ak_event_id: None,
             event_name: Some(EYE_RIP_VO_CLAPTRAP_PANIC.to_string()),
             is_echo: false,
             priority: 96,

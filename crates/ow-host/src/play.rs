@@ -2323,10 +2323,14 @@ impl PlayWorld {
             } else {
                 reading_dur
             };
-            // Preempt active subtitle when a new live story VO line triggers so captions
-            // stay 1:1 synced with VoiceOverBus instead of stalling on earlier beats.
-            self.dialog_subtitle_queue.clear();
-            self.set_dialog_subtitle(&dialog.speaker, trimmed, dur);
+            // Enqueue cleanly in FIFO order for headless/no-audio fallback without clobbering
+            // multi-line bursts (when audio is attached, `VoiceOverBus` is the sole authority).
+            if self.dialog_subtitle.is_none() {
+                self.set_dialog_subtitle(&dialog.speaker, trimmed, dur);
+            } else {
+                self.dialog_subtitle_queue
+                    .push_back((dialog.speaker.clone(), trimmed.to_string(), dur));
+            }
         }
         accum.world_discovery = frame_out.world_discovery;
         accum.echo_caller = frame_out.echo_caller;
