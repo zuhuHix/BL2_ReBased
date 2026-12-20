@@ -472,7 +472,11 @@ impl BinkAudioHandle {
             .stderr(Stdio::null());
 
         let mut child = cmd.spawn().ok()?;
-        let stdout = child.stdout.take()?;
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        };
 
         let ring = Arc::new((Mutex::new(AudioRing::new()), Condvar::new()));
         let child_slot = Arc::new(Mutex::new(Some(child)));
@@ -486,16 +490,20 @@ impl BinkAudioHandle {
         let reader_ring = Arc::clone(&ring);
         let reader_child = Arc::clone(&child_slot);
         let reader_stopped = Arc::clone(&stopped);
-        let reader = thread::Builder::new()
+        let Ok(reader) = thread::Builder::new()
             .name("ow-bink-audio".to_string())
             .spawn(move || {
                 audio_reader_loop(stdout, reader_ring, reader_child, reader_stopped);
             })
-            .ok()?;
+        else {
+            stopped.store(true, Ordering::Release);
+            kill_and_reap_child(&child_slot);
+            return None;
+        };
 
         let cb_ring = Arc::clone(&ring);
         let cb_stopped = Arc::clone(&stopped);
-        let stream = build_cpal_audio_stream(
+        let Some(stream) = build_cpal_audio_stream(
             &device,
             stream_config,
             sample_format,
@@ -504,7 +512,17 @@ impl BinkAudioHandle {
             vol,
             cb_ring,
             cb_stopped,
-        )?;
+        ) else {
+            let mut handle = Self {
+                ring,
+                child: child_slot,
+                reader: Some(reader),
+                stream: None,
+                stopped,
+            };
+            handle.stop();
+            return None;
+        };
         if stream.play().is_err() {
             let mut handle = Self {
                 ring,
@@ -1130,7 +1148,7 @@ impl BinkVideoPlayer {
         }
 
         self.elapsed_sec = elapsed;
-        let target_frame_num = (elapsed * fps).floor().max(0.0) as u64 + 1;
+        let target_frame_num = ((elapsed * fps).floor().max(0.0) as u64).saturating_add(1);
         let mut popped_any = false;
         while self.frames_presented < target_frame_num {
             let Some(next) = guard.frames.pop_front() else {

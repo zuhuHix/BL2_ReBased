@@ -3250,7 +3250,7 @@ impl RefShaderCacheIndex {
                 "unreasonable ShaderTypeCRCMap count: {num_shader_types}"
             )));
         }
-        let mut shader_type_crcs = Vec::with_capacity(num_shader_types);
+        let mut shader_type_crcs = Vec::with_capacity(num_shader_types.min(4096));
         for _ in 0..num_shader_types {
             let name = r.fname(&pkg.names)?;
             let crc = r.u32()?;
@@ -3263,7 +3263,7 @@ impl RefShaderCacheIndex {
                 "unreasonable Shaders count: {num_shaders}"
             )));
         }
-        let mut shaders = Vec::with_capacity(num_shaders);
+        let mut shaders = Vec::with_capacity(num_shaders.min(4096));
         let mut shader_by_id = BTreeMap::new();
         for _ in 0..num_shaders {
             let shader_type = r.fname(&pkg.names)?;
@@ -3538,6 +3538,17 @@ pub struct GlobalShaderCache {
 impl GlobalShaderCache {
     /// Reads and parses `GlobalShaderCache-PC-D3D-SM3.bin` from disk.
     pub fn load_file(path: &Path) -> Result<Self, Sm3Error> {
+        const MAX_GLOBAL_SHADER_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+        let meta = std::fs::metadata(path).map_err(|e| {
+            Sm3Error::CacheFormat(format!("failed to stat {}: {e}", path.display()))
+        })?;
+        if !meta.is_file() || meta.len() > MAX_GLOBAL_SHADER_CACHE_BYTES {
+            return Err(Sm3Error::CacheFormat(format!(
+                "refusing GlobalShaderCache {} ({} bytes exceeds cap)",
+                path.display(),
+                meta.len()
+            )));
+        }
         let raw = std::fs::read(path)
             .map_err(|e| Sm3Error::CacheFormat(format!("failed to read {}: {e}", path.display())))?;
         Self::parse(&raw)
@@ -4074,7 +4085,15 @@ impl Sm3DiskCache {
 
     /// Loads a cached [`CompiledSm3Shader`] if present and valid.
     pub fn load(&self, key: u64) -> Option<CompiledSm3Shader> {
-        let raw = std::fs::read(self.entry_path(key)).ok()?;
+        let path = self.entry_path(key);
+        let meta = std::fs::metadata(&path).ok()?;
+        if !meta.is_file()
+            || meta.len() < 16
+            || meta.len() > MAX_DISK_CACHE_BLOB_BYTES as u64
+        {
+            return None;
+        }
+        let raw = std::fs::read(&path).ok()?;
         decode_compiled_shader_blob(&raw)
     }
 

@@ -304,7 +304,7 @@ impl VectorFontFace {
         let Some(glyph) = self.lookup(ch) else {
             return;
         };
-        if glyph.segments.is_empty() {
+        if canvas_w == 0 || canvas_h == 0 || glyph.segments.is_empty() {
             return;
         }
 
