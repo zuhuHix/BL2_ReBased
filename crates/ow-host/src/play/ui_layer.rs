@@ -2308,6 +2308,10 @@ pub struct WindowedUiLayer {
     last_front_end_state: Option<FrontEndMenuState>,
     front_end_open: bool,
     hide_hip_crosshair: bool,
+    /// Gates `Bl2HudDriver::set_mission_tracker_unlocked` so pre-ECHO opening suppresses
+    /// `p1.MissionNotifications` while non-opening maps keep it unlocked (Wave 7 W7-4/W7-6;
+    /// **UNVERIFIED** live).
+    mission_tracker_unlocked: bool,
     /// Live ADS blend (`0.0..=1.0`), scoped-optic flag, and sprint flag synced into
     /// [`Bl2HudDriver::set_ads_crosshair_state`] (`ORACLE-LIVE-1` `weapon_ads_rig.json`).
     ads_blend: f32,
@@ -2429,6 +2433,7 @@ impl WindowedUiLayer {
             last_front_end_state: None,
             front_end_open: false,
             hide_hip_crosshair: false,
+            mission_tracker_unlocked: true,
             ads_blend: 0.0,
             ads_scoped: false,
             player_sprinting: false,
@@ -2773,6 +2778,18 @@ impl WindowedUiLayer {
         if self.hide_hip_crosshair != hide {
             self.hide_hip_crosshair = hide;
             self.hud_cache.cadence.invalidate();
+        }
+    }
+
+    /// Forwards top-right mission tracker unlock gating (`p1.MissionNotifications`) into
+    /// [`Bl2HudDriver::set_mission_tracker_unlocked`] (Wave 7 W7-4/W7-6; **UNVERIFIED** live).
+    pub fn set_mission_tracker_unlocked(&mut self, unlocked: bool) {
+        if self.mission_tracker_unlocked != unlocked {
+            self.mission_tracker_unlocked = unlocked;
+            self.hud_cache.cadence.invalidate();
+        }
+        if let Some(driver) = self.bl2_hud.as_mut() {
+            driver.set_mission_tracker_unlocked(unlocked);
         }
     }
 
@@ -6009,6 +6026,7 @@ impl WindowedUiLayer {
                     self.player_sprinting,
                 );
                 driver.set_hip_crosshair_hidden(self.hide_hip_crosshair);
+                driver.set_mission_tracker_unlocked(self.mission_tracker_unlocked);
                 if let Err(e) = driver.sync_after_advance(player, state, advance_dt) {
                     self.last_error.get_or_insert_with(|| e.to_string());
                 }

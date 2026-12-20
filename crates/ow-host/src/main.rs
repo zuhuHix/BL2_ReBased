@@ -436,13 +436,16 @@ fn main() -> ExitCode {
         }
     }
     let explicit_map = raw.iter().any(|a| a == "--map");
-    let command = match args::parse(&raw) {
-        Ok(command) => command,
+    let parsed = match args::parse_full(&raw) {
+        Ok(parsed) => parsed,
         Err(reason) => {
             eprintln!("ow-host: {reason}\n{}\n{CLASSIC_RESPAWN_USAGE_NOTE}", args::USAGE);
             return ExitCode::from(2);
         }
     };
+    let live_tune_path = parsed.live_tune.clone();
+    let camera_override = parsed.effective_camera_deg();
+    let command = parsed.command;
     if classic_respawn && !matches!(command, Command::Play { .. } | Command::PlayHeadless { .. }) {
         eprintln!(
             "ow-host: --classic-respawn is only valid with --play or --play-script\n{}\n{CLASSIC_RESPAWN_USAGE_NOTE}",
@@ -475,6 +478,7 @@ fn main() -> ExitCode {
                 RunOptions { frames, vsync, time_limit: time_limit.map(|s| Duration::from_secs(u64::from(s))) },
                 size,
                 screenshot,
+                camera_override,
             ),
             Err(code) => code,
         },
@@ -518,6 +522,8 @@ fn main() -> ExitCode {
                     fov_deg,
                     respawn_speed_mode,
                     skip_intro,
+                    live_tune: live_tune_path,
+                    camera: camera_override,
                     startup_wall_t0: process_start_t0,
                 }),
                 save_slot,
@@ -646,6 +652,7 @@ fn scene_window(
     options: RunOptions,
     size: Option<(u32, u32)>,
     screenshot: Option<PathBuf>,
+    camera_override: Option<[f32; 6]>,
 ) -> ExitCode {
     let Ok(install) = ow_host::find_install(game) else {
         return ExitCode::from(1);
@@ -887,17 +894,31 @@ fn scene_window(
         s.blended_skipped
     );
     let start = scene.player_starts.values().next();
-    let camera = match start {
-        Some(p) => {
-            let [x, y, z] = p.pose.location;
-            FlyCamera::at([x, y, z + EYE_HEIGHT], p.pose.rotation)
+    let camera = if let Some([x, y, z, pitch_deg, yaw_deg, roll_deg]) = camera_override {
+        let rot = ow_host::play::rotator_from_deg(pitch_deg, yaw_deg, roll_deg);
+        println!(
+            "camera at --camera override xyz=({}, {}, {}) rot_deg=({}, {}, {})",
+            ow_core::fmt::fmt_f(f64::from(x), 2),
+            ow_core::fmt::fmt_f(f64::from(y), 2),
+            ow_core::fmt::fmt_f(f64::from(z), 2),
+            ow_core::fmt::fmt_f(f64::from(pitch_deg), 2),
+            ow_core::fmt::fmt_f(f64::from(yaw_deg), 2),
+            ow_core::fmt::fmt_f(f64::from(roll_deg), 2),
+        );
+        FlyCamera::at([x, y, z], rot)
+    } else {
+        match start {
+            Some(p) => {
+                let [x, y, z] = p.pose.location;
+                println!("camera at player start {} (+{} uu)", p.path, EYE_HEIGHT);
+                FlyCamera::at([x, y, z + EYE_HEIGHT], p.pose.rotation)
+            }
+            None => {
+                println!("no player start: camera at the origin");
+                FlyCamera::at([0.0; 3], Default::default())
+            }
         }
-        None => FlyCamera::at([0.0; 3], Default::default()),
     };
-    match start {
-        Some(p) => println!("camera at player start {} (+{} uu)", p.path, EYE_HEIGHT),
-        None => println!("no player start: camera at the origin"),
-    }
     let dynamic_lights = lights.dynamic_lights;
     // The texture sources share the scene and store via Rc, decoding one texture at a time while the renderer uploads:
     // `gpu_source` preserves raw BC1/BC3 blocks for GPU-native upload; `source` serves RGBA8 for terrain & BSP.
@@ -1187,6 +1208,11 @@ struct PlayWindow {
     respawn_speed_mode: ow_host::down::RespawnSpeedMode,
     /// Skip Borderlands 2's startup intro sequence (`--skip-intro`; Wave 6 W6-1 / W6-9).
     skip_intro: bool,
+    /// Optional `--live-tune` / `--live-tune-file` JSON hot-reload path (Wave 7 W7-5 / W7-6; **UNVERIFIED**).
+    live_tune: Option<PathBuf>,
+    /// Optional exact `[x, y, z, pitch_deg, yaw_deg, roll_deg]` spawn pose from `--camera` / `--camera-u16`
+    /// (Wave 7 W7-5 / W7-6; **UNVERIFIED**).
+    camera: Option<[f32; 6]>,
     /// Process-entry `Instant` for `OPENWILLOW_PROFILE_STARTUP=1` Frame 1 wall-clock reporting.
     startup_wall_t0: Instant,
 }
@@ -2668,6 +2694,10 @@ fn run_persistent_windowed_play(
             let is_sanctuary_map =
                 map.eq_ignore_ascii_case("Sanctuary_P") || map.eq_ignore_ascii_case("SanctuaryAir_P");
 
+            let mut window_for_hop = window.clone();
+            if hop_index > 0 {
+                window_for_hop.camera = None;
+            }
             let req = WindowedPlayLoadReq {
                 install: install.clone(),
                 map: map.clone(),
@@ -2680,7 +2710,7 @@ fn run_persistent_windowed_play(
                 parsed_weapon_spec: parsed_weapon_spec.clone(),
                 on_world,
                 ui_movies: ui_movies.clone(),
-                window: window.clone(),
+                window: window_for_hop.clone(),
                 save_slot,
                 front_end,
                 carryover_save: carryover,
@@ -2709,7 +2739,7 @@ fn run_persistent_windowed_play(
                 attached: Rc::clone(&attached),
             });
 
-            let window_for_build = window.clone();
+            let window_for_build = window_for_hop;
             let pending = app::spawn_loading_session(
                 progress,
                 move |prog| prepare_windowed_play_map(req, Some(&prog)).map_err(|(_, msg)| msg),
@@ -6089,6 +6119,7 @@ fn assemble_windowed_play_session(
     drawer = drawer
         .with_audio(audio)
         .with_action_bridge(action_bridge.clone())
+        .with_live_tune(window.live_tune.clone())
         .with_startup_wall_t0(window.startup_wall_t0);
 
     let mut sim = PlayWorld::new(collision_world, mover, None, stats)
@@ -6210,6 +6241,19 @@ fn assemble_windowed_play_session(
         sim = sim.with_gameplay_world(Box::new(link) as Box<dyn GameplayStep>);
     } else if let Some(rx) = pending_gameplay_rx {
         sim = sim.with_pending_gameplay_world(rx);
+    }
+    if let Some(cam_pose) = window.camera
+        && sim.apply_camera_pose_deg(cam_pose)
+    {
+        println!(
+            "camera override: xyz=({}, {}, {}) rot_deg=({}, {}, {})",
+            ow_core::fmt::fmt_f(f64::from(cam_pose[0]), 2),
+            ow_core::fmt::fmt_f(f64::from(cam_pose[1]), 2),
+            ow_core::fmt::fmt_f(f64::from(cam_pose[2]), 2),
+            ow_core::fmt::fmt_f(f64::from(cam_pose[3]), 2),
+            ow_core::fmt::fmt_f(f64::from(cam_pose[4]), 2),
+            ow_core::fmt::fmt_f(f64::from(cam_pose[5]), 2),
+        );
     }
     sim.set_native_arms_active(native_arms_active);
     if profile_startup_enabled() {
@@ -6600,6 +6644,8 @@ mod tests {
             fov_deg: 90.0,
             respawn_speed_mode: ow_host::down::RespawnSpeedMode::FastWarp,
             skip_intro: false,
+            live_tune: None,
+            camera: None,
             startup_wall_t0: Instant::now(),
         };
         let screenshot_window = PlayWindow {

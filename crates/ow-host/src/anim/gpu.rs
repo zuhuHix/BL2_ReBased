@@ -618,7 +618,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let frame = build_tangent_frame(unit, in.tangent, front, dp1, dp2, duv1, duv2);
     var shaded_n = unit;
     if (material.flags.y > 0.5 && len > 1e-6) {
-        let z_scale = select(1.0, 0.8, material.mg_flags.x > 0.5);
+        let z_scale = select(0.85, 0.72, material.mg_flags.x > 0.5);
         shaded_n = perturb_with_frame(unit, frame, norm_sample, z_scale);
     }
     var has_eye = false;
@@ -782,11 +782,18 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     // Under strongly blue twilight (`twilight > 0`), lift twilight ambient fill for world story
     // actors after quadratic SkyLight weighting so dark fur and faces read crisply while keeping
     // neutral daylight and shared viewmodels (`twilight == 0`) 100% invariant (UNVERIFIED).
-    let eff_light = mix(
+    let eff_light_raw = mix(
         light,
         (sky_bal * vec3<f32>(0.92, 0.98, 1.12) + sun) * globals.params.x,
         twilight,
     );
+    // Preserve deep hide creases on 3-zone Master_Creature meshes (`masks_horiz`) by tempering
+    // ambient sky fill in dark mask recesses without dimming direct sunlight (`UNVERIFIED`).
+    let creature_low_mask = clamp(light_mask.g * material.mg_sh_a.w, 0.0, 1.0);
+    let is_creature_masks = material.mg_flags.x > 0.5 && material.mg_flags.y > 0.5 && masks_horiz;
+    let crevice_ambient = select(1.0, mix(1.0, 0.78, creature_low_mask), is_creature_masks);
+    let sun_exposed = sun * globals.params.x;
+    let eff_light = max(eff_light_raw - sun_exposed, vec3<f32>(0.0)) * crevice_ambient + sun_exposed;
 
     // Compiled BL2 `FGPUSkinVertexFactory` Phong specular (`R.L`) + bevel/silhouette ink contours (UNVERIFIED).
     // `RimShader_Color` Fresnel rim lighting is removed on skinned actors (zero compiled BL2 shaders bind it).
@@ -839,12 +846,13 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 let spec_tint = mix(vec3<f32>(1.0), metal_tint, metal_w * rcs_m * 0.65);
 
                 let base_pow = clamp(material.mg_sh_c.w, 4.0, 96.0);
-                let spec_pow = select(base_pow, clamp(base_pow * (0.85 + 0.55 * light_mask.r), 6.0, 112.0), use_masks);
+                let spec_pow = select(base_pow, clamp(base_pow * (0.85 + 0.85 * light_mask.r), 6.0, 112.0), use_masks);
                 let refl_balance = select(0.90, 0.55, use_reflect);
-                let mg_spec_factor = spec_intensity * refl_balance * mix(0.65, 1.20, fresnel) * ao_spec;
+                let highlight_pop = select(1.0, mix(0.82, 1.25, light_mask.r), use_masks && masks_horiz);
+                let mg_spec_factor = spec_intensity * refl_balance * mix(0.65, 1.20, fresnel) * ao_spec * highlight_pop;
                 var sun_spec = 0.0;
                 if (rdotl > 1e-6 && sun_vis > 0.0) {
-                    sun_spec = pow(rdotl, spec_pow) * sun_vis * mg_spec_factor;
+                    sun_spec = pow(max(rdotl, 1e-6), spec_pow) * sun_vis * mg_spec_factor;
                 }
                 let sky_refl_up = smoothstep(-0.05, 0.85, r_world.z);
                 let sky_sheen_scale = select(0.16, 0.09, use_reflect) * sky_refl_up * fresnel * metal_w * ao_spec;
@@ -879,7 +887,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 let std_spec_factor = spec_intensity * mix(0.55, 1.25, fresnel);
                 var sun_spec = 0.0;
                 if (rdotl > 1e-6 && sun_vis > 0.0) {
-                    sun_spec = pow(rdotl, spec_pow) * sun_vis * std_spec_factor;
+                    sun_spec = pow(max(rdotl, 1e-6), spec_pow) * sun_vis * std_spec_factor;
                 }
                 let sky_refl_up = smoothstep(0.0, 0.90, r_world.z);
                 let sky_sheen = sky_refl_up * fresnel * metallic * 0.14;
@@ -1000,7 +1008,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                             let falloff = clamp(dl.cone_params.y, 0.25, 16.0);
                             var atten = 0.0;
                             if (base_atten > 1e-6) {
-                                atten = pow(base_atten, falloff) * spot_atten;
+                                atten = pow(max(base_atten, 1e-6), falloff) * spot_atten;
                             }
                             if (atten > 0.0) {
                                 let dl_rgb = max(dl.color_kind.rgb, vec3<f32>(0.0));
@@ -1014,7 +1022,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                                     let dl_vis = smoothstep(0.0, 0.12, ndotl);
                                     let dl_rdotl = max(dot(r_world, l_dir), 0.0);
                                     if (dl_rdotl > 1e-6 && dl_vis > 0.0) {
-                                        let spec_contrib = dl_rgb * (pow(dl_rdotl, dyn_spec_pow) * dl_vis * atten);
+                                        let spec_contrib = dl_rgb * (pow(max(dl_rdotl, 1e-6), dyn_spec_pow) * dl_vis * atten);
                                         if (is_static_baked) {
                                             static_spec_sum = static_spec_sum + spec_contrib;
                                         } else {
@@ -1071,8 +1079,8 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 let raw_mg_emis = max(material.emissive_and_clip.rgb * norm_sample.b * emis_scale, vec3<f32>(0.0));
                 let boosted = raw_mg_emis * 1.25;
                 let peak_e = max(boosted.r, max(boosted.g, boosted.b));
-                if (peak_e > 1.8) {
-                    emis_rgb = boosted * ((1.8 + (peak_e - 1.8) * 0.35) / peak_e);
+                if (peak_e > 2.0) {
+                    emis_rgb = boosted * (min(2.0 + (peak_e - 2.0) * 0.42, 8.0) / peak_e);
                 } else {
                     emis_rgb = boosted;
                 }
@@ -1082,8 +1090,8 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             let raw_emis = max(emis_tex * material.emissive_and_clip.rgb * emis_scale, vec3<f32>(0.0));
             let boosted = raw_emis * 1.15;
             let peak_e = max(boosted.r, max(boosted.g, boosted.b));
-            if (peak_e > 1.4) {
-                emis_rgb = boosted * ((1.4 + (peak_e - 1.4) * 0.35) / peak_e);
+            if (peak_e > 1.6) {
+                emis_rgb = boosted * (min(1.6 + (peak_e - 1.6) * 0.42, 8.0) / peak_e);
             } else {
                 emis_rgb = boosted;
             }
@@ -5150,8 +5158,8 @@ pub(crate) mod sky_balance_tests {
         assert!(
             SHADER.contains("let r_spec = reflect(-v_dir, shaded_n);")
                 && SHADER.contains("rdotl = max(dot(r_spec, sun_u), 0.0);")
-                && SHADER.contains("pow(rdotl, spec_pow)"),
-            "skinned fragment shader must use Phong R.L specular"
+                && SHADER.contains("pow(max(rdotl, 1e-6), spec_pow)"),
+            "skinned fragment shader must use Phong R.L specular with max(..., 1e-6) pow() guard"
         );
         assert!(
             !SHADER.contains("globals.rim_color"),
@@ -6889,14 +6897,24 @@ mod template_cull_lod_batch_tests {
                 && SHADER.contains("if (dl_rdotl > 1e-6 && dl_vis > 0.0)"),
             "every remaining runtime pow() in SHADER must be strictly guarded by > 1e-6"
         );
-        // Count non-comment `pow(` calls in SHADER: only 4 guarded runtime pows should remain
-        // (Master_Gun sun spec, standard sun spec, dynamic light falloff, dynamic light spec).
+        // Count non-comment `pow(` calls in SHADER: only 4 strictly guarded `pow(max(..., 1e-6), ...)`
+        // runtime pows should remain (Master_Gun sun spec, standard sun spec, dynamic light falloff,
+        // dynamic light spec).
         let pow_calls = SHADER
             .lines()
             .filter(|l| !l.trim_start().starts_with("//"))
             .map(|l| l.matches("pow(").count())
             .sum::<usize>();
+        let guarded_pow_calls = SHADER
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .map(|l| l.matches("pow(max(").count())
+            .sum::<usize>();
         assert_eq!(pow_calls, 4, "expected exactly 4 strictly guarded pow() calls in SHADER");
+        assert_eq!(
+            guarded_pow_calls, pow_calls,
+            "every runtime pow() in SHADER must guard its base with max(..., 1e-6)"
+        );
 
         // Direct specular soft-knee highlight shoulder above 0.85 linear preserves paint tint.
         assert!(
@@ -6939,5 +6957,207 @@ mod template_cull_lod_batch_tests {
         );
         let daylight = compress_fog([0.75, 0.78, 0.82], 0.0);
         assert_eq!(daylight, [0.75, 0.78, 0.82]);
+    }
+
+    #[test]
+    fn w7_3_skinned_hdr_emissive_specular_contrast_and_guarded_pow_gpu() {
+        use ow_assets::skeletal::{Bone, BoneTransform, Influence, SkeletalMesh, SkinSection, SkinVertex};
+        use ow_core::units::Rotator;
+
+        // 1. Static WGSL audit: every runtime `pow(` base in `SHADER` must be guarded by `max(..., 1e-6)`.
+        for line in SHADER.lines() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("//") || !trimmed.contains("pow(") {
+                continue;
+            }
+            assert!(
+                trimmed.contains("pow(max(") && trimmed.contains("1e-6)"),
+                "unguarded WGSL pow() found in anim/gpu.rs SHADER: {trimmed}"
+            );
+        }
+
+        let Some((device, queue, errors)) = super::tests::headless() else {
+            return;
+        };
+        let shared = Arc::new(SkinnedSharedPipelines::new(&device, crate::render::SCENE_HDR_FORMAT));
+        let width = 32u32;
+        let height = 32u32;
+        let cam_pos = [-80.0, 0.0, 0.0];
+        let vp = crate::camera::FlyCamera::at(cam_pos, Rotator::default())
+            .view_projection(width, height)
+            .unwrap();
+
+        let quad = SkeletalMesh::new(
+            vec![Bone::new("Root", None, BoneTransform::IDENTITY)],
+            vec![
+                SkinVertex::new([0.0, -24.0, -24.0], [0.0, 1.0], 0, vec![Influence::new(0, 1.0)]),
+                SkinVertex::new([0.0, 24.0, -24.0], [1.0, 1.0], 1, vec![Influence::new(0, 1.0)]),
+                SkinVertex::new([0.0, 24.0, 24.0], [1.0, 0.0], 2, vec![Influence::new(0, 1.0)]),
+                SkinVertex::new([0.0, -24.0, 24.0], [0.0, 0.0], 3, vec![Influence::new(0, 1.0)]),
+            ],
+            vec![0, 1, 2, 0, 2, 3],
+            vec![SkinSection::new(0, 0, 2)],
+            vec!["Synth.EmissiveBeacon".into()],
+        );
+        let normals = [[-1.0, 0.0, 0.0]; 4];
+
+        let render_center_hdr = |spec: SkinnedMaterialSpec, lighting: &Lighting| -> [f32; 3] {
+            let mut gpu = SkinnedMesh::new_with_shared_pipelines(
+                &device,
+                &queue,
+                Arc::clone(&shared),
+                &quad,
+                Some(&normals),
+                &[spec],
+            )
+            .expect("SkinnedMesh targeting SCENE_HDR_FORMAT");
+            let mut enc = device.create_command_encoder(&Default::default());
+            gpu.skin(&queue, &mut enc, &[Mat4::IDENTITY], &Mat4::IDENTITY).unwrap();
+            let target = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("w7_3 skin hdr target"),
+                size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: crate::render::SCENE_HDR_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = target.create_view(&Default::default());
+            gpu.draw(&device, &queue, &mut enc, &view, (width, height), &vp, lighting);
+            let bytes_per_row = (width * 8).next_multiple_of(256);
+            let staging = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("w7_3 skin hdr readback"),
+                size: u64::from(bytes_per_row * height),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            enc.copy_texture_to_buffer(
+                target.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &staging,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(bytes_per_row),
+                        rows_per_image: Some(height),
+                    },
+                },
+                wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            );
+            queue.submit([enc.finish()]);
+            let slice = staging.slice(..);
+            slice.map_async(wgpu::MapMode::Read, |_| {});
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            let f16_to_f32 = |lo: u8, hi: u8| -> f32 {
+                let bits = u16::from_le_bytes([lo, hi]);
+                let sign = u32::from(bits >> 15) << 31;
+                let exp = u32::from((bits >> 10) & 0x1f);
+                let frac = u32::from(bits & 0x3ff);
+                let f32_bits = if exp == 0 {
+                    if frac == 0 {
+                        sign
+                    } else {
+                        let mut m = frac;
+                        let mut e = 127i32 - 14;
+                        while (m & 0x400) == 0 {
+                            m <<= 1;
+                            e -= 1;
+                        }
+                        sign | ((e as u32) << 23) | ((m & 0x3ff) << 13)
+                    }
+                } else if exp == 31 {
+                    sign | (0xff << 23) | (frac << 13)
+                } else {
+                    sign | ((exp + 112) << 23) | (frac << 13)
+                };
+                f32::from_bits(f32_bits)
+            };
+            let raw = slice.get_mapped_range().unwrap();
+            let o = ((height / 2) * bytes_per_row + (width / 2) * 8) as usize;
+            let px = [
+                f16_to_f32(raw[o], raw[o + 1]),
+                f16_to_f32(raw[o + 2], raw[o + 3]),
+                f16_to_f32(raw[o + 4], raw[o + 5]),
+            ];
+            drop(raw);
+            staging.unmap();
+            px
+        };
+
+        // 2. Skinned HDR emissive beacon outputs linear HDR pixels > 1.0 preserving emerald hue.
+        let black_lighting = Lighting {
+            sun_direction: [0.0, 0.0, 1.0],
+            sun: [0.0; 3],
+            sky_upper: [0.0; 3],
+            sky_lower: [0.0; 3],
+            exposure: 1.0,
+            fog: crate::render::FogParams::disabled(),
+        };
+        let hdr_spec = SkinnedMaterialSpec::flat([0.12, 0.95, 0.28])
+            .with_emissive_color([0.22, 6.20, 1.15])
+            .with_ink_strength(0.0);
+        let emis_px = render_center_hdr(hdr_spec, &black_lighting);
+        assert!(
+            emis_px[1] > 2.5 && emis_px[1] > emis_px[0] * 4.0 && emis_px[1] > emis_px[2] * 2.5,
+            "skinned HDR emissive must output linear G > 2.5 emerald-green ready for bloom, got {emis_px:?}"
+        );
+
+        // 3. Master_Creature raised spike highlight vs dark crease preserves dark crevices while popping highlights.
+        let mk_mask_tex = |light_rgba: [u8; 4]| -> GpuTexture {
+            // Horizontal split: left half = light/shadow mask, right half = zone mask (R=1 -> Zone A).
+            let mut rgba = Vec::with_capacity(4 * 2 * 4);
+            for _y in 0..2 {
+                for x in 0..4 {
+                    if x < 2 {
+                        rgba.extend_from_slice(&light_rgba);
+                    } else {
+                        rgba.extend_from_slice(&[255, 0, 0, 255]);
+                    }
+                }
+            }
+            crate::story_actors::rgba_to_gpu_texture("w7_3_mask", 4, 2, &rgba, 4).unwrap()
+        };
+        let mut mg = MasterGunGpuParams::default();
+        mg.enabled = true;
+        mg.midtone_a = [0.22, 0.25, 0.48];
+        mg.hilight_a = [0.40, 0.65, 0.72];
+        mg.shadow_a = [0.08, 0.09, 0.18];
+        mg.highlights_intensity = 1.0;
+        mg.shadows_intensity = 1.0;
+        mg.spec_power = 16.0;
+        mg.detail_channel = 3;
+        mg.diffuse_scale = 1.0;
+        let sunlit = Lighting {
+            sun_direction: [-1.0, 0.0, 0.0],
+            sun: [1.8, 1.8, 1.8],
+            sky_upper: [0.35, 0.45, 0.65],
+            sky_lower: [0.15, 0.18, 0.24],
+            exposure: 1.0,
+            fog: crate::render::FogParams::disabled(),
+        };
+        let mut spike_spec = SkinnedMaterialSpec::flat([1.0, 1.0, 1.0])
+            .with_specular_intensity(0.32)
+            .with_ink_strength(0.0);
+        spike_spec.master_gun = Some(mg.clone());
+        spike_spec.gpu_masks = Some(mk_mask_tex([255, 0, 0, 255]));
+        spike_spec.masks_horizontal_split = true;
+        spike_spec.masks_srgb = true;
+
+        let mut crease_spec = SkinnedMaterialSpec::flat([1.0, 1.0, 1.0])
+            .with_specular_intensity(0.32)
+            .with_ink_strength(0.0);
+        crease_spec.master_gun = Some(mg);
+        crease_spec.gpu_masks = Some(mk_mask_tex([0, 255, 0, 255]));
+        crease_spec.masks_horizontal_split = true;
+        crease_spec.masks_srgb = true;
+
+        let spike_px = render_center_hdr(spike_spec, &sunlit);
+        let crease_px = render_center_hdr(crease_spec, &sunlit);
+        let luma = |c: [f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+        assert!(
+            luma(spike_px) > luma(crease_px) * 2.5,
+            "raised Master_Creature highlight must strongly exceed dark crease without washout: spike={spike_px:?} crease={crease_px:?}"
+        );
+        assert!(errors.lock().unwrap().is_empty(), "unexpected wgpu validation errors");
     }
 }

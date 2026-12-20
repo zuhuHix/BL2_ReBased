@@ -54,8 +54,26 @@ const MAX_PHASE_STEP_SEC: f32 = 10.0;
 /// Hard dimension cap on pushed live RGBA video frames (`4096x4096`) to keep GPU uploads bounded.
 pub const MAX_VIDEO_FRAME_DIM: u32 = 4096;
 
-/// Bytes of `AngelVogUniform` (`4 x vec4<f32>` = 64 bytes).
-const VOG_UNIFORM_BYTES: u64 = 64;
+/// Bytes of `AngelVogUniform` (`6 x vec4<f32>` = 96 bytes).
+const VOG_UNIFORM_BYTES: u64 = 96;
+
+/// Default horizontal square LED-matrix column count across the `4:3` VoG quad (`84x63` cells gives
+/// an exact 4.0 px LED pitch at 720p and 6.0 px at 1080p; **UNVERIFIED** host calibration).
+pub const DEFAULT_VOG_LED_GRID_COLS: f32 = 84.0;
+
+/// Default per-axis square LED cell fill fraction (`0.74` -> crisp glowing square pixels separated
+/// by distinct dark-blue ~1 px inter-pixel gaps matching `ref_angel_live.png`; **UNVERIFIED**).
+pub const DEFAULT_VOG_SQUARE_CELL_FILL: f32 = 0.74;
+
+/// Default central-face white-cyan highlight core boost for eyes, nose bridge, cheeks, and smile
+/// (**UNVERIFIED** host calibration).
+pub const DEFAULT_VOG_CORE_WHITE_BOOST: f32 = 0.38;
+
+/// Default live-tuning brightness multiplier (`1.0`; **UNVERIFIED** host calibration).
+pub const DEFAULT_VOG_BRIGHTNESS: f32 = 1.0;
+
+/// Default live-tuning alpha scale multiplier (`1.0`; **UNVERIFIED** host calibration).
+pub const DEFAULT_VOG_ALPHA_SCALE: f32 = 1.0;
 
 /// Default upper-center vertical screen anchor (`0.0 = top`, `1.0 = bottom`). Confirmed against
 /// live `Borderlands2.exe` `ref_angel_live.png` (`ORACLE-LIVE-1`, 1280x720: Angel's floating
@@ -147,6 +165,45 @@ impl VogScreenRect {
 
     pub fn height_px(self) -> f32 {
         self.half_size_px[1] * 2.0
+    }
+}
+
+/// Live-tuning overrides for [`AngelVogPass`] (`--live-tune`; **UNVERIFIED** host calibration).
+///
+/// Any `None` field preserves the default shader calibration; non-finite or out-of-range inputs are
+/// safely clamped/ignored before GPU uniform packing so live tuning can never inject `NaN`/`Inf`.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct AngelVogLiveOverrides {
+    /// Overall hologram RGB brightness multiplier (default `1.0`, clamped `0.1..=4.0`).
+    pub brightness: Option<f32>,
+    /// Horizontal square LED-matrix column count across the `4:3` quad (default `84.0`, clamped
+    /// `16.0..=256.0`; vertical rows scale by `0.75` for crisp square LED cells).
+    pub dot_grid_cols: Option<f32>,
+    /// Per-axis square LED cell fill fraction (default `0.74`, clamped `0.25..=0.98`; lower values
+    /// widen the dark-blue grid gaps between square LED pixels).
+    pub square_cell_fill: Option<f32>,
+    /// Extra luminous white-cyan highlight boost for the central face core (eyes, nose bridge,
+    /// cheeks, smile; default `0.38`, clamped `0.0..=1.5`).
+    pub core_white_boost: Option<f32>,
+    /// Overall hologram alpha scale multiplier (default `1.0`, clamped `0.0..=2.0`).
+    pub alpha_scale: Option<f32>,
+}
+
+impl AngelVogLiveOverrides {
+    fn resolve(self) -> (f32, f32, f32, f32, f32) {
+        let clamp_opt = |opt: Option<f32>, lo: f32, hi: f32, default: f32| -> f32 {
+            match opt {
+                Some(v) if v.is_finite() => v.clamp(lo, hi),
+                _ => default,
+            }
+        };
+        (
+            clamp_opt(self.brightness, 0.1, 4.0, DEFAULT_VOG_BRIGHTNESS),
+            clamp_opt(self.dot_grid_cols, 16.0, 256.0, DEFAULT_VOG_LED_GRID_COLS),
+            clamp_opt(self.square_cell_fill, 0.25, 0.98, DEFAULT_VOG_SQUARE_CELL_FILL),
+            clamp_opt(self.core_white_boost, 0.0, 1.5, DEFAULT_VOG_CORE_WHITE_BOOST),
+            clamp_opt(self.alpha_scale, 0.0, 2.0, DEFAULT_VOG_ALPHA_SCALE),
+        )
     }
 }
 
@@ -593,6 +650,11 @@ struct AngelVogUniform {
     // x = static_amount (0.3), y = scan_lines_amount (0.1), z = chroma_shift_uv,
     // w = video_mode (0.0 = pre-keyed silhouette fallback, 1.0 = live video, 2.0 = opaque fallback)
     fx_params: vec4<f32>,
+    // x = dot_grid_cols (84.0), y = dot_grid_rows (63.0), z = square_cell_fill (0.74),
+    // w = core_white_boost (0.38)
+    led_params: vec4<f32>,
+    // x = brightness (1.0), y = alpha_scale (1.0), z = reserved, w = reserved
+    live_scale: vec4<f32>,
 };
 
 @group(0) @binding(0) var video_tex: texture_2d<f32>;
@@ -634,7 +696,7 @@ fn lin_to_srgb_ch(c: f32) -> f32 {
     if (v <= 0.0031308) {
         return v * 12.92;
     }
-    return 1.055 * pow(v, 1.0 / 2.4) - 0.055;
+    return 1.055 * pow(max(v, 1e-6), 1.0 / 2.4) - 0.055;
 }
 
 fn eval_angel_vog(uv: vec2<f32>) -> vec4<f32> {
@@ -643,6 +705,13 @@ fn eval_angel_vog(uv: vec2<f32>) -> vec4<f32> {
     let scan_amt = clamp(u.fx_params.y, 0.0, 2.0);
     let chroma_uv = clamp(u.fx_params.z, 0.0, 0.04);
     let video_mode = u.fx_params.w;
+
+    let grid_cols = clamp(u.led_params.x, 16.0, 256.0);
+    let grid_rows = clamp(u.led_params.y, 12.0, 192.0);
+    let cell_fill = clamp(u.led_params.z, 0.25, 0.98);
+    let core_white_boost = clamp(u.led_params.w, 0.0, 1.5);
+    let brightness = clamp(u.live_scale.x, 0.1, 4.0);
+    let alpha_scale = clamp(u.live_scale.y, 0.0, 2.0);
 
     // 1. Sample cooked `Echo_Masks` (`R` = inner oval portrait mask) and dual-scrolling
     // `electric_light` (`VOG_static` / `Lilith_Ethereal`) layers.
@@ -670,24 +739,25 @@ fn eval_angel_vog(uv: vec2<f32>) -> vec4<f32> {
     // with zero WGSL `pow(0.0, y)` hazard).
     let vid = textureSample(video_tex, clamp_sampler, base_uv);
     let lin_luma = clamp(dot(vid.rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
-    let luma = sqrt(lin_luma);
+    let luma = sqrt(max(lin_luma, 0.0));
+
+    // Cell-quantized luminance for crisp per-LED pixel uniformity inside the square LED matrix.
+    let grid_dims = vec2<f32>(grid_cols, grid_rows);
+    let cell_uv = clamp((floor(base_uv * grid_dims) + vec2<f32>(0.5, 0.5)) / grid_dims, vec2<f32>(0.0), vec2<f32>(1.0));
+    let vid_cell = textureSample(video_tex, clamp_sampler, cell_uv);
+    let cell_luma = sqrt(max(clamp(dot(vid_cell.rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, 1.0), 0.0));
+    let led_luma = mix(luma, cell_luma, 0.65);
 
     // Subtle horizontal edge luminance gradient for crisp holographic contour shimmer (monochrome).
     let uv_l = clamp(base_uv - vec2<f32>(chroma_uv, 0.0), vec2<f32>(0.0), vec2<f32>(1.0));
     let uv_r = clamp(base_uv + vec2<f32>(chroma_uv, 0.0), vec2<f32>(0.0), vec2<f32>(1.0));
     let vid_l = textureSample(video_tex, clamp_sampler, uv_l);
     let vid_r = textureSample(video_tex, clamp_sampler, uv_r);
-    let luma_l = sqrt(clamp(dot(vid_l.rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, 1.0));
-    let luma_r = sqrt(clamp(dot(vid_r.rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, 1.0));
+    let luma_l = sqrt(max(clamp(dot(vid_l.rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, 1.0), 0.0));
+    let luma_r = sqrt(max(clamp(dot(vid_r.rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, 1.0), 0.0));
     let chroma_edge = abs(luma_r - luma_l);
 
     // 3. Clean silhouette cutout (zero outer dot-grid box or foggy halo rectangle!).
-    // - `video_mode < 0.5`: unpacked `Tex_StaticAngelMonitor` / procedural portrait whose `A`
-    //   channel holds the tight head/hair/neck silhouette matte (keeping dark hair visible while
-    //   dropping all background sky pixels strictly to `0.0`).
-    // - `video_mode >= 0.5`: live RGBA video frame or opaque fallback; gate by both `vid.a`,
-    //   foreground luminance (`smoothstep(0.08, 0.28, luma)` so dark background drops to `0.0`),
-    //   and tight `Echo_Masks.r` (never filling the broad `Echo_Masks.g` outer box).
     var sil: f32;
     if (video_mode < 0.5) {
         let edge_keep = mix(0.72, 1.0, smoothstep(0.02, 0.35, mask_sample.r));
@@ -701,9 +771,9 @@ fn eval_angel_vog(uv: vec2<f32>) -> vec4<f32> {
     }
 
     // 4. Crisp glowing monochrome cyan-blue holographic grading driven strictly by `u.hue.rgb`
-    // (calibrated visually against `ref_angel_live.png`: deep cobalt hair `#0D3494` -> rich
-    // electric blue facial shadows `#2864FF` -> vibrant cyan midtones `#38B8FF` -> luminous
-    // cyan-white highlights `#C8F8FF`; falls back smoothly to hue-derived monochrome such as
+    // (calibrated visually against `ref_angel_live.png`: deep cobalt hair fringe & lower neck
+    // dissolving into electric blue -> vibrant cyan midtones -> luminous white-cyan face core on
+    // eyes, nose bridge, cheeks, and smile; falls back smoothly to hue-derived monochrome such as
     // Lilith siren-violet when `Hue` is not cyan-dominant; UNVERIFIED host calibration).
     let max_h = max(max(u.hue.r, u.hue.g), max(u.hue.b, 0.001));
     let h1 = clamp(u.hue.rgb / max_h, vec3<f32>(0.0), vec3<f32>(1.0));
@@ -711,48 +781,66 @@ fn eval_angel_vog(uv: vec2<f32>) -> vec4<f32> {
     let h4 = h2 * h2;
     let is_cyan = smoothstep(0.25, 0.45, h1.b - h1.r);
 
-    let hair_col   = mix(h4 * 0.38, vec3<f32>(0.022, 0.078, 0.380), is_cyan);
-    let shadow_col = mix(h4,        vec3<f32>(0.026, 0.190, 1.000), is_cyan);
-    let mid_col    = mix(h2,        vec3<f32>(0.065, 0.620, 1.000), is_cyan);
-    let hi_col     = mix(mix(h1, vec3<f32>(1.0), 0.65), vec3<f32>(0.680, 0.990, 1.000), is_cyan);
+    let hair_col   = mix(h4 * 0.36, vec3<f32>(0.018, 0.072, 0.360), is_cyan);
+    let shadow_col = mix(h4,        vec3<f32>(0.024, 0.195, 1.000), is_cyan);
+    let mid_col    = mix(h2,        vec3<f32>(0.075, 0.660, 1.000), is_cyan);
+    let hi_col     = mix(mix(h1, vec3<f32>(1.0), 0.62), vec3<f32>(0.560, 0.960, 1.000), is_cyan);
+    let white_core = mix(mix(h1, vec3<f32>(1.0), 0.78), vec3<f32>(0.700, 0.985, 1.000), is_cyan);
 
-    let hair_to_face = smoothstep(0.16, 0.40, luma);
-    let face_mid = smoothstep(0.24, 0.74, luma);
-    let face_hi = smoothstep(0.52, 0.92, luma);
+    let hair_to_face = smoothstep(0.16, 0.40, led_luma);
+    let face_mid = smoothstep(0.24, 0.72, led_luma);
+    let face_hi = smoothstep(0.46, 0.86, led_luma);
 
-    // 5. Crisp halftone dot-matrix projection grid strictly inside `sil` (`84x63` cells gives an
-    // exact 4.0 px dot pitch at 720p and 6.0 px at 1080p with zero Moire beating, matching
-    // `ref_angel_live.png`; UNVERIFIED against compiled D3D9 shader bytecode) + fine horizontal
-    // ECHO scanlines + subtle silhouette-edge electric shimmer.
-    let dot_cell = fract(base_uv * vec2<f32>(84.0, 63.0)) - vec2<f32>(0.5, 0.5);
-    let dot_r = length(dot_cell);
-    let dot_rad = 0.27 + 0.17 * face_mid;
-    let dot_disc = 1.0 - smoothstep(dot_rad - 0.09, dot_rad + 0.09, dot_r);
-    let dot_vis = dot_disc * (0.20 + 0.80 * hair_to_face);
+    // Central face core proximity (eyes, nose bridge, cheeks, smile near center `uv ~ (0.50, 0.50)`)
+    // keeps upper hair fringe and lower neck dissolving cleanly into electric blue while boosting
+    // central facial highlights toward a luminous white-cyan core (`ref_angel_live.png`).
+    let core_d = length((base_uv - vec2<f32>(0.50, 0.50)) * vec2<f32>(2.35, 2.05));
+    let core_region = 1.0 - smoothstep(0.32, 0.96, core_d);
+    let neck_fade_blue = smoothstep(0.70, 0.92, base_uv.y);
+    let core_hot = clamp(
+        smoothstep(0.48, 0.88, led_luma) * (0.45 + 0.55 * core_region) * (1.0 - 0.65 * neck_fade_blue) * core_white_boost,
+        0.0,
+        1.0,
+    );
+
+    // 5. Crisp square LED-matrix pixel grid strictly inside `sil` (Chebyshev L-inf distance
+    // `max(|dx|, |dy|)` produces sharp glowing square cells separated by distinct dark-blue ~1 px
+    // inter-pixel gaps, matching `ref_angel_live.png`; UNVERIFIED against compiled D3D9 bytecode)
+    // + fine horizontal ECHO scanlines + subtle silhouette-edge electric shimmer.
+    let cell_f = fract(base_uv * grid_dims) - vec2<f32>(0.5, 0.5);
+    let square_d = max(abs(cell_f.x), abs(cell_f.y));
+    let half_fill = clamp(cell_fill * 0.5 * (0.86 + 0.14 * face_mid), 0.12, 0.49);
+    let aa_edge = 0.042;
+    let led_square = 1.0 - smoothstep(half_fill - aa_edge, half_fill + aa_edge, square_d);
+    let led_vis = led_square * (0.34 + 0.66 * hair_to_face);
 
     let scan_phase = uv.y * 220.0 + t * 12.0;
     let scan_wave = 0.5 + 0.5 * sin(scan_phase);
     let scan_bar_d = fract(uv.y - t * 0.28) - 0.5;
     let scan_bar = exp(-(scan_bar_d * scan_bar_d) * 64.0);
-    let scan_mod = 1.0 - scan_amt * 0.45 * (1.0 - scan_wave) + scan_amt * 0.22 * scan_bar;
+    let scan_mod = 1.0 - scan_amt * 0.40 * (1.0 - scan_wave) + scan_amt * 0.20 * scan_bar;
 
-    let electric_shimmer = (s1.b * 0.55 + s2.b * 0.45 - 0.5) * 0.10 * static_amt;
+    let electric_shimmer = (s1.b * 0.55 + s2.b * 0.45 - 0.5) * 0.09 * static_amt;
     let rim_band = sil * (1.0 - sil) * 4.0;
     let rim_wisps = (s1.g * s2.g) * rim_band * (0.20 + 0.28 * static_amt);
 
-    var base_c = mix(hair_col, shadow_col, hair_to_face);
-    base_c = mix(base_c, mid_col, face_mid * 0.48);
-    var dot_c = mix(shadow_col, mid_col, face_mid);
-    dot_c = mix(dot_c, hi_col, face_hi);
+    // Dark-blue inter-pixel LED gap color vs glowing cyan-white LED cell color.
+    let gap_col = mix(hair_col * 0.42, shadow_col * 0.48, hair_to_face * 0.72);
+    var led_col = mix(hair_col * 1.15, shadow_col, hair_to_face);
+    led_col = mix(led_col, mid_col, face_mid);
+    led_col = mix(led_col, hi_col, face_hi);
+    led_col = mix(led_col, white_core, core_hot);
+    // Keep outer hair fringe & lower neck dissolving cleanly into electric blue.
+    led_col = mix(led_col, shadow_col * 0.92, neck_fade_blue * 0.45);
 
-    var rgb = mix(base_c, dot_c, dot_vis) * clamp(scan_mod + electric_shimmer, 0.78, 1.18);
-    rgb += mid_col * (rim_wisps + chroma_edge * 0.18 * hair_to_face);
+    var rgb = mix(gap_col, led_col, led_vis) * clamp(scan_mod + electric_shimmer, 0.78, 1.20) * brightness;
+    rgb += mid_col * (rim_wisps + chroma_edge * 0.16 * hair_to_face) * brightness;
     rgb = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
 
-    // 6. Translucent silhouette alpha: silky cobalt hair (~0.52), vivid glowing face (~0.84..0.94),
-    // and strictly `0.0` outside the portrait silhouette.
-    let alpha_fill = 0.54 + 0.36 * hair_to_face + 0.08 * dot_vis;
-    let alpha = clamp(sil * alpha_fill * u.view_time.z * u.hue.w, 0.0, 0.95);
+    // 6. Translucent silhouette alpha: silky cobalt hair (~0.52), crisp dark-blue LED gaps (~0.62),
+    // vivid glowing face LED cells (~0.88..0.95), and strictly `0.0` outside portrait silhouette.
+    let alpha_fill = 0.50 + 0.28 * hair_to_face + 0.18 * led_vis;
+    let alpha = clamp(sil * alpha_fill * u.view_time.z * u.hue.w * alpha_scale, 0.0, 0.96);
 
     return vec4<f32>(rgb, alpha);
 }
@@ -779,8 +867,8 @@ fn fs_srgb_target(in: VsOut) -> @location(0) vec4<f32> {
 
 // ------------------------------------------------------------------------------------------------ GPU Helpers
 
-fn pack_uniforms(vecs: [[f32; 4]; 4]) -> [u8; 64] {
-    let mut out = [0u8; 64];
+fn pack_uniforms(vecs: [[f32; 4]; 6]) -> [u8; 96] {
+    let mut out = [0u8; 96];
     let mut off = 0usize;
     for v in vecs {
         for c in v {
@@ -1355,6 +1443,7 @@ pub struct AngelVogPass {
     static_view: wgpu::TextureView,
     has_cooked_monitor_fallback: bool,
     fallback_has_prekeyed_alpha: bool,
+    live_overrides: AngelVogLiveOverrides,
 }
 
 impl AngelVogPass {
@@ -1601,7 +1690,19 @@ impl AngelVogPass {
             static_view,
             has_cooked_monitor_fallback,
             fallback_has_prekeyed_alpha,
+            live_overrides: AngelVogLiveOverrides::default(),
         }
+    }
+
+    /// Updates live-tuning visual overrides (`--live-tune`; **UNVERIFIED** host calibration).
+    /// Non-finite or out-of-range fields are safely clamped/ignored during uniform packing.
+    pub fn set_live_overrides(&mut self, overrides: AngelVogLiveOverrides) {
+        self.live_overrides = overrides;
+    }
+
+    /// Returns the currently configured live-tuning visual overrides.
+    pub fn live_overrides(&self) -> AngelVogLiveOverrides {
+        self.live_overrides
     }
 
     /// Uploads (or replaces) cooked `Echo_Masks`, `electric_light`, and optional
@@ -1814,6 +1915,9 @@ impl AngelVogPass {
         } else {
             2.0
         };
+        let (brightness, dot_grid_cols, square_cell_fill, core_white_boost, alpha_scale) =
+            self.live_overrides.resolve();
+        let dot_grid_rows = (dot_grid_cols * 0.75).clamp(12.0, 192.0);
         let uniforms = pack_uniforms([
             [
                 rect.center_px[0],
@@ -1829,6 +1933,8 @@ impl AngelVogPass {
                 DEFAULT_VOG_CHROMA_SHIFT_UV,
                 video_mode,
             ],
+            [dot_grid_cols, dot_grid_rows, square_cell_fill, core_white_boost],
+            [brightness, alpha_scale, 0.0, 0.0],
         ]);
         queue.write_buffer(&self.uniform_buf, 0, &uniforms);
 
@@ -2650,6 +2756,162 @@ mod tests {
         assert!(
             errs.is_empty(),
             "AngelVogPass must trigger zero wgpu validation errors, got {:?}",
+            *errs
+        );
+    }
+
+    #[test]
+    fn angel_vog_shader_guards_every_wgsl_pow_and_resolves_live_overrides_safely() {
+        // Every WGSL `pow(` call in executable shader code must guard its base with `max(..., 1e-6)`
+        // to avoid NaN/Inf.
+        let mut pow_count = 0usize;
+        for line in ANGEL_VOG_SHADER.lines() {
+            let code = line.split("//").next().unwrap_or("");
+            let mut rest = code;
+            while let Some(idx) = rest.find("pow(") {
+                pow_count += 1;
+                let after = &rest[idx + 4..];
+                assert!(
+                    after.starts_with("max(") && after.contains("1e-6"),
+                    "unguarded WGSL pow() found in ANGEL_VOG_SHADER near {:?}",
+                    &after[..after.len().min(48)]
+                );
+                rest = after;
+            }
+        }
+        assert!(pow_count >= 1, "expected guarded pow() in lin_to_srgb_ch");
+
+        // Default overrides match documented constants.
+        let def = AngelVogLiveOverrides::default();
+        assert_eq!(
+            def.resolve(),
+            (
+                DEFAULT_VOG_BRIGHTNESS,
+                DEFAULT_VOG_LED_GRID_COLS,
+                DEFAULT_VOG_SQUARE_CELL_FILL,
+                DEFAULT_VOG_CORE_WHITE_BOOST,
+                DEFAULT_VOG_ALPHA_SCALE,
+            )
+        );
+
+        // NaN / Inf / negative / extreme live overrides are strictly clamped/guarded.
+        let bad = AngelVogLiveOverrides {
+            brightness: Some(f32::NAN),
+            dot_grid_cols: Some(f32::INFINITY),
+            square_cell_fill: Some(-5.0),
+            core_white_boost: Some(99.0),
+            alpha_scale: Some(f32::NEG_INFINITY),
+        };
+        let (br, cols, fill, boost, alpha) = bad.resolve();
+        assert_eq!(br, DEFAULT_VOG_BRIGHTNESS);
+        assert_eq!(cols, DEFAULT_VOG_LED_GRID_COLS);
+        assert!((fill - 0.25).abs() < 1e-6);
+        assert!((boost - 1.5).abs() < 1e-6);
+        assert_eq!(alpha, DEFAULT_VOG_ALPHA_SCALE);
+    }
+
+    #[test]
+    fn wgpu_angel_vog_square_led_matrix_contrast_white_core_and_live_overrides() {
+        let Some((device, queue, gpu_errors)) = request_test_device() else {
+            return;
+        };
+
+        let mut assets = make_synthetic_assets();
+        assets.static_angel_monitor = Some(make_synthetic_packed_monitor_atlas());
+        let mut state = AngelVogState::from_assets(&assets);
+        state.begin_call(VogCaller::Angel, Some("Happy"));
+        state.tick(0.5);
+
+        let clear = wgpu::Color {
+            r: 0.05,
+            g: 0.07,
+            b: 0.12,
+            a: 1.0,
+        };
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let mut pass = AngelVogPass::new(&device, &queue, format, Some(&assets));
+
+        // Render a coarser 28-col square LED grid at 256x144 so both lit square LED centers and
+        // dark-blue inter-pixel gaps resolve cleanly across multiple pixels in the 256x144 target.
+        let grid_overrides = AngelVogLiveOverrides {
+            brightness: Some(1.0),
+            dot_grid_cols: Some(28.0),
+            square_cell_fill: Some(0.60),
+            core_white_boost: Some(0.45),
+            alpha_scale: Some(1.0),
+        };
+        pass.set_live_overrides(grid_overrides);
+        assert_eq!(pass.live_overrides(), grid_overrides);
+        let (drew_grid, grid_px) =
+            render_and_readback(&device, &queue, &mut pass, &state, format, clear);
+        assert!(drew_grid);
+
+        let px = |buf: &[u8], x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 256 + x) * 4;
+            [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+        };
+
+        // Measure green-channel contrast across the lit central face patch (`x = 120..136, y = 24..38`):
+        // crisp square LED cells produce distinct bright cyan-white peaks separated by darker blue gaps.
+        let mut min_g = 255u8;
+        let mut max_g = 0u8;
+        let mut max_r = 0u8;
+        for y in 24..=38 {
+            for x in 120..=136 {
+                let p = px(&grid_px, x, y);
+                min_g = min_g.min(p[1]);
+                max_g = max_g.max(p[1]);
+                max_r = max_r.max(p[0]);
+            }
+        }
+        assert!(
+            max_g.saturating_sub(min_g) >= 45,
+            "square LED matrix must show crisp dark-blue gaps vs bright cyan-white cells (min_g={min_g}, max_g={max_g})"
+        );
+        assert!(
+            max_g >= 200 && max_r >= 115,
+            "central face LED peaks must glow luminous white-cyan (max_r={max_r}, max_g={max_g})"
+        );
+
+        // Live overrides: raising `core_white_boost` + `brightness` brightens the central face
+        // core measurably, and `alpha_scale = 0.0` hides the quad cleanly.
+        let mut boosted = grid_overrides;
+        boosted.core_white_boost = Some(1.35);
+        boosted.brightness = Some(1.35);
+        pass.set_live_overrides(boosted);
+        let (drew_boost, boost_px) =
+            render_and_readback(&device, &queue, &mut pass, &state, format, clear);
+        assert!(drew_boost);
+        let mut sum_base = 0u64;
+        let mut sum_boost = 0u64;
+        for y in 26..=36 {
+            for x in 122..=134 {
+                let a = px(&grid_px, x, y);
+                let b = px(&boost_px, x, y);
+                sum_base += u64::from(a[0]) + u64::from(a[1]) + u64::from(a[2]);
+                sum_boost += u64::from(b[0]) + u64::from(b[1]) + u64::from(b[2]);
+            }
+        }
+        assert!(
+            sum_boost > sum_base,
+            "live overrides (brightness + core_white_boost) must brighten central face core ({sum_boost} vs {sum_base})"
+        );
+
+        pass.set_live_overrides(AngelVogLiveOverrides {
+            alpha_scale: Some(0.0),
+            ..AngelVogLiveOverrides::default()
+        });
+        let (_, hidden_px) = render_and_readback(&device, &queue, &mut pass, &state, format, clear);
+        assert_eq!(
+            px(&hidden_px, 128, 31),
+            px(&hidden_px, 2, 2),
+            "alpha_scale=0.0 override must leave target untouched"
+        );
+
+        let errs = gpu_errors.lock().unwrap();
+        assert!(
+            errs.is_empty(),
+            "square LED / live override test must emit zero wgpu validation errors, got {:?}",
             *errs
         );
     }

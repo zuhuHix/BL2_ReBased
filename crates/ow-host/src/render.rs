@@ -135,8 +135,21 @@ const VERTEX_LIGHT_BYTES: u64 = 16;
 /// Half the width of the band around one half over which a distance-field shadow map goes from shadowed to lit
 /// (a host choice: the game's penumbra scale is not read; UNVERIFIED).
 pub const DISTANCE_FIELD_HALF_WIDTH: f32 = 0.05;
-/// Bytes of the per-frame uniforms: view-projection (64) + 12 vec4 rows (192) = 256 bytes.
-const GLOBALS_BYTES: u64 = 256;
+/// Bytes of the per-frame uniforms: view-projection (64) + 12 core vec4 rows (192) +
+/// directional shadow view-projection (64) + 4 shadow/celestial/sky-tint vec4 rows (64) = 384 bytes.
+const GLOBALS_BYTES: u64 = 384;
+/// Resolution (width = height) of the real-time directional sun shadow map (**UNVERIFIED** host rendering).
+pub const DIRECTIONAL_SHADOW_MAP_SIZE: u32 = 2048;
+/// Half-extent (uu) of the camera-centered orthographic directional shadow frustum (**UNVERIFIED**).
+pub const DIRECTIONAL_SHADOW_HALF_EXTENT_UU: f32 = 2_400.0;
+/// Forward focus offset (uu) ahead of the camera eye along look direction for the shadow frustum (**UNVERIFIED**).
+pub const DIRECTIONAL_SHADOW_FORWARD_OFFSET_UU: f32 = 1_200.0;
+/// Half-depth range (uu) along the light direction for the orthographic shadow frustum (**UNVERIFIED**).
+pub const DIRECTIONAL_SHADOW_DEPTH_HALF_UU: f32 = 4_800.0;
+/// Default real-time directional shadow strength on sunlit scenes (`0.0..=1.0`; **UNVERIFIED**).
+pub const DEFAULT_DIRECTIONAL_SHADOW_STRENGTH: f32 = 0.55;
+/// Default directional shadow depth comparison bias (NDC depth units; **UNVERIFIED**).
+pub const DEFAULT_DIRECTIONAL_SHADOW_BIAS: f32 = 0.000_85;
 /// Bytes of one packed GPU dynamic light (4 `vec4<f32>` rows = 64 bytes).
 pub const GPU_LIGHT_BYTES: usize = 64;
 /// Bytes of the bounded GPU dynamic light uniform buffer: 16-byte header + `MAX_DYNAMIC_LIGHTS` entries.
@@ -201,6 +214,76 @@ pub const HEIGHT_FOG_SLAB_TAPER_UU: f32 = 900.0;
 /// so the lower sky dome dissolves seamlessly into distant terrain/glacier fog (**UNVERIFIED**).
 pub const SKY_HORIZON_FOG_DISTANCE_UU: f32 = 32_000.0;
 
+/// Depth-only directional sun shadow map caster shader (opaque vertex-only + masked alpha-cutout;
+/// **UNVERIFIED** host rendering pass).
+const SHADOW_SHADER: &str = r#"
+struct ShadowGlobals {
+    light_view_proj: mat4x4<f32>,
+};
+
+struct ShadowMaterial {
+    color: vec4<f32>,
+    params: vec4<f32>,
+    sky: vec4<f32>,
+    flags: vec4<f32>,
+    emissive: vec4<f32>,
+    specular: vec4<f32>,
+    snow: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> shadow_globals: ShadowGlobals;
+@group(1) @binding(0) var colour: texture_2d<f32>;
+@group(1) @binding(1) var colour_sampler: sampler;
+@group(1) @binding(3) var<uniform> material: ShadowMaterial;
+
+struct ShadowOpaqueIn {
+    @location(0) position: vec3<f32>,
+    @location(3) m0: vec4<f32>,
+    @location(4) m1: vec4<f32>,
+    @location(5) m2: vec4<f32>,
+    @location(6) m3: vec4<f32>,
+};
+
+struct ShadowMaskedIn {
+    @location(0) position: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) m0: vec4<f32>,
+    @location(4) m1: vec4<f32>,
+    @location(5) m2: vec4<f32>,
+    @location(6) m3: vec4<f32>,
+};
+
+struct ShadowMaskedOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_shadow_opaque(v: ShadowOpaqueIn) -> @builtin(position) vec4<f32> {
+    let model = mat4x4<f32>(v.m0, v.m1, v.m2, v.m3);
+    let world = model * vec4<f32>(v.position, 1.0);
+    return shadow_globals.light_view_proj * world;
+}
+
+@vertex
+fn vs_shadow_masked(v: ShadowMaskedIn) -> ShadowMaskedOut {
+    let model = mat4x4<f32>(v.m0, v.m1, v.m2, v.m3);
+    let world = model * vec4<f32>(v.position, 1.0);
+    var out: ShadowMaskedOut;
+    out.clip = shadow_globals.light_view_proj * world;
+    out.uv = v.uv;
+    return out;
+}
+
+@fragment
+fn fs_shadow_masked(in: ShadowMaskedOut) {
+    let alpha = textureSample(colour, colour_sampler, in.uv).a * material.color.a;
+    if (material.params.z > 0.5 && alpha < material.params.x) {
+        discard;
+    }
+}
+"#;
+
 const SHADER: &str = r#"
 struct Globals {
     view_proj: mat4x4<f32>,
@@ -229,6 +312,16 @@ struct Globals {
     // xyz = dynamic Day/Night chromaticity tint for baked static lightmaps ([1,1,1] on static maps),
     // w = cool twilight sky atmospheric deepen weight (0.0 disables; UNVERIFIED)
     lightmap_tint: vec4<f32>,
+    // Orthographic directional sun shadow-map view-projection matrix (standard depth 0..1; UNVERIFIED).
+    shadow_view_proj: mat4x4<f32>,
+    // x = shadow_strength (0..1), y = depth bias, z = 1.0 / shadow_map_size, w = shadow_active (0/1; UNVERIFIED)
+    shadow_params: vec4<f32>,
+    // x = aurora_intensity, y = aurora_ribbon_phase, z = star_visibility, w = star_twinkle_phase (UNVERIFIED)
+    celestial_a: vec4<f32>,
+    // x = cloud_brightness_scale (default 1.0), y = sunlit_horizon_glow (0..1), zw = reserved (UNVERIFIED)
+    celestial_b: vec4<f32>,
+    // xyz = live sky tint multiplier, w = active flag (>0.5 multiplies Pass::Sky output; UNVERIFIED)
+    sky_tint: vec4<f32>,
 };
 
 struct GpuLight {
@@ -271,6 +364,8 @@ struct Material {
 
 @group(0) @binding(0) var<uniform> globals: Globals;
 @group(0) @binding(1) var<uniform> dynamic_lights: LightBuffer;
+@group(0) @binding(2) var dir_shadow_map: texture_depth_2d;
+@group(0) @binding(3) var dir_shadow_sampler: sampler_comparison;
 @group(1) @binding(0) var colour: texture_2d<f32>;
 @group(1) @binding(1) var colour_sampler: sampler;
 @group(1) @binding(2) var data: texture_2d<f32>;
@@ -431,8 +526,119 @@ fn frozen_lake_frost_detail(world_xy: vec2<f32>) -> vec2<f32> {
     let frost_patch = clamp(value_noise_2d(p0) * 0.62 + value_noise_2d(p1) * 0.38, 0.0, 1.0);
     let r0 = 1.0 - abs(value_noise_2d(world_xy * (1.0 / 190.0) + vec2<f32>(3.1, 7.4)) * 2.0 - 1.0);
     let r1 = 1.0 - abs(value_noise_2d(p1 * 1.45 + vec2<f32>(5.9, 13.2)) * 2.0 - 1.0);
-    let crack_vein = clamp(pow(r0, 5.0) * 0.65 + pow(r1, 6.0) * 0.45, 0.0, 1.0);
+    let crack_vein = clamp(pow(max(r0, 1e-6), 5.0) * 0.65 + pow(max(r1, 1e-6), 6.0) * 0.45, 0.0, 1.0);
     return vec2<f32>(frost_patch, crack_vein);
+}
+
+// 3x3 PCF directional sun shadow map lookup with normal-offset and slope-scaled depth bias
+// (uses textureSampleCompareLevel so calls remain legal under non-uniform branches; UNVERIFIED).
+fn sample_directional_shadow(world_pos: vec3<f32>, geom_n: vec3<f32>, sun_dir: vec3<f32>) -> f32 {
+    if (globals.shadow_params.w < 0.5 || globals.shadow_params.x <= 0.0) {
+        return 1.0;
+    }
+    let n_dot_l = clamp(dot(geom_n, sun_dir), 0.0, 1.0);
+    let normal_offset = geom_n * (3.5 + 9.0 * (1.0 - n_dot_l));
+    let sc = globals.shadow_view_proj * vec4<f32>(world_pos + normal_offset, 1.0);
+    let uv = vec2<f32>(sc.x * 0.5 + 0.5, 0.5 - sc.y * 0.5);
+    if (uv.x <= 0.002 || uv.x >= 0.998 || uv.y <= 0.002 || uv.y >= 0.998 || sc.z <= 0.0005 || sc.z >= 0.9995) {
+        return 1.0;
+    }
+    let depth_bias = globals.shadow_params.y * (1.0 + 2.0 * (1.0 - n_dot_l));
+    let cmp_z = clamp(sc.z - depth_bias, 0.0, 1.0);
+    let texel = globals.shadow_params.z;
+    var sum = 0.0;
+    for (var oy = -1; oy <= 1; oy = oy + 1) {
+        for (var ox = -1; ox <= 1; ox = ox + 1) {
+            let offset = vec2<f32>(f32(ox), f32(oy)) * texel;
+            sum = sum + textureSampleCompareLevel(dir_shadow_map, dir_shadow_sampler, uv + offset, cmp_z);
+        }
+    }
+    let pcf = sum * (1.0 / 9.0);
+    let edge_d = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+    let edge_fade = smoothstep(0.002, 0.06, edge_d);
+    return mix(1.0, pcf, edge_fade);
+}
+
+// Layered translucent Glacial aurora borealis ribbons across the upper twilight/night hemisphere
+// in emerald-cyan (#38e8b8 linear) with faint violet upper edge (#7068e8 linear; UNVERIFIED).
+fn eval_glacial_aurora(ray_dir: vec3<f32>, intensity: f32, phase: f32) -> vec3<f32> {
+    if (intensity <= 1e-4 || ray_dir.z <= 0.08) {
+        return vec3<f32>(0.0);
+    }
+    let elev = clamp(ray_dir.z, 0.0, 1.0);
+    let v_fade = smoothstep(0.10, 0.24, elev) * (1.0 - smoothstep(0.65, 0.92, elev));
+    if (v_fade <= 1e-4) {
+        return vec3<f32>(0.0);
+    }
+    let az = atan2(ray_dir.y, ray_dir.x);
+    let dome_uv = ray_dir.xy / (elev + 0.35);
+    let t = phase * 6.2831853;
+
+    // Layer 1: Primary crisp arching emerald-cyan aurora ribbon (integer azimuth harmonics +
+    // continuous dome_uv noise so there is zero seam across atan2 = +/-pi).
+    let wave1 = sin(az * 2.0 + t * 0.5 + 0.6) * 0.075 + sin(az * 5.0 - t * 0.35 + 1.4) * 0.032;
+    let d1 = elev - (0.35 + wave1);
+    let asym1 = select(d1 * 2.1, d1 * 0.85, d1 > 0.0);
+    let band1_core = exp(-min(asym1 * asym1 * 280.0, 20.0));
+    let streak1 = 0.55 + 0.45 * value_noise_2d(dome_uv * 3.4 + vec2<f32>(t * 0.22, -t * 0.14));
+    let curtain1 = band1_core * streak1;
+
+    // Layer 2: Secondary fainter higher ribbon accent (integer harmonics, seamless 360 deg).
+    let wave2 = sin(az * 2.0 - t * 0.4 + 2.5) * 0.065 + cos(az * 4.0 + t * 0.3) * 0.028;
+    let d2 = elev - (0.46 + wave2);
+    let asym2 = select(d2 * 2.2, d2 * 0.90, d2 > 0.0);
+    let band2_core = exp(-min(asym2 * asym2 * 340.0, 20.0));
+    let streak2 = 0.50 + 0.50 * value_noise_2d(dome_uv * 2.6 + vec2<f32>(t * 0.15, -t * 0.1));
+    let curtain2 = band2_core * streak2 * 0.55;
+
+    let total_ribbon = clamp(curtain1 + curtain2, 0.0, 1.2);
+    let upper_edge = smoothstep(0.02, 0.14, max(d1, d2));
+    let emerald_cyan = vec3<f32>(0.045, 0.80, 0.50);
+    let violet_top = vec3<f32>(0.18, 0.16, 0.82);
+    let ribbon_col = mix(emerald_cyan, violet_top, upper_edge * 0.38);
+    return ribbon_col * (total_ribbon * v_fade * clamp(intensity, 0.0, 2.0) * 0.30);
+}
+
+// Multi-scale procedural pinpoint starfield across the upper twilight/night sky hemisphere,
+// smoothly faded near the horizon and masked behind cloud cover (UNVERIFIED).
+fn eval_sky_starfield(ray_dir: vec3<f32>, visibility: f32, twinkle_phase: f32, cloud_cov: f32) -> vec3<f32> {
+    if (visibility <= 1e-4 || ray_dir.z <= 0.06) {
+        return vec3<f32>(0.0);
+    }
+    let horiz_fade = smoothstep(0.08, 0.26, ray_dir.z);
+    let cloud_mask = clamp(1.0 - cloud_cov * 0.85, 0.0, 1.0);
+    if (horiz_fade * cloud_mask <= 1e-4) {
+        return vec3<f32>(0.0);
+    }
+    let sph = (ray_dir.xy / (ray_dir.z + 0.35)) * 52.0;
+    var star_sum = 0.0;
+    var tint_shift = 0.0;
+
+    let cell1 = floor(sph);
+    let f1 = fract(sph) - vec2<f32>(0.5);
+    let h1 = hash21(cell1);
+    if (h1 > 0.962) {
+        let j1 = vec2<f32>(hash21(cell1 + vec2<f32>(13.7, 5.1)), hash21(cell1 + vec2<f32>(3.3, 29.9))) - vec2<f32>(0.5);
+        let d1 = length(f1 - j1 * 0.52);
+        let twinkle = 0.74 + 0.26 * sin(twinkle_phase * 6.2831853 + h1 * 97.0);
+        let pt1 = smoothstep(0.18, 0.02, d1) * twinkle * ((h1 - 0.962) / 0.038);
+        star_sum = star_sum + pt1 * 0.95;
+        tint_shift = hash21(cell1 + vec2<f32>(41.2, 19.8));
+    }
+
+    let sph2 = sph * 2.15 + vec2<f32>(17.3, 9.7);
+    let cell2 = floor(sph2);
+    let f2 = fract(sph2) - vec2<f32>(0.5);
+    let h2 = hash21(cell2);
+    if (h2 > 0.972) {
+        let j2 = vec2<f32>(hash21(cell2 + vec2<f32>(7.1, 21.4)), hash21(cell2 + vec2<f32>(31.2, 11.6))) - vec2<f32>(0.5);
+        let d2 = length(f2 - j2 * 0.48);
+        let pt2 = smoothstep(0.16, 0.02, d2) * ((h2 - 0.972) / 0.028);
+        star_sum = star_sum + pt2 * 0.50;
+    }
+
+    let star_col = mix(vec3<f32>(0.82, 0.92, 1.0), vec3<f32>(1.0, 0.95, 0.86), tint_shift);
+    return star_col * (star_sum * horiz_fade * cloud_mask * clamp(visibility, 0.0, 2.0));
 }
 
 // Clean-room screen-space cotangent frame perturbation guarded against degenerate/zero derivatives (UNVERIFIED).
@@ -643,7 +849,7 @@ fn eval_fog_inscatter_color(
     }
     let sun_dir = sun_dir_raw / sun_len;
     let cos_angle = max(dot(ray_dir, sun_dir), 0.0);
-    let scatter = pow(cos_angle, 6.0) * clamp(inscatter_strength, 0.0, 1.0);
+    let scatter = pow(max(cos_angle, 1e-6), 6.0) * clamp(inscatter_strength, 0.0, 1.0);
     let sun_lit = clamp(sun_rgb * exposure * vec3<f32>(1.15, 0.98, 0.78), vec3<f32>(0.0), vec3<f32>(1.2));
     let inscatter_target = max(fog_color, sun_lit);
     return mix(fog_color, inscatter_target, scatter);
@@ -674,7 +880,8 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         // along the lower horizon so distant glaciers and sky dome never form a hard cut line (live Glacial_P
         // observation 2026-12-15; formula UNVERIFIED; zero effect when fog_max == 0.0).
         let sky = strip_sky.rgb * material.sky.y;
-        let cloud_colour = strip_cloud.rgb * material.sky.y * material.sky.z;
+        let celestial_cloud_scale = select(1.0, clamp(globals.celestial_b.x, 0.0, 4.0), globals.celestial_b.x > 0.0);
+        let cloud_colour = strip_cloud.rgb * material.sky.y * material.sky.z * celestial_cloud_scale;
         let sky_twilight = clamp(globals.lightmap_tint.w, 0.0, 1.0);
         // Daytime skies (`sky_twilight < 0.15`) display rich bright sunlit clouds using the lifted
         // `SKY_CLOUD_CAP_SCALE` (0.58), while Glacial twilight smoothly tempers cloud opacity and
@@ -701,23 +908,37 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         if (sky_len > 1e-4) {
             ray_dir = to_sky / sky_len;
         }
-        // Soft daytime sun forward-scatter glow & solar disc halo for daytime skies (`sky_twilight == 0`
-        // with active directional sun; strictly zero under Glacial twilight; UNVERIFIED live calibration).
-        if (sky_twilight <= 0.001) {
+        let sunlit_glow = clamp(globals.celestial_b.y, 0.0, 2.0);
+        // Daytime sun disc, wide atmospheric Mie scatter halo, and sunlit cloud highlights
+        // (`sky_twilight <= 0.15` or explicit `sunlit_horizon_glow > 0`; strictly zero under Glacial
+        // twilight when sunlit_glow == 0; UNVERIFIED live calibration).
+        if (sky_twilight <= 0.15 || sunlit_glow > 0.05) {
             let sun_dir_len = length(globals.sun_dir.xyz);
             let sun_peak = max(globals.sun.r, max(globals.sun.g, globals.sun.b));
             if (sun_dir_len > 1e-4 && sun_peak > 1e-3 && ray_dir.z > -0.15) {
                 let sun_dir = globals.sun_dir.xyz / sun_dir_len;
                 let cos_sun = max(dot(ray_dir, sun_dir), 0.0);
-                let sun_halo = pow(cos_sun, 18.0) * 0.34 + pow(cos_sun, 160.0) * 0.85;
+                let cos_safe = max(cos_sun, 1e-6);
+                let day_gate = max(1.0 - smoothstep(0.0, 0.25, sky_twilight), clamp(sunlit_glow, 0.0, 1.0));
+                let glare_boost = 1.0 + sunlit_glow * 1.10;
+                let mie_wide = pow(cos_safe, 4.5) * 0.30 * sunlit_glow;
+                let sun_halo = pow(cos_safe, 18.0) * 0.34 * glare_boost
+                    + pow(cos_safe, 160.0) * 0.95 * glare_boost
+                    + smoothstep(0.995, 0.9992, cos_sun) * 2.1 * glare_boost
+                    + mie_wide;
                 let horizon_gate = smoothstep(-0.12, 0.08, ray_dir.z);
                 let sun_tint = clamp(globals.sun.rgb * globals.params.x, vec3<f32>(0.25), vec3<f32>(1.35));
-                let glow_col = mix(vec3<f32>(0.92, 0.96, 1.0), sun_tint * vec3<f32>(1.08, 1.04, 0.96), 0.45);
-                sky_rgb = sky_rgb + glow_col * (sun_halo * horizon_gate * (1.0 - coverage * 0.45));
+                let glow_col = mix(vec3<f32>(0.90, 0.97, 1.0), sun_tint * vec3<f32>(1.08, 1.04, 0.96), 0.38);
+                let cloud_sun_lift = pow(cos_safe, 3.0) * coverage * 0.42 * sunlit_glow;
+                sky_rgb = sky_rgb
+                    + glow_col * ((sun_halo * (1.0 - coverage * 0.35) + cloud_sun_lift) * horizon_gate * day_gate);
             }
         }
+        let aurora_rgb = eval_glacial_aurora(ray_dir, globals.celestial_a.x, globals.celestial_a.y);
+        let star_rgb = eval_sky_starfield(ray_dir, globals.celestial_a.z, globals.celestial_a.w, coverage);
         let fog_max_sky = clamp(globals.sky_upper.w, 0.0, 1.0);
         let fog2_max_sky = clamp(globals.fog2_color_max.w, 0.0, 1.0);
+        var sky_fog_atten = 0.0;
         if (fog_max_sky > 0.0 || fog2_max_sky > 0.0) {
             let sky_end_z = globals.camera_pos.z + ray_dir.z * SKY_FOG_DIST;
             let sky_fog = eval_combined_height_fog(globals.camera_pos.z, sky_end_z, SKY_FOG_DIST, ray_dir);
@@ -728,6 +949,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 is_linear_only,
             );
             let sky_factor = clamp(sky_fog.factor * zenith_clear, 0.0, 0.98);
+            sky_fog_atten = sky_factor;
             if (sky_factor > 0.0) {
                 var horizon_fog_col = sky_fog.color;
                 if (sky_twilight <= 0.001 && !is_linear_only) {
@@ -740,6 +962,12 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 }
                 sky_rgb = mix(sky_rgb, horizon_fog_col, sky_factor);
             }
+        }
+        // Composite upper-hemisphere aurora borealis ribbons and pinpoint starfield cleanly above
+        // lower horizon fog (softly attenuated near the horizon so mist blends naturally; UNVERIFIED).
+        sky_rgb = sky_rgb + (aurora_rgb + star_rgb) * (1.0 - sky_fog_atten * 0.55);
+        if (globals.sky_tint.w > 0.5) {
+            sky_rgb = sky_rgb * max(globals.sky_tint.rgb, vec3<f32>(0.0));
         }
         return vec4<f32>(sky_rgb, 1.0);
     }
@@ -949,7 +1177,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             let lake_one_minus_nv = 1.0 - lake_ndotv;
             let lake_reflect_dir = reflect(-view_dir, shaded_n);
             let sky_facet = smoothstep(0.05, 0.75, lake_reflect_dir.z);
-            let lake_fresnel = clamp(pow(lake_one_minus_nv, 2.8) * 0.52 * sky_facet, 0.0, 0.55);
+            let lake_fresnel = clamp(pow(max(lake_one_minus_nv, 1e-6), 2.8) * 0.52 * sky_facet, 0.0, 0.55);
             let sky_refl = globals.sky_upper.rgb * globals.params.x * (lake_fresnel * (glaze * glaze) * ice_mask);
             let ice_glow = vec3<f32>(0.0792, 0.1801, 0.2431) * (vc_blue * ice_mask);
             lake_extra_emissive = sky_refl + ice_glow;
@@ -991,7 +1219,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             // when per-instance vertex paint is present: exact identity at white `[1,1,1]`, bounded floor
             // `0.70` so channel-mask vertex paint never crushes geometry to black, zero effect when
             // `has_override_colors` is unset (UNVERIFIED host approximation).
-            let vc_lin = pow(clamp(in.vcolor.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
+            let vc_lin = pow(max(clamp(in.vcolor.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1e-6)), vec3<f32>(2.2));
             let vc_mod = mix(vec3<f32>(1.0), vc_lin, 0.30);
             base_rgb = base_rgb * vc_mod;
         }
@@ -1092,15 +1320,55 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         var sun = vec3<f32>(0.0, 0.0, 0.0);
         var sun_spec = vec3<f32>(0.0, 0.0, 0.0);
         let sun_len = length(globals.sun_dir.xyz);
+        let shadow_strength = clamp(globals.shadow_params.x, 0.0, 1.0);
+        var rt_shadow = 1.0;
         if (sun_len > 1e-6) {
             let sun_dir = globals.sun_dir.xyz / sun_len;
             let sun_ndotl = max(dot(shaded_n, sun_dir), 0.0);
-            sun = globals.sun.rgb * sun_ndotl;
+            if (!sun_occluded && shadow_strength > 0.0 && globals.shadow_params.w > 0.5) {
+                rt_shadow = sample_directional_shadow(in.world_pos, unit, sun_dir);
+            }
+            let direct_shadow_w = clamp(shadow_strength * 1.35, 0.0, 1.0);
+            let eff_rt_shadow = mix(1.0, rt_shadow, direct_shadow_w);
+            visible = visible * eff_rt_shadow;
+            // LightMap coexistence: when a real-time directional sun shadow falls across a sunlit
+            // outdoor lightmapped surface, deepen baked sunlit bounce gently while preserving cool
+            // sky-hemisphere fill so cast tarp/awning shadows stay rich cool blue-grey (UNVERIFIED).
+            let cast_shadow = clamp(1.0 - rt_shadow, 0.0, 1.0) * shadow_strength;
+            if (has_lm && !sun_occluded && cast_shadow > 0.001) {
+                let lm_atten = 1.0 - cast_shadow * 0.50;
+                let cool_fill = mix(vec3<f32>(1.0), vec3<f32>(0.84, 0.90, 1.06), cast_shadow);
+                indirect = max(indirect * (lm_atten * cool_fill), sky_hemi * 0.28);
+            }
+            // Arctic daytime shadow-side cliff contrast (`SouthernShelf_P`: cool sky + neutral-white
+            // sun, twilight == 0): deepen sun-averted rock faces into cool arctic shadow blue without
+            // affecting warm-sun Sanctuary, twilight Glacial, or neutral-sky tests (UNVERIFIED).
+            let is_cool_arctic_day = globals.lightmap_tint.w <= 0.05
+                && globals.sky_upper.b > globals.sky_upper.r * 1.25
+                && globals.sun.r <= globals.sun.b * 1.12
+                && globals.sun.b > 0.2;
+            if (is_cool_arctic_day && !sun_occluded) {
+                let back_sun = clamp(-dot(unit, sun_dir), 0.0, 1.0);
+                let shade_amt = clamp(max(back_sun * 0.78, cast_shadow * 0.58), 0.0, 0.85);
+                if (shade_amt > 0.01) {
+                    indirect = indirect * mix(vec3<f32>(1.0), vec3<f32>(0.40, 0.52, 0.78), shade_amt);
+                }
+            }
+            // Subtle warm sunlit facade lift on warm daytime sunlight (`Sanctuary_P`: warm yellow sun,
+            // twilight == 0) while cast shadows stay cool blue-grey (UNVERIFIED).
+            let is_warm_day_sun = globals.lightmap_tint.w <= 0.001
+                && globals.sun.r > globals.sun.b * 1.12
+                && sun_ndotl > 0.0;
+            if (is_warm_day_sun && !sun_occluded && rt_shadow > 0.5) {
+                indirect = indirect * vec3<f32>(1.10, 1.07, 1.00);
+            }
+            let sun_warm_lift = select(vec3<f32>(1.0), vec3<f32>(1.22, 1.14, 1.00), is_warm_day_sun);
+            sun = globals.sun.rgb * sun_warm_lift * sun_ndotl;
             // Exact compiled D3D9 Phong sun specular gated by sun visibility (UNVERIFIED live calibration).
             if (sun_ndotl > 0.0 && visible > 0.0) {
                 let rdotl = max(dot(reflect_dir, sun_dir), 0.0);
                 if (rdotl > 0.0) {
-                    let spec_lobe = pow(rdotl, spec_power);
+                    let spec_lobe = pow(max(rdotl, 1e-6), spec_power);
                     sun_spec = globals.sun.rgb * (spec_lobe * spec_norm * fresnel_factor * visible);
                 }
             }
@@ -1167,7 +1435,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                                     if (atten > 0.02) {
                                         let rdotl = max(dot(reflect_dir, l_dir), 0.0);
                                         if (rdotl > 0.0) {
-                                            let spec_lobe = pow(rdotl, spec_power);
+                                            let spec_lobe = pow(max(rdotl, 1e-6), spec_power);
                                             let spec_contrib = dl.color_kind.rgb * (spec_lobe * spec_norm * fresnel_factor * atten);
                                             if (is_static_baked) {
                                                 static_spec = static_spec + spec_contrib;
@@ -1185,9 +1453,11 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         }
         // Soft-compress post-exposure runtime dynamic light radiance separately from unlightmapped baked static
         // light fill so static fire-barrel lights never double-light lightmapped walls or blow out unlightmapped
-        // props/actors, while true dynamic/movable/toggleable/transient lights stay crisp everywhere (UNVERIFIED).
-        let dyn_exposed = dynamic_sum * globals.params.x;
-        let dyn_soft = dyn_exposed / (vec3<f32>(1.0) + dyn_exposed * 0.35);
+        // props/actors, while true dynamic/movable/toggleable/transient lights (incl. warm fire barrels) stay
+        // vivid against cool snow shadows (UNVERIFIED).
+        let dyn_warm = smoothstep(1.25, 2.40, dynamic_sum.r / max(dynamic_sum.b, 1e-4));
+        let dyn_exposed = dynamic_sum * (globals.params.x * (1.0 + 0.38 * dyn_warm));
+        let dyn_soft = dyn_exposed / (vec3<f32>(1.0) + dyn_exposed * mix(0.35, 0.24, dyn_warm));
         // Unshadowed `StaticLightCollectionActor` baked point lights (e.g. Brightness=8.0 indoor desk
         // lamps) only run on unlightmapped static meshes (`!has_lm`); keep their unshadowed fill subtle
         // so nearby unlightmapped furniture/rubble never washes out into flat neon salmon/peach slabs
@@ -1653,18 +1923,136 @@ fn normalize_sky_time_column(time_of_day: f32) -> Option<f32> {
     col.is_finite().then_some(col)
 }
 
+/// Optional per-frame live visual tuning overrides for `--live-tune` and runtime diagnostics.
+/// Every `None` field leaves the scene's cooked/computed lighting untouched (**UNVERIFIED**).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LiveRenderOverrides {
+    pub sun_direction: Option<[f32; 3]>,
+    pub sun_intensity_scale: Option<f32>,
+    pub sun_color_rgb: Option<[f32; 3]>,
+    pub shadow_strength: Option<f32>,
+    pub shadow_bias: Option<f32>,
+    pub fog_density_scale: Option<f32>,
+    pub fog_color_rgb: Option<[f32; 3]>,
+    pub sky_tint_rgb: Option<[f32; 3]>,
+    pub aurora_intensity: Option<f32>,
+    pub star_visibility: Option<f32>,
+    pub cloud_brightness: Option<f32>,
+}
+
+/// Computes a texel-snapped orthographic directional shadow-map view-projection matrix (standard
+/// `wgpu` NDC depth `[0, 1]` where `0` is closest to the sun and `1` is farthest) centered ahead of
+/// the camera along `cam_forward` (**UNVERIFIED** host rendering math).
+///
+/// Returns `None` if `sun_toward` is non-finite, zero, or at/below the horizon (`z <= 0.02`).
+fn compute_directional_shadow_vp(
+    sun_toward: [f32; 3],
+    eye: [f32; 3],
+    cam_forward: [f64; 3],
+    shadow_dim: u32,
+) -> Option<Mat4> {
+    if !sun_toward.iter().all(|v| v.is_finite())
+        || !eye.iter().all(|v| v.is_finite())
+        || !cam_forward.iter().all(|v| v.is_finite())
+        || shadow_dim == 0
+    {
+        return None;
+    }
+    let sx = f64::from(sun_toward[0]);
+    let sy = f64::from(sun_toward[1]);
+    let sz = f64::from(sun_toward[2]);
+    let s_len_sq = sx * sx + sy * sy + sz * sz;
+    if !s_len_sq.is_finite() || s_len_sq <= 1e-10 {
+        return None;
+    }
+    let inv_s = 1.0 / sqrt_f64(s_len_sq);
+    let sun_u = [sx * inv_s, sy * inv_s, sz * inv_s];
+    if sun_u[2] <= 0.02 {
+        return None;
+    }
+    // Light rays travel along `-sun_u` (into shadow map +Z).
+    let fwd = [-sun_u[0], -sun_u[1], -sun_u[2]];
+    let up_ref = if fwd[2].abs() < 0.99 {
+        [0.0_f64, 0.0, 1.0]
+    } else {
+        [1.0_f64, 0.0, 0.0]
+    };
+    let cross = |a: [f64; 3], b: [f64; 3]| -> [f64; 3] {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let dot3 = |a: [f64; 3], b: [f64; 3]| -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] };
+    let r_raw = cross(up_ref, fwd);
+    let r_len = sqrt_f64(dot3(r_raw, r_raw));
+    if !r_len.is_finite() || r_len <= 1e-10 {
+        return None;
+    }
+    let right = [r_raw[0] / r_len, r_raw[1] / r_len, r_raw[2] / r_len];
+    let up = cross(fwd, right);
+
+    let fwd_off = f64::from(DIRECTIONAL_SHADOW_FORWARD_OFFSET_UU);
+    let focus = [
+        f64::from(eye[0]) + cam_forward[0] * fwd_off,
+        f64::from(eye[1]) + cam_forward[1] * fwd_off,
+        f64::from(eye[2]) + cam_forward[2] * fwd_off,
+    ];
+    let half_ext = f64::from(DIRECTIONAL_SHADOW_HALF_EXTENT_UU);
+    let depth_half = f64::from(DIRECTIONAL_SHADOW_DEPTH_HALF_UU);
+    let texel = (2.0 * half_ext) / f64::from(shadow_dim);
+
+    let fx = (dot3(focus, right) / texel).floor() * texel;
+    let fy = (dot3(focus, up) / texel).floor() * texel;
+    let fz = dot3(focus, fwd);
+
+    let inv_r = 1.0 / half_ext;
+    let inv_2z = 1.0 / (2.0 * depth_half);
+    let mat = Mat4 {
+        cols: [
+            [(right[0] * inv_r) as f32, (up[0] * inv_r) as f32, (fwd[0] * inv_2z) as f32, 0.0],
+            [(right[1] * inv_r) as f32, (up[1] * inv_r) as f32, (fwd[1] * inv_2z) as f32, 0.0],
+            [(right[2] * inv_r) as f32, (up[2] * inv_r) as f32, (fwd[2] * inv_2z) as f32, 0.0],
+            [(-fx * inv_r) as f32, (-fy * inv_r) as f32, (-(fz - depth_half) * inv_2z) as f32, 1.0],
+        ],
+    };
+    mat.is_finite().then_some(mat)
+}
+
 /// The per-frame uniforms for `view_proj`, `eye`, and `lighting` (including distance fog, optional rim colour,
-/// and optional dynamic sky `Time_of_Day` override).
+/// optional dynamic sky `Time_of_Day` override, directional shadow parameters, and celestial sky inputs).
 #[cfg(test)]
 fn globals_bytes(view_proj: &Mat4, eye: [f32; 3], lighting: &Lighting) -> Vec<u8> {
     globals_bytes_with_sky_time(view_proj, eye, lighting, lighting.sky_time_of_day())
 }
 
+#[cfg(test)]
 fn globals_bytes_with_sky_time(
     view_proj: &Mat4,
     eye: [f32; 3],
     lighting: &Lighting,
     sky_time_of_day: Option<f32>,
+) -> Vec<u8> {
+    globals_bytes_full(
+        view_proj,
+        eye,
+        lighting,
+        sky_time_of_day,
+        &Mat4::IDENTITY,
+        [0.0, DEFAULT_DIRECTIONAL_SHADOW_BIAS, 1.0 / (DIRECTIONAL_SHADOW_MAP_SIZE as f32), 0.0],
+        None,
+    )
+}
+
+fn globals_bytes_full(
+    view_proj: &Mat4,
+    eye: [f32; 3],
+    lighting: &Lighting,
+    sky_time_of_day: Option<f32>,
+    shadow_view_proj: &Mat4,
+    shadow_params: [f32; 4],
+    sky_tint_rgb: Option<[f32; 3]>,
 ) -> Vec<u8> {
     let fog = lighting.fog.sanitized();
     let eye = if eye.iter().all(|c| c.is_finite()) {
@@ -1702,6 +2090,17 @@ fn globals_bytes_with_sky_time(
         ],
         _ => [1.0, 1.0, 1.0, 0.0],
     };
+    let celestial_a = [
+        fog.aurora_intensity.clamp(0.0, 2.0),
+        fog.aurora_ribbon_phase.rem_euclid(1.0),
+        fog.star_visibility.clamp(0.0, 2.0),
+        fog.star_twinkle_phase.rem_euclid(1.0),
+    ];
+    let celestial_b = [fog.cloud_brightness.clamp(0.0, 4.0), fog.sunlit_horizon_glow.clamp(0.0, 2.0), 0.0, 0.0];
+    let sky_tint_row = match sky_tint_rgb.filter(|c| c.iter().all(|v| v.is_finite() && *v >= 0.0)) {
+        Some(c) => [c[0].clamp(0.0, 4.0), c[1].clamp(0.0, 4.0), c[2].clamp(0.0, 4.0), 1.0],
+        None => [1.0, 1.0, 1.0, 0.0],
+    };
     let mut out = Vec::with_capacity(GLOBALS_BYTES as usize);
     matrix_bytes(view_proj, &mut out);
     let rows: [[f32; 4]; 12] = [
@@ -1719,6 +2118,13 @@ fn globals_bytes_with_sky_time(
         lightmap_tint_row,
     ];
     for row in rows {
+        for v in row {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    matrix_bytes(shadow_view_proj, &mut out);
+    let tail_rows: [[f32; 4]; 4] = [shadow_params, celestial_a, celestial_b, sky_tint_row];
+    for row in tail_rows {
         for v in row {
             out.extend_from_slice(&v.to_le_bytes());
         }
@@ -2032,6 +2438,18 @@ pub struct FogParams {
     /// Optional dynamic sky `Time_of_Day` override (`0.0..SKY_TIME_AXIS`) driving the sky strip column
     /// (`material.sky.x` / `globals.fog2_extra.z`; `None` keeps the cooked sky scalar; **UNVERIFIED**).
     pub(crate) sky_time_of_day: Option<f32>,
+    /// Procedural Glacial aurora borealis intensity (`0.0` disables; **UNVERIFIED**).
+    pub(crate) aurora_intensity: f32,
+    /// Procedural Glacial aurora borealis curtain phase in `[0.0, 1.0)` (**UNVERIFIED**).
+    pub(crate) aurora_ribbon_phase: f32,
+    /// Procedural upper-sky pinpoint starfield visibility (`0.0` disables; **UNVERIFIED**).
+    pub(crate) star_visibility: f32,
+    /// Procedural starfield twinkle phase in `[0.0, 1.0)` (**UNVERIFIED**).
+    pub(crate) star_twinkle_phase: f32,
+    /// Sunlit sky cloud brightness multiplier (`1.0` default; **UNVERIFIED**).
+    pub(crate) cloud_brightness: f32,
+    /// Daytime sunlit horizon/cloud scatter glow weight (`0.0` disables extra Mie glare; **UNVERIFIED**).
+    pub(crate) sunlit_horizon_glow: f32,
 }
 
 /// Evaluates one height-fog layer's opacity factor on CPU (mirroring WGSL `eval_height_fog_factor`).
@@ -2259,20 +2677,18 @@ fn calibrate_height_fog_layer_values(hf: HeightFogValues, is_secondary: bool) ->
         } else {
             0.0
         };
-        // Preserve optical depth close to cooked `raw_density` so arctic blizzard fog visibly
-        // builds over `500..2,200 uu` (`UNVERIFIED` host calibration).
-        let density = (raw_density * 0.95).clamp(5.0e-5, 3.2e-4);
+        // Preserve optical depth cleanly so foreground snow stays deep cobalt-blue while midground/distant
+        // geometry builds arctic mist without over-washing mid-range arenas (`UNVERIFIED` host calibration).
+        let density = (raw_density * 0.72).clamp(5.0e-5, 3.2e-4);
         let max_opacity =
-            (0.72 + smoothstep_f32(5.0e-5, 3.0e-4, raw_density) * 0.20).clamp(0.72, 0.92);
-        // Preserve luminous HDR in-scattering radiance and true periwinkle chromaticity (no excess
-        // green lift) for saturated cool-blue high-density arctic fog (e.g. live-confirmed
-        // Glacial_P.HeightFog_0 `[85, 145, 251]`, StartDistance=0) so ACES filmic + Scene_MidTones
-        // hit real BL2's glowing periwinkle horizon (`~[99, 170, 255]`; UNVERIFIED host calibration).
+            (0.68 + smoothstep_f32(5.0e-5, 3.0e-4, raw_density) * 0.18).clamp(0.68, 0.86);
+        // Preserve rich cobalt-blue chromaticity for saturated cool-blue high-density arctic fog
+        // without excessive HDR cyan washout through ACES filmic tonemapping (UNVERIFIED host calibration).
         if color[2] > 0.70 && color[2] > color[0] * 1.8 {
             color = [
-                (color[0] * 1.16 + 0.022).clamp(color_floor, 2.0),
-                (color[1] * 1.30 + 0.022).clamp(color_floor, 2.0),
-                (color[2] * 2.55 + 0.190).clamp(color_floor, 2.8),
+                (color[0] * 0.88 + 0.012).clamp(color_floor, 1.6),
+                (color[1] * 0.96 + 0.012).clamp(color_floor, 1.6),
+                (color[2] * 1.55 + 0.060).clamp(color_floor, 2.2),
             ];
         }
         return FogLayerParams {
@@ -2346,6 +2762,12 @@ impl FogParams {
             lightmap_tint: None,
             sky_twilight_weight: 0.0,
             sky_time_of_day: None,
+            aurora_intensity: 0.0,
+            aurora_ribbon_phase: 0.0,
+            star_visibility: 0.0,
+            star_twinkle_phase: 0.0,
+            cloud_brightness: 1.0,
+            sunlit_horizon_glow: 0.0,
         }
     }
 
@@ -2367,6 +2789,12 @@ impl FogParams {
             lightmap_tint: None,
             sky_twilight_weight: 0.0,
             sky_time_of_day: None,
+            aurora_intensity: 0.0,
+            aurora_ribbon_phase: 0.0,
+            star_visibility: 0.0,
+            star_twinkle_phase: 0.0,
+            cloud_brightness: 1.0,
+            sunlit_horizon_glow: 0.0,
         }
     }
 
@@ -2398,6 +2826,12 @@ impl FogParams {
             lightmap_tint: None,
             sky_twilight_weight: 0.0,
             sky_time_of_day: None,
+            aurora_intensity: 0.0,
+            aurora_ribbon_phase: 0.0,
+            star_visibility: 0.0,
+            star_twinkle_phase: 0.0,
+            cloud_brightness: 1.0,
+            sunlit_horizon_glow: 0.0,
         }
     }
 
@@ -2470,6 +2904,12 @@ impl FogParams {
                 lightmap_tint: None,
                 sky_twilight_weight: 0.0,
                 sky_time_of_day: None,
+                aurora_intensity: 0.0,
+                aurora_ribbon_phase: 0.0,
+                star_visibility: 0.0,
+                star_twinkle_phase: 0.0,
+                cloud_brightness: 1.0,
+                sunlit_horizon_glow: 0.0,
             };
         }
         let color = match sampled_sky {
@@ -2562,6 +3002,12 @@ impl FogParams {
             0.0
         };
         let sky_time_of_day = self.sky_time_of_day.filter(|t| t.is_finite());
+        let aurora_intensity = if self.aurora_intensity.is_finite() { self.aurora_intensity.clamp(0.0, 2.0) } else { 0.0 };
+        let aurora_ribbon_phase = if self.aurora_ribbon_phase.is_finite() { self.aurora_ribbon_phase.rem_euclid(1.0) } else { 0.0 };
+        let star_visibility = if self.star_visibility.is_finite() { self.star_visibility.clamp(0.0, 2.0) } else { 0.0 };
+        let star_twinkle_phase = if self.star_twinkle_phase.is_finite() { self.star_twinkle_phase.rem_euclid(1.0) } else { 0.0 };
+        let cloud_brightness = if self.cloud_brightness.is_finite() && self.cloud_brightness > 0.0 { self.cloud_brightness.clamp(0.0, 4.0) } else { 1.0 };
+        let sunlit_horizon_glow = if self.sunlit_horizon_glow.is_finite() { self.sunlit_horizon_glow.clamp(0.0, 2.0) } else { 0.0 };
         Self {
             color,
             start,
@@ -2578,6 +3024,12 @@ impl FogParams {
             lightmap_tint,
             sky_twilight_weight,
             sky_time_of_day,
+            aurora_intensity,
+            aurora_ribbon_phase,
+            star_visibility,
+            star_twinkle_phase,
+            cloud_brightness,
+            sunlit_horizon_glow,
         }
     }
 
@@ -2694,7 +3146,31 @@ impl Lighting {
         if fog.sky_time_of_day.is_none() {
             fog.sky_time_of_day = self.fog.sky_time_of_day;
         }
+        if fog.aurora_intensity == 0.0
+            && fog.star_visibility == 0.0
+            && fog.sunlit_horizon_glow == 0.0
+            && (fog.cloud_brightness - 1.0).abs() < 1e-6
+        {
+            fog.aurora_intensity = self.fog.aurora_intensity;
+            fog.aurora_ribbon_phase = self.fog.aurora_ribbon_phase;
+            fog.star_visibility = self.fog.star_visibility;
+            fog.star_twinkle_phase = self.fog.star_twinkle_phase;
+            fog.cloud_brightness = self.fog.cloud_brightness;
+            fog.sunlit_horizon_glow = self.fog.sunlit_horizon_glow;
+        }
         self.fog = fog;
+        self
+    }
+
+    /// Attaches [`crate::daynight::CelestialSkyState`] aurora, starfield, sunlit cloud brightness,
+    /// and solar horizon glow parameters onto this [`Lighting`] preset (**UNVERIFIED**).
+    pub fn with_celestial_sky(mut self, sky: &crate::daynight::CelestialSkyState) -> Lighting {
+        self.fog.aurora_intensity = if sky.aurora_intensity.is_finite() { sky.aurora_intensity.clamp(0.0, 2.0) } else { 0.0 };
+        self.fog.aurora_ribbon_phase = if sky.aurora_ribbon_phase.is_finite() { sky.aurora_ribbon_phase.rem_euclid(1.0) } else { 0.0 };
+        self.fog.star_visibility = if sky.star_visibility.is_finite() { sky.star_visibility.clamp(0.0, 2.0) } else { 0.0 };
+        self.fog.star_twinkle_phase = if sky.star_twinkle_phase.is_finite() { sky.star_twinkle_phase.rem_euclid(1.0) } else { 0.0 };
+        self.fog.cloud_brightness = if sky.cloud_brightness.is_finite() && sky.cloud_brightness > 0.0 { sky.cloud_brightness.clamp(0.0, 4.0) } else { 1.0 };
+        self.fog.sunlit_horizon_glow = if sky.sunlit_horizon_glow.is_finite() { sky.sunlit_horizon_glow.clamp(0.0, 2.0) } else { 0.0 };
         self
     }
 
@@ -2782,7 +3258,7 @@ impl Lighting {
             .as_ref()
             .and_then(|pp| pp.rim_shader_color)
             .and_then(sanitize_rim_color);
-        Lighting {
+        let mut out = Lighting {
             sun_direction: sun.toward(),
             sun: sun_light,
             sky_upper,
@@ -2790,7 +3266,11 @@ impl Lighting {
             exposure,
             fog,
         }
-        .with_rim_color(rim_color)
+        .with_rim_color(rim_color);
+        if let Some(celestial) = &lights.celestial_sky {
+            out = out.with_celestial_sky(celestial);
+        }
+        out
     }
 
     /// Re-evaluates [`Lighting`] from `lights` with a live [`crate::daynight::DayNightSample`]
@@ -2872,7 +3352,7 @@ impl Lighting {
             .and_then(|pp| pp.rim_shader_color)
             .and_then(sanitize_rim_color)
             .or_else(|| self.rim_color());
-        Lighting {
+        let mut out = Lighting {
             sun_direction: sun.toward(),
             sun: sun_light,
             sky_upper,
@@ -2880,7 +3360,18 @@ impl Lighting {
             exposure,
             fog,
         }
-        .with_rim_color(rim_color)
+        .with_rim_color(rim_color);
+        if let Some(celestial) = &lights.celestial_sky {
+            out = out.with_celestial_sky(celestial);
+        } else {
+            out.fog.aurora_intensity = self.fog.aurora_intensity;
+            out.fog.aurora_ribbon_phase = self.fog.aurora_ribbon_phase;
+            out.fog.star_visibility = self.fog.star_visibility;
+            out.fog.star_twinkle_phase = self.fog.star_twinkle_phase;
+            out.fog.cloud_brightness = self.fog.cloud_brightness;
+            out.fog.sunlit_horizon_glow = self.fog.sunlit_horizon_glow;
+        }
+        out
     }
 }
 
@@ -4010,6 +4501,10 @@ struct SharedDeviceResources {
     lighting_layout: wgpu::BindGroupLayout,
     layout: wgpu::PipelineLayout,
     depth_prepass_layout: wgpu::PipelineLayout,
+    shadow_globals_layout: wgpu::BindGroupLayout,
+    shadow_opaque_pipeline: wgpu::RenderPipeline,
+    shadow_masked_pipeline: wgpu::RenderPipeline,
+    shadow_sampler: wgpu::Sampler,
     sampler: wgpu::Sampler,
     /// Shared clamp-to-edge linear sampler used by both sky strips and baked lightmap/shadow atlases.
     clamp_sampler: wgpu::Sampler,
@@ -4153,8 +4648,29 @@ impl SharedDeviceResources {
             entries: &[
                 uniform(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
                 uniform(1, wgpu::ShaderStages::FRAGMENT),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
             ],
         });
+        let shadow_globals_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("directional shadow globals"),
+                entries: &[uniform(0, wgpu::ShaderStages::VERTEX)],
+            });
         let material_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("material"),
             entries: &[
@@ -4207,6 +4723,124 @@ impl SharedDeviceResources {
                 bind_group_layouts: &[Some(&globals_layout)],
                 immediate_size: 0,
             });
+        let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("directional shadow shader"),
+            source: wgpu::ShaderSource::Wgsl(SHADOW_SHADER.into()),
+        });
+        let shadow_opaque_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("directional shadow opaque"),
+                bind_group_layouts: &[Some(&shadow_globals_layout)],
+                immediate_size: 0,
+            });
+        let shadow_masked_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("directional shadow masked"),
+                bind_group_layouts: &[Some(&shadow_globals_layout), Some(&material_layout)],
+                immediate_size: 0,
+            });
+        let shadow_bias_state = wgpu::DepthBiasState {
+            constant: 2,
+            slope_scale: 1.75,
+            clamp: 0.0,
+        };
+        let shadow_opaque_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("directional shadow opaque"),
+                layout: Some(&shadow_opaque_layout),
+                vertex: wgpu::VertexState {
+                    module: &shadow_shader,
+                    entry_point: Some("vs_shadow_opaque"),
+                    compilation_options: Default::default(),
+                    buffers: &[
+                        Some(wgpu::VertexBufferLayout {
+                            array_stride: VERTEX_BYTES as u64,
+                            step_mode: wgpu::VertexStepMode::Vertex,
+                            attributes: &wgpu::vertex_attr_array![0 => Float32x3],
+                        }),
+                        Some(wgpu::VertexBufferLayout {
+                            array_stride: INSTANCE_BYTES,
+                            step_mode: wgpu::VertexStepMode::Instance,
+                            attributes: &wgpu::vertex_attr_array![
+                                3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4
+                            ],
+                        }),
+                    ],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: FRONT_FACE,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: Default::default(),
+                    bias: shadow_bias_state,
+                }),
+                multisample: Default::default(),
+                fragment: None,
+                multiview_mask: None,
+                cache: None,
+            });
+        let shadow_masked_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("directional shadow masked"),
+                layout: Some(&shadow_masked_layout),
+                vertex: wgpu::VertexState {
+                    module: &shadow_shader,
+                    entry_point: Some("vs_shadow_masked"),
+                    compilation_options: Default::default(),
+                    buffers: &[
+                        Some(wgpu::VertexBufferLayout {
+                            array_stride: VERTEX_BYTES as u64,
+                            step_mode: wgpu::VertexStepMode::Vertex,
+                            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 2 => Float32x2],
+                        }),
+                        Some(wgpu::VertexBufferLayout {
+                            array_stride: INSTANCE_BYTES,
+                            step_mode: wgpu::VertexStepMode::Instance,
+                            attributes: &wgpu::vertex_attr_array![
+                                3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4
+                            ],
+                        }),
+                    ],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: FRONT_FACE,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: Default::default(),
+                    bias: shadow_bias_state,
+                }),
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shadow_shader,
+                    entry_point: Some("fs_shadow_masked"),
+                    compilation_options: Default::default(),
+                    targets: &[],
+                }),
+                multiview_mask: None,
+                cache: None,
+            });
+        let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("directional shadow pcf"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
+        });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("material"),
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -4272,6 +4906,10 @@ impl SharedDeviceResources {
             lighting_layout,
             layout,
             depth_prepass_layout,
+            shadow_globals_layout,
+            shadow_opaque_pipeline,
+            shadow_masked_pipeline,
+            shadow_sampler,
             sampler,
             clamp_sampler,
             grey,
@@ -4293,18 +4931,28 @@ impl SharedDeviceResources {
         RENDER_PIPELINE_COMPILES.fetch_add(1, Ordering::Relaxed);
         #[cfg(test)]
         self.render_pipeline_compiles.fetch_add(1, Ordering::Relaxed);
+        self.build_depth_prepass_pipeline_with_module(&self.device, &self.shader, two_sided, mirrored)
+    }
+
+    fn build_depth_prepass_pipeline_with_module(
+        &self,
+        device: &wgpu::Device,
+        module: &wgpu::ShaderModule,
+        two_sided: bool,
+        mirrored: bool,
+    ) -> wgpu::RenderPipeline {
         let front_face = if mirrored {
             MIRRORED_FRONT_FACE
         } else {
             FRONT_FACE
         };
         let cull_mode = (!two_sided).then_some(wgpu::Face::Back);
-        self.device
+        device
             .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("scene depth prepass"),
                 layout: Some(&self.depth_prepass_layout),
                 vertex: wgpu::VertexState {
-                    module: &self.shader,
+                    module,
                     entry_point: Some("vs_depth_prepass"),
                     compilation_options: Default::default(),
                     buffers: &[
@@ -4351,6 +4999,17 @@ impl SharedDeviceResources {
         RENDER_PIPELINE_COMPILES.fetch_add(1, Ordering::Relaxed);
         #[cfg(test)]
         self.render_pipeline_compiles.fetch_add(1, Ordering::Relaxed);
+        self.build_scene_pipeline_with_module(&self.device, &self.shader, pass, two_sided, mirrored)
+    }
+
+    fn build_scene_pipeline_with_module(
+        &self,
+        device: &wgpu::Device,
+        module: &wgpu::ShaderModule,
+        pass: Pass,
+        two_sided: bool,
+        mirrored: bool,
+    ) -> wgpu::RenderPipeline {
         let front_face = if mirrored {
             MIRRORED_FRONT_FACE
         } else {
@@ -4383,12 +5042,12 @@ impl SharedDeviceResources {
             Pass::Sky => (false, wgpu::CompareFunction::Always),
             _ => (false, wgpu::CompareFunction::GreaterEqual),
         };
-        self.device
+        device
             .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("scene"),
                 layout: Some(&self.layout),
                 vertex: wgpu::VertexState {
-                    module: &self.shader,
+                    module,
                     entry_point: Some("vs_main"),
                     compilation_options: Default::default(),
                     buffers: &[
@@ -4430,7 +5089,7 @@ impl SharedDeviceResources {
                 }),
                 multisample: Default::default(),
                 fragment: Some(wgpu::FragmentState {
-                    module: &self.shader,
+                    module,
                     entry_point: Some("fs_main"),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
@@ -5115,17 +5774,25 @@ struct DynamicInstanceSlot {
 /// The uploaded scene and the pipelines that draw it.
 pub struct SceneRenderer {
     format: wgpu::TextureFormat,
-    #[cfg(test)]
     shared_resources: Arc<SharedDeviceResources>,
     pipelines: DetMap<(Pass, bool, bool), wgpu::RenderPipeline>,
     depth_prepass_pipelines: DetMap<(bool, bool), wgpu::RenderPipeline>,
     globals: wgpu::Buffer,
     lights_buffer: wgpu::Buffer,
+    shadow_globals: wgpu::Buffer,
+    shadow_globals_group: wgpu::BindGroup,
+    _shadow_depth_texture: wgpu::Texture,
+    shadow_depth_view: wgpu::TextureView,
+    shadow_map_dim: u32,
+    shadow_strength: f32,
+    live_overrides: LiveRenderOverrides,
     dynamic_light_count: AtomicUsize,
     light_cache: Mutex<DynamicLightCache>,
     dynamic_light_cull_distance_uu: f32,
     detail_cull_min_dist_uu: f32,
     detail_cull_tan_threshold: f32,
+    shadow_opaque_scratch: Vec<usize>,
+    shadow_masked_scratch: Vec<usize>,
     sky_visible_scratch: Vec<usize>,
     opaque_visible_scratch: Vec<usize>,
     masked_visible_scratch: Vec<usize>,
@@ -5345,6 +6012,58 @@ impl SceneRenderer {
             Arc::new(SharedDeviceResources::create(device, queue))
         };
 
+        let max_dimension = device.limits().max_texture_dimension_2d;
+        let shadow_map_dim = DIRECTIONAL_SHADOW_MAP_SIZE.min(max_dimension).max(256);
+        let shadow_depth_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("directional shadow depth"),
+            size: wgpu::Extent3d {
+                width: shadow_map_dim,
+                height: shadow_map_dim,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let shadow_depth_view = shadow_depth_texture.create_view(&Default::default());
+        // Clear the directional shadow depth map to 1.0 once at startup so its initial layout is
+        // valid even on frames where directional shadowing is disabled.
+        {
+            let mut init_enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("init directional shadow depth"),
+            });
+            let _ = init_enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("clear directional shadow depth"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &shadow_depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            queue.submit([init_enc.finish()]);
+        }
+        let shadow_globals = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("directional shadow globals"),
+            size: 64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let shadow_globals_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("directional shadow globals"),
+            layout: &shared.shadow_globals_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: shadow_globals.as_entire_binding(),
+            }],
+        });
         let globals = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("globals"),
             size: GLOBALS_BYTES,
@@ -5369,11 +6088,18 @@ impl SceneRenderer {
                     binding: 1,
                     resource: lights_buffer.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&shadow_depth_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&shared.shadow_sampler),
+                },
             ],
         });
 
         let mut upload = UploadStats::default();
-        let max_dimension = device.limits().max_texture_dimension_2d;
         let supports_bc = device
             .features()
             .contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
@@ -6440,15 +7166,25 @@ impl SceneRenderer {
 
         Ok(SceneRenderer {
             format,
+            shared_resources: shared.clone(),
             pipelines,
             depth_prepass_pipelines,
             globals,
             lights_buffer,
+            shadow_globals,
+            shadow_globals_group,
+            _shadow_depth_texture: shadow_depth_texture,
+            shadow_depth_view,
+            shadow_map_dim,
+            shadow_strength: DEFAULT_DIRECTIONAL_SHADOW_STRENGTH,
+            live_overrides: LiveRenderOverrides::default(),
             dynamic_light_count: AtomicUsize::new(0),
             light_cache: Mutex::new(DynamicLightCache::new(DEFAULT_SCENE_MAX_DYNAMIC_LIGHTS)),
             dynamic_light_cull_distance_uu: DEFAULT_DYNAMIC_LIGHT_CULL_DISTANCE_UU,
             detail_cull_min_dist_uu: DEFAULT_DETAIL_CULL_MIN_DIST_UU,
             detail_cull_tan_threshold: DEFAULT_DETAIL_CULL_TAN_THRESHOLD,
+            shadow_opaque_scratch: Vec::new(),
+            shadow_masked_scratch: Vec::new(),
             sky_visible_scratch: Vec::new(),
             opaque_visible_scratch: Vec::new(),
             masked_visible_scratch: Vec::new(),
@@ -6481,8 +7217,6 @@ impl SceneRenderer {
             last_culled_blended: 0,
             last_state_binds: StateBindStats::default(),
             upload,
-            #[cfg(test)]
-            shared_resources: shared,
         })
     }
 
@@ -6516,6 +7250,184 @@ impl SceneRenderer {
     /// lane PERF-WIRE, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** live progression).
     pub fn set_lighting(&mut self, lighting: Lighting) {
         self.lighting = lighting;
+    }
+
+    /// Sets live visual tuning overrides for `--live-tune` without mutating the base scene
+    /// [`Lighting`] (clearing any `Option` field restores the cooked/derived scene value;
+    /// **UNVERIFIED**).
+    pub fn set_live_render_overrides(&mut self, overrides: LiveRenderOverrides) {
+        self.live_overrides = overrides;
+    }
+
+    /// Returns the currently active [`LiveRenderOverrides`].
+    pub fn live_render_overrides(&self) -> &LiveRenderOverrides {
+        &self.live_overrides
+    }
+
+    /// Sets the default directional sun shadow strength (`0.0` disables the directional shadow
+    /// pass cleanly, `1.0` full modulation; overridden when `live_overrides.shadow_strength` is
+    /// `Some`; **UNVERIFIED**).
+    pub fn set_shadow_strength(&mut self, strength: f32) {
+        self.shadow_strength = if strength.is_finite() {
+            strength.clamp(0.0, 1.0)
+        } else {
+            DEFAULT_DIRECTIONAL_SHADOW_STRENGTH
+        };
+    }
+
+    /// Returns the built-in scene WGSL shader source (useful as a template for `--live-tune`
+    /// shader hot-reload via [`SceneRenderer::reload_scene_shader_wgsl`]).
+    pub fn default_scene_shader_wgsl() -> &'static str {
+        SHADER
+    }
+
+    /// Validates and compiles a replacement scene WGSL shader module and rebuilds all active scene
+    /// and depth-prepass pipelines using `wgpu::ErrorFilter::Validation`.
+    ///
+    /// On any WGSL syntax, type, or pipeline layout validation error, returns `Err(message)` while
+    /// keeping the previous working pipelines 100% intact (never panics; **UNVERIFIED**).
+    pub fn reload_scene_shader_wgsl(
+        &mut self,
+        device: &wgpu::Device,
+        wgsl_source: &str,
+    ) -> Result<(), String> {
+        if wgsl_source.trim().is_empty() {
+            return Err("scene WGSL shader source is empty".into());
+        }
+        let shader_internal_scope = device.push_error_scope(wgpu::ErrorFilter::Internal);
+        let shader_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("scene shader hot-reload"),
+            source: wgpu::ShaderSource::Wgsl(wgsl_source.into()),
+        });
+        let val_err = crate::executor::block_on(shader_scope.pop());
+        let int_err = crate::executor::block_on(shader_internal_scope.pop());
+        if let Some(err) = val_err.or(int_err) {
+            return Err(format!("WGSL validation error: {err}"));
+        }
+
+        let pipe_internal_scope = device.push_error_scope(wgpu::ErrorFilter::Internal);
+        let pipe_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let mut new_pipelines: DetMap<(Pass, bool, bool), wgpu::RenderPipeline> = DetMap::new();
+        for &(pass, two_sided, mirrored) in self.pipelines.keys() {
+            let p = self.shared_resources.build_scene_pipeline_with_module(
+                device,
+                &module,
+                pass,
+                two_sided,
+                mirrored,
+            );
+            new_pipelines.insert((pass, two_sided, mirrored), p);
+        }
+        let mut new_depth_pipelines: DetMap<(bool, bool), wgpu::RenderPipeline> = DetMap::new();
+        for &(two_sided, mirrored) in self.depth_prepass_pipelines.keys() {
+            let p = self
+                .shared_resources
+                .build_depth_prepass_pipeline_with_module(device, &module, two_sided, mirrored);
+            new_depth_pipelines.insert((two_sided, mirrored), p);
+        }
+        let pipe_val_err = crate::executor::block_on(pipe_scope.pop());
+        let pipe_int_err = crate::executor::block_on(pipe_internal_scope.pop());
+        if let Some(err) = pipe_val_err.or(pipe_int_err) {
+            return Err(format!("pipeline validation error: {err}"));
+        }
+
+        self.pipelines = new_pipelines;
+        self.depth_prepass_pipelines = new_depth_pipelines;
+        Ok(())
+    }
+
+    /// Computes `(effective_lighting, shadow_strength, shadow_bias, sky_tint_rgb)` by layering
+    /// [`LiveRenderOverrides`] over `self.lighting` on the stack (zero heap allocations).
+    fn effective_frame_lighting(&self) -> (Lighting, f32, f32, Option<[f32; 3]>) {
+        let mut lit = self.lighting;
+        let ov = &self.live_overrides;
+        if let Some(dir) = ov.sun_direction
+            && dir.iter().all(|v| v.is_finite())
+        {
+            let len_sq = f64::from(dir[0]) * f64::from(dir[0])
+                + f64::from(dir[1]) * f64::from(dir[1])
+                + f64::from(dir[2]) * f64::from(dir[2]);
+            if len_sq.is_finite() && len_sq > 1e-10 {
+                let inv = 1.0 / sqrt_f64(len_sq);
+                lit.sun_direction = [
+                    (f64::from(dir[0]) * inv) as f32,
+                    (f64::from(dir[1]) * inv) as f32,
+                    (f64::from(dir[2]) * inv) as f32,
+                ];
+            }
+        }
+        if let Some(col) = ov.sun_color_rgb
+            && col.iter().all(|v| v.is_finite() && *v >= 0.0)
+        {
+            let base_peak = lit.sun[0].max(lit.sun[1]).max(lit.sun[2]);
+            let mag = if base_peak.is_finite() && base_peak > 1e-4 { base_peak } else { 1.0 };
+            lit.sun = [col[0] * mag, col[1] * mag, col[2] * mag];
+        }
+        if let Some(scale) = ov.sun_intensity_scale
+            && scale.is_finite()
+            && scale >= 0.0
+        {
+            let s = scale.clamp(0.0, 20.0);
+            lit.sun = [lit.sun[0] * s, lit.sun[1] * s, lit.sun[2] * s];
+        }
+        if let Some(scale) = ov.fog_density_scale
+            && scale.is_finite()
+            && scale >= 0.0
+        {
+            let s = scale.clamp(0.0, 20.0);
+            if s <= 0.0 {
+                lit.fog.max_opacity = 0.0;
+                lit.fog.density = 0.0;
+                if let Some(sec) = lit.fog.secondary.as_mut() {
+                    sec.max_opacity = 0.0;
+                    sec.density = 0.0;
+                }
+            } else {
+                lit.fog.density = (lit.fog.density * s).clamp(0.0, 0.05);
+                if let Some(sec) = lit.fog.secondary.as_mut() {
+                    sec.density = (sec.density * s).clamp(0.0, 0.05);
+                }
+            }
+        }
+        if let Some(fc) = ov.fog_color_rgb
+            && fc.iter().all(|v| v.is_finite() && *v >= 0.0)
+        {
+            lit.fog.color = fc;
+            if let Some(sec) = lit.fog.secondary.as_mut() {
+                sec.color = fc;
+            }
+        }
+        if let Some(a) = ov.aurora_intensity
+            && a.is_finite()
+        {
+            lit.fog.aurora_intensity = a.clamp(0.0, 2.0);
+        }
+        if let Some(st) = ov.star_visibility
+            && st.is_finite()
+        {
+            lit.fog.star_visibility = st.clamp(0.0, 2.0);
+        }
+        if let Some(cb) = ov.cloud_brightness
+            && cb.is_finite()
+            && cb >= 0.0
+        {
+            lit.fog.cloud_brightness = cb.clamp(0.0, 4.0);
+        }
+        let shadow_strength = ov
+            .shadow_strength
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 1.0))
+            .unwrap_or(self.shadow_strength);
+        let shadow_bias = ov
+            .shadow_bias
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 0.05))
+            .unwrap_or(DEFAULT_DIRECTIONAL_SHADOW_BIAS);
+        let sky_tint = ov
+            .sky_tint_rgb
+            .filter(|c| c.iter().all(|v| v.is_finite() && *v >= 0.0));
+        (lit, shadow_strength, shadow_bias, sky_tint)
     }
 
     /// Sets an optional live sky `Time_of_Day` override (`0.0..SKY_TIME_AXIS`, zero GPU allocation)
@@ -7155,16 +8067,61 @@ impl SceneRenderer {
         F: FnOnce(&mut wgpu::CommandEncoder, &wgpu::TextureView) -> Option<wgpu::TextureView>,
     {
         let sky_tod = self.sky_time_of_day();
+        let (eff_lighting, shadow_strength, shadow_bias, sky_tint_rgb) =
+            self.effective_frame_lighting();
+        let cam_orient = extract_camera_orientation(view_proj, eye);
+        let cam_fwd = cam_orient.map_or([1.0, 0.0, 0.0], |c| c.forward);
+        let sun_peak = eff_lighting
+            .sun[0]
+            .max(eff_lighting.sun[1])
+            .max(eff_lighting.sun[2]);
+        let shadow_vp_opt = if shadow_strength > 0.0
+            && sun_peak.is_finite()
+            && sun_peak > 1e-4
+            && self.instances.is_some()
+            && size.0 > 0
+            && size.1 > 0
+        {
+            compute_directional_shadow_vp(
+                eff_lighting.sun_direction,
+                eye,
+                cam_fwd,
+                self.shadow_map_dim,
+            )
+        } else {
+            None
+        };
+        let shadow_active = shadow_vp_opt.is_some();
+        let shadow_vp = shadow_vp_opt.unwrap_or(Mat4::IDENTITY);
+        let shadow_params = [
+            shadow_strength,
+            shadow_bias,
+            1.0 / (self.shadow_map_dim as f32),
+            if shadow_active { 1.0 } else { 0.0 },
+        ];
+        if shadow_active {
+            let mut shadow_mat_bytes = Vec::with_capacity(64);
+            matrix_bytes(&shadow_vp, &mut shadow_mat_bytes);
+            queue.write_buffer(&self.shadow_globals, 0, &shadow_mat_bytes);
+        }
         queue.write_buffer(
             &self.globals,
             0,
-            &globals_bytes_with_sky_time(view_proj, eye, &self.lighting, sky_tod),
+            &globals_bytes_full(
+                view_proj,
+                eye,
+                &eff_lighting,
+                sky_tod,
+                &shadow_vp,
+                shadow_params,
+                sky_tint_rgb,
+            ),
         );
         if let Some(terrain) = &mut self.terrain
             && terrain.mesh_count() > 0
         {
-            let twilight = if self.lighting.fog.sky_twilight_weight.is_finite() {
-                self.lighting.fog.sky_twilight_weight.clamp(0.0, 1.0)
+            let twilight = if eff_lighting.fog.sky_twilight_weight.is_finite() {
+                eff_lighting.fog.sky_twilight_weight.clamp(0.0, 1.0)
             } else {
                 0.0
             };
@@ -7173,14 +8130,14 @@ impl SceneRenderer {
                 view_proj: *view_proj,
                 camera_pos: eye,
             };
-            let light = self.lighting.to_terrain_uniform();
+            let light = eff_lighting.to_terrain_uniform();
             let _ = terrain.update_uniforms_with_twilight(queue, &cam, &light, twilight);
         }
         if let Some(bsp) = &self.bsp
             && bsp.batch_count() > 0
         {
             let cam = BspCameraUniform::new(*view_proj, eye);
-            let light = self.lighting.to_bsp_uniform();
+            let light = eff_lighting.to_bsp_uniform();
             let _ = bsp.write_uniforms(&cam, &light);
         }
         if size.0 == 0 || size.1 == 0 {
@@ -7197,7 +8154,7 @@ impl SceneRenderer {
         self.sync_dynamic_lights_for_frame(queue, &frustum, view_proj, eye);
         // Scale down detail culling threshold when strongly zoomed in (ADS sniper scopes, focal > 2.0)
         // so scoped-in distant detail meshes stay crisp (**UNVERIFIED** host heuristic).
-        let effective_detail_tan = match extract_camera_orientation(view_proj, eye) {
+        let effective_detail_tan = match cam_orient {
             Some(cam) if cam.focal > 2.0 => (f64::from(self.detail_cull_tan_threshold) * (2.0 / cam.focal)) as f32,
             _ => self.detail_cull_tan_threshold,
         };
@@ -7208,6 +8165,106 @@ impl SceneRenderer {
         let mut visible_blended = 0usize;
         let mut culled_blended = 0usize;
         let mut state_binds = StateBindStats::default();
+
+        // Pass 0: Real-time 2048x2048 directional sun shadow map pass (opaque + masked casters
+        // inside the texel-snapped orthographic shadow frustum; skips sky & blended geometry).
+        if shadow_active
+            && let Some(instances) = &self.instances
+        {
+            let shadow_frustum = Frustum::from_view_proj(&shadow_vp);
+            self.shadow_opaque_scratch.clear();
+            self.shadow_masked_scratch.clear();
+            for (i, b) in self.batches.iter().enumerate() {
+                if b.pass != Pass::Opaque && b.pass != Pass::Masked {
+                    continue;
+                }
+                if let Some((min, max)) = b.bounds
+                    && !shadow_frustum.intersects_aabb(min, max)
+                {
+                    continue;
+                }
+                if b.pass == Pass::Opaque {
+                    self.shadow_opaque_scratch.push(i);
+                } else {
+                    self.shadow_masked_scratch.push(i);
+                }
+            }
+            let mut spass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("directional_shadow_pass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.shadow_depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            spass.set_bind_group(0, &self.shadow_globals_group, &[]);
+            spass.set_vertex_buffer(1, instances.slice(..));
+            if !self.shadow_opaque_scratch.is_empty() {
+                spass.set_pipeline(&self.shared_resources.shadow_opaque_pipeline);
+                let mut bound_mesh: Option<u32> = None;
+                for &batch_idx in &self.shadow_opaque_scratch {
+                    let b = &self.batches[batch_idx];
+                    let Some(mesh) = self.meshes.get(b.key.mesh as usize) else {
+                        continue;
+                    };
+                    if bound_mesh != Some(b.key.mesh) {
+                        let vslice = self.vertex_arenas[mesh.vertices.arena]
+                            .slice(mesh.vertices.range.clone());
+                        let islice = self.index_arenas[mesh.indices.arena]
+                            .slice(mesh.indices.range.clone());
+                        spass.set_vertex_buffer(0, vslice);
+                        spass.set_index_buffer(islice, wgpu::IndexFormat::Uint32);
+                        bound_mesh = Some(b.key.mesh);
+                    }
+                    let Ok(base) = u32::try_from(b.instance_offset / INSTANCE_BYTES) else {
+                        continue;
+                    };
+                    let first = b.first_index;
+                    spass.draw_indexed(first..first + b.index_count, 0, base..base + b.instances);
+                }
+            }
+            if !self.shadow_masked_scratch.is_empty() {
+                spass.set_pipeline(&self.shared_resources.shadow_masked_pipeline);
+                let mut bound_mat: Option<Option<u32>> = None;
+                let mut bound_mesh: Option<u32> = None;
+                for &batch_idx in &self.shadow_masked_scratch {
+                    let b = &self.batches[batch_idx];
+                    let Some(mesh) = self.meshes.get(b.key.mesh as usize) else {
+                        continue;
+                    };
+                    let resolved_mat = b
+                        .key
+                        .material
+                        .filter(|&m| (m as usize) < self.material_groups.len());
+                    if bound_mat != Some(resolved_mat) {
+                        let group = resolved_mat
+                            .and_then(|m| self.material_groups.get(m as usize))
+                            .unwrap_or(&self.default_group);
+                        spass.set_bind_group(1, group, &[]);
+                        bound_mat = Some(resolved_mat);
+                    }
+                    if bound_mesh != Some(b.key.mesh) {
+                        let vslice = self.vertex_arenas[mesh.vertices.arena]
+                            .slice(mesh.vertices.range.clone());
+                        let islice = self.index_arenas[mesh.indices.arena]
+                            .slice(mesh.indices.range.clone());
+                        spass.set_vertex_buffer(0, vslice);
+                        spass.set_index_buffer(islice, wgpu::IndexFormat::Uint32);
+                        bound_mesh = Some(b.key.mesh);
+                    }
+                    let Ok(base) = u32::try_from(b.instance_offset / INSTANCE_BYTES) else {
+                        continue;
+                    };
+                    let first = b.first_index;
+                    spass.draw_indexed(first..first + b.index_count, 0, base..base + b.instances);
+                }
+            }
+        }
 
         // Run frustum and tiny-detail culling ONCE per frame into reusable scratch lists so the
         // opaque depth pre-pass and main color pass draw the exact same visible batches without
@@ -12490,5 +13547,378 @@ mod perf_gpu_tests {
 
         // 6. Evicting an unknown session ID is a safe no-op.
         evict_device_resource_cache(u64::MAX);
+    }
+
+    #[test]
+    fn w7_1_directional_shadow_map_casts_shadow_and_zero_strength_restores_lit_luma_gpu() {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()
+        .or_else(|| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        });
+        let Some(adapter) = adapter else {
+            return;
+        };
+        let Ok((device, queue)) =
+            block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        else {
+            return;
+        };
+        let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&errors);
+        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+            if let Ok(mut list) = sink.lock() {
+                list.push(e.to_string());
+            }
+        }));
+
+        // Build a large horizontal receiver quad on Z=0 and a smaller opaque occluder directly
+        // above its center at Z=180 while the sun shines straight down from +Z.
+        let make_quad = |half_x: f32, half_y: f32, z: f32, name: &str| -> MeshData {
+            let verts = vec![
+                Vertex { position: [-half_x, -half_y, z], normal: [0.0, 0.0, 1.0], uv: [0.0, 0.0], lightmap_uv: [0.0, 0.0] },
+                Vertex { position: [half_x, -half_y, z], normal: [0.0, 0.0, 1.0], uv: [1.0, 0.0], lightmap_uv: [1.0, 0.0] },
+                Vertex { position: [half_x, half_y, z], normal: [0.0, 0.0, 1.0], uv: [1.0, 1.0], lightmap_uv: [1.0, 1.0] },
+                Vertex { position: [-half_x, half_y, z], normal: [0.0, 0.0, 1.0], uv: [0.0, 1.0], lightmap_uv: [0.0, 1.0] },
+            ];
+            MeshData {
+                path: name.into(),
+                vertices: verts,
+                indices: vec![0, 3, 2, 0, 2, 1],
+                sections: vec![SectionRange { first_index: 0, index_count: 6 }],
+                lightmap_uvs: false,
+            }
+        };
+        let floor_mesh = make_quad(600.0, 600.0, 0.0, "SynthShadowFloor");
+        let occluder_mesh = make_quad(120.0, 120.0, 220.0, "SynthShadowRoof");
+        let floor_aff = Placement::new([400.0, 0.0, 0.0], Rotator::default(), 1.0, [1.0; 3])
+            .affine()
+            .unwrap();
+        let roof_aff = Placement::new([400.0, 0.0, 0.0], Rotator::default(), 1.0, [1.0; 3])
+            .affine()
+            .unwrap();
+        let floor_insts = vec![Instance::new(&floor_aff)];
+        let roof_insts = vec![Instance::new(&roof_aff)];
+        let floor_bounds = instances_world_bounds(floor_mesh.local_bounds(), &floor_insts);
+        let roof_bounds = instances_world_bounds(occluder_mesh.local_bounds(), &roof_insts);
+
+        let plan = DrawPlan {
+            meshes: vec![floor_mesh, occluder_mesh],
+            slots: vec![constant_slot("Mats.GreyWall", [0.45, 0.45, 0.45], Blend::Opaque)],
+            lightings: Vec::new(),
+            batches: vec![
+                Batch {
+                    key: BatchKey {
+                        mesh: 0,
+                        section: 0,
+                        material: Some(0),
+                        lighting: None,
+                        two_sided: true,
+                        mirrored: false,
+                    },
+                    instances: floor_insts,
+                    bounds: floor_bounds,
+                },
+                Batch {
+                    key: BatchKey {
+                        mesh: 1,
+                        section: 0,
+                        material: Some(0),
+                        lighting: None,
+                        two_sided: true,
+                        mirrored: false,
+                    },
+                    instances: roof_insts,
+                    bounds: roof_bounds,
+                },
+            ],
+            dynamic_placements: DetMap::new(),
+            stats: Default::default(),
+        };
+
+        let lighting = Lighting {
+            sun_direction: [0.05, 0.0, 0.998],
+            sun: [1.0, 0.96, 0.88],
+            sky_upper: [0.16, 0.20, 0.28],
+            sky_lower: [0.10, 0.12, 0.16],
+            exposure: 0.9,
+            fog: FogParams::disabled(),
+        };
+        let mut src = |_: &str| Err("constant slots".into());
+        let mut renderer = SceneRenderer::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &plan,
+            lighting,
+            &mut src,
+        )
+        .expect("shadow test renderer");
+        renderer.set_ink_outlines(false);
+        renderer.set_hdr_post_process(false);
+
+        // Camera looks down at the floor center (under the roof) and its sunlit right side,
+        // positioned below the roof height so the roof casts a shadow onto the floor without
+        // blocking the camera's line of sight to the floor.
+        let cam = FlyCamera::at([40.0, 0.0, 120.0], Rotator::new(-3_277, 0, 0));
+        let vp = cam.view_projection(96, 64).unwrap();
+        let luma_at = |rgba: &[u8], x: usize, y: usize| -> f32 {
+            let p = &rgba[(y * 96 + x) * 4..];
+            0.2126 * f32::from(p[0]) + 0.7152 * f32::from(p[1]) + 0.0722 * f32::from(p[2])
+        };
+
+        // 1. Default directional shadow strength: center under occluder must be measurably darker
+        //    than the sunlit floor outside the occluder footprint.
+        let img_shadowed = renderer
+            .capture(&device, &queue, (96, 64), &vp, cam.position)
+            .unwrap();
+        let center_shadow_luma = luma_at(&img_shadowed, 48, 32);
+        let side_lit_luma = luma_at(&img_shadowed, 88, 32);
+        assert!(
+            side_lit_luma > center_shadow_luma + 25.0,
+            "directional shadow map must cast a measurable shadow: lit={side_lit_luma:?} shadowed={center_shadow_luma:?}"
+        );
+
+        // 2. LiveRenderOverrides shadow_strength = 0.0 cleanly disables shadowing and restores full
+        //    unshadowed luminance at the occluded center.
+        renderer.set_live_render_overrides(LiveRenderOverrides {
+            shadow_strength: Some(0.0),
+            ..Default::default()
+        });
+        let img_unshadowed = renderer
+            .capture(&device, &queue, (96, 64), &vp, cam.position)
+            .unwrap();
+        let center_unshadowed_luma = luma_at(&img_unshadowed, 48, 32);
+        assert!(
+            center_unshadowed_luma > center_shadow_luma + 25.0,
+            "shadow_strength=0.0 must restore full unshadowed luma: unshadowed={center_unshadowed_luma:?} shadowed={center_shadow_luma:?}"
+        );
+        assert!(
+            (center_unshadowed_luma - side_lit_luma).abs() < 12.0,
+            "unshadowed center must match lit side luma: center={center_unshadowed_luma:?} side={side_lit_luma:?}"
+        );
+        assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+    }
+
+    #[test]
+    fn w7_1_sky_aurora_starfield_sun_glare_and_shader_hot_reload_gpu() {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()
+        .or_else(|| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        });
+        let Some(adapter) = adapter else {
+            return;
+        };
+        let Ok((device, queue)) =
+            block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        else {
+            return;
+        };
+        let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&errors);
+        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+            if let Ok(mut list) = sink.lock() {
+                list.push(e.to_string());
+            }
+        }));
+
+        let build_rgba_tex = |w: u32, h: u32, bgra_bytes: &[u8]| -> Result<TextureAsset, String> {
+            use ow_package::package::Package;
+            use ow_package::testkit::{PackageBuilder, words};
+            let mut b = PackageBuilder::new_empty();
+            b.names(["None"]);
+            let class = b.add_import("Core", "Class", 0, "Texture2D");
+            let mut payload = words(&[0]);
+            let detail = b.fname("EPixelFormat", 0);
+            let value = b.fname("PF_A8R8G8B8", 0);
+            payload.extend(b.tag_detail("Format", "ByteProperty", &detail, &value));
+            payload.extend(b.none());
+            payload.extend(vec![0u8; 16]);
+            let mip_bytes = w * h * 4;
+            payload.extend(words(&[1, 0, mip_bytes, mip_bytes, 0]));
+            payload.extend_from_slice(bgra_bytes);
+            payload.extend(words(&[w, h]));
+            b.add_export(class, "SkyProbeTex", payload);
+            let pkg = Package::from_decoded(Default::default(), "sky_probe".into(), b.build())
+                .map_err(|e| e.to_string())?;
+            ow_assets::texture::read_texture(&pkg, 1, 4, &ow_package::props::NoArrayTypes, std::path::Path::new("."))
+                .map_err(|e| e.to_string())
+        };
+        let solid_tex = |bgra: [u8; 4]| -> Result<TextureAsset, String> {
+            let mut px = Vec::with_capacity(4 * 4 * 4);
+            for _ in 0..16 {
+                px.extend_from_slice(&bgra);
+            }
+            build_rgba_tex(4, 4, &px)
+        };
+
+        // Large sky backdrop quad spanning the upper hemisphere ahead of the camera.
+        let sky_mesh = MeshData {
+            path: "SynthAuroraSky".into(),
+            vertices: vec![
+                Vertex { position: [500.0, -900.0, -50.0], normal: [-1.0, 0.0, 0.0], uv: [0.0, 0.8], lightmap_uv: [0.0, 0.0] },
+                Vertex { position: [500.0, 900.0, -50.0], normal: [-1.0, 0.0, 0.0], uv: [1.0, 0.8], lightmap_uv: [1.0, 0.0] },
+                Vertex { position: [500.0, 900.0, 750.0], normal: [-1.0, 0.0, 0.0], uv: [1.0, 0.0], lightmap_uv: [1.0, 1.0] },
+                Vertex { position: [500.0, -900.0, 750.0], normal: [-1.0, 0.0, 0.0], uv: [0.0, 0.0], lightmap_uv: [0.0, 1.0] },
+            ],
+            indices: vec![0, 1, 2, 0, 2, 3],
+            sections: vec![SectionRange { first_index: 0, index_count: 6 }],
+            lightmap_uvs: false,
+        };
+        let mut sky_slot = constant_slot("Mats.SynthAuroraSky", [1.0, 1.0, 1.0], Blend::Opaque);
+        sky_slot.unlit = true;
+        sky_slot.sky = Some(SkyInputs {
+            strip: "Tex.SkyStrip".into(),
+            clouds: "Tex.Clouds".into(),
+            time_of_day: 64.0,
+            sky_brightness: 1.0,
+            cloud_brightness: 1.0,
+            cloud_cap_opacity: 0.4,
+        });
+        let sky_aff = Placement::new([0.0; 3], Rotator::default(), 1.0, [1.0; 3])
+            .affine()
+            .unwrap();
+        let sky_insts = vec![Instance::new(&sky_aff)];
+        let sky_bounds = instances_world_bounds(sky_mesh.local_bounds(), &sky_insts);
+        let sky_plan = DrawPlan {
+            meshes: vec![sky_mesh],
+            slots: vec![sky_slot],
+            lightings: Vec::new(),
+            batches: vec![Batch {
+                key: BatchKey {
+                    mesh: 0,
+                    section: 0,
+                    material: Some(0),
+                    lighting: None,
+                    two_sided: true,
+                    mirrored: false,
+                },
+                instances: sky_insts,
+                bounds: sky_bounds,
+            }],
+            dynamic_placements: DetMap::new(),
+            stats: Default::default(),
+        };
+
+        let mut tw_fog = FogParams::disabled();
+        tw_fog.lightmap_tint = Some([0.42, 0.62, 1.0]);
+        tw_fog.sky_twilight_weight = 0.85;
+        let base_lighting = Lighting {
+            sun_direction: [0.92, 0.0, 0.39],
+            sun: [1.0, 0.98, 0.96],
+            sky_upper: [0.10, 0.22, 0.55],
+            sky_lower: [0.08, 0.12, 0.25],
+            exposure: 1.0,
+            fog: tw_fog,
+        };
+        let mut src = |p: &str| {
+            if p == "Tex.SkyStrip" {
+                solid_tex([90, 42, 18, 255]) // deep cobalt sky
+            } else {
+                solid_tex([0, 0, 0, 255]) // clear sky (no cloud occlusion)
+            }
+        };
+        let mut r = SceneRenderer::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &sky_plan,
+            base_lighting,
+            &mut src,
+        )
+        .expect("aurora sky renderer");
+        r.set_ink_outlines(false);
+        r.set_hdr_post_process(false);
+
+        let cam = FlyCamera::at([0.0; 3], Rotator::new(4_096, 0, 0));
+        let vp = cam.view_projection(96, 64).unwrap();
+
+        // 1. Baseline twilight sky (aurora = 0, stars = 0) vs active aurora + starfield.
+        let img_base = r.capture(&device, &queue, (96, 64), &vp, cam.position).unwrap();
+        r.set_live_render_overrides(LiveRenderOverrides {
+            aurora_intensity: Some(1.0),
+            star_visibility: Some(1.0),
+            ..Default::default()
+        });
+        let img_aurora = r.capture(&device, &queue, (96, 64), &vp, cam.position).unwrap();
+        let mut emerald_lift_pixels = 0usize;
+        let mut star_spark_pixels = 0usize;
+        for (a, b) in img_aurora.chunks_exact(4).zip(img_base.chunks_exact(4)) {
+            if a[1] > b[1].saturating_add(25) && a[1] > a[0].saturating_add(15) {
+                emerald_lift_pixels += 1;
+            }
+            if a[0] > b[0].saturating_add(35) && a[1] > b[1].saturating_add(35) {
+                star_spark_pixels += 1;
+            }
+        }
+        assert!(
+            emerald_lift_pixels >= 40,
+            "aurora_intensity=1.0 must render sweeping emerald-cyan aurora pixels, got {emerald_lift_pixels}"
+        );
+        assert!(
+            star_spark_pixels >= 4,
+            "star_visibility=1.0 must render pinpoint upper-sky stars, got {star_spark_pixels}"
+        );
+
+        // 2. Daytime sunlit_horizon_glow > 0 produces bright additive sun glare toward sun_direction.
+        let mut day_lit = base_lighting;
+        day_lit.fog = FogParams::disabled();
+        day_lit.fog.sunlit_horizon_glow = 0.0;
+        r.set_live_render_overrides(LiveRenderOverrides::default());
+        r.set_lighting(day_lit);
+        let img_day_low_glow = r.capture(&device, &queue, (96, 64), &vp, cam.position).unwrap();
+        day_lit.fog.sunlit_horizon_glow = 1.0;
+        r.set_lighting(day_lit);
+        let img_day_high_glow = r.capture(&device, &queue, (96, 64), &vp, cam.position).unwrap();
+        let mean_luma = |rgba: &[u8]| -> f64 {
+            let sum: f64 = rgba
+                .chunks_exact(4)
+                .map(|p| 0.2126 * f64::from(p[0]) + 0.7152 * f64::from(p[1]) + 0.0722 * f64::from(p[2]))
+                .sum();
+            sum / ((rgba.len() / 4) as f64)
+        };
+        assert!(
+            mean_luma(&img_day_high_glow) > mean_luma(&img_day_low_glow) + 10.0,
+            "sunlit_horizon_glow=1.0 must add bright daytime sun glare: high={:?} low={:?}",
+            mean_luma(&img_day_high_glow),
+            mean_luma(&img_day_low_glow)
+        );
+
+        // 3. reload_scene_shader_wgsl succeeds on valid WGSL and cleanly returns Err while keeping
+        //    existing working pipelines intact on broken WGSL (zero panics, zero uncaptured errors).
+        let before_reload = r.capture(&device, &queue, (96, 64), &vp, cam.position).unwrap();
+        let bad_res = r.reload_scene_shader_wgsl(&device, "fn broken_wgsl( { !!!");
+        assert!(bad_res.is_err(), "broken WGSL must return Err");
+        let after_bad = r.capture(&device, &queue, (96, 64), &vp, cam.position).unwrap();
+        assert_eq!(
+            before_reload, after_bad,
+            "failed shader hot-reload must keep previous pipelines rendering identically"
+        );
+
+        let valid_res =
+            r.reload_scene_shader_wgsl(&device, SceneRenderer::default_scene_shader_wgsl());
+        assert!(valid_res.is_ok(), "valid WGSL hot-reload failed: {valid_res:?}");
+        let after_good = r.capture(&device, &queue, (96, 64), &vp, cam.position).unwrap();
+        assert_eq!(before_reload, after_good);
+        assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
     }
 }

@@ -92,19 +92,32 @@ pub const CLAPTRAP_EYE_EMISSIVE: [f32; 3] = [0.008, 0.095, 0.155];
 /// (**UNVERIFIED** host calibration).
 const CLAPTRAP_EYE_FALLBACK_DIFFUSE: [f32; 3] = [0.015, 0.14, 0.22];
 
-/// HDR linear cyan-mint emissive glow for Claptrap's antenna tip beacon (well above `Bloom_Threshold = 1.0`
-/// so Gaussian HDR bloom wraps it in a soft radial cyan-mint halo against bright arctic sky/fog;
-/// **UNVERIFIED** host visual approximation matching live `Borderlands2.exe` `Glacial_P`).
-pub const CLAPTRAP_ANTENNA_EMISSIVE: [f32; 3] = [0.55, 5.4, 5.0];
+/// HDR linear emerald-green emissive glow for Claptrap's antenna tip beacon (well above
+/// `Bloom_Threshold = 1.0`, matching live `ORACLE-LIVE-2` `FX_ENV_Lights.Particles.Part_CheckpointLightGreen`
+/// on `Bone_AntennaC` in `ref_claptrap_shovel.png` and `ref_southernshelf_blind_claptrap.png`;
+/// **UNVERIFIED** host visual calibration).
+pub const CLAPTRAP_ANTENNA_EMISSIVE: [f32; 3] = [0.22, 6.20, 1.15];
 
 /// Alias for [`CLAPTRAP_ANTENNA_EMISSIVE`] naming the boosted HDR antenna beacon core explicitly
 /// (**UNVERIFIED** host presentation).
 pub const CLAPTRAP_ANTENNA_BEACON_EMISSIVE: [f32; 3] = CLAPTRAP_ANTENNA_EMISSIVE;
 
 /// Octahedron radius (uu) for Claptrap's synthesized antenna-tip beacon core so it sits cleanly
-/// inside the un-inked additive cyan optical flare without casting a blocky black diamond outline
-/// at spawn framing distance (`~200-350 uu`; **UNVERIFIED** host presentation).
+/// inside the un-inked additive emerald-green optical flare without casting a blocky black diamond
+/// outline at spawn framing distance (`~200-350 uu`; **UNVERIFIED** host presentation).
 pub const CLAPTRAP_ANTENNA_BEACON_RADIUS_UU: f32 = 1.8;
+
+/// Camera-facing additive HDR billboard flare radius (uu) for Claptrap's antenna tip beacon
+/// (**UNVERIFIED** host calibration approximating `Part_CheckpointLightGreen` in
+/// `ref_claptrap_shovel.png` and `ref_southernshelf_blind_claptrap.png`).
+pub const CLAPTRAP_ANTENNA_FLARE_RADIUS_UU: f32 = 14.5;
+
+/// Vivid HDR emerald-green linear RGB color (`G > 1.0`, `G >> R, B`) for Claptrap's camera-facing
+/// antenna tip beacon flare (**UNVERIFIED** host calibration).
+pub const CLAPTRAP_ANTENNA_FLARE_COLOR_RGB: [f32; 3] = [0.12, 4.40, 0.62];
+
+/// Additive opacity for Claptrap's antenna tip beacon flare (**UNVERIFIED** host calibration).
+pub const CLAPTRAP_ANTENNA_FLARE_ALPHA: f32 = 0.94;
 
 /// Tight optical flare radius (uu) for Claptrap's eye lens so it renders a compact pinpoint cyan
 /// iris inside his dark recessed sapphire-charcoal bezel (**UNVERIFIED** host calibration).
@@ -121,6 +134,13 @@ const CLAPTRAP_EYE_FLARE_ALPHA: f32 = 0.68;
 /// Synthetic material name appended when Claptrap's cooked mesh has an antenna bone without a
 /// dedicated antenna-beacon material slot (**UNVERIFIED** host presentation).
 const CLAPTRAP_ANTENNA_BEACON_MAT: &str = "Claptrap_AntennaBeacon_Emissive";
+
+/// Resolves Claptrap's deepest antenna tip bone and bind-space tip position `(bone_index, bind_xyz)`
+/// (e.g. `Bone_AntennaC` / `Bone_Antenna_Tip` on `Skel_ClapTrap`) for both the skinned HDR beacon
+/// core and the camera-facing additive emerald-green flare (**UNVERIFIED** host presentation).
+pub fn locate_claptrap_antenna_tip_bone(mesh: &SkeletalMesh) -> Option<(usize, [f32; 3])> {
+    locate_claptrap_beacon_anchor(mesh)
+}
 
 /// Classifies a Claptrap material slot name into its HDR linear RGB emissive glow, if any:
 /// eye lens (`Mati_ClapTrapLensScripted`, `Mati_ClapTrapLensTeal`, `Master_HyperionEye`, `*lens*`,
@@ -2698,7 +2718,7 @@ impl StoryActorTemplate {
                     let slot_diffuse = self.material_diffuses.get(i).and_then(|t| t.clone());
                     let eye_dimmed = !is_beacon && claptrap_eye_hidden;
                     let fallback = if is_beacon {
-                        [0.22, 0.95, 1.0]
+                        [0.12, 0.95, 0.28]
                     } else if eye_dimmed {
                         [0.004, 0.006, 0.008]
                     } else {
@@ -2734,6 +2754,7 @@ impl StoryActorTemplate {
                     ),
                     _ => (None, None, false),
                 };
+                let is_claptrap_chassis = self.archetype == StoryActorArchetype::Claptrap;
                 SkinnedMaterialSpec {
                     base: SkinnedMaterialInput {
                         color_fallback: self.fallback_color,
@@ -2748,9 +2769,17 @@ impl StoryActorTemplate {
                     master_gun,
                     ink_strength: STORY_ACTOR_INK_STRENGTH,
                     rim_strength: STORY_ACTOR_RIM_STRENGTH,
-                    specular_intensity: STORY_ACTOR_SPECULAR_INTENSITY,
-                    specular_power: STORY_ACTOR_SPECULAR_POWER,
-                    metallic: 0.0,
+                    specular_intensity: if is_claptrap_chassis {
+                        0.34
+                    } else {
+                        STORY_ACTOR_SPECULAR_INTENSITY
+                    },
+                    specular_power: if is_claptrap_chassis {
+                        26.0
+                    } else {
+                        STORY_ACTOR_SPECULAR_POWER
+                    },
+                    metallic: if is_claptrap_chassis { 0.28 } else { 0.0 },
                     ..SkinnedMaterialSpec::default()
                 }
             })
@@ -3668,9 +3697,9 @@ impl StoryActorLayer {
                 {
                     self.active_glow_flares.push(crate::vfx::GlowFlareVisual {
                         position: world_tip,
-                        radius_uu: 13.5 * effective_scale,
-                        color_rgb: [0.16, 2.85, 2.35],
-                        alpha: 0.92,
+                        radius_uu: CLAPTRAP_ANTENNA_FLARE_RADIUS_UU * effective_scale,
+                        color_rgb: CLAPTRAP_ANTENNA_FLARE_COLOR_RGB,
+                        alpha: CLAPTRAP_ANTENNA_FLARE_ALPHA,
                     });
                 }
                 if !claptrap_eye_hidden
@@ -4147,9 +4176,9 @@ mod tests {
         };
         let beacon_flare = crate::vfx::GlowFlareVisual {
             position: [120.0, 0.0, 0.0],
-            radius_uu: 13.5,
-            color_rgb: [0.16, 2.85, 2.35],
-            alpha: 0.92,
+            radius_uu: CLAPTRAP_ANTENNA_FLARE_RADIUS_UU,
+            color_rgb: CLAPTRAP_ANTENNA_FLARE_COLOR_RGB,
+            alpha: CLAPTRAP_ANTENNA_FLARE_ALPHA,
         };
 
         let (eye_frame, old_frame, beacon_frame) = {
@@ -5697,11 +5726,16 @@ mod tests {
                 && CLAPTRAP_EYE_EMISSIVE[0] <= 0.02
         );
         assert!(specs[1].gpu_diffuse.is_none());
-        // Slot 2: antenna beacon (radiant HDR cyan-mint emissive well above bloom threshold, zero comic ink).
+        // Slot 2: antenna beacon (radiant HDR emerald-green emissive well above bloom threshold,
+        // G >> R and G >> B, zero comic ink).
         assert_eq!(specs[2].base.emissive_color, CLAPTRAP_ANTENNA_EMISSIVE);
-        assert_eq!(CLAPTRAP_ANTENNA_BEACON_EMISSIVE, [0.55, 5.4, 5.0]);
+        assert_eq!(CLAPTRAP_ANTENNA_BEACON_EMISSIVE, [0.22, 6.20, 1.15]);
         assert_eq!(CLAPTRAP_ANTENNA_EMISSIVE, CLAPTRAP_ANTENNA_BEACON_EMISSIVE);
-        assert!(CLAPTRAP_ANTENNA_BEACON_EMISSIVE[1] > 4.0 && CLAPTRAP_ANTENNA_BEACON_EMISSIVE[2] > 4.0);
+        assert!(
+            CLAPTRAP_ANTENNA_BEACON_EMISSIVE[1] > 4.0
+                && CLAPTRAP_ANTENNA_BEACON_EMISSIVE[1] > CLAPTRAP_ANTENNA_BEACON_EMISSIVE[2] * 3.0
+                && CLAPTRAP_ANTENNA_BEACON_EMISSIVE[1] > CLAPTRAP_ANTENNA_BEACON_EMISSIVE[0] * 10.0
+        );
         assert_eq!(specs[2].ink_strength, 0.0);
 
         // Verify boosted 4.4 uu octahedron radius around bone tip (`pose.bone_position(tip_bone)` fallback:
@@ -6938,5 +6972,274 @@ mod tests {
         assert_eq!(blind_specs[1].base.emissive_color, [0.0, 0.0, 0.0]);
         // Slot 2 is synthesized antenna beacon: stays lit even while blinded.
         assert!(blind_specs[2].base.emissive_color[1] > 1.0);
+    }
+
+    #[test]
+    fn w7_3_claptrap_emerald_beacon_and_blind_eye_gpu_hdr_parity() {
+        use crate::anim::gpu::tests::headless;
+        use crate::vfx::{VfxRenderer, VfxState};
+
+        let f16_to_f32 = |lo: u8, hi: u8| -> f32 {
+            let bits = u16::from_le_bytes([lo, hi]);
+            let sign = u32::from(bits >> 15) << 31;
+            let exp = u32::from((bits >> 10) & 0x1f);
+            let frac = u32::from(bits & 0x3ff);
+            let f32_bits = if exp == 0 {
+                if frac == 0 {
+                    sign
+                } else {
+                    let mut m = frac;
+                    let mut e = 127i32 - 14;
+                    while (m & 0x400) == 0 {
+                        m <<= 1;
+                        e -= 1;
+                    }
+                    sign | ((e as u32) << 23) | ((m & 0x3ff) << 13)
+                }
+            } else if exp == 31 {
+                sign | (0xff << 23) | (frac << 13)
+            } else {
+                sign | ((exp + 112) << 23) | (frac << 13)
+            };
+            f32::from_bits(f32_bits)
+        };
+
+        // Synthetic 5-bone Claptrap mesh with antenna chain (`Bone_AntennaA -> B -> C`) and eye lens quad.
+        let inf_body = vec![Influence::new(1, 1.0)];
+        let inf_tip = vec![Influence::new(4, 1.0)];
+        let mesh = SkeletalMesh::new(
+            vec![
+                Bone::new("Bone_ROOT", None, BoneTransform::IDENTITY),
+                Bone::new("Bone_Body", Some(0), BoneTransform::new([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 30.0])),
+                Bone::new("Bone_AntennaA", Some(1), BoneTransform::new([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 20.0])),
+                Bone::new("Bone_AntennaB", Some(2), BoneTransform::new([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 15.0])),
+                Bone::new("Bone_AntennaC", Some(3), BoneTransform::new([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 15.0])),
+            ],
+            vec![
+                // Body section (slot 0)
+                SkinVertex::new([0.0, -14.0, 10.0], [0.0, 1.0], 0, inf_body.clone()),
+                SkinVertex::new([0.0, 14.0, 10.0], [1.0, 1.0], 1, inf_body.clone()),
+                SkinVertex::new([0.0, 14.0, 50.0], [1.0, 0.0], 2, inf_body.clone()),
+                SkinVertex::new([0.0, -14.0, 50.0], [0.0, 0.0], 3, inf_body.clone()),
+                // Eye lens section (slot 1, facing -X toward camera)
+                SkinVertex::new([-2.0, -4.0, 26.0], [0.0, 1.0], 4, inf_body.clone()),
+                SkinVertex::new([-2.0, 4.0, 26.0], [1.0, 1.0], 5, inf_body.clone()),
+                SkinVertex::new([-2.0, 4.0, 34.0], [1.0, 0.0], 6, inf_body.clone()),
+                SkinVertex::new([-2.0, -4.0, 34.0], [0.0, 0.0], 7, inf_body),
+                // Antenna tip vertex weighted to Bone_AntennaC (index 4)
+                SkinVertex::new([0.0, 0.0, 82.0], [0.5, 0.5], 8, inf_tip),
+            ],
+            vec![0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7],
+            vec![SkinSection::new(0, 0, 2), SkinSection::new(1, 6, 2)],
+            vec![
+                "Char_ClapTrap.Materials.Mati_ClapTrapBody".into(),
+                "Char_ClapTrap.Materials.Mati_ClapTrapLensScripted".into(),
+            ],
+        );
+
+        let (tip_bone, tip_pos) =
+            locate_claptrap_antenna_tip_bone(&mesh).expect("antenna tip bone must resolve");
+        assert_eq!(tip_bone, 4, "must resolve deepest antenna bone Bone_AntennaC");
+        assert!(
+            (tip_pos[2] - 83.5).abs() < 1e-4,
+            "tip anchor must resolve at highest antenna vertex Z + 1.5, got {tip_pos:?}"
+        );
+
+        let Some((device, queue, errors)) = headless() else {
+            return;
+        };
+
+        let body_rgba = vec![210u8, 170, 30, 255].repeat(4);
+        let tpl = StoryActorTemplate::from_parts(
+            StoryActorArchetype::Claptrap,
+            mesh,
+            Some((2, 2, body_rgba.clone())),
+            vec![Some((2, 2, body_rgba)), None],
+            DetMap::new(),
+            0.0,
+        )
+        .expect("synthetic Claptrap template");
+        let mut layer = StoryActorLayer::new();
+        layer.templates.insert(StoryActorArchetype::Claptrap, tpl);
+        let mut vfx = VfxRenderer::new(&device, crate::render::SCENE_HDR_FORMAT).unwrap();
+
+        let width = 128u32;
+        let height = 128u32;
+        let cam_pos = [-150.0, 0.0, 52.0];
+        let vp = crate::camera::FlyCamera::at(cam_pos, Rotator::default())
+            .view_projection(width, height)
+            .unwrap();
+        let dark_lighting = Lighting {
+            sun_direction: [0.0, 0.0, 1.0],
+            sun: [0.0, 0.0, 0.0],
+            sky_upper: [0.0, 0.0, 0.0],
+            sky_lower: [0.0, 0.0, 0.0],
+            exposure: 1.0,
+            fog: crate::render::FogParams::disabled(),
+        };
+        let inst = StoryActorDrawInstance::new("claptrap_test", StoryActorArchetype::Claptrap, [0.0, 0.0, 0.0], 0.0);
+
+        let render_hdr_state = |layer: &mut StoryActorLayer, vfx: &mut VfxRenderer, blinded: bool| -> (usize, Vec<[f32; 4]>) {
+            layer.set_claptrap_blinded(blinded);
+            let mut enc = device.create_command_encoder(&Default::default());
+            let drawn = layer.prepare(
+                &device,
+                &queue,
+                &mut enc,
+                crate::render::SCENE_HDR_FORMAT,
+                &vp,
+                &dark_lighting,
+                std::slice::from_ref(&inst),
+            );
+            assert_eq!(drawn, 1);
+            let flares = layer.active_glow_flares().to_vec();
+            let _ = vfx
+                .update_with_ambient_and_actor_fx(
+                    &queue,
+                    &vp,
+                    cam_pos,
+                    [0.0, 1.0, 0.0],
+                    [0.0, 0.0, 1.0],
+                    &VfxState::new(),
+                    None,
+                    &flares,
+                    &[],
+                )
+                .unwrap();
+
+            let color_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("w7_3 claptrap hdr"),
+                size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: crate::render::SCENE_HDR_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("w7_3 claptrap depth"),
+                size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: DEPTH_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            let color_view = color_tex.create_view(&Default::default());
+            let depth_view = depth_tex.create_view(&Default::default());
+            {
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("w7_3 claptrap pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &color_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(0.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                layer.draw(&mut pass);
+                vfx.draw(&mut pass);
+            }
+            let bytes_per_row = (width * 8).next_multiple_of(256);
+            let staging = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("w7_3 claptrap readback"),
+                size: u64::from(bytes_per_row * height),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            enc.copy_texture_to_buffer(
+                color_tex.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &staging,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(bytes_per_row),
+                        rows_per_image: Some(height),
+                    },
+                },
+                wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            );
+            queue.submit([enc.finish()]);
+            let slice = staging.slice(..);
+            slice.map_async(wgpu::MapMode::Read, |_| {});
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            let raw = slice.get_mapped_range().unwrap();
+            let mut pixels = Vec::with_capacity((width * height) as usize);
+            for y in 0..height {
+                let row = &raw[(y * bytes_per_row) as usize..];
+                for x in 0..width {
+                    let o = (x * 8) as usize;
+                    let r = f16_to_f32(row[o], row[o + 1]);
+                    let g = f16_to_f32(row[o + 2], row[o + 3]);
+                    let b = f16_to_f32(row[o + 4], row[o + 5]);
+                    let a = f16_to_f32(row[o + 6], row[o + 7]);
+                    pixels.push([r, g, b, a]);
+                }
+            }
+            drop(raw);
+            staging.unmap();
+            (flares.len(), pixels)
+        };
+
+        let (sighted_flares, sighted_px) = render_hdr_state(&mut layer, &mut vfx, false);
+        let (blind_flares, blind_px) = render_hdr_state(&mut layer, &mut vfx, true);
+
+        // Sighted emits 2 flares (antenna beacon + cyan eye); blinded emits ONLY antenna beacon.
+        assert_eq!(sighted_flares, 2, "sighted Claptrap must emit antenna + eye flares");
+        assert_eq!(blind_flares, 1, "blinded Claptrap must suppress eye flare while keeping antenna beacon");
+
+        // Top half (y < 64) holds the antenna tip (Z ~ 83.5 vs cam Z = 52); bottom half (y >= 64) holds the eye (Z ~ 30).
+        let region_max = |px: &[[f32; 4]], y_range: std::ops::Range<u32>| -> [f32; 3] {
+            let mut best = [0.0f32; 3];
+            for y in y_range {
+                for x in 0..width {
+                    let p = px[(y * width + x) as usize];
+                    for k in 0..3 {
+                        best[k] = best[k].max(p[k]);
+                    }
+                }
+            }
+            best
+        };
+        let sighted_top = region_max(&sighted_px, 0..height / 2);
+        let blind_top = region_max(&blind_px, 0..height / 2);
+        let sighted_eye = region_max(&sighted_px, height / 2..height);
+        let blind_eye = region_max(&blind_px, height / 2..height);
+
+        // Vivid HDR emerald-green antenna beacon (G > 1.0, G >> R and G > B) in BOTH sighted and blind states.
+        assert!(
+            sighted_top[1] > 1.0 && sighted_top[1] > sighted_top[0] * 2.0 && sighted_top[1] > sighted_top[2] * 1.5,
+            "sighted antenna beacon must emit HDR emerald-green (G > 1.0), got {sighted_top:?}"
+        );
+        assert!(
+            blind_top[1] > 1.0 && blind_top[1] > blind_top[0] * 2.0 && blind_top[1] > blind_top[2] * 1.5,
+            "blinded antenna beacon must retain HDR emerald-green (G > 1.0), got {blind_top:?}"
+        );
+        // Cyan optical eye strictly active when sighted and zero/dark cavity when blinded.
+        assert!(
+            sighted_eye[2] > 0.5 && sighted_eye[2] > sighted_eye[0] * 3.0,
+            "sighted Claptrap eye must emit crisp cyan glow, got {sighted_eye:?}"
+        );
+        assert!(
+            blind_eye[0] < 0.05 && blind_eye[1] < 0.05 && blind_eye[2] < 0.05,
+            "blinded Claptrap eye must be strictly extinguished/dark cavity, got {blind_eye:?}"
+        );
+        assert!(errors.lock().unwrap().is_empty(), "unexpected wgpu validation errors");
     }
 }

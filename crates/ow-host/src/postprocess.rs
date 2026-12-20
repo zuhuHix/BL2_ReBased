@@ -20,7 +20,7 @@ use ow_assets::texture::TextureAsset;
 use ow_core::num::{exp_f64, pow_f32};
 
 use crate::frame::Mat4;
-pub use crate::ink::DEFAULT_WORLD_INK_STRENGTH;
+pub use crate::ink::{DEFAULT_WORLD_INK_STRENGTH, InkLiveOverrides};
 use crate::ink::{BL2_FOREGROUND_INK_HELPERS_WGSL, BL2_INK_HELPERS_WGSL, InkParams};
 use crate::lighting::PostProcessSettings;
 use crate::render::{CLEAR, DEPTH_FORMAT, capture_order};
@@ -59,6 +59,21 @@ pub const FILMIC_CONTRAST_STRENGTH: f32 = 0.68;
 /// Neutral pivot of the per-channel filmic contrast S-curve in gamma `[0, 1]` space (`c < pivot`
 /// deepens shadows toward grounded navy/charcoal; `c > pivot` lifts sunlit highlights; **UNVERIFIED**).
 pub const FILMIC_CONTRAST_PIVOT: f32 = 0.54;
+
+/// Shadow-cool / highlight-warm filmic contrast split applied to the red channel relative to G/B
+/// (`+8%` stronger S-curve on red: deepens red slightly more in shadow troughs `< pivot` for cool
+/// slate shadows and lifts red slightly more in highlights `> pivot` for warm ochre sunlight while
+/// keeping G and B strictly identical and per-channel monotonic; **UNVERIFIED** live calibration).
+pub const FILMIC_WARM_COOL_SPLIT: f32 = 0.08;
+
+/// Quarter-resolution separable Gaussian blur step multiplier for emissive bloom halos (`1.35x`
+/// yields a clean soft halo around bright neon signs, sun discs, and glowing antenna beacons
+/// without washing out midtones; **UNVERIFIED** live calibration).
+pub const BLOOM_BLUR_STEP_SCALE: f32 = 1.35;
+
+/// Upper linear HDR radiance clamp for the quarter-res bright-extract pass (`12.0` preserves rich
+/// halo energy on bright sun discs, neon signs, and beacons; **UNVERIFIED** live calibration).
+pub const BLOOM_GATHER_MAX_BRIGHT: f32 = 12.0;
 
 /// BL2 `WillowScenePostProcess` default `TonemapperRange` (`14.0`; **UNVERIFIED** live calibration).
 pub const BL2_TONEMAPPER_RANGE: f32 = 14.0;
@@ -185,10 +200,10 @@ const BLOOM_PARAMS_BYTES: u64 = 32;
 /// Bytes of `SsaoParams` uniform (`2 x vec4<f32>`).
 const SSAO_PARAMS_BYTES: u64 = 32;
 
-/// Bytes of `ResolveParams` uniform (`16 x vec4<f32>` = 256 bytes: 8 HDR/grade/ink rows + 2
+/// Bytes of `ResolveParams` uniform (`18 x vec4<f32>` = 288 bytes: 8 HDR/grade/ink rows + 2
 /// inventory backdrop rows + 4 FFYL/bleed-out/New-U tunnel/ReRez rows + 2 dual-fog ink & fast
-/// 4-tap iGPU ink rows).
-const RESOLVE_PARAMS_BYTES: u64 = 256;
+/// 4-tap iGPU ink rows + 2 live-tune contrast/saturation/ink rows).
+const RESOLVE_PARAMS_BYTES: u64 = 288;
 
 /// Default post-tonemap world brightness gain while the Inventory / Compare overlay is open (`UNVERIFIED`).
 pub const DEFAULT_INVENTORY_WORLD_GAIN: f32 = 0.60;
@@ -245,12 +260,15 @@ fn sanitize_hdr(c: vec3<f32>) -> vec3<f32> {
     return select(zero, clamped, clamped == clamped);
 }
 
-// BL2 TBloomGather 2.0-wide linear threshold ramp (`w_i = clamp((max(s.r, s.g, s.b) - threshold) * 0.5, 0, 1)`;
-// replacing quadratic soft-knee; UNVERIFIED live).
+// BL2 TBloomGather knee-calibrated linear threshold ramp (`peak <= threshold` stays exact `0.0`
+// protecting sunlit diffuse walls and midtones; super-bright emissives > threshold ramp cleanly
+// across `max(knee * 2.5, 0.5)` for rich soft halos on neon signs, sun discs, and beacons; UNVERIFIED).
 fn bloom_gather_tap(rgb: vec3<f32>, threshold: f32) -> vec3<f32> {
     let s = sanitize_hdr(rgb) * params.dir_exp_clamp.z;
     let peak = max(s.r, max(s.g, s.b));
-    let w = clamp((peak - threshold) * 0.5, 0.0, 1.0);
+    let knee = max(params.texel_thresh.w, 0.05);
+    let ramp_width = max(knee * 2.5, 0.5);
+    let w = clamp((peak - threshold) / ramp_width, 0.0, 1.0);
     return s * w;
 }
 
@@ -279,17 +297,21 @@ fn fs_copy_downsample(in: VsOut) -> @location(0) vec4<f32> {
     return vec4<f32>(avg, 1.0);
 }
 
-// Passes 2 & 3: Separable 9-tap Gaussian blur using 5 hardware-bilinear taps (UNVERIFIED).
+// Passes 2 & 3: Wide separable 13-tap-equivalent Gaussian blur using 7 hardware-bilinear taps
+// for smooth emissive bloom halos and soft quarter-res DOF (UNVERIFIED).
 @fragment
 fn fs_blur(in: VsOut) -> @location(0) vec4<f32> {
     let step_uv = params.dir_exp_clamp.xy;
-    let o1 = step_uv * 1.3846153846;
-    let o2 = step_uv * 3.2307692308;
-    var sum = textureSampleLevel(src_tex, linear_sampler, in.uv, 0.0).rgb * 0.2270270270;
-    sum = sum + textureSampleLevel(src_tex, linear_sampler, in.uv + o1, 0.0).rgb * 0.3162162162;
-    sum = sum + textureSampleLevel(src_tex, linear_sampler, in.uv - o1, 0.0).rgb * 0.3162162162;
-    sum = sum + textureSampleLevel(src_tex, linear_sampler, in.uv + o2, 0.0).rgb * 0.0702702703;
-    sum = sum + textureSampleLevel(src_tex, linear_sampler, in.uv - o2, 0.0).rgb * 0.0702702703;
+    let o1 = step_uv * 1.4117647059;
+    let o2 = step_uv * 3.2941176471;
+    let o3 = step_uv * 5.1764705882;
+    var sum = textureSampleLevel(src_tex, linear_sampler, in.uv, 0.0).rgb * 0.1964825502;
+    sum = sum + textureSampleLevel(src_tex, linear_sampler, in.uv + o1, 0.0).rgb * 0.2969069647;
+    sum = sum + textureSampleLevel(src_tex, linear_sampler, in.uv - o1, 0.0).rgb * 0.2969069647;
+    sum = sum + textureSampleLevel(src_tex, linear_sampler, in.uv + o2, 0.0).rgb * 0.0944703978;
+    sum = sum + textureSampleLevel(src_tex, linear_sampler, in.uv - o2, 0.0).rgb * 0.0944703978;
+    sum = sum + textureSampleLevel(src_tex, linear_sampler, in.uv + o3, 0.0).rgb * 0.0103813624;
+    sum = sum + textureSampleLevel(src_tex, linear_sampler, in.uv - o3, 0.0).rgb * 0.0103813624;
     return vec4<f32>(max(sum, vec3<f32>(0.0)), 1.0);
 }
 "#;
@@ -449,6 +471,11 @@ struct ResolveParams {
     // x = linear_fog_ink_start (uu), y = linear_fog_ink_end (uu, > x enables),
     // z = linear_fog_ink_weight (0..1), w = unused (UNVERIFIED)
     fog_ink_dissolve: vec4<f32>,
+    // x = contrast_scale (default 1.0), y = saturation_scale (default 1.0), z = unused, w = unused (UNVERIFIED)
+    live_grade: vec4<f32>,
+    // x = ink_depth_threshold_scale (default 1.0), y = ink_normal_threshold_scale (default 1.0),
+    // z = ink_far_fade_start_uu (default 2000.0), w = ink_far_fade_end_uu (default 8000.0) (UNVERIFIED)
+    live_ink: vec4<f32>,
 };
 
 @group(0) @binding(0) var scene_color: texture_2d<f32>;
@@ -494,20 +521,19 @@ const BLOOM_SCREEN_BLEND_THRESHOLD: f32 = 1.0;
 
 fn tonemap_customizable(hdr: vec3<f32>) -> vec3<f32> {
     let c = max(hdr, vec3<f32>(0.0));
-    let safe_c = max(c, vec3<f32>(1e-12));
-    let toe = select(pow(safe_c, vec3<f32>(1.0 / 2.2)), vec3<f32>(0.0), c <= vec3<f32>(0.0));
+    let toe = select(pow(max(c, vec3<f32>(1e-6)), vec3<f32>(1.0 / 2.2)), vec3<f32>(0.0), c <= vec3<f32>(0.0));
     let shoulder = min((c / (c + vec3<f32>(TONEMAP_SHOULDER_A))) * TONEMAP_SHOULDER_B, vec3<f32>(1.0));
     return clamp(select(shoulder, toe, c < vec3<f32>(TONEMAP_SPLICE_Z)), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 fn linear_to_srgb_approx(c: vec3<f32>) -> vec3<f32> {
     let v = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
-    return pow(v, vec3<f32>(1.0 / 2.2));
+    return select(pow(max(v, vec3<f32>(1e-6)), vec3<f32>(1.0 / 2.2)), vec3<f32>(0.0), v <= vec3<f32>(0.0));
 }
 
 fn srgb_to_linear_approx(c: vec3<f32>) -> vec3<f32> {
     let v = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
-    return pow(v, vec3<f32>(2.2));
+    return select(pow(max(v, vec3<f32>(1e-6)), vec3<f32>(2.2)), vec3<f32>(0.0), v <= vec3<f32>(0.0));
 }
 
 // Exact IEC 61966-2-1 sRGB <-> linear transfer functions used when outputting to an sRGB swapchain
@@ -516,15 +542,14 @@ fn srgb_to_linear_approx(c: vec3<f32>) -> vec3<f32> {
 fn srgb_to_linear_exact(c: vec3<f32>) -> vec3<f32> {
     let v = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
     let lo = v / 12.92;
-    let hi = pow((v + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4));
+    let hi = pow(max((v + vec3<f32>(0.055)) / 1.055, vec3<f32>(1e-6)), vec3<f32>(2.4));
     return select(hi, lo, v <= vec3<f32>(0.04045));
 }
 
 fn linear_to_srgb_exact(c: vec3<f32>) -> vec3<f32> {
     let v = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
-    let safe_v = max(v, vec3<f32>(1e-12));
     let lo = v * 12.92;
-    let hi = 1.055 * pow(safe_v, vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055);
+    let hi = 1.055 * pow(max(v, vec3<f32>(1e-6)), vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055);
     return clamp(select(hi, lo, v <= vec3<f32>(0.0031308)), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
@@ -556,7 +581,7 @@ fn apply_flut_blender_grade(c0: vec3<f32>) -> vec3<f32> {
     let c1 = clamp((c0 - shadows) / denom, vec3<f32>(0.0), vec3<f32>(1.0));
 
     let mid = clamp(pp.mid_tones.rgb, vec3<f32>(0.25), vec3<f32>(4.0));
-    let c2 = select(pow(max(c1, vec3<f32>(1e-8)), mid), vec3<f32>(0.0), c1 <= vec3<f32>(0.0));
+    let c2 = select(pow(max(c1, vec3<f32>(1e-6)), mid), vec3<f32>(0.0), c1 <= vec3<f32>(0.0));
 
     let desat = clamp(pp.grade_params.y, 0.0, 1.0);
     let luma = dot(c2, vec3<f32>(0.3, 0.59, 0.11));
@@ -570,17 +595,32 @@ fn apply_flut_blender_grade(c0: vec3<f32>) -> vec3<f32> {
     return clamp(c3 * colorize, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
-// Shadow-preserving C1-continuous, strictly-monotonic per-channel filmic contrast S-curve applied
-// in gamma [0, 1] space after FLUTBlender grading (f(0) = 0, f(1) = 1, f'(c) >= 0.63; deepens
-// lifted rock/overhang shadow troughs while enhancing directional sunlight contrast without
-// crushing darks to black; UNVERIFIED live calibration).
+// Shadow-preserving C1-continuous, strictly-monotonic per-channel filmic contrast S-curve with
+// subtle shadow-cool / highlight-warm red split applied in gamma [0, 1] space after FLUTBlender
+// grading (f(0) = 0, f(1) = 1; deepens shadow troughs toward cool slate while lifting sunlit
+// highlights toward warm ochre without crushing darks; live-tunable via pp.live_grade.xy;
+// UNVERIFIED live calibration).
 const FILMIC_CONTRAST_STRENGTH: f32 = 0.68;
 const FILMIC_CONTRAST_PIVOT: f32 = 0.54;
+const FILMIC_WARM_COOL_SPLIT: f32 = 0.08;
 
 fn apply_filmic_contrast_s_curve(c: vec3<f32>) -> vec3<f32> {
     let x = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    let contrast_scale = clamp(pp.live_grade.x, 0.0, 2.0);
+    let base_s = FILMIC_CONTRAST_STRENGTH * contrast_scale;
+    let split_s = vec3<f32>(
+        min(base_s * (1.0 + FILMIC_WARM_COOL_SPLIT), 1.68),
+        min(base_s, 1.56),
+        min(base_s, 1.56),
+    );
     let delta = x * (vec3<f32>(1.0) - x) * (x - vec3<f32>(FILMIC_CONTRAST_PIVOT));
-    return clamp(x + delta * FILMIC_CONTRAST_STRENGTH, vec3<f32>(0.0), vec3<f32>(1.0));
+    var out = clamp(x + delta * split_s, vec3<f32>(0.0), vec3<f32>(1.0));
+    let sat = clamp(pp.live_grade.y, 0.0, 2.5);
+    if (abs(sat - 1.0) > 1e-4) {
+        let luma = dot(out, vec3<f32>(0.3, 0.59, 0.11));
+        out = clamp(mix(vec3<f32>(luma), out, sat), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    return out;
 }
 
 // Always-on gameplay Vignette_Gray corner falloff (mirroring WillowScenePostProcess.UberPostProcessEffect_0
@@ -1038,26 +1078,28 @@ fn fs_resolve(in: VsOut) -> @location(0) vec4<f32> {
         ink_alpha = compute_bl2_foreground_ink_alpha(vm_c, vm_max_c, d_vm, 1.0, pp.size_near_ink.w);
     } else {
         if (pp.fog_ink_secondary.w > 0.5) {
-            ink_alpha = compute_bl2_ink_alpha_4tap(
+            ink_alpha = compute_bl2_ink_alpha_4tap_tuned(
                 c,
                 max_c,
                 d_c,
                 pp.size_near_ink.z,
                 pp.size_near_ink.w,
+                pp.live_ink.x,
+                pp.live_ink.y,
+                pp.live_ink.z,
+                pp.live_ink.w,
             );
         } else {
-            ink_alpha = compute_bl2_ink_alpha(
+            ink_alpha = compute_bl2_ink_alpha_tuned(
                 c,
                 max_c,
                 d_c,
-                pp.size_near_ink.x,
-                pp.size_near_ink.y,
                 pp.size_near_ink.z,
                 pp.size_near_ink.w,
-                pp.ink_proj_weights.x,
-                pp.ink_proj_weights.y,
-                pp.ink_proj_weights.z,
-                pp.ink_proj_weights.w,
+                pp.live_ink.x,
+                pp.live_ink.y,
+                pp.live_ink.z,
+                pp.live_ink.w,
             );
         }
         // Dual-fog + far-horizon comic ink dissolve (gated on `ink_alpha > 1e-4` so flat interior
@@ -1490,7 +1532,79 @@ impl DownPostProcessParams {
     }
 }
 
-/// GPU uniform layout for the final HDR resolve pass (`16 x vec4<f32>` = 256 bytes), matching
+/// Real-time `--live-tune` overrides for [`PostProcessPass`] (**UNVERIFIED** host live calibration).
+/// Any `None` field falls back to the active [`PostProcessConfig`] / level [`PostProcessSettings`]
+/// value; setting [`PostProcessLiveOverrides::default()`] cleanly restores the baseline render.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PostProcessLiveOverrides {
+    /// Multiplier applied to effective HDR world, sky, and bloom exposure (`1.0` = unchanged,
+    /// clamped to `0.1..=4.0`).
+    pub exposure_scale: Option<f32>,
+    /// Override composite bloom intensity (`0.0` disables bloom passes, clamped to `0.0..=2.0`).
+    pub bloom_intensity: Option<f32>,
+    /// Override bright-pass bloom luminance threshold (clamped to `0.1..=8.0`).
+    pub bloom_threshold: Option<f32>,
+    /// Override reverse-Z SSAO strength (`0.0..=1.0`).
+    pub ssao_strength: Option<f32>,
+    /// Multiplier applied to the filmic contrast S-curve strength (`1.0` = default, `0.0` = flat,
+    /// clamped to `0.0..=2.0`).
+    pub contrast: Option<f32>,
+    /// Post-grade saturation multiplier (`1.0` = unchanged, `0.0` = greyscale, clamped to `0.0..=2.5`).
+    pub saturation: Option<f32>,
+    /// Optional live overrides for Borderlands 2 screen-space comic ink outlines.
+    pub ink_overrides: Option<InkLiveOverrides>,
+}
+
+impl PostProcessLiveOverrides {
+    /// Returns `true` when all override fields are `None` (no live overrides active).
+    pub const fn is_empty(&self) -> bool {
+        self.exposure_scale.is_none()
+            && self.bloom_intensity.is_none()
+            && self.bloom_threshold.is_none()
+            && self.ssao_strength.is_none()
+            && self.contrast.is_none()
+            && self.saturation.is_none()
+            && self.ink_overrides.is_none()
+    }
+
+    /// Returns a copy with all present values clamped to safe finite GPU bounds (dropping
+    /// non-finite values to `None`).
+    pub fn sanitized(self) -> Self {
+        let finite_clamp = |opt: Option<f32>, lo: f32, hi: f32| {
+            opt.and_then(|v| v.is_finite().then(|| v.clamp(lo, hi)))
+        };
+        let ink_overrides = self
+            .ink_overrides
+            .map(InkLiveOverrides::sanitized)
+            .filter(|o| !o.is_empty());
+        Self {
+            exposure_scale: finite_clamp(self.exposure_scale, 0.1, 4.0),
+            bloom_intensity: finite_clamp(self.bloom_intensity, 0.0, 2.0),
+            bloom_threshold: finite_clamp(self.bloom_threshold, 0.1, 8.0),
+            ssao_strength: finite_clamp(self.ssao_strength, 0.0, 1.0),
+            contrast: finite_clamp(self.contrast, 0.0, 2.0),
+            saturation: finite_clamp(self.saturation, 0.0, 2.5),
+            ink_overrides,
+        }
+    }
+
+    /// Resolved exposure multiplier (`1.0` when unset).
+    pub fn resolved_exposure_scale(&self) -> f32 {
+        self.sanitized().exposure_scale.unwrap_or(1.0)
+    }
+
+    /// Resolved filmic contrast S-curve multiplier (`1.0` when unset).
+    pub fn resolved_contrast(&self) -> f32 {
+        self.sanitized().contrast.unwrap_or(1.0)
+    }
+
+    /// Resolved post-grade saturation multiplier (`1.0` when unset).
+    pub fn resolved_saturation(&self) -> f32 {
+        self.sanitized().saturation.unwrap_or(1.0)
+    }
+}
+
+/// GPU uniform layout for the final HDR resolve pass (`18 x vec4<f32>` = 288 bytes), matching
 /// `struct ResolveParams` in WGSL (**UNVERIFIED** host visual approximation; AI-assisted
 /// (Antigravity / Gemini 4 Neon)).
 #[repr(C)]
@@ -1518,10 +1632,14 @@ pub struct ResolveParams {
     pub fog_ink_secondary: [f32; 4],
     /// `[linear_fog_ink_start, linear_fog_ink_end, linear_fog_ink_weight, 0.0]`.
     pub fog_ink_dissolve: [f32; 4],
+    /// `[contrast_scale, saturation_scale, 0.0, 0.0]` (live-tune grading overrides).
+    pub live_grade: [f32; 4],
+    /// `[ink_depth_threshold_scale, ink_normal_threshold_scale, ink_far_fade_start_uu, ink_far_fade_end_uu]`.
+    pub live_ink: [f32; 4],
 }
 
 impl ResolveParams {
-    /// Serializes this `#[repr(C)]` uniform block into little-endian GPU buffer bytes (`256` bytes).
+    /// Serializes this `#[repr(C)]` uniform block into little-endian GPU buffer bytes (`288` bytes).
     pub fn to_le_bytes(&self) -> [u8; RESOLVE_PARAMS_BYTES as usize] {
         let rows = [
             self.size_near_ink,
@@ -1540,6 +1658,8 @@ impl ResolveParams {
             self.down_tunnel,
             self.fog_ink_secondary,
             self.fog_ink_dissolve,
+            self.live_grade,
+            self.live_ink,
         ];
         let mut out = [0u8; RESOLVE_PARAMS_BYTES as usize];
         let mut idx = 0usize;
@@ -1786,6 +1906,24 @@ pub fn extract_lut_256x16_rgba(tex: &TextureAsset) -> Option<&[u8]> {
     }
 }
 
+/// CPU mirror of the WGSL knee-calibrated emissive bloom gather ramp (`bloom_gather_tap`:
+/// `peak <= bloom_threshold` stays exact `0.0` protecting midtones; `peak > bloom_threshold`
+/// ramps cleanly across `max(bloom_knee * 2.5, 0.5)`; **UNVERIFIED** live calibration).
+pub fn eval_bloom_halo_gather_weight(
+    sample_rgb: [f32; 3],
+    bloom_threshold: f32,
+    bloom_knee: f32,
+) -> f32 {
+    let peak = sample_rgb[0].max(sample_rgb[1]).max(sample_rgb[2]).max(0.0);
+    let knee = if bloom_knee.is_finite() {
+        bloom_knee.max(0.05)
+    } else {
+        0.45
+    };
+    let ramp_width = (knee * 2.5).max(0.5);
+    ((peak - bloom_threshold) / ramp_width).clamp(0.0, 1.0)
+}
+
 /// CPU mirror of BL2 `TBloomGather` 2.0-wide linear ramp gather weight (`UNVERIFIED` live).
 pub fn eval_bloom_gather_weight(sample_rgb: [f32; 3], bloom_threshold: f32) -> f32 {
     let peak = sample_rgb[0].max(sample_rgb[1]).max(sample_rgb[2]).max(0.0);
@@ -2019,6 +2157,49 @@ pub fn eval_filmic_contrast_s_curve_channel(c: f32) -> f32 {
     (x + delta * FILMIC_CONTRAST_STRENGTH).clamp(0.0, 1.0)
 }
 
+/// CPU mirror of WGSL `apply_filmic_contrast_s_curve` including the shadow-cool / highlight-warm
+/// red contrast split (`FILMIC_WARM_COOL_SPLIT`) and live-tune `contrast_scale` / `saturation_scale`
+/// multipliers (**UNVERIFIED** live calibration).
+pub fn eval_filmic_contrast_s_curve_rgb(
+    c: [f32; 3],
+    contrast_scale: f32,
+    saturation_scale: f32,
+) -> [f32; 3] {
+    let cs = if contrast_scale.is_finite() {
+        contrast_scale.clamp(0.0, 2.0)
+    } else {
+        1.0
+    };
+    let sat = if saturation_scale.is_finite() {
+        saturation_scale.clamp(0.0, 2.5)
+    } else {
+        1.0
+    };
+    let base_s = FILMIC_CONTRAST_STRENGTH * cs;
+    let split_s = [
+        (base_s * (1.0 + FILMIC_WARM_COOL_SPLIT)).min(1.68),
+        base_s.min(1.56),
+        base_s.min(1.56),
+    ];
+    let mut out = [0.0f32; 3];
+    for i in 0..3 {
+        let x = if c[i].is_finite() {
+            c[i].clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let delta = x * (1.0 - x) * (x - FILMIC_CONTRAST_PIVOT);
+        out[i] = (x + delta * split_s[i]).clamp(0.0, 1.0);
+    }
+    if (sat - 1.0).abs() > 1e-4 {
+        let luma = 0.3 * out[0] + 0.59 * out[1] + 0.11 * out[2];
+        for ch in &mut out {
+            *ch = (luma + (*ch - luma) * sat).clamp(0.0, 1.0);
+        }
+    }
+    out
+}
+
 /// CPU mirror of the WGSL BL2 `Tonemapper_Customizable` + `FLUTBlender` grading + filmic contrast
 /// S-curve chain (converted to linear for `Rgba8UnormSrgb` swapchain output via exact IEC
 /// sRGB-to-linear transfer, including `effective_hdr_exposure` scaling) for deterministic unit
@@ -2031,11 +2212,7 @@ pub fn eval_tonemap_and_grade_rgb(linear_rgb: [f32; 3], config: &PostProcessConf
         eval_tonemap_customizable_channel(linear_rgb[2] * exp),
     ];
     let c4 = eval_flut_blender_grade_gamma(c0, &config.settings);
-    let c5 = [
-        eval_filmic_contrast_s_curve_channel(c4[0]),
-        eval_filmic_contrast_s_curve_channel(c4[1]),
-        eval_filmic_contrast_s_curve_channel(c4[2]),
-    ];
+    let c5 = eval_filmic_contrast_s_curve_rgb(c4, 1.0, 1.0);
     [
         srgb_to_linear_exact_f32(c5[0]),
         srgb_to_linear_exact_f32(c5[1]),
@@ -2054,11 +2231,7 @@ pub fn eval_tonemap_and_grade_sky_rgb(linear_rgb: [f32; 3], config: &PostProcess
         eval_tonemap_customizable_channel(linear_rgb[2] * exp),
     ];
     let c4 = eval_flut_blender_grade_gamma(c0, &config.settings);
-    let c5 = [
-        eval_filmic_contrast_s_curve_channel(c4[0]),
-        eval_filmic_contrast_s_curve_channel(c4[1]),
-        eval_filmic_contrast_s_curve_channel(c4[2]),
-    ];
+    let c5 = eval_filmic_contrast_s_curve_rgb(c4, 1.0, 1.0);
     [
         srgb_to_linear_exact_f32(c5[0]),
         srgb_to_linear_exact_f32(c5[1]),
@@ -2120,7 +2293,7 @@ pub fn pack_bloom_params(
     out
 }
 
-/// Packs `ResolveParams` (`256` bytes) for the final HDR resolve pass using default-FOV [`InkParams`].
+/// Packs `ResolveParams` (`288` bytes) for the final HDR resolve pass using default-FOV [`InkParams`].
 pub fn pack_resolve_params(
     size: (u32, u32),
     near_plane: f32,
@@ -2131,7 +2304,7 @@ pub fn pack_resolve_params(
     pack_resolve_params_with_ink(ink, config, has_lut)
 }
 
-/// Packs `ResolveParams` (`256` bytes) for the final HDR resolve pass with explicit [`InkParams`]
+/// Packs `ResolveParams` (`288` bytes) for the final HDR resolve pass with explicit [`InkParams`]
 /// (carrying exact view-projection half-extents `inv_fx`/`inv_fy`, `near_plane`, comic ink weights,
 /// optional [`InventoryBackdropParams`], optional [`DownPostProcessParams`], dual-fog ink dissolve
 /// parameters, and integrated-GPU 4-tap fast ink flag).
@@ -2140,21 +2313,43 @@ pub fn pack_resolve_params_with_ink(
     config: &PostProcessConfig,
     has_lut: bool,
 ) -> [u8; RESOLVE_PARAMS_BYTES as usize] {
+    pack_resolve_params_with_ink_and_overrides(ink, config, has_lut, PostProcessLiveOverrides::default())
+}
+
+/// Packs `ResolveParams` (`288` bytes) combining [`InkParams`], [`PostProcessConfig`], and real-time
+/// [`PostProcessLiveOverrides`] (`--live-tune`; **UNVERIFIED** host calibration).
+pub fn pack_resolve_params_with_ink_and_overrides(
+    ink: InkParams,
+    config: &PostProcessConfig,
+    has_lut: bool,
+    overrides: PostProcessLiveOverrides,
+) -> [u8; RESOLVE_PARAMS_BYTES as usize] {
     let s = config.settings.sanitized();
-    let ink = ink.sanitized();
+    let ov = overrides.sanitized();
+    let ink_ov = ov.ink_overrides.unwrap_or_default();
+    let ink = ink_ov.apply_to_ink_params(ink);
     let bd = config.inventory_backdrop.sanitized();
     let down = config.down_post_process.sanitized();
     let finite = |v: f32, fb: f32| if v.is_finite() { v } else { fb };
     let hdr_flag = if config.hdr_enabled { 1.0 } else { 0.0 };
     let lut_flag = if config.hdr_enabled && has_lut { 1.0 } else { 0.0 };
     let ssao = if config.hdr_enabled && config.ssao_enabled {
-        finite(config.ssao_strength, DEFAULT_SSAO_STRENGTH).clamp(0.0, 1.0)
+        ov.ssao_strength
+            .unwrap_or_else(|| finite(config.ssao_strength, DEFAULT_SSAO_STRENGTH).clamp(0.0, 1.0))
+            .clamp(0.0, 1.0)
     } else {
         0.0
     };
-    let bloom_scale = config.effective_bloom_composite_scale();
-    let hdr_exp = config.effective_hdr_exposure();
-    let sky_exp = config.effective_sky_exposure();
+    let bloom_scale = if config.hdr_enabled && config.bloom_enabled {
+        ov.bloom_intensity
+            .unwrap_or_else(|| config.effective_bloom_composite_scale())
+            .clamp(0.0, 2.0)
+    } else {
+        0.0
+    };
+    let exp_mul = ov.resolved_exposure_scale();
+    let hdr_exp = (config.effective_hdr_exposure() * exp_mul).clamp(0.05, 12.0);
+    let sky_exp = (config.effective_sky_exposure() * exp_mul).clamp(0.05, 12.0);
     let tm_scale = s.tonemapper_scale.clamp(0.5, 2.0);
     let bd_enabled = if bd.enabled { 1.0 } else { 0.0 };
     let bd_glass_alpha = if bd.glass_enabled {
@@ -2200,6 +2395,7 @@ pub fn pack_resolve_params_with_ink(
         config.linear_fog_ink_start,
         config.linear_fog_ink_end,
     );
+    let (ink_fade_start, ink_fade_end) = ink_ov.resolved_far_fade_range();
     let params = ResolveParams {
         size_near_ink: [ink.width as f32, ink.height as f32, ink.near_plane, ink.strength],
         flags: [hdr_flag, lut_flag, ssao, bloom_scale],
@@ -2237,6 +2433,13 @@ pub fn pack_resolve_params_with_ink(
         ],
         fog_ink_secondary: [sec_density, sec_start, sec_max_op, fast_ink_flag],
         fog_ink_dissolve: [lin_start, lin_end, lin_weight, 0.0],
+        live_grade: [ov.resolved_contrast(), ov.resolved_saturation(), 0.0, 0.0],
+        live_ink: [
+            ink_ov.resolved_depth_threshold_scale(),
+            ink_ov.resolved_normal_threshold_scale(),
+            ink_fade_start,
+            ink_fade_end,
+        ],
     };
     params.to_le_bytes()
 }
@@ -2283,6 +2486,7 @@ struct CachedVmResolveGroup {
 pub struct PostProcessPass {
     output_format: wgpu::TextureFormat,
     config: PostProcessConfig,
+    live_overrides: PostProcessLiveOverrides,
     has_lut: bool,
     linear_sampler: wgpu::Sampler,
     lut_view: wgpu::TextureView,
@@ -2673,6 +2877,7 @@ impl PostProcessPass {
         Ok(Self {
             output_format,
             config,
+            live_overrides: PostProcessLiveOverrides::default(),
             has_lut: false,
             linear_sampler,
             lut_view,
@@ -2716,6 +2921,95 @@ impl PostProcessPass {
     /// Mutable access to the current post-process configuration.
     pub fn config_mut(&mut self) -> &mut PostProcessConfig {
         &mut self.config
+    }
+
+    /// Updates the real-time `--live-tune` post-process & comic-ink overrides applied on every
+    /// frame without rebuilding pipelines; pass [`PostProcessLiveOverrides::default()`] to revert
+    /// cleanly to baseline settings (**UNVERIFIED** host live calibration).
+    pub fn set_live_overrides(&mut self, overrides: PostProcessLiveOverrides) {
+        self.live_overrides = overrides.sanitized();
+    }
+
+    /// Returns the currently active real-time `--live-tune` overrides.
+    pub fn live_overrides(&self) -> PostProcessLiveOverrides {
+        self.live_overrides
+    }
+
+    /// Clears all real-time `--live-tune` overrides back to baseline defaults.
+    pub fn clear_live_overrides(&mut self) {
+        self.live_overrides = PostProcessLiveOverrides::default();
+    }
+
+    /// Returns the default composite HDR resolve WGSL source matching this pass's `output_format`
+    /// (suitable as a live-reload template for [`Self::reload_composite_shader_wgsl`]).
+    pub fn default_composite_shader_wgsl(&self) -> String {
+        resolve_shader_wgsl_for_format(self.output_format.is_srgb())
+    }
+
+    /// Hot-reloads the fullscreen composite resolve pipeline from `wgsl_source` (`vs_resolve` /
+    /// `fs_resolve` targeting [`Self::output_format`]) inside `wgpu` validation + internal error
+    /// scopes so broken WGSL NEVER panics and NEVER disrupts the currently working pipeline
+    /// (**UNVERIFIED** host live-tune utility).
+    pub fn reload_composite_shader_wgsl(
+        &mut self,
+        device: &wgpu::Device,
+        wgsl_source: &str,
+    ) -> Result<(), String> {
+        if wgsl_source.trim().is_empty() {
+            return Err("composite WGSL source is empty".into());
+        }
+        let internal_scope = device.push_error_scope(wgpu::ErrorFilter::Internal);
+        let validation_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("postprocess resolve shader (reloaded)"),
+            source: wgpu::ShaderSource::Wgsl(wgsl_source.into()),
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("postprocess resolve (reloaded)"),
+            bind_group_layouts: &[Some(&self.resolve_layout)],
+            immediate_size: 0,
+        });
+        let candidate = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("postprocess resolve (reloaded)"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_resolve"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_resolve"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: self.output_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let validation_err = crate::executor::block_on(validation_scope.pop());
+        let internal_err = crate::executor::block_on(internal_scope.pop());
+        if let Some(err) = validation_err {
+            return Err(format!("WGSL validation error: {err}"));
+        }
+        if let Some(err) = internal_err {
+            return Err(format!("WGSL internal error: {err}"));
+        }
+        self.resolve_pipeline = candidate;
+        Ok(())
     }
 
     /// Current Inventory / Compare / Inspect backdrop configuration.
@@ -3125,17 +3419,32 @@ impl PostProcessPass {
         if size.0 == 0 || size.1 == 0 {
             return;
         }
-        let bloom_scale = self.config.effective_bloom_composite_scale();
+        let ov = self.live_overrides.sanitized();
+        let bloom_scale = if self.config.hdr_enabled && self.config.bloom_enabled {
+            ov.bloom_intensity
+                .unwrap_or_else(|| self.config.effective_bloom_composite_scale())
+                .clamp(0.0, 2.0)
+        } else {
+            0.0
+        };
         let run_bloom = bloom_scale > 1e-4;
-        let bloom_thresh = self.config.effective_bloom_threshold();
+        let bloom_thresh = ov
+            .bloom_threshold
+            .unwrap_or_else(|| self.config.effective_bloom_threshold())
+            .clamp(0.1, 8.0);
         let bloom_knee = bloom_thresh * 0.45;
-        let bloom_exp = self.config.effective_bloom_exposure();
+        let bloom_exp = (self.config.effective_bloom_exposure() * ov.resolved_exposure_scale())
+            .clamp(0.05, 12.0);
         let ssao_strength = if self.config.hdr_enabled && self.config.ssao_enabled {
-            if self.config.ssao_strength.is_finite() {
-                self.config.ssao_strength.clamp(0.0, 1.0)
-            } else {
-                DEFAULT_SSAO_STRENGTH
-            }
+            ov.ssao_strength
+                .unwrap_or_else(|| {
+                    if self.config.ssao_strength.is_finite() {
+                        self.config.ssao_strength.clamp(0.0, 1.0)
+                    } else {
+                        DEFAULT_SSAO_STRENGTH
+                    }
+                })
+                .clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -3200,23 +3509,23 @@ impl PostProcessPass {
                 bloom_knee,
                 [0.0, 0.0],
                 bloom_exp,
-                8.0,
+                BLOOM_GATHER_MAX_BRIGHT,
             );
             let blur_h_bytes = pack_bloom_params(
                 (bw, bh),
                 bloom_thresh,
                 bloom_knee,
-                [1.0 / bw.max(1) as f32, 0.0],
+                [BLOOM_BLUR_STEP_SCALE / bw.max(1) as f32, 0.0],
                 1.0,
-                8.0,
+                BLOOM_GATHER_MAX_BRIGHT,
             );
             let blur_v_bytes = pack_bloom_params(
                 (bw, bh),
                 bloom_thresh,
                 bloom_knee,
-                [0.0, 1.0 / bh.max(1) as f32],
+                [0.0, BLOOM_BLUR_STEP_SCALE / bh.max(1) as f32],
                 1.0,
-                8.0,
+                BLOOM_GATHER_MAX_BRIGHT,
             );
             queue.write_buffer(&self.bright_params, 0, &bright_bytes);
             queue.write_buffer(&self.blur_h_params, 0, &blur_h_bytes);
@@ -3378,7 +3687,8 @@ impl PostProcessPass {
         }
 
         // Pass 4: Final fullscreen resolve (Bilateral SSAO upsample + Bloom + DOF + Filmic Tonemap + Grading/LUT + BL2 Ink -> target)
-        let resolve_bytes = pack_resolve_params_with_ink(ink_params, &self.config, self.has_lut);
+        let resolve_bytes =
+            pack_resolve_params_with_ink_and_overrides(ink_params, &self.config, self.has_lut, ov);
         queue.write_buffer(&self.resolve_params, 0, &resolve_bytes);
         if let Some(vm_view) = vm_depth {
             let targets_gen = self.targets_gen;
@@ -4416,9 +4726,9 @@ mod down_post_process_tests {
         assert_eq!(
             std::mem::size_of::<ResolveParams>(),
             RESOLVE_PARAMS_BYTES as usize,
-            "Rust #[repr(C)] ResolveParams must exactly match RESOLVE_PARAMS_BYTES (256)"
+            "Rust #[repr(C)] ResolveParams must exactly match RESOLVE_PARAMS_BYTES (288)"
         );
-        assert_eq!(RESOLVE_PARAMS_BYTES, 256);
+        assert_eq!(RESOLVE_PARAMS_BYTES, 288);
         assert_eq!(RESOLVE_PARAMS_BYTES % 16, 0, "uniform block must stay 16-byte aligned");
 
         let mut cfg = PostProcessConfig::default();
@@ -6566,14 +6876,14 @@ mod wa4_ink_dual_fog_tests {
 
     #[test]
     fn resolve_params_256_byte_alignment_and_dual_fog_uniform_packing() {
-        assert_eq!(std::mem::size_of::<ResolveParams>(), 256);
-        assert_eq!(RESOLVE_PARAMS_BYTES, 256);
+        assert_eq!(std::mem::size_of::<ResolveParams>(), 288);
+        assert_eq!(RESOLVE_PARAMS_BYTES, 288);
         assert_eq!(std::mem::size_of::<ResolveParams>() % 16, 0);
 
         // Default config packs zero secondary fog, zero far dissolve, and 8-tap (fast_ink_4tap = 0).
         let mut cfg = PostProcessConfig::default();
         let def_bytes = pack_resolve_params((1280, 720), 10.0, &cfg, false);
-        assert_eq!(def_bytes.len(), 256);
+        assert_eq!(def_bytes.len(), 288);
         for idx in 56..64 {
             assert_eq!(read_word(&def_bytes, idx), 0.0, "default word {idx} must be 0.0");
         }
@@ -7061,5 +7371,563 @@ mod w6_7_contrast_crevice_tests {
         let gl_snow = eval_tonemap_and_grade_rgb([0.18, 0.22, 0.28], &gl_cfg);
         assert!(gl_dark[0] > 0.02 && gl_dark[2] > gl_dark[0], "glacial dark: {gl_dark:?}");
         assert!(gl_snow[2] > 0.45 && gl_snow[2] < 0.70, "glacial snow: {gl_snow:?}");
+    }
+}
+
+#[cfg(test)]
+mod w7_2_live_tune_bloom_and_shader_reload_tests {
+    //! Wave 7 Lane W7-2 synthetic unit and headless GPU tests verifying:
+    //! 1. Every WGSL `pow()` call across `postprocess.rs` guards its base with `max(..., 1e-6)`.
+    //! 2. Calibrated emissive bloom halo gather + shadow-cool / highlight-warm filmic contrast.
+    //! 3. `PostProcessLiveOverrides` & `InkLiveOverrides` deterministically change GPU luminance,
+    //!    bloom, saturation, and ink outlines and revert bit-for-bit cleanly when cleared.
+    //! 4. `PostProcessPass::reload_composite_shader_wgsl` succeeds on valid WGSL and returns
+    //!    `Err(...)` without panicking while preserving working rendering on invalid WGSL.
+    //!
+    //! AI-assisted (Antigravity / Gemini 4 Neon).
+
+    use super::*;
+    use crate::executor::block_on;
+
+    fn headless_gpu() -> Option<(
+        wgpu::Device,
+        wgpu::Queue,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    )> {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()
+        .or_else(|| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        })?;
+        let (device, queue) =
+            block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
+        let errors = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = std::sync::Arc::clone(&errors);
+        device.on_uncaptured_error(std::sync::Arc::new(move |e: wgpu::Error| {
+            if let Ok(mut list) = sink.lock() {
+                list.push(e.to_string());
+            }
+        }));
+        Some((device, queue, errors))
+    }
+
+    fn readback_rgba8(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        tex: &wgpu::Texture,
+        w: u32,
+        h: u32,
+    ) -> Vec<u8> {
+        let unpadded = w * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded = unpadded.div_ceil(align) * align;
+        let buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("w7-2 readback"),
+            size: (padded * h) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        queue.submit([enc.finish()]);
+        let slice = buf.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let data = slice.get_mapped_range().unwrap();
+        let mut out = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h as usize {
+            let src_off = y * padded as usize;
+            let dst_off = y * unpadded as usize;
+            out[dst_off..dst_off + unpadded as usize]
+                .copy_from_slice(&data[src_off..src_off + unpadded as usize]);
+        }
+        drop(data);
+        buf.unmap();
+        out
+    }
+
+    #[test]
+    fn w7_2_all_wgsl_pow_bases_guarded_with_max_1e_6() {
+        let srgb_wgsl = resolve_shader_wgsl_for_format(true);
+        let unorm_wgsl = resolve_shader_wgsl_for_format(false);
+        for (name, src) in [
+            ("BLOOM_SHADER", BLOOM_SHADER),
+            ("SSAO_SHADER", SSAO_SHADER),
+            ("resolve_srgb", srgb_wgsl.as_str()),
+            ("resolve_unorm", unorm_wgsl.as_str()),
+        ] {
+            let code_only: String = src
+                .lines()
+                .map(|line| line.split("//").next().unwrap_or(""))
+                .collect::<Vec<_>>()
+                .join("\n");
+            for (idx, chunk) in code_only.split("pow(").skip(1).enumerate() {
+                let first_arg = chunk.split(',').next().unwrap_or("");
+                assert!(
+                    first_arg.trim_start().starts_with("max(") && chunk.contains("1e-6"),
+                    "{name} pow() #{idx} must guard base with max(..., 1e-6): {chunk:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn w7_2_bloom_halo_and_warm_cool_filmic_contrast_calibration() {
+        // 1. Midtones <= threshold produce exact 0.0 gather weight (zero midtone washout), while
+        //    super-bright emissives (> threshold) ramp smoothly into rich bloom energy.
+        assert_eq!(eval_bloom_halo_gather_weight([0.85, 0.85, 0.85], 1.0, 0.45), 0.0);
+        assert_eq!(eval_bloom_halo_gather_weight([1.0, 0.4, 0.2], 1.0, 0.45), 0.0);
+        let neon_w = eval_bloom_halo_gather_weight([1.6, 0.2, 1.5], 1.0, 0.45);
+        let beacon_w = eval_bloom_halo_gather_weight([0.2, 3.0, 0.2], 1.0, 0.45);
+        assert!(neon_w > 0.50 && neon_w < 1.0, "bright neon must ramp strongly: {neon_w}");
+        assert_eq!(beacon_w, 1.0, "super-bright antenna beacon must reach full halo gather weight");
+
+        // 2. Shadow-cool / highlight-warm filmic contrast:
+        //    - Shadows (< pivot) cool slightly (R < G == B).
+        //    - Highlights (> pivot) warm slightly (R > G == B).
+        //    - contrast=0.0 yields exact identity; saturation=0.0 yields neutral grey.
+        let shd = eval_filmic_contrast_s_curve_rgb([0.25, 0.25, 0.25], 1.0, 1.0);
+        assert!(
+            shd[0] < shd[1] && (shd[1] - shd[2]).abs() < 1e-6 && shd[1] < 0.25,
+            "shadow trough must deepen and cool slightly (R < G == B): {shd:?}"
+        );
+        let hi = eval_filmic_contrast_s_curve_rgb([0.78, 0.78, 0.78], 1.0, 1.0);
+        assert!(
+            hi[0] > hi[1] && (hi[1] - hi[2]).abs() < 1e-6 && hi[1] > 0.78,
+            "sunlit highlight must lift and warm slightly (R > G == B): {hi:?}"
+        );
+        let flat = eval_filmic_contrast_s_curve_rgb([0.25, 0.50, 0.78], 0.0, 1.0);
+        assert!(
+            (flat[0] - 0.25).abs() < 1e-6
+                && (flat[1] - 0.50).abs() < 1e-6
+                && (flat[2] - 0.78).abs() < 1e-6,
+            "contrast=0.0 must be identity: {flat:?}"
+        );
+        let grey = eval_filmic_contrast_s_curve_rgb([0.80, 0.30, 0.10], 1.0, 0.0);
+        assert!(
+            (grey[0] - grey[1]).abs() < 1e-6 && (grey[1] - grey[2]).abs() < 1e-6,
+            "saturation=0.0 must neutralize chroma: {grey:?}"
+        );
+
+        // 3. PostProcessLiveOverrides sanitization drops NaN/Inf and clamps finite fields.
+        let dirty = PostProcessLiveOverrides {
+            exposure_scale: Some(10.0),
+            bloom_intensity: Some(-1.0),
+            bloom_threshold: Some(f32::NAN),
+            ssao_strength: Some(2.5),
+            contrast: Some(f32::INFINITY),
+            saturation: Some(5.0),
+            ink_overrides: Some(InkLiveOverrides {
+                ink_strength: Some(f32::NAN),
+                ..Default::default()
+            }),
+        };
+        let clean = dirty.sanitized();
+        assert_eq!(clean.exposure_scale, Some(4.0));
+        assert_eq!(clean.bloom_intensity, Some(0.0));
+        assert_eq!(clean.bloom_threshold, None);
+        assert_eq!(clean.ssao_strength, Some(1.0));
+        assert_eq!(clean.contrast, None);
+        assert_eq!(clean.saturation, Some(2.5));
+        assert_eq!(clean.ink_overrides, None);
+    }
+
+    #[test]
+    fn w7_2_live_overrides_change_gpu_luminance_bloom_ink_and_revert_cleanly() {
+        let Some((device, queue, errors)) = headless_gpu() else {
+            return;
+        };
+
+        // Synthetic 128x64 HDR + depth scene:
+        // - Left half (x < 64): dark backdrop [0.02, 0.02, 0.02] with super-bright green emissive
+        //   beacon [0.1, 6.0, 0.1] at x in [26..34], y in [24..40] (z = 250 uu).
+        // - Right half (x >= 64): warm coloured mid-tone slab [0.35, 0.16, 0.08] at z = 200 uu for
+        //   x in [64..96], bordering sky (d = 0) at x >= 96 to exercise exposure, saturation,
+        //   contrast, and foreground comic ink silhouette at x = 95!
+        const LIVE_SCENE_WGSL: &str = r#"
+@vertex
+fn vs(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
+    let x = f32((idx & 1u) << 2u) - 1.0;
+    let y = f32((idx & 2u) << 1u) - 1.0;
+    return vec4<f32>(x, y, 0.0, 1.0);
+}
+struct FsOut { @location(0) color: vec4<f32>, @builtin(frag_depth) depth: f32 };
+@fragment
+fn fs(@builtin(position) pos: vec4<f32>) -> FsOut {
+    var out: FsOut;
+    if (pos.x < 64.0) {
+        out.depth = 10.0 / 250.0;
+        let in_beacon = pos.x >= 26.0 && pos.x < 34.0 && pos.y >= 24.0 && pos.y < 40.0;
+        out.color = select(
+            vec4<f32>(0.02, 0.02, 0.02, 1.0),
+            vec4<f32>(0.10, 6.0, 0.10, 1.0),
+            in_beacon,
+        );
+    } else if (pos.x < 96.0) {
+        out.depth = 10.0 / 200.0;
+        out.color = vec4<f32>(0.35, 0.16, 0.08, 1.0);
+    } else {
+        out.depth = 0.0; // sky
+        out.color = vec4<f32>(0.18, 0.30, 0.50, 1.0);
+    }
+    return out;
+}
+"#;
+        let (w, h) = (128u32, 64u32);
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("w7-2 live scene"),
+            source: wgpu::ShaderSource::Wgsl(LIVE_SCENE_WGSL.into()),
+        });
+        let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("w7-2 live scene pipe"),
+            layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("w7-2 live scene layout"),
+                bind_group_layouts: &[],
+                immediate_size: 0,
+            })),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: SCENE_HDR_FORMAT,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let out_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("w7-2 live out"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let out_view = out_tex.create_view(&Default::default());
+        let vp = crate::frame::perspective_reverse_z_infinite(70.0, w as f32 / h as f32, 10.0)
+            .unwrap();
+
+        let mut pass =
+            PostProcessPass::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+        let mut pp = PostProcessSettings::default();
+        pp.enable_bloom = true;
+        pp.bloom_scale = 0.8;
+        pp.bloom_threshold = 1.0;
+        *pass.config_mut() = PostProcessConfig::hdr(pp);
+        pass.config_mut().ssao_strength = 0.0;
+        pass.config_mut().ink_strength = DEFAULT_WORLD_INK_STRENGTH;
+
+        let render = |pass: &mut PostProcessPass| -> Vec<u8> {
+            let (hdr_c, hdr_d) = pass.begin_scene(&device, w, h);
+            let mut enc = device.create_command_encoder(&Default::default());
+            {
+                let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("w7-2 render scene"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &hdr_c,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &hdr_d,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(0.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+                rp.set_pipeline(&pipe);
+                rp.draw(0..3, 0..1);
+            }
+            pass.encode_resolve(&device, &queue, &mut enc, &out_view, (w, h), &vp, 10.0);
+            queue.submit([enc.finish()]);
+            readback_rgba8(&device, &queue, &out_tex, w, h)
+        };
+        let px = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
+            let off = ((y * w + x) * 4) as usize;
+            [buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]
+        };
+
+        let baseline = render(&mut pass);
+        assert_eq!(pass.last_bloom_pass_count(), 3);
+        let base_halo = px(&baseline, 18, 32); // 8 px left of green emissive beacon
+        let base_slab = px(&baseline, 80, 32); // warm coloured mid-tone slab
+        let base_ink = px(&baseline, 95, 32);  // slab silhouette bordering sky
+        assert!(
+            base_halo[1] > base_halo[0] + 18,
+            "baseline emissive beacon must produce a soft green bloom halo: {base_halo:?}"
+        );
+        assert!(
+            base_ink[0] + 50 < base_slab[0],
+            "baseline slab silhouette must be inked: ink={base_ink:?} slab={base_slab:?}"
+        );
+
+        // 1. Exposure override visibly raises & lowers GPU output luminance deterministically.
+        pass.set_live_overrides(PostProcessLiveOverrides {
+            exposure_scale: Some(1.8),
+            ..Default::default()
+        });
+        let bright = render(&mut pass);
+        let bright_slab = px(&bright, 80, 32);
+        assert!(
+            bright_slab[0] > base_slab[0] + 15,
+            "exposure_scale=1.8 must brighten output: bright={bright_slab:?} base={base_slab:?}"
+        );
+
+        pass.set_live_overrides(PostProcessLiveOverrides {
+            exposure_scale: Some(0.35),
+            ..Default::default()
+        });
+        let dim = render(&mut pass);
+        let dim_slab = px(&dim, 80, 32);
+        assert!(
+            dim_slab[0] + 25 < base_slab[0],
+            "exposure_scale=0.35 must darken output: dim={dim_slab:?} base={base_slab:?}"
+        );
+
+        // 2. Bloom intensity & threshold overrides toggle and scale halo energy cleanly.
+        pass.set_live_overrides(PostProcessLiveOverrides {
+            bloom_intensity: Some(0.0),
+            ..Default::default()
+        });
+        let no_bloom = render(&mut pass);
+        assert_eq!(pass.last_bloom_pass_count(), 0);
+        let no_bloom_halo = px(&no_bloom, 18, 32);
+        assert!(
+            no_bloom_halo[1] + 15 < base_halo[1],
+            "bloom_intensity=0.0 must remove beacon halo: off={no_bloom_halo:?} base={base_halo:?}"
+        );
+
+        pass.set_live_overrides(PostProcessLiveOverrides {
+            bloom_intensity: Some(1.8),
+            bloom_threshold: Some(0.6),
+            ..Default::default()
+        });
+        let hi_bloom = render(&mut pass);
+        assert_eq!(pass.last_bloom_pass_count(), 3);
+        let hi_bloom_halo = px(&hi_bloom, 18, 32);
+        assert!(
+            hi_bloom_halo[1] > base_halo[1] + 15,
+            "bloom_intensity=1.8 must boost beacon halo: hi={hi_bloom_halo:?} base={base_halo:?}"
+        );
+
+        // 3. Saturation override neutralizes warm slab to grey at 0.0 cleanly.
+        pass.set_live_overrides(PostProcessLiveOverrides {
+            saturation: Some(0.0),
+            ..Default::default()
+        });
+        let grey = render(&mut pass);
+        let grey_slab = px(&grey, 80, 32);
+        assert!(
+            grey_slab[0].abs_diff(grey_slab[1]) <= 2 && grey_slab[1].abs_diff(grey_slab[2]) <= 2,
+            "saturation=0.0 must produce neutral grey slab: {grey_slab:?}"
+        );
+
+        // 4. InkLiveOverrides through PostProcessLiveOverrides removes silhouette ink cleanly.
+        pass.set_live_overrides(PostProcessLiveOverrides {
+            ink_overrides: Some(InkLiveOverrides {
+                ink_strength: Some(0.0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let no_ink = render(&mut pass);
+        let no_ink_edge = px(&no_ink, 95, 32);
+        assert!(
+            no_ink_edge[0].abs_diff(base_slab[0]) <= 3,
+            "ink_strength=0.0 live override must clear silhouette ink: edge={no_ink_edge:?} slab={base_slab:?}"
+        );
+
+        // 5. Clearing overrides reverts GPU output bit-for-bit identical to baseline!
+        pass.clear_live_overrides();
+        assert_eq!(pass.live_overrides(), PostProcessLiveOverrides::default());
+        let reverted = render(&mut pass);
+        assert_eq!(
+            reverted, baseline,
+            "clearing PostProcessLiveOverrides must revert GPU output bit-for-bit to baseline"
+        );
+
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+    }
+
+    #[test]
+    fn w7_2_reload_composite_shader_wgsl_succeeds_on_valid_and_preserves_pipeline_on_invalid() {
+        let Some((device, queue, errors)) = headless_gpu() else {
+            return;
+        };
+
+        let (w, h) = (64u32, 64u32);
+        let fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let mut pass = PostProcessPass::new(&device, &queue, fmt).unwrap();
+        let mut pp = PostProcessSettings::default();
+        pp.enable_bloom = false;
+        *pass.config_mut() = PostProcessConfig::hdr(pp);
+        pass.config_mut().ssao_strength = 0.0;
+        pass.config_mut().ink_strength = 0.0;
+
+        let out_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("w7-2 reload out"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: fmt,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let out_view = out_tex.create_view(&Default::default());
+        let vp = Mat4::IDENTITY;
+
+        let render_solid = |pass: &mut PostProcessPass| -> Vec<u8> {
+            let (hdr_c, hdr_d) = pass.begin_scene(&device, w, h);
+            let mut enc = device.create_command_encoder(&Default::default());
+            {
+                let _clear = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("w7-2 reload seed"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &hdr_c,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color {
+                                r: 0.40,
+                                g: 0.15,
+                                b: 0.10,
+                                a: 1.0,
+                            }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &hdr_d,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(0.05),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+            }
+            pass.encode_resolve(&device, &queue, &mut enc, &out_view, (w, h), &vp, 10.0);
+            queue.submit([enc.finish()]);
+            readback_rgba8(&device, &queue, &out_tex, w, h)
+        };
+        let center_px = |buf: &[u8]| -> [u8; 4] {
+            let off = ((h / 2) * w + (w / 2)) as usize * 4;
+            [buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]
+        };
+
+        let baseline = render_solid(&mut pass);
+        let base_c = center_px(&baseline);
+        assert!(base_c[0] > base_c[2] + 40, "baseline warm clear must have R > B: {base_c:?}");
+
+        // 1. Invalid WGSL cases (empty, syntax error, missing entry point) must return Err(...)
+        //    without panicking, without uncaptured device errors, and preserve working rendering!
+        for (label, bad_wgsl) in [
+            ("empty", ""),
+            ("syntax_error", "fn vs_resolve( { @@@ broken wgsl !!!"),
+            (
+                "missing_entry_point",
+                "@vertex fn wrong_name(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }",
+            ),
+        ] {
+            let res = pass.reload_composite_shader_wgsl(&device, bad_wgsl);
+            assert!(
+                res.is_err(),
+                "invalid WGSL ({label}) must return Err(...), got {res:?}"
+            );
+            let after_bad = render_solid(&mut pass);
+            assert_eq!(
+                after_bad, baseline,
+                "previous working pipeline must be preserved bit-for-bit after failed reload ({label})"
+            );
+        }
+
+        // 2. Valid custom WGSL (swapping R <-> B in fs_resolve return) must succeed and visibly
+        //    change rendered GPU output!
+        let default_wgsl = pass.default_composite_shader_wgsl();
+        let swapped_wgsl = default_wgsl.replace(
+            "return vec4<f32>(rgb, center.a);",
+            "return vec4<f32>(rgb.bgr, center.a);",
+        );
+        assert_ne!(swapped_wgsl, default_wgsl);
+        pass.reload_composite_shader_wgsl(&device, &swapped_wgsl)
+            .expect("valid modified composite WGSL must reload cleanly");
+        let swapped = render_solid(&mut pass);
+        let swap_c = center_px(&swapped);
+        assert!(
+            swap_c[2] > swap_c[0] + 40 && swap_c[2].abs_diff(base_c[0]) <= 1,
+            "reloaded swapped-RB composite shader must swap R and B: swap={swap_c:?} base={base_c:?}"
+        );
+
+        // 3. Reloading default_composite_shader_wgsl restores baseline output bit-for-bit!
+        pass.reload_composite_shader_wgsl(&device, &default_wgsl)
+            .expect("default composite WGSL must reload cleanly");
+        let restored = render_solid(&mut pass);
+        assert_eq!(
+            restored, baseline,
+            "reloading default composite WGSL must restore baseline output bit-for-bit"
+        );
+
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
     }
 }

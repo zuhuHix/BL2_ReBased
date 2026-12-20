@@ -422,7 +422,10 @@ pub use combat::{
 #[allow(unused_imports)]
 use combat::*;
 pub use drawer::{
-    PlayDrawer, collect_cooked_tfc_source_stamps, render_projectile_visual_frame,
+    PlayDrawer, angel_vog_live_overrides_from_params, collect_cooked_tfc_source_stamps,
+    companion_camera_telemetry_path, live_render_overrides_from_params,
+    mission_tracker_unlocked_for_hud, post_process_live_overrides_from_params,
+    render_projectile_visual_frame,
 };
 #[allow(unused_imports)]
 use drawer::*;
@@ -453,6 +456,9 @@ pub use vendor_cards::HOST_PREVIEW_MIN_SKILL_POINTS;
 struct Wave5BridgeChannel {
     options: Option<(u64, HostUserOptions)>,
     vfx: Wave5VfxQueues,
+    /// One-shot edge-triggered `--live-tune` camera teleport `[x, y, z, pitch_deg, yaw_deg, roll_deg]`
+    /// pushed by `PlayDrawer` and consumed once by `PlayWorld::step` (Wave 7 W7-6; **UNVERIFIED**).
+    pending_camera_teleport: Option<[f32; 6]>,
 }
 
 static WAVE5_BRIDGE_CHANNELS: std::sync::OnceLock<
@@ -504,6 +510,42 @@ fn take_wave5_vfx_queues(bridge: &ActionBridge) -> Option<Wave5VfxQueues> {
     } else {
         Some(std::mem::take(&mut entry.vfx))
     }
+}
+
+/// Pushes a one-shot `--live-tune` camera teleport `[x, y, z, pitch_deg, yaw_deg, roll_deg]`
+/// into the per-bridge side channel for [`PlayWorld::step`] (Wave 7 W7-6; **UNVERIFIED**).
+pub fn push_live_tune_camera_teleport(bridge: &ActionBridge, pose_deg: [f32; 6]) {
+    if !pose_deg.iter().all(|v| v.is_finite()) {
+        return;
+    }
+    let key = wave5_bridge_key(bridge);
+    let map = WAVE5_BRIDGE_CHANNELS.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        guard.entry(key).or_default().pending_camera_teleport = Some(pose_deg);
+    }
+}
+
+/// Consumes any pending one-shot `--live-tune` camera teleport for `bridge` (Wave 7 W7-6;
+/// **UNVERIFIED**).
+pub(super) fn take_live_tune_camera_teleport(bridge: &ActionBridge) -> Option<[f32; 6]> {
+    let key = wave5_bridge_key(bridge);
+    let map = WAVE5_BRIDGE_CHANNELS.get()?;
+    let mut guard = map.lock().ok()?;
+    guard.get_mut(&key)?.pending_camera_teleport.take()
+}
+
+/// Converts `(pitch_deg, yaw_deg, roll_deg)` in degrees into a normalized UE3 [`Rotator`]
+/// (`360° = 65536` units; non-finite axes fall back to `0`; Wave 7 W7-6; **UNVERIFIED**).
+pub fn rotator_from_deg(pitch_deg: f32, yaw_deg: f32, roll_deg: f32) -> Rotator {
+    let to_axis = |deg: f32| -> i32 {
+        if !deg.is_finite() {
+            return 0;
+        }
+        let wrapped = f64::from(deg).rem_euclid(360.0);
+        let units = (wrapped * (65536.0 / 360.0)).round() as i32;
+        frame::normalize_axis(units)
+    };
+    Rotator::new(to_axis(pitch_deg), to_axis(yaw_deg), to_axis(roll_deg))
 }
 
 fn remove_wave5_bridge_channel(bridge: &ActionBridge) {
@@ -3958,6 +4000,51 @@ impl PlayWorld {
     /// Active horizontal world field of view in degrees at 16:9.
     pub fn fov_deg(&self) -> f64 {
         self.fov_deg
+    }
+
+    /// Applies an exact `[x, y, z, pitch_deg, yaw_deg, roll_deg]` camera eye pose to this world
+    /// (converting eye Z to pawn cylinder center Z via standing `BaseEyeHeight` and updating the
+    /// active fly camera if enabled; Wave 7 W7-6 `--camera` / `--live-tune` teleport;
+    /// **UNVERIFIED** host dev tooling).
+    ///
+    /// Returns `false` and leaves state unchanged if any component is non-finite.
+    pub fn apply_camera_pose_deg(&mut self, pose_deg: [f32; 6]) -> bool {
+        if !pose_deg.iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        let eye_height = self.standing_params.base_eye_height;
+        let raw_rot = rotator_from_deg(pose_deg[3], pose_deg[4], pose_deg[5]);
+        let pitch = raw_rot
+            .pitch
+            .clamp(self.standing_params.view_pitch_min, self.standing_params.view_pitch_max);
+        let rot = Rotator::new(
+            pitch,
+            frame::normalize_axis(raw_rot.yaw),
+            frame::normalize_axis(raw_rot.roll),
+        );
+        let loc = [
+            f64::from(pose_deg[0]),
+            f64::from(pose_deg[1]),
+            f64::from(pose_deg[2]) - eye_height,
+        ];
+        self.mover = Mover::spawn(self.standing_params, loc, rot);
+        self.mover.velocity = ZERO;
+        self.mover.physics = Physics::Walking;
+        self.prev_location = self.mover.location;
+        self.prev_eye = self.mover.eye();
+        self.turn = (0, 0);
+        self.stats.borrow_mut().end = self.mover.location;
+        if self.fly.is_some() {
+            self.fly = Some(FlyCamera::at([pose_deg[0], pose_deg[1], pose_deg[2]], rot));
+        }
+        true
+    }
+
+    /// Builder form of [`Self::apply_camera_pose_deg`] for exact `--camera` / `--camera-u16`
+    /// launch poses (Wave 7 W7-6; **UNVERIFIED** host dev tooling).
+    pub fn with_camera_pose_deg(mut self, pose_deg: [f32; 6]) -> PlayWorld {
+        let _ = self.apply_camera_pose_deg(pose_deg);
+        self
     }
 
     /// Seeds initial world pawn snapshots (useful for host-side tests without a live `GameplayWorld`; lane F2).
@@ -8932,7 +9019,7 @@ impl PlayWorld {
                 }
                 ViewPose {
                     eye: eye_loc,
-                    rotation: Rotator::new(pitch, yaw, 0),
+                    rotation: Rotator::new(pitch, yaw, self.mover.view.roll),
                     fly: false,
                 }
             }
@@ -8973,6 +9060,13 @@ impl Simulation for PlayWorld {
                     self.hear_actions(*actions);
                 }
             }
+        }
+        if let Some(teleport_pose) = self
+            .action_bridge
+            .as_ref()
+            .and_then(take_live_tune_camera_teleport)
+        {
+            let _ = self.apply_camera_pose_deg(teleport_pose);
         }
         if let Some(bridge) = self.action_bridge.as_ref() {
             let bridged = bridge.take();
@@ -16872,5 +16966,262 @@ mod tests_wave5_p5_19 {
             snap_after.xp_popups.is_empty(),
             "plot mission turn-in must NOT spawn a floating p1.xp kill popup"
         );
+    }
+
+    #[test]
+    fn w7_6_live_tune_params_to_all_override_structs_and_clear_to_defaults() {
+        use crate::angel_vog::AngelVogLiveOverrides;
+        use crate::hud_movie::{HudBootupHudState, HudBootupModule};
+        use crate::live_tune::LiveTuneParams;
+        use crate::postprocess::PostProcessLiveOverrides;
+        use crate::render::LiveRenderOverrides;
+
+        // 1. Default LiveTuneParams maps cleanly to empty/default overrides (no active overrides).
+        let empty = LiveTuneParams::default();
+        assert_eq!(live_render_overrides_from_params(&empty), LiveRenderOverrides::default());
+        let empty_pp = post_process_live_overrides_from_params(&empty);
+        assert_eq!(empty_pp, PostProcessLiveOverrides::default());
+        assert!(empty_pp.is_empty());
+        assert_eq!(angel_vog_live_overrides_from_params(&empty), AngelVogLiveOverrides::default());
+
+        // 2. Populated LiveTuneParams maps every W7-1 / W7-2 / W7-4 field accurately.
+        let full = LiveTuneParams {
+            sun_elevation_deg: Some(45.0),
+            sun_azimuth_deg: Some(90.0),
+            sun_intensity_scale: Some(1.4),
+            sun_color_rgb: Some([1.0, 0.9, 0.8]),
+            shadow_strength: Some(0.65),
+            shadow_bias: Some(0.002),
+            time_of_day: Some(0.36),
+
+            sky_tint_rgb: Some([0.7, 0.85, 1.0]),
+            aurora_intensity: Some(1.6),
+            star_visibility: Some(1.2),
+            cloud_brightness: Some(0.95),
+            fog_density_scale: Some(0.8),
+            fog_color_rgb: Some([0.3, 0.4, 0.5]),
+
+            ink_strength: Some(0.85),
+            ink_depth_threshold_scale: Some(1.25),
+            ink_normal_threshold_scale: Some(1.1),
+            ink_far_fade_start_uu: Some(2200.0),
+            ink_far_fade_end_uu: Some(7500.0),
+            exposure_scale: Some(1.15),
+            bloom_intensity: Some(0.55),
+            bloom_threshold: Some(0.9),
+            ssao_strength: Some(0.4),
+            contrast: Some(1.1),
+            saturation: Some(1.05),
+
+            angel_brightness: Some(1.35),
+            angel_dot_grid_cols: Some(96.0),
+            angel_square_cell_fill: Some(0.72),
+            angel_core_white_boost: Some(0.5),
+            viewmodel_hfov_deg: Some(52.0),
+            viewmodel_offset_xyz: Some([18.0, 3.0, 1.5]),
+
+            teleport_camera: None,
+            capture_now: false,
+            capture_path: None,
+            scene_wgsl_path: None,
+            postprocess_wgsl_path: None,
+        };
+
+        let render_ov = live_render_overrides_from_params(&full);
+        let sun_dir = render_ov.sun_direction.expect("sun_direction from elev+azim");
+        let len = sqrt_f64(
+            f64::from(sun_dir[0]) * f64::from(sun_dir[0])
+                + f64::from(sun_dir[1]) * f64::from(sun_dir[1])
+                + f64::from(sun_dir[2]) * f64::from(sun_dir[2]),
+        );
+        assert!((len - 1.0).abs() < 1e-4, "sun_direction must be unit length, got {len}");
+        assert!(sun_dir[0].abs() < 1e-4, "azim=90 deg -> x ~ 0, got {}", sun_dir[0]);
+        assert!((sun_dir[1] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-4);
+        assert!((sun_dir[2] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-4);
+        assert_eq!(render_ov.sun_intensity_scale, Some(1.4));
+        assert_eq!(render_ov.sun_color_rgb, Some([1.0, 0.9, 0.8]));
+        assert_eq!(render_ov.shadow_strength, Some(0.65));
+        assert_eq!(render_ov.shadow_bias, Some(0.002));
+        assert_eq!(render_ov.fog_density_scale, Some(0.8));
+        assert_eq!(render_ov.fog_color_rgb, Some([0.3, 0.4, 0.5]));
+        assert_eq!(render_ov.sky_tint_rgb, Some([0.7, 0.85, 1.0]));
+        assert_eq!(render_ov.aurora_intensity, Some(1.6));
+        assert_eq!(render_ov.star_visibility, Some(1.2));
+        assert_eq!(render_ov.cloud_brightness, Some(0.95));
+
+        let pp_ov = post_process_live_overrides_from_params(&full);
+        assert!(!pp_ov.is_empty());
+        assert_eq!(pp_ov.exposure_scale, Some(1.15));
+        assert_eq!(pp_ov.bloom_intensity, Some(0.55));
+        assert_eq!(pp_ov.bloom_threshold, Some(0.9));
+        assert_eq!(pp_ov.ssao_strength, Some(0.4));
+        assert_eq!(pp_ov.contrast, Some(1.1));
+        assert_eq!(pp_ov.saturation, Some(1.05));
+        let ink_ov = pp_ov.ink_overrides.expect("nested InkLiveOverrides");
+        assert_eq!(ink_ov.ink_strength, Some(0.85));
+        assert_eq!(ink_ov.depth_threshold_scale, Some(1.25));
+        assert_eq!(ink_ov.normal_threshold_scale, Some(1.1));
+        assert_eq!(ink_ov.far_fade_start_uu, Some(2200.0));
+        assert_eq!(ink_ov.far_fade_end_uu, Some(7500.0));
+
+        let angel_ov = angel_vog_live_overrides_from_params(&full);
+        assert_eq!(angel_ov.brightness, Some(1.35));
+        assert_eq!(angel_ov.dot_grid_cols, Some(96.0));
+        assert_eq!(angel_ov.square_cell_fill, Some(0.72));
+        assert_eq!(angel_ov.core_white_boost, Some(0.5));
+        assert_eq!(angel_ov.alpha_scale, None);
+
+        // 3. Clearing fields back to None restores exact defaults cleanly.
+        assert_eq!(
+            live_render_overrides_from_params(&LiveTuneParams::default()),
+            LiveRenderOverrides::default()
+        );
+        assert_eq!(
+            post_process_live_overrides_from_params(&LiveTuneParams::default()),
+            PostProcessLiveOverrides::default()
+        );
+        assert_eq!(
+            angel_vog_live_overrides_from_params(&LiveTuneParams::default()),
+            AngelVogLiveOverrides::default()
+        );
+
+        // 4. Companion camera telemetry path naming.
+        assert_eq!(
+            companion_camera_telemetry_path(Path::new("local/live_tune_snapshot.png")),
+            PathBuf::from("local/live_tune_camera.json")
+        );
+        assert_eq!(
+            companion_camera_telemetry_path(Path::new("local/scratch/shot_a.png")),
+            PathBuf::from("local/scratch/shot_a_camera.json")
+        );
+
+        // 5. W7-4 pre-ECHO mission tracker gating helper.
+        assert!(!mission_tracker_unlocked_for_hud(false, None));
+        assert!(!mission_tracker_unlocked_for_hud(
+            true,
+            Some(HudBootupHudState {
+                active: true,
+                module: HudBootupModule::Health,
+                sequence_id: 1,
+            })
+        ));
+        assert!(!mission_tracker_unlocked_for_hud(
+            true,
+            Some(HudBootupHudState {
+                active: true,
+                module: HudBootupModule::Objective,
+                sequence_id: 2,
+            })
+        ));
+        assert!(mission_tracker_unlocked_for_hud(
+            true,
+            Some(HudBootupHudState {
+                active: true,
+                module: HudBootupModule::Weapon,
+                sequence_id: 3,
+            })
+        ));
+        assert!(mission_tracker_unlocked_for_hud(true, None));
+    }
+
+    #[test]
+    fn w7_6_camera_pose_application_and_one_shot_live_tune_teleport_edge_behavior() {
+        use crate::live_tune::LiveTuneSession;
+
+        let bridge = ActionBridge::default();
+        let initial_pose = [120.0_f32, -45.0, 148.0, -15.0, 90.0, 5.0];
+        let mut sim = PlayWorld::new(
+            open_floor_world(),
+            Mover::spawn(MovementParams::maya(), [0.0, 0.0, 78.0], Rotator::new(0, 0, 0)),
+            None,
+            Rc::new(RefCell::new(PlayStats::default())),
+        )
+        .with_action_bridge(bridge.clone())
+        .with_camera_pose_deg(initial_pose);
+
+        // Eye Z = 148.0 -> cylinder center Z = 148.0 - 70.0 = 78.0 (standing on open_floor_world).
+        let snap0 = sim.step(&[], Duration::ZERO).expect("initial pose snapshot");
+        let view0 = snap0.view.expect("initial pose view");
+        assert!((view0.eye[0] - 120.0).abs() < 1e-3);
+        assert!((view0.eye[1] - (-45.0)).abs() < 1e-3);
+        assert!((view0.eye[2] - 148.0).abs() < 1e-3);
+        let expected_rot = rotator_from_deg(-15.0, 90.0, 5.0);
+        assert_eq!(view0.rotation.pitch, expected_rot.pitch);
+        assert_eq!(view0.rotation.yaw, expected_rot.yaw);
+        assert_eq!(view0.rotation.roll, expected_rot.roll);
+
+        // Non-finite camera pose is safely rejected without corrupting state.
+        assert!(!sim.apply_camera_pose_deg([f32::NAN, 0.0, 148.0, 0.0, 0.0, 0.0]));
+        let snap_still = sim.step(&[], Duration::ZERO).expect("unchanged after NaN");
+        assert!((snap_still.view.expect("unchanged view").eye[0] - 120.0).abs() < 1e-3);
+
+        // Edge-triggered one-shot teleport via LiveTuneSession + ActionBridge:
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "ow-host-w7-6-teleport-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("create tmp dir");
+        let tune_path = tmp_dir.join("live_tune.json");
+        let mut session =
+            LiveTuneSession::open(tune_path.clone()).with_poll_interval(Duration::ZERO);
+        let _ = session.poll_now();
+
+        // Revision 1: set teleport_camera -> fires once!
+        std::fs::write(
+            &tune_path,
+            r#"{ "teleport_camera": [300.0, 200.0, 148.0, -5.0, 0.0, 0.0] }"#,
+        )
+        .expect("write teleport json");
+        let upd1 = session.poll_now().expect("rev 1 update");
+        let tp1 = upd1.teleport_triggered.expect("first teleport must trigger");
+        push_live_tune_camera_teleport(&bridge, tp1);
+
+        let snap_tp = sim
+            .step(&[HostCommand::Play(PlayInput::default())], Duration::from_millis(16))
+            .expect("step after teleport");
+        let view_tp = snap_tp.view.expect("post-teleport view");
+        assert!((view_tp.eye[0] - 300.0).abs() < 1e-2);
+        assert!((view_tp.eye[1] - 200.0).abs() < 1e-2);
+
+        // Walk forward + turn right across several frames; teleport must NOT re-trigger!
+        let walk_input = PlayInput {
+            forward: true,
+            yaw: 1200,
+            ..PlayInput::default()
+        };
+        for _ in 0..10 {
+            let _ = sim
+                .step(&[HostCommand::Play(walk_input)], Duration::from_millis(16))
+                .expect("walk step");
+        }
+        let snap_walked = sim
+            .step(&[HostCommand::Play(PlayInput::default())], Duration::from_millis(16))
+            .expect("post-walk snapshot");
+        let view_walked = snap_walked.view.expect("post-walk view");
+        assert!(
+            view_walked.eye[0] > 320.0,
+            "player must walk freely after one-shot teleport, got eye x={}",
+            view_walked.eye[0]
+        );
+        assert_ne!(
+            view_walked.rotation.yaw, 0,
+            "player must look freely after one-shot teleport"
+        );
+
+        // Revision 2: change an unrelated knob while keeping teleport_camera identical ->
+        // teleport_triggered stays None and walked pose is preserved!
+        std::fs::write(
+            &tune_path,
+            r#"{ "teleport_camera": [300.0, 200.0, 148.0, -5.0, 0.0, 0.0], "exposure_scale": 1.2 }"#,
+        )
+        .expect("write unrelated knob json");
+        let upd2 = session.poll_now().expect("rev 2 update");
+        assert_eq!(
+            upd2.teleport_triggered, None,
+            "unchanged teleport_camera must NOT re-trigger on unrelated JSON edits"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

@@ -95,12 +95,13 @@ const WINDY_TARP_NEUTRAL_FALLBACK: &str = "Common_Textures.Stub.StubWhite_Gray";
 const WINDY_TARP_REFLECTANCE_SCALE: f32 = 0.44;
 /// Default weathered canvas linear diffuse tint when a `Master_WindyTarp` instance omits `Tarp_Color` (**UNVERIFIED**).
 const WINDY_TARP_DEFAULT_TINT: [f32; 3] = [0.28, 0.22, 0.17];
-/// Grounded dark weathered charcoal linear albedo for lit opaque materials whose stripped base `DiffuseColor`
-/// input is an unconnected zero-black default (`[0.0, 0.0, 0.0]`, e.g. `Common_Materials.Environment.Master_Black`
-/// on `Env_Sanctuary.Meshes.Black_Market_building#sec2`). Allows baked lightmaps, distance-field shadowmaps,
-/// sky bounce, and adjacent dynamic lights to shade dark recesses instead of collapsing to a `#000000` void
-/// (**UNVERIFIED** host approximation).
-pub const DARK_CHARCOAL_FALLBACK: [f32; 3] = [0.036, 0.035, 0.042];
+/// Grounded dark weathered warm-charcoal linear albedo for lit opaque materials whose stripped base
+/// `DiffuseColor` input is an unconnected zero-black default (`[0.0, 0.0, 0.0]`, e.g.
+/// `Common_Materials.Environment.Master_Black` on `Env_Sanctuary.Meshes.Black_Market_building#sec2`
+/// and Sanctuary `HOSTEL` doorway recesses). Uses a neutral-warm charcoal without cool blue bias so
+/// baked lightmaps, sky bounce, and adjacent neon lights shade dark recesses instead of collapsing
+/// to a pitch-black navy void (`UNVERIFIED` host visual calibration).
+pub const DARK_CHARCOAL_FALLBACK: [f32; 3] = [0.068, 0.064, 0.056];
 /// Shared translucent world-environment master (`Common_Materials.Environment.Master_WorldTranslucent`)
 /// whose zero-opacity proxy instances (`p_OpacityMod <= 0.0`, e.g.
 /// `Prop_SanctuaryRoad.Materials.Mati_SanctuarySidewalk_Transparent` on `*_Low` curb proxy meshes and
@@ -153,6 +154,18 @@ pub const MATERIAL_FLAG_TRANSLUCENT_WATER: u32 = 1 << 6;
 pub const MATERIAL_FLAG_FROZEN_ICE_SHEEN: u32 = 1 << 7;
 /// Base path for BL2's shared world environment master shader.
 pub const MASTER_WORLD_PATH: &str = "Common_Materials.Environment.Master_World";
+/// Base path for BL2's shared rock/cliff master shader (`Mati_GlacierRocks*`, `Mati_SlateRock*`,
+/// `Mati_AridRock`, etc.).
+pub const MASTER_ROCKS_PATH: &str = "Common_Materials.Environment.Master_Rocks";
+/// Grounded cool charcoal-slate linear diffuse multiplier for shadowed arctic glacier rock cliffs
+/// (`Master_Rocks` carrying `GlacierRock` with default identity `p_DiffMod = [1, 1, 1]`, fitted to
+/// `ref_04.png` Southern Shelf cliff shadow contrast; `UNVERIFIED` host visual calibration).
+const ARCTIC_GLACIER_ROCK_TINT_LINEAR: [f32; 3] = [0.60, 0.64, 0.72];
+/// Sanctuary plaza cobblestone/road material (`Env_Sanctuary.Materials.Mat_IceRoadSanctuary`).
+const MAT_ICE_ROAD_SANCTUARY_PATH: &str = "Env_Sanctuary.Materials.Mat_IceRoadSanctuary";
+/// Grounded cool slate-asphalt linear diffuse multiplier for `Mat_IceRoadSanctuary` so sunlit
+/// Sanctuary plaza roadways match `ref_05.png` without blowing out to pale cream (`UNVERIFIED`).
+const SANCTUARY_ROAD_TINT_LINEAR: [f32; 3] = [0.66, 0.68, 0.72];
 /// Base path for BL2's shared interactive switch/button master shader (`Prop_Switches.Materials.Mati_Button_*`,
 /// `GD_GenericSwitches.Materials.Mati_ButtonGlow`).
 pub const MASTER_SWITCH_PATH: &str = "Common_Materials.Environment.Master_Switch";
@@ -191,11 +204,13 @@ const ICE_ROCK_MASTER: &str = "Prop_Skybox.MoveMe.Master_IceRock";
 /// `p_InternalGlowTexture = Prop_Skybox.MoveMe.Ice_Dif`, and `p_DiffuseColor = [0.959, 0.994, 1.110]`).
 const IGLOO_WALLS_MASTER: &str = "Prop_Igloo.Materials.Master_IglooWalls";
 /// Cool glacial blue-ice linear absorption multiplier applied to `Master_IglooWalls` / `Master_IglooWallsNoGlow`
-/// over neutral grey `IceBlocks_Dif` (fitted to real BL2 `04_switch_fov90.png` igloo-vs-metal chromaticity
-/// `R:G:B ~ 0.32:0.64:1.0` and `Env_Glacial.Materials.Mati_IglooTownWall_Dark` cooked `p_DiffMod`; prevents
-/// indoor fire-barrel/lamp baked `VertLM` from turning Claptrap's ice blocks into flat salmon-peach slabs;
-/// UNVERIFIED host visual approximation).
-const IGLOO_WALLS_ICE_TINT_LINEAR: [f32; 3] = [0.32, 0.54, 0.80];
+/// over neutral grey `IceBlocks_Dif` (fitted to real BL2 `ref_02.png` & `04_switch_fov90.png` igloo-vs-metal
+/// chromaticity; strongly absorbs warm indoor fire-barrel/desk-lamp red lightmaps so Claptrap's Place ice
+/// blocks read as cool snowy glacial ice instead of flat smooth peach slabs; UNVERIFIED host calibration).
+const IGLOO_WALLS_ICE_TINT_LINEAR: [f32; 3] = [0.18, 0.50, 0.84];
+/// Calibrated snow-cap coverage for `Master_IglooWalls` / `Master_IglooWallsNoGlow` when `cooked_textures`
+/// explicitly carries `Prop_Terrain.Textures.Snow_Dif` (`UNVERIFIED` host visual calibration).
+const IGLOO_WALLS_SNOW_COVERAGE: f32 = 0.68;
 /// Glacial ice-pack material whose cooked textures include bright cyan `Ice_Dif` alongside `SnowDrift_01_Dif`
 /// (UNVERIFIED host visual approximation).
 const MAT_ICE_PATH: &str = "Prop_Skybox.MoveMe.Mat_Ice";
@@ -203,10 +218,10 @@ const MAT_ICE_PATH: &str = "Prop_Skybox.MoveMe.Mat_Ice";
 /// floor rubble shards inside Claptrap's Place and outdoors; cooked textures `[Ice_Dif, SnowDrift_01_Dif]`).
 const MAT_ICE_NO_EMISSIVE_PATH: &str = "Test_Carl.Materials.Mat_Ice_NoEmissive";
 /// Cool glacial slate-blue linear albedo tint applied to `Test_Carl.Materials.Mat_Ice_NoEmissive` over bright
-/// white `SnowDrift_01_Dif` (fitted to real BL2 `03_cabinet_fov90.png` cool blue-grey `IcePack_Optimized` shards
+/// white `SnowDrift_01_Dif` (fitted to real BL2 `ref_02.png` cool blue-grey `IcePack_Optimized` shards
 /// and sibling `Prop_IcePack.Material.Mat_IceFalls` cooked `p_DiffuseColor = [0.212, 0.292, 0.360]`; prevents
-/// indoor fire-barrel/lamp lightmaps from turning ice shards neon pink/salmon/yellow; UNVERIFIED host approximation).
-const MAT_ICE_NO_EMISSIVE_TINT_LINEAR: [f32; 3] = [0.24, 0.40, 0.62];
+/// indoor fire-barrel/lamp lightmaps from turning ice shards neon pink/salmon/peach; UNVERIFIED host calibration).
+const MAT_ICE_NO_EMISSIVE_TINT_LINEAR: [f32; 3] = [0.16, 0.38, 0.64];
 /// Glacial ice-falls material (`Glacial_P.upk` verified: carries cooked `p_DiffuseColor = [0.212, 0.292, 0.360]`
 /// over `DirtySnow_Dif` + `Falls_Nrm`).
 const MAT_ICE_FALLS_PATH: &str = "Prop_IcePack.Material.Mat_IceFalls";
@@ -577,6 +592,7 @@ const SNOW_CAPPED_GLACIER_BASES: &[&str] = &[
     "Env_Glacial.Materials.Mat_GlacierLightEmissiveVertexPaintLight",
     "Prop_Skybox.MoveMe.Master_IceRock",
     "Prop_Skybox.MoveMe.Mat_Ice",
+    IGLOO_WALLS_MASTER,
 ];
 
 /// Ported from `tools/prepare_level.py` `INSPECTED_SCENE_MATERIAL_RECIPES` (UNVERIFIED host visual approximations).
@@ -4768,8 +4784,8 @@ impl Reader<'_> {
         });
         info.diffuse_tint = resolve_diffuse_tint(path, &info);
         info.emissive_color = resolve_emissive_color(path, &info);
-        info.specular_color = resolve_specular_color(&info);
-        let spec_pow = resolve_specular_power(&info);
+        info.specular_color = resolve_specular_color_for(path, &info);
+        let spec_pow = resolve_specular_power_for(path, &info);
         // Pack `allow_fog == false` into the sign bit of `specular_power` (strictly positive `[4..=128]`
         // otherwise) so `DrawPlan`'s verbatim `slot.specular_power = info.specular_power` propagates
         // fog bypass into `MaterialSlot` without changing alpha/blend or `MaterialSlot`'s layout (UNVERIFIED).
@@ -6426,6 +6442,11 @@ pub fn resolve_diffuse_tint(path: &str, info: &MaterialInfo) -> [f32; 3] {
             // directly from cooked `Prop_Glacier.Textures.FrozenLake`, so no ad-hoc diffuse tint is needed.
             return [1.0, 1.0, 1.0];
         }
+        if short.eq_ignore_ascii_case(MAT_ICE_ROAD_SANCTUARY_PATH)
+            || actual_base.eq_ignore_ascii_case(MAT_ICE_ROAD_SANCTUARY_PATH)
+        {
+            return SANCTUARY_ROAD_TINT_LINEAR;
+        }
     }
     for &param in DIFFUSE_TINT_PARAMS {
         if let Some(rgb) = info.vector(param).and_then(valid_rgb)
@@ -6439,10 +6460,34 @@ pub fn resolve_diffuse_tint(path: &str, info: &MaterialInfo) -> [f32; 3] {
             }
         }
     }
+    if !info.unlit()
+        && matches!(info.blend, Blend::Opaque | Blend::Masked)
+        && info
+            .base
+            .as_deref()
+            .map(strip_package_prefix)
+            .is_some_and(|b| b.eq_ignore_ascii_case(MASTER_ROCKS_PATH))
+        && is_arctic_glacier_rock_material(short, info)
+    {
+        return ARCTIC_GLACIER_ROCK_TINT_LINEAR;
+    }
     if let Some(rgb) = resolve_master_world_colorize_tint(info) {
         return rgb;
     }
     [1.0, 1.0, 1.0]
+}
+
+/// Whether a `Master_Rocks` instance represents shadowed arctic glacier rock cliffs (such as
+/// `Mati_GlacierRocks*` / `GlacierRock` diffuse) that should keep deep slate albedo rather than
+/// untinted `[1, 1, 1]` diffuse (`UNVERIFIED` host visual calibration).
+fn is_arctic_glacier_rock_material(short_path: &str, info: &MaterialInfo) -> bool {
+    let lower = short_path.to_ascii_lowercase();
+    if lower.contains("glacierrock") || lower.contains("glacier_rock") {
+        return true;
+    }
+    info.normal_candidates
+        .iter()
+        .any(|n| n.to_ascii_lowercase().contains("glacierrock"))
 }
 
 /// Bounded single-multiplier diffuse tint for `Common_Materials.Environment.Master_World` instances with
@@ -6650,35 +6695,117 @@ pub fn resolve_specular_candidates(
 /// Resolves linear RGB specular colour from `p_SpecColor_SpecPow` / `SpecularColor` vector parameters, falling back
 /// to [`DEFAULT_MAPPED_SPECULAR_COLOR`] (`[0.25, 0.25, 0.25]`) when a non-stub specular texture candidate exists or
 /// [`DEFAULT_DIELECTRIC_SPECULAR_COLOR`] (`[0.12, 0.12, 0.12]`) otherwise (UNVERIFIED host approximation).
+///
+/// Respects cooked `Master_World` static switch `sw_specular == false` so matte surfaces do not inherit the base
+/// material's `[1.0, 1.0, 1.0]` mirror-white default specular vector.
 pub fn resolve_specular_color(info: &MaterialInfo) -> [f32; 3] {
+    resolve_specular_color_for("", info)
+}
+
+/// Path-aware variant of [`resolve_specular_color`] adding clean-room calibration for:
+/// - `sw_specular == false` on `Master_World` (matte `[0.06, 0.06, 0.06]` dielectric floor);
+/// - unmapped `Master_World` `sw_specular == true` concrete/sidewalk/road surfaces (prevents raw
+///   `[1.0, 1.0, 1.0]` white specular blowout over sunlit Sanctuary sidewalks/roads);
+/// - unmapped corrugated metal awnings (`Mati_Metal_Awning`, warm sunlit metallic highlight);
+/// - `Master_IglooWalls` (crystalline ice specular) and `Master_Rocks` (matte arctic stone);
+/// all **UNVERIFIED** host visual approximations.
+pub fn resolve_specular_color_for(path: &str, info: &MaterialInfo) -> [f32; 3] {
+    if info.static_switch("sw_specular") == Some(false) {
+        return [0.06, 0.06, 0.06];
+    }
+    let has_spec_map = info.specular_candidates.iter().any(|t| !is_stub_texture(t));
+    let short_lower = object_short_name(path).to_ascii_lowercase();
     for &param in SPECULAR_COLOR_PARAMS {
         if let Some(rgb) = info.vector(param).and_then(valid_rgb) {
-            return [rgb[0].min(2.0), rgb[1].min(2.0), rgb[2].min(2.0)];
+            let clamped = [rgb[0].min(2.0), rgb[1].min(2.0), rgb[2].min(2.0)];
+            if info.is_master_world() && !has_spec_map && !path.is_empty() {
+                if short_lower.contains("awning") || short_lower.contains("metalroof") {
+                    // Warm sunlit corrugated metal specular matching `ref_05.png` HOSTEL awning (UNVERIFIED).
+                    return [
+                        (clamped[0] * 0.72).clamp(0.18, 1.45),
+                        (clamped[1] * 0.65).clamp(0.16, 1.32),
+                        (clamped[2] * 0.56).clamp(0.14, 1.15),
+                    ];
+                }
+                if classify_fallback_surface(path, info.base.as_deref())
+                    == FallbackSurfaceKind::ConcreteSlate
+                    || short_lower.contains("sidewalk")
+                    || short_lower.contains("road")
+                {
+                    // Temper unmapped white `p_SpecColor_SpecPow = [1,1,1]` on matte concrete/sidewalks
+                    // so sunlit Sanctuary ground does not blow out to creamy white (UNVERIFIED).
+                    return [
+                        (clamped[0] * 0.18).min(0.24),
+                        (clamped[1] * 0.18).min(0.24),
+                        (clamped[2] * 0.18).min(0.24),
+                    ];
+                }
+            }
+            return clamped;
         }
     }
-    if info.specular_candidates.iter().any(|t| !is_stub_texture(t)) {
-        DEFAULT_MAPPED_SPECULAR_COLOR
-    } else {
-        DEFAULT_DIELECTRIC_SPECULAR_COLOR
+    if has_spec_map {
+        return DEFAULT_MAPPED_SPECULAR_COLOR;
     }
+    if let Some(base) = info.base.as_deref().map(strip_package_prefix) {
+        if base.eq_ignore_ascii_case(IGLOO_WALLS_MASTER) {
+            return [0.32, 0.44, 0.56];
+        }
+        if base.eq_ignore_ascii_case(MASTER_ROCKS_PATH) {
+            return [0.07, 0.08, 0.10];
+        }
+    }
+    DEFAULT_DIELECTRIC_SPECULAR_COLOR
 }
 
 /// Resolves Blinn-Phong specular power from `SpecularPower` / `p_specpow` scalars or `p_SpecColor_SpecPow.w`,
 /// clamped to `[4.0, 128.0]` with default `24.0` (UNVERIFIED host approximation).
+///
+/// Respects cooked `Master_World` static switch `sw_specular == false` so disabled specular defaults do not
+/// force a wide `15.0` sheen onto matte surfaces.
 pub fn resolve_specular_power(info: &MaterialInfo) -> f32 {
-    for &param in SPECULAR_POWER_PARAMS {
-        if let Some(v) = info.scalar(param)
-            && v.is_finite()
-            && v > 0.0
-        {
-            return v.clamp(MIN_SPECULAR_POWER, MAX_SPECULAR_POWER);
-        }
+    resolve_specular_power_for("", info)
+}
+
+/// Path-aware variant of [`resolve_specular_power`] pairing with [`resolve_specular_color_for`]
+/// (`UNVERIFIED` host visual calibration).
+pub fn resolve_specular_power_for(path: &str, info: &MaterialInfo) -> f32 {
+    if info.static_switch("sw_specular") == Some(false) {
+        return DEFAULT_SPECULAR_POWER;
     }
-    if let Some(vec4) = info.vector("p_speccolor_specpow")
-        && vec4[3].is_finite()
-        && vec4[3] > 0.0
-    {
-        return vec4[3].clamp(MIN_SPECULAR_POWER, MAX_SPECULAR_POWER);
+    let has_spec_map = info.specular_candidates.iter().any(|t| !is_stub_texture(t));
+    let short_lower = object_short_name(path).to_ascii_lowercase();
+    let raw_pow = SPECULAR_POWER_PARAMS
+        .iter()
+        .find_map(|&param| info.scalar(param).filter(|v| v.is_finite() && *v > 0.0))
+        .or_else(|| {
+            info.vector("p_speccolor_specpow")
+                .map(|v| v[3])
+                .filter(|v| v.is_finite() && *v > 0.0)
+        });
+    if let Some(p) = raw_pow {
+        let clamped = p.clamp(MIN_SPECULAR_POWER, MAX_SPECULAR_POWER);
+        if info.is_master_world() && !has_spec_map && !path.is_empty() {
+            if short_lower.contains("awning") || short_lower.contains("metalroof") {
+                return clamped.min(32.0);
+            }
+            if classify_fallback_surface(path, info.base.as_deref())
+                == FallbackSurfaceKind::ConcreteSlate
+                || short_lower.contains("sidewalk")
+                || short_lower.contains("road")
+            {
+                return clamped.max(28.0);
+            }
+        }
+        return clamped;
+    }
+    if let Some(base) = info.base.as_deref().map(strip_package_prefix) {
+        if base.eq_ignore_ascii_case(IGLOO_WALLS_MASTER) {
+            return 42.0;
+        }
+        if base.eq_ignore_ascii_case(MASTER_ROCKS_PATH) {
+            return 28.0;
+        }
     }
     DEFAULT_SPECULAR_POWER
 }
@@ -6716,10 +6843,22 @@ pub fn resolve_snow_overlay(material: &SceneMaterial, info: &MaterialInfo) -> [f
                 (SNOW_OVERLAY_BASE_LINEAR[1] * tint[1].clamp(0.0, 2.0)).clamp(0.0, 1.2),
                 (SNOW_OVERLAY_BASE_LINEAR[2] * tint[2].clamp(0.0, 2.0)).clamp(0.0, 1.2),
             ];
+            let max_cov = if info
+                .base
+                .as_deref()
+                .map(strip_package_prefix)
+                .is_some_and(|b| b.eq_ignore_ascii_case(MASTER_ROCKS_PATH))
+            {
+                // Keep `Master_Rocks` snow caps anchored on upper ledges without bleeding pale snow
+                // down steep shadowed cliff faces and crevices (`ref_04.png`; UNVERIFIED calibration).
+                1.0
+            } else {
+                2.0
+            };
             let coverage = snow_amt_vec
                 .map(|v| v[2])
                 .filter(|v| v.is_finite() && *v > 0.0)
-                .map(|v| v.clamp(0.25, 2.0))
+                .map(|v| v.clamp(0.25, max_cov))
                 .unwrap_or(1.0);
             return [rgb[0], rgb[1], rgb[2], coverage];
         }
@@ -6760,6 +6899,8 @@ pub fn resolve_snow_overlay(material: &SceneMaterial, info: &MaterialInfo) -> [f
         if has_cooked_snow {
             let coverage = if base.eq_ignore_ascii_case(MAT_FROZEN_LAKE_PATH) {
                 MAT_FROZEN_LAKE_SNOW_COVERAGE
+            } else if base.eq_ignore_ascii_case(IGLOO_WALLS_MASTER) {
+                IGLOO_WALLS_SNOW_COVERAGE
             } else {
                 1.0
             };
@@ -8955,5 +9096,251 @@ mod w6_7_sanctuary_material_tests {
             lights.sky.as_ref().map(|s| (s.brightness, s.color, s.lower_brightness)),
             lights.post_process.as_ref().map(|p| (&p.source, p.tonemapper_scale, p.shadows, p.mid_tones))
         );
+    }
+}
+
+#[cfg(test)]
+mod w7_3_material_parity_tests {
+    //! Wave 7 Lane W7-3 synthetic unit tests + `#[ignore]` real-install audit covering:
+    //! 1. `ow_02` Claptrap's Place interior ice blocks (`Master_IglooWalls*`) & floor rubble
+    //!    (`Mat_Ice_NoEmissive`): deepened red absorption, cooked `Snow_Dif` snow cap, and
+    //!    crystalline ice specular.
+    //! 2. `ow_04` Southern Shelf shadowed arctic rocks (`Master_Rocks` `Mati_GlacierRocks*`):
+    //!    cool slate albedo tint, capped snow-on-top (`<= 1.0`), and matte stone specular.
+    //! 3. `ow_05` Sanctuary Plaza `HOSTEL` doorway (`Master_Black`), `sw_specular == false` matte
+    //!    suppression, unmapped concrete sidewalk specular attenuation, warm corrugated metal
+    //!    awning specular, and cool-slate `Mat_IceRoadSanctuary` road tint.
+    //!
+    //! AI-assisted (Antigravity / Gemini 4 Neon).
+
+    use super::*;
+    use crate::scene::{SceneAssets, SceneMaterial, TextureSource};
+
+    fn empty_scene_mat() -> SceneMaterial {
+        SceneMaterial {
+            class: String::from("Engine.MaterialInstanceConstant"),
+            parent: None,
+            textures: Vec::new(),
+            two_sided: None,
+            status: scene::MaterialStatus::Read,
+        }
+    }
+
+    #[test]
+    fn ow_02_igloo_ice_blocks_and_shards_absorb_peach_firelight_and_gain_snow_cap_and_ice_specular() {
+        let mut igloo = MaterialInfo::empty();
+        igloo.base = Some(IGLOO_WALLS_MASTER.into());
+        igloo.blend = Blend::Opaque;
+        igloo.vectors = vec![("p_DiffuseColor".into(), [0.959, 0.994, 1.110, 1.0])];
+        igloo.cooked_textures = vec![
+            "Prop_Igloo.Textures.IceBlocks_Nrm".into(),
+            "Prop_Igloo.Textures.IceBlocks_Dif".into(),
+            "Prop_Terrain.Textures.Snow_Dif".into(),
+        ];
+
+        let tint = resolve_diffuse_tint("Prop_Igloo.Materials.Master_IglooWallsNoGlow", &igloo);
+        assert!(
+            tint[0] < 0.22 && tint[0] < tint[1] * 0.45 && tint[1] < tint[2],
+            "igloo ice blocks must strongly absorb red indoor firelight (R < 0.22, R < G < B), got {tint:?}"
+        );
+        let snow = resolve_snow_overlay(&empty_scene_mat(), &igloo);
+        assert!(
+            (snow[3] - IGLOO_WALLS_SNOW_COVERAGE).abs() < 1e-5,
+            "Master_IglooWalls with cooked Snow_Dif must resolve calibrated snow-cap overlay, got {snow:?}"
+        );
+        let spec_col = resolve_specular_color_for("Prop_Igloo.Materials.Master_IglooWallsNoGlow", &igloo);
+        let spec_pow = resolve_specular_power_for("Prop_Igloo.Materials.Master_IglooWallsNoGlow", &igloo);
+        assert!(
+            spec_col[2] > spec_col[0] && spec_col[2] >= 0.45 && spec_pow >= 40.0,
+            "Master_IglooWalls must carry crisp crystalline ice specular, got col={spec_col:?} pow={spec_pow}"
+        );
+
+        let mut shard = MaterialInfo::empty();
+        shard.base = Some(MAT_ICE_NO_EMISSIVE_PATH.into());
+        shard.blend = Blend::Opaque;
+        shard.cooked_textures = vec![
+            "Prop_Skybox.MoveMe.Ice_Dif".into(),
+            "Prop_Aliens.Textures.SnowDrift_01_Dif".into(),
+        ];
+        let shard_tint = resolve_diffuse_tint(MAT_ICE_NO_EMISSIVE_PATH, &shard);
+        assert!(
+            shard_tint[0] < 0.20 && shard_tint[0] < shard_tint[1] && shard_tint[1] < shard_tint[2],
+            "Mat_Ice_NoEmissive floor shards must keep cool slate-blue tint, got {shard_tint:?}"
+        );
+        assert_eq!(resolve_snow_overlay(&empty_scene_mat(), &shard), [0.0; 4]);
+    }
+
+    #[test]
+    fn ow_04_arctic_glacier_rocks_keep_deep_slate_albedo_and_crevice_contrast() {
+        let sm = SceneMaterial {
+            class: String::from("Engine.MaterialInstanceConstant"),
+            parent: Some(MASTER_ROCKS_PATH.into()),
+            textures: vec![scene::MaterialTexture {
+                path: "Prop_Terrain.Textures.Snow_Dif".into(),
+                parameter: Some("p_SnowDiffuse".into()),
+                from: TextureSource::Expression,
+                depth: 1,
+            }],
+            two_sided: None,
+            status: scene::MaterialStatus::Read,
+        };
+        let mut glacier_rock = MaterialInfo::empty();
+        glacier_rock.base = Some(MASTER_ROCKS_PATH.into());
+        glacier_rock.blend = Blend::Opaque;
+        glacier_rock.static_switches = vec![("sw_EnableSnowOnTop".into(), true)];
+        glacier_rock.vectors = vec![
+            ("p_DiffMod".into(), [1.0, 1.0, 1.0, 1.0]),
+            ("p_SnowAmount".into(), [1.0, 1.0, 1.4914, 1.0]),
+        ];
+        glacier_rock.normal_candidates = vec!["Prop_Glacier.Textures.GlacierRock_Nrm".into()];
+
+        let tint = resolve_diffuse_tint("Prop_Glacier.Materials.Mati_GlacierRocks", &glacier_rock);
+        assert_eq!(tint, ARCTIC_GLACIER_ROCK_TINT_LINEAR);
+        assert!(
+            tint[0] < 0.65 && tint[0] < tint[1] && tint[1] < tint[2],
+            "arctic glacier rocks must deepen diffuse albedo into cool charcoal-slate, got {tint:?}"
+        );
+        let snow = resolve_snow_overlay(&sm, &glacier_rock);
+        assert!(
+            (snow[3] - 1.0).abs() < 1e-5,
+            "Master_Rocks sw_EnableSnowOnTop coverage must cap at 1.0 so steep crevices stay crisp, got {snow:?}"
+        );
+        let spec_col = resolve_specular_color_for("Prop_Glacier.Materials.Mati_GlacierRocks", &glacier_rock);
+        let spec_pow = resolve_specular_power_for("Prop_Glacier.Materials.Mati_GlacierRocks", &glacier_rock);
+        assert!(
+            spec_col[0] < 0.10 && spec_col[2] <= 0.12 && spec_pow >= 24.0,
+            "Master_Rocks without specular map must stay matte stone, got col={spec_col:?} pow={spec_pow}"
+        );
+
+        // Arid desert rocks with explicit p_DiffMod keep their cooked value untouched.
+        let mut arid_rock = MaterialInfo::empty();
+        arid_rock.base = Some(MASTER_ROCKS_PATH.into());
+        arid_rock.blend = Blend::Opaque;
+        arid_rock.vectors = vec![("p_DiffMod".into(), [0.8, 0.8, 0.8, 1.0])];
+        assert_eq!(
+            resolve_diffuse_tint("Prop_Rocks_03.Materials.Mati_AridRock", &arid_rock),
+            [0.8, 0.8, 0.8]
+        );
+    }
+
+    #[test]
+    fn ow_05_sanctuary_doorway_awning_road_and_disabled_specular_parity() {
+        // 1. HOSTEL doorway Master_Black fallback is warm-neutral dark charcoal (R >= G > B, no navy tint).
+        assert!(
+            DARK_CHARCOAL_FALLBACK[0] >= DARK_CHARCOAL_FALLBACK[1]
+                && DARK_CHARCOAL_FALLBACK[1] > DARK_CHARCOAL_FALLBACK[2]
+                && DARK_CHARCOAL_FALLBACK[0] > 0.055
+                && DARK_CHARCOAL_FALLBACK[0] < 0.10,
+            "DARK_CHARCOAL_FALLBACK must be warm-neutral dark charcoal without navy bias, got {DARK_CHARCOAL_FALLBACK:?}"
+        );
+
+        // 2. Master_World with sw_specular == false suppresses base default p_SpecColor_SpecPow=[1,1,1,15].
+        let mut matte_wall = MaterialInfo::empty();
+        matte_wall.base = Some(MASTER_WORLD_PATH.into());
+        matte_wall.static_switches = vec![("sw_specular".into(), false)];
+        matte_wall.vectors = vec![("p_SpecColor_SpecPow".into(), [1.0, 1.0, 1.0, 15.0])];
+        let wall_spec = resolve_specular_color_for("Prop_SancBuildings.Material.Mati_SancBuild4c", &matte_wall);
+        let wall_pow = resolve_specular_power_for("Prop_SancBuildings.Material.Mati_SancBuild4c", &matte_wall);
+        assert!(
+            wall_spec[0] <= 0.08 && wall_pow == DEFAULT_SPECULAR_POWER,
+            "sw_specular=false must suppress [1,1,1,15] base default specular, got col={wall_spec:?} pow={wall_pow}"
+        );
+
+        // 3. Unmapped Sanctuary concrete sidewalk (sw_specular == true, no specular map) attenuates specular.
+        let mut sidewalk = MaterialInfo::empty();
+        sidewalk.base = Some(MASTER_WORLD_PATH.into());
+        sidewalk.static_switches = vec![("sw_specular".into(), true)];
+        sidewalk.vectors = vec![("p_SpecColor_SpecPow".into(), [1.0, 1.0, 1.0, 20.0])];
+        let sw_spec = resolve_specular_color_for("Env_Sanctuary.Materials.Mati_SanctuarySidewalkConcrete", &sidewalk);
+        let sw_pow = resolve_specular_power_for("Env_Sanctuary.Materials.Mati_SanctuarySidewalkConcrete", &sidewalk);
+        assert!(
+            sw_spec[0] <= 0.24 && sw_pow >= 28.0,
+            "unmapped concrete sidewalk specular must stay muted, got col={sw_spec:?} pow={sw_pow}"
+        );
+
+        // 4. Corrugated metal awning (sw_specular == true, p_SpecColor_SpecPow=[2,2,2,75]) gets warm metal sheen.
+        let mut awning = MaterialInfo::empty();
+        awning.base = Some(MASTER_WORLD_PATH.into());
+        awning.static_switches = vec![("sw_specular".into(), true)];
+        awning.vectors = vec![("p_SpecColor_SpecPow".into(), [2.0, 2.0, 2.0, 75.0])];
+        let aw_spec = resolve_specular_color_for("Env_Interlude.Materials.Mati_Metal_Awning", &awning);
+        let aw_pow = resolve_specular_power_for("Env_Interlude.Materials.Mati_Metal_Awning", &awning);
+        assert!(
+            aw_spec[0] > aw_spec[1] && aw_spec[1] > aw_spec[2] && aw_spec[0] > 1.0 && aw_pow <= 32.0,
+            "HOSTEL metal awning must carry warm broad metallic specular, got col={aw_spec:?} pow={aw_pow}"
+        );
+
+        // 5. Sanctuary plaza road resolves grounded cool-slate tint.
+        let mut road = MaterialInfo::empty();
+        road.base = Some(MAT_ICE_ROAD_SANCTUARY_PATH.into());
+        road.blend = Blend::Opaque;
+        let road_tint = resolve_diffuse_tint(MAT_ICE_ROAD_SANCTUARY_PATH, &road);
+        assert_eq!(road_tint, SANCTUARY_ROAD_TINT_LINEAR);
+    }
+
+    #[test]
+    #[ignore = "reads the installed game (OW_BL2_ROOT)"]
+    fn w7_3_real_install_three_map_material_parity_audit() {
+        use ow_defs::identity::IdentityPolicy;
+
+        let root = std::env::var_os("OW_BL2_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2")
+            });
+        let install = crate::find_install(&root).expect("BL2 install");
+        let load_lib = |map: &str| {
+            let mut defs = DefStore::open(
+                install.cooked.clone(),
+                IdentityPolicy::FirstInScanOrder,
+                ow_core::ParityMode::Off,
+            )
+            .expect("DefStore::open");
+            let mut space = ObjectSpace::new();
+            let pkg = ow_core::PackageName::parse(map).unwrap();
+            let scene = Scene::load(&mut defs, &mut space, &SceneAssets::new(install.cooked.clone()), &pkg)
+                .expect("Scene::load");
+            MaterialLibrary::read(&mut defs, &mut space, &scene)
+        };
+
+        // Glacial_P (ow_02)
+        let glacial = load_lib("Glacial_P");
+        let igloo = glacial
+            .materials
+            .get("Prop_Igloo.Materials.Master_IglooWallsNoGlow")
+            .expect("Master_IglooWallsNoGlow");
+        assert!(igloo.diffuse_tint[0] < 0.22 && igloo.snow_overlay[3] > 0.5 && igloo.specular_power >= 40.0);
+
+        // SouthernShelf_P (ow_04)
+        let shelf = load_lib("SouthernShelf_P");
+        let rock = shelf
+            .materials
+            .get("Prop_Glacier.Materials.Mati_GlacierRocks")
+            .expect("Mati_GlacierRocks");
+        assert_eq!(rock.diffuse_tint, ARCTIC_GLACIER_ROCK_TINT_LINEAR);
+        assert!(rock.snow_overlay[3] <= 1.0 && rock.specular_color[0] < 0.10);
+
+        // Sanctuary_P (ow_05)
+        let sanc = load_lib("Sanctuary_P");
+        let black = sanc
+            .materials
+            .get("Common_Materials.Environment.Master_Black")
+            .expect("Master_Black");
+        assert_eq!(black.diffuse, DiffuseSource::FallbackNeutral(DARK_CHARCOAL_FALLBACK));
+        let awning = sanc
+            .materials
+            .get("Env_Interlude.Materials.Mati_Metal_Awning")
+            .expect("Mati_Metal_Awning");
+        assert!(awning.specular_color[0] > awning.specular_color[2] && awning.specular_power <= 32.0);
+        let sw = sanc
+            .materials
+            .get("Env_Sanctuary.Materials.Mati_SanctuarySidewalkConcrete")
+            .expect("Mati_SanctuarySidewalkConcrete");
+        assert!(sw.specular_color[0] <= 0.24 && sw.specular_power >= 28.0);
+        let wall = sanc
+            .materials
+            .get("Prop_SancBuildings.Material.Mati_SancBuild4c")
+            .expect("Mati_SancBuild4c");
+        assert!(wall.specular_color[0] <= 0.08);
     }
 }
