@@ -1428,7 +1428,10 @@ fn normalize_card_status_chance(raw: f32) -> f32 {
 impl Drop for PlayWorld {
     fn drop(&mut self) {
         if let Some(bridge) = self.action_bridge.as_ref() {
-            if self.entered_live_play && self.pending_map_transition.is_none() {
+            if self.entered_live_play
+                && self.pending_map_transition.is_none()
+                && !is_front_end_menu_map(&self.map_label)
+            {
                 let save = self.export_host_save(self.save_slot_id.unwrap_or(0), &self.map_label);
                 bridge.set_session_save(save);
             }
@@ -2302,13 +2305,14 @@ impl PlayWorld {
             if trimmed.is_empty() {
                 continue;
             }
-            let reading_dur = ((trimmed.chars().count() as f32) / 18.0).clamp(3.2, 8.5);
-            let base_dur = if dialog.fallback_duration_sec.is_finite() {
-                dialog.fallback_duration_sec.clamp(3.0, 12.0)
+            let reading_dur = Self::dialog_subtitle_duration_sec(trimmed, None);
+            let dur = if dialog.fallback_duration_sec.is_finite()
+                && dialog.fallback_duration_sec > 0.0
+            {
+                reading_dur.max(dialog.fallback_duration_sec.clamp(1.2, 22.0))
             } else {
-                Self::DIALOG_SUBTITLE_DURATION_SEC
+                reading_dur
             };
-            let dur = base_dur.max(reading_dur);
             // Preempt active subtitle when a new live story VO line triggers so captions
             // stay 1:1 synced with VoiceOverBus instead of stalling on earlier beats.
             self.dialog_subtitle_queue.clear();
@@ -3367,11 +3371,8 @@ impl PlayWorld {
                         )
                     });
                     self.push_audio_cue(PlayAudioCue::MissionComplete);
-                    self.set_dialog_subtitle(
-                        npc_name,
-                        display.clone(),
-                        Self::DIALOG_SUBTITLE_DURATION_SEC,
-                    );
+                    let sub_dur = Self::dialog_subtitle_duration_sec(&display, None);
+                    self.set_dialog_subtitle(npc_name, display.clone(), sub_dur);
                     self.set_status_toast(display);
                 }
             }
@@ -4273,6 +4274,7 @@ impl PlayWorld {
         if !profile.equip_starter_shield
             && self.inventory.equipped_gear[GearSlotKind::Shield.index()].is_none()
         {
+            self.last_equipped_shield_id = None;
             self.host_base_max_shield = 0.0;
             self.host_max_shield = 0.0;
             self.host_shield = 0.0;
@@ -4362,7 +4364,15 @@ impl PlayWorld {
 
     pub fn with_inventory(mut self, inventory: InventoryState) -> PlayWorld {
         self.inventory = inventory;
-        self.sync_equipped_shield_base_stats(true);
+        if self.inventory.equipped_gear[GearSlotKind::Shield.index()].is_none() {
+            self.last_equipped_shield_id = None;
+            self.host_base_max_shield = 0.0;
+            self.host_max_shield = 0.0;
+            self.host_shield = 0.0;
+            self.host_shield_delay_timer = 0.0;
+        } else {
+            self.sync_equipped_shield_base_stats(true);
+        }
         self.recompute_equipped_gear_stats(true);
         self
     }
@@ -6027,6 +6037,17 @@ impl PlayWorld {
         let shield_item = self.inventory.equipped_gear[GearSlotKind::Shield.index()].as_ref();
         let next_id = shield_item.map(|g| g.id);
         if next_id == self.last_equipped_shield_id {
+            if shield_item.is_none()
+                && self
+                    .campaign_start_profile
+                    .as_ref()
+                    .is_some_and(|p| !p.equip_starter_shield)
+            {
+                self.host_base_max_shield = 0.0;
+                self.host_max_shield = 0.0;
+                self.host_shield = 0.0;
+                self.host_shield_delay_timer = 0.0;
+            }
             return;
         }
         let had_equipped_shield = self.last_equipped_shield_id.is_some();
@@ -6330,7 +6351,13 @@ impl PlayWorld {
     // ------------------------------------------------------------------------------------ Sanctuary slice & host down helpers
 
     const STATUS_TOAST_DURATION_SEC: f32 = 3.5;
-    const DIALOG_SUBTITLE_DURATION_SEC: f32 = 4.0;
+
+    /// Computes audio-synced subtitle display duration (seconds): uses `(clip_dur + 0.35).clamp(1.2, 22.0)`
+    /// when a decoded Wwise clip duration is available, or reading-rate `(1.4 + len / 15.0).clamp(2.2, 12.0)`
+    /// when headless or audio is absent.
+    pub fn dialog_subtitle_duration_sec(line: &str, clip_duration_sec: Option<f32>) -> f32 {
+        crate::audio::cues::subtitle_duration_for_dialog_line(line, clip_duration_sec)
+    }
 
     fn set_status_toast(&mut self, text: impl Into<String>) {
         let text = text.into();
@@ -6339,7 +6366,8 @@ impl PlayWorld {
         }
     }
 
-    /// Sets a neutral own-words host stand-in NPC dialog subtitle (`UNVERIFIED`, zero game prose; `AGENTS.md` rule 1).
+    /// Sets a neutral own-words host stand-in NPC dialog subtitle (`UNVERIFIED`, zero game prose; `AGENTS.md` rule 1),
+    /// immediately advancing past any fading prior line so subtitles never lag behind speech.
     fn set_dialog_subtitle(&mut self, speaker: impl Into<String>, line: impl Into<String>, duration_sec: f32) {
         let line = line.into();
         if !line.trim().is_empty() && duration_sec.is_finite() && duration_sec > 0.0 {
@@ -6598,10 +6626,11 @@ impl PlayWorld {
             self.spawn_range_weapon_drop(drop_pos);
         }
         self.push_audio_cue(PlayAudioCue::MissionComplete);
+        let completion_line = "Good shooting. Here is your payout for completing the training drill.";
         self.set_dialog_subtitle(
             "Marcus",
-            "Good shooting. Here is your payout for completing the training drill.",
-            Self::DIALOG_SUBTITLE_DURATION_SEC,
+            completion_line,
+            Self::dialog_subtitle_duration_sec(completion_line, None),
         );
         self.set_status_toast(status_toast);
     }
@@ -6656,10 +6685,11 @@ impl PlayWorld {
             self.ensure_default_range_targets();
             self.sync_sanctuary_range_snapshots();
             self.push_audio_cue(PlayAudioCue::MissionAccept);
+            let accept_line = "Head to the firing range and test your weapon on the target.";
             self.set_dialog_subtitle(
                 "Marcus",
-                "Head to the firing range and test your weapon on the target.",
-                Self::DIALOG_SUBTITLE_DURATION_SEC,
+                accept_line,
+                Self::dialog_subtitle_duration_sec(accept_line, None),
             );
             self.set_status_toast(format!("Mission Accepted: {title}"));
         }
@@ -6674,10 +6704,11 @@ impl PlayWorld {
             self.ensure_default_range_targets();
             self.sync_sanctuary_range_snapshots();
             self.push_audio_cue(PlayAudioCue::MissionObjective);
+            let range_line = "You are at the range. Take down the target to complete the drill.";
             self.set_dialog_subtitle(
                 "Marcus",
-                "You are at the range. Take down the target to complete the drill.",
-                Self::DIALOG_SUBTITLE_DURATION_SEC,
+                range_line,
+                Self::dialog_subtitle_duration_sec(range_line, None),
             );
             self.set_status_toast("Firing Range Reached - Defeat Target");
         }
@@ -9042,6 +9073,7 @@ impl Simulation for PlayWorld {
                 HostCommand::Resized { width, height } => self.viewport = (*width, *height),
                 HostCommand::CloseRequested => {
                     if self.entered_live_play
+                        && !is_front_end_menu_map(&self.map_label)
                         && let Some(bridge) = self.action_bridge.as_ref()
                     {
                         let save =
@@ -11275,10 +11307,11 @@ impl Simulation for PlayWorld {
                     self.ensure_default_range_targets();
                     self.sync_sanctuary_range_snapshots();
                     self.push_audio_cue(PlayAudioCue::MissionObjective);
+                    let range_line = "You are at the range. Take down the target to complete the drill.";
                     self.set_dialog_subtitle(
                         "Marcus",
-                        "You are at the range. Take down the target to complete the drill.",
-                        Self::DIALOG_SUBTITLE_DURATION_SEC,
+                        range_line,
+                        Self::dialog_subtitle_duration_sec(range_line, None),
                     );
                     self.set_status_toast("Firing Range Reached - Defeat Target");
                 }
@@ -11540,10 +11573,11 @@ impl Simulation for PlayWorld {
                                 self.ensure_default_range_targets();
                                 self.sync_sanctuary_range_snapshots();
                                 self.push_audio_cue(PlayAudioCue::MissionAccept);
+                                let accept_line = "Head to the firing range and test your weapon on the target.";
                                 self.set_dialog_subtitle(
                                     "Marcus",
-                                    "Head to the firing range and test your weapon on the target.",
-                                    Self::DIALOG_SUBTITLE_DURATION_SEC,
+                                    accept_line,
+                                    Self::dialog_subtitle_duration_sec(accept_line, None),
                                 );
                                 self.set_status_toast(interaction.status_toast);
                             } else if interaction.completed {
@@ -12638,6 +12672,7 @@ impl Simulation for PlayWorld {
         if finished
             && self.entered_live_play
             && self.pending_map_transition.is_none()
+            && !is_front_end_menu_map(&self.map_label)
             && let Some(bridge) = self.action_bridge.as_ref()
         {
             let save = self.export_host_save(self.save_slot_id.unwrap_or(0), &self.map_label);
