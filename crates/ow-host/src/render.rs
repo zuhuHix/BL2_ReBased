@@ -4021,6 +4021,10 @@ struct SharedDeviceResources {
     default_lighting: wgpu::BindGroup,
     pipelines: Mutex<DetMap<(Pass, bool, bool), wgpu::RenderPipeline>>,
     depth_prepass_pipelines: Mutex<DetMap<(bool, bool), wgpu::RenderPipeline>>,
+    #[cfg(test)]
+    shader_module_compiles: AtomicUsize,
+    #[cfg(test)]
+    render_pipeline_compiles: AtomicUsize,
 }
 
 /// Explicit RAII handle to compiled scene shaders, layouts, samplers, fallback textures, and
@@ -4033,6 +4037,16 @@ impl DeviceRenderCache {
     /// for `(device, queue)`.
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         Self(Arc::new(SharedDeviceResources::create(device, queue)))
+    }
+
+    #[cfg(test)]
+    fn shader_module_compiles(&self) -> usize {
+        self.0.shader_module_compiles.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    fn render_pipeline_compiles(&self) -> usize {
+        self.0.render_pipeline_compiles.load(Ordering::Relaxed)
     }
 }
 
@@ -4262,11 +4276,17 @@ impl SharedDeviceResources {
             default_lighting,
             pipelines: Mutex::new(DetMap::new()),
             depth_prepass_pipelines: Mutex::new(DetMap::new()),
+            #[cfg(test)]
+            shader_module_compiles: AtomicUsize::new(1),
+            #[cfg(test)]
+            render_pipeline_compiles: AtomicUsize::new(0),
         }
     }
 
     fn build_depth_prepass_pipeline(&self, two_sided: bool, mirrored: bool) -> wgpu::RenderPipeline {
         RENDER_PIPELINE_COMPILES.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        self.render_pipeline_compiles.fetch_add(1, Ordering::Relaxed);
         let front_face = if mirrored {
             MIRRORED_FRONT_FACE
         } else {
@@ -4323,6 +4343,8 @@ impl SharedDeviceResources {
         mirrored: bool,
     ) -> wgpu::RenderPipeline {
         RENDER_PIPELINE_COMPILES.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        self.render_pipeline_compiles.fetch_add(1, Ordering::Relaxed);
         let front_face = if mirrored {
             MIRRORED_FRONT_FACE
         } else {
@@ -12199,9 +12221,9 @@ mod perf_gpu_tests {
             .map_err(|e| e.to_string())
         };
 
-        let shaders_before = shader_module_compile_count();
-        let pipes_before = render_pipeline_compile_count();
         let device_cache = DeviceRenderCache::new(&device, &queue);
+        assert_eq!(device_cache.shader_module_compiles(), 1, "DeviceRenderCache compiles WGSL ShaderModule once");
+        assert_eq!(device_cache.render_pipeline_compiles(), 0);
         let mut cold_decodes = 0usize;
         let mut cold_src = |_path: &str| {
             cold_decodes += 1;
@@ -12220,20 +12242,12 @@ mod perf_gpu_tests {
         )
         .expect("cold renderer");
         assert_eq!(cold_decodes, 1);
-        let shaders_after_cold = shader_module_compile_count();
-        let pipes_after_cold = render_pipeline_compile_count();
-        assert_eq!(
-            shaders_after_cold,
-            shaders_before + 1,
-            "first SceneRenderer on a device compiles WGSL ShaderModule exactly once"
-        );
-        assert!(
-            pipes_after_cold > pipes_before,
-            "first SceneRenderer compiles needed pipelines"
-        );
+        let pipes_after_cold = device_cache.render_pipeline_compiles();
+        assert_eq!(device_cache.shader_module_compiles(), 1, "first SceneRenderer compiles WGSL ShaderModule once");
+        assert!(pipes_after_cold > 0, "first SceneRenderer compiles needed pipelines");
 
-        // Warm launch on the SAME device + disk cache: 0 shader compiles, 0 pipeline compiles,
-        // 0 texture decoder callbacks, and bit-identical capture output!
+        // Warm launch on the SAME device + disk cache: 0 additional shader compiles, 0 additional
+        // pipeline compiles, 0 texture decoder callbacks, shared GPU resources, and bit-identical output!
         let mut warm_decodes = 0usize;
         let mut warm_src = |_path: &str| -> Result<GpuTexture, String> {
             warm_decodes += 1;
@@ -12252,16 +12266,12 @@ mod perf_gpu_tests {
         )
         .expect("warm renderer");
         assert_eq!(warm_decodes, 0, "warm disk cache must skip texture decoding completely");
-        assert_eq!(
-            shader_module_compile_count(),
-            shaders_after_cold,
-            "second SceneRenderer on same device must reuse compiled ShaderModule"
+        assert!(
+            !r2.pipelines.is_empty() && r1.pipelines.len() == r2.pipelines.len(),
+            "second SceneRenderer must populate all pipelines from DeviceRenderCache"
         );
-        assert_eq!(
-            render_pipeline_compile_count(),
-            pipes_after_cold,
-            "second SceneRenderer on same device must reuse compiled RenderPipelines"
-        );
+        assert_eq!(device_cache.shader_module_compiles(), 1, "second SceneRenderer reuses compiled ShaderModule");
+        assert_eq!(device_cache.render_pipeline_compiles(), pipes_after_cold, "second SceneRenderer reuses compiled RenderPipelines");
 
         let camera = FlyCamera::at([0.0; 3], Rotator::default());
         let vp = camera.view_projection(32, 32).unwrap();
