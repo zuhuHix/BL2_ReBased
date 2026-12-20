@@ -13,6 +13,7 @@ pub mod angel_vog;
 pub mod app;
 pub mod args;
 pub mod audio;
+pub mod bink_video;
 pub mod early_campaign;
 pub mod executor;
 pub mod gear_visuals;

@@ -36,12 +36,16 @@
 
 use std::collections::VecDeque;
 use std::num::NonZeroU64;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use ow_assets::vog_assets::{
     DEFAULT_ECHO_PSC_FADE_TIME_SEC, DecodedVogTexture, VogDialogPortraitTable, VogEchoAssets,
     VogMaterialParams, VogScalingMode, VogScreenParticleSpec,
 };
 use ow_core::num::{sin_f64, sqrt_f64};
+
+use crate::bink_video::{BinkOpenError, BinkVideoOptions, BinkVideoPlayer, resolve_bink1_movie};
 
 /// Wrap period for shader `time_sec` (seconds) so floating-point precision stays crisp across long
 /// play sessions.
@@ -243,7 +247,6 @@ fn sanitize_non_neg(v: f32, max_v: f32, fallback: f32) -> f32 {
 /// linear fade-in/out opacity matching cooked `WillowPlayerController.EchoPSCFadeTime = 0.5 s`,
 /// shader animation phase `t`, and an optional live RGBA8 video frame buffer (falling back
 /// automatically to cooked `Prop_Electronics.Textures.Tex_StaticAngelMonitor` when absent).
-#[derive(Debug, Clone)]
 pub struct AngelVogState {
     active_caller: Option<VogCaller>,
     active_emote: Option<String>,
@@ -258,6 +261,52 @@ pub struct AngelVogState {
     lilith_portraits: Option<VogDialogPortraitTable>,
     live_video_frame: Option<VogLiveVideoFrame>,
     next_video_generation: u64,
+    movies_root: Option<PathBuf>,
+    bink_player: Option<BinkVideoPlayer>,
+    last_bink_frame_index: Option<u64>,
+}
+
+impl std::fmt::Debug for AngelVogState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AngelVogState")
+            .field("active_caller", &self.active_caller)
+            .field("active_emote", &self.active_emote)
+            .field("active_movie", &self.active_movie)
+            .field("desired_visible", &self.desired_visible)
+            .field("opacity", &self.opacity)
+            .field("has_live_video_frame", &self.live_video_frame.is_some())
+            .field("has_bink_player", &self.bink_player.is_some())
+            .finish()
+    }
+}
+
+impl Clone for AngelVogState {
+    fn clone(&self) -> Self {
+        Self {
+            active_caller: self.active_caller,
+            active_emote: self.active_emote.clone(),
+            active_movie: self.active_movie.clone(),
+            desired_visible: self.desired_visible,
+            opacity: self.opacity,
+            fade_time_sec: self.fade_time_sec,
+            phase_sec: self.phase_sec,
+            material: self.material.clone(),
+            particle: self.particle.clone(),
+            angel_portraits: self.angel_portraits.clone(),
+            lilith_portraits: self.lilith_portraits.clone(),
+            live_video_frame: self.live_video_frame.clone(),
+            next_video_generation: self.next_video_generation,
+            movies_root: self.movies_root.clone(),
+            bink_player: None,
+            last_bink_frame_index: None,
+        }
+    }
+}
+
+impl Drop for AngelVogState {
+    fn drop(&mut self) {
+        self.stop_bink_movie();
+    }
 }
 
 impl Default for AngelVogState {
@@ -284,7 +333,112 @@ impl AngelVogState {
             lilith_portraits: None,
             live_video_frame: None,
             next_video_generation: 1,
+            movies_root: None,
+            bink_player: None,
+            last_bink_frame_index: None,
         }
+    }
+
+    /// Configures the Borderlands 2 install root (or `WillowGame/Movies` folder) so VoG calls
+    /// automatically attempt to stream matching Bink 1 `.bik` Angel/Lilith videos when available
+    /// (falling back cleanly to cooked `Tex_StaticAngelMonitor` for Bink 2 `KB2*` or missing `ffmpeg`).
+    pub fn set_movies_root(&mut self, install_root_or_movies: &Path) {
+        self.movies_root = Some(install_root_or_movies.to_path_buf());
+    }
+
+    /// Starts streaming a live Bink 1 `.bik` video directly into this hologram (`enable_audio: false`,
+    /// since Wwise plays the dialogue voice track separately).
+    pub fn start_bink_movie(&mut self, bik_path: &Path, looping: bool) -> Result<(), BinkOpenError> {
+        self.stop_bink_movie();
+        let opts = BinkVideoOptions {
+            looping,
+            enable_audio: false,
+            volume: 0.0,
+            start_sec: 0.0,
+        };
+        let player = BinkVideoPlayer::open(bik_path, opts)?;
+        self.bink_player = Some(player);
+        self.last_bink_frame_index = None;
+        Ok(())
+    }
+
+    /// Resolves `stem_or_name` inside `install_root_or_movies` (preferring Bink 1 `.bik`; Bink 2
+    /// `KB2*` returns `Err` cleanly) and starts streaming frames into the hologram.
+    pub fn start_bink_movie_from_install(
+        &mut self,
+        install_root_or_movies: &Path,
+        stem_or_name: &str,
+        looping: bool,
+    ) -> Result<(), BinkOpenError> {
+        let Some(bik_path) = resolve_bink1_movie(install_root_or_movies, stem_or_name) else {
+            return Err(BinkOpenError::Io(format!(
+                "no decodable Bink 1 movie found for {:?} under {}",
+                stem_or_name,
+                install_root_or_movies.display()
+            )));
+        };
+        self.start_bink_movie(&bik_path, looping)
+    }
+
+    /// Immediately stops any active Bink video player (killing ONLY its own `ffmpeg` child PID).
+    pub fn stop_bink_movie(&mut self) {
+        if let Some(mut player) = self.bink_player.take() {
+            player.stop();
+        }
+        self.last_bink_frame_index = None;
+    }
+
+    /// Returns `true` when a live [`BinkVideoPlayer`] is attached and streaming frames.
+    pub fn has_live_bink_player(&self) -> bool {
+        self.bink_player.is_some()
+    }
+
+    /// Waits up to `timeout` for the attached [`BinkVideoPlayer`] to produce a frame and pushes it
+    /// into the hologram's live video slot (useful for synchronous GPU tests).
+    pub fn wait_for_bink_frame(&mut self, timeout: Duration) -> bool {
+        let Some(ref mut player) = self.bink_player else {
+            return self.live_video_frame.is_some();
+        };
+        if let Some(frame) = player.wait_for_frame(timeout).cloned() {
+            self.last_bink_frame_index = Some(frame.frame_index);
+            return self.push_video_frame(frame.width, frame.height, frame.rgba);
+        }
+        false
+    }
+
+    /// Non-blocking poll of the attached [`BinkVideoPlayer`], pushing any newly due RGBA8 frame
+    /// into [`Self::push_video_frame`]. Returns `true` if a new frame was uploaded.
+    pub fn poll_bink_frame(&mut self) -> bool {
+        let polled = if let Some(ref mut player) = self.bink_player {
+            let maybe_frame = player.poll_frame().and_then(|f| {
+                if self.last_bink_frame_index != Some(f.frame_index) {
+                    Some(f.clone())
+                } else {
+                    None
+                }
+            });
+            let finished = player.is_finished();
+            (maybe_frame, finished)
+        } else {
+            return false;
+        };
+
+        let mut pushed = false;
+        if let Some(frame) = polled.0 {
+            self.last_bink_frame_index = Some(frame.frame_index);
+            pushed = self.push_video_frame(frame.width, frame.height, frame.rgba);
+        }
+        if polled.1 {
+            self.stop_bink_movie();
+        }
+        pushed
+    }
+
+    fn try_start_active_movie_stream(&mut self) {
+        let (Some(root), Some(movie)) = (self.movies_root.clone(), self.active_movie.clone()) else {
+            return;
+        };
+        let _ = self.start_bink_movie_from_install(&root, &movie, true);
     }
 
     /// Hydrates an idle VoG overlay state directly from dynamically extracted [`VogEchoAssets`].
@@ -334,6 +488,7 @@ impl AngelVogState {
         self.active_emote = clean_emote;
         self.active_movie = resolved_movie;
         self.desired_visible = true;
+        self.try_start_active_movie_stream();
     }
 
     /// Starts a VoG hologram transmission with an explicit `.bik` movie override (for story lines
@@ -349,6 +504,7 @@ impl AngelVogState {
         let trimmed = movie.trim();
         if !trimmed.is_empty() {
             self.active_movie = Some(trimmed.to_string());
+            self.try_start_active_movie_stream();
         }
     }
 
@@ -359,6 +515,7 @@ impl AngelVogState {
 
     /// Immediately clears active call state, opacity, and any pushed live RGBA video frame.
     pub fn reset(&mut self) {
+        self.stop_bink_movie();
         self.active_caller = None;
         self.active_emote = None;
         self.active_movie = None;
@@ -400,9 +557,12 @@ impl AngelVogState {
             if self.phase_sec >= SHADER_TIME_WRAP_SEC {
                 self.phase_sec %= SHADER_TIME_WRAP_SEC;
             }
+            let _ = self.poll_bink_frame();
         }
 
         if !self.desired_visible && self.opacity <= 0.0 {
+            self.stop_bink_movie();
+            self.live_video_frame = None;
             self.opacity = 0.0;
             self.active_caller = None;
             self.active_emote = None;
@@ -2914,5 +3074,44 @@ mod tests {
             "square LED / live override test must emit zero wgpu validation errors, got {:?}",
             *errs
         );
+    }
+
+    #[test]
+    fn bink_video_hook_rejects_bink2_and_cleans_up_on_reset() {
+        let dir = std::env::temp_dir().join(format!(
+            "ow-angel-vog-bink-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let movies = dir.join("WillowGame").join("Movies");
+        std::fs::create_dir_all(&movies).unwrap();
+
+        let mut kb2 = [0u8; 40];
+        kb2[0..4].copy_from_slice(b"KB2j");
+        kb2[8..12].copy_from_slice(&120u32.to_le_bytes());
+        kb2[20..24].copy_from_slice(&960u32.to_le_bytes());
+        kb2[24..28].copy_from_slice(&540u32.to_le_bytes());
+        kb2[28..32].copy_from_slice(&30u32.to_le_bytes());
+        kb2[32..36].copy_from_slice(&1u32.to_le_bytes());
+        let kb2_path = movies.join("VO_Synthetic_echo_Angel.bik");
+        std::fs::write(&kb2_path, kb2).unwrap();
+
+        let mut state = AngelVogState::new();
+        state.set_movies_root(&dir);
+        assert!(matches!(
+            state.start_bink_movie(&kb2_path, true),
+            Err(BinkOpenError::UnsupportedBink2 { .. })
+        ));
+        assert!(!state.has_live_bink_player());
+        assert!(state.start_bink_movie_from_install(&dir, "VO_Synthetic_echo_Angel", true).is_err());
+
+        // Starting a call with a KB2 movie degrades cleanly without panicking or leaking a player.
+        state.begin_call_with_movie(VogCaller::Angel, None, "VO_Synthetic_echo_Angel");
+        assert!(!state.has_live_bink_player());
+        assert!(!state.poll_bink_frame());
+        state.reset();
+        assert!(!state.has_live_bink_player());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
