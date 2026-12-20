@@ -361,7 +361,7 @@ pub const SUBTITLE_MIN_TOP_Y: f64 = 512.0;
 /// when a synthetic headless SWF omits embedded font outlines (`textHeight == 0`; **UNVERIFIED**).
 pub const SUBTITLE_SINGLE_LINE_HEIGHT_PX: f64 = 29.0;
 /// Default 1-line top Y (`1280x720` stage px; `SUBTITLE_BOTTOM_Y - SUBTITLE_SINGLE_LINE_HEIGHT_PX`
-/// = `535.0`, placing 1-line white glyphs at `y ~= 537..561` per `ref_angel_live.png`; **UNVERIFIED**).
+/// = `531.0`, placing 1-line white glyphs at `y ~= 539..561` per `ref_angel_live.png`; **UNVERIFIED**).
 pub const SUBTITLE_BOX_TOP_Y: f64 = SUBTITLE_BOTTOM_Y - SUBTITLE_SINGLE_LINE_HEIGHT_PX;
 /// TextField height (`1280x720` stage px) providing headroom for up to 3 lines of unbolded
 /// `$WillowBody` glyphs without vertical clipping (**UNVERIFIED**).
@@ -373,7 +373,7 @@ pub const SUBTITLE_FONT_SIZE_PX: u32 = 22;
 /// above `Hud3dWarp` `y0 = 618.0` and the XP bar at `y = 661.0`).
 pub const SUBTITLE_MAX_VISIBLE_LINES: usize = 3;
 /// Maximum Ruffle-measured `textHeight` (px) for a single subtitle page at `size="22"`
-/// (1 line `<= 32 px`, 3 lines `<= 92 px`; triggers re-pagination on line 4+).
+/// (1 line `<= 32 px`, 3 lines `<= 92 px`; triggers re-pagination on line 4+; **UNVERIFIED**).
 pub const SUBTITLE_MAX_TEXT_HEIGHT_PX: f64 = 92.0;
 /// Conservative per-page character budget for up to 3 lines of unbolded `$WillowBody` inside
 /// `SUBTITLE_BOX_W` (`1060 px`; **UNVERIFIED**).
@@ -386,7 +386,7 @@ pub const P1_INIT_CYAN_BAR_BOTTOM_Y: f64 = 508.0;
 pub const HUD_XP_BAR_TOP_Y: f64 = 661.0;
 
 /// Computes the bottom-aligned Y coordinate (`1280x720` stage px) for a subtitle block of measured
-/// `textHeight`, keeping 1-line subtitles at `ref_angel_live.png`'s band (`~535`) while growing
+/// `textHeight`, keeping 1-line subtitles at `ref_angel_live.png`'s band (`531.0`) while growing
 /// upward cleanly below `p1.init` (`>= SUBTITLE_MIN_TOP_Y = 512.0`) and strictly above
 /// `HUD_XP_BAR_TOP_Y = 661.0` (**UNVERIFIED** fitted host calibration).
 pub fn subtitle_box_y_for_text_height(text_height_px: f64) -> f64 {
@@ -396,8 +396,8 @@ pub fn subtitle_box_y_for_text_height(text_height_px: f64) -> f64 {
         SUBTITLE_SINGLE_LINE_HEIGHT_PX
     };
     (SUBTITLE_BOTTOM_Y - h)
-        .max(SUBTITLE_MIN_TOP_Y)
         .min(HUD_XP_BAR_TOP_Y - h - 4.0)
+        .max(SUBTITLE_MIN_TOP_Y)
 }
 
 // ------------------------------------------------------------------------------------------------ pure formulas
@@ -7948,11 +7948,12 @@ impl Bl2HudDriver {
             ("__ow_sub_outline_dl", 18_999.0, -SUBTITLE_STROKE_OFFSET_PX, SUBTITLE_STROKE_OFFSET_PX),
         ];
         const SUB_FG_NAME: &str = "__ow_sub_fg";
-        // Top-down centered white `$WillowBody` size-22 subtitles anchored strictly below
-        // `p1.init`'s horizontal cyan progress bar (`y <= 508.0`), inside `x = 120..1160`
-        // (`SUBTITLE_BOX_W = 1040.0`, centered at `640`) and `y = 532..644` (`SUBTITLE_BOX_H = 112.0`):
-        // - Continuous 8-direction opaque (`_alpha = 100.0`) `~2 px` jet-black outline
-        //   (`N/S/E/W` at `±2.0 px` + `NE/NW/SE/SW` at `±1.5 px` via `__ow_sub_shadow` + 7 extra
+        // Bottom-aligned centered unbolded white `$WillowBody` size-22 subtitles anchored strictly
+        // below `p1.init`'s horizontal cyan progress bar (`>= SUBTITLE_MIN_TOP_Y = 512.0 > 508.0`),
+        // inside `x = 110..1170` (`SUBTITLE_BOX_W = 1060.0`, centered at `640`) and anchored to
+        // `SUBTITLE_BOTTOM_Y = 560.0` (`SUBTITLE_BOX_H = 112.0`, 1-line `_y = 531.0`):
+        // - Continuous 8-direction opaque (`_alpha = 100.0`) crisp jet-black outline
+        //   (`N/S/E/W` at `±1.75 px` + `NE/NW/SE/SW` at `±1.25 px` via `__ow_sub_shadow` + 7 extra
         //   fields) eliminating cardinal stem gaps and grey bleed (`ref_01.png`,
         //   `ref_angel_live.png`; **UNVERIFIED** fitted host layout).
         const MAX_METRIC_TIGHTEN_ITERS: usize = 4;
@@ -16388,9 +16389,25 @@ mod story_a1_hud_tests {
         let y_1line = subtitle_box_y_for_text_height(29.0);
         let y_2line = subtitle_box_y_for_text_height(58.0);
         let y_3line = subtitle_box_y_for_text_height(87.0);
-        assert!(y_1line >= 530.0 && y_1line + 29.0 <= 570.0, "1-line band: {y_1line}");
+        assert!((y_1line - 531.0).abs() < 1e-6, "1-line band must be 531.0, got {y_1line}");
         assert!(y_2line >= SUBTITLE_MIN_TOP_Y && y_2line > P1_INIT_CYAN_BAR_BOTTOM_Y);
         assert!(y_3line >= SUBTITLE_MIN_TOP_Y && y_3line + 87.0 < 618.0);
+
+        // Extreme / non-finite heights must NEVER breach `SUBTITLE_MIN_TOP_Y` or turn negative.
+        for extreme in [0.0, -1.0, 29.0, 150.0, 700.0, f64::MAX, f64::NAN, f64::INFINITY] {
+            let y = subtitle_box_y_for_text_height(extreme);
+            assert!(
+                y.is_finite() && y >= SUBTITLE_MIN_TOP_Y && y <= SUBTITLE_BOTTOM_Y,
+                "subtitle_box_y_for_text_height({extreme}) must stay finite in [{SUBTITLE_MIN_TOP_Y}, {SUBTITLE_BOTTOM_Y}], got {y}"
+            );
+        }
+        assert_eq!(subtitle_box_y_for_text_height(0.0), SUBTITLE_BOX_TOP_Y);
+        assert_eq!(subtitle_box_y_for_text_height(-1.0), SUBTITLE_BOX_TOP_Y);
+        assert_eq!(subtitle_box_y_for_text_height(f64::NAN), SUBTITLE_BOX_TOP_Y);
+        assert_eq!(subtitle_box_y_for_text_height(f64::INFINITY), SUBTITLE_BOX_TOP_Y);
+        assert_eq!(subtitle_box_y_for_text_height(150.0), SUBTITLE_MIN_TOP_Y);
+        assert_eq!(subtitle_box_y_for_text_height(700.0), SUBTITLE_MIN_TOP_Y);
+        assert_eq!(subtitle_box_y_for_text_height(f64::MAX), SUBTITLE_MIN_TOP_Y);
 
         // Using `$WillowBody` measured metrics, centered at x = 640: horizontal glyph span fits
         // inside 270..1010 and vertical 1-line span sits inside y = 530..570.

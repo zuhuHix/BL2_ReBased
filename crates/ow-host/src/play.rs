@@ -902,6 +902,7 @@ pub struct PlayWorld {
     dialog_subtitle: Option<DialogSubtitleView>,
     /// FIFO queue of follow-up `(speaker, line, duration_sec)` subtitles so back-to-back VO lines
     /// (e.g. Claptrap -> Angel) play sequentially without dropping the second line (`UNVERIFIED`).
+    /// Strictly bounded to [`MAX_DIALOG_SUBTITLE_QUEUE_LEN`] entries.
     dialog_subtitle_queue: std::collections::VecDeque<(String, String, f32)>,
     /// Per-frame 3D-spatialized one-shot Wwise world SFX events (e.g. per-container open/smash
     /// sounds) drained into `Snapshot::story_world_sfx_events` (`UNVERIFIED`).
@@ -2173,6 +2174,8 @@ impl PlayWorld {
         self.boss_intro_freeze_active = false;
         self.last_boss_intro_card_id = None;
         self.last_boss_intro_flavortext_played = false;
+        self.dialog_subtitle = None;
+        self.dialog_subtitle_queue.clear();
         if !is_early_campaign_story_map(&self.map_label) || is_front_end_menu_map(&self.map_label) {
             self.early_campaign = None;
             self.last_early_campaign_actors.clear();
@@ -2323,14 +2326,9 @@ impl PlayWorld {
             } else {
                 reading_dur
             };
-            // Enqueue cleanly in FIFO order for headless/no-audio fallback without clobbering
-            // multi-line bursts (when audio is attached, `VoiceOverBus` is the sole authority).
-            if self.dialog_subtitle.is_none() {
-                self.set_dialog_subtitle(&dialog.speaker, trimmed, dur);
-            } else {
-                self.dialog_subtitle_queue
-                    .push_back((dialog.speaker.clone(), trimmed.to_string(), dur));
-            }
+            // Enqueue cleanly in bounded FIFO order for headless/no-audio fallback without
+            // clobbering multi-line bursts (when audio is attached, `VoiceOverBus` is the sole authority).
+            self.enqueue_dialog_subtitle(&dialog.speaker, trimmed, dur);
         }
         accum.world_discovery = frame_out.world_discovery;
         accum.echo_caller = frame_out.echo_caller;
@@ -2671,6 +2669,8 @@ impl PlayWorld {
     /// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
     fn trigger_early_campaign_level_travel(&mut self, target: EarlyCampaignTravelTarget) {
         self.entered_live_play = true;
+        self.dialog_subtitle = None;
+        self.dialog_subtitle_queue.clear();
         self.saved_campaign_state = Some(target.campaign_save.clone());
         let dest_map = target.destination_map.clone();
         let target_upk_path = self
@@ -6390,6 +6390,30 @@ impl PlayWorld {
         let line = line.into();
         if !line.trim().is_empty() && duration_sec.is_finite() && duration_sec > 0.0 {
             self.dialog_subtitle = Some(DialogSubtitleView::new(speaker, line, duration_sec));
+        }
+    }
+
+    /// Enqueues a headless/no-audio fallback subtitle in FIFO order bounded by
+    /// [`MAX_DIALOG_SUBTITLE_QUEUE_LEN`] (`32`), evicting the oldest queued item if full (`UNVERIFIED`).
+    fn enqueue_dialog_subtitle(
+        &mut self,
+        speaker: impl Into<String>,
+        line: impl Into<String>,
+        duration_sec: f32,
+    ) {
+        const MAX_DIALOG_SUBTITLE_QUEUE_LEN: usize = 32;
+        let line = line.into();
+        if line.trim().is_empty() || !duration_sec.is_finite() || duration_sec <= 0.0 {
+            return;
+        }
+        if self.dialog_subtitle.is_none() {
+            self.set_dialog_subtitle(speaker, line, duration_sec);
+        } else {
+            while self.dialog_subtitle_queue.len() >= MAX_DIALOG_SUBTITLE_QUEUE_LEN {
+                self.dialog_subtitle_queue.pop_front();
+            }
+            self.dialog_subtitle_queue
+                .push_back((speaker.into(), line, duration_sec));
         }
     }
 
@@ -14938,12 +14962,8 @@ mod ui_parity_a_enemy_gating_tests {
         .with_loot_containers(piles);
 
         // Enqueue two subtitles back-to-back and verify FIFO handoff.
-        sim.set_dialog_subtitle("Speaker A", "First synthetic line", 0.5);
-        sim.dialog_subtitle_queue.push_back((
-            "Speaker B".into(),
-            "Second synthetic line".into(),
-            1.0,
-        ));
+        sim.enqueue_dialog_subtitle("Speaker A", "First synthetic line", 0.5);
+        sim.enqueue_dialog_subtitle("Speaker B", "Second synthetic line", 1.0);
         assert_eq!(
             sim.dialog_subtitle
                 .as_ref()
@@ -14960,6 +14980,25 @@ mod ui_parity_a_enemy_gating_tests {
                 .map(|sub| (sub.speaker.as_str(), sub.line.as_str())),
             Some(("Speaker B", "Second synthetic line"))
         );
+
+        // Flood queue with 40 lines -> active stays intact and queue stays strictly bounded at 32
+        // retaining the newest 32 lines in exact FIFO order (oldest evicted).
+        for i in 0..40usize {
+            sim.enqueue_dialog_subtitle("Burst", format!("Burst line {i}"), 1.0);
+        }
+        assert_eq!(sim.dialog_subtitle_queue.len(), 32);
+        assert_eq!(
+            sim.dialog_subtitle_queue.front().map(|(_, ln, _)| ln.as_str()),
+            Some("Burst line 8")
+        );
+        assert_eq!(
+            sim.dialog_subtitle_queue.back().map(|(_, ln, _)| ln.as_str()),
+            Some("Burst line 39")
+        );
+        // Map rebuild clears both active and queued headless subtitles cleanly.
+        sim.rebuild_early_campaign_for_current_map();
+        assert!(sim.dialog_subtitle.is_none());
+        assert!(sim.dialog_subtitle_queue.is_empty());
 
         // Fire straight ahead in open space (shot.end_point lands ~4200 uu away, far behind the pile at X=400).
         let fire = PlayInput { fire: true, ..PlayInput::default() };

@@ -123,6 +123,17 @@ pub const BASE_PCK_PATHS: [&str; 4] = [
 /// cooked `English(US)/Audio_Banks.pck` HIRC events (`_live_`, `_echox_`, `_echo_`).
 pub const VO_DELIVERY_TAGS: [&str; 3] = ["_live_", "_echox_", "_echo_"];
 
+/// Returns `true` when `event_name` follows Borderlands 2's voice-over Wwise naming conventions
+/// (`_vo_`, `_voct_`, `_vosq_`, `play_vo`, or `ak_play_vo`, ASCII case-insensitive).
+pub fn is_vo_event_name(event_name: &str) -> bool {
+    let lower = event_name.trim().to_ascii_lowercase();
+    lower.contains("_vo_")
+        || lower.contains("_voct_")
+        || lower.contains("_vosq_")
+        || lower.starts_with("play_vo")
+        || lower.starts_with("ak_play_vo")
+}
+
 /// Returns deterministic candidate Wwise event IDs (hashed via [`fnv1_32`]) for `event_name`:
 /// 1. Exact `event_name`
 /// 2. `"Ak_"`-stripped `event_name` (case-insensitive)
@@ -168,6 +179,49 @@ pub fn vo_event_id_candidates(event_name: &str) -> Vec<u32> {
                     if to != from {
                         let alt = lower_full.replacen(from, to, 1);
                         push_unique(&alt);
+                    }
+                }
+            }
+        }
+    }
+    ids
+}
+
+/// Returns ONLY the `_live_`/`_echox_`/`_echo_` delivery-tag variant hashes for `trimmed`
+/// (excluding the already-probed `exact_id` and optional `stripped_id` to avoid redundant lookups).
+fn vo_delivery_tag_fallback_ids(trimmed: &str, exact_id: u32, stripped_id: Option<u32>) -> Vec<u32> {
+    let stripped = if trimmed.len() > 3 && trimmed.as_bytes()[..3].eq_ignore_ascii_case(b"ak_") {
+        &trimmed[3..]
+    } else {
+        trimmed
+    };
+    if !has_vo_delivery_tag_ascii(stripped) {
+        return Vec::new();
+    }
+    let mut ids = Vec::with_capacity(4);
+    let mut push_alt = |alt: &str| {
+        let id = fnv1_32(alt);
+        if id != exact_id && stripped_id != Some(id) && !ids.contains(&id) {
+            ids.push(id);
+        }
+    };
+    let lower_stripped = stripped.to_ascii_lowercase();
+    for from in VO_DELIVERY_TAGS {
+        if lower_stripped.contains(from) {
+            for to in VO_DELIVERY_TAGS {
+                if to != from {
+                    push_alt(&lower_stripped.replacen(from, to, 1));
+                }
+            }
+        }
+    }
+    if stripped.len() != trimmed.len() {
+        let lower_full = trimmed.to_ascii_lowercase();
+        for from in VO_DELIVERY_TAGS {
+            if lower_full.contains(from) {
+                for to in VO_DELIVERY_TAGS {
+                    if to != from {
+                        push_alt(&lower_full.replacen(from, to, 1));
                     }
                 }
             }
@@ -1843,23 +1897,30 @@ impl WwiseAudioStore {
     }
 
     /// Returns `true` if any indexed bank contains an `HIRC` Event matching `name` (hashed via [`fnv1_32`],
-    /// with `"Ak_"` prefix stripping and `_live_`/`_echox_`/`_echo_` delivery-tag fallback).
+    /// with `"Ak_"` prefix stripping, plus `_live_`/`_echox_`/`_echo_` delivery-tag fallback for VO events).
     pub fn has_event_name(&self, name: &str) -> bool {
         let trimmed = name.trim();
         if trimmed.is_empty() {
             return false;
         }
-        if self.inner.event_to_banks.contains_key(fnv1_32(trimmed)) {
+        let exact_id = fnv1_32(trimmed);
+        if self.inner.event_to_banks.contains_key(exact_id) {
             return true;
         }
-        if trimmed.len() > 3 && trimmed.as_bytes()[..3].eq_ignore_ascii_case(b"ak_")
-            && self.inner.event_to_banks.contains_key(fnv1_32(&trimmed[3..]))
-        {
-            return true;
-        }
-        for id in vo_event_id_candidates(trimmed) {
-            if self.inner.event_to_banks.contains_key(id) {
+        let stripped_id = if trimmed.len() > 3 && trimmed.as_bytes()[..3].eq_ignore_ascii_case(b"ak_") {
+            let sid = fnv1_32(&trimmed[3..]);
+            if self.inner.event_to_banks.contains_key(sid) {
                 return true;
+            }
+            Some(sid)
+        } else {
+            None
+        };
+        if is_vo_event_name(trimmed) {
+            for id in vo_delivery_tag_fallback_ids(trimmed, exact_id, stripped_id) {
+                if self.inner.event_to_banks.contains_key(id) {
+                    return true;
+                }
             }
         }
         false
@@ -1903,8 +1964,8 @@ impl WwiseAudioStore {
     /// Resolves a Wwise event name with explicit Wwise switch priorities (`preferred_switches`), following ONLY
     /// `HIRC_ACTION_PLAY` (`0x0403`) actions and selecting matching `SwitchCntr` (`0x06`) branches.
     ///
-    /// Resolution order: exact `event_name`, `"Ak_"`-stripped `event_name`, then single-replacement
-    /// `_live_` <-> `_echox_` <-> `_echo_` delivery-tag variants via [`vo_event_id_candidates`].
+    /// Resolution order: exact `event_name`, `"Ak_"`-stripped `event_name`, and (for VO events via
+    /// [`is_vo_event_name`]) single-replacement `_live_` <-> `_echox_` <-> `_echo_` delivery-tag variants.
     pub fn resolve_event_sources_with_switches(
         &self,
         event_name: &str,
@@ -1914,22 +1975,23 @@ impl WwiseAudioStore {
         if trimmed.is_empty() {
             return Vec::new();
         }
-        let direct = self.resolve_event_by_id_with_switches(fnv1_32(trimmed), preferred_switches);
+        let exact_id = fnv1_32(trimmed);
+        let direct = self.resolve_event_by_id_with_switches(exact_id, preferred_switches);
         if !direct.is_empty() {
             return direct;
         }
-        let stripped = if trimmed.len() > 3 && trimmed.as_bytes()[..3].eq_ignore_ascii_case(b"ak_") {
-            let s = &trimmed[3..];
-            let hit = self.resolve_event_by_id_with_switches(fnv1_32(s), preferred_switches);
+        let stripped_id = if trimmed.len() > 3 && trimmed.as_bytes()[..3].eq_ignore_ascii_case(b"ak_") {
+            let sid = fnv1_32(&trimmed[3..]);
+            let hit = self.resolve_event_by_id_with_switches(sid, preferred_switches);
             if !hit.is_empty() {
                 return hit;
             }
-            s
+            Some(sid)
         } else {
-            trimmed
+            None
         };
-        if has_vo_delivery_tag_ascii(stripped) {
-            for id in vo_event_id_candidates(trimmed) {
+        if is_vo_event_name(trimmed) {
+            for id in vo_delivery_tag_fallback_ids(trimmed, exact_id, stripped_id) {
                 let hit = self.resolve_event_by_id_with_switches(id, preferred_switches);
                 if !hit.is_empty() {
                     return hit;
@@ -1942,11 +2004,17 @@ impl WwiseAudioStore {
     /// Resolves a Wwise VO event name using exact, `"Ak_"`-stripped, and `_live_`/`_echox_`/`_echo_`
     /// delivery-tag fallback under `[SWITCH_FIRST_PERSON]`.
     pub fn resolve_vo_event_sources_with_delivery_tags(&self, event_name: &str) -> Vec<WwiseSourceRef> {
-        self.resolve_event_sources_with_switches(event_name, &[SWITCH_FIRST_PERSON])
+        for id in vo_event_id_candidates(event_name) {
+            let hit = self.resolve_event_by_id_with_switches(id, &[SWITCH_FIRST_PERSON]);
+            if !hit.is_empty() {
+                return hit;
+            }
+        }
+        Vec::new()
     }
 
     /// Resolves a Wwise event name into per-`HIRC_ACTION_PLAY` source layers using `preferred_switches`,
-    /// with `"Ak_"` prefix stripping and `_live_`/`_echox_`/`_echo_` delivery-tag fallback.
+    /// with `"Ak_"` prefix stripping and (for VO events) `_live_`/`_echox_`/`_echo_` delivery-tag fallback.
     ///
     /// Multi-action Wwise events (such as `Play_Fs_Walk`, whose Action 0 plays surface footsteps and Action 1 plays
     /// simultaneous armor/cloth foley) return one `Vec<WwiseSourceRef>` per Play action from the first matching bank
@@ -1960,22 +2028,23 @@ impl WwiseAudioStore {
         if trimmed.is_empty() {
             return Vec::new();
         }
-        let direct = self.resolve_event_action_layers_by_id(fnv1_32(trimmed), preferred_switches);
+        let exact_id = fnv1_32(trimmed);
+        let direct = self.resolve_event_action_layers_by_id(exact_id, preferred_switches);
         if !direct.is_empty() {
             return direct;
         }
-        let stripped = if trimmed.len() > 3 && trimmed.as_bytes()[..3].eq_ignore_ascii_case(b"ak_") {
-            let s = &trimmed[3..];
-            let hit = self.resolve_event_action_layers_by_id(fnv1_32(s), preferred_switches);
+        let stripped_id = if trimmed.len() > 3 && trimmed.as_bytes()[..3].eq_ignore_ascii_case(b"ak_") {
+            let sid = fnv1_32(&trimmed[3..]);
+            let hit = self.resolve_event_action_layers_by_id(sid, preferred_switches);
             if !hit.is_empty() {
                 return hit;
             }
-            s
+            Some(sid)
         } else {
-            trimmed
+            None
         };
-        if has_vo_delivery_tag_ascii(stripped) {
-            for id in vo_event_id_candidates(trimmed) {
+        if is_vo_event_name(trimmed) {
+            for id in vo_delivery_tag_fallback_ids(trimmed, exact_id, stripped_id) {
                 let hit = self.resolve_event_action_layers_by_id(id, preferred_switches);
                 if !hit.is_empty() {
                     return hit;
@@ -1996,20 +2065,21 @@ impl WwiseAudioStore {
         if trimmed.is_empty() {
             return None;
         }
-        if let Some(trace) = self.resolve_event_trace_by_id(fnv1_32(trimmed), preferred_switches) {
+        let exact_id = fnv1_32(trimmed);
+        if let Some(trace) = self.resolve_event_trace_by_id(exact_id, preferred_switches) {
             return Some(trace);
         }
-        let stripped = if trimmed.len() > 3 && trimmed.as_bytes()[..3].eq_ignore_ascii_case(b"ak_") {
-            let s = &trimmed[3..];
-            if let Some(trace) = self.resolve_event_trace_by_id(fnv1_32(s), preferred_switches) {
+        let stripped_id = if trimmed.len() > 3 && trimmed.as_bytes()[..3].eq_ignore_ascii_case(b"ak_") {
+            let sid = fnv1_32(&trimmed[3..]);
+            if let Some(trace) = self.resolve_event_trace_by_id(sid, preferred_switches) {
                 return Some(trace);
             }
-            s
+            Some(sid)
         } else {
-            trimmed
+            None
         };
-        if has_vo_delivery_tag_ascii(stripped) {
-            for id in vo_event_id_candidates(trimmed) {
+        if is_vo_event_name(trimmed) {
+            for id in vo_delivery_tag_fallback_ids(trimmed, exact_id, stripped_id) {
                 if let Some(trace) = self.resolve_event_trace_by_id(id, preferred_switches) {
                     return Some(trace);
                 }
@@ -4194,6 +4264,42 @@ mod vo_catalog_tests {
         // Unrelated missing event never fabricates a source.
         assert!(store.resolve_event_sources("Ak_Play_VO_Ep2_Pt1_999_EchoX_Claptrap").is_empty());
         assert!(catalog.resolve_event_sources("Ak_Play_VO_Ep2_Pt1_999_EchoX_Claptrap").is_empty());
+
+        // Non-VO SFX event must NOT cross-resolve via VO delivery-tag replacement on WwiseAudioStore.
+        let (sfx_bank_id, sfx_bank) = synth_streamed_vo_bank(
+            "Synth_Sfx_Bank",
+            &[("Play_Sfx_Room_Live_Test", 810_003)],
+        );
+        let sfx_dir = VoTempDir::new("sfx-no-delivery-cross");
+        fs::write(sfx_dir.0.join("Audio_Banks.pck"), synth_full_pck(&[(sfx_bank_id, &sfx_bank)], &[], &[])).unwrap();
+        fs::write(sfx_dir.0.join("Audio_Streaming.pck"), synth_full_pck(&[], &[(810_003, &wem_live)], &[])).unwrap();
+        let sfx_store = WwiseAudioStore::open(&sfx_dir.0).expect("open sfx store");
+        assert!(!is_vo_event_name("Play_Sfx_Room_Echo_Test"));
+        assert!(sfx_store.has_event_name("Play_Sfx_Room_Live_Test"));
+        assert!(!sfx_store.has_event_name("Play_Sfx_Room_Echo_Test"));
+        assert!(sfx_store.resolve_event_sources("Play_Sfx_Room_Echo_Test").is_empty());
+    }
+
+    #[test]
+    fn vo_event_id_candidates_handles_empty_whitespace_non_ascii_multi_tag_and_dedup() {
+        assert!(vo_event_id_candidates("").is_empty());
+        assert!(vo_event_id_candidates("   \t\n  ").is_empty());
+
+        // Non-ASCII UTF-8 bytes hash cleanly without panicking and deduplicate identical hashes.
+        let non_ascii = vo_event_id_candidates("Ak_Play_VO_Café_Live_Guide");
+        assert!(non_ascii.len() >= 4);
+        let unique_count = non_ascii.iter().collect::<std::collections::BTreeSet<_>>().len();
+        assert_eq!(unique_count, non_ascii.len(), "candidates must be strictly deduplicated");
+
+        // Multi-tag string produces single-replacement variants for each present tag with zero duplicates.
+        let multi = vo_event_id_candidates("Play_VO_Live_Test_Echo_Line");
+        assert!(multi.contains(&fnv1_32("Play_VO_Live_Test_Echo_Line")));
+        assert!(multi.contains(&fnv1_32("play_vo_echox_test_echo_line")));
+        assert!(multi.contains(&fnv1_32("play_vo_echo_test_echo_line")));
+        assert!(multi.contains(&fnv1_32("play_vo_live_test_live_line")));
+        assert!(multi.contains(&fnv1_32("play_vo_live_test_echox_line")));
+        let multi_unique = multi.iter().collect::<std::collections::BTreeSet<_>>().len();
+        assert_eq!(multi_unique, multi.len(), "multi-tag candidates must be strictly deduplicated");
     }
 
     #[test]

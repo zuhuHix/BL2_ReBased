@@ -2553,9 +2553,10 @@ impl PlayDrawer {
                         self.audio.is_some(),
                         self.audio_saw_story_dialog,
                         self.audio.as_ref().and_then(|a| a.engine().active_dialog()),
-                        self.audio
-                            .as_ref()
-                            .is_some_and(|a| a.engine().dialog_queue().pending_count() > 0),
+                        self.audio.as_ref().is_some_and(|a| {
+                            a.engine().has_pending_dialog_audio()
+                                || a.engine().dialog_queue().pending_count() > 0
+                        }),
                         self.echo_caller.as_ref(),
                         self.dialog_subtitle
                             .as_ref()
@@ -3070,10 +3071,10 @@ impl PlayDrawer {
                 .as_ref()
                 .and_then(|a| a.engine().active_dialog())
                 .is_some_and(|line| !line.subtitle_text.trim().is_empty());
-            let live_audio_pending = self
-                .audio
-                .as_ref()
-                .is_some_and(|a| a.engine().has_pending_dialog_audio());
+            let live_audio_pending = self.audio.as_ref().is_some_and(|a| {
+                a.engine().has_pending_dialog_audio()
+                    || a.engine().dialog_queue().pending_count() > 0
+            });
             let subtitle_active = if self.audio.is_some() {
                 if live_audio_sub_active {
                     true
@@ -4931,9 +4932,10 @@ impl Drawer for PlayDrawer {
                     self.audio.is_some(),
                     self.audio_saw_story_dialog,
                     self.audio.as_ref().and_then(|a| a.engine().active_dialog()),
-                    self.audio
-                        .as_ref()
-                        .is_some_and(|a| a.engine().dialog_queue().pending_count() > 0),
+                    self.audio.as_ref().is_some_and(|a| {
+                        a.engine().has_pending_dialog_audio()
+                            || a.engine().dialog_queue().pending_count() > 0
+                    }),
                     snapshot.echo_caller.as_ref(),
                     snapshot
                         .dialog_subtitle
@@ -6020,9 +6022,10 @@ impl Drawer for PlayDrawer {
                             self.audio.is_some(),
                             self.audio_saw_story_dialog,
                             self.audio.as_ref().and_then(|a| a.engine().active_dialog()),
-                            self.audio
-                                .as_ref()
-                                .is_some_and(|a| a.engine().dialog_queue().pending_count() > 0),
+                            self.audio.as_ref().is_some_and(|a| {
+                                a.engine().has_pending_dialog_audio()
+                                    || a.engine().dialog_queue().pending_count() > 0
+                            }),
                             self.echo_caller.as_ref(),
                             self.dialog_subtitle
                                 .as_ref()
@@ -6273,10 +6276,10 @@ impl Drawer for PlayDrawer {
                     .as_ref()
                     .and_then(|a| a.engine().active_dialog())
                     .is_some_and(|line| !line.subtitle_text.trim().is_empty());
-                let live_audio_pending = self
-                    .audio
-                    .as_ref()
-                    .is_some_and(|a| a.engine().has_pending_dialog_audio());
+                let live_audio_pending = self.audio.as_ref().is_some_and(|a| {
+                    a.engine().has_pending_dialog_audio()
+                        || a.engine().dialog_queue().pending_count() > 0
+                });
                 let subtitle_active = if self.audio.is_some() {
                     if live_audio_sub_active {
                         true
@@ -8229,9 +8232,10 @@ fn resolve_live_echo_and_subtitle(
 }
 
 /// Computes the vertical ceiling (`y` in pixels) above which `+XP` popups and level-up banners
-/// should float so they never overlap either wide subtitles (`466 / 720`) or an active `p1.init`
-/// ECHO bootup banner (`BOOT SEQUENCE INITIATED` / `WEAPON DISPLAY MODULE`, `y ~= 445..545`,
-/// ceiling `432 / 720`; **UNVERIFIED** fitted host clearance).
+/// should float so they never overlap either wide subtitles (`512 / 720`, exported
+/// [`crate::hud_movie::SUBTITLE_MIN_TOP_Y`]) or an active `p1.init` ECHO bootup banner (`BOOT
+/// SEQUENCE INITIATED` / `WEAPON DISPLAY MODULE`, `y ~= 445..545`, ceiling `432 / 720`;
+/// **UNVERIFIED** fitted host clearance).
 fn xp_banner_clearance_top_y(
     viewport_h: u32,
     subtitle_top_y: Option<f32>,
