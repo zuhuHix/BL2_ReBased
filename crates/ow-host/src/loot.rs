@@ -404,18 +404,44 @@ impl LootContainer {
         ]
     }
 
-    /// Evaluates a gentle lid-pop / open tilt affine transform at normalized eased progress `eased` in `0.0..=1.0`
+    /// Evaluates a hinge-grounded opening affine transform at normalized eased progress `eased` in `0.0..=1.0`
     /// for dynamic scene placements (**UNVERIFIED** host stand-in).
+    ///
+    /// Lockers pivot around their vertical `+Z` hinge edge (`local_min.x`, `local_min.y`) with zero vertical
+    /// dip; top-opening chests/crates/boxes pivot around their back bottom edge (`local_min.x`, `local_min.z`)
+    /// so every vertex in `[local_min, local_max]` remains `>= local_min.z` and never sinks into the floor.
     pub fn open_affine_at(&self, eased: f32) -> Affine {
-        let t = f64::from(eased.clamp(0.0, 1.0));
-        let height = f64::from((self.local_max[2] - self.local_min[2]).abs().max(12.0));
-        let lift_z = (height * 0.14).min(12.0) * t;
-        let tilt = 0.22 * t;
-        let c = cos_f64(tilt);
-        let s = sin_f64(tilt);
-        let local_motion = Affine {
-            rows: [[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]],
-            translation: [0.0, 0.0, lift_z],
+        let t = if eased.is_finite() {
+            f64::from(eased.clamp(0.0, 1.0))
+        } else {
+            0.0
+        };
+        if t <= 0.0 {
+            return self.rest_affine;
+        }
+        let min_x = f64::from(self.local_min[0].min(self.local_max[0]));
+        let min_y = f64::from(self.local_min[1].min(self.local_max[1]));
+        let min_z = f64::from(self.local_min[2].min(self.local_max[2]));
+        let local_motion = if matches!(self.kind, ContainerKind::Locker) {
+            let yaw = 0.28 * t;
+            let c = cos_f64(yaw);
+            let s = sin_f64(yaw);
+            let tx = min_x - (min_x * c - min_y * s);
+            let ty = min_y - (min_x * s + min_y * c);
+            Affine {
+                rows: [[c, s, 0.0], [-s, c, 0.0], [0.0, 0.0, 1.0]],
+                translation: [tx, ty, 0.0],
+            }
+        } else {
+            let tilt = 0.22 * t;
+            let c = cos_f64(tilt);
+            let s = sin_f64(tilt);
+            let tx = min_x - (min_x * c - min_z * s);
+            let tz = min_z - (min_x * s + min_z * c);
+            Affine {
+                rows: [[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]],
+                translation: [tx, 0.0, tz],
+            }
         };
         local_motion.then(&self.rest_affine)
     }
@@ -1204,17 +1230,24 @@ pub const COOKED_MIN_GRENADE_MOD_GAME_STAGE: u32 = 7;
 /// `MinGameStageRequirement` (`GD_Itempools.Scheduling.GameStage_14`; package data).
 pub const COOKED_MIN_ARTIFACT_GAME_STAGE: u32 = 14;
 
-/// Returns `true` when `map_name` identifies the Chapter 1 opening Windshear Waste map
-/// (`Glacial_P` / `Glacial` / `GlacialIntro_P` / `WindshearWaste`), where Shields, Grenade Mods,
-/// Class Mods, and Relics are not yet unlocked and must not drop from containers or enemies.
+/// Returns `true` when `map_name` identifies the Chapter 1 opening Windshear Waste map or any of
+/// its streamed sublevels (`Glacial_P` / `Glacial` / `Glacial_Dynamic` / `GlacialIntro_P` /
+/// `WindshearWaste`), where Shields, Grenade Mods, Class Mods, and Relics are not yet unlocked and
+/// must not drop from containers or enemies.
 pub fn is_opening_glacial_map_name(map_name: &str) -> bool {
     let lower = map_name.trim().to_ascii_lowercase();
     let leaf = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
     let stem = leaf.strip_suffix(".upk").unwrap_or(leaf);
     matches!(
         stem,
-        "glacial_p" | "glacial" | "glacialintro_p" | "glacialintro" | "windshearwaste"
-    )
+        "glacial_p"
+            | "glacial"
+            | "glacialintro_p"
+            | "glacialintro"
+            | "windshearwaste"
+            | "windshear_waste"
+            | "windshear waste"
+    ) || stem.starts_with("glacial_")
 }
 
 /// Returns `true` when `slot` (`Shield`, `GrenadeMod`, `ClassMod`, `Relic`) is allowed to drop
@@ -1299,37 +1332,73 @@ impl LootWorldState {
     }
 
     /// Filters disallowed early-game non-weapon gear drops (`Shield`, `GrenadeMod`, `ClassMod`,
-    /// `Relic`) on `Glacial_P` (Windshear Waste), replacing them cleanly with a deterministic
-    /// early-game Pistol ammo or Cash consumable so containers/enemies on `Glacial_P` never emit
-    /// shields or locked gear slots.
+    /// `Relic`) on `Glacial_P` (Windshear Waste) and Lv 1–2 early-campaign maps prior to
+    /// Hammerlock's shield quest (`MIN_SHIELD_DROP_GAME_STAGE = 3`), replacing them cleanly with
+    /// deterministic early-game Pistol ammo, Cash, Health Vials, or a Lv 1 starter pistol.
     fn sanitize_world_drop(
         &self,
         kind: LootPickupKind,
         flavor: Option<StaticPickupFlavor>,
     ) -> (LootPickupKind, Option<StaticPickupFlavor>) {
         if let LootPickupKind::Gear { ref item } = kind
-            && self.is_opening_glacial_map()
             && !gear_slot_allowed_for_map_and_stage(
                 self.map_name.as_deref(),
                 item.slot,
                 item.level,
             )
         {
-            let r = mix_u64(self.seed ^ self.next_pickup_id ^ item.id);
-            if (r & 1) == 0 {
-                return (
-                    LootPickupKind::Ammo {
-                        family: WeaponFamily::Pistol,
-                        amount: 18,
-                    },
-                    Some(StaticPickupFlavor::AmmoBox(WeaponFamily::Pistol)),
-                );
-            }
-            let cash = 8 + (r % 13) as u32;
-            return (
-                LootPickupKind::Cash { amount: cash },
-                Some(StaticPickupFlavor::CashStack),
+            let r = mix_u64(
+                self.seed
+                    ^ self.next_pickup_id.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    ^ item.id,
             );
+            match r % 4 {
+                0 => {
+                    return (
+                        LootPickupKind::Ammo {
+                            family: WeaponFamily::Pistol,
+                            amount: 18,
+                        },
+                        Some(StaticPickupFlavor::AmmoBox(WeaponFamily::Pistol)),
+                    );
+                }
+                1 => {
+                    let cash = 8 + ((r >> 8) % 13) as u32;
+                    return (
+                        LootPickupKind::Cash { amount: cash },
+                        Some(StaticPickupFlavor::CashStack),
+                    );
+                }
+                2 => {
+                    return (
+                        LootPickupKind::Health { amount: 25.0 },
+                        Some(StaticPickupFlavor::HealthVial),
+                    );
+                }
+                _ => {
+                    if item.slot == GearSlotKind::Shield {
+                        let starter = self
+                            .weapon_pool
+                            .iter()
+                            .find(|w| w.weapon_type == WeaponFamily::Pistol && w.level <= 2)
+                            .cloned()
+                            .unwrap_or_else(|| {
+                                make_scaled_standin_weapon(
+                                    "Basic Repeater", "Dahl", WeaponFamily::Pistol, "Common",
+                                    1, 15.0, 0.22, 1.0, 12, 1.6, None,
+                                )
+                            });
+                        return (LootPickupKind::Weapon { slot: Box::new(starter) }, None);
+                    }
+                    return (
+                        LootPickupKind::Ammo {
+                            family: WeaponFamily::Pistol,
+                            amount: 18,
+                        },
+                        Some(StaticPickupFlavor::AmmoBox(WeaponFamily::Pistol)),
+                    );
+                }
+            }
         }
         (kind, flavor)
     }
@@ -2012,6 +2081,15 @@ impl LootWorldState {
         true
     }
 
+    /// Synchronizes a perched cabinet pickup's beam visibility and `[E]` pickup readiness against
+    /// the cabinet's normalized door-open progress (`0.0..=1.0`), revealing the pistol cleanly
+    /// once `open_fraction > 0.05` while keeping it gated behind closed doors (`<= 0.05` or
+    /// non-finite; **UNVERIFIED** host threshold).
+    pub fn sync_cabinet_pickup_readiness(&mut self, id: u64, open_fraction: f32) -> bool {
+        let doors_closed = !open_fraction.is_finite() || open_fraction <= 0.05;
+        self.set_pickup_display_gate(id, doors_closed, doors_closed)
+    }
+
     /// Removes a pickup by `id` without awarding it (e.g. when a scripted cabinet grant equips the
     /// perched weapon directly). Returns `true` if a pickup with `id` was removed.
     pub fn remove_pickup(&mut self, id: u64) -> bool {
@@ -2289,7 +2367,13 @@ impl LootWorldState {
                 ^ (idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
                 ^ hash_str_fnv1a(&container.id),
         );
-        let allow_early_gear = !self.is_opening_glacial_map();
+        let container_is_glacial = self.map_name.is_none()
+            && container
+                .id
+                .split(':')
+                .next()
+                .is_some_and(is_opening_glacial_map_name);
+        let allow_early_gear = !self.is_opening_glacial_map() && !container_is_glacial;
         let drops = roll_container_drops(kind, allow_early_gear, &mut rng_state, &mut self.weapon_pool);
         let drop_count = drops.len();
         let mut spawned_pickup_ids = Vec::with_capacity(drop_count);
@@ -2415,9 +2499,21 @@ impl LootWorldState {
             let px = f64::from(p.position[0]);
             let py = f64::from(p.position[1]);
             let pz = f64::from(p.position[2]);
-            let lo = [px - 18.0, py - 18.0, pz - 4.0];
-            let hi = [px + 18.0, py + 18.0, pz + 72.0];
-            let center = [px, py, pz + 16.0];
+            let (lo, hi, center) = if p.perched {
+                // Perched cabinet/locker pickups sit inside a shelf enclosure: keep vertical aim
+                // bounds tight to the item silhouette so wall-occlusion rays clear upper shelves.
+                (
+                    [px - 18.0, py - 18.0, pz - 8.0],
+                    [px + 18.0, py + 18.0, pz + 44.0],
+                    [px, py, pz + 10.0],
+                )
+            } else {
+                (
+                    [px - 18.0, py - 18.0, pz - 4.0],
+                    [px + 18.0, py + 18.0, pz + 72.0],
+                    [px, py, pz + 16.0],
+                )
+            };
             let ignore_source = p
                 .source_container
                 .and_then(|ci| self.containers.get(ci))
@@ -3919,13 +4015,28 @@ fn roll_container_drops(
                     );
                     out.push((LootPickupKind::Gear { item: Box::new(shield) }, None));
                 } else {
-                    out.push(ammo_pick(next_u64()));
+                    match next_u64() % 4 {
+                        0 => out.push(ammo_pick(next_u64())),
+                        1 => out.push(cash_pick(next_u64())),
+                        2 => out.push(health_pick()),
+                        _ => {
+                            let starter = take_next_weapon(weapon_pool).unwrap_or_else(|| {
+                                make_scaled_standin_weapon(
+                                    "Basic Repeater", "Dahl", WeaponFamily::Pistol, "Common",
+                                    1, 15.0, 0.22, 1.0, 12, 1.6, None,
+                                )
+                            });
+                            out.push((LootPickupKind::Weapon { slot: Box::new(starter) }, None));
+                        }
+                    }
                 }
             } else if roll < 94 {
                 if allow_early_gear {
                     out.push(locker_grenade_mod(next_u64()));
-                } else {
+                } else if (next_u64() & 1) == 0 {
                     out.push(cash_pick(next_u64()));
+                } else {
+                    out.push(health_pick());
                 }
             } else if roll < 98 {
                 out.push(eridium_pick(if roll == 97 { 4 } else { 1 }));
@@ -5085,7 +5196,14 @@ pub fn roll_sanctuary_chest_drops(
             let eridium = 1 + (next_u64() % 2) as u32;
             raw.push((LootPickupKind::Weapon { slot: Box::new(wep_a) }, None));
             raw.push((LootPickupKind::Weapon { slot: Box::new(wep_b) }, None));
-            raw.push((LootPickupKind::Gear { item: Box::new(shield) }, None));
+            if gear_slot_allowed_for_map_and_stage(None, GearSlotKind::Shield, lvl) {
+                raw.push((LootPickupKind::Gear { item: Box::new(shield) }, None));
+            } else {
+                raw.push((
+                    LootPickupKind::Ammo { family: WeaponFamily::Pistol, amount: 18 },
+                    Some(StaticPickupFlavor::AmmoBox(WeaponFamily::Pistol)),
+                ));
+            }
             raw.push((LootPickupKind::Cash { amount: eridium }, Some(StaticPickupFlavor::EridiumBar)));
             raw.push((LootPickupKind::Ammo { family: WeaponFamily::Smg, amount: 24 }, None));
         }
@@ -5141,7 +5259,14 @@ pub fn roll_sanctuary_chest_drops(
             };
             let cash = (((32.0 + (next_u64() % 28) as f64) * scale).round() as u32).max(15);
             raw.push((LootPickupKind::Weapon { slot: Box::new(rifle) }, None));
-            raw.push((LootPickupKind::Gear { item: Box::new(shield) }, None));
+            if gear_slot_allowed_for_map_and_stage(None, GearSlotKind::Shield, lvl) {
+                raw.push((LootPickupKind::Gear { item: Box::new(shield) }, None));
+            } else {
+                raw.push((
+                    LootPickupKind::Ammo { family: WeaponFamily::Pistol, amount: 18 },
+                    Some(StaticPickupFlavor::AmmoBox(WeaponFamily::Pistol)),
+                ));
+            }
             raw.push((LootPickupKind::Cash { amount: eridium }, Some(eridium_flavor)));
             raw.push((LootPickupKind::Ammo { family: WeaponFamily::AssaultRifle, amount: 18 }, None));
             raw.push((LootPickupKind::Cash { amount: cash }, None));
@@ -7775,5 +7900,199 @@ mod w2_boss_chest_and_eridium_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn open_affine_at_hinge_pivots_without_floor_sink_for_lockers_and_chests() {
+        // Synthetic fixtures only (AGENTS.md rule 9): locker & wide weapon chest resting on z = 0.
+        let make_container = |kind: ContainerKind, local_min: [f32; 3], local_max: [f32; 3]| {
+            LootContainer {
+                id: format!("Synth:{kind:?}"),
+                path: format!("TheWorld.PersistentLevel.{kind:?}_0"),
+                mesh: format!("SynthMesh_{kind:?}"),
+                display_name: kind.display_name().to_string(),
+                kind,
+                placement_key: None,
+                collision_source: None,
+                rest_affine: Affine::IDENTITY,
+                local_min,
+                local_max,
+                world_min: local_min,
+                world_max: local_max,
+                forward: [1.0, 0.0, 0.0],
+                phase: ContainerPhase::Closed,
+                progress: 0.0,
+            }
+        };
+
+        let locker = make_container(ContainerKind::Locker, [-24.0, -24.0, 0.0], [24.0, 24.0, 110.0]);
+        let chest = make_container(ContainerKind::WeaponChest, [-52.0, -34.0, 0.0], [52.0, 34.0, 46.0]);
+        let crate_c = make_container(ContainerKind::AmmoCrate, [-30.0, -22.0, 0.0], [30.0, 22.0, 34.0]);
+
+        for c in [&locker, &chest, &crate_c] {
+            // Non-finite eased progress falls back cleanly to rest pose.
+            assert_eq!(c.open_affine_at(f32::NAN), c.rest_affine);
+            assert_eq!(c.open_affine_at(0.0), c.rest_affine);
+
+            for frac in [0.25_f32, 0.5, 0.75, 1.0] {
+                let aff = c.open_affine_at(frac);
+                assert!(aff.is_finite());
+                for mask in 0..8u8 {
+                    let pt = [
+                        f64::from(if mask & 1 == 0 { c.local_min[0] } else { c.local_max[0] }),
+                        f64::from(if mask & 2 == 0 { c.local_min[1] } else { c.local_max[1] }),
+                        f64::from(if mask & 4 == 0 { c.local_min[2] } else { c.local_max[2] }),
+                    ];
+                    let wp = aff.point(pt);
+                    assert!(
+                        wp[2] >= f64::from(c.local_min[2]) - 1e-6,
+                        "{:?} corner {pt:?} at frac={frac} sank below floor: z={}",
+                        c.kind,
+                        wp[2]
+                    );
+                }
+            }
+        }
+        // Locker hinge stays fixed at (local_min.x, local_min.y) and preserves exact Z on every corner.
+        let locker_open = locker.open_affine_at(1.0);
+        let hinge = locker_open.point([-24.0, -24.0, 0.0]);
+        assert!((hinge[0] + 24.0).abs() < 1e-5 && (hinge[1] + 24.0).abs() < 1e-5 && hinge[2].abs() < 1e-5);
+        let swing_corner = locker_open.point([24.0, 24.0, 0.0]);
+        assert!(swing_corner[2].abs() < 1e-5, "locker open must stay level at z=0");
+        assert!((swing_corner[0] - 24.0).abs() > 1.0 || (swing_corner[1] - 24.0).abs() > 1.0);
+    }
+
+    #[test]
+    fn early_campaign_and_sublevel_shield_gate_blocks_lv1_2_and_rolls_early_loot() {
+        // Sublevel & display name variants of Windshear Waste are all gated.
+        for name in [
+            "Glacial_P",
+            "Glacial_Dynamic",
+            "Glacial_Dynamic.upk",
+            "Windshear_Waste",
+            "Windshear Waste",
+        ] {
+            assert!(is_opening_glacial_map_name(name), "expected glacial match for {name:?}");
+        }
+        assert!(!is_opening_glacial_map_name("SouthernShelf_P"));
+
+        // Even with map_name = None or SouthernShelf_P at Lv 1..=2 (before Hammerlock's shield quest),
+        // world/container spawns MUST block shields and substitute ammo/cash/health/starter pistols.
+        for map_opt in [None, Some("Glacial_P"), Some("SouthernShelf_P")] {
+            for level in [1u32, 2u32] {
+                let mut state = LootWorldState::empty();
+                if let Some(m) = map_opt {
+                    state = state.with_map_name(m);
+                }
+                for i in 0..24u64 {
+                    let shield = GearItem::new(
+                        100 + i, GearSlotKind::Shield, "Early Synth Shield",
+                        "Pangolin", "Uncommon", level, 45, Vec::new(), None,
+                    );
+                    state.spawn_perched_container_pickup(
+                        [0.0, 0.0, 40.0], 0.0, 0.0,
+                        LootPickupKind::Gear { item: Box::new(shield) },
+                        None, 1, "Shield", 1.0,
+                    );
+                }
+                assert_eq!(state.pickups().len(), 24);
+                let (mut ammo, mut cash, mut health, mut pistol) = (0usize, 0usize, 0usize, 0usize);
+                for p in state.pickups() {
+                    match &p.kind {
+                        LootPickupKind::Gear { item } => {
+                            panic!(
+                                "map={map_opt:?} level={level} must not emit gear {:?}",
+                                item.slot
+                            );
+                        }
+                        LootPickupKind::Ammo { .. } => ammo += 1,
+                        LootPickupKind::Cash { .. } => cash += 1,
+                        LootPickupKind::Health { .. } => health += 1,
+                        LootPickupKind::Weapon { slot } => {
+                            assert_eq!(slot.weapon_type, WeaponFamily::Pistol);
+                            pistol += 1;
+                        }
+                    }
+                }
+                assert!(
+                    ammo > 0 && cash > 0 && health > 0 && pistol > 0,
+                    "expected balanced early-game substitution (ammo={ammo}, cash={cash}, health={health}, pistol={pistol})"
+                );
+            }
+        }
+
+        // SouthernShelf_P at level 3+ still permits shields cleanly.
+        let mut shelf_lv3 = LootWorldState::empty().with_map_name("SouthernShelf_P");
+        let lv3_shield = GearItem::new(
+            777, GearSlotKind::Shield, "Berg Patrol Shield",
+            "Pangolin", "Uncommon", 3, 90, Vec::new(), None,
+        );
+        shelf_lv3.spawn_perched_container_pickup(
+            [0.0, 0.0, 40.0], 0.0, 0.0,
+            LootPickupKind::Gear { item: Box::new(lv3_shield) },
+            None, 1, "Shield", 1.0,
+        );
+        assert!(matches!(
+            &shelf_lv3.pickups()[0].kind,
+            LootPickupKind::Gear { item } if item.slot == GearSlotKind::Shield
+        ));
+
+        // Sanctuary chest tables at Lv 1..=2 also gate shields, while Lv 8 keeps them.
+        for chest in [SanctuaryChestKind::RedChest, SanctuaryChestKind::CrimsonRaidersHq] {
+            for lvl in [1u32, 2u32] {
+                let drops = roll_sanctuary_chest_drops(chest, lvl, 42);
+                assert!(
+                    !drops.iter().any(|d| matches!(
+                        &d.kind,
+                        LootPickupKind::Gear { item } if item.slot == GearSlotKind::Shield
+                    )),
+                    "{chest:?} at level {lvl} must not emit shields"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cabinet_pistol_readiness_gates_behind_closed_doors_and_aims_cleanly_when_open() {
+        use ow_assets::movement::collide::Brush;
+
+        // Synthetic cabinet enclosure: back wall at x=120, top shelf at z=96, open front facing -X.
+        let make_box = |lo: [f64; 3], hi: [f64; 3], src: u32| -> Brush {
+            let mut pts = Vec::with_capacity(8);
+            for m in 0..8u8 {
+                pts.push([
+                    if m & 1 == 0 { lo[0] } else { hi[0] },
+                    if m & 2 == 0 { lo[1] } else { hi[1] },
+                    if m & 4 == 0 { lo[2] } else { hi[2] },
+                ]);
+            }
+            Brush::from_hull(&pts, &[], src).expect("box brush")
+        };
+        let back_wall = make_box([120.0, -40.0, 0.0], [130.0, 40.0, 120.0], 10);
+        let top_shelf = make_box([80.0, -40.0, 96.0], [120.0, 40.0, 102.0], 11);
+        let world = CollisionWorld::new(vec![back_wall, top_shelf]);
+
+        let mut loot = LootWorldState::empty().with_map_name("Glacial_P");
+        let pistol = make_scaled_standin_weapon(
+            "Basic Repeater", "Dahl", WeaponFamily::Pistol, "Common",
+            1, 15.0, 0.22, 1.0, 12, 1.6, None,
+        );
+        let pid = loot.spawn_perched_weapon_pickup([100.0, 0.0, 68.0], 341.0, 55.5, pistol);
+
+        // Closed doors (0.0, 0.05, NaN) hide beam and block interaction.
+        for closed in [0.0_f32, 0.05, f32::NAN] {
+            assert!(loot.sync_cabinet_pickup_readiness(pid, closed));
+            assert!(loot.loot_beams().is_empty());
+            assert!(loot.update_aim(&world, [20.0, 0.0, 78.0], Rotator::default()).is_none());
+        }
+
+        // Opening doors (> 0.05 -> 1.0) immediately exposes beam + [E] aim interaction cleanly.
+        assert!(loot.sync_cabinet_pickup_readiness(pid, 0.5));
+        assert_eq!(loot.loot_beams().len(), 1);
+        let (target, prompt) = loot
+            .update_aim(&world, [20.0, 0.0, 78.0], Rotator::default())
+            .expect("opened cabinet pistol must be aimable");
+        assert_eq!(target, LootAimTarget::Pickup(pid));
+        assert!(prompt.contains("Basic Repeater"));
     }
 }

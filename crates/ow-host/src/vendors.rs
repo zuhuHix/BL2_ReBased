@@ -3693,7 +3693,14 @@ impl VendorsState {
 
     /// Builder companion to [`Self::load_visuals_from_scene`].
     pub fn with_scene_visuals(mut self, scene: &Scene, defs: &DefStore) -> Self {
-        let _ = self.load_visuals_from_scene(scene, defs);
+        if !self.load_visuals_from_scene(scene, defs) && self.visual_machine_count() > 0 {
+            eprintln!(
+                "ow-host(vendors): failed to decode {} for {} placed vending machine(s) on {}",
+                VENDING_MESH_PATH,
+                self.visual_machine_count(),
+                scene.map,
+            );
+        }
         self
     }
 
