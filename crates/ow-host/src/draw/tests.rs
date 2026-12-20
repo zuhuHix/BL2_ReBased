@@ -1645,6 +1645,7 @@ fn decal_scene_projection_snaps_off_wall_projector_without_interior_bleed_and_sk
         specular_color: DEFAULT_DIELECTRIC_SPECULAR_COLOR,
         specular_power: DEFAULT_SPECULAR_POWER,
         snow_overlay: [0.0; 4],
+        extra: None,
     };
     let id = Instance::new(&Affine::IDENTITY);
     let int_bounds = instances_world_bounds(int_wall.local_bounds(), std::slice::from_ref(&id));

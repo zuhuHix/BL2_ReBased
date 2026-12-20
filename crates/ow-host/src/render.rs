@@ -148,16 +148,26 @@ pub const HEIGHT_FOG_INV_LN2: f32 = 1.442_695_04;
 pub const SKY_HORIZON_TRACK_COLOR_MULT: f32 = 0.20109;
 /// Material flag bit (in `material.flags.y`) marking `Master_ArauraBorealis` (`BorealisMesh`) 3D additive sky ribbons.
 const MATERIAL_FLAG_BOREALIS_AURORA: u32 = 256;
+/// Material flag bit (in `material.flags.y`) marking exact compiled `Master_World` 3-zone stacked `p_Masks` colorizer.
+const MATERIAL_FLAG_MASTER_WORLD_COLORIZE: u32 = 512;
+/// Material flag bit (in `material.flags.y`) marking exact compiled `Master_Rocks` snow-on-top & zero specular.
+const MATERIAL_FLAG_MASTER_ROCKS: u32 = 1024;
+/// Material flag bit (in `material.flags.y`) marking exact compiled `Master_IglooWalls` (`3 * IceBlocks_Dif * Snow_Dif`).
+const MATERIAL_FLAG_MASTER_IGLOO_WALLS: u32 = 2048;
+/// Material flag bit (in `material.flags.y`) marking exact compiled `DecalMaterialSpec` (`BLEND_Modulate` / `BLEND_Translucent`).
+const MATERIAL_FLAG_DECAL_SPEC: u32 = 4096;
 /// Resolution (width = height) of the real-time directional sun shadow map (**UNVERIFIED** host rendering).
 pub const DIRECTIONAL_SHADOW_MAP_SIZE: u32 = 2048;
-/// Half-extent (uu) of the camera-centered orthographic directional shadow frustum (**UNVERIFIED**).
-pub const DIRECTIONAL_SHADOW_HALF_EXTENT_UU: f32 = 2_400.0;
+/// Half-extent (uu) of the camera-centered orthographic directional shadow frustum (covers BL2's ~4500-5000 uu
+/// `WholeSceneDynamicShadowRadius`; **UNVERIFIED**).
+pub const DIRECTIONAL_SHADOW_HALF_EXTENT_UU: f32 = 3_600.0;
 /// Forward focus offset (uu) ahead of the camera eye along look direction for the shadow frustum (**UNVERIFIED**).
-pub const DIRECTIONAL_SHADOW_FORWARD_OFFSET_UU: f32 = 1_200.0;
+pub const DIRECTIONAL_SHADOW_FORWARD_OFFSET_UU: f32 = 1_800.0;
 /// Half-depth range (uu) along the light direction for the orthographic shadow frustum (**UNVERIFIED**).
-pub const DIRECTIONAL_SHADOW_DEPTH_HALF_UU: f32 = 4_800.0;
-/// Default real-time directional shadow strength on sunlit scenes (`0.0..=1.0`; **UNVERIFIED**).
-pub const DEFAULT_DIRECTIONAL_SHADOW_STRENGTH: f32 = 0.55;
+pub const DIRECTIONAL_SHADOW_DEPTH_HALF_UU: f32 = 6_000.0;
+/// Default real-time directional shadow strength on sunlit scenes (`1.0` = full direct-sun occlusion matching BL2
+/// `ORACLE-LIVE-3`, leaving SkyLight + LightMap indirect bounce intact; **UNVERIFIED**).
+pub const DEFAULT_DIRECTIONAL_SHADOW_STRENGTH: f32 = 1.0;
 /// Default directional shadow depth comparison bias (NDC depth units; **UNVERIFIED**).
 pub const DEFAULT_DIRECTIONAL_SHADOW_BIAS: f32 = 0.000_85;
 /// Bytes of one packed GPU dynamic light (4 `vec4<f32>` rows = 64 bytes).
@@ -759,6 +769,18 @@ struct Material {
     specular: vec4<f32>,
     // xyz = linear snow top-coat colour, w = snow coverage (0.0 disables; >0 enables world-up snow blend)
     snow: vec4<f32>,
+    // Extended W8-4 compiled BL2 shader parameters (Master_World sw_Colorize, Master_Rocks,
+    // Master_IglooWalls, DecalMaterialSpec; zeroed for ordinary slots).
+    ext0: vec4<f32>,
+    ext1: vec4<f32>,
+    ext2: vec4<f32>,
+    ext3: vec4<f32>,
+    ext4: vec4<f32>,
+    ext5: vec4<f32>,
+    ext6: vec4<f32>,
+    ext7: vec4<f32>,
+    ext8: vec4<f32>,
+    ext9: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -825,6 +847,7 @@ struct VertexOut {
     @location(9) world_pos: vec3<f32>,
     @location(10) vcolor: vec4<f32>,
     @location(11) vcolor_flag: f32,
+    @location(12) shadow_1d: vec2<f32>,
 };
 
 // Lightweight position-only vertex-only depth pre-pass entry point: matches `vs_main`'s exact
@@ -863,9 +886,14 @@ fn vs_main(v: VertexIn) -> VertexOut {
     let raw_s1 = unpack4x8unorm(v.samples.y).zyx;
     out.s0 = select(vec3<f32>(0.0), pow(max(raw_s0, vec3<f32>(1e-6)), vec3<f32>(2.2)), raw_s0 > vec3<f32>(0.0));
     out.s1 = select(vec3<f32>(0.0), pow(max(raw_s1, vec3<f32>(1e-6)), vec3<f32>(2.2)), raw_s1 > vec3<f32>(0.0));
-    // Per-instance OverrideVertexColors packed as BGRA -> RGBA linear unorm.
+    // Per-instance OverrideVertexColors packed as BGRA -> RGBA linear unorm;
+    // v.samples.w packs bit 0 = has_vcolor, bit 1 = has_shadow_1d, bits 16..31 = 16-bit ShadowMap1D visibility.
     out.vcolor = unpack4x8unorm(v.samples.z).zyxw;
-    out.vcolor_flag = f32(v.samples.w);
+    out.vcolor_flag = f32(v.samples.w & 1u);
+    out.shadow_1d = vec2<f32>(
+        f32(v.samples.w >> 16u) * (1.0 / 65535.0),
+        f32((v.samples.w >> 1u) & 1u),
+    );
     out.world_pos = world.xyz;
     return out;
 }
@@ -1285,6 +1313,12 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let mask_cap2_g = textureSample(emissive_map, colour_sampler, u1_sky * 0.875 + vec2<f32>(fract(0.004 * sky_t), 0.0)).g;
 
     let data_texel = textureSample(data, colour_sampler, in.uv);
+    let mw_v = fract(in.uv.y);
+    let mw_mask_top = textureSample(data, colour_sampler, vec2<f32>(in.uv.x, 0.5 * mw_v)).rgb;
+    let mw_mask_bot = textureSample(data, colour_sampler, vec2<f32>(in.uv.x, 0.5 * mw_v + 0.5)).rgb;
+    let rocks_snow_tex = textureSample(data, colour_sampler, in.world_pos.xy * material.ext0.x).rgb;
+    let rocks_noise_tex = textureSample(specular_map, colour_sampler, in.world_pos.xy * material.ext0.y);
+    let igloo_snow_tex = textureSample(data, colour_sampler, in.uv * material.ext0.xy).rgb;
     let cloud = data_texel.r;
     let normal_texel = textureSample(normal_map, colour_sampler, in.uv).xyz;
     let emissive_texel = textureSample(emissive_map, colour_sampler, in.uv).rgb;
@@ -1337,7 +1371,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             ray_dir = to_sky / sky_len;
         }
         let sunlit_glow = clamp(globals.celestial_b.y, 0.0, 2.0);
-        if (sunlit_glow > 0.05) {
+        if (sunlit_glow > 0.05 && !(globals.sky_mat_params.z > 2.0)) {
             let sun_dir_len = length(globals.sun_dir.xyz);
             let sun_peak = max(globals.sun.r, max(globals.sun.g, globals.sun.b));
             if (sun_dir_len > 1e-4 && sun_peak > 1e-3 && ray_dir.z > -0.15) {
@@ -1378,6 +1412,10 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let is_translucent_water = (mat_flags & 64u) != 0u;
     let is_frozen_ice_sheen = (mat_flags & 128u) != 0u;
     let is_borealis_aurora = (mat_flags & 256u) != 0u;
+    let is_master_world_colorize = (mat_flags & 512u) != 0u;
+    let is_master_rocks = (mat_flags & 1024u) != 0u;
+    let is_master_igloo_walls = (mat_flags & 2048u) != 0u;
+    let is_decal_spec = (mat_flags & 4096u) != 0u;
 
     // Exact BL2 `Master_ArauraBorealis` (`BorealisMesh` additive 3D sky ribbons; `basepass_fog_sky_spec.md` §5.2).
     if (is_borealis_aurora) {
@@ -1412,9 +1450,46 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     if (material.params.z > 0.5 && base.a < material.params.x) {
         discard;
     }
+    // Exact BL2 `BLEND_Modulate` decal evaluation (`basepass_fog_sky_spec.md` §3.2):
+    // out_rgb = 1.0 + T_fog^2 * min(C_mod - 1.0, 3.0) with per-material channel transforms
+    // (`DMat_WallConcrete_02` RGB, `DMat_StainedFloor` B, `DMat_Grunge_03` G neutral-lerp,
+    // `DMat_GrafittoBurrito` RGB + Brightness).
+    if (is_decal_spec && material.params.w >= 2.5) {
+        let mode_id = i32(round(material.ext0.x));
+        var c_mod = texel.rgb;
+        if (mode_id == 1) {
+            c_mod = vec3<f32>(texel.b);
+        } else if (mode_id == 2) {
+            let nl = vec3<f32>(material.ext0.z, material.ext0.w, material.ext1.x);
+            c_mod = mix(vec3<f32>(texel.g), vec3<f32>(1.0), nl);
+        } else if (mode_id == 3) {
+            c_mod = min(texel.rgb + vec3<f32>(material.ext0.y), vec3<f32>(1.0));
+        }
+        var t_fog = 1.0;
+        let allow_fog_d = material.sky.w < 0.5;
+        let fog_max_d = clamp(globals.sky_upper.w, 0.0, 1.0);
+        let fog2_max_d = clamp(globals.fog2_color_max.w, 0.0, 1.0);
+        if (globals.sdf_sky_ctrl.w > 0.5 && allow_fog_d && (fog_max_d > 0.0 || fog2_max_d > 0.0)) {
+            let to_frag_d = in.world_pos - globals.camera_pos.xyz;
+            let euclid_d = length(to_frag_d);
+            let z_view_d = max(dot(to_frag_d, globals.cam_fwd_ctrl.xyz), 0.0);
+            t_fog = eval_combined_height_fog(globals.camera_pos.z, in.world_pos.z, z_view_d, euclid_d).transmittance;
+        }
+        let mod_out = vec3<f32>(1.0) + (t_fog * t_fog) * min(c_mod - vec3<f32>(1.0), vec3<f32>(3.0));
+        return vec4<f32>(max(mod_out, vec3<f32>(0.0)), 1.0);
+    }
     var base_rgb = base.rgb;
     var out_alpha = base.a;
-    if (is_grafitto_decal) {
+    if (is_decal_spec && material.params.w > 0.5 && material.params.w < 1.5) {
+        let mode_id = i32(round(material.ext0.x));
+        if (mode_id == 4) {
+            base_rgb = texel.rgb * material.ext1.yzw;
+            out_alpha = clamp(texel.r * material.ext0.y, 0.0, 1.0);
+        } else if (mode_id == 5) {
+            base_rgb = vec3<f32>(material.ext0.z, material.ext0.w, material.ext1.x);
+            out_alpha = clamp(texel.r * material.ext0.y, 0.0, 1.0);
+        }
+    } else if (is_grafitto_decal) {
         // Allowlisted `Prop_Decals.DMat_GrafittoBurrito` inverse-luminance dark-ink graffiti decal
         // (`SANCTUARY_SCENE_IMPORT_GAPS.md` round 3: white-backed Modulate atlas converted to crisp
         // alpha-blended deep charcoal ink with tightened high-contrast edge ramp so sunlit walls do
@@ -1480,8 +1555,47 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         var spec_albedo = select(
             max(specular_texel * material.specular.rgb, vec3<f32>(0.0)),
             vec3<f32>(0.0),
-            is_unmapped_default_spec,
+            is_unmapped_default_spec || is_master_rocks || is_master_igloo_walls || is_master_world_colorize,
         );
+        // Exact BL2 `Master_World` 3-zone stacked `p_Masks` colorizer (`basepass_fog_sky_spec.md` §2.2.4).
+        if (is_master_world_colorize && material.ext2.w > 0.5) {
+            let w_hi = clamp(mw_mask_top.r * material.ext0.w, 0.0, 1.0);
+            let w_sh = clamp(mw_mask_top.g * material.ext1.w, 0.0, 1.0);
+            let z_a = mix(mix(material.ext0.rgb, material.ext1.rgb, w_hi), material.ext2.rgb, w_sh);
+            let z_b = mix(mix(material.ext3.rgb, material.ext4.rgb, w_hi), material.ext5.rgb, w_sh);
+            let z_c = mix(mix(material.ext6.rgb, material.ext7.rgb, w_hi), material.ext8.rgb, w_sh);
+            let t1 = mix(vec3<f32>(1.0), z_a, clamp(mw_mask_bot.r, 0.0, 1.0));
+            let t2 = mix(t1, z_b, clamp(mw_mask_bot.g, 0.0, 1.0));
+            let t3 = mix(t2, z_c, clamp(mw_mask_bot.b, 0.0, 1.0));
+            base_rgb = base_rgb * t3;
+        }
+        // Exact BL2 `Master_IglooWalls` (`3.0 * IceBlocks_Dif * Snow_Dif(uv * scale) * p_DiffuseColor`; §2.3).
+        if (is_master_igloo_walls) {
+            let igloo_snow = select(vec3<f32>(1.0), igloo_snow_tex, material.ext0.w > 0.5);
+            base_rgb = (material.ext0.z * texel.rgb) * igloo_snow * material.ext1.rgb;
+        }
+        // Exact BL2 `Master_Rocks` sharp upward snow-cap with world-XY planar UVs & triangle-wave noise (§2.1).
+        if (is_master_rocks && material.ext1.w > 0.5) {
+            let d_up = clamp(shaded_n.z * material.ext2.z, 0.0, 1.0);
+            let m_base = select(0.0, clamp(pow(max(d_up, 1e-6), material.ext0.z) * material.ext0.w, 0.0, 1.0), d_up > 1e-6);
+            let b_edge = 1.0 - abs(2.0 * m_base - 1.0);
+            var n_val = 0.5;
+            if (material.ext5.z > 0.5) {
+                let ch = i32(round(material.ext2.w));
+                if (ch == 0) {
+                    n_val = rocks_noise_tex.r;
+                } else if (ch == 1) {
+                    n_val = rocks_noise_tex.g;
+                } else if (ch == 3) {
+                    n_val = rocks_noise_tex.a;
+                } else {
+                    n_val = rocks_noise_tex.b;
+                }
+            }
+            let m_snow = clamp(m_base + b_edge * (n_val * material.ext3.x + material.ext3.y), 0.0, 1.0);
+            let c_snow = select(material.ext1.rgb, rocks_snow_tex * material.ext1.rgb, material.ext5.y > 0.5);
+            base_rgb = mix(base_rgb, c_snow, m_snow);
+        }
         // Compiled `Prop_Glacier.Materials.Mat_FrozenLake` shader (`is_frozen_lake` on non-sky):
         // World-space multi-octave XY tiling (main 360 uu + rotated 145 uu detail) for deep parallax R
         // layer, top RGB layer, and world-tiled `Prop_Skybox.MoveMe.Ice_Nrm` normal perturbation,
@@ -1633,7 +1747,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             );
             let snow_rgb = data_texel.rgb * material.color.rgb;
             base_rgb = mix(base_rgb, snow_rgb, rock_snow_mask);
-        } else if (material.snow.w > 0.0) {
+        } else if (material.snow.w > 0.0 && !is_master_rocks && !is_master_igloo_walls) {
             // World-up snow top-coating driven by cooked sw_EnableSnowOnTop / glacier snow-cap metadata
             // (zero effect when material.snow.w <= 0.0; UNVERIFIED host visual approximation).
             let snow_cov = clamp(material.snow.w, 0.0, 2.0);
@@ -1666,7 +1780,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         let v_ts_lm = view_to_tangent_space(unit, view_dir, dp1, dp2, duv1, duv2);
 
         let has_lm = in.l2.w > 0.5;
-        let sun_occluded = in.l3.w > 2.5;
+        let sun_occluded = in.l3.w > 2.5 && in.l3.w < 3.5;
         // Exact compiled D3D9 quadratic SkyLight hemisphere (`basepass_fog_sky_spec.md` §1.4)
         // on lightmapped world geometry using raw cooked SkyLight; linear hemisphere for unlightmapped
         // movers/dynamic fallback (`LightMode::None`).
@@ -1709,9 +1823,14 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             indirect = l_diff_lm + sky_hemi_lm;
         }
 
-        // Exact BL2 ShadowMap2D SDF decode: pow(saturate((d + P_x) * P_y), P_z) (`basepass_fog_sky_spec.md` §1.5).
+        // Exact BL2 ShadowMap2D SDF decode: pow(saturate((d + P_x) * P_y), P_z),
+        // non-SDF Factor ShadowMap2D, and per-vertex ShadowMap1D (`basepass_fog_sky_spec.md` §1.5).
         var visible = 1.0;
-        if (sun_occluded) {
+        if (in.l3.w > 3.5) {
+            if (in.shadow_1d.y > 0.5) {
+                visible = clamp(in.shadow_1d.x, 0.0, 1.0);
+            }
+        } else if (sun_occluded) {
             visible = 0.0;
         } else if (in.l3.w > 1.5) {
             let p_x = globals.sdf_sky_ctrl.x;
@@ -1906,6 +2025,7 @@ fn instance_bytes(i: &Instance, light: bool, shadow: bool, out: &mut Vec<u8>) {
         _ => 0.0f32,
     };
     let shadowed = match l.shadow {
+        ShadowMode::Vertex => 4.0,
         ShadowMode::Occluded => 3.0,
         ShadowMode::DistanceField if shadow => 2.0,
         ShadowMode::Factor if shadow => 1.0,
@@ -1992,23 +2112,41 @@ fn compute_daynight_lightmap_tint(sun_light: [f32; 3], sky_upper: [f32; 3]) -> (
     (tint, sky_twilight)
 }
 
+/// Packs vertex buffer 2 (`VERTEX_LIGHT_BYTES = 16` per vertex: `[s0_bgra, s1_bgra, override_bgra, flags_and_shadow1d]`)
+/// directly into `out` (whose length must equal `count * 16`).
+/// `flags_and_shadow1d` packs bit 0 = `has_vcolor`, bit 1 = `has_shadow_1d`, bits 16..31 = 16-bit `ShadowMap1D`.
+fn pack_vertex_light_stream_with_shadow_into(
+    samples: Option<&[[u8; 8]]>,
+    override_colors: Option<&[[u8; 4]]>,
+    shadow_1d: Option<&[f32]>,
+    out: &mut [u8],
+) {
+    for (i, dst) in out.chunks_exact_mut(VERTEX_LIGHT_BYTES as usize).enumerate() {
+        let s = samples.and_then(|arr| arr.get(i)).copied().unwrap_or([0u8; 8]);
+        let (ov, mut word) = match override_colors.and_then(|arr| arr.get(i)) {
+            Some(&bgra) => (bgra, 1u32),
+            None => ([255u8, 255, 255, 255], 0u32),
+        };
+        if let Some(&vis_raw) = shadow_1d.and_then(|arr| arr.get(i)) {
+            let vis = if vis_raw.is_finite() { vis_raw.clamp(0.0, 1.0) } else { 1.0 };
+            let q16 = (vis * 65535.0).round() as u32;
+            word |= 2u32 | (q16 << 16);
+        }
+        dst[0..8].copy_from_slice(&s);
+        dst[8..12].copy_from_slice(&ov);
+        dst[12..16].copy_from_slice(&word.to_le_bytes());
+    }
+}
+
 /// Packs vertex buffer 2 (`VERTEX_LIGHT_BYTES = 16` per vertex: `[s0_bgra, s1_bgra, override_bgra, has_vcolor]`)
 /// directly into `out` (whose length must equal `count * 16`).
+#[cfg(test)]
 fn pack_vertex_light_stream_into(
     samples: Option<&[[u8; 8]]>,
     override_colors: Option<&[[u8; 4]]>,
     out: &mut [u8],
 ) {
-    for (i, dst) in out.chunks_exact_mut(VERTEX_LIGHT_BYTES as usize).enumerate() {
-        let s = samples.and_then(|arr| arr.get(i)).copied().unwrap_or([0u8; 8]);
-        let (ov, flag) = match override_colors.and_then(|arr| arr.get(i)) {
-            Some(&bgra) => (bgra, 1u32),
-            None => ([255u8, 255, 255, 255], 0u32),
-        };
-        dst[0..8].copy_from_slice(&s);
-        dst[8..12].copy_from_slice(&ov);
-        dst[12..16].copy_from_slice(&flag.to_le_bytes());
-    }
+    pack_vertex_light_stream_with_shadow_into(samples, override_colors, None, out);
 }
 
 /// Packs vertex buffer 2 (`VERTEX_LIGHT_BYTES = 16` per vertex: `[s0_bgra, s1_bgra, override_bgra, has_vcolor]`)
@@ -4064,6 +4202,16 @@ impl Lighting {
         self
     }
 
+    /// Returns a copy of this lighting preset with cooked `LightmassSettings` SDF `ShadowMap2D`
+    /// decode parameters (`SdfShadowParameters` from `lightmap.rs`) applied.
+    pub fn with_sdf_shadow_params(mut self, sdf: crate::lightmap::SdfShadowParameters) -> Lighting {
+        let [px, py, pz] = [sdf.p_x, sdf.p_y, sdf.shadow_exponent];
+        if px.is_finite() && py.is_finite() && pz.is_finite() {
+            self.fog.sdf_shadow_params = [px, py, pz];
+        }
+        self
+    }
+
     /// Converts this lighting + fog preset into [`TerrainLightingUniform`] so terrain matches static meshes.
     pub fn to_terrain_uniform(&self) -> TerrainLightingUniform {
         let fog = self.fog.sanitized();
@@ -4392,9 +4540,17 @@ impl Pass {
 }
 
 /// Bytes of one material uniform: colour/tint, parameters, sky inputs, flags (incl. normal & rim strength),
-/// emissive colour (+ has_specular_map), specular colour + power, and world-up snow top-coating
-/// (7 x vec4 = 112 bytes, 16-byte aligned).
-const MATERIAL_BYTES: u64 = 112;
+/// emissive colour (+ has_specular_map), specular colour + power, world-up snow top-coating, and 10 extended
+/// W8-4 master-material/decal `vec4<f32>` rows (17 x vec4 = 272 bytes, 16-byte aligned).
+const MATERIAL_BYTES: u64 = 272;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ExtraTexAvailability {
+    has_mw_masks: bool,
+    has_rocks_snow: bool,
+    has_rocks_noise: bool,
+    has_igloo_snow: bool,
+}
 
 /// A slot's uniform (the shader's `Material`).
 fn material_bytes(
@@ -4404,7 +4560,15 @@ fn material_bytes(
     emissive_color: [f32; 3],
     has_specular_map: bool,
 ) -> Vec<u8> {
-    material_bytes_with_sky_time_of_day(slot, pass, normal_strength, emissive_color, has_specular_map, None)
+    material_bytes_with_extras(
+        slot,
+        pass,
+        normal_strength,
+        emissive_color,
+        has_specular_map,
+        None,
+        ExtraTexAvailability::default(),
+    )
 }
 
 /// Whether `slot_path` identifies `Master_ArauraBorealis` / `Mat_Aurora` 3D sky aurora ribbons.
@@ -4423,6 +4587,26 @@ fn material_bytes_with_sky_time_of_day(
     emissive_color: [f32; 3],
     has_specular_map: bool,
     sky_time_of_day: Option<f32>,
+) -> Vec<u8> {
+    material_bytes_with_extras(
+        slot,
+        pass,
+        normal_strength,
+        emissive_color,
+        has_specular_map,
+        sky_time_of_day,
+        ExtraTexAvailability::default(),
+    )
+}
+
+fn material_bytes_with_extras(
+    slot: Option<&MaterialSlot>,
+    pass: Pass,
+    normal_strength: f32,
+    emissive_color: [f32; 3],
+    has_specular_map: bool,
+    sky_time_of_day: Option<f32>,
+    extras_tex: ExtraTexAvailability,
 ) -> Vec<u8> {
     let mut v = [0f32; (MATERIAL_BYTES / 4) as usize];
     // Constant colour for untextured constant slots; otherwise diffuse_tint multiplier (avoiding double-tinting).
@@ -4467,6 +4651,134 @@ fn material_bytes_with_sky_time_of_day(
             );
             if is_borealis_aurora_slot(&s.path) {
                 mat_flags |= MATERIAL_FLAG_BOREALIS_AURORA;
+            }
+            if let Some(extra) = s.extra.as_deref() {
+                if let Some(decal) = extra.decal_spec {
+                    mat_flags |= MATERIAL_FLAG_DECAL_SPEC;
+                    // Clear legacy charcoal-alpha grafitto bit so exact BLEND_Modulate / BLEND_Translucent
+                    // DecalMaterialSpec takes precedence cleanly.
+                    mat_flags &= !16u32;
+                    match decal.channel_mode {
+                        crate::draw::DecalChannelMode::Rgb => {
+                            v[28] = 0.0;
+                        }
+                        crate::draw::DecalChannelMode::BlueChannel => {
+                            v[28] = 1.0;
+                        }
+                        crate::draw::DecalChannelMode::GreenChannelNeutralLerp { neutral_lerp } => {
+                            v[28] = 2.0;
+                            v[30] = neutral_lerp[0];
+                            v[31] = neutral_lerp[1];
+                            v[32] = neutral_lerp[2];
+                        }
+                        crate::draw::DecalChannelMode::RgbPlusBrightness { brightness } => {
+                            v[28] = 3.0;
+                            v[29] = if brightness.is_finite() { brightness } else { 0.2 };
+                        }
+                        crate::draw::DecalChannelMode::TranslucentRedAlpha {
+                            diffuse_scale,
+                            alpha_scale,
+                        } => {
+                            v[28] = 4.0;
+                            v[29] = if alpha_scale.is_finite() { alpha_scale } else { 1.0 };
+                            v[33] = diffuse_scale[0];
+                            v[34] = diffuse_scale[1];
+                            v[35] = diffuse_scale[2];
+                        }
+                        crate::draw::DecalChannelMode::TranslucentConstantRedAlpha {
+                            constant_diffuse,
+                            alpha_scale,
+                        } => {
+                            v[28] = 5.0;
+                            v[29] = if alpha_scale.is_finite() { alpha_scale } else { 1.0 };
+                            v[30] = constant_diffuse[0];
+                            v[31] = constant_diffuse[1];
+                            v[32] = constant_diffuse[2];
+                        }
+                    }
+                } else if let Some(igloo) = &extra.master_igloo_walls {
+                    mat_flags |= MATERIAL_FLAG_MASTER_IGLOO_WALLS;
+                    v[28] = igloo.diffuse_uv_scale[0];
+                    v[29] = igloo.diffuse_uv_scale[1];
+                    v[30] = igloo.diffuse_multiplier;
+                    v[31] = if extras_tex.has_igloo_snow { 1.0 } else { 0.0 };
+                    v[32] = igloo.diffuse_color[0];
+                    v[33] = igloo.diffuse_color[1];
+                    v[34] = igloo.diffuse_color[2];
+                    v[35] = if igloo.has_internal_glow { 1.0 } else { 0.0 };
+                    v[36] = igloo.internal_glow_color[0];
+                    v[37] = igloo.internal_glow_color[1];
+                    v[38] = igloo.internal_glow_color[2];
+                    v[39] = igloo.internal_glow_radius_scale;
+                } else if let Some(rocks) = &extra.master_rocks {
+                    mat_flags |= MATERIAL_FLAG_MASTER_ROCKS;
+                    v[28] = rocks.snow_uv_scale * crate::material::MASTER_ROCKS_SNOW_UV_BASE_SCALE;
+                    v[29] = rocks.snow_noise_uv_scale * crate::material::MASTER_ROCKS_NOISE_UV_BASE_SCALE;
+                    v[30] = rocks.slope_exponent;
+                    v[31] = rocks.slope_scale;
+                    v[32] = rocks.snow_color[0];
+                    v[33] = rocks.snow_color[1];
+                    v[34] = rocks.snow_color[2];
+                    v[35] = if rocks.enable_snow_on_top { 1.0 } else { 0.0 };
+                    v[36] = rocks.snow_amount[0];
+                    v[37] = rocks.snow_amount[1];
+                    v[38] = rocks.snow_amount[2];
+                    v[39] = if rocks.noise_channel.r {
+                        0.0
+                    } else if rocks.noise_channel.g {
+                        1.0
+                    } else if rocks.noise_channel.a {
+                        3.0
+                    } else {
+                        2.0
+                    };
+                    v[40] = rocks.snow_noise_mod[0];
+                    v[41] = rocks.snow_noise_mod[1];
+                    v[42] = rocks.diff_uv_mod[0];
+                    v[43] = rocks.diff_uv_mod[1];
+                    v[44] = rocks.normal_uv_mod[0];
+                    v[45] = rocks.normal_uv_mod[1];
+                    v[46] = rocks.normal_mod[0];
+                    v[47] = rocks.normal_mod[1];
+                    v[48] = rocks.normal_mod[2];
+                    v[49] = if extras_tex.has_rocks_snow { 1.0 } else { 0.0 };
+                    v[50] = if extras_tex.has_rocks_noise { 1.0 } else { 0.0 };
+                    v[51] = if rocks.enable_height_fade { 1.0 } else { 0.0 };
+                    v[52] = rocks.fade_width;
+                    v[53] = rocks.fade_height;
+                } else if let Some(mw) = &extra.master_world_colorize {
+                    mat_flags |= MATERIAL_FLAG_MASTER_WORLD_COLORIZE;
+                    v[28] = mw.midtone_a[0];
+                    v[29] = mw.midtone_a[1];
+                    v[30] = mw.midtone_a[2];
+                    v[31] = mw.highlights_intensity;
+                    v[32] = mw.hilight_a[0];
+                    v[33] = mw.hilight_a[1];
+                    v[34] = mw.hilight_a[2];
+                    v[35] = mw.shadows_intensity;
+                    v[36] = mw.shadow_a[0];
+                    v[37] = mw.shadow_a[1];
+                    v[38] = mw.shadow_a[2];
+                    v[39] = if extras_tex.has_mw_masks { 1.0 } else { 0.0 };
+                    v[40] = mw.midtone_b[0];
+                    v[41] = mw.midtone_b[1];
+                    v[42] = mw.midtone_b[2];
+                    v[44] = mw.hilight_b[0];
+                    v[45] = mw.hilight_b[1];
+                    v[46] = mw.hilight_b[2];
+                    v[48] = mw.shadow_b[0];
+                    v[49] = mw.shadow_b[1];
+                    v[50] = mw.shadow_b[2];
+                    v[52] = mw.midtone_c[0];
+                    v[53] = mw.midtone_c[1];
+                    v[54] = mw.midtone_c[2];
+                    v[56] = mw.hilight_c[0];
+                    v[57] = mw.hilight_c[1];
+                    v[58] = mw.hilight_c[2];
+                    v[60] = mw.shadow_c[0];
+                    v[61] = mw.shadow_c[1];
+                    v[62] = mw.shadow_c[2];
+                }
             }
             v[13] = mat_flags as f32;
         }
@@ -6634,6 +6946,7 @@ where
 struct GpuBatch {
     key: BatchKey,
     pass: Pass,
+    is_decal: bool,
     first_index: u32,
     index_count: u32,
     instance_offset: u64,
@@ -6782,6 +7095,8 @@ pub struct SceneRenderer {
     shadow_map_dim: u32,
     shadow_strength: f32,
     debug_pass_mode: DebugPassMode,
+    decals_enabled: bool,
+    terrain_shadow_bound: bool,
     has_borealis_mesh: bool,
     edge_apply_world_uniform: wgpu::Buffer,
     edge_apply_fg_uniform: wgpu::Buffer,
@@ -6982,7 +7297,8 @@ impl SceneRenderer {
                 .samples
                 .as_deref()
                 .map_or(0, |s| s.len())
-                .max(l.override_colors.as_deref().map_or(0, |c| c.len()));
+                .max(l.override_colors.as_deref().map_or(0, |c| c.len()))
+                .max(l.shadow_1d.as_deref().map_or(0, |s| s.len()));
             let bytes = (count as u64)
                 .checked_mul(VERTEX_LIGHT_BYTES)
                 .ok_or("vertex light buffer size overflows")?;
@@ -7261,7 +7577,7 @@ impl SceneRenderer {
                 );
                 let clouds = resolve_tex(
                     &sky.clouds,
-                    false,
+                    true,
                     false,
                     &mut upload,
                     &mut finished_views,
@@ -7466,20 +7782,105 @@ impl SceneRenderer {
                 &slot.path,
                 effective_emissive_color,
             );
-            let params = material_bytes(
+            // Resolve optional W8-4 master-material secondary textures (`p_Masks` for Master_World
+            // sw_Colorize, `p_SnowDiffuse` + `WaterHqNoise_Gray` for Master_Rocks, `Snow_Dif` for
+            // Master_IglooWalls) without inflating `upload.textures_failed` if absent in synthetic scenes.
+            let mut extras_tex = ExtraTexAvailability::default();
+            let mut extra_data_ref: Option<TexRef> = None;
+            let mut extra_spec_ref: Option<TexRef> = None;
+            if let Some(extra) = slot.extra.as_deref() {
+                if let Some(igloo) = &extra.master_igloo_walls {
+                    if let Some(snow_path) = igloo.snow_detail_diffuse.as_deref() {
+                        let prev_failed = upload.textures_failed;
+                        if let Some(id) = resolve_tex(
+                            snow_path,
+                            true,
+                            false,
+                            &mut upload,
+                            &mut finished_views,
+                            &mut pending_batch,
+                            &mut pending_batch_bytes,
+                        ) {
+                            extra_data_ref = Some(TexRef::Uploaded(id));
+                            extras_tex.has_igloo_snow = true;
+                        } else {
+                            upload.textures_failed = prev_failed;
+                        }
+                    }
+                } else if let Some(rocks) = &extra.master_rocks {
+                    if rocks.enable_snow_on_top {
+                        if let Some(snow_path) = rocks.snow_diffuse_texture.as_deref() {
+                            let prev_failed = upload.textures_failed;
+                            if let Some(id) = resolve_tex(
+                                snow_path,
+                                true,
+                                false,
+                                &mut upload,
+                                &mut finished_views,
+                                &mut pending_batch,
+                                &mut pending_batch_bytes,
+                            ) {
+                                extra_data_ref = Some(TexRef::Uploaded(id));
+                                extras_tex.has_rocks_snow = true;
+                            } else {
+                                upload.textures_failed = prev_failed;
+                            }
+                        }
+                        if let Some(noise_path) = rocks.noise_texture.as_deref() {
+                            let prev_failed = upload.textures_failed;
+                            if let Some(id) = resolve_tex(
+                                noise_path,
+                                false,
+                                false,
+                                &mut upload,
+                                &mut finished_views,
+                                &mut pending_batch,
+                                &mut pending_batch_bytes,
+                            ) {
+                                extra_spec_ref = Some(TexRef::Uploaded(id));
+                                extras_tex.has_rocks_noise = true;
+                            } else {
+                                upload.textures_failed = prev_failed;
+                            }
+                        }
+                    }
+                } else if let Some(mw) = &extra.master_world_colorize
+                    && let Some(masks_path) = mw.masks_texture.as_deref()
+                {
+                    let prev_failed = upload.textures_failed;
+                    if let Some(id) = resolve_tex(
+                        masks_path,
+                        false,
+                        false,
+                        &mut upload,
+                        &mut finished_views,
+                        &mut pending_batch,
+                        &mut pending_batch_bytes,
+                    ) {
+                        extra_data_ref = Some(TexRef::Uploaded(id));
+                        extras_tex.has_mw_masks = true;
+                    } else {
+                        upload.textures_failed = prev_failed;
+                    }
+                }
+            }
+            let final_specular_ref = extra_spec_ref.unwrap_or(specular_ref);
+            let params = material_bytes_with_extras(
                 Some(slot),
                 pass,
                 normal_strength,
                 recalibrated_emissive,
                 has_specular_map,
+                None,
+                extras_tex,
             );
             if slot.constant.is_some() {
                 pending_slots.push(PendingMaterialSlot {
                     colour: TexRef::White,
-                    data: TexRef::Grey,
+                    data: extra_data_ref.unwrap_or(TexRef::Grey),
                     normal: normal_ref,
                     emissive: emissive_ref,
-                    specular: specular_ref,
+                    specular: final_specular_ref,
                     params,
                     check_translucent_opaque: None,
                     pre_skipped: false,
@@ -7489,10 +7890,10 @@ impl SceneRenderer {
             if slot.diffuse.is_empty() {
                 pending_slots.push(PendingMaterialSlot {
                     colour: TexRef::Grey,
-                    data: TexRef::Grey,
+                    data: extra_data_ref.unwrap_or(TexRef::Grey),
                     normal: normal_ref,
                     emissive: emissive_ref,
-                    specular: specular_ref,
+                    specular: final_specular_ref,
                     params,
                     check_translucent_opaque: None,
                     pre_skipped: false,
@@ -7589,16 +7990,18 @@ impl SceneRenderer {
                         }
                         caustic_id.map_or(TexRef::WhiteLinear, TexRef::Uploaded)
                     } else {
-                        TexRef::Grey
+                        extra_data_ref.unwrap_or(TexRef::Grey)
                     };
-                    let check_translucent_opaque =
-                        (pass == Pass::Translucent && !is_grafitto_decal).then_some(colour_id);
+                    let check_translucent_opaque = (pass == Pass::Translucent
+                        && !is_grafitto_decal
+                        && slot.extra.as_deref().is_none_or(|e| e.decal_spec.is_none()))
+                    .then_some(colour_id);
                     pending_slots.push(PendingMaterialSlot {
                         colour: TexRef::Uploaded(colour_id),
                         data: data_ref,
                         normal: normal_ref,
                         emissive: emissive_ref,
-                        specular: specular_ref,
+                        specular: final_specular_ref,
                         params,
                         check_translucent_opaque,
                         pre_skipped: false,
@@ -7970,10 +8373,12 @@ impl SceneRenderer {
             } else {
                 Vec::new()
             };
+            let is_decal = slot.is_some_and(|s| s.extra.as_deref().is_some_and(|e| e.is_decal));
             batch_upload_info.insert(plan_batch_index, (instance_offset, light_ok, shadow_ok));
             batches.push(GpuBatch {
                 key: b.key,
                 pass,
+                is_decal,
                 first_index: range.first_index,
                 index_count: range.index_count,
                 instance_offset,
@@ -8111,9 +8516,10 @@ impl SceneRenderer {
                     .map(|c| {
                         pack_arena_chunk_parallel(c, |idx, dst| {
                             let l = &lightings_ref[idx];
-                            pack_vertex_light_stream_into(
+                            pack_vertex_light_stream_with_shadow_into(
                                 l.samples.as_deref(),
                                 l.override_colors.as_deref(),
+                                l.shadow_1d.as_deref(),
                                 dst,
                             );
                         })
@@ -8279,6 +8685,8 @@ impl SceneRenderer {
             shadow_map_dim,
             shadow_strength: DEFAULT_DIRECTIONAL_SHADOW_STRENGTH,
             debug_pass_mode: DebugPassMode::Final,
+            decals_enabled: true,
+            terrain_shadow_bound: false,
             has_borealis_mesh,
             edge_apply_world_uniform,
             edge_apply_fg_uniform,
@@ -8390,6 +8798,17 @@ impl SceneRenderer {
     /// Returns the currently active [`DebugPassMode`].
     pub fn debug_pass_mode(&self) -> DebugPassMode {
         self.debug_pass_mode
+    }
+
+    /// Enables or disables rendering of projected `DecalActor` / `DecalComponent` batches
+    /// (default `true`; set `false` for `ORACLE-LIVE-3` `ref_05_nodecals` isolation).
+    pub fn set_decals_enabled(&mut self, enabled: bool) {
+        self.decals_enabled = enabled;
+    }
+
+    /// Returns whether projected decal batches are currently enabled.
+    pub fn decals_enabled(&self) -> bool {
+        self.decals_enabled
     }
 
     /// Returns the built-in scene WGSL shader source (useful as a template for `--live-tune`
@@ -8952,6 +9371,7 @@ impl SceneRenderer {
     /// Attaches or detaches a [`TerrainRenderer`] drawn in the main opaque scene render pass.
     pub fn set_terrain(&mut self, terrain: Option<TerrainRenderer>) {
         self.terrain = terrain;
+        self.terrain_shadow_bound = false;
         if self.terrain.is_some() {
             let cache = self.light_cache.get_mut().unwrap_or_else(|e| e.into_inner());
             if cache.initialized {
@@ -9184,8 +9604,21 @@ impl SceneRenderer {
         F: FnOnce(&mut wgpu::CommandEncoder, &wgpu::TextureView) -> Option<wgpu::TextureView>,
     {
         let sky_tod = self.sky_time_of_day();
-        let (eff_lighting, raw_shadow_strength, shadow_bias, sky_tint_rgb) =
+        let (mut eff_lighting, raw_shadow_strength, shadow_bias, sky_tint_rgb) =
             self.effective_frame_lighting();
+        // Exact BL2 HDR BasePass scale: when rendering a real cooked scene (`raw_sky.is_some()`)
+        // through the HDR pipeline (`hdr_post_process()`), feed unscaled linear HDR radiance
+        // (`exposure = 1.0`, NOT legacy SDR `1 / peak`) and exact raw cooked `SkyLight` (NOT
+        // `calibrate_outdoor_gi_hemisphere` SDR inflation) into `UberPostProcess`
+        // (`Tonemapper_Customizable`, `Range = 14.0`, `Scale = 1.0..1.5`; `basepass_fog_sky_spec.md` §1.4,
+        // `ink_lut_hud_spec.md` §2.4).
+        if self.hdr_post_process()
+            && let Some((raw_u, raw_l)) = eff_lighting.fog.raw_sky
+        {
+            eff_lighting.exposure = 1.0;
+            eff_lighting.sky_upper = raw_u;
+            eff_lighting.sky_lower = raw_l;
+        }
         let pass_mode = self.debug_pass_mode;
         let run_dshadow = pass_mode != DebugPassMode::NoDShadowNoFogNoPost;
         let run_world_edge = self.ink_outlines() && pass_mode == DebugPassMode::Final;
@@ -9262,10 +9695,25 @@ impl SceneRenderer {
         );
         // Terrain and BSP render unfogged into HDR SceneColor so pre-fog EdgeApply inks them
         // cleanly and fullscreen HeightFog Pass 4 applies identical exact BL2 fog across all passes.
-        let unfogged_lighting = eff_lighting.with_fog(FogParams::disabled());
+        let mut unfogged_lighting = eff_lighting.with_fog(FogParams::disabled());
+        if let Some((raw_u, raw_l)) = eff_lighting.fog.raw_sky
+            && self.hdr_post_process()
+        {
+            unfogged_lighting.sky_upper = raw_u;
+            unfogged_lighting.sky_lower = raw_l;
+        }
         if let Some(terrain) = &mut self.terrain
             && terrain.mesh_count() > 0
         {
+            if !self.terrain_shadow_bound {
+                terrain.set_directional_shadow_map(
+                    device,
+                    &self.shadow_depth_view,
+                    &self.shared_resources.shadow_sampler,
+                );
+                self.terrain_shadow_bound = true;
+            }
+            terrain.update_directional_shadow(queue, &shadow_vp, shadow_params);
             let twilight = if eff_lighting.fog.sky_twilight_weight.is_finite() {
                 eff_lighting.fog.sky_twilight_weight.clamp(0.0, 1.0)
             } else {
@@ -9421,6 +9869,9 @@ impl SceneRenderer {
         self.blended_scratch.clear();
         if self.instances.is_some() {
             for (i, b) in self.batches.iter().enumerate() {
+                if !self.decals_enabled && b.is_decal {
+                    continue;
+                }
                 if b.pass.blended() {
                     if let Some((min, max)) = b.bounds
                         && !frustum.intersects_aabb(min, max)
@@ -9959,10 +10410,13 @@ impl SceneRenderer {
             fgpass.draw(0..3, 0..1);
         }
 
-        // Suppress duplicate post-tonemap ink in PostProcessPass (exact pre-fog EdgeApply already
-        // inked linear HDR SceneColor) and honor DebugPassMode::NoPost / NoFogNoPost / NoDShadowNoFogNoPost.
+        // Suppress duplicate post-tonemap ink in PostProcessPass via W8-1's `set_ink_applied_pre_fog`
+        // (exact pre-fog EdgeApply already inked linear HDR SceneColor) and honor DebugPassMode::NoPost
+        // / NoFogNoPost / NoDShadowNoFogNoPost.
         let prev_ink = self.postprocess.config().ink_strength;
         let prev_hdr = self.postprocess.config().hdr_enabled;
+        let prev_pre_fog = self.postprocess.ink_applied_pre_fog();
+        self.postprocess.set_ink_applied_pre_fog(run_world_edge);
         self.postprocess.config_mut().ink_strength = 0.0;
         self.postprocess.config_mut().hdr_enabled = run_uber_post;
         self.postprocess.encode_resolve_with_backdrop_and_vm_depth(
@@ -9976,6 +10430,7 @@ impl SceneRenderer {
             backdrop,
             vm_depth.as_ref(),
         );
+        self.postprocess.set_ink_applied_pre_fog(prev_pre_fog);
         self.postprocess.config_mut().ink_strength = prev_ink;
         self.postprocess.config_mut().hdr_enabled = prev_hdr;
     }
@@ -9992,6 +10447,12 @@ impl SceneRenderer {
         let (width, height) = size;
         let bgra = capture_order(self.format)
             .ok_or_else(|| format!("no capture conversion for {:?}", self.format))?;
+        let companion_fmt = crate::ui::non_srgb_companion_format(self.format);
+        let capture_view_formats: &[wgpu::TextureFormat] = if companion_fmt != self.format {
+            std::slice::from_ref(&companion_fmt)
+        } else {
+            &[]
+        };
         let target = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("capture"),
             size: wgpu::Extent3d {
@@ -10004,7 +10465,7 @@ impl SceneRenderer {
             dimension: wgpu::TextureDimension::D2,
             format: self.format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
+            view_formats: capture_view_formats,
         });
         let view = target.create_view(&Default::default());
         let row = u64::from(width) * 4;
@@ -10971,6 +11432,7 @@ mod perf_gpu_tests {
             specular_color: DEFAULT_DIELECTRIC_SPECULAR_COLOR,
             specular_power: DEFAULT_SPECULAR_POWER,
             snow_overlay: [0.0; 4],
+            extra: None,
         };
         let plan = DrawPlan {
             meshes: vec![tiny_mesh.clone(), huge_mesh.clone()],
@@ -11066,6 +11528,7 @@ mod perf_gpu_tests {
             specular_color: DEFAULT_DIELECTRIC_SPECULAR_COLOR,
             specular_power: DEFAULT_SPECULAR_POWER,
             snow_overlay: [0.0; 4],
+            extra: None,
         }
     }
 
@@ -11626,14 +12089,14 @@ mod perf_gpu_tests {
         assert!(SHADER.contains("out.s0 = select(vec3<f32>(0.0), pow(max(raw_s0, vec3<f32>(1e-6)), vec3<f32>(2.2)), raw_s0 > vec3<f32>(0.0));"));
         assert!(SHADER.contains("out.s1 = select(vec3<f32>(0.0), pow(max(raw_s1, vec3<f32>(1e-6)), vec3<f32>(2.2)), raw_s1 > vec3<f32>(0.0));"));
         assert!(SHADER.contains("out.vcolor = unpack4x8unorm(v.samples.z).zyxw;"));
-        assert!(SHADER.contains("out.vcolor_flag = f32(v.samples.w);"));
-        assert!(SHADER.contains("let sun_occluded = in.l3.w > 2.5;"));
+        assert!(SHADER.contains("out.vcolor_flag = f32(v.samples.w & 1u);"));
+        assert!(SHADER.contains("let sun_occluded = in.l3.w > 2.5 && in.l3.w < 3.5;"));
         assert!(SHADER.contains("l_diff_lm = (e0 + e1 * globals.lightmap_tint.rgb) * lm_normal_weight;"));
         assert!(SHADER.contains("indirect = l_diff_lm + sky_hemi_lm;"));
         assert!(SHADER.contains("let crack_contrast = clamp((ice_deep_r - 0.082) * 5.2 + 0.082, 0.008, 0.36);"));
         assert!(SHADER.contains("textureSampleGrad(normal_map, colour_sampler, uv_main, dw1_main, dw2_main)"));
         assert!(SHADER.contains("frozen_lake_frost_detail(w_pos_xy)"));
-        assert!(SHADER.contains("if (sun_occluded) {\n            visible = 0.0;"));
+        assert!(SHADER.contains("else if (sun_occluded) {\n            visible = 0.0;"));
 
         // 2. Mathematical parity check: fire-lit FLightMap1D ice slab (c0 only, c1 = 0) stays 100% warm
         //    automatically under cool twilight lightmap_tint without lm_warmth heuristics.
@@ -11852,6 +12315,7 @@ mod perf_gpu_tests {
                 },
                 shadow: None,
                 override_colors: None,
+                shadow_1d: None,
             };
             let mut mat = constant_slot("Synth.White", [1.0, 1.0, 1.0], Blend::Opaque);
             mat.diffuse = vec![DiffuseCandidate {
@@ -12031,6 +12495,7 @@ mod perf_gpu_tests {
                 shadow: None,
                 samples: None,
                 override_colors: Some(override_colors),
+                shadow_1d: None,
             };
             let pond_plan = DrawPlan {
                 meshes: vec![pond_quad.clone()],
@@ -12366,6 +12831,7 @@ mod perf_gpu_tests {
                 shadow: None,
                 samples: Some(vec![[20, 100, 210, 0, 0, 0, 0, 0]; 4]),
                 override_colors: None,
+                shadow_1d: None,
             };
             let mut mat = constant_slot("Synth.WallWhite", [1.0, 1.0, 1.0], Blend::Opaque);
             mat.diffuse = vec![DiffuseCandidate {
@@ -12505,6 +12971,7 @@ mod perf_gpu_tests {
                 shadow: None,
                 samples: None,
                 override_colors: Some(vec![[80, 128, 0, 255]; 4]),
+                shadow_1d: None,
             }],
             batches: vec![Batch {
                 key: BatchKey {
@@ -12762,6 +13229,7 @@ mod perf_gpu_tests {
                     shadow: None,
                     samples: None,
                     override_colors: Some(vec![[40, 128, 0, 255]; 4]),
+                    shadow_1d: None,
                 }],
                 batches: vec![Batch {
                     key: BatchKey {
@@ -12946,6 +13414,7 @@ mod perf_gpu_tests {
                 shadow: None,
                 samples: Some(vec![[255, 255, 255, 0, 255, 255, 255, 0]; 4]),
                 override_colors: None,
+                shadow_1d: None,
             };
             let mut mat = constant_slot("Synth.WallMat", [1.0, 1.0, 1.0], Blend::Opaque);
             mat.diffuse = vec![DiffuseCandidate {
@@ -13100,6 +13569,7 @@ mod perf_gpu_tests {
                 shadow: None,
                 samples: Some(vec![[255, 255, 255, 0, 255, 255, 255, 0]; 4]),
                 override_colors: None,
+                shadow_1d: None,
             };
             let mut mat = constant_slot("Synth.FogWallMat", [1.0, 1.0, 1.0], Blend::Opaque);
             mat.diffuse = vec![DiffuseCandidate {
@@ -13286,6 +13756,7 @@ mod perf_gpu_tests {
                 shadow: None,
                 samples: Some(vec![[255, 255, 255, 0, 255, 255, 255, 0]; 4]),
                 override_colors: None,
+                shadow_1d: None,
             };
             let mut mat = constant_slot("Synth.IndoorWall", [1.0, 1.0, 1.0], Blend::Opaque);
             mat.constant = None;
@@ -13593,6 +14064,7 @@ mod perf_gpu_tests {
                         shadow: None,
                         samples: None,
                         override_colors: Some(c.clone()),
+                        shadow_1d: None,
                     }]
                 })
                 .unwrap_or_default();
@@ -14589,6 +15061,7 @@ mod perf_gpu_tests {
                 specular_color: DEFAULT_DIELECTRIC_SPECULAR_COLOR,
                 specular_power: DEFAULT_SPECULAR_POWER,
                 snow_overlay: [0.0; 4],
+                extra: None,
             }],
             lightings: Vec::new(),
             batches: vec![Batch {
@@ -14892,6 +15365,7 @@ mod perf_gpu_tests {
                 specular_color: DEFAULT_DIELECTRIC_SPECULAR_COLOR,
                 specular_power: DEFAULT_SPECULAR_POWER,
                 snow_overlay: [0.0; 4],
+                extra: None,
             }],
             lightings: Vec::new(),
             batches: Vec::new(),
@@ -15443,6 +15917,7 @@ mod perf_gpu_tests {
                 shadow: None,
                 samples: None,
                 override_colors: None,
+                shadow_1d: None,
             }],
             batches: vec![Batch {
                 key: BatchKey { mesh: 0, section: 0, material: Some(0), lighting: Some(0), two_sided: true, mirrored: false },

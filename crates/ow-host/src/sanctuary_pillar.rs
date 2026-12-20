@@ -276,6 +276,7 @@ impl SanctuaryPillar {
                 specular_color: crate::material::DEFAULT_DIELECTRIC_SPECULAR_COLOR,
                 specular_power: crate::material::DEFAULT_SPECULAR_POWER,
                 snow_overlay: [0.0; 4],
+                extra: None,
             });
         }
 
@@ -1152,6 +1153,7 @@ impl SkeletalPropMaterialSpec {
             specular_color: crate::material::DEFAULT_DIELECTRIC_SPECULAR_COLOR,
             specular_power: crate::material::DEFAULT_SPECULAR_POWER,
             snow_overlay: [0.0; 4],
+            extra: None,
         }
     }
 }

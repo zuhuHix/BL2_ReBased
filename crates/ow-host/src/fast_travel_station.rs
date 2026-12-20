@@ -1566,6 +1566,7 @@ impl FastTravelStationsState {
                 specular_color: crate::material::DEFAULT_DIELECTRIC_SPECULAR_COLOR,
                 specular_power: crate::material::DEFAULT_SPECULAR_POWER,
                 snow_overlay: [0.0; 4],
+                extra: None,
             });
 
             let cp_slot_id = if has_checkpoints
@@ -1593,6 +1594,7 @@ impl FastTravelStationsState {
                     specular_color: crate::material::DEFAULT_DIELECTRIC_SPECULAR_COLOR,
                     specular_power: crate::material::DEFAULT_SPECULAR_POWER,
                     snow_overlay: [0.0; 4],
+                    extra: None,
                 });
                 id
             } else {
@@ -7647,6 +7649,7 @@ fn translucent_holo_slot(
         specular_color: [0.0; 3],
         specular_power: crate::material::DEFAULT_SPECULAR_POWER,
         snow_overlay: [0.0; 4],
+        extra: None,
     }
 }
 
