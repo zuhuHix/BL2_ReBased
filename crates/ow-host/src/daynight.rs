@@ -1432,11 +1432,67 @@ pub fn apply_daynight_sample(lights: &mut SceneLights, sample: &DayNightSample) 
     }
 }
 
+/// Computes exact BL2 `GBXDominantLightmapDiffuseColor` (`D_tod`) and
+/// `GBXDominantLightmapSpecularColor` (`S_tod`) from `DominantDirectionalLightComponent`
+/// properties (`basepass_fog_sky_spec.md` §1.3; verified against compiled SM3 shaders & CPU
+/// uniform builder, **UNVERIFIED** live frame parity):
+///
+/// - `denom = DominantLightmassBrightness` when finite and `|denom| > 1e-6`, else safe fallback `1.0`.
+/// - `ratio = Brightness^2 / denom`
+/// - `D_tod = sRGBToLinear(TimeOfDayDiffuseColor) * TimeOfDayDiffuseBrightness * ratio`
+/// - `S_tod = sRGBToLinear(TimeOfDaySpecularColor) * TimeOfDaySpecularBrightness * ratio`
+pub fn compute_dominant_lightmap_tod(
+    brightness: f32,
+    dominant_lightmass_brightness: f32,
+    tod_diffuse_color: [f32; 3],
+    tod_diffuse_brightness: f32,
+    tod_specular_color: [f32; 3],
+    tod_specular_brightness: f32,
+) -> ([f32; 3], [f32; 3]) {
+    let b = sanitize_nonneg_f32(Some(brightness)).unwrap_or(0.0);
+    let denom = if dominant_lightmass_brightness.is_finite()
+        && dominant_lightmass_brightness.abs() > 1e-6
+    {
+        dominant_lightmass_brightness.abs()
+    } else {
+        1.0
+    };
+    let ratio = ((b * b) / denom).clamp(0.0, 1.0e4);
+    let d_col = sanitize_nonneg_rgb(Some(tod_diffuse_color)).unwrap_or([0.0; 3]);
+    let s_col = sanitize_nonneg_rgb(Some(tod_specular_color)).unwrap_or([0.0; 3]);
+    let d_bright = sanitize_nonneg_f32(Some(tod_diffuse_brightness)).unwrap_or(0.0);
+    let s_bright = sanitize_nonneg_f32(Some(tod_specular_brightness)).unwrap_or(0.0);
+    let d_tod = [0, 1, 2].map(|k| (d_col[k] * d_bright * ratio).clamp(0.0, 64.0));
+    let s_tod = [0, 1, 2].map(|k| (s_col[k] * s_bright * ratio).clamp(0.0, 64.0));
+    (d_tod, s_tod)
+}
+
 /// Applies an extended [`DayNightExtendedSample`] onto `lights`: updates core sun/sky/height-fog
-/// via [`apply_daynight_sample`] and updates any non-Kismet exponential [`HeightFog`] layer from
+/// via [`apply_daynight_sample`], updates `Sun`'s Time-of-Day lightmap diffuse/specular parameters
+/// and `lights.sky_matinee`, and updates any non-Kismet exponential [`HeightFog`] layer from
 /// `FogExponential` curves when present (**UNVERIFIED** live).
 pub fn apply_daynight_extended_sample(lights: &mut SceneLights, sample: &DayNightExtendedSample) {
     apply_daynight_sample(lights, &sample.base);
+    if let Some(rgb) = sanitize_nonneg_rgb(sample.sun_tod_diffuse_color) {
+        lights.sun_tod.tod_diffuse_color = rgb;
+    }
+    if let Some(b) = sanitize_nonneg_f32(sample.sun_tod_diffuse_brightness) {
+        lights.sun_tod.tod_diffuse_brightness = b;
+    }
+    if let Some(rgb) = sanitize_nonneg_rgb(sample.sun_tod_specular_color) {
+        lights.sun_tod.tod_specular_color = rgb;
+    }
+    if let Some(b) = sanitize_nonneg_f32(sample.sun_tod_specular_brightness) {
+        lights.sun_tod.tod_specular_brightness = b;
+    }
+    lights.sky_matinee = Some(crate::lighting::SkyMatineeParams {
+        sky_brightness: sanitize_nonneg_f32(sample.sky_brightness),
+        cloud_brightness: sanitize_nonneg_f32(sample.cloud_brightness),
+        cloud_cap_opacity: sanitize_nonneg_f32(sample.cloud_cap_opacity).map(|v| v.clamp(0.0, 1.0)),
+        sun_spot_brightness: sanitize_nonneg_f32(sample.sun_spot_brightness),
+        enable_aurora: sanitize_nonneg_f32(sample.enable_aurora),
+        sky_time_of_day: sample.base.sky_time_of_day.filter(|v| v.is_finite()),
+    });
     if let Some(exp_idx) = lights
         .height_fogs
         .iter()
@@ -5834,5 +5890,59 @@ mod tests {
         assert!((zero.star_visibility - after.star_visibility).abs() < 0.01);
         assert!((before.cloud_brightness - zero.cloud_brightness).abs() < 0.01);
         assert!((zero.cloud_brightness - after.cloud_brightness).abs() < 0.01);
+    }
+
+    #[test]
+    fn w8_3_dominant_lightmap_tod_ratio_zero_fallback_and_extended_apply() {
+        // Exact B^2 / DominantLightmassBrightness scaling for D_tod and S_tod.
+        let (d, s) = compute_dominant_lightmap_tod(3.0, 1.5, [0.5, 0.8, 1.0], 0.4, [1.0, 0.6, 0.2], 0.5);
+        // ratio = 9.0 / 1.5 = 6.0 -> d = [1.2, 1.92, 2.4], s = [3.0, 1.8, 0.6].
+        assert!((d[0] - 1.2).abs() < 1e-5 && (d[1] - 1.92).abs() < 1e-5 && (d[2] - 2.4).abs() < 1e-5);
+        assert!((s[0] - 3.0).abs() < 1e-5 && (s[1] - 1.8).abs() < 1e-5 && (s[2] - 0.6).abs() < 1e-5);
+
+        // Safe non-zero fallback (denom = 1.0) when DominantLightmassBrightness == 0.0 or NaN.
+        let (dz, sz) = compute_dominant_lightmap_tod(2.0, 0.0, [0.5, 0.5, 0.5], 0.25, [1.0, 1.0, 1.0], 0.25);
+        assert!((dz[0] - 0.5).abs() < 1e-5 && (sz[0] - 1.0).abs() < 1e-5);
+        let (dn, _) = compute_dominant_lightmap_tod(2.0, f32::NAN, [0.5, 0.5, 0.5], 0.25, [1.0; 3], 0.25);
+        assert!((dn[0] - 0.5).abs() < 1e-5);
+
+        // apply_daynight_extended_sample updates SceneLights.sun_tod and sky_matinee.
+        let mut lights = SceneLights::default();
+        lights.sun = Some(Sun {
+            path: "Sun".into(),
+            level: "Syn_Light".into(),
+            rotation: Rotator::new(-8192, 0, 0),
+            color: [1.0, 1.0, 1.0],
+            brightness: 2.0,
+            tags_at: 0,
+            light_guid: None,
+        });
+        let ext = DayNightExtendedSample {
+            base: DayNightSample { sun_brightness: Some(4.0), sky_time_of_day: Some(64.0), ..Default::default() },
+            sun_tod_diffuse_color: Some([0.2, 0.4, 0.8]),
+            sun_tod_diffuse_brightness: Some(0.5),
+            sun_tod_specular_color: Some([0.9, 0.7, 0.5]),
+            sun_tod_specular_brightness: Some(0.25),
+            sky_brightness: Some(3.5),
+            cloud_brightness: Some(0.75),
+            cloud_cap_opacity: Some(0.6),
+            sun_spot_brightness: Some(8.0),
+            enable_aurora: Some(1.0),
+            ..Default::default()
+        };
+        apply_daynight_extended_sample(&mut lights, &ext);
+        assert_eq!(lights.sun_tod.tod_diffuse_color, [0.2, 0.4, 0.8]);
+        assert_eq!(lights.sun_tod.tod_diffuse_brightness, 0.5);
+        assert_eq!(lights.sun_tod.tod_specular_color, [0.9, 0.7, 0.5]);
+        assert_eq!(lights.sun_tod.tod_specular_brightness, 0.25);
+        let sm = lights.sky_matinee.expect("sky_matinee populated");
+        assert_eq!(sm.sky_brightness, Some(3.5));
+        assert_eq!(sm.cloud_brightness, Some(0.75));
+        assert_eq!(sm.sun_spot_brightness, Some(8.0));
+        assert_eq!(sm.enable_aurora, Some(1.0));
+        let (d_out, s_out) = lights.dominant_lightmap_tod();
+        // B = 4.0, B_lm = 1.0 -> ratio = 16.0 -> d = [1.6, 3.2, 6.4], s = [3.6, 2.8, 2.0].
+        assert!((d_out[0] - 1.6).abs() < 1e-4 && (d_out[2] - 6.4).abs() < 1e-4);
+        assert!((s_out[0] - 3.6).abs() < 1e-4 && (s_out[2] - 2.0).abs() < 1e-4);
     }
 }

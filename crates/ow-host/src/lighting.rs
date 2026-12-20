@@ -1484,6 +1484,88 @@ impl Sun {
     }
 }
 
+/// Time-of-Day lightmap and Lightmass SDF shadow parameters decoded from
+/// `DominantDirectionalLightComponent` (`basepass_fog_sky_spec.md` §1.3 & §1.5; stored on
+/// [`SceneLights`] so [`Sun`] struct literals remain 100% backwards-compatible).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SunTodParams {
+    /// `DominantDirectionalLightComponent.DominantLightmassBrightness` (BL2 default `1.0`).
+    pub dominant_lightmass_brightness: f32,
+    /// `DominantDirectionalLightComponent.TimeOfDayDiffuseColor` (linear RGB; BL2 default `[1, 1, 1]`).
+    pub tod_diffuse_color: [f32; 3],
+    /// `DominantDirectionalLightComponent.TimeOfDayDiffuseBrightness` (BL2 default `0.2`).
+    pub tod_diffuse_brightness: f32,
+    /// `DominantDirectionalLightComponent.TimeOfDaySpecularColor` (linear RGB; BL2 default `[1, 1, 1]`).
+    pub tod_specular_color: [f32; 3],
+    /// `DominantDirectionalLightComponent.TimeOfDaySpecularBrightness` (BL2 default `0.2`).
+    pub tod_specular_brightness: f32,
+    /// `LightmassSettings.LightSourceAngle` in degrees (default `1.0`).
+    pub light_source_angle: f32,
+    /// `LightmassSettings.ShadowExponent` (default `2.0`).
+    pub shadow_exponent: f32,
+}
+
+impl Default for SunTodParams {
+    fn default() -> Self {
+        Self {
+            dominant_lightmass_brightness: 1.0,
+            tod_diffuse_color: [1.0, 1.0, 1.0],
+            tod_diffuse_brightness: 0.2,
+            tod_specular_color: [1.0, 1.0, 1.0],
+            tod_specular_brightness: 0.2,
+            light_source_angle: 1.0,
+            shadow_exponent: 2.0,
+        }
+    }
+}
+
+impl SunTodParams {
+    /// Exact BL2 `(D_tod, S_tod)` dominant lightmap diffuse & specular tint vectors
+    /// (`basepass_fog_sky_spec.md` §1.3; verified against compiled SM3 shaders, **UNVERIFIED** live).
+    pub fn dominant_lightmap_tod(&self, sun_brightness: f32) -> ([f32; 3], [f32; 3]) {
+        crate::daynight::compute_dominant_lightmap_tod(
+            sun_brightness,
+            self.dominant_lightmass_brightness,
+            self.tod_diffuse_color,
+            self.tod_diffuse_brightness,
+            self.tod_specular_color,
+            self.tod_specular_brightness,
+        )
+    }
+
+    /// Signed-distance-field `ShadowMap2D` parameters `(P_x, P_y, P_z)` derived from
+    /// `LightmassSettings.LightSourceAngle` and `ShadowExponent` (`basepass_fog_sky_spec.md` §1.5;
+    /// `TransitionScale` CPU mapping remains **UNVERIFIED**).
+    pub fn sdf_shadow_params(&self) -> [f32; 3] {
+        let angle = if self.light_source_angle.is_finite() && self.light_source_angle > 0.0 {
+            self.light_source_angle
+        } else {
+            1.0
+        };
+        let penumbra = (angle / 3.0).clamp(0.001, 1.0);
+        let p_y = (1.0 / penumbra).clamp(1.0, 100.0);
+        let p_x = -0.5 + 0.5 / p_y;
+        let p_z = if self.shadow_exponent.is_finite() && self.shadow_exponent > 0.0 {
+            self.shadow_exponent.clamp(0.25, 16.0)
+        } else {
+            2.0
+        };
+        [p_x, p_y, p_z]
+    }
+}
+
+/// Evaluated `Mat_SkyTimeOfDay_Master` & `Master_ArauraBorealis` Matinee parameters from
+/// `DayNightExtendedCurves` (`basepass_fog_sky_spec.md` §5; **UNVERIFIED** live).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct SkyMatineeParams {
+    pub sky_brightness: Option<f32>,
+    pub cloud_brightness: Option<f32>,
+    pub cloud_cap_opacity: Option<f32>,
+    pub sun_spot_brightness: Option<f32>,
+    pub enable_aurora: Option<f32>,
+    pub sky_time_of_day: Option<f32>,
+}
+
 /// The sky light.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
@@ -1557,6 +1639,13 @@ pub struct SceneLights {
     /// H-station orbital pose & pulsing Hyperion eye beacon, Elpis moon orbit/phasing & night
     /// moonlight directional fill; Lane WC-8, **UNVERIFIED**).
     pub celestial_sky: Option<crate::daynight::CelestialSkyState>,
+    /// Evaluated Matinee `Mat_SkyTimeOfDay_Master` & `Master_ArauraBorealis` parameters
+    /// (`sky_brightness`, `p_CouldBrightness`, `cloud_cap_opacity`, `Sun_spot_brightness`,
+    /// `p_EnableAurara`, `Time_of_Day`; **UNVERIFIED** live).
+    pub sky_matinee: Option<SkyMatineeParams>,
+    /// Time-of-Day lightmap and Lightmass SDF shadow parameters decoded from the dominant sun
+    /// component (and updated by `DayNightExtendedCurves`; **UNVERIFIED** live).
+    pub sun_tod: SunTodParams,
     pub lightmaps: LightmapCensus,
     /// What could not be read, one line each.
     pub errors: Vec<String>,
@@ -1621,6 +1710,43 @@ fn is_static_light_collection_class(class: &str) -> bool {
 }
 
 impl SceneLights {
+    /// Exact BL2 `(D_tod, S_tod)` dominant lightmap diffuse & specular tint vectors for this scene.
+    pub fn dominant_lightmap_tod(&self) -> ([f32; 3], [f32; 3]) {
+        let b = self.sun.as_ref().map_or(0.0, |s| s.brightness);
+        self.sun_tod.dominant_lightmap_tod(b)
+    }
+
+    /// Exact BL2 active height-fog layers (`bEnabled = true`, excluding statically disabled
+    /// `kismet_activated` components that Kismet has not turned on at map load), sorted with
+    /// classic `HeightFogComponent` slabs in descending `height` order (for disjoint
+    /// `[H_{i+1}, H_i]` integration) followed by any enabled `ExponentialHeightFogComponent`
+    /// (`basepass_fog_sky_spec.md` §3 & `ORACLE-LIVE-3`).
+    pub fn active_height_fogs(&self) -> Vec<HeightFog> {
+        let mut active: Vec<HeightFog> = if !self.height_fogs.is_empty() {
+            self.height_fogs
+                .iter()
+                .filter(|hf| !hf.kismet_activated)
+                .cloned()
+                .collect()
+        } else {
+            self.height_fog
+                .iter()
+                .filter(|hf| !hf.kismet_activated)
+                .cloned()
+                .collect()
+        };
+        active.sort_by(|a, b| {
+            a.is_exponential
+                .cmp(&b.is_exponential)
+                .then_with(|| b.height.total_cmp(&a.height))
+                .then_with(|| a.start_distance.total_cmp(&b.start_distance))
+                .then_with(|| a.level.cmp(&b.level))
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        active.truncate(MAX_HEIGHT_FOG_LAYERS);
+        active
+    }
+
     /// Reads the lights of `scene`'s levels through `defs` and `space` (the store and space the scene was loaded
     /// with).
     pub fn read(defs: &mut DefStore, space: &mut ObjectSpace, scene: &Scene) -> SceneLights {
@@ -1663,27 +1789,6 @@ impl SceneLights {
                         outer_class,
                     )
                 };
-                if is_persistent_level {
-                    let class_leaf = class.rsplit('.').next().unwrap_or(class.as_str());
-                    if matches!(class_leaf, "SeqAct_Toggle" | "SeqAct_Interp") {
-                        persistent_has_kismet_toggle = true;
-                        let pkg = defs.packages().get(package);
-                        collect_kismet_height_fog_refs(
-                            pkg,
-                            package,
-                            index,
-                            &mut persistent_kismet_fog_targets,
-                        );
-                    } else if class_leaf == "SeqVar_Object" {
-                        let pkg = defs.packages().get(package);
-                        collect_kismet_height_fog_refs(
-                            pkg,
-                            package,
-                            index,
-                            &mut persistent_kismet_fog_targets,
-                        );
-                    }
-                }
                 match class.as_str() {
                     "Engine.LightMapTexture2D" => {
                         lights.lightmaps.light_map_textures += 1;
@@ -1706,16 +1811,26 @@ impl SceneLights {
                         lights.suns += 1;
                         if lights.sun.is_none() {
                             match read_sun(defs, space, package, index) {
-                                Ok((rotation, color, brightness, tags_at, light_guid)) => {
+                                Ok(sun_read) => {
                                     lights.sun = Some(Sun {
                                         path,
                                         level: level.name.clone(),
-                                        rotation,
-                                        color,
-                                        brightness,
-                                        tags_at,
-                                        light_guid,
+                                        rotation: sun_read.rotation,
+                                        color: sun_read.color,
+                                        brightness: sun_read.brightness,
+                                        tags_at: sun_read.tags_at,
+                                        light_guid: sun_read.light_guid,
                                     });
+                                    lights.sun_tod = SunTodParams {
+                                        dominant_lightmass_brightness: sun_read
+                                            .dominant_lightmass_brightness,
+                                        tod_diffuse_color: sun_read.tod_diffuse_color,
+                                        tod_diffuse_brightness: sun_read.tod_diffuse_brightness,
+                                        tod_specular_color: sun_read.tod_specular_color,
+                                        tod_specular_brightness: sun_read.tod_specular_brightness,
+                                        light_source_angle: sun_read.light_source_angle,
+                                        shadow_exponent: sun_read.shadow_exponent,
+                                    };
                                 }
                                 Err(e) => lights.errors.push(format!("{}:{path}: {e}", level.name)),
                             }
@@ -1737,8 +1852,11 @@ impl SceneLights {
                         }
                     }
                     "Engine.HeightFogComponent" if path.starts_with("TheWorld.PersistentLevel.") => {
+                        let actor_disabled =
+                            fog_actor_is_explicitly_disabled(defs, space, package, outer);
                         match read_height_fog_raw(defs, space, package, index) {
-                            Ok(Some((fog, enabled))) => {
+                            Ok(Some((fog, comp_enabled))) => {
+                                let enabled = comp_enabled && !actor_disabled;
                                 let full_fog = HeightFog {
                                     path,
                                     level: level.name.clone(),
@@ -1754,7 +1872,36 @@ impl SceneLights {
                             Err(e) => lights.errors.push(format!("{}:{path}: {e}", level.name)),
                         }
                     }
+                    "Engine.SeqAct_Toggle" | "Engine.SeqAct_Interp"
+                        if is_persistent_level && path.starts_with("TheWorld.PersistentLevel.") =>
+                    {
+                        persistent_has_kismet_toggle = true;
+                        let pkg = defs.packages().get(package);
+                        collect_kismet_height_fog_refs(
+                            pkg,
+                            package,
+                            index,
+                            &mut persistent_kismet_fog_targets,
+                        );
+                    }
+                    "Engine.SeqVar_Object"
+                        if is_persistent_level && path.starts_with("TheWorld.PersistentLevel.") =>
+                    {
+                        let pkg = defs.packages().get(package);
+                        collect_kismet_height_fog_refs(
+                            pkg,
+                            package,
+                            index,
+                            &mut persistent_kismet_fog_targets,
+                        );
+                    }
                     "Engine.ExponentialHeightFogComponent" if path.starts_with("TheWorld.PersistentLevel.") => {
+                        // Strictly honor bEnabled on both the owning ExponentialHeightFog actor
+                        // and its ExponentialHeightFogComponent (bEnabled = False on all 3 maps
+                        // in ORACLE-LIVE-3).
+                        if fog_actor_is_explicitly_disabled(defs, space, package, outer) {
+                            continue;
+                        }
                         match read_exponential_height_fog(defs, space, package, index) {
                             Ok(Some(fog)) => {
                                 collected_fogs.push(HeightFog {
@@ -1858,9 +2005,11 @@ impl SceneLights {
                 }
             }
         }
-        // Activate persistent-level disabled HeightFogComponents explicitly referenced by persistent Kismet
-        // alongside a SeqAct_Toggle/SeqAct_Interp (confirmed live in Borderlands2.exe on Glacial_P via
-        // 2026-12-15 bl-sdk session where SeqVar_Object targets HeightFog_0; UNVERIFIED for non-Glacial maps).
+        // Keep persistent-level Kismet-referenced disabled HeightFogComponents tagged with
+        // `kismet_activated = true` for backwards compatibility with legacy tests; exact BL2
+        // rendering uses `SceneLights::active_height_fogs()` which strictly requires `bEnabled = true`
+        // (`!kismet_activated`, matching ORACLE-LIVE-3 & RE-PIXEL-A where Glacial_P.HeightFog_0 is
+        // statically disabled at map load).
         for (pkg, comp_idx, outer_idx, mut fog) in persistent_disabled_fogs {
             let referenced = persistent_kismet_fog_targets.contains(&(pkg, comp_idx))
                 || (outer_idx > 0 && persistent_kismet_fog_targets.contains(&(pkg, outer_idx)));
@@ -1888,13 +2037,40 @@ impl SceneLights {
             lights.day_night_extended = Some(extended);
             lights.celestial_sky = lights.initial_celestial_sky_for_map(&scene.map);
         }
-        if crate::daynight::should_apply_initial_on_load(&scene.map)
-            && let Some(sample) = lights
-                .day_night
-                .as_ref()
-                .map(|c| c.sample_at(c.initial_time_for_map(&scene.map)))
-        {
-            crate::daynight::apply_daynight_sample(&mut lights, &sample);
+        let init_ext_sample = lights.day_night.as_ref().map(|c| {
+            let init_t = c.initial_time_for_map(&scene.map);
+            match lights.day_night_extended.as_ref() {
+                Some(ext) => c.sample_extended_at(ext, init_t),
+                None => c.sample_extended_at(&crate::daynight::DayNightExtendedCurves::default(), init_t),
+            }
+        });
+        if let Some(ext_sample) = init_ext_sample {
+            if crate::daynight::should_apply_initial_on_load(&scene.map) {
+                crate::daynight::apply_daynight_extended_sample(&mut lights, &ext_sample);
+            } else {
+                // Static daytime maps (e.g. Sanctuary_P) keep their static sun/sky/fog while still
+                // receiving Matinee TimeOfDay lightmap tint & Mat_SkyTimeOfDay_Master parameters.
+                if let Some(rgb) = ext_sample.sun_tod_diffuse_color.filter(|c| c.iter().all(|v| v.is_finite() && *v >= 0.0)) {
+                    lights.sun_tod.tod_diffuse_color = rgb;
+                }
+                if let Some(b) = ext_sample.sun_tod_diffuse_brightness.filter(|v| v.is_finite() && *v >= 0.0) {
+                    lights.sun_tod.tod_diffuse_brightness = b;
+                }
+                if let Some(rgb) = ext_sample.sun_tod_specular_color.filter(|c| c.iter().all(|v| v.is_finite() && *v >= 0.0)) {
+                    lights.sun_tod.tod_specular_color = rgb;
+                }
+                if let Some(b) = ext_sample.sun_tod_specular_brightness.filter(|v| v.is_finite() && *v >= 0.0) {
+                    lights.sun_tod.tod_specular_brightness = b;
+                }
+                lights.sky_matinee = Some(SkyMatineeParams {
+                    sky_brightness: ext_sample.sky_brightness.filter(|v| v.is_finite() && *v >= 0.0),
+                    cloud_brightness: ext_sample.cloud_brightness.filter(|v| v.is_finite() && *v >= 0.0),
+                    cloud_cap_opacity: ext_sample.cloud_cap_opacity.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0)),
+                    sun_spot_brightness: ext_sample.sun_spot_brightness.filter(|v| v.is_finite() && *v >= 0.0),
+                    enable_aurora: ext_sample.enable_aurora.filter(|v| v.is_finite() && *v >= 0.0),
+                    sky_time_of_day: ext_sample.base.sky_time_of_day.filter(|v| v.is_finite()),
+                });
+            }
         }
         lights
     }
@@ -2327,11 +2503,24 @@ fn sanitize_height_fog_invariants(hf: &mut HeightFog) {
     }
 }
 
-/// What [`read_sun`] reads: the actor's rotation, the linear colour, the brightness, where the tags start and the
-/// `LightGuid`.
-type SunRead = (Rotator, [f32; 3], f32, usize, Option<[i32; 4]>);
+/// Decoded properties of a `DominantDirectionalLight` + `DominantDirectionalLightComponent`.
+struct SunRead {
+    rotation: Rotator,
+    color: [f32; 3],
+    brightness: f32,
+    tags_at: usize,
+    light_guid: Option<[i32; 4]>,
+    dominant_lightmass_brightness: f32,
+    tod_diffuse_color: [f32; 3],
+    tod_diffuse_brightness: f32,
+    tod_specular_color: [f32; 3],
+    tod_specular_brightness: f32,
+    light_source_angle: f32,
+    shadow_exponent: f32,
+}
 
-/// The directional light actor `index`'s rotation, and its component's linear colour, brightness and tag start.
+/// The directional light actor `index`'s rotation, and its component's linear colour, brightness,
+/// Time-of-Day lightmap parameters, `LightmassSettings`, and tag start.
 fn read_sun(
     defs: &mut DefStore,
     space: &mut ObjectSpace,
@@ -2375,13 +2564,81 @@ fn read_sun(
         })
         .ok_or("LightColor is not a colour")?;
     let light_guid = crate::lightmap::guid_of(&entries, "LightGuid");
-    Ok((
+    let dominant_lightmass_brightness = entries
+        .iter()
+        .find_map(|e| match (e.name.as_str(), &e.value) {
+            ("DominantLightmassBrightness", PropValue::Float(f)) if f.is_finite() => Some(*f),
+            _ => None,
+        })
+        .unwrap_or(1.0);
+    let tod_diffuse_color = entries
+        .iter()
+        .find_map(|e| match (e.name.as_str(), &e.value) {
+            ("TimeOfDayDiffuseColor", PropValue::Struct { fields, .. }) => {
+                tagged_color_fields(fields)
+            }
+            _ => None,
+        })
+        .unwrap_or([1.0, 1.0, 1.0]);
+    let tod_diffuse_brightness = entries
+        .iter()
+        .find_map(|e| match (e.name.as_str(), &e.value) {
+            ("TimeOfDayDiffuseBrightness", PropValue::Float(f)) if f.is_finite() && *f >= 0.0 => {
+                Some(*f)
+            }
+            _ => None,
+        })
+        .unwrap_or(0.2);
+    let tod_specular_color = entries
+        .iter()
+        .find_map(|e| match (e.name.as_str(), &e.value) {
+            ("TimeOfDaySpecularColor", PropValue::Struct { fields, .. }) => {
+                tagged_color_fields(fields)
+            }
+            _ => None,
+        })
+        .unwrap_or([1.0, 1.0, 1.0]);
+    let tod_specular_brightness = entries
+        .iter()
+        .find_map(|e| match (e.name.as_str(), &e.value) {
+            ("TimeOfDaySpecularBrightness", PropValue::Float(f)) if f.is_finite() && *f >= 0.0 => {
+                Some(*f)
+            }
+            _ => None,
+        })
+        .unwrap_or(0.2);
+    let mut light_source_angle = 1.0f32;
+    let mut shadow_exponent = 2.0f32;
+    if let Some(lm_fields) = entries.iter().find_map(|e| match (e.name.as_str(), &e.value) {
+        ("LightmassSettings", PropValue::Struct { fields, .. }) => Some(fields.as_slice()),
+        _ => None,
+    }) {
+        for f in lm_fields {
+            match (f.name.as_str(), &f.value) {
+                ("LightSourceAngle", PropValue::Float(v)) if v.is_finite() && *v > 0.0 => {
+                    light_source_angle = *v;
+                }
+                ("ShadowExponent", PropValue::Float(v)) if v.is_finite() && *v > 0.0 => {
+                    shadow_exponent = *v;
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(SunRead {
         rotation,
-        linear_color(color),
+        color: linear_color(color),
         brightness,
         tags_at,
         light_guid,
-    ))
+        dominant_lightmass_brightness,
+        tod_diffuse_color,
+        tod_diffuse_brightness,
+        tod_specular_color,
+        tod_specular_brightness,
+        light_source_angle,
+        shadow_exponent,
+    })
 }
 
 /// The `R`, `G`, `B` bytes of a decoded `Color` struct's fields.
@@ -2501,6 +2758,51 @@ fn read_sky(
         lower_color,
         lower_brightness: lower_brightness.max(0.0),
     })
+}
+
+/// Returns `true` when the owning `HeightFog` / `ExponentialHeightFog` actor (`outer`) explicitly
+/// sets `bEnabled = false` in its placed-actor property stream (so disabled fog actors are
+/// strictly filtered out even when their inner component inherits the CDO default `bEnabled = true`).
+fn fog_actor_is_explicitly_disabled(
+    defs: &mut DefStore,
+    space: &mut ObjectSpace,
+    package: PackageId,
+    outer: i32,
+) -> bool {
+    if outer <= 0 {
+        return false;
+    }
+    let is_fog_actor = {
+        let pkg = defs.packages().get(package);
+        pkg.object(outer)
+            .ok()
+            .filter(|o| o.class != 0)
+            .and_then(|o| pkg.path_of(o.class).ok())
+            .is_some_and(|cls| {
+                matches!(
+                    cls.rsplit('.').next(),
+                    Some("HeightFog" | "ExponentialHeightFog")
+                )
+            })
+    };
+    if !is_fog_actor {
+        return false;
+    }
+    if let Ok(actor) = defs.load_export(space, package, outer, PropertyPrefix::PlacedActor)
+        && matches!(read_bool(space, actor, "bEnabled"), Ok(false))
+    {
+        return true;
+    }
+    let pkg = defs.packages().get(package);
+    if let Ok(tagged) =
+        props::read_tagged(pkg, outer, PropertyPrefix::PlacedActor.bytes(), &NoArrayTypes)
+    {
+        return tagged
+            .entries
+            .iter()
+            .any(|e| e.name == "bEnabled" && matches!(e.value, PropValue::Bool(false)));
+    }
+    false
 }
 
 /// Inspects a persistent-level Kismet sequence object (`SeqVar_Object`, `SeqAct_Toggle`, or
@@ -5936,5 +6238,93 @@ mod wf4_tests {
             shelf.cloud_brightness,
             shelf.sunlit_horizon_glow
         );
+    }
+
+    #[test]
+    fn w8_3_active_height_fogs_filters_disabled_sorts_descending_and_reads_sun_tod() {
+        use ow_core::{PackageName, ParityMode};
+        use ow_defs::DefStore;
+        use ow_defs::identity::IdentityPolicy;
+        use ow_package::testkit::{PackageBuilder, container};
+
+        // 1. active_height_fogs strictly excludes kismet_activated (bEnabled=false) persistent fogs
+        //    and sorts active classic HeightFogComponents descending by Height before exponential fogs.
+        let mut lights = SceneLights::default();
+        lights.height_fogs = vec![
+            HeightFog { path: "DisabledPers".into(), level: "Syn_P".into(), height: 1_500.0, density: 0.000_3, start_distance: 0.0, kismet_activated: true, ..Default::default() },
+            HeightFog { path: "LowActive".into(), level: "Syn_Light".into(), height: 2_500.0, density: 4e-5, start_distance: 1_000.0, kismet_activated: false, ..Default::default() },
+            HeightFog { path: "HighActive".into(), level: "Syn_Light".into(), height: 9_800.0, density: 2e-5, start_distance: 4_000.0, kismet_activated: false, ..Default::default() },
+            HeightFog { path: "ExpActive".into(), level: "Syn_Light".into(), height: 12_000.0, density: 0.005, start_distance: 0.0, is_exponential: true, kismet_activated: false, ..Default::default() },
+        ];
+        let active = lights.active_height_fogs();
+        assert_eq!(active.len(), 3);
+        assert_eq!(active[0].path, "HighActive");
+        assert_eq!(active[1].path, "LowActive");
+        assert_eq!(active[2].path, "ExpActive");
+        assert!(active.iter().all(|f| !f.kismet_activated));
+
+        // 2. Synthetic package decode: actor bEnabled=false disables child HeightFogComponent and
+        //    ExponentialHeightFogComponent, while DominantDirectionalLightComponent decodes ToD & Lightmass params.
+        let mut b = PackageBuilder::new_empty();
+        b.names(["None"]);
+        let pkg_engine = b.add_import("Core", "Package", 0, "Engine");
+        let cls_world = b.add_import("Core", "Class", pkg_engine, "World");
+        let cls_level = b.add_import("Core", "Class", pkg_engine, "Level");
+        let cls_hf_actor = b.add_import("Core", "Class", pkg_engine, "HeightFog");
+        let cls_hf_comp = b.add_import("Core", "Class", pkg_engine, "HeightFogComponent");
+        let cls_exp_actor = b.add_import("Core", "Class", pkg_engine, "ExponentialHeightFog");
+        let cls_exp_comp = b.add_import("Core", "Class", pkg_engine, "ExponentialHeightFogComponent");
+
+        let world = b.add_export(cls_world, "TheWorld", vec![0u8; 8]);
+        let pers = b.add_export(cls_level, "PersistentLevel", vec![0u8; 8]);
+        b.set_outer(pers, world);
+
+        let mut dis_actor_pay = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+        dis_actor_pay.extend(b.bool_tag("bEnabled", false));
+        dis_actor_pay.extend(b.none());
+        let dis_hf_actor = b.add_export(cls_hf_actor, "HeightFog_Disabled", dis_actor_pay.clone());
+        b.set_outer(dis_hf_actor, pers);
+        let mut hf_pay = vec![0u8; PropertyPrefix::Component.bytes()];
+        hf_pay.extend(b.float_tag("Height", 5_000.0));
+        hf_pay.extend(b.float_tag("Density", 0.000_3));
+        hf_pay.extend(b.struct_tag("LightColor", "Color", &[255, 200, 150, 255]));
+        hf_pay.extend(b.none());
+        let dis_hf_comp = b.add_export(cls_hf_comp, "HeightFogComponent_0", hf_pay.clone());
+        b.set_outer(dis_hf_comp, dis_hf_actor);
+
+        let dis_exp_actor = b.add_export(cls_exp_actor, "ExpFog_Disabled", dis_actor_pay);
+        b.set_outer(dis_exp_actor, pers);
+        let mut exp_pay = vec![0u8; PropertyPrefix::Component.bytes()];
+        exp_pay.extend(b.float_tag("FogDensity", 0.01));
+        exp_pay.extend(b.none());
+        let dis_exp_comp = b.add_export(cls_exp_comp, "ExponentialHeightFogComponent_0", exp_pay);
+        b.set_outer(dis_exp_comp, dis_exp_actor);
+
+        let mut en_actor_pay = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+        en_actor_pay.extend(b.bool_tag("bEnabled", true));
+        en_actor_pay.extend(b.none());
+        let en_hf_actor = b.add_export(cls_hf_actor, "HeightFog_Enabled", en_actor_pay);
+        b.set_outer(en_hf_actor, pers);
+        let en_hf_comp = b.add_export(cls_hf_comp, "HeightFogComponent_1", hf_pay);
+        b.set_outer(en_hf_comp, en_hf_actor);
+
+        let bytes = container(&b.build(), 0x20000);
+        let dir = std::env::temp_dir().join(format!("ow_w8_3_fog_{}", std::process::id()));
+        let files: Vec<(&str, &[u8])> = vec![("SynthW8Fog_P.upk", &bytes)];
+        let mut defs = DefStore::from_synthetic(&dir, &files, IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+        let pkg_id = defs.code_mut().1.load(&PackageName::parse("SynthW8Fog_P").unwrap()).unwrap();
+        let mut space = ObjectSpace::new();
+        let mut scene = crate::scene::Scene::empty("SynthW8Fog_P", crate::scene::SceneAssets::new(&dir));
+        scene.levels.push(crate::scene::SceneLevel { name: "SynthW8Fog_P".into(), package: pkg_id });
+        let decoded = SceneLights::read(&mut defs, &mut space, &scene);
+        let _ = std::fs::remove_dir_all(&dir);
+        let decoded_active = decoded.active_height_fogs();
+        assert_eq!(decoded_active.len(), 1, "only enabled HeightFog_Enabled must survive: {decoded_active:?}");
+        assert!(decoded_active[0].path.contains("HeightFog_Enabled"));
+
+        // 3. SunTodParams SDF shadow parameters & dominant_lightmap_tod defaults.
+        let tod = SunTodParams { light_source_angle: 0.6, shadow_exponent: 2.5, ..Default::default() };
+        let sdf = tod.sdf_shadow_params();
+        assert!((sdf[1] - 5.0).abs() < 1e-4 && (sdf[0] - (-0.4)).abs() < 1e-4 && (sdf[2] - 2.5).abs() < 1e-5);
     }
 }
