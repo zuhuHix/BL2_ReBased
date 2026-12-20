@@ -3694,9 +3694,10 @@ impl GpuTextureDiskCache {
         format!("texpack_{h:016x}")
     }
 
-    /// Discovers deterministic `(path, len, mtime)` stamps for the installed game's `.tfc` files
-    /// when `OPENWILLOW_BL2` / `OW_BL2_ROOT` / `OW_GAME_DIR` / `BL2_GAME_DIR` points to a valid
-    /// install directory.
+    /// Discovers deterministic `(path, len, mtime)` stamps for the installed game's `.tfc` and
+    /// `.upk` files when `OPENWILLOW_BL2` / `OW_BL2_ROOT` / `OW_GAME_DIR` / `BL2_GAME_DIR` points
+    /// to a valid install directory so patching either a `.tfc` stream or an inline `.upk`
+    /// texture/lightmap/shadowmap invalidates cached `.owtx` packs immediately.
     pub fn discover_install_source_stamps() -> Vec<SourceFileStamp> {
         let root = ["OPENWILLOW_BL2", "OW_BL2_ROOT", "OW_GAME_DIR", "BL2_GAME_DIR"]
             .into_iter()
@@ -3720,11 +3721,11 @@ impl GpuTextureDiskCache {
         let mut paths = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
-            let is_tfc = path
+            let is_source = path
                 .extension()
                 .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("tfc"));
-            if is_tfc && path.is_file() {
+                .is_some_and(|e| e.eq_ignore_ascii_case("tfc") || e.eq_ignore_ascii_case("upk"));
+            if is_source && path.is_file() {
                 paths.push(path);
             }
         }
@@ -3751,6 +3752,10 @@ impl GpuTextureDiskCache {
         expected_stamps: &[SourceFileStamp],
     ) -> Option<DetMap<String, CachedGpuTexture>> {
         let path = self.pack_path(pack_key);
+        let meta = std::fs::metadata(&path).ok()?;
+        if !meta.is_file() || meta.len() < 16 || meta.len() > MAX_TEXTURE_CACHE_FILE_BYTES as u64 {
+            return None;
+        }
         let raw = std::fs::read(&path).ok()?;
         if raw.len() < 16 || raw.len() > MAX_TEXTURE_CACHE_FILE_BYTES {
             return None;
@@ -3773,17 +3778,19 @@ impl GpuTextureDiskCache {
         let mut pos = 0usize;
         let read_u8 = |pos: &mut usize| -> Option<u8> {
             let b = *body.get(*pos)?;
-            *pos += 1;
+            *pos = pos.checked_add(1)?;
             Some(b)
         };
         let read_u32 = |pos: &mut usize| -> Option<u32> {
-            let slice = body.get(*pos..*pos + 4)?;
-            *pos += 4;
+            let end = pos.checked_add(4)?;
+            let slice = body.get(*pos..end)?;
+            *pos = end;
             Some(u32::from_le_bytes(slice.try_into().ok()?))
         };
         let read_u64 = |pos: &mut usize| -> Option<u64> {
-            let slice = body.get(*pos..*pos + 8)?;
-            *pos += 8;
+            let end = pos.checked_add(8)?;
+            let slice = body.get(*pos..end)?;
+            *pos = end;
             Some(u64::from_le_bytes(slice.try_into().ok()?))
         };
         let read_str = |pos: &mut usize, max_len: usize| -> Option<String> {
@@ -3791,8 +3798,9 @@ impl GpuTextureDiskCache {
             if len > max_len {
                 return None;
             }
-            let bytes = body.get(*pos..*pos + len)?;
-            *pos += len;
+            let end = pos.checked_add(len)?;
+            let bytes = body.get(*pos..end)?;
+            *pos = end;
             std::str::from_utf8(bytes).ok().map(ToOwned::to_owned)
         };
 
@@ -3855,8 +3863,9 @@ impl GpuTextureDiskCache {
                 if data_len != expected_len {
                     return None;
                 }
-                let data = body.get(pos..pos + data_len)?.to_vec();
-                pos += data_len;
+                let end = pos.checked_add(data_len)?;
+                let data = body.get(pos..end)?.to_vec();
+                pos = end;
                 mips.push(CachedTextureMip {
                     width,
                     height,

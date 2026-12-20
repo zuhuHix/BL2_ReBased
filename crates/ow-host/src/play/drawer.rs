@@ -906,8 +906,9 @@ impl PlayDrawer {
             );
             if let Ok(movie) = player.load_with_virtual_assets(&desc, bundle.virtual_assets) {
                 let mut driver = crate::missions_movie::Bl2MissionTurnInDriver::new(movie);
-                let _ = driver.boot(player);
-                self.mission_turn_in_driver = Some(driver);
+                if driver.boot(player).is_ok() {
+                    self.mission_turn_in_driver = Some(driver);
+                }
             }
         }
         let (Some(driver), Some(ui)) = (self.mission_turn_in_driver.as_mut(), self.ui.as_mut()) else {
@@ -6031,9 +6032,10 @@ impl crate::app::AdapterDrawer for PlayDrawer {
     }
 }
 
-/// Collects deterministic sorted `(path, len, mtime)` source stamps for all `.tfc` files inside
-/// `cooked_dir` so `W6-5`'s [`crate::render::GpuTextureDiskCache`] works whenever `--game <install>`
-/// is passed (even without an `OPENWILLOW_BL2` environment variable; Wave 6 W6-9).
+/// Collects deterministic sorted `(path, len, mtime)` source stamps for all `.tfc` and `.upk`
+/// files inside `cooked_dir` so `W6-5`'s [`crate::render::GpuTextureDiskCache`] works whenever
+/// `--game <install>` is passed and invalidates on both `.tfc` texture-stream and inline `.upk`
+/// lightmap/shadowmap/texture changes (Wave 6 W6-9).
 pub fn collect_cooked_tfc_source_stamps(cooked_dir: &Path) -> Vec<crate::render::SourceFileStamp> {
     let Ok(entries) = std::fs::read_dir(cooked_dir) else {
         return Vec::new();
@@ -6041,11 +6043,11 @@ pub fn collect_cooked_tfc_source_stamps(cooked_dir: &Path) -> Vec<crate::render:
     let mut paths = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        let is_tfc = path
+        let is_source = path
             .extension()
             .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("tfc"));
-        if is_tfc && path.is_file() {
+            .is_some_and(|e| e.eq_ignore_ascii_case("tfc") || e.eq_ignore_ascii_case("upk"));
+        if is_source && path.is_file() {
             paths.push(path);
         }
     }
