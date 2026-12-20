@@ -58,7 +58,7 @@
 
 use ow_assets::mesh::MeshLod;
 use ow_core::num::{cos_f64, sin_f64, sqrt_f64};
-use ow_core::{DetMap, DetSet};
+use ow_core::{DetMap, DetSet, OrderedMap};
 
 use crate::frame::{self, Affine, Mat4, ToEngine, Ue3Matrix};
 use crate::lightmap::{COEFFICIENTS, LightMap, SAMPLE_BYTES, SceneLighting};
@@ -175,13 +175,269 @@ pub const HIDDEN_COLLISION_SOURCES: [&str; 3] = [
 /// Stray Scaleform menu background mesh placed in world packages (`UNVERIFIED` host visual policy).
 pub const HIDDEN_FLASH_MENU_BACKGROUND_MESH: &str = "FX_Shared_Mesh.Meshes.FlashMenuBackground";
 
-/// Strict default-deny allowlist of `DecalActor` / `DecalComponent` materials whose projection and
-/// inverse-luminance dark-ink blend are calibrated for Sanctuary (`SANCTUARY_SCENE_IMPORT_GAPS.md` round 3;
-/// `UNVERIFIED` host visual approximation). Audited across all 28 visible `Sanctuary_P` decal materials:
-/// all other `BLEND_Modulate` decals use packed `CompressionNoAlpha` masks or unverified blend graphs,
-/// `SlaughterArena_Posters` references an imported texture absent from local exports, and translucent road
-/// markings remain unverified against the running game, so default-deny keeps only `DMat_GrafittoBurrito`.
+/// Legacy decal allowlist retained for API compatibility (`is_allowlisted_decal_material` now delegates
+/// to [`is_supported_decal_material`], accepting all valid BL2 `BLEND_Modulate` / `BLEND_Translucent` /
+/// `BLEND_Additive` / `BLEND_Masked` decals while still rejecting collision, editor, and `NoDraw` helpers).
 pub const ALLOWLISTED_DECAL_MATERIALS: &[&str] = &[crate::material::DMAT_GRAFITTO_BURRITO_PATH];
+
+/// Channel extraction and colour transform applied by a compiled BL2 decal material
+/// (`basepass_fog_sky_spec.md` §3.2; proved against compiled SM3 shaders, live-frame parity `UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DecalChannelMode {
+    /// Full RGB sample: `C_mod = tex.rgb` (`DMat_WallConcrete_02`, `DMat_StainedWall_03`,
+    /// `DMat_WallMetal_*`, `DMat_SkagStyle_02`, `Dmat_CrackedAOE`, blood modulate decals).
+    Rgb,
+    /// Blue channel replicated across RGB: `C_mod = (tex.b, tex.b, tex.b)` (`DMat_StainedFloor`).
+    BlueChannel,
+    /// Green channel replicated and lerped toward `(1, 1, 1)` by `neutral_lerp`:
+    /// `C_mod = lerp((tex.g, tex.g, tex.g), (1, 1, 1), neutral_lerp)` (`DMat_Grunge_03`: `(0.3, 0.2, 0.1)`).
+    GreenChannelNeutralLerp { neutral_lerp: [f32; 3] },
+    /// Full RGB plus additive brightness offset: `C_mod = tex.rgb + brightness`
+    /// (`DMat_GrafittoBurrito`: default `brightness = 0.2`).
+    RgbPlusBrightness { brightness: f32 },
+    /// Translucent lit decal with RGB scale and red-channel opacity scale:
+    /// `C_diff = tex.rgb * diffuse_scale`, `alpha = tex.r * alpha_scale * atten`
+    /// (`DMat_ParkingLine`: `diffuse_scale = [0.75; 3]`, `alpha_scale = 0.25`;
+    /// `Decal_Parent_Lit_Translucent`: `Color_Multiplier`, `Opacity`).
+    TranslucentRedAlpha {
+        diffuse_scale: [f32; 3],
+        alpha_scale: f32,
+    },
+    /// Translucent lit constant-albedo decal with red-channel opacity scale:
+    /// `C_diff = constant_diffuse`, `alpha = tex.r * alpha_scale * atten`
+    /// (`DMat_TireMarks`: `constant_diffuse = [0.01; 3]`, `alpha_scale = 0.50`).
+    TranslucentConstantRedAlpha {
+        constant_diffuse: [f32; 3],
+        alpha_scale: f32,
+    },
+}
+
+/// Exact compiled blend mode, lighting model, and channel/tint metadata for a BL2 decal material
+/// (`basepass_fog_sky_spec.md` §3.2; live-frame parity `UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DecalMaterialSpec {
+    pub blend: Blend,
+    pub unlit: bool,
+    pub channel_mode: DecalChannelMode,
+}
+
+impl DecalMaterialSpec {
+    /// Evaluates the compiled `BLEND_Modulate` pixel shader factor for one sampled `tex_rgb`:
+    /// `out_rgb = 1.0 + T_fog^2 * atten * min(C_mod - 1.0, 3.0)` (`basepass_fog_sky_spec.md` §3.2).
+    pub fn evaluate_modulate(
+        &self,
+        tex_rgb: [f32; 3],
+        atten: f32,
+        fog_transmittance: f32,
+    ) -> [f32; 3] {
+        let c_mod = match self.channel_mode {
+            DecalChannelMode::Rgb => tex_rgb,
+            DecalChannelMode::BlueChannel => [tex_rgb[2]; 3],
+            DecalChannelMode::GreenChannelNeutralLerp { neutral_lerp } => {
+                let g = tex_rgb[1];
+                [
+                    g + (1.0 - g) * neutral_lerp[0],
+                    g + (1.0 - g) * neutral_lerp[1],
+                    g + (1.0 - g) * neutral_lerp[2],
+                ]
+            }
+            DecalChannelMode::RgbPlusBrightness { brightness } => [
+                tex_rgb[0] + brightness,
+                tex_rgb[1] + brightness,
+                tex_rgb[2] + brightness,
+            ],
+            DecalChannelMode::TranslucentRedAlpha { diffuse_scale, .. } => [
+                tex_rgb[0] * diffuse_scale[0],
+                tex_rgb[1] * diffuse_scale[1],
+                tex_rgb[2] * diffuse_scale[2],
+            ],
+            DecalChannelMode::TranslucentConstantRedAlpha {
+                constant_diffuse, ..
+            } => constant_diffuse,
+        };
+        let t_fog = fog_transmittance.clamp(0.0, 1.0);
+        let scale = t_fog * t_fog * atten.clamp(0.0, 1.0);
+        [
+            1.0 + scale * (c_mod[0] - 1.0).min(3.0),
+            1.0 + scale * (c_mod[1] - 1.0).min(3.0),
+            1.0 + scale * (c_mod[2] - 1.0).min(3.0),
+        ]
+    }
+
+    /// Evaluates the compiled `BLEND_Translucent` decal diffuse colour and alpha for one sampled
+    /// `tex_rgba` and decal depth/angle attenuation `atten` (`basepass_fog_sky_spec.md` §3.2).
+    pub fn evaluate_translucent(&self, tex_rgba: [f32; 4], atten: f32) -> ([f32; 3], f32) {
+        let a = atten.clamp(0.0, 1.0);
+        match self.channel_mode {
+            DecalChannelMode::TranslucentRedAlpha {
+                diffuse_scale,
+                alpha_scale,
+            } => (
+                [
+                    tex_rgba[0] * diffuse_scale[0],
+                    tex_rgba[1] * diffuse_scale[1],
+                    tex_rgba[2] * diffuse_scale[2],
+                ],
+                (tex_rgba[0] * alpha_scale * a).clamp(0.0, 1.0),
+            ),
+            DecalChannelMode::TranslucentConstantRedAlpha {
+                constant_diffuse,
+                alpha_scale,
+            } => (
+                constant_diffuse,
+                (tex_rgba[0] * alpha_scale * a).clamp(0.0, 1.0),
+            ),
+            _ => (
+                [tex_rgba[0], tex_rgba[1], tex_rgba[2]],
+                (tex_rgba[3] * a).clamp(0.0, 1.0),
+            ),
+        }
+    }
+
+    /// Linear RGB tint placed onto [`MaterialSlot::diffuse_tint`] for this decal material.
+    pub fn slot_diffuse_tint(&self) -> [f32; 3] {
+        match self.channel_mode {
+            DecalChannelMode::TranslucentRedAlpha { diffuse_scale, .. } => diffuse_scale,
+            DecalChannelMode::TranslucentConstantRedAlpha {
+                constant_diffuse, ..
+            } => constant_diffuse,
+            _ => [1.0, 1.0, 1.0],
+        }
+    }
+}
+
+/// Resolves exact compiled BL2 blend mode, lighting model, and channel/tint metadata for decal
+/// `material` (`basepass_fog_sky_spec.md` §3.2; live-frame parity `UNVERIFIED`).
+pub fn decal_material_spec(
+    material: &str,
+    blend_override: Option<Blend>,
+    unlit_override: Option<bool>,
+    brightness_override: Option<f32>,
+    color_multiplier_override: Option<[f32; 3]>,
+    opacity_override: Option<f32>,
+) -> DecalMaterialSpec {
+    let short = strip_package_prefix(material);
+    let leaf = short.rsplit('.').next().unwrap_or(short);
+
+    if leaf.eq_ignore_ascii_case("DMat_StainedFloor") {
+        return DecalMaterialSpec {
+            blend: blend_override.unwrap_or(Blend::Modulate),
+            unlit: unlit_override.unwrap_or(true),
+            channel_mode: DecalChannelMode::BlueChannel,
+        };
+    }
+    if leaf.eq_ignore_ascii_case("DMat_Grunge_03") {
+        return DecalMaterialSpec {
+            blend: blend_override.unwrap_or(Blend::Modulate),
+            unlit: unlit_override.unwrap_or(true),
+            channel_mode: DecalChannelMode::GreenChannelNeutralLerp {
+                neutral_lerp: [0.3, 0.2, 0.1],
+            },
+        };
+    }
+    if leaf.eq_ignore_ascii_case("DMat_GrafittoBurrito") {
+        let brightness = brightness_override
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.2);
+        return DecalMaterialSpec {
+            blend: blend_override.unwrap_or(Blend::Modulate),
+            unlit: unlit_override.unwrap_or(true),
+            channel_mode: DecalChannelMode::RgbPlusBrightness { brightness },
+        };
+    }
+    if leaf.eq_ignore_ascii_case("DMat_ParkingLine") {
+        return DecalMaterialSpec {
+            blend: blend_override.unwrap_or(Blend::Translucent),
+            unlit: unlit_override.unwrap_or(false),
+            channel_mode: DecalChannelMode::TranslucentRedAlpha {
+                diffuse_scale: [0.75, 0.75, 0.75],
+                alpha_scale: 0.25,
+            },
+        };
+    }
+    if leaf.eq_ignore_ascii_case("DMat_TireMarks") {
+        return DecalMaterialSpec {
+            blend: blend_override.unwrap_or(Blend::Translucent),
+            unlit: unlit_override.unwrap_or(false),
+            channel_mode: DecalChannelMode::TranslucentConstantRedAlpha {
+                constant_diffuse: [0.01, 0.01, 0.01],
+                alpha_scale: 0.50,
+            },
+        };
+    }
+    if leaf.eq_ignore_ascii_case("Decal_Parent_Lit_Translucent") {
+        let diffuse_scale = color_multiplier_override
+            .filter(|c| c.iter().all(|v| v.is_finite() && *v >= 0.0))
+            .unwrap_or([1.0, 1.0, 1.0]);
+        let alpha_scale = opacity_override
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(1.0);
+        return DecalMaterialSpec {
+            blend: blend_override.unwrap_or(Blend::Translucent),
+            unlit: unlit_override.unwrap_or(false),
+            channel_mode: DecalChannelMode::TranslucentRedAlpha {
+                diffuse_scale,
+                alpha_scale,
+            },
+        };
+    }
+    if leaf.eq_ignore_ascii_case("Mat_DecalSnow") {
+        return DecalMaterialSpec {
+            blend: blend_override.unwrap_or(Blend::Translucent),
+            unlit: unlit_override.unwrap_or(false),
+            channel_mode: DecalChannelMode::TranslucentRedAlpha {
+                diffuse_scale: color_multiplier_override.unwrap_or([1.0, 1.0, 1.0]),
+                alpha_scale: opacity_override.unwrap_or(1.0),
+            },
+        };
+    }
+    if leaf.eq_ignore_ascii_case("SlaughterArena_Posters") {
+        return DecalMaterialSpec {
+            blend: blend_override.unwrap_or(Blend::Masked),
+            unlit: unlit_override.unwrap_or(false),
+            channel_mode: DecalChannelMode::Rgb,
+        };
+    }
+    if leaf.eq_ignore_ascii_case("Decal_Glass_2") {
+        return DecalMaterialSpec {
+            blend: blend_override.unwrap_or(Blend::Additive),
+            unlit: unlit_override.unwrap_or(true),
+            channel_mode: DecalChannelMode::Rgb,
+        };
+    }
+    let blend = blend_override.unwrap_or(Blend::Modulate);
+    let unlit = unlit_override.unwrap_or(matches!(blend, Blend::Modulate | Blend::Additive));
+    let channel_mode = if blend == Blend::Translucent {
+        DecalChannelMode::TranslucentRedAlpha {
+            diffuse_scale: color_multiplier_override.unwrap_or([1.0, 1.0, 1.0]),
+            alpha_scale: opacity_override.unwrap_or(1.0),
+        }
+    } else {
+        DecalChannelMode::Rgb
+    };
+    DecalMaterialSpec {
+        blend,
+        unlit,
+        channel_mode,
+    }
+}
+
+/// Whether `material` is a valid non-empty, non-collision/editor/NoDraw decal material accepted for
+/// `DecalActor` / `DecalComponent` projection (unlocks Sanctuary's `BLEND_Modulate`, `BLEND_Translucent`,
+/// `BLEND_Additive`, and `BLEND_Masked` decals while rejecting degenerate/helper materials).
+pub fn is_supported_decal_material(material: &str) -> bool {
+    let short = strip_package_prefix(material).trim();
+    if short.is_empty() {
+        return false;
+    }
+    if is_collision_or_editor_material(short) {
+        return false;
+    }
+    if short.eq_ignore_ascii_case(crate::material::NO_DRAW_MASTER) {
+        return false;
+    }
+    true
+}
 
 /// Small forward surface bias along `HitNormal` (UE3 uu) preventing z-fighting between projected decal quads
 /// and underlying reverse-Z wall meshes (`UNVERIFIED` host visual approximation).
@@ -243,12 +499,10 @@ pub const SPATIAL_CLUSTER_CELL_SIZE_UU: f64 = 4_096.0;
 /// props tighten frustum AABBs without blowing up GPU draw call counts (`UNVERIFIED` host policy).
 pub const SPATIAL_CLUSTER_MAX_SUB_BATCHES: usize = 16;
 
-/// Whether `material` is explicitly allowlisted for `DecalActor` quad projection (default-deny).
+/// Whether `material` is accepted for `DecalActor` quad projection (delegates to [`is_supported_decal_material`],
+/// unlocking all valid `BLEND_Modulate` / `BLEND_Translucent` / `BLEND_Additive` / `BLEND_Masked` decals).
 pub fn is_allowlisted_decal_material(material: &str) -> bool {
-    let short = strip_package_prefix(material);
-    ALLOWLISTED_DECAL_MATERIALS
-        .iter()
-        .any(|allowed| short.eq_ignore_ascii_case(allowed))
+    is_supported_decal_material(material)
 }
 
 /// Decoded UE3 `DecalActor` / `DecalComponent` projection quad input (`UNVERIFIED` host approximation).
@@ -1023,7 +1277,7 @@ impl MaterialSlot {
             slot.diffuse_tint = info.diffuse_tint;
             slot.emissive_color = info.emissive_color;
             slot.specular_color = info.specular_color;
-            slot.specular_power = if info.is_master_world()
+            slot.specular_power = if info.is_master_world_vertex_paint_enabled()
                 && !info.unlit()
                 && matches!(info.blend, Blend::Opaque | Blend::Masked)
             {
@@ -1583,7 +1837,12 @@ impl DrawPlan {
         if let Some(lib) = library
             && !lib.decals.is_empty()
         {
-            append_allowlisted_decal_quads(&mut plan, &lib.decals, excluded_levels);
+            append_decal_quads_with_specs(
+                &mut plan,
+                &lib.decals,
+                Some(&lib.decal_specs),
+                excluded_levels,
+            );
         }
         plan
     }
@@ -2602,8 +2861,23 @@ fn clip_decal_to_scene_walls(
     })
 }
 
-/// Appends allowlisted `DecalActor` projection meshes to `plan` (default-deny for unverified decal
-/// materials, skipping any decal whose owning sublevel matches `excluded_levels`; `UNVERIFIED`).
+/// Appends all valid `DecalActor` projection meshes to `plan` using each decal material's exact
+/// [`DecalMaterialSpec`] (`BLEND_Modulate` vs `BLEND_Translucent` vs `BLEND_Additive` vs `BLEND_Masked`
+/// and per-material channel/tint parameters), skipping broken/degenerate decals and any decal whose
+/// owning sublevel matches `excluded_levels` (`basepass_fog_sky_spec.md` §3; live-frame parity `UNVERIFIED`).
+///
+/// Backwards-compatible wrapper over [`append_decal_quads_with_specs`].
+pub fn append_allowlisted_decal_quads(
+    plan: &mut DrawPlan,
+    decals: &[DecalProjection],
+    excluded_levels: &[String],
+) -> usize {
+    append_decal_quads_with_specs(plan, decals, None, excluded_levels)
+}
+
+/// Appends all valid `DecalActor` / `DecalComponent` projection meshes to `plan`, resolving each
+/// decal's exact [`DecalMaterialSpec`] from `specs` (when extracted from packages by `MaterialLibrary`)
+/// or [`decal_material_spec`] fallback.
 ///
 /// When `plan` already contains opaque scene geometry, every decal must validate and clip against
 /// front-facing opaque receiver triangles (with two-stage depth anchoring up to 128 uu behind
@@ -2611,9 +2885,10 @@ fn clip_decal_to_scene_walls(
 /// [`PlanStats::decals_skipped_unbacked`]. When `plan` has no opaque geometry at all (isolated basis
 /// tests), falls back to the outward-facing unit/tiled quad. Returns the number of decal instances
 /// appended.
-pub fn append_allowlisted_decal_quads(
+pub fn append_decal_quads_with_specs(
     plan: &mut DrawPlan,
     decals: &[DecalProjection],
+    specs: Option<&OrderedMap<String, DecalMaterialSpec>>,
     excluded_levels: &[String],
 ) -> usize {
     if decals.is_empty() {
@@ -2688,10 +2963,11 @@ pub fn append_allowlisted_decal_quads(
             };
             (id, fallback_inst)
         };
-        let mat_key = (
-            decal.material.to_ascii_lowercase(),
-            decal.texture.to_ascii_lowercase(),
-        );
+        let mat_lower = decal.material.to_ascii_lowercase();
+        let spec = specs
+            .and_then(|map| map.get(mat_lower.as_str()).copied())
+            .unwrap_or_else(|| decal_material_spec(&decal.material, None, None, None, None, None));
+        let mat_key = (mat_lower, decal.texture.to_ascii_lowercase());
         let slot_id = *slot_by_key.entry(mat_key).or_insert_with(|| {
             plan.slots.push(MaterialSlot {
                 path: decal.material.clone(),
@@ -2701,16 +2977,16 @@ pub fn append_allowlisted_decal_quads(
                     stub: is_stub(&decal.texture),
                 }],
                 constant: None,
-                blend: Blend::Translucent,
-                unlit: true,
+                blend: spec.blend,
+                unlit: spec.unlit,
                 clip: DEFAULT_CLIP,
                 sky: None,
                 normal_candidates: Vec::new(),
                 emissive_candidates: Vec::new(),
                 specular_candidates: Vec::new(),
-                diffuse_tint: [1.0, 1.0, 1.0],
+                diffuse_tint: spec.slot_diffuse_tint(),
                 emissive_color: [0.0, 0.0, 0.0],
-                specular_color: DEFAULT_DIELECTRIC_SPECULAR_COLOR,
+                specular_color: [0.0, 0.0, 0.0],
                 specular_power: DEFAULT_SPECULAR_POWER,
                 snow_overlay: [0.0, 0.0, 0.0, 0.0],
             });
@@ -3037,7 +3313,7 @@ mod l6_7_tests {
         mw_info.blend = Blend::Opaque;
         mw_info.specular_power = 32.0;
         lib.materials
-            .insert("Prop_SancBuildings_02.Material.Mati_Wall".into(), mw_info);
+            .insert("Prop_SancBuildings_02.Material.Mati_Wall".into(), mw_info.clone());
 
         let mut md_info = MaterialInfo::empty();
         md_info.base = Some(MAT_MOUNTAIN_DISTANT_PATH.into());
@@ -3050,6 +3326,23 @@ mod l6_7_tests {
         lib.materials
             .insert(MAT_MOUNTAIN_DISTANT_PATH.into(), md_info);
 
+        // Without `sw_VertexPaint = true`, Master_World must NOT enable OverrideVertexColors.
+        let mw_slot_no_vp = MaterialSlot::new(
+            "Prop_SancBuildings_02.Material.Mati_Wall",
+            s.materials
+                .get("Prop_SancBuildings_02.Material.Mati_Wall")
+                .unwrap(),
+            Some(&lib),
+        );
+        assert_eq!(
+            unpack_specular_power_and_master_world(mw_slot_no_vp.specular_power),
+            (32.0, false)
+        );
+
+        // With `sw_VertexPaint = true`, Master_World packs the OverrideVertexColors flag cleanly.
+        mw_info.static_switches.push(("sw_VertexPaint".into(), true));
+        lib.materials
+            .insert("Prop_SancBuildings_02.Material.Mati_Wall".into(), mw_info);
         let mw_slot = MaterialSlot::new(
             "Prop_SancBuildings_02.Material.Mati_Wall",
             s.materials
@@ -3104,8 +3397,13 @@ mod l6_7_tests {
             offset_y: 0.0,
             decal_rotation_deg: 0.0,
         };
-        let denied = DecalProjection {
+        let concrete_modulate = DecalProjection {
             material: "Prop_Decals.DMat_WallConcrete_02".into(),
+            texture: "Prop_Decals.WallConcrete_02_Dif".into(),
+            ..allowlisted.clone()
+        };
+        let collision_denied = DecalProjection {
+            material: "Common_Meshes.Collision.Mat_Collision".into(),
             ..allowlisted.clone()
         };
         let degenerate = DecalProjection {
@@ -3120,17 +3418,32 @@ mod l6_7_tests {
         assert!(is_allowlisted_decal_material(
             "Sanctuary_P:Prop_Decals.DMat_GrafittoBurrito"
         ));
-        assert!(!is_allowlisted_decal_material("Prop_Decals.DMat_WallConcrete_02"));
+        assert!(is_allowlisted_decal_material("Prop_Decals.DMat_WallConcrete_02"));
+        assert!(!is_allowlisted_decal_material("Common_Meshes.Collision.Mat_Collision"));
 
         let added = append_allowlisted_decal_quads(
             &mut plan,
-            &[allowlisted.clone(), denied, degenerate, excluded_level],
+            &[
+                allowlisted.clone(),
+                concrete_modulate,
+                collision_denied,
+                degenerate,
+                excluded_level,
+            ],
             &["Synth_Outer".into()],
         );
-        assert_eq!(added, 1, "only the valid allowlisted decal must be appended");
-        assert_eq!(plan.batches.len(), base_batches + 1);
+        assert_eq!(added, 2, "both valid decals must be appended while collision/degenerate/excluded are skipped");
+        assert_eq!(plan.batches.len(), base_batches + 2);
 
-        let batch = plan.batches.last().unwrap();
+        let batch = plan
+            .batches
+            .iter()
+            .find(|b| {
+                b.key
+                    .material
+                    .is_some_and(|i| plan.slots[i as usize].path == crate::material::DMAT_GRAFITTO_BURRITO_PATH)
+            })
+            .expect("Grafitto decal batch");
         assert_eq!(batch.instances.len(), 1);
         let inst = &batch.instances[0];
         // Center shifted forward along hit_normal (-X) by DECAL_SURFACE_BIAS_UU.
@@ -3149,7 +3462,7 @@ mod l6_7_tests {
         assert!(!batch.key.two_sided, "wall decals must cull back faces");
         assert!(!batch.key.mirrored, "wall decals must have positive determinant");
         let slot = &plan.slots[batch.key.material.unwrap() as usize];
-        assert_eq!(slot.blend, Blend::Translucent);
+        assert_eq!(slot.blend, Blend::Modulate);
         assert!(slot.unlit);
 
         // On a populated opaque scene with no wall near `[100, 200, 50]`, the same floating decal
@@ -3419,5 +3732,157 @@ mod l6_7_tests {
         let plus_y = inst.world.apply([0.0, 0.5, 0.0, 1.0]);
         assert!((plus_x[2] - (-100.0)).abs() < 1e-3, "rotated +U should point -Z: {plus_x:?}");
         assert!((plus_y[1] - (-50.0)).abs() < 1e-3, "rotated +V should point -Y: {plus_y:?}");
+    }
+
+    #[test]
+    fn w8_4_decal_material_specs_and_master_world_vertex_paint_gating() {
+        // 1. Exact compiled BL2 decal channel modes & blend modes (basepass_fog_sky_spec.md §3.2).
+        let floor = decal_material_spec("Prop_Decals.DMat_StainedFloor", None, None, None, None, None);
+        assert_eq!(floor.blend, Blend::Modulate);
+        assert!(floor.unlit);
+        assert_eq!(floor.channel_mode, DecalChannelMode::BlueChannel);
+        // Blue channel only: tex_rgb = [0.9, 0.8, 0.2] -> C_mod = [0.2, 0.2, 0.2].
+        let floor_out = floor.evaluate_modulate([0.9, 0.8, 0.2], 1.0, 1.0);
+        assert!((floor_out[0] - 0.2).abs() < 1e-5 && (floor_out[2] - 0.2).abs() < 1e-5);
+
+        let grunge = decal_material_spec("Prop_Decals.DMat_Grunge_03", None, None, None, None, None);
+        assert_eq!(grunge.blend, Blend::Modulate);
+        assert_eq!(
+            grunge.channel_mode,
+            DecalChannelMode::GreenChannelNeutralLerp {
+                neutral_lerp: [0.3, 0.2, 0.1]
+            }
+        );
+        // Green channel = 0.0 -> lerp(0.0, 1.0, (0.3, 0.2, 0.1)) = (0.3, 0.2, 0.1).
+        let grunge_out = grunge.evaluate_modulate([0.9, 0.0, 0.9], 1.0, 1.0);
+        assert!((grunge_out[0] - 0.3).abs() < 1e-5);
+        assert!((grunge_out[1] - 0.2).abs() < 1e-5);
+        assert!((grunge_out[2] - 0.1).abs() < 1e-5);
+
+        let graf = decal_material_spec("Prop_Decals.DMat_GrafittoBurrito", None, None, None, None, None);
+        assert_eq!(graf.blend, Blend::Modulate);
+        assert_eq!(graf.channel_mode, DecalChannelMode::RgbPlusBrightness { brightness: 0.2 });
+        let graf_out = graf.evaluate_modulate([0.1, 0.2, 0.3], 1.0, 1.0);
+        assert!((graf_out[0] - 0.3).abs() < 1e-5 && (graf_out[1] - 0.4).abs() < 1e-5 && (graf_out[2] - 0.5).abs() < 1e-5);
+
+        let parking = decal_material_spec("Prop_Decals.Materials.DMat_ParkingLine", None, None, None, None, None);
+        assert_eq!(parking.blend, Blend::Translucent);
+        assert!(!parking.unlit);
+        let (p_rgb, p_a) = parking.evaluate_translucent([0.8, 0.8, 0.8, 1.0], 1.0);
+        assert!((p_rgb[0] - 0.6).abs() < 1e-5 && (p_a - 0.2).abs() < 1e-5);
+
+        let tire = decal_material_spec("Prop_Decals.Materials.DMat_TireMarks", None, None, None, None, None);
+        assert_eq!(tire.blend, Blend::Translucent);
+        let (t_rgb, t_a) = tire.evaluate_translucent([0.6, 0.2, 0.2, 1.0], 1.0);
+        assert_eq!(t_rgb, [0.01, 0.01, 0.01]);
+        assert!((t_a - 0.3).abs() < 1e-5);
+
+        // 2. Master_World OverrideVertexColors is enabled ONLY when sw_VertexPaint == true.
+        let mut lib = MaterialLibrary::default();
+        let mut mw_off = crate::material::MaterialInfo::empty();
+        mw_off.base = Some(crate::material::MASTER_WORLD_PATH.into());
+        mw_off.static_switches = vec![("sw_VertexPaint".into(), false)];
+        lib.materials.insert("Synth.MW_NoVP".into(), mw_off);
+
+        let mut mw_on = crate::material::MaterialInfo::empty();
+        mw_on.base = Some(crate::material::MASTER_WORLD_PATH.into());
+        mw_on.static_switches = vec![("sw_VertexPaint".into(), true)];
+        lib.materials.insert("Synth.MW_WithVP".into(), mw_on);
+
+        let empty_sm = SceneMaterial {
+            class: "Engine.MaterialInstanceConstant".into(),
+            parent: Some(crate::material::MASTER_WORLD_PATH.into()),
+            textures: Vec::new(),
+            two_sided: None,
+            status: MaterialStatus::Read,
+        };
+        let slot_off = MaterialSlot::new("Synth.MW_NoVP", &empty_sm, Some(&lib));
+        let slot_on = MaterialSlot::new("Synth.MW_WithVP", &empty_sm, Some(&lib));
+        assert!(
+            !crate::material::unpack_specular_power_and_master_world(slot_off.specular_power).1,
+            "Master_World with sw_VertexPaint=false must NOT pack OverrideVertexColors flag"
+        );
+        assert!(
+            crate::material::unpack_specular_power_and_master_world(slot_on.specular_power).1,
+            "Master_World with sw_VertexPaint=true MUST pack OverrideVertexColors flag"
+        );
+    }
+
+    #[test]
+    #[ignore = "reads the installed game (OW_BL2_ROOT)"]
+    fn w8_4_real_install_sanctuary_decals_audit() {
+        use ow_defs::DefStore;
+        use ow_defs::identity::IdentityPolicy;
+        use ow_object::heap::ObjectSpace;
+        use std::path::PathBuf;
+
+        let root = std::env::var_os("OW_BL2_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2")
+            });
+        let install = crate::find_install(&root).expect("BL2 install");
+        let mut defs = DefStore::open(
+            install.cooked.clone(),
+            IdentityPolicy::FirstInScanOrder,
+            ow_core::ParityMode::Off,
+        )
+        .expect("DefStore");
+        let mut space = ObjectSpace::new();
+        let pkg = ow_core::PackageName::parse("Sanctuary_P").unwrap();
+        let scene = Scene::load(&mut defs, &mut space, &SceneAssets::new(install.cooked.clone()), &pkg)
+            .expect("Scene::load");
+        let library = MaterialLibrary::read(&mut defs, &mut space, &scene);
+        let total_extracted = library.decals.len();
+        let modulate_extracted = library
+            .decals
+            .iter()
+            .filter(|d| {
+                library
+                    .decal_specs
+                    .get(d.material.to_ascii_lowercase().as_str())
+                    .is_some_and(|s| s.blend == Blend::Modulate)
+            })
+            .count();
+        let translucent_extracted = library
+            .decals
+            .iter()
+            .filter(|d| {
+                library
+                    .decal_specs
+                    .get(d.material.to_ascii_lowercase().as_str())
+                    .is_some_and(|s| s.blend == Blend::Translucent)
+            })
+            .count();
+        let plan = DrawPlan::build_with(&scene, Some(&library));
+        let clipped_decal_instances: usize = plan
+            .batches
+            .iter()
+            .filter(|b| {
+                plan.meshes
+                    .get(b.key.mesh as usize)
+                    .is_some_and(|m| m.path.starts_with("OpenWillow.DecalQuad."))
+            })
+            .map(|b| b.instances.len())
+            .sum();
+        eprintln!(
+            "W8-4 SANCTUARY DECALS AUDIT: extracted={total_extracted} modulate={modulate_extracted} \
+             translucent={translucent_extracted} distinct_specs={} clipped_in_plan={clipped_decal_instances} \
+             unbacked_skipped={}",
+            library.decal_specs.len(),
+            plan.stats.decals_skipped_unbacked
+        );
+        assert!(
+            total_extracted >= 250,
+            "expected >= 250/293 valid Sanctuary decals extracted (up from 33/293), got {total_extracted}"
+        );
+        assert!(
+            modulate_extracted >= 200,
+            "expected >= 200 BLEND_Modulate Sanctuary decals, got {modulate_extracted}"
+        );
+        assert!(
+            clipped_decal_instances > 100,
+            "expected > 100 clipped decal instances in Sanctuary DrawPlan, got {clipped_decal_instances}"
+        );
     }
 }
