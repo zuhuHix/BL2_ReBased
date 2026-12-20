@@ -333,20 +333,13 @@ impl<'a> TailCursor<'a> {
     }
 }
 
-/// Structurally decodes the six navigation, cover, and pylon list references from level export `level`'s untagged
-/// tail in `pkg` (`NATIVE_WORLD_NAV_DATASTORE_LEVELUP_AND_PATH_NAME_GAPS.md` section 1.1, UNVERIFIED in game).
-/// Every count, element size, and skip length is bounds-checked against the export slice before advancing.
-pub fn decode_level_list_refs(pkg: &Package, level: i32) -> Result<LevelListRefs, String> {
-    let object = pkg.object(level).map_err(|e| e.to_string())?;
-    let start = usize::try_from(object.offset).map_err(|_| "negative export offset".to_string())?;
-    let size = usize::try_from(object.size).map_err(|_| "negative export size".to_string())?;
-    let tagged = props::read_tagged(pkg, level, PropertyPrefix::Ordinary.bytes(), &NoArrayTypes)
-        .map_err(|e| e.to_string())?;
-    let end = start.checked_add(size).ok_or_else(|| "export end overflow".to_string())?;
-    let tail_start = start.checked_add(tagged.end).ok_or_else(|| "tail start overflow".to_string())?;
-    let tail = pkg.data.get(tail_start..end).ok_or_else(|| "level tail past package data".to_string())?;
-
-    let mut cur = TailCursor::new(tail);
+/// Decodes the leading level tail prefix up through `GameSequences[]` (sections 1-3 of `ULevel::Serialize`).
+/// Strict: every field, string length, array count, and export reference is bounds-checked against the export tail.
+fn decode_tail_through_game_sequences(
+    pkg: &Package,
+    level: i32,
+    cur: &mut TailCursor<'_>,
+) -> Result<Vec<i32>, String> {
     // 1. Level base actor list.
     let owner = cur.i32("Actors.Owner")?;
     if owner != level {
@@ -370,7 +363,66 @@ pub fn decode_level_list_refs(pkg: &Package, level: i32) -> Result<LevelListRefs
     let mc_count = cur.count("ModelComponents")?;
     cur.skip_n(mc_count, 4, "ModelComponents")?;
     let gs_count = cur.count("GameSequences")?;
-    cur.skip_n(gs_count, 4, "GameSequences")?;
+    let gs_bytes = gs_count
+        .checked_mul(4)
+        .ok_or_else(|| "GameSequences: byte count overflow".to_string())?;
+    let gs_end = cur
+        .pos
+        .checked_add(gs_bytes)
+        .ok_or_else(|| "GameSequences: offset overflow".to_string())?;
+    if gs_end > cur.data.len() {
+        return Err(format!(
+            "GameSequences: needs {gs_bytes} bytes at offset {} but tail has {} bytes",
+            cur.pos,
+            cur.data.len()
+        ));
+    }
+    let mut sequences = Vec::with_capacity(gs_count);
+    for _ in 0..gs_count {
+        let r = cur.i32("GameSequences[i]")?;
+        if r != 0 {
+            if r < 0 {
+                return Err(format!("GameSequences entry ({r}) is an import reference, expected an export of the level"));
+            }
+            pkg.object(r).map_err(|e| format!("GameSequences entry ({r}): {e}"))?;
+            sequences.push(r);
+        }
+    }
+    Ok(sequences)
+}
+
+/// Structurally decodes `GameSequences[]` (export indices of root `Engine.Sequence` / `Main_Sequence` objects)
+/// from level export `level`'s untagged tail in `pkg` (UNVERIFIED in game).
+/// Fails cleanly with `Err` on truncated tails, negative counts, overflow, import references, or out-of-bounds exports.
+pub fn decode_level_game_sequences(pkg: &Package, level: i32) -> Result<Vec<i32>, String> {
+    let object = pkg.object(level).map_err(|e| e.to_string())?;
+    let start = usize::try_from(object.offset).map_err(|_| "negative export offset".to_string())?;
+    let size = usize::try_from(object.size).map_err(|_| "negative export size".to_string())?;
+    let tagged = props::read_tagged(pkg, level, PropertyPrefix::Ordinary.bytes(), &NoArrayTypes)
+        .map_err(|e| e.to_string())?;
+    let end = start.checked_add(size).ok_or_else(|| "export end overflow".to_string())?;
+    let tail_start = start.checked_add(tagged.end).ok_or_else(|| "tail start overflow".to_string())?;
+    let tail = pkg.data.get(tail_start..end).ok_or_else(|| "level tail past package data".to_string())?;
+
+    let mut cur = TailCursor::new(tail);
+    decode_tail_through_game_sequences(pkg, level, &mut cur)
+}
+
+/// Structurally decodes the six navigation, cover, and pylon list references from level export `level`'s untagged
+/// tail in `pkg` (`NATIVE_WORLD_NAV_DATASTORE_LEVELUP_AND_PATH_NAME_GAPS.md` section 1.1, UNVERIFIED in game).
+/// Every count, element size, and skip length is bounds-checked against the export slice before advancing.
+pub fn decode_level_list_refs(pkg: &Package, level: i32) -> Result<LevelListRefs, String> {
+    let object = pkg.object(level).map_err(|e| e.to_string())?;
+    let start = usize::try_from(object.offset).map_err(|_| "negative export offset".to_string())?;
+    let size = usize::try_from(object.size).map_err(|_| "negative export size".to_string())?;
+    let tagged = props::read_tagged(pkg, level, PropertyPrefix::Ordinary.bytes(), &NoArrayTypes)
+        .map_err(|e| e.to_string())?;
+    let end = start.checked_add(size).ok_or_else(|| "export end overflow".to_string())?;
+    let tail_start = start.checked_add(tagged.end).ok_or_else(|| "tail start overflow".to_string())?;
+    let tail = pkg.data.get(tail_start..end).ok_or_else(|| "level tail past package data".to_string())?;
+
+    let mut cur = TailCursor::new(tail);
+    let _sequences = decode_tail_through_game_sequences(pkg, level, &mut cur)?;
 
     // 4. Texture streaming instance maps.
     let tmap_count = cur.count("TextureToInstancesMap")?;

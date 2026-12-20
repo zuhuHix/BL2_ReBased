@@ -242,6 +242,9 @@ pub struct MapReport {
     /// The persistent level first, then the streaming levels in `StreamingLevels` order.
     pub levels: Vec<LevelReport>,
     pub world_info: ObjRef,
+    /// Root `Engine.Sequence` objects decoded from each loaded level's `PersistentLevel.GameSequences[]`
+    /// (persistent level first, then streaming sublevels in load order; UNVERIFIED in game).
+    pub game_sequences: Vec<ObjRef>,
     /// Streaming level names `StreamingLevels` gives that no file holds (not loaded).
     pub missing_levels: Vec<String>,
     /// The native steps the load does not run (module documentation).
@@ -286,6 +289,7 @@ pub fn load_map(world: &mut World, map: &PackageName) -> Result<MapReport, MapEr
     let world_info_class = vm.find_class("Engine.WorldInfo")?;
     let (package, list) = level_of(vm, map)?;
     let mut levels = Vec::new();
+    let mut game_sequences = Vec::new();
 
     // The persistent level: its WorldInfo first.
     let mut report = LevelReport {
@@ -309,6 +313,7 @@ pub fn load_map(world: &mut World, map: &PackageName) -> Result<MapReport, MapEr
         actor_class,
         &mut report,
     )?;
+    collect_level_game_sequences(vm, package, list.level, map.as_str(), &mut game_sequences);
     levels.push(report);
 
     // The streaming levels the persistent WorldInfo names, in order; each from its index 1.
@@ -333,7 +338,7 @@ pub fn load_map(world: &mut World, map: &PackageName) -> Result<MapReport, MapEr
         // Validate each streaming level's item 0 before omitting it from placement.
         load_world_info(vm, package, list.actors[0], world_info_class)?;
         let mut report = LevelReport {
-            name,
+            name: name.clone(),
             listed: list.actors.len(),
             nulls: list.actors.iter().filter(|&&r| r == 0).count(),
             ..LevelReport::default()
@@ -346,14 +351,84 @@ pub fn load_map(world: &mut World, map: &PackageName) -> Result<MapReport, MapEr
             actor_class,
             &mut report,
         )?;
+        collect_level_game_sequences(vm, package, list.level, &name, &mut game_sequences);
         levels.push(report);
     }
+    world
+        .record_game_sequences(game_sequences.iter().copied())
+        .map_err(|e| match e {
+            super::WorldError::Vm(v) => MapError::Vm(v),
+            other => MapError::Vm(VmError::Script {
+                function: "mapload::load_map".into(),
+                message: other.to_string(),
+            }),
+        })?;
     Ok(MapReport {
         levels,
         world_info,
+        game_sequences,
         missing_levels,
         pending: pending(),
     })
+}
+
+/// Decodes and resolves `PersistentLevel.GameSequences[]` for one loaded level package, verifying that every
+/// resolved export derives from `Engine.Sequence` before appending unique handles to `out`. Any tail decode,
+/// handle resolution, or class mismatch failure is logged explicitly to `vm.log` rather than silently discarded.
+fn collect_level_game_sequences(
+    vm: &mut ow_vm::api::Vm,
+    package: PackageId,
+    level: i32,
+    level_name: &str,
+    out: &mut Vec<ObjRef>,
+) {
+    let refs = {
+        let pkg = vm.defs.packages().get(package);
+        crate::world::nav_join::decode_level_game_sequences(pkg, level)
+    };
+    let seq_indices = match refs {
+        Ok(indices) => indices,
+        Err(why) => {
+            vm.log.push(format!("mapload: {level_name} GameSequences[] decode skipped: {why}"));
+            return;
+        }
+    };
+    if seq_indices.is_empty() {
+        return;
+    }
+    let Ok(seq_class) = vm.find_class("Engine.Sequence") else {
+        vm.log.push(format!(
+            "mapload: {level_name} GameSequences[] skipped ({} entries): Engine.Sequence class not found",
+            seq_indices.len()
+        ));
+        return;
+    };
+    for r in seq_indices {
+        match vm.defs.resolve_ref(&mut vm.space, package, r) {
+            Ok(Some(handle)) => {
+                let is_seq = vm
+                    .space
+                    .heap
+                    .get(handle)
+                    .ok()
+                    .is_some_and(|obj| !obj.destroyed && vm.space.classes.is_child_of(obj.class, seq_class));
+                if !is_seq {
+                    let actual = class_path(vm, handle);
+                    vm.log.push(format!(
+                        "mapload: {level_name} GameSequences export {r} ({actual}) does not derive from Engine.Sequence; skipped"
+                    ));
+                    continue;
+                }
+                if !out.contains(&handle) {
+                    out.push(handle);
+                }
+            }
+            Ok(None) => {}
+            Err(why) => {
+                vm.log.push(format!("mapload: {level_name} GameSequences export {r} resolve skipped: {why}"));
+            }
+        }
+    }
 }
 
 /// The map file named `map`, loaded into the store, and its persistent level's list.

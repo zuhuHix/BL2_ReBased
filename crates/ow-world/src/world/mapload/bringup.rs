@@ -464,6 +464,9 @@ pub fn bring_up_for_play(world: &mut World, options: BringUpOptions) -> Result<B
         .map_err(|_| mark.mark_all(&world.vm, VmError::ServiceBorrowed("Actors")))?
         .begin_play();
     let vm = &mut world.vm;
+    if let Err(e) = crate::world::notify_level_sequence_bringup(vm, crate::world::SequenceBringupEvent::BeginPlay) {
+        out.failures.push(failure(vm, "GameSequences.BeginPlay", info, &mark.mark_all(vm, e)));
+    }
     let routed = route(vm, &mark, game, &list, skip_static, &mut stopped, &mut out);
     // bStartup is cleared on the error path too: it is set only while begin play is routed.
     actors::set_field(&mut vm.space, info, "bStartup", Value::Bool(false)).map_err(|e| mark.mark_all(vm, e))?;

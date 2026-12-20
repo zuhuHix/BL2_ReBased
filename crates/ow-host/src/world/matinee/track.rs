@@ -801,6 +801,25 @@ pub fn read_track_gate(space: &ObjectSpace, track: ObjRef) -> Result<TrackGate, 
 /// Reads movement track `track` (module notes): `Err` with a `NotYet` for what is not supported, or with a data error
 /// as a `NotYet` naming the property.
 pub fn read_move(space: &ObjectSpace, track: ObjRef) -> Result<MoveTrack, NotYet> {
+    read_move_inner(space, track, None)
+}
+
+/// Live-play `ParityMode::Off` variant of [`read_move`]: degrades unsupported move-track sub-features
+/// (`SubTracks`, `LookupTrack` group keys, `IMR_LookAtGroup`) cleanly with structured diagnostic counts in `skipped`
+/// instead of halting world tick 1 (UNVERIFIED in game).
+pub fn read_move_live_play(
+    space: &ObjectSpace,
+    track: ObjRef,
+    skipped: &mut ow_core::DetMap<String, usize>,
+) -> Result<MoveTrack, NotYet> {
+    read_move_inner(space, track, Some(skipped))
+}
+
+fn read_move_inner(
+    space: &ObjectSpace,
+    track: ObjRef,
+    mut skipped: Option<&mut ow_core::DetMap<String, usize>>,
+) -> Result<MoveTrack, NotYet> {
     let not_yet = |what: String| NotYet::not_read(what, RECORD);
     let data = |e: String| NotYet::not_read(format!("an InterpTrackMove the reader refuses: {e}"), RECORD);
     let use_quat_interpolation = optional_bool(space, track, "bUseQuatInterpolation", false).map_err(data)?;
@@ -811,7 +830,11 @@ pub fn read_move(space: &ObjectSpace, track: ObjRef) -> Result<MoveTrack, NotYet
         if let Value::Array(subs) = val
             && !subs.is_empty()
         {
-            return Err(not_yet("an InterpTrackMove with sub-tracks".into()));
+            if let Some(diag) = skipped.as_deref_mut() {
+                crate::world::insert_capped_diag(diag, "InterpTrackMove.SubTracks".to_string(), 1);
+            } else {
+                return Err(not_yet("an InterpTrackMove with sub-tracks".into()));
+            }
         }
     }
     // The lookup track runs beside the keys; a key is a lookup key when its point names a group (not `None`).
@@ -827,18 +850,37 @@ pub fn read_move(space: &ObjectSpace, track: ObjRef) -> Result<MoveTrack, NotYet
                 _ => true,
             })
         {
-            return Err(not_yet("an InterpTrackMove with lookup keys (a key that names a group)".into()));
+            if let Some(diag) = skipped.as_deref_mut() {
+                crate::world::insert_capped_diag(diag, "InterpTrackMove.LookupTrack".to_string(), 1);
+            } else {
+                return Err(not_yet("an InterpTrackMove with lookup keys (a key that names a group)".into()));
+            }
         }
     }
     let frame = match enum_name(space, track, "MoveFrame").map_err(data)?.as_deref() {
         Some("IMF_World") => MoveFrame::World,
         Some("IMF_RelativeToInitial") => MoveFrame::RelativeToInitial,
-        other => return Err(not_yet(format!("an InterpTrackMove with MoveFrame {other:?}"))),
+        other => {
+            if let Some(diag) = skipped.as_deref_mut() {
+                crate::world::insert_capped_diag(diag, format!("InterpTrackMove.MoveFrame({other:?})"), 1);
+                MoveFrame::World
+            } else {
+                return Err(not_yet(format!("an InterpTrackMove with MoveFrame {other:?}")));
+            }
+        }
     };
     let rot_mode = match enum_name(space, track, "RotMode").map_err(data)?.as_deref() {
         Some("IMR_Keyframed") => RotMode::Keyframed,
         Some("IMR_Ignore") => RotMode::Ignore,
-        other => return Err(not_yet(format!("an InterpTrackMove with RotMode {other:?}"))),
+        other => {
+            if let Some(diag) = skipped.as_deref_mut() {
+                let label = other.unwrap_or("None");
+                crate::world::insert_capped_diag(diag, format!("InterpTrackMove.RotMode({label})"), 1);
+                RotMode::Ignore
+            } else {
+                return Err(not_yet(format!("an InterpTrackMove with RotMode {other:?}")));
+            }
+        }
     };
     let disable_movement = optional_bool(space, track, "bDisableMovement", false).map_err(data)?;
     Ok(MoveTrack {
