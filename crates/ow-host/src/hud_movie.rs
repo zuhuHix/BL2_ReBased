@@ -117,15 +117,15 @@ pub const HUD_BOOTUP_COOLDOWN_SEC: f32 = 0.2;
 pub const HUD_CRITICAL_HEALTH_FRAC: f32 = 0.25;
 
 /// Diagonal component (stage px) of the continuous 8-direction opaque `#000000` outline ring for
-/// native `$WillowBody` dialogue subtitles (`±1.5 px` on NE/NW/SE/SW -> `2.12 px` radius, paired
-/// with [`SUBTITLE_STROKE_CARDINAL_OFFSET_PX`] = `±2.0 px` on N/S/E/W at `_alpha = 100.0`, closing
-/// all cardinal stem gaps and hitting exact `0/255` jet-black per `ref_01.png` /
-/// `ref_angel_live.png`; **UNVERIFIED** host calibration).
-pub const SUBTITLE_STROKE_OFFSET_PX: f64 = 1.5;
+/// native `$WillowBody` dialogue subtitles (`±1.25 px` on NE/NW/SE/SW -> `1.77 px` radius, paired
+/// with [`SUBTITLE_STROKE_CARDINAL_OFFSET_PX`] = `±1.75 px` on N/S/E/W at `_alpha = 100.0`,
+/// matching `ref_angel_live.png`'s crisp ~2 px jet-black outline around unbolded white glyphs;
+/// **UNVERIFIED** host calibration).
+pub const SUBTITLE_STROKE_OFFSET_PX: f64 = 1.25;
 
 /// Cardinal component (stage px) of the continuous 8-direction opaque `#000000` subtitle outline
-/// (`±2.0 px` on N/S/E/W; **UNVERIFIED** host calibration).
-pub const SUBTITLE_STROKE_CARDINAL_OFFSET_PX: f64 = 2.0;
+/// (`±1.75 px` on N/S/E/W; **UNVERIFIED** host calibration).
+pub const SUBTITLE_STROKE_CARDINAL_OFFSET_PX: f64 = 1.75;
 
 /// Opacity (`0..=100`) applied to all 8 subtitle outline `TextField` copies (`100.0` = fully
 /// opaque `#000000` so bright backgrounds cannot bleed into `48/255` grey; **UNVERIFIED** host
@@ -344,36 +344,61 @@ const BOOT_HIDDEN_CLIPS: &[&str] = &[
 ];
 
 /// Horizontal origin (`1280x720` stage px) of the native `$WillowBody` dialogue subtitle box
-/// (`x = 120..1160`, centered at `640`, matching live `ref_angel_live.png`'s `x = 138..1135`
-/// single-line subtitle span; **UNVERIFIED** fitted host calibration).
-pub const SUBTITLE_BOX_X: f64 = 120.0;
-/// Top-down anchor Y (`1280x720` stage px) of the native `$WillowBody` dialogue subtitle box,
-/// sitting cleanly below `p1.init`'s horizontal cyan progress bar (`y <= 508.0`; **UNVERIFIED**).
-pub const SUBTITLE_BOX_TOP_Y: f64 = 532.0;
-/// Width (`1280x720` stage px) of the native `$WillowBody` dialogue subtitle box (`x = 120..1160`).
-pub const SUBTITLE_BOX_W: f64 = 1040.0;
-/// TextField height (`1280x720` stage px; band `y = 532..644`) providing headroom for up to
-/// 3 lines of `$WillowBody` size-22 glyphs without vertical clipping (**UNVERIFIED**).
+/// (`x = 110..1170`, centered at `640`, matching live `ref_angel_live.png`'s `x = 138..1135`
+/// single-line subtitle span for a 92–95 character line; **UNVERIFIED** fitted host calibration).
+pub const SUBTITLE_BOX_X: f64 = 110.0;
+/// Width (`1280x720` stage px) of the native `$WillowBody` dialogue subtitle box (`x = 110..1170`).
+pub const SUBTITLE_BOX_W: f64 = 1060.0;
+/// Bottom-aligned anchor Y (`1280x720` stage px) for the native `$WillowBody` dialogue subtitle
+/// block, calibrated against `ref_angel_live.png` (`white y = 537..561`, `black y = 535..563`;
+/// `560.0 - 29.0 = 531.0` lands unbolded `$WillowBody` white glyphs at `y = 539..561`, well above
+/// `HUD_XP_BAR_TOP_Y = 661.0`; **UNVERIFIED** fitted host calibration).
+pub const SUBTITLE_BOTTOM_Y: f64 = 560.0;
+/// Minimum top Y ceiling (`1280x720` stage px) for bottom-aligned multi-line subtitles, sitting
+/// strictly below `p1.init`'s horizontal cyan progress bar (`<= 508.0`; **UNVERIFIED**).
+pub const SUBTITLE_MIN_TOP_Y: f64 = 512.0;
+/// Nominal 1-line `textHeight` (px) of unbolded `$WillowBody` at [`SUBTITLE_FONT_SIZE_PX`] used
+/// when a synthetic headless SWF omits embedded font outlines (`textHeight == 0`; **UNVERIFIED**).
+pub const SUBTITLE_SINGLE_LINE_HEIGHT_PX: f64 = 29.0;
+/// Default 1-line top Y (`1280x720` stage px; `SUBTITLE_BOTTOM_Y - SUBTITLE_SINGLE_LINE_HEIGHT_PX`
+/// = `531.0`, placing 1-line white glyphs at `y ~= 539..561` per `ref_angel_live.png`; **UNVERIFIED**).
+pub const SUBTITLE_BOX_TOP_Y: f64 = SUBTITLE_BOTTOM_Y - SUBTITLE_SINGLE_LINE_HEIGHT_PX;
+/// TextField height (`1280x720` stage px) providing headroom for up to 3 lines of unbolded
+/// `$WillowBody` glyphs without vertical clipping (**UNVERIFIED**).
 pub const SUBTITLE_BOX_H: f64 = 112.0;
-/// Subtitle font size in points (`$WillowBody`, measured `29 px` 1-line `textHeight` and `30 px`
-/// line pitch in `UI_HUD/HUD.swf`; matches real BL2's `~25 px` rendered glyph height; **UNVERIFIED**).
+/// Subtitle font size in points (unbolded `$WillowBody`; calibrated against `ref_angel_live.png`'s
+/// `25 px` white glyph height and `998 px` 95-char single-line width; **UNVERIFIED**).
 pub const SUBTITLE_FONT_SIZE_PX: u32 = 22;
 /// Maximum visible lines per paginated subtitle segment (`<= 3` lines so captions stay strictly
 /// above `Hud3dWarp` `y0 = 618.0` and the XP bar at `y = 661.0`).
 pub const SUBTITLE_MAX_VISIBLE_LINES: usize = 3;
 /// Maximum Ruffle-measured `textHeight` (px) for a single subtitle page at `size="22"`
-/// (measured on `UI_HUD/HUD.swf`: 1 line = `29 px`, 2 lines = `59 px`, 3 lines = `89 px`,
-/// 4 lines = `119 px`; `92.0 px` admits up to 3 lines and triggers re-pagination on line 4+).
+/// (1 line `<= 32 px`, 3 lines `<= 92 px`; triggers re-pagination on line 4+; **UNVERIFIED**).
 pub const SUBTITLE_MAX_TEXT_HEIGHT_PX: f64 = 92.0;
-/// Conservative per-page character budget for 3 lines of `$WillowBody` size-22 inside `820 px`
-/// width (measured `65..72` mixed-case chars/line in `UI_HUD/HUD.swf`; **UNVERIFIED**).
-pub const SUBTITLE_MAX_PAGE_CHARS: usize = 195;
+/// Conservative per-page character budget for up to 3 lines of unbolded `$WillowBody` inside
+/// `SUBTITLE_BOX_W` (`1060 px`; **UNVERIFIED**).
+pub const SUBTITLE_MAX_PAGE_CHARS: usize = 240;
 /// Lower bound on character budget when live Ruffle font-metric tightening splits wide glyphs.
 const SUBTITLE_MIN_PAGE_CHARS: usize = 48;
 /// Bottom edge of `p1.init`'s horizontal cyan progress bar (`y = 497..508`; **UNVERIFIED**).
 pub const P1_INIT_CYAN_BAR_BOTTOM_Y: f64 = 508.0;
 /// Top edge of the bottom-center XP bar (`x = 440..573, y = 661..670`; **UNVERIFIED**).
 pub const HUD_XP_BAR_TOP_Y: f64 = 661.0;
+
+/// Computes the bottom-aligned Y coordinate (`1280x720` stage px) for a subtitle block of measured
+/// `textHeight`, keeping 1-line subtitles at `ref_angel_live.png`'s band (`531.0`) while growing
+/// upward cleanly below `p1.init` (`>= SUBTITLE_MIN_TOP_Y = 512.0`) and strictly above
+/// `HUD_XP_BAR_TOP_Y = 661.0` (**UNVERIFIED** fitted host calibration).
+pub fn subtitle_box_y_for_text_height(text_height_px: f64) -> f64 {
+    let h = if text_height_px.is_finite() && text_height_px > 0.0 {
+        text_height_px
+    } else {
+        SUBTITLE_SINGLE_LINE_HEIGHT_PX
+    };
+    (SUBTITLE_BOTTOM_Y - h)
+        .min(HUD_XP_BAR_TOP_Y - h - 4.0)
+        .max(SUBTITLE_MIN_TOP_Y)
+}
 
 // ------------------------------------------------------------------------------------------------ pure formulas
 
@@ -7923,11 +7948,12 @@ impl Bl2HudDriver {
             ("__ow_sub_outline_dl", 18_999.0, -SUBTITLE_STROKE_OFFSET_PX, SUBTITLE_STROKE_OFFSET_PX),
         ];
         const SUB_FG_NAME: &str = "__ow_sub_fg";
-        // Top-down centered white `$WillowBody` size-22 subtitles anchored strictly below
-        // `p1.init`'s horizontal cyan progress bar (`y <= 508.0`), inside `x = 120..1160`
-        // (`SUBTITLE_BOX_W = 1040.0`, centered at `640`) and `y = 532..644` (`SUBTITLE_BOX_H = 112.0`):
-        // - Continuous 8-direction opaque (`_alpha = 100.0`) `~2 px` jet-black outline
-        //   (`N/S/E/W` at `±2.0 px` + `NE/NW/SE/SW` at `±1.5 px` via `__ow_sub_shadow` + 7 extra
+        // Bottom-aligned centered unbolded white `$WillowBody` size-22 subtitles anchored strictly
+        // below `p1.init`'s horizontal cyan progress bar (`>= SUBTITLE_MIN_TOP_Y = 512.0 > 508.0`),
+        // inside `x = 110..1170` (`SUBTITLE_BOX_W = 1060.0`, centered at `640`) and anchored to
+        // `SUBTITLE_BOTTOM_Y = 560.0` (`SUBTITLE_BOX_H = 112.0`, 1-line `_y = 531.0`):
+        // - Continuous 8-direction opaque (`_alpha = 100.0`) crisp jet-black outline
+        //   (`N/S/E/W` at `±1.75 px` + `NE/NW/SE/SW` at `±1.25 px` via `__ow_sub_shadow` + 7 extra
         //   fields) eliminating cardinal stem gaps and grey bleed (`ref_01.png`,
         //   `ref_angel_live.png`; **UNVERIFIED** fitted host layout).
         const MAX_METRIC_TIGHTEN_ITERS: usize = 4;
@@ -8056,6 +8082,7 @@ impl Bl2HudDriver {
         }
 
         let mut rendered_page = String::new();
+        let mut measured_text_h = 0.0_f64;
         for iter in 0..=MAX_METRIC_TIGHTEN_ITERS {
             let Some(page_text) = self
                 .active_subtitle
@@ -8067,10 +8094,10 @@ impl Bl2HudDriver {
             };
             let enc_line = encode_html_text(&page_text);
             let fg_html = format!(
-                "<p align=\"center\"><font face=\"$WillowBody\" size=\"{SUBTITLE_FONT_SIZE_PX}\" color=\"#FFFFFF\"><b>{enc_line}</b></font></p>"
+                "<p align=\"center\"><font face=\"$WillowBody\" size=\"{SUBTITLE_FONT_SIZE_PX}\" color=\"#FFFFFF\">{enc_line}</font></p>"
             );
             let shadow_html = format!(
-                "<p align=\"center\"><font face=\"$WillowBody\" size=\"{SUBTITLE_FONT_SIZE_PX}\" color=\"#000000\"><b>{enc_line}</b></font></p>"
+                "<p align=\"center\"><font face=\"$WillowBody\" size=\"{SUBTITLE_FONT_SIZE_PX}\" color=\"#000000\">{enc_line}</font></p>"
             );
             for &(name, _, _, _) in &SUB_OUTLINE_EXTRA {
                 let _ = self.set_string(player, &format!("{name}.htmlText"), &shadow_html);
@@ -8085,6 +8112,7 @@ impl Bl2HudDriver {
             let text_h = self
                 .get_number(player, &format!("{SUB_FG_NAME}.textHeight"))
                 .unwrap_or(0.0);
+            measured_text_h = text_h;
             let max_scroll = self
                 .get_number(player, &format!("{SUB_FG_NAME}.maxscroll"))
                 .unwrap_or(1.0);
@@ -8114,10 +8142,13 @@ impl Bl2HudDriver {
             active.repaginate(next_budget);
         }
 
-        // Explicitly set `_x` as well as `_y` because AVM1 `createTextField` truncates fractional
-        // coordinates to integers whereas `_x`/`_y` properties preserve exact 1/20-px twips.
+        // Bottom-align against `SUBTITLE_BOTTOM_Y` clamped cleanly below `p1.init`
+        // (`SUBTITLE_MIN_TOP_Y`) and strictly above `HUD_XP_BAR_TOP_Y`. Explicitly set `_x` and
+        // `_y` because AVM1 `createTextField` truncates fractional coordinates to integers whereas
+        // `_x`/`_y` properties preserve exact 1/20-px twips.
+        let box_y = subtitle_box_y_for_text_height(measured_text_h);
         let _ = self.set_number(player, &format!("{SUB_FG_NAME}._x"), SUBTITLE_BOX_X);
-        let _ = self.set_number(player, &format!("{SUB_FG_NAME}._y"), SUBTITLE_BOX_TOP_Y);
+        let _ = self.set_number(player, &format!("{SUB_FG_NAME}._y"), box_y);
         let _ = self.set_number(
             player,
             &format!("{SUB_SHADOW_NAME}._x"),
@@ -8126,11 +8157,11 @@ impl Bl2HudDriver {
         let _ = self.set_number(
             player,
             &format!("{SUB_SHADOW_NAME}._y"),
-            SUBTITLE_BOX_TOP_Y + SUBTITLE_STROKE_OFFSET_PX,
+            box_y + SUBTITLE_STROKE_OFFSET_PX,
         );
         for &(name, _, dx, dy) in &SUB_OUTLINE_EXTRA {
             let _ = self.set_number(player, &format!("{name}._x"), SUBTITLE_BOX_X + dx);
-            let _ = self.set_number(player, &format!("{name}._y"), SUBTITLE_BOX_TOP_Y + dy);
+            let _ = self.set_number(player, &format!("{name}._y"), box_y + dy);
             let _ = self.set_bool(player, &format!("{name}._visible"), true);
         }
         self.set_bool(player, &format!("{SUB_SHADOW_NAME}._visible"), true)?;
@@ -15161,8 +15192,8 @@ mod story_a1_hud_tests {
             player.get_variable(handle, "__ow_sub_shadow._visible").unwrap(),
             AsValue::Bool(true)
         );
-        // Top-down wide white `$WillowBody` size 22 bold subtitles with `#000000` drop shadow
-        // at `(230, 532)` width `820` height `112`, NO yellow `#FFE88A` speaker prefix.
+        // Bottom-aligned wide white unbolded `$WillowBody` subtitles with crisp `#000000`
+        // outline, NO bold `<b>` wrapping, and NO yellow `#FFE88A` speaker prefix.
         let fg_html = match player.get_variable(handle, "__ow_sub_fg.htmlText").unwrap() {
             AsValue::String(s) => s,
             other => panic!("expected String for __ow_sub_fg.htmlText, got {other:?}"),
@@ -15173,19 +15204,22 @@ mod story_a1_hud_tests {
         };
         let fg_lower = fg_html.to_ascii_lowercase();
         let sh_lower = shadow_html.to_ascii_lowercase();
+        let expected_size = format!("size=\"{SUBTITLE_FONT_SIZE_PX}\"");
         assert!(
             fg_lower.contains("$willowbody")
-                && fg_lower.contains("size=\"22\"")
+                && fg_lower.contains(&expected_size)
                 && fg_lower.contains("#ffffff")
-                && fg_lower.contains("<b>synthetic line one.</b>"),
-            "foreground subtitle HTML must be bold white size-22 $WillowBody without speaker prefix, got {fg_html:?}"
+                && fg_lower.contains(">synthetic line one.<")
+                && !fg_lower.contains("<b>"),
+            "foreground subtitle HTML must be unbolded white $WillowBody without speaker prefix, got {fg_html:?}"
         );
         assert!(
             sh_lower.contains("$willowbody")
-                && sh_lower.contains("size=\"22\"")
+                && sh_lower.contains(&expected_size)
                 && sh_lower.contains("#000000")
-                && sh_lower.contains("<b>synthetic line one.</b>"),
-            "shadow subtitle HTML must be bold black size-22 $WillowBody without speaker prefix, got {shadow_html:?}"
+                && sh_lower.contains(">synthetic line one.<")
+                && !sh_lower.contains("<b>"),
+            "shadow subtitle HTML must be unbolded black $WillowBody without speaker prefix, got {shadow_html:?}"
         );
         assert!(
             !fg_lower.contains("#ffe88a") && !fg_lower.contains("speaker:") && !sh_lower.contains("speaker:"),
@@ -15224,14 +15258,14 @@ mod story_a1_hud_tests {
             AsValue::Number(v) => v,
             other => panic!("expected Number for __ow_sub_shadow._y, got {other:?}"),
         };
-        assert!((fg_x - SUBTITLE_BOX_X).abs() < 0.5, "SUB_X must be 120.0, got {fg_x}");
+        assert!((fg_x - SUBTITLE_BOX_X).abs() < 0.5, "SUB_X must be {SUBTITLE_BOX_X}, got {fg_x}");
         assert!(
             (sh_x - (SUBTITLE_BOX_X + SUBTITLE_STROKE_OFFSET_PX)).abs() < 0.5,
             "shadow X offset must be +{SUBTITLE_STROKE_OFFSET_PX}, got {sh_x}"
         );
-        assert!((fg_w - SUBTITLE_BOX_W).abs() < 0.5, "SUB_W must be 1040.0, got {fg_w}");
-        assert!((fg_h - SUBTITLE_BOX_H).abs() < 0.5, "SUB_H must be 112.0, got {fg_h}");
-        assert!((fg_y - SUBTITLE_BOX_TOP_Y).abs() < 0.5, "SUB_TOP_Y must be 532.0, got {fg_y}");
+        assert!((fg_w - SUBTITLE_BOX_W).abs() < 0.5, "SUB_W must be {SUBTITLE_BOX_W}, got {fg_w}");
+        assert!((fg_h - SUBTITLE_BOX_H).abs() < 0.5, "SUB_H must be {SUBTITLE_BOX_H}, got {fg_h}");
+        assert!((fg_y - SUBTITLE_BOX_TOP_Y).abs() < 0.5, "SUB_TOP_Y must be {SUBTITLE_BOX_TOP_Y}, got {fg_y}");
         assert!(
             (sh_y - (SUBTITLE_BOX_TOP_Y + SUBTITLE_STROKE_OFFSET_PX)).abs() < 0.5,
             "shadow Y offset must be +{SUBTITLE_STROKE_OFFSET_PX}, got {sh_y} vs {fg_y}"
@@ -16344,18 +16378,42 @@ mod story_a1_hud_tests {
             AsValue::Number(v) => v,
             other => panic!("expected Number for __ow_sub_fg._height, got {other:?}"),
         };
-        assert!((fg_x - 120.0).abs() < 0.5);
-        assert!((fg_w - 1040.0).abs() < 0.5);
+        assert!((fg_x - SUBTITLE_BOX_X).abs() < 0.5);
+        assert!((fg_w - SUBTITLE_BOX_W).abs() < 0.5);
         assert!(((fg_x + fg_w * 0.5) - 640.0).abs() < 0.5, "subtitle box must be centered at x=640");
-        assert!((fg_y - 532.0).abs() < 0.5, "SUB_TOP_Y must be 532.0, got {fg_y}");
-        assert!((fg_h - 112.0).abs() < 0.5, "SUB_H must be 112.0, got {fg_h}");
+        assert!((fg_y - SUBTITLE_BOX_TOP_Y).abs() < 0.5, "SUB_TOP_Y must be {SUBTITLE_BOX_TOP_Y}, got {fg_y}");
+        assert!((fg_h - SUBTITLE_BOX_H).abs() < 0.5, "SUB_H must be {SUBTITLE_BOX_H}, got {fg_h}");
 
-        // Using `$WillowBody` size-22 measured metrics (65 chars => ~662 px wide, 29 px 1-line height),
-        // centered at x = 640: horizontal glyph span is x = 309..971 (inside 270..1010) and vertical
-        // 1-line span is y = 532..561 (inside 530..570).
+        // Bottom-aligned anchor keeps 1-line subtitles at `ref_angel_live.png`'s band and clamps
+        // multi-line captions cleanly below `p1.init` (`SUBTITLE_MIN_TOP_Y > 508.0`) and above XP bar.
+        let y_1line = subtitle_box_y_for_text_height(29.0);
+        let y_2line = subtitle_box_y_for_text_height(58.0);
+        let y_3line = subtitle_box_y_for_text_height(87.0);
+        assert!((y_1line - 531.0).abs() < 1e-6, "1-line band must be 531.0, got {y_1line}");
+        assert!(y_2line >= SUBTITLE_MIN_TOP_Y && y_2line > P1_INIT_CYAN_BAR_BOTTOM_Y);
+        assert!(y_3line >= SUBTITLE_MIN_TOP_Y && y_3line + 87.0 < 618.0);
+
+        // Extreme / non-finite heights must NEVER breach `SUBTITLE_MIN_TOP_Y` or turn negative.
+        for extreme in [0.0, -1.0, 29.0, 150.0, 700.0, f64::MAX, f64::NAN, f64::INFINITY] {
+            let y = subtitle_box_y_for_text_height(extreme);
+            assert!(
+                y.is_finite() && y >= SUBTITLE_MIN_TOP_Y && y <= SUBTITLE_BOTTOM_Y,
+                "subtitle_box_y_for_text_height({extreme}) must stay finite in [{SUBTITLE_MIN_TOP_Y}, {SUBTITLE_BOTTOM_Y}], got {y}"
+            );
+        }
+        assert_eq!(subtitle_box_y_for_text_height(0.0), SUBTITLE_BOX_TOP_Y);
+        assert_eq!(subtitle_box_y_for_text_height(-1.0), SUBTITLE_BOX_TOP_Y);
+        assert_eq!(subtitle_box_y_for_text_height(f64::NAN), SUBTITLE_BOX_TOP_Y);
+        assert_eq!(subtitle_box_y_for_text_height(f64::INFINITY), SUBTITLE_BOX_TOP_Y);
+        assert_eq!(subtitle_box_y_for_text_height(150.0), SUBTITLE_MIN_TOP_Y);
+        assert_eq!(subtitle_box_y_for_text_height(700.0), SUBTITLE_MIN_TOP_Y);
+        assert_eq!(subtitle_box_y_for_text_height(f64::MAX), SUBTITLE_MIN_TOP_Y);
+
+        // Using `$WillowBody` measured metrics, centered at x = 640: horizontal glyph span fits
+        // inside 270..1010 and vertical 1-line span sits inside y = 530..570.
         let center_x = fg_x + fg_w * 0.5;
         let measured_65ch_w = 662.0_f64;
-        let measured_1line_h = 29.0_f64;
+        let measured_1line_h = SUBTITLE_SINGLE_LINE_HEIGHT_PX;
         let glyph_x0 = center_x - measured_65ch_w * 0.5;
         let glyph_x1 = center_x + measured_65ch_w * 0.5;
         let glyph_y0 = fg_y;
@@ -16369,24 +16427,24 @@ mod story_a1_hud_tests {
             "1-line subtitle ({glyph_y0}..{glyph_y1}) must sit inside y 530..570"
         );
 
-        // (c) Top Y (532.0) clears p1.init's cyan progress strip (<= 508.0), and 1-3 line rendered
+        // (c) Minimum top Y clears p1.init's cyan progress strip (<= 508.0), and 1-3 line rendered
         // glyph bottom stays strictly above Hud3dWarp y0 (618.0) and XP bar (661.0).
         assert!(
-            SUBTITLE_BOX_TOP_Y > P1_INIT_CYAN_BAR_BOTTOM_Y,
-            "subtitle top ({SUBTITLE_BOX_TOP_Y}) must clear p1.init cyan strip (<= {P1_INIT_CYAN_BAR_BOTTOM_Y})"
+            SUBTITLE_MIN_TOP_Y > P1_INIT_CYAN_BAR_BOTTOM_Y,
+            "subtitle ceiling ({SUBTITLE_MIN_TOP_Y}) must clear p1.init cyan strip (<= {P1_INIT_CYAN_BAR_BOTTOM_Y})"
         );
         let warp = crate::ui::Hud3dWarp::default_bl2_gameplay();
         let warp_bottom_y0 = f64::from(warp.regions()[0].region.stage_rect[1]);
         assert!((warp_bottom_y0 - 618.0).abs() < 0.5);
-        let three_line_ink_bottom_y = SUBTITLE_BOX_TOP_Y + 83.0; // ~532..615 for 3 lines at size 22
+        let three_line_ink_bottom_y = subtitle_box_y_for_text_height(87.0) + 87.0;
         assert!(
             three_line_ink_bottom_y < warp_bottom_y0,
             "3-line subtitle ink bottom ({three_line_ink_bottom_y}) must stay above Hud3dWarp y0 ({warp_bottom_y0})"
         );
         assert!(
-            SUBTITLE_BOX_TOP_Y + SUBTITLE_BOX_H < HUD_XP_BAR_TOP_Y,
+            SUBTITLE_MIN_TOP_Y + SUBTITLE_BOX_H < HUD_XP_BAR_TOP_Y,
             "full subtitle box bottom ({}) must stay above XP bar ({HUD_XP_BAR_TOP_Y})",
-            SUBTITLE_BOX_TOP_Y + SUBTITLE_BOX_H
+            SUBTITLE_MIN_TOP_Y + SUBTITLE_BOX_H
         );
     }
 
@@ -17391,15 +17449,292 @@ mod story_a1_hud_tests {
         };
         let x0 = 640.0 - tw * 0.5;
         let x1 = 640.0 + tw * 0.5;
-        let y0 = SUBTITLE_BOX_TOP_Y;
+        let y0 = match player.get_variable(handle, "__ow_sub_fg._y").unwrap() {
+            AsValue::Number(v) => v,
+            other => panic!("expected Number _y, got {other:?}"),
+        };
         let y1 = y0 + th;
         assert!(
             x0 >= 270.0 && x1 <= 1010.0,
-            "real $WillowBody size-22 65-char line ({x0}..{x1}, tw={tw}) must fit inside x 270..1010"
+            "real $WillowBody 65-char line ({x0}..{x1}, tw={tw}) must fit inside x 270..1010"
         );
         assert!(
-            th <= 34.0 && y0 >= 530.0 && y1 <= 570.0,
-            "real $WillowBody size-22 65-char line must render on 1 single line inside y 530..570 (th={th}, y={y0}..{y1})"
+            th <= 32.0 && y0 >= 530.0 && y1 <= 570.0,
+            "real $WillowBody 65-char line must render on 1 single line inside y 530..570 (th={th}, y={y0}..{y1})"
+        );
+    }
+
+    /// Real-install 1280x720 GPU proof for Phase 1A calibrated unbolded `$WillowBody` subtitles.
+    ///
+    /// Renders a 92-character synthetic subtitle over a Glacial-blue sky backdrop via real
+    /// `UI_HUD/HUD.swf` + `UiCompositor`, saves `local/scratch/phase1a_subtitle_proof.png`, and
+    /// verifies 1-line fit (`textHeight <= 32 px`), white glyph height (`~20..=25 px`), crisp
+    /// jet-black outline, and zero horizontal/vertical clipping against `ref_angel_live.png`.
+    ///
+    /// Run with:
+    /// `cargo test -p ow-host --release --lib hud_movie::tests::phase1a_real_bl2_hud_92_char_subtitle_gpu_proof -- --ignored --nocapture --test-threads=1`
+    #[test]
+    #[ignore = "requires installed Borderlands 2 packages (Startup.upk) + wgpu adapter"]
+    fn phase1a_real_bl2_hud_92_char_subtitle_gpu_proof() {
+        use crate::executor::block_on;
+        use crate::ui::{Hud3dWarp, UiCompositor, UiScaleMode};
+        use ow_ui::movie::MovieDescriptor;
+        use std::path::PathBuf;
+
+        let root = std::env::var_os("OW_BL2_ROOT")
+            .or_else(|| std::env::var_os("OPENWILLOW_BL2"))
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .or_else(|| {
+                [
+                    PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2"),
+                    PathBuf::from(r"D:\SteamLibrary\steamapps\common\Borderlands 2"),
+                ]
+                .into_iter()
+                .find(|p| p.is_dir())
+            })
+            .expect("Borderlands 2 install not found (set OW_BL2_ROOT or OPENWILLOW_BL2)");
+        let cooked = ow_core::install::cooked_or_join(&root).expect("BL2 CookedPCConsole");
+        let bundle = ow_assets::swf_movie::convert_hud_bundle(&cooked, None)
+            .expect("convert_hud_bundle must succeed on local BL2 install");
+
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .expect("GPU adapter required");
+        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("phase1a subtitle proof"),
+            required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+            ..Default::default()
+        }))
+        .expect("wgpu device required");
+
+        let (w, h) = (1280u32, 720u32);
+        let (rw, rh) = (w * 2, h * 2);
+        let mut player = RuffleMoviePlayer::new_wgpu(
+            instance,
+            adapter,
+            device.clone(),
+            queue.clone(),
+            (rw, rh),
+        )
+        .expect("new_wgpu");
+
+        let (lifted_hud_swf, _) = crate::ui::lift_swf_small_dark_glow_filters(
+            &bundle.hud_swf,
+            crate::ui::HUD_RUFFLE_DARK_GLOW_LIFT_BLUR_PX,
+        )
+        .expect("lift_swf_small_dark_glow_filters");
+        let desc = MovieDescriptor::new("UI_HUD/HUD.swf", lifted_hud_swf);
+        let handle = player
+            .load_with_virtual_assets(&desc, bundle.virtual_assets)
+            .expect("load real HUD.swf");
+        let _ = player.set_scale_mode(handle, UiScaleMode::ExactFit);
+
+        let mut driver = Bl2HudDriver::new(handle);
+        driver.set_gpu_hud_warp(true);
+        driver.set_use_screen_space_vog_overlay(true);
+
+        // Synthetic 92-character caption (`AGENTS.md` Rule 9: zero verbatim game dialogue).
+        let line_92 = "Signal relay calibrated cleanly -- stay along the frozen ridge path and I will guide you now";
+        assert_eq!(line_92.chars().count(), 92, "synthetic test caption must be exactly 92 chars");
+
+        let mut state = Bl2HudState::default();
+        state.health = 10.0;
+        state.max_health = 80.0;
+        state.shield = None;
+        state.max_shield = None;
+        state.level = 1;
+        state.xp_fraction = 0.0;
+        state.weapon_out = false;
+        state.dialog_subtitle = Some(("Guide".to_string(), line_92.to_string()));
+
+        for _ in 0..HUD_PREWARM_FRAMES {
+            driver.tick(&mut player, &state, 1.0 / 30.0).expect("HUD tick");
+        }
+
+        let tw = match player.get_variable(handle, "__ow_sub_fg.textWidth").unwrap() {
+            AsValue::Number(v) => v,
+            other => panic!("expected Number textWidth, got {other:?}"),
+        };
+        let th = match player.get_variable(handle, "__ow_sub_fg.textHeight").unwrap() {
+            AsValue::Number(v) => v,
+            other => panic!("expected Number textHeight, got {other:?}"),
+        };
+        let fg_x = match player.get_variable(handle, "__ow_sub_fg._x").unwrap() {
+            AsValue::Number(v) => v,
+            other => panic!("expected Number _x, got {other:?}"),
+        };
+        let fg_y = match player.get_variable(handle, "__ow_sub_fg._y").unwrap() {
+            AsValue::Number(v) => v,
+            other => panic!("expected Number _y, got {other:?}"),
+        };
+        let max_scroll = match player.get_variable(handle, "__ow_sub_fg.maxscroll").unwrap() {
+            AsValue::Number(v) => v,
+            other => panic!("expected Number maxscroll, got {other:?}"),
+        };
+        let fg_html = match player.get_variable(handle, "__ow_sub_fg.htmlText").unwrap() {
+            AsValue::String(s) => s,
+            other => panic!("expected String htmlText, got {other:?}"),
+        };
+        assert!(!fg_html.to_ascii_lowercase().contains("<b>"), "subtitle must be unbolded: {fg_html:?}");
+
+        let hud_view = player
+            .render_to_texture_view(handle)
+            .expect("render HUD.swf to texture");
+
+        // Composite onto Glacial-blue sky backdrop matching `ref_angel_live.png` brightness.
+        let fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("phase1a subtitle proof target"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: fmt,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[wgpu::TextureFormat::Rgba8Unorm],
+        });
+        let view = tex.create_view(&Default::default());
+        let mut comp = UiCompositor::new(&device, fmt);
+        let warp = Hud3dWarp::default_bl2_gameplay();
+        let _ = comp.update_hud_warp_uniform(&queue, &warp);
+        let warp_bg = comp.create_hud_warp_bind_group(&device, &hud_view);
+
+        let mut enc = device.create_command_encoder(&Default::default());
+        drop(enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("clear glacial sky bg"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.14, g: 0.30, b: 0.62, a: 1.0 }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        }));
+        comp.encode_hud_warp_bind_group(&mut enc, &view, &warp_bg);
+
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded = (w * 4).div_ceil(align) * align;
+        let rb = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("phase1a subtitle readback"),
+            size: u64::from(padded) * u64::from(h),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        enc.copy_texture_to_buffer(
+            tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &rb,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        queue.submit([enc.finish()]);
+        let slice = rb.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let mapped = slice.get_mapped_range().unwrap();
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            let src_off = (y * padded) as usize;
+            let dst_off = (y * w * 4) as usize;
+            rgba[dst_off..dst_off + (w * 4) as usize]
+                .copy_from_slice(&mapped[src_off..src_off + (w * 4) as usize]);
+        }
+        drop(mapped);
+        rb.unmap();
+
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let out_path = repo_root.join("local").join("scratch").join("phase1a_subtitle_proof.png");
+        let _ = std::fs::create_dir_all(out_path.parent().unwrap());
+        let png = ow_assets::png::encode(w, h, &rgba).expect("encode proof PNG");
+        std::fs::write(&out_path, png).expect("write phase1a_subtitle_proof.png");
+
+        // Measure exact rendered white glyph & jet-black outline bounds inside the subtitle band.
+        let mut white_x0 = w;
+        let mut white_x1 = 0u32;
+        let mut white_y0 = h;
+        let mut white_y1 = 0u32;
+        let mut black_x0 = w;
+        let mut black_x1 = 0u32;
+        let mut black_y0 = h;
+        let mut black_y1 = 0u32;
+        let mut min_outline_luma = 255u8;
+        for y in 500..615 {
+            for x in 40..1240 {
+                let idx = ((y * w + x) * 4) as usize;
+                let (r, g, b) = (rgba[idx], rgba[idx + 1], rgba[idx + 2]);
+                if r > 220 && g > 220 && b > 220 {
+                    white_x0 = white_x0.min(x);
+                    white_x1 = white_x1.max(x);
+                    white_y0 = white_y0.min(y);
+                    white_y1 = white_y1.max(y);
+                }
+                if r < 25 && g < 25 && b < 25 {
+                    black_x0 = black_x0.min(x);
+                    black_x1 = black_x1.max(x);
+                    black_y0 = black_y0.min(y);
+                    black_y1 = black_y1.max(y);
+                    min_outline_luma = min_outline_luma.min(r.max(g).max(b));
+                }
+            }
+        }
+        let white_w = white_x1.saturating_sub(white_x0) + 1;
+        let white_h = white_y1.saturating_sub(white_y0) + 1;
+        let black_w = black_x1.saturating_sub(black_x0) + 1;
+        let black_h = black_y1.saturating_sub(black_y0) + 1;
+        eprintln!(
+            "PHASE1A SUBTITLE GPU PROOF: saved={} | font_size={} | _x={} _y={} textWidth={} textHeight={} maxscroll={}",
+            out_path.display(),
+            SUBTITLE_FONT_SIZE_PX,
+            fg_x,
+            fg_y,
+            tw,
+            th,
+            max_scroll,
+        );
+        eprintln!(
+            "  WHITE glyphs: x={}..{} (w={} px), y={}..{} (h={} px)",
+            white_x0, white_x1, white_w, white_y0, white_y1, white_h
+        );
+        eprintln!(
+            "  BLACK outline: x={}..{} (w={} px), y={}..{} (h={} px), min_luma={}",
+            black_x0, black_x1, black_w, black_y0, black_y1, black_h, min_outline_luma
+        );
+
+        assert!(th > 0.0 && th <= 32.0, "92-char subtitle must fit on 1 single line (textHeight={th} > 32)");
+        assert_eq!(max_scroll, 1.0, "subtitle must not scroll/clip (maxscroll={max_scroll})");
+        assert!(
+            (18..=27).contains(&white_h),
+            "white glyph pixel height must match ref_angel_live.png (~20..25 px), got {white_h} px (y={white_y0}..{white_y1})"
+        );
+        assert!(
+            white_x0 >= 80 && white_x1 <= 1200 && white_w >= 700,
+            "92-char subtitle must sit cleanly centered without horizontal clipping (x={white_x0}..{white_x1}, w={white_w})"
+        );
+        assert!(
+            min_outline_luma <= 8 && black_y0 < white_y0 && black_y1 > white_y1,
+            "crisp jet-black outline must wrap top and bottom of white glyphs (black y={black_y0}..{black_y1}, white y={white_y0}..{white_y1}, min_luma={min_outline_luma})"
         );
     }
 }

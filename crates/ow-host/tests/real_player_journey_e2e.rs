@@ -42,7 +42,12 @@ use ow_host::inventory::{GearSlotKind, InventoryState};
 use ow_host::loadout::CampaignStartProfile;
 use ow_host::movement::collide::{Brush, CollisionWorld};
 use ow_host::movement::mover::{MovementParams, Mover};
-use ow_host::overlay::{DialogSubtitleView, rects_dialog_subtitle};
+use ow_host::hud_movie::{
+    HUD_XP_BAR_TOP_Y, P1_INIT_CYAN_BAR_BOTTOM_Y, SUBTITLE_BOTTOM_Y, SUBTITLE_BOX_W,
+    SUBTITLE_BOX_X, SUBTITLE_MIN_TOP_Y, SUBTITLE_SINGLE_LINE_HEIGHT_PX,
+    subtitle_box_y_for_text_height,
+};
+use ow_host::overlay::DialogSubtitleView;
 use ow_host::pause_movie::{FrontEndMenuAction, VaultHunterClass};
 use ow_host::play::{ActionBridge, PlayStats, PlayWorld};
 use ow_host::sim::{Simulation, Snapshot};
@@ -437,33 +442,20 @@ fn subtitle_duration_uses_audio_clip_duration_and_compact_height_without_bulky_b
         "fallback durations must NOT be hardcoded flat 4.0s"
     );
 
-    // 3. Compact boxless BL2 subtitle rendering at 720p & 1080p: no bulky background box or borders.
+    // 3. Single calibrated `hud_movie.rs` subtitle path: centered wide band cleanly below `p1.init`
+    //    and above `HUD_XP_BAR_TOP_Y` (duplicate `overlay.rs` bitmap subtitle renderer retired).
     let sub = DialogSubtitleView::new(
         "Angel",
         "Signal check complete -- proceed forward toward the ridge.",
         dur_mid,
     );
-    let rects_720 = rects_dialog_subtitle(1280, 720, &sub);
-    assert!(!rects_720.is_empty());
-
-    let min_y0 = rects_720.iter().map(|r| r.y0).fold(f32::INFINITY, f32::min);
-    let max_y1 = rects_720.iter().map(|r| r.y1).fold(f32::NEG_INFINITY, f32::max);
-    let total_h_720 = max_y1 - min_y0;
-    assert!(
-        total_h_720 <= 18.0,
-        "720p single-line subtitle must be compact (<= 18 px, got {} px)",
-        ow_core::fmt::fmt_f(f64::from(total_h_720), 2)
-    );
-    // Ensure NO wide dark background rectangle or cyan border strip is emitted.
-    let max_rect_w = rects_720
-        .iter()
-        .map(|r| r.x1 - r.x0)
-        .fold(0.0_f32, f32::max);
-    assert!(
-        max_rect_w < 80.0,
-        "boxless subtitle must emit only compact glyph runs (no bulky box), found rect width {} px",
-        ow_core::fmt::fmt_f(f64::from(max_rect_w), 1)
-    );
+    assert_eq!(sub.speaker, "Angel");
+    assert!(!sub.line.is_empty());
+    assert!(((SUBTITLE_BOX_X + SUBTITLE_BOX_W * 0.5) - 640.0).abs() < 0.5);
+    assert!(SUBTITLE_MIN_TOP_Y > P1_INIT_CYAN_BAR_BOTTOM_Y);
+    assert!(SUBTITLE_BOTTOM_Y < HUD_XP_BAR_TOP_Y);
+    let y_1line = subtitle_box_y_for_text_height(SUBTITLE_SINGLE_LINE_HEIGHT_PX);
+    assert!(y_1line >= 530.0 && y_1line + SUBTITLE_SINGLE_LINE_HEIGHT_PX <= 570.0);
 }
 
 #[test]

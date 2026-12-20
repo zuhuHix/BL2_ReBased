@@ -276,14 +276,6 @@ const VO_EP1_BARGE_HACKING: &str = "Ak_Play_VO_Ep2_Pt1_42_EchoX_Claptrap";
 const VO_EP1_BARGE_ANGEL_HELP: &str = "Ak_Play_VO_Ep2_Pt1_45_Echo_Angel";
 const VO_EP1_BARGE_GRANTED: &str = "Ak_Play_VO_Ep2_Pt1_45a_Echo_HyperionFemale";
 const VO_EP1_BARGE_OPENED: &str = "Ak_Play_VO_Ep2_Pt1_46_EchoX_Claptrap";
-/// Verified BL2 Wwise Claptrap contextual VO fallback pool in `English(US)/Audio_Banks.pck`
-/// (line-to-beat pairing is **UNVERIFIED** host stand-in).
-const CLAPTRAP_VO_EVENTS: [&str; 4] = [
-    "Ak_Play_VOCT_Claptrap_Quest_New",
-    "Ak_Play_VOCT_Claptrap_Quest_During",
-    "Ak_Play_VOCT_Claptrap_Quest_No_New",
-    "Ak_Play_VOCT_Claptrap_Quest_UI_Idle",
-];
 /// Verified BL2 Wwise Episode 1 foley events confirmed in `Glacial_Dynamic.upk` and `Audio_Banks.pck`
 /// (beat timing is **UNVERIFIED** host stand-in).
 const CLAPTRAP_RUMMAGE_SFX_PRIMARY: &str = "Ak_Play_Fol_Claptrap_Rummaging";
@@ -5922,7 +5914,6 @@ pub struct EarlyCampaignController {
     claptrap_rummage_fx_step: u8,
     claptrap_greeted_player: bool,
     claptrap_opened_front_door: bool,
-    claptrap_vo_cursor: usize,
     /// One-shot guard preventing Chapter 1 opening / escort Wwise VO cues from firing twice
     /// across overlapping Act 1 / Act 2 / proximity / escort transitions (`UNVERIFIED`).
     emitted_one_shot_vo_events: DetSet<&'static str>,
@@ -6211,7 +6202,6 @@ impl EarlyCampaignController {
             claptrap_rummage_fx_step: 0,
             claptrap_greeted_player: false,
             claptrap_opened_front_door: false,
-            claptrap_vo_cursor: 0,
             emitted_one_shot_vo_events: DetSet::new(),
             prev_boss_progress: 0.0,
             active_boss_intro_key: None,
@@ -10680,15 +10670,7 @@ impl EarlyCampaignController {
             }
         }
 
-        let explicit_event = if let Some(ev) = explicit_vo_event {
-            Some(ev.to_string())
-        } else if speaker.eq_ignore_ascii_case("Claptrap") {
-            let ev = CLAPTRAP_VO_EVENTS[self.claptrap_vo_cursor % CLAPTRAP_VO_EVENTS.len()];
-            self.claptrap_vo_cursor = self.claptrap_vo_cursor.wrapping_add(1);
-            Some(ev.to_string())
-        } else {
-            None
-        };
+        let explicit_event = explicit_vo_event.map(str::to_string);
 
         // Prefer the verbatim subtitle read at runtime from the installed game's
         // `WillowGame/Localization/INT/Ake_VO_*.int` whenever available. Never display internal
@@ -10716,6 +10698,7 @@ impl EarlyCampaignController {
             subtitle_text: clean_subtitle.to_string(),
             portrait_hint: Some(portrait_key.to_string()),
             wem_source_id: None,
+            ak_event_id: None,
             event_name: explicit_event,
             is_echo: delivery.is_echo,
             priority: delivery.priority,
@@ -17877,17 +17860,20 @@ mod tests {
         }
 
         // 3. Interacting with Claptrap in Southern Shelf (`SouthernShelf_P`, where `[E] Talk` is
-        //    exposed) uses `CLAPTRAP_VO_EVENTS` (no `.int` match) -> `subtitle_text` MUST stay
-        //    empty while `event_name` and Claptrap's `Talk` animation still trigger.
+        //    exposed) passes explicit `VO_SANCTUARY_CLAPTRAP_GREET` (no `.int` match) ->
+        //    `subtitle_text` stays empty while explicit `event_name` and `Talk` animation trigger.
         let mut ss_ctrl = EarlyCampaignController::for_map("SouthernShelf_P", origin, CampaignSaveState::default(), LevelTravelPortalSet::empty()).with_text_catalog(GameTextCatalog::default());
         let _ = ss_ctrl.step(0.05, origin, 0.0, &mut doors);
         let ct_now = ss_ctrl.actor_position("claptrap").expect("claptrap present");
         let interact_out = ss_ctrl.interact([ct_now[0] - 50.0, ct_now[1], ct_now[2]], [1.0, 0.0, 0.0], &mut doors).expect("interact with Claptrap on SouthernShelf_P");
         assert_eq!(interact_out.kind, EarlyCampaignInteractKind::TalkedToNpc);
         let f_talk = ss_ctrl.step(0.05, [ct_now[0] - 50.0, ct_now[1], ct_now[2]], 0.0, &mut doors);
-        let ct_talk_req = f_talk.dialog_requests.iter().find(|d| d.speaker == "Claptrap").expect("Claptrap repeat-interact VO request must emit");
-        assert!(ct_talk_req.event_name.as_deref().is_some_and(|ev| CLAPTRAP_VO_EVENTS.contains(&ev)), "Claptrap repeat-interact must still emit verified Wwise event, got {:?}", ct_talk_req.event_name);
+        let ct_talk_req = f_talk.dialog_requests.iter().find(|d| d.speaker == "Claptrap").expect("Claptrap repeat-interact request must emit");
+        assert_eq!(ct_talk_req.event_name.as_deref(), Some(VO_SANCTUARY_CLAPTRAP_GREET));
         assert!(ct_talk_req.subtitle_text.is_empty(), "repeat-interact [UNVERIFIED] stand-in must be suppressed, got {:?}", ct_talk_req.subtitle_text);
+        // Calling `queue_dialog_and_echo` with no explicit VO for Claptrap MUST NOT inject random banter.
+        ss_ctrl.queue_dialog_and_echo("Claptrap", "Echo-Claptrap", "[UNVERIFIED] No explicit VO.", DialogDelivery { is_echo: false, priority: 80, duration_sec: 2.0 });
+        assert!(ss_ctrl.pending_dialogs.last().is_some_and(|d| d.event_name.is_none()));
         let ct_actor = ss_ctrl.actors.iter().find(|a| a.id == "claptrap").expect("claptrap actor");
         assert!(ct_actor.talk_timer_sec > 0.0, "Claptrap talk animation timer must still activate when subtitle is suppressed");
     }
