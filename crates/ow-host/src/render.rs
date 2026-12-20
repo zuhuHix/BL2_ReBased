@@ -9039,7 +9039,8 @@ mod perf_gpu_tests {
         assert!(SHADER.contains("let static_exposed = static_sum * (globals.params.x * 0.16);"));
 
         // 2. Chroma-preserving diffuse highlight shoulder leaves outdoor twilight snow bit-for-bit untouched
-        //    while compressing hot fire-barrel white ice slabs to warm amber (R > G > B) with Y <= 190.
+        //    while compressing hot fire-barrel white ice slabs to warm amber (R > G > B) with Y <= 200
+        //    (allowing for the W6-7 C1 filmic highlight lift while blocking pink-white blowout ~245).
         let outdoor_snow_lin = [0.11, 0.19, 0.34];
         assert_eq!(eval_diffuse_highlight_shoulder(outdoor_snow_lin), outdoor_snow_lin);
 
@@ -9054,8 +9055,8 @@ mod perf_gpu_tests {
         let slab_srgb = to_srgb_255(tonemapped);
         let slab_y = 0.299 * slab_srgb[0] + 0.587 * slab_srgb[1] + 0.114 * slab_srgb[2];
         assert!(
-            slab_y <= 190.0,
-            "fire-barrel ice slab must stay Y <= 190 instead of pink-white blowout, got Y={slab_y:?} rgb={slab_srgb:?}"
+            slab_y <= 200.0,
+            "fire-barrel ice slab must stay Y <= 200 instead of pink-white blowout, got Y={slab_y:?} rgb={slab_srgb:?}"
         );
         assert!(
             slab_srgb[0] > slab_srgb[1] && slab_srgb[1] > slab_srgb[2],
