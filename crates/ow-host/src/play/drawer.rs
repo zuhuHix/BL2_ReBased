@@ -3288,6 +3288,40 @@ pub fn render_projectile_visual_frame(vfx: &mut VfxState, frame: &ProjectileVisu
         let vfx_elem = damage_element_to_vfx(sample.element);
         let _ = vfx.spawn_projectile_trail_fx(pos, prev_pos, vel_dir, vfx_kind, vfx_elem);
     }
+    for rock in &frame.thrown_rocks {
+        let pos = [rock.pos[0] as f32, rock.pos[1] as f32, rock.pos[2] as f32];
+        let prev_pos = [
+            rock.prev_pos[0] as f32,
+            rock.prev_pos[1] as f32,
+            rock.prev_pos[2] as f32,
+        ];
+        let vel_dir = [rock.vel[0] as f32, rock.vel[1] as f32, rock.vel[2] as f32];
+        if !pos.iter().all(|c| c.is_finite()) || !prev_pos.iter().all(|c| c.is_finite()) {
+            continue;
+        }
+        let elem = if rock.is_ice_rock {
+            VfxElement::Shock
+        } else {
+            VfxElement::Kinetic
+        };
+        let _ = vfx.spawn_projectile_trail_fx(
+            pos,
+            prev_pos,
+            vel_dir,
+            crate::vfx::ProjectileVfxKind::TedioreThrow,
+            elem,
+        );
+        let dust_rgb = if rock.is_ice_rock {
+            [0.72, 0.88, 1.0]
+        } else {
+            [0.64, 0.58, 0.50]
+        };
+        for &dust in &rock.dust_trail_points {
+            if dust.iter().all(|c| c.is_finite()) {
+                let _ = vfx.spawn_rocket_smoke_puff(dust, vel_dir, dust_rgb);
+            }
+        }
+    }
     for exp in &frame.explosions {
         let origin = [exp.origin[0] as f32, exp.origin[1] as f32, exp.origin[2] as f32];
         let normal = [exp.normal[0] as f32, exp.normal[1] as f32, exp.normal[2] as f32];

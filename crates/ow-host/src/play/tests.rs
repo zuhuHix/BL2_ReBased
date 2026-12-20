@@ -5925,7 +5925,7 @@ fn wab_dialog_subtitle_emits_on_fire_mission_accept_and_decays() {
     use crate::play::script::parse_play_script;
     use crate::sanctuary_slice::SanctuaryFireMissionState;
 
-    let parsed = parse_play_script("mission_accept 0.05\nwait 4.5\n").unwrap();
+    let parsed = parse_play_script("mission_accept 0.05\nwait 12.5\n").unwrap();
     let mission = SanctuaryFireMissionState::from_definition(None);
     let mut sim = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
         .with_sanctuary_mission(mission)
@@ -5942,11 +5942,15 @@ fn wab_dialog_subtitle_emits_on_fire_mission_accept_and_decays() {
         .expect("accepting Fire Mission must emit a DialogSubtitleView");
     assert_eq!(sub.speaker, "Marcus");
     assert!(!sub.line.trim().is_empty());
-    assert!(sub.remaining_sec > 3.5 && sub.remaining_sec <= 4.0);
+    assert!(
+        sub.remaining_sec >= 2.0 && sub.remaining_sec <= 12.0,
+        "data-driven subtitle duration must be within [2.0, 12.0]s, got {}",
+        sub.remaining_sec
+    );
 
-    // Step past 4.0 s total -> subtitle decays and clears cleanly.
+    // Step past data-driven duration -> subtitle decays and clears cleanly.
     let mut last_snap = s_accept;
-    for _ in 0..260 {
+    for _ in 0..800 {
         last_snap = sim.step(&[], FRAME_60).unwrap();
         if last_snap.dialog_subtitle.is_none() {
             break;
@@ -5954,7 +5958,7 @@ fn wab_dialog_subtitle_emits_on_fire_mission_accept_and_decays() {
     }
     assert!(
         last_snap.dialog_subtitle.is_none(),
-        "DialogSubtitleView must decay to None after 4.0 s"
+        "DialogSubtitleView must decay to None after its data-driven duration"
     );
 }
 
@@ -9179,6 +9183,8 @@ fn l5_g1_glacial_single_combat_owner_boss_intro_freeze_and_health_gate() {
         origin: [player_stand[0] as f32 + 120.0, player_stand[1] as f32, player_stand[2] as f32 + 40.0],
         position: [player_stand[0] + 10.0, player_stand[1], player_stand[2] + 40.0],
         velocity: [-600.0, 0.0, 0.0],
+        gravity_uu_s2: 0.0,
+        is_ballistic: false,
         damage: 40.0,
         element: None,
         remaining_sec: 2.0,

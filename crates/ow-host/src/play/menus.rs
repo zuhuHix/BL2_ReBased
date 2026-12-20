@@ -1398,6 +1398,7 @@ impl PlayWorld {
             self.loadout = None;
             self.pending_gun_swap = None;
             self.apply_campaign_start_profile(&opening_profile);
+            self.recompute_equipped_gear_stats(false);
         } else if had_campaign_profile {
             self.campaign_start_profile = None;
             self.melee_state = MeleeState::new(self.player_level.clamp(1, 80) as u8);

@@ -1420,3 +1420,103 @@ fn real_install_glacial_bullymong_grounded_combat_and_visual_proof() {
     canvas2.save_png(&png2_path);
     println!("[REAL-INSTALL] Saved visual proof PNG 2: {}", png2_path.display());
 }
+
+/// Live `PlayWorld` + `render_projectile_visual_frame` call-site integration proof
+/// (`docs/LANE_BRIEF.md` Rule 3): proves `PlayWorld::step` itself forwards Bullymong
+/// `EnemyAnimClipKind::ThrowRock` onto `WorldPawnSnapshot`, routes ballistic rock throws into
+/// `PlayWorld::projectile_world()` as `ThrownRockVisualSample`s, and spawns visible VFX particles
+/// through `render_projectile_visual_frame`.
+#[test]
+fn play_world_live_bullymong_emits_enemy_clip_and_ballistic_thrown_rock_vfx() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    use ow_host::anim::pawns::PawnPoseState;
+    use ow_host::movement::mover::{MovementParams, Mover};
+    use ow_host::play::{
+        ActionBridge, PlayStats, PlayWorld, ProjectileVisualFrame, render_projectile_visual_frame,
+    };
+    use ow_host::sim::Simulation;
+    use ow_host::vfx::VfxState;
+
+    let world = CollisionWorld::new(vec![box_brush([-4096.0, -4096.0, -64.0], [4096.0, 4096.0, 0.0])]);
+    let mover = Mover::spawn(
+        MovementParams::maya(),
+        [0.0, 0.0, 96.0],
+        Rotator::new(0, 0, 0),
+    );
+    let director = WorldEncounterDirector::new(
+        vec![synth_spawn(
+            "live_bullymong_throw_zone",
+            [720.0, 0.0, 76.0],
+            WorldEnemyKind::BullymongAdult,
+        )],
+        42,
+    );
+
+    let bridge = ActionBridge::default();
+    let mut sim = PlayWorld::new(
+        world,
+        mover,
+        None,
+        Rc::new(RefCell::new(PlayStats::default())),
+    )
+    .with_action_bridge(bridge)
+    .with_world_encounters(director);
+
+    let dt = Duration::from_secs_f64(1.0 / 60.0);
+    let mut saw_animated_enemy_clip = false;
+    let mut saw_throw_rock_clip = false;
+    let mut saw_live_thrown_rock = false;
+    let mut rendered_vfx_quads = 0usize;
+    let mut vfx = VfxState::new();
+
+    for _ in 0..480 {
+        let snap = sim.step(&[], dt).expect("PlayWorld step must succeed");
+        if let Some(pawns) = snap.pawn_snapshots.as_deref() {
+            for p in pawns {
+                if let PawnPoseState::EnemyClip {
+                    enemy_clip: Some(clip),
+                    ..
+                } = p.pose_state
+                {
+                    saw_animated_enemy_clip = true;
+                    if clip == EnemyAnimClipKind::ThrowRock {
+                        saw_throw_rock_clip = true;
+                    }
+                }
+            }
+        }
+        let rocks = sim.projectile_world().active_thrown_rock_visuals();
+        if !rocks.is_empty() {
+            saw_live_thrown_rock = true;
+            let mut frame = ProjectileVisualFrame::default();
+            frame.thrown_rocks = rocks;
+            render_projectile_visual_frame(&mut vfx, &frame);
+            rendered_vfx_quads = rendered_vfx_quads.max(
+                vfx.tracer_count() + vfx.spark_count() + vfx.combat_alpha_particle_count(),
+            );
+        }
+        if saw_throw_rock_clip && saw_live_thrown_rock && rendered_vfx_quads > 0 {
+            break;
+        }
+    }
+
+    assert!(
+        saw_animated_enemy_clip,
+        "PlayWorld::sync_world_encounters_snapshots_and_registry must emit PawnPoseState::EnemyClip"
+    );
+    assert!(
+        saw_throw_rock_clip,
+        "PlayWorld must forward EnemyAnimClipKind::ThrowRock when Bullymong winds up and throws"
+    );
+    assert!(
+        saw_live_thrown_rock,
+        "PlayWorld must spawn ballistic Bullymong rocks into ProjectileWorld::active_thrown_rock_visuals()"
+    );
+    assert!(
+        rendered_vfx_quads > 0,
+        "render_projectile_visual_frame must spawn visible boulder/dust VFX quads for live thrown rocks"
+    );
+}

@@ -21,6 +21,9 @@ pub struct ProjectileVisualFrame {
     pub loot_opens: Vec<([f32; 3], [f32; 3])>,
     /// Early Phaselock target-kill timeline interrupts (`Option<next_sub_sequence_target_world>`; **UNVERIFIED**).
     pub phaselock_kills: Vec<Option<[f32; 3]>>,
+    /// Live tumbling enemy-thrown boulder samples from [`ProjectileWorld::active_thrown_rock_visuals`]
+    /// (**UNVERIFIED** host visual stand-in).
+    pub thrown_rocks: Vec<crate::projectiles::ThrownRockVisualSample>,
 }
 
 impl ProjectileVisualFrame {
@@ -34,6 +37,7 @@ impl ProjectileVisualFrame {
             && self.crit_sparks.is_empty()
             && self.loot_opens.is_empty()
             && self.phaselock_kills.is_empty()
+            && self.thrown_rocks.is_empty()
     }
 }
 
@@ -189,6 +193,8 @@ pub(super) struct ActiveEnemyProjectile {
     pub(super) origin: [f32; 3],
     pub(super) position: [f64; 3],
     pub(super) velocity: [f64; 3],
+    pub(super) gravity_uu_s2: f64,
+    pub(super) is_ballistic: bool,
     pub(super) damage: f32,
     pub(super) element: Option<crate::ai::ElementalDotKind>,
     pub(super) remaining_sec: f32,
@@ -1697,8 +1703,10 @@ impl PlayWorld {
             }
             frame_visuals.explosions.extend(rep.explosions);
             frame_visuals.samples = rep.render_samples;
+            frame_visuals.thrown_rocks = self.projectile_world.active_thrown_rock_visuals();
         } else {
             frame_visuals.samples.clear();
+            frame_visuals.thrown_rocks.clear();
         }
         let dot_ticks = self.status_tracker.step(dt);
         for tick in &dot_ticks {
@@ -2096,7 +2104,9 @@ impl PlayWorld {
             );
         }
 
-        // Spawn in-flight projectiles fired by ranged enemies.
+        // Spawn in-flight projectiles fired by ranged enemies (ballistic Bullymong boulders route
+        // directly into `ProjectileWorld::spawn_from_enemy_shot` for gravity, CollisionWorld sweep,
+        // tumble visual samples, and impact shatter).
         for shot in report.projectiles {
             if !shot.origin.iter().all(|c| c.is_finite())
                 || !shot.direction.iter().all(|c| c.is_finite())
@@ -2108,11 +2118,6 @@ impl PlayWorld {
             if self.enemy_projectiles.len() >= MAX_ACTIVE_ENEMY_PROJECTILES {
                 self.enemy_projectiles.remove(0);
             }
-            let end = [
-                shot.origin[0] + shot.direction[0] * 240.0,
-                shot.origin[1] + shot.direction[1] * 240.0,
-                shot.origin[2] + shot.direction[2] * 240.0,
-            ];
             let tracer_elem = match shot.element {
                 Some(crate::ai::ElementalDotKind::Fire) => DamageElement::Fire,
                 Some(crate::ai::ElementalDotKind::Shock) => DamageElement::Shock,
@@ -2120,9 +2125,51 @@ impl PlayWorld {
                 Some(crate::ai::ElementalDotKind::Slag) => DamageElement::Slag,
                 None => DamageElement::Normal,
             };
-            frame_visuals
-                .elemental_tracers
-                .push((shot.origin, end, tracer_elem));
+            let (velocity, gravity_uu_s2, lifetime_sec) = if shot.is_ballistic {
+                let _ = self.projectile_world.spawn_from_enemy_shot(&shot, None);
+                let g = if shot.gravity_uu_s2.is_finite() && shot.gravity_uu_s2 > 0.0 {
+                    f64::from(shot.gravity_uu_s2)
+                } else {
+                    f64::from(crate::ai::BOULDER_GRAVITY_UU_S2)
+                };
+                let vel = if shot.initial_velocity.iter().all(|c| c.is_finite())
+                    && (shot.initial_velocity[0] * shot.initial_velocity[0]
+                        + shot.initial_velocity[1] * shot.initial_velocity[1]
+                        + shot.initial_velocity[2] * shot.initial_velocity[2])
+                        > 1.0
+                {
+                    [
+                        f64::from(shot.initial_velocity[0]),
+                        f64::from(shot.initial_velocity[1]),
+                        f64::from(shot.initial_velocity[2]),
+                    ]
+                } else {
+                    [
+                        f64::from(shot.direction[0]) * f64::from(shot.speed_uu),
+                        f64::from(shot.direction[1]) * f64::from(shot.speed_uu),
+                        f64::from(shot.direction[2]) * f64::from(shot.speed_uu),
+                    ]
+                };
+                (vel, g, 5.0_f32)
+            } else {
+                let end = [
+                    shot.origin[0] + shot.direction[0] * 240.0,
+                    shot.origin[1] + shot.direction[1] * 240.0,
+                    shot.origin[2] + shot.direction[2] * 240.0,
+                ];
+                frame_visuals
+                    .elemental_tracers
+                    .push((shot.origin, end, tracer_elem));
+                (
+                    [
+                        f64::from(shot.direction[0]) * f64::from(shot.speed_uu),
+                        f64::from(shot.direction[1]) * f64::from(shot.speed_uu),
+                        f64::from(shot.direction[2]) * f64::from(shot.speed_uu),
+                    ],
+                    0.0,
+                    ENEMY_PROJ_MAX_LIFETIME_SEC,
+                )
+            };
             self.enemy_projectiles.push(ActiveEnemyProjectile {
                 origin: shot.origin,
                 position: [
@@ -2130,26 +2177,30 @@ impl PlayWorld {
                     f64::from(shot.origin[1]),
                     f64::from(shot.origin[2]),
                 ],
-                velocity: [
-                    f64::from(shot.direction[0]) * f64::from(shot.speed_uu),
-                    f64::from(shot.direction[1]) * f64::from(shot.speed_uu),
-                    f64::from(shot.direction[2]) * f64::from(shot.speed_uu),
-                ],
+                velocity,
+                gravity_uu_s2,
+                is_ballistic: shot.is_ballistic,
                 damage: shot.damage,
                 element: shot.element,
-                remaining_sec: ENEMY_PROJ_MAX_LIFETIME_SEC,
+                remaining_sec: lifetime_sec,
             });
         }
+        frame_visuals.thrown_rocks = self.projectile_world.active_thrown_rock_visuals();
 
-        // Advance active enemy projectiles and check player collision.
+        // Advance active enemy projectiles (applying gravity + CollisionWorld trace for ballistic
+        // boulders) and check player collision.
         let mut hits_to_apply: Vec<(f32, [f64; 3])> = Vec::new();
         let dt_f64 = f64::from(dt_sec);
         let player_center = [player_loc[0], player_loc[1], player_loc[2] + 40.0];
         let hit_r2 = PLAYER_ENEMY_PROJ_HIT_RADIUS_UU * PLAYER_ENEMY_PROJ_HIT_RADIUS_UU;
+        let world_ref = &self.world;
         self.enemy_projectiles.retain_mut(|proj| {
             proj.remaining_sec -= dt_sec;
             if proj.remaining_sec <= 0.0 {
                 return false;
+            }
+            if proj.is_ballistic && proj.gravity_uu_s2 > 0.0 {
+                proj.velocity[2] -= proj.gravity_uu_s2 * dt_f64;
             }
             let next = [
                 proj.position[0] + proj.velocity[0] * dt_f64,
@@ -2165,6 +2216,19 @@ impl PlayWorld {
                     [f64::from(proj.origin[0]), f64::from(proj.origin[1]), f64::from(proj.origin[2])],
                 ));
                 return false;
+            }
+            if proj.is_ballistic && !world_ref.brushes().is_empty() {
+                let tr = world_ref.trace(
+                    &ow_assets::movement::collide::Shape::Cylinder {
+                        radius: 12.0,
+                        half_height: 12.0,
+                    },
+                    proj.position,
+                    next,
+                );
+                if tr.fraction < 1.0 || tr.start_solid {
+                    return false;
+                }
             }
             proj.position = next;
             true
@@ -2244,7 +2308,8 @@ impl PlayWorld {
                 rotation: Rotator::new(0, frame::normalize_axis(yaw_ru), 0),
             };
             let pose_state = if enemy.is_alive() {
-                PawnPoseState::Alive
+                let (clip_kind, clip_time) = enemy.recommended_anim_clip();
+                PawnPoseState::from_enemy_clip(Some(clip_kind), clip_time)
             } else {
                 PawnPoseState::Dead
             };
