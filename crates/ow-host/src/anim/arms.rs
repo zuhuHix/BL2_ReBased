@@ -114,14 +114,16 @@ pub const UNARMED_INTRO_BLEND_OUT_SECS: f64 = 1.0;
 /// Soft downward-pitch floor in degrees for the `ClaptrapIntro` opening wake camera (**UNVERIFIED**
 /// host framing calibration).
 ///
-/// In `Glacial_Dynamic.upk`'s `Anim_UnarmedHands.ClaptrapIntro`, the raw `Camera` bone dips to
-/// `-29°..-36°` downward during `t = 0..8 s` (and `-24°..-32°` at `t = 24..28 s`). Without BL2's
-/// Matinee wake whiteout and widened wake FOV, applying that unattenuated downward pitch at `58.7°`
-/// VFOV pushes the snow horizon to the top edge of the viewport and cuts Claptrap off above his
-/// wheel. Smoothly compressing downward pitch toward this `-5.5°` floor preserves gentle horizon
-/// framing (`~-5°..+2°`, framing Claptrap, his shovel, green antenna, and aurora sky cleanly per
-/// `ref_claptrap_shovel.png`) while converging smoothly to exact zero at clip end.
-pub const INTRO_CAMERA_MAX_DOWNWARD_PITCH_DEG: f64 = 5.5;
+/// Allows natural downward pitch (`~-15°`) toward Claptrap digging in the snow during the opening
+/// snow wake-up while still protecting against extreme `-35°` snow-floor clipping, and converging
+/// smoothly to exact zero at clip end.
+pub const INTRO_CAMERA_MAX_DOWNWARD_PITCH_DEG: f64 = 15.0;
+/// Recommended minimum eye clearance (uu) above player spawn feet during the `ClaptrapIntro` snow
+/// wake-up (low in the snow rather than artificially floating at 36 uu; **UNVERIFIED**).
+pub const INTRO_CAMERA_MIN_FEET_CLEARANCE_UU: f64 = 18.0;
+/// Maximum continuous frame `dt` (seconds) applied in a single [`Arms::advance_dt`] /
+/// [`ArmsLayer::encode`] call so huge stalls or pause hitches stay safely bounded.
+pub const MAX_CONTINUOUS_FRAME_DT_SECS: f64 = 0.25;
 
 /// Smoothly limits downward intro camera pitch (`pitch < 0`) toward `-INTRO_CAMERA_MAX_DOWNWARD_PITCH_DEG`
 /// via a C-infinity rational curve (`-limit * d / (d + limit)`), passing upward and zero pitch
@@ -1253,6 +1255,9 @@ pub struct Arms {
     unarmed_intro: Option<BoundClip>,
     /// Ensures the one-shot unarmed wake-up intro plays automatically only on initial unarmed entry.
     unarmed_intro_played: bool,
+    /// Set by [`Self::sync_unarmed_intro_time`] so the subsequent render-frame advance does not
+    /// double-advance `native_action_elapsed` on the same frame.
+    native_unarmed_intro_synced_this_frame: bool,
     /// Full cooked `SkeletalMeshSocket` `"Weapon"` transform (bone name, relative translation, relative rotation, and
     /// relative scale; `Char_Siren.Hands_Siren.SkeletalMeshSocket_0` on `R_Weapon_Bone`, **UNVERIFIED**).
     weapon_socket: Option<WeaponSocketTransform>,
@@ -1338,6 +1343,7 @@ impl Arms {
             sprinting: false,
             unarmed_intro: None,
             unarmed_intro_played: false,
+            native_unarmed_intro_synced_this_frame: false,
             weapon_socket: None,
         };
         // Check the tree evaluates at once, so a broken set-up fails at load and not on the first frame.
@@ -1406,6 +1412,7 @@ impl Arms {
             sprinting: false,
             unarmed_intro: None,
             unarmed_intro_played: false,
+            native_unarmed_intro_synced_this_frame: false,
             weapon_socket: None,
         };
         arms.advance(0.0)?;
@@ -1473,6 +1480,7 @@ impl Arms {
             sprinting: false,
             unarmed_intro: None,
             unarmed_intro_played: false,
+            native_unarmed_intro_synced_this_frame: false,
             weapon_socket: None,
         };
         arms.advance(0.0)?;
@@ -2024,6 +2032,7 @@ impl Arms {
             self.native_action_rate = 1.0;
             self.native_blend_in = 0.0;
             self.native_blend_out = UNARMED_INTRO_BLEND_OUT_SECS;
+            self.native_unarmed_intro_synced_this_frame = true;
             return;
         }
         if self.unarmed
@@ -2037,8 +2046,10 @@ impl Arms {
                 self.native_action_elapsed = 0.0;
                 self.native_action_duration = 0.0;
                 self.native_action_rate = 1.0;
+                self.native_unarmed_intro_synced_this_frame = false;
             } else {
                 self.native_action_elapsed = t;
+                self.native_unarmed_intro_synced_this_frame = true;
             }
         }
     }
@@ -2575,9 +2586,81 @@ impl Arms {
         Ok(self.active_action())
     }
 
+    /// Advances the arms animation smoothly by a continuous frame delta `dt_sec` (clamped to
+    /// [`MAX_CONTINUOUS_FRAME_DT_SECS`] on huge hitches), eliminating 60 Hz step-quantization
+    /// viewmodel judder on 144/240/360+ Hz displays while respecting [`Self::sync_unarmed_intro_time`]
+    /// so wake-up hands advance at true 1× speed without double-advancing.
+    pub fn advance_dt(&mut self, dt_sec: f64) -> Result<Pose, String> {
+        if !dt_sec.is_finite() || dt_sec < 0.0 {
+            return Err(EvalError::BadStep.to_string());
+        }
+        let clamped_dt = dt_sec.min(MAX_CONTINUOUS_FRAME_DT_SECS);
+        if self.native_clips.is_some() || self.procedural {
+            return self.advance_steps_inner(1, clamped_dt);
+        }
+        // AnimTree mode: subdivide large frames into <= 1/60 s chunks and tick the exact
+        // continuous remainder so high-refresh frames advance smoothly every single render tick.
+        let max_chunk = crate::play::step_seconds();
+        let saved = self.state.take();
+        let mut d = match saved.clone() {
+            Some(s) => Driver::resume(
+                &self.tree,
+                &self.clips,
+                &self.skeleton,
+                Inputs::default(),
+                s,
+            ),
+            None => Driver::new(&self.tree, &self.clips, &self.skeleton, Inputs::default()),
+        }
+        .map_err(|e| {
+            self.state = saved.clone();
+            e.to_string()
+        })?;
+        d.unsupported = Unsupported::PassFirstChild;
+        let mut rem = clamped_dt;
+        while rem > 1e-9 {
+            let chunk = rem.min(max_chunk);
+            if let Err(e) = d.tick(chunk) {
+                self.state = saved;
+                return Err(e.to_string());
+            }
+            rem -= chunk;
+        }
+        let locals = match d.locals() {
+            Ok(locals) => locals,
+            Err(e) => {
+                self.state = saved;
+                return Err(e.to_string());
+            }
+        };
+        if self.active_action != ArmsAction::Idle {
+            self.tree_action_elapsed += clamped_dt;
+            let still_playing = self
+                .active_slot
+                .as_deref()
+                .is_some_and(|slot| d.is_playing(slot));
+            if !still_playing {
+                self.active_action = ArmsAction::Idle;
+                self.active_slot = None;
+                self.active_clip = None;
+                self.tree_action_elapsed = 0.0;
+                self.tree_action_duration = 0.0;
+            }
+        }
+        d.log.notifies.clear();
+        self.state = Some(d.into_state());
+        self.skeleton
+            .pose_from_locals(locals)
+            .map_err(|e| e.to_string())
+    }
+
     /// Ticks the tree `steps` times by `step` seconds and returns the pose.
     /// Automatically returns [`Arms::action`] to [`ArmsAction::Idle`] when an active action clip finishes.
     pub fn advance_steps(&mut self, steps: u32, step: f64) -> Result<Pose, String> {
+        self.advance_steps_inner(steps, step)
+    }
+
+    fn advance_steps_inner(&mut self, steps: u32, step: f64) -> Result<Pose, String> {
         if !step.is_finite() || step < 0.0 {
             return Err(EvalError::BadStep.to_string());
         }
@@ -2592,7 +2675,10 @@ impl Arms {
                     self.native_transition_duration = 0.0;
                 }
             }
-            if self.active_action != ArmsAction::Idle {
+            let intro_synced = self.active_slot.as_deref() == Some("native_unarmed_intro")
+                && self.native_unarmed_intro_synced_this_frame;
+            self.native_unarmed_intro_synced_this_frame = false;
+            if self.active_action != ArmsAction::Idle && !intro_synced {
                 self.native_action_elapsed += dt;
                 if self.native_action_elapsed >= self.native_action_duration {
                     self.active_action = ArmsAction::Idle;
@@ -2945,15 +3031,6 @@ impl Arms {
             return None;
         }
         let intro = self.unarmed_intro.as_ref()?;
-        let w = oneshot_envelope(
-            self.native_action_elapsed,
-            self.native_action_duration,
-            self.native_blend_in,
-            self.native_blend_out,
-        );
-        if !(w.is_finite() && w > 0.0) {
-            return None;
-        }
         let end_pose = self
             .skeleton
             .sample(intro, self.native_action_duration, Wrap::Clamp)
@@ -2984,6 +3061,23 @@ impl Arms {
             };
             differs(&start_pose) || differs(&mid_pose)
         };
+        // Avoid double tail blend-out: when referencing the clip's own standing `end_pose`, the
+        // clip's `Camera` track already converges smoothly to 0 at `t = duration` and callers
+        // apply a single `UNARMED_INTRO_BLEND_OUT_SECS` tail envelope (only constant-frame
+        // fallback clips with `!use_end_pose` need `oneshot_envelope` here).
+        let w = if use_end_pose {
+            1.0
+        } else {
+            oneshot_envelope(
+                self.native_action_elapsed,
+                self.native_action_duration,
+                self.native_blend_in,
+                self.native_blend_out,
+            )
+        };
+        if !(w.is_finite() && w > 0.0) {
+            return None;
+        }
         let rest_locals = if use_end_pose {
             end_pose.locals
         } else {
@@ -3688,11 +3782,23 @@ impl ArmsLayer {
         self.sim_time = sim_time;
     }
 
-    /// How many whole simulation steps the pose advances by now, the remainder carried (module notes).
-    fn steps_due(&mut self) -> u32 {
+    /// Continuous frame `dt` (seconds, clamped to [`MAX_CONTINUOUS_FRAME_DT_SECS`]) due since the
+    /// last draw so high-refresh displays (144/240/360+ Hz) animate silky-smooth every frame
+    /// without 60 Hz step quantization.
+    fn frame_dt_due(&mut self) -> f64 {
         let delta = self.sim_time.saturating_sub(self.drawn_at).as_secs_f64();
         self.drawn_at = self.sim_time;
-        whole_steps(&mut self.carry, delta, crate::play::step_seconds())
+        self.carry = 0.0;
+        if delta.is_finite() && delta > 0.0 {
+            delta.min(MAX_CONTINUOUS_FRAME_DT_SECS)
+        } else {
+            0.0
+        }
+    }
+
+    /// Advances the viewmodel pose directly by continuous frame delta `dt_sec` (safe-clamped).
+    pub fn advance_for_render_dt(&mut self, dt_sec: f64) -> Result<Pose, String> {
+        self.arms.advance_dt(dt_sec)
     }
 
     /// First-person arms view-projection for an explicit **vertical** FOV in degrees (`10.0..=120.0`)
@@ -3866,10 +3972,9 @@ impl ArmsLayer {
         lighting: &Lighting,
     ) -> Result<(), String> {
         let view = self.view.ok_or("the arms have no view yet")?;
-        let steps = self.steps_due();
-        let step_s = crate::play::step_seconds();
+        let dt = self.frame_dt_due();
 
-        let pose = self.arms.advance_steps(steps, step_s)?;
+        let pose = self.arms.advance_dt(dt)?;
         // `PlayWorld` owns the single ADS-damped `ViewModelSway` and bakes it into `Snapshot::weapon_feel_offset`
         // -> `self.feel_offset`. Do NOT step or add a second undamped `ViewModelSway` here.
         let placement = self

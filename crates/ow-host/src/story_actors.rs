@@ -1031,6 +1031,217 @@ pub fn story_actor_world_matrix(
     mat.is_finite().then_some(mat)
 }
 
+/// Combat-specific animation roles beyond `ow_assets::story_cast::StoryAnimRole` for Bullymong /
+/// Knuckle Dragger ranged rock throws, leap attacks, and Maya Phaselock suspension (**UNVERIFIED**).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum StoryCombatAnimRole {
+    /// Bullymong / Knuckle Dragger rock-throw windup & release (`ThrowRock`, `Throw_Rock`, etc.).
+    ThrowRock,
+    /// Bullymong / Knuckle Dragger leap/pounce attack (`Leap`, `Pounce`, `Jump_Attack`, etc.).
+    Leap,
+    /// Suspended/floating enemy caught in Maya's Phaselock orb (`PhaseLock_Loop`, `Phaselock`, etc.).
+    PhaselockLifted,
+}
+
+impl StoryCombatAnimRole {
+    /// Canonical gameplay [`StoryAnimRole`] fallback when no dedicated combat clip is bound.
+    pub const fn fallback_story_role(self) -> StoryAnimRole {
+        match self {
+            Self::ThrowRock | Self::Leap => StoryAnimRole::Attack,
+            Self::PhaselockLifted => StoryAnimRole::HitReact,
+        }
+    }
+
+    /// Returns `true` when this combat role clamps at its final keyframe (`Wrap::Clamp`) instead
+    /// of looping (`Wrap::Loop`).
+    pub const fn clamps_at_end(self) -> bool {
+        matches!(self, Self::ThrowRock | Self::Leap)
+    }
+
+    /// Returns `true` if `clip_name` matches this combat animation role (ASCII case-insensitive).
+    pub fn matches_clip_name(self, clip_name: &str) -> bool {
+        let lower = clip_name.to_ascii_lowercase();
+        match self {
+            Self::ThrowRock => {
+                lower.contains("throwrock")
+                    || lower.contains("throw_rock")
+                    || lower.contains("rock_throw")
+                    || lower.contains("boulder")
+            }
+            Self::Leap => {
+                lower.contains("leap")
+                    || lower.contains("pounce")
+                    || lower.contains("jump_attack")
+                    || lower.contains("jumpattack")
+            }
+            Self::PhaselockLifted => {
+                lower.contains("phaselock") || lower.contains("phase_lock")
+            }
+        }
+    }
+}
+
+/// Optional per-actor pose/clock/prop overrides applied inside [`StoryActorLayer`] without breaking
+/// [`StoryActorDrawInstance`] struct literals in sibling modules (**UNVERIFIED**).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct StoryActorPoseOverride {
+    /// Optional monotonic animation clock override (seconds) so Wave G2 can drive real `Death`
+    /// collapse, `HitReact` stagger, `Run`, or `Idle` progress instead of freezing at `0.0`.
+    pub anim_time_override: Option<f32>,
+    /// Optional world-space pitch angle (degrees, UE3 convention).
+    pub pitch_deg: f32,
+    /// Optional world-space roll angle (degrees, UE3 convention).
+    pub roll_deg: f32,
+    /// Optional extended combat animation role (`ThrowRock`, `Leap`, `PhaselockLifted`).
+    pub combat_role: Option<StoryCombatAnimRole>,
+    /// Optional explicit 3D held prop (`ClaptrapEye`, `Shovel`, `EchoDevice`, etc.).
+    pub held_prop: Option<StoryHeldPropKind>,
+}
+
+/// High-level story actor pose descriptor carrying pitch/roll, extended combat roles, monotonic
+/// animation clock overrides, and held prop selection cleanly for Wave G2 integration.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoryActorPose {
+    pub id: String,
+    pub archetype: StoryActorArchetype,
+    pub feet_pos_uu: [f32; 3],
+    pub yaw_rad: f32,
+    pub pitch_deg: f32,
+    pub roll_deg: f32,
+    pub scale_mul: f32,
+    pub anim_role: StoryAnimRole,
+    pub combat_role: Option<StoryCombatAnimRole>,
+    pub anim_time_sec: f32,
+    pub anim_time_override: Option<f32>,
+    pub visible: bool,
+    pub emissive_tint: [f32; 3],
+    pub matinee_driven: bool,
+    pub held_prop: Option<StoryHeldPropKind>,
+}
+
+impl StoryActorPose {
+    pub fn to_draw_instance(&self) -> StoryActorDrawInstance {
+        StoryActorDrawInstance {
+            id: self.id.clone(),
+            archetype: self.archetype,
+            feet_pos_uu: self.feet_pos_uu,
+            yaw_rad: self.yaw_rad,
+            scale_mul: self.scale_mul,
+            anim_role: self.anim_role,
+            anim_time_sec: self.anim_time_override.unwrap_or(self.anim_time_sec),
+            visible: self.visible,
+            emissive_tint: self.emissive_tint,
+            matinee_driven: self.matinee_driven,
+        }
+    }
+
+    pub fn apply_overrides_to_layer(&self, layer: &mut StoryActorLayer) {
+        layer.set_actor_pose_override(
+            self.id.clone(),
+            StoryActorPoseOverride {
+                anim_time_override: self.anim_time_override,
+                pitch_deg: self.pitch_deg,
+                roll_deg: self.roll_deg,
+                combat_role: self.combat_role,
+                held_prop: self.held_prop,
+            },
+        );
+    }
+}
+
+/// Computes a 3D world matrix for a standalone pickup prop (e.g. dropped `ClaptrapEye`) with
+/// gentle idle hover bob and yaw spin (**UNVERIFIED**).
+pub fn compute_world_pickup_prop_matrix(
+    world_pos_uu: [f32; 3],
+    yaw_rad: f32,
+    elapsed_sec: f32,
+    scale: f32,
+) -> Option<Mat4> {
+    if !world_pos_uu.iter().all(|c| c.is_finite())
+        || !yaw_rad.is_finite()
+        || !(scale.is_finite() && scale > 0.0)
+    {
+        return None;
+    }
+    let t = if elapsed_sec.is_finite() && elapsed_sec >= 0.0 {
+        f64::from(elapsed_sec)
+    } else {
+        0.0
+    };
+    let bob_z = 4.5 * sin_f64(t * 2.6);
+    let spin_yaw = f64::from(yaw_rad) + t * 1.4;
+    let pos = [
+        world_pos_uu[0],
+        world_pos_uu[1],
+        (f64::from(world_pos_uu[2]) + bob_z) as f32,
+    ];
+    story_actor_world_matrix(pos, spin_yaw as f32, scale, 0.0)
+}
+
+/// Variant of [`story_actor_world_matrix`] supporting non-zero `pitch_deg` and `roll_deg`
+/// (UE3 intrinsic yaw -> pitch -> roll convention). Reduces identically to
+/// [`story_actor_world_matrix`] when `pitch_deg == 0.0 && roll_deg == 0.0`.
+pub fn story_actor_world_matrix_with_pitch_roll(
+    feet_pos_uu: [f32; 3],
+    yaw_rad: f32,
+    pitch_deg: f32,
+    roll_deg: f32,
+    scale: f32,
+    ground_offset_z_uu: f32,
+) -> Option<Mat4> {
+    if !pitch_deg.is_finite() || !roll_deg.is_finite() {
+        return None;
+    }
+    if pitch_deg.abs() < 1e-6 && roll_deg.abs() < 1e-6 {
+        return story_actor_world_matrix(feet_pos_uu, yaw_rad, scale, ground_offset_z_uu);
+    }
+    if !feet_pos_uu.iter().all(|c| c.is_finite())
+        || !yaw_rad.is_finite()
+        || !(scale.is_finite() && scale > 0.0)
+        || !ground_offset_z_uu.is_finite()
+    {
+        return None;
+    }
+    let y = f64::from(yaw_rad);
+    let p = f64::from(pitch_deg).to_radians();
+    let r = f64::from(roll_deg).to_radians();
+    let s = f64::from(scale);
+    let (sy, cy) = (sin_f64(y), cos_f64(y));
+    let (sp, cp) = (sin_f64(p), cos_f64(p));
+    let (sr, cr) = (sin_f64(r), cos_f64(r));
+
+    // UE3 row-vector basis (R_roll * R_pitch * R_yaw):
+    // Row 0 (+X forward): [cp*cy, cp*sy, sp]
+    // Row 1 (+Y right):   [sr*sp*cy - cr*sy, sr*sp*sy + cr*cy, -sr*cp]
+    // Row 2 (+Z up):      [-cr*sp*cy - sr*sy, -cr*sp*sy + sr*cy, cr*cp]
+    let origin_z = f64::from(feet_pos_uu[2]) - f64::from(ground_offset_z_uu) * s;
+    let affine = Affine {
+        rows: [
+            [cp * cy * s, cp * sy * s, sp * s],
+            [
+                (sr * sp * cy - cr * sy) * s,
+                (sr * sp * sy + cr * cy) * s,
+                (-sr * cp) * s,
+            ],
+            [
+                (-cr * sp * cy - sr * sy) * s,
+                (-cr * sp * sy + sr * cy) * s,
+                (cr * cp) * s,
+            ],
+        ],
+        translation: [
+            f64::from(feet_pos_uu[0]),
+            f64::from(feet_pos_uu[1]),
+            origin_z,
+        ],
+    };
+    if !affine.is_finite() {
+        return None;
+    }
+    let mat = affine.to_engine();
+    mat.is_finite().then_some(mat)
+}
+
 /// Returns the canonical opening-campaign [`StoryActorArchetype`] list needed for `map_stem`
 /// (matched ASCII case-insensitively, ignoring whitespace and an optional `.upk` suffix;
 /// **UNVERIFIED** host map cast plan).
@@ -1271,15 +1482,21 @@ pub fn select_story_clip<'a>(
 }
 
 /// Returns `(sanitized_time_sec, wrap_mode)` for `role` and `anim_time_sec`:
-/// [`StoryAnimRole::Death`], [`StoryAnimRole::HitReact`], and one-shot cinematics
-/// ([`StoryAnimRole::TitleCard`], [`StoryAnimRole::EyeRip`], [`StoryAnimRole::EyeRipVictim`])
+/// [`StoryAnimRole::Death`], [`StoryAnimRole::HitReact`], and one-shot cinematics / scripted beats
+/// ([`StoryAnimRole::TitleCard`], [`StoryAnimRole::EyeRip`], [`StoryAnimRole::EyeRipVictim`],
+/// [`StoryAnimRole::IntroDig`], [`StoryAnimRole::IntroSpeech`], [`StoryAnimRole::DoorEnter`])
 /// clamp at their final frame (`Wrap::Clamp`), all looping gameplay roles loop (`Wrap::Loop`),
 /// and non-finite or negative times sanitize to `0.0` (**UNVERIFIED** host rule).
 pub fn story_anim_playback(role: StoryAnimRole, anim_time_sec: f32) -> (f64, Wrap) {
     let wrap = if role.clamps_at_end()
         || matches!(
             role,
-            StoryAnimRole::TitleCard | StoryAnimRole::EyeRip | StoryAnimRole::EyeRipVictim
+            StoryAnimRole::TitleCard
+                | StoryAnimRole::EyeRip
+                | StoryAnimRole::EyeRipVictim
+                | StoryAnimRole::IntroDig
+                | StoryAnimRole::IntroSpeech
+                | StoryAnimRole::DoorEnter
         )
     {
         Wrap::Clamp
@@ -1294,60 +1511,132 @@ pub fn story_anim_playback(role: StoryAnimRole, anim_time_sec: f32) -> (f64, Wra
     (t, wrap)
 }
 
-/// Non-blocking handle receiving decoded opening-campaign story actor assets from a background
-/// `"ow-story-cast"` worker thread.
+/// Orders requested story archetypes so `Claptrap` always decodes and streams FIRST for Frame-0
+/// opening visibility, deduplicating while preserving relative order of all other archetypes.
+pub fn prioritize_story_cast_archetypes(
+    archetypes: &[StoryActorArchetype],
+) -> Vec<StoryActorArchetype> {
+    let mut out = Vec::with_capacity(archetypes.len());
+    if archetypes.contains(&StoryActorArchetype::Claptrap) {
+        out.push(StoryActorArchetype::Claptrap);
+    }
+    for &arch in archetypes {
+        if !out.contains(&arch) {
+            out.push(arch);
+        }
+    }
+    out
+}
+
+enum StoryCastStreamMsg {
+    Loaded(StoryActorArchetype, LoadedStoryActorAsset),
+    Done,
+}
+
+/// Non-blocking streaming handle receiving decoded opening-campaign story actor assets
+/// incrementally from a background `"ow-story-cast"` worker thread (Claptrap FIRST for Frame-0
+/// opening visibility!).
 pub struct StoryCastLoadHandle {
-    rx: mpsc::Receiver<DetMap<StoryActorArchetype, LoadedStoryActorAsset>>,
+    rx: mpsc::Receiver<StoryCastStreamMsg>,
+    buffered: DetMap<StoryActorArchetype, LoadedStoryActorAsset>,
     done: bool,
+    taken: bool,
 }
 
 impl StoryCastLoadHandle {
-    /// Polls the background worker without blocking. Returns `Some(cast)` once when ready, or
-    /// `None` if still loading, already taken, or if the worker exited without sending.
-    pub fn try_take(&mut self) -> Option<DetMap<StoryActorArchetype, LoadedStoryActorAsset>> {
+    /// Drains all newly decoded `(StoryActorArchetype, LoadedStoryActorAsset)` entries currently
+    /// ready without blocking. Callers may ingest each archetype immediately (e.g. Claptrap on
+    /// Frame 0) while remaining archetypes continue decoding in the background.
+    pub fn try_recv_ready(&mut self) -> Vec<(StoryActorArchetype, LoadedStoryActorAsset)> {
+        let mut ready = Vec::new();
+        if !self.buffered.is_empty() {
+            ready.extend(std::mem::take(&mut self.buffered));
+        }
         if self.done {
-            return None;
+            return ready;
         }
-        match self.rx.try_recv() {
-            Ok(cast) => {
-                self.done = true;
-                Some(cast)
-            }
-            Err(mpsc::TryRecvError::Empty) => None,
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.done = true;
-                None
+        loop {
+            match self.rx.try_recv() {
+                Ok(StoryCastStreamMsg::Loaded(arch, asset)) => ready.push((arch, asset)),
+                Ok(StoryCastStreamMsg::Done) | Err(mpsc::TryRecvError::Disconnected) => {
+                    self.done = true;
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
             }
         }
+        ready
     }
 
-    /// Returns `true` while the background worker has not yet delivered or disconnected.
+    /// Backwards-compatible non-blocking poll returning `Some(cast)` once all requested archetypes
+    /// have finished streaming, or `None` while still loading or already taken.
+    pub fn try_take(&mut self) -> Option<DetMap<StoryActorArchetype, LoadedStoryActorAsset>> {
+        if self.taken {
+            return None;
+        }
+        while !self.done {
+            match self.rx.try_recv() {
+                Ok(StoryCastStreamMsg::Loaded(arch, asset)) => {
+                    self.buffered.insert(arch, asset);
+                }
+                Ok(StoryCastStreamMsg::Done) | Err(mpsc::TryRecvError::Disconnected) => {
+                    self.done = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => return None,
+            }
+        }
+        self.taken = true;
+        Some(std::mem::take(&mut self.buffered))
+    }
+
+    /// Returns `true` while the background worker has not yet finished streaming or disconnected.
     pub fn is_pending(&self) -> bool {
         !self.done
     }
 }
 
-/// Spawns a background `"ow-story-cast"` thread calling
-/// [`ow_assets::story_cast::load_story_cast_for_map`] without blocking the render/main thread.
+/// Spawns a background `"ow-story-cast"` thread streaming decoded archetypes incrementally (always
+/// decoding and sending `StoryActorArchetype::Claptrap` FIRST before the rest of the map cast!).
 pub fn spawn_story_cast_loader(
     cooked_dir: PathBuf,
     map_stem: String,
     archetypes: Vec<StoryActorArchetype>,
 ) -> StoryCastLoadHandle {
     let (tx, rx) = mpsc::channel();
-    if archetypes.is_empty() {
-        let _ = tx.send(DetMap::new());
-        return StoryCastLoadHandle { rx, done: false };
+    let ordered = prioritize_story_cast_archetypes(&archetypes);
+    if ordered.is_empty() {
+        let _ = tx.send(StoryCastStreamMsg::Done);
+        return StoryCastLoadHandle {
+            rx,
+            buffered: DetMap::new(),
+            done: false,
+            taken: false,
+        };
     }
     let spawned = std::thread::Builder::new()
         .name("ow-story-cast".into())
         .spawn(move || {
-            let loaded = load_story_cast_for_map(&cooked_dir, &map_stem, &archetypes);
-            let _ = tx.send(loaded);
+            // Stream each archetype individually in priority order (Claptrap FIRST!) so each
+            // decoded character becomes drawable immediately without blocking behind the rest.
+            for arch in ordered {
+                let single = load_story_cast_for_map(&cooked_dir, &map_stem, &[arch]);
+                for (loaded_arch, asset) in single {
+                    if tx
+                        .send(StoryCastStreamMsg::Loaded(loaded_arch, asset))
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+            let _ = tx.send(StoryCastStreamMsg::Done);
         });
+    let err = spawned.is_err();
     StoryCastLoadHandle {
         rx,
-        done: spawned.is_err(),
+        buffered: DetMap::new(),
+        done: err,
+        taken: err,
     }
 }
 
@@ -2304,6 +2593,7 @@ struct StoryActorTemplate {
     /// (`bind_bone_min_z - ground_offset_z_uu`; **UNVERIFIED** host helper).
     foot_clearance_below_lowest_bone_uu: f32,
     clips: DetMap<StoryAnimRole, BoundClip>,
+    combat_clips: DetMap<StoryCombatAnimRole, BoundClip>,
     held_props: Vec<HeldPropTemplate>,
     ground_offset_z_uu: f32,
     default_scale: f32,
@@ -2656,6 +2946,18 @@ impl StoryActorTemplate {
             .filter(|p| p.bone_index < skeleton.bone_count())
             .filter_map(|p| HeldPropTemplate::from_asset(archetype, p))
             .collect();
+        let mut combat_clips: DetMap<StoryCombatAnimRole, BoundClip> = DetMap::new();
+        for clip in clips.values() {
+            for role in [
+                StoryCombatAnimRole::ThrowRock,
+                StoryCombatAnimRole::Leap,
+                StoryCombatAnimRole::PhaselockLifted,
+            ] {
+                if !combat_clips.contains_key(&role) && role.matches_clip_name(&clip.name) {
+                    combat_clips.insert(role, clip.clone());
+                }
+            }
+        }
         Some(Self {
             shadow_bounds,
             archetype,
@@ -2674,6 +2976,7 @@ impl StoryActorTemplate {
             bind_bone_center_xy,
             foot_clearance_below_lowest_bone_uu,
             clips,
+            combat_clips,
             held_props,
             ground_offset_z_uu: safe_ground,
             default_scale,
@@ -2820,7 +3123,36 @@ impl StoryActorTemplate {
         )
     }
 
-    fn sample_clip_locals(&self, role: StoryAnimRole, anim_time_sec: f32) -> (Option<&str>, Vec<Local>) {
+    fn sample_clip_locals_with_combat(
+        &self,
+        role: StoryAnimRole,
+        combat_role: Option<StoryCombatAnimRole>,
+        anim_time_sec: f32,
+    ) -> (Option<&str>, Vec<Local>) {
+        if let Some(cr) = combat_role {
+            let wrap = if cr.clamps_at_end() {
+                Wrap::Clamp
+            } else {
+                Wrap::Loop
+            };
+            let t = if anim_time_sec.is_finite() && anim_time_sec >= 0.0 {
+                f64::from(anim_time_sec)
+            } else {
+                0.0
+            };
+            if let Some(clip) = self.combat_clips.get(&cr)
+                && let Ok(pose) = self.skeleton.sample(clip, t, wrap)
+                && pose.locals.len() == self.skeleton.bone_count()
+            {
+                return (Some(clip.name.as_str()), pose.locals);
+            }
+            if let Some(clip) = select_story_clip(&self.clips, cr.fallback_story_role())
+                && let Ok(pose) = self.skeleton.sample(clip, t, wrap)
+                && pose.locals.len() == self.skeleton.bone_count()
+            {
+                return (Some(clip.name.as_str()), pose.locals);
+            }
+        }
         if let Some(clip) = select_story_clip(&self.clips, role) {
             let (t, wrap) = story_anim_playback(role, anim_time_sec);
             if let Ok(pose) = self.skeleton.sample(clip, t, wrap)
@@ -2969,6 +3301,7 @@ fn smooth_visual_yaw_rad(current_yaw: f32, target_yaw: f32, dt_sec: f32) -> f32 
 fn evaluate_actor_frame_cpu(
     template: &StoryActorTemplate,
     inst: &StoryActorDrawInstance,
+    pose_override: Option<&StoryActorPoseOverride>,
     actor_states: &mut DetMap<String, StoryActorRuntimeState>,
     grounded_refs: &[([f32; 2], f32)],
     explicit_ground_z: Option<f32>,
@@ -2986,10 +3319,17 @@ fn evaluate_actor_frame_cpu(
     // land verbatim without subtracting `ground_offset_z_uu` (lane W6B-INT-WIRE-ALL).
     let ground_offset_z_uu = inst.effective_ground_offset_z_uu(template.ground_offset_z_uu);
 
+    let effective_anim_time = pose_override
+        .and_then(|o| o.anim_time_override)
+        .unwrap_or(inst.anim_time_sec);
+    let combat_role = pose_override.and_then(|o| o.combat_role);
+    let pitch_deg = pose_override.map_or(0.0, |o| o.pitch_deg);
+    let roll_deg = pose_override.map_or(0.0, |o| o.roll_deg);
+
     let (clip_name_ref, target_locals) =
-        template.sample_clip_locals(inst.anim_role, inst.anim_time_sec);
+        template.sample_clip_locals_with_combat(inst.anim_role, combat_role, effective_anim_time);
     let clip_name_owned = clip_name_ref.map(str::to_owned);
-    let safe_anim_time = sanitize_nonneg_sec(inst.anim_time_sec);
+    let safe_anim_time = sanitize_nonneg_sec(effective_anim_time);
     let clean_explicit_dt = explicit_dt_sec.map(sanitize_nonneg_sec);
 
     let (blended_locals, rendered_yaw_rad, wheel_angle_rad, mut cached_grounded_z, mut min_matinee_z) =
@@ -3133,9 +3473,11 @@ fn evaluate_actor_frame_cpu(
             (target_locals, inst.yaw_rad, 0.0, init_grounded, None)
         };
 
-    let world_mat = story_actor_world_matrix(
+    let world_mat = story_actor_world_matrix_with_pitch_roll(
         inst.feet_pos_uu,
         rendered_yaw_rad,
+        pitch_deg,
+        roll_deg,
         effective_scale,
         ground_offset_z_uu,
     )?;
@@ -3234,8 +3576,11 @@ pub struct StoryActorLayer {
     templates: DetMap<StoryActorArchetype, StoryActorTemplate>,
     shared_pipelines: Option<Arc<SkinnedSharedPipelines>>,
     pools: DetMap<StoryActorArchetype, Vec<SkinnedMesh>>,
+    /// Pre-warmed Claptrap eye-damaged (`ToggleEyeOff`) GPU pool so switching at `8.20 s` during
+    /// Eye-Rip is an O(1) pool swap with ZERO `pools.remove` / GPU buffer rebuild hitch!
+    claptrap_blind_pools: Vec<SkinnedMesh>,
     prop_pools: DetMap<(StoryActorArchetype, StoryHeldPropKind), Vec<SkinnedMesh>>,
-    active_draws: Vec<(StoryActorArchetype, usize)>,
+    active_draws: Vec<(StoryActorArchetype, usize, bool)>,
     active_prop_draws: Vec<(StoryActorArchetype, StoryHeldPropKind, usize)>,
     active_glow_flares: Vec<crate::vfx::GlowFlareVisual>,
     active_ground_shadows: Vec<crate::vfx::GroundShadowVisual>,
@@ -3247,13 +3592,15 @@ pub struct StoryActorLayer {
     ground_z_overrides: DetMap<String, f32>,
     /// Optional explicit per-actor 3D held prop overrides (`None` value hides automatic prop).
     held_prop_overrides: DetMap<String, StoryHeldPropKind>,
+    /// Optional per-actor pose overrides (monotonic anim clock, pitch/roll, combat role, held prop).
+    pose_overrides: DetMap<String, StoryActorPoseOverride>,
     /// Monotonic prepare-pass counter used to prune stale `actor_states` entries.
     frame_counter: u64,
     /// True while Claptrap's eye is missing during Chapter 1's `BLINDSIDED` beat and Chapter 2
     /// `SouthernShelf_P` prior to Sir Hammerlock's eye repair (`ToggleEyeOff`).
     claptrap_blinded: bool,
-    /// Last applied eye-hidden material state for Claptrap's cached GPU pool slot.
-    last_claptrap_eye_hidden: bool,
+    /// Count of mid-cutscene Claptrap GPU pool rebuilds (stays strictly `0` with pre-warmed dual pools!).
+    claptrap_pool_rebuild_count: u64,
 }
 
 impl Default for StoryActorLayer {
@@ -3271,6 +3618,7 @@ impl StoryActorLayer {
             templates: DetMap::new(),
             shared_pipelines: None,
             pools: DetMap::new(),
+            claptrap_blind_pools: Vec::new(),
             prop_pools: DetMap::new(),
             active_draws: Vec::new(),
             active_prop_draws: Vec::new(),
@@ -3279,10 +3627,99 @@ impl StoryActorLayer {
             actor_states: DetMap::new(),
             ground_z_overrides: DetMap::new(),
             held_prop_overrides: DetMap::new(),
+            pose_overrides: DetMap::new(),
             frame_counter: 0,
             claptrap_blinded: false,
-            last_claptrap_eye_hidden: false,
+            claptrap_pool_rebuild_count: 0,
         }
+    }
+
+    /// Registers a cooked combat animation clip (`ThrowRock`, `Leap`, `PhaselockLifted`) onto a
+    /// loaded archetype template.
+    pub fn register_combat_clip(
+        &mut self,
+        archetype: StoryActorArchetype,
+        role: StoryCombatAnimRole,
+        clip: BoundClip,
+    ) -> bool {
+        if let Some(tpl) = self.templates.get_mut(&archetype) {
+            tpl.combat_clips.insert(role, clip);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Sets full per-actor pose/clock/prop overrides for `actor_id` (sanitizing non-finite fields).
+    pub fn set_actor_pose_override(
+        &mut self,
+        actor_id: impl Into<String>,
+        mut override_: StoryActorPoseOverride,
+    ) {
+        override_.anim_time_override = override_
+            .anim_time_override
+            .filter(|t| t.is_finite() && *t >= 0.0);
+        if !override_.pitch_deg.is_finite() {
+            override_.pitch_deg = 0.0;
+        }
+        if !override_.roll_deg.is_finite() {
+            override_.roll_deg = 0.0;
+        }
+        self.pose_overrides.insert(actor_id.into(), override_);
+    }
+
+    /// Sets an explicit monotonic animation time override (seconds) for `actor_id` so combat
+    /// `Death` collapse / `HitReact` / `Run` / `Idle` progress smoothly instead of freezing at `0.0`.
+    /// Non-finite or negative times are sanitized to `None`.
+    pub fn set_actor_anim_time_override(
+        &mut self,
+        actor_id: impl Into<String>,
+        anim_time_sec: Option<f32>,
+    ) {
+        let entry = self.pose_overrides.entry(actor_id.into()).or_default();
+        entry.anim_time_override = anim_time_sec.filter(|t| t.is_finite() && *t >= 0.0);
+    }
+
+    /// Sets explicit world-space `pitch_deg` and `roll_deg` for `actor_id`.
+    pub fn set_actor_pitch_roll_deg(
+        &mut self,
+        actor_id: impl Into<String>,
+        pitch_deg: f32,
+        roll_deg: f32,
+    ) {
+        let entry = self.pose_overrides.entry(actor_id.into()).or_default();
+        entry.pitch_deg = if pitch_deg.is_finite() { pitch_deg } else { 0.0 };
+        entry.roll_deg = if roll_deg.is_finite() { roll_deg } else { 0.0 };
+    }
+
+    /// Sets an extended combat animation role (`ThrowRock`, `Leap`, `PhaselockLifted`) for `actor_id`.
+    pub fn set_actor_combat_role(
+        &mut self,
+        actor_id: impl Into<String>,
+        role: Option<StoryCombatAnimRole>,
+    ) {
+        let entry = self.pose_overrides.entry(actor_id.into()).or_default();
+        entry.combat_role = role;
+    }
+
+    /// Clears all per-actor pose overrides for `actor_id`.
+    pub fn clear_actor_pose_override(&mut self, actor_id: &str) {
+        self.pose_overrides.remove(actor_id);
+    }
+
+    /// Returns the active [`StoryActorPoseOverride`] for `actor_id`, if set.
+    pub fn actor_pose_override(&self, actor_id: &str) -> Option<StoryActorPoseOverride> {
+        self.pose_overrides.get(actor_id).copied()
+    }
+
+    /// Returns the number of mid-cutscene Claptrap GPU pool rebuilds performed (`0` when pre-warmed).
+    pub fn claptrap_pool_rebuild_count(&self) -> u64 {
+        self.claptrap_pool_rebuild_count
+    }
+
+    /// Returns `true` when Claptrap's eye-damaged (`ToggleEyeOff`) GPU pool is pre-warmed.
+    pub fn is_claptrap_blind_pool_prewarmed(&self) -> bool {
+        !self.claptrap_blind_pools.is_empty()
     }
 
     /// Sets an explicit 3D held prop override for `actor_id` (`StoryHeldPropKind::None` forces no
@@ -3361,22 +3798,28 @@ impl StoryActorLayer {
         ));
     }
 
-    /// Non-blocking poll of any active background loader, ingesting ready templates when complete.
-    /// Returns the number of newly ingested templates (`0` if still loading or idle).
+    /// Non-blocking poll of any active background loader, ingesting each ready archetype
+    /// incrementally as soon as it arrives (Claptrap FIRST for Frame-0 visibility!).
+    /// Returns the number of newly ingested templates (`0` if none arrived on this tick).
     pub fn poll_background_load(&mut self) -> usize {
         let Some(handle) = self.pending_load.as_mut() else {
             return 0;
         };
-        if let Some(cast) = handle.try_take() {
-            self.pending_load = None;
-            let before = self.templates.len();
-            self.ingest_loaded_cast(cast);
-            return self.templates.len().saturating_sub(before);
-        }
-        if !handle.is_pending() {
+        let ready = handle.try_recv_ready();
+        let still_pending = handle.is_pending();
+        if !still_pending {
             self.pending_load = None;
         }
-        0
+        if ready.is_empty() {
+            return 0;
+        }
+        let before = self.templates.len();
+        let mut batch = DetMap::new();
+        for (arch, asset) in ready {
+            batch.insert(arch, asset);
+        }
+        self.ingest_loaded_cast(batch);
+        self.templates.len().saturating_sub(before)
     }
 
     /// Borrows the shared [`SkinnedSharedPipelines`] once initialized so sibling skinned-mesh
@@ -3411,6 +3854,9 @@ impl StoryActorLayer {
                 self.templates.insert(archetype, template);
                 // Drop stale GPU slots if an archetype was reloaded.
                 self.pools.remove(&archetype);
+                if archetype == StoryActorArchetype::Claptrap {
+                    self.claptrap_blind_pools.clear();
+                }
                 self.prop_pools.retain(|(arch, _), _| *arch != archetype);
             }
         }
@@ -3585,9 +4031,11 @@ impl StoryActorLayer {
             };
             let explicit_gz = ground_z_fn(inst, [inst.feet_pos_uu[0], inst.feet_pos_uu[1]])
                 .or_else(|| self.ground_z_overrides.get(&inst.id).copied());
+            let pose_override = self.pose_overrides.get(&inst.id).copied();
             let Some(eval) = evaluate_actor_frame_cpu(
                 template,
                 inst,
+                pose_override.as_ref(),
                 &mut self.actor_states,
                 &grounded_refs,
                 explicit_gz,
@@ -3643,6 +4091,7 @@ impl StoryActorLayer {
                 scene_format,
             )));
             self.pools.clear();
+            self.claptrap_blind_pools.clear();
             self.prop_pools.clear();
         }
         let shared = Arc::clone(
@@ -3684,9 +4133,11 @@ impl StoryActorLayer {
 
             let explicit_gz = ground_z_fn(inst, [inst.feet_pos_uu[0], inst.feet_pos_uu[1]])
                 .or_else(|| self.ground_z_overrides.get(&inst.id).copied());
+            let pose_override = self.pose_overrides.get(&inst.id).copied();
             let Some(eval) = evaluate_actor_frame_cpu(
                 template,
                 inst,
+                pose_override.as_ref(),
                 &mut self.actor_states,
                 &grounded_refs,
                 explicit_gz,
@@ -3707,28 +4158,69 @@ impl StoryActorLayer {
                         StoryAnimRole::BlindIdle | StoryAnimRole::BlindMove
                     )
                     || (inst.anim_role == StoryAnimRole::EyeRipVictim
-                        && inst.anim_time_sec >= KD_EYE_RIP_HOLD_START_SEC));
-            if inst.archetype == StoryActorArchetype::Claptrap
-                && claptrap_eye_hidden != self.last_claptrap_eye_hidden
-            {
-                self.pools.remove(&StoryActorArchetype::Claptrap);
-                self.last_claptrap_eye_hidden = claptrap_eye_hidden;
-            }
+                        && pose_override
+                            .and_then(|o| o.anim_time_override)
+                            .unwrap_or(inst.anim_time_sec)
+                            >= KD_EYE_RIP_HOLD_START_SEC));
 
-            let pool = self.pools.entry(inst.archetype).or_default();
-            if pool.len() <= slot_idx {
-                match template.build_skinned_slot_with_claptrap_eye(
-                    device,
-                    queue,
-                    Arc::clone(&shared),
-                    claptrap_eye_hidden,
-                ) {
-                    Ok(slot) => pool.push(slot),
-                    Err(_) => continue,
+            // Pre-warm BOTH normal and eye-damaged Claptrap GPU pools on first upload so the
+            // `8.20 s` Eye-Rip `ToggleEyeOff` beat swaps pools in O(1) with ZERO GPU rebuild hitch!
+            // Always grow pools safely via `while` + `.get_mut(slot_idx)` (zero unchecked indexing),
+            // and never skip drawing normal Claptrap if pre-warming the blind pool fails.
+            let use_blind_pool =
+                inst.archetype == StoryActorArchetype::Claptrap && claptrap_eye_hidden;
+            let slot: &mut SkinnedMesh = if inst.archetype == StoryActorArchetype::Claptrap {
+                let normal_pool = self.pools.entry(StoryActorArchetype::Claptrap).or_default();
+                while normal_pool.len() <= slot_idx {
+                    match template.build_skinned_slot_with_claptrap_eye(
+                        device,
+                        queue,
+                        Arc::clone(&shared),
+                        false,
+                    ) {
+                        Ok(slot) => normal_pool.push(slot),
+                        Err(_) => break,
+                    }
                 }
-            }
+                while self.claptrap_blind_pools.len() <= slot_idx {
+                    match template.build_skinned_slot_with_claptrap_eye(
+                        device,
+                        queue,
+                        Arc::clone(&shared),
+                        true,
+                    ) {
+                        Ok(slot) => self.claptrap_blind_pools.push(slot),
+                        Err(_) => break,
+                    }
+                }
+                let chosen = if use_blind_pool {
+                    self.claptrap_blind_pools.get_mut(slot_idx)
+                } else {
+                    normal_pool.get_mut(slot_idx)
+                };
+                let Some(slot) = chosen else {
+                    continue;
+                };
+                slot
+            } else {
+                let pool = self.pools.entry(inst.archetype).or_default();
+                while pool.len() <= slot_idx {
+                    match template.build_skinned_slot_with_claptrap_eye(
+                        device,
+                        queue,
+                        Arc::clone(&shared),
+                        false,
+                    ) {
+                        Ok(slot) => pool.push(slot),
+                        Err(_) => break,
+                    }
+                }
+                let Some(slot) = pool.get_mut(slot_idx) else {
+                    continue;
+                };
+                slot
+            };
 
-            let slot = &mut pool[slot_idx];
             if slot.skin(queue, encoder, palette, &world_mat).is_err() {
                 continue;
             }
@@ -3784,10 +4276,9 @@ impl StoryActorLayer {
                             || (i.anim_role == StoryAnimRole::EyeRipVictim
                                 && i.anim_time_sec >= KD_EYE_RIP_HOLD_START_SEC))
                 });
-            let desired_prop = self
-                .held_prop_overrides
-                .get(&inst.id)
-                .copied()
+            let desired_prop = pose_override
+                .and_then(|o| o.held_prop)
+                .or_else(|| self.held_prop_overrides.get(&inst.id).copied())
                 .unwrap_or_else(|| infer_story_actor_held_prop(inst, any_claptrap_blind));
             if desired_prop != StoryHeldPropKind::None
                 && let Some(prop_tpl) = template.held_prop(desired_prop)
@@ -3825,7 +4316,8 @@ impl StoryActorLayer {
             }
 
             *used_slots.entry(inst.archetype).or_insert(0) = slot_idx + 1;
-            self.active_draws.push((inst.archetype, slot_idx));
+            self.active_draws
+                .push((inst.archetype, slot_idx, use_blind_pool));
         }
 
         self.prune_stale_actor_states();
@@ -3846,8 +4338,13 @@ impl StoryActorLayer {
     /// Draws every story actor (and its bone-attached 3D held props) prepared during the most
     /// recent [`Self::prepare`] call into the scene render pass.
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
-        for &(archetype, slot_idx) in &self.active_draws {
-            if let Some(slot) = self.pools.get(&archetype).and_then(|p| p.get(slot_idx)) {
+        for &(archetype, slot_idx, use_blind_pool) in &self.active_draws {
+            let slot = if use_blind_pool && archetype == StoryActorArchetype::Claptrap {
+                self.claptrap_blind_pools.get(slot_idx)
+            } else {
+                self.pools.get(&archetype).and_then(|p| p.get(slot_idx))
+            };
+            if let Some(slot) = slot {
                 slot.draw_in(pass);
             }
         }
@@ -6646,6 +7143,9 @@ mod tests {
             StoryAnimRole::TitleCard,
             StoryAnimRole::EyeRip,
             StoryAnimRole::EyeRipVictim,
+            StoryAnimRole::IntroDig,
+            StoryAnimRole::IntroSpeech,
+            StoryAnimRole::DoorEnter,
         ] {
             assert_eq!(
                 story_anim_playback(clamped, 6.1),
@@ -6659,7 +7159,6 @@ mod tests {
             StoryAnimRole::Move,
             StoryAnimRole::BlindIdle,
             StoryAnimRole::BlindMove,
-            StoryAnimRole::IntroDig,
         ] {
             assert_eq!(
                 story_anim_playback(looping, 1.25),
@@ -6777,6 +7276,7 @@ mod tests {
             let eval = evaluate_actor_frame_cpu(
                 kd_tmpl,
                 &inst,
+                None,
                 &mut layer.actor_states,
                 &[],
                 Some(floor_z),
@@ -6844,6 +7344,7 @@ mod tests {
         let idle_eval = evaluate_actor_frame_cpu(
             kd_tmpl,
             &kd_idle,
+            None,
             &mut layer.actor_states,
             &[],
             Some(floor_z),
