@@ -394,6 +394,7 @@ pub type DrawFrame<'a> = dyn FnMut(
 /// The device and the window's surface.
 pub struct Gpu {
     instance: wgpu::Instance,
+    wgpu_adapter: wgpu::Adapter,
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
@@ -573,6 +574,7 @@ impl Gpu {
         let device_session_id = NEXT_GPU_SESSION_ID.fetch_add(1, Ordering::Relaxed);
         let gpu = Gpu {
             instance,
+            wgpu_adapter: adapter,
             window,
             surface,
             device,
@@ -660,6 +662,16 @@ impl Gpu {
             self.config.height = height;
             self.surface.configure(&self.device, &self.config);
         }
+    }
+
+    /// The wgpu instance owning this [`Gpu`]'s surface and adapter.
+    pub fn instance(&self) -> &wgpu::Instance {
+        &self.instance
+    }
+
+    /// The live [`wgpu::Adapter`] that created this [`Gpu`]'s device and swapchain.
+    pub fn wgpu_adapter(&self) -> &wgpu::Adapter {
+        &self.wgpu_adapter
     }
 
     /// The device, for a renderer to upload with (lane H2's seam).

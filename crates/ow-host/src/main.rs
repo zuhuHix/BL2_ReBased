@@ -12,14 +12,21 @@ use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::Instant;
 
 use ow_host::app::{self, Outcome, RunOptions, StartupIntroHook};
 use ow_host::args::{self, Command};
 use ow_host::gpu;
-use ow_host::loading_screen::{LoadingProgress, LoadingScreenRenderer, friendly_map_title};
+use ow_host::loading_screen::{
+    FrontendLegalStage, FrontendLegalSwfBundle, LoadingFadeState, LoadingProgress,
+    LoadingScreenRenderer, friendly_map_title, prepare_frontend_legal_swf_bundle_cancellable,
+};
 use ow_host::sim::StubWorld;
-use ow_host::startup_intro::{StartupIntroConfig, StartupIntroPass, StartupIntroState};
+use ow_host::startup_intro::{
+    SkipInputKind, StartupIntroConfig, StartupIntroPass, StartupIntroState,
+};
 use ow_host::stats::millis;
 
 fn profile_startup_enabled() -> bool {
@@ -257,16 +264,27 @@ fn has_warm_gpu_texture_pack(cooked: &Path, plan: &DrawPlan) -> bool {
         .unwrap_or(false)
 }
 
-/// Live `StartupIntroHook` combining Borderlands 2's authentic startup intro (`StartupIntroState` +
-/// `StartupIntroPass`: `2K_logo.bik` -> `Gearbox_logo.bik` -> `NVidia.bik`) with Borderlands 2's
-/// real `LT_<Map>_SF.upk` / `LT_Generic_SF.upk` + live `Loading.bik` loading screen
-/// (`LoadingScreenRenderer::load_backdrop_from_install`; Lane NEXT-1).
+/// Live `StartupIntroHook` combining Borderlands 2's authentic `[FullScreenMovie]` boot flow
+/// (`2K_logo.bik` -> `Gearbox_logo.bik`, or `MegaIntro.bik` on New Game, honoring `BinkSkipDelay`
+/// & `BinkSkipTimeout` with `$WillowBody` skip prompts and timed `.txt` subtitles), real
+/// `LT_<Map>_SF.upk` + 3D rotating weapon showcase / clean `Loading.bik` loading screen with
+/// smooth fade-out, and cooked `UI_Frontend_Legal.FrontEnd_Legal` SWF (`Menumap.upk`) before
+/// `TitleMenusClik` main menu (Lane NEXT-1 / LOADING-EXACT-1).
 struct Bl2IntroAndLoadingHook {
     install_root: PathBuf,
     map_name: String,
     intro_state: StartupIntroState,
     intro_pass: Option<(wgpu::TextureFormat, StartupIntroPass)>,
     loading_renderer: Option<(wgpu::TextureFormat, LoadingScreenRenderer)>,
+    loading_frames_rendered: u64,
+    loading_fade: LoadingFadeState,
+    want_frontend_legal: bool,
+    frontend_legal_attempted: bool,
+    frontend_legal_cancel: Arc<AtomicBool>,
+    frontend_legal_rx: Option<mpsc::Receiver<Result<FrontendLegalSwfBundle, String>>>,
+    frontend_legal_worker: Option<std::thread::JoinHandle<()>>,
+    frontend_legal_bundle: Option<FrontendLegalSwfBundle>,
+    frontend_legal: Option<FrontendLegalStage>,
     loader_ready: bool,
 }
 
@@ -276,20 +294,113 @@ impl Bl2IntroAndLoadingHook {
         map_name: String,
         _progress: LoadingProgress,
         skip_intro: bool,
+        want_frontend_legal: bool,
+        play_mega_intro: bool,
     ) -> Self {
         let config = if skip_intro {
             StartupIntroConfig::skipped()
+        } else if play_mega_intro {
+            StartupIntroConfig::mega_intro()
         } else {
             StartupIntroConfig::standard()
         };
         let intro_state = StartupIntroState::from_install(config, &install_root);
+        let want_legal = want_frontend_legal && !skip_intro;
+        let frontend_legal_cancel = Arc::new(AtomicBool::new(false));
+        let mut frontend_legal_rx = None;
+        let mut frontend_legal_worker = None;
+        // Prepare `UI_Frontend_Legal.FrontEnd_Legal` off the render thread while startup movies
+        // / `Loading.bik` play so `encode` never blocks synchronously on package I/O.
+        if want_legal {
+            let root = install_root.clone();
+            let cancel = Arc::clone(&frontend_legal_cancel);
+            let (tx, rx) = mpsc::channel();
+            if let Ok(handle) = std::thread::Builder::new()
+                .name("ow-frontend-legal-prep".to_string())
+                .spawn(move || {
+                    let res = prepare_frontend_legal_swf_bundle_cancellable(&root, &cancel);
+                    let _ = tx.send(res);
+                })
+            {
+                frontend_legal_rx = Some(rx);
+                frontend_legal_worker = Some(handle);
+            }
+        }
         Self {
             install_root,
             map_name,
             intro_state,
             intro_pass: None,
             loading_renderer: None,
+            loading_frames_rendered: 0,
+            loading_fade: LoadingFadeState::standard(),
+            want_frontend_legal: want_legal,
+            frontend_legal_attempted: false,
+            frontend_legal_cancel,
+            frontend_legal_rx,
+            frontend_legal_worker,
+            frontend_legal_bundle: None,
+            frontend_legal: None,
             loader_ready: false,
+        }
+    }
+
+    fn poll_frontend_legal_bundle(&mut self) {
+        let Some(rx) = self.frontend_legal_rx.as_ref() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(bundle)) => {
+                self.frontend_legal_rx = None;
+                if let Some(worker) = self.frontend_legal_worker.take() {
+                    let _ = worker.join();
+                }
+                self.frontend_legal_bundle = Some(bundle);
+            }
+            Ok(Err(err)) => {
+                self.frontend_legal_rx = None;
+                if let Some(worker) = self.frontend_legal_worker.take() {
+                    let _ = worker.join();
+                }
+                self.frontend_legal_attempted = true;
+                eprintln!(
+                    "ow-host: skipping UI_Frontend_Legal.FrontEnd_Legal ({err}); proceeding to Menumap"
+                );
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.frontend_legal_rx = None;
+                if let Some(worker) = self.frontend_legal_worker.take() {
+                    let _ = worker.join();
+                }
+                self.frontend_legal_attempted = true;
+            }
+        }
+    }
+
+    fn loading_fade_pending(&self) -> bool {
+        self.loading_frames_rendered > 0 && !self.loading_fade.is_finished()
+    }
+
+    fn frontend_legal_pending(&self) -> bool {
+        if !self.want_frontend_legal {
+            return false;
+        }
+        if !self.frontend_legal_attempted {
+            return true;
+        }
+        self.frontend_legal
+            .as_ref()
+            .is_some_and(FrontendLegalStage::is_active)
+    }
+}
+
+impl Drop for Bl2IntroAndLoadingHook {
+    fn drop(&mut self) {
+        self.frontend_legal_cancel.store(true, Ordering::Release);
+        self.frontend_legal_rx = None;
+        if let Some(worker) = self.frontend_legal_worker.take() {
+            let _ = worker.join();
         }
     }
 }
@@ -299,47 +410,76 @@ impl StartupIntroHook for Bl2IntroAndLoadingHook {
         if !self.intro_state.is_complete() {
             return true;
         }
-        // Stay active until `app.rs` confirms the worker payload has actually arrived
-        // (`self.loader_ready == true`), preventing any fallback to an uninitialized renderer!
-        !self.loader_ready
+        if !self.loader_ready {
+            return true;
+        }
+        if self.loading_fade_pending() {
+            return true;
+        }
+        self.frontend_legal_pending()
     }
 
     fn window_event(&mut self, event: &winit::event::WindowEvent) {
         use winit::event::{ElementState, MouseButton, WindowEvent};
         use winit::keyboard::{KeyCode, PhysicalKey};
 
-        if self.intro_state.is_complete() {
+        if !self.intro_state.is_complete() {
+            match event {
+                WindowEvent::KeyboardInput { event: key_ev, .. }
+                    if key_ev.state == ElementState::Pressed && !key_ev.repeat =>
+                {
+                    let kind = if matches!(key_ev.physical_key, PhysicalKey::Code(KeyCode::Escape)) {
+                        SkipInputKind::Escape
+                    } else {
+                        SkipInputKind::OtherKeyOrClick
+                    };
+                    let _ = self.intro_state.handle_skip_input(kind, true);
+                }
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    button: MouseButton::Left,
+                    ..
+                } => {
+                    let _ = self
+                        .intro_state
+                        .handle_skip_input(SkipInputKind::OtherKeyOrClick, true);
+                }
+                _ => {}
+            }
             return;
         }
-        match event {
-            WindowEvent::KeyboardInput { event: key_ev, .. }
-                if key_ev.state == ElementState::Pressed && !key_ev.repeat =>
-            {
-                match key_ev.physical_key {
-                    PhysicalKey::Code(KeyCode::Escape) => self.intro_state.skip_all(),
-                    PhysicalKey::Code(KeyCode::Space | KeyCode::Enter | KeyCode::NumpadEnter) => {
-                        let _ = self.intro_state.skip_current();
-                    }
-                    _ => {}
+
+        if let Some(legal) = self.frontend_legal.as_mut()
+            && legal.is_active()
+        {
+            match event {
+                WindowEvent::KeyboardInput { event: key_ev, .. }
+                    if key_ev.state == ElementState::Pressed && !key_ev.repeat =>
+                {
+                    legal.on_any_key_or_click();
                 }
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    ..
+                } => {
+                    legal.on_any_key_or_click();
+                }
+                _ => {}
             }
-            WindowEvent::MouseInput {
-                state: ElementState::Pressed,
-                button: MouseButton::Left,
-                ..
-            } => {
-                let _ = self.intro_state.skip_current();
-            }
-            _ => {}
         }
     }
 
     fn set_loader_ready(&mut self, ready: bool) {
         self.loader_ready = ready;
+        if ready && self.loading_frames_rendered > 0 && !self.loading_fade.is_active() {
+            self.loading_fade.begin();
+        }
     }
 
     fn encode(
         &mut self,
+        instance: &wgpu::Instance,
+        adapter: &wgpu::Adapter,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
@@ -349,18 +489,20 @@ impl StartupIntroHook for Bl2IntroAndLoadingHook {
         progress: &LoadingProgress,
     ) -> Result<bool, String> {
         let format = target.texture().format();
+        if self.want_frontend_legal {
+            self.poll_frontend_legal_bundle();
+        }
         if !self.intro_state.is_complete() {
             self.intro_state.tick(dt.as_secs_f32());
-            if self.intro_state.is_complete() && self.loader_ready {
-                return Ok(false);
-            }
             if !self.intro_state.is_complete() {
                 let needs_new = self
                     .intro_pass
                     .as_ref()
                     .is_none_or(|(fmt, _)| *fmt != format);
                 if needs_new {
-                    self.intro_pass = Some((format, StartupIntroPass::new(device, format)));
+                    let mut pass = StartupIntroPass::new(device, format);
+                    let _ = pass.load_bl2_fonts_from_install(&self.install_root);
+                    self.intro_pass = Some((format, pass));
                 }
                 if let Some((_, pass)) = self.intro_pass.as_mut() {
                     pass.encode(device, queue, encoder, target, size, &self.intro_state);
@@ -369,34 +511,100 @@ impl StartupIntroHook for Bl2IntroAndLoadingHook {
             }
         }
 
-        if self.loader_ready {
-            return Ok(false);
+        // Loading screen (and smooth 0.25 s fade-out once map finishes loading).
+        if !self.loader_ready || self.loading_fade_pending() {
+            let needs_new = self
+                .loading_renderer
+                .as_ref()
+                .is_none_or(|(fmt, _)| *fmt != format);
+            if needs_new {
+                let mut renderer = LoadingScreenRenderer::new(device, format);
+                if !renderer.load_backdrop_from_install(
+                    device,
+                    queue,
+                    &self.install_root,
+                    &self.map_name,
+                ) {
+                    eprintln!(
+                        "ow-host: failed to load BL2 loading backdrop or Loading.bik for map {:?} from {}",
+                        self.map_name,
+                        self.install_root.display()
+                    );
+                }
+                self.loading_renderer = Some((format, renderer));
+            }
+            if self.loader_ready && self.loading_frames_rendered > 0 && !self.loading_fade.is_active() {
+                self.loading_fade.begin();
+            }
+            let alpha = if self.loading_fade.is_active() {
+                self.loading_fade.advance(dt.as_secs_f32())
+            } else {
+                1.0
+            };
+            if let Some((_, renderer)) = self.loading_renderer.as_mut() {
+                renderer.set_fade_alpha(alpha);
+                renderer.encode_with_device(device, queue, encoder, target, size, dt, progress);
+                self.loading_frames_rendered = self.loading_frames_rendered.saturating_add(1);
+                if self.loading_fade.is_finished() {
+                    renderer.stop_loading_movie();
+                }
+                return Ok(true);
+            }
         }
 
-        let needs_new = self
-            .loading_renderer
-            .as_ref()
-            .is_none_or(|(fmt, _)| *fmt != format);
-        if needs_new {
-            let mut renderer = LoadingScreenRenderer::new(device, format);
-            if !renderer.load_backdrop_from_install(
-                device,
-                queue,
-                &self.install_root,
-                &self.map_name,
-            ) {
-                eprintln!(
-                    "ow-host: failed to load BL2 loading backdrop or Loading.bik for map {:?} from {}",
-                    self.map_name,
-                    self.install_root.display()
-                );
+        // Authentic `UI_Frontend_Legal.FrontEnd_Legal` SWF (`Menumap.upk`, `SM_NoBorder`) right
+        // after boot `Loading.bik` and before live 3D `Menumap` + `TitleMenusClik` main menu!
+        if self.want_frontend_legal {
+            if !self.frontend_legal_attempted {
+                self.loading_renderer = None;
+                self.poll_frontend_legal_bundle();
+                if let Some(bundle) = self.frontend_legal_bundle.take() {
+                    self.frontend_legal_attempted = true;
+                    match FrontendLegalStage::from_bundle_with_wgpu(
+                        instance.clone(),
+                        adapter.clone(),
+                        device,
+                        queue,
+                        format,
+                        &bundle,
+                        size,
+                    ) {
+                        Ok(stage) => self.frontend_legal = Some(stage),
+                        Err(err) => {
+                            eprintln!(
+                                "ow-host: skipping UI_Frontend_Legal.FrontEnd_Legal ({err}); proceeding to Menumap"
+                            );
+                        }
+                    }
+                } else if self.frontend_legal_rx.is_some() {
+                    // Background SWF prep still finishing: render matte black without stalling.
+                    drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("frontend legal prep matte black clear"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: target,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        ..Default::default()
+                    }));
+                    return Ok(true);
+                } else {
+                    self.frontend_legal_attempted = true;
+                }
             }
-            self.loading_renderer = Some((format, renderer));
+            if let Some(legal) = self.frontend_legal.as_mut()
+                && legal.is_active()
+            {
+                legal.encode(device, queue, encoder, target, size, dt)?;
+                return Ok(true);
+            }
+            self.frontend_legal = None;
         }
-        if let Some((_, renderer)) = self.loading_renderer.as_mut() {
-            renderer.encode(queue, encoder, target, size, dt, progress);
-            return Ok(true);
-        }
+
         Ok(false)
     }
 }
@@ -423,6 +631,7 @@ fn main() -> ExitCode {
     let process_start_t0 = Instant::now();
     let mut raw: Vec<std::ffi::OsString> = Vec::new();
     let mut classic_respawn = false;
+    let mut saw_skip_intro_alias = false;
     for arg in std::env::args_os().skip(1) {
         if arg.to_str() == Some("--classic-respawn") {
             if classic_respawn {
@@ -430,6 +639,14 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
             classic_respawn = true;
+        } else if arg
+            .to_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("-nostartupmovies") || s.eq_ignore_ascii_case("--nostartupmovies"))
+        {
+            if !saw_skip_intro_alias && !raw.iter().any(|a| a == "--skip-intro") {
+                raw.push(std::ffi::OsString::from("--skip-intro"));
+            }
+            saw_skip_intro_alias = true;
         } else {
             raw.push(arg);
         }
@@ -2723,7 +2940,17 @@ fn run_persistent_windowed_play(
             let progress_for_hook = progress.clone();
             let hook_install_root = install.root.clone();
             let hook_map_name = map.clone();
-            let skip_intro_for_hop = window.skip_intro || hop_index > 0;
+            let is_new_game_opening = hop_index > 0
+                && map.eq_ignore_ascii_case("Glacial_P")
+                && req.carryover_save.as_ref().is_some_and(|s| {
+                    s.character.level <= 1
+                        && s.character.experience == 0
+                        && s.campaign.current_map.eq_ignore_ascii_case("Glacial_P")
+                });
+            let play_mega_intro_for_hop = is_new_game_opening && !window.skip_intro;
+            let skip_intro_for_hop = window.skip_intro || (hop_index > 0 && !play_mega_intro_for_hop);
+            let want_frontend_legal_for_hop =
+                front_end && is_menu_map && hop_index == 0 && !window.skip_intro;
 
             let stats = Rc::new(RefCell::new(PlayStats::default()));
             let draw = Rc::new(RefCell::new(PlayDrawReport::default()));
@@ -2757,6 +2984,8 @@ fn run_persistent_windowed_play(
                 hook_map_name,
                 progress_for_hook,
                 skip_intro_for_hop,
+                want_frontend_legal_for_hop,
+                play_mega_intro_for_hop,
             ))))
         }
     };
@@ -3000,6 +3229,8 @@ fn play_single_map(
                 hook_map_name,
                 progress_for_hook,
                 skip_intro_for_run,
+                front_end && is_menu_map && !skip_intro_for_run,
+                false,
             )))
         });
         match pending.and_then(|session| {

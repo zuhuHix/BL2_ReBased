@@ -1,14 +1,18 @@
-//! Owner: lane UX-ANIMATED-LOADING-SCREEN / WC-6 / W6-1 / NEXT-1.
+//! Owner: lane UX-ANIMATED-LOADING-SCREEN / WC-6 / W6-1 / NEXT-1 / LOADING-EXACT-1.
 //! Authentic Borderlands 2 loading screen renderer with:
 //! - Real BL2 `LT_<MapName>_SF.upk` (`2048x1024`, `16:9`) & `LT_Generic_SF.upk` cooked artwork
+//!   discovered across base `CookedPCConsole` AND all `DLC/*/{Lic,Compat}/Content/` folders
+//! - Live rotating 3D weapon showcase rendered with a dedicated depth-buffered wgpu pass,
+//!   studio key + rim lighting, and BL2 comic silhouette ink over `LT_<MapName>_SF.upk` cards
 //! - Live looping `WillowGame/Movies/Loading.bik` playback via [`crate::bink_video::BinkVideoPlayer`]
-//!   (used for `Menumap` boot and when a map-specific `LT_*_SF.upk` backdrop is absent)
-//! - Runtime `Movies/<MapName>.txt` + `Loading_Generic.txt` + `Subtitles.int` tip resolution
+//!   with ZERO overlaid tips/chrome and pure matte black while waiting for frame 0
+//! - Runtime `Movies/<MapName>.txt` (base + DLC) -> `Loading_Generic.txt` -> `Subtitles.int` tip
+//!   resolution (ZERO hardcoded fallback tip prose in Rust)
 //! - High-resolution anti-aliased Borderlands 2 typography rasterized directly from the player's
-//!   installed `Startup.upk` (`UI_FontsEn.FontsEn`: `$WillowBody` & `$WillowCompact`) with a clean
-//!   anti-aliased vector fallback when running synthetic tests without an install
-//! - Zero 5x7 blocky pixel-font debug boxes, zero `"OPENWILLOW ENGINE"` banners, and zero fake
-//!   procedural blue digistruct warp tunnel when real BL2 assets are available.
+//!   installed `Startup.upk` (`UI_FontsEn.FontsEn`: `$WillowBody` & `$WillowCompact`) locked to the
+//!   exact same `16:9` cover UV transform as the backdrop artwork across all aspect ratios
+//! - ZERO invented progress bars, ZERO fake bottom-left `"LOADING..."` widgets, ZERO hand-drawn
+//!   spinning Vault rings, and smooth fade-out transition on map readiness.
 //!
 //! AI-assisted (Antigravity / Gemini 4 Neon).
 //!
@@ -17,40 +21,68 @@
 //!   - `WillowGame/Movies/<MapName>.txt` & `Loading_Generic.txt`: line 1 holds a format integer
 //!     (`1`), followed by `<start_sec>,<end_sec>,<Key>` cue lines (`0,0,TIP_1`, `0,0,TIP_8`, ...),
 //!     whose `TIP_*` keys resolve inside `[Subtitles]` of `WillowGame/Localization/INT/Subtitles.int`.
-//!   - `WillowGame/CookedPCConsole/LT_<MapName>_SF.upk` & `LT_Generic_SF.upk`: each holds an inline
-//!     `NeverStream` `Texture2D` (`LT_<MapName>.Texture`, `2048x1024`, `PF_DXT1`, `TEXTUREGROUP_UI`)
-//!     authored for `16:9` full-screen display with the painted map title in the top-left, jagged
-//!     black ink borders, and a dedicated black ink-splatter tip region in the bottom-right.
+//!   - `WillowGame/CookedPCConsole/LT_<MapName>_SF.upk`, `DLC/*/{Lic,Compat}/Content/LT_*_SF.upk`,
+//!     and `LT_Generic_SF.upk`: each holds an inline `NeverStream` `Texture2D` (`LT_<MapName>.Texture`,
+//!     `2048x1024`, `PF_DXT1`, `TEXTUREGROUP_UI`) authored for `16:9` full-screen display with the
+//!     painted map title in the top-left, jagged black ink borders, and a dedicated black ink-splatter
+//!     tip region in the bottom-right.
 //!   - `WillowGame/Movies/Loading.bik`: `BIKi 1280x720`, 70 frames @ 29.97 fps (animated Borderlands 2
 //!     Vault logo loop on black).
 //!   - `WillowGame/CookedPCConsole/Startup.upk` -> `UI_FontsEn.FontsEn`: `$WillowCompact` and
 //!     `$WillowBody` Scaleform vector fonts.
-//! - **UNVERIFIED in the running game:** the bottom-left minimal loading bar placement, Vault
-//!   emblem rotation cadence, tip placement bounds inside the bottom-right ink splatter, and `< 150 ms`
-//!   instant-bypass threshold are host-authored calibrations until checked against a live
+//!   - `WillowGame/Config/DefaultGame.ini`: `ClientLoadingMovieShutoffDelay=0.5`.
+//! - **UNVERIFIED in the running game:** the 3D weapon showcase turntable speed/framing/lighting,
+//!   tip safe-box coordinates inside the bottom-right ink splatter, `0.25 s` fade-out duration, and
+//!   `< 150 ms` instant-bypass threshold are host-authored calibrations until checked against a live
 //!   `Borderlands2.exe` session. Zero verbatim game tips or assets are embedded (`AGENTS.md` rule 1).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{self, TryRecvError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use ow_assets::gestalt_mesh::AssembledGestaltMesh;
 use ow_assets::localization::{
     GameTextCatalog, IntFile, find_localization_int_dir, strip_bl2_text_markup, unquote_int_value,
 };
-use ow_assets::swf_movie::convert_package_movie;
+use ow_assets::skeletal_lods::NativeSkeletalMesh;
+use ow_assets::swf_movie::{
+    convert_package_movie, extract_exported_fonts, load_localization,
+};
 use ow_assets::texture::read_texture;
-use ow_core::install;
-use ow_core::num::{atan2_f64, sqrt_f64};
+use ow_core::num::{sqrt_f64, tan_f64, trunc_i32_f64};
+use ow_core::units::Rotator;
+use ow_core::{DetMap, ParityMode, install};
+use ow_defs::DefStore;
+use ow_defs::identity::IdentityPolicy;
+use ow_object::heap::ObjectSpace;
 use ow_package::package::Package;
 use ow_package::props::NoArrayTypes;
+use ow_ui::movie::{MovieDescriptor, MovieHandle, MoviePlayer};
 use ruffle_core::swf::read::{decompress_swf, parse_swf};
 use ruffle_core::swf::{ShapeRecord, Tag};
 
+use crate::anim::gpu::{SkinnedMaterialSpec, SkinnedMesh, SkinnedSharedPipelines};
 use crate::bink_video::{BinkVideoOptions, BinkVideoPlayer, resolve_bink1_movie};
+use crate::frame::{
+    Affine, Mat4, Placement, ToEngine, perspective_reverse_z_infinite, rotator_axes, view_matrix,
+};
+use crate::inventory_thumbs::{WEAPON_THUMB_MAX_MIP_DIM, studio_inspect_lighting_for_basis};
+use crate::loadout::{
+    BL2_STARTER_PISTOL_BALANCE, LoadoutConfig, LoadoutSlot, WeaponFamily, WeaponRollSession,
+};
+use crate::material::MaterialLibrary;
+use crate::render::DEPTH_FORMAT;
+use crate::scene::{Scene, SceneAssets};
+use crate::ui::{RuffleMoviePlayer, UiCompositor, UiScaleMode};
+use crate::viewmodel::{
+    WeaponVisualSlot, assemble_weapon_slot_visual, native_weapon_bone_alignment,
+};
 
 /// Maximum animation step accepted per frame (seconds).
 const MAX_ANIM_DT_SEC: f32 = 0.25;
@@ -58,13 +90,18 @@ const MAX_ANIM_DT_SEC: f32 = 0.25;
 /// Wrap period for shader `time_sec` (seconds).
 const SHADER_TIME_WRAP_SEC: f32 = 3600.0;
 
-/// Bytes of `LoadingUniforms` (`4 x vec4<f32>` = 64 bytes).
-const UNIFORMS_BYTES: u64 = 64;
+/// Bytes of `LoadingUniforms` (`5 x vec4<f32>` = 80 bytes).
+const UNIFORMS_BYTES: u64 = 80;
 
-/// High-resolution native 16:9 overlay canvas for anti-aliased BL2 `$WillowBody` / `$WillowCompact`
-/// typography and the bottom-left Vault loading indicator.
-const OVERLAY_CANVAS_W: u32 = 1280;
-const OVERLAY_CANVAS_H: u32 = 720;
+/// High-resolution native 16:9 overlay & 3D weapon showcase canvas (`1280x720`).
+pub const OVERLAY_CANVAS_W: u32 = 1280;
+pub const OVERLAY_CANVAS_H: u32 = 720;
+
+/// Calibrated bottom-right black ink-splatter safe box in `1280x720` loading-card coordinates
+/// (`[x0, y0, x1, y1]`; **UNVERIFIED** host calibration measured to stay strictly inside the dark
+/// ink splatter across `LT_Glacial_P_SF`, `LT_Sanctuary_P_SF`, `LT_SouthernShelf_P_SF`, and
+/// `LT_Ice_P_SF` so zero tip characters spill onto bright map artwork).
+pub const TIP_SAFE_BOX_720P: [f32; 4] = [772.0, 598.0, 1228.0, 688.0];
 
 /// Default Borderlands 2 loading screen artwork aspect ratio (`16:9`; observed from
 /// `LT_*_SF.upk` `2048x1024` Scaleform textures whose Vault emblem is circular at `16:9`).
@@ -72,6 +109,21 @@ pub const LOADING_ART_ASPECT_16_9: f32 = 16.0 / 9.0;
 
 /// Instant-bypass load time ceiling in milliseconds (**UNVERIFIED** host UX fast path).
 pub const INSTANT_LOAD_BYPASS_THRESHOLD_MS: u64 = 150;
+
+/// Default loading screen fade-out duration in seconds once the target map is ready (**UNVERIFIED**).
+pub const DEFAULT_LOADING_FADE_OUT_SEC: f32 = 0.25;
+
+/// Observed `ClientLoadingMovieShutoffDelay` default from `WillowGame/Config/DefaultGame.ini` (`0.5 s`).
+pub const BL2_DEFAULT_SHUTOFF_DELAY_SEC: f32 = 0.5;
+
+/// 3D loading-screen weapon showcase turntable angular speed in degrees/sec (**UNVERIFIED**).
+const WEAPON_SHOWCASE_TURNTABLE_DEG_PER_SEC: f64 = 28.0;
+/// 3D loading-screen weapon showcase camera base yaw in degrees (**UNVERIFIED**).
+const WEAPON_SHOWCASE_BASE_YAW_DEG: f64 = 108.0;
+/// 3D loading-screen weapon showcase camera pitch in degrees (slight heroic top-down view; **UNVERIFIED**).
+const WEAPON_SHOWCASE_PITCH_DEG: f64 = -10.0;
+/// 3D loading-screen weapon showcase vertical FOV in degrees (**UNVERIFIED**).
+const WEAPON_SHOWCASE_FOV_DEG: f32 = 28.0;
 
 /// Safety cap per `.int` localization file read (4 MiB).
 const MAX_INT_FILE_BYTES: u64 = 4 * 1024 * 1024;
@@ -97,28 +149,34 @@ const MIN_TIP_CHARS: usize = 8;
 /// Borderlands gold accent color matching the iconic Borderlands 2 logo & ink aesthetic.
 const BL2_GOLD_RGBA: [u8; 4] = [245, 190, 44, 255];
 const BL2_TIP_WHITE_RGBA: [u8; 4] = [242, 244, 248, 255];
-const BL2_LABEL_WHITE_RGBA: [u8; 4] = [234, 238, 244, 255];
 const BL2_INK_BLACK_RGBA: [u8; 4] = [6, 8, 12, 242];
-const BL2_BAR_TRACK_RGBA: [u8; 4] = [22, 26, 34, 215];
 
 /// Clean fullscreen loading screen compositor WGSL shader.
 ///
-/// Layer order:
-/// 1. Live streaming `Loading.bik` (`video_tex`, aspect-preserving `contain` on black) when active,
-///    OR authentic cooked `LT_<MapName>_SF.upk` / `LT_Generic_SF.upk` artwork (`backdrop_tex`,
-///    aspect-preserving `cover` at `16:9`), OR clean dark matte charcoal when neither is present.
-/// 2. High-resolution anti-aliased BL2 `$WillowBody` / `$WillowCompact` typography & subtle
-///    bottom-left loading indicator (`overlay_tex`) composited cleanly with straight alpha.
+/// Two strictly separated modes matching real Borderlands 2:
+/// 1. **`Loading.bik` movie mode (`mode_and_weapon.x > 0.5`):** renders ONLY `video_tex`
+///    (aspect-preserving `contain` on pure matte black) — pure matte black while waiting for
+///    frame 0 (NEVER flashing `LT_Generic_SF.upk`), and ZERO tips/chrome overlaid.
+/// 2. **Map Loading Card mode (`mode_and_weapon.x <= 0.5`):**
+///    - `backdrop_tex` (`LT_<MapName>_SF.upk`) sampled with aspect-preserving `16:9` cover UV (`art_uv`).
+///    - `weapon_tex` (live rotating 3D depth-buffered weapon showcase) sampled with the EXACT SAME
+///      `art_uv` with crisp ~2px dilated BL2 comic ink silhouette outline + subtle studio drop shadow.
+///    - `overlay_tex` (`1280x720` `$WillowBody` tip strictly inside the bottom-right ink splatter)
+///      sampled with the **EXACT SAME `art_uv`** so tips stay pixel-locked to the painted ink splatter
+///      across `1280x720`, `1920x1080`, `2560x1080`, `1600x1000`, and `1024x768` with ZERO stretching!
+///    - Final smooth `fade_alpha` multiplier (`time_progress_size.y`) for clean fade-out.
 const LOADING_SCREEN_SHADER: &str = r#"
 struct LoadingUniforms {
-    // x = anim_time_sec, y = progress (0..1), z = width_px, w = height_px
+    // x = anim_time_sec, y = fade_alpha (0..1), z = width_px, w = height_px
     time_progress_size: vec4<f32>,
     // x = srgb_target (1.0 if sRGB else 0.0), y = has_backdrop (0/1), z = has_video (0/1), w = has_overlay (0/1)
     flags: vec4<f32>,
-    // xy = backdrop_uv_min, zw = backdrop_uv_max (aspect-preserving full-bleed cover crop)
+    // xy = backdrop_uv_min, zw = backdrop_uv_max (aspect-preserving full-bleed 16:9 cover crop)
     backdrop_uv: vec4<f32>,
     // xy = video_rect_min_uv, zw = video_rect_max_uv (contain letterbox/pillarbox bounds)
     video_rect: vec4<f32>,
+    // x = loading_movie_mode (0/1), y = has_weapon (0/1), z = weapon_tex_w, w = weapon_tex_h
+    mode_and_weapon: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: LoadingUniforms;
@@ -126,6 +184,7 @@ struct LoadingUniforms {
 @group(0) @binding(2) var video_tex: texture_2d<f32>;
 @group(0) @binding(3) var overlay_tex: texture_2d<f32>;
 @group(0) @binding(4) var linear_sampler: sampler;
+@group(0) @binding(5) var weapon_tex: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -150,13 +209,65 @@ fn lin_to_srgb_ch(c: f32) -> f32 {
     return 1.055 * pow(max(v, 1e-6), 1.0 / 2.4) - 0.055;
 }
 
+fn sample_weapon_with_ink(art_uv: vec2<f32>, base_rgb: vec3<f32>) -> vec3<f32> {
+    let texel = vec2<f32>(
+        1.0 / max(u.mode_and_weapon.z, 1.0),
+        1.0 / max(u.mode_and_weapon.w, 1.0),
+    );
+    let center = textureSample(weapon_tex, linear_sampler, art_uv);
+    let weapon_a = clamp(center.a, 0.0, 1.0);
+    if (weapon_a >= 0.995) {
+        return center.rgb;
+    }
+
+    // Crisp ~2 px dilated Borderlands 2 comic silhouette ink outline around the rotating 3D weapon.
+    var ink_a = 0.0;
+    for (var dy = -2; dy <= 2; dy = dy + 1) {
+        for (var dx = -2; dx <= 2; dx = dx + 1) {
+            let r2 = f32(dx * dx + dy * dy);
+            if (r2 <= 5.25) {
+                let sample_uv = clamp(art_uv + vec2<f32>(f32(dx), f32(dy)) * texel, vec2<f32>(0.0), vec2<f32>(1.0));
+                let sa = textureSample(weapon_tex, linear_sampler, sample_uv).a;
+                if (sa > 0.002) {
+                    let w = 1.0 - smoothstep(1.25, 2.30, sqrt(r2));
+                    ink_a = max(ink_a, sa * w);
+                }
+            }
+        }
+    }
+
+    // Soft studio drop shadow behind the weapon so it pops off painted LT_*_SF map art.
+    let sc = clamp(art_uv + vec2<f32>(-5.0, -7.0) * texel, vec2<f32>(0.0), vec2<f32>(1.0));
+    let sh0 = textureSample(weapon_tex, linear_sampler, sc).a;
+    let sh1 = textureSample(weapon_tex, linear_sampler, clamp(sc + vec2<f32>(-4.0, 0.0) * texel, vec2<f32>(0.0), vec2<f32>(1.0))).a;
+    let sh2 = textureSample(weapon_tex, linear_sampler, clamp(sc + vec2<f32>(4.0, 0.0) * texel, vec2<f32>(0.0), vec2<f32>(1.0))).a;
+    let sh3 = textureSample(weapon_tex, linear_sampler, clamp(sc + vec2<f32>(0.0, -4.0) * texel, vec2<f32>(0.0), vec2<f32>(1.0))).a;
+    let sh4 = textureSample(weapon_tex, linear_sampler, clamp(sc + vec2<f32>(0.0, 4.0) * texel, vec2<f32>(0.0), vec2<f32>(1.0))).a;
+    let shadow_a = (sh0 * 0.36 + (sh1 + sh2 + sh3 + sh4) * 0.16) * 0.44;
+
+    let ink_col = vec3<f32>(0.004, 0.004, 0.008);
+    var col = mix(base_rgb, base_rgb * 0.28, shadow_a);
+    col = mix(col, ink_col, ink_a);
+    col = mix(col, center.rgb, weapon_a);
+    return col;
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    // 1. Sample cooked `LT_*_SF.upk` backdrop (aspect-preserving cover).
-    let art_uv = mix(u.backdrop_uv.xy, u.backdrop_uv.zw, in.uv);
-    let art_sample = textureSample(backdrop_tex, linear_sampler, art_uv);
+    let fade = clamp(u.time_progress_size.y, 0.0, 1.0);
 
-    // 2. Sample live `Loading.bik` frame (aspect-preserving contain on matte black).
+    // 1. Sample cooked `LT_*_SF.upk` backdrop, 3D weapon, and typography overlay with the EXACT
+    //    same 16:9 aspect-preserving cover UV transform (`art_uv`) so everything stays pixel-locked.
+    let art_uv = mix(u.backdrop_uv.xy, u.backdrop_uv.zw, in.uv);
+    let inside_art = step(0.0, art_uv.x)
+        * step(art_uv.x, 1.0)
+        * step(0.0, art_uv.y)
+        * step(art_uv.y, 1.0);
+    let art_clamped = clamp(art_uv, vec2<f32>(0.0), vec2<f32>(1.0));
+    let art_sample = textureSample(backdrop_tex, linear_sampler, art_clamped);
+    let ov_sample = textureSample(overlay_tex, linear_sampler, art_clamped);
+
+    // 2. Sample live `Loading.bik` frame (aspect-preserving contain on pure matte black).
     let rect_span = max(u.video_rect.zw - u.video_rect.xy, vec2<f32>(0.0001));
     let vid_local_uv = (in.uv - u.video_rect.xy) / rect_span;
     let vid_clamped = clamp(vid_local_uv, vec2<f32>(0.0), vec2<f32>(1.0));
@@ -165,20 +276,21 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         * step(vid_local_uv.x, 1.0)
         * step(0.0, vid_local_uv.y)
         * step(vid_local_uv.y, 1.0);
-    let vid_rgb = vid_sample.rgb * inside_vid;
+    let vid_rgb = vid_sample.rgb * inside_vid * clamp(u.flags.z, 0.0, 1.0);
 
-    // 3. Sample high-res anti-aliased BL2 typography & subtle loading bar overlay.
-    let ov_sample = textureSample(overlay_tex, linear_sampler, in.uv);
+    // 3. Composite weapon showcase with comic ink + drop shadow (always evaluated in uniform control flow).
+    let fallback_bg = vec3<f32>(0.0, 0.0, 0.0);
+    var card_rgb = mix(fallback_bg, art_sample.rgb * inside_art, clamp(u.flags.y, 0.0, 1.0));
+    let weapon_comp = sample_weapon_with_ink(art_clamped, card_rgb);
+    card_rgb = mix(card_rgb, weapon_comp, clamp(u.mode_and_weapon.y, 0.0, 1.0) * inside_art);
 
-    // Clean matte dark charcoal fallback (ZERO fake blue procedural tunnel).
-    let d_center = length(in.uv * 2.0 - 1.0);
-    let fallback_bg = mix(vec3<f32>(0.014, 0.016, 0.020), vec3<f32>(0.004, 0.005, 0.007), clamp(d_center * 0.75, 0.0, 1.0));
+    let ov_alpha = clamp(ov_sample.a * u.flags.w * inside_art, 0.0, 1.0);
+    card_rgb = mix(card_rgb, ov_sample.rgb, ov_alpha);
 
-    var base_rgb = mix(fallback_bg, art_sample.rgb, clamp(u.flags.y, 0.0, 1.0));
-    base_rgb = mix(base_rgb, vid_rgb, clamp(u.flags.z, 0.0, 1.0));
-
-    let ov_alpha = clamp(ov_sample.a * u.flags.w, 0.0, 1.0);
-    var color = mix(base_rgb, ov_sample.rgb, ov_alpha);
+    // Clean `Loading.bik` mode: pure matte black while waiting for frame 0, then pure video —
+    // ZERO backdrop flash, ZERO 3D weapon, ZERO tips or overlay chrome!
+    let is_movie_mode = clamp(u.mode_and_weapon.x, 0.0, 1.0);
+    var color = mix(card_rgb, vid_rgb, is_movie_mode) * fade;
     color = clamp(color, vec3<f32>(0.0), vec3<f32>(1.0));
 
     // Encode linear -> sRGB only on linear targets (`Rgba8Unorm`); sRGB targets encode automatically.
@@ -199,7 +311,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 // ------------------------------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
-struct VectorGlyph {
+pub(crate) struct VectorGlyph {
     advance_em: f32,
     /// Pre-flattened contour line segments in normalized EM coordinates (`y` grows downward,
     /// baseline at `y = 0.0`, ascenders negative).
@@ -207,10 +319,10 @@ struct VectorGlyph {
 }
 
 #[derive(Debug, Clone)]
-struct VectorFontFace {
-    ascent_em: f32,
-    descent_em: f32,
-    glyphs: BTreeMap<char, VectorGlyph>,
+pub(crate) struct VectorFontFace {
+    pub(crate) ascent_em: f32,
+    pub(crate) descent_em: f32,
+    pub(crate) glyphs: BTreeMap<char, VectorGlyph>,
 }
 
 impl VectorFontFace {
@@ -281,7 +393,7 @@ impl VectorFontFace {
         self.lookup(ch).map_or(0.50, |g| g.advance_em) * size_px
     }
 
-    fn measure_width(&self, text: &str, size_px: f32) -> f32 {
+    pub(crate) fn measure_width(&self, text: &str, size_px: f32) -> f32 {
         let mut w = 0.0_f32;
         for ch in text.chars() {
             w += self.advance_px(ch, size_px);
@@ -475,14 +587,14 @@ fn flatten_swf_glyph_records(records: &[ShapeRecord], inv_em: f32) -> Vec<[f32; 
 /// Real Borderlands 2 vector font pair (`$WillowBody` + `$WillowCompact`) extracted from
 /// `<BL2>/WillowGame/CookedPCConsole/Startup.upk` (`UI_FontsEn.FontsEn`).
 #[derive(Debug, Clone)]
-struct Bl2FontFamily {
-    body: VectorFontFace,
-    compact: VectorFontFace,
+pub(crate) struct Bl2FontFamily {
+    pub(crate) body: VectorFontFace,
+    pub(crate) compact: VectorFontFace,
 }
 
 static BL2_FONT_CACHE: OnceLock<Mutex<Option<(PathBuf, Arc<Bl2FontFamily>)>>> = OnceLock::new();
 
-fn load_bl2_font_family(root_or_cooked: &Path) -> Option<Arc<Bl2FontFamily>> {
+pub(crate) fn load_bl2_font_family(root_or_cooked: &Path) -> Option<Arc<Bl2FontFamily>> {
     let cooked = resolve_cooked_dir_for_loading(root_or_cooked)?;
     let startup_path = install::resolve_child(&cooked, "Startup.upk").ok()??;
     if !startup_path.is_file() {
@@ -551,18 +663,18 @@ fn load_bl2_font_family(root_or_cooked: &Path) -> Option<Arc<Bl2FontFamily>> {
 }
 
 // ------------------------------------------------------------------------------------------------
-// Clean Anti-Aliased Canvas Primitives (Outline/Shadow, Rounded Bar, Smooth Vault Emblem, Fallback)
+// Clean Anti-Aliased Canvas Primitives (BL2 `$WillowBody` / `$WillowCompact` Text & Outlines)
 // ------------------------------------------------------------------------------------------------
 
-struct OverlayCanvas {
-    width: u32,
-    height: u32,
-    rgba: Vec<u8>,
+pub(crate) struct OverlayCanvas {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) rgba: Vec<u8>,
     alpha_scratch: Vec<u8>,
 }
 
 impl OverlayCanvas {
-    fn new(width: u32, height: u32) -> Self {
+    pub(crate) fn new(width: u32, height: u32) -> Self {
         let pixels = (width as usize).saturating_mul(height as usize);
         Self {
             width,
@@ -572,7 +684,7 @@ impl OverlayCanvas {
         }
     }
 
-    fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.rgba.fill(0);
     }
 
@@ -598,49 +710,6 @@ impl OverlayCanvas {
             self.rgba[idx + c] = (out_c * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
         }
         self.rgba[idx + 3] = (out_a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-    }
-
-    fn fill_rounded_rect(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32, color: [u8; 4]) {
-        if x1 <= x0 || y1 <= y0 {
-            return;
-        }
-        let r = radius.clamp(0.0, ((x1 - x0) * 0.5).min((y1 - y0) * 0.5));
-        let ix0 = (x0.floor() as i32 - 1).max(0);
-        let ix1 = (x1.ceil() as i32 + 1).min(self.width as i32 - 1);
-        let iy0 = (y0.floor() as i32 - 1).max(0);
-        let iy1 = (y1.ceil() as i32 + 1).min(self.height as i32 - 1);
-        let cx0 = x0 + r;
-        let cx1 = x1 - r;
-        let cy0 = y0 + r;
-        let cy1 = y1 - r;
-
-        for py in iy0..=iy1 {
-            let fy = py as f32 + 0.5;
-            for px in ix0..=ix1 {
-                let fx = px as f32 + 0.5;
-                let dx = if fx < cx0 {
-                    cx0 - fx
-                } else if fx > cx1 {
-                    fx - cx1
-                } else {
-                    0.0
-                };
-                let dy = if fy < cy0 {
-                    cy0 - fy
-                } else if fy > cy1 {
-                    fy - cy1
-                } else {
-                    0.0
-                };
-                let dist = (sqrt_f64(f64::from(dx) * f64::from(dx) + f64::from(dy) * f64::from(dy))
-                    as f32)
-                    - r;
-                let cov = (0.5 - dist).clamp(0.0, 1.0);
-                if cov > 0.002 {
-                    self.blend_pixel(px, py, color, cov);
-                }
-            }
-        }
     }
 
     /// Draws an anti-aliased capsule segment (distance-field stroke).
@@ -678,78 +747,9 @@ impl OverlayCanvas {
         }
     }
 
-    /// Draws a smooth anti-aliased Borderlands Vault emblem ring with a softly orbiting highlight arc.
-    fn draw_smooth_vault_emblem(&mut self, cx: f32, cy: f32, radius: f32, phase_rad: f32) {
-        let outer = radius + 2.5;
-        let ix0 = (cx - outer - 2.0).floor().max(0.0) as i32;
-        let ix1 = (cx + outer + 2.0).ceil().min(self.width as f32 - 1.0) as i32;
-        let iy0 = (cy - outer - 2.0).floor().max(0.0) as i32;
-        let iy1 = (cy + outer + 2.0).ceil().min(self.height as f32 - 1.0) as i32;
-        let ring_r = radius * 0.84;
-        let ring_hw = (radius * 0.14).clamp(1.6, 3.2);
-
-        // Dark backing disk + smooth circular Vault ring + orbiting bright gold sweep.
-        for py in iy0..=iy1 {
-            let dy = (py as f32 + 0.5) - cy;
-            for px in ix0..=ix1 {
-                let dx = (px as f32 + 0.5) - cx;
-                let dist = sqrt_f64(f64::from(dx) * f64::from(dx) + f64::from(dy) * f64::from(dy)) as f32;
-                let disk_cov = (radius + 1.8 - dist).clamp(0.0, 1.0);
-                if disk_cov > 0.002 {
-                    self.blend_pixel(px, py, [8, 10, 14, 210], disk_cov);
-                }
-                let ring_d = (dist - ring_r).abs();
-                let ring_cov = (ring_hw + 0.5 - ring_d).clamp(0.0, 1.0);
-                if ring_cov > 0.002 {
-                    let ang = atan2_f64(f64::from(dy), f64::from(dx)) as f32;
-                    let mut diff = (ang - phase_rad) % std::f32::consts::TAU;
-                    if diff < 0.0 {
-                        diff += std::f32::consts::TAU;
-                    }
-                    let arc_boost = if diff < 1.35 {
-                        1.0 - (diff / 1.35)
-                    } else {
-                        0.0
-                    };
-                    let col = if arc_boost > 0.05 {
-                        let mix = arc_boost;
-                        [
-                            (185.0 + 70.0 * mix).min(255.0) as u8,
-                            (130.0 + 98.0 * mix).min(255.0) as u8,
-                            (32.0 + 88.0 * mix).min(255.0) as u8,
-                            255,
-                        ]
-                    } else {
-                        [168, 118, 28, 220]
-                    };
-                    self.blend_pixel(px, py, col, ring_cov);
-                }
-            }
-        }
-
-        // Smooth Vault inverted-V arch inside the ring.
-        let apex_x = cx;
-        let apex_y = cy - radius * 0.58;
-        let foot_y = cy + radius * 0.50;
-        let foot_dx = radius * 0.48;
-        let hw = (radius * 0.13).clamp(1.4, 2.8);
-        self.draw_aa_segment(cx - foot_dx, foot_y, apex_x, apex_y, hw + 1.0, BL2_INK_BLACK_RGBA);
-        self.draw_aa_segment(cx + foot_dx, foot_y, apex_x, apex_y, hw + 1.0, BL2_INK_BLACK_RGBA);
-        self.draw_aa_segment(cx - foot_dx, foot_y, apex_x, apex_y, hw, BL2_GOLD_RGBA);
-        self.draw_aa_segment(cx + foot_dx, foot_y, apex_x, apex_y, hw, BL2_GOLD_RGBA);
-        self.draw_aa_segment(
-            cx - radius * 0.18,
-            cy + radius * 0.14,
-            cx + radius * 0.18,
-            cy + radius * 0.14,
-            hw * 0.72,
-            BL2_GOLD_RGBA,
-        );
-    }
-
     /// Renders a line of text using BL2's real vector `VectorFontFace` (with crisp 2px dark outline
     /// & subtle drop shadow) or clean anti-aliased fallback vector strokes if `face` is `None`.
-    fn draw_text_line(
+    pub(crate) fn draw_text_line(
         &mut self,
         face: Option<&VectorFontFace>,
         x0: f32,
@@ -928,7 +928,7 @@ fn fallback_stroke_glyph(ch: char) -> &'static [(f32, f32, f32, f32)] {
     }
 }
 
-fn wrap_text_lines(
+pub(crate) fn wrap_text_lines(
     text: &str,
     face: Option<&VectorFontFace>,
     size_px: f32,
@@ -1031,8 +1031,12 @@ pub struct BackdropFraming {
     pub viewport_aspect: f32,
 }
 
-/// Computes aspect-preserving full-bleed ("cover") source UV crop bounds `[u0, v0, u1, v1]`
-/// strictly clamped inside `[0.0, 1.0]` for `viewport` and `art_aspect` (`width / height`).
+/// Computes aspect-preserving 16:9 fit UV transform `[u0, v0, u1, v1]` such that
+/// `art_uv = mix(uv_rect.xy, uv_rect.zw, screen_uv)` places the `16:9` loading card (`0..1`)
+/// centered inside `viewport` with zero stretching and zero cropping of the top-left painted title
+/// or bottom-right ink-splatter tip box across `1280x720`, `1920x1080`, `2560x1080` (21:9),
+/// `1600x1000` (16:10), and `1024x768` (4:3). Out-of-bounds UVs outside `[0, 1]` mask cleanly to
+/// matte black, blending seamlessly with the card's jagged black ink borders.
 pub fn compute_backdrop_uv_rect(viewport: (u32, u32), art_aspect: f32) -> [f32; 4] {
     let (vp_w, vp_h) = viewport;
     if vp_w == 0 || vp_h == 0 {
@@ -1049,14 +1053,14 @@ pub fn compute_backdrop_uv_rect(viewport: (u32, u32), art_aspect: f32) -> [f32; 
         return [0.0, 0.0, 1.0, 1.0];
     }
 
-    if vp_aspect < src_aspect {
-        let visible_u = (vp_aspect / src_aspect).clamp(0.01, 1.0);
-        let pad_u = ((1.0 - visible_u) * 0.5).clamp(0.0, 0.495);
-        [pad_u, 0.0, (1.0 - pad_u).clamp(pad_u + 0.005, 1.0), 1.0]
+    if vp_aspect > src_aspect {
+        let scale_u = (vp_aspect / src_aspect).clamp(1.0, 10.0);
+        let pad_u = (scale_u - 1.0) * 0.5;
+        [-pad_u, 0.0, 1.0 + pad_u, 1.0]
     } else {
-        let visible_v = (src_aspect / vp_aspect).clamp(0.01, 1.0);
-        let pad_v = ((1.0 - visible_v) * 0.5).clamp(0.0, 0.495);
-        [0.0, pad_v, 1.0, (1.0 - pad_v).clamp(pad_v + 0.005, 1.0)]
+        let scale_v = (src_aspect / vp_aspect).clamp(1.0, 10.0);
+        let pad_v = (scale_v - 1.0) * 0.5;
+        [0.0, -pad_v, 1.0, 1.0 + pad_v]
     }
 }
 
@@ -1140,7 +1144,7 @@ pub struct LoadingTipCarousel {
 impl Default for LoadingTipCarousel {
     fn default() -> Self {
         Self {
-            tips: vec![DEFAULT_LOADING_TIP.to_string()],
+            tips: Vec::new(),
             rotate_every_sec: DEFAULT_LOADING_TIP_ROTATE_SEC,
             start_index: 0,
         }
@@ -1178,9 +1182,6 @@ impl LoadingTipCarousel {
                 }
             }
         }
-        if clean.is_empty() {
-            clean.push(DEFAULT_LOADING_TIP.to_string());
-        }
         Self {
             tips: clean,
             rotate_every_sec: DEFAULT_LOADING_TIP_ROTATE_SEC,
@@ -1189,11 +1190,7 @@ impl LoadingTipCarousel {
     }
 
     pub fn from_map_card(card: &MapLoadingCard) -> Self {
-        let tips = if card.tips.is_empty() {
-            vec![DEFAULT_LOADING_TIP.to_string()]
-        } else {
-            card.tips.iter().map(|&s| s.to_string()).collect()
-        };
+        let tips = card.tips.iter().map(|&s| s.to_string()).collect();
         let seed = Self::deterministic_load_seed(&card.package_stem, 0);
         Self {
             tips,
@@ -1288,7 +1285,7 @@ impl LoadingTipCarousel {
 
     pub fn tip_for_elapsed(&self, elapsed_sec: f32) -> &str {
         if self.tips.is_empty() {
-            DEFAULT_LOADING_TIP
+            ""
         } else {
             let idx = self.tip_index_for_elapsed(elapsed_sec);
             self.tips[idx].as_str()
@@ -1469,12 +1466,25 @@ pub fn extract_tips_from_int_str(text: &str) -> Vec<String> {
     extract_tips_from_int_file(&int_file)
 }
 
-fn read_int_file_bounded(path: &Path) -> Option<IntFile> {
-    let meta = fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_INT_FILE_BYTES {
+fn read_file_bytes_bounded(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    let file = File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > max_bytes {
         return None;
     }
-    let bytes = fs::read(path).ok()?;
+    let cap = usize::try_from(meta.len().min(max_bytes)).ok()?;
+    let mut bytes = Vec::with_capacity(cap);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.is_empty() || (bytes.len() as u64) > max_bytes {
+        return None;
+    }
+    Some(bytes)
+}
+
+fn read_int_file_bounded(path: &Path) -> Option<IntFile> {
+    let bytes = read_file_bytes_bounded(path, MAX_INT_FILE_BYTES)?;
     Some(IntFile::parse_bytes(&bytes))
 }
 
@@ -1727,11 +1737,7 @@ pub fn parse_loading_movie_txt(text: &str) -> LoadingMovieScript {
 }
 
 fn read_text_file_bounded(path: &Path, max_bytes: u64) -> Option<String> {
-    let meta = fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() == 0 || meta.len() > max_bytes {
-        return None;
-    }
-    let bytes = fs::read(path).ok()?;
+    let bytes = read_file_bytes_bounded(path, max_bytes)?;
     Some(ow_assets::localization::decode_int_text(&bytes))
 }
 
@@ -1834,10 +1840,135 @@ fn map_txt_candidate_names(map_name: &str) -> Vec<String> {
     names
 }
 
+/// Resolves `<BL2>/WillowGame/Movies` plus every installed DLC `Movies` folder
+/// (`DLC/*/{Lic,Compat}/Movies/`, `DLC/*/Movies/`) in priority order.
+pub fn resolve_all_movies_dirs(root_or_dir: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut push_dir = |p: PathBuf| {
+        if p.is_dir() {
+            let key = p.to_string_lossy().to_ascii_lowercase();
+            if seen.insert(key) {
+                dirs.push(p);
+            }
+        }
+    };
+
+    if let Some(base) = resolve_movies_dir(root_or_dir) {
+        push_dir(base.clone());
+        // Derive install root from `<root>/WillowGame/Movies` so DLC Movies folders are always found.
+        if let Some(install_root) = base.parent().and_then(Path::parent) {
+            collect_dlc_subdirs(install_root, "Movies", &mut push_dir);
+        }
+    }
+    collect_dlc_subdirs(root_or_dir, "Movies", &mut push_dir);
+    if let Ok(content) = install::content_root(root_or_dir)
+        && content != root_or_dir
+    {
+        collect_dlc_subdirs(&content, "Movies", &mut push_dir);
+    }
+    dirs
+}
+
+fn collect_dlc_subdirs(base: &Path, leaf: &str, push_dir: &mut impl FnMut(PathBuf)) {
+    let Ok(Some(dlc_root)) = install::resolve_child(base, "DLC") else {
+        return;
+    };
+    let Ok(rd) = fs::read_dir(&dlc_root) else {
+        return;
+    };
+    let mut dlc_entries: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    dlc_entries.sort();
+    for dlc in dlc_entries {
+        for rel in [
+            format!("Lic/{leaf}"),
+            format!("Compat/{leaf}"),
+            leaf.to_string(),
+        ] {
+            if let Ok(Some(dir)) = install::resolve(&dlc, &rel)
+                && dir.is_dir()
+            {
+                push_dir(dir);
+            }
+        }
+    }
+}
+
+fn canonical_stem_key(raw: &str) -> String {
+    let mut s = normalize_map_stem(raw).to_ascii_lowercase();
+    if let Some(rest) = s.strip_prefix("lt_") {
+        s = rest.to_string();
+    }
+    if let Some(rest) = s.strip_suffix("_sf") {
+        s = rest.to_string();
+    }
+    if let Some(rest) = s.strip_suffix("_p") {
+        s = rest.to_string();
+    }
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect()
+}
+
 pub fn find_map_loading_txt(root_or_movies: &Path, map_name: &str) -> Option<PathBuf> {
-    let movies_dir = resolve_movies_dir(root_or_movies)?;
-    for candidate in map_txt_candidate_names(map_name) {
-        if let Ok(Some(path)) = install::resolve_child(&movies_dir, &candidate)
+    let movies_dirs = resolve_all_movies_dirs(root_or_movies);
+    if movies_dirs.is_empty() {
+        return None;
+    }
+    let candidates = map_txt_candidate_names(map_name);
+    let generic_idx = candidates
+        .iter()
+        .position(|c| c.eq_ignore_ascii_case("Loading_Generic.txt"))
+        .unwrap_or(candidates.len());
+
+    // 1. Direct exact / alias match across base + DLC `Movies/` directories (before generic fallback).
+    for candidate in &candidates[..generic_idx] {
+        for dir in &movies_dirs {
+            if let Ok(Some(path)) = install::resolve_child(dir, candidate)
+                && let Ok(meta) = fs::metadata(&path)
+                && meta.is_file()
+                && meta.len() > 0
+                && meta.len() <= MAX_MOVIE_TXT_BYTES
+            {
+                return Some(path);
+            }
+        }
+    }
+
+    // 2. Dynamic case-insensitive normalized stem match across base + DLC `Movies/*.txt`.
+    let target_key = canonical_stem_key(map_name);
+    if !target_key.is_empty() && !is_menu_or_generic_map(map_name) {
+        for dir in &movies_dirs {
+            let Ok(rd) = fs::read_dir(dir) else { continue };
+            let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+            entries.sort();
+            for path in entries {
+                let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if fname.len() <= 4 || !fname[fname.len() - 4..].eq_ignore_ascii_case(".txt") {
+                    continue;
+                }
+                let stem_no_ext = &fname[..fname.len() - 4];
+                if canonical_stem_key(stem_no_ext) == target_key
+                    && let Ok(meta) = fs::metadata(&path)
+                    && meta.is_file()
+                    && meta.len() > 0
+                    && meta.len() <= MAX_MOVIE_TXT_BYTES
+                {
+                    return Some(path);
+                }
+            }
+        }
+    }
+
+    // 3. Fallback to `Loading_Generic.txt`.
+    for dir in &movies_dirs {
+        if let Ok(Some(path)) = install::resolve_child(dir, "Loading_Generic.txt")
             && let Ok(meta) = fs::metadata(&path)
             && meta.is_file()
             && meta.len() > 0
@@ -2027,26 +2158,124 @@ fn map_lt_package_candidates(map_name: &str) -> Vec<String> {
     out
 }
 
-pub fn candidate_loading_backdrop_packages(root_or_cooked: &Path, map_name: &str) -> Vec<PathBuf> {
-    let Some(cooked) = resolve_cooked_dir_for_loading(root_or_cooked) else {
-        return Vec::new();
-    };
-    let mut search_dirs = vec![cooked.clone()];
-    search_dirs.extend(install::dlc_content_roots(&cooked));
-
-    let candidates = map_lt_package_candidates(map_name);
+fn resolve_all_lt_search_dirs(root_or_cooked: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
-    let mut out = Vec::new();
+    let mut push_dir = |p: PathBuf| {
+        if p.is_dir() {
+            let key = p.to_string_lossy().to_ascii_lowercase();
+            if seen.insert(key) {
+                dirs.push(p);
+            }
+        }
+    };
 
-    for name in &candidates {
-        for dir in &search_dirs {
-            if let Ok(Some(path)) = install::resolve_child(dir, name)
-                && path.is_file()
-            {
+    if let Some(cooked) = resolve_cooked_dir_for_loading(root_or_cooked) {
+        push_dir(cooked.clone());
+        for dlc in install::dlc_content_roots(&cooked) {
+            push_dir(dlc);
+        }
+        if let Some(install_root) = cooked.parent().and_then(Path::parent) {
+            collect_dlc_subdirs(install_root, "Content", &mut push_dir);
+        }
+    }
+    collect_dlc_subdirs(root_or_cooked, "Content", &mut push_dir);
+    if let Ok(content) = install::content_root(root_or_cooked)
+        && content != root_or_cooked
+    {
+        collect_dlc_subdirs(&content, "Content", &mut push_dir);
+    }
+    dirs
+}
+
+/// Discovers all installed `LT_*_SF.upk` loading card packages across `CookedPCConsole` and all
+/// `DLC/*/{Lic,Compat}/Content/` folders (deterministic sorted order).
+pub fn discover_all_lt_packages(root_or_cooked: &Path) -> Vec<PathBuf> {
+    let search_dirs = resolve_all_lt_search_dirs(root_or_cooked);
+    let mut out = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for dir in search_dirs {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        entries.sort();
+        for path in entries {
+            if !path.is_file() {
+                continue;
+            }
+            let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let lower = fname.to_ascii_lowercase();
+            if lower.starts_with("lt_") && lower.ends_with("_sf.upk") {
                 let key = path.to_string_lossy().to_ascii_lowercase();
                 if seen.insert(key) {
                     out.push(path);
                 }
+            }
+        }
+    }
+    out
+}
+
+pub fn candidate_loading_backdrop_packages(root_or_cooked: &Path, map_name: &str) -> Vec<PathBuf> {
+    let search_dirs = resolve_all_lt_search_dirs(root_or_cooked);
+    if search_dirs.is_empty() {
+        return Vec::new();
+    }
+
+    let candidates = map_lt_package_candidates(map_name);
+    let generic_idx = candidates
+        .iter()
+        .position(|c| c.eq_ignore_ascii_case("LT_Generic_SF.upk"))
+        .unwrap_or(candidates.len());
+
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut out = Vec::new();
+    let mut push_path = |path: PathBuf| {
+        if path.is_file() {
+            let key = path.to_string_lossy().to_ascii_lowercase();
+            if seen.insert(key) {
+                out.push(path);
+            }
+        }
+    };
+
+    // 1. Exact & known-alias candidates across base + DLC folders (before `LT_Generic_SF.upk`).
+    for name in &candidates[..generic_idx] {
+        for dir in &search_dirs {
+            if let Ok(Some(path)) = install::resolve_child(dir, name) {
+                push_path(path);
+            }
+        }
+    }
+
+    // 2. Dynamic case-insensitive stem scan across all 38 base + 44 DLC `LT_*_SF.upk` packages!
+    let target_key = canonical_stem_key(map_name);
+    if !target_key.is_empty() && !is_menu_or_generic_map(map_name) {
+        for dir in &search_dirs {
+            let Ok(rd) = fs::read_dir(dir) else { continue };
+            let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+            entries.sort();
+            for path in entries {
+                let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let lower = fname.to_ascii_lowercase();
+                if !lower.starts_with("lt_") || !lower.ends_with("_sf.upk") {
+                    continue;
+                }
+                if canonical_stem_key(fname) == target_key {
+                    push_path(path);
+                }
+            }
+        }
+    }
+
+    // 3. Generic fallback packages (`LT_Generic_SF.upk`, `Loader.upk`, `Startup.upk`).
+    for name in &candidates[generic_idx..] {
+        for dir in &search_dirs {
+            if let Ok(Some(path)) = install::resolve_child(dir, name) {
+                push_path(path);
             }
         }
     }
@@ -2235,9 +2464,6 @@ pub fn load_bl2_loading_metadata(install_root: &Path, map_name: &str) -> Bl2Load
         if !localized.is_empty() {
             tips = localized;
         }
-    }
-    if tips.is_empty() {
-        tips = card.tips.iter().map(|&s| s.to_string()).collect();
     }
 
     let map_display_title = movie_script
@@ -2472,7 +2698,6 @@ impl LoadingProgress {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if guard.tips.is_empty() {
-            dst.push_str(DEFAULT_LOADING_TIP);
             return;
         }
         let slot = elapsed_tip_slot(elapsed_sec, guard.tip_rotate_sec);
@@ -2612,9 +2837,6 @@ pub fn friendly_map_title(map_name: &str) -> String {
     }
 }
 
-const DEFAULT_LOADING_TIP: &str =
-    "Check your backpack regularly to equip stronger weapons and shields.";
-
 pub const DEFAULT_LOADING_TIP_ROTATE_SEC: f32 = 6.0;
 
 #[non_exhaustive]
@@ -2686,44 +2908,28 @@ impl MapLoadingCard {
                 package_stem: "Glacial_P".to_string(),
                 title: "WINDSHEAR WASTE".to_string(),
                 region_subtitle: "CLAPTRAP'S PLACE".to_string(),
-                tips: vec![
-                    "Keep moving across the snowfields and watch for charging bullymongs.",
-                    "Search nearby weapon chests and lockers before pushing through the glacier pass.",
-                    "Aim for critical weak spots to drop armored targets much faster.",
-                ],
+                tips: Vec::new(),
                 accent_rgba: BL2_GOLD_RGBA,
             },
             VerticalSliceLoadingMap::SouthernShelf => Self {
                 package_stem: "SouthernShelf_P".to_string(),
                 title: "SOUTHERN SHELF".to_string(),
                 region_subtitle: "LIAR'S BERG".to_string(),
-                tips: vec![
-                    "Liar's Berg provides vending machines for ammo refills and shield upgrades.",
-                    "Fire weapons deal bonus damage against unshielded raiders in close fights.",
-                    "Clear elevated catwalks before advancing up the frozen ridge.",
-                ],
+                tips: Vec::new(),
                 accent_rgba: BL2_GOLD_RGBA,
             },
             VerticalSliceLoadingMap::Sanctuary => Self {
                 package_stem: "Sanctuary_P".to_string(),
                 title: "SANCTUARY".to_string(),
                 region_subtitle: "CRIMSON RAIDERS HEADQUARTERS".to_string(),
-                tips: vec![
-                    "Visit Sanctuary vendors to restock ammo, compare gear, and sell extra loot.",
-                    "Use the central Fast Travel station to deploy to unlocked frontier zones.",
-                    "Invest skill points in Motion, Harmony, or Cataclysm to tailor Maya's Phaselock.",
-                ],
+                tips: Vec::new(),
                 accent_rgba: BL2_GOLD_RGBA,
             },
             VerticalSliceLoadingMap::ThreeHornsDivide => Self {
                 package_stem: "Ice_P".to_string(),
                 title: "THREE HORNS - DIVIDE".to_string(),
                 region_subtitle: "FROZEN BASIN".to_string(),
-                tips: vec![
-                    "Wide snow flats reward steady mid-range aim and smart cover spacing.",
-                    "Shock damage strips enemy shields quickly before switching to another weapon.",
-                    "Watch the ridgelines around bandit outposts for ambushes and roaming patrols.",
-                ],
+                tips: Vec::new(),
                 accent_rgba: BL2_GOLD_RGBA,
             },
         }
@@ -2752,11 +2958,7 @@ impl MapLoadingCard {
             package_stem,
             title: friendly_map_title(map_name),
             region_subtitle: String::new(),
-            tips: vec![
-                DEFAULT_LOADING_TIP,
-                "Activate your action skill early in tough fights to control the battlefield.",
-                "Match elemental weapons to shield, flesh, and armor defenses for faster kills.",
-            ],
+            tips: Vec::new(),
             accent_rgba: BL2_GOLD_RGBA,
         }
     }
@@ -2770,7 +2972,7 @@ impl MapLoadingCard {
 
     pub fn tip_at(&self, index: usize) -> &'static str {
         if self.tips.is_empty() {
-            DEFAULT_LOADING_TIP
+            ""
         } else {
             self.tips[index % self.tips.len()]
         }
@@ -2778,7 +2980,7 @@ impl MapLoadingCard {
 
     pub fn tip_for_elapsed(&self, elapsed_sec: f32, rotate_every_sec: f32) -> &'static str {
         if self.tips.is_empty() {
-            return DEFAULT_LOADING_TIP;
+            return "";
         }
         let slot = elapsed_tip_slot(elapsed_sec, rotate_every_sec);
         self.tip_at(slot)
@@ -2809,21 +3011,517 @@ pub fn format_loading_elapsed(elapsed_sec: f32) -> String {
     out
 }
 
+/// Smooth fade-out state machine for transitioning from a loading screen to live gameplay or
+/// the main menu (`ClientLoadingMovieShutoffDelay` + smooth `0.25 s` fade; **UNVERIFIED** host
+/// timing calibration).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LoadingFadeState {
+    shutoff_delay_sec: f32,
+    fade_duration_sec: f32,
+    elapsed_after_ready_sec: f32,
+    active: bool,
+}
+
+impl LoadingFadeState {
+    pub fn new(shutoff_delay_sec: f32, fade_duration_sec: f32) -> Self {
+        let delay = if shutoff_delay_sec.is_finite() && shutoff_delay_sec >= 0.0 {
+            shutoff_delay_sec.min(5.0)
+        } else {
+            0.0
+        };
+        let fade = if fade_duration_sec.is_finite() && fade_duration_sec >= 0.0 {
+            fade_duration_sec.min(5.0)
+        } else {
+            DEFAULT_LOADING_FADE_OUT_SEC
+        };
+        Self {
+            shutoff_delay_sec: delay,
+            fade_duration_sec: fade,
+            elapsed_after_ready_sec: 0.0,
+            active: false,
+        }
+    }
+
+    /// Standard host smooth fade-out (`0.0 s` extra shutoff delay + `0.25 s` smooth fade; **UNVERIFIED**).
+    pub fn standard() -> Self {
+        Self::new(0.0, DEFAULT_LOADING_FADE_OUT_SEC)
+    }
+
+    pub fn begin(&mut self) {
+        self.active = true;
+        self.elapsed_after_ready_sec = 0.0;
+    }
+
+    pub fn reset(&mut self) {
+        self.active = false;
+        self.elapsed_after_ready_sec = 0.0;
+    }
+
+    pub const fn is_active(&self) -> bool {
+        self.active
+    }
+
+    pub fn advance(&mut self, dt_sec: f32) -> f32 {
+        if self.active && dt_sec.is_finite() && dt_sec > 0.0 {
+            self.elapsed_after_ready_sec += dt_sec.min(MAX_ANIM_DT_SEC);
+        }
+        self.alpha()
+    }
+
+    pub fn alpha(&self) -> f32 {
+        if !self.active {
+            return 1.0;
+        }
+        let fade_elapsed = self.elapsed_after_ready_sec - self.shutoff_delay_sec;
+        if fade_elapsed <= 0.0 {
+            return 1.0;
+        }
+        if self.fade_duration_sec <= 1e-4 {
+            return 0.0;
+        }
+        let t = (fade_elapsed / self.fade_duration_sec).clamp(0.0, 1.0);
+        // Smoothstep ease-out: 1.0 -> 0.0
+        let smooth = t * t * (3.0 - 2.0 * t);
+        (1.0 - smooth).clamp(0.0, 1.0)
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.active && self.elapsed_after_ready_sec >= self.shutoff_delay_sec + self.fade_duration_sec
+    }
+}
+
+/// Parses `ClientLoadingMovieShutoffDelay` from `<install_root>/WillowGame/Config/DefaultGame.ini`
+/// (observed value `0.5` s in installed Borderlands 2), returning [`BL2_DEFAULT_SHUTOFF_DELAY_SEC`]
+/// if absent or unparseable.
+pub fn read_client_loading_movie_shutoff_delay(install_root: &Path) -> f32 {
+    let candidates = [
+        "WillowGame/Config/DefaultGame.ini",
+        "steamassets/WillowGame/Config/DefaultGame.ini",
+    ];
+    for rel in candidates {
+        if let Ok(Some(path)) = install::resolve(install_root, rel)
+            && let Some(text) = read_text_file_bounded(&path, MAX_MOVIE_TXT_BYTES)
+        {
+            for raw_line in text.lines() {
+                let line = raw_line.trim();
+                if let Some((k, v)) = line.split_once('=')
+                    && k.trim().eq_ignore_ascii_case("ClientLoadingMovieShutoffDelay")
+                    && let Ok(val) = v.trim().parse::<f32>()
+                    && val.is_finite()
+                    && val >= 0.0
+                {
+                    return val.min(5.0);
+                }
+            }
+        }
+    }
+    BL2_DEFAULT_SHUTOFF_DELAY_SEC
+}
+
+// ------------------------------------------------------------------------------------------------
+// Live 3D Rotating Weapon Showcase Over Map Loading Cards (`RenderTransition` equivalent; UNVERIFIED)
+// ------------------------------------------------------------------------------------------------
+
+/// CPU-prepared cooked Borderlands 2 weapon geometry & materials ready for instant GPU upload on
+/// the render thread (`Send` so background preparation never stalls the UI or map-loader threads).
+pub struct PreparedShowcaseWeapon {
+    pub title: String,
+    pub family: WeaponFamily,
+    pub assembled: AssembledGestaltMesh,
+    pub bind_palette: Vec<Mat4>,
+    pub materials: Vec<SkinnedMaterialSpec>,
+}
+
+impl PreparedShowcaseWeapon {
+    pub fn from_visual(visual: &WeaponVisualSlot) -> Self {
+        Self {
+            title: visual.title.clone(),
+            family: visual.family,
+            assembled: visual.assembled.clone(),
+            bind_palette: visual.bind_palette.clone(),
+            materials: visual.materials.clone(),
+        }
+    }
+}
+
+fn deg_to_ru_loading(deg: f64) -> i32 {
+    trunc_i32_f64(deg * (65536.0 / 360.0) + if deg >= 0.0 { 0.5 } else { -0.5 })
+}
+
+fn bind_skinned_vertex_pos(v: &ow_assets::skeletal::SkinVertex, palette: &[Mat4]) -> [f64; 3] {
+    if v.influences.is_empty() || palette.is_empty() {
+        return [
+            f64::from(v.position[0]),
+            f64::from(v.position[1]),
+            f64::from(v.position[2]),
+        ];
+    }
+    let mut acc = [0.0f64; 3];
+    let mut w_sum = 0.0f64;
+    let px = f64::from(v.position[0]);
+    let py = f64::from(v.position[1]);
+    let pz = f64::from(v.position[2]);
+    for inf in &v.influences {
+        let Some(m) = palette.get(usize::from(inf.bone)) else {
+            continue;
+        };
+        let w = f64::from(inf.weight);
+        if w <= 0.0 {
+            continue;
+        }
+        let cols = m.cols;
+        let x = f64::from(cols[0][0]) * px
+            + f64::from(cols[1][0]) * py
+            + f64::from(cols[2][0]) * pz
+            + f64::from(cols[3][0]);
+        let y = f64::from(cols[0][1]) * px
+            + f64::from(cols[1][1]) * py
+            + f64::from(cols[2][1]) * pz
+            + f64::from(cols[3][1]);
+        let z = f64::from(cols[0][2]) * px
+            + f64::from(cols[1][2]) * py
+            + f64::from(cols[2][2]) * pz
+            + f64::from(cols[3][2]);
+        acc[0] += x * w;
+        acc[1] += y * w;
+        acc[2] += z * w;
+        w_sum += w;
+    }
+    if w_sum > 1e-6 {
+        [acc[0] / w_sum, acc[1] / w_sum, acc[2] / w_sum]
+    } else {
+        [px, py, pz]
+    }
+}
+
+fn apply_affine_row_vec(a: &Affine, p: [f64; 3]) -> [f64; 3] {
+    [
+        p[0] * a.rows[0][0] + p[1] * a.rows[1][0] + p[2] * a.rows[2][0] + a.translation[0],
+        p[0] * a.rows[0][1] + p[1] * a.rows[1][1] + p[2] * a.rows[2][1] + a.translation[1],
+        p[0] * a.rows[0][2] + p[1] * a.rows[1][2] + p[2] * a.rows[2][2] + a.translation[2],
+    ]
+}
+
+fn compute_showcase_centered_placement(
+    assembled: &AssembledGestaltMesh,
+    bind_palette: &[Mat4],
+) -> Option<(Affine, f64)> {
+    let align = native_weapon_bone_alignment();
+    let mut ue_min = [f64::INFINITY; 3];
+    let mut ue_max = [f64::NEG_INFINITY; 3];
+    let mut count = 0usize;
+    for v in &assembled.mesh.vertices {
+        let p = bind_skinned_vertex_pos(v, bind_palette);
+        let q = apply_affine_row_vec(&align, p);
+        if q.iter().all(|c| c.is_finite()) {
+            for i in 0..3 {
+                ue_min[i] = ue_min[i].min(q[i]);
+                ue_max[i] = ue_max[i].max(q[i]);
+            }
+            count += 1;
+        }
+    }
+    if count == 0 || !ue_min[0].is_finite() {
+        return None;
+    }
+    let ue_center = [
+        (ue_min[0] + ue_max[0]) * 0.5,
+        (ue_min[1] + ue_max[1]) * 0.5,
+        (ue_min[2] + ue_max[2]) * 0.5,
+    ];
+    let ext = [
+        (ue_max[0] - ue_min[0]) * 0.5,
+        (ue_max[1] - ue_min[1]) * 0.5,
+        (ue_max[2] - ue_min[2]) * 0.5,
+    ];
+    let radius = sqrt_f64(ext[0] * ext[0] + ext[1] * ext[1] + ext[2] * ext[2]).max(12.0);
+    let recenter = Placement::new(
+        [-ue_center[0] as f32, -ue_center[1] as f32, -ue_center[2] as f32],
+        Rotator::new(0, 0, 0),
+        1.0,
+        [1.0, 1.0, 1.0],
+    )
+    .affine()?;
+    // `align` aligns the weapon bone to +X barrel, then `recenter` translates its AABB center to origin.
+    let placement = align.then(&recenter);
+    Some((placement, radius))
+}
+
+/// Rolls and assembles one real cooked Borderlands 2 weapon from `Startup.upk` (reusing `ow-host`'s
+/// existing `WeaponRollSession` + `assemble_weapon_slot_visual`) for the 3D loading showcase.
+pub fn prepare_showcase_weapon_from_install(
+    root_or_cooked: &Path,
+    map_name: &str,
+    preferred_slot: Option<&LoadoutSlot>,
+) -> Result<PreparedShowcaseWeapon, String> {
+    let never = AtomicBool::new(false);
+    prepare_showcase_weapon_from_install_cancellable(root_or_cooked, map_name, preferred_slot, &never)
+}
+
+/// Cancellable variant of [`prepare_showcase_weapon_from_install`] that checks `cancel` before
+/// opening `DefStore` and before assembling weapon geometry/materials so a cancelled background
+/// thread exits promptly without lingering into gameplay or test teardown.
+pub fn prepare_showcase_weapon_from_install_cancellable(
+    root_or_cooked: &Path,
+    map_name: &str,
+    preferred_slot: Option<&LoadoutSlot>,
+    cancel: &AtomicBool,
+) -> Result<PreparedShowcaseWeapon, String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err("showcase weapon preparation cancelled".to_string());
+    }
+    let cooked = resolve_cooked_dir_for_loading(root_or_cooked).ok_or_else(|| {
+        format!(
+            "CookedPCConsole directory not found under {}",
+            root_or_cooked.display()
+        )
+    })?;
+
+    let slot = if let Some(existing) = preferred_slot {
+        existing.clone()
+    } else {
+        let seed = LoadingTipCarousel::deterministic_load_seed(map_name, 0x51A0_CAFE) as u64;
+        let mut session = WeaponRollSession::open(&cooked);
+        let cfg = LoadoutConfig {
+            seed,
+            level: 12,
+            max_slots: 4,
+            ..LoadoutConfig::default()
+        };
+        let (loadout, _notes) = session.roll_starter_with_report(&cfg, None);
+        if !loadout.slots.is_empty() {
+            let pick = (seed as usize) % loadout.slots.len();
+            loadout.slots[pick].clone()
+        } else {
+            session.roll_balance_slot(BL2_STARTER_PISTOL_BALANCE, 8, seed)?
+        }
+    };
+
+    if cancel.load(Ordering::Acquire) {
+        return Err("showcase weapon preparation cancelled".to_string());
+    }
+
+    let has_dlc = !install::dlc_content_roots(&cooked).is_empty();
+    let store_root = if has_dlc {
+        cooked
+            .parent()
+            .and_then(Path::parent)
+            .map(|p| {
+                if p.as_os_str().is_empty() {
+                    PathBuf::from(".")
+                } else {
+                    p.to_path_buf()
+                }
+            })
+            .unwrap_or_else(|| cooked.clone())
+    } else {
+        cooked.clone()
+    };
+    let mut defs = DefStore::open(store_root, IdentityPolicy::FirstInScanOrder, ParityMode::Off)
+        .map_err(|e| format!("opening DefStore for loading showcase weapon: {e}"))?;
+
+    if cancel.load(Ordering::Acquire) {
+        return Err("showcase weapon preparation cancelled".to_string());
+    }
+
+    let mut space = ObjectSpace::new();
+    let scene = Scene::empty("LoadingShowcase", SceneAssets::new(cooked));
+    let mut library = MaterialLibrary::default();
+    library.set_max_decode_mip_dim(Some(WEAPON_THUMB_MAX_MIP_DIM));
+    let mut base_cache: DetMap<String, NativeSkeletalMesh> = DetMap::new();
+
+    let (visual, _report) = assemble_weapon_slot_visual(
+        0,
+        &slot,
+        &mut defs,
+        &mut space,
+        &scene,
+        &mut library,
+        &mut base_cache,
+    )?;
+    Ok(PreparedShowcaseWeapon::from_visual(&visual))
+}
+
+struct LoadingWeaponShowcase {
+    _shared_skinned: Arc<SkinnedSharedPipelines>,
+    skinned: SkinnedMesh,
+    bind_palette: Vec<Mat4>,
+    placement: Affine,
+    radius_uu: f64,
+    skinned_once: bool,
+    _color_tex: wgpu::Texture,
+    color_view: wgpu::TextureView,
+    _depth_tex: wgpu::Texture,
+    depth_view: wgpu::TextureView,
+}
+
+impl LoadingWeaponShowcase {
+    fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        prepared: &PreparedShowcaseWeapon,
+    ) -> Result<Self, String> {
+        let (placement, radius_uu) =
+            compute_showcase_centered_placement(&prepared.assembled, &prepared.bind_palette)
+                .ok_or_else(|| "showcase weapon has no finite vertices".to_string())?;
+
+        let shared_skinned = Arc::new(SkinnedSharedPipelines::new(
+            device,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        ));
+        let skinned = SkinnedMesh::new_with_shared_pipelines_and_mip_cap(
+            device,
+            queue,
+            Arc::clone(&shared_skinned),
+            &prepared.assembled.mesh,
+            Some(&prepared.assembled.normals),
+            &prepared.materials,
+            Some(WEAPON_THUMB_MAX_MIP_DIM),
+        )?;
+
+        let size = wgpu::Extent3d {
+            width: OVERLAY_CANVAS_W,
+            height: OVERLAY_CANVAS_H,
+            depth_or_array_layers: 1,
+        };
+        let color_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("loading screen 3d weapon showcase color"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("loading screen 3d weapon showcase depth"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        Ok(Self {
+            _shared_skinned: shared_skinned,
+            skinned,
+            bind_palette: prepared.bind_palette.clone(),
+            placement,
+            radius_uu,
+            skinned_once: false,
+            _color_tex: color_tex,
+            color_view,
+            _depth_tex: depth_tex,
+            depth_view,
+        })
+    }
+
+    fn encode(
+        &mut self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        anim_time_sec: f32,
+    ) {
+        if !self.skinned_once {
+            let _ = self.skinned.skin(
+                queue,
+                encoder,
+                &self.bind_palette,
+                &self.placement.to_engine(),
+            );
+            self.skinned_once = true;
+        }
+
+        // Smooth 360-degree turntable rotation around the weapon's center of mass, centered cleanly
+        // in the open mid area of `LT_<MapName>_SF.upk` (away from top-left title & bottom-right tip).
+        let yaw_deg = (WEAPON_SHOWCASE_BASE_YAW_DEG
+            + f64::from(anim_time_sec) * WEAPON_SHOWCASE_TURNTABLE_DEG_PER_SEC)
+            % 360.0;
+        let pitch_deg = WEAPON_SHOWCASE_PITCH_DEG;
+        let cam_rot = Rotator::new(deg_to_ru_loading(pitch_deg), deg_to_ru_loading(yaw_deg), 0);
+        let [cam_fwd, cam_right, cam_up] = rotator_axes(cam_rot);
+
+        let fov_rad = f64::from(WEAPON_SHOWCASE_FOV_DEG) * (std::f64::consts::PI / 180.0);
+        let half_tan_y = tan_f64(fov_rad * 0.5).max(0.05);
+        // Frame the rotating bounding sphere to occupy ~52% of vertical view height so the entire
+        // weapon silhouette stays generously clear of top-left painted title and bottom-right tip.
+        let dist = (self.radius_uu / (half_tan_y * 0.48)).clamp(38.0, 500.0);
+        let eye_ue = [
+            -cam_fwd[0] * dist,
+            -cam_fwd[1] * dist,
+            -cam_fwd[2] * dist,
+        ];
+        // Slight vertical lift (+4% of view height) keeps the weapon centered in the open mid-field.
+        let shift_up = dist * half_tan_y * 0.05;
+        let shifted_eye = [
+            eye_ue[0] - cam_up[0] * shift_up,
+            eye_ue[1] - cam_up[1] * shift_up,
+            eye_ue[2] - cam_up[2] * shift_up,
+        ];
+        let eye_f32 = [
+            shifted_eye[0] as f32,
+            shifted_eye[1] as f32,
+            shifted_eye[2] as f32,
+        ];
+        let aspect = (OVERLAY_CANVAS_W as f32) / (OVERLAY_CANVAS_H as f32);
+        let near = (dist * 0.05).clamp(2.0, 20.0) as f32;
+        let (Some(proj), Some(view)) = (
+            perspective_reverse_z_infinite(WEAPON_SHOWCASE_FOV_DEG, aspect, near),
+            view_matrix(eye_f32, cam_rot),
+        ) else {
+            return;
+        };
+        let view_proj = proj.mul(&view);
+        let lighting = studio_inspect_lighting_for_basis(cam_fwd, cam_right, cam_up);
+
+        self.skinned.set_view(queue, &view_proj, &lighting);
+
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("loading screen 3d weapon showcase pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &self.color_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &self.depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(0.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        self.skinned.draw_in(&mut pass);
+    }
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 struct OverlayRenderKey {
     map_title: String,
     tip_text: String,
-    progress_permille: u32,
-    spinner_step: u32,
     show_title: bool,
     has_bl2_fonts: bool,
+    loading_movie_mode: bool,
 }
 
 /// GPU renderer for the authentic Borderlands 2 loading screen:
 /// - Real cooked `LT_<MapName>_SF.upk` (`2048x1024`, `16:9`) or `LT_Generic_SF.upk` artwork
-/// - Live looping `Loading.bik` streaming playback (for `Menumap` boot or fallback)
-/// - Crisp high-resolution anti-aliased BL2 `$WillowBody` & `$WillowCompact` typography composited
-///   into the bottom-right ink-splatter tip region and sleek bottom-left loading indicator.
+/// - Live rotating 3D weapon showcase rendered with depth buffer, studio lighting, and BL2 comic ink
+/// - Live looping `Loading.bik` streaming playback (pure matte black before frame 0, ZERO overlay)
+/// - Crisp high-resolution anti-aliased BL2 `$WillowBody` tip composited strictly inside the
+///   bottom-right ink splatter using the exact same 16:9 cover UV transform as the backdrop
+/// - ZERO invented bottom-left progress bars, `"LOADING..."` widgets, or hand-drawn Vault rings!
 pub struct LoadingScreenRenderer {
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
@@ -2837,22 +3535,29 @@ pub struct LoadingScreenRenderer {
     backdrop_display_aspect: Option<f32>,
     has_backdrop_tex: bool,
     backdrop_has_baked_title: bool,
+    loading_movie_mode: bool,
     video_tex: Option<wgpu::Texture>,
     video_view: Option<wgpu::TextureView>,
     video_size: (u32, u32),
     has_video_frame: bool,
     loading_video: Option<BinkVideoPlayer>,
     last_video_frame_index: Option<u64>,
+    weapon_showcase: Option<LoadingWeaponShowcase>,
+    pending_weapon_rx: Option<mpsc::Receiver<Result<PreparedShowcaseWeapon, String>>>,
+    weapon_prep_cancel: Arc<AtomicBool>,
+    weapon_prep_worker: Option<std::thread::JoinHandle<()>>,
     overlay_tex: wgpu::Texture,
     overlay_view: wgpu::TextureView,
     overlay_canvas: OverlayCanvas,
     last_overlay_key: OverlayRenderKey,
+    last_tip_bounds_720p: Option<[f32; 4]>,
     overlay_uploaded: bool,
     bl2_fonts: Option<Arc<Bl2FontFamily>>,
     bind_group: wgpu::BindGroup,
     srgb_target: bool,
     started_at: Instant,
     anim_time_sec: f32,
+    fade_alpha: f32,
     displayed_fraction: f32,
     has_rendered_frame: bool,
     tip_carousel_override: Option<LoadingTipCarousel>,
@@ -2914,6 +3619,16 @@ impl LoadingScreenRenderer {
                     binding: 4,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
                     count: None,
                 },
             ],
@@ -3007,6 +3722,7 @@ impl LoadingScreenRenderer {
             &fallback_view,
             &overlay_view,
             &sampler,
+            &fallback_view,
         );
 
         Self {
@@ -3022,22 +3738,29 @@ impl LoadingScreenRenderer {
             backdrop_display_aspect: None,
             has_backdrop_tex: false,
             backdrop_has_baked_title: false,
+            loading_movie_mode: false,
             video_tex: None,
             video_view: None,
             video_size: (0, 0),
             has_video_frame: false,
             loading_video: None,
             last_video_frame_index: None,
+            weapon_showcase: None,
+            pending_weapon_rx: None,
+            weapon_prep_cancel: Arc::new(AtomicBool::new(false)),
+            weapon_prep_worker: None,
             overlay_tex,
             overlay_view,
             overlay_canvas: OverlayCanvas::new(OVERLAY_CANVAS_W, OVERLAY_CANVAS_H),
             last_overlay_key: OverlayRenderKey::default(),
+            last_tip_bounds_720p: None,
             overlay_uploaded: false,
             bl2_fonts: None,
             bind_group,
             srgb_target: format.is_srgb(),
             started_at: Instant::now(),
             anim_time_sec: 0.0,
+            fade_alpha: 1.0,
             displayed_fraction: 0.0,
             has_rendered_frame: false,
             tip_carousel_override: None,
@@ -3060,6 +3783,7 @@ impl LoadingScreenRenderer {
         video_view: &wgpu::TextureView,
         overlay_view: &wgpu::TextureView,
         sampler: &wgpu::Sampler,
+        weapon_view: &wgpu::TextureView,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("loading screen bind group"),
@@ -3085,6 +3809,10 @@ impl LoadingScreenRenderer {
                     binding: 4,
                     resource: wgpu::BindingResource::Sampler(sampler),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(weapon_view),
+                },
             ],
         })
     }
@@ -3092,6 +3820,10 @@ impl LoadingScreenRenderer {
     fn rebuild_bind_group(&mut self, device: &wgpu::Device) {
         let bg_view = self.backdrop_view.as_ref().unwrap_or(&self.fallback_view);
         let vid_view = self.video_view.as_ref().unwrap_or(&self.fallback_view);
+        let weap_view = self
+            .weapon_showcase
+            .as_ref()
+            .map_or(&self.fallback_view, |w| &w.color_view);
         self.bind_group = Self::create_bind_group(
             device,
             &self.bind_group_layout,
@@ -3100,6 +3832,7 @@ impl LoadingScreenRenderer {
             vid_view,
             &self.overlay_view,
             &self.sampler,
+            weap_view,
         );
     }
 
@@ -3151,7 +3884,9 @@ impl LoadingScreenRenderer {
         else {
             return false;
         };
-        if width == 0 || height == 0 || rgba.len() != expected {
+        let max_dim = device.limits().max_texture_dimension_2d;
+        if width == 0 || height == 0 || width > max_dim || height > max_dim || rgba.len() != expected
+        {
             return false;
         }
         let size = wgpu::Extent3d {
@@ -3212,8 +3947,8 @@ impl LoadingScreenRenderer {
         self.bl2_fonts.is_some()
     }
 
-    /// Starts live looping `Loading.bik` video streaming via [`BinkVideoPlayer`], pre-allocating
-    /// the GPU video texture once so live frames stream with zero per-frame BindGroup churn.
+    /// Starts live looping `Loading.bik` video streaming via [`BinkVideoPlayer`], entering clean
+    /// `Loading.bik` mode (pure matte black before frame 0, ZERO tips/progress chrome overlaid).
     pub fn start_loading_movie(&mut self, device: &wgpu::Device, root_or_movies: &Path) -> bool {
         self.stop_loading_movie();
         let Ok(player) = BinkVideoPlayer::open_from_install(
@@ -3224,11 +3959,27 @@ impl LoadingScreenRenderer {
             return false;
         };
         let hdr = player.header();
-        self.ensure_video_texture(device, hdr.width, hdr.height);
+        if !self.ensure_video_texture(device, hdr.width, hdr.height) {
+            return false;
+        }
         self.loading_video = Some(player);
         self.last_video_frame_index = None;
         self.has_video_frame = false;
+        self.loading_movie_mode = true;
+        self.overlay_uploaded = false;
         true
+    }
+
+    /// Enters clean `Loading.bik` movie mode explicitly (useful for tests proving pure matte black
+    /// before frame 0 with zero backdrop flash and zero overlay chrome).
+    pub fn set_loading_movie_mode(&mut self, enabled: bool) {
+        self.loading_movie_mode = enabled;
+        self.overlay_uploaded = false;
+    }
+
+    /// Returns `true` when rendering in clean `Loading.bik` movie mode (zero tips, zero backdrop).
+    pub fn is_loading_movie_mode(&self) -> bool {
+        self.loading_movie_mode
     }
 
     /// Stops any active `Loading.bik` [`BinkVideoPlayer`] cleanly (killing only its own child PID).
@@ -3238,10 +3989,179 @@ impl LoadingScreenRenderer {
         }
         self.last_video_frame_index = None;
         self.has_video_frame = false;
+        self.loading_movie_mode = false;
+        self.overlay_uploaded = false;
+    }
+
+    /// Sets the fade multiplier (`0.0..=1.0`) applied to the final composited loading screen.
+    pub fn set_fade_alpha(&mut self, alpha: f32) {
+        self.fade_alpha = if alpha.is_finite() {
+            alpha.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+    }
+
+    /// Returns the active fade multiplier (`0.0..=1.0`).
+    pub fn fade_alpha(&self) -> f32 {
+        self.fade_alpha
+    }
+
+    /// Uploads a CPU-prepared 3D Borderlands 2 weapon into the live rotating loading showcase pass.
+    pub fn set_showcase_weapon_prepared(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        prepared: &PreparedShowcaseWeapon,
+    ) -> Result<(), String> {
+        let showcase = LoadingWeaponShowcase::new(device, queue, prepared)?;
+        self.weapon_showcase = Some(showcase);
+        self.pending_weapon_rx = None;
+        self.rebuild_bind_group(device);
+        Ok(())
+    }
+
+    /// Uploads an assembled [`WeaponVisualSlot`] into the live rotating 3D loading showcase pass.
+    pub fn set_showcase_weapon_visual(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        visual: &WeaponVisualSlot,
+    ) -> Result<(), String> {
+        let prepared = PreparedShowcaseWeapon::from_visual(visual);
+        self.set_showcase_weapon_prepared(device, queue, &prepared)
+    }
+
+    /// Synchronously rolls and uploads one real cooked 3D weapon from `Startup.upk` for `map_name`
+    /// (deterministic for GPU proof tests; live interactive boots should use
+    /// [`Self::start_showcase_weapon_async`] so the UI thread never blocks).
+    pub fn load_showcase_weapon_from_install(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        root_or_cooked: &Path,
+        map_name: &str,
+    ) -> bool {
+        match prepare_showcase_weapon_from_install(root_or_cooked, map_name, None) {
+            Ok(prepared) => match self.set_showcase_weapon_prepared(device, queue, &prepared) {
+                Ok(()) => true,
+                Err(err) => {
+                    eprintln!(
+                        "loading_screen: failed to upload 3D showcase weapon ({}) for {}: {err}",
+                        prepared.title, map_name
+                    );
+                    false
+                }
+            },
+            Err(err) => {
+                eprintln!(
+                    "loading_screen: 3D showcase weapon unavailable for {}: {err}",
+                    map_name
+                );
+                false
+            }
+        }
+    }
+
+    fn cancel_and_join_weapon_prep(&mut self) {
+        self.weapon_prep_cancel.store(true, Ordering::Release);
+        self.pending_weapon_rx = None;
+        if let Some(worker) = self.weapon_prep_worker.take() {
+            let _ = worker.join();
+        }
+    }
+
+    /// Spawns a lightweight cancellable background thread to prepare a real cooked 3D weapon from
+    /// `Startup.upk` (or `preferred_slot` from the player's loadout) without stalling the UI or
+    /// map-loader thread. Cancelled and joined cleanly on [`Self::clear_backdrop_texture`] and [`Drop`].
+    pub fn start_showcase_weapon_async(
+        &mut self,
+        root_or_cooked: PathBuf,
+        map_name: String,
+        preferred_slot: Option<LoadoutSlot>,
+    ) {
+        if self.loading_movie_mode || self.weapon_showcase.is_some() {
+            return;
+        }
+        self.cancel_and_join_weapon_prep();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let (tx, rx) = mpsc::channel();
+        let spawn = std::thread::Builder::new()
+            .name("ow-loading-weapon".to_string())
+            .spawn(move || {
+                let res = prepare_showcase_weapon_from_install_cancellable(
+                    &root_or_cooked,
+                    &map_name,
+                    preferred_slot.as_ref(),
+                    &worker_cancel,
+                );
+                let _ = tx.send(res);
+            });
+        if let Ok(handle) = spawn {
+            self.weapon_prep_cancel = cancel;
+            self.pending_weapon_rx = Some(rx);
+            self.weapon_prep_worker = Some(handle);
+        }
+    }
+
+    /// Non-blockingly polls the background weapon-prep thread and uploads the 3D weapon to the GPU
+    /// the instant it arrives (~0.5 ms upload). Returns `true` when a weapon is newly uploaded.
+    pub fn poll_showcase_weapon(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
+        let Some(rx) = self.pending_weapon_rx.as_ref() else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(Ok(prepared)) => {
+                self.pending_weapon_rx = None;
+                if let Some(worker) = self.weapon_prep_worker.take() {
+                    let _ = worker.join();
+                }
+                match self.set_showcase_weapon_prepared(device, queue, &prepared) {
+                    Ok(()) => true,
+                    Err(err) => {
+                        eprintln!("loading_screen: failed uploading async 3D showcase weapon: {err}");
+                        false
+                    }
+                }
+            }
+            Ok(Err(err)) => {
+                self.pending_weapon_rx = None;
+                if let Some(worker) = self.weapon_prep_worker.take() {
+                    let _ = worker.join();
+                }
+                eprintln!("loading_screen: async 3D showcase weapon skipped: {err}");
+                false
+            }
+            Err(TryRecvError::Empty) => false,
+            Err(TryRecvError::Disconnected) => {
+                self.pending_weapon_rx = None;
+                if let Some(worker) = self.weapon_prep_worker.take() {
+                    let _ = worker.join();
+                }
+                false
+            }
+        }
+    }
+
+    /// Returns `true` when a live 3D rotating weapon is uploaded for this loading screen.
+    pub fn has_weapon_showcase(&self) -> bool {
+        self.weapon_showcase.is_some()
+    }
+
+    /// Returns the tight `1280x720` bounding box `[x0, y0, x1, y1]` of the currently rendered tip
+    /// text (or `None` if no tip was drawn, e.g. during `Loading.bik` or empty tip list).
+    pub fn last_tip_bounds_720p(&self) -> Option<[f32; 4]> {
+        self.last_tip_bounds_720p
+    }
+
+    /// Read-only view of the `1280x720` RGBA8 overlay canvas (for pixel verification in tests).
+    pub fn overlay_rgba(&self) -> &[u8] {
+        &self.overlay_canvas.rgba
     }
 
     /// Uploads an explicit RGBA8 frame into the live loading-movie video layer (useful for tests
-    /// and deterministic captures).
+    /// and deterministic captures). Enters clean `Loading.bik` mode (zero tips/backdrop/chrome).
     pub fn set_loading_video_frame(
         &mut self,
         device: &wgpu::Device,
@@ -3256,10 +4176,14 @@ impl LoadingScreenRenderer {
         else {
             return false;
         };
-        if width == 0 || height == 0 || rgba.len() != expected {
+        let max_dim = device.limits().max_texture_dimension_2d;
+        if width == 0 || height == 0 || width > max_dim || height > max_dim || rgba.len() != expected
+        {
             return false;
         }
-        self.ensure_video_texture(device, width, height);
+        if !self.ensure_video_texture(device, width, height) {
+            return false;
+        }
         if let Some(ref tex) = self.video_tex {
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
@@ -3280,15 +4204,21 @@ impl LoadingScreenRenderer {
                     depth_or_array_layers: 1,
                 },
             );
+            self.loading_movie_mode = true;
             self.has_video_frame = true;
+            self.overlay_uploaded = false;
             return true;
         }
         false
     }
 
-    fn ensure_video_texture(&mut self, device: &wgpu::Device, width: u32, height: u32) {
+    fn ensure_video_texture(&mut self, device: &wgpu::Device, width: u32, height: u32) -> bool {
+        let max_dim = device.limits().max_texture_dimension_2d;
+        if width == 0 || height == 0 || width > max_dim || height > max_dim {
+            return false;
+        }
         if self.video_tex.is_some() && self.video_size == (width, height) {
-            return;
+            return true;
         }
         let tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("loading screen live bink video"),
@@ -3309,13 +4239,16 @@ impl LoadingScreenRenderer {
         self.video_view = Some(view);
         self.video_size = (width, height);
         self.rebuild_bind_group(device);
+        true
     }
 
     /// Loads the authentic Borderlands 2 loading assets for `map_name` from `root_or_cooked`:
-    /// 1. Extracts real BL2 `$WillowBody` & `$WillowCompact` vector fonts from `Startup.upk`.
-    /// 2. Extracts and uploads `LT_<MapName>_SF.upk` (or `LT_Generic_SF.upk` for `Menumap`).
-    /// 3. For `Menumap` (or if no map-specific `LT_<MapName>_SF.upk` backdrop exists), starts live
-    ///    looping `Loading.bik` streaming so the authentic animated Borderlands 2 logo plays!
+    /// 1. For `Menumap` (or generic boot): starts live looping `Loading.bik` FIRST in clean movie
+    ///    mode (pure matte black before frame 0, ZERO `LT_Generic_SF.upk` flash, ZERO overlaid tips).
+    ///    Falls back to `LT_Generic_SF.upk` only when `Loading.bik` / `ffmpeg` is unavailable.
+    /// 2. For map loading cards (`Glacial_P`, `Sanctuary_P`, DLC maps, etc.): extracts real BL2
+    ///    `$WillowBody` & `$WillowCompact` vector fonts from `Startup.upk`, decodes the map's
+    ///    `LT_<MapName>_SF.upk` card, and launches non-blocking async 3D weapon showcase loading.
     pub fn load_backdrop_from_install(
         &mut self,
         device: &wgpu::Device,
@@ -3323,9 +4256,14 @@ impl LoadingScreenRenderer {
         root_or_cooked: &Path,
         map_name: &str,
     ) -> bool {
+        let want_menu_movie = is_menu_or_generic_map(map_name);
+        if want_menu_movie && self.start_loading_movie(device, root_or_cooked) {
+            self.backdrop_has_baked_title = true;
+            return true;
+        }
+
         let _ = self.load_bl2_fonts_from_install(root_or_cooked);
 
-        let want_menu_movie = is_menu_or_generic_map(map_name);
         let backdrop_loaded = match load_map_loading_backdrop(root_or_cooked, map_name) {
             Some(tex) => {
                 let uploaded = self.set_backdrop_inner(
@@ -3358,26 +4296,33 @@ impl LoadingScreenRenderer {
             }
         };
 
-        let mut movie_started = false;
-        if want_menu_movie || !backdrop_loaded {
-            movie_started = self.start_loading_movie(device, root_or_cooked);
-            if want_menu_movie && movie_started {
-                self.backdrop_has_baked_title = true;
-            }
+        if backdrop_loaded && !want_menu_movie {
+            self.start_showcase_weapon_async(
+                root_or_cooked.to_path_buf(),
+                map_name.to_string(),
+                None,
+            );
+            return true;
         }
 
-        backdrop_loaded || movie_started
+        if !backdrop_loaded {
+            return self.start_loading_movie(device, root_or_cooked);
+        }
+
+        backdrop_loaded
     }
 
-    /// Clears any uploaded custom backdrop texture and stops any active `Loading.bik` stream.
+    /// Clears any uploaded custom backdrop texture, 3D weapon showcase, and active `Loading.bik` stream.
     pub fn clear_backdrop_texture(&mut self, device: &wgpu::Device) {
         self.stop_loading_movie();
+        self.cancel_and_join_weapon_prep();
         self._backdrop_tex = None;
         self.backdrop_view = None;
         self.backdrop_size = (16, 9);
         self.backdrop_display_aspect = None;
         self.has_backdrop_tex = false;
         self.backdrop_has_baked_title = false;
+        self.weapon_showcase = None;
         self.rebuild_bind_group(device);
     }
 
@@ -3478,19 +4423,23 @@ impl LoadingScreenRenderer {
     }
 
     fn sync_overlay_texture(&mut self, queue: &wgpu::Queue) {
-        let progress_permille = fraction_to_permille(self.displayed_fraction);
-        // Quantize spinner updates to ~18 steps/sec so CPU rasterization stays tiny while spinning smoothly.
-        let spinner_step = ((self.anim_time_sec * 18.0).floor() as u32) % 360;
-        let show_title = !self.backdrop_has_baked_title && !self.has_video_frame;
+        let show_title = !self.backdrop_has_baked_title && !self.loading_movie_mode;
         let has_bl2_fonts = self.bl2_fonts.is_some();
 
         let key = OverlayRenderKey {
-            map_title: self.snapshot_scratch.map_title.clone(),
-            tip_text: self.tip_scratch.clone(),
-            progress_permille,
-            spinner_step,
+            map_title: if show_title {
+                self.snapshot_scratch.map_title.clone()
+            } else {
+                String::new()
+            },
+            tip_text: if self.loading_movie_mode {
+                String::new()
+            } else {
+                self.tip_scratch.clone()
+            },
             show_title,
             has_bl2_fonts,
+            loading_movie_mode: self.loading_movie_mode,
         };
         if self.overlay_uploaded && key == self.last_overlay_key {
             return;
@@ -3500,98 +4449,89 @@ impl LoadingScreenRenderer {
         let compact_face = self.bl2_fonts.as_ref().map(|f| &f.compact);
 
         self.overlay_canvas.clear();
+        self.last_tip_bounds_720p = None;
 
-        // 1. Optional top-left map title ONLY when backdrop does not already carry painted BL2
-        //    `LT_<MapName>_SF.upk` title artwork.
-        if show_title && !self.snapshot_scratch.map_title.trim().is_empty() {
-            let title_upper = self.snapshot_scratch.map_title.trim().to_ascii_uppercase();
-            self.overlay_canvas.draw_text_line(
-                compact_face,
-                56.0,
-                92.0,
-                56.0,
-                &title_upper,
-                BL2_TIP_WHITE_RGBA,
-            );
-        }
-
-        // 2. Bottom-right real BL2 loading tip sitting directly over the authentic black ink
-        //    splatter region of `LT_*_SF.upk` (`x = 678..1234`, `y = 564..692` at 1280x720).
-        //    Auto-scales cleanly from 21 px down to 17.5 px so long tips never truncate!
-        let tip_trimmed = self.tip_scratch.trim();
-        if !tip_trimmed.is_empty() {
-            let tip_x0 = 678.0_f32;
-            let tip_max_w = 554.0_f32;
-            let (tip_size, line_step, lines) = [21.0_f32, 19.0, 17.5]
-                .into_iter()
-                .find_map(|sz| {
-                    let wrapped = wrap_text_lines(tip_trimmed, body_face, sz, tip_max_w, 8);
-                    if wrapped.len() <= 4 {
-                        Some((sz, sz * 1.24, wrapped))
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or_else(|| {
-                    let sz = 16.5_f32;
-                    (sz, sz * 1.22, wrap_text_lines(tip_trimmed, body_face, sz, tip_max_w, 5))
-                });
-            let total_h = (lines.len() as f32) * line_step;
-            let block_top = (682.0 - total_h).clamp(564.0, 646.0);
-            for (i, line) in lines.iter().enumerate() {
-                let baseline_y = block_top + (i as f32) * line_step + tip_size * 0.85;
+        // Clean `Loading.bik` mode: NEVER stamp tips, titles, or any chrome onto `Loading.bik`!
+        if !self.loading_movie_mode {
+            // 1. Optional top-left map title ONLY when backdrop does not already carry painted BL2
+            //    `LT_<MapName>_SF.upk` title artwork.
+            if show_title && !self.snapshot_scratch.map_title.trim().is_empty() {
+                let title_upper = self.snapshot_scratch.map_title.trim().to_ascii_uppercase();
                 self.overlay_canvas.draw_text_line(
-                    body_face,
-                    tip_x0,
-                    baseline_y,
-                    tip_size,
-                    line,
+                    compact_face,
+                    56.0,
+                    92.0,
+                    56.0,
+                    &title_upper,
                     BL2_TIP_WHITE_RGBA,
                 );
             }
-        }
 
-        // 3. Sleek minimal bottom-left Vault emblem + `"LOADING..."` + thin Borderlands gold bar
-        //    sitting cleanly inside the lower-left black ink border (`x = 48..420`, `y = 636..684`).
-        let emblem_cx = 64.0_f32;
-        let emblem_cy = 664.0_f32;
-        let phase_rad = (spinner_step as f32) * (std::f32::consts::TAU / 36.0);
-        self.overlay_canvas
-            .draw_smooth_vault_emblem(emblem_cx, emblem_cy, 15.0, phase_rad);
+            // 2. Bottom-right real BL2 loading tip strictly inside `TIP_SAFE_BOX_720P`
+            //    (`x = 772..1228`, `y = 598..688` at 1280x720) sitting cleanly inside the black ink
+            //    splatter on `LT_*_SF.upk` cards — ZERO characters spilling onto bright map artwork,
+            //    and ZERO bottom-left progress bar / `"LOADING..."` / hand-drawn Vault ring!
+            let tip_trimmed = self.tip_scratch.trim();
+            if !tip_trimmed.is_empty() {
+                let [safe_x0, safe_y0, safe_x1, safe_y1] = TIP_SAFE_BOX_720P;
+                let safe_w = (safe_x1 - safe_x0).max(120.0);
+                let safe_h = (safe_y1 - safe_y0).max(40.0);
+                let (tip_size, line_step, lines) = [19.5_f32, 18.0, 16.5, 15.0, 13.5]
+                    .into_iter()
+                    .find_map(|sz| {
+                        let step = sz * 1.22;
+                        let max_lines = (safe_h / step).floor().max(1.0) as usize;
+                        let wrapped = wrap_text_lines(tip_trimmed, body_face, sz, safe_w, max_lines + 2);
+                        if wrapped.len() <= max_lines
+                            && (wrapped.len() as f32) * step <= safe_h + 1.0
+                        {
+                            Some((sz, step, wrapped))
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_else(|| {
+                        let sz = 13.0_f32;
+                        let step = sz * 1.20;
+                        let max_lines = (safe_h / step).floor().max(1.0) as usize;
+                        (sz, step, wrap_text_lines(tip_trimmed, body_face, sz, safe_w, max_lines))
+                    });
 
-        let bar_x0 = 92.0_f32;
-        let bar_x1 = 364.0_f32;
-        self.overlay_canvas.draw_text_line(
-            compact_face,
-            bar_x0,
-            661.0,
-            24.0,
-            "LOADING...",
-            BL2_LABEL_WHITE_RGBA,
-        );
+                let total_h = (lines.len() as f32) * line_step;
+                // Vertically center inside the calibrated ink-splatter safe box (slightly lower-anchored).
+                let block_top = (safe_y0 + (safe_h - total_h) * 0.55).clamp(safe_y0, safe_y1 - total_h.min(safe_h));
+                let mut min_x = f32::INFINITY;
+                let mut max_x = f32::NEG_INFINITY;
+                let mut min_y = f32::INFINITY;
+                let mut max_y = f32::NEG_INFINITY;
 
-        let bar_y0 = 670.0_f32;
-        let bar_y1 = 676.0_f32;
-        self.overlay_canvas.fill_rounded_rect(
-            bar_x0 - 1.0,
-            bar_y0 - 1.0,
-            bar_x1 + 1.0,
-            bar_y1 + 1.0,
-            3.0,
-            BL2_INK_BLACK_RGBA,
-        );
-        self.overlay_canvas
-            .fill_rounded_rect(bar_x0, bar_y0, bar_x1, bar_y1, 2.5, BL2_BAR_TRACK_RGBA);
-        let fill_w = (bar_x1 - bar_x0) * self.displayed_fraction.clamp(0.0, 1.0);
-        if fill_w > 1.5 {
-            self.overlay_canvas.fill_rounded_rect(
-                bar_x0,
-                bar_y0,
-                bar_x0 + fill_w,
-                bar_y1,
-                2.5,
-                BL2_GOLD_RGBA,
-            );
+                for (i, line) in lines.iter().enumerate() {
+                    let line_w = match body_face {
+                        Some(f) => f.measure_width(line, tip_size),
+                        None => (line.chars().count() as f32) * (tip_size * 0.58),
+                    };
+                    let baseline_y = block_top + (i as f32) * line_step + tip_size * 0.84;
+                    let ascent = body_face.map_or(tip_size * 0.78, |f| f.ascent_em * tip_size);
+                    let descent = body_face.map_or(tip_size * 0.20, |f| f.descent_em * tip_size);
+                    min_x = min_x.min(safe_x0);
+                    max_x = max_x.max((safe_x0 + line_w).min(safe_x1));
+                    min_y = min_y.min((baseline_y - ascent).max(safe_y0));
+                    max_y = max_y.max((baseline_y + descent).min(safe_y1));
+
+                    self.overlay_canvas.draw_text_line(
+                        body_face,
+                        safe_x0,
+                        baseline_y,
+                        tip_size,
+                        line,
+                        BL2_TIP_WHITE_RGBA,
+                    );
+                }
+
+                if min_x.is_finite() && max_x > min_x && max_y > min_y {
+                    self.last_tip_bounds_720p = Some([min_x, min_y, max_x, max_y]);
+                }
+            }
         }
 
         queue.write_texture(
@@ -3615,6 +4555,22 @@ impl LoadingScreenRenderer {
         );
         self.last_overlay_key = key;
         self.overlay_uploaded = true;
+    }
+
+    /// Polls any async 3D showcase weapon preparation onto the GPU, then encodes one loading frame.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_with_device(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        size: (u32, u32),
+        dt: Duration,
+        progress: &LoadingProgress,
+    ) {
+        self.poll_showcase_weapon(device, queue);
+        self.encode_with_dt_sec(queue, encoder, target, size, dt.as_secs_f32(), progress);
     }
 
     pub fn encode(
@@ -3657,12 +4613,27 @@ impl LoadingScreenRenderer {
 
         let elapsed = self.elapsed_sec();
         self.tip_scratch.clear();
-        if let Some(ref carousel) = self.tip_carousel_override {
-            self.tip_scratch.push_str(carousel.tip_for_elapsed(elapsed));
-        } else {
-            progress.active_tip_into(elapsed, &mut self.tip_scratch);
+        if !self.loading_movie_mode {
+            if let Some(ref carousel) = self.tip_carousel_override {
+                self.tip_scratch.push_str(carousel.tip_for_elapsed(elapsed));
+            } else {
+                progress.active_tip_into(elapsed, &mut self.tip_scratch);
+            }
         }
         self.sync_overlay_texture(queue);
+
+        // Render live rotating 3D weapon showcase into its dedicated 1280x720 depth-buffered target
+        // (skipped cleanly during `Loading.bik` movie mode or when no weapon is loaded).
+        let has_weapon = if !self.loading_movie_mode {
+            if let Some(showcase) = self.weapon_showcase.as_mut() {
+                showcase.encode(queue, encoder, self.anim_time_sec);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
 
         let framing = self.backdrop_framing(size).unwrap_or(BackdropFraming {
             rect_px: [0.0, 0.0, size.0 as f32, size.1 as f32],
@@ -3675,15 +4646,15 @@ impl LoadingScreenRenderer {
             [0.0, 0.0, 1.0, 1.0]
         };
 
-        let uniform_floats: [f32; 16] = [
+        let uniform_floats: [f32; 20] = [
             self.anim_time_sec,
-            self.displayed_fraction,
+            self.fade_alpha.clamp(0.0, 1.0),
             size.0 as f32,
             size.1 as f32,
             if self.srgb_target { 1.0 } else { 0.0 },
-            if self.has_backdrop_tex { 1.0 } else { 0.0 },
+            if self.has_backdrop_tex && !self.loading_movie_mode { 1.0 } else { 0.0 },
             if self.has_video_frame { 1.0 } else { 0.0 },
-            if self.overlay_uploaded { 1.0 } else { 0.0 },
+            if self.overlay_uploaded && !self.loading_movie_mode { 1.0 } else { 0.0 },
             framing.uv_rect[0],
             framing.uv_rect[1],
             framing.uv_rect[2],
@@ -3692,8 +4663,12 @@ impl LoadingScreenRenderer {
             video_rect[1],
             video_rect[2],
             video_rect[3],
+            if self.loading_movie_mode { 1.0 } else { 0.0 },
+            if has_weapon { 1.0 } else { 0.0 },
+            OVERLAY_CANVAS_W as f32,
+            OVERLAY_CANVAS_H as f32,
         ];
-        let mut uniform_bytes = [0u8; 64];
+        let mut uniform_bytes = [0u8; 80];
         for (idx, val) in uniform_floats.iter().enumerate() {
             uniform_bytes[idx * 4..(idx + 1) * 4].copy_from_slice(&val.to_le_bytes());
         }
@@ -3721,6 +4696,664 @@ impl LoadingScreenRenderer {
 impl Drop for LoadingScreenRenderer {
     fn drop(&mut self) {
         self.stop_loading_movie();
+        self.cancel_and_join_weapon_prep();
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Real Cooked `UI_Frontend_Legal.FrontEnd_Legal` SWF (`Menumap.upk`) via Ruffle (`SM_NoBorder`)
+// ------------------------------------------------------------------------------------------------
+
+/// Export path of Borderlands 2's cooked legal / autosave / "Press any key" Scaleform movie inside
+/// `Menumap.upk` (`Frontend_Legal_Def`, `SM_NoBorder`).
+pub const FRONTEND_LEGAL_EXPORT_PATH: &str = "UI_Frontend_Legal.FrontEnd_Legal";
+
+/// Extracted & converted `UI_Frontend_Legal.FrontEnd_Legal` SWF bytes + virtual asset table
+/// (`gfxfontlib.swf`, `SharedWillowFrontEnd.swf`, `SharedWillowComponents.swf`) + localized
+/// trademark/press-start strings ready for Ruffle.
+#[derive(Debug, Clone)]
+pub struct FrontendLegalSwfBundle {
+    pub legal_swf: Vec<u8>,
+    pub virtual_assets: BTreeMap<String, Vec<u8>>,
+    pub legal_gearbox_trademarks: String,
+    pub press_any_key_text: String,
+    pub external_images_found: usize,
+    pub fonts_inlined: usize,
+}
+
+fn load_legal_localized_strings(root_or_cooked: &Path) -> (String, String, String) {
+    let Some(int_dir) = resolve_int_dir_any_layout(root_or_cooked) else {
+        return (String::new(), String::new(), String::new());
+    };
+    let willow_game = install::resolve_child(&int_dir, "WillowGame.int")
+        .ok()
+        .flatten()
+        .and_then(|p| read_int_file_bounded(&p));
+    let legal_trademarks = willow_game
+        .as_ref()
+        .and_then(|f| {
+            f.get("WillowGFxMoviePressStart", "Legal_GearboxTrademarks")
+                .map(unquote_int_value)
+        })
+        .unwrap_or_default();
+    let legal_saving_pc = willow_game
+        .as_ref()
+        .and_then(|f| {
+            f.get("WillowGFxMoviePressStart", "Legal_SavingPC")
+                .or_else(|| f.get("WillowGFxMoviePressStart", "Legal_Saving"))
+                .map(unquote_int_value)
+        })
+        .unwrap_or_default();
+    let press_any_key = install::resolve_child(&int_dir, "WillowMenu.int")
+        .ok()
+        .flatten()
+        .and_then(|p| read_int_file_bounded(&p))
+        .and_then(|f| {
+            f.get("TitleMenu", "PSKB")
+                .map(unquote_int_value)
+        })
+        .unwrap_or_default();
+    (legal_trademarks, legal_saving_pc, press_any_key)
+}
+
+fn sanitize_swf_edit_text(raw: &str) -> String {
+    raw.chars().filter(|&c| c != '\0').collect()
+}
+
+fn xml_escape_swf_html_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\0' => {}
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Resolves UE3 `$<StringAliasMap:...>` placeholders inside `DefineEditText` (tag 37) of a
+/// converted uncompressed `FWS` `FrontEnd_Legal.swf` using runtime strings loaded from
+/// `WillowMenu.int` & `WillowGame.int`.
+///
+/// Patches ONLY the NUL-terminated `InitialText` tail of matching tag-37 records and updates the
+/// 4-byte `FWS` header length, leaving all other tags (`DefineFont3`, `DefineBitsLossless2`,
+/// `DefineShape`, `DefineSprite`, `ImportAssets2`) bit-for-bit identical (avoiding a full SWF
+/// re-encode roundtrip). Strips embedded NUL bytes and XML-escapes `<`/`>`/`&` when splicing into
+/// HTML-escaped `&lt;...&gt;` placeholders.
+pub(crate) fn resolve_legal_string_aliases_in_swf(
+    swf_bytes: &[u8],
+    press_any_key: &str,
+    legal_saving: &str,
+) -> Option<Vec<u8>> {
+    if swf_bytes.len() < 16 || &swf_bytes[0..3] != b"FWS" {
+        return None;
+    }
+    let rect_nbits = usize::from(swf_bytes[8] >> 3);
+    let rect_bytes = (5 + 4 * rect_nbits).div_ceil(8);
+    let tags_start = 8usize.checked_add(rect_bytes)?.checked_add(4)?;
+    if tags_start > swf_bytes.len() {
+        return None;
+    }
+
+    let pak_plain = sanitize_swf_edit_text(press_any_key);
+    let pak_html = xml_escape_swf_html_text(press_any_key);
+    let save_plain = sanitize_swf_edit_text(legal_saving);
+    let save_html = xml_escape_swf_html_text(legal_saving);
+
+    let mut out = Vec::with_capacity(swf_bytes.len() + 256);
+    out.extend_from_slice(&swf_bytes[..tags_start]);
+    let mut pos = tags_start;
+    let mut modified = false;
+
+    while pos + 2 <= swf_bytes.len() {
+        let code_and_len = u16::from_le_bytes([swf_bytes[pos], swf_bytes[pos + 1]]);
+        let code = code_and_len >> 6;
+        let short_len = usize::from(code_and_len & 0x3F);
+        let (header_len, body_len) = if short_len == 0x3F {
+            if pos + 6 > swf_bytes.len() {
+                return None;
+            }
+            let len = u32::from_le_bytes([
+                swf_bytes[pos + 2],
+                swf_bytes[pos + 3],
+                swf_bytes[pos + 4],
+                swf_bytes[pos + 5],
+            ]) as usize;
+            (6usize, len)
+        } else {
+            (2usize, short_len)
+        };
+        let body_start = pos + header_len;
+        let next_pos = body_start.checked_add(body_len)?;
+        if next_pos > swf_bytes.len() {
+            return None;
+        }
+        let body = &swf_bytes[body_start..next_pos];
+
+        let mut patched_body: Option<Vec<u8>> = None;
+        if code == 37 && body.len() >= 4 && body.last() == Some(&0) {
+            let edit_rect_bits = usize::from(body[2] >> 3);
+            let flags_at = 2 + (5 + 4 * edit_rect_bits).div_ceil(8);
+            if flags_at < body.len()
+                && (body[flags_at] & 0x80) != 0
+                && let Some(prev_nul) = body[..body.len() - 1].iter().rposition(|&b| b == 0)
+            {
+                let text_start = prev_nul + 1;
+                let text = String::from_utf8_lossy(&body[text_start..body.len() - 1]);
+                if text.contains("StringAliasMap:") {
+                    let mut replaced = text.into_owned();
+                    if !pak_plain.is_empty() {
+                        replaced = replaced
+                            .replace("$<StringAliasMap:title_ps>", &pak_plain)
+                            .replace("<StringAliasMap:title_ps>", &pak_plain)
+                            .replace("$&lt;StringAliasMap:title_ps&gt;", &pak_html)
+                            .replace("&lt;StringAliasMap:title_ps&gt;", &pak_html);
+                    }
+                    if !save_plain.is_empty() {
+                        replaced = replaced
+                            .replace("$<StringAliasMap:Term_SaveWarning>", &save_plain)
+                            .replace("<StringAliasMap:Term_SaveWarning>", &save_plain)
+                            .replace("$&lt;StringAliasMap:Term_SaveWarning&gt;", &save_html)
+                            .replace("&lt;StringAliasMap:Term_SaveWarning&gt;", &save_html)
+                            .replace("$<StringAliasMap:legal_saving>", &save_plain)
+                            .replace("<StringAliasMap:legal_saving>", &save_plain);
+                    }
+                    if replaced.as_bytes() != &body[text_start..body.len() - 1] {
+                        let mut nb = Vec::with_capacity(text_start + replaced.len() + 1);
+                        nb.extend_from_slice(&body[..text_start]);
+                        nb.extend_from_slice(replaced.as_bytes());
+                        nb.push(0);
+                        patched_body = Some(nb);
+                        modified = true;
+                    }
+                }
+            }
+        }
+
+        if let Some(nb) = patched_body {
+            if nb.len() < 0x3F {
+                let hdr = (code << 6) | (nb.len() as u16);
+                out.extend_from_slice(&hdr.to_le_bytes());
+            } else {
+                let len_u32 = u32::try_from(nb.len()).ok()?;
+                let hdr = (code << 6) | 0x3F;
+                out.extend_from_slice(&hdr.to_le_bytes());
+                out.extend_from_slice(&len_u32.to_le_bytes());
+            }
+            out.extend_from_slice(&nb);
+        } else {
+            out.extend_from_slice(&swf_bytes[pos..next_pos]);
+        }
+
+        pos = next_pos;
+        if code == 0 {
+            break;
+        }
+    }
+
+    if !modified {
+        return None;
+    }
+    let total_len = u32::try_from(out.len()).ok()?;
+    out[4..8].copy_from_slice(&total_len.to_le_bytes());
+    Some(out)
+}
+
+/// Extracts and converts the real cooked `UI_Frontend_Legal.FrontEnd_Legal` `SwfMovie` from
+/// `<install_root>/WillowGame/CookedPCConsole/Menumap.upk` (reusing `ow_assets::swf_movie`
+/// localization, `Startup.upk` `UI_FontsEn.FontsEn` font inlining, and TFC texture extraction).
+pub fn prepare_frontend_legal_swf_bundle(
+    root_or_cooked: &Path,
+) -> Result<FrontendLegalSwfBundle, String> {
+    let never = AtomicBool::new(false);
+    prepare_frontend_legal_swf_bundle_cancellable(root_or_cooked, &never)
+}
+
+/// Cancellable variant of [`prepare_frontend_legal_swf_bundle`] safe to run on a background worker
+/// thread while startup intro movies play, aborting promptly between package loads if cancelled.
+pub fn prepare_frontend_legal_swf_bundle_cancellable(
+    root_or_cooked: &Path,
+    cancel: &AtomicBool,
+) -> Result<FrontendLegalSwfBundle, String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err("UI_Frontend_Legal preparation cancelled".to_string());
+    }
+    let cooked = resolve_cooked_dir_for_loading(root_or_cooked).ok_or_else(|| {
+        format!(
+            "CookedPCConsole directory not found under {}",
+            root_or_cooked.display()
+        )
+    })?;
+    let menumap_path = install::resolve_child(&cooked, "Menumap.upk")
+        .map_err(|e| format!("resolving Menumap.upk: {e}"))?
+        .ok_or_else(|| format!("Menumap.upk not found in {}", cooked.display()))?;
+    let menumap_pkg =
+        Package::load(&menumap_path).map_err(|e| format!("loading Menumap.upk: {e}"))?;
+    if cancel.load(Ordering::Acquire) {
+        return Err("UI_Frontend_Legal preparation cancelled".to_string());
+    }
+
+    let localization = resolve_int_dir_any_layout(root_or_cooked)
+        .or_else(|| resolve_int_dir_any_layout(&cooked))
+        .and_then(|int_dir| load_localization(&int_dir).ok());
+    let loc_opt = localization.as_ref().filter(|m| !m.is_empty());
+
+    let mut virtual_assets: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut font_libs: BTreeMap<String, BTreeMap<String, Vec<u8>>> = BTreeMap::new();
+
+    if let Ok(Some(startup_path)) = install::resolve_child(&cooked, "Startup.upk")
+        && let Ok(startup_pkg) = Package::load(&startup_path)
+    {
+        if let Ok(fonts_swf) =
+            convert_package_movie(&startup_pkg, "UI_FontsEn.FontsEn", &cooked, None, None)
+        {
+            if let Ok(exported) = extract_exported_fonts(&fonts_swf.bytes)
+                && !exported.is_empty()
+            {
+                font_libs.insert("gfxfontlib.swf".to_string(), exported);
+            }
+            virtual_assets.insert("gfxfontlib.swf".to_string(), fonts_swf.bytes.clone());
+            virtual_assets.insert(
+                "UI_Frontend_Legal/gfxfontlib.swf".to_string(),
+                fonts_swf.bytes.clone(),
+            );
+            virtual_assets.insert(
+                "SharedWillowFrontEnd/gfxfontlib.swf".to_string(),
+                fonts_swf.bytes.clone(),
+            );
+            virtual_assets.insert(
+                "SharedWillowComponents/gfxfontlib.swf".to_string(),
+                fonts_swf.bytes.clone(),
+            );
+        }
+        let font_arg = (!font_libs.is_empty()).then_some(&font_libs);
+        if let Ok(shared_fe) = convert_package_movie(
+            &startup_pkg,
+            "SharedWillowFrontEnd.SharedWillowFrontEnd",
+            &cooked,
+            loc_opt,
+            font_arg,
+        ) {
+            virtual_assets.insert(
+                "SharedWillowFrontEnd/SharedWillowFrontEnd.swf".to_string(),
+                shared_fe.bytes,
+            );
+        }
+    }
+
+    let font_arg = (!font_libs.is_empty()).then_some(&font_libs);
+    if cancel.load(Ordering::Acquire) {
+        return Err("UI_Frontend_Legal preparation cancelled".to_string());
+    }
+    if let Ok(Some(willow_path)) = install::resolve_child(&cooked, "WillowGame.upk")
+        && let Ok(willow_pkg) = Package::load(&willow_path)
+    {
+        if let Ok(shared_comp) = convert_package_movie(
+            &willow_pkg,
+            "SharedWillowComponents.SharedWillowComponents",
+            &cooked,
+            loc_opt,
+            font_arg,
+        ) {
+            virtual_assets.insert(
+                "SharedWillowComponents/SharedWillowComponents.swf".to_string(),
+                shared_comp.bytes,
+            );
+        }
+        if let Ok(console_comp) = convert_package_movie(
+            &willow_pkg,
+            "SharedComponents.ConsoleComponents",
+            &cooked,
+            loc_opt,
+            font_arg,
+        ) {
+            virtual_assets.insert(
+                "SharedComponents/ConsoleComponents.swf".to_string(),
+                console_comp.bytes,
+            );
+        }
+    }
+    if let Some(fonts_bytes) = virtual_assets.get("gfxfontlib.swf").cloned() {
+        virtual_assets.insert("SharedComponents/gfxfontlib.swf".to_string(), fonts_bytes);
+    }
+
+    let converted = convert_package_movie(
+        &menumap_pkg,
+        FRONTEND_LEGAL_EXPORT_PATH,
+        &cooked,
+        loc_opt,
+        font_arg,
+    )
+    .map_err(|e| format!("converting {FRONTEND_LEGAL_EXPORT_PATH} from Menumap.upk: {e}"))?;
+
+    let (legal_gearbox_trademarks, legal_saving_pc, press_any_key_text) =
+        load_legal_localized_strings(root_or_cooked);
+    let legal_swf = resolve_legal_string_aliases_in_swf(
+        &converted.bytes,
+        &press_any_key_text,
+        &legal_saving_pc,
+    )
+    .unwrap_or(converted.bytes);
+
+    let external_images_found = converted
+        .report
+        .external_images
+        .iter()
+        .filter(|img| img.found)
+        .count();
+    let fonts_inlined = converted.report.inlined_fonts.len();
+    virtual_assets.insert(
+        "UI_Frontend_Legal/FrontEnd_Legal.swf".to_string(),
+        legal_swf.clone(),
+    );
+
+    Ok(FrontendLegalSwfBundle {
+        legal_swf,
+        virtual_assets,
+        legal_gearbox_trademarks,
+        press_any_key_text,
+        external_images_found,
+        fonts_inlined,
+    })
+}
+
+/// Interactive GPU presentation stage for Borderlands 2's cooked `UI_Frontend_Legal.FrontEnd_Legal`
+/// SWF (`Menumap.upk`, `SM_NoBorder`) running inside `ow-host`'s embedded Ruffle 0.7.1 renderer.
+///
+/// Mirrors `WillowGame.WillowGFxMoviePressStart` observed from `WillowGame.upk`:
+/// - Populates `legal.gearbox.text` from `WillowGame.int` (`[WillowGFxMoviePressStart] Legal_GearboxTrademarks`)
+/// - Plays the autosave Vault notice -> orange ink-splatter *"Press any key"* screen (`"press_start"`)
+/// - First key/click during the legal section jumps to `"press_start"` (`HandleInputKey_ShowingLegal`);
+///   any key/click at `"press_start"` plays `"out"` and smoothly fades into `TitleMenusClik` main menu!
+pub struct FrontendLegalStage {
+    player: RuffleMoviePlayer,
+    movie: MovieHandle,
+    compositor: UiCompositor,
+    render_size: (u32, u32),
+    elapsed_sec: f32,
+    at_press_start: bool,
+    dismissed: bool,
+    fade: LoadingFadeState,
+    frames_rendered: u64,
+    legal_gearbox_trademarks: String,
+    press_any_key_text: String,
+    external_images_found: usize,
+    fonts_inlined: usize,
+}
+
+impl FrontendLegalStage {
+    /// Loads `UI_Frontend_Legal.FrontEnd_Legal` from `Menumap.upk` and initializes Ruffle using
+    /// the live `Gpu`'s existing `instance`, `adapter`, `device`, and `queue` targeting `format`
+    /// (`SM_NoBorder`). Never creates a second `wgpu::Instance` or `wgpu::Adapter`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_install(
+        instance: &wgpu::Instance,
+        adapter: &wgpu::Adapter,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        root_or_cooked: &Path,
+        viewport_size: (u32, u32),
+    ) -> Result<Self, String> {
+        let bundle = prepare_frontend_legal_swf_bundle(root_or_cooked)?;
+        Self::from_bundle_with_wgpu(
+            instance.clone(),
+            adapter.clone(),
+            device,
+            queue,
+            format,
+            &bundle,
+            viewport_size,
+        )
+    }
+
+    /// Initializes [`FrontendLegalStage`] from an already-converted [`FrontendLegalSwfBundle`]
+    /// using an explicit `wgpu::Instance` / `wgpu::Adapter` (ideal for tests and shared GPU paths).
+    pub fn from_bundle_with_wgpu(
+        instance: wgpu::Instance,
+        adapter: wgpu::Adapter,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        bundle: &FrontendLegalSwfBundle,
+        viewport_size: (u32, u32),
+    ) -> Result<Self, String> {
+        let size = (viewport_size.0.max(1), viewport_size.1.max(1));
+        let mut player = RuffleMoviePlayer::new_wgpu(
+            instance,
+            adapter,
+            device.clone(),
+            queue.clone(),
+            size,
+        )
+        .map_err(|e| format!("RuffleMoviePlayer::new_wgpu for FrontEnd_Legal: {e}"))?;
+
+        let desc = MovieDescriptor::new(
+            "UI_Frontend_Legal/FrontEnd_Legal.swf",
+            bundle.legal_swf.clone(),
+        );
+        let movie = player
+            .load_with_virtual_assets(&desc, bundle.virtual_assets.clone())
+            .map_err(|e| format!("loading UI_Frontend_Legal/FrontEnd_Legal.swf: {e}"))?;
+        let _ = player.set_scale_mode(movie, UiScaleMode::NoBorder);
+
+        // Pre-warm until all frames finish loading (matching `Bl2PauseMovieDriver::boot`).
+        for _ in 0..32 {
+            let total = player.get_variable(movie, "_totalframes").ok();
+            let loaded = player.get_variable(movie, "_framesloaded").ok();
+            if let (
+                Some(ow_ui::movie::AsValue::Number(t)),
+                Some(ow_ui::movie::AsValue::Number(l)),
+            ) = (total, loaded)
+                && t.is_finite()
+                && t > 0.0
+                && l.is_finite()
+                && l >= t
+            {
+                break;
+            }
+            let _ = player.advance(movie, 1.0 / 24.0);
+        }
+        if !bundle.legal_gearbox_trademarks.is_empty() {
+            let _ = player.set_variable(
+                movie,
+                "legal.gearbox.text",
+                ow_ui::movie::AsValue::String(bundle.legal_gearbox_trademarks.clone()),
+            );
+        }
+
+        let compositor = UiCompositor::new(device, format);
+
+        Ok(Self {
+            player,
+            movie,
+            compositor,
+            render_size: size,
+            elapsed_sec: 0.0,
+            at_press_start: false,
+            dismissed: false,
+            fade: LoadingFadeState::standard(),
+            frames_rendered: 0,
+            legal_gearbox_trademarks: bundle.legal_gearbox_trademarks.clone(),
+            press_any_key_text: bundle.press_any_key_text.clone(),
+            external_images_found: bundle.external_images_found,
+            fonts_inlined: bundle.fonts_inlined,
+        })
+    }
+
+    /// Jumps directly to the `"press_start"` frame label (`WillowGFxMoviePressStart` ->
+    /// `GotoAndPlay("press_start")`) and settles its animation so the iconic Borderlands 2 logo +
+    /// orange ink-splatter *"Press any key"* screen is visible immediately.
+    pub fn goto_press_start(&mut self) {
+        let _ = self.player.invoke(
+            self.movie,
+            "gotoAndPlay",
+            &[ow_ui::movie::AsValue::String("press_start".to_string())],
+        );
+        self.at_press_start = true;
+        self.advance_timeline(1.2);
+        if !self.press_any_key_text.is_empty() {
+            for var in [
+                "press_start.pressStart.text",
+                "press_start.textField.text",
+                "press_start.label.text",
+            ] {
+                let _ = self.player.set_variable(
+                    self.movie,
+                    var,
+                    ow_ui::movie::AsValue::String(self.press_any_key_text.clone()),
+                );
+            }
+        }
+    }
+
+    /// Diagnostic helper returning `(_currentframe, _totalframes)` of the loaded Ruffle movie.
+    pub fn frame_progress(&mut self) -> (f64, f64) {
+        let cur = match self.player.get_variable(self.movie, "_currentframe") {
+            Ok(ow_ui::movie::AsValue::Number(n)) => n,
+            _ => 0.0,
+        };
+        let total = match self.player.get_variable(self.movie, "_totalframes") {
+            Ok(ow_ui::movie::AsValue::Number(n)) => n,
+            _ => 0.0,
+        };
+        (cur, total)
+    }
+
+    /// Advances the SWF timeline deterministically by `seconds`.
+    pub fn advance_timeline(&mut self, seconds: f32) {
+        if !seconds.is_finite() || seconds <= 0.0 {
+            return;
+        }
+        let step = 1.0 / 30.0;
+        let mut rem = seconds.min(30.0);
+        while rem > 1e-4 {
+            let dt = rem.min(step);
+            let _ = self.player.advance(self.movie, dt);
+            self.elapsed_sec += dt;
+            rem -= dt;
+        }
+        if !self.legal_gearbox_trademarks.is_empty() {
+            let _ = self.player.set_variable(
+                self.movie,
+                "legal.gearbox.text",
+                ow_ui::movie::AsValue::String(self.legal_gearbox_trademarks.clone()),
+            );
+        }
+    }
+
+    /// Handles any key press or mouse click following `WillowGFxMoviePressStart`:
+    /// - During the legal/autosave sequence: jumps cleanly to `"press_start"`.
+    /// - At `"press_start"`: triggers `"out"` and smooth `0.25 s` fade-out into `TitleMenusClik`.
+    pub fn on_any_key_or_click(&mut self) {
+        if self.dismissed || self.elapsed_sec < 0.20 {
+            return;
+        }
+        if !self.at_press_start {
+            self.goto_press_start();
+            return;
+        }
+        let _ = self.player.invoke(
+            self.movie,
+            "press_start.gotoAndPlay",
+            &[ow_ui::movie::AsValue::String("out".to_string())],
+        );
+        self.dismissed = true;
+        self.fade.begin();
+    }
+
+    /// Immediately finishes the legal screen (used when skipped programmatically).
+    pub fn dismiss_immediately(&mut self) {
+        self.dismissed = true;
+        self.fade.begin();
+        self.fade.advance(10.0);
+    }
+
+    /// Returns `true` while `UI_Frontend_Legal` is still visible or fading out.
+    pub fn is_active(&self) -> bool {
+        !self.dismissed || !self.fade.is_finished()
+    }
+
+    pub const fn external_images_found(&self) -> usize {
+        self.external_images_found
+    }
+
+    pub const fn fonts_inlined(&self) -> usize {
+        self.fonts_inlined
+    }
+
+    /// Advances Ruffle + renders `UI_Frontend_Legal.FrontEnd_Legal` onto `target`.
+    pub fn encode(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        size: (u32, u32),
+        dt: Duration,
+    ) -> Result<(), String> {
+        if size.0 == 0 || size.1 == 0 {
+            return Ok(());
+        }
+        if size != self.render_size
+            && self.player.resize(self.movie, size.0, size.1).is_ok()
+        {
+            self.render_size = size;
+        }
+        let dt_sec = dt.as_secs_f32().clamp(0.0, MAX_ANIM_DT_SEC);
+        self.elapsed_sec += dt_sec;
+        if dt_sec > 0.0 {
+            let _ = self.player.advance(self.movie, dt_sec);
+        }
+        let alpha = if self.dismissed {
+            self.fade.advance(dt_sec)
+        } else {
+            1.0
+        };
+        let movie_view = self
+            .player
+            .render_to_texture_view(self.movie)
+            .map_err(|e| format!("rendering UI_Frontend_Legal Ruffle frame: {e}"))?;
+
+        // Clear target to pure black first so transparent SWF regions sit over matte black.
+        {
+            let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("frontend legal matte black clear"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+        }
+
+        if alpha > 0.001 {
+            if (alpha - 1.0).abs() <= 0.002 {
+                self.compositor.encode(device, encoder, target, &movie_view);
+            } else {
+                let mut tilt = crate::ui::Menu3dTilt::identity();
+                tilt.alpha = alpha;
+                self.compositor.encode_with_tilt_and_fade(
+                    device,
+                    queue,
+                    encoder,
+                    target,
+                    &movie_view,
+                    tilt,
+                    false,
+                );
+            }
+        }
+        self.frames_rendered = self.frames_rendered.saturating_add(1);
+        Ok(())
     }
 }
 
@@ -3791,6 +5424,97 @@ mod tests {
         assert_eq!(resolved.len(), 2);
         assert_eq!(resolved[0], "Synthetic first loading tip for test.");
         assert_eq!(resolved[1], "Synthetic second loading tip for test.");
+    }
+
+    #[test]
+    fn resolve_legal_string_aliases_handles_short_long_transitions_escaping_and_corrupt_input() {
+        fn build_fws_with_edit_text(initial_text: &str) -> Vec<u8> {
+            // Minimal valid uncompressed FWS header:
+            // "FWS", version=8, file_length (patched at end), RECT with nbits=0 (1 byte: 0x00),
+            // frame_rate (2 bytes), frame_count=1 (2 bytes) => tags_start = 13.
+            let mut swf = vec![b'F', b'W', b'S', 8, 0, 0, 0, 0, 0x00, 0, 24, 1, 0];
+            // DefineEditText (tag 37): char_id(2)=1, RECT(1)=0x00 (nbits=0), flags(2)=0x80,0x00 (HasText),
+            // variable_name="" (NUL), initial_text + NUL.
+            let mut body = vec![1, 0, 0x00, 0x80, 0x00, 0x00];
+            body.extend_from_slice(initial_text.as_bytes());
+            body.push(0);
+            if body.len() < 0x3F {
+                let hdr = (37u16 << 6) | (body.len() as u16);
+                swf.extend_from_slice(&hdr.to_le_bytes());
+            } else {
+                let hdr = (37u16 << 6) | 0x3F;
+                swf.extend_from_slice(&hdr.to_le_bytes());
+                swf.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            }
+            swf.extend_from_slice(&body);
+            // End tag (code 0, len 0).
+            swf.extend_from_slice(&0u16.to_le_bytes());
+            let total = swf.len() as u32;
+            swf[4..8].copy_from_slice(&total.to_le_bytes());
+            swf
+        }
+
+        // 1. Short (<63) -> Long (>=63) tag header transition + FileLength update + NUL stripping.
+        let short_swf = build_fws_with_edit_text("$<StringAliasMap:title_ps>");
+        let long_replacement = "A".repeat(70) + "\0TAIL";
+        let patched_long =
+            resolve_legal_string_aliases_in_swf(&short_swf, &long_replacement, "").expect("patched");
+        let recorded_len = u32::from_le_bytes(patched_long[4..8].try_into().unwrap()) as usize;
+        assert_eq!(recorded_len, patched_long.len());
+        let tag_hdr = u16::from_le_bytes([patched_long[13], patched_long[14]]);
+        assert_eq!(tag_hdr >> 6, 37);
+        assert_eq!(tag_hdr & 0x3F, 0x3F, "must upgrade to long tag header when body >= 63");
+        let buf_long = decompress_swf(patched_long.as_slice()).unwrap();
+        let parsed_long = parse_swf(&buf_long).unwrap();
+        let edit_text = parsed_long.tags.iter().find_map(|t| match t {
+            Tag::DefineEditText(e) => e.initial_text().map(|s| s.to_str_lossy(ruffle_core::swf::UTF_8).into_owned()),
+            _ => None,
+        });
+        assert_eq!(edit_text.as_deref(), Some(("A".repeat(70) + "TAIL").as_str()));
+
+        // 2. Long (>=63) -> Short (<63) tag header transition + XML escaping for HTML `&lt;...&gt;`.
+        let long_html_swf = build_fws_with_edit_text(
+            "<p>PrefixPaddingForLongTagHeaderTest12345$&lt;StringAliasMap:title_ps&gt;</p>",
+        );
+        let patched_short = resolve_legal_string_aliases_in_swf(
+            &long_html_swf,
+            "A&B <C>",
+            "",
+        )
+        .expect("patched html");
+        let recorded_html_len = u32::from_le_bytes(patched_short[4..8].try_into().unwrap()) as usize;
+        assert_eq!(recorded_html_len, patched_short.len());
+        let buf_html = decompress_swf(patched_short.as_slice()).unwrap();
+        let parsed_html = parse_swf(&buf_html).unwrap();
+        let html_text = parsed_html.tags.iter().find_map(|t| match t {
+            Tag::DefineEditText(e) => e.initial_text().map(|s| s.to_str_lossy(ruffle_core::swf::UTF_8).into_owned()),
+            _ => None,
+        });
+        assert_eq!(
+            html_text.as_deref(),
+            Some("<p>PrefixPaddingForLongTagHeaderTest12345A&amp;B &lt;C&gt;</p>")
+        );
+
+        // Explicitly prove long (>=63) -> short (<63) transition downsizes header to 2 bytes.
+        let long_to_short_src = build_fws_with_edit_text(&format!(
+            "{}$<StringAliasMap:title_ps>",
+            "X".repeat(40)
+        ));
+        let long_src_hdr = u16::from_le_bytes([long_to_short_src[13], long_to_short_src[14]]);
+        assert_eq!(long_src_hdr & 0x3F, 0x3F);
+        let downsized = resolve_legal_string_aliases_in_swf(&long_to_short_src, "OK", "").expect("downsized");
+        let down_hdr = u16::from_le_bytes([downsized[13], downsized[14]]);
+        assert_eq!(down_hdr >> 6, 37);
+        assert!((down_hdr & 0x3F) < 0x3F, "must downgrade back to short tag header when body < 63");
+        assert_eq!(
+            u32::from_le_bytes(downsized[4..8].try_into().unwrap()) as usize,
+            downsized.len()
+        );
+
+        // 3. Truncated / corrupt inputs return None without panicking.
+        assert!(resolve_legal_string_aliases_in_swf(b"", "OK", "").is_none());
+        assert!(resolve_legal_string_aliases_in_swf(b"CWS\x08\x00\x00\x00\x00", "OK", "").is_none());
+        assert!(resolve_legal_string_aliases_in_swf(&short_swf[..short_swf.len() - 5], "OK", "").is_none());
     }
 
     #[test]
