@@ -7984,6 +7984,14 @@ pub fn prepare_scope_swf_bundle_with_cache_dir(
 }
 
 #[cfg(test)]
+pub(crate) static SWF_CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+fn lock_swf_cache_for_test() -> std::sync::MutexGuard<'static, ()> {
+    SWF_CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
 mod tests;
 
 #[cfg(test)]
@@ -8798,6 +8806,7 @@ mod wf1_scope_tests {
 
     #[test]
     fn prepare_scope_swf_bundle_converts_synthetic_startup_package() {
+        let _guard = lock_swf_cache_for_test();
         let base = std::env::temp_dir().join(format!("ow-wf1-synth-scope-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let cooked = base.join("WillowGame").join("CookedPCConsole");
@@ -9135,6 +9144,7 @@ mod story_a1_echo_portrait_tests {
 
     #[test]
     fn stage_optional_echo_portraits_stages_both_aliases_and_bundle_falls_back_to_generic() {
+        let _guard = lock_swf_cache_for_test();
         let pkg = build_synthetic_echo_package(&["Echo-Generic", "Echo-Claptrap", "Echo-Jack"]);
         let font_libs = BTreeMap::new();
         let mut virtual_assets = BTreeMap::new();
@@ -9410,6 +9420,7 @@ mod disk_cache_tests {
 
     #[test]
     fn disk_cache_single_movie_round_trip_stale_mtime_and_corruption_recovery() {
+        let _guard = lock_swf_cache_for_test();
         let root = unique_temp_dir("single");
         let cooked = root.join("cooked");
         let cache_dir = root.join("cache");
@@ -9578,6 +9589,7 @@ mod disk_cache_tests {
 
     #[test]
     fn disk_cache_bundle_round_trip_dedup_stale_mtime_and_corruption_recovery() {
+        let _guard = lock_swf_cache_for_test();
         let root = unique_temp_dir("bundle");
         let cooked = root.join("WillowGame").join("CookedPCConsole");
         let loc_dir = root.join("WillowGame").join("Localization").join("INT");
@@ -9680,6 +9692,7 @@ mod disk_cache_tests {
     #[test]
     #[ignore = "reads installed Borderlands 2 packages; run with --release -- --ignored --nocapture"]
     fn real_install_swf_disk_cache_cold_vs_warm_benchmark() {
+        let _guard = lock_swf_cache_for_test();
         let Some(game_root) = find_real_game_root_for_bench() else {
             panic!("Borderlands 2 install not found (set OPENWILLOW_BL2)");
         };

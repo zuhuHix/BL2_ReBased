@@ -20,6 +20,7 @@ pub mod gear_visuals;
 pub mod gpu;
 pub mod live_tune;
 pub mod loading_screen;
+pub mod mod_sdk;
 pub mod sim;
 pub mod startup_intro;
 pub mod stats;
