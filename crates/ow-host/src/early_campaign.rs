@@ -1,38 +1,7 @@
-//! Owner: lane STORY-C1 (Opening Campaign Controller — Chapters 1, 2 & 3 State Machine +
-//! End-to-End Story Regression Gate).
-//! AI-assisted (Antigravity / Gemini 4 Neon).
-//!
-//! Clean-room, deterministic, engine-agnostic gameplay state machine orchestrating Borderlands 2's
-//! opening story arc from **Chapter 1 (Windshear Waste / `Glacial_P`)** -> **Chapter 2 (Southern
-//! Shelf / `SouthernShelf_P`)** -> **Chapter 3 (Three Horns Divide / `Ice_P`)** -> **Sanctuary
-//! hub hand-off (`Sanctuary_P`)**.
-//!
-//! Unifies all merged opening-campaign building blocks into a single authoritative controller
-//! without coupling directly to `wgpu` or `PlayWorld`:
-//! - [`ow_save::CampaignSaveState`] (`encode_campaign_kv` / `decode_campaign_kv`) for bit-exact
-//!   mid-campaign `SAVE & QUIT` / `CONTINUE` persistence and boss intro / defeat deduplication;
-//! - [`ow_assets::story_cast::StoryActorArchetype`] & [`ow_assets::story_cast::StoryAnimRole`] for
-//!   live 3D story NPCs, enemies, and early-game bosses;
-//! - [`crate::story_kismet::StoryKismetRunner`] for early-game Kismet event stepping and remote
-//!   door unlocks;
-//! - [`crate::doors::DoorsState`] & [`crate::doors::StoryInteractablesState`] for story switches,
-//!   quest pickups, destructible fuse boxes, powered barriers, and cannon turrets;
-//! - [`crate::fast_travel_station::LevelTravelPortalSet`] &
-//!   [`crate::fast_travel_station::CampaignTravelCarryover`] for story-gated zone transitions and
-//!   player carryover snapshots;
-//! - [`crate::hud_movie::WorldDiscoveryHudState`], [`crate::hud_movie::EchoCallerHudState`],
-//!   [`crate::hud_movie::MissionFanfareHudState`], [`crate::hud_movie::HudBootupHudState`], and
-//!   [`crate::hud_movie::MissionTrackerState`] for native HUD presentation;
-//! - [`crate::overlay::BossIntroCardRuntime`] & [`crate::overlay::early_game_boss_intro_spec`] for
-//!   graphic-novel freeze-frame boss intro title cards;
-//! - [`crate::audio::DialogLineRequest`] for VO / ECHO dialogue queueing.
-//!
-//! ## Verification Status (`UNVERIFIED` host stand-ins)
-//!
-//! All spawn-relative NPC/enemy/boss/interactable offsets, health/shield pools, aggro/interaction
-//! radii, HUD display durations, and own-words stand-in captions/subtitles in this module are
-//! **`UNVERIFIED`** clean-room host stand-ins (AGENTS.md rules 1 and 7). Zero game-derived
-//! payloads, verbatim Gearbox dialogue lines, or invented binary offsets appear in this file.
+//! Opening Campaign Controller — Chapters 1–3 (`Glacial_P` -> `SouthernShelf_P` -> `Ice_P` ->
+//! `Sanctuary_P`) clean-room stand-in state machine. AI-assisted (Antigravity / Gemini 4 Neon).
+//! All offsets, pools, radii, timings, and own-words stand-in captions are **`UNVERIFIED`**
+//! host stand-ins (`AGENTS.md` rules 1 and 7); zero game payloads or verbatim dialogue appear here.
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -5788,6 +5757,7 @@ pub struct EarlyCampaignController {
     /// `Main_Sequence`), redundant hardcoded stand-in opening dialogs, fade timers, and stand-in
     /// `StoryKismetRunner` steps are suppressed (`Phase 4A`; **UNVERIFIED**).
     kismet_live_authority: bool,
+    suppressed_opening_vo_count: u64,
     next_dialog_line_id: u64,
     next_discovery_seq: u64,
     next_fanfare_seq: u64,
@@ -6076,6 +6046,7 @@ impl EarlyCampaignController {
             last_player_pos_uu: None,
             hostiles_delegated_to_world_director: false,
             kismet_live_authority: false,
+            suppressed_opening_vo_count: 0,
             next_dialog_line_id: 1,
             next_discovery_seq: 1,
             next_fanfare_seq: 1,
@@ -6940,9 +6911,9 @@ impl EarlyCampaignController {
             doors,
         );
 
-        // 3. Step stand-in Kismet story runner ONLY when live VM-native Kismet authority is inactive.
-        let signals = std::mem::take(&mut self.pending_kismet_signals);
+        // 3. Step stand-in Kismet only when live VM Kismet is inactive; retain capped fallback signals while suppressed.
         if !self.kismet_live_authority {
+            let signals = std::mem::take(&mut self.pending_kismet_signals);
             let kismet_cmds = self.kismet.step(dt, safe_player_pos, &signals);
             for cmd in kismet_cmds {
                 match cmd {
@@ -6955,6 +6926,9 @@ impl EarlyCampaignController {
                     _ => {}
                 }
             }
+        } else if self.pending_kismet_signals.len() > 64 {
+            let excess = self.pending_kismet_signals.len() - 64;
+            self.pending_kismet_signals.drain(..excess);
         }
 
         // 4. Proximity story beats (Chapter 1 follow Claptrap, boss intro triggers).
@@ -7603,6 +7577,10 @@ impl EarlyCampaignController {
     /// Returns `true` when live VM-native Kismet owns opening dialogs and camera fades (`Phase 4A`).
     pub fn kismet_live_authority(&self) -> bool {
         self.kismet_live_authority
+    }
+
+    pub fn take_suppressed_opening_vo_count(&mut self) -> u64 {
+        std::mem::take(&mut self.suppressed_opening_vo_count)
     }
 
     /// Returns the cooked 5.0 s fade-from-white overlay alpha (`1.0 -> 0.0` over `0..5.0 s` of
@@ -10524,12 +10502,11 @@ impl EarlyCampaignController {
         if let Some(ev) = explicit_vo_event
             && is_one_shot_ep1_opening_vo(ev)
         {
-            if !self.emitted_one_shot_vo_events.insert(ev) {
+            if self.kismet_live_authority && is_opening_vo_suppressed_by_live_kismet(ev) {
+                self.suppressed_opening_vo_count = self.suppressed_opening_vo_count.saturating_add(1);
                 return;
             }
-            // Phase 4A: when live VM-native Kismet has authority over cooked opening dialogs,
-            // suppress redundant hardcoded stand-in opening/arrival VO triggers (no double lines!).
-            if self.kismet_live_authority && is_opening_vo_suppressed_by_live_kismet(ev) {
+            if !self.emitted_one_shot_vo_events.insert(ev) {
                 return;
             }
         }
@@ -19901,5 +19878,38 @@ mod tests {
             end_count += f.world_sfx_events.iter().filter(|s| s.event_name == CLAPTRAP_RUN_END_SFX).count();
         }
         assert!(start_count <= 1 && end_count <= 1, "cooldown must throttle rapid start/stop spam (start={start_count}, end={end_count})");
+    }
+
+    #[test]
+    fn phase4a_suppressed_opening_vo_and_kismet_signals_survive_authority_release() {
+        let mut doors = DoorsState::empty();
+        let mut ctrl = EarlyCampaignController::for_map(
+            "Glacial_P",
+            [0.0, 0.0, 0.0],
+            CampaignSaveState::new_game_opening(),
+            LevelTravelPortalSet::empty(),
+        );
+        ctrl.set_kismet_live_authority(true);
+        ctrl.pending_kismet_signals
+            .push(StoryKismetSignal::RemoteEvent("SynthFallbackEv".to_string()));
+        let out_sup = ctrl.step(1.0 / 60.0, [0.0, 0.0, 0.0], 0.0, &mut doors);
+        assert!(out_sup.dialog_requests.is_empty());
+        assert!(!ctrl.emitted_one_shot_vo_events.contains(VO_EP1_INTRO_DIG));
+        assert_eq!(ctrl.pending_kismet_signals.len(), 1);
+        assert!(ctrl.take_suppressed_opening_vo_count() >= 1);
+
+        // Once live Kismet releases authority, neither the one-shot VO latch nor pending signals were lost.
+        ctrl.set_kismet_live_authority(false);
+        ctrl.queue_dialog_with_event(
+            "Claptrap",
+            "claptrap",
+            "Fallback dig line.",
+            DialogDelivery { is_echo: false, priority: 90, duration_sec: 2.0 },
+            Some(VO_EP1_INTRO_DIG),
+        );
+        assert!(ctrl.emitted_one_shot_vo_events.contains(VO_EP1_INTRO_DIG));
+        let out_rel = ctrl.step(1.0 / 60.0, [0.0, 0.0, 0.0], 0.0, &mut doors);
+        assert!(out_rel.dialog_requests.iter().any(|d| d.event_name.as_deref() == Some(VO_EP1_INTRO_DIG)));
+        assert!(ctrl.pending_kismet_signals.is_empty());
     }
 }

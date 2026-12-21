@@ -327,12 +327,12 @@ fn synthetic_play_world_and_drawer_consume_all_seven_live_kismet_channels() {
         }],
     };
     tick1.kismet_population_cmds = vec![
-        // Short 1-char token must NOT match unrelated dens.
+        // Short (< 3 char) and pure numeric tokens ("a", "ab", "01") must NOT match unrelated dens.
         KismetPopulationCommand {
             op_class: "WillowGame.WillowSeqAct_PopulationSpawn".to_string(),
             op_name: "PopSpawn_BadShort".to_string(),
             action: "Spawn".to_string(),
-            targets: vec!["a".to_string()],
+            targets: vec!["a".to_string(), "ab".to_string(), "01".to_string()],
             population_def: None,
         },
         // Exact token match spawns enemies inside WorldEncounterDirector!
@@ -345,6 +345,29 @@ fn synthetic_play_world_and_drawer_consume_all_seven_live_kismet_channels() {
         },
     ];
     tick1.kismet_door_cmds = vec![
+        // Unknown / empty actions must NEVER default to Open or increment door_cmds_applied.
+        KismetDoorCommand {
+            op_class: "WillowGame.WillowSeqAct_Door".to_string(),
+            op_name: "DoorNoop_Empty".to_string(),
+            action: "".to_string(),
+            targets: vec!["synth_gate".to_string()],
+            state: None,
+        },
+        KismetDoorCommand {
+            op_class: "WillowGame.WillowSeqAct_Door".to_string(),
+            op_name: "DoorNoop_Init".to_string(),
+            action: "Init".to_string(),
+            targets: vec!["synth_gate".to_string()],
+            state: Some("SetState".to_string()),
+        },
+        // Open while still locked must be refused cleanly without incrementing door_cmds_applied.
+        KismetDoorCommand {
+            op_class: "WillowGame.WillowSeqAct_Door".to_string(),
+            op_name: "DoorOpen_WhileLocked".to_string(),
+            action: "Open".to_string(),
+            targets: vec!["synth_gate".to_string()],
+            state: None,
+        },
         KismetDoorCommand {
             op_class: "WillowGame.WillowSeqAct_Door".to_string(),
             op_name: "DoorUnlock_0".to_string(),
@@ -357,6 +380,14 @@ fn synthetic_play_world_and_drawer_consume_all_seven_live_kismet_channels() {
             op_name: "DoorOpen_0".to_string(),
             action: "Open".to_string(),
             targets: vec!["SynthMap.InterpActor_Door_0".to_string()],
+            state: None,
+        },
+        // Redundant Open on an already-opening door must NOT overcount door_cmds_applied.
+        KismetDoorCommand {
+            op_class: "WillowGame.WillowSeqAct_Door".to_string(),
+            op_name: "DoorOpen_Redundant".to_string(),
+            action: "Open".to_string(),
+            targets: vec!["synth_gate".to_string()],
             state: None,
         },
     ];
@@ -396,13 +427,23 @@ fn synthetic_play_world_and_drawer_consume_all_seven_live_kismet_channels() {
         targets: vec!["Synth_Den_Alpha".to_string()],
         population_def: None,
     }];
-    tick2.kismet_door_cmds = vec![KismetDoorCommand {
-        op_class: "WillowGame.WillowSeqAct_Door".to_string(),
-        op_name: "DoorClose_0".to_string(),
-        action: "Close".to_string(),
-        targets: vec!["synth_gate".to_string()],
-        state: None,
-    }];
+    // Tick 2: Close door, then send unknown "Reset" action -> closed gate must stay closed!
+    tick2.kismet_door_cmds = vec![
+        KismetDoorCommand {
+            op_class: "WillowGame.WillowSeqAct_Door".to_string(),
+            op_name: "DoorClose_0".to_string(),
+            action: "Close".to_string(),
+            targets: vec!["synth_gate".to_string()],
+            state: None,
+        },
+        KismetDoorCommand {
+            op_class: "WillowGame.WillowSeqAct_Door".to_string(),
+            op_name: "DoorUnknown_Reset".to_string(),
+            action: "Reset".to_string(),
+            targets: vec!["synth_gate".to_string()],
+            state: None,
+        },
+    ];
 
     // Tick 3: ResetCount + Spawn re-enables and respawns den; Toggle re-opens closed door.
     let mut tick3 = GameplayStepReply::default();
@@ -514,7 +555,7 @@ fn synthetic_play_world_and_drawer_consume_all_seven_live_kismet_channels() {
     assert!((snap1.opening_fade_from_white_alpha - 0.65).abs() < 1e-4);
     assert_eq!(drawer.effective_camera_fade_rgba(), Some([51, 102, 204, 166]));
 
-    // Channel 3: Matinee presentation -> PlayWorld + PlayDrawer director camera & FOV.
+    // Channel 3: Matinee presentation -> PlayWorld + PlayDrawer director camera, FOV & one-shot AkEvents.
     let dir_cam = snap1
         .matinee_director_camera
         .as_ref()
@@ -525,6 +566,11 @@ fn synthetic_play_world_and_drawer_consume_all_seven_live_kismet_channels() {
     assert_eq!(sim.live_matinee_presentation().slomo_scale, Some(0.5));
     assert_eq!(sim.live_matinee_presentation().anim_controls.len(), 1);
     assert_eq!(sim.live_matinee_presentation().material_scalars.len(), 1);
+    assert_eq!(
+        drawer.last_bridged_matinee_ak_events(),
+        &["Ak_Play_Synth_Matinee_Sting".to_string()],
+        "one-shot Matinee AkEvent must be drained by PlayDrawer on tick 1"
+    );
 
     // Channel 4: Population Spawn -> WorldEncounterDirector spawned enemies (while short "a" did not).
     assert!(
@@ -561,6 +607,10 @@ fn synthetic_play_world_and_drawer_consume_all_seven_live_kismet_channels() {
     assert_eq!(sim.kismet_live_telemetry().dialogs_deduplicated, 1);
     assert_eq!(sim.kismet_live_telemetry().dialogs_dispatched, 2);
     assert_eq!(drawer.effective_camera_fade_rgba(), None);
+    assert!(
+        drawer.last_bridged_matinee_ak_events().is_empty(),
+        "one-shot Matinee AkEvent from tick 1 must NOT replay on tick 2"
+    );
     assert!(snap2.matinee_director_camera.is_none());
     assert_eq!(
         sim.world_encounters().unwrap().active_enemy_count(),
@@ -665,10 +715,10 @@ fn synthetic_kismet_non_finite_clamping_and_zero_double_fire_with_early_campaign
     .with_text_catalog(catalog)
     .with_gameplay_world(Box::new(ScriptedKismetGameplayStep::new(
         true,
-        vec![tick1, tick2],
+        vec![tick1],
     )));
 
-    let mut drawer = make_headless_drawer(Some(bridge));
+    let mut drawer = make_headless_drawer(Some(bridge.clone()));
 
     // Tick 1:
     let snap1 = sim.step(&[], FRAME_60).expect("tick 1");
@@ -676,6 +726,10 @@ fn synthetic_kismet_non_finite_clamping_and_zero_double_fire_with_early_campaign
 
     // 1. Live Kismet authority suppresses early_campaign's hardcoded stand-in fade & opening VO (ZERO double fire!).
     assert!(sim.kismet_live_authority());
+    assert!(
+        sim.kismet_live_telemetry().stand_in_dialogs_suppressed >= 1,
+        "stand-in opening VO suppression must be reflected in stand_in_dialogs_suppressed telemetry"
+    );
     assert_eq!(
         sim.early_campaign().unwrap().fade_from_white_alpha(),
         0.0,
@@ -709,11 +763,88 @@ fn synthetic_kismet_non_finite_clamping_and_zero_double_fire_with_early_campaign
     assert!(sim.live_matinee_presentation().color_scale.is_none());
     assert_eq!(sim.live_matinee_presentation().fade_alpha, Some(0.0));
 
-    // Tick 2: NaN alpha clamps to 0.0 -> drawer emits no fade overlay!
-    let snap2 = sim.step(&[], FRAME_60).expect("tick 2");
+    // 4. Replacing PlayWorld on the SAME ActionBridge + PlayDrawer (with gameplay == None and
+    //    old PlayWorld dropped AFTER replacement construction) MUST clear stale drawer fade!
+    let replacement = PlayWorld::new(
+        make_flat_floor_world(),
+        make_mover_at([0.0, 0.0, 90.0]),
+        None,
+        Rc::new(RefCell::new(PlayStats::default())),
+    )
+    .with_map_name("SynthMap_P")
+    .with_action_bridge(bridge.clone());
+    // Intentionally drop the old PlayWorld AFTER constructing replacement (matches `*sim = new_sim`).
+    drop(sim);
+    let mut sim_new = replacement;
+    let snap_replaced = sim_new.step(&[], FRAME_60).expect("replacement PlayWorld step");
+    drawer.snapshot(&snap_replaced);
+    assert_eq!(
+        drawer.effective_camera_fade_rgba(),
+        None,
+        "PlayDrawer fade must clear cleanly across PlayWorld/map replacement without a live GameplayWorld"
+    );
+
+    // 5. NaN alpha clamps to 0.0 on a fresh live PlayWorld -> drawer emits no fade overlay!
+    let mut sim2 = PlayWorld::new(
+        make_flat_floor_world(),
+        make_mover_at([0.0, 0.0, 90.0]),
+        None,
+        Rc::new(RefCell::new(PlayStats::default())),
+    )
+    .with_map_name("SynthMap_P")
+    .with_action_bridge(bridge)
+    .with_gameplay_world(Box::new(ScriptedKismetGameplayStep::new(true, vec![tick2])));
+    let snap2 = sim2.step(&[], FRAME_60).expect("tick 2");
     drawer.snapshot(&snap2);
     assert_eq!(snap2.opening_fade_from_white_alpha, 0.0);
     assert_eq!(drawer.effective_camera_fade_rgba(), None);
+}
+
+#[test]
+fn synthetic_early_campaign_retains_one_shot_vo_when_live_kismet_later_releases_authority() {
+    let mut ec = ow_host::early_campaign::EarlyCampaignController::for_map(
+        "Glacial_P",
+        [0.0, 0.0, 0.0],
+        ow_save::campaign::CampaignSaveState::default(),
+        ow_host::fast_travel_station::LevelTravelPortalSet::default(),
+    );
+    let mut doors = DoorsState::empty();
+
+    // While live Kismet owns authority, Glacial_P's stand-in opening VO is suppressed WITHOUT
+    // permanently locking it out in emitted_one_shot_vo_events.
+    ec.set_kismet_live_authority(true);
+    let out_suppressed = ec.step(1.0 / 60.0, [0.0, 0.0, 0.0], 0.0, &mut doors);
+    assert!(
+        !out_suppressed
+            .dialog_requests
+            .iter()
+            .any(|d| d.event_name.as_deref() == Some(VO_EP1_INTRO_DIG)),
+        "stand-in VO_EP1_INTRO_DIG must stay suppressed under live Kismet authority"
+    );
+    assert!(
+        ec.take_suppressed_opening_vo_count() >= 1,
+        "suppressed opening VO must be counted"
+    );
+
+    // If live Kismet later halts / releases authority, fallback opening fade and subsequent
+    // opening VO beats must NOT be locked out!
+    ec.set_kismet_live_authority(false);
+    assert!(
+        ec.fade_from_white_alpha() > 0.0,
+        "releasing kismet_live_authority during Act 1 must restore fallback fade_from_white_alpha"
+    );
+    let mut fallback_vo_fired = false;
+    for _ in 0..120 {
+        let out = ec.step(0.25, [0.0, 0.0, 0.0], 0.0, &mut doors);
+        if !out.dialog_requests.is_empty() {
+            fallback_vo_fired = true;
+            break;
+        }
+    }
+    assert!(
+        fallback_vo_fired,
+        "releasing kismet_live_authority must allow fallback opening VO to fire cleanly"
+    );
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -1399,6 +1530,17 @@ fn real_install_live_kismet_play_world_glacial_shelf_sanctuary_e2e() {
                         if short_id_vo_hits == 0 {
                             failures.push(
                                 "Glacial_P ClaptrapIntro: expected >= 1 live dialog ShortId resolved in real WwiseVoCatalog"
+                                    .to_string(),
+                            );
+                        }
+                        if vo_bus_dispatched == 0 {
+                            failures.push(
+                                "Glacial_P ClaptrapIntro: expected vo_bus_dispatched > 0".to_string(),
+                            );
+                        }
+                        if tel.stand_in_dialogs_suppressed == 0 {
+                            failures.push(
+                                "Glacial_P ClaptrapIntro: expected stand_in_dialogs_suppressed >= 1"
                                     .to_string(),
                             );
                         }

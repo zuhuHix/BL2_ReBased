@@ -726,7 +726,7 @@ fn resolve_kismet_dialog_speaker(cmd: &ow_mission::kismet::KismetDialogCommand) 
     }
 }
 
-fn parse_kismet_door_action(cmd: &ow_mission::kismet::KismetDoorCommand) -> KismetDoorOp {
+fn parse_kismet_door_action(cmd: &ow_mission::kismet::KismetDoorCommand) -> Option<KismetDoorOp> {
     let action = cmd.action.trim().to_ascii_lowercase();
     let state = cmd
         .state
@@ -739,15 +739,17 @@ fn parse_kismet_door_action(cmd: &ow_mission::kismet::KismetDoorCommand) -> Kism
         format!("{action} {state}")
     };
     if combined.contains("unlock") {
-        KismetDoorOp::Unlock
+        Some(KismetDoorOp::Unlock)
     } else if combined.contains("lock") {
-        KismetDoorOp::Lock
+        Some(KismetDoorOp::Lock)
     } else if combined.contains("toggle") {
-        KismetDoorOp::Toggle
+        Some(KismetDoorOp::Toggle)
     } else if combined.contains("close") || combined.contains("shut") {
-        KismetDoorOp::Close
+        Some(KismetDoorOp::Close)
+    } else if combined.contains("open") {
+        Some(KismetDoorOp::Open)
     } else {
-        KismetDoorOp::Open
+        None
     }
 }
 
@@ -801,7 +803,7 @@ static WAVE5_BRIDGE_CHANNELS: std::sync::OnceLock<
 static WAVE5_OPTIONS_REV_SEQ: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(2);
 
-fn wave5_bridge_key(bridge: &ActionBridge) -> usize {
+pub(super) fn wave5_bridge_key(bridge: &ActionBridge) -> usize {
     std::sync::Arc::as_ptr(&bridge.pending_user_options) as usize
 }
 
@@ -863,6 +865,15 @@ fn publish_kismet_presentation(bridge: &ActionBridge, mut update: KismetPresenta
             update.matinee_ak_events.truncate(MAX_KISMET_MATINEE_ITEMS);
             entry.kismet_presentation = Some(update);
         }
+    }
+}
+
+fn clear_kismet_presentation(bridge: &ActionBridge) {
+    let key = wave5_bridge_key(bridge);
+    let map = WAVE5_BRIDGE_CHANNELS.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        guard.entry(key).or_default().kismet_presentation =
+            Some(KismetPresentationBridgeUpdate::default());
     }
 }
 
@@ -1512,6 +1523,9 @@ pub struct PlayWorld {
     /// True when `world_sync` has a live non-halted VM `KismetRuntime` executing `Main_Sequence`,
     /// suppressing redundant hardcoded stand-in opening dialogs and fades (`Phase 4A`; **UNVERIFIED**).
     kismet_live_authority: bool,
+    /// True until this `PlayWorld` has published a clearing `KismetPresentationBridgeUpdate`
+    /// when stepping without a live `GameplayWorld` (prevents stale `PlayDrawer` fade across swaps).
+    kismet_bridge_needs_clear: bool,
     /// Bounded live VM-native Kismet + Matinee consumption telemetry (`Phase 4A`; **UNVERIFIED**).
     kismet_live_telemetry: KismetLiveTelemetry,
     /// Active sanitized live `SeqAct_CameraFade` state from `GameplayStepReply` (`Phase 4A`; **UNVERIFIED**).
@@ -2120,6 +2134,7 @@ impl PlayWorld {
             turn_in_hud_bootup_override: None,
             turn_in_hud_bootup_seq: 900_000,
             kismet_live_authority: false,
+            kismet_bridge_needs_clear: true,
             kismet_live_telemetry: KismetLiveTelemetry::default(),
             live_kismet_camera_fade: None,
             live_matinee_presentation: crate::world::matinee::MatineePresentationFrame::default(),
@@ -2182,6 +2197,10 @@ impl PlayWorld {
                 self.set_status_toast(toast.clone());
             }
             self.map_label = clean;
+            self.kismet_bridge_needs_clear = true;
+            if let Some(bridge) = self.action_bridge.as_ref() {
+                clear_kismet_presentation(bridge);
+            }
         }
         self
     }
@@ -2847,7 +2866,14 @@ impl PlayWorld {
             .step(ec_dt, player_feet, player_yaw_rad, &mut self.doors);
         self.boss_intro_freeze_active =
             frame_out.boss_intro_card.is_some() || frame_out.freeze_frame_alpha > 0.5;
-        if let Some(ec) = self.early_campaign.as_ref() {
+        if let Some(ec) = self.early_campaign.as_mut() {
+            let suppressed = ec.take_suppressed_opening_vo_count();
+            if suppressed > 0 {
+                self.kismet_live_telemetry.stand_in_dialogs_suppressed = self
+                    .kismet_live_telemetry
+                    .stand_in_dialogs_suppressed
+                    .saturating_add(suppressed);
+            }
             self.saved_campaign_state = Some(ec.save_state().clone());
         }
         if frame_out.grant_starter_pistol && !*starter_pistol_granted_this_step {
@@ -8203,6 +8229,8 @@ impl PlayWorld {
         if self.user_options_fov_override {
             let _ = publish_wave5_user_options(&bridge, self.user_options);
         }
+        clear_kismet_presentation(&bridge);
+        self.kismet_bridge_needs_clear = true;
         self.action_bridge = Some(bridge);
         self
     }
@@ -8272,6 +8300,10 @@ impl PlayWorld {
         self.recent_kismet_ai_cmds.clear();
         self.recent_kismet_mission_cmds.clear();
         self.set_kismet_live_authority_internal(initial_kismet_active);
+        self.kismet_bridge_needs_clear = true;
+        if let Some(bridge) = self.action_bridge.as_ref() {
+            clear_kismet_presentation(bridge);
+        }
         {
             let mut stats = self.stats.borrow_mut();
             stats.world = Some(WorldStats { last: initial_frame, ..WorldStats::default() });
@@ -8345,6 +8377,15 @@ impl PlayWorld {
 
         if reply.world_frame.halted.is_some() {
             self.set_kismet_live_authority_internal(false);
+            self.live_kismet_camera_fade = None;
+            self.live_matinee_director_camera = None;
+            self.live_matinee_presentation =
+                crate::world::matinee::MatineePresentationFrame::default();
+            if let Some(bridge) = self.action_bridge.as_ref() {
+                clear_kismet_presentation(bridge);
+                self.kismet_bridge_needs_clear = false;
+            }
+            return;
         } else {
             let reply_has_live_kismet = diag.sequences_indexed > 0
                 || diag.ops_indexed > 0
@@ -8541,9 +8582,18 @@ impl PlayWorld {
             }
         }
         self.live_matinee_director_camera = clean_matinee.director_camera.clone();
+        let suppress_fade = self.script.is_some() || self.fly.is_some();
         let bridge_update = KismetPresentationBridgeUpdate {
-            camera_fade: self.live_kismet_camera_fade.clone(),
-            matinee_fade_alpha: clean_matinee.fade_alpha,
+            camera_fade: if suppress_fade {
+                None
+            } else {
+                self.live_kismet_camera_fade.clone()
+            },
+            matinee_fade_alpha: if suppress_fade {
+                None
+            } else {
+                clean_matinee.fade_alpha
+            },
             matinee_color_scale: clean_matinee.color_scale,
             matinee_slomo_scale: clean_matinee.slomo_scale,
             matinee_ak_events: matinee_ak_names,
@@ -8551,6 +8601,7 @@ impl PlayWorld {
         self.live_matinee_presentation = clean_matinee;
         if let Some(bridge) = self.action_bridge.as_ref() {
             publish_kismet_presentation(bridge, bridge_update);
+            self.kismet_bridge_needs_clear = true;
         }
 
         // 4. Live `KismetPopulationCommand`s -> `WorldEncounterDirector`.
@@ -8600,7 +8651,9 @@ impl PlayWorld {
             if self.doors.is_empty() || cmd.targets.is_empty() {
                 continue;
             }
-            let op = parse_kismet_door_action(cmd);
+            let Some(op) = parse_kismet_door_action(cmd) else {
+                continue;
+            };
             let mut matched_indices: Vec<usize> = Vec::new();
             for (idx, door) in self.doors.doors().iter().enumerate() {
                 if cmd
@@ -8620,33 +8673,39 @@ impl PlayWorld {
                     KismetDoorOp::Open => {
                         if let Some(cue) = self.doors.set_open_index(idx, true) {
                             frame_door_audio_cues.push(cue);
+                            applied_any = true;
                         }
-                        applied_any = true;
                     }
                     KismetDoorOp::Close => {
                         if let Some(cue) = self.doors.set_open_index(idx, false) {
                             frame_door_audio_cues.push(cue);
+                            applied_any = true;
                         }
-                        applied_any = true;
                     }
                     KismetDoorOp::Toggle => {
                         if let Some(cue) = self.doors.toggle_index(idx) {
                             frame_door_audio_cues.push(cue);
+                            applied_any = true;
                         }
-                        applied_any = true;
                     }
                     KismetDoorOp::Unlock => {
                         if let Some(door) = self.doors.doors_mut().get_mut(idx) {
+                            let was_locked = door.is_locked();
                             door.lock_state = crate::doors::DoorLockState::Unlocked;
-                            applied_any = true;
+                            if was_locked {
+                                applied_any = true;
+                            }
                         }
                     }
                     KismetDoorOp::Lock => {
                         if let Some(door) = self.doors.doors_mut().get_mut(idx) {
+                            let was_unlocked = !door.is_locked();
                             door.lock_state = crate::doors::DoorLockState::LockedByStory {
                                 reason: "Locked".to_string(),
                             };
-                            applied_any = true;
+                            if was_unlocked {
+                                applied_any = true;
+                            }
                         }
                     }
                 }
@@ -11829,6 +11888,12 @@ impl Simulation for PlayWorld {
                     self.last_ui = reply.ui;
                 }
             } else {
+                if self.kismet_bridge_needs_clear {
+                    if let Some(bridge) = self.action_bridge.as_ref() {
+                        clear_kismet_presentation(bridge);
+                    }
+                    self.kismet_bridge_needs_clear = false;
+                }
                 if let Some(world) = self.loaded.as_mut() {
                     let frame = world.tick(DEFAULT_STEP_SECONDS);
                     if let Some(w) = self.stats.borrow_mut().world.as_mut() {
@@ -13821,6 +13886,12 @@ impl Simulation for PlayWorld {
             story_world_sfx_events.extend(self.pending_world_sfx_events.drain(..));
         }
         let loot_pickups_3d = self.loot.pickup_3d_visuals();
+        if self.gameplay.is_none() && self.kismet_bridge_needs_clear {
+            if let Some(bridge) = self.action_bridge.as_ref() {
+                clear_kismet_presentation(bridge);
+            }
+            self.kismet_bridge_needs_clear = false;
+        }
         let opening_fade_from_white_alpha = if self.script.is_none() && self.fly.is_none() {
             if self.kismet_live_authority {
                 self.live_kismet_camera_fade

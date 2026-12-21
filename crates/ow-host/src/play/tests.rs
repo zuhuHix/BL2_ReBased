@@ -10153,10 +10153,25 @@ fn phase4a_halted_gameplay_world_releases_kismet_live_authority() {
     use crate::down::{DownConfig, DownConstraints, DownPhase};
     use crate::play::world_sync::{GameplayStep, GameplayStepReply, GameplayStepRequest};
     use crate::sim::{HudSnapshot, UiSnapshot};
+    use crate::world::matinee::{DirectorCameraState, MatineePresentationFrame};
     use crate::world::{Halt, WorldFrame};
+    use ow_mission::kismet::{
+        KismetAiCommand, KismetCameraFadeState, KismetDialogCommand, KismetDoorCommand,
+        KismetMissionCommand, KismetPopulationCommand,
+    };
+
+    let mut cam_space = ow_object::heap::ObjectSpace::new();
+    let cam_cls = cam_space
+        .classes
+        .define("Engine.CameraActor", None, Vec::new())
+        .unwrap();
+    let cam_ref = cam_space
+        .alloc(cam_cls, "HaltTestCam", None, ow_object::heap::Origin::Runtime)
+        .unwrap();
 
     struct HaltingStep {
         tick: u64,
+        cam_ref: ow_object::ids::ObjRef,
     }
     impl GameplayStep for HaltingStep {
         fn initial_frame(&self) -> WorldFrame {
@@ -10181,29 +10196,149 @@ fn phase4a_halted_gameplay_world_releases_kismet_live_authority() {
             self.tick += 1;
             let mut rep = GameplayStepReply::default();
             rep.world_frame.ticks = self.tick;
-            if self.tick >= 2 {
+            if self.tick == 1 {
+                rep.kismet_camera_fade = Some(KismetCameraFadeState {
+                    alpha: 0.75,
+                    from_alpha: 0.0,
+                    to_alpha: 0.75,
+                    color: [1.0, 0.5, 0.25],
+                    duration_sec: 1.0,
+                    elapsed_sec: 0.5,
+                    hold_when_finished: true,
+                    fade_audio: false,
+                });
+                rep.matinee_presentation = MatineePresentationFrame {
+                    fade_alpha: Some(0.4),
+                    director_camera: Some(DirectorCameraState {
+                        view_target: self.cam_ref,
+                        camera_group: "LiveCam".to_string(),
+                        transition_time: 0.0,
+                        location: [10.0, 20.0, 30.0],
+                        rotation: Rotator::new(0, 0, 0),
+                        fov_angle_deg: Some(70.0),
+                        fade_alpha: Some(0.4),
+                        color_scale: None,
+                    }),
+                    ..MatineePresentationFrame::default()
+                };
+            } else {
                 rep.world_frame.halted = Some(Halt {
                     tick: self.tick,
                     message: "synthetic halt".to_string(),
                     not_yet: true,
                     partial_writes: false,
                 });
+                // Non-empty channels attached to a halted reply MUST be ignored completely!
+                rep.kismet_dialogs.push(KismetDialogCommand {
+                    ak_event_id: Some(0xDEAD_BEEF),
+                    event_name: "Ak_Halted_Should_Not_Fire".to_string(),
+                    speaker_hint: Some("DialogName_Claptrap".to_string()),
+                    is_echo: false,
+                    output_delay_sec: 0.0,
+                    group_path: None,
+                    tag_path: Some("Halted.Tag".to_string()),
+                });
+                rep.kismet_camera_fade = Some(KismetCameraFadeState {
+                    alpha: 1.0,
+                    from_alpha: 1.0,
+                    to_alpha: 1.0,
+                    color: [1.0, 0.0, 0.0],
+                    duration_sec: 1.0,
+                    elapsed_sec: 0.0,
+                    hold_when_finished: true,
+                    fade_audio: false,
+                });
+                rep.matinee_presentation = MatineePresentationFrame {
+                    fade_alpha: Some(0.9),
+                    director_camera: Some(DirectorCameraState {
+                        view_target: self.cam_ref,
+                        camera_group: "HaltedCam".to_string(),
+                        transition_time: 0.0,
+                        location: [99.0, 99.0, 99.0],
+                        rotation: Rotator::new(0, 0, 0),
+                        fov_angle_deg: Some(50.0),
+                        fade_alpha: Some(0.9),
+                        color_scale: None,
+                    }),
+                    ..MatineePresentationFrame::default()
+                };
+                rep.kismet_population_cmds.push(KismetPopulationCommand {
+                    op_class: "WillowGame.WillowSeqAct_PopulationSpawn".to_string(),
+                    op_name: "HaltedPop".to_string(),
+                    action: "Spawn".to_string(),
+                    targets: vec!["Synth_Den_Alpha".to_string()],
+                    population_def: None,
+                });
+                rep.kismet_door_cmds.push(KismetDoorCommand {
+                    op_class: "WillowGame.WillowSeqAct_Door".to_string(),
+                    op_name: "HaltedDoor".to_string(),
+                    action: "Open".to_string(),
+                    targets: vec!["synth_gate".to_string()],
+                    state: None,
+                });
+                rep.kismet_ai_cmds.push(KismetAiCommand {
+                    op_class: "WillowGame.WillowSeqAct_AIScriptedMove".to_string(),
+                    op_name: "HaltedAi".to_string(),
+                    action: "Move".to_string(),
+                    targets: vec!["Actor_0".to_string()],
+                    destinations: Vec::new(),
+                    look_at: None,
+                    behavior_class: None,
+                });
+                rep.kismet_mission_cmds.push(KismetMissionCommand {
+                    op_class: "WillowGame.WillowSeqAct_UpdateMission".to_string(),
+                    op_name: "HaltedMission".to_string(),
+                    action: "Update".to_string(),
+                    mission_path: Some("M_Halted".to_string()),
+                    objective_name: None,
+                    event_name: None,
+                });
             }
             rep
         }
     }
 
+    let bridge = ActionBridge::default();
     let stats = Rc::new(RefCell::new(PlayStats::default()));
     let mut sim = PlayWorld::new(world(), pawn(), None, stats)
         .with_map_name("Glacial_P")
-        .with_gameplay_world(Box::new(HaltingStep { tick: 0 }));
+        .with_action_bridge(bridge.clone())
+        .with_gameplay_world(Box::new(HaltingStep { tick: 0, cam_ref }));
+    let mut drawer =
+        PlayDrawer::new_headless(Rc::new(RefCell::new(PlayDrawReport::default())))
+            .with_action_bridge(bridge);
 
     assert!(sim.kismet_live_authority());
-    let _snap1 = sim.step(&[], FRAME_60).expect("tick 1");
+    let snap1 = sim.step(&[], FRAME_60).expect("tick 1");
+    drawer.snapshot(&snap1);
     assert!(sim.kismet_live_authority());
-    let _snap2 = sim.step(&[], FRAME_60).expect("tick 2");
+    assert!(sim.live_kismet_camera_fade().is_some());
+    assert!(snap1.matinee_director_camera.is_some());
+    assert_eq!(drawer.effective_camera_fade_rgba(), Some([255, 128, 64, 191]));
+
+    let snap2 = sim.step(&[], FRAME_60).expect("tick 2");
+    drawer.snapshot(&snap2);
     assert!(
         !sim.kismet_live_authority(),
         "halted GameplayWorld must cleanly release kismet_live_authority"
+    );
+    assert!(sim.live_kismet_camera_fade().is_none());
+    assert!(sim.live_matinee_presentation().director_camera.is_none());
+    assert!(snap2.matinee_director_camera.is_none());
+    assert!(
+        !snap2
+            .story_dialog_requests
+            .iter()
+            .any(|d| d.ak_event_id == Some(0xDEAD_BEEF)),
+        "halted reply dialogs must NOT fire"
+    );
+    assert_eq!(sim.kismet_live_telemetry().dialogs_received, 0);
+    assert_eq!(sim.kismet_live_telemetry().population_cmds_received, 0);
+    assert_eq!(sim.kismet_live_telemetry().door_cmds_received, 0);
+    assert_eq!(sim.kismet_live_telemetry().ai_cmds_received, 0);
+    assert_eq!(sim.kismet_live_telemetry().mission_cmds_received, 0);
+    assert!(
+        drawer.kismet_camera_fade().is_none(),
+        "halted reply must clear bridged PlayDrawer Kismet camera fade"
     );
 }

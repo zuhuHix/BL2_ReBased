@@ -3975,16 +3975,20 @@ impl PlayWorld {
                 continue;
             };
 
-            // Collect normalized full-path and leaf target tokens (strictly rejecting empty or
-            // single-character tokens so short names can never wildcard-match unrelated dens).
+            // Collect normalized full-path and leaf target tokens (strictly rejecting tokens
+            // shorter than 3 chars or pure numeric tokens like "01"/"02" so generic suffixes
+            // never wildcard-match unrelated dens).
             let mut tokens: Vec<String> = Vec::new();
+            let is_safe_token = |s: &str| {
+                s.len() >= 3 && !s.bytes().all(|b| b.is_ascii_digit())
+            };
             let push_token = |raw: &str, out: &mut Vec<String>| {
                 let trimmed = raw.trim();
-                if trimmed.len() >= 2 && !out.iter().any(|t| t.eq_ignore_ascii_case(trimmed)) {
+                if is_safe_token(trimmed) && !out.iter().any(|t| t.eq_ignore_ascii_case(trimmed)) {
                     out.push(trimmed.to_string());
                 }
                 if let Some(leaf) = trimmed.rsplit(['.', ':']).next()
-                    && leaf.len() >= 2
+                    && is_safe_token(leaf)
                     && !leaf.eq_ignore_ascii_case(trimmed)
                     && !out.iter().any(|t| t.eq_ignore_ascii_case(leaf))
                 {
@@ -4038,6 +4042,28 @@ impl PlayWorld {
             }
         }
         if any_changed {
+            // Immediately clear stale target/boss health bar references if Kismet despawned them.
+            if let Some(id) = self.last_damaged_enemy_id
+                && !self.last_damaged_enemy_is_range
+                && !self
+                    .world_encounters
+                    .as_ref()
+                    .and_then(|d| d.enemy(id))
+                    .is_some_and(|e| e.is_alive())
+            {
+                self.last_damaged_enemy_id = None;
+                self.last_damaged_enemy_linger_sec = 0.0;
+            }
+            if let Some(id) = self.last_damaged_boss_id
+                && !self
+                    .world_encounters
+                    .as_ref()
+                    .and_then(|d| d.enemy(id))
+                    .is_some_and(|e| e.is_alive())
+            {
+                self.last_damaged_boss_id = None;
+                self.last_damaged_boss_linger_sec = 0.0;
+            }
             self.sync_world_encounters_snapshots_and_registry();
         }
     }

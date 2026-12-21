@@ -632,6 +632,10 @@ pub struct PlayDrawer {
     /// Standalone live Matinee `InterpTrackFade` alpha (`[0.0, 1.0]`) bridged when no
     /// `InterpTrackDirector` camera cut is active (`Phase 4A`, **UNVERIFIED**).
     pub(super) live_matinee_fade_alpha: Option<f32>,
+    /// Last `ActionBridge` identity seen by `PlayDrawer::snapshot` (clears stale Kismet fade on swap).
+    pub(super) last_kismet_bridge_key: Option<usize>,
+    /// One-shot live Matinee `AkEvent` names consumed on the most recent `PlayDrawer::snapshot` call.
+    pub(super) last_bridged_matinee_ak_events: Vec<String>,
     /// Active graphic-novel freeze-frame boss intro splash card from `Snapshot::boss_intro_card`.
     pub(super) boss_intro_card: Option<crate::overlay::BossIntroCardView>,
     /// Native `p1.WorldDiscovery` state from `Snapshot::world_discovery`.
@@ -898,6 +902,8 @@ impl PlayDrawer {
             opening_fade_from_white_alpha: 0.0,
             kismet_camera_fade: None,
             live_matinee_fade_alpha: None,
+            last_kismet_bridge_key: None,
+            last_bridged_matinee_ak_events: Vec::new(),
             boss_intro_card: None,
             world_discovery: None,
             world_discovery_timer: None,
@@ -1249,6 +1255,11 @@ impl PlayDrawer {
     /// Borrows the active live Kismet `SeqAct_CameraFade` overlay state, if any (`Phase 4A`).
     pub fn kismet_camera_fade(&self) -> Option<&ow_mission::kismet::KismetCameraFadeState> {
         self.kismet_camera_fade.as_ref()
+    }
+
+    /// Borrows the one-shot live Matinee `AkEvent` names drained during the latest `snapshot` call (`Phase 4A`).
+    pub fn last_bridged_matinee_ak_events(&self) -> &[String] {
+        &self.last_bridged_matinee_ak_events
     }
 
     /// Returns the active fullscreen camera fade overlay `[r, g, b, a]` prioritizing live Kismet
@@ -2039,6 +2050,10 @@ impl PlayDrawer {
     /// Connects the shared [`ActionBridge`] so [`PlayDrawer::window_event`] routes Inventory mouse hover,
     /// clicks, drag-and-drop, wheel scroll, and Inspect orbit/zoom back to [`PlayWorld`] (lane P5).
     pub fn with_action_bridge(mut self, bridge: ActionBridge) -> PlayDrawer {
+        self.kismet_camera_fade = None;
+        self.live_matinee_fade_alpha = None;
+        self.last_bridged_matinee_ak_events.clear();
+        self.last_kismet_bridge_key = Some(wave5_bridge_key(&bridge));
         self.action_bridge = Some(bridge);
         self
     }
@@ -4811,12 +4826,19 @@ impl Drawer for PlayDrawer {
             }
         }
         self.set_matinee_director_camera(snapshot.matinee_director_camera.clone());
+        let current_bridge_key = self.action_bridge.as_ref().map(wave5_bridge_key);
+        if current_bridge_key != self.last_kismet_bridge_key {
+            self.kismet_camera_fade = None;
+            self.live_matinee_fade_alpha = None;
+            self.last_kismet_bridge_key = current_bridge_key;
+        }
         let mut bridged_matinee_ak_events: Vec<String> = Vec::new();
         if let Some(kismet_pres) = self.action_bridge.as_ref().and_then(take_kismet_presentation) {
             self.set_kismet_camera_fade(kismet_pres.camera_fade);
             self.live_matinee_fade_alpha = kismet_pres.matinee_fade_alpha.map(sanitize_unit_f32);
             bridged_matinee_ak_events = kismet_pres.matinee_ak_events;
         }
+        self.last_bridged_matinee_ak_events = bridged_matinee_ak_events.clone();
         self.title_card_fov_deg = None;
         if let Some(mut view) = snapshot.view {
             if !view.fly {
