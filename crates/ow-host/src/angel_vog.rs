@@ -255,6 +255,13 @@ pub struct AngelVogState {
     opacity: f32,
     fade_time_sec: f32,
     phase_sec: f32,
+    /// Smoothed live voice RMS (`0.0..=1.0`) driving dynamic `Tex_StaticAngelMonitor` flipbook
+    /// cadence & hologram responsiveness when no live Bink 2 decoder frame is attached.
+    voice_rms: f32,
+    /// Accumulated flipbook cursor phase advanced dynamically by [`Self::advance_with_voice_rms`].
+    flipbook_phase: f32,
+    /// `true` once [`Self::advance_with_voice_rms`] has driven this call.
+    rms_driven: bool,
     material: VogMaterialParams,
     particle: VogScreenParticleSpec,
     angel_portraits: Option<VogDialogPortraitTable>,
@@ -274,6 +281,7 @@ impl std::fmt::Debug for AngelVogState {
             .field("active_movie", &self.active_movie)
             .field("desired_visible", &self.desired_visible)
             .field("opacity", &self.opacity)
+            .field("voice_rms", &self.voice_rms)
             .field("has_live_video_frame", &self.live_video_frame.is_some())
             .field("has_bink_player", &self.bink_player.is_some())
             .finish()
@@ -290,6 +298,9 @@ impl Clone for AngelVogState {
             opacity: self.opacity,
             fade_time_sec: self.fade_time_sec,
             phase_sec: self.phase_sec,
+            voice_rms: self.voice_rms,
+            flipbook_phase: self.flipbook_phase,
+            rms_driven: self.rms_driven,
             material: self.material.clone(),
             particle: self.particle.clone(),
             angel_portraits: self.angel_portraits.clone(),
@@ -327,6 +338,9 @@ impl AngelVogState {
             opacity: 0.0,
             fade_time_sec: DEFAULT_ECHO_PSC_FADE_TIME_SEC,
             phase_sec: 0.0,
+            voice_rms: 0.0,
+            flipbook_phase: 0.0,
+            rms_driven: false,
             material: VogMaterialParams::default(),
             particle: VogScreenParticleSpec::default(),
             angel_portraits: None,
@@ -522,6 +536,9 @@ impl AngelVogState {
         self.desired_visible = false;
         self.opacity = 0.0;
         self.phase_sec = 0.0;
+        self.voice_rms = 0.0;
+        self.flipbook_phase = 0.0;
+        self.rms_driven = false;
         self.live_video_frame = None;
     }
 
@@ -567,6 +584,88 @@ impl AngelVogState {
             self.active_caller = None;
             self.active_emote = None;
             self.active_movie = None;
+            self.voice_rms = 0.0;
+            self.flipbook_phase = 0.0;
+            self.rms_driven = false;
+        }
+    }
+
+    /// Canonical single-call advance integrating live Wwise dialogue voice RMS (`0.0..=1.0`):
+    /// advances fade-in/out and shader phase via [`Self::tick`] while dynamically modulating the
+    /// 6-frame `Tex_StaticAngelMonitor` flipbook cadence by live speech amplitude when no live
+    /// Bink 2 video frame is attached (**UNVERIFIED**).
+    pub fn advance_with_voice_rms(&mut self, dt_sec: f32, voice_rms: f32) {
+        self.tick(dt_sec);
+        if !dt_sec.is_finite() || dt_sec <= 0.0 {
+            return;
+        }
+        if !self.desired_visible && self.opacity <= 0.0 {
+            return;
+        }
+        let target_rms = if voice_rms.is_finite() {
+            voice_rms.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let step = dt_sec.min(MAX_PHASE_STEP_SEC);
+        let tau = if target_rms >= self.voice_rms { 0.04 } else { 0.14 };
+        let alpha = (step / (step + tau)).clamp(0.0, 1.0);
+        self.voice_rms = (self.voice_rms + (target_rms - self.voice_rms) * alpha).clamp(0.0, 1.0);
+        // Gentle idle head motion (~1.2 frames/s) accelerating expressively up to ~8.5 frames/s
+        // during active speech syllables so Angel visibly speaks on Bink 2 fallback installs.
+        let rate_fps = 1.2 + 7.3 * self.voice_rms;
+        self.flipbook_phase = (self.flipbook_phase + step * rate_fps).rem_euclid(6000.0);
+        self.rms_driven = true;
+    }
+
+    /// Uploads a live RGB24 video frame (`width * height * 3` bytes, sRGB) from a Bink 2 / video
+    /// decoder bridge, expanding cleanly to opaque RGBA8 via [`Self::push_video_frame`].
+    pub fn push_rgb_video_frame(&mut self, width: u32, height: u32, rgb: &[u8]) -> bool {
+        if width == 0
+            || height == 0
+            || width > MAX_VIDEO_FRAME_DIM
+            || height > MAX_VIDEO_FRAME_DIM
+        {
+            return false;
+        }
+        let Some(pixels) = (width as usize).checked_mul(height as usize) else {
+            return false;
+        };
+        let Some(expected_rgb) = pixels.checked_mul(3) else {
+            return false;
+        };
+        if rgb.len() != expected_rgb {
+            return false;
+        }
+        let mut rgba = Vec::with_capacity(pixels * 4);
+        for px in rgb.chunks_exact(3) {
+            rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+        }
+        self.push_video_frame(width, height, rgba)
+    }
+
+    /// Returns the current smoothed live voice RMS (`0.0..=1.0`).
+    pub fn voice_rms(&self) -> f32 {
+        sanitize_unit(self.voice_rms, 0.0)
+    }
+
+    /// Returns `true` when the hologram is visible and currently animating the cooked
+    /// `Tex_StaticAngelMonitor` flipbook fallback (no live Bink video frame attached).
+    pub fn is_using_flipbook_fallback(&self) -> bool {
+        self.is_visible() && !self.has_live_video_frame()
+    }
+
+    /// Evaluates the active flipbook cursor in `0.0..frame_count` for `Tex_StaticAngelMonitor`,
+    /// using RMS-driven speech cadence when [`Self::advance_with_voice_rms`] is driving this state
+    /// and falling back cleanly to `flipbook_frame_cursor(phase_sec, frame_count)` otherwise.
+    pub fn flipbook_frame_pos(&self, frame_count: u32) -> f32 {
+        if frame_count <= 1 {
+            return 0.0;
+        }
+        if self.rms_driven && self.flipbook_phase.is_finite() {
+            self.flipbook_phase.max(0.0).rem_euclid(frame_count as f32)
+        } else {
+            flipbook_frame_cursor(self.phase_sec(), frame_count)
         }
     }
 
@@ -690,7 +789,8 @@ impl AngelVogState {
         let slow = sin_f64(t * 7.3);
         let fast = sin_f64(t * 31.7 + 0.6);
         let transition_boost = 1.0 - (f64::from(self.opacity()) * 2.0 - 1.0).abs();
-        let raw = 0.97 + 0.025 * slow + (0.015 + 0.06 * transition_boost) * fast;
+        let voice_boost = f64::from(self.voice_rms()) * 0.03;
+        let raw = 0.97 + voice_boost + 0.025 * slow + (0.015 + 0.06 * transition_boost) * fast;
         (raw as f32).clamp(0.82, 1.05)
     }
 
@@ -2224,7 +2324,7 @@ impl AngelVogPass {
             (1.0_f32, 0.0_f32)
         } else {
             let count = self.fallback_frame_count.max(1);
-            (count as f32, flipbook_frame_cursor(state.phase_sec(), count))
+            (count as f32, state.flipbook_frame_pos(count))
         };
         let uniforms = pack_uniforms([
             [

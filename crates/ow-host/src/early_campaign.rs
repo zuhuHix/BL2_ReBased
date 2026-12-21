@@ -379,6 +379,17 @@ const FRONT_DOOR_RENDEZVOUS_RANGE_UU: f64 = 600.0;
 pub const EYE_RIP_CUTSCENE_DURATION_SEC: f32 = 12.0;
 /// Cooked `ToggleEyeOff` event timestamp inside `InterpData_11` (`8.20 s`; **UNVERIFIED**).
 pub const EYE_RIP_TOGGLE_EYE_OFF_SEC: f32 = 8.20;
+/// Committed final Claptrap world pose at the end of `Glacial_Dynamic.upk` `InterpData_11`
+/// (`t >= 10.5 s` visibility handoff from Matinee Claptrap back to live gameplay `"claptrap"`; **UNVERIFIED**).
+pub const EYE_RIP_CLAPTRAP_FINAL_POS_UU: [f32; 3] = [28_487.0, 18_666.0, 7_458.0];
+/// Recommended upward floor-probe distance (uu) for Claptrap indoors (`FrontDoor` / `ShelterStage` /
+/// courtyard doors) so he never snaps up onto doorway lintels (**UNVERIFIED**).
+pub const CLAPTRAP_INDOOR_FLOOR_PROBE_UP_UU: f64 = 32.0;
+/// Recommended upward floor-probe distance (uu) for Claptrap outdoors across Windshear snowdrifts (**UNVERIFIED**).
+pub const CLAPTRAP_OUTDOOR_FLOOR_PROBE_UP_UU: f64 = 64.0;
+/// Maximum horizontal chord length (uu) kept between consecutive Beat 5 escort waypoints before
+/// subdividing into tighter sub-segments for collision steering (**UNVERIFIED**).
+pub const CLAPTRAP_ESCORT_MAX_SEGMENT_UU: f64 = 350.0;
 
 /// Verified BL2 Wwise opening hand-in-snow, front-door beam, eye-rip VO, and cabinet foley cues
 /// confirmed in `Glacial_Dynamic.upk` (exact live-game trigger timing **UNVERIFIED**).
@@ -392,6 +403,8 @@ const VO_EP1_ADDED_SECURITY: &str = "Ak_Play_VO_Ep2_Pt1_06_Live_Claptrap";
 const VO_EP1_YOU_MADE_IT: &str = "Ak_Play_VO_Ep2_Pt1_12_Live_Claptrap";
 const VO_EP1_EYE_RIP_ECHO: &str = "Ak_Play_VO_Ep17_Pt1_09g_EchoX_Claptrap_01";
 const VO_EP1_EYE_RIP_BLIND: &str = "Ak_Play_VO_Ep2_Pt1_16_live_Claptrap";
+/// Throttled Beat 5 wait-beckon VO event emitted when Claptrap waits long at a rendezvous gate (**UNVERIFIED**).
+pub const VO_EP1_WAIT_BECKON: &str = "Ak_Play_VO_Ep2_Pt1_05b_Live_Claptrap";
 
 /// Maximum number of `NextNodes` forward links retained per cooked AI move node.
 pub const MAX_MOVE_NODE_NEXT_LINKS: usize = 4;
@@ -413,9 +426,9 @@ pub const MAX_MOVE_NODE_PREV_LINKS: usize = 4;
 /// uninterrupted ~2,760 uu roll straight to the next cooked Kismet wait gate even when the player
 /// stands completely still at spawn; host fallback speeds/leashes remain **UNVERIFIED**).
 const CLAPTRAP_MOVE_SPEED_UU_PER_SEC: f64 = 240.0;
-const CLAPTRAP_ESCORT_CLOSE_SPEED_UU_PER_SEC: f64 = 260.0;
-const CLAPTRAP_ESCORT_TRAILING_SPEED_UU_PER_SEC: f64 = 225.0;
-const CLAPTRAP_ESCORT_ADVANCE_SPEED_UU_PER_SEC: f64 = 300.0;
+const CLAPTRAP_ESCORT_CLOSE_SPEED_UU_PER_SEC: f64 = 380.0;
+const CLAPTRAP_ESCORT_TRAILING_SPEED_UU_PER_SEC: f64 = 260.0;
+const CLAPTRAP_ESCORT_ADVANCE_SPEED_UU_PER_SEC: f64 = 450.0;
 const CLAPTRAP_ESCORT_SLOWDOWN_DIST_UU: f64 = 900.0;
 /// Wait-for-player leash (uu) used on fallback escort legs and Blind Claptrap's shack-exit escort
 /// so Claptrap pauses and waits when the player falls behind (**UNVERIFIED** host pacing).
@@ -3362,6 +3375,11 @@ fn rotator_yaw_to_rad(rot: Rotator) -> f32 {
     if rad.is_finite() { rad } else { 0.0 }
 }
 
+fn rotator_units_to_deg(units: i32) -> f32 {
+    let deg = (f64::from(units) * 360.0 / 65536.0) as f32;
+    if deg.is_finite() { deg } else { 0.0 }
+}
+
 /// Evaluates whether an actor governed by an optional [`VisibilityTrack`] is visible at Matinee
 /// time `t` (replaying ordered `Show` / `Hide` / `Toggle` keys up to `t`; **UNVERIFIED**).
 fn eval_visibility_track_at(track: Option<&VisibilityTrack>, t: f32) -> bool {
@@ -3548,6 +3566,65 @@ impl CookedEyeRipMatinee {
     /// time `t`.
     pub fn bullymong_pose_at(&self, t: f32) -> ([f32; 3], f32, bool, f32) {
         Self::eval_actor_group(&self.bullymong, t)
+    }
+
+    /// Evaluates `(pitch_deg, roll_deg)` for Claptrap's Matinee `MoveTrack` at time `t`.
+    pub fn claptrap_pitch_roll_deg_at(&self, t: f32) -> (f32, f32) {
+        let safe_t = if t.is_finite() { t.max(0.0) } else { 0.0 };
+        let (_, rot) = self.claptrap.move_track.key_pose(safe_t);
+        (rotator_units_to_deg(rot.pitch), rotator_units_to_deg(rot.roll))
+    }
+
+    /// Evaluates `(pitch_deg, roll_deg)` for Knuckle Dragger's Matinee `MoveTrack` at time `t`.
+    pub fn bullymong_pitch_roll_deg_at(&self, t: f32) -> (f32, f32) {
+        let safe_t = if t.is_finite() { t.max(0.0) } else { 0.0 };
+        let (_, rot) = self.bullymong.move_track.key_pose(safe_t);
+        (rotator_units_to_deg(rot.pitch), rotator_units_to_deg(rot.roll))
+    }
+
+    /// Returns Claptrap's committed final `(world_pos_uu, yaw_rad)` at the end of `InterpData_11`
+    /// (`10.5..12.0 s` visibility handoff back to live gameplay `"claptrap"`).
+    pub fn claptrap_final_pose(&self) -> ([f32; 3], f32) {
+        let end_t = if self.interp_length_sec.is_finite() && self.interp_length_sec > 0.0 {
+            self.interp_length_sec
+        } else {
+            EYE_RIP_CUTSCENE_DURATION_SEC
+        };
+        let (pos, rot) = self.claptrap.move_track.key_pose(end_t);
+        let final_pos = if is_finite_vec3(pos) {
+            pos
+        } else {
+            EYE_RIP_CLAPTRAP_FINAL_POS_UU
+        };
+        (final_pos, rotator_yaw_to_rad(rot))
+    }
+
+    /// Returns `true` when this cooked Eye-Rip Matinee carries at least one `InterpTrackAkEvent` key.
+    pub fn has_ak_events(&self) -> bool {
+        self.claptrap
+            .ak_events
+            .iter()
+            .chain(self.bullymong.ak_events.iter())
+            .any(|t| !t.keys.is_empty())
+    }
+
+    /// Returns the timestamp (seconds) of the first named `EventTrack` key matching `name`.
+    pub fn event_time_sec(&self, name: &str) -> Option<f32> {
+        self.events
+            .keys
+            .iter()
+            .find(|k| k.event_name.eq_ignore_ascii_case(name) && k.time.is_finite())
+            .map(|k| k.time)
+    }
+
+    /// Evaluates `ColorScaleTrack` at time `t` if present.
+    pub fn color_scale_at(&self, t: f32) -> Option<[f32; 3]> {
+        if self.color_scale.curve.keys.is_empty() {
+            return None;
+        }
+        let safe_t = if t.is_finite() { t.max(0.0) } else { 0.0 };
+        let cs = self.color_scale.eval_scale(safe_t);
+        is_finite_vec3(cs).then_some(cs)
     }
 
     /// Returns the timestamp (seconds) of the first `AkEventTrack` key whose event name matches
@@ -5230,6 +5307,14 @@ pub struct EarlyCampaignFrameOutput {
     /// slams, parabolic boulder hurls, Boom cannon dismount, Bewm cluster bombs, Captain Flynt
     /// flame-deck bursts; **UNVERIFIED** host combat stand-in).
     pub boss_signature_cues: Vec<BossSignatureCue>,
+    /// `true` while Claptrap's Front Door ID-scan Matinee (`InterpData_2`, `3.51 s`) is active.
+    pub front_door_id_scan_active: bool,
+    /// `true` once `InterpData_11`'s `HideRotatingFan` event has fired during Eye-Rip.
+    pub hide_rotating_fan: bool,
+    /// `true` while `FX_EyeSparks` is active on Claptrap's damaged eye socket (`ToggleEyeOff`+).
+    pub eye_sparks_active: bool,
+    /// Active `InterpTrackColorScale` RGB tint evaluated during Eye-Rip, if present.
+    pub eye_rip_color_scale: Option<[f32; 3]>,
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -5557,8 +5642,12 @@ pub enum OpeningCinematicPhase {
 /// live-game runtime parity **UNVERIFIED**).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EyeRipCutsceneState {
-    /// Elapsed time within `0.0..=EYE_RIP_CUTSCENE_DURATION_SEC` (`12.0 s`).
+    /// Matinee track elapsed time within `0.0..=EYE_RIP_CUTSCENE_DURATION_SEC` (`12.0 s`, slomo-scaled).
     pub elapsed_sec: f32,
+    /// Unscaled wall-clock elapsed time since Eye-Rip started (stays aligned with Wwise audio during `0.15x` slomo).
+    pub wall_elapsed_sec: f32,
+    /// Active `InterpTrackSlomo` playback scale (`1.0` normal, `0.15` during eye-rip slow-motion).
+    pub slomo_scale: f32,
     /// Total duration (`12.0 s`, matching `InterpData_11.InterpLength`).
     pub duration_sec: f32,
     /// Active Matinee director camera cut (`0`: `0..3.5 s`, `1`: `3.5..5.5 s`, `2`: `5.5..12.0 s`).
@@ -5566,10 +5655,59 @@ pub struct EyeRipCutsceneState {
     /// `true` once `t >= EYE_RIP_TOGGLE_EYE_OFF_SEC` (`8.20 s`), hiding Claptrap's eye glow and
     /// transitioning Claptrap to `BlindIdle` / `BlindMove`.
     pub eye_toggled_off: bool,
+    /// `true` when `CookedEyeRipMatinee`'s `InterpTrackAkEvent` is the sole audio authority
+    /// (callers must NOT layer synthetic `BullymongIceSmash`/`GrabTear`/`Sparks` cues over it).
+    pub cooked_audio_authority: bool,
+    /// `true` once `HideRotatingFan` event has triggered on `InterpData_11`.
+    pub hide_rotating_fan: bool,
+    /// `true` once `ToggleEyeOff` activates `FX_EyeSparks` on Claptrap's eye socket.
+    pub eye_sparks_active: bool,
+    /// Active `InterpTrackColorScale` RGB multiplier, if authored on `InterpData_11`.
+    pub color_scale: Option<[f32; 3]>,
+    /// Current Claptrap pitch/roll (degrees) from `InterpData_11` `MoveTrack`.
+    pub claptrap_pitch_deg: f32,
+    pub claptrap_roll_deg: f32,
+    /// Current Knuckle Dragger pitch/roll (degrees) from `InterpData_11` `MoveTrack`.
+    pub bullymong_pitch_deg: f32,
+    pub bullymong_roll_deg: f32,
+    /// `true` once cinematic Claptrap hid (`t >= 10.5 s`) and live `"claptrap"` took over at the committed pose.
+    pub live_claptrap_handed_off: bool,
     /// Shared world-space anchor where Claptrap and Knuckle Dragger perform the synced ambush.
     pub anchor_pos_uu: [f32; 3],
     /// Shared world-space facing yaw (radians).
     pub anchor_yaw_rad: f32,
+}
+
+impl EyeRipCutsceneState {
+    pub fn new(
+        elapsed_sec: f32,
+        duration_sec: f32,
+        active_camera_index: u8,
+        eye_toggled_off: bool,
+        anchor_pos_uu: [f32; 3],
+        anchor_yaw_rad: f32,
+        cooked_audio_authority: bool,
+    ) -> Self {
+        Self {
+            elapsed_sec,
+            wall_elapsed_sec: elapsed_sec,
+            slomo_scale: 1.0,
+            duration_sec,
+            active_camera_index,
+            eye_toggled_off,
+            cooked_audio_authority,
+            hide_rotating_fan: false,
+            eye_sparks_active: eye_toggled_off,
+            color_scale: None,
+            claptrap_pitch_deg: 0.0,
+            claptrap_roll_deg: 0.0,
+            bullymong_pitch_deg: 0.0,
+            bullymong_roll_deg: 0.0,
+            live_claptrap_handed_off: false,
+            anchor_pos_uu,
+            anchor_yaw_rad,
+        }
+    }
 }
 
 /// Multi-leg Chapter 1 (`Glacial_P`) cooked rendezvous escort progression (`Opening` ->
@@ -5704,6 +5842,12 @@ pub struct EarlyCampaignController {
     eye_rip_cutscene: Option<EyeRipCutsceneState>,
     /// Bitmask deduplicating timed Eye-Rip audio/VO/blind cues.
     eye_rip_cue_flags: u8,
+    /// Latched `HideRotatingFan` state from `InterpData_11` (persists across Eye-Rip).
+    rotating_fan_hidden: bool,
+    /// Accumulated wait time (s) while Claptrap waits at a Beat 5 rendezvous gate for beckon VO.
+    claptrap_wait_beckon_timer_sec: f32,
+    /// Preferred horizontal obstacle deflection sign (`+1.0` or `-1.0`) for hysteresis steering.
+    claptrap_obstacle_avoid_sign: f64,
     actors: Vec<ManagedStoryActor>,
     entry_events_emitted: bool,
 
@@ -5757,6 +5901,13 @@ pub struct EarlyCampaignController {
     /// `Main_Sequence`), redundant hardcoded stand-in opening dialogs, fade timers, and stand-in
     /// `StoryKismetRunner` steps are suppressed (`Phase 4A`; **UNVERIFIED**).
     kismet_live_authority: bool,
+    /// Normalized lowercase event names / `"id:<short_id>"` strings actually fired by live Kismet
+    /// for bidirectional per-event opening VO deduplication (**UNVERIFIED**).
+    live_kismet_fired_vo_events: DetSet<String>,
+    /// Brief startup grace timer (s) giving live Kismet's `LevelLoaded` tick first claim on `VO_EP1_INTRO_DIG`.
+    opening_intro_dig_grace_sec: f32,
+    /// `true` when `VO_EP1_INTRO_DIG` was held during startup grace waiting for live Kismet.
+    deferred_intro_dig_pending: bool,
     suppressed_opening_vo_count: u64,
     next_dialog_line_id: u64,
     next_discovery_seq: u64,
@@ -6010,6 +6161,9 @@ impl EarlyCampaignController {
             pistol_cabinet_unlocked,
             eye_rip_cutscene: None,
             eye_rip_cue_flags: 0,
+            rotating_fan_hidden: false,
+            claptrap_wait_beckon_timer_sec: 0.0,
+            claptrap_obstacle_avoid_sign: 1.0,
             save,
             kismet,
             interactables,
@@ -6046,6 +6200,9 @@ impl EarlyCampaignController {
             last_player_pos_uu: None,
             hostiles_delegated_to_world_director: false,
             kismet_live_authority: false,
+            live_kismet_fired_vo_events: DetSet::new(),
+            opening_intro_dig_grace_sec: 0.0,
+            deferred_intro_dig_pending: false,
             suppressed_opening_vo_count: 0,
             next_dialog_line_id: 1,
             next_discovery_seq: 1,
@@ -6824,6 +6981,23 @@ impl EarlyCampaignController {
         player_yaw_rad: f32,
         doors: &mut DoorsState,
     ) -> EarlyCampaignFrameOutput {
+        self.step_with_obstacle_probe(dt_sec, player_pos_uu, player_yaw_rad, doors, |_, _| false)
+    }
+
+    /// Variant of [`Self::step`] accepting a horizontal collision query `obstacle_blocked(from, to)`
+    /// so Beat 5 Claptrap escort steering locally deflects around rocks and walls instead of
+    /// clipping straight through obstacles (**UNVERIFIED**).
+    pub fn step_with_obstacle_probe<F>(
+        &mut self,
+        dt_sec: f32,
+        player_pos_uu: [f32; 3],
+        player_yaw_rad: f32,
+        doors: &mut DoorsState,
+        mut obstacle_blocked: F,
+    ) -> EarlyCampaignFrameOutput
+    where
+        F: FnMut([f32; 3], [f32; 3]) -> bool,
+    {
         let dt = sanitize_dt(dt_sec);
         let player_pos_valid = is_finite_vec3(player_pos_uu);
         let prev_player_pos = self.last_player_pos_uu;
@@ -6899,6 +7073,26 @@ impl EarlyCampaignController {
         if !self.entry_events_emitted {
             self.entry_events_emitted = true;
             self.emit_map_entry_events(doors);
+        }
+
+        // 2a. Advance startup grace timer for `VO_EP1_INTRO_DIG`: if live Kismet did not fire
+        //     `VO_EP1_INTRO_DIG` within 0.5 s (or released authority), emit fallback cleanly.
+        if self.deferred_intro_dig_pending {
+            self.opening_intro_dig_grace_sec += dt;
+            if !self.kismet_live_authority || self.opening_intro_dig_grace_sec >= 0.5 {
+                self.deferred_intro_dig_pending = false;
+                if !self.was_live_kismet_vo_fired(VO_EP1_INTRO_DIG)
+                    && !self.emitted_one_shot_vo_events.contains(VO_EP1_INTRO_DIG)
+                {
+                    self.queue_dialog_with_event(
+                        "Claptrap",
+                        "Echo-Claptrap",
+                        "[UNVERIFIED] Claptrap rummages in the Windshear Waste snow ahead of the Vault Hunter.",
+                        DialogDelivery { is_echo: false, priority: 90, duration_sec: OPENING_ACT1_DURATION_SEC },
+                        Some(VO_EP1_INTRO_DIG),
+                    );
+                }
+            }
         }
 
         // 2b. Advance cooked 2-act Chapter 1 opening sequence (`Act1SnowWake` -> `Act2WelcomeEcho`
@@ -7004,7 +7198,14 @@ impl EarlyCampaignController {
         }
 
         // 7. Update actor locomotion, boss phase timers & facing (freeze hostiles during boss card hold).
-        self.update_actors(dt, safe_player_pos, player_pos_valid, hostile_frozen, doors);
+        self.update_actors(
+            dt,
+            safe_player_pos,
+            player_pos_valid,
+            hostile_frozen,
+            doors,
+            &mut obstacle_blocked,
+        );
 
         // 7a. After actor movement, check Blind Claptrap's sequential shelter exit doors
         //     (Doggy Door -> Courtyard Gate -> Rear Exit -> HyperionContainerDoor) and the
@@ -7079,6 +7280,10 @@ impl EarlyCampaignController {
             pistol_cabinet_open_frac: self.pistol_cabinet_open_frac,
             director_camera,
             boss_signature_cues,
+            front_door_id_scan_active: self.front_door_anim_elapsed_sec.is_some(),
+            hide_rotating_fan: self.is_rotating_fan_hidden(),
+            eye_sparks_active: self.is_claptrap_eye_sparks_active(),
+            eye_rip_color_scale: self.active_eye_rip_color_scale(),
         }
     }
 
@@ -7581,6 +7786,117 @@ impl EarlyCampaignController {
 
     pub fn take_suppressed_opening_vo_count(&mut self) -> u64 {
         std::mem::take(&mut self.suppressed_opening_vo_count)
+    }
+
+    /// Records that live VM Kismet fired `event_id_or_name` (bidirectional per-event opening VO
+    /// deduplication). Returns `false` if fallback already triggered that exact event so live
+    /// Kismet never double-plays it, or `true` if live Kismet is the first authority to play it.
+    pub fn mark_live_kismet_vo_fired(&mut self, event_id_or_name: &str) -> bool {
+        let key = event_id_or_name.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return true;
+        }
+        let already_fallback = self
+            .emitted_one_shot_vo_events
+            .iter()
+            .any(|ev| ev.eq_ignore_ascii_case(&key));
+        let first_kismet = self.live_kismet_fired_vo_events.insert(key);
+        !already_fallback && first_kismet
+    }
+
+    /// Records that live VM Kismet fired a Wwise short-ID dialog event (`"id:<short_id>"`).
+    pub fn mark_live_kismet_vo_short_id_fired(&mut self, short_id: u32) -> bool {
+        self.mark_live_kismet_vo_fired(&format!("id:{short_id}"))
+    }
+
+    /// Returns `true` if live VM Kismet has specifically fired `event_id_or_name`.
+    pub fn was_live_kismet_vo_fired(&self, event_id_or_name: &str) -> bool {
+        let key = event_id_or_name.trim().to_ascii_lowercase();
+        !key.is_empty() && self.live_kismet_fired_vo_events.contains(&key)
+    }
+
+    /// Returns `true` if EITHER live VM Kismet OR fallback has already triggered `event_id_or_name`.
+    pub fn is_vo_already_fired(&self, event_id_or_name: &str) -> bool {
+        let key = event_id_or_name.trim().to_ascii_lowercase();
+        !key.is_empty()
+            && (self.live_kismet_fired_vo_events.contains(&key)
+                || self
+                    .emitted_one_shot_vo_events
+                    .iter()
+                    .any(|ev| ev.eq_ignore_ascii_case(&key)))
+    }
+
+    /// Returns `true` when `CookedEyeRipMatinee`'s `InterpTrackAkEvent` is the sole audio authority
+    /// for the active Eye-Rip cutscene (callers must skip synthetic `eye_rip_audio_stage` SFX).
+    pub fn has_cooked_eye_rip_audio_authority(&self) -> bool {
+        self.eye_rip_cutscene
+            .is_some_and(|cs| cs.cooked_audio_authority)
+    }
+
+    /// Returns `true` once `InterpData_11`'s `HideRotatingFan` event has fired.
+    pub fn is_rotating_fan_hidden(&self) -> bool {
+        self.rotating_fan_hidden
+            || self.eye_rip_cutscene.is_some_and(|cs| cs.hide_rotating_fan)
+    }
+
+    /// Returns `true` while `FX_EyeSparks` is active on Claptrap's damaged eye socket (`ToggleEyeOff`+).
+    pub fn is_claptrap_eye_sparks_active(&self) -> bool {
+        self.claptrap_blinded
+            || self.eye_rip_cutscene.is_some_and(|cs| cs.eye_sparks_active)
+    }
+
+    /// Returns the active Eye-Rip `InterpTrackColorScale` RGB multiplier, if present.
+    pub fn active_eye_rip_color_scale(&self) -> Option<[f32; 3]> {
+        self.eye_rip_cutscene.and_then(|cs| cs.color_scale)
+    }
+
+    /// Returns `(pitch_deg, roll_deg)` for `actor_id` when driven by an active Eye-Rip Matinee track.
+    pub fn actor_pitch_roll_deg(&self, actor_id: &str) -> (f32, f32) {
+        let Some(cs) = self.eye_rip_cutscene else {
+            return (0.0, 0.0);
+        };
+        if actor_id == "claptrap" && !cs.live_claptrap_handed_off {
+            (cs.claptrap_pitch_deg, cs.claptrap_roll_deg)
+        } else if actor_id == "eye_rip_knuckle_dragger_prop" {
+            (cs.bullymong_pitch_deg, cs.bullymong_roll_deg)
+        } else {
+            (0.0, 0.0)
+        }
+    }
+
+    /// Returns `true` while Claptrap's Front Door ID-scan sequence (`InterpData_2`) is running.
+    pub fn is_front_door_id_scan_active(&self) -> bool {
+        self.front_door_anim_elapsed_sec.is_some()
+    }
+
+    /// Returns `0.0..=1.0` progress of Claptrap's Front Door ID-scan sequence when active.
+    pub fn front_door_id_scan_progress(&self) -> Option<f32> {
+        self.front_door_anim_elapsed_sec
+            .map(|t| (t / FRONT_DOOR_SCAN_DURATION_SEC).clamp(0.0, 1.0))
+    }
+
+    /// Recommended upward floor-probe distance (uu) for Claptrap's ground snapper: `32 uu` indoors
+    /// (near Front Door, Shelter Stage, or courtyard doors) so he never snaps onto doorway lintels,
+    /// and `64 uu` outdoors across Windshear snow slopes (**UNVERIFIED**).
+    pub fn recommended_claptrap_floor_probe_up_uu(&self) -> f64 {
+        let indoors = self.mode == MapMode::Chapter1Glacial
+            && (matches!(
+                self.glacial_escort_stage,
+                GlacialEscortStage::FrontDoor
+                    | GlacialEscortStage::ShelterStage
+                    | GlacialEscortStage::Completed
+            ) || matches!(
+                self.blind_exit_stage,
+                BlindExitStage::ToCourtyardGate
+                    | BlindExitStage::WaitingCourtyardGateOpen
+                    | BlindExitStage::ToBackExit
+                    | BlindExitStage::WaitingBackExitOpen
+            ));
+        if indoors {
+            CLAPTRAP_INDOOR_FLOOR_PROBE_UP_UU
+        } else {
+            CLAPTRAP_OUTDOOR_FLOOR_PROBE_UP_UU
+        }
     }
 
     /// Returns the cooked 5.0 s fade-from-white overlay alpha (`1.0 -> 0.0` over `0..5.0 s` of
@@ -8552,16 +8868,18 @@ impl EarlyCampaignController {
             .find(|a| a.id == "claptrap")
             .map(|a| a.feet_pos_uu)
             .unwrap_or(self.spawn_origin_uu);
-        let route = reconstruct_move_node_path(
+        let raw_route = reconstruct_move_node_path(
             self.cooked_ch1_anchors.move_nodes_slice(),
             ct_start,
             dest_uu,
         );
+        let route = subdivide_escort_waypoints(ct_start, &raw_route, CLAPTRAP_ESCORT_MAX_SEGMENT_UU);
         if let Some(ct) = self.actors.iter_mut().find(|a| a.id == "claptrap") {
             ct.set_move_path(route);
             ct.wave_timer_sec = 0.0;
         }
         self.glacial_waiting_at_rendezvous = false;
+        self.claptrap_wait_beckon_timer_sec = 0.0;
     }
 
     fn begin_glacial_escort(&mut self, doors: Option<&DoorsState>, emit_start_vo: bool) {
@@ -9345,7 +9663,10 @@ impl EarlyCampaignController {
                 .as_ref()
                 .map_or(1.0, |m| m.slomo.eval_scale(cs.elapsed_sec))
                 .clamp(0.01, 10.0);
+            cs.slomo_scale = slomo_scale;
             cs.elapsed_sec += dt * slomo_scale;
+            cs.wall_elapsed_sec += dt;
+            cs.cooked_audio_authority = self.cooked_eye_rip_matinee.is_some();
             cs.active_camera_index = if let Some(ref m) = self.cooked_eye_rip_matinee {
                 m.active_camera_index_at(cs.elapsed_sec)
             } else if cs.elapsed_sec < 3.5 {
@@ -9355,16 +9676,20 @@ impl EarlyCampaignController {
             } else {
                 2
             };
+            let cooked_has_ak = self
+                .cooked_eye_rip_matinee
+                .as_ref()
+                .is_some_and(CookedEyeRipMatinee::has_ak_events);
             let eye_stolen_t = self
                 .cooked_eye_rip_matinee
                 .as_ref()
                 .and_then(|m| m.ak_event_time_sec(CLAPTRAP_EYE_STOLEN_SFX))
-                .unwrap_or(0.515);
+                .or_else(|| (!cooked_has_ak).then_some(0.515));
             let echo_vo_t = self
                 .cooked_eye_rip_matinee
                 .as_ref()
                 .and_then(|m| m.ak_event_time_sec(VO_EP1_EYE_RIP_ECHO))
-                .unwrap_or(3.640);
+                .or_else(|| (!cooked_has_ak).then_some(3.640));
             let toggle_eye_off_t = self
                 .cooked_eye_rip_matinee
                 .as_ref()
@@ -9374,9 +9699,22 @@ impl EarlyCampaignController {
                 .cooked_eye_rip_matinee
                 .as_ref()
                 .and_then(|m| m.ak_event_time_sec(VO_EP1_EYE_RIP_BLIND))
-                .unwrap_or(8.280);
+                .or_else(|| (!cooked_has_ak).then_some(8.280));
+            let hide_fan_t = self
+                .cooked_eye_rip_matinee
+                .as_ref()
+                .and_then(|m| m.event_time_sec("HideRotatingFan"))
+                .unwrap_or(1.50);
 
-            if (self.eye_rip_cue_flags & (1 << 0)) == 0 && cs.elapsed_sec >= eye_stolen_t {
+            // Keep wall-clock Wwise cues synchronized when `InterpTrackSlomo` runs at `0.15x`:
+            // audio plays at 1.0x wall clock, so once `cs.wall_elapsed_sec` crosses an event's
+            // authored timestamp (or Matinee `cs.elapsed_sec` crosses it), fire once cleanly.
+            let audio_clock_sec = cs.elapsed_sec.max(cs.wall_elapsed_sec);
+
+            if let Some(t_trigger) = eye_stolen_t
+                && (self.eye_rip_cue_flags & (1 << 0)) == 0
+                && audio_clock_sec >= t_trigger
+            {
                 self.eye_rip_cue_flags |= 1 << 0;
                 self.pending_world_sfx.push(StoryWorldSfxEvent {
                     event_name: CLAPTRAP_EYE_STOLEN_SFX,
@@ -9385,7 +9723,10 @@ impl EarlyCampaignController {
                     max_distance_uu: 6_000.0,
                 });
             }
-            if (self.eye_rip_cue_flags & (1 << 1)) == 0 && cs.elapsed_sec >= echo_vo_t {
+            if let Some(t_trigger) = echo_vo_t
+                && (self.eye_rip_cue_flags & (1 << 1)) == 0
+                && audio_clock_sec >= t_trigger
+            {
                 self.eye_rip_cue_flags |= 1 << 1;
                 self.queue_dialog_with_event(
                     "Claptrap",
@@ -9395,13 +9736,21 @@ impl EarlyCampaignController {
                     Some(VO_EP1_EYE_RIP_ECHO),
                 );
             }
+            if cs.elapsed_sec >= hide_fan_t {
+                cs.hide_rotating_fan = true;
+                self.rotating_fan_hidden = true;
+            }
             if (self.eye_rip_cue_flags & (1 << 2)) == 0 && cs.elapsed_sec >= toggle_eye_off_t {
                 self.eye_rip_cue_flags |= 1 << 2;
                 cs.eye_toggled_off = true;
+                cs.eye_sparks_active = true;
                 self.claptrap_blinded = true;
                 stamp_claptrap_blind_idle(&mut self.actors);
             }
-            if (self.eye_rip_cue_flags & (1 << 3)) == 0 && cs.elapsed_sec >= blind_vo_t {
+            if let Some(t_trigger) = blind_vo_t
+                && (self.eye_rip_cue_flags & (1 << 3)) == 0
+                && audio_clock_sec >= t_trigger
+            {
                 self.eye_rip_cue_flags |= 1 << 3;
                 self.queue_dialog_with_event(
                     "Claptrap",
@@ -9410,6 +9759,45 @@ impl EarlyCampaignController {
                     DialogDelivery { is_echo: false, priority: 96, duration_sec: 4.5 },
                     Some(VO_EP1_EYE_RIP_BLIND),
                 );
+            }
+
+            if let Some(ref m) = self.cooked_eye_rip_matinee {
+                cs.color_scale = m.color_scale_at(cs.elapsed_sec);
+                let (cp, cr) = m.claptrap_pitch_roll_deg_at(cs.elapsed_sec);
+                let (bp, br) = m.bullymong_pitch_roll_deg_at(cs.elapsed_sec);
+                cs.claptrap_pitch_deg = cp;
+                cs.claptrap_roll_deg = cr;
+                cs.bullymong_pitch_deg = bp;
+                cs.bullymong_roll_deg = br;
+            }
+
+            // P0-A3: At `t >= 10.5 s` when `InterpData_11`'s `VisibilityTrack` hides cinematic
+            // Claptrap, immediately commit live `"claptrap"` to the final Matinee pose and hand
+            // visibility over in `BlindIdle` (zero 10.5..12.0 s gap, zero 12.0 s snap-back!).
+            let ct_cinematic_visible = if let Some(ref m) = self.cooked_eye_rip_matinee {
+                m.claptrap_pose_at(cs.elapsed_sec).2
+            } else {
+                cs.elapsed_sec < 10.5
+            };
+            if (!ct_cinematic_visible || cs.elapsed_sec >= cs.duration_sec)
+                && !cs.live_claptrap_handed_off
+            {
+                let (final_pos, final_yaw) = if let Some(ref m) = self.cooked_eye_rip_matinee {
+                    m.claptrap_final_pose()
+                } else {
+                    (cs.anchor_pos_uu, cs.anchor_yaw_rad)
+                };
+                if let Some(ct) = self.actors.iter_mut().find(|a| a.id == "claptrap") {
+                    ct.feet_pos_uu = final_pos;
+                    ct.yaw_rad = final_yaw;
+                    ct.move_waypoints_uu.clear();
+                    ct.visible = true;
+                }
+                self.claptrap_blinded = true;
+                cs.eye_toggled_off = true;
+                cs.eye_sparks_active = true;
+                cs.live_claptrap_handed_off = true;
+                stamp_claptrap_blind_idle(&mut self.actors);
             }
 
             if cs.elapsed_sec >= cs.duration_sec {
@@ -9554,14 +9942,15 @@ impl EarlyCampaignController {
                 )
             };
         self.eye_rip_cue_flags = 0;
-        self.eye_rip_cutscene = Some(EyeRipCutsceneState {
-            elapsed_sec: 0.0,
+        self.eye_rip_cutscene = Some(EyeRipCutsceneState::new(
+            0.0,
             duration_sec,
             active_camera_index,
-            eye_toggled_off: false,
-            anchor_pos_uu: stage_pos,
-            anchor_yaw_rad: stage_yaw,
-        });
+            false,
+            stage_pos,
+            stage_yaw,
+            self.cooked_eye_rip_matinee.is_some(),
+        ));
     }
 
     fn resolve_door_side_waypoint(
@@ -10497,16 +10886,33 @@ impl EarlyCampaignController {
         delivery: DialogDelivery,
         explicit_vo_event: Option<&'static str>,
     ) {
-        // One-shot guard for Chapter 1 opening / escort story VO lines so approaching Claptrap
-        // after Act 1 / Act 2 / escort start can never replay his opening greeting a second time.
+        // Bidirectional per-event deduplication: fallback only skips an individual VO line if live
+        // Kismet actually fired that specific line (or during the brief 0.5 s startup grace window
+        // for `VO_EP1_INTRO_DIG`), while ALWAYS scheduling ECHO banners so Angel's Beat 4 banner is
+        // never silenced when live Kismet plays the voice line.
+        let mut suppressed_audio_by_live_kismet = false;
         if let Some(ev) = explicit_vo_event
             && is_one_shot_ep1_opening_vo(ev)
         {
-            if self.kismet_live_authority && is_opening_vo_suppressed_by_live_kismet(ev) {
-                self.suppressed_opening_vo_count = self.suppressed_opening_vo_count.saturating_add(1);
+            if self.was_live_kismet_vo_fired(ev) {
+                self.suppressed_opening_vo_count =
+                    self.suppressed_opening_vo_count.saturating_add(1);
+                if !self.emitted_one_shot_vo_events.insert(ev) {
+                    return;
+                }
+                suppressed_audio_by_live_kismet = true;
+                if !delivery.is_echo {
+                    return;
+                }
+            } else if ev == VO_EP1_INTRO_DIG
+                && self.kismet_live_authority
+                && self.opening_intro_dig_grace_sec < 0.5
+            {
+                self.suppressed_opening_vo_count =
+                    self.suppressed_opening_vo_count.saturating_add(1);
+                self.deferred_intro_dig_pending = true;
                 return;
-            }
-            if !self.emitted_one_shot_vo_events.insert(ev) {
+            } else if !self.emitted_one_shot_vo_events.insert(ev) {
                 return;
             }
         }
@@ -10558,26 +10964,28 @@ impl EarlyCampaignController {
         };
 
         let prior_dialog_tail_sec = self.dialog_queue_tail_sec;
-        let dialog_req = DialogLineRequest {
-            line_id,
-            speaker: speaker.to_string(),
-            subtitle_text: clean_subtitle.to_string(),
-            portrait_hint: Some(portrait_key.to_string()),
-            wem_source_id: None,
-            ak_event_id: None,
-            event_name: explicit_event,
-            is_echo: delivery.is_echo,
-            priority: delivery.priority,
-            fallback_duration_sec: safe_dur,
-        };
-        let defer_dialog_for_bootup = delivery.is_echo
-            && self.hud_bootup_remaining_sec > prior_dialog_tail_sec + 0.05;
-        if defer_dialog_for_bootup {
-            self.deferred_post_bootup_dialogs.push(dialog_req);
-            self.dialog_queue_tail_sec = self.hud_bootup_remaining_sec + safe_dur;
-        } else {
-            self.pending_dialogs.push(dialog_req);
-            self.dialog_queue_tail_sec += safe_dur;
+        if !suppressed_audio_by_live_kismet {
+            let dialog_req = DialogLineRequest {
+                line_id,
+                speaker: speaker.to_string(),
+                subtitle_text: clean_subtitle.to_string(),
+                portrait_hint: Some(portrait_key.to_string()),
+                wem_source_id: None,
+                ak_event_id: None,
+                event_name: explicit_event,
+                is_echo: delivery.is_echo,
+                priority: delivery.priority,
+                fallback_duration_sec: safe_dur,
+            };
+            let defer_dialog_for_bootup = delivery.is_echo
+                && self.hud_bootup_remaining_sec > prior_dialog_tail_sec + 0.05;
+            if defer_dialog_for_bootup {
+                self.deferred_post_bootup_dialogs.push(dialog_req);
+                self.dialog_queue_tail_sec = self.hud_bootup_remaining_sec + safe_dur;
+            } else {
+                self.pending_dialogs.push(dialog_req);
+                self.dialog_queue_tail_sec += safe_dur;
+            }
         }
 
         if delivery.is_echo {
@@ -10915,14 +11323,17 @@ impl EarlyCampaignController {
         }
     }
 
-    fn update_actors(
+    fn update_actors<F>(
         &mut self,
         dt: f32,
         player_pos_uu: [f32; 3],
         player_pos_valid: bool,
         hostile_frozen: bool,
         doors: &DoorsState,
-    ) {
+        obstacle_blocked: &mut F,
+    ) where
+        F: FnMut([f32; 3], [f32; 3]) -> bool,
+    {
         let aggro_sq = f64::from(ENEMY_AGGRO_RANGE_UU) * f64::from(ENEMY_AGGRO_RANGE_UU);
         let npc_look_sq = f64::from(NPC_LOOK_AT_RANGE_UU) * f64::from(NPC_LOOK_AT_RANGE_UU);
         let wake = self.wake_elapsed_sec();
@@ -11231,11 +11642,23 @@ impl EarlyCampaignController {
                         } else {
                             dz * frac
                         };
-                        let next_pos = [
+                        let raw_next_pos = [
                             (f64::from(actor.feet_pos_uu[0]) + dx * frac) as f32,
                             (f64::from(actor.feet_pos_uu[1]) + dy * frac) as f32,
                             (f64::from(start_z) + dz_step) as f32,
                         ];
+                        let next_pos = if is_claptrap {
+                            let (steered, next_sign) = steer_escort_step_with_obstacle_avoidance(
+                                actor.feet_pos_uu,
+                                raw_next_pos,
+                                self.claptrap_obstacle_avoid_sign,
+                                &mut *obstacle_blocked,
+                            );
+                            self.claptrap_obstacle_avoid_sign = next_sign;
+                            steered
+                        } else {
+                            raw_next_pos
+                        };
                         // Closed-door clearance gate: if Claptrap's proposed step enters within
                         // `CLAPTRAP_CYLINDER_RADIUS_UU + 90.0` (`130 uu`) of any door that is
                         // locked, closed, or still opening (`open_fraction < 0.85`), hold Claptrap
@@ -11388,6 +11811,33 @@ impl EarlyCampaignController {
                     }
                 }
             }
+        }
+
+        let mut emit_beckon_vo = false;
+        if self.mode == MapMode::Chapter1Glacial
+            && dt > 0.0
+            && matches!(self.opening_phase, OpeningCinematicPhase::Complete)
+            && self.eye_rip_cutscene.is_none()
+            && !self.claptrap_blinded
+            && self.front_door_anim_elapsed_sec.is_none()
+            && self.glacial_waiting_at_rendezvous
+        {
+            self.claptrap_wait_beckon_timer_sec += dt;
+            if self.claptrap_wait_beckon_timer_sec >= 8.0 {
+                self.claptrap_wait_beckon_timer_sec = -6.0;
+                emit_beckon_vo = true;
+            }
+        } else if dt > 0.0 {
+            self.claptrap_wait_beckon_timer_sec = 0.0;
+        }
+        if emit_beckon_vo {
+            self.queue_dialog_with_event(
+                "Claptrap",
+                "Echo-Claptrap",
+                "[UNVERIFIED] Claptrap beckons the Vault Hunter to catch up.",
+                DialogDelivery { is_echo: false, priority: 78, duration_sec: 2.5 },
+                Some(VO_EP1_WAIT_BECKON),
+            );
         }
 
         self.pending_world_sfx.extend(attack_sfx);
@@ -12675,6 +13125,15 @@ impl EarlyCampaignController {
 
     fn build_actor_poses(&self) -> Vec<EarlyCampaignActorPose> {
         let aggro_sq = f64::from(ENEMY_AGGRO_RANGE_UU) * f64::from(ENEMY_AGGRO_RANGE_UU);
+        let eye_rip_ct_cinematic_visible = self.eye_rip_cutscene.is_some_and(|cs| {
+            if cs.live_claptrap_handed_off {
+                false
+            } else if let Some(ref m) = self.cooked_eye_rip_matinee {
+                m.claptrap_pose_at(cs.elapsed_sec).2
+            } else {
+                cs.elapsed_sec < 10.5
+            }
+        });
         let mut poses: Vec<EarlyCampaignActorPose> = self
             .actors
             .iter()
@@ -12685,11 +13144,13 @@ impl EarlyCampaignController {
                 if self.hostiles_delegated_to_world_director && a.hostile {
                     return false;
                 }
-                // Match `SeqAct_ToggleHidden_4` / `SeqAct_ToggleHidden_2`: hide live gameplay
-                // Claptrap and never expose the live combat boss `"knuckle_dragger"` while
-                // `EyeRipAmbush` plays through dedicated Matinee cutscene poses below.
+                // Hide live gameplay Claptrap ONLY while cinematic Matinee Claptrap is visible
+                // (`0.0..10.5 s`); the moment `VisibilityTrack` hides Matinee Claptrap at `10.5 s`,
+                // live `"claptrap"` immediately unhides at the committed final Matinee pose.
+                // Live combat boss `"knuckle_dragger"` stays hidden for the entire cutscene.
                 if self.eye_rip_cutscene.is_some()
-                    && (a.id == "claptrap" || a.id == "knuckle_dragger")
+                    && (a.id == "knuckle_dragger"
+                        || (a.id == "claptrap" && eye_rip_ct_cinematic_visible))
                 {
                     return false;
                 }
@@ -14102,19 +14563,76 @@ fn find_blocking_door_for_step(
     None
 }
 
-fn is_opening_vo_suppressed_by_live_kismet(event_name: &str) -> bool {
-    matches!(
-        event_name,
-        VO_EP1_INTRO_DIG
-            | VO_EP1_INTRO_ALIVE
-            | VO_EP1_INTRO_ECHO
-            | VO_EP1_ECHO_HANDOVER
-            | VO_EP1_FOLLOW_GO
-            | VO_EP1_ANGEL_ECHO
-            | VO_EP2_LIARS_BERG_ARRIVAL
-            | VO_EP3_ARRIVAL_SCOOTER
-            | VO_SANCTUARY_FIRST_ARRIVAL
-    )
+/// Subdivides long horizontal waypoint chords (`> max_segment_uu`) into tighter sub-segments so
+/// Beat 5 Claptrap steering never traverses 1.9-3.2k uu chords blindly across rocks or walls.
+pub fn subdivide_escort_waypoints(
+    start_uu: [f32; 3],
+    route: &[[f32; 3]],
+    max_segment_uu: f64,
+) -> Vec<[f32; 3]> {
+    if route.is_empty() || !max_segment_uu.is_finite() || max_segment_uu <= 1.0 {
+        return route.to_vec();
+    }
+    let mut out = Vec::with_capacity(route.len());
+    let mut prev = start_uu;
+    for &wp in route {
+        if let Some(d2) = xy_dist_sq(prev, wp) {
+            let d = sqrt_f64(d2);
+            if d.is_finite() && d > max_segment_uu {
+                let segs = ((d / max_segment_uu).ceil() as usize).clamp(2, 16);
+                for i in 1..segs {
+                    let frac = i as f64 / segs as f64;
+                    out.push([
+                        (f64::from(prev[0]) + (f64::from(wp[0]) - f64::from(prev[0])) * frac) as f32,
+                        (f64::from(prev[1]) + (f64::from(wp[1]) - f64::from(prev[1])) * frac) as f32,
+                        (f64::from(prev[2]) + (f64::from(wp[2]) - f64::from(prev[2])) * frac) as f32,
+                    ]);
+                }
+            }
+        }
+        out.push(wp);
+        prev = wp;
+    }
+    out
+}
+
+/// Local horizontal obstacle deflection helper for Beat 5 escort steering: if `is_blocked(from, desired)`
+/// reports an obstacle (rock/wall), fans candidate horizontal deflections (`±25°..±100°`) favoring
+/// `prefer_sign` hysteresis and returns `(steered_pos, chosen_sign)`.
+pub fn steer_escort_step_with_obstacle_avoidance<F>(
+    from_uu: [f32; 3],
+    desired_next_uu: [f32; 3],
+    prefer_sign: f64,
+    mut is_blocked: F,
+) -> ([f32; 3], f64)
+where
+    F: FnMut([f32; 3], [f32; 3]) -> bool,
+{
+    let sign = if prefer_sign < 0.0 { -1.0 } else { 1.0 };
+    if !is_blocked(from_uu, desired_next_uu) {
+        return (desired_next_uu, sign);
+    }
+    let dx = f64::from(desired_next_uu[0]) - f64::from(from_uu[0]);
+    let dy = f64::from(desired_next_uu[1]) - f64::from(from_uu[1]);
+    let dz = f64::from(desired_next_uu[2]) - f64::from(from_uu[2]);
+    if (dx * dx + dy * dy) < 1e-6 {
+        return (from_uu, sign);
+    }
+    for &deg in &[25.0_f64, 50.0, 75.0, 100.0] {
+        for &s in &[sign, -sign] {
+            let rad = (deg * s).to_radians();
+            let (sr, cr) = (sin_f64(rad), cos_f64(rad));
+            let cand = [
+                (f64::from(from_uu[0]) + dx * cr - dy * sr) as f32,
+                (f64::from(from_uu[1]) + dx * sr + dy * cr) as f32,
+                (f64::from(from_uu[2]) + dz) as f32,
+            ];
+            if !is_blocked(from_uu, cand) {
+                return (cand, s);
+            }
+        }
+    }
+    (from_uu, sign)
 }
 
 fn is_one_shot_ep1_opening_vo(event_name: &str) -> bool {
@@ -18358,9 +18876,10 @@ mod tests {
                     assert!(ct_pose.matinee_driven);
                     assert_eq!(ct_pose.anim_role, StoryAnimRole::EyeRipVictim);
                 } else {
-                    if !f.actors.iter().any(|a| a.id == "claptrap") {
-                        saw_ct_hidden_after_10_5 = true;
-                    }
+                    let ct_live = f.actors.iter().find(|a| a.id == "claptrap").expect("live Claptrap must unhide immediately at t >= 10.5 s");
+                    assert!(!ct_live.matinee_driven, "at t >= 10.5 s live Claptrap takes over from Matinee Claptrap");
+                    assert_eq!(ct_live.anim_role, StoryAnimRole::BlindIdle);
+                    saw_ct_hidden_after_10_5 = true;
                 }
 
                 if cs.elapsed_sec < 11.5 {
@@ -18460,14 +18979,15 @@ mod tests {
         assert!(ctrl.interact(near_esc, [1.0, 0.0, 0.0], &mut doors).is_none());
 
         // 3. `EyeRipAmbush`: NO `[E] TALK`.
-        ctrl.eye_rip_cutscene = Some(EyeRipCutsceneState {
-            elapsed_sec: 1.0,
-            duration_sec: 12.0,
-            active_camera_index: 0,
-            eye_toggled_off: false,
-            anchor_pos_uu: shelter_wait_pos,
-            anchor_yaw_rad: 0.0,
-        });
+        ctrl.eye_rip_cutscene = Some(EyeRipCutsceneState::new(
+            1.0,
+            12.0,
+            0,
+            false,
+            shelter_wait_pos,
+            0.0,
+            false,
+        ));
         assert!(ctrl.resolve_interact_prompt(near_esc, [1.0, 0.0, 0.0], None).is_none());
         assert!(ctrl.interact(near_esc, [1.0, 0.0, 0.0], &mut doors).is_none());
 
@@ -18622,11 +19142,19 @@ mod tests {
         assert!((ctrl.hud_bootup_remaining_sec - HudBootupModule::Health.duration_sec()).abs() < 1e-4, "Health bootup timer must match 24 fps 16.0 s duration_sec(), got {:?}", ctrl.hud_bootup_remaining_sec);
         assert!(f_handover.world_discovery.is_none() && f_handover.mission_fanfare.is_none(), "WorldDiscovery & MissionFanfare(Accepted) must stay deferred while Health bootup plays");
 
-        // Advance through the rest of Act 2 (`14.80 s -> 27.1857 s`, ~12.4 s) until `begin_glacial_escort`
+        // Advance through the rest of Act 2 (`14.80 s -> 27.1857 s`, `~12.39 s`) until `begin_glacial_escort`
         // queues BOTH `VO_EP1_FOLLOW_GO` (`4.0 s`) and `VO_EP1_ANGEL_ECHO` (`9.5 s`) in the same tick.
         let mut escort_out = None;
+        let mut saw_discovery = false;
+        let mut saw_accepted = false;
         for _ in 0..160 {
             let out = ctrl.step(0.1, origin, 0.0, &mut doors);
+            if out.world_discovery.as_ref().map(|w| w.area_name.as_str()) == Some("WINDSHEAR WASTE") {
+                saw_discovery = true;
+            }
+            if out.mission_fanfare.as_ref().map(|m| m.kind) == Some(MissionFanfareKind::Accepted) {
+                saw_accepted = true;
+            }
             if out
                 .dialog_requests
                 .iter()
@@ -18635,9 +19163,11 @@ mod tests {
                 escort_out = Some(out);
                 break;
             }
-            // Throughout Act 2 while Health bootup (`16.0 s`) is still running, banners stay deferred.
-            assert!(out.world_discovery.is_none());
-            assert!(out.mission_fanfare.is_none());
+            // While Health bootup (`12.39 s`) is still running, banners stay deferred.
+            if out.hud_bootup.is_some_and(|b| b.active) {
+                assert!(out.world_discovery.is_none());
+                assert!(out.mission_fanfare.is_none());
+            }
         }
         let f_trigger = escort_out.expect("Act2 completion must queue VO_EP1_FOLLOW_GO + VO_EP1_ANGEL_ECHO");
         assert!(f_trigger.dialog_requests.iter().any(|d| d.event_name.as_deref() == Some(VO_EP1_FOLLOW_GO)), "Claptrap follow VO must queue first");
@@ -18648,15 +19178,27 @@ mod tests {
         assert!(f_trigger.echo_caller.is_none(), "Angel ECHO must not appear on the same tick Claptrap starts VO_EP1_FOLLOW_GO");
         let f_mid_ct = ctrl.step(3.5, origin, 0.0, &mut doors);
         assert!(f_mid_ct.echo_caller.is_none(), "Angel ECHO must still wait while Claptrap has ~0.5 s left");
+        if f_mid_ct.world_discovery.as_ref().map(|w| w.area_name.as_str()) == Some("WINDSHEAR WASTE") {
+            saw_discovery = true;
+        }
+        if f_mid_ct.mission_fanfare.as_ref().map(|m| m.kind) == Some(MissionFanfareKind::Accepted) {
+            saw_accepted = true;
+        }
 
-        // Right around `+3.6 s` after Act 2 end (`12.4 + 3.6 = 16.0 s` after handover), `Health`
+        // Right around Act 2 end (`12.39 s` after handover at `14.80 s` -> `27.19 s`), `Health`
         // bootup finishes and releases the deferred `WINDSHEAR WASTE` discovery & `Accepted` fanfare,
         // AND at `+4.1 s` Claptrap finishes `VO_EP1_FOLLOW_GO` so Angel's ECHO banner appears!
         let f_angel_start = ctrl.step(0.6, origin, 0.0, &mut doors);
+        if f_angel_start.world_discovery.as_ref().map(|w| w.area_name.as_str()) == Some("WINDSHEAR WASTE") {
+            saw_discovery = true;
+        }
+        if f_angel_start.mission_fanfare.as_ref().map(|m| m.kind) == Some(MissionFanfareKind::Accepted) {
+            saw_accepted = true;
+        }
         assert_eq!(f_angel_start.echo_caller.as_ref().map(|e| e.caller_name.as_str()), Some("Angel"), "Angel ECHO must appear once Claptrap finishes VO_EP1_FOLLOW_GO");
-        assert!(f_angel_start.hud_bootup.is_none(), "Health bootup (16.0 s) must have completed cleanly");
-        assert_eq!(f_angel_start.world_discovery.as_ref().map(|w| w.area_name.as_str()), Some("WINDSHEAR WASTE"), "deferred WorldDiscovery must fire once Health bootup completes");
-        assert_eq!(f_angel_start.mission_fanfare.as_ref().map(|m| m.kind), Some(MissionFanfareKind::Accepted), "deferred MissionFanfare(Accepted) must fire once Health bootup completes");
+        assert!(f_angel_start.hud_bootup.is_none(), "Health bootup must have completed cleanly");
+        assert!(saw_discovery, "deferred WorldDiscovery must fire once Health bootup completes");
+        assert!(saw_accepted, "deferred MissionFanfare(Accepted) must fire once Health bootup completes");
 
         // Angel's ECHO banner must remain visible across its full ~9.5 s duration and then expire!
         let f_angel_mid = ctrl.step(8.5, origin, 0.0, &mut doors);
@@ -18775,21 +19317,21 @@ mod tests {
         );
         assert!(f_queued.echo_caller.is_none(), "Angel ECHO must wait behind Health HUD bootup");
 
-        // Past VO_EP1_FOLLOW_GO (`+5.0 s`) and near end of Health bootup (`+15.0 s`), Angel's
-        // ECHO banner must STILL wait so it never collides with `p1.init` `"health"`.
+        // Past VO_EP1_FOLLOW_GO (`+5.0 s`) and near end of Health bootup (`+11.55 s` of `12.39 s`),
+        // Angel's ECHO banner must STILL wait so it never collides with `p1.init` `"health"`.
         let f_after_follow = ctrl.step(5.0, origin, 0.0, &mut doors);
         assert!(f_after_follow.hud_bootup.is_some_and(|b| b.active), "Health HUD bootup should still be running at +5.05 s");
         assert!(f_after_follow.echo_caller.is_none(), "Angel ECHO must stay hidden while Health bootup is still running");
-        let f_near_boot_end = ctrl.step(10.0, origin, 0.0, &mut doors);
-        assert!(f_near_boot_end.hud_bootup.is_some_and(|b| b.active), "Health HUD bootup should still be running at +15.05 s");
+        let f_near_boot_end = ctrl.step(6.5, origin, 0.0, &mut doors);
+        assert!(f_near_boot_end.hud_bootup.is_some_and(|b| b.active), "Health HUD bootup should still be running at +11.55 s");
         assert!(f_near_boot_end.echo_caller.is_none(), "Angel ECHO must not collide with the final second of Health bootup");
 
-        // Once the full `16.0 s` Health bootup completes (`+16.55 s`), Angel's ECHO dialog request
+        // Once the full `12.39 s` Health bootup completes (`+13.05 s`), Angel's ECHO dialog request
         // (priority 95) AND ECHO banner emit together in lockstep.
         let f_after_boot = ctrl.step(1.5, origin, 0.0, &mut doors);
         let angel_req = f_after_boot.dialog_requests.iter().find(|d| d.event_name.as_deref() == Some(VO_EP1_ANGEL_ECHO)).expect("VO_EP1_ANGEL_ECHO request must emit once Health bootup completes");
         assert_eq!(angel_req.priority, 95, "VO_EP1_ANGEL_ECHO must have priority 95 so Claptrap barks never preempt Angel");
-        assert!(f_after_boot.hud_bootup.is_none(), "Health HUD bootup must be complete at +16.55 s");
+        assert!(f_after_boot.hud_bootup.is_none(), "Health HUD bootup must be complete at +13.05 s");
         assert_eq!(f_after_boot.echo_caller.as_ref().map(|e| e.caller_name.as_str()), Some("Angel"), "Angel ECHO must activate cleanly right after Health bootup completes");
     }
 
@@ -19789,14 +20331,15 @@ mod tests {
 
         // 3. Eye-Rip ToggleEyeOff (8.20 s) -> Knuckle Dragger cutscene prop holds ClaptrapEye;
         //    live combat Knuckle Dragger holds ClaptrapEye until defeated!
-        ctrl.eye_rip_cutscene = Some(EyeRipCutsceneState {
-            elapsed_sec: 0.0,
-            duration_sec: EYE_RIP_CUTSCENE_DURATION_SEC,
-            active_camera_index: 0,
-            eye_toggled_off: false,
-            anchor_pos_uu: origin,
-            anchor_yaw_rad: 0.0,
-        });
+        ctrl.eye_rip_cutscene = Some(EyeRipCutsceneState::new(
+            0.0,
+            EYE_RIP_CUTSCENE_DURATION_SEC,
+            0,
+            false,
+            origin,
+            0.0,
+            false,
+        ));
         let f_pre_rip = step_secs(&mut ctrl, &mut doors, 5.0);
         let kd_prop_pre = f_pre_rip.actors.iter().find(|a| a.id == "eye_rip_knuckle_dragger_prop").unwrap();
         assert_eq!(kd_prop_pre.held_prop(), StoryHeldPropKind::None);

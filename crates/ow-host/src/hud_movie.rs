@@ -106,6 +106,11 @@ pub const MAYA_CHARACTER_FRAME: u32 = 6;
 /// hidden on frame `1` / `"none"` below this level; **UNVERIFIED** live HUD read at Lv 1..4).
 pub const HUD_ACTION_SKILL_UNLOCK_LEVEL: u32 = 5;
 
+/// Playback rate scale (`30.0 / 24.0 = 1.25x`) applied while `p1.init` `"health"` runs so its
+/// 366 frames (`F2..F368`) complete in `~12.27..12.39 s` aligned with Act 2 end (`14.80 + 12.39 = 27.19 s`)
+/// rather than overrunning to `30.13 s` at 24 fps (**UNVERIFIED** live).
+pub const HUD_BOOTUP_HEALTH_SWF_RATE_SCALE: f32 = 30.0 / 24.0;
+
 /// Minimum cooldown (seconds) between `WillowHUDGFxMovie::UpdateBootup` triggers on `p1.init`
 /// (`docs/verification/NATIVE_HUD_BOOTUP.md:23-27`; **UNVERIFIED** live).
 pub const HUD_BOOTUP_COOLDOWN_SEC: f32 = 0.2;
@@ -2341,12 +2346,14 @@ impl HudBootupModule {
         }
     }
 
-    /// Authored 24 fps playback duration ceiling (seconds, plus ~0.5 s safety margin so `p1.init`'s
-    /// own F368 `"none"` / `fly_in_dismiss_frame_range` is the normal exit) for `UI_HUD/HUD.swf`
-    /// Sprite `926` (`HUD.swf` header frame rate is `24.0 fps`; **UNVERIFIED** live).
+    /// Playback duration ceiling (seconds) for `UI_HUD/HUD.swf` Sprite `926`:
+    /// - `Health`: `12.39 s` (30 fps playback of `F2..F368`, aligning `14.80 + 12.39 = 27.19 s`
+    ///   with Act 2 end `27.1857 s` instead of overrunning to `30.13 s`; **UNVERIFIED** live).
+    /// - Single-module bootups: 24 fps ceiling + safety margin so `fly_in_dismiss_frame_range`
+    ///   is the normal exit (**UNVERIFIED** live).
     pub const fn duration_sec(self) -> f32 {
         match self {
-            Self::Health => 16.0,
+            Self::Health => 12.39,
             Self::Weapon => 4.8,
             Self::Grenade => 5.3,
             Self::Skills => 4.7,
@@ -3404,6 +3411,23 @@ impl Default for Bl2HudState {
 }
 
 impl Bl2HudState {
+    /// Records an authentic level-up event on this HUD snapshot, updating `self.level` and
+    /// incrementing `self.level_up_count` so `Bl2HudDriver` triggers `UI_HUD.HUD`'s `p1.levelup`
+    /// (`LEVEL UP!`) SWF banner animation.
+    pub fn record_level_up(&mut self, new_level: u32) {
+        self.level = new_level.max(self.level.saturating_add(1));
+        self.level_up_count = self.level_up_count.saturating_add(1);
+    }
+
+    /// Arms a `p1.init` `"objective"` (`HudBootupModule::Objective`) HUD module bootup trigger
+    /// with monotonic `sequence_id`.
+    pub fn trigger_objective_bootup(&mut self, sequence_id: u64) {
+        self.hud_bootup = Some(HudBootupHudState::for_module(
+            HudBootupModule::Objective,
+            sequence_id.max(1),
+        ));
+    }
+
     /// Builds a [`Bl2HudState`] from `ow-host`'s existing [`HudSnapshot`] and [`LoadoutHudView`]
     /// snapshot views (convenience helper for play-mode integration; falls back to Maya Level 8
     /// defaults for fields not yet present on the snapshots).
@@ -4183,6 +4207,8 @@ pub struct Bl2HudDriver {
     /// activation so `"MY FIRST GUN"` does not clutter the minimap in `ref_01.png` /
     /// `ref_angel_live.png`; **UNVERIFIED** live).
     mission_tracker_unlocked: bool,
+    /// Monotonic count of `p1.levelup` (`LEVEL UP!`) native SWF animations triggered by this driver.
+    level_up_triggers_fired: u64,
     avm_calls_total: u64,
 }
 
@@ -4253,6 +4279,7 @@ impl Bl2HudDriver {
             hip_crosshair_hidden: false,
             critical_health_warning_active: false,
             mission_tracker_unlocked: true,
+            level_up_triggers_fired: 0,
             avm_calls_total: 0,
         }
     }
@@ -4397,6 +4424,25 @@ impl Bl2HudDriver {
     /// minimap matching `ref_01.png` and `ref_angel_live.png` (**UNVERIFIED** live).
     pub fn set_mission_tracker_unlocked(&mut self, unlocked: bool) {
         self.mission_tracker_unlocked = unlocked;
+    }
+
+    /// Returns the total number of native `p1.levelup` (`LEVEL UP!`) SWF animations triggered.
+    pub fn level_up_triggers_fired(&self) -> u64 {
+        self.level_up_triggers_fired
+    }
+
+    /// Returns the effective SWF timeline delta (seconds) to pass to `RuffleMoviePlayer::advance`,
+    /// scaling `p1.init` `"health"` by [`HUD_BOOTUP_HEALTH_SWF_RATE_SCALE`] (`30/24 = 1.25x`) so
+    /// F2..F368 finishes in `~12.27..12.39 s` aligned with Act 2 end (`27.19 s`).
+    pub fn effective_swf_advance_dt(&self, delta_seconds: f32) -> f32 {
+        if !delta_seconds.is_finite() || delta_seconds <= 0.0 {
+            return 0.0;
+        }
+        if self.is_health_bootup_playing() {
+            delta_seconds * HUD_BOOTUP_HEALTH_SWF_RATE_SCALE
+        } else {
+            delta_seconds
+        }
     }
 
     /// Returns whether the top-right mission tracker is unlocked for display once HUD bootup is ready.
@@ -4661,7 +4707,8 @@ impl Bl2HudDriver {
         state: &Bl2HudState,
         delta_seconds: f32,
     ) -> Result<bool, MovieError> {
-        let _ = player.advance(self.movie, delta_seconds)?;
+        let swf_dt = self.effective_swf_advance_dt(delta_seconds);
+        let _ = player.advance(self.movie, swf_dt)?;
         self.sync_after_advance(player, state, delta_seconds)
     }
 
@@ -5176,6 +5223,10 @@ impl Bl2HudDriver {
             self.last.xp_frame = Some(xpf);
         }
         let cur_xp_frac = sanitize_unit_frac(state.xp_fraction);
+        let level_increased = matches!(
+            self.last.xp_progress,
+            Some((prev_lvl, _)) if state.level > prev_lvl
+        );
         let xp_increased = match self.last.xp_progress {
             Some((prev_lvl, prev_frac)) => {
                 state.level > prev_lvl
@@ -5509,18 +5560,28 @@ impl Bl2HudDriver {
             }
             _ => {}
         }
-        match self.last.level_up_count {
+        let level_up_count_advanced = match self.last.level_up_count {
             None => {
                 self.last.level_up_count = Some(state.level_up_count);
+                state.level_up_count > 0
             }
             Some(prev) if state.level_up_count > prev => {
-                self.goto_and_stop_label(player, Some("p1.levelup"), "stop")?;
-                self.goto_and_play_label(player, Some("p1.levelup"), "go")?;
-                self.oneshot_anim_remaining_sec =
-                    self.oneshot_anim_remaining_sec.max(HUD_LEVELUP_ANIM_DURATION_SEC);
                 self.last.level_up_count = Some(state.level_up_count);
+                true
             }
-            _ => {}
+            Some(_) => false,
+        };
+        if (level_up_count_advanced || (level_increased && state.hud_booted))
+            && !health_bootup_in_flight
+        {
+            if self.p1_keys.contains("levelup") {
+                let _ = self.set_bool(player, "p1.levelup._visible", true);
+            }
+            self.goto_and_stop_label(player, Some("p1.levelup"), "stop")?;
+            self.goto_and_play_label(player, Some("p1.levelup"), "go")?;
+            self.oneshot_anim_remaining_sec =
+                self.oneshot_anim_remaining_sec.max(HUD_LEVELUP_ANIM_DURATION_SEC);
+            self.level_up_triggers_fired = self.level_up_triggers_fired.saturating_add(1);
         }
 
         // 13. Minimap & ECHO container visibility toggle (`p1.minimapEcho` parents both `minimap` and `echo`).
@@ -8901,6 +8962,17 @@ impl Bl2HudDriver {
             || reached_fly_in
             || injured_interrupt
         {
+            // Immediately unlock `mission_tracker_unlocked` when `p1.init` `"health"` reaches
+            // F368 / finishes (or `"objective"` finishes) so `p1.MissionNotifications` restores on
+            // the exact completion tick with ZERO ~0.7 s stall!
+            if !injured_interrupt
+                && matches!(
+                    playing.module,
+                    HudBootupModule::Health | HudBootupModule::Objective
+                )
+            {
+                self.mission_tracker_unlocked = true;
+            }
             self.goto_and_stop_label(player, Some(clip_path), "none")?;
             self.set_bool(player, &format!("{clip_path}._visible"), false)?;
             self.restore_hud_modules_after_bootup(player, state)?;
@@ -18824,7 +18896,7 @@ mod w2_killskill_badges_toasts_tests {
 
     #[test]
     fn health_bootup_24fps_survives_early_inactive_no_frame0_flash_and_resets_on_unboot() {
-        assert_eq!(HudBootupModule::Health.duration_sec(), 16.0);
+        assert_eq!(HudBootupModule::Health.duration_sec(), 12.39);
         assert_eq!(HudBootupModule::Weapon.duration_sec(), 4.8);
         assert_eq!(HudBootupModule::Grenade.duration_sec(), 5.3);
         assert_eq!(HudBootupModule::Skills.duration_sec(), 4.7);
@@ -18877,12 +18949,12 @@ mod w2_killskill_badges_toasts_tests {
         // while `hud_booted` stays `true`. `p1.init` MUST stay playing and MUST NOT force minimap visible!
         state.hud_bootup = None;
         state.show_minimap = false;
-        assert!(driver.sync_after_advance(&mut player, &state, 12.5).unwrap());
+        assert!(driver.sync_after_advance(&mut player, &state, 9.0).unwrap());
         state.show_minimap = true;
         assert!(driver.sync_after_advance(&mut player, &state, 2.5).unwrap());
         assert!(
             driver.is_health_bootup_playing(),
-            "Health bootup must survive past old 12.5 s 30 fps cutoff to full 16.0 s 24 fps ceiling"
+            "Health bootup must survive mid-bootup through 11.5 s toward 12.39 s Act 2 end"
         );
         assert_eq!(
             player.get_variable(handle, "p1.init._visible").unwrap(),
@@ -18896,7 +18968,7 @@ mod w2_killskill_badges_toasts_tests {
             "sync_state must not force minimap._visible = true while Health bootup is playing"
         );
 
-        // Crossing 16.0 s (+1.2 s -> 16.2 s): `p1.init` completes and restores all HUD modules cleanly.
+        // Crossing 12.39 s (+1.2 s -> 12.7 s): `p1.init` completes and restores all HUD modules cleanly.
         assert!(driver.sync_after_advance(&mut player, &state, 1.2).unwrap());
         assert!(!driver.is_hud_bootup_playing());
         assert!(!driver.is_health_bootup_playing());
@@ -21527,5 +21599,61 @@ mod w2_killskill_badges_toasts_tests {
             AsValue::Bool(false),
             "p1.xp must hide immediately upon wrapping back to Frame 1"
         );
+    }
+
+    #[test]
+    fn p1_init_unlocks_mission_tracker_at_f368_and_level_up_triggers_native_swf_banner() {
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&ow_ui::movie::MovieDescriptor::new(
+                "UI_HUD/HUD.swf",
+                build_synthetic_hud_swf_for_bootup_test(),
+            ))
+            .unwrap();
+        let mut driver = Bl2HudDriver::new(handle);
+        driver.set_apply_3d_turn(false);
+        driver.set_mission_tracker_unlocked(false);
+
+        let mut state = Bl2HudState::default();
+        state.hud_booted = false;
+        state.level = 1;
+        state.level_up_count = 0;
+        state.mission_tracker = Some(MissionTrackerState::new(
+            "Synth Mission",
+            vec![MissionTrackerLine::new("Follow Claptrap", false, false)],
+        ));
+        assert!(driver.tick(&mut player, &state, 1.0 / 24.0).unwrap());
+
+        // Start Health bootup: effective SWF rate scales by 1.25x (30/24 fps) and tracker stays locked.
+        state.hud_booted = true;
+        state.hud_bootup = Some(HudBootupHudState::for_module(HudBootupModule::Health, 1));
+        assert!(driver.sync_after_advance(&mut player, &state, 1.0 / 24.0).unwrap());
+        assert!(driver.is_health_bootup_playing());
+        assert!(!driver.is_mission_tracker_unlocked());
+        assert!((driver.effective_swf_advance_dt(1.0) - HUD_BOOTUP_HEALTH_SWF_RATE_SCALE).abs() < 1e-5);
+
+        // Complete at 12.40 s (aligned with Act 2 end 27.19 s): mission_tracker_unlocked flips immediately!
+        assert!(driver.sync_after_advance(&mut player, &state, 12.40).unwrap());
+        assert!(!driver.is_health_bootup_playing());
+        assert!(
+            driver.is_mission_tracker_unlocked(),
+            "mission_tracker_unlocked must flip immediately when p1.init completes"
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.MissionNotifications._visible").unwrap(),
+            AsValue::Bool(true)
+        );
+
+        // Increment level_up_count -> triggers p1.levelup "go" native SWF banner & transient window!
+        assert_eq!(driver.level_up_triggers_fired(), 0);
+        state.record_level_up(2);
+        assert!(driver.sync_after_advance(&mut player, &state, 1.0 / 30.0).unwrap());
+        assert_eq!(driver.level_up_triggers_fired(), 1);
+        assert!(driver.has_active_transient_animation());
+
+        // Increasing state.level alone (even when caller left level_up_count unchanged) ALSO triggers p1.levelup!
+        state.level = 3;
+        assert!(driver.sync_after_advance(&mut player, &state, 1.0 / 30.0).unwrap());
+        assert_eq!(driver.level_up_triggers_fired(), 2);
     }
 }
