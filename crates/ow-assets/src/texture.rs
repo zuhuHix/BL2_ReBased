@@ -1650,6 +1650,162 @@ pub fn bc3_has_alpha_below_255(
     Ok(false)
 }
 
+/// UE3 `TextureAddress` coordinate wrapping mode read from a `Texture2D`'s `AddressX`/`AddressY` tags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TextureAddressMode {
+    #[default]
+    Wrap,
+    Clamp,
+    Mirror,
+}
+
+impl TextureAddressMode {
+    /// Parses a UE3 `TextureAddress` enum name (`TA_Wrap`, `TA_Clamp`, `TA_Mirror`).
+    pub fn from_ue3_name(name: &str) -> Self {
+        match name {
+            "TA_Clamp" => Self::Clamp,
+            "TA_Mirror" => Self::Mirror,
+            _ => Self::Wrap,
+        }
+    }
+}
+
+/// Cooked `Texture2D` sampler metadata read from its tagged properties: `SRGB`, `AddressX`, and `AddressY`.
+///
+/// UE3's `UTexture` CDO defaults `SRGB = true`, `AddressX = TA_Wrap`, and `AddressY = TA_Wrap`.
+/// When `SRGB` is omitted, normal/grayscale/HDR `CompressionSettings` (`TC_Normalmap*`,
+/// `TC_Grayscale`, `TC_Displacementmap`, `TC_HighDynamicRange`) default to linear (`false`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Texture2dFlags {
+    pub srgb: bool,
+    pub address_x: TextureAddressMode,
+    pub address_y: TextureAddressMode,
+}
+
+impl Default for Texture2dFlags {
+    fn default() -> Self {
+        Self {
+            srgb: true,
+            address_x: TextureAddressMode::Wrap,
+            address_y: TextureAddressMode::Wrap,
+        }
+    }
+}
+
+/// Reads cooked `SRGB`, `AddressX`, and `AddressY` tags from a `Texture2D` (or lighting/weightmap
+/// `Texture2D` subclass) export.
+pub fn read_texture_2d_flags(
+    package: &Package,
+    index: i32,
+    property_offset: usize,
+    typer: &dyn ArrayTyper,
+) -> Result<Texture2dFlags, AssetError> {
+    let class = class_name_str(package, index)?;
+    check(
+        class == "Texture2D"
+            || class == "TerrainWeightMapTexture"
+            || class == "LightMapTexture2D"
+            || class == "ShadowMapTexture2D",
+        AssetError::NotTexture,
+    )?;
+    let walked = props::read_tagged(package, index, property_offset, typer)?;
+    let mut explicit_srgb: Option<bool> = None;
+    let mut compression_linear = false;
+    let mut address_x = TextureAddressMode::Wrap;
+    let mut address_y = TextureAddressMode::Wrap;
+
+    for entry in &walked.entries {
+        if entry.index != 0 {
+            continue;
+        }
+        if entry.name.eq_ignore_ascii_case("SRGB") {
+            if let props::PropValue::Bool(v) = entry.value {
+                explicit_srgb = Some(v);
+            }
+        } else if entry.name.eq_ignore_ascii_case("CompressionSettings") {
+            if let props::PropValue::Enum(ref name) = entry.value {
+                let leaf = name.rsplit('.').next().unwrap_or(name);
+                compression_linear = matches!(
+                    leaf,
+                    "TC_Normalmap"
+                        | "TC_NormalmapAlpha"
+                        | "TC_NormalmapUncompressed"
+                        | "TC_NormalmapBC5"
+                        | "TC_Grayscale"
+                        | "TC_Displacementmap"
+                        | "TC_HighDynamicRange"
+                );
+            }
+        } else if entry.name.eq_ignore_ascii_case("AddressX") {
+            if let props::PropValue::Enum(ref name) = entry.value {
+                let leaf = name.rsplit('.').next().unwrap_or(name);
+                address_x = TextureAddressMode::from_ue3_name(leaf);
+            }
+        } else if entry.name.eq_ignore_ascii_case("AddressY") {
+            if let props::PropValue::Enum(ref name) = entry.value {
+                let leaf = name.rsplit('.').next().unwrap_or(name);
+                address_y = TextureAddressMode::from_ue3_name(leaf);
+            }
+        }
+    }
+
+    Ok(Texture2dFlags {
+        srgb: explicit_srgb.unwrap_or(!compression_linear),
+        address_x,
+        address_y,
+    })
+}
+
+/// Cooked `Engine.TextureCube` face object references (`[FacePosX, FaceNegX, FacePosY, FaceNegY,
+/// FacePosZ, FaceNegZ]`, matching WebGPU `TextureViewDimension::Cube` layers `0..6`) and `SRGB` flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextureCubeFaceRefs {
+    pub faces: [i32; 6],
+    pub srgb: Option<bool>,
+}
+
+/// Reads cooked `FacePosX`, `FaceNegX`, `FacePosY`, `FaceNegY`, `FacePosZ`, `FaceNegZ` object
+/// references and optional `SRGB` tag from an `Engine.TextureCube` export.
+///
+/// Confirmed against cooked `Glacial_P.upk` `Engine.TextureCube` exports
+/// (`Prop_Skybox.MoveMe.R2Tex_SnowTempCubeStatic`, `FX_Shared_Gradients.Textures.Tex_CubeMap_Generic`).
+pub fn read_texture_cube_face_refs(
+    package: &Package,
+    index: i32,
+    property_offset: usize,
+    typer: &dyn ArrayTyper,
+) -> Result<TextureCubeFaceRefs, AssetError> {
+    let class = class_name_str(package, index)?;
+    check(class == "TextureCube", AssetError::NotTexture)?;
+    let walked = props::read_tagged(package, index, property_offset, typer)?;
+    const FACE_NAMES: [&str; 6] = [
+        "FacePosX", "FaceNegX", "FacePosY", "FaceNegY", "FacePosZ", "FaceNegZ",
+    ];
+    let mut faces = [0i32; 6];
+    let mut srgb: Option<bool> = None;
+    for entry in &walked.entries {
+        if entry.index != 0 {
+            continue;
+        }
+        if entry.name.eq_ignore_ascii_case("SRGB") {
+            if let props::PropValue::Bool(v) = entry.value {
+                srgb = Some(v);
+            }
+            continue;
+        }
+        for (slot, want) in FACE_NAMES.iter().enumerate() {
+            if entry.name.eq_ignore_ascii_case(want) {
+                if let props::PropValue::Object(obj_ref) = entry.value {
+                    faces[slot] = obj_ref;
+                }
+                break;
+            }
+        }
+    }
+    check(faces.iter().all(|&r| r != 0), AssetError::NoResidentMip)?;
+    Ok(TextureCubeFaceRefs { faces, srgb })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

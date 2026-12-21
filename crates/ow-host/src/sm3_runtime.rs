@@ -25,14 +25,18 @@ use std::time::Instant;
 
 use ow_core::DetMap;
 
-use crate::draw::{LightMode, MaterialSlot, ShadowMode, Sm3MaterialData, VERTEX_BYTES};
+use crate::draw::{
+    LightMode, MaterialSlot, ShadowMode, Sm3MaterialData, Sm3TextureFlags, VERTEX_BYTES,
+};
 use crate::executor::block_on;
 use crate::frame::Mat4;
+use crate::material::TexAddressMode;
 use crate::postprocess::SCENE_HDR_FORMAT;
 use crate::sm3_wgsl::{
     CompiledSm3Shader, MAX_CONST_ARRAY_LEN, MaterialShaderMapEntry, MaterialShaderRef,
-    RefShaderCacheIndex, Sm3DiskCache, Sm3ParamRegSet, Sm3SamplerDim, Sm3Semantic, Sm3Stage,
-    Sm3UniformExpr, Sm3UniformExpressionSet, Sm3UniformParamLookup, sm3_bytecode_cache_key,
+    RefShaderCacheIndex, Sm3Decl, Sm3DiskCache, Sm3Inst, Sm3ParamRegSet, Sm3RegType,
+    Sm3SamplerDim, Sm3Semantic, Sm3Src, Sm3Stage, Sm3UniformExpr, Sm3UniformExpressionSet,
+    Sm3UniformParamLookup, decode_sm3, sm3_bytecode_cache_key,
 };
 
 /// Environment variable controlling live runtime SM3->WGSL material shader execution in
@@ -132,6 +136,8 @@ pub struct Sm3BindStats {
     pub total_batches: usize,
     pub additive_sun_batches: usize,
     pub scene_copy_batches: usize,
+    pub bound_cube_textures: usize,
+    pub real_cube_sampler_binds: usize,
     pub unique_pipelines: usize,
     pub disk_cached_shaders: usize,
     pub fresh_compiled_shaders: usize,
@@ -143,10 +149,12 @@ impl Sm3BindStats {
     /// Formats the standardized map-load binding summary line.
     pub fn log_line(&self) -> String {
         format!(
-            "sm3 runtime: bound {}/{} materials ({} unique pipelines, cached={}, fallback={}) in {} ms",
+            "sm3 runtime: bound {}/{} materials ({} unique pipelines, cubes={} ({} binds), cached={}, fallback={}) in {} ms",
             self.bound_materials,
             self.total_materials,
             self.unique_pipelines,
+            self.bound_cube_textures,
+            self.real_cube_sampler_binds,
             self.disk_cached_shaders,
             self.fallback_materials,
             self.elapsed_ms,
@@ -640,6 +648,347 @@ pub fn is_runtime_compatible_ps(compiled: &CompiledSm3Shader) -> bool {
 // Standardized Instanced Vertex Adapter WGSL Generator (`UNVERIFIED`)
 // ============================================================================
 
+/// Role assigned to `COLOR0` in the SM3 vertex adapter, resolved from the paired compiled
+/// vertex shader's `FVertexFactory` input->output semantic flow instead of guessing from
+/// `has_color0 && has_color1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum Sm3Color0Role {
+    /// `COLOR0` carries vertex color & alpha (`vcolor` / `OverrideVertexColors` / shoreline mask).
+    #[default]
+    VColor,
+    /// `COLOR0` carries UE3 `TangentToWorld0` (`vec4(wt, 0.0)`).
+    WorldTangent,
+}
+
+/// Role assigned to `COLOR1` in the SM3 vertex adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum Sm3Color1Role {
+    /// `COLOR1` carries UE3 `TangentToWorld2` (`vec4(wn, handedness)`).
+    #[default]
+    WorldNormal,
+    /// `COLOR1` carries vertex color & alpha (`vcolor`).
+    VColor,
+}
+
+/// Resolved inter-stage `COLOR0`/`COLOR1`/`TEXCOORD` vertex-color & tangent-basis mapping for one
+/// compiled SM3 pixel shader (`UNVERIFIED` against live `Borderlands2.exe`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct Sm3AdapterSemantics {
+    pub color0: Sm3Color0Role,
+    pub color1: Sm3Color1Role,
+    /// When the paired vertex shader routes vertex `COLOR0` into a `TEXCOORD<m>` interpolator
+    /// (because `COLOR0`/`COLOR1` hold `TangentToWorld0`/`TangentToWorld2`), records `Some(m)`.
+    pub vcolor_texcoord: Option<u8>,
+}
+
+const TAINT_VCOLOR: u8 = 1;
+const TAINT_TANGENT: u8 = 2;
+const TAINT_NORMAL: u8 = 4;
+const TAINT_OTHER: u8 = 8;
+
+#[inline]
+fn src_taint_vec(
+    src: &Sm3Src,
+    in_taint: &[[u8; 4]; 32],
+    r_taint: &[[u8; 4]; 64],
+) -> [u8; 4] {
+    let idx = src.reg_num as usize;
+    let base = match src.reg_type {
+        Sm3RegType::Input => in_taint.get(idx).copied().unwrap_or([TAINT_OTHER; 4]),
+        Sm3RegType::Temp => r_taint.get(idx).copied().unwrap_or([TAINT_OTHER; 4]),
+        _ => [TAINT_OTHER; 4],
+    };
+    [
+        base[(src.swizzle[0] & 3) as usize],
+        base[(src.swizzle[1] & 3) as usize],
+        base[(src.swizzle[2] & 3) as usize],
+        base[(src.swizzle[3] & 3) as usize],
+    ]
+}
+
+#[inline]
+fn or_vec4(a: [u8; 4], b: [u8; 4]) -> [u8; 4] {
+    [a[0] | b[0], a[1] | b[1], a[2] | b[2], a[3] | b[3]]
+}
+
+#[inline]
+fn reduce_or4(v: [u8; 4]) -> u8 {
+    v[0] | v[1] | v[2] | v[3]
+}
+
+/// Infers exact [`Sm3AdapterSemantics`] (`COLOR0` / `COLOR1` / `TEXCOORD` roles) from a paired
+/// compiled D3D9 SM3 vertex shader's `dcl` semantics and per-component register dataflow so vertex
+/// colors and shoreline alpha masks in `COLOR0` are never clobbered by world tangents and packed
+/// `TEXCOORD` interpolators (e.g. `o0.xy = uv; o0.w = vcolor.a`) are never misclassified as pure
+/// `vcolor`.
+pub fn infer_adapter_semantics_from_vs(vs_bytecode: &[u8]) -> Sm3AdapterSemantics {
+    let Ok(decoded) = decode_sm3(vs_bytecode) else {
+        return Sm3AdapterSemantics::default();
+    };
+    if decoded.stage != Sm3Stage::Vertex {
+        return Sm3AdapterSemantics::default();
+    }
+    let mut in_taint = [[TAINT_OTHER; 4]; 32];
+    let mut out_sem: [(Option<(Sm3Semantic, u8)>, u8); 16] = [(None, 0); 16];
+    for decl in &decoded.declarations {
+        match decl {
+            Sm3Decl::Input {
+                semantic,
+                usage_index,
+                reg_type: Sm3RegType::Input,
+                reg_num,
+                ..
+            } => {
+                if let Some(slot) = in_taint.get_mut(*reg_num as usize) {
+                    match (semantic, usage_index) {
+                        // In UE3 `FLocalVertexFactory` D3D9 SM3 vertex shaders, vertex color is
+                        // bound to `COLOR1` while `COLOR0` carries `LightMapCoordinate` (`lm_uv`)
+                        // on `*LightMapTexturePolicy` shaders; never misclassify `COLOR0` as
+                        // vertex color or overwrite `TEXCOORD2` (`lm_uv`)!
+                        (Sm3Semantic::Color, 1) => *slot = [TAINT_VCOLOR; 4],
+                        (Sm3Semantic::Tangent, 0) => *slot = [TAINT_TANGENT; 4],
+                        (Sm3Semantic::Normal, 0) => *slot = [TAINT_NORMAL; 4],
+                        _ => *slot = [TAINT_OTHER; 4],
+                    }
+                }
+            }
+            Sm3Decl::Output {
+                semantic,
+                usage_index,
+                reg_num,
+                ..
+            } => {
+                if let Some(slot) = out_sem.get_mut(*reg_num as usize) {
+                    slot.0 = Some((*semantic, *usage_index));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut r_taint = [[0u8; 4]; 64];
+    let mut o_taint = [[0u8; 4]; 16];
+    let mut attr_taint = [[0u8; 4]; 4];
+    let mut cf_depth: usize = 0;
+
+    for inst in &decoded.instructions {
+        match inst {
+            Sm3Inst::If(_) | Sm3Inst::Ifc(..) | Sm3Inst::Rep(_) | Sm3Inst::Loop(..) => {
+                cf_depth = cf_depth.saturating_add(1);
+                continue;
+            }
+            Sm3Inst::Endif | Sm3Inst::Endrep | Sm3Inst::Endloop => {
+                cf_depth = cf_depth.saturating_sub(1);
+                continue;
+            }
+            _ => {}
+        }
+
+        let (dst, combined) = match inst {
+            Sm3Inst::Mov(d, a)
+            | Sm3Inst::Rcp(d, a)
+            | Sm3Inst::Rsq(d, a)
+            | Sm3Inst::Exp(d, a)
+            | Sm3Inst::Log(d, a)
+            | Sm3Inst::Frc(d, a)
+            | Sm3Inst::Abs(d, a)
+            | Sm3Inst::Dsx(d, a)
+            | Sm3Inst::Dsy(d, a)
+            | Sm3Inst::Sgn(d, a)
+            | Sm3Inst::Mova(d, a) => (d, src_taint_vec(a, &in_taint, &r_taint)),
+            Sm3Inst::Nrm(d, a) | Sm3Inst::Lit(d, a) | Sm3Inst::SinCos(d, a) => {
+                let t = reduce_or4(src_taint_vec(a, &in_taint, &r_taint));
+                (d, [t; 4])
+            }
+            Sm3Inst::Add(d, a, b)
+            | Sm3Inst::Sub(d, a, b)
+            | Sm3Inst::Mul(d, a, b)
+            | Sm3Inst::Min(d, a, b)
+            | Sm3Inst::Max(d, a, b)
+            | Sm3Inst::Slt(d, a, b)
+            | Sm3Inst::Sge(d, a, b)
+            | Sm3Inst::Pow(d, a, b) => (
+                d,
+                or_vec4(
+                    src_taint_vec(a, &in_taint, &r_taint),
+                    src_taint_vec(b, &in_taint, &r_taint),
+                ),
+            ),
+            Sm3Inst::Dp3(d, a, b)
+            | Sm3Inst::Dp4(d, a, b)
+            | Sm3Inst::Dst(d, a, b)
+            | Sm3Inst::Crs(d, a, b) => {
+                let t = reduce_or4(or_vec4(
+                    src_taint_vec(a, &in_taint, &r_taint),
+                    src_taint_vec(b, &in_taint, &r_taint),
+                ));
+                (d, [t; 4])
+            }
+            Sm3Inst::M4x4(d, a, b)
+            | Sm3Inst::M4x3(d, a, b)
+            | Sm3Inst::M3x4(d, a, b)
+            | Sm3Inst::M3x3(d, a, b)
+            | Sm3Inst::M3x2(d, a, b) => {
+                let t = reduce_or4(or_vec4(
+                    src_taint_vec(a, &in_taint, &r_taint),
+                    src_taint_vec(b, &in_taint, &r_taint),
+                )) | TAINT_OTHER;
+                (d, [t; 4])
+            }
+            Sm3Inst::Mad(d, a, b, c)
+            | Sm3Inst::Lrp(d, a, b, c)
+            | Sm3Inst::Cmp(d, a, b, c)
+            | Sm3Inst::Cnd(d, a, b, c) => (
+                d,
+                or_vec4(
+                    or_vec4(
+                        src_taint_vec(a, &in_taint, &r_taint),
+                        src_taint_vec(b, &in_taint, &r_taint),
+                    ),
+                    src_taint_vec(c, &in_taint, &r_taint),
+                ),
+            ),
+            Sm3Inst::Dp2Add(d, a, b, c) => {
+                let t = reduce_or4(or_vec4(
+                    or_vec4(
+                        src_taint_vec(a, &in_taint, &r_taint),
+                        src_taint_vec(b, &in_taint, &r_taint),
+                    ),
+                    src_taint_vec(c, &in_taint, &r_taint),
+                ));
+                (d, [t; 4])
+            }
+            Sm3Inst::Texld { dst, coord, .. }
+            | Sm3Inst::Texldl { dst, coord, .. }
+            | Sm3Inst::Texldd { dst, coord, .. } => {
+                let t = reduce_or4(src_taint_vec(coord, &in_taint, &r_taint)) | TAINT_OTHER;
+                (dst, [t; 4])
+            }
+            _ => continue,
+        };
+        let idx = dst.reg_num as usize;
+        let apply_write = |slot: &mut [u8; 4]| {
+            for ch in 0..4 {
+                if (dst.write_mask & (1 << ch)) != 0 {
+                    if cf_depth == 0 {
+                        slot[ch] = combined[ch];
+                    } else {
+                        slot[ch] |= combined[ch];
+                    }
+                }
+            }
+        };
+        match dst.reg_type {
+            Sm3RegType::Temp => {
+                if let Some(slot) = r_taint.get_mut(idx) {
+                    apply_write(slot);
+                }
+            }
+            Sm3RegType::Output => {
+                if let Some(slot) = o_taint.get_mut(idx) {
+                    apply_write(slot);
+                }
+            }
+            Sm3RegType::AttrOut => {
+                if let Some(slot) = attr_taint.get_mut(idx) {
+                    apply_write(slot);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut sem = Sm3AdapterSemantics::default();
+    let mut color0_taint = reduce_or4(attr_taint[0]);
+    let mut color1_taint = reduce_or4(attr_taint[1]);
+    for (idx, (decl_opt, _)) in out_sem.iter().enumerate() {
+        let Some((s, u)) = *decl_opt else {
+            continue;
+        };
+        let channels = o_taint[idx];
+        let t = reduce_or4(channels);
+        match (s, u) {
+            (Sm3Semantic::Color, 0) => color0_taint |= t,
+            (Sm3Semantic::Color, 1) => color1_taint |= t,
+            // Only treat a TEXCOORD output as pure vertex color when ALL 4 channels carry
+            // exclusively `TAINT_VCOLOR` (no unwritten lanes and zero `TAINT_OTHER`,
+            // `TAINT_TANGENT`, or `TAINT_NORMAL` bits).
+            (Sm3Semantic::TexCoord, tc) if channels == [TAINT_VCOLOR; 4] => {
+                if sem.vcolor_texcoord.is_none() {
+                    sem.vcolor_texcoord = Some(tc);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if (color0_taint & TAINT_TANGENT) != 0 && (color0_taint & TAINT_VCOLOR) == 0 {
+        sem.color0 = Sm3Color0Role::WorldTangent;
+    } else {
+        sem.color0 = Sm3Color0Role::VColor;
+    }
+    if (color1_taint & TAINT_VCOLOR) != 0
+        && (color1_taint & (TAINT_NORMAL | TAINT_TANGENT)) == 0
+    {
+        sem.color1 = Sm3Color1Role::VColor;
+    } else {
+        sem.color1 = Sm3Color1Role::WorldNormal;
+    }
+    sem
+}
+
+/// Resolves [`Sm3AdapterSemantics`] for `ps_ref` by locating its paired vertex shader inside
+/// `shader_map` (`vf_kind`) and inspecting its `FVertexFactory` input->output semantic flow.
+fn resolve_paired_vs_semantics(
+    library: &Sm3ShaderLibrary,
+    shader_map: &MaterialShaderMapEntry,
+    vf_kind: Sm3VertexFactoryKind,
+    ps_ref: &MaterialShaderRef,
+) -> Sm3AdapterSemantics {
+    let Some(mesh) = find_mesh_shader_map_for_vf(shader_map, vf_kind) else {
+        return Sm3AdapterSemantics::default();
+    };
+    let vs_ref = if let Some(rest) = ps_ref.shader_type.strip_prefix("TBasePassPixelShader") {
+        let policy = rest
+            .strip_suffix("NoSkyLight")
+            .or_else(|| rest.strip_suffix("SkyLight"))
+            .unwrap_or(rest);
+        let exact_no_density = format!("TBasePassVertexShader{policy}FNoDensityPolicy");
+        let prefix = format!("TBasePassVertexShader{policy}");
+        mesh.shaders
+            .iter()
+            .find(|s| s.shader_type == exact_no_density)
+            .or_else(|| {
+                mesh.shaders
+                    .iter()
+                    .find(|s| s.shader_type.starts_with(&prefix))
+            })
+            .or_else(|| {
+                mesh.shaders
+                    .iter()
+                    .find(|s| s.shader_type.starts_with("TBasePassVertexShader"))
+            })
+    } else {
+        let want_vs_name = ps_ref.shader_type.replace("PixelShader", "VertexShader");
+        mesh.shaders
+            .iter()
+            .find(|s| s.shader_type == want_vs_name)
+            .or_else(|| {
+                mesh.shaders
+                    .iter()
+                    .find(|s| s.shader_type.starts_with("TBasePassVertexShader"))
+            })
+    };
+    let Some(vs_ref) = vs_ref else {
+        return Sm3AdapterSemantics::default();
+    };
+    let Some(entry) = library.ref_cache.find_shader_by_id(&vs_ref.shader_id) else {
+        return Sm3AdapterSemantics::default();
+    };
+    let bytes = library.ref_cache.shader_bytecode(entry);
+    infer_adapter_semantics_from_vs(bytes)
+}
+
 /// Generates a compact, Naga-valid WGSL vertex shader adapter matching OpenWillow's instanced
 /// `Vertex` + `Instance` + `VertexLight` GPU vertex buffers (`@location(0..15)`) and `@group(2)`
 /// `Globals` uniform layout, emitting the EXACT `@location(k)` inter-stage varyings expected by
@@ -649,25 +998,33 @@ pub fn generate_adapter_vs_wgsl(
     mode: Sm3AdapterMode,
     is_borealis: bool,
 ) -> String {
+    generate_adapter_vs_wgsl_with_semantics(
+        compiled_ps,
+        mode,
+        is_borealis,
+        Sm3AdapterSemantics::default(),
+    )
+}
+
+/// Like [`generate_adapter_vs_wgsl`], with explicit [`Sm3AdapterSemantics`] inferred from the
+/// paired `FVertexFactory` vertex shader so `COLOR0` vertex color/alpha is preserved and true
+/// UV-aligned per-vertex tangents (`@location(10) tangent: vec4<f32>`) drive `wt`/`wb`.
+pub fn generate_adapter_vs_wgsl_with_semantics(
+    compiled_ps: &CompiledSm3Shader,
+    mode: Sm3AdapterMode,
+    is_borealis: bool,
+    semantics: Sm3AdapterSemantics,
+) -> String {
     let mut loc_semantics: BTreeMap<u32, (Sm3Semantic, u8)> = BTreeMap::new();
-    let mut has_color0 = false;
-    let mut has_color1 = false;
     for inp in &compiled_ps.inputs {
-        if inp.semantic == Sm3Semantic::Color && inp.usage_index == 0 {
-            has_color0 = true;
-        }
-        if inp.semantic == Sm3Semantic::Color && inp.usage_index == 1 {
-            has_color1 = true;
-        }
         if let Some(loc) = inp.wgsl_location {
             loc_semantics
                 .entry(loc)
                 .or_insert((inp.semantic, inp.usage_index));
         }
     }
-    let color0_is_tangent = has_color0 && has_color1;
 
-    let mut out = String::with_capacity(2048);
+    let mut out = String::with_capacity(2560);
     out.push_str(
         "// OpenWillow SM3 Runtime Instanced Vertex Adapter (UNVERIFIED)\n\
          struct Sm3AdapterGlobals {\n\
@@ -701,7 +1058,7 @@ pub fn generate_adapter_vs_wgsl(
          struct AdapterVertexIn {\n\
          \x20   @location(0) position: vec3<f32>,\n\
          \x20   @location(1) normal: vec3<f32>,\n\
-         \x20   @location(2) uv: vec2<f32>,\n\
+         \x20   @location(2) uvs: vec4<f32>,\n\
          \x20   @location(3) m0: vec4<f32>,\n\
          \x20   @location(4) m1: vec4<f32>,\n\
          \x20   @location(5) m2: vec4<f32>,\n\
@@ -709,7 +1066,7 @@ pub fn generate_adapter_vs_wgsl(
          \x20   @location(7) n0: vec4<f32>,\n\
          \x20   @location(8) n1: vec4<f32>,\n\
          \x20   @location(9) n2: vec4<f32>,\n\
-         \x20   @location(10) light_uv: vec2<f32>,\n\
+         \x20   @location(10) tangent: vec4<f32>,\n\
          \x20   @location(11) l0: vec4<f32>,\n\
          \x20   @location(12) l1: vec4<f32>,\n\
          \x20   @location(13) l2: vec4<f32>,\n\
@@ -743,9 +1100,18 @@ pub fn generate_adapter_vs_wgsl(
          \x20   let raw_n = nmat * v.normal;\n\
          \x20   let n_len = length(raw_n);\n\
          \x20   let wn = select(vec3<f32>(0.0, 0.0, 1.0), raw_n / max(n_len, 1e-6), n_len > 1e-6);\n\
-         \x20   let ref_up = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(wn.z) > 0.99);\n\
-         \x20   let wt = normalize(cross(ref_up, wn));\n\
-         \x20   let wb = cross(wn, wt);\n\
+         \x20   let m3 = mat3x3<f32>(v.m0.xyz, v.m1.xyz, v.m2.xyz);\n\
+         \x20   let raw_t = m3 * v.tangent.xyz;\n\
+         \x20   let orth_t = raw_t - wn * dot(wn, raw_t);\n\
+         \x20   let t_len = length(orth_t);\n\
+         \x20   let sign_z = select(-1.0, 1.0, wn.z >= 0.0);\n\
+         \x20   let fa = -1.0 / (sign_z + wn.z);\n\
+         \x20   let fb = wn.x * wn.y * fa;\n\
+         \x20   let fb_t = vec3<f32>(1.0 + sign_z * wn.x * wn.x * fa, sign_z * fb, -sign_z * wn.x);\n\
+         \x20   let wt = select(fb_t, orth_t / max(t_len, 1e-6), t_len > 1e-6);\n\
+         \x20   let det_sign = select(1.0, -1.0, determinant(m3) < 0.0);\n\
+         \x20   let t_sign = select(1.0, -1.0, v.tangent.w < 0.0) * det_sign;\n\
+         \x20   let wb = cross(wn, wt) * t_sign;\n\
          \x20   let to_cam = globals.camera_pos.xyz - world.xyz;\n\
          \x20   let ts_cam = vec3<f32>(dot(wt, to_cam), dot(wb, to_cam), dot(wn, to_cam));\n\
          \x20   let ts_up = vec3<f32>(wt.z, wb.z, wn.z);\n\
@@ -765,47 +1131,56 @@ pub fn generate_adapter_vs_wgsl(
          \x20   let vcolor = select(vec4<f32>(1.0, 1.0, 1.0, 1.0), raw_vc, has_vc);\n\
          \x20   let has_s1d = ((v.samples.w >> 1u) & 1u) != 0u;\n\
          \x20   let shadow_1d = select(1.0, f32(v.samples.w >> 16u) * (1.0 / 65535.0), has_s1d);\n\
-         \x20   let lm_uv = v.light_uv * v.l0.xy + v.l0.zw;\n\
-         \x20   let sh_uv = v.light_uv * v.l1.xy + v.l1.zw;\n\
+         \x20   let uv = v.uvs.xy;\n\
+         \x20   let light_uv = v.uvs.zw;\n\
+         \x20   let lm_uv = light_uv * v.l0.xy + v.l0.zw;\n\
+         \x20   let sh_uv = light_uv * v.l1.xy + v.l1.zw;\n\
          \x20   var out: AdapterVertexOut;\n\
          \x20   out.clip = clip;\n",
     );
 
     for (&loc, &(sem, idx)) in &loc_semantics {
-        let expr: &str = match (sem, idx, mode) {
-            (Sm3Semantic::Color, 0, _) if color0_is_tangent => "vec4<f32>(wt, 0.0)",
-            (Sm3Semantic::Color, 0, _) => "vcolor",
-            (Sm3Semantic::Color, 1, _) => "vec4<f32>(wn, 1.0)",
-            (Sm3Semantic::TexCoord, 0, _) => "vec4<f32>(v.uv.x, v.uv.y, v.light_uv.x, v.light_uv.y)",
-            (Sm3Semantic::TexCoord, 1, _) => "vec4<f32>(v.uv.x, v.uv.y, v.light_uv.x, v.light_uv.y)",
-            (Sm3Semantic::TexCoord, 2, Sm3AdapterMode::BasePassTextureLm) => {
-                "vec4<f32>(lm_uv.x, lm_uv.y, sh_uv.x, sh_uv.y)"
+        let expr: &str = if sem == Sm3Semantic::TexCoord && semantics.vcolor_texcoord == Some(idx) {
+            "vcolor"
+        } else {
+            match (sem, idx, mode) {
+                (Sm3Semantic::Color, 0, _) if semantics.color0 == Sm3Color0Role::WorldTangent => {
+                    "vec4<f32>(wt, 0.0)"
+                }
+                (Sm3Semantic::Color, 0, _) => "vcolor",
+                (Sm3Semantic::Color, 1, _) if semantics.color1 == Sm3Color1Role::VColor => "vcolor",
+                (Sm3Semantic::Color, 1, _) => "vec4<f32>(wn, t_sign)",
+                (Sm3Semantic::TexCoord, 0, _) => "vec4<f32>(uv.x, uv.y, light_uv.x, light_uv.y)",
+                (Sm3Semantic::TexCoord, 1, _) => "vec4<f32>(uv.x, uv.y, light_uv.x, light_uv.y)",
+                (Sm3Semantic::TexCoord, 2, Sm3AdapterMode::BasePassTextureLm) => {
+                    "vec4<f32>(lm_uv.x, lm_uv.y, sh_uv.x, sh_uv.y)"
+                }
+                (Sm3Semantic::TexCoord, 2, Sm3AdapterMode::BasePassVertexLm) => {
+                    "vec4<f32>(vlm_sum.x, vlm_sum.y, vlm_sum.z, vlm_dom_luma)"
+                }
+                (Sm3Semantic::TexCoord, 2, Sm3AdapterMode::AdditiveSunLight) => {
+                    "vec4<f32>(lm_uv.x, lm_uv.y, sh_uv.x, sh_uv.y)"
+                }
+                (Sm3Semantic::TexCoord, 2, _) => "vec4<f32>(lm_uv.x, lm_uv.y, sh_uv.x, sh_uv.y)",
+                (Sm3Semantic::TexCoord, 3, _) => "vec4<f32>(ts_cam.x, ts_cam.y, ts_cam.z, 1.0)",
+                (Sm3Semantic::TexCoord, 4, Sm3AdapterMode::AdditiveSunLight) => {
+                    "vec4<f32>(ts_sun.x, ts_sun.y, ts_sun.z, 1.0)"
+                }
+                (Sm3Semantic::TexCoord, 4, _) => "clip",
+                (Sm3Semantic::TexCoord, 5, Sm3AdapterMode::AdditiveSunLight) => {
+                    "vec4<f32>(ts_up.x, ts_up.y, ts_up.z, shadow_1d)"
+                }
+                (Sm3Semantic::TexCoord, 5, _) => "vec4<f32>(ts_up.x, ts_up.y, ts_up.z, 0.0)",
+                (Sm3Semantic::TexCoord, 6, Sm3AdapterMode::AdditiveSunLight) => {
+                    "vec4<f32>(ts_cam.x, ts_cam.y, ts_cam.z, 0.0)"
+                }
+                (Sm3Semantic::TexCoord, 6, _) => "vec4<f32>(ts_sun.x, ts_sun.y, ts_sun.z, 0.0)",
+                (Sm3Semantic::TexCoord, 7, Sm3AdapterMode::AdditiveSunLight) => {
+                    "vec4<f32>(world.x, world.y, world.z, clip.w)"
+                }
+                (Sm3Semantic::TexCoord, 7, _) => "vec4<f32>(0.0, 0.0, 0.0, 1.0)",
+                _ => "vec4<f32>(0.0, 0.0, 0.0, 1.0)",
             }
-            (Sm3Semantic::TexCoord, 2, Sm3AdapterMode::BasePassVertexLm) => {
-                "vec4<f32>(vlm_sum.x, vlm_sum.y, vlm_sum.z, vlm_dom_luma)"
-            }
-            (Sm3Semantic::TexCoord, 2, Sm3AdapterMode::AdditiveSunLight) => {
-                "vec4<f32>(lm_uv.x, lm_uv.y, sh_uv.x, sh_uv.y)"
-            }
-            (Sm3Semantic::TexCoord, 2, _) => "vec4<f32>(lm_uv.x, lm_uv.y, sh_uv.x, sh_uv.y)",
-            (Sm3Semantic::TexCoord, 3, _) => "vec4<f32>(ts_cam.x, ts_cam.y, ts_cam.z, 1.0)",
-            (Sm3Semantic::TexCoord, 4, Sm3AdapterMode::AdditiveSunLight) => {
-                "vec4<f32>(ts_sun.x, ts_sun.y, ts_sun.z, 1.0)"
-            }
-            (Sm3Semantic::TexCoord, 4, _) => "clip",
-            (Sm3Semantic::TexCoord, 5, Sm3AdapterMode::AdditiveSunLight) => {
-                "vec4<f32>(ts_up.x, ts_up.y, ts_up.z, shadow_1d)"
-            }
-            (Sm3Semantic::TexCoord, 5, _) => "vec4<f32>(ts_up.x, ts_up.y, ts_up.z, 0.0)",
-            (Sm3Semantic::TexCoord, 6, Sm3AdapterMode::AdditiveSunLight) => {
-                "vec4<f32>(ts_cam.x, ts_cam.y, ts_cam.z, 0.0)"
-            }
-            (Sm3Semantic::TexCoord, 6, _) => "vec4<f32>(ts_sun.x, ts_sun.y, ts_sun.z, 0.0)",
-            (Sm3Semantic::TexCoord, 7, Sm3AdapterMode::AdditiveSunLight) => {
-                "vec4<f32>(world.x, world.y, world.z, clip.w)"
-            }
-            (Sm3Semantic::TexCoord, 7, _) => "vec4<f32>(0.0, 0.0, 0.0, 1.0)",
-            _ => "vec4<f32>(0.0, 0.0, 0.0, 1.0)",
         };
         let _ = writeln!(out, "    out.o{loc} = {expr};");
     }
@@ -874,6 +1249,8 @@ pub struct Sm3FrameUniforms {
     pub lightmap_tint: [f32; 3],
     pub tod_specular_tint: [f32; 3],
     pub sdf_shadow_params: [f32; 3],
+    /// Cooked `PostProcessSettings.RimShader_Color` linear RGB tint bound to `RimShaderColor`.
+    pub rim_color: [f32; 3],
     pub exposure: f32,
     pub time_sec: f32,
     /// Whether `bReceiveDynamicShadows` should be enabled in SM3 directional light pixel shaders
@@ -884,6 +1261,10 @@ pub struct Sm3FrameUniforms {
     pub cloud_brightness_override: Option<f32>,
     pub cloud_cap_opacity_override: Option<f32>,
     pub sun_spot_brightness_override: Option<f32>,
+    /// Live `DayNightCycle` `Aurora.p_EnableAurara` scalar override (`Some(v)` overrides defaults).
+    pub enable_aurora_override: Option<f32>,
+    /// Live `DayNightCycle` `Horizion_track_color_multiplier` vector override (`Some(rgb)` overrides defaults).
+    pub sky_horizon_color_multiplier_override: Option<[f32; 3]>,
 }
 
 /// Per-draw lighting/batch overrides passed into [`pack_sm3_constants`].
@@ -894,6 +1275,7 @@ pub struct Sm3BatchUniforms {
     pub object_center_radius: [f32; 4],
     pub use_raw_sky: bool,
     pub is_sky: bool,
+    pub is_borealis: bool,
     pub two_sided_sign: f32,
 }
 
@@ -905,6 +1287,7 @@ impl Default for Sm3BatchUniforms {
             object_center_radius: [0.0, 0.0, 0.0, 100.0],
             use_raw_sky: false,
             is_sky: false,
+            is_borealis: false,
             two_sided_sign: 1.0,
         }
     }
@@ -914,11 +1297,13 @@ struct MaterialParamLookup<'a> {
     data: &'a Sm3MaterialData,
     frame: &'a Sm3FrameUniforms,
     is_sky: bool,
+    is_borealis: bool,
 }
 
 impl Sm3UniformParamLookup for MaterialParamLookup<'_> {
     fn scalar_param(&self, name: &str) -> Option<f32> {
-        if self.is_sky {
+        let sky_or_aurora = self.is_sky || self.is_borealis;
+        if sky_or_aurora {
             if name.eq_ignore_ascii_case("Time_of_Day") {
                 // `Mat_SkyTimeOfDay_Master` computes `Periodic(Time_of_Day * 0.01)` (100-unit
                 // cycle). `frame.sky_time_of_day_override` comes from `Lighting::sky_time_of_day()`
@@ -941,12 +1326,19 @@ impl Sm3UniformParamLookup for MaterialParamLookup<'_> {
                     .map(|&(_, v)| v)?;
                 return Some(if mat_tod.is_finite() { mat_tod } else { 0.0 });
             }
+            if (name.eq_ignore_ascii_case("p_EnableAurara")
+                || name.eq_ignore_ascii_case("p_EnableAurora"))
+                && let Some(v) = self.frame.enable_aurora_override
+            {
+                return Some(if v.is_finite() { v } else { 0.0 });
+            }
             if name.eq_ignore_ascii_case("sky_brightness")
                 && let Some(v) = self.frame.sky_brightness_override
             {
                 return Some(v);
             }
-            if name.eq_ignore_ascii_case("p_CouldBrightness")
+            if (name.eq_ignore_ascii_case("p_CouldBrightness")
+                || name.eq_ignore_ascii_case("p_CloudBrightness"))
                 && let Some(v) = self.frame.cloud_brightness_override
             {
                 return Some(v);
@@ -973,6 +1365,18 @@ impl Sm3UniformParamLookup for MaterialParamLookup<'_> {
         if name.eq_ignore_ascii_case("SelectionColor") {
             return Some([0.0, 0.0, 0.0, 1.0]);
         }
+        let sky_or_aurora = self.is_sky || self.is_borealis;
+        if sky_or_aurora
+            && (name.eq_ignore_ascii_case("Horizion_track_color_multiplier")
+                || name.eq_ignore_ascii_case("Horizon_track_color_multiplier"))
+        {
+            // Live `DayNightCycle` override takes strict priority over static cooked defaults.
+            if let Some(rgb) = self.frame.sky_horizon_color_multiplier_override
+                && rgb.iter().all(|c| c.is_finite())
+            {
+                return Some([rgb[0].max(0.0), rgb[1].max(0.0), rgb[2].max(0.0), 1.0]);
+            }
+        }
         if let Some((_, v)) = self
             .data
             .vectors
@@ -981,7 +1385,10 @@ impl Sm3UniformParamLookup for MaterialParamLookup<'_> {
         {
             return Some(*v);
         }
-        if self.is_sky && name.eq_ignore_ascii_case("Horizion_track_color_multiplier") {
+        if sky_or_aurora
+            && (name.eq_ignore_ascii_case("Horizion_track_color_multiplier")
+                || name.eq_ignore_ascii_case("Horizon_track_color_multiplier"))
+        {
             let m = crate::render::SKY_HORIZON_TRACK_COLOR_MULT;
             return Some([m, m, m, 1.0]);
         }
@@ -1048,6 +1455,7 @@ pub fn pack_sm3_constants(
         data: mat,
         frame,
         is_sky: batch.is_sky,
+        is_borealis: batch.is_borealis,
     };
     let c_len = if has_c {
         compiled.const_buffer_len as usize
@@ -1201,7 +1609,26 @@ pub fn pack_sm3_constants(
                         ],
                     );
                 } else if param.name.eq_ignore_ascii_case("DistanceFadeParameters") {
-                    set_c(&mut c_regs, base, [0.0, 0.0, 0.0, 0.0]);
+                    let cooked = mat
+                        .vectors
+                        .iter()
+                        .find(|(n, _)| n.eq_ignore_ascii_case("DistanceFadeParameters"))
+                        .map(|&(_, v)| v)
+                        .unwrap_or([0.0, 0.0, 0.0, 0.0]);
+                    set_c(&mut c_regs, base, cooked);
+                } else if param.name.eq_ignore_ascii_case("RimShaderColor")
+                    || param.name.eq_ignore_ascii_case("RimShader_Color")
+                {
+                    set_c(
+                        &mut c_regs,
+                        base,
+                        [
+                            frame.rim_color[0],
+                            frame.rim_color[1],
+                            frame.rim_color[2],
+                            1.0,
+                        ],
+                    );
                 } else if param.name.eq_ignore_ascii_case("CameraWorldPos") {
                     set_c(
                         &mut c_regs,
@@ -1238,9 +1665,9 @@ pub fn pack_sm3_constants(
                         &mut c_regs,
                         base,
                         [
-                            frame.sun_dir[0],
-                            frame.sun_dir[1],
-                            frame.sun_dir[2],
+                            frame.sun_color[0] * exp,
+                            frame.sun_color[1] * exp,
+                            frame.sun_color[2] * exp,
                             1.0,
                         ],
                     );
@@ -1326,7 +1753,15 @@ pub enum Sm3SamplerSource {
     MaterialTex2D {
         path: String,
         srgb: bool,
-        clamped: bool,
+        address_u: TexAddressMode,
+        address_v: TexAddressMode,
+    },
+    /// Real cooked `Engine.TextureCube` resolved via `PixelUE_TextureCube_*` and its 6 face
+    /// `Texture2D` paths (`[PosX, NegX, PosY, NegY, PosZ, NegZ]`).
+    MaterialTexCube {
+        path: String,
+        faces: [String; 6],
+        srgb: bool,
     },
     FallbackCube,
     Fallback3D,
@@ -1392,19 +1827,31 @@ pub fn resolve_sampler_sources(
 ) -> Vec<(u16, Sm3SamplerDim, Sm3SamplerSource)> {
     let mut out = Vec::with_capacity(compiled.samplers_used.len());
     for decl in &compiled.samplers_used {
+        let ctab = compiled.param_map.iter().find(|p| {
+            p.reg_set == Sm3ParamRegSet::Sampler
+                && decl.slot >= p.base_index
+                && decl.slot < p.base_index.saturating_add(p.num_registers.max(1))
+        });
         if decl.dim == Sm3SamplerDim::TexCube {
-            out.push((decl.slot, decl.dim, Sm3SamplerSource::FallbackCube));
+            let source = match ctab {
+                Some(p) => {
+                    if let Some(cube_idx) = parse_indexed_suffix(&p.name, "PixelTextureCube_")
+                        .or_else(|| parse_indexed_suffix(&p.name, "PixelUE_TextureCube_"))
+                    {
+                        resolve_uniform_texcube_source(exprs.textures_cube.get(cube_idx), mat)
+                    } else {
+                        Sm3SamplerSource::FallbackCube
+                    }
+                }
+                None => Sm3SamplerSource::FallbackCube,
+            };
+            out.push((decl.slot, decl.dim, source));
             continue;
         }
         if decl.dim == Sm3SamplerDim::Tex3D {
             out.push((decl.slot, decl.dim, Sm3SamplerSource::Fallback3D));
             continue;
         }
-        let ctab = compiled.param_map.iter().find(|p| {
-            p.reg_set == Sm3ParamRegSet::Sampler
-                && decl.slot >= p.base_index
-                && decl.slot < p.base_index.saturating_add(p.num_registers.max(1))
-        });
         let source = match ctab {
             Some(p) if p.name.eq_ignore_ascii_case("LightMapTextures") => {
                 if decl.slot == p.base_index {
@@ -1444,6 +1891,87 @@ pub fn resolve_sampler_sources(
     out
 }
 
+fn lookup_cooked_tex_flags(mat: &Sm3MaterialData, path: &str) -> Option<Sm3TextureFlags> {
+    if let Some((_, fl)) = mat
+        .texture_flags
+        .iter()
+        .find(|(p, _)| p.eq_ignore_ascii_case(path))
+    {
+        return Some(*fl);
+    }
+    let short = path.rsplit_once(':').map_or(path, |(_, t)| t);
+    mat.texture_flags
+        .iter()
+        .find(|(p, _)| {
+            let ps = p.rsplit_once(':').map_or(p.as_str(), |(_, t)| t);
+            ps.eq_ignore_ascii_case(short)
+        })
+        .map(|(_, fl)| *fl)
+}
+
+fn lookup_cooked_cube_faces<'a>(
+    mat: &'a Sm3MaterialData,
+    path: &str,
+) -> Option<&'a ([String; 6], bool)> {
+    if let Some((_, c)) = mat
+        .cube_faces
+        .iter()
+        .find(|(p, _)| p.eq_ignore_ascii_case(path))
+    {
+        return Some(c);
+    }
+    let short = path.rsplit_once(':').map_or(path, |(_, t)| t);
+    mat.cube_faces
+        .iter()
+        .find(|(p, _)| {
+            let ps = p.rsplit_once(':').map_or(p.as_str(), |(_, t)| t);
+            ps.eq_ignore_ascii_case(short)
+        })
+        .map(|(_, c)| c)
+}
+
+fn resolve_uniform_texcube_source(
+    expr: Option<&Sm3UniformExpr>,
+    mat: &Sm3MaterialData,
+) -> Sm3SamplerSource {
+    let tex_path: Option<&str> = match expr {
+        Some(Sm3UniformExpr::TextureParameter {
+            name,
+            texture_index,
+        }) => {
+            let by_name = mat
+                .named_textures
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(name))
+                .map(|(_, p)| p.as_str());
+            let by_idx = usize::try_from(*texture_index)
+                .ok()
+                .and_then(|i| mat.cooked_textures.get(i))
+                .and_then(Option::as_deref);
+            by_name.or(by_idx)
+        }
+        Some(Sm3UniformExpr::Texture { texture_index })
+        | Some(Sm3UniformExpr::FlipBookTextureParameter { texture_index }) => {
+            usize::try_from(*texture_index)
+                .ok()
+                .and_then(|i| mat.cooked_textures.get(i))
+                .and_then(Option::as_deref)
+        }
+        _ => None,
+    };
+    let Some(path) = tex_path else {
+        return Sm3SamplerSource::FallbackCube;
+    };
+    let Some((faces, srgb)) = lookup_cooked_cube_faces(mat, path) else {
+        return Sm3SamplerSource::FallbackCube;
+    };
+    Sm3SamplerSource::MaterialTexCube {
+        path: path.to_string(),
+        faces: faces.clone(),
+        srgb: *srgb,
+    }
+}
+
 fn resolve_uniform_tex2d_source(
     expr: Option<&Sm3UniformExpr>,
     mat: &Sm3MaterialData,
@@ -1481,12 +2009,25 @@ fn resolve_uniform_tex2d_source(
     let Some(path) = tex_path.or(slot_fallback_diffuse) else {
         return Sm3SamplerSource::FallbackGreySrgb;
     };
-    let linear = is_linear_texture_hint(param_name, path);
-    let clamped = is_clamped_texture_hint(param_name, path);
+    // Prefer cooked `Texture2D.{SRGB, AddressX, AddressY}` flags; fall back to substring
+    // heuristics ONLY when cooked flags were unavailable for this texture.
+    let (srgb, address_u, address_v) = if let Some(fl) = lookup_cooked_tex_flags(mat, path) {
+        (fl.srgb, fl.address_u, fl.address_v)
+    } else {
+        let linear = is_linear_texture_hint(param_name, path);
+        let clamped = is_clamped_texture_hint(param_name, path);
+        let mode = if clamped {
+            TexAddressMode::Clamp
+        } else {
+            TexAddressMode::Wrap
+        };
+        (!linear, mode, mode)
+    };
     Sm3SamplerSource::MaterialTex2D {
         path: path.to_string(),
-        srgb: !linear,
-        clamped,
+        srgb,
+        address_u,
+        address_v,
     }
 }
 
@@ -1500,6 +2041,7 @@ pub struct Sm3PipelineKey {
     pub shader_id: [u8; 16],
     pub pass: Sm3PassKind,
     pub mode: Sm3AdapterMode,
+    pub semantics: Sm3AdapterSemantics,
     pub two_sided: bool,
     pub mirrored: bool,
     pub is_borealis: bool,
@@ -1529,6 +2071,7 @@ impl Ord for Sm3PipelineKey {
             self.shader_id,
             self.pass,
             self.mode,
+            self.semantics,
             self.two_sided,
             self.mirrored,
             self.is_borealis,
@@ -1538,6 +2081,7 @@ impl Ord for Sm3PipelineKey {
                 other.shader_id,
                 other.pass,
                 other.mode,
+                other.semantics,
                 other.two_sided,
                 other.mirrored,
                 other.is_borealis,
@@ -1635,7 +2179,12 @@ fn build_sm3_pipeline_safe(
     // Borealis Z-wave vertex displacement must never run in the Opaque Equal-depth pass because
     // `vs_depth_prepass` does not apply Borealis displacement.
     let effective_borealis = key.is_borealis && key.pass != Sm3PassKind::Opaque;
-    let vs_wgsl = generate_adapter_vs_wgsl(compiled_ps, key.mode, effective_borealis);
+    let vs_wgsl = generate_adapter_vs_wgsl_with_semantics(
+        compiled_ps,
+        key.mode,
+        effective_borealis,
+        key.semantics,
+    );
 
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let vs_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1750,8 +2299,27 @@ fn build_sm3_pipeline_safe(
                 Some(wgpu::VertexBufferLayout {
                     array_stride: VERTEX_BYTES as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![
-                        0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 10 => Float32x2
+                    attributes: &[
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x3,
+                            offset: 0,
+                            shader_location: 0,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x3,
+                            offset: 12,
+                            shader_location: 1,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x4,
+                            offset: 24,
+                            shader_location: 2,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x4,
+                            offset: 40,
+                            shader_location: 10,
+                        },
                     ],
                 }),
                 Some(wgpu::VertexBufferLayout {
@@ -1833,12 +2401,18 @@ struct Sm3ViewportRebindPlan {
     uses_light_attenuation: bool,
     uses_scene_color: bool,
     uses_scene_depth: bool,
-    slots: Vec<(u32, u32, Sm3ViewportSlotRef, bool)>,
+    slots: Vec<(
+        u32,
+        u32,
+        Sm3ViewportSlotRef,
+        TexAddressMode,
+        TexAddressMode,
+    )>,
 }
 
 impl Sm3ViewportRebindPlan {
     fn apply_patch(&mut self, patch: &Sm3ViewportPatch<'_>) {
-        for (_, _, slot_ref, _) in &mut self.slots {
+        for (_, _, slot_ref, _, _) in &mut self.slots {
             match slot_ref {
                 Sm3ViewportSlotRef::Fixed(_) => {}
                 Sm3ViewportSlotRef::LightAttenuation(cur) => {
@@ -1858,6 +2432,31 @@ impl Sm3ViewportRebindPlan {
                 }
             }
         }
+    }
+}
+
+fn tex_address_mode_idx(mode: TexAddressMode) -> usize {
+    match mode {
+        TexAddressMode::Wrap => 0,
+        TexAddressMode::Clamp => 1,
+        TexAddressMode::Mirror => 2,
+    }
+}
+
+fn select_sampler_for_uv<'a>(
+    u: TexAddressMode,
+    v: TexAddressMode,
+    repeat_sampler: &'a wgpu::Sampler,
+    clamp_sampler: &'a wgpu::Sampler,
+    samplers_uv: Option<&'a [wgpu::Sampler; 9]>,
+) -> &'a wgpu::Sampler {
+    if let Some(table) = samplers_uv {
+        return &table[tex_address_mode_idx(u) * 3 + tex_address_mode_idx(v)];
+    }
+    if u == TexAddressMode::Clamp || v == TexAddressMode::Clamp {
+        clamp_sampler
+    } else {
+        repeat_sampler
     }
 }
 
@@ -1930,6 +2529,15 @@ pub struct Sm3FallbackViews<'a> {
     pub scene_depth: &'a wgpu::TextureView,
     pub repeat_sampler: &'a wgpu::Sampler,
     pub clamp_sampler: &'a wgpu::Sampler,
+    /// Optional 3×3 `(AddressX, AddressY)` sampler table indexed by `u_idx * 3 + v_idx`
+    /// (`Wrap = 0, Clamp = 1, Mirror = 2`) for exact cooked `Texture2D.{AddressX, AddressY}`.
+    pub samplers_uv: Option<&'a [wgpu::Sampler; 9]>,
+}
+
+impl<'a> Sm3FallbackViews<'a> {
+    pub fn sampler_for(&self, u: TexAddressMode, v: TexAddressMode) -> &'a wgpu::Sampler {
+        select_sampler_for_uv(u, v, self.repeat_sampler, self.clamp_sampler, self.samplers_uv)
+    }
 }
 
 /// Complete live runtime SM3->WGSL shader binding state attached to a [`crate::render::SceneRenderer`].
@@ -1943,6 +2551,7 @@ pub struct Sm3RuntimeScene {
     additive_sun_by_batch: Vec<Option<Sm3DrawBinding>>,
     uniform_arena: Option<wgpu::Buffer>,
     uniform_staging: Vec<u8>,
+    samplers_uv: Option<[wgpu::Sampler; 9]>,
     _fallback_cube_tex: wgpu::Texture,
     _fallback_3d_tex: wgpu::Texture,
 }
@@ -1964,10 +2573,51 @@ impl Sm3RuntimeScene {
         depth_format: wgpu::TextureFormat,
         front_face_normal: wgpu::FrontFace,
         front_face_mirrored: wgpu::FrontFace,
-        mut resolve_tex_view: F,
+        resolve_tex_view: F,
     ) -> Self
     where
         F: FnMut(&str, bool) -> Option<wgpu::TextureView>,
+    {
+        Self::build_with_cubes(
+            device,
+            queue,
+            globals_layout,
+            library,
+            total_material_slots,
+            batch_inputs,
+            fallbacks,
+            instance_bytes,
+            vertex_light_bytes,
+            depth_format,
+            front_face_normal,
+            front_face_mirrored,
+            resolve_tex_view,
+            |_, _, _| None,
+        )
+    }
+
+    /// Like [`Self::build`], also accepting `resolve_cube_view` to upload real cooked
+    /// `Engine.TextureCube` (`TextureViewDimension::Cube`) GPU views for `PixelUE_TextureCube_*`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_with_cubes<'a, F, FC>(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        globals_layout: &wgpu::BindGroupLayout,
+        library: &Sm3ShaderLibrary,
+        total_material_slots: usize,
+        batch_inputs: &[Sm3BatchInput<'a>],
+        fallbacks: &Sm3FallbackViews<'a>,
+        instance_bytes: u64,
+        vertex_light_bytes: u64,
+        depth_format: wgpu::TextureFormat,
+        front_face_normal: wgpu::FrontFace,
+        front_face_mirrored: wgpu::FrontFace,
+        mut resolve_tex_view: F,
+        mut resolve_cube_view: FC,
+    ) -> Self
+    where
+        F: FnMut(&str, bool) -> Option<wgpu::TextureView>,
+        FC: FnMut(&str, &[String; 6], bool) -> Option<wgpu::TextureView>,
     {
         let t0 = Instant::now();
         let (fallback_cube_tex, fallback_cube_view) = create_fallback_cube_texture(device, queue);
@@ -1979,6 +2629,8 @@ impl Sm3RuntimeScene {
         let mut disk_cached_shaders = 0usize;
         let mut fresh_compiled_shaders = 0usize;
         let mut tex_view_cache: DetMap<(String, bool), Option<wgpu::TextureView>> = DetMap::new();
+        let mut cube_view_cache: DetMap<(String, bool), Option<wgpu::TextureView>> = DetMap::new();
+        let mut bound_cube_keys: BTreeSet<(String, bool)> = BTreeSet::new();
 
         let limits = device.limits();
         let min_align = usize::try_from(limits.min_uniform_buffer_offset_alignment)
@@ -1998,6 +2650,7 @@ impl Sm3RuntimeScene {
             batch_uniforms: Sm3BatchUniforms,
             arena_offset: usize,
             uniform_bytes: usize,
+            real_cube_keys: Vec<(String, bool)>,
         }
 
         struct PendingBatchPair {
@@ -2019,6 +2672,16 @@ impl Sm3RuntimeScene {
             tex_view_cache.insert(key, view.clone());
             view
         };
+        let mut resolve_cached_cube =
+            |path: &str, faces: &[String; 6], srgb: bool| -> Option<wgpu::TextureView> {
+                let key = (path.to_string(), srgb);
+                if let Some(existing) = cube_view_cache.get(&key) {
+                    return existing.clone();
+                }
+                let view = resolve_cube_view(path, faces, srgb);
+                cube_view_cache.insert(key, view.clone());
+                view
+            };
 
         for input in batch_inputs {
             if input.is_decal {
@@ -2075,10 +2738,17 @@ impl Sm3RuntimeScene {
                     fresh_compiled_shaders += 1;
                 }
             }
+            let base_semantics = resolve_paired_vs_semantics(
+                library,
+                shader_map,
+                Sm3VertexFactoryKind::Local,
+                ps_ref,
+            );
             let pkey = Sm3PipelineKey {
                 shader_id: ps_ref.shader_id,
                 pass: input.pass,
                 mode: Sm3AdapterMode::from(eff_policy),
+                semantics: base_semantics,
                 two_sided: input.two_sided,
                 mirrored: input.mirrored,
                 is_borealis: input.is_borealis && input.pass != Sm3PassKind::Opaque,
@@ -2121,21 +2791,24 @@ impl Sm3RuntimeScene {
                 continue;
             };
 
-            let Some((sampler_group, viewport_rebind)) = build_sampler_bind_group_safe(
-                device,
-                &compiled_pipe.sampler_layout,
-                &compiled_ps,
-                &shader_map.uniform_expressions,
-                sm3_data,
-                input.slot_diffuse_path,
-                input.lm0_view,
-                input.lm1_view,
-                input.shadow_view,
-                fallbacks,
-                &fallback_cube_view,
-                &fallback_3d_view,
-                &mut resolve_cached_view,
-            ) else {
+            let Some((sampler_group, viewport_rebind, base_cube_keys)) =
+                build_sampler_bind_group_safe(
+                    device,
+                    &compiled_pipe.sampler_layout,
+                    &compiled_ps,
+                    &shader_map.uniform_expressions,
+                    sm3_data,
+                    input.slot_diffuse_path,
+                    input.lm0_view,
+                    input.lm1_view,
+                    input.shadow_view,
+                    fallbacks,
+                    &fallback_cube_view,
+                    &fallback_3d_view,
+                    &mut resolve_cached_view,
+                    &mut resolve_cached_cube,
+                )
+            else {
                 continue;
             };
             let uses_scene_copy = viewport_rebind
@@ -2151,6 +2824,7 @@ impl Sm3RuntimeScene {
                 object_center_radius: input.object_center_radius,
                 use_raw_sky,
                 is_sky: input.pass == Sm3PassKind::Sky,
+                is_borealis: input.is_borealis,
                 two_sided_sign: 1.0,
             };
             let base_draw = PendingDraw {
@@ -2163,6 +2837,7 @@ impl Sm3RuntimeScene {
                 batch_uniforms,
                 arena_offset,
                 uniform_bytes,
+                real_cube_keys: base_cube_keys,
             };
 
             let mut sun_draw: Option<(PendingDraw, usize)> = None;
@@ -2190,10 +2865,17 @@ impl Sm3RuntimeScene {
                         fresh_compiled_shaders += 1;
                     }
                 }
+                let sun_semantics = resolve_paired_vs_semantics(
+                    library,
+                    shader_map,
+                    Sm3VertexFactoryKind::Local,
+                    sun_ref,
+                );
                 let sun_pkey = Sm3PipelineKey {
                     shader_id: sun_ref.shader_id,
                     pass: Sm3PassKind::AdditiveSun,
                     mode: Sm3AdapterMode::AdditiveSunLight,
+                    semantics: sun_semantics,
                     two_sided: input.two_sided,
                     mirrored: input.mirrored,
                     is_borealis: false,
@@ -2222,21 +2904,23 @@ impl Sm3RuntimeScene {
                         front_face_normal,
                         front_face_mirrored,
                     )
-                    && let Some((sun_smp, sun_la_rebind)) = build_sampler_bind_group_safe(
-                        device,
-                        &sun_pipe.sampler_layout,
-                        &sun_ps,
-                        &shader_map.uniform_expressions,
-                        sm3_data,
-                        input.slot_diffuse_path,
-                        input.lm0_view,
-                        input.lm1_view,
-                        input.shadow_view,
-                        fallbacks,
-                        &fallback_cube_view,
-                        &fallback_3d_view,
-                        &mut resolve_cached_view,
-                    )
+                    && let Some((sun_smp, sun_la_rebind, sun_cube_keys)) =
+                        build_sampler_bind_group_safe(
+                            device,
+                            &sun_pipe.sampler_layout,
+                            &sun_ps,
+                            &shader_map.uniform_expressions,
+                            sm3_data,
+                            input.slot_diffuse_path,
+                            input.lm0_view,
+                            input.lm1_view,
+                            input.shadow_view,
+                            fallbacks,
+                            &fallback_cube_view,
+                            &fallback_3d_view,
+                            &mut resolve_cached_view,
+                            &mut resolve_cached_cube,
+                        )
                 {
                     sun_draw = Some((
                         PendingDraw {
@@ -2249,6 +2933,7 @@ impl Sm3RuntimeScene {
                             batch_uniforms,
                             arena_offset: sun_off,
                             uniform_bytes: sun_ub,
+                            real_cube_keys: sun_cube_keys,
                         },
                         next_sun_arena,
                     ));
@@ -2348,10 +3033,16 @@ impl Sm3RuntimeScene {
         let mut final_bound_batches = 0usize;
         let mut final_additive_sun_batches = 0usize;
         let mut final_scene_copy_batches = 0usize;
+        let mut final_real_cube_binds = 0usize;
         for pair in pending {
             if pair.batch_index >= max_batch {
                 continue;
             }
+            let base_cube_keys = pair.base.real_cube_keys.clone();
+            let sun_cube_keys = pair
+                .sun
+                .as_ref()
+                .map_or_else(Vec::new, |s| s.real_cube_keys.clone());
             let Some(base_binding) = make_binding(pair.base) else {
                 continue;
             };
@@ -2369,6 +3060,10 @@ impl Sm3RuntimeScene {
             basepass_by_batch[pair.batch_index] = Some(base_binding);
             additive_sun_by_batch[pair.batch_index] = sun_binding;
             final_bound_batches += 1;
+            final_real_cube_binds += base_cube_keys.len() + sun_cube_keys.len();
+            for key in base_cube_keys.into_iter().chain(sun_cube_keys) {
+                bound_cube_keys.insert(key);
+            }
             if has_sun {
                 final_additive_sun_batches += 1;
             }
@@ -2389,6 +3084,8 @@ impl Sm3RuntimeScene {
             total_batches: batch_inputs.len(),
             additive_sun_batches: final_additive_sun_batches,
             scene_copy_batches: final_scene_copy_batches,
+            bound_cube_textures: bound_cube_keys.len(),
+            real_cube_sampler_binds: final_real_cube_binds,
             unique_pipelines: pipeline_cache.unique_compiled,
             disk_cached_shaders,
             fresh_compiled_shaders,
@@ -2403,6 +3100,7 @@ impl Sm3RuntimeScene {
             additive_sun_by_batch,
             uniform_arena,
             uniform_staging: vec![0u8; total_arena_bytes],
+            samplers_uv: fallbacks.samplers_uv.cloned(),
             _fallback_cube_tex: fallback_cube_tex,
             _fallback_3d_tex: fallback_3d_tex,
         }
@@ -2555,6 +3253,7 @@ impl Sm3RuntimeScene {
                     patch,
                     repeat_sampler,
                     clamp_sampler,
+                    self.samplers_uv.as_ref(),
                 );
                 rebuilt.push((is_sun, idx, group));
             }
@@ -2588,20 +3287,17 @@ fn rebuild_viewport_bind_group(
     patch: &Sm3ViewportPatch<'_>,
     repeat_sampler: &wgpu::Sampler,
     clamp_sampler: &wgpu::Sampler,
+    samplers_uv: Option<&[wgpu::Sampler; 9]>,
 ) -> wgpu::BindGroup {
     let mut entries: Vec<wgpu::BindGroupEntry<'_>> = Vec::with_capacity(plan.slots.len() * 2);
-    for (tex_binding, smp_binding, slot_ref, clamped) in &plan.slots {
+    for (tex_binding, smp_binding, slot_ref, addr_u, addr_v) in &plan.slots {
         let view = match slot_ref {
             Sm3ViewportSlotRef::Fixed(v) => v,
             Sm3ViewportSlotRef::LightAttenuation(cur) => patch.light_attenuation.unwrap_or(cur),
             Sm3ViewportSlotRef::SceneColor(cur) => patch.scene_color.unwrap_or(cur),
             Sm3ViewportSlotRef::SceneDepth(cur) => patch.scene_depth.unwrap_or(cur),
         };
-        let sampler = if *clamped {
-            clamp_sampler
-        } else {
-            repeat_sampler
-        };
+        let sampler = select_sampler_for_uv(*addr_u, *addr_v, repeat_sampler, clamp_sampler, samplers_uv);
         entries.push(wgpu::BindGroupEntry {
             binding: *tex_binding,
             resource: wgpu::BindingResource::TextureView(view),
@@ -2619,7 +3315,7 @@ fn rebuild_viewport_bind_group(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_sampler_bind_group_safe<F>(
+fn build_sampler_bind_group_safe<F, FC>(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     compiled_ps: &CompiledSm3Shader,
@@ -2633,9 +3329,11 @@ fn build_sampler_bind_group_safe<F>(
     cube_fallback: &wgpu::TextureView,
     tex3d_fallback: &wgpu::TextureView,
     resolve_tex: &mut F,
-) -> Option<(wgpu::BindGroup, Option<Sm3ViewportRebindPlan>)>
+    resolve_cube: &mut FC,
+) -> Option<(wgpu::BindGroup, Option<Sm3ViewportRebindPlan>, Vec<(String, bool)>)>
 where
     F: FnMut(&str, bool) -> Option<wgpu::TextureView>,
+    FC: FnMut(&str, &[String; 6], bool) -> Option<wgpu::TextureView>,
 {
     let sources = resolve_sampler_sources(compiled_ps, exprs, mat, slot_fallback_diffuse);
     if sources.len() != compiled_ps.samplers_used.len() {
@@ -2652,16 +3350,26 @@ where
         .any(|(_, _, s)| matches!(s, Sm3SamplerSource::SceneDepth));
     let needs_viewport_rebind = uses_light_attenuation || uses_scene_color || uses_scene_depth;
     let mut owned_views: Vec<Option<wgpu::TextureView>> = Vec::with_capacity(sources.len());
-    let mut is_clamped: Vec<bool> = Vec::with_capacity(sources.len());
+    let mut addr_modes: Vec<(TexAddressMode, TexAddressMode)> = Vec::with_capacity(sources.len());
+    let mut bound_cube_keys: Vec<(String, bool)> = Vec::new();
     for (_, _, src) in &sources {
         match src {
             Sm3SamplerSource::MaterialTex2D {
                 path,
                 srgb,
-                clamped,
+                address_u,
+                address_v,
             } => {
                 owned_views.push(resolve_tex(path, *srgb));
-                is_clamped.push(*clamped);
+                addr_modes.push((*address_u, *address_v));
+            }
+            Sm3SamplerSource::MaterialTexCube { path, faces, srgb } => {
+                let cube = resolve_cube(path, faces, *srgb);
+                if cube.is_some() {
+                    bound_cube_keys.push((path.clone(), *srgb));
+                }
+                owned_views.push(cube);
+                addr_modes.push((TexAddressMode::Clamp, TexAddressMode::Clamp));
             }
             Sm3SamplerSource::LightMap0
             | Sm3SamplerSource::LightMap1
@@ -2674,23 +3382,30 @@ where
             | Sm3SamplerSource::FallbackCube
             | Sm3SamplerSource::Fallback3D => {
                 owned_views.push(None);
-                is_clamped.push(true);
+                addr_modes.push((TexAddressMode::Clamp, TexAddressMode::Clamp));
             }
             Sm3SamplerSource::FallbackGreySrgb => {
                 owned_views.push(None);
-                is_clamped.push(false);
+                addr_modes.push((TexAddressMode::Wrap, TexAddressMode::Wrap));
             }
         }
     }
 
     let mut entries: Vec<wgpu::BindGroupEntry<'_>> = Vec::with_capacity(sources.len() * 2);
-    let mut rebind_slots: Option<Vec<(u32, u32, Sm3ViewportSlotRef, bool)>> =
-        needs_viewport_rebind.then(|| Vec::with_capacity(sources.len()));
-    for (i, ((decl, (_, _, src)), clamped)) in compiled_ps
+    let mut rebind_slots: Option<
+        Vec<(
+            u32,
+            u32,
+            Sm3ViewportSlotRef,
+            TexAddressMode,
+            TexAddressMode,
+        )>,
+    > = needs_viewport_rebind.then(|| Vec::with_capacity(sources.len()));
+    for (i, ((decl, (_, _, src)), &(addr_u, addr_v))) in compiled_ps
         .samplers_used
         .iter()
         .zip(&sources)
-        .zip(&is_clamped)
+        .zip(&addr_modes)
         .enumerate()
     {
         let view: &wgpu::TextureView = match src {
@@ -2708,6 +3423,9 @@ where
                 } else {
                     fallbacks.white_linear
                 }),
+            Sm3SamplerSource::MaterialTexCube { .. } => {
+                owned_views[i].as_ref().unwrap_or(cube_fallback)
+            }
             Sm3SamplerSource::FallbackCube => cube_fallback,
             Sm3SamplerSource::Fallback3D => tex3d_fallback,
             Sm3SamplerSource::FallbackWhiteLinear => fallbacks.white_linear,
@@ -2726,14 +3444,11 @@ where
                 decl.texture_binding,
                 decl.sampler_binding,
                 slot_ref,
-                *clamped,
+                addr_u,
+                addr_v,
             ));
         }
-        let sampler = if *clamped {
-            fallbacks.clamp_sampler
-        } else {
-            fallbacks.repeat_sampler
-        };
+        let sampler = fallbacks.sampler_for(addr_u, addr_v);
         entries.push(wgpu::BindGroupEntry {
             binding: decl.texture_binding,
             resource: wgpu::BindingResource::TextureView(view),
@@ -2758,7 +3473,7 @@ where
             uses_scene_depth,
             slots,
         });
-        Some((group, plan))
+        Some((group, plan, bound_cube_keys))
     } else {
         None
     }
@@ -2869,10 +3584,10 @@ fn align_up(value: usize, align: usize) -> Option<usize> {
 
 /// Bytes of the per-layer terrain SM3 vertex-adapter uniform block (`@group(2) @binding(0)`):
 /// `view_proj` (64) + `camera_pos_layer` (16) + `sun_dir_unused` (16) + `uv_scale_pan` (16)
-/// + `uv_rot_flags` (16) = 128 bytes.
-pub const TERRAIN_SM3_GLOBALS_BYTES: u64 = 128;
+/// + `uv_rot_flags` (16) + `lm_uv_scale_bias` (16) + `sh_uv_scale_bias` (16) = 160 bytes.
+pub const TERRAIN_SM3_GLOBALS_BYTES: u64 = 160;
 
-/// Packs the per-layer terrain SM3 vertex-adapter uniform block (`128` bytes), sanitizing any
+/// Packs the per-layer terrain SM3 vertex-adapter uniform block (`160` bytes), sanitizing any
 /// non-finite floating-point values (`UNVERIFIED`).
 pub fn pack_terrain_sm3_globals(
     view_proj: &Mat4,
@@ -2882,6 +3597,33 @@ pub fn pack_terrain_sm3_globals(
     uv_pan: [f32; 2],
     uv_rot_deg: f32,
     active_layer_slot: u32,
+) -> [u8; TERRAIN_SM3_GLOBALS_BYTES as usize] {
+    pack_terrain_sm3_globals_with_lm(
+        view_proj,
+        camera_pos,
+        sun_dir,
+        uv_scale,
+        uv_pan,
+        uv_rot_deg,
+        active_layer_slot,
+        [1.0, 1.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0, 0.0],
+    )
+}
+
+/// Like [`pack_terrain_sm3_globals`], also packing terrain lightmap & shadowmap UV scale/bias
+/// (`lm_uv = patch_uv * lm_uv_scale_bias.xy + lm_uv_scale_bias.zw`).
+#[allow(clippy::too_many_arguments)]
+pub fn pack_terrain_sm3_globals_with_lm(
+    view_proj: &Mat4,
+    camera_pos: [f32; 3],
+    sun_dir: [f32; 3],
+    uv_scale: [f32; 2],
+    uv_pan: [f32; 2],
+    uv_rot_deg: f32,
+    active_layer_slot: u32,
+    lm_uv_scale_bias: [f32; 4],
+    sh_uv_scale_bias: [f32; 4],
 ) -> [u8; TERRAIN_SM3_GLOBALS_BYTES as usize] {
     let fin = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
     let mut out = [0u8; TERRAIN_SM3_GLOBALS_BYTES as usize];
@@ -2919,6 +3661,16 @@ pub fn pack_terrain_sm3_globals(
     push(fin(s, 0.0));
     push(0.0);
     push(0.0);
+
+    push(fin(lm_uv_scale_bias[0], 1.0));
+    push(fin(lm_uv_scale_bias[1], 1.0));
+    push(fin(lm_uv_scale_bias[2], 0.0));
+    push(fin(lm_uv_scale_bias[3], 0.0));
+
+    push(fin(sh_uv_scale_bias[0], 1.0));
+    push(fin(sh_uv_scale_bias[1], 1.0));
+    push(fin(sh_uv_scale_bias[2], 0.0));
+    push(fin(sh_uv_scale_bias[3], 0.0));
 
     debug_assert_eq!(pos, TERRAIN_SM3_GLOBALS_BYTES as usize);
     out
@@ -2970,33 +3722,42 @@ pub fn wrap_terrain_layer_ps_wgsl(compiled_ps: &CompiledSm3Shader) -> Option<(St
 }
 
 /// Generates a Naga-valid WGSL vertex shader adapter matching OpenWillow's `TerrainVertex` buffer
-/// (`TERRAIN_VERTEX_BYTES = 64`: `@location(0) position`, `@location(1) normal`, `@location(2) uv`,
-/// `@location(3) weights`, `@location(4) layer_indices`) and `@group(2)` `Sm3TerrainAdapterGlobals`,
-/// emitting the exact `@location(k)` varyings expected by BL2's compiled `FTerrainVertexFactory`
-/// (or fallback `FLocalVertexFactory`) SM3 pixel shader plus optional per-layer blend weight at
-/// `weight_location` (`UNVERIFIED` against live `Borderlands2.exe`).
+/// (`TERRAIN_VERTEX_BYTES = 80`: `@location(0) position`, `@location(1) normal`, `@location(2) uv`,
+/// `@location(3) weights`, `@location(4) layer_indices`, `@location(5) tangent`) and `@group(2)`
+/// `Sm3TerrainAdapterGlobals`, emitting the exact `@location(k)` varyings expected by BL2's
+/// compiled `FTerrainVertexFactory` (or fallback `FLocalVertexFactory`) SM3 pixel shader plus
+/// optional per-layer blend weight at `weight_location` (`UNVERIFIED` against live
+/// `Borderlands2.exe`).
 pub fn generate_terrain_adapter_vs_wgsl(
     compiled_ps: &CompiledSm3Shader,
     mode: Sm3AdapterMode,
     weight_location: Option<u32>,
 ) -> String {
+    generate_terrain_adapter_vs_wgsl_with_semantics(
+        compiled_ps,
+        mode,
+        weight_location,
+        Sm3AdapterSemantics::default(),
+    )
+}
+
+/// Like [`generate_terrain_adapter_vs_wgsl`], with explicit [`Sm3AdapterSemantics`] resolved from
+/// the paired compiled `FTerrainVertexFactory` vertex shader and true UV-aligned per-vertex
+/// tangents (`@location(5) tangent: vec4<f32>`).
+pub fn generate_terrain_adapter_vs_wgsl_with_semantics(
+    compiled_ps: &CompiledSm3Shader,
+    mode: Sm3AdapterMode,
+    weight_location: Option<u32>,
+    semantics: Sm3AdapterSemantics,
+) -> String {
     let mut loc_semantics: BTreeMap<u32, (Sm3Semantic, u8)> = BTreeMap::new();
-    let mut has_color0 = false;
-    let mut has_color1 = false;
     for inp in &compiled_ps.inputs {
-        if inp.semantic == Sm3Semantic::Color && inp.usage_index == 0 {
-            has_color0 = true;
-        }
-        if inp.semantic == Sm3Semantic::Color && inp.usage_index == 1 {
-            has_color1 = true;
-        }
         if let Some(loc) = inp.wgsl_location {
             loc_semantics
                 .entry(loc)
                 .or_insert((inp.semantic, inp.usage_index));
         }
     }
-    let color0_is_tangent = has_color0 && has_color1;
 
     let mut out = String::with_capacity(2048);
     out.push_str(
@@ -3007,6 +3768,8 @@ pub fn generate_terrain_adapter_vs_wgsl(
          \x20   sun_dir_unused: vec4<f32>,\n\
          \x20   uv_scale_pan: vec4<f32>,\n\
          \x20   uv_rot_flags: vec4<f32>,\n\
+         \x20   lm_uv_scale_bias: vec4<f32>,\n\
+         \x20   sh_uv_scale_bias: vec4<f32>,\n\
          };\n\
          @group(2) @binding(0) var<uniform> t_globals: Sm3TerrainAdapterGlobals;\n\
          \n\
@@ -3016,6 +3779,7 @@ pub fn generate_terrain_adapter_vs_wgsl(
          \x20   @location(2) uv: vec2<f32>,\n\
          \x20   @location(3) weights: vec4<f32>,\n\
          \x20   @location(4) layer_indices: vec4<u32>,\n\
+         \x20   @location(5) tangent: vec4<f32>,\n\
          };\n\
          \n\
          struct TerrainAdapterVertexOut {\n\
@@ -3036,9 +3800,15 @@ pub fn generate_terrain_adapter_vs_wgsl(
          \x20   let clip = t_globals.view_proj * world;\n\
          \x20   let n_len = length(v.normal);\n\
          \x20   let wn = select(vec3<f32>(0.0, 0.0, 1.0), v.normal / max(n_len, 1e-6), n_len > 1e-6);\n\
-         \x20   let ref_up = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(wn.z) > 0.99);\n\
-         \x20   let wt = normalize(cross(ref_up, wn));\n\
-         \x20   let wb = cross(wn, wt);\n\
+         \x20   let t_ortho = v.tangent.xyz - wn * dot(v.tangent.xyz, wn);\n\
+         \x20   let t_len = length(t_ortho);\n\
+         \x20   let fb_sign = select(-1.0, 1.0, wn.z >= 0.0);\n\
+         \x20   let fb_a = -1.0 / (fb_sign + wn.z);\n\
+         \x20   let fb_b = wn.x * wn.y * fb_a;\n\
+         \x20   let fb_t = normalize(vec3<f32>(1.0 + fb_sign * wn.x * wn.x * fb_a, fb_sign * fb_b, -fb_sign * wn.x));\n\
+         \x20   let wt = select(fb_t, t_ortho / max(t_len, 1e-6), t_len > 1e-5);\n\
+         \x20   let handedness = select(-1.0, 1.0, v.tangent.w >= 0.0);\n\
+         \x20   let wb = cross(wn, wt) * handedness;\n\
          \x20   let to_cam = t_globals.camera_pos_layer.xyz - world.xyz;\n\
          \x20   let ts_cam = vec3<f32>(dot(wt, to_cam), dot(wb, to_cam), dot(wn, to_cam));\n\
          \x20   let ts_up = vec3<f32>(wt.z, wb.z, wn.z);\n\
@@ -3049,6 +3819,8 @@ pub fn generate_terrain_adapter_vs_wgsl(
          \x20   let rx = scaled_uv.x * t_globals.uv_rot_flags.x - scaled_uv.y * t_globals.uv_rot_flags.y;\n\
          \x20   let ry = scaled_uv.x * t_globals.uv_rot_flags.y + scaled_uv.y * t_globals.uv_rot_flags.x;\n\
          \x20   let luv = vec2<f32>(rx, ry) + t_globals.uv_scale_pan.zw;\n\
+         \x20   let lm_uv = v.uv * t_globals.lm_uv_scale_bias.xy + t_globals.lm_uv_scale_bias.zw;\n\
+         \x20   let sh_uv = v.uv * t_globals.sh_uv_scale_bias.xy + t_globals.sh_uv_scale_bias.zw;\n\
          \x20   let target_slot = u32(max(t_globals.camera_pos_layer.w + 0.5, 0.0));\n\
          \x20   let w_clamped = max(v.weights, vec4<f32>(0.0));\n\
          \x20   let w_sum = w_clamped.x + w_clamped.y + w_clamped.z + w_clamped.w;\n\
@@ -3064,11 +3836,23 @@ pub fn generate_terrain_adapter_vs_wgsl(
 
     for (&loc, &(sem, idx)) in &loc_semantics {
         let expr: &str = match (sem, idx, mode) {
-            (Sm3Semantic::Color, 0, _) if color0_is_tangent => "vec4<f32>(wt, 0.0)",
+            (Sm3Semantic::Color, 0, _) if semantics.color0 == Sm3Color0Role::WorldTangent => {
+                "vec4<f32>(wt, 0.0)"
+            }
             (Sm3Semantic::Color, 0, _) => "vec4<f32>(1.0, 1.0, 1.0, 1.0)",
-            (Sm3Semantic::Color, 1, _) => "vec4<f32>(wn, 1.0)",
+            (Sm3Semantic::Color, 1, _) if semantics.color1 == Sm3Color1Role::VColor => {
+                "vec4<f32>(1.0, 1.0, 1.0, 1.0)"
+            }
+            (Sm3Semantic::Color, 1, _) => "vec4<f32>(wn, handedness)",
+            (Sm3Semantic::TexCoord, tc, _) if semantics.vcolor_texcoord == Some(tc) => {
+                "vec4<f32>(1.0, 1.0, 1.0, 1.0)"
+            }
             (Sm3Semantic::TexCoord, 0, _) => "vec4<f32>(luv.x, luv.y, v.uv.x, v.uv.y)",
             (Sm3Semantic::TexCoord, 1, _) => "vec4<f32>(luv.x, luv.y, v.uv.x, v.uv.y)",
+            (Sm3Semantic::TexCoord, 2, Sm3AdapterMode::BasePassTextureLm)
+            | (Sm3Semantic::TexCoord, 2, Sm3AdapterMode::AdditiveSunLight) => {
+                "vec4<f32>(lm_uv.x, lm_uv.y, sh_uv.x, sh_uv.y)"
+            }
             (Sm3Semantic::TexCoord, 2, _) => "vec4<f32>(v.uv.x, v.uv.y, v.uv.x, v.uv.y)",
             (Sm3Semantic::TexCoord, 3, _) => "vec4<f32>(ts_cam.x, ts_cam.y, ts_cam.z, 1.0)",
             (Sm3Semantic::TexCoord, 4, Sm3AdapterMode::AdditiveSunLight) => {
@@ -3100,6 +3884,7 @@ pub struct Sm3TerrainBindStats {
     pub bound_layers: usize,
     pub total_layers: usize,
     pub additive_sun_layers: usize,
+    pub lightmapped_meshes: usize,
     pub unique_pipelines: usize,
     pub fallback_meshes: usize,
 }
@@ -3116,6 +3901,15 @@ pub struct Sm3TerrainLayerInput<'a> {
     pub uv_rotation_deg: f32,
     pub diffuse_view: &'a wgpu::TextureView,
     pub normal_view: &'a wgpu::TextureView,
+    pub lm0_view: Option<&'a wgpu::TextureView>,
+    pub lm1_view: Option<&'a wgpu::TextureView>,
+    pub shadow_view: Option<&'a wgpu::TextureView>,
+    /// `bIsShadowFactorTexture` from `ShadowMap2D` (`false` = SDF shadow map, `true` = linear factor).
+    pub shadow_factor: bool,
+    pub lightmap_scale_0: [f32; 3],
+    pub lightmap_scale_1: [f32; 3],
+    pub lm_uv_scale_bias: [f32; 4],
+    pub sh_uv_scale_bias: [f32; 4],
 }
 
 struct Sm3TerrainStageBinding {
@@ -3135,6 +3929,10 @@ struct Sm3TerrainLayerBinding {
     uv_scale: [f32; 2],
     uv_pan: [f32; 2],
     uv_rotation_deg: f32,
+    lm_uv_scale_bias: [f32; 4],
+    sh_uv_scale_bias: [f32; 4],
+    batch_uniforms: Sm3BatchUniforms,
+    has_lightmap: bool,
     globals_buffer: wgpu::Buffer,
     globals_group: wgpu::BindGroup,
     basepass: Sm3TerrainStageBinding,
@@ -3152,6 +3950,7 @@ pub struct Sm3TerrainRuntime {
     meshes: Vec<Option<Vec<Sm3TerrainLayerBinding>>>,
     uniform_arena: Option<wgpu::Buffer>,
     uniform_staging: Vec<u8>,
+    samplers_uv: Option<[wgpu::Sampler; 9]>,
     _fallback_cube_tex: wgpu::Texture,
     _fallback_3d_tex: wgpu::Texture,
 }
@@ -3160,6 +3959,7 @@ pub struct Sm3TerrainRuntime {
 struct TerrainPipelineKey {
     shader_id: [u8; 16],
     mode: Sm3AdapterMode,
+    semantics: Sm3AdapterSemantics,
     additive_blend: bool,
     target_format: wgpu::TextureFormat,
 }
@@ -3175,12 +3975,14 @@ impl Ord for TerrainPipelineKey {
         (
             self.shader_id,
             self.mode,
+            self.semantics,
             self.additive_blend,
             texture_format_ord_key(self.target_format),
         )
             .cmp(&(
                 other.shader_id,
                 other.mode,
+                other.semantics,
                 other.additive_blend,
                 texture_format_ord_key(other.target_format),
             ))
@@ -3199,7 +4001,12 @@ fn build_terrain_sm3_pipeline_safe(
 ) -> Option<CompiledSm3Pipeline> {
     let (_, _, _, uniform_bytes) = sm3_constants_layout(compiled_ps)?;
     let (wrapped_ps_wgsl, weight_loc) = wrap_terrain_layer_ps_wgsl(compiled_ps)?;
-    let vs_wgsl = generate_terrain_adapter_vs_wgsl(compiled_ps, key.mode, Some(weight_loc));
+    let vs_wgsl = generate_terrain_adapter_vs_wgsl_with_semantics(
+        compiled_ps,
+        key.mode,
+        Some(weight_loc),
+        key.semantics,
+    );
 
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let vs_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -3306,7 +4113,8 @@ fn build_terrain_sm3_pipeline_safe(
                     1 => Float32x3,
                     2 => Float32x2,
                     3 => Float32x4,
-                    4 => Uint32x4
+                    4 => Uint32x4,
+                    5 => Float32x4
                 ],
             })],
         },
@@ -3422,6 +4230,10 @@ impl Sm3TerrainRuntime {
             uv_scale: [f32; 2],
             uv_pan: [f32; 2],
             uv_rotation_deg: f32,
+            lm_uv_scale_bias: [f32; 4],
+            sh_uv_scale_bias: [f32; 4],
+            batch_uniforms: Sm3BatchUniforms,
+            has_lightmap: bool,
             basepass: PendingStage,
             additive_sun: Option<PendingStage>,
         }
@@ -3464,12 +4276,15 @@ impl Sm3TerrainRuntime {
                     all_ok = false;
                     break;
                 };
-                let unlit_plus_sun = select_basepass_ps_ref_for_vf(
-                    shader_map,
-                    Sm3VertexFactoryKind::Terrain,
-                    Sm3LightPolicy::NoLightMap,
-                )
-                .is_some()
+                let has_tex_lm = layer.lm0_view.is_some() && layer.lm1_view.is_some();
+                let has_shadow = layer.shadow_view.is_some();
+                let unlit_plus_sun = !has_tex_lm
+                    && select_basepass_ps_ref_for_vf(
+                        shader_map,
+                        Sm3VertexFactoryKind::Terrain,
+                        Sm3LightPolicy::NoLightMap,
+                    )
+                    .is_some()
                     && select_additive_sun_ps_ref_for_vf(
                         shader_map,
                         Sm3VertexFactoryKind::Terrain,
@@ -3477,7 +4292,9 @@ impl Sm3TerrainRuntime {
                         false,
                     )
                     .is_some();
-                let wanted_policy = if unlit_plus_sun {
+                let wanted_policy = if has_tex_lm {
+                    Sm3LightPolicy::DirectionalTextureLm
+                } else if unlit_plus_sun {
                     Sm3LightPolicy::NoLightMap
                 } else {
                     Sm3LightPolicy::DirectionalLit
@@ -3490,6 +4307,7 @@ impl Sm3TerrainRuntime {
                     all_ok = false;
                     break;
                 };
+                let use_raw_sky = matches!(eff_policy, Sm3LightPolicy::DirectionalTextureLm);
                 let Ok((compiled_ps, _)) = library.get_or_compile_shader(&ps_ref.shader_id) else {
                     all_ok = false;
                     break;
@@ -3524,9 +4342,16 @@ impl Sm3TerrainRuntime {
                     (0, mesh_arena_cursor)
                 };
 
+                let base_semantics = resolve_paired_vs_semantics(
+                    library,
+                    shader_map,
+                    Sm3VertexFactoryKind::Terrain,
+                    ps_ref,
+                );
                 let pkey = TerrainPipelineKey {
                     shader_id: ps_ref.shader_id,
                     mode: Sm3AdapterMode::from(eff_policy),
+                    semantics: base_semantics,
                     additive_blend: idx_in_mesh > 0,
                     target_format,
                 };
@@ -3567,6 +4392,7 @@ impl Sm3TerrainRuntime {
                             Some(layer.normal_view.clone())
                         }
                     };
+                let mut no_cube = |_: &str, _: &[String; 6], _: bool| None;
                 let layer_fallbacks = Sm3FallbackViews {
                     grey_srgb: layer.diffuse_view,
                     white_linear: fallbacks.white_linear,
@@ -3575,21 +4401,26 @@ impl Sm3TerrainRuntime {
                     scene_depth: fallbacks.scene_depth,
                     repeat_sampler: fallbacks.repeat_sampler,
                     clamp_sampler: fallbacks.clamp_sampler,
+                    samplers_uv: fallbacks.samplers_uv,
                 };
-                let Some((sampler_group, viewport_rebind)) = build_sampler_bind_group_safe(
+                let lm0_v = layer.lm0_view.unwrap_or(fallbacks.white_linear);
+                let lm1_v = layer.lm1_view.unwrap_or(fallbacks.white_linear);
+                let sh_v = layer.shadow_view.unwrap_or(fallbacks.white_linear);
+                let Some((sampler_group, viewport_rebind, _)) = build_sampler_bind_group_safe(
                     device,
                     &compiled_pipe.sampler_layout,
                     &compiled_ps,
                     &shader_map.uniform_expressions,
                     mat_data,
                     layer.diffuse_path,
-                    fallbacks.white_linear,
-                    fallbacks.white_linear,
-                    fallbacks.white_linear,
+                    lm0_v,
+                    lm1_v,
+                    sh_v,
                     &layer_fallbacks,
                     &fallback_cube_view,
                     &fallback_3d_view,
                     &mut resolve_terrain_tex,
+                    &mut no_cube,
                 ) else {
                     all_ok = false;
                     break;
@@ -3607,12 +4438,25 @@ impl Sm3TerrainRuntime {
                 };
 
                 let mut sun_stage: Option<(PendingStage, usize)> = None;
-                if unlit_plus_sun
+                let want_sun = matches!(
+                    eff_policy,
+                    Sm3LightPolicy::DirectionalTextureLm | Sm3LightPolicy::NoLightMap
+                );
+                let sun_shadow_mode = if has_shadow {
+                    if layer.shadow_factor {
+                        ShadowMode::Factor
+                    } else {
+                        ShadowMode::DistanceField
+                    }
+                } else {
+                    ShadowMode::None
+                };
+                if want_sun
                     && let Some(sun_ref) = select_additive_sun_ps_ref_for_vf(
                         shader_map,
                         Sm3VertexFactoryKind::Terrain,
-                        ShadowMode::None,
-                        false,
+                        sun_shadow_mode,
+                        has_shadow,
                     )
                     && let Ok((sun_ps, _)) = library.get_or_compile_shader(&sun_ref.shader_id)
                     && let Some((_, _, _, sun_ub)) = sm3_constants_layout(&sun_ps)
@@ -3628,9 +4472,16 @@ impl Sm3TerrainRuntime {
                         Some((0, next_cursor))
                     })
                 {
+                    let sun_semantics = resolve_paired_vs_semantics(
+                        library,
+                        shader_map,
+                        Sm3VertexFactoryKind::Terrain,
+                        sun_ref,
+                    );
                     let sun_key = TerrainPipelineKey {
                         shader_id: sun_ref.shader_id,
                         mode: Sm3AdapterMode::AdditiveSunLight,
+                        semantics: sun_semantics,
                         additive_blend: true,
                         target_format,
                     };
@@ -3654,20 +4505,21 @@ impl Sm3TerrainRuntime {
                         built
                     };
                     if let Some(sun_pipe) = sun_pipe_opt
-                        && let Some((sun_smp, sun_rebind)) = build_sampler_bind_group_safe(
+                        && let Some((sun_smp, sun_rebind, _)) = build_sampler_bind_group_safe(
                             device,
                             &sun_pipe.sampler_layout,
                             &sun_ps,
                             &shader_map.uniform_expressions,
                             mat_data,
                             layer.diffuse_path,
-                            fallbacks.white_linear,
-                            fallbacks.white_linear,
-                            fallbacks.white_linear,
+                            lm0_v,
+                            lm1_v,
+                            sh_v,
                             &layer_fallbacks,
                             &fallback_cube_view,
                             &fallback_3d_view,
                             &mut resolve_terrain_tex,
+                            &mut no_cube,
                         )
                     {
                         sun_stage = Some((
@@ -3686,19 +4538,29 @@ impl Sm3TerrainRuntime {
                     }
                 }
 
-                // Atomic commit: if NoLightMap was selected expecting AdditiveSun, never leave a
-                // terrain layer without sunlight.
-                if unlit_plus_sun && sun_stage.is_none() {
+                // Atomic commit: if NoLightMap or DirectionalTextureLm expects AdditiveSun, never
+                // leave a terrain layer without sunlight.
+                if want_sun && sun_stage.is_none() {
                     all_ok = false;
                     break;
                 }
 
                 mesh_arena_cursor = sun_stage.as_ref().map_or(next_cursor, |(_, n)| *n);
+                let batch_uniforms = Sm3BatchUniforms {
+                    lightmap_scale_0: layer.lightmap_scale_0,
+                    lightmap_scale_1: layer.lightmap_scale_1,
+                    use_raw_sky,
+                    ..Default::default()
+                };
                 built_layers.push(PendingLayer {
                     slot: layer.slot,
                     uv_scale: layer.uv_scale,
                     uv_pan: layer.uv_pan,
                     uv_rotation_deg: layer.uv_rotation_deg,
+                    lm_uv_scale_bias: layer.lm_uv_scale_bias,
+                    sh_uv_scale_bias: layer.sh_uv_scale_bias,
+                    batch_uniforms,
+                    has_lightmap: use_raw_sky,
                     basepass: base_stage,
                     additive_sun: sun_stage.map(|(s, _)| s),
                 });
@@ -3835,6 +4697,10 @@ impl Sm3TerrainRuntime {
                     uv_scale: pl.uv_scale,
                     uv_pan: pl.uv_pan,
                     uv_rotation_deg: pl.uv_rotation_deg,
+                    lm_uv_scale_bias: pl.lm_uv_scale_bias,
+                    sh_uv_scale_bias: pl.sh_uv_scale_bias,
+                    batch_uniforms: pl.batch_uniforms,
+                    has_lightmap: pl.has_lightmap,
                     globals_buffer,
                     globals_group,
                     basepass: bp,
@@ -3855,12 +4721,18 @@ impl Sm3TerrainRuntime {
         }
         let _ = (bound_meshes, bound_layers, additive_sun_layers);
 
+        let final_lightmapped_meshes = final_meshes
+            .iter()
+            .flatten()
+            .filter(|layers| layers.iter().any(|l| l.has_lightmap))
+            .count();
         let stats = Sm3TerrainBindStats {
             bound_meshes: final_bound_meshes,
             total_meshes: mesh_layers.len(),
             bound_layers: final_bound_layers,
             total_layers,
             additive_sun_layers: final_sun_layers,
+            lightmapped_meshes: final_lightmapped_meshes,
             unique_pipelines,
             fallback_meshes: mesh_layers.len().saturating_sub(final_bound_meshes),
         };
@@ -3870,6 +4742,7 @@ impl Sm3TerrainRuntime {
             meshes: final_meshes,
             uniform_arena,
             uniform_staging: vec![0u8; total_arena_bytes],
+            samplers_uv: fallbacks.samplers_uv.cloned(),
             _fallback_cube_tex: fallback_cube_tex,
             _fallback_3d_tex: fallback_3d_tex,
         }
@@ -3884,10 +4757,9 @@ impl Sm3TerrainRuntime {
 
     /// Updates all bound terrain SM3 layer vertex-adapter uniforms and PS constant blocks.
     pub fn update_uniforms(&mut self, queue: &wgpu::Queue, frame: &Sm3FrameUniforms) {
-        let batch_u = Sm3BatchUniforms::default();
         for layers in self.meshes.iter().flatten() {
             for layer in layers {
-                let g_bytes = pack_terrain_sm3_globals(
+                let g_bytes = pack_terrain_sm3_globals_with_lm(
                     &frame.view_proj,
                     frame.camera_pos,
                     frame.sun_dir,
@@ -3895,6 +4767,8 @@ impl Sm3TerrainRuntime {
                     layer.uv_pan,
                     layer.uv_rotation_deg,
                     layer.slot,
+                    layer.lm_uv_scale_bias,
+                    layer.sh_uv_scale_bias,
                 );
                 queue.write_buffer(&layer.globals_buffer, 0, &g_bytes);
                 for st in std::iter::once(&layer.basepass).chain(layer.additive_sun.iter()) {
@@ -3909,7 +4783,7 @@ impl Sm3TerrainRuntime {
                             &st.uniform_expressions,
                             &st.material_data,
                             frame,
-                            &batch_u,
+                            &layer.batch_uniforms,
                             &mut self.uniform_staging[st.arena_offset..end],
                         );
                     }
@@ -3955,6 +4829,7 @@ impl Sm3TerrainRuntime {
                         &patch,
                         repeat_sampler,
                         clamp_sampler,
+                        self.samplers_uv.as_ref(),
                     );
                     rebuilt.push((mi, li, is_sun, group));
                 }
@@ -4114,8 +4989,10 @@ pub fn generate_skinned_adapter_vs_wgsl(
          \x20   let wn = select(vec3<f32>(0.0, 0.0, 1.0), v.normal.xyz / max(n_len, 1e-6), n_len > 1e-6);\n\
          \x20   let t_ortho = v.tangent.xyz - wn * dot(v.tangent.xyz, wn);\n\
          \x20   let t_len = length(t_ortho);\n\
-         \x20   let ref_up = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(wn.z) > 0.99);\n\
-         \x20   let fallback_t = normalize(cross(ref_up, wn));\n\
+         \x20   let fb_sign = select(-1.0, 1.0, wn.z >= 0.0);\n\
+         \x20   let fb_a = -1.0 / (fb_sign + wn.z);\n\
+         \x20   let fb_b = wn.x * wn.y * fb_a;\n\
+         \x20   let fallback_t = normalize(vec3<f32>(1.0 + fb_sign * wn.x * wn.x * fb_a, fb_sign * fb_b, -fb_sign * wn.x));\n\
          \x20   let wt = select(fallback_t, t_ortho / max(t_len, 1e-6), t_len > 1e-5);\n\
          \x20   let handedness = select(-1.0, 1.0, v.tangent.w >= 0.0);\n\
          \x20   let wb = cross(wn, wt) * handedness;\n\
@@ -4426,6 +5303,7 @@ pub struct Sm3SkinnedRuntime {
     additive_sun_by_section: Vec<Option<Sm3DrawBinding>>,
     uniform_arena: Option<wgpu::Buffer>,
     uniform_staging: Vec<u8>,
+    samplers_uv: Option<[wgpu::Sampler; 9]>,
     _fallback_cube_tex: wgpu::Texture,
     _fallback_3d_tex: wgpu::Texture,
 }
@@ -4589,7 +5467,8 @@ impl Sm3SkinnedRuntime {
             let Some(compiled_pipe) = pipe_opt else {
                 continue;
             };
-            let Some((sampler_group, viewport_rebind)) = build_sampler_bind_group_safe(
+            let mut no_cube = |_: &str, _: &[String; 6], _: bool| None;
+            let Some((sampler_group, viewport_rebind, _)) = build_sampler_bind_group_safe(
                 device,
                 &compiled_pipe.sampler_layout,
                 &compiled_ps,
@@ -4603,6 +5482,7 @@ impl Sm3SkinnedRuntime {
                 &fallback_cube_view,
                 &fallback_3d_view,
                 &mut resolve_cached_view,
+                &mut no_cube,
             ) else {
                 continue;
             };
@@ -4670,7 +5550,7 @@ impl Sm3SkinnedRuntime {
                     built
                 };
                 if let Some(sun_pipe) = sun_pipe_opt
-                    && let Some((sun_smp, sun_rebind)) = build_sampler_bind_group_safe(
+                    && let Some((sun_smp, sun_rebind, _)) = build_sampler_bind_group_safe(
                         device,
                         &sun_pipe.sampler_layout,
                         &sun_ps,
@@ -4684,6 +5564,7 @@ impl Sm3SkinnedRuntime {
                         &fallback_cube_view,
                         &fallback_3d_view,
                         &mut resolve_cached_view,
+                        &mut no_cube,
                     )
                 {
                     sun_draw = Some((
@@ -4835,6 +5716,7 @@ impl Sm3SkinnedRuntime {
             additive_sun_by_section,
             uniform_arena,
             uniform_staging: vec![0u8; total_arena_bytes],
+            samplers_uv: fallbacks.samplers_uv.cloned(),
             _fallback_cube_tex: fallback_cube_tex,
             _fallback_3d_tex: fallback_3d_tex,
         }
@@ -4904,6 +5786,7 @@ impl Sm3SkinnedRuntime {
                     &patch,
                     repeat_sampler,
                     clamp_sampler,
+                    self.samplers_uv.as_ref(),
                 );
                 rebuilt.push((is_sun, idx, group));
             }
@@ -5176,6 +6059,7 @@ mod tests {
             lightmap_tint: [0.9, 0.95, 1.1],
             tod_specular_tint: [1.0, 1.0, 1.0],
             sdf_shadow_params: [-0.3, 4.0, 1.0],
+            rim_color: [0.2, 0.25, 0.3],
             exposure: 1.0,
             time_sec: 1.0,
             receive_dynamic_shadows: true,
@@ -5184,6 +6068,8 @@ mod tests {
             cloud_brightness_override: None,
             cloud_cap_opacity_override: None,
             sun_spot_brightness_override: None,
+            enable_aurora_override: None,
+            sky_horizon_color_multiplier_override: None,
         };
         let batch = Sm3BatchUniforms {
             lightmap_scale_0: [1.25, 1.25, 1.25],
@@ -5229,6 +6115,7 @@ mod tests {
             shader_id,
             pass: Sm3PassKind::Opaque,
             mode: Sm3AdapterMode::BasePassTextureLm,
+            semantics: Sm3AdapterSemantics::default(),
             two_sided: false,
             mirrored: false,
             is_borealis: false,
@@ -5339,6 +6226,7 @@ mod tests {
             shader_id: [0xBB; 16],
             pass: Sm3PassKind::Opaque,
             mode: Sm3AdapterMode::BasePassNoLm,
+            semantics: Sm3AdapterSemantics::default(),
             two_sided: false,
             mirrored: false,
             is_borealis: false,
@@ -5427,7 +6315,8 @@ mod tests {
             Sm3SamplerSource::MaterialTex2D {
                 path: "Synth.Tex.Rock_Nrm".into(),
                 srgb: false,
-                clamped: false,
+                address_u: TexAddressMode::Wrap,
+                address_v: TexAddressMode::Wrap,
             }
         );
         assert_eq!(resolved[3].2, Sm3SamplerSource::FallbackCube);
@@ -5461,6 +6350,7 @@ mod tests {
             lightmap_tint: [1.0; 3],
             tod_specular_tint: [1.0; 3],
             sdf_shadow_params: [0.0; 3],
+            rim_color: [0.0; 3],
             exposure: 1.0,
             time_sec: 0.0,
             receive_dynamic_shadows: false,
@@ -5469,6 +6359,8 @@ mod tests {
             cloud_brightness_override: None,
             cloud_cap_opacity_override: None,
             sun_spot_brightness_override: None,
+            enable_aurora_override: None,
+            sky_horizon_color_multiplier_override: None,
         };
 
         // 1. Override == None -> pass material scalar through directly (NO 256->100 double-rescale).
@@ -5476,6 +6368,7 @@ mod tests {
             data: &mat,
             frame: &base_frame,
             is_sky: true,
+            is_borealis: false,
         };
         assert_eq!(lookup_none.scalar_param("Time_of_Day"), Some(42.5));
 
@@ -5486,6 +6379,7 @@ mod tests {
             data: &mat,
             frame: &frame_override,
             is_sky: true,
+            is_borealis: false,
         };
         assert_eq!(lookup_override.scalar_param("Time_of_Day"), Some(50.0));
 
@@ -5496,6 +6390,7 @@ mod tests {
             data: &mat,
             frame: &frame_nan,
             is_sky: true,
+            is_borealis: false,
         };
         assert_eq!(lookup_nan.scalar_param("Time_of_Day"), Some(0.0));
 
@@ -5507,6 +6402,7 @@ mod tests {
             data: &mat_nan,
             frame: &base_frame,
             is_sky: true,
+            is_borealis: false,
         };
         assert_eq!(lookup_mat_inf.scalar_param("Time_of_Day"), Some(0.0));
 
@@ -5550,6 +6446,7 @@ mod tests {
             shader_id: [0xCC; 16],
             pass: Sm3PassKind::AdditiveSun,
             mode: Sm3AdapterMode::AdditiveSunLight,
+            semantics: Sm3AdapterSemantics::default(),
             two_sided: false,
             mirrored: false,
             is_borealis: false,
@@ -5603,8 +6500,9 @@ mod tests {
             scene_depth: &v_white,
             repeat_sampler: &smp_repeat,
             clamp_sampler: &smp_clamp,
+            samplers_uv: None,
         };
-        let (sampler_group, rebind_plan) = build_sampler_bind_group_safe(
+        let (sampler_group, rebind_plan, _) = build_sampler_bind_group_safe(
             &device,
             &pipe.sampler_layout,
             &compiled_ps,
@@ -5618,6 +6516,7 @@ mod tests {
             &cube_v,
             &tex3d_v,
             &mut |_, _| None,
+            &mut |_, _, _| None,
         )
         .expect("initial LightAttenuation sampler bind group must build");
         assert!(rebind_plan.is_some());
@@ -5654,6 +6553,7 @@ mod tests {
             })],
             uniform_arena: None,
             uniform_staging: Vec::new(),
+            samplers_uv: None,
             _fallback_cube_tex: cube_t,
             _fallback_3d_tex: tex3d_t,
         };
@@ -5729,6 +6629,7 @@ mod tests {
             lightmap_tint: [1.0; 3],
             tod_specular_tint: [1.0; 3],
             sdf_shadow_params: [0.0; 3],
+            rim_color: [0.0; 3],
             exposure: 1.0,
             time_sec: 0.0,
             receive_dynamic_shadows: true,
@@ -5737,6 +6638,8 @@ mod tests {
             cloud_brightness_override: None,
             cloud_cap_opacity_override: None,
             sun_spot_brightness_override: None,
+            enable_aurora_override: None,
+            sky_horizon_color_multiplier_override: None,
         };
         let mut buf = vec![0u8; total_bytes];
         pack_sm3_constants(&sun_ps, &exprs, &mat, &frame, &Sm3BatchUniforms::default(), &mut buf);
@@ -5823,6 +6726,7 @@ mod tests {
             let key = TerrainPipelineKey {
                 shader_id: [0x11; 16],
                 mode,
+                semantics: Sm3AdapterSemantics::default(),
                 additive_blend: additive,
                 target_format: SCENE_HDR_FORMAT,
             };
@@ -5847,6 +6751,7 @@ mod tests {
         let bad_key = TerrainPipelineKey {
             shader_id: [0x22; 16],
             mode: Sm3AdapterMode::BasePassNoLm,
+            semantics: Sm3AdapterSemantics::default(),
             additive_blend: false,
             target_format: SCENE_HDR_FORMAT,
         };
@@ -6185,6 +7090,7 @@ mod tests {
             lightmap_tint: [1.0; 3],
             tod_specular_tint: [1.0; 3],
             sdf_shadow_params: [0.0; 3],
+            rim_color: [0.0; 3],
             exposure: 1.0,
             time_sec: 0.0,
             receive_dynamic_shadows: false,
@@ -6193,6 +7099,8 @@ mod tests {
             cloud_brightness_override: None,
             cloud_cap_opacity_override: None,
             sun_spot_brightness_override: None,
+            enable_aurora_override: None,
+            sky_horizon_color_multiplier_override: None,
         };
         pack_sm3_constants(
             &trans_ps,
@@ -6226,6 +7134,7 @@ mod tests {
                     shader_id: [0xDD; 16],
                     pass: Sm3PassKind::Translucent,
                     mode: Sm3AdapterMode::BasePassNoLm,
+                    semantics: Sm3AdapterSemantics::default(),
                     two_sided: false,
                     mirrored: false,
                     is_borealis: false,
@@ -6276,8 +7185,9 @@ mod tests {
             scene_depth: &v_init,
             repeat_sampler: &smp_r,
             clamp_sampler: &smp_c,
+            samplers_uv: None,
         };
-        let (sampler_group, plan) = build_sampler_bind_group_safe(
+        let (sampler_group, plan, _) = build_sampler_bind_group_safe(
             &device,
             &pipe.sampler_layout,
             &trans_ps,
@@ -6291,6 +7201,7 @@ mod tests {
             &cube_v,
             &t3d_v,
             &mut |_, _| None,
+            &mut |_, _, _| None,
         )
         .expect("initial SceneColor/SceneDepth bind group must build");
         assert!(plan.as_ref().is_some_and(|p| p.uses_scene_color && p.uses_scene_depth));
@@ -6326,6 +7237,7 @@ mod tests {
             additive_sun_by_batch: vec![None],
             uniform_arena: None,
             uniform_staging: Vec::new(),
+            samplers_uv: None,
             _fallback_cube_tex: cube_t,
             _fallback_3d_tex: t3d_t,
         };
@@ -6384,6 +7296,7 @@ mod tests {
                     shader_id: [0xEE; 16],
                     pass: Sm3PassKind::Translucent,
                     mode: Sm3AdapterMode::BasePassNoLm,
+                    semantics: Sm3AdapterSemantics::default(),
                     two_sided: false,
                     mirrored: false,
                     is_borealis: false,
@@ -6449,8 +7362,9 @@ mod tests {
             scene_depth: &v_init,
             repeat_sampler: &smp_r,
             clamp_sampler: &smp_c,
+            samplers_uv: None,
         };
-        let (sampler_group, plan) = build_sampler_bind_group_safe(
+        let (sampler_group, plan, _) = build_sampler_bind_group_safe(
             &device,
             &pipe.sampler_layout,
             &dual_ps,
@@ -6464,6 +7378,7 @@ mod tests {
             &cube_v,
             &t3d_v,
             &mut |_, _| None,
+            &mut |_, _, _| None,
         )
         .expect("initial dual LA+SceneColor bind group must build");
         assert!(
@@ -6503,6 +7418,7 @@ mod tests {
             additive_sun_by_batch: vec![None],
             uniform_arena: None,
             uniform_staging: Vec::new(),
+            samplers_uv: None,
             _fallback_cube_tex: cube_t,
             _fallback_3d_tex: t3d_t,
         };
@@ -6661,5 +7577,248 @@ mod tests {
             [64, 0, 255, 128],
             "rebind_light_attenuation must preserve SceneColorTexture instead of aliasing it to LightAttenuationTexture"
         );
+    }
+
+    #[test]
+    fn cooked_texcube_and_tex2d_flags_and_daynight_and_rim_constants_resolve() {
+        // 1. P0-D1 & P0-D4: cooked TextureCube faces + cooked Texture2D.{SRGB, AddressX, AddressY}
+        // take priority over substring heuristics.
+        let mut ps = compile_sm3_to_wgsl(&build_synthetic_ps_bytecode()).unwrap();
+        ps.samplers_used = vec![
+            Sm3SamplerDecl {
+                slot: 0,
+                dim: Sm3SamplerDim::Tex2D,
+                texture_binding: 0,
+                sampler_binding: 1,
+            },
+            Sm3SamplerDecl {
+                slot: 1,
+                dim: Sm3SamplerDim::TexCube,
+                texture_binding: 2,
+                sampler_binding: 3,
+            },
+        ];
+        ps.param_map = vec![
+            Sm3ParamBinding {
+                name: "PixelUE_Texture2D_0".into(),
+                reg_set: Sm3ParamRegSet::Sampler,
+                base_index: 0,
+                num_registers: 1,
+            },
+            Sm3ParamBinding {
+                name: "PixelUE_TextureCube_0".into(),
+                reg_set: Sm3ParamRegSet::Sampler,
+                base_index: 1,
+                num_registers: 1,
+            },
+        ];
+        let exprs = Sm3UniformExpressionSet {
+            textures_2d: vec![Sm3UniformExpr::TextureParameter {
+                name: "p_Diffuse".into(),
+                texture_index: 0,
+            }],
+            textures_cube: vec![Sm3UniformExpr::TextureParameter {
+                name: "p_CubeEnv".into(),
+                texture_index: 1,
+            }],
+            ..Default::default()
+        };
+        let cube_faces = [
+            "Synth:FacePosX".to_string(),
+            "Synth:FaceNegX".to_string(),
+            "Synth:FacePosY".to_string(),
+            "Synth:FaceNegY".to_string(),
+            "Synth:FacePosZ".to_string(),
+            "Synth:FaceNegZ".to_string(),
+        ];
+        let mat = Sm3MaterialData {
+            named_textures: vec![
+                ("p_Diffuse".into(), "Synth:NormalName_ButLinearFalseOverride".into()),
+                ("p_CubeEnv".into(), "Synth:EnvCube".into()),
+            ],
+            texture_flags: vec![(
+                "Synth:NormalName_ButLinearFalseOverride".into(),
+                crate::draw::Sm3TextureFlags {
+                    srgb: false,
+                    address_u: TexAddressMode::Wrap,
+                    address_v: TexAddressMode::Clamp,
+                },
+            )],
+            cube_faces: vec![("Synth:EnvCube".into(), (cube_faces.clone(), true))],
+            scalars: vec![("p_EnableAurara".into(), 0.25)],
+            vectors: vec![("Horizion_track_color_multiplier".into(), [0.1, 0.2, 0.3, 1.0])],
+            ..Default::default()
+        };
+        let resolved = resolve_sampler_sources(&ps, &exprs, &mat, None);
+        assert_eq!(
+            resolved[0].2,
+            Sm3SamplerSource::MaterialTex2D {
+                path: "Synth:NormalName_ButLinearFalseOverride".into(),
+                srgb: false,
+                address_u: TexAddressMode::Wrap,
+                address_v: TexAddressMode::Clamp,
+            }
+        );
+        assert_eq!(
+            resolved[1].2,
+            Sm3SamplerSource::MaterialTexCube {
+                path: "Synth:EnvCube".into(),
+                faces: cube_faces,
+                srgb: true,
+            }
+        );
+
+        // 2. P0-D4: live DayNightCycle overrides take priority over static defaults on BOTH
+        // sky and borealis batches.
+        let frame = Sm3FrameUniforms {
+            view_proj: Mat4::IDENTITY,
+            inv_view_proj: Mat4::IDENTITY,
+            viewport_size: [1280, 720],
+            near_plane: crate::camera::NEAR,
+            camera_pos: [0.0; 3],
+            sun_dir: [0.0, 0.0, 1.0],
+            sun_color: [2.0, 1.5, 1.0],
+            sky_upper: [0.4, 0.6, 0.9],
+            sky_lower: [0.1, 0.1, 0.1],
+            raw_sky_upper: [0.4, 0.6, 0.9],
+            raw_sky_lower: [0.1, 0.1, 0.1],
+            lightmap_tint: [1.0; 3],
+            tod_specular_tint: [1.0; 3],
+            sdf_shadow_params: [0.0; 3],
+            rim_color: [0.3, 0.5, 0.7],
+            exposure: 0.5,
+            time_sec: 0.0,
+            receive_dynamic_shadows: false,
+            sky_time_of_day_override: None,
+            sky_brightness_override: Some(1.75),
+            cloud_brightness_override: Some(0.9),
+            cloud_cap_opacity_override: None,
+            sun_spot_brightness_override: None,
+            enable_aurora_override: Some(0.85),
+            sky_horizon_color_multiplier_override: Some([0.4, 0.5, 0.6]),
+        };
+        let lookup_borealis = MaterialParamLookup {
+            data: &mat,
+            frame: &frame,
+            is_sky: false,
+            is_borealis: true,
+        };
+        assert_eq!(lookup_borealis.scalar_param("p_EnableAurara"), Some(0.85));
+        assert_eq!(
+            lookup_borealis.vector_param("Horizion_track_color_multiplier"),
+            Some([0.4, 0.5, 0.6, 1.0])
+        );
+
+        // 3. P0-D6: RimShaderColor and WorldIncidentLighting (incident sun color, not unit sun_dir).
+        let mut c_ps = compile_sm3_to_wgsl(&build_synthetic_ps_bytecode()).unwrap();
+        c_ps.const_buffer_len = 2;
+        c_ps.const_slots_used = vec![0, 1];
+        c_ps.param_map = vec![
+            Sm3ParamBinding {
+                name: "RimShaderColor".into(),
+                reg_set: Sm3ParamRegSet::Float4,
+                base_index: 0,
+                num_registers: 1,
+            },
+            Sm3ParamBinding {
+                name: "WorldIncidentLighting".into(),
+                reg_set: Sm3ParamRegSet::Float4,
+                base_index: 1,
+                num_registers: 1,
+            },
+        ];
+        let mut cbuf = vec![0u8; 32];
+        pack_sm3_constants(
+            &c_ps,
+            &Sm3UniformExpressionSet::default(),
+            &Sm3MaterialData::default(),
+            &frame,
+            &Sm3BatchUniforms::default(),
+            &mut cbuf,
+        );
+        let read_v4 = |slot: usize| -> [f32; 4] {
+            let o = slot * 16;
+            [
+                f32::from_le_bytes(cbuf[o..o + 4].try_into().unwrap()),
+                f32::from_le_bytes(cbuf[o + 4..o + 8].try_into().unwrap()),
+                f32::from_le_bytes(cbuf[o + 8..o + 12].try_into().unwrap()),
+                f32::from_le_bytes(cbuf[o + 12..o + 16].try_into().unwrap()),
+            ]
+        };
+        assert_eq!(read_v4(0), [0.3, 0.5, 0.7, 1.0]);
+        assert_eq!(read_v4(1), [1.0, 0.75, 0.5, 1.0]);
+    }
+
+    #[test]
+    fn p0_d3_infer_adapter_semantics_rejects_partial_vcolor_packing_and_accepts_pure_vcolor() {
+        const SM3_VS_VERSION: u32 = 0xFFFE_0300;
+        let op = |code: u16, len: usize| u32::from(code) | ((len as u32) << 24);
+        let reg = |ty: u8, num: u16| {
+            0x8000_0000
+                | (u32::from(ty & 7) << 28)
+                | (u32::from((ty >> 3) & 3) << 11)
+                | u32::from(num & 0x7FF)
+        };
+        let dst = |ty: u8, num: u16, mask: u8| reg(ty, num) | (u32::from(mask & 0xF) << 16);
+        let src = |ty: u8, num: u16, swz: u32| reg(ty, num) | ((swz & 0xFF) << 16);
+        let dcl_usage = |usage: u8, idx: u8| 0x8000_0000 | u32::from(usage) | (u32::from(idx) << 16);
+        let to_bytes = |words: &[u32]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(words.len() * 4);
+            for &w in words {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+            out
+        };
+
+        // Case 1: Packed TEXCOORD0 (`o0.xy = v0 (TEXCOORD0); o0.w = v1.w (COLOR1)`) +
+        // partial `o1.xy = v1.xy` + `texldl o2, v1, s0` MUST NOT set `vcolor_texcoord`,
+        // while `COLOR0` (`dp3` of `v2 (TANGENT0)` with `c0`) -> `WorldTangent` and
+        // `COLOR1` (`dp3` of `v3 (NORMAL0)` with `c1`) -> `WorldNormal`.
+        // Reg types: Temp=0, Input=1, Const=2, Output=6, Sampler=10.
+        // Semantics: Normal=3, TexCoord=5, Tangent=6, Color=10.
+        let packed_words = vec![
+            SM3_VS_VERSION,
+            op(31, 2), dcl_usage(5, 0), dst(1, 0, 0xF), // v0: TEXCOORD0
+            op(31, 2), dcl_usage(10, 1), dst(1, 1, 0xF), // v1: COLOR1 (vcolor)
+            op(31, 2), dcl_usage(6, 0), dst(1, 2, 0xF), // v2: TANGENT0
+            op(31, 2), dcl_usage(3, 0), dst(1, 3, 0xF), // v3: NORMAL0
+            op(31, 2), dcl_usage(5, 0), dst(6, 0, 0xF), // o0: TEXCOORD0
+            op(31, 2), dcl_usage(5, 1), dst(6, 1, 0xF), // o1: TEXCOORD1
+            op(31, 2), dcl_usage(5, 2), dst(6, 2, 0xF), // o2: TEXCOORD2
+            op(31, 2), dcl_usage(10, 0), dst(6, 4, 0xF), // o4: COLOR0
+            op(31, 2), dcl_usage(10, 1), dst(6, 5, 0xF), // o5: COLOR1
+            // mov o0.xy, v0
+            op(1, 2), dst(6, 0, 0x3), src(1, 0, 0xE4),
+            // mov o0.w, v1.w
+            op(1, 2), dst(6, 0, 0x8), src(1, 1, 0xFF),
+            // mov o1.xy, v1.xy (unwritten .zw -> must not classify as full vcolor)
+            op(1, 2), dst(6, 1, 0x3), src(1, 1, 0xE4),
+            // texldl o2, v1, s0 (texture sample taints TAINT_OTHER)
+            op(95, 3), dst(6, 2, 0xF), src(1, 1, 0xE4), src(10, 0, 0xE4),
+            // dp3 o4.x, v2, c0 (WorldTangent in COLOR0)
+            op(8, 3), dst(6, 4, 0x1), src(1, 2, 0xE4), src(2, 0, 0xE4),
+            // dp3 o5.x, v3, c1 (WorldNormal in COLOR1)
+            op(8, 3), dst(6, 5, 0x1), src(1, 3, 0xE4), src(2, 1, 0xE4),
+            0x0000_FFFF,
+        ];
+        let sem_packed = infer_adapter_semantics_from_vs(&to_bytes(&packed_words));
+        assert_eq!(sem_packed.vcolor_texcoord, None);
+        assert_eq!(sem_packed.color0, Sm3Color0Role::WorldTangent);
+        assert_eq!(sem_packed.color1, Sm3Color1Role::WorldNormal);
+
+        // Case 2: Pure `mov o3, v1` (even after an earlier overwritten `mov o3, c0`) MUST set
+        // `vcolor_texcoord == Some(3)`.
+        let pure_words = vec![
+            SM3_VS_VERSION,
+            op(31, 2), dcl_usage(10, 1), dst(1, 1, 0xF), // v1: COLOR1 (vcolor)
+            op(31, 2), dcl_usage(5, 3), dst(6, 3, 0xF), // o3: TEXCOORD3
+            // mov o3, c0 (overwritten below)
+            op(1, 2), dst(6, 3, 0xF), src(2, 0, 0xE4),
+            // mov o3, v1.zyxw (all 4 channels pure TAINT_VCOLOR)
+            op(1, 2), dst(6, 3, 0xF), src(1, 1, 0xC6),
+            0x0000_FFFF,
+        ];
+        let sem_pure = infer_adapter_semantics_from_vs(&to_bytes(&pure_words));
+        assert_eq!(sem_pure.vcolor_texcoord, Some(3));
     }
 }
