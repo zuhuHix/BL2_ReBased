@@ -301,10 +301,20 @@ pub trait StartupIntroHook {
     /// Returns `true` while the intro still owns presentation; returning `false` hands off
     /// immediately to the loading screen (if still loading) or live gameplay (if ready).
     fn is_active(&self) -> bool;
+    /// Returns `true` if the user cancelled/backed out of the intro or character-select stage
+    /// (e.g. `Esc` on `CharacterSelectRedux`) so [`App`] aborts entering the loading map cleanly
+    /// without running `build_session` and routes through [`PendingLoadingSession::with_on_cancel`].
+    fn was_cancelled(&self) -> bool {
+        false
+    }
     /// Forwards window input (e.g. Space/Enter/Escape/mouse click to skip) while active.
     fn window_event(&mut self, _event: &WindowEvent) {}
     /// Notifies the intro whether the background loader has signaled ready (`is_ready()`).
     fn set_loader_ready(&mut self, _ready: bool) {}
+    /// Invoked once right before the intro hook is dropped and `build_session` runs on the main
+    /// thread (allowing e.g. `CharacterSelectStage` to flush a confirmed character selection and
+    /// stop menu audio deterministically before gameplay attaches).
+    fn on_handoff(&mut self) {}
     /// Encodes one intro frame onto the swapchain `target`. Returning `Ok(false)` falls through to
     /// [`LoadingScreenRenderer`] for this frame.
     #[allow(clippy::too_many_arguments)]
@@ -335,6 +345,18 @@ impl<S> PendingLoadingSession<S> {
     /// cleanly once completed or skipped.
     pub fn with_startup_intro(mut self, intro: Box<dyn StartupIntroHook>) -> Self {
         self.phase.startup_intro = Some(intro);
+        self
+    }
+
+    /// Registers a main-thread cancel callback invoked if [`StartupIntroHook::was_cancelled`]
+    /// returns `true` (e.g. backing out of `CharacterSelectRedux` via `Esc`), aborting the
+    /// loading map before `build_session` runs and optionally transitioning directly into a
+    /// replacement session (such as returning cleanly to `Menumap`).
+    pub fn with_on_cancel<F>(mut self, on_cancel: F) -> Self
+    where
+        F: FnOnce() -> Result<Option<PendingLoadingSession<S>>, String> + 'static,
+    {
+        self.phase.on_cancel = Some(Box::new(on_cancel));
         self
     }
 
@@ -401,6 +423,7 @@ where
             progress,
             renderer: None,
             startup_intro: None,
+            on_cancel: None,
             driver: Box::new(driver),
             ready_flag,
             frames_presented: 0,
@@ -559,12 +582,18 @@ where
     }
 }
 
+/// Optional main-thread cancel transition callback invoked when a [`StartupIntroHook`] exits via
+/// [`StartupIntroHook::was_cancelled`].
+type LoadingCancelFn<S> = Box<dyn FnOnce() -> Result<Option<PendingLoadingSession<S>>, String>>;
+
 struct LoadingPhase<S> {
     progress: LoadingProgress,
     renderer: Option<LoadingScreenRenderer>,
     /// Optional startup intro hook (e.g. `StartupIntroState` from lane W6-9) rendered on frame 0
     /// inside the same OS window while the background loader runs.
     startup_intro: Option<Box<dyn StartupIntroHook>>,
+    /// Optional cancel callback invoked if `startup_intro.was_cancelled()` becomes true.
+    on_cancel: Option<LoadingCancelFn<S>>,
     driver: Box<dyn LoadingDriver<S>>,
     /// Set by the background loader thread immediately after sending its result so `about_to_wait`
     /// wakes without any `SKIP_WAIT` sleep the millisecond loading finishes.
@@ -588,6 +617,12 @@ impl<S> LoadingPhase<S> {
             .is_some_and(|intro| intro.is_active())
     }
 
+    fn intro_cancelled(&self) -> bool {
+        self.startup_intro
+            .as_ref()
+            .is_some_and(|intro| intro.was_cancelled())
+    }
+
     fn fade_out_in_progress(&self) -> bool {
         self.frames_presented > 0
             && self
@@ -597,9 +632,11 @@ impl<S> LoadingPhase<S> {
     }
 
     /// True when the background loader has delivered its result and no active startup intro or
-    /// fade-out is holding the transition, so the event loop should wake immediately with zero hold.
+    /// fade-out is holding the transition (or when the startup intro was cancelled and needs an
+    /// immediate abort/redirect), so the event loop should wake immediately with zero hold.
     fn ready_for_immediate_transition(&self) -> bool {
-        self.is_ready() && !self.intro_active() && !self.fade_out_in_progress()
+        self.intro_cancelled()
+            || (self.is_ready() && !self.intro_active() && !self.fade_out_in_progress())
     }
 
     fn join_worker(&mut self) {
@@ -1207,14 +1244,60 @@ impl<S: Simulation> App<S> {
         }
     }
 
+    fn abort_cancelled_loading(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(mut loading) = self.loading.take() else {
+            return;
+        };
+        // Cancel & join the background loader cleanly and drop the aborted session WITHOUT
+        // calling `driver.build_session()`, so the aborted map never attaches and no carryover
+        // save is overwritten.
+        loading.join_worker();
+        if let Some(mut intro) = loading.startup_intro.take() {
+            intro.on_handoff();
+        }
+        loading.renderer = None;
+        let on_cancel = loading.on_cancel.take();
+        drop(loading);
+
+        if let Some(handler) = on_cancel {
+            match handler() {
+                Ok(Some(mut next)) => {
+                    if next.phase.startup_intro.is_none()
+                        && let Some(gpu) = self.gpu.as_ref()
+                    {
+                        next.phase.renderer =
+                            Some(LoadingScreenRenderer::new(gpu.device(), gpu.format()));
+                    }
+                    self.loading = Some(next.phase);
+                    self.backing_off = false;
+                    if let Some(window) = self.window.as_ref() {
+                        window.request_redraw();
+                    }
+                    return;
+                }
+                Ok(None) => {}
+                Err(msg) => {
+                    return self.stop(event_loop, Outcome::Failed(msg));
+                }
+            }
+        }
+        self.stop(event_loop, Outcome::Completed);
+    }
+
     fn finish_loading_and_attach(&mut self, event_loop: &ActiveEventLoop) {
+        if self.loading.as_ref().is_some_and(LoadingPhase::intro_cancelled) {
+            self.abort_cancelled_loading(event_loop);
+            return;
+        }
         let Some(mut loading) = self.loading.take() else {
             return;
         };
         // Worker has already delivered its payload; join it cleanly and release the loading/intro
         // renderers before uploading the full scene to the live wgpu device.
         loading.join_worker();
-        loading.startup_intro = None;
+        if let Some(mut intro) = loading.startup_intro.take() {
+            intro.on_handoff();
+        }
         loading.renderer = None;
         let (sim, mut drawer, input) = match loading.driver.build_session() {
             Ok(session) => session,
@@ -1245,6 +1328,10 @@ impl<S: Simulation> App<S> {
     }
 
     fn frame_loading(&mut self, event_loop: &ActiveEventLoop) {
+        if self.loading.as_ref().is_some_and(LoadingPhase::intro_cancelled) {
+            self.abort_cancelled_loading(event_loop);
+            return;
+        }
         let check = match self.loading.as_mut() {
             Some(loading) => loading.driver.try_take_ready(),
             None => return,
@@ -1489,7 +1576,9 @@ impl<S: Simulation> ApplicationHandler for App<S> {
             && intro.is_active()
         {
             intro.window_event(&event);
-            if !intro.is_active() && loading.is_ready() {
+            let intro_done = !intro.is_active();
+            let intro_cancelled = intro.was_cancelled();
+            if intro_done && (intro_cancelled || loading.is_ready()) {
                 self.backing_off = false;
                 if let Some(window) = self.window.as_ref() {
                     window.request_redraw();
@@ -2020,6 +2109,7 @@ mod tests {
             progress,
             renderer: None,
             startup_intro: None,
+            on_cancel: None,
             driver: Box::new(ChannelLoadingDriver::<(), crate::sim::StubWorld, DummyDrawer, _> {
                 rx: Some(rx),
                 payload: None,
@@ -2287,5 +2377,103 @@ mod tests {
             ElementState::Pressed,
             false,
         ));
+    }
+
+    #[test]
+    fn cancelled_startup_intro_marks_ready_for_immediate_abort_and_invokes_on_cancel_to_menumap() {
+        struct CancellableIntro {
+            cancelled: bool,
+            handoff_called: Arc<AtomicBool>,
+        }
+        impl StartupIntroHook for CancellableIntro {
+            fn is_active(&self) -> bool {
+                !self.cancelled
+            }
+            fn was_cancelled(&self) -> bool {
+                self.cancelled
+            }
+            fn on_handoff(&mut self) {
+                self.handoff_called.store(true, Ordering::SeqCst);
+            }
+            fn encode(
+                &mut self,
+                _instance: &wgpu::Instance,
+                _adapter: &wgpu::Adapter,
+                _device: &wgpu::Device,
+                _queue: &wgpu::Queue,
+                _encoder: &mut wgpu::CommandEncoder,
+                _target: &wgpu::TextureView,
+                _size: (u32, u32),
+                _dt: Duration,
+                _progress: &LoadingProgress,
+            ) -> Result<bool, String> {
+                Ok(true)
+            }
+        }
+
+        let built_aborted_map = Arc::new(AtomicBool::new(false));
+        let built_clone = Arc::clone(&built_aborted_map);
+        let handoff_called = Arc::new(AtomicBool::new(false));
+        let routed_to_menumap = Arc::new(AtomicBool::new(false));
+        let routed_clone = Arc::clone(&routed_to_menumap);
+
+        let progress = LoadingProgress::new("WINDSHEAR WASTE", "NEW GAME");
+        let mut pending = spawn_loading_session(
+            progress,
+            |_prog| Ok(99u32),
+            move |_val| {
+                built_clone.store(true, Ordering::SeqCst);
+                Ok((
+                    crate::sim::StubWorld::new(),
+                    DummyDrawer,
+                    InputCollector::new(false),
+                ))
+            },
+        )
+        .expect("spawn_loading_session")
+        .with_startup_intro(Box::new(CancellableIntro {
+            cancelled: true,
+            handoff_called: Arc::clone(&handoff_called),
+        }))
+        .with_on_cancel(move || {
+            routed_clone.store(true, Ordering::SeqCst);
+            let menu_progress = LoadingProgress::new("MENUMAP", "MAIN MENU");
+            let next = spawn_loading_session(
+                menu_progress,
+                |_p| Ok(1u32),
+                |_v| {
+                    Ok((
+                        crate::sim::StubWorld::new(),
+                        DummyDrawer,
+                        InputCollector::new(false),
+                    ))
+                },
+            )?;
+            Ok(Some(next))
+        });
+
+        assert!(pending.phase.intro_cancelled());
+        assert!(!pending.phase.intro_active());
+        assert!(pending.phase.ready_for_immediate_transition());
+
+        // Simulate the exact abort_cancelled_loading teardown path: join worker, run on_handoff,
+        // drop aborted loading without calling build_session, and invoke on_cancel -> Menumap.
+        pending.phase.join_worker();
+        if let Some(mut intro) = pending.phase.startup_intro.take() {
+            intro.on_handoff();
+        }
+        let on_cancel = pending.phase.on_cancel.take().expect("on_cancel registered");
+        drop(pending);
+
+        assert!(handoff_called.load(Ordering::SeqCst));
+        assert!(
+            !built_aborted_map.load(Ordering::SeqCst),
+            "cancelled Glacial_P loading must NEVER invoke build_session"
+        );
+        let replacement = on_cancel()
+            .expect("on_cancel must succeed")
+            .expect("on_cancel must return replacement Menumap session");
+        assert!(routed_to_menumap.load(Ordering::SeqCst));
+        drop(replacement);
     }
 }
