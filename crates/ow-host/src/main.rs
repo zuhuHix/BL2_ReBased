@@ -184,7 +184,10 @@ fn load_for_play_at_cached(
     let prewarm_ms = prewarm_started.elapsed().as_secs_f64() * 1000.0;
     let synthesized_iodefs = scene
         .synthesize_interactive_object_definition_placements(&mut defs, &mut space)
-        .unwrap_or(0);
+        .unwrap_or(0)
+        + scene
+            .synthesize_mesh_particle_sign_placements(&mut defs, &mut space)
+            .unwrap_or(0);
     let scene_time = started.elapsed();
 
     let excluded_levels = sanctuary::landed_excluded_levels(map);

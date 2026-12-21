@@ -543,6 +543,9 @@ pub struct Snapshot {
     /// Native `p1.minimapEcho.echo` ECHO caller portrait popup state (lane STORY-C3, AI-assisted
     /// (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
     pub echo_caller: Option<EchoCallerHudState>,
+    /// Optional `.bik` movie stem (e.g. `"VO_Ep2_Pt1_01_echo_Angel"`) for the active Angel/Lilith
+    /// VoG ECHO transmission (`PlayDrawer` streams live Bink 2 frames when available; **UNVERIFIED**).
+    pub echo_vog_movie: Option<String>,
     /// Native `p1.MissionNotifications` mission acceptance/update/completion fanfare state
     /// (lane STORY-C3, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
     pub mission_fanfare: Option<MissionFanfareHudState>,
@@ -767,6 +770,7 @@ impl Default for Snapshot {
             driving_vehicle_hud: None,
             world_discovery: None,
             echo_caller: None,
+            echo_vog_movie: None,
             mission_fanfare: None,
             hud_bootup: None,
             boss_intro_card: None,
@@ -1054,6 +1058,7 @@ impl Simulation for StubWorld {
             driving_vehicle_hud: None,
             world_discovery: None,
             echo_caller: None,
+            echo_vog_movie: None,
             mission_fanfare: None,
             hud_bootup: None,
             boss_intro_card: None,

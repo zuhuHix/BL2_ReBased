@@ -5297,6 +5297,8 @@ impl StoryWorldSfxEvent {
 pub struct EarlyCampaignFrameOutput {
     pub world_discovery: Option<WorldDiscoveryHudState>,
     pub echo_caller: Option<EchoCallerHudState>,
+    /// Optional `.bik` movie stem (e.g. `"VO_Ep2_Pt1_01_echo_Angel"`) for the active VoG ECHO call.
+    pub echo_vog_movie: Option<String>,
     pub mission_fanfare: Option<MissionFanfareHudState>,
     pub hud_bootup: Option<HudBootupHudState>,
     pub mission_tracker: Option<MissionTrackerState>,
@@ -5632,6 +5634,7 @@ impl ManagedStoryActor {
 #[derive(Debug, Clone)]
 struct ActiveEchoBanner {
     state: EchoCallerHudState,
+    vog_movie_stem: Option<String>,
     /// Remaining wait (seconds) for preceding queued VO lines (e.g., Claptrap's `VO_EP1_FOLLOW_GO`)
     /// to finish before this ECHO banner becomes visible and begins counting down `remaining_sec`
     /// (**UNVERIFIED** headless/fallback synchronization).
@@ -7294,6 +7297,11 @@ impl EarlyCampaignController {
                 .as_ref()
                 .filter(|e| e.delay_sec <= 0.0)
                 .map(|e| e.state.clone()),
+            echo_vog_movie: self
+                .active_echo
+                .as_ref()
+                .filter(|e| e.delay_sec <= 0.0)
+                .and_then(|e| e.vog_movie_stem.clone()),
             mission_fanfare: self.mission_fanfare.clone(),
             hud_bootup: self.hud_bootup,
             mission_tracker,
@@ -11350,6 +11358,7 @@ impl EarlyCampaignController {
                     static_interference: false,
                     active: true,
                 },
+                vog_movie_stem: crate::angel_vog::derive_vog_movie_stem(explicit_vo_event),
                 delay_sec: (min_wait_sec - queued_echo_sec).max(0.0),
                 remaining_sec: safe_dur,
             };
@@ -11995,7 +12004,7 @@ impl EarlyCampaignController {
                             (f64::from(start_z) + dz_step) as f32,
                         ];
                         let prev_pos = actor.feet_pos_uu;
-                        let next_pos = if is_claptrap {
+                        let next_pos = if is_claptrap && !claptrap_is_blind {
                             let (steered, next_sign) = steer_escort_step_with_obstacle_avoidance(
                                 prev_pos,
                                 raw_next_pos,

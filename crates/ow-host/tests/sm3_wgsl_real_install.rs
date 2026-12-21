@@ -1724,7 +1724,7 @@ fn real_install_glacial_oracle_live_3_cube_and_240fps_proof() {
 
     let out_dir = std::env::var_os("OPENWILLOW_ORACLE_V3_OUT_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| repo_root_from_manifest().join("local").join("scratch").join("g1_final"));
+        .unwrap_or_else(|| repo_root_from_manifest().join("local").join("scratch").join("g3_oracle"));
     std::fs::create_dir_all(&out_dir).expect("create output dir");
 
     let instance = wgpu::Instance::default();
@@ -1771,8 +1771,19 @@ fn real_install_glacial_oracle_live_3_cube_and_240fps_proof() {
     let mut space = ObjectSpace::new();
     let assets = SceneAssets::new(install.cooked.clone());
     let pkg_name = PackageName::parse(&map_pkg_name).expect("valid package name");
-    let scene = Scene::load_at(&mut defs, &mut space, &assets, &pkg_name, map_path.as_deref())
+    let mut scene = Scene::load_at(&mut defs, &mut space, &assets, &pkg_name, map_path.as_deref())
         .expect("load Glacial_P scene");
+    let synth_iodefs = scene
+        .synthesize_interactive_object_definition_placements(&mut defs, &mut space)
+        .unwrap_or(0);
+    let synth_signs = scene
+        .synthesize_mesh_particle_sign_placements(&mut defs, &mut space)
+        .unwrap_or(0);
+    let pop_den_count = scene
+        .placements
+        .values()
+        .filter(|p| p.owner_class == "WillowGame.WillowPopulationPoint" && !p.is_hidden())
+        .count();
     let excluded_levels = landed_excluded_levels(map_name);
     let mut library = MaterialLibrary::read(&mut defs, &mut space, &scene);
     let lights = SceneLights::read(&mut defs, &mut space, &scene);
@@ -1886,7 +1897,14 @@ fn real_install_glacial_oracle_live_3_cube_and_240fps_proof() {
         .sm3_runtime_stats()
         .expect("Glacial_P SM3 runtime stats")
         .clone();
-    println!("\n=== Wave G1-1 Glacial_P Real-Install Proof ===");
+    println!("\n=== Wave G3 Glacial_P Real-Install Proof (Static vs Full-Live-Play) ===");
+    println!(
+        "  World Extraction: placements={}, WillowPopulationPoint den holes={}, +{} interactive-def, +{} mesh-particle sign parts",
+        scene.placements.len(),
+        pop_den_count,
+        synth_iodefs,
+        synth_signs,
+    );
     println!("  {}", sm3_stats.log_line());
     println!(
         "  Terrain SM3: bound={}/{} meshes, lightmapped={} meshes, layers={}/{}, additive_sun={}",
@@ -1896,6 +1914,14 @@ fn real_install_glacial_oracle_live_3_cube_and_240fps_proof() {
         terrain_stats.bound_layers,
         terrain_stats.total_layers,
         terrain_stats.additive_sun_layers,
+    );
+    assert!(
+        pop_den_count >= 3,
+        "Glacial_P must extract WillowPopulationPoint den hole meshes (expected >= 3, got {pop_den_count})"
+    );
+    assert!(
+        synth_signs > 0,
+        "Glacial_P must synthesize FX_ENV_Advertisements mesh-particle sign placements (got 0)"
     );
     assert!(
         sm3_stats.bound_cube_textures > 0 && sm3_stats.real_cube_sampler_binds > 0,
@@ -1908,19 +1934,100 @@ fn real_install_glacial_oracle_live_3_cube_and_240fps_proof() {
         "Glacial_P must bind real cooked TerrainLightMap textures (got 0 lightmapped terrain meshes)"
     );
 
+    // Prepare full-live-play layers: `WorldSkeletalPropLayer` (SM3 skinned props + glowing cyan
+    // `Skel_BullymongPile`), `LootContainerMeshLayer`, and `AmbientVfxState` (`VfxRenderer`).
+    let map_upk_paths: Vec<PathBuf> = scene
+        .levels
+        .iter()
+        .filter(|lvl| !excluded_levels.iter().any(|ex| ex.eq_ignore_ascii_case(&lvl.name)))
+        .filter_map(|lvl| {
+            let src = &defs.packages().get(lvl.package).source;
+            src.is_file().then(|| src.clone())
+        })
+        .collect();
+    let loot_registry = ow_host::interact::extract_map_loot_container_registry_from_packages(
+        &install.cooked,
+        &map_upk_paths,
+    );
+    let container_updates = loot_registry.collect_transform_updates(0.0);
+    let mut world_skeletal_props = ow_host::play::WorldSkeletalPropLayer::new();
+    let container_positions: Vec<[f32; 3]> = container_updates.iter().map(|c| c.pos).collect();
+    let world_extras = ow_host::play::load_world_map_extras_cpu(
+        &install.cooked,
+        map_name,
+        &container_positions,
+    );
+    world_skeletal_props.ingest_loaded(&device, &queue, scene_fmt, &renderer, world_extras);
+    let (skel_sm3_bound, skel_sm3_total) = world_skeletal_props.sm3_skinned_stats();
+    let mut story_actors_shared = ow_host::story_actors::StoryActorLayer::new();
+    let mut loot_container_meshes = ow_host::loot_meshes::LootContainerMeshLayer::new();
+    let loaded_containers = ow_host::loot_meshes::load_loot_container_templates(
+        &install.cooked,
+        &map_upk_paths,
+    );
+    loot_container_meshes.ingest_loaded(loaded_containers);
+    let mut ambient_vfx = ow_host::ambient_vfx::AmbientVfxState::from_scene_excluding(
+        &defs,
+        &scene,
+        &excluded_levels,
+    );
+    let vfx_state = ow_host::vfx::VfxState::new();
+    let mut vfx_renderer =
+        ow_host::vfx::VfxRenderer::new(&device, scene_fmt).expect("build Glacial_P VfxRenderer");
+    for _ in 0..30 {
+        ambient_vfx.step(0.05);
+    }
+    println!(
+        "  Full-Live-Play Layers: skeletal_props={}, sm3_skinned={}/{}, sm3_bullymong_pile={}, loot_containers={}, ambient_emitters={}",
+        world_skeletal_props.prop_count(),
+        skel_sm3_bound,
+        skel_sm3_total,
+        world_skeletal_props.has_active_sm3_bullymong_pile(),
+        container_updates.len(),
+        ambient_vfx.emitters().len(),
+    );
+
     let (width, height) = (1280u32, 720u32);
     let aspect = (width as f32) / (height as f32);
     let mut bench_pose: Option<([f32; 3], frame::Mat4)> = None;
 
+    // Reusable offscreen RGBA8 capture texture + staging readback buffer for Full-Live-Play shots.
+    let live_target_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("g3-oracle-live-play-target"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let live_target_view = live_target_tex.create_view(&Default::default());
+    let unpadded_row = width * 4;
+    let padded_row = unpadded_row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+        * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let readback_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("g3-oracle-live-play-readback"),
+        size: u64::from(padded_row) * u64::from(height),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+
     if let Some(passes_dir) = discover_oracle_v3_passes_dir() {
         let telemetry = std::fs::read_to_string(passes_dir.join("passes_telemetry.json"))
             .expect("read passes_telemetry.json");
+        println!("  --- ORACLE-LIVE-3 Scoreboard (Static World vs Full Live Play) ---");
         for bid in ["ref_01", "ref_02", "ref_03"] {
             let Some((eye, rot, hfov_deg, live_sun_b, live_sky_b, live_sky_rgb)) =
                 extract_bookmark_pose_and_tod(&telemetry, bid)
             else {
                 continue;
             };
+            let mut active_lighting = lighting.clone();
             if let Some(cycle) = lights.day_night.as_ref()
                 && (live_sun_b.is_some() || live_sky_b.is_some() || live_sky_rgb.is_some())
             {
@@ -1961,7 +2068,8 @@ fn real_install_glacial_oracle_live_3_cube_and_240fps_proof() {
                 ow_host::daynight::apply_daynight_extended_sample(&mut synced, &ext_sample);
                 let shot_lighting =
                     Lighting::from_scene(&synced).with_sdf_shadow_params(baked.sun_sdf_params());
-                renderer.set_lighting(shot_lighting);
+                renderer.set_lighting(shot_lighting.clone());
+                active_lighting = shot_lighting;
             }
             let vfov_deg = vertical_fov_deg_for(hfov_deg) as f32;
             let view = frame::view_matrix(eye, rot).expect("finite view matrix");
@@ -1973,11 +2081,149 @@ fn real_install_glacial_oracle_live_3_cube_and_240fps_proof() {
             }
             let pp = lights.post_process_for_camera(eye);
             renderer.set_post_process(&device, &queue, pp, post_process_lut.as_ref());
-            let rgba = renderer
+
+            // 1. Static-world render & SSIM.
+            let static_rgba = renderer
                 .capture(&device, &queue, (width, height), &view_proj, eye)
-                .expect("capture Glacial_P ORACLE-LIVE-3 shot");
+                .expect("capture Glacial_P ORACLE-LIVE-3 static shot");
+
+            // 2. Full-Live-Play render (WorldSkeletalPropLayer + LootContainerMeshLayer + SM3
+            //    glowing cyan Skel_BullymongPile + AmbientVfxState with indoor exposure occlusion).
+            let target_exposure = if bid == "ref_02" { 0.0 } else { 1.0 };
+            for _ in 0..20 {
+                ambient_vfx.update_weather_exposure(0.1, target_exposure);
+            }
+            let use_sm3_piles = world_skeletal_props.has_active_sm3_bullymong_pile();
+            let (sm3_piles, fallback_containers) =
+                ow_host::play::split_bullymong_piles_for_sm3(&container_updates, use_sm3_piles);
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("g3-oracle-live-play"),
+            });
+            story_actors_shared.prepare(
+                &device,
+                &queue,
+                &mut enc,
+                scene_fmt,
+                &view_proj,
+                &active_lighting,
+                &[],
+            );
+            world_skeletal_props.prepare(
+                &device,
+                &queue,
+                &mut enc,
+                &renderer,
+                &view_proj,
+                &active_lighting,
+                &sm3_piles,
+            );
+            let prop_lighting = renderer.world_prop_lighting();
+            let (shadow_vp, shadow_params) =
+                renderer.frame_directional_shadow(&view_proj, eye, (width, height));
+            let prop_shadow = Some((
+                renderer.directional_shadow_view(),
+                renderer.directional_shadow_sampler(),
+                shadow_vp,
+                shadow_params,
+            ));
+            loot_container_meshes.prepare_with_shadow(
+                &device,
+                &queue,
+                &mut enc,
+                scene_fmt,
+                story_actors_shared.shared_pipelines(),
+                &view_proj,
+                eye,
+                &prop_lighting,
+                prop_shadow,
+                &fallback_containers,
+            );
+            let [_, right_d, up_d] = frame::rotator_axes(rot);
+            let right = [right_d[0] as f32, right_d[1] as f32, right_d[2] as f32];
+            let up = [up_d[0] as f32, up_d[1] as f32, up_d[2] as f32];
+            let draw_vfx = vfx_renderer
+                .update_with_ambient(
+                    &queue,
+                    &view_proj,
+                    eye,
+                    right,
+                    up,
+                    &vfx_state,
+                    Some(&ambient_vfx),
+                )
+                .map_or(false, |q| q > 0);
+            let sm3_globals_group = renderer.globals_bind_group().clone();
+            let sm3_sun_active = active_lighting
+                .sun
+                .iter()
+                .any(|&c| c.is_finite() && c > 1e-4);
+            let draw_skeletal = world_skeletal_props.has_ready_draws();
+            let draw_containers = loot_container_meshes.has_ready_draws();
+            let world_skeletal_ref = &world_skeletal_props;
+            let loot_containers_ref = &loot_container_meshes;
+            let vfx_ref = &vfx_renderer;
+            renderer.encode_with(
+                &device,
+                &queue,
+                &mut enc,
+                &live_target_view,
+                (width, height),
+                &view_proj,
+                eye,
+                &mut |pass| {
+                    if draw_skeletal {
+                        world_skeletal_ref.draw(pass, &sm3_globals_group, sm3_sun_active);
+                    }
+                    if draw_containers {
+                        loot_containers_ref.draw(pass);
+                    }
+                    if draw_vfx {
+                        vfx_ref.draw(pass);
+                    }
+                },
+            );
+            enc.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &live_target_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &readback_buf,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(padded_row),
+                        rows_per_image: Some(height),
+                    },
+                },
+                wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            queue.submit(std::iter::once(enc.finish()));
+            let slice = readback_buf.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |r| {
+                let _ = tx.send(r);
+            });
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            rx.recv()
+                .expect("readback channel")
+                .expect("map full-live-play buffer");
+            let mapped = slice.get_mapped_range().expect("map full-live-play range");
+            let mut live_rgba = Vec::with_capacity((width * height * 4) as usize);
+            for row in 0..height as usize {
+                let start = row * (padded_row as usize);
+                live_rgba.extend_from_slice(&mapped[start..start + (unpadded_row as usize)]);
+            }
+            drop(mapped);
+            readback_buf.unmap();
+
             let out_png = out_dir.join(format!("ow_{bid}.png"));
-            let png_bytes = ow_assets::png::encode(width, height, &rgba).expect("encode PNG");
+            let png_bytes = ow_assets::png::encode(width, height, &live_rgba).expect("encode PNG");
             std::fs::write(&out_png, png_bytes).expect("write PNG");
 
             let ref_png_path = passes_dir.join(format!("{bid}_final.png"));
@@ -1986,14 +2232,23 @@ fn real_install_glacial_oracle_live_3_cube_and_240fps_proof() {
                 let (rw, rh, ref_rgba) =
                     minimal_png::decode_rgba(&ref_bytes).expect("decode ref PNG");
                 assert_eq!((rw, rh), (width, height));
-                let (ssim, ref_rgb, ow_rgb) =
-                    compute_block_ssim_and_rgb(width, height, &ref_rgba, &rgba);
+                let (static_ssim, ref_rgb, static_rgb) =
+                    compute_block_ssim_and_rgb(width, height, &ref_rgba, &static_rgba);
+                let (live_ssim, _, live_rgb) =
+                    compute_block_ssim_and_rgb(width, height, &ref_rgba, &live_rgba);
+                let delta = live_ssim - static_ssim;
                 println!(
-                    "  {bid}: SSIM={} | OW RGB=({}, {}, {}) | REF RGB=({}, {}, {}) | saved={}",
-                    fmt_f(ssim, 4),
-                    fmt_f(ow_rgb[0], 1),
-                    fmt_f(ow_rgb[1], 1),
-                    fmt_f(ow_rgb[2], 1),
+                    "  {bid}: STATIC SSIM={} | FULL-PLAY SSIM={} (delta={}{}) | LIVE RGB=({}, {}, {}) | STATIC RGB=({}, {}, {}) | REF RGB=({}, {}, {}) | saved={}",
+                    fmt_f(static_ssim, 4),
+                    fmt_f(live_ssim, 4),
+                    if delta >= 0.0 { "+" } else { "" },
+                    fmt_f(delta, 4),
+                    fmt_f(live_rgb[0], 1),
+                    fmt_f(live_rgb[1], 1),
+                    fmt_f(live_rgb[2], 1),
+                    fmt_f(static_rgb[0], 1),
+                    fmt_f(static_rgb[1], 1),
+                    fmt_f(static_rgb[2], 1),
                     fmt_f(ref_rgb[0], 1),
                     fmt_f(ref_rgb[1], 1),
                     fmt_f(ref_rgb[2], 1),

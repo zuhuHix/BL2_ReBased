@@ -535,7 +535,15 @@ pub fn build_with_options(
             census.skipped_excluded_level = census.skipped_excluded_level.saturating_add(1);
             continue;
         }
-        let (comp_obj, collide, block) = if key.export <= 0 {
+        let (comp_obj, collide, block) = if matches!(
+            placement.owner_class.as_str(),
+            "Engine.Emitter" | "Engine.KActor" | "WillowGame.WillowWaterSMActor"
+        ) {
+            // Synthesized mesh-particle signs (`Engine.Emitter`), dynamic Karma physics props
+            // (`Engine.KActor`), and water surfaces (`WillowGame.WillowWaterSMActor`) are visual
+            // or movable actors rather than immovable pawn-blocking static walls (UNVERIFIED).
+            (None, false, false)
+        } else if key.export <= 0 {
             // Synthesized `InteractiveObjectDefinition` static-mesh placement: default colliding.
             (None, true, true)
         } else {

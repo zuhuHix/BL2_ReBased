@@ -1733,6 +1733,7 @@ enum PendingMissionTurnIn {
 struct EarlyCampaignFrameAccum {
     world_discovery: Option<WorldDiscoveryHudState>,
     echo_caller: Option<EchoCallerHudState>,
+    echo_vog_movie: Option<String>,
     mission_fanfare: Option<MissionFanfareHudState>,
     hud_bootup: Option<HudBootupHudState>,
     boss_intro_card: Option<BossIntroCardView>,
@@ -3517,12 +3518,15 @@ impl PlayWorld {
                     {
                         return false;
                     }
+                    // Sweep above UE3 `MaxStepHeight` (`35 uu`): bottom at `feet_z + 36 uu`,
+                    // top at `feet_z + 76 uu` so walls/rocks deflect Claptrap without snagging
+                    // on stairs, doorway lips, or shelter thresholds.
                     const CLAPTRAP_PROBE: Shape = Shape::Cylinder {
                         radius: 22.0,
-                        half_height: 28.0,
+                        half_height: 20.0,
                     };
-                    let start = [f64::from(from[0]), f64::from(from[1]), f64::from(from[2]) + 36.0];
-                    let end = [f64::from(to[0]), f64::from(to[1]), f64::from(to[2]) + 36.0];
+                    let start = [f64::from(from[0]), f64::from(from[1]), f64::from(from[2]) + 56.0];
+                    let end = [f64::from(to[0]), f64::from(to[1]), f64::from(to[2]) + 56.0];
                     let hit = world_ref.trace(&CLAPTRAP_PROBE, start, end);
                     !hit.start_solid && hit.blocked() && hit.fraction < 0.95 && hit.normal[2].abs() < 0.5
                 },
@@ -3601,6 +3605,7 @@ impl PlayWorld {
         frame_out.dialog_requests = filtered_dialogs;
         accum.world_discovery = frame_out.world_discovery;
         accum.echo_caller = frame_out.echo_caller;
+        accum.echo_vog_movie = frame_out.echo_vog_movie;
         accum.mission_fanfare = frame_out.mission_fanfare;
         accum.hud_bootup = frame_out.hud_bootup;
         if let Some(card) = frame_out.boss_intro_card.as_ref() {
@@ -14277,6 +14282,7 @@ impl Simulation for PlayWorld {
         }
         let world_discovery = ec_accum.world_discovery;
         let echo_caller = ec_accum.echo_caller;
+        let echo_vog_movie = ec_accum.echo_vog_movie;
         let mission_fanfare = ec_accum.mission_fanfare;
         let hud_bootup = self
             .turn_in_hud_bootup_override
@@ -15270,6 +15276,7 @@ impl Simulation for PlayWorld {
             driving_vehicle_hud,
             world_discovery,
             echo_caller,
+            echo_vog_movie,
             mission_fanfare,
             hud_bootup,
             boss_intro_card,
