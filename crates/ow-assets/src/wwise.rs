@@ -1664,6 +1664,17 @@ impl WwiseBank {
         layers
     }
 
+    /// Collects all simultaneous `HIRC_ACTION_PLAY` (`0x0403`) action layers for `event_id` without dropping
+    /// secondary layers (such as multi-layer ambient events like `Ak_Play_Map_Glacial_Wind_Blizzard_Start`,
+    /// which trigger multiple simultaneous `RanSeqCntr` howling wind beds).
+    pub fn collect_play_action_layers(
+        &self,
+        event_id: u32,
+        preferred_switches: &[u32],
+    ) -> Vec<Vec<HircSound>> {
+        self.resolve_event_action_sound_layers(event_id, preferred_switches, None)
+    }
+
     fn collect_leaf_sounds(
         &self,
         node_id: u32,
@@ -2033,16 +2044,42 @@ pub struct WwiseAudioStore {
 impl WwiseAudioStore {
     /// Opens and indexes the base-game `.pck` archives under `cooked_dir` (`WillowGame/CookedPCConsole`).
     ///
+    /// Probes `cooked_dir` directly first, then falls back case-insensitively to `Audio/` and
+    /// `Audio/Windows/` subdirectories (matching [`WwiseVoCatalog::discover`] for Linux `steamassets/`
+    /// and alternate audio folder layouts).
+    ///
     /// Backed by the shared bounded Wwise `.pck`, `.bnk` metadata, and store caches so repeated opens of
     /// unchanged archives reuse indexed read-only tables in `O(1)` via `Arc::clone`.
     pub fn open(cooked_dir: impl AsRef<Path>) -> Result<Self, WwiseError> {
         let cooked_dir = cooked_dir.as_ref();
-        let mut pcks = Vec::new();
-        for rel in BASE_PCK_PATHS {
-            if let Some(found) = ow_core::install::resolve(cooked_dir, rel)?
-                && found.is_file()
+        let mut search_roots = vec![cooked_dir.to_path_buf()];
+        for subdir in ["Audio", "Audio/Windows"] {
+            if let Ok(Some(resolved)) = ow_core::install::resolve(cooked_dir, subdir)
+                && resolved.is_dir()
+                && !search_roots.iter().any(|p| p == &resolved)
             {
-                pcks.push(PckArchive::open(found)?);
+                search_roots.push(resolved);
+            }
+        }
+
+        let mut pcks = Vec::new();
+        let mut seen_paths = DetSet::default();
+        for root in &search_roots {
+            for rel in BASE_PCK_PATHS {
+                if let Some(found) = ow_core::install::resolve(root, rel)?
+                    && found.is_file()
+                {
+                    let key = std::fs::canonicalize(&found)
+                        .unwrap_or_else(|_| found.clone())
+                        .to_string_lossy()
+                        .to_ascii_lowercase();
+                    if seen_paths.insert(key) {
+                        pcks.push(PckArchive::open(found)?);
+                    }
+                }
+            }
+            if !pcks.is_empty() {
+                break;
             }
         }
         if pcks.is_empty() {
@@ -2264,6 +2301,13 @@ impl WwiseAudioStore {
             }
         }
         Vec::new()
+    }
+
+    /// Convenience wrapper for [`Self::resolve_event_action_layers_with_switches`] using default
+    /// `[SWITCH_FIRST_PERSON]` switch priority, returning one `Vec<WwiseSourceRef>` per simultaneous
+    /// `HIRC_ACTION_PLAY` (`0x0403`) action layer.
+    pub fn resolve_event_action_layers(&self, event_name: &str) -> Vec<Vec<WwiseSourceRef>> {
+        self.resolve_event_action_layers_with_switches(event_name, &[SWITCH_FIRST_PERSON])
     }
 
     /// Resolves a Wwise event name into per-`HIRC_ACTION_PLAY` source layers using `preferred_switches`,

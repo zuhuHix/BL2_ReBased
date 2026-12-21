@@ -98,8 +98,12 @@ const MAX_PENDING_ONESHOTS: usize = 64;
 /// (**UNVERIFIED** host tuning).
 const MAX_FAILED_DECODE_KEYS: usize = 512;
 
-/// Music/ambient ducking gain applied while a voice-over or ECHO line is active (**UNVERIFIED** host tuning).
+/// Music ducking gain applied while a voice-over or ECHO line is active (**UNVERIFIED** host tuning).
 pub const DIALOG_DUCK_GAIN: f32 = 0.55;
+
+/// Gentler ambient-bed ducking gain applied while a voice-over or ECHO line is active so the blizzard
+/// soundscape stays audibly present underneath dialogue (**UNVERIFIED** host tuning).
+pub const AMBIENCE_DIALOG_DUCK_GAIN: f32 = 0.70;
 
 /// Attack duration (seconds) for music/ambient ducking when dialogue begins (**UNVERIFIED** host tuning).
 pub const DIALOG_DUCK_ATTACK_SEC: f32 = 0.08;
@@ -1610,7 +1614,7 @@ impl AudioMixer {
                 }
             }
 
-            for voice in self.loops.values_mut() {
+            for (tag, voice) in &mut self.loops {
                 let total = voice.clip.frame_count();
                 if total > 0 {
                     let idx = voice.frame_cursor % total;
@@ -1620,7 +1624,15 @@ impl AudioMixer {
                         AudioBus::Music => music_bus,
                         AudioBus::Dialogue => dialogue_bus,
                     };
-                    let duck = if voice.bus == AudioBus::Dialogue { 1.0 } else { duck_gain };
+                    let duck = if voice.bus == AudioBus::Dialogue {
+                        1.0
+                    } else if is_ambience_loop_tag(tag) {
+                        let span = (1.0 - DIALOG_DUCK_GAIN).max(1e-4);
+                        let progress = ((1.0 - duck_gain) / span).clamp(0.0, 1.0);
+                        1.0 - progress * (1.0 - AMBIENCE_DIALOG_DUCK_GAIN)
+                    } else {
+                        duck_gain
+                    };
                     let (gl, gr) = pan_gains(voice.gain * bus_mult * duck, voice.pan);
                     left += l * gl;
                     right += r * gr;
@@ -2567,6 +2579,7 @@ pub struct AudioEngine {
     mixer: Arc<Mutex<AudioMixer>>,
     voice_over_rms_bits: Arc<std::sync::atomic::AtomicU32>,
     store: Option<Arc<WwiseAudioStore>>,
+    store_open_error: Option<String>,
     vo_catalog: Arc<WwiseVoCatalog>,
     clip_cache: BTreeMap<WwiseSourceRef, Arc<PcmClip>>,
     clip_cache_order: VecDeque<WwiseSourceRef>,
@@ -2612,7 +2625,17 @@ impl AudioEngine {
             .map(|m| m.voice_over_rms_atomic())
             .unwrap_or_else(|_| Arc::new(std::sync::atomic::AtomicU32::new(0)));
         let has_output_device = stream.is_some();
-        let store = WwiseAudioStore::open(cooked_dir.as_ref()).ok().map(Arc::new);
+        let (store, store_open_error) = match WwiseAudioStore::open(cooked_dir.as_ref()) {
+            Ok(s) => (Some(Arc::new(s)), None),
+            Err(err) => {
+                let msg = format!(
+                    "ow-host audio WARNING: failed to open Wwise .pck archives under {}: {err} (expected Audio_Banks.pck / Audio_Streaming.pck directly or under Audio/ or Audio/Windows/; on Linux check steamassets/willowgame/cookedpcconsole casing)",
+                    cooked_dir.as_ref().display()
+                );
+                eprintln!("{msg}");
+                (None, Some(msg))
+            }
+        };
         let vo_catalog = Arc::new(WwiseVoCatalog::discover(cooked_dir.as_ref(), None));
         let (async_res_tx, async_res_rx) = mpsc::channel();
         Self {
@@ -2620,6 +2643,7 @@ impl AudioEngine {
             mixer,
             voice_over_rms_bits,
             store,
+            store_open_error,
             vo_catalog,
             clip_cache: BTreeMap::new(),
             clip_cache_order: VecDeque::new(),
@@ -2659,7 +2683,19 @@ impl AudioEngine {
     /// Creates a headless audio engine (never touches hardware audio devices) at `sample_rate` Hz.
     pub fn new_headless(cooked_dir: Option<&Path>, sample_rate: u32) -> Self {
         let rate = sample_rate.max(1);
-        let store = cooked_dir.and_then(|dir| WwiseAudioStore::open(dir).ok()).map(Arc::new);
+        let (store, store_open_error) = match cooked_dir {
+            Some(dir) => match WwiseAudioStore::open(dir) {
+                Ok(s) => (Some(Arc::new(s)), None),
+                Err(err) => (
+                    None,
+                    Some(format!(
+                        "WwiseAudioStore::open({}) failed: {err}",
+                        dir.display()
+                    )),
+                ),
+            },
+            None => (None, None),
+        };
         let vo_catalog = Arc::new(
             cooked_dir
                 .map(|dir| WwiseVoCatalog::discover(dir, None))
@@ -2673,6 +2709,7 @@ impl AudioEngine {
             mixer: Arc::new(Mutex::new(mixer_inner)),
             voice_over_rms_bits,
             store,
+            store_open_error,
             vo_catalog,
             clip_cache: BTreeMap::new(),
             clip_cache_order: VecDeque::new(),
@@ -2733,6 +2770,11 @@ impl AudioEngine {
             self.pending_loops.clear();
             self.pending_dialog_lines.clear();
         }
+    }
+
+    /// Diagnostic error captured when [`WwiseAudioStore::open`] failed during engine creation, if any.
+    pub fn store_open_error(&self) -> Option<&str> {
+        self.store_open_error.as_deref()
     }
 
     /// Returns `true` when non-blocking background decoding is enabled for cache misses.
@@ -3978,6 +4020,135 @@ impl AudioEngine {
         }
     }
 
+    /// Resolves and starts (or replaces) ALL simultaneous `HIRC_ACTION_PLAY` (`0x0403`) layers of
+    /// `event_name` as named looping voices (`tag` for layer 0, `"{tag}::layer:{i}"` for layer `i >= 1`),
+    /// returning the number of started/pending layers (up to 4).
+    ///
+    /// Preserves simultaneous ambient beds such as `Ak_Play_Map_Glacial_Wind_Blizzard_Start`, which
+    /// fires two parallel `RanSeqCntr` howling wind layers in `Audio_Banks.pck`.
+    pub fn play_looping_event_all_layers_panned_on_bus_with_switches(
+        &mut self,
+        tag: &str,
+        event_name: &str,
+        switches: &[u32],
+        gain: f32,
+        pan: f32,
+        bus: AudioBus,
+    ) -> usize {
+        const MAX_LOOP_ACTION_LAYERS: usize = 4;
+        let clean_pan = sanitize_pan(pan);
+        if self.async_decode_enabled {
+            let (inline_sources, inline_len, overflow) =
+                self.select_next_layer_sources_inline(event_name, switches);
+            let sources: &[WwiseSourceRef] = match overflow.as_deref() {
+                Some(v) => v,
+                None => &inline_sources[..inline_len],
+            };
+            let take_n = sources.len().min(MAX_LOOP_ACTION_LAYERS);
+            if take_n == 0 {
+                return 0;
+            }
+            let layer_gain = gain / (sqrt_f64(take_n as f64) as f32);
+            let mut started = 0usize;
+            for (layer_idx, &src) in sources.iter().take(take_n).enumerate() {
+                let layer_tag = loop_layer_tag(tag, layer_idx);
+                if let Some(clip) = self.clip_cache.get(&src).map(Arc::clone) {
+                    self.pending_loops.remove(&layer_tag);
+                    if let Ok(mut mixer) = self.mixer.lock() {
+                        mixer.set_loop_on_bus(&layer_tag, clip, layer_gain, clean_pan, bus);
+                        started += 1;
+                    }
+                } else if self.submit_decode_job(DecodeKey::Clip(src), DecodeJob::Clip(src)) {
+                    self.pending_loops.insert(
+                        layer_tag,
+                        PendingLoopPlayback { src, gain: layer_gain, pan: clean_pan, bus },
+                    );
+                    started += 1;
+                }
+            }
+            return started;
+        }
+
+        let clips = self.resolve_and_decode_next_layers(event_name, switches);
+        let take_n = clips.len().min(MAX_LOOP_ACTION_LAYERS);
+        if take_n == 0 {
+            return 0;
+        }
+        let layer_gain = gain / (sqrt_f64(take_n as f64) as f32);
+        let Ok(mut mixer) = self.mixer.lock() else {
+            return 0;
+        };
+        let mut started = 0usize;
+        for (layer_idx, clip) in clips.into_iter().take(take_n).enumerate() {
+            let layer_tag = loop_layer_tag(tag, layer_idx);
+            mixer.set_loop_on_bus(&layer_tag, clip, layer_gain, clean_pan, bus);
+            started += 1;
+        }
+        started
+    }
+
+    /// Updates gain and pan across all active/pending layers started by
+    /// [`Self::play_looping_event_all_layers_panned_on_bus_with_switches`].
+    pub fn set_loop_layers_gain_pan(
+        &mut self,
+        tag: &str,
+        layer_count: usize,
+        gain: f32,
+        pan: f32,
+    ) -> bool {
+        let count = layer_count.max(1);
+        let layer_gain = gain / (sqrt_f64(count as f64) as f32);
+        let mut any = false;
+        for i in 0..count {
+            let layer_tag = loop_layer_tag(tag, i);
+            if self.set_loop_gain_pan(&layer_tag, layer_gain, pan) {
+                any = true;
+            }
+        }
+        any
+    }
+
+    /// Stops all active/pending layers started under `tag`.
+    pub fn stop_loop_layers(&mut self, tag: &str, layer_count: usize) -> usize {
+        let count = layer_count.max(1);
+        let mut stopped = 0usize;
+        for i in 0..count {
+            let layer_tag = loop_layer_tag(tag, i);
+            if self.stop_loop(&layer_tag) {
+                stopped += 1;
+            }
+        }
+        stopped
+    }
+
+    /// Returns `true` if `event_name` resolves to at least one playable source in the open
+    /// [`WwiseAudioStore`] (without submitting decode jobs), allowing callers to distinguish
+    /// genuinely missing events from transient async decode queue backpressure.
+    pub fn store_has_playable_event(&self, event_name: &str, switches: &[u32]) -> bool {
+        self.store.as_ref().is_some_and(|s| {
+            !s.resolve_event_action_layers_with_switches(event_name, switches)
+                .is_empty()
+        })
+    }
+
+    /// Returns the decoded clip duration (seconds) of the first cached/resolved source for `event_name`,
+    /// or `None` if unavailable without blocking async decode.
+    pub fn event_cached_clip_duration_sec(&mut self, event_name: &str, switches: &[u32]) -> Option<f32> {
+        let layers = self.lookup_event_layers_arc(event_name, switches);
+        let src = layers.iter().find_map(|l| l.first().copied())?;
+        if let Some(clip) = self.clip_cache.get(&src) {
+            let d = clip.duration_seconds();
+            return (d.is_finite() && d > 0.0).then_some(d as f32);
+        }
+        if !self.async_decode_enabled
+            && let Some(clip) = self.load_or_decode_clip(src)
+        {
+            let d = clip.duration_seconds();
+            return (d.is_finite() && d > 0.0).then_some(d as f32);
+        }
+        None
+    }
+
     /// Resolves and starts (or replaces) a named looping voice under `tag` routed to an explicit [`AudioBus`].
     pub fn play_looping_event_on_bus_with_switches(
         &mut self,
@@ -5148,6 +5319,62 @@ pub const DEFAULT_SPATIAL_AMBIENT_GAIN: f32 = 0.55;
 /// entering or leaving attenuation range (**UNVERIFIED**).
 const SPATIAL_AMBIENT_FADE_RATE_PER_SEC: f32 = 2.5;
 
+/// Minimum and maximum randomized quiet gap (seconds) appended after a non-looping `RanSeqCntr`
+/// ambient one-shot finishes (`Ak_Play_Amb_Wind_Haunting`, `Ak_Play_Amb_Obj_Ice_Crack`,
+/// `Ak_Play_Amb_Obj_Ice_Creak`) so environmental accents breathe naturally instead of buzzing as
+/// tight loops (**UNVERIFIED** host tuning).
+pub const AMBIENT_ONESHOT_GAP_MIN_SEC: f32 = 4.0;
+pub const AMBIENT_ONESHOT_GAP_MAX_SEC: f32 = 12.0;
+
+/// Fallback assumed clip duration (seconds) when scheduling a non-looping ambient one-shot before
+/// its `.wem` clip has finished decoding (**UNVERIFIED** host tuning).
+const AMBIENT_ONESHOT_FALLBACK_CLIP_SEC: f32 = 2.6;
+
+/// Returns `true` when `event_name` is a non-looping ambient environmental one-shot (such as
+/// `Ak_Play_Amb_Wind_Haunting`, `Ak_Play_Amb_Obj_Ice_Crack`, or `Ak_Play_Amb_Obj_Ice_Creak`) that
+/// should be re-triggered with randomized natural intervals rather than looped continuously
+/// (**UNVERIFIED** host classification).
+pub fn is_ambient_oneshot_event(event_name: &str) -> bool {
+    let lower = event_name.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower.contains("loop") {
+        return false;
+    }
+    lower.contains("wind_haunting")
+        || lower.contains("ice_crack")
+        || lower.contains("ice_creak")
+        || lower.contains("icicle")
+        || lower.contains("oneoff")
+        || lower.contains("one_off")
+        || lower.contains("oneshot")
+        || lower.contains("one_shot")
+}
+
+fn ambient_oneshot_unit_hash(emitter_idx: usize, trigger_count: u64) -> f32 {
+    let mut x = (emitter_idx as u64)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(trigger_count.wrapping_mul(0xBF58_476D_1CE4_E5B9))
+        ^ 0x94D0_49BB_1331_11EB;
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    ((x >> 40) as f32) / ((1u32 << 24) as f32)
+}
+
+fn is_ambience_loop_tag(tag: &str) -> bool {
+    tag == cues::SANCTUARY_AMBIENCE_LOOP_TAG
+        || tag.starts_with("sound_vol:")
+        || tag.starts_with("replicated_amb:")
+        || tag.starts_with("ambient_3d:")
+}
+
+fn loop_layer_tag(base_tag: &str, layer_idx: usize) -> String {
+    if layer_idx == 0 {
+        base_tag.to_string()
+    } else {
+        format!("{base_tag}::layer:{layer_idx}")
+    }
+}
+
 /// Tracked emitter entry inside [`SpatialAmbientLoopManager`].
 #[derive(Debug, Clone)]
 pub struct SpatialAmbientEmitter {
@@ -5170,18 +5397,31 @@ struct ActiveSpatialAmbientVoice {
     started_in_engine: bool,
 }
 
-/// Bounded 3D spatial loop manager for cooked `AkAudio.AkAmbientSound` placements extracted by
-/// `ow_assets::scene::Scene::extract_ambient_sound_placements` (**UNVERIFIED** against live
-/// `Borderlands2.exe`).
+#[derive(Debug, Clone)]
+struct ScheduledAmbientOneshot {
+    event_name: String,
+    time_until_next_sec: f32,
+    last_scheduled_interval_sec: f32,
+    trigger_count: u64,
+    last_gain: f32,
+    last_pan: f32,
+}
+
+/// Bounded 3D spatial loop & periodic one-shot manager for cooked `AkAudio.AkAmbientSound`
+/// placements extracted by `ow_assets::scene::Scene::extract_ambient_sound_placements`
+/// (**UNVERIFIED** against live `Borderlands2.exe`).
 ///
-/// Evaluates the listener's 3D distance every tick, activates the nearest 6–8 in-radius looping
-/// emitters (such as Claptrap's Place fire barrels/hearth and localized canyon wind in
-/// `Glacial_Audio.upk`), updates distance attenuation and stereo pan continuously, and smoothly
-/// fades out and stops emitters as the player moves out of radius.
+/// Evaluates the listener's 3D distance every tick, activates the nearest 6–8 in-radius emitters
+/// (such as Claptrap's Place fire barrels/hearth and localized canyon wind in `Glacial_Audio.upk`),
+/// loops continuous beds smoothly, and schedules non-looping `RanSeqCntr` ambient one-shots
+/// (`Ak_Play_Amb_Wind_Haunting`, `Ak_Play_Amb_Obj_Ice_Crack`, `Ak_Play_Amb_Obj_Ice_Creak`) with
+/// deterministic randomized natural intervals (`clip_len + 4..12 s`) instead of tight buzzing loops.
 #[derive(Debug, Clone)]
 pub struct SpatialAmbientLoopManager {
     emitters: Vec<SpatialAmbientEmitter>,
     active: BTreeMap<usize, ActiveSpatialAmbientVoice>,
+    oneshots: BTreeMap<usize, ScheduledAmbientOneshot>,
+    oneshot_triggers_fired: usize,
     failed_events: BTreeSet<String>,
     max_active: usize,
     base_gain: f32,
@@ -5198,6 +5438,8 @@ impl SpatialAmbientLoopManager {
         Self {
             emitters: Vec::new(),
             active: BTreeMap::new(),
+            oneshots: BTreeMap::new(),
+            oneshot_triggers_fired: 0,
             failed_events: BTreeSet::new(),
             max_active: DEFAULT_MAX_SPATIAL_AMBIENT_EMITTERS,
             base_gain: DEFAULT_SPATIAL_AMBIENT_GAIN,
@@ -5218,6 +5460,7 @@ impl SpatialAmbientLoopManager {
     /// `auto_play` placements with a non-empty `play_event`).
     pub fn set_placements(&mut self, placements: Vec<ow_assets::scene::AmbientSoundPlacement>) {
         self.emitters.clear();
+        self.oneshots.clear();
         self.failed_events.clear();
         for p in placements {
             if !p.auto_play {
@@ -5261,14 +5504,35 @@ impl SpatialAmbientLoopManager {
     }
 
     pub fn active_emitter_count(&self) -> usize {
+        self.active.len() + self.oneshots.len()
+    }
+
+    /// Number of currently active continuous looping 3D ambient emitters (excludes one-shot accents).
+    pub fn active_loop_emitter_count(&self) -> usize {
         self.active.len()
     }
 
+    /// Number of currently tracked in-radius periodic one-shot ambient emitters.
+    pub fn active_oneshot_emitter_count(&self) -> usize {
+        self.oneshots.len()
+    }
+
+    /// Total number of spatial ambient one-shot triggers fired since creation.
+    pub fn oneshot_triggers_fired(&self) -> usize {
+        self.oneshot_triggers_fired
+    }
+
+    /// Most recently scheduled natural re-trigger interval (seconds) for one-shot emitter `index`, if active.
+    pub fn oneshot_last_interval_sec(&self, emitter_index: usize) -> Option<f32> {
+        self.oneshots
+            .get(&emitter_index)
+            .map(|s| s.last_scheduled_interval_sec)
+    }
+
     pub fn active_emitter_events(&self) -> Vec<String> {
-        self.active
-            .values()
-            .map(|v| v.event_name.clone())
-            .collect()
+        let mut out: Vec<String> = self.active.values().map(|v| v.event_name.clone()).collect();
+        out.extend(self.oneshots.values().map(|s| s.event_name.clone()));
+        out
     }
 
     /// Adds one synthetic 3D looping ambient emitter directly (for deterministic unit/integration
@@ -5305,6 +5569,11 @@ impl SpatialAmbientLoopManager {
     /// never wastes a top-N slot on an unplayable emitter).
     pub fn mark_event_failed(&mut self, event_name: impl Into<String>) {
         self.failed_events.insert(event_name.into());
+    }
+
+    /// Returns `true` if `event_name` was permanently blacklisted after failing Wwise store resolution.
+    pub fn is_event_blacklisted(&self, event_name: &str) -> bool {
+        self.failed_events.contains(event_name)
     }
 
     /// Deterministically selects the nearest `max_active` playable in-radius emitters around
@@ -5384,6 +5653,7 @@ impl SpatialAmbientLoopManager {
         for idx in to_remove {
             self.active.remove(&idx);
         }
+        self.oneshots.retain(|idx, _| desired_indices.contains(idx));
 
         // Start or update all desired nearest emitters.
         for (idx, _dist, radius_uu) in nearest {
@@ -5402,8 +5672,73 @@ impl SpatialAmbientLoopManager {
                 {
                     let _ = engine.stop_loop(&voice.tag);
                 }
+                self.oneshots.remove(&idx);
                 continue;
             }
+
+            if is_ambient_oneshot_event(&em.play_event) {
+                let entry = self.oneshots.entry(idx).or_insert_with(|| {
+                    // Brief deterministic initial stagger (0.35..=2.2 s) so nearby ice/wind accents
+                    // never fire in unison on frame 1 (**UNVERIFIED**).
+                    let stagger = 0.35 + ambient_oneshot_unit_hash(idx, 0) * 1.85;
+                    ScheduledAmbientOneshot {
+                        event_name: em.play_event.clone(),
+                        time_until_next_sec: if dt == 0.0 { 0.0 } else { stagger },
+                        last_scheduled_interval_sec: stagger,
+                        trigger_count: 0,
+                        last_gain: spatial_gain,
+                        last_pan: pan,
+                    }
+                });
+                entry.last_gain = spatial_gain;
+                entry.last_pan = pan;
+                if dt > 0.0 {
+                    entry.time_until_next_sec -= dt;
+                }
+                if entry.time_until_next_sec <= 0.0 && !self.failed_events.contains(&em.play_event) {
+                    let clip_len = engine
+                        .event_cached_clip_duration_sec(&em.play_event, &[SWITCH_FIRST_PERSON])
+                        .unwrap_or(AMBIENT_ONESHOT_FALLBACK_CLIP_SEC)
+                        .clamp(0.4, 30.0);
+                    let fired = engine.play_event_panned_with_switches(
+                        &em.play_event,
+                        &[SWITCH_FIRST_PERSON],
+                        spatial_gain,
+                        pan,
+                    );
+                    if fired {
+                        entry.trigger_count = entry.trigger_count.saturating_add(1);
+                        self.oneshot_triggers_fired = self.oneshot_triggers_fired.saturating_add(1);
+                        let u = ambient_oneshot_unit_hash(idx, entry.trigger_count);
+                        let gap = AMBIENT_ONESHOT_GAP_MIN_SEC
+                            + u * (AMBIENT_ONESHOT_GAP_MAX_SEC - AMBIENT_ONESHOT_GAP_MIN_SEC);
+                        let next_interval = clip_len + gap;
+                        entry.time_until_next_sec = next_interval;
+                        entry.last_scheduled_interval_sec = next_interval;
+                    } else if engine.store().is_some() {
+                        if !engine.store_has_playable_event(&em.play_event, &[SWITCH_FIRST_PERSON]) {
+                            self.failed_events.insert(em.play_event.clone());
+                            self.oneshots.remove(&idx);
+                        } else {
+                            // Transient async decode backpressure: retry after a brief backoff without blacklisting.
+                            entry.time_until_next_sec = 0.25;
+                        }
+                    } else {
+                        // Headless archive-less test mode: still advance deterministic schedule so
+                        // callers can verify interval timing without buzzing.
+                        entry.trigger_count = entry.trigger_count.saturating_add(1);
+                        self.oneshot_triggers_fired = self.oneshot_triggers_fired.saturating_add(1);
+                        let u = ambient_oneshot_unit_hash(idx, entry.trigger_count);
+                        let gap = AMBIENT_ONESHOT_GAP_MIN_SEC
+                            + u * (AMBIENT_ONESHOT_GAP_MAX_SEC - AMBIENT_ONESHOT_GAP_MIN_SEC);
+                        let next_interval = AMBIENT_ONESHOT_FALLBACK_CLIP_SEC + gap;
+                        entry.time_until_next_sec = next_interval;
+                        entry.last_scheduled_interval_sec = next_interval;
+                    }
+                }
+                continue;
+            }
+
             if let Some(voice) = self.active.get_mut(&idx) {
                 voice.envelope = if dt > 0.0 {
                     (voice.envelope + SPATIAL_AMBIENT_FADE_RATE_PER_SEC * dt).min(1.0)
@@ -5435,7 +5770,7 @@ impl SpatialAmbientLoopManager {
                         pan,
                         AudioBus::Sfx,
                     );
-                    if !ok {
+                    if !ok && !engine.store_has_playable_event(&em.play_event, &[SWITCH_FIRST_PERSON]) {
                         self.failed_events.insert(em.play_event.clone());
                     }
                     ok
@@ -5457,10 +5792,10 @@ impl SpatialAmbientLoopManager {
                 }
             }
         }
-        self.active.len()
+        self.active.len() + self.oneshots.len()
     }
 
-    /// Stops every active 3D spatial ambient emitter loop cleanly.
+    /// Stops every active 3D spatial ambient emitter loop and clears scheduled one-shots cleanly.
     pub fn stop_all(&mut self, engine: &mut AudioEngine) {
         for voice in self.active.values() {
             if voice.started_in_engine {
@@ -5468,6 +5803,484 @@ impl SpatialAmbientLoopManager {
             }
         }
         self.active.clear();
+        self.oneshots.clear();
+    }
+}
+
+/// Smooth exponential crossfade time constant (seconds) between exterior blizzard soundscape and
+/// interior acoustic zones (e.g. Claptrap's Place `WwiseSoundVolume_1`; **UNVERIFIED** host tuning).
+pub const SOUND_VOLUME_CROSSFADE_TAU_SEC: f32 = 0.65;
+
+/// Target mix gain for multi-layer `WillowReplicatedAmbientSound` beds (e.g.
+/// `Ak_Play_Map_Glacial_Wind_Blizzard_Start`, both `RanSeqCntr` gust layers; **UNVERIFIED**).
+pub const DEFAULT_REPLICATED_AMBIENT_GAIN: f32 = 0.42;
+
+/// Target mix gain for exterior `WwiseSoundVolume` loops (`Ak_Play_Amb_Map_Glacial_Wind_Blizzard`,
+/// `Ak_Play_Amb_Wind_Soft_01`; **UNVERIFIED**).
+pub const DEFAULT_EXTERIOR_SOUND_VOLUME_GAIN: f32 = 0.36;
+
+/// Target mix gain for interior `WwiseSoundVolume` loops (`Ak_Play_Map_Glacial_Interior_Igloo`;
+/// **UNVERIFIED**).
+pub const DEFAULT_INTERIOR_SOUND_VOLUME_GAIN: f32 = 0.40;
+
+/// Muffled distant exterior wind floor retained while sheltered indoors (`0.14` = gentle muffled
+/// storm outside Claptrap's walls; **UNVERIFIED** host tuning).
+pub const INTERIOR_EXTERIOR_WIND_FLOOR: f32 = 0.14;
+
+#[derive(Debug, Clone)]
+struct ActiveSoundVolumeVoice {
+    tag: String,
+    actor_path: String,
+    event_name: String,
+    is_interior: bool,
+    layer_count: usize,
+    current_gain: f32,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveReplicatedAmbientVoice {
+    tag: String,
+    actor_path: String,
+    event_name: String,
+    layer_count: usize,
+    current_gain: f32,
+}
+
+/// Listener-driven acoustic zone & multi-layer replicated-ambient soundscape manager
+/// (**UNVERIFIED** against running `Borderlands2.exe`).
+///
+/// Drives:
+/// - Multi-layer `WillowReplicatedAmbientSound` actors (e.g. `Glacial_Audio.upk`'s
+///   `WillowReplicatedAmbientSound_2` -> `Ak_Play_Map_Glacial_Wind_Blizzard_Start`, triggering ALL
+///   simultaneous `RanSeqCntr` Play action layers within `MaxAttenuationRadius`).
+/// - Active exterior `WwiseSoundVolume` beds (e.g. `WwiseSoundVolume_2`
+///   `Ak_Play_Amb_Map_Glacial_Wind_Blizzard` + `WwiseSoundVolume_0` `Ak_Play_Amb_Wind_Soft_01`).
+/// - Smooth interior/exterior crossfade when entering a sheltered `WwiseSoundVolume` (such as
+///   `WwiseSoundVolume_1` `Ak_Play_Map_Glacial_Interior_Igloo` in Claptrap's Place) or when
+///   `weather_exposure` drops indoors, suppressing exterior wind and fading in the interior room tone.
+#[derive(Debug, Clone)]
+pub struct SoundVolumeManager {
+    volumes: Vec<ow_assets::sound_volumes::WwiseSoundVolumeZone>,
+    replicated_sounds: Vec<ow_assets::sound_volumes::ReplicatedAmbientSoundPlacement>,
+    active_volumes: BTreeMap<usize, ActiveSoundVolumeVoice>,
+    volume_envelopes: BTreeMap<usize, f32>,
+    active_replicated: BTreeMap<usize, ActiveReplicatedAmbientVoice>,
+    failed_events: BTreeSet<String>,
+    interior_blend: f32,
+    replicated_gain: f32,
+    exterior_volume_gain: f32,
+    interior_volume_gain: f32,
+}
+
+impl Default for SoundVolumeManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SoundVolumeManager {
+    pub fn new() -> Self {
+        Self {
+            volumes: Vec::new(),
+            replicated_sounds: Vec::new(),
+            active_volumes: BTreeMap::new(),
+            volume_envelopes: BTreeMap::new(),
+            active_replicated: BTreeMap::new(),
+            failed_events: BTreeSet::new(),
+            interior_blend: 0.0,
+            replicated_gain: DEFAULT_REPLICATED_AMBIENT_GAIN,
+            exterior_volume_gain: DEFAULT_EXTERIOR_SOUND_VOLUME_GAIN,
+            interior_volume_gain: DEFAULT_INTERIOR_SOUND_VOLUME_GAIN,
+        }
+    }
+
+    /// Loads extracted `WillowReplicatedAmbientSound` placements and `WwiseSoundVolume` zones.
+    pub fn set_soundscape(
+        &mut self,
+        soundscape: ow_assets::sound_volumes::MapSoundscapeExtraction,
+    ) {
+        self.volumes = soundscape.sound_volumes;
+        self.replicated_sounds = soundscape.replicated_ambient_sounds;
+        self.active_volumes.clear();
+        self.volume_envelopes.clear();
+        self.active_replicated.clear();
+        self.failed_events.clear();
+        self.interior_blend = 0.0;
+    }
+
+    pub fn volume_count(&self) -> usize {
+        self.volumes.len()
+    }
+
+    pub fn replicated_sound_count(&self) -> usize {
+        self.replicated_sounds.len()
+    }
+
+    /// Current smooth interior occlusion blend in `[0.0, 1.0]` (`0.0` = full exterior, `1.0` = full interior).
+    pub fn interior_blend(&self) -> f32 {
+        self.interior_blend
+    }
+
+    /// Current smooth exterior storm gain multiplier (`1.0` outdoors -> [`INTERIOR_EXTERIOR_WIND_FLOOR`] indoors).
+    pub fn exterior_blend(&self) -> f32 {
+        (1.0 - self.interior_blend * (1.0 - INTERIOR_EXTERIOR_WIND_FLOOR)).clamp(0.0, 1.0)
+    }
+
+    /// Currently active `WwiseSoundVolume` event names.
+    pub fn active_volume_events(&self) -> Vec<String> {
+        self.active_volumes
+            .values()
+            .map(|v| v.event_name.clone())
+            .collect()
+    }
+
+    /// Number of currently active interior `WwiseSoundVolume` voices.
+    pub fn active_interior_volume_count(&self) -> usize {
+        self.active_volumes.values().filter(|v| v.is_interior).count()
+    }
+
+    /// Currently active `WillowReplicatedAmbientSound` event names.
+    pub fn active_replicated_events(&self) -> Vec<String> {
+        self.active_replicated
+            .values()
+            .map(|v| v.event_name.clone())
+            .collect()
+    }
+
+    /// Sum of simultaneous Play-action layers currently active across all `WillowReplicatedAmbientSound` voices.
+    pub fn active_replicated_layer_count(&self) -> usize {
+        self.active_replicated.values().map(|v| v.layer_count).sum()
+    }
+
+    /// Current linear mix gain of the active `WwiseSoundVolume` matching `actor_path_or_event`, if active.
+    pub fn active_volume_gain(&self, actor_path_or_event: &str) -> Option<f32> {
+        self.active_volumes
+            .values()
+            .find(|v| {
+                v.actor_path.eq_ignore_ascii_case(actor_path_or_event)
+                    || v.event_name.eq_ignore_ascii_case(actor_path_or_event)
+            })
+            .map(|v| v.current_gain)
+    }
+
+    /// Current linear mix gain of the active `WillowReplicatedAmbientSound` matching `actor_path_or_event`, if active.
+    pub fn active_replicated_gain(&self, actor_path_or_event: &str) -> Option<f32> {
+        self.active_replicated
+            .values()
+            .find(|v| {
+                v.actor_path.eq_ignore_ascii_case(actor_path_or_event)
+                    || v.event_name.eq_ignore_ascii_case(actor_path_or_event)
+            })
+            .map(|v| v.current_gain)
+    }
+
+    /// Returns `true` if `event_name` was permanently blacklisted after failing Wwise store resolution.
+    pub fn is_event_blacklisted(&self, event_name: &str) -> bool {
+        self.failed_events.contains(event_name)
+    }
+
+    /// Advances acoustic zone membership, interior/exterior crossfades, and multi-layer ambient voices.
+    ///
+    /// Returns the total number of active sound-volume + replicated-ambient voices.
+    pub fn update(
+        &mut self,
+        listener: &SpatialAudioListener,
+        weather_exposure: f32,
+        engine: &mut AudioEngine,
+        dt_sec: f32,
+    ) -> usize {
+        if !listener.eye.iter().all(|c| c.is_finite()) {
+            return self.active_volumes.len() + self.active_replicated.len();
+        }
+        let dt = if dt_sec.is_finite() && dt_sec > 0.0 {
+            dt_sec.min(0.25)
+        } else {
+            0.0
+        };
+        let exposure = if weather_exposure.is_finite() {
+            weather_exposure.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+
+        // 1. Evaluate zone membership and interior suppression.
+        let mut inside_indices: Vec<usize> = Vec::new();
+        let mut active_interior_indices: Vec<usize> = Vec::new();
+        for (idx, zone) in self.volumes.iter().enumerate() {
+            if zone.contains_point(listener.eye) {
+                inside_indices.push(idx);
+                if zone.is_interior_zone() {
+                    active_interior_indices.push(idx);
+                }
+            }
+        }
+
+        let interior_target = if !active_interior_indices.is_empty() {
+            1.0_f32
+        } else {
+            (1.0 - exposure).clamp(0.0, 1.0)
+        };
+        if dt > 0.0 {
+            let alpha = (dt / (SOUND_VOLUME_CROSSFADE_TAU_SEC + dt)).clamp(0.0, 1.0);
+            let next = self.interior_blend + (interior_target - self.interior_blend) * alpha;
+            self.interior_blend = if (next - interior_target).abs() <= 1e-3 {
+                interior_target
+            } else {
+                next.clamp(0.0, 1.0)
+            };
+        } else {
+            self.interior_blend = interior_target;
+        }
+        let exterior_scale = self.exterior_blend();
+
+        // 2. Update multi-layer `WillowReplicatedAmbientSound` beds (e.g. howling blizzard gusts).
+        let mut desired_replicated: BTreeMap<usize, f32> = BTreeMap::new();
+        for (idx, rep) in self.replicated_sounds.iter().enumerate() {
+            if !rep.enabled {
+                continue;
+            }
+            let Some(event) = rep
+                .play_event
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if self.failed_events.contains(event) {
+                continue;
+            }
+            let max_r = rep
+                .max_attenuation_radius
+                .filter(|r| r.is_finite() && *r > 1.0)
+                .unwrap_or(25_000.0);
+            let dx = f64::from(rep.location[0]) - listener.eye[0];
+            let dy = f64::from(rep.location[1]) - listener.eye[1];
+            let dz = f64::from(rep.location[2]) - listener.eye[2];
+            let dist_sq = dx * dx + dy * dy + dz * dz;
+            if !dist_sq.is_finite() {
+                continue;
+            }
+            let dist = sqrt_f64(dist_sq) as f32;
+            if dist > max_r {
+                continue;
+            }
+            // Wide-area blizzard emitters (e.g. r = 125,000 uu) stay near full gain across the map,
+            // tapering gently only near the outer 20% of attenuation radius.
+            let dist_frac = (dist / max_r).clamp(0.0, 1.0);
+            let atten = if dist_frac <= 0.80 {
+                1.0
+            } else {
+                (1.0 - (dist_frac - 0.80) / 0.20).clamp(0.0, 1.0)
+            };
+            let target_gain = (self.replicated_gain * atten * exterior_scale).clamp(0.0, MAX_VOICE_GAIN);
+            if target_gain > SPATIAL_SILENCE_GAIN_EPS {
+                desired_replicated.insert(idx, target_gain);
+            }
+        }
+
+        let mut stop_rep = Vec::new();
+        for (&idx, voice) in &self.active_replicated {
+            if !desired_replicated.contains_key(&idx) {
+                let _ = engine.stop_loop_layers(&voice.tag, voice.layer_count);
+                stop_rep.push(idx);
+            }
+        }
+        for idx in stop_rep {
+            self.active_replicated.remove(&idx);
+        }
+
+        for (idx, target_gain) in desired_replicated {
+            let rep = &self.replicated_sounds[idx];
+            let event = rep.play_event.as_deref().unwrap_or_default();
+            if let Some(voice) = self.active_replicated.get_mut(&idx) {
+                voice.current_gain = target_gain;
+                let _ = engine.set_loop_layers_gain_pan(
+                    &voice.tag,
+                    voice.layer_count,
+                    target_gain,
+                    0.0,
+                );
+            } else {
+                let tag = format!("replicated_amb:{idx}");
+                let layers = engine.play_looping_event_all_layers_panned_on_bus_with_switches(
+                    &tag,
+                    event,
+                    &[SWITCH_FIRST_PERSON],
+                    target_gain,
+                    0.0,
+                    AudioBus::Sfx,
+                );
+                if layers > 0 {
+                    self.active_replicated.insert(
+                        idx,
+                        ActiveReplicatedAmbientVoice {
+                            tag,
+                            actor_path: rep.actor_path.clone(),
+                            event_name: event.to_string(),
+                            layer_count: layers,
+                            current_gain: target_gain,
+                        },
+                    );
+                } else if engine.store().is_some() {
+                    if !engine.store_has_playable_event(event, &[SWITCH_FIRST_PERSON]) {
+                        self.failed_events.insert(event.to_string());
+                    }
+                } else {
+                    // Headless archive-less test mode: track logical crossfade gain cleanly.
+                    self.active_replicated.insert(
+                        idx,
+                        ActiveReplicatedAmbientVoice {
+                            tag,
+                            actor_path: rep.actor_path.clone(),
+                            event_name: event.to_string(),
+                            layer_count: 1,
+                            current_gain: target_gain,
+                        },
+                    );
+                }
+            }
+        }
+
+        // 3. Update exterior and interior `WwiseSoundVolume` loops with smooth per-volume crossfade.
+        //    Each interior volume tracks its own entry/exit envelope (`0.0..=1.0`) so leaving an
+        //    interior volume cleanly fades out and stops its voice even if `weather_exposure` stays 0.0.
+        let env_alpha = if dt > 0.0 {
+            (dt / (SOUND_VOLUME_CROSSFADE_TAU_SEC + dt)).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let mut desired_volumes: BTreeMap<usize, f32> = BTreeMap::new();
+        for (idx, zone) in self.volumes.iter().enumerate() {
+            let Some(event) = zone
+                .ambient_sound_event
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if self.failed_events.contains(event) {
+                continue;
+            }
+            let is_interior = zone.is_interior_zone();
+            let inside = inside_indices.contains(&idx);
+            let target_gain = if is_interior {
+                let prev_env = self.volume_envelopes.get(&idx).copied().unwrap_or(0.0);
+                let target_env = if inside { 1.0_f32 } else { 0.0_f32 };
+                let next_env = if dt > 0.0 {
+                    let stepped = prev_env + (target_env - prev_env) * env_alpha;
+                    if (stepped - target_env).abs() <= 1e-3 {
+                        target_env
+                    } else {
+                        stepped.clamp(0.0, 1.0)
+                    }
+                } else {
+                    target_env
+                };
+                if next_env <= 0.01 && !inside {
+                    self.volume_envelopes.remove(&idx);
+                    0.0
+                } else {
+                    self.volume_envelopes.insert(idx, next_env);
+                    (self.interior_volume_gain * next_env).clamp(0.0, MAX_VOICE_GAIN)
+                }
+            } else if inside && zone.auto_play {
+                let explicitly_suppressed = active_interior_indices
+                    .iter()
+                    .any(|&i_idx| self.volumes[i_idx].suppresses_volume(&zone.actor_path));
+                let suppression = if explicitly_suppressed {
+                    (1.0 - self.interior_blend).clamp(0.0, 1.0)
+                } else {
+                    exterior_scale
+                };
+                (self.exterior_volume_gain * suppression).clamp(0.0, MAX_VOICE_GAIN)
+            } else {
+                0.0
+            };
+            if target_gain > SPATIAL_SILENCE_GAIN_EPS {
+                desired_volumes.insert(idx, target_gain);
+            }
+        }
+
+        let mut stop_vols = Vec::new();
+        for (&idx, voice) in &self.active_volumes {
+            if !desired_volumes.contains_key(&idx) {
+                let _ = engine.stop_loop_layers(&voice.tag, voice.layer_count);
+                stop_vols.push(idx);
+            }
+        }
+        for idx in stop_vols {
+            self.active_volumes.remove(&idx);
+        }
+
+        for (idx, target_gain) in desired_volumes {
+            let zone = &self.volumes[idx];
+            let event = zone.ambient_sound_event.as_deref().unwrap_or_default();
+            if let Some(voice) = self.active_volumes.get_mut(&idx) {
+                voice.current_gain = target_gain;
+                let _ = engine.set_loop_layers_gain_pan(
+                    &voice.tag,
+                    voice.layer_count,
+                    target_gain,
+                    0.0,
+                );
+            } else {
+                let tag = format!("sound_vol:{idx}");
+                let layers = engine.play_looping_event_all_layers_panned_on_bus_with_switches(
+                    &tag,
+                    event,
+                    &[SWITCH_FIRST_PERSON],
+                    target_gain,
+                    0.0,
+                    AudioBus::Sfx,
+                );
+                if layers > 0 {
+                    self.active_volumes.insert(
+                        idx,
+                        ActiveSoundVolumeVoice {
+                            tag,
+                            actor_path: zone.actor_path.clone(),
+                            event_name: event.to_string(),
+                            is_interior: zone.is_interior_zone(),
+                            layer_count: layers,
+                            current_gain: target_gain,
+                        },
+                    );
+                } else if engine.store().is_some() {
+                    if !engine.store_has_playable_event(event, &[SWITCH_FIRST_PERSON]) {
+                        self.failed_events.insert(event.to_string());
+                    }
+                } else {
+                    self.active_volumes.insert(
+                        idx,
+                        ActiveSoundVolumeVoice {
+                            tag,
+                            actor_path: zone.actor_path.clone(),
+                            event_name: event.to_string(),
+                            is_interior: zone.is_interior_zone(),
+                            layer_count: 1,
+                            current_gain: target_gain,
+                        },
+                    );
+                }
+            }
+        }
+
+        self.active_volumes.len() + self.active_replicated.len()
+    }
+
+    /// Stops all active `WwiseSoundVolume` and `WillowReplicatedAmbientSound` voices cleanly.
+    pub fn stop_all(&mut self, engine: &mut AudioEngine) {
+        for voice in self.active_volumes.values() {
+            let _ = engine.stop_loop_layers(&voice.tag, voice.layer_count);
+        }
+        for voice in self.active_replicated.values() {
+            let _ = engine.stop_loop_layers(&voice.tag, voice.layer_count);
+        }
+        self.active_volumes.clear();
+        self.volume_envelopes.clear();
+        self.active_replicated.clear();
     }
 }
 

@@ -17,7 +17,10 @@
 //! safety clamp/blend budgets, trajectories, and procedural quad shaders remain clean-room host
 //! approximations not verified against `Borderlands2.exe` (AGENTS.md rules 4 & 7).
 
+use std::path::Path;
+
 use ow_assets::scene::Scene;
+use ow_assets::texture::read_texture;
 use ow_core::num::{atan2_f64, cos_f64, pow_f64, sin_f64, sqrt_f64};
 use ow_core::units::Rotator;
 use ow_core::{DetMap, DetSet};
@@ -26,6 +29,434 @@ use ow_object::prefix::PropertyPrefix;
 use ow_package::package::Package;
 use ow_package::props::{self, NoArrayTypes, PropEntry, PropValue};
 use ow_package::schema::SchemaTyper;
+
+/// Cooked `Glacial_P.upk` 4×4 random SubUV snowflake sprite atlas path.
+pub const COOKED_SNOW_FLAKES_TEX_PATH: &str = "FX_ENV_Weather.Textures.Snow_Flakes_Dif";
+/// Cooked `Glacial_P.upk` 8×4 linear-blended SubUV blowing snow gust atlas path (`Mat_SnowGusts`).
+pub const COOKED_SNOW_PANNER_TEX_PATH: &str = "FX_ENV_Weather.Textures.Snow_Panner_Dif";
+/// Cooked `Glacial_P.upk` 4×4 SubUV camera-lens melting snow splat atlas path (`Part_Snow_Screen`).
+pub const COOKED_SNOW_SCREEN_TEX_PATH: &str = "FX_ENV_Weather.Textures.Snow_FlakesScreen_Dif";
+/// Cooked `Glacial_P.upk` lens-splat melt/dissipation mask texture path (`Part_Snow_Screen`).
+pub const COOKED_SNOW_DISSIPATE_MASK_PATH: &str = "FX_ENV_Weather.Textures.Snow_Dissipate_Mask";
+
+/// Strict upper bound on decoded cooked weather texture width/height (pixels).
+pub const MAX_COOKED_WEATHER_TEX_DIM: u32 = 2048;
+
+/// Velocity-inheritance weight (`VelocityInheritParent`) applied when stretching `PSA_Velocity`
+/// weather sprites against player sprint/strafe motion (**UNVERIFIED** host calibration).
+pub const WEATHER_VELOCITY_INHERIT_PARENT: f32 = 0.55;
+
+/// Maximum anisotropic length-to-width stretch multiplier for `PSA_Velocity` snow streaks (**UNVERIFIED**).
+pub const WEATHER_PSA_MAX_STRETCH: f32 = 3.2;
+
+/// Minimum `outdoor_density` (`weather_exposure`) required for `Part_Snow_Screen` camera-lens snow
+/// splats to spawn (below this threshold—such as indoors in Claptrap's Place—spawning stops and
+/// active lens splats melt away cleanly; **UNVERIFIED** host calibration).
+pub const SCREEN_SNOW_SPLAT_EXPOSURE_THRESHOLD: f32 = 0.25;
+
+/// Fixed inline slot cap for `Part_Snow_Screen` camera-lens melting snow splats (**UNVERIFIED**).
+pub const MAX_SCREEN_SNOW_SPLATS: usize = 16;
+
+/// Normalized NDC half-extent of the center crosshair keepout region (`[-0.58..=0.58]`) that
+/// `Part_Snow_Screen` lens splats strictly never overlap (**UNVERIFIED** host comfort).
+pub const SCREEN_SPLAT_CENTER_KEEPOUT_NDC: f32 = 0.58;
+
+/// One decoded cooked weather `Texture2D` asset extracted from `Glacial_P.upk` (RGBA8, top-down).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CookedWeatherTexture {
+    pub path: String,
+    pub width: u32,
+    pub height: u32,
+    pub subuv_cols: u32,
+    pub subuv_rows: u32,
+    pub rgba: Vec<u8>,
+}
+
+impl CookedWeatherTexture {
+    /// Returns `true` when dimensions, SubUV grid counts, and RGBA byte count are valid and bounded.
+    pub fn is_valid(&self) -> bool {
+        self.width > 0
+            && self.height > 0
+            && self.width <= MAX_COOKED_WEATHER_TEX_DIM
+            && self.height <= MAX_COOKED_WEATHER_TEX_DIM
+            && self.subuv_cols >= 1
+            && self.subuv_rows >= 1
+            && self.rgba.len() == (self.width as usize).saturating_mul(self.height as usize).saturating_mul(4)
+    }
+}
+
+/// The 4 cooked Cascade weather `Texture2D` assets from `Glacial_P.upk`, with automatic procedural
+/// fallback whenever any entry is `None` (e.g. headless/synthetic environments).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CookedGlacialWeatherTextures {
+    /// `FX_ENV_Weather.Textures.Snow_Flakes_Dif` (4×4 random SubUV flake atlas).
+    pub snow_flakes: Option<CookedWeatherTexture>,
+    /// `FX_ENV_Weather.Textures.Snow_Panner_Dif` (8×4 linear-blended SubUV blowing gust atlas).
+    pub snow_panner: Option<CookedWeatherTexture>,
+    /// `FX_ENV_Weather.Textures.Snow_FlakesScreen_Dif` (4×4 SubUV camera-lens splat atlas).
+    pub snow_screen: Option<CookedWeatherTexture>,
+    /// `FX_ENV_Weather.Textures.Snow_Dissipate_Mask` (1×1 melt/dissipation mask for lens splats).
+    pub snow_dissipate_mask: Option<CookedWeatherTexture>,
+}
+
+impl CookedGlacialWeatherTextures {
+    pub fn loaded_count(&self) -> usize {
+        usize::from(self.snow_flakes.as_ref().is_some_and(CookedWeatherTexture::is_valid))
+            + usize::from(self.snow_panner.as_ref().is_some_and(CookedWeatherTexture::is_valid))
+            + usize::from(self.snow_screen.as_ref().is_some_and(CookedWeatherTexture::is_valid))
+            + usize::from(
+                self.snow_dissipate_mask
+                    .as_ref()
+                    .is_some_and(CookedWeatherTexture::is_valid),
+            )
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.loaded_count() == 4
+    }
+
+    pub fn has_any(&self) -> bool {
+        self.loaded_count() > 0
+    }
+}
+
+/// Extracts and decodes the 4 real cooked weather `Texture2D` assets (`Snow_Flakes_Dif`,
+/// `Snow_Panner_Dif`, `Snow_FlakesScreen_Dif`, `Snow_Dissipate_Mask`) from `Glacial_P.upk` under
+/// `cooked_dir` with strict bounds checks.
+///
+/// Returns an empty [`CookedGlacialWeatherTextures`] when `Glacial_P.upk` is absent (synthetic /
+/// headless test runs), allowing the GPU renderer to fall back cleanly to procedural quads. Logs a
+/// diagnostic warning if `Glacial_P.upk` exists and any target texture fails to decode.
+pub fn load_cooked_glacial_weather_textures(cooked_dir: &Path) -> CookedGlacialWeatherTextures {
+    let mut result = CookedGlacialWeatherTextures::default();
+    let upk_path = match ow_core::install::resolve(cooked_dir, "Glacial_P.upk") {
+        Ok(Some(p)) if p.is_file() => p,
+        Ok(_) => return result,
+        Err(err) => {
+            eprintln!(
+                "ow-host ambient_vfx WARNING: failed to resolve Glacial_P.upk under {}: {err}",
+                cooked_dir.display()
+            );
+            return result;
+        }
+    };
+    let pkg = match Package::load(&upk_path) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!(
+                "ow-host ambient_vfx WARNING: failed to open {}: {err}",
+                upk_path.display()
+            );
+            return result;
+        }
+    };
+
+    let targets: [(&str, u32, u32, usize); 4] = [
+        (COOKED_SNOW_FLAKES_TEX_PATH, 4, 4, 0),
+        (COOKED_SNOW_PANNER_TEX_PATH, 8, 4, 1),
+        (COOKED_SNOW_SCREEN_TEX_PATH, 4, 4, 2),
+        (COOKED_SNOW_DISSIPATE_MASK_PATH, 1, 1, 3),
+    ];
+
+    let export_count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
+    let mut found_slots = [None::<i32>; 4];
+    for index in 1..=export_count {
+        let Ok(entry) = pkg.object(index) else {
+            continue;
+        };
+        if entry.class == 0 {
+            continue;
+        }
+        let Ok(path) = pkg.path_of(index) else {
+            continue;
+        };
+        for &(target_path, _, _, slot) in &targets {
+            if found_slots[slot].is_none() && path.eq_ignore_ascii_case(target_path) {
+                found_slots[slot] = Some(index);
+            }
+        }
+        if found_slots.iter().all(Option::is_some) {
+            break;
+        }
+    }
+
+    for &(target_path, cols, rows, slot) in &targets {
+        let Some(export_index) = found_slots[slot] else {
+            eprintln!(
+                "ow-host ambient_vfx WARNING: weather texture {target_path} not found in {}",
+                upk_path.display()
+            );
+            continue;
+        };
+        match read_texture(
+            &pkg,
+            export_index,
+            PropertyPrefix::Ordinary.bytes(),
+            &NoArrayTypes,
+            cooked_dir,
+        ) {
+            Ok(asset) => {
+                let best_mip = asset
+                    .mips
+                    .into_iter()
+                    .filter(|m| {
+                        m.width > 0
+                            && m.height > 0
+                            && m.width <= MAX_COOKED_WEATHER_TEX_DIM
+                            && m.height <= MAX_COOKED_WEATHER_TEX_DIM
+                            && m.rgba.len()
+                                == (m.width as usize)
+                                    .saturating_mul(m.height as usize)
+                                    .saturating_mul(4)
+                    })
+                    .max_by_key(|m| (m.width as u64).saturating_mul(m.height as u64));
+                let Some(mip) = best_mip else {
+                    eprintln!(
+                        "ow-host ambient_vfx WARNING: weather texture {target_path} had no valid resident mip"
+                    );
+                    continue;
+                };
+                let tex = CookedWeatherTexture {
+                    path: asset.path,
+                    width: mip.width,
+                    height: mip.height,
+                    subuv_cols: cols,
+                    subuv_rows: rows,
+                    rgba: mip.rgba,
+                };
+                if tex.is_valid() {
+                    match slot {
+                        0 => result.snow_flakes = Some(tex),
+                        1 => result.snow_panner = Some(tex),
+                        2 => result.snow_screen = Some(tex),
+                        3 => result.snow_dissipate_mask = Some(tex),
+                        _ => {}
+                    }
+                }
+            }
+            Err(err) => {
+                eprintln!(
+                    "ow-host ambient_vfx WARNING: failed to decode weather texture {target_path} from {}: {err}",
+                    upk_path.display()
+                );
+            }
+        }
+    }
+
+    result
+}
+
+/// Screen perimeter zone matching `Part_Snow_Screen`'s edge emitters (`Splat_Top`, `Splat_Bottom`,
+/// `Splat_L`, `Splat_R`) so lens snow splats frame the viewport without obscuring the crosshair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenSplatEdge {
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+/// Default viewport aspect ratio (`width / height`) used when positioning and projecting
+/// `Part_Snow_Screen` camera-lens snow splats so rotated sprites remain strictly rectangular in
+/// pixel space (**UNVERIFIED** host calibration).
+pub const DEFAULT_SCREEN_SPLAT_VIEWPORT_ASPECT: f32 = 16.0 / 9.0;
+
+/// One active `Part_Snow_Screen` camera-lens melting snow splat ready for screen-space GPU rendering
+/// (**UNVERIFIED** host presentation calibration).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScreenSnowSplat {
+    pub edge: ScreenSplatEdge,
+    /// Viewport NDC center `(x, y)` in `[-0.96..=0.96]`, positioned so ALL 4 rotated quad corners
+    /// stay strictly outside [`SCREEN_SPLAT_CENTER_KEEPOUT_NDC`].
+    pub ndc_pos: [f32; 2],
+    /// Isotropic sprite half-extents `(half_w, half_h)` in NDC-Y units (rotated rigidly BEFORE
+    /// dividing X by `viewport_aspect` so rotated splats stay strictly rectangular with zero shear).
+    pub half_extent_ndc: [f32; 2],
+    /// Viewport aspect ratio (`width / height`, strictly `> 0.0`) used for NDC-X projection.
+    pub viewport_aspect: f32,
+    /// Sprite roll angle (radians).
+    pub roll_rad: f32,
+    /// Random 4×4 SubUV tile index (`0..16`) into `Snow_FlakesScreen_Dif`.
+    pub subuv_tile: u8,
+    /// Melting erosion progress in `[0.0, 1.0]` driven against `Snow_Dissipate_Mask`.
+    pub melt: f32,
+    /// Subtle opacity in `[0.0, 0.36]`.
+    pub alpha: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ScreenSnowSplatSlot {
+    edge: ScreenSplatEdge,
+    ndc_pos: [f32; 2],
+    half_extent_ndc: [f32; 2],
+    viewport_aspect: f32,
+    roll_rad: f32,
+    subuv_tile: u8,
+    age: f32,
+    lifetime: f32,
+    peak_alpha: f32,
+}
+
+#[derive(Debug, Clone)]
+struct ScreenSnowSplatPool {
+    slots: [Option<ScreenSnowSplatSlot>; MAX_SCREEN_SNOW_SPLATS],
+    spawn_accum: f32,
+    spawn_seq: u32,
+    viewport_aspect: f32,
+}
+
+impl Default for ScreenSnowSplatPool {
+    fn default() -> Self {
+        Self {
+            slots: [None; MAX_SCREEN_SNOW_SPLATS],
+            spawn_accum: 0.0,
+            spawn_seq: 0,
+            viewport_aspect: DEFAULT_SCREEN_SPLAT_VIEWPORT_ASPECT,
+        }
+    }
+}
+
+impl ScreenSnowSplatPool {
+    fn set_viewport_aspect(&mut self, aspect: f32) {
+        if aspect.is_finite() && aspect > 0.25 {
+            self.viewport_aspect = aspect.clamp(0.5, 4.0);
+        }
+    }
+
+    fn active_count(&self) -> usize {
+        self.slots.iter().filter(|s| s.is_some()).count()
+    }
+
+    fn step(&mut self, dt: f32, snowfall_intensity: f32, outdoor_density: f32) {
+        let exposed = snowfall_intensity > 0.0
+            && outdoor_density > SCREEN_SNOW_SPLAT_EXPOSURE_THRESHOLD;
+        let melt_rate = if exposed { 1.0 } else { 3.8 };
+        for slot in &mut self.slots {
+            if let Some(s) = slot.as_mut() {
+                s.age += dt * melt_rate;
+                if !s.age.is_finite() || s.age >= s.lifetime {
+                    *slot = None;
+                }
+            }
+        }
+        if !exposed {
+            self.spawn_accum = 0.0;
+            return;
+        }
+        let intensity = snowfall_intensity.clamp(0.0, 1.0);
+        let exposure_scale = ((outdoor_density - SCREEN_SNOW_SPLAT_EXPOSURE_THRESHOLD)
+            / (1.0 - SCREEN_SNOW_SPLAT_EXPOSURE_THRESHOLD))
+            .clamp(0.0, 1.0);
+        let target_max = (3.0 + 5.0 * intensity * exposure_scale).round() as usize;
+        let spawn_rate = (0.75 + 1.15 * intensity) * exposure_scale;
+        self.spawn_accum += dt * spawn_rate;
+        let aspect = self.viewport_aspect.clamp(0.5, 4.0);
+        while self.spawn_accum >= 1.0 {
+            self.spawn_accum -= 1.0;
+            if self.active_count() >= target_max.min(MAX_SCREEN_SNOW_SPLATS) {
+                break;
+            }
+            let Some(empty_slot) = self.slots.iter_mut().find(|s| s.is_none()) else {
+                break;
+            };
+            let seq = self.spawn_seq;
+            self.spawn_seq = self.spawn_seq.wrapping_add(1);
+            let seed = 0x5C3E_1001_u32.wrapping_add(seq.wrapping_mul(0x9E37_79B9));
+            let edge = match seq % 4 {
+                0 => ScreenSplatEdge::Top,
+                1 => ScreenSplatEdge::Right,
+                2 => ScreenSplatEdge::Bottom,
+                _ => ScreenSplatEdge::Left,
+            };
+            let roll_rad = (hash_unit(seed, 5) * std::f64::consts::TAU) as f32;
+            let abs_c = cos_f64(f64::from(roll_rad)).abs() as f32;
+            let abs_s = sin_f64(f64::from(roll_rad)).abs() as f32;
+
+            // Isotropic sprite half-extents in NDC-Y units, clamped so the exact rotated bounding
+            // half-extent always leaves comfortable room outside SCREEN_SPLAT_CENTER_KEEPOUT_NDC.
+            let mut local_w = 0.080 + (hash_unit(seed, 3) as f32) * 0.045;
+            let mut local_h = local_w * (0.88 + (hash_unit(seed, 4) as f32) * 0.24);
+            let max_allowed_x = (0.96 - SCREEN_SPLAT_CENTER_KEEPOUT_NDC - 0.025).max(0.08);
+            let max_allowed_y = (0.96 - SCREEN_SPLAT_CENTER_KEEPOUT_NDC - 0.025).max(0.08);
+            let raw_bound_x = (local_w * abs_c + local_h * abs_s) / aspect;
+            let raw_bound_y = local_w * abs_s + local_h * abs_c;
+            let scale_x = if raw_bound_x > max_allowed_x {
+                max_allowed_x / raw_bound_x
+            } else {
+                1.0
+            };
+            let scale_y = if raw_bound_y > max_allowed_y {
+                max_allowed_y / raw_bound_y
+            } else {
+                1.0
+            };
+            let fit_scale = scale_x.min(scale_y);
+            local_w *= fit_scale;
+            local_h *= fit_scale;
+
+            // Exact rotated NDC half-extents of the 4 transformed quad corners.
+            let bound_x = (local_w * abs_c + local_h * abs_s) / aspect;
+            let bound_y = local_w * abs_s + local_h * abs_c;
+
+            let min_center_x = SCREEN_SPLAT_CENTER_KEEPOUT_NDC + bound_x + 0.02;
+            let min_center_y = SCREEN_SPLAT_CENTER_KEEPOUT_NDC + bound_y + 0.02;
+            let max_center = 0.96_f32;
+            let t_depth = hash_unit(seed, 2) as f32;
+            let depth_x = min_center_x + (max_center - min_center_x).max(0.0) * t_depth;
+            let depth_y = min_center_y + (max_center - min_center_y).max(0.0) * t_depth;
+            let u_along = (hash_unit(seed, 1) as f32) * 1.72 - 0.86;
+            let ndc_pos = match edge {
+                ScreenSplatEdge::Top => [u_along, depth_y.min(max_center)],
+                ScreenSplatEdge::Bottom => [u_along, -(depth_y.min(max_center))],
+                ScreenSplatEdge::Left => [-(depth_x.min(max_center)), u_along],
+                ScreenSplatEdge::Right => [depth_x.min(max_center), u_along],
+            };
+            let subuv_tile = (seed.wrapping_mul(17) % 16) as u8;
+            let lifetime = 2.4 + (hash_unit(seed, 6) as f32) * 2.2;
+            let peak_alpha = (0.16 + 0.16 * intensity * exposure_scale).clamp(0.08, 0.34);
+            *empty_slot = Some(ScreenSnowSplatSlot {
+                edge,
+                ndc_pos,
+                half_extent_ndc: [local_w, local_h],
+                viewport_aspect: aspect,
+                roll_rad,
+                subuv_tile,
+                age: 0.0,
+                lifetime,
+                peak_alpha,
+            });
+        }
+    }
+
+    fn collect_into(&self, outdoor_density: f32, out: &mut Vec<ScreenSnowSplat>) {
+        out.clear();
+        let exposure_fade = if outdoor_density > SCREEN_SNOW_SPLAT_EXPOSURE_THRESHOLD {
+            1.0_f32
+        } else {
+            (outdoor_density / SCREEN_SNOW_SPLAT_EXPOSURE_THRESHOLD).clamp(0.0, 1.0)
+        };
+        for slot in self.slots.iter().flatten() {
+            let u = (slot.age / slot.lifetime).clamp(0.0, 1.0);
+            let fade_in = (u / 0.12).clamp(0.0, 1.0);
+            let melt = ((u - 0.18) / 0.82).clamp(0.0, 1.0);
+            let alpha = (slot.peak_alpha * fade_in * (1.0 - melt * 0.85) * (0.25 + 0.75 * exposure_fade))
+                .clamp(0.0, 0.36);
+            if alpha <= 0.005 {
+                continue;
+            }
+            out.push(ScreenSnowSplat {
+                edge: slot.edge,
+                ndc_pos: slot.ndc_pos,
+                half_extent_ndc: slot.half_extent_ndc,
+                viewport_aspect: slot.viewport_aspect,
+                roll_rad: slot.roll_rad,
+                subuv_tile: slot.subuv_tile,
+                melt,
+                alpha,
+            });
+        }
+    }
+}
 
 const LEVEL_PREFIX: &str = "TheWorld.PersistentLevel.";
 
@@ -757,6 +1188,12 @@ pub struct AmbientQuad {
     pub blend: AmbientBlend,
     /// Animation phase / shader scroll parameter.
     pub phase: f32,
+    /// World-space apparent velocity (uu/s) for `PSA_Velocity` sprite alignment (`[0.0; 3]` when isotropic).
+    pub velocity: [f32; 3],
+    /// Anisotropic length-to-width stretch factor along velocity/roll (`1.0` = square billboard).
+    pub stretch: f32,
+    /// Cascade SubUV frame index (`0..16` for 4×4 `Snow_Flakes_Dif`, continuous `0..32` for 8×4 `Snow_Panner_Dif`).
+    pub subuv_frame: f32,
     /// Squared world-space distance to camera (used for deterministic back-to-front sorting of alpha wisps).
     pub dist_sq: f64,
 }
@@ -922,6 +1359,10 @@ pub struct AmbientVfxState {
     ash_ember_pool: Vec<AshEmberParticle>,
     /// Inline fixed-capacity ring buffer for transient ambient bursts stepped in-place with zero heap allocations.
     transient_ring: AmbientTransientRing,
+    /// Camera / player world-space velocity (uu/s) used for `PSA_Velocity` + `VelocityInheritParent` flake stretching.
+    camera_velocity: [f32; 3],
+    /// Pre-allocated fixed-capacity `Part_Snow_Screen` camera-lens melting snow splats.
+    screen_splats: ScreenSnowSplatPool,
 }
 
 impl Default for AmbientVfxState {
@@ -1216,6 +1657,8 @@ impl AmbientVfxState {
             dust_pool: build_dust_pool(),
             ash_ember_pool: Vec::new(),
             transient_ring: AmbientTransientRing::default(),
+            camera_velocity: [0.0; 3],
+            screen_splats: ScreenSnowSplatPool::default(),
         }
     }
 
@@ -1316,6 +1759,8 @@ impl AmbientVfxState {
             },
             ash_ember_pool: Vec::new(),
             transient_ring: AmbientTransientRing::default(),
+            camera_velocity: [0.0; 3],
+            screen_splats: ScreenSnowSplatPool::default(),
         };
         state.sync_blizzard_pool();
         state
@@ -1435,6 +1880,8 @@ impl AmbientVfxState {
             dust_pool: build_dust_pool(),
             ash_ember_pool: Vec::new(),
             transient_ring: AmbientTransientRing::default(),
+            camera_velocity: [0.0; 3],
+            screen_splats: ScreenSnowSplatPool::default(),
         };
         state.sync_blizzard_pool();
         state
@@ -1613,6 +2060,55 @@ impl AmbientVfxState {
         self.ads_blend
     }
 
+    /// Updates camera/player velocity in uu/s for `PSA_Velocity` + `VelocityInheritParent` weather
+    /// sprite stretching (zero heap allocations; non-finite inputs clamp to zero).
+    pub fn set_camera_velocity(&mut self, vel_uu_per_sec: [f32; 3]) {
+        if vel_uu_per_sec.iter().all(|v| v.is_finite()) {
+            self.camera_velocity = [
+                vel_uu_per_sec[0].clamp(-4_000.0, 4_000.0),
+                vel_uu_per_sec[1].clamp(-4_000.0, 4_000.0),
+                vel_uu_per_sec[2].clamp(-4_000.0, 4_000.0),
+            ];
+        } else {
+            self.camera_velocity = [0.0; 3];
+        }
+    }
+
+    pub fn camera_velocity(&self) -> [f32; 3] {
+        self.camera_velocity
+    }
+
+    /// Steps ambient VFX simulation while supplying current camera/player velocity (uu/s) so
+    /// `PSA_Velocity` flakes streak smoothly when sprinting or turning into the blizzard.
+    pub fn step_with_camera_velocity(&mut self, dt: f32, camera_vel_uu_per_sec: [f32; 3]) {
+        self.set_camera_velocity(camera_vel_uu_per_sec);
+        self.step(dt);
+    }
+
+    /// Collects active `Part_Snow_Screen` camera-lens melting snow splats into `out` with zero heap
+    /// allocations once `out` has capacity [`MAX_SCREEN_SNOW_SPLATS`].
+    pub fn collect_screen_snow_splats_into(&self, out: &mut Vec<ScreenSnowSplat>) {
+        self.screen_splats.collect_into(self.outdoor_density, out);
+    }
+
+    /// Returns active `Part_Snow_Screen` camera-lens melting snow splats.
+    pub fn collect_screen_snow_splats(&self) -> Vec<ScreenSnowSplat> {
+        let mut out = Vec::with_capacity(MAX_SCREEN_SNOW_SPLATS);
+        self.collect_screen_snow_splats_into(&mut out);
+        out
+    }
+
+    /// Number of currently active `Part_Snow_Screen` camera-lens snow splats.
+    pub fn active_screen_splat_count(&self) -> usize {
+        self.screen_splats.active_count()
+    }
+
+    /// Updates the viewport aspect ratio (`width / height`) used for `Part_Snow_Screen` splat
+    /// placement and orthogonal pixel-space rotation.
+    pub fn set_screen_splat_viewport_aspect(&mut self, aspect: f32) {
+        self.screen_splats.set_viewport_aspect(aspect);
+    }
+
     pub fn snowfall_intensity(&self) -> f32 {
         self.snowfall_intensity
     }
@@ -1700,6 +2196,7 @@ impl AmbientVfxState {
             && self.snowfall_intensity <= 0.0
             && self.ash_ember_intensity <= 0.0
             && self.transient_ring.is_empty()
+            && self.screen_splats.active_count() == 0
     }
 
     /// Concise one-line startup log summary for `--play`.
@@ -1772,6 +2269,8 @@ impl AmbientVfxState {
         let dt_f64 = f64::from(clamped_dt);
 
         self.transient_ring.step(clamped_dt);
+        self.screen_splats
+            .step(clamped_dt, self.snowfall_intensity, self.outdoor_density);
 
         if self.snowfall_intensity > 0.0 && !self.blizzard_pool.is_empty() {
             self.wind_state = evaluate_blizzard_wind(
@@ -1931,6 +2430,7 @@ impl AmbientVfxState {
                 &self.wind_state,
                 &self.biome_palette,
                 cam,
+                self.camera_velocity,
                 view,
                 self.elapsed,
                 self.snowfall_intensity,
@@ -2961,8 +3461,49 @@ fn push_ambient_quad(
         shape,
         blend,
         phase,
+        velocity: [0.0; 3],
+        stretch: 1.0,
+        subuv_frame: 0.0,
         dist_sq,
     });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_ambient_quad_subuv(
+    out: &mut Vec<AmbientQuad>,
+    pos: [f32; 3],
+    half_size: f32,
+    roll_rad: f32,
+    color: [f32; 4],
+    shape: AmbientQuadShape,
+    blend: AmbientBlend,
+    phase: f32,
+    velocity: [f32; 3],
+    stretch: f32,
+    subuv_frame: f32,
+    cam: [f64; 3],
+) {
+    let prev_len = out.len();
+    push_ambient_quad(out, pos, half_size, roll_rad, color, shape, blend, phase, cam);
+    if out.len() > prev_len
+        && let Some(q) = out.last_mut()
+    {
+        q.velocity = if velocity.iter().all(|v| v.is_finite()) {
+            velocity
+        } else {
+            [0.0; 3]
+        };
+        q.stretch = if stretch.is_finite() {
+            stretch.clamp(1.0, WEATHER_PSA_MAX_STRETCH)
+        } else {
+            1.0
+        };
+        q.subuv_frame = if subuv_frame.is_finite() && subuv_frame >= 0.0 {
+            subuv_frame
+        } else {
+            0.0
+        };
+    }
 }
 
 fn cascade_period(
@@ -3820,6 +4361,7 @@ fn emit_camera_blizzard(
     wind: &BlizzardWindState,
     palette: &AmbientBiomePalette,
     cam: [f64; 3],
+    camera_velocity: [f32; 3],
     view: Option<&CameraViewFilter>,
     elapsed: f32,
     snowfall_intensity: f32,
@@ -3913,6 +4455,27 @@ fn emit_camera_blizzard(
                 continue;
             }
             let cyl_fade = smoothstep_f64(keepout_xy, keepout_fade_end, dist_xy);
+            let gust_mult = 0.78 + 0.52 * gust_surge;
+            let speed_scale = f64::from(palette.wind_speed_scale.clamp(0.25, 2.0));
+            let wind_scale = (0.72 + 0.58 * intensity) * gust_mult * speed_scale;
+            let fall_scale = 0.88 + 0.30 * intensity;
+            let inherit = f64::from(WEATHER_VELOCITY_INHERIT_PARENT);
+            let rel_vel = [
+                (p.base_vel[0] * wind_scale - f64::from(camera_velocity[0]) * inherit) as f32,
+                (p.base_vel[1] * wind_scale - f64::from(camera_velocity[1]) * inherit) as f32,
+                (p.base_vel[2] * fall_scale - f64::from(camera_velocity[2]) * inherit) as f32,
+            ];
+            let cam_speed = sqrt_f64(
+                f64::from(camera_velocity[0]) * f64::from(camera_velocity[0])
+                    + f64::from(camera_velocity[1]) * f64::from(camera_velocity[1])
+                    + f64::from(camera_velocity[2]) * f64::from(camera_velocity[2]),
+            ) as f32;
+            let rel_speed = sqrt_f64(
+                f64::from(rel_vel[0]) * f64::from(rel_vel[0])
+                    + f64::from(rel_vel[1]) * f64::from(rel_vel[1])
+                    + f64::from(rel_vel[2]) * f64::from(rel_vel[2]),
+            ) as f32;
+            let flake_tile = (p.seed % 16) as f32;
 
             match p.layer {
                 BlizzardLayer::NearCrystal => {
@@ -3951,7 +4514,12 @@ fn emit_camera_blizzard(
                         alpha.clamp(0.0, 1.0),
                     ];
                     let roll = (p.phase_offset + t * (p.tint_var as f64) * 3.0) as f32;
-                    push_ambient_quad(
+                    let psa_stretch = if cam_speed > 80.0 {
+                        (1.0 + (rel_speed - 220.0).max(0.0) / 360.0).clamp(1.0, WEATHER_PSA_MAX_STRETCH)
+                    } else {
+                        1.0
+                    };
+                    push_ambient_quad_subuv(
                         out,
                         pos,
                         p.base_half_size,
@@ -3960,6 +4528,9 @@ fn emit_camera_blizzard(
                         AmbientQuadShape::Snowflake,
                         AmbientBlend::Alpha,
                         (t * 1.0 + p.phase_offset) as f32,
+                        if psa_stretch > 1.02 { rel_vel } else { [0.0; 3] },
+                        psa_stretch,
+                        flake_tile,
                         cam,
                     );
                 }
@@ -4000,7 +4571,12 @@ fn emit_camera_blizzard(
                         alpha.clamp(0.0, 1.0),
                     ];
                     let roll = (p.phase_offset + t * (p.tint_var as f64) * 2.0) as f32;
-                    push_ambient_quad(
+                    let psa_stretch = if cam_speed > 110.0 {
+                        (1.0 + (rel_speed - 240.0).max(0.0) / 420.0).clamp(1.0, 2.4)
+                    } else {
+                        1.0
+                    };
+                    push_ambient_quad_subuv(
                         out,
                         pos,
                         p.base_half_size,
@@ -4009,6 +4585,9 @@ fn emit_camera_blizzard(
                         AmbientQuadShape::Snowflake,
                         AmbientBlend::Alpha,
                         (t * 0.8 + p.phase_offset) as f32,
+                        if psa_stretch > 1.02 { rel_vel } else { [0.0; 3] },
+                        psa_stretch,
+                        flake_tile,
                         cam,
                     );
                 }
@@ -4042,10 +4621,8 @@ fn emit_camera_blizzard(
                     if alpha <= 0.005 {
                         continue;
                     }
-                    // Elongate slightly as wind gust intensifies.
                     let half_size =
                         (p.base_half_size * (0.92 + 0.22 * wind.gust_surge)).clamp(8.5, 24.0);
-                    // Diagonal wind-aligned streak roll (negative angle slants down-right across frame).
                     let roll = wind.streak_roll_rad + p.tint_var * 0.20;
                     let ice = p.tint_var * 0.08;
                     let color = [
@@ -4054,7 +4631,9 @@ fn emit_camera_blizzard(
                         (0.97 - ice * 0.3).clamp(0.94, 0.99),
                         alpha.clamp(0.0, 0.72),
                     ];
-                    push_ambient_quad(
+                    let psa_stretch = (1.65 + (rel_speed / 420.0)).clamp(1.65, WEATHER_PSA_MAX_STRETCH);
+                    let panner_frame = ((t * 14.0 + p.phase_offset * 5.0).rem_euclid(32.0)) as f32;
+                    push_ambient_quad_subuv(
                         out,
                         pos,
                         half_size,
@@ -4063,6 +4642,9 @@ fn emit_camera_blizzard(
                         AmbientQuadShape::SnowGust,
                         AmbientBlend::Alpha,
                         (t * 2.2 + p.phase_offset) as f32,
+                        rel_vel,
+                        psa_stretch,
+                        panner_frame,
                         cam,
                     );
                 }
@@ -4106,7 +4688,8 @@ fn emit_camera_blizzard(
                         (gust_base[2] + shade * 0.6).clamp(0.82, 0.92),
                         alpha.clamp(0.0, 0.28),
                     ];
-                    push_ambient_quad(
+                    let panner_frame = ((t * 10.0 + p.phase_offset * 5.0).rem_euclid(32.0)) as f32;
+                    push_ambient_quad_subuv(
                         out,
                         pos,
                         half_size,
@@ -4115,6 +4698,9 @@ fn emit_camera_blizzard(
                         AmbientQuadShape::SnowGust,
                         AmbientBlend::Alpha,
                         (t * 1.45 + p.phase_offset) as f32,
+                        [0.0; 3],
+                        1.8,
+                        panner_frame,
                         cam,
                     );
                 }

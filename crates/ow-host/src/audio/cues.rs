@@ -1348,7 +1348,7 @@ pub const fn cue_default_gain(cue: PlayAudioCue) -> f32 {
         PlayAudioCue::SanctuaryMusic => 0.24,
         PlayAudioCue::GlacialMusic => 0.18,
         PlayAudioCue::SouthernShelfMusic => 0.20,
-        PlayAudioCue::GlacialAmbience => 0.22,
+        PlayAudioCue::GlacialAmbience => 0.42,
         PlayAudioCue::CombatMusic => 0.30,
         PlayAudioCue::NpcVoiceMarcus => 0.60,
         PlayAudioCue::NpcVoiceMoxxi => 0.60,
@@ -3148,6 +3148,7 @@ pub struct PlayAudioBridge {
     npc_voice: NpcVoiceDirector,
     reload_scheduler: ReloadNotifyScheduler,
     spatial_ambient: crate::audio::SpatialAmbientLoopManager,
+    sound_volumes: crate::audio::SoundVolumeManager,
 }
 
 impl PlayAudioBridge {
@@ -3213,6 +3214,7 @@ impl PlayAudioBridge {
             npc_voice: NpcVoiceDirector::new(),
             reload_scheduler: ReloadNotifyScheduler::new(),
             spatial_ambient: crate::audio::SpatialAmbientLoopManager::new(),
+            sound_volumes: crate::audio::SoundVolumeManager::new(),
         };
         if sync_prewarm {
             bridge.prewarm_core_cues();
@@ -4621,6 +4623,35 @@ impl PlayAudioBridge {
     /// Read-only access to the bounded 3D spatial ambient emitter manager.
     pub fn spatial_ambient_manager(&self) -> &crate::audio::SpatialAmbientLoopManager {
         &self.spatial_ambient
+    }
+
+    /// Replaces the map's `WillowReplicatedAmbientSound` and `WwiseSoundVolume` zones managed by
+    /// [`crate::audio::SoundVolumeManager`].
+    pub fn set_soundscape(&mut self, soundscape: ow_assets::sound_volumes::MapSoundscapeExtraction) {
+        self.sound_volumes.stop_all(&mut self.engine);
+        self.sound_volumes.set_soundscape(soundscape);
+    }
+
+    /// Updates multi-layer replicated ambient sounds and interior/exterior `WwiseSoundVolume` crossfades
+    /// around `listener` using `weather_exposure` (`1.0` outdoors -> `0.0` sheltered indoors).
+    pub fn update_sound_volumes(
+        &mut self,
+        listener: &SpatialAudioListener,
+        weather_exposure: f32,
+        dt_sec: f32,
+    ) -> usize {
+        self.sound_volumes
+            .update(listener, weather_exposure, &mut self.engine, dt_sec)
+    }
+
+    /// Stops all active `WwiseSoundVolume` and `WillowReplicatedAmbientSound` voices cleanly.
+    pub fn stop_sound_volumes(&mut self) {
+        self.sound_volumes.stop_all(&mut self.engine);
+    }
+
+    /// Read-only access to the acoustic sound-volume & multi-layer ambient bed manager.
+    pub fn sound_volume_manager(&self) -> &crate::audio::SoundVolumeManager {
+        &self.sound_volumes
     }
 }
 
