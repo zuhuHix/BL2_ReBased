@@ -3797,6 +3797,102 @@ impl RefShaderCacheIndex {
             .collect()
     }
 
+    /// Finds the first `FMaterialShaderMap` whose `friendly_name` matches `name` exactly
+    /// (case-insensitive ASCII), preferring entries with a requested `vertex_factory` when given.
+    pub fn find_material_map_by_exact_name(
+        &self,
+        name: &str,
+        preferred_vf: Option<&str>,
+    ) -> Option<&MaterialShaderMapEntry> {
+        let mut fallback = None;
+        for m in &self.material_maps {
+            if !m.friendly_name.eq_ignore_ascii_case(name) {
+                continue;
+            }
+            if let Some(vf) = preferred_vf {
+                if m.mesh_shader_maps
+                    .iter()
+                    .any(|mm| mm.vertex_factory_type == vf)
+                {
+                    return Some(m);
+                }
+                if fallback.is_none() {
+                    fallback = Some(m);
+                }
+            } else {
+                return Some(m);
+            }
+        }
+        fallback
+    }
+
+    /// Finds the best matching `FMaterialShaderMap` for a terrain layer given its material short
+    /// name (e.g. `"Mat_SolidSnow2"`) and optional `TerrainMaterial` short name (e.g.
+    /// `"TMat_SolidSnow2"`).
+    ///
+    /// Lookup priority (`UNVERIFIED` against live `Borderlands2.exe`):
+    /// 1. Direct exact non-`TMR:` material map matching `mat_short` (prefers
+    ///    `FTerrainVertexFactory`, else `FLocalVertexFactory`) because its `FUniformExpressionSet`
+    ///    binds the layer's exact cooked/named textures without composite weightmap indirection.
+    /// 2. Single-layer `TMR:<Map>.<Terrain>:<tmat_short>` `FTerrainVertexFactory` map whose suffix
+    ///    after the final `:` equals `tmat_short` (or `mat_short`), preferring the smallest
+    ///    `textures_2d` count (single-layer `TMR` over multi-layer composites).
+    pub fn find_terrain_material_map(
+        &self,
+        mat_short: Option<&str>,
+        tmat_short: Option<&str>,
+    ) -> Option<&MaterialShaderMapEntry> {
+        if let Some(ms) = mat_short
+            && !ms.is_empty()
+            && let Some(direct) =
+                self.find_material_map_by_exact_name(ms, Some("FTerrainVertexFactory"))
+        {
+            return Some(direct);
+        }
+        let target_suffix = tmat_short
+            .filter(|s| !s.is_empty())
+            .or_else(|| mat_short.filter(|s| !s.is_empty()))?;
+        let mut best: Option<(usize, &MaterialShaderMapEntry)> = None;
+        for m in &self.material_maps {
+            if !m.friendly_name.starts_with("TMR:") {
+                continue;
+            }
+            let Some((_, suffix)) = m.friendly_name.rsplit_once(':') else {
+                continue;
+            };
+            if !suffix.eq_ignore_ascii_case(target_suffix) {
+                continue;
+            }
+            if !m
+                .mesh_shader_maps
+                .iter()
+                .any(|mm| mm.vertex_factory_type == "FTerrainVertexFactory")
+            {
+                continue;
+            }
+            let tex_cnt = m.uniform_expressions.textures_2d.len();
+            if best.is_none_or(|(best_cnt, _)| tex_cnt < best_cnt) {
+                best = Some((tex_cnt, m));
+            }
+        }
+        best.map(|(_, m)| m)
+    }
+
+    /// Returns all `FMaterialShaderMap` entries containing a mesh shader map for `vf_type`.
+    pub fn find_material_maps_for_vertex_factory(
+        &self,
+        vf_type: &str,
+    ) -> Vec<&MaterialShaderMapEntry> {
+        self.material_maps
+            .iter()
+            .filter(|m| {
+                m.mesh_shader_maps
+                    .iter()
+                    .any(|mm| mm.vertex_factory_type == vf_type)
+            })
+            .collect()
+    }
+
     /// Compiles a cached shader entry directly to WGSL + reflection metadata.
     pub fn compile_entry(&self, entry: &CachedShaderEntry) -> Result<CompiledSm3Shader, Sm3Error> {
         compile_sm3_to_wgsl(self.shader_bytecode(entry))

@@ -218,7 +218,6 @@ const ICE_ROCK_MASTER: &str = "Prop_Skybox.MoveMe.Master_IceRock";
 /// Claptrap's Place igloo wall master (`Glacial_P.upk` verified: carries `IceBlocks_Dif`, `IceBlocks_Nrm`,
 /// `Snow_Dif`, `p_InternalGlowTexture = Prop_Skybox.MoveMe.Ice_Dif`, and `p_DiffuseColor = [0.9589, 0.994, 1.11]`).
 pub const MASTER_IGLOO_WALLS_PATH: &str = "Prop_Igloo.Materials.Master_IglooWalls";
-const IGLOO_WALLS_MASTER: &str = MASTER_IGLOO_WALLS_PATH;
 /// Exact compiled `Master_IglooWalls` default `p_DiffuseColor` (`basepass_fog_sky_spec.md` §2.3).
 pub const MASTER_IGLOO_WALLS_DEFAULT_DIFFUSE_COLOR: [f32; 3] = [0.9589, 0.994, 1.11];
 /// Exact compiled `Master_IglooWalls` multiplicative `IceBlocks_Dif` factor (`3.0 * IceBlocks_Dif * Snow_Dif * p_DiffuseColor`; §2.3).
@@ -1786,6 +1785,29 @@ impl MaterialInfo {
                 .as_deref()
                 .map(strip_package_prefix)
                 .is_some_and(|b| b.eq_ignore_ascii_case(MASTER_BLACK_PATH))
+    }
+
+    /// Builds an [`crate::draw::Sm3MaterialData`] snapshot from this material's decoded cooked
+    /// GUIDs, texture slots, named parameters, and static permutation switches/masks (`UNVERIFIED`).
+    pub fn to_sm3_material_data(&self) -> Option<crate::draw::Sm3MaterialData> {
+        if self.sm3_material_id.is_none() && self.sm3_base_material_id.is_none() {
+            return None;
+        }
+        Some(crate::draw::Sm3MaterialData {
+            material_id: self.sm3_material_id,
+            base_material_id: self.sm3_base_material_id,
+            base_path: self.base.clone(),
+            cooked_textures: if !self.sm3_cooked_textures.is_empty() {
+                self.sm3_cooked_textures.clone()
+            } else {
+                self.cooked_textures.iter().cloned().map(Some).collect()
+            },
+            named_textures: self.named_textures.clone(),
+            scalars: self.scalars.clone(),
+            vectors: self.vectors.clone(),
+            static_switches: self.static_switches.clone(),
+            static_component_masks: self.static_component_masks.clone(),
+        })
     }
 
     /// Computes additive host shading hints (grounded fallback surface tint, translucent glass/water
@@ -3828,6 +3850,127 @@ impl MaterialLibrary {
                 .insert(canonical.clone(), SceneTexture { class, holder });
         }
         Some(canonical)
+    }
+
+    /// Resolves full [`crate::draw::Sm3MaterialData`] (GUIDs, cooked texture table, named
+    /// textures, scalars, vectors, and static permutation switches/masks) for any material path
+    /// — including terrain-only and skeletal character/creature/weapon materials not present in
+    /// `scene.materials` (`UNVERIFIED` against live `Borderlands2.exe`).
+    pub fn resolve_material_sm3_data(
+        &mut self,
+        defs: &mut DefStore,
+        space: &mut ObjectSpace,
+        scene: &Scene,
+        mat_path: &str,
+    ) -> Option<crate::draw::Sm3MaterialData> {
+        let want_short = strip_package_prefix(mat_path);
+        if let Some(info) = self.materials.get(mat_path) {
+            return info.to_sm3_material_data();
+        }
+        if let Some((_, info)) = self
+            .materials
+            .iter()
+            .find(|(k, _)| strip_package_prefix(k).eq_ignore_ascii_case(want_short))
+        {
+            return info.to_sm3_material_data();
+        }
+        let mut temp_mat = SceneMaterial {
+            class: String::new(),
+            parent: None,
+            textures: Vec::new(),
+            two_sided: None,
+            status: scene::MaterialStatus::Read,
+        };
+        let (Ok(instance), Ok(base)) = (
+            defs.class_id(space, "Engine.MaterialInstance"),
+            defs.class_id(space, "Engine.Material"),
+        ) else {
+            return None;
+        };
+        collect_chain_textures(
+            defs,
+            space,
+            scene,
+            instance,
+            base,
+            want_short,
+            &mut temp_mat,
+            &mut self.textures,
+        );
+        if self.lookup_cache.prepare_for_scene(defs, scene) {
+            self.clear_decoded_texture_cache();
+        }
+        let info = {
+            let mut reader = Reader {
+                defs,
+                space,
+                scene,
+                instance,
+                base,
+                extra: &mut self.textures,
+                resolved_refs: &mut self.lookup_cache.resolved_refs,
+                level_paths: &mut self.lookup_cache.level_paths,
+                param_children: &mut self.lookup_cache.param_children,
+            };
+            reader.material(want_short, &temp_mat)
+        };
+        let mut level_tex_index: Option<DetMap<String, (PackageId, i32, String)>> = None;
+        let mut sm3 = info.to_sm3_material_data()?;
+        for slot in &mut sm3.cooked_textures {
+            if let Some(raw) = slot.clone()
+                && let Some(canon) = self.ensure_texture_registered(
+                    defs,
+                    space,
+                    scene,
+                    &raw,
+                    &mut level_tex_index,
+                )
+            {
+                *slot = Some(canon);
+            }
+        }
+        for (_, raw) in &mut sm3.named_textures {
+            if let Some(canon) = self.ensure_texture_registered(
+                defs,
+                space,
+                scene,
+                raw,
+                &mut level_tex_index,
+            ) {
+                *raw = canon;
+            }
+        }
+        Some(sm3)
+    }
+
+    /// Resolves per-`(mesh_index, layer_index)` [`crate::draw::Sm3MaterialData`] for every
+    /// decoded [`ow_assets::terrain::TerrainMesh`] so [`crate::terrain_draw::TerrainRenderer`]
+    /// can bind exact GUID-matched `FTerrainVertexFactory` SM3 shaders (`UNVERIFIED`).
+    pub fn prepare_terrain_sm3_materials(
+        &mut self,
+        defs: &mut DefStore,
+        space: &mut ObjectSpace,
+        scene: &Scene,
+        meshes: &[ow_assets::terrain::TerrainMesh],
+    ) -> Vec<Vec<Option<crate::draw::Sm3MaterialData>>> {
+        let mut cache: DetMap<String, Option<crate::draw::Sm3MaterialData>> = DetMap::new();
+        let mut out = Vec::with_capacity(meshes.len());
+        for mesh in meshes {
+            let mut per_layer = Vec::with_capacity(mesh.layers.len());
+            for layer in &mesh.layers {
+                let data = layer.material_path.as_deref().and_then(|mp| {
+                    if let Some(cached) = cache.get(mp) {
+                        return cached.clone();
+                    }
+                    let resolved = self.resolve_material_sm3_data(defs, space, scene, mp);
+                    cache.insert(mp.to_string(), resolved.clone());
+                    resolved
+                });
+                per_layer.push(data);
+            }
+            out.push(per_layer);
+        }
+        out
     }
 
     /// Resolves diffuse candidates, normal candidates, and linear tint for a material path (used by BSP and
@@ -6882,7 +7025,7 @@ pub fn resolve_diffuse_tint(path: &str, info: &MaterialInfo) -> [f32; 3] {
         {
             return rgb;
         }
-        if actual_base.eq_ignore_ascii_case(IGLOO_WALLS_MASTER) {
+        if actual_base.eq_ignore_ascii_case(MASTER_IGLOO_WALLS_PATH) {
             // Exact compiled `Master_IglooWalls` / `Master_IglooWallsNoGlow` diffuse uses cooked
             // `p_DiffuseColor` (default `[0.9589, 0.994, 1.11]`) over `(3 * IceBlocks_Dif) * Snow_Dif`
             // with zero hardcoded blue tint override (`basepass_fog_sky_spec.md` §2.3).
@@ -9344,7 +9487,7 @@ mod p5_17_tests {
         };
 
         let mut igloo = MaterialInfo::empty();
-        igloo.base = Some(IGLOO_WALLS_MASTER.into());
+        igloo.base = Some(MASTER_IGLOO_WALLS_PATH.into());
         igloo.vectors = vec![("p_DiffuseColor".into(), [0.96, 0.99, 1.11, 1.0])];
         let igloo_tint = resolve_diffuse_tint("Prop_Igloo.Materials.Master_IglooWallsNoGlow", &igloo);
         assert_eq!(
@@ -10096,7 +10239,7 @@ mod w7_3_material_parity_tests {
     #[test]
     fn ow_02_igloo_ice_blocks_and_shards_absorb_peach_firelight_and_gain_snow_cap_and_ice_specular() {
         let mut igloo = MaterialInfo::empty();
-        igloo.base = Some(IGLOO_WALLS_MASTER.into());
+        igloo.base = Some(MASTER_IGLOO_WALLS_PATH.into());
         igloo.blend = Blend::Opaque;
         igloo.vectors = vec![("p_DiffuseColor".into(), [0.959, 0.994, 1.110, 1.0])];
         igloo.cooked_textures = vec![

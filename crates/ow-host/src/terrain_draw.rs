@@ -24,12 +24,17 @@ use ow_assets::texture::{CompressedFormat, CompressedTextureAsset, GpuTexture, T
 use ow_core::num::{cos_f64, sin_f64};
 use wgpu::util::DeviceExt;
 
+use crate::draw::Sm3MaterialData;
 use crate::frame::Mat4;
 use crate::lighting::DynamicLight;
 use crate::render::{
     CLEAR, DEFAULT_RIM_COLOR_BLEND, DEPTH_FORMAT, FRONT_FACE, FogLayerParams, FogParams, Frustum,
     LIGHTS_BUFFER_BYTES, Lighting, capture_order, pack_dynamic_lights, pack_dynamic_lights_capped,
     sanitize_rim_color, supports_scene_target,
+};
+use crate::sm3_runtime::{
+    Sm3FallbackViews, Sm3FrameUniforms, Sm3ShaderLibrary, Sm3TerrainBindStats,
+    Sm3TerrainLayerInput, Sm3TerrainRuntime, sm3_shaders_enabled_from_env,
 };
 
 /// Bytes per packed GPU terrain vertex:
@@ -151,13 +156,18 @@ struct VertexIn {
 };
 
 struct VertexOut {
-    @builtin(position) clip: vec4<f32>,
+    @invariant @builtin(position) clip: vec4<f32>,
     @location(0) world_pos: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
     @location(3) weights: vec4<f32>,
     @location(4) @interpolate(flat) layer_indices: vec4<u32>,
 };
+
+@vertex
+fn vs_depth_prepass(@location(0) position: vec3<f32>) -> @invariant @builtin(position) vec4<f32> {
+    return frame.view_proj * vec4<f32>(position, 1.0);
+}
 
 @vertex
 fn vs_main(v: VertexIn) -> VertexOut {
@@ -656,6 +666,117 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         }
     }
     return vec4<f32>(lit, 1.0);
+}
+
+// Bounded additive point & spot light pass composited over SM3-rendered terrain (capped at 32
+// lights, exact UE3 quadratic radial falloff & squared spot cone; UNVERIFIED).
+@fragment
+fn fs_dynamic_lights(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let light_count = min(dynamic_lights.count.x, 32u);
+    if (light_count == 0u) {
+        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    }
+    let uv0 = layer_uv(in.uv, 0u);
+    let uv1 = layer_uv(in.uv, 1u);
+    let uv2 = layer_uv(in.uv, 2u);
+    let uv3 = layer_uv(in.uv, 3u);
+    let s0 = textureSample(layer_tex_0, layer_sampler, uv0).rgb;
+    let s1 = textureSample(layer_tex_1, layer_sampler, uv1).rgb;
+    let s2 = textureSample(layer_tex_2, layer_sampler, uv2).rgb;
+    let s3 = textureSample(layer_tex_3, layer_sampler, uv3).rgb;
+    var samples = array<vec3<f32>, 4>(s0, s1, s2, s3);
+
+    let i0 = min(in.layer_indices.x, 3u);
+    let i1 = min(in.layer_indices.y, 3u);
+    let i2 = min(in.layer_indices.z, 3u);
+    let i3 = min(in.layer_indices.w, 3u);
+    let w_clamped = max(in.weights, vec4<f32>(0.0));
+    let w_sum = w_clamped.x + w_clamped.y + w_clamped.z + w_clamped.w;
+    var w = vec4<f32>(1.0, 0.0, 0.0, 0.0);
+    if (w_sum > 1e-6) {
+        w = w_clamped / w_sum;
+    }
+    let albedo = samples[i0] * w.x + samples[i1] * w.y + samples[i2] * w.z + samples[i3] * w.w;
+
+    var n = in.normal;
+    if (!front) {
+        n = -n;
+    }
+    let n_len = length(n);
+    let unit_n = select(vec3<f32>(0.0, 0.0, 1.0), n / max(n_len, 1e-6), n_len > 1e-6);
+    let view_raw = frame.camera_pos_exposure.xyz - in.world_pos;
+    let view_len = length(view_raw);
+    let view_dir = select(vec3<f32>(0.0, 0.0, 1.0), view_raw / max(view_len, 1e-6), view_len > 1e-6);
+    let reflect_dir = reflect(-view_dir, unit_n);
+
+    var dynamic_sum = vec3<f32>(0.0);
+    var dynamic_spec = vec3<f32>(0.0);
+    var static_sum = vec3<f32>(0.0);
+    var static_spec = vec3<f32>(0.0);
+    for (var i = 0u; i < light_count; i = i + 1u) {
+        let dl = dynamic_lights.lights[i];
+        let to_light = dl.pos_inv_radius.xyz - in.world_pos;
+        let dist_sq = dot(to_light, to_light);
+        let inv_r = dl.pos_inv_radius.w;
+        if (inv_r > 0.0 && dist_sq > 1e-8) {
+            let norm_d_sq = dist_sq * (inv_r * inv_r);
+            if (norm_d_sq < 1.0) {
+                let n_dot_to_light = dot(unit_n, to_light);
+                if (n_dot_to_light > 0.0) {
+                    let inv_dist = inverseSqrt(dist_sq);
+                    let l_dir = to_light * inv_dist;
+                    let ndotl = n_dot_to_light * inv_dist;
+                    var spot_atten = 1.0;
+                    if (dl.color_kind.w > 0.5) {
+                        let spot_dir_len = length(dl.dir_cos_outer.xyz);
+                        if (spot_dir_len > 1e-6) {
+                            let spot_dir = dl.dir_cos_outer.xyz / spot_dir_len;
+                            let cos_theta = dot(l_dir, -spot_dir);
+                            let cos_outer = clamp(dl.dir_cos_outer.w, -1.0, 0.9999);
+                            if (cos_theta <= cos_outer) {
+                                spot_atten = 0.0;
+                            } else {
+                                let cos_inner = clamp(max(dl.cone_params.x, cos_outer + 1e-4), cos_outer + 1e-4, 1.0);
+                                let s = clamp((cos_theta - cos_outer) / max(cos_inner - cos_outer, 1e-4), 0.0, 1.0);
+                                spot_atten = s * s;
+                            }
+                        } else {
+                            spot_atten = 0.0;
+                        }
+                    }
+                    if (spot_atten > 0.0) {
+                        let base_atten = 1.0 - clamp(norm_d_sq, 0.0, 1.0);
+                        let falloff = clamp(dl.cone_params.y, 0.25, 16.0);
+                        let atten = select(0.0, pow(max(base_atten, 1e-6), falloff) * spot_atten, base_atten > 0.0);
+                        if (atten > 0.0) {
+                            let is_static_baked = dl.cone_params.z > 0.5;
+                            let contrib = dl.color_kind.rgb * (ndotl * atten);
+                            if (is_static_baked) {
+                                static_sum = static_sum + contrib;
+                            } else {
+                                dynamic_sum = dynamic_sum + contrib;
+                            }
+                            if (atten > 0.02) {
+                                let rdotl = dot(reflect_dir, l_dir);
+                                if (rdotl > 1e-6) {
+                                    let sp = dl.color_kind.rgb * (pow(max(rdotl, 1e-6), 24.0) * atten);
+                                    if (is_static_baked) {
+                                        static_spec = static_spec + sp;
+                                    } else {
+                                        dynamic_spec = dynamic_spec + sp;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let exposure = frame.camera_pos_exposure.w;
+    let diffuse_add = albedo * (dynamic_sum * exposure + static_sum * (exposure * 0.25));
+    let spec_add = (dynamic_spec + static_spec * 0.25) * (exposure * 0.22);
+    return vec4<f32>(min(diffuse_add + spec_add, vec3<f32>(4.0)), 0.0);
 }
 "#;
 
@@ -1802,6 +1923,9 @@ struct GpuTerrainMesh {
     bounds: TerrainAabb,
     chunks: Vec<TerrainChunkRange>,
     layer_group: wgpu::BindGroup,
+    layers: Vec<TerrainLayerInfo>,
+    diffuse_views: [Arc<wgpu::TextureView>; MAX_BLEND_LAYERS],
+    normal_views: [Arc<wgpu::TextureView>; MAX_BLEND_LAYERS],
 }
 
 #[derive(Debug, Default)]
@@ -1811,10 +1935,13 @@ struct TerrainCullState {
 }
 
 /// Self-contained `wgpu 30.0.1` terrain renderer matching `crate::render`'s reverse-Z depth and
-/// compiled D3D9 lighting pipeline.
+/// compiled D3D9 lighting pipeline, with optional live `FTerrainVertexFactory` SM3->WGSL shader
+/// execution and atomic per-mesh fallback to Wave 8's `TERRAIN_SHADER`.
 pub struct TerrainRenderer {
     format: wgpu::TextureFormat,
     pipeline: wgpu::RenderPipeline,
+    depth_prepass_pipeline: wgpu::RenderPipeline,
+    dynamic_lights_pipeline: wgpu::RenderPipeline,
     frame_layout: wgpu::BindGroupLayout,
     frame_buffer: wgpu::Buffer,
     lights_buffer: wgpu::Buffer,
@@ -1827,6 +1954,9 @@ pub struct TerrainRenderer {
     stats: TerrainDrawStats,
     dynamic_light_count: usize,
     twilight_weight: f32,
+    sm3_runtime: Option<Sm3TerrainRuntime>,
+    sm3_shaders_enabled: bool,
+    sm3_sun_active: bool,
 }
 
 impl TerrainRenderer {
@@ -1990,6 +2120,45 @@ impl TerrainRenderer {
             immediate_size: 0,
         });
 
+        let depth_prepass_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("terrain depth prepass layout"),
+                bind_group_layouts: &[Some(&frame_layout)],
+                immediate_size: 0,
+            });
+        let depth_prepass_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("terrain depth prepass pipeline"),
+                layout: Some(&depth_prepass_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_depth_prepass"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: TERRAIN_VERTEX_BYTES as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &wgpu::vertex_attr_array![0 => Float32x3],
+                    })],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: FRONT_FACE,
+                    cull_mode: Some(wgpu::Face::Back),
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::Greater),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                fragment: None,
+                multiview_mask: None,
+                cache: None,
+            });
+
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("terrain pipeline"),
             layout: Some(&pipeline_layout),
@@ -2018,7 +2187,7 @@ impl TerrainRenderer {
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: DEPTH_FORMAT,
                 depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Greater),
+                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
@@ -2036,6 +2205,61 @@ impl TerrainRenderer {
             multiview_mask: None,
             cache: None,
         });
+
+        let dynamic_lights_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("terrain sm3 additive dynamic lights pipeline"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: TERRAIN_VERTEX_BYTES as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &wgpu::vertex_attr_array![
+                            0 => Float32x3,
+                            1 => Float32x3,
+                            2 => Float32x2,
+                            3 => Float32x4,
+                            4 => Uint32x4
+                        ],
+                    })],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: FRONT_FACE,
+                    cull_mode: Some(wgpu::Face::Back),
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::Equal),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_dynamic_lights"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(wgpu::BlendState {
+                            color: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::One,
+                                dst_factor: wgpu::BlendFactor::One,
+                                operation: wgpu::BlendOperation::Add,
+                            },
+                            alpha: wgpu::BlendComponent::OVER,
+                        }),
+                        write_mask: wgpu::ColorWrites::COLOR,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            });
 
         let frame_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("terrain frame uniforms"),
@@ -2355,18 +2579,29 @@ impl TerrainRenderer {
             stats.vertex_bytes += vertex_bytes.len() as u64;
             stats.index_bytes += packed_chunks.index_bytes.len() as u64;
 
+            let diffuse_views: [Arc<wgpu::TextureView>; MAX_BLEND_LAYERS] =
+                std::array::from_fn(|i| Arc::clone(&slot_views[i]));
+            let normal_views: [Arc<wgpu::TextureView>; MAX_BLEND_LAYERS] =
+                std::array::from_fn(|i| Arc::clone(&nrm_views[i]));
+
             gpu_meshes.push(GpuTerrainMesh {
                 vertices,
                 indices,
                 bounds: packed_chunks.mesh_bounds,
                 chunks: packed_chunks.chunks,
                 layer_group,
+                layers: mesh.layers.iter().take(MAX_BLEND_LAYERS).cloned().collect(),
+                diffuse_views,
+                normal_views,
             });
         }
 
+        let sm3_shaders_enabled = sm3_shaders_enabled_from_env();
         Ok(TerrainRenderer {
             format,
             pipeline,
+            depth_prepass_pipeline,
+            dynamic_lights_pipeline,
             frame_layout,
             frame_buffer,
             lights_buffer,
@@ -2379,6 +2614,9 @@ impl TerrainRenderer {
             stats,
             dynamic_light_count: 0,
             twilight_weight: 0.0,
+            sm3_runtime: None,
+            sm3_shaders_enabled,
+            sm3_sun_active: true,
         })
     }
 
@@ -2537,6 +2775,152 @@ impl TerrainRenderer {
         Ok(())
     }
 
+    /// Binds live BL2 `FTerrainVertexFactory` SM3->WGSL shaders to uploaded terrain meshes using
+    /// `library` and optional per-`(mesh_index, layer_index)` [`Sm3MaterialData`] metadata.
+    ///
+    /// Atomic per-mesh fallback: any terrain mesh whose layers fail to resolve or validate stays
+    /// on Wave 8's `TERRAIN_SHADER`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_sm3_shaders<F>(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        library: &Sm3ShaderLibrary,
+        layer_sm3_data: Option<&[Vec<Option<Sm3MaterialData>>]>,
+        fallbacks: &Sm3FallbackViews<'_>,
+        resolve_tex_view: F,
+    ) -> Sm3TerrainBindStats
+    where
+        F: FnMut(&str, bool) -> Option<wgpu::TextureView>,
+    {
+        let mut mesh_inputs: Vec<Vec<Sm3TerrainLayerInput<'_>>> =
+            Vec::with_capacity(self.meshes.len());
+        for (mi, mesh) in self.meshes.iter().enumerate() {
+            let mut layers_in = Vec::with_capacity(mesh.layers.len().min(MAX_BLEND_LAYERS));
+            for (slot_idx, layer) in mesh.layers.iter().take(MAX_BLEND_LAYERS).enumerate() {
+                let sm3_data = layer_sm3_data
+                    .and_then(|all| all.get(mi))
+                    .and_then(|ml| ml.get(slot_idx))
+                    .and_then(Option::as_ref);
+                layers_in.push(Sm3TerrainLayerInput {
+                    slot: slot_idx as u32,
+                    material_path: layer.material_path.as_deref(),
+                    terrain_material_path: layer.terrain_material_path.as_deref(),
+                    diffuse_path: layer.diffuse_texture_path.as_deref(),
+                    sm3_data,
+                    uv_scale: layer.uv.scale,
+                    uv_pan: layer.uv.pan,
+                    uv_rotation_deg: layer.uv.rotation_deg,
+                    diffuse_view: &mesh.diffuse_views[slot_idx],
+                    normal_view: &mesh.normal_views[slot_idx],
+                });
+            }
+            mesh_inputs.push(layers_in);
+        }
+        let runtime = Sm3TerrainRuntime::build(
+            device,
+            queue,
+            library,
+            self.format,
+            DEPTH_FORMAT,
+            FRONT_FACE,
+            TERRAIN_VERTEX_BYTES as u64,
+            &mesh_inputs,
+            fallbacks,
+            resolve_tex_view,
+        );
+        let stats = runtime.stats.clone();
+        self.sm3_runtime = Some(runtime);
+        stats
+    }
+
+    /// Enables or disables live `FTerrainVertexFactory` SM3->WGSL shader execution when bound.
+    pub fn set_sm3_shaders_enabled(&mut self, enabled: bool) {
+        self.sm3_shaders_enabled = enabled;
+    }
+
+    /// Whether live `FTerrainVertexFactory` SM3->WGSL shaders are actively executing on terrain.
+    pub fn sm3_shaders_enabled(&self) -> bool {
+        self.sm3_shaders_enabled
+            && self
+                .sm3_runtime
+                .as_ref()
+                .is_some_and(|r| r.stats.bound_meshes > 0)
+    }
+
+    /// Returns terrain SM3 binding statistics if [`TerrainRenderer::bind_sm3_shaders`] has run.
+    pub fn sm3_runtime_stats(&self) -> Option<&Sm3TerrainBindStats> {
+        self.sm3_runtime.as_ref().map(|r| &r.stats)
+    }
+
+    /// Updates per-frame SM3 terrain vertex-adapter globals and PS constant buffers.
+    pub fn update_sm3_uniforms(&mut self, queue: &wgpu::Queue, frame: &Sm3FrameUniforms) {
+        let sun_peak = frame
+            .sun_color[0]
+            .max(frame.sun_color[1])
+            .max(frame.sun_color[2]);
+        self.sm3_sun_active = sun_peak.is_finite() && sun_peak > 1e-4;
+        if let Some(ref mut sm3) = self.sm3_runtime {
+            sm3.update_uniforms(queue, frame);
+        }
+    }
+
+    /// Rebinds `LightAttenuationTexture` across bound SM3 terrain AdditiveSun passes on resize.
+    pub fn rebind_sm3_light_attenuation(
+        &mut self,
+        device: &wgpu::Device,
+        light_attenuation_view: &wgpu::TextureView,
+        repeat_sampler: &wgpu::Sampler,
+        clamp_sampler: &wgpu::Sampler,
+    ) -> bool {
+        match self.sm3_runtime.as_mut() {
+            Some(sm3) => sm3.rebind_light_attenuation(
+                device,
+                light_attenuation_view,
+                repeat_sampler,
+                clamp_sampler,
+            ),
+            None => true,
+        }
+    }
+
+    /// Draws all frustum-visible terrain chunks into a vertex-only reverse-Z depth pre-pass so
+    /// screen-space `LightAttenuationTexture` CSM shadow resolution covers terrain pixels too.
+    pub fn draw_depth_prepass<'pass>(&'pass self, pass: &mut wgpu::RenderPass<'pass>) {
+        if self.meshes.is_empty() {
+            return;
+        }
+        let frustum = self.cull_state.lock().ok().and_then(|s| s.frustum);
+        let mut pipe_bound = false;
+        for mesh in &self.meshes {
+            if let Some(f) = frustum.as_ref()
+                && !mesh.bounds.intersects_frustum(f)
+            {
+                continue;
+            }
+            let mut mesh_bound = false;
+            for ch in &mesh.chunks {
+                if let Some(f) = frustum.as_ref()
+                    && !ch.bounds.intersects_frustum(f)
+                {
+                    continue;
+                }
+                if !pipe_bound {
+                    pass.set_pipeline(&self.depth_prepass_pipeline);
+                    pass.set_bind_group(0, &self.frame_group, &[]);
+                    pipe_bound = true;
+                }
+                if !mesh_bound {
+                    pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+                    pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+                    mesh_bound = true;
+                }
+                let end = ch.first_index.saturating_add(ch.index_count);
+                pass.draw_indexed(ch.first_index..end, 0, 0..1);
+            }
+        }
+    }
+
     /// Draws all frustum-visible terrain chunks into `pass` using the uniforms and frustum last
     /// written by [`TerrainRenderer::update_uniforms`] or
     /// [`TerrainRenderer::update_uniforms_with_twilight`].
@@ -2565,8 +2949,14 @@ impl TerrainRenderer {
             }
             return cull;
         }
-        let mut pipeline_bound = false;
-        for mesh in &self.meshes {
+        let sm3_active = if self.sm3_shaders_enabled {
+            self.sm3_runtime.as_ref()
+        } else {
+            None
+        };
+        let mut wave8_pipeline_bound = false;
+        let mut visible_ranges: Vec<std::ops::Range<u32>> = Vec::new();
+        for (mesh_idx, mesh) in self.meshes.iter().enumerate() {
             if let Some(f) = frustum
                 && !mesh.bounds.intersects_frustum(f)
             {
@@ -2577,6 +2967,44 @@ impl TerrainRenderer {
                 }
                 continue;
             }
+            if let Some(sm3) = sm3_active
+                && sm3.has_mesh(mesh_idx)
+            {
+                visible_ranges.clear();
+                for ch in &mesh.chunks {
+                    let tris = u64::from(ch.index_count / 3);
+                    if let Some(f) = frustum
+                        && !ch.bounds.intersects_frustum(f)
+                    {
+                        cull.culled_chunks += 1;
+                        cull.culled_triangles += tris;
+                        continue;
+                    }
+                    let end = ch.first_index.saturating_add(ch.index_count);
+                    visible_ranges.push(ch.first_index..end);
+                    cull.drawn_chunks += 1;
+                    cull.drawn_triangles += tris;
+                }
+                if !visible_ranges.is_empty() {
+                    pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+                    pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+                    let _ = sm3.draw_mesh(pass, mesh_idx, &visible_ranges, self.sm3_sun_active);
+                    if self.dynamic_light_count > 0 {
+                        pass.set_pipeline(&self.dynamic_lights_pipeline);
+                        pass.set_bind_group(0, &self.frame_group, &[]);
+                        pass.set_bind_group(1, &mesh.layer_group, &[]);
+                        for range in &visible_ranges {
+                            pass.draw_indexed(range.clone(), 0, 0..1);
+                        }
+                    }
+                    wave8_pipeline_bound = false;
+                    cull.drawn_meshes += 1;
+                } else {
+                    cull.culled_meshes += 1;
+                }
+                continue;
+            }
+
             let mut mesh_bound = false;
             for ch in &mesh.chunks {
                 let tris = u64::from(ch.index_count / 3);
@@ -2587,10 +3015,10 @@ impl TerrainRenderer {
                     cull.culled_triangles += tris;
                     continue;
                 }
-                if !pipeline_bound {
+                if !wave8_pipeline_bound {
                     pass.set_pipeline(&self.pipeline);
                     pass.set_bind_group(0, &self.frame_group, &[]);
-                    pipeline_bound = true;
+                    wave8_pipeline_bound = true;
                 }
                 if !mesh_bound {
                     pass.set_bind_group(1, &mesh.layer_group, &[]);

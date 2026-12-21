@@ -112,6 +112,17 @@ impl From<Sm3LightPolicy> for Sm3AdapterMode {
     }
 }
 
+/// Vertex factory family selected when binding compiled BL2 SM3 shaders (`UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Sm3VertexFactoryKind {
+    Local,
+    Terrain,
+    GpuSkin,
+}
+
+/// Safe cap on dynamic point/spot lights evaluated per SM3-rendered batch (`UNVERIFIED`).
+pub const SM3_MAX_DYNAMIC_LIGHTS: usize = 32;
+
 /// Summary statistics emitted when `Sm3RuntimeScene` binds a loaded map's materials.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Sm3BindStats {
@@ -120,6 +131,7 @@ pub struct Sm3BindStats {
     pub bound_batches: usize,
     pub total_batches: usize,
     pub additive_sun_batches: usize,
+    pub scene_copy_batches: usize,
     pub unique_pipelines: usize,
     pub disk_cached_shaders: usize,
     pub fresh_compiled_shaders: usize,
@@ -407,16 +419,35 @@ pub fn resolve_material_shader_map<'a>(
     best.map(|(_, mm)| mm)
 }
 
-/// Selects the matching `FLocalVertexFactory` `TBasePassPixelShader` reference for `policy`
-/// inside `shader_map`, returning `(shader_ref, effective_policy)` (`UNVERIFIED`).
-pub fn select_basepass_ps_ref(
+fn find_mesh_shader_map_for_vf<'a>(
+    shader_map: &'a MaterialShaderMapEntry,
+    vf_kind: Sm3VertexFactoryKind,
+) -> Option<&'a crate::sm3_wgsl::MeshMaterialShaderMapEntry> {
+    let find_vf = |vf: &str| {
+        shader_map
+            .mesh_shader_maps
+            .iter()
+            .find(|m| m.vertex_factory_type == vf)
+    };
+    match vf_kind {
+        Sm3VertexFactoryKind::Local => find_vf("FLocalVertexFactory"),
+        Sm3VertexFactoryKind::Terrain => {
+            find_vf("FTerrainVertexFactory").or_else(|| find_vf("FLocalVertexFactory"))
+        }
+        Sm3VertexFactoryKind::GpuSkin => find_vf("FGPUSkinVertexFactory")
+            .or_else(|| find_vf("FGPUSkinMorphVertexFactory"))
+            .or_else(|| find_vf("FLocalVertexFactory")),
+    }
+}
+
+/// Selects the matching `TBasePassPixelShader` reference for `(vf_kind, policy)` inside
+/// `shader_map`, returning `(shader_ref, effective_policy)` (`UNVERIFIED`).
+pub fn select_basepass_ps_ref_for_vf(
     shader_map: &MaterialShaderMapEntry,
+    vf_kind: Sm3VertexFactoryKind,
     policy: Sm3LightPolicy,
 ) -> Option<(&MaterialShaderRef, Sm3LightPolicy)> {
-    let mesh = shader_map
-        .mesh_shader_maps
-        .iter()
-        .find(|m| m.vertex_factory_type == "FLocalVertexFactory")?;
+    let mesh = find_mesh_shader_map_for_vf(shader_map, vf_kind)?;
     let find_type = |name: &str| mesh.shaders.iter().find(|s| s.shader_type == name);
 
     match policy {
@@ -457,20 +488,27 @@ pub fn select_basepass_ps_ref(
     }
 }
 
-/// Selects the matching `FLocalVertexFactory` additive dominant-directional sun
-/// `TLightPixelShader` for a lightmapped batch's [`ShadowMode`] (`UNVERIFIED`).
-pub fn select_additive_sun_ps_ref(
+/// Selects the matching `FLocalVertexFactory` `TBasePassPixelShader` reference for `policy`
+/// inside `shader_map`, returning `(shader_ref, effective_policy)` (`UNVERIFIED`).
+pub fn select_basepass_ps_ref(
     shader_map: &MaterialShaderMapEntry,
+    policy: Sm3LightPolicy,
+) -> Option<(&MaterialShaderRef, Sm3LightPolicy)> {
+    select_basepass_ps_ref_for_vf(shader_map, Sm3VertexFactoryKind::Local, policy)
+}
+
+/// Selects the matching additive dominant-directional sun `TLightPixelShader` for
+/// `(vf_kind, shadow_mode)` (`UNVERIFIED`).
+pub fn select_additive_sun_ps_ref_for_vf(
+    shader_map: &MaterialShaderMapEntry,
+    vf_kind: Sm3VertexFactoryKind,
     shadow_mode: ShadowMode,
     shadow_tex_ok: bool,
 ) -> Option<&MaterialShaderRef> {
     if shadow_mode == ShadowMode::Occluded {
         return None;
     }
-    let mesh = shader_map
-        .mesh_shader_maps
-        .iter()
-        .find(|m| m.vertex_factory_type == "FLocalVertexFactory")?;
+    let mesh = find_mesh_shader_map_for_vf(shader_map, vf_kind)?;
     let find_type = |name: &str| mesh.shaders.iter().find(|s| s.shader_type == name);
 
     match shadow_mode {
@@ -494,9 +532,67 @@ pub fn select_additive_sun_ps_ref(
     }
 }
 
+/// Selects the matching `FLocalVertexFactory` additive dominant-directional sun
+/// `TLightPixelShader` for a lightmapped batch's [`ShadowMode`] (`UNVERIFIED`).
+pub fn select_additive_sun_ps_ref(
+    shader_map: &MaterialShaderMapEntry,
+    shadow_mode: ShadowMode,
+    shadow_tex_ok: bool,
+) -> Option<&MaterialShaderRef> {
+    select_additive_sun_ps_ref_for_vf(
+        shader_map,
+        Sm3VertexFactoryKind::Local,
+        shadow_mode,
+        shadow_tex_ok,
+    )
+}
+
+/// Selects the cooked `FPointLightPolicy` additive pixel shader for `vf_kind`, when present
+/// (`UNVERIFIED`).
+pub fn select_point_light_ps_ref(
+    shader_map: &MaterialShaderMapEntry,
+    vf_kind: Sm3VertexFactoryKind,
+) -> Option<&MaterialShaderRef> {
+    let mesh = find_mesh_shader_map_for_vf(shader_map, vf_kind)?;
+    mesh.shaders
+        .iter()
+        .find(|s| s.shader_type == "TLightPixelShaderFPointLightPolicyFNoStaticShadowingPolicy")
+}
+
+/// Selects the cooked `FSpotLightPolicy` additive pixel shader for `vf_kind`, when present
+/// (`UNVERIFIED`).
+pub fn select_spot_light_ps_ref(
+    shader_map: &MaterialShaderMapEntry,
+    vf_kind: Sm3VertexFactoryKind,
+) -> Option<&MaterialShaderRef> {
+    let mesh = find_mesh_shader_map_for_vf(shader_map, vf_kind)?;
+    mesh.shaders
+        .iter()
+        .find(|s| s.shader_type == "TLightPixelShaderFSpotLightPolicyFNoStaticShadowingPolicy")
+}
+
+/// Returns whether `compiled` declares a `SceneColorTexture` sampler binding.
+pub fn ps_uses_scene_color(compiled: &CompiledSm3Shader) -> bool {
+    compiled.param_map.iter().any(|p| {
+        p.reg_set == Sm3ParamRegSet::Sampler && p.name.eq_ignore_ascii_case("SceneColorTexture")
+    })
+}
+
+/// Returns whether `compiled` declares a `SceneDepthTexture` sampler binding.
+pub fn ps_uses_scene_depth(compiled: &CompiledSm3Shader) -> bool {
+    compiled.param_map.iter().any(|p| {
+        p.reg_set == Sm3ParamRegSet::Sampler && p.name.eq_ignore_ascii_case("SceneDepthTexture")
+    })
+}
+
 /// Returns whether a compiled fragment shader is compatible with `SceneRenderer`'s single-target
-/// HDR pass (`SCENE_HDR_FORMAT` at `@location(0)`, no `oDepth`, no unbound `SceneColorTexture`).
-pub fn is_runtime_compatible_ps(compiled: &CompiledSm3Shader) -> bool {
+/// HDR pass (`SCENE_HDR_FORMAT` at `@location(0)`, no `oDepth`), permitting `SceneColorTexture`
+/// and `SceneDepthTexture` on blended passes (`Translucent`, `Additive`, `Modulate`) where
+/// opaque `SceneColorCopy` / `SceneDepthCopy` targets are resolved beforehand (`UNVERIFIED`).
+pub fn is_runtime_compatible_ps_for_pass(
+    compiled: &CompiledSm3Shader,
+    pass: Sm3PassKind,
+) -> bool {
     if compiled.stage != Sm3Stage::Fragment {
         return false;
     }
@@ -523,12 +619,21 @@ pub fn is_runtime_compatible_ps(compiled: &CompiledSm3Shader) -> bool {
     if !bindings_valid {
         return false;
     }
-    let uses_scene_color = compiled.param_map.iter().any(|p| {
-        p.reg_set == Sm3ParamRegSet::Sampler
-            && (p.name.eq_ignore_ascii_case("SceneColorTexture")
-                || p.name.eq_ignore_ascii_case("SceneDepthTexture"))
-    });
-    !uses_scene_color
+    let allows_scene_copy = matches!(
+        pass,
+        Sm3PassKind::Translucent | Sm3PassKind::Additive | Sm3PassKind::Modulate
+    );
+    if !allows_scene_copy && (ps_uses_scene_color(compiled) || ps_uses_scene_depth(compiled)) {
+        return false;
+    }
+    true
+}
+
+/// Returns whether a compiled fragment shader is compatible with an opaque/sky HDR pass
+/// (rejects `SceneColorTexture` / `SceneDepthTexture` mid-pass reads; see
+/// [`is_runtime_compatible_ps_for_pass`] for blended translucent refraction shaders).
+pub fn is_runtime_compatible_ps(compiled: &CompiledSm3Shader) -> bool {
+    is_runtime_compatible_ps_for_pass(compiled, Sm3PassKind::Opaque)
 }
 
 // ============================================================================
@@ -712,10 +817,53 @@ pub fn generate_adapter_vs_wgsl(
 // Constant Buffer Layout & Packing (`FUniformExpressionSet` + Engine `CTAB`)
 // ============================================================================
 
+/// Computes UE3's `ScreenPositionScaleBias` (`[0.5, -0.5, 0.5, 0.5]` in WebGPU/WGSL pixel-center
+/// UV coordinates; `UNVERIFIED` against live `Borderlands2.exe`).
+///
+/// Unlike D3D9 (which needed a `+0.5 / width`, `+0.5 / height` texel-center shift in `.zw`),
+/// WebGPU/WGSL rasterization already places pixel centers at half-integer coordinates so NDC
+/// `[-1, 1]` maps cleanly to `[0, 1]` without per-dimension bias. `width` and `height` are
+/// retained in the signature (and guarded against zero) so future sub-rect viewport scaling or
+/// explicit half-texel offset support can be added without breaking callers.
+pub fn compute_screen_position_scale_bias(width: u32, height: u32) -> [f32; 4] {
+    if width == 0 || height == 0 {
+        return [0.5, -0.5, 0.5, 0.5];
+    }
+    [0.5, -0.5, 0.5, 0.5]
+}
+
+/// Computes UE3's `MinZ_MaxZRatio` for reverse-Z infinite perspective (`d = near / z_view`,
+/// `z_view = 1.0 / (d * z + w)` where `z = 1.0 / near` and `w = 0.0`; `UNVERIFIED`).
+pub fn compute_min_z_max_z_ratio(near_plane: f32) -> [f32; 4] {
+    let near = if near_plane.is_finite() && near_plane > 1e-4 {
+        near_plane
+    } else {
+        crate::camera::NEAR
+    };
+    [0.0, 1.0, 1.0 / near, 0.0]
+}
+
+/// Sanitizes and packs up to `max_lights.min(SM3_MAX_DYNAMIC_LIGHTS)` finite dynamic point/spot
+/// lights into the GPU `LightBuffer` format (`LIGHTS_BUFFER_BYTES`), rejecting any non-finite
+/// coordinates, radii, colors, directions, or cone angles (`UNVERIFIED`).
+pub fn sanitize_and_pack_sm3_dynamic_lights(
+    lights: &[crate::lighting::DynamicLight],
+    max_lights: usize,
+) -> (Vec<u8>, usize) {
+    let cap = max_lights.min(SM3_MAX_DYNAMIC_LIGHTS);
+    crate::render::pack_dynamic_lights_capped(lights, cap)
+}
+
 /// Per-frame scene lighting & camera inputs passed into [`pack_sm3_constants`] (`UNVERIFIED`).
 #[derive(Debug, Clone, Copy)]
 pub struct Sm3FrameUniforms {
     pub view_proj: Mat4,
+    /// Inverse view-projection matrix used by `SceneDepthTexture` fluid/refraction shaders.
+    pub inv_view_proj: Mat4,
+    /// Active HDR scene target dimensions `(width, height)` for `ScreenPositionScaleBias`.
+    pub viewport_size: [u32; 2],
+    /// Camera near plane (uu) for reverse-Z `MinZ_MaxZRatio`.
+    pub near_plane: f32,
     pub camera_pos: [f32; 3],
     pub sun_dir: [f32; 3],
     pub sun_color: [f32; 3],
@@ -1068,7 +1216,14 @@ pub fn pack_sm3_constants(
                 } else if param.name.eq_ignore_ascii_case("ObjectWorldPositionAndRadius") {
                     set_c(&mut c_regs, base, batch.object_center_radius);
                 } else if param.name.eq_ignore_ascii_case("ScreenPositionScaleBias") {
-                    set_c(&mut c_regs, base, [0.5, -0.5, 0.5, 0.5]);
+                    set_c(
+                        &mut c_regs,
+                        base,
+                        compute_screen_position_scale_bias(
+                            frame.viewport_size[0],
+                            frame.viewport_size[1],
+                        ),
+                    );
                 } else if param.name.eq_ignore_ascii_case("EncodeFloatWScaleBias") {
                     // Encode constant positive depth 8192 uu -> oC0.w = +1.0 so SceneColor alpha stays opaque.
                     set_c(&mut c_regs, base, [0.0, 8192.0, 0.0, 0.0]);
@@ -1093,8 +1248,20 @@ pub fn pack_sm3_constants(
                     for col in 0..count.min(4) {
                         set_c(&mut c_regs, base + col, frame.view_proj.cols[col]);
                     }
+                } else if param.name.eq_ignore_ascii_case("InvViewProjectionMatrix") {
+                    for col in 0..count.min(4) {
+                        set_c(&mut c_regs, base + col, frame.inv_view_proj.cols[col]);
+                    }
                 } else if param.name.eq_ignore_ascii_case("MinZ_MaxZRatio") {
-                    set_c(&mut c_regs, base, [0.0, 1.0, 1.0, 0.0]);
+                    set_c(
+                        &mut c_regs,
+                        base,
+                        compute_min_z_max_z_ratio(frame.near_plane),
+                    );
+                } else if param.name.eq_ignore_ascii_case("SpotDirection") {
+                    set_c(&mut c_regs, base, [0.0, 0.0, -1.0, 0.0]);
+                } else if param.name.eq_ignore_ascii_case("SpotAngles") {
+                    set_c(&mut c_regs, base, [0.0, 1.0, 0.0, 0.0]);
                 } else if param.name.eq_ignore_ascii_case("Time") {
                     set_c(&mut c_regs, base, [frame.time_sec; 4]);
                 }
@@ -1147,6 +1314,15 @@ pub enum Sm3SamplerSource {
     /// Screen-space directional CSM shadow visibility resolve target (`LightAttenuationTexture`,
     /// `Rgba8Unorm`, linear clamp; **UNVERIFIED** against live `Borderlands2.exe`).
     LightAttenuation,
+    /// Opaque HDR scene color + linear depth (in `.a`) copy target bound to translucent/refraction
+    /// SM3 shaders (`SceneColorTexture`, `Rgba16Float`, linear clamp; **UNVERIFIED**).
+    SceneColor,
+    /// Opaque scene depth copy target bound to translucent fluid/refraction SM3 shaders
+    /// (`SceneDepthTexture`, `Rgba16Float`, linear clamp; **UNVERIFIED**).
+    SceneDepth,
+    /// UE3 `FTerrainMaterialResource` weightmap texture (`TWeightMap*`); bound to neutral white
+    /// linear when per-vertex terrain layer weights blend individual layer shaders (`UNVERIFIED`).
+    TerrainWeightMap,
     MaterialTex2D {
         path: String,
         srgb: bool,
@@ -1241,6 +1417,12 @@ pub fn resolve_sampler_sources(
             Some(p) if p.name.eq_ignore_ascii_case("LightAttenuationTexture") => {
                 Sm3SamplerSource::LightAttenuation
             }
+            Some(p) if p.name.eq_ignore_ascii_case("SceneColorTexture") => {
+                Sm3SamplerSource::SceneColor
+            }
+            Some(p) if p.name.eq_ignore_ascii_case("SceneDepthTexture") => {
+                Sm3SamplerSource::SceneDepth
+            }
             Some(p) if p.name.eq_ignore_ascii_case("NvStereoFixTexture") => {
                 Sm3SamplerSource::FallbackWhiteLinear
             }
@@ -1272,6 +1454,9 @@ fn resolve_uniform_tex2d_source(
             name,
             texture_index,
         }) => {
+            if name.len() >= 10 && name[..10].eq_ignore_ascii_case("TWeightMap") {
+                return Sm3SamplerSource::TerrainWeightMap;
+            }
             let by_name = mat
                 .named_textures
                 .iter()
@@ -1443,7 +1628,7 @@ fn build_sm3_pipeline_safe(
     front_face_normal: wgpu::FrontFace,
     front_face_mirrored: wgpu::FrontFace,
 ) -> Option<CompiledSm3Pipeline> {
-    if !is_runtime_compatible_ps(compiled_ps) {
+    if !is_runtime_compatible_ps_for_pass(compiled_ps, key.pass) {
         return None;
     }
     let (_, _, _, uniform_bytes) = sm3_constants_layout(compiled_ps)?;
@@ -1631,15 +1816,73 @@ fn build_sm3_pipeline_safe(
     })
 }
 
+/// Per-slot texture reference retained when an SM3 shader binds viewport-sized targets
+/// (`LightAttenuationTexture`, `SceneColorTexture`, `SceneDepthTexture`) so `SceneRenderer`
+/// can rebind individual or all viewport targets cleanly on creation or resize without ever
+/// overwriting untouched slots.
+#[derive(Clone)]
+enum Sm3ViewportSlotRef {
+    Fixed(wgpu::TextureView),
+    LightAttenuation(wgpu::TextureView),
+    SceneColor(wgpu::TextureView),
+    SceneDepth(wgpu::TextureView),
+}
+
+#[derive(Clone)]
+struct Sm3ViewportRebindPlan {
+    uses_light_attenuation: bool,
+    uses_scene_color: bool,
+    uses_scene_depth: bool,
+    slots: Vec<(u32, u32, Sm3ViewportSlotRef, bool)>,
+}
+
+impl Sm3ViewportRebindPlan {
+    fn apply_patch(&mut self, patch: &Sm3ViewportPatch<'_>) {
+        for (_, _, slot_ref, _) in &mut self.slots {
+            match slot_ref {
+                Sm3ViewportSlotRef::Fixed(_) => {}
+                Sm3ViewportSlotRef::LightAttenuation(cur) => {
+                    if let Some(v) = patch.light_attenuation {
+                        *cur = v.clone();
+                    }
+                }
+                Sm3ViewportSlotRef::SceneColor(cur) => {
+                    if let Some(v) = patch.scene_color {
+                        *cur = v.clone();
+                    }
+                }
+                Sm3ViewportSlotRef::SceneDepth(cur) => {
+                    if let Some(v) = patch.scene_depth {
+                        *cur = v.clone();
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct Sm3ViewportPatch<'a> {
+    light_attenuation: Option<&'a wgpu::TextureView>,
+    scene_color: Option<&'a wgpu::TextureView>,
+    scene_depth: Option<&'a wgpu::TextureView>,
+}
+
+/// Active viewport-sized resolve/copy views rebound across bound SM3 draw stages on creation
+/// or viewport resize.
+pub struct Sm3ViewportViews<'a> {
+    pub light_attenuation: &'a wgpu::TextureView,
+    pub scene_color: &'a wgpu::TextureView,
+    pub scene_depth: &'a wgpu::TextureView,
+}
+
 /// One bound draw-stage invocation (either BasePass or AdditiveSun) for a single `GpuBatch`.
 pub struct Sm3DrawBinding {
     pub pipeline: Arc<CompiledSm3Pipeline>,
     pub uniform_group: wgpu::BindGroup,
     pub sampler_group: wgpu::BindGroup,
-    /// Retained per-slot sampler plan when this shader samples `LightAttenuationTexture`,
-    /// allowing `SceneRenderer` to rebind the viewport-sized resolve target cleanly on creation
-    /// or resize (`None` view = substitute current `light_attenuation_view`).
-    light_attenuation_rebind: Option<Vec<(u32, u32, Option<wgpu::TextureView>, bool)>>,
+    /// Retained per-slot sampler plan when this shader samples viewport-sized targets
+    /// (`LightAttenuationTexture`, `SceneColorTexture`, `SceneDepthTexture`).
+    viewport_rebind: Option<Sm3ViewportRebindPlan>,
     compiled_ps: Arc<CompiledSm3Shader>,
     uniform_expressions: Sm3UniformExpressionSet,
     material_data: Sm3MaterialData,
@@ -1679,6 +1922,12 @@ pub struct Sm3FallbackViews<'a> {
     /// Screen-space directional CSM `LightAttenuationTexture` view (initially `white_linear`
     /// fallback until the viewport resolve target is allocated and rebound).
     pub light_attenuation: &'a wgpu::TextureView,
+    /// Opaque HDR `SceneColorCopy` view (initially `grey_srgb` / neutral fallback until the
+    /// viewport copy target is allocated and rebound before translucent passes).
+    pub scene_color: &'a wgpu::TextureView,
+    /// Opaque `SceneDepthCopy` view (initially `white_linear` fallback until the viewport copy
+    /// target is allocated and rebound before translucent passes).
+    pub scene_depth: &'a wgpu::TextureView,
     pub repeat_sampler: &'a wgpu::Sampler,
     pub clamp_sampler: &'a wgpu::Sampler,
 }
@@ -1740,11 +1989,9 @@ impl Sm3RuntimeScene {
         let mut total_arena_bytes = 0usize;
 
         struct PendingDraw {
-            batch_index: usize,
-            is_additive_sun: bool,
             pipeline: Arc<CompiledSm3Pipeline>,
             sampler_group: wgpu::BindGroup,
-            light_attenuation_rebind: Option<Vec<(u32, u32, Option<wgpu::TextureView>, bool)>>,
+            viewport_rebind: Option<Sm3ViewportRebindPlan>,
             compiled_ps: Arc<CompiledSm3Shader>,
             uniform_expressions: Sm3UniformExpressionSet,
             material_data: Sm3MaterialData,
@@ -1753,9 +2000,15 @@ impl Sm3RuntimeScene {
             uniform_bytes: usize,
         }
 
-        let mut pending: Vec<PendingDraw> = Vec::with_capacity(batch_inputs.len());
-        let mut bound_batches = 0usize;
-        let mut additive_sun_batches = 0usize;
+        struct PendingBatchPair {
+            batch_index: usize,
+            material_index: Option<u32>,
+            uses_scene_copy: bool,
+            base: PendingDraw,
+            sun: Option<PendingDraw>,
+        }
+
+        let mut pending: Vec<PendingBatchPair> = Vec::with_capacity(batch_inputs.len());
 
         let mut resolve_cached_view = |path: &str, srgb: bool| -> Option<wgpu::TextureView> {
             let key = (path.to_string(), srgb);
@@ -1868,7 +2121,7 @@ impl Sm3RuntimeScene {
                 continue;
             };
 
-            let Some((sampler_group, light_attenuation_rebind)) = build_sampler_bind_group_safe(
+            let Some((sampler_group, viewport_rebind)) = build_sampler_bind_group_safe(
                 device,
                 &compiled_pipe.sampler_layout,
                 &compiled_ps,
@@ -1885,6 +2138,9 @@ impl Sm3RuntimeScene {
             ) else {
                 continue;
             };
+            let uses_scene_copy = viewport_rebind
+                .as_ref()
+                .is_some_and(|p| p.uses_scene_color || p.uses_scene_depth);
             let use_raw_sky = matches!(
                 eff_policy,
                 Sm3LightPolicy::DirectionalTextureLm | Sm3LightPolicy::DirectionalVertexLm
@@ -1898,11 +2154,9 @@ impl Sm3RuntimeScene {
                 two_sided_sign: 1.0,
             };
             let base_draw = PendingDraw {
-                batch_index: input.batch_index,
-                is_additive_sun: false,
                 pipeline: compiled_pipe,
                 sampler_group,
-                light_attenuation_rebind,
+                viewport_rebind,
                 compiled_ps,
                 uniform_expressions: shader_map.uniform_expressions.clone(),
                 material_data: sm3_data.clone(),
@@ -1986,11 +2240,9 @@ impl Sm3RuntimeScene {
                 {
                     sun_draw = Some((
                         PendingDraw {
-                            batch_index: input.batch_index,
-                            is_additive_sun: true,
                             pipeline: sun_pipe,
                             sampler_group: sun_smp,
-                            light_attenuation_rebind: sun_la_rebind,
+                            viewport_rebind: sun_la_rebind,
                             compiled_ps: sun_ps,
                             uniform_expressions: shader_map.uniform_expressions.clone(),
                             material_data: sm3_data.clone(),
@@ -2013,15 +2265,13 @@ impl Sm3RuntimeScene {
             total_arena_bytes = sun_draw
                 .as_ref()
                 .map_or(next_arena_bytes, |(_, next_sun)| *next_sun);
-            pending.push(base_draw);
-            bound_batches += 1;
-            if let Some(m) = input.material_index {
-                bound_mat_indices.insert(m);
-            }
-            if let Some((sun_item, _)) = sun_draw {
-                pending.push(sun_item);
-                additive_sun_batches += 1;
-            }
+            pending.push(PendingBatchPair {
+                batch_index: input.batch_index,
+                material_index: input.material_index,
+                uses_scene_copy,
+                base: base_draw,
+                sun: sun_draw.map(|(sun_item, _)| sun_item),
+            });
         }
 
         let uniform_arena = if total_arena_bytes > 0 && (total_arena_bytes as u64) <= max_buffer_size
@@ -2042,14 +2292,11 @@ impl Sm3RuntimeScene {
             // Arena creation failed validation or exceeded device limits -> clean Wave 8 fallback.
             total_arena_bytes = 0;
             pending.clear();
-            bound_batches = 0;
-            additive_sun_batches = 0;
-            bound_mat_indices.clear();
         }
 
         let max_batch = batch_inputs
             .iter()
-            .map(|b| b.batch_index + 1)
+            .filter_map(|b| b.batch_index.checked_add(1))
             .max()
             .unwrap_or(0);
         let mut basepass_by_batch: Vec<Option<Sm3DrawBinding>> =
@@ -2057,7 +2304,7 @@ impl Sm3RuntimeScene {
         let mut additive_sun_by_batch: Vec<Option<Sm3DrawBinding>> =
             (0..max_batch).map(|_| None).collect();
 
-        for item in pending {
+        let make_binding = |item: PendingDraw| -> Option<Sm3DrawBinding> {
             let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
             let uniform_group = if item.uniform_bytes > 0
                 && let Some(ref arena) = uniform_arena
@@ -2081,26 +2328,55 @@ impl Sm3RuntimeScene {
                     entries: &[],
                 })
             };
-            let bg_err = crate::executor::block_on(scope.pop());
-            if bg_err.is_some() {
-                continue;
+            if crate::executor::block_on(scope.pop()).is_some() {
+                return None;
             }
-            let binding = Sm3DrawBinding {
+            Some(Sm3DrawBinding {
                 pipeline: item.pipeline,
                 uniform_group,
                 sampler_group: item.sampler_group,
-                light_attenuation_rebind: item.light_attenuation_rebind,
+                viewport_rebind: item.viewport_rebind,
                 compiled_ps: item.compiled_ps,
                 uniform_expressions: item.uniform_expressions,
                 material_data: item.material_data,
                 batch_uniforms: item.batch_uniforms,
                 arena_offset: item.arena_offset,
                 uniform_bytes: item.uniform_bytes,
+            })
+        };
+
+        let mut final_bound_batches = 0usize;
+        let mut final_additive_sun_batches = 0usize;
+        let mut final_scene_copy_batches = 0usize;
+        for pair in pending {
+            if pair.batch_index >= max_batch {
+                continue;
+            }
+            let Some(base_binding) = make_binding(pair.base) else {
+                continue;
             };
-            if item.is_additive_sun {
-                additive_sun_by_batch[item.batch_index] = Some(binding);
-            } else {
-                basepass_by_batch[item.batch_index] = Some(binding);
+            let sun_binding = match pair.sun {
+                Some(sun_item) => {
+                    let Some(built) = make_binding(sun_item) else {
+                        // Atomic pair commit: never leave a paired BasePass without its AdditiveSun.
+                        continue;
+                    };
+                    Some(built)
+                }
+                None => None,
+            };
+            let has_sun = sun_binding.is_some();
+            basepass_by_batch[pair.batch_index] = Some(base_binding);
+            additive_sun_by_batch[pair.batch_index] = sun_binding;
+            final_bound_batches += 1;
+            if has_sun {
+                final_additive_sun_batches += 1;
+            }
+            if pair.uses_scene_copy {
+                final_scene_copy_batches += 1;
+            }
+            if let Some(m) = pair.material_index {
+                bound_mat_indices.insert(m);
             }
         }
 
@@ -2109,9 +2385,10 @@ impl Sm3RuntimeScene {
         let stats = Sm3BindStats {
             bound_materials,
             total_materials: total_material_slots,
-            bound_batches,
+            bound_batches: final_bound_batches,
             total_batches: batch_inputs.len(),
-            additive_sun_batches,
+            additive_sun_batches: final_additive_sun_batches,
+            scene_copy_batches: final_scene_copy_batches,
             unique_pipelines: pipeline_cache.unique_compiled,
             disk_cached_shaders,
             fresh_compiled_shaders,
@@ -2183,19 +2460,72 @@ impl Sm3RuntimeScene {
             .iter()
             .chain(self.additive_sun_by_batch.iter())
             .flatten()
-            .filter(|b| b.light_attenuation_rebind.is_some())
+            .filter(|b| {
+                b.viewport_rebind
+                    .as_ref()
+                    .is_some_and(|p| p.uses_light_attenuation)
+            })
+            .count()
+    }
+
+    /// Number of bound SM3 draw stages whose compiled pixel shader samples `SceneColorTexture`
+    /// or `SceneDepthTexture` (translucent refraction, soft fogsheets, water, shields).
+    pub fn scene_copy_binding_count(&self) -> usize {
+        self.basepass_by_batch
+            .iter()
+            .chain(self.additive_sun_by_batch.iter())
+            .flatten()
+            .filter(|b| {
+                b.viewport_rebind
+                    .as_ref()
+                    .is_some_and(|p| p.uses_scene_color || p.uses_scene_depth)
+            })
             .count()
     }
 
     /// Rebinds `LightAttenuationTexture` across every bound SM3 draw stage that requests it
-    /// (called once on initial viewport allocation and again on viewport resize).
-    ///
-    /// Wrapped in a balanced `wgpu::ErrorFilter::Validation` scope so any unexpected validation
-    /// failure preserves the previous valid bind groups (white fallback) with zero panics.
+    /// while strictly preserving any previously bound `SceneColorTexture` / `SceneDepthTexture`
+    /// views on stages that sample both.
     pub fn rebind_light_attenuation(
         &mut self,
         device: &wgpu::Device,
         light_attenuation_view: &wgpu::TextureView,
+        repeat_sampler: &wgpu::Sampler,
+        clamp_sampler: &wgpu::Sampler,
+    ) -> bool {
+        let patch = Sm3ViewportPatch {
+            light_attenuation: Some(light_attenuation_view),
+            scene_color: None,
+            scene_depth: None,
+        };
+        self.rebind_viewport_targets_patch(device, &patch, repeat_sampler, clamp_sampler)
+    }
+
+    /// Rebinds `LightAttenuationTexture`, `SceneColorTexture`, and `SceneDepthTexture` across
+    /// every bound SM3 draw stage that requests them (called on initial viewport allocation and
+    /// again on viewport resize).
+    ///
+    /// Wrapped in a balanced `wgpu::ErrorFilter::Validation` scope so any unexpected validation
+    /// failure preserves the previous valid bind groups with zero panics.
+    pub fn rebind_viewport_targets(
+        &mut self,
+        device: &wgpu::Device,
+        views: &Sm3ViewportViews<'_>,
+        repeat_sampler: &wgpu::Sampler,
+        clamp_sampler: &wgpu::Sampler,
+    ) -> bool {
+        let patch = Sm3ViewportPatch {
+            light_attenuation: Some(views.light_attenuation),
+            scene_color: Some(views.scene_color),
+            scene_depth: Some(views.scene_depth),
+        };
+        self.rebind_viewport_targets_patch(device, &patch, repeat_sampler, clamp_sampler)
+    }
+
+    fn rebind_viewport_targets_patch(
+        &mut self,
+        device: &wgpu::Device,
+        patch: &Sm3ViewportPatch<'_>,
         repeat_sampler: &wgpu::Sampler,
         clamp_sampler: &wgpu::Sampler,
     ) -> bool {
@@ -2209,38 +2539,29 @@ impl Sm3RuntimeScene {
                 let Some(binding) = maybe_binding.as_ref() else {
                     continue;
                 };
-                let Some(plan) = binding.light_attenuation_rebind.as_ref() else {
+                let Some(plan) = binding.viewport_rebind.as_ref() else {
                     continue;
                 };
-                let mut entries: Vec<wgpu::BindGroupEntry<'_>> =
-                    Vec::with_capacity(plan.len() * 2);
-                for (tex_binding, smp_binding, saved_view, clamped) in plan {
-                    let view = saved_view.as_ref().unwrap_or(light_attenuation_view);
-                    let sampler = if *clamped {
-                        clamp_sampler
-                    } else {
-                        repeat_sampler
-                    };
-                    entries.push(wgpu::BindGroupEntry {
-                        binding: *tex_binding,
-                        resource: wgpu::BindingResource::TextureView(view),
-                    });
-                    entries.push(wgpu::BindGroupEntry {
-                        binding: *smp_binding,
-                        resource: wgpu::BindingResource::Sampler(sampler),
-                    });
+                let touches_la = patch.light_attenuation.is_some() && plan.uses_light_attenuation;
+                let touches_sc = patch.scene_color.is_some() && plan.uses_scene_color;
+                let touches_sd = patch.scene_depth.is_some() && plan.uses_scene_depth;
+                if !touches_la && !touches_sc && !touches_sd {
+                    continue;
                 }
-                let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("sm3 ps samplers (light attenuation)"),
-                    layout: &binding.pipeline.sampler_layout,
-                    entries: &entries,
-                });
+                let group = rebuild_viewport_bind_group(
+                    device,
+                    &binding.pipeline.sampler_layout,
+                    plan,
+                    patch,
+                    repeat_sampler,
+                    clamp_sampler,
+                );
                 rebuilt.push((is_sun, idx, group));
             }
         }
         let err = crate::executor::block_on(scope.pop());
         if let Some(e) = err {
-            eprintln!("sm3 runtime: rebind_light_attenuation validation error: {e}");
+            eprintln!("sm3 runtime: rebind_viewport_targets validation error: {e}");
             return false;
         }
         for (is_sun, idx, group) in rebuilt {
@@ -2251,10 +2572,50 @@ impl Sm3RuntimeScene {
             };
             if let Some(Some(binding)) = slot {
                 binding.sampler_group = group;
+                if let Some(plan) = binding.viewport_rebind.as_mut() {
+                    plan.apply_patch(patch);
+                }
             }
         }
         true
     }
+}
+
+fn rebuild_viewport_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    plan: &Sm3ViewportRebindPlan,
+    patch: &Sm3ViewportPatch<'_>,
+    repeat_sampler: &wgpu::Sampler,
+    clamp_sampler: &wgpu::Sampler,
+) -> wgpu::BindGroup {
+    let mut entries: Vec<wgpu::BindGroupEntry<'_>> = Vec::with_capacity(plan.slots.len() * 2);
+    for (tex_binding, smp_binding, slot_ref, clamped) in &plan.slots {
+        let view = match slot_ref {
+            Sm3ViewportSlotRef::Fixed(v) => v,
+            Sm3ViewportSlotRef::LightAttenuation(cur) => patch.light_attenuation.unwrap_or(cur),
+            Sm3ViewportSlotRef::SceneColor(cur) => patch.scene_color.unwrap_or(cur),
+            Sm3ViewportSlotRef::SceneDepth(cur) => patch.scene_depth.unwrap_or(cur),
+        };
+        let sampler = if *clamped {
+            clamp_sampler
+        } else {
+            repeat_sampler
+        };
+        entries.push(wgpu::BindGroupEntry {
+            binding: *tex_binding,
+            resource: wgpu::BindingResource::TextureView(view),
+        });
+        entries.push(wgpu::BindGroupEntry {
+            binding: *smp_binding,
+            resource: wgpu::BindingResource::Sampler(sampler),
+        });
+    }
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("sm3 ps samplers (viewport targets)"),
+        layout,
+        entries: &entries,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2272,10 +2633,7 @@ fn build_sampler_bind_group_safe<F>(
     cube_fallback: &wgpu::TextureView,
     tex3d_fallback: &wgpu::TextureView,
     resolve_tex: &mut F,
-) -> Option<(
-    wgpu::BindGroup,
-    Option<Vec<(u32, u32, Option<wgpu::TextureView>, bool)>>,
-)>
+) -> Option<(wgpu::BindGroup, Option<Sm3ViewportRebindPlan>)>
 where
     F: FnMut(&str, bool) -> Option<wgpu::TextureView>,
 {
@@ -2286,6 +2644,13 @@ where
     let uses_light_attenuation = sources
         .iter()
         .any(|(_, _, s)| matches!(s, Sm3SamplerSource::LightAttenuation));
+    let uses_scene_color = sources
+        .iter()
+        .any(|(_, _, s)| matches!(s, Sm3SamplerSource::SceneColor));
+    let uses_scene_depth = sources
+        .iter()
+        .any(|(_, _, s)| matches!(s, Sm3SamplerSource::SceneDepth));
+    let needs_viewport_rebind = uses_light_attenuation || uses_scene_color || uses_scene_depth;
     let mut owned_views: Vec<Option<wgpu::TextureView>> = Vec::with_capacity(sources.len());
     let mut is_clamped: Vec<bool> = Vec::with_capacity(sources.len());
     for (_, _, src) in &sources {
@@ -2302,6 +2667,9 @@ where
             | Sm3SamplerSource::LightMap1
             | Sm3SamplerSource::ShadowMap
             | Sm3SamplerSource::LightAttenuation
+            | Sm3SamplerSource::SceneColor
+            | Sm3SamplerSource::SceneDepth
+            | Sm3SamplerSource::TerrainWeightMap
             | Sm3SamplerSource::FallbackWhiteLinear
             | Sm3SamplerSource::FallbackCube
             | Sm3SamplerSource::Fallback3D => {
@@ -2316,8 +2684,8 @@ where
     }
 
     let mut entries: Vec<wgpu::BindGroupEntry<'_>> = Vec::with_capacity(sources.len() * 2);
-    let mut rebind_plan: Option<Vec<(u32, u32, Option<wgpu::TextureView>, bool)>> =
-        uses_light_attenuation.then(|| Vec::with_capacity(sources.len()));
+    let mut rebind_slots: Option<Vec<(u32, u32, Sm3ViewportSlotRef, bool)>> =
+        needs_viewport_rebind.then(|| Vec::with_capacity(sources.len()));
     for (i, ((decl, (_, _, src)), clamped)) in compiled_ps
         .samplers_used
         .iter()
@@ -2330,6 +2698,9 @@ where
             Sm3SamplerSource::LightMap1 => lm1_view,
             Sm3SamplerSource::ShadowMap => shadow_view,
             Sm3SamplerSource::LightAttenuation => fallbacks.light_attenuation,
+            Sm3SamplerSource::SceneColor => fallbacks.scene_color,
+            Sm3SamplerSource::SceneDepth => fallbacks.scene_depth,
+            Sm3SamplerSource::TerrainWeightMap => fallbacks.white_linear,
             Sm3SamplerSource::MaterialTex2D { srgb, .. } => owned_views[i]
                 .as_ref()
                 .unwrap_or(if *srgb {
@@ -2342,16 +2713,19 @@ where
             Sm3SamplerSource::FallbackWhiteLinear => fallbacks.white_linear,
             Sm3SamplerSource::FallbackGreySrgb => fallbacks.grey_srgb,
         };
-        if let Some(plan) = rebind_plan.as_mut() {
-            let saved_view = if matches!(src, Sm3SamplerSource::LightAttenuation) {
-                None
-            } else {
-                Some(view.clone())
+        if let Some(plan) = rebind_slots.as_mut() {
+            let slot_ref = match src {
+                Sm3SamplerSource::LightAttenuation => {
+                    Sm3ViewportSlotRef::LightAttenuation(view.clone())
+                }
+                Sm3SamplerSource::SceneColor => Sm3ViewportSlotRef::SceneColor(view.clone()),
+                Sm3SamplerSource::SceneDepth => Sm3ViewportSlotRef::SceneDepth(view.clone()),
+                _ => Sm3ViewportSlotRef::Fixed(view.clone()),
             };
             plan.push((
                 decl.texture_binding,
                 decl.sampler_binding,
-                saved_view,
+                slot_ref,
                 *clamped,
             ));
         }
@@ -2378,7 +2752,13 @@ where
     });
     let err = crate::executor::block_on(scope.pop());
     if err.is_none() {
-        Some((group, rebind_plan))
+        let plan = rebind_slots.map(|slots| Sm3ViewportRebindPlan {
+            uses_light_attenuation,
+            uses_scene_color,
+            uses_scene_depth,
+            slots,
+        });
+        Some((group, plan))
     } else {
         None
     }
@@ -2480,6 +2860,2116 @@ fn align_up(value: usize, align: usize) -> Option<usize> {
         Some(value)
     } else {
         value.checked_add(a - rem)
+    }
+}
+
+// ============================================================================
+// Terrain SM3 -> WGSL Runtime (`FTerrainVertexFactory`, `UNVERIFIED`)
+// ============================================================================
+
+/// Bytes of the per-layer terrain SM3 vertex-adapter uniform block (`@group(2) @binding(0)`):
+/// `view_proj` (64) + `camera_pos_layer` (16) + `sun_dir_unused` (16) + `uv_scale_pan` (16)
+/// + `uv_rot_flags` (16) = 128 bytes.
+pub const TERRAIN_SM3_GLOBALS_BYTES: u64 = 128;
+
+/// Packs the per-layer terrain SM3 vertex-adapter uniform block (`128` bytes), sanitizing any
+/// non-finite floating-point values (`UNVERIFIED`).
+pub fn pack_terrain_sm3_globals(
+    view_proj: &Mat4,
+    camera_pos: [f32; 3],
+    sun_dir: [f32; 3],
+    uv_scale: [f32; 2],
+    uv_pan: [f32; 2],
+    uv_rot_deg: f32,
+    active_layer_slot: u32,
+) -> [u8; TERRAIN_SM3_GLOBALS_BYTES as usize] {
+    let fin = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
+    let mut out = [0u8; TERRAIN_SM3_GLOBALS_BYTES as usize];
+    let mut pos = 0usize;
+    let mut push = |v: f32| {
+        out[pos..pos + 4].copy_from_slice(&v.to_le_bytes());
+        pos += 4;
+    };
+    let vp_ok = view_proj.cols.iter().flatten().all(|v| v.is_finite());
+    let vp = if vp_ok { *view_proj } else { Mat4::IDENTITY };
+    for col in &vp.cols {
+        for &v in col {
+            push(v);
+        }
+    }
+    push(fin(camera_pos[0], 0.0));
+    push(fin(camera_pos[1], 0.0));
+    push(fin(camera_pos[2], 0.0));
+    push(active_layer_slot as f32);
+
+    push(fin(sun_dir[0], 0.0));
+    push(fin(sun_dir[1], 0.0));
+    push(fin(sun_dir[2], 1.0));
+    push(0.0);
+
+    push(fin(uv_scale[0], 1.0));
+    push(fin(uv_scale[1], 1.0));
+    push(fin(uv_pan[0], 0.0));
+    push(fin(uv_pan[1], 0.0));
+
+    let rad = f64::from(fin(uv_rot_deg, 0.0)) * (std::f64::consts::PI / 180.0);
+    let c = ow_core::num::cos_f64(rad) as f32;
+    let s = ow_core::num::sin_f64(rad) as f32;
+    push(fin(c, 1.0));
+    push(fin(s, 0.0));
+    push(0.0);
+    push(0.0);
+
+    debug_assert_eq!(pos, TERRAIN_SM3_GLOBALS_BYTES as usize);
+    out
+}
+
+/// Wraps a compiled SM3 fragment shader emitted by [`crate::sm3_wgsl::emit_wgsl`] so its linear
+/// HDR `oC0.rgb` output is multiplied by a per-vertex terrain layer blend weight passed at
+/// `@location(weight_loc)`. Returns `Some((wrapped_wgsl, weight_loc))` or `None` if the shader
+/// lacks the expected single-target `oC0` output structure (`UNVERIFIED`).
+pub fn wrap_terrain_layer_ps_wgsl(compiled_ps: &CompiledSm3Shader) -> Option<(String, u32)> {
+    if !is_runtime_compatible_ps(compiled_ps) {
+        return None;
+    }
+    const OUT_ANCHOR: &str = "res.oC0 = oC0;";
+    if !compiled_ps.wgsl.contains(OUT_ANCHOR) {
+        return None;
+    }
+    let next_loc = compiled_ps
+        .inputs
+        .iter()
+        .filter_map(|i| i.wgsl_location)
+        .max()
+        .map_or(0, |m| m + 1);
+    let mut wrapped = compiled_ps.wgsl.clone();
+    if let Some(fs_in_pos) = wrapped.find("struct FsIn {\n") {
+        let insert_at = fs_in_pos + "struct FsIn {\n".len();
+        wrapped.insert_str(
+            insert_at,
+            &format!("    @location({next_loc}) _ow_layer_w: f32,\n"),
+        );
+    } else if let Some(fn_pos) = wrapped.find("@fragment\nfn fs_main() -> FsOut {") {
+        let replacement = format!(
+            "struct FsIn {{\n    @location({next_loc}) _ow_layer_w: f32,\n}}\n\
+             @fragment\nfn fs_main(inp: FsIn) -> FsOut {{"
+        );
+        wrapped.replace_range(
+            fn_pos..fn_pos + "@fragment\nfn fs_main() -> FsOut {".len(),
+            &replacement,
+        );
+    } else {
+        return None;
+    }
+    wrapped = wrapped.replacen(
+        OUT_ANCHOR,
+        "res.oC0 = vec4<f32>(oC0.rgb * clamp(inp._ow_layer_w, 0.0, 1.0), oC0.a);",
+        1,
+    );
+    Some((wrapped, next_loc))
+}
+
+/// Generates a Naga-valid WGSL vertex shader adapter matching OpenWillow's `TerrainVertex` buffer
+/// (`TERRAIN_VERTEX_BYTES = 64`: `@location(0) position`, `@location(1) normal`, `@location(2) uv`,
+/// `@location(3) weights`, `@location(4) layer_indices`) and `@group(2)` `Sm3TerrainAdapterGlobals`,
+/// emitting the exact `@location(k)` varyings expected by BL2's compiled `FTerrainVertexFactory`
+/// (or fallback `FLocalVertexFactory`) SM3 pixel shader plus optional per-layer blend weight at
+/// `weight_location` (`UNVERIFIED` against live `Borderlands2.exe`).
+pub fn generate_terrain_adapter_vs_wgsl(
+    compiled_ps: &CompiledSm3Shader,
+    mode: Sm3AdapterMode,
+    weight_location: Option<u32>,
+) -> String {
+    let mut loc_semantics: BTreeMap<u32, (Sm3Semantic, u8)> = BTreeMap::new();
+    let mut has_color0 = false;
+    let mut has_color1 = false;
+    for inp in &compiled_ps.inputs {
+        if inp.semantic == Sm3Semantic::Color && inp.usage_index == 0 {
+            has_color0 = true;
+        }
+        if inp.semantic == Sm3Semantic::Color && inp.usage_index == 1 {
+            has_color1 = true;
+        }
+        if let Some(loc) = inp.wgsl_location {
+            loc_semantics
+                .entry(loc)
+                .or_insert((inp.semantic, inp.usage_index));
+        }
+    }
+    let color0_is_tangent = has_color0 && has_color1;
+
+    let mut out = String::with_capacity(2048);
+    out.push_str(
+        "// OpenWillow SM3 Runtime FTerrainVertexFactory Adapter (UNVERIFIED)\n\
+         struct Sm3TerrainAdapterGlobals {\n\
+         \x20   view_proj: mat4x4<f32>,\n\
+         \x20   camera_pos_layer: vec4<f32>,\n\
+         \x20   sun_dir_unused: vec4<f32>,\n\
+         \x20   uv_scale_pan: vec4<f32>,\n\
+         \x20   uv_rot_flags: vec4<f32>,\n\
+         };\n\
+         @group(2) @binding(0) var<uniform> t_globals: Sm3TerrainAdapterGlobals;\n\
+         \n\
+         struct TerrainAdapterVertexIn {\n\
+         \x20   @location(0) position: vec3<f32>,\n\
+         \x20   @location(1) normal: vec3<f32>,\n\
+         \x20   @location(2) uv: vec2<f32>,\n\
+         \x20   @location(3) weights: vec4<f32>,\n\
+         \x20   @location(4) layer_indices: vec4<u32>,\n\
+         };\n\
+         \n\
+         struct TerrainAdapterVertexOut {\n\
+         \x20   @invariant @builtin(position) clip: vec4<f32>,\n",
+    );
+    for &loc in loc_semantics.keys() {
+        let _ = writeln!(out, "    @location({loc}) o{loc}: vec4<f32>,");
+    }
+    if let Some(wloc) = weight_location {
+        let _ = writeln!(out, "    @location({wloc}) o_layer_w: f32,");
+    }
+    out.push_str(
+        "};\n\
+         \n\
+         @vertex\n\
+         fn vs_main(v: TerrainAdapterVertexIn) -> TerrainAdapterVertexOut {\n\
+         \x20   let world = vec4<f32>(v.position, 1.0);\n\
+         \x20   let clip = t_globals.view_proj * world;\n\
+         \x20   let n_len = length(v.normal);\n\
+         \x20   let wn = select(vec3<f32>(0.0, 0.0, 1.0), v.normal / max(n_len, 1e-6), n_len > 1e-6);\n\
+         \x20   let ref_up = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(wn.z) > 0.99);\n\
+         \x20   let wt = normalize(cross(ref_up, wn));\n\
+         \x20   let wb = cross(wn, wt);\n\
+         \x20   let to_cam = t_globals.camera_pos_layer.xyz - world.xyz;\n\
+         \x20   let ts_cam = vec3<f32>(dot(wt, to_cam), dot(wb, to_cam), dot(wn, to_cam));\n\
+         \x20   let ts_up = vec3<f32>(wt.z, wb.z, wn.z);\n\
+         \x20   let sun_len = length(t_globals.sun_dir_unused.xyz);\n\
+         \x20   let sun_u = select(vec3<f32>(0.0, 0.0, 1.0), t_globals.sun_dir_unused.xyz / max(sun_len, 1e-6), sun_len > 1e-6);\n\
+         \x20   let ts_sun = vec3<f32>(dot(wt, sun_u), dot(wb, sun_u), dot(wn, sun_u));\n\
+         \x20   let scaled_uv = v.uv * t_globals.uv_scale_pan.xy;\n\
+         \x20   let rx = scaled_uv.x * t_globals.uv_rot_flags.x - scaled_uv.y * t_globals.uv_rot_flags.y;\n\
+         \x20   let ry = scaled_uv.x * t_globals.uv_rot_flags.y + scaled_uv.y * t_globals.uv_rot_flags.x;\n\
+         \x20   let luv = vec2<f32>(rx, ry) + t_globals.uv_scale_pan.zw;\n\
+         \x20   let target_slot = u32(max(t_globals.camera_pos_layer.w + 0.5, 0.0));\n\
+         \x20   let w_clamped = max(v.weights, vec4<f32>(0.0));\n\
+         \x20   let w_sum = w_clamped.x + w_clamped.y + w_clamped.z + w_clamped.w;\n\
+         \x20   let w_norm = select(vec4<f32>(1.0, 0.0, 0.0, 0.0), w_clamped / max(w_sum, 1e-6), w_sum > 1e-6);\n\
+         \x20   var layer_w = 0.0;\n\
+         \x20   if (v.layer_indices.x == target_slot) { layer_w = layer_w + w_norm.x; }\n\
+         \x20   if (v.layer_indices.y == target_slot) { layer_w = layer_w + w_norm.y; }\n\
+         \x20   if (v.layer_indices.z == target_slot) { layer_w = layer_w + w_norm.z; }\n\
+         \x20   if (v.layer_indices.w == target_slot) { layer_w = layer_w + w_norm.w; }\n\
+         \x20   var out: TerrainAdapterVertexOut;\n\
+         \x20   out.clip = clip;\n",
+    );
+
+    for (&loc, &(sem, idx)) in &loc_semantics {
+        let expr: &str = match (sem, idx, mode) {
+            (Sm3Semantic::Color, 0, _) if color0_is_tangent => "vec4<f32>(wt, 0.0)",
+            (Sm3Semantic::Color, 0, _) => "vec4<f32>(1.0, 1.0, 1.0, 1.0)",
+            (Sm3Semantic::Color, 1, _) => "vec4<f32>(wn, 1.0)",
+            (Sm3Semantic::TexCoord, 0, _) => "vec4<f32>(luv.x, luv.y, v.uv.x, v.uv.y)",
+            (Sm3Semantic::TexCoord, 1, _) => "vec4<f32>(luv.x, luv.y, v.uv.x, v.uv.y)",
+            (Sm3Semantic::TexCoord, 2, _) => "vec4<f32>(v.uv.x, v.uv.y, v.uv.x, v.uv.y)",
+            (Sm3Semantic::TexCoord, 3, _) => "vec4<f32>(ts_cam.x, ts_cam.y, ts_cam.z, 1.0)",
+            (Sm3Semantic::TexCoord, 4, Sm3AdapterMode::AdditiveSunLight) => {
+                "vec4<f32>(ts_sun.x, ts_sun.y, ts_sun.z, 1.0)"
+            }
+            (Sm3Semantic::TexCoord, 4, _) => "clip",
+            (Sm3Semantic::TexCoord, 5, _) => "vec4<f32>(ts_up.x, ts_up.y, ts_up.z, 1.0)",
+            (Sm3Semantic::TexCoord, 6, Sm3AdapterMode::AdditiveSunLight) => {
+                "vec4<f32>(ts_cam.x, ts_cam.y, ts_cam.z, 0.0)"
+            }
+            (Sm3Semantic::TexCoord, 6, _) => "vec4<f32>(ts_sun.x, ts_sun.y, ts_sun.z, 0.0)",
+            (Sm3Semantic::TexCoord, 7, _) => "vec4<f32>(world.x, world.y, world.z, clip.w)",
+            _ => "vec4<f32>(0.0, 0.0, 0.0, 1.0)",
+        };
+        let _ = writeln!(out, "    out.o{loc} = {expr};");
+    }
+    if weight_location.is_some() {
+        out.push_str("    out.o_layer_w = layer_w;\n");
+    }
+    out.push_str("    return out;\n}\n");
+    out
+}
+
+/// Summary statistics for [`Sm3TerrainRuntime`] binding across a map's terrain meshes.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Sm3TerrainBindStats {
+    pub bound_meshes: usize,
+    pub total_meshes: usize,
+    pub bound_layers: usize,
+    pub total_layers: usize,
+    pub additive_sun_layers: usize,
+    pub unique_pipelines: usize,
+    pub fallback_meshes: usize,
+}
+
+/// Input descriptor for one terrain layer when building [`Sm3TerrainRuntime`].
+pub struct Sm3TerrainLayerInput<'a> {
+    pub slot: u32,
+    pub material_path: Option<&'a str>,
+    pub terrain_material_path: Option<&'a str>,
+    pub diffuse_path: Option<&'a str>,
+    pub sm3_data: Option<&'a Sm3MaterialData>,
+    pub uv_scale: [f32; 2],
+    pub uv_pan: [f32; 2],
+    pub uv_rotation_deg: f32,
+    pub diffuse_view: &'a wgpu::TextureView,
+    pub normal_view: &'a wgpu::TextureView,
+}
+
+struct Sm3TerrainStageBinding {
+    pipeline: Arc<CompiledSm3Pipeline>,
+    uniform_group: wgpu::BindGroup,
+    sampler_group: wgpu::BindGroup,
+    viewport_rebind: Option<Sm3ViewportRebindPlan>,
+    compiled_ps: Arc<CompiledSm3Shader>,
+    uniform_expressions: Sm3UniformExpressionSet,
+    material_data: Sm3MaterialData,
+    arena_offset: usize,
+    uniform_bytes: usize,
+}
+
+struct Sm3TerrainLayerBinding {
+    slot: u32,
+    uv_scale: [f32; 2],
+    uv_pan: [f32; 2],
+    uv_rotation_deg: f32,
+    globals_buffer: wgpu::Buffer,
+    globals_group: wgpu::BindGroup,
+    basepass: Sm3TerrainStageBinding,
+    additive_sun: Option<Sm3TerrainStageBinding>,
+}
+
+/// Complete live runtime `FTerrainVertexFactory` SM3->WGSL shader binding state attached to a
+/// [`crate::terrain_draw::TerrainRenderer`] (`UNVERIFIED` against live `Borderlands2.exe`).
+///
+/// Atomic per-mesh fallback guarantee: a terrain mesh is bound ONLY when every one of its active
+/// layers compiles and validates cleanly (including paired `AdditiveSun` when `NoLightMap` is
+/// selected); otherwise that mesh stays `None` and renders via Wave 8's `TERRAIN_SHADER`.
+pub struct Sm3TerrainRuntime {
+    pub stats: Sm3TerrainBindStats,
+    meshes: Vec<Option<Vec<Sm3TerrainLayerBinding>>>,
+    uniform_arena: Option<wgpu::Buffer>,
+    uniform_staging: Vec<u8>,
+    _fallback_cube_tex: wgpu::Texture,
+    _fallback_3d_tex: wgpu::Texture,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct TerrainPipelineKey {
+    shader_id: [u8; 16],
+    mode: Sm3AdapterMode,
+    additive_blend: bool,
+    target_format: wgpu::TextureFormat,
+}
+
+impl PartialOrd for TerrainPipelineKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for TerrainPipelineKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (
+            self.shader_id,
+            self.mode,
+            self.additive_blend,
+            texture_format_ord_key(self.target_format),
+        )
+            .cmp(&(
+                other.shader_id,
+                other.mode,
+                other.additive_blend,
+                texture_format_ord_key(other.target_format),
+            ))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_terrain_sm3_pipeline_safe(
+    device: &wgpu::Device,
+    terrain_globals_layout: &wgpu::BindGroupLayout,
+    key: TerrainPipelineKey,
+    compiled_ps: &CompiledSm3Shader,
+    terrain_vertex_bytes: u64,
+    depth_format: wgpu::TextureFormat,
+    front_face: wgpu::FrontFace,
+) -> Option<CompiledSm3Pipeline> {
+    let (_, _, _, uniform_bytes) = sm3_constants_layout(compiled_ps)?;
+    let (wrapped_ps_wgsl, weight_loc) = wrap_terrain_layer_ps_wgsl(compiled_ps)?;
+    let vs_wgsl = generate_terrain_adapter_vs_wgsl(compiled_ps, key.mode, Some(weight_loc));
+
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let vs_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("sm3 terrain adapter vs"),
+        source: wgpu::ShaderSource::Wgsl(vs_wgsl.into()),
+    });
+    let fs_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("sm3 terrain compiled ps"),
+        source: wgpu::ShaderSource::Wgsl(wrapped_ps_wgsl.into()),
+    });
+
+    let uniform_entries: Vec<wgpu::BindGroupLayoutEntry> = if uniform_bytes > 0 {
+        vec![wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: std::num::NonZeroU64::new(uniform_bytes as u64),
+            },
+            count: None,
+        }]
+    } else {
+        Vec::new()
+    };
+    let uniform_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("sm3 terrain ps constants layout"),
+        entries: &uniform_entries,
+    });
+
+    let mut sampler_entries: Vec<wgpu::BindGroupLayoutEntry> =
+        Vec::with_capacity(compiled_ps.samplers_used.len() * 2);
+    for decl in &compiled_ps.samplers_used {
+        let view_dimension = match decl.dim {
+            Sm3SamplerDim::Tex2D => wgpu::TextureViewDimension::D2,
+            Sm3SamplerDim::TexCube => wgpu::TextureViewDimension::Cube,
+            Sm3SamplerDim::Tex3D => wgpu::TextureViewDimension::D3,
+        };
+        sampler_entries.push(wgpu::BindGroupLayoutEntry {
+            binding: decl.texture_binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension,
+                multisampled: false,
+            },
+            count: None,
+        });
+        sampler_entries.push(wgpu::BindGroupLayoutEntry {
+            binding: decl.sampler_binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        });
+    }
+    let sampler_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("sm3 terrain ps samplers layout"),
+        entries: &sampler_entries,
+    });
+
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("sm3 terrain pipeline layout"),
+        bind_group_layouts: &[
+            Some(&uniform_layout),
+            Some(&sampler_layout),
+            Some(terrain_globals_layout),
+        ],
+        immediate_size: 0,
+    });
+
+    let (blend, write_depth, depth_compare) = if key.additive_blend {
+        (
+            wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::One,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Add,
+                },
+                alpha: wgpu::BlendComponent::OVER,
+            },
+            false,
+            wgpu::CompareFunction::Equal,
+        )
+    } else {
+        (
+            wgpu::BlendState::REPLACE,
+            true,
+            wgpu::CompareFunction::GreaterEqual,
+        )
+    };
+
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("sm3 terrain material pipeline"),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: &vs_mod,
+            entry_point: Some("vs_main"),
+            compilation_options: Default::default(),
+            buffers: &[Some(wgpu::VertexBufferLayout {
+                array_stride: terrain_vertex_bytes,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &wgpu::vertex_attr_array![
+                    0 => Float32x3,
+                    1 => Float32x3,
+                    2 => Float32x2,
+                    3 => Float32x4,
+                    4 => Uint32x4
+                ],
+            })],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            front_face,
+            cull_mode: Some(wgpu::Face::Back),
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: depth_format,
+            depth_write_enabled: Some(write_depth),
+            depth_compare: Some(depth_compare),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: Default::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &fs_mod,
+            entry_point: Some("fs_main"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: key.target_format,
+                blend: Some(blend),
+                write_mask: wgpu::ColorWrites::COLOR,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+
+    if block_on(scope.pop()).is_some() {
+        return None;
+    }
+    Some(CompiledSm3Pipeline {
+        pipeline,
+        uniform_layout,
+        sampler_layout,
+    })
+}
+
+impl Sm3TerrainRuntime {
+    /// Builds live `FTerrainVertexFactory` SM3->WGSL pipelines and per-layer bindings for every
+    /// terrain mesh in `mesh_layers` (`UNVERIFIED` against live `Borderlands2.exe`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn build<'a, F>(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        library: &Sm3ShaderLibrary,
+        target_format: wgpu::TextureFormat,
+        depth_format: wgpu::TextureFormat,
+        front_face: wgpu::FrontFace,
+        terrain_vertex_bytes: u64,
+        mesh_layers: &[Vec<Sm3TerrainLayerInput<'a>>],
+        fallbacks: &Sm3FallbackViews<'a>,
+        mut resolve_tex_view: F,
+    ) -> Self
+    where
+        F: FnMut(&str, bool) -> Option<wgpu::TextureView>,
+    {
+        let (fallback_cube_tex, fallback_cube_view) = create_fallback_cube_texture(device, queue);
+        let (fallback_3d_tex, fallback_3d_view) = create_fallback_3d_texture(device, queue);
+        let terrain_globals_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("sm3 terrain globals layout"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: std::num::NonZeroU64::new(TERRAIN_SM3_GLOBALS_BYTES),
+                    },
+                    count: None,
+                }],
+            });
+
+        let limits = device.limits();
+        let min_align = usize::try_from(limits.min_uniform_buffer_offset_alignment)
+            .unwrap_or(256)
+            .max(16);
+        let max_buffer_size = limits.max_buffer_size;
+        let max_uniform_binding_size = u64::from(limits.max_uniform_buffer_binding_size);
+
+        let mut pipe_cache: DetMap<TerrainPipelineKey, Option<Arc<CompiledSm3Pipeline>>> =
+            DetMap::new();
+        let mut unique_pipelines = 0usize;
+        let mut tex_view_cache: DetMap<(String, bool), Option<wgpu::TextureView>> = DetMap::new();
+        let mut total_arena_bytes = 0usize;
+
+        let mut resolve_cached_view = |path: &str, srgb: bool| -> Option<wgpu::TextureView> {
+            let key = (path.to_string(), srgb);
+            if let Some(existing) = tex_view_cache.get(&key) {
+                return existing.clone();
+            }
+            let view = resolve_tex_view(path, srgb);
+            tex_view_cache.insert(key, view.clone());
+            view
+        };
+
+        struct PendingStage {
+            pipeline: Arc<CompiledSm3Pipeline>,
+            sampler_group: wgpu::BindGroup,
+            viewport_rebind: Option<Sm3ViewportRebindPlan>,
+            compiled_ps: Arc<CompiledSm3Shader>,
+            uniform_expressions: Sm3UniformExpressionSet,
+            material_data: Sm3MaterialData,
+            arena_offset: usize,
+            uniform_bytes: usize,
+        }
+        struct PendingLayer {
+            slot: u32,
+            uv_scale: [f32; 2],
+            uv_pan: [f32; 2],
+            uv_rotation_deg: f32,
+            basepass: PendingStage,
+            additive_sun: Option<PendingStage>,
+        }
+
+        let mut pending_meshes: Vec<Option<Vec<PendingLayer>>> =
+            Vec::with_capacity(mesh_layers.len());
+        let mut bound_meshes = 0usize;
+        let mut bound_layers = 0usize;
+        let mut total_layers = 0usize;
+        let mut additive_sun_layers = 0usize;
+
+        for layers in mesh_layers {
+            total_layers += layers.len();
+            if layers.is_empty() {
+                pending_meshes.push(None);
+                continue;
+            }
+            let mut mesh_arena_cursor = total_arena_bytes;
+            let mut built_layers: Vec<PendingLayer> = Vec::with_capacity(layers.len());
+            let mut all_ok = true;
+
+            for (idx_in_mesh, layer) in layers.iter().enumerate() {
+                let mat_short = layer
+                    .material_path
+                    .and_then(|p| p.rsplit('.').next())
+                    .map(|s| s.rsplit_once(':').map_or(s, |(_, t)| t));
+                let tmat_short = layer
+                    .terrain_material_path
+                    .and_then(|p| p.rsplit('.').next())
+                    .map(|s| s.rsplit_once(':').map_or(s, |(_, t)| t));
+                let shader_map = layer
+                    .sm3_data
+                    .and_then(|d| resolve_material_shader_map(&library.ref_cache, d))
+                    .or_else(|| {
+                        library
+                            .ref_cache
+                            .find_terrain_material_map(mat_short, tmat_short)
+                    });
+                let Some(shader_map) = shader_map else {
+                    all_ok = false;
+                    break;
+                };
+                let unlit_plus_sun = select_basepass_ps_ref_for_vf(
+                    shader_map,
+                    Sm3VertexFactoryKind::Terrain,
+                    Sm3LightPolicy::NoLightMap,
+                )
+                .is_some()
+                    && select_additive_sun_ps_ref_for_vf(
+                        shader_map,
+                        Sm3VertexFactoryKind::Terrain,
+                        ShadowMode::None,
+                        false,
+                    )
+                    .is_some();
+                let wanted_policy = if unlit_plus_sun {
+                    Sm3LightPolicy::NoLightMap
+                } else {
+                    Sm3LightPolicy::DirectionalLit
+                };
+                let Some((ps_ref, eff_policy)) = select_basepass_ps_ref_for_vf(
+                    shader_map,
+                    Sm3VertexFactoryKind::Terrain,
+                    wanted_policy,
+                ) else {
+                    all_ok = false;
+                    break;
+                };
+                let Ok((compiled_ps, _)) = library.get_or_compile_shader(&ps_ref.shader_id) else {
+                    all_ok = false;
+                    break;
+                };
+                let Some((_, _, _, uniform_bytes)) = sm3_constants_layout(&compiled_ps) else {
+                    all_ok = false;
+                    break;
+                };
+                if (uniform_bytes as u64) > max_uniform_binding_size {
+                    all_ok = false;
+                    break;
+                }
+                let (arena_offset, next_cursor) = if uniform_bytes > 0 {
+                    let Some(off) = align_up(mesh_arena_cursor, min_align) else {
+                        all_ok = false;
+                        break;
+                    };
+                    let Some(span) = align_up(uniform_bytes, min_align) else {
+                        all_ok = false;
+                        break;
+                    };
+                    let Some(next) = off.checked_add(span) else {
+                        all_ok = false;
+                        break;
+                    };
+                    if (next as u64) > max_buffer_size {
+                        all_ok = false;
+                        break;
+                    }
+                    (off, next)
+                } else {
+                    (0, mesh_arena_cursor)
+                };
+
+                let pkey = TerrainPipelineKey {
+                    shader_id: ps_ref.shader_id,
+                    mode: Sm3AdapterMode::from(eff_policy),
+                    additive_blend: idx_in_mesh > 0,
+                    target_format,
+                };
+                let pipe_opt = if let Some(cached) = pipe_cache.get(&pkey) {
+                    cached.clone()
+                } else {
+                    let built = build_terrain_sm3_pipeline_safe(
+                        device,
+                        &terrain_globals_layout,
+                        pkey,
+                        &compiled_ps,
+                        terrain_vertex_bytes,
+                        depth_format,
+                        front_face,
+                    )
+                    .map(Arc::new);
+                    if built.is_some() {
+                        unique_pipelines += 1;
+                    }
+                    pipe_cache.insert(pkey, built.clone());
+                    built
+                };
+                let Some(compiled_pipe) = pipe_opt else {
+                    all_ok = false;
+                    break;
+                };
+
+                let default_mat = Sm3MaterialData::default();
+                let mat_data = layer.sm3_data.unwrap_or(&default_mat);
+                let mut resolve_terrain_tex =
+                    |path: &str, srgb: bool| -> Option<wgpu::TextureView> {
+                        if let Some(v) = resolve_cached_view(path, srgb) {
+                            return Some(v);
+                        }
+                        if srgb {
+                            Some(layer.diffuse_view.clone())
+                        } else {
+                            Some(layer.normal_view.clone())
+                        }
+                    };
+                let layer_fallbacks = Sm3FallbackViews {
+                    grey_srgb: layer.diffuse_view,
+                    white_linear: fallbacks.white_linear,
+                    light_attenuation: fallbacks.light_attenuation,
+                    scene_color: fallbacks.scene_color,
+                    scene_depth: fallbacks.scene_depth,
+                    repeat_sampler: fallbacks.repeat_sampler,
+                    clamp_sampler: fallbacks.clamp_sampler,
+                };
+                let Some((sampler_group, viewport_rebind)) = build_sampler_bind_group_safe(
+                    device,
+                    &compiled_pipe.sampler_layout,
+                    &compiled_ps,
+                    &shader_map.uniform_expressions,
+                    mat_data,
+                    layer.diffuse_path,
+                    fallbacks.white_linear,
+                    fallbacks.white_linear,
+                    fallbacks.white_linear,
+                    &layer_fallbacks,
+                    &fallback_cube_view,
+                    &fallback_3d_view,
+                    &mut resolve_terrain_tex,
+                ) else {
+                    all_ok = false;
+                    break;
+                };
+
+                let base_stage = PendingStage {
+                    pipeline: compiled_pipe,
+                    sampler_group,
+                    viewport_rebind,
+                    compiled_ps,
+                    uniform_expressions: shader_map.uniform_expressions.clone(),
+                    material_data: mat_data.clone(),
+                    arena_offset,
+                    uniform_bytes,
+                };
+
+                let mut sun_stage: Option<(PendingStage, usize)> = None;
+                if unlit_plus_sun
+                    && let Some(sun_ref) = select_additive_sun_ps_ref_for_vf(
+                        shader_map,
+                        Sm3VertexFactoryKind::Terrain,
+                        ShadowMode::None,
+                        false,
+                    )
+                    && let Ok((sun_ps, _)) = library.get_or_compile_shader(&sun_ref.shader_id)
+                    && let Some((_, _, _, sun_ub)) = sm3_constants_layout(&sun_ps)
+                    && (sun_ub as u64) <= max_uniform_binding_size
+                    && let Some((sun_off, sun_next)) = (if sun_ub > 0 {
+                        align_up(next_cursor, min_align).and_then(|off| {
+                            align_up(sun_ub, min_align)
+                                .and_then(|span| off.checked_add(span))
+                                .filter(|&next| (next as u64) <= max_buffer_size)
+                                .map(|next| (off, next))
+                        })
+                    } else {
+                        Some((0, next_cursor))
+                    })
+                {
+                    let sun_key = TerrainPipelineKey {
+                        shader_id: sun_ref.shader_id,
+                        mode: Sm3AdapterMode::AdditiveSunLight,
+                        additive_blend: true,
+                        target_format,
+                    };
+                    let sun_pipe_opt = if let Some(cached) = pipe_cache.get(&sun_key) {
+                        cached.clone()
+                    } else {
+                        let built = build_terrain_sm3_pipeline_safe(
+                            device,
+                            &terrain_globals_layout,
+                            sun_key,
+                            &sun_ps,
+                            terrain_vertex_bytes,
+                            depth_format,
+                            front_face,
+                        )
+                        .map(Arc::new);
+                        if built.is_some() {
+                            unique_pipelines += 1;
+                        }
+                        pipe_cache.insert(sun_key, built.clone());
+                        built
+                    };
+                    if let Some(sun_pipe) = sun_pipe_opt
+                        && let Some((sun_smp, sun_rebind)) = build_sampler_bind_group_safe(
+                            device,
+                            &sun_pipe.sampler_layout,
+                            &sun_ps,
+                            &shader_map.uniform_expressions,
+                            mat_data,
+                            layer.diffuse_path,
+                            fallbacks.white_linear,
+                            fallbacks.white_linear,
+                            fallbacks.white_linear,
+                            &layer_fallbacks,
+                            &fallback_cube_view,
+                            &fallback_3d_view,
+                            &mut resolve_terrain_tex,
+                        )
+                    {
+                        sun_stage = Some((
+                            PendingStage {
+                                pipeline: sun_pipe,
+                                sampler_group: sun_smp,
+                                viewport_rebind: sun_rebind,
+                                compiled_ps: sun_ps,
+                                uniform_expressions: shader_map.uniform_expressions.clone(),
+                                material_data: mat_data.clone(),
+                                arena_offset: sun_off,
+                                uniform_bytes: sun_ub,
+                            },
+                            sun_next,
+                        ));
+                    }
+                }
+
+                // Atomic commit: if NoLightMap was selected expecting AdditiveSun, never leave a
+                // terrain layer without sunlight.
+                if unlit_plus_sun && sun_stage.is_none() {
+                    all_ok = false;
+                    break;
+                }
+
+                mesh_arena_cursor = sun_stage.as_ref().map_or(next_cursor, |(_, n)| *n);
+                built_layers.push(PendingLayer {
+                    slot: layer.slot,
+                    uv_scale: layer.uv_scale,
+                    uv_pan: layer.uv_pan,
+                    uv_rotation_deg: layer.uv_rotation_deg,
+                    basepass: base_stage,
+                    additive_sun: sun_stage.map(|(s, _)| s),
+                });
+            }
+
+            if all_ok && !built_layers.is_empty() {
+                total_arena_bytes = mesh_arena_cursor;
+                bound_meshes += 1;
+                bound_layers += built_layers.len();
+                additive_sun_layers += built_layers
+                    .iter()
+                    .filter(|l| l.additive_sun.is_some())
+                    .count();
+                pending_meshes.push(Some(built_layers));
+            } else {
+                pending_meshes.push(None);
+            }
+        }
+
+        let uniform_arena =
+            if total_arena_bytes > 0 && (total_arena_bytes as u64) <= max_buffer_size {
+                let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+                let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("sm3 terrain constants arena"),
+                    size: total_arena_bytes as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                if block_on(scope.pop()).is_none() {
+                    Some(buf)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+        if total_arena_bytes > 0 && uniform_arena.is_none() {
+            total_arena_bytes = 0;
+            pending_meshes.iter_mut().for_each(|m| *m = None);
+            bound_meshes = 0;
+            bound_layers = 0;
+            additive_sun_layers = 0;
+        }
+
+        let make_stage = |st: PendingStage| -> Option<Sm3TerrainStageBinding> {
+            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let uniform_group = if st.uniform_bytes > 0
+                && let Some(ref arena) = uniform_arena
+            {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("sm3 terrain ps constants"),
+                    layout: &st.pipeline.uniform_layout,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: arena,
+                            offset: st.arena_offset as u64,
+                            size: std::num::NonZeroU64::new(st.uniform_bytes as u64),
+                        }),
+                    }],
+                })
+            } else {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("sm3 terrain ps constants empty"),
+                    layout: &st.pipeline.uniform_layout,
+                    entries: &[],
+                })
+            };
+            if block_on(scope.pop()).is_some() {
+                return None;
+            }
+            Some(Sm3TerrainStageBinding {
+                pipeline: st.pipeline,
+                uniform_group,
+                sampler_group: st.sampler_group,
+                viewport_rebind: st.viewport_rebind,
+                compiled_ps: st.compiled_ps,
+                uniform_expressions: st.uniform_expressions,
+                material_data: st.material_data,
+                arena_offset: st.arena_offset,
+                uniform_bytes: st.uniform_bytes,
+            })
+        };
+
+        let mut final_meshes: Vec<Option<Vec<Sm3TerrainLayerBinding>>> =
+            Vec::with_capacity(pending_meshes.len());
+        let mut final_bound_meshes = 0usize;
+        let mut final_bound_layers = 0usize;
+        let mut final_sun_layers = 0usize;
+
+        for maybe_layers in pending_meshes {
+            let Some(pl_list) = maybe_layers else {
+                final_meshes.push(None);
+                continue;
+            };
+            let mut out_layers = Vec::with_capacity(pl_list.len());
+            let mut ok = true;
+            for pl in pl_list {
+                let Some(bp) = make_stage(pl.basepass) else {
+                    ok = false;
+                    break;
+                };
+                let sun = match pl.additive_sun {
+                    Some(s) => {
+                        let Some(built) = make_stage(s) else {
+                            ok = false;
+                            break;
+                        };
+                        Some(built)
+                    }
+                    None => None,
+                };
+                let g_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+                let globals_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("sm3 terrain layer globals"),
+                    size: TERRAIN_SM3_GLOBALS_BYTES,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let globals_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("sm3 terrain layer globals group"),
+                    layout: &terrain_globals_layout,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: globals_buffer.as_entire_binding(),
+                    }],
+                });
+                if block_on(g_scope.pop()).is_some() {
+                    ok = false;
+                    break;
+                }
+                out_layers.push(Sm3TerrainLayerBinding {
+                    slot: pl.slot,
+                    uv_scale: pl.uv_scale,
+                    uv_pan: pl.uv_pan,
+                    uv_rotation_deg: pl.uv_rotation_deg,
+                    globals_buffer,
+                    globals_group,
+                    basepass: bp,
+                    additive_sun: sun,
+                });
+            }
+            if ok && !out_layers.is_empty() {
+                final_bound_meshes += 1;
+                final_bound_layers += out_layers.len();
+                final_sun_layers += out_layers
+                    .iter()
+                    .filter(|l| l.additive_sun.is_some())
+                    .count();
+                final_meshes.push(Some(out_layers));
+            } else {
+                final_meshes.push(None);
+            }
+        }
+        let _ = (bound_meshes, bound_layers, additive_sun_layers);
+
+        let stats = Sm3TerrainBindStats {
+            bound_meshes: final_bound_meshes,
+            total_meshes: mesh_layers.len(),
+            bound_layers: final_bound_layers,
+            total_layers,
+            additive_sun_layers: final_sun_layers,
+            unique_pipelines,
+            fallback_meshes: mesh_layers.len().saturating_sub(final_bound_meshes),
+        };
+
+        Self {
+            stats,
+            meshes: final_meshes,
+            uniform_arena,
+            uniform_staging: vec![0u8; total_arena_bytes],
+            _fallback_cube_tex: fallback_cube_tex,
+            _fallback_3d_tex: fallback_3d_tex,
+        }
+    }
+
+    /// Returns whether terrain mesh `mesh_index` is atomically bound to SM3 shaders.
+    pub fn has_mesh(&self, mesh_index: usize) -> bool {
+        self.meshes
+            .get(mesh_index)
+            .is_some_and(|m| m.as_ref().is_some_and(|l| !l.is_empty()))
+    }
+
+    /// Updates all bound terrain SM3 layer vertex-adapter uniforms and PS constant blocks.
+    pub fn update_uniforms(&mut self, queue: &wgpu::Queue, frame: &Sm3FrameUniforms) {
+        let batch_u = Sm3BatchUniforms::default();
+        for layers in self.meshes.iter().flatten() {
+            for layer in layers {
+                let g_bytes = pack_terrain_sm3_globals(
+                    &frame.view_proj,
+                    frame.camera_pos,
+                    frame.sun_dir,
+                    layer.uv_scale,
+                    layer.uv_pan,
+                    layer.uv_rotation_deg,
+                    layer.slot,
+                );
+                queue.write_buffer(&layer.globals_buffer, 0, &g_bytes);
+                for st in std::iter::once(&layer.basepass).chain(layer.additive_sun.iter()) {
+                    if st.uniform_bytes == 0 {
+                        continue;
+                    }
+                    if let Some(end) = st.arena_offset.checked_add(st.uniform_bytes)
+                        && end <= self.uniform_staging.len()
+                    {
+                        pack_sm3_constants(
+                            &st.compiled_ps,
+                            &st.uniform_expressions,
+                            &st.material_data,
+                            frame,
+                            &batch_u,
+                            &mut self.uniform_staging[st.arena_offset..end],
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(ref arena) = self.uniform_arena {
+            queue.write_buffer(arena, 0, &self.uniform_staging);
+        }
+    }
+
+    /// Rebinds `LightAttenuationTexture` across every bound terrain SM3 pass that samples it,
+    /// preserving any other retained viewport slots.
+    pub fn rebind_light_attenuation(
+        &mut self,
+        device: &wgpu::Device,
+        light_attenuation_view: &wgpu::TextureView,
+        repeat_sampler: &wgpu::Sampler,
+        clamp_sampler: &wgpu::Sampler,
+    ) -> bool {
+        let patch = Sm3ViewportPatch {
+            light_attenuation: Some(light_attenuation_view),
+            scene_color: None,
+            scene_depth: None,
+        };
+        let mut rebuilt: Vec<(usize, usize, bool, wgpu::BindGroup)> = Vec::new();
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        for (mi, maybe_layers) in self.meshes.iter().enumerate() {
+            let Some(layers) = maybe_layers.as_ref() else {
+                continue;
+            };
+            for (li, layer) in layers.iter().enumerate() {
+                for (is_sun, st) in [(false, Some(&layer.basepass)), (true, layer.additive_sun.as_ref())] {
+                    let Some(st) = st else { continue };
+                    let Some(plan) = st.viewport_rebind.as_ref() else { continue };
+                    if !plan.uses_light_attenuation {
+                        continue;
+                    }
+                    let group = rebuild_viewport_bind_group(
+                        device,
+                        &st.pipeline.sampler_layout,
+                        plan,
+                        &patch,
+                        repeat_sampler,
+                        clamp_sampler,
+                    );
+                    rebuilt.push((mi, li, is_sun, group));
+                }
+            }
+        }
+        if let Some(e) = block_on(scope.pop()) {
+            eprintln!("sm3 terrain runtime: rebind_light_attenuation validation error: {e}");
+            return false;
+        }
+        for (mi, li, is_sun, group) in rebuilt {
+            if let Some(Some(layers)) = self.meshes.get_mut(mi)
+                && let Some(layer) = layers.get_mut(li)
+            {
+                if is_sun {
+                    if let Some(ref mut sun) = layer.additive_sun {
+                        sun.sampler_group = group;
+                        if let Some(plan) = sun.viewport_rebind.as_mut() {
+                            plan.apply_patch(&patch);
+                        }
+                    }
+                } else {
+                    layer.basepass.sampler_group = group;
+                    if let Some(plan) = layer.basepass.viewport_rebind.as_mut() {
+                        plan.apply_patch(&patch);
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Draws all SM3 layers (BasePass + AdditiveSun) for terrain mesh `mesh_index` over the
+    /// already-bound vertex/index buffers and visible chunk ranges. Returns `true` if drawn via
+    /// SM3, or `false` if the caller should fall back to Wave 8's `TERRAIN_SHADER`.
+    pub fn draw_mesh<'pass>(
+        &'pass self,
+        pass: &mut wgpu::RenderPass<'pass>,
+        mesh_index: usize,
+        chunk_ranges: &[std::ops::Range<u32>],
+        sun_active: bool,
+    ) -> bool {
+        let Some(Some(layers)) = self.meshes.get(mesh_index) else {
+            return false;
+        };
+        if layers.is_empty() || chunk_ranges.is_empty() {
+            return true;
+        }
+        for layer in layers {
+            pass.set_pipeline(&layer.basepass.pipeline.pipeline);
+            pass.set_bind_group(0, &layer.basepass.uniform_group, &[]);
+            pass.set_bind_group(1, &layer.basepass.sampler_group, &[]);
+            pass.set_bind_group(2, &layer.globals_group, &[]);
+            for range in chunk_ranges {
+                pass.draw_indexed(range.clone(), 0, 0..1);
+            }
+            if sun_active
+                && let Some(ref sun) = layer.additive_sun
+            {
+                pass.set_pipeline(&sun.pipeline.pipeline);
+                pass.set_bind_group(0, &sun.uniform_group, &[]);
+                pass.set_bind_group(1, &sun.sampler_group, &[]);
+                pass.set_bind_group(2, &layer.globals_group, &[]);
+                for range in chunk_ranges {
+                    pass.draw_indexed(range.clone(), 0, 0..1);
+                }
+            }
+        }
+        true
+    }
+}
+
+// ============================================================================
+// Skinned Mesh SM3 -> WGSL Runtime (`FGPUSkinVertexFactory`, `UNVERIFIED`)
+// ============================================================================
+
+/// Generates a Naga-valid WGSL vertex shader adapter matching `crate::anim::gpu`'s skinned
+/// output vertex layout (`OUT_VERTEX_BYTES = 48`: `@location(0) position: vec4<f32>`,
+/// `@location(1) normal: vec4<f32>`, `@location(2) tangent: vec4<f32>`; `UV_VERTEX_BYTES = 16`:
+/// `@location(3) uv0: vec2<f32>`, `@location(4) uv1: vec2<f32>`) and `@group(2)` `Globals`,
+/// emitting the exact `@location(k)` varyings expected by BL2's compiled `FGPUSkinVertexFactory`
+/// SM3 pixel shader (`UNVERIFIED` against live `Borderlands2.exe`).
+pub fn generate_skinned_adapter_vs_wgsl(
+    compiled_ps: &CompiledSm3Shader,
+    mode: Sm3AdapterMode,
+) -> String {
+    let mut loc_semantics: BTreeMap<u32, (Sm3Semantic, u8)> = BTreeMap::new();
+    let mut has_color0 = false;
+    let mut has_color1 = false;
+    for inp in &compiled_ps.inputs {
+        if inp.semantic == Sm3Semantic::Color && inp.usage_index == 0 {
+            has_color0 = true;
+        }
+        if inp.semantic == Sm3Semantic::Color && inp.usage_index == 1 {
+            has_color1 = true;
+        }
+        if let Some(loc) = inp.wgsl_location {
+            loc_semantics
+                .entry(loc)
+                .or_insert((inp.semantic, inp.usage_index));
+        }
+    }
+    let color0_is_tangent = has_color0 && has_color1;
+
+    let mut out = String::with_capacity(2048);
+    out.push_str(
+        "// OpenWillow SM3 Runtime FGPUSkinVertexFactory Adapter (UNVERIFIED)\n\
+         struct Sm3SkinnedAdapterGlobals {\n\
+         \x20   view_proj: mat4x4<f32>,\n\
+         \x20   sun_dir: vec4<f32>,\n\
+         \x20   sun: vec4<f32>,\n\
+         \x20   sky_upper: vec4<f32>,\n\
+         \x20   sky_lower: vec4<f32>,\n\
+         \x20   params: vec4<f32>,\n\
+         \x20   camera_pos: vec4<f32>,\n\
+         \x20   fog_color: vec4<f32>,\n\
+         \x20   rim_color: vec4<f32>,\n\
+         \x20   fog2_color_max: vec4<f32>,\n\
+         \x20   fog2_params: vec4<f32>,\n\
+         \x20   fog2_extra: vec4<f32>,\n\
+         \x20   lightmap_tint: vec4<f32>,\n\
+         \x20   shadow_view_proj: mat4x4<f32>,\n\
+         \x20   shadow_params: vec4<f32>,\n\
+         \x20   celestial_a: vec4<f32>,\n\
+         \x20   celestial_b: vec4<f32>,\n\
+         \x20   sky_tint: vec4<f32>,\n\
+         \x20   tod_spec_sdf: vec4<f32>,\n\
+         \x20   sdf_sky_ctrl: vec4<f32>,\n\
+         \x20   sky_mat_params: vec4<f32>,\n\
+         \x20   cam_fwd_ctrl: vec4<f32>,\n\
+         \x20   raw_sky_upper: vec4<f32>,\n\
+         \x20   raw_sky_lower: vec4<f32>,\n\
+         };\n\
+         @group(2) @binding(0) var<uniform> globals: Sm3SkinnedAdapterGlobals;\n\
+         \n\
+         struct SkinnedAdapterVertexIn {\n\
+         \x20   @location(0) position: vec4<f32>,\n\
+         \x20   @location(1) normal: vec4<f32>,\n\
+         \x20   @location(2) tangent: vec4<f32>,\n\
+         \x20   @location(3) uv0: vec2<f32>,\n\
+         \x20   @location(4) uv1: vec2<f32>,\n\
+         };\n\
+         \n\
+         struct SkinnedAdapterVertexOut {\n\
+         \x20   @invariant @builtin(position) clip: vec4<f32>,\n",
+    );
+    for &loc in loc_semantics.keys() {
+        let _ = writeln!(out, "    @location({loc}) o{loc}: vec4<f32>,");
+    }
+    out.push_str(
+        "};\n\
+         \n\
+         @vertex\n\
+         fn vs_main(v: SkinnedAdapterVertexIn) -> SkinnedAdapterVertexOut {\n\
+         \x20   let world = vec4<f32>(v.position.xyz, 1.0);\n\
+         \x20   let clip = globals.view_proj * world;\n\
+         \x20   let n_len = length(v.normal.xyz);\n\
+         \x20   let wn = select(vec3<f32>(0.0, 0.0, 1.0), v.normal.xyz / max(n_len, 1e-6), n_len > 1e-6);\n\
+         \x20   let t_ortho = v.tangent.xyz - wn * dot(v.tangent.xyz, wn);\n\
+         \x20   let t_len = length(t_ortho);\n\
+         \x20   let ref_up = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(wn.z) > 0.99);\n\
+         \x20   let fallback_t = normalize(cross(ref_up, wn));\n\
+         \x20   let wt = select(fallback_t, t_ortho / max(t_len, 1e-6), t_len > 1e-5);\n\
+         \x20   let handedness = select(-1.0, 1.0, v.tangent.w >= 0.0);\n\
+         \x20   let wb = cross(wn, wt) * handedness;\n\
+         \x20   let to_cam = globals.camera_pos.xyz - world.xyz;\n\
+         \x20   let ts_cam = vec3<f32>(dot(wt, to_cam), dot(wb, to_cam), dot(wn, to_cam));\n\
+         \x20   let ts_up = vec3<f32>(wt.z, wb.z, wn.z);\n\
+         \x20   let sun_len = length(globals.sun_dir.xyz);\n\
+         \x20   let sun_u = select(vec3<f32>(0.0, 0.0, 1.0), globals.sun_dir.xyz / max(sun_len, 1e-6), sun_len > 1e-6);\n\
+         \x20   let ts_sun = vec3<f32>(dot(wt, sun_u), dot(wb, sun_u), dot(wn, sun_u));\n\
+         \x20   var out: SkinnedAdapterVertexOut;\n\
+         \x20   out.clip = clip;\n",
+    );
+    for (&loc, &(sem, idx)) in &loc_semantics {
+        let expr: &str = match (sem, idx, mode) {
+            (Sm3Semantic::Color, 0, _) if color0_is_tangent => "vec4<f32>(wt, 0.0)",
+            (Sm3Semantic::Color, 0, _) => "vec4<f32>(1.0, 1.0, 1.0, 1.0)",
+            (Sm3Semantic::Color, 1, _) => "vec4<f32>(wn, 1.0)",
+            (Sm3Semantic::TexCoord, 0, _) => "vec4<f32>(v.uv0.x, v.uv0.y, v.uv1.x, v.uv1.y)",
+            (Sm3Semantic::TexCoord, 1, _) => "vec4<f32>(v.uv1.x, v.uv1.y, v.uv0.x, v.uv0.y)",
+            (Sm3Semantic::TexCoord, 2, _) => "vec4<f32>(v.uv0.x, v.uv0.y, v.uv1.x, v.uv1.y)",
+            (Sm3Semantic::TexCoord, 3, _) => "vec4<f32>(ts_cam.x, ts_cam.y, ts_cam.z, 1.0)",
+            (Sm3Semantic::TexCoord, 4, Sm3AdapterMode::AdditiveSunLight) => {
+                "vec4<f32>(ts_sun.x, ts_sun.y, ts_sun.z, 1.0)"
+            }
+            (Sm3Semantic::TexCoord, 4, _) => "clip",
+            (Sm3Semantic::TexCoord, 5, _) => "vec4<f32>(ts_up.x, ts_up.y, ts_up.z, 1.0)",
+            (Sm3Semantic::TexCoord, 6, Sm3AdapterMode::AdditiveSunLight) => {
+                "vec4<f32>(ts_cam.x, ts_cam.y, ts_cam.z, 0.0)"
+            }
+            (Sm3Semantic::TexCoord, 6, _) => "vec4<f32>(ts_sun.x, ts_sun.y, ts_sun.z, 0.0)",
+            (Sm3Semantic::TexCoord, 7, _) => "vec4<f32>(world.x, world.y, world.z, clip.w)",
+            _ => "vec4<f32>(0.0, 0.0, 0.0, 1.0)",
+        };
+        let _ = writeln!(out, "    out.o{loc} = {expr};");
+    }
+    out.push_str("    return out;\n}\n");
+    out
+}
+
+/// Summary statistics for [`Sm3SkinnedRuntime`] section bindings.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Sm3SkinnedBindStats {
+    pub bound_sections: usize,
+    pub total_sections: usize,
+    pub gpu_skin_vf_sections: usize,
+    pub additive_sun_sections: usize,
+    pub unique_pipelines: usize,
+    pub fallback_sections: usize,
+}
+
+/// Input descriptor for one skeletal mesh material section when building [`Sm3SkinnedRuntime`].
+pub struct Sm3SkinnedSectionInput<'a> {
+    pub section_index: usize,
+    pub sm3_data: Option<&'a Sm3MaterialData>,
+    pub pass: Sm3PassKind,
+    pub two_sided: bool,
+    pub unlit: bool,
+    pub fallback_diffuse_path: Option<&'a str>,
+    pub object_center_radius: [f32; 4],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct SkinnedPipelineKey {
+    shader_id: [u8; 16],
+    pass: Sm3PassKind,
+    mode: Sm3AdapterMode,
+    two_sided: bool,
+    target_format: wgpu::TextureFormat,
+}
+
+impl PartialOrd for SkinnedPipelineKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SkinnedPipelineKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (
+            self.shader_id,
+            self.pass,
+            self.mode,
+            self.two_sided,
+            texture_format_ord_key(self.target_format),
+        )
+            .cmp(&(
+                other.shader_id,
+                other.pass,
+                other.mode,
+                other.two_sided,
+                texture_format_ord_key(other.target_format),
+            ))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_skinned_sm3_pipeline_safe(
+    device: &wgpu::Device,
+    globals_layout: &wgpu::BindGroupLayout,
+    key: SkinnedPipelineKey,
+    compiled_ps: &CompiledSm3Shader,
+    depth_format: wgpu::TextureFormat,
+    front_face: wgpu::FrontFace,
+) -> Option<CompiledSm3Pipeline> {
+    if !is_runtime_compatible_ps_for_pass(compiled_ps, key.pass) {
+        return None;
+    }
+    let (_, _, _, uniform_bytes) = sm3_constants_layout(compiled_ps)?;
+    let vs_wgsl = generate_skinned_adapter_vs_wgsl(compiled_ps, key.mode);
+
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let vs_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("sm3 skinned adapter vs"),
+        source: wgpu::ShaderSource::Wgsl(vs_wgsl.into()),
+    });
+    let fs_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("sm3 skinned compiled ps"),
+        source: wgpu::ShaderSource::Wgsl(compiled_ps.wgsl.as_str().into()),
+    });
+
+    let uniform_entries: Vec<wgpu::BindGroupLayoutEntry> = if uniform_bytes > 0 {
+        vec![wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: std::num::NonZeroU64::new(uniform_bytes as u64),
+            },
+            count: None,
+        }]
+    } else {
+        Vec::new()
+    };
+    let uniform_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("sm3 skinned ps constants layout"),
+        entries: &uniform_entries,
+    });
+
+    let mut sampler_entries: Vec<wgpu::BindGroupLayoutEntry> =
+        Vec::with_capacity(compiled_ps.samplers_used.len() * 2);
+    for decl in &compiled_ps.samplers_used {
+        let view_dimension = match decl.dim {
+            Sm3SamplerDim::Tex2D => wgpu::TextureViewDimension::D2,
+            Sm3SamplerDim::TexCube => wgpu::TextureViewDimension::Cube,
+            Sm3SamplerDim::Tex3D => wgpu::TextureViewDimension::D3,
+        };
+        sampler_entries.push(wgpu::BindGroupLayoutEntry {
+            binding: decl.texture_binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension,
+                multisampled: false,
+            },
+            count: None,
+        });
+        sampler_entries.push(wgpu::BindGroupLayoutEntry {
+            binding: decl.sampler_binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        });
+    }
+    let sampler_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("sm3 skinned ps samplers layout"),
+        entries: &sampler_entries,
+    });
+
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("sm3 skinned pipeline layout"),
+        bind_group_layouts: &[
+            Some(&uniform_layout),
+            Some(&sampler_layout),
+            Some(globals_layout),
+        ],
+        immediate_size: 0,
+    });
+
+    let cull_mode = (!key.two_sided).then_some(wgpu::Face::Back);
+    let (blend, write_depth, depth_compare) = match key.pass {
+        Sm3PassKind::AdditiveSun => (
+            wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::One,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Add,
+                },
+                alpha: wgpu::BlendComponent::OVER,
+            },
+            false,
+            wgpu::CompareFunction::Equal,
+        ),
+        Sm3PassKind::Translucent => (
+            wgpu::BlendState::ALPHA_BLENDING,
+            false,
+            wgpu::CompareFunction::GreaterEqual,
+        ),
+        Sm3PassKind::Additive => (
+            wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::One,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Add,
+                },
+                alpha: wgpu::BlendComponent::OVER,
+            },
+            false,
+            wgpu::CompareFunction::GreaterEqual,
+        ),
+        Sm3PassKind::Modulate => (
+            wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::Dst,
+                    dst_factor: wgpu::BlendFactor::Zero,
+                    operation: wgpu::BlendOperation::Add,
+                },
+                alpha: wgpu::BlendComponent::OVER,
+            },
+            false,
+            wgpu::CompareFunction::GreaterEqual,
+        ),
+        _ => (
+            wgpu::BlendState::REPLACE,
+            true,
+            wgpu::CompareFunction::GreaterEqual,
+        ),
+    };
+
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("sm3 skinned material pipeline"),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: &vs_mod,
+            entry_point: Some("vs_main"),
+            compilation_options: Default::default(),
+            buffers: &[
+                Some(wgpu::VertexBufferLayout {
+                    array_stride: crate::anim::gpu::OUT_VERTEX_BYTES,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![
+                        0 => Float32x4, 1 => Float32x4, 2 => Float32x4
+                    ],
+                }),
+                Some(wgpu::VertexBufferLayout {
+                    array_stride: 16,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![
+                        3 => Float32x2, 4 => Float32x2
+                    ],
+                }),
+            ],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            front_face,
+            cull_mode,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: depth_format,
+            depth_write_enabled: Some(write_depth),
+            depth_compare: Some(depth_compare),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: Default::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &fs_mod,
+            entry_point: Some("fs_main"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: key.target_format,
+                blend: Some(blend),
+                write_mask: match key.pass {
+                    Sm3PassKind::Opaque
+                    | Sm3PassKind::Masked
+                    | Sm3PassKind::Sky
+                    | Sm3PassKind::AdditiveSun => wgpu::ColorWrites::COLOR,
+                    _ => wgpu::ColorWrites::ALL,
+                },
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+
+    if block_on(scope.pop()).is_some() {
+        return None;
+    }
+    Some(CompiledSm3Pipeline {
+        pipeline,
+        uniform_layout,
+        sampler_layout,
+    })
+}
+
+/// Complete live runtime `FGPUSkinVertexFactory` SM3->WGSL shader binding state for skeletal
+/// characters, creatures, NPCs, and first-person weapons (`UNVERIFIED` against live
+/// `Borderlands2.exe`).
+///
+/// Atomic per-section fallback guarantee: any section whose SM3 shader or paired `AdditiveSun`
+/// fails compilation or validation stays `None`, allowing the caller to fall back cleanly to Wave
+/// 8's skinned WGSL pipeline.
+pub struct Sm3SkinnedRuntime {
+    pub stats: Sm3SkinnedBindStats,
+    basepass_by_section: Vec<Option<Sm3DrawBinding>>,
+    additive_sun_by_section: Vec<Option<Sm3DrawBinding>>,
+    uniform_arena: Option<wgpu::Buffer>,
+    uniform_staging: Vec<u8>,
+    _fallback_cube_tex: wgpu::Texture,
+    _fallback_3d_tex: wgpu::Texture,
+}
+
+impl Sm3SkinnedRuntime {
+    /// Builds live `FGPUSkinVertexFactory` SM3->WGSL pipelines and per-section bindings for
+    /// `sections`, sharing `globals_layout` with [`crate::render::SceneRenderer`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn build<'a, F>(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        globals_layout: &wgpu::BindGroupLayout,
+        library: &Sm3ShaderLibrary,
+        target_format: wgpu::TextureFormat,
+        depth_format: wgpu::TextureFormat,
+        front_face: wgpu::FrontFace,
+        sections: &[Sm3SkinnedSectionInput<'a>],
+        fallbacks: &Sm3FallbackViews<'a>,
+        mut resolve_tex_view: F,
+    ) -> Self
+    where
+        F: FnMut(&str, bool) -> Option<wgpu::TextureView>,
+    {
+        let (fallback_cube_tex, fallback_cube_view) = create_fallback_cube_texture(device, queue);
+        let (fallback_3d_tex, fallback_3d_view) = create_fallback_3d_texture(device, queue);
+
+        let limits = device.limits();
+        let min_align = usize::try_from(limits.min_uniform_buffer_offset_alignment)
+            .unwrap_or(256)
+            .max(16);
+        let max_buffer_size = limits.max_buffer_size;
+        let max_uniform_binding_size = u64::from(limits.max_uniform_buffer_binding_size);
+
+        let mut pipe_cache: DetMap<SkinnedPipelineKey, Option<Arc<CompiledSm3Pipeline>>> =
+            DetMap::new();
+        let mut unique_pipelines = 0usize;
+        let mut tex_view_cache: DetMap<(String, bool), Option<wgpu::TextureView>> = DetMap::new();
+        let mut total_arena_bytes = 0usize;
+
+        let mut resolve_cached_view = |path: &str, srgb: bool| -> Option<wgpu::TextureView> {
+            let key = (path.to_string(), srgb);
+            if let Some(existing) = tex_view_cache.get(&key) {
+                return existing.clone();
+            }
+            let view = resolve_tex_view(path, srgb);
+            tex_view_cache.insert(key, view.clone());
+            view
+        };
+
+        struct PendingSkinDraw {
+            pipeline: Arc<CompiledSm3Pipeline>,
+            sampler_group: wgpu::BindGroup,
+            viewport_rebind: Option<Sm3ViewportRebindPlan>,
+            compiled_ps: Arc<CompiledSm3Shader>,
+            uniform_expressions: Sm3UniformExpressionSet,
+            material_data: Sm3MaterialData,
+            batch_uniforms: Sm3BatchUniforms,
+            arena_offset: usize,
+            uniform_bytes: usize,
+        }
+
+        struct PendingSkinSection {
+            section_index: usize,
+            used_gpu_skin_vf: bool,
+            base: PendingSkinDraw,
+            sun: Option<PendingSkinDraw>,
+        }
+
+        let mut pending: Vec<PendingSkinSection> = Vec::with_capacity(sections.len());
+
+        for input in sections {
+            let Some(sm3_data) = input.sm3_data else {
+                continue;
+            };
+            let Some(shader_map) = resolve_material_shader_map(&library.ref_cache, sm3_data) else {
+                continue;
+            };
+            let used_gpu_skin_vf = shader_map.mesh_shader_maps.iter().any(|m| {
+                m.vertex_factory_type == "FGPUSkinVertexFactory"
+                    || m.vertex_factory_type == "FGPUSkinMorphVertexFactory"
+            });
+            let unlit_plus_sun = !input.unlit
+                && matches!(input.pass, Sm3PassKind::Opaque | Sm3PassKind::Masked)
+                && select_basepass_ps_ref_for_vf(
+                    shader_map,
+                    Sm3VertexFactoryKind::GpuSkin,
+                    Sm3LightPolicy::NoLightMap,
+                )
+                .is_some()
+                && select_additive_sun_ps_ref_for_vf(
+                    shader_map,
+                    Sm3VertexFactoryKind::GpuSkin,
+                    ShadowMode::None,
+                    false,
+                )
+                .is_some();
+            let wanted_policy = if input.unlit || unlit_plus_sun {
+                Sm3LightPolicy::NoLightMap
+            } else {
+                Sm3LightPolicy::DirectionalLit
+            };
+            let Some((ps_ref, eff_policy)) = select_basepass_ps_ref_for_vf(
+                shader_map,
+                Sm3VertexFactoryKind::GpuSkin,
+                wanted_policy,
+            ) else {
+                continue;
+            };
+            let Ok((compiled_ps, _)) = library.get_or_compile_shader(&ps_ref.shader_id) else {
+                continue;
+            };
+            let Some((_, _, _, uniform_bytes)) = sm3_constants_layout(&compiled_ps) else {
+                continue;
+            };
+            if (uniform_bytes as u64) > max_uniform_binding_size {
+                continue;
+            }
+            let (arena_offset, next_arena) = if uniform_bytes > 0 {
+                let Some(off) = align_up(total_arena_bytes, min_align) else {
+                    continue;
+                };
+                let Some(span) = align_up(uniform_bytes, min_align) else {
+                    continue;
+                };
+                let Some(next) = off.checked_add(span) else {
+                    continue;
+                };
+                if (next as u64) > max_buffer_size {
+                    continue;
+                }
+                (off, next)
+            } else {
+                (0, total_arena_bytes)
+            };
+
+            let pkey = SkinnedPipelineKey {
+                shader_id: ps_ref.shader_id,
+                pass: input.pass,
+                mode: Sm3AdapterMode::from(eff_policy),
+                two_sided: input.two_sided,
+                target_format,
+            };
+            let pipe_opt = if let Some(cached) = pipe_cache.get(&pkey) {
+                cached.clone()
+            } else {
+                let built = build_skinned_sm3_pipeline_safe(
+                    device,
+                    globals_layout,
+                    pkey,
+                    &compiled_ps,
+                    depth_format,
+                    front_face,
+                )
+                .map(Arc::new);
+                if built.is_some() {
+                    unique_pipelines += 1;
+                }
+                pipe_cache.insert(pkey, built.clone());
+                built
+            };
+            let Some(compiled_pipe) = pipe_opt else {
+                continue;
+            };
+            let Some((sampler_group, viewport_rebind)) = build_sampler_bind_group_safe(
+                device,
+                &compiled_pipe.sampler_layout,
+                &compiled_ps,
+                &shader_map.uniform_expressions,
+                sm3_data,
+                input.fallback_diffuse_path,
+                fallbacks.white_linear,
+                fallbacks.white_linear,
+                fallbacks.white_linear,
+                fallbacks,
+                &fallback_cube_view,
+                &fallback_3d_view,
+                &mut resolve_cached_view,
+            ) else {
+                continue;
+            };
+            let batch_uniforms = Sm3BatchUniforms {
+                object_center_radius: input.object_center_radius,
+                ..Default::default()
+            };
+            let base_draw = PendingSkinDraw {
+                pipeline: compiled_pipe,
+                sampler_group,
+                viewport_rebind,
+                compiled_ps,
+                uniform_expressions: shader_map.uniform_expressions.clone(),
+                material_data: sm3_data.clone(),
+                batch_uniforms,
+                arena_offset,
+                uniform_bytes,
+            };
+
+            let mut sun_draw: Option<(PendingSkinDraw, usize)> = None;
+            if unlit_plus_sun
+                && let Some(sun_ref) = select_additive_sun_ps_ref_for_vf(
+                    shader_map,
+                    Sm3VertexFactoryKind::GpuSkin,
+                    ShadowMode::None,
+                    false,
+                )
+                && let Ok((sun_ps, _)) = library.get_or_compile_shader(&sun_ref.shader_id)
+                && let Some((_, _, _, sun_ub)) = sm3_constants_layout(&sun_ps)
+                && (sun_ub as u64) <= max_uniform_binding_size
+                && let Some((sun_off, sun_next)) = (if sun_ub > 0 {
+                    align_up(next_arena, min_align).and_then(|off| {
+                        align_up(sun_ub, min_align)
+                            .and_then(|span| off.checked_add(span))
+                            .filter(|&next| (next as u64) <= max_buffer_size)
+                            .map(|next| (off, next))
+                    })
+                } else {
+                    Some((0, next_arena))
+                })
+            {
+                let sun_key = SkinnedPipelineKey {
+                    shader_id: sun_ref.shader_id,
+                    pass: Sm3PassKind::AdditiveSun,
+                    mode: Sm3AdapterMode::AdditiveSunLight,
+                    two_sided: input.two_sided,
+                    target_format,
+                };
+                let sun_pipe_opt = if let Some(cached) = pipe_cache.get(&sun_key) {
+                    cached.clone()
+                } else {
+                    let built = build_skinned_sm3_pipeline_safe(
+                        device,
+                        globals_layout,
+                        sun_key,
+                        &sun_ps,
+                        depth_format,
+                        front_face,
+                    )
+                    .map(Arc::new);
+                    if built.is_some() {
+                        unique_pipelines += 1;
+                    }
+                    pipe_cache.insert(sun_key, built.clone());
+                    built
+                };
+                if let Some(sun_pipe) = sun_pipe_opt
+                    && let Some((sun_smp, sun_rebind)) = build_sampler_bind_group_safe(
+                        device,
+                        &sun_pipe.sampler_layout,
+                        &sun_ps,
+                        &shader_map.uniform_expressions,
+                        sm3_data,
+                        input.fallback_diffuse_path,
+                        fallbacks.white_linear,
+                        fallbacks.white_linear,
+                        fallbacks.white_linear,
+                        fallbacks,
+                        &fallback_cube_view,
+                        &fallback_3d_view,
+                        &mut resolve_cached_view,
+                    )
+                {
+                    sun_draw = Some((
+                        PendingSkinDraw {
+                            pipeline: sun_pipe,
+                            sampler_group: sun_smp,
+                            viewport_rebind: sun_rebind,
+                            compiled_ps: sun_ps,
+                            uniform_expressions: shader_map.uniform_expressions.clone(),
+                            material_data: sm3_data.clone(),
+                            batch_uniforms,
+                            arena_offset: sun_off,
+                            uniform_bytes: sun_ub,
+                        },
+                        sun_next,
+                    ));
+                }
+            }
+
+            if unlit_plus_sun && sun_draw.is_none() {
+                continue;
+            }
+            total_arena_bytes = sun_draw.as_ref().map_or(next_arena, |(_, n)| *n);
+            pending.push(PendingSkinSection {
+                section_index: input.section_index,
+                used_gpu_skin_vf,
+                base: base_draw,
+                sun: sun_draw.map(|(sd, _)| sd),
+            });
+        }
+
+        let uniform_arena =
+            if total_arena_bytes > 0 && (total_arena_bytes as u64) <= max_buffer_size {
+                let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+                let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("sm3 skinned constants arena"),
+                    size: total_arena_bytes as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                if block_on(scope.pop()).is_none() {
+                    Some(buf)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+        if total_arena_bytes > 0 && uniform_arena.is_none() {
+            total_arena_bytes = 0;
+            pending.clear();
+        }
+
+        let max_sec = sections
+            .iter()
+            .filter_map(|s| s.section_index.checked_add(1))
+            .max()
+            .unwrap_or(0);
+        let mut basepass_by_section: Vec<Option<Sm3DrawBinding>> =
+            (0..max_sec).map(|_| None).collect();
+        let mut additive_sun_by_section: Vec<Option<Sm3DrawBinding>> =
+            (0..max_sec).map(|_| None).collect();
+
+        let make_skin_binding = |item: PendingSkinDraw| -> Option<Sm3DrawBinding> {
+            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let uniform_group = if item.uniform_bytes > 0
+                && let Some(ref arena) = uniform_arena
+            {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("sm3 skinned ps constants"),
+                    layout: &item.pipeline.uniform_layout,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: arena,
+                            offset: item.arena_offset as u64,
+                            size: std::num::NonZeroU64::new(item.uniform_bytes as u64),
+                        }),
+                    }],
+                })
+            } else {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("sm3 skinned ps constants empty"),
+                    layout: &item.pipeline.uniform_layout,
+                    entries: &[],
+                })
+            };
+            if block_on(scope.pop()).is_some() {
+                return None;
+            }
+            Some(Sm3DrawBinding {
+                pipeline: item.pipeline,
+                uniform_group,
+                sampler_group: item.sampler_group,
+                viewport_rebind: item.viewport_rebind,
+                compiled_ps: item.compiled_ps,
+                uniform_expressions: item.uniform_expressions,
+                material_data: item.material_data,
+                batch_uniforms: item.batch_uniforms,
+                arena_offset: item.arena_offset,
+                uniform_bytes: item.uniform_bytes,
+            })
+        };
+
+        let mut final_bound_sections = 0usize;
+        let mut final_gpu_skin_vf_sections = 0usize;
+        let mut final_additive_sun_sections = 0usize;
+        for sec in pending {
+            if sec.section_index >= max_sec {
+                continue;
+            }
+            let Some(base_binding) = make_skin_binding(sec.base) else {
+                continue;
+            };
+            let sun_binding = match sec.sun {
+                Some(sun_item) => {
+                    let Some(built) = make_skin_binding(sun_item) else {
+                        // Atomic pair commit: never leave a skinned NoLightMap basepass without its AdditiveSun.
+                        continue;
+                    };
+                    Some(built)
+                }
+                None => None,
+            };
+            let has_sun = sun_binding.is_some();
+            basepass_by_section[sec.section_index] = Some(base_binding);
+            additive_sun_by_section[sec.section_index] = sun_binding;
+            final_bound_sections += 1;
+            if sec.used_gpu_skin_vf {
+                final_gpu_skin_vf_sections += 1;
+            }
+            if has_sun {
+                final_additive_sun_sections += 1;
+            }
+        }
+
+        let stats = Sm3SkinnedBindStats {
+            bound_sections: final_bound_sections,
+            total_sections: sections.len(),
+            gpu_skin_vf_sections: final_gpu_skin_vf_sections,
+            additive_sun_sections: final_additive_sun_sections,
+            unique_pipelines,
+            fallback_sections: sections.len().saturating_sub(final_bound_sections),
+        };
+
+        Self {
+            stats,
+            basepass_by_section,
+            additive_sun_by_section,
+            uniform_arena,
+            uniform_staging: vec![0u8; total_arena_bytes],
+            _fallback_cube_tex: fallback_cube_tex,
+            _fallback_3d_tex: fallback_3d_tex,
+        }
+    }
+
+    /// Updates all bound skinned SM3 pixel shader constant blocks for the current frame.
+    pub fn update_uniforms(&mut self, queue: &wgpu::Queue, frame: &Sm3FrameUniforms) {
+        let Some(ref arena) = self.uniform_arena else {
+            return;
+        };
+        for binding in self
+            .basepass_by_section
+            .iter()
+            .chain(self.additive_sun_by_section.iter())
+            .flatten()
+        {
+            if binding.uniform_bytes == 0 {
+                continue;
+            }
+            if let Some(end) = binding.arena_offset.checked_add(binding.uniform_bytes)
+                && end <= self.uniform_staging.len()
+            {
+                pack_sm3_constants(
+                    &binding.compiled_ps,
+                    &binding.uniform_expressions,
+                    &binding.material_data,
+                    frame,
+                    &binding.batch_uniforms,
+                    &mut self.uniform_staging[binding.arena_offset..end],
+                );
+            }
+        }
+        queue.write_buffer(arena, 0, &self.uniform_staging);
+    }
+
+    /// Rebinds `LightAttenuationTexture` / `SceneColorTexture` / `SceneDepthTexture` across
+    /// bound skinned SM3 stages on viewport allocation or resize.
+    pub fn rebind_viewport_targets(
+        &mut self,
+        device: &wgpu::Device,
+        views: &Sm3ViewportViews<'_>,
+        repeat_sampler: &wgpu::Sampler,
+        clamp_sampler: &wgpu::Sampler,
+    ) -> bool {
+        let patch = Sm3ViewportPatch {
+            light_attenuation: Some(views.light_attenuation),
+            scene_color: Some(views.scene_color),
+            scene_depth: Some(views.scene_depth),
+        };
+        let mut rebuilt: Vec<(bool, usize, wgpu::BindGroup)> = Vec::new();
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        for (is_sun, slice) in [
+            (false, self.basepass_by_section.as_slice()),
+            (true, self.additive_sun_by_section.as_slice()),
+        ] {
+            for (idx, maybe_binding) in slice.iter().enumerate() {
+                let Some(binding) = maybe_binding.as_ref() else {
+                    continue;
+                };
+                let Some(plan) = binding.viewport_rebind.as_ref() else {
+                    continue;
+                };
+                let group = rebuild_viewport_bind_group(
+                    device,
+                    &binding.pipeline.sampler_layout,
+                    plan,
+                    &patch,
+                    repeat_sampler,
+                    clamp_sampler,
+                );
+                rebuilt.push((is_sun, idx, group));
+            }
+        }
+        if let Some(e) = block_on(scope.pop()) {
+            eprintln!("sm3 skinned runtime: rebind_viewport_targets validation error: {e}");
+            return false;
+        }
+        for (is_sun, idx, group) in rebuilt {
+            let slot = if is_sun {
+                self.additive_sun_by_section.get_mut(idx)
+            } else {
+                self.basepass_by_section.get_mut(idx)
+            };
+            if let Some(Some(binding)) = slot {
+                binding.sampler_group = group;
+                if let Some(plan) = binding.viewport_rebind.as_mut() {
+                    plan.apply_patch(&patch);
+                }
+            }
+        }
+        true
+    }
+
+    /// Returns whether `section_index` is bound to a compiled SM3 shader.
+    pub fn has_section(&self, section_index: usize) -> bool {
+        self.basepass_by_section
+            .get(section_index)
+            .is_some_and(Option::is_some)
+    }
+
+    /// Draws `section_index` using its bound `FGPUSkinVertexFactory` SM3 BasePass (+ optional
+    /// AdditiveSun) onto `pass`. Returns `true` if drawn via SM3, or `false` if the caller should
+    /// fall back to Wave 8's skinned pipeline.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_section<'pass>(
+        &'pass self,
+        pass: &mut wgpu::RenderPass<'pass>,
+        section_index: usize,
+        globals_group: &'pass wgpu::BindGroup,
+        skinned_vertices: wgpu::BufferSlice<'pass>,
+        uv_vertices: wgpu::BufferSlice<'pass>,
+        indices: wgpu::BufferSlice<'pass>,
+        index_range: std::ops::Range<u32>,
+        sun_active: bool,
+    ) -> bool {
+        let Some(Some(base)) = self.basepass_by_section.get(section_index) else {
+            return false;
+        };
+        pass.set_pipeline(&base.pipeline.pipeline);
+        pass.set_bind_group(0, &base.uniform_group, &[]);
+        pass.set_bind_group(1, &base.sampler_group, &[]);
+        pass.set_bind_group(2, globals_group, &[]);
+        pass.set_vertex_buffer(0, skinned_vertices);
+        pass.set_vertex_buffer(1, uv_vertices);
+        pass.set_index_buffer(indices, wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(index_range.clone(), 0, 0..1);
+        if sun_active
+            && let Some(Some(sun)) = self.additive_sun_by_section.get(section_index)
+        {
+            pass.set_pipeline(&sun.pipeline.pipeline);
+            pass.set_bind_group(0, &sun.uniform_group, &[]);
+            pass.set_bind_group(1, &sun.sampler_group, &[]);
+            pass.draw_indexed(index_range, 0, 0..1);
+        }
+        true
     }
 }
 
@@ -2673,6 +5163,9 @@ mod tests {
         };
         let frame = Sm3FrameUniforms {
             view_proj: Mat4::IDENTITY,
+            inv_view_proj: Mat4::IDENTITY,
+            viewport_size: [1280, 720],
+            near_plane: crate::camera::NEAR,
             camera_pos: [10.0, 20.0, 30.0],
             sun_dir: [0.0, 0.0, 1.0],
             sun_color: [2.0, 1.8, 1.5],
@@ -2955,6 +5448,9 @@ mod tests {
                     [0.0, 0.0, 0.0, 1.0],
                 ],
             },
+            inv_view_proj: Mat4::IDENTITY,
+            viewport_size: [1280, 720],
+            near_plane: crate::camera::NEAR,
             camera_pos: [0.0; 3],
             sun_dir: [0.0, 0.0, 1.0],
             sun_color: [1.0; 3],
@@ -3103,6 +5599,8 @@ mod tests {
             grey_srgb: &v_white,
             white_linear: &v_white,
             light_attenuation: &v_white,
+            scene_color: &v_white,
+            scene_depth: &v_white,
             repeat_sampler: &smp_repeat,
             clamp_sampler: &smp_clamp,
         };
@@ -3146,7 +5644,7 @@ mod tests {
                 pipeline: pipe,
                 uniform_group,
                 sampler_group,
-                light_attenuation_rebind: rebind_plan,
+                viewport_rebind: rebind_plan,
                 compiled_ps: Arc::new(compiled_ps),
                 uniform_expressions: exprs.clone(),
                 material_data: mat.clone(),
@@ -3218,6 +5716,9 @@ mod tests {
         assert_eq!(total_bytes, 2 * 16 + 4 * 16);
         let mut frame = Sm3FrameUniforms {
             view_proj: Mat4::IDENTITY,
+            inv_view_proj: Mat4::IDENTITY,
+            viewport_size: [1280, 720],
+            near_plane: crate::camera::NEAR,
             camera_pos: [0.0; 3],
             sun_dir: [0.0, 0.0, 1.0],
             sun_color: [1.0; 3],
@@ -3262,5 +5763,903 @@ mod tests {
                 "expected {off_val:?} to evaluate false"
             );
         }
+    }
+
+    #[test]
+    fn terrain_vertex_factory_adapter_and_layer_wrapper_validate_on_headless_wgpu() {
+        let (device, _queue) = create_headless_device();
+        let compiled_ps = compile_sm3_to_wgsl(&build_synthetic_ps_bytecode()).unwrap();
+
+        let (wrapped_wgsl, weight_loc) =
+            wrap_terrain_layer_ps_wgsl(&compiled_ps).expect("terrain PS wrapper must succeed");
+        assert!(wrapped_wgsl.contains("_ow_layer_w"));
+        assert!(wrapped_wgsl.contains("clamp(inp._ow_layer_w, 0.0, 1.0)"));
+
+        let vs_wgsl = generate_terrain_adapter_vs_wgsl(
+            &compiled_ps,
+            Sm3AdapterMode::BasePassNoLm,
+            Some(weight_loc),
+        );
+        assert!(vs_wgsl.contains("out.o_layer_w = layer_w;"));
+
+        // Sanitize non-finite terrain globals cleanly without panicking.
+        let packed_nan = pack_terrain_sm3_globals(
+            &Mat4 {
+                cols: [[f32::NAN; 4]; 4],
+            },
+            [f32::INFINITY, 1.0, f32::NEG_INFINITY],
+            [0.0, f32::NAN, 1.0],
+            [f32::NAN, 2.0],
+            [f32::INFINITY, 0.5],
+            f32::NAN,
+            2,
+        );
+        for chunk in packed_nan.chunks_exact(4) {
+            let v = f32::from_le_bytes(chunk.try_into().unwrap());
+            assert!(v.is_finite(), "terrain globals must never emit non-finite float");
+        }
+
+        let terrain_globals_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("test terrain globals"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: std::num::NonZeroU64::new(TERRAIN_SM3_GLOBALS_BYTES),
+                    },
+                    count: None,
+                }],
+            });
+
+        for (mode, additive) in [
+            (Sm3AdapterMode::BasePassNoLm, false),
+            (Sm3AdapterMode::BasePassNoLm, true),
+            (Sm3AdapterMode::BasePassDirectionalLit, false),
+            (Sm3AdapterMode::AdditiveSunLight, true),
+        ] {
+            let key = TerrainPipelineKey {
+                shader_id: [0x11; 16],
+                mode,
+                additive_blend: additive,
+                target_format: SCENE_HDR_FORMAT,
+            };
+            assert!(
+                build_terrain_sm3_pipeline_safe(
+                    &device,
+                    &terrain_globals_layout,
+                    key,
+                    &compiled_ps,
+                    crate::terrain_draw::TERRAIN_VERTEX_BYTES as u64,
+                    wgpu::TextureFormat::Depth32Float,
+                    wgpu::FrontFace::Ccw,
+                )
+                .is_some(),
+                "terrain SM3 pipeline ({mode:?}, additive={additive}) must pass Naga/wgpu validation"
+            );
+        }
+
+        // Atomic fallback: broken WGSL fails validation safely and returns None.
+        let mut broken = compiled_ps.clone();
+        broken.wgsl = broken.wgsl.replace("oC0 = ", "UNDEFINED_VAR = ");
+        let bad_key = TerrainPipelineKey {
+            shader_id: [0x22; 16],
+            mode: Sm3AdapterMode::BasePassNoLm,
+            additive_blend: false,
+            target_format: SCENE_HDR_FORMAT,
+        };
+        assert!(
+            build_terrain_sm3_pipeline_safe(
+                &device,
+                &terrain_globals_layout,
+                bad_key,
+                &broken,
+                crate::terrain_draw::TERRAIN_VERTEX_BYTES as u64,
+                wgpu::TextureFormat::Depth32Float,
+                wgpu::FrontFace::Ccw,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn skinned_vertex_factory_adapter_and_pipeline_validate_on_headless_wgpu() {
+        let (device, _queue) = create_headless_device();
+        let globals_layout = make_test_globals_layout(&device);
+        let compiled_ps = compile_sm3_to_wgsl(&build_synthetic_ps_bytecode()).unwrap();
+
+        let vs = generate_skinned_adapter_vs_wgsl(&compiled_ps, Sm3AdapterMode::AdditiveSunLight);
+        assert!(vs.contains("@location(2) tangent: vec4<f32>"));
+        assert!(vs.contains("@location(3) uv0: vec2<f32>"));
+        assert!(vs.contains("@location(4) uv1: vec2<f32>"));
+
+        for (pass, mode) in [
+            (Sm3PassKind::Opaque, Sm3AdapterMode::BasePassNoLm),
+            (Sm3PassKind::Opaque, Sm3AdapterMode::BasePassDirectionalLit),
+            (Sm3PassKind::AdditiveSun, Sm3AdapterMode::AdditiveSunLight),
+            (Sm3PassKind::Translucent, Sm3AdapterMode::BasePassNoLm),
+        ] {
+            let key = SkinnedPipelineKey {
+                shader_id: [0x33; 16],
+                pass,
+                mode,
+                two_sided: false,
+                target_format: SCENE_HDR_FORMAT,
+            };
+            assert!(
+                build_skinned_sm3_pipeline_safe(
+                    &device,
+                    &globals_layout,
+                    key,
+                    &compiled_ps,
+                    wgpu::TextureFormat::Depth32Float,
+                    wgpu::FrontFace::Ccw,
+                )
+                .is_some(),
+                "skinned SM3 pipeline ({pass:?}, {mode:?}) must pass Naga/wgpu validation"
+            );
+        }
+
+        // Verify vertex factory selection across Local, Terrain, and GpuSkin (including Point/Spot).
+        let mk_ref = |ty: &str, id: u8| MaterialShaderRef {
+            shader_type: ty.into(),
+            shader_id: [id; 16],
+        };
+        let mm = MaterialShaderMapEntry {
+            base_material_id: [1; 16],
+            material_id: [2; 16],
+            friendly_name: "Synth_MultiVF".into(),
+            material_shaders: vec![],
+            mesh_shader_maps: vec![
+                crate::sm3_wgsl::MeshMaterialShaderMapEntry {
+                    vertex_factory_type: "FTerrainVertexFactory".into(),
+                    shaders: vec![
+                        mk_ref("TBasePassPixelShaderFNoLightMapPolicySkyLight", 10),
+                        mk_ref("TLightPixelShaderFDirectionalLightPolicyFNoStaticShadowingPolicy", 11),
+                        mk_ref("TLightPixelShaderFPointLightPolicyFNoStaticShadowingPolicy", 12),
+                    ],
+                },
+                crate::sm3_wgsl::MeshMaterialShaderMapEntry {
+                    vertex_factory_type: "FGPUSkinVertexFactory".into(),
+                    shaders: vec![
+                        mk_ref("TBasePassPixelShaderFNoLightMapPolicySkyLight", 20),
+                        mk_ref("TLightPixelShaderFDirectionalLightPolicyFNoStaticShadowingPolicy", 21),
+                        mk_ref("TLightPixelShaderFSpotLightPolicyFNoStaticShadowingPolicy", 22),
+                    ],
+                },
+            ],
+            static_params: Default::default(),
+            uniform_expressions: Default::default(),
+        };
+        assert_eq!(
+            select_basepass_ps_ref_for_vf(&mm, Sm3VertexFactoryKind::Terrain, Sm3LightPolicy::NoLightMap)
+                .unwrap()
+                .0
+                .shader_id,
+            [10; 16]
+        );
+        assert_eq!(
+            select_additive_sun_ps_ref_for_vf(&mm, Sm3VertexFactoryKind::Terrain, ShadowMode::None, false)
+                .unwrap()
+                .shader_id,
+            [11; 16]
+        );
+        assert_eq!(
+            select_point_light_ps_ref(&mm, Sm3VertexFactoryKind::Terrain)
+                .unwrap()
+                .shader_id,
+            [12; 16]
+        );
+        assert_eq!(
+            select_basepass_ps_ref_for_vf(&mm, Sm3VertexFactoryKind::GpuSkin, Sm3LightPolicy::NoLightMap)
+                .unwrap()
+                .0
+                .shader_id,
+            [20; 16]
+        );
+        assert_eq!(
+            select_additive_sun_ps_ref_for_vf(&mm, Sm3VertexFactoryKind::GpuSkin, ShadowMode::None, false)
+                .unwrap()
+                .shader_id,
+            [21; 16]
+        );
+        assert_eq!(
+            select_spot_light_ps_ref(&mm, Sm3VertexFactoryKind::GpuSkin)
+                .unwrap()
+                .shader_id,
+            [22; 16]
+        );
+    }
+
+    #[test]
+    fn dynamic_point_and_spot_lights_sanitization_and_cap_32() {
+        use crate::lighting::{DynamicLight, DynamicLightKind};
+
+        let mut lights: Vec<DynamicLight> = Vec::new();
+        for i in 0..40 {
+            lights.push(DynamicLight {
+                path: format!("Synth.Light_{i:02}"),
+                level: "Synth".into(),
+                kind: if i % 2 == 0 {
+                    DynamicLightKind::Point
+                } else {
+                    DynamicLightKind::Spot
+                },
+                position: [i as f32 * 2000.0, 0.0, 100.0],
+                direction: [0.0, 0.0, -1.0],
+                color: [1.0, 0.8, 0.5],
+                brightness: 2.0 + (i as f32) * 0.1,
+                radius: 400.0,
+                falloff_exponent: 2.0,
+                inner_cone_deg: 20.0,
+                outer_cone_deg: 45.0,
+                is_static_baked: false,
+            });
+        }
+        // Inject invalid NaN / Inf / zero-radius / negative-radius / negative-brightness /
+        // zero-spot-direction entries plus an equal-cone (`inner_cone_deg == outer_cone_deg`) spot.
+        lights.push(DynamicLight {
+            position: [f32::NAN, 0.0, 0.0],
+            ..lights[0].clone()
+        });
+        lights.push(DynamicLight {
+            radius: 0.0,
+            ..lights[0].clone()
+        });
+        lights.push(DynamicLight {
+            radius: -120.0,
+            ..lights[0].clone()
+        });
+        lights.push(DynamicLight {
+            brightness: -4.0,
+            ..lights[0].clone()
+        });
+        lights.push(DynamicLight {
+            kind: DynamicLightKind::Spot,
+            direction: [0.0, 0.0, 0.0],
+            ..lights[1].clone()
+        });
+        lights.push(DynamicLight {
+            kind: DynamicLightKind::Spot,
+            inner_cone_deg: 35.0,
+            outer_cone_deg: 35.0,
+            ..lights[1].clone()
+        });
+
+        let (bytes, active) = sanitize_and_pack_sm3_dynamic_lights(&lights, 64);
+        assert_eq!(active, SM3_MAX_DYNAMIC_LIGHTS);
+        assert_eq!(bytes.len(), crate::render::LIGHTS_BUFFER_BYTES as usize);
+        let packed_count = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
+        assert_eq!(packed_count, SM3_MAX_DYNAMIC_LIGHTS);
+
+        // Verify all packed light floats are finite.
+        for slot in 0..active {
+            let base = 16 + slot * 64;
+            for f_idx in 0..16 {
+                let f = f32::from_le_bytes(
+                    bytes[base + f_idx * 4..base + f_idx * 4 + 4]
+                        .try_into()
+                        .unwrap(),
+                );
+                assert!(f.is_finite(), "slot {slot} float {f_idx} must be finite");
+            }
+        }
+
+        // Focused small-slice test: verify negative-brightness, negative-radius, zero-radius,
+        // NaN-position, and zero-direction spot lights are rejected while an equal-cone
+        // (`inner_cone_deg == outer_cone_deg`) spot light is accepted with finite cone cosines.
+        let edge_lights = vec![
+            DynamicLight {
+                brightness: -2.5,
+                ..lights[0].clone()
+            },
+            DynamicLight {
+                radius: -50.0,
+                ..lights[0].clone()
+            },
+            DynamicLight {
+                radius: 0.0,
+                ..lights[0].clone()
+            },
+            DynamicLight {
+                position: [f32::INFINITY, 0.0, 0.0],
+                ..lights[0].clone()
+            },
+            DynamicLight {
+                kind: DynamicLightKind::Spot,
+                direction: [0.0, 0.0, 0.0],
+                ..lights[1].clone()
+            },
+            DynamicLight {
+                kind: DynamicLightKind::Spot,
+                position: [100.0, 200.0, 300.0],
+                direction: [0.0, 0.0, -1.0],
+                brightness: 3.0,
+                radius: 500.0,
+                inner_cone_deg: 30.0,
+                outer_cone_deg: 30.0,
+                ..lights[1].clone()
+            },
+        ];
+        let (edge_bytes, edge_active) = sanitize_and_pack_sm3_dynamic_lights(&edge_lights, 32);
+        assert_eq!(
+            edge_active, 1,
+            "only the valid equal-cone spot light should survive sanitization"
+        );
+        let base = 16;
+        let cos_outer = f32::from_le_bytes(edge_bytes[base + 11 * 4..base + 12 * 4].try_into().unwrap());
+        let cos_inner = f32::from_le_bytes(edge_bytes[base + 12 * 4..base + 13 * 4].try_into().unwrap());
+        assert!(cos_outer.is_finite() && cos_inner.is_finite());
+        assert!(
+            cos_inner >= cos_outer,
+            "equal-cone spot must keep cos_inner ({cos_inner}) >= cos_outer ({cos_outer})"
+        );
+    }
+
+    #[test]
+    fn scene_color_and_depth_copy_bindings_resize_and_screen_position_math() {
+        let (device, queue) = create_headless_device();
+        let globals_layout = make_test_globals_layout(&device);
+
+        // ScreenPositionScaleBias & MinZ_MaxZRatio math checks.
+        assert_eq!(
+            compute_screen_position_scale_bias(1280, 720),
+            [0.5, -0.5, 0.5, 0.5]
+        );
+        assert_eq!(
+            compute_screen_position_scale_bias(0, 0),
+            [0.5, -0.5, 0.5, 0.5]
+        );
+        let mz = compute_min_z_max_z_ratio(10.0);
+        assert!((mz[2] - 0.1).abs() < 1e-6 && mz[3] == 0.0);
+        let mz_nan = compute_min_z_max_z_ratio(f32::NAN);
+        assert!(mz_nan.iter().all(|v| v.is_finite()) && mz_nan[2] > 0.0);
+
+        // Translucent PS declaring SceneColorTexture + SceneDepthTexture + InvViewProjectionMatrix.
+        let mut trans_ps = compile_sm3_to_wgsl(&build_synthetic_ps_bytecode()).unwrap();
+        trans_ps.const_buffer_len = 8;
+        trans_ps.const_slots_used = vec![0, 1, 2, 3, 4, 5, 6, 7];
+        trans_ps.param_map = vec![
+            Sm3ParamBinding {
+                name: "SceneColorTexture".into(),
+                reg_set: Sm3ParamRegSet::Sampler,
+                base_index: 0,
+                num_registers: 1,
+            },
+            Sm3ParamBinding {
+                name: "SceneDepthTexture".into(),
+                reg_set: Sm3ParamRegSet::Sampler,
+                base_index: 1,
+                num_registers: 1,
+            },
+            Sm3ParamBinding {
+                name: "ScreenPositionScaleBias".into(),
+                reg_set: Sm3ParamRegSet::Float4,
+                base_index: 0,
+                num_registers: 1,
+            },
+            Sm3ParamBinding {
+                name: "MinZ_MaxZRatio".into(),
+                reg_set: Sm3ParamRegSet::Float4,
+                base_index: 1,
+                num_registers: 1,
+            },
+            Sm3ParamBinding {
+                name: "InvViewProjectionMatrix".into(),
+                reg_set: Sm3ParamRegSet::Float4,
+                base_index: 2,
+                num_registers: 4,
+            },
+        ];
+        assert!(ps_uses_scene_color(&trans_ps));
+        assert!(ps_uses_scene_depth(&trans_ps));
+        assert!(!is_runtime_compatible_ps_for_pass(&trans_ps, Sm3PassKind::Opaque));
+        assert!(is_runtime_compatible_ps_for_pass(&trans_ps, Sm3PassKind::Translucent));
+        assert!(is_runtime_compatible_ps_for_pass(&trans_ps, Sm3PassKind::Additive));
+
+        let sources = resolve_sampler_sources(
+            &trans_ps,
+            &Sm3UniformExpressionSet::default(),
+            &Sm3MaterialData::default(),
+            None,
+        );
+        assert_eq!(sources[0].2, Sm3SamplerSource::SceneColor);
+        assert_eq!(sources[1].2, Sm3SamplerSource::SceneDepth);
+
+        // Pack constants and verify ScreenPositionScaleBias + MinZ_MaxZRatio + InvViewProjectionMatrix.
+        let mut buf = vec![0u8; 8 * 16];
+        let frame = Sm3FrameUniforms {
+            view_proj: Mat4::IDENTITY,
+            inv_view_proj: Mat4::IDENTITY,
+            viewport_size: [1280, 720],
+            near_plane: 10.0,
+            camera_pos: [0.0; 3],
+            sun_dir: [0.0, 0.0, 1.0],
+            sun_color: [1.0; 3],
+            sky_upper: [0.5; 3],
+            sky_lower: [0.2; 3],
+            raw_sky_upper: [0.5; 3],
+            raw_sky_lower: [0.2; 3],
+            lightmap_tint: [1.0; 3],
+            tod_specular_tint: [1.0; 3],
+            sdf_shadow_params: [0.0; 3],
+            exposure: 1.0,
+            time_sec: 0.0,
+            receive_dynamic_shadows: false,
+            sky_time_of_day_override: None,
+            sky_brightness_override: None,
+            cloud_brightness_override: None,
+            cloud_cap_opacity_override: None,
+            sun_spot_brightness_override: None,
+        };
+        pack_sm3_constants(
+            &trans_ps,
+            &Sm3UniformExpressionSet::default(),
+            &Sm3MaterialData::default(),
+            &frame,
+            &Sm3BatchUniforms::default(),
+            &mut buf,
+        );
+        let read_v4 = |slot: usize| -> [f32; 4] {
+            let o = slot * 16;
+            [
+                f32::from_le_bytes(buf[o..o + 4].try_into().unwrap()),
+                f32::from_le_bytes(buf[o + 4..o + 8].try_into().unwrap()),
+                f32::from_le_bytes(buf[o + 8..o + 12].try_into().unwrap()),
+                f32::from_le_bytes(buf[o + 12..o + 16].try_into().unwrap()),
+            ]
+        };
+        assert_eq!(read_v4(0), [0.5, -0.5, 0.5, 0.5]);
+        assert!((read_v4(1)[2] - 0.1).abs() < 1e-6);
+        assert_eq!(read_v4(2), [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(read_v4(5), [0.0, 0.0, 0.0, 1.0]);
+
+        // Build pipeline & test viewport resize rebinding of SceneColorCopy + SceneDepthCopy!
+        let mut cache = Sm3PipelineCache::new();
+        let pipe = cache
+            .get_or_build(
+                &device,
+                &globals_layout,
+                Sm3PipelineKey {
+                    shader_id: [0xDD; 16],
+                    pass: Sm3PassKind::Translucent,
+                    mode: Sm3AdapterMode::BasePassNoLm,
+                    two_sided: false,
+                    mirrored: false,
+                    is_borealis: false,
+                    target_format: SCENE_HDR_FORMAT,
+                },
+                &trans_ps,
+                176,
+                16,
+                wgpu::TextureFormat::Depth32Float,
+                wgpu::FrontFace::Ccw,
+                wgpu::FrontFace::Cw,
+            )
+            .expect("translucent SceneColor/SceneDepth SM3 pipeline must compile");
+
+        let make_hdr_view = |w: u32, h: u32| -> (wgpu::Texture, wgpu::TextureView) {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("synth scene copy"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: SCENE_HDR_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&Default::default());
+            (tex, view)
+        };
+        let (_t0, v_init) = make_hdr_view(1, 1);
+        let (_t1, v_sc_64) = make_hdr_view(64, 64);
+        let (_t2, v_sd_64) = make_hdr_view(64, 64);
+        let (_t3, v_sc_128) = make_hdr_view(128, 72);
+        let (_t4, v_sd_128) = make_hdr_view(128, 72);
+        let smp_r = device.create_sampler(&Default::default());
+        let smp_c = device.create_sampler(&Default::default());
+        let (cube_t, cube_v) = create_fallback_cube_texture(&device, &queue);
+        let (t3d_t, t3d_v) = create_fallback_3d_texture(&device, &queue);
+        let fallbacks = Sm3FallbackViews {
+            grey_srgb: &v_init,
+            white_linear: &v_init,
+            light_attenuation: &v_init,
+            scene_color: &v_init,
+            scene_depth: &v_init,
+            repeat_sampler: &smp_r,
+            clamp_sampler: &smp_c,
+        };
+        let (sampler_group, plan) = build_sampler_bind_group_safe(
+            &device,
+            &pipe.sampler_layout,
+            &trans_ps,
+            &Sm3UniformExpressionSet::default(),
+            &Sm3MaterialData::default(),
+            None,
+            &v_init,
+            &v_init,
+            &v_init,
+            &fallbacks,
+            &cube_v,
+            &t3d_v,
+            &mut |_, _| None,
+        )
+        .expect("initial SceneColor/SceneDepth bind group must build");
+        assert!(plan.as_ref().is_some_and(|p| p.uses_scene_color && p.uses_scene_depth));
+
+        let ubuf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("synth trans uniform"),
+            size: (8 * 16) as u64,
+            usage: wgpu::BufferUsages::UNIFORM,
+            mapped_at_creation: false,
+        });
+        let uniform_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("synth trans ugroup"),
+            layout: &pipe.uniform_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: ubuf.as_entire_binding(),
+            }],
+        });
+        let mut scene = Sm3RuntimeScene {
+            stats: Sm3BindStats::default(),
+            basepass_by_batch: vec![Some(Sm3DrawBinding {
+                pipeline: pipe,
+                uniform_group,
+                sampler_group,
+                viewport_rebind: plan,
+                compiled_ps: Arc::new(trans_ps),
+                uniform_expressions: Default::default(),
+                material_data: Default::default(),
+                batch_uniforms: Default::default(),
+                arena_offset: 0,
+                uniform_bytes: 8 * 16,
+            })],
+            additive_sun_by_batch: vec![None],
+            uniform_arena: None,
+            uniform_staging: Vec::new(),
+            _fallback_cube_tex: cube_t,
+            _fallback_3d_tex: t3d_t,
+        };
+        assert_eq!(scene.scene_copy_binding_count(), 1);
+        assert!(scene.rebind_viewport_targets(
+            &device,
+            &Sm3ViewportViews {
+                light_attenuation: &v_init,
+                scene_color: &v_sc_64,
+                scene_depth: &v_sd_64,
+            },
+            &smp_r,
+            &smp_c,
+        ));
+        assert!(scene.rebind_viewport_targets(
+            &device,
+            &Sm3ViewportViews {
+                light_attenuation: &v_init,
+                scene_color: &v_sc_128,
+                scene_depth: &v_sd_128,
+            },
+            &smp_r,
+            &smp_c,
+        ));
+    }
+
+    #[test]
+    fn rebind_light_attenuation_preserves_distinct_scene_color_view() {
+        let (device, queue) = create_headless_device();
+        let globals_layout = make_test_globals_layout(&device);
+
+        // Synthetic translucent PS declaring BOTH `LightAttenuationTexture` (s0) and
+        // `SceneColorTexture` (s1).
+        let mut dual_ps = compile_sm3_to_wgsl(&build_synthetic_ps_bytecode()).unwrap();
+        dual_ps.param_map = vec![
+            Sm3ParamBinding {
+                name: "LightAttenuationTexture".into(),
+                reg_set: Sm3ParamRegSet::Sampler,
+                base_index: 0,
+                num_registers: 1,
+            },
+            Sm3ParamBinding {
+                name: "SceneColorTexture".into(),
+                reg_set: Sm3ParamRegSet::Sampler,
+                base_index: 1,
+                num_registers: 1,
+            },
+        ];
+
+        let mut cache = Sm3PipelineCache::new();
+        let pipe = cache
+            .get_or_build(
+                &device,
+                &globals_layout,
+                Sm3PipelineKey {
+                    shader_id: [0xEE; 16],
+                    pass: Sm3PassKind::Translucent,
+                    mode: Sm3AdapterMode::BasePassNoLm,
+                    two_sided: false,
+                    mirrored: false,
+                    is_borealis: false,
+                    target_format: SCENE_HDR_FORMAT,
+                },
+                &dual_ps,
+                176,
+                16,
+                wgpu::TextureFormat::Depth32Float,
+                wgpu::FrontFace::Ccw,
+                wgpu::FrontFace::Cw,
+            )
+            .expect("dual LA+SceneColor pipeline must compile");
+
+        let make_1x1_rgba8 = |rgba: [u8; 4]| -> (wgpu::Texture, wgpu::TextureView) {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("synth 1x1 rgba8"),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            queue.write_texture(
+                tex.as_image_copy(),
+                &rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(4),
+                    rows_per_image: Some(1),
+                },
+                wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+            );
+            let view = tex.create_view(&Default::default());
+            (tex, view)
+        };
+
+        let (_t_init, v_init) = make_1x1_rgba8([255, 255, 255, 255]);
+        let (_t_la_a, v_la_a) = make_1x1_rgba8([0, 255, 0, 255]);
+        let (_t_sc, v_sc) = make_1x1_rgba8([255, 128, 0, 255]);
+        let (_t_sd, v_sd) = make_1x1_rgba8([32, 64, 96, 255]);
+        let (_t_la_b, v_la_b) = make_1x1_rgba8([64, 0, 255, 255]);
+
+        let smp_r = device.create_sampler(&Default::default());
+        let smp_c = device.create_sampler(&Default::default());
+        let (cube_t, cube_v) = create_fallback_cube_texture(&device, &queue);
+        let (t3d_t, t3d_v) = create_fallback_3d_texture(&device, &queue);
+        let fallbacks = Sm3FallbackViews {
+            grey_srgb: &v_init,
+            white_linear: &v_init,
+            light_attenuation: &v_init,
+            scene_color: &v_init,
+            scene_depth: &v_init,
+            repeat_sampler: &smp_r,
+            clamp_sampler: &smp_c,
+        };
+        let (sampler_group, plan) = build_sampler_bind_group_safe(
+            &device,
+            &pipe.sampler_layout,
+            &dual_ps,
+            &Sm3UniformExpressionSet::default(),
+            &Sm3MaterialData::default(),
+            None,
+            &v_init,
+            &v_init,
+            &v_init,
+            &fallbacks,
+            &cube_v,
+            &t3d_v,
+            &mut |_, _| None,
+        )
+        .expect("initial dual LA+SceneColor bind group must build");
+        assert!(
+            plan.as_ref()
+                .is_some_and(|p| p.uses_light_attenuation && p.uses_scene_color)
+        );
+
+        let ubuf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("synth dual uniform"),
+            size: (dual_ps.const_buffer_len.max(1) * 16) as u64,
+            usage: wgpu::BufferUsages::UNIFORM,
+            mapped_at_creation: false,
+        });
+        let uniform_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("synth dual ugroup"),
+            layout: &pipe.uniform_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: ubuf.as_entire_binding(),
+            }],
+        });
+
+        let mut scene = Sm3RuntimeScene {
+            stats: Sm3BindStats::default(),
+            basepass_by_batch: vec![Some(Sm3DrawBinding {
+                pipeline: pipe.clone(),
+                uniform_group,
+                sampler_group,
+                viewport_rebind: plan,
+                compiled_ps: Arc::new(dual_ps),
+                uniform_expressions: Default::default(),
+                material_data: Default::default(),
+                batch_uniforms: Default::default(),
+                arena_offset: 0,
+                uniform_bytes: 0,
+            })],
+            additive_sun_by_batch: vec![None],
+            uniform_arena: None,
+            uniform_staging: Vec::new(),
+            _fallback_cube_tex: cube_t,
+            _fallback_3d_tex: t3d_t,
+        };
+
+        // Probe shader using the exact sampler bind group layout: outputs
+        // (LA.r, LA.g, SceneColor.r, SceneColor.g) to verify both views remain distinct on GPU.
+        let probe_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("sm3 dual viewport probe"),
+            source: wgpu::ShaderSource::Wgsl(
+                r#"
+@group(0) @binding(0) var t_la: texture_2d<f32>;
+@group(0) @binding(1) var s_la: sampler;
+@group(0) @binding(2) var t_sc: texture_2d<f32>;
+@group(0) @binding(3) var s_sc: sampler;
+
+@vertex fn vs(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    let x = select(-1.0, 3.0, vid == 1u);
+    let y = select(-1.0, 3.0, vid == 2u);
+    return vec4<f32>(x, y, 0.0, 1.0);
+}
+@fragment fn fs() -> @location(0) vec4<f32> {
+    let la = textureSampleLevel(t_la, s_la, vec2<f32>(0.5, 0.5), 0.0);
+    let sc = textureSampleLevel(t_sc, s_sc, vec2<f32>(0.5, 0.5), 0.0);
+    return vec4<f32>(la.r, la.g, sc.r, sc.g);
+}
+"#
+                .into(),
+            ),
+        });
+        let probe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("sm3 dual viewport probe layout"),
+            bind_group_layouts: &[Some(&pipe.sampler_layout)],
+            immediate_size: 0,
+        });
+        let probe_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("sm3 dual viewport probe pipe"),
+            layout: Some(&probe_layout),
+            vertex: wgpu::VertexState {
+                module: &probe_shader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &probe_shader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let out_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("sm3 dual probe out"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let out_view = out_tex.create_view(&Default::default());
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sm3 dual probe readback"),
+            size: 256,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let sample_probe = |bg: &wgpu::BindGroup| -> [u8; 4] {
+            let mut enc = device.create_command_encoder(&Default::default());
+            {
+                let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("sm3 dual probe pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &out_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                rp.set_pipeline(&probe_pipe);
+                rp.set_bind_group(0, bg, &[]);
+                rp.draw(0..3, 0..1);
+            }
+            enc.copy_texture_to_buffer(
+                out_tex.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &readback,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(256),
+                        rows_per_image: Some(1),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+            );
+            queue.submit(std::iter::once(enc.finish()));
+            let slice = readback.slice(..4);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx.send(res);
+            });
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            rx.recv().unwrap().unwrap();
+            let mapped = slice.get_mapped_range().unwrap();
+            let px = [mapped[0], mapped[1], mapped[2], mapped[3]];
+            drop(mapped);
+            readback.unmap();
+            px
+        };
+
+        // 1. Bind distinct LightAttenuation (0,255,0) and SceneColor (255,128,0).
+        assert!(scene.rebind_viewport_targets(
+            &device,
+            &Sm3ViewportViews {
+                light_attenuation: &v_la_a,
+                scene_color: &v_sc,
+                scene_depth: &v_sd,
+            },
+            &smp_r,
+            &smp_c,
+        ));
+        let px1 = sample_probe(&scene.basepass(0).unwrap().sampler_group);
+        assert_eq!(px1, [0, 255, 255, 128]);
+
+        // 2. Now call standalone `rebind_light_attenuation` with (64,0,255):
+        // LightAttenuation must update to (64,0) while SceneColor MUST remain (255,128)!
+        assert!(scene.rebind_light_attenuation(&device, &v_la_b, &smp_r, &smp_c));
+        let px2 = sample_probe(&scene.basepass(0).unwrap().sampler_group);
+        assert_eq!(
+            px2,
+            [64, 0, 255, 128],
+            "rebind_light_attenuation must preserve SceneColorTexture instead of aliasing it to LightAttenuationTexture"
+        );
     }
 }
