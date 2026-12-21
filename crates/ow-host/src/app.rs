@@ -36,7 +36,7 @@ use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
 use crate::gpu::{AdapterSummary, FrameOutcome, Gpu};
-use crate::loading_screen::{LoadingProgress, LoadingScreenRenderer};
+use crate::loading_screen::{LoadingFadeState, LoadingProgress, LoadingScreenRenderer};
 use crate::play::InputCollector;
 use crate::render::Drawer;
 use crate::sim::{HostCommand, Simulation};
@@ -310,6 +310,8 @@ pub trait StartupIntroHook {
     #[allow(clippy::too_many_arguments)]
     fn encode(
         &mut self,
+        instance: &wgpu::Instance,
+        adapter: &wgpu::Adapter,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
@@ -333,6 +335,19 @@ impl<S> PendingLoadingSession<S> {
     /// cleanly once completed or skipped.
     pub fn with_startup_intro(mut self, intro: Box<dyn StartupIntroHook>) -> Self {
         self.phase.startup_intro = Some(intro);
+        self
+    }
+
+    /// Enables a smooth loading screen fade-out of `fade_duration` after `shutoff_delay` once the
+    /// background loader finishes (after at least one loading frame has been presented), instead
+    /// of a single-frame hard cut (**UNVERIFIED** host presentation polish).
+    pub fn with_smooth_fade_out(mut self, shutoff_delay: Duration, fade_duration: Duration) -> Self {
+        if fade_duration > Duration::ZERO {
+            self.phase.fade_out = Some(LoadingFadeState::new(
+                shutoff_delay.as_secs_f32(),
+                fade_duration.as_secs_f32(),
+            ));
+        }
         self
     }
 
@@ -389,6 +404,7 @@ where
             driver: Box::new(driver),
             ready_flag,
             frames_presented: 0,
+            fade_out: None,
             worker: Some(worker),
             last_frame: None,
         },
@@ -555,6 +571,8 @@ struct LoadingPhase<S> {
     ready_flag: Arc<AtomicBool>,
     /// Count of loading/intro frames already presented on this window.
     frames_presented: u64,
+    /// Optional smooth fade-out state when transitioning from `LoadingScreenRenderer` to live play.
+    fade_out: Option<LoadingFadeState>,
     worker: Option<std::thread::JoinHandle<()>>,
     last_frame: Option<Instant>,
 }
@@ -570,10 +588,18 @@ impl<S> LoadingPhase<S> {
             .is_some_and(|intro| intro.is_active())
     }
 
-    /// True when the background loader has delivered its result and no active startup intro is
-    /// holding the transition, so the event loop should wake immediately with zero hold.
+    fn fade_out_in_progress(&self) -> bool {
+        self.frames_presented > 0
+            && self
+                .fade_out
+                .as_ref()
+                .is_some_and(|f| !f.is_finished())
+    }
+
+    /// True when the background loader has delivered its result and no active startup intro or
+    /// fade-out is holding the transition, so the event loop should wake immediately with zero hold.
     fn ready_for_immediate_transition(&self) -> bool {
-        self.is_ready() && !self.intro_active()
+        self.is_ready() && !self.intro_active() && !self.fade_out_in_progress()
     }
 
     fn join_worker(&mut self) {
@@ -1227,16 +1253,23 @@ impl<S: Simulation> App<S> {
         if let Some(loading) = self.loading.as_mut() {
             if loader_is_ready {
                 loading.ready_flag.store(true, Ordering::Release);
+                if loading.frames_presented > 0
+                    && !loading.intro_active()
+                    && let Some(fade) = loading.fade_out.as_mut()
+                    && !fade.is_active()
+                {
+                    fade.begin();
+                }
             }
             if let Some(intro) = loading.startup_intro.as_mut() {
                 intro.set_loader_ready(loader_is_ready);
             }
         }
-        let intro_active = self
+        let intro_or_fade_active = self
             .loading
             .as_ref()
-            .is_some_and(LoadingPhase::intro_active);
-        match decide_loading_frame_action(&check, intro_active) {
+            .is_some_and(|l| l.intro_active() || l.fade_out_in_progress());
+        match decide_loading_frame_action(&check, intro_or_fade_active) {
             LoadingFrameAction::Fail => {
                 let msg = match check {
                     LoadingCheck::Failed(msg) => msg,
@@ -1266,21 +1299,44 @@ impl<S: Simulation> App<S> {
         let LoadingPhase {
             renderer,
             startup_intro,
+            fade_out,
             ..
         } = loading;
+        let fade_alpha = if let Some(fade) = fade_out.as_mut() {
+            if fade.is_active() {
+                fade.advance(dt.as_secs_f32())
+            } else {
+                1.0
+            }
+        } else {
+            1.0
+        };
+        let gpu_instance = gpu.instance().clone();
+        let gpu_adapter = gpu.wgpu_adapter().clone();
         let rendered = gpu.render_with(&mut |device, queue, encoder, view, size| {
             let mut intro_rendered = false;
             let has_intro_hook = startup_intro.is_some();
             if let Some(intro) = startup_intro.as_mut()
                 && intro.is_active()
             {
-                intro_rendered = intro.encode(device, queue, encoder, view, size, dt, &progress)?;
+                intro_rendered = intro.encode(
+                    &gpu_instance,
+                    &gpu_adapter,
+                    device,
+                    queue,
+                    encoder,
+                    view,
+                    size,
+                    dt,
+                    &progress,
+                )?;
             }
             if !intro_rendered {
                 if !has_intro_hook
                     && let Some(loading_renderer) = renderer.as_mut()
                 {
-                    loading_renderer.encode(queue, encoder, view, size, dt, &progress);
+                    loading_renderer.set_fade_alpha(fade_alpha);
+                    loading_renderer.encode_with_device(device, queue, encoder, view, size, dt, &progress);
                 } else {
                     drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("loading matte black clear"),
@@ -1978,6 +2034,7 @@ mod tests {
             }),
             ready_flag: Arc::new(AtomicBool::new(false)),
             frames_presented: 0,
+            fade_out: None,
             worker: Some(worker),
             last_frame: None,
         };
@@ -2135,6 +2192,8 @@ mod tests {
             }
             fn encode(
                 &mut self,
+                _instance: &wgpu::Instance,
+                _adapter: &wgpu::Adapter,
                 _device: &wgpu::Device,
                 _queue: &wgpu::Queue,
                 _encoder: &mut wgpu::CommandEncoder,

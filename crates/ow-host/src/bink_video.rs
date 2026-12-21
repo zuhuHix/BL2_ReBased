@@ -32,9 +32,12 @@ use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
+use ow_assets::localization::{
+    IntFile, decode_int_text, find_localization_int_dir, strip_bl2_text_markup, unquote_int_value,
+};
 use ow_core::install;
 
-use crate::loading_screen::resolve_movies_dir;
+use crate::loading_screen::{resolve_all_movies_dirs, resolve_movies_dir};
 
 /// Environment variable allowing explicit override of the `ffmpeg` executable path
 /// (set to `"none"` or `"0"` to disable external decoding cleanly).
@@ -1258,6 +1261,212 @@ impl Drop for BinkVideoPlayer {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// One resolved timed subtitle cue (`start_sec <= t <= end_sec`) parsed from a Borderlands 2
+/// `WillowGame/Movies/<MovieStem>.txt` file (e.g. `MegaIntro.txt`, `Attract.txt`) and resolved
+/// through `WillowGame/Localization/INT/Subtitles.int`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimedMovieSubtitleCue {
+    pub start_sec: f32,
+    pub end_sec: f32,
+    pub key: String,
+    pub text: String,
+}
+
+/// Timed subtitle track for a Borderlands 2 `.bik` movie (`Movies/<Stem>.txt` -> `Subtitles.int`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TimedMovieSubtitles {
+    cues: Vec<TimedMovieSubtitleCue>,
+}
+
+impl TimedMovieSubtitles {
+    /// Parses a `Movies/<Stem>.txt` script (`format_ver` line followed by `start,end,Key` rows)
+    /// and resolves every key against `subtitles_int`'s `[Subtitles]` section.
+    pub fn parse(txt_content: &str, subtitles_int: Option<&IntFile>) -> Self {
+        let mut cues = Vec::new();
+        let mut saw_first = false;
+        for raw_line in txt_content.lines().take(2048) {
+            let line = raw_line.trim().trim_start_matches('\u{feff}').trim();
+            if line.is_empty()
+                || line.starts_with(';')
+                || line.starts_with('#')
+                || line.starts_with("//")
+            {
+                continue;
+            }
+            if !saw_first {
+                saw_first = true;
+                if line.bytes().all(|b| b.is_ascii_digit()) {
+                    continue;
+                }
+            }
+            let mut parts = line.splitn(3, ',');
+            let (Some(p0), Some(p1), Some(p2)) = (parts.next(), parts.next(), parts.next()) else {
+                continue;
+            };
+            let (Ok(start_sec), Ok(end_sec)) =
+                (p0.trim().parse::<f32>(), p1.trim().parse::<f32>())
+            else {
+                continue;
+            };
+            if !start_sec.is_finite()
+                || !end_sec.is_finite()
+                || start_sec < 0.0
+                || end_sec < 0.0
+                || (start_sec == 0.0 && end_sec == 0.0)
+            {
+                continue;
+            }
+            let key = p2.trim();
+            if key.is_empty() {
+                continue;
+            }
+            let resolved = subtitles_int
+                .and_then(|int_file| {
+                    int_file.get("Subtitles", key).or_else(|| {
+                        let k_lower = key.to_ascii_lowercase();
+                        int_file
+                            .sections()
+                            .find_map(|(_, kv)| kv.get(&k_lower).map(String::as_str))
+                    })
+                })
+                .map(|raw| {
+                    let clean = strip_bl2_text_markup(&unquote_int_value(raw));
+                    clean.split_whitespace().collect::<Vec<_>>().join(" ")
+                })
+                .filter(|s| !s.is_empty());
+            if let Some(text) = resolved {
+                cues.push(TimedMovieSubtitleCue {
+                    start_sec,
+                    end_sec: end_sec.max(start_sec),
+                    key: key.to_string(),
+                    text,
+                });
+            }
+        }
+        Self { cues }
+    }
+
+    /// Loads `Movies/<movie_stem>.txt` (base or DLC) and resolves its timed cues through
+    /// `WillowGame/Localization/INT/Subtitles.int`.
+    pub fn load_for_movie(install_root: &Path, movie_stem: &str) -> Option<Self> {
+        let trimmed = movie_stem.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let stem = trimmed
+            .strip_suffix(".bik")
+            .or_else(|| trimmed.strip_suffix(".BIK"))
+            .unwrap_or(trimmed);
+        let txt_name = format!("{stem}.txt");
+
+        let txt_path = resolve_all_movies_dirs(install_root)
+            .into_iter()
+            .find_map(|dir| {
+                install::resolve_child(&dir, &txt_name)
+                    .ok()
+                    .flatten()
+                    .filter(|p| p.is_file())
+            })?;
+        const MAX_MOVIE_SUBTITLE_TXT_BYTES: u64 = 512 * 1024;
+        let txt_bytes = read_file_bounded(&txt_path, MAX_MOVIE_SUBTITLE_TXT_BYTES)?;
+        let txt_content = decode_int_text(&txt_bytes);
+
+        let sub_int = load_subtitles_int_for_bink(install_root);
+        let parsed = Self::parse(&txt_content, sub_int.as_ref());
+        if parsed.cues.is_empty() {
+            None
+        } else {
+            Some(parsed)
+        }
+    }
+
+    /// Returns all resolved timed subtitle cues in script order.
+    pub fn cues(&self) -> &[TimedMovieSubtitleCue] {
+        &self.cues
+    }
+
+    /// Returns `true` if no timed subtitle cues were resolved.
+    pub fn is_empty(&self) -> bool {
+        self.cues.is_empty()
+    }
+
+    /// Returns the subtitle string active at `elapsed_sec` (`start_sec <= elapsed_sec <= end_sec`).
+    pub fn active_text(&self, elapsed_sec: f32) -> Option<&str> {
+        if !elapsed_sec.is_finite() || elapsed_sec < 0.0 {
+            return None;
+        }
+        self.cues
+            .iter()
+            .find(|c| elapsed_sec >= c.start_sec && elapsed_sec <= c.end_sec)
+            .map(|c| c.text.as_str())
+    }
+}
+
+/// Localized Bink skip prompt strings resolved at runtime from `WillowGame/Localization/INT/Subtitles.int`
+/// (`SkipMovie` and `SkipDisabledLoading`; zero verbatim game strings hardcoded in Rust).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BinkSkipLocalizedText {
+    pub skip_movie: String,
+    pub skip_disabled_loading: String,
+}
+
+impl BinkSkipLocalizedText {
+    /// Extracts `[Subtitles] SkipMovie` and `SkipDisabledLoading` from a parsed `Subtitles.int`.
+    pub fn from_int_file(int_file: &IntFile) -> Self {
+        let clean = |key: &str| -> String {
+            int_file
+                .get("Subtitles", key)
+                .map(|raw| {
+                    strip_bl2_text_markup(&unquote_int_value(raw))
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .unwrap_or_default()
+        };
+        Self {
+            skip_movie: clean("SkipMovie"),
+            skip_disabled_loading: clean("SkipDisabledLoading"),
+        }
+    }
+
+    /// Loads `SkipMovie` and `SkipDisabledLoading` from the installed `Subtitles.int`.
+    pub fn load_from_install(install_root: &Path) -> Self {
+        load_subtitles_int_for_bink(install_root)
+            .as_ref()
+            .map(Self::from_int_file)
+            .unwrap_or_default()
+    }
+}
+
+fn read_file_bounded(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    let file = File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > max_bytes {
+        return None;
+    }
+    let cap = usize::try_from(meta.len().min(max_bytes)).ok()?;
+    let mut buf = Vec::with_capacity(cap);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.is_empty() || (buf.len() as u64) > max_bytes {
+        return None;
+    }
+    Some(buf)
+}
+
+fn load_subtitles_int_for_bink(install_root: &Path) -> Option<IntFile> {
+    let int_dir = find_localization_int_dir(install_root).or_else(|| {
+        install::content_root(install_root)
+            .ok()
+            .and_then(|c| find_localization_int_dir(&c))
+    })?;
+    let sub_path = install::resolve_child(&int_dir, "Subtitles.int").ok()??;
+    let bytes = read_file_bounded(&sub_path, 4 * 1024 * 1024)?;
+    Some(IntFile::parse_bytes(&bytes))
 }
 
 /// Decodes a single RGBA8 frame at `seek_sec` seconds from a Bink 1 `.bik` file via a bounded

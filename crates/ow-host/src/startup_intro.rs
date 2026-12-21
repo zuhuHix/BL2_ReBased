@@ -1,34 +1,54 @@
-//! Owner: lane W6-1 / NEXT-1 (`lane/next-1-real-bik-movies-and-loading-screens`).
-//! Authentic Borderlands 2 startup intro sequence (`2K_logo.bik` -> `Gearbox_logo.bik` ->
-//! `NVidia.bik` -> optional skippable `Attract.bik` -> `Complete`) backed by real Bink 1 (`.bik`)
-//! streaming playback via [`crate::bink_video::BinkVideoPlayer`] and a clean fullscreen
-//! aspect-preserving `wgpu` video presentation pass ([`StartupIntroPass`]).
+//! Owner: lane W6-1 / NEXT-1 / LOADING-EXACT-1.
+//! Authentic Borderlands 2 `[FullScreenMovie]` startup intro sequence (`2K_logo.bik` ->
+//! `Gearbox_logo.bik` -> `Loading.bik` — driven by the install's shipped read-only
+//! `WillowGame/Config/DefaultEngine.ini`, NOT `NVidia.bik`), plus New Game `MegaIntro.bik` playback,
+//! localized `$WillowBody` Bink skip prompt (`BinkSkipDelay` / `BinkSkipTimeout` /
+//! `BinkSkipTextX` / `BinkSkipTextY` / `ConfirmSkipMovies`), and timed `Movies/*.txt` ->
+//! `Subtitles.int` subtitles, backed by real Bink 1 (`.bik`) streaming playback via
+//! [`crate::bink_video::BinkVideoPlayer`] and a fullscreen `wgpu` video presentation pass
+//! ([`StartupIntroPass`]).
 //!
 //! AI-assisted (Antigravity / Gemini 4 Neon).
 //!
 //! **Clean-room & Verification Status (`AGENTS.md` rules 1, 7, 10, 11):**
-//! - **Observed read-only from installed Borderlands 2 `WillowGame/Movies/`:**
+//! - **Observed read-only from installed Borderlands 2 `WillowGame/Config/DefaultEngine.ini`:**
+//!   - `[FullScreenMovie]`: `+StartupMovies=2K_logo`, `+StartupMovies=Gearbox_logo`,
+//!     `+StartupMovies=Loading`; `+SkippableMovies=2K_logo,Gearbox_logo,NVidia,Attract,MegaIntro`;
+//!     `+ConfirmSkipMovies=MegaIntro`; `BinkSkipTimeout=5.0`, `BinkSkipDelay=0.5`,
+//!     `BinkSkipTextX=0.6`, `BinkSkipTextY=0.8`.
+//! - **Observed read-only from installed Borderlands 2 `WillowGame/Movies/` & `Subtitles.int`:**
 //!   - `2K_logo.bik` (`BIKi`, `1280x720`, 164 frames @ 29.997 fps, stereo audio)
 //!   - `Gearbox_logo.bik` (`BIKi`, `1280x720`, 164 frames @ 29.68 fps, stereo audio)
-//!   - `NVidia.bik` (`BIKi`, `1280x720`, 200 frames @ 30.0 fps)
-//!   - `Attract.bik` (`BIKi`, `1280x720`, 5460 frames @ 29.97 fps) + `Attract.txt`
 //!   - `Loading.bik` (`BIKi`, `1280x720`, 70 frames @ 29.97 fps)
+//!   - `MegaIntro.bik` + `MegaIntro.txt` (timed subtitle cues resolved from `Subtitles.int`)
+//!   - `Attract.bik` + `Attract.txt` (timed subtitle cues resolved from `Subtitles.int`)
+//!   - `Subtitles.int` `[Subtitles]`: `SkipMovie`, `SkipDisabledLoading`.
+//! - **UNVERIFIED in the running game:** the exact font size / outline stroke of the skip prompt
+//!   and timed movie subtitles in `StartupIntroPass` are host calibrations until confirmed in a
+//!   live `Borderlands2.exe` session.
 //! - **Zero fake procedural splash cards:** if local `ffmpeg` is absent or a stage's Bink 1 `.bik`
 //!   file is missing, that stage skips cleanly (`Complete`) instead of showing fake placeholder
 //!   splash cards or blocky 5x7 text overlays.
-//! - Zero Gearbox/2K assets, video frames, or third-party binaries are embedded in this repository.
+//! - Zero Gearbox/2K assets, video frames, verbatim game strings, or third-party binaries are
+//!   embedded in this repository.
 
 use std::fs::File;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
+use ow_assets::localization::decode_int_text;
 use ow_core::install;
 
 use crate::bink_video::{
-    BinkVideoOptions, BinkVideoPlayer, find_ffmpeg_executable, resolve_bink1_movie,
+    BinkSkipLocalizedText, BinkVideoOptions, BinkVideoPlayer, TimedMovieSubtitles,
+    find_ffmpeg_executable, resolve_bink1_movie,
 };
-use crate::loading_screen::resolve_movies_dir;
+use crate::loading_screen::{
+    Bl2FontFamily, OVERLAY_CANVAS_H, OVERLAY_CANVAS_W, OverlayCanvas, load_bl2_font_family,
+    resolve_movies_dir, wrap_text_lines,
+};
 
 /// Minimum valid Bink 1 (`BIK*`) / Bink 2 (`KB2*`) header bytes required to inspect resolution,
 /// frame count, and frame rate.
@@ -37,10 +57,14 @@ const BINK_HEADER_MIN_BYTES: usize = 36;
 /// Safety cap on pushed RGBA8 video frame dimensions (`4096x4096` upper guard).
 const MAX_VIDEO_DIM: u32 = 4096;
 
-/// Uniform buffer size in bytes (`3 x vec4<f32>` = 48 bytes).
-const INTRO_UNIFORMS_BYTES: u64 = 48;
+/// Safety cap on INI config file reads (2 MiB).
+const MAX_INI_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
-/// Clean fullscreen letterboxed/pillarboxed video presentation WGSL shader.
+/// Uniform buffer size in bytes (`4 x vec4<f32>` = 64 bytes).
+const INTRO_UNIFORMS_BYTES: u64 = 64;
+
+/// Clean fullscreen letterboxed/pillarboxed video presentation WGSL shader with optional
+/// `$WillowBody` skip prompt & timed subtitle overlay (`overlay_tex`).
 ///
 /// Renders ONLY real decoded video frames aspect-preserving (`contain`) on pure matte black —
 /// zero fake procedural splash cards, zero sunburst stand-ins, and exact IEC 61966-2-1 sRGB
@@ -49,15 +73,18 @@ const STARTUP_INTRO_SHADER: &str = r#"
 struct IntroUniforms {
     // x = stage_time_sec, y = stage_progress (0..1), z = stage_id, w = fade (0..1)
     stage_info: vec4<f32>,
-    // x = srgb_target (1.0 if sRGB else 0.0), y = vp_aspect (w/h), z = has_video (0/1), w = height_px
+    // x = srgb_target (1.0 if sRGB else 0.0), y = vp_aspect (w/h), z = has_video (0/1), w = has_overlay (0/1)
     flags: vec4<f32>,
     // xy = video_rect_min_uv, zw = video_rect_max_uv (contain letterbox/pillarbox bounds in screen UV)
     video_rect: vec4<f32>,
+    // xy = overlay_rect_min_uv, zw = overlay_rect_max_uv (16:9 contain bounds matching video)
+    overlay_rect: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: IntroUniforms;
 @group(0) @binding(1) var video_tex: texture_2d<f32>;
 @group(0) @binding(2) var video_sampler: sampler;
+@group(0) @binding(3) var overlay_tex: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -95,7 +122,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let has_video = clamp(u.flags.z, 0.0, 1.0);
     let fade = clamp(u.stage_info.w, 0.0, 1.0);
 
-    var color = video_sample.rgb * inside_video * has_video * fade;
+    var color = video_sample.rgb * inside_video * has_video;
+
+    let ov_span = max(u.overlay_rect.zw - u.overlay_rect.xy, vec2<f32>(0.0001));
+    let ov_local_uv = (in.uv - u.overlay_rect.xy) / ov_span;
+    let ov_clamped = clamp(ov_local_uv, vec2<f32>(0.0), vec2<f32>(1.0));
+    let ov_inside = step(0.0, ov_local_uv.x)
+        * step(ov_local_uv.x, 1.0)
+        * step(0.0, ov_local_uv.y)
+        * step(ov_local_uv.y, 1.0);
+    let ov_sample = textureSample(overlay_tex, video_sampler, ov_clamped);
+    let ov_alpha = clamp(ov_sample.a * ov_inside * u.flags.w, 0.0, 1.0);
+    color = mix(color, ov_sample.rgb, ov_alpha) * fade;
 
     // Encode linear -> sRGB only on linear targets (`Rgba8Unorm`); sRGB targets encode automatically.
     if (u.flags.x < 0.5) {
@@ -110,30 +148,449 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
-/// Ordered stages of Borderlands 2's authentic startup intro sequence.
+// ------------------------------------------------------------------------------------------------
+// `[FullScreenMovie]` INI Config Parser (`DefaultEngine.ini` + optional `WillowEngine.ini`)
+// ------------------------------------------------------------------------------------------------
+
+/// Parsed `[FullScreenMovie]` settings from `WillowGame/Config/DefaultEngine.ini` (with optional
+/// user `WillowEngine.ini` overrides).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FullScreenMovieConfig {
+    /// Ordered startup movie stems (`+StartupMovies`, e.g. `["2K_logo", "Gearbox_logo", "Loading"]`;
+    /// note: real Borderlands 2 does NOT include `NVidia`!).
+    pub startup_movies: Vec<String>,
+    /// Movie stems that allow skipping (`+SkippableMovies`).
+    pub skippable_movies: Vec<String>,
+    /// Movie stems that require confirmation on first key press before skipping (`+ConfirmSkipMovies`,
+    /// e.g. `["MegaIntro"]`).
+    pub confirm_skip_movies: Vec<String>,
+    /// Seconds at the start of a movie during which skip input is ignored (`BinkSkipDelay`, default `0.5`).
+    pub bink_skip_delay: f32,
+    /// Seconds the localized skip prompt stays visible before auto-hiding (`BinkSkipTimeout`, default `5.0`).
+    pub bink_skip_timeout: f32,
+    /// Normalized horizontal screen position (`0..1`) of the skip prompt (`BinkSkipTextX`, default `0.6`).
+    pub bink_skip_text_x: f32,
+    /// Normalized vertical screen position (`0..1`) of the skip prompt (`BinkSkipTextY`, default `0.8`).
+    pub bink_skip_text_y: f32,
+}
+
+impl Default for FullScreenMovieConfig {
+    fn default() -> Self {
+        Self {
+            startup_movies: vec![
+                "2K_logo".to_string(),
+                "Gearbox_logo".to_string(),
+                "Loading".to_string(),
+            ],
+            skippable_movies: vec![
+                "2K_logo".to_string(),
+                "Gearbox_logo".to_string(),
+                "NVidia".to_string(),
+                "Attract".to_string(),
+                "MegaIntro".to_string(),
+            ],
+            confirm_skip_movies: vec!["MegaIntro".to_string()],
+            bink_skip_delay: 0.5,
+            bink_skip_timeout: 5.0,
+            bink_skip_text_x: 0.6,
+            bink_skip_text_y: 0.8,
+        }
+    }
+}
+
+fn apply_full_screen_movie_ini(cfg: &mut FullScreenMovieConfig, text: &str, reset_arrays_on_first_hit: bool) {
+    let mut in_section = false;
+    let mut cleared_startup = false;
+    let mut cleared_skippable = false;
+    let mut cleared_confirm = false;
+
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim().trim_start_matches('\u{feff}').trim();
+        if trimmed.is_empty() || trimmed.starts_with(';') || trimmed.starts_with('#') || trimmed.starts_with("//") {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            let section = trimmed[1..trimmed.len() - 1].trim();
+            in_section = section.eq_ignore_ascii_case("FullScreenMovie");
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        let Some((raw_key, raw_val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key_trimmed = raw_key.trim();
+        let val = raw_val
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_matches('"')
+            .trim();
+        if key_trimmed.is_empty() {
+            continue;
+        }
+        let first_ch = key_trimmed.chars().next().unwrap_or('\0');
+        let (op, key_name) = match first_ch {
+            '+' | '-' | '.' | '!' => (Some(first_ch), key_trimmed[1..].trim()),
+            _ => (None, key_trimmed),
+        };
+        let key_lower = key_name.to_ascii_lowercase();
+
+        let update_list = |list: &mut Vec<String>, cleared_flag: &mut bool| {
+            if op == Some('!') || (op.is_none() && !*cleared_flag && reset_arrays_on_first_hit) {
+                list.clear();
+                *cleared_flag = true;
+            }
+            if op == Some('!') {
+                return;
+            }
+            if reset_arrays_on_first_hit && !*cleared_flag && matches!(op, Some('+') | Some('.')) {
+                list.clear();
+                *cleared_flag = true;
+            }
+            if val.is_empty() {
+                return;
+            }
+            match op {
+                Some('-') => {
+                    list.retain(|entry| !entry.eq_ignore_ascii_case(val));
+                }
+                Some('+') | Some('.') | None => {
+                    if !list.iter().any(|entry| entry.eq_ignore_ascii_case(val)) {
+                        list.push(val.to_string());
+                    }
+                }
+                _ => {}
+            }
+        };
+
+        match key_lower.as_str() {
+            "startupmovies" => update_list(&mut cfg.startup_movies, &mut cleared_startup),
+            "skippablemovies" => update_list(&mut cfg.skippable_movies, &mut cleared_skippable),
+            "confirmskipmovies" => update_list(&mut cfg.confirm_skip_movies, &mut cleared_confirm),
+            "binkskipdelay" => {
+                if let Ok(v) = val.parse::<f32>()
+                    && v.is_finite()
+                    && v >= 0.0
+                {
+                    cfg.bink_skip_delay = v.min(30.0);
+                }
+            }
+            "binkskiptimeout" => {
+                if let Ok(v) = val.parse::<f32>()
+                    && v.is_finite()
+                    && v >= 0.1
+                {
+                    cfg.bink_skip_timeout = v.min(60.0);
+                }
+            }
+            "binkskiptextx" => {
+                if let Ok(v) = val.parse::<f32>()
+                    && v.is_finite()
+                {
+                    cfg.bink_skip_text_x = v.clamp(0.0, 0.95);
+                }
+            }
+            "binkskiptexty" => {
+                if let Ok(v) = val.parse::<f32>()
+                    && v.is_finite()
+                {
+                    cfg.bink_skip_text_y = v.clamp(0.0, 0.95);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl FullScreenMovieConfig {
+    /// Parses `[FullScreenMovie]` from `DefaultEngine.ini` text and optionally overlays user
+    /// `WillowEngine.ini` overrides (`+` adds, `-` removes, `!` clears, bare key replaces).
+    pub fn parse_ini(default_engine_ini: &str, user_willow_engine_ini: Option<&str>) -> Self {
+        let mut cfg = Self::default();
+        apply_full_screen_movie_ini(&mut cfg, default_engine_ini, true);
+        if let Some(user_ini) = user_willow_engine_ini {
+            apply_full_screen_movie_ini(&mut cfg, user_ini, false);
+        }
+        cfg
+    }
+
+    /// Loads `[FullScreenMovie]` from the install's shipped, read-only, size-capped
+    /// `<install_root>/WillowGame/Config/DefaultEngine.ini` (`steamassets/` fallback on Aspyr
+    /// layout). Does NOT read player config folders (`NATIVE_LOGIN_URL_CONFIG_INPUT.md` / `#537`).
+    pub fn load_from_install(install_root: &Path) -> Self {
+        let read_rel = |rel: &str| -> Option<String> {
+            let path = install::resolve(install_root, rel).ok().flatten()?;
+            let file = File::open(&path).ok()?;
+            let meta = file.metadata().ok()?;
+            if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_INI_FILE_BYTES {
+                return None;
+            }
+            let cap = usize::try_from(meta.len().min(MAX_INI_FILE_BYTES)).ok()?;
+            let mut bytes = Vec::with_capacity(cap);
+            file.take(MAX_INI_FILE_BYTES.saturating_add(1))
+                .read_to_end(&mut bytes)
+                .ok()?;
+            if bytes.is_empty() || (bytes.len() as u64) > MAX_INI_FILE_BYTES {
+                return None;
+            }
+            Some(decode_int_text(&bytes))
+        };
+
+        let default_ini = read_rel("WillowGame/Config/DefaultEngine.ini")
+            .or_else(|| read_rel("steamassets/WillowGame/Config/DefaultEngine.ini"));
+
+        match default_ini {
+            Some(def) => Self::parse_ini(&def, None),
+            None => Self::default(),
+        }
+    }
+
+    /// Returns the one-shot startup logo movie stems before the trailing looping loading movie
+    /// (`["2K_logo", "Gearbox_logo"]` in stock Borderlands 2 — per `DefaultEngine.ini`, the last
+    /// entry in `StartupMovies` is the generic looping loading movie `"Loading"`).
+    pub fn startup_intro_stems(&self) -> &[String] {
+        if let Some(last) = self.startup_movies.last()
+            && last.eq_ignore_ascii_case("Loading")
+        {
+            return &self.startup_movies[..self.startup_movies.len() - 1];
+        }
+        &self.startup_movies
+    }
+
+    /// Returns the looping loading movie stem from `StartupMovies` (e.g. `Some("Loading")`).
+    pub fn loading_movie_stem(&self) -> Option<&str> {
+        self.startup_movies
+            .last()
+            .filter(|s| s.eq_ignore_ascii_case("Loading"))
+            .map(String::as_str)
+    }
+
+    /// Returns `true` when `movie_stem` is listed in `+SkippableMovies`.
+    pub fn is_skippable(&self, movie_stem: &str) -> bool {
+        self.skippable_movies
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(movie_stem))
+    }
+
+    /// Returns `true` when `movie_stem` is listed in `+ConfirmSkipMovies` (e.g. `MegaIntro`).
+    pub fn requires_confirm_skip(&self, movie_stem: &str) -> bool {
+        self.confirm_skip_movies
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(movie_stem))
+    }
+}
+
+/// Kind of player input received during a `.bik` movie for skip handling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkipInputKind {
+    /// Explicit Escape / cancel / confirm-skip key press.
+    Escape,
+    /// Any other key press or mouse click (shows the localized skip prompt or confirms skip).
+    OtherKeyOrClick,
+}
+
+/// Result of feeding a skip input into [`BinkSkipPromptState`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SkipInputOutcome {
+    /// Ignored because `movie_elapsed_sec < BinkSkipDelay` (`0.5 s`).
+    IgnoredDelay,
+    /// Displays the localized `Subtitles.int` `SkipMovie` prompt at `(BinkSkipTextX, BinkSkipTextY)`
+    /// for `BinkSkipTimeout` (`5.0 s`).
+    ShowPrompt(String),
+    /// Displays the localized `Subtitles.int` `SkipDisabledLoading` prompt (unskippable or still loading).
+    ShowDisabledLoading(String),
+    /// Confirmed skip — caller should advance past the active movie cleanly!
+    SkipMovie,
+}
+
+/// Authentic Borderlands 2 Bink skip prompt state machine (`BinkSkipDelay`, `BinkSkipTimeout`,
+/// `SkippableMovies`, `ConfirmSkipMovies`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BinkSkipPromptState {
+    movie_elapsed_sec: f32,
+    prompt_remaining_sec: f32,
+    prompt_text: Option<String>,
+    awaiting_confirm: bool,
+}
+
+impl Default for BinkSkipPromptState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BinkSkipPromptState {
+    pub const fn new() -> Self {
+        Self {
+            movie_elapsed_sec: 0.0,
+            prompt_remaining_sec: 0.0,
+            prompt_text: None,
+            awaiting_confirm: false,
+        }
+    }
+
+    pub fn reset_for_new_movie(&mut self) {
+        self.movie_elapsed_sec = 0.0;
+        self.prompt_remaining_sec = 0.0;
+        self.prompt_text = None;
+        self.awaiting_confirm = false;
+    }
+
+    pub const fn movie_elapsed_sec(&self) -> f32 {
+        self.movie_elapsed_sec
+    }
+
+    pub const fn prompt_remaining_sec(&self) -> f32 {
+        self.prompt_remaining_sec
+    }
+
+    pub fn active_prompt(&self) -> Option<&str> {
+        if self.prompt_remaining_sec > 0.0 {
+            self.prompt_text.as_deref().filter(|s| !s.is_empty())
+        } else {
+            None
+        }
+    }
+
+    pub const fn is_prompt_visible(&self) -> bool {
+        self.prompt_remaining_sec > 0.0 && self.prompt_text.is_some()
+    }
+
+    pub fn tick(&mut self, dt_sec: f32) {
+        if !dt_sec.is_finite() || dt_sec <= 0.0 {
+            return;
+        }
+        let step = dt_sec.min(60.0);
+        self.movie_elapsed_sec += step;
+        if self.prompt_remaining_sec > 0.0 {
+            self.prompt_remaining_sec = (self.prompt_remaining_sec - step).max(0.0);
+            if self.prompt_remaining_sec <= 0.0 {
+                self.prompt_text = None;
+                self.awaiting_confirm = false;
+            }
+        }
+    }
+
+    /// Processes a player key/click during movie playback honoring `BinkSkipDelay`,
+    /// `BinkSkipTimeout`, `SkippableMovies`, and `ConfirmSkipMovies`.
+    pub fn on_input(
+        &mut self,
+        kind: SkipInputKind,
+        movie_stem: &str,
+        can_skip_now: bool,
+        cfg: &FullScreenMovieConfig,
+        localized: &BinkSkipLocalizedText,
+    ) -> SkipInputOutcome {
+        if self.movie_elapsed_sec < cfg.bink_skip_delay {
+            return SkipInputOutcome::IgnoredDelay;
+        }
+        let skippable = cfg.is_skippable(movie_stem);
+        if !skippable || !can_skip_now {
+            let text = localized.skip_disabled_loading.clone();
+            self.prompt_remaining_sec = cfg.bink_skip_timeout;
+            self.prompt_text = if text.is_empty() { None } else { Some(text.clone()) };
+            self.awaiting_confirm = false;
+            return SkipInputOutcome::ShowDisabledLoading(text);
+        }
+
+        let has_skip_prompt_text = !localized.skip_movie.trim().is_empty();
+        let needs_confirm = cfg.requires_confirm_skip(movie_stem);
+        if needs_confirm {
+            if kind == SkipInputKind::Escape
+                && ((self.awaiting_confirm && self.prompt_remaining_sec > 0.0) || !has_skip_prompt_text)
+            {
+                self.prompt_remaining_sec = 0.0;
+                self.prompt_text = None;
+                self.awaiting_confirm = false;
+                return SkipInputOutcome::SkipMovie;
+            }
+            let text = localized.skip_movie.clone();
+            if has_skip_prompt_text {
+                self.prompt_remaining_sec = cfg.bink_skip_timeout;
+                self.prompt_text = Some(text.clone());
+                self.awaiting_confirm = true;
+            } else {
+                // Never arm an invisible confirmation state when no localized prompt string exists.
+                self.prompt_remaining_sec = 0.0;
+                self.prompt_text = None;
+                self.awaiting_confirm = false;
+            }
+            return SkipInputOutcome::ShowPrompt(text);
+        }
+
+        // Standard skippable movie (`2K_logo`, `Gearbox_logo`, `Attract`):
+        // Escape skips cleanly; any other key/click shows the localized `SkipMovie` prompt first
+        // (or skips cleanly when no localized prompt text is available, avoiding an invisible hold).
+        if kind == SkipInputKind::Escape
+            || !has_skip_prompt_text
+            || (self.awaiting_confirm && self.prompt_remaining_sec > 0.0)
+        {
+            self.prompt_remaining_sec = 0.0;
+            self.prompt_text = None;
+            self.awaiting_confirm = false;
+            return SkipInputOutcome::SkipMovie;
+        }
+        let text = localized.skip_movie.clone();
+        self.prompt_remaining_sec = cfg.bink_skip_timeout;
+        self.prompt_text = Some(text.clone());
+        self.awaiting_confirm = true;
+        SkipInputOutcome::ShowPrompt(text)
+    }
+}
+
+/// Ordered stages of Borderlands 2's authentic startup & New Game movie sequences.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IntroStage {
     /// Publisher logo (`2K_logo.bik`).
     PublisherLogo,
     /// Developer logo (`Gearbox_logo.bik`).
     DeveloperLogo,
-    /// Partner logo (`NVidia.bik`).
+    /// Partner logo (`NVidia.bik`, ONLY when explicitly enabled in user `WillowEngine.ini`).
     NvidiaLogo,
     /// Optional skippable opening intro (`Attract.bik`).
     AttractMovie,
-    /// Intro finished; host proceeds to the loading screen / main menu / gameplay.
+    /// New Game opening cutscene (`MegaIntro.bik` + `MegaIntro.txt` timed subtitles).
+    MegaIntro,
+    /// Intro finished; host proceeds to the loading screen / `UI_Frontend_Legal` / gameplay.
     Complete,
 }
 
 impl IntroStage {
-    /// Numeric shader identifier (`0.0`, `1.0`, `2.0`, `3.0`, `4.0`).
+    /// Numeric shader identifier (`0.0..=5.0`).
     const fn shader_id(self) -> f32 {
         match self {
             Self::PublisherLogo => 0.0,
             Self::DeveloperLogo => 1.0,
             Self::NvidiaLogo => 2.0,
             Self::AttractMovie => 3.0,
-            Self::Complete => 4.0,
+            Self::MegaIntro => 4.0,
+            Self::Complete => 5.0,
+        }
+    }
+
+    /// Maps a `[FullScreenMovie]` INI stem (case-insensitive) to an [`IntroStage`].
+    pub fn from_movie_stem(stem: &str) -> Option<Self> {
+        let raw = stem.trim();
+        let trimmed = if raw.len() > 4 && raw[raw.len() - 4..].eq_ignore_ascii_case(".bik") {
+            &raw[..raw.len() - 4]
+        } else {
+            raw
+        };
+        if trimmed.eq_ignore_ascii_case("2K_logo") {
+            Some(Self::PublisherLogo)
+        } else if trimmed.eq_ignore_ascii_case("Gearbox_logo") {
+            Some(Self::DeveloperLogo)
+        } else if trimmed.eq_ignore_ascii_case("NVidia") {
+            Some(Self::NvidiaLogo)
+        } else if trimmed.eq_ignore_ascii_case("Attract") {
+            Some(Self::AttractMovie)
+        } else if trimmed.eq_ignore_ascii_case("MegaIntro") {
+            Some(Self::MegaIntro)
+        } else {
+            None
         }
     }
 
@@ -144,6 +601,7 @@ impl IntroStage {
             Self::DeveloperLogo => Some("Gearbox_logo"),
             Self::NvidiaLogo => Some("NVidia"),
             Self::AttractMovie => Some("Attract"),
+            Self::MegaIntro => Some("MegaIntro"),
             Self::Complete => None,
         }
     }
@@ -156,6 +614,7 @@ impl IntroStage {
             Self::DeveloperLogo => &["Gearbox_logo.bik", "Gearbox_logo_4K.bik"],
             Self::NvidiaLogo => &["NVidia.bik", "NVidia_4K.bik"],
             Self::AttractMovie => &["Attract.bik", "Attract_4K.bik"],
+            Self::MegaIntro => &["MegaIntro.bik", "MegaIntro_4K.bik"],
             Self::Complete => &[],
         }
     }
@@ -249,16 +708,26 @@ pub struct DiscoveredStartupMovies {
     pub developer_logo: Option<DiscoveredIntroMovie>,
     pub nvidia_logo: Option<DiscoveredIntroMovie>,
     pub attract_movie: Option<DiscoveredIntroMovie>,
+    pub mega_intro: Option<DiscoveredIntroMovie>,
     pub loading_movie: Option<PathBuf>,
+    pub full_screen_movie_config: FullScreenMovieConfig,
+    pub skip_text: BinkSkipLocalizedText,
 }
 
 impl DiscoveredStartupMovies {
-    /// Dynamically scans `<install_root>/WillowGame/Movies` (Windows or Aspyr Linux lowercase
-    /// layout, or a direct `Movies` directory) for Borderlands 2 Bink 1 (`.bik`) startup movies.
+    /// Dynamically scans `<install_root>/WillowGame/Movies`, `WillowGame/Config/DefaultEngine.ini`
+    /// (+ optional `WillowEngine.ini`), and `Subtitles.int` for Borderlands 2 Bink 1 (`.bik`)
+    /// startup movies (strictly preferring Bink 1 `.bik` over `*_4K.bik`).
     /// Never panics on missing folders or partial installs.
     pub fn discover(install_root_or_movies: &Path) -> Self {
+        let full_screen_movie_config = FullScreenMovieConfig::load_from_install(install_root_or_movies);
+        let skip_text = BinkSkipLocalizedText::load_from_install(install_root_or_movies);
         let Some(movies_dir) = resolve_movies_dir(install_root_or_movies) else {
-            return Self::default();
+            return Self {
+                full_screen_movie_config,
+                skip_text,
+                ..Self::default()
+            };
         };
 
         let find_stage = |stage: IntroStage, sub_txt: Option<&str>| -> Option<DiscoveredIntroMovie> {
@@ -288,7 +757,12 @@ impl DiscoveredStartupMovies {
         let developer_logo = find_stage(IntroStage::DeveloperLogo, None);
         let nvidia_logo = find_stage(IntroStage::NvidiaLogo, None);
         let attract_movie = find_stage(IntroStage::AttractMovie, Some("Attract.txt"));
-        let loading_movie = resolve_bink1_movie(&movies_dir, "Loading");
+        let mega_intro = find_stage(IntroStage::MegaIntro, Some("MegaIntro.txt"));
+        let loading_stem = full_screen_movie_config
+            .loading_movie_stem()
+            .unwrap_or("Loading");
+        let loading_movie = resolve_bink1_movie(&movies_dir, loading_stem)
+            .or_else(|| resolve_bink1_movie(&movies_dir, "Loading"));
 
         Self {
             movies_dir: Some(movies_dir),
@@ -296,7 +770,10 @@ impl DiscoveredStartupMovies {
             developer_logo,
             nvidia_logo,
             attract_movie,
+            mega_intro,
             loading_movie,
+            full_screen_movie_config,
+            skip_text,
         }
     }
 
@@ -307,18 +784,22 @@ impl DiscoveredStartupMovies {
             IntroStage::DeveloperLogo => self.developer_logo.as_ref(),
             IntroStage::NvidiaLogo => self.nvidia_logo.as_ref(),
             IntroStage::AttractMovie => self.attract_movie.as_ref(),
+            IntroStage::MegaIntro => self.mega_intro.as_ref(),
             IntroStage::Complete => None,
         }
     }
 }
 
-/// Configuration controlling Borderlands 2 startup intro playback.
+/// Configuration controlling Borderlands 2 startup & New Game movie playback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StartupIntroConfig {
-    /// Skips all startup intro stages immediately when `true`.
+    /// Skips all startup intro stages immediately when `true` (`--skip-intro` / `-nostartupmovies`).
     pub skip_intro: bool,
-    /// Plays the optional skippable opening `Attract.bik` stage after `NVidia.bik`.
+    /// Plays the optional skippable opening `Attract.bik` stage after the `[FullScreenMovie]` logos.
     pub play_attract: bool,
+    /// Plays ONLY `MegaIntro.bik` (with `MegaIntro.txt` timed subtitles and `ConfirmSkipMovies`
+    /// confirmation prompt) for New Game transitions into `Glacial_P`.
+    pub play_mega_intro: bool,
     /// Instant-boot fast path: bypasses startup logos straight into menu/gameplay when `true`.
     pub instant_boot: bool,
     /// Plays decoded `.bik` audio tracks alongside video when an OS audio device is available.
@@ -332,11 +813,13 @@ impl Default for StartupIntroConfig {
 }
 
 impl StartupIntroConfig {
-    /// Standard authentic startup sequence: `2K_logo.bik` -> `Gearbox_logo.bik` -> `NVidia.bik` -> `Complete`.
+    /// Authentic `[FullScreenMovie]` boot sequence from `DefaultEngine.ini` (`2K_logo.bik` ->
+    /// `Gearbox_logo.bik` -> `Complete`; NO `NVidia.bik` unless explicitly enabled in `WillowEngine.ini`).
     pub const fn standard() -> Self {
         Self {
             skip_intro: false,
             play_attract: false,
+            play_mega_intro: false,
             instant_boot: false,
             enable_audio: true,
         }
@@ -347,6 +830,19 @@ impl StartupIntroConfig {
         Self {
             skip_intro: false,
             play_attract: true,
+            play_mega_intro: false,
+            instant_boot: false,
+            enable_audio: true,
+        }
+    }
+
+    /// New Game opening sequence playing `MegaIntro.bik` (+ `MegaIntro.txt` subtitles,
+    /// `ConfirmSkipMovies` skip confirmation).
+    pub const fn mega_intro() -> Self {
+        Self {
+            skip_intro: false,
+            play_attract: false,
+            play_mega_intro: true,
             instant_boot: false,
             enable_audio: true,
         }
@@ -357,16 +853,18 @@ impl StartupIntroConfig {
         Self {
             skip_intro: false,
             play_attract: false,
+            play_mega_intro: false,
             instant_boot: true,
             enable_audio: false,
         }
     }
 
-    /// Explicit user skip configuration.
+    /// Explicit user skip configuration (`--skip-intro` / `-nostartupmovies`).
     pub const fn skipped() -> Self {
         Self {
             skip_intro: true,
             play_attract: false,
+            play_mega_intro: false,
             instant_boot: false,
             enable_audio: false,
         }
@@ -378,17 +876,24 @@ impl StartupIntroConfig {
     }
 }
 
-/// Mutable state machine driving real Borderlands 2 Bink 1 startup movie playback
-/// (`2K_logo.bik` -> `Gearbox_logo.bik` -> `NVidia.bik` -> optional `Attract.bik` -> `Complete`).
+/// Mutable state machine driving real Borderlands 2 Bink 1 startup & New Game movie playback
+/// driven by `[FullScreenMovie]` in `DefaultEngine.ini` (`2K_logo.bik` -> `Gearbox_logo.bik` ->
+/// `Complete`, or `MegaIntro.bik` on New Game), with localized `BinkSkipDelay`/`BinkSkipTimeout`
+/// skip prompts and timed `Movies/*.txt` -> `Subtitles.int` subtitles.
 ///
 /// When `ffmpeg` is missing or a stage's `.bik` file is unavailable, that stage skips cleanly
 /// without ever showing fake placeholder splash cards.
 pub struct StartupIntroState {
     config: StartupIntroConfig,
     discovered: DiscoveredStartupMovies,
+    install_root: Option<PathBuf>,
+    stage_queue: Vec<IntroStage>,
+    stage_cursor: usize,
     stage: IntroStage,
     stage_elapsed_sec: f32,
     total_elapsed_sec: f32,
+    skip_prompt: BinkSkipPromptState,
+    active_subtitles: Option<TimedMovieSubtitles>,
     auto_bink_playback: bool,
     active_player: Option<BinkVideoPlayer>,
     last_player_frame_index: Option<u64>,
@@ -405,8 +910,10 @@ impl std::fmt::Debug for StartupIntroState {
         f.debug_struct("StartupIntroState")
             .field("config", &self.config)
             .field("stage", &self.stage)
+            .field("stage_queue", &self.stage_queue)
             .field("stage_elapsed_sec", &self.stage_elapsed_sec)
             .field("total_elapsed_sec", &self.total_elapsed_sec)
+            .field("skip_prompt", &self.skip_prompt)
             .field("has_active_player", &self.active_player.is_some())
             .field("has_video_frame", &self.has_video_frame)
             .field("frame_size", &(self.frame_width, self.frame_height))
@@ -414,21 +921,47 @@ impl std::fmt::Debug for StartupIntroState {
     }
 }
 
+fn build_stage_queue(
+    config: StartupIntroConfig,
+    fsm: &FullScreenMovieConfig,
+) -> Vec<IntroStage> {
+    if config.should_bypass() {
+        return Vec::new();
+    }
+    if config.play_mega_intro {
+        return vec![IntroStage::MegaIntro];
+    }
+    let mut stages = Vec::new();
+    for stem in fsm.startup_intro_stems() {
+        if let Some(st) = IntroStage::from_movie_stem(stem)
+            && !stages.contains(&st)
+        {
+            stages.push(st);
+        }
+    }
+    if config.play_attract && !stages.contains(&IntroStage::AttractMovie) {
+        stages.push(IntroStage::AttractMovie);
+    }
+    stages
+}
+
 impl StartupIntroState {
     /// Creates a manual-frame startup intro state machine from `config` and `discovered` (does not
     /// spawn `ffmpeg` automatically; intended for unit tests pushing explicit video frames).
     pub fn new(config: StartupIntroConfig, discovered: DiscoveredStartupMovies) -> Self {
-        let initial_stage = if config.should_bypass() {
-            IntroStage::Complete
-        } else {
-            IntroStage::PublisherLogo
-        };
+        let stage_queue = build_stage_queue(config, &discovered.full_screen_movie_config);
+        let initial_stage = stage_queue.first().copied().unwrap_or(IntroStage::Complete);
         Self {
             config,
             discovered,
+            install_root: None,
+            stage_queue,
+            stage_cursor: 0,
             stage: initial_stage,
             stage_elapsed_sec: 0.0,
             total_elapsed_sec: 0.0,
+            skip_prompt: BinkSkipPromptState::new(),
+            active_subtitles: None,
             auto_bink_playback: false,
             active_player: None,
             last_player_frame_index: None,
@@ -440,14 +973,15 @@ impl StartupIntroState {
         }
     }
 
-    /// Discovers installed Bink 1 startup movies under `install_root` and starts live
-    /// [`BinkVideoPlayer`] playback for the first available stage.
+    /// Discovers installed Bink 1 startup movies and `[FullScreenMovie]` INI settings under
+    /// `install_root` and starts live [`BinkVideoPlayer`] playback for the first available stage.
     ///
     /// If `ffmpeg` is missing or no playable Bink 1 startup movie exists, transitions immediately
     /// to [`IntroStage::Complete`] (zero fake splash cards!).
     pub fn from_install(config: StartupIntroConfig, install_root: &Path) -> Self {
         let discovered = DiscoveredStartupMovies::discover(install_root);
         let mut state = Self::new(config, discovered);
+        state.install_root = Some(install_root.to_path_buf());
         state.auto_bink_playback = true;
         if state.stage != IntroStage::Complete {
             if find_ffmpeg_executable().is_none() {
@@ -462,6 +996,63 @@ impl StartupIntroState {
     /// Returns the active [`IntroStage`].
     pub const fn active_stage(&self) -> IntroStage {
         self.stage
+    }
+
+    /// Returns the planned stage sequence built from `[FullScreenMovie]`.
+    pub fn planned_stages(&self) -> &[IntroStage] {
+        &self.stage_queue
+    }
+
+    /// Returns the parsed `[FullScreenMovie]` configuration.
+    pub const fn full_screen_movie_config(&self) -> &FullScreenMovieConfig {
+        &self.discovered.full_screen_movie_config
+    }
+
+    /// Returns the active Bink skip prompt state machine.
+    pub const fn skip_prompt_state(&self) -> &BinkSkipPromptState {
+        &self.skip_prompt
+    }
+
+    /// Returns the localized skip prompt text currently visible on screen, if any.
+    pub fn active_skip_prompt(&self) -> Option<&str> {
+        self.skip_prompt.active_prompt()
+    }
+
+    /// Returns the active timed subtitle line for the current playback timestamp, if any.
+    pub fn active_subtitle(&self) -> Option<&str> {
+        let t = self
+            .active_player
+            .as_ref()
+            .map(|p| p.elapsed_sec() as f32)
+            .filter(|t| t.is_finite() && *t > 0.0)
+            .unwrap_or(self.stage_elapsed_sec);
+        self.active_subtitles.as_ref()?.active_text(t)
+    }
+
+    /// Sets an explicit timed subtitle track for the current stage (useful for deterministic tests).
+    pub fn set_timed_subtitles(&mut self, subtitles: Option<TimedMovieSubtitles>) {
+        self.active_subtitles = subtitles;
+    }
+
+    /// Handles a player key/click input during active movie playback, enforcing `BinkSkipDelay`,
+    /// `BinkSkipTimeout`, `SkippableMovies`, and `ConfirmSkipMovies` (`MegaIntro`).
+    /// Advances past the current movie cleanly when [`SkipInputOutcome::SkipMovie`] is triggered.
+    pub fn handle_skip_input(&mut self, kind: SkipInputKind, can_skip_now: bool) -> SkipInputOutcome {
+        if self.stage == IntroStage::Complete {
+            return SkipInputOutcome::SkipMovie;
+        }
+        let stem = self.stage.movie_stem().unwrap_or("");
+        let outcome = self.skip_prompt.on_input(
+            kind,
+            stem,
+            can_skip_now,
+            &self.discovered.full_screen_movie_config,
+            &self.discovered.skip_text,
+        );
+        if outcome == SkipInputOutcome::SkipMovie {
+            self.advance_stage();
+        }
+        outcome
     }
 
     /// Returns `true` once the startup intro sequence has reached [`IntroStage::Complete`].
@@ -568,6 +1159,7 @@ impl StartupIntroState {
         };
         self.stage_elapsed_sec += step;
         self.total_elapsed_sec += step;
+        self.skip_prompt.tick(step);
 
         if self.active_player.is_some() {
             let polled = if let Some(ref mut player) = self.active_player {
@@ -622,7 +1214,10 @@ impl StartupIntroState {
     pub fn skip_all(&mut self) {
         self.stop_active_player();
         self.stage = IntroStage::Complete;
+        self.stage_cursor = self.stage_queue.len();
         self.stage_elapsed_sec = 0.0;
+        self.skip_prompt.reset_for_new_movie();
+        self.active_subtitles = None;
         self.clear_video_frame();
     }
 
@@ -689,30 +1284,36 @@ impl StartupIntroState {
         self.last_player_frame_index = None;
     }
 
-    fn next_stage(&self, current: IntroStage) -> IntroStage {
-        match current {
-            IntroStage::PublisherLogo => IntroStage::DeveloperLogo,
-            IntroStage::DeveloperLogo => IntroStage::NvidiaLogo,
-            IntroStage::NvidiaLogo => {
-                if self.config.play_attract {
-                    IntroStage::AttractMovie
-                } else {
-                    IntroStage::Complete
-                }
-            }
-            IntroStage::AttractMovie | IntroStage::Complete => IntroStage::Complete,
-        }
+    fn next_stage(&mut self) -> IntroStage {
+        self.stage_cursor = self.stage_cursor.saturating_add(1);
+        self.stage_queue
+            .get(self.stage_cursor)
+            .copied()
+            .unwrap_or(IntroStage::Complete)
+    }
+
+    fn load_subtitles_for_stage(&mut self, stage: IntroStage) {
+        self.active_subtitles = None;
+        let Some(root) = self.install_root.as_deref() else {
+            return;
+        };
+        let Some(stem) = stage.movie_stem() else {
+            return;
+        };
+        self.active_subtitles = TimedMovieSubtitles::load_for_movie(root, stem);
     }
 
     fn start_or_skip_current_stage(&mut self) {
         self.stop_active_player();
         self.clear_video_frame();
         self.stage_elapsed_sec = 0.0;
+        self.skip_prompt.reset_for_new_movie();
+        self.active_subtitles = None;
 
         while self.stage != IntroStage::Complete {
             let Some(movie) = self.discovered.movie_for_stage(self.stage).cloned() else {
                 // Missing `.bik` for this stage -> skip straight to the next stage (zero fake cards).
-                self.stage = self.next_stage(self.stage);
+                self.stage = self.next_stage();
                 continue;
             };
             let opts = BinkVideoOptions {
@@ -724,6 +1325,7 @@ impl StartupIntroState {
             match BinkVideoPlayer::open(&movie.path, opts) {
                 Ok(player) => {
                     self.active_player = Some(player);
+                    self.load_subtitles_for_stage(self.stage);
                     return;
                 }
                 Err(err) => {
@@ -732,7 +1334,7 @@ impl StartupIntroState {
                         self.stage,
                         movie.path.display()
                     );
-                    self.stage = self.next_stage(self.stage);
+                    self.stage = self.next_stage();
                 }
             }
         }
@@ -740,8 +1342,10 @@ impl StartupIntroState {
 
     fn advance_stage(&mut self) {
         self.stop_active_player();
-        self.stage = self.next_stage(self.stage);
+        self.stage = self.next_stage();
         self.stage_elapsed_sec = 0.0;
+        self.skip_prompt.reset_for_new_movie();
+        self.active_subtitles = None;
         self.clear_video_frame();
         if self.auto_bink_playback && self.stage != IntroStage::Complete {
             self.start_or_skip_current_stage();
@@ -779,8 +1383,18 @@ pub fn compute_video_contain_uv_rect(viewport: (u32, u32), video_size: (u32, u32
     }
 }
 
-/// Self-contained `wgpu` video presentation pass for real Borderlands 2 startup `.bik` movies
-/// supporting both `Rgba8UnormSrgb` and `Rgba8Unorm` targets with zero per-frame `BindGroup` churn.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct IntroOverlayKey {
+    skip_prompt: String,
+    subtitle: String,
+    skip_x_permille: i32,
+    skip_y_permille: i32,
+    has_fonts: bool,
+}
+
+/// Self-contained `wgpu` video presentation pass for real Borderlands 2 startup & New Game `.bik`
+/// movies supporting both `Rgba8UnormSrgb` and `Rgba8Unorm` targets with zero per-frame `BindGroup`
+/// churn, plus `$WillowBody` skip prompt & timed subtitle overlay.
 pub struct StartupIntroPass {
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
@@ -788,6 +1402,12 @@ pub struct StartupIntroPass {
     sampler: wgpu::Sampler,
     _fallback_tex: wgpu::Texture,
     fallback_view: wgpu::TextureView,
+    overlay_tex: wgpu::Texture,
+    overlay_view: wgpu::TextureView,
+    overlay_canvas: OverlayCanvas,
+    last_overlay_key: IntroOverlayKey,
+    overlay_has_content: bool,
+    bl2_fonts: Option<Arc<Bl2FontFamily>>,
     video_tex: Option<wgpu::Texture>,
     video_size: (u32, u32),
     uploaded_generation: u64,
@@ -832,6 +1452,16 @@ impl StartupIntroPass {
                     binding: 2,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
                     count: None,
                 },
             ],
@@ -901,12 +1531,28 @@ impl StartupIntroPass {
             view_formats: &[],
         });
         let fallback_view = fallback_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let overlay_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("startup intro bl2 skip and subtitle overlay"),
+            size: wgpu::Extent3d {
+                width: OVERLAY_CANVAS_W,
+                height: OVERLAY_CANVAS_H,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let overlay_view = overlay_tex.create_view(&wgpu::TextureViewDescriptor::default());
         let bind_group = Self::create_bind_group(
             device,
             &bind_group_layout,
             &uniforms,
             &fallback_view,
             &sampler,
+            &overlay_view,
         );
 
         Self {
@@ -916,6 +1562,12 @@ impl StartupIntroPass {
             sampler,
             _fallback_tex: fallback_tex,
             fallback_view,
+            overlay_tex,
+            overlay_view,
+            overlay_canvas: OverlayCanvas::new(OVERLAY_CANVAS_W, OVERLAY_CANVAS_H),
+            last_overlay_key: IntroOverlayKey::default(),
+            overlay_has_content: false,
+            bl2_fonts: None,
             video_tex: None,
             video_size: (0, 0),
             uploaded_generation: 0,
@@ -926,12 +1578,23 @@ impl StartupIntroPass {
         }
     }
 
+    /// Loads real BL2 `$WillowBody` font from `Startup.upk` for crisp skip prompts & subtitles.
+    pub fn load_bl2_fonts_from_install(&mut self, install_root: &Path) -> bool {
+        if let Some(family) = load_bl2_font_family(install_root) {
+            self.bl2_fonts = Some(family);
+            true
+        } else {
+            false
+        }
+    }
+
     fn create_bind_group(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
         uniforms: &wgpu::Buffer,
         tex_view: &wgpu::TextureView,
         sampler: &wgpu::Sampler,
+        overlay_view: &wgpu::TextureView,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("startup intro bind group"),
@@ -948,6 +1611,10 @@ impl StartupIntroPass {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: wgpu::BindingResource::Sampler(sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(overlay_view),
                 },
             ],
         })
@@ -974,7 +1641,8 @@ impl StartupIntroPass {
         height: u32,
         rgba: &[u8],
     ) -> bool {
-        if width == 0 || height == 0 || width > MAX_VIDEO_DIM || height > MAX_VIDEO_DIM {
+        let max_dim = MAX_VIDEO_DIM.min(device.limits().max_texture_dimension_2d);
+        if width == 0 || height == 0 || width > max_dim || height > max_dim {
             return false;
         }
         let Some(expected) = (width as usize)
@@ -987,8 +1655,7 @@ impl StartupIntroPass {
             return false;
         }
         let next_gen = self.uploaded_generation.wrapping_add(1).max(1);
-        self.upload_video_frame_inner(device, queue, width, height, rgba, next_gen);
-        true
+        self.upload_video_frame_inner(device, queue, width, height, rgba, next_gen)
     }
 
     fn upload_video_frame_inner(
@@ -999,7 +1666,11 @@ impl StartupIntroPass {
         h: u32,
         rgba: &[u8],
         generation: u64,
-    ) {
+    ) -> bool {
+        let max_dim = MAX_VIDEO_DIM.min(device.limits().max_texture_dimension_2d);
+        if w == 0 || h == 0 || w > max_dim || h > max_dim {
+            return false;
+        }
         let need_new_tex = self.video_tex.is_none() || self.video_size != (w, h);
         if need_new_tex {
             let size = wgpu::Extent3d {
@@ -1024,6 +1695,7 @@ impl StartupIntroPass {
                 &self.uniforms,
                 &view,
                 &self.sampler,
+                &self.overlay_view,
             );
             self.video_tex = Some(tex);
             self.video_size = (w, h);
@@ -1040,6 +1712,7 @@ impl StartupIntroPass {
                 &self.uniforms,
                 &view,
                 &self.sampler,
+                &self.overlay_view,
             );
             self.bound_to_video = true;
             self.bind_group_rebuilds = self.bind_group_rebuilds.saturating_add(1);
@@ -1070,6 +1743,7 @@ impl StartupIntroPass {
             );
             self.uploaded_generation = generation;
         }
+        true
     }
 
     fn sync_video_texture(
@@ -1086,14 +1760,105 @@ impl StartupIntroPass {
                     &self.uniforms,
                     &self.fallback_view,
                     &self.sampler,
+                    &self.overlay_view,
                 );
                 self.bound_to_video = false;
                 self.bind_group_rebuilds = self.bind_group_rebuilds.saturating_add(1);
             }
             return None;
         };
-        self.upload_video_frame_inner(device, queue, w, h, rgba, generation);
+        if !self.upload_video_frame_inner(device, queue, w, h, rgba, generation) {
+            return None;
+        }
         Some((w, h))
+    }
+
+    fn sync_overlay(&mut self, queue: &wgpu::Queue, state: &StartupIntroState) {
+        let skip_text = if state.is_complete() {
+            ""
+        } else {
+            state.active_skip_prompt().unwrap_or("")
+        };
+        let sub_text = if state.is_complete() {
+            ""
+        } else {
+            state.active_subtitle().unwrap_or("")
+        };
+        let fsm = state.full_screen_movie_config();
+        let key = IntroOverlayKey {
+            skip_prompt: skip_text.to_string(),
+            subtitle: sub_text.to_string(),
+            skip_x_permille: (fsm.bink_skip_text_x * 1000.0).round() as i32,
+            skip_y_permille: (fsm.bink_skip_text_y * 1000.0).round() as i32,
+            has_fonts: self.bl2_fonts.is_some(),
+        };
+        if key == self.last_overlay_key {
+            return;
+        }
+        self.overlay_canvas.clear();
+        let has_content = !skip_text.is_empty() || !sub_text.is_empty();
+        if has_content {
+            let body_face = self.bl2_fonts.as_ref().map(|f| &f.body);
+            // 1. Localized skip prompt positioned at `(BinkSkipTextX, BinkSkipTextY)` in `$WillowBody`.
+            if !skip_text.is_empty() {
+                let x = (fsm.bink_skip_text_x * OVERLAY_CANVAS_W as f32).clamp(32.0, OVERLAY_CANVAS_W as f32 - 120.0);
+                let y = (fsm.bink_skip_text_y * OVERLAY_CANVAS_H as f32).clamp(36.0, OVERLAY_CANVAS_H as f32 - 24.0);
+                self.overlay_canvas.draw_text_line(
+                    body_face,
+                    x,
+                    y,
+                    22.0,
+                    skip_text,
+                    [242, 244, 248, 255],
+                );
+            }
+            // 2. Timed `.txt` -> `Subtitles.int` movie subtitle centered cleanly near the bottom.
+            if !sub_text.is_empty() {
+                let sub_size = 21.0_f32;
+                let max_w = 960.0_f32;
+                let lines = wrap_text_lines(sub_text, body_face, sub_size, max_w, 3);
+                let line_step = sub_size * 1.24;
+                let total_h = (lines.len() as f32) * line_step;
+                let top_y = (684.0 - total_h).clamp(580.0, 660.0);
+                for (i, line) in lines.iter().enumerate() {
+                    let w = match body_face {
+                        Some(f) => f.measure_width(line, sub_size),
+                        None => (line.chars().count() as f32) * (sub_size * 0.58),
+                    };
+                    let x = ((OVERLAY_CANVAS_W as f32 - w) * 0.5).clamp(40.0, OVERLAY_CANVAS_W as f32 - 80.0);
+                    let baseline_y = top_y + (i as f32) * line_step + sub_size * 0.84;
+                    self.overlay_canvas.draw_text_line(
+                        body_face,
+                        x,
+                        baseline_y,
+                        sub_size,
+                        line,
+                        [246, 246, 246, 255],
+                    );
+                }
+            }
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.overlay_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &self.overlay_canvas.rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(OVERLAY_CANVAS_W * 4),
+                    rows_per_image: Some(OVERLAY_CANVAS_H),
+                },
+                wgpu::Extent3d {
+                    width: OVERLAY_CANVAS_W,
+                    height: OVERLAY_CANVAS_H,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        self.overlay_has_content = has_content;
+        self.last_overlay_key = key;
     }
 
     /// Encodes one fullscreen letterboxed video frame into `target` (pure matte black when no
@@ -1111,14 +1876,16 @@ impl StartupIntroPass {
             return;
         }
         let video_dims = self.sync_video_texture(device, queue, state);
+        self.sync_overlay(queue, state);
         let vp_aspect = (size.0 as f32 / size.1 as f32).clamp(0.1, 10.0);
         let video_rect = match video_dims {
             Some(dims) => compute_video_contain_uv_rect(size, dims),
             None => [0.0, 0.0, 1.0, 1.0],
         };
+        let overlay_rect = compute_video_contain_uv_rect(size, (OVERLAY_CANVAS_W, OVERLAY_CANVAS_H));
         let active_fade = if state.is_complete() { 0.0 } else { 1.0 };
 
-        let uniform_floats: [f32; 12] = [
+        let uniform_floats: [f32; 16] = [
             state.stage_elapsed_sec(),
             state.stage_progress(),
             state.active_stage().shader_id(),
@@ -1126,13 +1893,17 @@ impl StartupIntroPass {
             if self.srgb_target { 1.0 } else { 0.0 },
             vp_aspect,
             if video_dims.is_some() { 1.0 } else { 0.0 },
-            size.1 as f32,
+            if self.overlay_has_content { 1.0 } else { 0.0 },
             video_rect[0],
             video_rect[1],
             video_rect[2],
             video_rect[3],
+            overlay_rect[0],
+            overlay_rect[1],
+            overlay_rect[2],
+            overlay_rect[3],
         ];
-        let mut uniform_bytes = [0u8; 48];
+        let mut uniform_bytes = [0u8; 64];
         for (idx, val) in uniform_floats.iter().enumerate() {
             uniform_bytes[idx * 4..(idx + 1) * 4].copy_from_slice(&val.to_le_bytes());
         }
@@ -1328,11 +2099,10 @@ mod tests {
         assert!(StartupIntroState::new(StartupIntroConfig::skipped(), discovered.clone()).is_complete());
         assert!(StartupIntroState::new(StartupIntroConfig::instant_boot(), discovered.clone()).is_complete());
 
-        // 2. Standard order: PublisherLogo -> DeveloperLogo -> NvidiaLogo -> Complete.
+        // 2. Standard order from `[FullScreenMovie]`: PublisherLogo -> DeveloperLogo -> Complete (NO NVidia!).
         let mut state = StartupIntroState::new(StartupIntroConfig::standard(), discovered.clone());
         assert_eq!(state.active_stage(), IntroStage::PublisherLogo);
         assert_eq!(state.skip_current(), IntroStage::DeveloperLogo);
-        assert_eq!(state.skip_current(), IntroStage::NvidiaLogo);
         assert_eq!(state.skip_current(), IntroStage::Complete);
         assert!(state.is_complete());
 
@@ -1347,7 +2117,6 @@ mod tests {
 
         assert_eq!(attract.skip_current(), IntroStage::DeveloperLogo);
         assert!(attract.video_frame().is_none());
-        assert_eq!(attract.skip_current(), IntroStage::NvidiaLogo);
         assert_eq!(attract.skip_current(), IntroStage::AttractMovie);
         attract.skip_all();
         assert!(attract.is_complete());
@@ -1561,7 +2330,7 @@ mod tests {
         assert_eq!((f_2k.width, f_2k.height), (1280, 720));
         assert_eq!((f_gbx.width, f_gbx.height), (1280, 720));
 
-        // Live state machine (silent for test) opens 2K -> skips to Gearbox -> NVidia -> Attract -> Complete.
+        // Live state machine (silent for test) follows DefaultEngine.ini (`2K_logo` -> `Gearbox_logo` -> `Attract` -> Complete).
         let mut cfg = StartupIntroConfig::with_attract();
         cfg.enable_audio = false;
         let mut state = StartupIntroState::from_install(cfg, &root);
@@ -1570,11 +2339,10 @@ mod tests {
         assert!(state.video_frame().is_some());
         assert_eq!(state.skip_current(), IntroStage::DeveloperLogo);
         assert_eq!(state.active_movie_path(), Some(dev_mov.path.as_path()));
-        assert_eq!(state.skip_current(), IntroStage::NvidiaLogo);
-        assert_eq!(state.active_movie_path(), Some(nv_mov.path.as_path()));
         assert_eq!(state.skip_current(), IntroStage::AttractMovie);
         assert_eq!(state.active_movie_path(), Some(attr_mov.path.as_path()));
         state.skip_all();
         assert!(state.is_complete());
+        let _ = nv_mov;
     }
 }

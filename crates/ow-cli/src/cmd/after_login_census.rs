@@ -82,6 +82,19 @@ mod tests {
                 {
                     continue;
                 }
+                // Narrow exemption (LOADING-EXACT-1, same read-only shipped-install rule as #537):
+                // - `ow-host/src/startup_intro.rs` reads ONLY the install's shipped `WillowGame/Config/DefaultEngine.ini`
+                //   (`[FullScreenMovie]`, read-only, size-capped at 2 MiB — NOT player config and NOT `UpdateURL`/`SaveConfig`).
+                // - `ow-host/src/loading_screen.rs` reads ONLY the install's shipped `WillowGame/Config/DefaultGame.ini`
+                //   (`ClientLoadingMovieShutoffDelay`, read-only, size-capped at 512 KiB — NOT player config).
+                // - `ow-host/tests/loading_screen_parity_e2e.rs` tests synthetic + shipped `[FullScreenMovie]` INI parsing.
+                // `UpdateURL` and `SaveConfig` stay `NotYet { LayerAbsent }`. UNVERIFIED.
+                if path.ends_with("ow-host/src/startup_intro.rs")
+                    || path.ends_with("ow-host/src/loading_screen.rs")
+                    || path.ends_with("ow-host/tests/loading_screen_parity_e2e.rs")
+                {
+                    continue;
+                }
                 for n in &needles {
                     // A needle counts only as a whole word at its end (`.ini`, not `.init`).
                     let whole = text.match_indices(n.as_str()).any(|(at, _)| {
