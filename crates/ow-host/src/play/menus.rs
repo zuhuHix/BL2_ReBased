@@ -2704,8 +2704,17 @@ impl PlayWorld {
                 self.pending_continue_save = Some(*save);
             }
             LoadCharacterEntryKind::SavedBl2 { path, .. } => {
-                if let Ok((imported, _summary)) = ow_save::bl2_sav::import_bl2_sav_file(&path) {
-                    self.pending_continue_save = Some(imported);
+                match ow_save::bl2_sav::import_bl2_sav_file(&path) {
+                    Ok((imported, _summary)) => {
+                        self.pending_continue_save = Some(imported);
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "play: failed importing selected BL2 save {}: {err}",
+                            path.display()
+                        );
+                        return;
+                    }
                 }
             }
         }

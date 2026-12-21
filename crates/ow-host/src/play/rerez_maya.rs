@@ -2600,12 +2600,14 @@ impl MenumapCameraRig {
             self.idle_time_s = if next_idle.is_finite() { next_idle } else { 0.0 };
             if self.active_view == MenumapCameraView::TitleMain {
                 let orbit_period = 360.0 / MENUMAP_ORBIT_AUTO_DEG_PER_SEC;
+                let ramp_end = MENUMAP_ORBIT_IDLE_DELAY_SECS + 2.0;
                 let advanced = self.idle_orbit_elapsed_s + dt_f64.min(600.0);
-                let wrapped = if advanced <= MENUMAP_ORBIT_IDLE_DELAY_SECS {
+                // Wrap post-ramp steady-state time around `ramp_end` (`22.0 s`) so `auto_orbit_yaw_deg`
+                // stays exact across every 60 s revolution with zero ~6° ramp-reentry pop.
+                let wrapped = if advanced <= ramp_end {
                     advanced
                 } else {
-                    let over = (advanced - MENUMAP_ORBIT_IDLE_DELAY_SECS).rem_euclid(orbit_period);
-                    MENUMAP_ORBIT_IDLE_DELAY_SECS + over
+                    ramp_end + (advanced - ramp_end).rem_euclid(orbit_period)
                 };
                 self.idle_orbit_elapsed_s = if wrapped.is_finite() { wrapped } else { 0.0 };
             }

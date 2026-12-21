@@ -2274,6 +2274,8 @@ pub struct WindowedUiLayer {
     header_compositor: Option<UiCompositor>,
     device: Option<wgpu::Device>,
     queue: Option<wgpu::Queue>,
+    wgpu_instance: Option<wgpu::Instance>,
+    wgpu_adapter: Option<wgpu::Adapter>,
     target_format: Option<wgpu::TextureFormat>,
     titlecard_renderer: Option<TitleCardTextureRenderer>,
     last_boss_card_used_cooked: bool,
@@ -2413,6 +2415,8 @@ impl WindowedUiLayer {
             header_compositor: None,
             device: None,
             queue: None,
+            wgpu_instance: None,
+            wgpu_adapter: None,
             target_format: None,
             titlecard_renderer: None,
             last_boss_card_used_cooked: false,
@@ -7007,6 +7011,14 @@ impl WindowedUiLayer {
         Ok(true)
     }
 
+    /// Stores the live host [`wgpu::Instance`] and [`wgpu::Adapter`] so secondary Scaleform stages
+    /// (such as Track 1's `UI_Lobby_LoadCharacter.LoadCharacter`) reuse them directly without
+    /// creating a duplicate `wgpu::Instance` or calling `request_adapter`.
+    pub fn set_wgpu_context(&mut self, instance: wgpu::Instance, adapter: wgpu::Adapter) {
+        self.wgpu_instance = Some(instance);
+        self.wgpu_adapter = Some(adapter);
+    }
+
     /// True while Track 1's real `UI_Lobby_LoadCharacter.LoadCharacter` SWF stage is active.
     pub fn is_load_character_open(&self) -> bool {
         self.load_character_stage.is_some()
@@ -7081,22 +7093,12 @@ impl WindowedUiLayer {
                 &bundle.available_classes,
                 &bundle.strings,
             );
-            let instance =
-                wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-            let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                ..Default::default()
-            }))
-            .ok()
-            .or_else(|| {
-                block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                    force_fallback_adapter: true,
-                    ..Default::default()
-                }))
-                .ok()
-            });
-            let Some(adapter) = adapter else {
-                self.load_character_boot_failed = true;
+            let (Some(instance), Some(adapter)) =
+                (self.wgpu_instance.clone(), self.wgpu_adapter.clone())
+            else {
+                // Never fabricate a duplicate `wgpu::Instance` or call `request_adapter` here:
+                // when no live `Gpu` instance/adapter was provided (e.g. headless synthetic tests),
+                // fall back gracefully to `TitleMenusClik`.
                 return Ok(false);
             };
             match crate::load_character_movie::LoadCharacterMovieStage::from_bundle_with_wgpu(

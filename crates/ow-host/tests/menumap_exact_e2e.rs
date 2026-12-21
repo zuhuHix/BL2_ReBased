@@ -14,6 +14,7 @@ use std::time::Duration;
 use ow_core::units::Rotator;
 use ow_host::char_select_movie::is_fresh_new_game_opening_transition;
 use ow_host::inventory::InventoryState;
+use ow_host::load_character_movie::LoadCharacterEntry;
 use ow_host::movement::collide::{Brush, CollisionWorld};
 use ow_host::movement::mover::{MovementParams, Mover};
 use ow_host::pause_movie::{
@@ -26,7 +27,8 @@ use ow_host::pause_movie::{
 use ow_host::play::ui_layer::WindowedUiLayer;
 use ow_host::play::{
     ActionBridge, PlayDrawer, PlayStats, PlayWorld, push_front_end_options_action,
-    read_front_end_options_menu, title_menu_split_scissor_rects_3band,
+    push_loaded_character_selection, read_front_end_options_menu, set_load_character_active,
+    title_menu_split_scissor_rects_3band,
 };
 use ow_host::sim::{HostCommand, PlayActions, Simulation, Snapshot};
 use ow_host::ui::RuffleMoviePlayer;
@@ -301,18 +303,86 @@ fn authentic_main_menu_entries_direct_new_game_network_cycle_and_real_options() 
     let carryover = ng_bridge
         .take_session_save()
         .expect("NEW GAME must emit pristine carryover save");
-    let mut outgoing_fe = FrontEndMenuState::new(true);
-    outgoing_fe.selected_index = FrontEndMenuEntry::NewGame.index();
+    let outgoing_fe = ng_world.front_end_menu();
+    assert_eq!(
+        outgoing_fe.selected_index,
+        FrontEndMenuEntry::NewGame.index(),
+        "PlayWorld::front_end_menu().selected_index must be rewritten to NewGame (1) on StartNewGame"
+    );
     assert!(
         is_fresh_new_game_opening_transition(
             true,
             &req.target_map_name,
             Some(&carryover),
             Some(&existing_save),
-            Some(&outgoing_fe),
+            Some(outgoing_fe),
         ),
         "StartNewGame from Menumap with existing save must pass is_fresh_new_game_opening_transition"
     );
+
+    // Regression: selecting an existing saved character via LoadCharacterMovieStage + same-tick
+    // `ui_confirm = true` MUST stay on `FrontEndPage::Main` (never fire `ContinueSession` on the
+    // same tick!), and active `LoadCharacterMovieStage` blocks `ui_nav` leaks behind the SWF.
+    let lc_bridge = ActionBridge::default();
+    let mut lc_world = PlayWorld::new(
+        synthetic_floor_world(),
+        synthetic_mover(),
+        None,
+        Rc::new(RefCell::new(PlayStats::default())),
+    )
+    .with_map_name("Menumap")
+    .with_menu_stage(Some(synthetic_menu_stage()))
+    .with_front_end_open(true, false, 1, None)
+    .with_action_bridge(lc_bridge.clone());
+    lc_bridge.push_front_end_action(FrontEndMenuAction::OpenSelectCharacter);
+    let s_sc = lc_world.step(&[], FRAME_60).expect("open SelectCharacter");
+    assert_eq!(
+        s_sc.front_end_menu.as_ref().unwrap().page,
+        FrontEndPage::SelectCharacter
+    );
+    set_load_character_active(&lc_bridge, true);
+    let mut leaked_nav = PlayActions::default();
+    leaked_nav.ui_nav = 2;
+    let s_blocked = lc_world
+        .step(&[HostCommand::PlayActions(leaked_nav)], FRAME_60)
+        .expect("step while LoadCharacterMovieStage active");
+    assert_eq!(
+        s_blocked.front_end_menu.as_ref().unwrap().selected_index,
+        0,
+        "PlayWorld must not leak ui_nav behind active LoadCharacterMovieStage"
+    );
+
+    let mut picked_save = ow_save::PlayerSaveGame::new(2);
+    picked_save.character.character_class = "GD_Assassin.Character.CharClass_Assassin".to_string();
+    picked_save.character.character_name = "SynthZer0".to_string();
+    picked_save.character.level = 12;
+    picked_save.world.last_map_name = "Sanctuary_P".to_string();
+    let entry = LoadCharacterEntry::from_owsv(
+        PathBuf::from("slot_2.owsv"),
+        Some(2),
+        picked_save,
+        false,
+    );
+    set_load_character_active(&lc_bridge, false);
+    push_loaded_character_selection(&lc_bridge, entry);
+    let mut same_tick_confirm = PlayActions::default();
+    same_tick_confirm.ui_confirm = true;
+    let s_loaded = lc_world
+        .step(&[HostCommand::PlayActions(same_tick_confirm)], FRAME_60)
+        .expect("step after LoadCharacter selection + same-tick Enter");
+    assert!(
+        !s_loaded.finished,
+        "selecting a saved character with same-tick ui_confirm must NOT immediately launch ContinueSession"
+    );
+    let fe_loaded = s_loaded
+        .front_end_menu
+        .as_ref()
+        .expect("Front-End Main Menu must remain open after loading character");
+    assert_eq!(fe_loaded.page, FrontEndPage::Main);
+    assert_eq!(fe_loaded.selected_index, FrontEndMenuEntry::Continue.index());
+    assert!(fe_loaded.has_saved_session);
+    assert_eq!(fe_loaded.selected_class, VaultHunterClass::Assassin);
+    assert_eq!(fe_loaded.saved_character_summary, "LV 12 SynthZer0");
 }
 
 // ================================================================================================
@@ -414,6 +484,19 @@ fn menumap_orbital_camera_idle_and_manual_orbit_bounds_and_finite_math() {
     assert!(
         dist_from_orbited > 40.0,
         "transitioning TitleMain -> Options must reset prior 75° manual orbit (moved {dist_from_orbited} uu)"
+    );
+    // Returning Options -> TitleMain must stay cleanly reset (zero leftover 75° manual orbit).
+    orbit_bridge.push_front_end_action(FrontEndMenuAction::BackToMain);
+    for _ in 0..45 {
+        let _ = opt_world.step(&[], FRAME_60).expect("step back to TitleMain");
+    }
+    let (eye_back_main, _, _) = opt_world.menumap_camera_pose().unwrap();
+    let dx_ret = f64::from(eye_back_main[0] - eye0[0]);
+    let dy_ret = f64::from(eye_back_main[1] - eye0[1]);
+    let dist_from_origin = ow_core::num::sqrt_f64(dx_ret * dx_ret + dy_ret * dy_ret);
+    assert!(
+        dist_from_origin < 5.0,
+        "returning TitleMain -> Options -> TitleMain must keep manual orbit reset (drift={dist_from_origin} uu)"
     );
 }
 

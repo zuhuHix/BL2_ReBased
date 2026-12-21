@@ -805,6 +805,9 @@ struct Wave5BridgeChannel {
     /// Selected existing saved character from Track 1's `UI_Lobby_LoadCharacter.LoadCharacter`
     /// SWF pushed by `PlayDrawer` to `PlayWorld`.
     pending_loaded_character: Option<crate::load_character_movie::LoadCharacterEntry>,
+    /// True while Track 1's `LoadCharacterMovieStage` owns keyboard/mouse input on
+    /// `FrontEndPage::SelectCharacter`, preventing `W`/`S`/arrow/confirm leaks into `PlayWorld`.
+    load_character_active: bool,
 }
 
 fn publish_front_end_options_menu(bridge: &ActionBridge, menu: Option<OptionsMenuState>) {
@@ -858,7 +861,7 @@ pub fn push_front_end_options_action(bridge: &ActionBridge, action: OptionsMenuA
     }
 }
 
-pub(super) fn push_loaded_character_selection(
+pub fn push_loaded_character_selection(
     bridge: &ActionBridge,
     entry: crate::load_character_movie::LoadCharacterEntry,
 ) {
@@ -875,6 +878,25 @@ fn take_loaded_character_selection(
     let key = wave5_bridge_key(bridge);
     let map = WAVE5_BRIDGE_CHANNELS.get()?;
     map.lock().ok()?.get_mut(&key)?.pending_loaded_character.take()
+}
+
+pub fn set_load_character_active(bridge: &ActionBridge, active: bool) {
+    let key = wave5_bridge_key(bridge);
+    let map = WAVE5_BRIDGE_CHANNELS.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        guard.entry(key).or_default().load_character_active = active;
+    }
+}
+
+fn is_load_character_active(bridge: &ActionBridge) -> bool {
+    let key = wave5_bridge_key(bridge);
+    let Some(map) = WAVE5_BRIDGE_CHANNELS.get() else {
+        return false;
+    };
+    map.lock()
+        .ok()
+        .and_then(|g| g.get(&key).map(|ch| ch.load_character_active))
+        .unwrap_or(false)
 }
 
 fn take_front_end_options_actions(bridge: &ActionBridge) -> Vec<OptionsMenuAction> {
@@ -10532,13 +10554,21 @@ impl Simulation for PlayWorld {
                     self.execute_front_end_action(fe_act);
                 }
                 if self.front_end_menu.open {
+                    let mut loaded_character_this_tick = false;
                     if let Some(loaded_entry) = self
                         .action_bridge
                         .as_ref()
                         .and_then(take_loaded_character_selection)
                     {
                         self.apply_loaded_character_entry(loaded_entry);
+                        loaded_character_this_tick = true;
                     }
+                    let load_char_owns_input = self.front_end_menu.page
+                        == FrontEndPage::SelectCharacter
+                        && self
+                            .action_bridge
+                            .as_ref()
+                            .is_some_and(is_load_character_active);
                     // Always drain queued Options actions so stale clicks cannot leak into a
                     // future Options open, and only apply them while `FrontEndPage::Options` is
                     // active.
@@ -10568,8 +10598,11 @@ impl Simulation for PlayWorld {
                         }
                     }
 
-                    if exited_options_this_tick {
-                        // Do not fall through into Main Menu navigation on the tick Options closed.
+                    if exited_options_this_tick || loaded_character_this_tick || load_char_owns_input
+                    {
+                        // Do not fall through into Main Menu / TitleMenusClik keyboard navigation
+                        // on the tick Options or LoadCharacter closed, or while Track 1's
+                        // `LoadCharacterMovieStage` owns keyboard/mouse input.
                     } else if self.front_end_menu.page == FrontEndPage::Options {
                         if ui_cancel {
                             if let Some(act) = self.front_end_menu.back() {

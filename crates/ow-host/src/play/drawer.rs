@@ -672,6 +672,9 @@ pub struct PlayDrawer {
     pub(super) menumap_orbit_dragging: bool,
     /// Last physical cursor position while dragging `Menumap`'s orbital camera (`MENUMAP-EXACT-1`).
     pub(super) menumap_drag_last_pos: Option<(f32, f32)>,
+    /// Live wgpu instance/adapter forwarded from `app.rs` (`AdapterDrawer::configure_wgpu_context`)
+    /// so `WindowedUiLayer` reuses the host's live GPU context for `LoadCharacterMovieStage`.
+    pub(super) wgpu_context: Option<(wgpu::Instance, wgpu::Adapter)>,
     /// Presentation-only elapsed seconds on `Menumap` driving background Claptrap skits and waterfall
     /// spray even while `PlayWorld` simulation ticks stay paused (`MENUMAP-EXACT-1`; UNVERIFIED).
     pub(super) menumap_elapsed_sec: f32,
@@ -930,6 +933,7 @@ impl PlayDrawer {
             front_end_options_menu: None,
             menumap_orbit_dragging: false,
             menumap_drag_last_pos: None,
+            wgpu_context: None,
             menumap_elapsed_sec: 0.0,
             minimap: None,
             hitmarker: None,
@@ -2003,7 +2007,19 @@ impl PlayDrawer {
     }
 
     /// Attaches a windowed Ruffle [`WindowedUiLayer`] (`UiCompositor` over the 3D scene; lane H-PLAY-SYNC).
+    /// Shares the live host [`wgpu::Instance`] and [`wgpu::Adapter`] with `WindowedUiLayer` so
+    /// secondary Scaleform stages (`LoadCharacterMovieStage`) never fabricate a second instance.
+    pub fn configure_wgpu_context(&mut self, instance: wgpu::Instance, adapter: wgpu::Adapter) {
+        if let Some(ui) = self.ui.as_mut() {
+            ui.set_wgpu_context(instance.clone(), adapter.clone());
+        }
+        self.wgpu_context = Some((instance, adapter));
+    }
+
     pub fn with_ui(mut self, mut ui: WindowedUiLayer) -> PlayDrawer {
+        if let Some((ref inst, ref adapter)) = self.wgpu_context {
+            ui.set_wgpu_context(inst.clone(), adapter.clone());
+        }
         if let Some(view) = self.extracted_badass_rank_view.clone() {
             let _ = ui.set_badass_rank_view(view);
         }
@@ -4893,6 +4909,7 @@ impl Drawer for PlayDrawer {
                     if let Some(u) = self.ui.as_mut() {
                         u.close_load_character();
                     }
+                    super::set_load_character_active(bridge, false);
                     match outcome {
                         crate::load_character_movie::LoadCharacterOutcome::Cancelled => {
                             bridge.push_front_end_action(FrontEndMenuAction::BackToMain);
@@ -6475,7 +6492,13 @@ impl Drawer for PlayDrawer {
             if let Some(ref fe_state) = self.front_end_menu {
                 bl2_front_end_ready =
                     ui.encode_front_end(device, queue, encoder, target, size, fe_state)?;
+                if let Some(bridge) = self.action_bridge.as_ref() {
+                    super::set_load_character_active(bridge, ui.is_load_character_open());
+                }
             } else if let Some(ref pause_state) = self.pause_menu {
+                if let Some(bridge) = self.action_bridge.as_ref() {
+                    super::set_load_character_active(bridge, false);
+                }
                 bl2_pause_ready =
                     ui.encode_pause(device, queue, encoder, target, size, pause_state)?;
             } else if mission_turn_in_open {
@@ -7077,6 +7100,10 @@ impl Drawer for PlayDrawer {
 impl crate::app::AdapterDrawer for PlayDrawer {
     fn configure_adapter(&mut self, device_type: wgpu::DeviceType) {
         PlayDrawer::configure_adapter(self, device_type);
+    }
+
+    fn configure_wgpu_context(&mut self, instance: wgpu::Instance, adapter: wgpu::Adapter) {
+        PlayDrawer::configure_wgpu_context(self, instance, adapter);
     }
 }
 

@@ -146,6 +146,10 @@ pub struct RunReport {
 pub trait AdapterDrawer: Drawer {
     /// Notifies the drawer of the active wgpu adapter's [`wgpu::DeviceType`]. Defaults to a no-op.
     fn configure_adapter(&mut self, _device_type: wgpu::DeviceType) {}
+    /// Shares the live [`wgpu::Instance`] and [`wgpu::Adapter`] with drawers that host secondary
+    /// Scaleform stages (e.g. `UI_Lobby_LoadCharacter.LoadCharacter`) without creating a duplicate
+    /// instance or calling `request_adapter`. Defaults to a no-op.
+    fn configure_wgpu_context(&mut self, _instance: wgpu::Instance, _adapter: wgpu::Adapter) {}
 }
 
 struct PlainDrawer(Box<dyn Drawer>);
@@ -1101,6 +1105,10 @@ impl<S: Simulation> App<S> {
                 } else if let Some(drawer) = self.drawer.as_mut() {
                     let device_type = gpu.adapter_device_type();
                     drawer.configure_adapter(device_type);
+                    drawer.configure_wgpu_context(
+                        gpu.instance().clone(),
+                        gpu.wgpu_adapter().clone(),
+                    );
                     let _adapter_scope =
                         AttachAdapterScope::enter(device_type, Some(gpu.device_session_id()));
                     if let Err(e) = drawer.attach(gpu.device(), gpu.queue(), gpu.format()) {
@@ -1308,6 +1316,7 @@ impl<S: Simulation> App<S> {
         };
         let device_type = gpu.adapter_device_type();
         drawer.configure_adapter(device_type);
+        drawer.configure_wgpu_context(gpu.instance().clone(), gpu.wgpu_adapter().clone());
         let _adapter_scope = AttachAdapterScope::enter(device_type, Some(gpu.device_session_id()));
         if let Err(e) = drawer.attach(gpu.device(), gpu.queue(), gpu.format()) {
             return self.stop(event_loop, Outcome::Failed(format!("attaching the renderer: {e}")));
