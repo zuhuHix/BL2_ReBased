@@ -243,7 +243,7 @@ const VO_EP1_ANGEL_ECHO: &str = "Ak_Play_VO_Ep2_Pt1_01_echo_Angel";
 const VO_EP1_IGLOO_CABINET: &str = "Ak_Play_VO_Ep2_Pt1_07d_EchoX_Claptrap";
 const VO_EP1_POWER_SWITCH: &str = "Ak_Play_VO_Ep2_Pt1_21_EchoX_Claptrap";
 const VO_EP1_KNUCKLE_DRAGGER: &str = "Ak_Play_VO_Ep2_Pt1_29_EchoX_Claptrap";
-const VO_EP1_EYE_RECOVERED: &str = "Ak_Play_VO_Ep2_Pt1_38_EchoX_Claptrap";
+pub const VO_EP1_EYE_RECOVERED: &str = "Ak_Play_VO_Ep2_Pt1_38_EchoX_Claptrap";
 const VO_EP1_EYE_RETURNED: &str = "Ak_Play_VO_Ep2_Pt1_39_EchoX_Claptrap";
 /// Hyperion Barge Gate (`Glacial_Dynamic.upk` `Main_Sequence` `TriggerDialog_8/6/9/18/12/10` +
 /// `SeqAct_Interp_6` / `SeqAct_Interp_7`) door-hacking VO chain (**UNVERIFIED** live timing).
@@ -5872,6 +5872,7 @@ pub struct EarlyCampaignController {
     rotating_fan_hidden: bool,
     /// Accumulated wait time (s) while Claptrap waits at a Beat 5 rendezvous gate for beckon VO.
     claptrap_wait_beckon_timer_sec: f32,
+    claptrap_wait_beckon_count: u8,
     /// Preferred horizontal obstacle deflection sign (`+1.0` or `-1.0`) for hysteresis steering.
     claptrap_obstacle_avoid_sign: f64,
     actors: Vec<ManagedStoryActor>,
@@ -6193,6 +6194,7 @@ impl EarlyCampaignController {
             eye_rip_cue_flags: 0,
             rotating_fan_hidden: false,
             claptrap_wait_beckon_timer_sec: 0.0,
+            claptrap_wait_beckon_count: 0,
             claptrap_obstacle_avoid_sign: 1.0,
             save,
             kismet,
@@ -7882,6 +7884,17 @@ impl EarlyCampaignController {
             VO_EP1_ECHO_HANDOVER,
             VO_EP1_FOLLOW_GO,
             VO_EP1_ANGEL_ECHO,
+            VO_EP1_IGLOO_CABINET,
+            VO_EP1_POWER_SWITCH,
+            VO_EP1_KNUCKLE_DRAGGER,
+            VO_EP1_EYE_RECOVERED,
+            VO_EP1_EYE_RETURNED,
+            VO_EP1_BARGE_APPROACH,
+            VO_EP1_BARGE_LOCKED,
+            VO_EP1_BARGE_HACKING,
+            VO_EP1_BARGE_ANGEL_HELP,
+            VO_EP1_BARGE_GRANTED,
+            VO_EP1_BARGE_OPENED,
             VO_EP1_YOU_MADE_IT,
             VO_EP1_ADDED_SECURITY,
             VO_EP1_EYE_RIP_ECHO,
@@ -7992,11 +8005,15 @@ impl EarlyCampaignController {
         if self.was_live_kismet_vo_fired(&key) {
             return true;
         }
-        if self
-            .emitted_one_shot_vo_events
-            .iter()
-            .any(|ev| ev.eq_ignore_ascii_case(&key))
-        {
+        let key_stripped = key.strip_prefix("ak_").unwrap_or(&key);
+        if self.emitted_one_shot_vo_events.iter().any(|ev| {
+            ev.eq_ignore_ascii_case(&key)
+                || ev
+                    .strip_prefix("Ak_")
+                    .or_else(|| ev.strip_prefix("ak_"))
+                    .unwrap_or(ev)
+                    .eq_ignore_ascii_case(key_stripped)
+        }) {
             return true;
         }
         if let Some(raw_id) = key.strip_prefix("id:")
@@ -9194,6 +9211,7 @@ impl EarlyCampaignController {
         }
         self.glacial_waiting_at_rendezvous = false;
         self.claptrap_wait_beckon_timer_sec = 0.0;
+        self.claptrap_wait_beckon_count = 0;
     }
 
     fn begin_glacial_escort(&mut self, doors: Option<&DoorsState>, emit_start_vo: bool) {
@@ -12189,13 +12207,25 @@ impl EarlyCampaignController {
             && self.front_door_anim_elapsed_sec.is_none()
             && self.glacial_waiting_at_rendezvous
         {
-            self.claptrap_wait_beckon_timer_sec += dt;
-            if self.claptrap_wait_beckon_timer_sec >= 8.0 {
-                self.claptrap_wait_beckon_timer_sec = -6.0;
-                emit_beckon_vo = true;
+            if self.dialog_queue_tail_sec <= 0.0 && self.claptrap_wait_beckon_count < 2 {
+                self.claptrap_wait_beckon_timer_sec += dt;
+                let wait_sec = if self.claptrap_wait_beckon_count == 0 {
+                    12.0
+                } else {
+                    30.0
+                };
+                if self.claptrap_wait_beckon_timer_sec >= wait_sec {
+                    self.claptrap_wait_beckon_timer_sec = 0.0;
+                    self.claptrap_wait_beckon_count =
+                        self.claptrap_wait_beckon_count.saturating_add(1);
+                    emit_beckon_vo = true;
+                }
             }
         } else if dt > 0.0 {
             self.claptrap_wait_beckon_timer_sec = 0.0;
+            if !self.glacial_waiting_at_rendezvous {
+                self.claptrap_wait_beckon_count = 0;
+            }
         }
         if emit_beckon_vo {
             self.queue_dialog_with_event(
@@ -15005,6 +15035,11 @@ fn is_one_shot_ep1_opening_vo(event_name: &str) -> bool {
             | VO_EP1_ECHO_HANDOVER
             | VO_EP1_FOLLOW_GO
             | VO_EP1_ANGEL_ECHO
+            | VO_EP1_IGLOO_CABINET
+            | VO_EP1_POWER_SWITCH
+            | VO_EP1_KNUCKLE_DRAGGER
+            | VO_EP1_EYE_RECOVERED
+            | VO_EP1_EYE_RETURNED
             | VO_EP1_YOU_MADE_IT
             | VO_EP1_ADDED_SECURITY
             | VO_EP1_EYE_RIP_ECHO

@@ -705,15 +705,8 @@ fn normalize_speaker_token(raw: &str) -> String {
     }
 }
 
-fn resolve_kismet_dialog_speaker(cmd: &ow_mission::kismet::KismetDialogCommand) -> String {
-    if let Some(hint) = cmd.speaker_hint.as_deref() {
-        let norm = normalize_speaker_token(hint);
-        if !norm.is_empty() {
-            return norm;
-        }
-    }
-    // Fall back to trailing speaker segment on standard `Ak_Play_VO_*_<Speaker>` names.
-    let ev = cmd.event_name.trim();
+fn resolve_dialog_speaker_from_event_name(event_name: &str, is_echo: bool) -> String {
+    let ev = event_name.trim();
     if let Some(last) = ev.rsplit('_').next() {
         let candidate = if last.chars().all(|c| c.is_ascii_digit()) {
             ev.rsplit('_').nth(1).unwrap_or("")
@@ -725,11 +718,21 @@ fn resolve_kismet_dialog_speaker(cmd: &ow_mission::kismet::KismetDialogCommand) 
             return norm;
         }
     }
-    if cmd.is_echo {
+    if is_echo {
         "ECHO".to_string()
     } else {
         String::new()
     }
+}
+
+fn resolve_kismet_dialog_speaker(cmd: &ow_mission::kismet::KismetDialogCommand) -> String {
+    if let Some(hint) = cmd.speaker_hint.as_deref() {
+        let norm = normalize_speaker_token(hint);
+        if !norm.is_empty() {
+            return norm;
+        }
+    }
+    resolve_dialog_speaker_from_event_name(&cmd.event_name, cmd.is_echo)
 }
 
 fn parse_kismet_door_action(cmd: &ow_mission::kismet::KismetDoorCommand) -> Option<KismetDoorOp> {
@@ -9304,10 +9307,17 @@ impl PlayWorld {
             // Wire bidirectional per-event VO dedup into `early_campaign` so live Kismet dialog
             // and fallback opening VO never silence unrelated lines or double-play fired lines.
             if let Some(ec) = self.early_campaign.as_mut() {
-                ec.mark_live_kismet_vo_pair(
+                let newly_fired = ec.mark_live_kismet_vo_pair(
                     cmd.ak_event_id,
                     (!event_trimmed.is_empty()).then_some(event_trimmed),
                 );
+                if !newly_fired {
+                    self.kismet_live_telemetry.dialogs_deduplicated = self
+                        .kismet_live_telemetry
+                        .dialogs_deduplicated
+                        .saturating_add(1);
+                    continue;
+                }
             }
 
             let speaker = resolve_kismet_dialog_speaker(cmd);
@@ -9405,11 +9415,89 @@ impl PlayWorld {
         }
         let mut matinee_ak_names = Vec::new();
         for ev in &clean_matinee.ak_events {
+            let trimmed = ev.event_name.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if crate::audio::is_vo_event_name(trimmed) {
+                let lower = trimmed.to_ascii_lowercase();
+                let alt_lower = lower
+                    .strip_prefix("ak_")
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("ak_{lower}"));
+                let already_dispatched = self.kismet_dispatched_event_names.contains(&lower)
+                    || self.kismet_dispatched_event_names.contains(&alt_lower);
+                let newly_marked = self
+                    .early_campaign
+                    .as_mut()
+                    .map_or(true, |ec| ec.mark_live_kismet_vo_fired(trimmed));
+                if already_dispatched || !newly_marked {
+                    self.kismet_live_telemetry.dialogs_deduplicated = self
+                        .kismet_live_telemetry
+                        .dialogs_deduplicated
+                        .saturating_add(1);
+                    continue;
+                }
+                if !self.kismet_dispatched_event_names.contains(&lower) {
+                    if self.kismet_dispatched_event_names_ring.len() >= MAX_KISMET_DIALOG_DEDUP
+                        && let Some(evicted) = self.kismet_dispatched_event_names_ring.pop_front()
+                    {
+                        self.kismet_dispatched_event_names.remove(&evicted);
+                    }
+                    self.kismet_dispatched_event_names.insert(lower.clone());
+                    self.kismet_dispatched_event_names_ring.push_back(lower.clone());
+                }
+                let is_echo = lower.contains("_echo");
+                let speaker = resolve_dialog_speaker_from_event_name(trimmed, is_echo);
+                let subtitle = self
+                    .text_catalog
+                    .as_ref()
+                    .and_then(|cat| cat.subtitle_for_event(trimmed))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("")
+                    .to_string();
+                let duration_sec = if !subtitle.is_empty() {
+                    Self::dialog_subtitle_duration_sec(&subtitle, None).clamp(1.2, 22.0)
+                } else {
+                    crate::audio::DEFAULT_DIALOG_FALLBACK_SEC
+                };
+                let line_id = self.next_kismet_dialog_line_id;
+                self.next_kismet_dialog_line_id = self.next_kismet_dialog_line_id.saturating_add(1);
+                frame_story_dialogs.push(DialogLineRequest {
+                    line_id,
+                    speaker: speaker.clone(),
+                    subtitle_text: subtitle.clone(),
+                    portrait_hint: (!speaker.is_empty()).then(|| speaker.clone()),
+                    wem_source_id: None,
+                    ak_event_id: None,
+                    event_name: Some(trimmed.to_string()),
+                    is_echo,
+                    priority: 96,
+                    fallback_duration_sec: duration_sec,
+                });
+                if !subtitle.is_empty() {
+                    self.enqueue_dialog_subtitle(&speaker, &subtitle, duration_sec);
+                }
+                self.kismet_live_telemetry.dialogs_dispatched = self
+                    .kismet_live_telemetry
+                    .dialogs_dispatched
+                    .saturating_add(1);
+                continue;
+            }
             self.kismet_live_telemetry.matinee_ak_events_dispatched = self
                 .kismet_live_telemetry
                 .matinee_ak_events_dispatched
                 .saturating_add(1);
-            if let Some(cue) = crate::audio::cues::eye_rip_cue_for_token(&ev.event_name)
+            let cooked_eye_rip_auth = self
+                .early_campaign
+                .as_ref()
+                .is_some_and(EarlyCampaignController::has_cooked_eye_rip_audio_authority)
+                || self.cooked_eye_rip_matinee.as_ref().is_some_and(|m| {
+                    !m.bullymong.ak_events.is_empty() || !m.claptrap.ak_events.is_empty()
+                });
+            if !cooked_eye_rip_auth
+                && let Some(cue) = crate::audio::cues::eye_rip_cue_for_token(trimmed)
                 && !self.pending_extra_audio_cues.contains(&cue)
             {
                 self.push_audio_cue(cue);
