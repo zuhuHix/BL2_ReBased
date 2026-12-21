@@ -818,7 +818,13 @@ pub fn generate_adapter_vs_wgsl(
 // ============================================================================
 
 /// Computes UE3's `ScreenPositionScaleBias` (`[0.5, -0.5, 0.5, 0.5]` in WebGPU/WGSL pixel-center
-/// UV coordinates, safely handling zero dimensions; `UNVERIFIED` against live `Borderlands2.exe`).
+/// UV coordinates; `UNVERIFIED` against live `Borderlands2.exe`).
+///
+/// Unlike D3D9 (which needed a `+0.5 / width`, `+0.5 / height` texel-center shift in `.zw`),
+/// WebGPU/WGSL rasterization already places pixel centers at half-integer coordinates so NDC
+/// `[-1, 1]` maps cleanly to `[0, 1]` without per-dimension bias. `width` and `height` are
+/// retained in the signature (and guarded against zero) so future sub-rect viewport scaling or
+/// explicit half-texel offset support can be added without breaking callers.
 pub fn compute_screen_position_scale_bias(width: u32, height: u32) -> [f32; 4] {
     if width == 0 || height == 0 {
         return [0.5, -0.5, 0.5, 0.5];
@@ -1812,13 +1818,14 @@ fn build_sm3_pipeline_safe(
 
 /// Per-slot texture reference retained when an SM3 shader binds viewport-sized targets
 /// (`LightAttenuationTexture`, `SceneColorTexture`, `SceneDepthTexture`) so `SceneRenderer`
-/// can rebind them cleanly on viewport creation or resize.
+/// can rebind individual or all viewport targets cleanly on creation or resize without ever
+/// overwriting untouched slots.
 #[derive(Clone)]
 enum Sm3ViewportSlotRef {
     Fixed(wgpu::TextureView),
-    LightAttenuation,
-    SceneColor,
-    SceneDepth,
+    LightAttenuation(wgpu::TextureView),
+    SceneColor(wgpu::TextureView),
+    SceneDepth(wgpu::TextureView),
 }
 
 #[derive(Clone)]
@@ -1829,8 +1836,39 @@ struct Sm3ViewportRebindPlan {
     slots: Vec<(u32, u32, Sm3ViewportSlotRef, bool)>,
 }
 
+impl Sm3ViewportRebindPlan {
+    fn apply_patch(&mut self, patch: &Sm3ViewportPatch<'_>) {
+        for (_, _, slot_ref, _) in &mut self.slots {
+            match slot_ref {
+                Sm3ViewportSlotRef::Fixed(_) => {}
+                Sm3ViewportSlotRef::LightAttenuation(cur) => {
+                    if let Some(v) = patch.light_attenuation {
+                        *cur = v.clone();
+                    }
+                }
+                Sm3ViewportSlotRef::SceneColor(cur) => {
+                    if let Some(v) = patch.scene_color {
+                        *cur = v.clone();
+                    }
+                }
+                Sm3ViewportSlotRef::SceneDepth(cur) => {
+                    if let Some(v) = patch.scene_depth {
+                        *cur = v.clone();
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct Sm3ViewportPatch<'a> {
+    light_attenuation: Option<&'a wgpu::TextureView>,
+    scene_color: Option<&'a wgpu::TextureView>,
+    scene_depth: Option<&'a wgpu::TextureView>,
+}
+
 /// Active viewport-sized resolve/copy views rebound across bound SM3 draw stages on creation
-/// or viewport resize (`None` keeps the current fallback view for that slot).
+/// or viewport resize.
 pub struct Sm3ViewportViews<'a> {
     pub light_attenuation: &'a wgpu::TextureView,
     pub scene_color: &'a wgpu::TextureView,
@@ -1951,8 +1989,6 @@ impl Sm3RuntimeScene {
         let mut total_arena_bytes = 0usize;
 
         struct PendingDraw {
-            batch_index: usize,
-            is_additive_sun: bool,
             pipeline: Arc<CompiledSm3Pipeline>,
             sampler_group: wgpu::BindGroup,
             viewport_rebind: Option<Sm3ViewportRebindPlan>,
@@ -1964,10 +2000,15 @@ impl Sm3RuntimeScene {
             uniform_bytes: usize,
         }
 
-        let mut pending: Vec<PendingDraw> = Vec::with_capacity(batch_inputs.len());
-        let mut bound_batches = 0usize;
-        let mut additive_sun_batches = 0usize;
-        let mut scene_copy_batches = 0usize;
+        struct PendingBatchPair {
+            batch_index: usize,
+            material_index: Option<u32>,
+            uses_scene_copy: bool,
+            base: PendingDraw,
+            sun: Option<PendingDraw>,
+        }
+
+        let mut pending: Vec<PendingBatchPair> = Vec::with_capacity(batch_inputs.len());
 
         let mut resolve_cached_view = |path: &str, srgb: bool| -> Option<wgpu::TextureView> {
             let key = (path.to_string(), srgb);
@@ -2113,8 +2154,6 @@ impl Sm3RuntimeScene {
                 two_sided_sign: 1.0,
             };
             let base_draw = PendingDraw {
-                batch_index: input.batch_index,
-                is_additive_sun: false,
                 pipeline: compiled_pipe,
                 sampler_group,
                 viewport_rebind,
@@ -2201,8 +2240,6 @@ impl Sm3RuntimeScene {
                 {
                     sun_draw = Some((
                         PendingDraw {
-                            batch_index: input.batch_index,
-                            is_additive_sun: true,
                             pipeline: sun_pipe,
                             sampler_group: sun_smp,
                             viewport_rebind: sun_la_rebind,
@@ -2228,18 +2265,13 @@ impl Sm3RuntimeScene {
             total_arena_bytes = sun_draw
                 .as_ref()
                 .map_or(next_arena_bytes, |(_, next_sun)| *next_sun);
-            pending.push(base_draw);
-            bound_batches += 1;
-            if uses_scene_copy {
-                scene_copy_batches += 1;
-            }
-            if let Some(m) = input.material_index {
-                bound_mat_indices.insert(m);
-            }
-            if let Some((sun_item, _)) = sun_draw {
-                pending.push(sun_item);
-                additive_sun_batches += 1;
-            }
+            pending.push(PendingBatchPair {
+                batch_index: input.batch_index,
+                material_index: input.material_index,
+                uses_scene_copy,
+                base: base_draw,
+                sun: sun_draw.map(|(sun_item, _)| sun_item),
+            });
         }
 
         let uniform_arena = if total_arena_bytes > 0 && (total_arena_bytes as u64) <= max_buffer_size
@@ -2260,15 +2292,11 @@ impl Sm3RuntimeScene {
             // Arena creation failed validation or exceeded device limits -> clean Wave 8 fallback.
             total_arena_bytes = 0;
             pending.clear();
-            bound_batches = 0;
-            additive_sun_batches = 0;
-            scene_copy_batches = 0;
-            bound_mat_indices.clear();
         }
 
         let max_batch = batch_inputs
             .iter()
-            .map(|b| b.batch_index + 1)
+            .filter_map(|b| b.batch_index.checked_add(1))
             .max()
             .unwrap_or(0);
         let mut basepass_by_batch: Vec<Option<Sm3DrawBinding>> =
@@ -2276,7 +2304,7 @@ impl Sm3RuntimeScene {
         let mut additive_sun_by_batch: Vec<Option<Sm3DrawBinding>> =
             (0..max_batch).map(|_| None).collect();
 
-        for item in pending {
+        let make_binding = |item: PendingDraw| -> Option<Sm3DrawBinding> {
             let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
             let uniform_group = if item.uniform_bytes > 0
                 && let Some(ref arena) = uniform_arena
@@ -2300,11 +2328,10 @@ impl Sm3RuntimeScene {
                     entries: &[],
                 })
             };
-            let bg_err = crate::executor::block_on(scope.pop());
-            if bg_err.is_some() {
-                continue;
+            if crate::executor::block_on(scope.pop()).is_some() {
+                return None;
             }
-            let binding = Sm3DrawBinding {
+            Some(Sm3DrawBinding {
                 pipeline: item.pipeline,
                 uniform_group,
                 sampler_group: item.sampler_group,
@@ -2315,11 +2342,41 @@ impl Sm3RuntimeScene {
                 batch_uniforms: item.batch_uniforms,
                 arena_offset: item.arena_offset,
                 uniform_bytes: item.uniform_bytes,
+            })
+        };
+
+        let mut final_bound_batches = 0usize;
+        let mut final_additive_sun_batches = 0usize;
+        let mut final_scene_copy_batches = 0usize;
+        for pair in pending {
+            if pair.batch_index >= max_batch {
+                continue;
+            }
+            let Some(base_binding) = make_binding(pair.base) else {
+                continue;
             };
-            if item.is_additive_sun {
-                additive_sun_by_batch[item.batch_index] = Some(binding);
-            } else {
-                basepass_by_batch[item.batch_index] = Some(binding);
+            let sun_binding = match pair.sun {
+                Some(sun_item) => {
+                    let Some(built) = make_binding(sun_item) else {
+                        // Atomic pair commit: never leave a paired BasePass without its AdditiveSun.
+                        continue;
+                    };
+                    Some(built)
+                }
+                None => None,
+            };
+            let has_sun = sun_binding.is_some();
+            basepass_by_batch[pair.batch_index] = Some(base_binding);
+            additive_sun_by_batch[pair.batch_index] = sun_binding;
+            final_bound_batches += 1;
+            if has_sun {
+                final_additive_sun_batches += 1;
+            }
+            if pair.uses_scene_copy {
+                final_scene_copy_batches += 1;
+            }
+            if let Some(m) = pair.material_index {
+                bound_mat_indices.insert(m);
             }
         }
 
@@ -2328,10 +2385,10 @@ impl Sm3RuntimeScene {
         let stats = Sm3BindStats {
             bound_materials,
             total_materials: total_material_slots,
-            bound_batches,
+            bound_batches: final_bound_batches,
             total_batches: batch_inputs.len(),
-            additive_sun_batches,
-            scene_copy_batches,
+            additive_sun_batches: final_additive_sun_batches,
+            scene_copy_batches: final_scene_copy_batches,
             unique_pipelines: pipeline_cache.unique_compiled,
             disk_cached_shaders,
             fresh_compiled_shaders,
@@ -2427,8 +2484,8 @@ impl Sm3RuntimeScene {
     }
 
     /// Rebinds `LightAttenuationTexture` across every bound SM3 draw stage that requests it
-    /// (preserving `SceneColorTexture` / `SceneDepthTexture` bindings via fallback views if
-    /// called standalone).
+    /// while strictly preserving any previously bound `SceneColorTexture` / `SceneDepthTexture`
+    /// views on stages that sample both.
     pub fn rebind_light_attenuation(
         &mut self,
         device: &wgpu::Device,
@@ -2436,19 +2493,12 @@ impl Sm3RuntimeScene {
         repeat_sampler: &wgpu::Sampler,
         clamp_sampler: &wgpu::Sampler,
     ) -> bool {
-        let views = Sm3ViewportViews {
-            light_attenuation: light_attenuation_view,
-            scene_color: light_attenuation_view,
-            scene_depth: light_attenuation_view,
+        let patch = Sm3ViewportPatch {
+            light_attenuation: Some(light_attenuation_view),
+            scene_color: None,
+            scene_depth: None,
         };
-        self.rebind_viewport_targets_filtered(
-            device,
-            &views,
-            repeat_sampler,
-            clamp_sampler,
-            true,
-            false,
-        )
+        self.rebind_viewport_targets_patch(device, &patch, repeat_sampler, clamp_sampler)
     }
 
     /// Rebinds `LightAttenuationTexture`, `SceneColorTexture`, and `SceneDepthTexture` across
@@ -2464,24 +2514,20 @@ impl Sm3RuntimeScene {
         repeat_sampler: &wgpu::Sampler,
         clamp_sampler: &wgpu::Sampler,
     ) -> bool {
-        self.rebind_viewport_targets_filtered(
-            device,
-            views,
-            repeat_sampler,
-            clamp_sampler,
-            true,
-            true,
-        )
+        let patch = Sm3ViewportPatch {
+            light_attenuation: Some(views.light_attenuation),
+            scene_color: Some(views.scene_color),
+            scene_depth: Some(views.scene_depth),
+        };
+        self.rebind_viewport_targets_patch(device, &patch, repeat_sampler, clamp_sampler)
     }
 
-    fn rebind_viewport_targets_filtered(
+    fn rebind_viewport_targets_patch(
         &mut self,
         device: &wgpu::Device,
-        views: &Sm3ViewportViews<'_>,
+        patch: &Sm3ViewportPatch<'_>,
         repeat_sampler: &wgpu::Sampler,
         clamp_sampler: &wgpu::Sampler,
-        rebind_la: bool,
-        rebind_scene_copy: bool,
     ) -> bool {
         let mut rebuilt: Vec<(bool, usize, wgpu::BindGroup)> = Vec::new();
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -2496,17 +2542,17 @@ impl Sm3RuntimeScene {
                 let Some(plan) = binding.viewport_rebind.as_ref() else {
                     continue;
                 };
-                let touches_la = rebind_la && plan.uses_light_attenuation;
-                let touches_sc =
-                    rebind_scene_copy && (plan.uses_scene_color || plan.uses_scene_depth);
-                if !touches_la && !touches_sc {
+                let touches_la = patch.light_attenuation.is_some() && plan.uses_light_attenuation;
+                let touches_sc = patch.scene_color.is_some() && plan.uses_scene_color;
+                let touches_sd = patch.scene_depth.is_some() && plan.uses_scene_depth;
+                if !touches_la && !touches_sc && !touches_sd {
                     continue;
                 }
                 let group = rebuild_viewport_bind_group(
                     device,
                     &binding.pipeline.sampler_layout,
                     plan,
-                    views,
+                    patch,
                     repeat_sampler,
                     clamp_sampler,
                 );
@@ -2526,6 +2572,9 @@ impl Sm3RuntimeScene {
             };
             if let Some(Some(binding)) = slot {
                 binding.sampler_group = group;
+                if let Some(plan) = binding.viewport_rebind.as_mut() {
+                    plan.apply_patch(patch);
+                }
             }
         }
         true
@@ -2536,7 +2585,7 @@ fn rebuild_viewport_bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     plan: &Sm3ViewportRebindPlan,
-    views: &Sm3ViewportViews<'_>,
+    patch: &Sm3ViewportPatch<'_>,
     repeat_sampler: &wgpu::Sampler,
     clamp_sampler: &wgpu::Sampler,
 ) -> wgpu::BindGroup {
@@ -2544,9 +2593,9 @@ fn rebuild_viewport_bind_group(
     for (tex_binding, smp_binding, slot_ref, clamped) in &plan.slots {
         let view = match slot_ref {
             Sm3ViewportSlotRef::Fixed(v) => v,
-            Sm3ViewportSlotRef::LightAttenuation => views.light_attenuation,
-            Sm3ViewportSlotRef::SceneColor => views.scene_color,
-            Sm3ViewportSlotRef::SceneDepth => views.scene_depth,
+            Sm3ViewportSlotRef::LightAttenuation(cur) => patch.light_attenuation.unwrap_or(cur),
+            Sm3ViewportSlotRef::SceneColor(cur) => patch.scene_color.unwrap_or(cur),
+            Sm3ViewportSlotRef::SceneDepth(cur) => patch.scene_depth.unwrap_or(cur),
         };
         let sampler = if *clamped {
             clamp_sampler
@@ -2666,9 +2715,11 @@ where
         };
         if let Some(plan) = rebind_slots.as_mut() {
             let slot_ref = match src {
-                Sm3SamplerSource::LightAttenuation => Sm3ViewportSlotRef::LightAttenuation,
-                Sm3SamplerSource::SceneColor => Sm3ViewportSlotRef::SceneColor,
-                Sm3SamplerSource::SceneDepth => Sm3ViewportSlotRef::SceneDepth,
+                Sm3SamplerSource::LightAttenuation => {
+                    Sm3ViewportSlotRef::LightAttenuation(view.clone())
+                }
+                Sm3SamplerSource::SceneColor => Sm3ViewportSlotRef::SceneColor(view.clone()),
+                Sm3SamplerSource::SceneDepth => Sm3ViewportSlotRef::SceneDepth(view.clone()),
                 _ => Sm3ViewportSlotRef::Fixed(view.clone()),
             };
             plan.push((
@@ -3760,6 +3811,7 @@ impl Sm3TerrainRuntime {
                     }
                     None => None,
                 };
+                let g_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
                 let globals_buffer = device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("sm3 terrain layer globals"),
                     size: TERRAIN_SM3_GLOBALS_BYTES,
@@ -3774,6 +3826,10 @@ impl Sm3TerrainRuntime {
                         resource: globals_buffer.as_entire_binding(),
                     }],
                 });
+                if block_on(g_scope.pop()).is_some() {
+                    ok = false;
+                    break;
+                }
                 out_layers.push(Sm3TerrainLayerBinding {
                     slot: pl.slot,
                     uv_scale: pl.uv_scale,
@@ -3865,7 +3921,8 @@ impl Sm3TerrainRuntime {
         }
     }
 
-    /// Rebinds `LightAttenuationTexture` across every bound terrain SM3 pass that samples it.
+    /// Rebinds `LightAttenuationTexture` across every bound terrain SM3 pass that samples it,
+    /// preserving any other retained viewport slots.
     pub fn rebind_light_attenuation(
         &mut self,
         device: &wgpu::Device,
@@ -3873,10 +3930,10 @@ impl Sm3TerrainRuntime {
         repeat_sampler: &wgpu::Sampler,
         clamp_sampler: &wgpu::Sampler,
     ) -> bool {
-        let views = Sm3ViewportViews {
-            light_attenuation: light_attenuation_view,
-            scene_color: light_attenuation_view,
-            scene_depth: light_attenuation_view,
+        let patch = Sm3ViewportPatch {
+            light_attenuation: Some(light_attenuation_view),
+            scene_color: None,
+            scene_depth: None,
         };
         let mut rebuilt: Vec<(usize, usize, bool, wgpu::BindGroup)> = Vec::new();
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -3895,7 +3952,7 @@ impl Sm3TerrainRuntime {
                         device,
                         &st.pipeline.sampler_layout,
                         plan,
-                        &views,
+                        &patch,
                         repeat_sampler,
                         clamp_sampler,
                     );
@@ -3914,9 +3971,15 @@ impl Sm3TerrainRuntime {
                 if is_sun {
                     if let Some(ref mut sun) = layer.additive_sun {
                         sun.sampler_group = group;
+                        if let Some(plan) = sun.viewport_rebind.as_mut() {
+                            plan.apply_patch(&patch);
+                        }
                     }
                 } else {
                     layer.basepass.sampler_group = group;
+                    if let Some(plan) = layer.basepass.viewport_rebind.as_mut() {
+                        plan.apply_patch(&patch);
+                    }
                 }
             }
         }
@@ -4413,8 +4476,6 @@ impl Sm3SkinnedRuntime {
         };
 
         struct PendingSkinDraw {
-            section_index: usize,
-            is_additive_sun: bool,
             pipeline: Arc<CompiledSm3Pipeline>,
             sampler_group: wgpu::BindGroup,
             viewport_rebind: Option<Sm3ViewportRebindPlan>,
@@ -4426,10 +4487,14 @@ impl Sm3SkinnedRuntime {
             uniform_bytes: usize,
         }
 
-        let mut pending: Vec<PendingSkinDraw> = Vec::with_capacity(sections.len() * 2);
-        let mut bound_sections = 0usize;
-        let mut gpu_skin_vf_sections = 0usize;
-        let mut additive_sun_sections = 0usize;
+        struct PendingSkinSection {
+            section_index: usize,
+            used_gpu_skin_vf: bool,
+            base: PendingSkinDraw,
+            sun: Option<PendingSkinDraw>,
+        }
+
+        let mut pending: Vec<PendingSkinSection> = Vec::with_capacity(sections.len());
 
         for input in sections {
             let Some(sm3_data) = input.sm3_data else {
@@ -4438,10 +4503,10 @@ impl Sm3SkinnedRuntime {
             let Some(shader_map) = resolve_material_shader_map(&library.ref_cache, sm3_data) else {
                 continue;
             };
-            let used_gpu_skin_vf = shader_map
-                .mesh_shader_maps
-                .iter()
-                .any(|m| m.vertex_factory_type == "FGPUSkinVertexFactory");
+            let used_gpu_skin_vf = shader_map.mesh_shader_maps.iter().any(|m| {
+                m.vertex_factory_type == "FGPUSkinVertexFactory"
+                    || m.vertex_factory_type == "FGPUSkinMorphVertexFactory"
+            });
             let unlit_plus_sun = !input.unlit
                 && matches!(input.pass, Sm3PassKind::Opaque | Sm3PassKind::Masked)
                 && select_basepass_ps_ref_for_vf(
@@ -4546,8 +4611,6 @@ impl Sm3SkinnedRuntime {
                 ..Default::default()
             };
             let base_draw = PendingSkinDraw {
-                section_index: input.section_index,
-                is_additive_sun: false,
                 pipeline: compiled_pipe,
                 sampler_group,
                 viewport_rebind,
@@ -4625,8 +4688,6 @@ impl Sm3SkinnedRuntime {
                 {
                     sun_draw = Some((
                         PendingSkinDraw {
-                            section_index: input.section_index,
-                            is_additive_sun: true,
                             pipeline: sun_pipe,
                             sampler_group: sun_smp,
                             viewport_rebind: sun_rebind,
@@ -4646,15 +4707,12 @@ impl Sm3SkinnedRuntime {
                 continue;
             }
             total_arena_bytes = sun_draw.as_ref().map_or(next_arena, |(_, n)| *n);
-            pending.push(base_draw);
-            bound_sections += 1;
-            if used_gpu_skin_vf {
-                gpu_skin_vf_sections += 1;
-            }
-            if let Some((sd, _)) = sun_draw {
-                pending.push(sd);
-                additive_sun_sections += 1;
-            }
+            pending.push(PendingSkinSection {
+                section_index: input.section_index,
+                used_gpu_skin_vf,
+                base: base_draw,
+                sun: sun_draw.map(|(sd, _)| sd),
+            });
         }
 
         let uniform_arena =
@@ -4677,14 +4735,11 @@ impl Sm3SkinnedRuntime {
         if total_arena_bytes > 0 && uniform_arena.is_none() {
             total_arena_bytes = 0;
             pending.clear();
-            bound_sections = 0;
-            gpu_skin_vf_sections = 0;
-            additive_sun_sections = 0;
         }
 
         let max_sec = sections
             .iter()
-            .map(|s| s.section_index + 1)
+            .filter_map(|s| s.section_index.checked_add(1))
             .max()
             .unwrap_or(0);
         let mut basepass_by_section: Vec<Option<Sm3DrawBinding>> =
@@ -4692,7 +4747,7 @@ impl Sm3SkinnedRuntime {
         let mut additive_sun_by_section: Vec<Option<Sm3DrawBinding>> =
             (0..max_sec).map(|_| None).collect();
 
-        for item in pending {
+        let make_skin_binding = |item: PendingSkinDraw| -> Option<Sm3DrawBinding> {
             let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
             let uniform_group = if item.uniform_bytes > 0
                 && let Some(ref arena) = uniform_arena
@@ -4717,9 +4772,9 @@ impl Sm3SkinnedRuntime {
                 })
             };
             if block_on(scope.pop()).is_some() {
-                continue;
+                return None;
             }
-            let binding = Sm3DrawBinding {
+            Some(Sm3DrawBinding {
                 pipeline: item.pipeline,
                 uniform_group,
                 sampler_group: item.sampler_group,
@@ -4730,21 +4785,48 @@ impl Sm3SkinnedRuntime {
                 batch_uniforms: item.batch_uniforms,
                 arena_offset: item.arena_offset,
                 uniform_bytes: item.uniform_bytes,
+            })
+        };
+
+        let mut final_bound_sections = 0usize;
+        let mut final_gpu_skin_vf_sections = 0usize;
+        let mut final_additive_sun_sections = 0usize;
+        for sec in pending {
+            if sec.section_index >= max_sec {
+                continue;
+            }
+            let Some(base_binding) = make_skin_binding(sec.base) else {
+                continue;
             };
-            if item.is_additive_sun {
-                additive_sun_by_section[item.section_index] = Some(binding);
-            } else {
-                basepass_by_section[item.section_index] = Some(binding);
+            let sun_binding = match sec.sun {
+                Some(sun_item) => {
+                    let Some(built) = make_skin_binding(sun_item) else {
+                        // Atomic pair commit: never leave a skinned NoLightMap basepass without its AdditiveSun.
+                        continue;
+                    };
+                    Some(built)
+                }
+                None => None,
+            };
+            let has_sun = sun_binding.is_some();
+            basepass_by_section[sec.section_index] = Some(base_binding);
+            additive_sun_by_section[sec.section_index] = sun_binding;
+            final_bound_sections += 1;
+            if sec.used_gpu_skin_vf {
+                final_gpu_skin_vf_sections += 1;
+            }
+            if has_sun {
+                final_additive_sun_sections += 1;
             }
         }
 
         let stats = Sm3SkinnedBindStats {
-            bound_sections,
+            bound_sections: final_bound_sections,
             total_sections: sections.len(),
-            gpu_skin_vf_sections,
-            additive_sun_sections,
+            gpu_skin_vf_sections: final_gpu_skin_vf_sections,
+            additive_sun_sections: final_additive_sun_sections,
             unique_pipelines,
-            fallback_sections: sections.len().saturating_sub(bound_sections),
+            fallback_sections: sections.len().saturating_sub(final_bound_sections),
         };
 
         Self {
@@ -4797,6 +4879,11 @@ impl Sm3SkinnedRuntime {
         repeat_sampler: &wgpu::Sampler,
         clamp_sampler: &wgpu::Sampler,
     ) -> bool {
+        let patch = Sm3ViewportPatch {
+            light_attenuation: Some(views.light_attenuation),
+            scene_color: Some(views.scene_color),
+            scene_depth: Some(views.scene_depth),
+        };
         let mut rebuilt: Vec<(bool, usize, wgpu::BindGroup)> = Vec::new();
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         for (is_sun, slice) in [
@@ -4814,7 +4901,7 @@ impl Sm3SkinnedRuntime {
                     device,
                     &binding.pipeline.sampler_layout,
                     plan,
-                    views,
+                    &patch,
                     repeat_sampler,
                     clamp_sampler,
                 );
@@ -4833,6 +4920,9 @@ impl Sm3SkinnedRuntime {
             };
             if let Some(Some(binding)) = slot {
                 binding.sampler_group = group;
+                if let Some(plan) = binding.viewport_rebind.as_mut() {
+                    plan.apply_patch(&patch);
+                }
             }
         }
         true
@@ -5908,7 +5998,8 @@ mod tests {
                 is_static_baked: false,
             });
         }
-        // Inject invalid NaN / Inf / zero-radius / zero-spot-direction entries.
+        // Inject invalid NaN / Inf / zero-radius / negative-radius / negative-brightness /
+        // zero-spot-direction entries plus an equal-cone (`inner_cone_deg == outer_cone_deg`) spot.
         lights.push(DynamicLight {
             position: [f32::NAN, 0.0, 0.0],
             ..lights[0].clone()
@@ -5918,8 +6009,22 @@ mod tests {
             ..lights[0].clone()
         });
         lights.push(DynamicLight {
+            radius: -120.0,
+            ..lights[0].clone()
+        });
+        lights.push(DynamicLight {
+            brightness: -4.0,
+            ..lights[0].clone()
+        });
+        lights.push(DynamicLight {
             kind: DynamicLightKind::Spot,
             direction: [0.0, 0.0, 0.0],
+            ..lights[1].clone()
+        });
+        lights.push(DynamicLight {
+            kind: DynamicLightKind::Spot,
+            inner_cone_deg: 35.0,
+            outer_cone_deg: 35.0,
             ..lights[1].clone()
         });
 
@@ -5941,6 +6046,56 @@ mod tests {
                 assert!(f.is_finite(), "slot {slot} float {f_idx} must be finite");
             }
         }
+
+        // Focused small-slice test: verify negative-brightness, negative-radius, zero-radius,
+        // NaN-position, and zero-direction spot lights are rejected while an equal-cone
+        // (`inner_cone_deg == outer_cone_deg`) spot light is accepted with finite cone cosines.
+        let edge_lights = vec![
+            DynamicLight {
+                brightness: -2.5,
+                ..lights[0].clone()
+            },
+            DynamicLight {
+                radius: -50.0,
+                ..lights[0].clone()
+            },
+            DynamicLight {
+                radius: 0.0,
+                ..lights[0].clone()
+            },
+            DynamicLight {
+                position: [f32::INFINITY, 0.0, 0.0],
+                ..lights[0].clone()
+            },
+            DynamicLight {
+                kind: DynamicLightKind::Spot,
+                direction: [0.0, 0.0, 0.0],
+                ..lights[1].clone()
+            },
+            DynamicLight {
+                kind: DynamicLightKind::Spot,
+                position: [100.0, 200.0, 300.0],
+                direction: [0.0, 0.0, -1.0],
+                brightness: 3.0,
+                radius: 500.0,
+                inner_cone_deg: 30.0,
+                outer_cone_deg: 30.0,
+                ..lights[1].clone()
+            },
+        ];
+        let (edge_bytes, edge_active) = sanitize_and_pack_sm3_dynamic_lights(&edge_lights, 32);
+        assert_eq!(
+            edge_active, 1,
+            "only the valid equal-cone spot light should survive sanitization"
+        );
+        let base = 16;
+        let cos_outer = f32::from_le_bytes(edge_bytes[base + 11 * 4..base + 12 * 4].try_into().unwrap());
+        let cos_inner = f32::from_le_bytes(edge_bytes[base + 12 * 4..base + 13 * 4].try_into().unwrap());
+        assert!(cos_outer.is_finite() && cos_inner.is_finite());
+        assert!(
+            cos_inner >= cos_outer,
+            "equal-cone spot must keep cos_inner ({cos_inner}) >= cos_outer ({cos_outer})"
+        );
     }
 
     #[test]
@@ -6195,5 +6350,316 @@ mod tests {
             &smp_r,
             &smp_c,
         ));
+    }
+
+    #[test]
+    fn rebind_light_attenuation_preserves_distinct_scene_color_view() {
+        let (device, queue) = create_headless_device();
+        let globals_layout = make_test_globals_layout(&device);
+
+        // Synthetic translucent PS declaring BOTH `LightAttenuationTexture` (s0) and
+        // `SceneColorTexture` (s1).
+        let mut dual_ps = compile_sm3_to_wgsl(&build_synthetic_ps_bytecode()).unwrap();
+        dual_ps.param_map = vec![
+            Sm3ParamBinding {
+                name: "LightAttenuationTexture".into(),
+                reg_set: Sm3ParamRegSet::Sampler,
+                base_index: 0,
+                num_registers: 1,
+            },
+            Sm3ParamBinding {
+                name: "SceneColorTexture".into(),
+                reg_set: Sm3ParamRegSet::Sampler,
+                base_index: 1,
+                num_registers: 1,
+            },
+        ];
+
+        let mut cache = Sm3PipelineCache::new();
+        let pipe = cache
+            .get_or_build(
+                &device,
+                &globals_layout,
+                Sm3PipelineKey {
+                    shader_id: [0xEE; 16],
+                    pass: Sm3PassKind::Translucent,
+                    mode: Sm3AdapterMode::BasePassNoLm,
+                    two_sided: false,
+                    mirrored: false,
+                    is_borealis: false,
+                    target_format: SCENE_HDR_FORMAT,
+                },
+                &dual_ps,
+                176,
+                16,
+                wgpu::TextureFormat::Depth32Float,
+                wgpu::FrontFace::Ccw,
+                wgpu::FrontFace::Cw,
+            )
+            .expect("dual LA+SceneColor pipeline must compile");
+
+        let make_1x1_rgba8 = |rgba: [u8; 4]| -> (wgpu::Texture, wgpu::TextureView) {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("synth 1x1 rgba8"),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            queue.write_texture(
+                tex.as_image_copy(),
+                &rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(4),
+                    rows_per_image: Some(1),
+                },
+                wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+            );
+            let view = tex.create_view(&Default::default());
+            (tex, view)
+        };
+
+        let (_t_init, v_init) = make_1x1_rgba8([255, 255, 255, 255]);
+        let (_t_la_a, v_la_a) = make_1x1_rgba8([0, 255, 0, 255]);
+        let (_t_sc, v_sc) = make_1x1_rgba8([255, 128, 0, 255]);
+        let (_t_sd, v_sd) = make_1x1_rgba8([32, 64, 96, 255]);
+        let (_t_la_b, v_la_b) = make_1x1_rgba8([64, 0, 255, 255]);
+
+        let smp_r = device.create_sampler(&Default::default());
+        let smp_c = device.create_sampler(&Default::default());
+        let (cube_t, cube_v) = create_fallback_cube_texture(&device, &queue);
+        let (t3d_t, t3d_v) = create_fallback_3d_texture(&device, &queue);
+        let fallbacks = Sm3FallbackViews {
+            grey_srgb: &v_init,
+            white_linear: &v_init,
+            light_attenuation: &v_init,
+            scene_color: &v_init,
+            scene_depth: &v_init,
+            repeat_sampler: &smp_r,
+            clamp_sampler: &smp_c,
+        };
+        let (sampler_group, plan) = build_sampler_bind_group_safe(
+            &device,
+            &pipe.sampler_layout,
+            &dual_ps,
+            &Sm3UniformExpressionSet::default(),
+            &Sm3MaterialData::default(),
+            None,
+            &v_init,
+            &v_init,
+            &v_init,
+            &fallbacks,
+            &cube_v,
+            &t3d_v,
+            &mut |_, _| None,
+        )
+        .expect("initial dual LA+SceneColor bind group must build");
+        assert!(
+            plan.as_ref()
+                .is_some_and(|p| p.uses_light_attenuation && p.uses_scene_color)
+        );
+
+        let ubuf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("synth dual uniform"),
+            size: (dual_ps.const_buffer_len.max(1) * 16) as u64,
+            usage: wgpu::BufferUsages::UNIFORM,
+            mapped_at_creation: false,
+        });
+        let uniform_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("synth dual ugroup"),
+            layout: &pipe.uniform_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: ubuf.as_entire_binding(),
+            }],
+        });
+
+        let mut scene = Sm3RuntimeScene {
+            stats: Sm3BindStats::default(),
+            basepass_by_batch: vec![Some(Sm3DrawBinding {
+                pipeline: pipe.clone(),
+                uniform_group,
+                sampler_group,
+                viewport_rebind: plan,
+                compiled_ps: Arc::new(dual_ps),
+                uniform_expressions: Default::default(),
+                material_data: Default::default(),
+                batch_uniforms: Default::default(),
+                arena_offset: 0,
+                uniform_bytes: 0,
+            })],
+            additive_sun_by_batch: vec![None],
+            uniform_arena: None,
+            uniform_staging: Vec::new(),
+            _fallback_cube_tex: cube_t,
+            _fallback_3d_tex: t3d_t,
+        };
+
+        // Probe shader using the exact sampler bind group layout: outputs
+        // (LA.r, LA.g, SceneColor.r, SceneColor.g) to verify both views remain distinct on GPU.
+        let probe_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("sm3 dual viewport probe"),
+            source: wgpu::ShaderSource::Wgsl(
+                r#"
+@group(0) @binding(0) var t_la: texture_2d<f32>;
+@group(0) @binding(1) var s_la: sampler;
+@group(0) @binding(2) var t_sc: texture_2d<f32>;
+@group(0) @binding(3) var s_sc: sampler;
+
+@vertex fn vs(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    let x = select(-1.0, 3.0, vid == 1u);
+    let y = select(-1.0, 3.0, vid == 2u);
+    return vec4<f32>(x, y, 0.0, 1.0);
+}
+@fragment fn fs() -> @location(0) vec4<f32> {
+    let la = textureSampleLevel(t_la, s_la, vec2<f32>(0.5, 0.5), 0.0);
+    let sc = textureSampleLevel(t_sc, s_sc, vec2<f32>(0.5, 0.5), 0.0);
+    return vec4<f32>(la.r, la.g, sc.r, sc.g);
+}
+"#
+                .into(),
+            ),
+        });
+        let probe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("sm3 dual viewport probe layout"),
+            bind_group_layouts: &[Some(&pipe.sampler_layout)],
+            immediate_size: 0,
+        });
+        let probe_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("sm3 dual viewport probe pipe"),
+            layout: Some(&probe_layout),
+            vertex: wgpu::VertexState {
+                module: &probe_shader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &probe_shader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let out_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("sm3 dual probe out"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let out_view = out_tex.create_view(&Default::default());
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sm3 dual probe readback"),
+            size: 256,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let sample_probe = |bg: &wgpu::BindGroup| -> [u8; 4] {
+            let mut enc = device.create_command_encoder(&Default::default());
+            {
+                let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("sm3 dual probe pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &out_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                rp.set_pipeline(&probe_pipe);
+                rp.set_bind_group(0, bg, &[]);
+                rp.draw(0..3, 0..1);
+            }
+            enc.copy_texture_to_buffer(
+                out_tex.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &readback,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(256),
+                        rows_per_image: Some(1),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+            );
+            queue.submit(std::iter::once(enc.finish()));
+            let slice = readback.slice(..4);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx.send(res);
+            });
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            rx.recv().unwrap().unwrap();
+            let mapped = slice.get_mapped_range().unwrap();
+            let px = [mapped[0], mapped[1], mapped[2], mapped[3]];
+            drop(mapped);
+            readback.unmap();
+            px
+        };
+
+        // 1. Bind distinct LightAttenuation (0,255,0) and SceneColor (255,128,0).
+        assert!(scene.rebind_viewport_targets(
+            &device,
+            &Sm3ViewportViews {
+                light_attenuation: &v_la_a,
+                scene_color: &v_sc,
+                scene_depth: &v_sd,
+            },
+            &smp_r,
+            &smp_c,
+        ));
+        let px1 = sample_probe(&scene.basepass(0).unwrap().sampler_group);
+        assert_eq!(px1, [0, 255, 255, 128]);
+
+        // 2. Now call standalone `rebind_light_attenuation` with (64,0,255):
+        // LightAttenuation must update to (64,0) while SceneColor MUST remain (255,128)!
+        assert!(scene.rebind_light_attenuation(&device, &v_la_b, &smp_r, &smp_c));
+        let px2 = sample_probe(&scene.basepass(0).unwrap().sampler_group);
+        assert_eq!(
+            px2,
+            [64, 0, 255, 128],
+            "rebind_light_attenuation must preserve SceneColorTexture instead of aliasing it to LightAttenuationTexture"
+        );
     }
 }

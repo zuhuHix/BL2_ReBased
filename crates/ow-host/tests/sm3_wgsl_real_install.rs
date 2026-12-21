@@ -921,11 +921,15 @@ fn real_install_phase4b_terrain_skinned_lights_refraction_proof() {
             )
             .expect("upload terrain");
             renderer.set_terrain(Some(terrain));
-            let _ = renderer.bind_terrain_sm3(
-                &device,
-                &queue,
-                Some(&terrain_sm3_data),
-                |_, _| None,
+            let terrain_sm3_stats = renderer
+                .bind_terrain_sm3(&device, &queue, Some(&terrain_sm3_data), |_, _| None)
+                .unwrap_or_else(|| {
+                    panic!("{map_name} bind_terrain_sm3 must return stats when terrain meshes exist")
+                });
+            assert!(
+                terrain_sm3_stats.bound_meshes > 0,
+                "{map_name} bind_terrain_sm3 must bind at least one terrain mesh (got 0/{})",
+                terrain_sm3_stats.total_meshes
             );
             renderer.sync_terrain_dynamic_lights_and_twilight(&queue);
         }
@@ -1142,6 +1146,18 @@ fn real_install_phase4b_terrain_skinned_lights_refraction_proof() {
             assert!(
                 sk.stats.bound_sections > 0,
                 "{map_name} must bind at least one skeletal material to SM3"
+            );
+        }
+        if map_name == "Sanctuary_P" || map_name == "Glacial_P" {
+            assert!(
+                dyn_lights > 0,
+                "{map_name} must upload cooked dynamic point/spot lights (got 0)"
+            );
+        }
+        if map_name == "Glacial_P" {
+            assert!(
+                sc_batches > 0,
+                "Glacial_P must bind translucent SceneColor/SceneDepth SM3 batches (got 0)"
             );
         }
         assert!(

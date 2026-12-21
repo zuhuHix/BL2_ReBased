@@ -11303,9 +11303,20 @@ impl SceneRenderer {
                 if let Some(e) = err {
                     eprintln!("render: light_attenuation texture validation error: {e}");
                     if let Some(sm3) = self.sm3_runtime.as_mut() {
-                        let _ = sm3.rebind_light_attenuation(
+                        let views = Sm3ViewportViews {
+                            light_attenuation: &self.shared_resources.white_linear,
+                            scene_color: self
+                                .scene_copy_targets
+                                .as_ref()
+                                .map_or(&self.shared_resources.grey, |t| &t.color_view),
+                            scene_depth: self
+                                .scene_copy_targets
+                                .as_ref()
+                                .map_or(&self.shared_resources.white_linear, |t| &t.depth_view),
+                        };
+                        let _ = sm3.rebind_viewport_targets(
                             device,
-                            &self.shared_resources.white_linear,
+                            &views,
                             &self.shared_resources.sampler,
                             &self.shared_resources.clamp_sampler,
                         );
@@ -11355,9 +11366,20 @@ impl SceneRenderer {
                         });
                     } else {
                         if let Some(sm3) = self.sm3_runtime.as_mut() {
-                            let _ = sm3.rebind_light_attenuation(
+                            let views = Sm3ViewportViews {
+                                light_attenuation: &self.shared_resources.white_linear,
+                                scene_color: self
+                                    .scene_copy_targets
+                                    .as_ref()
+                                    .map_or(&self.shared_resources.grey, |t| &t.color_view),
+                                scene_depth: self
+                                    .scene_copy_targets
+                                    .as_ref()
+                                    .map_or(&self.shared_resources.white_linear, |t| &t.depth_view),
+                            };
+                            let _ = sm3.rebind_viewport_targets(
                                 device,
-                                &self.shared_resources.white_linear,
+                                &views,
                                 &self.shared_resources.sampler,
                                 &self.shared_resources.clamp_sampler,
                             );
