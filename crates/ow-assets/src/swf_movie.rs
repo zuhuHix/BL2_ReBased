@@ -7984,7 +7984,7 @@ pub fn prepare_scope_swf_bundle_with_cache_dir(
 }
 
 #[cfg(test)]
-pub(crate) static SWF_CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
+static SWF_CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 fn lock_swf_cache_for_test() -> std::sync::MutexGuard<'static, ()> {
@@ -8156,6 +8156,7 @@ mod menu_vp1_tests {
     #[test]
     #[ignore = "reads installed Borderlands 2 packages (Startup.upk, WillowGame.upk, Sanctuary_P.upk)"]
     fn real_install_prepare_fast_travel_swf_bundle() {
+        let _guard = lock_swf_cache_for_test();
         let game_root = find_real_game_root()
             .expect("Borderlands 2 install not found (set OPENWILLOW_BL2)");
         let map_upk = game_root
@@ -8215,6 +8216,7 @@ mod menu_vp1_tests {
     #[test]
     #[ignore = "reads installed Borderlands 2 packages (Startup.upk, WillowGame.upk, Sanctuary_P.upk)"]
     fn real_install_prepares_vending_machine_swf_bundle() {
+        let _guard = lock_swf_cache_for_test();
         let game_root = find_real_game_root()
             .expect("Borderlands 2 install not found (set OPENWILLOW_BL2)");
         let bundle = prepare_vending_machine_swf_bundle(&game_root, None)
@@ -8335,6 +8337,7 @@ mod menu_vp1_tests {
     #[test]
     #[ignore = "reads installed Borderlands 2 packages (Startup.upk, WillowGame.upk)"]
     fn real_install_prepares_pause_menu_swf_bundle() {
+        let _guard = lock_swf_cache_for_test();
         let Some(game_root) = find_real_game_root() else {
             eprintln!(
                 "skipping real_install_prepares_pause_menu_swf_bundle: Borderlands 2 install not found (set OPENWILLOW_BL2)"
@@ -8531,6 +8534,7 @@ mod we4_aa_icon_tests {
     #[test]
     #[ignore = "reads installed Borderlands 2 packages (Startup.upk, WillowGame.upk, optional Tulip/Lilac DLCs)"]
     fn real_install_convert_hud_bundle_stages_all_six_vault_hunter_aa_icons() {
+        let _guard = lock_swf_cache_for_test();
         let game_root = find_real_game_root()
             .expect("Borderlands 2 install not found (set OW_BL2_ROOT or OPENWILLOW_BL2)");
         let cooked = install::cooked_or_join(&game_root).expect("resolve CookedPCConsole");
@@ -8907,6 +8911,7 @@ mod wf1_scope_tests {
     #[test]
     #[ignore = "reads installed Borderlands 2 Startup.upk (UI_Scopes.Scopes)"]
     fn real_install_prepare_scope_swf_bundle() {
+        let _guard = lock_swf_cache_for_test();
         let game_root = find_real_game_root()
             .expect("Borderlands 2 install not found (set OW_BL2_ROOT or OPENWILLOW_BL2)");
         let bundle = prepare_scope_swf_bundle(&game_root)
@@ -9200,6 +9205,7 @@ mod story_a1_echo_portrait_tests {
     #[test]
     #[ignore = "reads installed Borderlands 2 Startup.upk and WillowGame.upk"]
     fn real_install_convert_hud_bundle_stages_echo_portraits() {
+        let _guard = lock_swf_cache_for_test();
         let Some(game_root) = find_real_game_root() else {
             return;
         };

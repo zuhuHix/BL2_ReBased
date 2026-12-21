@@ -27,9 +27,15 @@ can add content that was impractical or impossible inside the original 32-bit ex
 
 ## Directory Layout
 
-Pass one or more `--mod-dir` directories (up to `MAX_MOD_DIRS = 16`). Each directory may either be
-a single mod folder containing `mod.json` or a parent folder holding up to `MAX_MODS_PER_DIR = 64`
-mod subfolders:
+> **CLI integration note:** The core discovery, sandboxing, Naga WGSL validation, and balance
+> overlay API is currently exposed via `ow_host::mod_sdk::ModRegistry::discover_for_install`
+> (and `ModRegistry::discover`). Passing `--mod-dir` directly to the `ow-host` CLI binary lands in
+> the follow-up CLI wiring step.
+
+Configure one or more `--mod-dir` directories (up to `MAX_MOD_DIRS = 16`). Each directory may
+either be a single mod folder containing `mod.json` or a parent folder holding up to
+`MAX_MODS_PER_DIR = 64` mod subfolders (scanning fails fast above `MAX_DIR_SCAN_ENTRIES = 1024`
+directory entries):
 
 ```text
 my_mods/
@@ -145,7 +151,12 @@ cutscene ID, or an audio cue key) to a file inside the mod root:
 - **Video extensions:** `.mp4`, `.webm`, `.mkv`, `.bik`
 - **Audio extensions:** `.ogg`, `.wav`, `.flac`
 
-### Balance Overlays (`balance/*.json` or inline `balance` object)
+### Balance Overlays (`balance` array of `.json` paths OR inline `balance` object)
+
+In `mod.json`, the `"balance"` field accepts **either** an array of relative `.json` file paths
+(as shown above) **or** a single inline JSON object with `"enemies"` and/or `"weapons"` maps (not
+both in the same field). Duplicate keys within a single balance overlay that differ only in ASCII
+case (for example `"CustomBrute"` and `"custombrute"`) are rejected as manifest errors.
 
 ```json
 {
@@ -189,14 +200,20 @@ safety bounds:
 ## Security, Sandboxing, and Hard Limits
 
 - **Strict path confinement:** Every relative asset path in `mod.json` rejects absolute paths,
-  leading `/` or `\`, drive or colon prefixes (`C:`, UNC), `.` and `..` components, NUL bytes, and
-  control characters. Targets are canonicalized and verified with `starts_with(&mod_root)` so
-  symlinks or directory junctions escaping the mod root are refused.
+  leading `/` or `\`, drive/UNC/ADS colon prefixes (`C:`, `\\server\`, `file:stream`), `.` and `..`
+  components, trailing `.` or space characters on path segments, Windows reserved device names
+  (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, with or without extensions), NUL bytes,
+  and control characters. Targets are canonicalized and verified with `starts_with(&mod_root)` so
+  symlinks or directory junctions escaping the mod root are refused. File reads open a single
+  handle, verify `is_file()`, and cap bytes with `Read::take(limit + 1)`.
 - **Bounded memory and discovery caps:**
   - `MAX_MOD_DIRS = 16`
   - `MAX_MODS_PER_DIR = 64`
+  - `MAX_DIR_SCAN_ENTRIES = 1024`
   - `MAX_MANIFEST_BYTES = 262_144` (256 KiB)
-  - `MAX_SHADER_BYTES = 524_288` (512 KiB)
+  - `MAX_SHADER_BYTES = 524_288` (512 KiB per file)
+  - `MAX_TOTAL_SHADER_BYTES_PER_MOD = 4_194_304` (4 MiB distinct shaders per mod; canonical paths deduplicated via `Arc<str>`)
+  - `MAX_TOTAL_SHADER_BYTES_REGISTRY = 33_554_432` (32 MiB distinct shaders across all mods)
   - `MAX_BALANCE_JSON_BYTES = 1_048_576` (1 MiB)
   - `MAX_MOD_ENTRIES_PER_MOD = 512`
 - **No dynamic native code loading:** Mods supply declarative JSON, `.upk` packages, Naga-validated

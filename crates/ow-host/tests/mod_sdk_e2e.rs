@@ -5,28 +5,47 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ow_host::mod_sdk::{
-    EnemyBalanceOverlay, MAX_MANIFEST_BYTES, MAX_MOD_DIRS, MAX_MOD_ENTRIES_PER_MOD,
-    MAX_MODS_PER_DIR, MAX_SHADER_BYTES, MAX_ENEMY_SPEED_UU_S, MAX_WEAPON_MAG_SIZE,
-    ModMediaKind, ModRegistry, ModSdkError, ModShaderKind, ModShaderStage, WeaponBalanceOverlay,
+    EnemyBalanceOverlay, MAX_CYLINDER_HALF_HEIGHT_UU, MAX_DIR_SCAN_ENTRIES, MAX_ENEMY_HP_MULT,
+    MAX_ENEMY_SPEED_UU_S, MAX_MANIFEST_BYTES, MAX_MOD_DIRS, MAX_MOD_ENTRIES_PER_MOD,
+    MAX_MODS_PER_DIR, MAX_SHADER_BYTES, MAX_TOTAL_SHADER_BYTES_PER_MOD, MAX_WEAPON_DAMAGE,
+    MAX_WEAPON_DAMAGE_MULT, MAX_WEAPON_FIRE_RATE_RPS, MAX_WEAPON_MAG_SIZE, MAX_WEAPON_RELOAD_SECS,
+    MIN_CYLINDER_RADIUS_UU, ModMediaKind, ModRegistry, ModSdkError, ModShaderKind, ModShaderStage,
+    WeaponBalanceOverlay,
 };
 use ow_host::{Install, REQUIRED_PACKAGES};
 
 static E2E_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
-fn scratch_dir(label: &str) -> PathBuf {
-    let seq = E2E_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "ow-mod-sdk-e2e-{}-{}-{}",
-        std::process::id(),
-        label,
-        seq
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
+/// RAII temp-directory guard so scratch folders never leak even if an assertion panics.
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(label: &str) -> Self {
+        let seq = E2E_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "ow-mod-sdk-e2e-{}-{}-{}",
+            std::process::id(),
+            label,
+            seq
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 fn write_file(path: &Path, bytes: &[u8]) {
@@ -59,9 +78,9 @@ fn cs_particles(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 #[test]
 fn deterministic_load_order_precedence_maps_loading_cards_shaders_media_and_balance() {
-    let root = scratch_dir("precedence");
-    let mods_root = root.join("mods");
-    let install_root = root.join("base_bl2");
+    let root = TempDirGuard::new("precedence");
+    let mods_root = root.path().join("mods");
+    let install_root = root.path().join("base_bl2");
     let cooked = install_root.join("WillowGame").join("CookedPCConsole");
     fs::create_dir_all(&cooked).unwrap();
     for pkg in REQUIRED_PACKAGES {
@@ -262,25 +281,35 @@ fn deterministic_load_order_precedence_maps_loading_cards_shaders_media_and_bala
     assert_eq!(weapon.damage, Some(45.0));
     assert_eq!(weapon.fire_rate_rps, Some(6.5));
     assert_eq!(weapon.magazine_size, Some(18));
-
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
-fn rejects_path_traversal_absolute_paths_nul_bytes_and_symlink_escapes() {
-    let root = scratch_dir("traversal");
-    let outside_secret = root.join("secret.upk");
+fn rejects_path_traversal_windows_hazards_ads_unc_device_names_and_symlink_escapes() {
+    let root = TempDirGuard::new("traversal");
+    let outside_secret = root.path().join("secret.upk");
     write_file(&outside_secret, b"OUTSIDE_SECRET");
 
-    let cases: [(&str, &str); 4] = [
+    let cases: [(&str, &str); 14] = [
         ("parent_dotdot", "../secret.upk"),
         ("nested_dotdot", "maps/../../secret.upk"),
         ("absolute_unix", "/etc/secret.upk"),
         ("nul_byte", "maps/bad\\u0000.upk"),
+        ("unc_path", "\\\\\\\\server\\\\share\\\\evil.upk"),
+        ("drive_abs", "C:\\\\Windows\\\\evil.upk"),
+        ("drive_rel", "C:evil.upk"),
+        ("ads_stream", "maps/foo.upk:hidden"),
+        ("trailing_dot", "maps/foo.upk."),
+        ("trailing_space", "maps/foo.upk "),
+        ("dotdot_space", ".. /secret.upk"),
+        ("reserved_nul", "NUL.upk"),
+        ("reserved_con", "maps/con.upk"),
+        ("reserved_com1", "maps/COM1.upk"),
     ];
 
     for (name, bad_path) in cases {
-        let mod_dir = root.join(format!("mod_{name}"));
+        let mod_dir = root.path().join(format!("mod_{name}"));
+        // Also place a benign file inside mod_dir so rejections are proven to be path-rule hits, not missing-file errors.
+        write_file(&mod_dir.join("maps/foo.upk"), b"SYNTH_UPK");
         let manifest = format!(
             r#"{{
                 "schema_version": 1,
@@ -298,8 +327,41 @@ fn rejects_path_traversal_absolute_paths_nul_bytes_and_symlink_escapes() {
         );
     }
 
+    // Reserved Windows device names on shader/balance paths too (`NUL.wgsl`, `CON.json`, `LPT9.wgsl`)
+    let dev_shader_mod = root.path().join("mod_nul_wgsl");
+    write_file(
+        &dev_shader_mod.join("mod.json"),
+        br#"{
+            "schema_version": 1,
+            "id": "mod_nul_wgsl",
+            "name": "Reserved WGSL",
+            "version": "1.0.0",
+            "shaders": [{ "target_material": "M_Nul", "wgsl": "shaders/NUL.wgsl" }]
+        }"#,
+    );
+    assert!(matches!(
+        ModRegistry::discover(&[dev_shader_mod]),
+        Err(ModSdkError::InvalidAssetPath { .. })
+    ));
+
+    let dev_bal_mod = root.path().join("mod_con_json");
+    write_file(
+        &dev_bal_mod.join("mod.json"),
+        br#"{
+            "schema_version": 1,
+            "id": "mod_con_json",
+            "name": "Reserved JSON",
+            "version": "1.0.0",
+            "balance": ["CON.json"]
+        }"#,
+    );
+    assert!(matches!(
+        ModRegistry::discover(&[dev_bal_mod]),
+        Err(ModSdkError::InvalidAssetPath { .. })
+    ));
+
     // Symlink escape test (create a file symlink pointing outside mod root when OS permits).
-    let sym_mod = root.join("mod_symlink");
+    let sym_mod = root.path().join("mod_symlink");
     fs::create_dir_all(sym_mod.join("maps")).unwrap();
     let link_path = sym_mod.join("maps/escaped.upk");
     let symlink_created = {
@@ -329,16 +391,14 @@ fn rejects_path_traversal_absolute_paths_nul_bytes_and_symlink_escapes() {
             "symlink escaping mod root must fail with InvalidAssetPath, got {err:?}"
         );
     }
-
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
-fn enforces_manifest_shader_dir_and_entry_caps() {
-    let root = scratch_dir("caps");
+fn enforces_manifest_shader_dir_scan_and_entry_caps() {
+    let root = TempDirGuard::new("caps");
 
     // 1. Oversized manifest (> MAX_MANIFEST_BYTES)
-    let big_manifest_mod = root.join("oversized_manifest");
+    let big_manifest_mod = root.path().join("oversized_manifest");
     let padding = "a".repeat(MAX_MANIFEST_BYTES + 64);
     let oversized_json = format!(
         r#"{{"schema_version":1,"id":"big","name":"Big","version":"1","description":"{padding}"}}"#
@@ -347,8 +407,8 @@ fn enforces_manifest_shader_dir_and_entry_caps() {
     let err = ModRegistry::discover(&[big_manifest_mod]).unwrap_err();
     assert!(matches!(err, ModSdkError::FileTooLarge { .. }), "got {err:?}");
 
-    // 2. Oversized WGSL shader (> MAX_SHADER_BYTES)
-    let big_shader_mod = root.join("oversized_shader");
+    // 2. Oversized single WGSL shader (> MAX_SHADER_BYTES)
+    let big_shader_mod = root.path().join("oversized_shader");
     let mut big_wgsl = String::with_capacity(MAX_SHADER_BYTES + 128);
     big_wgsl.push_str("// ");
     big_wgsl.push_str(&"x".repeat(MAX_SHADER_BYTES + 32));
@@ -368,8 +428,8 @@ fn enforces_manifest_shader_dir_and_entry_caps() {
     let err = ModRegistry::discover(&[big_shader_mod]).unwrap_err();
     assert!(matches!(err, ModSdkError::FileTooLarge { .. }), "got {err:?}");
 
-    // 3. > MAX_MODS_PER_DIR mods inside one --mod-dir root
-    let crowded = root.join("crowded_dir");
+    // 3. > MAX_MODS_PER_DIR mods inside one --mod-dir root (fails fast)
+    let crowded = root.path().join("crowded_dir");
     for i in 0..=MAX_MODS_PER_DIR {
         let m = crowded.join(format!("mod_{i:03}"));
         let manifest = format!(
@@ -389,9 +449,27 @@ fn enforces_manifest_shader_dir_and_entry_caps() {
         "got {err:?}"
     );
 
-    // 4. > MAX_MOD_DIRS roots
+    // 4. > MAX_DIR_SCAN_ENTRIES junk entries in one --mod-dir root (fails fast)
+    let noisy = root.path().join("noisy_dir");
+    fs::create_dir_all(&noisy).unwrap();
+    for i in 0..=MAX_DIR_SCAN_ENTRIES {
+        fs::write(noisy.join(format!("junk_{i:04}.txt")), b"").unwrap();
+    }
+    let err = ModRegistry::discover(&[noisy]).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ModSdkError::TooManyDirEntries {
+                limit: MAX_DIR_SCAN_ENTRIES,
+                ..
+            }
+        ),
+        "got {err:?}"
+    );
+
+    // 5. > MAX_MOD_DIRS roots
     let too_many_dirs: Vec<PathBuf> = (0..=MAX_MOD_DIRS)
-        .map(|i| root.join(format!("dir_{i}")))
+        .map(|i| root.path().join(format!("dir_{i}")))
         .collect();
     let err = ModRegistry::discover(&too_many_dirs).unwrap_err();
     assert!(
@@ -405,8 +483,8 @@ fn enforces_manifest_shader_dir_and_entry_caps() {
         "got {err:?}"
     );
 
-    // 5. > MAX_MOD_ENTRIES_PER_MOD entries in one mod
-    let bloated = root.join("bloated_mod");
+    // 6. > MAX_MOD_ENTRIES_PER_MOD entries in one mod
+    let bloated = root.path().join("bloated_mod");
     let mut media_entries = Vec::new();
     for i in 0..=MAX_MOD_ENTRIES_PER_MOD {
         media_entries.push(format!(r#"{{"cue":"cue_{i}","path":"a.ogg"}}"#));
@@ -428,16 +506,89 @@ fn enforces_manifest_shader_dir_and_entry_caps() {
         ),
         "got {err:?}"
     );
+}
 
-    let _ = fs::remove_dir_all(&root);
+#[test]
+fn shader_dedup_shares_arc_and_cumulative_byte_budget_caps_distinct_shaders() {
+    let root = TempDirGuard::new("shader-budget");
+
+    // Helper: generate a valid ~450 KiB WGSL shader (well under MAX_SHADER_BYTES = 512 KiB).
+    let make_padded_wgsl = |tag: usize| -> String {
+        let mut s = String::with_capacity(460 * 1024);
+        s.push_str("// ");
+        s.push_str(&format!("shader_{tag}_"));
+        s.push_str(&"p".repeat(450 * 1024));
+        s.push('\n');
+        s.push_str(VALID_MATERIAL_WGSL_A);
+        s
+    };
+
+    // 1. Reusing ONE 450 KiB canonical .wgsl across 12 material keys deduplicates onto one Arc<str>
+    //    (12 * 450 KiB = 5.4 MiB would exceed the 4 MiB cap if not deduplicated!).
+    let dedup_mod = root.path().join("dedup_mod");
+    write_file(
+        &dedup_mod.join("shaders/shared.wgsl"),
+        make_padded_wgsl(0).as_bytes(),
+    );
+    let mut shader_specs = Vec::new();
+    for i in 0..12 {
+        shader_specs.push(format!(
+            r#"{{"target_material":"M_Shared_{i}","kind":"material","wgsl":"shaders/shared.wgsl"}}"#
+        ));
+    }
+    write_file(
+        &dedup_mod.join("mod.json"),
+        format!(
+            r#"{{"schema_version":1,"id":"dedup_mod","name":"Dedup","version":"1.0.0","shaders":[{}]}}"#,
+            shader_specs.join(",")
+        )
+        .as_bytes(),
+    );
+    let reg = ModRegistry::discover(&[dedup_mod]).expect("deduped shader reuse must fit budget");
+    let first = reg.resolve_material_shader("m_shared_0").unwrap();
+    let last = reg.resolve_material_shader("m_shared_11").unwrap();
+    assert!(
+        Arc::ptr_eq(&first.wgsl_source, &last.wgsl_source),
+        "duplicate references to same canonical .wgsl must share one Arc<str>"
+    );
+
+    // 2. 10 DISTINCT 450 KiB .wgsl files (~4.5 MiB > MAX_TOTAL_SHADER_BYTES_PER_MOD = 4 MiB) MUST fail!
+    let over_budget_mod = root.path().join("over_budget_mod");
+    let mut distinct_specs = Vec::new();
+    for i in 0..10 {
+        let rel = format!("shaders/distinct_{i}.wgsl");
+        write_file(&over_budget_mod.join(&rel), make_padded_wgsl(i).as_bytes());
+        distinct_specs.push(format!(
+            r#"{{"target_material":"M_Dist_{i}","kind":"material","wgsl":"{rel}"}}"#
+        ));
+    }
+    write_file(
+        &over_budget_mod.join("mod.json"),
+        format!(
+            r#"{{"schema_version":1,"id":"over_budget_mod","name":"Over","version":"1.0.0","shaders":[{}]}}"#,
+            distinct_specs.join(",")
+        )
+        .as_bytes(),
+    );
+    let err = ModRegistry::discover(&[over_budget_mod]).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ModSdkError::ShaderBudgetExceeded {
+                limit_bytes: MAX_TOTAL_SHADER_BYTES_PER_MOD,
+                ..
+            }
+        ),
+        "expected ShaderBudgetExceeded, got {err:?}"
+    );
 }
 
 #[test]
 fn naga_wgsl_validation_accepts_valid_and_rejects_broken_shaders_with_diagnostics() {
-    let root = scratch_dir("naga-wgsl");
+    let root = TempDirGuard::new("naga-wgsl");
 
     // Syntax error
-    let mod_syn = root.join("bad_syntax");
+    let mod_syn = root.path().join("bad_syntax");
     write_file(
         &mod_syn.join("shaders/broken.wgsl"),
         b"@fragment fn fs_main( -> vec4<f32> { return vec4<f32>(1.0); }",
@@ -468,7 +619,7 @@ fn naga_wgsl_validation_accepts_valid_and_rejects_broken_shaders_with_diagnostic
     }
 
     // Type / semantic validation error
-    let mod_type = root.join("bad_type");
+    let mod_type = root.path().join("bad_type");
     write_file(
         &mod_type.join("vfx/bad_vfx.wgsl"),
         br#"
@@ -503,16 +654,60 @@ fn naga_wgsl_validation_accepts_valid_and_rejects_broken_shaders_with_diagnostic
         }
         other => panic!("expected InvalidWgslShader, got {other:?}"),
     }
-
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
-fn balance_overlays_reject_nan_inf_negative_and_out_of_range_and_clamp_safely() {
-    let root = scratch_dir("balance-reject");
+fn balance_overlays_reject_case_collisions_nan_inf_negative_and_clamp_all_fields() {
+    let root = TempDirGuard::new("balance-reject");
 
-    // 1. JSON overflow to Inf (`1e400`) -> rejected cleanly
-    let mod_inf = root.join("mod_inf");
+    // 1. Case-colliding enemy balance keys inside a single balance overlay -> explicit error
+    let mod_enemy_dup = root.path().join("mod_enemy_case_dup");
+    write_file(
+        &mod_enemy_dup.join("mod.json"),
+        br#"{
+            "schema_version": 1,
+            "id": "mod_enemy_case_dup",
+            "name": "Enemy Case Dup",
+            "version": "1.0.0",
+            "balance": {
+                "enemies": {
+                    "SynthRaider": { "hp_multiplier": 1.5 },
+                    "synthraider": { "hp_multiplier": 2.0 }
+                }
+            }
+        }"#,
+    );
+    let err_dup = ModRegistry::discover(&[mod_enemy_dup]).unwrap_err();
+    assert!(
+        matches!(err_dup, ModSdkError::InvalidManifest { ref reason, .. } if reason.contains("case-insensitive collision")),
+        "expected case-insensitive collision error, got {err_dup:?}"
+    );
+
+    // 2. Case-colliding weapon balance keys inside a single balance overlay -> explicit error
+    let mod_weapon_dup = root.path().join("mod_weapon_case_dup");
+    write_file(
+        &mod_weapon_dup.join("mod.json"),
+        br#"{
+            "schema_version": 1,
+            "id": "mod_weapon_case_dup",
+            "name": "Weapon Case Dup",
+            "version": "1.0.0",
+            "balance": {
+                "weapons": {
+                    "SynthGun": { "damage": 40.0 },
+                    "synthgun": { "damage": 80.0 }
+                }
+            }
+        }"#,
+    );
+    let err_wdup = ModRegistry::discover(&[mod_weapon_dup]).unwrap_err();
+    assert!(
+        matches!(err_wdup, ModSdkError::InvalidManifest { ref reason, .. } if reason.contains("case-insensitive collision")),
+        "expected case-insensitive collision error, got {err_wdup:?}"
+    );
+
+    // 3. JSON overflow to Inf (`1e400`) -> rejected cleanly
+    let mod_inf = root.path().join("mod_inf");
     write_file(
         &mod_inf.join("mod.json"),
         br#"{
@@ -527,8 +722,8 @@ fn balance_overlays_reject_nan_inf_negative_and_out_of_range_and_clamp_safely() 
     );
     assert!(ModRegistry::discover(&[mod_inf]).is_err());
 
-    // 2. Speed > 2500.0 -> rejected cleanly with InvalidBalanceValue
-    let mod_fast = root.join("mod_fast");
+    // 4. Speed > 2500.0 -> rejected cleanly with InvalidBalanceValue
+    let mod_fast = root.path().join("mod_fast");
     write_file(
         &mod_fast.join("mod.json"),
         br#"{
@@ -547,8 +742,8 @@ fn balance_overlays_reject_nan_inf_negative_and_out_of_range_and_clamp_safely() 
         "got {err:?}"
     );
 
-    // 3. Negative weapon damage -> rejected cleanly
-    let mod_neg = root.join("mod_neg");
+    // 5. Negative weapon damage -> rejected cleanly
+    let mod_neg = root.path().join("mod_neg");
     write_file(
         &mod_neg.join("mod.json"),
         br#"{
@@ -567,7 +762,7 @@ fn balance_overlays_reject_nan_inf_negative_and_out_of_range_and_clamp_safely() 
         "got {err:?}"
     );
 
-    // 4. Rust API clamping & NaN/Inf rejection
+    // 6. Rust API clamping & NaN/Inf rejection across ALL 4 enemy fields and ALL 5 weapon fields
     let enemy = EnemyBalanceOverlay {
         archetype_id: "synth_mob".to_string(),
         display_name: None,
@@ -578,25 +773,32 @@ fn balance_overlays_reject_nan_inf_negative_and_out_of_range_and_clamp_safely() 
         source_mod_id: "test".to_string(),
     };
     let clamped_e = enemy.sanitized_clamped().unwrap();
+    assert_eq!(clamped_e.hp_multiplier, Some(MAX_ENEMY_HP_MULT));
     assert_eq!(clamped_e.max_speed_uu_s, Some(MAX_ENEMY_SPEED_UU_S));
+    assert_eq!(clamped_e.cylinder_radius_uu, Some(MIN_CYLINDER_RADIUS_UU));
+    assert_eq!(
+        clamped_e.cylinder_half_height_uu,
+        Some(MAX_CYLINDER_HALF_HEIGHT_UU)
+    );
 
     let mut bad_weapon = WeaponBalanceOverlay {
         weapon_id: "synth_gun".to_string(),
         display_name: None,
         damage: Some(f32::NAN),
-        damage_multiplier: None,
-        fire_rate_rps: None,
+        damage_multiplier: Some(500.0),
+        fire_rate_rps: Some(500.0),
         magazine_size: Some(9999),
-        reload_seconds: None,
+        reload_seconds: Some(999.0),
         source_mod_id: "test".to_string(),
     };
     assert!(bad_weapon.validate().is_err());
     assert!(bad_weapon.sanitized_clamped().is_err());
-    bad_weapon.damage = Some(50.0);
-    assert_eq!(
-        bad_weapon.sanitized_clamped().unwrap().magazine_size,
-        Some(MAX_WEAPON_MAG_SIZE)
-    );
 
-    let _ = fs::remove_dir_all(&root);
+    bad_weapon.damage = Some(9_000_000.0);
+    let clamped_w = bad_weapon.sanitized_clamped().unwrap();
+    assert_eq!(clamped_w.damage, Some(MAX_WEAPON_DAMAGE));
+    assert_eq!(clamped_w.damage_multiplier, Some(MAX_WEAPON_DAMAGE_MULT));
+    assert_eq!(clamped_w.fire_rate_rps, Some(MAX_WEAPON_FIRE_RATE_RPS));
+    assert_eq!(clamped_w.magazine_size, Some(MAX_WEAPON_MAG_SIZE));
+    assert_eq!(clamped_w.reload_seconds, Some(MAX_WEAPON_RELOAD_SECS));
 }

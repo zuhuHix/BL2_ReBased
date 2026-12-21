@@ -31,7 +31,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use crate::{Install, REQUIRED_PACKAGES};
 
@@ -51,11 +53,20 @@ pub const MAX_MOD_DIRS: usize = 16;
 /// Maximum number of mod packages discovered inside a single `--mod-dir` root.
 pub const MAX_MODS_PER_DIR: usize = 64;
 
+/// Maximum total directory entries scanned inside a single `--mod-dir` root before failing fast.
+pub const MAX_DIR_SCAN_ENTRIES: usize = 1024;
+
 /// Maximum `mod.json` manifest file size in bytes (256 KiB).
 pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 
 /// Maximum custom `.wgsl` shader/VFX file size in bytes (512 KiB).
 pub const MAX_SHADER_BYTES: usize = 512 * 1024;
+
+/// Maximum cumulative distinct `.wgsl` shader bytes loaded by a single mod (4 MiB).
+pub const MAX_TOTAL_SHADER_BYTES_PER_MOD: usize = 4 * 1024 * 1024;
+
+/// Maximum cumulative distinct `.wgsl` shader bytes loaded across the whole registry (32 MiB).
+pub const MAX_TOTAL_SHADER_BYTES_REGISTRY: usize = 32 * 1024 * 1024;
 
 /// Maximum balance overlay `.json` file size in bytes (1 MiB).
 pub const MAX_BALANCE_JSON_BYTES: usize = 1024 * 1024;
@@ -126,6 +137,18 @@ pub enum ModSdkError {
         limit: usize,
         found: usize,
     },
+    /// A `--mod-dir` root exceeded `MAX_DIR_SCAN_ENTRIES` directory entries during discovery.
+    TooManyDirEntries {
+        dir: PathBuf,
+        limit: usize,
+        found: usize,
+    },
+    /// Cumulative distinct `.wgsl` shader source bytes exceeded the per-mod or registry cap.
+    ShaderBudgetExceeded {
+        mod_id: String,
+        limit_bytes: usize,
+        actual_bytes: usize,
+    },
     /// Two discovered mods declared the same normalized `id`.
     DuplicateModId { id: String },
     /// A mod exceeded `MAX_MOD_ENTRIES_PER_MOD`.
@@ -188,6 +211,19 @@ impl fmt::Display for ModSdkError {
                 f,
                 "mod directory {} contains {found} mods (max {limit})",
                 dir.display()
+            ),
+            ModSdkError::TooManyDirEntries { dir, limit, found } => write!(
+                f,
+                "mod directory {} exceeded scan limit ({found} entries, max {limit})",
+                dir.display()
+            ),
+            ModSdkError::ShaderBudgetExceeded {
+                mod_id,
+                limit_bytes,
+                actual_bytes,
+            } => write!(
+                f,
+                "mod {mod_id:?} exceeded cumulative WGSL shader byte budget: {actual_bytes} bytes (max {limit_bytes})"
             ),
             ModSdkError::DuplicateModId { id } => write!(f, "duplicate mod id {id:?}"),
             ModSdkError::TooManyEntriesInMod {
@@ -326,7 +362,7 @@ pub struct ModShaderEntry {
     pub key: String,
     pub kind: ModShaderKind,
     pub wgsl_path: PathBuf,
-    pub wgsl_source: String,
+    pub wgsl_source: Arc<str>,
     pub entry_points: Vec<(String, ModShaderStage)>,
     pub source_mod_id: String,
 }
@@ -671,7 +707,16 @@ impl ModRegistry {
                     message: e.to_string(),
                 })?;
                 let mut child_dirs: Vec<PathBuf> = Vec::new();
+                let mut scanned: usize = 0;
                 for entry in entries {
+                    scanned = scanned.saturating_add(1);
+                    if scanned > MAX_DIR_SCAN_ENTRIES {
+                        return Err(ModSdkError::TooManyDirEntries {
+                            dir: canon_dir,
+                            limit: MAX_DIR_SCAN_ENTRIES,
+                            found: scanned,
+                        });
+                    }
                     let entry = entry.map_err(|e| ModSdkError::Io {
                         path: canon_dir.clone(),
                         message: e.to_string(),
@@ -679,16 +724,16 @@ impl ModRegistry {
                     let path = entry.path();
                     if path.is_dir() && path.join(MOD_MANIFEST_FILENAME).is_file() {
                         child_dirs.push(path);
+                        if child_dirs.len() > MAX_MODS_PER_DIR {
+                            return Err(ModSdkError::TooManyModsInDir {
+                                dir: canon_dir,
+                                limit: MAX_MODS_PER_DIR,
+                                found: child_dirs.len(),
+                            });
+                        }
                     }
                 }
                 child_dirs.sort();
-                if child_dirs.len() > MAX_MODS_PER_DIR {
-                    return Err(ModSdkError::TooManyModsInDir {
-                        dir: canon_dir,
-                        limit: MAX_MODS_PER_DIR,
-                        found: child_dirs.len(),
-                    });
-                }
                 for child in child_dirs {
                     let canon_child = fs::canonicalize(&child).map_err(|e| ModSdkError::Io {
                         path: child,
@@ -734,15 +779,22 @@ impl ModRegistry {
         }
 
         let mut registry = Self::empty();
+        let mut shader_cache = ValidatedShaderCache::default();
         for candidate in candidates {
-            registry.apply_candidate(candidate)?;
+            registry.apply_candidate(candidate, &mut shader_cache)?;
         }
         Ok(registry)
     }
 
-    fn apply_candidate(&mut self, c: ParsedModCandidate) -> Result<(), ModSdkError> {
+    fn apply_candidate(
+        &mut self,
+        c: ParsedModCandidate,
+        shader_cache: &mut ValidatedShaderCache,
+    ) -> Result<(), ModSdkError> {
         let mod_id = c.manifest.id.clone();
         let mod_root = &c.root_dir;
+        let mut mod_shader_paths: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut mod_shader_bytes: usize = 0;
 
         // 1. Custom maps (.upk / .umap + optional loading card image)
         for map_spec in c.maps {
@@ -811,7 +863,7 @@ impl ModRegistry {
             );
         }
 
-        // 3. Custom native .wgsl shaders (Material / PostProcess), Naga-validated!
+        // 3. Custom native .wgsl shaders (Material / PostProcess), deduplicated & Naga-validated!
         for shader_spec in c.shaders {
             let wgsl_path = resolve_mod_asset_path(
                 &mod_id,
@@ -820,10 +872,14 @@ impl ModRegistry {
                 &SHADER_EXTENSIONS,
                 Some(MAX_SHADER_BYTES),
             )?;
-            let wgsl_source = read_bounded_utf8(&wgsl_path, MAX_SHADER_BYTES)?;
             let key = normalize_lookup_key(&shader_spec.key);
-            let entry_points =
-                validate_wgsl_shader(&mod_id, &key, &wgsl_path, &wgsl_source)?;
+            let (wgsl_source, entry_points) = shader_cache.load_or_reuse(
+                &mod_id,
+                &key,
+                &wgsl_path,
+                &mut mod_shader_paths,
+                &mut mod_shader_bytes,
+            )?;
             let entry = ModShaderEntry {
                 key: key.clone(),
                 kind: shader_spec.kind,
@@ -845,7 +901,7 @@ impl ModRegistry {
             }
         }
 
-        // 4. Custom native .wgsl VFX shaders, Naga-validated!
+        // 4. Custom native .wgsl VFX shaders, deduplicated & Naga-validated!
         for vfx_spec in c.vfx {
             let wgsl_path = resolve_mod_asset_path(
                 &mod_id,
@@ -854,10 +910,14 @@ impl ModRegistry {
                 &SHADER_EXTENSIONS,
                 Some(MAX_SHADER_BYTES),
             )?;
-            let wgsl_source = read_bounded_utf8(&wgsl_path, MAX_SHADER_BYTES)?;
             let key = normalize_lookup_key(&vfx_spec.vfx_id);
-            let entry_points =
-                validate_wgsl_shader(&mod_id, &key, &wgsl_path, &wgsl_source)?;
+            let (wgsl_source, entry_points) = shader_cache.load_or_reuse(
+                &mod_id,
+                &key,
+                &wgsl_path,
+                &mut mod_shader_paths,
+                &mut mod_shader_bytes,
+            )?;
             self.vfx_shaders.insert(
                 key.clone(),
                 ModShaderEntry {
@@ -1098,8 +1158,68 @@ fn verify_base_install(install: &Install) -> Result<(), ModSdkError> {
 }
 
 // ============================================================================
-// Naga WGSL Validation
+// Naga WGSL Validation & Deduplicated Shader Budget
 // ============================================================================
+
+#[derive(Default)]
+struct ValidatedShaderCache {
+    entries: BTreeMap<PathBuf, (Arc<str>, Vec<(String, ModShaderStage)>)>,
+    total_registry_bytes: usize,
+}
+
+impl ValidatedShaderCache {
+    fn load_or_reuse(
+        &mut self,
+        mod_id: &str,
+        key: &str,
+        canonical_path: &Path,
+        mod_seen_paths: &mut BTreeSet<PathBuf>,
+        mod_bytes: &mut usize,
+    ) -> Result<(Arc<str>, Vec<(String, ModShaderStage)>), ModSdkError> {
+        if let Some((source, eps)) = self.entries.get(canonical_path) {
+            if mod_seen_paths.insert(canonical_path.to_path_buf()) {
+                let next_mod = mod_bytes.saturating_add(source.len());
+                if next_mod > MAX_TOTAL_SHADER_BYTES_PER_MOD {
+                    return Err(ModSdkError::ShaderBudgetExceeded {
+                        mod_id: mod_id.to_string(),
+                        limit_bytes: MAX_TOTAL_SHADER_BYTES_PER_MOD,
+                        actual_bytes: next_mod,
+                    });
+                }
+                *mod_bytes = next_mod;
+            }
+            return Ok((Arc::clone(source), eps.clone()));
+        }
+
+        let raw = read_bounded_utf8(canonical_path, MAX_SHADER_BYTES)?;
+        let len = raw.len();
+        let next_mod = mod_bytes.saturating_add(len);
+        if next_mod > MAX_TOTAL_SHADER_BYTES_PER_MOD {
+            return Err(ModSdkError::ShaderBudgetExceeded {
+                mod_id: mod_id.to_string(),
+                limit_bytes: MAX_TOTAL_SHADER_BYTES_PER_MOD,
+                actual_bytes: next_mod,
+            });
+        }
+        let next_reg = self.total_registry_bytes.saturating_add(len);
+        if next_reg > MAX_TOTAL_SHADER_BYTES_REGISTRY {
+            return Err(ModSdkError::ShaderBudgetExceeded {
+                mod_id: mod_id.to_string(),
+                limit_bytes: MAX_TOTAL_SHADER_BYTES_REGISTRY,
+                actual_bytes: next_reg,
+            });
+        }
+
+        let eps = validate_wgsl_shader(mod_id, key, canonical_path, &raw)?;
+        let shared: Arc<str> = Arc::from(raw);
+        self.total_registry_bytes = next_reg;
+        *mod_bytes = next_mod;
+        mod_seen_paths.insert(canonical_path.to_path_buf());
+        self.entries
+            .insert(canonical_path.to_path_buf(), (Arc::clone(&shared), eps.clone()));
+        Ok((shared, eps))
+    }
+}
 
 /// Parses and validates a native `.wgsl` shader source string using `wgpu::naga` without creating
 /// a GPU device, returning the discovered `(entry_point_name, ModShaderStage)` list or a rich
@@ -1212,6 +1332,17 @@ pub fn resolve_mod_asset_path(
         if seg == ".." {
             return Err(err("parent directory traversal ('..') is forbidden".to_string()));
         }
+        if seg.ends_with('.') || seg.ends_with(' ') {
+            return Err(err(
+                "path segment must not end with '.' or ' ' (Windows normalization hazard)"
+                    .to_string(),
+            ));
+        }
+        if is_windows_reserved_device_name(seg) {
+            return Err(err(format!(
+                "Windows reserved device name {seg:?} is forbidden"
+            )));
+        }
         clean_rel.push(seg);
     }
 
@@ -1280,11 +1411,30 @@ pub fn resolve_mod_asset_path(
     Ok(canon_target)
 }
 
+fn is_windows_reserved_device_name(seg: &str) -> bool {
+    let stem = seg.split('.').next().unwrap_or(seg).trim_end();
+    const RESERVED: [&str; 22] = [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
+        "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    RESERVED.iter().any(|r| stem.eq_ignore_ascii_case(r))
+}
+
 fn read_bounded_utf8(path: &Path, limit_bytes: usize) -> Result<String, ModSdkError> {
-    let meta = fs::metadata(path).map_err(|e| ModSdkError::Io {
+    let file = fs::File::open(path).map_err(|e| ModSdkError::Io {
         path: path.to_path_buf(),
         message: e.to_string(),
     })?;
+    let meta = file.metadata().map_err(|e| ModSdkError::Io {
+        path: path.to_path_buf(),
+        message: e.to_string(),
+    })?;
+    if !meta.is_file() {
+        return Err(ModSdkError::InvalidManifest {
+            path: path.to_path_buf(),
+            reason: "path is not a regular file".to_string(),
+        });
+    }
     if meta.len() > limit_bytes as u64 {
         return Err(ModSdkError::FileTooLarge {
             path: path.to_path_buf(),
@@ -1292,10 +1442,16 @@ fn read_bounded_utf8(path: &Path, limit_bytes: usize) -> Result<String, ModSdkEr
             actual_bytes: meta.len(),
         });
     }
-    let bytes = fs::read(path).map_err(|e| ModSdkError::Io {
-        path: path.to_path_buf(),
-        message: e.to_string(),
-    })?;
+    let cap = usize::try_from(meta.len())
+        .unwrap_or(limit_bytes)
+        .min(limit_bytes);
+    let mut bytes = Vec::with_capacity(cap);
+    file.take((limit_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| ModSdkError::Io {
+            path: path.to_path_buf(),
+            message: e.to_string(),
+        })?;
     if bytes.len() > limit_bytes {
         return Err(ModSdkError::FileTooLarge {
             path: path.to_path_buf(),
@@ -1432,12 +1588,12 @@ fn parse_mod_candidate(canon_root: &Path) -> Result<ParsedModCandidate, ModSdkEr
             let map_id =
                 require_non_empty_str(m, "map_id", &canon_manifest, MAX_MOD_KEY_BYTES)?.to_string();
             let package =
-                require_non_empty_str(m, "package", &canon_manifest, MAX_REL_PATH_BYTES)?
+                require_raw_path_str(m, "package", &canon_manifest, MAX_REL_PATH_BYTES)?
                     .to_string();
             let title = optional_str(m, "title", &canon_manifest, MAX_MOD_KEY_BYTES)?
                 .unwrap_or_else(|| map_id.clone());
             let loading_image =
-                optional_str(m, "loading_image", &canon_manifest, MAX_REL_PATH_BYTES)?;
+                optional_raw_path_str(m, "loading_image", &canon_manifest, MAX_REL_PATH_BYTES)?;
             let tips = parse_tips_array(m.get("tips"), &canon_manifest)?;
             maps.push(MapSpec {
                 map_id,
@@ -1463,7 +1619,7 @@ fn parse_mod_candidate(canon_root: &Path) -> Result<ParsedModCandidate, ModSdkEr
             let map_id =
                 require_non_empty_str(c, "map_id", &canon_manifest, MAX_MOD_KEY_BYTES)?.to_string();
             let image =
-                require_non_empty_str(c, "image", &canon_manifest, MAX_REL_PATH_BYTES)?.to_string();
+                require_raw_path_str(c, "image", &canon_manifest, MAX_REL_PATH_BYTES)?.to_string();
             let title = optional_str(c, "title", &canon_manifest, MAX_MOD_KEY_BYTES)?;
             let tips = parse_tips_array(c.get("tips"), &canon_manifest)?;
             loading_cards.push(LoadingCardSpec {
@@ -1512,7 +1668,7 @@ fn parse_mod_candidate(canon_root: &Path) -> Result<ParsedModCandidate, ModSdkEr
                 }
             };
             let wgsl =
-                require_non_empty_str(s, "wgsl", &canon_manifest, MAX_REL_PATH_BYTES)?.to_string();
+                require_raw_path_str(s, "wgsl", &canon_manifest, MAX_REL_PATH_BYTES)?.to_string();
             shaders.push(ShaderSpec { key, kind, wgsl });
         }
     }
@@ -1531,7 +1687,7 @@ fn parse_mod_candidate(canon_root: &Path) -> Result<ParsedModCandidate, ModSdkEr
             let vfx_id =
                 require_non_empty_str(v, "vfx_id", &canon_manifest, MAX_MOD_KEY_BYTES)?.to_string();
             let wgsl =
-                require_non_empty_str(v, "wgsl", &canon_manifest, MAX_REL_PATH_BYTES)?.to_string();
+                require_raw_path_str(v, "wgsl", &canon_manifest, MAX_REL_PATH_BYTES)?.to_string();
             vfx.push(VfxSpec { vfx_id, wgsl });
         }
     }
@@ -1550,7 +1706,7 @@ fn parse_mod_candidate(canon_root: &Path) -> Result<ParsedModCandidate, ModSdkEr
             let cue_key =
                 require_non_empty_str(m, "cue", &canon_manifest, MAX_MOD_KEY_BYTES)?.to_string();
             let path =
-                require_non_empty_str(m, "path", &canon_manifest, MAX_REL_PATH_BYTES)?.to_string();
+                require_raw_path_str(m, "path", &canon_manifest, MAX_REL_PATH_BYTES)?.to_string();
             let kind = match optional_str(m, "kind", &canon_manifest, 16)?.as_deref() {
                 None => None,
                 Some("video") => Some(ModMediaKind::Video),
@@ -1692,6 +1848,14 @@ fn parse_balance_overlay_value(
                 source_mod_id: mod_id.to_string(),
             };
             overlay.validate()?;
+            if out.enemies.contains_key(&key) {
+                return Err(ModSdkError::InvalidManifest {
+                    path: path.to_path_buf(),
+                    reason: format!(
+                        "duplicate enemy balance key {raw_id:?} (case-insensitive collision on {key:?})"
+                    ),
+                });
+            }
             out.enemies.insert(key, overlay);
         }
     }
@@ -1745,6 +1909,14 @@ fn parse_balance_overlay_value(
                 source_mod_id: mod_id.to_string(),
             };
             overlay.validate()?;
+            if out.weapons.contains_key(&key) {
+                return Err(ModSdkError::InvalidManifest {
+                    path: path.to_path_buf(),
+                    reason: format!(
+                        "duplicate weapon balance key {raw_id:?} (case-insensitive collision on {key:?})"
+                    ),
+                });
+            }
             out.weapons.insert(key, overlay);
         }
     }
@@ -1863,6 +2035,60 @@ fn validate_mod_id(raw: &str, manifest_path: &Path) -> Result<String, ModSdkErro
 
 fn normalize_lookup_key(raw: &str) -> String {
     raw.trim().to_ascii_lowercase()
+}
+
+fn require_raw_path_str<'a>(
+    obj: &'a BTreeMap<String, JsonValue>,
+    field: &str,
+    path: &Path,
+    max_len: usize,
+) -> Result<&'a str, ModSdkError> {
+    let val = obj
+        .get(field)
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ModSdkError::InvalidManifest {
+            path: path.to_path_buf(),
+            reason: format!("missing or empty string field '{field}'"),
+        })?;
+    if val.len() > max_len {
+        return Err(ModSdkError::InvalidManifest {
+            path: path.to_path_buf(),
+            reason: format!("field '{field}' exceeds max length ({max_len})"),
+        });
+    }
+    Ok(val)
+}
+
+fn optional_raw_path_str(
+    obj: &BTreeMap<String, JsonValue>,
+    field: &str,
+    path: &Path,
+    max_len: usize,
+) -> Result<Option<String>, ModSdkError> {
+    let Some(val) = obj.get(field) else {
+        return Ok(None);
+    };
+    if matches!(val, JsonValue::Null) {
+        return Ok(None);
+    }
+    let s = val
+        .as_str()
+        .ok_or_else(|| ModSdkError::InvalidManifest {
+            path: path.to_path_buf(),
+            reason: format!("field '{field}' must be a string"),
+        })?;
+    if s.len() > max_len {
+        return Err(ModSdkError::InvalidManifest {
+            path: path.to_path_buf(),
+            reason: format!("field '{field}' exceeds max length ({max_len})"),
+        });
+    }
+    Ok(if s.is_empty() {
+        None
+    } else {
+        Some(s.to_string())
+    })
 }
 
 fn require_non_empty_str<'a>(
@@ -2391,6 +2617,15 @@ mod tests {
             "ok\0.wgsl",
             "./ok.wgsl",
             "sub//ok.wgsl",
+            "ok.wgsl.",
+            "ok.wgsl ",
+            ".. /ok.wgsl",
+            "NUL.wgsl",
+            "con.wgsl",
+            "COM1.wgsl",
+            "lpt9.wgsl",
+            "ok.wgsl:stream",
+            "\\\\server\\share\\ok.wgsl",
         ] {
             let res = resolve_mod_asset_path("m", &root, bad, &["wgsl"], None);
             assert!(
@@ -2398,6 +2633,8 @@ mod tests {
                 "expected InvalidAssetPath for {bad:?}, got {res:?}"
             );
         }
+        // Single-handle bounded reader refuses a directory path cleanly (`!meta.is_file()`).
+        assert!(read_bounded_utf8(&root, MAX_MANIFEST_BYTES).is_err());
         let _ = fs::remove_dir_all(&root);
     }
 

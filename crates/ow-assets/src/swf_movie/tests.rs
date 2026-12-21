@@ -445,6 +445,7 @@ fn import_url_normalization_and_font_only_inlining() {
 
 #[test]
 fn localization_loads_utf16_latin1_patched_overrides_and_rewrites_edit_text_and_actions() {
+    let _guard = lock_swf_cache_for_test();
     let dir = std::env::temp_dir().join(format!("ow-swf-loc-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -977,6 +978,7 @@ fn status_menu_bundle_resolve_asset_handles_relative_backslash_and_case() {
 #[test]
 #[ignore = "needs installed Borderlands 2 packages (C:\\Program Files (x86)\\Steam\\steamapps\\common\\Borderlands 2 or OPENWILLOW_BL2)"]
 fn installed_bl2_convert_hud_bundle_converts_all_five_movies() {
+    let _guard = lock_swf_cache_for_test();
     let install_root = std::env::var_os("OPENWILLOW_BL2")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2"));
@@ -1078,6 +1080,7 @@ fn installed_bl2_convert_hud_bundle_converts_all_five_movies() {
 #[test]
 #[ignore = "needs installed Borderlands 2 packages (OW_BL2_ROOT, OPENWILLOW_BL2, or C:\\Program Files (x86)\\Steam\\steamapps\\common\\Borderlands 2)"]
 fn convert_status_menu_bundle_real_install() {
+    let _guard = lock_swf_cache_for_test();
     let install_root = std::env::var_os("OW_BL2_ROOT")
         .or_else(|| std::env::var_os("OPENWILLOW_BL2"))
         .map(PathBuf::from)
