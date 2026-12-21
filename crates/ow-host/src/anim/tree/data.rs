@@ -190,6 +190,132 @@ impl Node {
     }
 }
 
+/// Local bone axis aimed at the look-at target (`Engine.Object.EAxis`: `AXIS_X = 1`, `AXIS_Y = 2`,
+/// `AXIS_Z = 4`; observed on cooked `WillowSkelControl_LookAtActor`, **UNVERIFIED** in game).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LookAtAxis {
+    #[default]
+    X,
+    Y,
+    Z,
+}
+
+impl LookAtAxis {
+    /// Decodes a UE3 `EAxis` byte (`1 = AXIS_X`, `2 = AXIS_Y`, `4 = AXIS_Z`).
+    pub const fn from_ue3_byte(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::X),
+            2 => Some(Self::Y),
+            4 => Some(Self::Z),
+            _ => None,
+        }
+    }
+
+    /// Decodes a UE3 `EAxis` enum name (`"AXIS_X"`, `"AXIS_Y"`, `"AXIS_Z"`, ASCII case-insensitive).
+    pub fn from_ue3_name(name: &str) -> Option<Self> {
+        let leaf = name.rsplit(['.', ':']).next().unwrap_or(name).trim();
+        if leaf.eq_ignore_ascii_case("AXIS_X") {
+            Some(Self::X)
+        } else if leaf.eq_ignore_ascii_case("AXIS_Y") {
+            Some(Self::Y)
+        } else if leaf.eq_ignore_ascii_case("AXIS_Z") {
+            Some(Self::Z)
+        } else {
+            None
+        }
+    }
+
+    /// Unit vector along this local bone axis, negated when `invert` is `true`.
+    pub const fn unit_vec(self, invert: bool) -> [f64; 3] {
+        let s = if invert { -1.0 } else { 1.0 };
+        match self {
+            Self::X => [s, 0.0, 0.0],
+            Self::Y => [0.0, s, 0.0],
+            Self::Z => [0.0, 0.0, s],
+        }
+    }
+}
+
+/// Cooked parameters of an `Engine.SkelControlLookAt` / `WillowGame.WillowSkelControl_LookAtActor`
+/// skeletal control (`Head`, `lEye`, `rEye`, etc.; **UNVERIFIED** in the running game).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct SkelControlLookAtSpec {
+    pub bone: String,
+    pub class: String,
+    pub path: String,
+    pub look_at_axis: LookAtAxis,
+    pub invert_look_at_axis: bool,
+    /// Dead-zone cone half-angle in degrees (`DeadZoneAngle`; no rotation inside this cone).
+    pub dead_zone_angle_deg: f32,
+    /// Inner maximum deflection angle in degrees (`MaxAngle`, clamped to `0.0..=180.0`).
+    pub max_angle_deg: f32,
+    /// Outer cutoff angle in degrees (`OuterMaxAngle`; when `disable_beyond_limit` is true, targets
+    /// beyond `max(max_angle_deg, outer_max_angle_deg)` are ignored).
+    pub outer_max_angle_deg: f32,
+    pub enable_limit: bool,
+    pub disable_beyond_limit: bool,
+    /// Control blend weight (`ControlStrength`, clamped to `0.0..=1.0`).
+    pub control_strength: f32,
+    /// Target smoothing rate (`TargetLocationInterpSpeed`).
+    pub target_interp_speed: f32,
+}
+
+impl SkelControlLookAtSpec {
+    /// Builds a validated `SkelControlLookAtSpec` with standard UE3 defaults (`AXIS_X`,
+    /// `dead_zone = 0`, `max = 90`, `outer_max = 90`, `strength = 1.0`).
+    pub fn new(
+        bone: impl Into<String>,
+        class: impl Into<String>,
+        path: impl Into<String>,
+    ) -> Self {
+        Self {
+            bone: bone.into(),
+            class: class.into(),
+            path: path.into(),
+            look_at_axis: LookAtAxis::X,
+            invert_look_at_axis: false,
+            dead_zone_angle_deg: 0.0,
+            max_angle_deg: 90.0,
+            outer_max_angle_deg: 90.0,
+            enable_limit: true,
+            disable_beyond_limit: true,
+            control_strength: 1.0,
+            target_interp_speed: 10.0,
+        }
+    }
+
+    /// Sanitizes all float limits/strengths to finite bounded ranges.
+    pub fn sanitized(mut self) -> Self {
+        self.dead_zone_angle_deg = if self.dead_zone_angle_deg.is_finite() {
+            self.dead_zone_angle_deg.clamp(0.0, 180.0)
+        } else {
+            0.0
+        };
+        self.max_angle_deg = if self.max_angle_deg.is_finite() {
+            self.max_angle_deg.clamp(0.0, 180.0)
+        } else {
+            90.0
+        };
+        self.outer_max_angle_deg = if self.outer_max_angle_deg.is_finite() {
+            self.outer_max_angle_deg.clamp(0.0, 180.0)
+        } else {
+            self.max_angle_deg
+        };
+        self.control_strength = if self.control_strength.is_finite() {
+            self.control_strength.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.target_interp_speed = if self.target_interp_speed.is_finite() && self.target_interp_speed >= 0.0 {
+            self.target_interp_speed.min(100.0)
+        } else {
+            10.0
+        };
+        self
+    }
+}
+
 /// A skeletal control named by the tree (`SkelControlLists`): counted and reported, not applied.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
@@ -210,6 +336,10 @@ pub struct TreeDef {
     pub root: NodeId,
     pub nodes: OrderedMap<NodeId, Node>,
     pub skel_controls: Vec<SkelControl>,
+    /// Decoded `SkelControlLookAt` / `WillowSkelControl_LookAtActor` bone look-at controls
+    /// evaluated after the node blend graph when [`super::Inputs::look_at_target_model_uu`] is set
+    /// (**UNVERIFIED** in game).
+    pub look_at_controls: Vec<SkelControlLookAtSpec>,
     /// Node classes the tree names but whose object is not a node (none expected); kept for the report.
     pub notes: Vec<String>,
 }
@@ -222,6 +352,7 @@ impl TreeDef {
             root,
             nodes,
             skel_controls: Vec::new(),
+            look_at_controls: Vec::new(),
             notes: Vec::new(),
         }
     }

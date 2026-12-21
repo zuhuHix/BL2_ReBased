@@ -687,6 +687,10 @@ impl OpRuntime {
     }
 }
 
+/// Maximum per-frame `InterpTrackVisibility` actor visibility overrides buffered by
+/// [`MatineeRuntime`] (host guard, **UNVERIFIED**).
+pub const MAX_MATINEE_VISIBILITY_OVERRIDES: usize = 256;
+
 /// Host-side clean-room `SeqAct_Interp` runtime (`ParityMode::Off` only; `NATIVE_KISMET_MATINEE.md`).
 #[derive(Debug, Clone, Default)]
 pub struct MatineeRuntime {
@@ -697,6 +701,9 @@ pub struct MatineeRuntime {
     graph_incomplete: DetMap<String, usize>,
     initialized_load_ops: bool,
     last_presentation: MatineePresentationFrame,
+    /// Bounded `(actor_path, visible)` visibility overrides emitted whenever `InterpTrackVisibility`
+    /// writes `Actor.bHidden` (`true` = visible, `false` = hidden; `UNVERIFIED` in game).
+    last_visibility_overrides: Vec<(String, bool)>,
     /// When true (live-play `ParityMode::Off` only), unsupported track classes, `bIsSkipped` /
     /// `bInterpForPathBuilding`, `SubTracks` / `IMR_LookAtGroup`, and unrelated graph incompleteness degrade
     /// gracefully into structured `skipped_diagnostics` counters instead of halting Tick 1 (UNVERIFIED).
@@ -756,6 +763,7 @@ impl MatineeRuntime {
             graph_incomplete: graph.incomplete.clone(),
             initialized_load_ops: false,
             last_presentation: MatineePresentationFrame::default(),
+            last_visibility_overrides: Vec::new(),
             live_play_diagnostics: false,
             activations: 0,
             skipped_diagnostics: DetMap::new(),
@@ -780,10 +788,23 @@ impl MatineeRuntime {
         self.kismet_driven
     }
 
-    /// Clears `last_presentation` at the start of a Kismet-driven frame so `activate()` and `tick()` accumulate
-    /// cleanly into one `MatineePresentationFrame`.
+    /// Clears `last_presentation` at the start of a Kismet-driven frame so `activate()` and
+    /// `tick()` accumulate cleanly into one presentation frame. Undrained visibility overrides
+    /// are preserved until explicitly drained via [`Self::drain_visibility_overrides`].
     pub fn clear_presentation_frame(&mut self) {
         self.last_presentation = MatineePresentationFrame::default();
+    }
+
+    /// Returns bounded `(actor_path, visible)` updates emitted by `InterpTrackVisibility` during
+    /// the most recent tick or activation (`true` = visible, `false` = hidden; `UNVERIFIED`).
+    pub fn last_visibility_overrides(&self) -> &[(String, bool)] {
+        &self.last_visibility_overrides
+    }
+
+    /// Drains bounded `(actor_path, visible)` updates emitted by `InterpTrackVisibility`
+    /// (`true` = visible, `false` = hidden; `UNVERIFIED`).
+    pub fn drain_visibility_overrides(&mut self) -> Vec<(String, bool)> {
+        std::mem::take(&mut self.last_visibility_overrides)
     }
 
     /// Drains all `fired_outputs` (`Completed`, `Reversed`, and `InterpTrackEvent` keys) across all registered ops
@@ -957,6 +978,7 @@ impl MatineeRuntime {
             entry,
             input,
             &mut self.last_presentation,
+            &mut self.last_visibility_overrides,
             live_off.then_some(&mut self.skipped_diagnostics),
         );
         match result {
@@ -1042,6 +1064,7 @@ impl MatineeRuntime {
                 state,
                 dt,
                 &mut self.last_presentation,
+                &mut self.last_visibility_overrides,
                 live_off.then_some(&mut self.skipped_diagnostics),
             )?;
         }
@@ -1409,6 +1432,40 @@ fn object_path(space: &ObjectSpace, o: ObjRef) -> String {
     }
     parts.reverse();
     parts.join(".")
+}
+
+fn actor_full_path_for_visibility(vm: &Vm, actor: ObjRef) -> String {
+    let Ok(obj) = vm.space.heap.get(actor) else {
+        return String::new();
+    };
+    match obj.origin {
+        ow_object::heap::Origin::Export { package, index }
+        | ow_object::heap::Origin::Resource { package, index } => {
+            vm.defs
+                .packages()
+                .get(package)
+                .path_of(index)
+                .unwrap_or_else(|_| vm.space.names.text(obj.name).into_owned())
+        }
+        ow_object::heap::Origin::Runtime | _ => {
+            let mut parts = Vec::new();
+            let mut cur = Some(actor);
+            let mut guard = 0usize;
+            while let Some(r) = cur {
+                if guard >= 32 {
+                    break;
+                }
+                guard += 1;
+                let Ok(o) = vm.space.heap.get(r) else {
+                    break;
+                };
+                parts.push(vm.space.names.text(o.name).into_owned());
+                cur = o.outer;
+            }
+            parts.reverse();
+            parts.join(".")
+        }
+    }
 }
 
 fn actor_key_of(space: &ObjectSpace, actor: Option<ObjRef>, group_name: &str) -> String {
@@ -1996,6 +2053,7 @@ fn activate_inactive(
     state: &mut OpRuntime,
     input: Input,
     presentation: &mut MatineePresentationFrame,
+    visibility_overrides: &mut Vec<(String, bool)>,
     mut skipped: Option<&mut DetMap<String, usize>>,
 ) -> Result<bool, VmError> {
     let Some(snap) = read_op_snapshot(&vm.space, state.op, state.position, skipped.as_deref_mut())? else {
@@ -2046,7 +2104,7 @@ fn activate_inactive(
 
     match input {
         Input::Play => {
-            run_play_action(vm, state, presentation, skipped.as_deref_mut())?;
+            run_play_action(vm, state, presentation, visibility_overrides, skipped.as_deref_mut())?;
         }
         Input::Reverse => {
             state.playing = true;
@@ -2061,7 +2119,16 @@ fn activate_inactive(
         Input::LastFrame => {
             state.last_frame_event_fired = true;
             state.skip_next_update = true;
-            update_interp(vm, state, state.interp_length, true, true, presentation, skipped.as_deref_mut())?;
+            update_interp(
+                vm,
+                state,
+                state.interp_length,
+                true,
+                true,
+                presentation,
+                visibility_overrides,
+                skipped.as_deref_mut(),
+            )?;
             state.playing = false;
             state.paused = false;
         }
@@ -2077,10 +2144,20 @@ fn run_play_action(
     vm: &mut Vm,
     state: &mut OpRuntime,
     presentation: &mut MatineePresentationFrame,
+    visibility_overrides: &mut Vec<(String, bool)>,
     mut skipped: Option<&mut DetMap<String, usize>>,
 ) -> Result<(), VmError> {
     if state.force_start_pos && !state.playing {
-        update_interp(vm, state, state.force_start_position, true, false, presentation, skipped.as_deref_mut())?;
+        update_interp(
+            vm,
+            state,
+            state.force_start_position,
+            true,
+            false,
+            presentation,
+            visibility_overrides,
+            skipped.as_deref_mut(),
+        )?;
     } else if state.rewind_on_play && (!state.playing || state.rewind_if_already_playing) {
         if state.no_reset_on_rewind {
             for g in &mut state.groups {
@@ -2099,7 +2176,16 @@ fn run_play_action(
                 }
             }
         }
-        update_interp(vm, state, 0.0, true, false, presentation, skipped.as_deref_mut())?;
+        update_interp(
+            vm,
+            state,
+            0.0,
+            true,
+            false,
+            presentation,
+            visibility_overrides,
+            skipped.as_deref_mut(),
+        )?;
     }
     state.playing = true;
     state.paused = false;
@@ -2113,6 +2199,7 @@ fn update_op(
     state: &mut OpRuntime,
     dt: f32,
     presentation: &mut MatineePresentationFrame,
+    visibility_overrides: &mut Vec<(String, bool)>,
     mut skipped: Option<&mut DetMap<String, usize>>,
 ) -> Result<(), VmError> {
     if state.skip_next_update {
@@ -2124,7 +2211,7 @@ fn update_op(
     if state.playing && inputs[Input::Pause.index()] {
         state.paused = !state.paused;
     } else if inputs[Input::Play.index()] {
-        run_play_action(vm, state, presentation, skipped.as_deref_mut())?;
+        run_play_action(vm, state, presentation, visibility_overrides, skipped.as_deref_mut())?;
     } else if inputs[Input::Reverse.index()] {
         state.playing = true;
         state.reverse = true;
@@ -2144,7 +2231,7 @@ fn update_op(
     for slot in &mut state.pending_inputs[0..5] {
         *slot = false;
     }
-    step_interp(vm, state, dt, presentation, skipped.as_deref_mut())?;
+    step_interp(vm, state, dt, presentation, visibility_overrides, skipped.as_deref_mut())?;
     sync_op_to_heap(vm, state)?;
     Ok(())
 }
@@ -2172,6 +2259,7 @@ fn step_interp(
     state: &mut OpRuntime,
     dt: f32,
     presentation: &mut MatineePresentationFrame,
+    visibility_overrides: &mut Vec<(String, bool)>,
     mut skipped: Option<&mut DetMap<String, usize>>,
 ) -> Result<(), VmError> {
     if !state.playing || state.paused || state.interp_data.is_none() {
@@ -2189,35 +2277,35 @@ fn step_interp(
     if !state.reverse {
         let new_pos = state.position + delta;
         if new_pos <= length {
-            update_interp(vm, state, new_pos, false, false, presentation, skipped.as_deref_mut())?;
+            update_interp(vm, state, new_pos, false, false, presentation, visibility_overrides, skipped.as_deref_mut())?;
         } else if !state.looping {
-            update_interp(vm, state, length, false, false, presentation, skipped.as_deref_mut())?;
+            update_interp(vm, state, length, false, false, presentation, visibility_overrides, skipped.as_deref_mut())?;
             state.playing = false;
             state.paused = false;
         } else {
-            update_interp(vm, state, length, false, false, presentation, skipped.as_deref_mut())?;
-            update_interp(vm, state, 0.0, true, false, presentation, skipped.as_deref_mut())?;
+            update_interp(vm, state, length, false, false, presentation, visibility_overrides, skipped.as_deref_mut())?;
+            update_interp(vm, state, 0.0, true, false, presentation, visibility_overrides, skipped.as_deref_mut())?;
             if length > 0.0 {
                 let rem = new_pos.rem_euclid(length);
                 let wrapped = if rem.is_finite() { rem.clamp(0.0, length) } else { 0.0 };
-                update_interp(vm, state, wrapped, false, false, presentation, skipped.as_deref_mut())?;
+                update_interp(vm, state, wrapped, false, false, presentation, visibility_overrides, skipped.as_deref_mut())?;
             }
         }
     } else {
         let new_pos = state.position - delta;
         if new_pos >= 0.0 {
-            update_interp(vm, state, new_pos, false, false, presentation, skipped.as_deref_mut())?;
+            update_interp(vm, state, new_pos, false, false, presentation, visibility_overrides, skipped.as_deref_mut())?;
         } else if !state.looping {
-            update_interp(vm, state, 0.0, false, false, presentation, skipped.as_deref_mut())?;
+            update_interp(vm, state, 0.0, false, false, presentation, visibility_overrides, skipped.as_deref_mut())?;
             state.playing = false;
             state.paused = false;
         } else {
-            update_interp(vm, state, 0.0, false, false, presentation, skipped.as_deref_mut())?;
-            update_interp(vm, state, length, true, false, presentation, skipped.as_deref_mut())?;
+            update_interp(vm, state, 0.0, false, false, presentation, visibility_overrides, skipped.as_deref_mut())?;
+            update_interp(vm, state, length, true, false, presentation, visibility_overrides, skipped.as_deref_mut())?;
             if length > 0.0 {
                 let rem = new_pos.rem_euclid(length);
                 let wrapped = if rem.is_finite() { rem.clamp(0.0, length) } else { 0.0 };
-                update_interp(vm, state, wrapped, false, false, presentation, skipped.as_deref_mut())?;
+                update_interp(vm, state, wrapped, false, false, presentation, visibility_overrides, skipped.as_deref_mut())?;
             }
         }
     }
@@ -2225,6 +2313,7 @@ fn step_interp(
 }
 
 /// `SeqAct_Interp::UpdateInterp` (`NATIVE_KISMET_MATINEE.md`, lines 111-116).
+#[allow(clippy::too_many_arguments)]
 fn update_interp(
     vm: &mut Vm,
     state: &mut OpRuntime,
@@ -2232,6 +2321,7 @@ fn update_interp(
     jump: bool,
     last_frame_only: bool,
     presentation: &mut MatineePresentationFrame,
+    visibility_overrides: &mut Vec<(String, bool)>,
     mut skipped: Option<&mut DetMap<String, usize>>,
 ) -> Result<(), VmError> {
     let length = state.interp_length;
@@ -2331,6 +2421,13 @@ fn update_interp(
                         write_opt_scalar(&mut vm.space, actor, "bHidden", Value::Bool(new_hidden), PropKind::Bool)?;
                         if !state.client_side_only && cond == track::VisibilityCondition::Always {
                             write_opt_scalar(&mut vm.space, actor, "bNetDirty", Value::Bool(true), PropKind::Bool)?;
+                        }
+                        let actor_path = actor_full_path_for_visibility(vm, actor);
+                        if !actor_path.is_empty() {
+                            if visibility_overrides.len() >= MAX_MATINEE_VISIBILITY_OVERRIDES {
+                                visibility_overrides.remove(0);
+                            }
+                            visibility_overrides.push((actor_path, !new_hidden));
                         }
                     }
                 }

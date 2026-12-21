@@ -33,24 +33,34 @@
 use std::fmt;
 
 use ow_assets::animation::BoundClip;
+use ow_core::num::{acos_f64, cos_f64, sin_f64, sqrt_f64};
 use ow_core::{DetMap, DetSet, NotYet, OrderedMap};
+use ow_package::package::Package;
+use ow_package::props::{self, ArrayScope, ArrayTyper, ElementType, PropValue};
 
-use super::data::{Kind, NodeId, Selector, TreeDef};
-use crate::anim::math::{Quat, mul, nlerp, normalize};
+use super::data::{Kind, LookAtAxis, NodeId, Selector, SkelControlLookAtSpec, TreeDef};
+use crate::anim::math::{Quat, affine, mul, nlerp, normalize};
 use crate::anim::pose::{AnimError, Local, Skeleton, Wrap};
+use crate::frame::Affine;
 
 /// Deepest evaluation recursion (the graph check bounds the tree to the same depth).
 pub const MAX_EVAL_DEPTH: usize = super::graph::MAX_DEPTH;
 /// Most path steps [`Driver::effective_weights`] walks (a shared node is walked once per path).
 pub const MAX_WEIGHT_VISITS: usize = 100_000;
 
-/// One notify of a clip: when, and what (the notify object's class).
+/// One notify of a clip: when, what (the notify object's class), and optional resolved Wwise event
+/// & bone name (`AnimNotify_AkEvent.AkEvent` / `BoneName`).
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub struct Notify {
     /// Seconds in the clip's own time (`SequenceLength` units).
     pub time: f32,
     pub what: String,
+    /// Optional resolved event name (e.g. `"Ak_Play_CT_ServoShort_HighPerc"` for
+    /// `AnimNotify_AkEvent`).
+    pub event_name: Option<String>,
+    /// Optional bone name (`AnimNotify_AkEvent.BoneName`).
+    pub bone_name: Option<String>,
 }
 
 impl Notify {
@@ -58,7 +68,25 @@ impl Notify {
         Notify {
             time,
             what: what.into(),
+            event_name: None,
+            bone_name: None,
         }
+    }
+
+    pub fn with_event_name(mut self, event_name: impl Into<String>) -> Self {
+        let s = event_name.into();
+        let trimmed = s.trim();
+        self.event_name =
+            (!trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("None")).then(|| trimmed.to_string());
+        self
+    }
+
+    pub fn with_bone_name(mut self, bone_name: impl Into<String>) -> Self {
+        let s = bone_name.into();
+        let trimmed = s.trim();
+        self.bone_name =
+            (!trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("None")).then(|| trimmed.to_string());
+        self
     }
 }
 
@@ -168,6 +196,9 @@ pub struct Inputs {
     pub flags: DetMap<String, bool>,
     /// The blend time of a blend list whose class has no `BlendTime` (the native callers pass one; not read).
     pub default_blend_time: f32,
+    /// Optional model-space look-at target `[x, y, z]` (uu) applied to `TreeDef::look_at_controls`
+    /// (`WillowSkelControl_LookAtActor` / `SkelControlLookAt`; **UNVERIFIED** in game).
+    pub look_at_target_model_uu: Option<[f32; 3]>,
 }
 
 impl Default for Inputs {
@@ -178,6 +209,7 @@ impl Default for Inputs {
             select: DetMap::new(),
             flags: DetMap::new(),
             default_blend_time: 0.2,
+            look_at_target_model_uu: None,
         }
     }
 }
@@ -300,6 +332,9 @@ pub struct NotifyEvent {
     pub node: NodeId,
     pub clip: String,
     pub notify: Notify,
+    /// Resolved event name mirrored from `notify.event_name` (e.g. `AnimNotify_AkEvent`'s Wwise
+    /// event leaf name), so audio bridges can dispatch directly without guessing from `notify.what`.
+    pub event_name: Option<String>,
 }
 
 /// What evaluations met, accumulated over a run.
@@ -791,10 +826,23 @@ impl<'a> Driver<'a> {
         (out, dropped)
     }
 
-    /// The pose now: one local transform per skeleton bone.
+    /// The pose now: one local transform per skeleton bone (with any configured
+    /// [`TreeDef::look_at_controls`] applied when [`Inputs::look_at_target_model_uu`] is set).
     pub fn locals(&mut self) -> Result<Vec<Local>, EvalError> {
         let mut memo: Memo = DetMap::new();
-        self.eval(self.tree.root, 0, false, &mut memo)
+        let mut locals = self.eval(self.tree.root, 0, false, &mut memo)?;
+        if let Some(target_model_uu) = self.inputs.look_at_target_model_uu
+            && !self.tree.look_at_controls.is_empty()
+        {
+            let _ = apply_skel_control_look_at(
+                self.skeleton,
+                &mut locals,
+                &self.tree.look_at_controls,
+                target_model_uu,
+                1.0,
+            );
+        }
+        Ok(locals)
     }
 
     /// Node `id`'s pose. `additive` is set below an additive input: there a missing clip is the identity delta, not
@@ -1063,6 +1111,11 @@ fn check_inputs(inputs: &Inputs) -> Result<(), EvalError> {
     if !(inputs.default_blend_time.is_finite() && inputs.default_blend_time >= 0.0) {
         return Err(EvalError::BadInput("default_blend_time"));
     }
+    if let Some(target) = inputs.look_at_target_model_uu
+        && !target.iter().all(|c| c.is_finite())
+    {
+        return Err(EvalError::BadInput("look_at_target_model_uu"));
+    }
     Ok(())
 }
 
@@ -1190,8 +1243,447 @@ fn notifies(
             out.push(NotifyEvent {
                 node,
                 clip: clip.to_string(),
+                event_name: n.event_name.clone(),
                 notify: n.clone(),
             });
         }
     }
+}
+
+struct SkelControlListsTyper;
+
+impl ArrayTyper for SkelControlListsTyper {
+    fn element(&self, scope: &ArrayScope<'_>, property: &str) -> Option<ElementType> {
+        if scope.path.is_empty() && property.eq_ignore_ascii_case("SkelControlLists") {
+            Some(ElementType::Struct("SkelControlListHead".into()))
+        } else {
+            None
+        }
+    }
+}
+
+/// Extracts cooked `Engine.SkelControlLookAt` / `WillowGame.WillowSkelControl_LookAtActor`
+/// skeletal controls directly from `AnimTree` exports in `pkg` (optionally filtered by an
+/// `AnimTree` path or leaf substring, ASCII case-insensitively; **UNVERIFIED** in game).
+pub fn extract_look_at_controls_from_package(
+    pkg: &Package,
+    tree_filter: Option<&str>,
+) -> Vec<SkelControlLookAtSpec> {
+    let filter_lower = tree_filter.map(|s| s.trim().to_ascii_lowercase());
+    let mut out = Vec::new();
+    for idx in 1..=pkg.exports.len() {
+        let Ok(exp_i32) = i32::try_from(idx) else {
+            continue;
+        };
+        let Ok(obj) = pkg.object(exp_i32) else {
+            continue;
+        };
+        let Ok(cls) = pkg.path_of(obj.class) else {
+            continue;
+        };
+        let cls_leaf = cls.rsplit('.').next().unwrap_or(&cls);
+        if !cls_leaf.eq_ignore_ascii_case("AnimTree")
+            && !cls_leaf.eq_ignore_ascii_case("WillowAnimTree")
+        {
+            continue;
+        }
+        let Ok(tree_path) = pkg.path_of(exp_i32) else {
+            continue;
+        };
+        if let Some(ref f) = filter_lower
+            && !f.is_empty()
+            && !tree_path.to_ascii_lowercase().contains(f)
+        {
+            continue;
+        }
+        let Ok(tree_props) = props::read_tagged(pkg, exp_i32, 4, &SkelControlListsTyper) else {
+            continue;
+        };
+        let Some(lists) = tree_props.entries.iter().find_map(|e| {
+            if e.index == 0
+                && e.name.eq_ignore_ascii_case("SkelControlLists")
+                && let PropValue::Array(ref items) = e.value
+            {
+                Some(items)
+            } else {
+                None
+            }
+        }) else {
+            continue;
+        };
+        for item in lists {
+            let PropValue::Struct { fields, .. } = item else {
+                continue;
+            };
+            let bone = fields.iter().find_map(|f| {
+                if f.name.eq_ignore_ascii_case("BoneName")
+                    && let PropValue::Name(ref n) = f.value
+                {
+                    let trimmed = n.trim();
+                    (!trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("None"))
+                        .then(|| trimmed.to_string())
+                } else {
+                    None
+                }
+            });
+            let Some(bone) = bone else {
+                continue;
+            };
+            let mut cursor = fields.iter().find_map(|f| {
+                if f.name.eq_ignore_ascii_case("ControlHead")
+                    && let PropValue::Object(r) = f.value
+                    && r > 0
+                {
+                    Some(r)
+                } else {
+                    None
+                }
+            });
+            let mut hops = 0usize;
+            let mut visited: DetSet<i32> = DetSet::new();
+            while let Some(ctrl_ref) = cursor {
+                if hops >= super::load::MAX_CONTROL_CHAIN || !visited.insert(ctrl_ref) {
+                    break;
+                }
+                hops += 1;
+                let Ok(ctrl_obj) = pkg.object(ctrl_ref) else {
+                    break;
+                };
+                let Ok(ctrl_cls) = pkg.path_of(ctrl_obj.class) else {
+                    break;
+                };
+                let Ok(ctrl_path) = pkg.path_of(ctrl_ref) else {
+                    break;
+                };
+                let Ok(ctrl_props) = props::read_tagged(pkg, ctrl_ref, 4, &props::NoArrayTypes) else {
+                    break;
+                };
+                let ctrl_leaf = ctrl_cls.rsplit('.').next().unwrap_or(&ctrl_cls);
+                if ctrl_leaf.to_ascii_lowercase().contains("skelcontrollookat")
+                    || ctrl_leaf.to_ascii_lowercase().contains("lookatactor")
+                {
+                    let mut spec = SkelControlLookAtSpec::new(bone.clone(), ctrl_cls, ctrl_path);
+                    for p in &ctrl_props.entries {
+                        if p.index != 0 {
+                            continue;
+                        }
+                        if p.name.eq_ignore_ascii_case("LookAtAxis") {
+                            match &p.value {
+                                PropValue::Enum(value) => {
+                                    if let Some(ax) = LookAtAxis::from_ue3_name(value) {
+                                        spec.look_at_axis = ax;
+                                    }
+                                }
+                                PropValue::Byte(b) => {
+                                    if let Some(ax) = LookAtAxis::from_ue3_byte(*b) {
+                                        spec.look_at_axis = ax;
+                                    }
+                                }
+                                PropValue::Name(n) => {
+                                    if let Some(ax) = LookAtAxis::from_ue3_name(n) {
+                                        spec.look_at_axis = ax;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        } else if p.name.eq_ignore_ascii_case("bInvertLookAtAxis")
+                            && let PropValue::Bool(b) = p.value
+                        {
+                            spec.invert_look_at_axis = b;
+                        } else if p.name.eq_ignore_ascii_case("DeadZoneAngle")
+                            && let PropValue::Float(v) = p.value
+                        {
+                            spec.dead_zone_angle_deg = v;
+                        } else if p.name.eq_ignore_ascii_case("MaxAngle")
+                            && let PropValue::Float(v) = p.value
+                        {
+                            spec.max_angle_deg = v;
+                        } else if p.name.eq_ignore_ascii_case("OuterMaxAngle")
+                            && let PropValue::Float(v) = p.value
+                        {
+                            spec.outer_max_angle_deg = v;
+                        } else if p.name.eq_ignore_ascii_case("bEnableLimit")
+                            && let PropValue::Bool(b) = p.value
+                        {
+                            spec.enable_limit = b;
+                        } else if p.name.eq_ignore_ascii_case("bDisableBeyondLimit")
+                            && let PropValue::Bool(b) = p.value
+                        {
+                            spec.disable_beyond_limit = b;
+                        } else if p.name.eq_ignore_ascii_case("ControlStrength")
+                            && let PropValue::Float(v) = p.value
+                        {
+                            spec.control_strength = v;
+                        } else if p.name.eq_ignore_ascii_case("TargetLocationInterpSpeed")
+                            && let PropValue::Float(v) = p.value
+                        {
+                            spec.target_interp_speed = v;
+                        }
+                    }
+                    out.push(spec.sanitized());
+                }
+                cursor = ctrl_props.entries.iter().find_map(|p| {
+                    if p.index == 0
+                        && p.name.eq_ignore_ascii_case("NextControl")
+                        && let PropValue::Object(next) = p.value
+                        && next > 0
+                    {
+                        Some(next)
+                    } else {
+                        None
+                    }
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Applies a slice of [`SkelControlLookAtSpec`] bone controls to `locals` so each matched bone
+/// aims its cooked [`LookAtAxis`] (optionally inverted) toward `target_model_uu` (model space, uu)
+/// within its clamped `[DeadZoneAngle, MaxAngle]` / `OuterMaxAngle` limits.
+///
+/// Rejects non-finite targets/weights (`0` bones modified, `locals` untouched). Returns the number
+/// of bones rotated (**UNVERIFIED** in the running game).
+pub fn apply_skel_control_look_at(
+    skeleton: &Skeleton,
+    locals: &mut [Local],
+    controls: &[SkelControlLookAtSpec],
+    target_model_uu: [f32; 3],
+    weight_scale: f32,
+) -> usize {
+    let n = skeleton.bone_count();
+    if n == 0
+        || locals.len() != n
+        || controls.is_empty()
+        || !target_model_uu.iter().all(|c| c.is_finite())
+        || !weight_scale.is_finite()
+        || weight_scale <= 0.0
+    {
+        return 0;
+    }
+    let global_weight = f64::from(weight_scale.clamp(0.0, 1.0));
+    let target = [
+        f64::from(target_model_uu[0]),
+        f64::from(target_model_uu[1]),
+        f64::from(target_model_uu[2]),
+    ];
+    let mut applied = 0usize;
+    for raw_ctrl in controls {
+        let ctrl = raw_ctrl.clone().sanitized();
+        let strength = f64::from(ctrl.control_strength) * global_weight;
+        if strength <= 1e-6 || (ctrl.enable_limit && ctrl.max_angle_deg <= 1e-4) {
+            continue;
+        }
+        let Some(bone_idx) = skeleton
+            .names
+            .iter()
+            .position(|b| b.eq_ignore_ascii_case(&ctrl.bone))
+        else {
+            continue;
+        };
+        // Compose ancestor chain so parent-space and bone model-space bases are exact even after
+        // earlier parent look-at bones (e.g. `Head` before `lEye` / `rEye`) were rotated.
+        let mut ancestors = Vec::new();
+        let mut cur = skeleton.parents[bone_idx];
+        let mut valid_chain = true;
+        while let Some(p) = cur {
+            if p >= n || ancestors.len() >= n {
+                valid_chain = false;
+                break;
+            }
+            ancestors.push(p);
+            cur = skeleton.parents[p];
+        }
+        if !valid_chain {
+            continue;
+        }
+        ancestors.reverse();
+        let mut parent_model = Affine::IDENTITY;
+        for a in ancestors {
+            let Some(local_aff) = affine(locals[a].rotation, locals[a].translation) else {
+                valid_chain = false;
+                break;
+            };
+            parent_model = local_aff.then(&parent_model);
+        }
+        if !valid_chain {
+            continue;
+        }
+        let Some(bone_local_aff) = affine(locals[bone_idx].rotation, locals[bone_idx].translation)
+        else {
+            continue;
+        };
+        let bone_model = bone_local_aff.then(&parent_model);
+        let to_target = [
+            target[0] - bone_model.translation[0],
+            target[1] - bone_model.translation[1],
+            target[2] - bone_model.translation[2],
+        ];
+        let dist = sqrt_f64(
+            to_target[0] * to_target[0]
+                + to_target[1] * to_target[1]
+                + to_target[2] * to_target[2],
+        );
+        if !dist.is_finite() || dist <= 1e-4 {
+            continue;
+        }
+        let desired_dir = [to_target[0] / dist, to_target[1] / dist, to_target[2] / dist];
+
+        // Current bone look axis expressed in model space (row-vector UE3 `v * R_bone_model`).
+        let local_axis = ctrl.look_at_axis.unit_vec(ctrl.invert_look_at_axis);
+        let cur_dir_raw = [
+            local_axis[0] * bone_model.rows[0][0]
+                + local_axis[1] * bone_model.rows[1][0]
+                + local_axis[2] * bone_model.rows[2][0],
+            local_axis[0] * bone_model.rows[0][1]
+                + local_axis[1] * bone_model.rows[1][1]
+                + local_axis[2] * bone_model.rows[2][1],
+            local_axis[0] * bone_model.rows[0][2]
+                + local_axis[1] * bone_model.rows[1][2]
+                + local_axis[2] * bone_model.rows[2][2],
+        ];
+        let cur_len = sqrt_f64(
+            cur_dir_raw[0] * cur_dir_raw[0]
+                + cur_dir_raw[1] * cur_dir_raw[1]
+                + cur_dir_raw[2] * cur_dir_raw[2],
+        );
+        if !cur_len.is_finite() || cur_len <= 1e-6 {
+            continue;
+        }
+        let cur_dir = [
+            cur_dir_raw[0] / cur_len,
+            cur_dir_raw[1] / cur_len,
+            cur_dir_raw[2] / cur_len,
+        ];
+
+        let dot = (cur_dir[0] * desired_dir[0]
+            + cur_dir[1] * desired_dir[1]
+            + cur_dir[2] * desired_dir[2])
+            .clamp(-1.0, 1.0);
+        let angle_rad = acos_f64(dot);
+        if !angle_rad.is_finite() || angle_rad <= 1e-6 {
+            continue;
+        }
+        let angle_deg = angle_rad.to_degrees();
+        let dead_zone = f64::from(ctrl.dead_zone_angle_deg);
+        let max_angle = f64::from(ctrl.max_angle_deg);
+        let outer_max = f64::from(ctrl.outer_max_angle_deg).max(max_angle);
+        if angle_deg <= dead_zone {
+            continue;
+        }
+        if ctrl.enable_limit && ctrl.disable_beyond_limit && angle_deg > outer_max {
+            continue;
+        }
+        let clamped_deg = if ctrl.enable_limit {
+            (angle_deg - dead_zone).min(max_angle)
+        } else {
+            angle_deg - dead_zone
+        };
+        let effective_rad = (clamped_deg * strength).to_radians();
+        if !effective_rad.is_finite() || effective_rad <= 1e-6 {
+            continue;
+        }
+
+        // Cross product `cur_dir x desired_dir` gives the model-space axis rotating `cur_dir` -> `desired_dir`.
+        let cross_model = [
+            cur_dir[1] * desired_dir[2] - cur_dir[2] * desired_dir[1],
+            cur_dir[2] * desired_dir[0] - cur_dir[0] * desired_dir[2],
+            cur_dir[0] * desired_dir[1] - cur_dir[1] * desired_dir[0],
+        ];
+        let cross_len = sqrt_f64(
+            cross_model[0] * cross_model[0]
+                + cross_model[1] * cross_model[1]
+                + cross_model[2] * cross_model[2],
+        );
+        if !cross_len.is_finite() || cross_len <= 1e-6 {
+            continue;
+        }
+        let axis_model = [
+            cross_model[0] / cross_len,
+            cross_model[1] / cross_len,
+            cross_model[2] / cross_len,
+        ];
+        // Map model-space rotation axis into parent's local frame (`axis_model * R_parent^T`).
+        let axis_parent_raw = [
+            parent_model.rows[0][0] * axis_model[0]
+                + parent_model.rows[0][1] * axis_model[1]
+                + parent_model.rows[0][2] * axis_model[2],
+            parent_model.rows[1][0] * axis_model[0]
+                + parent_model.rows[1][1] * axis_model[1]
+                + parent_model.rows[1][2] * axis_model[2],
+            parent_model.rows[2][0] * axis_model[0]
+                + parent_model.rows[2][1] * axis_model[1]
+                + parent_model.rows[2][2] * axis_model[2],
+        ];
+        let ap_len = sqrt_f64(
+            axis_parent_raw[0] * axis_parent_raw[0]
+                + axis_parent_raw[1] * axis_parent_raw[1]
+                + axis_parent_raw[2] * axis_parent_raw[2],
+        );
+        if !ap_len.is_finite() || ap_len <= 1e-6 {
+            continue;
+        }
+        let axis_parent = [
+            axis_parent_raw[0] / ap_len,
+            axis_parent_raw[1] / ap_len,
+            axis_parent_raw[2] / ap_len,
+        ];
+        let half = effective_rad * 0.5;
+        let s = sin_f64(half);
+        let c = cos_f64(half);
+        let q_delta = [
+            axis_parent[0] * s,
+            axis_parent[1] * s,
+            axis_parent[2] * s,
+            c,
+        ];
+        // In UE3 row-vector convention (`anim::math::affine` uses active transpose), rotating a bone's
+        // model vector around `axis_parent` by `effective_rad` corresponds to `q_delta_row` = conjugate
+        // or premultiply depending on handedness. Let's verify sign explicitly: `apply_wheel_spin_to_pose`
+        // uses `quat_mul(q_spin, local.rotation)`. Wait: check whether `q_delta` moves `cur_dir` closer
+        // to `desired_dir`, and pick the sign that increases dot product with `desired_dir`!
+        let cand_pos = normalize(mul(q_delta, locals[bone_idx].rotation));
+        let cand_neg = normalize(mul(
+            [-q_delta[0], -q_delta[1], -q_delta[2], q_delta[3]],
+            locals[bone_idx].rotation,
+        ));
+        let score = |q: Option<Quat>| -> f64 {
+            let Some(q) = q else {
+                return f64::NEG_INFINITY;
+            };
+            let Some(la) = affine(q, locals[bone_idx].translation) else {
+                return f64::NEG_INFINITY;
+            };
+            let bm = la.then(&parent_model);
+            let d = [
+                local_axis[0] * bm.rows[0][0]
+                    + local_axis[1] * bm.rows[1][0]
+                    + local_axis[2] * bm.rows[2][0],
+                local_axis[0] * bm.rows[0][1]
+                    + local_axis[1] * bm.rows[1][1]
+                    + local_axis[2] * bm.rows[2][1],
+                local_axis[0] * bm.rows[0][2]
+                    + local_axis[1] * bm.rows[1][2]
+                    + local_axis[2] * bm.rows[2][2],
+            ];
+            let l = sqrt_f64(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+            if !l.is_finite() || l <= 1e-6 {
+                return f64::NEG_INFINITY;
+            }
+            (d[0] * desired_dir[0] + d[1] * desired_dir[1] + d[2] * desired_dir[2]) / l
+        };
+        let best = if score(cand_pos) >= score(cand_neg) {
+            cand_pos
+        } else {
+            cand_neg
+        };
+        if let Some(q_rot) = best
+            && q_rot.iter().all(|v| v.is_finite())
+        {
+            locals[bone_idx].rotation = q_rot;
+            applied += 1;
+        }
+    }
+    applied
 }

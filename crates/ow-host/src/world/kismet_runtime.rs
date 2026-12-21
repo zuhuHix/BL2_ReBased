@@ -130,6 +130,24 @@ pub struct KismetCameraFadeCommand {
     pub state: KismetCameraFadeState,
 }
 
+/// Actor attachment command emitted by `Engine.SeqAct_AttachToActor` (`UNVERIFIED` in game).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KismetAttachmentCommand {
+    pub target_actor: String,
+    pub parent_actor: String,
+    pub bone_or_socket: Option<String>,
+    pub detach: bool,
+}
+
+/// Instance-data switch command emitted by `WillowGame.Behavior_ChangeInstanceDataSwitch` inside
+/// `SeqAct_ApplyBehavior` (e.g. `ClaptrapIntro`'s `ShovelSwitch = 1 -> 0`; `UNVERIFIED` in game).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KismetSwitchCommand {
+    pub actor_path: String,
+    pub switch_name: String,
+    pub new_value: i32,
+}
+
 /// One frame's drained Kismet + Matinee presentation and gameplay command outputs (`Send` across threads).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct KismetFrameOutputs {
@@ -143,6 +161,17 @@ pub struct KismetFrameOutputs {
     pub ai_cmds: Vec<KismetAiCommand>,
     pub mission_cmds: Vec<KismetMissionCommand>,
     pub door_cmds: Vec<KismetDoorCommand>,
+    /// Bounded `(actor_path, visible)` updates emitted by `SeqAct_ToggleHidden` and
+    /// `MatineeRuntime`'s `InterpTrackVisibility` (`true` = visible, `false` = hidden; `UNVERIFIED`).
+    pub visibility_overrides: Vec<(String, bool)>,
+    /// Bounded attachment commands emitted by `Engine.SeqAct_AttachToActor` (`UNVERIFIED`).
+    pub attachment_cmds: Vec<KismetAttachmentCommand>,
+    /// Bounded instance-data switch updates emitted by `Behavior_ChangeInstanceDataSwitch` (`UNVERIFIED`).
+    pub switch_cmds: Vec<KismetSwitchCommand>,
+    /// Active cinematic mode state toggled by `Engine.SeqAct_ToggleCinematicMode` (`UNVERIFIED`).
+    pub cinematic_mode: Option<bool>,
+    /// Active player input lock state toggled by `Engine.SeqAct_ToggleInput` (`UNVERIFIED`).
+    pub input_locked: Option<bool>,
     pub diagnostics: KismetRuntimeDiagnostics,
 }
 
@@ -271,6 +300,11 @@ pub struct KismetRuntime {
     frame_ai_cmds: VecDeque<KismetAiCommand>,
     frame_mission_cmds: VecDeque<KismetMissionCommand>,
     frame_door_cmds: VecDeque<KismetDoorCommand>,
+    frame_visibility_overrides: VecDeque<(String, bool)>,
+    frame_attachment_cmds: VecDeque<KismetAttachmentCommand>,
+    frame_switch_cmds: VecDeque<KismetSwitchCommand>,
+    cinematic_mode: Option<bool>,
+    input_locked: Option<bool>,
     /// Bounded runtime telemetry.
     diagnostics: KismetRuntimeDiagnostics,
     /// Optional execution trace (bounded to last 512 entries for debugging/tests).
@@ -365,6 +399,11 @@ impl KismetRuntime {
             frame_ai_cmds: VecDeque::new(),
             frame_mission_cmds: VecDeque::new(),
             frame_door_cmds: VecDeque::new(),
+            frame_visibility_overrides: VecDeque::new(),
+            frame_attachment_cmds: VecDeque::new(),
+            frame_switch_cmds: VecDeque::new(),
+            cinematic_mode: None,
+            input_locked: None,
             diagnostics: KismetRuntimeDiagnostics::default(),
             trace: VecDeque::new(),
         }
@@ -410,6 +449,14 @@ impl KismetRuntime {
         self.active_camera_fade.as_ref()
     }
 
+    pub fn cinematic_mode(&self) -> Option<bool> {
+        self.cinematic_mode
+    }
+
+    pub fn input_locked(&self) -> Option<bool> {
+        self.input_locked
+    }
+
     /// Seeds the active camera fade state before Kismet ticks run (e.g. seeding a held white `1.0` screen fade on
     /// new-game entry from `CharacterSelect` `FadeToWhite` so `SeqAct_CameraFade_2` inherits white cleanly).
     pub fn seed_camera_fade(&mut self, state: KismetCameraFadeState) {
@@ -438,14 +485,35 @@ impl KismetRuntime {
         self.trace.push_back(line);
     }
 
+    fn drain_matinee_visibility_overrides(&mut self) {
+        let vis = self
+            .matinee
+            .try_borrow_mut()
+            .map(|mut rt| rt.drain_visibility_overrides())
+            .unwrap_or_default();
+        for entry in vis {
+            push_bounded_cmd(
+                &mut self.frame_visibility_overrides,
+                &mut self.diagnostics,
+                "frame_visibility_overrides_overflow",
+                entry,
+            );
+        }
+    }
+
     /// Drains all per-frame commands and pairs them with the latest `MatineePresentationFrame`, active camera fade,
     /// and a clone of `KismetRuntimeDiagnostics`.
     pub fn take_frame_outputs(&mut self) -> KismetFrameOutputs {
+        self.drain_matinee_visibility_overrides();
         let matinee_presentation = self
             .matinee
             .try_borrow()
             .map(|rt| rt.last_presentation_frame().clone())
             .unwrap_or_default();
+        let visibility_overrides: Vec<(String, bool)> =
+            std::mem::take(&mut self.frame_visibility_overrides)
+                .into_iter()
+                .collect();
         KismetFrameOutputs {
             matinee_presentation,
             dialogs: std::mem::take(&mut self.frame_dialogs).into_iter().collect(),
@@ -457,6 +525,15 @@ impl KismetRuntime {
             ai_cmds: std::mem::take(&mut self.frame_ai_cmds).into_iter().collect(),
             mission_cmds: std::mem::take(&mut self.frame_mission_cmds).into_iter().collect(),
             door_cmds: std::mem::take(&mut self.frame_door_cmds).into_iter().collect(),
+            visibility_overrides,
+            attachment_cmds: std::mem::take(&mut self.frame_attachment_cmds)
+                .into_iter()
+                .collect(),
+            switch_cmds: std::mem::take(&mut self.frame_switch_cmds)
+                .into_iter()
+                .collect(),
+            cinematic_mode: self.cinematic_mode,
+            input_locked: self.input_locked,
             diagnostics: self.diagnostics.clone(),
         }
     }
@@ -1027,9 +1104,18 @@ impl KismetRuntime {
                 .map_err(|_| VmError::ServiceBorrowed("MatineeRuntime"))?;
             let res = rt.tick(vm, dt);
             let fired = rt.drain_fired_outputs();
-            (res, fired)
+            let vis = rt.drain_visibility_overrides();
+            (res, fired, vis)
         };
-        let (matinee_res, fired_outputs) = matinee_tick_res;
+        let (matinee_res, fired_outputs, matinee_vis) = matinee_tick_res;
+        for entry in matinee_vis {
+            push_bounded_cmd(
+                &mut self.frame_visibility_overrides,
+                &mut self.diagnostics,
+                "frame_visibility_overrides_overflow",
+                entry,
+            );
+        }
         if let Err(e) = matinee_res {
             let live_off = self.matinee.try_borrow().is_ok_and(|rt| rt.is_live_play_diagnostics());
             if live_off {
@@ -1543,10 +1629,25 @@ impl KismetRuntime {
             self.exec_change_collision(vm, op, &cls_path);
             return;
         }
-        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_AttachToEvent")
-            || is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_ToggleCinematicMode")
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_AttachToActor")
+            || leaf.eq_ignore_ascii_case("SeqAct_AttachToActor")
+        {
+            self.exec_attach_to_actor(vm, op);
+            return;
+        }
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_ToggleCinematicMode")
             || leaf.contains("ToggleCinematicMode")
         {
+            self.exec_toggle_cinematic_mode(vm, op, input_idx, &input_desc);
+            return;
+        }
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_ToggleInput")
+            || leaf.eq_ignore_ascii_case("SeqAct_ToggleInput")
+        {
+            self.exec_toggle_input(vm, op, input_idx, &input_desc);
+            return;
+        }
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_AttachToEvent") {
             self.fire_named_or_zero(vm, op, "Out");
             return;
         }
@@ -1659,15 +1760,24 @@ impl KismetRuntime {
                 .record_error(format!("SeqAct_Interp:unknown_input_{input_idx}"));
             return;
         };
-        let (res, fired) = {
+        let (res, fired, matinee_vis) = {
             let Ok(mut rt) = self.matinee.try_borrow_mut() else {
                 self.diagnostics.record_error("SeqAct_Interp:matinee_borrowed");
                 return;
             };
             let res = rt.activate(vm, op, input);
             let fired = rt.drain_fired_outputs();
-            (res, fired)
+            let vis = rt.drain_visibility_overrides();
+            (res, fired, vis)
         };
+        for entry in matinee_vis {
+            push_bounded_cmd(
+                &mut self.frame_visibility_overrides,
+                &mut self.diagnostics,
+                "frame_visibility_overrides_overflow",
+                entry,
+            );
+        }
         match res {
             Ok(()) => {
                 self.diagnostics.matinee_activations = self.diagnostics.matinee_activations.saturating_add(1);
@@ -2485,7 +2595,100 @@ impl KismetRuntime {
                 _ => !cur,
             };
             let _ = write_bool_prop(&mut vm.space, target, "bHidden", next);
+            let actor_path = object_full_path(vm, target);
+            if !actor_path.is_empty() {
+                push_bounded_cmd(
+                    &mut self.frame_visibility_overrides,
+                    &mut self.diagnostics,
+                    "frame_visibility_overrides_overflow",
+                    (actor_path, !next),
+                );
+            }
         }
+        self.fire_named_or_zero(vm, op, "Out");
+    }
+
+    fn exec_attach_to_actor(&mut self, vm: &mut Vm, op: ObjRef) {
+        let parents = self.resolve_object_vars(vm, op, "Target");
+        let attachments = self.resolve_object_vars(vm, op, "Attachment");
+        let bone_or_socket = read_text_prop(&vm.space, op, "BoneName")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("None"));
+        let detach = read_bool_prop(&vm.space, op, "bDetach").unwrap_or(false);
+        for attachment in attachments {
+            let target_actor = object_full_path(vm, attachment);
+            if target_actor.is_empty() {
+                continue;
+            }
+            if parents.is_empty() {
+                push_bounded_cmd(
+                    &mut self.frame_attachment_cmds,
+                    &mut self.diagnostics,
+                    "frame_attachment_cmds_overflow",
+                    KismetAttachmentCommand {
+                        target_actor,
+                        parent_actor: String::new(),
+                        bone_or_socket: bone_or_socket.clone(),
+                        detach,
+                    },
+                );
+            } else {
+                for &parent in &parents {
+                    let parent_actor = object_full_path(vm, parent);
+                    push_bounded_cmd(
+                        &mut self.frame_attachment_cmds,
+                        &mut self.diagnostics,
+                        "frame_attachment_cmds_overflow",
+                        KismetAttachmentCommand {
+                            target_actor: target_actor.clone(),
+                            parent_actor,
+                            bone_or_socket: bone_or_socket.clone(),
+                            detach,
+                        },
+                    );
+                }
+            }
+        }
+        self.fire_named_or_zero(vm, op, "Out");
+    }
+
+    fn exec_toggle_cinematic_mode(
+        &mut self,
+        vm: &mut Vm,
+        op: ObjRef,
+        input_idx: i32,
+        input_desc: &str,
+    ) {
+        let desc = input_desc.to_ascii_lowercase();
+        let next = match desc.as_str() {
+            "enable" | "on" => true,
+            "disable" | "off" => false,
+            "toggle" => !self.cinematic_mode.unwrap_or(false),
+            _ => match input_idx {
+                0 => true,
+                1 => false,
+                _ => !self.cinematic_mode.unwrap_or(false),
+            },
+        };
+        self.cinematic_mode = Some(next);
+        self.fire_named_or_zero(vm, op, "Out");
+    }
+
+    fn exec_toggle_input(&mut self, vm: &mut Vm, op: ObjRef, input_idx: i32, input_desc: &str) {
+        let desc = input_desc.to_ascii_lowercase();
+        // `SeqAct_ToggleInput` InputLinks: 0 = "Turn On" (input unlocked -> false),
+        // 1 = "Turn Off" (input locked -> true), 2 = "Toggle".
+        let next_locked = match desc.as_str() {
+            "turn on" | "on" | "enable" => false,
+            "turn off" | "off" | "disable" => true,
+            "toggle" => !self.input_locked.unwrap_or(false),
+            _ => match input_idx {
+                0 => false,
+                1 => true,
+                _ => !self.input_locked.unwrap_or(false),
+            },
+        };
+        self.input_locked = Some(next_locked);
         self.fire_named_or_zero(vm, op, "Out");
     }
 
@@ -3084,6 +3287,40 @@ impl KismetRuntime {
                 && let Some(ev_name) = read_text_prop(&vm.space, b_obj, "EventName")
             {
                 self.fire_mission_remote_event(vm, None, &ev_name, None);
+            } else if b_cls.ends_with(".Behavior_ChangeInstanceDataSwitch")
+                || b_cls.contains("Behavior_ChangeInstanceDataSwitch")
+            {
+                if let Some(switch_name) = read_text_prop(&vm.space, b_obj, "SwitchName")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("None"))
+                {
+                    let new_value = read_int_prop(&vm.space, b_obj, "NewValue").unwrap_or(0);
+                    if targets.is_empty() {
+                        push_bounded_cmd(
+                            &mut self.frame_switch_cmds,
+                            &mut self.diagnostics,
+                            "frame_switch_cmds_overflow",
+                            KismetSwitchCommand {
+                                actor_path: String::new(),
+                                switch_name,
+                                new_value,
+                            },
+                        );
+                    } else {
+                        for actor_path in &targets {
+                            push_bounded_cmd(
+                                &mut self.frame_switch_cmds,
+                                &mut self.diagnostics,
+                                "frame_switch_cmds_overflow",
+                                KismetSwitchCommand {
+                                    actor_path: actor_path.clone(),
+                                    switch_name: switch_name.clone(),
+                                    new_value,
+                                },
+                            );
+                        }
+                    }
+                }
             }
         }
         push_bounded_cmd(
