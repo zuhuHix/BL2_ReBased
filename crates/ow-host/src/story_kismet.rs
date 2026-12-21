@@ -487,11 +487,6 @@ impl KismetNode {
         self.outputs = outputs;
         self
     }
-
-    pub fn with_variable_links(mut self, variable_links: Vec<String>) -> Self {
-        self.variable_links = variable_links;
-        self
-    }
 }
 
 /// Extracted or stand-in Kismet graph for one map.
@@ -1850,32 +1845,15 @@ impl StoryKismetRunner {
     /// Clean map-transition rebuild for `Glacial_P` <-> `SouthernShelf_P` <-> `Ice_P` <->
     /// `Sanctuary_P` (and any unknown/synthetic map): flushes stale fired-trigger latches and
     /// rebinds all Kismet anchors cleanly for `map_stem` (`UNVERIFIED`; lane WD-9).
+    ///
+    /// Superseded at runtime by `crate::world::kismet_runtime::KismetRuntime` whenever live
+    /// VM-native Kismet authority is active (`Phase 4A`).
     pub fn rebuild_for_map(&mut self, map_stem: &str, anchors: Option<&MapKismetAnchors>) {
         let graph = match anchors {
             Some(a) => build_early_game_kismet_graph_with_anchors(map_stem, a),
             None => build_early_game_kismet_graph(map_stem),
         };
         self.rebuild_for_graph(graph);
-    }
-
-    /// Clean map-transition rebuild preferring an extracted cooked Kismet graph from `cooked_dir`
-    /// (when present and non-empty) and falling back to the anchored early-game stand-in graph.
-    /// Returns `true` when loaded from a cooked `.upk` package (`UNVERIFIED`; lane WD-9).
-    pub fn rebuild_for_map_from_cooked_or_stand_in(
-        &mut self,
-        cooked_dir: Option<&Path>,
-        map_stem: &str,
-        anchors: Option<&MapKismetAnchors>,
-    ) -> bool {
-        if let Some(dir) = cooked_dir
-            && let Some(cooked) = extract_map_kismet_graph_from_cooked(dir, map_stem)
-            && !cooked.nodes.is_empty()
-        {
-            self.rebuild_for_graph(cooked);
-            return true;
-        }
-        self.rebuild_for_map(map_stem, anchors);
-        false
     }
 
     /// Convenience constructor loading the early-game stand-in story graph for `map_stem` (`UNVERIFIED`).
@@ -1895,22 +1873,10 @@ impl StoryKismetRunner {
         Self::new(build_southern_shelf_kismet_graph_with_anchors(anchors))
     }
 
-    /// Convenience constructor loading the `Ice_P` (`Three Horns - Divide`) stand-in graph driven
-    /// by runtime-supplied world anchors (`UNVERIFIED`; lane WD-9).
-    pub fn for_three_horns_with_anchors(anchors: &ThreeHornsKismetAnchors) -> Self {
-        Self::new(build_three_horns_kismet_graph_with_anchors(anchors))
-    }
-
     /// Convenience constructor loading the `Sanctuary_P` stand-in graph driven by runtime-supplied
     /// world anchors (`UNVERIFIED`; non-finite coordinates sanitize to neutral synthetic defaults).
     pub fn for_sanctuary_with_anchors(anchors: &SanctuaryKismetAnchors) -> Self {
         Self::new(build_sanctuary_kismet_graph_with_anchors(anchors))
-    }
-
-    /// Convenience constructor loading any supported early-campaign or hub map graph with unified
-    /// [`MapKismetAnchors`] (`UNVERIFIED`; lane WD-9).
-    pub fn for_map_with_anchors(map_stem: &str, anchors: &MapKismetAnchors) -> Self {
-        Self::new(build_early_game_kismet_graph_with_anchors(map_stem, anchors))
     }
 
     /// Borrows the underlying [`MapKismetGraph`].
@@ -1926,14 +1892,6 @@ impl StoryKismetRunner {
     /// True once `LevelLoaded` has fired for the currently loaded map (`UNVERIFIED`; lane WD-9).
     pub const fn has_level_loaded_fired(&self) -> bool {
         self.level_loaded_fired
-    }
-
-    /// True if `TriggerVolumeTouch` node `node_id` has fired on the currently loaded map
-    /// (`UNVERIFIED`; lane WD-9).
-    pub fn has_trigger_fired(&self, node_id: NodeId) -> bool {
-        self.trigger_state
-            .get(&node_id)
-            .is_some_and(|(_, has_fired)| *has_fired)
     }
 
     /// Number of trigger volume nodes that have fired on the currently loaded map (`UNVERIFIED`;

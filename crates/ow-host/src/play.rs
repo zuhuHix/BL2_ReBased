@@ -47,7 +47,7 @@ use ow_assets::scene::{ExportKey, Scene};
 use ow_assets::skeletal_lods::NativeSkeletalMesh;
 use ow_assets::skill_tree::VaultHunterId;
 use ow_assets::terrain::TerrainMesh;
-use ow_core::DetMap;
+use ow_core::{DetMap, DetSet};
 use ow_core::num::{atan2_f64, atan_f64, cos_f64, exp_f64, sin_f64, sqrt_f64, tan_f64, trunc_i32_f64};
 use ow_core::rand::GameRng;
 use ow_core::sim::DEFAULT_STEP_SECONDS;
@@ -452,6 +452,337 @@ pub use vendor_cards::HOST_PREVIEW_MIN_SKILL_POINTS;
 /// Per-[`ActionBridge`] internal side-channel bridging live [`HostUserOptions`] (4-bus audio +
 /// FOV) and Wave 5B combat/world VFX queues from [`PlayWorld`] into [`PlayDrawer`] without
 /// altering [`Snapshot`] or `play/input.rs` (**UNVERIFIED** host wiring).
+/// Live VM-native Kismet + Matinee presentation state bridged from [`PlayWorld`] to
+/// [`PlayDrawer`] over the shared [`ActionBridge`] side channel (`Phase 4A`; **UNVERIFIED**).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(super) struct KismetPresentationBridgeUpdate {
+    /// Active sanitized `SeqAct_CameraFade` state (`None` clears any previous live fade).
+    pub camera_fade: Option<ow_mission::kismet::KismetCameraFadeState>,
+    /// Active sanitized Matinee `InterpTrackFade` alpha (`[0.0, 1.0]`), even without a director cut.
+    pub matinee_fade_alpha: Option<f32>,
+    /// Active sanitized Matinee `InterpTrackColorScale` RGB multiplier.
+    pub matinee_color_scale: Option<[f32; 3]>,
+    /// Active sanitized Matinee `InterpTrackSlomo` scale.
+    pub matinee_slomo_scale: Option<f32>,
+    /// One-shot `InterpTrackAkEvent` Wwise event names fired by live Matinee tracks this frame.
+    pub matinee_ak_events: Vec<String>,
+}
+
+/// Bounded live VM-native Kismet + Matinee runtime telemetry tracked inside [`PlayWorld`]
+/// (`Phase 4A`; **UNVERIFIED** against the running game).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KismetLiveTelemetry {
+    /// True while a live non-halted VM `KismetRuntime` is executing cooked map sequences.
+    pub authority_active: bool,
+    /// Total simulation ticks on which a live non-halted `KismetRuntime` replied.
+    pub ticks_with_live_kismet: u64,
+    /// Total `KismetDialogCommand`s received from `GameplayStepReply`.
+    pub dialogs_received: u64,
+    /// Unique `KismetDialogCommand`s dispatched into `VoiceOverBus` / subtitle pipeline.
+    pub dialogs_dispatched: u64,
+    /// Duplicate `KismetDialogCommand`s suppressed by `(source, event, short_id)` dedup.
+    pub dialogs_deduplicated: u64,
+    /// Dispatched live Kismet dialogs carrying an exact cooked `AkEvent.ShortId`.
+    pub dialogs_with_short_id: u64,
+    /// Redundant hardcoded stand-in dialogs suppressed while `kismet_live_authority` is active.
+    pub stand_in_dialogs_suppressed: u64,
+    /// Ticks on which a non-zero live `SeqAct_CameraFade` alpha drove the fullscreen fade overlay.
+    pub camera_fade_frames: u64,
+    /// Ticks on which a live `MatineePresentationFrame::director_camera` drove camera presentation.
+    pub matinee_director_frames: u64,
+    /// Total sanitized `InterpTrackAnimControl` commands received from live Matinee.
+    pub matinee_anim_controls_received: u64,
+    /// Total `InterpTrackAkEvent` triggers dispatched from live Matinee.
+    pub matinee_ak_events_dispatched: u64,
+    /// Total sanitized `InterpTrackFloatMaterialParam` scalar updates received from live Matinee.
+    pub matinee_material_scalars_received: u64,
+    /// Total `KismetPopulationCommand`s received from `GameplayStepReply`.
+    pub population_cmds_received: u64,
+    /// `KismetPopulationCommand`s that matched and mutated at least one `WorldEncounterDirector` den.
+    pub population_cmds_applied: u64,
+    /// Total `KismetDoorCommand`s received from `GameplayStepReply`.
+    pub door_cmds_received: u64,
+    /// `KismetDoorCommand`s that matched and mutated at least one interactive `DoorsState` door.
+    pub door_cmds_applied: u64,
+    /// Total `KismetAiCommand`s received and recorded in the bounded AI command ring.
+    pub ai_cmds_received: u64,
+    /// Total `KismetMissionCommand`s received and recorded in the bounded mission command ring.
+    pub mission_cmds_received: u64,
+    /// Most recent bounded `KismetRuntimeDiagnostics` snapshot from `GameplayStepReply`.
+    pub last_diagnostics: ow_mission::kismet::KismetRuntimeDiagnostics,
+}
+
+const MAX_KISMET_DIALOG_DEDUP: usize = 512;
+const MAX_KISMET_LIVE_COMMAND_LOG: usize = 64;
+const MAX_KISMET_MATINEE_ITEMS: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct KismetDialogDedupKey {
+    source_key: String,
+    event_name: String,
+    ak_event_id: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KismetDoorOp {
+    Open,
+    Close,
+    Toggle,
+    Unlock,
+    Lock,
+}
+
+#[inline]
+pub(super) fn sanitize_unit_f32(v: f32) -> f32 {
+    if v.is_nan() {
+        0.0
+    } else if v.is_infinite() {
+        if v.is_sign_positive() { 1.0 } else { 0.0 }
+    } else {
+        v.clamp(0.0, 1.0)
+    }
+}
+
+pub(super) fn sanitize_kismet_camera_fade(
+    raw: &ow_mission::kismet::KismetCameraFadeState,
+) -> ow_mission::kismet::KismetCameraFadeState {
+    ow_mission::kismet::KismetCameraFadeState {
+        alpha: sanitize_unit_f32(raw.alpha),
+        from_alpha: sanitize_unit_f32(raw.from_alpha),
+        to_alpha: sanitize_unit_f32(raw.to_alpha),
+        color: [
+            sanitize_unit_f32(raw.color[0]),
+            sanitize_unit_f32(raw.color[1]),
+            sanitize_unit_f32(raw.color[2]),
+        ],
+        duration_sec: if raw.duration_sec.is_finite() && raw.duration_sec >= 0.0 {
+            raw.duration_sec.min(3600.0)
+        } else {
+            0.0
+        },
+        elapsed_sec: if raw.elapsed_sec.is_finite() && raw.elapsed_sec >= 0.0 {
+            raw.elapsed_sec.min(3600.0)
+        } else {
+            0.0
+        },
+        hold_when_finished: raw.hold_when_finished,
+        fade_audio: raw.fade_audio,
+    }
+}
+
+fn sanitize_matinee_presentation(
+    raw: &crate::world::matinee::MatineePresentationFrame,
+) -> crate::world::matinee::MatineePresentationFrame {
+    let slomo_scale = raw
+        .slomo_scale
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| v.clamp(0.01, 10.0));
+    let fade_alpha = raw.fade_alpha.map(sanitize_unit_f32);
+    let color_scale = raw.color_scale.and_then(|rgb| {
+        if rgb.iter().all(|c| c.is_finite()) {
+            Some([
+                rgb[0].clamp(0.0, 8.0),
+                rgb[1].clamp(0.0, 8.0),
+                rgb[2].clamp(0.0, 8.0),
+            ])
+        } else {
+            None
+        }
+    });
+    let director_camera = raw.director_camera.as_ref().and_then(|cam| {
+        if !cam.location.iter().all(|c| c.is_finite()) {
+            return None;
+        }
+        let fov_angle_deg = cam
+            .fov_angle_deg
+            .filter(|f| f.is_finite() && *f > 0.0)
+            .map(|f| f.clamp(10.0, 170.0));
+        let cam_fade = cam.fade_alpha.map(sanitize_unit_f32).or(fade_alpha);
+        let cam_color = cam
+            .color_scale
+            .and_then(|rgb| {
+                if rgb.iter().all(|c| c.is_finite()) {
+                    Some([
+                        rgb[0].clamp(0.0, 8.0),
+                        rgb[1].clamp(0.0, 8.0),
+                        rgb[2].clamp(0.0, 8.0),
+                    ])
+                } else {
+                    None
+                }
+            })
+            .or(color_scale);
+        Some(crate::world::matinee::DirectorCameraState {
+            view_target: cam.view_target,
+            camera_group: cam.camera_group.clone(),
+            transition_time: if cam.transition_time.is_finite() && cam.transition_time >= 0.0 {
+                cam.transition_time.min(60.0)
+            } else {
+                0.0
+            },
+            location: cam.location,
+            rotation: cam.rotation,
+            fov_angle_deg,
+            fade_alpha: cam_fade,
+            color_scale: cam_color,
+        })
+    });
+    let anim_controls = raw
+        .anim_controls
+        .iter()
+        .filter(|a| {
+            !a.seq_name.trim().is_empty()
+                && a.time_sec.is_finite()
+                && a.time_sec >= 0.0
+                && a.play_rate.is_finite()
+        })
+        .take(MAX_KISMET_MATINEE_ITEMS)
+        .cloned()
+        .collect();
+    let ak_events = raw
+        .ak_events
+        .iter()
+        .filter(|e| !e.event_name.trim().is_empty() && e.time_sec.is_finite() && e.time_sec >= 0.0)
+        .take(MAX_KISMET_MATINEE_ITEMS)
+        .cloned()
+        .collect();
+    let material_scalars = raw
+        .material_scalars
+        .iter()
+        .filter(|m| !m.param_name.trim().is_empty() && m.value.is_finite())
+        .take(MAX_KISMET_MATINEE_ITEMS)
+        .cloned()
+        .collect();
+    crate::world::matinee::MatineePresentationFrame {
+        slomo_scale,
+        fade_alpha,
+        color_scale,
+        director_camera,
+        anim_controls,
+        ak_events,
+        material_scalars,
+    }
+}
+
+fn normalize_speaker_token(raw: &str) -> String {
+    let leaf = raw.trim().rsplit(['.', ':']).next().unwrap_or("").trim();
+    let stripped = leaf
+        .strip_prefix("DialogName_")
+        .or_else(|| leaf.strip_prefix("dialogname_"))
+        .or_else(|| leaf.strip_prefix("Talker_"))
+        .or_else(|| leaf.strip_prefix("NPC_"))
+        .or_else(|| leaf.strip_prefix("Char_"))
+        .or_else(|| leaf.strip_prefix("WillowAIPawn_"))
+        .unwrap_or(leaf);
+    let clean = stripped.trim_matches(|c: char| c == '_' || c.is_whitespace());
+    if clean.is_empty() {
+        return String::new();
+    }
+    let lower = clean.to_ascii_lowercase();
+    match lower.as_str() {
+        "claptrap" | "ct" | "interplanetaryninjaclaptrap" => "Claptrap".to_string(),
+        "angel" | "guardianangel" => "Angel".to_string(),
+        "hammerlock" | "sirhammerlock" => "Sir Hammerlock".to_string(),
+        "jack" | "handsomejack" => "Handsome Jack".to_string(),
+        "roland" => "Roland".to_string(),
+        "lilith" => "Lilith".to_string(),
+        "marcus" => "Marcus".to_string(),
+        "scooter" => "Scooter".to_string(),
+        "moxxi" => "Moxxi".to_string(),
+        "zed" | "drzed" => "Dr. Zed".to_string(),
+        "tannis" => "Tannis".to_string(),
+        "flynt" | "captainflynt" => "Captain Flynt".to_string(),
+        "boom" | "boomboom" => "Boom".to_string(),
+        "bewm" => "Bewm".to_string(),
+        "reiss" | "corporalreiss" => "Corporal Reiss".to_string(),
+        _ => clean.replace('_', " "),
+    }
+}
+
+fn resolve_kismet_dialog_speaker(cmd: &ow_mission::kismet::KismetDialogCommand) -> String {
+    if let Some(hint) = cmd.speaker_hint.as_deref() {
+        let norm = normalize_speaker_token(hint);
+        if !norm.is_empty() {
+            return norm;
+        }
+    }
+    // Fall back to trailing speaker segment on standard `Ak_Play_VO_*_<Speaker>` names.
+    let ev = cmd.event_name.trim();
+    if let Some(last) = ev.rsplit('_').next() {
+        let candidate = if last.chars().all(|c| c.is_ascii_digit()) {
+            ev.rsplit('_').nth(1).unwrap_or("")
+        } else {
+            last
+        };
+        let norm = normalize_speaker_token(candidate);
+        if !norm.is_empty() {
+            return norm;
+        }
+    }
+    if cmd.is_echo {
+        "ECHO".to_string()
+    } else {
+        String::new()
+    }
+}
+
+fn parse_kismet_door_action(cmd: &ow_mission::kismet::KismetDoorCommand) -> Option<KismetDoorOp> {
+    let action = cmd.action.trim().to_ascii_lowercase();
+    let state = cmd
+        .state
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let combined = if state.is_empty() {
+        action
+    } else {
+        format!("{action} {state}")
+    };
+    if combined.contains("unlock") {
+        Some(KismetDoorOp::Unlock)
+    } else if combined.contains("lock") {
+        Some(KismetDoorOp::Lock)
+    } else if combined.contains("toggle") {
+        Some(KismetDoorOp::Toggle)
+    } else if combined.contains("close") || combined.contains("shut") {
+        Some(KismetDoorOp::Close)
+    } else if combined.contains("open") {
+        Some(KismetDoorOp::Open)
+    } else {
+        None
+    }
+}
+
+fn kismet_door_matches_target(door: &crate::doors::Door, target: &str) -> bool {
+    let raw = target.trim();
+    if raw.len() < 2 {
+        return false;
+    }
+    let leaf = raw.rsplit(['.', ':']).next().unwrap_or(raw).trim();
+    if door
+        .story_tag
+        .as_deref()
+        .is_some_and(|tag| tag.eq_ignore_ascii_case(raw) || (leaf.len() >= 2 && tag.eq_ignore_ascii_case(leaf)))
+    {
+        return true;
+    }
+    let door_leaf = door
+        .path
+        .rsplit(['.', ':'])
+        .next()
+        .unwrap_or(door.path.as_str())
+        .trim();
+    if door.path.eq_ignore_ascii_case(raw)
+        || (leaf.len() >= 2 && door_leaf.eq_ignore_ascii_case(leaf))
+        || door_leaf.eq_ignore_ascii_case(raw)
+    {
+        return true;
+    }
+    !door.display_name.trim().is_empty()
+        && (door.display_name.eq_ignore_ascii_case(raw)
+            || (leaf.len() >= 2 && door.display_name.eq_ignore_ascii_case(leaf)))
+}
+
 #[derive(Default)]
 struct Wave5BridgeChannel {
     options: Option<(u64, HostUserOptions)>,
@@ -459,6 +790,9 @@ struct Wave5BridgeChannel {
     /// One-shot edge-triggered `--live-tune` camera teleport `[x, y, z, pitch_deg, yaw_deg, roll_deg]`
     /// pushed by `PlayDrawer` and consumed once by `PlayWorld::step` (Wave 7 W7-6; **UNVERIFIED**).
     pending_camera_teleport: Option<[f32; 6]>,
+    /// Live VM-native Kismet + Matinee presentation state forwarded from `PlayWorld` to `PlayDrawer`
+    /// (`Phase 4A`; **UNVERIFIED**).
+    kismet_presentation: Option<KismetPresentationBridgeUpdate>,
 }
 
 static WAVE5_BRIDGE_CHANNELS: std::sync::OnceLock<
@@ -469,7 +803,7 @@ static WAVE5_BRIDGE_CHANNELS: std::sync::OnceLock<
 static WAVE5_OPTIONS_REV_SEQ: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(2);
 
-fn wave5_bridge_key(bridge: &ActionBridge) -> usize {
+pub(super) fn wave5_bridge_key(bridge: &ActionBridge) -> usize {
     std::sync::Arc::as_ptr(&bridge.pending_user_options) as usize
 }
 
@@ -510,6 +844,46 @@ fn take_wave5_vfx_queues(bridge: &ActionBridge) -> Option<Wave5VfxQueues> {
     } else {
         Some(std::mem::take(&mut entry.vfx))
     }
+}
+
+fn publish_kismet_presentation(bridge: &ActionBridge, mut update: KismetPresentationBridgeUpdate) {
+    let key = wave5_bridge_key(bridge);
+    let map = WAVE5_BRIDGE_CHANNELS.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        let entry = guard.entry(key).or_default();
+        if let Some(existing) = entry.kismet_presentation.as_mut() {
+            existing.camera_fade = update.camera_fade;
+            existing.matinee_fade_alpha = update.matinee_fade_alpha;
+            existing.matinee_color_scale = update.matinee_color_scale;
+            existing.matinee_slomo_scale = update.matinee_slomo_scale;
+            for ev in update.matinee_ak_events.drain(..) {
+                if existing.matinee_ak_events.len() < MAX_KISMET_MATINEE_ITEMS {
+                    existing.matinee_ak_events.push(ev);
+                }
+            }
+        } else {
+            update.matinee_ak_events.truncate(MAX_KISMET_MATINEE_ITEMS);
+            entry.kismet_presentation = Some(update);
+        }
+    }
+}
+
+fn clear_kismet_presentation(bridge: &ActionBridge) {
+    let key = wave5_bridge_key(bridge);
+    let map = WAVE5_BRIDGE_CHANNELS.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        guard.entry(key).or_default().kismet_presentation =
+            Some(KismetPresentationBridgeUpdate::default());
+    }
+}
+
+pub(super) fn take_kismet_presentation(
+    bridge: &ActionBridge,
+) -> Option<KismetPresentationBridgeUpdate> {
+    let key = wave5_bridge_key(bridge);
+    let map = WAVE5_BRIDGE_CHANNELS.get()?;
+    let mut guard = map.lock().ok()?;
+    guard.get_mut(&key)?.kismet_presentation.take()
 }
 
 /// Pushes a one-shot `--live-tune` camera teleport `[x, y, z, pitch_deg, yaw_deg, roll_deg]`
@@ -1146,6 +1520,36 @@ pub struct PlayWorld {
     turn_in_hud_bootup_override: Option<(HudBootupHudState, f32)>,
     /// Monotonic sequence counter for [`Self::turn_in_hud_bootup_override`].
     turn_in_hud_bootup_seq: u64,
+    /// True when `world_sync` has a live non-halted VM `KismetRuntime` executing `Main_Sequence`,
+    /// suppressing redundant hardcoded stand-in opening dialogs and fades (`Phase 4A`; **UNVERIFIED**).
+    kismet_live_authority: bool,
+    /// True until this `PlayWorld` has published a clearing `KismetPresentationBridgeUpdate`
+    /// when stepping without a live `GameplayWorld` (prevents stale `PlayDrawer` fade across swaps).
+    kismet_bridge_needs_clear: bool,
+    /// Bounded live VM-native Kismet + Matinee consumption telemetry (`Phase 4A`; **UNVERIFIED**).
+    kismet_live_telemetry: KismetLiveTelemetry,
+    /// Active sanitized live `SeqAct_CameraFade` state from `GameplayStepReply` (`Phase 4A`; **UNVERIFIED**).
+    live_kismet_camera_fade: Option<ow_mission::kismet::KismetCameraFadeState>,
+    /// Latest sanitized live `MatineePresentationFrame` consumed from `GameplayStepReply` (`Phase 4A`; **UNVERIFIED**).
+    live_matinee_presentation: crate::world::matinee::MatineePresentationFrame,
+    /// Active sanitized live Matinee director camera cut (takes precedence over stand-in `early_campaign` cuts).
+    live_matinee_director_camera: Option<crate::world::matinee::DirectorCameraState>,
+    /// Bounded deduplication set/ring preventing the same live Kismet `(source, event, short_id)` dialog
+    /// from double-firing (`Phase 4A`; **UNVERIFIED**).
+    kismet_dialog_dedup_set: DetSet<KismetDialogDedupKey>,
+    kismet_dialog_dedup_ring: std::collections::VecDeque<KismetDialogDedupKey>,
+    /// Bounded sets of lowercased event names & `ShortId`s already dispatched by live Kismet so stand-in
+    /// controllers never double-fire the same voice line (`Phase 4A`; **UNVERIFIED**).
+    kismet_dispatched_event_names: DetSet<String>,
+    kismet_dispatched_event_names_ring: std::collections::VecDeque<String>,
+    kismet_dispatched_short_ids: DetSet<u32>,
+    kismet_dispatched_short_ids_ring: std::collections::VecDeque<u32>,
+    /// Monotonic `DialogLineRequest::line_id` allocator for live Kismet dialogs (distinct high range).
+    next_kismet_dialog_line_id: u64,
+    /// Bounded FIFO log of recent live `KismetAiCommand`s (`MAX_KISMET_LIVE_COMMAND_LOG`; **UNVERIFIED**).
+    recent_kismet_ai_cmds: std::collections::VecDeque<ow_mission::kismet::KismetAiCommand>,
+    /// Bounded FIFO log of recent live `KismetMissionCommand`s (`MAX_KISMET_LIVE_COMMAND_LOG`; **UNVERIFIED**).
+    recent_kismet_mission_cmds: std::collections::VecDeque<ow_mission::kismet::KismetMissionCommand>,
 }
 
 /// Shared handle exposing [`crate::missions_movie::MissionTurnInState`] between [`PlayWorld`] and
@@ -1729,6 +2133,21 @@ impl PlayWorld {
             pending_mission_turn_in: None,
             turn_in_hud_bootup_override: None,
             turn_in_hud_bootup_seq: 900_000,
+            kismet_live_authority: false,
+            kismet_bridge_needs_clear: true,
+            kismet_live_telemetry: KismetLiveTelemetry::default(),
+            live_kismet_camera_fade: None,
+            live_matinee_presentation: crate::world::matinee::MatineePresentationFrame::default(),
+            live_matinee_director_camera: None,
+            kismet_dialog_dedup_set: DetSet::new(),
+            kismet_dialog_dedup_ring: std::collections::VecDeque::new(),
+            kismet_dispatched_event_names: DetSet::new(),
+            kismet_dispatched_event_names_ring: std::collections::VecDeque::new(),
+            kismet_dispatched_short_ids: DetSet::new(),
+            kismet_dispatched_short_ids_ring: std::collections::VecDeque::new(),
+            next_kismet_dialog_line_id: 0x4B49_534D_0000_0001,
+            recent_kismet_ai_cmds: std::collections::VecDeque::new(),
+            recent_kismet_mission_cmds: std::collections::VecDeque::new(),
         }
     }
 
@@ -1778,6 +2197,10 @@ impl PlayWorld {
                 self.set_status_toast(toast.clone());
             }
             self.map_label = clean;
+            self.kismet_bridge_needs_clear = true;
+            if let Some(bridge) = self.action_bridge.as_ref() {
+                clear_kismet_presentation(bridge);
+            }
         }
         self
     }
@@ -2382,6 +2805,7 @@ impl PlayWorld {
                 .save_state()
                 .has_story_flag(ow_save::campaign::FLAG_FIRST_GUN_LOOTED);
         controller.set_hostiles_delegated_to_world_director(true);
+        controller.set_kismet_live_authority(self.kismet_live_authority);
         self.saved_campaign_state = Some(controller.save_state().clone());
         self.early_campaign = Some(controller);
         self.last_early_campaign_actors.clear();
@@ -2432,6 +2856,9 @@ impl PlayWorld {
         ];
         let player_yaw_rad =
             (f64::from(self.mover.view.yaw) * std::f64::consts::TAU / 65536.0) as f32;
+        if let Some(ec) = self.early_campaign.as_mut() {
+            ec.set_kismet_live_authority(self.kismet_live_authority);
+        }
         let mut frame_out = self
             .early_campaign
             .as_mut()
@@ -2439,7 +2866,14 @@ impl PlayWorld {
             .step(ec_dt, player_feet, player_yaw_rad, &mut self.doors);
         self.boss_intro_freeze_active =
             frame_out.boss_intro_card.is_some() || frame_out.freeze_frame_alpha > 0.5;
-        if let Some(ec) = self.early_campaign.as_ref() {
+        if let Some(ec) = self.early_campaign.as_mut() {
+            let suppressed = ec.take_suppressed_opening_vo_count();
+            if suppressed > 0 {
+                self.kismet_live_telemetry.stand_in_dialogs_suppressed = self
+                    .kismet_live_telemetry
+                    .stand_in_dialogs_suppressed
+                    .saturating_add(suppressed);
+            }
             self.saved_campaign_state = Some(ec.save_state().clone());
         }
         if frame_out.grant_starter_pistol && !*starter_pistol_granted_this_step {
@@ -2464,23 +2898,40 @@ impl PlayWorld {
         {
             self.trigger_early_campaign_level_travel(target);
         }
-        for dialog in &frame_out.dialog_requests {
-            let trimmed = dialog.subtitle_text.trim();
-            if trimmed.is_empty() {
+        let mut filtered_dialogs = Vec::with_capacity(frame_out.dialog_requests.len());
+        for dialog in frame_out.dialog_requests {
+            let duplicate_of_live_kismet = self.kismet_live_authority
+                && (dialog
+                    .ak_event_id
+                    .is_some_and(|sid| self.kismet_dispatched_short_ids.contains(&sid))
+                    || dialog.event_name.as_deref().is_some_and(|ev| {
+                        self.kismet_dispatched_event_names
+                            .contains(&ev.trim().to_ascii_lowercase())
+                    }));
+            if duplicate_of_live_kismet {
+                self.kismet_live_telemetry.stand_in_dialogs_suppressed = self
+                    .kismet_live_telemetry
+                    .stand_in_dialogs_suppressed
+                    .saturating_add(1);
                 continue;
             }
-            let reading_dur = Self::dialog_subtitle_duration_sec(trimmed, None);
-            let dur = if dialog.fallback_duration_sec.is_finite()
-                && dialog.fallback_duration_sec > 0.0
-            {
-                reading_dur.max(dialog.fallback_duration_sec.clamp(1.2, 22.0))
-            } else {
-                reading_dur
-            };
-            // Enqueue cleanly in bounded FIFO order for headless/no-audio fallback without
-            // clobbering multi-line bursts (when audio is attached, `VoiceOverBus` is the sole authority).
-            self.enqueue_dialog_subtitle(&dialog.speaker, trimmed, dur);
+            let trimmed = dialog.subtitle_text.trim();
+            if !trimmed.is_empty() {
+                let reading_dur = Self::dialog_subtitle_duration_sec(trimmed, None);
+                let dur = if dialog.fallback_duration_sec.is_finite()
+                    && dialog.fallback_duration_sec > 0.0
+                {
+                    reading_dur.max(dialog.fallback_duration_sec.clamp(1.2, 22.0))
+                } else {
+                    reading_dur
+                };
+                // Enqueue cleanly in bounded FIFO order for headless/no-audio fallback without
+                // clobbering multi-line bursts (when audio is attached, `VoiceOverBus` is the sole authority).
+                self.enqueue_dialog_subtitle(&dialog.speaker, trimmed, dur);
+            }
+            filtered_dialogs.push(dialog);
         }
+        frame_out.dialog_requests = filtered_dialogs;
         accum.world_discovery = frame_out.world_discovery;
         accum.echo_caller = frame_out.echo_caller;
         accum.mission_fanfare = frame_out.mission_fanfare;
@@ -7778,6 +8229,8 @@ impl PlayWorld {
         if self.user_options_fov_override {
             let _ = publish_wave5_user_options(&bridge, self.user_options);
         }
+        clear_kismet_presentation(&bridge);
+        self.kismet_bridge_needs_clear = true;
         self.action_bridge = Some(bridge);
         self
     }
@@ -7828,11 +8281,29 @@ impl PlayWorld {
         let mut initial_hud = gameplay.initial_hud();
         self.apply_campaign_vitals_to_hud(&mut initial_hud);
         let initial_ui = gameplay.initial_ui();
+        let initial_kismet_active = gameplay.initial_kismet_active();
         self.down_constraints = initial_constraints;
         self.down_constraints_active = true;
         self.last_pawn_snapshots = Some(initial_pawns);
         self.last_hud = Some(initial_hud.clone());
         self.last_ui = initial_ui.clone();
+        self.live_kismet_camera_fade = None;
+        self.live_matinee_presentation = crate::world::matinee::MatineePresentationFrame::default();
+        self.live_matinee_director_camera = None;
+        self.kismet_live_telemetry = KismetLiveTelemetry::default();
+        self.kismet_dialog_dedup_set.clear();
+        self.kismet_dialog_dedup_ring.clear();
+        self.kismet_dispatched_event_names.clear();
+        self.kismet_dispatched_event_names_ring.clear();
+        self.kismet_dispatched_short_ids.clear();
+        self.kismet_dispatched_short_ids_ring.clear();
+        self.recent_kismet_ai_cmds.clear();
+        self.recent_kismet_mission_cmds.clear();
+        self.set_kismet_live_authority_internal(initial_kismet_active);
+        self.kismet_bridge_needs_clear = true;
+        if let Some(bridge) = self.action_bridge.as_ref() {
+            clear_kismet_presentation(bridge);
+        }
         {
             let mut stats = self.stats.borrow_mut();
             stats.world = Some(WorldStats { last: initial_frame, ..WorldStats::default() });
@@ -7840,6 +8311,412 @@ impl PlayWorld {
             stats.ui = initial_ui;
         }
         self.gameplay = Some(gameplay);
+    }
+
+    /// Returns `true` while a live non-halted VM `KismetRuntime` holds authority over map opening
+    /// dialogs, fades, Matinee presentation, and Kismet commands (`Phase 4A`; **UNVERIFIED**).
+    pub fn kismet_live_authority(&self) -> bool {
+        self.kismet_live_authority
+    }
+
+    /// Borrows the bounded live VM-native Kismet + Matinee telemetry snapshot (`Phase 4A`; **UNVERIFIED**).
+    pub fn kismet_live_telemetry(&self) -> &KismetLiveTelemetry {
+        &self.kismet_live_telemetry
+    }
+
+    /// Borrows the active sanitized live `SeqAct_CameraFade` state, if any (`Phase 4A`; **UNVERIFIED**).
+    pub fn live_kismet_camera_fade(&self) -> Option<&ow_mission::kismet::KismetCameraFadeState> {
+        self.live_kismet_camera_fade.as_ref()
+    }
+
+    /// Borrows the latest sanitized live `MatineePresentationFrame` (`Phase 4A`; **UNVERIFIED**).
+    pub fn live_matinee_presentation(&self) -> &crate::world::matinee::MatineePresentationFrame {
+        &self.live_matinee_presentation
+    }
+
+    /// Borrows the bounded FIFO log of recent live `KismetAiCommand`s (`Phase 4A`; **UNVERIFIED**).
+    pub fn recent_kismet_ai_cmds(
+        &self,
+    ) -> &std::collections::VecDeque<ow_mission::kismet::KismetAiCommand> {
+        &self.recent_kismet_ai_cmds
+    }
+
+    /// Borrows the bounded FIFO log of recent live `KismetMissionCommand`s (`Phase 4A`; **UNVERIFIED**).
+    pub fn recent_kismet_mission_cmds(
+        &self,
+    ) -> &std::collections::VecDeque<ow_mission::kismet::KismetMissionCommand> {
+        &self.recent_kismet_mission_cmds
+    }
+
+    fn set_kismet_live_authority_internal(&mut self, active: bool) {
+        self.kismet_live_authority = active;
+        self.kismet_live_telemetry.authority_active = active;
+        if let Some(ec) = self.early_campaign.as_mut() {
+            ec.set_kismet_live_authority(active);
+        }
+        self.campaign_missions.set_kismet_live_authority(active);
+    }
+
+    /// Consumes ALL 7 live VM-native Kismet + Matinee output channels plus diagnostics returned on
+    /// [`GameplayStepReply`] (`Phase 4A`; **UNVERIFIED** in game):
+    /// 1. `kismet_dialogs` -> deduplicated 1:1 `VoiceOverBus` (`ak_event_id`) + bounded subtitle queue
+    /// 2. `kismet_camera_fade` -> finite-clamped fullscreen camera fade overlay (`PlayWorld` + `PlayDrawer`)
+    /// 3. `matinee_presentation` -> finite-guarded director camera, fade, slomo, color scale, anim controls, AkEvents, material scalars
+    /// 4. `kismet_population_cmds` -> `WorldEncounterDirector` (`Enable`/`Disable`/`Spawn`/`ResetCount`)
+    /// 5. `kismet_door_cmds` -> `DoorsState` (`Open`/`Close`/`Toggle`/`Lock`/`Unlock`) + audio cues
+    /// 6. `kismet_ai_cmds` -> bounded runtime log + telemetry
+    /// 7. `kismet_mission_cmds` -> bounded runtime log + telemetry
+    fn consume_live_kismet_reply(
+        &mut self,
+        reply: &world_sync::GameplayStepReply,
+        frame_story_dialogs: &mut Vec<DialogLineRequest>,
+        frame_door_audio_cues: &mut Vec<DoorAudioCue>,
+    ) {
+        let diag = &reply.kismet_diagnostics;
+        self.kismet_live_telemetry.last_diagnostics = diag.clone();
+
+        if reply.world_frame.halted.is_some() {
+            self.set_kismet_live_authority_internal(false);
+            self.live_kismet_camera_fade = None;
+            self.live_matinee_director_camera = None;
+            self.live_matinee_presentation =
+                crate::world::matinee::MatineePresentationFrame::default();
+            if let Some(bridge) = self.action_bridge.as_ref() {
+                clear_kismet_presentation(bridge);
+                self.kismet_bridge_needs_clear = false;
+            }
+            return;
+        } else {
+            let reply_has_live_kismet = diag.sequences_indexed > 0
+                || diag.ops_indexed > 0
+                || diag.impulses_executed > 0
+                || !reply.kismet_dialogs.is_empty()
+                || reply.kismet_camera_fade.is_some()
+                || !reply.kismet_population_cmds.is_empty()
+                || !reply.kismet_door_cmds.is_empty()
+                || !reply.kismet_ai_cmds.is_empty()
+                || !reply.kismet_mission_cmds.is_empty()
+                || reply.matinee_presentation.director_camera.is_some()
+                || reply.matinee_presentation.fade_alpha.is_some()
+                || reply.matinee_presentation.slomo_scale.is_some()
+                || reply.matinee_presentation.color_scale.is_some()
+                || !reply.matinee_presentation.anim_controls.is_empty()
+                || !reply.matinee_presentation.ak_events.is_empty()
+                || !reply.matinee_presentation.material_scalars.is_empty();
+            if reply_has_live_kismet {
+                self.set_kismet_live_authority_internal(true);
+                self.kismet_live_telemetry.ticks_with_live_kismet = self
+                    .kismet_live_telemetry
+                    .ticks_with_live_kismet
+                    .saturating_add(1);
+            }
+        }
+
+        // 1. Live cooked `KismetDialogCommand`s -> 1:1 `VoiceOverBus` (`ak_event_id`) + bounded subtitle queue.
+        for cmd in &reply.kismet_dialogs {
+            self.kismet_live_telemetry.dialogs_received = self
+                .kismet_live_telemetry
+                .dialogs_received
+                .saturating_add(1);
+            let event_trimmed = cmd.event_name.trim();
+            if cmd.ak_event_id.is_none() && event_trimmed.is_empty() {
+                continue;
+            }
+            let source_key = cmd
+                .tag_path
+                .as_deref()
+                .or(cmd.group_path.as_deref())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            let event_lower = event_trimmed.to_ascii_lowercase();
+            let dedup_key = KismetDialogDedupKey {
+                source_key,
+                event_name: event_lower.clone(),
+                ak_event_id: cmd.ak_event_id,
+            };
+            let dup_exact = self.kismet_dialog_dedup_set.contains(&dedup_key);
+            let dup_short_id = cmd
+                .ak_event_id
+                .is_some_and(|sid| self.kismet_dispatched_short_ids.contains(&sid));
+            if dup_exact || dup_short_id {
+                self.kismet_live_telemetry.dialogs_deduplicated = self
+                    .kismet_live_telemetry
+                    .dialogs_deduplicated
+                    .saturating_add(1);
+                continue;
+            }
+            if self.kismet_dialog_dedup_ring.len() >= MAX_KISMET_DIALOG_DEDUP
+                && let Some(evicted) = self.kismet_dialog_dedup_ring.pop_front()
+            {
+                self.kismet_dialog_dedup_set.remove(&evicted);
+            }
+            self.kismet_dialog_dedup_set.insert(dedup_key.clone());
+            self.kismet_dialog_dedup_ring.push_back(dedup_key);
+            if !event_lower.is_empty() && !self.kismet_dispatched_event_names.contains(&event_lower) {
+                if self.kismet_dispatched_event_names_ring.len() >= MAX_KISMET_DIALOG_DEDUP
+                    && let Some(evicted) = self.kismet_dispatched_event_names_ring.pop_front()
+                {
+                    self.kismet_dispatched_event_names.remove(&evicted);
+                }
+                self.kismet_dispatched_event_names.insert(event_lower.clone());
+                self.kismet_dispatched_event_names_ring.push_back(event_lower);
+            }
+            if let Some(sid) = cmd.ak_event_id
+                && !self.kismet_dispatched_short_ids.contains(&sid)
+            {
+                if self.kismet_dispatched_short_ids_ring.len() >= MAX_KISMET_DIALOG_DEDUP
+                    && let Some(evicted) = self.kismet_dispatched_short_ids_ring.pop_front()
+                {
+                    self.kismet_dispatched_short_ids.remove(&evicted);
+                }
+                self.kismet_dispatched_short_ids.insert(sid);
+                self.kismet_dispatched_short_ids_ring.push_back(sid);
+            }
+
+            let speaker = resolve_kismet_dialog_speaker(cmd);
+            let subtitle = if !event_trimmed.is_empty() {
+                self.text_catalog
+                    .as_ref()
+                    .and_then(|cat| cat.subtitle_for_event(event_trimmed))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("")
+                    .to_string()
+            } else {
+                String::new()
+            };
+            let delay_dur = if cmd.output_delay_sec.is_finite() && cmd.output_delay_sec > 0.0 {
+                cmd.output_delay_sec.clamp(0.5, 22.0)
+            } else {
+                0.0
+            };
+            let duration_sec = if !subtitle.is_empty() {
+                Self::dialog_subtitle_duration_sec(&subtitle, None)
+                    .max(delay_dur)
+                    .clamp(1.2, 22.0)
+            } else if delay_dur > 0.0 {
+                delay_dur.clamp(1.2, 22.0)
+            } else {
+                2.5
+            };
+
+            let line_id = self.next_kismet_dialog_line_id;
+            self.next_kismet_dialog_line_id = self.next_kismet_dialog_line_id.saturating_add(1);
+            let req = DialogLineRequest {
+                line_id,
+                speaker: speaker.clone(),
+                subtitle_text: subtitle.clone(),
+                portrait_hint: (!speaker.is_empty()).then(|| speaker.clone()),
+                wem_source_id: None,
+                ak_event_id: cmd.ak_event_id,
+                event_name: (!event_trimmed.is_empty()).then(|| event_trimmed.to_string()),
+                is_echo: cmd.is_echo,
+                priority: 96,
+                fallback_duration_sec: duration_sec,
+            };
+            frame_story_dialogs.push(req);
+            if !subtitle.is_empty() {
+                self.enqueue_dialog_subtitle(&speaker, &subtitle, duration_sec);
+            }
+            self.kismet_live_telemetry.dialogs_dispatched = self
+                .kismet_live_telemetry
+                .dialogs_dispatched
+                .saturating_add(1);
+            if cmd.ak_event_id.is_some() {
+                self.kismet_live_telemetry.dialogs_with_short_id = self
+                    .kismet_live_telemetry
+                    .dialogs_with_short_id
+                    .saturating_add(1);
+            }
+        }
+
+        // 2. Live `KismetCameraFadeState` -> sanitized finite `[0.0, 1.0]` overlay state.
+        self.live_kismet_camera_fade = reply
+            .kismet_camera_fade
+            .as_ref()
+            .map(sanitize_kismet_camera_fade);
+        if self
+            .live_kismet_camera_fade
+            .as_ref()
+            .is_some_and(|f| f.alpha > 0.001)
+        {
+            self.kismet_live_telemetry.camera_fade_frames = self
+                .kismet_live_telemetry
+                .camera_fade_frames
+                .saturating_add(1);
+        }
+
+        // 3. Live `MatineePresentationFrame` -> director camera, fade, slomo, color scale, anim controls, AkEvents, scalars.
+        let clean_matinee = sanitize_matinee_presentation(&reply.matinee_presentation);
+        if clean_matinee.director_camera.is_some() {
+            self.kismet_live_telemetry.matinee_director_frames = self
+                .kismet_live_telemetry
+                .matinee_director_frames
+                .saturating_add(1);
+        }
+        if !clean_matinee.anim_controls.is_empty() {
+            self.kismet_live_telemetry.matinee_anim_controls_received = self
+                .kismet_live_telemetry
+                .matinee_anim_controls_received
+                .saturating_add(clean_matinee.anim_controls.len() as u64);
+        }
+        if !clean_matinee.material_scalars.is_empty() {
+            self.kismet_live_telemetry.matinee_material_scalars_received = self
+                .kismet_live_telemetry
+                .matinee_material_scalars_received
+                .saturating_add(clean_matinee.material_scalars.len() as u64);
+        }
+        let mut matinee_ak_names = Vec::new();
+        for ev in &clean_matinee.ak_events {
+            self.kismet_live_telemetry.matinee_ak_events_dispatched = self
+                .kismet_live_telemetry
+                .matinee_ak_events_dispatched
+                .saturating_add(1);
+            if let Some(cue) = crate::audio::cues::eye_rip_cue_for_token(&ev.event_name)
+                && !self.pending_extra_audio_cues.contains(&cue)
+            {
+                self.push_audio_cue(cue);
+            }
+            if matinee_ak_names.len() < MAX_KISMET_MATINEE_ITEMS {
+                matinee_ak_names.push(ev.event_name.clone());
+            }
+        }
+        self.live_matinee_director_camera = clean_matinee.director_camera.clone();
+        let suppress_fade = self.script.is_some() || self.fly.is_some();
+        let bridge_update = KismetPresentationBridgeUpdate {
+            camera_fade: if suppress_fade {
+                None
+            } else {
+                self.live_kismet_camera_fade.clone()
+            },
+            matinee_fade_alpha: if suppress_fade {
+                None
+            } else {
+                clean_matinee.fade_alpha
+            },
+            matinee_color_scale: clean_matinee.color_scale,
+            matinee_slomo_scale: clean_matinee.slomo_scale,
+            matinee_ak_events: matinee_ak_names,
+        };
+        self.live_matinee_presentation = clean_matinee;
+        if let Some(bridge) = self.action_bridge.as_ref() {
+            publish_kismet_presentation(bridge, bridge_update);
+            self.kismet_bridge_needs_clear = true;
+        }
+
+        // 4. Live `KismetPopulationCommand`s -> `WorldEncounterDirector`.
+        self.apply_kismet_population_commands(&reply.kismet_population_cmds);
+
+        // 5. Live `KismetDoorCommand`s -> `DoorsState` (animates & toggles collision on the same tick).
+        self.apply_kismet_door_commands(&reply.kismet_door_cmds, frame_door_audio_cues);
+
+        // 6. Live `KismetAiCommand`s -> bounded runtime log + telemetry.
+        for cmd in &reply.kismet_ai_cmds {
+            self.kismet_live_telemetry.ai_cmds_received = self
+                .kismet_live_telemetry
+                .ai_cmds_received
+                .saturating_add(1);
+            if self.recent_kismet_ai_cmds.len() >= MAX_KISMET_LIVE_COMMAND_LOG {
+                self.recent_kismet_ai_cmds.pop_front();
+            }
+            self.recent_kismet_ai_cmds.push_back(cmd.clone());
+        }
+
+        // 7. Live `KismetMissionCommand`s -> bounded runtime log + telemetry.
+        for cmd in &reply.kismet_mission_cmds {
+            self.kismet_live_telemetry.mission_cmds_received = self
+                .kismet_live_telemetry
+                .mission_cmds_received
+                .saturating_add(1);
+            if self.recent_kismet_mission_cmds.len() >= MAX_KISMET_LIVE_COMMAND_LOG {
+                self.recent_kismet_mission_cmds.pop_front();
+            }
+            self.recent_kismet_mission_cmds.push_back(cmd.clone());
+        }
+    }
+
+    fn apply_kismet_door_commands(
+        &mut self,
+        cmds: &[ow_mission::kismet::KismetDoorCommand],
+        frame_door_audio_cues: &mut Vec<DoorAudioCue>,
+    ) {
+        if cmds.is_empty() {
+            return;
+        }
+        for cmd in cmds {
+            self.kismet_live_telemetry.door_cmds_received = self
+                .kismet_live_telemetry
+                .door_cmds_received
+                .saturating_add(1);
+            if self.doors.is_empty() || cmd.targets.is_empty() {
+                continue;
+            }
+            let Some(op) = parse_kismet_door_action(cmd) else {
+                continue;
+            };
+            let mut matched_indices: Vec<usize> = Vec::new();
+            for (idx, door) in self.doors.doors().iter().enumerate() {
+                if cmd
+                    .targets
+                    .iter()
+                    .any(|target| kismet_door_matches_target(door, target))
+                {
+                    matched_indices.push(idx);
+                }
+            }
+            if matched_indices.is_empty() {
+                continue;
+            }
+            let mut applied_any = false;
+            for idx in matched_indices {
+                match op {
+                    KismetDoorOp::Open => {
+                        if let Some(cue) = self.doors.set_open_index(idx, true) {
+                            frame_door_audio_cues.push(cue);
+                            applied_any = true;
+                        }
+                    }
+                    KismetDoorOp::Close => {
+                        if let Some(cue) = self.doors.set_open_index(idx, false) {
+                            frame_door_audio_cues.push(cue);
+                            applied_any = true;
+                        }
+                    }
+                    KismetDoorOp::Toggle => {
+                        if let Some(cue) = self.doors.toggle_index(idx) {
+                            frame_door_audio_cues.push(cue);
+                            applied_any = true;
+                        }
+                    }
+                    KismetDoorOp::Unlock => {
+                        if let Some(door) = self.doors.doors_mut().get_mut(idx) {
+                            let was_locked = door.is_locked();
+                            door.lock_state = crate::doors::DoorLockState::Unlocked;
+                            if was_locked {
+                                applied_any = true;
+                            }
+                        }
+                    }
+                    KismetDoorOp::Lock => {
+                        if let Some(door) = self.doors.doors_mut().get_mut(idx) {
+                            let was_unlocked = !door.is_locked();
+                            door.lock_state = crate::doors::DoorLockState::LockedByStory {
+                                reason: "Locked".to_string(),
+                            };
+                            if was_unlocked {
+                                applied_any = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if applied_any {
+                self.kismet_live_telemetry.door_cmds_applied = self
+                    .kismet_live_telemetry
+                    .door_cmds_applied
+                    .saturating_add(1);
+            }
+        }
     }
 
     fn poll_pending_gameplay_world(&mut self) {
@@ -10751,6 +11628,9 @@ impl Simulation for PlayWorld {
                 || gun_uses_projectile_pipeline(&self.gun)
                 || (!self.sanctuary_range.combatants().is_empty() && self.gun.stats().is_ok());
             let mut gameplay_interact_used = false;
+            // Ensure story-map stand-in state is initialized BEFORE tick 1 consumes live Kismet
+            // replies so lazy initialization never clears tick 1's live dialog subtitle / dedup.
+            self.ensure_early_campaign_initialized();
             if let Some(mut gameplay) = self.gameplay.take() {
                 let req = GameplayStepRequest {
                     step,
@@ -10771,6 +11651,14 @@ impl Simulation for PlayWorld {
                 let reply = gameplay.step_gameplay(&req);
                 gameplay_interact_used = reply.interact_used;
                 self.gameplay = Some(gameplay);
+
+                // Phase 4A: consume all 7 live VM-native Kismet + Matinee channels BEFORE stand-in
+                // controllers, doors, and encounters run on this tick (UNVERIFIED in game).
+                self.consume_live_kismet_reply(
+                    &reply,
+                    &mut ec_accum.story_dialog_requests,
+                    &mut frame_door_audio_cues,
+                );
 
                 if self.host_down.phase() == DownPhase::Alive {
                     self.down_constraints = reply.down_constraints;
@@ -11000,6 +11888,12 @@ impl Simulation for PlayWorld {
                     self.last_ui = reply.ui;
                 }
             } else {
+                if self.kismet_bridge_needs_clear {
+                    if let Some(bridge) = self.action_bridge.as_ref() {
+                        clear_kismet_presentation(bridge);
+                    }
+                    self.kismet_bridge_needs_clear = false;
+                }
                 if let Some(world) = self.loaded.as_mut() {
                     let frame = world.tick(DEFAULT_STEP_SECONDS);
                     if let Some(w) = self.stats.borrow_mut().world.as_mut() {
@@ -12992,10 +13886,22 @@ impl Simulation for PlayWorld {
             story_world_sfx_events.extend(self.pending_world_sfx_events.drain(..));
         }
         let loot_pickups_3d = self.loot.pickup_3d_visuals();
+        if self.gameplay.is_none() && self.kismet_bridge_needs_clear {
+            if let Some(bridge) = self.action_bridge.as_ref() {
+                clear_kismet_presentation(bridge);
+            }
+            self.kismet_bridge_needs_clear = false;
+        }
         let opening_fade_from_white_alpha = if self.script.is_none() && self.fly.is_none() {
-            self.early_campaign
-                .as_ref()
-                .map_or(0.0, EarlyCampaignController::fade_from_white_alpha)
+            if self.kismet_live_authority {
+                self.live_kismet_camera_fade
+                    .as_ref()
+                    .map_or(0.0, |f| f.alpha.clamp(0.0, 1.0))
+            } else {
+                self.early_campaign
+                    .as_ref()
+                    .map_or(0.0, EarlyCampaignController::fade_from_white_alpha)
+            }
         } else {
             0.0
         };
@@ -13166,7 +14072,10 @@ impl Simulation for PlayWorld {
             active_reload_duration_secs,
             active_ads_blend,
             active_walk_blend,
-            matinee_director_camera: self.last_early_campaign_director_camera.clone(),
+            matinee_director_camera: self
+                .live_matinee_director_camera
+                .clone()
+                .or_else(|| self.last_early_campaign_director_camera.clone()),
         })
     }
 }

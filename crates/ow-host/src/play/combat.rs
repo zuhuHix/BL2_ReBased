@@ -3923,6 +3923,150 @@ impl PlayWorld {
         let boss_enemy_hud = best_boss.map(|(_, _, b)| b);
         (target_enemy_hud, boss_enemy_hud, fallback_bars)
     }
+
+    /// Routes live VM-native [`ow_mission::kismet::KismetPopulationCommand`] actions (`Enable`,
+    /// `Disable`, `Spawn`, `ResetCount`) into [`Self::world_encounters`] using token-safe target
+    /// matching (`Phase 4A`; **UNVERIFIED** in game).
+    pub(super) fn apply_kismet_population_commands(
+        &mut self,
+        cmds: &[ow_mission::kismet::KismetPopulationCommand],
+    ) {
+        if cmds.is_empty() {
+            return;
+        }
+        let mut any_changed = false;
+        for cmd in cmds {
+            self.kismet_live_telemetry.population_cmds_received = self
+                .kismet_live_telemetry
+                .population_cmds_received
+                .saturating_add(1);
+
+            let Some(director) = self.world_encounters.as_mut() else {
+                continue;
+            };
+
+            let action_lower = cmd.action.trim().to_ascii_lowercase();
+            let class_lower = cmd.op_class.trim().to_ascii_lowercase();
+            let op_kind = if action_lower.contains("disable")
+                || action_lower.contains("deactivate")
+                || action_lower.contains("turnoff")
+                || action_lower.contains("turn off")
+                || action_lower.contains("stop")
+                || (action_lower.is_empty() && class_lower.contains("disable"))
+            {
+                0u8 // Disable
+            } else if action_lower.contains("reset")
+                || (action_lower.is_empty() && class_lower.contains("reset"))
+            {
+                1u8 // ResetCount
+            } else if action_lower.contains("spawn")
+                || action_lower.contains("activate")
+                || action_lower.contains("trigger")
+                || (action_lower.is_empty() && class_lower.contains("spawn"))
+            {
+                2u8 // Spawn
+            } else if action_lower.contains("enable")
+                || action_lower.contains("turnon")
+                || action_lower.contains("turn on")
+                || (action_lower.is_empty() && class_lower.contains("enable"))
+            {
+                3u8 // Enable
+            } else {
+                continue;
+            };
+
+            // Collect normalized full-path and leaf target tokens (strictly rejecting tokens
+            // shorter than 3 chars or pure numeric tokens like "01"/"02" so generic suffixes
+            // never wildcard-match unrelated dens).
+            let mut tokens: Vec<String> = Vec::new();
+            let is_safe_token = |s: &str| {
+                s.len() >= 3 && !s.bytes().all(|b| b.is_ascii_digit())
+            };
+            let push_token = |raw: &str, out: &mut Vec<String>| {
+                let trimmed = raw.trim();
+                if is_safe_token(trimmed) && !out.iter().any(|t| t.eq_ignore_ascii_case(trimmed)) {
+                    out.push(trimmed.to_string());
+                }
+                if let Some(leaf) = trimmed.rsplit(['.', ':']).next()
+                    && is_safe_token(leaf)
+                    && !leaf.eq_ignore_ascii_case(trimmed)
+                    && !out.iter().any(|t| t.eq_ignore_ascii_case(leaf))
+                {
+                    out.push(leaf.to_string());
+                }
+            };
+            for target in &cmd.targets {
+                push_token(target, &mut tokens);
+            }
+            if let Some(pop_def) = cmd.population_def.as_deref() {
+                push_token(pop_def, &mut tokens);
+            }
+
+            let mut matched_any = false;
+            for token in &tokens {
+                match op_kind {
+                    0 => {
+                        if director.set_encounter_enabled(token, false) > 0 {
+                            matched_any = true;
+                        }
+                    }
+                    1 => {
+                        let disabled = director.set_encounter_enabled(token, false);
+                        let reenabled = director.set_encounter_enabled(token, true);
+                        if disabled > 0 || reenabled > 0 {
+                            matched_any = true;
+                        }
+                    }
+                    2 => {
+                        let enabled = director.set_encounter_enabled(token, true);
+                        let spawned =
+                            director.force_activate_encounter(token, Some(&self.world));
+                        if enabled > 0 || !spawned.is_empty() {
+                            matched_any = true;
+                        }
+                    }
+                    3 => {
+                        if director.set_encounter_enabled(token, true) > 0 {
+                            matched_any = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if matched_any {
+                any_changed = true;
+                self.kismet_live_telemetry.population_cmds_applied = self
+                    .kismet_live_telemetry
+                    .population_cmds_applied
+                    .saturating_add(1);
+            }
+        }
+        if any_changed {
+            // Immediately clear stale target/boss health bar references if Kismet despawned them.
+            if let Some(id) = self.last_damaged_enemy_id
+                && !self.last_damaged_enemy_is_range
+                && !self
+                    .world_encounters
+                    .as_ref()
+                    .and_then(|d| d.enemy(id))
+                    .is_some_and(|e| e.is_alive())
+            {
+                self.last_damaged_enemy_id = None;
+                self.last_damaged_enemy_linger_sec = 0.0;
+            }
+            if let Some(id) = self.last_damaged_boss_id
+                && !self
+                    .world_encounters
+                    .as_ref()
+                    .and_then(|d| d.enemy(id))
+                    .is_some_and(|e| e.is_alive())
+            {
+                self.last_damaged_boss_id = None;
+                self.last_damaged_boss_linger_sec = 0.0;
+            }
+            self.sync_world_encounters_snapshots_and_registry();
+        }
+    }
 }
 
 #[cfg(test)]

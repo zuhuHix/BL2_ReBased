@@ -626,6 +626,16 @@ pub struct PlayDrawer {
     pub(super) pending_loot_pickups_3d: Vec<crate::loot::LootPickup3dVisual>,
     /// Opening Chapter 1 `Glacial_P` fade-from-white overlay opacity (`SeqAct_CameraFade_2`, `5.0 s`).
     pub(super) opening_fade_from_white_alpha: f32,
+    /// Active live VM-native Kismet `SeqAct_CameraFade` overlay state (`alpha` + linear RGB color;
+    /// replaces hardcoded white fade when active; `Phase 4A`, **UNVERIFIED**).
+    pub(super) kismet_camera_fade: Option<ow_mission::kismet::KismetCameraFadeState>,
+    /// Standalone live Matinee `InterpTrackFade` alpha (`[0.0, 1.0]`) bridged when no
+    /// `InterpTrackDirector` camera cut is active (`Phase 4A`, **UNVERIFIED**).
+    pub(super) live_matinee_fade_alpha: Option<f32>,
+    /// Last `ActionBridge` identity seen by `PlayDrawer::snapshot` (clears stale Kismet fade on swap).
+    pub(super) last_kismet_bridge_key: Option<usize>,
+    /// One-shot live Matinee `AkEvent` names consumed on the most recent `PlayDrawer::snapshot` call.
+    pub(super) last_bridged_matinee_ak_events: Vec<String>,
     /// Active graphic-novel freeze-frame boss intro splash card from `Snapshot::boss_intro_card`.
     pub(super) boss_intro_card: Option<crate::overlay::BossIntroCardView>,
     /// Native `p1.WorldDiscovery` state from `Snapshot::world_discovery`.
@@ -890,6 +900,10 @@ impl PlayDrawer {
             static_pickup_catalog_handle: None,
             pending_loot_pickups_3d: Vec::new(),
             opening_fade_from_white_alpha: 0.0,
+            kismet_camera_fade: None,
+            live_matinee_fade_alpha: None,
+            last_kismet_bridge_key: None,
+            last_bridged_matinee_ak_events: Vec::new(),
             boss_intro_card: None,
             world_discovery: None,
             world_discovery_timer: None,
@@ -1212,6 +1226,65 @@ impl PlayDrawer {
         state: Option<crate::world::matinee::DirectorCameraState>,
     ) {
         self.matinee_director_camera = state;
+    }
+
+    /// Sets or clears an active live Kismet `SeqAct_CameraFade` fullscreen overlay state
+    /// (clamping alpha & RGB to finite `[0.0, 1.0]`; `Phase 4A`, **UNVERIFIED**).
+    pub fn set_kismet_camera_fade(
+        &mut self,
+        state: Option<ow_mission::kismet::KismetCameraFadeState>,
+    ) {
+        self.kismet_camera_fade = state.as_ref().map(sanitize_kismet_camera_fade);
+    }
+
+    /// Minimal empty-scene `PlayDrawer` constructor for headless simulation/drawer integration
+    /// tests (no GPU surface required; `Phase 4A`).
+    pub fn new_headless(report: Rc<RefCell<PlayDrawReport>>) -> PlayDrawer {
+        let plan = DrawPlan {
+            meshes: Vec::new(),
+            slots: Vec::new(),
+            lightings: Vec::new(),
+            batches: Vec::new(),
+            dynamic_placements: DetMap::new(),
+            stats: crate::draw::PlanStats::default(),
+        };
+        let dummy_tex: TextureSource = Box::new(|_| Err("headless drawer has no texture source".to_string()));
+        PlayDrawer::new(plan, Lighting::viewer(), dummy_tex, None, None, None, report)
+    }
+
+    /// Borrows the active live Kismet `SeqAct_CameraFade` overlay state, if any (`Phase 4A`).
+    pub fn kismet_camera_fade(&self) -> Option<&ow_mission::kismet::KismetCameraFadeState> {
+        self.kismet_camera_fade.as_ref()
+    }
+
+    /// Borrows the one-shot live Matinee `AkEvent` names drained during the latest `snapshot` call (`Phase 4A`).
+    pub fn last_bridged_matinee_ak_events(&self) -> &[String] {
+        &self.last_bridged_matinee_ak_events
+    }
+
+    /// Returns the active fullscreen camera fade overlay `[r, g, b, a]` prioritizing live Kismet
+    /// `SeqAct_CameraFade` over legacy white fade fallback (`None` when inactive; `Phase 4A`, **UNVERIFIED**).
+    pub fn effective_camera_fade_rgba(&self) -> Option<[u8; 4]> {
+        if let Some(fade) = self.kismet_camera_fade.as_ref() {
+            let alpha = sanitize_unit_f32(fade.alpha);
+            if alpha <= 0.001 {
+                return None;
+            }
+            let a = (alpha * 255.0).round() as u8;
+            if a == 0 {
+                return None;
+            }
+            let r = (sanitize_unit_f32(fade.color[0]) * 255.0).round() as u8;
+            let g = (sanitize_unit_f32(fade.color[1]) * 255.0).round() as u8;
+            let b = (sanitize_unit_f32(fade.color[2]) * 255.0).round() as u8;
+            return Some([r, g, b, a]);
+        }
+        let alpha = self.opening_fade_from_white_alpha;
+        if !(alpha.is_finite() && alpha > 0.001) {
+            return None;
+        }
+        let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+        (a > 0).then_some([255, 255, 255, a])
     }
 
     /// Returns the shared first-person reverse-Z depth texture view produced by Maya's most recent
@@ -1977,6 +2050,10 @@ impl PlayDrawer {
     /// Connects the shared [`ActionBridge`] so [`PlayDrawer::window_event`] routes Inventory mouse hover,
     /// clicks, drag-and-drop, wheel scroll, and Inspect orbit/zoom back to [`PlayWorld`] (lane P5).
     pub fn with_action_bridge(mut self, bridge: ActionBridge) -> PlayDrawer {
+        self.kismet_camera_fade = None;
+        self.live_matinee_fade_alpha = None;
+        self.last_bridged_matinee_ak_events.clear();
+        self.last_kismet_bridge_key = Some(wave5_bridge_key(&bridge));
         self.action_bridge = Some(bridge);
         self
     }
@@ -2652,10 +2729,12 @@ impl PlayDrawer {
         let world_pickups = &mut self.world_pickups;
         let pending_loot_pickups_3d = &self.pending_loot_pickups_3d;
         let opening_fade_from_white_alpha = self.opening_fade_from_white_alpha;
+        let kismet_camera_fade = self.kismet_camera_fade.clone();
         let matinee_fade_alpha = self
             .matinee_director_camera
             .as_ref()
-            .and_then(|c| c.fade_alpha);
+            .and_then(|c| c.fade_alpha)
+            .or(self.live_matinee_fade_alpha);
         let bsp_renderer = &mut self.bsp_renderer;
         let active_respawn_notice = self.active_respawn_notice.as_ref();
         let in_respawn_cinematic = self.down_phase == DownPhase::Respawning
@@ -3176,7 +3255,12 @@ impl PlayDrawer {
             }
             r
         };
-        append_opening_fade_from_white_rect(&mut rects, size, opening_fade_from_white_alpha);
+        append_kismet_or_opening_fade_rect(
+            &mut rects,
+            size,
+            kismet_camera_fade.as_ref(),
+            opening_fade_from_white_alpha,
+        );
         append_matinee_director_fade_rect(&mut rects, size, matinee_fade_alpha);
         if !rects.is_empty() {
             crate::overlay::paint(&mut rgba, size.0, size.1, &rects);
@@ -4038,6 +4122,43 @@ fn append_opening_fade_from_white_rect(
     });
 }
 
+/// Appends a full-screen camera fade quad driven by live VM-native `SeqAct_CameraFade`
+/// (`kismet_fade`, honoring sanitized `[0.0, 1.0]` RGB & alpha), falling back to
+/// [`append_opening_fade_from_white_rect`] ONLY when no live Kismet fade state is attached
+/// (`Phase 4A`; **UNVERIFIED**).
+fn append_kismet_or_opening_fade_rect(
+    rects: &mut Vec<crate::overlay::Rect>,
+    size: (u32, u32),
+    kismet_fade: Option<&ow_mission::kismet::KismetCameraFadeState>,
+    opening_fade_from_white_alpha: f32,
+) {
+    if size.0 == 0 || size.1 == 0 {
+        return;
+    }
+    if let Some(fade) = kismet_fade {
+        let alpha = sanitize_unit_f32(fade.alpha);
+        if alpha <= 0.001 {
+            return;
+        }
+        let a = (alpha * 255.0).round() as u8;
+        if a == 0 {
+            return;
+        }
+        let r = (sanitize_unit_f32(fade.color[0]) * 255.0).round() as u8;
+        let g = (sanitize_unit_f32(fade.color[1]) * 255.0).round() as u8;
+        let b = (sanitize_unit_f32(fade.color[2]) * 255.0).round() as u8;
+        rects.push(crate::overlay::Rect {
+            x0: 0.0,
+            y0: 0.0,
+            x1: size.0 as f32,
+            y1: size.1 as f32,
+            srgb: [r, g, b, a],
+        });
+        return;
+    }
+    append_opening_fade_from_white_rect(rects, size, opening_fade_from_white_alpha);
+}
+
 /// Appends a full-screen black Matinee `InterpTrackFade` quad when `fade_alpha > 0.001`
 /// (lane W6B-INT-WIRE-ALL; **UNVERIFIED**).
 fn append_matinee_director_fade_rect(
@@ -4705,6 +4826,19 @@ impl Drawer for PlayDrawer {
             }
         }
         self.set_matinee_director_camera(snapshot.matinee_director_camera.clone());
+        let current_bridge_key = self.action_bridge.as_ref().map(wave5_bridge_key);
+        if current_bridge_key != self.last_kismet_bridge_key {
+            self.kismet_camera_fade = None;
+            self.live_matinee_fade_alpha = None;
+            self.last_kismet_bridge_key = current_bridge_key;
+        }
+        let mut bridged_matinee_ak_events: Vec<String> = Vec::new();
+        if let Some(kismet_pres) = self.action_bridge.as_ref().and_then(take_kismet_presentation) {
+            self.set_kismet_camera_fade(kismet_pres.camera_fade);
+            self.live_matinee_fade_alpha = kismet_pres.matinee_fade_alpha.map(sanitize_unit_f32);
+            bridged_matinee_ak_events = kismet_pres.matinee_ak_events;
+        }
+        self.last_bridged_matinee_ak_events = bridged_matinee_ak_events.clone();
         self.title_card_fov_deg = None;
         if let Some(mut view) = snapshot.view {
             if !view.fly {
@@ -4914,6 +5048,11 @@ impl Drawer for PlayDrawer {
             let _ = audio.engine_mut().tick_dialog(audio_dt);
             for req in &snapshot.story_dialog_requests {
                 let _ = audio.engine_mut().enqueue_dialog(req.clone());
+            }
+            for matinee_ak in &bridged_matinee_ak_events {
+                if !matinee_ak.trim().is_empty() {
+                    let _ = audio.engine_mut().play_event(matinee_ak, 0.92);
+                }
             }
             self.report.borrow_mut().audio = Some(audio.stats());
         }
@@ -6389,13 +6528,19 @@ impl Drawer for PlayDrawer {
                 }
                 r
             };
-            append_opening_fade_from_white_rect(&mut rects, size, self.opening_fade_from_white_alpha);
+            append_kismet_or_opening_fade_rect(
+                &mut rects,
+                size,
+                self.kismet_camera_fade.as_ref(),
+                self.opening_fade_from_white_alpha,
+            );
             append_matinee_director_fade_rect(
                 &mut rects,
                 size,
                 self.matinee_director_camera
                     .as_ref()
-                    .and_then(|c| c.fade_alpha),
+                    .and_then(|c| c.fade_alpha)
+                    .or(self.live_matinee_fade_alpha),
             );
             if !rects.is_empty() {
                 overlay.encode(queue, encoder, target, size, &rects);
