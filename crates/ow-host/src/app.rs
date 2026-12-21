@@ -305,6 +305,10 @@ pub trait StartupIntroHook {
     fn window_event(&mut self, _event: &WindowEvent) {}
     /// Notifies the intro whether the background loader has signaled ready (`is_ready()`).
     fn set_loader_ready(&mut self, _ready: bool) {}
+    /// Invoked once right before the intro hook is dropped and `build_session` runs on the main
+    /// thread (allowing e.g. `CharacterSelectStage` to flush a confirmed character selection and
+    /// stop menu audio deterministically before gameplay attaches).
+    fn on_handoff(&mut self) {}
     /// Encodes one intro frame onto the swapchain `target`. Returning `Ok(false)` falls through to
     /// [`LoadingScreenRenderer`] for this frame.
     #[allow(clippy::too_many_arguments)]
@@ -1214,7 +1218,9 @@ impl<S: Simulation> App<S> {
         // Worker has already delivered its payload; join it cleanly and release the loading/intro
         // renderers before uploading the full scene to the live wgpu device.
         loading.join_worker();
-        loading.startup_intro = None;
+        if let Some(mut intro) = loading.startup_intro.take() {
+            intro.on_handoff();
+        }
         loading.renderer = None;
         let (sim, mut drawer, input) = match loading.driver.build_session() {
             Ok(session) => session,

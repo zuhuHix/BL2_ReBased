@@ -13,11 +13,15 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
 
 use ow_host::app::{self, Outcome, RunOptions, StartupIntroHook};
 use ow_host::args::{self, Command};
+use ow_host::char_select_movie::{
+    CharacterSelectStage, CharacterSelectSwfBundle, ConfirmedCharacterSelection,
+    prepare_char_select_swf_bundle_cancellable, should_run_char_select_stage,
+};
 use ow_host::gpu;
 use ow_host::loading_screen::{
     FrontendLegalStage, FrontendLegalSwfBundle, LoadingFadeState, LoadingProgress,
@@ -268,8 +272,10 @@ fn has_warm_gpu_texture_pack(cooked: &Path, plan: &DrawPlan) -> bool {
 /// (`2K_logo.bik` -> `Gearbox_logo.bik`, or `MegaIntro.bik` on New Game, honoring `BinkSkipDelay`
 /// & `BinkSkipTimeout` with `$WillowBody` skip prompts and timed `.txt` subtitles), real
 /// `LT_<Map>_SF.upk` + 3D rotating weapon showcase / clean `Loading.bik` loading screen with
-/// smooth fade-out, and cooked `UI_Frontend_Legal.FrontEnd_Legal` SWF (`Menumap.upk`) before
-/// `TitleMenusClik` main menu (Lane NEXT-1 / LOADING-EXACT-1).
+/// smooth fade-out, cooked `UI_Frontend_Legal.FrontEnd_Legal` SWF (`Menumap.upk`) before
+/// `TitleMenusClik` main menu, and cooked `UI_CharacterSelectRedux.CharacterSelectRedux` SWF +
+/// foreground 3D Vault Hunter + `FadeToWhite` before `Glacial_P` `ClaptrapIntro`
+/// (Lanes NEXT-1 / LOADING-EXACT-1 / CHARSELECT-EXACT-1).
 struct Bl2IntroAndLoadingHook {
     install_root: PathBuf,
     map_name: String,
@@ -285,10 +291,19 @@ struct Bl2IntroAndLoadingHook {
     frontend_legal_worker: Option<std::thread::JoinHandle<()>>,
     frontend_legal_bundle: Option<FrontendLegalSwfBundle>,
     frontend_legal: Option<FrontendLegalStage>,
+    want_char_select: bool,
+    char_select_attempted: bool,
+    char_select_cancel: Arc<AtomicBool>,
+    char_select_rx: Option<mpsc::Receiver<Result<CharacterSelectSwfBundle, String>>>,
+    char_select_worker: Option<std::thread::JoinHandle<()>>,
+    char_select_bundle: Option<CharacterSelectSwfBundle>,
+    char_select: Option<CharacterSelectStage>,
+    confirmed_character_out: Option<Arc<Mutex<Option<ConfirmedCharacterSelection>>>>,
     loader_ready: bool,
 }
 
 impl Bl2IntroAndLoadingHook {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         install_root: PathBuf,
         map_name: String,
@@ -296,6 +311,8 @@ impl Bl2IntroAndLoadingHook {
         skip_intro: bool,
         want_frontend_legal: bool,
         play_mega_intro: bool,
+        want_char_select: bool,
+        confirmed_character_out: Option<Arc<Mutex<Option<ConfirmedCharacterSelection>>>>,
     ) -> Self {
         let config = if skip_intro {
             StartupIntroConfig::skipped()
@@ -326,6 +343,29 @@ impl Bl2IntroAndLoadingHook {
                 frontend_legal_worker = Some(handle);
             }
         }
+
+        let want_cs = want_char_select && !skip_intro;
+        let char_select_cancel = Arc::new(AtomicBool::new(false));
+        let mut char_select_rx = None;
+        let mut char_select_worker = None;
+        // Prepare `UI_CharacterSelectRedux.CharacterSelectRedux` off the render thread while
+        // `MegaIntro.bik` plays and `Glacial_P.upk` loads so there is zero render-thread stall.
+        if want_cs {
+            let root = install_root.clone();
+            let cancel = Arc::clone(&char_select_cancel);
+            let (tx, rx) = mpsc::channel();
+            if let Ok(handle) = std::thread::Builder::new()
+                .name("ow-charselect-swf-prep".to_string())
+                .spawn(move || {
+                    let res = prepare_char_select_swf_bundle_cancellable(&root, &cancel);
+                    let _ = tx.send(res);
+                })
+            {
+                char_select_rx = Some(rx);
+                char_select_worker = Some(handle);
+            }
+        }
+
         Self {
             install_root,
             map_name,
@@ -341,7 +381,70 @@ impl Bl2IntroAndLoadingHook {
             frontend_legal_worker,
             frontend_legal_bundle: None,
             frontend_legal: None,
+            want_char_select: want_cs,
+            char_select_attempted: false,
+            char_select_cancel,
+            char_select_rx,
+            char_select_worker,
+            char_select_bundle: None,
+            char_select: None,
+            confirmed_character_out,
             loader_ready: false,
+        }
+    }
+
+    fn poll_char_select_bundle(&mut self) {
+        let Some(rx) = self.char_select_rx.as_ref() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(bundle)) => {
+                self.char_select_rx = None;
+                if let Some(worker) = self.char_select_worker.take() {
+                    let _ = worker.join();
+                }
+                self.char_select_bundle = Some(bundle);
+            }
+            Ok(Err(err)) => {
+                self.char_select_rx = None;
+                if let Some(worker) = self.char_select_worker.take() {
+                    let _ = worker.join();
+                }
+                self.char_select_attempted = true;
+                eprintln!(
+                    "ow-host: skipping UI_CharacterSelectRedux.CharacterSelectRedux ({err}); proceeding to Glacial_P"
+                );
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.char_select_rx = None;
+                if let Some(worker) = self.char_select_worker.take() {
+                    let _ = worker.join();
+                }
+                self.char_select_attempted = true;
+            }
+        }
+    }
+
+    fn char_select_pending(&self) -> bool {
+        if !self.want_char_select {
+            return false;
+        }
+        if !self.char_select_attempted {
+            return true;
+        }
+        self.char_select
+            .as_ref()
+            .is_some_and(CharacterSelectStage::is_active)
+    }
+
+    fn flush_confirmed_character(&mut self) {
+        if let Some(stage) = self.char_select.as_ref()
+            && let Some(selection) = stage.confirmed_selection().cloned()
+            && let Some(out) = self.confirmed_character_out.as_ref()
+            && let Ok(mut guard) = out.lock()
+        {
+            *guard = Some(selection);
         }
     }
 
@@ -397,9 +500,15 @@ impl Bl2IntroAndLoadingHook {
 
 impl Drop for Bl2IntroAndLoadingHook {
     fn drop(&mut self) {
+        self.flush_confirmed_character();
         self.frontend_legal_cancel.store(true, Ordering::Release);
         self.frontend_legal_rx = None;
         if let Some(worker) = self.frontend_legal_worker.take() {
+            let _ = worker.join();
+        }
+        self.char_select_cancel.store(true, Ordering::Release);
+        self.char_select_rx = None;
+        if let Some(worker) = self.char_select_worker.take() {
             let _ = worker.join();
         }
     }
@@ -416,7 +525,17 @@ impl StartupIntroHook for Bl2IntroAndLoadingHook {
         if self.loading_fade_pending() {
             return true;
         }
-        self.frontend_legal_pending()
+        if self.frontend_legal_pending() {
+            return true;
+        }
+        self.char_select_pending()
+    }
+
+    fn on_handoff(&mut self) {
+        self.flush_confirmed_character();
+        if let Some(stage) = self.char_select.as_mut() {
+            stage.stop_music_loop();
+        }
     }
 
     fn window_event(&mut self, event: &winit::event::WindowEvent) {
@@ -466,6 +585,19 @@ impl StartupIntroHook for Bl2IntroAndLoadingHook {
                 }
                 _ => {}
             }
+            return;
+        }
+
+        if let Some(stage) = self.char_select.as_mut()
+            && stage.is_active()
+        {
+            stage.window_event(event);
+            if let Some(selection) = stage.confirmed_selection().cloned()
+                && let Some(out) = self.confirmed_character_out.as_ref()
+                && let Ok(mut guard) = out.lock()
+            {
+                *guard = Some(selection);
+            }
         }
     }
 
@@ -491,6 +623,9 @@ impl StartupIntroHook for Bl2IntroAndLoadingHook {
         let format = target.texture().format();
         if self.want_frontend_legal {
             self.poll_frontend_legal_bundle();
+        }
+        if self.want_char_select {
+            self.poll_char_select_bundle();
         }
         if !self.intro_state.is_complete() {
             self.intro_state.tick(dt.as_secs_f32());
@@ -605,6 +740,63 @@ impl StartupIntroHook for Bl2IntroAndLoadingHook {
             self.frontend_legal = None;
         }
 
+        // Authentic `UI_CharacterSelectRedux.CharacterSelectRedux` SWF + foreground 3D Vault Hunter
+        // (`Glacial_P.upk`) -> `FadeToWhite` right after `MegaIntro.bik` on New Game!
+        if self.want_char_select {
+            if !self.char_select_attempted {
+                self.loading_renderer = None;
+                self.poll_char_select_bundle();
+                if let Some(bundle) = self.char_select_bundle.take() {
+                    self.char_select_attempted = true;
+                    match CharacterSelectStage::from_bundle_with_wgpu(
+                        instance.clone(),
+                        adapter.clone(),
+                        device,
+                        queue,
+                        format,
+                        self.install_root.clone(),
+                        &bundle,
+                        size,
+                    ) {
+                        Ok(stage) => self.char_select = Some(stage),
+                        Err(err) => {
+                            eprintln!(
+                                "ow-host: skipping UI_CharacterSelectRedux.CharacterSelectRedux ({err}); proceeding to Glacial_P"
+                            );
+                        }
+                    }
+                } else if self.char_select_rx.is_some() {
+                    drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("char select prep matte black clear"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: target,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        ..Default::default()
+                    }));
+                    return Ok(true);
+                } else {
+                    self.char_select_attempted = true;
+                }
+            }
+            if let Some(stage) = self.char_select.as_mut()
+                && stage.is_active()
+            {
+                stage.encode(device, queue, encoder, target, size, dt)?;
+                if !stage.is_active() {
+                    self.flush_confirmed_character();
+                }
+                return Ok(true);
+            }
+            self.flush_confirmed_character();
+            self.char_select = None;
+        }
+
         Ok(false)
     }
 }
@@ -625,20 +817,65 @@ const EYE_HEIGHT: f32 = 100.0;
 use std::time::Duration;
 
 const CLASSIC_RESPAWN_USAGE_NOTE: &str =
-    "       optional --play flag: [--classic-respawn] (use authentic 12.3 s BL2 respawn & 1.8 s Fast Travel timings instead of default FastWarp 2.4 s / 0.55 s; UNVERIFIED)";
+    "       optional --play flags: [--classic-respawn] [--mod-dir PATH]... (repeatable mod SDK directory root; requires installed BL2)";
+
+fn validate_and_log_mod_dirs(game: &Path, mod_dirs: &[PathBuf]) -> Result<(), ExitCode> {
+    if mod_dirs.is_empty() {
+        return Ok(());
+    }
+    let install = match ow_host::find_install(game) {
+        Ok(i) => i,
+        Err(e) => {
+            eprintln!("ow-host: --mod-dir requires a valid Borderlands 2 install: {e} (AGENTS.md rule 11)");
+            return Err(ExitCode::from(1));
+        }
+    };
+    match ow_host::mod_sdk::ModRegistry::discover_for_install(&install, mod_dirs) {
+        Ok(registry) => {
+            let mods = registry.mods();
+            if mods.is_empty() {
+                println!(
+                    "mods: discovered 0 mods across {} --mod-dir root(s)",
+                    mod_dirs.len()
+                );
+            } else {
+                let ids: Vec<&str> = mods.iter().map(|m| m.manifest.id.as_str()).collect();
+                println!(
+                    "mods: discovered {} mod(s) from {} --mod-dir root(s): [{}]",
+                    mods.len(),
+                    mod_dirs.len(),
+                    ids.join(", ")
+                );
+            }
+            Ok(())
+        }
+        Err(err) => {
+            eprintln!("ow-host: --mod-dir validation failed: {err}");
+            Err(ExitCode::from(1))
+        }
+    }
+}
 
 fn main() -> ExitCode {
     let process_start_t0 = Instant::now();
     let mut raw: Vec<std::ffi::OsString> = Vec::new();
     let mut classic_respawn = false;
     let mut saw_skip_intro_alias = false;
-    for arg in std::env::args_os().skip(1) {
+    let mut mod_dirs: Vec<PathBuf> = Vec::new();
+    let mut args_iter = std::env::args_os().skip(1);
+    while let Some(arg) = args_iter.next() {
         if arg.to_str() == Some("--classic-respawn") {
             if classic_respawn {
                 eprintln!("ow-host: --classic-respawn given twice\n{}\n{CLASSIC_RESPAWN_USAGE_NOTE}", args::USAGE);
                 return ExitCode::from(2);
             }
             classic_respawn = true;
+        } else if arg.to_str() == Some("--mod-dir") {
+            let Some(path) = args_iter.next() else {
+                eprintln!("ow-host: --mod-dir needs a directory path\n{}\n{CLASSIC_RESPAWN_USAGE_NOTE}", args::USAGE);
+                return ExitCode::from(2);
+            };
+            mod_dirs.push(PathBuf::from(path));
         } else if arg
             .to_str()
             .is_some_and(|s| s.eq_ignore_ascii_case("-nostartupmovies") || s.eq_ignore_ascii_case("--nostartupmovies"))
@@ -669,6 +906,12 @@ fn main() -> ExitCode {
         );
         return ExitCode::from(2);
     }
+    if !mod_dirs.is_empty() && matches!(command, Command::HeadlessProbe) {
+        eprintln!(
+            "ow-host: --mod-dir requires --game <Borderlands 2 install folder> (AGENTS.md rule 11)"
+        );
+        return ExitCode::from(2);
+    }
     let respawn_speed_mode = if classic_respawn {
         ow_host::down::RespawnSpeedMode::ClassicBl2
     } else {
@@ -676,18 +919,18 @@ fn main() -> ExitCode {
     };
     match command {
         Command::HeadlessProbe => probe(),
-        Command::Check { game } => match check(&game) {
+        Command::Check { game } => match check(&game).and_then(|()| validate_and_log_mod_dirs(&game, &mod_dirs)) {
             Ok(()) => {
                 println!("Install check only; add --window or --frames N to open the host window.");
                 ExitCode::SUCCESS
             }
             Err(code) => code,
         },
-        Command::Walk { game } => match check(&game) {
+        Command::Walk { game } => match check(&game).and_then(|()| validate_and_log_mod_dirs(&game, &mod_dirs)) {
             Ok(()) => walk(&game),
             Err(code) => code,
         },
-        Command::Scene { game, map, frames, vsync, time_limit, size, screenshot } => match check(&game) {
+        Command::Scene { game, map, frames, vsync, time_limit, size, screenshot } => match check(&game).and_then(|()| validate_and_log_mod_dirs(&game, &mod_dirs)) {
             Ok(()) => scene_window(
                 &game,
                 &map,
@@ -718,7 +961,7 @@ fn main() -> ExitCode {
             import_bl2_save,
             front_end,
             skip_intro,
-        } => match check(&game) {
+        } => match check(&game).and_then(|()| validate_and_log_mod_dirs(&game, &mod_dirs)) {
             Ok(()) => play(
                 &game,
                 &map,
@@ -760,7 +1003,7 @@ fn main() -> ExitCode {
             save_slot,
             import_bl2_save,
             front_end,
-        } => match check(&game) {
+        } => match check(&game).and_then(|()| validate_and_log_mod_dirs(&game, &mod_dirs)) {
             Ok(()) => play(
                 &game,
                 &map,
@@ -800,7 +1043,7 @@ fn main() -> ExitCode {
             };
             ow_host::slice_gate::run(&config, mode)
         }
-        Command::Window { game, frames, vsync, time_limit } => match check(&game) {
+        Command::Window { game, frames, vsync, time_limit } => match check(&game).and_then(|()| validate_and_log_mod_dirs(&game, &mod_dirs)) {
             Ok(()) => window(RunOptions {
                 frames,
                 vsync,
@@ -2948,6 +3191,8 @@ fn run_persistent_windowed_play(
                         && s.campaign.current_map.eq_ignore_ascii_case("Glacial_P")
                 });
             let play_mega_intro_for_hop = is_new_game_opening && !window.skip_intro;
+            let want_char_select_for_hop =
+                should_run_char_select_stage(is_new_game_opening, window.skip_intro, false, false);
             let skip_intro_for_hop = window.skip_intro || (hop_index > 0 && !play_mega_intro_for_hop);
             let want_frontend_legal_for_hop =
                 front_end && is_menu_map && hop_index == 0 && !window.skip_intro;
@@ -2956,6 +3201,9 @@ fn run_persistent_windowed_play(
             let draw = Rc::new(RefCell::new(PlayDrawReport::default()));
             let action_bridge = ActionBridge::default();
             let attached = Rc::new(Cell::new(false));
+            let confirmed_character: Arc<Mutex<Option<ConfirmedCharacterSelection>>> =
+                Arc::new(Mutex::new(None));
+            let confirmed_for_build = Arc::clone(&confirmed_character);
             *active_handles.borrow_mut() = Some(ActivePersistentSessionHandles {
                 stats: Rc::clone(&stats),
                 draw: Rc::clone(&draw),
@@ -2967,7 +3215,20 @@ fn run_persistent_windowed_play(
             let pending = app::spawn_loading_session(
                 progress,
                 move |prog| prepare_windowed_play_map(req, Some(&prog)).map_err(|(_, msg)| msg),
-                move |prepared| {
+                move |mut prepared| {
+                    if let Ok(mut guard) = confirmed_for_build.lock()
+                        && let Some(sel) = guard.take()
+                    {
+                        println!(
+                            "char_select: confirmed {:?} {:?} (head={}, skin={}) -> spawning into Glacial_P",
+                            sel.class, sel.player_name, sel.head_name, sel.skin_name
+                        );
+                        let save = prepared
+                            .carryover_save
+                            .get_or_insert_with(|| ow_save::model::PlayerSaveGame::new(save_slot.unwrap_or(1)));
+                        save.character.character_class = sel.class.character_class_path().to_string();
+                        save.character.character_name = sel.player_name;
+                    }
                     attached.set(true);
                     Ok(assemble_windowed_play_session(
                         prepared,
@@ -2986,6 +3247,8 @@ fn run_persistent_windowed_play(
                 skip_intro_for_hop,
                 want_frontend_legal_for_hop,
                 play_mega_intro_for_hop,
+                want_char_select_for_hop,
+                Some(confirmed_character),
             ))))
         }
     };
@@ -3231,6 +3494,8 @@ fn play_single_map(
                 skip_intro_for_run,
                 front_end && is_menu_map && !skip_intro_for_run,
                 false,
+                false,
+                None,
             )))
         });
         match pending.and_then(|session| {
