@@ -200,10 +200,137 @@ pub struct Line {
     pub group: String,
     pub talk_act: String,
     pub ak_event: String,
+    /// Cooked `AkEvent.ShortId` resolved from `TalkAkEvent` in `ParityMode::Off`, when available (UNVERIFIED).
+    pub ak_event_id: Option<u32>,
+    /// Cooked `AkEvent` duration hint (`MaxDuration` or `MinDuration`, seconds) in `ParityMode::Off`, when available.
+    pub ak_event_duration: Option<f32>,
     pub talker: String,
     /// The talker is an echo caller, not a registered pawn.
     pub echo: bool,
     pub output_delay: f64,
+}
+
+/// Decoded metadata for a cooked `Engine.AkEvent` object (`ShortId`, `WwiseName`, duration hint; UNVERIFIED).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AkEventInfo {
+    /// Cooked `AkEvent.ShortId` (32-bit Wwise event ID), when present and non-zero.
+    pub short_id: Option<u32>,
+    /// Cooked `AkEvent.WwiseName` (falling back to the `AkEvent` object's leaf name).
+    pub wwise_name: String,
+    /// Full object path (`Package.Group.AkEventName`) when available.
+    pub object_path: String,
+    /// Optional cooked duration hint (`MaxDuration` or `MinDuration`, seconds).
+    pub duration_sec: Option<f32>,
+}
+
+/// Extracts cooked `AkEvent.ShortId`, `WwiseName`, object path, and duration hint from an `Engine.AkEvent` value
+/// (`ParityMode::Off` helper; returns `None` in `ParityMode::Reference` without loading; UNVERIFIED).
+pub fn read_ak_event_info(vm: &mut Vm, ak_ref: &Value) -> Option<AkEventInfo> {
+    if vm.parity != ParityMode::Off {
+        return None;
+    }
+    let Value::Object(Some(o)) = ak_ref else {
+        return None;
+    };
+    let mut info = AkEventInfo::default();
+    if let Ok(p) = path_of(vm, ak_ref) {
+        info.object_path = p;
+    }
+    // Load the AkEvent export if possible so tagged properties (ShortId, WwiseName, Min/MaxDuration) are resident.
+    let _ = vm.defs.ensure_loaded(&mut vm.space, *o);
+    vm.log.extend(vm.defs.take_log());
+
+    // 1. Read from VM object space when declared.
+    if let Ok(Some(Value::Int(id))) = prop(vm, *o, "ShortId")
+        && id != 0
+    {
+        info.short_id = Some(id as u32);
+    }
+    if let Ok(Some(v)) = prop(vm, *o, "WwiseName") {
+        let s = match v {
+            Value::Str(s) => s.to_string(),
+            Value::Name(n) => vm.space.names.text(n).into_owned(),
+            _ => String::new(),
+        };
+        if !s.is_empty() && !s.eq_ignore_ascii_case("None") {
+            info.wwise_name = s;
+        }
+    }
+    for dur_prop in ["MaxDuration", "MinDuration"] {
+        if info.duration_sec.is_none()
+            && let Ok(Some(Value::Float(d))) = prop(vm, *o, dur_prop)
+            && d.is_finite()
+            && d > 0.0
+        {
+            info.duration_sec = Some(d);
+        }
+    }
+
+    // 2. Fallback to raw export tagged properties when ShortId/WwiseName weren't decoded onto the VM class layout
+    //    (e.g., AkEvent import resolved to an export whose class skipped properties).
+    if (info.short_id.is_none() || info.wwise_name.is_empty() || info.duration_sec.is_none())
+        && let Ok(Some((pkg_id, exp_idx))) = resolved(vm, *o)
+        && exp_idx > 0
+    {
+        let pkg = vm.defs.packages().get(pkg_id);
+        if let Ok(tagged) = ow_package::props::read_tagged(
+            pkg,
+            exp_idx,
+            ow_object::prefix::PropertyPrefix::Ordinary.bytes(),
+            &ow_package::props::NoArrayTypes,
+        ) {
+            for entry in &tagged.entries {
+                match (&*entry.name, &entry.value) {
+                    ("ShortId", ow_package::props::PropValue::Int(id))
+                        if info.short_id.is_none() && *id != 0 =>
+                    {
+                        info.short_id = Some(*id as u32);
+                    }
+                    ("WwiseName", ow_package::props::PropValue::Str(s))
+                        if info.wwise_name.is_empty() && !s.is_empty() =>
+                    {
+                        info.wwise_name = s.clone();
+                    }
+                    ("WwiseName", ow_package::props::PropValue::Name(n))
+                        if info.wwise_name.is_empty() && !n.is_empty() && !n.eq_ignore_ascii_case("None") =>
+                    {
+                        info.wwise_name = n.clone();
+                    }
+                    ("MaxDuration" | "MinDuration", ow_package::props::PropValue::Float(d))
+                        if info.duration_sec.is_none() && d.is_finite() && *d > 0.0 =>
+                    {
+                        info.duration_sec = Some(*d);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // 3. Fall back to the object leaf name if WwiseName wasn't set.
+    if info.wwise_name.is_empty() {
+        let leaf = info
+            .object_path
+            .rsplit('.')
+            .next()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                vm.space
+                    .heap
+                    .get(*o)
+                    .ok()
+                    .map(|obj| vm.space.names.text(obj.name).into_owned())
+            })
+            .unwrap_or_default();
+        info.wwise_name = leaf;
+    }
+
+    if info.wwise_name.is_empty() && info.short_id.is_none() {
+        None
+    } else {
+        Some(info)
+    }
 }
 
 /// `WillowPawn.GetDialogGroups` and the dialog name tag of a pawn's body class (C++ `PawnDialog`).
@@ -364,6 +491,8 @@ impl EventData {
 struct TalkEntry {
     name_tag: String,
     ak_event: String,
+    ak_event_id: Option<u32>,
+    ak_event_duration: Option<f32>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1174,9 +1303,16 @@ impl DialogSystem {
         for e in elements(list) {
             let name_tag = field(vm, &e, "NameTag");
             let ak_event = field(vm, &e, "TalkAkEvent");
+            let ak_info = if vm.parity == ParityMode::Off {
+                ak_event.as_ref().and_then(|v| read_ak_event_info(vm, v))
+            } else {
+                None
+            };
             entries.push(TalkEntry {
                 name_tag: path_opt(vm, &name_tag)?,
                 ak_event: path_opt(vm, &ak_event)?,
+                ak_event_id: ak_info.as_ref().and_then(|i| i.short_id),
+                ak_event_duration: ak_info.and_then(|i| i.duration_sec),
             });
         }
         Ok(entries)
@@ -1610,6 +1746,8 @@ impl DialogSystem {
             talker = self.resolve_talker(&chosen.name_tag, tag.echo);
         }
         line.ak_event = chosen.ak_event.clone();
+        line.ak_event_id = chosen.ak_event_id;
+        line.ak_event_duration = chosen.ak_event_duration;
         line.talker = chosen.name_tag.clone();
         let Some(t) = usize::try_from(talker).ok() else {
             self.report(&line, "no talker");

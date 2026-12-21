@@ -705,6 +705,10 @@ pub struct MatineeRuntime {
     activations: usize,
     /// Structured counts of skipped/deferred Matinee features in live-play `ParityMode::Off`.
     skipped_diagnostics: DetMap<String, usize>,
+    /// When true, `KismetRuntime` owns `SeqAct_Interp` activation (no auto-start of `Start::AtLoad` ops in
+    /// `tick_inner`, auto-registers ops activated by Kismet, and preserves frame presentation across
+    /// `activate()` + `tick()` within the same frame; UNVERIFIED).
+    kismet_driven: bool,
 }
 
 /// The `InputLinkIdx` on an incoming link to `op` whose source is a level-load event or reachable from one
@@ -755,7 +759,52 @@ impl MatineeRuntime {
             live_play_diagnostics: false,
             activations: 0,
             skipped_diagnostics: DetMap::new(),
+            kismet_driven: false,
         }
+    }
+
+    /// Enables or disables Kismet-driven activation mode (used when `KismetRuntime` drives `SeqAct_Interp` directly
+    /// instead of relying on `Start::AtLoad` auto-activation; UNVERIFIED).
+    pub fn with_kismet_driven(mut self, enabled: bool) -> Self {
+        self.kismet_driven = enabled;
+        self
+    }
+
+    /// Sets whether `KismetRuntime` drives `SeqAct_Interp` activations directly.
+    pub fn set_kismet_driven(&mut self, enabled: bool) {
+        self.kismet_driven = enabled;
+    }
+
+    /// Whether `KismetRuntime` drives `SeqAct_Interp` activations directly.
+    pub fn is_kismet_driven(&self) -> bool {
+        self.kismet_driven
+    }
+
+    /// Clears `last_presentation` at the start of a Kismet-driven frame so `activate()` and `tick()` accumulate
+    /// cleanly into one `MatineePresentationFrame`.
+    pub fn clear_presentation_frame(&mut self) {
+        self.last_presentation = MatineePresentationFrame::default();
+    }
+
+    /// Drains all `fired_outputs` (`Completed`, `Reversed`, and `InterpTrackEvent` keys) across all registered ops
+    /// in deterministic op order so `KismetRuntime` can route them straight back into `OutputLinks`.
+    pub fn drain_fired_outputs(&mut self) -> Vec<(ObjRef, String)> {
+        let mut out = Vec::new();
+        for &op in &self.op_order {
+            if let Some(state) = self.ops.get_mut(&op)
+                && !state.fired_outputs.is_empty()
+            {
+                for desc in state.fired_outputs.drain(..) {
+                    out.push((op, desc));
+                }
+            }
+        }
+        out
+    }
+
+    /// Number of currently active `SeqAct_Interp` ops.
+    pub fn active_op_count(&self) -> usize {
+        self.ops.values().filter(|s| s.active).count()
     }
 
     /// Enables or disables live-play `ParityMode::Off` diagnostic fallbacks for unsupported Matinee tracks,
@@ -877,6 +926,12 @@ impl MatineeRuntime {
             .into());
         }
         let live_off = self.live_play_diagnostics;
+        if self.kismet_driven && !self.ops.contains_key(&op) {
+            let mut runtime_op = OpRuntime::new(op, Start::StartupUnknown { touch: false }, 0);
+            runtime_op.pending_at_load = false;
+            self.ops.insert(op, runtime_op);
+            self.op_order.push(op);
+        }
         let Some(entry) = self.ops.get_mut(&op) else {
             return Err(NotYet::layer_absent(
                 "activating a SeqAct_Interp op not registered in MatineeRuntime",
@@ -937,36 +992,40 @@ impl MatineeRuntime {
     }
 
     fn tick_inner(&mut self, vm: &mut Vm, dt: f32) -> Result<(), VmError> {
-        self.last_presentation = MatineePresentationFrame::default();
+        if !self.kismet_driven {
+            self.last_presentation = MatineePresentationFrame::default();
+        }
         if !self.initialized_load_ops {
             self.initialized_load_ops = true;
-            let order = self.op_order.clone();
-            for op in order {
-                let pending = self.ops.get(&op).is_some_and(|s| s.pending_at_load);
-                if !pending {
-                    continue;
-                }
-                let raw_idx = self.ops[&op].load_input_idx;
-                let input = match Input::from_index(raw_idx) {
-                    Some(i) => i,
-                    None if self.live_play_diagnostics => {
-                        super::insert_capped_diag(
-                            &mut self.skipped_diagnostics,
-                            format!("SeqAct_Interp.UnknownInputLinkIdx({raw_idx})"),
-                            1,
-                        );
-                        self.ops.get_mut(&op).unwrap().pending_at_load = false;
+            if !self.kismet_driven {
+                let order = self.op_order.clone();
+                for op in order {
+                    let pending = self.ops.get(&op).is_some_and(|s| s.pending_at_load);
+                    if !pending {
                         continue;
                     }
-                    None => {
-                        return Err(NotYet::not_read(
-                            format!("SeqAct_Interp level-load activation with unknown InputLinkIdx {raw_idx}"),
-                            KISMET_RECORD,
-                        )
-                        .into());
-                    }
-                };
-                self.activate(vm, op, input)?;
+                    let raw_idx = self.ops[&op].load_input_idx;
+                    let input = match Input::from_index(raw_idx) {
+                        Some(i) => i,
+                        None if self.live_play_diagnostics => {
+                            super::insert_capped_diag(
+                                &mut self.skipped_diagnostics,
+                                format!("SeqAct_Interp.UnknownInputLinkIdx({raw_idx})"),
+                                1,
+                            );
+                            self.ops.get_mut(&op).unwrap().pending_at_load = false;
+                            continue;
+                        }
+                        None => {
+                            return Err(NotYet::not_read(
+                                format!("SeqAct_Interp level-load activation with unknown InputLinkIdx {raw_idx}"),
+                                KISMET_RECORD,
+                            )
+                            .into());
+                        }
+                    };
+                    self.activate(vm, op, input)?;
+                }
             }
         }
         let live_off = self.live_play_diagnostics;
@@ -2249,7 +2308,7 @@ fn update_interp(
                 TrackInst::Event(event_inst) => {
                     let fired = event_inst.eval_step(clamped, length, state.reverse, state.playing, jump);
                     for name in fired {
-                        if enabled_outputs.iter().any(|desc| desc == &name) {
+                        if enabled_outputs.iter().any(|desc| desc.eq_ignore_ascii_case(&name)) {
                             state.fired_outputs.push(name);
                         }
                     }

@@ -1315,3 +1315,177 @@ fn delay(k: &mut Kismet, cx: &mut ValueCx<'_>, op: usize, input: i32) -> Result<
     k.push_delayed(k.now + duration, index, finished, true);
     Ok(())
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Generic VM-native Kismet runtime output commands and bounded diagnostics (UNVERIFIED in game)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Maximum Kismet impulses executed during a single host world tick before halting the immediate impulse stack
+/// for that tick (prevents runaway graphs/cycles in live play; UNVERIFIED).
+pub const MAX_KISMET_IMPULSES_PER_TICK: usize = 1024;
+
+/// Maximum distinct keys stored in each `KismetRuntimeDiagnostics` counter map so long sessions cannot grow
+/// unbounded; excess keys roll into [`KISMET_DIAG_OVERFLOW_KEY`].
+pub const MAX_KISMET_DIAG_KEYS: usize = 256;
+
+/// Overflow bucket key used when a `KismetRuntimeDiagnostics` map reaches [`MAX_KISMET_DIAG_KEYS`].
+pub const KISMET_DIAG_OVERFLOW_KEY: &str = "<overflow>";
+
+/// Inserts or increments `key` by `delta` in `map` while enforcing the [`MAX_KISMET_DIAG_KEYS`] cap.
+pub fn insert_capped_kismet_diag(map: &mut BTreeMap<String, usize>, key: String, delta: usize) {
+    if delta == 0 {
+        return;
+    }
+    if let Some(slot) = map.get_mut(&key) {
+        *slot = slot.saturating_add(delta);
+    } else if map.len() + 1 < MAX_KISMET_DIAG_KEYS {
+        map.insert(key, delta);
+    } else {
+        let slot = map
+            .entry(KISMET_DIAG_OVERFLOW_KEY.to_string())
+            .or_insert(0);
+        *slot = slot.saturating_add(delta);
+    }
+}
+
+/// One generic Kismet-triggered dialog command emitted by `GearboxSeqAct_TriggerDialog*` or a dialog behavior
+/// (`UNVERIFIED` in game; carries exact cooked `AkEvent.ShortId` when resolved).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct KismetDialogCommand {
+    /// Cooked `AkEvent.ShortId` for exact numeric Wwise HIRC event resolution, when available.
+    pub ak_event_id: Option<u32>,
+    /// Cooked `AkEvent.WwiseName` or `AkEvent` leaf/object name.
+    pub event_name: String,
+    /// Optional speaker name-tag hint (e.g. `DialogName_*` leaf or talker name).
+    pub speaker_hint: Option<String>,
+    /// True when the dialog tag is marked `bIsEchoEvent` or resolved via an echo caller.
+    pub is_echo: bool,
+    /// Post-audio `OutputDelay` in seconds read from the talk act.
+    pub output_delay_sec: f32,
+    /// Optional cooked `GearboxDialogGroup` path.
+    pub group_path: Option<String>,
+    /// Optional cooked `GearboxDialogEventTag` path.
+    pub tag_path: Option<String>,
+}
+
+/// Active screen fade state driven by `Engine.SeqAct_CameraFade` (`UNVERIFIED` in game).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct KismetCameraFadeState {
+    /// Current interpolated fade alpha in `[0.0, 1.0]`.
+    pub alpha: f32,
+    pub from_alpha: f32,
+    pub to_alpha: f32,
+    /// Linear RGB fade color (`[0.0, 1.0]`).
+    pub color: [f32; 3],
+    pub duration_sec: f32,
+    pub elapsed_sec: f32,
+    pub hold_when_finished: bool,
+    pub fade_audio: bool,
+}
+
+/// Generic population action emitted by `WillowSeqAct_Population*` (`UNVERIFIED` in game).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KismetPopulationCommand {
+    pub op_class: String,
+    pub op_name: String,
+    pub action: String,
+    pub targets: Vec<String>,
+    pub population_def: Option<String>,
+}
+
+/// Generic scripted AI / behavior action emitted by `WillowSeqAct_AIScripted*` or `SeqAct_ApplyBehavior`
+/// (`UNVERIFIED` in game).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KismetAiCommand {
+    pub op_class: String,
+    pub op_name: String,
+    pub action: String,
+    pub targets: Vec<String>,
+    pub destinations: Vec<String>,
+    pub look_at: Option<String>,
+    pub behavior_class: Option<String>,
+}
+
+/// Generic mission action emitted by `WillowSeqAct_Mission*`, `WillowSeqAct_UpdateMission*`, or
+/// `WillowSeqEvent_MissionRemoteEvent` (`UNVERIFIED` in game).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KismetMissionCommand {
+    pub op_class: String,
+    pub op_name: String,
+    pub action: String,
+    pub mission_path: Option<String>,
+    pub objective_name: Option<String>,
+    pub event_name: Option<String>,
+}
+
+/// Generic door/mover action emitted by door-related Kismet actions (`UNVERIFIED` in game).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KismetDoorCommand {
+    pub op_class: String,
+    pub op_name: String,
+    pub action: String,
+    pub targets: Vec<String>,
+    pub state: Option<String>,
+}
+
+/// Bounded structured telemetry for the VM-native `KismetRuntime` (`UNVERIFIED` in game).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KismetRuntimeDiagnostics {
+    pub sequences_indexed: usize,
+    pub ops_indexed: usize,
+    pub impulses_executed: u64,
+    pub budget_exceeded_ticks: u64,
+    pub matinee_activations: u64,
+    pub matinee_event_callbacks: u64,
+    pub dialog_triggers: u64,
+    pub dialog_ak_events_resolved: u64,
+    pub dialog_short_ids_resolved: u64,
+    pub op_class_counts: BTreeMap<String, usize>,
+    pub unhandled_op_classes: BTreeMap<String, usize>,
+    pub error_counts: BTreeMap<String, usize>,
+}
+
+impl KismetRuntimeDiagnostics {
+    pub fn record_op(&mut self, class: &str) {
+        insert_capped_kismet_diag(&mut self.op_class_counts, class.to_string(), 1);
+    }
+
+    pub fn record_unhandled(&mut self, class: &str) {
+        insert_capped_kismet_diag(&mut self.unhandled_op_classes, class.to_string(), 1);
+    }
+
+    pub fn record_error(&mut self, msg: impl Into<String>) {
+        insert_capped_kismet_diag(&mut self.error_counts, msg.into(), 1);
+    }
+
+    pub fn summary_text(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "kismet: sequences {}, ops {}, impulses {}, budget_exceeded {}, matinee_activations {}, \
+             matinee_callbacks {}, dialog_triggers {}, ak_events {}, short_ids {}, unhandled_classes {}, errors {}",
+            self.sequences_indexed,
+            self.ops_indexed,
+            self.impulses_executed,
+            self.budget_exceeded_ticks,
+            self.matinee_activations,
+            self.matinee_event_callbacks,
+            self.dialog_triggers,
+            self.dialog_ak_events_resolved,
+            self.dialog_short_ids_resolved,
+            self.unhandled_op_classes.len(),
+            self.error_counts.values().sum::<usize>(),
+        );
+        for (cls, n) in &self.op_class_counts {
+            let _ = writeln!(out, "  op x{n}: {cls}");
+        }
+        for (cls, n) in &self.unhandled_op_classes {
+            let _ = writeln!(out, "  unhandled_op x{n}: {cls}");
+        }
+        for (err, n) in &self.error_counts {
+            let _ = writeln!(out, "  error x{n}: {err}");
+        }
+        out
+    }
+}
