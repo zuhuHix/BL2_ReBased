@@ -166,6 +166,27 @@ const MATERIAL_FLAG_MASTER_ROCKS: u32 = 1024;
 const MATERIAL_FLAG_MASTER_IGLOO_WALLS: u32 = 2048;
 /// Material flag bit (in `material.flags.y`) marking exact compiled `DecalMaterialSpec` (`BLEND_Modulate` / `BLEND_Translucent`).
 const MATERIAL_FLAG_DECAL_SPEC: u32 = 4096;
+/// Material flag bit (in `material.flags.y`) marking Menumap `Foliage3TypeCombiner` / `Mati_MainMenuDeco` /
+/// `Mat_MainMenuDeadGrass` DXT1 black-backed masked foliage cards (`MENUMAP-EXACT-1`; **UNVERIFIED**).
+const MATERIAL_FLAG_FOLIAGE_LUMA_MASK: u32 = 8192;
+
+/// True when `path` is `Menumap`'s dynamic sky dome instance (`Mati_Sky_Dynamic_INST`) whose V-axis
+/// horizon cloud UV (`1.7 * v - 0.7`) wraps across the upper dome under SM3 `repeat_sampler`
+/// (`MENUMAP-EXACT-1`; strictly scoped so `Glacial_P` / `SouthernShelf_P` / `Sanctuary_P` skies
+/// remain untouched).
+fn is_menumap_sky_slot(path: &str) -> bool {
+    path.to_ascii_lowercase().contains("mati_sky_dynamic_inst")
+}
+
+/// True when `path` is one of `Menumap`'s `Foliage3TypeCombiner` / `MainMenuDeco` /
+/// `MainMenuDeadGrass` masked shrub/grass slots (`MENUMAP-EXACT-1`).
+fn is_menumap_foliage_slot(path: &str) -> bool {
+    let lo = path.to_ascii_lowercase();
+    lo.contains("mainmenudeco")
+        || lo.contains("mainmenudeadgrass")
+        || lo.contains("interludedeco")
+        || lo.contains("foliage3typecombiner")
+}
 /// Resolution (width = height) of the real-time directional sun shadow map (**UNVERIFIED** host rendering).
 pub const DIRECTIONAL_SHADOW_MAP_SIZE: u32 = 2048;
 /// Half-extent (uu) of the camera-centered orthographic directional shadow frustum (covers BL2's ~4500-5000 uu
@@ -1481,9 +1502,15 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let sky_t0 = textureSample(colour, strip_sampler, vec2<f32>(u_tod, v_sky)).rgb;
     let sky_tu = textureSample(colour, strip_sampler, vec2<f32>(fract(u_tod + 0.01), v_sky)).rgb;
     let sky_tv = textureSample(colour, strip_sampler, vec2<f32>(u_tod, min(v_sky + 0.02, 1.0))).rgb;
-    let sky_spot_tex = textureSample(data, colour_sampler, in.uv + vec2<f32>(-0.15, 0.06));
-    let sky_occ_tex = textureSample(data, colour_sampler, in.uv + vec2<f32>(0.0, 0.06));
-    let uv_hor = vec2<f32>(2.0 * in.uv.x + fract(0.002 * sky_t), 1.7 * in.uv.y - 0.7);
+    let is_menumap_sky = material.flags.x > 0.5 && material.flags.z > 0.5;
+    let sky_spot_v = select(in.uv.y + 0.06, clamp(in.uv.y + 0.06, 0.002, 0.998), is_menumap_sky);
+    let sky_spot_tex = textureSample(data, colour_sampler, vec2<f32>(in.uv.x - 0.15, sky_spot_v));
+    let sky_occ_tex = textureSample(data, colour_sampler, vec2<f32>(in.uv.x, sky_spot_v));
+    let uv_hor_v_raw = 1.7 * in.uv.y - 0.7;
+    let uv_hor = vec2<f32>(
+        2.0 * in.uv.x + fract(0.002 * sky_t),
+        select(uv_hor_v_raw, clamp(uv_hor_v_raw, 0.002, 0.998), is_menumap_sky),
+    );
     let sky_hor_tex = textureSample(data, colour_sampler, uv_hor);
     let u1_sky = vec2<f32>(in.light_uv.y, in.light_uv.x);
     let star_theta = 0.015 * sky_t;
@@ -1601,6 +1628,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let is_master_rocks = (mat_flags & 1024u) != 0u;
     let is_master_igloo_walls = (mat_flags & 2048u) != 0u;
     let is_decal_spec = (mat_flags & 4096u) != 0u;
+    let is_foliage_luma_mask = (mat_flags & 8192u) != 0u;
 
     // Exact BL2 `Master_ArauraBorealis` (`BorealisMesh` additive 3D sky ribbons; `basepass_fog_sky_spec.md` §5.2).
     if (is_borealis_aurora) {
@@ -1634,6 +1662,16 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let base = texel * material.color;
     if (material.params.z > 0.5 && base.a < material.params.x) {
         discard;
+    }
+    if (is_foliage_luma_mask) {
+        // `Foliage3TypeCombiner` (`Mati_MainMenuDeco` / `Mat_MainMenuDeadGrass`) stores leaf
+        // cutouts against a black background in DXT1 opaque diffuse maps with a separate `_Alpha`
+        // mask; discard the black cutout void so hillside shrubs render cleanly without black
+        // rectangular cards (**UNVERIFIED**).
+        let leaf_peak = max(texel.r, max(texel.g, texel.b));
+        if (leaf_peak < 0.032) {
+            discard;
+        }
     }
     // Exact BL2 `BLEND_Modulate` decal evaluation (`basepass_fog_sky_spec.md` §3.2):
     // out_rgb = 1.0 + T_fog^2 * min(C_mod - 1.0, 3.0) with per-material channel transforms
@@ -2050,6 +2088,20 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                         sun_spec = globals.sun.rgb * (pow(max(rdotl, 1e-6), spec_power) * visible);
                     }
                 }
+            } else if (is_foliage_luma_mask) {
+                // Two-sided Menumap foliage cards transmit warm sunlit wrap scatter through
+                // back-lit leaves instead of collapsing to black silhouettes (strictly scoped to
+                // `MATERIAL_FLAG_FOLIAGE_LUMA_MASK` so grates/fences/signs elsewhere stay exact;
+                // **UNVERIFIED**).
+                sun = globals.sun.rgb * (abs(sun_ndotl) * 0.42);
+            }
+            if (is_foliage_luma_mask) {
+                // Prevent Menumap foliage cards from crushing to pitch-black when baked static
+                // lightmaps are sparse or sun-occluded in open daylight (**UNVERIFIED**).
+                let foliage_hemi = 0.65 * globals.raw_sky_upper.rgb + 0.35 * globals.raw_sky_lower.rgb;
+                indirect = max(indirect, foliage_hemi * 0.85);
+                visible = max(visible, 0.35);
+                base_rgb = base_rgb * vec3<f32>(1.50, 1.42, 1.10);
             }
         }
         // Dynamic point and spot lights: exact quadratic radial falloff, squared spot cone, pure Phong specular.
@@ -4999,6 +5051,9 @@ fn material_bytes_with_extras(
             if is_borealis_aurora_slot(&s.path) {
                 mat_flags |= MATERIAL_FLAG_BOREALIS_AURORA;
             }
+            if s.blend == Blend::Masked && is_menumap_foliage_slot(&s.path) {
+                mat_flags |= MATERIAL_FLAG_FOLIAGE_LUMA_MASK;
+            }
             if let Some(extra) = s.extra.as_deref() {
                 if let Some(decal) = extra.decal_spec {
                     mat_flags |= MATERIAL_FLAG_DECAL_SPEC;
@@ -5129,7 +5184,13 @@ fn material_bytes_with_extras(
             }
             v[13] = mat_flags as f32;
         }
-        v[14] = if pass == Pass::Sky || !normal_strength.is_finite() {
+        v[14] = if pass == Pass::Sky {
+            if s.sky.is_some() && is_menumap_sky_slot(&s.path) {
+                1.0
+            } else {
+                0.0
+            }
+        } else if !normal_strength.is_finite() {
             0.0
         } else {
             normal_strength.max(0.0)
@@ -8250,13 +8311,16 @@ impl SceneRenderer {
                     .map(|c| c.path.clone())
                     .collect();
                 if let Some((pkg_prefix, _)) = sky.strip.split_once(':') {
+                    mask_candidates.push(format!("{pkg_prefix}:Prop_Skybox.Textures.Sky_Multi2"));
                     mask_candidates.push(format!("{pkg_prefix}:Common_Materials.Sky.Sky_Multi2"));
                     mask_candidates.push(format!("{pkg_prefix}:Common_Textures.Sky.Sky_Multi2"));
+                    mask_candidates.push("Prop_Skybox.Textures.Sky_Multi2".into());
                     mask_candidates.push("Common_Materials.Sky.Sky_Multi2".into());
                     mask_candidates.push("Common_Textures.Sky.Sky_Multi2".into());
                 } else {
                     let strip_lo = sky.strip.to_ascii_lowercase();
                     if strip_lo.contains("transition") || strip_lo.contains("prop_skybox") {
+                        mask_candidates.push("Prop_Skybox.Textures.Sky_Multi2".into());
                         mask_candidates.push("Common_Materials.Sky.Sky_Multi2".into());
                         mask_candidates.push("Common_Textures.Sky.Sky_Multi2".into());
                     }
@@ -9094,6 +9158,20 @@ impl SceneRenderer {
             let mut sm3_inputs: Vec<Sm3BatchInput<'_>> = Vec::with_capacity(batches.len());
             for (gpu_idx, b) in batches.iter().enumerate() {
                 let slot = b.key.material.and_then(|m| plan.slots.get(m as usize));
+                // Keep Wave 8's clamped `Mat_SkyTimeOfDay_Master` strictly for `Menumap`'s
+                // `Mati_Sky_Dynamic_INST` (eliminating SM3's `repeat_sampler` V-wrap circular seam
+                // without changing `Glacial_P` / `SouthernShelf_P` / `Sanctuary_P` skies) and
+                // Wave 8's two-sided foliage cutout path for `Menumap` masked shrubs (**UNVERIFIED**).
+                if b.pass == Pass::Sky
+                    && slot.is_some_and(|s| s.sky.is_some() && is_menumap_sky_slot(&s.path))
+                {
+                    continue;
+                }
+                if b.pass == Pass::Masked
+                    && slot.is_some_and(|s| is_menumap_foliage_slot(&s.path))
+                {
+                    continue;
+                }
                 let (light_ok_b, shadow_ok_b) = b
                     .key
                     .lighting

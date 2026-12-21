@@ -79,6 +79,9 @@
 //! - Per `AGENTS.md` rule 1, no game-derived menu prose or SWF bytes are embedded in this module;
 //!   unit tests use clean-room synthetic SWFs and synthetic `PackageBuilder` fixtures only (rule 9).
 
+use std::collections::BTreeMap;
+use std::path::Path;
+
 use ow_assets::placement::{direction_to_rotator, normalize, rotator_axes};
 use ow_core::num::{cos_f64, round_half_even, sin_f64, sqrt_f64, trunc_i64_wrap_i32};
 use ow_core::units::{ROTATOR_UNITS_PER_DEGREE, Rotator};
@@ -112,9 +115,28 @@ pub const PAUSE_PREWARM_FRAMES: u32 = 32;
 /// choice).
 pub const PAUSE_SETTLE_FRAMES: u8 = 10;
 
-/// Default Y-axis 3D tilt in degrees (`menu.inner.list._yrotation = 15` observed in
-/// `TitleMenusClik` Sprite 171 DoAction; `UNVERIFIED` in the running game).
+/// Default Y-axis 3D tilt in degrees (`menu.inner.list._yrotation = 15` live-confirmed in
+/// `docs/verification/WAVE_DE_REALGAME_PARITY.md` and `TitleMenusClik` Sprite 171 DoAction).
 pub const DEFAULT_PAUSE_Y_ROTATION_DEG: f64 = 15.0;
+
+/// Default Y-axis 3D tilt in degrees for `menu.inner.menuHeader` (`4.0°` live-confirmed in
+/// `docs/verification/WAVE_DE_REALGAME_PARITY.md` / `00b_menu.png`, keeping `"MAIN MENU"` and its
+/// cyan streak gently angled while `menu.inner.list` tilts at `15.0°`).
+pub const DEFAULT_HEADER_Y_ROTATION_DEG: f64 = 4.0;
+
+/// Default normalized stage-Y split ratio separating `menu.inner.menuHeader` (`4.0°`) from
+/// `menu.inner.list` (`15.0°`) on a `1280x720` stage (`85.0 / 720.0 ≈ 0.118`; `UNVERIFIED` host
+/// split calibration).
+pub const DEFAULT_HEADER_SPLIT_Y_RATIO: f32 = 85.0 / 720.0;
+
+/// Observed `TitleMenusClik.swf` `PlayerListClip.setConnectionQuality` (`Sprite 152`, labels
+/// `['none', 'three', 'two', 'one']`) frame label showing the full green signal bars next to
+/// `[1/4]` (`00b_menu.png`).
+pub const FRONT_END_CONNECTION_QUALITY_GREAT: &str = "three";
+
+/// Observed `TitleMenusClik.swf` `menu.inner.messageOfTheDay` settled visible frame (`frame 15`
+/// has `inner._alpha = 100.0` and `inner._y = 0.0`).
+pub const FRONT_END_MOTD_VISIBLE_FRAME: f64 = 15.0;
 
 /// Real Borderlands 2 Front-End Main Menu map package stem (`Menumap.upk`).
 pub const FRONT_END_MENU_MAP_NAME: &str = "Menumap";
@@ -2129,14 +2151,19 @@ impl OptionsMenuState {
         }
     }
 
-    /// Number of rows currently displayed in [`Self::category`].
-    pub const fn row_count(&self) -> usize {
-        match self.category {
+    /// Number of rows displayed for any [`OptionsCategory`].
+    pub const fn row_count_for_category(category: OptionsCategory) -> usize {
+        match category {
             OptionsCategory::Gameplay => 7,
             OptionsCategory::Video => 5,
             OptionsCategory::Audio => 7,
             OptionsCategory::KeyboardMouse => DEFAULT_KEYBIND_TABLE.len() + 6,
         }
+    }
+
+    /// Number of rows currently displayed in [`Self::category`].
+    pub const fn row_count(&self) -> usize {
+        Self::row_count_for_category(self.category)
     }
 
     /// Currently focused [`OptionsRow`], clamping safely to [`Self::row_count`].
@@ -3212,6 +3239,9 @@ pub enum FrontEndPage {
     Main,
     SelectCharacter,
     Options,
+    NetworkOptions,
+    Extras,
+    Mods,
 }
 
 impl FrontEndPage {
@@ -3225,41 +3255,156 @@ impl FrontEndPage {
             Self::Main => "MAIN MENU",
             Self::SelectCharacter => "SELECT CHARACTER",
             Self::Options => "OPTIONS",
+            Self::NetworkOptions => "NETWORK OPTIONS",
+            Self::Extras => "EXTRAS",
+            Self::Mods => "MODS",
         }
     }
 }
 
-/// Top-level entry on the Front-End Main Menu (`UNVERIFIED` host stand-in).
+/// Top-level entry on the authentic Borderlands 2 PC Front-End Main Menu
+/// (order matches live PC captures `00b_menu.png` / `00_menu_after_enter2.png`).
 #[non_exhaustive]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FrontEndMenuEntry {
     Continue,
     NewGame,
+    Matchmaking,
+    NetworkOptions,
+    Social,
     SelectCharacter,
     Options,
+    Extras,
+    Mods,
     Quit,
 }
 
 impl FrontEndMenuEntry {
-    /// Ordered top-level entries on the Front-End Main Menu (`UNVERIFIED` host stand-in).
-    pub const ALL: [Self; 5] = [
+    /// Ordered top-level entries on the Borderlands 2 PC Front-End Main Menu.
+    pub const ALL: [Self; 10] = [
         Self::Continue,
         Self::NewGame,
+        Self::Matchmaking,
+        Self::NetworkOptions,
+        Self::Social,
         Self::SelectCharacter,
         Self::Options,
+        Self::Extras,
+        Self::Mods,
         Self::Quit,
     ];
 
-    /// Display caption pushed to `WillowScrollingList.AddListItem` (`UNVERIFIED` host stand-in).
+    /// Zero-based index of this entry inside [`Self::ALL`].
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Continue => 0,
+            Self::NewGame => 1,
+            Self::Matchmaking => 2,
+            Self::NetworkOptions => 3,
+            Self::Social => 4,
+            Self::SelectCharacter => 5,
+            Self::Options => 6,
+            Self::Extras => 7,
+            Self::Mods => 8,
+            Self::Quit => 9,
+        }
+    }
+
+    /// Display caption pushed to `WillowScrollingList.AddListItem`.
     pub const fn label(self) -> &'static str {
         match self {
             Self::Continue => "CONTINUE",
             Self::NewGame => "NEW GAME",
+            Self::Matchmaking => "MATCHMAKING",
+            Self::NetworkOptions => "NETWORK OPTIONS",
+            Self::Social => "SOCIAL",
             Self::SelectCharacter => "SELECT CHARACTER",
             Self::Options => "OPTIONS",
+            Self::Extras => "EXTRAS",
+            Self::Mods => "MODS",
             Self::Quit => "QUIT",
         }
     }
+}
+
+/// Loads localized Main Menu entry captions from the user's installed `WillowMenu.int` when
+/// available using a single-handle bounded read (`<= 4 MiB`; returns an empty map if absent,
+/// falling back cleanly to [`FrontEndMenuEntry::label`]; zero game text stored in source per
+/// `AGENTS.md` rule 1; `UNVERIFIED` key mapping).
+pub fn load_front_end_labels_from_cooked(cooked_dir: &Path) -> BTreeMap<FrontEndMenuEntry, String> {
+    use std::io::Read as _;
+    const MAX_INT_BYTES: u64 = 4 * 1024 * 1024;
+    let mut out = BTreeMap::new();
+    let Some(willow_game_dir) = cooked_dir.parent() else {
+        return out;
+    };
+    let int_dir = willow_game_dir.join("Localization").join("INT");
+    let path = ow_core::install::resolve_child(&int_dir, "WillowMenu.int")
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| int_dir.join("WillowMenu.int"));
+    let Ok(file) = std::fs::File::open(&path) else {
+        return out;
+    };
+    let Ok(meta) = file.metadata() else {
+        return out;
+    };
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_INT_BYTES {
+        return out;
+    }
+    let mut raw = Vec::with_capacity((meta.len().min(MAX_INT_BYTES)) as usize);
+    if file
+        .take(MAX_INT_BYTES.saturating_add(1))
+        .read_to_end(&mut raw)
+        .is_err()
+        || (raw.len() as u64) > MAX_INT_BYTES
+    {
+        return out;
+    }
+    let text = if raw.len() >= 2 && raw[0] == 0xFF && raw[1] == 0xFE {
+        let units: Vec<u16> = raw[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        String::from_utf8_lossy(&raw).into_owned()
+    };
+    let mut section = String::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with(';') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            section = trimmed[1..trimmed.len() - 1].trim().to_ascii_lowercase();
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        if val.is_empty() || val.contains('<') || val.len() > 36 {
+            continue;
+        }
+        if section == "lobby" {
+            match key.as_str() {
+                "selchar" => {
+                    out.entry(FrontEndMenuEntry::SelectCharacter)
+                        .or_insert_with(|| val.to_ascii_uppercase());
+                }
+                _ => {}
+            }
+        } else if section == "networkoptionsgfxmovie" && key == "titletext" {
+            // Keep "NETWORK OPTIONS" canonical on Main Menu; store only if concise.
+            let _ = val;
+        } else if section == "dlgexitlobby" && key == "quit" {
+            out.entry(FrontEndMenuEntry::Quit)
+                .or_insert_with(|| val.to_ascii_uppercase());
+        }
+    }
+    out
 }
 
 /// Action emitted when the player interacts with the Front-End Title Menu
@@ -3270,9 +3415,16 @@ pub enum FrontEndMenuAction {
     ContinueSession { save_slot: u32 },
     OpenNewGame,
     StartNewGame { class: VaultHunterClass },
+    OpenMatchmaking,
+    OpenNetworkOptions,
+    CycleNetworkMode,
+    SetNetworkMode { mode: PauseNetworkMode },
+    OpenSocial,
     OpenSelectCharacter,
     SelectVaultHunter { class: VaultHunterClass },
     OpenOptions,
+    OpenExtras,
+    OpenMods,
     ToggleFastWarpRespawn,
     BackToMain,
     Quit,
@@ -3293,10 +3445,24 @@ pub struct FrontEndMenuState {
     pub saved_character_summary: String,
     pub fast_warp_respawn: bool,
     pub status_hint: Option<String>,
-    /// When `true` on [`FrontEndPage::SelectCharacter`], confirming a Vault Hunter starts a
-    /// New Game (`FrontEndMenuAction::StartNewGame`) instead of merely switching the lobby class
-    /// (matching BL2's Main Menu -> NEW GAME -> Character Select flow; `UNVERIFIED` host stand-in).
+    /// Legacy flag retained for API compatibility; `NEW GAME` on `FrontEndPage::Main` now
+    /// directly emits [`FrontEndMenuAction::StartNewGame`] without an intermediate fake
+    /// character list inside `TitleMenusClik`.
     pub new_game_select: bool,
+    /// Active network privacy mode shown in top-right `playerList` and cycled via `[N]` or
+    /// `NETWORK OPTIONS` (`UNVERIFIED` host stand-in).
+    pub network_mode: PauseNetworkMode,
+    /// Active mission title displayed in the top-right `playerList` header bar (falls back
+    /// cleanly to `"Windshear Waste"` when a save exists or `"Borderlands 2"` otherwise).
+    pub active_mission_name: String,
+    /// Number of loaded/active mods reported by `mod_sdk` for the `MODS` menu entry.
+    pub loaded_mods_count: usize,
+    /// Clean non-copyrighted MOTD header text shown in bottom-left `menu.inner.messageOfTheDay`.
+    pub motd_header: String,
+    /// Clean non-copyrighted MOTD body text shown in bottom-left `menu.inner.messageOfTheDay`.
+    pub motd_body: String,
+    /// Optional localized Main Menu caption overrides read at runtime from `WillowMenu.int`.
+    pub localized_labels: BTreeMap<FrontEndMenuEntry, String>,
 }
 
 impl Default for FrontEndMenuState {
@@ -3327,17 +3493,31 @@ impl FrontEndMenuState {
             fast_warp_respawn: false,
             status_hint: None,
             new_game_select: false,
+            network_mode: PauseNetworkMode::Offline,
+            active_mission_name: if has_saved_session {
+                "Windshear Waste".to_string()
+            } else {
+                "Borderlands 2".to_string()
+            },
+            loaded_mods_count: 0,
+            motd_header: "OpenWillow Engine".to_string(),
+            motd_body: "Live 3D Menumap active. Press [N] for Network Mode or [C] to select a character."
+                .to_string(),
+            localized_labels: BTreeMap::new(),
         }
     }
 
-    /// Header title for the current menu page (`"NEW GAME"` when choosing a Vault Hunter for a
-    /// New Game, otherwise [`FrontEndPage::header_title`]).
+    /// Header title for the current menu page.
     pub const fn header_title(&self) -> &'static str {
-        if matches!(self.page, FrontEndPage::SelectCharacter) && self.new_game_select {
-            "NEW GAME"
-        } else {
-            self.page.header_title()
+        self.page.header_title()
+    }
+
+    /// Resolves the localized or default label for one top-level Main Menu entry.
+    pub fn entry_label(&self, entry: FrontEndMenuEntry) -> String {
+        if let Some(loc) = self.localized_labels.get(&entry) {
+            return loc.clone();
         }
+        entry.label().to_string()
     }
 
     /// Returns the ordered display captions for the current [`Self::page`]
@@ -3346,7 +3526,7 @@ impl FrontEndMenuState {
         match self.page {
             FrontEndPage::Main => FrontEndMenuEntry::ALL
                 .iter()
-                .map(|entry| entry.label().to_string())
+                .map(|&entry| self.entry_label(entry))
                 .collect(),
             FrontEndPage::SelectCharacter => VaultHunterClass::ALL
                 .iter()
@@ -3366,12 +3546,29 @@ impl FrontEndMenuState {
                     }
                 })
                 .collect(),
-            FrontEndPage::Options => vec![
-                if self.fast_warp_respawn {
-                    "FAST WARP RESPAWN: ON".to_string()
-                } else {
-                    "FAST WARP RESPAWN: OFF".to_string()
-                },
+            FrontEndPage::Options => OptionsMenuState::default().row_labels(),
+            FrontEndPage::NetworkOptions => {
+                let mut rows: Vec<String> = PauseNetworkMode::ALL
+                    .iter()
+                    .map(|mode| {
+                        if *mode == self.network_mode {
+                            format!("{} [ACTIVE]", mode.label())
+                        } else {
+                            mode.label().to_string()
+                        }
+                    })
+                    .collect();
+                rows.push("BACK".to_string());
+                rows
+            }
+            FrontEndPage::Extras => vec![
+                "CREDITS (OPENWILLOW)".to_string(),
+                "SHIFT STATUS: OFFLINE".to_string(),
+                "BACK".to_string(),
+            ],
+            FrontEndPage::Mods => vec![
+                format!("LOADED MODS: {}", self.loaded_mods_count),
+                "MOD SDK: READY".to_string(),
                 "BACK".to_string(),
             ],
         }
@@ -3382,7 +3579,10 @@ impl FrontEndMenuState {
         match self.page {
             FrontEndPage::Main => FrontEndMenuEntry::ALL.len(),
             FrontEndPage::SelectCharacter => VaultHunterClass::ALL.len(),
-            FrontEndPage::Options => 2,
+            FrontEndPage::Options => OptionsMenuState::row_count_for_category(OptionsCategory::Gameplay),
+            FrontEndPage::NetworkOptions => PauseNetworkMode::ALL.len() + 1,
+            FrontEndPage::Extras => 3,
+            FrontEndPage::Mods => 3,
         }
     }
 
@@ -3390,6 +3590,20 @@ impl FrontEndMenuState {
     /// `!self.has_saved_session`; `UNVERIFIED` host stand-in).
     pub const fn is_entry_disabled(&self, index: usize) -> bool {
         matches!(self.page, FrontEndPage::Main) && index == 0 && !self.has_saved_session
+    }
+
+    /// Cycles [`Self::network_mode`] cleanly (for `[N]` hotkey and `NETWORK OPTIONS`) and updates
+    /// [`Self::status_hint`].
+    pub fn cycle_network_mode(&mut self) -> PauseNetworkMode {
+        self.network_mode = match self.network_mode {
+            PauseNetworkMode::Offline => PauseNetworkMode::Lan,
+            PauseNetworkMode::Lan => PauseNetworkMode::FriendsOnly,
+            PauseNetworkMode::FriendsOnly => PauseNetworkMode::Public,
+            PauseNetworkMode::InviteOnly => PauseNetworkMode::Public,
+            PauseNetworkMode::Public => PauseNetworkMode::Offline,
+        };
+        self.status_hint = Some(format!("Network Mode: {}", self.network_mode.label()));
+        self.network_mode
     }
 
     /// Moves [`Self::selected_index`] by `delta` (`-1` up, `+1` down), wrapping cleanly and
@@ -3455,15 +3669,33 @@ impl FrontEndMenuState {
                         })
                     }
                     FrontEndMenuEntry::NewGame => {
-                        self.page = FrontEndPage::SelectCharacter;
-                        self.new_game_select = true;
-                        self.selected_index = VaultHunterClass::ALL
+                        self.new_game_select = false;
+                        self.status_hint = None;
+                        Some(FrontEndMenuAction::StartNewGame {
+                            class: self.selected_class,
+                        })
+                    }
+                    FrontEndMenuEntry::Matchmaking => {
+                        self.status_hint = Some(format!(
+                            "Matchmaking unavailable ({} mode)",
+                            self.network_mode.label()
+                        ));
+                        Some(FrontEndMenuAction::OpenMatchmaking)
+                    }
+                    FrontEndMenuEntry::NetworkOptions => {
+                        self.page = FrontEndPage::NetworkOptions;
+                        self.selected_index = PauseNetworkMode::ALL
                             .iter()
-                            .position(|c| *c == self.selected_class)
+                            .position(|m| *m == self.network_mode)
                             .unwrap_or(0);
                         self.status_hint =
-                            Some("Select a Vault Hunter to start a New Game".to_string());
-                        Some(FrontEndMenuAction::OpenNewGame)
+                            Some(format!("Network Mode: {}", self.network_mode.label()));
+                        Some(FrontEndMenuAction::OpenNetworkOptions)
+                    }
+                    FrontEndMenuEntry::Social => {
+                        self.status_hint =
+                            Some("Social / SHiFT services unavailable offline".to_string());
+                        Some(FrontEndMenuAction::OpenSocial)
                     }
                     FrontEndMenuEntry::SelectCharacter => {
                         self.page = FrontEndPage::SelectCharacter;
@@ -3480,6 +3712,22 @@ impl FrontEndMenuState {
                         self.selected_index = 0;
                         Some(FrontEndMenuAction::OpenOptions)
                     }
+                    FrontEndMenuEntry::Extras => {
+                        self.page = FrontEndPage::Extras;
+                        self.selected_index = 0;
+                        self.status_hint = Some("OpenWillow Engine — Offline Extras".to_string());
+                        Some(FrontEndMenuAction::OpenExtras)
+                    }
+                    FrontEndMenuEntry::Mods => {
+                        self.page = FrontEndPage::Mods;
+                        self.selected_index = 0;
+                        self.status_hint = Some(if self.loaded_mods_count == 0 {
+                            "No mods loaded (mod_sdk ready)".to_string()
+                        } else {
+                            format!("{} active mod(s) loaded via mod_sdk", self.loaded_mods_count)
+                        });
+                        Some(FrontEndMenuAction::OpenMods)
+                    }
                     FrontEndMenuEntry::Quit => Some(FrontEndMenuAction::Quit),
                 }
             }
@@ -3487,11 +3735,7 @@ impl FrontEndMenuState {
                 let idx = self.selected_index.min(VaultHunterClass::ALL.len() - 1);
                 let class = VaultHunterClass::ALL[idx];
                 self.selected_class = class;
-                if self.new_game_select {
-                    self.new_game_select = false;
-                    self.status_hint = None;
-                    return Some(FrontEndMenuAction::StartNewGame { class });
-                }
+                self.new_game_select = false;
                 self.status_hint = Some(if class.playable_in_vertical_slice() {
                     format!(
                         "Selected {} ({} - {})",
@@ -3508,13 +3752,29 @@ impl FrontEndMenuState {
                 });
                 Some(FrontEndMenuAction::SelectVaultHunter { class })
             }
-            FrontEndPage::Options => match self.selected_index {
-                0 => {
-                    self.fast_warp_respawn = !self.fast_warp_respawn;
-                    Some(FrontEndMenuAction::ToggleFastWarpRespawn)
+            FrontEndPage::Options => {
+                if self.selected_index + 1 >= self.entry_count() {
+                    self.back()
+                } else {
+                    Some(FrontEndMenuAction::OpenOptions)
                 }
-                _ => self.back(),
-            },
+            }
+            FrontEndPage::NetworkOptions => {
+                if let Some(&mode) = PauseNetworkMode::ALL.get(self.selected_index) {
+                    self.network_mode = mode;
+                    self.status_hint = Some(format!("Network Mode: {}", mode.label()));
+                    Some(FrontEndMenuAction::SetNetworkMode { mode })
+                } else {
+                    self.back()
+                }
+            }
+            FrontEndPage::Extras | FrontEndPage::Mods => {
+                if self.selected_index + 1 >= self.entry_count() {
+                    self.back()
+                } else {
+                    None
+                }
+            }
         }
     }
 
@@ -3529,7 +3789,11 @@ impl FrontEndMenuState {
                     self.selected_class
                 }
             }
-            FrontEndPage::Main | FrontEndPage::Options => self.selected_class,
+            FrontEndPage::Main
+            | FrontEndPage::Options
+            | FrontEndPage::NetworkOptions
+            | FrontEndPage::Extras
+            | FrontEndPage::Mods => self.selected_class,
         }
     }
 
@@ -3539,25 +3803,22 @@ impl FrontEndMenuState {
         self.active_preview_class().podium_preview()
     }
 
-    /// Navigates back from a sub-page (`SelectCharacter` or `Options`) to [`FrontEndPage::Main`],
+    /// Navigates back from a sub-page to [`FrontEndPage::Main`],
     /// returning `Some(FrontEndMenuAction::BackToMain)`, or `None` when already on `Main`.
     pub fn back(&mut self) -> Option<FrontEndMenuAction> {
-        match self.page {
-            FrontEndPage::Main => None,
-            FrontEndPage::SelectCharacter => {
-                let was_new_game = self.new_game_select;
-                self.page = FrontEndPage::Main;
-                self.new_game_select = false;
-                self.status_hint = None;
-                self.selected_index = if was_new_game { 1 } else { 2 };
-                Some(FrontEndMenuAction::BackToMain)
-            }
-            FrontEndPage::Options => {
-                self.page = FrontEndPage::Main;
-                self.selected_index = 3;
-                Some(FrontEndMenuAction::BackToMain)
-            }
-        }
+        let target_entry = match self.page {
+            FrontEndPage::Main => return None,
+            FrontEndPage::SelectCharacter => FrontEndMenuEntry::SelectCharacter,
+            FrontEndPage::Options => FrontEndMenuEntry::Options,
+            FrontEndPage::NetworkOptions => FrontEndMenuEntry::NetworkOptions,
+            FrontEndPage::Extras => FrontEndMenuEntry::Extras,
+            FrontEndPage::Mods => FrontEndMenuEntry::Mods,
+        };
+        self.page = FrontEndPage::Main;
+        self.new_game_select = false;
+        self.status_hint = None;
+        self.selected_index = target_entry.index();
+        Some(FrontEndMenuAction::BackToMain)
     }
 }
 
@@ -3988,7 +4249,10 @@ impl MenuStageLayout {
                 let fov = (base_fov - 2.0).clamp(25.0, 120.0);
                 (loc, hero_rot, fov)
             }
-            FrontEndPage::Options => {
+            FrontEndPage::Options
+            | FrontEndPage::NetworkOptions
+            | FrontEndPage::Extras
+            | FrontEndPage::Mods => {
                 let right_shift_uu = 10.0 + sway_right;
                 let loc = [
                     base_loc[0] + cam_right[0] * right_shift_uu + cam_up[0] * sway_up,
@@ -4121,7 +4385,7 @@ pub fn format_front_end_tooltip_html(status_hint: Option<&str>) -> String {
     let line2 = status_hint
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("[C] Select Character    [N] Network Mode");
+        .unwrap_or("[C] Select Character    [N] Network Mode    [M] Mods");
     format!(
         "<p align=\"right\"><font face=\"$WillowBody\" size=\"{TOOLTIP_SIZE}\" color=\"{TOOLTIP_COLOR}\">{}\n{}</font></p>",
         escape_flash_html(line1),
@@ -4186,33 +4450,58 @@ pub fn format_player_list_prompt_html(text: &str) -> String {
     )
 }
 
-/// Formats the top-right lobby header line in `menu.inner.playerList` for Front-End mode
-/// (`UNVERIFIED` host stand-in).
+/// Formats the top-right lobby header line in `menu.inner.playerList` for Front-End mode.
 ///
-/// On [`FrontEndPage::SelectCharacter`], always emits `"<DisplayName> - <ClassTitle>"` (e.g.
-/// `"Axton - Commando"`, `"Zer0 - Assassin"`, `"Salvador - Gunzerker"`, `"Gaige - Mechromancer"`,
-/// `"Krieg - Psycho"`) so cycling all 6 Vault Hunters updates the lobby header immediately. On
-/// `Main` / `Options`, preserves `saved_character_summary` when non-empty and compatible with
-/// `selected_class`, and falls back to `"<DisplayName> - <ClassTitle>"` otherwise.
+/// Matches live `00b_menu.png` / `00_menu_after_enter2.png`: on the Main Menu, displays the active
+/// mission name (`state.active_mission_name`, falling back cleanly to `"Windshear Waste"` when a
+/// save exists or `"Borderlands 2"` otherwise) instead of `"Maya - Siren"`. On
+/// [`FrontEndPage::SelectCharacter`], displays `"<DisplayName> - <ClassTitle>"` so cycling all 6
+/// Vault Hunters updates the lobby header immediately.
 pub fn format_front_end_lobby_header(state: &FrontEndMenuState) -> String {
     let preview = state.podium_preview();
     let class_banner = format!("{} - {}", preview.display_name, preview.class_title);
     if matches!(state.page, FrontEndPage::SelectCharacter) {
         return class_banner;
     }
-    let summary_trimmed = state.saved_character_summary.trim();
-    if summary_trimmed.is_empty() {
-        return class_banner;
+    let mission = state.active_mission_name.trim();
+    if !mission.is_empty() {
+        return mission.to_string();
     }
-    let summary_lower = summary_trimmed.to_ascii_lowercase();
-    if state.selected_class == VaultHunterClass::Siren
-        || summary_lower.contains(&preview.display_name.to_ascii_lowercase())
-        || summary_lower.contains(&preview.class_title.to_ascii_lowercase())
-    {
-        summary_trimmed.to_string()
+    if state.has_saved_session {
+        "Windshear Waste".to_string()
     } else {
-        class_banner
+        "Borderlands 2".to_string()
     }
+}
+
+/// Formats the bottom-left Message of the Day header HTML (`menu.inner.messageOfTheDay.inner.motdHeader`)
+/// in exported `$WillowBody` gold (`#FFCC00`).
+pub fn format_motd_header_html(header: &str) -> String {
+    let text = header.trim();
+    let shown = if text.is_empty() {
+        "OpenWillow Engine"
+    } else {
+        text
+    };
+    format!(
+        "<p align=\"left\"><font face=\"$WillowBody\" size=\"16\" color=\"#FFCC00\">{}</font></p>",
+        escape_flash_html(shown),
+    )
+}
+
+/// Formats the bottom-left Message of the Day body HTML (`menu.inner.messageOfTheDay.inner.motdBody`)
+/// in exported `$WillowBody` pale cyan (`#A4E8F3`).
+pub fn format_motd_body_html(body: &str) -> String {
+    let text = body.trim();
+    let shown = if text.is_empty() {
+        "Press [N] for Network Mode or [C] to select a character."
+    } else {
+        text
+    };
+    format!(
+        "<p align=\"left\"><font face=\"$WillowBody\" size=\"13\" color=\"#E2F6FF\">{}</font></p>",
+        escape_flash_html(shown),
+    )
 }
 
 /// Pixel alpha & visibility summary for a rendered `RGBA8` Scaleform UI frame
@@ -4441,6 +4730,9 @@ fn hash_front_end_state(state: &FrontEndMenuState) -> u64 {
             FrontEndPage::Main => 1,
             FrontEndPage::SelectCharacter => 2,
             FrontEndPage::Options => 3,
+            FrontEndPage::NetworkOptions => 4,
+            FrontEndPage::Extras => 5,
+            FrontEndPage::Mods => 6,
         }],
     );
     mix(&mut h, &(state.selected_index as u64).to_le_bytes());
@@ -4462,6 +4754,28 @@ fn hash_front_end_state(state: &FrontEndMenuState) -> u64 {
     mix(&mut h, &[u8::from(state.fast_warp_respawn)]);
     mix_opt(&mut h, state.status_hint.as_deref());
     mix(&mut h, &[u8::from(state.new_game_select)]);
+    mix(
+        &mut h,
+        &[match state.network_mode {
+            PauseNetworkMode::Offline => 1,
+            PauseNetworkMode::FriendsOnly => 2,
+            PauseNetworkMode::InviteOnly => 3,
+            PauseNetworkMode::Lan => 4,
+            PauseNetworkMode::Public => 5,
+        }],
+    );
+    mix(&mut h, state.active_mission_name.as_bytes());
+    mix(&mut h, &[0xff]);
+    mix(&mut h, &(state.loaded_mods_count as u64).to_le_bytes());
+    mix(&mut h, state.motd_header.as_bytes());
+    mix(&mut h, &[0xff]);
+    mix(&mut h, state.motd_body.as_bytes());
+    mix(&mut h, &[0xff]);
+    for (k, v) in &state.localized_labels {
+        mix(&mut h, &[k.index() as u8]);
+        mix(&mut h, v.as_bytes());
+        mix(&mut h, &[0xff]);
+    }
     h
 }
 
@@ -4636,6 +4950,8 @@ pub struct Bl2PauseMovieDriver {
     booted: bool,
     boot_report: PauseBootReport,
     optional_clips: OptionalClipFlags,
+    header_tilt: Menu3dTilt,
+    header_split_y_ratio: f32,
     tilt: Menu3dTilt,
     active_mode: Option<TitleMenuMode>,
     last_entries: Vec<PauseMenuEntry>,
@@ -4649,6 +4965,7 @@ pub struct Bl2PauseMovieDriver {
     cached_deco_visible: Option<(bool, bool)>,
     cached_lobby_transparent: bool,
     cached_motd_hidden: bool,
+    cached_motd_hash: Option<u64>,
     cached_header_html: Option<String>,
     cached_tooltip_html: Option<String>,
     cached_player_list_hash: Option<u64>,
@@ -4667,6 +4984,12 @@ impl Bl2PauseMovieDriver {
             booted: false,
             boot_report: PauseBootReport::default(),
             optional_clips: OptionalClipFlags::default(),
+            header_tilt: Menu3dTilt::from_movie_pose(
+                DEFAULT_HEADER_Y_ROTATION_DEG,
+                96.5,
+                72.3,
+            ),
+            header_split_y_ratio: DEFAULT_HEADER_SPLIT_Y_RATIO,
             tilt: Menu3dTilt::from_movie_pose(
                 DEFAULT_PAUSE_Y_ROTATION_DEG,
                 PAUSE_STAGE_WIDTH * 0.5,
@@ -4684,6 +5007,7 @@ impl Bl2PauseMovieDriver {
             cached_deco_visible: None,
             cached_lobby_transparent: false,
             cached_motd_hidden: false,
+            cached_motd_hash: None,
             cached_header_html: None,
             cached_tooltip_html: None,
             cached_player_list_hash: None,
@@ -4709,7 +5033,18 @@ impl Bl2PauseMovieDriver {
         self.boot_report
     }
 
-    /// Current stage-space 3D tilt (`menu.inner.list._yrotation`).
+    /// Current stage-space 3D tilt for `menu.inner.menuHeader` (`4.0°`, live-confirmed).
+    pub const fn header_tilt(&self) -> Menu3dTilt {
+        self.header_tilt
+    }
+
+    /// Normalized stage-Y split separating `menu.inner.menuHeader` (`4.0°`) from
+    /// `menu.inner.list` (`15.0°`).
+    pub const fn header_split_y_ratio(&self) -> f32 {
+        self.header_split_y_ratio
+    }
+
+    /// Current stage-space 3D tilt (`menu.inner.list._yrotation`, `15.0°`).
     pub const fn menu_tilt(&self) -> Menu3dTilt {
         self.tilt
     }
@@ -4941,6 +5276,13 @@ impl Bl2PauseMovieDriver {
                 }
                 if self.settle_frames_remaining == 0 {
                     self.finish_intro_tweens(player);
+                    if self.boot_report.has_player_list && state.open {
+                        let _ = self.invoke_raw(
+                            player,
+                            "menu.inner.playerList.setConnectionQuality",
+                            &[AsValue::String(FRONT_END_CONNECTION_QUALITY_GREAT.to_string())],
+                        );
+                    }
                     self.update_3d_tilt(player)?;
                     self.refresh_hit_targets_for_count(player, state.open, state.entry_count())?;
                 }
@@ -4976,6 +5318,7 @@ impl Bl2PauseMovieDriver {
         self.cached_deco_visible = None;
         self.cached_lobby_transparent = false;
         self.cached_motd_hidden = false;
+        self.cached_motd_hash = None;
         self.cached_header_html = None;
         self.cached_tooltip_html = None;
         self.cached_player_list_hash = None;
@@ -5412,8 +5755,50 @@ impl Bl2PauseMovieDriver {
     fn sync_motd_hidden_if_needed(&mut self, player: &mut RuffleMoviePlayer) {
         if self.boot_report.has_motd && !self.cached_motd_hidden {
             let _ = self.set_bool(player, "menu.inner.messageOfTheDay._visible", false);
+            let _ = self.set_bool(player, "menu.inner.messageOfTheDay.inner._visible", false);
             self.cached_motd_hidden = true;
+            self.cached_motd_hash = None;
         }
+    }
+
+    /// Displays Borderlands 2's bottom-left blue ink-splatter Message of the Day panel
+    /// (`menu.inner.messageOfTheDay`) on `FrontEndPage::Main` at frame 15 (`_alpha = 100`) with
+    /// `$WillowBody` embedded fonts (`00b_menu.png`; own-words OpenWillow status content).
+    fn sync_motd_for_front_end(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        state: &FrontEndMenuState,
+    ) {
+        if !self.boot_report.has_motd {
+            return;
+        }
+        if !matches!(state.page, FrontEndPage::Main) {
+            self.sync_motd_hidden_if_needed(player);
+            return;
+        }
+        let header_html = format_motd_header_html(&state.motd_header);
+        let body_html = format_motd_body_html(&state.motd_body);
+        let h = hash_str_slice(&[&header_html, &body_html], &[1]);
+        if !self.cached_motd_hidden && self.cached_motd_hash == Some(h) {
+            return;
+        }
+        let motd = "menu.inner.messageOfTheDay";
+        let _ = self.set_bool(player, &format!("{motd}._visible"), true);
+        let _ = self.invoke_raw(
+            player,
+            &format!("{motd}.gotoAndStop"),
+            &[AsValue::Number(FRONT_END_MOTD_VISIBLE_FRAME)],
+        );
+        let _ = self.set_bool(player, &format!("{motd}.inner._visible"), true);
+        let _ = self.set_number(player, &format!("{motd}.inner._alpha"), 100.0);
+        let hdr_path = format!("{motd}.inner.motdHeader");
+        let _ = self.set_bool(player, &format!("{hdr_path}.embedFonts"), true);
+        let _ = self.set_html_text(player, &hdr_path, &header_html);
+        let body_path = format!("{motd}.inner.motdBody");
+        let _ = self.set_bool(player, &format!("{body_path}.embedFonts"), true);
+        let _ = self.set_html_text(player, &body_path, &body_html);
+        self.cached_motd_hidden = false;
+        self.cached_motd_hash = Some(h);
     }
 
     fn sync_tooltips_if_changed(
@@ -5910,19 +6295,17 @@ impl Bl2PauseMovieDriver {
             }
         }
 
-        // 3. Message of the Day (`menu.inner.messageOfTheDay`): kept hidden in clean-room host.
-        self.sync_motd_hidden_if_needed(player);
+        // 3. Message of the Day (`menu.inner.messageOfTheDay`): shown in bottom-left on Main Menu
+        //    (matching `00b_menu.png`), hidden on sub-pages & Pause Menu.
+        self.sync_motd_for_front_end(player, state);
 
-        // 4. Top-right active character summary + Vault Hunter class & action skill (`playerList`).
+        // 4. Top-right active mission, green 4-bar connection quality, and Vault Hunter roster.
         if self.boot_report.has_player_list {
             self.sync_front_end_player_list(player, state)?;
         }
 
         // 5. Right-aligned 2-line `#A4E8F3` `SIZE="15"` footer tooltips (`menu.inner.tooltips`).
-        //    Keep the authentic 2-line BL2 Main Menu tooltips intact on `FrontEndPage::Main`
-        //    (live-confirmed 2026-12-13 `bl-sdk` probe on `FrontendGFxMovie`) rather than
-        //    overwriting line 2 with a transient class-select `status_hint`.
-        let tip_hint = if matches!(state.page, FrontEndPage::Main) {
+        let tip_hint = if state.page == FrontEndPage::Main {
             None
         } else {
             state.status_hint.as_deref()
@@ -5969,14 +6352,26 @@ impl Bl2PauseMovieDriver {
         let preview = state.podium_preview();
         let display_class = preview.class;
         let header_summary = format_front_end_lobby_header(state);
-        let (_, parsed_level) = parse_pause_player_summary(&state.saved_character_summary);
+        let (parsed_name, parsed_level) = parse_pause_player_summary(&state.saved_character_summary);
         let level = if state.has_saved_session {
             parsed_level.unwrap_or(8)
         } else {
             parsed_level.unwrap_or(1)
         };
-        let player_tag = format!("{} ({})", preview.display_name, preview.class_title);
+        let player_tag = if matches!(state.page, FrontEndPage::SelectCharacter) {
+            format!("{} ({})", preview.display_name, preview.class_title)
+        } else {
+            parsed_name
+                .map(|n| n.trim().to_string())
+                .filter(|n| {
+                    !n.is_empty()
+                        && !n.eq_ignore_ascii_case("Siren - Sanctuary")
+                        && !n.eq_ignore_ascii_case("Maya - Siren")
+                })
+                .unwrap_or_else(|| preview.display_name.to_string())
+        };
         let class_icon = display_class.player_list_class_icon_url();
+        let network_icon = state.network_mode.icon_frame();
         let is_char_select = matches!(state.page, FrontEndPage::SelectCharacter);
         let skill_line = if display_class.playable_in_vertical_slice() {
             format!("Action Skill: {}", preview.action_skill_name)
@@ -5989,6 +6384,7 @@ impl Bl2PauseMovieDriver {
                 &header_summary,
                 &player_tag,
                 class_icon,
+                network_icon,
                 if is_char_select { &skill_line } else { "" },
             ],
             &[u64::from(level), u64::from(is_char_select)],
@@ -6000,10 +6396,11 @@ impl Bl2PauseMovieDriver {
         let pl = "menu.inner.playerList";
         let _ = self.set_bool(player, &format!("{pl}._visible"), true);
         let _ = self.invoke_raw(player, &format!("{pl}.show"), &[]);
+        // Live-confirmed BL2 `00b_menu.png`: restore the green 4-bar signal indicator next to `[1/4]`.
         let _ = self.invoke_raw(
             player,
             &format!("{pl}.setConnectionQuality"),
-            &[AsValue::String("none".to_string())],
+            &[AsValue::String(FRONT_END_CONNECTION_QUALITY_GREAT.to_string())],
         );
         // Live-confirmed BL2 `00b_menu.png`: Front-End `MAIN MENU` displays the exact 4-slot party
         // card (header + active player row with glowing class icon & level + 3 `"Invite friend..."`
@@ -6027,7 +6424,7 @@ impl Bl2PauseMovieDriver {
                 AsValue::Number(0.0),
                 AsValue::Number(0.0),
                 AsValue::String("myParty".to_string()),
-                AsValue::String(DEFAULT_NETWORK_ICON_FRAME.to_string()),
+                AsValue::String(network_icon.to_string()),
                 AsValue::String(header_summary),
                 AsValue::String(format_pause_slot_info(1, 4)),
             ],
@@ -6079,6 +6476,28 @@ impl Bl2PauseMovieDriver {
             }
         }
         let _ = self.invoke_raw(player, &format!("{pl}.endConfigureRows"), &[]);
+        // Live-confirmed BL2 `00b_menu.png`: invoke `setConnectionQuality("great")` AFTER
+        // `endConfigureRows()` so the header row's green 4-bar signal indicator is not reset by
+        // `beginConfigureRows` / `configureHeaderInfoRow`.
+        let _ = self.invoke_raw(
+            player,
+            &format!("{pl}.setConnectionQuality"),
+            &[AsValue::String(FRONT_END_CONNECTION_QUALITY_GREAT.to_string())],
+        );
+        for cq_path in [
+            format!("{pl}.clipEntry0.connectionQuality"),
+            format!("{pl}.clipEntry0.headerInfo.connectionQuality"),
+            format!("{pl}.connectionQuality"),
+        ] {
+            if self.clip_exists(player, &cq_path)? {
+                let _ = self.set_bool(player, &format!("{cq_path}._visible"), true);
+                let _ = self.invoke_raw(
+                    player,
+                    &format!("{cq_path}.gotoAndStop"),
+                    &[AsValue::String(FRONT_END_CONNECTION_QUALITY_GREAT.to_string())],
+                );
+            }
+        }
         self.apply_player_list_row_fonts(player, &player_tag, &prompt_rows)?;
         self.hide_player_list_scroll_arrows(player);
         self.cached_player_list_hash = Some(pl_hash);
@@ -6205,6 +6624,13 @@ impl Bl2PauseMovieDriver {
             let html = format_player_list_gamertag_html(gamertag_text);
             let _ = self.set_html_text(player, &gamertag_path, &html);
         }
+        // Align the gold host crown (`partyLeaderIcon`) cleanly beside the player row instead of
+        // letting its default `(-6.7, -8.95)` offset overlap the top-left header border.
+        let crown_path = format!("{pl}.clipEntry1.playerInfo.partyLeaderIcon");
+        if self.clip_exists(player, &crown_path)? {
+            let _ = self.set_number(player, &format!("{crown_path}._x"), -16.0);
+            let _ = self.set_number(player, &format!("{crown_path}._y"), 5.5);
+        }
         for &(row_idx, prompt_text) in prompt_rows {
             let disp_path = format!("{pl}.clipEntry{row_idx}.messagePrompt.inner.dispText");
             if self.clip_exists(player, &disp_path)? {
@@ -6280,6 +6706,42 @@ impl Bl2PauseMovieDriver {
         } else {
             PAUSE_STAGE_HEIGHT * 0.5
         };
+        let hdr_yrot = if self.boot_report.has_header {
+            self.get_number(player, "menu.inner.menuHeader._yrotation")?
+        } else {
+            f64::NAN
+        };
+        let hdr_deg = if hdr_yrot.is_finite() && hdr_yrot.abs() > 0.01 {
+            hdr_yrot
+        } else {
+            DEFAULT_HEADER_Y_ROTATION_DEG
+        };
+        let hdr_y_local = if self.boot_report.has_header {
+            self.get_number(player, "menu.inner.menuHeader._y")?
+        } else {
+            f64::NAN
+        };
+        let list_y_local = if self.boot_report.has_list {
+            self.get_number(player, "menu.inner.list._y")?
+        } else {
+            f64::NAN
+        };
+        let inner_y_val = if oy.is_finite() { oy } else { 0.0 };
+        let hdr_anchor_y = if menu_y.is_finite() && hdr_y_local.is_finite() {
+            (menu_y + inner_y_val + hdr_y_local).clamp(40.0, PAUSE_STAGE_HEIGHT * 0.30)
+        } else {
+            72.3
+        };
+        if menu_y.is_finite() && list_y_local.is_finite() {
+            // Split right between the bottom of `menuHeader`'s cyan bar and the top of row 0 in
+            // `menu.inner.list` (`menu_y + inner_y + list_y + 5.0 ≈ 85.75` on `720px` stage).
+            let split_px = (menu_y + inner_y_val + list_y_local + 5.0)
+                .clamp(60.0, PAUSE_STAGE_HEIGHT * 0.25);
+            self.header_split_y_ratio = (split_px / PAUSE_STAGE_HEIGHT) as f32;
+        } else {
+            self.header_split_y_ratio = DEFAULT_HEADER_SPLIT_Y_RATIO;
+        }
+        self.header_tilt = Menu3dTilt::from_movie_pose(hdr_deg, x, hdr_anchor_y);
         self.tilt = Menu3dTilt::from_movie_pose(deg, x, y);
         Ok(())
     }
@@ -6465,6 +6927,393 @@ impl Bl2PauseMovieDriver {
         value: f64,
     ) -> Result<(), MovieError> {
         player.set_variable(self.movie, path, AsValue::Number(value))?;
+        self.avm_calls_total += 1;
+        Ok(())
+    }
+
+    fn get_number(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        path: &str,
+    ) -> Result<f64, MovieError> {
+        let val = player.get_variable(self.movie, path)?;
+        self.avm_calls_total += 1;
+        Ok(match val {
+            AsValue::Number(n) => n,
+            _ => f64::NAN,
+        })
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ real UI_Options.Options SWF bundle & driver
+
+/// Converted native Borderlands 2 `UI_Options.Options` SWF movie + shared Scaleform virtual asset
+/// map (`gfxfontlib.swf`, `SharedComponents/ConsoleComponents.swf`,
+/// `SharedWillowComponents/SharedWillowComponents.swf`, and `Options_I1B.tga` textures inlined).
+///
+/// Extracted at runtime from the player's own `Startup.upk` (zero game payloads committed;
+/// AI-assisted (Antigravity / Gemini 4 Neon); `UNVERIFIED` AS2 row-method wiring).
+#[derive(Debug, Clone)]
+pub struct OptionsMenuSwfBundle {
+    pub options_swf: Vec<u8>,
+    pub virtual_assets: BTreeMap<String, Vec<u8>>,
+}
+
+/// Extracts and converts Borderlands 2's real `UI_Options.Options` Scaleform movie from
+/// `Startup.upk` inside `cooked_dir`, reusing shared font/component virtual assets when provided
+/// (or extracting them cleanly from `Startup.upk` + `WillowGame.upk` via `prepare_pause_menu_swf_bundle`).
+pub fn prepare_options_swf_bundle(
+    cooked_dir: &Path,
+    shared_virtual_assets: Option<&BTreeMap<String, Vec<u8>>>,
+) -> Result<OptionsMenuSwfBundle, String> {
+    let startup_path = ow_core::install::resolve_or_join(cooked_dir, "Startup.upk")
+        .map_err(|e| format!("resolving Startup.upk for UI_Options.Options: {e}"))?;
+    let startup = Package::load(&startup_path)
+        .map_err(|e| format!("loading Startup.upk for UI_Options.Options: {e}"))?;
+    let exp_idx = ow_assets::swf_movie::find_swf_movie(&startup, "UI_Options.Options")
+        .map_err(|e| format!("searching Startup.upk for UI_Options.Options: {e}"))?
+        .ok_or_else(|| "UI_Options.Options SwfMovie export not found in Startup.upk".to_string())?;
+    let extracted = ow_assets::swf_movie::extract_swf_movie_cached(&startup, exp_idx)
+        .map_err(|e| format!("extracting UI_Options.Options payload: {e}"))?;
+    let textures = ow_assets::swf_movie::extract_swf_movie_textures(&startup, &extracted, cooked_dir)
+        .map_err(|e| format!("extracting UI_Options.Options textures: {e}"))?;
+
+    let mut virtual_assets = match shared_virtual_assets {
+        Some(existing) => existing.clone(),
+        None => {
+            if let Some(game_root) = cooked_dir.parent().and_then(|p| p.parent()) {
+                ow_assets::swf_movie::prepare_pause_menu_swf_bundle(game_root)
+                    .map(|b| b.virtual_assets)
+                    .unwrap_or_default()
+            } else {
+                BTreeMap::new()
+            }
+        }
+    };
+    if let Some(fonts) = virtual_assets.get("gfxfontlib.swf").cloned() {
+        virtual_assets
+            .entry("UI_Options/gfxfontlib.swf".to_string())
+            .or_insert(fonts);
+    }
+
+    let opts = ow_assets::swf_movie::ConvertOptions {
+        textures: &textures,
+        localization: None,
+        font_libraries: None,
+    };
+    let converted = ow_assets::swf_movie::convert_gfx_to_swf(&extracted.raw_data, &opts)
+        .map_err(|e| format!("converting UI_Options.Options GFX->SWF: {e}"))?;
+
+    Ok(OptionsMenuSwfBundle {
+        options_swf: converted.bytes,
+        virtual_assets,
+    })
+}
+
+/// Stateful diff-pushing Scaleform driver for Borderlands 2's native `UI_Options.Options` movie
+/// running inside [`RuffleMoviePlayer`] (`menu.header.headerText`, `menu.list`, `menu.optionsHints`,
+/// `menu.tooltips`, `menu.pauseMenuDeco`; `UNVERIFIED` host AS2 wiring; AI-assisted (Antigravity /
+/// Gemini 4 Neon)).
+pub struct Bl2OptionsMovieDriver {
+    movie: MovieHandle,
+    booted: bool,
+    has_menu: bool,
+    has_header: bool,
+    has_list: bool,
+    has_tooltips: bool,
+    has_hints: bool,
+    has_pause_deco: bool,
+    last_state_hash: Option<u64>,
+    last_row_labels: Vec<String>,
+    last_selected: Option<usize>,
+    entry_hit_rects: Vec<[f32; 4]>,
+    settle_frames_remaining: u8,
+    last_frames_stepped: u64,
+    avm_calls_total: u64,
+}
+
+impl Bl2OptionsMovieDriver {
+    pub fn new(movie: MovieHandle) -> Self {
+        Self {
+            movie,
+            booted: false,
+            has_menu: false,
+            has_header: false,
+            has_list: false,
+            has_tooltips: false,
+            has_hints: false,
+            has_pause_deco: false,
+            last_state_hash: None,
+            last_row_labels: Vec::new(),
+            last_selected: None,
+            entry_hit_rects: Vec::new(),
+            settle_frames_remaining: 0,
+            last_frames_stepped: 0,
+            avm_calls_total: 0,
+        }
+    }
+
+    pub const fn movie(&self) -> MovieHandle {
+        self.movie
+    }
+
+    pub const fn is_booted(&self) -> bool {
+        self.booted
+    }
+
+    pub const fn needs_settle_frames(&self) -> bool {
+        !self.booted || self.settle_frames_remaining > 0
+    }
+
+    pub fn boot(&mut self, player: &mut RuffleMoviePlayer) -> Result<(), MovieError> {
+        if self.booted {
+            return Ok(());
+        }
+        let mut loaded_ok = false;
+        for _ in 0..PAUSE_PREWARM_FRAMES {
+            let total = self.get_number(player, "_totalframes")?;
+            let loaded = self.get_number(player, "_framesloaded")?;
+            if total.is_finite() && total > 0.0 && loaded.is_finite() && loaded >= total {
+                loaded_ok = true;
+                break;
+            }
+            let _ = player.advance(self.movie, 1.0 / 24.0)?;
+        }
+        if !loaded_ok {
+            return Err(MovieError::Backend(
+                "UI_Options.Options did not finish loading frames within boot budget".to_string(),
+            ));
+        }
+        let total = self.get_number(player, "_totalframes")?;
+        if total.is_finite() && total > 1.0 {
+            let target = total.round().min(7.0);
+            let _ = self.invoke_raw(player, "gotoAndStop", &[AsValue::Number(target)]);
+            let _ = player.advance(self.movie, 1.0 / 24.0)?;
+        }
+        self.has_menu = self.clip_exists(player, "menu")?;
+        self.has_header = self.has_menu && self.clip_exists(player, "menu.header.headerText")?;
+        self.has_list = self.has_menu && self.clip_exists(player, "menu.list")?;
+        self.has_tooltips = self.has_menu && self.clip_exists(player, "menu.tooltips")?;
+        self.has_hints = self.has_menu && self.clip_exists(player, "menu.optionsHints")?;
+        self.has_pause_deco = self.has_menu && self.clip_exists(player, "menu.pauseMenuDeco")?;
+        if self.has_pause_deco {
+            // Keep `menu.pauseMenuDeco` hidden on live Front-End `Menumap` so the narrow 1080 px
+            // dark backing box never clips on 16:9 viewports (`02_menumap_options_open.png`).
+            let _ = self.set_bool(player, "menu.pauseMenuDeco._visible", false);
+        }
+        self.booted = true;
+        self.settle_frames_remaining = PAUSE_SETTLE_FRAMES;
+        self.last_frames_stepped = player.frames_stepped(self.movie).unwrap_or(0);
+        Ok(())
+    }
+
+    pub fn sync_options(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        options_menu: &OptionsMenuState,
+    ) -> Result<bool, MovieError> {
+        if !self.booted {
+            self.boot(player)?;
+        }
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        hash_options_menu_state(&mut h, options_menu);
+        let state_changed = self.last_state_hash != Some(h);
+        if !state_changed && self.settle_frames_remaining == 0 {
+            return Ok(false);
+        }
+        let stepped = player
+            .frames_stepped(self.movie)
+            .unwrap_or(self.last_frames_stepped);
+        let frame_advanced = stepped != self.last_frames_stepped;
+        self.last_frames_stepped = stepped;
+
+        let rows = options_menu.rows();
+        let labels = options_menu.row_labels();
+        let selected = options_menu.selected.min(rows.len().saturating_sub(1));
+
+        if !state_changed {
+            if frame_advanced {
+                self.settle_frames_remaining = self.settle_frames_remaining.saturating_sub(1);
+                if self.has_list && !rows.is_empty() {
+                    let _ = self.set_number(player, "menu.list.focused", 1.0);
+                    let _ = self.set_bool(player, "menu.list.displayFocus", true);
+                    let _ = self.set_number(player, "menu.list.selectedIndex", selected as f64);
+                }
+            }
+            return Ok(false);
+        }
+
+        if self.has_menu {
+            let _ = self.set_bool(player, "menu._visible", true);
+        }
+        if self.has_pause_deco {
+            // Keep `menu.pauseMenuDeco` hidden on live Front-End `Menumap` so the narrow 1080 px
+            // dark backing box never clips on 16:9 viewports (`02_menumap_options_open.png`).
+            let _ = self.set_bool(player, "menu.pauseMenuDeco._visible", false);
+        }
+        if self.has_header {
+            let header_html = format!(
+                "<p align=\"left\"><font face=\"{MENU_HEADER_FONT}\" size=\"{MENU_HEADER_SIZE}\" color=\"{MENU_HEADER_COLOR}\">{}</font></p>",
+                escape_flash_html(options_menu.header_title()),
+            );
+            let _ = self.set_bool(player, "menu.header.headerText.embedFonts", true);
+            let _ = self.set_html_text(player, "menu.header.headerText", &header_html);
+        }
+
+        if self.has_list {
+            let rebuilt = self.last_row_labels != labels;
+            if rebuilt {
+                let _ = self.invoke_raw(player, "menu.list.ClearListItems", &[]);
+                for label in &labels {
+                    let _ = self.invoke_raw(
+                        player,
+                        "menu.list.AddListItem",
+                        &[
+                            AsValue::String(label.clone()),
+                            AsValue::Bool(false),
+                            AsValue::Bool(false),
+                        ],
+                    );
+                }
+                let _ = self.invoke_raw(player, "menu.list.CommitListItems", &[]);
+                let _ = self.invoke_raw(player, "menu.list.validateNow", &[]);
+                let _ = self.invoke_raw(player, "menu.list.FocusFirstAvailableListItem", &[]);
+                self.last_row_labels = labels;
+                self.last_selected = None;
+            }
+            if !rows.is_empty() && (rebuilt || self.last_selected != Some(selected)) {
+                let _ = self.set_number(player, "menu.list.focused", 1.0);
+                let _ = self.set_bool(player, "menu.list.displayFocus", true);
+                let _ = self.set_number(player, "menu.list.selectedIndex", selected as f64);
+                let _ = self.invoke_raw(player, "menu.list.changeFocus", &[]);
+                self.last_selected = Some(selected);
+            }
+        }
+
+        if self.has_hints {
+            let hint_html = format!(
+                "<p align=\"left\"><font face=\"$WillowBody\" size=\"15\" color=\"#E6F2FA\">{}</font></p>",
+                escape_flash_html(options_menu.selected_subtitle()),
+            );
+            let _ = self.set_bool(player, "menu.optionsHints._visible", true);
+            let _ = self.set_bool(player, "menu.optionsHints.embedFonts", true);
+            let _ = self.set_html_text(player, "menu.optionsHints", &hint_html);
+        }
+
+        if self.has_tooltips {
+            let tip_html = options_menu.tooltip_html();
+            let _ = self.set_bool(player, "menu.tooltips.embedFonts", true);
+            let _ = self.set_html_text(player, "menu.tooltips", &tip_html);
+        }
+
+        self.entry_hit_rects.clear();
+        for idx in 0..rows.len() {
+            self.entry_hit_rects.push(fallback_row_rect(idx, rows.len()));
+        }
+
+        self.last_state_hash = Some(h);
+        self.settle_frames_remaining = PAUSE_SETTLE_FRAMES;
+        Ok(true)
+    }
+
+    pub fn hover_at(
+        &self,
+        norm_x: f32,
+        norm_y: f32,
+        options_menu: &mut OptionsMenuState,
+    ) -> Option<usize> {
+        if !norm_x.is_finite() || !norm_y.is_finite() {
+            return None;
+        }
+        let sx = norm_x * (PAUSE_STAGE_WIDTH as f32);
+        let sy = norm_y * (PAUSE_STAGE_HEIGHT as f32);
+        let count = options_menu.row_count().min(self.entry_hit_rects.len());
+        for (idx, rect) in self.entry_hit_rects.iter().take(count).enumerate() {
+            if point_in_rect(sx, sy, *rect) {
+                return options_menu.hover_row(idx);
+            }
+        }
+        None
+    }
+
+    pub fn click_at(
+        &self,
+        norm_x: f32,
+        norm_y: f32,
+        options_menu: &mut OptionsMenuState,
+    ) -> Option<OptionsMenuAction> {
+        if !norm_x.is_finite() || !norm_y.is_finite() {
+            return None;
+        }
+        let sx = norm_x * (PAUSE_STAGE_WIDTH as f32);
+        let sy = norm_y * (PAUSE_STAGE_HEIGHT as f32);
+        let count = options_menu.row_count().min(self.entry_hit_rects.len());
+        for (idx, rect) in self.entry_hit_rects.iter().take(count).enumerate() {
+            if point_in_rect(sx, sy, *rect) {
+                let w = (rect[2] - rect[0]).max(1.0);
+                let ratio = ((sx - rect[0]) / w).clamp(0.0, 1.0);
+                return options_menu.click_row(idx, ratio);
+            }
+        }
+        None
+    }
+
+    fn clip_exists(&mut self, player: &mut RuffleMoviePlayer, path: &str) -> Result<bool, MovieError> {
+        let name = player.get_variable(self.movie, &format!("{path}._name"))?;
+        self.avm_calls_total += 1;
+        if matches!(name, AsValue::String(ref s) if !s.is_empty()) {
+            return Ok(true);
+        }
+        let x = player.get_variable(self.movie, &format!("{path}._x"))?;
+        self.avm_calls_total += 1;
+        Ok(matches!(x, AsValue::Number(n) if n.is_finite()))
+    }
+
+    fn invoke_raw(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        path: &str,
+        args: &[AsValue],
+    ) -> Result<AsValue, MovieError> {
+        self.avm_calls_total += 1;
+        player.invoke(self.movie, path, args)
+    }
+
+    fn set_bool(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        path: &str,
+        value: bool,
+    ) -> Result<(), MovieError> {
+        player.set_variable(self.movie, path, AsValue::Bool(value))?;
+        self.avm_calls_total += 1;
+        Ok(())
+    }
+
+    fn set_number(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        path: &str,
+        value: f64,
+    ) -> Result<(), MovieError> {
+        player.set_variable(self.movie, path, AsValue::Number(value))?;
+        self.avm_calls_total += 1;
+        Ok(())
+    }
+
+    fn set_html_text(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        path: &str,
+        html: &str,
+    ) -> Result<(), MovieError> {
+        let _ = player.set_variable(self.movie, &format!("{path}.html"), AsValue::Bool(true));
+        self.avm_calls_total += 1;
+        player.set_variable(
+            self.movie,
+            &format!("{path}.htmlText"),
+            AsValue::String(html.to_string()),
+        )?;
         self.avm_calls_total += 1;
         Ok(())
     }
@@ -7318,42 +8167,31 @@ mod tests {
             vec![
                 "CONTINUE",
                 "NEW GAME",
+                "MATCHMAKING",
+                "NETWORK OPTIONS",
+                "SOCIAL",
                 "SELECT CHARACTER",
                 "OPTIONS",
+                "EXTRAS",
+                "MODS",
                 "QUIT",
             ]
         );
-        // Selecting NEW GAME opens the New Game character-selection sub-page first (matching BL2),
-        // and confirming a Vault Hunter on that sub-page emits StartNewGame { class }.
-        assert_eq!(
-            no_save.activate_selected(),
-            Some(FrontEndMenuAction::OpenNewGame)
-        );
-        assert_eq!(no_save.page, FrontEndPage::SelectCharacter);
-        assert!(no_save.new_game_select);
-        assert_eq!(no_save.header_title(), "NEW GAME");
+        // Selecting NEW GAME directly emits StartNewGame { class } (zero fake TitleMenusClik char-select page!).
         assert_eq!(
             no_save.activate_selected(),
             Some(FrontEndMenuAction::StartNewGame {
                 class: VaultHunterClass::Siren,
             })
         );
-        assert!(!no_save.new_game_select);
-
-        // Re-open New Game and verify Escape returns cleanly to Main on NEW GAME (index 1).
-        no_save.page = FrontEndPage::Main;
-        no_save.selected_index = 1;
-        assert_eq!(no_save.activate_selected(), Some(FrontEndMenuAction::OpenNewGame));
-        assert_eq!(no_save.back(), Some(FrontEndMenuAction::BackToMain));
         assert_eq!(no_save.page, FrontEndPage::Main);
-        assert_eq!(no_save.selected_index, 1);
         assert!(!no_save.new_game_select);
 
-        // Wrapping up from NewGame (1) skips disabled Continue (0) and lands on Quit (4).
+        // Wrapping up from NewGame (1) skips disabled Continue (0) and lands on Quit (9).
         no_save.move_selection(-1);
-        assert_eq!(no_save.selected_index, 4);
+        assert_eq!(no_save.selected_index, 9);
         assert_eq!(no_save.activate_selected(), Some(FrontEndMenuAction::Quit));
-        // Wrapping down from Quit (4) skips disabled Continue (0) and lands on NewGame (1).
+        // Wrapping down from Quit (9) skips disabled Continue (0) and lands on NewGame (1).
         no_save.move_selection(1);
         assert_eq!(no_save.selected_index, 1);
         // Forcing index 0 while disabled cannot activate Continue.
@@ -7371,9 +8209,9 @@ mod tests {
             Some(FrontEndMenuAction::ContinueSession { save_slot: 1 })
         );
 
-        // Open Select Character and traverse all 6 VaultHunterClass variants.
-        with_save.move_selection(2);
-        assert_eq!(with_save.selected_index, 2);
+        // Open Select Character (index 5) and traverse all 6 VaultHunterClass variants.
+        with_save.move_selection(5);
+        assert_eq!(with_save.selected_index, 5);
         assert_eq!(
             with_save.activate_selected(),
             Some(FrontEndMenuAction::OpenSelectCharacter)
@@ -7455,36 +8293,25 @@ mod tests {
             })
         );
 
-        // Back from SelectCharacter returns to Main on index 2 (`SELECT CHARACTER`).
+        // Back from SelectCharacter returns to Main on index 5 (`SELECT CHARACTER`).
         assert_eq!(with_save.back(), Some(FrontEndMenuAction::BackToMain));
         assert_eq!(with_save.page, FrontEndPage::Main);
-        assert_eq!(with_save.selected_index, 2);
+        assert_eq!(with_save.selected_index, 5);
 
-        // Open Options and toggle FastWarp respawn on and off, then return via Back.
+        // Open Options (index 6) and verify real multi-category Options rows (not the 2-row stub!).
         with_save.move_selection(1);
         assert_eq!(
             with_save.activate_selected(),
             Some(FrontEndMenuAction::OpenOptions)
         );
         assert_eq!(with_save.page, FrontEndPage::Options);
-        assert!(!with_save.fast_warp_respawn);
-        assert_eq!(with_save.entries()[0], "FAST WARP RESPAWN: OFF");
-        assert_eq!(
-            with_save.activate_selected(),
-            Some(FrontEndMenuAction::ToggleFastWarpRespawn)
-        );
-        assert!(with_save.fast_warp_respawn);
-        assert_eq!(with_save.entries()[0], "FAST WARP RESPAWN: ON");
-        assert_eq!(
-            with_save.activate_selected(),
-            Some(FrontEndMenuAction::ToggleFastWarpRespawn)
-        );
-        assert!(!with_save.fast_warp_respawn);
-        // Selecting BACK row returns to Main on index 3 (`OPTIONS`).
-        with_save.move_selection(1);
+        assert!(with_save.entries().len() >= 6);
+        assert!(!with_save.entries()[0].contains("FAST WARP RESPAWN"));
+        // Selecting BACK row returns to Main on index 6 (`OPTIONS`).
+        with_save.selected_index = with_save.entry_count() - 1;
         assert_eq!(with_save.activate_selected(), Some(FrontEndMenuAction::BackToMain));
         assert_eq!(with_save.page, FrontEndPage::Main);
-        assert_eq!(with_save.selected_index, 3);
+        assert_eq!(with_save.selected_index, 6);
     }
 
     #[test]
@@ -7549,11 +8376,11 @@ mod tests {
         }
         assert_eq!(
             player.get_variable(handle, "rec_pl_mission").unwrap(),
-            AsValue::String("LV 1 Synth Runner".to_string())
+            AsValue::String("Borderlands 2".to_string())
         );
         assert_eq!(
             player.get_variable(handle, "rec_pl_name").unwrap(),
-            AsValue::String("Maya (Siren)".to_string())
+            AsValue::String("Synth Runner".to_string())
         );
         assert_eq!(
             player.get_variable(handle, "rec_pl_class_icon").unwrap(),
@@ -7581,7 +8408,7 @@ mod tests {
         {
             AsValue::String(s) => {
                 assert!(s.contains("face=\"$WillowBody\""), "got {s}");
-                assert!(s.contains("Maya (Siren)"), "got {s}");
+                assert!(s.contains("Synth Runner"), "got {s}");
             }
             other => panic!("expected Front-End gamertag htmlText, got {other:?}"),
         }
@@ -7630,24 +8457,25 @@ mod tests {
         );
 
         // 2. Mouse hover & click hit-testing reusing list bounds.
+        let rects = driver.entry_hit_rects().to_vec();
+        assert_eq!(rects.len(), FrontEndMenuEntry::ALL.len());
         let row_center = |idx: usize| -> (f32, f32) {
-            let cx = (0.5 * (FALLBACK_LIST_X0 + FALLBACK_LIST_X1)) / (PAUSE_STAGE_WIDTH as f32);
-            let cy = (FALLBACK_LIST_Y0
-                + (idx as f32) * FALLBACK_LIST_ROW_PITCH
-                + 0.5 * FALLBACK_LIST_ROW_HEIGHT)
-                / (PAUSE_STAGE_HEIGHT as f32);
-            (cx, cy)
+            let r = rects[idx];
+            (
+                (0.5 * (r[0] + r[2])) / (PAUSE_STAGE_WIDTH as f32),
+                (0.5 * (r[1] + r[3])) / (PAUSE_STAGE_HEIGHT as f32),
+            )
         };
         // Row 0 (`CONTINUE`) is disabled when !has_saved_session.
         let (x0, y0) = row_center(0);
         assert_eq!(driver.front_end_hover_at(x0, y0, &mut fe), None);
         assert_eq!(driver.front_end_click_at(x0, y0, &mut fe), None);
-        // Hover & click Row 2 (`SELECT CHARACTER`) -> transitions to SelectCharacter page.
-        let (x2, y2) = row_center(2);
-        assert_eq!(driver.front_end_hover_at(x2, y2, &mut fe), Some(2));
-        assert_eq!(fe.selected_index, 2);
+        // Hover & click Row 5 (`SELECT CHARACTER`) -> transitions to SelectCharacter page.
+        let (x5, y5) = row_center(5);
+        assert_eq!(driver.front_end_hover_at(x5, y5, &mut fe), Some(5));
+        assert_eq!(fe.selected_index, 5);
         assert_eq!(
-            driver.front_end_click_at(x2, y2, &mut fe),
+            driver.front_end_click_at(x5, y5, &mut fe),
             Some(FrontEndMenuAction::OpenSelectCharacter)
         );
         assert_eq!(fe.page, FrontEndPage::SelectCharacter);
@@ -7765,7 +8593,7 @@ mod tests {
             AsValue::Bool(false)
         );
         assert!(driver.entry_hit_rects().is_empty());
-        assert_eq!(driver.front_end_click_at(x2, y2, &mut fe), None);
+        assert_eq!(driver.front_end_click_at(x5, y5, &mut fe), None);
     }
 
     #[test]
@@ -7945,8 +8773,8 @@ mod tests {
         let mut fe = FrontEndMenuState::new(true);
         assert_eq!(fe.podium_preview(), VaultHunterClass::Siren.podium_preview());
 
-        // Enter Select Character and cycle through all 6 classes.
-        fe.move_selection(2);
+        // Enter Select Character (index 5) and cycle through all 6 classes.
+        fe.move_selection(5);
         assert_eq!(
             fe.activate_selected(),
             Some(FrontEndMenuAction::OpenSelectCharacter)
@@ -8035,8 +8863,9 @@ mod tests {
             "Front-End mode must hide lobbyMenuDeco.logo containing opaque black Shape 77"
         );
 
-        // Open Select Character and verify all 6 classes update the top-right lobby header & player row.
-        fe.move_selection(2);
+        // Open Select Character (index 5) and verify all 6 classes update the player row while
+        // keeping the authentic active mission header on the top-right Party Card.
+        fe.move_selection(5);
         assert_eq!(
             fe.activate_selected(),
             Some(FrontEndMenuAction::OpenSelectCharacter)
@@ -8056,7 +8885,7 @@ mod tests {
             assert_eq!(
                 player.get_variable(handle, "rec_pl_mission").unwrap(),
                 AsValue::String(hdr.to_string()),
-                "top-right lobby header must update to {hdr}"
+                "top-right lobby header must update to {hdr} on SelectCharacter"
             );
             assert_eq!(
                 player.get_variable(handle, "rec_pl_name").unwrap(),
@@ -8065,7 +8894,7 @@ mod tests {
             fe.move_selection(1);
         }
 
-        // Confirm Zer0 (index 3) and return to Main: lobby header retains "Zer0 - Assassin".
+        // Confirm Zer0 (index 3) and return to Main: player row retains "Zer0 (Assassin)".
         fe.selected_index = 3;
         assert_eq!(
             fe.activate_selected(),
@@ -8079,11 +8908,11 @@ mod tests {
             .expect("sync Main after selecting Zer0");
         assert_eq!(
             player.get_variable(handle, "rec_pl_mission").unwrap(),
-            AsValue::String("Zer0 - Assassin".to_string())
+            AsValue::String("Windshear Waste".to_string())
         );
         assert_eq!(
             player.get_variable(handle, "rec_pl_name").unwrap(),
-            AsValue::String("Zer0 (Assassin)".to_string())
+            AsValue::String("Zer0".to_string())
         );
     }
 
@@ -9972,7 +10801,7 @@ mod tests {
         let mut fe = FrontEndMenuState::new(false);
         assert_eq!(fe.selected_index, 1);
         assert_eq!(navigate_front_end_state(&mut fe, PauseNavInput::Up), None);
-        assert_eq!(fe.selected_index, 4);
+        assert_eq!(fe.selected_index, 9);
         assert_eq!(navigate_front_end_state(&mut fe, PauseNavInput::Down), None);
         assert_eq!(fe.selected_index, 1);
         assert_eq!(
@@ -10825,10 +11654,9 @@ mod tests {
             "closed Pause menu must issue 0 idle AVM1 calls"
         );
 
-        // Front-End `new_game_select` toggle updates header from SELECT CHARACTER -> NEW GAME cleanly.
+        // Switching Front-End page from SELECT CHARACTER -> NETWORK OPTIONS updates header cleanly.
         let mut fe = FrontEndMenuState::new(true);
         fe.page = FrontEndPage::SelectCharacter;
-        fe.new_game_select = false;
         driver.sync_front_end(&mut player, &fe).unwrap();
         match player
             .get_variable(handle, "menu.inner.menuHeader.menuHeaderText.htmlText")
@@ -10845,14 +11673,14 @@ mod tests {
         driver.sync_front_end(&mut player, &fe).unwrap();
         assert_eq!(driver.avm_calls_total(), fe_idle);
 
-        fe.new_game_select = true;
+        fe.page = FrontEndPage::NetworkOptions;
         driver.sync_front_end(&mut player, &fe).unwrap();
         match player
             .get_variable(handle, "menu.inner.menuHeader.menuHeaderText.htmlText")
             .unwrap()
         {
-            AsValue::String(s) => assert!(s.contains(">NEW GAME<"), "got {s}"),
-            other => panic!("expected NEW GAME header after new_game_select flip, got {other:?}"),
+            AsValue::String(s) => assert!(s.contains(">NETWORK OPTIONS<"), "got {s}"),
+            other => panic!("expected NETWORK OPTIONS header, got {other:?}"),
         }
     }
 }

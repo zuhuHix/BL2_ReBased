@@ -2503,16 +2503,64 @@ impl PlayWorld {
                 }
             }
             FrontEndMenuAction::OpenNewGame => {
-                self.front_end_menu.page = FrontEndPage::SelectCharacter;
-                self.front_end_menu.new_game_select = true;
-                self.front_end_menu.selected_index = VaultHunterClass::ALL
+                let class = self.front_end_menu.selected_class;
+                self.execute_front_end_action(FrontEndMenuAction::StartNewGame { class });
+            }
+            FrontEndMenuAction::OpenMatchmaking => {
+                self.front_end_menu.status_hint = Some(format!(
+                    "Matchmaking unavailable ({} mode)",
+                    self.front_end_menu.network_mode.label()
+                ));
+            }
+            FrontEndMenuAction::OpenNetworkOptions => {
+                self.front_end_menu.page = FrontEndPage::NetworkOptions;
+                self.front_end_menu.selected_index = crate::pause_movie::PauseNetworkMode::ALL
                     .iter()
-                    .position(|c| *c == self.front_end_menu.selected_class)
+                    .position(|m| *m == self.front_end_menu.network_mode)
                     .unwrap_or(0);
+                self.front_end_menu.status_hint = Some(format!(
+                    "Network Mode: {}",
+                    self.front_end_menu.network_mode.label()
+                ));
+            }
+            FrontEndMenuAction::CycleNetworkMode => {
+                let next = self.front_end_menu.cycle_network_mode();
+                self.pause_menu.network_icon = Some(next.icon_frame().to_string());
+            }
+            FrontEndMenuAction::SetNetworkMode { mode } => {
+                self.front_end_menu.network_mode = mode;
+                self.pause_menu.network_icon = Some(mode.icon_frame().to_string());
+                self.front_end_menu.status_hint = Some(format!("Network Mode: {}", mode.label()));
+            }
+            FrontEndMenuAction::OpenSocial => {
                 self.front_end_menu.status_hint =
-                    Some("Select a Vault Hunter to start a New Game".to_string());
+                    Some("Social / SHiFT services unavailable offline".to_string());
+            }
+            FrontEndMenuAction::OpenExtras => {
+                self.front_end_menu.page = FrontEndPage::Extras;
+                self.front_end_menu.selected_index = 0;
+                self.front_end_menu.status_hint = Some("OpenWillow Engine — Offline Extras".to_string());
+            }
+            FrontEndMenuAction::OpenMods => {
+                self.front_end_menu.page = FrontEndPage::Mods;
+                self.front_end_menu.selected_index = 0;
+                let count = self.front_end_menu.loaded_mods_count;
+                self.front_end_menu.status_hint = Some(if count == 0 {
+                    "No mods loaded (mod_sdk ready)".to_string()
+                } else {
+                    format!("{count} active mod(s) loaded via mod_sdk")
+                });
             }
             FrontEndMenuAction::StartNewGame { class } => {
+                // Guarantee `outgoing_front_end.selected_index == NewGame.index()` whenever
+                // `StartNewGame` is triggered from `FrontEndPage::Main` (including mouse click,
+                // bridge action, or script while `has_saved_session && selected_index == 0`) so
+                // `CHARSELECT-EXACT-1::is_fresh_new_game_opening_transition` always distinguishes
+                // `NEW GAME` from `CONTINUE` cleanly.
+                if self.front_end_menu.page == FrontEndPage::Main {
+                    self.front_end_menu.selected_index =
+                        crate::pause_movie::FrontEndMenuEntry::NewGame.index();
+                }
                 self.front_end_menu.new_game_select = false;
                 self.pending_continue_save = None;
                 self.select_vault_hunter(class);
@@ -2610,6 +2658,7 @@ impl PlayWorld {
                 self.front_end_menu.page = FrontEndPage::Options;
                 self.front_end_menu.new_game_select = false;
                 self.front_end_menu.selected_index = 0;
+                self.pause_options_menu.set_options(self.user_options);
             }
             FrontEndMenuAction::ToggleFastWarpRespawn => {
                 let new_mode = self.host_down.toggle_speed_mode();
@@ -2633,6 +2682,46 @@ impl PlayWorld {
                 self.quit_requested = true;
             }
         }
+    }
+
+    /// Applies an existing saved character selected inside Track 1's real
+    /// `UI_Lobby_LoadCharacter.LoadCharacter` SWF (`[C] Select Character`), updating the active
+    /// Vault Hunter podium, Continue save slot, and top-right Party Card cleanly before returning
+    /// to `FrontEndPage::Main`.
+    pub(super) fn apply_loaded_character_entry(
+        &mut self,
+        entry: crate::load_character_movie::LoadCharacterEntry,
+    ) {
+        use crate::load_character_movie::LoadCharacterEntryKind;
+        match entry.kind {
+            LoadCharacterEntryKind::CreateNew { class } => {
+                self.execute_front_end_action(FrontEndMenuAction::StartNewGame { class });
+                return;
+            }
+            LoadCharacterEntryKind::SavedOwsv { slot, save, .. } => {
+                let slot_id = slot.unwrap_or(self.front_end_menu.saved_slot_id.max(1));
+                self.front_end_menu.saved_slot_id = slot_id;
+                self.pending_continue_save = Some(*save);
+            }
+            LoadCharacterEntryKind::SavedBl2 { path, .. } => {
+                if let Ok((imported, _summary)) = ow_save::bl2_sav::import_bl2_sav_file(&path) {
+                    self.pending_continue_save = Some(imported);
+                }
+            }
+        }
+        self.select_vault_hunter(entry.class);
+        self.front_end_menu.has_saved_session = true;
+        self.front_end_menu.selected_class = entry.class;
+        self.front_end_menu.saved_character_summary =
+            format!("LV {} {}", entry.level.max(1), entry.character_name);
+        if !entry.active_mission.trim().is_empty() {
+            self.front_end_menu.active_mission_name = entry.active_mission;
+        }
+        self.pause_menu.class_icon = Some(entry.class.player_list_class_icon_url().to_string());
+        self.front_end_menu.page = FrontEndPage::Main;
+        self.front_end_menu.selected_index =
+            crate::pause_movie::FrontEndMenuEntry::Continue.index();
+        self.front_end_menu.status_hint = None;
     }
 
     /// Executes one vendor buy/sell confirmation (including Crazy Earl's Black Market Eridium SDU
