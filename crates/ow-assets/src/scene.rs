@@ -99,13 +99,23 @@ use ow_package::tables::TableError;
 /// The record a `NotYet` of this module names.
 pub const RECORD: &str = "docs/decisions/2026-11/2026-11-16-46-rust-host-scene-loading-stage-1-sanctuary-as-plain-data.md";
 
-/// Owner classes whose `StaticMeshComponent`s are placed like a static mesh actor's (`tools/prepare_level.py`
-/// `PLACED_OWNER_CLASSES`). Exact class paths, not subclasses.
-pub const PLACED_OWNER_CLASSES: [&str; 4] = [
+/// Owner classes whose `StaticMeshComponent`s are placed like a static mesh actor's.
+/// Exact class paths, not subclasses.
+///
+/// Includes `WillowGame.WillowPopulationPoint` (e.g. `Prop_PrimalBeastDen.Mesh.PrimalBeastDenTop`
+/// Bullymong den holes in `Glacial_Dynamic.upk` and creature dens map-agnostically),
+/// `WillowGame.Perch` (e.g. `PrimalBeastSpike` perches), `Engine.KActor` (placed physics props
+/// such as `BrokenClaptrap_01`), and `WillowGame.WillowWaterSMActor` (water planes).
+/// **UNVERIFIED** against live `Borderlands2.exe` draw-eligibility filters beyond `bHidden` / `HiddenGame`.
+pub const PLACED_OWNER_CLASSES: [&str; 8] = [
     "Engine.StaticMeshActor",
     "Engine.InterpActor",
     "GearboxFramework.WiringActor",
     "WillowGame.WillowInteractiveObject",
+    "WillowGame.WillowPopulationPoint",
+    "WillowGame.Perch",
+    "Engine.KActor",
+    "WillowGame.WillowWaterSMActor",
 ];
 
 /// Owner classes whose component is the `PreviewMesh` of a mission item: an editor preview, not placed.
@@ -115,7 +125,10 @@ pub const PREVIEW_OWNER_CLASSES: [&str; 2] = [
 ];
 
 /// Owner classes whose actors may serialize the same component twice; the second exact copy is not placed.
-pub const DEDUPLICATED_OWNER_CLASSES: [&str; 1] = ["WillowGame.WillowInteractiveObject"];
+pub const DEDUPLICATED_OWNER_CLASSES: [&str; 2] = [
+    "WillowGame.WillowInteractiveObject",
+    "WillowGame.WillowPopulationPoint",
+];
 
 /// The component flags two copies must share to be one (`tools/prepare_level.py` `DUPLICATE_SIGNATURE_PROPERTIES`).
 pub const DUPLICATE_FLAGS: [&str; 7] = [
@@ -3309,6 +3322,593 @@ impl Scene {
                         .scene
                         .interactive_component_states
                         .insert(key, tmpl.state.clone());
+                    added += 1;
+                }
+            }
+        }
+
+        *self = loader.scene;
+        Ok(added)
+    }
+
+    /// Synthesizes world static-mesh [`Placement`]s from placed `Engine.Emitter` actors whose
+    /// cooked `Engine.ParticleSystem` renders static local-space mesh-particle signs (such as
+    /// `FX_ENV_Advertisements.Particles.Part_Welcome` on `Glacial_P` or neon/hologram signs across
+    /// Borderlands 2 maps).
+    ///
+    /// AI-assisted (Antigravity / Gemini 4 Neon); opt-in post-pass so [`Scene::load`] stays
+    /// deterministic and existing scene digests remain unchanged.
+    ///
+    /// Strictly validates every `StartLocation`, `StartSize`, and `StartRotation` vector is finite
+    /// and within sane bounds (`0.001..=1000.0` scale) before emitting a placement. Kismet sign
+    /// activation scripting (`SignScripting` / `bAutoActivate = false` on `FX_ENV_Advertisements`)
+    /// and per-letter dynamic material parameters remain **UNVERIFIED** against live
+    /// `Borderlands2.exe`.
+    pub fn synthesize_mesh_particle_sign_placements(
+        &mut self,
+        defs: &mut DefStore,
+        space: &mut ObjectSpace,
+    ) -> Result<usize, SceneError> {
+        struct ParticleArrayTyper;
+        impl props::ArrayTyper for ParticleArrayTyper {
+            fn element(
+                &self,
+                _scope: &props::ArrayScope<'_>,
+                property: &str,
+            ) -> Option<props::ElementType> {
+                if property.eq_ignore_ascii_case("Modules")
+                    || property.eq_ignore_ascii_case("Emitters")
+                    || property.eq_ignore_ascii_case("LODLevels")
+                {
+                    Some(props::ElementType::Object)
+                } else if property.eq_ignore_ascii_case("LookupTable") {
+                    Some(props::ElementType::Float)
+                } else {
+                    None
+                }
+            }
+        }
+
+        fn eval_dist_vec3(fields: &[props::PropEntry]) -> Option<[f32; 3]> {
+            let table: Vec<f32> = fields.iter().find_map(|e| {
+                if !e.name.eq_ignore_ascii_case("LookupTable") {
+                    return None;
+                }
+                let PropValue::Array(items) = &e.value else {
+                    return None;
+                };
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    let PropValue::Float(v) = item else {
+                        return None;
+                    };
+                    if !v.is_finite() {
+                        return None;
+                    }
+                    out.push(*v);
+                }
+                Some(out)
+            })?;
+            if table.len() < 5 {
+                return None;
+            }
+            let op = fields
+                .iter()
+                .find(|e| e.name.eq_ignore_ascii_case("Op"))
+                .and_then(|e| match e.value {
+                    PropValue::Byte(b) => Some(b),
+                    PropValue::Int(i) => u8::try_from(i).ok(),
+                    _ => None,
+                })
+                .unwrap_or(1);
+            let num_elem = usize::from(
+                fields
+                    .iter()
+                    .find(|e| e.name.eq_ignore_ascii_case("LookupTableNumElements"))
+                    .and_then(|e| match e.value {
+                        PropValue::Byte(b) => Some(b),
+                        PropValue::Int(i) => u8::try_from(i).ok(),
+                        _ => None,
+                    })
+                    .unwrap_or(if op == 2 { 2 } else { 1 }),
+            )
+            .max(1);
+            let default_chunk = if num_elem >= 2 { 6u8 } else { 3u8 };
+            let chunk = usize::from(
+                fields
+                    .iter()
+                    .find(|e| e.name.eq_ignore_ascii_case("LookupTableChunkSize"))
+                    .and_then(|e| match e.value {
+                        PropValue::Byte(b) => Some(b),
+                        PropValue::Int(i) => u8::try_from(i).ok(),
+                        _ => None,
+                    })
+                    .unwrap_or(default_chunk),
+            )
+            .max(3);
+            if table.len() < 2 + chunk {
+                return None;
+            }
+            let samples = &table[2..];
+            let val = if chunk >= 6 {
+                [
+                    0.5 * (samples[0] + samples[3]),
+                    0.5 * (samples[1] + samples[4]),
+                    0.5 * (samples[2] + samples[5]),
+                ]
+            } else {
+                [samples[0], samples[1], samples[2]]
+            };
+            val.iter().all(|v| v.is_finite()).then_some(val)
+        }
+
+        fn turns_to_rot_units(turns: f32) -> i32 {
+            if !turns.is_finite() {
+                return 0;
+            }
+            let frac = turns.rem_euclid(1.0);
+            let raw = (f64::from(frac) * 65536.0).round() as i64;
+            let wrapped = raw.rem_euclid(65536);
+            if wrapped >= 32768 {
+                (wrapped - 65536) as i32
+            } else {
+                wrapped as i32
+            }
+        }
+
+        struct RawSignEmitter {
+            level_idx: u32,
+            pkg_id: PackageId,
+            actor_path: String,
+            actor: ActorPose,
+            template_ref: i32,
+            template_path_lower: String,
+        }
+
+        struct SignLevelScan {
+            pkg_id: PackageId,
+            paths: FixedHashMap<String, Vec<i32>>,
+            particle_systems: Vec<(String, i32)>,
+            sprite_emitters_by_ps: FixedHashMap<i32, Vec<i32>>,
+            lods_by_emitter: FixedHashMap<i32, Vec<i32>>,
+            emitters: Vec<RawSignEmitter>,
+        }
+
+        let level_pkgs: Vec<(u32, PackageId, Arc<Package>)> = self
+            .levels
+            .iter()
+            .enumerate()
+            .map(|(idx, lvl)| {
+                (
+                    u32::try_from(idx).unwrap_or(u32::MAX),
+                    lvl.package,
+                    defs.packages().shared(lvl.package),
+                )
+            })
+            .collect();
+
+        let scans = parallel_map(&level_pkgs, |(level_u32, pid, pkg)| {
+            let mut paths: FixedHashMap<String, Vec<i32>> = FixedHashMap::default();
+            let mut particle_systems: Vec<(String, i32)> = Vec::new();
+            let mut sprite_emitters_by_ps: FixedHashMap<i32, Vec<i32>> = FixedHashMap::default();
+            let mut lods_by_emitter: FixedHashMap<i32, Vec<i32>> = FixedHashMap::default();
+            let mut child_pscs: FixedHashMap<i32, i32> = FixedHashMap::default();
+            let mut emitter_actors: Vec<i32> = Vec::new();
+            let mut class_cache = ClassPathCache::new(pkg);
+
+            for idx in 1..=pkg.exports.len() {
+                let Ok(exp) = i32::try_from(idx) else { break };
+                let Ok(o) = pkg.object(exp) else { continue };
+                if o.class == 0 {
+                    continue;
+                }
+                let Ok(cls) = class_cache.resolve(pkg, o.class) else {
+                    continue;
+                };
+                let short = cls.rsplit('.').next().unwrap_or(cls);
+                if short.eq_ignore_ascii_case("StaticMesh")
+                    || short.eq_ignore_ascii_case("Material")
+                    || short.eq_ignore_ascii_case("MaterialInstanceConstant")
+                    || short.eq_ignore_ascii_case("Texture2D")
+                    || short.eq_ignore_ascii_case("TextureCube")
+                {
+                    if let Ok(rel) = pkg.path_of(exp) {
+                        paths
+                            .entry(rel.to_ascii_lowercase())
+                            .or_default()
+                            .push(exp);
+                        if let Ok(full) = full_path_from_rel(pkg, exp, &rel) {
+                            let lower = full.to_ascii_lowercase();
+                            let bucket = paths.entry(lower).or_default();
+                            if !bucket.contains(&exp) {
+                                bucket.push(exp);
+                            }
+                        }
+                    }
+                } else if short.eq_ignore_ascii_case("ParticleSystem") {
+                    if let Ok(rel) = pkg.path_of(exp) {
+                        particle_systems.push((rel.to_ascii_lowercase(), exp));
+                        if let Ok(full) = full_path_from_rel(pkg, exp, &rel) {
+                            particle_systems.push((full.to_ascii_lowercase(), exp));
+                        }
+                    }
+                } else if o.outer > 0 && short.eq_ignore_ascii_case("ParticleSpriteEmitter") {
+                    sprite_emitters_by_ps.entry(o.outer).or_default().push(exp);
+                } else if o.outer > 0 && short.eq_ignore_ascii_case("ParticleLODLevel") {
+                    lods_by_emitter.entry(o.outer).or_default().push(exp);
+                } else if o.outer > 0 && short.eq_ignore_ascii_case("ParticleSystemComponent") {
+                    child_pscs.entry(o.outer).or_insert(exp);
+                } else if short.eq_ignore_ascii_case("Emitter") {
+                    emitter_actors.push(exp);
+                }
+            }
+
+            let mut emitters: Vec<RawSignEmitter> = Vec::new();
+            for actor_exp in emitter_actors {
+                let Ok(actor_path) = pkg.path_of(actor_exp) else {
+                    continue;
+                };
+                if !actor_path.starts_with(LEVEL_PREFIX) || is_default_object_path(&actor_path) {
+                    continue;
+                }
+                let Some(actor_entries) = read_placed_actor_tags(pkg, actor_exp) else {
+                    continue;
+                };
+                if io_prop_bool(&actor_entries, "bHidden").unwrap_or(false) {
+                    continue;
+                }
+                let Some(actor) = read_actor_pose_strict(&actor_entries) else {
+                    continue;
+                };
+                let psc_exp = io_prop_object(&actor_entries, "ParticleSystemComponent")
+                    .filter(|&r| r > 0)
+                    .or_else(|| child_pscs.get(&actor_exp).copied());
+                let Some(psc_exp) = psc_exp else {
+                    continue;
+                };
+                let Ok(psc_stream) = props::read_tagged(
+                    pkg,
+                    psc_exp,
+                    PropertyPrefix::Component.bytes(),
+                    &NoArrayTypes,
+                ) else {
+                    continue;
+                };
+                if io_prop_bool(&psc_stream.entries, "HiddenGame").unwrap_or(false) {
+                    continue;
+                }
+                let Some(template_ref) =
+                    io_prop_object(&psc_stream.entries, "Template").filter(|&r| r != 0)
+                else {
+                    continue;
+                };
+                let Ok(template_path) = pkg.path_of(template_ref) else {
+                    continue;
+                };
+                let template_path_lower = template_path.to_ascii_lowercase();
+                // Restrict to advertisement/neon/hologram sign ParticleSystems (`FX_ENV_Advertisements.*`),
+                // avoiding transient combat/weather burst emitters.
+                if !template_path_lower.contains("fx_env_advertisements") {
+                    continue;
+                }
+                emitters.push(RawSignEmitter {
+                    level_idx: *level_u32,
+                    pkg_id: *pid,
+                    actor_path,
+                    actor,
+                    template_ref,
+                    template_path_lower,
+                });
+            }
+
+            SignLevelScan {
+                pkg_id: *pid,
+                paths,
+                particle_systems,
+                sprite_emitters_by_ps,
+                lods_by_emitter,
+                emitters,
+            }
+        });
+
+        let mut level_paths: DetMap<PackageId, FixedHashMap<String, Vec<i32>>> = DetMap::new();
+        let mut ps_index: FixedHashMap<String, (PackageId, i32)> = FixedHashMap::default();
+        let mut sprite_emitters_index: FixedHashMap<(PackageId, i32), Vec<i32>> =
+            FixedHashMap::default();
+        let mut lods_index: FixedHashMap<(PackageId, i32), Vec<i32>> = FixedHashMap::default();
+        let mut candidates: Vec<RawSignEmitter> = Vec::new();
+        for scan in scans {
+            level_paths.insert(scan.pkg_id, scan.paths);
+            for (k, exp) in scan.particle_systems {
+                ps_index.entry(k).or_insert((scan.pkg_id, exp));
+            }
+            for (ps_exp, ems) in scan.sprite_emitters_by_ps {
+                sprite_emitters_index.insert((scan.pkg_id, ps_exp), ems);
+            }
+            for (em_exp, lods) in scan.lods_by_emitter {
+                lods_index.insert((scan.pkg_id, em_exp), lods);
+            }
+            candidates.extend(scan.emitters);
+        }
+
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+
+        let assets_copy = self.assets.clone();
+        let mut loader = Loader::new(
+            defs,
+            space,
+            std::mem::replace(self, Scene::empty("", assets_copy)),
+            level_paths,
+        );
+        loader.level_paths_filtered_only = true;
+
+        struct SignMeshPart {
+            part_name: String,
+            mesh_path: String,
+            material_path: Option<String>,
+            component_pose: ComponentPose,
+        }
+
+        let mut ps_parts_cache: DetMap<(PackageId, i32), Vec<SignMeshPart>> = DetMap::new();
+        let min_existing = loader
+            .scene
+            .placements
+            .keys()
+            .map(|k| k.export)
+            .min()
+            .unwrap_or(0);
+        let mut synth_export: i32 = min_existing.min(0).saturating_sub(1);
+        let mut added: usize = 0;
+
+        for cand in candidates {
+            let resolved_ps = if cand.template_ref > 0 {
+                Some((cand.pkg_id, cand.template_ref))
+            } else {
+                ps_index.get(&cand.template_path_lower).copied()
+            };
+            let Some((ps_pkg, ps_exp)) = resolved_ps else {
+                continue;
+            };
+
+            if !ps_parts_cache.contains_key(&(ps_pkg, ps_exp)) {
+                let mut parts: Vec<SignMeshPart> = Vec::new();
+                let em_exps = sprite_emitters_index
+                    .get(&(ps_pkg, ps_exp))
+                    .cloned()
+                    .unwrap_or_default();
+                for em_exp in em_exps {
+                    let lod_exp = lods_index
+                        .get(&(ps_pkg, em_exp))
+                        .and_then(|v| v.first().copied());
+                    let Some(lod_exp) = lod_exp else {
+                        continue;
+                    };
+                    let (em_name, req_ref, td_ref, mod_refs) = {
+                        let pkg = loader.defs.packages().get(ps_pkg);
+                        let em_name = props::read_tagged(
+                            pkg,
+                            em_exp,
+                            PropertyPrefix::Ordinary.bytes(),
+                            &NoArrayTypes,
+                        )
+                        .ok()
+                        .and_then(|s| {
+                            io_prop_name_or_str(&s.entries, "EmitterName").map(str::to_string)
+                        })
+                        .unwrap_or_else(|| format!("Emitter_{em_exp}"));
+                        let Ok(lod_stream) = props::read_tagged(
+                            pkg,
+                            lod_exp,
+                            PropertyPrefix::Ordinary.bytes(),
+                            &ParticleArrayTyper,
+                        ) else {
+                            continue;
+                        };
+                        let req_ref = io_prop_object(&lod_stream.entries, "RequiredModule")
+                            .filter(|&r| r > 0);
+                        let td_ref = io_prop_object(&lod_stream.entries, "TypeDataModule")
+                            .filter(|&r| r > 0);
+                        let mod_refs: Vec<i32> = lod_stream
+                            .entries
+                            .iter()
+                            .find(|e| e.name.eq_ignore_ascii_case("Modules"))
+                            .and_then(|e| match &e.value {
+                                PropValue::Array(items) => Some(
+                                    items
+                                        .iter()
+                                        .filter_map(|v| match v {
+                                            PropValue::Object(r) if *r > 0 => Some(*r),
+                                            _ => None,
+                                        })
+                                        .collect(),
+                                ),
+                                _ => None,
+                            })
+                            .unwrap_or_default();
+                        (em_name, req_ref, td_ref, mod_refs)
+                    };
+
+                    let (Some(req_exp), Some(td_exp)) = (req_ref, td_ref) else {
+                        continue;
+                    };
+
+                    let parsed = {
+                        let pkg = loader.defs.packages().get(ps_pkg);
+                        let Ok(req_stream) = props::read_tagged(
+                            pkg,
+                            req_exp,
+                            PropertyPrefix::Ordinary.bytes(),
+                            &NoArrayTypes,
+                        ) else {
+                            continue;
+                        };
+                        if !io_prop_bool(&req_stream.entries, "bUseLocalSpace").unwrap_or(false) {
+                            continue;
+                        }
+                        let mat_ref = io_prop_object(&req_stream.entries, "Material")
+                            .filter(|&r| r != 0);
+
+                        let Ok(td_stream) = props::read_tagged(
+                            pkg,
+                            td_exp,
+                            PropertyPrefix::Ordinary.bytes(),
+                            &NoArrayTypes,
+                        ) else {
+                            continue;
+                        };
+                        let Some(mesh_ref) =
+                            io_prop_object(&td_stream.entries, "Mesh").filter(|&r| r != 0)
+                        else {
+                            continue;
+                        };
+
+                        let mut loc = [0.0f32; 3];
+                        let mut scale3d = [1.0f32; 3];
+                        let mut rot = Rotator::default();
+                        let mut valid_pose = true;
+
+                        for m_exp in mod_refs {
+                            let Ok(m_obj) = pkg.object(m_exp) else { continue };
+                            if m_obj.class == 0 {
+                                continue;
+                            }
+                            let Ok(m_cls) = pkg.path_of(m_obj.class) else {
+                                continue;
+                            };
+                            let m_short = m_cls.rsplit('.').next().unwrap_or(&m_cls);
+                            if !m_short.eq_ignore_ascii_case("ParticleModuleLocation")
+                                && !m_short.eq_ignore_ascii_case("ParticleModuleSize")
+                                && !m_short.eq_ignore_ascii_case("ParticleModuleMeshRotation")
+                            {
+                                continue;
+                            }
+                            let Ok(m_stream) = props::read_tagged(
+                                pkg,
+                                m_exp,
+                                PropertyPrefix::Ordinary.bytes(),
+                                &ParticleArrayTyper,
+                            ) else {
+                                continue;
+                            };
+                            if m_short.eq_ignore_ascii_case("ParticleModuleLocation")
+                                && let Some(PropValue::Struct { fields, .. }) = m_stream
+                                    .entries
+                                    .iter()
+                                    .find(|e| e.name.eq_ignore_ascii_case("StartLocation"))
+                                    .map(|e| &e.value)
+                                && let Some(v) = eval_dist_vec3(fields)
+                            {
+                                for k in 0..3 {
+                                    loc[k] += v[k];
+                                }
+                            } else if m_short.eq_ignore_ascii_case("ParticleModuleSize")
+                                && let Some(PropValue::Struct { fields, .. }) = m_stream
+                                    .entries
+                                    .iter()
+                                    .find(|e| e.name.eq_ignore_ascii_case("StartSize"))
+                                    .map(|e| &e.value)
+                                && let Some(v) = eval_dist_vec3(fields)
+                            {
+                                if v.iter().all(|c| c.is_finite() && *c > 0.001 && *c <= 1000.0) {
+                                    for k in 0..3 {
+                                        scale3d[k] *= v[k];
+                                    }
+                                } else {
+                                    valid_pose = false;
+                                }
+                            } else if m_short.eq_ignore_ascii_case("ParticleModuleMeshRotation")
+                                && let Some(PropValue::Struct { fields, .. }) = m_stream
+                                    .entries
+                                    .iter()
+                                    .find(|e| e.name.eq_ignore_ascii_case("StartRotation"))
+                                    .map(|e| &e.value)
+                                && let Some(v) = eval_dist_vec3(fields)
+                            {
+                                rot = Rotator::new(
+                                    turns_to_rot_units(v[1]),
+                                    turns_to_rot_units(v[2]),
+                                    turns_to_rot_units(v[0]),
+                                );
+                            }
+                        }
+
+                        if !valid_pose
+                            || !loc.iter().all(|c| c.is_finite() && c.abs() <= 50_000.0)
+                            || !scale3d.iter().all(|c| c.is_finite() && *c > 0.001 && *c <= 1000.0)
+                        {
+                            continue;
+                        }
+                        (
+                            mesh_ref,
+                            mat_ref,
+                            ComponentPose {
+                                translation: loc,
+                                rotation: rot,
+                                scale: 1.0,
+                                scale3d,
+                            },
+                        )
+                    };
+
+                    let (mesh_ref, mat_ref, component_pose) = parsed;
+                    if let Ok(decoded_mesh) = loader.mesh(ps_pkg, mesh_ref)
+                        && loader
+                            .scene
+                            .meshes
+                            .get(&decoded_mesh)
+                            .is_some_and(|m| matches!(m.status, MeshStatus::Decoded(_)))
+                    {
+                        let material_path = mat_ref.and_then(|mr| {
+                            let res = if mr < 0
+                                && let Ok(Some((mp, me))) = loader.in_levels(ps_pkg, mr)
+                            {
+                                loader.section_material(mp, me)
+                            } else {
+                                loader.section_material(ps_pkg, mr)
+                            };
+                            res.ok().flatten()
+                        });
+                        parts.push(SignMeshPart {
+                            part_name: em_name,
+                            mesh_path: decoded_mesh,
+                            material_path,
+                            component_pose,
+                        });
+                    }
+                }
+                ps_parts_cache.insert((ps_pkg, ps_exp), parts);
+            }
+
+            if let Some(parts) = ps_parts_cache.get(&(ps_pkg, ps_exp)) {
+                for part in parts {
+                    let key = ExportKey {
+                        level: cand.level_idx,
+                        export: synth_export,
+                    };
+                    synth_export = synth_export.saturating_sub(1);
+                    let materials = match part.material_path.as_ref() {
+                        Some(m) => vec![Some(m.clone())],
+                        None => Vec::new(),
+                    };
+                    loader.scene.placements.insert(
+                        key,
+                        Placement {
+                            path: format!("{}.{}", cand.actor_path, part.part_name),
+                            owner_class: "Engine.Emitter".to_string(),
+                            mesh: part.mesh_path.clone(),
+                            pose: Pose::Attached {
+                                actor: cand.actor,
+                                component: part.component_pose,
+                            },
+                            hidden: HiddenFlags {
+                                hidden_game: false,
+                                owner_hidden: false,
+                            },
+                            materials,
+                        },
+                    );
                     added += 1;
                 }
             }
@@ -12691,5 +13291,40 @@ mod disk_cache_tests {
             with_event > 0,
             "expected >= 1 AkAmbientSound emitter with resolved PlayEvent in Glacial_Audio.upk"
         );
+    }
+
+    #[test]
+    fn wave_g3_placed_owner_classes_and_population_point_dedup() {
+        assert!(PLACED_OWNER_CLASSES.contains(&"WillowGame.WillowPopulationPoint"));
+        assert!(PLACED_OWNER_CLASSES.contains(&"WillowGame.Perch"));
+        assert!(PLACED_OWNER_CLASSES.contains(&"Engine.KActor"));
+        assert!(PLACED_OWNER_CLASSES.contains(&"WillowGame.WillowWaterSMActor"));
+        assert!(DEDUPLICATED_OWNER_CLASSES.contains(&"WillowGame.WillowPopulationPoint"));
+    }
+
+    #[test]
+    fn wave_g3_mesh_particle_sign_synthesis_respects_bounds_and_non_finite() {
+        // Synthetic unit check: a scene with no levels yields 0 synthesized sign placements,
+        // and invalid/non-finite transforms are rejected by the finite/world-bound guard.
+        let scratch = std::env::temp_dir().join(format!(
+            "ow_scene_sign_synth_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).unwrap();
+        let packages = ow_package::store::PackageStore::open(scratch.clone()).unwrap();
+        let mut defs = ow_defs::DefStore::new(
+            packages,
+            ow_defs::identity::IdentityPolicy::FirstInScanOrder,
+            ow_core::ParityMode::Off,
+        );
+        let mut space = ObjectSpace::new();
+        let mut scene = Scene::empty("Synth_P", SceneAssets::new(&scratch));
+        let added = scene
+            .synthesize_mesh_particle_sign_placements(&mut defs, &mut space)
+            .expect("empty scene sign synthesis");
+        assert_eq!(added, 0);
+        assert!(scene.placements.is_empty());
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 }

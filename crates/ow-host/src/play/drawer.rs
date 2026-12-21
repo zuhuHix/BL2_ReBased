@@ -4160,6 +4160,11 @@ impl PlayDrawer {
         &self.world_skeletal_props
     }
 
+    /// Number of cooked 3D story actor archetypes currently loaded into [`StoryActorLayer`].
+    pub fn story_cast_loaded_count(&self) -> usize {
+        self.story_actors.loaded_archetype_count()
+    }
+
     /// Read-only access to the latest 3D `ClaptrapEye` pickup pose synced from `Snapshot`.
     pub fn claptrap_eye_pickup_pose(&self) -> Option<([f32; 3], f32)> {
         self.claptrap_eye_pickup_pose
@@ -4329,8 +4334,9 @@ impl PlayDrawer {
     }
 
     /// Configures the Borderlands 2 install root (or `WillowGame/Movies` folder) on
-    /// [`AngelVogState`] so VoG calls automatically stream Bink 1 `.bik` videos when present
-    /// (falling back cleanly to the 6-frame animated `Tex_StaticAngelMonitor` flipbook on Bink 2).
+    /// [`AngelVogState`] so VoG calls automatically stream Bink 1 (`BIK*`) or Bink 2 (`KB2*` via
+    /// `ow-bink2-bridge.exe` + installed `bink2w32.dll`) videos when present, falling back cleanly
+    /// to the RMS-animated `Tex_StaticAngelMonitor` flipbook when unavailable.
     pub fn with_angel_vog_movies_root(mut self, install_root: &Path) -> PlayDrawer {
         self.angel_vog_state.set_movies_root(install_root);
         self
@@ -4339,6 +4345,11 @@ impl PlayDrawer {
     /// Read-only view of the live screen-space `Part_VoG_Echo` Angel/Lilith hologram state.
     pub fn angel_vog_state(&self) -> &crate::angel_vog::AngelVogState {
         &self.angel_vog_state
+    }
+
+    /// Mutable access to the live screen-space `Part_VoG_Echo` Angel/Lilith hologram state.
+    pub fn angel_vog_state_mut(&mut self) -> &mut crate::angel_vog::AngelVogState {
+        &mut self.angel_vog_state
     }
 
     /// Read-only view of the attached `AngelVogPass` GPU renderer, if attached.
@@ -7919,17 +7930,28 @@ impl Drawer for PlayDrawer {
                 .filter(|e| e.active)
                 .map(|e| e.caller_name.as_str())
                 .or_else(|| live_sub.as_ref().map(|(sp, _)| sp.as_str()));
+            let live_vog_movie = self
+                .audio
+                .as_ref()
+                .and_then(|a| a.engine().active_dialog())
+                .and_then(|line| crate::angel_vog::derive_vog_movie_stem(line.event_name.as_deref()))
+                .or_else(|| {
+                    crate::angel_vog::derive_vog_movie_stem(snapshot.echo_vog_movie.as_deref())
+                });
             match vog_speaker.and_then(crate::angel_vog::VogCaller::from_speaker_name) {
                 Some(caller) => {
+                    let movie_changed = live_vog_movie.is_some()
+                        && self.angel_vog_state.active_movie() != live_vog_movie.as_deref();
                     if self.angel_vog_state.active_caller() != Some(caller)
                         || !self.angel_vog_state.desired_visible()
+                        || movie_changed
                     {
-                        let movie_stem = match caller {
-                            crate::angel_vog::VogCaller::Angel => "Angel_Normal",
-                            crate::angel_vog::VogCaller::Lilith => "Lilith_Normal",
-                        };
-                        self.angel_vog_state
-                            .begin_call_with_movie(caller, None, movie_stem);
+                        if let Some(movie_stem) = live_vog_movie {
+                            self.angel_vog_state
+                                .begin_call_with_movie(caller, None, movie_stem);
+                        } else {
+                            self.angel_vog_state.begin_call(caller, None);
+                        }
                     }
                 }
                 None => {

@@ -144,9 +144,13 @@ fn load_with_options_and_interactive_defs_at(
     let name = PackageName::parse(map).map_err(|e| format!("{map}: {e:?}"))?;
     let mut scene = Scene::load_at(&mut defs, &mut space, &assets, &name, file).map_err(|e| format!("scene: {e}"))?;
     let synthesized_iodefs = if synthesize_interactive_defs {
-        scene
+        let iodefs = scene
             .synthesize_interactive_object_definition_placements(&mut defs, &mut space)
-            .unwrap_or(0)
+            .unwrap_or(0);
+        let signs = scene
+            .synthesize_mesh_particle_sign_placements(&mut defs, &mut space)
+            .unwrap_or(0);
+        iodefs + signs
     } else {
         0
     };

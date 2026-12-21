@@ -45,7 +45,7 @@ use ow_assets::vog_assets::{
 };
 use ow_core::num::{sin_f64, sqrt_f64};
 
-use crate::bink_video::{BinkOpenError, BinkVideoOptions, BinkVideoPlayer, resolve_bink1_movie};
+use crate::bink_video::{BinkOpenError, BinkVideoOptions, BinkVideoPlayer, resolve_bink_movie};
 
 /// Wrap period for shader `time_sec` (seconds) so floating-point precision stays crisp across long
 /// play sessions.
@@ -98,6 +98,33 @@ pub const DEFAULT_VOG_CHROMA_SHIFT_UV: f32 = 0.0055;
 pub const DEFAULT_LILITH_VOG_HUE: [f32; 4] = [2.35, 0.90, 2.85, 1.0];
 
 // ------------------------------------------------------------------------------------------------ Public Types
+
+/// Derives a Borderlands 2 VoG `.bik` movie stem from an optional Wwise dialog event name or
+/// explicit movie stem (e.g. `"Ak_Play_VO_Ep2_Pt1_01_echo_Angel"` -> `"VO_Ep2_Pt1_01_echo_Angel"`).
+///
+/// Strips any leading `"Ak_Play_"` prefix (ASCII case-insensitive) and trailing `".bik"` suffix.
+/// Returns `None` for empty/whitespace-only inputs.
+pub fn derive_vog_movie_stem(event_or_stem: Option<&str>) -> Option<String> {
+    let raw = event_or_stem?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let leaf = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
+    let without_prefix = if leaf.len() > 8 && leaf[..8].eq_ignore_ascii_case("ak_play_") {
+        &leaf[8..]
+    } else {
+        leaf
+    };
+    let without_ext = if without_prefix.len() > 4
+        && without_prefix[without_prefix.len() - 4..].eq_ignore_ascii_case(".bik")
+    {
+        &without_prefix[..without_prefix.len() - 4]
+    } else {
+        without_prefix
+    };
+    let clean = without_ext.trim();
+    (!clean.is_empty()).then(|| clean.to_string())
+}
 
 /// Active Voice of God (VoG) screen-space hologram speaker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -354,14 +381,15 @@ impl AngelVogState {
     }
 
     /// Configures the Borderlands 2 install root (or `WillowGame/Movies` folder) so VoG calls
-    /// automatically attempt to stream matching Bink 1 `.bik` Angel/Lilith videos when available
-    /// (falling back cleanly to cooked `Tex_StaticAngelMonitor` for Bink 2 `KB2*` or missing `ffmpeg`).
+    /// automatically attempt to stream matching Bink 1 (`BIK*`) or Bink 2 (`KB2*` via
+    /// `ow-bink2-bridge.exe` + installed `bink2w32.dll`) `.bik` Angel/Lilith videos when available,
+    /// falling back cleanly to RMS-animated cooked `Tex_StaticAngelMonitor` when unavailable.
     pub fn set_movies_root(&mut self, install_root_or_movies: &Path) {
         self.movies_root = Some(install_root_or_movies.to_path_buf());
     }
 
-    /// Starts streaming a live Bink 1 `.bik` video directly into this hologram (`enable_audio: false`,
-    /// since Wwise plays the dialogue voice track separately).
+    /// Starts streaming a live Bink 1 (`BIK*`) or Bink 2 (`KB2*`) `.bik` video directly into this
+    /// hologram (`enable_audio: false`, since Wwise plays the dialogue voice track separately).
     pub fn start_bink_movie(&mut self, bik_path: &Path, looping: bool) -> Result<(), BinkOpenError> {
         self.stop_bink_movie();
         let opts = BinkVideoOptions {
@@ -376,17 +404,18 @@ impl AngelVogState {
         Ok(())
     }
 
-    /// Resolves `stem_or_name` inside `install_root_or_movies` (preferring Bink 1 `.bik`; Bink 2
-    /// `KB2*` returns `Err` cleanly) and starts streaming frames into the hologram.
+    /// Resolves `stem_or_name` inside `install_root_or_movies` (supporting both Bink 1 `BIK*` and
+    /// Bink 2 `KB2*` movies such as `VO_Ep2_Pt1_01_echo_Angel.bik` when `ow-bink2-bridge.exe` and
+    /// installed `bink2w32.dll` are available) and starts streaming frames into the hologram.
     pub fn start_bink_movie_from_install(
         &mut self,
         install_root_or_movies: &Path,
         stem_or_name: &str,
         looping: bool,
     ) -> Result<(), BinkOpenError> {
-        let Some(bik_path) = resolve_bink1_movie(install_root_or_movies, stem_or_name) else {
+        let Some(bik_path) = resolve_bink_movie(install_root_or_movies, stem_or_name) else {
             return Err(BinkOpenError::Io(format!(
-                "no decodable Bink 1 movie found for {:?} under {}",
+                "no decodable Bink movie found for {:?} under {}",
                 stem_or_name,
                 install_root_or_movies.display()
             )));
@@ -448,11 +477,56 @@ impl AngelVogState {
         pushed
     }
 
-    fn try_start_active_movie_stream(&mut self) {
-        let (Some(root), Some(movie)) = (self.movies_root.clone(), self.active_movie.clone()) else {
-            return;
+    fn begin_call_inner(
+        &mut self,
+        caller: VogCaller,
+        emote: Option<&str>,
+        explicit_movie: Option<&str>,
+    ) {
+        let clean_emote = emote
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let table = match caller {
+            VogCaller::Angel => self.angel_portraits.as_ref(),
+            VogCaller::Lilith => self.lilith_portraits.as_ref(),
         };
-        let _ = self.start_bink_movie_from_install(&root, &movie, true);
+        let table_movie = table
+            .and_then(|t| t.resolve_video_movie(clean_emote.as_deref()))
+            .map(|m| m.movie_name.clone());
+        let explicit_clean = explicit_movie
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let resolved_movie = explicit_clean.clone().or_else(|| table_movie.clone());
+
+        self.stop_bink_movie();
+        self.live_video_frame = None;
+        self.active_caller = Some(caller);
+        self.active_emote = clean_emote;
+        self.active_movie = resolved_movie;
+        self.desired_visible = true;
+        self.voice_rms = 0.0;
+        self.flipbook_phase = 0.0;
+        self.rms_driven = false;
+
+        let started = self.try_start_active_movie_stream();
+        if !started
+            && let (Some(root), Some(fallback_movie)) =
+                (self.movies_root.clone(), table_movie.as_deref())
+            && self.active_movie.as_deref() != Some(fallback_movie)
+            && self.start_bink_movie_from_install(&root, fallback_movie, true).is_ok()
+        {
+            self.active_movie = Some(fallback_movie.to_string());
+        }
+    }
+
+    fn try_start_active_movie_stream(&mut self) -> bool {
+        let (Some(root), Some(movie)) = (self.movies_root.clone(), self.active_movie.clone()) else {
+            return false;
+        };
+        self.start_bink_movie_from_install(&root, &movie, true)
+            .is_ok()
     }
 
     /// Hydrates an idle VoG overlay state directly from dynamically extracted [`VogEchoAssets`].
@@ -486,26 +560,7 @@ impl AngelVogState {
     /// Starts (or updates) a VoG hologram transmission for `caller` and optional `emote`, resolving
     /// the `.bik` movie filename dynamically from the extracted `DialogName_*` table when loaded.
     pub fn begin_call(&mut self, caller: VogCaller, emote: Option<&str>) {
-        let clean_emote = emote
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let table = match caller {
-            VogCaller::Angel => self.angel_portraits.as_ref(),
-            VogCaller::Lilith => self.lilith_portraits.as_ref(),
-        };
-        let resolved_movie = table
-            .and_then(|t| t.resolve_video_movie(clean_emote.as_deref()))
-            .map(|m| m.movie_name.clone());
-
-        self.active_caller = Some(caller);
-        self.active_emote = clean_emote;
-        self.active_movie = resolved_movie;
-        self.desired_visible = true;
-        self.voice_rms = 0.0;
-        self.flipbook_phase = 0.0;
-        self.rms_driven = false;
-        self.try_start_active_movie_stream();
+        self.begin_call_inner(caller, emote, None);
     }
 
     /// Starts a VoG hologram transmission with an explicit `.bik` movie override (for story lines
@@ -516,13 +571,8 @@ impl AngelVogState {
         emote: Option<&str>,
         movie_name: impl Into<String>,
     ) {
-        self.begin_call(caller, emote);
         let movie = movie_name.into();
-        let trimmed = movie.trim();
-        if !trimmed.is_empty() {
-            self.active_movie = Some(trimmed.to_string());
-            self.try_start_active_movie_stream();
-        }
+        self.begin_call_inner(caller, emote, Some(&movie));
     }
 
     /// Begins the `EchoPSCFadeTime` fade-out of the active VoG hologram call.
@@ -3375,5 +3425,23 @@ mod tests {
         assert!(!state.has_live_bink_player());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn derive_vog_movie_stem_strips_ak_play_prefix_and_bik_suffix() {
+        assert_eq!(
+            derive_vog_movie_stem(Some("Ak_Play_VO_Ep2_Pt1_01_echo_Angel")),
+            Some("VO_Ep2_Pt1_01_echo_Angel".to_string())
+        );
+        assert_eq!(
+            derive_vog_movie_stem(Some("ak_play_VO_Ep2_Pt1_45_Echo_Angel.bik")),
+            Some("VO_Ep2_Pt1_45_Echo_Angel".to_string())
+        );
+        assert_eq!(
+            derive_vog_movie_stem(Some("VO_Ep12_Pt1_02_echo_Angel.BIK")),
+            Some("VO_Ep12_Pt1_02_echo_Angel".to_string())
+        );
+        assert_eq!(derive_vog_movie_stem(Some("   ")), None);
+        assert_eq!(derive_vog_movie_stem(None), None);
     }
 }
