@@ -353,19 +353,16 @@ pub fn is_excluded_world_skeletal_prop(actor_path: &str, skeletal_mesh: &str) ->
     let actor_lc = actor_path.to_ascii_lowercase();
     let mesh_leaf = mesh_lc.rsplit('.').next().unwrap_or(&mesh_lc);
 
-    // Whole underscore/dot-delimited den-hole / tunnel tokens (never raw substrings, so
-    // `Skel_GoldenChest`, `Skel_WoodenCrate`, `Skel_Warden`, `fang`, `infantry` are NEVER mis-allowed).
-    let is_den_hole_token = has_delimited_token(&mesh_lc, "den")
+    // Whole underscore/dot-delimited den-hole / tunnel tokens on `mesh_lc` only (never raw
+    // substrings and never actor-path tokens, so `Skel_GoldenChest`, `Skel_WoodenCrate`,
+    // `Skel_Warden`, and creature `Skel_Bullymong` actors near a den are NEVER mis-allowed).
+    let is_mesh_den_hole_token = has_delimited_token(&mesh_lc, "den")
         || has_delimited_token(&mesh_lc, "denhole")
         || has_delimited_token(&mesh_lc, "hole")
-        || has_delimited_token(&mesh_lc, "tunnel")
-        || has_delimited_token(&actor_lc, "den")
-        || has_delimited_token(&actor_lc, "denhole")
-        || has_delimited_token(&actor_lc, "hole");
+        || has_delimited_token(&mesh_lc, "tunnel");
 
-    // 1. Check EXCLUDED_MESH_TOKENS BEFORE any allowlist so loot containers & story pawns are
-    //    never accidentally allowed by substring collisions (e.g. `golden` != `den`, `wooden` != `den`,
-    //    `warden` != `den`, `fang`/`infantry` != `fan`).
+    // Check EXCLUDED_MESH_TOKENS first so loot containers & story pawns are never accidentally
+    // allowed by substring collisions (e.g. `golden` != `den`, `wooden` != `den`, `warden` != `den`).
     const EXCLUDED_MESH_TOKENS: &[&str] = &[
         "skel_bullymongpile",
         "bullymongpile",
@@ -407,26 +404,8 @@ pub fn is_excluded_world_skeletal_prop(actor_path: &str, skeletal_mesh: &str) ->
         return true;
     }
     // Exclude creature `skel_bullymong` pawns while still preserving explicit den-hole meshes
-    // such as `Skel_Bullymong_DenHole` (matched strictly on delimited tokens above).
-    if (mesh_leaf == "skel_bullymong" || mesh_lc.contains("skel_bullymong")) && !is_den_hole_token {
-        return true;
-    }
-
-    // 2. Preserve environment den holes, banners, cloth, tarps, and rotating fans (whole-token
-    //    matches for `den`/`hole`/`fan` + explicit `is_rotating_fan_name`).
-    let is_env_prop = is_den_hole_token
-        || is_rotating_fan_name(&mesh_lc)
-        || is_rotating_fan_name(&actor_lc)
-        || has_delimited_token(&mesh_lc, "fan")
-        || has_delimited_token(&mesh_lc, "banner")
-        || has_delimited_token(&mesh_lc, "cloth")
-        || has_delimited_token(&mesh_lc, "flag")
-        || has_delimited_token(&mesh_lc, "tarp")
-        || has_delimited_token(&mesh_lc, "curtain");
-    if is_env_prop {
-        return false;
-    }
-    false
+    // such as `Skel_Bullymong_DenHole` (matched strictly on delimited `mesh_lc` tokens above).
+    (mesh_leaf == "skel_bullymong" || mesh_lc.contains("skel_bullymong")) && !is_mesh_den_hole_token
 }
 
 /// Filters already-decoded [`DecodedWorldSkeletalProp`]s against live world container and story
@@ -7890,15 +7869,22 @@ impl Drawer for PlayDrawer {
                 if trimmed.is_empty() {
                     continue;
                 }
-                if cooked_eye_rip_auth
+                let eye_rip_cin_key = if cooked_eye_rip_auth
                     && trimmed.to_ascii_lowercase().contains("claptrap_eye_stolen")
-                    && !self
-                        .played_eye_rip_cinematic_events
-                        .insert(trimmed.to_ascii_lowercase())
                 {
-                    continue;
+                    let key = trimmed.to_ascii_lowercase();
+                    if self.played_eye_rip_cinematic_events.contains(&key) {
+                        continue;
+                    }
+                    Some(key)
+                } else {
+                    None
+                };
+                if audio.engine_mut().play_event(trimmed, 0.92)
+                    && let Some(key) = eye_rip_cin_key
+                {
+                    self.played_eye_rip_cinematic_events.insert(key);
                 }
-                let _ = audio.engine_mut().play_event(trimmed, 0.92);
             }
             self.report.borrow_mut().audio = Some(audio.stats());
         }

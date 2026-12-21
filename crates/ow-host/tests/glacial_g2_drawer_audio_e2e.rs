@@ -693,6 +693,10 @@ fn review_regressions_vsync_rev0_exclusions_pile_overflow_lockfree_rms_spatial_r
         "TheWorld.PersistentLevel.SkeletalMeshActor_4",
         "Char_Bullymong.Meshes.Skel_Bullymong"
     ));
+    assert!(is_excluded_world_skeletal_prop(
+        "TheWorld.PersistentLevel.Bullymong_Den_Hole_0",
+        "Char_Bullymong.Meshes.Skel_Bullymong"
+    ));
     assert!(!is_excluded_world_skeletal_prop(
         "TheWorld.PersistentLevel.SkeletalMeshActor_5",
         "Prop_Glacial.Meshes.Skel_Bullymong_DenHole"
