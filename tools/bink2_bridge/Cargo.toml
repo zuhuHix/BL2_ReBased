@@ -1,0 +1,19 @@
+# Standalone 32-bit clean-room Bink 2 runtime bridge helper (Wave G2-3).
+# Intentionally NOT listed in the workspace Cargo.toml so 64-bit Windows/Linux CI never requires
+# the i686 target. Zero external crate dependencies; dynamically loads the player's own installed
+# <BL2>/Binaries/Win32/bink2w32.dll at runtime via kernel32 LoadLibraryW / GetProcAddress.
+
+[workspace]
+
+[package]
+name = "ow-bink2-bridge"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "ow-bink2-bridge"
+path = "src/main.rs"
+
+[dependencies]
