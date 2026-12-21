@@ -11,17 +11,19 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ow_host::char_select_movie::{
-    CharacterSelectStage, CharacterSelectState,
-    CharacterSelectUiState, CustomizationSlot, CustomizeMenuEntry, MAX_CHARACTER_NAME_CHARS,
-    patch_swf_string_aliases, prepare_char_select_swf_bundle,
-    prepare_char_select_swf_bundle_cancellable, prepare_standin_mesh_cancellable,
-    should_run_char_select_stage,
+    CharacterSelectStage, CharacterSelectState, CharacterSelectUiState,
+    ConfirmedCharacterSelection, CustomizationSlot, CustomizeMenuEntry, MAX_CHARACTER_NAME_CHARS,
+    apply_confirmed_character_to_save, clamp_character_name, friendly_customization_stem_label,
+    is_fresh_new_game_opening_transition, patch_swf_string_aliases,
+    prepare_char_select_swf_bundle, prepare_char_select_swf_bundle_cancellable,
+    prepare_standin_mesh_cancellable, should_run_char_select_stage, show_all_stage_rect,
+    show_all_stage_uv_rect,
 };
 use ow_host::executor::block_on;
 use ow_host::load_character_movie::{
@@ -29,8 +31,36 @@ use ow_host::load_character_movie::{
     LoadCharacterStrings, discover_load_character_entries, prepare_load_character_swf_bundle,
     prepare_load_character_swf_bundle_cancellable,
 };
-use ow_host::pause_movie::VaultHunterClass;
-use ow_save::model::{PlayerSaveGame, write_host_session_file};
+use ow_host::pause_movie::{FrontEndMenuState, FrontEndPage, VaultHunterClass};
+use ow_save::campaign::{CampaignSaveState, FLAG_HUD_BOOTED};
+use ow_save::model::{
+    PlayerSaveGame, decode_host_session, write_host_session_file,
+};
+
+static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// RAII temporary directory guard ensuring failed assertions never leak temp folders.
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Self {
+        let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("{prefix}_{}_{}", std::process::id(), seq));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
 
 fn request_test_gpu() -> Option<(wgpu::Instance, wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
     let instance =
@@ -191,12 +221,8 @@ fn char_select_redux_state_machine_e2e_choose_customize_name_cap_confirm_fade_to
 
 #[test]
 fn load_character_stage_save_list_and_create_new_navigation_and_selection() {
-    let dir = std::env::temp_dir().join(format!(
-        "ow_charselect_e2e_saves_{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir_guard = TempDirGuard::new("ow_charselect_e2e_saves");
+    let dir = dir_guard.path();
 
     let mut save1 = PlayerSaveGame::new(1);
     save1.character.character_class = "GD_Siren.Character.CharClass_Siren".to_string();
@@ -214,8 +240,8 @@ fn load_character_stage_save_list_and_create_new_navigation_and_selection() {
 
     let strings = LoadCharacterStrings::default();
     let entries = discover_load_character_entries(
-        Some(&dir),
-        Some(&dir),
+        Some(dir),
+        Some(dir),
         &[
             VaultHunterClass::Commando,
             VaultHunterClass::Siren,
@@ -256,8 +282,6 @@ fn load_character_stage_save_list_and_create_new_navigation_and_selection() {
     );
     assert!(matches!(state2.cancel(), LoadCharacterOutcome::Cancelled));
     assert!(!state2.is_active());
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -318,11 +342,8 @@ fn swf_alias_patching_bounds_and_cancellable_workers_stop_cleanly() {
 #[test]
 fn mod_dir_cli_flag_discovers_valid_mod_and_refuses_missing_base_install() {
     let bin = env!("CARGO_BIN_EXE_ow-host");
-    let root = std::env::temp_dir().join(format!(
-        "ow_charselect_moddir_cli_{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&root);
+    let root_guard = TempDirGuard::new("ow_charselect_moddir_cli");
+    let root = root_guard.path();
 
     let fake_game = root.join("game");
     let cooked = fake_game.join("WillowGame").join("CookedPCConsole");
@@ -346,7 +367,7 @@ fn mod_dir_cli_flag_discovers_valid_mod_and_refuses_missing_base_install() {
     )
     .unwrap();
 
-    // 1. Valid base install + valid `--mod-dir` succeeds and logs discovered mod id.
+    // 1. Valid base install + valid `--mod-dir <path>` succeeds and logs discovered mod id.
     let ok_out = std::process::Command::new(bin)
         .arg("--game")
         .arg(&fake_game)
@@ -365,7 +386,33 @@ fn mod_dir_cli_flag_discovers_valid_mod_and_refuses_missing_base_install() {
         "expected discovered mod id in stdout, got:\n{stdout}"
     );
 
-    // 2. Missing base game install with `--mod-dir` MUST refuse cleanly (AGENTS.md Rule 11).
+    // 2. `--mod-dir=<path>` equals form also succeeds and discovers the mod cleanly.
+    let eq_out = std::process::Command::new(bin)
+        .arg("--game")
+        .arg(&fake_game)
+        .arg(format!("--mod-dir={}", mods_root.display()))
+        .output()
+        .expect("run ow-host --game --mod-dir=<path>");
+    assert!(
+        eq_out.status.success(),
+        "expected --mod-dir=<path> success, stderr: {}",
+        String::from_utf8_lossy(&eq_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&eq_out.stdout).contains("synth.sample_mod"),
+        "expected discovered mod id from --mod-dir=<path>"
+    );
+
+    // 3. Empty `--mod-dir=` is rejected with exit code 2.
+    let empty_eq = std::process::Command::new(bin)
+        .arg("--game")
+        .arg(&fake_game)
+        .arg("--mod-dir=")
+        .output()
+        .expect("run ow-host --mod-dir=");
+    assert_eq!(empty_eq.status.code(), Some(2), "empty --mod-dir= must exit 2");
+
+    // 4. Missing base game install with `--mod-dir` MUST refuse cleanly (AGENTS.md Rule 11).
     let bad_out = std::process::Command::new(bin)
         .arg("--game")
         .arg(root.join("missing_game"))
@@ -375,7 +422,7 @@ fn mod_dir_cli_flag_discovers_valid_mod_and_refuses_missing_base_install() {
         .expect("run ow-host missing game --mod-dir");
     assert!(!bad_out.status.success(), "missing base game must refuse");
 
-    // 3. Invalid/missing `--mod-dir` folder refuses cleanly.
+    // 5. Invalid/missing `--mod-dir` folder refuses cleanly (including on `--slice-gate`!).
     let bad_mod = std::process::Command::new(bin)
         .arg("--game")
         .arg(&fake_game)
@@ -385,7 +432,282 @@ fn mod_dir_cli_flag_discovers_valid_mod_and_refuses_missing_base_install() {
         .expect("run ow-host bad --mod-dir");
     assert!(!bad_mod.status.success(), "missing --mod-dir must refuse");
 
-    let _ = fs::remove_dir_all(&root);
+    let slice_gate_bad_mod = std::process::Command::new(bin)
+        .arg("--slice-gate")
+        .arg("--game")
+        .arg(&fake_game)
+        .arg("--mod-dir")
+        .arg(root.join("nonexistent_mods"))
+        .output()
+        .expect("run ow-host --slice-gate bad --mod-dir");
+    assert!(
+        !slice_gate_bad_mod.status.success(),
+        "--slice-gate with invalid --mod-dir must refuse cleanly (not silently ignore)"
+    );
+    let sg_stderr = String::from_utf8_lossy(&slice_gate_bad_mod.stderr);
+    assert!(
+        sg_stderr.contains("--mod-dir"),
+        "expected --mod-dir validation error on --slice-gate, got:\n{sg_stderr}"
+    );
+}
+
+#[test]
+fn escape_on_choose_character_cancels_cleanly_without_confirmation() {
+    let mut st = CharacterSelectState::synthetic_default();
+    assert_eq!(st.ui_state, CharacterSelectUiState::ChooseCharacter);
+    assert!(!st.is_cancelled());
+    assert!(!st.is_complete());
+    assert!(st.confirmed_selection().is_none());
+
+    // Enter customize, then Esc backs up to ChooseCharacter (NOT cancelled yet!).
+    assert!(st.enter_customize());
+    assert!(st.back());
+    assert_eq!(st.ui_state, CharacterSelectUiState::ChooseCharacter);
+    assert!(!st.is_cancelled());
+    assert!(!st.is_complete());
+
+    // Pressing Esc on ChooseCharacter marks cancelled, completes cleanly (is_active == false),
+    // leaves confirmed_selection == None, and prevents accidental post-cancel confirmation.
+    assert!(st.back());
+    assert!(st.is_cancelled());
+    assert!(st.is_complete());
+    assert!(st.confirmed_selection().is_none());
+    assert!(!st.accept(), "post-cancel accept must be a no-op");
+    assert!(!st.confirm_character(), "post-cancel confirm must be a no-op");
+    assert!(st.confirmed_selection().is_none());
+}
+
+#[test]
+fn continue_on_level1_zero_xp_glacial_save_never_triggers_new_game_or_overwrites_identity() {
+    let mut lv1_glacial_save = PlayerSaveGame::new(1);
+    lv1_glacial_save.character.character_class =
+        VaultHunterClass::Assassin.character_class_path().to_string();
+    lv1_glacial_save.character.character_name = "SynthZer0Saved".to_string();
+    lv1_glacial_save.character.head_customization = "Synth Custom Head".to_string();
+    lv1_glacial_save.character.skin_customization = "Synth Custom Skin".to_string();
+    lv1_glacial_save.character.level = 1;
+    lv1_glacial_save.character.experience = 0;
+    lv1_glacial_save.campaign = CampaignSaveState::new_game_opening();
+    lv1_glacial_save.campaign.current_map = "Glacial_P".to_string();
+    lv1_glacial_save.world.last_map_name = "Glacial_P".to_string();
+
+    // 1. User clicks CONTINUE on Menumap (Main page, index 0, has_saved_session = true) for a
+    //    Lv1 / 0-XP / empty-gear Glacial_P save: MUST NOT trigger New Game / CharacterSelectStage!
+    let mut fe_continue = FrontEndMenuState::new(true);
+    fe_continue.page = FrontEndPage::Main;
+    fe_continue.selected_index = 0;
+    assert!(
+        !is_fresh_new_game_opening_transition(
+            true,
+            "Glacial_P",
+            Some(&lv1_glacial_save),
+            Some(&lv1_glacial_save),
+            Some(&fe_continue),
+        ),
+        "Continue on a Lv1 / 0-XP Glacial_P save must NEVER be mistaken for New Game"
+    );
+
+    // 2. Without outgoing FrontEndMenuState, an existing Glacial_P pre-Menumap save on disk also
+    //    conservatively returns false.
+    assert!(!is_fresh_new_game_opening_transition(
+        true,
+        "Glacial_P",
+        Some(&lv1_glacial_save),
+        Some(&lv1_glacial_save),
+        None,
+    ));
+
+    // 3. Progressed Lv1 / 0-XP Glacial_P save (e.g. story flag set or intro completed) -> false.
+    let mut progressed = lv1_glacial_save.clone();
+    progressed.campaign.mark_story_flag(FLAG_HUD_BOOTED);
+    let mut fe_new_game = FrontEndMenuState::new(true);
+    fe_new_game.page = FrontEndPage::SelectCharacter;
+    assert!(!is_fresh_new_game_opening_transition(
+        true,
+        "Glacial_P",
+        Some(&progressed),
+        None,
+        Some(&fe_new_game),
+    ));
+
+    // 4. Fast travel back to Glacial_P from another map (came_from_menumap = false) -> false.
+    assert!(!is_fresh_new_game_opening_transition(
+        false,
+        "Glacial_P",
+        Some(&lv1_glacial_save),
+        None,
+        None,
+    ));
+
+    // 5. Genuine New Game from Menumap (SelectCharacter page OR Main index 1) into Glacial_P with
+    //    pristine opening save -> true (even if an old Lv1 Glacial_P save existed in the slot!).
+    assert!(is_fresh_new_game_opening_transition(
+        true,
+        "Glacial_P",
+        Some(&lv1_glacial_save),
+        Some(&lv1_glacial_save),
+        Some(&fe_new_game),
+    ));
+    let mut fe_direct_new = FrontEndMenuState::new(true);
+    fe_direct_new.page = FrontEndPage::Main;
+    fe_direct_new.selected_index = 1;
+    assert!(is_fresh_new_game_opening_transition(
+        true,
+        "Glacial_P",
+        Some(&lv1_glacial_save),
+        Some(&lv1_glacial_save),
+        Some(&fe_direct_new),
+    ));
+    assert!(is_fresh_new_game_opening_transition(
+        true,
+        "Glacial_P",
+        Some(&lv1_glacial_save),
+        None,
+        None,
+    ));
+}
+
+#[test]
+fn apply_confirmed_character_persists_head_and_skin_customizations_through_owsv_roundtrip() {
+    let mut save = PlayerSaveGame::new(1);
+    let sel = ConfirmedCharacterSelection {
+        class: VaultHunterClass::Siren,
+        head_index: 2,
+        skin_index: 1,
+        head_name: "Synth Metal Head".to_string(),
+        skin_name: "Synth Neon Skin".to_string(),
+        player_name: "SynthMaya01".to_string(),
+    };
+    apply_confirmed_character_to_save(&mut save, &sel);
+
+    assert_eq!(
+        save.character.character_class,
+        VaultHunterClass::Siren.character_class_path()
+    );
+    assert_eq!(save.character.character_name, "SynthMaya01");
+    assert_eq!(save.character.head_customization, "Synth Metal Head");
+    assert_eq!(save.character.skin_customization, "Synth Neon Skin");
+
+    // Round-trip through OWSV codec to prove persisted fields survive disk serialization.
+    let encoded = save.encode_host_session().expect("encode OWSV");
+    let decoded = decode_host_session(&encoded).expect("decode OWSV");
+    assert_eq!(decoded.character.character_class, save.character.character_class);
+    assert_eq!(decoded.character.character_name, "SynthMaya01");
+    assert_eq!(decoded.character.head_customization, "Synth Metal Head");
+    assert_eq!(decoded.character.skin_customization, "Synth Neon Skin");
+
+    // Empty head/skin strings must not wipe out existing customizations.
+    let empty_cust = ConfirmedCharacterSelection {
+        class: VaultHunterClass::Commando,
+        head_index: 0,
+        skin_index: 0,
+        head_name: "   ".to_string(),
+        skin_name: String::new(),
+        player_name: "SynthAxton".to_string(),
+    };
+    apply_confirmed_character_to_save(&mut save, &empty_cust);
+    assert_eq!(save.character.head_customization, "Synth Metal Head");
+    assert_eq!(save.character.skin_customization, "Synth Neon Skin");
+}
+
+#[test]
+fn utf8_multibyte_and_control_chars_in_names_and_customization_stems_are_safe() {
+    // Control chars including NUL, ESC, CR, LF stripped; multi-byte Unicode capped cleanly at 15 chars.
+    let raw = "é\0日本\r\n語🚀🔥✨\x1bABCDEFGH123456";
+    let clamped = clamp_character_name(raw);
+    assert_eq!(clamped.chars().count(), MAX_CHARACTER_NAME_CHARS);
+    assert!(!clamped.chars().any(char::is_control));
+    assert_eq!(clamped, "é日本語🚀🔥✨ABCDEFGH");
+
+    let mut st = CharacterSelectState::synthetic_default();
+    assert!(st.enter_customize());
+    st.set_player_name("αβγδεζηθικλμνξοπρ");
+    assert_eq!(st.player_name.chars().count(), MAX_CHARACTER_NAME_CHARS);
+    assert!(!st.push_name_char('\0'));
+    assert!(!st.push_name_char('\n'));
+    assert!(!st.push_name_char('ω'));
+    assert!(st.backspace_name());
+    assert!(st.push_name_char('🚀'));
+    assert_eq!(st.player_name.chars().count(), MAX_CHARACTER_NAME_CHARS);
+
+    // Non-ASCII filenames must NEVER panic on char-boundary slicing in friendly_customization_stem_label.
+    assert_eq!(
+        friendly_customization_stem_label("CD_Siren_Head_Default_SF.upk", "CD_Siren", "Head"),
+        "Default"
+    );
+    assert_eq!(
+        friendly_customization_stem_label("CD_Siren_Head_Synth_Crown_SF.upk", "CD_Siren", "Head"),
+        "Synth Crown"
+    );
+    assert_eq!(
+        friendly_customization_stem_label("éééééééééé_Head_Alt_SF.upk", "CD_Siren", "Head"),
+        "éééééééééé Head Alt"
+    );
+    assert_eq!(
+        friendly_customization_stem_label("日本語.upk", "CD_Siren", "Skin"),
+        "日本語"
+    );
+}
+
+#[test]
+fn html_flagged_define_edit_text_xml_escapes_raw_string_alias_placeholders() {
+    fn build_fws_tag37(html_flag: bool, initial_text: &str) -> Vec<u8> {
+        let mut swf = vec![b'F', b'W', b'S', 8, 0, 0, 0, 0, 0x00, 0, 24, 1, 0];
+        let flags2 = if html_flag { 0x02 } else { 0x00 };
+        let mut body = vec![1, 0, 0x00, 0x80, flags2, 0x00];
+        body.extend_from_slice(initial_text.as_bytes());
+        body.push(0);
+        let hdr = (37u16 << 6) | 0x3F;
+        swf.extend_from_slice(&hdr.to_le_bytes());
+        swf.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        swf.extend_from_slice(&body);
+        swf.extend_from_slice(&0u16.to_le_bytes());
+        let total = swf.len() as u32;
+        swf[4..8].copy_from_slice(&total.to_le_bytes());
+        swf
+    }
+
+    let mut aliases = BTreeMap::new();
+    aliases.insert("GFx_Cancel".to_string(), "A & <B> \"C\"".to_string());
+
+    // HTML-flagged DefineEditText (Flags2 & 0x02) MUST XML-escape raw $<StringAliasMap:...> too!
+    let html_swf = build_fws_tag37(true, "<p>$<StringAliasMap:GFx_Cancel></p>");
+    let patched_html = patch_swf_string_aliases(&html_swf, &aliases).expect("patched html tag 37");
+    let patched_html_str = String::from_utf8_lossy(&patched_html);
+    assert!(
+        patched_html_str.contains("<p>A &amp; &lt;B&gt; &quot;C&quot;</p>"),
+        "HTML-flagged tag 37 must XML-escape raw placeholders, got: {patched_html_str:?}"
+    );
+
+    // Non-HTML DefineEditText (Flags2 == 0) keeps plain unescaped text.
+    let plain_swf = build_fws_tag37(false, "$<StringAliasMap:GFx_Cancel>");
+    let patched_plain = patch_swf_string_aliases(&plain_swf, &aliases).expect("patched plain tag 37");
+    let patched_plain_str = String::from_utf8_lossy(&patched_plain);
+    assert!(
+        patched_plain_str.contains("A & <B> \"C\""),
+        "plain tag 37 must keep plain text, got: {patched_plain_str:?}"
+    );
+}
+
+#[test]
+fn show_all_stage_rect_aligns_16_9_ultrawide_and_4_3_viewports() {
+    // Exact 16:9 fills full viewport.
+    assert_eq!(show_all_stage_rect((1280, 720), (1280.0, 720.0)), (0.0, 0.0, 1280.0, 720.0));
+    assert_eq!(show_all_stage_uv_rect((1280, 720), (1280.0, 720.0)), [0.0, 0.0, 1.0, 1.0]);
+
+    // 21:9 ultrawide (2560x1080) -> centered pillarbox (1920x1080 at x=320, UV [0.125, 0, 0.875, 1]).
+    let (rx, ry, rw, rh) = show_all_stage_rect((2560, 1080), (1280.0, 720.0));
+    assert!((rx - 320.0).abs() < 0.01 && ry == 0.0);
+    assert!((rw - 1920.0).abs() < 0.01 && (rh - 1080.0).abs() < 0.01);
+    let uv = show_all_stage_uv_rect((2560, 1080), (1280.0, 720.0));
+    assert!((uv[0] - 0.125).abs() < 1e-4 && uv[1] == 0.0 && (uv[2] - 0.875).abs() < 1e-4 && uv[3] == 1.0);
+
+    // 4:3 (1024x768) -> centered letterbox (1024x576 at y=96, UV [0, 0.125, 1, 0.875]).
+    let (rx2, ry2, rw2, rh2) = show_all_stage_rect((1024, 768), (1280.0, 720.0));
+    assert!(rx2 == 0.0 && (ry2 - 96.0).abs() < 0.01);
+    assert!((rw2 - 1024.0).abs() < 0.01 && (rh2 - 576.0).abs() < 0.01);
+    let uv2 = show_all_stage_uv_rect((1024, 768), (1280.0, 720.0));
+    assert!(uv2[0] == 0.0 && (uv2[1] - 0.125).abs() < 1e-4 && uv2[2] == 1.0 && (uv2[3] - 0.875).abs() < 1e-4);
 }
 
 #[test]

@@ -41,7 +41,7 @@ use ow_ui::movie::{AsValue, MovieCallback, MovieDescriptor, MovieHandle, MoviePl
 
 use crate::char_select_movie::{
     DEFAULT_CHAR_SELECT_ORDER, normalize_as_target_path, patch_swf_string_aliases,
-    resolve_string_alias_markup,
+    resolve_string_alias_markup, show_all_stage_rect,
 };
 use crate::loading_screen::friendly_map_title;
 use crate::pause_movie::VaultHunterClass;
@@ -462,8 +462,15 @@ pub fn discover_load_character_entries(
             let Some(bytes) = read_file_bytes_bounded(&path, max_owsv_u64) else {
                 continue;
             };
-            let Ok(save) = decode_host_session(&bytes) else {
-                continue;
+            let save = match decode_host_session(&bytes) {
+                Ok(save) => save,
+                Err(err) => {
+                    eprintln!(
+                        "load_character_movie: skipping unreadable .owsv {}: {err}",
+                        path.display()
+                    );
+                    continue;
+                }
             };
             let slot = path
                 .file_stem()
@@ -483,8 +490,16 @@ pub fn discover_load_character_entries(
         .into_iter()
         .take(MAX_DISCOVERED_SAVES.saturating_sub(entries.len()))
     {
-        if let Ok((_save, summary)) = import_bl2_sav_file(&path) {
-            entries.push(LoadCharacterEntry::from_bl2_sav(path, summary, false));
+        match import_bl2_sav_file(&path) {
+            Ok((_save, summary)) => {
+                entries.push(LoadCharacterEntry::from_bl2_sav(path, summary, false));
+            }
+            Err(err) => {
+                eprintln!(
+                    "load_character_movie: skipping unreadable BL2 .sav {}: {err}",
+                    path.display()
+                );
+            }
         }
     }
 
@@ -666,68 +681,105 @@ pub fn prepare_load_character_swf_bundle_cancellable(
     let mut virtual_assets: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut font_libs: BTreeMap<String, BTreeMap<String, Vec<u8>>> = BTreeMap::new();
 
-    if let Ok(fonts_swf) =
-        convert_package_movie(&startup_pkg, "UI_FontsEn.FontsEn", &cooked, None, None)
-    {
-        if let Ok(exported) = extract_exported_fonts(&fonts_swf.bytes)
-            && !exported.is_empty()
-        {
-            font_libs.insert("gfxfontlib.swf".to_string(), exported);
+    match convert_package_movie(&startup_pkg, "UI_FontsEn.FontsEn", &cooked, None, None) {
+        Ok(fonts_swf) => {
+            match extract_exported_fonts(&fonts_swf.bytes) {
+                Ok(exported) if !exported.is_empty() => {
+                    font_libs.insert("gfxfontlib.swf".to_string(), exported);
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    eprintln!(
+                        "load_character_movie: failed extracting UI_FontsEn.FontsEn fonts: {err}"
+                    );
+                }
+            }
+            for key in [
+                "gfxfontlib.swf",
+                "UI_Lobby_LoadCharacter/gfxfontlib.swf",
+                "SharedWillowFrontEnd/gfxfontlib.swf",
+                "SharedWillowComponents/gfxfontlib.swf",
+                "SharedComponents/gfxfontlib.swf",
+            ] {
+                virtual_assets.insert(key.to_string(), fonts_swf.bytes.clone());
+            }
         }
-        for key in [
-            "gfxfontlib.swf",
-            "UI_Lobby_LoadCharacter/gfxfontlib.swf",
-            "SharedWillowFrontEnd/gfxfontlib.swf",
-            "SharedWillowComponents/gfxfontlib.swf",
-            "SharedComponents/gfxfontlib.swf",
-        ] {
-            virtual_assets.insert(key.to_string(), fonts_swf.bytes.clone());
+        Err(err) => {
+            eprintln!("load_character_movie: failed converting UI_FontsEn.FontsEn: {err}");
         }
     }
 
     let font_arg = (!font_libs.is_empty()).then_some(&font_libs);
-    if let Ok(shared_fe) = convert_package_movie(
+    match convert_package_movie(
         &startup_pkg,
         "SharedWillowFrontEnd.SharedWillowFrontEnd",
         &cooked,
         loc_opt,
         font_arg,
     ) {
-        virtual_assets.insert(
-            "SharedWillowFrontEnd/SharedWillowFrontEnd.swf".to_string(),
-            shared_fe.bytes,
-        );
+        Ok(shared_fe) => {
+            virtual_assets.insert(
+                "SharedWillowFrontEnd/SharedWillowFrontEnd.swf".to_string(),
+                shared_fe.bytes,
+            );
+        }
+        Err(err) => {
+            eprintln!(
+                "load_character_movie: failed converting SharedWillowFrontEnd.SharedWillowFrontEnd: {err}"
+            );
+        }
     }
 
     if cancel.load(Ordering::Acquire) {
         return Err("UI_Lobby_LoadCharacter preparation cancelled".to_string());
     }
-    if let Ok(Some(willow_path)) = install::resolve_child(&cooked, "WillowGame.upk")
-        && let Ok(willow_pkg) = Package::load(&willow_path)
-    {
-        if let Ok(shared_comp) = convert_package_movie(
-            &willow_pkg,
-            "SharedWillowComponents.SharedWillowComponents",
-            &cooked,
-            loc_opt,
-            font_arg,
-        ) {
-            virtual_assets.insert(
-                "SharedWillowComponents/SharedWillowComponents.swf".to_string(),
-                shared_comp.bytes,
-            );
-        }
-        if let Ok(console_comp) = convert_package_movie(
-            &willow_pkg,
-            "SharedComponents.ConsoleComponents",
-            &cooked,
-            loc_opt,
-            font_arg,
-        ) {
-            virtual_assets.insert(
-                "SharedComponents/ConsoleComponents.swf".to_string(),
-                console_comp.bytes,
-            );
+    if let Ok(Some(willow_path)) = install::resolve_child(&cooked, "WillowGame.upk") {
+        match Package::load(&willow_path) {
+            Ok(willow_pkg) => {
+                match convert_package_movie(
+                    &willow_pkg,
+                    "SharedWillowComponents.SharedWillowComponents",
+                    &cooked,
+                    loc_opt,
+                    font_arg,
+                ) {
+                    Ok(shared_comp) => {
+                        virtual_assets.insert(
+                            "SharedWillowComponents/SharedWillowComponents.swf".to_string(),
+                            shared_comp.bytes,
+                        );
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "load_character_movie: failed converting SharedWillowComponents.SharedWillowComponents: {err}"
+                        );
+                    }
+                }
+                match convert_package_movie(
+                    &willow_pkg,
+                    "SharedComponents.ConsoleComponents",
+                    &cooked,
+                    loc_opt,
+                    font_arg,
+                ) {
+                    Ok(console_comp) => {
+                        virtual_assets.insert(
+                            "SharedComponents/ConsoleComponents.swf".to_string(),
+                            console_comp.bytes,
+                        );
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "load_character_movie: failed converting SharedComponents.ConsoleComponents: {err}"
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                eprintln!(
+                    "load_character_movie: failed loading WillowGame.upk for shared UI libs: {err}"
+                );
+            }
         }
     }
 
@@ -1084,14 +1136,21 @@ impl LoadCharacterMovieStage {
     }
 
     /// Maps a viewport pixel coordinate to a visible list slot index (`0..visible_slots`) inside
-    /// `UI_Lobby_LoadCharacter`'s left character list column (**UNVERIFIED** host layout bounds).
+    /// `UI_Lobby_LoadCharacter`'s left character list column, compensating for 16:9 `ShowAll`
+    /// letterboxing/pillarboxing on non-16:9 displays (**UNVERIFIED** host layout bounds).
     fn hit_test_visible_slot(&self, px: f64, py: f64) -> Option<usize> {
-        let (w, h) = (f64::from(self.render_size.0), f64::from(self.render_size.1));
-        if w <= 0.0 || h <= 0.0 {
+        if self.render_size.0 == 0 || self.render_size.1 == 0 {
             return None;
         }
-        let nx = px / w;
-        let ny = py / h;
+        let (rx, ry, rw, rh) = show_all_stage_rect(self.render_size, (1280.0, 720.0));
+        if rw <= 0.0 || rh <= 0.0 {
+            return None;
+        }
+        let nx = (px - f64::from(rx)) / f64::from(rw);
+        let ny = (py - f64::from(ry)) / f64::from(rh);
+        if !(0.0..=1.0).contains(&nx) || !(0.0..=1.0).contains(&ny) {
+            return None;
+        }
         // Left-center character list card region on 1280x720 stage.
         if !(0.12..=0.56).contains(&nx) || !(0.22..=0.78).contains(&ny) {
             return None;
@@ -1302,24 +1361,30 @@ mod tests {
 
     #[test]
     fn discover_load_character_entries_reads_synthetic_owsv_and_appends_create_new() {
-        let dir = std::env::temp_dir().join(format!(
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = TempDirGuard(std::env::temp_dir().join(format!(
             "ow_load_char_disc_{}",
             std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        )));
+        let _ = fs::remove_dir_all(&dir.0);
+        fs::create_dir_all(&dir.0).unwrap();
 
         let mut save = PlayerSaveGame::new(2);
         save.character.character_class = "GD_Siren.Character.CharClass_Siren".to_string();
         save.character.character_name = "SynthHero".to_string();
         save.character.level = 7;
         save.campaign.current_map = "SouthernShelf_P".to_string();
-        write_host_session_file(&dir.join("slot_2.owsv"), &save).unwrap();
+        write_host_session_file(&dir.0.join("slot_2.owsv"), &save).unwrap();
 
         let strings = LoadCharacterStrings::default();
         let entries = discover_load_character_entries(
-            Some(&dir),
-            Some(&dir),
+            Some(&dir.0),
+            Some(&dir.0),
             &DEFAULT_CHAR_SELECT_ORDER[..4],
             &strings,
         );
@@ -1330,7 +1395,5 @@ mod tests {
         assert_eq!(entries[0].map_name, "SouthernShelf_P");
         assert!(entries[1].is_create_new());
         assert_eq!(entries[1].character_name, "Create New Commando");
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }

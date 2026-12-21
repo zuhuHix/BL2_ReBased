@@ -20,6 +20,7 @@ use ow_host::app::{self, Outcome, RunOptions, StartupIntroHook};
 use ow_host::args::{self, Command};
 use ow_host::char_select_movie::{
     CharacterSelectStage, CharacterSelectSwfBundle, ConfirmedCharacterSelection,
+    apply_confirmed_character_to_save, is_fresh_new_game_opening_transition,
     prepare_char_select_swf_bundle_cancellable, should_run_char_select_stage,
 };
 use ow_host::gpu;
@@ -298,6 +299,7 @@ struct Bl2IntroAndLoadingHook {
     char_select_worker: Option<std::thread::JoinHandle<()>>,
     char_select_bundle: Option<CharacterSelectSwfBundle>,
     char_select: Option<CharacterSelectStage>,
+    char_select_cancelled: bool,
     confirmed_character_out: Option<Arc<Mutex<Option<ConfirmedCharacterSelection>>>>,
     loader_ready: bool,
 }
@@ -388,6 +390,7 @@ impl Bl2IntroAndLoadingHook {
             char_select_worker,
             char_select_bundle: None,
             char_select: None,
+            char_select_cancelled: false,
             confirmed_character_out,
             loader_ready: false,
         }
@@ -427,7 +430,7 @@ impl Bl2IntroAndLoadingHook {
     }
 
     fn char_select_pending(&self) -> bool {
-        if !self.want_char_select {
+        if !self.want_char_select || self.was_cancelled() {
             return false;
         }
         if !self.char_select_attempted {
@@ -439,6 +442,14 @@ impl Bl2IntroAndLoadingHook {
     }
 
     fn flush_confirmed_character(&mut self) {
+        if self.was_cancelled() {
+            if let Some(out) = self.confirmed_character_out.as_ref()
+                && let Ok(mut guard) = out.lock()
+            {
+                *guard = None;
+            }
+            return;
+        }
         if let Some(stage) = self.char_select.as_ref()
             && let Some(selection) = stage.confirmed_selection().cloned()
             && let Some(out) = self.confirmed_character_out.as_ref()
@@ -516,6 +527,9 @@ impl Drop for Bl2IntroAndLoadingHook {
 
 impl StartupIntroHook for Bl2IntroAndLoadingHook {
     fn is_active(&self) -> bool {
+        if self.was_cancelled() {
+            return false;
+        }
         if !self.intro_state.is_complete() {
             return true;
         }
@@ -529,6 +543,14 @@ impl StartupIntroHook for Bl2IntroAndLoadingHook {
             return true;
         }
         self.char_select_pending()
+    }
+
+    fn was_cancelled(&self) -> bool {
+        self.char_select_cancelled
+            || self
+                .char_select
+                .as_ref()
+                .is_some_and(CharacterSelectStage::is_cancelled)
     }
 
     fn on_handoff(&mut self) {
@@ -592,7 +614,10 @@ impl StartupIntroHook for Bl2IntroAndLoadingHook {
             && stage.is_active()
         {
             stage.window_event(event);
-            if let Some(selection) = stage.confirmed_selection().cloned()
+            if stage.is_cancelled() {
+                self.char_select_cancelled = true;
+                self.flush_confirmed_character();
+            } else if let Some(selection) = stage.confirmed_selection().cloned()
                 && let Some(out) = self.confirmed_character_out.as_ref()
                 && let Ok(mut guard) = out.lock()
             {
@@ -758,7 +783,15 @@ impl StartupIntroHook for Bl2IntroAndLoadingHook {
                         &bundle,
                         size,
                     ) {
-                        Ok(stage) => self.char_select = Some(stage),
+                        Ok(mut stage) => {
+                            if let Ok(Some(cooked)) =
+                                ow_core::install::cooked_folder(&self.install_root)
+                            {
+                                let audio = ow_host::audio::AudioEngine::new_optional(&cooked);
+                                stage.attach_audio_engine(Arc::new(Mutex::new(audio)));
+                            }
+                            self.char_select = Some(stage);
+                        }
                         Err(err) => {
                             eprintln!(
                                 "ow-host: skipping UI_CharacterSelectRedux.CharacterSelectRedux ({err}); proceeding to Glacial_P"
@@ -788,10 +821,20 @@ impl StartupIntroHook for Bl2IntroAndLoadingHook {
                 && stage.is_active()
             {
                 stage.encode(device, queue, encoder, target, size, dt)?;
+                if stage.is_cancelled() {
+                    self.char_select_cancelled = true;
+                }
                 if !stage.is_active() {
                     self.flush_confirmed_character();
                 }
                 return Ok(true);
+            }
+            if self
+                .char_select
+                .as_ref()
+                .is_some_and(CharacterSelectStage::is_cancelled)
+            {
+                self.char_select_cancelled = true;
             }
             self.flush_confirmed_character();
             self.char_select = None;
@@ -819,18 +862,11 @@ use std::time::Duration;
 const CLASSIC_RESPAWN_USAGE_NOTE: &str =
     "       optional --play flags: [--classic-respawn] [--mod-dir PATH]... (repeatable mod SDK directory root; requires installed BL2)";
 
-fn validate_and_log_mod_dirs(game: &Path, mod_dirs: &[PathBuf]) -> Result<(), ExitCode> {
+fn validate_and_log_mod_dirs(install: &ow_host::Install, mod_dirs: &[PathBuf]) -> Result<(), ExitCode> {
     if mod_dirs.is_empty() {
         return Ok(());
     }
-    let install = match ow_host::find_install(game) {
-        Ok(i) => i,
-        Err(e) => {
-            eprintln!("ow-host: --mod-dir requires a valid Borderlands 2 install: {e} (AGENTS.md rule 11)");
-            return Err(ExitCode::from(1));
-        }
-    };
-    match ow_host::mod_sdk::ModRegistry::discover_for_install(&install, mod_dirs) {
+    match ow_host::mod_sdk::ModRegistry::discover_for_install(install, mod_dirs) {
         Ok(registry) => {
             let mods = registry.mods();
             if mods.is_empty() {
@@ -875,7 +911,17 @@ fn main() -> ExitCode {
                 eprintln!("ow-host: --mod-dir needs a directory path\n{}\n{CLASSIC_RESPAWN_USAGE_NOTE}", args::USAGE);
                 return ExitCode::from(2);
             };
+            if path.is_empty() {
+                eprintln!("ow-host: --mod-dir path cannot be empty\n{}\n{CLASSIC_RESPAWN_USAGE_NOTE}", args::USAGE);
+                return ExitCode::from(2);
+            }
             mod_dirs.push(PathBuf::from(path));
+        } else if let Some(val) = arg.to_str().and_then(|s| s.strip_prefix("--mod-dir=")) {
+            if val.is_empty() {
+                eprintln!("ow-host: --mod-dir= path cannot be empty\n{}\n{CLASSIC_RESPAWN_USAGE_NOTE}", args::USAGE);
+                return ExitCode::from(2);
+            }
+            mod_dirs.push(PathBuf::from(val));
         } else if arg
             .to_str()
             .is_some_and(|s| s.eq_ignore_ascii_case("-nostartupmovies") || s.eq_ignore_ascii_case("--nostartupmovies"))
@@ -919,18 +965,18 @@ fn main() -> ExitCode {
     };
     match command {
         Command::HeadlessProbe => probe(),
-        Command::Check { game } => match check(&game).and_then(|()| validate_and_log_mod_dirs(&game, &mod_dirs)) {
+        Command::Check { game } => match check(&game).and_then(|install| validate_and_log_mod_dirs(&install, &mod_dirs)) {
             Ok(()) => {
                 println!("Install check only; add --window or --frames N to open the host window.");
                 ExitCode::SUCCESS
             }
             Err(code) => code,
         },
-        Command::Walk { game } => match check(&game).and_then(|()| validate_and_log_mod_dirs(&game, &mod_dirs)) {
+        Command::Walk { game } => match check(&game).and_then(|install| validate_and_log_mod_dirs(&install, &mod_dirs)) {
             Ok(()) => walk(&game),
             Err(code) => code,
         },
-        Command::Scene { game, map, frames, vsync, time_limit, size, screenshot } => match check(&game).and_then(|()| validate_and_log_mod_dirs(&game, &mod_dirs)) {
+        Command::Scene { game, map, frames, vsync, time_limit, size, screenshot } => match check(&game).and_then(|install| validate_and_log_mod_dirs(&install, &mod_dirs)) {
             Ok(()) => scene_window(
                 &game,
                 &map,
@@ -961,7 +1007,7 @@ fn main() -> ExitCode {
             import_bl2_save,
             front_end,
             skip_intro,
-        } => match check(&game).and_then(|()| validate_and_log_mod_dirs(&game, &mod_dirs)) {
+        } => match check(&game).and_then(|install| validate_and_log_mod_dirs(&install, &mod_dirs)) {
             Ok(()) => play(
                 &game,
                 &map,
@@ -1003,7 +1049,7 @@ fn main() -> ExitCode {
             save_slot,
             import_bl2_save,
             front_end,
-        } => match check(&game).and_then(|()| validate_and_log_mod_dirs(&game, &mod_dirs)) {
+        } => match check(&game).and_then(|install| validate_and_log_mod_dirs(&install, &mod_dirs)) {
             Ok(()) => play(
                 &game,
                 &map,
@@ -1021,6 +1067,33 @@ fn main() -> ExitCode {
             Err(code) => code,
         },
         Command::SliceGate { game, cooked, windowed, past_errors, ui_swfs, vsync, size } => {
+            if !mod_dirs.is_empty() {
+                let install_res = if let Some(ref g) = game {
+                    check(g)
+                } else if let Some(ref c) = cooked {
+                    let inferred_root = c
+                        .parent()
+                        .and_then(|p| p.parent())
+                        .filter(|r| r.is_dir())
+                        .unwrap_or(c.as_path());
+                    Ok(ow_host::Install {
+                        root: inferred_root.to_path_buf(),
+                        cooked: c.clone(),
+                    })
+                } else {
+                    eprintln!(
+                        "ow-host: --mod-dir with --slice-gate requires --game or --cooked (AGENTS.md rule 11)"
+                    );
+                    Err(ExitCode::from(2))
+                };
+                let install = match install_res {
+                    Ok(i) => i,
+                    Err(code) => return code,
+                };
+                if let Err(code) = validate_and_log_mod_dirs(&install, &mod_dirs) {
+                    return code;
+                }
+            }
             let mode = match ow_core::parity::init_parity_mode() {
                 Ok(m) => m,
                 Err(e) => {
@@ -1043,7 +1116,7 @@ fn main() -> ExitCode {
             };
             ow_host::slice_gate::run(&config, mode)
         }
-        Command::Window { game, frames, vsync, time_limit } => match check(&game).and_then(|()| validate_and_log_mod_dirs(&game, &mod_dirs)) {
+        Command::Window { game, frames, vsync, time_limit } => match check(&game).and_then(|install| validate_and_log_mod_dirs(&install, &mod_dirs)) {
             Ok(()) => window(RunOptions {
                 frames,
                 vsync,
@@ -1055,11 +1128,11 @@ fn main() -> ExitCode {
     }
 }
 
-fn check(game: &std::path::Path) -> Result<(), ExitCode> {
+fn check(game: &std::path::Path) -> Result<ow_host::Install, ExitCode> {
     match ow_host::find_install(game) {
         Ok(install) => {
             println!("Borderlands 2 install found: {}", install.cooked.display());
-            Ok(())
+            Ok(install)
         }
         Err(e) => {
             eprintln!("ow-host refuses to start: {e}. The original game must be installed (AGENTS.md rule 11).");
@@ -3000,6 +3073,8 @@ struct ActivePersistentSessionHandles {
     draw: Rc<RefCell<ow_host::play::PlayDrawReport>>,
     action_bridge: ow_host::play::ActionBridge,
     attached: Rc<Cell<bool>>,
+    is_menu_map: bool,
+    pre_menumap_save: Option<ow_save::model::PlayerSaveGame>,
 }
 
 fn print_windowed_play_session_summary(
@@ -3118,57 +3193,71 @@ fn run_persistent_windowed_play(
 
     let active_handles: Rc<RefCell<Option<ActivePersistentSessionHandles>>> =
         Rc::new(RefCell::new(None));
-    let has_weapon_arg = weapon.is_some();
-    let roll_guns_owned = roll_guns.to_vec();
+    #[derive(Clone)]
+    struct PersistentMapSpawner {
+        install: ow_host::Install,
+        window: PlayWindow,
+        parsed_weapon_spec: Option<ow_items::data::WeaponSpec>,
+        ui_movies: Vec<ow_ui::movie::MovieDescriptor>,
+        has_weapon_arg: bool,
+        roll_guns_owned: Vec<String>,
+        on_world: bool,
+        save_slot: Option<u32>,
+        active_handles: Rc<RefCell<Option<ActivePersistentSessionHandles>>>,
+        hop_count: Rc<Cell<usize>>,
+    }
 
-    let spawn_map_session = {
-        let install = install.clone();
-        let window = window.clone();
-        let parsed_weapon_spec = parsed_weapon_spec.clone();
-        let ui_movies = ui_movies.clone();
-        let roll_guns_owned = roll_guns_owned.clone();
-        let active_handles = Rc::clone(&active_handles);
-        move |target_map: &str,
-              front_end: bool,
-              carryover: Option<ow_save::model::PlayerSaveGame>,
-              hop_index: usize|
-              -> Result<PendingLoadingSession<PlayWorld>, String> {
-            let (map, map_file) = sanctuary::resolve_map(&install.cooked, target_map)
+    impl PersistentMapSpawner {
+        fn spawn(
+            &self,
+            target_map: &str,
+            front_end: bool,
+            carryover: Option<ow_save::model::PlayerSaveGame>,
+            is_new_game_opening: bool,
+            cancel_restore_save: Option<ow_save::model::PlayerSaveGame>,
+            hop_index: usize,
+        ) -> Result<PendingLoadingSession<PlayWorld>, String> {
+            let (map, map_file) = sanctuary::resolve_map(&self.install.cooked, target_map)
                 .map_err(|e| format!("{e}"))?;
             let is_menu_map = ow_host::pause_movie::is_front_end_menu_map(&map);
             let fast_menu_mode = should_use_fast_menumap_startup(
                 true,
                 is_menu_map,
                 front_end,
-                has_weapon_arg.then_some(Path::new("")),
-                &roll_guns_owned,
+                self.has_weapon_arg.then_some(Path::new("")),
+                &self.roll_guns_owned,
             );
             let map_upk_path = map_file.clone().or_else(|| {
-                ow_core::install::resolve(&install.cooked, &format!("{map}.upk"))
+                ow_core::install::resolve(&self.install.cooked, &format!("{map}.upk"))
                     .ok()
                     .flatten()
             });
             let is_sanctuary_map =
                 map.eq_ignore_ascii_case("Sanctuary_P") || map.eq_ignore_ascii_case("SanctuaryAir_P");
 
-            let mut window_for_hop = window.clone();
+            let mut window_for_hop = self.window.clone();
             if hop_index > 0 {
                 window_for_hop.camera = None;
             }
+            let pre_menumap_save_for_handle = if is_menu_map {
+                carryover.clone()
+            } else {
+                None
+            };
             let req = WindowedPlayLoadReq {
-                install: install.clone(),
+                install: self.install.clone(),
                 map: map.clone(),
                 map_file,
                 map_upk_path,
                 is_menu_map,
                 fast_menu_mode,
                 is_sanctuary_map,
-                roll_guns: roll_guns_owned.clone(),
-                parsed_weapon_spec: parsed_weapon_spec.clone(),
-                on_world,
-                ui_movies: ui_movies.clone(),
+                roll_guns: self.roll_guns_owned.clone(),
+                parsed_weapon_spec: self.parsed_weapon_spec.clone(),
+                on_world: self.on_world,
+                ui_movies: self.ui_movies.clone(),
                 window: window_for_hop.clone(),
-                save_slot,
+                save_slot: self.save_slot,
                 front_end,
                 carryover_save: carryover,
                 scripted: false,
@@ -3178,24 +3267,18 @@ fn run_persistent_windowed_play(
                 friendly_map_title(&map),
                 loading_screen_subtitle(is_menu_map, front_end, hop_index),
             );
-            let _ = progress.load_bl2_assets(&install.root, &map);
+            let _ = progress.load_bl2_assets(&self.install.root, &map);
             progress.set_stage(0.05, "Loading level geometry...");
             let progress_for_hook = progress.clone();
-            let hook_install_root = install.root.clone();
+            let hook_install_root = self.install.root.clone();
             let hook_map_name = map.clone();
-            let is_new_game_opening = hop_index > 0
-                && map.eq_ignore_ascii_case("Glacial_P")
-                && req.carryover_save.as_ref().is_some_and(|s| {
-                    s.character.level <= 1
-                        && s.character.experience == 0
-                        && s.campaign.current_map.eq_ignore_ascii_case("Glacial_P")
-                });
-            let play_mega_intro_for_hop = is_new_game_opening && !window.skip_intro;
+            let play_mega_intro_for_hop = is_new_game_opening && !self.window.skip_intro;
             let want_char_select_for_hop =
-                should_run_char_select_stage(is_new_game_opening, window.skip_intro, false, false);
-            let skip_intro_for_hop = window.skip_intro || (hop_index > 0 && !play_mega_intro_for_hop);
+                should_run_char_select_stage(is_new_game_opening, self.window.skip_intro, false, false);
+            let skip_intro_for_hop =
+                self.window.skip_intro || (hop_index > 0 && !play_mega_intro_for_hop);
             let want_frontend_legal_for_hop =
-                front_end && is_menu_map && hop_index == 0 && !window.skip_intro;
+                front_end && is_menu_map && hop_index == 0 && !self.window.skip_intro;
 
             let stats = Rc::new(RefCell::new(PlayStats::default()));
             let draw = Rc::new(RefCell::new(PlayDrawReport::default()));
@@ -3204,15 +3287,18 @@ fn run_persistent_windowed_play(
             let confirmed_character: Arc<Mutex<Option<ConfirmedCharacterSelection>>> =
                 Arc::new(Mutex::new(None));
             let confirmed_for_build = Arc::clone(&confirmed_character);
-            *active_handles.borrow_mut() = Some(ActivePersistentSessionHandles {
+            let save_slot = self.save_slot;
+            *self.active_handles.borrow_mut() = Some(ActivePersistentSessionHandles {
                 stats: Rc::clone(&stats),
                 draw: Rc::clone(&draw),
                 action_bridge: action_bridge.clone(),
                 attached: Rc::clone(&attached),
+                is_menu_map,
+                pre_menumap_save: pre_menumap_save_for_handle,
             });
 
             let window_for_build = window_for_hop;
-            let pending = app::spawn_loading_session(
+            let mut pending = app::spawn_loading_session(
                 progress,
                 move |prog| prepare_windowed_play_map(req, Some(&prog)).map_err(|(_, msg)| msg),
                 move |mut prepared| {
@@ -3226,8 +3312,7 @@ fn run_persistent_windowed_play(
                         let save = prepared
                             .carryover_save
                             .get_or_insert_with(|| ow_save::model::PlayerSaveGame::new(save_slot.unwrap_or(1)));
-                        save.character.character_class = sel.class.character_class_path().to_string();
-                        save.character.character_name = sel.player_name;
+                        apply_confirmed_character_to_save(save, &sel);
                     }
                     attached.set(true);
                     Ok(assemble_windowed_play_session(
@@ -3240,7 +3325,7 @@ fn run_persistent_windowed_play(
                     ))
                 },
             )?;
-            Ok(pending.with_startup_intro(Box::new(Bl2IntroAndLoadingHook::new(
+            pending = pending.with_startup_intro(Box::new(Bl2IntroAndLoadingHook::new(
                 hook_install_root,
                 hook_map_name,
                 progress_for_hook,
@@ -3249,12 +3334,52 @@ fn run_persistent_windowed_play(
                 play_mega_intro_for_hop,
                 want_char_select_for_hop,
                 Some(confirmed_character),
-            ))))
+            )));
+            if want_char_select_for_hop {
+                let cancel_spawner = self.clone();
+                pending = pending.with_on_cancel(move || {
+                    println!(
+                        "char_select: cancelled via Esc -> returning cleanly to Menumap (save preserved)"
+                    );
+                    let next_hop = cancel_spawner.hop_count.get().saturating_add(1);
+                    cancel_spawner.hop_count.set(next_hop);
+                    let next = cancel_spawner.spawn(
+                        "Menumap",
+                        true,
+                        cancel_restore_save,
+                        false,
+                        None,
+                        next_hop,
+                    )?;
+                    Ok(Some(next))
+                });
+            }
+            Ok(pending)
         }
+    }
+
+    let hop_count = Rc::new(Cell::new(0usize));
+    let spawner = PersistentMapSpawner {
+        install: install.clone(),
+        window: window.clone(),
+        parsed_weapon_spec,
+        ui_movies,
+        has_weapon_arg: weapon.is_some(),
+        roll_guns_owned: roll_guns.to_vec(),
+        on_world,
+        save_slot,
+        active_handles: Rc::clone(&active_handles),
+        hop_count: Rc::clone(&hop_count),
     };
 
-    let initial_session = match spawn_map_session(initial_map, initial_front_end, initial_carryover, 0)
-    {
+    let initial_session = match spawner.spawn(
+        initial_map,
+        initial_front_end,
+        initial_carryover,
+        false,
+        None,
+        0,
+    ) {
         Ok(session) => session,
         Err(e) => {
             eprintln!("ow-host: {e}");
@@ -3264,17 +3389,21 @@ fn run_persistent_windowed_play(
 
     let options = RunOptions { frames: None, vsync: window.vsync, time_limit: None };
     let handles_for_transition = Rc::clone(&active_handles);
-    let mut hop_count = 0usize;
+    let skip_intro_for_transition = window.skip_intro;
 
     let run_result = app::run_play_persistent(
         options,
         window.size,
         initial_session,
         move |finished_sim| {
+            let handles = handles_for_transition.borrow_mut().take();
+            let outgoing_front_end = handles
+                .as_ref()
+                .filter(|h| h.is_menu_map)
+                .map(|_| finished_sim.front_end_menu().clone());
             // Drop the outgoing simulation explicitly before loading the next map so transient
             // world/collision memory never overlaps across a map transition.
             drop(finished_sim);
-            let handles = handles_for_transition.borrow_mut().take();
             let Some(handles) = handles else {
                 return Ok(None);
             };
@@ -3282,16 +3411,40 @@ fn run_persistent_windowed_play(
                 print_windowed_play_session_summary(&handles.draw.borrow(), &handles.stats.borrow());
             }
             let exported_save = handles.action_bridge.take_session_save();
-            persist_save_slot_if_present(save_slot, exported_save.as_ref());
+            let req = handles.action_bridge.take_map_transition();
 
-            let Some(req) = handles.action_bridge.take_map_transition() else {
+            let is_new_game_opening = req.as_ref().is_some_and(|r| {
+                !r.is_same_map
+                    && is_fresh_new_game_opening_transition(
+                        handles.is_menu_map,
+                        &r.target_map_name,
+                        exported_save.as_ref(),
+                        handles.pre_menumap_save.as_ref(),
+                        outgoing_front_end.as_ref(),
+                    )
+            });
+            let entering_char_select = should_run_char_select_stage(
+                is_new_game_opening,
+                skip_intro_for_transition,
+                false,
+                false,
+            );
+            // When leaving `Menumap` to enter `CharacterSelectStage` on New Game, defer writing
+            // `save_slot` on disk until gameplay saves so pressing `Esc` in character select never
+            // overwrites the player's existing save slot.
+            if !entering_char_select {
+                persist_save_slot_if_present(save_slot, exported_save.as_ref());
+            }
+
+            let Some(req) = req else {
                 return Ok(None);
             };
             if req.is_same_map {
                 return Ok(None);
             }
-            hop_count = hop_count.saturating_add(1);
-            if hop_count > MAX_MAP_TRANSITIONS {
+            let next_hop = spawner.hop_count.get().saturating_add(1);
+            spawner.hop_count.set(next_hop);
+            if next_hop > MAX_MAP_TRANSITIONS {
                 eprintln!(
                     "ow-host: reached cross-map transition limit ({MAX_MAP_TRANSITIONS}); stopping cleanly"
                 );
@@ -3306,11 +3459,13 @@ fn run_persistent_windowed_play(
                 req.target_map_name,
                 req.target_upk_path.display(),
             );
-            let next = spawn_map_session(
+            let next = spawner.spawn(
                 &req.target_map_name,
                 next_front_end,
                 exported_save,
-                hop_count,
+                is_new_game_opening,
+                handles.pre_menumap_save,
+                next_hop,
             )?;
             Ok(Some(next))
         },

@@ -69,9 +69,11 @@ use crate::frame::{
     view_matrix,
 };
 use crate::lighting::{DynamicLight, DynamicLightKind};
-use crate::pause_movie::VaultHunterClass;
+use crate::pause_movie::{FrontEndMenuState, FrontEndPage, VaultHunterClass};
 use crate::render::{DEPTH_FORMAT, Lighting};
 use crate::ui::{RuffleMoviePlayer, UiCompositor, UiScaleMode};
+use ow_save::CampaignChapter;
+use ow_save::model::PlayerSaveGame;
 
 // ------------------------------------------------------------------------------------------------
 // Constants (Glacial_P.upk observations + UNVERIFIED host presentation constants)
@@ -132,6 +134,125 @@ pub const fn should_run_char_select_stage(
 ) -> bool {
     is_new_game_opening && !skip_intro && !scripted && !headless
 }
+
+/// Computes the exact `UiScaleMode::ShowAll` aspect-preserving rectangle `(x, y, w, h)` in
+/// viewport pixels for a `stage` canvas (`1280×720`) inside `viewport` (matching Ruffle's
+/// `ShowAll` letterbox/pillarbox placement on ultrawide 21:9, 16:10, and 4:3 displays).
+pub fn show_all_stage_rect(viewport: (u32, u32), stage: (f32, f32)) -> (f32, f32, f32, f32) {
+    let vp_w = (viewport.0.max(1)) as f32;
+    let vp_h = (viewport.1.max(1)) as f32;
+    let stage_w = stage.0.max(1.0);
+    let stage_h = stage.1.max(1.0);
+    let vp_aspect = vp_w / vp_h;
+    let stage_aspect = stage_w / stage_h;
+    if vp_aspect > stage_aspect {
+        let rect_h = vp_h;
+        let rect_w = (vp_h * stage_aspect).min(vp_w);
+        let rect_x = (vp_w - rect_w) * 0.5;
+        (rect_x, 0.0, rect_w, rect_h)
+    } else {
+        let rect_w = vp_w;
+        let rect_h = (vp_w / stage_aspect).min(vp_h);
+        let rect_y = (vp_h - rect_h) * 0.5;
+        (0.0, rect_y, rect_w, rect_h)
+    }
+}
+
+/// Normalized `[x0, y0, x1, y1]` (`0.0..=1.0`) version of [`show_all_stage_rect`] for shader UVs.
+pub fn show_all_stage_uv_rect(viewport: (u32, u32), stage: (f32, f32)) -> [f32; 4] {
+    let vp_w = (viewport.0.max(1)) as f32;
+    let vp_h = (viewport.1.max(1)) as f32;
+    let (rx, ry, rw, rh) = show_all_stage_rect(viewport, stage);
+    [rx / vp_w, ry / vp_h, (rx + rw) / vp_w, (ry + rh) / vp_h]
+}
+
+/// Distinguishes a genuine `Menumap` -> `NEW GAME` -> `Glacial_P` opening transition from
+/// `CONTINUE` on an existing (even level-1 / 0-XP) `Glacial_P` save or a cross-map fast travel
+/// into `Glacial_P`.
+///
+/// Never hijacks a valid `Glacial_P` save when the player chooses `Continue` on `Menumap`!
+pub fn is_fresh_new_game_opening_transition(
+    came_from_menumap: bool,
+    target_map: &str,
+    carryover_save: Option<&PlayerSaveGame>,
+    pre_menumap_save: Option<&PlayerSaveGame>,
+    outgoing_front_end: Option<&FrontEndMenuState>,
+) -> bool {
+    if !came_from_menumap || !target_map.eq_ignore_ascii_case("Glacial_P") {
+        return false;
+    }
+    let Some(save) = carryover_save else {
+        return false;
+    };
+
+    // 1. Explicit front-end menu check: clicking `CONTINUE` (`Main`, index 0, `has_saved_session`)
+    // MUST NEVER be conflated with `New Game`, even for a Lv1 / 0-XP / empty-gear `Glacial_P` save.
+    let menu_explicitly_new_game = match outgoing_front_end {
+        Some(fe) => {
+            if fe.page == FrontEndPage::Main && fe.has_saved_session && fe.selected_index == 0 {
+                return false;
+            }
+            fe.page == FrontEndPage::SelectCharacter
+                || (fe.page == FrontEndPage::Main && fe.selected_index != 0)
+        }
+        None => false,
+    };
+
+    // 2. Structural check: exported carryover must be a pristine opening campaign state with zero
+    // progression, inventory, story flags, or completed intro.
+    let is_pristine_opening_save = save.character.level <= 1
+        && save.character.experience == 0
+        && save.wallet.money == 0
+        && save.wallet.eridium == 0
+        && save.weapons.is_empty()
+        && save.gear.is_empty()
+        && save.skills.is_empty()
+        && save.missions.is_empty()
+        && save.campaign.chapter == CampaignChapter::WindshearWaste
+        && save.campaign.current_map.eq_ignore_ascii_case("Glacial_P")
+        && !save.campaign.new_game_intro_completed
+        && save.campaign.story_flags.is_empty()
+        && save.campaign.discovered_zones.is_empty()
+        && save.campaign.unlocked_fast_travel_stations.is_empty()
+        && save.campaign.defeated_bosses.is_empty()
+        && save.campaign.shown_boss_intros.is_empty()
+        && save.campaign.last_spawn_tag.is_none();
+
+    if !is_pristine_opening_save {
+        return false;
+    }
+
+    // 3. Fallback guard when `outgoing_front_end` is absent: if a pre-Menumap `Glacial_P` save
+    // already existed on disk, do not hijack it into New Game unless the menu explicitly chose
+    // New Game.
+    if !menu_explicitly_new_game
+        && let Some(prev) = pre_menumap_save
+    {
+        let prev_is_glacial = prev.campaign.current_map.eq_ignore_ascii_case("Glacial_P")
+            || prev.world.last_map_name.eq_ignore_ascii_case("Glacial_P");
+        if prev_is_glacial {
+            return false;
+        }
+    }
+
+    true
+}
+
+/// Persists a confirmed [`ConfirmedCharacterSelection`] (`character_class`, `character_name`,
+/// `head_customization`, `skin_customization`) into `save` before handing off to `Glacial_P`.
+pub fn apply_confirmed_character_to_save(
+    save: &mut PlayerSaveGame,
+    sel: &ConfirmedCharacterSelection,
+) {
+    save.character.character_class = sel.class.character_class_path().to_string();
+    save.character.character_name = sel.player_name.clone();
+    if !sel.head_name.trim().is_empty() {
+        save.character.head_customization = sel.head_name.clone();
+    }
+    if !sel.skin_name.trim().is_empty() {
+        save.character.skin_customization = sel.skin_name.clone();
+    }
+}
 /// Maximum byte length accepted when reading a localization `.int` file (4 MiB).
 const MAX_INT_FILE_BYTES: u64 = 4 * 1024 * 1024;
 /// Maximum mip dimension uploaded for foreground Vault Hunter stand-in textures (**UNVERIFIED**).
@@ -187,24 +308,31 @@ fn lin_to_srgb_ch(c: f32) -> f32 {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let sample_uv = clamp(mix(u.uv_rect.xy, u.uv_rect.zw, in.uv), vec2<f32>(0.0), vec2<f32>(1.0));
+    // Map swapchain UV into the exact 16:9 `ShowAll` letterboxed/pillarboxed stage rect so the
+    // foreground 3D Vault Hunter aligns with `RuffleMoviePlayer` on non-16:9 displays, while
+    // `FadeToWhite` still covers the full swapchain cleanly.
+    let stage_span = max(u.uv_rect.zw - u.uv_rect.xy, vec2<f32>(1e-5));
+    let local_uv = (in.uv - u.uv_rect.xy) / stage_span;
+    let in_stage = local_uv.x >= 0.0 && local_uv.x <= 1.0 && local_uv.y >= 0.0 && local_uv.y <= 1.0;
+    let stage_mask = select(0.0, 1.0, in_stage);
+    let sample_uv = clamp(local_uv, vec2<f32>(0.0), vec2<f32>(1.0));
     let texel = vec2<f32>(
         1.0 / max(u.params.x, 1.0),
         1.0 / max(u.params.y, 1.0),
     );
     let center = textureSample(char_tex, linear_sampler, sample_uv);
-    let has_char = clamp(u.params.z, 0.0, 1.0);
+    let has_char = clamp(u.params.z, 0.0, 1.0) * stage_mask;
     let char_a = clamp(center.a * has_char, 0.0, 1.0);
 
     // Crisp ~2 px dilated Borderlands 2 comic ink outline around the foreground Vault Hunter.
     var ink_a = 0.0;
-    if (u.flags.y > 0.5 && has_char > 0.5) {
+    if (u.flags.y > 0.5 && u.params.z > 0.5) {
         for (var dy = -2; dy <= 2; dy = dy + 1) {
             for (var dx = -2; dx <= 2; dx = dx + 1) {
                 let r2 = f32(dx * dx + dy * dy);
                 if (r2 <= 5.25) {
                     let su = clamp(sample_uv + vec2<f32>(f32(dx), f32(dy)) * texel, vec2<f32>(0.0), vec2<f32>(1.0));
-                    let sa = textureSample(char_tex, linear_sampler, su).a;
+                    let sa = textureSample(char_tex, linear_sampler, su).a * stage_mask;
                     if (sa > 0.002) {
                         let w = 1.0 - smoothstep(1.25, 2.30, sqrt(r2));
                         ink_a = max(ink_a, sa * w);
@@ -432,6 +560,8 @@ fn xml_escape_swf_html_text(raw: &str) -> String {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
             other => out.push(other),
         }
     }
@@ -532,12 +662,13 @@ pub fn patch_swf_string_aliases(
             if pos + 6 > swf_bytes.len() {
                 return None;
             }
-            let len = u32::from_le_bytes([
+            let len = usize::try_from(u32::from_le_bytes([
                 swf_bytes[pos + 2],
                 swf_bytes[pos + 3],
                 swf_bytes[pos + 4],
                 swf_bytes[pos + 5],
-            ]) as usize;
+            ]))
+            .ok()?;
             (6usize, len)
         } else {
             (2usize, short_len)
@@ -553,10 +684,11 @@ pub fn patch_swf_string_aliases(
         if code == 37 && body.len() >= 4 && body.last() == Some(&0) {
             let edit_rect_bits = usize::from(body[2] >> 3);
             let flags_at = 2 + (5 + 4 * edit_rect_bits).div_ceil(8);
-            if flags_at < body.len()
+            if flags_at + 1 < body.len()
                 && (body[flags_at] & 0x80) != 0
                 && let Some(prev_nul) = body[..body.len() - 1].iter().rposition(|&b| b == 0)
             {
+                let is_html = (body[flags_at + 1] & 0x02) != 0;
                 let text_start = prev_nul + 1;
                 let text = String::from_utf8_lossy(&body[text_start..body.len() - 1]);
                 if text.contains("StringAliasMap:") {
@@ -567,9 +699,10 @@ pub fn patch_swf_string_aliases(
                         if plain.is_empty() {
                             continue;
                         }
+                        let raw_val = if is_html { &html } else { &plain };
                         replaced = replaced
-                            .replace(&format!("$<StringAliasMap:{key}>"), &plain)
-                            .replace(&format!("<StringAliasMap:{key}>"), &plain)
+                            .replace(&format!("$<StringAliasMap:{key}>"), raw_val)
+                            .replace(&format!("<StringAliasMap:{key}>"), raw_val)
                             .replace(&format!("$&lt;StringAliasMap:{key}&gt;"), &html)
                             .replace(&format!("&lt;StringAliasMap:{key}&gt;"), &html);
                     }
@@ -762,7 +895,13 @@ fn extract_player_name_id_from_package(
     (None, None, None, None)
 }
 
-fn friendly_customization_stem_label(pkg_file_name: &str, prefix: &str, kind_token: &str) -> String {
+/// Derives a readable fallback label from a customization package filename without risking a
+/// UTF-8 char-boundary slice panic on non-ASCII filenames.
+pub fn friendly_customization_stem_label(
+    pkg_file_name: &str,
+    prefix: &str,
+    kind_token: &str,
+) -> String {
     let stem = pkg_file_name
         .strip_suffix(".upk")
         .or_else(|| pkg_file_name.strip_suffix(".UPK"))
@@ -772,8 +911,9 @@ fn friendly_customization_stem_label(pkg_file_name: &str, prefix: &str, kind_tok
         .or_else(|| stem.strip_suffix("_sf"))
         .unwrap_or(stem);
     let expected = format!("{prefix}_{kind_token}_");
-    let suffix = if stem.len() >= expected.len()
-        && stem[..expected.len()].eq_ignore_ascii_case(&expected)
+    let suffix = if stem
+        .get(..expected.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(&expected))
     {
         &stem[expected.len()..]
     } else {
@@ -1038,40 +1178,54 @@ pub fn prepare_char_select_swf_bundle_cancellable(
         .and_then(|p| Package::load(&p).ok());
 
     if let Some(ref startup_pkg) = startup_pkg {
-        if let Ok(fonts_swf) =
-            convert_package_movie(startup_pkg, "UI_FontsEn.FontsEn", &cooked, None, None)
-        {
-            if let Ok(exported) = extract_exported_fonts(&fonts_swf.bytes)
-                && !exported.is_empty()
-            {
-                font_libs.insert("gfxfontlib.swf".to_string(), exported);
+        match convert_package_movie(startup_pkg, "UI_FontsEn.FontsEn", &cooked, None, None) {
+            Ok(fonts_swf) => {
+                match extract_exported_fonts(&fonts_swf.bytes) {
+                    Ok(exported) if !exported.is_empty() => {
+                        font_libs.insert("gfxfontlib.swf".to_string(), exported);
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        eprintln!("char_select_movie: failed extracting UI_FontsEn.FontsEn fonts: {err}");
+                    }
+                }
+                for key in [
+                    "gfxfontlib.swf",
+                    "UI_CharacterSelectRedux/gfxfontlib.swf",
+                    "SharedWillowFrontEnd/gfxfontlib.swf",
+                    "SharedWillowComponents/gfxfontlib.swf",
+                    "SharedComponents/gfxfontlib.swf",
+                    "UI_CharacterPortraits/gfxfontlib.swf",
+                    "UI_Tulip_CharacterPortraits/gfxfontlib.swf",
+                    "UI_Lilac_CharacterPortraits/gfxfontlib.swf",
+                ] {
+                    virtual_assets.insert(key.to_string(), fonts_swf.bytes.clone());
+                }
             }
-            for key in [
-                "gfxfontlib.swf",
-                "UI_CharacterSelectRedux/gfxfontlib.swf",
-                "SharedWillowFrontEnd/gfxfontlib.swf",
-                "SharedWillowComponents/gfxfontlib.swf",
-                "SharedComponents/gfxfontlib.swf",
-                "UI_CharacterPortraits/gfxfontlib.swf",
-                "UI_Tulip_CharacterPortraits/gfxfontlib.swf",
-                "UI_Lilac_CharacterPortraits/gfxfontlib.swf",
-            ] {
-                virtual_assets.insert(key.to_string(), fonts_swf.bytes.clone());
+            Err(err) => {
+                eprintln!("char_select_movie: failed converting UI_FontsEn.FontsEn: {err}");
             }
         }
 
         let font_arg = (!font_libs.is_empty()).then_some(&font_libs);
-        if let Ok(shared_fe) = convert_package_movie(
+        match convert_package_movie(
             startup_pkg,
             "SharedWillowFrontEnd.SharedWillowFrontEnd",
             &cooked,
             loc_opt,
             font_arg,
         ) {
-            virtual_assets.insert(
-                "SharedWillowFrontEnd/SharedWillowFrontEnd.swf".to_string(),
-                shared_fe.bytes,
-            );
+            Ok(shared_fe) => {
+                virtual_assets.insert(
+                    "SharedWillowFrontEnd/SharedWillowFrontEnd.swf".to_string(),
+                    shared_fe.bytes,
+                );
+            }
+            Err(err) => {
+                eprintln!(
+                    "char_select_movie: failed converting SharedWillowFrontEnd.SharedWillowFrontEnd: {err}"
+                );
+            }
         }
     }
 
@@ -1079,32 +1233,53 @@ pub fn prepare_char_select_swf_bundle_cancellable(
         return Err("UI_CharacterSelectRedux preparation cancelled".to_string());
     }
     let font_arg = (!font_libs.is_empty()).then_some(&font_libs);
-    if let Ok(Some(willow_path)) = install::resolve_child(&cooked, "WillowGame.upk")
-        && let Ok(willow_pkg) = Package::load(&willow_path)
-    {
-        if let Ok(shared_comp) = convert_package_movie(
-            &willow_pkg,
-            "SharedWillowComponents.SharedWillowComponents",
-            &cooked,
-            loc_opt,
-            font_arg,
-        ) {
-            virtual_assets.insert(
-                "SharedWillowComponents/SharedWillowComponents.swf".to_string(),
-                shared_comp.bytes,
-            );
-        }
-        if let Ok(console_comp) = convert_package_movie(
-            &willow_pkg,
-            "SharedComponents.ConsoleComponents",
-            &cooked,
-            loc_opt,
-            font_arg,
-        ) {
-            virtual_assets.insert(
-                "SharedComponents/ConsoleComponents.swf".to_string(),
-                console_comp.bytes,
-            );
+    if let Ok(Some(willow_path)) = install::resolve_child(&cooked, "WillowGame.upk") {
+        match Package::load(&willow_path) {
+            Ok(willow_pkg) => {
+                match convert_package_movie(
+                    &willow_pkg,
+                    "SharedWillowComponents.SharedWillowComponents",
+                    &cooked,
+                    loc_opt,
+                    font_arg,
+                ) {
+                    Ok(shared_comp) => {
+                        virtual_assets.insert(
+                            "SharedWillowComponents/SharedWillowComponents.swf".to_string(),
+                            shared_comp.bytes,
+                        );
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "char_select_movie: failed converting SharedWillowComponents.SharedWillowComponents: {err}"
+                        );
+                    }
+                }
+                match convert_package_movie(
+                    &willow_pkg,
+                    "SharedComponents.ConsoleComponents",
+                    &cooked,
+                    loc_opt,
+                    font_arg,
+                ) {
+                    Ok(console_comp) => {
+                        virtual_assets.insert(
+                            "SharedComponents/ConsoleComponents.swf".to_string(),
+                            console_comp.bytes,
+                        );
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "char_select_movie: failed converting SharedComponents.ConsoleComponents: {err}"
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                eprintln!(
+                    "char_select_movie: failed loading WillowGame.upk for shared UI libs: {err}"
+                );
+            }
         }
     }
 
@@ -1167,11 +1342,17 @@ pub fn prepare_char_select_swf_bundle_cancellable(
         };
 
         let (portrait_export, portrait_url) = portrait_export_and_url(class);
-        if let Ok(portrait_swf) =
-            convert_package_movie(source_pkg, portrait_export, &cooked, loc_opt, font_arg)
-        {
-            let rel_path = format!("{}.swf", portrait_export.replace('.', "/"));
-            virtual_assets.insert(rel_path, portrait_swf.bytes);
+        match convert_package_movie(source_pkg, portrait_export, &cooked, loc_opt, font_arg) {
+            Ok(portrait_swf) => {
+                let rel_path = format!("{}.swf", portrait_export.replace('.', "/"));
+                virtual_assets.insert(rel_path, portrait_swf.bytes);
+            }
+            Err(err) => {
+                eprintln!(
+                    "char_select_movie: failed converting portrait SWF {portrait_export} for {:?}: {err}",
+                    class
+                );
+            }
         }
 
         let (pkg_char, pkg_class, pkg_action, pkg_weapon) =
@@ -1477,7 +1658,10 @@ impl CharacterSelectState {
 
     /// Selects a character index in the grid (wrapping bounds-safely). Returns `true` if changed.
     pub fn select_class_index(&mut self, index: usize) -> bool {
-        if self.characters.is_empty() || self.ui_state == CharacterSelectUiState::Confirmed {
+        if self.cancelled
+            || self.characters.is_empty()
+            || self.ui_state == CharacterSelectUiState::Confirmed
+        {
             return false;
         }
         let clamped = index.min(self.characters.len() - 1);
@@ -1640,7 +1824,7 @@ impl CharacterSelectState {
 
     /// Confirms the selected Vault Hunter and begins `STATE_CHARACTER_CONFIRMED` -> `FadeToWhite`.
     pub fn confirm_character(&mut self) -> bool {
-        if self.ui_state == CharacterSelectUiState::Confirmed {
+        if self.cancelled || self.ui_state == CharacterSelectUiState::Confirmed {
             return false;
         }
         let Some(entry) = self.current_entry().cloned() else {
@@ -1676,6 +1860,9 @@ impl CharacterSelectState {
 
     /// Activates the currently focused option in the current UI state (Enter / primary click).
     pub fn accept(&mut self) -> bool {
+        if self.cancelled {
+            return false;
+        }
         match self.ui_state {
             CharacterSelectUiState::ChooseCharacter => self.enter_customize(),
             CharacterSelectUiState::CustomizeCharacter => match self.customize_focus {
@@ -1694,8 +1881,12 @@ impl CharacterSelectState {
     }
 
     /// Steps backward cleanly (Escape):
-    /// `ChooseCustomization` -> `CustomizeCharacter` (reverting preview) -> `ChooseCharacter`.
+    /// `ChooseCustomization` -> `CustomizeCharacter` (reverting preview) -> `ChooseCharacter` ->
+    /// cancelled (backing out cleanly to `Menumap`).
     pub fn back(&mut self) -> bool {
+        if self.cancelled {
+            return false;
+        }
         match self.ui_state {
             CharacterSelectUiState::ChooseCustomization(_) => {
                 self.preview_head_index = self.head_index;
@@ -1747,15 +1938,22 @@ impl CharacterSelectState {
         t * t * (3.0 - 2.0 * t)
     }
 
-    /// True once `STATE_CHARACTER_CONFIRMED` has finished `FadeToWhite`.
-    pub fn is_complete(&self) -> bool {
-        self.ui_state == CharacterSelectUiState::Confirmed
-            && self.fade_to_white_elapsed_sec >= self.fade_to_white_duration_sec
+    /// True when the user backed out of `STATE_CHOOSE_CHARACTER` via `Escape`.
+    pub const fn is_cancelled(&self) -> bool {
+        self.cancelled
     }
 
-    /// Returns the confirmed character selection (present once confirmed).
+    /// True once `STATE_CHARACTER_CONFIRMED` has finished `FadeToWhite`, or once the user backed
+    /// out via `Escape` (`cancelled == true`).
+    pub fn is_complete(&self) -> bool {
+        self.cancelled
+            || (self.ui_state == CharacterSelectUiState::Confirmed
+                && self.fade_to_white_elapsed_sec >= self.fade_to_white_duration_sec)
+    }
+
+    /// Returns the confirmed character selection (present once confirmed and not cancelled).
     pub fn confirmed_selection(&self) -> Option<&ConfirmedCharacterSelection> {
-        self.confirmed.as_ref()
+        (!self.cancelled).then_some(self.confirmed.as_ref()).flatten()
     }
 }
 
@@ -2506,8 +2704,12 @@ impl ForegroundVaultHunterPass {
             }
         }
 
-        // Composite 3D foreground Vault Hunter (with comic ink outline) + FadeToWhite over target!
-        let _ = viewport_size;
+        // Composite 3D foreground Vault Hunter (with comic ink outline) into the exact 16:9
+        // `ShowAll` letterbox/pillarbox stage rect + full-swapchain `FadeToWhite` overlay!
+        let stage_uv_rect = show_all_stage_uv_rect(
+            viewport_size,
+            (FOREGROUND_3D_W as f32, FOREGROUND_3D_H as f32),
+        );
         let uniforms: [[f32; 4]; 3] = [
             [
                 FOREGROUND_3D_W as f32,
@@ -2516,7 +2718,7 @@ impl ForegroundVaultHunterPass {
                 fade_to_white.clamp(0.0, 1.0),
             ],
             [if self.srgb_target { 1.0 } else { 0.0 }, 1.0, 0.0, 0.0],
-            [0.0, 0.0, 1.0, 1.0],
+            stage_uv_rect,
         ];
         let mut raw = [0u8; COMPOSITE_UNIFORMS_BYTES as usize];
         for (i, row) in uniforms.iter().enumerate() {
@@ -3003,9 +3205,14 @@ impl CharacterSelectStage {
     }
 
     /// Returns `true` while `CharacterSelectStage` still owns presentation (until `FadeToWhite`
-    /// completes after confirmation).
+    /// completes after confirmation or the user cancels via `Escape`).
     pub fn is_active(&self) -> bool {
         !self.state.is_complete()
+    }
+
+    /// Returns `true` if the user backed out of `ChooseCharacter` via `Escape`.
+    pub fn is_cancelled(&self) -> bool {
+        self.state.is_cancelled()
     }
 
     /// Returns the confirmed character selection once confirmed.
@@ -3168,7 +3375,9 @@ impl CharacterSelectStage {
                     PhysicalKey::Code(KeyCode::Escape) if !key_ev.repeat => {
                         let prev = self.state.ui_state;
                         dirty = self.state.back();
-                        if matches!(prev, CharacterSelectUiState::ChooseCustomization(_)) {
+                        if self.state.is_cancelled() {
+                            self.stop_music_loop();
+                        } else if matches!(prev, CharacterSelectUiState::ChooseCustomization(_)) {
                             standin_dirty = true;
                         }
                     }
