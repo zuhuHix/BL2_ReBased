@@ -782,8 +782,131 @@ pub struct Vertex {
     pub lightmap_uv: [f32; 2],
 }
 
-/// Bytes per uploaded vertex: 10 floats.
-pub const VERTEX_BYTES: usize = 40;
+/// Bytes per uploaded vertex: 14 floats (`position[3]`, `normal[3]`, `uv[2]`, `lightmap_uv[2]`,
+/// `tangent[4]` where `.xyz` is unit local-space UV-aligned `TangentX` and `.w` is binormal
+/// handedness `+1.0` / `-1.0`).
+pub const VERTEX_BYTES: usize = 56;
+
+/// Smooth branchless Duff/Frisvad orthonormal tangent for unit normal `n` (zero discontinuity at
+/// `abs(n.z) > 0.99`, guaranteed perpendicular to `n`).
+pub fn smooth_fallback_tangent(normal: [f32; 3]) -> [f32; 4] {
+    let nx = f64::from(if normal[0].is_finite() { normal[0] } else { 0.0 });
+    let ny = f64::from(if normal[1].is_finite() { normal[1] } else { 0.0 });
+    let nz = f64::from(if normal[2].is_finite() { normal[2] } else { 1.0 });
+    let len = sqrt_f64(nx * nx + ny * ny + nz * nz);
+    let (ux, uy, uz) = if len > 1e-8 {
+        (nx / len, ny / len, nz / len)
+    } else {
+        (0.0, 0.0, 1.0)
+    };
+    let sign = if uz >= 0.0 { 1.0 } else { -1.0 };
+    let a = -1.0 / (sign + uz);
+    let b = ux * uy * a;
+    let tx = 1.0 + sign * ux * ux * a;
+    let ty = sign * b;
+    let tz = -sign * ux;
+    let tlen = sqrt_f64(tx * tx + ty * ty + tz * tz);
+    if tlen > 1e-8 {
+        [(tx / tlen) as f32, (ty / tlen) as f32, (tz / tlen) as f32, 1.0]
+    } else {
+        [1.0, 0.0, 0.0, 1.0]
+    }
+}
+
+/// Computes true UV-aligned per-vertex local-space tangents (`[tx, ty, tz, handedness]`) from
+/// indexed triangles `(vertices, indices)` via area-weighted UV gradients and Gram-Schmidt
+/// orthogonalization against each vertex normal, falling back smoothly via
+/// [`smooth_fallback_tangent`] on degenerate/unmapped UVs.
+pub fn compute_mesh_vertex_tangents(vertices: &[Vertex], indices: &[u32]) -> Vec<[f32; 4]> {
+    let n_verts = vertices.len();
+    let mut t_acc = vec![[0.0f64; 3]; n_verts];
+    let mut b_acc = vec![[0.0f64; 3]; n_verts];
+
+    for tri in indices.chunks_exact(3) {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if i0 >= n_verts || i1 >= n_verts || i2 >= n_verts {
+            continue;
+        }
+        let v0 = &vertices[i0];
+        let v1 = &vertices[i1];
+        let v2 = &vertices[i2];
+        let dp1 = [
+            f64::from(v1.position[0]) - f64::from(v0.position[0]),
+            f64::from(v1.position[1]) - f64::from(v0.position[1]),
+            f64::from(v1.position[2]) - f64::from(v0.position[2]),
+        ];
+        let dp2 = [
+            f64::from(v2.position[0]) - f64::from(v0.position[0]),
+            f64::from(v2.position[1]) - f64::from(v0.position[1]),
+            f64::from(v2.position[2]) - f64::from(v0.position[2]),
+        ];
+        let du1 = f64::from(v1.uv[0]) - f64::from(v0.uv[0]);
+        let dv1 = f64::from(v1.uv[1]) - f64::from(v0.uv[1]);
+        let du2 = f64::from(v2.uv[0]) - f64::from(v0.uv[0]);
+        let dv2 = f64::from(v2.uv[1]) - f64::from(v0.uv[1]);
+        let det = du1 * dv2 - du2 * dv1;
+        if !det.is_finite() || det.abs() <= 1e-12 {
+            continue;
+        }
+        let s = if det > 0.0 { 1.0 } else { -1.0 };
+        let tf = [
+            (dp1[0] * dv2 - dp2[0] * dv1) * s,
+            (dp1[1] * dv2 - dp2[1] * dv1) * s,
+            (dp1[2] * dv2 - dp2[2] * dv1) * s,
+        ];
+        let bf = [
+            (dp2[0] * du1 - dp1[0] * du2) * s,
+            (dp2[1] * du1 - dp1[1] * du2) * s,
+            (dp2[2] * du1 - dp1[2] * du2) * s,
+        ];
+        if !tf.iter().chain(&bf).all(|v| v.is_finite()) {
+            continue;
+        }
+        for idx in [i0, i1, i2] {
+            for k in 0..3 {
+                t_acc[idx][k] += tf[k];
+                b_acc[idx][k] += bf[k];
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(n_verts);
+    for (i, v) in vertices.iter().enumerate() {
+        let nx = f64::from(if v.normal[0].is_finite() { v.normal[0] } else { 0.0 });
+        let ny = f64::from(if v.normal[1].is_finite() { v.normal[1] } else { 0.0 });
+        let nz = f64::from(if v.normal[2].is_finite() { v.normal[2] } else { 1.0 });
+        let nlen = sqrt_f64(nx * nx + ny * ny + nz * nz);
+        let (ux, uy, uz) = if nlen > 1e-8 {
+            (nx / nlen, ny / nlen, nz / nlen)
+        } else {
+            (0.0, 0.0, 1.0)
+        };
+        let ta = t_acc[i];
+        let dot_nt = ux * ta[0] + uy * ta[1] + uz * ta[2];
+        let ox = ta[0] - ux * dot_nt;
+        let oy = ta[1] - uy * dot_nt;
+        let oz = ta[2] - uz * dot_nt;
+        let olen = sqrt_f64(ox * ox + oy * oy + oz * oz);
+        if olen > 1e-8 && olen.is_finite() {
+            let tx = ox / olen;
+            let ty = oy / olen;
+            let tz = oz / olen;
+            let cx = uy * tz - uz * ty;
+            let cy = uz * tx - ux * tz;
+            let cz = ux * ty - uy * tx;
+            let ba = b_acc[i];
+            let w = if (cx * ba[0] + cy * ba[1] + cz * ba[2]) < 0.0 {
+                -1.0f32
+            } else {
+                1.0f32
+            };
+            out.push([tx as f32, ty as f32, tz as f32, w]);
+        } else {
+            out.push(smooth_fallback_tangent(v.normal));
+        }
+    }
+    out
+}
 
 /// A section's index range in its mesh's index buffer.
 #[non_exhaustive]
@@ -860,16 +983,19 @@ impl MeshData {
         })
     }
 
-    /// The vertices as the vertex buffer holds them: position, normal, UV, light-map UV, little-endian `f32`s.
+    /// The vertices as the vertex buffer holds them: position, normal, UV, light-map UV, and
+    /// UV-aligned tangent (`[tx, ty, tz, handedness]`), little-endian `f32`s.
     pub fn vertex_bytes(&self) -> Vec<u8> {
+        let tangents = compute_mesh_vertex_tangents(&self.vertices, &self.indices);
         let mut out = Vec::with_capacity(self.vertices.len() * VERTEX_BYTES);
-        for v in &self.vertices {
+        for (v, t) in self.vertices.iter().zip(&tangents) {
             for f in v
                 .position
                 .iter()
                 .chain(&v.normal)
                 .chain(&v.uv)
                 .chain(&v.lightmap_uv)
+                .chain(t.iter())
             {
                 out.extend_from_slice(&f.to_le_bytes());
             }
@@ -1207,6 +1333,25 @@ fn blend_index(blend: Blend) -> usize {
 }
 
 /// Extended compiled BL2 material parameters carried on [`MaterialSlot::extra`] for
+/// Cooked `Texture2D` sampling flags propagated into [`Sm3MaterialData`] so the SM3 runtime uses
+/// real `Texture2D.{SRGB, AddressX, AddressY}` instead of guessing from parameter substrings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Sm3TextureFlags {
+    pub srgb: bool,
+    pub address_u: crate::material::TexAddressMode,
+    pub address_v: crate::material::TexAddressMode,
+}
+
+impl Default for Sm3TextureFlags {
+    fn default() -> Self {
+        Self {
+            srgb: true,
+            address_u: crate::material::TexAddressMode::Wrap,
+            address_v: crate::material::TexAddressMode::Wrap,
+        }
+    }
+}
+
 /// Cooked material GUIDs, texture/scalar/vector parameter overrides, and static permutation metadata
 /// exported from [`MaterialLibrary`] onto [`MaterialSlot`] for runtime SM3->WGSL shader binding
 /// (Lane SM3-LIVE-1; `UNVERIFIED` against live `Borderlands2.exe`).
@@ -1221,6 +1366,11 @@ pub struct Sm3MaterialData {
     pub vectors: Vec<(String, [f32; 4])>,
     pub static_switches: Vec<(String, bool)>,
     pub static_component_masks: Vec<(String, crate::material::StaticComponentMask)>,
+    /// Cooked `Texture2D.{SRGB, AddressX, AddressY}` flags keyed by texture path.
+    pub texture_flags: Vec<(String, Sm3TextureFlags)>,
+    /// Cooked `Engine.TextureCube` resolved face paths (`[PosX, NegX, PosY, NegY, PosZ, NegZ]`)
+    /// and `SRGB` flag keyed by cube texture path.
+    pub cube_faces: Vec<(String, ([String; 6], bool))>,
 }
 
 /// Optional extended compiled BL2 master-material and decal shader metadata carried on
@@ -1332,6 +1482,8 @@ impl MaterialSlot {
                         vectors: info.vectors.clone(),
                         static_switches: info.static_switches.clone(),
                         static_component_masks: info.static_component_masks.clone(),
+                        texture_flags: info.sm3_texture_flags.clone(),
+                        cube_faces: info.sm3_cube_faces.clone(),
                     })
                 });
             if info.master_world_colorize.is_some()
@@ -1572,7 +1724,9 @@ impl DrawPlan {
         let mut stats = PlanStats::default();
         let mut lightings: Vec<LightingSlot> = Vec::new();
         let mut lighting_ids: DetMap<LightingKey, u32> = DetMap::new();
+        let mut base_vc_lighting_ids: DetMap<(LightingKey, u32), u32> = DetMap::new();
         let mut meshes: Vec<MeshData> = Vec::new();
+        let mut mesh_base_colors: Vec<Option<Vec<[u8; 4]>>> = Vec::new();
         let mut mesh_ids: DetMap<String, Option<u32>> = DetMap::new();
         let mut slots: Vec<MaterialSlot> = Vec::new();
         let mut slot_ids: DetMap<String, u32> = DetMap::new();
@@ -1628,10 +1782,27 @@ impl DrawPlan {
                                 if set == Some(None) {
                                     data.lightmap_uvs = false;
                                 }
-                                Some(data)
+                                let base_vc = lod
+                                    .vertices
+                                    .iter()
+                                    .any(|v| v.has_color && v.color != [255, 255, 255, 255])
+                                    .then(|| {
+                                        lod.vertices
+                                            .iter()
+                                            .map(|v| {
+                                                if v.has_color {
+                                                    v.color
+                                                } else {
+                                                    [255, 255, 255, 255]
+                                                }
+                                            })
+                                            .collect::<Vec<[u8; 4]>>()
+                                    });
+                                Some((data, base_vc))
                             })
-                            .map(|data| {
+                            .map(|(data, base_vc)| {
                                 meshes.push(data);
+                                mesh_base_colors.push(base_vc);
                                 u32::try_from(meshes.len() - 1).unwrap_or(u32::MAX)
                             }),
                         _ => None,
@@ -1719,15 +1890,24 @@ impl DrawPlan {
                     } else if light.shadow.is_some() {
                         stats.shadow_no_uvs += 1;
                     }
+                    let mut has_component_override_colors = false;
+                    let mut uses_mesh_base_colors = false;
                     if let Some(colors) = &light.override_colors
                         && colors.len() == mesh.vertices.len()
                     {
                         slot.override_colors = Some(colors.clone());
+                        has_component_override_colors = true;
+                    } else if let Some(base_colors) =
+                        mesh_base_colors.get(mesh_id as usize).and_then(Option::as_ref)
+                        && base_colors.len() == mesh.vertices.len()
+                    {
+                        slot.override_colors = Some(base_colors.clone());
+                        uses_mesh_base_colors = true;
                     }
                     if slot == LightingSlot::default() {
                         None
                     } else if slot.samples.is_some()
-                        || slot.override_colors.is_some()
+                        || has_component_override_colors
                         || slot.shadow_1d.is_some()
                     {
                         // Per-vertex samples, ShadowMap1D, and per-instance override vertex colours belong
@@ -1740,22 +1920,43 @@ impl DrawPlan {
                             slot.textures[1].clone(),
                             slot.shadow.clone(),
                         );
-                        Some(*lighting_ids.entry(id).or_insert_with(|| {
-                            lightings.push(slot);
-                            u32::try_from(lightings.len() - 1).unwrap_or(u32::MAX)
-                        }))
+                        if uses_mesh_base_colors {
+                            Some(*base_vc_lighting_ids.entry((id, mesh_id)).or_insert_with(|| {
+                                lightings.push(slot);
+                                u32::try_from(lightings.len() - 1).unwrap_or(u32::MAX)
+                            }))
+                        } else {
+                            Some(*lighting_ids.entry(id).or_insert_with(|| {
+                                lightings.push(slot);
+                                u32::try_from(lightings.len() - 1).unwrap_or(u32::MAX)
+                            }))
+                        }
                     }
                 }
                 None => {
+                    let base_colors = mesh_base_colors
+                        .get(mesh_id as usize)
+                        .and_then(Option::as_ref)
+                        .filter(|c| c.len() == mesh.vertices.len());
                     if let Some(sm1d) = sm1d_opt {
                         let slot = LightingSlot {
                             shadow_1d: Some(sm1d.samples.clone()),
+                            override_colors: base_colors.cloned(),
                             ..Default::default()
                         };
                         instance.light.shadow = ShadowMode::Vertex;
                         stats.shadowed += 1;
                         lightings.push(slot);
                         Some(u32::try_from(lightings.len() - 1).unwrap_or(u32::MAX))
+                    } else if let Some(colors) = base_colors {
+                        let id = ((None, None, None), mesh_id);
+                        Some(*base_vc_lighting_ids.entry(id).or_insert_with(|| {
+                            lightings.push(LightingSlot {
+                                override_colors: Some(colors.clone()),
+                                ..Default::default()
+                            });
+                            u32::try_from(lightings.len() - 1).unwrap_or(u32::MAX)
+                        }))
                     } else {
                         None
                     }

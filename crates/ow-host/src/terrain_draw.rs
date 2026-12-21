@@ -17,7 +17,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use ow_assets::terrain::{MAX_BLEND_LAYERS, TerrainLayerInfo, TerrainMesh, TerrainVertex};
 use ow_assets::texture::{CompressedFormat, CompressedTextureAsset, GpuTexture, TextureAsset};
@@ -39,8 +39,9 @@ use crate::sm3_runtime::{
 
 /// Bytes per packed GPU terrain vertex:
 /// `position: vec3<f32>` (12) + `normal: vec3<f32>` (12) + `uv: vec2<f32>` (8)
-/// + `layer_weights: vec4<f32>` (16) + `layer_indices: vec4<u32>` (16) = 64 bytes.
-pub const TERRAIN_VERTEX_BYTES: usize = 64;
+/// + `layer_weights: vec4<f32>` (16) + `layer_indices: vec4<u32>` (16)
+/// + `tangent: vec4<f32>` (16, UV-aligned `TangentX.xyz` + binormal sign `.w`) = 80 bytes.
+pub const TERRAIN_VERTEX_BYTES: usize = 80;
 
 /// Bytes of the per-frame terrain uniform buffer (`view_proj` + 11 `vec4<f32>` rows = 240 bytes).
 pub const TERRAIN_FRAME_UNIFORM_BYTES: usize = 240;
@@ -1308,13 +1309,114 @@ pub fn derive_terrain_normal_candidates(diffuse_path: &str) -> Vec<String> {
 
 /// Packs `vertices` into [`TERRAIN_VERTEX_BYTES`]-stride little-endian GPU bytes, validating that
 /// every floating-point component is finite.
-pub fn pack_terrain_vertices(vertices: &[TerrainVertex]) -> Result<Vec<u8>, TerrainDrawError> {
+/// Computes UV-aligned per-vertex tangents (`[tx, ty, tz, handedness]`) for indexed terrain
+/// triangles, falling back smoothly to [`crate::draw::smooth_fallback_tangent`] on degenerate UVs.
+pub fn compute_terrain_vertex_tangents(
+    vertices: &[TerrainVertex],
+    indices: &[u32],
+) -> Vec<[f32; 4]> {
+    let n_verts = vertices.len();
+    let mut t_acc = vec![[0.0f64; 3]; n_verts];
+    let mut b_acc = vec![[0.0f64; 3]; n_verts];
+    for tri in indices.chunks_exact(3) {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if i0 >= n_verts || i1 >= n_verts || i2 >= n_verts {
+            continue;
+        }
+        let v0 = &vertices[i0];
+        let v1 = &vertices[i1];
+        let v2 = &vertices[i2];
+        let dp1 = [
+            f64::from(v1.position[0]) - f64::from(v0.position[0]),
+            f64::from(v1.position[1]) - f64::from(v0.position[1]),
+            f64::from(v1.position[2]) - f64::from(v0.position[2]),
+        ];
+        let dp2 = [
+            f64::from(v2.position[0]) - f64::from(v0.position[0]),
+            f64::from(v2.position[1]) - f64::from(v0.position[1]),
+            f64::from(v2.position[2]) - f64::from(v0.position[2]),
+        ];
+        let du1 = f64::from(v1.uv[0]) - f64::from(v0.uv[0]);
+        let dv1 = f64::from(v1.uv[1]) - f64::from(v0.uv[1]);
+        let du2 = f64::from(v2.uv[0]) - f64::from(v0.uv[0]);
+        let dv2 = f64::from(v2.uv[1]) - f64::from(v0.uv[1]);
+        let det = du1 * dv2 - du2 * dv1;
+        if !det.is_finite() || det.abs() <= 1e-12 {
+            continue;
+        }
+        let s = if det > 0.0 { 1.0 } else { -1.0 };
+        let tf = [
+            (dp1[0] * dv2 - dp2[0] * dv1) * s,
+            (dp1[1] * dv2 - dp2[1] * dv1) * s,
+            (dp1[2] * dv2 - dp2[2] * dv1) * s,
+        ];
+        let bf = [
+            (dp2[0] * du1 - dp1[0] * du2) * s,
+            (dp2[1] * du1 - dp1[1] * du2) * s,
+            (dp2[2] * du1 - dp1[2] * du2) * s,
+        ];
+        if !tf.iter().chain(&bf).all(|v| v.is_finite()) {
+            continue;
+        }
+        for idx in [i0, i1, i2] {
+            for k in 0..3 {
+                t_acc[idx][k] += tf[k];
+                b_acc[idx][k] += bf[k];
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(n_verts);
+    for (i, v) in vertices.iter().enumerate() {
+        let nx = f64::from(if v.normal[0].is_finite() { v.normal[0] } else { 0.0 });
+        let ny = f64::from(if v.normal[1].is_finite() { v.normal[1] } else { 0.0 });
+        let nz = f64::from(if v.normal[2].is_finite() { v.normal[2] } else { 1.0 });
+        let nlen = ow_core::num::sqrt_f64(nx * nx + ny * ny + nz * nz);
+        let (ux, uy, uz) = if nlen > 1e-8 {
+            (nx / nlen, ny / nlen, nz / nlen)
+        } else {
+            (0.0, 0.0, 1.0)
+        };
+        let ta = t_acc[i];
+        let dot_nt = ux * ta[0] + uy * ta[1] + uz * ta[2];
+        let ox = ta[0] - ux * dot_nt;
+        let oy = ta[1] - uy * dot_nt;
+        let oz = ta[2] - uz * dot_nt;
+        let olen = ow_core::num::sqrt_f64(ox * ox + oy * oy + oz * oz);
+        if olen > 1e-8 && olen.is_finite() {
+            let tx = ox / olen;
+            let ty = oy / olen;
+            let tz = oz / olen;
+            let cx = uy * tz - uz * ty;
+            let cy = uz * tx - ux * tz;
+            let cz = ux * ty - uy * tx;
+            let ba = b_acc[i];
+            let w = if (cx * ba[0] + cy * ba[1] + cz * ba[2]) < 0.0 {
+                -1.0f32
+            } else {
+                1.0f32
+            };
+            out.push([tx as f32, ty as f32, tz as f32, w]);
+        } else {
+            out.push(crate::draw::smooth_fallback_tangent(v.normal));
+        }
+    }
+    out
+}
+
+/// Packs `vertices` into [`TERRAIN_VERTEX_BYTES`]-stride little-endian GPU vertex bytes using
+/// UV-aligned tangents derived from `indices`.
+pub fn pack_terrain_vertices_with_indices(
+    vertices: &[TerrainVertex],
+    indices: &[u32],
+) -> Result<Vec<u8>, TerrainDrawError> {
     let total_bytes = vertices
         .len()
         .checked_mul(TERRAIN_VERTEX_BYTES)
         .ok_or(TerrainDrawError::NonFiniteData("vertex byte count overflow"))?;
+    let tangents = compute_terrain_vertex_tangents(vertices, indices);
     let mut out = Vec::with_capacity(total_bytes);
-    for v in vertices {
+    for (v, t) in vertices.iter().zip(&tangents) {
         let floats = v
             .position
             .iter()
@@ -1330,8 +1432,15 @@ pub fn pack_terrain_vertices(vertices: &[TerrainVertex]) -> Result<Vec<u8>, Terr
         for &idx in &v.layer_indices {
             out.extend_from_slice(&idx.to_le_bytes());
         }
+        for &f in t {
+            out.extend_from_slice(&f.to_le_bytes());
+        }
     }
     Ok(out)
+}
+
+pub fn pack_terrain_vertices(vertices: &[TerrainVertex]) -> Result<Vec<u8>, TerrainDrawError> {
+    pack_terrain_vertices_with_indices(vertices, &[])
 }
 
 /// Packs `indices` into `u32` little-endian bytes, validating triangle alignment and vertex bounds.
@@ -1915,6 +2024,70 @@ fn upload_or_reuse_gpu_terrain(
     }
 }
 
+// ----------------------------------------------------------------------------------------- Terrain Lightmap Registry
+
+/// Cooked `Engine.TerrainComponent` directional 2D lightmap (`FLightMap2D`) and optional
+/// `ShadowMap2D` metadata extracted during `MaterialLibrary::prepare_terrain_textures`
+/// (`UNVERIFIED` against live `Borderlands2.exe`; corroborated structurally against `Glacial_P.upk`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TerrainLightmapInfo {
+    pub lm0_path: String,
+    pub lm1_path: String,
+    pub shadow_path: Option<String>,
+    /// `bIsShadowFactorTexture` from `ShadowMap2D` (`false` = SDF, `true` = direct linear factor).
+    pub shadow_factor: bool,
+    pub lm_scale_0: [f32; 3],
+    pub lm_scale_1: [f32; 3],
+    /// Maps terrain patch coordinates `(x, y)` to lightmap atlas UV: `uv * xy + zw`.
+    pub lm_uv_scale_bias: [f32; 4],
+    /// Maps terrain patch coordinates `(x, y)` to shadowmap atlas UV: `uv * xy + zw`.
+    pub sh_uv_scale_bias: [f32; 4],
+}
+
+const TERRAIN_LM_REGISTRY_CAP: usize = 64;
+
+fn terrain_lightmap_registry() -> &'static Mutex<BTreeMap<(String, usize), TerrainLightmapInfo>> {
+    static REG: OnceLock<Mutex<BTreeMap<(String, usize), TerrainLightmapInfo>>> = OnceLock::new();
+    REG.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// Registers cooked [`TerrainLightmapInfo`] for `(mesh_name, vertex_count)` so
+/// [`TerrainRenderer::from_meshes`] binds real `TerrainLightMap` textures into [`Sm3TerrainRuntime`].
+pub fn register_terrain_lightmap(
+    mesh_name: &str,
+    vertex_count: usize,
+    info: TerrainLightmapInfo,
+) {
+    if let Ok(mut reg) = terrain_lightmap_registry().lock() {
+        if reg.len() >= TERRAIN_LM_REGISTRY_CAP
+            && !reg.contains_key(&(mesh_name.to_string(), vertex_count))
+            && let Some(first_key) = reg.keys().next().cloned()
+        {
+            reg.remove(&first_key);
+        }
+        reg.insert((mesh_name.to_string(), vertex_count), info);
+    }
+}
+
+/// Looks up previously registered cooked [`TerrainLightmapInfo`] for `(mesh_name, vertex_count)`.
+pub fn lookup_terrain_lightmap(mesh_name: &str, vertex_count: usize) -> Option<TerrainLightmapInfo> {
+    terrain_lightmap_registry()
+        .lock()
+        .ok()
+        .and_then(|reg| reg.get(&(mesh_name.to_string(), vertex_count)).cloned())
+}
+
+struct GpuTerrainLightmap {
+    lm0_view: Arc<wgpu::TextureView>,
+    lm1_view: Arc<wgpu::TextureView>,
+    shadow_view: Option<Arc<wgpu::TextureView>>,
+    shadow_factor: bool,
+    lm_scale_0: [f32; 3],
+    lm_scale_1: [f32; 3],
+    lm_uv_scale_bias: [f32; 4],
+    sh_uv_scale_bias: [f32; 4],
+}
+
 // ----------------------------------------------------------------------------------------- TerrainRenderer
 
 struct GpuTerrainMesh {
@@ -1926,6 +2099,7 @@ struct GpuTerrainMesh {
     layers: Vec<TerrainLayerInfo>,
     diffuse_views: [Arc<wgpu::TextureView>; MAX_BLEND_LAYERS],
     normal_views: [Arc<wgpu::TextureView>; MAX_BLEND_LAYERS],
+    lightmap: Option<GpuTerrainLightmap>,
 }
 
 #[derive(Debug, Default)]
@@ -2372,7 +2546,7 @@ impl TerrainRenderer {
             if mesh.indices.is_empty() || mesh.vertices.is_empty() {
                 continue;
             }
-            let vertex_bytes = pack_terrain_vertices(&mesh.vertices)?;
+            let vertex_bytes = pack_terrain_vertices_with_indices(&mesh.vertices, &mesh.indices)?;
             let packed_chunks = build_terrain_chunks(&mesh.vertices, &mesh.indices)?;
             check_buf("vertex", vertex_bytes.len() as u64)?;
             check_buf("index", packed_chunks.index_bytes.len() as u64)?;
@@ -2584,6 +2758,58 @@ impl TerrainRenderer {
             let normal_views: [Arc<wgpu::TextureView>; MAX_BLEND_LAYERS] =
                 std::array::from_fn(|i| Arc::clone(&nrm_views[i]));
 
+            let lightmap = lookup_terrain_lightmap(&mesh.name, mesh.vertices.len()).and_then(|lm| {
+                let mut upload_lm_tex = |path: &str, srgb: bool| -> Option<Arc<wgpu::TextureView>> {
+                    let key = (path.to_string(), srgb);
+                    if let Some(cached) = path_cache.get(&key) {
+                        return cached.clone();
+                    }
+                    let view = textures(path).ok().and_then(|gpu_tex| {
+                        match upload_or_reuse_gpu_terrain(
+                            device,
+                            queue,
+                            &mut texture_cache,
+                            path,
+                            gpu_tex,
+                            max_dim,
+                            srgb,
+                            supports_bc,
+                        ) {
+                            Some(TerrainTexUpload::Uploaded { view, bytes, .. }) => {
+                                stats.texture_bytes += bytes;
+                                stats.textures_uploaded += 1;
+                                Some(view)
+                            }
+                            Some(TerrainTexUpload::Reused(view)) => {
+                                stats.textures_deduplicated += 1;
+                                Some(view)
+                            }
+                            None => None,
+                        }
+                    });
+                    path_cache.insert(key, view.clone());
+                    view
+                };
+                // Exact BL2 FLightMap2D decode: LightMapTexture2D (c0/c1) is sRGB-encoded (`srgb=true`),
+                // while ShadowMapTexture2D SDF visibility is linear (`srgb=false`).
+                let lm0_view = upload_lm_tex(&lm.lm0_path, true)?;
+                let lm1_view = upload_lm_tex(&lm.lm1_path, true)?;
+                let shadow_view = lm
+                    .shadow_path
+                    .as_deref()
+                    .and_then(|p| upload_lm_tex(p, false));
+                Some(GpuTerrainLightmap {
+                    lm0_view,
+                    lm1_view,
+                    shadow_view,
+                    shadow_factor: lm.shadow_factor,
+                    lm_scale_0: lm.lm_scale_0,
+                    lm_scale_1: lm.lm_scale_1,
+                    lm_uv_scale_bias: lm.lm_uv_scale_bias,
+                    sh_uv_scale_bias: lm.sh_uv_scale_bias,
+                })
+            });
+
             gpu_meshes.push(GpuTerrainMesh {
                 vertices,
                 indices,
@@ -2593,6 +2819,7 @@ impl TerrainRenderer {
                 layers: mesh.layers.iter().take(MAX_BLEND_LAYERS).cloned().collect(),
                 diffuse_views,
                 normal_views,
+                lightmap,
             });
         }
 
@@ -2802,6 +3029,29 @@ impl TerrainRenderer {
                     .and_then(|all| all.get(mi))
                     .and_then(|ml| ml.get(slot_idx))
                     .and_then(Option::as_ref);
+                let (lm0_view, lm1_view, shadow_view, shadow_factor, lm_s0, lm_s1, lm_uv, sh_uv) =
+                    match mesh.lightmap.as_ref() {
+                        Some(lm) => (
+                            Some(lm.lm0_view.as_ref()),
+                            Some(lm.lm1_view.as_ref()),
+                            lm.shadow_view.as_deref(),
+                            lm.shadow_factor,
+                            lm.lm_scale_0,
+                            lm.lm_scale_1,
+                            lm.lm_uv_scale_bias,
+                            lm.sh_uv_scale_bias,
+                        ),
+                        None => (
+                            None,
+                            None,
+                            None,
+                            true,
+                            [1.0, 1.0, 1.0],
+                            [1.0, 1.0, 1.0],
+                            [1.0, 1.0, 0.0, 0.0],
+                            [1.0, 1.0, 0.0, 0.0],
+                        ),
+                    };
                 layers_in.push(Sm3TerrainLayerInput {
                     slot: slot_idx as u32,
                     material_path: layer.material_path.as_deref(),
@@ -2813,6 +3063,14 @@ impl TerrainRenderer {
                     uv_rotation_deg: layer.uv.rotation_deg,
                     diffuse_view: &mesh.diffuse_views[slot_idx],
                     normal_view: &mesh.normal_views[slot_idx],
+                    lm0_view,
+                    lm1_view,
+                    shadow_view,
+                    shadow_factor,
+                    lightmap_scale_0: lm_s0,
+                    lightmap_scale_1: lm_s1,
+                    lm_uv_scale_bias: lm_uv,
+                    sh_uv_scale_bias: sh_uv,
                 });
             }
             mesh_inputs.push(layers_in);

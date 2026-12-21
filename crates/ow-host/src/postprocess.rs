@@ -3476,6 +3476,14 @@ impl PostProcessPass {
         self.cached_vm_resolve = None;
     }
 
+    /// Monotonic generation counter incremented whenever offscreen HDR scene color/depth targets
+    /// are created or resized (`0` before the first [`Self::begin_scene`] call). Used by
+    /// `SceneRenderer` to cache resize-invariant fullscreen pass bind groups without per-frame
+    /// `create_bind_group` calls.
+    pub fn targets_generation(&self) -> u64 {
+        self.targets_gen
+    }
+
     #[cfg(test)]
     pub(crate) fn last_dof_pass_count(&self) -> u32 {
         self.last_dof_pass_count

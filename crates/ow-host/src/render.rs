@@ -430,7 +430,9 @@ fn fs_edge_apply(in: EdgeVertOut) -> @location(0) vec4<f32> {
     let gx = 5.0 * (r_tr + r_br - r_tl - r_bl) + 2.0 * (r_r - r_l);
     let gy = 1.2 * (r_tl + r_t + r_tr - r_bl - r_b - r_br);
     let g = sqrt(gx * gx + gy * gy);
-    let edge = select(smoothstep(0.10, 1.00, g), clamp(g, 0.0, 1.0), is_fg) * strength;
+    let z_c = min(near_plane / d_c, 65000.0);
+    let dist_fade = select(clamp(1.0 - max(z_c - 12000.0, 0.0) * (1.0 / 53000.0), 0.0, 1.0), 1.0, is_fg);
+    let edge = select(smoothstep(0.10, 1.00, g), clamp(g, 0.0, 1.0), is_fg) * strength * dist_fade;
     let factor = clamp(1.0 - edge, 0.0, 1.0);
     if (factor > (244.0 / 255.0)) {
         discard;
@@ -2525,7 +2527,13 @@ fn pack_vertex_light_stream(
 
 /// Packs one [`MeshData`]'s vertices directly into `out` (byte-identical to [`MeshData::vertex_bytes`]).
 fn pack_mesh_vertices_into(mesh: &MeshData, out: &mut [u8]) {
-    for (v, dst) in mesh.vertices.iter().zip(out.chunks_exact_mut(VERTEX_BYTES)) {
+    let tangents = crate::draw::compute_mesh_vertex_tangents(&mesh.vertices, &mesh.indices);
+    for ((v, t), dst) in mesh
+        .vertices
+        .iter()
+        .zip(tangents.iter())
+        .zip(out.chunks_exact_mut(VERTEX_BYTES))
+    {
         dst[0..4].copy_from_slice(&v.position[0].to_le_bytes());
         dst[4..8].copy_from_slice(&v.position[1].to_le_bytes());
         dst[8..12].copy_from_slice(&v.position[2].to_le_bytes());
@@ -2536,6 +2544,10 @@ fn pack_mesh_vertices_into(mesh: &MeshData, out: &mut [u8]) {
         dst[28..32].copy_from_slice(&v.uv[1].to_le_bytes());
         dst[32..36].copy_from_slice(&v.lightmap_uv[0].to_le_bytes());
         dst[36..40].copy_from_slice(&v.lightmap_uv[1].to_le_bytes());
+        dst[40..44].copy_from_slice(&t[0].to_le_bytes());
+        dst[44..48].copy_from_slice(&t[1].to_le_bytes());
+        dst[48..52].copy_from_slice(&t[2].to_le_bytes());
+        dst[52..56].copy_from_slice(&t[3].to_le_bytes());
     }
 }
 
@@ -3565,6 +3577,10 @@ pub struct FogParams {
     pub(crate) sky_sun_spot_brightness: f32,
     /// Optional Matinee `Mat_SkyTimeOfDay_Master` `cloud_cap_opacity` override.
     pub(crate) sky_cloud_cap_opacity_override: Option<f32>,
+    /// Optional Matinee `Master_ArauraBorealis` `p_EnableAurara` override.
+    pub(crate) enable_aurora_override: Option<f32>,
+    /// Optional Matinee `Horizion_track_color_multiplier` RGB override.
+    pub(crate) sky_horizon_color_multiplier_override: Option<[f32; 3]>,
     /// Elapsed sky animation time in seconds (for `Mat_SkyTimeOfDay_Master` & `Master_ArauraBorealis`).
     pub(crate) sky_time_sec: f32,
     /// Exact BL2 active (`bEnabled = true`, `!kismet_activated`) primary & secondary height-fog slabs
@@ -4029,6 +4045,8 @@ impl FogParams {
             sky_cloud_brightness_override: None,
             sky_sun_spot_brightness: 2.0,
             sky_cloud_cap_opacity_override: None,
+            enable_aurora_override: None,
+            sky_horizon_color_multiplier_override: None,
             sky_time_sec: 0.0,
             bl2_active_fog: None,
             bl2_active_fog2: None,
@@ -4303,6 +4321,10 @@ impl FogParams {
             sky_cloud_brightness_override: self.sky_cloud_brightness_override.filter(|v| v.is_finite() && *v >= 0.0),
             sky_sun_spot_brightness: if self.sky_sun_spot_brightness.is_finite() && self.sky_sun_spot_brightness > 0.0 { self.sky_sun_spot_brightness } else { 2.0 },
             sky_cloud_cap_opacity_override: self.sky_cloud_cap_opacity_override.filter(|v| v.is_finite() && *v > 0.0),
+            enable_aurora_override: self.enable_aurora_override.filter(|v| v.is_finite() && *v >= 0.0),
+            sky_horizon_color_multiplier_override: self
+                .sky_horizon_color_multiplier_override
+                .filter(|rgb| rgb.iter().all(|c| c.is_finite() && *c >= 0.0)),
             sky_time_sec: if self.sky_time_sec.is_finite() { self.sky_time_sec } else { 0.0 },
             bl2_active_fog: self.bl2_active_fog.map(FogLayerParams::sanitized),
             bl2_active_fog2: self.bl2_active_fog2.map(FogLayerParams::sanitized),
@@ -4529,6 +4551,13 @@ impl Lighting {
         if fog.sky_cloud_cap_opacity_override.is_none() {
             fog.sky_cloud_cap_opacity_override = self.fog.sky_cloud_cap_opacity_override;
         }
+        if fog.enable_aurora_override.is_none() {
+            fog.enable_aurora_override = self.fog.enable_aurora_override;
+        }
+        if fog.sky_horizon_color_multiplier_override.is_none() {
+            fog.sky_horizon_color_multiplier_override =
+                self.fog.sky_horizon_color_multiplier_override;
+        }
         if fog.sky_time_sec == 0.0 {
             fog.sky_time_sec = self.fog.sky_time_sec;
         }
@@ -4663,6 +4692,27 @@ impl Lighting {
             }
             if let Some(a) = sm.enable_aurora {
                 fog.aurora_intensity = a.clamp(0.0, 2.0);
+                fog.enable_aurora_override = Some(a.clamp(0.0, 2.0));
+            }
+        }
+        if let (Some(cycle), Some(ext)) = (&lights.day_night, &lights.day_night_extended)
+            && let Some(curve) = ext.moon_horizon_color_multiplier.as_ref()
+        {
+            let dur = cycle.sanitized_duration();
+            let sample_t = lights
+                .sky_matinee
+                .and_then(|sm| sm.sky_time_of_day)
+                .filter(|v| v.is_finite())
+                .map(|tod| {
+                    (tod.rem_euclid(crate::material::SKY_TIME_AXIS)
+                        / crate::material::SKY_TIME_AXIS)
+                        * dur
+                })
+                .unwrap_or_else(|| cycle.daytime_anchor_time());
+            if let Some(rgb) = curve.sample(sample_t)
+                && rgb.iter().all(|c| c.is_finite() && *c >= 0.0)
+            {
+                fog.sky_horizon_color_multiplier_override = Some(rgb);
             }
         }
         let (sky_upper, sky_lower) =
@@ -4749,6 +4799,8 @@ impl Lighting {
         fog.sky_cloud_brightness_override = self.fog.sky_cloud_brightness_override;
         fog.sky_sun_spot_brightness = self.fog.sky_sun_spot_brightness;
         fog.sky_cloud_cap_opacity_override = self.fog.sky_cloud_cap_opacity_override;
+        fog.enable_aurora_override = self.fog.enable_aurora_override;
+        fog.sky_horizon_color_multiplier_override = self.fog.sky_horizon_color_multiplier_override;
         fog.sky_time_sec = self.fog.sky_time_sec;
         fog.sky_time_of_day = self.fog.sky_time_of_day;
         let (sky_upper, sky_lower) =
@@ -6112,6 +6164,9 @@ struct SharedDeviceResources {
     sampler: wgpu::Sampler,
     /// Shared clamp-to-edge linear sampler used by both sky strips and baked lightmap/shadow atlases.
     clamp_sampler: wgpu::Sampler,
+    /// Full 3×3 `(AddressX, AddressY)` linear sampler table (`[Wrap, Clamp, Mirror] × [Wrap, Clamp, Mirror]`)
+    /// so cooked `Texture2D.{AddressX, AddressY}` flags bind exact U/V addressing without heuristics.
+    samplers_uv: [wgpu::Sampler; 9],
     grey: wgpu::TextureView,
     white: wgpu::TextureView,
     white_linear: wgpu::TextureView,
@@ -6402,7 +6457,18 @@ impl SharedDeviceResources {
                         Some(wgpu::VertexBufferLayout {
                             array_stride: VERTEX_BYTES as u64,
                             step_mode: wgpu::VertexStepMode::Vertex,
-                            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 2 => Float32x2],
+                            attributes: &[
+                                wgpu::VertexAttribute {
+                                    format: wgpu::VertexFormat::Float32x3,
+                                    offset: 0,
+                                    shader_location: 0,
+                                },
+                                wgpu::VertexAttribute {
+                                    format: wgpu::VertexFormat::Float32x2,
+                                    offset: 24,
+                                    shader_location: 2,
+                                },
+                            ],
                         }),
                         Some(wgpu::VertexBufferLayout {
                             array_stride: INSTANCE_BYTES,
@@ -6707,6 +6773,40 @@ impl SharedDeviceResources {
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
+        let make_uv_sampler = |u: wgpu::AddressMode, v: wgpu::AddressMode| {
+            let aniso: u16 = if u == wgpu::AddressMode::Repeat && v == wgpu::AddressMode::Repeat { 8 } else { 1 };
+            device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("sm3 uv address sampler"),
+                address_mode_u: u,
+                address_mode_v: v,
+                address_mode_w: wgpu::AddressMode::ClampToEdge,
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                mipmap_filter: wgpu::MipmapFilterMode::Linear,
+                anisotropy_clamp: aniso,
+                ..Default::default()
+            })
+        };
+        let samplers_uv = [
+            sampler.clone(),
+            make_uv_sampler(wgpu::AddressMode::Repeat, wgpu::AddressMode::ClampToEdge),
+            make_uv_sampler(wgpu::AddressMode::Repeat, wgpu::AddressMode::MirrorRepeat),
+            make_uv_sampler(wgpu::AddressMode::ClampToEdge, wgpu::AddressMode::Repeat),
+            clamp_sampler.clone(),
+            make_uv_sampler(
+                wgpu::AddressMode::ClampToEdge,
+                wgpu::AddressMode::MirrorRepeat,
+            ),
+            make_uv_sampler(wgpu::AddressMode::MirrorRepeat, wgpu::AddressMode::Repeat),
+            make_uv_sampler(
+                wgpu::AddressMode::MirrorRepeat,
+                wgpu::AddressMode::ClampToEdge,
+            ),
+            make_uv_sampler(
+                wgpu::AddressMode::MirrorRepeat,
+                wgpu::AddressMode::MirrorRepeat,
+            ),
+        ];
         // Share deduplicated 1x1 fallback textures per device (`white_linear` serves both specular
         // neutral fallback and fully-lit shadow fallback).
         let grey =
@@ -6765,6 +6865,7 @@ impl SharedDeviceResources {
             shadow_sampler,
             sampler,
             clamp_sampler,
+            samplers_uv,
             grey,
             white,
             white_linear,
@@ -7474,6 +7575,236 @@ fn flush_texture_batch(
     }
 }
 
+/// Decodes and uploads a cooked UE3 `Engine.TextureCube` from its 6 face `Texture2D` paths
+/// (`[+X, -X, +Y, -Y, +Z, -Z]`) into a real `wgpu::TextureViewDimension::Cube` GPU texture (with
+/// mipmaps when present, bounded to `max_dimension.min(512)` per face). Returns `None` cleanly
+/// if any face is missing or fails validation so callers fall back to `FallbackCube`.
+fn upload_cube_texture<F>(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    faces: &[String; 6],
+    srgb: bool,
+    max_dimension: u32,
+    supports_bc: bool,
+    textures: &mut F,
+) -> Option<wgpu::TextureView>
+where
+    F: FnMut(&str) -> Result<GpuTexture, String> + ?Sized,
+{
+    let cube_max_dim = max_dimension.min(512).max(1);
+    let mut cached_faces: Vec<CachedGpuTexture> = Vec::with_capacity(6);
+    for face_path in faces {
+        let gpu_tex = textures(face_path).ok()?;
+        let (cached, _) = CachedGpuTexture::from_gpu_texture(gpu_tex, cube_max_dim, supports_bc)?;
+        if cached.mips.is_empty() {
+            return None;
+        }
+        cached_faces.push(cached);
+    }
+
+    let first_fmt = cached_faces[0].format;
+    let first_w = cached_faces[0].mips[0].width;
+    let first_h = cached_faces[0].mips[0].height;
+    let uniform_square = first_w > 0
+        && first_w == first_h
+        && cached_faces.iter().all(|f| {
+            f.format == first_fmt
+                && f.mips[0].width == first_w
+                && f.mips[0].height == first_h
+        });
+
+    let bc_fast_path = supports_bc
+        && uniform_square
+        && matches!(first_fmt, CachedTextureFormat::Bc1 | CachedTextureFormat::Bc3)
+        && first_w % 4 == 0
+        && first_h % 4 == 0;
+
+    if bc_fast_path {
+        let block_bytes = match first_fmt {
+            CachedTextureFormat::Bc1 => 8usize,
+            CachedTextureFormat::Bc3 => 16usize,
+            CachedTextureFormat::Rgba8 => unreachable!(),
+        };
+        let min_mips = cached_faces.iter().map(|f| f.mips.len()).min().unwrap_or(1);
+        let mut usable_mips = 0usize;
+        for m in 0..min_mips {
+            let mw = cached_faces[0].mips[m].width;
+            let mh = cached_faces[0].mips[m].height;
+            if mw < 4 || mh < 4 || mw != mh || mw % 4 != 0 {
+                break;
+            }
+            let expected_len = ((mw as usize) / 4) * ((mh as usize) / 4) * block_bytes;
+            if cached_faces
+                .iter()
+                .all(|f| f.mips[m].width == mw && f.mips[m].height == mh && f.mips[m].data.len() == expected_len)
+            {
+                usable_mips += 1;
+            } else {
+                break;
+            }
+        }
+        if usable_mips > 0 {
+            let wgpu_fmt = match (first_fmt, srgb) {
+                (CachedTextureFormat::Bc1, true) => wgpu::TextureFormat::Bc1RgbaUnormSrgb,
+                (CachedTextureFormat::Bc1, false) => wgpu::TextureFormat::Bc1RgbaUnorm,
+                (CachedTextureFormat::Bc3, true) => wgpu::TextureFormat::Bc3RgbaUnormSrgb,
+                (CachedTextureFormat::Bc3, false) => wgpu::TextureFormat::Bc3RgbaUnorm,
+                (CachedTextureFormat::Rgba8, _) => unreachable!(),
+            };
+            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("sm3 cooked cube (bc)"),
+                size: wgpu::Extent3d {
+                    width: first_w,
+                    height: first_h,
+                    depth_or_array_layers: 6,
+                },
+                mip_level_count: usable_mips as u32,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu_fmt,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            for (layer, face) in cached_faces.iter().enumerate() {
+                for (mip_idx, mip) in face.mips.iter().take(usable_mips).enumerate() {
+                    let blocks_x = (mip.width as usize) / 4;
+                    let blocks_y = (mip.height as usize) / 4;
+                    queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &tex,
+                            mip_level: mip_idx as u32,
+                            origin: wgpu::Origin3d {
+                                x: 0,
+                                y: 0,
+                                z: layer as u32,
+                            },
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        &mip.data,
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some((blocks_x * block_bytes) as u32),
+                            rows_per_image: Some(blocks_y as u32),
+                        },
+                        wgpu::Extent3d {
+                            width: mip.width,
+                            height: mip.height,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                }
+            }
+            let view = tex.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::Cube),
+                ..Default::default()
+            });
+            if crate::executor::block_on(scope.pop()).is_none() {
+                return Some(view);
+            }
+        }
+    }
+
+    // RGBA8 fallback path (handles non-BC adapters, mixed formats, or non-4-aligned cube faces).
+    let decode_face_mip_rgba = |face: &CachedGpuTexture, mip_idx: usize| -> Option<(u32, u32, Vec<u8>)> {
+        let mip = face.mips.get(mip_idx)?;
+        let rgba = match face.format {
+            CachedTextureFormat::Rgba8 => {
+                CachedGpuTexture::validate_rgba_len(mip.width, mip.height, mip.data.len())?;
+                mip.data.clone()
+            }
+            CachedTextureFormat::Bc1 => {
+                CompressedFormat::Bc1.decode_rgba(&mip.data, mip.width, mip.height).ok()?
+            }
+            CachedTextureFormat::Bc3 => {
+                CompressedFormat::Bc3.decode_rgba(&mip.data, mip.width, mip.height).ok()?
+            }
+        };
+        Some((mip.width, mip.height, rgba))
+    };
+
+    let side = first_w.min(first_h).min(cube_max_dim).max(1);
+    let resample_square = |src_w: u32, src_h: u32, src: &[u8], dst_side: u32| -> Vec<u8> {
+        if src_w == dst_side && src_h == dst_side {
+            return src.to_vec();
+        }
+        let mut out = vec![0u8; (dst_side as usize) * (dst_side as usize) * 4];
+        for y in 0..dst_side {
+            let sy = ((u64::from(y) * u64::from(src_h)) / u64::from(dst_side))
+                .min(u64::from(src_h.saturating_sub(1))) as usize;
+            for x in 0..dst_side {
+                let sx = ((u64::from(x) * u64::from(src_w)) / u64::from(dst_side))
+                    .min(u64::from(src_w.saturating_sub(1))) as usize;
+                let si = (sy * (src_w as usize) + sx) * 4;
+                let di = ((y as usize) * (dst_side as usize) + (x as usize)) * 4;
+                out[di..di + 4].copy_from_slice(&src[si..si + 4]);
+            }
+        }
+        out
+    };
+
+    let mut rgba_faces: Vec<Vec<u8>> = Vec::with_capacity(6);
+    for face in &cached_faces {
+        let (fw, fh, rgba) = decode_face_mip_rgba(face, 0)?;
+        rgba_faces.push(resample_square(fw, fh, &rgba, side));
+    }
+
+    let wgpu_fmt = if srgb {
+        wgpu::TextureFormat::Rgba8UnormSrgb
+    } else {
+        wgpu::TextureFormat::Rgba8Unorm
+    };
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("sm3 cooked cube (rgba8)"),
+        size: wgpu::Extent3d {
+            width: side,
+            height: side,
+            depth_or_array_layers: 6,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu_fmt,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    for (layer, pixels) in rgba_faces.iter().enumerate() {
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: 0,
+                    y: 0,
+                    z: layer as u32,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(side * 4),
+                rows_per_image: Some(side),
+            },
+            wgpu::Extent3d {
+                width: side,
+                height: side,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+    let view = tex.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::Cube),
+        ..Default::default()
+    });
+    if crate::executor::block_on(scope.pop()).is_none() {
+        Some(view)
+    } else {
+        None
+    }
+}
+
 struct ArenaPlacement {
     item_idx: usize,
     offset: usize,
@@ -7772,6 +8103,23 @@ fn aabb_intersects_sphere(min: [f32; 3], max: [f32; 3], center: [f32; 3], radius
     dist_sq.is_finite() && dist_sq <= r * r
 }
 
+/// Resize-invariant fullscreen pass bind groups cached across steady-state frames in
+/// [`SceneRenderer::encode_with_backdrop_and_viewmodel_depth`], rebuilt only when
+/// [`PostProcessPass::targets_generation`] changes on initial allocation or viewport resize.
+struct CachedEncodeBindGroups {
+    targets_gen: u64,
+    light_attenuation_bg: wgpu::BindGroup,
+    edge_apply_world_bg: wgpu::BindGroup,
+    height_fog_bg: wgpu::BindGroup,
+    scene_copy_bg: wgpu::BindGroup,
+}
+
+/// Cached foreground viewmodel `EdgeApply` bind group keyed by the active `vm_depth` view.
+struct CachedVmEdgeBindGroup {
+    vm_depth_view: wgpu::TextureView,
+    bind_group: wgpu::BindGroup,
+}
+
 /// The uploaded scene and the pipelines that draw it.
 pub struct SceneRenderer {
     format: wgpu::TextureFormat,
@@ -7798,6 +8146,9 @@ pub struct SceneRenderer {
     light_attenuation_target: Option<LightAttenuationTarget>,
     scene_copy_uniform: wgpu::Buffer,
     scene_copy_targets: Option<SceneCopyTargets>,
+    cached_encode_bgs: Option<CachedEncodeBindGroups>,
+    cached_vm_edge_bg: Option<CachedVmEdgeBindGroup>,
+    encode_bind_group_rebuilds: usize,
     live_overrides: LiveRenderOverrides,
     dynamic_light_count: AtomicUsize,
     light_cache: Mutex<DynamicLightCache>,
@@ -9256,10 +9607,14 @@ impl SceneRenderer {
                 scene_depth: &shared.white_linear,
                 repeat_sampler: &shared.sampler,
                 clamp_sampler: &shared.clamp_sampler,
+                samplers_uv: Some(&shared.samplers_uv),
             };
             let mut sm3_extra_views: DetMap<(String, bool), Option<wgpu::TextureView>> =
                 DetMap::new();
-            let sm3_scene = Sm3RuntimeScene::build(
+            let mut sm3_cube_views: DetMap<(String, bool), Option<wgpu::TextureView>> =
+                DetMap::new();
+            let textures_cell = std::cell::RefCell::new(&mut *textures);
+            let sm3_scene = Sm3RuntimeScene::build_with_cubes(
                 device,
                 queue,
                 &shared.globals_layout,
@@ -9285,7 +9640,7 @@ impl SceneRenderer {
                         return cloned;
                     }
                     // Decode & upload any additional SM3-only cooked texture on demand.
-                    let gpu_tex = textures(path).ok()?;
+                    let gpu_tex = (textures_cell.borrow_mut())(path).ok()?;
                     let (cached_tex, _) =
                         CachedGpuTexture::from_gpu_texture(gpu_tex, max_dimension, supports_bc)?;
                     let mut one_views: Vec<Option<(wgpu::TextureView, bool)>> = vec![None];
@@ -9308,6 +9663,24 @@ impl SceneRenderer {
                     );
                     let view = one_views.into_iter().next().flatten().map(|(v, _)| v);
                     sm3_extra_views.insert(key, view.clone());
+                    view
+                },
+                |cube_path, faces, srgb| {
+                    let key = (cube_path.to_string(), srgb);
+                    if let Some(existing) = sm3_cube_views.get(&key) {
+                        return existing.clone();
+                    }
+                    let mut tex_fn = textures_cell.borrow_mut();
+                    let view = upload_cube_texture(
+                        device,
+                        queue,
+                        faces,
+                        srgb,
+                        max_dimension,
+                        supports_bc,
+                        *tex_fn,
+                    );
+                    sm3_cube_views.insert(key, view.clone());
                     view
                 },
             );
@@ -9599,6 +9972,9 @@ impl SceneRenderer {
             light_attenuation_target: None,
             scene_copy_uniform,
             scene_copy_targets: None,
+            cached_encode_bgs: None,
+            cached_vm_edge_bg: None,
+            encode_bind_group_rebuilds: 0,
             live_overrides: LiveRenderOverrides::default(),
             dynamic_light_count: AtomicUsize::new(0),
             light_cache: Mutex::new(DynamicLightCache::new(DEFAULT_SCENE_MAX_DYNAMIC_LIGHTS)),
@@ -9735,6 +10111,7 @@ impl SceneRenderer {
             scene_depth: sd_view,
             repeat_sampler: &self.shared_resources.sampler,
             clamp_sampler: &self.shared_resources.clamp_sampler,
+            samplers_uv: Some(&self.shared_resources.samplers_uv),
         };
         let stats = terrain.bind_sm3_shaders(
             device,
@@ -9782,6 +10159,7 @@ impl SceneRenderer {
             scene_depth: sd_view,
             repeat_sampler: &self.shared_resources.sampler,
             clamp_sampler: &self.shared_resources.clamp_sampler,
+            samplers_uv: Some(&self.shared_resources.samplers_uv),
         };
         Some(Sm3SkinnedRuntime::build(
             device,
@@ -10722,6 +11100,13 @@ impl SceneRenderer {
         self.last_state_binds
     }
 
+    /// Number of times resize-invariant per-frame fullscreen pass bind groups (`light_attenuation`,
+    /// `edge_apply`, `height_fog`, `scene_copy`) were created (increments only on initial target
+    /// creation or viewport resize; `0` hot-path rebuilds on steady-state frames).
+    pub fn encode_bind_group_rebuilds(&self) -> usize {
+        self.encode_bind_group_rebuilds
+    }
+
     /// Encodes one frame into `target` (`width` x `height`, the renderer's format) seen through `view_proj` from
     /// `eye` (uu): the sky, the opaque and masked batches, attached terrain and BSP geometry, then every blended
     /// instance back to front.
@@ -10918,8 +11303,14 @@ impl SceneRenderer {
             if shadow_active { 1.0 } else { 0.0 },
         ];
         if shadow_active {
-            let mut shadow_mat_bytes = Vec::with_capacity(64);
-            matrix_bytes(&shadow_vp, &mut shadow_mat_bytes);
+            let mut shadow_mat_bytes = [0u8; 64];
+            let mut pos = 0usize;
+            for col in &shadow_vp.cols {
+                for &v in col {
+                    shadow_mat_bytes[pos..pos + 4].copy_from_slice(&v.to_le_bytes());
+                    pos += 4;
+                }
+            }
             queue.write_buffer(&self.shadow_globals, 0, &shadow_mat_bytes);
         }
         let has_active_fog = run_fog
@@ -10991,6 +11382,7 @@ impl SceneRenderer {
                 lightmap_tint: lm_tint,
                 tod_specular_tint: tod_spec,
                 sdf_shadow_params: sdf,
+                rim_color: eff_lighting.rim_color().unwrap_or([0.0, 0.0, 0.0]),
                 exposure: eff_lighting.exposure,
                 time_sec: if eff_lighting.fog.sky_time_sec.is_finite() {
                     eff_lighting.fog.sky_time_sec
@@ -11005,6 +11397,10 @@ impl SceneRenderer {
                 sun_spot_brightness_override: (eff_lighting.fog.sky_sun_spot_brightness.is_finite()
                     && eff_lighting.fog.sky_sun_spot_brightness > 0.0)
                     .then_some(eff_lighting.fog.sky_sun_spot_brightness),
+                enable_aurora_override: eff_lighting.fog.enable_aurora_override,
+                sky_horizon_color_multiplier_override: eff_lighting
+                    .fog
+                    .sky_horizon_color_multiplier_override,
             };
             if let Some(sm3) = &mut self.sm3_runtime {
                 sm3.update_uniforms(queue, &sm3_frame);
@@ -11078,6 +11474,91 @@ impl SceneRenderer {
         };
         let detail_min_dist = self.detail_cull_min_dist_uu;
         let (scene_color_view, depth) = self.postprocess.begin_scene(device, size.0, size.1);
+        let targets_gen = self.postprocess.targets_generation();
+        if self
+            .cached_encode_bgs
+            .as_ref()
+            .is_none_or(|c| c.targets_gen != targets_gen)
+        {
+            let light_attenuation_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("screen-space light attenuation (cached)"),
+                layout: &self.shared_resources.light_attenuation_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&depth),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&self.shadow_depth_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(
+                            &self.shared_resources.shadow_sampler,
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: self.light_attenuation_uniform.as_entire_binding(),
+                    },
+                ],
+            });
+            let edge_apply_world_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("world edge apply (cached)"),
+                layout: &self.shared_resources.edge_apply_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&depth),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: self.edge_apply_world_uniform.as_entire_binding(),
+                    },
+                ],
+            });
+            let height_fog_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("fullscreen height fog (cached)"),
+                layout: &self.shared_resources.height_fog_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&depth),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: self.height_fog_uniform.as_entire_binding(),
+                    },
+                ],
+            });
+            let scene_copy_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("scene color/depth copy (cached)"),
+                layout: &self.shared_resources.scene_copy_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&scene_color_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&depth),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: self.scene_copy_uniform.as_entire_binding(),
+                    },
+                ],
+            });
+            self.cached_encode_bgs = Some(CachedEncodeBindGroups {
+                targets_gen,
+                light_attenuation_bg,
+                edge_apply_world_bg,
+                height_fog_bg,
+                scene_copy_bg,
+            });
+            self.encode_bind_group_rebuilds = self.encode_bind_group_rebuilds.saturating_add(1);
+        }
         let mut visible_draws = 0usize;
         let mut culled_draws = 0usize;
         let mut visible_blended = 0usize;
@@ -11480,6 +11961,7 @@ impl SceneRenderer {
                 if ran_depth_prepass
                     && shadow_active
                     && let Some(inv_vp) = inv_vp_opt
+                    && let Some(cached) = self.cached_encode_bgs.as_ref()
                 {
                     let la_bytes = light_attenuation_uniform_bytes(
                         &inv_vp,
@@ -11490,56 +11972,24 @@ impl SceneRenderer {
                         shadow_params,
                     );
                     queue.write_buffer(&self.light_attenuation_uniform, 0, &la_bytes);
-                    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-                    let la_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("screen-space light attenuation"),
-                        layout: &self.shared_resources.light_attenuation_layout,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: wgpu::BindingResource::TextureView(&depth),
+                    let mut lapass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("light_attenuation_pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &target.view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+                                store: wgpu::StoreOp::Store,
                             },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: wgpu::BindingResource::TextureView(
-                                    &self.shadow_depth_view,
-                                ),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 2,
-                                resource: wgpu::BindingResource::Sampler(
-                                    &self.shared_resources.shadow_sampler,
-                                ),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 3,
-                                resource: self.light_attenuation_uniform.as_entire_binding(),
-                            },
-                        ],
+                        })],
+                        depth_stencil_attachment: None,
+                        ..Default::default()
                     });
-                    let bg_err = crate::executor::block_on(scope.pop());
-                    if let Some(e) = bg_err {
-                        eprintln!("render: light_attenuation bind group validation error: {e}");
-                    } else {
-                        let mut lapass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                            label: Some("light_attenuation_pass"),
-                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                view: &target.view,
-                                depth_slice: None,
-                                resolve_target: None,
-                                ops: wgpu::Operations {
-                                    load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
-                                    store: wgpu::StoreOp::Store,
-                                },
-                            })],
-                            depth_stencil_attachment: None,
-                            ..Default::default()
-                        });
-                        lapass.set_pipeline(&self.shared_resources.light_attenuation_pipeline);
-                        lapass.set_bind_group(0, &la_bg, &[]);
-                        lapass.draw(0..3, 0..1);
-                        resolved = true;
-                    }
+                    lapass.set_pipeline(&self.shared_resources.light_attenuation_pipeline);
+                    lapass.set_bind_group(0, &cached.light_attenuation_bg, &[]);
+                    lapass.draw(0..3, 0..1);
+                    resolved = true;
                 }
                 if !resolved {
                     let _clear_la = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -11897,56 +12347,15 @@ impl SceneRenderer {
             world(&mut pass);
         }
 
-        // Exact BL2 RenderDPG pass order (`ink_lut_hud_spec.md` §1.4):
-        // Pass 3: Pre-Fog `EdgeApply` multiplicative comic ink directly onto linear HDR `SceneColor`.
-        let world_ink_strength = self.postprocess.config().ink_strength;
-        if run_world_edge && world_ink_strength > 0.0 {
-            let edge_bytes = edge_apply_uniform_bytes(
-                scene_size.0,
-                scene_size.1,
-                crate::camera::NEAR,
-                false,
-                world_ink_strength,
-            );
-            queue.write_buffer(&self.edge_apply_world_uniform, 0, &edge_bytes);
-            let edge_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("pre-fog edge apply"),
-                layout: &self.shared_resources.edge_apply_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&depth),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: self.edge_apply_world_uniform.as_entire_binding(),
-                    },
-                ],
-            });
-            let mut epass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("pre_fog_edge_apply"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &scene_color_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                ..Default::default()
-            });
-            epass.set_pipeline(&self.shared_resources.edge_apply_pipeline);
-            epass.set_bind_group(0, &edge_bg, &[]);
-            epass.draw(0..3, 0..1);
-        }
-
-        // Pass 4: Exact BL2 fullscreen `HeightFog` pass (disjoint slabs, sharp ceiling, view-space
-        // SceneDepth, ExtinctionDistance -> T=0, 1/ln(2) inscattering) composited AFTER EdgeApply
-        // and BEFORE Translucency/BorealisMesh/UberPostProcess.
+        // Pass 3: Exact BL2 fullscreen `HeightFog` pass (disjoint slabs, sharp ceiling, view-space
+        // SceneDepth, ExtinctionDistance -> T=0, 1/ln(2) inscattering) composited BEFORE
+        // Translucency/BorealisMesh and BEFORE post-fog `EdgeDetectionPostProcessEffect_0` /
+        // `UberPostProcess` (matching BL2's `WillowScenePostProcess` order so mid-distance
+        // silhouettes like glacier cliffs and wreck ribs keep crisp `#000000` comic ink instead
+        // of being washed out to pale blue by `HeightFog_0`).
         if use_fullscreen_fog
             && let Some(inv_vp) = inv_vp_opt
+            && let Some(cached) = self.cached_encode_bgs.as_ref()
         {
             let fog_bytes = height_fog_uniform_bytes(
                 &inv_vp,
@@ -11957,20 +12366,6 @@ impl SceneRenderer {
                 &eff_lighting,
             );
             queue.write_buffer(&self.height_fog_uniform, 0, &fog_bytes);
-            let fog_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("fullscreen height fog"),
-                layout: &self.shared_resources.height_fog_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&depth),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: self.height_fog_uniform.as_entire_binding(),
-                    },
-                ],
-            });
             let mut fpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("fullscreen_height_fog"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -11986,7 +12381,7 @@ impl SceneRenderer {
                 ..Default::default()
             });
             fpass.set_pipeline(&self.shared_resources.height_fog_pipeline);
-            fpass.set_bind_group(0, &fog_bg, &[]);
+            fpass.set_bind_group(0, &cached.height_fog_bg, &[]);
             fpass.draw(0..3, 0..1);
         }
 
@@ -12098,60 +12493,39 @@ impl SceneRenderer {
                 }
             }
 
-            if let Some(copy_targets) = self.scene_copy_targets.as_ref() {
+            if let Some(copy_targets) = self.scene_copy_targets.as_ref()
+                && let Some(cached) = self.cached_encode_bgs.as_ref()
+            {
                 let copy_bytes = scene_copy_uniform_bytes(crate::camera::NEAR, scene_size);
                 queue.write_buffer(&self.scene_copy_uniform, 0, &copy_bytes);
-                let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-                let copy_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("scene color/depth copy"),
-                    layout: &self.shared_resources.scene_copy_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::TextureView(&scene_color_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(&depth),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: self.scene_copy_uniform.as_entire_binding(),
-                        },
+                let mut cpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("scene_color_depth_copy_pass"),
+                    color_attachments: &[
+                        Some(wgpu::RenderPassColorAttachment {
+                            view: &copy_targets.color_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        }),
+                        Some(wgpu::RenderPassColorAttachment {
+                            view: &copy_targets.depth_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        }),
                     ],
+                    depth_stencil_attachment: None,
+                    ..Default::default()
                 });
-                if let Some(e) = crate::executor::block_on(scope.pop()) {
-                    eprintln!("render: scene_copy bind group validation error: {e}");
-                } else {
-                    let mut cpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("scene_color_depth_copy_pass"),
-                        color_attachments: &[
-                            Some(wgpu::RenderPassColorAttachment {
-                                view: &copy_targets.color_view,
-                                depth_slice: None,
-                                resolve_target: None,
-                                ops: wgpu::Operations {
-                                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                                    store: wgpu::StoreOp::Store,
-                                },
-                            }),
-                            Some(wgpu::RenderPassColorAttachment {
-                                view: &copy_targets.depth_view,
-                                depth_slice: None,
-                                resolve_target: None,
-                                ops: wgpu::Operations {
-                                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                                    store: wgpu::StoreOp::Store,
-                                },
-                            }),
-                        ],
-                        depth_stencil_attachment: None,
-                        ..Default::default()
-                    });
-                    cpass.set_pipeline(&self.shared_resources.scene_copy_pipeline);
-                    cpass.set_bind_group(0, &copy_bg, &[]);
-                    cpass.draw(0..3, 0..1);
-                }
+                cpass.set_pipeline(&self.shared_resources.scene_copy_pipeline);
+                cpass.set_bind_group(0, &cached.scene_copy_bg, &[]);
+                cpass.draw(0..3, 0..1);
             }
         }
 
@@ -12348,7 +12722,41 @@ impl SceneRenderer {
         self.last_state_binds = state_binds;
 
         // Allow caller-supplied HDR viewmodel rendering onto the HDR scene attachment before resolve,
-        // followed by exact foreground DPG two-sided EdgeApply when viewmodel depth is provided.
+        // followed by exact post-fog world `EdgeDetectionPostProcessEffect_0` (applied AFTER
+        // `HeightFog` and BEFORE `UberPostProcess` tonemap/LUT, matching BL2's `WillowScenePostProcess`
+        // order so mid-distance silhouettes stay crisp `#000000` black with `FarDist = 65000.0`)
+        // and foreground DPG two-sided `EdgeApply` when viewmodel depth is provided.
+        let world_ink_strength = self.postprocess.config().ink_strength;
+        if run_world_edge
+            && world_ink_strength > 0.0
+            && let Some(cached) = self.cached_encode_bgs.as_ref()
+        {
+            let edge_bytes = edge_apply_uniform_bytes(
+                scene_size.0,
+                scene_size.1,
+                crate::camera::NEAR,
+                false,
+                world_ink_strength,
+            );
+            queue.write_buffer(&self.edge_apply_world_uniform, 0, &edge_bytes);
+            let mut epass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("post_fog_edge_apply"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &scene_color_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+            epass.set_pipeline(&self.shared_resources.edge_apply_pipeline);
+            epass.set_bind_group(0, &cached.edge_apply_world_bg, &[]);
+            epass.draw(0..3, 0..1);
+        }
         let returned_vm_depth = viewmodel_pass(encoder, &scene_color_view);
         let fallback_vm_depth = self.pending_vm_depth.take();
         let vm_depth = returned_vm_depth.or(fallback_vm_depth);
@@ -12364,46 +12772,58 @@ impl SceneRenderer {
                 world_ink_strength,
             );
             queue.write_buffer(&self.edge_apply_fg_uniform, 0, &fg_bytes);
-            let fg_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("foreground edge apply"),
-                layout: &self.shared_resources.edge_apply_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(vmd),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: self.edge_apply_fg_uniform.as_entire_binding(),
-                    },
-                ],
-            });
-            let mut fgpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("foreground_edge_apply"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &scene_color_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                ..Default::default()
-            });
-            fgpass.set_pipeline(&self.shared_resources.edge_apply_pipeline);
-            fgpass.set_bind_group(0, &fg_bg, &[]);
-            fgpass.draw(0..3, 0..1);
+            if self
+                .cached_vm_edge_bg
+                .as_ref()
+                .is_none_or(|c| c.vm_depth_view != *vmd)
+            {
+                let fg_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("foreground edge apply (cached)"),
+                    layout: &self.shared_resources.edge_apply_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(vmd),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: self.edge_apply_fg_uniform.as_entire_binding(),
+                        },
+                    ],
+                });
+                self.cached_vm_edge_bg = Some(CachedVmEdgeBindGroup {
+                    vm_depth_view: vmd.clone(),
+                    bind_group: fg_bg,
+                });
+            }
+            if let Some(cached_vm) = self.cached_vm_edge_bg.as_ref() {
+                let mut fgpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("foreground_edge_apply"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &scene_color_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    ..Default::default()
+                });
+                fgpass.set_pipeline(&self.shared_resources.edge_apply_pipeline);
+                fgpass.set_bind_group(0, &cached_vm.bind_group, &[]);
+                fgpass.draw(0..3, 0..1);
+            }
         }
 
-        // Suppress duplicate post-tonemap ink in PostProcessPass via W8-1's `set_ink_applied_pre_fog`
-        // (exact pre-fog EdgeApply already inked linear HDR SceneColor) and honor DebugPassMode::NoPost
-        // / NoFogNoPost / NoDShadowNoFogNoPost.
+        // World comic ink now runs post-fog via `post_fog_edge_apply` (or inside `PostProcessPass`
+        // when `edge_apply_pipeline` is bypassed); keep `ink_applied_pre_fog = false` and prevent
+        // duplicate ink in `fs_resolve` while honoring `DebugPassMode`.
         let prev_ink = self.postprocess.config().ink_strength;
         let prev_hdr = self.postprocess.config().hdr_enabled;
         let prev_pre_fog = self.postprocess.ink_applied_pre_fog();
-        self.postprocess.set_ink_applied_pre_fog(run_world_edge);
+        self.postprocess.set_ink_applied_pre_fog(false);
         self.postprocess.config_mut().ink_strength = 0.0;
         self.postprocess.config_mut().hdr_enabled = run_uber_post;
         self.postprocess.encode_resolve_with_backdrop_and_vm_depth(
@@ -18005,7 +18425,8 @@ mod perf_gpu_tests {
         assert!(mean_abs_diff(&img_no_fog, &img_no_dshadow) >= 0.0, "NoDShadowNoFogNoPost renders cleanly");
 
         // Foreground silhouette (left half of Final frame, x < 64) reaches pure jet-black ink (<= 2/255),
-        // while distant silhouette (right half, x >= 64) dissolves into blue fog inscattering (min B >= 40)!
+        // and post-fog EdgeApply (P0-D5: WillowScenePostProcess order) keeps distant silhouette ink
+        // dark (#000000-ish, not washed out into pale blue fog inscattering)!
         let mut fg_min_luma = 255u8;
         let mut far_min_b = 255u8;
         let mut far_ink_pixels = 0usize;
@@ -18022,8 +18443,26 @@ mod perf_gpu_tests {
                 }
             }
         }
-        assert!(fg_min_luma <= 2, "pre-fog EdgeApply must hit pure jet-black foreground ink, got min={fg_min_luma}");
-        assert!(far_ink_pixels > 0 && far_min_b >= 40, "distant ink must dissolve into fog inscattering (not black): pixels={far_ink_pixels} min_b={far_min_b}");
+        assert!(fg_min_luma <= 2, "post-fog EdgeApply must hit pure jet-black foreground ink, got min={fg_min_luma}");
+        assert!(far_ink_pixels > 0 && far_min_b <= 12, "post-fog distant ink must stay dark instead of washing into pale-blue fog: pixels={far_ink_pixels} min_b={far_min_b}");
+
+        // P0-C1: verify steady-state encode bind-group caching (1 build on first frame at (128,96),
+        // 0 rebuilds on repeated frames at the same size, and exactly +1 rebuild on resize).
+        let rebuilds_before = r.encode_bind_group_rebuilds();
+        let _ = r.capture(&device, &queue, (128, 96), &vp_scene, [0.0; 3]).unwrap();
+        let _ = r.capture(&device, &queue, (128, 96), &vp_scene, [0.0; 3]).unwrap();
+        assert_eq!(
+            r.encode_bind_group_rebuilds(),
+            rebuilds_before,
+            "steady-state encode() at unchanged viewport size must perform zero bind-group rebuilds"
+        );
+        let vp_resized = cam.view_projection(160, 96).unwrap();
+        let _ = r.capture(&device, &queue, (160, 96), &vp_resized, [0.0; 3]).unwrap();
+        assert_eq!(
+            r.encode_bind_group_rebuilds(),
+            rebuilds_before + 1,
+            "viewport resize must rebuild cached encode bind groups exactly once"
+        );
 
         // 3. Exact Mat_SkyTimeOfDay_Master + Master_ArauraBorealis (`BorealisMesh`) render with 0 errors.
         let mut borealis_slot = constant_slot("Prop_Skybox.Materials.Master_ArauraBorealis", [1.0; 3], Blend::Additive);

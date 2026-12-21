@@ -1656,6 +1656,11 @@ pub struct MaterialInfo {
     /// so `FMaterialUniformExpressionTexture::TextureIndex` never shifts; prefers the nearest
     /// static-permutation MIC's resource table over the base `Material`'s; `UNVERIFIED`).
     pub sm3_cooked_textures: Vec<Option<String>>,
+    /// Cooked `Texture2D.{SRGB, AddressX, AddressY}` flags for textures referenced by this material.
+    pub sm3_texture_flags: Vec<(String, crate::draw::Sm3TextureFlags)>,
+    /// Cooked `Engine.TextureCube` resolved `[PosX, NegX, PosY, NegY, PosZ, NegZ]` face paths and
+    /// `SRGB` flag for cubemaps referenced by this material.
+    pub sm3_cube_faces: Vec<(String, ([String; 6], bool))>,
     /// Why part of the material could not be read; the rest keeps what was read.
     pub error: Option<String>,
 }
@@ -1694,6 +1699,8 @@ impl MaterialInfo {
             sm3_base_material_id: None,
             named_textures: Vec::new(),
             sm3_cooked_textures: Vec::new(),
+            sm3_texture_flags: Vec::new(),
+            sm3_cube_faces: Vec::new(),
             error: None,
         }
     }
@@ -1807,6 +1814,8 @@ impl MaterialInfo {
             vectors: self.vectors.clone(),
             static_switches: self.static_switches.clone(),
             static_component_masks: self.static_component_masks.clone(),
+            texture_flags: self.sm3_texture_flags.clone(),
+            cube_faces: self.sm3_cube_faces.clone(),
         })
     }
 
@@ -3574,6 +3583,7 @@ impl MaterialLibrary {
         let (decals, decal_specs) = read_scene_decals(defs, space, scene, &mut library.textures);
         library.decals = decals;
         library.decal_specs = decal_specs;
+        populate_library_sm3_texture_metadata(defs, scene, &mut library);
         library
     }
 
@@ -3686,7 +3696,336 @@ impl MaterialLibrary {
                     layer.diffuse_texture_path = Some(canonical);
                 }
             }
+            if let Some(lm_info) =
+                self.extract_and_register_terrain_lightmap(defs, scene, mesh)
+            {
+                crate::terrain_draw::register_terrain_lightmap(
+                    &mesh.name,
+                    mesh.vertices.len(),
+                    lm_info,
+                );
+            }
         }
+    }
+
+    /// Reads cooked `Engine.TerrainComponent` directional 2D lightmap (`FLightMap2D`) and optional
+    /// `ShadowMap2D` references for a single-component `TerrainMesh`, registering the referenced
+    /// `LightMapTexture2D` / `ShadowMapTexture2D` exports into `self.textures` so `decode_texture`
+    /// decodes them seamlessly (**UNVERIFIED** live; structurally corroborated on `Glacial_P.upk`).
+    fn extract_and_register_terrain_lightmap(
+        &mut self,
+        defs: &DefStore,
+        scene: &Scene,
+        mesh: &ow_assets::terrain::TerrainMesh,
+    ) -> Option<crate::terrain_draw::TerrainLightmapInfo> {
+        struct ShadowMapsTyper;
+        impl props::ArrayTyper for ShadowMapsTyper {
+            fn element(
+                &self,
+                _scope: &props::ArrayScope<'_>,
+                property: &str,
+            ) -> Option<props::ElementType> {
+                if property == "ShadowMaps" {
+                    Some(props::ElementType::Object)
+                } else {
+                    None
+                }
+            }
+        }
+
+        let want_short = strip_package_prefix(&mesh.name);
+        let want_leaf = want_short.rsplit('.').next().unwrap_or(want_short);
+        let want_verts = mesh.vertices.len();
+        let first_uv = mesh.vertices.first().map(|v| v.uv);
+        let last_uv = mesh.vertices.last().map(|v| v.uv);
+
+        // Multiple streaming sublevels can each contain an `Engine.Terrain` named `Terrain_0`
+        // (e.g. `Glacial_P.Terrain_0` 50x50 vs `Glacial_Dynamic.Terrain_0` 56x30). Match by
+        // both name AND exact `(SectionBaseX/Y, SectionSizeX/Y, vertex_count)` so we never bind
+        // one sublevel's lightmap/shadowmap onto a different sublevel's terrain!
+        let mut matched: Option<(PackageId, i32, props::TaggedProps, i32, i32, i32, i32)> = None;
+        for level in &scene.levels {
+            let pkg = defs.packages().get(level.package);
+            let count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
+            for exp in 1..=count {
+                let Ok(obj) = pkg.object(exp) else { continue };
+                if obj.class == 0 {
+                    continue;
+                }
+                let Ok(cls) = pkg.path_of(obj.class) else {
+                    continue;
+                };
+                if !cls.eq_ignore_ascii_case("Engine.Terrain") {
+                    continue;
+                }
+                let name_matches = obj.name.eq_ignore_ascii_case(want_leaf)
+                    || pkg
+                        .path_of(exp)
+                        .is_ok_and(|rel| rel.eq_ignore_ascii_case(want_short))
+                    || scene::full_path(pkg, exp)
+                        .is_ok_and(|full| full.eq_ignore_ascii_case(&mesh.name));
+                if !name_matches {
+                    continue;
+                }
+                let Ok(t_props) = props::read_tagged(
+                    pkg,
+                    exp,
+                    ow_assets::terrain::TERRAIN_PREFIX,
+                    &ow_assets::terrain::TerrainArrayTyper,
+                ) else {
+                    continue;
+                };
+                let Some(comp_refs) = t_props
+                    .entries
+                    .iter()
+                    .rev()
+                    .find(|e| e.name == "TerrainComponents" && e.index == 0)
+                    .and_then(|e| match &e.value {
+                        PropValue::Array(items) => Some(
+                            items
+                                .iter()
+                                .filter_map(|v| match v {
+                                    PropValue::Object(r) if *r > 0 => Some(*r),
+                                    _ => None,
+                                })
+                                .collect::<Vec<i32>>(),
+                        ),
+                        _ => None,
+                    })
+                else {
+                    continue;
+                };
+                if comp_refs.len() != 1 {
+                    continue;
+                }
+                let comp_exp = comp_refs[0];
+                let Ok(c_props) = props::read_tagged(
+                    pkg,
+                    comp_exp,
+                    ow_assets::terrain::COMPONENT_PREFIX,
+                    &ShadowMapsTyper,
+                ) else {
+                    continue;
+                };
+                let prop_i32 = |name: &str| -> Option<i32> {
+                    c_props
+                        .entries
+                        .iter()
+                        .rev()
+                        .find(|e| e.name == name && e.index == 0)
+                        .and_then(|e| match e.value {
+                            PropValue::Int(v) => Some(v),
+                            _ => None,
+                        })
+                };
+                let x0 = prop_i32("SectionBaseX").unwrap_or(0);
+                let y0 = prop_i32("SectionBaseY").unwrap_or(0);
+                let Some(sx) = prop_i32("SectionSizeX") else { continue };
+                let Some(sy) = prop_i32("SectionSizeY") else { continue };
+                if sx <= 0 || sy <= 0 {
+                    continue;
+                }
+                let expected_verts = ((sx as usize) + 1).saturating_mul((sy as usize) + 1);
+                if expected_verts != want_verts {
+                    continue;
+                }
+                if let (Some(fuv), Some(luv)) = (first_uv, last_uv) {
+                    if (fuv[0] - x0 as f32).abs() > 0.25
+                        || (fuv[1] - y0 as f32).abs() > 0.25
+                        || (luv[0] - (x0 + sx) as f32).abs() > 0.25
+                        || (luv[1] - (y0 + sy) as f32).abs() > 0.25
+                    {
+                        continue;
+                    }
+                }
+                matched = Some((level.package, comp_exp, c_props, x0, y0, sx, sy));
+                break;
+            }
+            if matched.is_some() {
+                break;
+            }
+        }
+        let (pkg_id, comp_exp, c_props, x0, y0, sx, sy) = matched?;
+        let pkg = defs.packages().get(pkg_id);
+
+        let comp_entry = pkg.object(comp_exp).ok()?;
+        let comp_start = usize::try_from(comp_entry.offset).ok()?;
+        let comp_size = usize::try_from(comp_entry.size).ok()?;
+        let payload = pkg.data.get(comp_start..comp_start.checked_add(comp_size)?)?;
+        let mut cur = c_props.end;
+        let read_u32 = |pos: &mut usize| -> Option<u32> {
+            let b = payload.get(*pos..pos.checked_add(4)?)?;
+            *pos += 4;
+            Some(u32::from_le_bytes(b.try_into().ok()?))
+        };
+        let read_i32 = |pos: &mut usize| -> Option<i32> { read_u32(pos).map(|v| v as i32) };
+        let read_f32 = |pos: &mut usize| -> Option<f32> { read_u32(pos).map(f32::from_bits) };
+
+        // Skip bounds tree (node_count * 37 bytes) + component record array (rec_size == 2, rec_count * 16).
+        let node_count = read_u32(&mut cur)? as usize;
+        cur = cur.checked_add(node_count.checked_mul(37)?)?;
+        let rec_size = read_u32(&mut cur)?;
+        let rec_count = read_u32(&mut cur)? as usize;
+        if rec_size != 2 || rec_count > ow_assets::terrain::MAX_SAMPLES {
+            return None;
+        }
+        cur = cur.checked_add(rec_count.checked_mul(16)?)?;
+        let lm_start = cur;
+        let marker_off = lm_start.checked_add(64)?;
+        let mut m_cur = marker_off;
+        let marker = read_u32(&mut m_cur)?;
+        let self_ref = read_i32(&mut m_cur)?;
+        if marker != 1 || self_ref != comp_exp {
+            return None;
+        }
+
+        // Exact 64-byte FLightMap2D payload corroborated before `(marker=1, self_ref=comp_exp)`.
+        let mut l_cur = lm_start;
+        let lm0_ref = read_i32(&mut l_cur)?;
+        let lm_scale_0 = [read_f32(&mut l_cur)?, read_f32(&mut l_cur)?, read_f32(&mut l_cur)?];
+        let lm1_ref = read_i32(&mut l_cur)?;
+        let lm_scale_1 = [read_f32(&mut l_cur)?, read_f32(&mut l_cur)?, read_f32(&mut l_cur)?];
+        let _lm2_ref = read_i32(&mut l_cur)?;
+        let _lm_scale_2 = [read_f32(&mut l_cur)?, read_f32(&mut l_cur)?, read_f32(&mut l_cur)?];
+        let coord_scale = [read_f32(&mut l_cur)?, read_f32(&mut l_cur)?];
+        let coord_bias = [read_f32(&mut l_cur)?, read_f32(&mut l_cur)?];
+
+        if lm0_ref <= 0 || lm1_ref <= 0 {
+            return None;
+        }
+        if !lm_scale_0.iter().all(|v| v.is_finite() && *v >= 0.0)
+            || !lm_scale_1.iter().all(|v| v.is_finite() && *v >= 0.0)
+            || !coord_scale.iter().all(|v| v.is_finite() && *v > 0.0)
+            || !coord_bias.iter().all(|v| v.is_finite())
+        {
+            return None;
+        }
+
+        let mut register_lighting_export = |tex_exp: i32, want_class: &str| -> Option<String> {
+            let entry = pkg.object(tex_exp).ok()?;
+            if entry.class == 0 {
+                return None;
+            }
+            let cls = pkg.path_of(entry.class).ok()?;
+            if !cls.eq_ignore_ascii_case(want_class) {
+                return None;
+            }
+            let full = scene::full_path(pkg, tex_exp).ok()?;
+            let holder = Some(Holder {
+                package: pkg_id,
+                file: pkg.name.clone(),
+                export: tex_exp,
+            });
+            if !scene.textures.contains_key(full.as_str())
+                && !self.textures.contains_key(full.as_str())
+            {
+                self.textures
+                    .insert(full.clone(), SceneTexture { class: cls, holder });
+            }
+            Some(full)
+        };
+
+        let lm0_path = register_lighting_export(lm0_ref, "Engine.LightMapTexture2D")?;
+        let lm1_path = register_lighting_export(lm1_ref, "Engine.LightMapTexture2D")?;
+
+        let lm_sx = coord_scale[0] / (sx as f32);
+        let lm_sy = coord_scale[1] / (sy as f32);
+        let lm_uv_scale_bias = [
+            lm_sx,
+            lm_sy,
+            coord_bias[0] - (x0 as f32) * lm_sx,
+            coord_bias[1] - (y0 as f32) * lm_sy,
+        ];
+
+        // Optional ShadowMap2D from `TerrainComponent.ShadowMaps[0]`.
+        let mut shadow_path: Option<String> = None;
+        let mut shadow_factor = true;
+        let mut sh_uv_scale_bias = lm_uv_scale_bias;
+        if let Some(PropValue::Array(items)) = c_props
+            .entries
+            .iter()
+            .rev()
+            .find(|e| e.name == "ShadowMaps" && e.index == 0)
+            .map(|e| &e.value)
+            && let Some(PropValue::Object(sm_exp)) = items.first()
+            && *sm_exp > 0
+            && let Ok(sm_props) = props::read_tagged(
+                pkg,
+                *sm_exp,
+                ow_object::prefix::PropertyPrefix::Ordinary.bytes(),
+                &ow_package::props::NoArrayTypes,
+            )
+            && let Some(PropValue::Object(sm_tex_exp)) = sm_props
+                .entries
+                .iter()
+                .rev()
+                .find(|e| e.name == "Texture" && e.index == 0)
+                .map(|e| &e.value)
+            && *sm_tex_exp > 0
+            && let Some(path) =
+                register_lighting_export(*sm_tex_exp, "Engine.ShadowMapTexture2D")
+        {
+            shadow_factor = sm_props
+                .entries
+                .iter()
+                .rev()
+                .find(|e| e.name == "bIsShadowFactorTexture" && e.index == 0)
+                .and_then(|e| match e.value {
+                    PropValue::Bool(b) => Some(b),
+                    _ => None,
+                })
+                .unwrap_or(true);
+            let read_v2 = |name: &str, default: [f32; 2]| -> [f32; 2] {
+                sm_props
+                    .entries
+                    .iter()
+                    .rev()
+                    .find(|e| e.name == name && e.index == 0)
+                    .and_then(|e| match &e.value {
+                        PropValue::Struct { fields, .. } => {
+                            let mut x = None;
+                            let mut y = None;
+                            for f in fields {
+                                if let PropValue::Float(v) = f.value {
+                                    if f.name == "X" {
+                                        x = Some(v);
+                                    } else if f.name == "Y" {
+                                        y = Some(v);
+                                    }
+                                }
+                            }
+                            match (x, y) {
+                                (Some(a), Some(b)) if a.is_finite() && b.is_finite() => Some([a, b]),
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or(default)
+            };
+            let sh_scale = read_v2("CoordinateScale", coord_scale);
+            let sh_bias = read_v2("CoordinateBias", coord_bias);
+            let ssx = sh_scale[0] / (sx as f32);
+            let ssy = sh_scale[1] / (sy as f32);
+            sh_uv_scale_bias = [
+                ssx,
+                ssy,
+                sh_bias[0] - (x0 as f32) * ssx,
+                sh_bias[1] - (y0 as f32) * ssy,
+            ];
+            shadow_path = Some(path);
+        }
+
+        Some(crate::terrain_draw::TerrainLightmapInfo {
+            lm0_path,
+            lm1_path,
+            shadow_path,
+            shadow_factor,
+            lm_scale_0,
+            lm_scale_1,
+            lm_uv_scale_bias,
+            sh_uv_scale_bias,
+        })
     }
 
     /// Resolves diffuse candidates, optional normal-map candidates, and linear tint for every unique material path
@@ -3780,7 +4119,9 @@ impl MaterialLibrary {
                     let Ok(cls) = pkg.path_of(obj.class) else {
                         continue;
                     };
-                    if !scene::is_texture_class(&cls) {
+                    if !scene::is_texture_class(&cls)
+                        && !cls.eq_ignore_ascii_case("Engine.TextureCube")
+                    {
                         continue;
                     }
                     if let Ok(rel) = pkg.path_of(exp) {
@@ -3827,7 +4168,7 @@ impl MaterialLibrary {
             .get_layout(obj.class)
             .map(|l| l.path().as_str().to_string())
             .unwrap_or_default();
-        if !scene::is_texture_class(&class) {
+        if !scene::is_texture_class(&class) && !class.eq_ignore_ascii_case("Engine.TextureCube") {
             return None;
         }
         let (package, export) = match obj.origin {
@@ -3940,6 +4281,19 @@ impl MaterialLibrary {
                 *raw = canon;
             }
         }
+        let mut flags_cache: DetMap<String, Option<crate::draw::Sm3TextureFlags>> = DetMap::new();
+        let mut cube_cache: DetMap<String, Option<([String; 6], bool)>> = DetMap::new();
+        populate_one_sm3_material_metadata(
+            defs,
+            scene,
+            &mut self.textures,
+            &mut flags_cache,
+            &mut cube_cache,
+            &sm3.cooked_textures,
+            &sm3.named_textures,
+            &mut sm3.texture_flags,
+            &mut sm3.cube_faces,
+        );
         Some(sm3)
     }
 
@@ -4392,6 +4746,236 @@ fn texture_address_modes(
             .unwrap_or(TexAddressMode::Wrap)
     };
     [read_axis("AddressX"), read_axis("AddressY")]
+}
+
+fn convert_asset_address_mode(m: ow_assets::texture::TextureAddressMode) -> TexAddressMode {
+    match m {
+        ow_assets::texture::TextureAddressMode::Wrap => TexAddressMode::Wrap,
+        ow_assets::texture::TextureAddressMode::Clamp => TexAddressMode::Clamp,
+        ow_assets::texture::TextureAddressMode::Mirror => TexAddressMode::Mirror,
+    }
+}
+
+/// Resolves cooked `Texture2D.{SRGB, AddressX, AddressY}` flags and `Engine.TextureCube` face
+/// paths (`[FacePosX, FaceNegX, FacePosY, FaceNegY, FacePosZ, FaceNegZ]`) for all textures
+/// referenced by every material in `library.materials`, registering newly discovered cube-face
+/// `Texture2D` exports into `library.textures` so `SceneRenderer` decodes them seamlessly.
+fn populate_library_sm3_texture_metadata(
+    defs: &mut DefStore,
+    scene: &Scene,
+    library: &mut MaterialLibrary,
+) {
+    let mut flags_cache: DetMap<String, Option<crate::draw::Sm3TextureFlags>> = DetMap::new();
+    let mut cube_cache: DetMap<String, Option<([String; 6], bool)>> = DetMap::new();
+    let MaterialLibrary {
+        materials,
+        textures: extra_textures,
+        ..
+    } = library;
+    for info in materials.values_mut() {
+        if info.sm3_material_id.is_none() && info.sm3_base_material_id.is_none() {
+            continue;
+        }
+        let cooked_slots: Vec<Option<String>> = if !info.sm3_cooked_textures.is_empty() {
+            info.sm3_cooked_textures.clone()
+        } else {
+            info.cooked_textures.iter().cloned().map(Some).collect()
+        };
+        populate_one_sm3_material_metadata(
+            defs,
+            scene,
+            extra_textures,
+            &mut flags_cache,
+            &mut cube_cache,
+            &cooked_slots,
+            &info.named_textures,
+            &mut info.sm3_texture_flags,
+            &mut info.sm3_cube_faces,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn populate_one_sm3_material_metadata(
+    defs: &mut DefStore,
+    scene: &Scene,
+    extra_textures: &mut OrderedMap<String, SceneTexture>,
+    flags_cache: &mut DetMap<String, Option<crate::draw::Sm3TextureFlags>>,
+    cube_cache: &mut DetMap<String, Option<([String; 6], bool)>>,
+    cooked_textures: &[Option<String>],
+    named_textures: &[(String, String)],
+    out_flags: &mut Vec<(String, crate::draw::Sm3TextureFlags)>,
+    out_cubes: &mut Vec<(String, ([String; 6], bool))>,
+) {
+    let mut seen: Vec<String> = Vec::new();
+    for path in cooked_textures
+        .iter()
+        .flatten()
+        .chain(named_textures.iter().map(|(_, p)| p))
+    {
+        if seen.iter().any(|s| s == path) {
+            continue;
+        }
+        seen.push(path.clone());
+
+        if let Some(cached) = flags_cache.get(path.as_str()) {
+            if let Some(f) = cached {
+                out_flags.push((path.clone(), *f));
+            }
+            continue;
+        }
+        if let Some(cached) = cube_cache.get(path.as_str()) {
+            if let Some(c) = cached {
+                out_cubes.push((path.clone(), c.clone()));
+            }
+            continue;
+        }
+
+        let tex_entry = scene
+            .textures
+            .get(path.as_str())
+            .or_else(|| extra_textures.get(path.as_str()))
+            .cloned()
+            .or_else(|| {
+                let want_short = strip_package_prefix(path);
+                scene
+                    .textures
+                    .iter()
+                    .chain(extra_textures.iter())
+                    .find(|(k, _)| strip_package_prefix(k).eq_ignore_ascii_case(want_short))
+                    .map(|(_, v)| v.clone())
+            })
+            .or_else(|| {
+                let want_short = strip_package_prefix(path);
+                for level in &scene.levels {
+                    let pkg = defs.packages().get(level.package);
+                    let count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
+                    for exp in 1..=count {
+                        let Ok(obj) = pkg.object(exp) else { continue };
+                        if obj.class == 0 {
+                            continue;
+                        }
+                        let Ok(cls) = pkg.path_of(obj.class) else {
+                            continue;
+                        };
+                        if !cls.eq_ignore_ascii_case("Engine.TextureCube") {
+                            continue;
+                        }
+                        let matches = pkg
+                            .path_of(exp)
+                            .is_ok_and(|rel| rel.eq_ignore_ascii_case(want_short))
+                            || scene::full_path(pkg, exp)
+                                .is_ok_and(|full| full.eq_ignore_ascii_case(path));
+                        if matches {
+                            return Some(SceneTexture {
+                                class: cls,
+                                holder: Some(Holder {
+                                    package: level.package,
+                                    file: pkg.name.clone(),
+                                    export: exp,
+                                }),
+                            });
+                        }
+                    }
+                }
+                None
+            });
+        let Some(tex_entry) = tex_entry else {
+            flags_cache.insert(path.clone(), None);
+            continue;
+        };
+        let Some(holder) = tex_entry.holder else {
+            flags_cache.insert(path.clone(), None);
+            continue;
+        };
+
+        if tex_entry.class.eq_ignore_ascii_case("Engine.TextureCube") {
+            let cube_refs = {
+                let pkg = defs.packages().get(holder.package);
+                ow_assets::texture::read_texture_cube_face_refs(
+                    pkg,
+                    holder.export,
+                    ow_object::prefix::PropertyPrefix::Ordinary.bytes(),
+                    &ow_package::props::NoArrayTypes,
+                )
+                .ok()
+            };
+            let resolved_cube = cube_refs.and_then(|refs| {
+                let mut face_paths: Vec<String> = Vec::with_capacity(6);
+                let mut face0_srgb: Option<bool> = None;
+                for (fi, &face_ref) in refs.faces.iter().enumerate() {
+                    let (fpkg_id, fexp) = if face_ref > 0 {
+                        (holder.package, face_ref)
+                    } else {
+                        defs.code_mut()
+                            .1
+                            .resolve(holder.package, face_ref)
+                            .ok()??
+                    };
+                    let fpkg = defs.packages().get(fpkg_id);
+                    let fentry = fpkg.object(fexp).ok()?;
+                    let fclass = match fentry.class {
+                        0 => String::from("Core.Class"),
+                        c if c < 0 => fpkg.path_of(c).ok()?,
+                        c => format!("{}.{}", fpkg.name, fpkg.path_of(c).ok()?),
+                    };
+                    let fpath = scene::full_path(fpkg, fexp).ok()?;
+                    if fi == 0 {
+                        face0_srgb = ow_assets::texture::read_texture_2d_flags(
+                            fpkg,
+                            fexp,
+                            ow_object::prefix::PropertyPrefix::Ordinary.bytes(),
+                            &ow_package::props::NoArrayTypes,
+                        )
+                        .ok()
+                        .map(|fl| fl.srgb);
+                    }
+                    let fholder = Some(Holder {
+                        package: fpkg_id,
+                        file: fpkg.name.clone(),
+                        export: fexp,
+                    });
+                    if !scene.textures.contains_key(fpath.as_str())
+                        && !extra_textures.contains_key(fpath.as_str())
+                    {
+                        extra_textures.insert(
+                            fpath.clone(),
+                            SceneTexture {
+                                class: fclass,
+                                holder: fholder,
+                            },
+                        );
+                    }
+                    face_paths.push(fpath);
+                }
+                let arr: [String; 6] = face_paths.try_into().ok()?;
+                let srgb = refs.srgb.or(face0_srgb).unwrap_or(true);
+                Some((arr, srgb))
+            });
+            if let Some(ref c) = resolved_cube {
+                out_cubes.push((path.clone(), c.clone()));
+            }
+            cube_cache.insert(path.clone(), resolved_cube);
+        } else {
+            let pkg = defs.packages().get(holder.package);
+            let parsed_flags = ow_assets::texture::read_texture_2d_flags(
+                pkg,
+                holder.export,
+                ow_object::prefix::PropertyPrefix::Ordinary.bytes(),
+                &ow_package::props::NoArrayTypes,
+            )
+            .ok()
+            .map(|fl| crate::draw::Sm3TextureFlags {
+                srgb: fl.srgb,
+                address_u: convert_asset_address_mode(fl.address_x),
+                address_v: convert_asset_address_mode(fl.address_y),
+            });
+            if let Some(f) = parsed_flags {
+                out_flags.push((path.clone(), f));
+            }
+            flags_cache.insert(path.clone(), parsed_flags);
+        }
+    }
 }
 
 /// Priority-ordered lowercase parameter names for skinned normal maps (**UNVERIFIED** host approximation).
@@ -6077,6 +6661,11 @@ pub fn decode_texture(
     decode_texture_capped(defs, scene, library, path, library.max_decode_mip_dim())
 }
 
+fn is_lighting_texture_class(class: &str) -> bool {
+    class.eq_ignore_ascii_case("Engine.LightMapTexture2D")
+        || class.eq_ignore_ascii_case("Engine.ShadowMapTexture2D")
+}
+
 /// Decodes texture `path` for direct GPU upload (preserving raw BC1/BC3 blocks for `PF_DXT1` / `PF_DXT5`,
 /// or RGBA8 for `PF_A8R8G8B8` / `PF_G8`), automatically upgrading to `DLC/Mancana` Ultra HD (`Remaster_<path>`)
 /// exports when installed, capping resident mips to `max_mip_dim`, and caching results in `library`'s bounded GPU
@@ -6092,6 +6681,7 @@ pub fn decode_gpu_texture_capped(
     let texture = scene.textures.get(path).or_else(|| library.textures.get(path));
     if let Some(tex) = texture
         && !scene::is_texture_class(&tex.class)
+        && !is_lighting_texture_class(&tex.class)
     {
         return Err(format!(
             "{path} is a {}, which ow-assets does not read",
@@ -6205,7 +6795,8 @@ pub fn decode_texture_capped(
     } else if let Some(max_dim) = cap {
         let texture = texture
             .ok_or_else(|| format!("texture {path} is in neither the scene nor the library"))?;
-        if !scene::is_texture_class(&texture.class) {
+        let is_lighting = is_lighting_texture_class(&texture.class);
+        if !scene::is_texture_class(&texture.class) && !is_lighting {
             return Err(format!(
                 "{path} is a {}, which ow-assets does not read",
                 texture.class
@@ -6215,14 +6806,25 @@ pub fn decode_texture_capped(
             .holder
             .as_ref()
             .ok_or_else(|| format!("no installed package holds {path}"))?;
-        let gpu_tex = ow_assets::texture::read_texture_for_gpu(
-            defs.packages().get(holder.package),
-            holder.export,
-            ow_object::prefix::PropertyPrefix::Ordinary.bytes(),
-            &ow_package::props::NoArrayTypes,
-            &scene.assets.tfc_root,
-        )
-        .map_err(|e| e.to_string())?;
+        let gpu_tex = if is_lighting {
+            ow_assets::texture::read_lighting_texture_for_gpu(
+                defs.packages().get(holder.package),
+                holder.export,
+                ow_object::prefix::PropertyPrefix::Ordinary.bytes(),
+                &ow_package::props::NoArrayTypes,
+                &scene.assets.tfc_root,
+            )
+            .map_err(|e| e.to_string())?
+        } else {
+            ow_assets::texture::read_texture_for_gpu(
+                defs.packages().get(holder.package),
+                holder.export,
+                ow_object::prefix::PropertyPrefix::Ordinary.bytes(),
+                &ow_package::props::NoArrayTypes,
+                &scene.assets.tfc_root,
+            )
+            .map_err(|e| e.to_string())?
+        };
         match gpu_tex {
             ow_assets::texture::GpuTexture::Compressed(c) => {
                 cap_compressed_mips(c, max_dim)
@@ -6239,7 +6841,8 @@ pub fn decode_texture_capped(
             .textures
             .get(path)
             .ok_or_else(|| format!("texture {path} is in neither the scene nor the library"))?;
-        if !scene::is_texture_class(&texture.class) {
+        let is_lighting = is_lighting_texture_class(&texture.class);
+        if !scene::is_texture_class(&texture.class) && !is_lighting {
             return Err(format!(
                 "{path} is a {}, which ow-assets does not read",
                 texture.class
@@ -6249,14 +6852,25 @@ pub fn decode_texture_capped(
             .holder
             .as_ref()
             .ok_or_else(|| format!("no installed package holds {path}"))?;
-        ow_assets::texture::read_texture(
-            defs.packages().get(holder.package),
-            holder.export,
-            ow_object::prefix::PropertyPrefix::Ordinary.bytes(),
-            &ow_package::props::NoArrayTypes,
-            &scene.assets.tfc_root,
-        )
-        .map_err(|e| e.to_string())?
+        if is_lighting {
+            ow_assets::texture::read_lighting_texture(
+                defs.packages().get(holder.package),
+                holder.export,
+                ow_object::prefix::PropertyPrefix::Ordinary.bytes(),
+                &ow_package::props::NoArrayTypes,
+                &scene.assets.tfc_root,
+            )
+            .map_err(|e| e.to_string())?
+        } else {
+            ow_assets::texture::read_texture(
+                defs.packages().get(holder.package),
+                holder.export,
+                ow_object::prefix::PropertyPrefix::Ordinary.bytes(),
+                &ow_package::props::NoArrayTypes,
+                &scene.assets.tfc_root,
+            )
+            .map_err(|e| e.to_string())?
+        }
     };
 
     if let Ok(mut cache) = library.decoded_cache.0.lock() {
