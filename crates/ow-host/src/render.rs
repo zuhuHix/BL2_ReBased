@@ -4673,9 +4673,15 @@ impl Lighting {
             1.0
         };
         let mut fog = FogParams::from_scene(lights, exposure);
-        // Wire exact BL2 dominant lightmap D_tod and S_tod (`basepass_fog_sky_spec.md` §1.3)
-        // and SDF ShadowMap2D parameters `(P_x, P_y, P_z)` (§1.5), plus raw cooked SkyLight (§1.4).
-        let (d_tod, s_tod) = lights.dominant_lightmap_tod();
+        // Wire dominant lightmap D_tod and S_tod (`basepass_fog_sky_spec.md` §1.3) and SDF
+        // ShadowMap2D parameters `(P_x, P_y, P_z)` (§1.5), plus raw cooked SkyLight (§1.4).
+        // `daynight::compute_dominant_lightmap_tod` applies `B^2 / B_lm`; divide out the extra
+        // `sun.brightness` factor when `sun.brightness > 1.0` so `D_tod` scales linearly
+        // (`B / B_lm`), preventing 3x electric-cyan `DominantBouncemap` oversaturation on high-sun
+        // maps like `Glacial_P` (`B = 3.0`) while staying exact at `B <= 1.0` (`UNVERIFIED` live).
+        let (raw_d_tod, s_tod) = lights.dominant_lightmap_tod();
+        let d_tod_inv_b = if sun.brightness.is_finite() && sun.brightness > 1.0 { 1.0 / sun.brightness } else { 1.0 };
+        let d_tod = raw_d_tod.map(|c| c * d_tod_inv_b);
         fog.lightmap_tint = Some(d_tod);
         fog.tod_specular_tint = Some(s_tod);
         fog.sdf_shadow_params = lights.sun_tod.sdf_shadow_params();
@@ -4695,26 +4701,10 @@ impl Lighting {
                 fog.enable_aurora_override = Some(a.clamp(0.0, 2.0));
             }
         }
-        if let (Some(cycle), Some(ext)) = (&lights.day_night, &lights.day_night_extended)
-            && let Some(curve) = ext.moon_horizon_color_multiplier.as_ref()
-        {
-            let dur = cycle.sanitized_duration();
-            let sample_t = lights
-                .sky_matinee
-                .and_then(|sm| sm.sky_time_of_day)
-                .filter(|v| v.is_finite())
-                .map(|tod| {
-                    (tod.rem_euclid(crate::material::SKY_TIME_AXIS)
-                        / crate::material::SKY_TIME_AXIS)
-                        * dur
-                })
-                .unwrap_or_else(|| cycle.daytime_anchor_time());
-            if let Some(rgb) = curve.sample(sample_t)
-                && rgb.iter().all(|c| c.is_finite() && *c >= 0.0)
-            {
-                fog.sky_horizon_color_multiplier_override = Some(rgb);
-            }
-        }
+        // Note: `ext.moon_horizon_color_multiplier` belongs to the `Moon` Matinee group (values
+        // `14.0` daytime / `71.3` sunset) and must NOT override `Mat_SkyTimeOfDay_Master`'s cooked
+        // `Horizion_track_color_multiplier` (`0.201` in `Mati_Sky_Dynamic_INST`); leave
+        // `sky_horizon_color_multiplier_override` unset so the sky dome keeps its cooked value.
         let (sky_upper, sky_lower) =
             calibrate_outdoor_gi_hemisphere(sun_light, raw_upper, raw_lower);
         let rim_color = lights
@@ -4790,7 +4780,9 @@ impl Lighting {
             1.0
         };
         let mut fog = FogParams::from_scene_with_daynight(lights, exposure, Some(sample), sampled_sky);
-        let (d_tod, s_tod) = lights.sun_tod.dominant_lightmap_tod(sun_brightness);
+        let (raw_d_tod, s_tod) = lights.sun_tod.dominant_lightmap_tod(sun_brightness);
+        let d_tod_inv_b = if sun_brightness.is_finite() && sun_brightness > 1.0 { 1.0 / sun_brightness } else { 1.0 };
+        let d_tod = raw_d_tod.map(|c| c * d_tod_inv_b);
         fog.lightmap_tint = Some(d_tod);
         fog.tod_specular_tint = Some(s_tod);
         fog.sdf_shadow_params = lights.sun_tod.sdf_shadow_params();
@@ -8057,8 +8049,39 @@ struct DynamicInstanceSlot {
     light_ok: bool,
     shadow_ok: bool,
     template: Instance,
+    /// Unhidden world transform restored when [`SceneRenderer::set_actor_visibility`] sets `visible = true`.
+    saved_world: Mat4,
+    /// Unhidden normal matrix paired with `saved_world`.
+    saved_normal: [[f32; 3]; 3],
+    /// Live visibility flag (`false` renders with a zero-scaled degenerate transform).
+    visible: bool,
+    /// Initial hidden state recorded at scene registration (`bHidden = true` actors start hidden).
+    initially_hidden: bool,
+    /// `true` when `visible` changed since the last GPU instance buffer write.
+    visibility_dirty: bool,
     gpu_batch: Option<usize>,
     instance_index: usize,
+}
+
+/// Returns `true` when the upper 3x3 linear basis of `m` is degenerate zero-scaled (as written
+/// by `DrawPlan` for actor-level `bHidden = true` dynamic `InterpActor` slots).
+fn is_zero_scaled_world(m: &Mat4) -> bool {
+    let mut mag_sq = 0.0f32;
+    for c in 0..3 {
+        for r in 0..3 {
+            let v = m.cols[c][r];
+            mag_sq += v * v;
+        }
+    }
+    mag_sq <= 1e-12
+}
+
+/// Builds a degenerate zero-scaled matrix preserving `origin` (`cols[3]`) so a hidden dynamic
+/// instance collapses to zero area without moving out of its placement cell.
+fn zero_scaled_world_at(m: &Mat4) -> Mat4 {
+    let o = m.cols[3];
+    let z = [0.0_f32; 4];
+    Mat4 { cols: [z, z, z, [o[0], o[1], o[2], 1.0]] }
 }
 
 struct LightAttenuationTarget {
@@ -8192,6 +8215,9 @@ pub struct SceneRenderer {
     meshes: Vec<GpuMesh>,
     instances: Option<wgpu::Buffer>,
     dynamic_instances: DetMap<ExportKey, Vec<DynamicInstanceSlot>>,
+    actor_visibility_keys: DetMap<String, Vec<ExportKey>>,
+    dirty_visibility_keys: Vec<ExportKey>,
+    visibility_write_scratch: Vec<u8>,
     batches: Vec<GpuBatch>,
     terrain: Option<TerrainRenderer>,
     bsp: Option<BspRenderer>,
@@ -9518,15 +9544,11 @@ impl SceneRenderer {
             let mut sm3_inputs: Vec<Sm3BatchInput<'_>> = Vec::with_capacity(batches.len());
             for (gpu_idx, b) in batches.iter().enumerate() {
                 let slot = b.key.material.and_then(|m| plan.slots.get(m as usize));
-                // Keep Wave 8's clamped `Mat_SkyTimeOfDay_Master` strictly for `Menumap`'s
-                // `Mati_Sky_Dynamic_INST` (eliminating SM3's `repeat_sampler` V-wrap circular seam
-                // without changing `Glacial_P` / `SouthernShelf_P` / `Sanctuary_P` skies) and
-                // Wave 8's two-sided foliage cutout path for `Menumap` masked shrubs (**UNVERIFIED**).
-                if b.pass == Pass::Sky
-                    && slot.is_some_and(|s| s.sky.is_some() && is_menumap_sky_slot(&s.path))
-                {
-                    continue;
-                }
+                // Keep Wave 8's two-sided foliage cutout path for `Menumap` masked shrubs
+                // (`Foliage3TypeCombiner` / `MainMenuDeco` / `MainMenuDeadGrass`). Dynamic skies
+                // (`Mati_Sky_Dynamic_INST`) now run directly on compiled SM3 `Mat_SkyTimeOfDay_Master`
+                // with cooked per-axis `samplers_uv` (`AddressX = Wrap, AddressY = Clamp`) so
+                // `Glacial_P` and `Menumap` both get exact compiled sky shading with zero V-wrap seam.
                 if b.pass == Pass::Masked
                     && slot.is_some_and(|s| is_menumap_foliage_slot(&s.path))
                 {
@@ -9710,10 +9732,16 @@ impl SceneRenderer {
                         .and_then(|b| b.instances.get(r.instance))
                 {
                     let byte_offset = base_offset + (r.instance as u64) * INSTANCE_BYTES;
+                    let initially_hidden = is_zero_scaled_world(&template.world);
                     slots.push(DynamicInstanceSlot {
                         byte_offset,
                         light_ok,
                         shadow_ok,
+                        saved_world: template.world,
+                        saved_normal: template.normal,
+                        visible: !initially_hidden,
+                        initially_hidden,
+                        visibility_dirty: false,
                         template,
                         gpu_batch: plan_to_gpu_batch.get(&r.batch).copied(),
                         instance_index: r.instance,
@@ -10013,6 +10041,9 @@ impl SceneRenderer {
             meshes,
             instances,
             dynamic_instances,
+            actor_visibility_keys: DetMap::new(),
+            dirty_visibility_keys: Vec::new(),
+            visibility_write_scratch: Vec::with_capacity(INSTANCE_BYTES as usize),
             batches,
             terrain: None,
             bsp: None,
@@ -10668,8 +10699,16 @@ impl SceneRenderer {
         let mut bytes = Vec::with_capacity(INSTANCE_BYTES as usize);
         let mut updated = 0usize;
         for slot in slots.iter_mut() {
-            slot.template.world = Mat4 { cols: world_matrix };
-            slot.template.normal = normal;
+            slot.saved_world = Mat4 { cols: world_matrix };
+            slot.saved_normal = normal;
+            if slot.visible {
+                slot.template.world = slot.saved_world;
+                slot.template.normal = slot.saved_normal;
+            } else {
+                slot.template.world = zero_scaled_world_at(&slot.saved_world);
+                slot.template.normal = [[0.0; 3]; 3];
+            }
+            slot.visibility_dirty = false;
             bytes.clear();
             instance_bytes(&slot.template, slot.light_ok, slot.shadow_ok, &mut bytes);
             debug_assert_eq!(bytes.len(), INSTANCE_BYTES as usize);
@@ -10694,6 +10733,272 @@ impl SceneRenderer {
             updated += 1;
         }
         updated
+    }
+
+    fn bind_actor_visibility_alias(&mut self, alias: String, key: ExportKey) {
+        let keys = self.actor_visibility_keys.entry(alias).or_default();
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+
+    fn apply_slot_visibility_state(&mut self, key: ExportKey, visible: bool) -> bool {
+        let Some(slots) = self.dynamic_instances.get_mut(&key) else {
+            return false;
+        };
+        let mut any_changed = false;
+        for slot in slots.iter_mut() {
+            if slot.visible != visible {
+                slot.visible = visible;
+                slot.visibility_dirty = true;
+                any_changed = true;
+            }
+        }
+        if any_changed && !self.dirty_visibility_keys.contains(&key) {
+            self.dirty_visibility_keys.push(key);
+        }
+        true
+    }
+
+    /// Registers a dynamic placement `key` under `actor_path` for O(1) visibility toggling via
+    /// [`Self::set_actor_visibility`], applying `initially_hidden` without allocating GPU buffers.
+    ///
+    /// Returns `false` if `key` is not tracked in `dynamic_instances`.
+    pub fn register_dynamic_actor(
+        &mut self,
+        actor_path: impl Into<String>,
+        key: ExportKey,
+        initially_hidden: bool,
+    ) -> bool {
+        let Some(slots) = self.dynamic_instances.get_mut(&key) else {
+            return false;
+        };
+        let want_visible = !initially_hidden;
+        let mut any_changed = false;
+        for slot in slots.iter_mut() {
+            slot.initially_hidden = initially_hidden;
+            if slot.visible != want_visible {
+                slot.visible = want_visible;
+                slot.visibility_dirty = true;
+                any_changed = true;
+            }
+        }
+        if any_changed && !self.dirty_visibility_keys.contains(&key) {
+            self.dirty_visibility_keys.push(key);
+        }
+        self.bind_actor_visibility_alias(actor_path.into(), key);
+        true
+    }
+
+    /// Like [`Self::register_dynamic_actor`], also recording the unhidden `world_matrix` so
+    /// placements that entered `DrawPlan` zero-scaled (actor-level `bHidden = true` `InterpActor`s
+    /// such as `InterpActor_30`) unhide cleanly to their authored world pose.
+    pub fn register_dynamic_actor_with_transform(
+        &mut self,
+        actor_path: impl Into<String>,
+        key: ExportKey,
+        world_matrix: [[f32; 4]; 4],
+        initially_hidden: bool,
+    ) -> bool {
+        if !world_matrix.iter().flatten().all(|v| v.is_finite()) {
+            return false;
+        }
+        let Some(slots) = self.dynamic_instances.get_mut(&key) else {
+            return false;
+        };
+        let saved_world = Mat4 { cols: world_matrix };
+        let saved_normal = normal_matrix_from_cols(&world_matrix);
+        let want_visible = !initially_hidden;
+        let mut any_changed = false;
+        for slot in slots.iter_mut() {
+            slot.saved_world = saved_world;
+            slot.saved_normal = saved_normal;
+            slot.initially_hidden = initially_hidden;
+            if slot.visible != want_visible {
+                slot.visible = want_visible;
+                slot.visibility_dirty = true;
+                any_changed = true;
+            }
+        }
+        if any_changed && !self.dirty_visibility_keys.contains(&key) {
+            self.dirty_visibility_keys.push(key);
+        }
+        self.bind_actor_visibility_alias(actor_path.into(), key);
+        true
+    }
+
+    /// Registers all dynamic-capable placements from `scene` that exist in this renderer's
+    /// `dynamic_instances` map for O(1) [`Self::set_actor_visibility`] lookups:
+    /// - full component path (`p.path`, e.g. `TheWorld.PersistentLevel.InterpActor_30.StaticMeshComponent_...`),
+    /// - parent actor path (`TheWorld.PersistentLevel.InterpActor_30`), and
+    /// - unique short actor name (`InterpActor_30`, `SnowClump1`, `SnowClump2`) when unambiguous.
+    ///
+    /// Restores the authored unhidden world transform from `crate::draw::world_affine(&p.pose)`
+    /// for actor-level `bHidden = true` placements and sets `initially_hidden = p.is_hidden()`.
+    /// Returns the number of dynamic placements registered.
+    pub fn register_dynamic_actors_from_scene(&mut self, scene: &crate::scene::Scene) -> usize {
+        let mut short_name_counts: DetMap<String, usize> = DetMap::new();
+        let mut entries: Vec<(ExportKey, String, Option<String>, Option<String>, Option<[[f32; 4]; 4]>, bool)> =
+            Vec::new();
+        for (key, p) in scene.placements.iter() {
+            if !self.dynamic_instances.contains_key(key) {
+                continue;
+            }
+            let key = *key;
+            let actor_path = p.path.rsplit_once('.').map(|(parent, _)| parent.to_string());
+            let short_name = actor_path
+                .as_deref()
+                .and_then(|ap| ap.rsplit('.').next())
+                .map(str::to_string);
+            if let Some(ref sn) = short_name {
+                *short_name_counts.entry(sn.clone()).or_insert(0) += 1;
+            }
+            let world_cols = crate::draw::world_affine(&p.pose)
+                .map(|aff| crate::draw::Instance::new(&aff).world.cols);
+            entries.push((key, p.path.clone(), actor_path, short_name, world_cols, p.is_hidden()));
+        }
+        let mut registered = 0usize;
+        for (key, full_path, actor_path, short_name, world_cols, initially_hidden) in entries {
+            let ok = match world_cols {
+                Some(cols) => {
+                    self.register_dynamic_actor_with_transform(full_path, key, cols, initially_hidden)
+                }
+                None => self.register_dynamic_actor(full_path, key, initially_hidden),
+            };
+            if ok {
+                if let Some(ap) = actor_path {
+                    self.bind_actor_visibility_alias(ap, key);
+                }
+                if let Some(sn) = short_name
+                    && short_name_counts.get(&sn).copied() == Some(1)
+                {
+                    self.bind_actor_visibility_alias(sn, key);
+                }
+                registered += 1;
+            }
+        }
+        registered
+    }
+
+    /// Toggles visibility of a registered dynamic actor (`actor_path`) in O(1) with zero per-frame
+    /// heap allocations. Changes are flushed cleanly to the GPU instance buffer at the start of the
+    /// next `encode*` pass with zero bind-group rebuilds.
+    ///
+    /// Returns `true` if `actor_path` resolved to at least one dynamic placement, or `false` if
+    /// unknown (safe no-op).
+    pub fn set_actor_visibility(&mut self, actor_path: &str, visible: bool) -> bool {
+        let Some(keys) = self.actor_visibility_keys.get(actor_path) else {
+            return false;
+        };
+        let n = keys.len();
+        if n == 0 {
+            return false;
+        }
+        // Fast O(1) zero-allocation path for single-key actors (the common case).
+        if n == 1 {
+            let key = keys[0];
+            return self.apply_slot_visibility_state(key, visible);
+        }
+        let mut matched = false;
+        for i in 0..n {
+            let key = self.actor_visibility_keys[actor_path][i];
+            matched |= self.apply_slot_visibility_state(key, visible);
+        }
+        matched
+    }
+
+    /// Returns the current visibility state for a registered dynamic `actor_path`, or `None` if
+    /// unregistered.
+    pub fn is_actor_visible(&self, actor_path: &str) -> Option<bool> {
+        let key = self.actor_visibility_keys.get(actor_path)?.first().copied()?;
+        self.dynamic_instances
+            .get(&key)?
+            .first()
+            .map(|s| s.visible)
+    }
+
+    /// Returns whether a registered dynamic `actor_path` was initially hidden (`bHidden = true`),
+    /// or `None` if unregistered.
+    pub fn is_actor_initially_hidden(&self, actor_path: &str) -> Option<bool> {
+        let key = self.actor_visibility_keys.get(actor_path)?.first().copied()?;
+        self.dynamic_instances
+            .get(&key)?
+            .first()
+            .map(|s| s.initially_hidden)
+    }
+
+    /// Resets every registered dynamic placement back to its `initially_hidden` visibility state.
+    pub fn reset_actor_visibility(&mut self) {
+        let mut dirty_any = false;
+        for (&key, slots) in self.dynamic_instances.iter_mut() {
+            let mut key_changed = false;
+            for slot in slots.iter_mut() {
+                let want = !slot.initially_hidden;
+                if slot.visible != want {
+                    slot.visible = want;
+                    slot.visibility_dirty = true;
+                    key_changed = true;
+                }
+            }
+            if key_changed && !self.dirty_visibility_keys.contains(&key) {
+                self.dirty_visibility_keys.push(key);
+                dirty_any = true;
+            }
+        }
+        let _ = dirty_any;
+    }
+
+    /// Flushes any staged [`Self::set_actor_visibility`] changes to the GPU instance buffer with
+    /// zero heap allocations on steady-state frames (single empty check when clean).
+    fn flush_dirty_actor_visibility(&mut self, queue: &wgpu::Queue) {
+        if self.dirty_visibility_keys.is_empty() {
+            return;
+        }
+        let Some(buffer) = self.instances.as_ref() else {
+            self.dirty_visibility_keys.clear();
+            return;
+        };
+        for i in 0..self.dirty_visibility_keys.len() {
+            let key = self.dirty_visibility_keys[i];
+            let Some(slots) = self.dynamic_instances.get_mut(&key) else {
+                continue;
+            };
+            for slot in slots.iter_mut() {
+                if !slot.visibility_dirty {
+                    continue;
+                }
+                if slot.visible {
+                    slot.template.world = slot.saved_world;
+                    slot.template.normal = slot.saved_normal;
+                } else {
+                    slot.template.world = zero_scaled_world_at(&slot.saved_world);
+                    slot.template.normal = [[0.0; 3]; 3];
+                }
+                slot.visibility_dirty = false;
+                self.visibility_write_scratch.clear();
+                instance_bytes(
+                    &slot.template,
+                    slot.light_ok,
+                    slot.shadow_ok,
+                    &mut self.visibility_write_scratch,
+                );
+                debug_assert_eq!(self.visibility_write_scratch.len(), INSTANCE_BYTES as usize);
+                queue.write_buffer(buffer, slot.byte_offset, &self.visibility_write_scratch);
+                if let Some(batch_idx) = slot.gpu_batch
+                    && let Some(batch) = self.batches.get_mut(batch_idx)
+                {
+                    batch.bounds = None;
+                    batch.bounding_sphere = None;
+                    if let Some(ib) = batch.instance_bounds.get_mut(slot.instance_index) {
+                        *ib = None;
+                    }
+                    if let Some(is) = batch.instance_spheres.get_mut(slot.instance_index) {
+                        *is = None;
+                    }
+                }
+            }
+        }
+        self.dirty_visibility_keys.clear();
     }
 
     /// Enables or disables the screen-space depth + luminance Sobel comic ink outline pass (enabled by default;
@@ -11254,6 +11559,7 @@ impl SceneRenderer {
     ) where
         F: FnOnce(&mut wgpu::CommandEncoder, &wgpu::TextureView) -> Option<wgpu::TextureView>,
     {
+        self.flush_dirty_actor_visibility(queue);
         let sky_tod = self.sky_time_of_day();
         let (mut eff_lighting, raw_shadow_strength, shadow_bias, sky_tint_rgb) =
             self.effective_frame_lighting();
@@ -18655,5 +18961,177 @@ mod perf_gpu_tests {
                 "BC1 cube with broken mip halving must truncate usable_mips and succeed cleanly"
             );
         }
+    }
+
+    #[test]
+    fn a1_3_dynamic_actor_visibility_and_initially_hidden_gpu() {
+        use crate::draw::{DynamicInstanceRef, Instance, MeshData, SectionRange, Vertex};
+        use crate::frame::{Placement, perspective_reverse_z_infinite, view_matrix};
+        use crate::material::Blend;
+        use crate::scene::ExportKey;
+        use ow_core::units::Rotator;
+
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()
+        .or_else(|| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        });
+        let Some(adapter) = adapter else {
+            return;
+        };
+        let Ok((device, queue)) =
+            block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        else {
+            return;
+        };
+        let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&errors);
+        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+            if let Ok(mut list) = sink.lock() {
+                list.push(e.to_string());
+            }
+        }));
+
+        // Synthetic quad facing the camera at X = 200 uu (red solid material).
+        let quad = MeshData {
+            path: "Synth.ShovelQuad".into(),
+            vertices: vec![
+                Vertex { position: [0.0, -80.0, -80.0], normal: [-1.0, 0.0, 0.0], uv: [0.0, 0.0], lightmap_uv: [0.0, 0.0] },
+                Vertex { position: [0.0,  80.0, -80.0], normal: [-1.0, 0.0, 0.0], uv: [1.0, 0.0], lightmap_uv: [1.0, 0.0] },
+                Vertex { position: [0.0,  80.0,  80.0], normal: [-1.0, 0.0, 0.0], uv: [1.0, 1.0], lightmap_uv: [1.0, 1.0] },
+                Vertex { position: [0.0, -80.0,  80.0], normal: [-1.0, 0.0, 0.0], uv: [0.0, 1.0], lightmap_uv: [0.0, 1.0] },
+            ],
+            indices: vec![0, 1, 2, 0, 2, 3],
+            sections: vec![SectionRange { first_index: 0, index_count: 6 }],
+            lightmap_uvs: false,
+        };
+        let mut mat = constant_slot("Synth.ShovelMat", [1.0, 0.05, 0.05], Blend::Opaque);
+        mat.unlit = true;
+
+        let aff = Placement::new([200.0, 0.0, 0.0], Rotator::default(), 1.0, [1.0; 3])
+            .affine()
+            .unwrap();
+        let authored_inst = Instance::new(&aff);
+        // Simulate an actor-level `bHidden = true` InterpActor (zero-scaled in DrawPlan).
+        let mut hidden_inst = authored_inst;
+        hidden_inst.world = zero_scaled_world_at(&authored_inst.world);
+        let key_shovel = ExportKey { level: 0, export: 30 };
+        let key_snow = ExportKey { level: 0, export: 31 };
+
+        let mut dyn_map = DetMap::new();
+        dyn_map.insert(key_shovel, vec![DynamicInstanceRef { batch: 0, instance: 0 }]);
+        dyn_map.insert(key_snow, vec![DynamicInstanceRef { batch: 0, instance: 1 }]);
+
+        let plan = DrawPlan {
+            meshes: vec![quad],
+            slots: vec![mat],
+            lightings: Vec::new(),
+            batches: vec![Batch {
+                key: BatchKey {
+                    mesh: 0,
+                    section: 0,
+                    material: Some(0),
+                    lighting: None,
+                    two_sided: true,
+                    mirrored: false,
+                },
+                instances: vec![hidden_inst, authored_inst],
+                bounds: None,
+            }],
+            dynamic_placements: dyn_map,
+            stats: Default::default(),
+        };
+        let mut r = SceneRenderer::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &plan,
+            Lighting::viewer(),
+            &mut |_| Err("no textures".into()),
+        )
+        .expect("build SceneRenderer");
+        r.set_ink_outlines(false);
+
+        // Register `InterpActor_30` (initially_hidden = true, authored transform supplied) and
+        // `SnowClump1` (initially_hidden = false).
+        assert!(r.register_dynamic_actor_with_transform(
+            "InterpActor_30",
+            key_shovel,
+            authored_inst.world.cols,
+            true,
+        ));
+        assert!(r.register_dynamic_actor("SnowClump1", key_snow, false));
+        assert!(!r.register_dynamic_actor(
+            "MissingActor",
+            ExportKey { level: 9, export: 999 },
+            false
+        ));
+        assert_eq!(r.is_actor_initially_hidden("InterpActor_30"), Some(true));
+        assert_eq!(r.is_actor_visible("InterpActor_30"), Some(false));
+        assert_eq!(r.is_actor_initially_hidden("SnowClump1"), Some(false));
+        assert_eq!(r.is_actor_visible("SnowClump1"), Some(true));
+        assert!(!r.set_actor_visibility("Unknown_Actor_Path", true));
+
+        let eye = [0.0, 0.0, 0.0];
+        let view = view_matrix(eye, Rotator::default()).unwrap();
+        let proj = perspective_reverse_z_infinite(60.0, 1.0, 10.0).unwrap();
+        let vp = proj.mul(&view);
+        let center_px = |ren: &mut SceneRenderer| -> [u8; 4] {
+            let rgba = ren.capture(&device, &queue, (32, 32), &vp, eye).unwrap();
+            let i = (16 * 32 + 16) * 4;
+            [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+        };
+
+        // Initially: SnowClump1 is visible (bright red center pixel).
+        let px_initial = center_px(&mut r);
+        assert!(
+            px_initial[0] > 200 && px_initial[1] < 80,
+            "SnowClump1 must initially be visible (red), got {px_initial:?}"
+        );
+
+        // Hide SnowClump1 -> both actors hidden -> blue sky backdrop (not red quad).
+        assert!(r.set_actor_visibility("SnowClump1", false));
+        assert_eq!(r.is_actor_visible("SnowClump1"), Some(false));
+        let rebuilds_before = r.encode_bind_group_rebuilds();
+        let px_both_hidden = center_px(&mut r);
+        assert!(
+            px_both_hidden[2] > px_both_hidden[0] && px_both_hidden[1] > 120,
+            "Both actors hidden must render sky backdrop instead of red quad, got {px_both_hidden:?}"
+        );
+
+        // Unhide initially-hidden InterpActor_30 -> restores authored transform (bright red!).
+        assert!(r.set_actor_visibility("InterpActor_30", true));
+        assert_eq!(r.is_actor_visible("InterpActor_30"), Some(true));
+        let px_shovel_visible = center_px(&mut r);
+        assert!(
+            px_shovel_visible[0] > 200 && px_shovel_visible[1] < 80,
+            "Unhiding initially_hidden InterpActor_30 must restore authored transform (red), got {px_shovel_visible:?}"
+        );
+
+        // Reset restores initial states (InterpActor_30 hidden, SnowClump1 visible) and steady-state
+        // visibility toggles perform ZERO bind-group rebuilds.
+        r.reset_actor_visibility();
+        assert_eq!(r.is_actor_visible("InterpActor_30"), Some(false));
+        assert_eq!(r.is_actor_visible("SnowClump1"), Some(true));
+        let px_reset = center_px(&mut r);
+        assert!(
+            px_reset[0] > 200 && px_reset[1] < 80,
+            "reset_actor_visibility must restore SnowClump1 visibility, got {px_reset:?}"
+        );
+        assert_eq!(
+            r.encode_bind_group_rebuilds(),
+            rebuilds_before,
+            "set_actor_visibility toggles must perform ZERO encode bind-group rebuilds"
+        );
+        assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
     }
 }

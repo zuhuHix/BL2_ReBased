@@ -1006,6 +1006,130 @@ pub fn generate_adapter_vs_wgsl(
     )
 }
 
+/// Extra per-instance WGSL varying locations appended by [`wrap_static_sm3_ps_wgsl`] to carry
+/// per-instance `LightMapScale[0..1]` (fixing multi-instance batches whose instances carry distinct
+/// cooked Lightmass scale vectors) and per-instance `ShadowMode::Occluded` sky/sun occlusion
+/// without splitting batches or adding draw calls (`UNVERIFIED` against live `Borderlands2.exe`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StaticSm3ExtraLocations {
+    pub lm_scale_0_loc: Option<u32>,
+    pub lm_scale_1_loc: Option<u32>,
+    pub occ_vis_loc: Option<u32>,
+}
+
+/// Wraps a compiled static-mesh SM3 fragment shader emitted by [`crate::sm3_wgsl::emit_wgsl`] so:
+/// 1. `BasePassTextureLm` reads per-instance `LightMapScale[0..1]` (`v.l2.xyz` / `v.l3.xyz`,
+///    falling back to `sm3_c.c[..]` when an instance has `LightMode != Texture`), eliminating
+///    cross-instance lightmap scale corruption on shared-atlas batches.
+/// 2. Any BasePass declaring `AmbientColorAndSkyFactor` gates its `.w` sky-light factor by
+///    per-instance `sun_occluded` (`0.0` for indoor `ShadowMode::Occluded` instances, `1.0`
+///    outdoors), preventing outdoor `SkyLight` blue wash from bleeding through roofs.
+/// 3. `AdditiveSunLight` multiplies `oC0.rgb` by per-instance `!sun_occluded` so occluded indoor
+///    instances never receive direct sun even in mixed batches (`UNVERIFIED`).
+pub fn wrap_static_sm3_ps_wgsl(
+    compiled_ps: &CompiledSm3Shader,
+    mode: Sm3AdapterMode,
+) -> (String, StaticSm3ExtraLocations) {
+    let mut extras = StaticSm3ExtraLocations::default();
+    let mut next_loc = compiled_ps
+        .inputs
+        .iter()
+        .filter_map(|i| i.wgsl_location)
+        .max()
+        .map_or(0, |m| m + 1);
+    // Stay strictly below WebGPU's guaranteed 16 inter-stage shader locations.
+    const MAX_EXTRA_LOC: u32 = 14;
+
+    let mut wrapped = compiled_ps.wgsl.clone();
+    let mut extra_fields = String::new();
+    let mut changed = false;
+
+    if !compiled_ps.uses_relative_const && mode == Sm3AdapterMode::BasePassTextureLm {
+        if let Some(lm_param) = compiled_ps.param_map.iter().find(|p| {
+            p.reg_set == Sm3ParamRegSet::Float4 && p.name.eq_ignore_ascii_case("LightMapScale")
+        }) {
+            let lm0 = usize::from(lm_param.base_index);
+            let tok0 = format!("sm3_c.c[{lm0}u]");
+            if next_loc <= MAX_EXTRA_LOC && wrapped.contains(&tok0) {
+                let loc0 = next_loc;
+                next_loc += 1;
+                extras.lm_scale_0_loc = Some(loc0);
+                let _ = writeln!(extra_fields, "    @location({loc0}) _ow_lms0: vec4<f32>,");
+                let repl0 = format!("select({tok0}, inp._ow_lms0, inp._ow_lms0.w > 0.5)");
+                wrapped = wrapped.replace(&tok0, &repl0);
+                changed = true;
+            }
+            if lm_param.num_registers >= 2 {
+                let lm1 = lm0 + 1;
+                let tok1 = format!("sm3_c.c[{lm1}u]");
+                if next_loc <= MAX_EXTRA_LOC && wrapped.contains(&tok1) {
+                    let loc1 = next_loc;
+                    next_loc += 1;
+                    extras.lm_scale_1_loc = Some(loc1);
+                    let _ = writeln!(extra_fields, "    @location({loc1}) _ow_lms1: vec4<f32>,");
+                    let repl1 = format!("select({tok1}, inp._ow_lms1, inp._ow_lms1.w > 0.5)");
+                    wrapped = wrapped.replace(&tok1, &repl1);
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    if mode == Sm3AdapterMode::AdditiveSunLight {
+        const OUT_ANCHOR: &str = "res.oC0 = oC0;";
+        if next_loc <= MAX_EXTRA_LOC && wrapped.contains(OUT_ANCHOR) {
+            let loc = next_loc;
+            extras.occ_vis_loc = Some(loc);
+            let _ = writeln!(extra_fields, "    @location({loc}) _ow_occ_vis: f32,");
+            wrapped = wrapped.replacen(
+                OUT_ANCHOR,
+                "res.oC0 = vec4<f32>(oC0.rgb * clamp(inp._ow_occ_vis, 0.0, 1.0), oC0.a);",
+                1,
+            );
+            changed = true;
+        }
+    } else if !compiled_ps.uses_relative_const {
+        if let Some(amb_param) = compiled_ps.param_map.iter().find(|p| {
+            p.reg_set == Sm3ParamRegSet::Float4
+                && p.name.eq_ignore_ascii_case("AmbientColorAndSkyFactor")
+        }) {
+            let amb = usize::from(amb_param.base_index);
+            let tok = format!("sm3_c.c[{amb}u]");
+            if next_loc <= MAX_EXTRA_LOC && wrapped.contains(&tok) {
+                let loc = next_loc;
+                extras.occ_vis_loc = Some(loc);
+                let _ = writeln!(extra_fields, "    @location({loc}) _ow_occ_vis: f32,");
+                let repl = format!(
+                    "vec4<f32>({tok}.xyz, {tok}.w * clamp(inp._ow_occ_vis, 0.0, 1.0))"
+                );
+                wrapped = wrapped.replace(&tok, &repl);
+                changed = true;
+            }
+        }
+    }
+
+    if !changed {
+        return (compiled_ps.wgsl.clone(), StaticSm3ExtraLocations::default());
+    }
+
+    if let Some(fs_in_pos) = wrapped.find("struct FsIn {\n") {
+        let insert_at = fs_in_pos + "struct FsIn {\n".len();
+        wrapped.insert_str(insert_at, &extra_fields);
+        (wrapped, extras)
+    } else if let Some(fn_pos) = wrapped.find("@fragment\nfn fs_main() -> FsOut {") {
+        let replacement = format!(
+            "struct FsIn {{\n{extra_fields}}}\n@fragment\nfn fs_main(inp: FsIn) -> FsOut {{"
+        );
+        wrapped.replace_range(
+            fn_pos..fn_pos + "@fragment\nfn fs_main() -> FsOut {".len(),
+            &replacement,
+        );
+        (wrapped, extras)
+    } else {
+        (compiled_ps.wgsl.clone(), StaticSm3ExtraLocations::default())
+    }
+}
+
 /// Like [`generate_adapter_vs_wgsl`], with explicit [`Sm3AdapterSemantics`] inferred from the
 /// paired `FVertexFactory` vertex shader so `COLOR0` vertex color/alpha is preserved and true
 /// UV-aligned per-vertex tangents (`@location(10) tangent: vec4<f32>`) drive `wt`/`wb`.
@@ -1014,6 +1138,25 @@ pub fn generate_adapter_vs_wgsl_with_semantics(
     mode: Sm3AdapterMode,
     is_borealis: bool,
     semantics: Sm3AdapterSemantics,
+) -> String {
+    generate_adapter_vs_wgsl_with_extras(
+        compiled_ps,
+        mode,
+        is_borealis,
+        semantics,
+        StaticSm3ExtraLocations::default(),
+    )
+}
+
+/// Like [`generate_adapter_vs_wgsl_with_semantics`], additionally emitting per-instance
+/// `LightMapScale[0..1]` and `ShadowMode::Occluded` sky/sun visibility varyings matching
+/// [`wrap_static_sm3_ps_wgsl`].
+pub fn generate_adapter_vs_wgsl_with_extras(
+    compiled_ps: &CompiledSm3Shader,
+    mode: Sm3AdapterMode,
+    is_borealis: bool,
+    semantics: Sm3AdapterSemantics,
+    extras: StaticSm3ExtraLocations,
 ) -> String {
     let mut loc_semantics: BTreeMap<u32, (Sm3Semantic, u8)> = BTreeMap::new();
     for inp in &compiled_ps.inputs {
@@ -1079,6 +1222,15 @@ pub fn generate_adapter_vs_wgsl_with_semantics(
     );
     for &loc in loc_semantics.keys() {
         let _ = writeln!(out, "    @location({loc}) o{loc}: vec4<f32>,");
+    }
+    if let Some(loc0) = extras.lm_scale_0_loc {
+        let _ = writeln!(out, "    @location({loc0}) o_lms0: vec4<f32>,");
+    }
+    if let Some(loc1) = extras.lm_scale_1_loc {
+        let _ = writeln!(out, "    @location({loc1}) o_lms1: vec4<f32>,");
+    }
+    if let Some(loc_occ) = extras.occ_vis_loc {
+        let _ = writeln!(out, "    @location({loc_occ}) o_occ_vis: f32,");
     }
     out.push_str(
         "};\n\
@@ -1183,6 +1335,24 @@ pub fn generate_adapter_vs_wgsl_with_semantics(
             }
         };
         let _ = writeln!(out, "    out.o{loc} = {expr};");
+    }
+    if extras.lm_scale_0_loc.is_some() || extras.lm_scale_1_loc.is_some() {
+        out.push_str(
+            "    let inst_exp = select(1.0, globals.params.x, globals.params.x > 0.0);\n\
+             \x20   let has_tex_lm_flag = select(0.0, 1.0, v.l2.w > 1.5);\n",
+        );
+        if extras.lm_scale_0_loc.is_some() {
+            out.push_str("    out.o_lms0 = vec4<f32>(v.l2.xyz * inst_exp, has_tex_lm_flag);\n");
+        }
+        if extras.lm_scale_1_loc.is_some() {
+            out.push_str("    out.o_lms1 = vec4<f32>(v.l3.xyz * inst_exp, has_tex_lm_flag);\n");
+        }
+    }
+    if extras.occ_vis_loc.is_some() {
+        out.push_str(
+            "    let inst_sun_occluded = v.l3.w > 2.5 && v.l3.w < 3.5;\n\
+             \x20   out.o_occ_vis = select(1.0, 0.0, inst_sun_occluded);\n",
+        );
     }
     out.push_str("    return out;\n}\n");
     out
@@ -2179,11 +2349,13 @@ fn build_sm3_pipeline_safe(
     // Borealis Z-wave vertex displacement must never run in the Opaque Equal-depth pass because
     // `vs_depth_prepass` does not apply Borealis displacement.
     let effective_borealis = key.is_borealis && key.pass != Sm3PassKind::Opaque;
-    let vs_wgsl = generate_adapter_vs_wgsl_with_semantics(
+    let (ps_wgsl, extras) = wrap_static_sm3_ps_wgsl(compiled_ps, key.mode);
+    let vs_wgsl = generate_adapter_vs_wgsl_with_extras(
         compiled_ps,
         key.mode,
         effective_borealis,
         key.semantics,
+        extras,
     );
 
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -2193,7 +2365,7 @@ fn build_sm3_pipeline_safe(
     });
     let fs_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("sm3 compiled ps"),
-        source: wgpu::ShaderSource::Wgsl(compiled_ps.wgsl.as_str().into()),
+        source: wgpu::ShaderSource::Wgsl(ps_wgsl.as_str().into()),
     });
 
     let uniform_entries: Vec<wgpu::BindGroupLayoutEntry> = if uniform_bytes > 0 {
@@ -7820,5 +7992,105 @@ mod tests {
         ];
         let sem_pure = infer_adapter_semantics_from_vs(&to_bytes(&pure_words));
         assert_eq!(sem_pure.vcolor_texcoord, Some(3));
+    }
+
+    #[test]
+    fn a1_3_static_sm3_per_instance_lightmap_scale_and_occluded_sky_sun_guard() {
+        // 1. BasePassTextureLm with LightMapScale[0..2] + AmbientColorAndSkyFactor wraps cleanly
+        //    for per-instance LightMapScale and per-instance ShadowMode::Occluded sky suppression.
+        let mut bp = compile_sm3_to_wgsl(&build_synthetic_ps_bytecode()).unwrap();
+        bp.const_buffer_len = 18;
+        bp.const_slots_used = vec![8, 9, 17];
+        bp.param_map = vec![
+            Sm3ParamBinding {
+                name: "LightMapScale".into(),
+                reg_set: Sm3ParamRegSet::Float4,
+                base_index: 8,
+                num_registers: 2,
+            },
+            Sm3ParamBinding {
+                name: "AmbientColorAndSkyFactor".into(),
+                reg_set: Sm3ParamRegSet::Float4,
+                base_index: 17,
+                num_registers: 1,
+            },
+        ];
+        bp.wgsl = "\
+struct Sm3Constants { c: array<vec4<f32>, 18>, }\n\
+@group(0) @binding(0) var<uniform> sm3_c: Sm3Constants;\n\
+struct FsIn {\n\
+    @location(0) v0: vec4<f32>,\n\
+}\n\
+struct FsOut {\n\
+    @location(0) oC0: vec4<f32>,\n\
+}\n\
+@fragment\n\
+fn fs_main(inp: FsIn) -> FsOut {\n\
+    let lm = sm3_c.c[8u] + sm3_c.c[9u];\n\
+    let sky = (sm3_c.c[17u]).wwww;\n\
+    var oC0: vec4<f32> = lm + sky + inp.v0;\n\
+    var res: FsOut;\n\
+    res.oC0 = oC0;\n\
+    return res;\n\
+}\n"
+        .to_string();
+        bp.inputs = vec![crate::sm3_wgsl::Sm3InputSemantic {
+            semantic: Sm3Semantic::TexCoord,
+            usage_index: 0,
+            reg: 0,
+            write_mask: 0xF,
+            wgsl_location: Some(0),
+        }];
+
+        let (ps_wgsl, extras) = wrap_static_sm3_ps_wgsl(&bp, Sm3AdapterMode::BasePassTextureLm);
+        assert_eq!(extras.lm_scale_0_loc, Some(1));
+        assert_eq!(extras.lm_scale_1_loc, Some(2));
+        assert_eq!(extras.occ_vis_loc, Some(3));
+        assert!(ps_wgsl.contains("@location(1) _ow_lms0: vec4<f32>"));
+        assert!(ps_wgsl.contains("@location(2) _ow_lms1: vec4<f32>"));
+        assert!(ps_wgsl.contains("@location(3) _ow_occ_vis: f32"));
+        assert!(ps_wgsl.contains("select(sm3_c.c[8u], inp._ow_lms0, inp._ow_lms0.w > 0.5)"));
+        assert!(ps_wgsl.contains("select(sm3_c.c[9u], inp._ow_lms1, inp._ow_lms1.w > 0.5)"));
+        assert!(ps_wgsl.contains("sm3_c.c[17u].w * clamp(inp._ow_occ_vis, 0.0, 1.0)"));
+
+        let vs_wgsl = generate_adapter_vs_wgsl_with_extras(
+            &bp,
+            Sm3AdapterMode::BasePassTextureLm,
+            false,
+            Sm3AdapterSemantics::default(),
+            extras,
+        );
+        assert!(vs_wgsl.contains("@location(1) o_lms0: vec4<f32>"));
+        assert!(vs_wgsl.contains("@location(2) o_lms1: vec4<f32>"));
+        assert!(vs_wgsl.contains("@location(3) o_occ_vis: f32"));
+        assert!(vs_wgsl.contains("let inst_sun_occluded = v.l3.w > 2.5 && v.l3.w < 3.5;"));
+
+        // 2. AdditiveSunLight wraps `res.oC0 = oC0;` with per-instance `!sun_occluded`.
+        let (sun_ps_wgsl, sun_extras) =
+            wrap_static_sm3_ps_wgsl(&bp, Sm3AdapterMode::AdditiveSunLight);
+        assert_eq!(sun_extras.lm_scale_0_loc, None);
+        assert_eq!(sun_extras.lm_scale_1_loc, None);
+        assert_eq!(sun_extras.occ_vis_loc, Some(1));
+        assert!(sun_ps_wgsl.contains("oC0.rgb * clamp(inp._ow_occ_vis, 0.0, 1.0)"));
+
+        // 3. Validate both wrapped WGSL modules cleanly on GPU.
+        let (device, _queue) = create_headless_device();
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let _ = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("a1_3_wrapped_vs"),
+            source: wgpu::ShaderSource::Wgsl(vs_wgsl.into()),
+        });
+        let _ = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("a1_3_wrapped_ps"),
+            source: wgpu::ShaderSource::Wgsl(ps_wgsl.into()),
+        });
+        let _ = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("a1_3_wrapped_sun_ps"),
+            source: wgpu::ShaderSource::Wgsl(sun_ps_wgsl.into()),
+        });
+        assert!(
+            block_on(scope.pop()).is_none(),
+            "wrapped static SM3 VS/PS shaders must pass wgpu Naga validation"
+        );
     }
 }
