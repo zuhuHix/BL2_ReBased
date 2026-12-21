@@ -296,6 +296,25 @@ decision before implementation.
   downloaded by the project, and no decoded video frames or game media enter the repository. When `ffmpeg` is absent
   or encounters an unsupported Bink 2 (`KB2*`) stream, `ow-host` degrades cleanly without crashing.
 
+### Bink 2 runtime bridge via player's installed `bink2w32.dll` (maintainer approval 2026-12-21)
+
+- **Library:** RAD Game Tools Bink 2 32-bit Windows runtime DLL (`Binaries/Win32/bink2w32.dll`), proprietary,
+  redistributed only by Gearbox Software / 2K as part of the player's own legitimately installed copy of Borderlands 2.
+- **Provenance & clean-room boundary:** Zero RAD Game Tools or Gearbox binaries, import libraries, SDK headers, source
+  code, or decoded media are committed, vendored, linked, or distributed by this project. On 2026-12-21 the maintainer
+  approved adding a standalone, zero-dependency 32-bit helper crate (`tools/bink2_bridge`, intentionally excluded from
+  the workspace `Cargo.toml` so 64-bit CI needs no `i686` target) that dynamically loads the player's own installed
+  `<BL2>/Binaries/Win32/bink2w32.dll` at runtime via `kernel32.dll` (`LoadLibraryW` / `GetProcAddress` / `FreeLibrary`)
+  to decode Bink 2 (`KB2*`) `.bik` movies (such as live-action `VO_*_echo_Angel.bik` VoG holograms and 4K `*_4K.bik`
+  movies) and stream raw RGBA8 frames over a bounded binary stdout pipe (`OWB2` v1 header + raw frames) to `ow-host`.
+- **Use & fallback:** `crates/ow-host/src/bink_video.rs` invokes the locally built `ow-bink2-bridge.exe` as an
+  external subprocess (directly on Windows, or through the user's installed `wine` on non-Windows hosts; disabled via
+  `OPENWILLOW_BINK2_BRIDGE=none`), tracking and reaping only the exact `Child` PID it spawns (`AGENTS.md` rule 10).
+  Zero Cargo dependencies are added to `Cargo.toml` / `Cargo.lock`. When either `ow-bink2-bridge.exe`, the player's
+  installed `bink2w32.dll`, or `wine` (on non-Windows) is absent or disabled, `BinkVideoPlayer::open` returns
+  `BinkOpenError::UnsupportedBink2` cleanly so callers (including `AngelVogState`) degrade gracefully to the cooked
+  fallback without crashing.
+
 ### RenderDoc (external local graphics frame analysis tool; maintainer approval 2026-12-20)
 
 - **Source:** https://renderdoc.org/ (upstream repository https://github.com/baldurk/renderdoc).

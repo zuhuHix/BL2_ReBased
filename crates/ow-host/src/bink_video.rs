@@ -16,10 +16,15 @@
 //! - **Bink 1 vs Bink 2:** Bink 1 (`BIK*`, e.g. `2K_logo.bik`, `Gearbox_logo.bik`, `NVidia.bik`,
 //!   `Loading.bik`, `Attract.bik`, `MegaIntro.bik`, `TC_*.bik`, `Ep10_AngelEvent.bik`) is decoded
 //!   natively by `ffmpeg`. Bink 2 (`KB2*`, e.g. `Loading_4K.bik`, `Attract_4K.bik`, UHD-pack
-//!   `VO_*_echo_Angel.bik`) is rejected cleanly before spawning `ffmpeg` (`UnsupportedBink2`) so
-//!   callers degrade gracefully.
+//!   `VO_*_echo_Angel.bik`) is decoded at runtime via our clean-room 32-bit helper
+//!   (`ow-bink2-bridge.exe`, dynamically loading the player's own installed
+//!   `<BL2>/Binaries/Win32/bink2w32.dll`, maintainer approval 2026-12-21; `THIRD_PARTY.md`) when
+//!   both the helper and installed DLL are available (plus `wine` on non-Windows). When absent or
+//!   disabled via `OPENWILLOW_BINK2_BRIDGE=none`, `KB2*` files return
+//!   [`BinkOpenError::UnsupportedBink2`] cleanly so callers degrade gracefully.
 
 use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::fmt;
 use std::fs::File;
 use std::io::Read as _;
@@ -42,6 +47,33 @@ use crate::loading_screen::{resolve_all_movies_dirs, resolve_movies_dir};
 /// Environment variable allowing explicit override of the `ffmpeg` executable path
 /// (set to `"none"` or `"0"` to disable external decoding cleanly).
 pub const FFMPEG_ENV_VAR: &str = "OPENWILLOW_FFMPEG";
+
+/// Environment variable allowing explicit override of the 32-bit Bink 2 bridge executable
+/// (`ow-bink2-bridge.exe`; set to `"none"`, `"0"`, or `"off"` to disable Bink 2 bridging cleanly).
+pub const BINK2_BRIDGE_ENV_VAR: &str = "OPENWILLOW_BINK2_BRIDGE";
+
+/// Environment variable allowing explicit override of the `wine` executable on non-Windows hosts
+/// (`"none"`, `"0"`, or `"off"` disables `wine` cleanly).
+pub const WINE_ENV_VAR: &str = "OPENWILLOW_WINE";
+
+/// 4-byte binary wire magic emitted by `ow-bink2-bridge.exe` on stdout.
+pub const OWB2_HEADER_MAGIC: [u8; 4] = *b"OWB2";
+
+/// Supported `OWB2` wire protocol version (`u32`, little-endian).
+pub const OWB2_PROTOCOL_VERSION: u32 = 1;
+
+/// Exact byte length of the little-endian `OWB2` stream header (`7 * u32` = 28 bytes).
+pub const OWB2_HEADER_BYTES: usize = 28;
+
+/// Bounded startup timeout waiting for the 28-byte `OWB2` header from `ow-bink2-bridge.exe`
+/// (generous enough for Wine cold start while guaranteeing a stalled subprocess never deadlocks
+/// `BinkVideoPlayer::open`).
+pub const BINK2_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Maximum allowed per-axis mismatch (pixels) between the on-disk `KB2*` header and the decoded
+/// `OWB2` stream header (covers minor coded/display macroblock padding while rejecting corrupt
+/// dimension mismatches).
+const MAX_BINK2_HEADER_DIM_DELTA: u32 = 64;
 
 /// Minimum header size (bytes) required to parse a Bink 1 (`BIK*`) video header.
 pub const BINK1_HEADER_MIN_BYTES: usize = 36;
@@ -227,9 +259,267 @@ pub fn read_bink1_header(path: &Path) -> Result<Bink1Header, BinkOpenError> {
     }
 }
 
+/// Parses a 36-byte (or 44-byte) Bink 2 (`KB2*`) header in pure Rust with strict safety bounds
+/// (`1..=4096` width/height, `frame_count >= 1`, finite FPS clamped to `[1.0, 120.0]`).
+pub fn parse_bink2_header(bytes: &[u8]) -> Result<Bink1Header, BinkOpenError> {
+    if bytes.len() < BINK1_HEADER_MIN_BYTES {
+        return Err(BinkOpenError::InvalidHeader(format!(
+            "Bink 2 header too short ({} < {} bytes)",
+            bytes.len(),
+            BINK1_HEADER_MIN_BYTES
+        )));
+    }
+    let fourcc = [bytes[0], bytes[1], bytes[2], bytes[3]];
+    if &fourcc[0..3] != b"KB2" {
+        return Err(BinkOpenError::InvalidHeader(format!(
+            "unrecognized Bink 2 magic {:?}",
+            fourcc
+        )));
+    }
+
+    let frame_count = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    let width = u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    let height = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);
+    let fps_num = u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]);
+    let fps_den = u32::from_le_bytes([bytes[32], bytes[33], bytes[34], bytes[35]]);
+
+    validate_bink_dims_and_fps(fourcc, width, height, frame_count, fps_num, fps_den, {
+        if bytes.len() >= 44 {
+            Some(u32::from_le_bytes([
+                bytes[40], bytes[41], bytes[42], bytes[43],
+            ]))
+        } else {
+            None
+        }
+    })
+}
+
+/// Reads and parses a Bink 2 (`KB2*`) header from the first 44 bytes of `path`.
+pub fn read_bink2_header(path: &Path) -> Result<Bink1Header, BinkOpenError> {
+    let mut file = File::open(path)
+        .map_err(|e| BinkOpenError::Io(format!("{}: {e}", path.display())))?;
+    let mut buf = [0u8; 44];
+    let n = file
+        .read(&mut buf)
+        .map_err(|e| BinkOpenError::Io(format!("{}: {e}", path.display())))?;
+    parse_bink2_header(&buf[..n])
+}
+
+/// Returns `true` when `path` exists and begins with a valid Bink 2 (`KB2*`) header.
+pub fn is_bink2_file(path: &Path) -> bool {
+    read_bink2_header(path).is_ok()
+}
+
+/// Strictly parses and validates the 28-byte little-endian `OWB2` wire header emitted by
+/// `ow-bink2-bridge.exe` (`magic = "OWB2"`, `version = 1`, `width`, `height`, `frame_count`,
+/// `fps_num`, `fps_den`).
+pub fn parse_owb2_stream_header(bytes: &[u8]) -> Result<Bink1Header, BinkOpenError> {
+    if bytes.len() != OWB2_HEADER_BYTES {
+        return Err(BinkOpenError::InvalidHeader(format!(
+            "OWB2 header length {} != {}",
+            bytes.len(),
+            OWB2_HEADER_BYTES
+        )));
+    }
+    if bytes[0..4] != OWB2_HEADER_MAGIC {
+        return Err(BinkOpenError::InvalidHeader(format!(
+            "unexpected OWB2 magic {:?}",
+            &bytes[0..4]
+        )));
+    }
+    let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    if version != OWB2_PROTOCOL_VERSION {
+        return Err(BinkOpenError::InvalidHeader(format!(
+            "unsupported OWB2 protocol version {version} (expected {OWB2_PROTOCOL_VERSION})"
+        )));
+    }
+    let width = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    let height = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+    let frame_count = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let fps_num = u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    let fps_den = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);
+
+    validate_bink_dims_and_fps(OWB2_HEADER_MAGIC, width, height, frame_count, fps_num, fps_den, None)
+}
+
+fn validate_bink_dims_and_fps(
+    fourcc: [u8; 4],
+    width: u32,
+    height: u32,
+    frame_count: u32,
+    fps_num: u32,
+    fps_den: u32,
+    audio_tracks: Option<u32>,
+) -> Result<Bink1Header, BinkOpenError> {
+    if width == 0 || height == 0 || width > MAX_BINK_DIM || height > MAX_BINK_DIM {
+        return Err(BinkOpenError::InvalidHeader(format!(
+            "dimensions {width}x{height} out of bounds (1..={MAX_BINK_DIM})"
+        )));
+    }
+    if (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .is_none()
+    {
+        return Err(BinkOpenError::InvalidHeader(format!(
+            "dimensions {width}x{height} overflow RGBA frame buffer"
+        )));
+    }
+    if frame_count == 0 {
+        return Err(BinkOpenError::InvalidHeader("frame_count is 0".into()));
+    }
+    if fps_num == 0 || fps_den == 0 {
+        return Err(BinkOpenError::InvalidHeader(format!(
+            "invalid fps ratio {fps_num}/{fps_den}"
+        )));
+    }
+    let raw_fps = f64::from(fps_num) / f64::from(fps_den);
+    if !raw_fps.is_finite() || raw_fps <= 0.0 {
+        return Err(BinkOpenError::InvalidHeader(format!(
+            "non-finite fps {fps_num}/{fps_den}"
+        )));
+    }
+    let fps = raw_fps.clamp(MIN_BINK_FPS, MAX_BINK_FPS);
+    Ok(Bink1Header {
+        fourcc,
+        width,
+        height,
+        frame_count,
+        fps_num,
+        fps_den,
+        fps,
+        audio_tracks,
+    })
+}
+
 /// Returns `true` when `path` exists and begins with a valid Bink 1 (`BIK*`) header.
 pub fn is_bink1_file(path: &Path) -> bool {
     read_bink1_header(path).is_ok()
+}
+
+fn is_disabled_env_value(trimmed: &str) -> bool {
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("off")
+}
+
+/// Discovers the standalone 32-bit Bink 2 runtime bridge (`ow-bink2-bridge.exe`).
+///
+/// Search order:
+/// 1. `OPENWILLOW_BINK2_BRIDGE` (`"none"`, `"0"`, or `"off"` disables cleanly).
+/// 2. Sibling `ow-bink2-bridge.exe` next to `std::env::current_exe()`.
+/// 3. `<workspace/cwd>/local/bin/ow-bink2-bridge.exe` (walking up parent ancestors so `cargo test`
+///    running inside `crates/ow-host` finds `<repo>/local/bin/ow-bink2-bridge.exe`).
+/// 4. `tools/bink2_bridge/target/i686-pc-windows-msvc/release/ow-bink2-bridge.exe`.
+pub fn resolve_bink2_bridge_exe() -> Option<PathBuf> {
+    let env_val = std::env::var_os(BINK2_BRIDGE_ENV_VAR);
+    resolve_bink2_bridge_exe_with_override(env_val.as_deref())
+}
+
+/// Pure testable variant of [`resolve_bink2_bridge_exe`] accepting an explicit override value
+/// (without mutating process-global environment variables).
+pub fn resolve_bink2_bridge_exe_with_override(
+    env_override: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if let Some(override_val) = env_override {
+        let s = override_val.to_string_lossy();
+        let trimmed = s.trim();
+        if is_disabled_env_value(trimmed) {
+            return None;
+        }
+        let path = PathBuf::from(trimmed);
+        if path.is_file() {
+            return Some(path);
+        }
+        return find_on_path(trimmed);
+    }
+
+    const BRIDGE_NAME: &str = "ow-bink2-bridge.exe";
+    const LOCAL_REL: &str = "local/bin/ow-bink2-bridge.exe";
+    const TARGET_REL: &str =
+        "tools/bink2_bridge/target/i686-pc-windows-msvc/release/ow-bink2-bridge.exe";
+
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join(BRIDGE_NAME);
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
+
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        for ancestor in cwd.ancestors().take(5) {
+            roots.push(ancestor.to_path_buf());
+        }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        for ancestor in dir.ancestors().take(6) {
+            let p = ancestor.to_path_buf();
+            if !roots.contains(&p) {
+                roots.push(p);
+            }
+        }
+    }
+
+    for rel in [LOCAL_REL, TARGET_REL] {
+        for root in &roots {
+            let candidate = rel.split('/').fold(root.clone(), |acc, seg| acc.join(seg));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Discovers `wine` for running the 32-bit Windows bridge on non-Windows hosts
+/// (`OPENWILLOW_WINE` override or `PATH`; `"none"` / `"0"` / `"off"` disables cleanly).
+pub fn resolve_wine_executable() -> Option<PathBuf> {
+    if let Some(override_val) = std::env::var_os(WINE_ENV_VAR) {
+        let s = override_val.to_string_lossy();
+        let trimmed = s.trim();
+        if is_disabled_env_value(trimmed) {
+            return None;
+        }
+        let path = PathBuf::from(trimmed);
+        if path.is_file() {
+            return Some(path);
+        }
+        return find_on_path(trimmed);
+    }
+    find_on_path("wine")
+}
+
+/// Locates the player's own installed `<BL2>/Binaries/Win32/bink2w32.dll` relative to `movie_path`
+/// by walking up from `movie_path`'s directory (e.g. `<BL2>/WillowGame/Movies/<movie>.bik` or
+/// `<BL2>/DLC/<dlc>/.../Movies/<movie>.bik`) using case-insensitive `ow_core::install::resolve`.
+///
+/// Never searches outside `movie_path`'s own install tree so synthetic temp directories without an
+/// installed `bink2w32.dll` cleanly return `None`.
+pub fn resolve_installed_bink2_dll(movie_path: &Path) -> Option<PathBuf> {
+    let start = if movie_path.is_dir() {
+        movie_path
+    } else {
+        movie_path.parent()?
+    };
+    for ancestor in start.ancestors().take(7) {
+        for rel in [
+            "Binaries/Win32/bink2w32.dll",
+            "steamassets/Binaries/Win32/bink2w32.dll",
+        ] {
+            if let Ok(Some(dll)) = install::resolve(ancestor, rel)
+                && dll.is_file()
+            {
+                return Some(dll);
+            }
+        }
+    }
+    None
 }
 
 /// Discovers an external `ffmpeg` executable via `OPENWILLOW_FFMPEG` (override) or `PATH`.
@@ -281,6 +571,17 @@ fn find_on_path(exe_name: &str) -> Option<PathBuf> {
     None
 }
 
+fn strip_ascii_suffix_ignore_case<'a>(s: &'a str, suffix: &[u8]) -> Option<&'a str> {
+    let bytes = s.as_bytes();
+    if bytes.len() > suffix.len()
+        && bytes[bytes.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+    {
+        Some(&s[..bytes.len() - suffix.len()])
+    } else {
+        None
+    }
+}
+
 /// Resolves a Borderlands 2 movie stem (e.g. `"2K_logo"`, `"Gearbox_logo"`, `"NVidia"`,
 /// `"Loading"`, `"Attract"`, `"MegaIntro"`, `"Ep10_AngelEvent"`, or `"VO_*_echo_Angel"`) inside
 /// `<install_root>/WillowGame/Movies/`, **strictly preferring Bink 1 (`BIK*`) `.bik` over
@@ -295,16 +596,8 @@ pub fn resolve_bink1_movie(install_root_or_movies: &Path, stem_or_name: &str) ->
         return None;
     }
     let leaf = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
-    let no_ext = if leaf.len() > 4 && leaf[leaf.len() - 4..].eq_ignore_ascii_case(".bik") {
-        &leaf[..leaf.len() - 4]
-    } else {
-        leaf
-    };
-    let base_stem = if no_ext.len() > 3 && no_ext[no_ext.len() - 3..].eq_ignore_ascii_case("_4k") {
-        &no_ext[..no_ext.len() - 3]
-    } else {
-        no_ext
-    };
+    let no_ext = strip_ascii_suffix_ignore_case(leaf, b".bik").unwrap_or(leaf);
+    let base_stem = strip_ascii_suffix_ignore_case(no_ext, b"_4k").unwrap_or(no_ext);
 
     let candidates = [
         format!("{base_stem}.bik"),
@@ -317,6 +610,54 @@ pub fn resolve_bink1_movie(install_root_or_movies: &Path, stem_or_name: &str) ->
             && is_bink1_file(&path)
         {
             return Some(path);
+        }
+    }
+    None
+}
+
+/// Resolves a Borderlands 2 movie stem inside `<install_root>/WillowGame/Movies/` (or DLC movie
+/// directories), accepting either Bink 1 (`BIK*`) or Bink 2 (`KB2*`, e.g. `VO_*_echo_Angel.bik`
+/// or `*_4K.bik`). Prefers exact/base stem over `_4K` fallback unless `_4K` was explicitly named.
+pub fn resolve_bink_movie(install_root_or_movies: &Path, stem_or_name: &str) -> Option<PathBuf> {
+    let trimmed = stem_or_name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let leaf = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    let no_ext = strip_ascii_suffix_ignore_case(leaf, b".bik").unwrap_or(leaf);
+    let base_stem = strip_ascii_suffix_ignore_case(no_ext, b"_4k").unwrap_or(no_ext);
+    let explicit_4k = no_ext.len() != base_stem.len();
+    let candidates = if explicit_4k {
+        [
+            format!("{no_ext}.bik"),
+            format!("{base_stem}.bik"),
+            format!("{base_stem}_4K.bik"),
+        ]
+    } else {
+        [
+            format!("{base_stem}.bik"),
+            format!("{no_ext}.bik"),
+            format!("{base_stem}_4K.bik"),
+        ]
+    };
+
+    let mut dirs = Vec::new();
+    if let Some(primary) = resolve_movies_dir(install_root_or_movies) {
+        dirs.push(primary);
+    }
+    for dir in resolve_all_movies_dirs(install_root_or_movies) {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    for movies_dir in dirs {
+        for candidate in &candidates {
+            if let Ok(Some(path)) = install::resolve_child(&movies_dir, candidate)
+                && path.is_file()
+                && (is_bink1_file(&path) || is_bink2_file(&path))
+            {
+                return Some(path);
+            }
         }
     }
     None
@@ -911,10 +1252,35 @@ fn video_reader_loop(
     }
 }
 
-/// Streaming Bink 1 (`.bik`) video player powered by a bounded external `ffmpeg` subprocess and
-/// native-FPS ring buffer, with optional stereo audio playback via `cpal`.
+#[derive(Debug, Clone)]
+enum BinkBackend {
+    Ffmpeg {
+        ffmpeg_path: PathBuf,
+    },
+    Bink2Bridge {
+        bridge_exe: PathBuf,
+        dll_path: PathBuf,
+        #[cfg_attr(windows, allow(dead_code))]
+        wine_exe: Option<PathBuf>,
+    },
+    /// Synthetic / custom `OWB2` subprocess emitter (used by integration tests to validate the
+    /// exact binary wire protocol, ring buffer, startup timeout, and process-safety `Child`
+    /// cleanup without requiring a local Borderlands 2 installation).
+    Owb2Subprocess {
+        program: PathBuf,
+        args: Vec<OsString>,
+        header_timeout: Duration,
+    },
+}
+
+/// Alias matching the streaming Bink video contract (`BinkStream::open` / `open_with_options`).
+pub type BinkStream = BinkVideoPlayer;
+
+/// Streaming Bink 1 (`BIK*` via `ffmpeg`) and Bink 2 (`KB2*` via `ow-bink2-bridge.exe` + installed
+/// `bink2w32.dll`) video player powered by a bounded native-FPS ring buffer, with optional stereo
+/// audio playback via `cpal` for Bink 1 streams.
 pub struct BinkVideoPlayer {
-    ffmpeg_path: PathBuf,
+    backend: BinkBackend,
     bik_path: PathBuf,
     header: Bink1Header,
     options: BinkVideoOptions,
@@ -932,17 +1298,179 @@ pub struct BinkVideoPlayer {
 }
 
 impl BinkVideoPlayer {
-    /// Opens a Bink 1 (`.bik`) file at `bik_path` using `ffmpeg` discovered on `PATH` (or
-    /// `OPENWILLOW_FFMPEG`). Returns `Err(BinkOpenError::Unavailable(_))` cleanly when `ffmpeg` is
-    /// missing, or `Err(BinkOpenError::UnsupportedBink2 { .. })` when given a Bink 2 (`KB2*`) file.
+    /// Opens a Bink 1 (`BIK*`) or Bink 2 (`KB2*`) `.bik` file at `bik_path`.
+    ///
+    /// - For Bink 1 (`BIK*`): uses `ffmpeg` discovered on `PATH` or `OPENWILLOW_FFMPEG`, returning
+    ///   `Err(BinkOpenError::Unavailable(_))` cleanly when `ffmpeg` is absent.
+    /// - For Bink 2 (`KB2*`): if both `ow-bink2-bridge.exe` (`OPENWILLOW_BINK2_BRIDGE` or local
+    ///   search paths) and the player's installed `<BL2>/Binaries/Win32/bink2w32.dll` exist (plus
+    ///   `wine` on non-Windows), spawns the 32-bit bridge, strictly validates the 28-byte `OWB2`
+    ///   wire header, and streams RGBA8 frames into the bounded ring buffer. Otherwise returns
+    ///   `Err(BinkOpenError::UnsupportedBink2 { .. })` cleanly so callers degrade gracefully.
     pub fn open(bik_path: &Path, options: BinkVideoOptions) -> Result<Self, BinkOpenError> {
-        let header = read_bink1_header(bik_path)?;
+        let mut file = File::open(bik_path)
+            .map_err(|e| BinkOpenError::Io(format!("{}: {e}", bik_path.display())))?;
+        let mut buf = [0u8; 44];
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| BinkOpenError::Io(format!("{}: {e}", bik_path.display())))?;
+
+        if n >= 4 && &buf[0..3] == b"KB2" {
+            let fourcc = [buf[0], buf[1], buf[2], buf[3]];
+            let header = parse_bink2_header(&buf[..n])?;
+            let Some(bridge_exe) = resolve_bink2_bridge_exe() else {
+                return Err(BinkOpenError::UnsupportedBink2 {
+                    fourcc,
+                    path: bik_path.to_path_buf(),
+                });
+            };
+            let Some(dll_path) = resolve_installed_bink2_dll(bik_path) else {
+                return Err(BinkOpenError::UnsupportedBink2 {
+                    fourcc,
+                    path: bik_path.to_path_buf(),
+                });
+            };
+            #[cfg(windows)]
+            let wine_exe: Option<PathBuf> = None;
+            #[cfg(not(windows))]
+            let wine_exe: Option<PathBuf> = match resolve_wine_executable() {
+                Some(w) => Some(w),
+                None => {
+                    return Err(BinkOpenError::UnsupportedBink2 {
+                        fourcc,
+                        path: bik_path.to_path_buf(),
+                    });
+                }
+            };
+            return Self::open_with_backend(
+                BinkBackend::Bink2Bridge {
+                    bridge_exe,
+                    dll_path,
+                    wine_exe,
+                },
+                bik_path.to_path_buf(),
+                header,
+                options,
+            );
+        }
+
+        let header = match parse_bink1_header(&buf[..n]) {
+            Err(BinkOpenError::UnsupportedBink2 { fourcc, .. }) => {
+                return Err(BinkOpenError::UnsupportedBink2 {
+                    fourcc,
+                    path: bik_path.to_path_buf(),
+                });
+            }
+            other => other?,
+        };
         let Some(ffmpeg_path) = find_ffmpeg_executable() else {
             return Err(BinkOpenError::Unavailable(
                 "ffmpeg executable not found on PATH or OPENWILLOW_FFMPEG".into(),
             ));
         };
-        Self::open_with_ffmpeg(ffmpeg_path, bik_path.to_path_buf(), header, options)
+        Self::open_with_backend(
+            BinkBackend::Ffmpeg { ffmpeg_path },
+            bik_path.to_path_buf(),
+            header,
+            options,
+        )
+    }
+
+    /// Alias for [`Self::open`] with explicit [`BinkVideoOptions`].
+    pub fn open_with_options(
+        bik_path: &Path,
+        options: BinkVideoOptions,
+    ) -> Result<Self, BinkOpenError> {
+        Self::open(bik_path, options)
+    }
+
+    /// Opens a Bink 2 (`KB2*`) `.bik` file with explicit `ow-bink2-bridge.exe` and `bink2w32.dll`
+    /// paths (bypassing auto-discovery; returns `Err(BinkOpenError::UnsupportedBink2 { .. })` on
+    /// non-Windows when `wine` is unavailable).
+    pub fn open_with_bink2_bridge(
+        bik_path: &Path,
+        bridge_exe: &Path,
+        dll_path: &Path,
+        options: BinkVideoOptions,
+    ) -> Result<Self, BinkOpenError> {
+        let header = read_bink2_header(bik_path)?;
+        if !bridge_exe.is_file() || !dll_path.is_file() {
+            return Err(BinkOpenError::UnsupportedBink2 {
+                fourcc: header.fourcc,
+                path: bik_path.to_path_buf(),
+            });
+        }
+        #[cfg(windows)]
+        let wine_exe: Option<PathBuf> = None;
+        #[cfg(not(windows))]
+        let wine_exe: Option<PathBuf> = match resolve_wine_executable() {
+            Some(w) => Some(w),
+            None => {
+                return Err(BinkOpenError::UnsupportedBink2 {
+                    fourcc: header.fourcc,
+                    path: bik_path.to_path_buf(),
+                });
+            }
+        };
+        Self::open_with_backend(
+            BinkBackend::Bink2Bridge {
+                bridge_exe: bridge_exe.to_path_buf(),
+                dll_path: dll_path.to_path_buf(),
+                wine_exe,
+            },
+            bik_path.to_path_buf(),
+            header,
+            options,
+        )
+    }
+
+    /// Spawns a custom subprocess speaking the 28-byte `OWB2` binary wire protocol + raw RGBA8
+    /// frames on stdout. Intended for synthetic integration testing of the wire header validation,
+    /// bounded ring buffer, and process-safety `Child` cleanup.
+    pub fn open_owb2_subprocess(
+        program: &Path,
+        args: &[OsString],
+        label_path: &Path,
+        options: BinkVideoOptions,
+    ) -> Result<Self, BinkOpenError> {
+        Self::open_owb2_subprocess_with_timeout(
+            program,
+            args,
+            label_path,
+            options,
+            BINK2_HEADER_READ_TIMEOUT,
+        )
+    }
+
+    /// Variant of [`Self::open_owb2_subprocess`] with an explicit startup header read timeout
+    /// (for deterministic timeout-and-reap testing without waiting 10 seconds).
+    pub fn open_owb2_subprocess_with_timeout(
+        program: &Path,
+        args: &[OsString],
+        label_path: &Path,
+        options: BinkVideoOptions,
+        header_timeout: Duration,
+    ) -> Result<Self, BinkOpenError> {
+        let placeholder_header = Bink1Header {
+            fourcc: OWB2_HEADER_MAGIC,
+            width: 1,
+            height: 1,
+            frame_count: 1,
+            fps_num: 30,
+            fps_den: 1,
+            fps: 30.0,
+            audio_tracks: None,
+        };
+        Self::open_with_backend(
+            BinkBackend::Owb2Subprocess {
+                program: program.to_path_buf(),
+                args: args.to_vec(),
+                header_timeout,
+            },
+            label_path.to_path_buf(),
+            placeholder_header,
+            options,
+        )
     }
 
     /// Resolves `stem` inside `<install_root>/WillowGame/Movies/` (preferring Bink 1 `.bik` over
@@ -962,14 +1490,23 @@ impl BinkVideoPlayer {
         Self::open(&bik_path, options)
     }
 
-    fn open_with_ffmpeg(
-        ffmpeg_path: PathBuf,
+    /// Returns `true` when this player is streaming frames through the 32-bit Bink 2 bridge (or
+    /// an `OWB2` subprocess) rather than `ffmpeg`.
+    pub const fn is_bink2_bridge(&self) -> bool {
+        matches!(
+            self.backend,
+            BinkBackend::Bink2Bridge { .. } | BinkBackend::Owb2Subprocess { .. }
+        )
+    }
+
+    fn open_with_backend(
+        backend: BinkBackend,
         bik_path: PathBuf,
         header: Bink1Header,
         options: BinkVideoOptions,
     ) -> Result<Self, BinkOpenError> {
         let mut player = Self {
-            ffmpeg_path,
+            backend,
             bik_path,
             header,
             options,
@@ -990,33 +1527,200 @@ impl BinkVideoPlayer {
     }
 
     fn start_subprocesses(&mut self, start_sec: f64) -> Result<(), BinkOpenError> {
-        let frame_bytes = self.header.frame_byte_len().ok_or_else(|| {
-            BinkOpenError::InvalidHeader("frame buffer size overflow".into())
-        })?;
+        let (mut child, mut stdout, ffmpeg_for_audio) = match &self.backend {
+            BinkBackend::Ffmpeg { ffmpeg_path } => {
+                let mut cmd = Command::new(ffmpeg_path);
+                configure_child_command(&mut cmd);
+                cmd.arg("-hide_banner").arg("-loglevel").arg("error");
+                if self.options.looping {
+                    cmd.arg("-stream_loop").arg("-1");
+                }
+                cmd.arg("-i").arg(&self.bik_path);
+                if start_sec.is_finite() && start_sec > 0.001 {
+                    cmd.arg("-ss").arg(ow_core::fmt::fmt_f(start_sec, 3));
+                }
+                cmd.args(["-an", "-f", "rawvideo", "-pix_fmt", "rgba", "-"]);
+                cmd.stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null());
 
-        let mut cmd = Command::new(&self.ffmpeg_path);
-        configure_child_command(&mut cmd);
-        cmd.arg("-hide_banner").arg("-loglevel").arg("error");
-        if self.options.looping {
-            cmd.arg("-stream_loop").arg("-1");
-        }
-        cmd.arg("-i").arg(&self.bik_path);
-        if start_sec.is_finite() && start_sec > 0.001 {
-            cmd.arg("-ss").arg(ow_core::fmt::fmt_f(start_sec, 3));
-        }
-        cmd.args(["-an", "-f", "rawvideo", "-pix_fmt", "rgba", "-"]);
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+                let mut child = cmd.spawn().map_err(|e| {
+                    BinkOpenError::SpawnFailed(format!("{}: {e}", ffmpeg_path.display()))
+                })?;
+                let Some(stdout) = child.stdout.take() else {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(BinkOpenError::SpawnFailed(
+                        "ffmpeg stdout pipe unavailable".into(),
+                    ));
+                };
+                (child, stdout, Some(ffmpeg_path.clone()))
+            }
+            BinkBackend::Bink2Bridge {
+                bridge_exe,
+                dll_path,
+                wine_exe,
+            } => {
+                let mut cmd = match wine_exe {
+                    Some(wine) => {
+                        let mut c = Command::new(wine);
+                        c.arg(bridge_exe);
+                        c
+                    }
+                    None => Command::new(bridge_exe),
+                };
+                configure_child_command(&mut cmd);
+                cmd.arg("--dll")
+                    .arg(dll_path)
+                    .arg("--movie")
+                    .arg(&self.bik_path);
+                if self.options.looping {
+                    cmd.arg("--loop");
+                }
+                if start_sec.is_finite() && start_sec > 0.001 {
+                    let start_frame = ((start_sec * self.header.fps).floor().max(0.0) as u32)
+                        .saturating_add(1)
+                        .clamp(1, self.header.frame_count.max(1));
+                    if start_frame > 1 {
+                        cmd.arg("--start-frame").arg(start_frame.to_string());
+                    }
+                }
+                cmd.stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null());
 
-        let mut child = cmd.spawn().map_err(|e| {
-            BinkOpenError::SpawnFailed(format!("{}: {e}", self.ffmpeg_path.display()))
-        })?;
-        let Some(stdout) = child.stdout.take() else {
+                let mut child = cmd.spawn().map_err(|e| {
+                    BinkOpenError::SpawnFailed(format!("{}: {e}", bridge_exe.display()))
+                })?;
+                let Some(stdout) = child.stdout.take() else {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(BinkOpenError::SpawnFailed(
+                        "bink2 bridge stdout pipe unavailable".into(),
+                    ));
+                };
+                (child, stdout, None)
+            }
+            BinkBackend::Owb2Subprocess { program, args, .. } => {
+                let mut cmd = Command::new(program);
+                configure_child_command(&mut cmd);
+                cmd.args(args);
+                cmd.stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null());
+
+                let mut child = cmd.spawn().map_err(|e| {
+                    BinkOpenError::SpawnFailed(format!("{}: {e}", program.display()))
+                })?;
+                let Some(stdout) = child.stdout.take() else {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(BinkOpenError::SpawnFailed(
+                        "OWB2 subprocess stdout pipe unavailable".into(),
+                    ));
+                };
+                (child, stdout, None)
+            }
+        };
+
+        if self.is_bink2_bridge() {
+            let header_timeout = match &self.backend {
+                BinkBackend::Owb2Subprocess { header_timeout, .. } => *header_timeout,
+                _ => BINK2_HEADER_READ_TIMEOUT,
+            };
+            let (tx, rx) = std::sync::mpsc::channel();
+            let hdr_thread = thread::Builder::new()
+                .name("ow-bink2-hdr".to_string())
+                .spawn(move || {
+                    let mut hdr_buf = [0u8; OWB2_HEADER_BYTES];
+                    let res = stdout.read_exact(&mut hdr_buf).map(|()| (hdr_buf, stdout));
+                    let _ = tx.send(res);
+                })
+                .map_err(|e| {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    BinkOpenError::SpawnFailed(format!(
+                        "failed to spawn OWB2 header reader thread: {e}"
+                    ))
+                })?;
+
+            let (hdr_buf, next_stdout) = match rx.recv_timeout(header_timeout) {
+                Ok(Ok(pair)) => {
+                    let _ = hdr_thread.join();
+                    pair
+                }
+                Ok(Err(e)) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = hdr_thread.join();
+                    return Err(BinkOpenError::InvalidHeader(format!(
+                        "failed to read {OWB2_HEADER_BYTES}-byte OWB2 stream header: {e}"
+                    )));
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    // Kill & reap our exact tracked Child first so its stdout pipe closes and
+                    // unblocks the helper thread immediately.
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = hdr_thread.join();
+                    return Err(BinkOpenError::SpawnFailed(format!(
+                        "timed out after {} ms waiting for {OWB2_HEADER_BYTES}-byte OWB2 stream header",
+                        header_timeout.as_millis()
+                    )));
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = hdr_thread.join();
+                    return Err(BinkOpenError::SpawnFailed(
+                        "OWB2 header reader thread disconnected".into(),
+                    ));
+                }
+            };
+            stdout = next_stdout;
+
+            let wire_header = match parse_owb2_stream_header(&hdr_buf) {
+                Ok(h) => h,
+                Err(err) => {
+                    drop(stdout);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(err);
+                }
+            };
+            if matches!(self.backend, BinkBackend::Bink2Bridge { .. })
+                && (wire_header.width.abs_diff(self.header.width) > MAX_BINK2_HEADER_DIM_DELTA
+                    || wire_header.height.abs_diff(self.header.height) > MAX_BINK2_HEADER_DIM_DELTA)
+            {
+                drop(stdout);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(BinkOpenError::InvalidHeader(format!(
+                    "OWB2 wire dimensions {}x{} disagree with KB2 container header {}x{}",
+                    wire_header.width,
+                    wire_header.height,
+                    self.header.width,
+                    self.header.height
+                )));
+            }
+            self.header = Bink1Header {
+                fourcc: self.header.fourcc,
+                width: wire_header.width,
+                height: wire_header.height,
+                frame_count: wire_header.frame_count,
+                fps_num: wire_header.fps_num,
+                fps_den: wire_header.fps_den,
+                fps: wire_header.fps,
+                audio_tracks: self.header.audio_tracks,
+            };
+        }
+
+        let Some(frame_bytes) = self.header.frame_byte_len() else {
+            drop(stdout);
             let _ = child.kill();
             let _ = child.wait();
-            return Err(BinkOpenError::SpawnFailed(
-                "ffmpeg stdout pipe unavailable".into(),
+            return Err(BinkOpenError::InvalidHeader(
+                "frame buffer size overflow".into(),
             ));
         };
 
@@ -1045,18 +1749,21 @@ impl BinkVideoPlayer {
             })?;
         self.video_reader = Some(reader);
 
-        // Start optional stereo audio stream if enabled and file does not explicitly declare 0 audio tracks.
-        let want_audio = self.options.enable_audio
-            && self.options.volume > 0.001
-            && self.header.audio_tracks != Some(0);
-        if want_audio {
-            self.audio = BinkAudioHandle::start(
-                &self.ffmpeg_path,
-                &self.bik_path,
-                self.options.looping,
-                start_sec,
-                self.options.volume,
-            );
+        // Start optional stereo audio stream for Bink 1 when enabled and file does not explicitly
+        // declare 0 audio tracks.
+        if let Some(ffmpeg_path) = ffmpeg_for_audio {
+            let want_audio = self.options.enable_audio
+                && self.options.volume > 0.001
+                && self.header.audio_tracks != Some(0);
+            if want_audio {
+                self.audio = BinkAudioHandle::start(
+                    &ffmpeg_path,
+                    &self.bik_path,
+                    self.options.looping,
+                    start_sec,
+                    self.options.volume,
+                );
+            }
         }
 
         Ok(())
