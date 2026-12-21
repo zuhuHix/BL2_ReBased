@@ -3147,6 +3147,7 @@ pub struct PlayAudioBridge {
     zone_music_loop_track: ZoneMusicTrack,
     npc_voice: NpcVoiceDirector,
     reload_scheduler: ReloadNotifyScheduler,
+    spatial_ambient: crate::audio::SpatialAmbientLoopManager,
 }
 
 impl PlayAudioBridge {
@@ -3211,6 +3212,7 @@ impl PlayAudioBridge {
             zone_music_loop_track: ZoneMusicTrack::None,
             npc_voice: NpcVoiceDirector::new(),
             reload_scheduler: ReloadNotifyScheduler::new(),
+            spatial_ambient: crate::audio::SpatialAmbientLoopManager::new(),
         };
         if sync_prewarm {
             bridge.prewarm_core_cues();
@@ -4585,6 +4587,40 @@ impl PlayAudioBridge {
     /// Mutable access to the underlying [`AudioEngine`] (for master gain control or custom event triggers).
     pub fn engine_mut(&mut self) -> &mut AudioEngine {
         &mut self.engine
+    }
+
+    /// Real-time normalized RMS level (`0.0..=1.0`) of the [`crate::audio::VoiceOverBus`] over
+    /// the most recently mixed audio block (**UNVERIFIED** host metering).
+    pub fn voice_over_rms(&self) -> f32 {
+        self.engine.voice_over_rms()
+    }
+
+    /// Replaces the map's 3D `AkAmbientSound` placements managed by [`crate::audio::SpatialAmbientLoopManager`].
+    pub fn set_ambient_sound_placements(
+        &mut self,
+        placements: Vec<ow_assets::scene::AmbientSoundPlacement>,
+    ) {
+        self.spatial_ambient.stop_all(&mut self.engine);
+        self.spatial_ambient.set_placements(placements);
+    }
+
+    /// Updates nearest 6–8 3D spatial `AkAmbientSound` loops around `listener` with smooth fades.
+    pub fn update_spatial_ambient_loops(
+        &mut self,
+        listener: &SpatialAudioListener,
+        dt_sec: f32,
+    ) -> usize {
+        self.spatial_ambient.update(listener, &mut self.engine, dt_sec)
+    }
+
+    /// Stops all active 3D spatial ambient loops cleanly.
+    pub fn stop_spatial_ambient_loops(&mut self) {
+        self.spatial_ambient.stop_all(&mut self.engine);
+    }
+
+    /// Read-only access to the bounded 3D spatial ambient emitter manager.
+    pub fn spatial_ambient_manager(&self) -> &crate::audio::SpatialAmbientLoopManager {
+        &self.spatial_ambient
     }
 }
 

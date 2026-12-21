@@ -150,6 +150,12 @@ pub trait AdapterDrawer: Drawer {
     /// Scaleform stages (e.g. `UI_Lobby_LoadCharacter.LoadCharacter`) without creating a duplicate
     /// instance or calling `request_adapter`. Defaults to a no-op.
     fn configure_wgpu_context(&mut self, _instance: wgpu::Instance, _adapter: wgpu::Adapter) {}
+    /// Optional live presentation settings `(vsync, fps_cap)` requested by the drawer (e.g. from
+    /// `Options -> Video` in `PlayDrawer`), applied dynamically to the swapchain & frame pacer
+    /// without restarting. Defaults to `None` (keep CLI defaults).
+    fn desired_presentation_settings(&self) -> Option<(bool, Option<u32>)> {
+        None
+    }
 }
 
 struct PlainDrawer(Box<dyn Drawer>);
@@ -977,6 +983,8 @@ struct App<S> {
     last_present: Option<Instant>,
     /// The last frame could not be drawn: wait [`SKIP_WAIT`] before the next try.
     backing_off: bool,
+    /// Optional live frame-rate cap (`None` = uncapped; updated dynamically from `Options -> Video`).
+    fps_cap: Option<u32>,
     /// Set by the first [`App::stop`]; the outcome it recorded is final.
     stopped: bool,
     /// Frames in a row not presented since the simulation said finished.
@@ -1005,6 +1013,7 @@ impl<S: Simulation> App<S> {
             first_present: None,
             last_present: None,
             backing_off: false,
+            fps_cap: None,
             stopped: false,
             skips_since_finished: 0,
             report: RunReport {
@@ -1044,6 +1053,7 @@ impl<S: Simulation> App<S> {
             first_present: None,
             last_present: None,
             backing_off: false,
+            fps_cap: None,
             stopped: false,
             skips_since_finished: 0,
             report: RunReport {
@@ -1498,6 +1508,22 @@ impl<S: Simulation> App<S> {
         if let Some(drawer) = self.drawer.as_mut() {
             drawer.snapshot(&snapshot);
         }
+        // Apply live VSync and FPS cap updates requested by `Options -> Video` without restarting.
+        if let Some((want_vsync, want_fps_cap)) = self
+            .drawer
+            .as_ref()
+            .and_then(|d| d.desired_presentation_settings())
+        {
+            self.fps_cap = want_fps_cap.filter(|&fps| fps > 0);
+            if want_vsync != self.options.vsync {
+                self.options.vsync = want_vsync;
+                if let Some(gpu) = self.gpu.as_mut()
+                    && gpu.set_vsync(want_vsync)
+                {
+                    self.report.present_mode = Some(format!("{:?}", gpu.present_mode()));
+                }
+            }
+        }
         let Some(gpu) = self.gpu.as_mut() else { return };
         let rendered = match self.drawer.as_mut() {
             Some(drawer) => gpu.render_with(&mut |device, queue, encoder, view, size| {
@@ -1714,21 +1740,51 @@ impl<S: Simulation> ApplicationHandler for App<S> {
             self.backing_off = false;
         }
         // Poll immediately when uncapped (`--no-vsync`) and presenting so Windows never sleeps on
-        // low-priority `WM_PAINT` wakeups; otherwise wake for backoff retries and any `--frames` deadline.
-        let flow = select_control_flow_with_loading(
-            self.options.vsync,
-            self.backing_off,
-            loading_ready,
-            Instant::now(),
-            self.deadline,
-        );
+        // low-priority `WM_PAINT` wakeups; otherwise wake for backoff retries, FPS cap pacing, and
+        // any `--frames` deadline.
+        let now = Instant::now();
+        let cap_wake = if !self.backing_off && !loading_ready && self.loading.is_none() {
+            compute_fps_cap_wait_until(self.fps_cap, self.last_present, now)
+        } else {
+            None
+        };
+        let flow = if let Some(target_wake) = cap_wake {
+            let clamped = self
+                .deadline
+                .map_or(target_wake, |dl| target_wake.min(dl));
+            ControlFlow::WaitUntil(clamped)
+        } else {
+            select_control_flow_with_loading(
+                self.options.vsync,
+                self.backing_off,
+                loading_ready,
+                now,
+                self.deadline,
+            )
+        };
         event_loop.set_control_flow(flow);
-        if !self.backing_off || loading_ready {
+        if cap_wake.is_none() && (!self.backing_off || loading_ready) {
             if let Some(window) = &self.window {
                 window.request_redraw();
             }
         }
     }
+}
+
+/// Computes the next frame wakeup `Instant` when a live FPS cap (`Some(fps)`) is active and the
+/// minimum frame interval `1 / fps` has not yet elapsed since `last_present` (**UNVERIFIED**).
+/// Returns `None` when uncapped (`None`), `fps == 0`, no frame has presented yet, or the target
+/// time is already reached.
+pub fn compute_fps_cap_wait_until(
+    fps_cap: Option<u32>,
+    last_present: Option<Instant>,
+    now: Instant,
+) -> Option<Instant> {
+    let fps = fps_cap.filter(|&f| f > 0)?;
+    let last = last_present?;
+    let interval = Duration::from_secs_f64(1.0 / f64::from(fps));
+    let target = last.checked_add(interval)?;
+    (target > now).then_some(target)
 }
 
 #[cfg(test)]

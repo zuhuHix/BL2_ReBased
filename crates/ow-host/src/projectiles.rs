@@ -422,6 +422,51 @@ pub fn generate_faceted_boulder_mesh(radius_uu: f32, seed: u64) -> BoulderMeshGe
     }
 }
 
+/// Computes the column-major 4x4 world matrix for a tumbling 3D boulder [`ThrownRockVisualSample`]
+/// centered at `sample.pos`, scaled by `sample.radius_uu` (clamped `[4.0, 256.0]`), and rotated by
+/// `sample.tumble_angles_rad` (`[rx, ry, rz]`). Returns `None` if any coordinate is non-finite
+/// (**UNVERIFIED** host rendering helper).
+pub fn boulder_world_matrix(sample: &ThrownRockVisualSample) -> Option<[[f32; 4]; 4]> {
+    if !sample.pos.iter().all(|v| v.is_finite())
+        || !sample.tumble_angles_rad.iter().all(|v| v.is_finite())
+        || !(sample.radius_uu.is_finite() && sample.radius_uu > 0.0)
+    {
+        return None;
+    }
+    let s = f64::from(sample.radius_uu.clamp(4.0, 256.0));
+    let (sx, cx) = (
+        sin_f64(f64::from(sample.tumble_angles_rad[0])),
+        cos_f64(f64::from(sample.tumble_angles_rad[0])),
+    );
+    let (sy, cy) = (
+        sin_f64(f64::from(sample.tumble_angles_rad[1])),
+        cos_f64(f64::from(sample.tumble_angles_rad[1])),
+    );
+    let (sz, cz) = (
+        sin_f64(f64::from(sample.tumble_angles_rad[2])),
+        cos_f64(f64::from(sample.tumble_angles_rad[2])),
+    );
+    // R = Rz * Ry * Rx, columns scaled by `s`.
+    let r00 = cz * cy * s;
+    let r10 = sz * cy * s;
+    let r20 = -sy * s;
+
+    let r01 = (cz * sy * sx - sz * cx) * s;
+    let r11 = (sz * sy * sx + cz * cx) * s;
+    let r21 = cy * sx * s;
+
+    let r02 = (cz * sy * cx + sz * sx) * s;
+    let r12 = (sz * sy * cx - cz * sx) * s;
+    let r22 = cy * cx * s;
+
+    Some([
+        [r00 as f32, r10 as f32, r20 as f32, 0.0],
+        [r01 as f32, r11 as f32, r21 as f32, 0.0],
+        [r02 as f32, r12 as f32, r22 as f32, 0.0],
+        [sample.pos[0] as f32, sample.pos[1] as f32, sample.pos[2] as f32, 1.0],
+    ])
+}
+
 /// Visual rendering archetype derived from a live [`ActiveProjectile`] so `vfx.rs` / `play/drawer.rs`
 /// can render distinct glowing projectile cores, exhaust ribbons, and smoke/elemental trails for
 /// Torgue gyrojets, rockets, thrown Tediore guns, E-Tech/elemental plasma bolts, and normal bullets

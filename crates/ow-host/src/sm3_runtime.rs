@@ -5822,14 +5822,14 @@ impl Sm3SkinnedRuntime {
     /// AdditiveSun) onto `pass`. Returns `true` if drawn via SM3, or `false` if the caller should
     /// fall back to Wave 8's skinned pipeline.
     #[allow(clippy::too_many_arguments)]
-    pub fn draw_section<'pass>(
-        &'pass self,
-        pass: &mut wgpu::RenderPass<'pass>,
+    pub fn draw_section(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
         section_index: usize,
-        globals_group: &'pass wgpu::BindGroup,
-        skinned_vertices: wgpu::BufferSlice<'pass>,
-        uv_vertices: wgpu::BufferSlice<'pass>,
-        indices: wgpu::BufferSlice<'pass>,
+        globals_group: &wgpu::BindGroup,
+        skinned_vertices: wgpu::BufferSlice<'_>,
+        uv_vertices: wgpu::BufferSlice<'_>,
+        indices: wgpu::BufferSlice<'_>,
         index_range: std::ops::Range<u32>,
         sun_active: bool,
     ) -> bool {

@@ -422,10 +422,14 @@ pub use combat::{
 #[allow(unused_imports)]
 use combat::*;
 pub use drawer::{
-    PlayDrawer, angel_vog_live_overrides_from_params, collect_cooked_tfc_source_stamps,
-    companion_camera_telemetry_path, live_render_overrides_from_params,
-    mission_tracker_unlocked_for_hud, post_process_live_overrides_from_params,
-    render_projectile_visual_frame,
+    AsyncWeaponVisualWorker, Dynamic3dPropRenderer, PlayDrawer, RenderFrameInterpolator,
+    WorldSkeletalPropLayer, angel_vog_live_overrides_from_params,
+    classify_impact_surface_and_decal, collect_cooked_tfc_source_stamps,
+    companion_camera_telemetry_path, deduplicate_world_skeletal_placements,
+    is_excluded_world_skeletal_prop, is_rotating_fan_name, live_render_overrides_from_params,
+    load_world_map_extras_cpu, mission_tracker_unlocked_for_hud,
+    post_process_live_overrides_from_params, render_projectile_visual_frame,
+    render_projectile_visual_frame_with_surface,
 };
 #[allow(unused_imports)]
 use drawer::*;
@@ -11429,7 +11433,35 @@ impl Simulation for PlayWorld {
                 self.melee_latched = false;
                 self.interact_held = false;
                 if self.pause_options_open {
-                    if ui_cancel || actions.pause_toggle {
+                    if let Some(hover_idx) =
+                        self.action_bridge.as_ref().and_then(ActionBridge::take_front_end_hover)
+                        && hover_idx < self.pause_options_menu.row_count()
+                    {
+                        self.pause_options_menu.selected = hover_idx;
+                    }
+                    let mouse_opts_actions = self
+                        .action_bridge
+                        .as_ref()
+                        .map(take_front_end_options_actions)
+                        .unwrap_or_default();
+                    let mut closed_by_click = false;
+                    for act in mouse_opts_actions {
+                        match act {
+                            OptionsMenuAction::SwitchedCategory(cat) => {
+                                self.pause_options_menu.set_category(cat);
+                            }
+                            OptionsMenuAction::OptionsChanged(changed) => {
+                                self.apply_user_options(changed);
+                            }
+                            OptionsMenuAction::Back => {
+                                self.close_pause_options();
+                                closed_by_click = true;
+                            }
+                        }
+                    }
+                    if closed_by_click {
+                        // Already closed via mouse click on BACK.
+                    } else if ui_cancel || actions.pause_toggle {
                         self.close_pause_options();
                     } else {
                         if ui_tab_toggle || ui_sort != 0 {

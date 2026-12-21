@@ -654,6 +654,25 @@ impl Gpu {
         self.config.present_mode
     }
 
+    /// Updates the swapchain VSync presentation mode live (`AutoVsync` vs `AutoNoVsync`) without
+    /// restarting the host. Reconfigures the surface immediately when drawable and returns `true`
+    /// if the present mode changed.
+    pub fn set_vsync(&mut self, vsync: bool) -> bool {
+        let desired = if vsync {
+            wgpu::PresentMode::AutoVsync
+        } else {
+            wgpu::PresentMode::AutoNoVsync
+        };
+        if self.config.present_mode == desired {
+            return false;
+        }
+        self.config.present_mode = desired;
+        if self.drawable {
+            self.surface.configure(&self.device, &self.config);
+        }
+        true
+    }
+
     /// Reconfigures the surface for a new drawable size; a zero size pauses drawing until the next non-zero one.
     pub fn resize(&mut self, width: u32, height: u32) {
         self.drawable = width > 0 && height > 0;

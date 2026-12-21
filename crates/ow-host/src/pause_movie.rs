@@ -1283,6 +1283,93 @@ fn format_volume_percent_value(vol: f32, default: f32) -> String {
     format!("{pct}%")
 }
 
+/// Frame rate cap preset configurable live in `Options -> Video` and persisted in
+/// `local/config/options.cfg` (**UNVERIFIED** host presentation setting).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum FpsCapPreset {
+    #[default]
+    Uncapped,
+    Fps60,
+    Fps120,
+    Fps144,
+    Fps240,
+    Fps360,
+}
+
+impl FpsCapPreset {
+    pub const ALL: [Self; 6] = [
+        Self::Uncapped,
+        Self::Fps60,
+        Self::Fps120,
+        Self::Fps144,
+        Self::Fps240,
+        Self::Fps360,
+    ];
+
+    /// Target frame rate cap in FPS, or `None` when uncapped.
+    pub const fn as_fps(self) -> Option<u32> {
+        match self {
+            Self::Uncapped => None,
+            Self::Fps60 => Some(60),
+            Self::Fps120 => Some(120),
+            Self::Fps144 => Some(144),
+            Self::Fps240 => Some(240),
+            Self::Fps360 => Some(360),
+        }
+    }
+
+    /// Uppercase UI label for the Video options row.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Uncapped => "UNCAPPED",
+            Self::Fps60 => "60 FPS",
+            Self::Fps120 => "120 FPS",
+            Self::Fps144 => "144 FPS",
+            Self::Fps240 => "240 FPS",
+            Self::Fps360 => "360 FPS",
+        }
+    }
+
+    /// Plain numeric token serialized into `options.cfg` (`0` = uncapped).
+    pub const fn config_value(self) -> u32 {
+        match self.as_fps() {
+            Some(fps) => fps,
+            None => 0,
+        }
+    }
+
+    /// Parses a numeric FPS cap (snapping to the closest supported preset; `0` = uncapped).
+    pub const fn from_u32(v: u32) -> Self {
+        match v {
+            0 => Self::Uncapped,
+            1..=90 => Self::Fps60,
+            91..=132 => Self::Fps120,
+            133..=192 => Self::Fps144,
+            193..=300 => Self::Fps240,
+            _ => Self::Fps360,
+        }
+    }
+
+    /// Parses a config value token (`"uncapped"`, `"unlimited"`, `"0"`, `"60"`, `"120"`, `"144"`,
+    /// `"240"`, `"360"`).
+    pub fn parse_config_str(raw: &str) -> Option<Self> {
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower == "uncapped" || lower == "unlimited" || lower == "off" || lower == "none" {
+            return Some(Self::Uncapped);
+        }
+        let cleaned = lower.trim_end_matches("fps").trim();
+        let num = cleaned.parse::<u32>().ok()?;
+        Some(Self::from_u32(num))
+    }
+
+    /// Cycles cleanly through [`Self::ALL`] with wraparound.
+    pub fn cycle(self, delta: i32) -> Self {
+        let cur = Self::ALL.iter().position(|p| *p == self).unwrap_or(0);
+        let next = wrap_menu_index(cur, Self::ALL.len(), delta);
+        Self::ALL[next]
+    }
+}
+
 /// Live-adjustable host user options persisted as plain `key=value` lines in
 /// `local/config/options.cfg` (**UNVERIFIED** defaults, ranges, and persistence schema;
 /// AI-assisted (Antigravity / Gemini 4 Neon), Lanes WD-2 & P5-04).
@@ -1300,6 +1387,8 @@ pub struct HostUserOptions {
     pub toggle_ads: bool,
     /// Vertical sync presentation mode (default `true`, `UNVERIFIED`).
     pub vsync: bool,
+    /// Live frame-rate cap preset (`Uncapped` / `60` / `120` / `144` / `240` / `360`; `UNVERIFIED`).
+    pub fps_cap: FpsCapPreset,
     /// Master audio mixer gain (`0.0..=1.0`, step `0.05`, default `0.85`, `UNVERIFIED`).
     pub master_volume: f32,
     /// Sound effects mixer gain (`0.0..=1.0`, step `0.05`, default `0.85`, `UNVERIFIED`).
@@ -1324,6 +1413,7 @@ impl Default for HostUserOptions {
             toggle_crouch: false,
             toggle_ads: false,
             vsync: true,
+            fps_cap: FpsCapPreset::Uncapped,
             master_volume: HOST_OPTION_MASTER_VOLUME_DEFAULT,
             sfx_volume: HOST_OPTION_SFX_VOLUME_DEFAULT,
             music_volume: HOST_OPTION_MUSIC_VOLUME_DEFAULT,
@@ -1362,6 +1452,7 @@ impl HostUserOptions {
             toggle_crouch: self.toggle_crouch,
             toggle_ads: self.toggle_ads,
             vsync: self.vsync,
+            fps_cap: self.fps_cap,
             master_volume: sanitize_host_option_f32(
                 self.master_volume,
                 HOST_OPTION_VOLUME_MIN,
@@ -1409,6 +1500,7 @@ impl HostUserOptions {
              toggle_crouch={}\n\
              toggle_ads={}\n\
              vsync={}\n\
+             fps_cap={}\n\
              master_volume={master:?}\n\
              sfx_volume={sfx:?}\n\
              music_volume={music:?}\n\
@@ -1419,6 +1511,7 @@ impl HostUserOptions {
             s.toggle_crouch,
             s.toggle_ads,
             s.vsync,
+            s.fps_cap.config_value(),
             s.subtitles_enabled,
             s.fast_warp_respawn,
         )
@@ -1491,6 +1584,11 @@ impl HostUserOptions {
                 "vsync" => {
                     if let Some(b) = parse_ini_bool(val_no_comment) {
                         out.vsync = b;
+                    }
+                }
+                "fps_cap" | "framerate_cap" | "max_fps" => {
+                    if let Some(cap) = FpsCapPreset::parse_config_str(val_no_comment) {
+                        out.fps_cap = cap;
                     }
                 }
                 "master_volume" => {
@@ -1687,6 +1785,14 @@ impl HostUserOptions {
     pub fn toggle_vsync(&mut self) -> bool {
         self.vsync = !self.vsync;
         true
+    }
+
+    /// Cycles [`Self::fps_cap`] by `delta` (`Uncapped -> 60 -> 120 -> 144 -> 240 -> 360`) and
+    /// returns `true` when changed.
+    pub fn cycle_fps_cap(&mut self, delta: i32) -> bool {
+        let before = self.fps_cap;
+        self.fps_cap = self.fps_cap.cycle(delta);
+        self.fps_cap != before
     }
 
     /// Steps [`Self::master_volume`] by `delta_steps * 0.05` within `[0.0, 1.0]` (**UNVERIFIED**).
@@ -1990,6 +2096,7 @@ pub enum OptionsRow {
     ToggleCrouch,
     ToggleAds,
     Vsync,
+    FpsCap,
     FastWarpRespawn,
     ResetDefaults,
     MasterVolume,
@@ -2030,6 +2137,7 @@ impl OptionsRow {
             Self::ToggleCrouch => "Toggle crouch on press instead of holding Ctrl",
             Self::ToggleAds => "Toggle Aim Down Sights on click instead of holding RMB",
             Self::Vsync => "Synchronize presentation with monitor refresh rate",
+            Self::FpsCap => "Limit maximum frame rate (Uncapped, 60, 120, 144, 240, or 360 FPS)",
             Self::FastWarpRespawn => "Shorten respawn and Fast Travel tunnel timing (host QOL)",
             Self::ResetDefaults => "Restore all Gameplay, Video, Audio, and Input defaults",
             Self::MasterVolume => "Overall master audio volume (0% to 100%)",
@@ -2123,6 +2231,7 @@ impl OptionsMenuState {
                 OptionsRow::CategoryTab,
                 OptionsRow::Fov,
                 OptionsRow::Vsync,
+                OptionsRow::FpsCap,
                 OptionsRow::ResetDefaults,
                 OptionsRow::Back,
             ],
@@ -2155,7 +2264,7 @@ impl OptionsMenuState {
     pub const fn row_count_for_category(category: OptionsCategory) -> usize {
         match category {
             OptionsCategory::Gameplay => 7,
-            OptionsCategory::Video => 5,
+            OptionsCategory::Video => 6,
             OptionsCategory::Audio => 7,
             OptionsCategory::KeyboardMouse => DEFAULT_KEYBIND_TABLE.len() + 6,
         }
@@ -2216,6 +2325,7 @@ impl OptionsMenuState {
             OptionsRow::ToggleCrouch => format!("TOGGLE CROUCH: {}", on_off(o.toggle_crouch)),
             OptionsRow::ToggleAds => format!("TOGGLE ADS: {}", on_off(o.toggle_ads)),
             OptionsRow::Vsync => format!("VSYNC: {}", on_off(o.vsync)),
+            OptionsRow::FpsCap => format!("FPS CAP: < {} >", o.fps_cap.label()),
             OptionsRow::FastWarpRespawn => {
                 format!("FAST WARP RESPAWN: {}", on_off(o.fast_warp_respawn))
             }
@@ -2312,10 +2422,10 @@ impl OptionsMenuState {
                 if o.toggle_ads { "TOGGLE" } else { "HOLD" },
             ),
             OptionsCategory::Gameplay | OptionsCategory::Video => format!(
-                "FOV {}  |  VSYNC {}  |  CROUCH {}",
+                "FOV {}  |  VSYNC {}  |  FPS {}",
                 format_fov_value(o.fov_deg),
                 if o.vsync { "ON" } else { "OFF" },
-                if o.toggle_crouch { "TOGGLE" } else { "HOLD" },
+                o.fps_cap.label(),
             ),
         };
         let line2 = self.selected_subtitle().to_string();
@@ -2401,6 +2511,10 @@ impl OptionsMenuState {
                 let changed = self.options.toggle_vsync();
                 self.record_option_mutation(changed)
             }
+            OptionsRow::FpsCap => {
+                let changed = self.options.cycle_fps_cap(delta);
+                self.record_option_mutation(changed)
+            }
             OptionsRow::FastWarpRespawn => {
                 let changed = self.options.toggle_fast_warp_respawn();
                 self.record_option_mutation(changed)
@@ -2441,6 +2555,7 @@ impl OptionsMenuState {
             | OptionsRow::ToggleCrouch
             | OptionsRow::ToggleAds
             | OptionsRow::Vsync
+            | OptionsRow::FpsCap
             | OptionsRow::FastWarpRespawn
             | OptionsRow::MasterVolume
             | OptionsRow::SfxVolume
@@ -4805,6 +4920,7 @@ fn hash_host_user_options(h: &mut u64, opts: &HostUserOptions) {
     fnv_mix(h, &s.sfx_volume.to_bits().to_le_bytes());
     fnv_mix(h, &s.music_volume.to_bits().to_le_bytes());
     fnv_mix(h, &s.voice_volume.to_bits().to_le_bytes());
+    fnv_mix(h, &s.fps_cap.config_value().to_le_bytes());
 }
 
 fn hash_options_menu_state(h: &mut u64, menu: &OptionsMenuState) {
@@ -11211,6 +11327,7 @@ mod tests {
             toggle_crouch: true,
             toggle_ads: true,
             vsync: false,
+            fps_cap: FpsCapPreset::Fps144,
             master_volume: 0.65,
             sfx_volume: 0.55,
             music_volume: 0.35,
