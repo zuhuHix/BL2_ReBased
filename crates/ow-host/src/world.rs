@@ -3451,6 +3451,29 @@ pub fn apply_kismet_collision_toggles(
     applied
 }
 
+/// Drains this frame's [`kismet_runtime::KismetFrameOutputs`] (including `visibility_overrides`,
+/// `attachment_cmds`, `switch_cmds`, `cinematic_mode`, and `input_locked`) from `vm`.
+pub fn take_kismet_frame_outputs(vm: &Vm) -> kismet_runtime::KismetFrameOutputs {
+    kismet_runtime::take_frame_outputs(vm)
+}
+
+/// Resolves Kismet/Matinee `(actor_path, visible)` overrides onto concrete [`ow_assets::scene::ExportKey`]
+/// placements in `scene` (including initially-hidden `Engine.InterpActor` placements such as
+/// `Glacial_P`'s `InterpActor_30` planted shovel), preserving the latest visibility per key in
+/// deterministic order (**UNVERIFIED**).
+pub fn resolve_visibility_overrides_to_scene_keys(
+    scene: &ow_assets::scene::Scene,
+    overrides: &[(String, bool)],
+) -> Vec<(ow_assets::scene::ExportKey, bool)> {
+    let mut latest: ow_core::DetMap<ow_assets::scene::ExportKey, bool> = ow_core::DetMap::new();
+    for (actor_path, visible) in overrides {
+        for (key, _) in scene.find_placements_for_actor(actor_path) {
+            latest.insert(key, *visible);
+        }
+    }
+    latest.into_iter().collect()
+}
+
 pub mod kismet_runtime;
 pub mod matinee;
 pub mod maya_preload;

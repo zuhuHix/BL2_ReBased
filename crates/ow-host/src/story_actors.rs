@@ -26,9 +26,9 @@ use std::sync::{Arc, mpsc};
 use ow_assets::animation::BoundClip;
 use ow_assets::skeletal::{Influence, SkinSection, SkinVertex, SkeletalMesh};
 use ow_assets::story_cast::{
-    LoadedStoryActorAsset, StoryActorArchetype, StoryAnimRole, StoryCreatureMaterialColors,
-    StoryHeldPropAsset, StoryHeldPropKind, align_root_track_to_bind_convention,
-    load_story_cast_for_map,
+    LoadedStoryActorAsset, StoryActorArchetype, StoryAnimNotifyAkEvent, StoryAnimRole,
+    StoryCreatureMaterialColors, StoryHeldPropAsset, StoryHeldPropKind,
+    align_root_track_to_bind_convention, load_story_cast_for_map,
 };
 use ow_assets::texture::{GpuTexture, read_texture};
 use ow_core::DetMap;
@@ -47,6 +47,8 @@ use crate::anim::math::{
 };
 use crate::anim::pose::{Local, Pose, Skeleton, Wrap};
 use crate::anim::skin::skin_matrices;
+use crate::anim::tree::data::{LookAtAxis, SkelControlLookAtSpec};
+use crate::anim::tree::eval::apply_skel_control_look_at;
 use crate::early_campaign::{
     CookedAnchorPose, CookedSanctuaryAnchors, SANCTUARY_AMBIENT_PATROL_SPEED_UU_PER_SEC,
 };
@@ -1081,6 +1083,29 @@ impl StoryCombatAnimRole {
     }
 }
 
+/// Maximum pending edge-triggered `AnimNotify_AkEvent` foley/audio events retained between drains
+/// (host guard, **UNVERIFIED**).
+pub const MAX_PENDING_ANIM_NOTIFY_AUDIO_EVENTS: usize = 256;
+
+/// Maximum upward/downward pitch tilt (degrees) for Claptrap's `Bone_Body` / `Bone_Lens` look-at
+/// when looking up at the player's eyes from his `60 uu` eye height (**UNVERIFIED** host polish).
+pub const CLAPTRAP_LOOK_AT_MAX_PITCH_DEG: f32 = 18.0;
+
+/// Claptrap's cooked eye height above feet (`EyeHeight = 60 uu`) used as the vertical origin for
+/// Claptrap's upward/downward look-at pitch (**UNVERIFIED** host calibration).
+const CLAPTRAP_EYE_HEIGHT_UU: f64 = 60.0;
+
+/// Edge-triggered cooked `AnimNotify_AkEvent` foley/audio trigger emitted by [`StoryActorLayer`]
+/// when an actor's clip playback crosses a notify timestamp (**UNVERIFIED** in the running game).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnimNotifyAudioEvent {
+    pub actor_id: String,
+    pub event_name: String,
+    pub position_uu: [f32; 3],
+    pub bone_name: Option<String>,
+    pub notify_time_sec: f32,
+}
+
 /// Optional per-actor pose/clock/prop overrides applied inside [`StoryActorLayer`] without breaking
 /// [`StoryActorDrawInstance`] struct literals in sibling modules (**UNVERIFIED**).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -1146,6 +1171,18 @@ impl StoryActorPose {
                 held_prop: self.held_prop,
             },
         );
+    }
+
+    /// Applies this pose's overrides AND an optional world-space `look_at_target_uu` onto `layer`
+    /// (additive companion to [`Self::apply_overrides_to_layer`] preserving struct-literal
+    /// backwards compatibility).
+    pub fn apply_overrides_to_layer_with_look_at(
+        &self,
+        layer: &mut StoryActorLayer,
+        look_at_target_uu: Option<[f32; 3]>,
+    ) {
+        self.apply_overrides_to_layer(layer);
+        layer.set_actor_look_at_target(self.id.clone(), look_at_target_uu);
     }
 }
 
@@ -2167,6 +2204,238 @@ pub fn apply_wheel_spin_to_pose(
     true
 }
 
+/// Applies a clamped upward/downward look-at pitch `pitch_rad` (positive = tilt forward `+X` axis
+/// UPWARD toward `+Z`) onto `bone_idx` around model-space `+Y` (actor right axis), verifying sign
+/// directly against model `+X` so positive pitch always tilts upward (**UNVERIFIED** host polish).
+pub fn apply_claptrap_look_pitch_to_bone(
+    skeleton: &Skeleton,
+    bone_idx: usize,
+    locals: &mut [Local],
+    pitch_rad: f64,
+) -> bool {
+    let n = skeleton.bone_count();
+    let max_rad = f64::from(CLAPTRAP_LOOK_AT_MAX_PITCH_DEG).to_radians();
+    if bone_idx >= n
+        || locals.len() != n
+        || !pitch_rad.is_finite()
+        || pitch_rad.abs() <= 1e-6
+    {
+        return false;
+    }
+    let clamped_pitch = pitch_rad.clamp(-max_rad, max_rad);
+    let mut ancestors: Vec<usize> = Vec::new();
+    let mut cur = skeleton.parents[bone_idx];
+    while let Some(p) = cur {
+        if p >= n || ancestors.len() >= n {
+            return false;
+        }
+        ancestors.push(p);
+        cur = skeleton.parents[p];
+    }
+    ancestors.reverse();
+
+    let mut parent_model = Affine::IDENTITY;
+    for a in ancestors {
+        let Some(local_aff) = anim_affine(locals[a].rotation, locals[a].translation) else {
+            return false;
+        };
+        parent_model = local_aff.then(&parent_model);
+    }
+    let Some(base_local_aff) = anim_affine(locals[bone_idx].rotation, locals[bone_idx].translation)
+    else {
+        return false;
+    };
+    let base_bone_model = base_local_aff.then(&parent_model);
+    // Express model-space `+Y = [0, 1, 0]` inside the parent's local frame (`[0, 1, 0] * R_parent^T`).
+    let axis_raw = [
+        parent_model.rows[0][1],
+        parent_model.rows[1][1],
+        parent_model.rows[2][1],
+    ];
+    let axis_len = sqrt_f64(
+        axis_raw[0] * axis_raw[0] + axis_raw[1] * axis_raw[1] + axis_raw[2] * axis_raw[2],
+    );
+    if !axis_len.is_finite() || axis_len <= 1e-8 {
+        return false;
+    }
+    let inv = 1.0 / axis_len;
+    let axis = [axis_raw[0] * inv, axis_raw[1] * inv, axis_raw[2] * inv];
+    let half = clamped_pitch.abs() * 0.5;
+    let s = sin_f64(half);
+    let c = cos_f64(half);
+    let q_pos = [axis[0] * s, axis[1] * s, axis[2] * s, c];
+    let q_neg = [-axis[0] * s, -axis[1] * s, -axis[2] * s, c];
+    let cand_pos = quat_normalize(quat_mul(q_pos, locals[bone_idx].rotation));
+    let cand_neg = quat_normalize(quat_mul(q_neg, locals[bone_idx].rotation));
+
+    // Measure which candidate tilts the bone's forward model direction (`+X` in model space mapped
+    // into bone local space) UPWARD (`+Z`) for `clamped_pitch > 0`, or DOWNWARD (`-Z`) for `< 0`.
+    let base_fwd_local = [
+        base_bone_model.rows[0][0],
+        base_bone_model.rows[1][0],
+        base_bone_model.rows[2][0],
+    ];
+    let z_after = |q_opt: Option<Quat>| -> f64 {
+        let Some(q) = q_opt else {
+            return 0.0;
+        };
+        let Some(la) = anim_affine(q, locals[bone_idx].translation) else {
+            return 0.0;
+        };
+        let bm = la.then(&parent_model);
+        base_fwd_local[0] * bm.rows[0][2]
+            + base_fwd_local[1] * bm.rows[1][2]
+            + base_fwd_local[2] * bm.rows[2][2]
+    };
+    let z_pos = z_after(cand_pos);
+    let z_neg = z_after(cand_neg);
+    let chosen = if clamped_pitch > 0.0 {
+        if z_pos >= z_neg { cand_pos } else { cand_neg }
+    } else if z_pos <= z_neg {
+        cand_pos
+    } else {
+        cand_neg
+    };
+    let Some(rotated) = chosen else {
+        return false;
+    };
+    if !rotated.iter().all(|v| v.is_finite()) {
+        return false;
+    }
+    locals[bone_idx].rotation = rotated;
+    true
+}
+
+/// Computes Claptrap's desired clamped upward/downward pitch angle (radians, `[-18°, +18°]`) to
+/// look toward world-space `target_uu` from his eye height (`60 uu * scale` above `feet_pos_uu`),
+/// returning `0.0` when `target_uu` is non-finite, directly behind him, or too close (**UNVERIFIED**).
+pub fn compute_claptrap_look_pitch_rad(
+    feet_pos_uu: [f32; 3],
+    yaw_rad: f32,
+    effective_scale: f32,
+    target_uu: [f32; 3],
+) -> f64 {
+    if !feet_pos_uu.iter().all(|c| c.is_finite())
+        || !target_uu.iter().all(|c| c.is_finite())
+        || !yaw_rad.is_finite()
+        || !(effective_scale.is_finite() && effective_scale > 0.0)
+    {
+        return 0.0;
+    }
+    let dx = f64::from(target_uu[0]) - f64::from(feet_pos_uu[0]);
+    let dy = f64::from(target_uu[1]) - f64::from(feet_pos_uu[1]);
+    let horiz = sqrt_f64(dx * dx + dy * dy);
+    if !horiz.is_finite() || horiz < 8.0 {
+        return 0.0;
+    }
+    // Only tilt when target is in Claptrap's front hemisphere (`dot(fwd_xy, dir_xy) > 0`).
+    let fwd_x = cos_f64(f64::from(yaw_rad));
+    let fwd_y = sin_f64(f64::from(yaw_rad));
+    if (dx * fwd_x + dy * fwd_y) <= 0.0 {
+        return 0.0;
+    }
+    let eye_z = f64::from(feet_pos_uu[2]) + CLAPTRAP_EYE_HEIGHT_UU * f64::from(effective_scale);
+    let dz = f64::from(target_uu[2]) - eye_z;
+    let raw = atan2_f64(dz, horiz);
+    if !raw.is_finite() {
+        return 0.0;
+    }
+    let max_rad = f64::from(CLAPTRAP_LOOK_AT_MAX_PITCH_DEG).to_radians();
+    raw.clamp(-max_rad, max_rad)
+}
+
+fn world_point_to_actor_model_uu(
+    feet_pos_uu: [f32; 3],
+    yaw_rad: f32,
+    effective_scale: f32,
+    ground_offset_z_uu: f32,
+    world_target_uu: [f32; 3],
+) -> Option<[f32; 3]> {
+    if !feet_pos_uu.iter().all(|c| c.is_finite())
+        || !world_target_uu.iter().all(|c| c.is_finite())
+        || !yaw_rad.is_finite()
+        || !(effective_scale.is_finite() && effective_scale > 1e-4)
+        || !ground_offset_z_uu.is_finite()
+    {
+        return None;
+    }
+    let origin_x = f64::from(feet_pos_uu[0]);
+    let origin_y = f64::from(feet_pos_uu[1]);
+    let origin_z = f64::from(feet_pos_uu[2]) - f64::from(ground_offset_z_uu) * f64::from(effective_scale);
+    let dx = f64::from(world_target_uu[0]) - origin_x;
+    let dy = f64::from(world_target_uu[1]) - origin_y;
+    let dz = f64::from(world_target_uu[2]) - origin_z;
+    let c = cos_f64(f64::from(yaw_rad));
+    let s = sin_f64(f64::from(yaw_rad));
+    let inv_scale = 1.0 / f64::from(effective_scale);
+    // Rotate by `-yaw_rad` around Z and divide by `effective_scale`.
+    let mx = (dx * c + dy * s) * inv_scale;
+    let my = (-dx * s + dy * c) * inv_scale;
+    let mz = dz * inv_scale;
+    if mx.is_finite() && my.is_finite() && mz.is_finite() {
+        Some([mx as f32, my as f32, mz as f32])
+    } else {
+        None
+    }
+}
+
+fn default_look_at_controls_for_skeleton(
+    archetype: StoryActorArchetype,
+    skeleton: &Skeleton,
+) -> Vec<SkelControlLookAtSpec> {
+    if archetype == StoryActorArchetype::Claptrap {
+        return Vec::new();
+    }
+    let is_bullymong = matches!(
+        archetype,
+        StoryActorArchetype::BullymongMonglet
+            | StoryActorArchetype::BullymongAdult
+            | StoryActorArchetype::BossKnuckleDragger
+    );
+    let mut controls = Vec::new();
+    if let Some(head_name) = skeleton
+        .names
+        .iter()
+        .find(|n| n.eq_ignore_ascii_case("Head"))
+    {
+        let mut spec = SkelControlLookAtSpec::new(
+            head_name.clone(),
+            "WillowGame.WillowSkelControl_LookAtActor",
+            format!("DefaultLookAt.{head_name}"),
+        );
+        if is_bullymong {
+            // Matches cooked `AnimTree_PrimalBeastShared.WillowSkelControl_LookAtActor_4`
+            // (`LookAtAxis = AXIS_Z`, `bInvertLookAtAxis = true`, `MaxAngle = 90`).
+            spec.look_at_axis = LookAtAxis::Z;
+            spec.invert_look_at_axis = true;
+            spec.max_angle_deg = 70.0;
+            spec.outer_max_angle_deg = 90.0;
+        } else {
+            spec.look_at_axis = LookAtAxis::X;
+            spec.invert_look_at_axis = false;
+            spec.max_angle_deg = 55.0;
+            spec.outer_max_angle_deg = 85.0;
+        }
+        spec.dead_zone_angle_deg = 2.0;
+        controls.push(spec.sanitized());
+    }
+    for eye in ["lEye", "rEye"] {
+        if let Some(eye_name) = skeleton.names.iter().find(|n| n.eq_ignore_ascii_case(eye)) {
+            let mut spec = SkelControlLookAtSpec::new(
+                eye_name.clone(),
+                "WillowGame.WillowSkelControl_LookAtActor",
+                format!("DefaultLookAt.{eye_name}"),
+            );
+            spec.look_at_axis = LookAtAxis::X;
+            spec.dead_zone_angle_deg = 1.0;
+            spec.max_angle_deg = 25.0;
+            spec.outer_max_angle_deg = 60.0;
+            controls.push(spec.sanitized());
+        }
+    }
+    controls
+}
+
 /// Base peak opacity of a grounded actor contact shadow (`height_above_ground_uu == 0.0`;
 /// **UNVERIFIED** host calibration matching existing `0.55` shadow umbra).
 pub const SHADOW_BASE_OPACITY: f32 = 0.55;
@@ -2586,6 +2855,13 @@ struct StoryActorTemplate {
     /// Wheel/tire bone index inside `skeleton` for Claptrap's procedural roll spin
     /// (**UNVERIFIED** host polish).
     claptrap_wheel_bone: Option<usize>,
+    /// Claptrap `Bone_Body` index inside `skeleton` for subtle clamped look-at pitch (**UNVERIFIED**).
+    claptrap_body_bone: Option<usize>,
+    /// Claptrap `Bone_Lens` index inside `skeleton` for subtle clamped look-at pitch (**UNVERIFIED**).
+    claptrap_lens_bone: Option<usize>,
+    /// Cooked or default `SkelControlLookAt` / `WillowSkelControl_LookAtActor` bone controls
+    /// (`Head`, `lEye`, `rEye`; **UNVERIFIED** in game).
+    look_at_controls: Vec<SkelControlLookAtSpec>,
     /// Bind-pose mean bone XY in model space, paired with `bind_bone_min_z` to track live animated
     /// root/pelvis displacement for Matinee ground contact shadows (**UNVERIFIED** host helper).
     bind_bone_center_xy: [f32; 2],
@@ -2593,7 +2869,11 @@ struct StoryActorTemplate {
     /// (`bind_bone_min_z - ground_offset_z_uu`; **UNVERIFIED** host helper).
     foot_clearance_below_lowest_bone_uu: f32,
     clips: DetMap<StoryAnimRole, BoundClip>,
+    /// Cooked `AnimNotify_AkEvent` lists keyed by [`StoryAnimRole`] (**UNVERIFIED** in game).
+    clip_notifies: DetMap<StoryAnimRole, Vec<StoryAnimNotifyAkEvent>>,
     combat_clips: DetMap<StoryCombatAnimRole, BoundClip>,
+    /// Cooked `AnimNotify_AkEvent` lists keyed by [`StoryCombatAnimRole`] (**UNVERIFIED** in game).
+    combat_clip_notifies: DetMap<StoryCombatAnimRole, Vec<StoryAnimNotifyAkEvent>>,
     held_props: Vec<HeldPropTemplate>,
     ground_offset_z_uu: f32,
     default_scale: f32,
@@ -2931,6 +3211,23 @@ impl StoryActorTemplate {
         } else {
             None
         };
+        let claptrap_body_bone = if archetype == StoryActorArchetype::Claptrap {
+            skeleton
+                .names
+                .iter()
+                .position(|n| n.eq_ignore_ascii_case("Bone_Body"))
+        } else {
+            None
+        };
+        let claptrap_lens_bone = if archetype == StoryActorArchetype::Claptrap {
+            skeleton
+                .names
+                .iter()
+                .position(|n| n.eq_ignore_ascii_case("Bone_Lens"))
+        } else {
+            None
+        };
+        let look_at_controls = default_look_at_controls_for_skeleton(archetype, &skeleton);
         let (bind_bone_center_xy, bind_bone_min_z) = pose_bone_center_xy_and_min_z(&bind_pose);
         // Clamp clearance to non-negative when `ground_offset_z_uu` is refined from an animated
         // `Idle` stance above a hanging bind-pose appendage (e.g. `Skel_PrimalBeast` fingertips).
@@ -2973,10 +3270,15 @@ impl StoryActorTemplate {
             claptrap_beacon_anchor,
             claptrap_eye_anchor,
             claptrap_wheel_bone,
+            claptrap_body_bone,
+            claptrap_lens_bone,
+            look_at_controls,
             bind_bone_center_xy,
             foot_clearance_below_lowest_bone_uu,
             clips,
+            clip_notifies: DetMap::new(),
             combat_clips,
+            combat_clip_notifies: DetMap::new(),
             held_props,
             ground_offset_z_uu: safe_ground,
             default_scale,
@@ -3123,6 +3425,49 @@ impl StoryActorTemplate {
         )
     }
 
+    fn resolve_active_clip_notifies(
+        &self,
+        role: StoryAnimRole,
+        combat_role: Option<StoryCombatAnimRole>,
+    ) -> Option<(&str, f32, bool, &[StoryAnimNotifyAkEvent])> {
+        if let Some(cr) = combat_role
+            && let Some(clip) = self.combat_clips.get(&cr)
+        {
+            let notifies = self
+                .combat_clip_notifies
+                .get(&cr)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let dur = if clip.frame_rate.is_finite() && clip.frame_rate > 0.0 {
+                (clip.frame_count as f64 / f64::from(clip.frame_rate)) as f32
+            } else {
+                0.0
+            };
+            return Some((clip.name.as_str(), dur, cr.clamps_at_end(), notifies));
+        }
+        let chosen_role = if self.clips.contains_key(&role) {
+            Some(role)
+        } else if role == StoryAnimRole::Idle {
+            None
+        } else if self.clips.contains_key(&StoryAnimRole::Idle) {
+            Some(StoryAnimRole::Idle)
+        } else {
+            self.clips.keys().next().copied()
+        }?;
+        let clip = self.clips.get(&chosen_role)?;
+        let notifies = self
+            .clip_notifies
+            .get(&chosen_role)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let dur = if clip.frame_rate.is_finite() && clip.frame_rate > 0.0 {
+            (clip.frame_count as f64 / f64::from(clip.frame_rate)) as f32
+        } else {
+            0.0
+        };
+        Some((clip.name.as_str(), dur, chosen_role.clamps_at_end(), notifies))
+    }
+
     fn sample_clip_locals_with_combat(
         &self,
         role: StoryAnimRole,
@@ -3241,6 +3586,10 @@ struct StoryActorRuntimeState {
     blend_from_locals: Option<Vec<Local>>,
     blend_elapsed_sec: f32,
     wheel_angle_rad: f64,
+    claptrap_look_pitch_rad: f64,
+    last_notify_clip_name: Option<String>,
+    last_notify_time_sec: f32,
+    clip_zero_notify_fired: bool,
     last_grounded_z_uu: Option<f32>,
     min_matinee_feet_z_uu: Option<f32>,
     last_seen_frame: u64,
@@ -3253,6 +3602,7 @@ struct EvaluatedStoryActor {
     palette: Vec<Mat4>,
     bone_models: Vec<Affine>,
     ground_shadow: Option<crate::vfx::GroundShadowVisual>,
+    emitted_notifies: Vec<AnimNotifyAudioEvent>,
 }
 
 fn sanitize_nonneg_sec(sec: f32) -> f32 {
@@ -3302,6 +3652,7 @@ fn evaluate_actor_frame_cpu(
     template: &StoryActorTemplate,
     inst: &StoryActorDrawInstance,
     pose_override: Option<&StoryActorPoseOverride>,
+    look_at_target_uu: Option<[f32; 3]>,
     actor_states: &mut DetMap<String, StoryActorRuntimeState>,
     grounded_refs: &[([f32; 2], f32)],
     explicit_ground_z: Option<f32>,
@@ -3332,7 +3683,14 @@ fn evaluate_actor_frame_cpu(
     let safe_anim_time = sanitize_nonneg_sec(effective_anim_time);
     let clean_explicit_dt = explicit_dt_sec.map(sanitize_nonneg_sec);
 
-    let (blended_locals, rendered_yaw_rad, wheel_angle_rad, mut cached_grounded_z, mut min_matinee_z) =
+    let (
+        blended_locals,
+        rendered_yaw_rad,
+        wheel_angle_rad,
+        claptrap_look_pitch_rad,
+        mut cached_grounded_z,
+        mut min_matinee_z,
+    ) =
         if let Some(state) = actor_states.get_mut(&inst.id) {
             let dist_3d = dist_3d_f64(state.last_feet_pos_uu, inst.feet_pos_uu);
             let dist_xy = dist_xy_f64(
@@ -3433,6 +3791,30 @@ fn evaluate_actor_frame_cpu(
                 }
             }
 
+            let desired_ct_pitch = if inst.archetype == StoryActorArchetype::Claptrap
+                && !inst.matinee_driven
+                && !is_cinematic_cut_role(inst.anim_role)
+                && let Some(target_uu) = look_at_target_uu
+            {
+                compute_claptrap_look_pitch_rad(
+                    inst.feet_pos_uu,
+                    state.rendered_yaw_rad,
+                    effective_scale,
+                    target_uu,
+                )
+            } else {
+                0.0
+            };
+            if archetype_changed || teleported || cinematic_cut {
+                state.claptrap_look_pitch_rad = desired_ct_pitch;
+            } else if step_dt_sec > 0.0 {
+                let alpha = (f64::from(step_dt_sec) / (f64::from(step_dt_sec) + 0.12)).clamp(0.0, 1.0);
+                state.claptrap_look_pitch_rad +=
+                    (desired_ct_pitch - state.claptrap_look_pitch_rad) * alpha;
+            } else if clean_explicit_dt.is_none() {
+                state.claptrap_look_pitch_rad = desired_ct_pitch;
+            }
+
             state.archetype = inst.archetype;
             state.last_role = inst.anim_role;
             state.last_clip_name = clip_name_owned;
@@ -3446,11 +3828,26 @@ fn evaluate_actor_frame_cpu(
                 blended,
                 state.rendered_yaw_rad,
                 state.wheel_angle_rad,
+                state.claptrap_look_pitch_rad,
                 state.last_grounded_z_uu,
                 state.min_matinee_feet_z_uu,
             )
         } else {
             let init_grounded = (!inst.matinee_driven).then_some(inst.feet_pos_uu[2]);
+            let init_ct_pitch = if inst.archetype == StoryActorArchetype::Claptrap
+                && !inst.matinee_driven
+                && !is_cinematic_cut_role(inst.anim_role)
+                && let Some(target_uu) = look_at_target_uu
+            {
+                compute_claptrap_look_pitch_rad(
+                    inst.feet_pos_uu,
+                    inst.yaw_rad,
+                    effective_scale,
+                    target_uu,
+                )
+            } else {
+                0.0
+            };
             actor_states.insert(
                 inst.id.clone(),
                 StoryActorRuntimeState {
@@ -3465,12 +3862,16 @@ fn evaluate_actor_frame_cpu(
                     blend_from_locals: None,
                     blend_elapsed_sec: 0.0,
                     wheel_angle_rad: 0.0,
+                    claptrap_look_pitch_rad: init_ct_pitch,
+                    last_notify_clip_name: None,
+                    last_notify_time_sec: 0.0,
+                    clip_zero_notify_fired: false,
                     last_grounded_z_uu: init_grounded,
                     min_matinee_feet_z_uu: None,
                     last_seen_frame: frame_counter,
                 },
             );
-            (target_locals, inst.yaw_rad, 0.0, init_grounded, None)
+            (target_locals, inst.yaw_rad, 0.0, init_ct_pitch, init_grounded, None)
         };
 
     let world_mat = story_actor_world_matrix_with_pitch_roll(
@@ -3494,6 +3895,68 @@ fn evaluate_actor_frame_cpu(
             &mut final_locals,
             wheel_angle_rad,
         );
+    }
+
+    // Apply bone-level look-at rotations:
+    // 1. Cooked / default `SkelControlLookAt` (`Head`, `lEye`, `rEye`) for Bullymongs and humanoid NPCs.
+    // 2. Smooth-damped clamped ±18° `Bone_Body` / `Bone_Lens` pitch tilt for Claptrap.
+    if let Some(target_uu) = look_at_target_uu
+        && !inst.matinee_driven
+        && !is_cinematic_cut_role(inst.anim_role)
+    {
+        if !template.look_at_controls.is_empty()
+            && let Some(target_model_uu) = world_point_to_actor_model_uu(
+                inst.feet_pos_uu,
+                rendered_yaw_rad,
+                effective_scale,
+                ground_offset_z_uu,
+                target_uu,
+            )
+        {
+            let _ = apply_skel_control_look_at(
+                &template.skeleton,
+                &mut final_locals,
+                &template.look_at_controls,
+                target_model_uu,
+                1.0,
+            );
+        } else if inst.archetype == StoryActorArchetype::Claptrap
+            && claptrap_look_pitch_rad.abs() > 1e-5
+        {
+            match (template.claptrap_body_bone, template.claptrap_lens_bone) {
+                (Some(body), Some(lens)) => {
+                    let _ = apply_claptrap_look_pitch_to_bone(
+                        &template.skeleton,
+                        body,
+                        &mut final_locals,
+                        claptrap_look_pitch_rad * 0.65,
+                    );
+                    let _ = apply_claptrap_look_pitch_to_bone(
+                        &template.skeleton,
+                        lens,
+                        &mut final_locals,
+                        claptrap_look_pitch_rad * 0.35,
+                    );
+                }
+                (Some(body), None) => {
+                    let _ = apply_claptrap_look_pitch_to_bone(
+                        &template.skeleton,
+                        body,
+                        &mut final_locals,
+                        claptrap_look_pitch_rad,
+                    );
+                }
+                (None, Some(lens)) => {
+                    let _ = apply_claptrap_look_pitch_to_bone(
+                        &template.skeleton,
+                        lens,
+                        &mut final_locals,
+                        claptrap_look_pitch_rad,
+                    );
+                }
+                (None, None) => {}
+            }
+        }
     }
 
     let final_pose = template
@@ -3556,13 +4019,143 @@ fn evaluate_actor_frame_cpu(
         sun_direction,
     );
 
+    // Edge-trigger cooked `AnimNotify_AkEvent` foley/audio events across `(prev_t, curr_t]` with
+    // clean wrap-around, zero spam when paused (`dt == 0`), and per-tick deduplication.
+    let mut emitted_notifies = Vec::new();
+    if let Some((active_clip_name, clip_dur_sec, clamps_at_end, notifies)) =
+        template.resolve_active_clip_notifies(inst.anim_role, combat_role)
+        && let Some(state) = actor_states.get_mut(&inst.id)
+    {
+        let normalized_t = if clip_dur_sec.is_finite() && clip_dur_sec > 0.0 {
+            if clamps_at_end {
+                safe_anim_time.min(clip_dur_sec)
+            } else {
+                (f64::from(safe_anim_time).rem_euclid(f64::from(clip_dur_sec))) as f32
+            }
+        } else {
+            safe_anim_time
+        };
+        let paused = clean_explicit_dt.is_some_and(|dt| dt <= 0.0);
+        let notify_clip_changed = state.last_notify_clip_name.as_deref() != Some(active_clip_name);
+        if notify_clip_changed {
+            state.last_notify_clip_name = Some(active_clip_name.to_string());
+            state.last_notify_time_sec = normalized_t;
+            state.clip_zero_notify_fired = false;
+            if !paused && !notifies.is_empty() && normalized_t > 0.0 {
+                let mut dedup: BTreeSet<(String, u32)> = BTreeSet::new();
+                for n in notifies {
+                    if n.time_sec >= 0.0 && n.time_sec <= normalized_t {
+                        if dedup.insert((n.event_name.clone(), n.time_sec.to_bits())) {
+                            let pos_uu = resolve_notify_world_pos_uu(
+                                &template.skeleton,
+                                &final_pose,
+                                &world_mat,
+                                n.bone_name.as_deref(),
+                                inst.feet_pos_uu,
+                            );
+                            emitted_notifies.push(AnimNotifyAudioEvent {
+                                actor_id: inst.id.clone(),
+                                event_name: n.event_name.clone(),
+                                position_uu: pos_uu,
+                                bone_name: n.bone_name.clone(),
+                                notify_time_sec: n.time_sec,
+                            });
+                        }
+                    }
+                }
+                state.clip_zero_notify_fired = true;
+            }
+        } else {
+            let prev_t = state.last_notify_time_sec;
+            if !paused && !notifies.is_empty() && normalized_t != prev_t {
+                let wrapped = !clamps_at_end && normalized_t < prev_t;
+                let include_zero = !state.clip_zero_notify_fired && prev_t == 0.0 && normalized_t > 0.0;
+                let mut dedup: BTreeSet<(String, u32)> = BTreeSet::new();
+                for n in notifies {
+                    let t = n.time_sec;
+                    let hit = if wrapped {
+                        t > prev_t || t <= normalized_t
+                    } else if include_zero {
+                        t >= 0.0 && t <= normalized_t
+                    } else {
+                        t > prev_t && t <= normalized_t
+                    };
+                    if hit && dedup.insert((n.event_name.clone(), t.to_bits())) {
+                        let pos_uu = resolve_notify_world_pos_uu(
+                            &template.skeleton,
+                            &final_pose,
+                            &world_mat,
+                            n.bone_name.as_deref(),
+                            inst.feet_pos_uu,
+                        );
+                        emitted_notifies.push(AnimNotifyAudioEvent {
+                            actor_id: inst.id.clone(),
+                            event_name: n.event_name.clone(),
+                            position_uu: pos_uu,
+                            bone_name: n.bone_name.clone(),
+                            notify_time_sec: t,
+                        });
+                    }
+                }
+                if include_zero || wrapped {
+                    state.clip_zero_notify_fired = true;
+                }
+            }
+            state.last_notify_time_sec = normalized_t;
+        }
+    }
+
     Some(EvaluatedStoryActor {
         world_mat,
         effective_scale,
         palette,
         bone_models: final_pose.model,
         ground_shadow,
+        emitted_notifies,
     })
+}
+
+fn push_anim_notify_events_into(
+    pending: &mut Vec<AnimNotifyAudioEvent>,
+    events: Vec<AnimNotifyAudioEvent>,
+) {
+    for ev in events {
+        if pending.len() >= MAX_PENDING_ANIM_NOTIFY_AUDIO_EVENTS {
+            pending.remove(0);
+        }
+        pending.push(ev);
+    }
+}
+
+fn resolve_notify_world_pos_uu(
+    skeleton: &Skeleton,
+    pose: &Pose,
+    world_mat: &Mat4,
+    bone_name: Option<&str>,
+    fallback_pos_uu: [f32; 3],
+) -> [f32; 3] {
+    if let Some(name) = bone_name
+        && let Some(idx) = skeleton
+            .names
+            .iter()
+            .position(|b| b.eq_ignore_ascii_case(name))
+        && let Some(bm) = pose.model.get(idx)
+    {
+        let p = world_mat.apply([
+            bm.translation[0] as f32,
+            bm.translation[1] as f32,
+            bm.translation[2] as f32,
+            1.0,
+        ]);
+        if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
+            return [p[0], p[1], p[2]];
+        }
+    }
+    if fallback_pos_uu.iter().all(|c| c.is_finite()) {
+        fallback_pos_uu
+    } else {
+        [0.0, 0.0, 0.0]
+    }
 }
 
 /// Pooled GPU-skinned world character renderer for opening-campaign story NPCs, enemies, and bosses.
@@ -3594,6 +4187,12 @@ pub struct StoryActorLayer {
     held_prop_overrides: DetMap<String, StoryHeldPropKind>,
     /// Optional per-actor pose overrides (monotonic anim clock, pitch/roll, combat role, held prop).
     pose_overrides: DetMap<String, StoryActorPoseOverride>,
+    /// Optional per-actor world-space look-at target `[x, y, z]` (uu) applied to cooked
+    /// `WillowSkelControl_LookAtActor` / Claptrap `Bone_Body` + `Bone_Lens` pitch (**UNVERIFIED**).
+    look_at_targets: DetMap<String, [f32; 3]>,
+    /// Edge-triggered cooked `AnimNotify_AkEvent` foley events queued for draining by Wave A2's
+    /// audio bridge (bounded by [`MAX_PENDING_ANIM_NOTIFY_AUDIO_EVENTS`]; **UNVERIFIED**).
+    pending_anim_notify_audio_events: Vec<AnimNotifyAudioEvent>,
     /// Monotonic prepare-pass counter used to prune stale `actor_states` entries.
     frame_counter: u64,
     /// True while Claptrap's eye is missing during Chapter 1's `BLINDSIDED` beat and Chapter 2
@@ -3628,6 +4227,8 @@ impl StoryActorLayer {
             ground_z_overrides: DetMap::new(),
             held_prop_overrides: DetMap::new(),
             pose_overrides: DetMap::new(),
+            look_at_targets: DetMap::new(),
+            pending_anim_notify_audio_events: Vec::new(),
             frame_counter: 0,
             claptrap_blinded: false,
             claptrap_pool_rebuild_count: 0,
@@ -3710,6 +4311,159 @@ impl StoryActorLayer {
     /// Returns the active [`StoryActorPoseOverride`] for `actor_id`, if set.
     pub fn actor_pose_override(&self, actor_id: &str) -> Option<StoryActorPoseOverride> {
         self.pose_overrides.get(actor_id).copied()
+    }
+
+    /// Sets or clears an optional world-space look-at target `[x, y, z]` (uu) for `actor_id`.
+    /// Non-finite targets are rejected cleanly (removing any active look-at target).
+    pub fn set_actor_look_at_target(
+        &mut self,
+        actor_id: impl Into<String>,
+        target_uu: Option<[f32; 3]>,
+    ) {
+        let key = actor_id.into();
+        match target_uu.filter(|t| t.iter().all(|c| c.is_finite())) {
+            Some(t) => {
+                self.look_at_targets.insert(key, t);
+            }
+            None => {
+                self.look_at_targets.remove(&key);
+            }
+        }
+    }
+
+    /// Returns the active world-space look-at target (uu) for `actor_id`, if set.
+    pub fn actor_look_at_target(&self, actor_id: &str) -> Option<[f32; 3]> {
+        self.look_at_targets.get(actor_id).copied()
+    }
+
+    /// Replaces the `SkelControlLookAt` / `WillowSkelControl_LookAtActor` specs on a loaded
+    /// archetype template (e.g. with cooked controls from `extract_look_at_controls_from_package`).
+    pub fn set_archetype_look_at_controls(
+        &mut self,
+        archetype: StoryActorArchetype,
+        controls: Vec<SkelControlLookAtSpec>,
+    ) -> bool {
+        if let Some(tpl) = self.templates.get_mut(&archetype) {
+            tpl.look_at_controls = controls.into_iter().map(SkelControlLookAtSpec::sanitized).collect();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Registers cooked `AnimNotify_AkEvent` entries onto a loaded archetype's `role` clip.
+    pub fn register_clip_notifies(
+        &mut self,
+        archetype: StoryActorArchetype,
+        role: StoryAnimRole,
+        notifies: Vec<StoryAnimNotifyAkEvent>,
+    ) -> bool {
+        if let Some(tpl) = self.templates.get_mut(&archetype) {
+            tpl.clip_notifies.insert(role, notifies);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Registers a CPU template directly from a [`SkeletalMesh`], bound clips, and cooked
+    /// `AnimNotify_AkEvent` lists (useful for headless CPU/notify/look-at verification without
+    /// loading `.upk` files). Returns `true` when the skeleton built cleanly.
+    pub fn register_mesh_template(
+        &mut self,
+        archetype: StoryActorArchetype,
+        mesh: SkeletalMesh,
+        clips: DetMap<StoryAnimRole, BoundClip>,
+        clip_notifies: DetMap<StoryAnimRole, Vec<StoryAnimNotifyAkEvent>>,
+        ground_offset_z_uu: f32,
+    ) -> bool {
+        if let Some(mut template) = StoryActorTemplate::from_full_parts(
+            archetype,
+            mesh,
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            clips,
+            Vec::new(),
+            ground_offset_z_uu,
+        ) {
+            template.clip_notifies = clip_notifies;
+            self.templates.insert(archetype, template);
+            self.pools.remove(&archetype);
+            if archetype == StoryActorArchetype::Claptrap {
+                self.claptrap_blind_pools.clear();
+            }
+            self.prop_pools.retain(|(arch, _), _| *arch != archetype);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Drains all edge-triggered cooked `AnimNotify_AkEvent` foley/audio events emitted since the
+    /// previous drain (ready for Wave A2's `PlayDrawer` audio bridge; **UNVERIFIED**).
+    pub fn take_anim_notify_audio_events(&mut self) -> Vec<AnimNotifyAudioEvent> {
+        std::mem::take(&mut self.pending_anim_notify_audio_events)
+    }
+
+    /// Evaluates one frame of CPU animation poses, look-at bone rotations, and edge-triggered
+    /// `AnimNotify_AkEvent` foley events without requiring a GPU device (sharing the exact CPU
+    /// evaluator used by [`Self::prepare`]; **UNVERIFIED**).
+    pub fn evaluate_cpu_frame(
+        &mut self,
+        instances: &[StoryActorDrawInstance],
+        dt_sec: Option<f32>,
+    ) -> Vec<(String, Vec<Mat4>)> {
+        self.active_ground_shadows.clear();
+        self.frame_counter = self.frame_counter.saturating_add(1);
+        let selected_indices = select_prioritized_story_actor_indices_with_filter(
+            instances,
+            None,
+            MAX_STORY_ACTOR_INSTANCES,
+            MAX_SLOTS_PER_ARCHETYPE,
+            |arch| self.templates.contains_key(&arch),
+        );
+        let grounded_refs =
+            self.collect_grounded_refs(instances, &selected_indices, &mut |_, _| None);
+        let mut results = Vec::with_capacity(selected_indices.len());
+        for idx in selected_indices {
+            let inst = &instances[idx];
+            if !inst.visible {
+                continue;
+            }
+            let Some(template) = self.templates.get(&inst.archetype) else {
+                continue;
+            };
+            let explicit_gz = self.ground_z_overrides.get(&inst.id).copied();
+            let pose_override = self.pose_overrides.get(&inst.id).copied();
+            let look_at_target = self.look_at_targets.get(&inst.id).copied();
+            let Some(eval) = evaluate_actor_frame_cpu(
+                template,
+                inst,
+                pose_override.as_ref(),
+                look_at_target,
+                &mut self.actor_states,
+                &grounded_refs,
+                explicit_gz,
+                dt_sec,
+                [0.4, 0.3, 0.85],
+                self.frame_counter,
+            ) else {
+                continue;
+            };
+            if let Some(sh) = eval.ground_shadow {
+                self.active_ground_shadows.push(sh);
+            }
+            push_anim_notify_events_into(
+                &mut self.pending_anim_notify_audio_events,
+                eval.emitted_notifies,
+            );
+            results.push((inst.id.clone(), eval.palette));
+        }
+        self.prune_stale_actor_states();
+        results
     }
 
     /// Returns the number of mid-cutscene Claptrap GPU pool rebuilds performed (`0` when pre-warmed).
@@ -3834,12 +4588,15 @@ impl StoryActorLayer {
     /// Any archetype whose skeleton fails to build is skipped cleanly without panicking.
     pub fn ingest_loaded_cast(&mut self, cast: DetMap<StoryActorArchetype, LoadedStoryActorAsset>) {
         for (archetype, asset) in cast {
-            let clips: DetMap<StoryAnimRole, BoundClip> = asset
-                .clips
-                .into_iter()
-                .map(|(role, clip)| (role, clip.bound))
-                .collect();
-            if let Some(template) = StoryActorTemplate::from_full_parts(
+            let mut clips: DetMap<StoryAnimRole, BoundClip> = DetMap::new();
+            let mut clip_notifies: DetMap<StoryAnimRole, Vec<StoryAnimNotifyAkEvent>> = DetMap::new();
+            for (role, clip) in asset.clips {
+                if !clip.ak_notifies.is_empty() {
+                    clip_notifies.insert(role, clip.ak_notifies);
+                }
+                clips.insert(role, clip.bound);
+            }
+            if let Some(mut template) = StoryActorTemplate::from_full_parts(
                 archetype,
                 asset.mesh.mesh,
                 asset.diffuse_rgba,
@@ -3851,6 +4608,19 @@ impl StoryActorLayer {
                 asset.held_props,
                 asset.ground_offset_z_uu,
             ) {
+                for (combat_role, combat_clip) in &template.combat_clips {
+                    if let Some((_, notifies)) = clip_notifies.iter().find(|(r, _)| {
+                        template
+                            .clips
+                            .get(r)
+                            .is_some_and(|c| c.name.eq_ignore_ascii_case(&combat_clip.name))
+                    }) {
+                        template
+                            .combat_clip_notifies
+                            .insert(*combat_role, notifies.clone());
+                    }
+                }
+                template.clip_notifies = clip_notifies;
                 self.templates.insert(archetype, template);
                 // Drop stale GPU slots if an archetype was reloaded.
                 self.pools.remove(&archetype);
@@ -4032,10 +4802,12 @@ impl StoryActorLayer {
             let explicit_gz = ground_z_fn(inst, [inst.feet_pos_uu[0], inst.feet_pos_uu[1]])
                 .or_else(|| self.ground_z_overrides.get(&inst.id).copied());
             let pose_override = self.pose_overrides.get(&inst.id).copied();
+            let look_at_target = self.look_at_targets.get(&inst.id).copied();
             let Some(eval) = evaluate_actor_frame_cpu(
                 template,
                 inst,
                 pose_override.as_ref(),
+                look_at_target,
                 &mut self.actor_states,
                 &grounded_refs,
                 explicit_gz,
@@ -4048,6 +4820,10 @@ impl StoryActorLayer {
             if let Some(sh) = eval.ground_shadow {
                 self.active_ground_shadows.push(sh);
             }
+            push_anim_notify_events_into(
+                &mut self.pending_anim_notify_audio_events,
+                eval.emitted_notifies,
+            );
             results.push((inst.id.clone(), eval.palette, eval.ground_shadow));
         }
         self.prune_stale_actor_states();
@@ -4134,10 +4910,12 @@ impl StoryActorLayer {
             let explicit_gz = ground_z_fn(inst, [inst.feet_pos_uu[0], inst.feet_pos_uu[1]])
                 .or_else(|| self.ground_z_overrides.get(&inst.id).copied());
             let pose_override = self.pose_overrides.get(&inst.id).copied();
+            let look_at_target = self.look_at_targets.get(&inst.id).copied();
             let Some(eval) = evaluate_actor_frame_cpu(
                 template,
                 inst,
                 pose_override.as_ref(),
+                look_at_target,
                 &mut self.actor_states,
                 &grounded_refs,
                 explicit_gz,
@@ -4147,6 +4925,10 @@ impl StoryActorLayer {
             ) else {
                 continue;
             };
+            push_anim_notify_events_into(
+                &mut self.pending_anim_notify_audio_events,
+                eval.emitted_notifies,
+            );
             let world_mat = eval.world_mat;
             let effective_scale = eval.effective_scale;
             let palette: &[Mat4] = &eval.palette;
@@ -7277,6 +8059,7 @@ mod tests {
                 kd_tmpl,
                 &inst,
                 None,
+                None,
                 &mut layer.actor_states,
                 &[],
                 Some(floor_z),
@@ -7344,6 +8127,7 @@ mod tests {
         let idle_eval = evaluate_actor_frame_cpu(
             kd_tmpl,
             &kd_idle,
+            None,
             None,
             &mut layer.actor_states,
             &[],

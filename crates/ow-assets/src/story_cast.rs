@@ -749,6 +749,59 @@ impl StoryAnimRole {
     }
 }
 
+/// Maximum `AnimNotify_AkEvent` entries extracted from one `AnimSequence` export
+/// (host guard, **UNVERIFIED**).
+const MAX_ANIM_NOTIFIES_PER_SEQUENCE: usize = 256;
+
+/// Maximum finite timestamp accepted for an `AnimNotifyEvent.Time` (seconds; host guard,
+/// **UNVERIFIED**).
+const MAX_ANIM_NOTIFY_TIME_SEC: f32 = 3600.0;
+
+/// One cooked `AnimNotify_AkEvent` extracted from an `AnimSequence.Notifies` array
+/// (**UNVERIFIED** in the running game; property layout observed on installed BL2 packages).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoryAnimNotifyAkEvent {
+    /// Trigger time in seconds (`AnimNotifyEvent.Time`, strictly finite and `>= 0.0`).
+    pub time_sec: f32,
+    /// Resolved Wwise event leaf name (e.g. `"Ak_Play_CT_ServoShort_HighPerc"`).
+    pub event_name: String,
+    /// Full object path of the `AkEvent` asset (e.g. `"Ake_Fol_Claptrap.Ak_Play_CT_ServoShort_HighPerc"`).
+    pub event_path: String,
+    /// Optional attachment bone name (`AnimNotify_AkEvent.BoneName`; `None` when `"None"` or empty).
+    pub bone_name: Option<String>,
+}
+
+impl StoryAnimNotifyAkEvent {
+    /// Creates a validated [`StoryAnimNotifyAkEvent`], returning `None` when `time_sec` is
+    /// non-finite/out-of-bounds or `event_name` is empty.
+    pub fn new(
+        time_sec: f32,
+        event_name: impl Into<String>,
+        event_path: impl Into<String>,
+        bone_name: Option<String>,
+    ) -> Option<Self> {
+        if !time_sec.is_finite() || time_sec < 0.0 || time_sec > MAX_ANIM_NOTIFY_TIME_SEC {
+            return None;
+        }
+        let event_name = event_name.into();
+        let trimmed = event_name.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("None") {
+            return None;
+        }
+        let bone_name = bone_name.and_then(|b| {
+            let t = b.trim();
+            (!t.is_empty() && !t.eq_ignore_ascii_case("None")).then(|| t.to_string())
+        });
+        Some(Self {
+            time_sec,
+            event_name: trimmed.to_string(),
+            event_path: event_path.into(),
+            bone_name,
+        })
+    }
+}
+
 /// One decoded and skeleton-bound `AnimSequence` clip assigned to a [`StoryAnimRole`].
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
@@ -761,6 +814,9 @@ pub struct LoadedStoryActorClip {
     pub bound: BoundClip,
     /// Clip duration in seconds (`frame_count / frame_rate`, or `0.0` if non-finite/non-positive).
     pub duration_sec: f32,
+    /// Cooked `AnimNotify_AkEvent` foley/audio notifies sorted ascending by `(time_sec, event_name)`
+    /// (**UNVERIFIED** in the running game).
+    pub ak_notifies: Vec<StoryAnimNotifyAkEvent>,
 }
 
 impl LoadedStoryActorClip {
@@ -5060,6 +5116,254 @@ fn arena_boss_shot_candidate(set: &str, name: &str, hints: &[&str]) -> bool {
         && name.eq_ignore_ascii_case("shot_1")
 }
 
+struct AnimSeqNotifyTyper;
+
+impl ArrayTyper for AnimSeqNotifyTyper {
+    fn element(&self, scope: &ArrayScope<'_>, property: &str) -> Option<ElementType> {
+        if scope.path.is_empty() && property.eq_ignore_ascii_case("Notifies") {
+            Some(ElementType::Struct("AnimNotifyEvent".into()))
+        } else {
+            None
+        }
+    }
+}
+
+struct AnimSetSeqRefTyper;
+
+impl ArrayTyper for AnimSetSeqRefTyper {
+    fn element(&self, scope: &ArrayScope<'_>, property: &str) -> Option<ElementType> {
+        if scope.path.is_empty() && property.eq_ignore_ascii_case("Sequences") {
+            Some(ElementType::Object)
+        } else {
+            None
+        }
+    }
+}
+
+/// Extracts cooked `AnimNotify_AkEvent` entries from one `AnimSequence` export (`1`-based
+/// `seq_export_idx`) in `pkg` with strict finite/bounds validation, sorted ascending by
+/// `(time_sec, event_name, bone_name)` (**UNVERIFIED** in the running game).
+pub fn extract_anim_sequence_ak_notifies(
+    pkg: &Package,
+    seq_export_idx: usize,
+) -> Vec<StoryAnimNotifyAkEvent> {
+    if seq_export_idx == 0 || seq_export_idx > pkg.exports.len() {
+        return Vec::new();
+    }
+    let exp_i32 = match i32::try_from(seq_export_idx) {
+        Ok(v) => v,
+        Err(_) => return Vec::new(),
+    };
+    let Ok(walked) = props::read_tagged(
+        pkg,
+        exp_i32,
+        crate::anim_seq::ANIM_PROPERTY_OFFSET,
+        &AnimSeqNotifyTyper,
+    ) else {
+        return Vec::new();
+    };
+    let seq_length = walked.entries.iter().find_map(|e| {
+        if e.index == 0
+            && e.name.eq_ignore_ascii_case("SequenceLength")
+            && let PropValue::Float(len) = e.value
+            && len.is_finite()
+            && len > 0.0
+        {
+            Some(len)
+        } else {
+            None
+        }
+    });
+    let max_time = seq_length
+        .map(|len| (len + 0.1).min(MAX_ANIM_NOTIFY_TIME_SEC))
+        .unwrap_or(MAX_ANIM_NOTIFY_TIME_SEC);
+    let Some(PropEntry {
+        value: PropValue::Array(items),
+        ..
+    }) = walked
+        .entries
+        .iter()
+        .find(|e| e.index == 0 && e.name.eq_ignore_ascii_case("Notifies"))
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items.iter().take(MAX_ANIM_NOTIFIES_PER_SEQUENCE) {
+        let PropValue::Struct { fields, .. } = item else {
+            continue;
+        };
+        let mut time_sec = 0.0f32;
+        let mut time_valid = true;
+        let mut notify_ref: i32 = 0;
+        for f in fields {
+            if f.name.eq_ignore_ascii_case("Time") {
+                if let PropValue::Float(t) = f.value {
+                    if t.is_finite() && t >= 0.0 && t <= max_time {
+                        time_sec = t;
+                    } else {
+                        time_valid = false;
+                    }
+                } else {
+                    time_valid = false;
+                }
+            } else if f.name.eq_ignore_ascii_case("Notify")
+                && let PropValue::Object(r) = f.value
+            {
+                notify_ref = r;
+            }
+        }
+        if !time_valid || notify_ref <= 0 {
+            continue;
+        }
+        let Ok(notify_exp) = pkg.object(notify_ref) else {
+            continue;
+        };
+        let Ok(notify_cls) = pkg.path_of(notify_exp.class) else {
+            continue;
+        };
+        let cls_leaf = path_leaf(&notify_cls);
+        if !cls_leaf.eq_ignore_ascii_case("AnimNotify_AkEvent")
+            && !cls_leaf.to_ascii_lowercase().contains("animnotify_akevent")
+        {
+            continue;
+        }
+        let Ok(notify_props) = props::read_tagged(
+            pkg,
+            notify_ref,
+            crate::anim_seq::ANIM_PROPERTY_OFFSET,
+            &props::NoArrayTypes,
+        ) else {
+            continue;
+        };
+        let mut ak_ref: i32 = 0;
+        let mut bone_name: Option<String> = None;
+        for np in &notify_props.entries {
+            if np.index != 0 {
+                continue;
+            }
+            if np.name.eq_ignore_ascii_case("AkEvent")
+                && let PropValue::Object(r) = np.value
+            {
+                ak_ref = r;
+            } else if np.name.eq_ignore_ascii_case("BoneName")
+                && let PropValue::Name(ref b) = np.value
+            {
+                let trimmed = b.trim();
+                if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("None") {
+                    bone_name = Some(trimmed.to_string());
+                }
+            }
+        }
+        if ak_ref == 0 {
+            continue;
+        }
+        let Ok(event_path) = pkg.path_of(ak_ref) else {
+            continue;
+        };
+        let event_name = path_leaf(&event_path).to_string();
+        if let Some(ev) = StoryAnimNotifyAkEvent::new(time_sec, event_name, event_path, bone_name) {
+            out.push(ev);
+        }
+    }
+    out.sort_by(|a, b| {
+        a.time_sec
+            .total_cmp(&b.time_sec)
+            .then_with(|| a.event_name.cmp(&b.event_name))
+            .then_with(|| a.bone_name.cmp(&b.bone_name))
+    });
+    out
+}
+
+/// Extracts cooked `AnimNotify_AkEvent` entries for every `AnimSequence` inside `anim_set_path`
+/// in `pkg`, keyed by lowercase `SequenceName` (**UNVERIFIED** in the running game).
+pub fn extract_anim_set_ak_notifies(
+    pkg: &Package,
+    anim_set_path: &str,
+) -> DetMap<String, Vec<StoryAnimNotifyAkEvent>> {
+    let mut out = DetMap::new();
+    let needle = anim_set_path.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return out;
+    }
+    let mut anim_set_exp: Option<i32> = None;
+    for idx in 1..=pkg.exports.len() {
+        let Ok(exp_i32) = i32::try_from(idx) else {
+            continue;
+        };
+        let Ok(obj) = pkg.object(exp_i32) else {
+            continue;
+        };
+        let Ok(cls) = pkg.path_of(obj.class) else {
+            continue;
+        };
+        if !path_leaf(&cls).eq_ignore_ascii_case("AnimSet") {
+            continue;
+        }
+        let Ok(path) = pkg.path_of(exp_i32) else {
+            continue;
+        };
+        if path.eq_ignore_ascii_case(&needle) || path_leaf(&path).eq_ignore_ascii_case(&needle) {
+            anim_set_exp = Some(exp_i32);
+            break;
+        }
+    }
+    let Some(set_exp) = anim_set_exp else {
+        return out;
+    };
+    let Ok(walked) = props::read_tagged(
+        pkg,
+        set_exp,
+        crate::anim_seq::ANIM_PROPERTY_OFFSET,
+        &AnimSetSeqRefTyper,
+    ) else {
+        return out;
+    };
+    let Some(PropEntry {
+        value: PropValue::Array(items),
+        ..
+    }) = walked
+        .entries
+        .iter()
+        .find(|e| e.index == 0 && e.name.eq_ignore_ascii_case("Sequences"))
+    else {
+        return out;
+    };
+    for item in items.iter().take(crate::anim_seq::MAX_ANIM_SET_SEQUENCES) {
+        let PropValue::Object(seq_ref) = *item else {
+            continue;
+        };
+        if seq_ref <= 0 {
+            continue;
+        }
+        let Ok(seq_props) = props::read_tagged(
+            pkg,
+            seq_ref,
+            crate::anim_seq::ANIM_PROPERTY_OFFSET,
+            &props::NoArrayTypes,
+        ) else {
+            continue;
+        };
+        let seq_name = seq_props.entries.iter().find_map(|e| {
+            if e.index == 0
+                && e.name.eq_ignore_ascii_case("SequenceName")
+                && let PropValue::Name(ref n) = e.value
+            {
+                Some(n.clone())
+            } else {
+                None
+            }
+        });
+        let Some(seq_name) = seq_name else {
+            continue;
+        };
+        let notifies = extract_anim_sequence_ak_notifies(pkg, seq_ref as usize);
+        if !notifies.is_empty() {
+            out.insert(seq_name.to_ascii_lowercase(), notifies);
+        }
+    }
+    out
+}
+
 fn load_clips_for_mesh(
     pkgs: &[&Package],
     mesh: &SkeletalMesh,
@@ -5117,6 +5421,8 @@ fn load_clips_for_mesh(
     }
 
     let mut clips: DetMap<StoryAnimRole, LoadedStoryActorClip> = DetMap::new();
+    let mut notify_cache: DetMap<(usize, String), DetMap<String, Vec<StoryAnimNotifyAkEvent>>> =
+        DetMap::new();
     for (role, mut ranked) in per_role {
         ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
         for (_, set_order, seq_idx) in ranked {
@@ -5164,6 +5470,13 @@ fn load_clips_for_mesh(
                 0.0
             };
             let name = sequence.name.clone();
+            let set_key = &keys[set_order];
+            let ak_notifies = notify_cache
+                .entry(set_key.clone())
+                .or_insert_with(|| extract_anim_set_ak_notifies(pkgs[set_key.0], &set_key.1))
+                .get(&name.to_ascii_lowercase())
+                .cloned()
+                .unwrap_or_default();
             clips.insert(
                 role,
                 LoadedStoryActorClip {
@@ -5172,6 +5485,7 @@ fn load_clips_for_mesh(
                     sequence,
                     bound,
                     duration_sec,
+                    ak_notifies,
                 },
             );
             break;
@@ -8190,6 +8504,7 @@ mod tests {
                 sequence: seq,
                 bound,
                 duration_sec: (frames as f32) / rate,
+                ak_notifies: Vec::new(),
             }
         };
         // 11 frames at 10 fps -> last keyframe sits at t = 1.0 s.
@@ -8719,6 +9034,7 @@ mod tests {
                 },
                 bound: idle_bound,
                 duration_sec: 0.1,
+                ak_notifies: Vec::new(),
             },
         );
         let refined = refine_ground_offset_from_idle_clip(&mesh, &clips, bind_min, height);
@@ -8753,6 +9069,7 @@ mod tests {
                 },
                 bound: flat_bound,
                 duration_sec: 0.1,
+                ak_notifies: Vec::new(),
             },
         );
         let unchanged = refine_ground_offset_from_idle_clip(&mesh, &clips, bind_min, height);

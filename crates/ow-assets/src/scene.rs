@@ -998,6 +998,22 @@ impl Placement {
     pub fn is_hidden(&self) -> bool {
         self.hidden.hidden_game || self.hidden.owner_hidden
     }
+
+    /// Returns `true` when this placement started hidden by its serialized flags (`HiddenGame`
+    /// or owner `bHidden`), including dynamic `Engine.InterpActor` props later unhidden by
+    /// `SeqAct_ToggleHidden` or `InterpTrackVisibility` (**UNVERIFIED**).
+    pub fn initially_hidden(&self) -> bool {
+        self.is_hidden()
+    }
+
+    /// Returns `true` when this placement is an initially-hidden dynamic `Engine.InterpActor`
+    /// (`owner_hidden && !hidden_game`) retained for live Kismet/Matinee visibility toggling
+    /// without altering static collision digests (**UNVERIFIED**).
+    pub fn is_dynamic_initially_hidden(&self) -> bool {
+        self.owner_class == "Engine.InterpActor"
+            && self.hidden.owner_hidden
+            && !self.hidden.hidden_game
+    }
 }
 
 /// Why a component that looked like a placement is not one.
@@ -4254,6 +4270,47 @@ impl Scene {
                 _ => own.clone(),
             })
             .collect()
+    }
+
+    /// Returns all initially-hidden dynamic `Engine.InterpActor` placements retained for runtime
+    /// Kismet/Matinee visibility toggling (`SeqAct_ToggleHidden`, `InterpTrackVisibility`;
+    /// **UNVERIFIED**).
+    pub fn initially_hidden_dynamic_placements(&self) -> Vec<(ExportKey, &Placement)> {
+        self.placements
+            .iter()
+            .filter(|(_, p)| p.is_dynamic_initially_hidden())
+            .map(|(&k, p)| (k, p))
+            .collect()
+    }
+
+    /// Finds all placements owned by `actor_path_or_leaf` (matching an exact component path,
+    /// an actor path prefix `"<actor>."`, or a leaf actor segment `".<leaf>."`, ASCII
+    /// case-insensitively), including initially-hidden `Engine.InterpActor` placements so
+    /// Kismet/Matinee visibility overrides resolve directly to [`ExportKey`]s (**UNVERIFIED**).
+    pub fn find_placements_for_actor(&self, actor_path_or_leaf: &str) -> Vec<(ExportKey, &Placement)> {
+        let needle = actor_path_or_leaf.trim();
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let needle_lower = needle.to_ascii_lowercase();
+        let leaf_lower = needle_lower.rsplit('.').next().unwrap_or(&needle_lower);
+        let actor_prefix = format!("{needle_lower}.");
+        let leaf_segment = format!(".{leaf_lower}.");
+        let mut exact_or_prefix = Vec::new();
+        let mut leaf_matches = Vec::new();
+        for (&key, placement) in self.placements.iter() {
+            let p_lower = placement.path.to_ascii_lowercase();
+            if p_lower == needle_lower || p_lower.starts_with(&actor_prefix) {
+                exact_or_prefix.push((key, placement));
+            } else if p_lower.contains(&leaf_segment) {
+                leaf_matches.push((key, placement));
+            }
+        }
+        if !exact_or_prefix.is_empty() {
+            exact_or_prefix
+        } else {
+            leaf_matches
+        }
     }
 
     /// The counts a report needs, over every placement and over the ones not hidden.
@@ -9115,8 +9172,9 @@ fn classify_named_actor(class_short: &str) -> Option<NamedActorKind> {
 }
 
 fn is_default_object_path(path: &str) -> bool {
-    path.split('.')
-        .any(|seg| seg.len() >= 9 && seg[..9].eq_ignore_ascii_case("Default__"))
+    path.split('.').any(|seg| {
+        seg.as_bytes().len() >= 9 && seg.as_bytes()[..9].eq_ignore_ascii_case(b"Default__")
+    })
 }
 
 fn read_placed_actor_tags(package: &Package, export: i32) -> Option<Vec<props::PropEntry>> {
