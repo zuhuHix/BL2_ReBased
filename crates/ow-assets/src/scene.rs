@@ -4283,26 +4283,29 @@ impl Scene {
             .collect()
     }
 
-    /// Finds all placements owned by `actor_path_or_leaf` (matching an exact component path,
-    /// an actor path prefix `"<actor>."`, or a leaf actor segment `".<leaf>."`, ASCII
-    /// case-insensitively), including initially-hidden `Engine.InterpActor` placements so
-    /// Kismet/Matinee visibility overrides resolve directly to [`ExportKey`]s (**UNVERIFIED**).
+    /// Finds all placements owned by `actor_path_or_leaf` (matching an exact component path or
+    /// an actor path prefix `"<actor>."`, ASCII case-insensitively; bare leaf names without `.`
+    /// additionally match any `".<leaf>."` segment), including initially-hidden `Engine.InterpActor`
+    /// placements so Kismet/Matinee visibility overrides resolve directly to [`ExportKey`]s without
+    /// cross-sublevel aliasing (**UNVERIFIED**).
     pub fn find_placements_for_actor(&self, actor_path_or_leaf: &str) -> Vec<(ExportKey, &Placement)> {
         let needle = actor_path_or_leaf.trim();
         if needle.is_empty() {
             return Vec::new();
         }
         let needle_lower = needle.to_ascii_lowercase();
-        let leaf_lower = needle_lower.rsplit('.').next().unwrap_or(&needle_lower);
+        let is_bare_leaf = !needle_lower.contains('.');
         let actor_prefix = format!("{needle_lower}.");
-        let leaf_segment = format!(".{leaf_lower}.");
+        let leaf_segment = is_bare_leaf.then(|| format!(".{needle_lower}."));
         let mut exact_or_prefix = Vec::new();
         let mut leaf_matches = Vec::new();
         for (&key, placement) in self.placements.iter() {
             let p_lower = placement.path.to_ascii_lowercase();
             if p_lower == needle_lower || p_lower.starts_with(&actor_prefix) {
                 exact_or_prefix.push((key, placement));
-            } else if p_lower.contains(&leaf_segment) {
+            } else if let Some(ref seg) = leaf_segment
+                && p_lower.contains(seg.as_str())
+            {
                 leaf_matches.push((key, placement));
             }
         }

@@ -788,11 +788,11 @@ impl MatineeRuntime {
         self.kismet_driven
     }
 
-    /// Clears `last_presentation` and `last_visibility_overrides` at the start of a Kismet-driven
-    /// frame so `activate()` and `tick()` accumulate cleanly into one frame snapshot.
+    /// Clears `last_presentation` at the start of a Kismet-driven frame so `activate()` and
+    /// `tick()` accumulate cleanly into one presentation frame. Undrained visibility overrides
+    /// are preserved until explicitly drained via [`Self::drain_visibility_overrides`].
     pub fn clear_presentation_frame(&mut self) {
         self.last_presentation = MatineePresentationFrame::default();
-        self.last_visibility_overrides.clear();
     }
 
     /// Returns bounded `(actor_path, visible)` updates emitted by `InterpTrackVisibility` during
@@ -1016,7 +1016,6 @@ impl MatineeRuntime {
     fn tick_inner(&mut self, vm: &mut Vm, dt: f32) -> Result<(), VmError> {
         if !self.kismet_driven {
             self.last_presentation = MatineePresentationFrame::default();
-            self.last_visibility_overrides.clear();
         }
         if !self.initialized_load_ops {
             self.initialized_load_ops = true;

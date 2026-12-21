@@ -1340,8 +1340,9 @@ pub fn extract_look_at_controls_from_package(
                 }
             });
             let mut hops = 0usize;
+            let mut visited: DetSet<i32> = DetSet::new();
             while let Some(ctrl_ref) = cursor {
-                if hops >= super::load::MAX_CONTROL_CHAIN {
+                if hops >= super::load::MAX_CONTROL_CHAIN || !visited.insert(ctrl_ref) {
                     break;
                 }
                 hops += 1;
@@ -1471,7 +1472,7 @@ pub fn apply_skel_control_look_at(
     for raw_ctrl in controls {
         let ctrl = raw_ctrl.clone().sanitized();
         let strength = f64::from(ctrl.control_strength) * global_weight;
-        if strength <= 1e-6 || ctrl.max_angle_deg <= 1e-4 {
+        if strength <= 1e-6 || (ctrl.enable_limit && ctrl.max_angle_deg <= 1e-4) {
             continue;
         }
         let Some(bone_idx) = skeleton

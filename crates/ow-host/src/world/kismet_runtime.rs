@@ -485,30 +485,35 @@ impl KismetRuntime {
         self.trace.push_back(line);
     }
 
+    fn drain_matinee_visibility_overrides(&mut self) {
+        let vis = self
+            .matinee
+            .try_borrow_mut()
+            .map(|mut rt| rt.drain_visibility_overrides())
+            .unwrap_or_default();
+        for entry in vis {
+            push_bounded_cmd(
+                &mut self.frame_visibility_overrides,
+                &mut self.diagnostics,
+                "frame_visibility_overrides_overflow",
+                entry,
+            );
+        }
+    }
+
     /// Drains all per-frame commands and pairs them with the latest `MatineePresentationFrame`, active camera fade,
     /// and a clone of `KismetRuntimeDiagnostics`.
     pub fn take_frame_outputs(&mut self) -> KismetFrameOutputs {
-        let (matinee_presentation, matinee_vis) = self
+        self.drain_matinee_visibility_overrides();
+        let matinee_presentation = self
             .matinee
-            .try_borrow_mut()
-            .map(|mut rt| {
-                let pres = rt.last_presentation_frame().clone();
-                let vis = rt.drain_visibility_overrides();
-                (pres, vis)
-            })
+            .try_borrow()
+            .map(|rt| rt.last_presentation_frame().clone())
             .unwrap_or_default();
-        let mut visibility_overrides: Vec<(String, bool)> =
+        let visibility_overrides: Vec<(String, bool)> =
             std::mem::take(&mut self.frame_visibility_overrides)
                 .into_iter()
                 .collect();
-        for entry in matinee_vis {
-            if visibility_overrides.len() >= MAX_FRAME_COMMANDS {
-                visibility_overrides.remove(0);
-                self.diagnostics
-                    .record_error("frame_visibility_overrides_overflow");
-            }
-            visibility_overrides.push(entry);
-        }
         KismetFrameOutputs {
             matinee_presentation,
             dialogs: std::mem::take(&mut self.frame_dialogs).into_iter().collect(),
@@ -1099,9 +1104,18 @@ impl KismetRuntime {
                 .map_err(|_| VmError::ServiceBorrowed("MatineeRuntime"))?;
             let res = rt.tick(vm, dt);
             let fired = rt.drain_fired_outputs();
-            (res, fired)
+            let vis = rt.drain_visibility_overrides();
+            (res, fired, vis)
         };
-        let (matinee_res, fired_outputs) = matinee_tick_res;
+        let (matinee_res, fired_outputs, matinee_vis) = matinee_tick_res;
+        for entry in matinee_vis {
+            push_bounded_cmd(
+                &mut self.frame_visibility_overrides,
+                &mut self.diagnostics,
+                "frame_visibility_overrides_overflow",
+                entry,
+            );
+        }
         if let Err(e) = matinee_res {
             let live_off = self.matinee.try_borrow().is_ok_and(|rt| rt.is_live_play_diagnostics());
             if live_off {
@@ -1746,15 +1760,24 @@ impl KismetRuntime {
                 .record_error(format!("SeqAct_Interp:unknown_input_{input_idx}"));
             return;
         };
-        let (res, fired) = {
+        let (res, fired, matinee_vis) = {
             let Ok(mut rt) = self.matinee.try_borrow_mut() else {
                 self.diagnostics.record_error("SeqAct_Interp:matinee_borrowed");
                 return;
             };
             let res = rt.activate(vm, op, input);
             let fired = rt.drain_fired_outputs();
-            (res, fired)
+            let vis = rt.drain_visibility_overrides();
+            (res, fired, vis)
         };
+        for entry in matinee_vis {
+            push_bounded_cmd(
+                &mut self.frame_visibility_overrides,
+                &mut self.diagnostics,
+                "frame_visibility_overrides_overflow",
+                entry,
+            );
+        }
         match res {
             Ok(()) => {
                 self.diagnostics.matinee_activations = self.diagnostics.matinee_activations.saturating_add(1);

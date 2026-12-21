@@ -42,7 +42,7 @@ use ow_host::anim::tree::eval::{
     extract_look_at_controls_from_package,
 };
 use ow_host::story_actors::{
-    CLAPTRAP_LOOK_AT_MAX_PITCH_DEG, StoryActorDrawInstance, StoryActorLayer,
+    CLAPTRAP_LOOK_AT_MAX_PITCH_DEG, StoryActorDrawInstance, StoryActorLayer, StoryCombatAnimRole,
     apply_claptrap_look_pitch_to_bone, compute_claptrap_look_pitch_rad,
 };
 use ow_host::world::kismet_runtime::{
@@ -207,6 +207,61 @@ fn scene_retains_dynamic_hidden_interp_actors_and_resolves_visibility_overrides(
     assert_eq!(resolved, vec![(k_shovel, true)]);
 }
 
+#[test]
+fn scene_find_placements_for_actor_prevents_cross_sublevel_aliasing() {
+    let mut scene = Scene::empty("SubLevelTest_P", SceneAssets::new(PathBuf::new()));
+    let k_sub_b = ExportKey { level: 1, export: 42 };
+    scene.placements.insert(
+        k_sub_b,
+        Placement {
+            path: "TheWorld.SubLevelB.InterpActor_30.StaticMeshComponent_0".into(),
+            owner_class: "Engine.InterpActor".into(),
+            mesh: "Prop_Tools.Meshes.Shovel_Collision".into(),
+            pose: Pose::Attached {
+                actor: ActorPose {
+                    location: [0.0; 3],
+                    rotation: Rotator::default(),
+                    draw_scale: 1.0,
+                    draw_scale3d: [1.0; 3],
+                },
+                component: ComponentPose {
+                    translation: [0.0; 3],
+                    rotation: Rotator::default(),
+                    scale: 1.0,
+                    scale3d: [1.0; 3],
+                },
+            },
+            hidden: HiddenFlags {
+                hidden_game: false,
+                owner_hidden: true,
+            },
+            materials: Vec::new(),
+        },
+    );
+
+    // Qualified path from a DIFFERENT sublevel must NOT alias onto SubLevelB's InterpActor_30.
+    assert!(
+        scene
+            .find_placements_for_actor("TheWorld.SubLevelA.InterpActor_30")
+            .is_empty(),
+        "qualified path in SubLevelA must never alias onto SubLevelB"
+    );
+    // Exact component path, qualified SubLevelB actor prefix, and bare leaf name MUST match.
+    assert_eq!(
+        scene
+            .find_placements_for_actor("TheWorld.SubLevelB.InterpActor_30.StaticMeshComponent_0")
+            .len(),
+        1
+    );
+    assert_eq!(
+        scene
+            .find_placements_for_actor("TheWorld.SubLevelB.InterpActor_30")
+            .len(),
+        1
+    );
+    assert_eq!(scene.find_placements_for_actor("InterpActor_30").len(), 1);
+}
+
 // =================================================================================================
 // 2. AnimTree NotifyEvent::event_name & StoryActorLayer Edge-Triggered AnimNotify_AkEvent Foley
 // =================================================================================================
@@ -286,13 +341,13 @@ fn story_actor_layer_edge_triggers_anim_notify_audio_events_with_wrap_pause_and_
         ],
     );
     let mut clips = DetMap::new();
-    clips.insert(StoryAnimRole::IntroSpeech, bound_loop);
+    clips.insert(StoryAnimRole::Idle, bound_loop);
     clips.insert(StoryAnimRole::Death, bound_death);
 
     let mut layer = StoryActorLayer::new();
     let mut clip_notifies = DetMap::new();
     clip_notifies.insert(
-        StoryAnimRole::IntroSpeech,
+        StoryAnimRole::Idle,
         vec![
             StoryAnimNotifyAkEvent::new(
                 0.0,
@@ -343,7 +398,7 @@ fn story_actor_layer_edge_triggers_anim_notify_audio_events_with_wrap_pause_and_
         [100.0, 200.0, 50.0],
         0.0,
     );
-    inst.anim_role = StoryAnimRole::IntroSpeech;
+    inst.anim_role = StoryAnimRole::Idle;
     inst.anim_time_sec = 0.0;
 
     // 1. Paused frame (`dt == 0.0`) emits 0 events (zero spam!).
@@ -393,6 +448,126 @@ fn story_actor_layer_edge_triggers_anim_notify_audio_events_with_wrap_pause_and_
     assert!(layer.take_anim_notify_audio_events().is_empty());
 }
 
+#[test]
+fn story_actor_notify_combat_fallback_pause_preservation_and_multibone_dedup() {
+    let (mesh, _skel) = synthetic_skeleton_and_mesh(vec![
+        Bone::new("Root", None, BoneTransform::IDENTITY),
+        Bone::new("Bone_L", Some(0), BoneTransform::new([0.0, 0.0, 0.0, 1.0], [0.0, -10.0, 40.0])),
+        Bone::new("Bone_R", Some(0), BoneTransform::new([0.0, 0.0, 0.0, 1.0], [0.0, 10.0, 40.0])),
+    ]);
+    let mk_clip = |name: &str| {
+        BoundClip::new(
+            name,
+            30.0,
+            30,
+            vec![
+                Some(vec![BoneTransform::IDENTITY; 30]),
+                Some(vec![BoneTransform::new([0.0, 0.0, 0.0, 1.0], [0.0, -10.0, 40.0]); 30]),
+                Some(vec![BoneTransform::new([0.0, 0.0, 0.0, 1.0], [0.0, 10.0, 40.0]); 30]),
+            ],
+        )
+    };
+    let mut clips = DetMap::new();
+    clips.insert(StoryAnimRole::Idle, mk_clip("Idle_Loop"));
+    clips.insert(StoryAnimRole::Attack, mk_clip("Melee_Attack"));
+
+    let mut clip_notifies = DetMap::new();
+    clip_notifies.insert(
+        StoryAnimRole::Idle,
+        vec![
+            StoryAnimNotifyAkEvent::new(0.20, "Ak_Idle_Breath", "Ake.Ak_Idle_Breath", None)
+                .unwrap(),
+            // Same event & timestamp on two distinct bones must NOT be merged; duplicate on Bone_L is deduped.
+            StoryAnimNotifyAkEvent::new(
+                0.60,
+                "Ak_Footstep",
+                "Ake.Ak_Footstep",
+                Some("Bone_L".into()),
+            )
+            .unwrap(),
+            StoryAnimNotifyAkEvent::new(
+                0.60,
+                "Ak_Footstep",
+                "Ake.Ak_Footstep",
+                Some("Bone_L".into()),
+            )
+            .unwrap(),
+            StoryAnimNotifyAkEvent::new(
+                0.60,
+                "Ak_Footstep",
+                "Ake.Ak_Footstep",
+                Some("Bone_R".into()),
+            )
+            .unwrap(),
+        ],
+    );
+    clip_notifies.insert(
+        StoryAnimRole::Attack,
+        vec![
+            StoryAnimNotifyAkEvent::new(0.40, "Ak_RockThrow_Fallback", "Ake.Ak_RockThrow_Fallback", None)
+                .unwrap(),
+        ],
+    );
+
+    let mut layer = StoryActorLayer::new();
+    assert!(layer.register_mesh_template(
+        StoryActorArchetype::BullymongAdult,
+        mesh,
+        clips,
+        clip_notifies,
+        0.0
+    ));
+
+    // 1. Missing combat clip (`ThrowRock`) falls back to `ThrowRock.fallback_story_role()` (`Attack`)
+    //    with `clamps_at_end()` (never emits `Idle`'s notify, never wraps past end).
+    layer.set_actor_combat_role("bm_1", Some(StoryCombatAnimRole::ThrowRock));
+    let mut inst = StoryActorDrawInstance::new(
+        "bm_1",
+        StoryActorArchetype::BullymongAdult,
+        [0.0, 0.0, 0.0],
+        0.0,
+    );
+    inst.anim_role = StoryAnimRole::Idle;
+    inst.anim_time_sec = 0.0;
+    layer.evaluate_cpu_frame(&[inst.clone()], Some(0.016));
+    assert!(layer.take_anim_notify_audio_events().is_empty());
+
+    inst.anim_time_sec = 0.50;
+    layer.evaluate_cpu_frame(&[inst.clone()], Some(0.50));
+    let fb_events = layer.take_anim_notify_audio_events();
+    assert_eq!(fb_events.len(), 1);
+    assert_eq!(fb_events[0].event_name, "Ak_RockThrow_Fallback");
+
+    // Past end (2.5 s) stays clamped: zero wrap-around repeat!
+    inst.anim_time_sec = 2.50;
+    layer.evaluate_cpu_frame(&[inst.clone()], Some(2.00));
+    assert!(layer.take_anim_notify_audio_events().is_empty());
+
+    // 2. Paused frames (`dt == 0.0`) must NOT advance `last_notify_time_sec` or swallow notifies;
+    //    and same-name same-time notifies on Bone_L & Bone_R both emit while duplicates dedup.
+    layer.set_actor_combat_role("bm_1", None);
+    inst.anim_role = StoryAnimRole::Idle;
+    inst.anim_time_sec = 0.10;
+    layer.evaluate_cpu_frame(&[inst.clone()], Some(0.016));
+    assert!(layer.take_anim_notify_audio_events().is_empty());
+
+    // Jump anim_time_sec across 0.20 s WHILE paused (`dt == 0.0`): emits 0 and must NOT swallow 0.20!
+    inst.anim_time_sec = 0.30;
+    layer.evaluate_cpu_frame(&[inst.clone()], Some(0.0));
+    assert!(layer.take_anim_notify_audio_events().is_empty());
+
+    // Resume (`dt > 0`) at 0.65 s: BOTH 0.20 (`Ak_Idle_Breath`) and BOTH Bone_L + Bone_R `Ak_Footstep` fire!
+    inst.anim_time_sec = 0.65;
+    layer.evaluate_cpu_frame(&[inst.clone()], Some(0.05));
+    let resumed = layer.take_anim_notify_audio_events();
+    assert_eq!(resumed.len(), 3, "expected 1 breath + 2 distinct-bone footsteps, got {resumed:?}");
+    assert_eq!(resumed[0].event_name, "Ak_Idle_Breath");
+    assert_eq!(resumed[1].event_name, "Ak_Footstep");
+    assert_eq!(resumed[1].bone_name.as_deref(), Some("Bone_L"));
+    assert_eq!(resumed[2].event_name, "Ak_Footstep");
+    assert_eq!(resumed[2].bone_name.as_deref(), Some("Bone_R"));
+}
+
 // =================================================================================================
 // 3. SkelControlLookAt & Claptrap Bone_Body/Bone_Lens Look-At Pitch (Synthetic)
 // =================================================================================================
@@ -438,6 +613,23 @@ fn skel_control_look_at_and_claptrap_pitch_clamp_cleanly_and_reject_nan() {
     assert_eq!(
         apply_skel_control_look_at(&skel, &mut locals, &[ctrl.clone()], behind_target, 1.0),
         0
+    );
+
+    // When `enable_limit == false` and `max_angle_deg == 0.0`, the bone MUST still rotate (unlimited).
+    let mut unlimited = ctrl.clone();
+    unlimited.enable_limit = false;
+    unlimited.max_angle_deg = 0.0;
+    unlimited.dead_zone_angle_deg = 0.0;
+    let mut locals_unlim = skel.bind.clone();
+    assert_eq!(
+        apply_skel_control_look_at(&skel, &mut locals_unlim, &[unlimited], target_60, 1.0),
+        1
+    );
+    let fwd_unlim = bone_forward_model_dir(&skel, &locals_unlim, 1, [1.0, 0.0, 0.0]);
+    let angle_unlim = ow_core::num::acos_f64(fwd_unlim[0].clamp(-1.0, 1.0)).to_degrees();
+    assert!(
+        (angle_unlim - 60.0).abs() < 1.0,
+        "unlimited LookAt with max_angle_deg=0 must still rotate to 60 deg, got {angle_unlim:?}"
     );
 
     // NaN / Inf target: rejected cleanly, locals untouched.
@@ -966,6 +1158,435 @@ fn kismet_and_matinee_export_visibility_attachments_switches_cinematic_and_input
     let out2 = take_frame_outputs(&world.vm);
     assert_eq!(out2.cinematic_mode, Some(false));
     assert_eq!(out2.input_locked, Some(false));
+}
+
+#[test]
+fn kismet_matinee_visibility_preserves_same_tick_causality_and_multi_tick_buffering() {
+    let mut space = ObjectSpace::new();
+    let obj_cls = add_class(&mut space, "Core.Object", None, &[]);
+    let physics_enum = space
+        .classes
+        .define_enum(
+            "Engine.Actor.EPhysics",
+            ["PHYS_None", "PHYS_Walking", "PHYS_Falling", "PHYS_Rotating", "PHYS_Interpolating"]
+                .into_iter()
+                .map(|s| space.names.intern(s))
+                .collect(),
+        )
+        .unwrap();
+    let actor_cls = add_class(
+        &mut space,
+        "Engine.Actor",
+        Some(obj_cls),
+        &[
+            ("bHidden", PropKind::Bool),
+            ("bNetDirty", PropKind::Bool),
+            ("bDeleteMe", PropKind::Bool),
+            ("LifeSpan", PropKind::Float),
+            ("TickGroup", PropKind::Byte { enum_: None }),
+            ("Physics", PropKind::Byte { enum_: Some(physics_enum) }),
+            ("Role", PropKind::Byte { enum_: None }),
+            ("RemoteRole", PropKind::Byte { enum_: None }),
+        ],
+    );
+    let world_info_cls = add_class(
+        &mut space,
+        "Engine.WorldInfo",
+        Some(actor_cls),
+        &[
+            ("TimeSeconds", PropKind::Float),
+            ("RealTimeSeconds", PropKind::Float),
+            ("DeltaSeconds", PropKind::Float),
+            ("TimeDilation", PropKind::Float),
+        ],
+    );
+    let seq_obj_cls = add_class(&mut space, "Engine.SequenceObject", Some(obj_cls), &[]);
+    let out_target_ty = add_struct(
+        &mut space,
+        "Engine.SequenceOp.SeqOpOutputInputLink",
+        &[
+            ("LinkedOp", PropKind::Object { class: obj_cls }),
+            ("InputLinkIdx", PropKind::Int),
+        ],
+    );
+    let out_link_ty = add_struct(
+        &mut space,
+        "Engine.SequenceOp.SeqOpOutputLink",
+        &[
+            ("LinkDesc", PropKind::Str),
+            ("Links", PropKind::Array(Box::new(PropKind::Struct(out_target_ty)))),
+            ("bDisabled", PropKind::Bool),
+            ("ActivateDelay", PropKind::Float),
+        ],
+    );
+    let in_link_ty = add_struct(
+        &mut space,
+        "Engine.SequenceOp.SeqOpInputLink",
+        &[("LinkDesc", PropKind::Str), ("bDisabled", PropKind::Bool)],
+    );
+    let var_link_ty = add_struct(
+        &mut space,
+        "Engine.SequenceOp.SeqVarLink",
+        &[
+            ("LinkDesc", PropKind::Str),
+            (
+                "LinkedVariables",
+                PropKind::Array(Box::new(PropKind::Object { class: obj_cls })),
+            ),
+        ],
+    );
+    let seq_op_cls = add_class(
+        &mut space,
+        "Engine.SequenceOp",
+        Some(seq_obj_cls),
+        &[
+            ("InputLinks", PropKind::Array(Box::new(PropKind::Struct(in_link_ty)))),
+            ("OutputLinks", PropKind::Array(Box::new(PropKind::Struct(out_link_ty)))),
+            ("VariableLinks", PropKind::Array(Box::new(PropKind::Struct(var_link_ty)))),
+        ],
+    );
+    let seq_cls = add_class(
+        &mut space,
+        "Engine.Sequence",
+        Some(seq_op_cls),
+        &[(
+            "SequenceObjects",
+            PropKind::Array(Box::new(PropKind::Object { class: obj_cls })),
+        )],
+    );
+    let var_obj_cls = add_class(
+        &mut space,
+        "Engine.SeqVar_Object",
+        Some(seq_obj_cls),
+        &[("ObjValue", PropKind::Object { class: obj_cls })],
+    );
+    let toggle_hidden_cls = add_class(&mut space, "Engine.SeqAct_ToggleHidden", Some(seq_op_cls), &[]);
+    let vis_key_ty = add_struct(
+        &mut space,
+        "Engine.InterpTrackVisibility.VisibilityTrackKey",
+        &[
+            ("Time", PropKind::Float),
+            ("Action", PropKind::Byte { enum_: None }),
+            ("ActiveCondition", PropKind::Byte { enum_: None }),
+        ],
+    );
+    let vis_track_cls = add_class(
+        &mut space,
+        "Engine.InterpTrackVisibility",
+        Some(obj_cls),
+        &[
+            ("VisibilityTrack", PropKind::Array(Box::new(PropKind::Struct(vis_key_ty)))),
+            ("bFireEventsWhenForwards", PropKind::Bool),
+            ("bFireEventsWhenBackwards", PropKind::Bool),
+            ("bFireEventsWhenJumpingForwards", PropKind::Bool),
+            ("bIsDisabled", PropKind::Bool),
+        ],
+    );
+    let ev_key_ty = add_struct(
+        &mut space,
+        "Engine.InterpTrackEvent.EventTrackKey",
+        &[("Time", PropKind::Float), ("EventName", PropKind::Name)],
+    );
+    let ev_track_cls = add_class(
+        &mut space,
+        "Engine.InterpTrackEvent",
+        Some(obj_cls),
+        &[
+            ("EventTrack", PropKind::Array(Box::new(PropKind::Struct(ev_key_ty)))),
+            ("bFireEventsWhenForwards", PropKind::Bool),
+            ("bFireEventsWhenBackwards", PropKind::Bool),
+            ("bFireEventsWhenJumpingForwards", PropKind::Bool),
+            ("bIsDisabled", PropKind::Bool),
+        ],
+    );
+    let interp_group_cls = add_class(
+        &mut space,
+        "Engine.InterpGroup",
+        Some(obj_cls),
+        &[
+            ("GroupName", PropKind::Name),
+            (
+                "InterpTracks",
+                PropKind::Array(Box::new(PropKind::Object { class: obj_cls })),
+            ),
+        ],
+    );
+    let interp_data_cls = add_class(
+        &mut space,
+        "Engine.InterpData",
+        Some(seq_obj_cls),
+        &[
+            ("InterpLength", PropKind::Float),
+            (
+                "InterpGroups",
+                PropKind::Array(Box::new(PropKind::Object { class: obj_cls })),
+            ),
+        ],
+    );
+    let matinee_cls = add_class(
+        &mut space,
+        "Engine.SeqAct_Interp",
+        Some(seq_op_cls),
+        &[
+            ("PlayRate", PropKind::Float),
+            ("Position", PropKind::Float),
+            ("bIsPlaying", PropKind::Bool),
+            ("bPaused", PropKind::Bool),
+            ("bReversePlayback", PropKind::Bool),
+            ("bLooping", PropKind::Bool),
+            ("bRewindOnPlay", PropKind::Bool),
+        ],
+    );
+
+    let defs = DefStore::new(
+        PackageStore::new(PathBuf::new()),
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    );
+    let vm = Vm::new(space, defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    let mut world = World::new(vm, play_balance().unwrap(), &[]).unwrap();
+    let wi = world.vm.space.alloc(world_info_cls, "WorldInfo_0", None, Origin::Runtime).unwrap();
+    set_prop(&mut world.vm, wi, "TimeDilation", Value::Float(1.0));
+    world.actors().borrow_mut().place_world_info(wi).unwrap();
+
+    let main_seq = world.vm.space.alloc(seq_cls, "Main_Sequence", None, Origin::Runtime).unwrap();
+    let prop_actor = world.vm.space.alloc(actor_cls, "InterpActor_Causal", None, Origin::Runtime).unwrap();
+    set_prop(&mut world.vm, prop_actor, "bHidden", Value::Bool(false));
+    let delay_actor = world.vm.space.alloc(actor_cls, "InterpActor_Tick1", None, Origin::Runtime).unwrap();
+    set_prop(&mut world.vm, delay_actor, "bHidden", Value::Bool(true));
+
+    let prop_var = world.vm.space.alloc(var_obj_cls, "PropVar", Some(main_seq), Origin::Runtime).unwrap();
+    set_prop(&mut world.vm, prop_var, "ObjValue", Value::Object(Some(prop_actor)));
+    let delay_var = world.vm.space.alloc(var_obj_cls, "DelayVar", Some(main_seq), Origin::Runtime).unwrap();
+    set_prop(&mut world.vm, delay_var, "ObjValue", Value::Object(Some(delay_actor)));
+
+    // (a) Matinee 1 fires Hide at t = 0.02 AND an InterpTrackEvent("AfterHide") at t = 0.02
+    //     whose OutputLink triggers Kismet `SeqAct_ToggleHidden` (`UnHide`) in the EXACT SAME TICK!
+    let vis_hide = world.vm.space.alloc(vis_track_cls, "VisHideAt002", None, Origin::Runtime).unwrap();
+    set_prop(&mut world.vm, vis_hide, "bFireEventsWhenForwards", Value::Bool(true));
+    set_prop(
+        &mut world.vm,
+        vis_hide,
+        "VisibilityTrack",
+        Value::array(vec![Value::structure(
+            vis_key_ty,
+            vec![
+                Value::Float(0.02),
+                Value::Byte(0), // EVTA_Hide
+                Value::Byte(0), // EVTC_Always
+            ],
+        )]),
+    );
+    let ev_after_hide = world.vm.space.alloc(ev_track_cls, "EvAfterHide", None, Origin::Runtime).unwrap();
+    let ev_name_id = world.vm.space.names.intern("AfterHide");
+    set_prop(&mut world.vm, ev_after_hide, "bFireEventsWhenForwards", Value::Bool(true));
+    set_prop(
+        &mut world.vm,
+        ev_after_hide,
+        "EventTrack",
+        Value::array(vec![Value::structure(
+            ev_key_ty,
+            vec![Value::Float(0.02), Value::Name(ev_name_id)],
+        )]),
+    );
+    let grp1 = world.vm.space.alloc(interp_group_cls, "GrpCausal", None, Origin::Runtime).unwrap();
+    let grp1_name = world.vm.space.names.intern("CausalProp");
+    set_prop(&mut world.vm, grp1, "GroupName", Value::Name(grp1_name));
+    set_prop(
+        &mut world.vm,
+        grp1,
+        "InterpTracks",
+        Value::array(vec![Value::Object(Some(vis_hide)), Value::Object(Some(ev_after_hide))]),
+    );
+    let idata1 = world.vm.space.alloc(interp_data_cls, "IData1", Some(main_seq), Origin::Runtime).unwrap();
+    set_prop(&mut world.vm, idata1, "InterpLength", Value::Float(1.0));
+    set_prop(&mut world.vm, idata1, "InterpGroups", Value::array(vec![Value::Object(Some(grp1))]));
+    let unhide_op = world.vm.space.alloc(toggle_hidden_cls, "KismetUnHide", Some(main_seq), Origin::Runtime).unwrap();
+    set_prop(
+        &mut world.vm,
+        unhide_op,
+        "InputLinks",
+        Value::array(vec![
+            Value::structure(in_link_ty, vec![Value::Str("Hide".into()), Value::Bool(false)]),
+            Value::structure(in_link_ty, vec![Value::Str("UnHide".into()), Value::Bool(false)]),
+        ]),
+    );
+    set_prop(
+        &mut world.vm,
+        unhide_op,
+        "VariableLinks",
+        Value::array(vec![Value::structure(
+            var_link_ty,
+            vec![Value::Str("Target".into()), Value::array(vec![Value::Object(Some(prop_var))])],
+        )]),
+    );
+    let matinee_hide_op = world.vm.space.alloc(matinee_cls, "MatineeHide", Some(main_seq), Origin::Runtime).unwrap();
+    set_prop(&mut world.vm, matinee_hide_op, "PlayRate", Value::Float(1.0));
+    set_prop(&mut world.vm, matinee_hide_op, "bRewindOnPlay", Value::Bool(true));
+    set_prop(
+        &mut world.vm,
+        matinee_hide_op,
+        "OutputLinks",
+        Value::array(vec![Value::structure(
+            out_link_ty,
+            vec![
+                Value::Str("AfterHide".into()),
+                Value::array(vec![Value::structure(
+                    out_target_ty,
+                    vec![Value::Object(Some(unhide_op)), Value::Int(1)],
+                )]),
+                Value::Bool(false),
+                Value::Float(0.0),
+            ],
+        )]),
+    );
+    set_prop(
+        &mut world.vm,
+        matinee_hide_op,
+        "VariableLinks",
+        Value::array(vec![
+            Value::structure(
+                var_link_ty,
+                vec![Value::Str("Data".into()), Value::array(vec![Value::Object(Some(idata1))])],
+            ),
+            Value::structure(
+                var_link_ty,
+                vec![Value::Str("CausalProp".into()), Value::array(vec![Value::Object(Some(prop_var))])],
+            ),
+        ]),
+    );
+
+    // (b) Matinee 2 fires Show at t = 0.25 on tick 1; tick 2 runs before `take_frame_outputs()`.
+    let vis_show = world.vm.space.alloc(vis_track_cls, "VisShowTick1", None, Origin::Runtime).unwrap();
+    set_prop(&mut world.vm, vis_show, "bFireEventsWhenForwards", Value::Bool(true));
+    set_prop(
+        &mut world.vm,
+        vis_show,
+        "VisibilityTrack",
+        Value::array(vec![Value::structure(
+            vis_key_ty,
+            vec![
+                Value::Float(0.25),
+                Value::Byte(1), // EVTA_Show
+                Value::Byte(0), // EVTC_Always
+            ],
+        )]),
+    );
+    let grp2 = world.vm.space.alloc(interp_group_cls, "GrpTick1", None, Origin::Runtime).unwrap();
+    let grp2_name = world.vm.space.names.intern("Tick1Prop");
+    set_prop(&mut world.vm, grp2, "GroupName", Value::Name(grp2_name));
+    set_prop(&mut world.vm, grp2, "InterpTracks", Value::array(vec![Value::Object(Some(vis_show))]));
+    let idata2 = world.vm.space.alloc(interp_data_cls, "IData2", Some(main_seq), Origin::Runtime).unwrap();
+    set_prop(&mut world.vm, idata2, "InterpLength", Value::Float(1.0));
+    set_prop(&mut world.vm, idata2, "InterpGroups", Value::array(vec![Value::Object(Some(grp2))]));
+    let matinee_show_op = world.vm.space.alloc(matinee_cls, "MatineeShow", Some(main_seq), Origin::Runtime).unwrap();
+    set_prop(&mut world.vm, matinee_show_op, "PlayRate", Value::Float(1.0));
+    set_prop(&mut world.vm, matinee_show_op, "bRewindOnPlay", Value::Bool(true));
+    set_prop(
+        &mut world.vm,
+        matinee_show_op,
+        "VariableLinks",
+        Value::array(vec![
+            Value::structure(
+                var_link_ty,
+                vec![Value::Str("Data".into()), Value::array(vec![Value::Object(Some(idata2))])],
+            ),
+            Value::structure(
+                var_link_ty,
+                vec![Value::Str("Tick1Prop".into()), Value::array(vec![Value::Object(Some(delay_var))])],
+            ),
+        ]),
+    );
+
+    set_prop(
+        &mut world.vm,
+        main_seq,
+        "SequenceObjects",
+        Value::array(vec![
+            Value::Object(Some(matinee_hide_op)),
+            Value::Object(Some(unhide_op)),
+            Value::Object(Some(matinee_show_op)),
+            Value::Object(Some(idata1)),
+            Value::Object(Some(idata2)),
+            Value::Object(Some(prop_var)),
+            Value::Object(Some(delay_var)),
+        ]),
+    );
+    world.record_game_sequences([main_seq]).unwrap();
+
+    let mut matinee_inner = MatineeRuntime::default().with_kismet_driven(true);
+    matinee_inner.register_op(matinee_hide_op, Start::StartupUnknown { touch: false }, 0);
+    matinee_inner.register_op(matinee_show_op, Start::StartupUnknown { touch: false }, 0);
+    let matinee = Rc::new(RefCell::new(matinee_inner));
+    let kismet = Rc::new(RefCell::new(KismetRuntime::new(Rc::clone(&matinee), None)));
+    kismet.borrow_mut().index_world_sequences(&mut world.vm, &[]);
+    install_kismet_runtime(&mut world, Rc::clone(&kismet)).unwrap();
+
+    // Activate Matinee Hide: on tick(0.05), Matinee crosses t=0.02 -> emits Hide (false) AND
+    // fires AfterHide -> KismetUnHide emits UnHide (true) in the EXACT SAME TICK!
+    kismet.borrow_mut().activate_op(&mut world.vm, matinee_hide_op, 0);
+    world.tick(0.05).unwrap();
+    let out_causal = take_kismet_frame_outputs(&world.vm);
+    let causal_seq: Vec<bool> = out_causal
+        .visibility_overrides
+        .iter()
+        .filter(|(p, _)| p.ends_with("InterpActor_Causal"))
+        .map(|(_, v)| *v)
+        .collect();
+    assert_eq!(
+        causal_seq,
+        vec![false, true],
+        "same-tick Matinee Hide then Kismet UnHide must preserve [false, true] causality, got {:?}",
+        out_causal.visibility_overrides
+    );
+    let mut scene = Scene::empty("Causal_P", SceneAssets::new(PathBuf::new()));
+    let k_causal = ExportKey { level: 0, export: 1 };
+    scene.placements.insert(
+        k_causal,
+        Placement {
+            path: "TheWorld.PersistentLevel.InterpActor_Causal.StaticMeshComponent_0".into(),
+            owner_class: "Engine.InterpActor".into(),
+            mesh: "Prop.Mesh".into(),
+            pose: Pose::Attached {
+                actor: ActorPose {
+                    location: [0.0; 3],
+                    rotation: Rotator::default(),
+                    draw_scale: 1.0,
+                    draw_scale3d: [1.0; 3],
+                },
+                component: ComponentPose {
+                    translation: [0.0; 3],
+                    rotation: Rotator::default(),
+                    scale: 1.0,
+                    scale3d: [1.0; 3],
+                },
+            },
+            hidden: HiddenFlags {
+                hidden_game: false,
+                owner_hidden: false,
+            },
+            materials: Vec::new(),
+        },
+    );
+    assert_eq!(
+        resolve_visibility_overrides_to_scene_keys(&scene, &out_causal.visibility_overrides),
+        vec![(k_causal, true)],
+        "final resolved visibility after Matinee Hide -> Kismet UnHide must be visible == true"
+    );
+
+    // (b) Activate Matinee Show (fires at t=0.25), run TWO ticks before draining `take_frame_outputs()`.
+    kismet.borrow_mut().activate_op(&mut world.vm, matinee_show_op, 0);
+    world.tick(0.30).unwrap(); // Tick 1 crosses t=0.25 -> emits (InterpActor_Tick1, true)
+    world.tick(0.30).unwrap(); // Tick 2 must NOT drop Tick 1's undrained visibility override!
+    let out_multi = take_kismet_frame_outputs(&world.vm);
+    assert!(
+        out_multi
+            .visibility_overrides
+            .iter()
+            .any(|(p, vis)| p.ends_with("InterpActor_Tick1") && *vis),
+        "calling tick() twice before take_frame_outputs() must preserve tick 1's Matinee visibility override, got {:?}",
+        out_multi.visibility_overrides
+    );
 }
 
 // =================================================================================================

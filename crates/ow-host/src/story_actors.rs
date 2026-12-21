@@ -32,7 +32,7 @@ use ow_assets::story_cast::{
 };
 use ow_assets::texture::{GpuTexture, read_texture};
 use ow_core::DetMap;
-use ow_core::num::{acos_f64, atan2_f64, cos_f64, sin_f64, sqrt_f64};
+use ow_core::num::{acos_f64, atan2_f64, cos_f64, exp_f64, sin_f64, sqrt_f64};
 use ow_core::units::Rotator;
 use ow_package::package::Package;
 use ow_package::props::NoArrayTypes;
@@ -1095,6 +1095,10 @@ pub const CLAPTRAP_LOOK_AT_MAX_PITCH_DEG: f32 = 18.0;
 /// Claptrap's upward/downward look-at pitch (**UNVERIFIED** host calibration).
 const CLAPTRAP_EYE_HEIGHT_UU: f64 = 60.0;
 
+/// Exponential damping time constant (seconds) for Claptrap's smooth frame-rate-invariant look-at
+/// pitch tilt (`alpha = 1 - exp(-dt / tau)`; **UNVERIFIED** host polish).
+const CLAPTRAP_LOOK_AT_PITCH_TAU_SEC: f64 = 0.12;
+
 /// Edge-triggered cooked `AnimNotify_AkEvent` foley/audio trigger emitted by [`StoryActorLayer`]
 /// when an actor's clip playback crosses a notify timestamp (**UNVERIFIED** in the running game).
 #[derive(Debug, Clone, PartialEq)]
@@ -1469,10 +1473,10 @@ pub fn select_prioritized_story_actor_indices(
 /// any remaining clip -> `None` (bind pose).
 ///
 /// **UNVERIFIED** host animation fallback heuristic.
-pub fn select_story_clip<'a>(
+fn select_story_clip_with_role<'a>(
     clips: &'a DetMap<StoryAnimRole, BoundClip>,
     requested: StoryAnimRole,
-) -> Option<&'a BoundClip> {
+) -> Option<(StoryAnimRole, &'a BoundClip)> {
     let allow_clip = |clip: &BoundClip| -> bool {
         if requested == StoryAnimRole::BlindIdle {
             let lower = clip.name.to_ascii_lowercase();
@@ -1484,7 +1488,7 @@ pub fn select_story_clip<'a>(
     if let Some(clip) = clips.get(&requested)
         && allow_clip(clip)
     {
-        return Some(clip);
+        return Some((requested, clip));
     }
     let fallbacks: &[StoryAnimRole] = match requested {
         StoryAnimRole::IntroDig => &[StoryAnimRole::Work, StoryAnimRole::Talk],
@@ -1499,23 +1503,33 @@ pub fn select_story_clip<'a>(
         if let Some(clip) = clips.get(&sec)
             && allow_clip(clip)
         {
-            return Some(clip);
+            return Some((sec, clip));
         }
     }
     if requested != StoryAnimRole::Idle
         && let Some(idle) = clips.get(&StoryAnimRole::Idle)
         && allow_clip(idle)
     {
-        return Some(idle);
+        return Some((StoryAnimRole::Idle, idle));
     }
     for &role in StoryAnimRole::ALL {
         if let Some(clip) = clips.get(&role)
             && allow_clip(clip)
         {
-            return Some(clip);
+            return Some((role, clip));
         }
     }
-    clips.values().find(|c| allow_clip(c))
+    clips
+        .iter()
+        .find(|(_, c)| allow_clip(c))
+        .map(|(&r, c)| (r, c))
+}
+
+pub fn select_story_clip<'a>(
+    clips: &'a DetMap<StoryAnimRole, BoundClip>,
+    requested: StoryAnimRole,
+) -> Option<&'a BoundClip> {
+    select_story_clip_with_role(clips, requested).map(|(_, clip)| clip)
 }
 
 /// Returns `(sanitized_time_sec, wrap_mode)` for `role` and `anim_time_sec`:
@@ -3430,42 +3444,44 @@ impl StoryActorTemplate {
         role: StoryAnimRole,
         combat_role: Option<StoryCombatAnimRole>,
     ) -> Option<(&str, f32, bool, &[StoryAnimNotifyAkEvent])> {
-        if let Some(cr) = combat_role
-            && let Some(clip) = self.combat_clips.get(&cr)
-        {
-            let notifies = self
-                .combat_clip_notifies
-                .get(&cr)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            let dur = if clip.frame_rate.is_finite() && clip.frame_rate > 0.0 {
+        let clip_duration = |clip: &BoundClip| -> f32 {
+            if clip.frame_rate.is_finite() && clip.frame_rate > 0.0 {
                 (clip.frame_count as f64 / f64::from(clip.frame_rate)) as f32
             } else {
                 0.0
-            };
-            return Some((clip.name.as_str(), dur, cr.clamps_at_end(), notifies));
+            }
+        };
+        // Mirror `sample_clip_locals_with_combat` exactly: check dedicated combat clip first,
+        // then `select_story_clip_with_role(&self.clips, cr.fallback_story_role())` using
+        // `cr.clamps_at_end()`, then `select_story_clip_with_role(&self.clips, role)`.
+        if let Some(cr) = combat_role {
+            if let Some(clip) = self.combat_clips.get(&cr) {
+                let notifies = self
+                    .combat_clip_notifies
+                    .get(&cr)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                return Some((clip.name.as_str(), clip_duration(clip), cr.clamps_at_end(), notifies));
+            }
+            if let Some((fb_role, clip)) =
+                select_story_clip_with_role(&self.clips, cr.fallback_story_role())
+            {
+                let notifies = self
+                    .clip_notifies
+                    .get(&fb_role)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                return Some((clip.name.as_str(), clip_duration(clip), cr.clamps_at_end(), notifies));
+            }
         }
-        let chosen_role = if self.clips.contains_key(&role) {
-            Some(role)
-        } else if role == StoryAnimRole::Idle {
-            None
-        } else if self.clips.contains_key(&StoryAnimRole::Idle) {
-            Some(StoryAnimRole::Idle)
-        } else {
-            self.clips.keys().next().copied()
-        }?;
-        let clip = self.clips.get(&chosen_role)?;
+        let (chosen_role, clip) = select_story_clip_with_role(&self.clips, role)?;
         let notifies = self
             .clip_notifies
             .get(&chosen_role)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let dur = if clip.frame_rate.is_finite() && clip.frame_rate > 0.0 {
-            (clip.frame_count as f64 / f64::from(clip.frame_rate)) as f32
-        } else {
-            0.0
-        };
-        Some((clip.name.as_str(), dur, chosen_role.clamps_at_end(), notifies))
+        let clamps_at_end = story_anim_playback(role, 0.0).1 == Wrap::Clamp;
+        Some((clip.name.as_str(), clip_duration(clip), clamps_at_end, notifies))
     }
 
     fn sample_clip_locals_with_combat(
@@ -3808,7 +3824,8 @@ fn evaluate_actor_frame_cpu(
             if archetype_changed || teleported || cinematic_cut {
                 state.claptrap_look_pitch_rad = desired_ct_pitch;
             } else if step_dt_sec > 0.0 {
-                let alpha = (f64::from(step_dt_sec) / (f64::from(step_dt_sec) + 0.12)).clamp(0.0, 1.0);
+                let alpha = (1.0 - exp_f64(-f64::from(step_dt_sec) / CLAPTRAP_LOOK_AT_PITCH_TAU_SEC))
+                    .clamp(0.0, 1.0);
                 state.claptrap_look_pitch_rad +=
                     (desired_ct_pitch - state.claptrap_look_pitch_rad) * alpha;
             } else if clean_explicit_dt.is_none() {
@@ -4036,16 +4053,26 @@ fn evaluate_actor_frame_cpu(
             safe_anim_time
         };
         let paused = clean_explicit_dt.is_some_and(|dt| dt <= 0.0);
-        let notify_clip_changed = state.last_notify_clip_name.as_deref() != Some(active_clip_name);
-        if notify_clip_changed {
-            state.last_notify_clip_name = Some(active_clip_name.to_string());
-            state.last_notify_time_sec = normalized_t;
-            state.clip_zero_notify_fired = false;
-            if !paused && !notifies.is_empty() && normalized_t > 0.0 {
-                let mut dedup: BTreeSet<(String, u32)> = BTreeSet::new();
-                for n in notifies {
-                    if n.time_sec >= 0.0 && n.time_sec <= normalized_t {
-                        if dedup.insert((n.event_name.clone(), n.time_sec.to_bits())) {
+        // Never advance `last_notify_time_sec` or switch tracked clip while paused (`dt == 0.0`)
+        // so notifies are never swallowed if `anim_time_sec` or clip changes during pause.
+        if !paused {
+            let notify_clip_changed =
+                state.last_notify_clip_name.as_deref() != Some(active_clip_name);
+            if notify_clip_changed {
+                state.last_notify_clip_name = Some(active_clip_name.to_string());
+                state.last_notify_time_sec = normalized_t;
+                state.clip_zero_notify_fired = false;
+                if !notifies.is_empty() && normalized_t > 0.0 {
+                    let mut dedup: BTreeSet<(String, Option<String>, u32)> = BTreeSet::new();
+                    for n in notifies {
+                        if n.time_sec >= 0.0
+                            && n.time_sec <= normalized_t
+                            && dedup.insert((
+                                n.event_name.clone(),
+                                n.bone_name.clone(),
+                                n.time_sec.to_bits(),
+                            ))
+                        {
                             let pos_uu = resolve_notify_world_pos_uu(
                                 &template.skeleton,
                                 &final_pose,
@@ -4062,46 +4089,53 @@ fn evaluate_actor_frame_cpu(
                             });
                         }
                     }
-                }
-                state.clip_zero_notify_fired = true;
-            }
-        } else {
-            let prev_t = state.last_notify_time_sec;
-            if !paused && !notifies.is_empty() && normalized_t != prev_t {
-                let wrapped = !clamps_at_end && normalized_t < prev_t;
-                let include_zero = !state.clip_zero_notify_fired && prev_t == 0.0 && normalized_t > 0.0;
-                let mut dedup: BTreeSet<(String, u32)> = BTreeSet::new();
-                for n in notifies {
-                    let t = n.time_sec;
-                    let hit = if wrapped {
-                        t > prev_t || t <= normalized_t
-                    } else if include_zero {
-                        t >= 0.0 && t <= normalized_t
-                    } else {
-                        t > prev_t && t <= normalized_t
-                    };
-                    if hit && dedup.insert((n.event_name.clone(), t.to_bits())) {
-                        let pos_uu = resolve_notify_world_pos_uu(
-                            &template.skeleton,
-                            &final_pose,
-                            &world_mat,
-                            n.bone_name.as_deref(),
-                            inst.feet_pos_uu,
-                        );
-                        emitted_notifies.push(AnimNotifyAudioEvent {
-                            actor_id: inst.id.clone(),
-                            event_name: n.event_name.clone(),
-                            position_uu: pos_uu,
-                            bone_name: n.bone_name.clone(),
-                            notify_time_sec: t,
-                        });
-                    }
-                }
-                if include_zero || wrapped {
                     state.clip_zero_notify_fired = true;
                 }
+            } else {
+                let prev_t = state.last_notify_time_sec;
+                if !notifies.is_empty() && normalized_t != prev_t {
+                    let wrapped = !clamps_at_end && normalized_t < prev_t;
+                    let include_zero =
+                        !state.clip_zero_notify_fired && prev_t == 0.0 && normalized_t > 0.0;
+                    let mut dedup: BTreeSet<(String, Option<String>, u32)> = BTreeSet::new();
+                    for n in notifies {
+                        let t = n.time_sec;
+                        let hit = if wrapped {
+                            t > prev_t || t <= normalized_t
+                        } else if include_zero {
+                            t >= 0.0 && t <= normalized_t
+                        } else {
+                            t > prev_t && t <= normalized_t
+                        };
+                        if hit
+                            && dedup.insert((
+                                n.event_name.clone(),
+                                n.bone_name.clone(),
+                                t.to_bits(),
+                            ))
+                        {
+                            let pos_uu = resolve_notify_world_pos_uu(
+                                &template.skeleton,
+                                &final_pose,
+                                &world_mat,
+                                n.bone_name.as_deref(),
+                                inst.feet_pos_uu,
+                            );
+                            emitted_notifies.push(AnimNotifyAudioEvent {
+                                actor_id: inst.id.clone(),
+                                event_name: n.event_name.clone(),
+                                position_uu: pos_uu,
+                                bone_name: n.bone_name.clone(),
+                                notify_time_sec: t,
+                            });
+                        }
+                    }
+                    if include_zero || wrapped {
+                        state.clip_zero_notify_fired = true;
+                    }
+                }
+                state.last_notify_time_sec = normalized_t;
             }
-            state.last_notify_time_sec = normalized_t;
         }
     }
 
