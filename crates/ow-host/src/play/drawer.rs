@@ -7880,6 +7880,14 @@ impl Drawer for PlayDrawer {
                 if trimmed.is_empty() {
                     continue;
                 }
+                if crate::audio::is_vo_event_name(trimmed)
+                    && audio
+                        .engine()
+                        .dialog_queue()
+                        .is_event_active_queued_or_recent(Some(trimmed), None)
+                {
+                    continue;
+                }
                 let eye_rip_cin_key = if cooked_eye_rip_auth
                     && trimmed.to_ascii_lowercase().contains("claptrap_eye_stolen")
                 {

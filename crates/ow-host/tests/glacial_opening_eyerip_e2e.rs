@@ -6,41 +6,63 @@
 //!
 //! Synthetic fixtures only (no game files, no verbatim dialogue, no config path literals).
 
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::rc::Rc;
+use std::time::Duration;
+
 use ow_assets::animation::BoundClip;
 use ow_assets::skeletal::{Bone, BoneTransform, Influence, SkeletalMesh, SkinVertex};
 use ow_assets::story_cast::{StoryActorArchetype, StoryAnimRole, StoryHeldPropKind};
+use ow_core::units::Rotator;
 use ow_host::angel_vog::{AngelVogState, VogCaller};
 use ow_host::anim::arms::{
     Arms, ArmsAction, ArmsLayer, INTRO_CAMERA_MAX_DOWNWARD_PITCH_DEG,
     INTRO_CAMERA_MIN_FEET_CLEARANCE_UU, MAX_CONTINUOUS_FRAME_DT_SECS, NativeHandsClips,
 };
+use ow_host::anim::pawns::WorldPawnSnapshot;
 use ow_host::anim::pose::{Skeleton, Wrap};
 use ow_host::anim::tree::{ClipLibrary, TreeDef};
+use ow_host::audio::{
+    DIALOG_RECENT_REPLAY_COOLDOWN_SEC, DialogEnqueueOutcome, DialogLineRequest, DialogQueueState,
+};
 use ow_host::doors::DoorsState;
+use ow_host::down::{DownConfig, DownConstraints, DownPhase};
 use ow_host::early_campaign::{
-    CLAPTRAP_ESCORT_MAX_SEGMENT_UU, CLAPTRAP_INDOOR_FLOOR_PROBE_UP_UU,
+    BOSS_ID_KNUCKLE_DRAGGER, CLAPTRAP_ESCORT_MAX_SEGMENT_UU, CLAPTRAP_INDOOR_FLOOR_PROBE_UP_UU,
     CLAPTRAP_OUTDOOR_FLOOR_PROBE_UP_UU, Chapter1RendezvousRole, CookedChapter1Anchors,
     CookedEyeRipMatinee, CookedMatineeActorGroup, CookedMatineeCameraGroup, CookedRendezvousGate,
     CookedTriggerShape, EYE_RIP_CLAPTRAP_FINAL_POS_UU, EarlyCampaignController,
-    OPENING_ACT1_DURATION_SEC, OPENING_ACT2_DURATION_SEC, OPENING_ACT2_ECHO_HANDOVER_SEC,
-    VO_EP1_INTRO_DIG, VO_EP1_WAIT_BECKON, steer_escort_step_with_obstacle_avoidance,
-    subdivide_escort_waypoints,
+    INTERACTABLE_CLAPTRAP_EYE, OPENING_ACT1_DURATION_SEC, OPENING_ACT2_DURATION_SEC,
+    OPENING_ACT2_ECHO_HANDOVER_SEC, VO_EP1_EYE_RECOVERED, VO_EP1_INTRO_DIG, VO_EP1_WAIT_BECKON,
+    steer_escort_step_with_obstacle_avoidance, subdivide_escort_waypoints,
 };
 use ow_host::fast_travel_station::LevelTravelPortalSet;
 use ow_host::hud_movie::{
     Bl2HudState, HUD_BOOTUP_HEALTH_SWF_RATE_SCALE, HudBootupHudState, HudBootupModule,
 };
+use ow_host::movement::Brush;
+use ow_host::movement::collide::CollisionWorld;
+use ow_host::movement::geom::V3;
+use ow_host::movement::mover::{MovementParams, Mover};
+use ow_host::play::world_sync::{GameplayStep, GameplayStepReply, GameplayStepRequest};
+use ow_host::play::{ActionBridge, PlayDrawReport, PlayDrawer, PlayStats, PlayWorld};
+use ow_host::render::Drawer;
+use ow_host::sim::{HudSnapshot, Simulation, UiSnapshot};
 use ow_host::story_actors::{
     StoryActorDrawInstance, StoryActorLayer, StoryActorPose, StoryCombatAnimRole,
     compute_world_pickup_prop_matrix, prioritize_story_cast_archetypes,
     story_actor_world_matrix, story_actor_world_matrix_with_pitch_roll, story_anim_playback,
 };
+use ow_host::world::WorldFrame;
 use ow_host::world::matinee::track::{
     AkEventKey, AkEventTrack, AnimControlKey, AnimControlTrack, ColorScaleTrack, Curve,
     DirectorCut, DirectorTrack, EventKey, EventTrack, FadeTrack, FloatCurve, FloatKey, Key, Mode,
     MoveFrame, MoveTrack, RotMode, SlomoTrack, VisibilityAction, VisibilityCondition,
     VisibilityKey, VisibilityTrack,
 };
+use ow_host::world::matinee::{AkEventCommand, MatineePresentationFrame};
+use ow_mission::kismet::{KismetDialogCommand, KismetRuntimeDiagnostics};
 use ow_save::campaign::CampaignSaveState;
 
 fn make_cooked_eye_rip_matinee_fixture(
@@ -614,9 +636,9 @@ fn p1_a8_escort_subdivision_obstacle_deflection_probe_up_beckon_and_front_door_s
         mid_x - start_x
     );
 
-    // Wait while player lags behind at origin -> wait-beckon VO fires cleanly after >= 8.0 s!
+    // Wait while player lags behind at origin -> wait-beckon VO fires cleanly after >= 12.0 s of silence!
     let mut saw_beckon = false;
-    for _ in 0..120 {
+    for _ in 0..320 {
         let out = ctrl.step(0.1, origin, 0.0, &mut doors);
         if out
             .dialog_requests
@@ -1124,4 +1146,496 @@ fn review_regressions_short_id_vo_eye_rip_slomo_dup_pose_obstacle_wall_and_overr
     assert_eq!(ov.held_prop, Some(StoryHeldPropKind::ClaptrapEye));
     layer.clear_actor_pose_override("boss_kd");
     assert!(layer.actor_pose_override("boss_kd").is_none());
+}
+
+// ================================================================================================
+// Claptrap VO Deduplication & Repeat-Guard Regression Tests (Bugs #1-#5)
+// ================================================================================================
+
+fn vo_test_flat_world() -> CollisionWorld {
+    let lo: V3 = [-20_000.0, -20_000.0, -200.0];
+    let hi: V3 = [20_000.0, 20_000.0, 0.0];
+    let pts: Vec<V3> = (0..8)
+        .map(|i| {
+            [
+                if i & 1 == 0 { lo[0] } else { hi[0] },
+                if i & 2 == 0 { lo[1] } else { hi[1] },
+                if i & 4 == 0 { lo[2] } else { hi[2] },
+            ]
+        })
+        .collect();
+    CollisionWorld::new(vec![
+        Brush::from_hull(&pts, &[], 0).expect("valid synthetic floor brush"),
+    ])
+}
+
+struct ScheduledKismetStep {
+    scheduled: VecDeque<(u64, GameplayStepReply)>,
+    ticks: u64,
+}
+
+impl ScheduledKismetStep {
+    fn new(scheduled: Vec<(u64, GameplayStepReply)>) -> Self {
+        Self {
+            scheduled: VecDeque::from(scheduled),
+            ticks: 0,
+        }
+    }
+}
+
+impl GameplayStep for ScheduledKismetStep {
+    fn step_gameplay(&mut self, _req: &GameplayStepRequest) -> GameplayStepReply {
+        self.ticks += 1;
+        let mut rep = if self
+            .scheduled
+            .front()
+            .is_some_and(|(t, _)| *t == self.ticks)
+        {
+            self.scheduled.pop_front().unwrap().1
+        } else {
+            GameplayStepReply::default()
+        };
+        rep.world_frame.ticks = self.ticks;
+        if rep.kismet_diagnostics.sequences_indexed == 0 {
+            rep.kismet_diagnostics = KismetRuntimeDiagnostics {
+                sequences_indexed: 2,
+                ops_indexed: 12,
+                ..KismetRuntimeDiagnostics::default()
+            };
+        }
+        rep
+    }
+
+    fn initial_frame(&self) -> WorldFrame {
+        WorldFrame::default()
+    }
+
+    fn initial_pawn_snapshots(&self) -> Vec<WorldPawnSnapshot> {
+        Vec::new()
+    }
+
+    fn initial_down_constraints(&self) -> DownConstraints {
+        DownConstraints::for_phase(DownPhase::Alive, &DownConfig::default(), false)
+    }
+
+    fn initial_hud(&self) -> HudSnapshot {
+        HudSnapshot::default()
+    }
+
+    fn initial_ui(&self) -> Option<UiSnapshot> {
+        None
+    }
+
+    fn initial_kismet_active(&self) -> bool {
+        true
+    }
+}
+
+#[test]
+fn bug1_fallback_intro_dig_followed_by_live_kismet_trigger_dispatches_only_once() {
+    // Fallback `VO_EP1_INTRO_DIG` fires after the 0.5 s startup grace window; then at t = 9.0 s
+    // (tick 540 at 60 Hz), live Kismet emits `GearboxSeqAct_TriggerDialog_1` with the same event
+    // (`Ak_Play_VO_Ep2_Pt1_01a_live_Claptrap`). `PlayWorld` must honor `mark_live_kismet_vo_pair`
+    // returning `false`, increment `dialogs_deduplicated`, and NEVER dispatch a duplicate line!
+    let bridge = ActionBridge::default();
+    let mut delayed_reply = GameplayStepReply::default();
+    let short_id = ow_assets::wwise::fnv1_32("play_vo_ep2_pt1_01a_live_claptrap");
+    delayed_reply.kismet_dialogs.push(KismetDialogCommand {
+        ak_event_id: Some(short_id),
+        event_name: VO_EP1_INTRO_DIG.to_string(),
+        speaker_hint: Some("DialogName_Claptrap".to_string()),
+        is_echo: false,
+        output_delay_sec: 4.5,
+        group_path: Some("Glacial_Dynamic.Main_Sequence.GearboxSeqAct_TriggerDialog_1".to_string()),
+        tag_path: Some("Glacial_Dynamic.Tag_IntroDig".to_string()),
+    });
+
+    let origin_f32 = [0.0f32, 0.0, 90.0];
+    let stats = Rc::new(RefCell::new(PlayStats::default()));
+    let mut sim = PlayWorld::new(
+        vo_test_flat_world(),
+        Mover::spawn(MovementParams::maya(), [0.0, 0.0, 90.0], Rotator::new(0, 0, 0)),
+        None,
+        stats,
+    )
+    .with_map_name("Glacial_P")
+    .with_action_bridge(bridge)
+    .with_campaign_save(CampaignSaveState::new_game_opening())
+    .with_gameplay_world(Box::new(ScheduledKismetStep::new(vec![(540, delayed_reply)])));
+
+    let dt = Duration::from_micros(16_667);
+    let mut intro_dig_dispatches = 0usize;
+    for _ in 0..560 {
+        let snap = sim.step(&[], dt).expect("step PlayWorld");
+        for req in &snap.story_dialog_requests {
+            let matches_name = req
+                .event_name
+                .as_deref()
+                .is_some_and(|n| n.eq_ignore_ascii_case(VO_EP1_INTRO_DIG));
+            let matches_id = req.ak_event_id == Some(short_id);
+            if matches_name || matches_id {
+                intro_dig_dispatches += 1;
+            }
+        }
+    }
+
+    assert_eq!(
+        intro_dig_dispatches, 1,
+        "VO_EP1_INTRO_DIG must dispatch ONLY ONCE across fallback + delayed live Kismet"
+    );
+    assert!(
+        sim.kismet_live_telemetry().dialogs_deduplicated >= 1,
+        "delayed live Kismet duplicate must increment dialogs_deduplicated (got {})",
+        sim.kismet_live_telemetry().dialogs_deduplicated
+    );
+
+    // Also verify ShortId <-> event-name correlation covers newly added Ep1 KNOWN_VO entries.
+    let mut ec_corr = EarlyCampaignController::for_map(
+        "Glacial_P",
+        origin_f32,
+        CampaignSaveState::new_game_opening(),
+        LevelTravelPortalSet::empty(),
+    );
+    let eye_rec_sid = ow_assets::wwise::fnv1_32("play_vo_ep2_pt1_38_echox_claptrap");
+    assert!(ec_corr.mark_live_kismet_vo_pair(Some(eye_rec_sid), None));
+    assert!(
+        !ec_corr.mark_live_kismet_vo_pair(None, Some(VO_EP1_EYE_RECOVERED)),
+        "ShortId-only firing of VO_EP1_EYE_RECOVERED must deduplicate subsequent name-based trigger"
+    );
+}
+
+#[test]
+fn bug2_matinee_ak_event_vo_deduplicates_and_routes_new_vo_to_voice_over_bus() {
+    let bridge = ActionBridge::default();
+
+    // Tick 1: Live Kismet fires `VO_EP1_INTRO_DIG` cleanly on VoiceOverBus.
+    let mut tick1 = GameplayStepReply::default();
+    tick1.kismet_dialogs.push(KismetDialogCommand {
+        ak_event_id: Some(ow_assets::wwise::fnv1_32("play_vo_ep2_pt1_01a_live_claptrap")),
+        event_name: VO_EP1_INTRO_DIG.to_string(),
+        speaker_hint: Some("DialogName_Claptrap".to_string()),
+        is_echo: false,
+        output_delay_sec: 3.0,
+        group_path: Some("Synth.DialogGroup_0".to_string()),
+        tag_path: Some("Synth.Tag_0".to_string()),
+    });
+
+    // Tick 2: Matinee `InterpTrackAkEvent` emits:
+    //  (a) already-fired `VO_EP1_INTRO_DIG` -> MUST be skipped (never on SFX bus or VoiceOverBus),
+    //  (b) unfired VO `Ak_Play_VO_Ep2_Pt1_02_live_Claptrap` -> MUST route to `story_dialog_requests`
+    //      (`VoiceOverBus`) and NEVER into `matinee_ak_events` (SFX bus),
+    //  (c) non-VO Matinee SFX `Ak_Play_Cin_Claptrap_Eye_Stolen` -> MUST flow into `matinee_ak_events`.
+    let mut tick2 = GameplayStepReply::default();
+    tick2.matinee_presentation = MatineePresentationFrame {
+        ak_events: vec![
+            AkEventCommand {
+                time_sec: 0.1,
+                event_name: VO_EP1_INTRO_DIG.to_string(),
+            },
+            AkEventCommand {
+                time_sec: 0.2,
+                event_name: "Ak_Play_VO_Ep2_Pt1_02_live_Claptrap".to_string(),
+            },
+            AkEventCommand {
+                time_sec: 0.3,
+                event_name: "Ak_Play_Cin_Claptrap_Eye_Stolen".to_string(),
+            },
+        ],
+        ..MatineePresentationFrame::default()
+    };
+
+    // Tick 3: Re-emitting the Matinee VO from tick 2 must be deduplicated cleanly.
+    let mut tick3 = GameplayStepReply::default();
+    tick3.matinee_presentation = MatineePresentationFrame {
+        ak_events: vec![AkEventCommand {
+            time_sec: 0.4,
+            event_name: "Ak_Play_VO_Ep2_Pt1_02_live_Claptrap".to_string(),
+        }],
+        ..MatineePresentationFrame::default()
+    };
+
+    let stats = Rc::new(RefCell::new(PlayStats::default()));
+    let mut sim = PlayWorld::new(
+        vo_test_flat_world(),
+        Mover::spawn(MovementParams::maya(), [0.0, 0.0, 90.0], Rotator::new(0, 0, 0)),
+        None,
+        stats,
+    )
+    .with_map_name("Glacial_P")
+    .with_action_bridge(bridge.clone())
+    .with_campaign_save(CampaignSaveState::new_game_opening())
+    .with_gameplay_world(Box::new(ScheduledKismetStep::new(vec![
+        (1, tick1),
+        (2, tick2),
+        (3, tick3),
+    ])));
+    let mut drawer = PlayDrawer::new_headless(Rc::new(RefCell::new(PlayDrawReport::default())))
+        .with_action_bridge(bridge);
+
+    let dt = Duration::from_micros(16_667);
+    let snap1 = sim.step(&[], dt).expect("tick 1");
+    drawer.snapshot(&snap1);
+    assert_eq!(snap1.story_dialog_requests.len(), 1);
+    assert_eq!(
+        snap1.story_dialog_requests[0].event_name.as_deref(),
+        Some(VO_EP1_INTRO_DIG)
+    );
+
+    let snap2 = sim.step(&[], dt).expect("tick 2");
+    drawer.snapshot(&snap2);
+    // Already-fired VO skipped; new Matinee VO routed to VoiceOverBus (`story_dialog_requests`).
+    assert!(
+        !snap2
+            .story_dialog_requests
+            .iter()
+            .any(|d| d.event_name.as_deref() == Some(VO_EP1_INTRO_DIG)),
+        "already-fired Matinee VO must NOT re-enter story_dialog_requests"
+    );
+    assert!(
+        snap2
+            .story_dialog_requests
+            .iter()
+            .any(|d| d.event_name.as_deref() == Some("Ak_Play_VO_Ep2_Pt1_02_live_Claptrap")),
+        "unfired Matinee VO must route through VoiceOverBus (story_dialog_requests)"
+    );
+    // Neither VO event may enter `matinee_ak_events` (SFX bus); non-VO cinematic SFX still does!
+    assert_eq!(
+        drawer.last_bridged_matinee_ak_events(),
+        &["Ak_Play_Cin_Claptrap_Eye_Stolen".to_string()],
+        "only non-VO Matinee SFX should reach PlayDrawer's bridged_matinee_ak_events"
+    );
+    assert!(sim.kismet_live_telemetry().dialogs_deduplicated >= 1);
+
+    let snap3 = sim.step(&[], dt).expect("tick 3");
+    drawer.snapshot(&snap3);
+    assert!(
+        !snap3
+            .story_dialog_requests
+            .iter()
+            .any(|d| d.event_name.as_deref() == Some("Ak_Play_VO_Ep2_Pt1_02_live_Claptrap")),
+        "second Matinee emission of same VO must be deduplicated"
+    );
+    assert!(drawer.last_bridged_matinee_ak_events().is_empty());
+    assert!(sim.kismet_live_telemetry().dialogs_deduplicated >= 2);
+}
+
+#[test]
+fn bug3_wait_beckon_respects_silence_12s_delay_30s_cooldown_cap2_and_resets_at_next_stop() {
+    let origin = [0.0f32, 0.0, 0.0];
+    let signpost_pos = [400.0f32, 0.0, 0.0];
+    let door_pos = [900.0f32, 0.0, 0.0];
+
+    let mut gates: [Option<CookedRendezvousGate>; 5] = Default::default();
+    gates[Chapter1RendezvousRole::Signpost.index()] = Some(CookedRendezvousGate {
+        role: Chapter1RendezvousRole::Signpost,
+        trigger: CookedTriggerShape::Cylinder {
+            center_uu: signpost_pos,
+            radius_uu: 180.0,
+            half_height_uu: 150.0,
+        },
+        secondary_trigger: None,
+        claptrap_wait_node_uu: [signpost_pos[0] - 40.0, 0.0, 0.0],
+        claptrap_action_node_uu: None,
+    });
+    gates[Chapter1RendezvousRole::FrontDoor.index()] = Some(CookedRendezvousGate {
+        role: Chapter1RendezvousRole::FrontDoor,
+        trigger: CookedTriggerShape::Cylinder {
+            center_uu: door_pos,
+            radius_uu: 180.0,
+            half_height_uu: 150.0,
+        },
+        secondary_trigger: None,
+        claptrap_wait_node_uu: [door_pos[0] - 40.0, 0.0, 0.0],
+        claptrap_action_node_uu: None,
+    });
+    let mut anchors = CookedChapter1Anchors::default();
+    anchors.rendezvous_gates = gates;
+
+    let mut doors = DoorsState::empty();
+    let mut ctrl = EarlyCampaignController::for_map(
+        "Glacial_P",
+        origin,
+        CampaignSaveState::new_game_opening(),
+        LevelTravelPortalSet::empty(),
+    )
+    .with_cooked_chapter1_anchors(anchors);
+    ctrl.skip_opening_cinematic();
+
+    // Let Claptrap walk to the Signpost wait node and stay lagging behind at origin for 180 s.
+    let mut beckon_times_stop1 = Vec::new();
+    let mut elapsed_sec = 0.0f32;
+    for _ in 0..1800 {
+        let out = ctrl.step(0.1, origin, 0.0, &mut doors);
+        elapsed_sec += 0.1;
+        if out
+            .dialog_requests
+            .iter()
+            .any(|d| d.event_name.as_deref() == Some(VO_EP1_WAIT_BECKON))
+        {
+            beckon_times_stop1.push(elapsed_sec);
+        }
+    }
+
+    assert_eq!(
+        beckon_times_stop1.len(),
+        2,
+        "VO_EP1_WAIT_BECKON must be capped at at most 2 per rendezvous stop (got {:?})",
+        beckon_times_stop1
+    );
+    assert!(
+        beckon_times_stop1[0] >= 12.0,
+        "first beckon must wait at least 12.0 s after silence (fired at {} s)",
+        beckon_times_stop1[0]
+    );
+    let gap = beckon_times_stop1[1] - beckon_times_stop1[0];
+    assert!(
+        gap >= 30.0,
+        "second beckon must respect >= 30.0 s cooldown after first beckon (gap was {} s)",
+        gap
+    );
+
+    // Move player into Signpost trigger -> Claptrap advances to FrontDoor stop, resetting the cap!
+    let _ = ctrl.step(0.1, signpost_pos, 0.0, &mut doors);
+    let mut beckon_count_stop2 = 0usize;
+    for _ in 0..1200 {
+        // Stay at signpost_pos while Claptrap waits at FrontDoor (`door_pos`).
+        let out = ctrl.step(0.1, signpost_pos, 0.0, &mut doors);
+        if out
+            .dialog_requests
+            .iter()
+            .any(|d| d.event_name.as_deref() == Some(VO_EP1_WAIT_BECKON))
+        {
+            beckon_count_stop2 += 1;
+        }
+    }
+    assert_eq!(
+        beckon_count_stop2, 2,
+        "beckon cap must reset cleanly at the next rendezvous stop and still cap at 2 (got {})",
+        beckon_count_stop2
+    );
+}
+
+#[test]
+fn bug4_knuckle_dragger_defeat_plus_eye_pickup_emits_eye_recovered_vo_only_once() {
+    let origin = [0.0f32, 0.0, 0.0];
+    let kd_pos = [300.0f32, 0.0, 0.0];
+    let mut doors = DoorsState::empty();
+
+    let mut ctrl = EarlyCampaignController::for_map(
+        "Glacial_P",
+        origin,
+        CampaignSaveState::new_game_opening(),
+        LevelTravelPortalSet::empty(),
+    );
+    ctrl.skip_opening_cinematic();
+    // Advance past the 16 s HUD bootup sequence so subsequent ECHO lines emit immediately.
+    for _ in 0..170 {
+        let _ = ctrl.step(0.1, origin, 0.0, &mut doors);
+    }
+
+    let mut eye_recovered_emits = 0usize;
+
+    // 1. Defeating Knuckle Dragger triggers `VO_EP1_EYE_RECOVERED` and spawns Claptrap's Eye.
+    let _ = ctrl.notify_external_boss_defeated(BOSS_ID_KNUCKLE_DRAGGER, None, kd_pos, &mut doors);
+    let eye_pos = ctrl
+        .interactables()
+        .get_by_id(INTERACTABLE_CLAPTRAP_EYE)
+        .expect("Knuckle Dragger defeat must spawn INTERACTABLE_CLAPTRAP_EYE")
+        .position_uu;
+    let out_after_defeat = ctrl.step(0.1, eye_pos, 0.0, &mut doors);
+    eye_recovered_emits += out_after_defeat
+        .dialog_requests
+        .iter()
+        .filter(|d| d.event_name.as_deref() == Some(VO_EP1_EYE_RECOVERED))
+        .count();
+
+    // 2. Picking up `INTERACTABLE_CLAPTRAP_EYE` must NOT re-emit `VO_EP1_EYE_RECOVERED`!
+    let pickup_out = ctrl
+        .interact(eye_pos, [1.0, 0.0, 0.0], &mut doors)
+        .expect("interacting at eye_pos must collect Claptrap's Eye");
+    assert_eq!(pickup_out.target_id, INTERACTABLE_CLAPTRAP_EYE);
+    for _ in 0..20 {
+        let out_after_pickup = ctrl.step(0.1, eye_pos, 0.0, &mut doors);
+        eye_recovered_emits += out_after_pickup
+            .dialog_requests
+            .iter()
+            .filter(|d| d.event_name.as_deref() == Some(VO_EP1_EYE_RECOVERED))
+            .count();
+    }
+
+    assert_eq!(
+        eye_recovered_emits, 1,
+        "VO_EP1_EYE_RECOVERED must emit ONLY ONCE across boss defeat + eye pickup"
+    );
+}
+
+#[test]
+fn bug5_dialog_queue_rejects_duplicate_in_flight_queued_and_recent_replay_events() {
+    let mut q = DialogQueueState::new();
+    let make_vo = |id: u64, event_name: Option<&str>, ak_event_id: Option<u32>, prio: u8| {
+        DialogLineRequest {
+            line_id: id,
+            speaker: "Claptrap".to_string(),
+            subtitle_text: format!("Synthetic line {id}"),
+            portrait_hint: Some("Claptrap".to_string()),
+            wem_source_id: None,
+            ak_event_id,
+            event_name: event_name.map(str::to_string),
+            is_echo: false,
+            priority: prio,
+            fallback_duration_sec: 2.0,
+        }
+    };
+
+    let sid = ow_assets::wwise::fnv1_32("play_vo_ep2_pt1_01a_live_claptrap");
+    assert_eq!(
+        q.enqueue(make_vo(1, Some(VO_EP1_INTRO_DIG), None, 90), None),
+        DialogEnqueueOutcome::StartedImmediately
+    );
+    // Duplicate active by exact name, stripped Ak_ name, or matching ShortId -> Deduplicated!
+    assert_eq!(
+        q.enqueue(make_vo(2, Some(VO_EP1_INTRO_DIG), None, 95), None),
+        DialogEnqueueOutcome::Deduplicated
+    );
+    assert_eq!(
+        q.enqueue(make_vo(3, Some("Play_VO_Ep2_Pt1_01a_live_Claptrap"), None, 95), None),
+        DialogEnqueueOutcome::Deduplicated
+    );
+    assert_eq!(
+        q.enqueue(make_vo(4, None, Some(sid), 95), None),
+        DialogEnqueueOutcome::Deduplicated
+    );
+
+    // Distinct second line queues normally, and a duplicate of the queued line is also rejected!
+    assert_eq!(
+        q.enqueue(make_vo(5, Some("Ak_Play_VO_Ep2_Pt1_02_live_Claptrap"), None, 90), None),
+        DialogEnqueueOutcome::Queued
+    );
+    assert_eq!(
+        q.enqueue(make_vo(6, Some("Ak_Play_VO_Ep2_Pt1_02_live_Claptrap"), None, 90), None),
+        DialogEnqueueOutcome::Deduplicated
+    );
+    assert_eq!(q.pending_count(), 1);
+
+    // Finish line 1 (2.0 s) and line 2 (2.0 s) -> line 1 enters recent-replay cooldown (10.0 s).
+    assert!(q.advance(2.0).is_some());
+    assert!(q.advance(2.0).is_none());
+    assert!(!q.is_active());
+
+    // Still within 10.0 s of line 1 completion (only 2.0 s elapsed since line 1 finished) -> Deduplicated!
+    assert_eq!(
+        q.enqueue(make_vo(7, Some(VO_EP1_INTRO_DIG), None, 90), None),
+        DialogEnqueueOutcome::Deduplicated
+    );
+    assert_eq!(
+        q.enqueue(make_vo(8, None, Some(sid), 90), None),
+        DialogEnqueueOutcome::Deduplicated
+    );
+
+    // Advance past the 10.0 s cooldown -> identical event is accepted again cleanly!
+    let _ = q.advance(DIALOG_RECENT_REPLAY_COOLDOWN_SEC + 0.1);
+    assert_eq!(
+        q.enqueue(make_vo(9, Some(VO_EP1_INTRO_DIG), None, 90), None),
+        DialogEnqueueOutcome::StartedImmediately
+    );
 }

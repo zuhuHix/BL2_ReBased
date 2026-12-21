@@ -682,6 +682,14 @@ impl ActiveDialogLine {
     }
 }
 
+/// Maximum number of recently completed VO events remembered by [`DialogQueueState`] to prevent
+/// immediate back-to-back replays across subsystems (**UNVERIFIED** host guard).
+pub const MAX_RECENT_DIALOG_EVENTS: usize = 16;
+
+/// Cooldown window (seconds) after a VO event completes during which an identical `event_name` or
+/// `ak_event_id` is ignored by [`DialogQueueState::enqueue`] (**UNVERIFIED** host guard).
+pub const DIALOG_RECENT_REPLAY_COOLDOWN_SEC: f32 = 10.0;
+
 /// Result returned by [`DialogQueueState::enqueue`] and [`AudioEngine::enqueue_dialog`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DialogEnqueueOutcome {
@@ -693,12 +701,67 @@ pub enum DialogEnqueueOutcome {
     Queued,
     /// Queue was at [`MAX_DIALOG_QUEUE_LEN`] with strictly higher-priority lines; request was dropped.
     DroppedQueueFull,
+    /// Request matched an active, queued, or recently completed VO event (`event_name` or
+    /// `ak_event_id`) and was ignored to prevent overlapping or back-to-back replay (**UNVERIFIED**).
+    Deduplicated,
 }
 
 #[derive(Debug, Clone)]
 struct QueuedDialogEntry {
     request: DialogLineRequest,
     clip: Option<Arc<PcmClip>>,
+}
+
+#[derive(Debug, Clone)]
+struct RecentDialogEvent {
+    event_name_norm: Option<String>,
+    ak_event_id: Option<u32>,
+    remaining_cooldown_sec: f32,
+}
+
+fn normalize_dialog_event_key(event_name: Option<&str>) -> Option<String> {
+    let trimmed = event_name?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let canonical = lower.strip_prefix("ak_").unwrap_or(&lower);
+    if canonical.is_empty() {
+        None
+    } else {
+        Some(canonical.to_string())
+    }
+}
+
+fn dialog_event_keys_match(
+    name_a: Option<&str>,
+    id_a: Option<u32>,
+    name_b: Option<&str>,
+    id_b: Option<u32>,
+) -> bool {
+    if let (Some(a), Some(b)) = (name_a, name_b)
+        && a == b
+    {
+        return true;
+    }
+    if let (Some(a), Some(b)) = (id_a, id_b)
+        && a == b
+    {
+        return true;
+    }
+    if let (Some(name), Some(id)) = (name_a, id_b)
+        && (ow_assets::wwise::fnv1_32(name) == id
+            || ow_assets::wwise::fnv1_32(&format!("ak_{name}")) == id)
+    {
+        return true;
+    }
+    if let (Some(id), Some(name)) = (id_a, name_b)
+        && (ow_assets::wwise::fnv1_32(name) == id
+            || ow_assets::wwise::fnv1_32(&format!("ak_{name}")) == id)
+    {
+        return true;
+    }
+    false
 }
 
 /// Transition emitted when [`DialogQueueState::advance`] promotes a queued line to active playback.
@@ -741,6 +804,7 @@ pub struct DialogQueueState {
     active: Option<ActiveDialogLine>,
     active_clip: Option<Arc<PcmClip>>,
     pending: VecDeque<QueuedDialogEntry>,
+    recent_events: VecDeque<RecentDialogEvent>,
     duck_factor: f32,
 }
 
@@ -756,6 +820,7 @@ impl DialogQueueState {
             active: None,
             active_clip: None,
             pending: VecDeque::new(),
+            recent_events: VecDeque::new(),
             duck_factor: 1.0,
         }
     }
@@ -786,12 +851,94 @@ impl DialogQueueState {
         self.duck_factor
     }
 
+    /// Returns `true` if `event_name` or `ak_event_id` matches the currently active line, any
+    /// queued pending line, or any recently completed line still within
+    /// [`DIALOG_RECENT_REPLAY_COOLDOWN_SEC`].
+    pub fn is_event_active_queued_or_recent(
+        &self,
+        event_name: Option<&str>,
+        ak_event_id: Option<u32>,
+    ) -> bool {
+        let norm = normalize_dialog_event_key(event_name);
+        if norm.is_none() && ak_event_id.is_none() {
+            return false;
+        }
+        if let Some(active) = self.active.as_ref() {
+            let active_norm = normalize_dialog_event_key(active.event_name.as_deref());
+            if dialog_event_keys_match(
+                norm.as_deref(),
+                ak_event_id,
+                active_norm.as_deref(),
+                active.ak_event_id,
+            ) {
+                return true;
+            }
+        }
+        for entry in &self.pending {
+            let entry_norm = normalize_dialog_event_key(entry.request.event_name.as_deref());
+            if dialog_event_keys_match(
+                norm.as_deref(),
+                ak_event_id,
+                entry_norm.as_deref(),
+                entry.request.ak_event_id,
+            ) {
+                return true;
+            }
+        }
+        for recent in &self.recent_events {
+            if recent.remaining_cooldown_sec > 0.0
+                && dialog_event_keys_match(
+                    norm.as_deref(),
+                    ak_event_id,
+                    recent.event_name_norm.as_deref(),
+                    recent.ak_event_id,
+                )
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn record_recent(&mut self, event_name: Option<&str>, ak_event_id: Option<u32>, elapsed_after_sec: f32) {
+        let event_name_norm = normalize_dialog_event_key(event_name);
+        if event_name_norm.is_none() && ak_event_id.is_none() {
+            return;
+        }
+        let rem = (DIALOG_RECENT_REPLAY_COOLDOWN_SEC - elapsed_after_sec.max(0.0)).max(0.0);
+        if rem <= 0.0 {
+            return;
+        }
+        self.recent_events.retain(|entry| {
+            !dialog_event_keys_match(
+                event_name_norm.as_deref(),
+                ak_event_id,
+                entry.event_name_norm.as_deref(),
+                entry.ak_event_id,
+            )
+        });
+        while self.recent_events.len() >= MAX_RECENT_DIALOG_EVENTS {
+            self.recent_events.pop_front();
+        }
+        self.recent_events.push_back(RecentDialogEvent {
+            event_name_norm,
+            ak_event_id,
+            remaining_cooldown_sec: rem,
+        });
+    }
+
     /// Enqueues a dialogue line with an optional decoded PCM clip.
     ///
+    /// - If `request` has a non-empty `event_name` or `Some(ak_event_id)` matching an active,
+    ///   pending, or recently completed line (within [`DIALOG_RECENT_REPLAY_COOLDOWN_SEC`]),
+    ///   returns [`DialogEnqueueOutcome::Deduplicated`] without enqueueing a duplicate.
     /// - If idle, starts immediately.
     /// - If `request.priority > active.priority`, immediately preempts the active line.
     /// - Otherwise inserts into the bounded queue in stable priority-FIFO order (equal-priority lines strictly FIFO).
     pub fn enqueue(&mut self, request: DialogLineRequest, clip: Option<Arc<PcmClip>>) -> DialogEnqueueOutcome {
+        if self.is_event_active_queued_or_recent(request.event_name.as_deref(), request.ak_event_id) {
+            return DialogEnqueueOutcome::Deduplicated;
+        }
         let usable_clip = clip.filter(|c| c.frame_count() > 0 && c.sample_rate > 0);
         match self.active.as_ref() {
             None => {
@@ -839,6 +986,13 @@ impl DialogQueueState {
     /// caller can push the newly promoted clip onto [`VoiceOverBus`].
     pub fn advance(&mut self, dt_sec: f32) -> Option<DialogStartTransition> {
         let dt = if dt_sec.is_finite() && dt_sec > 0.0 { dt_sec } else { 0.0 };
+        if dt > 0.0 {
+            for recent in &mut self.recent_events {
+                recent.remaining_cooldown_sec = (recent.remaining_cooldown_sec - dt).max(0.0);
+            }
+            self.recent_events
+                .retain(|recent| recent.remaining_cooldown_sec > 0.0);
+        }
         let mut promoted = None;
 
         if let Some(active) = self.active.as_mut() {
@@ -851,8 +1005,11 @@ impl DialogQueueState {
             self.duck_factor = step_duck_factor(self.duck_factor, true, active_dt);
 
             if active.remaining_sec <= 0.0 {
-                self.active = None;
+                let finished = self.active.take();
                 self.active_clip = None;
+                if let Some(done) = finished {
+                    self.record_recent(done.event_name.as_deref(), done.ak_event_id, leftover_dt);
+                }
                 if let Some(next) = self.pending.pop_front() {
                     let line_id = next.request.line_id;
                     let is_echo = next.request.is_echo;
@@ -884,6 +1041,7 @@ impl DialogQueueState {
         self.active = None;
         self.active_clip = None;
         self.pending.clear();
+        self.recent_events.clear();
     }
 
     /// Attaches an asynchronously decoded PCM clip to the active or queued dialogue line matching `line_id`.
@@ -3086,7 +3244,11 @@ impl AudioEngine {
             self.pick_counter = self.pick_counter.wrapping_add(1);
 
             let outcome = self.dialog_queue.enqueue(request, None);
-            if outcome != DialogEnqueueOutcome::DroppedQueueFull && has_sources {
+            if !matches!(
+                outcome,
+                DialogEnqueueOutcome::DroppedQueueFull | DialogEnqueueOutcome::Deduplicated
+            ) && has_sources
+            {
                 let submitted = self.submit_decode_job_with_priority(
                     DecodeKey::DialogLine(line_id),
                     DecodeJob::DialogLine {
@@ -4526,11 +4688,12 @@ impl AudioEngine {
     }
 }
 
-fn is_vo_event_name(event_name: &str) -> bool {
-    let lower = event_name.to_ascii_lowercase();
+pub(crate) fn is_vo_event_name(event_name: &str) -> bool {
+    let lower = event_name.trim().to_ascii_lowercase();
     lower.contains("_vo_")
         || lower.contains("_voct_")
         || lower.contains("_vosq_")
+        || lower.starts_with("vo_")
         || lower.starts_with("play_vo")
         || lower.starts_with("ak_play_vo")
 }
