@@ -2508,8 +2508,8 @@ pub fn register_host_off_packs(vm: &mut Vm) -> Result<(), VmError> {
             }),
         )?;
     }
-    // `WillowLeviathanService.NewPlaySession(object)` (host Off only, keep-existing; offline telemetry no-op;
-    // UNVERIFIED).
+    // `WillowLeviathanService.NewPlaySession(object)` and `IsLeviathanEnabled()` (host Off only, keep-existing;
+    // offline telemetry no-op; UNVERIFIED).
     if !vm.is_bound_in("WillowGame", "WillowLeviathanService.NewPlaySession(object)") {
         vm.register_native_in(
             "WillowGame",
@@ -2521,6 +2521,50 @@ pub fn register_host_off_packs(vm: &mut Vm) -> Result<(), VmError> {
                         ow_world::world::player_login::RECORD,
                     )
                     .into());
+                }
+                Ok(Value::None)
+            }),
+        )?;
+    }
+    if !vm.is_bound_in("WillowGame", "WillowLeviathanService.IsLeviathanEnabled()") {
+        vm.register_native_in(
+            "WillowGame",
+            "WillowLeviathanService.IsLeviathanEnabled()",
+            Rc::new(|c| {
+                if c.vm.parity != ParityMode::Off {
+                    return Err(ow_core::NotYet::not_ported(
+                        "WillowLeviathanService.IsLeviathanEnabled under ParityMode::Reference",
+                        ow_world::world::player_login::RECORD,
+                    )
+                    .into());
+                }
+                Ok(Value::Bool(false))
+            }),
+        )?;
+    }
+    // `Engine.SkeletalMeshComponent.Blink(float,float)`: eyelid blink presentation animation triggered by
+    // `WillowPawn.TryBlink` timer (~1.4s after spawn; host Off only, keep-existing; UNVERIFIED).
+    if !vm.is_bound_in("Engine", "SkeletalMeshComponent.Blink(float,float)") {
+        vm.register_native_in(
+            "Engine",
+            "SkeletalMeshComponent.Blink(float,float)",
+            Rc::new(|c| {
+                if c.vm.parity != ParityMode::Off {
+                    return Err(ow_core::NotYet::not_ported(
+                        "SkeletalMeshComponent.Blink under ParityMode::Reference",
+                        ow_world::world::player_login::RECORD,
+                    )
+                    .into());
+                }
+                let me = c.this.ok_or_else(|| VmError::Script {
+                    function: "SkeletalMeshComponent.Blink".into(),
+                    message: "called without a SkeletalMeshComponent receiver".into(),
+                })?;
+                if c.vm.space.heap.get(me)?.destroyed {
+                    return Err(VmError::Script {
+                        function: "SkeletalMeshComponent.Blink".into(),
+                        message: "receiver SkeletalMeshComponent is destroyed".into(),
+                    });
                 }
                 Ok(Value::None)
             }),
@@ -2831,6 +2875,23 @@ pub fn build_installed_with_packages(
         {
             col.index_world_actors(&world.vm);
         }
+        // Install KismetRuntime + LevelSequenceBringup BEFORE bring_up_play_world_with so BeginPlay and
+        // NotifyMatchStarted are captured directly on the live Off path (Phase 2B; UNVERIFIED).
+        let matinee_rt = Rc::new(RefCell::new(
+            matinee::MatineeRuntime::default()
+                .with_live_play_diagnostics(true)
+                .with_kismet_driven(true),
+        ));
+        let dialog_pkg = PackageName::parse("Startup")
+            .ok()
+            .and_then(|p| world.vm.defs.packages().loaded_named(&p).ok().flatten());
+        let kismet_rt = Rc::new(RefCell::new(kismet_runtime::KismetRuntime::new(
+            Rc::clone(&matinee_rt),
+            dialog_pkg,
+        )));
+        kismet_runtime::install_kismet_runtime(&mut world, Rc::clone(&kismet_rt))
+            .map_err(|e| format!("installing KismetRuntime for {map}: {e}"))?;
+
         let root = cooked
             .parent()
             .and_then(Path::parent)
@@ -2874,21 +2935,36 @@ pub fn build_installed_with_packages(
         for (k, &v) in &bindings.unresolved_classes {
             insert_capped_diag(&mut diag.unresolved_classes, k.clone(), v);
         }
-        let runtime = Rc::new(RefCell::new(
-            matinee::MatineeRuntime::from_graph(&graph).with_live_play_diagnostics(true),
-        ));
+        *matinee_rt.borrow_mut() = matinee::MatineeRuntime::from_graph(&graph)
+            .with_live_play_diagnostics(true)
+            .with_kismet_driven(true);
+        let root_seqs = world.game_sequences().to_vec();
+        kismet_rt
+            .borrow_mut()
+            .index_world_sequences(&mut world.vm, &root_seqs);
         let diag_rc = Rc::new(RefCell::new(diag));
         ow_world::world::enable_live_play_tick_policy(&mut world.vm).map_err(|e| e.to_string())?;
         world
             .vm
             .add_service(HostDiagnosticsService {
                 diag: Rc::clone(&diag_rc),
-                matinee: Some(Rc::clone(&runtime)),
+                matinee: Some(Rc::clone(&matinee_rt)),
             })
             .map_err(|e| e.to_string())?;
         summary.game_sequences = world.game_sequences().len();
         summary.diagnostics = read_world_diagnostics(&world.vm);
-        install_physics_with_matinee(&mut world, bindings, runtime)?;
+        // Install physics step backed by `matinee_rt`; `KISMET_TICK_HOOK_KEY` owns ticking `MatineeRuntime` so
+        // Matinee never double-ticks and every `fired_outputs` event routes straight back into Kismet.
+        let bindings = Rc::new(bindings);
+        let phys_rt = Rc::clone(&matinee_rt);
+        world
+            .set_physics_step(Rc::new(move |vm: &mut Vm, actor: ObjRef, dt: f32| {
+                let rt = phys_rt
+                    .try_borrow()
+                    .map_err(|_| VmError::ServiceBorrowed("MatineeRuntime"))?;
+                run_physics_step_with_matinee(vm, actor, dt, &bindings, &rt)
+            }))
+            .map_err(|e| e.to_string())?;
         summary.load_time = started.elapsed();
         Ok((world, summary))
     } else {
@@ -3309,6 +3385,7 @@ fn host_live_set_rotation(c: &mut ow_vm::api::NativeCall<'_>) -> Result<Value, V
     Ok(Value::Bool(true))
 }
 
+pub mod kismet_runtime;
 pub mod matinee;
 pub mod maya_preload;
 

@@ -1,0 +1,3493 @@
+//! Unified VM-native, multi-sublevel, zero-map-hardcoded UE3/Gearbox Kismet runtime (`ParityMode::Off` only).
+//!
+//! AI-assisted (Antigravity / Gemini 4 Neon). Phase 2B implementation over `ow_world::World::game_sequences()`,
+//! `ow_world::world::LevelSequenceBringup`, `ow_world::world::add_tick_hook`, [`super::matinee::MatineeRuntime`],
+//! and [`ow_mission::dialog::DialogSystem`].
+//!
+//! **UNVERIFIED status:** All live Kismet execution rules, variable reads/writes, Matinee impulse routing, dialog
+//! trigger fallbacks, and structured command emissions here remain **UNVERIFIED** against the running
+//! `Borderlands2.exe`.
+//!
+//! **`ParityMode::Reference` invariance:** Installing or ticking [`KismetRuntime`] refuses `ParityMode::Reference`
+//! write-free and load-free with `NotYet::not_ported`.
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::rc::Rc;
+
+use ow_core::rand::{CrtStream, Rand15};
+use ow_core::units::Rotator;
+use ow_core::{DetMap, DetSet, NotYet, ParityMode};
+use ow_mission::dialog::{AkEventInfo, DialogSystem, Handle as DialogHandle, Line as DialogLine, read_ak_event_info};
+use ow_mission::kismet::{
+    KismetAiCommand, KismetCameraFadeState, KismetDialogCommand, KismetDoorCommand, KismetMissionCommand,
+    KismetPopulationCommand, KismetRuntimeDiagnostics, MAX_KISMET_IMPULSES_PER_TICK,
+};
+use ow_object::heap::{ObjectSpace, Origin};
+use ow_object::ids::{ClassId, ObjRef, PropAddr};
+use ow_object::layout::PropKind;
+use ow_object::value::{StructValue, Value};
+use ow_package::PackageId;
+use ow_vm::api::Vm;
+use ow_vm::error::VmError;
+use ow_world::world::{GameSequences, SequenceBringupEvent, World, add_tick_hook, set_level_sequence_bringup};
+
+use super::matinee::{
+    self, EXTERNAL_VARIABLE_CLASS, Input as MatineeInput, MatineePresentationFrame, MatineeRuntime,
+    NAMED_VARIABLE_CLASS, OBJECT_LIST_VARIABLE_CLASS, OBJECT_VOLUME_VARIABLE_CLASS, PLAYER_VARIABLE_CLASS,
+};
+use super::{OBJECT_VARIABLE_CLASS, field, read, rotator_of, vector_of};
+
+/// Record cited by `NotYet` refusals emitted by this module.
+pub const RECORD: &str = "NATIVE_KISMET_MATINEE.md; NATIVE_MISSION_DISPATCH.md (A4); NATIVE_DIALOG.md";
+
+/// Key under which `KismetRuntime` registers its Off-only per-tick hook on `ow-world`.
+pub const KISMET_TICK_HOOK_KEY: &str = "ow-host::kismet";
+
+/// Synthetic event input sentinel: an entered `SequenceEvent` fires its outputs directly.
+const EVENT_ALL_OUTPUTS: i32 = -1;
+/// Specific output index encoded as `-(output_idx + 2)` when an event activates a subset of outputs
+/// (e.g. `SeqEvent_LevelLoaded` firing `"Loaded and Visible"` / `"Beginning of Level"` without `"Level Unloaded"`).
+const EVENT_SINGLE_OUTPUT_BASE: i32 = -2;
+
+/// Maximum depth when walking nested `Engine.Sequence` trees or dialog node chains (cycle guard).
+const MAX_GRAPH_DEPTH: usize = 32;
+
+/// Fallback line duration (seconds) when a triggered dialog `AkEvent` carries neither `MaxDuration` nor
+/// `MinDuration` and no external audio duration callback is wired (**UNVERIFIED**).
+const DEFAULT_KISMET_DIALOG_DURATION_SEC: f32 = 1.5;
+
+/// One frame's drained Kismet + Matinee presentation and gameplay command outputs (`Send` across threads).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct KismetFrameOutputs {
+    pub matinee_presentation: MatineePresentationFrame,
+    pub dialogs: Vec<KismetDialogCommand>,
+    pub camera_fade: Option<KismetCameraFadeState>,
+    pub population_cmds: Vec<KismetPopulationCommand>,
+    pub ai_cmds: Vec<KismetAiCommand>,
+    pub mission_cmds: Vec<KismetMissionCommand>,
+    pub door_cmds: Vec<KismetDoorCommand>,
+    pub diagnostics: KismetRuntimeDiagnostics,
+}
+
+#[derive(Debug, Clone)]
+struct DelayedImpulse {
+    due: f64,
+    order: u64,
+    op: ObjRef,
+    input: i32,
+}
+
+#[derive(Debug, Clone)]
+enum LatentOp {
+    Delay {
+        op: ObjRef,
+        remaining_sec: f64,
+        paused: bool,
+        output_idx: usize,
+    },
+    Dialog {
+        op: ObjRef,
+        handle: Option<DialogHandle>,
+        remaining_sec: Option<f64>,
+        finish_output_idx: usize,
+    },
+    CameraFade {
+        op: ObjRef,
+        state: KismetCameraFadeState,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct CapturedDialogLine {
+    ak_event_id: Option<u32>,
+    event_name: String,
+    speaker_hint: Option<String>,
+    is_echo: bool,
+    output_delay_sec: f32,
+    group_path: Option<String>,
+    tag_path: Option<String>,
+}
+
+/// VM service wrapper exposing [`KismetRuntime`] to native/host callers via `vm.service::<KismetRuntimeService>()`.
+pub struct KismetRuntimeService {
+    pub runtime: Rc<RefCell<KismetRuntime>>,
+}
+
+/// Unified VM-native multi-sublevel Kismet runtime (`ParityMode::Off` only; UNVERIFIED in game).
+pub struct KismetRuntime {
+    matinee: Rc<RefCell<MatineeRuntime>>,
+    dialog: DialogSystem,
+    captured_dialog_lines: Rc<RefCell<Vec<CapturedDialogLine>>>,
+    /// Pending lifecycle flags queued by `LevelSequenceBringup` during map bring-up and drained on tick 1.
+    pending_begin_play: bool,
+    match_started_notified: bool,
+    pending_level_startup: bool,
+    pending_level_beginning: bool,
+    pending_level_loaded: bool,
+    startup_events_fired: bool,
+    /// Indexed sequence graph across all loaded levels and nested sub-sequences.
+    sequences: DetSet<ObjRef>,
+    ops: DetSet<ObjRef>,
+    op_classes: DetMap<ObjRef, String>,
+    op_outer: DetMap<ObjRef, ObjRef>,
+    sub_sequences_by_name: DetMap<String, Vec<ObjRef>>,
+    level_loaded_events: Vec<ObjRef>,
+    level_startup_events: Vec<ObjRef>,
+    remote_events: DetMap<String, Vec<ObjRef>>,
+    mission_remote_events: DetMap<String, Vec<ObjRef>>,
+    custom_events: DetMap<String, Vec<ObjRef>>,
+    sequence_activated_events: DetMap<ObjRef, Vec<(String, ObjRef)>>,
+    events_by_originator: DetMap<ObjRef, Vec<ObjRef>>,
+    vars_by_seq_and_name: DetMap<(ObjRef, String), Vec<ObjRef>>,
+    /// Execution state.
+    now: f64,
+    order: u64,
+    stack: Vec<ObjRef>,
+    pending_inputs: DetMap<ObjRef, VecDeque<i32>>,
+    collected: Vec<(ObjRef, i32)>,
+    delayed_queue: Vec<DelayedImpulse>,
+    latent_ops: Vec<LatentOp>,
+    /// Per-event activation bookkeeping (`TriggerCount` & `LastTriggerTime`) for events without heap slots.
+    event_trigger_counts: DetMap<ObjRef, i32>,
+    event_last_trigger_time: DetMap<ObjRef, f64>,
+    /// Per-op runtime state for `SeqAct_Switch` / `SeqAct_Gate` / `SeqAct_AndGate`.
+    switch_cursor: DetMap<ObjRef, usize>,
+    gate_open: DetMap<ObjRef, bool>,
+    gate_close_count: DetMap<ObjRef, i32>,
+    and_gate_fired_inputs: DetMap<ObjRef, DetSet<i32>>,
+    /// Active camera fade state (persists while fading or `hold_when_finished`).
+    active_camera_fade: Option<KismetCameraFadeState>,
+    /// Lazily discovered `GearboxDialogGroup` exports across loaded packages for talker-owned `TriggerDialog`
+    /// lookups when no explicit `Group` property is set on the op (cached once per runtime; UNVERIFIED).
+    discovered_dialog_groups: Option<Vec<ObjRef>>,
+    /// Per-frame output command queues drained into `GameplayStepReply`.
+    frame_dialogs: Vec<KismetDialogCommand>,
+    frame_population_cmds: Vec<KismetPopulationCommand>,
+    frame_ai_cmds: Vec<KismetAiCommand>,
+    frame_mission_cmds: Vec<KismetMissionCommand>,
+    frame_door_cmds: Vec<KismetDoorCommand>,
+    /// Bounded runtime telemetry.
+    diagnostics: KismetRuntimeDiagnostics,
+    /// Optional execution trace (bounded to last 512 entries for debugging/tests).
+    trace: VecDeque<String>,
+}
+
+impl std::fmt::Debug for KismetRuntime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KismetRuntime")
+            .field("sequences", &self.sequences.len())
+            .field("ops", &self.ops.len())
+            .field("now", &self.now)
+            .field("diagnostics", &self.diagnostics)
+            .finish_non_exhaustive()
+    }
+}
+
+impl KismetRuntime {
+    /// Creates a new `KismetRuntime` wrapping `matinee` (switching it into Kismet-driven mode) and a bridged
+    /// [`DialogSystem`] for `dialog_pkg`.
+    pub fn new(matinee: Rc<RefCell<MatineeRuntime>>, dialog_pkg: Option<PackageId>) -> Self {
+        if let Ok(mut rt) = matinee.try_borrow_mut() {
+            rt.set_kismet_driven(true);
+        }
+        let captured = Rc::new(RefCell::new(Vec::<CapturedDialogLine>::new()));
+        let mut dialog = DialogSystem::new(dialog_pkg);
+        let sink = Rc::clone(&captured);
+        dialog.set_timed_line_player(move |line: &DialogLine| {
+            let event_name = leaf_of(&line.ak_event).to_string();
+            let speaker_hint = (!line.talker.is_empty()).then(|| leaf_of(&line.talker).to_string());
+            if let Ok(mut buf) = sink.try_borrow_mut() {
+                buf.push(CapturedDialogLine {
+                    ak_event_id: line.ak_event_id,
+                    event_name,
+                    speaker_hint,
+                    is_echo: line.echo,
+                    output_delay_sec: line.output_delay.max(0.0) as f32,
+                    group_path: (!line.group.is_empty()).then(|| line.group.clone()),
+                    tag_path: (!line.event_tag.is_empty()).then(|| line.event_tag.clone()),
+                });
+            }
+            f64::from(DEFAULT_KISMET_DIALOG_DURATION_SEC)
+        });
+        Self {
+            matinee,
+            dialog,
+            captured_dialog_lines: captured,
+            pending_begin_play: false,
+            match_started_notified: false,
+            pending_level_startup: false,
+            pending_level_beginning: false,
+            pending_level_loaded: false,
+            startup_events_fired: false,
+            sequences: DetSet::new(),
+            ops: DetSet::new(),
+            op_classes: DetMap::new(),
+            op_outer: DetMap::new(),
+            sub_sequences_by_name: DetMap::new(),
+            level_loaded_events: Vec::new(),
+            level_startup_events: Vec::new(),
+            remote_events: DetMap::new(),
+            mission_remote_events: DetMap::new(),
+            custom_events: DetMap::new(),
+            sequence_activated_events: DetMap::new(),
+            events_by_originator: DetMap::new(),
+            vars_by_seq_and_name: DetMap::new(),
+            now: 0.0,
+            order: 0,
+            stack: Vec::new(),
+            pending_inputs: DetMap::new(),
+            collected: Vec::new(),
+            delayed_queue: Vec::new(),
+            latent_ops: Vec::new(),
+            event_trigger_counts: DetMap::new(),
+            event_last_trigger_time: DetMap::new(),
+            switch_cursor: DetMap::new(),
+            gate_open: DetMap::new(),
+            gate_close_count: DetMap::new(),
+            and_gate_fired_inputs: DetMap::new(),
+            active_camera_fade: None,
+            discovered_dialog_groups: None,
+            frame_dialogs: Vec::new(),
+            frame_population_cmds: Vec::new(),
+            frame_ai_cmds: Vec::new(),
+            frame_mission_cmds: Vec::new(),
+            frame_door_cmds: Vec::new(),
+            diagnostics: KismetRuntimeDiagnostics::default(),
+            trace: VecDeque::new(),
+        }
+    }
+
+    pub fn matinee(&self) -> Rc<RefCell<MatineeRuntime>> {
+        Rc::clone(&self.matinee)
+    }
+
+    pub fn diagnostics(&self) -> &KismetRuntimeDiagnostics {
+        &self.diagnostics
+    }
+
+    pub fn now(&self) -> f64 {
+        self.now
+    }
+
+    pub fn indexed_sequences(&self) -> &DetSet<ObjRef> {
+        &self.sequences
+    }
+
+    pub fn indexed_ops(&self) -> &DetSet<ObjRef> {
+        &self.ops
+    }
+
+    pub fn find_subsequences_by_name(&self, name: &str) -> Vec<ObjRef> {
+        self.sub_sequences_by_name
+            .get(&name.to_ascii_lowercase())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Returns all indexed sequence names (both export names and `SequenceObject.ObjName` labels) in sorted order.
+    pub fn indexed_sequence_names(&self) -> Vec<String> {
+        self.sub_sequences_by_name.keys().cloned().collect()
+    }
+
+    pub fn trace(&self) -> &VecDeque<String> {
+        &self.trace
+    }
+
+    pub fn active_camera_fade(&self) -> Option<&KismetCameraFadeState> {
+        self.active_camera_fade.as_ref()
+    }
+
+    fn push_trace(&mut self, line: String) {
+        if self.trace.len() >= 512 {
+            self.trace.pop_front();
+        }
+        self.trace.push_back(line);
+    }
+
+    /// Drains all per-frame commands and pairs them with the latest `MatineePresentationFrame`, active camera fade,
+    /// and a clone of `KismetRuntimeDiagnostics`.
+    pub fn take_frame_outputs(&mut self) -> KismetFrameOutputs {
+        let matinee_presentation = self
+            .matinee
+            .try_borrow()
+            .map(|rt| rt.last_presentation_frame().clone())
+            .unwrap_or_default();
+        KismetFrameOutputs {
+            matinee_presentation,
+            dialogs: std::mem::take(&mut self.frame_dialogs),
+            camera_fade: self.active_camera_fade.clone(),
+            population_cmds: std::mem::take(&mut self.frame_population_cmds),
+            ai_cmds: std::mem::take(&mut self.frame_ai_cmds),
+            mission_cmds: std::mem::take(&mut self.frame_mission_cmds),
+            door_cmds: std::mem::take(&mut self.frame_door_cmds),
+            diagnostics: self.diagnostics.clone(),
+        }
+    }
+
+    /// Discovers and recursively indexes all root sequences from the VM's `GameSequences` service (plus any extra
+    /// root sequences passed in `extra_roots`). Safe to call repeatedly; already-indexed sequences are skipped.
+    pub fn index_world_sequences(&mut self, vm: &mut Vm, extra_roots: &[ObjRef]) {
+        let mut roots: Vec<ObjRef> = vm
+            .service::<GameSequences>()
+            .and_then(|gs| gs.try_borrow().ok().map(|g| g.list().to_vec()))
+            .unwrap_or_default();
+        for &r in extra_roots {
+            if !roots.contains(&r) {
+                roots.push(r);
+            }
+        }
+        self.index_sequences(vm, &roots);
+    }
+
+    /// Recursively indexes `roots` (`Engine.Sequence`) and all nested `SequenceObjects[]` (`Engine.Sequence`,
+    /// `SequenceOp`, `SequenceEvent`, `SequenceVariable`).
+    pub fn index_sequences(&mut self, vm: &mut Vm, roots: &[ObjRef]) {
+        for &root in roots {
+            self.index_sequence_recursive(vm, root, 0);
+        }
+        self.diagnostics.sequences_indexed = self.sequences.len();
+        self.diagnostics.ops_indexed = self.ops.len();
+    }
+
+    fn index_sequence_recursive(&mut self, vm: &mut Vm, seq: ObjRef, depth: usize) {
+        if depth >= MAX_GRAPH_DEPTH || !self.sequences.insert(seq) {
+            return;
+        }
+        let _ = vm.defs.ensure_loaded(&mut vm.space, seq);
+        vm.log.extend(vm.defs.take_log());
+
+        let seq_name = object_leaf_name(&vm.space, seq);
+        if !seq_name.is_empty() {
+            let entry = self
+                .sub_sequences_by_name
+                .entry(seq_name.to_ascii_lowercase())
+                .or_default();
+            if !entry.contains(&seq) {
+                entry.push(seq);
+            }
+        }
+        if let Some(obj_name) = read_text_prop(&vm.space, seq, "ObjName")
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("None"))
+        {
+            let entry = self
+                .sub_sequences_by_name
+                .entry(obj_name.to_ascii_lowercase())
+                .or_default();
+            if !entry.contains(&seq) {
+                entry.push(seq);
+            }
+        }
+
+        // Index the Sequence itself as an op so nested sequences can receive impulses.
+        self.record_op_entry(vm, seq, vm.space.heap.get(seq).ok().and_then(|o| o.outer));
+
+        let children: Vec<ObjRef> = match read(&vm.space, seq, "SequenceObjects") {
+            Some(Value::Array(items)) => items
+                .iter()
+                .filter_map(|v| match v {
+                    Value::Object(Some(r)) => Some(*r),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+
+        for child in children {
+            let _ = vm.defs.ensure_loaded(&mut vm.space, child);
+            vm.log.extend(vm.defs.take_log());
+            let Ok(obj) = vm.space.heap.get(child) else {
+                continue;
+            };
+            if obj.destroyed {
+                continue;
+            }
+            let cls_id = obj.class;
+            let cls_path = ow_attr::eval::class_path(&vm.space, child);
+            let outer = obj.outer.unwrap_or(seq);
+
+            if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.Sequence") {
+                self.op_outer.insert(child, seq);
+                self.index_sequence_recursive(vm, child, depth + 1);
+                continue;
+            }
+
+            if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SequenceVariable") {
+                if let Some(var_name) = read_text_prop(&vm.space, child, "VarName")
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("None"))
+                {
+                    let key = (seq, var_name.to_ascii_lowercase());
+                    let list = self.vars_by_seq_and_name.entry(key).or_default();
+                    if !list.contains(&child) {
+                        list.push(child);
+                    }
+                }
+                continue;
+            }
+
+            if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SequenceOp") {
+                self.record_op_entry(vm, child, Some(outer));
+                self.index_event_metadata(vm, child, seq, cls_id, &cls_path);
+            }
+        }
+    }
+
+    fn record_op_entry(&mut self, vm: &Vm, op: ObjRef, outer: Option<ObjRef>) {
+        if self.ops.insert(op) {
+            let cls_path = ow_attr::eval::class_path(&vm.space, op);
+            self.op_classes.insert(op, cls_path);
+            if let Some(o) = outer {
+                self.op_outer.insert(op, o);
+            }
+        }
+    }
+
+    fn index_event_metadata(&mut self, vm: &Vm, op: ObjRef, owning_seq: ObjRef, cls_id: ClassId, cls_path: &str) {
+        if !is_class_or_child(&vm.space, cls_id, cls_path, "Engine.SequenceEvent") {
+            return;
+        }
+        if is_class_or_child(&vm.space, cls_id, cls_path, "Engine.SeqEvent_LevelLoaded") {
+            if !self.level_loaded_events.contains(&op) {
+                self.level_loaded_events.push(op);
+            }
+        } else if is_class_or_child(&vm.space, cls_id, cls_path, "Engine.SeqEvent_LevelStartup") {
+            if !self.level_startup_events.contains(&op) {
+                self.level_startup_events.push(op);
+            }
+        } else if is_class_or_child(&vm.space, cls_id, cls_path, "Engine.SeqEvent_SequenceActivated") {
+            let label = read_text_prop(&vm.space, op, "InputLabel").unwrap_or_default();
+            let list = self.sequence_activated_events.entry(owning_seq).or_default();
+            if !list.iter().any(|(_, existing)| *existing == op) {
+                list.push((label, op));
+            }
+        } else if is_class_or_child(&vm.space, cls_id, cls_path, "WillowGame.WillowSeqEvent_MissionRemoteEvent")
+            || cls_path.ends_with(".WillowSeqEvent_MissionRemoteEvent")
+        {
+            if let Some(name) = read_text_prop(&vm.space, op, "EventName")
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("None"))
+            {
+                let list = self.mission_remote_events.entry(name.to_ascii_lowercase()).or_default();
+                if !list.contains(&op) {
+                    list.push(op);
+                }
+            }
+        } else if is_class_or_child(&vm.space, cls_id, cls_path, "WillowGame.WillowSeqEvent_CustomEvent")
+            || cls_path.ends_with(".WillowSeqEvent_CustomEvent")
+        {
+            if let Some(name) = read_text_prop(&vm.space, op, "EventName")
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("None"))
+            {
+                let list = self.custom_events.entry(name.to_ascii_lowercase()).or_default();
+                if !list.contains(&op) {
+                    list.push(op);
+                }
+            }
+        } else if is_class_or_child(&vm.space, cls_id, cls_path, "Engine.SeqEvent_RemoteEvent") {
+            if let Some(name) = read_text_prop(&vm.space, op, "EventName")
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("None"))
+            {
+                let list = self.remote_events.entry(name.to_ascii_lowercase()).or_default();
+                if !list.contains(&op) {
+                    list.push(op);
+                }
+            }
+        }
+
+        if let Some(Value::Object(Some(originator))) = read(&vm.space, op, "Originator") {
+            let list = self.events_by_originator.entry(originator).or_default();
+            if !list.contains(&op) {
+                list.push(op);
+            }
+        }
+    }
+
+    /// Handles `LevelSequenceBringup` callbacks (`BeginPlay` and `MatchStarted`). Queues level-load/startup events
+    /// so they execute cleanly on the first world tick once the player pawn and `MatineeRuntime` are ready.
+    pub fn on_bringup_event(&mut self, vm: &mut Vm, seqs: &[ObjRef], event: SequenceBringupEvent) {
+        if vm.parity != ParityMode::Off {
+            return;
+        }
+        self.index_world_sequences(vm, seqs);
+        match event {
+            SequenceBringupEvent::BeginPlay => {
+                self.pending_begin_play = true;
+            }
+            SequenceBringupEvent::MatchStarted {
+                activate_level_startup,
+                activate_level_beginning,
+                activate_level_loaded,
+            } => {
+                self.match_started_notified = true;
+                self.pending_level_startup |= activate_level_startup;
+                self.pending_level_beginning |= activate_level_beginning;
+                self.pending_level_loaded |= activate_level_loaded;
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------------------------
+    // Public Event Firing APIs
+    // -----------------------------------------------------------------------------------------------------------
+
+    /// Fires all indexed `Engine.SeqEvent_LevelLoaded` events for `"Loaded and Visible"` and/or
+    /// `"Beginning of Level"` (never `"Level Unloaded"`). Returns how many events were entered.
+    pub fn fire_level_loaded(
+        &mut self,
+        vm: &mut Vm,
+        loaded_and_visible: bool,
+        beginning_of_level: bool,
+    ) -> usize {
+        if !loaded_and_visible && !beginning_of_level {
+            return 0;
+        }
+        let events = self.level_loaded_events.clone();
+        let mut fired = 0usize;
+        for ev in events {
+            if !self.check_event_activatable(vm, ev) {
+                continue;
+            }
+            self.record_event_trigger(vm, ev, None);
+            let mut matched_any = false;
+            if loaded_and_visible
+                && let Some(idx) = output_index_by_desc(&vm.space, ev, "Loaded and Visible").or(Some(0))
+            {
+                self.queue_impulse(&vm.space, ev, EVENT_SINGLE_OUTPUT_BASE - idx as i32);
+                matched_any = true;
+            }
+            if beginning_of_level
+                && let Some(idx) = output_index_by_desc(&vm.space, ev, "Beginning of Level")
+            {
+                self.queue_impulse(&vm.space, ev, EVENT_SINGLE_OUTPUT_BASE - idx as i32);
+                matched_any = true;
+            }
+            if matched_any {
+                fired += 1;
+            }
+        }
+        fired
+    }
+
+    /// Fires all indexed `Engine.SeqEvent_LevelStartup` events. Returns how many were entered.
+    pub fn fire_level_startup(&mut self, vm: &mut Vm) -> usize {
+        let events = self.level_startup_events.clone();
+        let mut fired = 0usize;
+        for ev in events {
+            if self.try_enter_event(vm, ev, None) {
+                fired += 1;
+            }
+        }
+        fired
+    }
+
+    /// Fires all indexed `Engine.SeqEvent_RemoteEvent` events across all loaded sequences matching `event_name`
+    /// (case-insensitive). Returns how many were entered.
+    pub fn fire_remote_event(&mut self, vm: &mut Vm, event_name: &str, instigator: Option<ObjRef>) -> usize {
+        let key = event_name.to_ascii_lowercase();
+        let events = self.remote_events.get(&key).cloned().unwrap_or_default();
+        let mut fired = 0usize;
+        for ev in events {
+            if self.try_enter_event(vm, ev, instigator) {
+                fired += 1;
+            }
+        }
+        fired
+    }
+
+    /// Fires all indexed `WillowGame.WillowSeqEvent_MissionRemoteEvent` events matching `event_name` (and optional
+    /// `mission_path` matching `AssociatedMissionDefinition`). Returns how many were entered.
+    pub fn fire_mission_remote_event(
+        &mut self,
+        vm: &mut Vm,
+        mission_path: Option<&str>,
+        event_name: &str,
+        instigator: Option<ObjRef>,
+    ) -> usize {
+        let key = event_name.to_ascii_lowercase();
+        let events = self.mission_remote_events.get(&key).cloned().unwrap_or_default();
+        let mut fired = 0usize;
+        for ev in events {
+            if let Some(wanted_mission) = mission_path {
+                let assoc = read(&vm.space, ev, "AssociatedMissionDefinition")
+                    .and_then(|v| object_full_path_from_value(vm, &v));
+                if !assoc.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(wanted_mission)) {
+                    continue;
+                }
+            }
+            if self.try_enter_event(vm, ev, instigator) {
+                let op_class = self.op_class_of(vm, ev);
+                self.frame_mission_cmds.push(KismetMissionCommand {
+                    op_class,
+                    op_name: object_leaf_name(&vm.space, ev),
+                    action: "MissionRemoteEvent".to_string(),
+                    mission_path: mission_path.map(str::to_string),
+                    objective_name: None,
+                    event_name: Some(event_name.to_string()),
+                });
+                fired += 1;
+            }
+        }
+        fired
+    }
+
+    /// Fires all indexed `WillowGame.WillowSeqEvent_CustomEvent` events matching `event_name` (and optional
+    /// `originator`). Returns how many were entered.
+    pub fn fire_custom_event(
+        &mut self,
+        vm: &mut Vm,
+        originator: Option<ObjRef>,
+        event_name: &str,
+        instigator: Option<ObjRef>,
+    ) -> usize {
+        let key = event_name.to_ascii_lowercase();
+        let events = self.custom_events.get(&key).cloned().unwrap_or_default();
+        let mut fired = 0usize;
+        for ev in events {
+            if let Some(orig) = originator {
+                let ev_orig = match read(&vm.space, ev, "Originator") {
+                    Some(Value::Object(Some(o))) => Some(o),
+                    _ => None,
+                };
+                if ev_orig != Some(orig) {
+                    continue;
+                }
+            }
+            if self.try_enter_event(vm, ev, instigator) {
+                fired += 1;
+            }
+        }
+        fired
+    }
+
+    /// Host overlap API: fires `Engine.SeqEvent_Touch` events whose `Originator` is `actor` (`"Touched"` output).
+    pub fn fire_touch_event(&mut self, vm: &mut Vm, actor: ObjRef, instigator: Option<ObjRef>) -> usize {
+        self.fire_originator_event_class(vm, actor, "Engine.SeqEvent_Touch", Some("Touched"), instigator)
+    }
+
+    /// Host overlap API: fires `Engine.SeqEvent_Touch` (`"UnTouched"` output) and `Engine.SeqEvent_UnTouch` events
+    /// whose `Originator` is `actor`.
+    pub fn fire_untouch_event(&mut self, vm: &mut Vm, actor: ObjRef, instigator: Option<ObjRef>) -> usize {
+        let a = self.fire_originator_event_class(vm, actor, "Engine.SeqEvent_Touch", Some("UnTouched"), instigator);
+        let b = self.fire_originator_event_class(vm, actor, "Engine.SeqEvent_UnTouch", None, instigator);
+        a + b
+    }
+
+    /// Host interaction API: fires `Engine.SeqEvent_Used` events whose `Originator` is `actor`.
+    pub fn fire_used_event(&mut self, vm: &mut Vm, actor: ObjRef, instigator: Option<ObjRef>) -> usize {
+        self.fire_originator_event_class(vm, actor, "Engine.SeqEvent_Used", None, instigator)
+    }
+
+    /// Host destruction API: fires `Engine.SeqEvent_Destroyed` events whose `Originator` is `actor`.
+    pub fn fire_destroyed_event(&mut self, vm: &mut Vm, actor: ObjRef) -> usize {
+        self.fire_originator_event_class(vm, actor, "Engine.SeqEvent_Destroyed", None, None)
+    }
+
+    /// Host combat death API: fires `Engine.SeqEvent_Death` events whose `Originator` is `actor`.
+    pub fn fire_death_event(&mut self, vm: &mut Vm, actor: ObjRef, instigator: Option<ObjRef>) -> usize {
+        self.fire_originator_event_class(vm, actor, "Engine.SeqEvent_Death", None, instigator)
+    }
+
+    fn fire_originator_event_class(
+        &mut self,
+        vm: &mut Vm,
+        actor: ObjRef,
+        class_path: &str,
+        output_desc: Option<&str>,
+        instigator: Option<ObjRef>,
+    ) -> usize {
+        let candidates = self.events_by_originator.get(&actor).cloned().unwrap_or_default();
+        let mut fired = 0usize;
+        for ev in candidates {
+            let Ok(obj) = vm.space.heap.get(ev) else {
+                continue;
+            };
+            let ev_cls = ow_attr::eval::class_path(&vm.space, ev);
+            if !is_class_or_child(&vm.space, obj.class, &ev_cls, class_path) {
+                continue;
+            }
+            if !self.check_event_activatable(vm, ev) {
+                continue;
+            }
+            self.record_event_trigger(vm, ev, instigator);
+            if let Some(desc) = output_desc {
+                if let Some(idx) = output_index_by_desc(&vm.space, ev, desc) {
+                    self.queue_impulse(&vm.space, ev, EVENT_SINGLE_OUTPUT_BASE - idx as i32);
+                    fired += 1;
+                }
+            } else {
+                self.queue_impulse(&vm.space, ev, EVENT_ALL_OUTPUTS);
+                fired += 1;
+            }
+        }
+        fired
+    }
+
+    /// Enters a nested `Engine.Sequence` directly by firing any child `SeqEvent_SequenceActivated` matching
+    /// `input_label` (case-insensitive; empty `input_label` matches empty or first entry).
+    pub fn activate_subsequence(&mut self, vm: &mut Vm, seq: ObjRef, input_label: &str) -> usize {
+        if !self.sequences.contains(&seq) {
+            self.index_sequence_recursive(vm, seq, 0);
+            self.diagnostics.sequences_indexed = self.sequences.len();
+            self.diagnostics.ops_indexed = self.ops.len();
+        }
+        let entries = self.sequence_activated_events.get(&seq).cloned().unwrap_or_default();
+        let mut fired = 0usize;
+        for (label, ev) in &entries {
+            let matches = if input_label.is_empty() {
+                label.is_empty() || label.eq_ignore_ascii_case("In")
+            } else {
+                label.eq_ignore_ascii_case(input_label)
+            };
+            if matches && self.try_enter_event(vm, *ev, None) {
+                fired += 1;
+            }
+        }
+        if fired == 0 && entries.len() == 1 && self.try_enter_event(vm, entries[0].1, None) {
+            fired = 1;
+        }
+        fired
+    }
+
+    /// Queues an impulse on input `input_idx` of `op`.
+    pub fn activate_op(&mut self, vm: &mut Vm, op: ObjRef, input_idx: i32) {
+        self.queue_impulse(&vm.space, op, input_idx);
+    }
+
+    /// Fires the named output `desc` (case-insensitive) of `op`, collecting immediate targets and queuing delayed links.
+    pub fn fire_named_output(&mut self, vm: &mut Vm, op: ObjRef, desc: &str) {
+        if let Some(idx) = output_index_by_desc(&vm.space, op, desc) {
+            self.fire_output_index(vm, op, idx);
+        }
+    }
+
+    /// Fires output link `output_idx` of `op`.
+    pub fn fire_output_index(&mut self, vm: &mut Vm, op: ObjRef, output_idx: usize) {
+        let Some(Value::Array(outputs)) = read(&vm.space, op, "OutputLinks") else {
+            return;
+        };
+        let Some(output) = outputs.get(output_idx).cloned() else {
+            return;
+        };
+        if field_bool(&vm.space, &output, "bDisabled").unwrap_or(false) {
+            return;
+        }
+        let output_delay = field_f64(&vm.space, &output, "ActivateDelay").unwrap_or(0.0).max(0.0);
+        let links: Vec<Value> = match field(&vm.space, &output, "Links") {
+            Some(Value::Array(arr)) => arr.to_vec(),
+            _ => Vec::new(),
+        };
+        for link in links {
+            let Some(Value::Object(Some(target))) = field(&vm.space, &link, "LinkedOp").cloned() else {
+                continue;
+            };
+            let input_idx = match field(&vm.space, &link, "InputLinkIdx") {
+                Some(Value::Int(i)) => *i,
+                _ => 0,
+            };
+            let _ = vm.defs.ensure_loaded(&mut vm.space, target);
+            vm.log.extend(vm.defs.take_log());
+            if !self.ops.contains(&target) {
+                let outer = vm.space.heap.get(target).ok().and_then(|o| o.outer);
+                self.record_op_entry(vm, target, outer);
+            }
+            let input_delay = input_activate_delay(&vm.space, target, input_idx).max(0.0);
+            let total_delay = output_delay + input_delay;
+            if total_delay > 0.0 {
+                self.push_delayed(self.now + total_delay, target, input_idx);
+            } else {
+                self.collected.push((target, input_idx));
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------------------------
+    // Main Per-Tick Loop
+    // -----------------------------------------------------------------------------------------------------------
+
+    /// Advances the Kismet runtime, nested sub-sequences, delayed impulses, latent ops, `MatineeRuntime`, and
+    /// `DialogSystem` by `dt` seconds (`ParityMode::Off` only).
+    pub fn tick(&mut self, vm: &mut Vm, dt: f32) -> Result<(), VmError> {
+        if vm.parity != ParityMode::Off {
+            return Err(NotYet::not_ported(
+                "KismetRuntime::tick under ParityMode::Reference",
+                RECORD,
+            )
+            .into());
+        }
+        if !(dt.is_finite() && dt >= 0.0) {
+            return Err(VmError::Script {
+                function: "KismetRuntime::tick".into(),
+                message: format!("delta must be finite and not negative, got {dt}"),
+            });
+        }
+
+        // Start a clean Matinee presentation frame for this tick.
+        if let Ok(mut rt) = self.matinee.try_borrow_mut() {
+            rt.clear_presentation_frame();
+        }
+
+        // Lazy-index world GameSequences[] if not yet indexed.
+        if self.sequences.is_empty() {
+            self.index_world_sequences(vm, &[]);
+        }
+
+        // Fire deferred bring-up events on the first tick once Maya + MatineeRuntime are installed.
+        if !self.startup_events_fired && (self.pending_begin_play || self.match_started_notified) {
+            self.startup_events_fired = true;
+            if self.match_started_notified {
+                if self.pending_level_loaded || self.pending_level_beginning {
+                    self.fire_level_loaded(vm, self.pending_level_loaded, self.pending_level_beginning);
+                }
+                if self.pending_level_startup {
+                    self.fire_level_startup(vm);
+                }
+            } else {
+                self.fire_level_loaded(vm, true, true);
+                self.fire_level_startup(vm);
+            }
+            self.pending_begin_play = false;
+            self.pending_level_startup = false;
+            self.pending_level_beginning = false;
+            self.pending_level_loaded = false;
+        }
+
+        let dt_f64 = f64::from(dt);
+        self.now += dt_f64;
+
+        let mut tick_steps = 0usize;
+
+        // 1. Step DialogSystem and latent Kismet ops (Delays, Dialog waits, CameraFades).
+        self.dialog.tick(dt_f64);
+        self.step_latent_ops(vm, dt_f64);
+
+        // 2. Run queued & due impulses (DFS, strictly bounded by MAX_KISMET_IMPULSES_PER_TICK).
+        self.drain_impulses(vm, &mut tick_steps);
+
+        // 3. Tick MatineeRuntime and route any fired outputs (Completed, Reversed, InterpTrackEvent) straight back
+        //    into Kismet on the same frame!
+        let matinee_tick_res = {
+            let mut rt = self
+                .matinee
+                .try_borrow_mut()
+                .map_err(|_| VmError::ServiceBorrowed("MatineeRuntime"))?;
+            let res = rt.tick(vm, dt);
+            let fired = rt.drain_fired_outputs();
+            (res, fired)
+        };
+        let (matinee_res, fired_outputs) = matinee_tick_res;
+        if let Err(e) = matinee_res {
+            let live_off = self.matinee.try_borrow().is_ok_and(|rt| rt.is_live_play_diagnostics());
+            if live_off {
+                self.diagnostics.record_error(format!("matinee_tick:{e}"));
+            } else {
+                return Err(e);
+            }
+        }
+        if !fired_outputs.is_empty() {
+            for (op, desc) in fired_outputs {
+                self.diagnostics.matinee_event_callbacks =
+                    self.diagnostics.matinee_event_callbacks.saturating_add(1);
+                self.push_trace(format!("matinee {} -> '{desc}'", object_leaf_name(&vm.space, op)));
+                self.fire_named_output(vm, op, &desc);
+            }
+            self.drain_impulses(vm, &mut tick_steps);
+        }
+
+        Ok(())
+    }
+
+    /// Runs immediate impulses without advancing time (useful in unit tests after firing an event).
+    pub fn flush_impulses(&mut self, vm: &mut Vm) {
+        let mut steps = 0usize;
+        self.drain_impulses(vm, &mut steps);
+    }
+
+    fn step_latent_ops(&mut self, vm: &mut Vm, dt: f64) {
+        let mut remaining = Vec::with_capacity(self.latent_ops.len());
+        let current = std::mem::take(&mut self.latent_ops);
+        for mut latent in current {
+            match &mut latent {
+                LatentOp::Delay {
+                    op,
+                    remaining_sec,
+                    paused,
+                    output_idx,
+                } => {
+                    if !*paused {
+                        *remaining_sec -= dt;
+                    }
+                    if *remaining_sec <= 1e-6 {
+                        let op = *op;
+                        let out = *output_idx;
+                        self.push_trace(format!("delay {} finished", object_leaf_name(&vm.space, op)));
+                        self.fire_output_index(vm, op, out);
+                    } else {
+                        remaining.push(latent);
+                    }
+                }
+                LatentOp::Dialog {
+                    op,
+                    handle,
+                    remaining_sec,
+                    finish_output_idx,
+                } => {
+                    let done = if let Some(h) = handle {
+                        !self.dialog.is_active(*h)
+                    } else if let Some(rem) = remaining_sec {
+                        *rem -= dt;
+                        *rem <= 1e-6
+                    } else {
+                        true
+                    };
+                    if done {
+                        let op = *op;
+                        let out = *finish_output_idx;
+                        self.push_trace(format!("dialog {} finished", object_leaf_name(&vm.space, op)));
+                        self.fire_output_index(vm, op, out);
+                    } else {
+                        remaining.push(latent);
+                    }
+                }
+                LatentOp::CameraFade { op: _, state } => {
+                    state.elapsed_sec = (state.elapsed_sec + dt as f32).min(state.duration_sec.max(0.0));
+                    let t = if state.duration_sec > 1e-5 {
+                        (state.elapsed_sec / state.duration_sec).clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
+                    state.alpha = (state.from_alpha + (state.to_alpha - state.from_alpha) * t).clamp(0.0, 1.0);
+                    self.active_camera_fade = Some(state.clone());
+                    if t >= 1.0 {
+                        if !state.hold_when_finished {
+                            self.active_camera_fade = None;
+                        }
+                    } else {
+                        remaining.push(latent);
+                    }
+                }
+            }
+        }
+        self.latent_ops.extend(remaining);
+    }
+
+    fn drain_impulses(&mut self, vm: &mut Vm, tick_steps: &mut usize) {
+        self.apply_collected(&vm.space);
+        loop {
+            // Pull all due delayed impulses into the DFS stack.
+            while let Some(idx) = self.next_due_delayed() {
+                if self.delayed_queue[idx].due > self.now {
+                    break;
+                }
+                let due = self.delayed_queue.remove(idx);
+                self.queue_impulse(&vm.space, due.op, due.input);
+            }
+
+            let Some(&op) = self.stack.last() else {
+                return;
+            };
+            if *tick_steps >= MAX_KISMET_IMPULSES_PER_TICK {
+                self.diagnostics.budget_exceeded_ticks =
+                    self.diagnostics.budget_exceeded_ticks.saturating_add(1);
+                self.diagnostics
+                    .record_error("kismet_impulse_budget_exceeded");
+                self.stack.clear();
+                self.pending_inputs.clear();
+                self.collected.clear();
+                return;
+            }
+            *tick_steps += 1;
+            self.diagnostics.impulses_executed = self.diagnostics.impulses_executed.saturating_add(1);
+            self.stack.pop();
+
+            let Some(input_idx) = self.pending_inputs.get_mut(&op).and_then(VecDeque::pop_front) else {
+                continue;
+            };
+
+            if input_idx == EVENT_ALL_OUTPUTS {
+                let count = match read(&vm.space, op, "OutputLinks") {
+                    Some(Value::Array(arr)) => arr.len(),
+                    _ => 0,
+                };
+                for out_i in 0..count {
+                    self.fire_output_index(vm, op, out_i);
+                }
+            } else if input_idx <= EVENT_SINGLE_OUTPUT_BASE {
+                let out_i = (EVENT_SINGLE_OUTPUT_BASE - input_idx) as usize;
+                self.fire_output_index(vm, op, out_i);
+            } else {
+                self.execute_op(vm, op, input_idx);
+            }
+
+            // Re-queue if this op has another pending activation (UE3 A4 steps 6-7).
+            if self.pending_inputs.get(&op).is_some_and(|q| !q.is_empty()) && !self.stack.contains(&op) {
+                self.stack.push(op);
+            }
+            self.apply_collected(&vm.space);
+        }
+    }
+
+    fn next_due_delayed(&self) -> Option<usize> {
+        let mut best: Option<usize> = None;
+        for (i, item) in self.delayed_queue.iter().enumerate() {
+            match best {
+                None => best = Some(i),
+                Some(b) => {
+                    let prev = &self.delayed_queue[b];
+                    if (item.due, item.order) < (prev.due, prev.order) {
+                        best = Some(i);
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    fn push_delayed(&mut self, due: f64, op: ObjRef, input: i32) {
+        let order = self.order;
+        self.order = self.order.wrapping_add(1);
+        self.delayed_queue.push(DelayedImpulse { due, order, op, input });
+    }
+
+    fn queue_impulse(&mut self, space: &ObjectSpace, op: ObjRef, input: i32) {
+        if input >= 0 && input_is_disabled(space, op, input) {
+            return;
+        }
+        self.pending_inputs.entry(op).or_default().push_back(input);
+        if !self.stack.contains(&op) {
+            self.stack.push(op);
+        }
+    }
+
+    fn apply_collected(&mut self, space: &ObjectSpace) {
+        if self.collected.is_empty() {
+            return;
+        }
+        let links = std::mem::take(&mut self.collected);
+        for &(op, input) in &links {
+            if input >= 0 && input_is_disabled(space, op, input) {
+                continue;
+            }
+            self.pending_inputs.entry(op).or_default().push_back(input);
+        }
+        // Push in reverse link order so the first link's target sits on top of the DFS stack.
+        for &(op, _) in links.iter().rev() {
+            if self.pending_inputs.get(&op).is_some_and(|q| !q.is_empty()) && !self.stack.contains(&op) {
+                self.stack.push(op);
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------------------------
+    // Event Activation Helpers
+    // -----------------------------------------------------------------------------------------------------------
+
+    fn check_event_activatable(&self, vm: &Vm, ev: ObjRef) -> bool {
+        if !vm.space.heap.get(ev).is_ok_and(|o| !o.destroyed) {
+            return false;
+        }
+        if read_bool_prop(&vm.space, ev, "bEnabled") == Some(false) {
+            return false;
+        }
+        let max_triggers = read_int_prop(&vm.space, ev, "MaxTriggerCount").unwrap_or(0);
+        if max_triggers > 0 {
+            let count = self
+                .event_trigger_counts
+                .get(&ev)
+                .copied()
+                .or_else(|| read_int_prop(&vm.space, ev, "TriggerCount"))
+                .unwrap_or(0);
+            if count >= max_triggers {
+                return false;
+            }
+        }
+        let retrigger_delay = read_f64_prop(&vm.space, ev, "ReTriggerDelay").unwrap_or(0.0);
+        if retrigger_delay > 0.0
+            && let Some(&last) = self.event_last_trigger_time.get(&ev)
+            && self.now - last < retrigger_delay
+        {
+            return false;
+        }
+        true
+    }
+
+    fn record_event_trigger(&mut self, vm: &mut Vm, ev: ObjRef, instigator: Option<ObjRef>) {
+        let next = self
+            .event_trigger_counts
+            .get(&ev)
+            .copied()
+            .or_else(|| read_int_prop(&vm.space, ev, "TriggerCount"))
+            .unwrap_or(0)
+            .saturating_add(1);
+        self.event_trigger_counts.insert(ev, next);
+        self.event_last_trigger_time.insert(ev, self.now);
+        let _ = write_int_or_float_prop(&mut vm.space, ev, "TriggerCount", next);
+        if let Some(inst) = instigator {
+            self.write_object_vars(vm, ev, "Instigator", inst);
+        }
+        let cls = self.op_class_of(vm, ev);
+        self.diagnostics.record_op(&cls);
+        self.push_trace(format!("event {} ({cls})", object_leaf_name(&vm.space, ev)));
+    }
+
+    fn try_enter_event(&mut self, vm: &mut Vm, ev: ObjRef, instigator: Option<ObjRef>) -> bool {
+        if !self.check_event_activatable(vm, ev) {
+            return false;
+        }
+        self.record_event_trigger(vm, ev, instigator);
+        self.queue_impulse(&vm.space, ev, EVENT_ALL_OUTPUTS);
+        true
+    }
+
+    fn op_class_of(&mut self, vm: &Vm, op: ObjRef) -> String {
+        if let Some(c) = self.op_classes.get(&op) {
+            return c.clone();
+        }
+        let c = ow_attr::eval::class_path(&vm.space, op);
+        self.op_classes.insert(op, c.clone());
+        c
+    }
+
+    // -----------------------------------------------------------------------------------------------------------
+    // Op Dispatch
+    // -----------------------------------------------------------------------------------------------------------
+
+    fn execute_op(&mut self, vm: &mut Vm, op: ObjRef, input_idx: i32) {
+        let _ = vm.defs.ensure_loaded(&mut vm.space, op);
+        vm.log.extend(vm.defs.take_log());
+        let Ok(obj) = vm.space.heap.get(op) else {
+            return;
+        };
+        if obj.destroyed {
+            return;
+        }
+        let cls_id = obj.class;
+        let cls_path = self.op_class_of(vm, op);
+        let leaf = leaf_of(&cls_path).to_string();
+        self.diagnostics.record_op(&cls_path);
+        let input_desc = input_desc_of(&vm.space, op, input_idx);
+        self.push_trace(format!("{} ({leaf}) <- [{input_idx}] '{input_desc}'", object_leaf_name(&vm.space, op)));
+
+        // 1. Nested Engine.Sequence entry
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.Sequence") {
+            self.activate_subsequence(vm, op, &input_desc);
+            return;
+        }
+
+        // 2. Matinee: Engine.SeqAct_Interp
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_Interp") {
+            self.exec_matinee(vm, op, input_idx);
+            return;
+        }
+
+        // 3. Gearbox / Willow Dialog Trigger Ops
+        if leaf.contains("TriggerDialog")
+            || is_class_or_child(&vm.space, cls_id, &cls_path, "GearboxFramework.GearboxSeqAct_TriggerDialogName")
+        {
+            self.exec_trigger_dialog(vm, op);
+            return;
+        }
+
+        // 4. Stock UE3 Flow & Logic Ops
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_FinishSequence") {
+            self.exec_finish_sequence(vm, op);
+            return;
+        }
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_ActivateRemoteEvent") {
+            self.exec_activate_remote_event(vm, op);
+            return;
+        }
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_Delay") {
+            self.exec_delay(vm, op, input_idx, &input_desc);
+            return;
+        }
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_Gate") {
+            self.exec_gate(vm, op, input_idx, &input_desc);
+            return;
+        }
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_RandomSwitch") {
+            self.exec_random_switch(vm, op);
+            return;
+        }
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_Switch") {
+            self.exec_switch(vm, op);
+            return;
+        }
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_AndGate") {
+            self.exec_and_gate(vm, op, input_idx);
+            return;
+        }
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_ToggleHidden") {
+            self.exec_toggle_hidden(vm, op, input_idx, &input_desc);
+            return;
+        }
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_Toggle") {
+            self.exec_toggle(vm, op, input_idx, &input_desc);
+            return;
+        }
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_Teleport") {
+            self.exec_teleport(vm, op);
+            return;
+        }
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_CameraFade") {
+            self.exec_camera_fade(vm, op);
+            return;
+        }
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_Log") {
+            self.exec_log(vm, op);
+            return;
+        }
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_SetBool") {
+            self.exec_set_bool(vm, op);
+            return;
+        }
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_SetInt") {
+            self.exec_set_int(vm, op);
+            return;
+        }
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_SetFloat") {
+            self.exec_set_float(vm, op);
+            return;
+        }
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_SetString") {
+            self.exec_set_string(vm, op);
+            return;
+        }
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_SetVector") {
+            self.exec_set_vector(vm, op);
+            return;
+        }
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_SetObject") {
+            self.exec_set_object(vm, op);
+            return;
+        }
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqCond_CompareBool") {
+            self.exec_compare_bool(vm, op);
+            return;
+        }
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqCond_CompareInt") {
+            self.exec_compare_int(vm, op);
+            return;
+        }
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqCond_CompareFloat") {
+            self.exec_compare_float(vm, op);
+            return;
+        }
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqCond_CompareObject") {
+            self.exec_compare_object(vm, op);
+            return;
+        }
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_ModifyProperty") {
+            self.exec_modify_property(vm, op);
+            return;
+        }
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_Destroy") {
+            self.exec_destroy(vm, op);
+            return;
+        }
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_MultiLevelStreaming") {
+            if let Some(idx) = output_index_by_desc(&vm.space, op, "Finished") {
+                self.fire_output_index(vm, op, idx);
+            }
+            self.fire_named_or_zero(vm, op, "Out");
+            return;
+        }
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_ChangeCollision")
+            || is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_AttachToEvent")
+            || is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_ToggleCinematicMode")
+            || leaf.contains("ToggleCinematicMode")
+        {
+            self.fire_named_or_zero(vm, op, "Out");
+            return;
+        }
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SequenceEvent") {
+            self.fire_output_index(vm, op, 0);
+            return;
+        }
+
+        // 5. Gearbox / Willow Domain Ops (Mission, AI, Population, Behavior, Door, AkEvent, Cinematics, Music)
+        if leaf.eq_ignore_ascii_case("WillowSeqCond_ShouldStartNewGameCinematics") {
+            if let Some(idx) = output_index_by_desc(&vm.space, op, "True")
+                .or_else(|| output_index_by_desc(&vm.space, op, "Yes"))
+            {
+                self.fire_output_index(vm, op, idx);
+            } else {
+                self.fire_output_index(vm, op, 0);
+            }
+            return;
+        }
+        if leaf.eq_ignore_ascii_case("WillowSeqAct_RunCustomEvent") {
+            if let Some(ev_name) = read_text_prop(&vm.space, op, "EventName")
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("None"))
+            {
+                let targets = self.resolve_object_vars(vm, op, "Target");
+                if targets.is_empty() {
+                    self.fire_custom_event(vm, None, &ev_name, None);
+                } else {
+                    for target in targets {
+                        self.fire_custom_event(vm, Some(target), &ev_name, None);
+                    }
+                }
+            }
+            self.fire_named_or_zero(vm, op, "Out");
+            return;
+        }
+        if leaf.eq_ignore_ascii_case("SeqAct_AkLoadBank")
+            || leaf.eq_ignore_ascii_case("WillowSeqAct_ConfigureLevelMusic")
+        {
+            if let Some(idx) = output_index_by_desc(&vm.space, op, "Loaded") {
+                self.fire_output_index(vm, op, idx);
+            } else {
+                self.fire_named_or_zero(vm, op, "Out");
+            }
+            return;
+        }
+        if leaf.eq_ignore_ascii_case("WillowSeqAct_ActivateInstancedBehaviorSequences") {
+            let targets: Vec<String> = self
+                .resolve_object_vars(vm, op, "Target")
+                .into_iter()
+                .map(|a| object_full_path(vm, a))
+                .collect();
+            self.frame_ai_cmds.push(KismetAiCommand {
+                op_class: cls_path.clone(),
+                op_name: object_leaf_name(&vm.space, op),
+                action: if input_desc.is_empty() {
+                    "ActivateInstancedBehaviorSequences".to_string()
+                } else {
+                    input_desc.to_string()
+                },
+                targets,
+                destinations: Vec::new(),
+                look_at: None,
+                behavior_class: None,
+            });
+            self.fire_named_or_zero(vm, op, "Out");
+            return;
+        }
+        if leaf.contains("Mission") || cls_path.contains("SeqAct_UpdateMission") || cls_path.contains("SeqCond_Mission")
+        {
+            self.exec_mission_op(vm, op, &cls_path, &leaf, &input_desc);
+            return;
+        }
+        if leaf.contains("AIScripted") {
+            self.exec_ai_scripted(vm, op, &cls_path, &leaf, &input_desc);
+            return;
+        }
+        if leaf.contains("Population") {
+            self.exec_population_op(vm, op, &cls_path, &leaf, &input_desc);
+            return;
+        }
+        if leaf.contains("ApplyBehavior") {
+            self.exec_apply_behavior(vm, op, &cls_path, &input_desc);
+            return;
+        }
+        if leaf.contains("Door") {
+            self.exec_door_op(vm, op, &cls_path, &input_desc);
+            return;
+        }
+        if leaf.contains("AkEvent") || leaf.contains("AkPostEvent") || leaf.contains("PlaySound") {
+            self.exec_ak_event_op(vm, op);
+            return;
+        }
+
+        // 6. Bounded diagnostic telemetry for any unhandled op class (never halts, never silently swallowed).
+        self.diagnostics.record_unhandled(&cls_path);
+    }
+
+    // -----------------------------------------------------------------------------------------------------------
+    // Matinee Integration (`Engine.SeqAct_Interp`)
+    // -----------------------------------------------------------------------------------------------------------
+
+    fn exec_matinee(&mut self, vm: &mut Vm, op: ObjRef, input_idx: i32) {
+        let Some(input) = MatineeInput::from_index(input_idx) else {
+            self.diagnostics
+                .record_error(format!("SeqAct_Interp:unknown_input_{input_idx}"));
+            return;
+        };
+        let (res, fired) = {
+            let Ok(mut rt) = self.matinee.try_borrow_mut() else {
+                self.diagnostics.record_error("SeqAct_Interp:matinee_borrowed");
+                return;
+            };
+            let res = rt.activate(vm, op, input);
+            let fired = rt.drain_fired_outputs();
+            (res, fired)
+        };
+        match res {
+            Ok(()) => {
+                self.diagnostics.matinee_activations = self.diagnostics.matinee_activations.saturating_add(1);
+            }
+            Err(e) => {
+                self.diagnostics.record_error(format!("SeqAct_Interp:{e}"));
+            }
+        }
+        for (fired_op, desc) in fired {
+            self.diagnostics.matinee_event_callbacks =
+                self.diagnostics.matinee_event_callbacks.saturating_add(1);
+            self.fire_named_output(vm, fired_op, &desc);
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------------------------
+    // Dialog Integration (`GearboxSeqAct_TriggerDialog*`)
+    // -----------------------------------------------------------------------------------------------------------
+
+    fn exec_trigger_dialog(&mut self, vm: &mut Vm, op: ObjRef) {
+        self.diagnostics.dialog_triggers = self.diagnostics.dialog_triggers.saturating_add(1);
+
+        let group_val = read(&vm.space, op, "Group")
+            .or_else(|| read(&vm.space, op, "DialogGroup"))
+            .or_else(|| self.resolve_first_object_var(vm, op, "Group").map(|o| Value::Object(Some(o))));
+        let tag_val = read(&vm.space, op, "EventTag")
+            .or_else(|| read(&vm.space, op, "DialogEvent"))
+            .or_else(|| read(&vm.space, op, "DialogEventTag"))
+            .or_else(|| self.resolve_first_object_var(vm, op, "EventTag").map(|o| Value::Object(Some(o))));
+        let name_tag_val = read(&vm.space, op, "NameTag")
+            .or_else(|| read(&vm.space, op, "TalkerNameTag"))
+            .or_else(|| self.resolve_first_object_var(vm, op, "NameTag").map(|o| Value::Object(Some(o))));
+        let direct_ak_val = read(&vm.space, op, "AkEvent").or_else(|| read(&vm.space, op, "DialogAkEvent"));
+
+        let out_idx = output_index_by_desc(&vm.space, op, "Out");
+        let finished_idx = output_index_by_desc(&vm.space, op, "Finished");
+
+        // Fire `Out` immediately if there is a distinct `Finished` output (matching `GearboxSeqAct_TriggerDialog`).
+        if let (Some(o_i), Some(f_i)) = (out_idx, finished_idx)
+            && o_i != f_i
+        {
+            self.fire_output_index(vm, op, o_i);
+        }
+        let finish_output = finished_idx.or(out_idx).unwrap_or(0);
+
+        // Register any talker hinted by NameTag so DialogSystem arbitration can resolve non-echo speakers too.
+        if let Some(ref nt) = name_tag_val
+            && let Some(nt_path) = object_full_path_from_value(vm, nt)
+            && !nt_path.is_empty()
+        {
+            let target_actor = self.resolve_first_object_var(vm, op, "Target");
+            self.dialog.register_talker(&nt_path, target_actor);
+        }
+
+        // 1. Primary path: route through `ow_mission::dialog::DialogSystem` when both Group & EventTag exist.
+        let mut started_via_dialog_system = false;
+        if let (Some(g @ Value::Object(Some(_))), Some(t @ Value::Object(Some(_)))) = (&group_val, &tag_val) {
+            if let Ok(mut buf) = self.captured_dialog_lines.try_borrow_mut() {
+                buf.clear();
+            }
+            match self.dialog.trigger_group_event(vm, g, t, DialogHandle::default()) {
+                Ok(handle) => {
+                    let captured: Vec<CapturedDialogLine> = self
+                        .captured_dialog_lines
+                        .try_borrow_mut()
+                        .map(|mut b| std::mem::take(&mut *b))
+                        .unwrap_or_default();
+                    if !captured.is_empty() {
+                        started_via_dialog_system = true;
+                        for line in captured {
+                            self.record_dialog_command(KismetDialogCommand {
+                                ak_event_id: line.ak_event_id,
+                                event_name: line.event_name,
+                                speaker_hint: line.speaker_hint,
+                                is_echo: line.is_echo,
+                                output_delay_sec: line.output_delay_sec,
+                                group_path: line.group_path,
+                                tag_path: line.tag_path,
+                            });
+                        }
+                        if handle.index() >= 0 && self.dialog.is_active(handle) {
+                            self.latent_ops.push(LatentOp::Dialog {
+                                op,
+                                handle: Some(handle),
+                                remaining_sec: None,
+                                finish_output_idx: finish_output,
+                            });
+                            return;
+                        }
+                    }
+                }
+                Err(_) => {
+                    // Fall through to generic group-graph walker for complex dialog nodes (RandomBranch, Chance,
+                    // TalkerVariable, multi-output talk acts).
+                }
+            }
+        }
+
+        // 2. Generic group-graph fallback (extracts exact AkEvent.ShortId + WwiseName from complex GearboxDialogGroups).
+        if !started_via_dialog_system
+            && let (Some(Value::Object(Some(group_obj))), Some(Value::Object(Some(tag_obj)))) = (&group_val, &tag_val)
+            && let Some((cmd, dur_sec)) = self.walk_dialog_group_for_command(
+                vm,
+                *group_obj,
+                *tag_obj,
+                name_tag_val.as_ref(),
+            )
+        {
+            self.record_dialog_command(cmd);
+            self.latent_ops.push(LatentOp::Dialog {
+                op,
+                handle: None,
+                remaining_sec: Some(f64::from(dur_sec.max(0.05))),
+                finish_output_idx: finish_output,
+            });
+            return;
+        }
+
+        // 2b. Talker-owned `GearboxSeqAct_TriggerDialog` (no `Group` property on op): collect candidate
+        // `GearboxDialogGroup`s from Target actors' `BodyClass` (`DialogSystem::pawn_dialog`), `DialogComponent`,
+        // `DialogGlobals`, and loaded package `GearboxDialogGroup` exports matching `EventTag` (UNVERIFIED).
+        if !started_via_dialog_system
+            && group_val.is_none()
+            && let Some(t @ Value::Object(Some(tag_obj))) = &tag_val
+        {
+            let mut candidate_groups: Vec<Value> = Vec::new();
+            let mut resolved_name_tag: Option<String> = name_tag_val
+                .as_ref()
+                .and_then(|v| object_full_path_from_value(vm, v));
+
+            // Gather groups from any Target / Instigator / Talker linked actors (`BodyClass` / `DialogGroups`).
+            for link_desc in ["Target", "Instigator", "Talker"] {
+                for actor in self.resolve_object_vars(vm, op, link_desc) {
+                    let _ = vm.defs.ensure_loaded(&mut vm.space, actor);
+                    vm.log.extend(vm.defs.take_log());
+                    if let Some(bc @ Value::Object(Some(_))) = read(&vm.space, actor, "BodyClass")
+                        && let Ok(pd) = self.dialog.pawn_dialog(vm, &bc)
+                    {
+                        if resolved_name_tag.is_none() && !pd.name_tag.is_empty() {
+                            resolved_name_tag = Some(pd.name_tag);
+                        }
+                        candidate_groups.extend(pd.groups);
+                    }
+                    if let Some(Value::Array(groups)) = read(&vm.space, actor, "DialogGroups") {
+                        candidate_groups.extend(groups.iter().cloned());
+                    }
+                    if let Some(Value::Object(Some(comp))) = read(&vm.space, actor, "DialogComponent") {
+                        let _ = vm.defs.ensure_loaded(&mut vm.space, comp);
+                        vm.log.extend(vm.defs.take_log());
+                        if let Some(Value::Array(groups)) = read(&vm.space, comp, "DialogGroups") {
+                            candidate_groups.extend(groups.iter().cloned());
+                        }
+                    }
+                }
+            }
+
+            // Try `DialogSystem::trigger_on_component` first when a talker has groups.
+            if !candidate_groups.is_empty() {
+                let speaker_tag = resolved_name_tag.clone().unwrap_or_default();
+                if let Ok(mut buf) = self.captured_dialog_lines.try_borrow_mut() {
+                    buf.clear();
+                }
+                if let Ok(true) = self
+                    .dialog
+                    .trigger_on_component(vm, &speaker_tag, &candidate_groups, t)
+                {
+                    let captured: Vec<CapturedDialogLine> = self
+                        .captured_dialog_lines
+                        .try_borrow_mut()
+                        .map(|mut b| std::mem::take(&mut *b))
+                        .unwrap_or_default();
+                    if !captured.is_empty() {
+                        for line in captured {
+                            self.record_dialog_command(KismetDialogCommand {
+                                ak_event_id: line.ak_event_id,
+                                event_name: line.event_name,
+                                speaker_hint: line.speaker_hint,
+                                is_echo: line.is_echo,
+                                output_delay_sec: line.output_delay_sec,
+                                group_path: line.group_path,
+                                tag_path: line.tag_path,
+                            });
+                        }
+                        self.latent_ops.push(LatentOp::Dialog {
+                            op,
+                            handle: None,
+                            remaining_sec: Some(f64::from(DEFAULT_KISMET_DIALOG_DURATION_SEC)),
+                            finish_output_idx: finish_output,
+                        });
+                        return;
+                    }
+                }
+            }
+
+            // Walk candidate groups directly, then fall back to discovered `GearboxDialogGroup` exports across
+            // loaded packages (tag's package first, then all loaded packages).
+            for g_val in &candidate_groups {
+                if let Value::Object(Some(g_obj)) = g_val
+                    && let Some((cmd, dur_sec)) =
+                        self.walk_dialog_group_for_command(vm, *g_obj, *tag_obj, name_tag_val.as_ref())
+                {
+                    self.record_dialog_command(cmd);
+                    self.latent_ops.push(LatentOp::Dialog {
+                        op,
+                        handle: None,
+                        remaining_sec: Some(f64::from(dur_sec.max(0.05))),
+                        finish_output_idx: finish_output,
+                    });
+                    return;
+                }
+            }
+
+            let all_groups = self.ensure_discovered_dialog_groups(vm);
+            for g_obj in all_groups {
+                if let Some((cmd, dur_sec)) =
+                    self.walk_dialog_group_for_command(vm, g_obj, *tag_obj, name_tag_val.as_ref())
+                {
+                    self.record_dialog_command(cmd);
+                    self.latent_ops.push(LatentOp::Dialog {
+                        op,
+                        handle: None,
+                        remaining_sec: Some(f64::from(dur_sec.max(0.05))),
+                        finish_output_idx: finish_output,
+                    });
+                    return;
+                }
+            }
+        }
+
+        // 3. Direct AkEvent property fallback (when a dialog action carries an inline AkEvent without a group).
+        if !started_via_dialog_system
+            && let Some(ak_val) = direct_ak_val
+            && let Some(info) = read_ak_event_info(vm, &ak_val)
+        {
+            let speaker_hint = name_tag_val
+                .as_ref()
+                .and_then(|v| object_full_path_from_value(vm, v))
+                .map(|p| leaf_of(&p).to_string());
+            let is_echo = tag_val
+                .as_ref()
+                .and_then(|v| match v {
+                    Value::Object(Some(t)) => {
+                        let _ = vm.defs.ensure_loaded(&mut vm.space, *t);
+                        read_bool_prop(&vm.space, *t, "bIsEchoEvent")
+                    }
+                    _ => None,
+                })
+                .unwrap_or(false);
+            let output_delay_sec = read_f64_prop(&vm.space, op, "OutputDelay").unwrap_or(0.0).max(0.0) as f32;
+            let dur_sec = info.duration_sec.unwrap_or(DEFAULT_KISMET_DIALOG_DURATION_SEC) + output_delay_sec;
+            self.record_dialog_command(KismetDialogCommand {
+                ak_event_id: info.short_id,
+                event_name: info.wwise_name,
+                speaker_hint,
+                is_echo,
+                output_delay_sec,
+                group_path: group_val.as_ref().and_then(|v| object_full_path_from_value(vm, v)),
+                tag_path: tag_val.as_ref().and_then(|v| object_full_path_from_value(vm, v)),
+            });
+            self.latent_ops.push(LatentOp::Dialog {
+                op,
+                handle: None,
+                remaining_sec: Some(f64::from(dur_sec.max(0.05))),
+                finish_output_idx: finish_output,
+            });
+            return;
+        }
+
+        // No line started -> fire Finished immediately (matching `NATIVE_DIALOG.md` §0).
+        self.fire_output_index(vm, op, finish_output);
+    }
+
+    fn record_dialog_command(&mut self, cmd: KismetDialogCommand) {
+        if !cmd.event_name.is_empty() {
+            self.diagnostics.dialog_ak_events_resolved =
+                self.diagnostics.dialog_ak_events_resolved.saturating_add(1);
+        }
+        if cmd.ak_event_id.is_some() {
+            self.diagnostics.dialog_short_ids_resolved =
+                self.diagnostics.dialog_short_ids_resolved.saturating_add(1);
+        }
+        self.frame_dialogs.push(cmd);
+    }
+
+    /// Lazily indexes all `GearboxDialogGroup` (and subclass) exports across already-loaded packages so talker-owned
+    /// `GearboxSeqAct_TriggerDialog` ops can resolve their `EventTag` cleanly even when a target pawn was not yet
+    /// spawned by a population den (cached once per runtime; UNVERIFIED).
+    fn ensure_discovered_dialog_groups(&mut self, vm: &mut Vm) -> Vec<ObjRef> {
+        if let Some(ref cached) = self.discovered_dialog_groups {
+            return cached.clone();
+        }
+        let mut candidates: Vec<(PackageId, i32)> = Vec::new();
+        {
+            let store = vm.defs.packages();
+            for raw_id in 0..store.loaded_count() {
+                let Ok(pkg_id) = PackageId::try_from(raw_id) else {
+                    break;
+                };
+                let pkg = store.get(pkg_id);
+                for (i, exp) in pkg.exports.iter().enumerate() {
+                    if exp.class == 0 {
+                        continue;
+                    }
+                    if let Ok(cls_path) = pkg.path_of(exp.class)
+                        && (cls_path.ends_with(".GearboxDialogGroup")
+                            || cls_path.ends_with(".WillowDialogGroup")
+                            || cls_path.contains("DialogGroup"))
+                        && let Ok(idx) = i32::try_from(i + 1)
+                    {
+                        candidates.push((pkg_id, idx));
+                    }
+                }
+            }
+        }
+        let mut groups = Vec::new();
+        for (pkg_id, exp_idx) in candidates {
+            if let Ok(Some(obj)) = vm.defs.resolve_ref(&mut vm.space, pkg_id, exp_idx) {
+                vm.log.extend(vm.defs.take_log());
+                if !groups.contains(&obj) {
+                    groups.push(obj);
+                }
+            }
+        }
+        self.discovered_dialog_groups = Some(groups.clone());
+        groups
+    }
+
+    /// Walks a cooked `GearboxDialogGroup` for `tag_obj` across inline `OutputAction`, `OutputLinksToStructs`,
+    /// `TalkActs[]`, and `Nodes[]` (handling Talk, Chance, RandomBranch, MissionSwitch, Compare, ObjectParameterSwitch)
+    /// to resolve an authentic `AkEvent` (`ShortId` + `WwiseName`) without halting.
+    fn walk_dialog_group_for_command(
+        &mut self,
+        vm: &mut Vm,
+        start_group: ObjRef,
+        tag_obj: ObjRef,
+        name_tag_val: Option<&Value>,
+    ) -> Option<(KismetDialogCommand, f32)> {
+        let _ = vm.defs.ensure_loaded(&mut vm.space, tag_obj);
+        vm.log.extend(vm.defs.take_log());
+        let tag_path = object_full_path(vm, tag_obj);
+        let is_echo = read_bool_prop(&vm.space, tag_obj, "bIsEchoEvent").unwrap_or(false);
+        let wanted_speaker_leaf = name_tag_val
+            .and_then(|v| object_full_path_from_value(vm, v))
+            .map(|p| leaf_of(&p).to_ascii_lowercase());
+
+        // Collect tag + ParentTag ancestors.
+        let mut tag_ancestors = Vec::new();
+        let mut cur_tag = tag_obj;
+        let mut seen_tags = DetSet::new();
+        seen_tags.insert(cur_tag);
+        for _ in 0..16 {
+            let Some(Value::Object(Some(parent))) = read(&vm.space, cur_tag, "ParentTag") else {
+                break;
+            };
+            if !seen_tags.insert(parent) {
+                break;
+            }
+            let _ = vm.defs.ensure_loaded(&mut vm.space, parent);
+            vm.log.extend(vm.defs.take_log());
+            tag_ancestors.push(object_full_path(vm, parent));
+            cur_tag = parent;
+        }
+
+        // Walk group -> ParentGroup chain up to 8 hops.
+        let mut cur_group = start_group;
+        let mut seen_groups = DetSet::new();
+        for _ in 0..8 {
+            if !seen_groups.insert(cur_group) {
+                break;
+            }
+            let _ = vm.defs.ensure_loaded(&mut vm.space, cur_group);
+            vm.log.extend(vm.defs.take_log());
+            let group_path = object_full_path(vm, cur_group);
+
+            let events = match read(&vm.space, cur_group, "DialogEvents") {
+                Some(Value::Array(arr)) => arr.to_vec(),
+                _ => Vec::new(),
+            };
+            let mut matched_idx: Option<usize> = None;
+            let mut ancestor_idx: Option<usize> = None;
+            for (i, entry) in events.iter().enumerate() {
+                if !field_bool(&vm.space, entry, "bEnabled").unwrap_or(true) {
+                    continue;
+                }
+                let Some(entry_tag_path) = field(&vm.space, entry, "Tag")
+                    .and_then(|v| object_full_path_from_value(vm, v))
+                else {
+                    continue;
+                };
+                if entry_tag_path.eq_ignore_ascii_case(&tag_path) {
+                    matched_idx = Some(i);
+                    break;
+                }
+                if tag_ancestors.iter().any(|a| a.eq_ignore_ascii_case(&entry_tag_path)) {
+                    ancestor_idx = Some(i);
+                }
+            }
+            if let Some(ev_idx) = matched_idx.or(ancestor_idx) {
+                let entry = &events[ev_idx];
+                let mut visited_nodes = DetSet::new();
+                if let Some(Value::Object(Some(action))) = field(&vm.space, entry, "OutputAction").cloned()
+                    && let Some((info, speaker, output_delay)) = self.walk_dialog_node(
+                        vm,
+                        cur_group,
+                        action,
+                        events.len(),
+                        wanted_speaker_leaf.as_deref(),
+                        &mut visited_nodes,
+                        0,
+                    )
+                {
+                    let dur = info.duration_sec.unwrap_or(DEFAULT_KISMET_DIALOG_DURATION_SEC) + output_delay;
+                    return Some((
+                        KismetDialogCommand {
+                            ak_event_id: info.short_id,
+                            event_name: info.wwise_name,
+                            speaker_hint: speaker.or_else(|| {
+                                name_tag_val
+                                    .and_then(|v| object_full_path_from_value(vm, v))
+                                    .map(|p| leaf_of(&p).to_string())
+                            }),
+                            is_echo,
+                            output_delay_sec: output_delay,
+                            group_path: Some(group_path),
+                            tag_path: Some(tag_path),
+                        },
+                        dur,
+                    ));
+                }
+
+                // Follow OutputLinksToStructs for 1-based FromNodeID == ev_idx + 1.
+                if let Some((info, speaker, output_delay)) = self.follow_dialog_struct_links(
+                    vm,
+                    cur_group,
+                    (ev_idx + 1) as i32,
+                    events.len(),
+                    wanted_speaker_leaf.as_deref(),
+                    &mut visited_nodes,
+                    0,
+                ) {
+                    let dur = info.duration_sec.unwrap_or(DEFAULT_KISMET_DIALOG_DURATION_SEC) + output_delay;
+                    return Some((
+                        KismetDialogCommand {
+                            ak_event_id: info.short_id,
+                            event_name: info.wwise_name,
+                            speaker_hint: speaker.or_else(|| {
+                                name_tag_val
+                                    .and_then(|v| object_full_path_from_value(vm, v))
+                                    .map(|p| leaf_of(&p).to_string())
+                            }),
+                            is_echo,
+                            output_delay_sec: output_delay,
+                            group_path: Some(group_path),
+                            tag_path: Some(tag_path),
+                        },
+                        dur,
+                    ));
+                }
+            }
+
+            match read(&vm.space, cur_group, "ParentGroup") {
+                Some(Value::Object(Some(parent))) => cur_group = parent,
+                _ => break,
+            }
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk_dialog_node(
+        &mut self,
+        vm: &mut Vm,
+        group: ObjRef,
+        node: ObjRef,
+        event_count: usize,
+        wanted_speaker_leaf: Option<&str>,
+        visited: &mut DetSet<ObjRef>,
+        depth: usize,
+    ) -> Option<(AkEventInfo, Option<String>, f32)> {
+        if depth >= MAX_GRAPH_DEPTH || !visited.insert(node) {
+            return None;
+        }
+        let _ = vm.defs.ensure_loaded(&mut vm.space, node);
+        vm.log.extend(vm.defs.take_log());
+
+        // Check if this node is a Talk act (`TalkData` present).
+        if let Some(Value::Array(talk_data)) = read(&vm.space, node, "TalkData")
+            && !talk_data.is_empty()
+        {
+            let output_delay = read_f64_prop(&vm.space, node, "OutputDelay").unwrap_or(0.0).max(0.0) as f32;
+            if let Some((info, speaker)) = pick_talk_data_ak_event(vm, &talk_data, wanted_speaker_leaf) {
+                return Some((info, speaker, output_delay));
+            }
+        }
+
+        // Otherwise follow OutputLinks[].Links[] (Chance, RandomBranch, MissionSwitch, Compare, ObjectParameterSwitch).
+        if let Some(Value::Array(outputs)) = read(&vm.space, node, "OutputLinks") {
+            let outputs = outputs.to_vec();
+            for out in &outputs {
+                if let Some(Value::Array(links)) = field(&vm.space, out, "Links") {
+                    for link in links.iter() {
+                        if let Value::Object(Some(next_node)) = link
+                            && let Some(hit) = self.walk_dialog_node(
+                                vm,
+                                group,
+                                *next_node,
+                                event_count,
+                                wanted_speaker_leaf,
+                                visited,
+                                depth + 1,
+                            )
+                        {
+                            return Some(hit);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Also check OutputLinksToStructs by this node's NodeID.
+        if let Some(node_id) = read_int_prop(&vm.space, node, "NodeID")
+            && let Some(hit) = self.follow_dialog_struct_links(
+                vm,
+                group,
+                node_id,
+                event_count,
+                wanted_speaker_leaf,
+                visited,
+                depth + 1,
+            )
+        {
+            return Some(hit);
+        }
+
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn follow_dialog_struct_links(
+        &mut self,
+        vm: &mut Vm,
+        group: ObjRef,
+        from_id: i32,
+        event_count: usize,
+        wanted_speaker_leaf: Option<&str>,
+        visited: &mut DetSet<ObjRef>,
+        depth: usize,
+    ) -> Option<(AkEventInfo, Option<String>, f32)> {
+        if depth >= MAX_GRAPH_DEPTH {
+            return None;
+        }
+        let links = match read(&vm.space, group, "OutputLinksToStructs") {
+            Some(Value::Array(arr)) => arr.to_vec(),
+            _ => return None,
+        };
+        let templates = match read(&vm.space, group, "TalkActs") {
+            Some(Value::Array(arr)) => arr.to_vec(),
+            _ => Vec::new(),
+        };
+        let nodes = match read(&vm.space, group, "Nodes") {
+            Some(Value::Array(arr)) => arr.to_vec(),
+            _ => Vec::new(),
+        };
+        for link in &links {
+            if field_i32(&vm.space, link, "FromNodeID") != Some(from_id) {
+                continue;
+            }
+            let Some(to_id) = field_i32(&vm.space, link, "ToNodeID") else {
+                continue;
+            };
+            let slot = to_id - event_count as i32;
+            if slot > 0
+                && let Some(tmpl) = templates.get((slot - 1) as usize)
+            {
+                let output_delay = field_f64(&vm.space, tmpl, "OutputDelay").unwrap_or(0.0).max(0.0) as f32;
+                if let Some(Value::Array(talk_data)) = field(&vm.space, tmpl, "TalkData")
+                    && let Some((info, speaker)) = pick_talk_data_ak_event(vm, talk_data, wanted_speaker_leaf)
+                {
+                    return Some((info, speaker, output_delay));
+                }
+            }
+            for node_val in &nodes {
+                if let Value::Object(Some(node_obj)) = node_val {
+                    let _ = vm.defs.ensure_loaded(&mut vm.space, *node_obj);
+                    vm.log.extend(vm.defs.take_log());
+                    if read_int_prop(&vm.space, *node_obj, "NodeID") == Some(to_id)
+                        && let Some(hit) = self.walk_dialog_node(
+                            vm,
+                            group,
+                            *node_obj,
+                            event_count,
+                            wanted_speaker_leaf,
+                            visited,
+                            depth + 1,
+                        )
+                    {
+                        return Some(hit);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    // -----------------------------------------------------------------------------------------------------------
+    // Stock UE3 Flow & Logic Ops
+    // -----------------------------------------------------------------------------------------------------------
+
+    fn exec_finish_sequence(&mut self, vm: &mut Vm, op: ObjRef) {
+        let label = read_text_prop(&vm.space, op, "OutputLabel").unwrap_or_default();
+        let outer = self
+            .op_outer
+            .get(&op)
+            .copied()
+            .or_else(|| vm.space.heap.get(op).ok().and_then(|o| o.outer));
+        if let Some(seq) = outer {
+            if !label.is_empty() {
+                self.fire_named_output(vm, seq, &label);
+            } else {
+                self.fire_output_index(vm, seq, 0);
+            }
+        }
+    }
+
+    fn exec_activate_remote_event(&mut self, vm: &mut Vm, op: ObjRef) {
+        if let Some(name) = read_text_prop(&vm.space, op, "EventName")
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("None"))
+        {
+            let instigator = read(&vm.space, op, "Instigator").and_then(|v| match v {
+                Value::Object(Some(o)) => Some(o),
+                _ => None,
+            });
+            self.fire_remote_event(vm, &name, instigator);
+        }
+        self.fire_named_or_zero(vm, op, "Out");
+    }
+
+    fn exec_delay(&mut self, vm: &mut Vm, op: ObjRef, input_idx: i32, input_desc: &str) {
+        let desc = input_desc.to_ascii_lowercase();
+        let finished_idx = output_index_by_desc(&vm.space, op, "Finished").unwrap_or(0);
+        let aborted_idx = output_index_by_desc(&vm.space, op, "Aborted").unwrap_or(1);
+
+        if desc == "stop" || (desc.is_empty() && input_idx == 1) {
+            let mut removed = false;
+            self.latent_ops.retain(|l| {
+                if matches!(l, LatentOp::Delay { op: o, .. } if *o == op) {
+                    removed = true;
+                    false
+                } else {
+                    true
+                }
+            });
+            if removed {
+                self.fire_output_index(vm, op, aborted_idx);
+            }
+            return;
+        }
+        if desc == "pause" || (desc.is_empty() && input_idx == 2) {
+            for l in &mut self.latent_ops {
+                if let LatentOp::Delay { op: o, paused, .. } = l
+                    && *o == op
+                {
+                    *paused = !*paused;
+                }
+            }
+            return;
+        }
+
+        // Start (input 0 or "Start"): read linked Duration var or own Duration property.
+        let duration = self
+            .read_first_float_var(vm, op, "Duration")
+            .or_else(|| read_f64_prop(&vm.space, op, "Duration"))
+            .unwrap_or(0.0)
+            .max(0.0);
+        if duration <= 1e-6 {
+            self.fire_output_index(vm, op, finished_idx);
+        } else {
+            // Restart any existing delay for this op.
+            self.latent_ops
+                .retain(|l| !matches!(l, LatentOp::Delay { op: o, .. } if *o == op));
+            self.latent_ops.push(LatentOp::Delay {
+                op,
+                remaining_sec: duration,
+                paused: false,
+                output_idx: finished_idx,
+            });
+        }
+    }
+
+    fn exec_gate(&mut self, vm: &mut Vm, op: ObjRef, input_idx: i32, input_desc: &str) {
+        let desc = input_desc.to_ascii_lowercase();
+        let is_open = self
+            .gate_open
+            .get(&op)
+            .copied()
+            .or_else(|| read_bool_prop(&vm.space, op, "bOpen"))
+            .unwrap_or(true);
+        let action = match desc.as_str() {
+            "in" | "enter" => 0,
+            "open" => 1,
+            "close" => 2,
+            "toggle" => 3,
+            _ => input_idx,
+        };
+        match action {
+            1 => {
+                self.gate_open.insert(op, true);
+                let _ = write_bool_prop(&mut vm.space, op, "bOpen", true);
+            }
+            2 => {
+                self.gate_open.insert(op, false);
+                let _ = write_bool_prop(&mut vm.space, op, "bOpen", false);
+            }
+            3 => {
+                let next = !is_open;
+                self.gate_open.insert(op, next);
+                let _ = write_bool_prop(&mut vm.space, op, "bOpen", next);
+            }
+            _ => {
+                if !is_open {
+                    return;
+                }
+                self.fire_named_or_zero(vm, op, "Out");
+                let auto_close = read_int_prop(&vm.space, op, "AutoCloseCount").unwrap_or(0);
+                if auto_close > 0 {
+                    let cur = self
+                        .gate_close_count
+                        .get(&op)
+                        .copied()
+                        .or_else(|| read_int_prop(&vm.space, op, "CurrentCloseCount"))
+                        .unwrap_or(0)
+                        .saturating_add(1);
+                    if cur >= auto_close {
+                        self.gate_open.insert(op, false);
+                        self.gate_close_count.insert(op, 0);
+                        let _ = write_bool_prop(&mut vm.space, op, "bOpen", false);
+                        let _ = write_int_or_float_prop(&mut vm.space, op, "CurrentCloseCount", 0);
+                    } else {
+                        self.gate_close_count.insert(op, cur);
+                        let _ = write_int_or_float_prop(&mut vm.space, op, "CurrentCloseCount", cur);
+                    }
+                }
+            }
+        }
+    }
+
+    fn exec_switch(&mut self, vm: &mut Vm, op: ObjRef) {
+        let out_count = match read(&vm.space, op, "OutputLinks") {
+            Some(Value::Array(arr)) => arr.len(),
+            _ => 0,
+        };
+        if out_count == 0 {
+            return;
+        }
+        let link_count = read_int_prop(&vm.space, op, "LinkCount")
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(out_count)
+            .min(out_count);
+        let inc = read_int_prop(&vm.space, op, "IncrementAmount")
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(1);
+        let looping = read_bool_prop(&vm.space, op, "bLooping").unwrap_or(false);
+        let idx = *self.switch_cursor.entry(op).or_insert(0);
+        if idx < link_count {
+            self.fire_output_index(vm, op, idx);
+            let next = idx + inc;
+            self.switch_cursor.insert(
+                op,
+                if next >= link_count {
+                    if looping { next % link_count } else { link_count }
+                } else {
+                    next
+                },
+            );
+        }
+    }
+
+    fn exec_random_switch(&mut self, vm: &mut Vm, op: ObjRef) {
+        let enabled: Vec<usize> = match read(&vm.space, op, "OutputLinks") {
+            Some(Value::Array(arr)) => arr
+                .iter()
+                .enumerate()
+                .filter(|(_, o)| !field_bool(&vm.space, o, "bDisabled").unwrap_or(false))
+                .map(|(i, _)| i)
+                .collect(),
+            _ => Vec::new(),
+        };
+        if enabled.is_empty() {
+            return;
+        }
+        let pick = usize::from(vm.rng.crt(CrtStream::Dialog).rand15()) % enabled.len();
+        self.fire_output_index(vm, op, enabled[pick]);
+    }
+
+    fn exec_and_gate(&mut self, vm: &mut Vm, op: ObjRef, input_idx: i32) {
+        let total_inputs = match read(&vm.space, op, "InputLinks") {
+            Some(Value::Array(arr)) => arr.len().max(1),
+            _ => 1,
+        };
+        let entry = self.and_gate_fired_inputs.entry(op).or_default();
+        entry.insert(input_idx);
+        if entry.len() >= total_inputs {
+            entry.clear();
+            self.fire_named_or_zero(vm, op, "Out");
+        }
+    }
+
+    fn exec_toggle_hidden(&mut self, vm: &mut Vm, op: ObjRef, input_idx: i32, input_desc: &str) {
+        let targets = self.resolve_object_vars(vm, op, "Target");
+        let desc = input_desc.to_ascii_lowercase();
+        let mode = match desc.as_str() {
+            "hide" => 0,
+            "unhide" | "show" => 1,
+            "toggle" => 2,
+            _ => input_idx,
+        };
+        for target in targets {
+            let cur = read_bool_prop(&vm.space, target, "bHidden").unwrap_or(false);
+            let next = match mode {
+                0 => true,
+                1 => false,
+                _ => !cur,
+            };
+            let _ = write_bool_prop(&mut vm.space, target, "bHidden", next);
+        }
+        self.fire_named_or_zero(vm, op, "Out");
+    }
+
+    fn exec_toggle(&mut self, vm: &mut Vm, op: ObjRef, input_idx: i32, input_desc: &str) {
+        let targets = self.resolve_object_vars(vm, op, "Target");
+        let desc = input_desc.to_ascii_lowercase();
+        let mode = match desc.as_str() {
+            "turn on" | "on" => 0,
+            "turn off" | "off" => 1,
+            "toggle" => 2,
+            _ => input_idx,
+        };
+        let mut door_targets = Vec::new();
+        for target in &targets {
+            let cls = ow_attr::eval::class_path(&vm.space, *target);
+            if cls.contains("Door") || cls.contains("Mover") || cls.contains("InterpActor") {
+                door_targets.push(object_full_path(vm, *target));
+            }
+            if let Some(cur) = read_bool_prop(&vm.space, *target, "bCurrentlyActive") {
+                let next = match mode {
+                    0 => true,
+                    1 => false,
+                    _ => !cur,
+                };
+                let _ = write_bool_prop(&mut vm.space, *target, "bCurrentlyActive", next);
+            } else if let Some(cur) = read_bool_prop(&vm.space, *target, "bEnabled") {
+                let next = match mode {
+                    0 => true,
+                    1 => false,
+                    _ => !cur,
+                };
+                let _ = write_bool_prop(&mut vm.space, *target, "bEnabled", next);
+            }
+        }
+        if !door_targets.is_empty() {
+            let op_class = self.op_class_of(vm, op);
+            self.frame_door_cmds.push(KismetDoorCommand {
+                op_class,
+                op_name: object_leaf_name(&vm.space, op),
+                action: match mode {
+                    0 => "TurnOn",
+                    1 => "TurnOff",
+                    _ => "Toggle",
+                }
+                .to_string(),
+                targets: door_targets,
+                state: None,
+            });
+        }
+        self.fire_named_or_zero(vm, op, "Out");
+    }
+
+    fn exec_teleport(&mut self, vm: &mut Vm, op: ObjRef) {
+        let targets = self.resolve_object_vars(vm, op, "Target");
+        let update_rot = read_bool_prop(&vm.space, op, "bUpdateRotation").unwrap_or(true);
+        let dest_pose: Option<([f32; 3], Option<Rotator>)> =
+            if let Some(dest_actor) = self.resolve_first_object_var(vm, op, "Destination") {
+                let loc = read(&vm.space, dest_actor, "Location").and_then(|v| vector_of(&vm.space, &v));
+                let rot = read(&vm.space, dest_actor, "Rotation").and_then(|v| rotator_of(&vm.space, &v));
+                loc.map(|l| (l, rot))
+            } else {
+                self.read_first_vector_var(vm, op, "Destination").map(|l| (l, None))
+            };
+        if let Some((loc, maybe_rot)) = dest_pose {
+            for target in targets {
+                let _ = write_vector_prop(&mut vm.space, target, "Location", loc);
+                if update_rot && let Some(rot) = maybe_rot {
+                    let _ = write_rotator_prop(&mut vm.space, target, "Rotation", rot);
+                }
+            }
+        }
+        self.fire_named_or_zero(vm, op, "Out");
+    }
+
+    fn exec_camera_fade(&mut self, vm: &mut Vm, op: ObjRef) {
+        let to_alpha = read_f64_prop(&vm.space, op, "FadeOpacity")
+            .or_else(|| read_f64_prop(&vm.space, op, "ToAlpha"))
+            .unwrap_or(1.0)
+            .clamp(0.0, 1.0) as f32;
+        let from_alpha = self
+            .active_camera_fade
+            .as_ref()
+            .map(|f| f.alpha)
+            .or_else(|| read_f64_prop(&vm.space, op, "FromAlpha").map(|v| v as f32))
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0);
+        let duration_sec = read_f64_prop(&vm.space, op, "FadeTime")
+            .or_else(|| read_f64_prop(&vm.space, op, "Duration"))
+            .unwrap_or(1.0)
+            .max(0.0) as f32;
+        let hold_when_finished = read_bool_prop(&vm.space, op, "bPersistFade")
+            .or_else(|| read_bool_prop(&vm.space, op, "bHoldWhenFinished"))
+            .unwrap_or(true);
+        let fade_audio = read_bool_prop(&vm.space, op, "bFadeAudio").unwrap_or(false);
+        let color = read_color_rgb_f32(&vm.space, op, "FadeColor").unwrap_or([0.0, 0.0, 0.0]);
+
+        let initial_alpha = if duration_sec <= 1e-5 { to_alpha } else { from_alpha };
+        let state = KismetCameraFadeState {
+            alpha: initial_alpha,
+            from_alpha,
+            to_alpha,
+            color,
+            duration_sec,
+            elapsed_sec: 0.0,
+            hold_when_finished,
+            fade_audio,
+        };
+        self.active_camera_fade = Some(state.clone());
+        self.latent_ops
+            .retain(|l| !matches!(l, LatentOp::CameraFade { op: o, .. } if *o == op));
+        if duration_sec > 1e-5 {
+            self.latent_ops.push(LatentOp::CameraFade { op, state });
+        } else if !hold_when_finished {
+            self.active_camera_fade = None;
+        }
+        self.fire_named_or_zero(vm, op, "Out");
+    }
+
+    fn exec_log(&mut self, vm: &mut Vm, op: ObjRef) {
+        let comment = read_text_prop(&vm.space, op, "ObjComment").unwrap_or_default();
+        let line = format!("kismet log {}: {comment}", object_leaf_name(&vm.space, op));
+        vm.log.push(line.clone());
+        self.push_trace(line);
+        self.fire_named_or_zero(vm, op, "Out");
+    }
+
+    fn exec_set_bool(&mut self, vm: &mut Vm, op: ObjRef) {
+        let val = self
+            .read_first_bool_var(vm, op, "Value")
+            .or_else(|| read_bool_prop(&vm.space, op, "DefaultValue"))
+            .unwrap_or(false);
+        self.write_bool_vars(vm, op, "Target", val);
+        self.fire_named_or_zero(vm, op, "Out");
+    }
+
+    fn exec_set_int(&mut self, vm: &mut Vm, op: ObjRef) {
+        let val = self
+            .read_first_int_var(vm, op, "Value")
+            .or_else(|| read_int_prop(&vm.space, op, "Value"))
+            .or_else(|| read_int_prop(&vm.space, op, "DefaultValue"))
+            .unwrap_or(0);
+        self.write_int_vars(vm, op, "Target", val);
+        self.fire_named_or_zero(vm, op, "Out");
+    }
+
+    fn exec_set_float(&mut self, vm: &mut Vm, op: ObjRef) {
+        let val = self
+            .read_first_float_var(vm, op, "Value")
+            .or_else(|| read_f64_prop(&vm.space, op, "Value"))
+            .or_else(|| read_f64_prop(&vm.space, op, "DefaultValue"))
+            .unwrap_or(0.0) as f32;
+        self.write_float_vars(vm, op, "Target", val);
+        self.fire_named_or_zero(vm, op, "Out");
+    }
+
+    fn exec_set_string(&mut self, vm: &mut Vm, op: ObjRef) {
+        let val = self
+            .read_first_string_var(vm, op, "Value")
+            .or_else(|| read_text_prop(&vm.space, op, "Value"))
+            .unwrap_or_default();
+        self.write_string_vars(vm, op, "Target", &val);
+        self.fire_named_or_zero(vm, op, "Out");
+    }
+
+    fn exec_set_vector(&mut self, vm: &mut Vm, op: ObjRef) {
+        let val = self
+            .read_first_vector_var(vm, op, "Value")
+            .or_else(|| read(&vm.space, op, "DefaultValue").and_then(|v| vector_of(&vm.space, &v)))
+            .unwrap_or([0.0; 3]);
+        self.write_vector_vars(vm, op, "Target", val);
+        self.fire_named_or_zero(vm, op, "Out");
+    }
+
+    fn exec_set_object(&mut self, vm: &mut Vm, op: ObjRef) {
+        let val = self
+            .resolve_first_object_var(vm, op, "Value")
+            .or_else(|| match read(&vm.space, op, "ObjValue") {
+                Some(Value::Object(Some(o))) => Some(o),
+                _ => None,
+            });
+        if let Some(obj) = val {
+            self.write_object_vars(vm, op, "Target", obj);
+        }
+        self.fire_named_or_zero(vm, op, "Out");
+    }
+
+    fn exec_compare_bool(&mut self, vm: &mut Vm, op: ObjRef) {
+        let result = self.read_first_bool_var(vm, op, "Bool").unwrap_or(false);
+        let _ = write_bool_prop(&mut vm.space, op, "bResult", result);
+        self.fire_named_output(vm, op, if result { "True" } else { "False" });
+    }
+
+    fn exec_compare_int(&mut self, vm: &mut Vm, op: ObjRef) {
+        let a = self
+            .read_first_int_var(vm, op, "A")
+            .or_else(|| read_int_prop(&vm.space, op, "ValueA"))
+            .unwrap_or(0);
+        let b = self
+            .read_first_int_var(vm, op, "B")
+            .or_else(|| read_int_prop(&vm.space, op, "ValueB"))
+            .unwrap_or(0);
+        if a <= b {
+            self.fire_named_output(vm, op, "A <= B");
+        }
+        if a > b {
+            self.fire_named_output(vm, op, "A > B");
+        }
+        if a == b {
+            self.fire_named_output(vm, op, "A == B");
+        }
+        if a < b {
+            self.fire_named_output(vm, op, "A < B");
+        }
+        if a >= b {
+            self.fire_named_output(vm, op, "A >= B");
+        }
+    }
+
+    fn exec_compare_float(&mut self, vm: &mut Vm, op: ObjRef) {
+        let a = self
+            .read_first_float_var(vm, op, "A")
+            .or_else(|| read_f64_prop(&vm.space, op, "ValueA"))
+            .unwrap_or(0.0);
+        let b = self
+            .read_first_float_var(vm, op, "B")
+            .or_else(|| read_f64_prop(&vm.space, op, "ValueB"))
+            .unwrap_or(0.0);
+        if a <= b {
+            self.fire_named_output(vm, op, "A <= B");
+        }
+        if a > b {
+            self.fire_named_output(vm, op, "A > B");
+        }
+        if (a - b).abs() <= 1e-6 {
+            self.fire_named_output(vm, op, "A == B");
+        }
+        if a < b {
+            self.fire_named_output(vm, op, "A < B");
+        }
+        if a >= b {
+            self.fire_named_output(vm, op, "A >= B");
+        }
+    }
+
+    fn exec_compare_object(&mut self, vm: &mut Vm, op: ObjRef) {
+        let a = self.resolve_first_object_var(vm, op, "A");
+        let b = self.resolve_first_object_var(vm, op, "B");
+        if a == b {
+            self.fire_named_output(vm, op, "A == B");
+        } else {
+            self.fire_named_output(vm, op, "A != B");
+        }
+    }
+
+    fn exec_modify_property(&mut self, vm: &mut Vm, op: ObjRef) {
+        let targets = self.resolve_object_vars(vm, op, "Target");
+        let props_arr = match read(&vm.space, op, "Properties") {
+            Some(Value::Array(arr)) => arr.to_vec(),
+            _ => Vec::new(),
+        };
+        for target in targets {
+            for entry in &props_arr {
+                if !field_bool(&vm.space, entry, "bModifyProperty").unwrap_or(true) {
+                    continue;
+                }
+                let Some(prop_name) = field_text(&vm.space, entry, "PropertyName") else {
+                    continue;
+                };
+                let Some(val_str) = field_text(&vm.space, entry, "PropertyValue") else {
+                    continue;
+                };
+                apply_string_property_write(&mut vm.space, target, &prop_name, &val_str);
+            }
+        }
+        self.fire_named_or_zero(vm, op, "Out");
+    }
+
+    fn exec_destroy(&mut self, vm: &mut Vm, op: ObjRef) {
+        let targets = self.resolve_object_vars(vm, op, "Target");
+        for target in targets {
+            let _ = write_bool_prop(&mut vm.space, target, "bDeleteMe", true);
+            self.fire_destroyed_event(vm, target);
+        }
+        self.fire_named_or_zero(vm, op, "Out");
+    }
+
+    // -----------------------------------------------------------------------------------------------------------
+    // Gearbox / Willow Ops (Mission, AI, Population, ApplyBehavior, Door, AkEvent)
+    // -----------------------------------------------------------------------------------------------------------
+
+    fn exec_mission_op(&mut self, vm: &mut Vm, op: ObjRef, cls_path: &str, leaf: &str, input_desc: &str) {
+        let mission_obj = read(&vm.space, op, "MissionDefinition")
+            .or_else(|| read(&vm.space, op, "Mission"))
+            .or_else(|| read(&vm.space, op, "AssociatedMissionDefinition"))
+            .and_then(|v| match v {
+                Value::Object(Some(o)) => Some(o),
+                _ => None,
+            });
+        let mission_path = mission_obj.map(|m| object_full_path(vm, m));
+        let objective_name = read_text_prop(&vm.space, op, "ObjectiveName")
+            .or_else(|| read(&vm.space, op, "Objective").and_then(|v| object_full_path_from_value(vm, &v)));
+        let event_name = read_text_prop(&vm.space, op, "EventName");
+
+        self.frame_mission_cmds.push(KismetMissionCommand {
+            op_class: cls_path.to_string(),
+            op_name: object_leaf_name(&vm.space, op),
+            action: if input_desc.is_empty() {
+                leaf.to_string()
+            } else {
+                input_desc.to_string()
+            },
+            mission_path: mission_path.clone(),
+            objective_name,
+            event_name: event_name.clone(),
+        });
+
+        // If this is a mission condition op (`SeqCond_Mission*` / `MissionCondition`), delegate to VM
+        // `MissionConditions` service when installed.
+        if leaf.contains("Cond") || leaf.contains("Condition") || leaf.contains("Status") {
+            let complete = mission_obj
+                .and_then(|m| {
+                    ow_vm::mission_conditions::answers(vm)
+                        .ok()
+                        .flatten()
+                        .and_then(|a| a.mission_complete(vm, m).ok())
+                })
+                .unwrap_or(false);
+            if output_index_by_desc(&vm.space, op, "Not Started").is_some() {
+                self.fire_named_output(vm, op, if complete { "Complete" } else { "Not Started" });
+                return;
+            }
+            if output_index_by_desc(&vm.space, op, "True").is_some() {
+                self.fire_named_output(vm, op, if complete { "True" } else { "False" });
+                return;
+            }
+        }
+
+        self.fire_named_or_zero(vm, op, "Out");
+    }
+
+    fn exec_ai_scripted(&mut self, vm: &mut Vm, op: ObjRef, cls_path: &str, leaf: &str, input_desc: &str) {
+        let targets: Vec<String> = self
+            .resolve_object_vars(vm, op, "Target")
+            .into_iter()
+            .map(|a| object_full_path(vm, a))
+            .collect();
+        let destinations: Vec<String> = self
+            .resolve_object_vars(vm, op, "Destination")
+            .into_iter()
+            .map(|a| object_full_path(vm, a))
+            .collect();
+        let look_at = read(&vm.space, op, "LookAt")
+            .and_then(|v| object_full_path_from_value(vm, &v))
+            .or_else(|| self.resolve_first_object_var(vm, op, "LookAt").map(|a| object_full_path(vm, a)));
+        self.frame_ai_cmds.push(KismetAiCommand {
+            op_class: cls_path.to_string(),
+            op_name: object_leaf_name(&vm.space, op),
+            action: if input_desc.is_empty() {
+                leaf.to_string()
+            } else {
+                input_desc.to_string()
+            },
+            targets,
+            destinations,
+            look_at,
+            behavior_class: None,
+        });
+        self.fire_named_or_zero(vm, op, "Out");
+    }
+
+    fn exec_population_op(&mut self, vm: &mut Vm, op: ObjRef, cls_path: &str, leaf: &str, input_desc: &str) {
+        let targets: Vec<String> = self
+            .resolve_object_vars(vm, op, "Target")
+            .into_iter()
+            .map(|a| object_full_path(vm, a))
+            .collect();
+        let population_def = read(&vm.space, op, "PopulationDef")
+            .or_else(|| read(&vm.space, op, "PopulationDefinition"))
+            .and_then(|v| object_full_path_from_value(vm, &v));
+        self.frame_population_cmds.push(KismetPopulationCommand {
+            op_class: cls_path.to_string(),
+            op_name: object_leaf_name(&vm.space, op),
+            action: if input_desc.is_empty() {
+                leaf.to_string()
+            } else {
+                input_desc.to_string()
+            },
+            targets,
+            population_def,
+        });
+        self.fire_named_or_zero(vm, op, "Out");
+    }
+
+    fn exec_apply_behavior(&mut self, vm: &mut Vm, op: ObjRef, cls_path: &str, input_desc: &str) {
+        let targets: Vec<String> = self
+            .resolve_object_vars(vm, op, "Target")
+            .into_iter()
+            .map(|a| object_full_path(vm, a))
+            .collect();
+        let behaviors = match read(&vm.space, op, "Behaviors") {
+            Some(Value::Array(arr)) => arr.to_vec(),
+            _ => Vec::new(),
+        };
+        let mut first_behavior_cls = None;
+        for b_val in behaviors {
+            let Value::Object(Some(b_obj)) = b_val else {
+                continue;
+            };
+            let _ = vm.defs.ensure_loaded(&mut vm.space, b_obj);
+            vm.log.extend(vm.defs.take_log());
+            let b_cls = ow_attr::eval::class_path(&vm.space, b_obj);
+            if first_behavior_cls.is_none() {
+                first_behavior_cls = Some(b_cls.clone());
+            }
+            // Bridge inline Behavior_TriggerDialogEvent and Behavior_MissionRemoteEvent cleanly!
+            if b_cls.ends_with(".Behavior_TriggerDialogEvent") {
+                if let (Some(Value::Object(Some(g))), Some(Value::Object(Some(t)))) = (
+                    read(&vm.space, b_obj, "Group"),
+                    read(&vm.space, b_obj, "EventTag"),
+                ) {
+                    let nt = read(&vm.space, b_obj, "NameTag");
+                    if let Some((cmd, _)) = self.walk_dialog_group_for_command(vm, g, t, nt.as_ref()) {
+                        self.diagnostics.dialog_triggers = self.diagnostics.dialog_triggers.saturating_add(1);
+                        self.record_dialog_command(cmd);
+                    }
+                }
+            } else if b_cls.ends_with(".Behavior_MissionRemoteEvent")
+                && let Some(ev_name) = read_text_prop(&vm.space, b_obj, "EventName")
+            {
+                self.fire_mission_remote_event(vm, None, &ev_name, None);
+            }
+        }
+        self.frame_ai_cmds.push(KismetAiCommand {
+            op_class: cls_path.to_string(),
+            op_name: object_leaf_name(&vm.space, op),
+            action: if input_desc.is_empty() {
+                "ApplyBehavior".to_string()
+            } else {
+                input_desc.to_string()
+            },
+            targets,
+            destinations: Vec::new(),
+            look_at: None,
+            behavior_class: first_behavior_cls,
+        });
+        self.fire_named_or_zero(vm, op, "Out");
+    }
+
+    fn exec_door_op(&mut self, vm: &mut Vm, op: ObjRef, cls_path: &str, input_desc: &str) {
+        let targets: Vec<String> = self
+            .resolve_object_vars(vm, op, "Target")
+            .into_iter()
+            .map(|a| object_full_path(vm, a))
+            .collect();
+        let state = read_text_prop(&vm.space, op, "DoorState")
+            .or_else(|| read_text_prop(&vm.space, op, "NewState"));
+        self.frame_door_cmds.push(KismetDoorCommand {
+            op_class: cls_path.to_string(),
+            op_name: object_leaf_name(&vm.space, op),
+            action: if input_desc.is_empty() {
+                "Door".to_string()
+            } else {
+                input_desc.to_string()
+            },
+            targets,
+            state,
+        });
+        self.fire_named_or_zero(vm, op, "Out");
+    }
+
+    fn exec_ak_event_op(&mut self, vm: &mut Vm, op: ObjRef) {
+        if let Some(ak_val) = read(&vm.space, op, "Event").or_else(|| read(&vm.space, op, "AkEvent"))
+            && let Some(info) = read_ak_event_info(vm, &ak_val)
+        {
+            self.record_dialog_command(KismetDialogCommand {
+                ak_event_id: info.short_id,
+                event_name: info.wwise_name,
+                speaker_hint: None,
+                is_echo: false,
+                output_delay_sec: 0.0,
+                group_path: None,
+                tag_path: None,
+            });
+        }
+        self.fire_named_or_zero(vm, op, "Out");
+    }
+
+    fn fire_named_or_zero(&mut self, vm: &mut Vm, op: ObjRef, desc: &str) {
+        if let Some(idx) = output_index_by_desc(&vm.space, op, desc) {
+            self.fire_output_index(vm, op, idx);
+        } else if has_output_index(&vm.space, op, 0) {
+            self.fire_output_index(vm, op, 0);
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------------------------
+    // Full `SeqVar_*` Variable Read / Write Resolvers
+    // -----------------------------------------------------------------------------------------------------------
+
+    fn linked_variable_handles(&mut self, vm: &mut Vm, op: ObjRef, desc: &str) -> Vec<ObjRef> {
+        let Some(Value::Array(links)) = read(&vm.space, op, "VariableLinks") else {
+            return Vec::new();
+        };
+        let mut raw = Vec::new();
+        for link in links.iter() {
+            let link_desc = field_text(&vm.space, link, "LinkDesc").unwrap_or_default();
+            if !link_desc.eq_ignore_ascii_case(desc) {
+                continue;
+            }
+            if let Some(Value::Array(vars)) = field(&vm.space, link, "LinkedVariables") {
+                for v in vars.iter() {
+                    if let Value::Object(Some(r)) = v {
+                        raw.push(*r);
+                    }
+                }
+            }
+        }
+        let mut resolved = Vec::new();
+        let mut visited = DetSet::new();
+        for var in raw {
+            self.resolve_indirected_vars(vm, op, var, &mut visited, &mut resolved);
+        }
+        resolved
+    }
+
+    fn resolve_indirected_vars(
+        &mut self,
+        vm: &mut Vm,
+        op: ObjRef,
+        var: ObjRef,
+        visited: &mut DetSet<ObjRef>,
+        out: &mut Vec<ObjRef>,
+    ) {
+        if !visited.insert(var) {
+            return;
+        }
+        let _ = vm.defs.ensure_loaded(&mut vm.space, var);
+        vm.log.extend(vm.defs.take_log());
+        let Ok(obj) = vm.space.heap.get(var) else {
+            return;
+        };
+        if obj.destroyed {
+            return;
+        }
+        let cls_id = obj.class;
+        let cls_path = ow_attr::eval::class_path(&vm.space, var);
+
+        if is_class_or_child(&vm.space, cls_id, &cls_path, NAMED_VARIABLE_CLASS) {
+            if let Some(find_name) = read_text_prop(&vm.space, var, "FindVarName")
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("None"))
+            {
+                let key_name = find_name.to_ascii_lowercase();
+                let mut cur = self
+                    .op_outer
+                    .get(&op)
+                    .copied()
+                    .or_else(|| vm.space.heap.get(op).ok().and_then(|o| o.outer));
+                let mut guard = 0usize;
+                while let Some(seq) = cur {
+                    if guard >= MAX_GRAPH_DEPTH {
+                        break;
+                    }
+                    guard += 1;
+                    if let Some(found) = self.vars_by_seq_and_name.get(&(seq, key_name.clone())).cloned() {
+                        for cand in found {
+                            self.resolve_indirected_vars(vm, seq, cand, visited, out);
+                        }
+                        if !out.is_empty() {
+                            return;
+                        }
+                    }
+                    cur = self
+                        .op_outer
+                        .get(&seq)
+                        .copied()
+                        .or_else(|| vm.space.heap.get(seq).ok().and_then(|o| o.outer));
+                }
+            }
+            return;
+        }
+
+        if is_class_or_child(&vm.space, cls_id, &cls_path, EXTERNAL_VARIABLE_CLASS) {
+            let label = read_text_prop(&vm.space, var, "VariableLabel")
+                .or_else(|| read_text_prop(&vm.space, var, "VarName"))
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("None"));
+            if let Some(label) = label
+                && let Some(seq) = vm.space.heap.get(var).ok().and_then(|o| o.outer)
+                && let Some(Value::Array(links)) = read(&vm.space, seq, "VariableLinks")
+            {
+                let mut targets = Vec::new();
+                for link in links.iter() {
+                    if field_text(&vm.space, link, "LinkDesc")
+                        .is_some_and(|d| d.eq_ignore_ascii_case(&label))
+                        && let Some(Value::Array(vars)) = field(&vm.space, link, "LinkedVariables")
+                    {
+                        for v in vars.iter() {
+                            if let Value::Object(Some(r)) = v {
+                                targets.push(*r);
+                            }
+                        }
+                    }
+                }
+                for t in targets {
+                    self.resolve_indirected_vars(vm, seq, t, visited, out);
+                }
+            }
+            return;
+        }
+
+        out.push(var);
+    }
+
+    fn resolve_object_vars(&mut self, vm: &mut Vm, op: ObjRef, desc: &str) -> Vec<ObjRef> {
+        let vars = self.linked_variable_handles(vm, op, desc);
+        let mut actors = Vec::new();
+        for var in vars {
+            let Ok(obj) = vm.space.heap.get(var) else {
+                continue;
+            };
+            let cls_id = obj.class;
+            let cls_path = ow_attr::eval::class_path(&vm.space, var);
+            if is_class_or_child(&vm.space, cls_id, &cls_path, OBJECT_LIST_VARIABLE_CLASS)
+                || is_class_or_child(&vm.space, cls_id, &cls_path, OBJECT_VOLUME_VARIABLE_CLASS)
+            {
+                if let Some(Value::Array(items)) = read(&vm.space, var, "ObjList") {
+                    for elem in items.iter() {
+                        if let Value::Object(Some(a)) = elem
+                            && !actors.contains(a)
+                        {
+                            actors.push(*a);
+                        }
+                    }
+                }
+                if let Some(Value::Object(Some(a))) = read(&vm.space, var, "ObjValue")
+                    && !actors.contains(&a)
+                {
+                    actors.push(a);
+                }
+            } else if is_class_or_child(&vm.space, cls_id, &cls_path, PLAYER_VARIABLE_CLASS) {
+                for a in matinee::resolve_player_variable_actors(&vm.space, vm, var) {
+                    if !actors.contains(&a) {
+                        actors.push(a);
+                    }
+                }
+            } else if is_class_or_child(&vm.space, cls_id, &cls_path, OBJECT_VARIABLE_CLASS)
+                && let Some(Value::Object(Some(a))) = read(&vm.space, var, "ObjValue")
+                && !actors.contains(&a)
+            {
+                actors.push(a);
+            }
+        }
+        actors
+    }
+
+    fn resolve_first_object_var(&mut self, vm: &mut Vm, op: ObjRef, desc: &str) -> Option<ObjRef> {
+        self.resolve_object_vars(vm, op, desc).into_iter().next()
+    }
+
+    fn write_object_vars(&mut self, vm: &mut Vm, op: ObjRef, desc: &str, value: ObjRef) {
+        let vars = self.linked_variable_handles(vm, op, desc);
+        for var in vars {
+            let _ = write_object_prop(&mut vm.space, var, "ObjValue", Some(value));
+        }
+    }
+
+    fn read_first_bool_var(&mut self, vm: &mut Vm, op: ObjRef, desc: &str) -> Option<bool> {
+        for var in self.linked_variable_handles(vm, op, desc) {
+            if let Some(b) = read_bool_prop(&vm.space, var, "bValue") {
+                return Some(b);
+            }
+            if let Some(i) = read_int_prop(&vm.space, var, "bValue") {
+                return Some(i != 0);
+            }
+        }
+        None
+    }
+
+    fn write_bool_vars(&mut self, vm: &mut Vm, op: ObjRef, desc: &str, value: bool) {
+        for var in self.linked_variable_handles(vm, op, desc) {
+            if !write_bool_prop(&mut vm.space, var, "bValue", value) {
+                let _ = write_int_or_float_prop(&mut vm.space, var, "bValue", i32::from(value));
+            }
+        }
+    }
+
+    fn read_first_int_var(&mut self, vm: &mut Vm, op: ObjRef, desc: &str) -> Option<i32> {
+        for var in self.linked_variable_handles(vm, op, desc) {
+            if let Some(i) = read_int_prop(&vm.space, var, "IntValue") {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    fn write_int_vars(&mut self, vm: &mut Vm, op: ObjRef, desc: &str, value: i32) {
+        for var in self.linked_variable_handles(vm, op, desc) {
+            let _ = write_int_or_float_prop(&mut vm.space, var, "IntValue", value);
+        }
+    }
+
+    fn read_first_float_var(&mut self, vm: &mut Vm, op: ObjRef, desc: &str) -> Option<f64> {
+        for var in self.linked_variable_handles(vm, op, desc) {
+            if let Some(f) = read_f64_prop(&vm.space, var, "FloatValue") {
+                return Some(f);
+            }
+            if let Some(i) = read_int_prop(&vm.space, var, "IntValue") {
+                return Some(f64::from(i));
+            }
+        }
+        None
+    }
+
+    fn write_float_vars(&mut self, vm: &mut Vm, op: ObjRef, desc: &str, value: f32) {
+        for var in self.linked_variable_handles(vm, op, desc) {
+            let _ = write_float_prop(&mut vm.space, var, "FloatValue", value);
+        }
+    }
+
+    fn read_first_string_var(&mut self, vm: &mut Vm, op: ObjRef, desc: &str) -> Option<String> {
+        for var in self.linked_variable_handles(vm, op, desc) {
+            if let Some(s) = read_text_prop(&vm.space, var, "StrValue") {
+                return Some(s);
+            }
+        }
+        None
+    }
+
+    fn write_string_vars(&mut self, vm: &mut Vm, op: ObjRef, desc: &str, value: &str) {
+        for var in self.linked_variable_handles(vm, op, desc) {
+            let _ = write_string_prop(&mut vm.space, var, "StrValue", value);
+        }
+    }
+
+    fn read_first_vector_var(&mut self, vm: &mut Vm, op: ObjRef, desc: &str) -> Option<[f32; 3]> {
+        for var in self.linked_variable_handles(vm, op, desc) {
+            if let Some(v) = read(&vm.space, var, "VectValue").and_then(|v| vector_of(&vm.space, &v)) {
+                return Some(v);
+            }
+        }
+        None
+    }
+
+    fn write_vector_vars(&mut self, vm: &mut Vm, op: ObjRef, desc: &str, value: [f32; 3]) {
+        for var in self.linked_variable_handles(vm, op, desc) {
+            let _ = write_vector_prop(&mut vm.space, var, "VectValue", value);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// World / VM Installation & Access Helpers
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Installs `runtime` on `world` in `ParityMode::Off`:
+/// - registers [`KismetRuntimeService`] on `world.vm`;
+/// - registers [`LevelSequenceBringup`] hook forwarding `BeginPlay` and `MatchStarted` to `runtime`;
+/// - registers [`KISMET_TICK_HOOK_KEY`] via `ow_world::world::add_tick_hook` driving both Kismet and `MatineeRuntime`.
+///
+/// Refuses `ParityMode::Reference` write-free and load-free with `NotYet::not_ported`.
+pub fn install_kismet_runtime(
+    world: &mut World,
+    runtime: Rc<RefCell<KismetRuntime>>,
+) -> Result<(), VmError> {
+    if world.vm.parity != ParityMode::Off {
+        return Err(NotYet::not_ported(
+            "KismetRuntime installation under ParityMode::Reference",
+            RECORD,
+        )
+        .into());
+    }
+    if world.vm.service::<KismetRuntimeService>().is_none() {
+        world.vm.add_service(KismetRuntimeService {
+            runtime: Rc::clone(&runtime),
+        })?;
+    }
+    let bringup_rt = Rc::clone(&runtime);
+    set_level_sequence_bringup(
+        &mut world.vm,
+        Rc::new(move |vm: &mut Vm, seqs: &[ObjRef], event: SequenceBringupEvent| {
+            let mut rt = bringup_rt
+                .try_borrow_mut()
+                .map_err(|_| VmError::ServiceBorrowed("KismetRuntime"))?;
+            rt.on_bringup_event(vm, seqs, event);
+            Ok(())
+        }),
+    )?;
+    let tick_rt = runtime;
+    add_tick_hook(
+        &mut world.vm,
+        KISMET_TICK_HOOK_KEY,
+        Rc::new(move |vm: &mut Vm, dt: f32| {
+            let mut rt = tick_rt
+                .try_borrow_mut()
+                .map_err(|_| VmError::ServiceBorrowed("KismetRuntime"))?;
+            rt.tick(vm, dt)
+        }),
+    )?;
+    Ok(())
+}
+
+/// Returns the installed [`KismetRuntime`] handle from `vm`, if present.
+pub fn kismet_runtime_of(vm: &Vm) -> Option<Rc<RefCell<KismetRuntime>>> {
+    vm.service::<KismetRuntimeService>()
+        .and_then(|s| s.try_borrow().ok().map(|g| Rc::clone(&g.runtime)))
+}
+
+/// Drains this frame's Kismet + Matinee outputs from `vm`'s installed [`KismetRuntime`] (default when absent).
+pub fn take_frame_outputs(vm: &Vm) -> KismetFrameOutputs {
+    kismet_runtime_of(vm)
+        .and_then(|rt| rt.try_borrow_mut().ok().map(|mut g| g.take_frame_outputs()))
+        .unwrap_or_default()
+}
+
+/// Returns a cloned snapshot of `KismetRuntimeDiagnostics` from `vm` (default when absent).
+pub fn peek_diagnostics(vm: &Vm) -> KismetRuntimeDiagnostics {
+    kismet_runtime_of(vm)
+        .and_then(|rt| rt.try_borrow().ok().map(|g| g.diagnostics().clone()))
+        .unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Pure Reflection / Value Helpers
+// ---------------------------------------------------------------------------------------------------------------
+
+fn leaf_of(path: &str) -> &str {
+    path.rsplit('.').next().unwrap_or(path)
+}
+
+fn is_class_or_child(space: &ObjectSpace, class_id: ClassId, class_path: &str, target: &str) -> bool {
+    matinee::is_class_or_child(space, class_id, class_path, target)
+}
+
+fn object_leaf_name(space: &ObjectSpace, o: ObjRef) -> String {
+    space
+        .heap
+        .get(o)
+        .map(|obj| space.names.text(obj.name).into_owned())
+        .unwrap_or_default()
+}
+
+fn object_full_path(vm: &Vm, o: ObjRef) -> String {
+    let Ok(obj) = vm.space.heap.get(o) else {
+        return String::new();
+    };
+    match obj.origin {
+        Origin::Export { package, index } | Origin::Resource { package, index } => {
+            vm.defs.packages().get(package).path_of(index).unwrap_or_else(|_| object_leaf_name(&vm.space, o))
+        }
+        Origin::Runtime | _ => {
+            let mut parts = Vec::new();
+            let mut cur = Some(o);
+            let mut guard = 0usize;
+            while let Some(r) = cur {
+                if guard >= 32 {
+                    break;
+                }
+                guard += 1;
+                let Ok(obj) = vm.space.heap.get(r) else {
+                    break;
+                };
+                parts.push(vm.space.names.text(obj.name).into_owned());
+                cur = obj.outer;
+            }
+            parts.reverse();
+            parts.join(".")
+        }
+    }
+}
+
+fn object_full_path_from_value(vm: &Vm, v: &Value) -> Option<String> {
+    match v {
+        Value::Object(Some(o)) => {
+            let p = object_full_path(vm, *o);
+            (!p.is_empty()).then_some(p)
+        }
+        _ => None,
+    }
+}
+
+fn pick_talk_data_ak_event(
+    vm: &mut Vm,
+    talk_data: &[Value],
+    wanted_speaker_leaf: Option<&str>,
+) -> Option<(AkEventInfo, Option<String>)> {
+    let mut fallback: Option<(Value, Option<String>)> = None;
+    for entry in talk_data {
+        let speaker = field(&vm.space, entry, "NameTag")
+            .and_then(|v| object_full_path_from_value(vm, v))
+            .map(|p| leaf_of(&p).to_string());
+        let Some(ak_val @ Value::Object(Some(_))) = field(&vm.space, entry, "TalkAkEvent").cloned() else {
+            continue;
+        };
+        if let Some(wanted) = wanted_speaker_leaf
+            && speaker.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(wanted))
+            && let Some(info) = read_ak_event_info(vm, &ak_val)
+        {
+            return Some((info, speaker));
+        }
+        if fallback.is_none() {
+            fallback = Some((ak_val, speaker));
+        }
+    }
+    let (ak_val, speaker) = fallback?;
+    let info = read_ak_event_info(vm, &ak_val)?;
+    Some((info, speaker))
+}
+
+fn read_text_prop(space: &ObjectSpace, o: ObjRef, name: &str) -> Option<String> {
+    match read(space, o, name)? {
+        Value::Str(s) => Some(s.to_string()),
+        Value::Name(n) => Some(space.names.text(n).into_owned()),
+        _ => None,
+    }
+}
+
+fn read_bool_prop(space: &ObjectSpace, o: ObjRef, name: &str) -> Option<bool> {
+    match read(space, o, name)? {
+        Value::Bool(b) => Some(b),
+        Value::Int(i) => Some(i != 0),
+        Value::Byte(b) => Some(b != 0),
+        _ => None,
+    }
+}
+
+fn read_int_prop(space: &ObjectSpace, o: ObjRef, name: &str) -> Option<i32> {
+    match read(space, o, name)? {
+        Value::Int(i) => Some(i),
+        Value::Byte(b) => Some(i32::from(b)),
+        Value::Bool(b) => Some(i32::from(b)),
+        _ => None,
+    }
+}
+
+fn read_f64_prop(space: &ObjectSpace, o: ObjRef, name: &str) -> Option<f64> {
+    match read(space, o, name)? {
+        Value::Float(f) if f.is_finite() => Some(f64::from(f)),
+        Value::Int(i) => Some(f64::from(i)),
+        Value::Byte(b) => Some(f64::from(b)),
+        _ => None,
+    }
+}
+
+fn read_color_rgb_f32(space: &ObjectSpace, o: ObjRef, name: &str) -> Option<[f32; 3]> {
+    let val = read(space, o, name)?;
+    let r = field_byte(space, &val, "R")?;
+    let g = field_byte(space, &val, "G")?;
+    let b = field_byte(space, &val, "B")?;
+    Some([f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0])
+}
+
+fn field_text(space: &ObjectSpace, v: &Value, name: &str) -> Option<String> {
+    match field(space, v, name)? {
+        Value::Str(s) => Some(s.to_string()),
+        Value::Name(n) => Some(space.names.text(*n).into_owned()),
+        _ => None,
+    }
+}
+
+fn field_bool(space: &ObjectSpace, v: &Value, name: &str) -> Option<bool> {
+    match field(space, v, name)? {
+        Value::Bool(b) => Some(*b),
+        Value::Int(i) => Some(*i != 0),
+        Value::Byte(b) => Some(*b != 0),
+        _ => None,
+    }
+}
+
+fn field_i32(space: &ObjectSpace, v: &Value, name: &str) -> Option<i32> {
+    match field(space, v, name)? {
+        Value::Int(i) => Some(*i),
+        Value::Byte(b) => Some(i32::from(*b)),
+        _ => None,
+    }
+}
+
+fn field_byte(space: &ObjectSpace, v: &Value, name: &str) -> Option<u8> {
+    match field(space, v, name)? {
+        Value::Byte(b) => Some(*b),
+        Value::Int(i) => u8::try_from(*i).ok(),
+        _ => None,
+    }
+}
+
+fn field_f64(space: &ObjectSpace, v: &Value, name: &str) -> Option<f64> {
+    match field(space, v, name)? {
+        Value::Float(f) if f.is_finite() => Some(f64::from(*f)),
+        Value::Int(i) => Some(f64::from(*i)),
+        _ => None,
+    }
+}
+
+fn input_desc_of(space: &ObjectSpace, op: ObjRef, input_idx: i32) -> String {
+    let Some(Value::Array(links)) = read(space, op, "InputLinks") else {
+        return String::new();
+    };
+    usize::try_from(input_idx)
+        .ok()
+        .and_then(|i| links.get(i))
+        .and_then(|link| field_text(space, link, "LinkDesc"))
+        .unwrap_or_default()
+}
+
+fn input_is_disabled(space: &ObjectSpace, op: ObjRef, input_idx: i32) -> bool {
+    let Some(Value::Array(links)) = read(space, op, "InputLinks") else {
+        return false;
+    };
+    usize::try_from(input_idx)
+        .ok()
+        .and_then(|i| links.get(i))
+        .and_then(|link| field_bool(space, link, "bDisabled"))
+        .unwrap_or(false)
+}
+
+fn input_activate_delay(space: &ObjectSpace, op: ObjRef, input_idx: i32) -> f64 {
+    let Some(Value::Array(links)) = read(space, op, "InputLinks") else {
+        return 0.0;
+    };
+    usize::try_from(input_idx)
+        .ok()
+        .and_then(|i| links.get(i))
+        .and_then(|link| field_f64(space, link, "ActivateDelay"))
+        .unwrap_or(0.0)
+}
+
+fn output_index_by_desc(space: &ObjectSpace, op: ObjRef, desc: &str) -> Option<usize> {
+    let Value::Array(outputs) = read(space, op, "OutputLinks")? else {
+        return None;
+    };
+    outputs.iter().enumerate().find_map(|(i, out)| {
+        field_text(space, out, "LinkDesc")
+            .is_some_and(|d| d.eq_ignore_ascii_case(desc))
+            .then_some(i)
+    })
+}
+
+fn has_output_index(space: &ObjectSpace, op: ObjRef, idx: usize) -> bool {
+    matches!(read(space, op, "OutputLinks"), Some(Value::Array(arr)) if idx < arr.len())
+}
+
+fn write_bool_prop(space: &mut ObjectSpace, o: ObjRef, name: &str, value: bool) -> bool {
+    let Ok(class) = space.heap.get(o).map(|obj| obj.class) else {
+        return false;
+    };
+    let Some(p) = space.prop(class, name) else {
+        return false;
+    };
+    let Some(decl) = space.classes.decl(p) else {
+        return false;
+    };
+    if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Bool) {
+        return false;
+    }
+    space.write(o, PropAddr::scalar(p), Value::Bool(value)).is_ok()
+}
+
+fn write_int_or_float_prop(space: &mut ObjectSpace, o: ObjRef, name: &str, value: i32) -> bool {
+    let Ok(class) = space.heap.get(o).map(|obj| obj.class) else {
+        return false;
+    };
+    let Some(p) = space.prop(class, name) else {
+        return false;
+    };
+    let Some(decl) = space.classes.decl(p) else {
+        return false;
+    };
+    if decl.array_dim != 1 {
+        return false;
+    }
+    let val = match decl.kind {
+        PropKind::Int => Value::Int(value),
+        PropKind::Float => Value::Float(value as f32),
+        PropKind::Bool => Value::Bool(value != 0),
+        PropKind::Byte { .. } => Value::Byte(value.clamp(0, 255) as u8),
+        _ => return false,
+    };
+    space.write(o, PropAddr::scalar(p), val).is_ok()
+}
+
+fn write_float_prop(space: &mut ObjectSpace, o: ObjRef, name: &str, value: f32) -> bool {
+    if !value.is_finite() {
+        return false;
+    }
+    let Ok(class) = space.heap.get(o).map(|obj| obj.class) else {
+        return false;
+    };
+    let Some(p) = space.prop(class, name) else {
+        return false;
+    };
+    let Some(decl) = space.classes.decl(p) else {
+        return false;
+    };
+    if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Float) {
+        return false;
+    }
+    space.write(o, PropAddr::scalar(p), Value::Float(value)).is_ok()
+}
+
+fn write_string_prop(space: &mut ObjectSpace, o: ObjRef, name: &str, value: &str) -> bool {
+    let Ok(class) = space.heap.get(o).map(|obj| obj.class) else {
+        return false;
+    };
+    let Some(p) = space.prop(class, name) else {
+        return false;
+    };
+    let Some(decl) = space.classes.decl(p) else {
+        return false;
+    };
+    if decl.array_dim != 1 {
+        return false;
+    }
+    let val = match decl.kind {
+        PropKind::Str => Value::Str(value.into()),
+        PropKind::Name => Value::Name(space.names.intern(value)),
+        _ => return false,
+    };
+    space.write(o, PropAddr::scalar(p), val).is_ok()
+}
+
+fn write_object_prop(space: &mut ObjectSpace, o: ObjRef, name: &str, value: Option<ObjRef>) -> bool {
+    let Ok(class) = space.heap.get(o).map(|obj| obj.class) else {
+        return false;
+    };
+    let Some(p) = space.prop(class, name) else {
+        return false;
+    };
+    let Some(decl) = space.classes.decl(p) else {
+        return false;
+    };
+    if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Object { .. }) {
+        return false;
+    }
+    space.write(o, PropAddr::scalar(p), Value::Object(value)).is_ok()
+}
+
+fn write_vector_prop(space: &mut ObjectSpace, o: ObjRef, name: &str, v: [f32; 3]) -> bool {
+    if !v.iter().all(|c| c.is_finite()) {
+        return false;
+    }
+    let Ok(class) = space.heap.get(o).map(|obj| obj.class) else {
+        return false;
+    };
+    let Some(p) = space.prop(class, name) else {
+        return false;
+    };
+    let Ok(old) = space.read(o, PropAddr::scalar(p)).cloned() else {
+        return false;
+    };
+    let Some(s) = old.as_struct() else {
+        return false;
+    };
+    let Some(layout) = space.classes.struct_layout(s.ty) else {
+        return false;
+    };
+    let mut fields = s.fields.clone();
+    for (axis, val) in ["X", "Y", "Z"].iter().zip(v) {
+        let Some(id) = space.names.find(axis) else {
+            return false;
+        };
+        let Some((entry, _)) = layout.field(id) else {
+            return false;
+        };
+        let Some(slot) = fields.get_mut(entry as usize) else {
+            return false;
+        };
+        *slot = Value::Float(val);
+    }
+    let ty = s.ty;
+    space
+        .write(o, PropAddr::scalar(p), Value::Struct(Rc::new(StructValue { ty, fields })))
+        .is_ok()
+}
+
+fn write_rotator_prop(space: &mut ObjectSpace, o: ObjRef, name: &str, r: Rotator) -> bool {
+    let Ok(class) = space.heap.get(o).map(|obj| obj.class) else {
+        return false;
+    };
+    let Some(p) = space.prop(class, name) else {
+        return false;
+    };
+    let Ok(old) = space.read(o, PropAddr::scalar(p)).cloned() else {
+        return false;
+    };
+    let Some(s) = old.as_struct() else {
+        return false;
+    };
+    let Some(layout) = space.classes.struct_layout(s.ty) else {
+        return false;
+    };
+    let mut fields = s.fields.clone();
+    for (axis, val) in ["Pitch", "Yaw", "Roll"].iter().zip([r.pitch, r.yaw, r.roll]) {
+        let Some(id) = space.names.find(axis) else {
+            return false;
+        };
+        let Some((entry, _)) = layout.field(id) else {
+            return false;
+        };
+        let Some(slot) = fields.get_mut(entry as usize) else {
+            return false;
+        };
+        *slot = Value::Int(val);
+    }
+    let ty = s.ty;
+    space
+        .write(o, PropAddr::scalar(p), Value::Struct(Rc::new(StructValue { ty, fields })))
+        .is_ok()
+}
+
+fn apply_string_property_write(space: &mut ObjectSpace, target: ObjRef, prop_name: &str, val_str: &str) {
+    let Ok(class) = space.heap.get(target).map(|o| o.class) else {
+        return;
+    };
+    let Some(p) = space.prop(class, prop_name) else {
+        return;
+    };
+    let Some(decl) = space.classes.decl(p) else {
+        return;
+    };
+    if decl.array_dim != 1 {
+        return;
+    }
+    let trimmed = val_str.trim();
+    match decl.kind {
+        PropKind::Bool => {
+            let b = trimmed.eq_ignore_ascii_case("true") || trimmed == "1";
+            let _ = space.write(target, PropAddr::scalar(p), Value::Bool(b));
+        }
+        PropKind::Int => {
+            if let Ok(n) = trimmed.parse::<i32>() {
+                let _ = space.write(target, PropAddr::scalar(p), Value::Int(n));
+            }
+        }
+        PropKind::Float => {
+            if let Ok(f) = trimmed.parse::<f32>()
+                && f.is_finite()
+            {
+                let _ = space.write(target, PropAddr::scalar(p), Value::Float(f));
+            }
+        }
+        PropKind::Byte { .. } => {
+            if let Ok(b) = trimmed.parse::<u8>() {
+                let _ = space.write(target, PropAddr::scalar(p), Value::Byte(b));
+            }
+        }
+        PropKind::Str => {
+            let _ = space.write(target, PropAddr::scalar(p), Value::Str(trimmed.into()));
+        }
+        PropKind::Name => {
+            let id = space.names.intern(trimmed);
+            let _ = space.write(target, PropAddr::scalar(p), Value::Name(id));
+        }
+        _ => {}
+    }
+}

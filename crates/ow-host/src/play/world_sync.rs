@@ -110,6 +110,27 @@ pub struct GameplayStepRequest {
     pub host_projectile_hits: Vec<HostProjectileDamage>,
 }
 
+impl Default for GameplayStepRequest {
+    fn default() -> Self {
+        Self {
+            step: 0,
+            dt: 0.0,
+            mover_location: [0.0; 3],
+            mover_rotation: Rotator::new(0, 0, 0),
+            mover_velocity: [0.0; 3],
+            eye: [0.0; 3],
+            fire_held: false,
+            reload_pressed: false,
+            interact_pressed: false,
+            phaselock_pressed: false,
+            fly_active: false,
+            swap_gun: None,
+            collision_toggles: Vec::new(),
+            host_projectile_hits: Vec::new(),
+        }
+    }
+}
+
 /// Per-fixed-tick reply returned from [`GameplayStep`] to `PlayWorld` (strictly `Send`).
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
@@ -136,6 +157,23 @@ pub struct GameplayStepReply {
     pub arms_trigger: Option<ArmsAction>,
     pub hud: HudSnapshot,
     pub ui: Option<UiSnapshot>,
+    /// Active Matinee presentation outputs (director camera, fade, slomo, color scale, anim controls, AkEvents,
+    /// material scalars) evaluated during this tick (`Phase 2B`; UNVERIFIED).
+    pub matinee_presentation: crate::world::matinee::MatineePresentationFrame,
+    /// Kismet-triggered dialog commands carrying exact cooked `AkEvent.ShortId`s (`Phase 2B`; UNVERIFIED).
+    pub kismet_dialogs: Vec<ow_mission::kismet::KismetDialogCommand>,
+    /// Active Kismet `SeqAct_CameraFade` state (`Phase 2B`; UNVERIFIED).
+    pub kismet_camera_fade: Option<ow_mission::kismet::KismetCameraFadeState>,
+    /// Generic Kismet population commands emitted during this tick (`Phase 2B`; UNVERIFIED).
+    pub kismet_population_cmds: Vec<ow_mission::kismet::KismetPopulationCommand>,
+    /// Generic Kismet scripted-AI / behavior commands emitted during this tick (`Phase 2B`; UNVERIFIED).
+    pub kismet_ai_cmds: Vec<ow_mission::kismet::KismetAiCommand>,
+    /// Generic Kismet mission commands emitted during this tick (`Phase 2B`; UNVERIFIED).
+    pub kismet_mission_cmds: Vec<ow_mission::kismet::KismetMissionCommand>,
+    /// Generic Kismet door/mover commands emitted during this tick (`Phase 2B`; UNVERIFIED).
+    pub kismet_door_cmds: Vec<ow_mission::kismet::KismetDoorCommand>,
+    /// Bounded Kismet runtime telemetry snapshot (`Phase 2B`; UNVERIFIED).
+    pub kismet_diagnostics: ow_mission::kismet::KismetRuntimeDiagnostics,
     pub diagnostics: Vec<GameplayStop>,
 }
 
@@ -160,6 +198,14 @@ impl Default for GameplayStepReply {
             arms_trigger: None,
             hud: HudSnapshot::default(),
             ui: None,
+            matinee_presentation: crate::world::matinee::MatineePresentationFrame::default(),
+            kismet_dialogs: Vec::new(),
+            kismet_camera_fade: None,
+            kismet_population_cmds: Vec::new(),
+            kismet_ai_cmds: Vec::new(),
+            kismet_mission_cmds: Vec::new(),
+            kismet_door_cmds: Vec::new(),
+            kismet_diagnostics: ow_mission::kismet::KismetRuntimeDiagnostics::default(),
             diagnostics: Vec::new(),
         }
     }
@@ -171,6 +217,14 @@ const _: fn() = || {
     is_send::<HostProjectileDamage>();
     is_send::<GameplayStepRequest>();
     is_send::<GameplayStepReply>();
+    is_send::<crate::world::matinee::MatineePresentationFrame>();
+    is_send::<ow_mission::kismet::KismetDialogCommand>();
+    is_send::<ow_mission::kismet::KismetCameraFadeState>();
+    is_send::<ow_mission::kismet::KismetPopulationCommand>();
+    is_send::<ow_mission::kismet::KismetAiCommand>();
+    is_send::<ow_mission::kismet::KismetMissionCommand>();
+    is_send::<ow_mission::kismet::KismetDoorCommand>();
+    is_send::<ow_mission::kismet::KismetRuntimeDiagnostics>();
 };
 
 /// Synchronous or threaded Wave-2 gameplay step interface consumed by [`crate::play::PlayWorld`].
@@ -1519,6 +1573,8 @@ impl GameplayWorld {
             }
         });
 
+        let kismet_out = crate::world::kismet_runtime::take_frame_outputs(&self.world.vm);
+
         GameplayStepReply {
             world_frame: self.world_frame.clone(),
             pawn_snapshots,
@@ -1538,6 +1594,14 @@ impl GameplayWorld {
             arms_trigger,
             hud,
             ui,
+            matinee_presentation: kismet_out.matinee_presentation,
+            kismet_dialogs: kismet_out.dialogs,
+            kismet_camera_fade: kismet_out.camera_fade,
+            kismet_population_cmds: kismet_out.population_cmds,
+            kismet_ai_cmds: kismet_out.ai_cmds,
+            kismet_mission_cmds: kismet_out.mission_cmds,
+            kismet_door_cmds: kismet_out.door_cmds,
+            kismet_diagnostics: kismet_out.diagnostics,
             diagnostics,
         }
     }
