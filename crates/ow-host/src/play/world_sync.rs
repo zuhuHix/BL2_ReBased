@@ -172,6 +172,8 @@ pub struct GameplayStepReply {
     pub kismet_mission_cmds: Vec<ow_mission::kismet::KismetMissionCommand>,
     /// Generic Kismet door/mover commands emitted during this tick (`Phase 2B`; UNVERIFIED).
     pub kismet_door_cmds: Vec<ow_mission::kismet::KismetDoorCommand>,
+    /// Dynamic `DynamicBlockingVolume` collision toggles emitted by Kismet during this tick (Wave G2-1; UNVERIFIED).
+    pub kismet_collision_toggles: Vec<crate::world::kismet_runtime::KismetCollisionToggleCommand>,
     /// Bounded Kismet runtime telemetry snapshot (`Phase 2B`; UNVERIFIED).
     pub kismet_diagnostics: ow_mission::kismet::KismetRuntimeDiagnostics,
     pub diagnostics: Vec<GameplayStop>,
@@ -205,6 +207,7 @@ impl Default for GameplayStepReply {
             kismet_ai_cmds: Vec::new(),
             kismet_mission_cmds: Vec::new(),
             kismet_door_cmds: Vec::new(),
+            kismet_collision_toggles: Vec::new(),
             kismet_diagnostics: ow_mission::kismet::KismetRuntimeDiagnostics::default(),
             diagnostics: Vec::new(),
         }
@@ -224,6 +227,7 @@ const _: fn() = || {
     is_send::<ow_mission::kismet::KismetAiCommand>();
     is_send::<ow_mission::kismet::KismetMissionCommand>();
     is_send::<ow_mission::kismet::KismetDoorCommand>();
+    is_send::<crate::world::kismet_runtime::KismetCollisionToggleCommand>();
     is_send::<ow_mission::kismet::KismetRuntimeDiagnostics>();
 };
 
@@ -240,6 +244,14 @@ pub trait GameplayStep {
     fn initial_kismet_active(&self) -> bool {
         false
     }
+    /// Seeds a one-shot white camera fade (`alpha` in `0.0..=1.0`, typically `1.0` on fresh
+    /// new-game `Glacial_P` entry) into the backend's `KismetRuntime` so `SeqAct_CameraFade_2`
+    /// fades cleanly from white `1.0 -> 0.0` over `5.0 s` (Wave G2-1; **UNVERIFIED**).
+    fn seed_white_camera_fade(&mut self, _alpha: f32) {}
+    /// Fires `Engine.SeqEvent_Touch` on an actor resolved by full path or leaf name (Wave G2-1; **UNVERIFIED**).
+    fn fire_kismet_touch_actor(&mut self, _actor_name: &str) {}
+    /// Fires `Engine.SeqEvent_Used` on an actor resolved by full path or leaf name (Wave G2-1; **UNVERIFIED**).
+    fn fire_kismet_used_actor(&mut self, _actor_name: &str) {}
 }
 
 /// Initial state snapshot captured right after constructing a [`GameplayWorld`].
@@ -285,6 +297,7 @@ pub struct GameplayWorld {
     phaselock_fizzle_pool_max: f32,
     last_arms_action: Option<ArmsAction>,
     startup_diagnostics: Vec<GameplayStop>,
+    touched_trigger_actors: DetSet<ObjRef>,
 }
 
 impl GameplayWorld {
@@ -366,6 +379,7 @@ impl GameplayWorld {
             phaselock_fizzle_pool_max: crate::loadout::PHASELOCK_COOLDOWN_SECONDS,
             last_arms_action: None,
             startup_diagnostics,
+            touched_trigger_actors: DetSet::new(),
         };
         gw.refresh_initial_handles();
         Ok(gw)
@@ -480,6 +494,117 @@ impl GameplayWorld {
 
     pub fn gun(&self) -> &Gun {
         &self.gun
+    }
+
+    /// Seeds a full-screen white camera fade alpha (`0.0..=1.0`, e.g. `1.0` on new-game `Glacial_P` entry)
+    /// into the installed VM `KismetRuntime` so `SeqAct_CameraFade_2` fades smoothly from white `1.0 -> 0.0`
+    /// over `5.0 s` (Wave G2-1; **UNVERIFIED**).
+    pub fn seed_white_camera_fade(&mut self, alpha: f32) {
+        if let Some(rt) = crate::world::kismet_runtime::kismet_runtime_of(&self.world.vm)
+            && let Ok(mut guard) = rt.try_borrow_mut()
+        {
+            guard.seed_white_camera_fade(alpha);
+        }
+    }
+
+    fn resolve_actor_by_path_or_leaf(&self, needle: &str) -> Option<ObjRef> {
+        let trimmed = needle.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let leaf = trimmed.rsplit(['.', ':']).next().unwrap_or(trimmed);
+        let actors = ow_world::actors::actors_of(&self.world.vm).ok()?;
+        let guard = actors.try_borrow().ok()?;
+        let list = guard.list().to_vec();
+        drop(guard);
+        for o in list {
+            let Ok(obj) = self.world.vm.space.heap.get(o) else {
+                continue;
+            };
+            if obj.destroyed {
+                continue;
+            }
+            let lbl = object_label(&self.world.vm, o);
+            let lbl_leaf = lbl.rsplit(['.', ':']).next().unwrap_or(&lbl);
+            if lbl.eq_ignore_ascii_case(trimmed) || lbl_leaf.eq_ignore_ascii_case(leaf) {
+                return Some(o);
+            }
+        }
+        None
+    }
+
+    /// Detects player capsule overlap with live VM `Trigger` / `TriggerVolume` actors and fires
+    /// `Engine.SeqEvent_Touch` / `SeqEvent_UnTouch` edges on `KismetRuntime` (Wave G2-1; **UNVERIFIED**).
+    fn sync_kismet_trigger_touches(&mut self, player_loc: V3, instigator: Option<ObjRef>) {
+        let Ok(actors) = ow_world::actors::actors_of(&self.world.vm) else {
+            return;
+        };
+        let Ok(guard) = actors.try_borrow() else {
+            return;
+        };
+        let list = guard.list().to_vec();
+        drop(guard);
+
+        let mut currently_touching = DetSet::new();
+        for o in list {
+            if Some(o) == instigator {
+                continue;
+            }
+            let Ok(obj) = self.world.vm.space.heap.get(o) else {
+                continue;
+            };
+            if obj.destroyed {
+                continue;
+            }
+            let class_name = ow_attr::eval::class_path(&self.world.vm.space, o);
+            if !class_name.contains("Trigger") {
+                continue;
+            }
+            let Some((_, loc_val)) = read_scalar_prop(&self.world.vm.space, o, "Location") else {
+                continue;
+            };
+            let Some(loc_f32) = vector_of(&self.world.vm.space, &loc_val) else {
+                continue;
+            };
+            let (mut rad, mut hh) = (128.0f64, 128.0f64);
+            if let Some(cyl) = read_scalar_object(&self.world.vm.space, o, "CylinderComponent") {
+                if let Some(r) = read_finite_float(&self.world.vm.space, cyl, "CollisionRadius")
+                    && r > 0.0
+                {
+                    rad = f64::from(r);
+                }
+                if let Some(h) = read_finite_float(&self.world.vm.space, cyl, "CollisionHeight")
+                    && h > 0.0
+                {
+                    hh = f64::from(h);
+                }
+            }
+            let dx = player_loc[0] - f64::from(loc_f32[0]);
+            let dy = player_loc[1] - f64::from(loc_f32[1]);
+            let dz = (player_loc[2] - f64::from(loc_f32[2])).abs();
+            let eff_r = rad + 34.0;
+            if dx * dx + dy * dy <= eff_r * eff_r && dz <= hh + 78.0 {
+                currently_touching.insert(o);
+            }
+        }
+        let entered: Vec<ObjRef> = currently_touching
+            .iter()
+            .copied()
+            .filter(|o| !self.touched_trigger_actors.contains(o))
+            .collect();
+        let exited: Vec<ObjRef> = self
+            .touched_trigger_actors
+            .iter()
+            .copied()
+            .filter(|o| !currently_touching.contains(o))
+            .collect();
+        self.touched_trigger_actors = currently_touching;
+        for o in entered {
+            let _ = crate::world::fire_touch_event(&mut self.world.vm, o, instigator);
+        }
+        for o in exited {
+            let _ = crate::world::fire_untouch_event(&mut self.world.vm, o, instigator);
+        }
     }
 
     /// Returns `true` when `self.world` is not halted and has an installed VM `KismetRuntime`
@@ -1002,6 +1127,13 @@ impl GameplayWorld {
             }
         }
 
+        // 1b. Dispatch proximity Kismet `SeqEvent_Touch` / `SeqEvent_UnTouch` BEFORE `world.tick`
+        // so sequences react on the same tick (Wave G2-1; UNVERIFIED).
+        let kismet_instigator = player_pawn.or(player_ctrl);
+        if !req.fly_active {
+            self.sync_kismet_trigger_touches(req.mover_location, kismet_instigator);
+        }
+
         // 2. Step ow_world::World::tick (terminal on halt, matching world.rs semantics).
         if self.world_frame.halted.is_none() && req.dt > 0.0 {
             let tick = self.world_frame.ticks + 1;
@@ -1402,6 +1534,13 @@ impl GameplayWorld {
                                     Ok(out) => {
                                         handled = true;
                                         interact_used = out.used;
+                                        if out.used {
+                                            let _ = crate::world::fire_used_event(
+                                                &mut self.world.vm,
+                                                out.target,
+                                                player_pawn.or(Some(ctrl)),
+                                            );
+                                        }
                                         self.last_interact_status = Some(format!(
                                             "used {} (ok={})",
                                             object_label(&self.world.vm, out.target),
@@ -1633,6 +1772,7 @@ impl GameplayWorld {
             kismet_ai_cmds: kismet_out.ai_cmds,
             kismet_mission_cmds: kismet_out.mission_cmds,
             kismet_door_cmds: kismet_out.door_cmds,
+            kismet_collision_toggles: kismet_out.collision_toggles,
             kismet_diagnostics: kismet_out.diagnostics,
             diagnostics,
         }
@@ -1687,6 +1827,26 @@ impl GameplayStep for GameplayWorld {
     fn initial_kismet_active(&self) -> bool {
         self.is_kismet_runtime_active()
     }
+
+    fn seed_white_camera_fade(&mut self, alpha: f32) {
+        GameplayWorld::seed_white_camera_fade(self, alpha);
+    }
+
+    fn fire_kismet_touch_actor(&mut self, actor_name: &str) {
+        let (player_ctrl, player_pawn) = self.resolve_player_handles();
+        let instigator = player_pawn.or(player_ctrl);
+        if let Some(actor_obj) = self.resolve_actor_by_path_or_leaf(actor_name) {
+            let _ = crate::world::fire_touch_event(&mut self.world.vm, actor_obj, instigator);
+        }
+    }
+
+    fn fire_kismet_used_actor(&mut self, actor_name: &str) {
+        let (player_ctrl, player_pawn) = self.resolve_player_handles();
+        let instigator = player_pawn.or(player_ctrl);
+        if let Some(actor_obj) = self.resolve_actor_by_path_or_leaf(actor_name) {
+            let _ = crate::world::fire_used_event(&mut self.world.vm, actor_obj, instigator);
+        }
+    }
 }
 
 // ------------------------------------------------------------------------------------------------------ threaded link
@@ -1696,6 +1856,9 @@ pub type GameplayBuilder = Box<dyn FnOnce() -> Result<(GameplayWorld, LoadSummar
 
 enum LinkRequest {
     Step(GameplayStepRequest),
+    SeedWhiteCameraFade(f32),
+    FireKismetTouch(String),
+    FireKismetUsed(String),
 }
 
 /// Threaded host link owning a [`GameplayWorld`] on a deep-stack `ow-world` worker thread and serving
@@ -1819,6 +1982,24 @@ impl GameplayStep for GameplayWorldLink {
     fn initial_kismet_active(&self) -> bool {
         self.initial.kismet_active
     }
+
+    fn seed_white_camera_fade(&mut self, alpha: f32) {
+        if let Some(tx) = self.requests.as_ref() {
+            let _ = tx.send(LinkRequest::SeedWhiteCameraFade(alpha));
+        }
+    }
+
+    fn fire_kismet_touch_actor(&mut self, actor_name: &str) {
+        if let Some(tx) = self.requests.as_ref() {
+            let _ = tx.send(LinkRequest::FireKismetTouch(actor_name.to_string()));
+        }
+    }
+
+    fn fire_kismet_used_actor(&mut self, actor_name: &str) {
+        if let Some(tx) = self.requests.as_ref() {
+            let _ = tx.send(LinkRequest::FireKismetUsed(actor_name.to_string()));
+        }
+    }
 }
 
 impl Drop for GameplayWorldLink {
@@ -1847,10 +2028,23 @@ fn serve_gameplay(
     if load.send(Ok((summary, initial))).is_err() {
         return;
     }
-    while let Ok(LinkRequest::Step(req)) = requests.recv() {
-        let reply = gw.step_gameplay(&req);
-        if replies.send(reply).is_err() {
-            return;
+    while let Ok(req) = requests.recv() {
+        match req {
+            LinkRequest::Step(step_req) => {
+                let reply = gw.step_gameplay(&step_req);
+                if replies.send(reply).is_err() {
+                    return;
+                }
+            }
+            LinkRequest::SeedWhiteCameraFade(alpha) => {
+                gw.seed_white_camera_fade(alpha);
+            }
+            LinkRequest::FireKismetTouch(actor_name) => {
+                GameplayStep::fire_kismet_touch_actor(&mut gw, &actor_name);
+            }
+            LinkRequest::FireKismetUsed(actor_name) => {
+                GameplayStep::fire_kismet_used_actor(&mut gw, &actor_name);
+            }
         }
     }
 }

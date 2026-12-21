@@ -61,8 +61,16 @@ use crate::world::matinee::track::{
 
 /// Chapter 1 mission ID (*My First Gun*; `UNVERIFIED` host stand-in).
 pub const MISSION_MY_FIRST_GUN: &str = "my_first_gun";
+/// Unified XP reward for completing *My First Gun* (`Ep1_WeaponLocker` turn-in; matches modal & grant).
+pub const MY_FIRST_GUN_REWARD_XP: u32 = 65;
+/// Unified Cash reward for completing *My First Gun* (`Ep1_WeaponLocker` turn-in; matches modal & grant).
+pub const MY_FIRST_GUN_REWARD_CASH: u32 = 0;
 /// Chapter 1 second mission ID (*Blindsided*, `GD_Episode02.M_Ep2_Henchman`; `UNVERIFIED` host stand-in).
 pub const MISSION_BLINDSIDED: &str = "blindsided";
+/// Unified XP reward for completing *Blindsided* (Eye Return turn-in; matches modal & grant).
+pub const BLINDSIDED_REWARD_XP: u32 = 200;
+/// Unified Cash reward for completing *Blindsided* (Eye Return turn-in; matches modal & grant).
+pub const BLINDSIDED_REWARD_CASH: u32 = 65;
 /// Chapter 2 opening mission ID (*Cleaning Up the Berg*; `UNVERIFIED` host stand-in).
 pub const MISSION_CLEANING_UP_THE_BERG: &str = "cleaning_up_the_berg";
 /// Chapter 2 main mission ID (*Best Minion Ever*; `UNVERIFIED` host stand-in).
@@ -5751,9 +5759,13 @@ enum GlacialEscortStage {
 enum BlindExitStage {
     /// Post-cabinet exit has not started yet.
     Inactive,
-    /// Leg 1: Igloo -> Courtyard -> approach threshold before DoggyDoor / CourtyardGate (`Perch_29`).
+    /// Stage 1a: Approach DoggyDoor before opening it.
+    ToDoggyDoor,
+    /// Stage 1b: Wait for DoggyDoor to clear before walking to CourtyardGate.
+    WaitingDoggyDoorOpen,
+    /// Stage 1c: Approach CourtyardGate (`Perch_29`) after DoggyDoor cleared.
     ToCourtyardGate,
-    /// Waiting for DoggyDoor & CourtyardGate to unlock and open (`open_fraction >= 0.85`).
+    /// Waiting for CourtyardGate to unlock and open (`open_fraction >= 0.85`).
     WaitingCourtyardGateOpen,
     /// Leg 2: Through CourtyardGate (`_23 -> _0 -> Perch_3 -> _17 -> _8 -> _7`) -> BackExit threshold.
     ToBackExit,
@@ -5797,6 +5809,7 @@ pub struct EarlyCampaignController {
     text_catalog: GameTextCatalog,
     discovered_area_names: Vec<String>,
     pistol_cabinet_open_frac: f32,
+    pistol_cabinet_doors_opened: bool,
     save: CampaignSaveState,
     kismet: StoryKismetRunner,
     interactables: StoryInteractablesState,
@@ -5990,13 +6003,13 @@ impl EarlyCampaignController {
                 .cloned()
                 .map(|mut p| {
                     if p.destination_map.eq_ignore_ascii_case("SouthernShelf_P") {
-                        let already_eye_gated = p.locked_by_story_flag.as_deref().is_some_and(|f| {
-                            f.eq_ignore_ascii_case(FLAG_CLAPTRAP_EYE_RETURNED)
-                                || f.eq_ignore_ascii_case(FLAG_GLACIAL_EXIT_UNLOCKED)
-                        });
-                        if !already_eye_gated {
-                            p.locked_by_story_flag = Some(FLAG_CLAPTRAP_EYE_RETURNED.to_string());
-                            p.locked_hint = Some("Return Claptrap's Eye".to_string());
+                        let already_exit_gated = p
+                            .locked_by_story_flag
+                            .as_deref()
+                            .is_some_and(|f| f.eq_ignore_ascii_case(FLAG_GLACIAL_EXIT_UNLOCKED));
+                        if !already_exit_gated {
+                            p.locked_by_story_flag = Some(FLAG_GLACIAL_EXIT_UNLOCKED.to_string());
+                            p.locked_hint = Some("Wait for Claptrap to open the barge gate".to_string());
                         }
                     }
                     p
@@ -6144,6 +6157,7 @@ impl EarlyCampaignController {
             text_catalog: GameTextCatalog::default(),
             discovered_area_names: Vec::new(),
             pistol_cabinet_open_frac: initial_cabinet_open,
+            pistol_cabinet_doors_opened: initial_cabinet_open > 0.0,
             wake_elapsed_sec: fresh_glacial_opening.then_some(0.0),
             opening_phase,
             opening_cue_flags: 0,
@@ -7249,9 +7263,10 @@ impl EarlyCampaignController {
         };
         let waypoint_world_uu = self.compute_active_waypoint();
 
-        // 8b. Smoothly swing Chapter 1's 3D pistol cabinet doors open once looted.
+        // 8b. Smoothly swing Chapter 1's 3D pistol cabinet doors open once Step 1 opened or looted.
         if self.mode == MapMode::Chapter1Glacial
-            && (self.save.has_story_flag(FLAG_GOT_FIRST_GUN)
+            && (self.pistol_cabinet_doors_opened
+                || self.save.has_story_flag(FLAG_GOT_FIRST_GUN)
                 || self.save.has_story_flag(FLAG_FIRST_GUN_LOOTED))
             && self.pistol_cabinet_open_frac < 1.0
         {
@@ -7328,6 +7343,12 @@ impl EarlyCampaignController {
         match candidate {
             Some(InteractCandidate::StoryProp(idx)) => {
                 let id = self.interactables.items()[idx].id.clone();
+                if self.mode == MapMode::Chapter1Glacial
+                    && id.eq_ignore_ascii_case(INTERACTABLE_PISTOL_CABINET)
+                    && !self.pistol_cabinet_doors_opened
+                {
+                    return Some(self.open_pistol_cabinet_doors_step1());
+                }
                 if let Some(event) = self.interactables.interact_by_id(&id) {
                     return Some(self.handle_story_interact_event(event, doors));
                 }
@@ -7339,10 +7360,29 @@ impl EarlyCampaignController {
         }
 
         // Priority 2: Physical `LevelTravelPortal` in trigger range.
+        // For Chapter 1 (`Glacial_P`), keep `SouthernShelf_P` locked until `windshear_exit_gate`
+        // (`DropshipDoorFront`) has finished opening AFTER the 5.5 s barge gate hack!
         let trigger = self
             .portals
             .update(player_pos_uu, true, &self.save.story_flags);
         if let Some(req) = trigger.request {
+            let barge_gate_still_blocking = self.mode == MapMode::Chapter1Glacial
+                && req.destination_map.eq_ignore_ascii_case("SouthernShelf_P")
+                && doors
+                    .door_by_tag("windshear_exit_gate")
+                    .is_some_and(door_blocks_claptrap);
+            if barge_gate_still_blocking {
+                return Some(EarlyCampaignInteractOutcome {
+                    target_id: req.portal_id,
+                    kind: EarlyCampaignInteractKind::PortalLocked,
+                    grant_starter_pistol: false,
+                    grant_starter_shield: false,
+                    xp_reward: 0,
+                    cash_reward: 0,
+                    unlocked_door_tags: Vec::new(),
+                    level_travel: None,
+                });
+            }
             let target = self.build_travel_target(&req);
             self.pending_level_travel = Some(target.clone());
             return Some(EarlyCampaignInteractOutcome {
@@ -8032,7 +8072,9 @@ impl EarlyCampaignController {
                     | GlacialEscortStage::Completed
             ) || matches!(
                 self.blind_exit_stage,
-                BlindExitStage::ToCourtyardGate
+                BlindExitStage::ToDoggyDoor
+                    | BlindExitStage::WaitingDoggyDoorOpen
+                    | BlindExitStage::ToCourtyardGate
                     | BlindExitStage::WaitingCourtyardGateOpen
                     | BlindExitStage::ToBackExit
                     | BlindExitStage::WaitingBackExitOpen
@@ -8111,6 +8153,125 @@ impl EarlyCampaignController {
 
     /// Returns `true` after Knuckle Dragger rips out Claptrap's eye (`ToggleEyeOff` at `8.20 s` in
     /// `EyeRipAmbush`) until the player recovers and returns his eye (`UNVERIFIED` host visual/anim hook).
+    /// True once Step 1 (`[E] Open`) swung `Ep1_WeaponLocker` doors open (before Step 2 pickup).
+    pub fn is_pistol_cabinet_doors_opened(&self) -> bool {
+        self.pistol_cabinet_doors_opened
+    }
+
+    /// World-space `(pos_uu, yaw_rad)` of dropped 3D `ClaptrapEye` pickup while waiting to be collected.
+    pub fn active_claptrap_eye_pickup_pose(&self) -> Option<([f32; 3], f32)> {
+        let it = self.interactables.get_by_id(INTERACTABLE_CLAPTRAP_EYE)?;
+        (it.state == StoryInteractableState::Ready && is_finite_vec3(it.position_uu))
+            .then_some((it.position_uu, 0.0))
+    }
+
+    /// Completes Step 2 of `Ep1_WeaponLocker` when the player picks up the perched 3D Basic Repeater.
+    pub fn complete_pistol_cabinet_pickup(
+        &mut self,
+        doors: &mut DoorsState,
+    ) -> Option<EarlyCampaignInteractOutcome> {
+        if self.save.has_story_flag(FLAG_GOT_FIRST_GUN) {
+            return None;
+        }
+        self.pistol_cabinet_doors_opened = true;
+        let event = self.interactables.interact_by_id(INTERACTABLE_PISTOL_CABINET)?;
+        Some(self.handle_story_interact_event(event, doors))
+    }
+
+    fn open_pistol_cabinet_doors_step1(&mut self) -> EarlyCampaignInteractOutcome {
+        self.pistol_cabinet_doors_opened = true;
+        if let Some(cab) = self
+            .interactables
+            .items_mut()
+            .iter_mut()
+            .find(|it| it.id.eq_ignore_ascii_case(INTERACTABLE_PISTOL_CABINET))
+        {
+            cab.prompt_override = Some("[E] Pick Up Basic Repeater".to_string());
+            let cab_pos = cab.position_uu;
+            self.pending_world_sfx.push(StoryWorldSfxEvent {
+                event_name: AK_METAL_CRATE_OPEN,
+                position_uu: cab_pos,
+                gain: 0.80,
+                max_distance_uu: 1_200.0,
+            });
+            self.pending_world_sfx.push(StoryWorldSfxEvent {
+                event_name: WEAPON_LOCKER_OPEN_SFX,
+                position_uu: cab_pos,
+                gain: 0.80,
+                max_distance_uu: 1_200.0,
+            });
+        }
+        EarlyCampaignInteractOutcome {
+            target_id: INTERACTABLE_PISTOL_CABINET.to_string(),
+            kind: EarlyCampaignInteractKind::CollectedStoryPickup,
+            grant_starter_pistol: false,
+            grant_starter_shield: false,
+            xp_reward: 0,
+            cash_reward: 0,
+            unlocked_door_tags: Vec::new(),
+            level_travel: None,
+        }
+    }
+
+    /// Dispatches a live VM `KismetMissionCommand` (`Ep1_Clap_KillYou`, mission start/objective/complete).
+    pub fn apply_kismet_mission_command(
+        &mut self,
+        action: &str,
+        mission_path: Option<&str>,
+        objective_name: Option<&str>,
+        event_name: Option<&str>,
+        doors: &mut DoorsState,
+    ) -> bool {
+        let joined = format!(
+            "{} {} {} {}",
+            action,
+            mission_path.unwrap_or(""),
+            objective_name.unwrap_or(""),
+            event_name.unwrap_or("")
+        )
+        .to_ascii_lowercase();
+        if joined.contains("ep1_clap_killyou") || joined.contains("clap_killyou") {
+            if self.mode == MapMode::Chapter1Glacial {
+                self.save.mark_story_flag(FLAG_HUD_BOOTED);
+                if self.save.mission_status(MISSION_MY_FIRST_GUN) == MissionSaveStatus::NotStarted {
+                    self.save.start_mission(MISSION_MY_FIRST_GUN, true);
+                }
+                self.pistol_cabinet_unlocked = true;
+                self.save
+                    .advance_mission_objective(MISSION_MY_FIRST_GUN, "follow_claptrap", 1, 1);
+                if !self.save.has_story_flag(FLAG_EYE_RIP_COMPLETED) && self.eye_rip_cutscene.is_none() {
+                    self.save.mark_story_flag(FLAG_EYE_RIP_COMPLETED);
+                    self.claptrap_blinded = true;
+                }
+                return true;
+            }
+            return false;
+        }
+        if joined.contains("m_ep1_champion") || joined.contains("my_first_gun") {
+            if joined.contains("complete") {
+                self.save.complete_mission(MISSION_MY_FIRST_GUN);
+                if self.save.mission_status(MISSION_BLINDSIDED) == MissionSaveStatus::NotStarted {
+                    self.save.start_mission(MISSION_BLINDSIDED, true);
+                }
+            } else if self.save.mission_status(MISSION_MY_FIRST_GUN) == MissionSaveStatus::NotStarted {
+                self.save.start_mission(MISSION_MY_FIRST_GUN, true);
+            }
+            return true;
+        }
+        if joined.contains("m_ep2_henchman") || joined.contains("blindsided") {
+            if joined.contains("complete") {
+                self.save.complete_mission(MISSION_BLINDSIDED);
+                self.save.mark_story_flag(FLAG_CLAPTRAP_EYE_RETURNED);
+                self.claptrap_blinded = false;
+                let _ = doors;
+            } else if self.save.mission_status(MISSION_BLINDSIDED) == MissionSaveStatus::NotStarted {
+                self.save.start_mission(MISSION_BLINDSIDED, true);
+            }
+            return true;
+        }
+        false
+    }
+
     pub fn is_claptrap_blinded(&self) -> bool {
         self.claptrap_blinded
     }
@@ -8127,7 +8288,7 @@ impl EarlyCampaignController {
         self.pistol_cabinet_unlocked
     }
 
-    fn is_ready_to_return_claptrap_eye(&self) -> bool {
+    pub fn is_ready_to_return_claptrap_eye(&self) -> bool {
         self.mode == MapMode::Chapter1Glacial
             && self.save.has_story_flag(FLAG_CLAPTRAP_EYE_PICKED_UP)
             && !self.save.has_story_flag(FLAG_CLAPTRAP_EYE_RETURNED)
@@ -10155,9 +10316,11 @@ impl EarlyCampaignController {
         let Some(ct_pos) = self.actor_position("claptrap") else {
             return;
         };
-        let courtyard_door_pos = doors
+        let doggy_door_pos = doors
             .door_by_tag(DOOR_TAG_GLACIAL_DOGGY_DOOR)
-            .or_else(|| doors.door_by_tag(DOOR_TAG_GLACIAL_COURTYARD_GATE))
+            .map(door_rest_center);
+        let courtyard_door_pos = doors
+            .door_by_tag(DOOR_TAG_GLACIAL_COURTYARD_GATE)
             .map(door_rest_center);
         let back_exit_pos = doors
             .door_by_tag(DOOR_TAG_GLACIAL_BACK_EXIT)
@@ -10167,23 +10330,20 @@ impl EarlyCampaignController {
             .or_else(|| self.actor_position("knuckle_dragger"))
             .unwrap_or_else(|| anchor_yaw(self.spawn_origin_uu, self.spawn_yaw_rad, [1_000.0, 0.0, 0.0]));
 
-        // Stage Blind Claptrap's post-cabinet exit cleanly across door-gated sub-legs:
-        //   Leg 1 (`ToCourtyardGate`): Igloo -> Courtyard -> `Perch_4 -> Perch_29` (stop before
-        //          DoggyDoor / CourtyardGate until both open past `0.85`).
-        //   Leg 2 (`ToBackExit`): `_23 -> _0 -> Perch_3 -> _17 -> _8 -> _7` (stop before BackExit
-        //          until it opens past `0.85`).
-        //   Leg 3 (`ThroughBackExit`): `_13 -> _11` outside BackExit.
-        let (dest, stage) = if let Some(gate_pos) = courtyard_door_pos {
-            let approach = self.resolve_door_side_waypoint(gate_pos, crevasse_dir_target, true, 60.0);
-            (approach, BlindExitStage::ToCourtyardGate)
+        // Separate DoggyDoor -> CourtyardGate -> BackExit -> CrevasseContainer stages so
+        // DoggyDoor & CourtyardGate never pop open simultaneously.
+        let (dest, stage) = if let Some(dp) = doggy_door_pos {
+            let far = courtyard_door_pos.unwrap_or(crevasse_dir_target);
+            (self.resolve_door_side_waypoint(dp, far, true, 60.0), BlindExitStage::ToDoggyDoor)
+        } else if let Some(gate_pos) = courtyard_door_pos {
+            (self.resolve_door_side_waypoint(gate_pos, crevasse_dir_target, true, 60.0), BlindExitStage::ToCourtyardGate)
         } else if let Some(back_pos) = back_exit_pos {
             let far = self
                 .cooked_ch1_anchors
                 .knuckle_dragger
                 .or_else(|| self.actor_position("knuckle_dragger"))
                 .unwrap_or(crevasse_dir_target);
-            let approach = self.resolve_door_side_waypoint(back_pos, far, true, 140.0);
-            (approach, BlindExitStage::ToBackExit)
+            (self.resolve_door_side_waypoint(back_pos, far, true, 140.0), BlindExitStage::ToBackExit)
         } else {
             (crevasse_dir_target, BlindExitStage::Done)
         };
@@ -10226,7 +10386,7 @@ impl EarlyCampaignController {
     fn try_auto_open_blind_claptrap_exit_doors(&mut self, dt: f32, doors: &mut DoorsState) {
         if self.mode != MapMode::Chapter1Glacial
             || !self.save.has_story_flag(FLAG_GOT_FIRST_GUN)
-            || self.save.is_boss_defeated(BOSS_ID_KNUCKLE_DRAGGER)
+            || self.save.has_story_flag(FLAG_CLAPTRAP_EYE_RETURNED)
         {
             return;
         }
@@ -10252,13 +10412,44 @@ impl EarlyCampaignController {
         };
 
         match self.blind_exit_stage {
-            BlindExitStage::ToCourtyardGate => {
-                let near_gate = near_tag(doors, DOOR_TAG_GLACIAL_DOGGY_DOOR)
-                    || near_tag(doors, DOOR_TAG_GLACIAL_COURTYARD_GATE)
-                    || wp_empty;
-                if near_gate {
+            BlindExitStage::ToDoggyDoor => {
+                if near_tag(doors, DOOR_TAG_GLACIAL_DOGGY_DOOR) || wp_empty {
                     self.actors[ct_idx].move_waypoints_uu.clear();
                     self.unlock_and_open_blind_exit_door(doors, DOOR_TAG_GLACIAL_DOGGY_DOOR);
+                    self.blind_exit_stage = BlindExitStage::WaitingDoggyDoorOpen;
+                }
+            }
+            BlindExitStage::WaitingDoggyDoorOpen => {
+                if let Some(dp) = doors.door_by_tag(DOOR_TAG_GLACIAL_DOGGY_DOOR).map(door_rest_center) {
+                    let ty = yaw_toward_f32(ct_pos, dp, self.actors[ct_idx].yaw_rad);
+                    self.actors[ct_idx].yaw_rad =
+                        slew_yaw_rad(self.actors[ct_idx].yaw_rad, ty, CLAPTRAP_TURN_RATE_RAD_PER_SEC, dt.max(1.0 / 60.0));
+                }
+                self.unlock_and_open_blind_exit_door(doors, DOOR_TAG_GLACIAL_DOGGY_DOOR);
+                if door_clear(doors, DOOR_TAG_GLACIAL_DOGGY_DOOR) {
+                    if let Some(cg) = doors.door_by_tag(DOOR_TAG_GLACIAL_COURTYARD_GATE).map(door_rest_center) {
+                        let far = doors
+                            .door_by_tag(DOOR_TAG_GLACIAL_BACK_EXIT)
+                            .map(door_rest_center)
+                            .or(self.cooked_ch1_anchors.knuckle_dragger)
+                            .unwrap_or([cg[0] + 200.0, cg[1], cg[2]]);
+                        let approach = self.resolve_door_side_waypoint(cg, far, true, 60.0);
+                        let route = reconstruct_move_node_path(
+                            self.cooked_ch1_anchors.move_nodes_slice(),
+                            ct_pos,
+                            approach,
+                        );
+                        self.actors[ct_idx].set_move_path(route);
+                        self.blind_exit_stage = BlindExitStage::ToCourtyardGate;
+                    } else {
+                        self.blind_exit_stage = BlindExitStage::WaitingCourtyardGateOpen;
+                    }
+                }
+            }
+            BlindExitStage::ToCourtyardGate => {
+                let near_gate = near_tag(doors, DOOR_TAG_GLACIAL_COURTYARD_GATE) || wp_empty;
+                if near_gate {
+                    self.actors[ct_idx].move_waypoints_uu.clear();
                     self.unlock_and_open_blind_exit_door(doors, DOOR_TAG_GLACIAL_COURTYARD_GATE);
                     self.blind_exit_stage = BlindExitStage::WaitingCourtyardGateOpen;
                 }
@@ -10266,18 +10457,14 @@ impl EarlyCampaignController {
             BlindExitStage::WaitingCourtyardGateOpen => {
                 if let Some(gp) = doors
                     .door_by_tag(DOOR_TAG_GLACIAL_COURTYARD_GATE)
-                    .or_else(|| doors.door_by_tag(DOOR_TAG_GLACIAL_DOGGY_DOOR))
                     .map(door_rest_center)
                 {
                     let ty = yaw_toward_f32(ct_pos, gp, self.actors[ct_idx].yaw_rad);
                     self.actors[ct_idx].yaw_rad =
                         slew_yaw_rad(self.actors[ct_idx].yaw_rad, ty, CLAPTRAP_TURN_RATE_RAD_PER_SEC, dt.max(1.0 / 60.0));
                 }
-                self.unlock_and_open_blind_exit_door(doors, DOOR_TAG_GLACIAL_DOGGY_DOOR);
                 self.unlock_and_open_blind_exit_door(doors, DOOR_TAG_GLACIAL_COURTYARD_GATE);
-                if door_clear(doors, DOOR_TAG_GLACIAL_DOGGY_DOOR)
-                    && door_clear(doors, DOOR_TAG_GLACIAL_COURTYARD_GATE)
-                {
+                if door_clear(doors, DOOR_TAG_GLACIAL_COURTYARD_GATE) {
                     if let Some(back_pos) = doors
                         .door_by_tag(DOOR_TAG_GLACIAL_BACK_EXIT)
                         .map(door_rest_center)
@@ -11281,7 +11468,15 @@ impl EarlyCampaignController {
                 let Some(boss_key) = actor.boss_key else {
                     continue;
                 };
-                if boss_key == BOSS_ID_KNUCKLE_DRAGGER && self.eye_rip_cutscene.is_some() {
+                if boss_key == BOSS_ID_KNUCKLE_DRAGGER
+                    && (self.eye_rip_cutscene.is_some()
+                        || (!self.save.has_story_flag(FLAG_GLACIAL_GATE_UNLOCKED)
+                            && self
+                                .interactables
+                                .get_by_id(INTERACTABLE_PISTOL_CABINET)
+                                .and_then(|cab| dist_sq_f64(player_pos_uu, cab.position_uu))
+                                .is_some_and(|d2| d2 <= 250.0 * 250.0)))
+                {
                     continue;
                 }
                 if !actor.visible || !actor.alive {
@@ -11654,7 +11849,8 @@ impl EarlyCampaignController {
                     && claptrap_is_blind
                     && matches!(
                         self.blind_exit_stage,
-                        BlindExitStage::ToCourtyardGate
+                        BlindExitStage::ToDoggyDoor
+                            | BlindExitStage::ToCourtyardGate
                             | BlindExitStage::ToBackExit
                             | BlindExitStage::ThroughBackExit
                             | BlindExitStage::ToCrevasseContainer
@@ -12115,22 +12311,20 @@ impl EarlyCampaignController {
                     self.save.mark_story_flag(FLAG_GOT_FIRST_GUN);
                     self.save.mark_story_flag(FLAG_FIRST_GUN_LOOTED);
                     self.pistol_cabinet_unlocked = true;
+                    self.pistol_cabinet_doors_opened = true;
                     doors.unlock_by_tag(DOOR_TAG_GLACIAL_SIDE_DOOR);
                     let _ = doors.set_open_by_tag(DOOR_TAG_GLACIAL_SIDE_DOOR, true);
                     self.save
                         .advance_mission_objective(MISSION_MY_FIRST_GUN, "follow_claptrap", 1, 1);
                     self.save
                         .advance_mission_objective(MISSION_MY_FIRST_GUN, "loot_pistol", 1, 1);
-                    // Cooked BL2 turn-in directly on `Ep1_WeaponLocker`: completes `MY FIRST GUN`
-                    // (`M_Ep1_Champion`) with XP + Cash + Dahl Basic Repeater and immediately
-                    // starts `BLINDSIDED` (`M_Ep2_Henchman`)!
                     self.save.complete_mission(MISSION_MY_FIRST_GUN);
                     if self.save.mission_status(MISSION_BLINDSIDED) == MissionSaveStatus::NotStarted {
                         self.save.start_mission(MISSION_BLINDSIDED, true);
                     }
                     grant_starter_pistol = true;
-                    xp_reward = 150;
-                    cash_reward = 25;
+                    xp_reward = MY_FIRST_GUN_REWARD_XP;
+                    cash_reward = MY_FIRST_GUN_REWARD_CASH;
                     self.pending_grant_starter_pistol = true;
                     if let Some(cab_pos) = self
                         .interactables
@@ -12171,6 +12365,7 @@ impl EarlyCampaignController {
                     // Send Blind Claptrap along the shelter exit path to unlock Doggy Door,
                     // Courtyard Gate, and Rear Exit (`InterpActor_18`), and activate Crevasse wave
                     // once exit doors open.
+                    self.activate_encounter_actors("knuckle_dragger_wave");
                     self.start_blind_claptrap_exit_route(doors);
                     self.queue_dialog_with_event(
                         "Claptrap",
@@ -12322,26 +12517,17 @@ impl EarlyCampaignController {
                     EarlyCampaignInteractKind::ActivatedCatchARide
                 } else {
                     if id.eq_ignore_ascii_case(INTERACTABLE_CLAPTRAP_POWER_SWITCH) {
-                        // Cooked `GenericButton` (`WillowInteractiveObject_258`) opens optional side
-                        // room `BugBuildingsDoor` (`DOOR_TAG_GLACIAL_GATE`) cleanly without gating
-                        // Blind Claptrap's main exit doors (`DoggyDoor`, `FlyntMainGate`,
-                        // `BanditDoorVar2Door`), while preserving `FLAG_GLACIAL_GATE_UNLOCKED` and
-                        // `knuckle_dragger_wave` activation for legacy switch tests.
-                        self.save.mark_story_flag(FLAG_GLACIAL_GATE_UNLOCKED);
+                        // Cooked `GenericButton` opens ONLY optional side room `DOOR_TAG_GLACIAL_GATE`;
+                        // never hijacks `FLAG_GLACIAL_GATE_UNLOCKED` or skips the Crevasse Container hack.
                         self.complete_single_objective(MISSION_MY_FIRST_GUN, "flip_power_switch");
                         doors.unlock_by_tag(DOOR_TAG_GLACIAL_GATE);
                         let _ = doors.set_open_by_tag(DOOR_TAG_GLACIAL_GATE, true);
-                        doors.unlock_by_tag(DOOR_TAG_GLACIAL_CREVASSE_BOULDER);
-                        let _ = doors.set_open_by_tag(DOOR_TAG_GLACIAL_CREVASSE_BOULDER, true);
-                        doors.unlock_by_tag(DOOR_TAG_GLACIAL_CREVASSE_CONTAINER);
-                        let _ = doors.set_open_by_tag(DOOR_TAG_GLACIAL_CREVASSE_CONTAINER, true);
                         if !unlocked_door_tags
                             .iter()
                             .any(|t| t.eq_ignore_ascii_case(DOOR_TAG_GLACIAL_GATE))
                         {
                             unlocked_door_tags.push(DOOR_TAG_GLACIAL_GATE.to_string());
                         }
-                        self.activate_encounter_actors("knuckle_dragger_wave");
                         if let Some(sw_pos) = self
                             .interactables
                             .get_by_id(INTERACTABLE_CLAPTRAP_POWER_SWITCH)
@@ -12362,33 +12548,14 @@ impl EarlyCampaignController {
                             self.pending_world_sfx.push(StoryWorldSfxEvent {
                                 event_name: METAL_GATE_OPEN_SFX,
                                 position_uu: sw_pos,
-                                gain: 0.88,
-                                max_distance_uu: 3_000.0,
+                                gain: 0.86,
+                                max_distance_uu: 2_400.0,
                             });
                         }
-                        let title = self.ch1_mission_title();
-                        let completed_obj = self.ch1_objective_label(
-                            "flip_power_switch",
-                            "Flip power breaker switch",
-                        );
-                        self.trigger_mission_fanfare(
-                            MissionFanfareKind::ObjectiveComplete,
-                            &title,
-                            Some(&completed_obj),
-                        );
-                        self.queue_dialog_with_event(
-                            "Claptrap",
-                            "Echo-Claptrap",
-                            "[UNVERIFIED] Claptrap cheers as the breaker opens the gate and Knuckle Dragger attacks.",
-                            DialogDelivery { is_echo: false, priority: 90, duration_sec: 4.0 },
-                            Some(VO_EP1_POWER_SWITCH),
-                        );
                         self.pending_kismet_signals
                             .push(StoryKismetSignal::InteractableActivated {
                                 tag: INTERACTABLE_CLAPTRAP_POWER_SWITCH.to_string(),
                             });
-                        self.pending_kismet_signals
-                            .push(StoryKismetSignal::RemoteEvent("glacial_gate_open".to_string()));
                     } else if id.eq_ignore_ascii_case(INTERACTABLE_FLYNT_ELEVATOR_LEVER) {
                         self.save.mark_story_flag(FLAG_FLYNT_ELEVATOR_ACTIVATED);
                         doors.unlock_by_tag(DOOR_TAG_FLYNT_ELEVATOR);
@@ -12551,15 +12718,17 @@ impl EarlyCampaignController {
                 self.actors[actor_idx].wave_timer_sec = 1.4;
                 self.actors[actor_idx].talk_timer_sec = 3.2;
                 if self.is_ready_to_return_claptrap_eye() {
-                    // Return Claptrap's eye -> completes `BLINDSIDED` and grants reward, while
-                    // keeping Claptrap BLIND (`claptrap_blinded = true`) into `SouthernShelf_P`
-                    // until Sir Hammerlock repairs his optics in Liar's Berg!
+                    // Beat 11 Eye Return: immediately clear `claptrap_blinded`, trigger celebration
+                    // Wave/Talk, complete `BLINDSIDED`, and advance HUD off completed `BLINDSIDED`.
+                    self.claptrap_blinded = false;
+                    self.actors[actor_idx].wave_timer_sec = 2.6;
+                    self.actors[actor_idx].talk_timer_sec = 4.2;
                     self.complete_single_objective(MISSION_BLINDSIDED, "return_claptrap_eye");
                     self.save.complete_mission(MISSION_BLINDSIDED);
                     self.save.complete_mission(MISSION_MY_FIRST_GUN);
                     self.save.mark_story_flag(FLAG_CLAPTRAP_EYE_RETURNED);
-                    xp_reward = 200;
-                    cash_reward = 65;
+                    xp_reward = BLINDSIDED_REWARD_XP;
+                    cash_reward = BLINDSIDED_REWARD_CASH;
 
                     let has_locked_barge_gate = doors
                         .door_by_tag("windshear_exit_gate")
@@ -12871,11 +13040,12 @@ impl EarlyCampaignController {
                     &title,
                     Some(&completed_obj),
                 );
-                self.queue_dialog_and_echo(
+                self.queue_dialog_with_event(
                     "Claptrap",
                     "Echo-Claptrap",
-                    "[UNVERIFIED] Knuckle Dragger dropped Claptrap's eye; pick it up and return it to Claptrap.",
-                    DialogDelivery { is_echo: true, priority: 92, duration_sec: 3.0 },
+                    "[UNVERIFIED] Knuckle Dragger dropped my eye! Grab it and bring it back to me!",
+                    DialogDelivery { is_echo: true, priority: 92, duration_sec: 3.6 },
+                    Some(VO_EP1_EYE_RECOVERED),
                 );
                 self.pending_kismet_signals
                     .push(StoryKismetSignal::EnemyDefeated {
@@ -13542,48 +13712,62 @@ impl EarlyCampaignController {
                     || self.save.has_story_flag(FLAG_FIRST_GUN_LOOTED);
                 let eye_returned = self.save.has_story_flag(FLAG_CLAPTRAP_EYE_RETURNED)
                     || self.save.mission_status(MISSION_BLINDSIDED) == MissionSaveStatus::Completed;
-                let (active_line, turn_in) = if eye_returned {
-                    (
-                        self.ch1_objective_label("travel_southern_shelf", "Travel to Southern Shelf"),
-                        false,
-                    )
+                let (tracker_title, active_line, turn_in) = if eye_returned {
+                    let obj = if self.save.has_story_flag(FLAG_GLACIAL_EXIT_UNLOCKED) {
+                        self.ch1_objective_label("travel_southern_shelf", "Travel to Southern Shelf")
+                    } else {
+                        "Follow Claptrap to the barge gate".to_string()
+                    };
+                    ("CLEANING UP THE BERG".to_string(), obj, false)
                 } else if !got_gun {
                     if !self.pistol_cabinet_unlocked
                         || !self.has_completed_objective(MISSION_MY_FIRST_GUN, "follow_claptrap")
                     {
                         (
+                            self.ch1_mission_title(),
                             self.ch1_objective_label("follow_claptrap", "Follow Claptrap"),
+                            false,
+                        )
+                    } else if self.pistol_cabinet_doors_opened {
+                        (
+                            self.ch1_mission_title(),
+                            "Pick up Basic Repeater".to_string(),
                             false,
                         )
                     } else {
                         (
+                            self.ch1_mission_title(),
                             self.ch1_objective_label("loot_pistol", "Open cabinet"),
                             false,
                         )
                     }
                 } else if !self.save.has_story_flag(FLAG_GLACIAL_GATE_UNLOCKED) {
                     (
+                        self.ch1_mission_title(),
                         self.ch1_objective_label("follow_claptrap", "Follow Claptrap"),
                         false,
                     )
                 } else if !self.save.is_boss_defeated(BOSS_ID_KNUCKLE_DRAGGER) {
                     (
+                        self.ch1_mission_title(),
                         self.ch1_objective_label("defeat_knuckle_dragger", "Defeat Knuckle Dragger"),
                         false,
                     )
                 } else if !self.save.has_story_flag(FLAG_CLAPTRAP_EYE_PICKED_UP) {
                     (
+                        self.ch1_mission_title(),
                         self.ch1_objective_label("recover_claptrap_eye", "Recover Claptrap's eye"),
                         false,
                     )
                 } else {
                     (
+                        self.ch1_mission_title(),
                         self.ch1_objective_label("return_claptrap_eye", "Return Claptrap's eye"),
                         true,
                     )
                 };
                 let mut tracker = MissionTrackerState::new(
-                    self.ch1_mission_title(),
+                    tracker_title,
                     vec![MissionTrackerLine::new(active_line, false, false)],
                 );
                 tracker.turn_in = turn_in;
@@ -14223,9 +14407,9 @@ fn build_spawn_anchored_portals(
                 anchor_yaw(origin, spawn_yaw_rad, [2200.0, 0.0, 40.0]),
                 DEFAULT_LEVEL_TRAVEL_TRIGGER_RADIUS_UU,
                 true,
-                Some(FLAG_CLAPTRAP_EYE_RETURNED.to_string()),
+                Some(FLAG_GLACIAL_EXIT_UNLOCKED.to_string()),
             )
-            .with_locked_hint("Return Claptrap's Eye"),
+            .with_locked_hint("Wait for Claptrap to open the barge gate"),
         ],
         MapMode::Chapter2SouthernShelf => vec![
             LevelTravelPortal::new(
@@ -15073,13 +15257,15 @@ mod tests {
         assert!(ch1.is_pistol_cabinet_unlocked(), "cabinet must unlock after Eye-Rip completes");
         assert!(ch1.is_claptrap_blinded(), "Claptrap must be blinded after Eye-Rip");
 
-        // Objective 2 ("loot_pistol"): activate pistol cabinet -> completes MY FIRST GUN with
-        // starter pistol + XP + Cash and starts BLINDSIDED.
+        // Objective 2 ("loot_pistol"): 2-step activate pistol cabinet -> Step 1 opens doors, Step 2
+        // completes MY FIRST GUN with unified XP/Cash + starter pistol and starts BLINDSIDED.
         let cab_pos = ch1.interactables().get_by_id(INTERACTABLE_PISTOL_CABINET).expect("cabinet").position_uu;
-        let loot_out = ch1.interact([cab_pos[0] - 40.0, cab_pos[1], cab_pos[2]], [1.0, 0.0, 0.0], &mut ch1_doors).expect("loot pistol cabinet");
+        let _open_out = ch1.interact([cab_pos[0] - 40.0, cab_pos[1], cab_pos[2]], [1.0, 0.0, 0.0], &mut ch1_doors).expect("open pistol cabinet step 1");
+        let loot_out = ch1.interact([cab_pos[0] - 40.0, cab_pos[1], cab_pos[2]], [1.0, 0.0, 0.0], &mut ch1_doors).expect("loot pistol cabinet step 2");
         assert_eq!(loot_out.kind, EarlyCampaignInteractKind::CollectedStoryPickup);
         assert!(loot_out.grant_starter_pistol);
-        assert!(loot_out.xp_reward > 0 && loot_out.cash_reward > 0);
+        assert_eq!(loot_out.xp_reward, MY_FIRST_GUN_REWARD_XP);
+        assert_eq!(loot_out.cash_reward, MY_FIRST_GUN_REWARD_CASH);
         assert!(ch1.save_state().has_story_flag(FLAG_GOT_FIRST_GUN));
         assert!(ch1.save_state().has_story_flag(FLAG_FIRST_GUN_LOOTED));
         assert_eq!(ch1.save_state().mission_status(MISSION_MY_FIRST_GUN), MissionSaveStatus::Completed);
@@ -15131,7 +15317,7 @@ mod tests {
         let ct_turnin_pos = ch1.actor_position("claptrap").expect("claptrap for eye turn-in");
         let turnin_out = ch1.interact([ct_turnin_pos[0] - 40.0, ct_turnin_pos[1], ct_turnin_pos[2]], [1.0, 0.0, 0.0], &mut ch1_doors).expect("return eye to Claptrap");
         assert_eq!(turnin_out.kind, EarlyCampaignInteractKind::TalkedToNpc);
-        assert!(ch1.is_claptrap_blinded(), "Claptrap stays blind after eye recovery until Sir Hammerlock repairs his optics in SouthernShelf_P");
+        assert!(!ch1.is_claptrap_blinded(), "Beat 11 Eye Return clears claptrap_is_blind immediately");
         assert_eq!(ch1.save_state().mission_status(MISSION_BLINDSIDED), MissionSaveStatus::Completed);
         assert_eq!(ch1.save_state().mission_status(MISSION_MY_FIRST_GUN), MissionSaveStatus::Completed);
         assert!(ch1.save_state().has_story_flag(FLAG_KNUCKLE_DRAGGER_DEFEATED_ALIAS));
@@ -15342,7 +15528,8 @@ mod tests {
         }
         assert!(ctrl.is_pistol_cabinet_unlocked());
         let cab_pos = ctrl.interactables().get_by_id(INTERACTABLE_PISTOL_CABINET).unwrap().position_uu;
-        let _ = ctrl.interact(cab_pos, [1.0, 0.0, 0.0], &mut doors).expect("loot pistol");
+        let _ = ctrl.interact(cab_pos, [1.0, 0.0, 0.0], &mut doors).expect("open cabinet step 1");
+        let _ = ctrl.interact(cab_pos, [1.0, 0.0, 0.0], &mut doors).expect("loot pistol step 2");
         let sw_pos = ctrl.interactables().get_by_id(INTERACTABLE_CLAPTRAP_POWER_SWITCH).unwrap().position_uu;
         let _ = ctrl.interact(sw_pos, [1.0, 0.0, 0.0], &mut doors).expect("flip switch");
 
@@ -15719,7 +15906,8 @@ mod tests {
             let _ = ch1.step(0.1, ct_now, 0.0, &mut doors);
         }
         let cab_pos = ch1.interactables().get_by_id(INTERACTABLE_PISTOL_CABINET).expect("pistol_cabinet").position_uu;
-        let interact_out = ch1.interact([cab_pos[0] - 20.0, cab_pos[1], cab_pos[2]], [1.0, 0.0, 0.0], &mut doors).expect("loot pistol cabinet");
+        let _open_out = ch1.interact([cab_pos[0] - 20.0, cab_pos[1], cab_pos[2]], [1.0, 0.0, 0.0], &mut doors).expect("open pistol cabinet step 1");
+        let interact_out = ch1.interact([cab_pos[0] - 20.0, cab_pos[1], cab_pos[2]], [1.0, 0.0, 0.0], &mut doors).expect("loot pistol cabinet step 2");
         assert!(interact_out.grant_starter_pistol);
         assert!(ch1.save_state().has_story_flag(FLAG_GOT_FIRST_GUN));
         assert!(ch1.save_state().has_story_flag(FLAG_FIRST_GUN_LOOTED));
@@ -16470,7 +16658,8 @@ mod tests {
 
         // Looting the pistol cabinet triggers the native `Weapon` HUD bootup module (`p1.init` `"weapon"`).
         let cab_pos = ctrl.interactables().get_by_id(INTERACTABLE_PISTOL_CABINET).expect("pistol cabinet spawned").position_uu;
-        let _ = ctrl.interact(cab_pos, [1.0, 0.0, 0.0], &mut doors).expect("loot cabinet");
+        let _ = ctrl.interact(cab_pos, [1.0, 0.0, 0.0], &mut doors).expect("open cabinet step 1");
+        let _ = ctrl.interact(cab_pos, [1.0, 0.0, 0.0], &mut doors).expect("loot cabinet step 2");
         let f_gun = ctrl.step(0.05, cab_pos, 0.0, &mut doors);
         assert_eq!(f_gun.hud_bootup.map(|b| (b.active, b.module)), Some((true, HudBootupModule::Weapon)));
     }
@@ -16577,7 +16766,8 @@ mod tests {
 
         // 4. Looting the pistol cabinet ramps `pistol_cabinet_open_frac` smoothly 0.0 -> 1.0,
         //    emits the verbatim cabinet subtitle, and transitions title to `M_Ep2_Henchman`.
-        let out = ctrl.interact([cab_pos[0] - 40.0, cab_pos[1], cab_pos[2]], [1.0, 0.0, 0.0], &mut doors).expect("loot cabinet");
+        let _ = ctrl.interact([cab_pos[0] - 40.0, cab_pos[1], cab_pos[2]], [1.0, 0.0, 0.0], &mut doors).expect("open cabinet step 1");
+        let out = ctrl.interact([cab_pos[0] - 40.0, cab_pos[1], cab_pos[2]], [1.0, 0.0, 0.0], &mut doors).expect("loot cabinet step 2");
         assert!(out.grant_starter_pistol);
         let f_mid = ctrl.step(0.25, cab_pos, 0.0, &mut doors);
         assert!(f_mid.pistol_cabinet_open_frac > 0.3 && f_mid.pistol_cabinet_open_frac < 1.0);
@@ -16597,10 +16787,18 @@ mod tests {
         let f_sw = ctrl.step(0.05, [sw_pos[0] - 40.0, sw_pos[1], sw_pos[2]], 0.0, &mut doors);
         assert_eq!(f_sw.interact_prompt.as_deref(), Some("[E] SYNTH USE"));
         let _ = ctrl.interact([sw_pos[0] - 40.0, sw_pos[1], sw_pos[2]], [1.0, 0.0, 0.0], &mut doors).expect("flip switch");
+        // With `DoorsState::empty()`, mark `FLAG_GLACIAL_GATE_UNLOCKED` directly to test `Defend3`
+        // objective hydration from `GameTextCatalog` cleanly.
+        ctrl.save.mark_story_flag(FLAG_GLACIAL_GATE_UNLOCKED);
         let kd_pos = ctrl.actor_position("knuckle_dragger").expect("knuckle dragger visible");
         let f_kd = ctrl.step(0.05, [kd_pos[0] - 300.0, kd_pos[1], kd_pos[2]], 0.0, &mut doors);
-        assert!(f_kd.world_sfx_events.iter().any(|s| s.event_name == KNUCKLE_DRAGGER_TITLECARD_SFX), "Knuckle Dragger boss intro should emit titlecard SFX");
-        assert!(f_kd.world_sfx_events.iter().any(|s| s.event_name == BULLYMONG_VOX_ROAR_SFX), "Knuckle Dragger boss intro should emit Bullymong roar SFX");
+        let kd_sfx = f_sw
+            .world_sfx_events
+            .iter()
+            .chain(f_kd.world_sfx_events.iter())
+            .collect::<Vec<_>>();
+        assert!(kd_sfx.iter().any(|s| s.event_name == KNUCKLE_DRAGGER_TITLECARD_SFX), "Knuckle Dragger boss intro should emit titlecard SFX");
+        assert!(kd_sfx.iter().any(|s| s.event_name == BULLYMONG_VOX_ROAR_SFX), "Knuckle Dragger boss intro should emit Bullymong roar SFX");
         // Verify ObjectiveComplete fanfare checks off the JUST-COMPLETED objective (`OpenLocker`),
         // not the next incomplete objective.
         assert_eq!(f_mid.mission_fanfare.as_ref().and_then(|f| f.detail_text.as_deref()), Some("Synthetic Open Locker"), "ObjectiveComplete fanfare should show the completed objective, not the next one");
@@ -16938,7 +17136,8 @@ mod tests {
             assert!(beacons.iter().all(|b| b.position != cab_pos && b.position != sw_pos), "PistolCabinet and GenericButton must not emit LootBeamVisual pillars at dist={dist}");
         }
         assert!(ctrl.resolve_interact_prompt([cab_pos[0] - 80.0, cab_pos[1], cab_pos[2]], [1.0, 0.0, 0.0], None).is_some(), "PistolCabinet [E] prompt must stay intact without a beacon beam");
-        assert!(ctrl.interact([cab_pos[0] - 80.0, cab_pos[1], cab_pos[2]], [1.0, 0.0, 0.0], &mut doors).is_some(), "PistolCabinet must remain interactive");
+        assert!(ctrl.interact([cab_pos[0] - 80.0, cab_pos[1], cab_pos[2]], [1.0, 0.0, 0.0], &mut doors).is_some(), "PistolCabinet Step 1 must remain interactive");
+        assert!(ctrl.interact([cab_pos[0] - 80.0, cab_pos[1], cab_pos[2]], [1.0, 0.0, 0.0], &mut doors).is_some(), "PistolCabinet Step 2 must remain interactive");
         assert!(ctrl.resolve_interact_prompt([sw_pos[0] - 80.0, sw_pos[1], sw_pos[2]], [1.0, 0.0, 0.0], None).is_some(), "GenericButton [E] prompt must stay intact without a beacon beam");
         assert!(ctrl.world_objective_beacons().iter().all(|b| b.position != sw_pos), "GenericButton must remain free of LootBeamVisual pillars while active");
 
@@ -17149,6 +17348,9 @@ mod tests {
         // 3. Power switch -> Knuckle Dragger arena boss intro emits Titlecard + Roar (NOT
         //    `CLAPTRAP_EYE_STOLEN_SFX`, which belongs exclusively to the shelter Eye-Rip cutscene!),
         //    then emits `FLAVORTEXT` ONCE when boss intro progress crosses `0.301`.
+        let cab_pos = ctrl.interactables().get_by_id(INTERACTABLE_PISTOL_CABINET).unwrap().position_uu;
+        let _ = ctrl.interact([cab_pos[0] - 40.0, cab_pos[1], cab_pos[2]], [1.0, 0.0, 0.0], &mut doors);
+        let _ = ctrl.interact([cab_pos[0] - 40.0, cab_pos[1], cab_pos[2]], [1.0, 0.0, 0.0], &mut doors);
         let sw_pos = ctrl.interactables().get_by_id(INTERACTABLE_CLAPTRAP_POWER_SWITCH).unwrap().position_uu;
         let _ = ctrl.interact([sw_pos[0] - 40.0, sw_pos[1], sw_pos[2]], [1.0, 0.0, 0.0], &mut doors);
         let kd_pos = ctrl.actor_position("knuckle_dragger").expect("KD visible");
@@ -17289,8 +17491,9 @@ mod tests {
             let _ = ctrl.step(0.1, ct_now, 0.0, &mut doors);
             step_doors_dt(&mut doors, 0.1, ct_now);
         }
-        let _ = ctrl.interact([cab_pos[0] - 40.0, cab_pos[1], cab_pos[2]], [1.0, 0.0, 0.0], &mut doors).expect("loot cabinet after eye-rip");
-        for _ in 0..140 {
+        let _ = ctrl.interact([cab_pos[0] - 40.0, cab_pos[1], cab_pos[2]], [1.0, 0.0, 0.0], &mut doors).expect("open cabinet after eye-rip step 1");
+        let _ = ctrl.interact([cab_pos[0] - 40.0, cab_pos[1], cab_pos[2]], [1.0, 0.0, 0.0], &mut doors).expect("loot cabinet after eye-rip step 2");
+        for _ in 0..240 {
             let ct_now = ctrl.actor_position("claptrap").unwrap();
             let _ = ctrl.step(0.1, ct_now, 0.0, &mut doors);
             step_doors_dt(&mut doors, 0.1, ct_now);
@@ -18376,9 +18579,11 @@ mod tests {
 
         // 4. Open cabinet -> completes `MY FIRST GUN` with MissionFanfareKind::Completed + XP + Cash
         //    + Starter Pistol, and starts `BLINDSIDED`!
-        let cab_out = ctrl.interact([cab_pos[0] - 40.0, 0.0, 0.0], [1.0, 0.0, 0.0], &mut doors).expect("loot unlocked cabinet");
+        let _ = ctrl.interact([cab_pos[0] - 40.0, 0.0, 0.0], [1.0, 0.0, 0.0], &mut doors).expect("open unlocked cabinet step 1");
+        let cab_out = ctrl.interact([cab_pos[0] - 40.0, 0.0, 0.0], [1.0, 0.0, 0.0], &mut doors).expect("loot unlocked cabinet step 2");
         assert!(cab_out.grant_starter_pistol);
-        assert!(cab_out.xp_reward > 0 && cab_out.cash_reward > 0);
+        assert_eq!(cab_out.xp_reward, MY_FIRST_GUN_REWARD_XP);
+        assert_eq!(cab_out.cash_reward, MY_FIRST_GUN_REWARD_CASH);
         assert_eq!(ctrl.save_state().mission_status(MISSION_MY_FIRST_GUN), MissionSaveStatus::Completed);
         assert_eq!(ctrl.save_state().mission_status(MISSION_BLINDSIDED), MissionSaveStatus::Active);
         let f_cab = ctrl.step(0.05, cab_pos, 0.0, &mut doors);
@@ -18431,7 +18636,7 @@ mod tests {
         let ct_pos = ctrl.actor_position("claptrap").unwrap();
         let ret_out = ctrl.interact([ct_pos[0] - 40.0, ct_pos[1], ct_pos[2]], [1.0, 0.0, 0.0], &mut doors).expect("return eye to Claptrap");
         assert!(ret_out.xp_reward > 0 && ret_out.cash_reward > 0);
-        assert!(ctrl.is_claptrap_blinded(), "Claptrap stays blind after eye recovery until Hammerlock repairs him in SouthernShelf_P");
+        assert!(!ctrl.is_claptrap_blinded(), "Beat 11 Eye Return clears claptrap_is_blind immediately");
         assert_eq!(ctrl.save_state().mission_status(MISSION_BLINDSIDED), MissionSaveStatus::Completed);
         // Gate stays locked until Claptrap completes his scripted Hyperion Barge Gate hacking beat!
         assert!(doors.door_by_tag("windshear_exit_gate").unwrap().is_locked());
@@ -19586,8 +19791,9 @@ mod tests {
             let _ = ctrl.step(0.1, ct_now, 0.0, &mut doors);
             step_doors_dt(&mut doors, 0.1, ct_now);
         }
-        let _ = ctrl.interact([cab_pos[0] - 40.0, cab_pos[1], cab_pos[2]], [1.0, 0.0, 0.0], &mut doors).expect("loot cabinet after eye-rip");
-        for _ in 0..140 {
+        let _ = ctrl.interact([cab_pos[0] - 40.0, cab_pos[1], cab_pos[2]], [1.0, 0.0, 0.0], &mut doors).expect("open cabinet after eye-rip step 1");
+        let _ = ctrl.interact([cab_pos[0] - 40.0, cab_pos[1], cab_pos[2]], [1.0, 0.0, 0.0], &mut doors).expect("loot cabinet after eye-rip step 2");
+        for _ in 0..240 {
             let ct_now = ctrl.actor_position("claptrap").unwrap();
             let _ = ctrl.step(0.1, ct_now, 0.0, &mut doors);
             step_doors_dt(&mut doors, 0.1, ct_now);
@@ -19989,6 +20195,7 @@ mod tests {
         for _ in 0..80 {
             let ct_now = ctrl.actor_position("claptrap").unwrap();
             let _ = ctrl.step(0.1, ct_now, 0.0, &mut doors);
+            step_doors_dt(&mut doors, 0.1, ct_now);
         }
         let open_gate = doors.door_by_tag("windshear_exit_gate").unwrap();
         assert!(!open_gate.is_locked() && open_gate.phase.is_open_or_opening());

@@ -2110,6 +2110,11 @@ pub enum LootContainerKind {
 }
 
 impl LootContainerKind {
+    /// True when this container is a smashable Bullymong/Bonerfart pile (`BullymongPile`).
+    pub const fn is_bullymong_pile_hint(hint: LootContainerMeshHint) -> bool {
+        matches!(hint, LootContainerMeshHint::BullymongPile)
+    }
+
     /// Human-readable display name for UI prompts and telemetry.
     pub const fn display_name(&self) -> &'static str {
         match self {

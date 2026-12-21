@@ -595,6 +595,36 @@ pub struct Snapshot {
     /// `ColorScale`) driving cinematic camera override in [`crate::play::PlayDrawer`]
     /// (lane W6B-INT-WIRE-ALL; **UNVERIFIED** host handoff).
     pub matinee_director_camera: Option<crate::world::matinee::DirectorCameraState>,
+    /// Active cooked Eye-Rip Matinee RGB color scale override for Wave G2-2 `PlayDrawer`
+    /// (`None` outside the Eye-Rip cutscene; **UNVERIFIED**).
+    pub eye_rip_color_scale: Option<[f32; 3]>,
+    /// True while Claptrap's shelter ceiling rotating fan is hidden during the Eye-Rip ambush
+    /// (`SeqAct_ToggleHidden`; **UNVERIFIED**).
+    pub hide_rotating_fan: bool,
+    /// True while Claptrap's eye-socket sparks VFX should emit after `ToggleEyeOff` (`UNVERIFIED`).
+    pub eye_sparks_active: bool,
+    /// True when cooked Matinee `AkEvent` authority is active for Eye-Rip audio so `PlayDrawer`
+    /// avoids double-firing procedural fallback cues (**UNVERIFIED**).
+    pub has_cooked_eye_rip_audio_authority: bool,
+    /// Sky-visibility outdoor weather exposure in `0.0..=1.0` (`0.0` under shelter roof, `1.0` open sky;
+    /// **UNVERIFIED**).
+    pub weather_exposure: f32,
+    /// Active floor material/mesh [`crate::audio::FootstepSurface`] derived from `Mover::ground_source()`
+    /// (**UNVERIFIED**).
+    pub footstep_surface: crate::audio::FootstepSurface,
+    /// Monotonic gameplay level-up counter incremented on real level-ups for native `Bl2HudState`
+    /// `p1.levelup` triggers (**UNVERIFIED**).
+    pub level_up_count: u32,
+    /// True while the Pause -> Options submenu is open inside the Pause Menu (**UNVERIFIED**).
+    pub pause_options_open: bool,
+    /// Live Pause -> Options submenu state when `pause_options_open` is true (**UNVERIFIED**).
+    pub pause_options_menu: Option<crate::pause_movie::OptionsMenuState>,
+    /// World-space `(pos_uu, yaw_rad)` of dropped 3D `ClaptrapEye` quest pickup after Knuckle Dragger
+    /// defeat and before pickup (**UNVERIFIED**).
+    pub claptrap_eye_pickup_pose: Option<([f32; 3], f32)>,
+    /// Optional per-actor pose/clock/combat-role/held-prop overrides for `StoryActorLayer`
+    /// (`(actor_id, StoryActorPoseOverride)`; **UNVERIFIED**).
+    pub story_actor_pose_overrides: Vec<(String, crate::story_actors::StoryActorPoseOverride)>,
 }
 
 /// One-shot Maya Siren Phaselock & 3-tree capstone 3D VFX dispatch event forwarded across the
@@ -754,6 +784,17 @@ impl Default for Snapshot {
             active_ads_blend: 0.0,
             active_walk_blend: 0.0,
             matinee_director_camera: None,
+            eye_rip_color_scale: None,
+            hide_rotating_fan: false,
+            eye_sparks_active: false,
+            has_cooked_eye_rip_audio_authority: false,
+            weather_exposure: 1.0,
+            footstep_surface: crate::audio::FootstepSurface::Concrete,
+            level_up_count: 0,
+            pause_options_open: false,
+            pause_options_menu: None,
+            claptrap_eye_pickup_pose: None,
+            story_actor_pose_overrides: Vec::new(),
         }
     }
 }
@@ -1030,6 +1071,7 @@ impl Simulation for StubWorld {
             active_ads_blend: 0.0,
             active_walk_blend: 0.0,
             matinee_director_camera: None,
+            ..Snapshot::default()
         })
     }
 }
@@ -1091,6 +1133,8 @@ const _: fn() = || {
     is_send::<HudBootupHudState>();
     is_send::<BossIntroCardView>();
     is_send::<StoryActorDrawInstance>();
+    is_send::<crate::story_actors::StoryActorPoseOverride>();
+    is_send::<crate::audio::FootstepSurface>();
     is_send::<DialogLineRequest>();
     is_send::<SimError>();
 };

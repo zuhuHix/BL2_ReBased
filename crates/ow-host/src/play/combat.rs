@@ -1473,13 +1473,32 @@ impl PlayWorld {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub(super) fn collect_pawn_crit_targets(&self) -> Vec<crate::projectiles::PawnCritTarget> {
+        let mut out = Vec::new();
+        for t in &self.target_registry.targets {
+            if !t.present || !t.alive {
+                continue;
+            }
+            let Shape::Cylinder { radius, half_height } = t.shape else {
+                continue;
+            };
+            let pt = PawnTarget::cylinder(t.obj, t.location, radius, half_height);
+            let crit_spheres = parse_world_enemy_target_id(&t.name)
+                .and_then(|eid| self.world_encounters.as_ref()?.enemy(eid))
+                .map(crate::ai::WorldEnemyInstance::anatomical_crit_spheres)
+                .unwrap_or_default();
+            out.push(crate::projectiles::PawnCritTarget::from_target(pt).with_crit_spheres(crit_spheres));
+        }
+        out
+    }
+
     pub(super) fn step_local_gun_and_spawn_projectiles(
         &mut self,
         step: u64,
         dt: f64,
         held: bool,
         reload_pressed: bool,
-        pawn_targets: &[PawnTarget],
+        _pawn_targets: &[PawnTarget],
         frame_arms_action: &mut Option<ArmsAction>,
         frame_shot_vfx: &mut Vec<ShotVfxEvent>,
         frame_visuals: &mut ProjectileVisualFrame,
@@ -1571,7 +1590,8 @@ impl PlayWorld {
                 }
             }
             let source_id = self.active_weapon_source_id();
-            let spawn_rep = self.projectile_world.spawn_shot(
+            let crit_targets = self.collect_pawn_crit_targets();
+            let spawn_rep = self.projectile_world.spawn_shot_with_crit(
                 &profile,
                 eye,
                 view,
@@ -1582,7 +1602,7 @@ impl PlayWorld {
                 &mut self.projectile_pattern_index,
                 &mut self.loadout_rng,
                 &self.world,
-                pawn_targets,
+                &crit_targets,
             );
             if !spawn_rep.instant_hits.is_empty() {
                 let mut primary_hit: Option<ShotHit> = None;
@@ -1689,14 +1709,15 @@ impl PlayWorld {
         &mut self,
         step: u64,
         dt: f64,
-        pawn_targets: &[PawnTarget],
+        _pawn_targets: &[PawnTarget],
         frame_visuals: &mut ProjectileVisualFrame,
     ) {
         let source_id = self.active_weapon_source_id();
         if !self.projectile_world.is_empty() {
+            let crit_targets = self.collect_pawn_crit_targets();
             let rep = self
                 .projectile_world
-                .step(dt, &self.world, pawn_targets, &mut self.loadout_rng);
+                .step_with_crit(dt, &self.world, &crit_targets, &mut self.loadout_rng);
             for dh in &rep.direct_hits {
                 self.apply_direct_hit(step, dh, source_id, &mut frame_visuals.impacts);
             }
@@ -1757,7 +1778,7 @@ impl PlayWorld {
             .early_campaign
             .as_ref()
             .is_some_and(|ec| ec.is_boss_fire_immune(crate::early_campaign::BOSS_ID_CAPTAIN_FLYNT));
-        let (archetype, is_boss, enemy_loc, boss_sync, outcome) = {
+        let (archetype, is_boss, enemy_loc, boss_sync, outcome, pending_sfx) = {
             let director = self.world_encounters.as_mut()?;
             let (archetype, is_boss, enemy_loc, enemy_level, boss_id, member_id) = {
                 let e = director.enemy(entity_id)?;
@@ -1805,6 +1826,22 @@ impl PlayWorld {
             };
             let scaled_damage = raw_damage * level_mult * crit_flynt_mult;
             let outcome = director.apply_damage(entity_id, scaled_damage, element)?;
+            if outcome.killed {
+                let _ = director.trigger_death_collapse(entity_id);
+            } else {
+                // Trigger hit-flinch / stagger and knockback impulse away from the player on crits or heavy hits.
+                let max_hp = director.enemy(entity_id).map_or(100.0, |e| e.max_hp.max(1.0));
+                if is_crit || outcome.total_damage >= max_hp * 0.12 {
+                    let dir_xy = [
+                        enemy_loc[0] - self.mover.location[0],
+                        enemy_loc[1] - self.mover.location[1],
+                    ];
+                    let impulse_spd = if is_crit { 220.0 } else { 145.0 };
+                    let flinch_sec = if is_crit { 0.45 } else { 0.25 };
+                    let _ = director.trigger_hit_flinch(entity_id, dir_xy, impulse_spd, flinch_sec);
+                }
+            }
+            let pending_sfx = director.drain_pending_sfx_events();
             if !outcome.killed
                 && let Some(dot_kind) = element
                 && status_duration.is_finite()
@@ -1825,8 +1862,11 @@ impl PlayWorld {
                 .enemy(entity_id)
                 .filter(|e| e.is_alive())
                 .map(|e| (boss_id, member_id, e.hp, e.max_hp));
-            (archetype, is_boss, enemy_loc, boss_sync, outcome)
+            (archetype, is_boss, enemy_loc, boss_sync, outcome, pending_sfx)
         };
+        if !pending_sfx.is_empty() {
+            self.pending_world_sfx_events.extend(pending_sfx);
+        }
         if let Some((ref bid, ref mid, cur_hp, cur_max_hp)) = boss_sync
             && let Some(ec) = self.early_campaign.as_mut()
         {
@@ -1875,7 +1915,13 @@ impl PlayWorld {
             let popup_rgba = if is_crit {
                 [255, 214, 72, 255]
             } else {
-                [255, 245, 224, 255]
+                match element {
+                    Some(crate::ai::ElementalDotKind::Fire) => [255, 118, 38, 255],
+                    Some(crate::ai::ElementalDotKind::Shock) => [72, 198, 255, 255],
+                    Some(crate::ai::ElementalDotKind::Corrosive) => [118, 245, 68, 255],
+                    Some(crate::ai::ElementalDotKind::Slag) => [198, 76, 255, 255],
+                    None => [255, 245, 224, 255],
+                }
             };
             let popup = FloatingDamageView::new(
                 popup_pos,
@@ -1969,26 +2015,7 @@ impl PlayWorld {
             self.heal_host_player(self.host_max_health);
         }
 
-        if let Some(exp) = loot {
-            self.award_player_xp(exp.xp_awarded);
-            if exp.cash_amount > 0 && exp.origin.iter().all(|c| c.is_finite()) {
-                let _ = self
-                    .loot
-                    .spawn_pickup(exp.origin, LootPickupKind::Cash { amount: exp.cash_amount }, None);
-            }
-            for idx in 0..exp.drop_count.min(3) {
-                let offset = (idx as f64) * 26.0;
-                self.spawn_range_weapon_drop([
-                    enemy_loc[0] + offset,
-                    enemy_loc[1] - offset * 0.5,
-                    enemy_loc[2],
-                ]);
-            }
-        } else {
-            self.award_player_xp(archetype.xp_reward());
-        }
-
-        let (enemy_boss_id, enemy_enc_tag, enemy_member_id, enemy_hh) = self
+        let (enemy_boss_id, enemy_enc_tag, enemy_member_id, enemy_hh, enemy_level) = self
             .world_encounters
             .as_ref()
             .and_then(|d| d.enemy(entity_id))
@@ -2002,9 +2029,55 @@ impl PlayWorld {
                     e.encounter_tag.clone(),
                     member_id,
                     e.collision_cylinder_uu().1,
+                    e.enemy_level,
                 )
             })
-            .unwrap_or((None, None, None, archetype.collision_cylinder_uu().1));
+            .unwrap_or((None, None, None, archetype.collision_cylinder_uu().1, self.player_level.max(1)));
+
+        let mut boss_pool_spawned = false;
+        let boss_pool_opt = match (enemy_boss_id.as_deref(), archetype) {
+            (Some("knuckle_dragger"), _) | (_, crate::ai::WorldEnemyKind::BossKnuckleDragger) => {
+                Some(crate::loot::BossLootPoolKind::KnuckleDragger)
+            }
+            (Some("boom_bewm"), _) | (_, crate::ai::WorldEnemyKind::BossBoomBewm) => {
+                Some(crate::loot::BossLootPoolKind::BoomBewm)
+            }
+            (Some("captain_flynt"), _) | (_, crate::ai::WorldEnemyKind::BossCaptainFlynt) => {
+                Some(crate::loot::BossLootPoolKind::CaptainFlynt)
+            }
+            _ => None,
+        };
+        let feet_pos = [
+            enemy_loc[0] as f32,
+            enemy_loc[1] as f32,
+            (enemy_loc[2] - enemy_hh) as f32,
+        ];
+        if let Some(exp) = loot {
+            self.award_player_xp(exp.xp_awarded);
+            if let Some(pool) = boss_pool_opt {
+                let yaw = f64::from(self.mover.view.yaw) * (std::f64::consts::TAU / 65536.0);
+                let _ = self
+                    .loot
+                    .spawn_boss_pool_loot(pool, feet_pos, yaw, enemy_level.max(1));
+                boss_pool_spawned = true;
+            } else {
+                if exp.cash_amount > 0 && exp.origin.iter().all(|c| c.is_finite()) {
+                    let _ = self
+                        .loot
+                        .spawn_pickup(exp.origin, LootPickupKind::Cash { amount: exp.cash_amount }, None);
+                }
+                for idx in 0..exp.drop_count.min(3) {
+                    let offset = (idx as f64) * 26.0;
+                    self.spawn_range_weapon_drop([
+                        enemy_loc[0] + offset,
+                        enemy_loc[1] - offset * 0.5,
+                        enemy_loc[2],
+                    ]);
+                }
+            }
+        } else {
+            self.award_player_xp(archetype.xp_reward());
+        }
 
         let tag = world_enemy_kind_campaign_tag(archetype);
         let mut toasts = self.campaign_missions.record_kill(tag, &self.map_label);
@@ -2019,13 +2092,9 @@ impl PlayWorld {
         }
 
         // Notify `EarlyCampaignController` when a unified `WorldEncounterDirector` story boss or
-        // wave member dies so quest items (`ClaptrapEye`), doors (`boom_bewm_gate`), and story
-        // objectives advance seamlessly!
-        let feet_pos = [
-            enemy_loc[0] as f32,
-            enemy_loc[1] as f32,
-            (enemy_loc[2] - enemy_hh) as f32,
-        ];
+        // wave member dies so quest items (`ClaptrapEye`), doors (`boom_bewm_gate`), boss loot
+        // fountains, and story objectives advance seamlessly!
+        let mut pending_boss_drop_positions: Vec<[f32; 3]> = Vec::new();
         if let Some(ec) = self.early_campaign.as_mut() {
             let boss_key: Option<&'static str> = match enemy_boss_id.as_deref() {
                 Some("knuckle_dragger") => Some(crate::early_campaign::BOSS_ID_KNUCKLE_DRAGGER),
@@ -2051,12 +2120,13 @@ impl PlayWorld {
                 },
             };
             if let Some(bk) = boss_key {
-                let _ = ec.notify_external_boss_defeated(
+                let outcome = ec.notify_external_boss_defeated(
                     bk,
                     enemy_member_id.as_deref(),
                     feet_pos,
                     &mut self.doors,
                 );
+                pending_boss_drop_positions.extend(outcome.loot_drop_positions);
             }
             if let Some(etag) = enemy_enc_tag.as_deref() {
                 match etag {
@@ -2071,6 +2141,21 @@ impl PlayWorld {
                         feet_pos,
                     ),
                     _ => {}
+                }
+            }
+        }
+        if !boss_pool_spawned && !pending_boss_drop_positions.is_empty() {
+            let pool = boss_pool_opt.unwrap_or(crate::loot::BossLootPoolKind::KnuckleDragger);
+            let yaw = f64::from(self.mover.view.yaw) * (std::f64::consts::TAU / 65536.0);
+            for drop_pos in pending_boss_drop_positions {
+                if drop_pos.iter().all(|c| c.is_finite()) {
+                    let snapped_z = self.snap_story_actor_feet_z(drop_pos);
+                    let _ = self.loot.spawn_boss_pool_loot(
+                        pool,
+                        [drop_pos[0], drop_pos[1], snapped_z],
+                        yaw,
+                        enemy_level.max(1),
+                    );
                 }
             }
         }
@@ -2239,9 +2324,41 @@ impl PlayWorld {
             return;
         };
 
+        // Process 3D spatial combat audio events emitted during `director.step_with_collision`.
+        if !report.world_sfx_events.is_empty() {
+            self.pending_world_sfx_events.extend(report.world_sfx_events);
+        }
+
+        // Emit elemental DoT tick floating damage numbers & subtle tick aura bursts for live world enemies.
+        for (_entity_id, dot_pos, dot_kind, dot_dmg) in report.dot_ticks {
+            if dot_dmg > 0.0 && dot_pos.iter().all(|c| c.is_finite()) {
+                let rgba = match dot_kind {
+                    crate::ai::ElementalDotKind::Fire => [255, 118, 38, 255],
+                    crate::ai::ElementalDotKind::Shock => [72, 198, 255, 255],
+                    crate::ai::ElementalDotKind::Corrosive => [118, 245, 68, 255],
+                    crate::ai::ElementalDotKind::Slag => [198, 76, 255, 255],
+                };
+                let popup = FloatingDamageView::new(
+                    dot_pos,
+                    dot_dmg.round().max(1.0),
+                    rgba,
+                    false,
+                    true,
+                    0.0,
+                );
+                if self.early_campaign_floating_damage.len() >= 24 {
+                    self.early_campaign_floating_damage.remove(0);
+                }
+                self.early_campaign_floating_damage.push(popup);
+            }
+        }
+
         // Process any DoT-triggered kills emitted during `director.step(...)` through the unified
         // kill handler so loot, XP, mission progress, and story boss/wave callbacks all fire!
         for (entity_id, archetype, loc, loot) in report.dot_killed {
+            if let Some(d) = self.world_encounters.as_mut() {
+                let _ = d.trigger_death_collapse(entity_id);
+            }
             self.handle_world_enemy_kill(entity_id, archetype, loc, loot);
         }
 
@@ -2367,6 +2484,16 @@ impl PlayWorld {
                     && sh.damage > 0.0
                 {
                     hits_to_apply.push((sh.damage as f32, sh.origin));
+                }
+            }
+            for exp in &rock_rep.explosions {
+                if exp.origin.iter().all(|c| c.is_finite()) {
+                    self.pending_world_sfx_events.push(crate::early_campaign::StoryWorldSfxEvent {
+                        event_name: "Ak_Play_Mon_BMong_Rock_Impact",
+                        position_uu: [exp.origin[0] as f32, exp.origin[1] as f32, exp.origin[2] as f32],
+                        gain: 0.88,
+                        max_distance_uu: 2_600.0,
+                    });
                 }
             }
             frame_visuals.explosions.extend(rock_rep.explosions);
@@ -2514,6 +2641,135 @@ impl PlayWorld {
         let snaps = self.last_pawn_snapshots.get_or_insert_with(Vec::new);
         snaps.retain(|existing| !existing.actor.path.starts_with(WORLD_ENEMY_TARGET_PREFIX));
         snaps.extend(world_snaps);
+    }
+
+    /// Projects ALL active [`crate::ai::WorldEncounterDirector`] enemies (alive combatants AND
+    /// collapsing corpses while `death_elapsed_sec <= 6.0`) into `Snapshot::story_actors` +
+    /// `Snapshot::story_actor_pose_overrides` with real `StoryActorArchetype`, live feet Z, yaw,
+    /// `StoryAnimRole` (including `TitleCard` during Knuckle Dragger's boss intro),
+    /// `StoryCombatAnimRole` (`ThrowRock`, `Leap`, `PhaselockLifted`), monotonic
+    /// `anim_time_override`, elemental DoT aura tint, and Knuckle Dragger's held `ClaptrapEye`
+    /// (Wave G2-1; **UNVERIFIED**).
+    pub(super) fn project_world_enemies_to_story_actors(
+        &self,
+        story_actors: &mut Vec<StoryActorDrawInstance>,
+        pose_overrides: &mut Vec<(String, crate::story_actors::StoryActorPoseOverride)>,
+    ) {
+        use crate::anim::pawns::EnemyAnimClipKind;
+        use crate::story_actors::{StoryActorPoseOverride, StoryCombatAnimRole};
+        use ow_assets::story_cast::{StoryAnimRole, StoryHeldPropKind};
+
+        let Some(director) = self.world_encounters.as_ref() else {
+            return;
+        };
+        let active_boss_card_id = self.last_boss_intro_card_id.as_deref();
+        let eye_rip_active = self
+            .early_campaign
+            .as_ref()
+            .is_some_and(|ec| ec.active_eye_rip_cutscene().is_some());
+
+        for (&entity_id, enemy) in director.enemies() {
+            if !enemy.location.iter().all(|c| c.is_finite()) {
+                continue;
+            }
+            // Keep collapsing corpses visible during their death animation (up to 6.0 s).
+            if !enemy.is_alive() && enemy.death_elapsed_sec > 6.0 {
+                continue;
+            }
+            // During the shelter Eye-Rip Matinee cutscene, `early_campaign` drives KD directly.
+            let is_kd = enemy.archetype == crate::ai::WorldEnemyKind::BossKnuckleDragger
+                || enemy.boss_id.as_deref() == Some(crate::early_campaign::BOSS_ID_KNUCKLE_DRAGGER);
+            if eye_rip_active && is_kd {
+                continue;
+            }
+            let actor_id = enemy
+                .scripted_id
+                .clone()
+                .unwrap_or_else(|| world_enemy_target_name(entity_id));
+            // Avoid duplicate rendering if `early_campaign` already emitted this exact live actor.
+            if story_actors.iter().any(|a| a.id.eq_ignore_ascii_case(&actor_id)) {
+                continue;
+            }
+            let (_, hh) = enemy.collision_cylinder_uu();
+            let feet_pos_uu = [
+                enemy.location[0] as f32,
+                enemy.location[1] as f32,
+                (enemy.location[2] - hh) as f32,
+            ];
+            let yaw_rad = (if enemy.yaw_deg.is_finite() { enemy.yaw_deg } else { 0.0 }).to_radians();
+            let (clip_kind, clip_time) = enemy.recommended_anim_clip();
+            let kd_titlecard = is_kd
+                && enemy.is_alive()
+                && active_boss_card_id
+                    .is_some_and(|b| b.eq_ignore_ascii_case(crate::early_campaign::BOSS_ID_KNUCKLE_DRAGGER));
+
+            let (anim_role, combat_role) = if kd_titlecard {
+                (StoryAnimRole::TitleCard, None)
+            } else {
+                match clip_kind {
+                    EnemyAnimClipKind::Idle => (StoryAnimRole::Idle, None),
+                    EnemyAnimClipKind::Run => (StoryAnimRole::Move, None),
+                    EnemyAnimClipKind::MeleeWindup | EnemyAnimClipKind::MeleeStrike => {
+                        (StoryAnimRole::Attack, None)
+                    }
+                    EnemyAnimClipKind::ThrowRock => {
+                        (StoryAnimRole::Attack, Some(StoryCombatAnimRole::ThrowRock))
+                    }
+                    EnemyAnimClipKind::Leap => {
+                        (StoryAnimRole::Attack, Some(StoryCombatAnimRole::Leap))
+                    }
+                    EnemyAnimClipKind::HitStagger => (StoryAnimRole::HitReact, None),
+                    EnemyAnimClipKind::PhaselockLifted => (
+                        StoryAnimRole::HitReact,
+                        Some(StoryCombatAnimRole::PhaselockLifted),
+                    ),
+                    EnemyAnimClipKind::Death => (StoryAnimRole::Death, None),
+                }
+            };
+
+            let mut emissive_tint = [0.0f32; 3];
+            if enemy.is_phaselocked() {
+                emissive_tint = [0.35, 0.72, 1.35];
+            } else if let Some(dot) = enemy.active_dots.first() {
+                emissive_tint = match dot.kind {
+                    crate::ai::ElementalDotKind::Fire => [1.25, 0.42, 0.08],
+                    crate::ai::ElementalDotKind::Shock => [0.22, 0.78, 1.30],
+                    crate::ai::ElementalDotKind::Corrosive => [0.42, 1.25, 0.18],
+                    crate::ai::ElementalDotKind::Slag => [0.85, 0.22, 1.30],
+                };
+            } else if enemy.enraged && enemy.is_alive() {
+                emissive_tint = [0.65, 0.16, 0.08];
+            }
+
+            let effective_clip_time = if kd_titlecard && clip_time <= 1e-4 {
+                self.sim_time_sec.max(0.0)
+            } else {
+                clip_time
+            };
+            let mut inst = StoryActorDrawInstance::new(
+                actor_id.clone(),
+                enemy.story_actor_archetype(),
+                feet_pos_uu,
+                yaw_rad,
+            );
+            inst.anim_role = anim_role;
+            inst.anim_time_sec = effective_clip_time;
+            inst.visible = true;
+            inst.emissive_tint = emissive_tint;
+            story_actors.push(inst);
+
+            let held_prop = (is_kd && enemy.is_alive()).then_some(StoryHeldPropKind::ClaptrapEye);
+            pose_overrides.push((
+                actor_id,
+                StoryActorPoseOverride {
+                    anim_time_override: Some(effective_clip_time),
+                    pitch_deg: 0.0,
+                    roll_deg: 0.0,
+                    combat_role,
+                    held_prop,
+                },
+            ));
+        }
     }
 
     /// Synchronizes alive, visible, hostile [`crate::early_campaign::EarlyCampaignController`] story

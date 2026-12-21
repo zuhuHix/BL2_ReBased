@@ -4746,8 +4746,17 @@ pub struct WorldEnemyInstance {
     pub cover_peeking: bool,
     /// Remaining seconds in the current peek or cover-dip window.
     pub cover_peek_timer_sec: f32,
-    /// True when a Bullymong drops to `<= 20%` HP (`InjuredHealthPct = 0.20` cooked), slowing to `0.5x` and blocking leaps.
+    /// True when a non-boss Bullymong drops to `<= 20%` HP (`InjuredHealthPct = 0.20` cooked), slowing to `0.5x` and blocking leaps.
     pub injured_crawl: bool,
+    /// True once Knuckle Dragger drops strictly below `50%` HP and enters enraged mode (speed boost,
+    /// faster attack/leap/boulder cadence, and roar SFX; **UNVERIFIED** host boss phase).
+    pub enraged: bool,
+    /// Monotonic alive animation elapsed timer (seconds) driving `Idle`, `Run`, `HitStagger`, etc.
+    /// so skeletal meshes never freeze at `0.0` (Wave G2-1; **UNVERIFIED**).
+    pub anim_elapsed_sec: f32,
+    /// Monotonic death-collapse elapsed timer (seconds) advancing while `!is_alive()` so dead
+    /// enemies play their death collapse clip before settling (Wave G2-1; **UNVERIFIED**).
+    pub death_elapsed_sec: f32,
     /// Optional cooked [`EnemyBlueprint`] overriding legacy [`WorldEnemyKind`] stats when decoded from `.upk` data.
     pub blueprint: Option<Arc<EnemyBlueprint>>,
     /// Cooked data-driven behavior triggers (`OnSpawn`, `OnDamaged`, `OnHealthThreshold`, `OnDeath`).
@@ -4920,11 +4929,12 @@ impl WorldEnemyInstance {
     pub fn recommended_anim_clip(&self) -> (crate::anim::pawns::EnemyAnimClipKind, f32) {
         use crate::anim::pawns::EnemyAnimClipKind;
         if !self.is_alive() {
-            return (EnemyAnimClipKind::Death, 0.0);
+            return (EnemyAnimClipKind::Death, self.death_elapsed_sec.max(0.0));
         }
+        let alive_t = self.anim_elapsed_sec.max(0.0);
         match self.combat_action {
-            EnemyCombatAction::Idle => (EnemyAnimClipKind::Idle, 0.0),
-            EnemyCombatAction::Approaching | EnemyCombatAction::Leashing => (EnemyAnimClipKind::Run, 0.0),
+            EnemyCombatAction::Idle => (EnemyAnimClipKind::Idle, alive_t),
+            EnemyCombatAction::Approaching | EnemyCombatAction::Leashing => (EnemyAnimClipKind::Run, alive_t),
             EnemyCombatAction::MeleeWindup { remaining_sec, total_sec } => {
                 (EnemyAnimClipKind::MeleeWindup, (total_sec - remaining_sec).max(0.0))
             }
@@ -4944,20 +4954,126 @@ impl WorldEnemyInstance {
             EnemyCombatAction::ThrowRock { elapsed_sec, .. } => {
                 (EnemyAnimClipKind::ThrowRock, elapsed_sec.max(0.0))
             }
-            EnemyCombatAction::RangedBurst { .. } => (EnemyAnimClipKind::MeleeStrike, 0.0),
+            EnemyCombatAction::RangedBurst { .. } => (EnemyAnimClipKind::MeleeStrike, alive_t),
             EnemyCombatAction::CoverPeek { peeking, .. } => {
                 if peeking {
-                    (EnemyAnimClipKind::Run, 0.0)
+                    (EnemyAnimClipKind::Run, alive_t)
                 } else {
-                    (EnemyAnimClipKind::Idle, 0.0)
+                    (EnemyAnimClipKind::Idle, alive_t)
                 }
             }
-            EnemyCombatAction::Staggered { .. } => (EnemyAnimClipKind::HitStagger, 0.0),
-            EnemyCombatAction::Phaselocked => (EnemyAnimClipKind::PhaselockLifted, 0.0),
+            EnemyCombatAction::Staggered { .. } => (EnemyAnimClipKind::HitStagger, alive_t),
+            EnemyCombatAction::Phaselocked => (EnemyAnimClipKind::PhaselockLifted, self.phaselock_elapsed_sec.max(0.0)),
             EnemyCombatAction::CorpseSettling { .. } | EnemyCombatAction::CorpseSettled => {
-                (EnemyAnimClipKind::Death, 0.0)
+                (EnemyAnimClipKind::Death, self.death_elapsed_sec.max(0.0))
             }
         }
+    }
+
+    /// Maps this world enemy instance onto the corresponding cooked 3D [`ow_assets::story_cast::StoryActorArchetype`]
+    /// for unified `StoryActorLayer` rendering (Wave G2-1; **UNVERIFIED**).
+    pub fn story_actor_archetype(&self) -> ow_assets::story_cast::StoryActorArchetype {
+        use ow_assets::story_cast::StoryActorArchetype;
+        match self.archetype {
+            WorldEnemyKind::BullymongMonglet => StoryActorArchetype::BullymongMonglet,
+            WorldEnemyKind::BullymongAdult => StoryActorArchetype::BullymongAdult,
+            WorldEnemyKind::BossKnuckleDragger => StoryActorArchetype::BossKnuckleDragger,
+            WorldEnemyKind::PsychoMelee => StoryActorArchetype::BanditPsycho,
+            WorldEnemyKind::MarauderRanged | WorldEnemyKind::LoaderBot => {
+                StoryActorArchetype::BanditMarauder
+            }
+            WorldEnemyKind::BossBoomBewm => {
+                if self.inferred_boss_member_id() == Some("bewm") {
+                    StoryActorArchetype::BossBewm
+                } else {
+                    StoryActorArchetype::BossBoom
+                }
+            }
+            WorldEnemyKind::BossCaptainFlynt => StoryActorArchetype::BossCaptainFlynt,
+            WorldEnemyKind::SkagPup => StoryActorArchetype::SkagPup,
+        }
+    }
+
+    /// Computes world-space anatomical critical-hit weakpoint spheres `(center_uu, radius_uu)` from
+    /// this enemy's archetype proportions, live center location, collision cylinder, and facing yaw
+    /// (Bullymong / Knuckle Dragger forward face/head, Skag snout, Bandit head; Wave G2-1; **UNVERIFIED**).
+    pub fn anatomical_crit_spheres(&self) -> Vec<([f32; 3], f32)> {
+        if !self.location.iter().all(|c| c.is_finite()) {
+            return Vec::new();
+        }
+        let (radius, half_h) = self.collision_cylinder_uu();
+        let height = (half_h * 2.0).max(40.0);
+        let feet_z = self.location[2] - half_h;
+        let yaw_rad = f64::from(if self.yaw_deg.is_finite() { self.yaw_deg } else { 0.0 })
+            * (std::f64::consts::PI / 180.0);
+        let fwd_x = cos_f64(yaw_rad);
+        let fwd_y = sin_f64(yaw_rad);
+
+        if self.archetype == WorldEnemyKind::LoaderBot {
+            // LoaderBot anatomical crit spots: central red eye + left/right shoulder joints.
+            let right_x = -fwd_y;
+            let right_y = fwd_x;
+            let eye_r = (radius * 0.34).clamp(12.0, 22.0) as f32;
+            let sh_r = (radius * 0.30).clamp(11.0, 20.0) as f32;
+            let eye_z = (feet_z + height * 0.72) as f32;
+            let sh_z = (feet_z + height * 0.78) as f32;
+            let sh_off = radius * 0.65;
+            return vec![
+                (
+                    [
+                        (self.location[0] + fwd_x * (radius * 0.45)) as f32,
+                        (self.location[1] + fwd_y * (radius * 0.45)) as f32,
+                        eye_z,
+                    ],
+                    eye_r,
+                ),
+                (
+                    [
+                        (self.location[0] + right_x * sh_off) as f32,
+                        (self.location[1] + right_y * sh_off) as f32,
+                        sh_z,
+                    ],
+                    sh_r,
+                ),
+                (
+                    [
+                        (self.location[0] - right_x * sh_off) as f32,
+                        (self.location[1] - right_y * sh_off) as f32,
+                        sh_z,
+                    ],
+                    sh_r,
+                ),
+            ];
+        }
+
+        let (z_frac, fwd_mul, sphere_r) = match self.archetype {
+            WorldEnemyKind::BossKnuckleDragger => (0.76, 0.48, (radius * 0.44).clamp(18.0, 32.0)),
+            WorldEnemyKind::BullymongAdult => (0.74, 0.46, (radius * 0.42).clamp(15.0, 26.0)),
+            WorldEnemyKind::BullymongMonglet => (0.70, 0.44, (radius * 0.42).clamp(12.0, 22.0)),
+            WorldEnemyKind::SkagPup => (0.60, 0.52, (radius * 0.38).clamp(11.0, 18.0)),
+            WorldEnemyKind::PsychoMelee
+            | WorldEnemyKind::MarauderRanged
+            | WorldEnemyKind::BossBoomBewm
+            | WorldEnemyKind::BossCaptainFlynt
+            | WorldEnemyKind::LoaderBot => (0.88, 0.14, (radius * 0.36).clamp(13.0, 22.0)),
+        };
+        let cx = self.location[0] + fwd_x * (radius * fwd_mul);
+        let cy = self.location[1] + fwd_y * (radius * fwd_mul);
+        let cz = feet_z + height * z_frac;
+        if !(cx.is_finite() && cy.is_finite() && cz.is_finite() && sphere_r.is_finite() && sphere_r > 0.0) {
+            return Vec::new();
+        }
+        vec![([cx as f32, cy as f32, cz as f32], sphere_r as f32)]
+    }
+
+    /// True if this enemy is a Bullymong-family creature (Monglet, Adult, or Knuckle Dragger).
+    pub const fn is_bullymong_family(&self) -> bool {
+        matches!(
+            self.archetype,
+            WorldEnemyKind::BullymongMonglet
+                | WorldEnemyKind::BullymongAdult
+                | WorldEnemyKind::BossKnuckleDragger
+        )
     }
 
     /// True once a dead enemy has finished settling onto the floor and is permanently locked.
@@ -4981,7 +5097,10 @@ impl WorldEnemyInstance {
             .map(|s| s.clamp(10.0, MAX_BLUEPRINT_MOVE_SPEED_UU))
             .unwrap_or_else(|| self.archetype.move_speed_uu());
         let mut speed = f64::from(base_speed);
-        if self.injured_crawl && profile.injured_speed_scale.is_finite() && profile.injured_speed_scale > 0.0 {
+        if self.enraged {
+            speed *= 1.30;
+        }
+        if !self.is_boss && self.injured_crawl && profile.injured_speed_scale.is_finite() && profile.injured_speed_scale > 0.0 {
             speed *= f64::from(profile.injured_speed_scale);
         }
         if self.is_cryo_slowed() {
@@ -5043,6 +5162,10 @@ pub struct WorldEncounterStepReport {
     pub loot_explosions: Vec<EnemyLootExplosion>,
     /// Enemies killed by elemental DoTs during this step: `(entity_id, archetype, location, loot)`.
     pub dot_killed: Vec<(u64, WorldEnemyKind, [f64; 3], Option<EnemyLootExplosion>)>,
+    /// Per-enemy elemental DoT tick events emitted during this step: `(entity_id, world_pos_uu, kind, applied_damage)`.
+    pub dot_ticks: Vec<(u64, [f32; 3], ElementalDotKind, f32)>,
+    /// 3D-spatialized combat SFX events emitted on live AI transitions (roar, pound, rock grab, death).
+    pub world_sfx_events: Vec<crate::early_campaign::StoryWorldSfxEvent>,
     pub xp_awarded: u32,
 }
 
@@ -5195,6 +5318,7 @@ pub struct WorldEncounterDirector {
     close_threat_radius_uu: f64,
     total_kills: u64,
     total_xp_awarded: u64,
+    pending_sfx_events: Vec<crate::early_campaign::StoryWorldSfxEvent>,
 }
 
 impl WorldEncounterDirector {
@@ -5266,7 +5390,14 @@ impl WorldEncounterDirector {
             close_threat_radius_uu: AI_CLOSE_HEAR_RANGE_UU,
             total_kills: 0,
             total_xp_awarded: 0,
+            pending_sfx_events: Vec::new(),
         }
+    }
+
+    /// Drains any pending 3D spatial combat SFX events emitted outside `step_with_collision`
+    /// (e.g. Knuckle Dragger `< 50%` enrage roar or creature death vocal during `apply_damage`).
+    pub fn drain_pending_sfx_events(&mut self) -> Vec<crate::early_campaign::StoryWorldSfxEvent> {
+        std::mem::take(&mut self.pending_sfx_events)
     }
 
     /// Sets the encounter enemy level (clamped to `>= 1`; HOST STAND-IN scaling, UNVERIFIED in game).
@@ -5316,7 +5447,9 @@ impl WorldEncounterDirector {
                     );
                 if hit {
                     matched += 1;
-                    false
+                    // Preserve freshly killed bosses/enemies during their death-collapse animation
+                    // instead of vanishing them on the kill frame when their encounter disables.
+                    !enemy.is_alive() && enemy.death_elapsed_sec <= 6.0
                 } else {
                     true
                 }
@@ -5472,6 +5605,9 @@ impl WorldEncounterDirector {
             cover_peeking: true,
             cover_peek_timer_sec: BL2_BANDIT_COVER_FIRE_MIN_SEC,
             injured_crawl: false,
+            enraged: false,
+            anim_elapsed_sec: 0.0,
+            death_elapsed_sec: 0.0,
             blueprint,
             behavior_hooks,
             fired_behavior_events,
@@ -5768,6 +5904,9 @@ impl WorldEncounterDirector {
                 cover_peeking: true,
                 cover_peek_timer_sec: BL2_BANDIT_COVER_FIRE_MIN_SEC,
                 injured_crawl: false,
+                enraged: false,
+                anim_elapsed_sec: 0.0,
+                death_elapsed_sec: 0.0,
                 blueprint: sp.blueprint.clone(),
                 behavior_hooks,
                 fired_behavior_events,
@@ -5916,6 +6055,16 @@ impl WorldEncounterDirector {
             enemy.burst_shots_remaining = 0;
             enemy.burst_shot_timer_sec = 0.0;
             enemy.attack_cooldown_sec = 0.0;
+            enemy.death_elapsed_sec = 0.0;
+            if enemy.is_bullymong_family() {
+                let pos = [enemy.location[0] as f32, enemy.location[1] as f32, enemy.location[2] as f32];
+                self.pending_sfx_events.push(crate::early_campaign::StoryWorldSfxEvent {
+                    event_name: "Ak_Play_Mon_BMong_Vox_Death",
+                    position_uu: pos,
+                    gain: if enemy.is_boss { 0.96 } else { 0.84 },
+                    max_distance_uu: if enemy.is_boss { 4_000.0 } else { 2_400.0 },
+                });
+            }
             if enemy.location[2] > enemy.grounded_z + 1.0 {
                 // Killed mid-air (e.g. during Phaselock or leap): drop vertically onto floor with zero horizontal slide.
                 enemy.airborne = true;
@@ -5964,8 +6113,29 @@ impl WorldEncounterDirector {
             if enemy.fired_behavior_events.len() < 64 {
                 enemy.fired_behavior_events.extend(dmg_hooks);
             }
-            // Cooked `BodyClass_PrimalBeast*.InjuredHealthPct = 0.20`: Bullymongs drop into injured crawl at <= 20% HP.
-            if profile.injured_health_pct > 0.0 && enemy.health_fraction() <= profile.injured_health_pct {
+            // Knuckle Dragger `< 50%` HP enrage: speed boost, faster attack cadence, exempt from
+            // `injured_crawl`, and roar SFX (single unified path).
+            if (enemy.archetype == WorldEnemyKind::BossKnuckleDragger
+                || enemy.boss_id.as_deref() == Some("knuckle_dragger"))
+                && !enemy.enraged
+                && hp_frac_after < 0.50
+            {
+                enemy.enraged = true;
+                enemy.injured_crawl = false;
+                let pos = [enemy.location[0] as f32, enemy.location[1] as f32, enemy.location[2] as f32];
+                self.pending_sfx_events.push(crate::early_campaign::StoryWorldSfxEvent {
+                    event_name: "Ak_Play_Mon_BMong_Vox_Roar",
+                    position_uu: pos,
+                    gain: 0.96,
+                    max_distance_uu: 4_200.0,
+                });
+            }
+            // Cooked `BodyClass_PrimalBeast*.InjuredHealthPct = 0.20`: non-boss Bullymongs drop into
+            // injured crawl at <= 20% HP; boss enemies (Knuckle Dragger) are strictly exempt.
+            if !enemy.is_boss
+                && profile.injured_health_pct > 0.0
+                && enemy.health_fraction() <= profile.injured_health_pct
+            {
                 enemy.injured_crawl = true;
                 // Cooked `AIDef_PrimalBeastAdult`: injured Bullymongs cannot initiate or continue a leap windup.
                 if matches!(enemy.combat_action, EnemyCombatAction::LeapWindup { .. }) {
@@ -5986,6 +6156,7 @@ impl WorldEncounterDirector {
                     .clamp(BL2_STAGGER_REST_TIME_MIN_SEC, BL2_STAGGER_REST_TIME_MAX_SEC);
                 enemy.stagger_remaining_sec = dur;
                 enemy.stagger_immunity_sec = profile.stagger_immunity_sec;
+                enemy.anim_elapsed_sec = 0.0;
                 enemy.burst_shots_remaining = 0;
                 enemy.burst_shot_timer_sec = 0.0;
                 enemy.combat_action = EnemyCombatAction::Staggered { remaining_sec: dur };
@@ -6025,10 +6196,76 @@ impl WorldEncounterDirector {
         }
         enemy.stagger_remaining_sec = clamped;
         enemy.stagger_immunity_sec = profile.stagger_immunity_sec;
+        enemy.anim_elapsed_sec = 0.0;
         enemy.burst_shots_remaining = 0;
         enemy.burst_shot_timer_sec = 0.0;
         enemy.combat_action = EnemyCombatAction::Staggered { remaining_sec: clamped };
         enemy.provoked = true;
+        true
+    }
+
+    /// Triggers a hit-flinch stagger and optional horizontal knockback impulse on an alive enemy
+    /// when struck by a crit or heavy impact (Wave G2-1; **UNVERIFIED**).
+    pub fn trigger_hit_flinch(
+        &mut self,
+        entity_id: u64,
+        impulse_dir_xy: [f64; 2],
+        impulse_speed_uu_s: f64,
+        flinch_sec: f32,
+    ) -> bool {
+        let Some(enemy) = self.enemies.get_mut(&entity_id) else {
+            return false;
+        };
+        if !enemy.is_alive() || enemy.is_phaselocked() {
+            return false;
+        }
+        let mut applied = false;
+        if impulse_speed_uu_s.is_finite()
+            && impulse_speed_uu_s > 0.0
+            && impulse_dir_xy.iter().all(|c| c.is_finite())
+        {
+            let len = sqrt_f64(impulse_dir_xy[0] * impulse_dir_xy[0] + impulse_dir_xy[1] * impulse_dir_xy[1]);
+            if len > 1e-4 {
+                let scale = if enemy.is_boss { 0.35 } else { 1.0 };
+                let spd = (impulse_speed_uu_s * scale).clamp(0.0, 520.0);
+                enemy.knockback_velocity_uu_s[0] = (impulse_dir_xy[0] / len) * spd;
+                enemy.knockback_velocity_uu_s[1] = (impulse_dir_xy[1] / len) * spd;
+                applied = true;
+            }
+        }
+        if flinch_sec.is_finite() && flinch_sec > 0.0 && enemy.stagger_immunity_sec <= 0.0 {
+            let profile = enemy.archetype.combat_profile();
+            let clamped = flinch_sec.clamp(0.12, BL2_STAGGER_REST_TIME_MAX_SEC);
+            enemy.stagger_remaining_sec = enemy.stagger_remaining_sec.max(clamped);
+            enemy.stagger_immunity_sec = profile.stagger_immunity_sec;
+            enemy.anim_elapsed_sec = 0.0;
+            enemy.combat_action = EnemyCombatAction::Staggered {
+                remaining_sec: enemy.stagger_remaining_sec,
+            };
+            applied = true;
+        }
+        applied
+    }
+
+    /// Initiates death collapse animation on a defeated enemy so its skeletal corpse plays through
+    /// its `Death` clip and stays visible while collapsing rather than vanishing or freezing upright
+    /// (Wave G2-1; **UNVERIFIED**).
+    pub fn trigger_death_collapse(&mut self, entity_id: u64) -> bool {
+        let Some(enemy) = self.enemies.get_mut(&entity_id) else {
+            return false;
+        };
+        if enemy.is_alive() {
+            return false;
+        }
+        enemy.death_elapsed_sec = 0.0;
+        enemy.knockback_velocity_uu_s = [0.0; 3];
+        if enemy.location[2] > enemy.grounded_z + 1.0 {
+            enemy.airborne = true;
+            enemy.combat_action = EnemyCombatAction::CorpseSettling { remaining_sec: 1.5 };
+        } else {
+            enemy.airborne = false;
+            enemy.combat_action = EnemyCombatAction::CorpseSettled;
+        }
         true
     }
 
@@ -6394,6 +6631,17 @@ impl WorldEncounterDirector {
             return report;
         }
         let dt_sec = dt_sec.min(MAX_ENCOUNTER_STEP_DT_SEC);
+        if !self.pending_sfx_events.is_empty() {
+            report.world_sfx_events.extend(self.pending_sfx_events.drain(..));
+        }
+
+        // Advance death-collapse animation clock on all defeated corpses so `Death` clips animate
+        // smoothly instead of freezing at `0.0` (Wave G2-1; **UNVERIFIED**).
+        for enemy in self.enemies.values_mut() {
+            if !enemy.is_alive() {
+                enemy.death_elapsed_sec = (enemy.death_elapsed_sec + dt_sec).min(30.0);
+            }
+        }
 
         // 1. Proximity activation & timed den respawn.
         for den_idx in 0..self.spawns.len() {
@@ -6567,6 +6815,20 @@ impl WorldEncounterDirector {
                 {
                     took_dot_damage = true;
                     report.dot_damage_dealt += outcome.total_damage;
+                    if outcome.total_damage > 0.0
+                        && let Some(e) = self.enemies.get(&id)
+                    {
+                        report.dot_ticks.push((
+                            id,
+                            [
+                                e.location[0] as f32,
+                                e.location[1] as f32,
+                                (e.location[2] + 44.0) as f32,
+                            ],
+                            kind,
+                            outcome.total_damage,
+                        ));
+                    }
                     if let Some(loot) = outcome.loot.clone() {
                         report.xp_awarded = report.xp_awarded.saturating_add(loot.xp_awarded);
                         report.loot_explosions.push(loot);
@@ -6583,6 +6845,9 @@ impl WorldEncounterDirector {
                         break;
                     }
                 }
+            }
+            if !self.pending_sfx_events.is_empty() {
+                report.world_sfx_events.extend(self.pending_sfx_events.drain(..));
             }
 
             if let Some(enemy) = self.enemies.get_mut(&id)
@@ -6625,9 +6890,11 @@ impl WorldEncounterDirector {
             let profile = snapshot.archetype.combat_profile();
             let mut next = snapshot;
             next.behavior_hooks.tick_cooldowns(dt_sec);
-            next.attack_cooldown_sec = (next.attack_cooldown_sec - dt_sec).max(0.0);
-            next.boulder_cooldown_sec = (next.boulder_cooldown_sec - dt_sec).max(0.0);
-            next.leap_cooldown_sec = (next.leap_cooldown_sec - dt_sec).max(0.0);
+            next.anim_elapsed_sec = (next.anim_elapsed_sec + dt_sec) % 3600.0;
+            let cd_rate = if next.enraged { 1.33 } else { 1.0 };
+            next.attack_cooldown_sec = (next.attack_cooldown_sec - dt_sec * cd_rate).max(0.0);
+            next.boulder_cooldown_sec = (next.boulder_cooldown_sec - dt_sec * cd_rate).max(0.0);
+            next.leap_cooldown_sec = (next.leap_cooldown_sec - dt_sec * cd_rate).max(0.0);
             next.stagger_immunity_sec = (next.stagger_immunity_sec - dt_sec).max(0.0);
             if next.cryo_slow_remaining_sec > 0.0 {
                 next.cryo_slow_remaining_sec = (next.cryo_slow_remaining_sec - dt_sec).max(0.0);
@@ -6635,7 +6902,10 @@ impl WorldEncounterDirector {
                     next.cryo_slow_factor = 0.0;
                 }
             }
-            if profile.injured_health_pct > 0.0 && next.health_fraction() <= profile.injured_health_pct {
+            if !next.is_boss
+                && profile.injured_health_pct > 0.0
+                && next.health_fraction() <= profile.injured_health_pct
+            {
                 next.injured_crawl = true;
             }
 
@@ -6986,6 +7256,18 @@ impl WorldEncounterDirector {
                         next.combat_action = EnemyCombatAction::MeleeRecovery {
                             remaining_sec: BL2_BULLYMONG_LEAP_LAND_RECOVERY_SEC,
                         };
+                        if next.is_bullymong_family() {
+                            report.world_sfx_events.push(crate::early_campaign::StoryWorldSfxEvent {
+                                event_name: "Ak_Play_Mon_BMong_Double_Pound_01",
+                                position_uu: [
+                                    next.location[0] as f32,
+                                    next.location[1] as f32,
+                                    next.location[2] as f32,
+                                ],
+                                gain: if next.is_boss { 0.94 } else { 0.82 },
+                                max_distance_uu: 2_800.0,
+                            });
+                        }
                         let post_los = match collision {
                             Some(world) => has_line_of_sight_world(world, next.eye_location(), player_eye),
                             None => true,
@@ -7136,6 +7418,18 @@ impl WorldEncounterDirector {
                                 };
                                 next.combat_action = EnemyCombatAction::Approaching;
                                 next.time_since_los_sec = 0.0;
+                                if next.is_bullymong_family() {
+                                    report.world_sfx_events.push(crate::early_campaign::StoryWorldSfxEvent {
+                                        event_name: "Ak_Play_Mon_BMong_Vox_Roar",
+                                        position_uu: [
+                                            next.location[0] as f32,
+                                            next.location[1] as f32,
+                                            next.location[2] as f32,
+                                        ],
+                                        gain: if next.is_boss { 0.94 } else { 0.80 },
+                                        max_distance_uu: if next.is_boss { 4_000.0 } else { 2_600.0 },
+                                    });
+                                }
                             }
                         }
                         WorldEnemyAiState::RushMelee => {
@@ -7195,6 +7489,18 @@ impl WorldEncounterDirector {
                                             damage: dmg,
                                             element: elem,
                                         });
+                                        if next.is_bullymong_family() {
+                                            report.world_sfx_events.push(crate::early_campaign::StoryWorldSfxEvent {
+                                                event_name: "Ak_Play_Mon_BMong_Double_Pound_01",
+                                                position_uu: [
+                                                    next.location[0] as f32,
+                                                    next.location[1] as f32,
+                                                    next.location[2] as f32,
+                                                ],
+                                                gain: if next.is_boss { 0.92 } else { 0.80 },
+                                                max_distance_uu: 2_400.0,
+                                            });
+                                        }
                                         next.attack_cooldown_sec = next.archetype.attack_cooldown_sec();
                                         next.combat_action = EnemyCombatAction::MeleeRecovery {
                                             remaining_sec: (profile.melee_recovery_sec - total_sec).max(0.25),
@@ -7310,6 +7616,18 @@ impl WorldEncounterDirector {
                                             damage: dmg,
                                             element: elem,
                                         });
+                                        if next.is_bullymong_family() {
+                                            report.world_sfx_events.push(crate::early_campaign::StoryWorldSfxEvent {
+                                                event_name: "Ak_Play_Mon_BMong_Double_Pound_01",
+                                                position_uu: [
+                                                    next.location[0] as f32,
+                                                    next.location[1] as f32,
+                                                    next.location[2] as f32,
+                                                ],
+                                                gain: if next.is_boss { 0.92 } else { 0.80 },
+                                                max_distance_uu: 2_400.0,
+                                            });
+                                        }
                                         next.attack_cooldown_sec = next.archetype.attack_cooldown_sec();
                                         next.combat_action = EnemyCombatAction::MeleeRecovery {
                                             remaining_sec: (profile.melee_recovery_sec - profile.melee_windup_sec)
@@ -7359,6 +7677,18 @@ impl WorldEncounterDirector {
                                         released: false,
                                         target: player_location,
                                     };
+                                    if next.is_bullymong_family() {
+                                        report.world_sfx_events.push(crate::early_campaign::StoryWorldSfxEvent {
+                                            event_name: "Ak_Play_Mon_BMong_Rock_Grab",
+                                            position_uu: [
+                                                next.location[0] as f32,
+                                                next.location[1] as f32,
+                                                next.location[2] as f32,
+                                            ],
+                                            gain: 0.84,
+                                            max_distance_uu: 2_600.0,
+                                        });
+                                    }
                                 } else {
                                     next.combat_action = EnemyCombatAction::Approaching;
                                 }
