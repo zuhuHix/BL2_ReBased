@@ -12,7 +12,8 @@
 //! write-free and load-free with `NotYet::not_ported`.
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, VecDeque};
 use std::rc::Rc;
 
 use ow_core::rand::{CrtStream, Rand15};
@@ -53,9 +54,52 @@ const EVENT_SINGLE_OUTPUT_BASE: i32 = -2;
 /// Maximum depth when walking nested `Engine.Sequence` trees or dialog node chains (cycle guard).
 const MAX_GRAPH_DEPTH: usize = 32;
 
+/// Maximum total visited nodes during one `GearboxDialogGroup` walk (defense against dense graphs).
+pub const MAX_DIALOG_WALK_NODES: usize = 256;
+
+/// Maximum queued delayed Kismet impulses retained simultaneously (prevents unbounded growth).
+pub const MAX_DELAYED_IMPULSES: usize = 1024;
+
+/// Maximum concurrent active latent Kismet ops (`Delay`, `Dialog`, `CameraFade`).
+pub const MAX_LATENT_OPS: usize = 512;
+
+/// Maximum buffered commands per frame output queue (evicts oldest with diagnostic counter when full).
+pub const MAX_FRAME_COMMANDS: usize = 256;
+
+/// Maximum timer/delay/fade duration accepted by Kismet timers (seconds; prevents `INFINITY` stalls).
+pub const MAX_KISMET_TIMER_SEC: f64 = 3600.0;
+
+/// Minimum/maximum cooked `AkEvent` duration honored by `DialogSystem`'s timed player (seconds).
+const MIN_DIALOG_PLAYER_DURATION_SEC: f64 = 0.1;
+const MAX_DIALOG_PLAYER_DURATION_SEC: f64 = 60.0;
+
 /// Fallback line duration (seconds) when a triggered dialog `AkEvent` carries neither `MaxDuration` nor
 /// `MinDuration` and no external audio duration callback is wired (**UNVERIFIED**).
 const DEFAULT_KISMET_DIALOG_DURATION_SEC: f32 = 1.5;
+
+/// Clamps any timer/delay/fade duration to a finite `[0.0, MAX_KISMET_TIMER_SEC]` range.
+#[inline]
+fn sanitize_timer_sec(val: f64) -> f64 {
+    if val.is_finite() {
+        val.clamp(0.0, MAX_KISMET_TIMER_SEC)
+    } else {
+        0.0
+    }
+}
+
+/// Pushes an entry into a bounded frame queue, evicting the oldest entry and recording a diagnostic if full.
+fn push_bounded_cmd<T>(
+    queue: &mut VecDeque<T>,
+    diag: &mut KismetRuntimeDiagnostics,
+    overflow_label: &str,
+    item: T,
+) {
+    if queue.len() >= MAX_FRAME_COMMANDS {
+        queue.pop_front();
+        diag.record_error(overflow_label);
+    }
+    queue.push_back(item);
+}
 
 /// One frame's drained Kismet + Matinee presentation and gameplay command outputs (`Send` across threads).
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -76,6 +120,30 @@ struct DelayedImpulse {
     order: u64,
     op: ObjRef,
     input: i32,
+}
+
+impl PartialEq for DelayedImpulse {
+    fn eq(&self, other: &Self) -> bool {
+        self.due.total_cmp(&other.due) == Ordering::Equal && self.order == other.order
+    }
+}
+
+impl Eq for DelayedImpulse {}
+
+impl PartialOrd for DelayedImpulse {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for DelayedImpulse {
+    /// Min-heap ordering: earliest `due`, tie-broken by lowest `order`, pops first from `BinaryHeap`.
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .due
+            .total_cmp(&self.due)
+            .then_with(|| other.order.cmp(&self.order))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -146,7 +214,8 @@ pub struct KismetRuntime {
     stack: Vec<ObjRef>,
     pending_inputs: DetMap<ObjRef, VecDeque<i32>>,
     collected: Vec<(ObjRef, i32)>,
-    delayed_queue: Vec<DelayedImpulse>,
+    delayed_queue: BinaryHeap<DelayedImpulse>,
+    pending_matinee_callbacks: VecDeque<(ObjRef, String)>,
     latent_ops: Vec<LatentOp>,
     /// Per-event activation bookkeeping (`TriggerCount` & `LastTriggerTime`) for events without heap slots.
     event_trigger_counts: DetMap<ObjRef, i32>,
@@ -161,12 +230,12 @@ pub struct KismetRuntime {
     /// Lazily discovered `GearboxDialogGroup` exports across loaded packages for talker-owned `TriggerDialog`
     /// lookups when no explicit `Group` property is set on the op (cached once per runtime; UNVERIFIED).
     discovered_dialog_groups: Option<Vec<ObjRef>>,
-    /// Per-frame output command queues drained into `GameplayStepReply`.
-    frame_dialogs: Vec<KismetDialogCommand>,
-    frame_population_cmds: Vec<KismetPopulationCommand>,
-    frame_ai_cmds: Vec<KismetAiCommand>,
-    frame_mission_cmds: Vec<KismetMissionCommand>,
-    frame_door_cmds: Vec<KismetDoorCommand>,
+    /// Per-frame output command queues drained into `GameplayStepReply` (bounded by [`MAX_FRAME_COMMANDS`]).
+    frame_dialogs: VecDeque<KismetDialogCommand>,
+    frame_population_cmds: VecDeque<KismetPopulationCommand>,
+    frame_ai_cmds: VecDeque<KismetAiCommand>,
+    frame_mission_cmds: VecDeque<KismetMissionCommand>,
+    frame_door_cmds: VecDeque<KismetDoorCommand>,
     /// Bounded runtime telemetry.
     diagnostics: KismetRuntimeDiagnostics,
     /// Optional execution trace (bounded to last 512 entries for debugging/tests).
@@ -197,18 +266,22 @@ impl KismetRuntime {
         dialog.set_timed_line_player(move |line: &DialogLine| {
             let event_name = leaf_of(&line.ak_event).to_string();
             let speaker_hint = (!line.talker.is_empty()).then(|| leaf_of(&line.talker).to_string());
+            let output_delay_sec = sanitize_timer_sec(line.output_delay) as f32;
             if let Ok(mut buf) = sink.try_borrow_mut() {
                 buf.push(CapturedDialogLine {
                     ak_event_id: line.ak_event_id,
                     event_name,
                     speaker_hint,
                     is_echo: line.echo,
-                    output_delay_sec: line.output_delay.max(0.0) as f32,
+                    output_delay_sec,
                     group_path: (!line.group.is_empty()).then(|| line.group.clone()),
                     tag_path: (!line.event_tag.is_empty()).then(|| line.event_tag.clone()),
                 });
             }
-            f64::from(DEFAULT_KISMET_DIALOG_DURATION_SEC)
+            line.ak_event_duration
+                .filter(|d| d.is_finite() && *d > 0.0)
+                .map(|d| f64::from(d).clamp(MIN_DIALOG_PLAYER_DURATION_SEC, MAX_DIALOG_PLAYER_DURATION_SEC))
+                .unwrap_or_else(|| f64::from(DEFAULT_KISMET_DIALOG_DURATION_SEC))
         });
         Self {
             matinee,
@@ -238,7 +311,8 @@ impl KismetRuntime {
             stack: Vec::new(),
             pending_inputs: DetMap::new(),
             collected: Vec::new(),
-            delayed_queue: Vec::new(),
+            delayed_queue: BinaryHeap::new(),
+            pending_matinee_callbacks: VecDeque::new(),
             latent_ops: Vec::new(),
             event_trigger_counts: DetMap::new(),
             event_last_trigger_time: DetMap::new(),
@@ -248,11 +322,11 @@ impl KismetRuntime {
             and_gate_fired_inputs: DetMap::new(),
             active_camera_fade: None,
             discovered_dialog_groups: None,
-            frame_dialogs: Vec::new(),
-            frame_population_cmds: Vec::new(),
-            frame_ai_cmds: Vec::new(),
-            frame_mission_cmds: Vec::new(),
-            frame_door_cmds: Vec::new(),
+            frame_dialogs: VecDeque::new(),
+            frame_population_cmds: VecDeque::new(),
+            frame_ai_cmds: VecDeque::new(),
+            frame_mission_cmds: VecDeque::new(),
+            frame_door_cmds: VecDeque::new(),
             diagnostics: KismetRuntimeDiagnostics::default(),
             trace: VecDeque::new(),
         }
@@ -315,12 +389,12 @@ impl KismetRuntime {
             .unwrap_or_default();
         KismetFrameOutputs {
             matinee_presentation,
-            dialogs: std::mem::take(&mut self.frame_dialogs),
+            dialogs: std::mem::take(&mut self.frame_dialogs).into_iter().collect(),
             camera_fade: self.active_camera_fade.clone(),
-            population_cmds: std::mem::take(&mut self.frame_population_cmds),
-            ai_cmds: std::mem::take(&mut self.frame_ai_cmds),
-            mission_cmds: std::mem::take(&mut self.frame_mission_cmds),
-            door_cmds: std::mem::take(&mut self.frame_door_cmds),
+            population_cmds: std::mem::take(&mut self.frame_population_cmds).into_iter().collect(),
+            ai_cmds: std::mem::take(&mut self.frame_ai_cmds).into_iter().collect(),
+            mission_cmds: std::mem::take(&mut self.frame_mission_cmds).into_iter().collect(),
+            door_cmds: std::mem::take(&mut self.frame_door_cmds).into_iter().collect(),
             diagnostics: self.diagnostics.clone(),
         }
     }
@@ -549,7 +623,12 @@ impl KismetRuntime {
             self.record_event_trigger(vm, ev, None);
             let mut matched_any = false;
             if loaded_and_visible
-                && let Some(idx) = output_index_by_desc(&vm.space, ev, "Loaded and Visible").or(Some(0))
+                && let Some(idx) = output_index_by_desc(&vm.space, ev, "Loaded and Visible").or_else(|| {
+                    let desc0 = output_desc_of(&vm.space, ev, 0)?;
+                    let is_unloaded = desc0.eq_ignore_ascii_case("Level Unloaded");
+                    let is_beginning = desc0.eq_ignore_ascii_case("Beginning of Level");
+                    (!is_unloaded && !is_beginning).then_some(0)
+                })
             {
                 self.queue_impulse(&vm.space, ev, EVENT_SINGLE_OUTPUT_BASE - idx as i32);
                 matched_any = true;
@@ -615,14 +694,19 @@ impl KismetRuntime {
             }
             if self.try_enter_event(vm, ev, instigator) {
                 let op_class = self.op_class_of(vm, ev);
-                self.frame_mission_cmds.push(KismetMissionCommand {
-                    op_class,
-                    op_name: object_leaf_name(&vm.space, ev),
-                    action: "MissionRemoteEvent".to_string(),
-                    mission_path: mission_path.map(str::to_string),
-                    objective_name: None,
-                    event_name: Some(event_name.to_string()),
-                });
+                push_bounded_cmd(
+                    &mut self.frame_mission_cmds,
+                    &mut self.diagnostics,
+                    "frame_mission_cmds_overflow",
+                    KismetMissionCommand {
+                        op_class,
+                        op_name: object_leaf_name(&vm.space, ev),
+                        action: "MissionRemoteEvent".to_string(),
+                        mission_path: mission_path.map(str::to_string),
+                        objective_name: None,
+                        event_name: Some(event_name.to_string()),
+                    },
+                );
                 fired += 1;
             }
         }
@@ -770,7 +854,7 @@ impl KismetRuntime {
         if field_bool(&vm.space, &output, "bDisabled").unwrap_or(false) {
             return;
         }
-        let output_delay = field_f64(&vm.space, &output, "ActivateDelay").unwrap_or(0.0).max(0.0);
+        let output_delay = sanitize_timer_sec(field_f64(&vm.space, &output, "ActivateDelay").unwrap_or(0.0));
         let links: Vec<Value> = match field(&vm.space, &output, "Links") {
             Some(Value::Array(arr)) => arr.to_vec(),
             _ => Vec::new(),
@@ -789,8 +873,8 @@ impl KismetRuntime {
                 let outer = vm.space.heap.get(target).ok().and_then(|o| o.outer);
                 self.record_op_entry(vm, target, outer);
             }
-            let input_delay = input_activate_delay(&vm.space, target, input_idx).max(0.0);
-            let total_delay = output_delay + input_delay;
+            let input_delay = sanitize_timer_sec(input_activate_delay(&vm.space, target, input_idx));
+            let total_delay = sanitize_timer_sec(output_delay + input_delay);
             if total_delay > 0.0 {
                 self.push_delayed(self.now + total_delay, target, input_idx);
             } else {
@@ -854,16 +938,26 @@ impl KismetRuntime {
         self.now += dt_f64;
 
         let mut tick_steps = 0usize;
+        let mut budget_exceeded_this_tick = false;
 
-        // 1. Step DialogSystem and latent Kismet ops (Delays, Dialog waits, CameraFades).
+        // 0. Drain any Matinee callbacks deferred from a previous budget-exhausted tick.
+        while let Some((op, desc)) = self.pending_matinee_callbacks.pop_front() {
+            self.diagnostics.matinee_event_callbacks =
+                self.diagnostics.matinee_event_callbacks.saturating_add(1);
+            self.push_trace(format!("matinee(deferred) {} -> '{desc}'", object_leaf_name(&vm.space, op)));
+            self.fire_named_output(vm, op, &desc);
+        }
+
+        // 1. Step DialogSystem (draining any chained lines emitted during tick) and latent Kismet ops.
         self.dialog.tick(dt_f64);
+        self.drain_captured_dialog_lines();
         self.step_latent_ops(vm, dt_f64);
 
         // 2. Run queued & due impulses (DFS, strictly bounded by MAX_KISMET_IMPULSES_PER_TICK).
-        self.drain_impulses(vm, &mut tick_steps);
+        self.drain_impulses(vm, &mut tick_steps, &mut budget_exceeded_this_tick);
 
         // 3. Tick MatineeRuntime and route any fired outputs (Completed, Reversed, InterpTrackEvent) straight back
-        //    into Kismet on the same frame!
+        //    into Kismet on the same frame — or defer to next tick if this tick already exhausted its impulse budget!
         let matinee_tick_res = {
             let mut rt = self
                 .matinee
@@ -883,13 +977,24 @@ impl KismetRuntime {
             }
         }
         if !fired_outputs.is_empty() {
-            for (op, desc) in fired_outputs {
-                self.diagnostics.matinee_event_callbacks =
-                    self.diagnostics.matinee_event_callbacks.saturating_add(1);
-                self.push_trace(format!("matinee {} -> '{desc}'", object_leaf_name(&vm.space, op)));
-                self.fire_named_output(vm, op, &desc);
+            if budget_exceeded_this_tick || tick_steps >= MAX_KISMET_IMPULSES_PER_TICK {
+                for cb in fired_outputs {
+                    if self.pending_matinee_callbacks.len() >= MAX_DELAYED_IMPULSES {
+                        self.diagnostics
+                            .record_error("pending_matinee_callbacks_overflow");
+                        break;
+                    }
+                    self.pending_matinee_callbacks.push_back(cb);
+                }
+            } else {
+                for (op, desc) in fired_outputs {
+                    self.diagnostics.matinee_event_callbacks =
+                        self.diagnostics.matinee_event_callbacks.saturating_add(1);
+                    self.push_trace(format!("matinee {} -> '{desc}'", object_leaf_name(&vm.space, op)));
+                    self.fire_named_output(vm, op, &desc);
+                }
+                self.drain_impulses(vm, &mut tick_steps, &mut budget_exceeded_this_tick);
             }
-            self.drain_impulses(vm, &mut tick_steps);
         }
 
         Ok(())
@@ -898,7 +1003,54 @@ impl KismetRuntime {
     /// Runs immediate impulses without advancing time (useful in unit tests after firing an event).
     pub fn flush_impulses(&mut self, vm: &mut Vm) {
         let mut steps = 0usize;
-        self.drain_impulses(vm, &mut steps);
+        let mut exceeded = false;
+        self.drain_impulses(vm, &mut steps, &mut exceeded);
+    }
+
+    fn drain_captured_dialog_lines(&mut self) -> usize {
+        let captured: Vec<CapturedDialogLine> = self
+            .captured_dialog_lines
+            .try_borrow_mut()
+            .map(|mut b| std::mem::take(&mut *b))
+            .unwrap_or_default();
+        let count = captured.len();
+        for line in captured {
+            self.record_dialog_command(KismetDialogCommand {
+                ak_event_id: line.ak_event_id,
+                event_name: line.event_name,
+                speaker_hint: line.speaker_hint,
+                is_echo: line.is_echo,
+                output_delay_sec: line.output_delay_sec,
+                group_path: line.group_path,
+                tag_path: line.tag_path,
+            });
+        }
+        count
+    }
+
+    fn push_latent_op(&mut self, latent: LatentOp) {
+        match &latent {
+            LatentOp::Delay { op, .. } => {
+                let target = *op;
+                self.latent_ops
+                    .retain(|l| !matches!(l, LatentOp::Delay { op: o, .. } if *o == target));
+            }
+            LatentOp::Dialog { op, .. } => {
+                let target = *op;
+                self.latent_ops
+                    .retain(|l| !matches!(l, LatentOp::Dialog { op: o, .. } if *o == target));
+            }
+            LatentOp::CameraFade { op, .. } => {
+                let target = *op;
+                self.latent_ops
+                    .retain(|l| !matches!(l, LatentOp::CameraFade { op: o, .. } if *o == target));
+            }
+        }
+        if self.latent_ops.len() >= MAX_LATENT_OPS {
+            self.diagnostics.record_error("latent_ops_full");
+            return;
+        }
+        self.latent_ops.push(latent);
     }
 
     fn step_latent_ops(&mut self, vm: &mut Vm, dt: f64) {
@@ -969,26 +1121,35 @@ impl KismetRuntime {
         self.latent_ops.extend(remaining);
     }
 
-    fn drain_impulses(&mut self, vm: &mut Vm, tick_steps: &mut usize) {
+    fn drain_impulses(
+        &mut self,
+        vm: &mut Vm,
+        tick_steps: &mut usize,
+        budget_exceeded_this_tick: &mut bool,
+    ) {
         self.apply_collected(&vm.space);
         loop {
-            // Pull all due delayed impulses into the DFS stack.
-            while let Some(idx) = self.next_due_delayed() {
-                if self.delayed_queue[idx].due > self.now {
+            // Pull all due delayed impulses from the min-heap into the DFS stack (O(log N) per pop).
+            while let Some(top) = self.delayed_queue.peek() {
+                if top.due > self.now {
                     break;
                 }
-                let due = self.delayed_queue.remove(idx);
-                self.queue_impulse(&vm.space, due.op, due.input);
+                if let Some(due) = self.delayed_queue.pop() {
+                    self.queue_impulse(&vm.space, due.op, due.input);
+                }
             }
 
             let Some(&op) = self.stack.last() else {
                 return;
             };
             if *tick_steps >= MAX_KISMET_IMPULSES_PER_TICK {
-                self.diagnostics.budget_exceeded_ticks =
-                    self.diagnostics.budget_exceeded_ticks.saturating_add(1);
-                self.diagnostics
-                    .record_error("kismet_impulse_budget_exceeded");
+                if !*budget_exceeded_this_tick {
+                    *budget_exceeded_this_tick = true;
+                    self.diagnostics.budget_exceeded_ticks =
+                        self.diagnostics.budget_exceeded_ticks.saturating_add(1);
+                    self.diagnostics
+                        .record_error("kismet_impulse_budget_exceeded");
+                }
                 self.stack.clear();
                 self.pending_inputs.clear();
                 self.collected.clear();
@@ -1025,26 +1186,23 @@ impl KismetRuntime {
         }
     }
 
-    fn next_due_delayed(&self) -> Option<usize> {
-        let mut best: Option<usize> = None;
-        for (i, item) in self.delayed_queue.iter().enumerate() {
-            match best {
-                None => best = Some(i),
-                Some(b) => {
-                    let prev = &self.delayed_queue[b];
-                    if (item.due, item.order) < (prev.due, prev.order) {
-                        best = Some(i);
-                    }
-                }
-            }
-        }
-        best
-    }
-
     fn push_delayed(&mut self, due: f64, op: ObjRef, input: i32) {
+        if !due.is_finite() {
+            return;
+        }
+        if self.delayed_queue.len() >= MAX_DELAYED_IMPULSES {
+            self.diagnostics.record_error("delayed_queue_full");
+            return;
+        }
+        let clamped_due = due.clamp(self.now, self.now + MAX_KISMET_TIMER_SEC);
         let order = self.order;
         self.order = self.order.wrapping_add(1);
-        self.delayed_queue.push(DelayedImpulse { due, order, op, input });
+        self.delayed_queue.push(DelayedImpulse {
+            due: clamped_due,
+            order,
+            op,
+            input,
+        });
     }
 
     fn queue_impulse(&mut self, space: &ObjectSpace, op: ObjRef, input: i32) {
@@ -1099,7 +1257,7 @@ impl KismetRuntime {
                 return false;
             }
         }
-        let retrigger_delay = read_f64_prop(&vm.space, ev, "ReTriggerDelay").unwrap_or(0.0);
+        let retrigger_delay = read_timer_prop(&vm.space, ev, "ReTriggerDelay").unwrap_or(0.0);
         if retrigger_delay > 0.0
             && let Some(&last) = self.event_last_trigger_time.get(&ev)
             && self.now - last < retrigger_delay
@@ -1346,19 +1504,24 @@ impl KismetRuntime {
                 .into_iter()
                 .map(|a| object_full_path(vm, a))
                 .collect();
-            self.frame_ai_cmds.push(KismetAiCommand {
-                op_class: cls_path.clone(),
-                op_name: object_leaf_name(&vm.space, op),
-                action: if input_desc.is_empty() {
-                    "ActivateInstancedBehaviorSequences".to_string()
-                } else {
-                    input_desc.to_string()
+            push_bounded_cmd(
+                &mut self.frame_ai_cmds,
+                &mut self.diagnostics,
+                "frame_ai_cmds_overflow",
+                KismetAiCommand {
+                    op_class: cls_path.clone(),
+                    op_name: object_leaf_name(&vm.space, op),
+                    action: if input_desc.is_empty() {
+                        "ActivateInstancedBehaviorSequences".to_string()
+                    } else {
+                        input_desc.to_string()
+                    },
+                    targets,
+                    destinations: Vec::new(),
+                    look_at: None,
+                    behavior_class: None,
                 },
-                targets,
-                destinations: Vec::new(),
-                look_at: None,
-                behavior_class: None,
-            });
+            );
             self.fire_named_or_zero(vm, op, "Out");
             return;
         }
@@ -1468,38 +1631,21 @@ impl KismetRuntime {
         // 1. Primary path: route through `ow_mission::dialog::DialogSystem` when both Group & EventTag exist.
         let mut started_via_dialog_system = false;
         if let (Some(g @ Value::Object(Some(_))), Some(t @ Value::Object(Some(_)))) = (&group_val, &tag_val) {
-            if let Ok(mut buf) = self.captured_dialog_lines.try_borrow_mut() {
-                buf.clear();
-            }
+            self.drain_captured_dialog_lines();
             match self.dialog.trigger_group_event(vm, g, t, DialogHandle::default()) {
                 Ok(handle) => {
-                    let captured: Vec<CapturedDialogLine> = self
-                        .captured_dialog_lines
-                        .try_borrow_mut()
-                        .map(|mut b| std::mem::take(&mut *b))
-                        .unwrap_or_default();
-                    if !captured.is_empty() {
-                        started_via_dialog_system = true;
-                        for line in captured {
-                            self.record_dialog_command(KismetDialogCommand {
-                                ak_event_id: line.ak_event_id,
-                                event_name: line.event_name,
-                                speaker_hint: line.speaker_hint,
-                                is_echo: line.is_echo,
-                                output_delay_sec: line.output_delay_sec,
-                                group_path: line.group_path,
-                                tag_path: line.tag_path,
-                            });
-                        }
-                        if handle.index() >= 0 && self.dialog.is_active(handle) {
-                            self.latent_ops.push(LatentOp::Dialog {
-                                op,
-                                handle: Some(handle),
-                                remaining_sec: None,
-                                finish_output_idx: finish_output,
-                            });
-                            return;
-                        }
+                    // Honor DialogSystem's arbitration (including cooldown/bOncePerSession/priority suppression)
+                    // rather than bypassing it through the fallback walker.
+                    started_via_dialog_system = true;
+                    let emitted = self.drain_captured_dialog_lines();
+                    if emitted > 0 && handle.index() >= 0 && self.dialog.is_active(handle) {
+                        self.push_latent_op(LatentOp::Dialog {
+                            op,
+                            handle: Some(handle),
+                            remaining_sec: None,
+                            finish_output_idx: finish_output,
+                        });
+                        return;
                     }
                 }
                 Err(_) => {
@@ -1520,10 +1666,10 @@ impl KismetRuntime {
             )
         {
             self.record_dialog_command(cmd);
-            self.latent_ops.push(LatentOp::Dialog {
+            self.push_latent_op(LatentOp::Dialog {
                 op,
                 handle: None,
-                remaining_sec: Some(f64::from(dur_sec.max(0.05))),
+                remaining_sec: Some(sanitize_timer_sec(dur_sec).max(0.05)),
                 finish_output_idx: finish_output,
             });
             return;
@@ -1570,38 +1716,19 @@ impl KismetRuntime {
             // Try `DialogSystem::trigger_on_component` first when a talker has groups.
             if !candidate_groups.is_empty() {
                 let speaker_tag = resolved_name_tag.clone().unwrap_or_default();
-                if let Ok(mut buf) = self.captured_dialog_lines.try_borrow_mut() {
-                    buf.clear();
-                }
+                self.drain_captured_dialog_lines();
                 if let Ok(true) = self
                     .dialog
                     .trigger_on_component(vm, &speaker_tag, &candidate_groups, t)
+                    && self.drain_captured_dialog_lines() > 0
                 {
-                    let captured: Vec<CapturedDialogLine> = self
-                        .captured_dialog_lines
-                        .try_borrow_mut()
-                        .map(|mut b| std::mem::take(&mut *b))
-                        .unwrap_or_default();
-                    if !captured.is_empty() {
-                        for line in captured {
-                            self.record_dialog_command(KismetDialogCommand {
-                                ak_event_id: line.ak_event_id,
-                                event_name: line.event_name,
-                                speaker_hint: line.speaker_hint,
-                                is_echo: line.is_echo,
-                                output_delay_sec: line.output_delay_sec,
-                                group_path: line.group_path,
-                                tag_path: line.tag_path,
-                            });
-                        }
-                        self.latent_ops.push(LatentOp::Dialog {
-                            op,
-                            handle: None,
-                            remaining_sec: Some(f64::from(DEFAULT_KISMET_DIALOG_DURATION_SEC)),
-                            finish_output_idx: finish_output,
-                        });
-                        return;
-                    }
+                    self.push_latent_op(LatentOp::Dialog {
+                        op,
+                        handle: None,
+                        remaining_sec: Some(f64::from(DEFAULT_KISMET_DIALOG_DURATION_SEC)),
+                        finish_output_idx: finish_output,
+                    });
+                    return;
                 }
             }
 
@@ -1613,10 +1740,10 @@ impl KismetRuntime {
                         self.walk_dialog_group_for_command(vm, *g_obj, *tag_obj, name_tag_val.as_ref())
                 {
                     self.record_dialog_command(cmd);
-                    self.latent_ops.push(LatentOp::Dialog {
+                    self.push_latent_op(LatentOp::Dialog {
                         op,
                         handle: None,
-                        remaining_sec: Some(f64::from(dur_sec.max(0.05))),
+                        remaining_sec: Some(sanitize_timer_sec(dur_sec).max(0.05)),
                         finish_output_idx: finish_output,
                     });
                     return;
@@ -1629,10 +1756,10 @@ impl KismetRuntime {
                     self.walk_dialog_group_for_command(vm, g_obj, *tag_obj, name_tag_val.as_ref())
                 {
                     self.record_dialog_command(cmd);
-                    self.latent_ops.push(LatentOp::Dialog {
+                    self.push_latent_op(LatentOp::Dialog {
                         op,
                         handle: None,
-                        remaining_sec: Some(f64::from(dur_sec.max(0.05))),
+                        remaining_sec: Some(sanitize_timer_sec(dur_sec).max(0.05)),
                         finish_output_idx: finish_output,
                     });
                     return;
@@ -1659,21 +1786,26 @@ impl KismetRuntime {
                     _ => None,
                 })
                 .unwrap_or(false);
-            let output_delay_sec = read_f64_prop(&vm.space, op, "OutputDelay").unwrap_or(0.0).max(0.0) as f32;
-            let dur_sec = info.duration_sec.unwrap_or(DEFAULT_KISMET_DIALOG_DURATION_SEC) + output_delay_sec;
+            let output_delay = sanitize_timer_sec(read_f64_prop(&vm.space, op, "OutputDelay").unwrap_or(0.0));
+            let base_dur = info
+                .duration_sec
+                .filter(|d| d.is_finite() && *d > 0.0)
+                .map(f64::from)
+                .unwrap_or_else(|| f64::from(DEFAULT_KISMET_DIALOG_DURATION_SEC));
+            let total_dur = sanitize_timer_sec(base_dur + output_delay);
             self.record_dialog_command(KismetDialogCommand {
                 ak_event_id: info.short_id,
                 event_name: info.wwise_name,
                 speaker_hint,
                 is_echo,
-                output_delay_sec,
+                output_delay_sec: output_delay as f32,
                 group_path: group_val.as_ref().and_then(|v| object_full_path_from_value(vm, v)),
                 tag_path: tag_val.as_ref().and_then(|v| object_full_path_from_value(vm, v)),
             });
-            self.latent_ops.push(LatentOp::Dialog {
+            self.push_latent_op(LatentOp::Dialog {
                 op,
                 handle: None,
-                remaining_sec: Some(f64::from(dur_sec.max(0.05))),
+                remaining_sec: Some(total_dur.max(0.05)),
                 finish_output_idx: finish_output,
             });
             return;
@@ -1692,7 +1824,12 @@ impl KismetRuntime {
             self.diagnostics.dialog_short_ids_resolved =
                 self.diagnostics.dialog_short_ids_resolved.saturating_add(1);
         }
-        self.frame_dialogs.push(cmd);
+        push_bounded_cmd(
+            &mut self.frame_dialogs,
+            &mut self.diagnostics,
+            "frame_dialogs_overflow",
+            cmd,
+        );
     }
 
     /// Lazily indexes all `GearboxDialogGroup` (and subclass) exports across already-loaded packages so talker-owned
@@ -1747,7 +1884,7 @@ impl KismetRuntime {
         start_group: ObjRef,
         tag_obj: ObjRef,
         name_tag_val: Option<&Value>,
-    ) -> Option<(KismetDialogCommand, f32)> {
+    ) -> Option<(KismetDialogCommand, f64)> {
         let _ = vm.defs.ensure_loaded(&mut vm.space, tag_obj);
         vm.log.extend(vm.defs.take_log());
         let tag_path = object_full_path(vm, tag_obj);
@@ -1822,7 +1959,13 @@ impl KismetRuntime {
                         0,
                     )
                 {
-                    let dur = info.duration_sec.unwrap_or(DEFAULT_KISMET_DIALOG_DURATION_SEC) + output_delay;
+                    let output_delay_f64 = sanitize_timer_sec(output_delay);
+                    let base_dur = info
+                        .duration_sec
+                        .filter(|d| d.is_finite() && *d > 0.0)
+                        .map(f64::from)
+                        .unwrap_or_else(|| f64::from(DEFAULT_KISMET_DIALOG_DURATION_SEC));
+                    let dur = sanitize_timer_sec(base_dur + output_delay_f64);
                     return Some((
                         KismetDialogCommand {
                             ak_event_id: info.short_id,
@@ -1833,7 +1976,7 @@ impl KismetRuntime {
                                     .map(|p| leaf_of(&p).to_string())
                             }),
                             is_echo,
-                            output_delay_sec: output_delay,
+                            output_delay_sec: output_delay_f64 as f32,
                             group_path: Some(group_path),
                             tag_path: Some(tag_path),
                         },
@@ -1842,16 +1985,24 @@ impl KismetRuntime {
                 }
 
                 // Follow OutputLinksToStructs for 1-based FromNodeID == ev_idx + 1.
-                if let Some((info, speaker, output_delay)) = self.follow_dialog_struct_links(
-                    vm,
-                    cur_group,
-                    (ev_idx + 1) as i32,
-                    events.len(),
-                    wanted_speaker_leaf.as_deref(),
-                    &mut visited_nodes,
-                    0,
-                ) {
-                    let dur = info.duration_sec.unwrap_or(DEFAULT_KISMET_DIALOG_DURATION_SEC) + output_delay;
+                if let Some(from_id) = i32::try_from(ev_idx + 1).ok()
+                    && let Some((info, speaker, output_delay)) = self.follow_dialog_struct_links(
+                        vm,
+                        cur_group,
+                        from_id,
+                        events.len(),
+                        wanted_speaker_leaf.as_deref(),
+                        &mut visited_nodes,
+                        0,
+                    )
+                {
+                    let output_delay_f64 = sanitize_timer_sec(output_delay);
+                    let base_dur = info
+                        .duration_sec
+                        .filter(|d| d.is_finite() && *d > 0.0)
+                        .map(f64::from)
+                        .unwrap_or_else(|| f64::from(DEFAULT_KISMET_DIALOG_DURATION_SEC));
+                    let dur = sanitize_timer_sec(base_dur + output_delay_f64);
                     return Some((
                         KismetDialogCommand {
                             ak_event_id: info.short_id,
@@ -1862,7 +2013,7 @@ impl KismetRuntime {
                                     .map(|p| leaf_of(&p).to_string())
                             }),
                             is_echo,
-                            output_delay_sec: output_delay,
+                            output_delay_sec: output_delay_f64 as f32,
                             group_path: Some(group_path),
                             tag_path: Some(tag_path),
                         },
@@ -1889,8 +2040,8 @@ impl KismetRuntime {
         wanted_speaker_leaf: Option<&str>,
         visited: &mut DetSet<ObjRef>,
         depth: usize,
-    ) -> Option<(AkEventInfo, Option<String>, f32)> {
-        if depth >= MAX_GRAPH_DEPTH || !visited.insert(node) {
+    ) -> Option<(AkEventInfo, Option<String>, f64)> {
+        if depth >= MAX_GRAPH_DEPTH || visited.len() >= MAX_DIALOG_WALK_NODES || !visited.insert(node) {
             return None;
         }
         let _ = vm.defs.ensure_loaded(&mut vm.space, node);
@@ -1900,7 +2051,7 @@ impl KismetRuntime {
         if let Some(Value::Array(talk_data)) = read(&vm.space, node, "TalkData")
             && !talk_data.is_empty()
         {
-            let output_delay = read_f64_prop(&vm.space, node, "OutputDelay").unwrap_or(0.0).max(0.0) as f32;
+            let output_delay = sanitize_timer_sec(read_f64_prop(&vm.space, node, "OutputDelay").unwrap_or(0.0));
             if let Some((info, speaker)) = pick_talk_data_ak_event(vm, &talk_data, wanted_speaker_leaf) {
                 return Some((info, speaker, output_delay));
             }
@@ -1958,8 +2109,8 @@ impl KismetRuntime {
         wanted_speaker_leaf: Option<&str>,
         visited: &mut DetSet<ObjRef>,
         depth: usize,
-    ) -> Option<(AkEventInfo, Option<String>, f32)> {
-        if depth >= MAX_GRAPH_DEPTH {
+    ) -> Option<(AkEventInfo, Option<String>, f64)> {
+        if depth >= MAX_GRAPH_DEPTH || visited.len() >= MAX_DIALOG_WALK_NODES {
             return None;
         }
         let links = match read(&vm.space, group, "OutputLinksToStructs") {
@@ -1975,17 +2126,23 @@ impl KismetRuntime {
             _ => Vec::new(),
         };
         for link in &links {
+            if visited.len() >= MAX_DIALOG_WALK_NODES {
+                break;
+            }
             if field_i32(&vm.space, link, "FromNodeID") != Some(from_id) {
                 continue;
             }
             let Some(to_id) = field_i32(&vm.space, link, "ToNodeID") else {
                 continue;
             };
-            let slot = to_id - event_count as i32;
+            let Some(slot) = i32::try_from(event_count).ok().and_then(|ec| to_id.checked_sub(ec)) else {
+                continue;
+            };
             if slot > 0
-                && let Some(tmpl) = templates.get((slot - 1) as usize)
+                && let Some(idx) = usize::try_from(slot - 1).ok()
+                && let Some(tmpl) = templates.get(idx)
             {
-                let output_delay = field_f64(&vm.space, tmpl, "OutputDelay").unwrap_or(0.0).max(0.0) as f32;
+                let output_delay = sanitize_timer_sec(field_f64(&vm.space, tmpl, "OutputDelay").unwrap_or(0.0));
                 if let Some(Value::Array(talk_data)) = field(&vm.space, tmpl, "TalkData")
                     && let Some((info, speaker)) = pick_talk_data_ak_event(vm, talk_data, wanted_speaker_leaf)
                 {
@@ -2082,16 +2239,13 @@ impl KismetRuntime {
         // Start (input 0 or "Start"): read linked Duration var or own Duration property.
         let duration = self
             .read_first_float_var(vm, op, "Duration")
-            .or_else(|| read_f64_prop(&vm.space, op, "Duration"))
-            .unwrap_or(0.0)
-            .max(0.0);
+            .map(sanitize_timer_sec)
+            .or_else(|| read_timer_prop(&vm.space, op, "Duration"))
+            .unwrap_or(0.0);
         if duration <= 1e-6 {
             self.fire_output_index(vm, op, finished_idx);
         } else {
-            // Restart any existing delay for this op.
-            self.latent_ops
-                .retain(|l| !matches!(l, LatentOp::Delay { op: o, .. } if *o == op));
-            self.latent_ops.push(LatentOp::Delay {
+            self.push_latent_op(LatentOp::Delay {
                 op,
                 remaining_sec: duration,
                 paused: false,
@@ -2274,18 +2428,23 @@ impl KismetRuntime {
         }
         if !door_targets.is_empty() {
             let op_class = self.op_class_of(vm, op);
-            self.frame_door_cmds.push(KismetDoorCommand {
-                op_class,
-                op_name: object_leaf_name(&vm.space, op),
-                action: match mode {
-                    0 => "TurnOn",
-                    1 => "TurnOff",
-                    _ => "Toggle",
-                }
-                .to_string(),
-                targets: door_targets,
-                state: None,
-            });
+            push_bounded_cmd(
+                &mut self.frame_door_cmds,
+                &mut self.diagnostics,
+                "frame_door_cmds_overflow",
+                KismetDoorCommand {
+                    op_class,
+                    op_name: object_leaf_name(&vm.space, op),
+                    action: match mode {
+                        0 => "TurnOn",
+                        1 => "TurnOff",
+                        _ => "Toggle",
+                    }
+                    .to_string(),
+                    targets: door_targets,
+                    state: None,
+                },
+            );
         }
         self.fire_named_or_zero(vm, op, "Out");
     }
@@ -2324,10 +2483,9 @@ impl KismetRuntime {
             .or_else(|| read_f64_prop(&vm.space, op, "FromAlpha").map(|v| v as f32))
             .unwrap_or(0.0)
             .clamp(0.0, 1.0);
-        let duration_sec = read_f64_prop(&vm.space, op, "FadeTime")
-            .or_else(|| read_f64_prop(&vm.space, op, "Duration"))
-            .unwrap_or(1.0)
-            .max(0.0) as f32;
+        let duration_sec = read_timer_prop(&vm.space, op, "FadeTime")
+            .or_else(|| read_timer_prop(&vm.space, op, "Duration"))
+            .unwrap_or(1.0) as f32;
         let hold_when_finished = read_bool_prop(&vm.space, op, "bPersistFade")
             .or_else(|| read_bool_prop(&vm.space, op, "bHoldWhenFinished"))
             .unwrap_or(true);
@@ -2346,12 +2504,14 @@ impl KismetRuntime {
             fade_audio,
         };
         self.active_camera_fade = Some(state.clone());
-        self.latent_ops
-            .retain(|l| !matches!(l, LatentOp::CameraFade { op: o, .. } if *o == op));
         if duration_sec > 1e-5 {
-            self.latent_ops.push(LatentOp::CameraFade { op, state });
-        } else if !hold_when_finished {
-            self.active_camera_fade = None;
+            self.push_latent_op(LatentOp::CameraFade { op, state });
+        } else {
+            self.latent_ops
+                .retain(|l| !matches!(l, LatentOp::CameraFade { op: o, .. } if *o == op));
+            if !hold_when_finished {
+                self.active_camera_fade = None;
+            }
         }
         self.fire_named_or_zero(vm, op, "Out");
     }
@@ -2541,18 +2701,23 @@ impl KismetRuntime {
             .or_else(|| read(&vm.space, op, "Objective").and_then(|v| object_full_path_from_value(vm, &v)));
         let event_name = read_text_prop(&vm.space, op, "EventName");
 
-        self.frame_mission_cmds.push(KismetMissionCommand {
-            op_class: cls_path.to_string(),
-            op_name: object_leaf_name(&vm.space, op),
-            action: if input_desc.is_empty() {
-                leaf.to_string()
-            } else {
-                input_desc.to_string()
+        push_bounded_cmd(
+            &mut self.frame_mission_cmds,
+            &mut self.diagnostics,
+            "frame_mission_cmds_overflow",
+            KismetMissionCommand {
+                op_class: cls_path.to_string(),
+                op_name: object_leaf_name(&vm.space, op),
+                action: if input_desc.is_empty() {
+                    leaf.to_string()
+                } else {
+                    input_desc.to_string()
+                },
+                mission_path: mission_path.clone(),
+                objective_name,
+                event_name: event_name.clone(),
             },
-            mission_path: mission_path.clone(),
-            objective_name,
-            event_name: event_name.clone(),
-        });
+        );
 
         // If this is a mission condition op (`SeqCond_Mission*` / `MissionCondition`), delegate to VM
         // `MissionConditions` service when installed.
@@ -2592,19 +2757,24 @@ impl KismetRuntime {
         let look_at = read(&vm.space, op, "LookAt")
             .and_then(|v| object_full_path_from_value(vm, &v))
             .or_else(|| self.resolve_first_object_var(vm, op, "LookAt").map(|a| object_full_path(vm, a)));
-        self.frame_ai_cmds.push(KismetAiCommand {
-            op_class: cls_path.to_string(),
-            op_name: object_leaf_name(&vm.space, op),
-            action: if input_desc.is_empty() {
-                leaf.to_string()
-            } else {
-                input_desc.to_string()
+        push_bounded_cmd(
+            &mut self.frame_ai_cmds,
+            &mut self.diagnostics,
+            "frame_ai_cmds_overflow",
+            KismetAiCommand {
+                op_class: cls_path.to_string(),
+                op_name: object_leaf_name(&vm.space, op),
+                action: if input_desc.is_empty() {
+                    leaf.to_string()
+                } else {
+                    input_desc.to_string()
+                },
+                targets,
+                destinations,
+                look_at,
+                behavior_class: None,
             },
-            targets,
-            destinations,
-            look_at,
-            behavior_class: None,
-        });
+        );
         self.fire_named_or_zero(vm, op, "Out");
     }
 
@@ -2617,17 +2787,22 @@ impl KismetRuntime {
         let population_def = read(&vm.space, op, "PopulationDef")
             .or_else(|| read(&vm.space, op, "PopulationDefinition"))
             .and_then(|v| object_full_path_from_value(vm, &v));
-        self.frame_population_cmds.push(KismetPopulationCommand {
-            op_class: cls_path.to_string(),
-            op_name: object_leaf_name(&vm.space, op),
-            action: if input_desc.is_empty() {
-                leaf.to_string()
-            } else {
-                input_desc.to_string()
+        push_bounded_cmd(
+            &mut self.frame_population_cmds,
+            &mut self.diagnostics,
+            "frame_population_cmds_overflow",
+            KismetPopulationCommand {
+                op_class: cls_path.to_string(),
+                op_name: object_leaf_name(&vm.space, op),
+                action: if input_desc.is_empty() {
+                    leaf.to_string()
+                } else {
+                    input_desc.to_string()
+                },
+                targets,
+                population_def,
             },
-            targets,
-            population_def,
-        });
+        );
         self.fire_named_or_zero(vm, op, "Out");
     }
 
@@ -2670,19 +2845,24 @@ impl KismetRuntime {
                 self.fire_mission_remote_event(vm, None, &ev_name, None);
             }
         }
-        self.frame_ai_cmds.push(KismetAiCommand {
-            op_class: cls_path.to_string(),
-            op_name: object_leaf_name(&vm.space, op),
-            action: if input_desc.is_empty() {
-                "ApplyBehavior".to_string()
-            } else {
-                input_desc.to_string()
+        push_bounded_cmd(
+            &mut self.frame_ai_cmds,
+            &mut self.diagnostics,
+            "frame_ai_cmds_overflow",
+            KismetAiCommand {
+                op_class: cls_path.to_string(),
+                op_name: object_leaf_name(&vm.space, op),
+                action: if input_desc.is_empty() {
+                    "ApplyBehavior".to_string()
+                } else {
+                    input_desc.to_string()
+                },
+                targets,
+                destinations: Vec::new(),
+                look_at: None,
+                behavior_class: first_behavior_cls,
             },
-            targets,
-            destinations: Vec::new(),
-            look_at: None,
-            behavior_class: first_behavior_cls,
-        });
+        );
         self.fire_named_or_zero(vm, op, "Out");
     }
 
@@ -2694,17 +2874,22 @@ impl KismetRuntime {
             .collect();
         let state = read_text_prop(&vm.space, op, "DoorState")
             .or_else(|| read_text_prop(&vm.space, op, "NewState"));
-        self.frame_door_cmds.push(KismetDoorCommand {
-            op_class: cls_path.to_string(),
-            op_name: object_leaf_name(&vm.space, op),
-            action: if input_desc.is_empty() {
-                "Door".to_string()
-            } else {
-                input_desc.to_string()
+        push_bounded_cmd(
+            &mut self.frame_door_cmds,
+            &mut self.diagnostics,
+            "frame_door_cmds_overflow",
+            KismetDoorCommand {
+                op_class: cls_path.to_string(),
+                op_name: object_leaf_name(&vm.space, op),
+                action: if input_desc.is_empty() {
+                    "Door".to_string()
+                } else {
+                    input_desc.to_string()
+                },
+                targets,
+                state,
             },
-            targets,
-            state,
-        });
+        );
         self.fire_named_or_zero(vm, op, "Out");
     }
 
@@ -3180,6 +3365,17 @@ fn read_f64_prop(space: &ObjectSpace, o: ObjRef, name: &str) -> Option<f64> {
     }
 }
 
+/// Reads a timer property (`FadeTime`, `Duration`, `ReTriggerDelay`) and sanitizes it via `sanitize_timer_sec`,
+/// preserving the distinction between an absent property (`None`) and a present non-finite value (`Some(0.0)`).
+fn read_timer_prop(space: &ObjectSpace, o: ObjRef, name: &str) -> Option<f64> {
+    match read(space, o, name)? {
+        Value::Float(f) => Some(sanitize_timer_sec(f64::from(f))),
+        Value::Int(i) => Some(sanitize_timer_sec(f64::from(i))),
+        Value::Byte(b) => Some(sanitize_timer_sec(f64::from(b))),
+        _ => None,
+    }
+}
+
 fn read_color_rgb_f32(space: &ObjectSpace, o: ObjRef, name: &str) -> Option<[f32; 3]> {
     let val = read(space, o, name)?;
     let r = field_byte(space, &val, "R")?;
@@ -3260,6 +3456,14 @@ fn input_activate_delay(space: &ObjectSpace, op: ObjRef, input_idx: i32) -> f64 
         .and_then(|i| links.get(i))
         .and_then(|link| field_f64(space, link, "ActivateDelay"))
         .unwrap_or(0.0)
+}
+
+fn output_desc_of(space: &ObjectSpace, op: ObjRef, idx: usize) -> Option<String> {
+    let Value::Array(outputs) = read(space, op, "OutputLinks")? else {
+        return None;
+    };
+    let out = outputs.get(idx)?;
+    Some(field_text(space, out, "LinkDesc").unwrap_or_default())
 }
 
 fn output_index_by_desc(space: &ObjectSpace, op: ObjRef, desc: &str) -> Option<usize> {

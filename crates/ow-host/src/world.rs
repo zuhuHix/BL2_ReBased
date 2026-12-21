@@ -2935,12 +2935,16 @@ pub fn build_installed_with_packages(
         for (k, &v) in &bindings.unresolved_classes {
             insert_capped_diag(&mut diag.unresolved_classes, k.clone(), v);
         }
-        *matinee_rt.borrow_mut() = matinee::MatineeRuntime::from_graph(&graph)
-            .with_live_play_diagnostics(true)
-            .with_kismet_driven(true);
+        *matinee_rt
+            .try_borrow_mut()
+            .map_err(|_| "MatineeRuntime already borrowed during map load".to_string())? =
+            matinee::MatineeRuntime::from_graph(&graph)
+                .with_live_play_diagnostics(true)
+                .with_kismet_driven(true);
         let root_seqs = world.game_sequences().to_vec();
         kismet_rt
-            .borrow_mut()
+            .try_borrow_mut()
+            .map_err(|_| "KismetRuntime already borrowed during map load".to_string())?
             .index_world_sequences(&mut world.vm, &root_seqs);
         let diag_rc = Rc::new(RefCell::new(diag));
         ow_world::world::enable_live_play_tick_policy(&mut world.vm).map_err(|e| e.to_string())?;

@@ -16,13 +16,16 @@ use ow_attr::AttributeSystem;
 use ow_core::{NotYet, ParityMode};
 use ow_defs::DefStore;
 use ow_defs::identity::IdentityPolicy;
-use ow_mission::kismet::MAX_KISMET_IMPULSES_PER_TICK;
+use ow_mission::dialog::read_ak_event_info;
+use ow_mission::kismet::{
+    KISMET_DIAG_OVERFLOW_KEY, KismetRuntimeDiagnostics, MAX_KISMET_DIAG_KEYS, MAX_KISMET_IMPULSES_PER_TICK,
+};
 use ow_object::heap::ObjectSpace;
 use ow_object::ids::{ClassId, ObjRef, PropAddr, StructId};
 use ow_object::layout::{PropKind, PropertyDecl};
 use ow_object::value::Value;
 use ow_package::store::PackageStore;
-use ow_vm::api::Vm;
+use ow_vm::api::{FunctionDecl, Vm};
 use ow_vm::error::VmError;
 use ow_world::world::{SequenceBringupEvent, World, notify_level_sequence_bringup};
 
@@ -31,10 +34,10 @@ use ow_host::nav::NavMap;
 use ow_host::play::world_sync::{GameplayStep, GameplayStepRequest, GameplayWorld};
 use ow_host::weapon::Gun;
 use ow_host::world::kismet_runtime::{
-    KismetRuntime, install_kismet_runtime, kismet_runtime_of, take_frame_outputs,
+    KismetRuntime, MAX_KISMET_TIMER_SEC, install_kismet_runtime, kismet_runtime_of, take_frame_outputs,
 };
 use ow_host::world::matinee::MatineeRuntime;
-use ow_host::world::{build_installed, play_balance};
+use ow_host::world::{build_installed, play_balance, register_host_off_packs};
 
 // ---------------------------------------------------------------------------------------------------------------
 // Synthetic Schema Helpers (Rule 9: invented values only)
@@ -677,10 +680,13 @@ fn synthetic_nested_subsequence_remote_event_delay_gate_switch_and_fade() {
     // Sub-sequence ops: SeqEvent_SequenceActivated("EnterSub") -> SetBool(true) -> CompareBool -> FinishSequence("SubDone")
     let sub_act = alloc_obj(&mut world.vm, t.seq_activated_cls, "SeqActivated_0", Some(sub_seq));
     let sub_set_bool = alloc_obj(&mut world.vm, t.set_bool_cls, "SetBool_0", Some(sub_seq));
+    let sub_set_ext = alloc_obj(&mut world.vm, t.set_int_cls, "SetExtInt_0", Some(sub_seq));
     let sub_cmp_bool = alloc_obj(&mut world.vm, t.compare_bool_cls, "CmpBool_0", Some(sub_seq));
     let sub_finish = alloc_obj(&mut world.vm, t.finish_seq_cls, "Finish_0", Some(sub_seq));
     let bool_var = alloc_obj(&mut world.vm, t.var_bool_cls, "Flag_Bool", Some(sub_seq));
+    let ext_var = alloc_obj(&mut world.vm, t.var_ext_cls, "ExtVar_0", Some(sub_seq));
     set_prop(&mut world.vm, bool_var, "bValue", Value::Int(0));
+    set_prop(&mut world.vm, ext_var, "VariableLabel", Value::Str("ExtInt".into()));
 
     set_prop(&mut world.vm, sub_act, "bEnabled", Value::Bool(true));
     set_prop(&mut world.vm, sub_act, "InputLabel", Value::Str("EnterSub".into()));
@@ -701,6 +707,20 @@ fn synthetic_nested_subsequence_remote_event_delay_gate_switch_and_fade() {
     set_prop(
         &mut world.vm,
         sub_set_bool,
+        "OutputLinks",
+        Value::array(vec![make_out_link(&t, "Out", &[(sub_set_ext, 0)])]),
+    );
+
+    set_prop(&mut world.vm, sub_set_ext, "DefaultValue", Value::Int(77));
+    set_prop(
+        &mut world.vm,
+        sub_set_ext,
+        "VariableLinks",
+        Value::array(vec![make_var_link(&t, "Target", &[ext_var])]),
+    );
+    set_prop(
+        &mut world.vm,
+        sub_set_ext,
         "OutputLinks",
         Value::array(vec![make_out_link(&t, "Out", &[(sub_cmp_bool, 0)])]),
     );
@@ -729,9 +749,11 @@ fn synthetic_nested_subsequence_remote_event_delay_gate_switch_and_fade() {
         Value::array(vec![
             Value::Object(Some(sub_act)),
             Value::Object(Some(sub_set_bool)),
+            Value::Object(Some(sub_set_ext)),
             Value::Object(Some(sub_cmp_bool)),
             Value::Object(Some(sub_finish)),
             Value::Object(Some(bool_var)),
+            Value::Object(Some(ext_var)),
         ]),
     );
 
@@ -804,11 +826,19 @@ fn synthetic_nested_subsequence_remote_event_delay_gate_switch_and_fade() {
         ]),
     );
 
+    let ext_target_int = alloc_obj(&mut world.vm, t.var_int_cls, "ExtTarget_Int", Some(main_seq));
+    set_prop(&mut world.vm, ext_target_int, "IntValue", Value::Int(0));
     set_prop(
         &mut world.vm,
         sub_seq,
         "InputLinks",
         Value::array(vec![make_in_link(&t, "EnterSub")]),
+    );
+    set_prop(
+        &mut world.vm,
+        sub_seq,
+        "VariableLinks",
+        Value::array(vec![make_var_link(&t, "ExtInt", &[ext_target_int])]),
     );
     set_prop(
         &mut world.vm,
@@ -826,8 +856,11 @@ fn synthetic_nested_subsequence_remote_event_delay_gate_switch_and_fade() {
     );
     let cmp_int = alloc_obj(&mut world.vm, t.compare_int_cls, "CmpInt_0", Some(main_seq));
     let act_rem = alloc_obj(&mut world.vm, t.activate_remote_cls, "ActRemote_0", Some(main_seq));
-    let ext_var = alloc_obj(&mut world.vm, t.var_ext_cls, "ExtVar_0", Some(sub_seq));
-    set_prop(&mut world.vm, ext_var, "VariableLabel", Value::Str("ExtInt".into()));
+    let ev_done_rem = alloc_obj(&mut world.vm, t.remote_ev_cls, "DoneRemoteEv_0", Some(main_seq));
+    let set_done_bool = alloc_obj(&mut world.vm, t.set_bool_cls, "SetDoneBool_0", Some(main_seq));
+    let done_bool_var = alloc_obj(&mut world.vm, t.var_bool_cls, "DoneBool_0", Some(main_seq));
+    set_prop(&mut world.vm, done_bool_var, "bValue", Value::Int(0));
+
     set_prop(&mut world.vm, cmp_int, "ValueB", Value::Int(42));
     set_prop(
         &mut world.vm,
@@ -843,6 +876,21 @@ fn synthetic_nested_subsequence_remote_event_delay_gate_switch_and_fade() {
     );
     let done_remote_name = world.vm.space.names.intern("SubSequenceComplete");
     set_prop(&mut world.vm, act_rem, "EventName", Value::Name(done_remote_name));
+    set_prop(&mut world.vm, ev_done_rem, "bEnabled", Value::Bool(true));
+    set_prop(&mut world.vm, ev_done_rem, "EventName", Value::Name(done_remote_name));
+    set_prop(
+        &mut world.vm,
+        ev_done_rem,
+        "OutputLinks",
+        Value::array(vec![make_out_link(&t, "Out", &[(set_done_bool, 0)])]),
+    );
+    set_prop(&mut world.vm, set_done_bool, "DefaultValue", Value::Bool(true));
+    set_prop(
+        &mut world.vm,
+        set_done_bool,
+        "VariableLinks",
+        Value::array(vec![make_var_link(&t, "Target", &[done_bool_var])]),
+    );
     set_prop(
         &mut world.vm,
         set_int_op,
@@ -879,10 +927,16 @@ fn synthetic_nested_subsequence_remote_event_delay_gate_switch_and_fade() {
             Value::Object(Some(gate_op)),
             Value::Object(Some(switch_op)),
             Value::Object(Some(ev_remote)),
+            Value::Object(Some(ev_done_rem)),
             Value::Object(Some(set_int_op)),
+            Value::Object(Some(cmp_int)),
+            Value::Object(Some(act_rem)),
+            Value::Object(Some(set_done_bool)),
             Value::Object(Some(fade_op)),
             Value::Object(Some(sub_seq)),
             Value::Object(Some(int_var)),
+            Value::Object(Some(ext_target_int)),
+            Value::Object(Some(done_bool_var)),
         ]),
     );
 
@@ -899,12 +953,15 @@ fn synthetic_nested_subsequence_remote_event_delay_gate_switch_and_fade() {
     assert_eq!(get_prop(&world.vm, bool_var, "bValue"), Value::Int(0));
     assert_eq!(get_prop(&world.vm, int_var, "IntValue"), Value::Int(0));
 
-    // Fire RemoteEvent("UnlockGate") -> opens Gate & enters it -> Switch[0] -> Sub_Sequence -> SetBool(true) -> Finish -> SetInt(42)!
+    // Fire RemoteEvent("UnlockGate") -> opens Gate & enters it -> Switch[0] -> Sub_Sequence -> SetBool(true) +
+    // SetExtInt(77 via SeqVar_External) -> Finish -> SetInt(42) -> CompareInt(42 == 42) -> ActivateRemoteEvent("SubSequenceComplete")!
     let fired = kismet.borrow_mut().fire_remote_event(&mut world.vm, "UnlockGate", None);
     assert_eq!(fired, 1);
     world.tick(0.02).unwrap();
     assert_eq!(get_prop(&world.vm, bool_var, "bValue"), Value::Int(1));
+    assert_eq!(get_prop(&world.vm, ext_target_int, "IntValue"), Value::Int(77));
     assert_eq!(get_prop(&world.vm, int_var, "IntValue"), Value::Int(42));
+    assert_eq!(get_prop(&world.vm, done_bool_var, "bValue"), Value::Int(1));
 
     // Second Gate impulse hits Switch[1] -> CameraFade! Step through GameplayWorld to verify GameplayStepReply carries fade!
     kismet.borrow_mut().activate_op(&mut world.vm, gate_op, 0);
@@ -1325,6 +1382,716 @@ fn synthetic_reference_mode_refuses_kismet_runtime_invariantly() {
         "ParityMode::Reference must refuse KismetRuntime::tick with NotYet, got {tick_err:?}"
     );
     assert!(kismet_runtime_of(&world.vm).is_none());
+}
+
+#[test]
+fn synthetic_delay_zero_cycle_remote_event_cycle_and_deferred_matinee_callback() {
+    let (mut world, t) = build_synthetic_world(ParityMode::Off);
+    attach_world_info(&mut world, &t);
+
+    let main_seq = alloc_obj(&mut world.vm, t.seq_cls, "Main_Sequence", None);
+
+    // 1. SeqAct_Delay(0.0) self-cycle must hit budget exactly once per tick without hanging.
+    let delay_cycle = alloc_obj(&mut world.vm, t.delay_cls, "DelayZeroCycle", Some(main_seq));
+    set_prop(&mut world.vm, delay_cycle, "Duration", Value::Float(0.0));
+    set_prop(
+        &mut world.vm,
+        delay_cycle,
+        "OutputLinks",
+        Value::array(vec![make_out_link(&t, "Finished", &[(delay_cycle, 0)])]),
+    );
+
+    // 2. Circular ActivateRemoteEvent <-> RemoteEvent cycle.
+    let loop_name = world.vm.space.names.intern("LoopEv");
+    let ev_loop = alloc_obj(&mut world.vm, t.remote_ev_cls, "Ev_Loop", Some(main_seq));
+    let act_loop = alloc_obj(&mut world.vm, t.activate_remote_cls, "Act_Loop", Some(main_seq));
+    set_prop(&mut world.vm, ev_loop, "bEnabled", Value::Bool(true));
+    set_prop(&mut world.vm, ev_loop, "EventName", Value::Name(loop_name));
+    set_prop(&mut world.vm, act_loop, "EventName", Value::Name(loop_name));
+    set_prop(
+        &mut world.vm,
+        ev_loop,
+        "OutputLinks",
+        Value::array(vec![make_out_link(&t, "Out", &[(act_loop, 0)])]),
+    );
+
+    // 3. Matinee op whose InterpTrackEvent fires on a budget-exhausted tick must be deferred to the next tick (never dropped!).
+    let deferred_var = alloc_obj(&mut world.vm, t.var_bool_cls, "DeferredCb_Bool", Some(main_seq));
+    set_prop(&mut world.vm, deferred_var, "bValue", Value::Int(0));
+    let set_deferred = alloc_obj(&mut world.vm, t.set_bool_cls, "SetDeferred", Some(main_seq));
+    set_prop(&mut world.vm, set_deferred, "DefaultValue", Value::Bool(true));
+    set_prop(
+        &mut world.vm,
+        set_deferred,
+        "VariableLinks",
+        Value::array(vec![make_var_link(&t, "Target", &[deferred_var])]),
+    );
+
+    let cue_name = world.vm.space.names.intern("DeferredCue");
+    let ev_track = alloc_obj(&mut world.vm, t.interp_track_event_cls, "EvTrack_Def", None);
+    set_prop(&mut world.vm, ev_track, "bFireEventsWhenForwards", Value::Bool(true));
+    let key = Value::structure(t.event_key_ty, vec![Value::Float(0.05), Value::Name(cue_name)]);
+    set_prop(&mut world.vm, ev_track, "EventTrack", Value::array(vec![key]));
+    let grp_name = world.vm.space.names.intern("DirDef");
+    let interp_grp = alloc_obj(&mut world.vm, t.interp_group_cls, "Grp_Def", None);
+    set_prop(&mut world.vm, interp_grp, "GroupName", Value::Name(grp_name));
+    set_prop(
+        &mut world.vm,
+        interp_grp,
+        "InterpTracks",
+        Value::array(vec![Value::Object(Some(ev_track))]),
+    );
+    let interp_data = alloc_obj(&mut world.vm, t.interp_data_cls, "Data_Def", None);
+    set_prop(&mut world.vm, interp_data, "InterpLength", Value::Float(0.20));
+    set_prop(
+        &mut world.vm,
+        interp_data,
+        "InterpGroups",
+        Value::array(vec![Value::Object(Some(interp_grp))]),
+    );
+    let matinee_op = alloc_obj(&mut world.vm, t.interp_cls, "Interp_Def", Some(main_seq));
+    set_prop(&mut world.vm, matinee_op, "PlayRate", Value::Float(1.0));
+    set_prop(
+        &mut world.vm,
+        matinee_op,
+        "VariableLinks",
+        Value::array(vec![make_var_link(&t, "Data", &[interp_data])]),
+    );
+    set_prop(
+        &mut world.vm,
+        matinee_op,
+        "OutputLinks",
+        Value::array(vec![
+            make_out_link(&t, "Completed", &[]),
+            make_out_link(&t, "Reversed", &[]),
+            make_out_link(&t, "DeferredCue", &[(set_deferred, 0)]),
+        ]),
+    );
+
+    set_prop(
+        &mut world.vm,
+        main_seq,
+        "SequenceObjects",
+        Value::array(vec![
+            Value::Object(Some(delay_cycle)),
+            Value::Object(Some(ev_loop)),
+            Value::Object(Some(act_loop)),
+            Value::Object(Some(matinee_op)),
+            Value::Object(Some(set_deferred)),
+            Value::Object(Some(deferred_var)),
+        ]),
+    );
+    world.record_game_sequences([main_seq]).unwrap();
+
+    let matinee = Rc::new(RefCell::new(MatineeRuntime::default().with_kismet_driven(true)));
+    let kismet = Rc::new(RefCell::new(KismetRuntime::new(matinee, None)));
+    install_kismet_runtime(&mut world, Rc::clone(&kismet)).unwrap();
+
+    // Start Matinee first (at t=0.01s, before key at 0.05s).
+    kismet.borrow_mut().activate_op(&mut world.vm, matinee_op, 0);
+    world.tick(0.01).unwrap();
+    assert_eq!(get_prop(&world.vm, deferred_var, "bValue"), Value::Int(0));
+
+    // On this tick: trigger Delay(0) cycle (exhausts budget) WHILE Matinee crosses t=0.05s!
+    kismet.borrow_mut().activate_op(&mut world.vm, delay_cycle, 0);
+    world.tick(0.06).unwrap();
+    let d1 = kismet.borrow().diagnostics().clone();
+    assert_eq!(d1.budget_exceeded_ticks, 1, "budget_exceeded_ticks must increment at most once per tick");
+    assert_eq!(get_prop(&world.vm, deferred_var, "bValue"), Value::Int(0), "deferred callback runs on next tick");
+
+    // Next tick drains the deferred Matinee callback cleanly!
+    world.tick(0.01).unwrap();
+    assert_eq!(get_prop(&world.vm, deferred_var, "bValue"), Value::Int(1), "deferred Matinee callback must NOT be dropped");
+
+    // Trigger circular RemoteEvent cycle -> hits budget once more cleanly.
+    kismet.borrow_mut().fire_remote_event(&mut world.vm, "LoopEv", None);
+    world.tick(0.01).unwrap();
+    let d2 = kismet.borrow().diagnostics().clone();
+    assert_eq!(d2.budget_exceeded_ticks, 2);
+}
+
+#[test]
+fn synthetic_matinee_reverse_stop_pause_via_kismet() {
+    let (mut world, t) = build_synthetic_world(ParityMode::Off);
+    attach_world_info(&mut world, &t);
+
+    let main_seq = alloc_obj(&mut world.vm, t.seq_cls, "Main_Sequence", None);
+    let rev_var = alloc_obj(&mut world.vm, t.var_bool_cls, "Reversed_Bool", Some(main_seq));
+    let comp_var = alloc_obj(&mut world.vm, t.var_bool_cls, "Completed_Bool", Some(main_seq));
+    set_prop(&mut world.vm, rev_var, "bValue", Value::Int(0));
+    set_prop(&mut world.vm, comp_var, "bValue", Value::Int(0));
+
+    let set_rev = alloc_obj(&mut world.vm, t.set_bool_cls, "SetRev", Some(main_seq));
+    let set_comp = alloc_obj(&mut world.vm, t.set_bool_cls, "SetComp", Some(main_seq));
+    for (op, var) in [(set_rev, rev_var), (set_comp, comp_var)] {
+        set_prop(&mut world.vm, op, "DefaultValue", Value::Bool(true));
+        set_prop(
+            &mut world.vm,
+            op,
+            "VariableLinks",
+            Value::array(vec![make_var_link(&t, "Target", &[var])]),
+        );
+    }
+
+    let interp_data = alloc_obj(&mut world.vm, t.interp_data_cls, "Data_RSP", None);
+    set_prop(&mut world.vm, interp_data, "InterpLength", Value::Float(1.0));
+    let matinee_op = alloc_obj(&mut world.vm, t.interp_cls, "Interp_RSP", Some(main_seq));
+    set_prop(&mut world.vm, matinee_op, "PlayRate", Value::Float(1.0));
+    set_prop(
+        &mut world.vm,
+        matinee_op,
+        "VariableLinks",
+        Value::array(vec![make_var_link(&t, "Data", &[interp_data])]),
+    );
+    set_prop(
+        &mut world.vm,
+        matinee_op,
+        "OutputLinks",
+        Value::array(vec![
+            make_out_link(&t, "Completed", &[(set_comp, 0)]),
+            make_out_link(&t, "Reversed", &[(set_rev, 0)]),
+        ]),
+    );
+    set_prop(
+        &mut world.vm,
+        main_seq,
+        "SequenceObjects",
+        Value::array(vec![
+            Value::Object(Some(matinee_op)),
+            Value::Object(Some(set_rev)),
+            Value::Object(Some(set_comp)),
+            Value::Object(Some(rev_var)),
+            Value::Object(Some(comp_var)),
+        ]),
+    );
+    world.record_game_sequences([main_seq]).unwrap();
+
+    let matinee = Rc::new(RefCell::new(MatineeRuntime::default().with_kismet_driven(true)));
+    let kismet = Rc::new(RefCell::new(KismetRuntime::new(Rc::clone(&matinee), None)));
+    install_kismet_runtime(&mut world, Rc::clone(&kismet)).unwrap();
+
+    // Play (input 0) for 0.30s -> position ~0.30.
+    kismet.borrow_mut().activate_op(&mut world.vm, matinee_op, 0);
+    world.tick(0.30).unwrap();
+    let pos_before_pause = matinee.borrow().op_state(matinee_op).unwrap().position;
+    assert!((pos_before_pause - 0.30).abs() < 1e-3, "pos={pos_before_pause}");
+
+    // Pause (input 3) -> position must freeze while paused!
+    kismet.borrow_mut().activate_op(&mut world.vm, matinee_op, 3);
+    world.tick(0.25).unwrap();
+    let pos_after_pause = matinee.borrow().op_state(matinee_op).unwrap().position;
+    assert!((pos_after_pause - pos_before_pause).abs() < 1e-3, "paused pos drifted: {pos_after_pause}");
+
+    // Reverse (input 1) -> plays backward to 0.0 and fires Reversed!
+    kismet.borrow_mut().activate_op(&mut world.vm, matinee_op, 1);
+    world.tick(0.40).unwrap();
+    world.tick(0.05).unwrap();
+    assert_eq!(get_prop(&world.vm, rev_var, "bValue"), Value::Int(1), "Reversed must fire at 0.0");
+    assert_eq!(get_prop(&world.vm, comp_var, "bValue"), Value::Int(0));
+
+    // Play again to 0.40s, then Stop (input 2) mid-track -> neither Completed nor Reversed fires!
+    set_prop(&mut world.vm, rev_var, "bValue", Value::Int(0));
+    kismet.borrow_mut().activate_op(&mut world.vm, matinee_op, 0);
+    world.tick(0.40).unwrap();
+    kismet.borrow_mut().activate_op(&mut world.vm, matinee_op, 2);
+    world.tick(0.10).unwrap();
+    world.tick(0.10).unwrap();
+    assert!(!matinee.borrow().op_state(matinee_op).unwrap().active);
+    assert_eq!(get_prop(&world.vm, comp_var, "bValue"), Value::Int(0), "Stop mid-track must not fire Completed");
+    assert_eq!(get_prop(&world.vm, rev_var, "bValue"), Value::Int(0), "Stop mid-track must not fire Reversed");
+}
+
+#[test]
+fn synthetic_dialog_group_cycle_guard_and_once_per_session_arbitration() {
+    let (mut world, t) = build_synthetic_world(ParityMode::Off);
+    attach_world_info(&mut world, &t);
+
+    let main_seq = alloc_obj(&mut world.vm, t.seq_cls, "Main_Sequence", None);
+
+    // 1. Cyclic ParentGroup (group_a <-> group_b) with no matching tag -> must terminate cleanly with 0 dialogs.
+    let group_a = alloc_obj(&mut world.vm, t.dialog_group_cls, "CyclicGroup_A", None);
+    let group_b = alloc_obj(&mut world.vm, t.dialog_group_cls, "CyclicGroup_B", None);
+    set_prop(&mut world.vm, group_a, "ParentGroup", Value::Object(Some(group_b)));
+    set_prop(&mut world.vm, group_b, "ParentGroup", Value::Object(Some(group_a)));
+
+    let missing_tag = alloc_obj(&mut world.vm, t.dialog_tag_cls, "Tag_Missing", None);
+    let cyc_op = alloc_obj(&mut world.vm, t.trigger_dialog_cls, "TriggerCyclic", Some(main_seq));
+    set_prop(&mut world.vm, cyc_op, "Group", Value::Object(Some(group_a)));
+    set_prop(&mut world.vm, cyc_op, "EventTag", Value::Object(Some(missing_tag)));
+
+    // 2. bOncePerSession dialog inside a genuine synthetic package (so `DialogSystem::trigger_group_event` runs
+    //    directly instead of falling back to the runtime-object walker!):
+    //    - Cooked `MaxDuration = 0.25s` is honored by `set_timed_line_player` (Finished fires after 0.30s, well
+    //      before `DEFAULT_KISMET_DIALOG_DURATION_SEC = 1.5s`).
+    //    - Second trigger is suppressed by `DialogSystem`'s `bOncePerSession` arbitration and MUST NOT fall through
+    //      to `walk_dialog_group_for_command`.
+    use ow_package::testkit::reflect::{toy_array_of, toy_struct};
+    use ow_package::testkit::script::ScriptToy;
+    use ow_package::testkit::{Export, ints};
+
+    let mut st = ScriptToy::with_imports(&[
+        "Class",
+        "Function",
+        "ScriptStruct",
+        "Enum",
+        "IntProperty",
+        "FloatProperty",
+        "BoolProperty",
+        "StrProperty",
+        "NameProperty",
+        "ObjectProperty",
+        "ArrayProperty",
+        "StructProperty",
+    ]);
+    let s_obj = st.class("Object", 0);
+    let s_ev_data = toy_struct(&mut st, s_obj, "DialogEventData", None);
+    st.prop("Object", s_ev_data, "Tag", 0, s_obj);
+    st.prop("Bool", s_ev_data, "bEnabled", 0, 0);
+    st.prop("Object", s_ev_data, "OutputAction", 0, s_obj);
+    let s_talk_entry = toy_struct(&mut st, s_obj, "TalkEntry", None);
+    st.prop("Object", s_talk_entry, "NameTag", 0, s_obj);
+    st.prop("Object", s_talk_entry, "TalkAkEvent", 0, s_obj);
+    let s_out_link = toy_struct(&mut st, s_obj, "OutLink", None);
+    toy_array_of(&mut st, s_out_link, "Links", "Object", s_obj);
+    let s_tag_cls = st.class("GearboxDialogEventTag", s_obj);
+    st.prop("Object", s_tag_cls, "Priority", 0, s_obj);
+    st.prop("Object", s_tag_cls, "ParentTag", 0, s_tag_cls);
+    for b in [
+        "bIsEchoEvent",
+        "bDoesNotOverrideSamePriority",
+        "bGroupEvent",
+        "bSoundEffect",
+        "bOncePerSession",
+        "bMultiplayerOnly",
+    ] {
+        st.prop("Bool", s_tag_cls, b, 0, 0);
+    }
+    let s_group_cls = st.class("GearboxDialogGroup", s_obj);
+    toy_array_of(&mut st, s_group_cls, "DialogEvents", "Struct", s_ev_data);
+    st.prop("Object", s_group_cls, "ParentGroup", 0, s_group_cls);
+    let s_act_cls = st.class("GearboxDialogAct", s_obj);
+    toy_array_of(&mut st, s_act_cls, "OutputLinks", "Struct", s_out_link);
+    let s_talk_cls = st.class("GearboxDialogAct_Talk", s_act_cls);
+    st.prop("Bool", s_talk_cls, "bEnableNoMatch", 0, 0);
+    st.prop("Object", s_talk_cls, "TalkerVariable", 0, s_obj);
+    st.prop("Float", s_talk_cls, "OutputDelay", 0, 0);
+    st.prop("Bool", s_talk_cls, "bInstigatorTalker", 0, 0);
+    toy_array_of(&mut st, s_talk_cls, "TalkData", "Struct", s_talk_entry);
+    let s_ak_cls = st.class("AkEvent", s_obj);
+    st.prop("Int", s_ak_cls, "ShortId", 0, 0);
+    st.prop("Str", s_ak_cls, "WwiseName", 0, 0);
+    st.prop("Float", s_ak_cls, "MaxDuration", 0, 0);
+
+    let add_exp = |st: &mut ScriptToy, cls: i32, name: &str, tags: &[Vec<u8>]| -> i32 {
+        let mut payload = ints(&[0]);
+        for tag in tags {
+            payload.extend_from_slice(tag);
+        }
+        payload.extend_from_slice(&st.none);
+        st.p.add_export_with(Export::new(cls, name, payload))
+    };
+    let elem = |st: &ScriptToy, tags: &[Vec<u8>]| -> Vec<u8> {
+        let mut body = Vec::new();
+        for tag in tags {
+            body.extend_from_slice(tag);
+        }
+        body.extend_from_slice(&st.none);
+        body
+    };
+
+    let s_name_id = add_exp(&mut st, s_obj, "Name_Once", &[]);
+    let s_ak_tags = vec![
+        st.p.int_tag("ShortId", 0x00AA_BBCC),
+        st.p.str_tag("WwiseName", "Play_Once_Line"),
+        st.p.float_tag("MaxDuration", 0.25),
+    ];
+    let s_ak_id = add_exp(&mut st, s_ak_cls, "Ak_OnceLine", &s_ak_tags);
+    let s_tag_tags = vec![
+        st.p.bool_tag("bIsEchoEvent", true),
+        st.p.bool_tag("bOncePerSession", true),
+    ];
+    let s_tag_id = add_exp(&mut st, s_tag_cls, "Tag_Once", &s_tag_tags);
+    let td_tags = vec![
+        st.p.object_tag("NameTag", s_name_id),
+        st.p.object_tag("TalkAkEvent", s_ak_id),
+    ];
+    let td_body = elem(&st, &td_tags);
+    let td_arr = st.p.array_tag("TalkData", 1, &td_body);
+    let s_talk_id = add_exp(&mut st, s_talk_cls, "Talk_Once", &[td_arr]);
+    let de_tags = vec![
+        st.p.object_tag("Tag", s_tag_id),
+        st.p.bool_tag("bEnabled", true),
+        st.p.object_tag("OutputAction", s_talk_id),
+    ];
+    let de_body = elem(&st, &de_tags);
+    let de_arr = st.p.array_tag("DialogEvents", 1, &de_body);
+    let s_group_id = add_exp(&mut st, s_group_cls, "Group_Once", &[de_arr]);
+    let pkg_bytes = st.build();
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "ow-kismet-dialog-arb-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let defs = DefStore::from_synthetic(
+        &tmp_dir,
+        &[("SynthDialogArb.upk", &pkg_bytes)],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut pkg_vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let pkg_id = {
+        let (code, store) = pkg_vm.defs.code_mut();
+        code.package(store, "SynthDialogArb").unwrap()
+    };
+    let group_once = pkg_vm
+        .defs
+        .resolve_ref(&mut pkg_vm.space, pkg_id, s_group_id)
+        .unwrap()
+        .unwrap();
+    let tag_once = pkg_vm
+        .defs
+        .resolve_ref(&mut pkg_vm.space, pkg_id, s_tag_id)
+        .unwrap()
+        .unwrap();
+    let name_once = pkg_vm
+        .defs
+        .resolve_ref(&mut pkg_vm.space, pkg_id, s_name_id)
+        .unwrap()
+        .unwrap();
+
+    // Minimal Kismet classes on `pkg_vm` for the trigger op + Finished flag.
+    let obj_cls2 = pkg_vm.space.classes.by_path("SynthDialogArb.Object").unwrap();
+    let out_target_ty2 = define_struct(
+        &mut pkg_vm.space,
+        "Engine.SequenceOp.SeqOpOutputInputLink",
+        &[
+            ("LinkedOp", PropKind::Object { class: obj_cls2 }),
+            ("InputLinkIdx", PropKind::Int),
+        ],
+    );
+    let out_link_ty2 = define_struct(
+        &mut pkg_vm.space,
+        "Engine.SequenceOp.SeqOpOutputLink",
+        &[
+            ("LinkDesc", PropKind::Str),
+            ("Links", PropKind::Array(Box::new(PropKind::Struct(out_target_ty2)))),
+            ("bDisabled", PropKind::Bool),
+            ("ActivateDelay", PropKind::Float),
+        ],
+    );
+    let var_link_ty2 = define_struct(
+        &mut pkg_vm.space,
+        "Engine.SequenceOp.SeqVarLink",
+        &[
+            ("LinkDesc", PropKind::Str),
+            ("LinkedVariables", PropKind::Array(Box::new(PropKind::Object { class: obj_cls2 }))),
+        ],
+    );
+    let seq_op_cls2 = define_class(
+        &mut pkg_vm.space,
+        "Engine.SequenceOp",
+        Some(obj_cls2),
+        &[
+            ("OutputLinks", PropKind::Array(Box::new(PropKind::Struct(out_link_ty2)))),
+            ("VariableLinks", PropKind::Array(Box::new(PropKind::Struct(var_link_ty2)))),
+        ],
+    );
+    let seq_cls2 = define_class(
+        &mut pkg_vm.space,
+        "Engine.Sequence",
+        Some(seq_op_cls2),
+        &[("SequenceObjects", PropKind::Array(Box::new(PropKind::Object { class: obj_cls2 })))],
+    );
+    let var_bool_cls2 = define_class(
+        &mut pkg_vm.space,
+        "Engine.SeqVar_Bool",
+        Some(obj_cls2),
+        &[("bValue", PropKind::Int)],
+    );
+    let set_bool_cls2 = define_class(
+        &mut pkg_vm.space,
+        "Engine.SeqAct_SetBool",
+        Some(seq_op_cls2),
+        &[("DefaultValue", PropKind::Bool)],
+    );
+    let trig_cls2 = define_class(
+        &mut pkg_vm.space,
+        "GearboxFramework.GearboxSeqAct_TriggerDialog",
+        Some(seq_op_cls2),
+        &[
+            ("Group", PropKind::Object { class: obj_cls2 }),
+            ("EventTag", PropKind::Object { class: obj_cls2 }),
+            ("NameTag", PropKind::Object { class: obj_cls2 }),
+        ],
+    );
+    let main_seq2 = alloc_obj(&mut pkg_vm, seq_cls2, "Main_Sequence", None);
+    let fin_var = alloc_obj(&mut pkg_vm, var_bool_cls2, "FinFlag", Some(main_seq2));
+    set_prop(&mut pkg_vm, fin_var, "bValue", Value::Int(0));
+    let set_fin = alloc_obj(&mut pkg_vm, set_bool_cls2, "SetFin", Some(main_seq2));
+    set_prop(&mut pkg_vm, set_fin, "DefaultValue", Value::Bool(true));
+    let var_link_val = Value::structure(
+        var_link_ty2,
+        vec![Value::Str("Target".into()), Value::array(vec![Value::Object(Some(fin_var))])],
+    );
+    set_prop(&mut pkg_vm, set_fin, "VariableLinks", Value::array(vec![var_link_val]));
+
+    let once_op = alloc_obj(&mut pkg_vm, trig_cls2, "TriggerOnce", Some(main_seq2));
+    set_prop(&mut pkg_vm, once_op, "Group", Value::Object(Some(group_once)));
+    set_prop(&mut pkg_vm, once_op, "EventTag", Value::Object(Some(tag_once)));
+    set_prop(&mut pkg_vm, once_op, "NameTag", Value::Object(Some(name_once)));
+    let out_link_empty = Value::structure(
+        out_link_ty2,
+        vec![Value::Str("Out".into()), Value::array(vec![]), Value::Bool(false), Value::Float(0.0)],
+    );
+    let fin_target = Value::structure(
+        out_target_ty2,
+        vec![Value::Object(Some(set_fin)), Value::Int(0)],
+    );
+    let out_link_fin = Value::structure(
+        out_link_ty2,
+        vec![
+            Value::Str("Finished".into()),
+            Value::array(vec![fin_target]),
+            Value::Bool(false),
+            Value::Float(0.0),
+        ],
+    );
+    set_prop(
+        &mut pkg_vm,
+        once_op,
+        "OutputLinks",
+        Value::array(vec![out_link_empty, out_link_fin]),
+    );
+    set_prop(
+        &mut pkg_vm,
+        main_seq2,
+        "SequenceObjects",
+        Value::array(vec![
+            Value::Object(Some(once_op)),
+            Value::Object(Some(set_fin)),
+            Value::Object(Some(fin_var)),
+        ]),
+    );
+
+    set_prop(
+        &mut world.vm,
+        main_seq,
+        "SequenceObjects",
+        Value::array(vec![Value::Object(Some(cyc_op))]),
+    );
+    world.record_game_sequences([main_seq]).unwrap();
+
+    let matinee = Rc::new(RefCell::new(MatineeRuntime::default().with_kismet_driven(true)));
+    let kismet = Rc::new(RefCell::new(KismetRuntime::new(matinee, None)));
+    install_kismet_runtime(&mut world, Rc::clone(&kismet)).unwrap();
+
+    // Cyclic group terminates cleanly with 0 dialogs.
+    kismet.borrow_mut().activate_op(&mut world.vm, cyc_op, 0);
+    world.tick(0.016).unwrap();
+    assert!(take_frame_outputs(&world.vm).dialogs.is_empty());
+
+    // Now test DialogSystem arbitration + MaxDuration=0.25s + bOncePerSession suppression on `pkg_vm`.
+    let matinee2 = Rc::new(RefCell::new(MatineeRuntime::default().with_kismet_driven(true)));
+    let kismet2 = Rc::new(RefCell::new(KismetRuntime::new(matinee2, Some(pkg_id))));
+    kismet2.borrow_mut().index_world_sequences(&mut pkg_vm, &[main_seq2]);
+
+    // First bOncePerSession trigger emits 1 line with exact ShortId via DialogSystem.
+    kismet2.borrow_mut().activate_op(&mut pkg_vm, once_op, 0);
+    kismet2.borrow_mut().tick(&mut pkg_vm, 0.05).unwrap();
+    let out1 = kismet2.borrow_mut().take_frame_outputs();
+    assert_eq!(out1.dialogs.len(), 1);
+    assert_eq!(out1.dialogs[0].ak_event_id, Some(0x00AA_BBCC));
+    assert_eq!(out1.dialogs[0].event_name, "Ak_OnceLine");
+    assert_eq!(
+        get_prop(&pkg_vm, fin_var, "bValue"),
+        Value::Int(0),
+        "line is still active at t=0.05s (< MaxDuration 0.25s)"
+    );
+
+    // Advance past MaxDuration (0.25s) — well below DEFAULT_KISMET_DIALOG_DURATION_SEC (1.5s) — Finished fires!
+    kismet2.borrow_mut().tick(&mut pkg_vm, 0.25).unwrap();
+    let _ = kismet2.borrow_mut().take_frame_outputs();
+    assert_eq!(
+        get_prop(&pkg_vm, fin_var, "bValue"),
+        Value::Int(1),
+        "set_timed_line_player must honor AkEventInfo.duration_sec (0.25s) and fire Finished"
+    );
+
+    // Re-trigger -> suppressed by DialogSystem bOncePerSession arbitration (must NOT fall back to walker!).
+    kismet2.borrow_mut().activate_op(&mut pkg_vm, once_op, 0);
+    kismet2.borrow_mut().tick(&mut pkg_vm, 0.05).unwrap();
+    let out2 = kismet2.borrow_mut().take_frame_outputs();
+    assert!(
+        out2.dialogs.is_empty(),
+        "bOncePerSession suppression must NOT fall back to dialog group walker, got {:?}",
+        out2.dialogs
+    );
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn synthetic_non_finite_dt_fade_time_and_level_unloaded_guard() {
+    let (mut world, t) = build_synthetic_world(ParityMode::Off);
+    attach_world_info(&mut world, &t);
+
+    let main_seq = alloc_obj(&mut world.vm, t.seq_cls, "Main_Sequence", None);
+
+    // 1. SeqEvent_LevelLoaded whose OutputLinks[0] is "Level Unloaded" MUST NOT fire on level load!
+    let unloaded_var = alloc_obj(&mut world.vm, t.var_bool_cls, "UnloadedFired", Some(main_seq));
+    set_prop(&mut world.vm, unloaded_var, "bValue", Value::Int(0));
+    let set_unloaded = alloc_obj(&mut world.vm, t.set_bool_cls, "SetUnloaded", Some(main_seq));
+    set_prop(&mut world.vm, set_unloaded, "DefaultValue", Value::Bool(true));
+    set_prop(
+        &mut world.vm,
+        set_unloaded,
+        "VariableLinks",
+        Value::array(vec![make_var_link(&t, "Target", &[unloaded_var])]),
+    );
+    let ev_loaded = alloc_obj(&mut world.vm, t.level_loaded_cls, "LevelLoaded_UnloadedOnly", Some(main_seq));
+    set_prop(&mut world.vm, ev_loaded, "bEnabled", Value::Bool(true));
+    set_prop(
+        &mut world.vm,
+        ev_loaded,
+        "OutputLinks",
+        Value::array(vec![make_out_link(&t, "Level Unloaded", &[(set_unloaded, 0)])]),
+    );
+
+    // 2. SeqAct_CameraFade with FadeTime = f32::INFINITY and f32::MAX must clamp cleanly (never INFINITY).
+    let fade_inf = alloc_obj(&mut world.vm, t.camera_fade_cls, "FadeInf", Some(main_seq));
+    set_prop(&mut world.vm, fade_inf, "FadeOpacity", Value::Float(1.0));
+    set_prop(&mut world.vm, fade_inf, "FadeTime", Value::Float(f32::INFINITY));
+    set_prop(&mut world.vm, fade_inf, "bPersistFade", Value::Bool(true));
+
+    let fade_max = alloc_obj(&mut world.vm, t.camera_fade_cls, "FadeMax", Some(main_seq));
+    set_prop(&mut world.vm, fade_max, "FadeOpacity", Value::Float(1.0));
+    set_prop(&mut world.vm, fade_max, "FadeTime", Value::Float(f32::MAX));
+    set_prop(&mut world.vm, fade_max, "bPersistFade", Value::Bool(true));
+
+    set_prop(
+        &mut world.vm,
+        main_seq,
+        "SequenceObjects",
+        Value::array(vec![
+            Value::Object(Some(ev_loaded)),
+            Value::Object(Some(set_unloaded)),
+            Value::Object(Some(unloaded_var)),
+            Value::Object(Some(fade_inf)),
+            Value::Object(Some(fade_max)),
+        ]),
+    );
+    world.record_game_sequences([main_seq]).unwrap();
+
+    let matinee = Rc::new(RefCell::new(MatineeRuntime::default().with_kismet_driven(true)));
+    let kismet = Rc::new(RefCell::new(KismetRuntime::new(matinee, None)));
+    install_kismet_runtime(&mut world, Rc::clone(&kismet)).unwrap();
+
+    // Non-finite and negative dt must be rejected cleanly without mutating clock.
+    assert!(matches!(kismet.borrow_mut().tick(&mut world.vm, f32::NAN), Err(VmError::Script { .. })));
+    assert!(matches!(kismet.borrow_mut().tick(&mut world.vm, f32::INFINITY), Err(VmError::Script { .. })));
+    assert!(matches!(kismet.borrow_mut().tick(&mut world.vm, -0.05), Err(VmError::Script { .. })));
+    assert_eq!(kismet.borrow().now(), 0.0);
+
+    // fire_level_loaded must NOT fire "Level Unloaded" at index 0.
+    kismet.borrow_mut().index_world_sequences(&mut world.vm, &[main_seq]);
+    assert_eq!(kismet.borrow_mut().fire_level_loaded(&mut world.vm, true, true), 0);
+    world.tick(0.016).unwrap();
+    assert_eq!(get_prop(&world.vm, unloaded_var, "bValue"), Value::Int(0));
+
+    // FadeTime = INFINITY clamps to 0.0 (instant fade) and stays finite.
+    kismet.borrow_mut().activate_op(&mut world.vm, fade_inf, 0);
+    world.tick(0.016).unwrap();
+    let f1 = kismet.borrow().active_camera_fade().cloned().unwrap();
+    assert!(f1.duration_sec.is_finite() && f1.alpha.is_finite() && f1.duration_sec == 0.0);
+
+    // FadeTime = f32::MAX clamps to MAX_KISMET_TIMER_SEC (never INFINITY).
+    kismet.borrow_mut().activate_op(&mut world.vm, fade_max, 0);
+    world.tick(0.016).unwrap();
+    let f2 = kismet.borrow().active_camera_fade().cloned().unwrap();
+    assert!(f2.duration_sec.is_finite() && f2.duration_sec <= MAX_KISMET_TIMER_SEC as f32);
+}
+
+#[test]
+fn synthetic_diag_keys_overflow_and_reference_mode_guards() {
+    // 1. KismetRuntimeDiagnostics caps distinct keys at MAX_KISMET_DIAG_KEYS and rolls excess into KISMET_DIAG_OVERFLOW_KEY.
+    let mut diag = KismetRuntimeDiagnostics::default();
+    for i in 0..(MAX_KISMET_DIAG_KEYS + 15) {
+        diag.record_op(&format!("Synth.Op_{i}"));
+    }
+    assert_eq!(diag.op_class_counts.len(), MAX_KISMET_DIAG_KEYS);
+    assert_eq!(
+        diag.op_class_counts.get(KISMET_DIAG_OVERFLOW_KEY).copied(),
+        Some(16),
+        "excess keys past MAX_KISMET_DIAG_KEYS-1 must roll into overflow bucket"
+    );
+
+    // 2. ParityMode::Reference: read_ak_event_info returns None, and register_host_off_packs binds neither
+    //    SkeletalMeshComponent.Blink nor WillowLeviathanService.IsLeviathanEnabled; even if invoked in Reference,
+    //    they refuse with NotYet.
+    let (mut ref_world, t) = build_synthetic_world(ParityMode::Reference);
+    let ak_ev = alloc_obj(&mut ref_world.vm, t.ak_event_cls, "Ak_Ref", None);
+    set_prop(&mut ref_world.vm, ak_ev, "ShortId", Value::Int(0x7777));
+    assert!(
+        read_ak_event_info(&mut ref_world.vm, &Value::Object(Some(ak_ev))).is_none(),
+        "read_ak_event_info must return None in ParityMode::Reference"
+    );
+    register_host_off_packs(&mut ref_world.vm).unwrap();
+    assert!(!ref_world.vm.is_bound_in("Engine", "SkeletalMeshComponent.Blink(float,float)"));
+    assert!(!ref_world.vm.is_bound_in("WillowGame", "WillowLeviathanService.IsLeviathanEnabled()"));
+
+    // Register in Off, then switch parity to Reference to verify the native closures themselves refuse Reference!
+    let (mut off_world, _) = build_synthetic_world(ParityMode::Off);
+    let obj_cls = off_world.vm.space.classes.by_path("Core.Object").unwrap();
+    let skel_cls = define_class(&mut off_world.vm.space, "Engine.SkeletalMeshComponent", Some(obj_cls), &[]);
+    let lev_cls = define_class(&mut off_world.vm.space, "WillowGame.WillowLeviathanService", Some(obj_cls), &[]);
+    let p_dur = PropertyDecl::new(off_world.vm.space.names.intern("Duration"), PropKind::Float);
+    let p_close = PropertyDecl::new(off_world.vm.space.names.intern("CloseTime"), PropKind::Float);
+    let f_blink = off_world
+        .vm
+        .declare_function(
+            FunctionDecl::native(
+                ow_core::ObjectPath::parse("Engine.SkeletalMeshComponent.Blink").unwrap(),
+                "SkeletalMeshComponent.Blink(float,float)",
+            )
+            .with_owner(skel_cls)
+            .with_params(vec![p_dur, p_close]),
+        )
+        .unwrap();
+    let f_lev = off_world
+        .vm
+        .declare_function(
+            FunctionDecl::native(
+                ow_core::ObjectPath::parse("WillowGame.WillowLeviathanService.IsLeviathanEnabled").unwrap(),
+                "WillowLeviathanService.IsLeviathanEnabled()",
+            )
+            .with_owner(lev_cls),
+        )
+        .unwrap();
+    register_host_off_packs(&mut off_world.vm).unwrap();
+    let skel = alloc_obj(&mut off_world.vm, skel_cls, "Skel_0", None);
+    let lev = alloc_obj(&mut off_world.vm, lev_cls, "Lev_0", None);
+
+    // Succeeds in Off:
+    assert_eq!(off_world.vm.call(f_blink, Some(skel), vec![Value::Float(0.1), Value::Float(0.2)]).unwrap().ret, Value::None);
+    assert_eq!(off_world.vm.call(f_lev, Some(lev), vec![]).unwrap().ret, Value::Bool(false));
+
+    // Refuses with NotYet in Reference:
+    off_world.vm.parity = ParityMode::Reference;
+    off_world.vm.rng = ow_core::rand::GameRng::from_world_seed(1, ParityMode::Reference);
+    assert!(matches!(
+        off_world.vm.call(f_blink, Some(skel), vec![Value::Float(0.1), Value::Float(0.2)]),
+        Err(VmError::NotYet(_))
+    ));
+    assert!(matches!(
+        off_world.vm.call(f_lev, Some(lev), vec![]),
+        Err(VmError::NotYet(_))
+    ));
 }
 
 // ---------------------------------------------------------------------------------------------------------------

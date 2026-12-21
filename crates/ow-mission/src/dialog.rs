@@ -202,6 +202,8 @@ pub struct Line {
     pub ak_event: String,
     /// Cooked `AkEvent.ShortId` resolved from `TalkAkEvent` in `ParityMode::Off`, when available (UNVERIFIED).
     pub ak_event_id: Option<u32>,
+    /// Cooked `AkEvent` duration hint (`MaxDuration` or `MinDuration`, seconds) in `ParityMode::Off`, when available.
+    pub ak_event_duration: Option<f32>,
     pub talker: String,
     /// The talker is an echo caller, not a registered pawn.
     pub echo: bool,
@@ -222,8 +224,11 @@ pub struct AkEventInfo {
 }
 
 /// Extracts cooked `AkEvent.ShortId`, `WwiseName`, object path, and duration hint from an `Engine.AkEvent` value
-/// (`ParityMode::Off` helper; never halts on partial/synthetic objects; UNVERIFIED).
+/// (`ParityMode::Off` helper; returns `None` in `ParityMode::Reference` without loading; UNVERIFIED).
 pub fn read_ak_event_info(vm: &mut Vm, ak_ref: &Value) -> Option<AkEventInfo> {
+    if vm.parity != ParityMode::Off {
+        return None;
+    }
     let Value::Object(Some(o)) = ak_ref else {
         return None;
     };
@@ -487,6 +492,7 @@ struct TalkEntry {
     name_tag: String,
     ak_event: String,
     ak_event_id: Option<u32>,
+    ak_event_duration: Option<f32>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1297,18 +1303,16 @@ impl DialogSystem {
         for e in elements(list) {
             let name_tag = field(vm, &e, "NameTag");
             let ak_event = field(vm, &e, "TalkAkEvent");
-            let ak_event_id = if vm.parity == ParityMode::Off {
-                ak_event
-                    .as_ref()
-                    .and_then(|v| read_ak_event_info(vm, v))
-                    .and_then(|info| info.short_id)
+            let ak_info = if vm.parity == ParityMode::Off {
+                ak_event.as_ref().and_then(|v| read_ak_event_info(vm, v))
             } else {
                 None
             };
             entries.push(TalkEntry {
                 name_tag: path_opt(vm, &name_tag)?,
                 ak_event: path_opt(vm, &ak_event)?,
-                ak_event_id,
+                ak_event_id: ak_info.as_ref().and_then(|i| i.short_id),
+                ak_event_duration: ak_info.and_then(|i| i.duration_sec),
             });
         }
         Ok(entries)
@@ -1743,6 +1747,7 @@ impl DialogSystem {
         }
         line.ak_event = chosen.ak_event.clone();
         line.ak_event_id = chosen.ak_event_id;
+        line.ak_event_duration = chosen.ak_event_duration;
         line.talker = chosen.name_tag.clone();
         let Some(t) = usize::try_from(talker).ok() else {
             self.report(&line, "no talker");
