@@ -1778,7 +1778,6 @@ impl PlayWorld {
                 self.set_status_toast(toast.clone());
             }
             self.map_label = clean;
-            self.strip_story_owned_glacial_world_encounters();
         }
         self
     }
@@ -2133,37 +2132,188 @@ impl PlayWorld {
         self.boss_intro_freeze_active
     }
 
-    /// Filters out generic [`WorldEncounterDirector`] story-owned spawns on Chapter 1 (`Glacial_P`)
-    /// and Chapter 2 (`SouthernShelf_P`) BEFORE activation so [`EarlyCampaignController`] remains the
-    /// single combat owner (lanes L5-G1 / W3-INTEGRATION-HOST; **UNVERIFIED** host ownership rule).
-    pub(super) fn strip_story_owned_glacial_world_encounters(&mut self) {
-        if !crate::ai::is_glacial_story_map(&self.map_label)
-            && !crate::ai::is_southern_shelf_story_map(&self.map_label)
-        {
+    /// Synchronizes [`Self::early_campaign`] story gating, scripted bosses/waves, boss-intro card
+    /// triggers, and active boss waypoints with the ONE unified [`Self::world_encounters`] director
+    /// so ALL hostile Bullymongs, Bandits, and Bosses run with full `CollisionWorld` floor grounding,
+    /// `EnemyBlueprint` cooked stats, `EnemyAnimClipKind` playback, and visible 3D thrown boulders.
+    pub(super) fn sync_story_encounters_to_world_director(&mut self) {
+        if self.early_campaign.is_none() {
             return;
         }
-        let Some(director) = self.world_encounters.as_mut() else {
+        let half_h = self.player_capsule_half_height();
+        let player_feet = [
+            self.mover.location[0] as f32,
+            self.mover.location[1] as f32,
+            (self.mover.location[2] - half_h) as f32,
+        ];
+        let player_loc = self.mover.location;
+        if self.world_encounters.is_none() {
+            self.world_encounters = Some(
+                WorldEncounterDirector::new(Vec::new(), 0x574F_524C_445F_4149)
+                    .with_enemy_level(self.player_level.max(1)),
+            );
+        }
+        let Some(ec) = self.early_campaign.as_mut() else {
             return;
         };
-        let removed = director.filter_story_owned_spawns(&self.map_label);
-        if removed > 0 {
-            let live_enemies = director.enemies();
-            self.target_registry.targets.retain(|t| {
-                combat::parse_world_enemy_target_id(&t.name)
-                    .is_none_or(|id| live_enemies.contains_key(&id))
-            });
+        ec.set_hostiles_delegated_to_world_director(true);
+
+        // 1. Gate/enable story bosses inside `WorldEncounterDirector` (e.g. keep Knuckle Dragger
+        //    hidden & non-spawning during Glacial Opening / Eye-Rip cutscene, and re-enable once
+        //    Frostbite Crevasse unlocks).
+        let boss_ids = [
+            crate::early_campaign::BOSS_ID_KNUCKLE_DRAGGER,
+            crate::early_campaign::BOSS_ID_BOOM_BEWM,
+            crate::early_campaign::BOSS_ID_CAPTAIN_FLYNT,
+        ];
+        let desired_spawns = ec.desired_story_encounter_spawns();
+        let gated_flags: [bool; 3] = [
+            ec.is_story_boss_gated_off(boss_ids[0]),
+            ec.is_story_boss_gated_off(boss_ids[1]),
+            ec.is_story_boss_gated_off(boss_ids[2]),
+        ];
+
+        let mut boss_live_state: Vec<(&'static str, String, [f32; 3], u64, f32, f32)> = Vec::new();
+        let mut any_encounter_disabled = false;
+        if let Some(director) = self.world_encounters.as_mut() {
+            let has_cooked_glacial_bullymong_dens = crate::ai::is_glacial_story_map(&self.map_label)
+                && director.spawns().iter().any(|s| {
+                    matches!(
+                        s.archetype,
+                        crate::ai::WorldEnemyKind::BullymongMonglet
+                            | crate::ai::WorldEnemyKind::BullymongAdult
+                    ) && s.blueprint.is_some()
+                });
+
+            for (idx, &boss_id) in boss_ids.iter().enumerate() {
+                let gated = gated_flags[idx];
+                let touched = director.set_encounter_enabled(boss_id, !gated);
+                if gated && touched > 0 {
+                    any_encounter_disabled = true;
+                }
+                if !gated && director.enemies_matching_boss_id(boss_id).is_empty() {
+                    let _ = director.force_activate_encounter(boss_id, Some(&self.world));
+                }
+            }
+
+            // Ensure any active scripted story wave or boss not already covered by a cooked map den
+            // exists inside `WorldEncounterDirector` (inheriting any decoded `EnemyBlueprint` for
+            // that archetype from the map's `.upk` packages!).
+            for mut spec in desired_spawns {
+                // On real installed `Glacial_P` with cooked Bullymong dens, avoid spawning redundant
+                // synthetic flank monglets alongside the real cooked Crevasse dens.
+                if has_cooked_glacial_bullymong_dens
+                    && spec.boss_id.is_none()
+                    && (spec.scripted_id == "glacial_monglet_1"
+                        || spec.scripted_id == "glacial_monglet_2")
+                {
+                    continue;
+                }
+                if let Some(ref bid) = spec.boss_id {
+                    let existing = director.enemies_matching_boss_id(bid);
+                    if bid == crate::early_campaign::BOSS_ID_BOOM_BEWM {
+                        // Match Boom & Bewm individually so a cooked single-member den
+                        // (`PopDef_Boom`, `scripted_id: None`) never causes a duplicate `"boom"`
+                        // while still allowing `"bewm"` to spawn cleanly!
+                        let want_member = spec.scripted_id.as_str();
+                        let member_present = existing.iter().any(|e| {
+                            e.scripted_id
+                                .as_deref()
+                                .is_some_and(|s| s.eq_ignore_ascii_case(want_member))
+                                || e.inferred_boss_member_id()
+                                    .is_some_and(|m| m.eq_ignore_ascii_case(want_member))
+                        });
+                        if member_present || existing.len() >= 2 {
+                            continue;
+                        }
+                    } else if !existing.is_empty() {
+                        // Single-actor boss (Knuckle Dragger, Captain Flynt): reuse cooked den.
+                        continue;
+                    }
+                }
+                if spec.blueprint.is_none() {
+                    spec.blueprint = director.blueprint_for_archetype(spec.archetype);
+                }
+                let _ = director.spawn_scripted_enemy(spec, Some(&self.world));
+            }
+
+            for &boss_id in &boss_ids {
+                for enemy in director.enemies_matching_boss_id(boss_id) {
+                    if !enemy.is_alive() || !enemy.location.iter().all(|c| c.is_finite()) {
+                        continue;
+                    }
+                    let (_, hh) = enemy.collision_cylinder_uu();
+                    let feet = [
+                        enemy.location[0] as f32,
+                        enemy.location[1] as f32,
+                        (enemy.location[2] - hh) as f32,
+                    ];
+                    let actor_key = enemy
+                        .scripted_id
+                        .clone()
+                        .or_else(|| enemy.inferred_boss_member_id().map(str::to_string))
+                        .unwrap_or_else(|| boss_id.to_string());
+                    boss_live_state.push((
+                        boss_id,
+                        actor_key,
+                        feet,
+                        enemy.entity_id,
+                        enemy.hp,
+                        enemy.max_hp,
+                    ));
+                }
+            }
+        }
+
+        // Clear any stale HUD damage-linger IDs if disabling a gated encounter despawned them.
+        if any_encounter_disabled {
+            if let Some(boss_eid) = self.last_damaged_boss_id
+                && !self
+                    .world_encounters
+                    .as_ref()
+                    .and_then(|d| d.enemy(boss_eid))
+                    .is_some_and(|e| e.is_alive())
+            {
+                self.last_damaged_boss_id = None;
+                self.last_damaged_boss_linger_sec = 0.0;
+            }
             if !self.last_damaged_enemy_is_range
-                && let Some(id) = self.last_damaged_enemy_id
-                && !live_enemies.contains_key(&id)
+                && let Some(enemy_eid) = self.last_damaged_enemy_id
+                && !self
+                    .world_encounters
+                    .as_ref()
+                    .and_then(|d| d.enemy(enemy_eid))
+                    .is_some_and(|e| e.is_alive())
             {
                 self.last_damaged_enemy_id = None;
                 self.last_damaged_enemy_linger_sec = 0.0;
             }
-            if let Some(id) = self.last_damaged_boss_id
-                && !live_enemies.contains_key(&id)
-            {
-                self.last_damaged_boss_id = None;
-                self.last_damaged_boss_linger_sec = 0.0;
+        }
+
+        // 2. Sync live grounded boss positions & HP back for mission waypoints, HP-gated boss
+        //    signature phases (KD enrage, Boom dismount, Flynt flame cloak), and one-shot boss
+        //    intro titlecard triggers!
+        let mut newly_triggered_boss_intro = false;
+        if let Some(ec) = self.early_campaign.as_mut() {
+            for (boss_id, actor_key, feet, _, hp, max_hp) in &boss_live_state {
+                ec.sync_external_actor_position(actor_key, *feet);
+                if actor_key != boss_id {
+                    ec.sync_external_actor_position(boss_id, *feet);
+                }
+                let member_opt = (actor_key != boss_id).then_some(actor_key.as_str());
+                ec.sync_external_boss_health(boss_id, member_opt, *hp, *max_hp, player_feet);
+                if ec.trigger_external_boss_intro_if_in_range(boss_id, *feet, player_feet) {
+                    newly_triggered_boss_intro = true;
+                }
+            }
+        }
+        if newly_triggered_boss_intro {
+            self.boss_intro_freeze_active = true;
+            if let Some(director) = self.world_encounters.as_mut() {
+                for (_, _, _, eid, _, _) in &boss_live_state {
+                    director.set_enemy_yaw_toward(*eid, player_loc);
+                }
+                director.suppress_enemy_attacks_for(0.85);
             }
         }
     }
@@ -2182,7 +2332,6 @@ impl PlayWorld {
             self.last_early_campaign_director_camera = None;
             return;
         }
-        self.strip_story_owned_glacial_world_encounters();
         let origin = self.early_campaign_spawn_feet_origin();
         let lower = self.map_label.trim().to_ascii_lowercase();
         let leaf = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
@@ -2232,10 +2381,12 @@ impl PlayWorld {
             || controller
                 .save_state()
                 .has_story_flag(ow_save::campaign::FLAG_FIRST_GUN_LOOTED);
+        controller.set_hostiles_delegated_to_world_director(true);
         self.saved_campaign_state = Some(controller.save_state().clone());
         self.early_campaign = Some(controller);
         self.last_early_campaign_actors.clear();
         self.last_early_campaign_director_camera = None;
+        self.sync_story_encounters_to_world_director();
         if already_got_first_gun && self.is_unarmed() {
             let mut ignored_action = None;
             self.ensure_starter_pistol_equipped(&mut ignored_action);
@@ -2631,6 +2782,41 @@ impl PlayWorld {
             if !atk.damage.is_finite() || atk.damage <= 0.0 {
                 continue;
             }
+            if atk.kind == StoryAttackKind::RangedBallistic {
+                // NEVER deal instant hitscan damage for ballistic throws — ALWAYS launch a real
+                // visible 3D ballistic rock through `self.enemy_projectile_world` + `CollisionWorld`!
+                if atk.origin_uu.iter().all(|c| c.is_finite())
+                    && atk.target_uu.iter().all(|c| c.is_finite())
+                {
+                    let origin = [
+                        f64::from(atk.origin_uu[0]),
+                        f64::from(atk.origin_uu[1]),
+                        f64::from(atk.origin_uu[2]),
+                    ];
+                    let target = [
+                        f64::from(atk.target_uu[0]),
+                        f64::from(atk.target_uu[1]),
+                        f64::from(atk.target_uu[2]),
+                    ];
+                    if let Some((vel, _)) = crate::ai::solve_ballistic_velocity(
+                        origin,
+                        target,
+                        f64::from(crate::ai::BOULDER_NOMINAL_SPEED_UU_S),
+                        f64::from(crate::ai::BOULDER_GRAVITY_UU_S2),
+                    ) {
+                        let _ = self.enemy_projectile_world.spawn_enemy_thrown_rock(
+                            origin,
+                            vel,
+                            f64::from(crate::ai::BOULDER_GRAVITY_UU_S2),
+                            f64::from(atk.damage),
+                            crate::projectiles::THROWN_ROCK_DEFAULT_RADIUS_UU,
+                            DamageElement::Normal,
+                            None,
+                        );
+                    }
+                }
+                continue;
+            }
             let attacker_pos = if atk.origin_uu.iter().all(|c| c.is_finite()) {
                 let snapped_z = self.snap_story_actor_feet_z(atk.origin_uu);
                 [
@@ -2652,11 +2838,10 @@ impl PlayWorld {
                 StoryAttackKind::ExplosiveCannon => {
                     self.push_audio_cue(PlayAudioCue::GrenadeExplosion);
                 }
-                StoryAttackKind::IncendiaryFlame
-                | StoryAttackKind::Melee
-                | StoryAttackKind::RangedBallistic => {
+                StoryAttackKind::IncendiaryFlame | StoryAttackKind::Melee => {
                     self.push_audio_cue(PlayAudioCue::EnemyHit);
                 }
+                StoryAttackKind::RangedBallistic => {}
             }
             if self.host_down.phase() != DownPhase::Alive {
                 break;
@@ -3533,8 +3718,12 @@ impl PlayWorld {
     /// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
     pub fn with_world_encounters(mut self, director: WorldEncounterDirector) -> Self {
         self.world_encounters = Some(director);
-        self.strip_story_owned_glacial_world_encounters();
         self
+    }
+
+    /// Read-only access to the live [`CollisionWorld`] held by this `PlayWorld`.
+    pub fn collision_world(&self) -> &CollisionWorld {
+        &self.world
     }
 
     /// Read-only access to the attached [`WorldEncounterDirector`], if any.
@@ -5692,17 +5881,18 @@ impl PlayWorld {
             return;
         }
         self.outdoor_encounters_seeded = true;
-        // Chapter 1 (`Glacial_P` / Windshear Waste) opening Bullymong dens & Knuckle Dragger are
-        // exclusively owned by `EarlyCampaignController`; never reseed duplicate generic encounters
-        // into `sanctuary_range` or `WorldEncounterDirector` here (lane L5-G1).
-        if crate::ai::is_glacial_story_map(&self.map_label) {
-            return;
-        }
-        // If `main.rs` (or a test) already attached a real `WorldEncounterDirector`, do not duplicate
-        // synthetic enemies into `sanctuary_range`. Otherwise seed both `sanctuary_range` (for WD-INT
-        // compatibility) and a fallback `WorldEncounterDirector` for the zone (`UNVERIFIED`).
-        if self.world_encounters.is_none() {
-            if self.sanctuary_range.combatants().is_empty() {
+        // If `main.rs` (or a test) already attached a real `WorldEncounterDirector` with spawns,
+        // do not duplicate synthetic enemies into `sanctuary_range`. On Glacial_P and SouthernShelf_P,
+        // `sync_story_encounters_to_world_director` owns all hostile encounters inside
+        // `WorldEncounterDirector` without seeding `sanctuary_range`.
+        let is_ch12_story_map = crate::ai::is_glacial_story_map(&self.map_label)
+            || crate::ai::is_southern_shelf_story_map(&self.map_label);
+        let has_explicit_world_spawns = self
+            .world_encounters
+            .as_ref()
+            .is_some_and(|d| !d.spawns().is_empty());
+        if !has_explicit_world_spawns {
+            if !is_ch12_story_map && self.sanctuary_range.combatants().is_empty() {
                 let pos = [
                     self.spawn_location[0] as f32,
                     self.spawn_location[1] as f32,
@@ -5718,8 +5908,12 @@ impl PlayWorld {
                     self.sync_sanctuary_range_snapshots();
                 }
             }
-            let spawns = fallback_opening_zone_spawns(&self.map_label);
-            if !spawns.is_empty() {
+            if self.world_encounters.is_none() {
+                let spawns = if is_ch12_story_map {
+                    Vec::new()
+                } else {
+                    fallback_opening_zone_spawns(&self.map_label)
+                };
                 self.world_encounters = Some(
                     WorldEncounterDirector::new(spawns, 0x574F_524C_445F_4149)
                         .with_enemy_level(self.player_level.max(1)),
@@ -5742,20 +5936,8 @@ impl PlayWorld {
                 });
             }
         }
-        let suppress_glacial_generic =
-            self.early_campaign.is_some() && crate::ai::is_glacial_story_map(&self.map_label);
         if let Some(director) = self.world_encounters.as_ref() {
             for enemy in director.enemies().values() {
-                if suppress_glacial_generic
-                    && matches!(
-                        enemy.archetype,
-                        crate::ai::WorldEnemyKind::BossKnuckleDragger
-                            | crate::ai::WorldEnemyKind::BullymongMonglet
-                            | crate::ai::WorldEnemyKind::BullymongAdult
-                    )
-                {
-                    continue;
-                }
                 if enemy.is_alive() && enemy.location.iter().all(|v| v.is_finite()) {
                     blips.push(MinimapBlip {
                         world_pos: [
@@ -11085,17 +11267,20 @@ impl Simulation for PlayWorld {
                 &mut frame_arms_action,
                 &mut starter_pistol_granted_this_step,
             );
+            self.sync_story_encounters_to_world_director();
             self.sync_early_campaign_targets_into_registry();
             self.sync_and_tick_angel_vog(ec_accum.echo_caller.as_ref(), DEFAULT_STEP_SECONDS);
             early_campaign_dirty_after_step = false;
 
             // Step open-world `WorldEncounterDirector` enemies & incoming melee/projectile combat
-            // (lane PHASE-BC-LIVE-WIRE / L5-G1, AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED).
-            if self.world_encounters.is_some() && !self.is_boss_intro_freeze_active() {
-                self.step_world_encounters_and_enemy_projectiles(
-                    DEFAULT_STEP_SECONDS,
-                    &mut frame_projectile_visuals,
-                );
+            // (lane PHASE-BC-LIVE-WIRE / L5-G1 / Phase 3 unified AI; UNVERIFIED).
+            if self.world_encounters.is_some() {
+                if !self.is_boss_intro_freeze_active() {
+                    self.step_world_encounters_and_enemy_projectiles(
+                        DEFAULT_STEP_SECONDS,
+                        &mut frame_projectile_visuals,
+                    );
+                }
                 self.sync_world_encounters_snapshots_and_registry();
             }
 
@@ -11906,6 +12091,8 @@ impl Simulation for PlayWorld {
                     &mut frame_arms_action,
                     &mut starter_pistol_granted_this_step,
                 );
+                self.sync_story_encounters_to_world_director();
+                self.sync_world_encounters_snapshots_and_registry();
                 self.sync_early_campaign_targets_into_registry();
                 if taken == 0 {
                     self.sync_and_tick_angel_vog(ec_accum.echo_caller.as_ref(), 0.0);
@@ -14428,6 +14615,7 @@ mod ui_parity_a_enemy_gating_tests {
             den_radius_uu: 80.0,
             max_active: 1,
             respawn_delay_sec: 300.0,
+            blueprint: None,
         };
         WorldEncounterDirector::new(vec![spawn], 0xABCD_1234).with_enemy_level(level)
     }
@@ -14494,6 +14682,7 @@ mod ui_parity_a_enemy_gating_tests {
                 den_radius_uu: 40.0,
                 max_active: 1,
                 respawn_delay_sec: 300.0,
+                blueprint: None,
             },
             // Enemy B: ~4 deg off crosshair inside the 6-deg cone.
             WorldEnemySpawnPoint {
@@ -14506,6 +14695,7 @@ mod ui_parity_a_enemy_gating_tests {
                 den_radius_uu: 40.0,
                 max_active: 1,
                 respawn_delay_sec: 300.0,
+                blueprint: None,
             },
         ];
         let director = WorldEncounterDirector::new(spawns, 0x5555_1111).with_enemy_level(14);
@@ -15355,6 +15545,7 @@ mod ui_parity_a_enemy_gating_tests {
                 den_radius_uu: 300.0,
                 max_active: 1,
                 respawn_delay_sec: 999.0,
+                blueprint: None,
             },
             WorldEnemySpawnPoint {
                 id: "Shelf_Mid_BanditCamp".to_string(),
@@ -15366,10 +15557,12 @@ mod ui_parity_a_enemy_gating_tests {
                 den_radius_uu: 300.0,
                 max_active: 2,
                 respawn_delay_sec: 30.0,
+                blueprint: None,
             },
         ];
         shelf_sim = shelf_sim.with_world_encounters(WorldEncounterDirector::new(shelf_spawns, 42));
-        shelf_sim.strip_story_owned_glacial_world_encounters();
+        // Unified Phase 3 architecture: SouthernShelf_P keeps ALL spawns in ONE WorldEncounterDirector
+        // and gates Captain Flynt via `set_encounter_enabled` instead of deleting dens!
         let remaining_ids: Vec<&str> = shelf_sim
             .world_encounters
             .as_ref()
@@ -15379,8 +15572,8 @@ mod ui_parity_a_enemy_gating_tests {
             .map(|s| s.id.as_str())
             .collect();
         assert!(
-            !remaining_ids.contains(&"Shelf_Boss_Flynt"),
-            "Captain Flynt must be deduplicated on SouthernShelf_P: {remaining_ids:?}"
+            remaining_ids.contains(&"Shelf_Boss_Flynt"),
+            "Captain Flynt den must stay unified in WorldEncounterDirector: {remaining_ids:?}"
         );
         assert!(
             remaining_ids.contains(&"Shelf_Mid_BanditCamp"),
@@ -15508,13 +15701,13 @@ mod ui_parity_a_enemy_gating_tests {
         sim.early_campaign = Some(ec);
 
         let dt = Duration::from_secs_f64(f64::from(DEFAULT_STEP_SECONDS));
-        // Step past initial boss-intro freeze so Knuckle Dragger is live & combat-active.
+        // Step past initial boss-intro freeze so Knuckle Dragger is live & combat-active inside
+        // the ONE unified `WorldEncounterDirector`.
         for _ in 0..320 {
             let _ = sim.step(&[HostCommand::Play(PlayInput::default())], dt).expect("warmup");
             let kd_ready = sim
-                .last_early_campaign_actors
-                .iter()
-                .any(|a| a.id == "knuckle_dragger" && a.hostile && a.alive);
+                .world_encounters()
+                .is_some_and(|d| d.enemies_matching_boss_id("knuckle_dragger").iter().any(|e| e.is_alive()));
             if kd_ready && !sim.is_boss_intro_freeze_active() {
                 break;
             }
@@ -15523,24 +15716,31 @@ mod ui_parity_a_enemy_gating_tests {
             !sim.is_boss_intro_freeze_active(),
             "boss intro freeze must finish before firing"
         );
+        assert!(
+            sim.last_early_campaign_actors.iter().all(|a| !a.hostile),
+            "early_campaign must emit zero duplicate hostile actors when unified with WorldEncounterDirector"
+        );
         // Position player exactly 800 uu in front of Knuckle Dragger aiming straight at his torso.
-        let kd_pose = sim
-            .last_early_campaign_actors
-            .iter()
-            .find(|a| a.id == "knuckle_dragger" && a.hostile && a.alive)
-            .expect("live hostile Knuckle Dragger")
+        let kd_inst = sim
+            .world_encounters()
+            .unwrap()
+            .enemies_matching_boss_id("knuckle_dragger")
+            .into_iter()
+            .find(|e| e.is_alive())
+            .expect("live hostile Knuckle Dragger in WorldEncounterDirector")
             .clone();
-        let hp_before = kd_pose.health;
+        let kd_id = kd_inst.entity_id;
+        let hp_before = kd_inst.hp;
         assert!(hp_before > 0.0, "Knuckle Dragger must start with positive HP");
         sim.mover.location = [
-            f64::from(kd_pose.feet_pos_uu[0]) - 800.0,
-            f64::from(kd_pose.feet_pos_uu[1]),
-            f64::from(kd_pose.feet_pos_uu[2]) + 44.0,
+            kd_inst.location[0] - 800.0,
+            kd_inst.location[1],
+            kd_inst.location[2],
         ];
         sim.mover.view = Rotator::new(0, 0, 0);
-        sim.sync_early_campaign_targets_into_registry();
+        sim.sync_world_encounters_snapshots_and_registry();
 
-        let kd_target_name = combat::early_campaign_actor_target_name("knuckle_dragger");
+        let kd_target_name = combat::world_enemy_target_name(kd_id);
         let kd_obj = sim
             .target_registry
             .find_by_name(&kd_target_name)
@@ -15579,10 +15779,9 @@ mod ui_parity_a_enemy_gating_tests {
             }
         }
         let hp_after_shot_1 = sim
-            .last_early_campaign_actors
-            .iter()
-            .find(|a| a.id == "knuckle_dragger")
-            .map_or(0.0, |a| a.health);
+            .world_encounters()
+            .and_then(|d| d.enemy(kd_id))
+            .map_or(0.0, |e| e.hp);
         assert!(
             hp_after_shot_1 < hp_before,
             "LightBullet at 800 uu must hit and reduce Knuckle Dragger HP (before={hp_before:?}, after={hp_after_shot_1:?})"
@@ -15610,25 +15809,28 @@ mod ui_parity_a_enemy_gating_tests {
                 )
                 .expect("follow-up fire");
             let alive = sim
-                .last_early_campaign_actors
-                .iter()
-                .find(|a| a.id == "knuckle_dragger")
-                .is_some_and(|a| a.alive);
+                .world_encounters()
+                .and_then(|d| d.enemy(kd_id))
+                .is_some_and(|e| e.is_alive());
             if !alive {
                 break;
             }
         }
-        let kd_after = sim
-            .last_early_campaign_actors
-            .iter()
-            .find(|a| a.id == "knuckle_dragger");
+        let kd_after = sim.world_encounters().and_then(|d| d.enemy(kd_id));
         assert!(
-            kd_after.is_none_or(|a| !a.alive && a.health <= 0.0),
+            kd_after.is_none_or(|e| !e.is_alive() && e.hp <= 0.0),
             "LightBullet shots must kill Knuckle Dragger within 0.15 s (state={kd_after:?})"
         );
         assert!(
             stats.borrow().combat_kills >= 1,
             "killing Knuckle Dragger with LightBullets must increment combat_kills"
+        );
+        assert!(
+            sim.early_campaign()
+                .unwrap()
+                .save_state()
+                .is_boss_defeated(crate::early_campaign::BOSS_ID_KNUCKLE_DRAGGER),
+            "killing Knuckle Dragger in WorldEncounterDirector must advance EarlyCampaignController boss defeat"
         );
         assert!(
             !sim.target_registry

@@ -1827,24 +1827,63 @@ fn glacial_full_playthrough_end_to_end_bot() {
         );
     }
 
-    // 5c. Frostbite Crevasse Combat: Aim & shoot real `LightBullet` rounds at Bullymongs & Knuckle Dragger!
-    let live_crevasse_hostiles = |snap: &Snapshot| -> Vec<(String, StoryActorArchetype, [f32; 3])> {
-        snap.story_actors
-            .iter()
-            .filter(|a| {
-                a.visible
-                    && a.anim_role != StoryAnimRole::Death
-                    && !a.matinee_driven
-                    && matches!(
-                        a.archetype,
-                        StoryActorArchetype::BullymongMonglet
-                            | StoryActorArchetype::BullymongAdult
-                            | StoryActorArchetype::BossKnuckleDragger
-                    )
-            })
-            .map(|a| (a.id.clone(), a.archetype, a.feet_pos_uu))
-            .collect()
-    };
+    // 5c. Frostbite Crevasse Combat: Aim & shoot real `LightBullet` rounds at Bullymongs & Knuckle Dragger
+    //     inside the ONE unified `WorldEncounterDirector` (ZERO duplicates in `snap.story_actors`!).
+    let live_crevasse_hostiles =
+        |sim: &PlayWorld, snap: &Snapshot| -> Vec<(String, StoryActorArchetype, [f32; 3])> {
+            assert!(
+                !snap.story_actors.iter().any(|a| {
+                    a.visible
+                        && a.anim_role != StoryAnimRole::Death
+                        && !a.matinee_driven
+                        && matches!(
+                            a.archetype,
+                            StoryActorArchetype::BullymongMonglet
+                                | StoryActorArchetype::BullymongAdult
+                                | StoryActorArchetype::BossKnuckleDragger
+                        )
+                }),
+                "hostile Bullymongs & Knuckle Dragger must live exclusively in WorldEncounterDirector, not story_actors"
+            );
+            let Some(dir) = sim.world_encounters() else {
+                return Vec::new();
+            };
+            dir.enemies()
+                .values()
+                .filter(|e| {
+                    e.is_alive()
+                        && matches!(
+                            e.archetype,
+                            ow_host::ai::WorldEnemyKind::BullymongMonglet
+                                | ow_host::ai::WorldEnemyKind::BullymongAdult
+                                | ow_host::ai::WorldEnemyKind::BossKnuckleDragger
+                        )
+                })
+                .map(|e| {
+                    let id = e
+                        .boss_id
+                        .clone()
+                        .or_else(|| e.scripted_id.clone())
+                        .unwrap_or_else(|| format!("world_enemy_{}", e.entity_id));
+                    let arch = match e.archetype {
+                        ow_host::ai::WorldEnemyKind::BossKnuckleDragger => {
+                            StoryActorArchetype::BossKnuckleDragger
+                        }
+                        ow_host::ai::WorldEnemyKind::BullymongAdult => {
+                            StoryActorArchetype::BullymongAdult
+                        }
+                        _ => StoryActorArchetype::BullymongMonglet,
+                    };
+                    let (_, hh) = e.collision_cylinder_uu();
+                    let feet = [
+                        e.location[0] as f32,
+                        e.location[1] as f32,
+                        (e.location[2] - hh) as f32,
+                    ];
+                    (id, arch, feet)
+                })
+                .collect()
+        };
 
     let mut saw_crevasse_boss_hud = false;
     let mut saw_enemy_damaged = false;
@@ -1859,7 +1898,7 @@ fn glacial_full_playthrough_end_to_end_bot() {
     let mut prev_round_feet = bot.player_feet();
     let mut prev_hits = 0usize;
     for combat_round in 0..40 {
-        let hostiles = live_crevasse_hostiles(&bot.last_snap);
+        let hostiles = live_crevasse_hostiles(&bot.sim, &bot.last_snap);
         if hostiles.is_empty() {
             break;
         }
@@ -1909,7 +1948,7 @@ fn glacial_full_playthrough_end_to_end_bot() {
                         loc[1] as f32,
                         (loc[2] - shape_half_height(sim.mover().params.shape)) as f32,
                     ];
-                    live_crevasse_hostiles(snap)
+                    live_crevasse_hostiles(sim, snap)
                         .iter()
                         .any(|(_, _, pos)| xy_dist(f, *pos) <= 680.0)
                 },
@@ -1928,7 +1967,7 @@ fn glacial_full_playthrough_end_to_end_bot() {
         }
 
         // Re-pick the closest live hostile right now (a closer Bullymong may have rushed in!).
-        let cur_hostiles = live_crevasse_hostiles(&bot.last_snap);
+        let cur_hostiles = live_crevasse_hostiles(&bot.sim, &bot.last_snap);
         let p_now = bot.player_feet();
         let Some((active_id, active_arch, _)) = cur_hostiles
             .iter()
@@ -1950,7 +1989,7 @@ fn glacial_full_playthrough_end_to_end_bot() {
             50.0
         };
         for burst_tick in 0..240 {
-            let live_pos = live_crevasse_hostiles(&bot.last_snap)
+            let live_pos = live_crevasse_hostiles(&bot.sim, &bot.last_snap)
                 .into_iter()
                 .find(|(id, _, _)| *id == active_id)
                 .map(|(_, _, pos)| pos);
@@ -2027,7 +2066,7 @@ fn glacial_full_playthrough_end_to_end_bot() {
     // Release ADS after combat
     let _ = bot.step(PlayInput::default(), Some(actions_ads(false)));
 
-    let remaining_hostiles: Vec<String> = live_crevasse_hostiles(&bot.last_snap)
+    let remaining_hostiles: Vec<String> = live_crevasse_hostiles(&bot.sim, &bot.last_snap)
         .into_iter()
         .map(|(id, _, _)| id)
         .collect();

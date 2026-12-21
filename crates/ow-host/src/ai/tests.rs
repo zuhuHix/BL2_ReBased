@@ -958,6 +958,7 @@ fn synth_spawn(id: &str, location: [f64; 3], archetype: WorldEnemyKind) -> World
         den_radius_uu: 120.0,
         max_active: 1,
         respawn_delay_sec: 120.0,
+        blueprint: None,
     }
 }
 

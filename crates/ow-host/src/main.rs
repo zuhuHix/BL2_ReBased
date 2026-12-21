@@ -4109,11 +4109,9 @@ fn prepare_windowed_play_map(
         ensure_combat_map_walkable_spawn(&mut mover, &collision.world, &fast_travel_stations, &map);
     }
     let world_encounters = if !is_menu_map && !is_sanctuary_hub {
-        let is_glacial_story = ow_host::ai::is_glacial_story_map(&map);
-        let is_shelf_story = ow_host::ai::is_southern_shelf_story_map(&map);
         let mut spawns =
             ow_host::ai::extract_world_enemy_spawns_from_scene(&install.cooked, &scene);
-        if !is_glacial_story && !is_shelf_story && spawns.is_empty() {
+        if spawns.is_empty() {
             spawns = ow_host::ai::fallback_opening_zone_spawns(&map);
         }
         if spawns.is_empty() {
@@ -4123,25 +4121,13 @@ fn prepare_windowed_play_map(
                 .as_ref()
                 .map(|s| s.character.level.max(1))
                 .unwrap_or(campaign_profile.level);
-            let mut director = ow_host::ai::WorldEncounterDirector::new(spawns, 0x574F_524C_445F_4149)
+            let director = ow_host::ai::WorldEncounterDirector::new(spawns, 0x574F_524C_445F_4149)
                 .with_enemy_level(level);
-            if is_glacial_story || is_shelf_story {
-                let filtered = director.filter_story_owned_spawns(&map);
-                if filtered > 0 {
-                    println!(
-                        "world encounters: filtered {filtered} story-owned den/boss spawn(s) on {map} (owned by EarlyCampaignController)"
-                    );
-                }
-            }
-            if director.spawns().is_empty() {
-                None
-            } else {
-                println!(
-                    "world encounters: initialized {} den/spawn point(s) on {map} (level {level})",
-                    director.spawns().len()
-                );
-                Some(director)
-            }
+            println!(
+                "world encounters: initialized {} den/spawn point(s) on {map} (level {level})",
+                director.spawns().len()
+            );
+            Some(director)
         }
     } else {
         None
