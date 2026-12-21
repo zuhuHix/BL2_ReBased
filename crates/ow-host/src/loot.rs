@@ -323,6 +323,7 @@ pub enum ContainerKind {
     LaundryMachine,
     Dumpster,
     LootBox,
+    BullymongPile,
 }
 
 impl ContainerKind {
@@ -337,6 +338,7 @@ impl ContainerKind {
             ContainerKind::LaundryMachine => "Laundry Machine",
             ContainerKind::Dumpster => "Dumpster",
             ContainerKind::LootBox => "Loot Box",
+            ContainerKind::BullymongPile => "Bullymong Pile",
         }
     }
 
@@ -353,6 +355,7 @@ impl ContainerKind {
             ContainerKind::LaundryMachine => ([-32.0, -32.0, 0.0], [32.0, 32.0, 62.0]),
             ContainerKind::Dumpster => ([-64.0, -40.0, 0.0], [64.0, 40.0, 68.0]),
             ContainerKind::LootBox => ([-26.0, -26.0, 0.0], [26.0, 26.0, 38.0]),
+            ContainerKind::BullymongPile => ([-36.0, -36.0, 0.0], [36.0, 36.0, 44.0]),
         }
     }
 }
@@ -452,7 +455,9 @@ impl LootContainer {
 #[derive(Debug, Clone, PartialEq)]
 pub enum LootPickupKind {
     Cash { amount: u32 },
+    Eridium { amount: u32 },
     Ammo { family: WeaponFamily, amount: i32 },
+    Grenade { amount: u32 },
     Health { amount: f32 },
     Weapon { slot: Box<LoadoutSlot> },
     Gear { item: Box<GearItem> },
@@ -463,7 +468,15 @@ impl LootPickupKind {
     pub fn display_label(&self) -> String {
         match self {
             LootPickupKind::Cash { amount } => format!("${amount} Cash"),
+            LootPickupKind::Eridium { amount } => format!("{amount} Eridium"),
             LootPickupKind::Ammo { family, amount } => format!("{amount} {} Ammo", family.label()),
+            LootPickupKind::Grenade { amount } => {
+                if *amount == 1 {
+                    "1 Grenade".to_string()
+                } else {
+                    format!("{amount} Grenades")
+                }
+            }
             LootPickupKind::Health { amount } => format!("Health Vial (+{} HP)", amount.round() as i32),
             LootPickupKind::Weapon { slot } => {
                 format!("[{}] {}", slot.rarity_name, slot.formatted_title())
@@ -489,11 +502,23 @@ impl LootPickupKind {
                 1.85,
                 "Cash".to_string(),
             ),
+            LootPickupKind::Eridium { amount } => (
+                resolve_cooked_level_color(globals, COOKED_RARITY_LEVEL_ERIDIUM, LOOT_BEAM_COLOR_ERIDIUM),
+                if *amount >= 4 { 108.0 } else { 96.0 },
+                if *amount >= 4 { 2.75 } else { 2.55 },
+                "Eridium".to_string(),
+            ),
             LootPickupKind::Ammo { .. } => (
                 resolve_cooked_level_color(globals, COOKED_RARITY_LEVEL_AMMO, LOOT_BEAM_COLOR_AMMO),
                 46.0,
                 1.65,
                 "Ammo".to_string(),
+            ),
+            LootPickupKind::Grenade { .. } => (
+                resolve_cooked_level_color(globals, COOKED_RARITY_LEVEL_AMMO, LOOT_BEAM_COLOR_AMMO),
+                50.0,
+                1.70,
+                "Grenade".to_string(),
             ),
             LootPickupKind::Health { .. } => (
                 resolve_cooked_level_color(globals, COOKED_RARITY_LEVEL_HEALTH, LOOT_BEAM_COLOR_HEALTH),
@@ -523,8 +548,8 @@ impl LootPickupKind {
     /// One-shot audio cue played when collecting this pickup.
     pub const fn audio_cue(&self) -> WorldAudioCue {
         match self {
-            LootPickupKind::Cash { .. } => WorldAudioCue::PickupCash,
-            LootPickupKind::Ammo { .. } => WorldAudioCue::PickupAmmo,
+            LootPickupKind::Cash { .. } | LootPickupKind::Eridium { .. } => WorldAudioCue::PickupCash,
+            LootPickupKind::Ammo { .. } | LootPickupKind::Grenade { .. } => WorldAudioCue::PickupAmmo,
             LootPickupKind::Health { .. } => WorldAudioCue::PickupHealth,
             LootPickupKind::Weapon { .. } | LootPickupKind::Gear { .. } => WorldAudioCue::PickupWeapon,
         }
@@ -904,35 +929,43 @@ impl LootPickup {
             && matches!(
                 self.kind,
                 LootPickupKind::Cash { .. }
+                    | LootPickupKind::Eridium { .. }
                     | LootPickupKind::Ammo { .. }
+                    | LootPickupKind::Grenade { .. }
                     | LootPickupKind::Health { .. }
             )
     }
 
     /// Returns `true` when this ground pickup is an Eridium bar or Eridium container (**UNVERIFIED**).
     pub const fn is_eridium(&self) -> bool {
-        matches!(
-            self.flavor,
-            Some(StaticPickupFlavor::EridiumBar | StaticPickupFlavor::EridiumContainer)
-        )
+        matches!(self.kind, LootPickupKind::Eridium { .. })
+            || matches!(
+                self.flavor,
+                Some(StaticPickupFlavor::EridiumBar | StaticPickupFlavor::EridiumContainer)
+            )
     }
 
     /// Returns the Eridium bar quantity carried by this pickup, or `None` for non-Eridium pickups.
     pub const fn eridium_amount(&self) -> Option<u32> {
-        if self.is_eridium() {
-            match self.kind {
-                LootPickupKind::Cash { amount } => Some(amount),
-                _ => None,
+        match self.kind {
+            LootPickupKind::Eridium { amount } => Some(amount),
+            LootPickupKind::Cash { amount }
+                if matches!(
+                    self.flavor,
+                    Some(StaticPickupFlavor::EridiumBar | StaticPickupFlavor::EridiumContainer)
+                ) =>
+            {
+                Some(amount)
             }
-        } else {
-            None
+            _ => None,
         }
     }
 
-    /// Human-readable item label honoring `self.flavor` (e.g. `"4 Eridium"`, `"3 Grenades"`)
-    /// so prompts and collection receipts stay in lockstep.
+    /// Human-readable item label honoring explicit `Eridium`/`Grenade` variants and legacy `self.flavor`.
     pub fn display_label(&self) -> String {
         match (self.flavor, &self.kind) {
+            (_, LootPickupKind::Eridium { amount }) => format!("{amount} Eridium"),
+            (_, LootPickupKind::Grenade { .. }) => self.kind.display_label(),
             (Some(StaticPickupFlavor::EridiumBar | StaticPickupFlavor::EridiumContainer), LootPickupKind::Cash { amount }) => {
                 format!("{amount} Eridium")
             }
@@ -1020,8 +1053,18 @@ impl LootPickup {
                 GearSlotKind::GrenadeMod | GearSlotKind::Relic => 11.0,
             },
             LootPickupKind::Cash { .. } => StaticPickupFlavor::CashStack.beam_origin_z_offset_uu(),
+            LootPickupKind::Eridium { amount } => {
+                if *amount >= 4 {
+                    StaticPickupFlavor::EridiumContainer.beam_origin_z_offset_uu()
+                } else {
+                    StaticPickupFlavor::EridiumBar.beam_origin_z_offset_uu()
+                }
+            }
             LootPickupKind::Ammo { family, .. } => {
                 StaticPickupFlavor::AmmoBox(*family).beam_origin_z_offset_uu()
+            }
+            LootPickupKind::Grenade { .. } => {
+                StaticPickupFlavor::GrenadePickup.beam_origin_z_offset_uu()
             }
             LootPickupKind::Health { .. } => {
                 if self.perched {
@@ -1117,6 +1160,27 @@ impl LootPickup {
                     },
                     StaticPickupFlavor::CashStack.pickup_scale(),
                 ),
+                LootPickupKind::Eridium { amount } => {
+                    let fl = if *amount >= 4 {
+                        StaticPickupFlavor::EridiumContainer
+                    } else {
+                        StaticPickupFlavor::EridiumBar
+                    };
+                    (
+                        LootPickup3dKind::StaticPickup {
+                            spec: fl.gear_visual_spec(),
+                            rarity_color: LOOT_BEAM_COLOR_ERIDIUM,
+                        },
+                        fl.pickup_scale(),
+                    )
+                }
+                LootPickupKind::Grenade { .. } => (
+                    LootPickup3dKind::StaticPickup {
+                        spec: StaticPickupFlavor::GrenadePickup.gear_visual_spec(),
+                        rarity_color: LOOT_BEAM_COLOR_AMMO,
+                    },
+                    StaticPickupFlavor::GrenadePickup.pickup_scale(),
+                ),
             }
         };
 
@@ -1177,21 +1241,26 @@ pub struct CollectedPickup {
 impl CollectedPickup {
     /// Returns `true` when this receipt came from an Eridium bar or Eridium container pickup.
     pub const fn is_eridium(&self) -> bool {
-        matches!(
-            self.flavor,
-            Some(StaticPickupFlavor::EridiumBar | StaticPickupFlavor::EridiumContainer)
-        )
+        matches!(self.kind, LootPickupKind::Eridium { .. })
+            || matches!(
+                self.flavor,
+                Some(StaticPickupFlavor::EridiumBar | StaticPickupFlavor::EridiumContainer)
+            )
     }
 
     /// Returns the Eridium bar quantity credited by this receipt, or `None` for non-Eridium pickups.
     pub const fn eridium_amount(&self) -> Option<u32> {
-        if self.is_eridium() {
-            match self.kind {
-                LootPickupKind::Cash { amount } => Some(amount),
-                _ => None,
+        match self.kind {
+            LootPickupKind::Eridium { amount } => Some(amount),
+            LootPickupKind::Cash { amount }
+                if matches!(
+                    self.flavor,
+                    Some(StaticPickupFlavor::EridiumBar | StaticPickupFlavor::EridiumContainer)
+                ) =>
+            {
+                Some(amount)
             }
-        } else {
-            None
+            _ => None,
         }
     }
 
@@ -1763,14 +1832,14 @@ impl LootWorldState {
         self.spawn_pickup_internal(
             init_pos,
             arc,
-            LootPickupKind::Cash { amount: amount.max(1) },
+            LootPickupKind::Eridium { amount: amount.max(1) },
             Some(flavor),
             source_container,
         )
     }
 
-    /// Spawns a 3D Grenade ammo pickup (`GearVisualSpec::ammo_pickup(_, true)` -> `GrenadePickup`) with green
-    /// ammo beam and optional parabolic pop-out arc (**UNVERIFIED** host stand-in).
+    /// Spawns a 3D Grenade ammo pickup (`LootPickupKind::Grenade`, `GrenadePickup`) with green
+    /// ammo beam and optional parabolic pop-out arc (Wave G2-1; **UNVERIFIED** host stand-in).
     pub fn spawn_grenade_pickup(
         &mut self,
         spawn_pos: [f32; 3],
@@ -1794,9 +1863,8 @@ impl LootWorldState {
         self.spawn_pickup_internal(
             init_pos,
             arc,
-            LootPickupKind::Ammo {
-                family: WeaponFamily::Launcher,
-                amount: amount.max(1),
+            LootPickupKind::Grenade {
+                amount: u32::try_from(amount.max(1)).unwrap_or(1),
             },
             Some(StaticPickupFlavor::GrenadePickup),
             source_container,
@@ -2358,7 +2426,7 @@ impl LootWorldState {
             ContainerKind::Safe => 18.0,
             ContainerKind::AmmoCrate => 24.0,
             ContainerKind::WeaponChest | ContainerKind::GoldenChest => 28.0,
-            ContainerKind::CardboardBox | ContainerKind::LootBox => 12.0,
+            ContainerKind::CardboardBox | ContainerKind::LootBox | ContainerKind::BullymongPile => 12.0,
             ContainerKind::LaundryMachine | ContainerKind::Dumpster => 32.0,
         };
 
@@ -2678,11 +2746,12 @@ pub fn is_loot_container_placement(placement: &Placement) -> bool {
         return false;
     }
 
-    const INCLUDE: [&str; 12] = [
+    const INCLUDE: [&str; 22] = [
         "chest",
         "locker",
         "safe",
         "strongbox",
+        "cashbox",
         "cardboard",
         "trash",
         "laundry",
@@ -2690,15 +2759,26 @@ pub fn is_loot_container_placement(placement: &Placement) -> bool {
         "ammocrate",
         "ammo_crate",
         "dahl_ammo",
+        "hyperionammo",
+        "hyperionminibox",
+        "hyperionsmallbox",
         "lootbox",
+        "bullymongpile",
+        "bonerfart",
+        "skagpile",
+        "icepile",
+        "toilet",
+        "mailbox",
     ];
-    INCLUDE.iter().any(|kw| mesh_lower.contains(kw))
+    INCLUDE.iter().any(|kw| mesh_lower.contains(kw) || path_lower.contains(kw))
 }
 
 /// Classifies a `WillowInteractiveObject` mesh name or `GD_Population_Treasure.*` path into a [`ContainerKind`].
 pub fn classify_treasure_population(name: &str) -> ContainerKind {
     let lower = name.to_ascii_lowercase();
-    if lower.contains("golden") {
+    if lower.contains("bullymong") || lower.contains("bonerfart") || lower.contains("skagpile") || lower.contains("icepile") {
+        ContainerKind::BullymongPile
+    } else if lower.contains("golden") {
         ContainerKind::GoldenChest
     } else if lower.contains("epicchest") || lower.contains("weaponchest") || lower.contains("chest") {
         ContainerKind::WeaponChest
@@ -2706,13 +2786,13 @@ pub fn classify_treasure_population(name: &str) -> ContainerKind {
         ContainerKind::AmmoCrate
     } else if lower.contains("locker") {
         ContainerKind::Locker
-    } else if lower.contains("strongbox") || lower.contains("safe") {
+    } else if lower.contains("strongbox") || lower.contains("cashbox") || lower.contains("safe") {
         ContainerKind::Safe
-    } else if lower.contains("cardboard") || lower.contains("trash") {
+    } else if lower.contains("cardboard") || lower.contains("trash") || lower.contains("mailbox") {
         ContainerKind::CardboardBox
     } else if lower.contains("laundry") {
         ContainerKind::LaundryMachine
-    } else if lower.contains("dumpster") {
+    } else if lower.contains("dumpster") || lower.contains("toilet") {
         ContainerKind::Dumpster
     } else {
         ContainerKind::LootBox
@@ -3923,7 +4003,7 @@ fn roll_container_drops(
         } else {
             StaticPickupFlavor::EridiumBar
         };
-        (LootPickupKind::Cash { amount: bars.max(1) }, Some(flavor))
+        (LootPickupKind::Eridium { amount: bars.max(1) }, Some(flavor))
     };
     let locker_grenade_mod = |seed: u64| -> (LootPickupKind, Option<StaticPickupFlavor>) {
         let item = GearItem::new(
@@ -4086,7 +4166,7 @@ fn roll_container_drops(
                 }
             }
         }
-        ContainerKind::LaundryMachine | ContainerKind::LootBox => {
+        ContainerKind::LaundryMachine | ContainerKind::LootBox | ContainerKind::BullymongPile => {
             // Cooked `HyperionSmallbox` / misc box: 1-3 items at `Ammo1..3`.
             let count = 1 + (next_u64() % 3) as usize;
             for _ in 0..count {
@@ -8008,6 +8088,7 @@ mod w2_boss_chest_and_eridium_tests {
                         LootPickupKind::Ammo { .. } => ammo += 1,
                         LootPickupKind::Cash { .. } => cash += 1,
                         LootPickupKind::Health { .. } => health += 1,
+                        LootPickupKind::Grenade { .. } | LootPickupKind::Eridium { .. } => {}
                         LootPickupKind::Weapon { slot } => {
                             assert_eq!(slot.weapon_type, WeaponFamily::Pistol);
                             pistol += 1;

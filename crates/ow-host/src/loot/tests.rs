@@ -1090,6 +1090,9 @@ fn boss_loot_tables_scale_monotonically_across_levels_and_produce_valid_finite_p
                     LootPickupKind::Health { amount } => {
                         assert!(amount.is_finite() && *amount > 0.0);
                     }
+                    LootPickupKind::Grenade { amount } | LootPickupKind::Eridium { amount } => {
+                        assert!(*amount > 0);
+                    }
                 }
             }
 

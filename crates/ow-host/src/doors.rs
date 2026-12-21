@@ -230,6 +230,48 @@ pub struct Door {
 }
 
 impl Door {
+    /// Constructs a synthetic sliding door for integration tests and deterministic host fixtures.
+    pub fn synthetic_sliding(
+        key: ExportKey,
+        path: impl Into<String>,
+        pos: [f32; 3],
+        delta_local: [f32; 3],
+        travel_seconds: f32,
+        lock_state: DoorLockState,
+        story_tag: Option<String>,
+        collision_source: Option<u32>,
+    ) -> Self {
+        let local_min = [-40.0, -40.0, 0.0];
+        let local_max = [40.0, 40.0, 180.0];
+        let world_min = [pos[0] + local_min[0], pos[1] + local_min[1], pos[2] + local_min[2]];
+        let world_max = [pos[0] + local_max[0], pos[1] + local_max[1], pos[2] + local_max[2]];
+        Self {
+            key,
+            path: path.into(),
+            mesh: "SynthDoorMesh".to_string(),
+            display_name: "Door".to_string(),
+            rest_affine: Affine {
+                rows: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                translation: [f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2])],
+            },
+            local_min,
+            local_max,
+            motion: DoorMotion::Slide { delta_local },
+            travel_seconds: travel_seconds.max(0.05),
+            phase: DoorPhase::Closed,
+            progress: 0.0,
+            collision_source,
+            collision_enabled: true,
+            world_min,
+            world_max,
+            rest_world_min: world_min,
+            rest_world_max: world_max,
+            lock_state,
+            story_tag,
+            attachments: Vec::new(),
+        }
+    }
+
     /// True when this door is currently blocked by a story lock or active powered barrier.
     pub fn is_locked(&self) -> bool {
         self.lock_state.is_blocked()
@@ -277,6 +319,20 @@ impl Door {
     /// Current column-major 4x4 engine world matrix using smoothstep easing of [`Self::progress`].
     pub fn current_world_matrix(&self) -> [[f32; 4]; 4] {
         self.world_matrix_at(smoothstep(self.progress))
+    }
+
+    /// Evaluates the world-space rigid/affine delta transform (`rest_affine^-1 * affine_at(eased)`)
+    /// mapping rest-pose world brush vertices to this door's live animated pose for
+    /// [`crate::movement::level::LevelCollision::set_source_transform`] (Wave G2-1; **UNVERIFIED**).
+    pub fn delta_affine_at(&self, eased: f32) -> Option<Affine> {
+        let inv = invert_affine_3x4(&self.rest_affine)?;
+        let delta = inv.then(&self.affine_at(eased));
+        delta.is_finite().then_some(delta)
+    }
+
+    /// Current world-space collision delta transform at `smoothstep(self.progress)`.
+    pub fn current_collision_delta_affine(&self) -> Option<Affine> {
+        self.delta_affine_at(smoothstep(self.progress))
     }
 
     /// Interaction prompt shown when the player aims at this door.
@@ -1347,6 +1403,25 @@ impl DoorsState {
             .find(|d| d.story_tag.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(tag)))
     }
 
+    /// Returns `(collision_source, delta_affine)` for the animated door (or door attachment)
+    /// identified by `key` so [`crate::movement::level::LevelCollision::set_source_transform`]
+    /// tracks live door motion (Wave G2-1; **UNVERIFIED**).
+    pub fn collision_delta_for_key(&self, key: ExportKey) -> Option<(u32, Affine)> {
+        for door in &self.doors {
+            if door.key == key {
+                let src = door.collision_source?;
+                return Some((src, door.current_collision_delta_affine()?));
+            }
+            for att in &door.attachments {
+                if att.key == key {
+                    let src = att.collision_source?;
+                    return Some((src, door.current_collision_delta_affine()?));
+                }
+            }
+        }
+        None
+    }
+
     pub fn aimed_index(&self) -> Option<usize> {
         self.aimed
     }
@@ -1782,15 +1857,51 @@ pub fn smoothstep(t: f32) -> f32 {
     x * x * (3.0 - 2.0 * x)
 }
 
-/// Heuristic check: is `placement` an interactive door `Engine.InterpActor`? (**UNVERIFIED** host heuristic).
+/// Heuristic check: is `placement` an interactive door `Engine.InterpActor` or
+/// `WillowGame.WillowInteractiveObject` door/gate? (**UNVERIFIED** host heuristic).
 pub fn is_door_candidate(placement: &Placement) -> bool {
-    if placement.owner_class != "Engine.InterpActor" || placement.is_hidden() {
+    let is_interp_actor = placement.owner_class == "Engine.InterpActor";
+    let is_interactive_obj = placement.owner_class == "WillowGame.WillowInteractiveObject"
+        || placement.owner_class.ends_with(".WillowInteractiveObject");
+    if (!is_interp_actor && !is_interactive_obj) || placement.is_hidden() {
         return false;
     }
     let mesh_lower = placement.mesh.to_ascii_lowercase();
     let path_lower = placement.path.to_ascii_lowercase();
 
     let mesh_short = mesh_lower.rsplit('.').next().unwrap_or(&mesh_lower);
+
+    // For `WillowInteractiveObject` placements, strictly exclude loot containers, weapon lockers,
+    // vending machines, buttons, switches, and piles so only true doors/gates match.
+    if is_interactive_obj {
+        const IO_EXCLUDE: &[&str] = &[
+            "locker",
+            "chest",
+            "crate",
+            "box",
+            "safe",
+            "vending",
+            "button",
+            "switch",
+            "lever",
+            "pile",
+            "toilet",
+            "dumpster",
+            "mailbox",
+            "cabinet",
+            "fasttravel",
+            "catcharide",
+            "bank",
+            "stash",
+            "vendor",
+        ];
+        if IO_EXCLUDE
+            .iter()
+            .any(|kw| mesh_short.contains(kw) || path_lower.contains(kw))
+        {
+            return false;
+        }
+    }
 
     // Strictly exclude UI/menu backdrop meshes (e.g. `FX_Shared_Mesh.Meshes.FlashMenuBackground`)
     // from interactive door discovery regardless of actor/path naming (lane W2-AI-DOORS; UNVERIFIED).
@@ -3398,7 +3509,7 @@ pub fn seed_early_game_story_interactables(map_stem: &str) -> StoryInteractables
             .with_prompt("[E] Flip Breaker")
             .with_auto_open_door(true),
             StoryInteractable::story_pickup(
-                "claptrap_cabinet",
+                "pistol_cabinet",
                 "Gun Cabinet",
                 [360.0, 120.0, 120.0],
                 Some("starter_pistol".to_string()),
@@ -4391,7 +4502,8 @@ mod story_tests {
         let glacial_intro = seed_early_game_story_interactables("GlacialIntro_P");
         let glacial = seed_early_game_story_interactables("Glacial_P.upk");
         assert_eq!(glacial_intro.len(), glacial.len());
-        assert!(glacial.get_by_id("claptrap_cabinet").is_some());
+        assert!(glacial.get_by_id("pistol_cabinet").is_some());
+        assert!(glacial.get_by_id("claptrap_cabinet").is_none());
         assert!(glacial.get_by_id("claptrap_eye").is_some());
         assert!(glacial.get_by_id("claptrap_place_switch").is_some());
 

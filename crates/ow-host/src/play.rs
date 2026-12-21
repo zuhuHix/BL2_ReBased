@@ -1668,6 +1668,24 @@ pub struct PlayWorld {
     recent_kismet_ai_cmds: std::collections::VecDeque<ow_mission::kismet::KismetAiCommand>,
     /// Bounded FIFO log of recent live `KismetMissionCommand`s (`MAX_KISMET_LIVE_COMMAND_LOG`; **UNVERIFIED**).
     recent_kismet_mission_cmds: std::collections::VecDeque<ow_mission::kismet::KismetMissionCommand>,
+    /// Optional full [`crate::movement::level::LevelCollision`] holding dynamic blocking volumes,
+    /// per-source labels, and dynamic door/InterpActor rigid collision transforms (Wave G2-1; **UNVERIFIED**).
+    level_collision: Option<crate::movement::level::LevelCollision>,
+    /// Optional per-source mesh/material labels (`Brush::source -> label`) for dynamic `FootstepSurface`
+    /// classification from `Mover::ground_source()` (Wave G2-1; **UNVERIFIED**).
+    collision_source_labels: DetMap<u32, String>,
+    /// True once new-game `Glacial_P` opening white fade (`1.0 -> 0.0`) has been seeded into `KismetRuntime`.
+    opening_white_fade_seeded: bool,
+    /// Monotonic gameplay level-up counter incremented on real level-ups for `Bl2HudState` (`p1.levelup`).
+    level_up_count: u32,
+    /// Index of the most recently activated downstream New-U checkpoint in `self.fast_travel_stations`.
+    active_new_u_station_idx: Option<usize>,
+    /// Last generic (non-Sanctuary) `MissionLogTabView` emitted on `Snapshot::mission_log_view` (idle caching).
+    last_generic_mission_log_view: Option<MissionLogTabView>,
+    /// Latest computed outdoor sky-visibility exposure (`0.0` indoors, `1.0` open sky).
+    last_weather_exposure: f32,
+    /// Latest classified floor [`crate::audio::FootstepSurface`] from `Mover::ground_source()`.
+    last_footstep_surface: crate::audio::FootstepSurface,
 }
 
 /// Shared handle exposing [`crate::missions_movie::MissionTurnInState`] between [`PlayWorld`] and
@@ -1680,6 +1698,11 @@ pub type MissionTurnInHandle = Rc<RefCell<crate::missions_movie::MissionTurnInSt
 enum PendingMissionTurnIn {
     /// Chapter 1 `Ep1_WeaponLocker` (`My First Gun`) reward turn-in.
     EarlyCampaignPistolCabinet {
+        player_feet: [f32; 3],
+        forward: [f32; 3],
+    },
+    /// Chapter 1 Beat 11 Claptrap's Eye return (`Blindsided`) reward turn-in.
+    EarlyCampaignClaptrapEyeReturn {
         player_feet: [f32; 3],
         forward: [f32; 3],
     },
@@ -1710,6 +1733,9 @@ struct EarlyCampaignFrameAccum {
     mission_tracker: Option<MissionTrackerState>,
     interact_prompt: Option<String>,
     pistol_cabinet_open_frac: Option<f32>,
+    eye_rip_color_scale: Option<[f32; 3]>,
+    hide_rotating_fan: bool,
+    eye_sparks_active: bool,
     stepped: bool,
 }
 
@@ -2266,7 +2292,483 @@ impl PlayWorld {
             next_kismet_dialog_line_id: 0x4B49_534D_0000_0001,
             recent_kismet_ai_cmds: std::collections::VecDeque::new(),
             recent_kismet_mission_cmds: std::collections::VecDeque::new(),
+            level_collision: None,
+            collision_source_labels: DetMap::new(),
+            opening_white_fade_seeded: false,
+            level_up_count: 0,
+            active_new_u_station_idx: None,
+            last_generic_mission_log_view: None,
+            last_weather_exposure: 1.0,
+            last_footstep_surface: crate::audio::FootstepSurface::Concrete,
         }
+    }
+
+    /// Attaches full [`crate::movement::level::LevelCollision`] (including `DynamicBlockingVolume`
+    /// sources, per-source material/mesh labels, and dynamic door rigid transforms; Wave G2-1).
+    pub fn with_level_collision(mut self, lc: crate::movement::level::LevelCollision) -> Self {
+        self.world = lc.with_applied_source_transforms();
+        for (&src, lbl) in &lc.extra_source_labels {
+            self.collision_source_labels.insert(src, lbl.clone());
+        }
+        self.level_collision = Some(lc);
+        self
+    }
+
+    /// Read-only access to the attached [`crate::movement::level::LevelCollision`], if any.
+    pub fn level_collision(&self) -> Option<&crate::movement::level::LevelCollision> {
+        self.level_collision.as_ref()
+    }
+
+    /// Attaches explicit `Brush::source -> material/mesh label` metadata for dynamic
+    /// `Mover::ground_source()` -> [`crate::audio::FootstepSurface`] classification (Wave G2-1).
+    pub fn with_collision_source_labels(mut self, labels: DetMap<u32, String>) -> Self {
+        for (src, lbl) in labels {
+            self.collision_source_labels.insert(src, lbl);
+        }
+        self
+    }
+
+    /// Applies Kismet `DynamicBlockingVolume` collision toggles onto [`Self::level_collision`]
+    /// (or matching `self.collision_source_labels` when no `LevelCollision` is attached) and
+    /// mirrors them onto `self.world` + `self.pending_collision_toggles` (Wave G2-1).
+    pub fn apply_kismet_collision_toggles(
+        &mut self,
+        toggles: &[crate::world::kismet_runtime::KismetCollisionToggleCommand],
+    ) -> usize {
+        if toggles.is_empty() {
+            return 0;
+        }
+        let mut applied = 0usize;
+        if let Some(lc) = self.level_collision.as_mut() {
+            applied = crate::world::apply_kismet_collision_toggles(lc, toggles);
+            if applied > 0 {
+                for toggle in toggles {
+                    if let Some(src) = lc.dynamic_blocking_volume_source(&toggle.actor_path) {
+                        let prev = self.world.is_source_enabled(src);
+                        self.world.set_source_enabled(src, toggle.enabled);
+                        if prev != toggle.enabled {
+                            self.pending_collision_toggles.push((src, toggle.enabled));
+                        }
+                    }
+                }
+            }
+            return applied;
+        }
+        for toggle in toggles {
+            let needle_leaf = toggle
+                .actor_path
+                .rsplit(['.', ':'])
+                .next()
+                .unwrap_or(&toggle.actor_path);
+            let matched: Vec<u32> = self
+                .collision_source_labels
+                .iter()
+                .filter_map(|(&src, lbl)| {
+                    let lbl_leaf = lbl.rsplit(['.', ':']).next().unwrap_or(lbl);
+                    (lbl.eq_ignore_ascii_case(&toggle.actor_path)
+                        || lbl_leaf.eq_ignore_ascii_case(needle_leaf))
+                    .then_some(src)
+                })
+                .collect();
+            for src in matched {
+                let prev = self.world.is_source_enabled(src);
+                self.world.set_source_enabled(src, toggle.enabled);
+                if prev != toggle.enabled {
+                    self.pending_collision_toggles.push((src, toggle.enabled));
+                }
+                applied += 1;
+            }
+        }
+        applied
+    }
+
+    /// Returns `true` once the player has reached BL2's Action Skill unlock level (`level >= 5`;
+    /// Wave G2-1; **UNVERIFIED**).
+    pub fn is_action_skill_unlocked(&self) -> bool {
+        self.player_level >= 5
+    }
+
+    /// Monotonic count of real gameplay level-ups for native `Bl2HudState` (`p1.levelup`).
+    pub fn level_up_count(&self) -> u32 {
+        self.level_up_count
+    }
+
+    /// Mutable access to the H4 player [`Mover`] for synthetic integration tests and host positioning.
+    pub fn mover_mut(&mut self) -> &mut Mover {
+        &mut self.mover
+    }
+
+    /// Grants player XP through the live level-up path (incrementing `level_up_count` on real level-ups).
+    pub fn grant_player_xp(&mut self, xp: u32) {
+        self.award_player_xp(xp);
+    }
+
+    /// Sets the carried ammo reserve for a specific [`WeaponFamily`].
+    pub fn set_ammo_reserve(&mut self, family: WeaponFamily, amount: i32) {
+        let idx = family_index(family);
+        if idx < self.ammo_reserves.len() {
+            self.ammo_reserves[idx] = amount.clamp(0, self.ammo_caps[idx]);
+        }
+    }
+
+    /// Sets the carried grenade count and capacity.
+    pub fn set_grenade_count(&mut self, count: u32, max: u32) {
+        self.grenade_max = max.max(1);
+        self.grenade_count = count.min(self.grenade_max);
+    }
+
+    /// Replaces the equipped [`PlayLoadout`] and updates the active weapon gun state.
+    pub fn set_loadout(&mut self, loadout: PlayLoadout) {
+        if let Some(slot) = loadout.active_slot() {
+            self.gun = slot.gun.clone();
+            self.pending_gun_swap = Some(slot.gun.clone());
+        }
+        self.loadout = Some(loadout);
+        self.loadout_revision = self.loadout_revision.wrapping_add(1);
+    }
+
+    /// Returns `true` when fast travel is unlocked for the current map/session (always `true`
+    /// outside fresh pre-unlock `Glacial_P`).
+    fn is_fast_travel_unlocked_for_pause(&self) -> bool {
+        if !crate::ai::is_glacial_story_map(&self.map_label) {
+            return true;
+        }
+        self.early_campaign.as_ref().is_some_and(|ec| {
+            let save = ec.save_state();
+            !save.unlocked_fast_travel_stations.is_empty()
+                || save.has_story_flag(crate::early_campaign::FLAG_GLACIAL_EXIT_UNLOCKED)
+        })
+    }
+
+    /// Casts 5 upward sky-visibility traces (`+1200 uu`: straight up + 4 angled rays) from eye
+    /// position against `self.world`, returning outdoor exposure in `0.0..=1.0` (`0.0` indoors
+    /// under a shelter roof, `1.0` open sky; Wave G2-1; **UNVERIFIED**).
+    pub fn compute_weather_exposure(&self) -> f32 {
+        if self.world.brushes().is_empty() {
+            return 1.0;
+        }
+        let eye = self.mover.eye();
+        if !eye.iter().all(|c| c.is_finite()) {
+            return 1.0;
+        }
+        let ray_len = 1_200.0_f64;
+        let zero = 0.0_f64;
+        let tilt = 0.35_f64;
+        let up = sqrt_f64(1.0 - tilt * tilt);
+        let rays = [
+            [zero, zero, 1.0],
+            [tilt, zero, up],
+            [-tilt, zero, up],
+            [zero, tilt, up],
+            [zero, -tilt, up],
+        ];
+        const PROBE: Shape = Shape::Cylinder {
+            radius: 2.0,
+            half_height: 2.0,
+        };
+        let start = [eye[0], eye[1], eye[2] + 16.0];
+        let mut clear = 0u32;
+        for dir in rays {
+            let end = [
+                start[0] + dir[0] * ray_len,
+                start[1] + dir[1] * ray_len,
+                start[2] + dir[2] * ray_len,
+            ];
+            let hit = self.world.trace(&PROBE, start, end);
+            if !hit.start_solid && !hit.blocked() {
+                clear += 1;
+            }
+        }
+        (clear as f32 / rays.len() as f32).clamp(0.0, 1.0)
+    }
+
+    /// Classifies `Mover::ground_source()` into a [`crate::audio::FootstepSurface`] using attached
+    /// source mesh/material labels, falling back to `footstep_surface_for_map(&self.map_label)`
+    /// (Wave G2-1; **UNVERIFIED**).
+    pub fn compute_footstep_surface(&self) -> crate::audio::FootstepSurface {
+        let map_default = crate::audio::footstep_surface_for_map(&self.map_label);
+        let Some(src) = self.mover.ground_source() else {
+            return map_default;
+        };
+        let label = self
+            .collision_source_labels
+            .get(&src)
+            .map(String::as_str)
+            .or_else(|| {
+                self.level_collision
+                    .as_ref()
+                    .and_then(|lc| lc.extra_source_labels.get(&src))
+                    .map(String::as_str)
+            })
+            .or_else(|| self.labels.get(src as usize).map(String::as_str));
+        label
+            .and_then(crate::audio::cues::try_classify_footstep_surface)
+            .unwrap_or(map_default)
+    }
+
+    /// Dynamically activates the nearest downstream New-U checkpoint station on proximity
+    /// (`<= 420 uu`), updating `self.active_new_u_station_idx` and `self.host_down`'s respawn
+    /// station so respawns always use the player's latest reached checkpoint (Wave G2-1).
+    fn update_active_new_u_checkpoint(&mut self) {
+        let stations = self.fast_travel_stations.stations();
+        if stations.is_empty() {
+            return;
+        }
+        const ACTIVATE_RADIUS_SQ: f64 = 420.0 * 420.0;
+        let loc = self.mover.location;
+        let mut nearest: Option<(usize, f64)> = None;
+        for (idx, st) in stations.iter().enumerate() {
+            if !st.location.iter().all(|c| c.is_finite()) {
+                continue;
+            }
+            let dx = loc[0] - f64::from(st.location[0]);
+            let dy = loc[1] - f64::from(st.location[1]);
+            let dz = (loc[2] - f64::from(st.location[2])).abs();
+            let d2 = dx * dx + dy * dy;
+            if d2 <= ACTIVATE_RADIUS_SQ && dz <= 260.0 && nearest.is_none_or(|(_, bd)| d2 < bd) {
+                nearest = Some((idx, d2));
+            }
+        }
+        if let Some((idx, _)) = nearest
+            && self.active_new_u_station_idx != Some(idx)
+        {
+            self.active_new_u_station_idx = Some(idx);
+            if let Some(st) = self.fast_travel_stations.stations().get(idx) {
+                let rot = st
+                    .exit_points
+                    .first()
+                    .map(|ep| ep.rotation)
+                    .unwrap_or(st.rotation);
+                let respawn_loc = st
+                    .exit_points
+                    .first()
+                    .map(|ep| [f64::from(ep.location[0]), f64::from(ep.location[1]), f64::from(ep.location[2])])
+                    .unwrap_or([f64::from(st.location[0]), f64::from(st.location[1]), f64::from(st.location[2])]);
+                self.host_down.set_respawn_station(respawn_loc, rot);
+            }
+        }
+    }
+
+    /// Resolves `(station_loc, exit_loc, exit_rot)` preferring the player's dynamically activated
+    /// New-U checkpoint and its cooked exit/station yaw (never hardcoding `16384`; Wave G2-1).
+    fn select_active_new_u_respawn_pose(
+        &mut self,
+        fallback_loc: [f32; 3],
+        fallback_rot: Rotator,
+    ) -> ([f32; 3], [f32; 3], Rotator) {
+        let primary_idx = self
+            .fast_travel_stations
+            .primary_fast_travel()
+            .and_then(|p| {
+                self.fast_travel_stations
+                    .stations()
+                    .iter()
+                    .position(|s| s.path == p.path)
+            });
+        // If a downstream New-U checkpoint (distinct from primary) was dynamically activated,
+        // respawn from that checkpoint using its cooked exit point / yaw.
+        if let Some(idx) = self.active_new_u_station_idx
+            && Some(idx) != primary_idx
+            && let Some(st) = self.fast_travel_stations.stations().get(idx)
+        {
+            let station_loc = st.location;
+            if let Some(ep) = st.exit_points.first() {
+                return (
+                    station_loc,
+                    ep.location,
+                    Rotator::new(0, frame::normalize_axis(ep.rotation.yaw), 0),
+                );
+            }
+            return (
+                station_loc,
+                [station_loc[0], station_loc[1], station_loc[2] + 80.0],
+                Rotator::new(0, frame::normalize_axis(st.rotation.yaw), 0),
+            );
+        }
+        if let Some(primary) = self.fast_travel_stations.primary_fast_travel() {
+            let station_loc = primary.location;
+            let cooked_rot = Rotator::new(0, frame::normalize_axis(primary.rotation.yaw), 0);
+            if let Some((exit_loc, yaw_deg)) = self.fast_travel_stations.next_respawn_exit_point() {
+                let yaw_ru = (f64::from(yaw_deg) * 65536.0 / 360.0).round() as i32;
+                return (station_loc, exit_loc, Rotator::new(0, frame::normalize_axis(yaw_ru), 0));
+            }
+            return (station_loc, fallback_loc, cooked_rot);
+        }
+        (fallback_loc, fallback_loc, fallback_rot)
+    }
+
+    /// Formats a cooked map package stem for the Pause Menu header while preserving custom
+    /// display labels verbatim (e.g. `"Glacial_P"` -> `"Windshear Waste"`, `"SynthSanctuary"` -> `"SynthSanctuary"`).
+    fn pause_map_display_name(map_label: &str) -> String {
+        let stem = map_label
+            .rsplit([':', '/', '\\', '.'])
+            .next()
+            .unwrap_or(map_label)
+            .trim();
+        let lower = stem.to_ascii_lowercase();
+        if lower == "glacial_p" || lower == "glacialintro_p" {
+            return "Windshear Waste".to_string();
+        }
+        if lower == "southernshelf_p" {
+            return "Southern Shelf".to_string();
+        }
+        if lower == "sanctuary_p" || lower == "sanctuaryair_p" {
+            return "Sanctuary".to_string();
+        }
+        if lower == "interlude_p" {
+            return "Three Horns - Divide".to_string();
+        }
+        if lower == "ice_p" {
+            return "Three Horns - Valley".to_string();
+        }
+        if lower == "frost_p" {
+            return "Frostburn Canyon".to_string();
+        }
+        if lower == "dam_p" {
+            return "Bloodshot Stronghold".to_string();
+        }
+        if stem.contains('_') || map_label.contains('/') || map_label.contains('\\') || map_label.contains('.') {
+            map_display_name(map_label)
+        } else {
+            map_label.to_string()
+        }
+    }
+
+    /// Dispatches a Pause Menu action cleanly in `PlayWorld`:
+    /// - `ToggleOptionsHint` opens the interactive Pause -> Options submenu (`pause_options_open = true`)
+    ///   instead of silently toggling `RespawnSpeedMode`.
+    /// - `ReturnToSanctuary` is blocked while on `Glacial_P` before fast-travel unlock.
+    fn handle_pause_action(&mut self, action: PauseMenuAction) {
+        match action {
+            PauseMenuAction::ToggleOptionsHint => {
+                self.open_pause_options();
+            }
+            PauseMenuAction::ReturnToSanctuary if !self.is_fast_travel_unlocked_for_pause() => {
+                self.pause_menu.status_note =
+                    Some("Fast Travel is locked until you reach Southern Shelf.".to_string());
+            }
+            other => {
+                self.execute_pause_action(other);
+            }
+        }
+    }
+
+    /// Builds a generic [`MissionLogTabView`] from `early_campaign` + `campaign_missions` so the
+    /// ECHO Mission Log tab works on ALL maps (not only `Sanctuary_P`; Wave G2-1).
+    fn build_generic_mission_log_view(
+        &self,
+        early_tracker: Option<&MissionTrackerState>,
+    ) -> Option<MissionLogTabView> {
+        if self.early_campaign.as_ref().is_some_and(|ec| !ec.is_hud_booted()) {
+            return None;
+        }
+        let need = xp_required_for_next_level(self.player_level).max(1);
+        let xp_pct = ((self.player_experience.max(0) * 100) / need).clamp(0, 99) as u8;
+        if let Some(tracker) = early_tracker {
+            let objectives: Vec<MissionObjectiveView> = tracker
+                .lines
+                .iter()
+                .map(|l| MissionObjectiveView {
+                    label: l.text.clone(),
+                    completed: l.complete,
+                    optional: l.optional,
+                    progress: None,
+                })
+                .collect();
+            let mut tracked_missions = vec![MissionEntryView {
+                title: tracker.mission.clone(),
+                level: self.player_level.max(1),
+                completed: false,
+                tracked: true,
+            }];
+            if let Some(ec) = self.early_campaign.as_ref() {
+                for (mid, rec) in &ec.save_state().mission_progress {
+                    if rec.status == ow_save::campaign::MissionSaveStatus::Completed {
+                        let label = mid.replace('_', " ").to_ascii_uppercase();
+                        if !tracked_missions
+                            .iter()
+                            .any(|e| e.title.eq_ignore_ascii_case(&label))
+                        {
+                            tracked_missions.push(MissionEntryView {
+                                title: label,
+                                level: 1,
+                                completed: true,
+                                tracked: false,
+                            });
+                        }
+                    }
+                }
+            }
+            let (reward_xp, reward_credits) = if tracker
+                .mission
+                .to_ascii_uppercase()
+                .contains("MY FIRST GUN")
+            {
+                (
+                    crate::early_campaign::MY_FIRST_GUN_REWARD_XP,
+                    crate::early_campaign::MY_FIRST_GUN_REWARD_CASH,
+                )
+            } else if tracker
+                .mission
+                .to_ascii_uppercase()
+                .contains("BLINDSIDED")
+            {
+                let blindsided_reward = (200, 65);
+                blindsided_reward
+            } else {
+                let default_reward = (150, 50);
+                default_reward
+            };
+            return Some(MissionLogTabView {
+                active_mission_title: tracker.mission.clone(),
+                active_mission_summary: objectives
+                    .first()
+                    .map(|o| o.label.clone())
+                    .unwrap_or_default(),
+                active_mission_level: self.player_level.max(1),
+                active_mission_reward_xp: reward_xp,
+                active_mission_reward_credits: reward_credits,
+                objectives,
+                tracked_missions,
+                player_level: self.player_level.max(1),
+                xp_percent: xp_pct,
+            });
+        }
+        if self.early_campaign.is_none() {
+            return None;
+        }
+        let (title, lines) = self.campaign_missions.hud_tracker_lines();
+        if title.is_empty() {
+            return None;
+        }
+        let objectives: Vec<MissionObjectiveView> = lines
+            .into_iter()
+            .map(|l| MissionObjectiveView {
+                label: l,
+                completed: false,
+                optional: false,
+                progress: None,
+            })
+            .collect();
+        Some(MissionLogTabView {
+            active_mission_title: title.clone(),
+            active_mission_summary: objectives
+                .first()
+                .map(|o| o.label.clone())
+                .unwrap_or_default(),
+            active_mission_level: self.player_level.max(1),
+            active_mission_reward_xp: 0,
+            active_mission_reward_credits: 0,
+            objectives,
+            tracked_missions: vec![MissionEntryView {
+                title,
+                level: self.player_level.max(1),
+                completed: false,
+                tracked: true,
+            }],
+            player_level: self.player_level.max(1),
+            xp_percent: xp_pct,
+        })
     }
 
     /// Enables or disables the two-page BL2 `UI_Mission.MissionInterface` turn-in modal for
@@ -2977,11 +3479,33 @@ impl PlayWorld {
         if let Some(ec) = self.early_campaign.as_mut() {
             ec.set_kismet_live_authority(self.kismet_live_authority);
         }
+        let world_ref = &self.world;
         let mut frame_out = self
             .early_campaign
             .as_mut()
             .expect("early_campaign checked above")
-            .step(ec_dt, player_feet, player_yaw_rad, &mut self.doors);
+            .step_with_obstacle_probe(
+                ec_dt,
+                player_feet,
+                player_yaw_rad,
+                &mut self.doors,
+                |from, to| {
+                    if world_ref.brushes().is_empty()
+                        || !from.iter().all(|c| c.is_finite())
+                        || !to.iter().all(|c| c.is_finite())
+                    {
+                        return false;
+                    }
+                    const CLAPTRAP_PROBE: Shape = Shape::Cylinder {
+                        radius: 22.0,
+                        half_height: 28.0,
+                    };
+                    let start = [f64::from(from[0]), f64::from(from[1]), f64::from(from[2]) + 36.0];
+                    let end = [f64::from(to[0]), f64::from(to[1]), f64::from(to[2]) + 36.0];
+                    let hit = world_ref.trace(&CLAPTRAP_PROBE, start, end);
+                    !hit.start_solid && hit.blocked() && hit.fraction < 0.95 && hit.normal[2].abs() < 0.5
+                },
+            );
         self.boss_intro_freeze_active =
             frame_out.boss_intro_card.is_some() || frame_out.freeze_frame_alpha > 0.5;
         if let Some(ec) = self.early_campaign.as_mut() {
@@ -3025,6 +3549,10 @@ impl PlayWorld {
                     || dialog.event_name.as_deref().is_some_and(|ev| {
                         self.kismet_dispatched_event_names
                             .contains(&ev.trim().to_ascii_lowercase())
+                            || self
+                                .early_campaign
+                                .as_ref()
+                                .is_some_and(|ec| ec.was_live_kismet_vo_fired(ev))
                     }));
             if duplicate_of_live_kismet {
                 self.kismet_live_telemetry.stand_in_dialogs_suppressed = self
@@ -3144,6 +3672,9 @@ impl PlayWorld {
         accum.mission_tracker = frame_out.mission_tracker;
         accum.interact_prompt = frame_out.interact_prompt;
         accum.pistol_cabinet_open_frac = Some(frame_out.pistol_cabinet_open_frac);
+        accum.eye_rip_color_scale = frame_out.eye_rip_color_scale;
+        accum.hide_rotating_fan = frame_out.hide_rotating_fan;
+        accum.eye_sparks_active = frame_out.eye_sparks_active;
         accum.story_dialog_requests.extend(frame_out.dialog_requests);
         accum.story_world_sfx_events.extend(frame_out.world_sfx_events);
         self.last_early_campaign_actors = frame_out.actors;
@@ -3272,11 +3803,25 @@ impl PlayWorld {
                 let spawned = self
                     .loot
                     .spawn_perched_weapon_pickup(pos, yaw_deg, pitch_deg, display_slot);
+                // Preserve full cooked `"Item1"` socket orientation (including roll!).
+                let [fwd, right, up] = rotator_axes(rot);
+                let basis = [
+                    [fwd[0] as f32, fwd[1] as f32, fwd[2] as f32],
+                    [right[0] as f32, right[1] as f32, right[2] as f32],
+                    [up[0] as f32, up[1] as f32, up[2] as f32],
+                ];
+                if basis.iter().flatten().all(|c| c.is_finite()) {
+                    let _ = self.loot.set_pickup_orientation(spawned, Some(basis));
+                }
                 self.cabinet_perched_pistol_id = Some(spawned);
                 spawned
             }
         };
-        let doors_closed = !cab_open_frac.is_finite() || cab_open_frac <= 0.05;
+        let doors_opened = self
+            .early_campaign
+            .as_ref()
+            .is_some_and(|ec| ec.is_pistol_cabinet_doors_opened());
+        let doors_closed = !doors_opened && (!cab_open_frac.is_finite() || cab_open_frac <= 0.05);
         let _ = self.loot.set_pickup_display_gate(id, doors_closed, doors_closed);
     }
 
@@ -3912,6 +4457,35 @@ impl PlayWorld {
             }
             return true;
         }
+        // Beat 11 Eye Return turn-in modal when returning Claptrap's Eye (`BLINDSIDED`).
+        if self.mission_turn_in_modal_enabled
+            && !self.mission_turn_in.borrow().is_open()
+            && self.should_open_claptrap_eye_return_turn_in_modal(player_feet)
+        {
+            let view = crate::missions_movie::MissionTurnInView {
+                title: "Blindsided".to_string(),
+                is_story: true,
+                level: 1,
+                difficulty: "normal".to_string(),
+                summary: "Return Claptrap's eye to him.".to_string(),
+                description: "Hand Claptrap his recovered eye so he can open the barge gate to Southern Shelf.".to_string(),
+                turn_in_giver: "Claptrap".to_string(),
+                xp_reward: 200,
+                cash_reward: 65,
+                gear_reward: None,
+                is_accept_vs_turnin: false,
+            };
+            self.mission_turn_in.borrow_mut().open_turn_in(view);
+            self.pending_mission_turn_in = Some(PendingMissionTurnIn::EarlyCampaignClaptrapEyeReturn {
+                player_feet,
+                forward,
+            });
+            {
+                let mut stats = self.stats.borrow_mut();
+                stats.interact_uses = stats.interact_uses.saturating_add(1);
+            }
+            return true;
+        }
         let outcome = match self.early_campaign.as_mut() {
             Some(ec) => ec.interact(player_feet, forward, &mut self.doors),
             None => None,
@@ -3932,7 +4506,7 @@ impl PlayWorld {
         true
     }
 
-    fn should_open_pistol_cabinet_turn_in_modal(&self, player_feet: [f32; 3]) -> bool {
+    fn is_near_unlocked_pistol_cabinet(&self, player_feet: [f32; 3]) -> bool {
         let Some(ec) = self.early_campaign.as_ref() else {
             return false;
         };
@@ -3958,6 +4532,30 @@ impl PlayWorld {
         let dist = sqrt_f64(dx * dx + dy * dy + dz * dz);
         let range = f64::from(cab.hit_radius_uu.max(180.0));
         dist.is_finite() && dist <= range
+    }
+
+    fn should_open_pistol_cabinet_turn_in_modal(&self, player_feet: [f32; 3]) -> bool {
+        self.early_campaign
+            .as_ref()
+            .is_some_and(|ec| ec.is_pistol_cabinet_doors_opened())
+            && self.is_near_unlocked_pistol_cabinet(player_feet)
+    }
+
+    fn should_open_claptrap_eye_return_turn_in_modal(&self, player_feet: [f32; 3]) -> bool {
+        let Some(ec) = self.early_campaign.as_ref() else {
+            return false;
+        };
+        if !ec.is_ready_to_return_claptrap_eye() {
+            return false;
+        }
+        let Some(ct_pos) = ec.actor_position("claptrap") else {
+            return false;
+        };
+        let dx = f64::from(ct_pos[0] - player_feet[0]);
+        let dy = f64::from(ct_pos[1] - player_feet[1]);
+        let dz = f64::from(ct_pos[2] - player_feet[2]);
+        let dist = sqrt_f64(dx * dx + dy * dy + dz * dz);
+        dist.is_finite() && dist <= 260.0
     }
 
     fn build_my_first_gun_turn_in_view(&self) -> crate::missions_movie::MissionTurnInView {
@@ -4030,8 +4628,8 @@ impl PlayWorld {
             description: "Take the pistol inside to equip your first firearm and initialize your weapon HUD."
                 .to_string(),
             turn_in_giver: "Cabinet".to_string(),
-            xp_reward: 65,
-            cash_reward: 0,
+            xp_reward: crate::early_campaign::MY_FIRST_GUN_REWARD_XP,
+            cash_reward: crate::early_campaign::MY_FIRST_GUN_REWARD_CASH,
             gear_reward,
             is_accept_vs_turnin: false,
         }
@@ -4086,6 +4684,10 @@ impl PlayWorld {
     ) {
         match pending {
             PendingMissionTurnIn::EarlyCampaignPistolCabinet {
+                player_feet,
+                forward,
+            }
+            | PendingMissionTurnIn::EarlyCampaignClaptrapEyeReturn {
                 player_feet,
                 forward,
             } => {
@@ -5482,6 +6084,7 @@ impl PlayWorld {
                 self.player_experience -= need;
                 self.player_level = self.player_level.saturating_add(1).min(MAX_LEVEL);
                 self.saved_skill_points_unspent = self.saved_skill_points_unspent.saturating_add(1);
+                self.level_up_count = self.level_up_count.saturating_add(1);
                 leveled_up = true;
             } else {
                 break;
@@ -6120,11 +6723,33 @@ impl PlayWorld {
             } else {
                 (origin, container_yaw_deg, 0.0, None)
             };
-            let rest_pos = [
-                origin[0] + drop_spec.velocity[0] * 0.38,
-                origin[1] + drop_spec.velocity[1] * 0.38,
-                (origin[2] - 28.0).max((self.mover.location[2] - self.mover.params.shape.half_height()) as f32),
-            ];
+            let drop_probe_up = 64.0;
+            let drop_probe_down = 600.0;
+            let floor_z_fallback = self
+                .probe_story_actor_floor_z(
+                    [
+                        origin[0] + drop_spec.velocity[0] * 0.35,
+                        origin[1] + drop_spec.velocity[1] * 0.35,
+                        origin[2],
+                    ],
+                    drop_probe_up,
+                    drop_probe_down,
+                )
+                .map(|z| z + crate::loot::LOOT_REST_Z_OFFSET_UU)
+                .unwrap_or(origin[2] - 28.0);
+            let spawn_ballistic_item =
+                |loot: &mut LootWorldState,
+                 kind: LootPickupKind,
+                 flavor: Option<crate::loot::StaticPickupFlavor>| {
+                    let _ = loot.spawn_pickup_ballistic(
+                        origin,
+                        drop_spec.velocity,
+                        floor_z_fallback,
+                        kind,
+                        flavor,
+                        None,
+                    );
+                };
             let spawn_perched_item =
                 |loot: &mut LootWorldState,
                  kind: LootPickupKind,
@@ -6177,62 +6802,51 @@ impl PlayWorld {
                             Some(crate::loot::StaticPickupFlavor::AmmoBox(fam)),
                         );
                     } else {
-                        self.loot.spawn_pickup_with_arc(origin, rest_pos, kind, None);
+                        spawn_ballistic_item(
+                            &mut self.loot,
+                            kind,
+                            Some(crate::loot::StaticPickupFlavor::AmmoBox(fam)),
+                        );
                     }
                 }
                 ContainerDropItemKind::GrenadePickup => {
+                    let kind = LootPickupKind::Grenade { amount: 1 };
+                    let flavor = Some(crate::loot::StaticPickupFlavor::GrenadePickup);
                     if perched {
-                        spawn_perched_item(
-                            &mut self.loot,
-                            LootPickupKind::Ammo {
-                                family: WeaponFamily::Launcher,
-                                amount: 1,
-                            },
-                            Some(crate::loot::StaticPickupFlavor::GrenadePickup),
-                        );
+                        spawn_perched_item(&mut self.loot, kind, flavor);
                     } else {
-                        self.loot.spawn_grenade_pickup(origin, rest_pos, 1, None);
+                        spawn_ballistic_item(&mut self.loot, kind, flavor);
                     }
                 }
                 ContainerDropItemKind::HealthVial => {
                     let kind = LootPickupKind::Health { amount: 35.0 };
+                    let flavor = Some(crate::loot::StaticPickupFlavor::HealthVial);
                     if perched {
-                        spawn_perched_item(
-                            &mut self.loot,
-                            kind,
-                            Some(crate::loot::StaticPickupFlavor::HealthVial),
-                        );
+                        spawn_perched_item(&mut self.loot, kind, flavor);
                     } else {
-                        self.loot.spawn_pickup_with_arc(origin, rest_pos, kind, None);
+                        spawn_ballistic_item(&mut self.loot, kind, flavor);
                     }
                 }
                 ContainerDropItemKind::MoneyStack(amount) => {
                     let kind = LootPickupKind::Cash { amount: amount.max(1) };
+                    let flavor = Some(crate::loot::StaticPickupFlavor::CashStack);
                     if perched {
-                        spawn_perched_item(
-                            &mut self.loot,
-                            kind,
-                            Some(crate::loot::StaticPickupFlavor::CashStack),
-                        );
+                        spawn_perched_item(&mut self.loot, kind, flavor);
                     } else {
-                        self.loot.spawn_pickup_with_arc(origin, rest_pos, kind, None);
+                        spawn_ballistic_item(&mut self.loot, kind, flavor);
                     }
                 }
                 ContainerDropItemKind::EridiumBar(amount) => {
-                    if perched {
-                        let flavor = if amount >= 4 {
-                            crate::loot::StaticPickupFlavor::EridiumContainer
-                        } else {
-                            crate::loot::StaticPickupFlavor::EridiumBar
-                        };
-                        spawn_perched_item(
-                            &mut self.loot,
-                            LootPickupKind::Cash { amount: amount.max(1) },
-                            Some(flavor),
-                        );
+                    let flavor = if amount >= 4 {
+                        crate::loot::StaticPickupFlavor::EridiumContainer
                     } else {
-                        self.loot
-                            .spawn_eridium_pickup(origin, rest_pos, amount.max(1), amount >= 4, None);
+                        crate::loot::StaticPickupFlavor::EridiumBar
+                    };
+                    let kind = LootPickupKind::Eridium { amount: amount.max(1) };
+                    if perched {
+                        spawn_perched_item(&mut self.loot, kind, Some(flavor));
+                    } else {
+                        spawn_ballistic_item(&mut self.loot, kind, Some(flavor));
                     }
                 }
                 ContainerDropItemKind::RolledWeapon => {
@@ -6264,7 +6878,7 @@ impl PlayWorld {
                     if perched {
                         spawn_perched_item(&mut self.loot, kind, None);
                     } else {
-                        self.loot.spawn_pickup_with_arc(origin, rest_pos, kind, None);
+                        spawn_ballistic_item(&mut self.loot, kind, None);
                     }
                 }
                 ContainerDropItemKind::RolledShield => {
@@ -6288,7 +6902,7 @@ impl PlayWorld {
                     if perched {
                         spawn_perched_item(&mut self.loot, kind, None);
                     } else {
-                        self.loot.spawn_pickup_with_arc(origin, rest_pos, kind, None);
+                        spawn_ballistic_item(&mut self.loot, kind, None);
                     }
                 }
                 ContainerDropItemKind::RolledGrenadeMod => {
@@ -6312,7 +6926,7 @@ impl PlayWorld {
                     if perched {
                         spawn_perched_item(&mut self.loot, kind, None);
                     } else {
-                        self.loot.spawn_pickup_with_arc(origin, rest_pos, kind, None);
+                        spawn_ballistic_item(&mut self.loot, kind, None);
                     }
                 }
             }
@@ -6376,33 +6990,6 @@ impl PlayWorld {
         let initial_open_frac = self.loot_containers.linear_open_fraction_at(id, now_s);
         self.spawn_container_loot_drops(id, mesh_hint, pos, yaw_rad, initial_open_frac, &drops);
         frame_world_audio_cues.push(WorldAudioCue::ChestOpen);
-        let container_cue = match (mesh_hint, kind) {
-            (crate::interact::LootContainerMeshHint::BullymongPile, _)
-            | (_, LootContainerKind::TrashPile) => PlayAudioCue::LootIcePileBreak,
-            (crate::interact::LootContainerMeshHint::StorageLocker, _)
-            | (_, LootContainerKind::Locker) => PlayAudioCue::LootLockerOpen,
-            (
-                crate::interact::LootContainerMeshHint::DahlAmmo
-                | crate::interact::LootContainerMeshHint::HyperionAmmo
-                | crate::interact::LootContainerMeshHint::CardboardBox
-                | crate::interact::LootContainerMeshHint::CashBox
-                | crate::interact::LootContainerMeshHint::StrongBox
-                | crate::interact::LootContainerMeshHint::HyperionMinibox
-                | crate::interact::LootContainerMeshHint::HyperionSmallBox
-                | crate::interact::LootContainerMeshHint::Mailbox
-                | crate::interact::LootContainerMeshHint::Dumpster
-                | crate::interact::LootContainerMeshHint::Toilet,
-                _,
-            )
-            | (
-                _,
-                LootContainerKind::AmmoCrate
-                | LootContainerKind::MoneyBox
-                | LootContainerKind::CardboardBox,
-            ) => PlayAudioCue::LootCrateOpen,
-            _ => crate::audio::cues::loot_container_cue_for_token(mesh_hint.open_wwise_event()),
-        };
-        self.push_audio_cue(container_cue);
         if pos.iter().all(|c| c.is_finite()) {
             let loot_open_rgb = match kind {
                 LootContainerKind::GoldenChest => crate::loot::LOOT_BEAM_COLOR_VERY_RARE,
@@ -6417,12 +7004,51 @@ impl PlayWorld {
             self.pending_wave5_vfx
                 .loot_opens
                 .push(([pos[0], pos[1], pos[2] + 14.0], loot_open_rgb));
+            // Emit the 3D spatial `StoryWorldSfxEvent` for all finite world containers, and suppress
+            // redundant 2D `PlayAudioCue::Loot*` stacking (keeping `PlayAudioCue::ChestOpen` for
+            // weapon chests whose legacy host cue is distinct from `PlayAudioCue::Loot*`).
             self.pending_world_sfx_events.push(crate::early_campaign::StoryWorldSfxEvent {
                 event_name: mesh_hint.open_wwise_event(),
                 position_uu: pos,
                 gain: 0.84,
                 max_distance_uu: 1_500.0,
             });
+            if matches!(
+                kind,
+                LootContainerKind::RedWeaponChest
+                    | LootContainerKind::WhiteWeaponChest
+                    | LootContainerKind::GoldenChest
+            ) {
+                self.push_audio_cue(PlayAudioCue::ChestOpen);
+            }
+        } else {
+            let container_cue = match (mesh_hint, kind) {
+                (crate::interact::LootContainerMeshHint::BullymongPile, _)
+                | (_, LootContainerKind::TrashPile) => PlayAudioCue::LootIcePileBreak,
+                (crate::interact::LootContainerMeshHint::StorageLocker, _)
+                | (_, LootContainerKind::Locker) => PlayAudioCue::LootLockerOpen,
+                (
+                    crate::interact::LootContainerMeshHint::DahlAmmo
+                    | crate::interact::LootContainerMeshHint::HyperionAmmo
+                    | crate::interact::LootContainerMeshHint::CardboardBox
+                    | crate::interact::LootContainerMeshHint::CashBox
+                    | crate::interact::LootContainerMeshHint::StrongBox
+                    | crate::interact::LootContainerMeshHint::HyperionMinibox
+                    | crate::interact::LootContainerMeshHint::HyperionSmallBox
+                    | crate::interact::LootContainerMeshHint::Mailbox
+                    | crate::interact::LootContainerMeshHint::Dumpster
+                    | crate::interact::LootContainerMeshHint::Toilet,
+                    _,
+                )
+                | (
+                    _,
+                    LootContainerKind::AmmoCrate
+                    | LootContainerKind::MoneyBox
+                    | LootContainerKind::CardboardBox,
+                ) => PlayAudioCue::LootCrateOpen,
+                _ => crate::audio::cues::loot_container_cue_for_token(mesh_hint.open_wwise_event()),
+            };
+            self.push_audio_cue(container_cue);
         }
         let toast = if mesh_hint.is_smashable() {
             "SMASHED BULLYMONG PILE".to_string()
@@ -8107,7 +8733,7 @@ impl PlayWorld {
             self.fast_travel_menu.open = false;
             self.fast_travel_tunnel_sec = None;
             self.fast_travel_arrival_no_fee = false;
-            let (station_loc, exit_loc, exit_rot) = self.select_respawn_exit_pose(
+            let (station_loc, exit_loc, exit_rot) = self.select_active_new_u_respawn_pose(
                 [
                     self.spawn_location[0] as f32,
                     self.spawn_location[1] as f32,
@@ -8131,7 +8757,7 @@ impl PlayWorld {
             self.fast_travel_menu.open = false;
             self.fast_travel_tunnel_sec = None;
             self.fast_travel_arrival_no_fee = false;
-            let (station_loc, exit_loc, exit_rot) = self.select_respawn_exit_pose(
+            let (station_loc, exit_loc, exit_rot) = self.select_active_new_u_respawn_pose(
                 [
                     self.spawn_location[0] as f32,
                     self.spawn_location[1] as f32,
@@ -8644,6 +9270,14 @@ impl PlayWorld {
                 self.kismet_dispatched_short_ids.insert(sid);
                 self.kismet_dispatched_short_ids_ring.push_back(sid);
             }
+            // Wire bidirectional per-event VO dedup into `early_campaign` so live Kismet dialog
+            // and fallback opening VO never silence unrelated lines or double-play fired lines.
+            if let Some(ec) = self.early_campaign.as_mut() {
+                ec.mark_live_kismet_vo_pair(
+                    cmd.ak_event_id,
+                    (!event_trimmed.is_empty()).then_some(event_trimmed),
+                );
+            }
 
             let speaker = resolve_kismet_dialog_speaker(cmd);
             let subtitle = if !event_trimmed.is_empty() {
@@ -8782,6 +9416,11 @@ impl PlayWorld {
         // 5. Live `KismetDoorCommand`s -> `DoorsState` (animates & toggles collision on the same tick).
         self.apply_kismet_door_commands(&reply.kismet_door_cmds, frame_door_audio_cues);
 
+        // 5b. Live `KismetCollisionToggleCommand`s -> `LevelCollision` (`DynamicBlockingVolume`).
+        if !reply.kismet_collision_toggles.is_empty() {
+            let _ = self.apply_kismet_collision_toggles(&reply.kismet_collision_toggles);
+        }
+
         // 6. Live `KismetAiCommand`s -> bounded runtime log + telemetry.
         for cmd in &reply.kismet_ai_cmds {
             self.kismet_live_telemetry.ai_cmds_received = self
@@ -8794,7 +9433,8 @@ impl PlayWorld {
             self.recent_kismet_ai_cmds.push_back(cmd.clone());
         }
 
-        // 7. Live `KismetMissionCommand`s -> bounded runtime log + telemetry.
+        // 7. Live `KismetMissionCommand`s -> dispatch (`Ep1_Clap_KillYou`, mission start/complete)
+        //    + bounded runtime log & telemetry.
         for cmd in &reply.kismet_mission_cmds {
             self.kismet_live_telemetry.mission_cmds_received = self
                 .kismet_live_telemetry
@@ -8804,6 +9444,15 @@ impl PlayWorld {
                 self.recent_kismet_mission_cmds.pop_front();
             }
             self.recent_kismet_mission_cmds.push_back(cmd.clone());
+            if let Some(ec) = self.early_campaign.as_mut() {
+                let _ = ec.apply_kismet_mission_command(
+                    &cmd.action,
+                    cmd.mission_path.as_deref(),
+                    cmd.objective_name.as_deref(),
+                    cmd.event_name.as_deref(),
+                    &mut self.doors,
+                );
+            }
         }
     }
 
@@ -9148,27 +9797,65 @@ impl PlayWorld {
         frame_arms_action: &mut Option<ArmsAction>,
     ) {
         match collected.kind {
-            LootPickupKind::Cash { amount } => {
-                let next = ow_mission::vendors::capped_currency_amount(
-                    0,
-                    (self.player_money as i32).saturating_add(amount as i32),
-                );
-                self.player_money = u32::try_from(next.max(0)).unwrap_or(self.player_money);
+            LootPickupKind::Eridium { amount } => {
+                self.player_eridium = self
+                    .player_eridium
+                    .saturating_add(amount)
+                    .min(crate::loot::MAX_PLAYER_ERIDIUM);
                 if self.echo {
-                    println!("loot: picked up ${amount} Cash (wallet: ${})", self.player_money);
+                    println!("loot: picked up {amount} Eridium (wallet: {})", self.player_eridium);
+                }
+            }
+            LootPickupKind::Grenade { amount } => {
+                self.grenade_count = self
+                    .grenade_count
+                    .saturating_add(amount.max(1))
+                    .min(self.grenade_max);
+                if self.echo {
+                    println!(
+                        "loot: picked up {amount} Grenade(s) ({}/{})",
+                        self.grenade_count, self.grenade_max
+                    );
+                }
+            }
+            LootPickupKind::Cash { amount } => {
+                if matches!(
+                    collected.flavor,
+                    Some(StaticPickupFlavor::EridiumBar | StaticPickupFlavor::EridiumContainer)
+                ) {
+                    self.player_eridium = self
+                        .player_eridium
+                        .saturating_add(amount)
+                        .min(crate::loot::MAX_PLAYER_ERIDIUM);
+                } else {
+                    let next = ow_mission::vendors::capped_currency_amount(
+                        0,
+                        (self.player_money as i32).saturating_add(amount as i32),
+                    );
+                    self.player_money = u32::try_from(next.max(0)).unwrap_or(self.player_money);
+                    if self.echo {
+                        println!("loot: picked up ${amount} Cash (wallet: ${})", self.player_money);
+                    }
                 }
             }
             LootPickupKind::Ammo { family, amount } => {
-                let fi = family_index(family);
-                self.ammo_reserves[fi] = self.ammo_reserves[fi].saturating_add(amount).min(self.ammo_caps[fi]);
-                self.apply_ammo_reserve_to_loadout(family);
-                if self.echo {
-                    println!(
-                        "loot: picked up {amount} {} Ammo (reserve: {}/{})",
-                        family.label(),
-                        self.ammo_reserves[fi],
-                        self.ammo_caps[fi]
-                    );
+                if collected.flavor == Some(StaticPickupFlavor::GrenadePickup) {
+                    self.grenade_count = self
+                        .grenade_count
+                        .saturating_add(u32::try_from(amount.max(1)).unwrap_or(1))
+                        .min(self.grenade_max);
+                } else {
+                    let fi = family_index(family);
+                    self.ammo_reserves[fi] = self.ammo_reserves[fi].saturating_add(amount).min(self.ammo_caps[fi]);
+                    self.apply_ammo_reserve_to_loadout(family);
+                    if self.echo {
+                        println!(
+                            "loot: picked up {amount} {} Ammo (reserve: {}/{})",
+                            family.label(),
+                            self.ammo_reserves[fi],
+                            self.ammo_caps[fi]
+                        );
+                    }
                 }
             }
             LootPickupKind::Health { amount } => {
@@ -9483,7 +10170,9 @@ impl PlayWorld {
             }
             LootPickupKind::Cash { .. }
             | LootPickupKind::Ammo { .. }
-            | LootPickupKind::Health { .. } => None,
+            | LootPickupKind::Health { .. }
+            | LootPickupKind::Grenade { .. }
+            | LootPickupKind::Eridium { .. } => None,
         }
     }
 
@@ -10752,7 +11441,7 @@ impl Simulation for PlayWorld {
                         }
                     }
                 } else if ui_cancel || actions.pause_toggle {
-                    self.execute_pause_action(PauseMenuAction::Resume);
+                    self.handle_pause_action(PauseMenuAction::Resume);
                 } else {
                     if ui_nav != 0 {
                         self.pause_menu.move_selection(ui_nav);
@@ -10765,11 +11454,11 @@ impl Simulation for PlayWorld {
                         }
                     }
                     if let Some(act) = clicked_action {
-                        self.execute_pause_action(act);
+                        self.handle_pause_action(act);
                     } else if (ui_confirm || ui_skill_confirm)
                         && let Some(act) = self.pause_menu.activate_selected()
                     {
-                        self.execute_pause_action(act);
+                        self.handle_pause_action(act);
                     }
                 }
                 self.accumulator -= dt;
@@ -11051,7 +11740,15 @@ impl Simulation for PlayWorld {
                 actions.interact = false;
             }
 
+            // Ensure early_campaign is initialized BEFORE the pre-ECHO menu gate so Frame 1
+            // on fresh Glacial_P always blocks ECHO hotkeys (`Tab`/`I`/`K`/`M`/`L`/`B`) until `hud_booted`.
+            self.ensure_early_campaign_initialized();
             // Interaction priority #1b: StatusMenu multi-tab & Inventory ECHO menu (mutually exclusive with Vendor, Fast Travel & Respawn cinematics).
+            // Pre-ECHO menu gate: block Echo menu hotkeys (`Tab`/`I`/`K`/`M`/`L`/`B`) until `hud_booted`!
+            let echo_hud_booted = self
+                .early_campaign
+                .as_ref()
+                .map_or(true, |ec| ec.is_hud_booted());
             let mut inventory_was_open = false;
             if !fast_travel_was_open
                 && !vendor_was_open
@@ -11075,7 +11772,7 @@ impl Simulation for PlayWorld {
                     }
                     self.active_status_tab = target_tab;
                     frame_status_menu_actions.push(StatusMenuAction::SetTab(target_tab));
-                } else if ui_inventory_toggle {
+                } else if ui_inventory_toggle && (echo_hud_booted || self.inventory.is_open()) {
                     toggled_this_step = true;
                     let active_slot = self.loadout.as_ref().map(PlayLoadout::active_index);
                     let was_open = self.inventory.is_open();
@@ -11091,7 +11788,9 @@ impl Simulation for PlayWorld {
                     self.fire = false;
                     self.fire_latched = false;
                     self.turn = (0, 0);
-                } else if let Some(target_tab) = ui_status_tab_hotkey {
+                } else if let Some(target_tab) = ui_status_tab_hotkey
+                    && (echo_hud_booted || self.inventory.is_open())
+                {
                     toggled_this_step = true;
                     let active_slot = self.loadout.as_ref().map(PlayLoadout::active_index);
                     if !self.inventory.is_open() {
@@ -11747,6 +12446,9 @@ impl Simulation for PlayWorld {
                 }
                 self.mover.tick(&self.world, &input, dt);
             }
+            self.update_active_new_u_checkpoint();
+            self.last_weather_exposure = self.compute_weather_exposure();
+            self.last_footstep_surface = self.compute_footstep_surface();
             self.sim_time_sec += DEFAULT_STEP_SECONDS;
             self.accumulator -= dt;
             taken += 1;
@@ -11877,11 +12579,18 @@ impl Simulation for PlayWorld {
                 held && !unarmed_start_of_step && !boss_card_blocking_fire;
             let mut effective_reload =
                 actions.reload && !unarmed_start_of_step && !boss_card_blocking_fire;
-            // Consume buffered Fire & Reload presses from `InputBuffer` cleanly once ready
-            // (interactive mode only, never while a modal is open or driving; Wave 5 P5-04 / P5-19).
+            // Consume buffered Fire & Reload presses from `InputBuffer` cleanly once ready,
+            // including during FFYL (`DownPhase::Downed`) so the player can shoot & reload for
+            // Second Wind (never while a modal is open, respawning, or driving; Wave 5 / G2-1).
+            let fire_reload_buffer_allowed = !step_modal_open
+                && !fast_travel_was_open
+                && self.fly.is_none()
+                && matches!(self.host_down.phase(), DownPhase::Alive | DownPhase::Downed)
+                && (!self.down_constraints_active || self.down_constraints.allow_fire)
+                && !self.is_in_respawn_cinematic();
             if self.script.is_none()
                 && self.fly.is_none()
-                && combat_actions_allowed
+                && fire_reload_buffer_allowed
                 && !driving_active
                 && !unarmed_start_of_step
                 && !boss_card_blocking_fire
@@ -11916,7 +12625,27 @@ impl Simulation for PlayWorld {
             // Ensure story-map stand-in state is initialized BEFORE tick 1 consumes live Kismet
             // replies so lazy initialization never clears tick 1's live dialog subtitle / dedup.
             self.ensure_early_campaign_initialized();
+            let action_skill_unlocked = self.is_action_skill_unlocked();
+            if actions.phaselock && !action_skill_unlocked && self.fly.is_none() {
+                self.set_status_toast("Action Skill unlocks at Level 5");
+            }
+            let effective_phaselock_pressed = actions.phaselock && action_skill_unlocked;
+            let seed_white_camera_fade = if !self.opening_white_fade_seeded
+                && crate::ai::is_glacial_story_map(&self.map_label)
+                && self
+                    .early_campaign
+                    .as_ref()
+                    .is_some_and(|ec| !ec.is_hud_booted())
+            {
+                self.opening_white_fade_seeded = true;
+                Some(1.0)
+            } else {
+                None
+            };
             if let Some(mut gameplay) = self.gameplay.take() {
+                if let Some(alpha) = seed_white_camera_fade {
+                    gameplay.seed_white_camera_fade(alpha);
+                }
                 let req = GameplayStepRequest {
                     step,
                     dt: DEFAULT_STEP_SECONDS,
@@ -11927,7 +12656,7 @@ impl Simulation for PlayWorld {
                     fire_held: if handle_gun_locally { false } else { effective_fire_held },
                     reload_pressed: if handle_gun_locally { false } else { effective_reload },
                     interact_pressed: actions.interact,
-                    phaselock_pressed: actions.phaselock,
+                    phaselock_pressed: effective_phaselock_pressed,
                     fly_active: self.fly.is_some(),
                     swap_gun: self.pending_gun_swap.take(),
                     collision_toggles: std::mem::take(&mut self.pending_collision_toggles),
@@ -12112,7 +12841,7 @@ impl Simulation for PlayWorld {
                     self.weapon_feel.set_reload_progress(rel_progress);
                     self.phaselock_play.step(DEFAULT_STEP_SECONDS);
                     let mut host_pl_cast = false;
-                    if actions.phaselock
+                    if effective_phaselock_pressed
                         && self.fly.is_none()
                         && !vm_busy
                         && self.front_end_menu.selected_class == VaultHunterClass::Siren
@@ -12260,7 +12989,7 @@ impl Simulation for PlayWorld {
                     });
                     self.weapon_feel.set_reload_progress(rel);
                     self.phaselock_play.step(DEFAULT_STEP_SECONDS);
-                    if actions.phaselock
+                    if effective_phaselock_pressed
                         && self.fly.is_none()
                         && self.front_end_menu.selected_class == VaultHunterClass::Siren
                     {
@@ -12367,7 +13096,7 @@ impl Simulation for PlayWorld {
             // while still ticking `skill_runtime` for Cloud Kill zones.
             let siren_owned_by_phaselock_play =
                 active_class == VaultHunterClass::Siren && self.loadout.is_some();
-            if actions.phaselock && combat_actions_allowed && !siren_owned_by_phaselock_play {
+            if effective_phaselock_pressed && combat_actions_allowed && !siren_owned_by_phaselock_play {
                 let maya_mods_opt = (active_class == VaultHunterClass::Siren)
                     .then_some(&self.live_skill_mods);
                 let act_events = self.skill_runtime.activate(
@@ -12620,7 +13349,7 @@ impl Simulation for PlayWorld {
             }
             if let Some(handoff) = down_ev.respawn_handoff {
                 let (station_loc, exit_loc, exit_rot) =
-                    self.select_respawn_exit_pose(handoff.location, handoff.rotation);
+                    self.select_active_new_u_respawn_pose(handoff.location, handoff.rotation);
                 self.teleport_to_rerez_exit(station_loc, exit_loc, exit_rot);
                 {
                     let mut stats = self.stats.borrow_mut();
@@ -12902,32 +13631,53 @@ impl Simulation for PlayWorld {
                                     println!("loot: BACKPACK FULL (cannot pick up item)");
                                 }
                                 interact_consumed = true;
+                            } else if self.mission_turn_in_modal_enabled
+                                && !self.mission_turn_in.borrow().is_open()
+                                && self.loot.peek_aimed_pickup().is_some_and(|p| {
+                                    Some(p.id) == self.cabinet_perched_pistol_id
+                                })
+                            {
+                                let half_h = self.player_capsule_half_height();
+                                let player_feet = [
+                                    self.mover.location[0] as f32,
+                                    self.mover.location[1] as f32,
+                                    (self.mover.location[2] - half_h) as f32,
+                                ];
+                                let [fwd_d, _, _] = rotator_axes(self.mover.view);
+                                let forward = [fwd_d[0] as f32, fwd_d[1] as f32, fwd_d[2] as f32];
+                                let view = self.build_my_first_gun_turn_in_view();
+                                self.mission_turn_in.borrow_mut().open_turn_in(view);
+                                self.pending_mission_turn_in =
+                                    Some(PendingMissionTurnIn::EarlyCampaignPistolCabinet {
+                                        player_feet,
+                                        forward,
+                                    });
+                                let mut stats = self.stats.borrow_mut();
+                                stats.interact_uses = stats.interact_uses.saturating_add(1);
+                                interact_consumed = true;
                             } else if let Some(collected) = self.loot.collect_aimed_pickup() {
-                                if Some(collected.id) == self.cabinet_perched_pistol_id {
+                                let picked_cabinet_pistol =
+                                    Some(collected.id) == self.cabinet_perched_pistol_id;
+                                if picked_cabinet_pistol {
                                     self.cabinet_perched_pistol_id = None;
                                 }
                                 frame_world_audio_cues.push(collected.audio_cue);
-                                match aimed_flavor {
-                                    Some(StaticPickupFlavor::GrenadePickup) => {
-                                        if let LootPickupKind::Ammo { amount, .. } = collected.kind {
-                                            self.grenade_count = self
-                                                .grenade_count
-                                                .saturating_add(amount.max(1) as u32)
-                                                .min(self.grenade_max);
-                                        }
-                                    }
-                                    Some(
-                                        StaticPickupFlavor::EridiumBar
-                                        | StaticPickupFlavor::EridiumContainer,
-                                    ) => {
-                                        if let LootPickupKind::Cash { amount } = collected.kind {
-                                            self.player_eridium =
-                                                self.player_eridium.saturating_add(amount);
-                                        }
-                                    }
-                                    _ => {
-                                        self.apply_collected_pickup(collected, &mut frame_arms_action);
-                                    }
+                                if picked_cabinet_pistol
+                                    && let Some(outcome) = self
+                                        .early_campaign
+                                        .as_mut()
+                                        .and_then(|ec| ec.complete_pistol_cabinet_pickup(&mut self.doors))
+                                {
+                                    self.apply_early_campaign_interact_outcome(
+                                        outcome,
+                                        &mut frame_arms_action,
+                                        &mut starter_pistol_granted_this_step,
+                                        true,
+                                    );
+                                    early_campaign_dirty_after_step = true;
+                                } else {
+                                    let _ = aimed_flavor;
+                                    self.apply_collected_pickup(collected, &mut frame_arms_action);
                                 }
                                 {
                                     let mut stats = self.stats.borrow_mut();
@@ -13037,8 +13787,7 @@ impl Simulation for PlayWorld {
                                 self.mover.location[1] as f32,
                                 (self.mover.location[2] - half_h) as f32,
                             ];
-                            !(self.mission_turn_in_modal_enabled
-                                && self.should_open_pistol_cabinet_turn_in_modal(p_feet))
+                            !self.is_near_unlocked_pistol_cabinet(p_feet)
                         } {
                             if self.mission_turn_in_modal_enabled
                                 && !self.mission_turn_in.borrow().is_open()
@@ -13205,19 +13954,22 @@ impl Simulation for PlayWorld {
                 let player_max_hp = self.host_max_health;
                 let grenade_count = self.grenade_count;
                 let grenade_max = self.grenade_max;
-                let ammo_needs_refill = self
-                    .ammo_reserves
-                    .iter()
-                    .zip(&self.ammo_caps)
-                    .any(|(r, c)| r < c);
+                let ammo_reserves = self.ammo_reserves;
+                let ammo_caps = self.ammo_caps;
                 let auto_collected = self.loot.collect_auto_pickups(
                     player_feet,
                     crate::loot::AUTO_PICKUP_RADIUS_UU,
                     |pickup| match &pickup.kind {
-                        LootPickupKind::Cash { .. } => true,
+                        LootPickupKind::Cash { .. } | LootPickupKind::Eridium { .. } => true,
                         LootPickupKind::Health { .. } => player_hp + 0.5 < player_max_hp,
-                        LootPickupKind::Ammo { .. } => {
-                            ammo_needs_refill || grenade_count < grenade_max
+                        LootPickupKind::Grenade { .. } => grenade_count < grenade_max,
+                        LootPickupKind::Ammo { family, .. } => {
+                            if pickup.flavor == Some(StaticPickupFlavor::GrenadePickup) {
+                                grenade_count < grenade_max
+                            } else {
+                                let fi = family_index(*family);
+                                ammo_reserves[fi] < ammo_caps[fi]
+                            }
                         }
                         LootPickupKind::Weapon { .. } | LootPickupKind::Gear { .. } => false,
                     },
@@ -13233,6 +13985,7 @@ impl Simulation for PlayWorld {
                     self.mover.location,
                     &self.mover.params.shape,
                 );
+                let mut dynamic_lc_dirty = false;
                 for u in updates {
                     if let Some(source) = u.collision_source {
                         let prev = self.world.is_source_enabled(source);
@@ -13240,12 +13993,25 @@ impl Simulation for PlayWorld {
                         if prev != u.collision_enabled {
                             self.pending_collision_toggles.push((source, u.collision_enabled));
                         }
+                        if let Some(lc) = self.level_collision.as_mut() {
+                            lc.set_source_enabled(source, u.collision_enabled);
+                            if let Some((delta_src, delta_affine)) = self.doors.collision_delta_for_key(u.key) {
+                                if lc.set_source_transform(delta_src, delta_affine) {
+                                    dynamic_lc_dirty = true;
+                                }
+                            }
+                        }
                     }
                     if let Some(slot) = frame_door_updates.iter_mut().find(|prev| prev.key == u.key) {
                         *slot = u;
                     } else {
                         frame_door_updates.push(u);
                     }
+                }
+                if dynamic_lc_dirty
+                    && let Some(lc) = self.level_collision.as_ref()
+                {
+                    self.world = lc.with_applied_source_transforms();
                 }
             }
             if let (Some(segment), Some(cursor)) = (segment, &self.script)
@@ -13259,6 +14025,8 @@ impl Simulation for PlayWorld {
         // then emit the final frame's story actor poses, pistol cabinet animation, and button bulbs
         // (lanes STORY-C3 / L5-G1; UNVERIFIED host stand-in).
         let mut story_actors: Vec<StoryActorDrawInstance> = Vec::new();
+        let mut story_actor_pose_overrides: Vec<(String, crate::story_actors::StoryActorPoseOverride)> =
+            Vec::new();
         if !self.front_end_menu.open
             && !self.pause_menu.open
             && !is_front_end_menu_map(&self.map_label)
@@ -13369,6 +14137,10 @@ impl Simulation for PlayWorld {
                     }
                 }
                 story_actors.reserve(self.last_early_campaign_actors.len());
+                let claptrap_probe_up = self
+                    .early_campaign
+                    .as_ref()
+                    .map_or(90.0, EarlyCampaignController::recommended_claptrap_floor_probe_up_uu);
                 let mut grounded_sync: Vec<(usize, String, f32)> =
                     Vec::with_capacity(self.last_early_campaign_actors.len());
                 for (idx, pose) in self.last_early_campaign_actors.iter().enumerate() {
@@ -13377,7 +14149,20 @@ impl Simulation for PlayWorld {
                         // grounded-Z feedback so roof-leap trajectories & paired actors land verbatim.
                         pose.feet_pos_uu
                     } else {
-                        let snapped_z = self.snap_story_actor_feet_z_with_recovery(pose.feet_pos_uu);
+                        let snapped_z = if pose.id == "claptrap" {
+                            self.probe_story_actor_floor_z(pose.feet_pos_uu, claptrap_probe_up, 140.0)
+                                .or_else(|| {
+                                    let probe_down_uu = 480.0;
+                                    self.probe_story_actor_floor_z(
+                                        pose.feet_pos_uu,
+                                        claptrap_probe_up.min(40.0),
+                                        probe_down_uu,
+                                    )
+                                })
+                                .unwrap_or(pose.feet_pos_uu[2])
+                        } else {
+                            self.snap_story_actor_feet_z_with_recovery(pose.feet_pos_uu)
+                        };
                         grounded_sync.push((idx, pose.id.clone(), snapped_z));
                         [pose.feet_pos_uu[0], pose.feet_pos_uu[1], snapped_z]
                     };
@@ -13409,6 +14194,13 @@ impl Simulation for PlayWorld {
                     }
                 }
             }
+            // Project ALL live `WorldEncounterDirector` enemies (Monglets, Bullymongs, Knuckle
+            // Dragger, Bandits, Bosses, and collapsing corpses) directly into `story_actors` +
+            // `story_actor_pose_overrides`!
+            self.project_world_enemies_to_story_actors(
+                &mut story_actors,
+                &mut story_actor_pose_overrides,
+            );
         } else if is_front_end_menu_map(&self.map_label) {
             self.boss_intro_freeze_active = false;
             self.last_boss_intro_card_id = None;
@@ -13637,14 +14429,25 @@ impl Simulation for PlayWorld {
             }
         }
         if self.pause_menu.open {
-            self.pause_menu.map_label = self.map_label.clone();
+            let map_name_display = Self::pause_map_display_name(&self.map_label);
+            let vh_name = self.selected_vault_hunter().display_name();
+            self.pause_menu.map_label = map_name_display.clone();
             let active_mission_title = self
                 .sanctuary_mission
                 .as_ref()
                 .map(|m| m.mission_title().to_string())
-                .unwrap_or_else(|| "Sanctuary".to_string());
+                .or_else(|| {
+                    early_campaign_mission_tracker
+                        .as_ref()
+                        .map(|t| t.mission.clone())
+                })
+                .or_else(|| {
+                    let (t, _) = self.campaign_missions.hud_tracker_lines();
+                    (!t.is_empty()).then_some(t)
+                })
+                .unwrap_or(map_name_display);
             self.pause_menu.active_mission = Some(active_mission_title);
-            self.pause_menu.player_name = Some("Maya".to_string());
+            self.pause_menu.player_name = Some(vh_name.to_string());
             self.pause_menu.player_level = Some(player_level);
             self.pause_menu.party_count = 1;
             self.pause_menu.party_capacity = 4;
@@ -13652,9 +14455,19 @@ impl Simulation for PlayWorld {
             self.pause_menu.fast_warp_respawn =
                 self.host_down.speed_mode() == RespawnSpeedMode::FastWarp;
             self.pause_menu.player_summary = format!(
-                "Maya  |  Lv {player_level}  |  ${}  |  {} Eridium",
+                "{vh_name}  |  Lv {player_level}  |  ${}  |  {} Eridium",
                 self.player_money, self.player_eridium
             );
+            // Hide `"Return to Sanctuary"` while on `Glacial_P` before fast-travel unlock.
+            let allow_return = self.is_fast_travel_unlocked_for_pause();
+            if !allow_return {
+                self.pause_menu
+                    .entries
+                    .retain(|e| *e != PauseMenuEntry::ReturnToSanctuary);
+                if self.pause_menu.selected >= self.pause_menu.entries.len() {
+                    self.pause_menu.selected = self.pause_menu.entries.len().saturating_sub(1);
+                }
+            }
         }
         let pause_menu = self.pause_menu.open.then(|| self.pause_menu.clone());
         let badass_rank_view = if self.badass_rank_revision != self.badass_rank_synced_rev {
@@ -13818,7 +14631,13 @@ impl Simulation for PlayWorld {
                 None
             }
         } else {
-            None
+            let built = self.build_generic_mission_log_view(early_campaign_mission_tracker.as_ref());
+            if built != self.last_generic_mission_log_view {
+                self.last_generic_mission_log_view = built.clone();
+                built
+            } else {
+                None
+            }
         };
         let mission_tracker = self
             .sanctuary_mission
@@ -13915,6 +14734,23 @@ impl Simulation for PlayWorld {
         } else {
             self.loot.loot_beams()
         };
+        let mut claptrap_eye_pickup_pose = self
+            .early_campaign
+            .as_ref()
+            .and_then(EarlyCampaignController::active_claptrap_eye_pickup_pose);
+        if let Some((ref mut eye_pos, _)) = claptrap_eye_pickup_pose {
+            let snapped_z = self.snap_story_actor_feet_z(*eye_pos);
+            if (snapped_z - eye_pos[2]).abs() <= 140.0 && eye_pos[2] < snapped_z + 18.0 {
+                eye_pos[2] = snapped_z + 12.0;
+            }
+            loot_beams.push(crate::loot::LootBeamVisual {
+                position: *eye_pos,
+                color_rgb: [0.18, 0.78, 1.0],
+                height: 120.0,
+                radius: 3.0,
+                rarity_label: "Mission".to_string(),
+            });
+        }
         if let Some(ec) = self.early_campaign.as_ref() {
             for mut beacon in ec.world_objective_beacons() {
                 if beacon.position.iter().all(|c| c.is_finite()) {
@@ -14167,6 +15003,9 @@ impl Simulation for PlayWorld {
             health: v.health,
             max_health: v.max_health,
         });
+        if let Some(director) = self.world_encounters.as_mut() {
+            story_world_sfx_events.extend(director.drain_pending_sfx_events());
+        }
         if !self.pending_world_sfx_events.is_empty() {
             story_world_sfx_events.extend(self.pending_world_sfx_events.drain(..));
         }
@@ -14233,6 +15072,28 @@ impl Simulation for PlayWorld {
         } else {
             0.0
         };
+        let eye_rip_color_scale = ec_accum.eye_rip_color_scale.or_else(|| {
+            self.early_campaign
+                .as_ref()
+                .and_then(EarlyCampaignController::active_eye_rip_color_scale)
+        });
+        let hide_rotating_fan = ec_accum.hide_rotating_fan
+            || self
+                .early_campaign
+                .as_ref()
+                .is_some_and(EarlyCampaignController::is_rotating_fan_hidden);
+        let eye_sparks_active = ec_accum.eye_sparks_active
+            || self
+                .early_campaign
+                .as_ref()
+                .is_some_and(EarlyCampaignController::is_claptrap_eye_sparks_active);
+        let has_cooked_eye_rip_audio_authority = self
+            .cooked_eye_rip_matinee
+            .as_ref()
+            .is_some_and(|m| !m.bullymong.ak_events.is_empty() || !m.claptrap.ak_events.is_empty())
+            || self.kismet_live_telemetry.matinee_ak_events_dispatched > 0;
+        let pause_options_open = self.is_pause_options_open();
+        let pause_options_menu = pause_options_open.then(|| self.pause_options_menu.clone());
         Ok(Snapshot {
             step: self.stats.borrow().steps,
             sim_time: self.sim_time,
@@ -14361,6 +15222,17 @@ impl Simulation for PlayWorld {
                 .live_matinee_director_camera
                 .clone()
                 .or_else(|| self.last_early_campaign_director_camera.clone()),
+            eye_rip_color_scale,
+            hide_rotating_fan,
+            eye_sparks_active,
+            has_cooked_eye_rip_audio_authority,
+            weather_exposure: self.last_weather_exposure,
+            footstep_surface: self.last_footstep_surface,
+            level_up_count: self.level_up_count,
+            pause_options_open,
+            pause_options_menu,
+            claptrap_eye_pickup_pose,
+            story_actor_pose_overrides,
         })
     }
 }
@@ -16251,8 +17123,9 @@ mod ui_parity_a_enemy_gating_tests {
             "pistol cabinet must be anchored to synthetic cooked anchor"
         );
 
-        // Step 2: Walk to the anchored pistol cabinet and interact [E] -> equips pre-rolled starter
-        // pistol, bumps loadout_revision, sets active_weapon_slot = Some(0), and emits ArmsAction::Equip.
+        // Step 2: Walk to the anchored pistol cabinet and interact [E] twice (2-step BL2 flow:
+        // Step 1 opens cabinet doors; Step 2 equips pre-rolled starter pistol, bumps
+        // loadout_revision, sets active_weapon_slot = Some(0), and emits ArmsAction::Equip).
         sim.mover.location = [f64::from(syn_cab[0]) - 60.0, f64::from(syn_cab[1]), 78.0];
         sim.mover.view = Rotator::new(0, 0, 0);
         let rev_before = sim.loadout_revision();
@@ -16260,6 +17133,15 @@ mod ui_parity_a_enemy_gating_tests {
             interact: true,
             ..PlayActions::default()
         };
+        let _s2_open = sim
+            .step(
+                &[
+                    HostCommand::Play(PlayInput::default()),
+                    HostCommand::PlayActions(loot_actions),
+                ],
+                dt,
+            )
+            .expect("open pistol cabinet doors step 1");
         let s2 = sim
             .step(
                 &[
@@ -16268,7 +17150,7 @@ mod ui_parity_a_enemy_gating_tests {
                 ],
                 dt,
             )
-            .expect("loot pistol cabinet step");
+            .expect("loot pistol cabinet step 2");
         assert!(!sim.is_unarmed(), "looting pistol cabinet must exit unarmed state");
         assert_eq!(s2.active_weapon_slot, Some(0));
         assert_eq!(s2.arms_action, Some(ArmsAction::Equip));
@@ -16583,10 +17465,22 @@ mod ui_parity_a_enemy_gating_tests {
         assert_eq!(sim.active_waypoint_world_uu(), expected_wp);
         assert_eq!(snapshot_waypoint_world_uu(&s0), expected_wp);
 
-        // 3. Single [E] interact at the pistol cabinet still equips the starter pistol immediately
-        //    and clears the perched cabinet pickup cleanly.
+        // 3. Two-step [E] interact at the pistol cabinet: Step 1 opens doors, Step 2 equips
+        //    the starter pistol and clears the perched cabinet pickup cleanly.
         sim.mover.location = [f64::from(syn_cab[0]) - 60.0, f64::from(syn_cab[1]), 78.0];
         sim.mover.view = Rotator::new(0, 0, 0);
+        let _s1_open = sim
+            .step(
+                &[
+                    HostCommand::Play(PlayInput::default()),
+                    HostCommand::PlayActions(PlayActions {
+                        interact: true,
+                        ..PlayActions::default()
+                    }),
+                ],
+                dt,
+            )
+            .expect("open cabinet step 1");
         let s1 = sim
             .step(
                 &[
@@ -16598,7 +17492,7 @@ mod ui_parity_a_enemy_gating_tests {
                 ],
                 dt,
             )
-            .expect("loot cabinet");
+            .expect("loot cabinet step 2");
         assert!(!sim.is_unarmed());
         assert_eq!(s1.active_weapon_slot, Some(0));
         assert_eq!(s1.arms_action, Some(ArmsAction::Equip));
@@ -18366,7 +19260,17 @@ mod tests_wave5_p5_19 {
         let handle = sim.mission_turn_in_handle();
         let xp_before = sim.player_experience;
 
-        // 1. Press [E] near cabinet -> opens Page 1 (`ReviewTurnIn`) WITHOUT committing yet.
+        // 1. Press [E] near cabinet to open doors (Step 1), then [E] again to pick up Basic
+        //    Repeater -> opens Page 1 (`ReviewTurnIn`) WITHOUT committing yet.
+        let _ = sim
+            .step(
+                &[HostCommand::PlayActions(PlayActions {
+                    interact: true,
+                    ..PlayActions::default()
+                })],
+                dt,
+            )
+            .expect("interact open cabinet doors step 1");
         let _ = sim
             .step(
                 &[HostCommand::PlayActions(PlayActions {

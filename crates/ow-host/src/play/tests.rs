@@ -4309,15 +4309,14 @@ fn wave2_vendor_open_script_directive_and_pause_menu_escape_priority_and_actions
     input.key(KeyCode::Enter, true, false, false);
     let s_opt_note = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
     assert!(
-        s_opt_note
-            .pause_menu
-            .as_ref()
-            .and_then(|p| p.status_note.as_deref())
-            .is_some_and(|n| n.contains("FOV")),
-        "Options action must toggle controls/FOV status note"
+        s_opt_note.pause_options_open && s_opt_note.pause_options_menu.is_some(),
+        "Pause OPTIONS must open interactive Options submenu (Wave G2-1)"
     );
 
-    // Press Escape while Pause Menu is open -> resumes play and re-captures cursor!
+    // Press Escape once to close Options submenu, then Escape again to resume play and re-capture cursor!
+    input.key(KeyCode::Escape, true, false, false);
+    let s_opt_close = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    assert!(!s_opt_close.pause_options_open);
     input.key(KeyCode::Escape, true, false, false);
     let s_resume = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
     assert!(s_resume.pause_menu.is_none());
@@ -5305,32 +5304,28 @@ fn q4_fast_warp_respawn_and_fast_travel_tunnel_timing_and_pause_options_toggle()
     assert_eq!(pm.entries, PauseMenuEntry::BL2_PAUSE_ENTRIES);
     assert!(pm.fast_warp_respawn, "PauseMenuState must mirror active FastWarp mode");
 
-    // Navigate Resume -> NetworkMode -> Options (2 downs) and press Enter -> toggles to ClassicBl2.
+    // Navigate Resume -> NetworkMode -> Options (2 downs) and press Enter -> opens Pause Options
+    // submenu cleanly instead of silently toggling RespawnSpeedMode (Wave G2-1).
     for _ in 0..2 {
         input.key(KeyCode::ArrowDown, true, false, false);
         let _ = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
     }
     input.key(KeyCode::Enter, true, false, false);
-    let s_classic = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
-    assert_eq!(sim.respawn_speed_mode(), RespawnSpeedMode::ClassicBl2);
-    let pm_classic = s_classic.pause_menu.expect("Options toggle must keep Pause Menu open");
-    assert_eq!(pm_classic.entries, PauseMenuEntry::BL2_PAUSE_ENTRIES);
-    assert!(!pm_classic.fast_warp_respawn);
-    assert_eq!(
-        s_classic.status_toast.as_deref(),
-        Some("RESPAWN MODE: CLASSIC BL2 (12.3s)")
-    );
-
-    // Press Enter on Options again -> toggles back to FastWarp.
-    input.key(KeyCode::Enter, true, false, false);
-    let s_fast = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    let s_opts = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    assert!(s_opts.pause_options_open, "Pause OPTIONS must open interactive Options submenu");
+    assert!(s_opts.pause_options_menu.is_some());
     assert_eq!(sim.respawn_speed_mode(), RespawnSpeedMode::FastWarp);
-    let pm_fast = s_fast.pause_menu.expect("Pause Menu stays open after second Options toggle");
+    let pm_opts = s_opts.pause_menu.expect("Options open must keep Pause Menu state");
+    assert_eq!(pm_opts.entries, PauseMenuEntry::BL2_PAUSE_ENTRIES);
+    // Close Options submenu cleanly via Escape; RespawnSpeedMode remains intact.
+    input.key(KeyCode::Escape, true, false, false);
+    let s_closed = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    assert!(!s_closed.pause_options_open);
+    assert_eq!(sim.respawn_speed_mode(), RespawnSpeedMode::FastWarp);
+    // Avoid unused assertions below: close early check cleanly.
+    let s_fast = s_closed;
+    let pm_fast = s_fast.pause_menu.expect("Pause Menu stays open after closing Options submenu");
     assert!(pm_fast.fast_warp_respawn);
-    assert_eq!(
-        s_fast.status_toast.as_deref(),
-        Some("RESPAWN MODE: FAST WARP (2.4s)")
-    );
 }
 
 #[test]
@@ -8289,7 +8284,8 @@ fn story_c3_glacial_combat_pistol_pickup_boss_hud_and_level_travel_carryover() {
     let s0 = sim.step(&[], FRAME_60).unwrap();
     assert!(!s0.story_actors.is_empty());
 
-    // 2. Walk up to Claptrap's pistol cabinet and press [E] to loot the starter pistol.
+    // 2. Walk up to Claptrap's pistol cabinet and press [E] twice (Step 1: Open cabinet doors,
+    //    Step 2: Pick Up Basic Repeater).
     let cabinet_pos = sim
         .early_campaign()
         .unwrap()
@@ -8306,6 +8302,9 @@ fn story_c3_glacial_combat_pistol_pickup_boss_hud_and_level_travel_carryover() {
         f64::from(cabinet_pos[2]) + half_h,
     ];
     sim.mover.view = Rotator::new(0, 0, 0);
+    let _s_open_cab = sim
+        .step(&[HostCommand::PlayActions(PlayActions::new(true, false, false))], FRAME_60)
+        .unwrap();
     let s_pistol = sim
         .step(&[HostCommand::PlayActions(PlayActions::new(true, false, false))], FRAME_60)
         .unwrap();
@@ -8345,22 +8344,27 @@ fn story_c3_glacial_combat_pistol_pickup_boss_hud_and_level_travel_carryover() {
     let s_switch = sim
         .step(&[HostCommand::PlayActions(PlayActions::new(true, false, false))], FRAME_60)
         .unwrap();
+    // Beat 8 isolation: courtyard GenericButton (`INTERACTABLE_CLAPTRAP_POWER_SWITCH`) opens ONLY
+    // optional side room `DOOR_TAG_GLACIAL_GATE` and NEVER hijacks `FLAG_GLACIAL_GATE_UNLOCKED`!
     assert!(
-        sim.early_campaign()
+        !sim.early_campaign()
             .unwrap()
             .save_state()
             .has_story_flag(crate::early_campaign::FLAG_GLACIAL_GATE_UNLOCKED),
-        "flipping Claptrap power switch must unlock the Glacial gate and spawn Knuckle Dragger"
+        "GenericButton must NOT hijack FLAG_GLACIAL_GATE_UNLOCKED (Wave G2-1 Beat 8)"
     );
 
-    // 3. Approach Knuckle Dragger (now owned exclusively by unified `WorldEncounterDirector`,
-    //    NEVER duplicated in `story_actors`!) & verify boss intro card + boss_enemy_hud + live weapon damage!
-    assert!(
-        !s_switch
+    // 3. Approach Knuckle Dragger (owned exclusively by unified `WorldEncounterDirector`,
+    //    projected ONCE into `Snapshot::story_actors` with entity_id >= 20_000!) & verify
+    //    boss intro card + boss_enemy_hud + live weapon damage!
+    assert_eq!(
+        s_switch
             .story_actors
             .iter()
-            .any(|a| a.archetype == ow_assets::story_cast::StoryActorArchetype::BossKnuckleDragger),
-        "Knuckle Dragger must not be duplicated in story_actors when unified into WorldEncounterDirector"
+            .filter(|a| a.archetype == ow_assets::story_cast::StoryActorArchetype::BossKnuckleDragger)
+            .count(),
+        1,
+        "Snapshot::story_actors must project the single unified WorldEncounterDirector Knuckle Dragger"
     );
     let kd = {
         let kd_enemy = sim
@@ -9118,14 +9122,20 @@ fn l5_g1_glacial_single_combat_owner_boss_intro_freeze_and_health_gate() {
         sim.sanctuary_range().combatants().is_empty(),
         "maybe_seed_outdoor_encounters must NOT reseed sanctuary_range duplicates on Glacial_P"
     );
-    let story_kd_count = s0
+    let projected_kds: Vec<_> = s0
         .story_actors
         .iter()
         .filter(|a| a.archetype == StoryActorArchetype::BossKnuckleDragger)
-        .count();
+        .collect();
     assert_eq!(
-        story_kd_count, 0,
-        "early_campaign story_actors must contain ZERO duplicate hostile Knuckle Dragger actors"
+        projected_kds.len(),
+        1,
+        "Snapshot::story_actors must project the single unified WorldEncounterDirector Knuckle Dragger (Wave G2-1)"
+    );
+    assert!(
+        projected_kds[0].id.starts_with("world_enemy:"),
+        "projected Knuckle Dragger must come from WorldEncounterDirector, not an early_campaign duplicate (got {})",
+        projected_kds[0].id
     );
     let world_kd_count = sim
         .world_encounters()
@@ -9584,11 +9594,13 @@ fn w5_int_snapshot_carries_3d_pickups_and_perched_container_drops_do_not_jump() 
         "BullymongPile must spawn at least one ejected pickup"
     );
     assert!(
-        pile_pickups.iter().all(|p| !p.perched && p.bounce_arc.is_some()),
-        "BullymongPile drops must use parabolic arc ejection (got {:?})",
         pile_pickups
             .iter()
-            .map(|p| (p.perched, p.bounce_arc.is_some()))
+            .all(|p| !p.perched && (p.ballistic.is_some() || p.bounce_arc.is_some())),
+        "BullymongPile drops must use ballistic / parabolic ejection (got {:?})",
+        pile_pickups
+            .iter()
+            .map(|p| (p.perched, p.ballistic.is_some(), p.bounce_arc.is_some()))
             .collect::<Vec<_>>()
     );
     let snap_pile = sim
