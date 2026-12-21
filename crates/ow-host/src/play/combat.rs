@@ -1753,17 +1753,57 @@ impl PlayWorld {
             return None;
         }
         let player_level = self.player_level;
-        let (archetype, is_boss, enemy_loc, outcome) = {
+        let flynt_fire_immune = self
+            .early_campaign
+            .as_ref()
+            .is_some_and(|ec| ec.is_boss_fire_immune(crate::early_campaign::BOSS_ID_CAPTAIN_FLYNT));
+        let (archetype, is_boss, enemy_loc, boss_sync, outcome) = {
             let director = self.world_encounters.as_mut()?;
-            let (archetype, is_boss, enemy_loc, enemy_level) = {
+            let (archetype, is_boss, enemy_loc, enemy_level, boss_id, member_id) = {
                 let e = director.enemy(entity_id)?;
                 if !e.is_alive() {
                     return None;
                 }
-                (e.archetype, e.is_boss, e.location, e.enemy_level)
+                let member_id = e
+                    .scripted_id
+                    .clone()
+                    .or_else(|| e.inferred_boss_member_id().map(str::to_string));
+                (
+                    e.archetype,
+                    e.is_boss,
+                    e.location,
+                    e.enemy_level,
+                    e.boss_id.clone(),
+                    member_id,
+                )
             };
+            let is_flynt = archetype == crate::ai::WorldEnemyKind::BossCaptainFlynt
+                || boss_id.as_deref() == Some(crate::early_campaign::BOSS_ID_CAPTAIN_FLYNT);
+            if is_flynt
+                && flynt_fire_immune
+                && element == Some(crate::ai::ElementalDotKind::Fire)
+            {
+                // Captain Flynt's `FlyntFlameCloakEnraged` phase is FireImmune: resist fire damage
+                // and fire DoTs to 0 without reducing HP (`UNVERIFIED` host stand-in).
+                return Some(crate::ai::WorldEnemyDamageOutcome {
+                    shield_damage: 0.0,
+                    health_damage: 0.0,
+                    total_damage: 0.0,
+                    killed: false,
+                    loot: None,
+                });
+            }
             let level_mult = level_difference_damage_multiplier(player_level, enemy_level, true);
-            let scaled_damage = raw_damage * level_mult;
+            let crit_flynt_mult = if is_flynt
+                && flynt_fire_immune
+                && is_crit
+                && element != Some(crate::ai::ElementalDotKind::Fire)
+            {
+                1.25
+            } else {
+                1.0
+            };
+            let scaled_damage = raw_damage * level_mult * crit_flynt_mult;
             let outcome = director.apply_damage(entity_id, scaled_damage, element)?;
             if !outcome.killed
                 && let Some(dot_kind) = element
@@ -1781,8 +1821,43 @@ impl PlayWorld {
                     },
                 );
             }
-            (archetype, is_boss, enemy_loc, outcome)
+            let boss_sync = director
+                .enemy(entity_id)
+                .filter(|e| e.is_alive())
+                .map(|e| (boss_id, member_id, e.hp, e.max_hp));
+            (archetype, is_boss, enemy_loc, boss_sync, outcome)
         };
+        if let Some((ref bid, ref mid, cur_hp, cur_max_hp)) = boss_sync
+            && let Some(ec) = self.early_campaign.as_mut()
+        {
+            let boss_key: Option<&'static str> = match bid.as_deref() {
+                Some("knuckle_dragger") => Some(crate::early_campaign::BOSS_ID_KNUCKLE_DRAGGER),
+                Some("boom_bewm") => Some(crate::early_campaign::BOSS_ID_BOOM_BEWM),
+                Some("captain_flynt") => Some(crate::early_campaign::BOSS_ID_CAPTAIN_FLYNT),
+                _ => match archetype {
+                    crate::ai::WorldEnemyKind::BossKnuckleDragger => {
+                        Some(crate::early_campaign::BOSS_ID_KNUCKLE_DRAGGER)
+                    }
+                    crate::ai::WorldEnemyKind::BossBoomBewm => {
+                        Some(crate::early_campaign::BOSS_ID_BOOM_BEWM)
+                    }
+                    crate::ai::WorldEnemyKind::BossCaptainFlynt => {
+                        Some(crate::early_campaign::BOSS_ID_CAPTAIN_FLYNT)
+                    }
+                    _ => None,
+                },
+            };
+            if let Some(bk) = boss_key {
+                let target_pos = hit_pos
+                    .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
+                    .unwrap_or([
+                        self.mover.location[0] as f32,
+                        self.mover.location[1] as f32,
+                        self.mover.location[2] as f32,
+                    ]);
+                ec.sync_external_boss_health(bk, mid.as_deref(), cur_hp, cur_max_hp, target_pos);
+            }
+        }
         self.record_damaged_world_enemy(entity_id, is_boss, outcome.killed);
 
         if let Some(hp_pos) = hit_pos {
@@ -1913,15 +1988,19 @@ impl PlayWorld {
             self.award_player_xp(archetype.xp_reward());
         }
 
-        let (enemy_boss_id, enemy_enc_tag, enemy_scripted_id, enemy_hh) = self
+        let (enemy_boss_id, enemy_enc_tag, enemy_member_id, enemy_hh) = self
             .world_encounters
             .as_ref()
             .and_then(|d| d.enemy(entity_id))
             .map(|e| {
+                let member_id = e
+                    .scripted_id
+                    .clone()
+                    .or_else(|| e.inferred_boss_member_id().map(str::to_string));
                 (
                     e.boss_id.clone(),
                     e.encounter_tag.clone(),
-                    e.scripted_id.clone(),
+                    member_id,
                     e.collision_cylinder_uu().1,
                 )
             })
@@ -1974,7 +2053,7 @@ impl PlayWorld {
             if let Some(bk) = boss_key {
                 let _ = ec.notify_external_boss_defeated(
                     bk,
-                    enemy_scripted_id.as_deref(),
+                    enemy_member_id.as_deref(),
                     feet_pos,
                     &mut self.doors,
                 );
@@ -1983,12 +2062,12 @@ impl PlayWorld {
                 match etag {
                     "liars_berg_wave" => ec.notify_external_encounter_member_defeated(
                         "liars_berg_wave",
-                        enemy_scripted_id.as_deref(),
+                        enemy_member_id.as_deref(),
                         feet_pos,
                     ),
                     "reiss_bandit_wave" => ec.notify_external_encounter_member_defeated(
                         "reiss_bandit_wave",
-                        enemy_scripted_id.as_deref(),
+                        enemy_member_id.as_deref(),
                         feet_pos,
                     ),
                     _ => {}

@@ -9288,6 +9288,8 @@ fn l5_g1_glacial_single_combat_owner_boss_intro_freeze_and_health_gate() {
         sim.host_health() < hp_before_intro,
         "non-story probes must unfreeze cleanly once boss_intro_card expires"
     );
+    // Drop the test-only synthetic probes so the next `step()` creates a clean unified
+    // `WorldEncounterDirector` populated strictly by Chapter 1's story enemies.
     sim.world_encounters = None;
     sim.enemy_projectiles.clear();
     sim.sanctuary_range = SanctuaryRangeCombatState::empty();
@@ -9769,4 +9771,364 @@ fn w5_int_opening_locks_movement_and_look_and_emits_white_fade() {
         sim.early_campaign().unwrap().active_eye_rip_cutscene(),
         sim.host_down().phase(),
     );
+}
+
+#[test]
+fn phase3_cooked_boom_den_spawns_bewm_without_duplicate_boom_and_requires_both_kills() {
+    use std::sync::Arc;
+    use crate::ai::{EnemyBehaviorHooks, EnemyBlueprint, WorldEncounterDirector, WorldEnemyKind, WorldEnemySpawnPoint};
+    use crate::doors::{Door, DoorLockState, DoorMotion, DoorPhase, DoorsState};
+    use crate::early_campaign::{
+        BOSS_ID_BOOM_BEWM, DOOR_TAG_BOOM_BEWM_GATE, FLAG_HAMMERLOCK_MET, FLAG_LIARS_BERG_CLEARED,
+    };
+    use ow_assets::scene::ExportKey;
+    use ow_save::CampaignSaveState;
+    use ow_save::campaign::{FLAG_BOOM_BEWM_DEFEATED, FLAG_LIARS_BERG_POWER_ON};
+
+    // Cooked single-member Boom den (`scripted_id: None`, `display_name: "Boom"`, `PopDef_Boom`).
+    let boom_bp = Arc::new(EnemyBlueprint {
+        balance_path: "SouthernShelf.PawnBalance_Boom".to_string(),
+        ai_class_path: None,
+        ai_def_path: None,
+        den_def_path: None,
+        display_name: Some("Boom".to_string()),
+        health_multiplier: Some(4.0),
+        base_health: None,
+        shield_capacity: Some(0.0),
+        non_weapon_damage_multiplier: None,
+        move_speed_uu: Some(360.0),
+        collision_cylinder_uu: Some((52.0, 80.0)),
+        aggro_radius_uu: Some(2800.0),
+        min_engagement_time_sec: None,
+        min_provoked_time_sec: None,
+        xp_reward: Some(250),
+        is_champion: true,
+        behavior_hooks: EnemyBehaviorHooks::default(),
+    });
+    let cooked_boom_den = WorldEnemySpawnPoint {
+        id: "SouthernShelf_P.TheWorld.PersistentLevel.PopulationOpportunityDen_10.PopDef_Boom".to_string(),
+        level_name: "SouthernShelf_P".to_string(),
+        location: [600.0, 0.0, 80.0],
+        yaw_deg: 180.0,
+        archetype: WorldEnemyKind::BossBoomBewm,
+        is_boss: true,
+        den_radius_uu: 120.0,
+        max_active: 1,
+        respawn_delay_sec: 0.0,
+        blueprint: Some(boom_bp),
+    };
+    let director = WorldEncounterDirector::new(vec![cooked_boom_den], 0xB00B_E001).with_enemy_level(4);
+
+    let doors = DoorsState::from_doors(vec![Door {
+        key: ExportKey { level: 0, export: 101 },
+        path: "SouthernShelf_P.BoomBewmGate".to_string(),
+        mesh: "Synth_Mesh_BoomBewmGate".to_string(),
+        display_name: "Boom & Bewm Gate".to_string(),
+        rest_affine: crate::frame::Affine::IDENTITY,
+        local_min: [-20.0, -80.0, 0.0],
+        local_max: [20.0, 80.0, 200.0],
+        motion: DoorMotion::Slide {
+            delta_local: [0.0, 0.0, 200.0],
+        },
+        travel_seconds: 0.5,
+        phase: DoorPhase::Closed,
+        progress: 0.0,
+        collision_source: None,
+        collision_enabled: true,
+        world_min: [880.0, -80.0, 0.0],
+        world_max: [920.0, 80.0, 200.0],
+        rest_world_min: [880.0, -80.0, 0.0],
+        rest_world_max: [920.0, 80.0, 200.0],
+        lock_state: DoorLockState::LockedByStory {
+            reason: "Defeat Boom & Bewm".to_string(),
+        },
+        story_tag: Some(DOOR_TAG_BOOM_BEWM_GATE.to_string()),
+        attachments: Vec::new(),
+    }]);
+
+    let mut save = CampaignSaveState::default();
+    save.mark_story_flag(FLAG_LIARS_BERG_CLEARED);
+    save.mark_story_flag(FLAG_HAMMERLOCK_MET);
+    save.mark_story_flag(FLAG_LIARS_BERG_POWER_ON);
+    save.record_boss_intro_shown(BOSS_ID_BOOM_BEWM);
+
+    let open_floor = CollisionWorld::new(vec![cuboid([-4000.0, -4000.0, -100.0], [4000.0, 4000.0, 0.0], 0)]);
+    let mover = Mover::spawn(MovementParams::maya(), [0.0, 0.0, 80.0], Rotator::new(0, 0, 0));
+    let mut sim = PlayWorld::new(open_floor, mover, None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_doors(doors)
+        .with_map_name("SouthernShelf_P")
+        .with_world_encounters(director)
+        .with_campaign_save(save);
+
+    let _ = sim.step(&[], FRAME_60).expect("initial SouthernShelf step");
+
+    // (a) Must have EXACTLY 2 Boom & Bewm instances: 1 cooked Boom (`scripted_id: None`) + 1 scripted Bewm (`scripted_id: Some("bewm")`), ZERO duplicate Boom!
+    let brothers: Vec<(u64, Option<String>, Option<&'static str>, String)> = sim
+        .world_encounters()
+        .unwrap()
+        .enemies_matching_boss_id(BOSS_ID_BOOM_BEWM)
+        .into_iter()
+        .map(|e| {
+            (
+                e.entity_id,
+                e.scripted_id.clone(),
+                e.inferred_boss_member_id(),
+                e.display_name().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        brothers.len(),
+        2,
+        "cooked Boom den must spawn Bewm without duplicating Boom, got {brothers:?}"
+    );
+    let boom_entry = brothers
+        .iter()
+        .find(|(_, sid, mem, _)| sid.is_none() && *mem == Some("boom"))
+        .expect("cooked Boom den (`scripted_id: None`, inferred `boom`) must be preserved");
+    let bewm_entry = brothers
+        .iter()
+        .find(|(_, sid, _, _)| sid.as_deref() == Some("bewm"))
+        .expect("scripted Bewm (`scripted_id: Some(\"bewm\")`) must still spawn alongside cooked Boom");
+    assert_ne!(boom_entry.0, bewm_entry.0);
+
+    // (b) Kill ONLY the cooked Boom (`scripted_id: None`) -> Bewm MUST stay alive and gate MUST stay locked!
+    let kill_boom = sim
+        .damage_world_enemy(boom_entry.0, 99_999.0, None, false, 0.0, 0.0, None)
+        .expect("kill cooked Boom");
+    assert!(kill_boom.killed);
+    assert!(
+        !sim.early_campaign()
+            .unwrap()
+            .save_state()
+            .has_story_flag(FLAG_BOOM_BEWM_DEFEATED),
+        "killing only cooked Boom must NOT mark FLAG_BOOM_BEWM_DEFEATED while Bewm lives"
+    );
+    assert!(
+        sim.doors().door_by_tag(DOOR_TAG_BOOM_BEWM_GATE).unwrap().is_locked(),
+        "boom_bewm_gate must stay LOCKED until Bewm is also defeated"
+    );
+    assert!(
+        sim.world_encounters().unwrap().enemy(bewm_entry.0).unwrap().is_alive(),
+        "Bewm must remain alive after cooked Boom dies"
+    );
+
+    // (c) Now kill Bewm -> FLAG_BOOM_BEWM_DEFEATED flips true and boom_bewm_gate unlocks!
+    let kill_bewm = sim
+        .damage_world_enemy(bewm_entry.0, 99_999.0, None, false, 0.0, 0.0, None)
+        .expect("kill scripted Bewm");
+    assert!(kill_bewm.killed);
+    assert!(
+        sim.early_campaign()
+            .unwrap()
+            .save_state()
+            .has_story_flag(FLAG_BOOM_BEWM_DEFEATED),
+        "killing both Boom and Bewm must mark FLAG_BOOM_BEWM_DEFEATED"
+    );
+    assert!(
+        !sim.doors().door_by_tag(DOOR_TAG_BOOM_BEWM_GATE).unwrap().is_locked(),
+        "boom_bewm_gate must unlock once both brothers are defeated"
+    );
+}
+
+#[test]
+fn phase3_delegated_boss_hp_phases_trigger_kd_enrage_boom_dismount_and_flynt_fire_immunity() {
+    use crate::ai::ElementalDotKind;
+    use crate::early_campaign::{
+        BOSS_ID_BOOM_BEWM, BOSS_ID_CAPTAIN_FLYNT, BOSS_ID_KNUCKLE_DRAGGER, BossSignaturePhase,
+        FLAG_EYE_RIP_COMPLETED, FLAG_GLACIAL_GATE_UNLOCKED, FLAG_GOT_FIRST_GUN,
+        FLAG_HAMMERLOCK_MET, FLAG_LIARS_BERG_CLEARED,
+    };
+    use ow_save::CampaignSaveState;
+    use ow_save::campaign::{
+        FLAG_BOOM_BEWM_DEFEATED, FLAG_FIRST_GUN_LOOTED, FLAG_HUD_BOOTED, FLAG_LIARS_BERG_POWER_ON,
+    };
+
+    let open_floor = || {
+        CollisionWorld::new(vec![cuboid(
+            [-4000.0, -4000.0, -100.0],
+            [4000.0, 4000.0, 0.0],
+            0,
+        )])
+    };
+
+    // 1. Knuckle Dragger enrage (< 50% HP) through unified `PlayWorld::damage_world_enemy`.
+    let mut kd_save = CampaignSaveState::default();
+    kd_save.mark_story_flag(FLAG_HUD_BOOTED);
+    kd_save.mark_story_flag(FLAG_EYE_RIP_COMPLETED);
+    kd_save.mark_story_flag(FLAG_GOT_FIRST_GUN);
+    kd_save.mark_story_flag(FLAG_FIRST_GUN_LOOTED);
+    kd_save.mark_story_flag(FLAG_GLACIAL_GATE_UNLOCKED);
+    kd_save.record_boss_intro_shown(BOSS_ID_KNUCKLE_DRAGGER);
+    let mut kd_sim = PlayWorld::new(
+        open_floor(),
+        Mover::spawn(MovementParams::maya(), [0.0, 0.0, 80.0], Rotator::new(0, 0, 0)),
+        None,
+        Rc::new(RefCell::new(PlayStats::default())),
+    )
+    .with_map_name("Glacial_P")
+    .with_campaign_save(kd_save);
+    let _ = kd_sim.step(&[], FRAME_60).unwrap();
+    let (kd_eid, kd_max_hp) = {
+        let kd = kd_sim
+            .world_encounters()
+            .unwrap()
+            .enemies_matching_boss_id(BOSS_ID_KNUCKLE_DRAGGER)
+            .into_iter()
+            .next()
+            .expect("KD live in WorldEncounterDirector");
+        (kd.entity_id, kd.max_hp)
+    };
+    assert!(!kd_sim.early_campaign().unwrap().is_boss_enraged("knuckle_dragger"));
+    let _ = kd_sim
+        .damage_world_enemy(kd_eid, kd_max_hp * 0.65, None, false, 0.0, 0.0, None)
+        .expect("damage KD below 50% HP");
+    assert!(
+        kd_sim.early_campaign().unwrap().is_boss_enraged("knuckle_dragger"),
+        "Knuckle Dragger must enrage below 50% HP in delegated WorldEncounterDirector combat"
+    );
+    assert_eq!(
+        kd_sim.early_campaign().unwrap().boss_signature_phase("knuckle_dragger"),
+        Some(BossSignaturePhase::KnuckleDraggerEnragedFrenzy)
+    );
+
+    // 2. Boom dismount (< 60% HP) through unified `PlayWorld::damage_world_enemy`.
+    let mut bb_save = CampaignSaveState::default();
+    bb_save.mark_story_flag(FLAG_LIARS_BERG_CLEARED);
+    bb_save.mark_story_flag(FLAG_HAMMERLOCK_MET);
+    bb_save.mark_story_flag(FLAG_LIARS_BERG_POWER_ON);
+    bb_save.record_boss_intro_shown(BOSS_ID_BOOM_BEWM);
+    let mut bb_sim = PlayWorld::new(
+        open_floor(),
+        Mover::spawn(MovementParams::maya(), [0.0, 0.0, 80.0], Rotator::new(0, 0, 0)),
+        None,
+        Rc::new(RefCell::new(PlayStats::default())),
+    )
+    .with_map_name("SouthernShelf_P")
+    .with_campaign_save(bb_save);
+    let _ = bb_sim.step(&[], FRAME_60).unwrap();
+    let (boom_eid, boom_max_hp, boom_shield) = {
+        let boom = bb_sim
+            .world_encounters()
+            .unwrap()
+            .enemies_matching_boss_id(BOSS_ID_BOOM_BEWM)
+            .into_iter()
+            .find(|e| e.scripted_id.as_deref() == Some("boom"))
+            .expect("Boom live in WorldEncounterDirector");
+        (boom.entity_id, boom.max_hp, boom.shield)
+    };
+    assert_eq!(
+        bb_sim.early_campaign().unwrap().boss_signature_phase("boom"),
+        Some(BossSignaturePhase::BoomCannonMounted)
+    );
+    let _ = bb_sim
+        .damage_world_enemy(
+            boom_eid,
+            boom_shield + boom_max_hp * 0.55,
+            None,
+            false,
+            0.0,
+            0.0,
+            None,
+        )
+        .expect("damage Boom below 60% HP");
+    assert_eq!(
+        bb_sim.early_campaign().unwrap().boss_signature_phase("boom"),
+        Some(BossSignaturePhase::BoomDismounted),
+        "Boom must dismount Big Bertha below 60% HP in delegated WorldEncounterDirector combat"
+    );
+
+    // 3. Captain Flynt flame-cloak telegraph -> FlyntFlameCloakEnraged -> FireImmune resistance in unified combat!
+    let mut fl_save = CampaignSaveState::default();
+    fl_save.mark_story_flag(FLAG_LIARS_BERG_CLEARED);
+    fl_save.mark_story_flag(FLAG_HAMMERLOCK_MET);
+    fl_save.mark_story_flag(FLAG_LIARS_BERG_POWER_ON);
+    fl_save.mark_story_flag(FLAG_BOOM_BEWM_DEFEATED);
+    fl_save.record_boss_defeated(BOSS_ID_BOOM_BEWM);
+    fl_save.record_boss_intro_shown(BOSS_ID_CAPTAIN_FLYNT);
+    let mut fl_sim = PlayWorld::new(
+        open_floor(),
+        Mover::spawn(MovementParams::maya(), [0.0, 0.0, 80.0], Rotator::new(0, 0, 0)),
+        None,
+        Rc::new(RefCell::new(PlayStats::default())),
+    )
+    .with_map_name("SouthernShelf_P")
+    .with_campaign_save(fl_save);
+    let _ = fl_sim.step(&[], FRAME_60).unwrap();
+    let (flynt_eid, flynt_max_hp, flynt_shield) = {
+        let fl = fl_sim
+            .world_encounters()
+            .unwrap()
+            .enemies_matching_boss_id(BOSS_ID_CAPTAIN_FLYNT)
+            .into_iter()
+            .next()
+            .expect("Captain Flynt live in WorldEncounterDirector");
+        (fl.entity_id, fl.max_hp, fl.shield)
+    };
+    let _ = fl_sim
+        .damage_world_enemy(
+            flynt_eid,
+            flynt_shield + flynt_max_hp * 0.50,
+            None,
+            false,
+            0.0,
+            0.0,
+            None,
+        )
+        .expect("damage Captain Flynt below 60% HP");
+    assert_eq!(
+        fl_sim.early_campaign().unwrap().boss_signature_phase("captain_flynt"),
+        Some(BossSignaturePhase::FlyntDeckBurstTelegraph),
+        "Captain Flynt must enter FlyntDeckBurstTelegraph below 60% HP"
+    );
+    // Step 1.5s (90 ticks at 60Hz) to transition from telegraph (1.2s) -> FlyntFlameCloakEnraged!
+    for _ in 0..90 {
+        let _ = fl_sim.step(&[], FRAME_60).unwrap();
+    }
+    assert_eq!(
+        fl_sim.early_campaign().unwrap().boss_signature_phase("captain_flynt"),
+        Some(BossSignaturePhase::FlyntFlameCloakEnraged),
+        "Captain Flynt must ignite into FlyntFlameCloakEnraged after telegraph"
+    );
+    assert!(fl_sim.early_campaign().unwrap().is_boss_fire_immune("captain_flynt"));
+
+    // Fire damage must be resisted to 0.0 with HP unchanged during flame cloak!
+    let hp_before_fire = fl_sim.world_encounters().unwrap().enemy(flynt_eid).unwrap().hp;
+    let fire_out = fl_sim
+        .damage_world_enemy(
+            flynt_eid,
+            50.0,
+            Some(ElementalDotKind::Fire),
+            false,
+            25.0,
+            4.0,
+            None,
+        )
+        .expect("fire damage call returns 0-damage outcome");
+    assert_eq!(fire_out.total_damage, 0.0, "Fire damage must be resisted during FlyntFlameCloakEnraged");
+    assert_eq!(
+        fl_sim.world_encounters().unwrap().enemy(flynt_eid).unwrap().hp,
+        hp_before_fire,
+        "Flynt HP must stay unchanged when hit by Fire while FireImmune"
+    );
+    assert!(
+        fl_sim
+            .world_encounters()
+            .unwrap()
+            .enemy(flynt_eid)
+            .unwrap()
+            .active_dots
+            .is_empty(),
+        "Fire DoT must not attach while Flynt is FireImmune"
+    );
+
+    // Non-fire Shock damage still hurts Flynt cleanly!
+    let shock_out = fl_sim
+        .damage_world_enemy(flynt_eid, 20.0, Some(ElementalDotKind::Shock), true, 0.0, 0.0, None)
+        .expect("shock damage hits Flynt");
+    assert!(
+        shock_out.total_damage > 0.0,
+        "Non-fire Shock damage must still damage Flynt during flame cloak"
+    );
+    assert!(fl_sim.world_encounters().unwrap().enemy(flynt_eid).unwrap().hp < hp_before_fire);
 }

@@ -7659,68 +7659,13 @@ impl EarlyCampaignController {
                     newly_defeated_boss_keys.push((boss_key, actor.feet_pos_uu));
                 }
             } else {
-                let hp_frac = if actor.max_health > 0.0 {
-                    actor.health / actor.max_health
-                } else {
-                    1.0
-                };
-                if actor.archetype == StoryActorArchetype::BossKnuckleDragger
-                    && !actor.boss_enraged
-                    && hp_frac < KNUCKLE_DRAGGER_ENRAGE_HP_FRAC
-                {
-                    actor.boss_enraged = true;
-                    if actor.boss_signature_phase == BossSignaturePhase::Standard {
-                        actor.boss_signature_phase =
-                            BossSignaturePhase::KnuckleDraggerEnragedFrenzy;
-                    }
-                    actor.boss_signature_cooldown_sec =
-                        actor.boss_signature_cooldown_sec.min(1.0);
-                    combat_sfx.push(StoryWorldSfxEvent {
-                        event_name: BULLYMONG_VOX_ROAR_SFX,
-                        position_uu: actor.feet_pos_uu,
-                        gain: 0.90,
-                        max_distance_uu: 3_600.0,
-                    });
-                    boss_cues.push(BossSignatureCue {
-                        actor_id: actor.id.clone(),
-                        phase: BossSignaturePhase::KnuckleDraggerEnragedFrenzy,
-                        cue_tag: "kd_enraged_frenzy",
-                        origin_uu: actor.feet_pos_uu,
-                        target_uu: hit_pos_uu,
-                    });
-                } else if actor.archetype == StoryActorArchetype::BossBoom
-                    && actor.boss_signature_phase == BossSignaturePhase::BoomCannonMounted
-                    && hp_frac < BOOM_DISMOUNT_HP_FRAC
-                {
-                    actor.boss_signature_phase = BossSignaturePhase::BoomDismounted;
-                    boss_cues.push(BossSignatureCue {
-                        actor_id: actor.id.clone(),
-                        phase: BossSignaturePhase::BoomDismounted,
-                        cue_tag: "boom_cannon_dismount",
-                        origin_uu: actor.feet_pos_uu,
-                        target_uu: hit_pos_uu,
-                    });
-                } else if actor.archetype == StoryActorArchetype::BossCaptainFlynt
-                    && actor.boss_signature_phase == BossSignaturePhase::FlyntDeckSkirmish
-                    && hp_frac < FLYNT_FLAME_PHASE_HP_FRAC
-                {
-                    actor.boss_enraged = true;
-                    actor.boss_signature_phase = BossSignaturePhase::FlyntDeckBurstTelegraph;
-                    actor.boss_phase_timer_sec = FLYNT_DECK_TELEGRAPH_SEC;
+                if apply_boss_hp_threshold_transitions(
+                    actor,
+                    hit_pos_uu,
+                    &mut combat_sfx,
+                    &mut boss_cues,
+                ) {
                     flynt_entered_flame_phase = true;
-                    combat_sfx.push(StoryWorldSfxEvent {
-                        event_name: WWISE_SEQ_EP02_FIRE_DECK_ON,
-                        position_uu: actor.feet_pos_uu,
-                        gain: 0.90,
-                        max_distance_uu: 6_000.0,
-                    });
-                    boss_cues.push(BossSignatureCue {
-                        actor_id: actor.id.clone(),
-                        phase: BossSignaturePhase::FlyntDeckBurstTelegraph,
-                        cue_tag: "flynt_deck_valve_telegraph",
-                        origin_uu: actor.feet_pos_uu,
-                        target_uu: hit_pos_uu,
-                    });
                 }
                 if is_bullymong && dealt > 0.0 && actor.pain_sfx_cooldown_sec <= 0.0 {
                     actor.pain_sfx_cooldown_sec = 0.45;
@@ -8106,9 +8051,70 @@ impl EarlyCampaignController {
         false
     }
 
+    /// Synchronizes live HP/max-HP from [`crate::ai::WorldEncounterDirector`] into the matching
+    /// story boss actor so HP-gated boss signature phases (Knuckle Dragger `<50%` enraged frenzy,
+    /// Boom `<60%` Big Bertha dismount, and Captain Flynt `<60%` deck-valve telegraph / `FireImmune`
+    /// flame cloak) fire identically under unified `WorldEncounterDirector` combat!
+    pub fn sync_external_boss_health(
+        &mut self,
+        boss_key: &'static str,
+        member_id: Option<&str>,
+        hp: f32,
+        max_hp: f32,
+        target_uu: [f32; 3],
+    ) {
+        if !hp.is_finite() || !max_hp.is_finite() || max_hp <= 0.0 {
+            return;
+        }
+        let mut combat_sfx: Vec<StoryWorldSfxEvent> = Vec::new();
+        let mut boss_cues: Vec<BossSignatureCue> = Vec::new();
+        let mut flynt_entered_flame_phase = false;
+        let safe_target = sanitize_pos(target_uu);
+        for actor in &mut self.actors {
+            if !actor.alive {
+                continue;
+            }
+            let matched = match member_id {
+                Some(mid) => actor.id.eq_ignore_ascii_case(mid),
+                None => actor.boss_key == Some(boss_key),
+            };
+            if !matched {
+                continue;
+            }
+            actor.max_health = max_hp.max(1.0);
+            actor.health = hp.clamp(0.0, actor.max_health);
+            if apply_boss_hp_threshold_transitions(
+                actor,
+                safe_target,
+                &mut combat_sfx,
+                &mut boss_cues,
+            ) {
+                flynt_entered_flame_phase = true;
+            }
+            if member_id.is_some() || boss_key == BOSS_ID_BOOM_BEWM {
+                break;
+            }
+        }
+        self.pending_world_sfx.extend(combat_sfx);
+        self.pending_boss_cues.extend(boss_cues);
+        if flynt_entered_flame_phase {
+            self.queue_dialog_with_event(
+                "Captain Flynt",
+                "Echo-Flynt",
+                "[UNVERIFIED] Captain Flynt ignites the deck valves and cloaks himself in flame.",
+                DialogDelivery { is_echo: true, priority: 96, duration_sec: 3.2 },
+                Some(VO_EP2_FLYNT_FLAME_TAUNT),
+            );
+        }
+    }
+
     /// Records the defeat of a story boss killed inside [`crate::ai::WorldEncounterDirector`],
     /// spawning quest drops (`ClaptrapEye`), unlocking doors (`boom_bewm_gate`), and advancing
     /// campaign missions cleanly.
+    ///
+    /// For dual-boss encounters (`BOSS_ID_BOOM_BEWM`), when `scripted_id` is `None` (a cooked den
+    /// whose member name could not be disambiguated), defeats at most ONE still-alive matching
+    /// brother so killing a single cooked den never simultaneously marks both Boom and Bewm dead.
     pub fn notify_external_boss_defeated(
         &mut self,
         boss_key: &'static str,
@@ -8117,6 +8123,7 @@ impl EarlyCampaignController {
         doors: &mut DoorsState,
     ) -> EarlyCampaignDamageOutcome {
         let mut outcome = EarlyCampaignDamageOutcome::default();
+        let is_dual_boss = boss_key == BOSS_ID_BOOM_BEWM;
         for actor in &mut self.actors {
             let match_actor = match scripted_id {
                 Some(sid) => actor.id.eq_ignore_ascii_case(sid),
@@ -8127,6 +8134,9 @@ impl EarlyCampaignController {
                 actor.health = 0.0;
                 actor.anim_role = StoryAnimRole::Death;
                 outcome.defeated_actor_ids.push(actor.id.clone());
+                if scripted_id.is_some() || is_dual_boss {
+                    break;
+                }
             }
         }
         self.handle_boss_member_defeated(
@@ -11172,7 +11182,7 @@ impl EarlyCampaignController {
         player_pos_valid: bool,
         hostile_frozen: bool,
         doors: &DoorsState,
-        hostile_attacks: &mut Vec<StoryHostileAttack>,
+        _hostile_attacks: &mut Vec<StoryHostileAttack>,
     ) {
         let aggro_sq = f64::from(ENEMY_AGGRO_RANGE_UU) * f64::from(ENEMY_AGGRO_RANGE_UU);
         let npc_look_sq = f64::from(NPC_LOOK_AT_RANGE_UU) * f64::from(NPC_LOOK_AT_RANGE_UU);
@@ -11186,7 +11196,6 @@ impl EarlyCampaignController {
         let mut emit_rummage_pos: Option<[f32; 3]> = None;
         let mut attack_sfx: Vec<StoryWorldSfxEvent> = Vec::new();
         let mut boss_cues: Vec<BossSignatureCue> = Vec::new();
-        let mut flynt_entered_flame_phase = false;
 
         for actor in &mut self.actors {
             if !actor.visible {
@@ -11288,7 +11297,6 @@ impl EarlyCampaignController {
                         _ => {}
                     }
                 }
-                let _ = (&mut *hostile_attacks, &mut flynt_entered_flame_phase);
             } else {
                 let prev_role = actor.anim_role;
                 let prev_waiting = actor.waiting_for_player;
@@ -11650,15 +11658,6 @@ impl EarlyCampaignController {
 
         self.pending_world_sfx.extend(attack_sfx);
         self.pending_boss_cues.extend(boss_cues);
-        if flynt_entered_flame_phase {
-            self.queue_dialog_with_event(
-                "Captain Flynt",
-                "Echo-Flynt",
-                "[UNVERIFIED] Captain Flynt ignites the deck valves and cloaks himself in flame.",
-                DialogDelivery { is_echo: true, priority: 96, duration_sec: 3.2 },
-                Some(VO_EP2_FLYNT_FLAME_TAUNT),
-            );
-        }
         if let Some(pos) = emit_rummage_pos
             && dt > 0.0
         {
@@ -14183,6 +14182,81 @@ pub fn is_headshot_hit(
 // ------------------------------------------------------------------------------------------------
 // Deterministic Pure Math Helpers (using ow_core::num only)
 // ------------------------------------------------------------------------------------------------
+
+/// Evaluates HP-gated story boss signature phase transitions for a live boss actor
+/// (Knuckle Dragger `<50%` enraged frenzy, Boom `<60%` Big Bertha dismount, Captain Flynt `<60%`
+/// deck-valve telegraph / flame-cloak cycle). Shared between direct weapon damage and unified
+/// `WorldEncounterDirector` HP sync (`sync_external_boss_health`); returns `true` when Captain
+/// Flynt newly entered his flame phase so callers queue his flame taunt VO (`UNVERIFIED`).
+fn apply_boss_hp_threshold_transitions(
+    actor: &mut ManagedStoryActor,
+    target_uu: [f32; 3],
+    combat_sfx: &mut Vec<StoryWorldSfxEvent>,
+    boss_cues: &mut Vec<BossSignatureCue>,
+) -> bool {
+    let hp_frac = if actor.max_health > 0.0 {
+        actor.health / actor.max_health
+    } else {
+        1.0
+    };
+    if actor.archetype == StoryActorArchetype::BossKnuckleDragger
+        && !actor.boss_enraged
+        && hp_frac < KNUCKLE_DRAGGER_ENRAGE_HP_FRAC
+    {
+        actor.boss_enraged = true;
+        if actor.boss_signature_phase == BossSignaturePhase::Standard {
+            actor.boss_signature_phase = BossSignaturePhase::KnuckleDraggerEnragedFrenzy;
+        }
+        actor.boss_signature_cooldown_sec = actor.boss_signature_cooldown_sec.min(1.0);
+        combat_sfx.push(StoryWorldSfxEvent {
+            event_name: BULLYMONG_VOX_ROAR_SFX,
+            position_uu: actor.feet_pos_uu,
+            gain: 0.90,
+            max_distance_uu: 3_600.0,
+        });
+        boss_cues.push(BossSignatureCue {
+            actor_id: actor.id.clone(),
+            phase: BossSignaturePhase::KnuckleDraggerEnragedFrenzy,
+            cue_tag: "kd_enraged_frenzy",
+            origin_uu: actor.feet_pos_uu,
+            target_uu,
+        });
+    } else if actor.archetype == StoryActorArchetype::BossBoom
+        && actor.boss_signature_phase == BossSignaturePhase::BoomCannonMounted
+        && hp_frac < BOOM_DISMOUNT_HP_FRAC
+    {
+        actor.boss_signature_phase = BossSignaturePhase::BoomDismounted;
+        boss_cues.push(BossSignatureCue {
+            actor_id: actor.id.clone(),
+            phase: BossSignaturePhase::BoomDismounted,
+            cue_tag: "boom_cannon_dismount",
+            origin_uu: actor.feet_pos_uu,
+            target_uu,
+        });
+    } else if actor.archetype == StoryActorArchetype::BossCaptainFlynt
+        && actor.boss_signature_phase == BossSignaturePhase::FlyntDeckSkirmish
+        && hp_frac < FLYNT_FLAME_PHASE_HP_FRAC
+    {
+        actor.boss_enraged = true;
+        actor.boss_signature_phase = BossSignaturePhase::FlyntDeckBurstTelegraph;
+        actor.boss_phase_timer_sec = FLYNT_DECK_TELEGRAPH_SEC;
+        combat_sfx.push(StoryWorldSfxEvent {
+            event_name: WWISE_SEQ_EP02_FIRE_DECK_ON,
+            position_uu: actor.feet_pos_uu,
+            gain: 0.90,
+            max_distance_uu: 6_000.0,
+        });
+        boss_cues.push(BossSignatureCue {
+            actor_id: actor.id.clone(),
+            phase: BossSignaturePhase::FlyntDeckBurstTelegraph,
+            cue_tag: "flynt_deck_valve_telegraph",
+            origin_uu: actor.feet_pos_uu,
+            target_uu,
+        });
+        return true;
+    }
+    false
+}
 
 fn is_finite_vec3(v: [f32; 3]) -> bool {
     v[0].is_finite() && v[1].is_finite() && v[2].is_finite()

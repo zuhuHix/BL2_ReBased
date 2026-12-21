@@ -2173,7 +2173,8 @@ impl PlayWorld {
             ec.is_story_boss_gated_off(boss_ids[2]),
         ];
 
-        let mut boss_live_positions: Vec<(&'static str, String, [f32; 3], u64)> = Vec::new();
+        let mut boss_live_state: Vec<(&'static str, String, [f32; 3], u64, f32, f32)> = Vec::new();
+        let mut any_encounter_disabled = false;
         if let Some(director) = self.world_encounters.as_mut() {
             let has_cooked_glacial_bullymong_dens = crate::ai::is_glacial_story_map(&self.map_label)
                 && director.spawns().iter().any(|s| {
@@ -2186,7 +2187,10 @@ impl PlayWorld {
 
             for (idx, &boss_id) in boss_ids.iter().enumerate() {
                 let gated = gated_flags[idx];
-                director.set_encounter_enabled(boss_id, !gated);
+                let touched = director.set_encounter_enabled(boss_id, !gated);
+                if gated && touched > 0 {
+                    any_encounter_disabled = true;
+                }
                 if !gated && director.enemies_matching_boss_id(boss_id).is_empty() {
                     let _ = director.force_activate_encounter(boss_id, Some(&self.world));
                 }
@@ -2206,17 +2210,24 @@ impl PlayWorld {
                     continue;
                 }
                 if let Some(ref bid) = spec.boss_id {
-                    // For single-actor bosses (Knuckle Dragger, Captain Flynt), if a cooked den
-                    // already spawned that boss, reuse it instead of spawning a duplicate!
-                    // For dual boss Boom & Bewm, allow both `"boom"` and `"bewm"` scripted actors
-                    // when fewer than 2 live instances exist.
-                    let existing_count = director.enemies_matching_boss_id(bid).len();
-                    let needed = if bid == crate::early_campaign::BOSS_ID_BOOM_BEWM {
-                        2
-                    } else {
-                        1
-                    };
-                    if existing_count >= needed {
+                    let existing = director.enemies_matching_boss_id(bid);
+                    if bid == crate::early_campaign::BOSS_ID_BOOM_BEWM {
+                        // Match Boom & Bewm individually so a cooked single-member den
+                        // (`PopDef_Boom`, `scripted_id: None`) never causes a duplicate `"boom"`
+                        // while still allowing `"bewm"` to spawn cleanly!
+                        let want_member = spec.scripted_id.as_str();
+                        let member_present = existing.iter().any(|e| {
+                            e.scripted_id
+                                .as_deref()
+                                .is_some_and(|s| s.eq_ignore_ascii_case(want_member))
+                                || e.inferred_boss_member_id()
+                                    .is_some_and(|m| m.eq_ignore_ascii_case(want_member))
+                        });
+                        if member_present || existing.len() >= 2 {
+                            continue;
+                        }
+                    } else if !existing.is_empty() {
+                        // Single-actor boss (Knuckle Dragger, Captain Flynt): reuse cooked den.
                         continue;
                     }
                 }
@@ -2240,21 +2251,57 @@ impl PlayWorld {
                     let actor_key = enemy
                         .scripted_id
                         .clone()
+                        .or_else(|| enemy.inferred_boss_member_id().map(str::to_string))
                         .unwrap_or_else(|| boss_id.to_string());
-                    boss_live_positions.push((boss_id, actor_key, feet, enemy.entity_id));
+                    boss_live_state.push((
+                        boss_id,
+                        actor_key,
+                        feet,
+                        enemy.entity_id,
+                        enemy.hp,
+                        enemy.max_hp,
+                    ));
                 }
             }
         }
 
-        // 2. Sync live grounded boss positions back for mission waypoints & check one-shot boss
+        // Clear any stale HUD damage-linger IDs if disabling a gated encounter despawned them.
+        if any_encounter_disabled {
+            if let Some(boss_eid) = self.last_damaged_boss_id
+                && !self
+                    .world_encounters
+                    .as_ref()
+                    .and_then(|d| d.enemy(boss_eid))
+                    .is_some_and(|e| e.is_alive())
+            {
+                self.last_damaged_boss_id = None;
+                self.last_damaged_boss_linger_sec = 0.0;
+            }
+            if !self.last_damaged_enemy_is_range
+                && let Some(enemy_eid) = self.last_damaged_enemy_id
+                && !self
+                    .world_encounters
+                    .as_ref()
+                    .and_then(|d| d.enemy(enemy_eid))
+                    .is_some_and(|e| e.is_alive())
+            {
+                self.last_damaged_enemy_id = None;
+                self.last_damaged_enemy_linger_sec = 0.0;
+            }
+        }
+
+        // 2. Sync live grounded boss positions & HP back for mission waypoints, HP-gated boss
+        //    signature phases (KD enrage, Boom dismount, Flynt flame cloak), and one-shot boss
         //    intro titlecard triggers!
         let mut newly_triggered_boss_intro = false;
         if let Some(ec) = self.early_campaign.as_mut() {
-            for (boss_id, actor_key, feet, _) in &boss_live_positions {
+            for (boss_id, actor_key, feet, _, hp, max_hp) in &boss_live_state {
                 ec.sync_external_actor_position(actor_key, *feet);
                 if actor_key != boss_id {
                     ec.sync_external_actor_position(boss_id, *feet);
                 }
+                let member_opt = (actor_key != boss_id).then_some(actor_key.as_str());
+                ec.sync_external_boss_health(boss_id, member_opt, *hp, *max_hp, player_feet);
                 if ec.trigger_external_boss_intro_if_in_range(boss_id, *feet, player_feet) {
                     newly_triggered_boss_intro = true;
                 }
@@ -2263,7 +2310,7 @@ impl PlayWorld {
         if newly_triggered_boss_intro {
             self.boss_intro_freeze_active = true;
             if let Some(director) = self.world_encounters.as_mut() {
-                for (_, _, _, eid) in &boss_live_positions {
+                for (_, _, _, eid, _, _) in &boss_live_state {
                     director.set_enemy_yaw_toward(*eid, player_loc);
                 }
                 director.suppress_enemy_attacks_for(0.85);

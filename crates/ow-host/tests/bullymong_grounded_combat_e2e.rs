@@ -1876,8 +1876,8 @@ fn real_install_glacial_play_world_unified_300_tick_grounding_blueprint_and_rock
     let mut max_rocks_in_flight = 0usize;
 
     for tick in 0..360usize {
-        // Keep Maya gently strafing at engagement range if Knuckle Dragger rushes too close so we
-        // exercise BOTH grounded chasing/leaping AND ranged boulder throwing over 360 ticks!
+        // Step live PlayWorld combat from the clear-LOS Frostbite Crevasse vantage so Bullymongs
+        // and Knuckle Dragger actively chase, leap, and hurl ballistic boulders over 360 ticks.
         let snap = sim.step(&[], dt).expect("live Glacial_P combat tick");
 
         // Proof 1: ZERO duplicate hostile Bullymongs or Knuckle Dragger in `early_campaign` (`story_actors`).

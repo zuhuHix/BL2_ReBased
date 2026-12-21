@@ -43,6 +43,7 @@ use ow_object::prefix::PropertyPrefix;
 use ow_object::value::Value;
 use ow_package::package::Package;
 use ow_package::props::{self, NoArrayTypes, PropEntry, PropValue};
+use ow_package::tables;
 use ow_vm::api::Vm;
 use ow_vm::error::VmError;
 
@@ -2988,10 +2989,71 @@ fn unpack_behavior_subarray(entries: &[PropEntry], field_name: &str) -> (usize, 
     ((raw >> 16) as usize, (raw & 0xFFFF) as usize)
 }
 
+/// Upper safety clamp (uu/s) on cooked `AIClassDefinition.GroundSpeed` (HOST STAND-IN, UNVERIFIED).
+pub const MAX_BLUEPRINT_MOVE_SPEED_UU: f32 = 2_500.0;
+/// Upper safety clamp (uu) on cooked `AIDefinition.TargetSearchRadius` (HOST STAND-IN, UNVERIFIED).
+pub const MAX_BLUEPRINT_AGGRO_RADIUS_UU: f64 = 25_000.0;
+/// Maximum streaming sublevel `.upk` packages loaded per map by [`extract_population_dens_from_packages`]
+/// (bounds memory & parse cost on pathological package graphs; HOST STAND-IN).
+pub const MAX_POPULATION_SUBLEVEL_PACKAGES: usize = 32;
+/// Hard cap on simultaneously live enemies inside a single [`WorldEncounterDirector`]
+/// (applies to both open-world dens and [`WorldEncounterDirector::spawn_scripted_enemy`]; HOST STAND-IN).
+pub const MAX_LIVE_WORLD_ENEMIES: usize = 128;
+
+/// Offset of the value count inside a UE3 `Core.Enum` export payload
+/// (`[NetIndex:4][None:8][Next:4][count:i32][FName * count]`, matching `ow_behavior::provider`).
+const ENUM_EXPORT_COUNT_OFFSET: usize = 16;
+
+/// Reads `BehaviorProviderDefinition.EBehaviorVariableType` dynamically from an `Enum` export in `pkg`
+/// (mirroring `ow_behavior::provider::read_enum` so no enum position is ever assumed; `AGENTS.md` Rule 4).
+pub fn read_behavior_variable_type_enum_from_package(pkg: &Package) -> Option<Vec<String>> {
+    let idx = pkg
+        .find_export(ow_behavior::provider::VARIABLE_TYPE_ENUM)
+        .ok()
+        .flatten()
+        .filter(|&i| i > 0)?;
+    let entry = pkg.object(idx).ok()?;
+    let start = usize::try_from(entry.offset).ok()?;
+    let size = usize::try_from(entry.size).ok()?;
+    let end = start.checked_add(size)?;
+    let at = start.checked_add(ENUM_EXPORT_COUNT_OFFSET)?;
+    if at > end {
+        return None;
+    }
+    let mut r = pkg.reader().with_limit(end);
+    r.set_pos(at);
+    let count = r.i32().ok()?;
+    if !(0..=ow_behavior::provider::MAX_ENUM_VALUES).contains(&count) {
+        return None;
+    }
+    let mut names = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        names.push(tables::read_name(&mut r, &pkg.names).ok()?);
+    }
+    Some(names)
+}
+
 /// Decodes a cooked `BehaviorProviderDefinition` / `AIBehaviorProviderDefinition` export directly
 /// from `pkg` into [`EnemyBehaviorHooks`], applying the exact trailing value-block consumption oracle
 /// from [`ow_behavior::provider::VALUE_SIZES`].
+///
+/// If `pkg` itself contains the `BehaviorProviderDefinition.EBehaviorVariableType` enum export, it is
+/// read dynamically; otherwise no enum ordering is assumed (`values_decoded` stays `false`; `AGENTS.md` Rule 4).
 pub fn decode_behavior_hooks_from_package(pkg: &Package, export_idx: i32) -> Option<EnemyBehaviorHooks> {
+    let local_enum = read_behavior_variable_type_enum_from_package(pkg);
+    decode_behavior_hooks_from_package_with_enum(pkg, export_idx, local_enum.as_deref())
+}
+
+/// Decodes a cooked `BehaviorProviderDefinition` / `AIBehaviorProviderDefinition` export using a
+/// dynamically loaded `GearboxFramework.BehaviorProviderDefinition.EBehaviorVariableType` enum table.
+///
+/// When `var_type_enum` is `None`, refuses to assume enum positions (`values_decoded` remains `false`;
+/// `AGENTS.md` Rule 4) while still extracting sequence/event trigger metadata safely.
+pub fn decode_behavior_hooks_from_package_with_enum(
+    pkg: &Package,
+    export_idx: i32,
+    var_type_enum: Option<&[String]>,
+) -> Option<EnemyBehaviorHooks> {
     let exp = pkg.object(export_idx).ok()?;
     let class_path = pkg.path_of(exp.class).ok()?;
     let class_leaf = class_path.rsplit('.').next().unwrap_or(&class_path);
@@ -3016,36 +3078,20 @@ pub fn decode_behavior_hooks_from_package(pkg: &Package, export_idx: i32) -> Opt
         return Some(out);
     };
 
-    // Pass 1: parse each sequence's variables so we can validate the trailing untagged value block
-    // using the exact fitted byte table `ow_behavior::provider::VALUE_SIZES` (`BEHAVIOR_DATA_DECODE.md`).
-    // Enum order matches `GearboxFramework.BehaviorProviderDefinition.EBehaviorVariableType` (0..=14).
-    const VAR_TYPE_BY_BYTE: [&str; 15] = [
-        "BVAR_None",
-        "BVAR_Bool",
-        "BVAR_Int",
-        "BVAR_Float",
-        "BVAR_Vector",
-        "BVAR_Object",
-        "BVAR_AllPlayers",
-        "BVAR_Attribute",
-        "BVAR_InstanceData",
-        "BVAR_NamedVariable",
-        "BVAR_NamedKismetVariable",
-        "BVAR_DirectionVector",
-        "BVAR_AttachmentLocation",
-        "BVAR_UnaryMath",
-        "BVAR_BinaryMath",
-    ];
-    struct SeqVar {
-        type_name: &'static str,
+    // Pass 1: parse each sequence's variables using the dynamically read `EBehaviorVariableType` enum
+    // (`GearboxFramework.upk`, NEVER a hardcoded byte table; `AGENTS.md` Rule 4) and validate the
+    // trailing untagged value block with `ow_behavior::provider::VALUE_SIZES` (including `BVAR_Flag` = 8 B).
+    struct SeqVar<'e> {
+        type_name: &'e str,
         word: i32,
     }
-    let mut all_seq_vars: Vec<Vec<SeqVar>> = Vec::with_capacity(seqs.len());
+    let mut all_seq_vars: Vec<Vec<SeqVar<'_>>> = Vec::with_capacity(seqs.len());
     let mut expected_tail_bytes = 0usize;
-    let mut all_var_sizes_known = true;
+    let mut all_var_sizes_known = var_type_enum.is_some();
     for seq_val in seqs {
         let mut vars = Vec::new();
-        if let PropValue::Struct { fields, .. } = seq_val
+        if let Some(enum_names) = var_type_enum
+            && let PropValue::Struct { fields, .. } = seq_val
             && let Some(PropValue::Array(var_arr)) = fields
                 .iter()
                 .find(|f| f.name.eq_ignore_ascii_case("VariableData"))
@@ -3054,10 +3100,15 @@ pub fn decode_behavior_hooks_from_package(pkg: &Package, export_idx: i32) -> Opt
             for v in var_arr {
                 if let PropValue::Struct { fields: vf, .. } = v {
                     let t_byte = prop_int_ci(vf, &["Type"]).unwrap_or(-1);
-                    let type_name = usize::try_from(t_byte)
+                    let Some(type_name) = usize::try_from(t_byte)
                         .ok()
-                        .and_then(|i| VAR_TYPE_BY_BYTE.get(i).copied())
-                        .unwrap_or("BVAR_None");
+                        .and_then(|i| enum_names.get(i))
+                        .map(String::as_str)
+                    else {
+                        all_var_sizes_known = false;
+                        vars.push(SeqVar { type_name: "", word: 0 });
+                        continue;
+                    };
                     if let Some(sz) = ow_behavior::provider::value_size(type_name) {
                         expected_tail_bytes = expected_tail_bytes.saturating_add(sz);
                     } else if type_name != "BVAR_None" {
@@ -3070,7 +3121,7 @@ pub fn decode_behavior_hooks_from_package(pkg: &Package, export_idx: i32) -> Opt
         all_seq_vars.push(vars);
     }
 
-    // Apply the exact consumption oracle on the trailing value block (`stream.consumed..exp.size`).
+    // Apply the exact consumption oracle on the trailing value block (`stream.end..exp.size`).
     let exp_start = usize::try_from(exp.offset).ok()?;
     let exp_size = usize::try_from(exp.size).ok()?;
     let tail_len = exp_size.saturating_sub(consumed);
@@ -3341,19 +3392,28 @@ fn apply_attribute_starting_values(pkg: &Package, entries: &[PropEntry], bp: &mu
 struct MultiPackageExportResolver<'a> {
     packages: &'a [&'a Package],
     by_path: DetMap<String, (usize, i32)>,
+    var_type_enum: Option<Vec<String>>,
 }
 
 impl<'a> MultiPackageExportResolver<'a> {
-    fn new(packages: &'a [&'a Package]) -> Self {
+    fn new(packages: &'a [&'a Package], external_var_type_enum: Option<Vec<String>>) -> Self {
         let mut by_path = DetMap::new();
+        let mut var_type_enum = external_var_type_enum;
         for (pkg_idx, pkg) in packages.iter().enumerate() {
+            if var_type_enum.is_none() {
+                var_type_enum = read_behavior_variable_type_enum_from_package(pkg);
+            }
             for exp_idx in 1..=pkg.exports.len() as i32 {
                 if let Ok(path) = pkg.path_of(exp_idx) {
                     by_path.entry(path.to_ascii_lowercase()).or_insert((pkg_idx, exp_idx));
                 }
             }
         }
-        Self { packages, by_path }
+        Self {
+            packages,
+            by_path,
+            var_type_enum,
+        }
     }
 
     fn resolve_ref(&self, pkg_idx: usize, obj_ref: i32) -> Option<(usize, i32)> {
@@ -3385,7 +3445,7 @@ pub fn extract_enemy_blueprint_from_package(
     cache: &mut EnemyBlueprintCache,
 ) -> Option<Arc<EnemyBlueprint>> {
     let pkgs = [pkg];
-    let resolver = MultiPackageExportResolver::new(&pkgs);
+    let resolver = MultiPackageExportResolver::new(&pkgs, None);
     extract_enemy_blueprint_with_resolver(&resolver, 0, root_export_idx, cache)
 }
 
@@ -3556,7 +3616,7 @@ fn extract_enemy_blueprint_with_resolver(
                 && gs.is_finite()
                 && gs > 10.0
             {
-                bp.move_speed_uu = Some(gs);
+                bp.move_speed_uu = Some(gs.clamp(10.0, MAX_BLUEPRINT_MOVE_SPEED_UU));
             }
             let r_opt = prop_f32_ci(&entries, &["CollisionRadius"]).filter(|v| v.is_finite() && *v > 0.0);
             let h_opt = prop_f32_ci(&entries, &["CollisionHeight"]).filter(|v| v.is_finite() && *v > 0.0);
@@ -3571,7 +3631,11 @@ fn extract_enemy_blueprint_with_resolver(
             }
             if let Some(bpd_ref) = prop_object_ci(&entries, &["BehaviorProviderDefinition"])
                 && let Some((bp_p, bp_e)) = resolver.resolve_ref(cp, bpd_ref)
-                && let Some(hooks) = decode_behavior_hooks_from_package(resolver.packages[bp_p], bp_e)
+                && let Some(hooks) = decode_behavior_hooks_from_package_with_enum(
+                    resolver.packages[bp_p],
+                    bp_e,
+                    resolver.var_type_enum.as_deref(),
+                )
             {
                 bp.behavior_hooks.merge(hooks);
             }
@@ -3703,7 +3767,7 @@ fn extract_enemy_blueprint_with_resolver(
                 && r.is_finite()
                 && r > 0.0
             {
-                bp.aggro_radius_uu = Some(f64::from(r));
+                bp.aggro_radius_uu = Some(f64::from(r).clamp(64.0, MAX_BLUEPRINT_AGGRO_RADIUS_UU));
             }
             if let Some(t) = prop_f32_ci(&entries, &["MinEngagementTime"])
                 && t.is_finite()
@@ -3719,7 +3783,11 @@ fn extract_enemy_blueprint_with_resolver(
             }
             if let Some(bpd_ref) = prop_object_ci(&entries, &["BehaviorProviderDefinition"])
                 && let Some((bp_p, bp_e)) = resolver.resolve_ref(ap, bpd_ref)
-                && let Some(hooks) = decode_behavior_hooks_from_package(resolver.packages[bp_p], bp_e)
+                && let Some(hooks) = decode_behavior_hooks_from_package_with_enum(
+                    resolver.packages[bp_p],
+                    bp_e,
+                    resolver.var_type_enum.as_deref(),
+                )
             {
                 bp.behavior_hooks.merge(hooks);
             }
@@ -3736,7 +3804,7 @@ fn extract_enemy_blueprint_with_resolver(
                 && r > 0.0
                 && bp.aggro_radius_uu.is_none()
             {
-                bp.aggro_radius_uu = Some(f64::from(r));
+                bp.aggro_radius_uu = Some(f64::from(r).clamp(64.0, MAX_BLUEPRINT_AGGRO_RADIUS_UU));
             }
             if let Some(t) = prop_f32_ci(&entries, &["MinEngagementTime"])
                 && t.is_finite()
@@ -4087,22 +4155,29 @@ fn collect_population_hints(pkg: &Package, export_idx: i32, entries: &[PropEntry
 /// and hidden/non-enemy points (HOST STAND-IN, UNVERIFIED).
 pub fn extract_population_dens_from_package(pkg: &Package) -> Vec<WorldEnemySpawnPoint> {
     let pkgs = [pkg];
-    let resolver = MultiPackageExportResolver::new(&pkgs);
+    let resolver = MultiPackageExportResolver::new(&pkgs, None);
     let mut cache = EnemyBlueprintCache::new();
-    extract_population_dens_from_pkg_with_resolver(&resolver, 0, &mut cache)
+    extract_population_dens_from_pkg_with_resolver(
+        &resolver,
+        0,
+        &mut cache,
+        MAX_WORLD_ENEMY_SPAWN_POINTS,
+    )
 }
 
 fn extract_population_dens_from_pkg_with_resolver(
     resolver: &MultiPackageExportResolver<'_>,
     pkg_idx: usize,
     cache: &mut EnemyBlueprintCache,
+    max_spawns: usize,
 ) -> Vec<WorldEnemySpawnPoint> {
     let pkg = resolver.packages[pkg_idx];
     let mut out = Vec::new();
     let mut seen_ids: DetSet<String> = DetSet::new();
+    let cap = max_spawns.min(MAX_WORLD_ENEMY_SPAWN_POINTS);
 
     for idx in 1..=pkg.exports.len() as i32 {
-        if out.len() >= MAX_WORLD_ENEMY_SPAWN_POINTS {
+        if out.len() >= cap {
             break;
         }
         let Ok(exp) = pkg.object(idx) else {
@@ -4143,6 +4218,13 @@ fn extract_population_dens_from_pkg_with_resolver(
         }
         collect_population_hints(pkg, idx, &entries, &mut hints);
 
+        // Pre-classify from lightweight population hints FIRST so non-enemy props/plates never
+        // wastefully walk full `EnemyBlueprint` chains; then decode & refine archetype with the
+        // cooked `balance_path` / `display_name` (e.g. `PawnBalance_PrimalBeast_Monglet`).
+        let is_den = kind == PopulationExportKind::Den;
+        let Some(mut archetype) = classify_world_enemy_hints(&hints, &pkg.name, is_den) else {
+            continue;
+        };
         let blueprint = extract_enemy_blueprint_with_resolver(resolver, pkg_idx, idx, cache);
         if let Some(bp) = blueprint.as_ref() {
             hints.push(bp.balance_path.clone());
@@ -4152,11 +4234,10 @@ fn extract_population_dens_from_pkg_with_resolver(
             if let Some(ref ac) = bp.ai_class_path {
                 hints.push(ac.clone());
             }
+            if let Some(refined) = classify_world_enemy_hints(&hints, &pkg.name, is_den) {
+                archetype = refined;
+            }
         }
-        let is_den = kind == PopulationExportKind::Den;
-        let Some(archetype) = classify_world_enemy_hints(&hints, &pkg.name, is_den) else {
-            continue;
-        };
         let is_boss = archetype.is_boss() || blueprint.as_ref().is_some_and(|b| b.is_champion);
 
         let yaw_deg = pop_prop_yaw_deg(&entries, "Rotation").unwrap_or(0.0);
@@ -4293,15 +4374,23 @@ fn resolve_level_upk(cooked: &Path, stem: &str) -> Option<std::path::PathBuf> {
 pub fn extract_population_dens_from_packages(cooked: &Path, level_names: &[&str]) -> Vec<WorldEnemySpawnPoint> {
     let mut loaded: Vec<Arc<Package>> = Vec::new();
     let mut seen_packages: DetSet<String> = DetSet::new();
-    let mut queue: Vec<String> = level_names.iter().map(|s| (*s).to_string()).collect();
-    let mut cursor = 0usize;
-
-    while cursor < queue.len() {
-        let raw_name = queue[cursor].clone();
-        cursor += 1;
-        if raw_name.trim().is_empty() {
+    let mut queued_keys: DetSet<String> = DetSet::new();
+    let mut queue: Vec<String> = Vec::new();
+    for &name in level_names {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
             continue;
         }
+        let key = canonical_level_stem(trimmed).to_ascii_lowercase();
+        if queued_keys.insert(key) {
+            queue.push(trimmed.to_string());
+        }
+    }
+    let mut cursor = 0usize;
+
+    while cursor < queue.len() && loaded.len() < MAX_POPULATION_SUBLEVEL_PACKAGES {
+        let raw_name = queue[cursor].clone();
+        cursor += 1;
         let Some(pkg_path) = resolve_level_upk(cooked, &raw_name) else {
             continue;
         };
@@ -4316,25 +4405,37 @@ pub fn extract_population_dens_from_packages(cooked: &Path, level_names: &[&str]
             continue;
         };
         for sub in discover_streaming_sublevels(&pkg) {
-            let sub_key = sub.to_ascii_lowercase();
-            if !seen_packages.contains(&sub_key) {
+            let sub_key = canonical_level_stem(&sub).to_ascii_lowercase();
+            if !seen_packages.contains(&sub_key) && queued_keys.insert(sub_key) {
                 queue.push(sub);
             }
         }
         loaded.push(pkg);
     }
 
+    // Dynamically read `GearboxFramework.BehaviorProviderDefinition.EBehaviorVariableType` once
+    // (never assuming enum positions; `AGENTS.md` Rule 4).
+    let var_type_enum = resolve_level_upk(cooked, ow_behavior::provider::ENUM_PACKAGE)
+        .and_then(|p| Package::load(&p).ok())
+        .and_then(|gfw| read_behavior_variable_type_enum_from_package(&gfw));
+
     let pkg_refs: Vec<&Package> = loaded.iter().map(Arc::as_ref).collect();
-    let resolver = MultiPackageExportResolver::new(&pkg_refs);
+    let resolver = MultiPackageExportResolver::new(&pkg_refs, var_type_enum);
     let mut cache = EnemyBlueprintCache::new();
     let mut out = Vec::new();
     let mut seen_ids: DetSet<String> = DetSet::new();
 
     for pkg_idx in 0..pkg_refs.len() {
-        if out.len() >= MAX_WORLD_ENEMY_SPAWN_POINTS {
+        let remaining = MAX_WORLD_ENEMY_SPAWN_POINTS.saturating_sub(out.len());
+        if remaining == 0 {
             break;
         }
-        for sp in extract_population_dens_from_pkg_with_resolver(&resolver, pkg_idx, &mut cache) {
+        for sp in extract_population_dens_from_pkg_with_resolver(
+            &resolver,
+            pkg_idx,
+            &mut cache,
+            remaining,
+        ) {
             if out.len() >= MAX_WORLD_ENEMY_SPAWN_POINTS {
                 break;
             }
@@ -4734,13 +4835,31 @@ impl WorldEnemyInstance {
         Shape::Cylinder { radius, half_height }
     }
 
-    /// Effective aggro radius (uu), preferring cooked `AIDefinition.TargetSearchRadius` when present.
+    /// Effective aggro radius (uu), preferring cooked `AIDefinition.TargetSearchRadius` when present,
+    /// clamped to `64.0..=MAX_BLUEPRINT_AGGRO_RADIUS_UU`.
     pub fn aggro_radius_uu(&self, director_default: f64) -> f64 {
         self.blueprint
             .as_ref()
             .and_then(|bp| bp.aggro_radius_uu)
             .filter(|r| r.is_finite() && *r > 0.0)
+            .map(|r| r.clamp(64.0, MAX_BLUEPRINT_AGGRO_RADIUS_UU))
             .unwrap_or(director_default)
+    }
+
+    /// Infers the individual dual-boss member key (`"boom"` vs `"bewm"`) when this enemy belongs to
+    /// a multi-actor boss encounter such as Boom & Bewm (checking `scripted_id`, `spawn_id`, and
+    /// `display_name()` so cooked dens with `scripted_id: None` never duplicate or double-kill members).
+    pub fn inferred_boss_member_id(&self) -> Option<&'static str> {
+        let boss_key = self
+            .boss_id
+            .as_deref()
+            .or_else(|| canonical_boss_id_for_archetype(self.archetype))?;
+        infer_dual_boss_member_id(
+            boss_key,
+            self.scripted_id.as_deref(),
+            &self.spawn_id,
+            self.display_name(),
+        )
     }
 
     /// Effective base XP reward, preferring cooked `EnemyBlueprint::xp_reward` when present.
@@ -4859,6 +4978,7 @@ impl WorldEnemyInstance {
             .as_ref()
             .and_then(|bp| bp.move_speed_uu)
             .filter(|s| s.is_finite() && *s > 0.0)
+            .map(|s| s.clamp(10.0, MAX_BLUEPRINT_MOVE_SPEED_UU))
             .unwrap_or_else(|| self.archetype.move_speed_uu());
         let mut speed = f64::from(base_speed);
         if self.injured_crawl && profile.injured_speed_scale.is_finite() && profile.injured_speed_scale > 0.0 {
@@ -4958,6 +5078,67 @@ fn canonical_boss_id_for_archetype(archetype: WorldEnemyKind) -> Option<&'static
     }
 }
 
+/// Infers the individual dual-boss member key (`"boom"` vs `"bewm"`) from `scripted_id`,
+/// `spawn_id`, or `display_name` when `boss_id == "boom_bewm"` so cooked single-member dens
+/// (`PopDef_Boom`, `PopDef_Bewm`) match their own member cleanly instead of duplicating or
+/// simultaneously defeating both brothers.
+pub fn infer_dual_boss_member_id(
+    boss_id: &str,
+    scripted_id: Option<&str>,
+    spawn_id: &str,
+    display_name: &str,
+) -> Option<&'static str> {
+    if !boss_id.eq_ignore_ascii_case("boom_bewm") {
+        return None;
+    }
+    if let Some(sid) = scripted_id {
+        if sid.eq_ignore_ascii_case("boom") {
+            return Some("boom");
+        }
+        if sid.eq_ignore_ascii_case("bewm") {
+            return Some("bewm");
+        }
+    }
+    for candidate in [display_name, spawn_id] {
+        let lower = candidate.to_ascii_lowercase();
+        let has_boom = lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tok| tok == "boom");
+        let has_bewm = lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tok| tok == "bewm");
+        match (has_boom, has_bewm) {
+            (true, false) => return Some("boom"),
+            (false, true) => return Some("bewm"),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn spawn_id_matches_token_boundary(spawn_id: &str, needle: &str) -> bool {
+    if spawn_id.eq_ignore_ascii_case(needle) {
+        return true;
+    }
+    let lower_spawn = spawn_id.to_ascii_lowercase();
+    if lower_spawn
+        .split(['.', '_', '-', '/'])
+        .any(|tok| !tok.is_empty() && tok == needle)
+    {
+        return true;
+    }
+    // Also allow exact dot-segment match (e.g. `PopDef_KnuckleDragger` or `knuckle_dragger` in
+    // `Glacial_Dynamic.PopDef_KnuckleDragger`), but never arbitrary short substrings.
+    if needle.len() >= 6
+        && lower_spawn
+            .split(['.', '/'])
+            .any(|seg| seg == needle || seg.ends_with(&format!("_{needle}")))
+    {
+        return true;
+    }
+    false
+}
+
 fn encounter_matches_tag_or_id(
     tag_or_id: &str,
     spawn_id: &str,
@@ -4970,7 +5151,7 @@ fn encounter_matches_tag_or_id(
     if needle.is_empty() {
         return false;
     }
-    if spawn_id.eq_ignore_ascii_case(&needle) || spawn_id.to_ascii_lowercase().contains(&needle) {
+    if spawn_id_matches_token_boundary(spawn_id, &needle) {
         return true;
     }
     if encounter_tag.is_some_and(|t| t.eq_ignore_ascii_case(&needle)) {
@@ -4985,9 +5166,11 @@ fn encounter_matches_tag_or_id(
     if let Some(canon_boss) = canonical_boss_id_for_archetype(archetype)
         && (needle == canon_boss
             || needle == format!("{canon_boss}_wave")
-            || (canon_boss == "knuckle_dragger" && needle.contains("knuckledragger"))
-            || (canon_boss == "boom_bewm" && (needle == "boom" || needle == "bewm" || needle.contains("boombewm")))
-            || (canon_boss == "captain_flynt" && needle.contains("flynt")))
+            || (canon_boss == "knuckle_dragger" && needle == "knuckledragger")
+            || (canon_boss == "boom_bewm"
+                && matches!(needle.as_str(), "boom" | "bewm" | "boombewm" | "boom_and_bewm"))
+            || (canon_boss == "captain_flynt"
+                && matches!(needle.as_str(), "flynt" | "captainflynt")))
     {
         return true;
     }
@@ -5145,17 +5328,23 @@ impl WorldEncounterDirector {
     /// Spawns (or returns the existing ID of) a scripted story enemy or boss directly inside this unified
     /// [`WorldEncounterDirector`], grounded onto `collision` when supplied so scripted encounters share the
     /// exact same floor sweeping, animation clips, and 3D ballistic rock simulation as open-world dens.
+    ///
+    /// Bounded by [`MAX_LIVE_WORLD_ENEMIES`]: returns `None` when the director is already at capacity
+    /// and no existing enemy matches `spec.scripted_id`.
     pub fn spawn_scripted_enemy(
         &mut self,
         spec: ScriptedEnemySpawn,
         collision: Option<&CollisionWorld>,
-    ) -> u64 {
+    ) -> Option<u64> {
         if let Some((&existing_id, _)) = self.enemies.iter().find(|(_, e)| {
             e.scripted_id
                 .as_deref()
                 .is_some_and(|sid| sid.eq_ignore_ascii_case(&spec.scripted_id))
         }) {
-            return existing_id;
+            return Some(existing_id);
+        }
+        if self.enemies.len() >= MAX_LIVE_WORLD_ENEMIES {
+            return None;
         }
         let level = spec.level.max(1);
         let level_scale = 1.0 + 0.12 * ((level - 1) as f32);
@@ -5200,6 +5389,7 @@ impl WorldEncounterDirector {
                     .as_ref()
                     .and_then(|bp| bp.shield_capacity)
                     .map(|s| s * level_scale)
+                    .filter(|v| v.is_finite() && *v >= 0.0)
             })
             .unwrap_or_else(|| spec.archetype.shield_hp() * level_scale);
         let (cyl_r, cyl_hh) = blueprint
@@ -5290,7 +5480,7 @@ impl WorldEncounterDirector {
             scripted_id: Some(spec.scripted_id),
         };
         self.enemies.insert(entity_id, inst);
-        entity_id
+        Some(entity_id)
     }
 
     /// Force-activates any enabled, unactivated dens matching `tag_or_id`, spawning their grounded enemies
@@ -5346,6 +5536,10 @@ impl WorldEncounterDirector {
 
     /// Returns every enemy instance (alive or dead) matching `boss_id` (e.g. `"knuckle_dragger"`,
     /// `"boom_bewm"`, `"captain_flynt"`).
+    ///
+    /// Note: callers managing multi-actor bosses (such as `"boom_bewm"`) should match individual
+    /// members via [`WorldEnemyInstance::inferred_boss_member_id`] / `scripted_id` rather than
+    /// assuming the returned vector length alone identifies which brother is present.
     pub fn enemies_matching_boss_id(&self, boss_id: &str) -> Vec<&WorldEnemyInstance> {
         self.enemies
             .values()
@@ -5475,6 +5669,7 @@ impl WorldEncounterDirector {
             .as_ref()
             .and_then(|bp| bp.shield_capacity)
             .map(|s| s * level_scale)
+            .filter(|v| v.is_finite() && *v >= 0.0)
             .unwrap_or_else(|| sp.archetype.shield_hp() * level_scale);
         let (cyl_r, cyl_hh) = sp
             .blueprint
@@ -8707,43 +8902,224 @@ mod world_enemy_tests {
         assert!(dir.is_encounter_defeated("knuckle_dragger"));
 
         // 4. spawn_scripted_enemy is idempotent and integrates cleanly with boss/tag queries.
-        let s1 = dir.spawn_scripted_enemy(
-            ScriptedEnemySpawn {
-                scripted_id: "synth_boss_boom".to_string(),
-                level_name: "SouthernShelf_P".to_string(),
-                location: [1200.0, 0.0, 0.0],
-                yaw_deg: 90.0,
-                archetype: WorldEnemyKind::BossBoomBewm,
-                level: 4,
-                max_hp_override: Some(420.0),
-                max_shield_override: Some(40.0),
-                display_name_override: Some("Boom".to_string()),
-                boss_id: Some("boom_bewm".to_string()),
-                encounter_tag: Some("boom_bewm_wave".to_string()),
-                blueprint: None,
-            },
-            None,
-        );
-        let s2 = dir.spawn_scripted_enemy(
-            ScriptedEnemySpawn {
-                scripted_id: "synth_boss_boom".to_string(),
-                level_name: "SouthernShelf_P".to_string(),
-                location: [1200.0, 0.0, 0.0],
-                yaw_deg: 90.0,
-                archetype: WorldEnemyKind::BossBoomBewm,
-                level: 4,
-                max_hp_override: Some(420.0),
-                max_shield_override: Some(40.0),
-                display_name_override: Some("Boom".to_string()),
-                boss_id: Some("boom_bewm".to_string()),
-                encounter_tag: Some("boom_bewm_wave".to_string()),
-                blueprint: None,
-            },
-            None,
-        );
+        let s1 = dir
+            .spawn_scripted_enemy(
+                ScriptedEnemySpawn {
+                    scripted_id: "synth_boss_boom".to_string(),
+                    level_name: "SouthernShelf_P".to_string(),
+                    location: [1200.0, 0.0, 0.0],
+                    yaw_deg: 90.0,
+                    archetype: WorldEnemyKind::BossBoomBewm,
+                    level: 4,
+                    max_hp_override: Some(420.0),
+                    max_shield_override: Some(40.0),
+                    display_name_override: Some("Boom".to_string()),
+                    boss_id: Some("boom_bewm".to_string()),
+                    encounter_tag: Some("boom_bewm_wave".to_string()),
+                    blueprint: None,
+                },
+                None,
+            )
+            .expect("spawn scripted Boom");
+        let s2 = dir
+            .spawn_scripted_enemy(
+                ScriptedEnemySpawn {
+                    scripted_id: "synth_boss_boom".to_string(),
+                    level_name: "SouthernShelf_P".to_string(),
+                    location: [1200.0, 0.0, 0.0],
+                    yaw_deg: 90.0,
+                    archetype: WorldEnemyKind::BossBoomBewm,
+                    level: 4,
+                    max_hp_override: Some(420.0),
+                    max_shield_override: Some(40.0),
+                    display_name_override: Some("Boom".to_string()),
+                    boss_id: Some("boom_bewm".to_string()),
+                    encounter_tag: Some("boom_bewm_wave".to_string()),
+                    blueprint: None,
+                },
+                None,
+            )
+            .expect("idempotent scripted Boom lookup");
         assert_eq!(s1, s2, "spawn_scripted_enemy must be idempotent by scripted_id");
         assert_eq!(dir.enemies_matching_boss_id("boom_bewm").len(), 1);
         assert_eq!(dir.enemy(s1).unwrap().display_name(), "Boom");
+    }
+
+    #[test]
+    fn decode_behavior_hooks_reads_bvar_flag_with_dynamic_enum_and_refuses_missing_enum() {
+        use ow_package::testkit::{Export, PackageBuilder};
+
+        // Build a synthetic BehaviorProviderDefinition whose single sequence has:
+        //   var 0: BVAR_Flag  (8 bytes in VALUE_SIZES)
+        //   var 1: BVAR_Float (4 bytes, value = 0.66_f32)
+        // linked to Behavior_CompareFloat on OnTakeDamage -> trailing value block is 12 bytes.
+        let build_pkg = |include_enum: bool| -> (Package, i32) {
+            let mut b = PackageBuilder::new_empty();
+            let pkg_core = b.add_import("Core", "Package", 0, "Core");
+            let pkg_gfw = b.add_import("Core", "Package", 0, "GearboxFramework");
+            let cls_enum = b.add_import("Core", "Class", pkg_core, "Enum");
+            let cls_bpd = b.add_import("Core", "Class", pkg_gfw, "BehaviorProviderDefinition");
+            let cls_cmp = b.add_import("Core", "Class", pkg_gfw, "Behavior_CompareFloat");
+
+            if include_enum {
+                // Create outer `BehaviorProviderDefinition` and child `Enum` named `EBehaviorVariableType`
+                // with a deliberately NON-DEFAULT ordering to prove no hardcoded byte table is used!
+                let outer_bpd_class = b.add_export(cls_bpd, "BehaviorProviderDefinition", [0u8; 4]);
+                let mut enum_payload = Vec::new();
+                enum_payload.extend_from_slice(&0i32.to_le_bytes()); // NetIndex
+                enum_payload.extend_from_slice(&b.none()); // None
+                enum_payload.extend_from_slice(&0i32.to_le_bytes()); // Next
+                let names = ["BVAR_None", "BVAR_Flag", "BVAR_Float"];
+                enum_payload.extend_from_slice(&(names.len() as i32).to_le_bytes());
+                for &n in &names {
+                    enum_payload.extend_from_slice(&b.fname(n, 0));
+                }
+                let mut exp = Export::new(cls_enum, "EBehaviorVariableType", enum_payload);
+                exp.outer = outer_bpd_class;
+                let _ = b.add_export_with(exp);
+            }
+
+            let mut cmp_payload = vec![0u8; 4];
+            cmp_payload.extend_from_slice(&b.none());
+            let e_cmp = b.add_export(cls_cmp, "Behavior_CompareFloat_0", cmp_payload);
+
+            // VariableData[0] = { Type = 1 (BVAR_Flag) }, VariableData[1] = { Type = 2 (BVAR_Float) }
+            let mut var_bytes = Vec::new();
+            for t in [1i32, 2i32] {
+                var_bytes.extend_from_slice(&b.int_tag("Type", t));
+                var_bytes.extend_from_slice(&b.none());
+            }
+
+            // ConsolidatedLinkedVariables = [1] (pointing to var 1 = BVAR_Float)
+            let lv_bytes = 1i32.to_le_bytes().to_vec();
+
+            // ConsolidatedVariableLinkData[0] = { LinkedVariables = { ArrayIndexAndLength = (0 << 16) | 1 } }
+            let mut vl_sub = b.int_tag("ArrayIndexAndLength", 1);
+            vl_sub.extend_from_slice(&b.none());
+            let mut vl_bytes = b.struct_tag("LinkedVariables", "BehaviorSubArray", &vl_sub);
+            vl_bytes.extend_from_slice(&b.none());
+
+            // BehaviorData2[0] = { Behavior = e_cmp, LinkedVariables = { ArrayIndexAndLength = (0 << 16) | 1 } }
+            let mut beh_sub = b.int_tag("ArrayIndexAndLength", 1);
+            beh_sub.extend_from_slice(&b.none());
+            let mut beh_bytes = b.object_tag("Behavior", e_cmp);
+            beh_bytes.extend_from_slice(&b.struct_tag("LinkedVariables", "BehaviorSubArray", &beh_sub));
+            beh_bytes.extend_from_slice(&b.none());
+
+            // ConsolidatedOutputLinkData[0] = { LinkIdAndLinkedBehavior = 0 } (behavior idx 0)
+            let mut ol_bytes = b.int_tag("LinkIdAndLinkedBehavior", 0);
+            ol_bytes.extend_from_slice(&b.none());
+
+            // EventData2[0] = { UserData = { EventName = "OnTakeDamage" }, OutputLinks = { ArrayIndexAndLength = 1 } }
+            let mut ud_bytes = b.name_tag("EventName", "OnTakeDamage");
+            ud_bytes.extend_from_slice(&b.none());
+            let mut ev_sub = b.int_tag("ArrayIndexAndLength", 1);
+            ev_sub.extend_from_slice(&b.none());
+            let mut ev_bytes = b.struct_tag("UserData", "BehaviorEventUserData", &ud_bytes);
+            ev_bytes.extend_from_slice(&b.struct_tag("OutputLinks", "BehaviorSubArray", &ev_sub));
+            ev_bytes.extend_from_slice(&b.none());
+
+            // BehaviorSequences[0]
+            let mut seq_bytes = b.name_tag("BehaviorSequenceName", "Default");
+            seq_bytes.extend_from_slice(&b.array_tag("VariableData", 2, &var_bytes));
+            seq_bytes.extend_from_slice(&b.array_tag("ConsolidatedLinkedVariables", 1, &lv_bytes));
+            seq_bytes.extend_from_slice(&b.array_tag("ConsolidatedVariableLinkData", 1, &vl_bytes));
+            seq_bytes.extend_from_slice(&b.array_tag("BehaviorData2", 1, &beh_bytes));
+            seq_bytes.extend_from_slice(&b.array_tag("ConsolidatedOutputLinkData", 1, &ol_bytes));
+            seq_bytes.extend_from_slice(&b.array_tag("EventData2", 1, &ev_bytes));
+            seq_bytes.extend_from_slice(&b.none());
+
+            let mut bpd_payload = vec![0u8; 4];
+            bpd_payload.extend_from_slice(&b.array_tag("BehaviorSequences", 1, &seq_bytes));
+            bpd_payload.extend_from_slice(&b.none());
+            // Trailing untagged value block: 8 bytes for BVAR_Flag + 4 bytes for BVAR_Float (0.66) = 12 bytes!
+            bpd_payload.extend_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
+            bpd_payload.extend_from_slice(&0.66_f32.to_bits().to_le_bytes());
+
+            let e_bpd = b.add_export(cls_bpd, "BehaviorProviderDefinition_Synth", bpd_payload);
+            let raw = b.build();
+            let pkg = Package::from_bytes(
+                PathBuf::from("SynthBpd.upk"),
+                "SynthBpd".to_string(),
+                &raw,
+            )
+            .expect("valid synthetic package");
+            (pkg, e_bpd)
+        };
+
+        // 1. With dynamically read enum (`BVAR_Flag` = 8 bytes + `BVAR_Float` = 4 bytes), exact consumption passes!
+        let (pkg_with_enum, idx_with) = build_pkg(true);
+        let hooks_ok = decode_behavior_hooks_from_package(&pkg_with_enum, idx_with)
+            .expect("decode behavior hooks with enum");
+        assert!(
+            hooks_ok.values_decoded,
+            "dynamically read enum with BVAR_Flag (8 B) + BVAR_Float (4 B) must satisfy exact value-block oracle"
+        );
+        assert_eq!(hooks_ok.triggers.len(), 1);
+        match &hooks_ok.triggers[0].kind {
+            EnemyBehaviorTriggerKind::OnHealthThreshold { fraction } => {
+                assert!((fraction - 0.66).abs() < 1e-4);
+            }
+            other => panic!("expected OnHealthThreshold(0.66), got {other:?}"),
+        }
+
+        // 2. Without `EBehaviorVariableType` enum, MUST refuse to guess byte order (`values_decoded == false`)!
+        let (pkg_no_enum, idx_no) = build_pkg(false);
+        let hooks_no_enum = decode_behavior_hooks_from_package(&pkg_no_enum, idx_no)
+            .expect("decode behavior hooks metadata without enum");
+        assert!(
+            !hooks_no_enum.values_decoded,
+            "missing EBehaviorVariableType enum must refuse value-block decoding (values_decoded == false)"
+        );
+        assert_eq!(hooks_no_enum.triggers.len(), 1);
+        assert_eq!(hooks_no_enum.triggers[0].kind, EnemyBehaviorTriggerKind::OnDamaged);
+    }
+
+    #[test]
+    fn encounter_matches_tag_or_id_requires_token_boundaries_and_dual_boss_member_inference() {
+        // Short tags must NOT substring-match unrelated den IDs!
+        assert!(!encounter_matches_tag_or_id(
+            "a",
+            "Glacial_Dynamic.PopulationOpportunityDen_0",
+            WorldEnemyKind::BullymongAdult,
+            None,
+            None,
+            None,
+        ));
+        assert!(!encounter_matches_tag_or_id(
+            "den",
+            "Glacial_Dynamic.PopulationOpportunityDen_0",
+            WorldEnemyKind::BullymongAdult,
+            None,
+            None,
+            None,
+        ));
+        // Exact token-boundary / boss alias matches still work cleanly.
+        assert!(encounter_matches_tag_or_id(
+            "knuckle_dragger",
+            "Glacial_Dynamic.PopDef_KnuckleDragger",
+            WorldEnemyKind::BossKnuckleDragger,
+            None,
+            Some("knuckle_dragger"),
+            None,
+        ));
+        // Dual-boss member inference distinguishes cooked Boom vs Bewm dens cleanly.
+        assert_eq!(
+            infer_dual_boss_member_id("boom_bewm", None, "SouthernShelf_P.PopDef_Boom", "Boom"),
+            Some("boom")
+        );
+        assert_eq!(
+            infer_dual_boss_member_id("boom_bewm", None, "SouthernShelf_P.PopDef_Bewm", "Bewm"),
+            Some("bewm")
+        );
+        assert_eq!(
+            infer_dual_boss_member_id("boom_bewm", Some("bewm"), "scripted.bewm", "Bewm"),
+            Some("bewm")
+        );
+        assert_eq!(
+            infer_dual_boss_member_id("boom_bewm", None, "SouthernShelf_P.PopDef_BoomAndBewm", "Boom & Bewm"),
+            None
+        );
     }
 
     #[test]
