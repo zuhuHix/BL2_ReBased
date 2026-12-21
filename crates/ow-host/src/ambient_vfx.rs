@@ -256,15 +256,24 @@ pub enum ScreenSplatEdge {
     Right,
 }
 
+/// Default viewport aspect ratio (`width / height`) used when positioning and projecting
+/// `Part_Snow_Screen` camera-lens snow splats so rotated sprites remain strictly rectangular in
+/// pixel space (**UNVERIFIED** host calibration).
+pub const DEFAULT_SCREEN_SPLAT_VIEWPORT_ASPECT: f32 = 16.0 / 9.0;
+
 /// One active `Part_Snow_Screen` camera-lens melting snow splat ready for screen-space GPU rendering
 /// (**UNVERIFIED** host presentation calibration).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ScreenSnowSplat {
     pub edge: ScreenSplatEdge,
-    /// Viewport NDC center `(x, y)` in `[-0.96..=0.96]` strictly outside [`SCREEN_SPLAT_CENTER_KEEPOUT_NDC`].
+    /// Viewport NDC center `(x, y)` in `[-0.96..=0.96]`, positioned so ALL 4 rotated quad corners
+    /// stay strictly outside [`SCREEN_SPLAT_CENTER_KEEPOUT_NDC`].
     pub ndc_pos: [f32; 2],
-    /// Viewport NDC half-size `(hx, hy)`.
+    /// Isotropic sprite half-extents `(half_w, half_h)` in NDC-Y units (rotated rigidly BEFORE
+    /// dividing X by `viewport_aspect` so rotated splats stay strictly rectangular with zero shear).
     pub half_extent_ndc: [f32; 2],
+    /// Viewport aspect ratio (`width / height`, strictly `> 0.0`) used for NDC-X projection.
+    pub viewport_aspect: f32,
     /// Sprite roll angle (radians).
     pub roll_rad: f32,
     /// Random 4×4 SubUV tile index (`0..16`) into `Snow_FlakesScreen_Dif`.
@@ -280,6 +289,7 @@ struct ScreenSnowSplatSlot {
     edge: ScreenSplatEdge,
     ndc_pos: [f32; 2],
     half_extent_ndc: [f32; 2],
+    viewport_aspect: f32,
     roll_rad: f32,
     subuv_tile: u8,
     age: f32,
@@ -292,6 +302,7 @@ struct ScreenSnowSplatPool {
     slots: [Option<ScreenSnowSplatSlot>; MAX_SCREEN_SNOW_SPLATS],
     spawn_accum: f32,
     spawn_seq: u32,
+    viewport_aspect: f32,
 }
 
 impl Default for ScreenSnowSplatPool {
@@ -300,11 +311,18 @@ impl Default for ScreenSnowSplatPool {
             slots: [None; MAX_SCREEN_SNOW_SPLATS],
             spawn_accum: 0.0,
             spawn_seq: 0,
+            viewport_aspect: DEFAULT_SCREEN_SPLAT_VIEWPORT_ASPECT,
         }
     }
 }
 
 impl ScreenSnowSplatPool {
+    fn set_viewport_aspect(&mut self, aspect: f32) {
+        if aspect.is_finite() && aspect > 0.25 {
+            self.viewport_aspect = aspect.clamp(0.5, 4.0);
+        }
+    }
+
     fn active_count(&self) -> usize {
         self.slots.iter().filter(|s| s.is_some()).count()
     }
@@ -332,6 +350,7 @@ impl ScreenSnowSplatPool {
         let target_max = (3.0 + 5.0 * intensity * exposure_scale).round() as usize;
         let spawn_rate = (0.75 + 1.15 * intensity) * exposure_scale;
         self.spawn_accum += dt * spawn_rate;
+        let aspect = self.viewport_aspect.clamp(0.5, 4.0);
         while self.spawn_accum >= 1.0 {
             self.spawn_accum -= 1.0;
             if self.active_count() >= target_max.min(MAX_SCREEN_SNOW_SPLATS) {
@@ -349,27 +368,57 @@ impl ScreenSnowSplatPool {
                 2 => ScreenSplatEdge::Bottom,
                 _ => ScreenSplatEdge::Left,
             };
-            let u_along = (hash_unit(seed, 1) as f32) * 1.72 - 0.86;
-            let u_depth = 0.72 + (hash_unit(seed, 2) as f32) * 0.22;
-            let half_w = 0.055 + (hash_unit(seed, 3) as f32) * 0.055;
-            let half_h = half_w * (16.0 / 9.0) * (0.85 + (hash_unit(seed, 4) as f32) * 0.25);
-            // Guarantee splat bounding box stays strictly outside SCREEN_SPLAT_CENTER_KEEPOUT_NDC.
-            let min_axis_x = (SCREEN_SPLAT_CENTER_KEEPOUT_NDC + half_w + 0.03).min(0.92);
-            let min_axis_y = (SCREEN_SPLAT_CENTER_KEEPOUT_NDC + half_h + 0.03).min(0.92);
-            let ndc_pos = match edge {
-                ScreenSplatEdge::Top => [u_along, u_depth.max(min_axis_y).min(0.94)],
-                ScreenSplatEdge::Bottom => [u_along, -(u_depth.max(min_axis_y).min(0.94))],
-                ScreenSplatEdge::Left => [-(u_depth.max(min_axis_x).min(0.94)), u_along],
-                ScreenSplatEdge::Right => [u_depth.max(min_axis_x).min(0.94), u_along],
-            };
             let roll_rad = (hash_unit(seed, 5) * std::f64::consts::TAU) as f32;
+            let abs_c = cos_f64(f64::from(roll_rad)).abs() as f32;
+            let abs_s = sin_f64(f64::from(roll_rad)).abs() as f32;
+
+            // Isotropic sprite half-extents in NDC-Y units, clamped so the exact rotated bounding
+            // half-extent always leaves comfortable room outside SCREEN_SPLAT_CENTER_KEEPOUT_NDC.
+            let mut local_w = 0.080 + (hash_unit(seed, 3) as f32) * 0.045;
+            let mut local_h = local_w * (0.88 + (hash_unit(seed, 4) as f32) * 0.24);
+            let max_allowed_x = (0.96 - SCREEN_SPLAT_CENTER_KEEPOUT_NDC - 0.025).max(0.08);
+            let max_allowed_y = (0.96 - SCREEN_SPLAT_CENTER_KEEPOUT_NDC - 0.025).max(0.08);
+            let raw_bound_x = (local_w * abs_c + local_h * abs_s) / aspect;
+            let raw_bound_y = local_w * abs_s + local_h * abs_c;
+            let scale_x = if raw_bound_x > max_allowed_x {
+                max_allowed_x / raw_bound_x
+            } else {
+                1.0
+            };
+            let scale_y = if raw_bound_y > max_allowed_y {
+                max_allowed_y / raw_bound_y
+            } else {
+                1.0
+            };
+            let fit_scale = scale_x.min(scale_y);
+            local_w *= fit_scale;
+            local_h *= fit_scale;
+
+            // Exact rotated NDC half-extents of the 4 transformed quad corners.
+            let bound_x = (local_w * abs_c + local_h * abs_s) / aspect;
+            let bound_y = local_w * abs_s + local_h * abs_c;
+
+            let min_center_x = SCREEN_SPLAT_CENTER_KEEPOUT_NDC + bound_x + 0.02;
+            let min_center_y = SCREEN_SPLAT_CENTER_KEEPOUT_NDC + bound_y + 0.02;
+            let max_center = 0.96_f32;
+            let t_depth = hash_unit(seed, 2) as f32;
+            let depth_x = min_center_x + (max_center - min_center_x).max(0.0) * t_depth;
+            let depth_y = min_center_y + (max_center - min_center_y).max(0.0) * t_depth;
+            let u_along = (hash_unit(seed, 1) as f32) * 1.72 - 0.86;
+            let ndc_pos = match edge {
+                ScreenSplatEdge::Top => [u_along, depth_y.min(max_center)],
+                ScreenSplatEdge::Bottom => [u_along, -(depth_y.min(max_center))],
+                ScreenSplatEdge::Left => [-(depth_x.min(max_center)), u_along],
+                ScreenSplatEdge::Right => [depth_x.min(max_center), u_along],
+            };
             let subuv_tile = (seed.wrapping_mul(17) % 16) as u8;
             let lifetime = 2.4 + (hash_unit(seed, 6) as f32) * 2.2;
             let peak_alpha = (0.16 + 0.16 * intensity * exposure_scale).clamp(0.08, 0.34);
             *empty_slot = Some(ScreenSnowSplatSlot {
                 edge,
                 ndc_pos,
-                half_extent_ndc: [half_w, half_h],
+                half_extent_ndc: [local_w, local_h],
+                viewport_aspect: aspect,
                 roll_rad,
                 subuv_tile,
                 age: 0.0,
@@ -399,6 +448,7 @@ impl ScreenSnowSplatPool {
                 edge: slot.edge,
                 ndc_pos: slot.ndc_pos,
                 half_extent_ndc: slot.half_extent_ndc,
+                viewport_aspect: slot.viewport_aspect,
                 roll_rad: slot.roll_rad,
                 subuv_tile: slot.subuv_tile,
                 melt,
@@ -2053,6 +2103,12 @@ impl AmbientVfxState {
         self.screen_splats.active_count()
     }
 
+    /// Updates the viewport aspect ratio (`width / height`) used for `Part_Snow_Screen` splat
+    /// placement and orthogonal pixel-space rotation.
+    pub fn set_screen_splat_viewport_aspect(&mut self, aspect: f32) {
+        self.screen_splats.set_viewport_aspect(aspect);
+    }
+
     pub fn snowfall_intensity(&self) -> f32 {
         self.snowfall_intensity
     }
@@ -2140,6 +2196,7 @@ impl AmbientVfxState {
             && self.snowfall_intensity <= 0.0
             && self.ash_ember_intensity <= 0.0
             && self.transient_ring.is_empty()
+            && self.screen_splats.active_count() == 0
     }
 
     /// Concise one-line startup log summary for `--play`.

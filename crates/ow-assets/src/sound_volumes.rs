@@ -43,6 +43,13 @@ pub const MAX_SOUND_VOLUMES: usize = 256;
 /// Hard upper bound on extracted `WillowGame.WillowReplicatedAmbientSound` actors per map (**UNVERIFIED** host bound).
 pub const MAX_REPLICATED_AMBIENT_SOUNDS: usize = 256;
 
+/// Maximum number of half-space planes accepted on a single decoded `WwiseSoundVolume` convex hull
+/// (**UNVERIFIED** host bound).
+pub const MAX_HULL_PLANES: usize = 512;
+
+/// Maximum number of convex hulls retained per `WwiseSoundVolume` (**UNVERIFIED** host bound).
+pub const MAX_VOLUME_HULLS: usize = 64;
+
 /// Maximum finite coordinate magnitude accepted on extracted actor/volume positions (uu).
 const MAX_COORD_UU: f32 = 1_048_576.0;
 
@@ -55,26 +62,26 @@ EnvironmentalEffects=StructProperty:EnvironmentalEffectSetting\n\
 SuppressedEnvironments=ObjectProperty\n\
 OccludedVolumes=StructProperty:OccludedVolume\n";
 
-fn sound_volume_typer() -> &'static SchemaTyper {
-    static TYPER: OnceLock<SchemaTyper> = OnceLock::new();
-    TYPER.get_or_init(|| {
-        let mut typer = SchemaTyper::new_empty();
-        typer
-            .add_text(WWISE_SOUND_VOLUME_ARRAYS)
-            .expect("static WwiseSoundVolume array schema must parse");
-        typer
-    })
+fn sound_volume_typer() -> Option<&'static SchemaTyper> {
+    static TYPER: OnceLock<Option<SchemaTyper>> = OnceLock::new();
+    TYPER
+        .get_or_init(|| {
+            let mut typer = SchemaTyper::new_empty();
+            typer.add_text(WWISE_SOUND_VOLUME_ARRAYS).ok()?;
+            Some(typer)
+        })
+        .as_ref()
 }
 
-fn collision_typer() -> &'static SchemaTyper {
-    static TYPER: OnceLock<SchemaTyper> = OnceLock::new();
-    TYPER.get_or_init(|| {
-        let mut typer = SchemaTyper::new_empty();
-        typer
-            .add_text(COLLISION_ARRAYS)
-            .expect("static COLLISION_ARRAYS schema must parse");
-        typer
-    })
+fn collision_typer() -> Option<&'static SchemaTyper> {
+    static TYPER: OnceLock<Option<SchemaTyper>> = OnceLock::new();
+    TYPER
+        .get_or_init(|| {
+            let mut typer = SchemaTyper::new_empty();
+            typer.add_text(COLLISION_ARRAYS).ok()?;
+            Some(typer)
+        })
+        .as_ref()
 }
 
 /// One extracted `WillowGame.WillowReplicatedAmbientSound` actor placement.
@@ -123,10 +130,10 @@ pub struct WwiseSoundVolumeZone {
     pub midpoint_uu: [f32; 3],
     /// Volume bounding radius (`FarthestVertexDistance`, falling back to brush half-diagonal) in uu.
     pub radius_uu: f32,
-    /// World-space AABB minimum derived from `BrushComponent.BrushAggGeom`, when present.
-    pub bounds_min: Option<[f32; 3]>,
-    /// World-space AABB maximum derived from `BrushComponent.BrushAggGeom`, when present.
-    pub bounds_max: Option<[f32; 3]>,
+    /// World-space AABB minimum derived from `BrushComponent.BrushAggGeom`, when present (`f64` uu).
+    pub bounds_min: Option<[f64; 3]>,
+    /// World-space AABB maximum derived from `BrushComponent.BrushAggGeom`, when present (`f64` uu).
+    pub bounds_max: Option<[f64; 3]>,
     /// Transformed world-space convex brush hulls from `BrushComponent.BrushAggGeom`, when present.
     pub convex_hulls: Vec<Brush>,
     /// Leaf Wwise ambient event name (`akPlayEvent` / `AmbientSoundEvent` / `PlayEvent`).
@@ -155,12 +162,13 @@ impl WwiseSoundVolumeZone {
             return false;
         }
         if let (Some(lo), Some(hi)) = (self.bounds_min, self.bounds_max) {
-            if pos[0] < f64::from(lo[0]) - 1e-2
-                || pos[0] > f64::from(hi[0]) + 1e-2
-                || pos[1] < f64::from(lo[1]) - 1e-2
-                || pos[1] > f64::from(hi[1]) + 1e-2
-                || pos[2] < f64::from(lo[2]) - 1e-2
-                || pos[2] > f64::from(hi[2]) + 1e-2
+            let pad = if self.convex_hulls.is_empty() { 1e-2 } else { 1.0 };
+            if pos[0] < lo[0] - pad
+                || pos[0] > hi[0] + pad
+                || pos[1] < lo[1] - pad
+                || pos[1] > hi[1] + pad
+                || pos[2] < lo[2] - pad
+                || pos[2] > hi[2] + pad
             {
                 return false;
             }
@@ -170,12 +178,15 @@ impl WwiseSoundVolumeZone {
         }
         if !self.convex_hulls.is_empty() {
             for brush in &self.convex_hulls {
-                if pos[0] < brush.lo[0] - 1e-2
-                    || pos[0] > brush.hi[0] + 1e-2
-                    || pos[1] < brush.lo[1] - 1e-2
-                    || pos[1] > brush.hi[1] + 1e-2
-                    || pos[2] < brush.lo[2] - 1e-2
-                    || pos[2] > brush.hi[2] + 1e-2
+                if brush.planes.len() > MAX_HULL_PLANES {
+                    continue;
+                }
+                if pos[0] < brush.lo[0] - 1.0
+                    || pos[0] > brush.hi[0] + 1.0
+                    || pos[1] < brush.lo[1] - 1.0
+                    || pos[1] > brush.hi[1] + 1.0
+                    || pos[2] < brush.lo[2] - 1.0
+                    || pos[2] > brush.hi[2] + 1.0
                 {
                     continue;
                 }
@@ -473,7 +484,11 @@ fn extract_sound_volume_export(
     if !actor_path.starts_with(LEVEL_PREFIX) || is_default_object_path(&actor_path) {
         return None;
     }
-    let entries = read_actor_tags(pkg, export, sound_volume_typer())?;
+    let typer: &dyn props::ArrayTyper = match sound_volume_typer() {
+        Some(t) => t,
+        None => &NoArrayTypes,
+    };
+    let entries = read_actor_tags(pkg, export, typer)?;
     let location = prop_vec3(&entries, "Location").unwrap_or([0.0; 3]);
     if !valid_coords(location) {
         return None;
@@ -518,9 +533,9 @@ fn extract_sound_volume_export(
         .or_else(|| {
             match (bounds_min, bounds_max) {
                 (Some(lo), Some(hi)) => Some([
-                    0.5 * (lo[0] + hi[0]),
-                    0.5 * (lo[1] + hi[1]),
-                    0.5 * (lo[2] + hi[2]),
+                    (0.5 * (lo[0] + hi[0])) as f32,
+                    (0.5 * (lo[1] + hi[1])) as f32,
+                    (0.5 * (lo[2] + hi[2])) as f32,
                 ]),
                 _ => None,
             }
@@ -529,9 +544,9 @@ fn extract_sound_volume_export(
 
     let brush_half_diag = match (bounds_min, bounds_max) {
         (Some(lo), Some(hi)) => {
-            let dx = f64::from(hi[0]) - f64::from(lo[0]);
-            let dy = f64::from(hi[1]) - f64::from(lo[1]);
-            let dz = f64::from(hi[2]) - f64::from(lo[2]);
+            let dx = hi[0] - lo[0];
+            let dy = hi[1] - lo[1];
+            let dz = hi[2] - lo[2];
             let d = 0.5 * sqrt_f64(dx * dx + dy * dy + dz * dz);
             (d.is_finite() && d > 0.0 && d <= f64::from(MAX_RADIUS_UU)).then_some(d as f32)
         }
@@ -574,15 +589,18 @@ fn extract_volume_brush_hulls(
     brush_comp_export: i32,
     placement: &Placement,
     source_tag: u32,
-) -> (Vec<Brush>, Option<[f32; 3]>, Option<[f32; 3]>) {
+) -> (Vec<Brush>, Option<[f64; 3]>, Option<[f64; 3]>) {
     let Some(affine) = placement.affine() else {
+        return (Vec::new(), None, None);
+    };
+    let Some(typer) = collision_typer() else {
         return (Vec::new(), None, None);
     };
     let Ok(tagged) = props::read_tagged(
         pkg,
         brush_comp_export,
         PropertyPrefix::Component.bytes(),
-        collision_typer(),
+        typer,
     ) else {
         return (Vec::new(), None, None);
     };
@@ -596,16 +614,19 @@ fn extract_volume_brush_hulls(
     let Ok((hulls, _, _)) = decode_aggregate_all_shapes(&agg_entry.value) else {
         return (Vec::new(), None, None);
     };
-    let mut world_brushes = Vec::with_capacity(hulls.len());
+    let mut world_brushes = Vec::with_capacity(hulls.len().min(MAX_VOLUME_HULLS));
     let mut min_pt = [f64::INFINITY; 3];
     let mut max_pt = [f64::NEG_INFINITY; 3];
-    for hull in hulls {
+    for hull in hulls.into_iter().take(MAX_VOLUME_HULLS) {
         let Ok(local_brush) = Brush::from_hull(&hull.vertices, &hull.triangles, source_tag) else {
             continue;
         };
         let Some(world_brush) = transform_brush(&local_brush, &affine) else {
             continue;
         };
+        if world_brush.planes.len() > MAX_HULL_PLANES {
+            continue;
+        }
         for axis in 0..3 {
             min_pt[axis] = min_pt[axis].min(world_brush.lo[axis]);
             max_pt[axis] = max_pt[axis].max(world_brush.hi[axis]);
@@ -618,11 +639,7 @@ fn extract_volume_brush_hulls(
     {
         return (Vec::new(), None, None);
     }
-    (
-        world_brushes,
-        Some([min_pt[0] as f32, min_pt[1] as f32, min_pt[2] as f32]),
-        Some([max_pt[0] as f32, max_pt[1] as f32, max_pt[2] as f32]),
-    )
+    (world_brushes, Some(min_pt), Some(max_pt))
 }
 
 fn extract_first_environmental_effect(pkg: &Package, entries: &[PropEntry]) -> Option<String> {
@@ -921,5 +938,50 @@ mod tests {
         assert!(interior.suppresses_volume(&ext.actor_path));
         assert!(interior.contains_point([550.0, 500.0, 100.0]));
         assert!(!interior.contains_point([2000.0, 500.0, 100.0]));
+    }
+
+    #[test]
+    fn contains_point_handles_large_f64_aabb_and_enforces_max_hull_planes() {
+        use crate::movement::collide::Plane;
+
+        // Near MAX_COORD_UU, f64 AABB preserves exact bounds without f32 ULP rounding rejection.
+        let large_zone = WwiseSoundVolumeZone {
+            level: "Synth_Audio".into(),
+            actor_path: "TheWorld.PersistentLevel.WwiseSoundVolume_Large".into(),
+            name: "WwiseSoundVolume_Large".into(),
+            location: [1_000_000.0, 0.0, 0.0],
+            midpoint_uu: [1_000_000.0, 0.0, 0.0],
+            radius_uu: 50.0,
+            bounds_min: Some([1_000_000.01, -10.0, -10.0]),
+            bounds_max: Some([1_000_000.99, 10.0, 10.0]),
+            convex_hulls: Vec::new(),
+            ambient_sound_event: None,
+            ambient_sound_event_path: None,
+            reverb_effect: None,
+            effect_sound_bank: None,
+            auto_play: true,
+            occluded_volumes: Vec::new(),
+            suppressed_environments: Vec::new(),
+        };
+        assert!(large_zone.contains_point([1_000_000.015, 0.0, 0.0]));
+        assert!(!large_zone.contains_point([999_999.0, 0.0, 0.0]));
+
+        // Oversized hull exceeding MAX_HULL_PLANES is safely ignored.
+        let oversized_planes = vec![
+            Plane { n: [1.0, 0.0, 0.0], d: 100.0 };
+            MAX_HULL_PLANES + 1
+        ];
+        let capped_zone = WwiseSoundVolumeZone {
+            bounds_min: Some([-100.0, -100.0, -100.0]),
+            bounds_max: Some([100.0, 100.0, 100.0]),
+            convex_hulls: vec![Brush {
+                planes: oversized_planes,
+                lo: [-100.0, -100.0, -100.0],
+                hi: [100.0, 100.0, 100.0],
+                source: 1,
+            }],
+            ..large_zone
+        };
+        assert!(!capped_zone.contains_point([0.0, 0.0, 0.0]));
     }
 }

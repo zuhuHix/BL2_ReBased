@@ -4121,6 +4121,16 @@ impl AudioEngine {
         stopped
     }
 
+    /// Returns `true` if `event_name` resolves to at least one playable source in the open
+    /// [`WwiseAudioStore`] (without submitting decode jobs), allowing callers to distinguish
+    /// genuinely missing events from transient async decode queue backpressure.
+    pub fn store_has_playable_event(&self, event_name: &str, switches: &[u32]) -> bool {
+        self.store.as_ref().is_some_and(|s| {
+            !s.resolve_event_action_layers_with_switches(event_name, switches)
+                .is_empty()
+        })
+    }
+
     /// Returns the decoded clip duration (seconds) of the first cached/resolved source for `event_name`,
     /// or `None` if unavailable without blocking async decode.
     pub fn event_cached_clip_duration_sec(&mut self, event_name: &str, switches: &[u32]) -> Option<f32> {
@@ -5561,6 +5571,11 @@ impl SpatialAmbientLoopManager {
         self.failed_events.insert(event_name.into());
     }
 
+    /// Returns `true` if `event_name` was permanently blacklisted after failing Wwise store resolution.
+    pub fn is_event_blacklisted(&self, event_name: &str) -> bool {
+        self.failed_events.contains(event_name)
+    }
+
     /// Deterministically selects the nearest `max_active` playable in-radius emitters around
     /// `listener_eye` (excluding previously failed events so the top-N budget goes strictly to
     /// playable emitters), returning `(emitter_index, distance_uu, radius_uu)` sorted nearest-first.
@@ -5701,8 +5716,13 @@ impl SpatialAmbientLoopManager {
                         entry.time_until_next_sec = next_interval;
                         entry.last_scheduled_interval_sec = next_interval;
                     } else if engine.store().is_some() {
-                        self.failed_events.insert(em.play_event.clone());
-                        self.oneshots.remove(&idx);
+                        if !engine.store_has_playable_event(&em.play_event, &[SWITCH_FIRST_PERSON]) {
+                            self.failed_events.insert(em.play_event.clone());
+                            self.oneshots.remove(&idx);
+                        } else {
+                            // Transient async decode backpressure: retry after a brief backoff without blacklisting.
+                            entry.time_until_next_sec = 0.25;
+                        }
                     } else {
                         // Headless archive-less test mode: still advance deterministic schedule so
                         // callers can verify interval timing without buzzing.
@@ -5750,7 +5770,7 @@ impl SpatialAmbientLoopManager {
                         pan,
                         AudioBus::Sfx,
                     );
-                    if !ok {
+                    if !ok && !engine.store_has_playable_event(&em.play_event, &[SWITCH_FIRST_PERSON]) {
                         self.failed_events.insert(em.play_event.clone());
                     }
                     ok
@@ -5843,6 +5863,7 @@ pub struct SoundVolumeManager {
     volumes: Vec<ow_assets::sound_volumes::WwiseSoundVolumeZone>,
     replicated_sounds: Vec<ow_assets::sound_volumes::ReplicatedAmbientSoundPlacement>,
     active_volumes: BTreeMap<usize, ActiveSoundVolumeVoice>,
+    volume_envelopes: BTreeMap<usize, f32>,
     active_replicated: BTreeMap<usize, ActiveReplicatedAmbientVoice>,
     failed_events: BTreeSet<String>,
     interior_blend: f32,
@@ -5863,6 +5884,7 @@ impl SoundVolumeManager {
             volumes: Vec::new(),
             replicated_sounds: Vec::new(),
             active_volumes: BTreeMap::new(),
+            volume_envelopes: BTreeMap::new(),
             active_replicated: BTreeMap::new(),
             failed_events: BTreeSet::new(),
             interior_blend: 0.0,
@@ -5880,6 +5902,7 @@ impl SoundVolumeManager {
         self.volumes = soundscape.sound_volumes;
         self.replicated_sounds = soundscape.replicated_ambient_sounds;
         self.active_volumes.clear();
+        self.volume_envelopes.clear();
         self.active_replicated.clear();
         self.failed_events.clear();
         self.interior_blend = 0.0;
@@ -5949,6 +5972,11 @@ impl SoundVolumeManager {
                     || v.event_name.eq_ignore_ascii_case(actor_path_or_event)
             })
             .map(|v| v.current_gain)
+    }
+
+    /// Returns `true` if `event_name` was permanently blacklisted after failing Wwise store resolution.
+    pub fn is_event_blacklisted(&self, event_name: &str) -> bool {
+        self.failed_events.contains(event_name)
     }
 
     /// Advances acoustic zone membership, interior/exterior crossfades, and multi-layer ambient voices.
@@ -6095,7 +6123,9 @@ impl SoundVolumeManager {
                         },
                     );
                 } else if engine.store().is_some() {
-                    self.failed_events.insert(event.to_string());
+                    if !engine.store_has_playable_event(event, &[SWITCH_FIRST_PERSON]) {
+                        self.failed_events.insert(event.to_string());
+                    }
                 } else {
                     // Headless archive-less test mode: track logical crossfade gain cleanly.
                     self.active_replicated.insert(
@@ -6112,7 +6142,14 @@ impl SoundVolumeManager {
             }
         }
 
-        // 3. Update exterior and interior `WwiseSoundVolume` loops with smooth crossfade.
+        // 3. Update exterior and interior `WwiseSoundVolume` loops with smooth per-volume crossfade.
+        //    Each interior volume tracks its own entry/exit envelope (`0.0..=1.0`) so leaving an
+        //    interior volume cleanly fades out and stops its voice even if `weather_exposure` stays 0.0.
+        let env_alpha = if dt > 0.0 {
+            (dt / (SOUND_VOLUME_CROSSFADE_TAU_SEC + dt)).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
         let mut desired_volumes: BTreeMap<usize, f32> = BTreeMap::new();
         for (idx, zone) in self.volumes.iter().enumerate() {
             let Some(event) = zone
@@ -6129,10 +6166,24 @@ impl SoundVolumeManager {
             let is_interior = zone.is_interior_zone();
             let inside = inside_indices.contains(&idx);
             let target_gain = if is_interior {
-                if inside || (self.active_volumes.contains_key(&idx) && self.interior_blend > 0.01) {
-                    (self.interior_volume_gain * self.interior_blend).clamp(0.0, MAX_VOICE_GAIN)
+                let prev_env = self.volume_envelopes.get(&idx).copied().unwrap_or(0.0);
+                let target_env = if inside { 1.0_f32 } else { 0.0_f32 };
+                let next_env = if dt > 0.0 {
+                    let stepped = prev_env + (target_env - prev_env) * env_alpha;
+                    if (stepped - target_env).abs() <= 1e-3 {
+                        target_env
+                    } else {
+                        stepped.clamp(0.0, 1.0)
+                    }
                 } else {
+                    target_env
+                };
+                if next_env <= 0.01 && !inside {
+                    self.volume_envelopes.remove(&idx);
                     0.0
+                } else {
+                    self.volume_envelopes.insert(idx, next_env);
+                    (self.interior_volume_gain * next_env).clamp(0.0, MAX_VOICE_GAIN)
                 }
             } else if inside && zone.auto_play {
                 let explicitly_suppressed = active_interior_indices
@@ -6197,7 +6248,9 @@ impl SoundVolumeManager {
                         },
                     );
                 } else if engine.store().is_some() {
-                    self.failed_events.insert(event.to_string());
+                    if !engine.store_has_playable_event(event, &[SWITCH_FIRST_PERSON]) {
+                        self.failed_events.insert(event.to_string());
+                    }
                 } else {
                     self.active_volumes.insert(
                         idx,
@@ -6226,6 +6279,7 @@ impl SoundVolumeManager {
             let _ = engine.stop_loop_layers(&voice.tag, voice.layer_count);
         }
         self.active_volumes.clear();
+        self.volume_envelopes.clear();
         self.active_replicated.clear();
     }
 }

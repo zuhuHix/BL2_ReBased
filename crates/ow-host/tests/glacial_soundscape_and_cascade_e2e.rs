@@ -617,6 +617,323 @@ fn cascade_subuv_psa_velocity_and_screen_snow_splats_synthetic_gpu() {
 }
 
 #[test]
+fn interior_volume_fades_out_and_stops_on_exit_even_when_weather_exposure_stays_zero() {
+    let soundscape = MapSoundscapeExtraction {
+        replicated_ambient_sounds: Vec::new(),
+        sound_volumes: vec![WwiseSoundVolumeZone {
+            level: "Glacial_Audio".into(),
+            actor_path: "TheWorld.PersistentLevel.WwiseSoundVolume_1".into(),
+            name: "WwiseSoundVolume_1".into(),
+            location: [28_432.0, 18_672.0, 7_456.0],
+            midpoint_uu: [28_944.0, 19_722.0, 7_902.0],
+            radius_uu: 1_500.0,
+            bounds_min: None,
+            bounds_max: None,
+            convex_hulls: Vec::new(),
+            ambient_sound_event: Some("Ak_Play_Map_Glacial_Interior_Igloo".into()),
+            ambient_sound_event_path: None,
+            reverb_effect: Some("AkEffect_Interior_LG_Cave".into()),
+            effect_sound_bank: None,
+            auto_play: false,
+            occluded_volumes: Vec::new(),
+            suppressed_environments: vec!["TheWorld.PersistentLevel.WwiseSoundVolume_0".into()],
+        }],
+    };
+
+    let mut engine = AudioEngine::new_headless(None, 48_000);
+    let mut mgr = SoundVolumeManager::new();
+    mgr.set_soundscape(soundscape);
+
+    let inside_listener = SpatialAudioListener {
+        eye: [28_944.0, 19_722.0, 7_902.0],
+        forward: [1.0, 0.0, 0.0],
+        right: [0.0, 1.0, 0.0],
+    };
+    for _ in 0..25 {
+        mgr.update(&inside_listener, 0.0, &mut engine, 0.1);
+    }
+    let settled_gain = mgr
+        .active_volume_gain("Ak_Play_Map_Glacial_Interior_Igloo")
+        .expect("interior igloo volume active while inside");
+    assert!(settled_gain > 0.30);
+    assert_eq!(mgr.active_interior_volume_count(), 1);
+
+    // Move outside WwiseSoundVolume_1 while keeping weather_exposure == 0.0 (e.g. under another overhang).
+    // The exited interior volume must STILL smoothly fade out and stop rather than staying stuck on.
+    let outside_listener = SpatialAudioListener {
+        eye: [35_000.0, 25_000.0, 7_902.0],
+        forward: [1.0, 0.0, 0.0],
+        right: [0.0, 1.0, 0.0],
+    };
+    let mut prev_gain = settled_gain;
+    for _ in 0..60 {
+        mgr.update(&outside_listener, 0.0, &mut engine, 0.1);
+        let cur = mgr
+            .active_volume_gain("Ak_Play_Map_Glacial_Interior_Igloo")
+            .unwrap_or(0.0);
+        assert!(cur <= prev_gain + 1e-6, "exited interior volume must decay monotonically");
+        prev_gain = cur;
+    }
+    assert!(
+        mgr.active_volume_gain("Ak_Play_Map_Glacial_Interior_Igloo").is_none(),
+        "exited interior volume must stop and be removed even when weather_exposure stays 0.0"
+    );
+    assert_eq!(mgr.active_interior_volume_count(), 0);
+}
+
+#[test]
+fn transient_async_decode_backpressure_does_not_blacklist_valid_events() {
+    // Build a synthetic bank containing 70 distinct playable events so we can deterministically
+    // saturate MAX_DEFERRED_DECODE_JOBS (64) in one frame and trigger transient submit_decode_job == false.
+    let wem = build_synthetic_pcm_wem(24_000, &[4000, -4000, 3000, -3000, 2000, -2000]);
+    let bank_id: u32 = 0x1234_5678;
+
+    let mut event_names: Vec<String> = (0..68).map(|i| format!("Play_Filler_Event_{i}")).collect();
+    event_names.push("Play_Map_Glacial_Wind_Blizzard_Start".into());
+    event_names.push("Play_Amb_Obj_Ice_Crack".into());
+
+    let mut bkhd = Vec::new();
+    bkhd.extend_from_slice(&62u32.to_le_bytes());
+    bkhd.extend_from_slice(&bank_id.to_le_bytes());
+
+    let mut didx = Vec::new();
+    let mut data = Vec::new();
+    let mut hirc = Vec::new();
+    let obj_count = (event_names.len() * 3) as u32;
+    hirc.extend_from_slice(&obj_count.to_le_bytes());
+
+    let push_hirc_obj = |buf: &mut Vec<u8>, kind: u8, body: &[u8]| {
+        buf.push(kind);
+        buf.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        buf.extend_from_slice(body);
+    };
+
+    for (idx, name) in event_names.iter().enumerate() {
+        let src_id = 5000 + idx as u32;
+        let snd_id = 6000 + idx as u32;
+        let act_id = 7000 + idx as u32;
+        let ev_id = fnv1_32(name);
+
+        let off = data.len() as u32;
+        data.extend_from_slice(&wem);
+        didx.extend_from_slice(&src_id.to_le_bytes());
+        didx.extend_from_slice(&off.to_le_bytes());
+        didx.extend_from_slice(&(wem.len() as u32).to_le_bytes());
+
+        let mut s_body = Vec::new();
+        s_body.extend_from_slice(&snd_id.to_le_bytes());
+        s_body.extend_from_slice(&0x0001_0001u32.to_le_bytes());
+        s_body.extend_from_slice(&0u32.to_le_bytes());
+        s_body.extend_from_slice(&src_id.to_le_bytes());
+        s_body.extend_from_slice(&src_id.to_le_bytes());
+        s_body.extend_from_slice(&0u32.to_le_bytes());
+        push_hirc_obj(&mut hirc, HIRC_SOUND, &s_body);
+
+        let mut a_body = Vec::new();
+        a_body.extend_from_slice(&act_id.to_le_bytes());
+        a_body.extend_from_slice(&HIRC_ACTION_PLAY.to_le_bytes());
+        a_body.extend_from_slice(&snd_id.to_le_bytes());
+        a_body.extend_from_slice(&[0u8; 3]);
+        a_body.extend_from_slice(&bank_id.to_le_bytes());
+        push_hirc_obj(&mut hirc, HIRC_ACTION, &a_body);
+
+        let mut e_body = Vec::new();
+        e_body.extend_from_slice(&ev_id.to_le_bytes());
+        e_body.extend_from_slice(&1u32.to_le_bytes());
+        e_body.extend_from_slice(&act_id.to_le_bytes());
+        push_hirc_obj(&mut hirc, HIRC_EVENT, &e_body);
+    }
+
+    let mut bnk = Vec::new();
+    push_chunk(&mut bnk, b"BKHD", &bkhd);
+    push_chunk(&mut bnk, b"DIDX", &didx);
+    push_chunk(&mut bnk, b"DATA", &data);
+    push_chunk(&mut bnk, b"HIRC", &hirc);
+
+    let root = temp_test_dir("async_backpressure");
+    std::fs::write(root.join("Audio_Banks.pck"), build_synthetic_pck(bank_id, &bnk))
+        .expect("write synthetic pck");
+
+    let mut engine = AudioEngine::new_headless(Some(&root), 48_000).with_async_decode(true);
+    engine.set_max_decode_submissions_per_frame(1);
+
+    // Saturate the 64-entry deferred decode queue in a single frame without polling.
+    for i in 0..68 {
+        let _ = engine.play_event(&format!("Play_Filler_Event_{i}"), 0.5);
+    }
+    assert!(engine.deferred_decode_count() >= 64, "deferred queue must be saturated");
+
+    let mut svm = SoundVolumeManager::new();
+    svm.set_soundscape(MapSoundscapeExtraction {
+        replicated_ambient_sounds: vec![
+            ReplicatedAmbientSoundPlacement {
+                level: "Synth".into(),
+                actor_path: "TheWorld.PersistentLevel.Rep_Valid".into(),
+                name: "Rep_Valid".into(),
+                location: [0.0, 0.0, 0.0],
+                play_event: Some("Ak_Play_Map_Glacial_Wind_Blizzard_Start".into()),
+                play_event_path: None,
+                stop_event: None,
+                enabled: true,
+                max_attenuation_radius: Some(50_000.0),
+                min_duration_sec: None,
+                max_duration_sec: None,
+            },
+            ReplicatedAmbientSoundPlacement {
+                level: "Synth".into(),
+                actor_path: "TheWorld.PersistentLevel.Rep_Missing".into(),
+                name: "Rep_Missing".into(),
+                location: [0.0, 0.0, 0.0],
+                play_event: Some("Ak_Play_Truly_Missing_Event".into()),
+                play_event_path: None,
+                stop_event: None,
+                enabled: true,
+                max_attenuation_radius: Some(50_000.0),
+                min_duration_sec: None,
+                max_duration_sec: None,
+            },
+        ],
+        sound_volumes: Vec::new(),
+    });
+
+    let mut spatial = SpatialAmbientLoopManager::new();
+    spatial.push_emitter("Synth", "IceCrack_0", [100.0, 0.0, 0.0], 2_000.0, "Ak_Play_Amb_Obj_Ice_Crack");
+
+    let listener = SpatialAudioListener {
+        eye: [0.0, 0.0, 0.0],
+        forward: [1.0, 0.0, 0.0],
+        right: [0.0, 1.0, 0.0],
+    };
+
+    // Under backpressure, valid events fail submission transiently but MUST NOT be blacklisted,
+    // whereas the genuinely missing event IS blacklisted.
+    svm.update(&listener, 1.0, &mut engine, 0.0);
+    spatial.update(&listener, &mut engine, 0.0);
+    assert!(
+        !svm.is_event_blacklisted("Ak_Play_Map_Glacial_Wind_Blizzard_Start"),
+        "valid event must NOT be permanently blacklisted on transient decode backpressure"
+    );
+    assert!(
+        svm.is_event_blacklisted("Ak_Play_Truly_Missing_Event"),
+        "genuinely missing event should be blacklisted"
+    );
+    assert!(
+        !spatial.is_event_blacklisted("Ak_Play_Amb_Obj_Ice_Crack"),
+        "valid ambient one-shot must NOT be permanently blacklisted on transient decode backpressure"
+    );
+
+    // Drain the decode queue so capacity frees up, then confirm both valid events start cleanly on retry.
+    engine.set_max_decode_submissions_per_frame(128);
+    let _ = engine.drain_async_decodes();
+    svm.update(&listener, 1.0, &mut engine, 0.1);
+    assert!(
+        svm.active_replicated_gain("Ak_Play_Map_Glacial_Wind_Blizzard_Start").is_some(),
+        "valid event must succeed on retry once async decode backpressure clears"
+    );
+    for _ in 0..5 {
+        spatial.update(&listener, &mut engine, 0.1);
+    }
+    assert!(
+        spatial.oneshot_triggers_fired() >= 1,
+        "valid one-shot must fire on retry once async decode backpressure clears"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn part_snow_screen_all_corners_respect_keepout_orthogonal_pixel_rect_and_empty_melt() {
+    use ow_host::vfx::{VFX_VERTEX_BYTES, build_screen_splat_vertices_into};
+
+    for &aspect in &[4.0_f32 / 3.0, 16.0 / 9.0, 21.0 / 9.0] {
+        let mut amb = AmbientVfxState::arctic_blizzard(1.0);
+        amb.set_outdoor_density(1.0);
+        amb.set_screen_splat_viewport_aspect(aspect);
+
+        let mut inspected = 0usize;
+        let mut bytes = Vec::new();
+        for _ in 0..120 {
+            amb.step(0.15);
+            let splats = amb.collect_screen_snow_splats();
+            let count = build_screen_splat_vertices_into(&splats, true, &mut bytes);
+            assert_eq!(count, splats.len());
+            for (i, splat) in splats.iter().enumerate() {
+                let base = i * 4 * VFX_VERTEX_BYTES;
+                let mut corners = [[0.0_f32; 2]; 4];
+                for c in 0..4 {
+                    let off = base + c * VFX_VERTEX_BYTES;
+                    let x = f32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+                    let y = f32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap());
+                    corners[c] = [x, y];
+                    // Every single rotated corner must stay strictly outside the center crosshair keepout box.
+                    assert!(
+                        x.abs() > SCREEN_SPLAT_CENTER_KEEPOUT_NDC
+                            || y.abs() > SCREEN_SPLAT_CENTER_KEEPOUT_NDC,
+                        "aspect={aspect} edge={:?} roll={} corner {c} ({x}, {y}) breached center keepout",
+                        splat.edge,
+                        splat.roll_rad
+                    );
+                }
+                // Verify zero aspect-ratio shear in pixel space: adjacent quad sides must be orthogonal.
+                let px = |pt: [f32; 2]| [f64::from(pt[0]) * f64::from(aspect), f64::from(pt[1])];
+                let p0 = px(corners[0]);
+                let p1 = px(corners[1]);
+                let p2 = px(corners[2]);
+                let p3 = px(corners[3]);
+                let e01 = [p1[0] - p0[0], p1[1] - p0[1]];
+                let e03 = [p3[0] - p0[0], p3[1] - p0[1]];
+                let e23 = [p2[0] - p3[0], p2[1] - p3[1]];
+                let dot = e01[0] * e03[0] + e01[1] * e03[1];
+                assert!(
+                    dot.abs() < 1e-4,
+                    "rotated screen splat must remain orthogonal in pixel space (dot={dot}, aspect={aspect})"
+                );
+                assert!((e01[0] - e23[0]).abs() < 1e-4 && (e01[1] - e23[1]).abs() < 1e-4);
+                inspected += 1;
+            }
+        }
+        assert!(inspected >= 40, "expected >= 40 inspected splats for aspect {aspect}");
+    }
+
+    // Polish check: remaining melting lens splats still render even after snowfall & dust clear indoors.
+    let mut amb = AmbientVfxState::arctic_blizzard(1.0).with_dust_motes(false);
+    for _ in 0..20 {
+        amb.step(0.1);
+    }
+    assert!(amb.active_screen_splat_count() > 0);
+    amb = amb.with_snowfall_intensity(0.0);
+    amb.set_outdoor_density(0.0);
+    amb.step(0.05);
+    assert!(amb.active_screen_splat_count() > 0);
+    assert!(!amb.is_empty(), "melting screen splats keep ambient non-empty until melted");
+
+    let instance = wgpu::Instance::default();
+    if let Ok(adapter) = ow_host::executor::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::LowPower,
+        ..Default::default()
+    })) && let Ok((device, queue)) =
+        ow_host::executor::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+    {
+        let mut vfx = VfxRenderer::new(&device, SCENE_HDR_FORMAT).expect("create VfxRenderer");
+        let state = VfxState::default();
+        vfx.update_with_ambient(
+            &queue,
+            &Mat4::IDENTITY,
+            [0.0, 0.0, 100.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            &state,
+            Some(&amb),
+        )
+        .expect("stage remaining melting splats");
+        assert!(
+            vfx.active_screen_splat_quad_count() > 0,
+            "remaining melting splats must still stage on GPU after snowfall stops"
+        );
+    }
+}
+
+#[test]
 #[ignore = "requires local BL2 install"]
 fn real_install_glacial_soundscape_multi_layer_and_cooked_weather_textures() {
     let cooked_dir = find_cooked_dir().expect("local BL2 CookedPCConsole directory not found");

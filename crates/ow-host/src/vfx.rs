@@ -446,7 +446,7 @@ struct VertexOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) uv: vec2<f32>,
     @location(1) color: vec4<f32>,
-    @location(2) style: vec2<f32>,
+    @location(2) @interpolate(flat) style: vec2<f32>,
 };
 
 @vertex
@@ -475,8 +475,13 @@ fn subuv_coords(local_uv: vec2<f32>, frame_idx: u32, cols: u32, rows: u32) -> ve
     let col = f32(idx % cols);
     let row = f32(idx / cols);
     // Inset slightly inside each atlas cell so bilinear filtering never bleeds neighboring tiles.
+    // Flip Y so NDC/quad bottom (-1) maps to texture bottom (1) and top (+1) maps to top (0).
     let pad = 0.025;
-    let u01 = clamp(local_uv * 0.5 + vec2<f32>(0.5, 0.5), vec2<f32>(pad), vec2<f32>(1.0 - pad));
+    let u01 = clamp(
+        vec2<f32>(local_uv.x * 0.5 + 0.5, 0.5 - local_uv.y * 0.5),
+        vec2<f32>(pad),
+        vec2<f32>(1.0 - pad),
+    );
     return vec2<f32>((col + u01.x) / f32(cols), (row + u01.y) / f32(rows));
 }
 
@@ -536,7 +541,11 @@ fn fs_screen_splat(in: VertexOut) -> @location(0) vec4<f32> {
     if (in.style.x < 2.5) {
         // Cooked 4x4 Snow_FlakesScreen_Dif eroded smoothly by Snow_Dissipate_Mask.
         let splat_uv = subuv_coords(uv, tile, 4u, 4u);
-        let mask_uv = clamp(uv * 0.5 + vec2<f32>(0.5, 0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+        let mask_uv = clamp(
+            vec2<f32>(uv.x * 0.5 + 0.5, 0.5 - uv.y * 0.5),
+            vec2<f32>(0.0),
+            vec2<f32>(1.0),
+        );
         let splat_rgb = textureSample(snow_screen_tex, weather_sampler, splat_uv).rgb;
         let diss_rgb = textureSample(snow_dissipate_tex, weather_sampler, mask_uv).rgb;
         let splat_luma = max(splat_rgb.r, max(splat_rgb.g, splat_rgb.b));
@@ -6800,15 +6809,25 @@ pub fn build_screen_splat_vertices_into(
         let (sr, cr) = (sin_f64(f64::from(s.roll_rad)), cos_f64(f64::from(s.roll_rad)));
         let cx = f64::from(s.ndc_pos[0]);
         let cy = f64::from(s.ndc_pos[1]);
-        let hx = f64::from(s.half_extent_ndc[0]);
-        let hy = f64::from(s.half_extent_ndc[1]);
+        // Rotate `(u * local_w, v * local_h)` rigidly in isotropic Y-NDC space FIRST, then divide X
+        // by `viewport_aspect` so rotated lens splats remain strictly rectangular in pixel space
+        // with zero aspect-ratio parallelogram shear.
+        let local_w = f64::from(s.half_extent_ndc[0]);
+        let local_h = f64::from(s.half_extent_ndc[1]);
+        let aspect = if s.viewport_aspect.is_finite() && s.viewport_aspect > 0.25 {
+            f64::from(s.viewport_aspect.clamp(0.5, 4.0))
+        } else {
+            16.0 / 9.0
+        };
         let color = [0.84_f32, 0.91, 0.98, s.alpha.clamp(0.0, 0.36)];
         let packed_style_y = f32::from(s.subuv_tile % 16) + s.melt.clamp(0.0, 1.0) * 0.98;
         let style = [mode, packed_style_y];
         let corners = [(-1.0_f64, -1.0_f64), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
         for (u, v) in corners {
-            let rx = (u * cr - v * sr) * hx;
-            let ry = (u * sr + v * cr) * hy;
+            let lx = u * local_w;
+            let ly = v * local_h;
+            let rx = (lx * cr - ly * sr) / aspect;
+            let ry = lx * sr + ly * cr;
             push_vertex(
                 out,
                 [(cx + rx) as f32, (cy + ry) as f32, 0.0],
@@ -7608,7 +7627,7 @@ impl VfxRenderer {
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
             ..Default::default()
         });
         let (weather_flakes_tex, weather_flakes_view) = create_fallback_weather_texture(
@@ -8122,21 +8141,25 @@ impl VfxRenderer {
         self.ambient_add_scratch.clear();
         self.weather_alpha_scratch.clear();
         self.screen_splat_scratch.clear();
-        let (mut alpha_n, weather_subuv_n, mut add_n, screen_splat_n) = if let Some(amb) = ambient
-            && !amb.is_empty()
-        {
-            let (a_n, w_n, ad_n) = build_ambient_vfx_vertices_with_weather_into(
-                camera_pos,
-                camera_right,
-                camera_up,
-                amb,
-                self.has_cooked_weather_textures,
-                &mut self.ambient_alpha_quads,
-                &mut self.ambient_add_quads,
-                &mut self.ambient_alpha_scratch,
-                &mut self.weather_alpha_scratch,
-                &mut self.ambient_add_scratch,
-            )?;
+        let (mut alpha_n, weather_subuv_n, mut add_n, screen_splat_n) = if let Some(amb) = ambient {
+            let (a_n, w_n, ad_n) = if !amb.is_empty() {
+                build_ambient_vfx_vertices_with_weather_into(
+                    camera_pos,
+                    camera_right,
+                    camera_up,
+                    amb,
+                    self.has_cooked_weather_textures,
+                    &mut self.ambient_alpha_quads,
+                    &mut self.ambient_add_quads,
+                    &mut self.ambient_alpha_scratch,
+                    &mut self.weather_alpha_scratch,
+                    &mut self.ambient_add_scratch,
+                )?
+            } else {
+                (0usize, 0usize, 0usize)
+            };
+            // Always drain remaining melting `Part_Snow_Screen` splats even if world weather cleared
+            // indoors so active lens droplets finish melting smoothly instead of popping off.
             amb.collect_screen_snow_splats_into(&mut self.screen_splats_list);
             let s_n = build_screen_splat_vertices_into(
                 &self.screen_splats_list,
