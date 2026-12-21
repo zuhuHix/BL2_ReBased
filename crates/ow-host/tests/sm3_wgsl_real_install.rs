@@ -721,3 +721,433 @@ fn real_install_menumap_sm3_vs_wave8_capture() {
         fmt_f(sm3_luma, 4)
     );
 }
+
+#[test]
+#[ignore = "requires local Borderlands 2 installation (Menumap, Glacial_P, SouthernShelf_P, Sanctuary_P, RefShaderCache-PC-D3D-SM3.upk)"]
+fn real_install_phase4b_terrain_skinned_lights_refraction_proof() {
+    use ow_assets::scene::{Scene, SceneAssets};
+    use ow_core::{PackageName, ParityMode};
+    use ow_defs::DefStore;
+    use ow_defs::identity::IdentityPolicy;
+    use ow_host::bsp_draw::BspRenderer;
+    use ow_host::draw::DrawPlan;
+    use ow_host::frame;
+    use ow_host::lighting::{SceneLights, decode_color_grading_lut};
+    use ow_host::lightmap::{self, SceneLighting};
+    use ow_host::material::{MaterialLibrary, decode_texture};
+    use ow_host::movement::sanctuary::{landed_excluded_levels, resolve_map};
+    use ow_host::play::{NEAR, vertical_fov_deg_for};
+    use ow_host::render::{Lighting, SceneRenderer, resolve_bsp_material_input};
+    use ow_host::sm3_runtime::{Sm3PassKind, Sm3SkinnedSectionInput};
+    use ow_host::terrain_draw::TerrainRenderer;
+    use ow_object::heap::ObjectSpace;
+
+    let Some(cooked) = discover_bl2_cooked() else {
+        panic!("Borderlands 2 CookedPCConsole not found (set OPENWILLOW_BL2 / BL2_GAME_DIR)");
+    };
+    let install_root = cooked
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or(cooked.as_path());
+    let install = ow_host::find_install(install_root).expect("valid BL2 install");
+
+    let out_dir = std::env::var_os("OPENWILLOW_ORACLE_V3_OUT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .and_then(Path::parent)
+                .map(|r| r.join("local").join("scratch").join("sm3_live_renders"))
+                .unwrap_or_else(|| std::env::temp_dir().join("ow_sm3_live_renders"))
+        });
+    std::fs::create_dir_all(&out_dir).expect("create output dir");
+
+    let instance = wgpu::Instance::default();
+    let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+        ..Default::default()
+    }))
+    .or_else(|_| {
+        block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            force_fallback_adapter: true,
+            ..Default::default()
+        }))
+    })
+    .expect("headless wgpu adapter");
+    let device_type = adapter.get_info().device_type;
+    let mut required_features = wgpu::Features::empty();
+    if adapter
+        .features()
+        .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+    {
+        required_features |= wgpu::Features::TEXTURE_COMPRESSION_BC;
+    }
+    let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("phase4b-sm3-proof"),
+        required_features,
+        required_limits: adapter.limits(),
+        ..Default::default()
+    }))
+    .expect("headless wgpu device");
+
+    println!("\n=== Phase 4B (SM3-LIVE-3) Real-Install Bind-Rate & Render Proof ===");
+    println!(
+        "{:<16} | {:<18} | {:<18} | {:<18} | {:<12} | {:<10} | {}",
+        "Map",
+        "Static Mat SM3",
+        "Terrain SM3",
+        "Skinned SM3",
+        "SceneCopy",
+        "DynLights",
+        "MeanLuma"
+    );
+
+    let (width, height) = (1280u32, 720u32);
+    let aspect = (width as f32) / (height as f32);
+    let vfov_deg = vertical_fov_deg_for(90.0) as f32;
+    let proj =
+        frame::perspective_reverse_z_infinite(vfov_deg, aspect, NEAR).expect("finite projection");
+
+    for map_name in ["Menumap", "Glacial_P", "SouthernShelf_P", "Sanctuary_P"] {
+        let (map_pkg_name, map_path) =
+            resolve_map(&install.cooked, map_name).expect("resolve map package");
+        let mut defs = DefStore::open(
+            install.cooked.clone(),
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .expect("open DefStore");
+        let mut space = ObjectSpace::new();
+        let assets = SceneAssets::new(install.cooked.clone());
+        let pkg_name = PackageName::parse(&map_pkg_name).expect("valid package name");
+        let scene = Scene::load_at(&mut defs, &mut space, &assets, &pkg_name, map_path.as_deref())
+            .expect("load scene");
+
+        let excluded_levels = landed_excluded_levels(map_name);
+        let mut library = MaterialLibrary::read(&mut defs, &mut space, &scene);
+        let lights = SceneLights::read(&mut defs, &mut space, &scene);
+        let baked = SceneLighting::read(
+            &mut defs,
+            &scene,
+            lights.sun.as_ref().and_then(|s| s.light_guid),
+        );
+        let mut terrains = scene.decode_terrains_excluding(&mut defs, &excluded_levels);
+        library.prepare_terrain_textures(&mut defs, &mut space, &scene, &mut terrains.meshes);
+        let terrain_sm3_data =
+            library.prepare_terrain_sm3_materials(&mut defs, &mut space, &scene, &terrains.meshes);
+        let bsp = scene.decode_bsp_batches_excluding(
+            &mut defs,
+            &ow_assets::bsp::BspBatchOptions::default(),
+            &excluded_levels,
+        );
+        let bsp_materials =
+            library.prepare_bsp_materials(&mut defs, &mut space, &scene, &bsp.batches);
+        let plan =
+            DrawPlan::build_lit_excluding(&scene, Some(&library), Some(&baked), &excluded_levels);
+        let lighting = Lighting::from_scene(&lights);
+        let post_process_lut = lights
+            .post_process
+            .as_ref()
+            .and_then(|pp| decode_color_grading_lut(&mut defs, &scene, pp).ok().flatten());
+
+        let mut renderer = {
+            let mut gpu_source = |path: &str| -> Result<ow_assets::texture::GpuTexture, String> {
+                if path.starts_with(lightmap::KEY_PREFIX) {
+                    let (_, holder) = baked
+                        .textures
+                        .get(path)
+                        .ok_or_else(|| format!("{path} is not a lighting texture"))?;
+                    return ow_assets::texture::read_lighting_texture_for_gpu(
+                        defs.packages().get(holder.package),
+                        holder.export,
+                        ow_object::prefix::PropertyPrefix::Ordinary.bytes(),
+                        &ow_package::props::NoArrayTypes,
+                        &scene.assets.tfc_root,
+                    )
+                    .map_err(|e| e.to_string());
+                }
+                let texture = scene
+                    .textures
+                    .get(path)
+                    .or_else(|| library.textures.get(path))
+                    .ok_or_else(|| format!("texture {path} not in scene or library"))?;
+                let holder = texture
+                    .holder
+                    .as_ref()
+                    .ok_or_else(|| format!("no installed package holds {path}"))?;
+                ow_assets::texture::read_texture_for_gpu(
+                    defs.packages().get(holder.package),
+                    holder.export,
+                    ow_object::prefix::PropertyPrefix::Ordinary.bytes(),
+                    &ow_package::props::NoArrayTypes,
+                    &scene.assets.tfc_root,
+                )
+                .map_err(|e| e.to_string())
+            };
+
+            SceneRenderer::new_with_gpu_textures(
+                &device,
+                &queue,
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+                &plan,
+                lighting,
+                &mut gpu_source,
+            )
+            .expect("build SceneRenderer")
+        };
+        let mut rgba_source = |path: &str| -> Result<ow_assets::texture::TextureAsset, String> {
+            if path.starts_with(lightmap::KEY_PREFIX) {
+                baked.decode(&mut defs, &scene, path)
+            } else {
+                decode_texture(&mut defs, &scene, &library, path)
+            }
+        };
+        renderer.configure_for_device_type(device_type);
+        if !lights.dynamic_lights.is_empty() {
+            renderer.set_dynamic_lights(&queue, &lights.dynamic_lights);
+        }
+        let scene_fmt = renderer.scene_color_format();
+        if !terrains.meshes.is_empty() {
+            let terrain = TerrainRenderer::from_meshes(
+                &device,
+                &queue,
+                scene_fmt,
+                &terrains.meshes,
+                &mut rgba_source,
+            )
+            .expect("upload terrain");
+            renderer.set_terrain(Some(terrain));
+            let _ = renderer.bind_terrain_sm3(
+                &device,
+                &queue,
+                Some(&terrain_sm3_data),
+                |_, _| None,
+            );
+            renderer.sync_terrain_dynamic_lights_and_twilight(&queue);
+        }
+        if !bsp.batches.is_empty() {
+            let bsp_renderer = BspRenderer::from_batches(
+                &device,
+                &queue,
+                scene_fmt,
+                &bsp.batches,
+                |mat_path| {
+                    let paths = mat_path.and_then(|p| bsp_materials.get(p));
+                    resolve_bsp_material_input(paths, &mut rgba_source)
+                },
+            )
+            .expect("upload BSP");
+            renderer.set_bsp(Some(bsp_renderer));
+        }
+
+        // Gather real skeletal character/creature/weapon materials from this map's loaded levels
+        // (Master_Player, Master_Creature, Master_Gun, Claptrap, Bullymong, NPCs) and compile
+        // them through `FGPUSkinVertexFactory` (`build_sm3_skinned_runtime`)!
+        let mut skinned_mat_paths: Vec<String> = Vec::new();
+        for level in &scene.levels {
+            let pkg = defs.packages().get(level.package);
+            for (ei, exp) in pkg.exports.iter().enumerate() {
+                let Ok(cls) = pkg.path_of(exp.class) else { continue };
+                if !cls.contains("MaterialInstance") && cls != "Engine.Material" {
+                    continue;
+                }
+                let Ok(rel) = pkg.path_of(ei as i32 + 1) else { continue };
+                let lr = rel.to_ascii_lowercase();
+                if lr.contains("claptrap")
+                    || lr.contains("bullymong")
+                    || lr.contains("primalbeast")
+                    || lr.contains("siren")
+                    || lr.contains("lilith")
+                    || lr.contains("roland")
+                    || lr.contains("mordecai")
+                    || lr.contains("moxxi")
+                    || lr.contains("marcus")
+                    || lr.contains("scooter")
+                    || lr.contains("zed")
+                    || lr.contains("psycho")
+                    || lr.contains("marauder")
+                    || lr.contains("weapon")
+                    || lr.contains("pistol")
+                    || lr.contains("smg")
+                {
+                    if !skinned_mat_paths.iter().any(|p| p == &rel) {
+                        skinned_mat_paths.push(rel);
+                        if skinned_mat_paths.len() >= 24 {
+                            break;
+                        }
+                    }
+                }
+            }
+            if skinned_mat_paths.len() >= 24 {
+                break;
+            }
+        }
+        let skinned_sm3_data: Vec<ow_host::draw::Sm3MaterialData> = skinned_mat_paths
+            .iter()
+            .filter_map(|p| library.resolve_material_sm3_data(&mut defs, &mut space, &scene, p))
+            .collect();
+        let skinned_inputs: Vec<Sm3SkinnedSectionInput<'_>> = skinned_sm3_data
+            .iter()
+            .enumerate()
+            .map(|(i, d)| Sm3SkinnedSectionInput {
+                section_index: i,
+                sm3_data: Some(d),
+                pass: Sm3PassKind::Opaque,
+                two_sided: false,
+                unlit: false,
+                fallback_diffuse_path: None,
+                object_center_radius: [0.0, 0.0, 0.0, 100.0],
+            })
+            .collect();
+        let skinned_rt = renderer.build_sm3_skinned_runtime(&device, &queue, &skinned_inputs, |_, _| None);
+
+        // Pick a valid spawn/camera pose for this map and render a 1280x720 SM3 proof PNG.
+        let (eye, rot) = if let Some(sp) = scene.player_starts.values().next() {
+            let e = [
+                sp.pose.location[0],
+                sp.pose.location[1],
+                sp.pose.location[2] + 64.0,
+            ];
+            (e, sp.pose.rotation)
+        } else {
+            (
+                [0.0, 0.0, 128.0],
+                ow_core::units::Rotator {
+                    pitch: 0,
+                    yaw: 0,
+                    roll: 0,
+                },
+            )
+        };
+        let pp = lights.post_process_for_camera(eye);
+        renderer.set_post_process(&device, &queue, pp, post_process_lut.as_ref());
+        let view = frame::view_matrix(eye, rot).expect("finite view matrix");
+        let view_proj = proj.mul(&view);
+
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let rgba = renderer
+            .capture(&device, &queue, (width, height), &view_proj, eye)
+            .expect("capture SM3 frame");
+        let val_err = block_on(scope.pop());
+        assert!(
+            val_err.is_none(),
+            "{map_name} SM3 render produced wgpu validation error: {val_err:?}"
+        );
+
+        let png_name = format!("{}_sm3_phase4b.png", map_name.to_ascii_lowercase());
+        let png_bytes = ow_assets::png::encode(width, height, &rgba).expect("encode png");
+        std::fs::write(out_dir.join(&png_name), png_bytes).expect("write proof png");
+
+        // Verify SceneCopy target resize lifecycle when translucent SceneColor shaders exist!
+        if renderer
+            .sm3_runtime_stats()
+            .is_some_and(|s| s.scene_copy_batches > 0)
+            && renderer.scene_copy_target_size().is_some()
+        {
+            assert_eq!(renderer.scene_copy_target_size(), Some((width, height)));
+            let r_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let _ = renderer
+                .capture(&device, &queue, (640, 360), &view_proj, eye)
+                .expect("capture resized SM3 frame");
+            assert!(
+                block_on(r_scope.pop()).is_none(),
+                "{map_name} resized SM3 frame must produce zero wgpu validation errors"
+            );
+            assert_eq!(renderer.scene_copy_target_size(), Some((640, 360)));
+        }
+
+        let mean_luma = rgba
+            .chunks_exact(4)
+            .map(|px| {
+                (0.2126 * f64::from(px[0]) + 0.7152 * f64::from(px[1]) + 0.0722 * f64::from(px[2]))
+                    / 255.0
+            })
+            .sum::<f64>()
+            / ((rgba.len() / 4).max(1) as f64);
+
+        let st_str = renderer.sm3_runtime_stats().map_or_else(
+            || "none".into(),
+            |s| {
+                format!(
+                    "{}/{} ({})",
+                    s.bound_materials,
+                    s.total_materials,
+                    format_pct(s.bound_materials, s.total_materials)
+                )
+            },
+        );
+        let tr_str = renderer.terrain_sm3_runtime_stats().map_or_else(
+            || "0/0 (n/a)".into(),
+            |t| {
+                format!(
+                    "{}/{}m {}/{}l",
+                    t.bound_meshes, t.total_meshes, t.bound_layers, t.total_layers
+                )
+            },
+        );
+        let sk_str = skinned_rt.as_ref().map_or_else(
+            || "0/0".into(),
+            |sk| {
+                format!(
+                    "{}/{} ({})",
+                    sk.stats.bound_sections,
+                    sk.stats.total_sections,
+                    format_pct(sk.stats.bound_sections, sk.stats.total_sections)
+                )
+            },
+        );
+        let sc_batches = renderer
+            .sm3_runtime_stats()
+            .map_or(0, |s| s.scene_copy_batches);
+        let dyn_lights = renderer.dynamic_light_count();
+
+        use ow_core::fmt::fmt_f;
+        println!(
+            "{:<16} | {:<18} | {:<18} | {:<18} | {:<12} | {:<10} | {}",
+            map_name,
+            st_str,
+            tr_str,
+            sk_str,
+            format!("{sc_batches} batches"),
+            dyn_lights,
+            fmt_f(mean_luma, 4),
+        );
+
+        // Enforce non-vacuous bind rates on maps with terrain/static geometry!
+        if let Some(s) = renderer.sm3_runtime_stats() {
+            assert!(
+                s.bound_materials * 100 >= s.total_materials * 75,
+                "{map_name} static SM3 bind rate dropped unexpectedly: {}/{}",
+                s.bound_materials,
+                s.total_materials
+            );
+        }
+        if !terrains.meshes.is_empty() {
+            let ts = renderer
+                .terrain_sm3_runtime_stats()
+                .expect("terrain SM3 stats must exist");
+            assert!(
+                ts.bound_meshes > 0,
+                "{map_name} must bind at least one terrain mesh to SM3 (got 0/{})",
+                ts.total_meshes
+            );
+        }
+        if let Some(sk) = skinned_rt.as_ref()
+            && sk.stats.total_sections > 0
+        {
+            assert!(
+                sk.stats.bound_sections > 0,
+                "{map_name} must bind at least one skeletal material to SM3"
+            );
+        }
+        assert!(
+            mean_luma > 0.03 && mean_luma < 0.97,
+            "{map_name} SM3 proof render must not be black or blown out (mean_luma={})",
+            fmt_f(mean_luma, 4)
+        );
+    }
+}
