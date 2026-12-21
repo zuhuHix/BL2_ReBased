@@ -119,8 +119,12 @@ pub enum CollisionError {
     UndecodedField(String),
     /// "Unsupported collision shape: <kind>"
     UnsupportedShape(String),
-    /// "Unsupported collision shape flags"
+    /// "Unsupported collision shape flags" (H4 `read_body_setup` compatibility error)
     UnsupportedFlags,
+    /// Element explicitly disables rigid-body collision (`bNoRBCollision = true`).
+    NoRBCollision,
+    /// Element requests per-polygon collision (`bPerPolyShape = true`).
+    PerPolyShape,
     /// "Nonfinite collision vertex"
     NonFinite,
     /// "Invalid collision triangle indices"
@@ -156,6 +160,8 @@ impl fmt::Display for CollisionError {
             CollisionError::UndecodedField(n) => write!(f, "Undecoded aggregate collision field: {n}"),
             CollisionError::UnsupportedShape(k) => write!(f, "Unsupported collision shape: {k}"),
             CollisionError::UnsupportedFlags => f.write_str("Unsupported collision shape flags"),
+            CollisionError::NoRBCollision => f.write_str("Collision shape disabled (bNoRBCollision)"),
+            CollisionError::PerPolyShape => f.write_str("Per-poly collision shape (bPerPolyShape)"),
             CollisionError::NonFinite => f.write_str("Nonfinite collision vertex"),
             CollisionError::TriangleIndices => f.write_str("Invalid collision triangle indices"),
             CollisionError::Bounds => f.write_str("Invalid collision bounds"),
@@ -232,7 +238,15 @@ fn read_body_setup_inner(
     let tagged = props::read_tagged(package, index, BODY_PROPERTY_OFFSET, &typer)?;
     let (hulls, spheres, capsules) = match tagged.entries.iter().find(|e| e.name == "AggGeom") {
         None => (Vec::new(), Vec::new(), Vec::new()),
-        Some(entry) => aggregate_inner(&entry.value, allow_spheres_and_capsules)?,
+        Some(entry) => aggregate_inner(&entry.value, allow_spheres_and_capsules).map_err(|e| {
+            if !allow_spheres_and_capsules
+                && matches!(e, CollisionError::NoRBCollision | CollisionError::PerPolyShape)
+            {
+                CollisionError::UnsupportedFlags
+            } else {
+                e
+            }
+        })?,
     };
     Ok(BodyCollision {
         path: package.path_of(index)?,
@@ -368,16 +382,25 @@ fn aggregate_inner(
         match kind {
             "ConvexElems" => {
                 for e in elements {
+                    if hulls.len() >= MAX_BODY_HULLS {
+                        return Err(CollisionError::TooManyHulls);
+                    }
                     hulls.push(convex(e)?);
                 }
             }
             "BoxElems" => {
                 for e in elements {
+                    if hulls.len() >= MAX_BODY_HULLS {
+                        return Err(CollisionError::TooManyHulls);
+                    }
                     hulls.push(box_element(e)?);
                 }
             }
             "SphereElems" if allow_spheres_and_capsules => {
                 for e in elements {
+                    if hulls.len() >= MAX_BODY_HULLS {
+                        return Err(CollisionError::TooManyHulls);
+                    }
                     let s = sphere_element(e)?;
                     hulls.push(sphere_to_convex_hull(&s)?);
                     spheres.push(s);
@@ -385,15 +408,15 @@ fn aggregate_inner(
             }
             "SphylElems" if allow_spheres_and_capsules => {
                 for e in elements {
+                    if hulls.len() >= MAX_BODY_HULLS {
+                        return Err(CollisionError::TooManyHulls);
+                    }
                     let c = sphyl_element(e)?;
                     hulls.push(capsule_to_convex_hull(&c)?);
                     capsules.push(c);
                 }
             }
             _ => return Err(CollisionError::UnsupportedShape(kind.to_string())),
-        }
-        if hulls.len() > MAX_BODY_HULLS {
-            return Err(CollisionError::TooManyHulls);
         }
     }
     Ok((hulls, spheres, capsules))
@@ -683,8 +706,11 @@ pub fn transform_brush(brush: &Brush, transform: &Affine) -> Option<Brush> {
 }
 
 fn shape_flags(entries: &[PropEntry]) -> Result<(), CollisionError> {
-    if flag(entries, "bNoRBCollision")? || flag(entries, "bPerPolyShape")? {
-        return Err(CollisionError::UnsupportedFlags);
+    if flag(entries, "bNoRBCollision")? {
+        return Err(CollisionError::NoRBCollision);
+    }
+    if flag(entries, "bPerPolyShape")? {
+        return Err(CollisionError::PerPolyShape);
     }
     Ok(())
 }
@@ -993,5 +1019,55 @@ mod extended_tests {
             translation: [0.0; 3],
         };
         assert!(transform_brush(&box_brush, &singular).is_none());
+    }
+
+    #[test]
+    fn distinguishes_no_rb_collision_from_per_poly_shape_and_enforces_max_body_hulls_early() {
+        let make_flagged_convex = |flag_name: &str| {
+            let mut b = PackageBuilder::new_empty();
+            b.names(["None"]);
+            let verts = [
+                0.0f32, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 10.0,
+            ];
+            let mut el = b.array_tag("VertexData", 4, &f32s(&verts));
+            el.extend(b.bool_tag(flag_name, true));
+            el.extend(b.none());
+            let mut agg = b.array_tag("ConvexElems", 1, &el);
+            agg.extend(b.none());
+            make_pkg(&agg, &mut b)
+        };
+
+        let no_rb_pkg = make_flagged_convex("bNoRBCollision");
+        assert_eq!(read_body_setup(&no_rb_pkg, 1), Err(CollisionError::UnsupportedFlags));
+        assert_eq!(read_body_setup_all_shapes(&no_rb_pkg, 1), Err(CollisionError::NoRBCollision));
+
+        let per_poly_pkg = make_flagged_convex("bPerPolyShape");
+        assert_eq!(read_body_setup(&per_poly_pkg, 1), Err(CollisionError::UnsupportedFlags));
+        assert_eq!(read_body_setup_all_shapes(&per_poly_pkg, 1), Err(CollisionError::PerPolyShape));
+
+        // Early abort at MAX_BODY_HULLS before constructing hull #4097 (adversarial count with invalid trailing entry).
+        let mut b = PackageBuilder::new_empty();
+        b.names(["None"]);
+        let mut m = Vec::new();
+        for row in IDENTITY {
+            m.extend(plane(row));
+        }
+        let mut one_sphere = b.struct_tag("TM", "Matrix", &m);
+        one_sphere.extend(b.float_tag("Radius", 5.0));
+        one_sphere.extend(b.none());
+
+        let mut spheres_bytes = Vec::with_capacity(one_sphere.len() * (MAX_BODY_HULLS + 1));
+        for _ in 0..MAX_BODY_HULLS {
+            spheres_bytes.extend_from_slice(&one_sphere);
+        }
+        // Element #4097 intentionally has Radius = 0.0 (would fail InvalidRadius if parsed before cap check).
+        spheres_bytes.extend(b.struct_tag("TM", "Matrix", &m));
+        spheres_bytes.extend(b.float_tag("Radius", 0.0));
+        spheres_bytes.extend(b.none());
+
+        let mut agg = b.array_tag("SphereElems", (MAX_BODY_HULLS + 1) as i32, &spheres_bytes);
+        agg.extend(b.none());
+        let cap_pkg = make_pkg(&agg, &mut b);
+        assert_eq!(read_body_setup_all_shapes(&cap_pkg, 1), Err(CollisionError::TooManyHulls));
     }
 }

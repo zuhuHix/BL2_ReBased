@@ -2608,12 +2608,201 @@ fn synthetic_opening_unblock_stream_in_textures_is_pie_training_fade_and_world_h
     assert_eq!(out2.collision_toggles.len(), 1);
     assert!(!out2.collision_toggles[0].enabled);
     assert_eq!(
-        ow_host::world::apply_kismet_collision_toggles(&level_col, &out2.collision_toggles),
+        ow_host::world::apply_kismet_collision_toggles(&mut level_col, &out2.collision_toggles),
         1
     );
-    assert!(!level_col.world.is_source_enabled(77), "DynamicBlockingVolume_Gate must be disabled by Kismet toggle");
-    assert!(ow_host::world::toggle_dynamic_blocking_volume(&level_col, "DynamicBlockingVolume_Gate", true));
-    assert!(level_col.world.is_source_enabled(77));
+    assert!(!level_col.is_source_enabled(77), "DynamicBlockingVolume_Gate must be disabled by Kismet toggle");
+    assert!(ow_host::world::toggle_dynamic_blocking_volume(&mut level_col, "DynamicBlockingVolume_Gate", true));
+    assert!(level_col.is_source_enabled(77));
+}
+
+#[test]
+fn synthetic_camera_fade_explicit_zero_fade_alpha_snaps_to_clear_and_cancels_prior_fade() {
+    // Minimal ObjectSpace where `Engine.SeqAct_CameraFade` declares ONLY `FadeAlpha` (no `FadeOpacity`/`ToAlpha`)
+    // so B2 (explicit `FadeAlpha = (0.0, 0.0)` snapping to `0.0` instead of defaulting to `1.0`) is tested directly.
+    let mut space = ObjectSpace::new();
+    let obj_cls = define_class(&mut space, "Core.Object", None, &[]);
+    let vec2_ty = define_struct(
+        &mut space,
+        "Core.Object.Vector2D",
+        &[("X", PropKind::Float), ("Y", PropKind::Float)],
+    );
+    let color_ty = define_struct(
+        &mut space,
+        "Core.Object.Color",
+        &[
+            ("R", PropKind::Byte { enum_: None }),
+            ("G", PropKind::Byte { enum_: None }),
+            ("B", PropKind::Byte { enum_: None }),
+            ("A", PropKind::Byte { enum_: None }),
+        ],
+    );
+    let physics_enum = space
+        .classes
+        .define_enum(
+            "Engine.Actor.EPhysics",
+            ["PHYS_None", "PHYS_Walking", "PHYS_Falling", "PHYS_Rotating", "PHYS_Interpolating"]
+                .into_iter()
+                .map(|s| space.names.intern(s))
+                .collect(),
+        )
+        .unwrap();
+    let actor_cls = define_class(
+        &mut space,
+        "Engine.Actor",
+        Some(obj_cls),
+        &[
+            ("bDeleteMe", PropKind::Bool),
+            ("TickGroup", PropKind::Byte { enum_: None }),
+            ("Physics", PropKind::Byte { enum_: Some(physics_enum) }),
+            ("Role", PropKind::Byte { enum_: None }),
+            ("RemoteRole", PropKind::Byte { enum_: None }),
+            ("LifeSpan", PropKind::Float),
+        ],
+    );
+    let wi_cls = define_class(
+        &mut space,
+        "Engine.WorldInfo",
+        Some(actor_cls),
+        &[
+            ("TimeDilation", PropKind::Float),
+            ("TimeSeconds", PropKind::Float),
+            ("RealTimeSeconds", PropKind::Float),
+            ("DeltaSeconds", PropKind::Float),
+        ],
+    );
+    let seq_obj_cls = define_class(&mut space, "Engine.SequenceObject", Some(obj_cls), &[]);
+    let out_target_ty = define_struct(
+        &mut space,
+        "Engine.SequenceOp.SeqOpOutputInputLink",
+        &[("LinkedOp", PropKind::Object { class: obj_cls }), ("InputLinkIdx", PropKind::Int)],
+    );
+    let out_link_ty = define_struct(
+        &mut space,
+        "Engine.SequenceOp.SeqOpOutputLink",
+        &[
+            ("LinkDesc", PropKind::Str),
+            ("Links", PropKind::Array(Box::new(PropKind::Struct(out_target_ty)))),
+            ("bDisabled", PropKind::Bool),
+            ("ActivateDelay", PropKind::Float),
+        ],
+    );
+    let seq_op_cls = define_class(
+        &mut space,
+        "Engine.SequenceOp",
+        Some(seq_obj_cls),
+        &[("OutputLinks", PropKind::Array(Box::new(PropKind::Struct(out_link_ty))))],
+    );
+    let seq_cls = define_class(
+        &mut space,
+        "Engine.Sequence",
+        Some(seq_op_cls),
+        &[("SequenceObjects", PropKind::Array(Box::new(PropKind::Object { class: seq_obj_cls })))],
+    );
+    let seq_act_cls = define_class(&mut space, "Engine.SequenceAction", Some(seq_op_cls), &[]);
+    let fade_only_alpha_cls = define_class(
+        &mut space,
+        "Engine.SeqAct_CameraFade",
+        Some(seq_act_cls),
+        &[
+            ("FadeAlpha", PropKind::Struct(vec2_ty)),
+            ("FadeTime", PropKind::Float),
+            ("bPersistFade", PropKind::Bool),
+            ("FadeColor", PropKind::Struct(color_ty)),
+        ],
+    );
+
+    let defs = DefStore::new(
+        PackageStore::new_empty(),
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    );
+    let vm = Vm::new(space, defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    let mut world = World::new(vm, play_balance().unwrap(), &[]).unwrap();
+    let wi = alloc_obj(&mut world.vm, wi_cls, "WorldInfo_0", None);
+    set_prop(&mut world.vm, wi, "TimeDilation", Value::Float(1.0));
+    set_prop(&mut world.vm, wi, "TickGroup", Value::Byte(0));
+    set_prop(&mut world.vm, wi, "Physics", Value::Byte(0));
+    set_prop(&mut world.vm, wi, "Role", Value::Byte(3));
+    set_prop(&mut world.vm, wi, "RemoteRole", Value::Byte(0));
+    world.actors().borrow_mut().place_world_info(wi).unwrap();
+
+    let main_seq = alloc_obj(&mut world.vm, seq_cls, "Main_Sequence", None);
+
+    let slow_fade_in = alloc_obj(&mut world.vm, fade_only_alpha_cls, "SlowFadeIn", Some(main_seq));
+    set_prop(
+        &mut world.vm,
+        slow_fade_in,
+        "FadeAlpha",
+        Value::structure(vec2_ty, vec![Value::Float(0.0), Value::Float(1.0)]),
+    );
+    set_prop(&mut world.vm, slow_fade_in, "FadeTime", Value::Float(10.0));
+    set_prop(&mut world.vm, slow_fade_in, "bPersistFade", Value::Bool(true));
+    set_prop(
+        &mut world.vm,
+        slow_fade_in,
+        "FadeColor",
+        Value::structure(
+            color_ty,
+            vec![Value::Byte(255), Value::Byte(255), Value::Byte(255), Value::Byte(255)],
+        ),
+    );
+
+    let snap_clear = alloc_obj(&mut world.vm, fade_only_alpha_cls, "SnapClear", Some(main_seq));
+    set_prop(
+        &mut world.vm,
+        snap_clear,
+        "FadeAlpha",
+        Value::structure(vec2_ty, vec![Value::Float(0.0), Value::Float(0.0)]),
+    );
+    set_prop(&mut world.vm, snap_clear, "FadeTime", Value::Float(0.0));
+    set_prop(&mut world.vm, snap_clear, "bPersistFade", Value::Bool(true));
+    set_prop(
+        &mut world.vm,
+        snap_clear,
+        "FadeColor",
+        Value::structure(
+            color_ty,
+            vec![Value::Byte(0), Value::Byte(0), Value::Byte(0), Value::Byte(255)],
+        ),
+    );
+
+    set_prop(
+        &mut world.vm,
+        main_seq,
+        "SequenceObjects",
+        Value::array(vec![
+            Value::Object(Some(slow_fade_in)),
+            Value::Object(Some(snap_clear)),
+        ]),
+    );
+    world.record_game_sequences([main_seq]).unwrap();
+
+    let matinee = Rc::new(RefCell::new(MatineeRuntime::default().with_kismet_driven(true)));
+    let kismet = Rc::new(RefCell::new(KismetRuntime::new(matinee, None)));
+    install_kismet_runtime(&mut world, Rc::clone(&kismet)).unwrap();
+    kismet.borrow_mut().index_world_sequences(&mut world.vm, &[main_seq]);
+
+    // 1. Start slow 10s fade-in and tick 2.0s -> alpha ~ 0.2.
+    kismet.borrow_mut().activate_op(&mut world.vm, slow_fade_in, 0);
+    world.tick(0.016).unwrap();
+    world.tick(2.0).unwrap();
+    let mid = kismet.borrow().active_camera_fade().cloned().expect("slow fade active");
+    assert!(mid.alpha > 0.15, "expected slow fade mid-flight, got {}", mid.alpha);
+
+    // 2. Fire explicit FadeAlpha=(0.0, 0.0) snap-to-clear: MUST set alpha=0.0 (NOT default 1.0!)
+    //    and MUST cancel the earlier SlowFadeIn latent op!
+    kismet.borrow_mut().activate_op(&mut world.vm, snap_clear, 0);
+    world.tick(0.016).unwrap();
+    let cleared = kismet.borrow().active_camera_fade().cloned().expect("held clear fade");
+    assert_eq!(cleared.from_alpha, 0.0);
+    assert_eq!(cleared.to_alpha, 0.0);
+    assert_eq!(cleared.alpha, 0.0, "explicit FadeAlpha=(0.0, 0.0) must snap to 0.0, not default to 1.0");
+
+    // 3. Advance 2.0s more: cancelled SlowFadeIn must NOT overwrite cleared alpha!
+    world.tick(2.0).unwrap();
+    let after = kismet.borrow().active_camera_fade().cloned().expect("still held clear");
+    assert_eq!(after.alpha, 0.0, "prior in-flight CameraFade must be cancelled by newer fade");
 }
 
 #[test]

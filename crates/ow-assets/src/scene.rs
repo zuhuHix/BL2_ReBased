@@ -1941,6 +1941,9 @@ impl Scene {
             };
 
             for (export, class) in candidates {
+                if local.len() >= MAX_AMBIENT_SOUND_PLACEMENTS {
+                    break;
+                }
                 let Ok(path) = pkg.path_of(export) else { continue };
                 if !path.starts_with(LEVEL_PREFIX) || is_default_object_path(&path) {
                     continue;

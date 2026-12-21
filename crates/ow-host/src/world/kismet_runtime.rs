@@ -2583,6 +2583,7 @@ impl KismetRuntime {
                 name == "collide_customdefault"
                     || name == "collide_blockall"
                     || name == "collide_blockallbutweapons"
+                    || (name.starts_with("collide_blockall") && !name.contains("weapon"))
             }
             _ => true,
         };
@@ -2658,6 +2659,8 @@ impl KismetRuntime {
 
     fn exec_camera_fade(&mut self, vm: &mut Vm, op: ObjRef) {
         let fade_alpha_vec = read_vector2d_prop(&vm.space, op, "FadeAlpha");
+        let explicit_to_prop = read_f64_prop(&vm.space, op, "FadeOpacity")
+            .or_else(|| read_f64_prop(&vm.space, op, "ToAlpha"));
         let use_current_fade = read_bool_prop(&vm.space, op, "bUseCurrentFade").unwrap_or(false);
         let prev_fade = self.active_camera_fade.clone();
 
@@ -2670,18 +2673,29 @@ impl KismetRuntime {
                 x
             };
             (from.clamp(0.0, 1.0), y.clamp(0.0, 1.0))
-        } else {
-            let to = read_f64_prop(&vm.space, op, "FadeOpacity")
-                .or_else(|| read_f64_prop(&vm.space, op, "ToAlpha"))
-                .unwrap_or(1.0)
-                .clamp(0.0, 1.0) as f32;
+        } else if let Some(to) = explicit_to_prop {
             let from = prev_fade
                 .as_ref()
                 .map(|f| f.alpha)
                 .or_else(|| read_f64_prop(&vm.space, op, "FromAlpha").map(|v| v as f32))
                 .unwrap_or(0.0)
                 .clamp(0.0, 1.0);
-            (from, to)
+            (from, to.clamp(0.0, 1.0) as f32)
+        } else if let Some([x, y]) = fade_alpha_vec {
+            let from = if use_current_fade {
+                prev_fade.as_ref().map(|f| f.alpha).unwrap_or(x)
+            } else {
+                x
+            };
+            (from.clamp(0.0, 1.0), y.clamp(0.0, 1.0))
+        } else {
+            let from = prev_fade
+                .as_ref()
+                .map(|f| f.alpha)
+                .or_else(|| read_f64_prop(&vm.space, op, "FromAlpha").map(|v| v as f32))
+                .unwrap_or(0.0)
+                .clamp(0.0, 1.0);
+            (from, 1.0)
         };
 
         let duration_sec = read_timer_prop(&vm.space, op, "FadeTime")
@@ -2731,15 +2745,14 @@ impl KismetRuntime {
                 state: state.clone(),
             },
         );
+        // Cancel any prior in-flight camera fade so an older latent fade can never overwrite this newer fade.
+        self.latent_ops
+            .retain(|l| !matches!(l, LatentOp::CameraFade { .. }));
         self.active_camera_fade = Some(state.clone());
         if duration_sec > 1e-5 {
             self.push_latent_op(LatentOp::CameraFade { op, state });
-        } else {
-            self.latent_ops
-                .retain(|l| !matches!(l, LatentOp::CameraFade { op: o, .. } if *o == op));
-            if !hold_when_finished {
-                self.active_camera_fade = None;
-            }
+        } else if !hold_when_finished {
+            self.active_camera_fade = None;
         }
         self.fire_named_or_zero(vm, op, "Out");
     }

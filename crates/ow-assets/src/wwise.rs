@@ -1209,7 +1209,7 @@ impl HircMusicTrack {
         let mut seen = DetSet::default();
         if !self.playlist_source_ids.is_empty() {
             for &pl_sid in &self.playlist_source_ids {
-                if pl_sid == 0 || !seen.insert(pl_sid) {
+                if pl_sid == 0 {
                     continue;
                 }
                 if let Some(src) = self
@@ -1218,7 +1218,7 @@ impl HircMusicTrack {
                     .find(|s| s.source_id == pl_sid || s.file_id == pl_sid)
                 {
                     let media_id = if src.source_id != 0 { src.source_id } else { src.file_id };
-                    if media_id != 0 {
+                    if media_id != 0 && seen.insert(media_id) {
                         out.push(HircSound {
                             id: self.id,
                             plugin_id: src.plugin_id,
@@ -3655,26 +3655,26 @@ fn parse_hirc(
             HIRC_MUSIC_SEGMENT => {
                 if let Some(seg) = parse_music_segment_v62(body) {
                     music_segments.insert(id, seg);
+                    audio_node_ids.insert(id);
                 }
-                audio_node_ids.insert(id);
             }
             HIRC_MUSIC_TRACK => {
                 if let Some(track) = parse_music_track_v62(body) {
                     music_tracks.insert(id, track);
+                    audio_node_ids.insert(id);
                 }
-                audio_node_ids.insert(id);
             }
             HIRC_MUSIC_SWITCH_CNTR => {
                 if let Some(msw) = parse_music_switch_container_v62(body) {
                     music_switch_containers.insert(id, msw);
+                    audio_node_ids.insert(id);
                 }
-                audio_node_ids.insert(id);
             }
             HIRC_MUSIC_RAN_SEQ_CNTR => {
                 if let Some(mrs) = parse_music_ran_seq_container_v62(body) {
                     music_ran_seq_containers.insert(id, mrs);
+                    audio_node_ids.insert(id);
                 }
-                audio_node_ids.insert(id);
             }
             _ => {}
         }

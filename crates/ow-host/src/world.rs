@@ -3429,7 +3429,7 @@ pub fn fire_used_event(vm: &mut Vm, actor: ObjRef, instigator: Option<ObjRef>) -
 /// Toggles collision on a `DynamicBlockingVolume` registered in `collision` by actor path or leaf name.
 /// Returns `true` when a matching `DynamicBlockingVolume` source was found and updated.
 pub fn toggle_dynamic_blocking_volume(
-    collision: &ow_assets::movement::level::LevelCollision,
+    collision: &mut ow_assets::movement::level::LevelCollision,
     actor_path: &str,
     enabled: bool,
 ) -> bool {
@@ -3439,7 +3439,7 @@ pub fn toggle_dynamic_blocking_volume(
 /// Applies all [`kismet_runtime::KismetCollisionToggleCommand`]s drained from a Kismet frame to `collision`,
 /// returning how many `DynamicBlockingVolume` sources were updated.
 pub fn apply_kismet_collision_toggles(
-    collision: &ow_assets::movement::level::LevelCollision,
+    collision: &mut ow_assets::movement::level::LevelCollision,
     toggles: &[kismet_runtime::KismetCollisionToggleCommand],
 ) -> usize {
     let mut applied = 0usize;
