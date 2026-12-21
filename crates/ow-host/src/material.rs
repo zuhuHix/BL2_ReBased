@@ -4003,17 +4003,33 @@ impl MaterialLibrary {
                     })
                     .unwrap_or(default)
             };
-            let sh_scale = read_v2("CoordinateScale", coord_scale);
-            let sh_bias = read_v2("CoordinateBias", coord_bias);
+            let sh_scale_raw = read_v2("CoordinateScale", coord_scale);
+            let sh_bias_raw = read_v2("CoordinateBias", coord_bias);
+            let sh_scale = if sh_scale_raw[0].is_finite()
+                && sh_scale_raw[1].is_finite()
+                && sh_scale_raw[0] > 0.0
+                && sh_scale_raw[1] > 0.0
+            {
+                sh_scale_raw
+            } else {
+                coord_scale
+            };
+            let sh_bias = if sh_bias_raw[0].is_finite() && sh_bias_raw[1].is_finite() {
+                sh_bias_raw
+            } else {
+                coord_bias
+            };
             let ssx = sh_scale[0] / (sx as f32);
             let ssy = sh_scale[1] / (sy as f32);
-            sh_uv_scale_bias = [
-                ssx,
-                ssy,
-                sh_bias[0] - (x0 as f32) * ssx,
-                sh_bias[1] - (y0 as f32) * ssy,
-            ];
-            shadow_path = Some(path);
+            if ssx.is_finite() && ssy.is_finite() {
+                sh_uv_scale_bias = [
+                    ssx,
+                    ssy,
+                    sh_bias[0] - (x0 as f32) * ssx,
+                    sh_bias[1] - (y0 as f32) * ssy,
+                ];
+                shadow_path = Some(path);
+            }
         }
 
         Some(crate::terrain_draw::TerrainLightmapInfo {
@@ -4795,6 +4811,27 @@ fn populate_library_sm3_texture_metadata(
     }
 }
 
+/// Validates cross-face `SRGB` consistency for a cooked `Engine.TextureCube`.
+/// Returns `None` if `cube_srgb` is unset and any two faces disagree on `SRGB` so callers
+/// cleanly fall back to `FallbackCube` instead of silently trusting face 0.
+fn resolve_cube_srgb(cube_srgb: Option<bool>, face_srgb: &[Option<bool>; 6]) -> Option<bool> {
+    if let Some(explicit) = cube_srgb {
+        return Some(explicit);
+    }
+    let mut agreed: Option<bool> = None;
+    for &f in face_srgb {
+        let Some(val) = f else {
+            continue;
+        };
+        match agreed {
+            None => agreed = Some(val),
+            Some(prev) if prev != val => return None,
+            Some(_) => {}
+        }
+    }
+    Some(agreed.unwrap_or(true))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn populate_one_sm3_material_metadata(
     defs: &mut DefStore,
@@ -4901,8 +4938,8 @@ fn populate_one_sm3_material_metadata(
                 .ok()
             };
             let resolved_cube = cube_refs.and_then(|refs| {
-                let mut face_paths: Vec<String> = Vec::with_capacity(6);
-                let mut face0_srgb: Option<bool> = None;
+                let mut face_entries: Vec<(String, String, Option<Holder>)> = Vec::with_capacity(6);
+                let mut face_srgb: [Option<bool>; 6] = [None; 6];
                 for (fi, &face_ref) in refs.faces.iter().enumerate() {
                     let (fpkg_id, fexp) = if face_ref > 0 {
                         (holder.package, face_ref)
@@ -4919,22 +4956,28 @@ fn populate_one_sm3_material_metadata(
                         c if c < 0 => fpkg.path_of(c).ok()?,
                         c => format!("{}.{}", fpkg.name, fpkg.path_of(c).ok()?),
                     };
-                    let fpath = scene::full_path(fpkg, fexp).ok()?;
-                    if fi == 0 {
-                        face0_srgb = ow_assets::texture::read_texture_2d_flags(
-                            fpkg,
-                            fexp,
-                            ow_object::prefix::PropertyPrefix::Ordinary.bytes(),
-                            &ow_package::props::NoArrayTypes,
-                        )
-                        .ok()
-                        .map(|fl| fl.srgb);
+                    if !scene::is_texture_class(&fclass) {
+                        return None;
                     }
+                    let fpath = scene::full_path(fpkg, fexp).ok()?;
+                    face_srgb[fi] = ow_assets::texture::read_texture_2d_flags(
+                        fpkg,
+                        fexp,
+                        ow_object::prefix::PropertyPrefix::Ordinary.bytes(),
+                        &ow_package::props::NoArrayTypes,
+                    )
+                    .ok()
+                    .map(|fl| fl.srgb);
                     let fholder = Some(Holder {
                         package: fpkg_id,
                         file: fpkg.name.clone(),
                         export: fexp,
                     });
+                    face_entries.push((fpath, fclass, fholder));
+                }
+                let srgb = resolve_cube_srgb(refs.srgb, &face_srgb)?;
+                let mut face_paths: Vec<String> = Vec::with_capacity(6);
+                for (fpath, fclass, fholder) in face_entries {
                     if !scene.textures.contains_key(fpath.as_str())
                         && !extra_textures.contains_key(fpath.as_str())
                     {
@@ -4949,7 +4992,6 @@ fn populate_one_sm3_material_metadata(
                     face_paths.push(fpath);
                 }
                 let arr: [String; 6] = face_paths.try_into().ok()?;
-                let srgb = refs.srgb.or(face0_srgb).unwrap_or(true);
                 Some((arr, srgb))
             });
             if let Some(ref c) = resolved_cube {
@@ -11270,5 +11312,32 @@ mod w8_4_exact_master_material_tests {
             [1.0, 1.0, 1.0, 3.0],
         );
         assert_eq!(em_far, [0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn p0_d1_cube_cross_face_srgb_and_class_validation() {
+        assert_eq!(resolve_cube_srgb(None, &[Some(true); 6]), Some(true));
+        assert_eq!(resolve_cube_srgb(None, &[Some(false); 6]), Some(false));
+        assert_eq!(resolve_cube_srgb(None, &[None; 6]), Some(true));
+        // Disagreeing face SRGB when the TextureCube itself has no explicit SRGB must reject cleanly.
+        assert_eq!(
+            resolve_cube_srgb(
+                None,
+                &[Some(true), Some(true), Some(false), Some(true), Some(true), Some(true)]
+            ),
+            None
+        );
+        // Explicit TextureCube SRGB overrides face flags.
+        assert_eq!(
+            resolve_cube_srgb(
+                Some(false),
+                &[Some(true), Some(false), Some(true), Some(true), Some(true), Some(true)]
+            ),
+            Some(false)
+        );
+        // Non-texture face classes must be rejected by `scene::is_texture_class`.
+        assert!(scene::is_texture_class("Engine.Texture2D"));
+        assert!(!scene::is_texture_class("Engine.Material"));
+        assert!(!scene::is_texture_class("Engine.TextureCube"));
     }
 }

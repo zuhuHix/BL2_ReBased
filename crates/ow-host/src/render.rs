@@ -7601,6 +7601,20 @@ where
         }
         cached_faces.push(cached);
     }
+    upload_cached_cube_texture(device, queue, &cached_faces, srgb, cube_max_dim, supports_bc)
+}
+
+fn upload_cached_cube_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    cached_faces: &[CachedGpuTexture],
+    srgb: bool,
+    cube_max_dim: u32,
+    supports_bc: bool,
+) -> Option<wgpu::TextureView> {
+    if cached_faces.len() != 6 || cached_faces.iter().any(|f| f.mips.is_empty()) {
+        return None;
+    }
 
     let first_fmt = cached_faces[0].format;
     let first_w = cached_faces[0].mips[0].width;
@@ -7612,9 +7626,11 @@ where
                 && f.mips[0].width == first_w
                 && f.mips[0].height == first_h
         });
+    if !uniform_square {
+        return None;
+    }
 
     let bc_fast_path = supports_bc
-        && uniform_square
         && matches!(first_fmt, CachedTextureFormat::Bc1 | CachedTextureFormat::Bc3)
         && first_w % 4 == 0
         && first_h % 4 == 0;
@@ -7627,10 +7643,12 @@ where
         };
         let min_mips = cached_faces.iter().map(|f| f.mips.len()).min().unwrap_or(1);
         let mut usable_mips = 0usize;
+        let mut expected_w = first_w;
+        let mut expected_h = first_h;
         for m in 0..min_mips {
             let mw = cached_faces[0].mips[m].width;
             let mh = cached_faces[0].mips[m].height;
-            if mw < 4 || mh < 4 || mw != mh || mw % 4 != 0 {
+            if mw != expected_w || mh != expected_h || mw < 4 || mh < 4 || mw != mh || mw % 4 != 0 {
                 break;
             }
             let expected_len = ((mw as usize) / 4) * ((mh as usize) / 4) * block_bytes;
@@ -7639,6 +7657,8 @@ where
                 .all(|f| f.mips[m].width == mw && f.mips[m].height == mh && f.mips[m].data.len() == expected_len)
             {
                 usable_mips += 1;
+                expected_w = (mw / 2).max(1);
+                expected_h = (mh / 2).max(1);
             } else {
                 break;
             }
@@ -7705,7 +7725,8 @@ where
         }
     }
 
-    // RGBA8 fallback path (handles non-BC adapters, mixed formats, or non-4-aligned cube faces).
+    // RGBA8 fallback path (handles non-BC adapters, RGBA8 cooked cubes, or non-4-aligned square faces).
+    // `uniform_square` was enforced above, so faces are never silently resampled.
     let decode_face_mip_rgba = |face: &CachedGpuTexture, mip_idx: usize| -> Option<(u32, u32, Vec<u8>)> {
         let mip = face.mips.get(mip_idx)?;
         let rgba = match face.format {
@@ -7723,30 +7744,18 @@ where
         Some((mip.width, mip.height, rgba))
     };
 
-    let side = first_w.min(first_h).min(cube_max_dim).max(1);
-    let resample_square = |src_w: u32, src_h: u32, src: &[u8], dst_side: u32| -> Vec<u8> {
-        if src_w == dst_side && src_h == dst_side {
-            return src.to_vec();
-        }
-        let mut out = vec![0u8; (dst_side as usize) * (dst_side as usize) * 4];
-        for y in 0..dst_side {
-            let sy = ((u64::from(y) * u64::from(src_h)) / u64::from(dst_side))
-                .min(u64::from(src_h.saturating_sub(1))) as usize;
-            for x in 0..dst_side {
-                let sx = ((u64::from(x) * u64::from(src_w)) / u64::from(dst_side))
-                    .min(u64::from(src_w.saturating_sub(1))) as usize;
-                let si = (sy * (src_w as usize) + sx) * 4;
-                let di = ((y as usize) * (dst_side as usize) + (x as usize)) * 4;
-                out[di..di + 4].copy_from_slice(&src[si..si + 4]);
-            }
-        }
-        out
-    };
+    let side = first_w;
+    if side == 0 || side > cube_max_dim {
+        return None;
+    }
 
     let mut rgba_faces: Vec<Vec<u8>> = Vec::with_capacity(6);
-    for face in &cached_faces {
+    for face in cached_faces {
         let (fw, fh, rgba) = decode_face_mip_rgba(face, 0)?;
-        rgba_faces.push(resample_square(fw, fh, &rgba, side));
+        if fw != side || fh != side {
+            return None;
+        }
+        rgba_faces.push(rgba);
     }
 
     let wgpu_fmt = if srgb {
@@ -12760,6 +12769,9 @@ impl SceneRenderer {
         let returned_vm_depth = viewmodel_pass(encoder, &scene_color_view);
         let fallback_vm_depth = self.pending_vm_depth.take();
         let vm_depth = returned_vm_depth.or(fallback_vm_depth);
+        if vm_depth.is_none() {
+            self.cached_vm_edge_bg = None;
+        }
         if run_world_edge
             && world_ink_strength > 0.0
             && let Some(ref vmd) = vm_depth
@@ -18538,5 +18550,110 @@ mod perf_gpu_tests {
             block_on(scope.pop()).is_none(),
             "SharedDeviceResources including light_attenuation_pipeline must validate with zero wgpu errors"
         );
+    }
+
+    #[test]
+    fn p0_d1_upload_cube_texture_strict_face_and_mip_validation() {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()
+        .or_else(|| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        });
+        let Some(adapter) = adapter else {
+            return;
+        };
+        let supports_bc = adapter
+            .features()
+            .contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
+        let required_features = if supports_bc {
+            wgpu::Features::TEXTURE_COMPRESSION_BC
+        } else {
+            wgpu::Features::empty()
+        };
+        let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features,
+            ..Default::default()
+        })) else {
+            return;
+        };
+
+        let make_rgba = |w: u32, h: u32| CachedGpuTexture {
+            format: CachedTextureFormat::Rgba8,
+            mips: vec![CachedTextureMip {
+                width: w,
+                height: h,
+                data: vec![200u8; (w as usize) * (h as usize) * 4],
+            }],
+            opaque: Some(true),
+        };
+        let make_bc1 = |dims: &[(u32, u32)]| CachedGpuTexture {
+            format: CachedTextureFormat::Bc1,
+            mips: dims
+                .iter()
+                .map(|&(w, h)| CachedTextureMip {
+                    width: w,
+                    height: h,
+                    data: vec![0u8; ((w as usize) / 4) * ((h as usize) / 4) * 8],
+                })
+                .collect(),
+            opaque: Some(true),
+        };
+
+        // 1. Mismatched face dimensions must cleanly return None (no silent resampling).
+        let mismatch_faces = vec![
+            make_rgba(4, 4), make_rgba(4, 4), make_rgba(4, 4),
+            make_rgba(4, 4), make_rgba(4, 4), make_rgba(8, 8),
+        ];
+        assert!(
+            upload_cached_cube_texture(&device, &queue, &mismatch_faces, true, 64, supports_bc)
+                .is_none(),
+            "mismatched face dimensions must return None"
+        );
+
+        // 2. Non-square faces must cleanly return None (no silent resampling).
+        let nonsquare_faces: Vec<_> = (0..6).map(|_| make_rgba(8, 4)).collect();
+        assert!(
+            upload_cached_cube_texture(&device, &queue, &nonsquare_faces, true, 64, supports_bc)
+                .is_none(),
+            "non-square cube faces must return None"
+        );
+
+        // 3. Mismatched face formats must cleanly return None.
+        if supports_bc {
+            let fmt_mismatch = vec![
+                make_bc1(&[(8, 8)]), make_rgba(8, 8), make_rgba(8, 8),
+                make_rgba(8, 8), make_rgba(8, 8), make_rgba(8, 8),
+            ];
+            assert!(
+                upload_cached_cube_texture(&device, &queue, &fmt_mismatch, true, 64, true).is_none(),
+                "mismatched face formats must return None"
+            );
+        }
+
+        // 4. Valid uniform square RGBA8 faces upload cleanly.
+        let ok_faces: Vec<_> = (0..6).map(|_| make_rgba(4, 4)).collect();
+        assert!(
+            upload_cached_cube_texture(&device, &queue, &ok_faces, true, 64, supports_bc).is_some(),
+            "uniform square RGBA8 faces must upload"
+        );
+
+        // 5. BC1 cube with skipped mip level (16x16 -> 4x4, missing 8x8) must truncate usable_mips
+        // to 1 and upload cleanly without wgpu mip-dimension validation failure.
+        if supports_bc {
+            let skipped_mip: Vec<_> = (0..6).map(|_| make_bc1(&[(16, 16), (4, 4)])).collect();
+            assert!(
+                upload_cached_cube_texture(&device, &queue, &skipped_mip, true, 64, true).is_some(),
+                "BC1 cube with broken mip halving must truncate usable_mips and succeed cleanly"
+            );
+        }
     }
 }

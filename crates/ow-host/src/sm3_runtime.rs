@@ -684,19 +684,43 @@ pub struct Sm3AdapterSemantics {
 const TAINT_VCOLOR: u8 = 1;
 const TAINT_TANGENT: u8 = 2;
 const TAINT_NORMAL: u8 = 4;
+const TAINT_OTHER: u8 = 8;
 
-fn src_taint(src: &Sm3Src, in_taint: &[u8; 32], r_taint: &[u8; 64]) -> u8 {
+#[inline]
+fn src_taint_vec(
+    src: &Sm3Src,
+    in_taint: &[[u8; 4]; 32],
+    r_taint: &[[u8; 4]; 64],
+) -> [u8; 4] {
     let idx = src.reg_num as usize;
-    match src.reg_type {
-        Sm3RegType::Input => in_taint.get(idx).copied().unwrap_or(0),
-        Sm3RegType::Temp => r_taint.get(idx).copied().unwrap_or(0),
-        _ => 0,
-    }
+    let base = match src.reg_type {
+        Sm3RegType::Input => in_taint.get(idx).copied().unwrap_or([TAINT_OTHER; 4]),
+        Sm3RegType::Temp => r_taint.get(idx).copied().unwrap_or([TAINT_OTHER; 4]),
+        _ => [TAINT_OTHER; 4],
+    };
+    [
+        base[(src.swizzle[0] & 3) as usize],
+        base[(src.swizzle[1] & 3) as usize],
+        base[(src.swizzle[2] & 3) as usize],
+        base[(src.swizzle[3] & 3) as usize],
+    ]
+}
+
+#[inline]
+fn or_vec4(a: [u8; 4], b: [u8; 4]) -> [u8; 4] {
+    [a[0] | b[0], a[1] | b[1], a[2] | b[2], a[3] | b[3]]
+}
+
+#[inline]
+fn reduce_or4(v: [u8; 4]) -> u8 {
+    v[0] | v[1] | v[2] | v[3]
 }
 
 /// Infers exact [`Sm3AdapterSemantics`] (`COLOR0` / `COLOR1` / `TEXCOORD` roles) from a paired
-/// compiled D3D9 SM3 vertex shader's `dcl` semantics and register dataflow so vertex colors and
-/// shoreline alpha masks in `COLOR0` are never clobbered by world tangents.
+/// compiled D3D9 SM3 vertex shader's `dcl` semantics and per-component register dataflow so vertex
+/// colors and shoreline alpha masks in `COLOR0` are never clobbered by world tangents and packed
+/// `TEXCOORD` interpolators (e.g. `o0.xy = uv; o0.w = vcolor.a`) are never misclassified as pure
+/// `vcolor`.
 pub fn infer_adapter_semantics_from_vs(vs_bytecode: &[u8]) -> Sm3AdapterSemantics {
     let Ok(decoded) = decode_sm3(vs_bytecode) else {
         return Sm3AdapterSemantics::default();
@@ -704,7 +728,7 @@ pub fn infer_adapter_semantics_from_vs(vs_bytecode: &[u8]) -> Sm3AdapterSemantic
     if decoded.stage != Sm3Stage::Vertex {
         return Sm3AdapterSemantics::default();
     }
-    let mut in_taint = [0u8; 32];
+    let mut in_taint = [[TAINT_OTHER; 4]; 32];
     let mut out_sem: [(Option<(Sm3Semantic, u8)>, u8); 16] = [(None, 0); 16];
     for decl in &decoded.declarations {
         match decl {
@@ -721,10 +745,10 @@ pub fn infer_adapter_semantics_from_vs(vs_bytecode: &[u8]) -> Sm3AdapterSemantic
                         // bound to `COLOR1` while `COLOR0` carries `LightMapCoordinate` (`lm_uv`)
                         // on `*LightMapTexturePolicy` shaders; never misclassify `COLOR0` as
                         // vertex color or overwrite `TEXCOORD2` (`lm_uv`)!
-                        (Sm3Semantic::Color, 1) => *slot |= TAINT_VCOLOR,
-                        (Sm3Semantic::Tangent, 0) => *slot |= TAINT_TANGENT,
-                        (Sm3Semantic::Normal, 0) => *slot |= TAINT_NORMAL,
-                        _ => {}
+                        (Sm3Semantic::Color, 1) => *slot = [TAINT_VCOLOR; 4],
+                        (Sm3Semantic::Tangent, 0) => *slot = [TAINT_TANGENT; 4],
+                        (Sm3Semantic::Normal, 0) => *slot = [TAINT_NORMAL; 4],
+                        _ => *slot = [TAINT_OTHER; 4],
                     }
                 }
             }
@@ -742,77 +766,132 @@ pub fn infer_adapter_semantics_from_vs(vs_bytecode: &[u8]) -> Sm3AdapterSemantic
         }
     }
 
-    let mut r_taint = [0u8; 64];
-    let mut o_taint = [0u8; 16];
-    let mut attr_taint = [0u8; 4];
+    let mut r_taint = [[0u8; 4]; 64];
+    let mut o_taint = [[0u8; 4]; 16];
+    let mut attr_taint = [[0u8; 4]; 4];
+    let mut cf_depth: usize = 0;
 
     for inst in &decoded.instructions {
+        match inst {
+            Sm3Inst::If(_) | Sm3Inst::Ifc(..) | Sm3Inst::Rep(_) | Sm3Inst::Loop(..) => {
+                cf_depth = cf_depth.saturating_add(1);
+                continue;
+            }
+            Sm3Inst::Endif | Sm3Inst::Endrep | Sm3Inst::Endloop => {
+                cf_depth = cf_depth.saturating_sub(1);
+                continue;
+            }
+            _ => {}
+        }
+
         let (dst, combined) = match inst {
             Sm3Inst::Mov(d, a)
             | Sm3Inst::Rcp(d, a)
             | Sm3Inst::Rsq(d, a)
             | Sm3Inst::Exp(d, a)
             | Sm3Inst::Log(d, a)
-            | Sm3Inst::Lit(d, a)
             | Sm3Inst::Frc(d, a)
-            | Sm3Inst::Nrm(d, a)
             | Sm3Inst::Abs(d, a)
             | Sm3Inst::Dsx(d, a)
             | Sm3Inst::Dsy(d, a)
-            | Sm3Inst::SinCos(d, a)
             | Sm3Inst::Sgn(d, a)
-            | Sm3Inst::Mova(d, a) => (d, src_taint(a, &in_taint, &r_taint)),
+            | Sm3Inst::Mova(d, a) => (d, src_taint_vec(a, &in_taint, &r_taint)),
+            Sm3Inst::Nrm(d, a) | Sm3Inst::Lit(d, a) | Sm3Inst::SinCos(d, a) => {
+                let t = reduce_or4(src_taint_vec(a, &in_taint, &r_taint));
+                (d, [t; 4])
+            }
             Sm3Inst::Add(d, a, b)
             | Sm3Inst::Sub(d, a, b)
             | Sm3Inst::Mul(d, a, b)
-            | Sm3Inst::Dp3(d, a, b)
-            | Sm3Inst::Dp4(d, a, b)
             | Sm3Inst::Min(d, a, b)
             | Sm3Inst::Max(d, a, b)
             | Sm3Inst::Slt(d, a, b)
             | Sm3Inst::Sge(d, a, b)
+            | Sm3Inst::Pow(d, a, b) => (
+                d,
+                or_vec4(
+                    src_taint_vec(a, &in_taint, &r_taint),
+                    src_taint_vec(b, &in_taint, &r_taint),
+                ),
+            ),
+            Sm3Inst::Dp3(d, a, b)
+            | Sm3Inst::Dp4(d, a, b)
             | Sm3Inst::Dst(d, a, b)
-            | Sm3Inst::M4x4(d, a, b)
+            | Sm3Inst::Crs(d, a, b) => {
+                let t = reduce_or4(or_vec4(
+                    src_taint_vec(a, &in_taint, &r_taint),
+                    src_taint_vec(b, &in_taint, &r_taint),
+                ));
+                (d, [t; 4])
+            }
+            Sm3Inst::M4x4(d, a, b)
             | Sm3Inst::M4x3(d, a, b)
             | Sm3Inst::M3x4(d, a, b)
             | Sm3Inst::M3x3(d, a, b)
-            | Sm3Inst::M3x2(d, a, b)
-            | Sm3Inst::Pow(d, a, b)
-            | Sm3Inst::Crs(d, a, b) => (
-                d,
-                src_taint(a, &in_taint, &r_taint) | src_taint(b, &in_taint, &r_taint),
-            ),
+            | Sm3Inst::M3x2(d, a, b) => {
+                let t = reduce_or4(or_vec4(
+                    src_taint_vec(a, &in_taint, &r_taint),
+                    src_taint_vec(b, &in_taint, &r_taint),
+                )) | TAINT_OTHER;
+                (d, [t; 4])
+            }
             Sm3Inst::Mad(d, a, b, c)
-            | Sm3Inst::Dp2Add(d, a, b, c)
             | Sm3Inst::Lrp(d, a, b, c)
             | Sm3Inst::Cmp(d, a, b, c)
             | Sm3Inst::Cnd(d, a, b, c) => (
                 d,
-                src_taint(a, &in_taint, &r_taint)
-                    | src_taint(b, &in_taint, &r_taint)
-                    | src_taint(c, &in_taint, &r_taint),
+                or_vec4(
+                    or_vec4(
+                        src_taint_vec(a, &in_taint, &r_taint),
+                        src_taint_vec(b, &in_taint, &r_taint),
+                    ),
+                    src_taint_vec(c, &in_taint, &r_taint),
+                ),
             ),
+            Sm3Inst::Dp2Add(d, a, b, c) => {
+                let t = reduce_or4(or_vec4(
+                    or_vec4(
+                        src_taint_vec(a, &in_taint, &r_taint),
+                        src_taint_vec(b, &in_taint, &r_taint),
+                    ),
+                    src_taint_vec(c, &in_taint, &r_taint),
+                ));
+                (d, [t; 4])
+            }
+            Sm3Inst::Texld { dst, coord, .. }
+            | Sm3Inst::Texldl { dst, coord, .. }
+            | Sm3Inst::Texldd { dst, coord, .. } => {
+                let t = reduce_or4(src_taint_vec(coord, &in_taint, &r_taint)) | TAINT_OTHER;
+                (dst, [t; 4])
+            }
             _ => continue,
         };
         let idx = dst.reg_num as usize;
+        let apply_write = |slot: &mut [u8; 4]| {
+            for ch in 0..4 {
+                if (dst.write_mask & (1 << ch)) != 0 {
+                    if cf_depth == 0 {
+                        slot[ch] = combined[ch];
+                    } else {
+                        slot[ch] |= combined[ch];
+                    }
+                }
+            }
+        };
         match dst.reg_type {
             Sm3RegType::Temp => {
                 if let Some(slot) = r_taint.get_mut(idx) {
-                    if dst.write_mask == 0xF {
-                        *slot = combined;
-                    } else {
-                        *slot |= combined;
-                    }
+                    apply_write(slot);
                 }
             }
             Sm3RegType::Output => {
                 if let Some(slot) = o_taint.get_mut(idx) {
-                    *slot |= combined;
+                    apply_write(slot);
                 }
             }
             Sm3RegType::AttrOut => {
                 if let Some(slot) = attr_taint.get_mut(idx) {
-                    *slot |= combined;
+                    apply_write(slot);
                 }
             }
             _ => {}
@@ -820,17 +899,21 @@ pub fn infer_adapter_semantics_from_vs(vs_bytecode: &[u8]) -> Sm3AdapterSemantic
     }
 
     let mut sem = Sm3AdapterSemantics::default();
-    let mut color0_taint = attr_taint[0];
-    let mut color1_taint = attr_taint[1];
+    let mut color0_taint = reduce_or4(attr_taint[0]);
+    let mut color1_taint = reduce_or4(attr_taint[1]);
     for (idx, (decl_opt, _)) in out_sem.iter().enumerate() {
         let Some((s, u)) = *decl_opt else {
             continue;
         };
-        let t = o_taint[idx];
+        let channels = o_taint[idx];
+        let t = reduce_or4(channels);
         match (s, u) {
             (Sm3Semantic::Color, 0) => color0_taint |= t,
             (Sm3Semantic::Color, 1) => color1_taint |= t,
-            (Sm3Semantic::TexCoord, tc) if t == TAINT_VCOLOR => {
+            // Only treat a TEXCOORD output as pure vertex color when ALL 4 channels carry
+            // exclusively `TAINT_VCOLOR` (no unwritten lanes and zero `TAINT_OTHER`,
+            // `TAINT_TANGENT`, or `TAINT_NORMAL` bits).
+            (Sm3Semantic::TexCoord, tc) if channels == [TAINT_VCOLOR; 4] => {
                 if sem.vcolor_texcoord.is_none() {
                     sem.vcolor_texcoord = Some(tc);
                 }
@@ -2567,7 +2650,7 @@ impl Sm3RuntimeScene {
             batch_uniforms: Sm3BatchUniforms,
             arena_offset: usize,
             uniform_bytes: usize,
-            real_cube_binds: usize,
+            real_cube_keys: Vec<(String, bool)>,
         }
 
         struct PendingBatchPair {
@@ -2596,9 +2679,6 @@ impl Sm3RuntimeScene {
                     return existing.clone();
                 }
                 let view = resolve_cube_view(path, faces, srgb);
-                if view.is_some() {
-                    bound_cube_keys.insert(key.clone());
-                }
                 cube_view_cache.insert(key, view.clone());
                 view
             };
@@ -2711,7 +2791,7 @@ impl Sm3RuntimeScene {
                 continue;
             };
 
-            let Some((sampler_group, viewport_rebind, base_cube_binds)) =
+            let Some((sampler_group, viewport_rebind, base_cube_keys)) =
                 build_sampler_bind_group_safe(
                     device,
                     &compiled_pipe.sampler_layout,
@@ -2757,7 +2837,7 @@ impl Sm3RuntimeScene {
                 batch_uniforms,
                 arena_offset,
                 uniform_bytes,
-                real_cube_binds: base_cube_binds,
+                real_cube_keys: base_cube_keys,
             };
 
             let mut sun_draw: Option<(PendingDraw, usize)> = None;
@@ -2824,7 +2904,7 @@ impl Sm3RuntimeScene {
                         front_face_normal,
                         front_face_mirrored,
                     )
-                    && let Some((sun_smp, sun_la_rebind, sun_cube_binds)) =
+                    && let Some((sun_smp, sun_la_rebind, sun_cube_keys)) =
                         build_sampler_bind_group_safe(
                             device,
                             &sun_pipe.sampler_layout,
@@ -2853,7 +2933,7 @@ impl Sm3RuntimeScene {
                             batch_uniforms,
                             arena_offset: sun_off,
                             uniform_bytes: sun_ub,
-                            real_cube_binds: sun_cube_binds,
+                            real_cube_keys: sun_cube_keys,
                         },
                         next_sun_arena,
                     ));
@@ -2958,8 +3038,11 @@ impl Sm3RuntimeScene {
             if pair.batch_index >= max_batch {
                 continue;
             }
-            let base_cubes = pair.base.real_cube_binds;
-            let sun_cubes = pair.sun.as_ref().map_or(0, |s| s.real_cube_binds);
+            let base_cube_keys = pair.base.real_cube_keys.clone();
+            let sun_cube_keys = pair
+                .sun
+                .as_ref()
+                .map_or_else(Vec::new, |s| s.real_cube_keys.clone());
             let Some(base_binding) = make_binding(pair.base) else {
                 continue;
             };
@@ -2977,7 +3060,10 @@ impl Sm3RuntimeScene {
             basepass_by_batch[pair.batch_index] = Some(base_binding);
             additive_sun_by_batch[pair.batch_index] = sun_binding;
             final_bound_batches += 1;
-            final_real_cube_binds += base_cubes + sun_cubes;
+            final_real_cube_binds += base_cube_keys.len() + sun_cube_keys.len();
+            for key in base_cube_keys.into_iter().chain(sun_cube_keys) {
+                bound_cube_keys.insert(key);
+            }
             if has_sun {
                 final_additive_sun_batches += 1;
             }
@@ -3244,7 +3330,7 @@ fn build_sampler_bind_group_safe<F, FC>(
     tex3d_fallback: &wgpu::TextureView,
     resolve_tex: &mut F,
     resolve_cube: &mut FC,
-) -> Option<(wgpu::BindGroup, Option<Sm3ViewportRebindPlan>, usize)>
+) -> Option<(wgpu::BindGroup, Option<Sm3ViewportRebindPlan>, Vec<(String, bool)>)>
 where
     F: FnMut(&str, bool) -> Option<wgpu::TextureView>,
     FC: FnMut(&str, &[String; 6], bool) -> Option<wgpu::TextureView>,
@@ -3265,7 +3351,7 @@ where
     let needs_viewport_rebind = uses_light_attenuation || uses_scene_color || uses_scene_depth;
     let mut owned_views: Vec<Option<wgpu::TextureView>> = Vec::with_capacity(sources.len());
     let mut addr_modes: Vec<(TexAddressMode, TexAddressMode)> = Vec::with_capacity(sources.len());
-    let mut real_cube_binds = 0usize;
+    let mut bound_cube_keys: Vec<(String, bool)> = Vec::new();
     for (_, _, src) in &sources {
         match src {
             Sm3SamplerSource::MaterialTex2D {
@@ -3280,7 +3366,7 @@ where
             Sm3SamplerSource::MaterialTexCube { path, faces, srgb } => {
                 let cube = resolve_cube(path, faces, *srgb);
                 if cube.is_some() {
-                    real_cube_binds += 1;
+                    bound_cube_keys.push((path.clone(), *srgb));
                 }
                 owned_views.push(cube);
                 addr_modes.push((TexAddressMode::Clamp, TexAddressMode::Clamp));
@@ -3387,7 +3473,7 @@ where
             uses_scene_depth,
             slots,
         });
-        Some((group, plan, real_cube_binds))
+        Some((group, plan, bound_cube_keys))
     } else {
         None
     }
@@ -7661,5 +7747,78 @@ mod tests {
         };
         assert_eq!(read_v4(0), [0.3, 0.5, 0.7, 1.0]);
         assert_eq!(read_v4(1), [1.0, 0.75, 0.5, 1.0]);
+    }
+
+    #[test]
+    fn p0_d3_infer_adapter_semantics_rejects_partial_vcolor_packing_and_accepts_pure_vcolor() {
+        const SM3_VS_VERSION: u32 = 0xFFFE_0300;
+        let op = |code: u16, len: usize| u32::from(code) | ((len as u32) << 24);
+        let reg = |ty: u8, num: u16| {
+            0x8000_0000
+                | (u32::from(ty & 7) << 28)
+                | (u32::from((ty >> 3) & 3) << 11)
+                | u32::from(num & 0x7FF)
+        };
+        let dst = |ty: u8, num: u16, mask: u8| reg(ty, num) | (u32::from(mask & 0xF) << 16);
+        let src = |ty: u8, num: u16, swz: u32| reg(ty, num) | ((swz & 0xFF) << 16);
+        let dcl_usage = |usage: u8, idx: u8| 0x8000_0000 | u32::from(usage) | (u32::from(idx) << 16);
+        let to_bytes = |words: &[u32]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(words.len() * 4);
+            for &w in words {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+            out
+        };
+
+        // Case 1: Packed TEXCOORD0 (`o0.xy = v0 (TEXCOORD0); o0.w = v1.w (COLOR1)`) +
+        // partial `o1.xy = v1.xy` + `texldl o2, v1, s0` MUST NOT set `vcolor_texcoord`,
+        // while `COLOR0` (`dp3` of `v2 (TANGENT0)` with `c0`) -> `WorldTangent` and
+        // `COLOR1` (`dp3` of `v3 (NORMAL0)` with `c1`) -> `WorldNormal`.
+        // Reg types: Temp=0, Input=1, Const=2, Output=6, Sampler=10.
+        // Semantics: Normal=3, TexCoord=5, Tangent=6, Color=10.
+        let packed_words = vec![
+            SM3_VS_VERSION,
+            op(31, 2), dcl_usage(5, 0), dst(1, 0, 0xF), // v0: TEXCOORD0
+            op(31, 2), dcl_usage(10, 1), dst(1, 1, 0xF), // v1: COLOR1 (vcolor)
+            op(31, 2), dcl_usage(6, 0), dst(1, 2, 0xF), // v2: TANGENT0
+            op(31, 2), dcl_usage(3, 0), dst(1, 3, 0xF), // v3: NORMAL0
+            op(31, 2), dcl_usage(5, 0), dst(6, 0, 0xF), // o0: TEXCOORD0
+            op(31, 2), dcl_usage(5, 1), dst(6, 1, 0xF), // o1: TEXCOORD1
+            op(31, 2), dcl_usage(5, 2), dst(6, 2, 0xF), // o2: TEXCOORD2
+            op(31, 2), dcl_usage(10, 0), dst(6, 4, 0xF), // o4: COLOR0
+            op(31, 2), dcl_usage(10, 1), dst(6, 5, 0xF), // o5: COLOR1
+            // mov o0.xy, v0
+            op(1, 2), dst(6, 0, 0x3), src(1, 0, 0xE4),
+            // mov o0.w, v1.w
+            op(1, 2), dst(6, 0, 0x8), src(1, 1, 0xFF),
+            // mov o1.xy, v1.xy (unwritten .zw -> must not classify as full vcolor)
+            op(1, 2), dst(6, 1, 0x3), src(1, 1, 0xE4),
+            // texldl o2, v1, s0 (texture sample taints TAINT_OTHER)
+            op(95, 3), dst(6, 2, 0xF), src(1, 1, 0xE4), src(10, 0, 0xE4),
+            // dp3 o4.x, v2, c0 (WorldTangent in COLOR0)
+            op(8, 3), dst(6, 4, 0x1), src(1, 2, 0xE4), src(2, 0, 0xE4),
+            // dp3 o5.x, v3, c1 (WorldNormal in COLOR1)
+            op(8, 3), dst(6, 5, 0x1), src(1, 3, 0xE4), src(2, 1, 0xE4),
+            0x0000_FFFF,
+        ];
+        let sem_packed = infer_adapter_semantics_from_vs(&to_bytes(&packed_words));
+        assert_eq!(sem_packed.vcolor_texcoord, None);
+        assert_eq!(sem_packed.color0, Sm3Color0Role::WorldTangent);
+        assert_eq!(sem_packed.color1, Sm3Color1Role::WorldNormal);
+
+        // Case 2: Pure `mov o3, v1` (even after an earlier overwritten `mov o3, c0`) MUST set
+        // `vcolor_texcoord == Some(3)`.
+        let pure_words = vec![
+            SM3_VS_VERSION,
+            op(31, 2), dcl_usage(10, 1), dst(1, 1, 0xF), // v1: COLOR1 (vcolor)
+            op(31, 2), dcl_usage(5, 3), dst(6, 3, 0xF), // o3: TEXCOORD3
+            // mov o3, c0 (overwritten below)
+            op(1, 2), dst(6, 3, 0xF), src(2, 0, 0xE4),
+            // mov o3, v1.zyxw (all 4 channels pure TAINT_VCOLOR)
+            op(1, 2), dst(6, 3, 0xF), src(1, 1, 0xC6),
+            0x0000_FFFF,
+        ];
+        let sem_pure = infer_adapter_semantics_from_vs(&to_bytes(&pure_words));
+        assert_eq!(sem_pure.vcolor_texcoord, Some(3));
     }
 }
