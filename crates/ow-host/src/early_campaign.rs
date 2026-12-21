@@ -3582,21 +3582,31 @@ impl CookedEyeRipMatinee {
         (rotator_units_to_deg(rot.pitch), rotator_units_to_deg(rot.roll))
     }
 
-    /// Returns Claptrap's committed final `(world_pos_uu, yaw_rad)` at the end of `InterpData_11`
-    /// (`10.5..12.0 s` visibility handoff back to live gameplay `"claptrap"`).
+    /// Returns Claptrap's committed pose `(world_pos_uu, yaw_rad)` at handoff time `t` (e.g.
+    /// `10.5 s` when `VisibilityTrack` hides Matinee Claptrap). Falls back cleanly to
+    /// [`EYE_RIP_CLAPTRAP_FINAL_POS_UU`] when `move_track.position.keys` is empty or non-finite.
+    pub fn claptrap_handoff_pose_at(&self, t: f32) -> ([f32; 3], f32) {
+        if self.claptrap.move_track.position.keys.is_empty() {
+            return (EYE_RIP_CLAPTRAP_FINAL_POS_UU, 0.0);
+        }
+        let safe_t = if t.is_finite() { t.max(0.0) } else { 0.0 };
+        let (pos, yaw, _, _) = self.claptrap_pose_at(safe_t);
+        let final_pos = if is_finite_vec3(pos) {
+            pos
+        } else {
+            EYE_RIP_CLAPTRAP_FINAL_POS_UU
+        };
+        (final_pos, if yaw.is_finite() { yaw } else { 0.0 })
+    }
+
+    /// Returns Claptrap's committed final `(world_pos_uu, yaw_rad)` at the end of `InterpData_11`.
     pub fn claptrap_final_pose(&self) -> ([f32; 3], f32) {
         let end_t = if self.interp_length_sec.is_finite() && self.interp_length_sec > 0.0 {
             self.interp_length_sec
         } else {
             EYE_RIP_CUTSCENE_DURATION_SEC
         };
-        let (pos, rot) = self.claptrap.move_track.key_pose(end_t);
-        let final_pos = if is_finite_vec3(pos) {
-            pos
-        } else {
-            EYE_RIP_CLAPTRAP_FINAL_POS_UU
-        };
-        (final_pos, rotator_yaw_to_rad(rot))
+        self.claptrap_handoff_pose_at(end_t)
     }
 
     /// Returns `true` when this cooked Eye-Rip Matinee carries at least one `InterpTrackAkEvent` key.
@@ -5904,6 +5914,9 @@ pub struct EarlyCampaignController {
     /// Normalized lowercase event names / `"id:<short_id>"` strings actually fired by live Kismet
     /// for bidirectional per-event opening VO deduplication (**UNVERIFIED**).
     live_kismet_fired_vo_events: DetSet<String>,
+    /// Bidirectional caller-supplied Wwise ShortId <-> event-name correlation maps for opening VO dedup.
+    vo_short_id_to_event: DetMap<u32, String>,
+    vo_event_to_short_id: DetMap<String, u32>,
     /// Brief startup grace timer (s) giving live Kismet's `LevelLoaded` tick first claim on `VO_EP1_INTRO_DIG`.
     opening_intro_dig_grace_sec: f32,
     /// `true` when `VO_EP1_INTRO_DIG` was held during startup grace waiting for live Kismet.
@@ -6201,6 +6214,8 @@ impl EarlyCampaignController {
             hostiles_delegated_to_world_director: false,
             kismet_live_authority: false,
             live_kismet_fired_vo_events: DetSet::new(),
+            vo_short_id_to_event: DetMap::new(),
+            vo_event_to_short_id: DetMap::new(),
             opening_intro_dig_grace_sec: 0.0,
             deferred_intro_dig_pending: false,
             suppressed_opening_vo_count: 0,
@@ -7788,42 +7803,172 @@ impl EarlyCampaignController {
         std::mem::take(&mut self.suppressed_opening_vo_count)
     }
 
-    /// Records that live VM Kismet fired `event_id_or_name` (bidirectional per-event opening VO
-    /// deduplication). Returns `false` if fallback already triggered that exact event so live
-    /// Kismet never double-plays it, or `true` if live Kismet is the first authority to play it.
-    pub fn mark_live_kismet_vo_fired(&mut self, event_id_or_name: &str) -> bool {
-        let key = event_id_or_name.trim().to_ascii_lowercase();
-        if key.is_empty() {
+    /// Registers an explicit Wwise `short_id <-> event_name` alias so live Kismet ShortId events
+    /// and fallback event-name cues correlate cleanly in [`Self::was_live_kismet_vo_fired`] and
+    /// [`Self::is_vo_already_fired`].
+    pub fn register_vo_short_id_mapping(&mut self, short_id: u32, event_name: &str) {
+        let key = event_name.trim().to_ascii_lowercase();
+        if !key.is_empty() {
+            self.vo_short_id_to_event.insert(short_id, key.clone());
+            self.vo_event_to_short_id.insert(key, short_id);
+        }
+    }
+
+    fn canonical_vo_short_ids_for_name(&self, normalized_name: &str) -> [Option<u32>; 3] {
+        let mapped = self.vo_event_to_short_id.get(normalized_name).copied();
+        let full_hash = Some(ow_assets::wwise::fnv1_32(normalized_name));
+        let stripped_hash = normalized_name
+            .strip_prefix("ak_")
+            .map(ow_assets::wwise::fnv1_32);
+        [mapped, full_hash, stripped_hash]
+    }
+
+    fn resolve_event_name_for_short_id(&self, short_id: u32) -> Option<String> {
+        if let Some(mapped) = self.vo_short_id_to_event.get(&short_id) {
+            return Some(mapped.clone());
+        }
+        const KNOWN_VO: &[&str] = &[
+            VO_EP1_INTRO_DIG,
+            VO_EP1_INTRO_ALIVE,
+            VO_EP1_INTRO_ECHO,
+            VO_EP1_ECHO_HANDOVER,
+            VO_EP1_FOLLOW_GO,
+            VO_EP1_ANGEL_ECHO,
+            VO_EP1_YOU_MADE_IT,
+            VO_EP1_ADDED_SECURITY,
+            VO_EP1_EYE_RIP_ECHO,
+            VO_EP1_EYE_RIP_BLIND,
+            VO_EP2_LIARS_BERG_ARRIVAL,
+            VO_EP3_ARRIVAL_SCOOTER,
+            VO_SANCTUARY_FIRST_ARRIVAL,
+        ];
+        for &ev in KNOWN_VO {
+            let lower = ev.to_ascii_lowercase();
+            let stripped = lower.strip_prefix("ak_").unwrap_or(&lower);
+            if ow_assets::wwise::fnv1_32(&lower) == short_id
+                || ow_assets::wwise::fnv1_32(stripped) == short_id
+            {
+                return Some(lower);
+            }
+        }
+        None
+    }
+
+    /// Records that live VM Kismet fired a dialog event identified by optional Wwise `short_id`
+    /// and/or `event_name` (bidirectional per-event opening VO deduplication). Correlates ShortId
+    /// and event name in both directions; returns `false` if EITHER was already triggered by
+    /// fallback or live Kismet so no line ever double-plays.
+    pub fn mark_live_kismet_vo_pair(
+        &mut self,
+        short_id: Option<u32>,
+        event_name: Option<&str>,
+    ) -> bool {
+        let norm_name = event_name
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        if let (Some(sid), Some(name)) = (short_id, &norm_name) {
+            self.register_vo_short_id_mapping(sid, name);
+        }
+        let resolved_name = norm_name
+            .or_else(|| short_id.and_then(|sid| self.resolve_event_name_for_short_id(sid)));
+        if short_id.is_none() && resolved_name.is_none() {
             return true;
         }
-        let already_fallback = self
-            .emitted_one_shot_vo_events
-            .iter()
-            .any(|ev| ev.eq_ignore_ascii_case(&key));
-        let first_kismet = self.live_kismet_fired_vo_events.insert(key);
-        !already_fallback && first_kismet
+        let already_fired = resolved_name
+            .as_deref()
+            .is_some_and(|n| self.is_vo_already_fired(n))
+            || short_id.is_some_and(|sid| self.is_vo_already_fired(&format!("id:{sid}")));
+        if let Some(sid) = short_id {
+            self.live_kismet_fired_vo_events.insert(format!("id:{sid}"));
+        }
+        if let Some(ref name) = resolved_name {
+            for sid in self.canonical_vo_short_ids_for_name(name).into_iter().flatten() {
+                self.live_kismet_fired_vo_events.insert(format!("id:{sid}"));
+            }
+            self.live_kismet_fired_vo_events.insert(name.clone());
+        }
+        !already_fired
     }
 
-    /// Records that live VM Kismet fired a Wwise short-ID dialog event (`"id:<short_id>"`).
+    /// Records that live VM Kismet fired `event_id_or_name` (bidirectional per-event opening VO
+    /// deduplication). Accepts either an event name or `"id:<short_id>"`. Returns `false` if
+    /// fallback or live Kismet already triggered that exact event.
+    pub fn mark_live_kismet_vo_fired(&mut self, event_id_or_name: &str) -> bool {
+        let trimmed = event_id_or_name.trim();
+        if let Some(raw_id) = trimmed
+            .strip_prefix("id:")
+            .or_else(|| trimmed.strip_prefix("ID:"))
+            && let Ok(sid) = raw_id.parse::<u32>()
+        {
+            return self.mark_live_kismet_vo_pair(Some(sid), None);
+        }
+        self.mark_live_kismet_vo_pair(None, Some(trimmed))
+    }
+
+    /// Records that live VM Kismet fired a Wwise short-ID dialog event, correlating it with any
+    /// mapped or canonical opening VO event name.
     pub fn mark_live_kismet_vo_short_id_fired(&mut self, short_id: u32) -> bool {
-        self.mark_live_kismet_vo_fired(&format!("id:{short_id}"))
+        self.mark_live_kismet_vo_pair(Some(short_id), None)
     }
 
-    /// Returns `true` if live VM Kismet has specifically fired `event_id_or_name`.
+    /// Returns `true` if live VM Kismet has specifically fired `event_id_or_name` (checking
+    /// correlated ShortId <-> event-name aliases in both directions).
     pub fn was_live_kismet_vo_fired(&self, event_id_or_name: &str) -> bool {
         let key = event_id_or_name.trim().to_ascii_lowercase();
-        !key.is_empty() && self.live_kismet_fired_vo_events.contains(&key)
+        if key.is_empty() {
+            return false;
+        }
+        if self.live_kismet_fired_vo_events.contains(&key) {
+            return true;
+        }
+        if let Some(raw_id) = key.strip_prefix("id:")
+            && let Ok(sid) = raw_id.parse::<u32>()
+        {
+            return self
+                .resolve_event_name_for_short_id(sid)
+                .is_some_and(|n| self.live_kismet_fired_vo_events.contains(&n));
+        }
+        self.canonical_vo_short_ids_for_name(&key)
+            .into_iter()
+            .flatten()
+            .any(|sid| self.live_kismet_fired_vo_events.contains(&format!("id:{sid}")))
     }
 
-    /// Returns `true` if EITHER live VM Kismet OR fallback has already triggered `event_id_or_name`.
+    /// Returns `true` if EITHER live VM Kismet OR fallback has already triggered `event_id_or_name`
+    /// (checking correlated ShortId <-> event-name aliases in both directions).
     pub fn is_vo_already_fired(&self, event_id_or_name: &str) -> bool {
         let key = event_id_or_name.trim().to_ascii_lowercase();
-        !key.is_empty()
-            && (self.live_kismet_fired_vo_events.contains(&key)
-                || self
+        if key.is_empty() {
+            return false;
+        }
+        if self.was_live_kismet_vo_fired(&key) {
+            return true;
+        }
+        if self
+            .emitted_one_shot_vo_events
+            .iter()
+            .any(|ev| ev.eq_ignore_ascii_case(&key))
+        {
+            return true;
+        }
+        if let Some(raw_id) = key.strip_prefix("id:")
+            && let Ok(sid) = raw_id.parse::<u32>()
+        {
+            if let Some(name) = self.resolve_event_name_for_short_id(sid) {
+                return self
                     .emitted_one_shot_vo_events
                     .iter()
-                    .any(|ev| ev.eq_ignore_ascii_case(&key)))
+                    .any(|ev| ev.eq_ignore_ascii_case(&name));
+            }
+            return self.emitted_one_shot_vo_events.iter().any(|ev| {
+                let lower = ev.to_ascii_lowercase();
+                self.canonical_vo_short_ids_for_name(&lower)
+                    .into_iter()
+                    .flatten()
+                    .any(|s| s == sid)
+            });
+        }
+        false
     }
 
     /// Returns `true` when `CookedEyeRipMatinee`'s `InterpTrackAkEvent` is the sole audio authority
@@ -9666,7 +9811,11 @@ impl EarlyCampaignController {
             cs.slomo_scale = slomo_scale;
             cs.elapsed_sec += dt * slomo_scale;
             cs.wall_elapsed_sec += dt;
-            cs.cooked_audio_authority = self.cooked_eye_rip_matinee.is_some();
+            let cooked_has_ak = self
+                .cooked_eye_rip_matinee
+                .as_ref()
+                .is_some_and(CookedEyeRipMatinee::has_ak_events);
+            cs.cooked_audio_authority = cooked_has_ak;
             cs.active_camera_index = if let Some(ref m) = self.cooked_eye_rip_matinee {
                 m.active_camera_index_at(cs.elapsed_sec)
             } else if cs.elapsed_sec < 3.5 {
@@ -9676,10 +9825,6 @@ impl EarlyCampaignController {
             } else {
                 2
             };
-            let cooked_has_ak = self
-                .cooked_eye_rip_matinee
-                .as_ref()
-                .is_some_and(CookedEyeRipMatinee::has_ak_events);
             let eye_stolen_t = self
                 .cooked_eye_rip_matinee
                 .as_ref()
@@ -9700,20 +9845,18 @@ impl EarlyCampaignController {
                 .as_ref()
                 .and_then(|m| m.ak_event_time_sec(VO_EP1_EYE_RIP_BLIND))
                 .or_else(|| (!cooked_has_ak).then_some(8.280));
-            let hide_fan_t = self
-                .cooked_eye_rip_matinee
-                .as_ref()
-                .and_then(|m| m.event_time_sec("HideRotatingFan"))
-                .unwrap_or(1.50);
+            let hide_fan_t = if let Some(ref m) = self.cooked_eye_rip_matinee {
+                m.event_time_sec("HideRotatingFan")
+            } else {
+                Some(1.50)
+            };
 
-            // Keep wall-clock Wwise cues synchronized when `InterpTrackSlomo` runs at `0.15x`:
-            // audio plays at 1.0x wall clock, so once `cs.wall_elapsed_sec` crosses an event's
-            // authored timestamp (or Matinee `cs.elapsed_sec` crosses it), fire once cleanly.
-            let audio_clock_sec = cs.elapsed_sec.max(cs.wall_elapsed_sec);
-
+            // Gate Matinee-authored audio/VO timestamps strictly on Matinee track time
+            // `cs.elapsed_sec` (and anchor `VO_EP1_EYE_RIP_BLIND` behind `cs.eye_toggled_off`)
+            // so `0.15x` slomo never fires post-rip VO before `ToggleEyeOff`!
             if let Some(t_trigger) = eye_stolen_t
                 && (self.eye_rip_cue_flags & (1 << 0)) == 0
-                && audio_clock_sec >= t_trigger
+                && cs.elapsed_sec >= t_trigger
             {
                 self.eye_rip_cue_flags |= 1 << 0;
                 self.pending_world_sfx.push(StoryWorldSfxEvent {
@@ -9725,7 +9868,7 @@ impl EarlyCampaignController {
             }
             if let Some(t_trigger) = echo_vo_t
                 && (self.eye_rip_cue_flags & (1 << 1)) == 0
-                && audio_clock_sec >= t_trigger
+                && cs.elapsed_sec >= t_trigger
             {
                 self.eye_rip_cue_flags |= 1 << 1;
                 self.queue_dialog_with_event(
@@ -9736,7 +9879,9 @@ impl EarlyCampaignController {
                     Some(VO_EP1_EYE_RIP_ECHO),
                 );
             }
-            if cs.elapsed_sec >= hide_fan_t {
+            if let Some(t_fan) = hide_fan_t
+                && cs.elapsed_sec >= t_fan
+            {
                 cs.hide_rotating_fan = true;
                 self.rotating_fan_hidden = true;
             }
@@ -9749,7 +9894,8 @@ impl EarlyCampaignController {
             }
             if let Some(t_trigger) = blind_vo_t
                 && (self.eye_rip_cue_flags & (1 << 3)) == 0
-                && audio_clock_sec >= t_trigger
+                && cs.eye_toggled_off
+                && cs.elapsed_sec >= t_trigger
             {
                 self.eye_rip_cue_flags |= 1 << 3;
                 self.queue_dialog_with_event(
@@ -9772,8 +9918,9 @@ impl EarlyCampaignController {
             }
 
             // P0-A3: At `t >= 10.5 s` when `InterpData_11`'s `VisibilityTrack` hides cinematic
-            // Claptrap, immediately commit live `"claptrap"` to the final Matinee pose and hand
-            // visibility over in `BlindIdle` (zero 10.5..12.0 s gap, zero 12.0 s snap-back!).
+            // Claptrap, immediately commit live `"claptrap"` to the actual handoff pose at
+            // `cs.elapsed_sec` (guarded for non-empty finite `MoveTrack`) and hand visibility
+            // over in `BlindIdle` (zero 10.5..12.0 s gap, zero 12.0 s snap-back!).
             let ct_cinematic_visible = if let Some(ref m) = self.cooked_eye_rip_matinee {
                 m.claptrap_pose_at(cs.elapsed_sec).2
             } else {
@@ -9783,7 +9930,7 @@ impl EarlyCampaignController {
                 && !cs.live_claptrap_handed_off
             {
                 let (final_pos, final_yaw) = if let Some(ref m) = self.cooked_eye_rip_matinee {
-                    m.claptrap_final_pose()
+                    m.claptrap_handoff_pose_at(cs.elapsed_sec)
                 } else {
                     (cs.anchor_pos_uu, cs.anchor_yaw_rad)
                 };
@@ -9942,6 +10089,10 @@ impl EarlyCampaignController {
                 )
             };
         self.eye_rip_cue_flags = 0;
+        let cooked_has_ak = self
+            .cooked_eye_rip_matinee
+            .as_ref()
+            .is_some_and(CookedEyeRipMatinee::has_ak_events);
         self.eye_rip_cutscene = Some(EyeRipCutsceneState::new(
             0.0,
             duration_sec,
@@ -9949,7 +10100,7 @@ impl EarlyCampaignController {
             false,
             stage_pos,
             stage_yaw,
-            self.cooked_eye_rip_matinee.is_some(),
+            cooked_has_ak,
         ));
     }
 
@@ -11647,9 +11798,10 @@ impl EarlyCampaignController {
                             (f64::from(actor.feet_pos_uu[1]) + dy * frac) as f32,
                             (f64::from(start_z) + dz_step) as f32,
                         ];
+                        let prev_pos = actor.feet_pos_uu;
                         let next_pos = if is_claptrap {
                             let (steered, next_sign) = steer_escort_step_with_obstacle_avoidance(
-                                actor.feet_pos_uu,
+                                prev_pos,
                                 raw_next_pos,
                                 self.claptrap_obstacle_avoid_sign,
                                 &mut *obstacle_blocked,
@@ -11659,23 +11811,33 @@ impl EarlyCampaignController {
                         } else {
                             raw_next_pos
                         };
+                        if is_claptrap && next_pos == prev_pos {
+                            desired_move_yaw =
+                                Some(yaw_toward_f32(prev_pos, target, actor.yaw_rad));
+                            moving = false;
+                            break;
+                        }
                         // Closed-door clearance gate: if Claptrap's proposed step enters within
                         // `CLAPTRAP_CYLINDER_RADIUS_UU + 90.0` (`130 uu`) of any door that is
                         // locked, closed, or still opening (`open_fraction < 0.85`), hold Claptrap
                         // at the threshold facing the door until it opens past `0.85`!
                         if is_claptrap
                             && let Some(door_pos) =
-                                find_blocking_door_for_step(doors, actor.feet_pos_uu, next_pos)
+                                find_blocking_door_for_step(doors, prev_pos, next_pos)
                         {
                             desired_move_yaw =
-                                Some(yaw_toward_f32(actor.feet_pos_uu, door_pos, actor.yaw_rad));
+                                Some(yaw_toward_f32(prev_pos, door_pos, actor.yaw_rad));
                             moving = false;
                             waiting_at_closed_door = true;
                             break;
                         }
                         actor.feet_pos_uu = next_pos;
-                        let rem_xy = (xy_dist - xy_dist * frac).max(0.0);
-                        let rem_3d = (dist - dist * frac).max(0.0);
+                        let rem_xy = xy_dist_sq(next_pos, target)
+                            .map(sqrt_f64)
+                            .unwrap_or(f64::INFINITY);
+                        let rem_3d = dist_sq_f64(next_pos, target)
+                            .map(sqrt_f64)
+                            .unwrap_or(f64::INFINITY);
                         if rem_3d <= NPC_ARRIVE_DIST_UU
                             || (rem_xy <= NPC_ARRIVE_DIST_UU && horiz_ok)
                         {
@@ -13119,7 +13281,7 @@ impl EarlyCampaignController {
             rotation: Rotator::new(-1820, yaw_units, 0),
             fov_angle_deg: Some(if cs.active_camera_index == 0 { 70.0 } else { 50.0 }),
             fade_alpha: Some(fade_alpha),
-            color_scale: None,
+            color_scale: self.active_eye_rip_color_scale(),
         })
     }
 
@@ -13193,7 +13355,7 @@ impl EarlyCampaignController {
                         (cs.elapsed_sec - 0.5).max(0.0),
                     )
                 };
-            if ct_visible {
+            if ct_visible && !cs.live_claptrap_handed_off {
                 poses.push(EarlyCampaignActorPose {
                     id: "claptrap".to_string(),
                     archetype: StoryActorArchetype::Claptrap,
@@ -14576,10 +14738,13 @@ pub fn subdivide_escort_waypoints(
     let mut out = Vec::with_capacity(route.len());
     let mut prev = start_uu;
     for &wp in route {
-        if let Some(d2) = xy_dist_sq(prev, wp) {
+        if is_finite_vec3(prev)
+            && is_finite_vec3(wp)
+            && let Some(d2) = xy_dist_sq(prev, wp)
+        {
             let d = sqrt_f64(d2);
             if d.is_finite() && d > max_segment_uu {
-                let segs = ((d / max_segment_uu).ceil() as usize).clamp(2, 16);
+                let segs = ((d / max_segment_uu).ceil() as usize).clamp(2, 64);
                 for i in 1..segs {
                     let frac = i as f64 / segs as f64;
                     out.push([
@@ -14609,6 +14774,9 @@ where
     F: FnMut([f32; 3], [f32; 3]) -> bool,
 {
     let sign = if prefer_sign < 0.0 { -1.0 } else { 1.0 };
+    if !is_finite_vec3(from_uu) || !is_finite_vec3(desired_next_uu) {
+        return (from_uu, sign);
+    }
     if !is_blocked(from_uu, desired_next_uu) {
         return (desired_next_uu, sign);
     }
@@ -19317,21 +19485,21 @@ mod tests {
         );
         assert!(f_queued.echo_caller.is_none(), "Angel ECHO must wait behind Health HUD bootup");
 
-        // Past VO_EP1_FOLLOW_GO (`+5.0 s`) and near end of Health bootup (`+11.55 s` of `12.39 s`),
+        // Past VO_EP1_FOLLOW_GO (`+5.0 s`) and near end of Health bootup (`+14.55 s` of `15.35 s`),
         // Angel's ECHO banner must STILL wait so it never collides with `p1.init` `"health"`.
         let f_after_follow = ctrl.step(5.0, origin, 0.0, &mut doors);
         assert!(f_after_follow.hud_bootup.is_some_and(|b| b.active), "Health HUD bootup should still be running at +5.05 s");
         assert!(f_after_follow.echo_caller.is_none(), "Angel ECHO must stay hidden while Health bootup is still running");
-        let f_near_boot_end = ctrl.step(6.5, origin, 0.0, &mut doors);
-        assert!(f_near_boot_end.hud_bootup.is_some_and(|b| b.active), "Health HUD bootup should still be running at +11.55 s");
+        let f_near_boot_end = ctrl.step(9.5, origin, 0.0, &mut doors);
+        assert!(f_near_boot_end.hud_bootup.is_some_and(|b| b.active), "Health HUD bootup should still be running at +14.55 s");
         assert!(f_near_boot_end.echo_caller.is_none(), "Angel ECHO must not collide with the final second of Health bootup");
 
-        // Once the full `12.39 s` Health bootup completes (`+13.05 s`), Angel's ECHO dialog request
+        // Once the full `15.35 s` Health bootup completes (`+16.05 s`), Angel's ECHO dialog request
         // (priority 95) AND ECHO banner emit together in lockstep.
         let f_after_boot = ctrl.step(1.5, origin, 0.0, &mut doors);
         let angel_req = f_after_boot.dialog_requests.iter().find(|d| d.event_name.as_deref() == Some(VO_EP1_ANGEL_ECHO)).expect("VO_EP1_ANGEL_ECHO request must emit once Health bootup completes");
         assert_eq!(angel_req.priority, 95, "VO_EP1_ANGEL_ECHO must have priority 95 so Claptrap barks never preempt Angel");
-        assert!(f_after_boot.hud_bootup.is_none(), "Health HUD bootup must be complete at +13.05 s");
+        assert!(f_after_boot.hud_bootup.is_none(), "Health HUD bootup must be complete at +16.05 s");
         assert_eq!(f_after_boot.echo_caller.as_ref().map(|e| e.caller_name.as_str()), Some("Angel"), "Angel ECHO must activate cleanly right after Health bootup completes");
     }
 

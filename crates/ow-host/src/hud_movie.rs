@@ -2346,19 +2346,30 @@ impl HudBootupModule {
         }
     }
 
-    /// Playback duration ceiling (seconds) for `UI_HUD/HUD.swf` Sprite `926`:
-    /// - `Health`: `12.39 s` (30 fps playback of `F2..F368`, aligning `14.80 + 12.39 = 27.19 s`
-    ///   with Act 2 end `27.1857 s` instead of overrunning to `30.13 s`; **UNVERIFIED** live).
+    /// Safe unscaled 24 fps playback duration ceiling (seconds) for `UI_HUD/HUD.swf` Sprite `926`:
+    /// - `Health`: `15.35 s` (`368 / 24 = 15.333... s` + tiny margin so unscaled 24 fps callers
+    ///   never clip `p1.init` early before F368 `"none"`).
     /// - Single-module bootups: 24 fps ceiling + safety margin so `fly_in_dismiss_frame_range`
     ///   is the normal exit (**UNVERIFIED** live).
     pub const fn duration_sec(self) -> f32 {
         match self {
-            Self::Health => 12.39,
+            Self::Health => 15.35,
             Self::Weapon => 4.8,
             Self::Grenade => 5.3,
             Self::Skills => 4.7,
             Self::Shield => 4.6,
             Self::Objective => 5.1,
+        }
+    }
+
+    /// 30 fps rate-scaled playback duration ceiling (seconds) when callers drive `HUD.swf`
+    /// through [`Bl2HudDriver::effective_swf_advance_dt`] with
+    /// [`Bl2HudDriver::set_use_scaled_health_bootup`] enabled (`Health = 12.39 s`, aligning
+    /// `14.80 + 12.39 = 27.19 s` with Act 2 end `27.1857 s`; **UNVERIFIED** live).
+    pub const fn scaled_duration_sec(self) -> f32 {
+        match self {
+            Self::Health => 12.39,
+            _ => self.duration_sec(),
         }
     }
 
@@ -4207,6 +4218,11 @@ pub struct Bl2HudDriver {
     /// activation so `"MY FIRST GUN"` does not clutter the minimap in `ref_01.png` /
     /// `ref_angel_live.png`; **UNVERIFIED** live).
     mission_tracker_unlocked: bool,
+    /// When `true` (opt-in for callers driving `player.advance` via [`Self::effective_swf_advance_dt`]),
+    /// scales `p1.init` `"health"` by [`HUD_BOOTUP_HEALTH_SWF_RATE_SCALE`] (`1.25x`) and uses
+    /// [`HudBootupModule::scaled_duration_sec`] (`12.39 s`, aligning with Act 2 end `27.19 s`).
+    /// Defaults to `false` so unscaled 24 fps callers reach F368 cleanly without clipping early.
+    use_scaled_health_bootup: bool,
     /// Monotonic count of `p1.levelup` (`LEVEL UP!`) native SWF animations triggered by this driver.
     level_up_triggers_fired: u64,
     avm_calls_total: u64,
@@ -4279,6 +4295,7 @@ impl Bl2HudDriver {
             hip_crosshair_hidden: false,
             critical_health_warning_active: false,
             mission_tracker_unlocked: true,
+            use_scaled_health_bootup: false,
             level_up_triggers_fired: 0,
             avm_calls_total: 0,
         }
@@ -4431,14 +4448,27 @@ impl Bl2HudDriver {
         self.level_up_triggers_fired
     }
 
-    /// Returns the effective SWF timeline delta (seconds) to pass to `RuffleMoviePlayer::advance`,
-    /// scaling `p1.init` `"health"` by [`HUD_BOOTUP_HEALTH_SWF_RATE_SCALE`] (`30/24 = 1.25x`) so
-    /// F2..F368 finishes in `~12.27..12.39 s` aligned with Act 2 end (`27.19 s`).
+    /// Enables or disables 30 fps (`1.25x`) rate-scaled `p1.init` `"health"` playback aligned
+    /// with Act 2 end (`12.39 s` instead of `15.35 s` at 24 fps). Callers enabling this MUST
+    /// advance `RuffleMoviePlayer` with [`Self::effective_swf_advance_dt`].
+    pub fn set_use_scaled_health_bootup(&mut self, enabled: bool) {
+        self.use_scaled_health_bootup = enabled;
+    }
+
+    /// Returns whether 30 fps (`1.25x`) rate-scaled `p1.init` `"health"` playback is enabled.
+    pub fn uses_scaled_health_bootup(&self) -> bool {
+        self.use_scaled_health_bootup
+    }
+
+    /// Returns the effective SWF timeline delta (seconds) to pass to `RuffleMoviePlayer::advance`:
+    /// when [`Self::uses_scaled_health_bootup`] is `true` and `p1.init` `"health"` is playing,
+    /// scales by [`HUD_BOOTUP_HEALTH_SWF_RATE_SCALE`] (`30/24 = 1.25x`) so F2..F368 finishes in
+    /// `~12.27..12.39 s` aligned with Act 2 end (`27.19 s`); otherwise returns `delta_seconds`.
     pub fn effective_swf_advance_dt(&self, delta_seconds: f32) -> f32 {
         if !delta_seconds.is_finite() || delta_seconds <= 0.0 {
             return 0.0;
         }
-        if self.is_health_bootup_playing() {
+        if self.use_scaled_health_bootup && self.is_health_bootup_playing() {
             delta_seconds * HUD_BOOTUP_HEALTH_SWF_RATE_SCALE
         } else {
             delta_seconds
@@ -5223,9 +5253,13 @@ impl Bl2HudDriver {
             self.last.xp_frame = Some(xpf);
         }
         let cur_xp_frac = sanitize_unit_frac(state.xp_fraction);
-        let level_increased = matches!(
+        // Detect authentic in-game XP wrap-around single-level advance (`level == prev + 1` with
+        // XP bar wrapping from higher progress back down), never firing on save-load level jumps
+        // (e.g. `1 -> 5` or `1 -> 55`) and deferring cache updates while `p1.init` Health runs.
+        let xp_wrap_level_up = matches!(
             self.last.xp_progress,
-            Some((prev_lvl, _)) if state.level > prev_lvl
+            Some((prev_lvl, prev_frac))
+                if state.level == prev_lvl.saturating_add(1) && cur_xp_frac + 1.0e-5 < prev_frac
         );
         let xp_increased = match self.last.xp_progress {
             Some((prev_lvl, prev_frac)) => {
@@ -5239,7 +5273,9 @@ impl Bl2HudDriver {
             self.oneshot_anim_remaining_sec =
                 self.oneshot_anim_remaining_sec.max(HUD_XPBAR_FLASH_DURATION_SEC);
         }
-        self.last.xp_progress = Some((state.level, cur_xp_frac));
+        if !health_bootup_in_flight || self.last.xp_progress.is_none() {
+            self.last.xp_progress = Some((state.level, cur_xp_frac));
+        }
         let lvl_text = format_level_text(state.level);
         if self.last.level_text.as_deref() != Some(lvl_text.as_str()) {
             self.set_text_field(player, "p1.levelClassMod.level", &lvl_text)?;
@@ -5560,18 +5596,33 @@ impl Bl2HudDriver {
             }
             _ => {}
         }
-        let level_up_count_advanced = match self.last.level_up_count {
-            None => {
+        // First state establishes `level_up_count` baseline cleanly (never fires spurious LEVEL UP!
+        // on driver attach / save load with non-zero count). While `health_bootup_in_flight`, hold
+        // `self.last.level_up_count` steady so any real level-up during `p1.init` is deferred and
+        // fires cleanly on the tick bootup completes rather than being swallowed!
+        let level_up_count_advanced = if health_bootup_in_flight {
+            if self.last.level_up_count.is_none() {
                 self.last.level_up_count = Some(state.level_up_count);
-                state.level_up_count > 0
             }
-            Some(prev) if state.level_up_count > prev => {
-                self.last.level_up_count = Some(state.level_up_count);
-                true
+            false
+        } else {
+            match self.last.level_up_count {
+                None => {
+                    self.last.level_up_count = Some(state.level_up_count);
+                    false
+                }
+                Some(prev) if state.level_up_count > prev => {
+                    self.last.level_up_count = Some(state.level_up_count);
+                    true
+                }
+                Some(prev) if state.level_up_count < prev => {
+                    self.last.level_up_count = Some(state.level_up_count);
+                    false
+                }
+                Some(_) => false,
             }
-            Some(_) => false,
         };
-        if (level_up_count_advanced || (level_increased && state.hud_booted))
+        if (level_up_count_advanced || (xp_wrap_level_up && state.hud_booted))
             && !health_bootup_in_flight
         {
             if self.p1_keys.contains("levelup") {
@@ -8915,7 +8966,12 @@ impl Bl2HudDriver {
         let (Some(clip_path), Some(playing)) = (self.bootup_clip_path(), self.active_bootup_playing) else {
             return Ok(());
         };
-        let timed_out = self.active_bootup_elapsed_sec >= playing.module.duration_sec();
+        let timeout_sec = if self.use_scaled_health_bootup {
+            playing.module.scaled_duration_sec()
+        } else {
+            playing.module.duration_sec()
+        };
+        let timed_out = self.active_bootup_elapsed_sec >= timeout_sec;
         let current_init_frame = if clip_path == "p1.init"
             && (self.active_bootup_elapsed_sec >= 0.5 || self.bootup_subclip_scan_due)
         {
@@ -18896,7 +18952,8 @@ mod w2_killskill_badges_toasts_tests {
 
     #[test]
     fn health_bootup_24fps_survives_early_inactive_no_frame0_flash_and_resets_on_unboot() {
-        assert_eq!(HudBootupModule::Health.duration_sec(), 12.39);
+        assert_eq!(HudBootupModule::Health.duration_sec(), 15.35);
+        assert_eq!(HudBootupModule::Health.scaled_duration_sec(), 12.39);
         assert_eq!(HudBootupModule::Weapon.duration_sec(), 4.8);
         assert_eq!(HudBootupModule::Grenade.duration_sec(), 5.3);
         assert_eq!(HudBootupModule::Skills.duration_sec(), 4.7);
@@ -18949,12 +19006,12 @@ mod w2_killskill_badges_toasts_tests {
         // while `hud_booted` stays `true`. `p1.init` MUST stay playing and MUST NOT force minimap visible!
         state.hud_bootup = None;
         state.show_minimap = false;
-        assert!(driver.sync_after_advance(&mut player, &state, 9.0).unwrap());
+        assert!(driver.sync_after_advance(&mut player, &state, 12.5).unwrap());
         state.show_minimap = true;
-        assert!(driver.sync_after_advance(&mut player, &state, 2.5).unwrap());
+        assert!(driver.sync_after_advance(&mut player, &state, 2.0).unwrap());
         assert!(
             driver.is_health_bootup_playing(),
-            "Health bootup must survive mid-bootup through 11.5 s toward 12.39 s Act 2 end"
+            "unscaled 24 fps Health bootup must survive past 14.5 s toward 15.35 s ceiling"
         );
         assert_eq!(
             player.get_variable(handle, "p1.init._visible").unwrap(),
@@ -18968,7 +19025,7 @@ mod w2_killskill_badges_toasts_tests {
             "sync_state must not force minimap._visible = true while Health bootup is playing"
         );
 
-        // Crossing 12.39 s (+1.2 s -> 12.7 s): `p1.init` completes and restores all HUD modules cleanly.
+        // Crossing 15.35 s (+1.2 s -> 15.7 s): `p1.init` completes and restores all HUD modules cleanly.
         assert!(driver.sync_after_advance(&mut player, &state, 1.2).unwrap());
         assert!(!driver.is_hud_bootup_playing());
         assert!(!driver.is_health_bootup_playing());
@@ -21624,7 +21681,9 @@ mod w2_killskill_badges_toasts_tests {
         ));
         assert!(driver.tick(&mut player, &state, 1.0 / 24.0).unwrap());
 
-        // Start Health bootup: effective SWF rate scales by 1.25x (30/24 fps) and tracker stays locked.
+        // Opt into 30 fps rate-scaled Health bootup: effective SWF rate scales by 1.25x (30/24 fps)
+        // and finishes at 12.39 s aligned with Act 2 end (27.19 s).
+        driver.set_use_scaled_health_bootup(true);
         state.hud_booted = true;
         state.hud_bootup = Some(HudBootupHudState::for_module(HudBootupModule::Health, 1));
         assert!(driver.sync_after_advance(&mut player, &state, 1.0 / 24.0).unwrap());
@@ -21632,8 +21691,14 @@ mod w2_killskill_badges_toasts_tests {
         assert!(!driver.is_mission_tracker_unlocked());
         assert!((driver.effective_swf_advance_dt(1.0) - HUD_BOOTUP_HEALTH_SWF_RATE_SCALE).abs() < 1e-5);
 
-        // Complete at 12.40 s (aligned with Act 2 end 27.19 s): mission_tracker_unlocked flips immediately!
-        assert!(driver.sync_after_advance(&mut player, &state, 12.40).unwrap());
+        // A real level-up occurring during Health bootup must be DEFERRED (not swallowed!) and
+        // fire cleanly on the exact completion tick.
+        state.record_level_up(2);
+        assert!(driver.sync_after_advance(&mut player, &state, 0.5).unwrap());
+        assert_eq!(driver.level_up_triggers_fired(), 0);
+
+        // Complete at +12.0 s (>= 12.39 s): mission_tracker_unlocked flips AND deferred LEVEL UP! fires!
+        assert!(driver.sync_after_advance(&mut player, &state, 12.0).unwrap());
         assert!(!driver.is_health_bootup_playing());
         assert!(
             driver.is_mission_tracker_unlocked(),
@@ -21643,17 +21708,36 @@ mod w2_killskill_badges_toasts_tests {
             player.get_variable(handle, "p1.MissionNotifications._visible").unwrap(),
             AsValue::Bool(true)
         );
-
-        // Increment level_up_count -> triggers p1.levelup "go" native SWF banner & transient window!
-        assert_eq!(driver.level_up_triggers_fired(), 0);
-        state.record_level_up(2);
-        assert!(driver.sync_after_advance(&mut player, &state, 1.0 / 30.0).unwrap());
-        assert_eq!(driver.level_up_triggers_fired(), 1);
+        assert_eq!(
+            driver.level_up_triggers_fired(),
+            1,
+            "level-up recorded during Health bootup must fire on bootup completion instead of being swallowed"
+        );
         assert!(driver.has_active_transient_animation());
 
-        // Increasing state.level alone (even when caller left level_up_count unchanged) ALSO triggers p1.levelup!
+        // Authentic XP wrap-around single-level advance (2 -> 3 with xp_fraction dropping 0.9 -> 0.1)
+        // triggers LEVEL UP!, whereas a save-load level jump (3 -> 25) does NOT fire a spurious banner!
+        state.xp_fraction = 0.9;
+        assert!(driver.sync_after_advance(&mut player, &state, 1.0 / 30.0).unwrap());
         state.level = 3;
+        state.xp_fraction = 0.1;
         assert!(driver.sync_after_advance(&mut player, &state, 1.0 / 30.0).unwrap());
         assert_eq!(driver.level_up_triggers_fired(), 2);
+
+        state.level = 25;
+        state.xp_fraction = 0.0;
+        assert!(driver.sync_after_advance(&mut player, &state, 1.0 / 30.0).unwrap());
+        assert_eq!(
+            driver.level_up_triggers_fired(),
+            2,
+            "save-load level jump (3 -> 25) must NOT trigger spurious LEVEL UP!"
+        );
+
+        // Attaching a fresh Bl2HudDriver with an already non-zero level_up_count captures baseline
+        // on Frame 0 and NEVER fires a spurious LEVEL UP!.
+        let mut fresh_driver = Bl2HudDriver::new(handle);
+        fresh_driver.set_apply_3d_turn(false);
+        assert!(fresh_driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
+        assert_eq!(fresh_driver.level_up_triggers_fired(), 0);
     }
 }

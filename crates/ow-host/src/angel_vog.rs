@@ -502,6 +502,9 @@ impl AngelVogState {
         self.active_emote = clean_emote;
         self.active_movie = resolved_movie;
         self.desired_visible = true;
+        self.voice_rms = 0.0;
+        self.flipbook_phase = 0.0;
+        self.rms_driven = false;
         self.try_start_active_movie_stream();
     }
 
@@ -613,8 +616,10 @@ impl AngelVogState {
         self.voice_rms = (self.voice_rms + (target_rms - self.voice_rms) * alpha).clamp(0.0, 1.0);
         // Gentle idle head motion (~1.2 frames/s) accelerating expressively up to ~8.5 frames/s
         // during active speech syllables so Angel visibly speaks on Bink 2 fallback installs.
+        // Wrap at LCM(1..=16) = 720,720.0 (exact in f32) so any flipbook strip length 1..=16
+        // wraps seamlessly without phase jumps.
         let rate_fps = 1.2 + 7.3 * self.voice_rms;
-        self.flipbook_phase = (self.flipbook_phase + step * rate_fps).rem_euclid(6000.0);
+        self.flipbook_phase = (self.flipbook_phase + step * rate_fps).rem_euclid(720_720.0);
         self.rms_driven = true;
     }
 
@@ -634,10 +639,13 @@ impl AngelVogState {
         let Some(expected_rgb) = pixels.checked_mul(3) else {
             return false;
         };
+        let Some(expected_rgba) = pixels.checked_mul(4) else {
+            return false;
+        };
         if rgb.len() != expected_rgb {
             return false;
         }
-        let mut rgba = Vec::with_capacity(pixels * 4);
+        let mut rgba = Vec::with_capacity(expected_rgba);
         for px in rgb.chunks_exact(3) {
             rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
         }

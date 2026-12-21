@@ -1616,25 +1616,15 @@ pub fn spawn_story_cast_loader(
     let spawned = std::thread::Builder::new()
         .name("ow-story-cast".into())
         .spawn(move || {
-            let mut rest_start = 0usize;
-            if ordered.first() == Some(&StoryActorArchetype::Claptrap) {
-                let ct_map = load_story_cast_for_map(
-                    &cooked_dir,
-                    &map_stem,
-                    &[StoryActorArchetype::Claptrap],
-                );
-                for (arch, asset) in ct_map {
-                    if tx.send(StoryCastStreamMsg::Loaded(arch, asset)).is_err() {
-                        return;
-                    }
-                }
-                rest_start = 1;
-            }
-            if rest_start < ordered.len() {
-                let loaded =
-                    load_story_cast_for_map(&cooked_dir, &map_stem, &ordered[rest_start..]);
-                for (arch, asset) in loaded {
-                    if tx.send(StoryCastStreamMsg::Loaded(arch, asset)).is_err() {
+            // Stream each archetype individually in priority order (Claptrap FIRST!) so each
+            // decoded character becomes drawable immediately without blocking behind the rest.
+            for arch in ordered {
+                let single = load_story_cast_for_map(&cooked_dir, &map_stem, &[arch]);
+                for (loaded_arch, asset) in single {
+                    if tx
+                        .send(StoryCastStreamMsg::Loaded(loaded_arch, asset))
+                        .is_err()
+                    {
                         return;
                     }
                 }
@@ -3660,28 +3650,34 @@ impl StoryActorLayer {
         }
     }
 
-    /// Sets full per-actor pose/clock/prop overrides for `actor_id`.
+    /// Sets full per-actor pose/clock/prop overrides for `actor_id` (sanitizing non-finite fields).
     pub fn set_actor_pose_override(
         &mut self,
         actor_id: impl Into<String>,
-        override_: StoryActorPoseOverride,
+        mut override_: StoryActorPoseOverride,
     ) {
-        let id = actor_id.into();
-        if let Some(prop) = override_.held_prop {
-            self.held_prop_overrides.insert(id.clone(), prop);
+        override_.anim_time_override = override_
+            .anim_time_override
+            .filter(|t| t.is_finite() && *t >= 0.0);
+        if !override_.pitch_deg.is_finite() {
+            override_.pitch_deg = 0.0;
         }
-        self.pose_overrides.insert(id, override_);
+        if !override_.roll_deg.is_finite() {
+            override_.roll_deg = 0.0;
+        }
+        self.pose_overrides.insert(actor_id.into(), override_);
     }
 
     /// Sets an explicit monotonic animation time override (seconds) for `actor_id` so combat
     /// `Death` collapse / `HitReact` / `Run` / `Idle` progress smoothly instead of freezing at `0.0`.
+    /// Non-finite or negative times are sanitized to `None`.
     pub fn set_actor_anim_time_override(
         &mut self,
         actor_id: impl Into<String>,
         anim_time_sec: Option<f32>,
     ) {
         let entry = self.pose_overrides.entry(actor_id.into()).or_default();
-        entry.anim_time_override = anim_time_sec;
+        entry.anim_time_override = anim_time_sec.filter(|t| t.is_finite() && *t >= 0.0);
     }
 
     /// Sets explicit world-space `pitch_deg` and `roll_deg` for `actor_id`.
@@ -3709,6 +3705,11 @@ impl StoryActorLayer {
     /// Clears all per-actor pose overrides for `actor_id`.
     pub fn clear_actor_pose_override(&mut self, actor_id: &str) {
         self.pose_overrides.remove(actor_id);
+    }
+
+    /// Returns the active [`StoryActorPoseOverride`] for `actor_id`, if set.
+    pub fn actor_pose_override(&self, actor_id: &str) -> Option<StoryActorPoseOverride> {
+        self.pose_overrides.get(actor_id).copied()
     }
 
     /// Returns the number of mid-cutscene Claptrap GPU pool rebuilds performed (`0` when pre-warmed).
@@ -4164,11 +4165,13 @@ impl StoryActorLayer {
 
             // Pre-warm BOTH normal and eye-damaged Claptrap GPU pools on first upload so the
             // `8.20 s` Eye-Rip `ToggleEyeOff` beat swaps pools in O(1) with ZERO GPU rebuild hitch!
+            // Always grow pools safely via `while` + `.get_mut(slot_idx)` (zero unchecked indexing),
+            // and never skip drawing normal Claptrap if pre-warming the blind pool fails.
             let use_blind_pool =
                 inst.archetype == StoryActorArchetype::Claptrap && claptrap_eye_hidden;
             let slot: &mut SkinnedMesh = if inst.archetype == StoryActorArchetype::Claptrap {
                 let normal_pool = self.pools.entry(StoryActorArchetype::Claptrap).or_default();
-                if normal_pool.len() <= slot_idx {
+                while normal_pool.len() <= slot_idx {
                     match template.build_skinned_slot_with_claptrap_eye(
                         device,
                         queue,
@@ -4176,10 +4179,10 @@ impl StoryActorLayer {
                         false,
                     ) {
                         Ok(slot) => normal_pool.push(slot),
-                        Err(_) => continue,
+                        Err(_) => break,
                     }
                 }
-                if self.claptrap_blind_pools.len() <= slot_idx {
+                while self.claptrap_blind_pools.len() <= slot_idx {
                     match template.build_skinned_slot_with_claptrap_eye(
                         device,
                         queue,
@@ -4187,17 +4190,21 @@ impl StoryActorLayer {
                         true,
                     ) {
                         Ok(slot) => self.claptrap_blind_pools.push(slot),
-                        Err(_) => continue,
+                        Err(_) => break,
                     }
                 }
-                if use_blind_pool {
-                    &mut self.claptrap_blind_pools[slot_idx]
+                let chosen = if use_blind_pool {
+                    self.claptrap_blind_pools.get_mut(slot_idx)
                 } else {
-                    &mut normal_pool[slot_idx]
-                }
+                    normal_pool.get_mut(slot_idx)
+                };
+                let Some(slot) = chosen else {
+                    continue;
+                };
+                slot
             } else {
                 let pool = self.pools.entry(inst.archetype).or_default();
-                if pool.len() <= slot_idx {
+                while pool.len() <= slot_idx {
                     match template.build_skinned_slot_with_claptrap_eye(
                         device,
                         queue,
@@ -4205,10 +4212,13 @@ impl StoryActorLayer {
                         false,
                     ) {
                         Ok(slot) => pool.push(slot),
-                        Err(_) => continue,
+                        Err(_) => break,
                     }
                 }
-                &mut pool[slot_idx]
+                let Some(slot) = pool.get_mut(slot_idx) else {
+                    continue;
+                };
+                slot
             };
 
             if slot.skin(queue, encoder, palette, &world_mat).is_err() {
@@ -4266,10 +4276,9 @@ impl StoryActorLayer {
                             || (i.anim_role == StoryAnimRole::EyeRipVictim
                                 && i.anim_time_sec >= KD_EYE_RIP_HOLD_START_SEC))
                 });
-            let desired_prop = self
-                .held_prop_overrides
-                .get(&inst.id)
-                .copied()
+            let desired_prop = pose_override
+                .and_then(|o| o.held_prop)
+                .or_else(|| self.held_prop_overrides.get(&inst.id).copied())
                 .unwrap_or_else(|| infer_story_actor_held_prop(inst, any_claptrap_blind));
             if desired_prop != StoryHeldPropKind::None
                 && let Some(prop_tpl) = template.held_prop(desired_prop)

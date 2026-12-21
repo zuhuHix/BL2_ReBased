@@ -214,13 +214,13 @@ fn make_cooked_eye_rip_matinee_fixture(
             group_name: "Claptrap".to_string(),
             move_track: MoveTrack {
                 position: Curve {
-                    keys: vec![vec_key(0.0, stage_pos), vec_key(12.0, final_ct_pos)],
+                    keys: vec![vec_key(0.0, stage_pos), vec_key(10.5, final_ct_pos)],
                     broken: false,
                 },
                 euler: Curve {
                     keys: vec![
                         vec_key(0.0, [6.0, -12.0, 45.0]),
-                        vec_key(12.0, [0.0, 0.0, 90.0]),
+                        vec_key(10.5, [0.0, 0.0, 90.0]),
                     ],
                     broken: false,
                 },
@@ -752,11 +752,13 @@ fn p2_a10_p0_b1_p1_b6_story_actors_streaming_combat_roles_pitch_roll_and_clamp()
 
 #[test]
 fn p1_a7_p1_c9_hud_bootup_alignment_and_level_up_state_contract() {
-    // Act 2 handover (14.80 s) + Health bootup duration (12.39 s) aligns with Act 2 end (~27.19 s).
-    let total_end = OPENING_ACT2_ECHO_HANDOVER_SEC + HudBootupModule::Health.duration_sec();
+    // Default unscaled 24 fps duration stays safe at 15.35 s so live main never clips F368 early;
+    // opt-in 30 fps scaled duration (12.39 s) aligns with Act 2 end (14.80 + 12.39 = 27.19 s).
+    assert!((HudBootupModule::Health.duration_sec() - 15.35).abs() < 1e-4);
+    let total_end = OPENING_ACT2_ECHO_HANDOVER_SEC + HudBootupModule::Health.scaled_duration_sec();
     assert!(
         (total_end - OPENING_ACT2_DURATION_SEC).abs() <= 0.05,
-        "p1.init Health must align with Act 2 end ({OPENING_ACT2_DURATION_SEC}s), got {total_end}s"
+        "scaled p1.init Health must align with Act 2 end ({OPENING_ACT2_DURATION_SEC}s), got {total_end}s"
     );
     assert!((HUD_BOOTUP_HEALTH_SWF_RATE_SCALE - 1.25).abs() < 1e-5);
     assert!(OPENING_ACT1_DURATION_SEC > 30.0);
@@ -939,4 +941,187 @@ fn p1_a6_angel_vog_movie_voice_rms_flipbook_and_rgb_bridge() {
 
     // Invalid RGB lengths are rejected cleanly.
     assert!(!speaking.push_rgb_video_frame(2, 2, &[0u8; 5]));
+
+    // Starting a new call via begin_call resets voice_rms & flipbook_phase cleanly.
+    speaking.begin_call(VogCaller::Lilith, None);
+    assert_eq!(speaking.voice_rms(), 0.0);
+}
+
+#[test]
+fn review_regressions_short_id_vo_eye_rip_slomo_dup_pose_obstacle_wall_and_overrides() {
+    let origin = [0.0f32, 0.0, 0.0];
+    let mut doors = DoorsState::empty();
+
+    // Finding 1: Wwise ShortId <-> EventName VO correlation (both canonical FNV-1 & custom pair).
+    let mut vo_ctrl = EarlyCampaignController::for_map(
+        "Glacial_P",
+        origin,
+        CampaignSaveState::new_game_opening(),
+        LevelTravelPortalSet::empty(),
+    );
+    vo_ctrl.set_kismet_live_authority(true);
+    let dig_short_id = ow_assets::wwise::fnv1_32("Play_VO_Ep2_Pt1_01a_live_Claptrap");
+    assert!(vo_ctrl.mark_live_kismet_vo_short_id_fired(dig_short_id));
+    assert!(
+        vo_ctrl.was_live_kismet_vo_fired(VO_EP1_INTRO_DIG),
+        "ShortId mark must correlate with VO_EP1_INTRO_DIG event name"
+    );
+    assert!(vo_ctrl.is_vo_already_fired(VO_EP1_INTRO_DIG));
+    assert!(
+        !vo_ctrl.mark_live_kismet_vo_fired(VO_EP1_INTRO_DIG),
+        "marking VO_EP1_INTRO_DIG again by name after ShortId must return false"
+    );
+    // Custom pair mapping correlates in both directions.
+    assert!(vo_ctrl.mark_live_kismet_vo_pair(
+        Some(0x1234_5678),
+        Some("Ak_Play_VO_Ep2_Pt1_02_live_Claptrap"),
+    ));
+    assert!(vo_ctrl.was_live_kismet_vo_fired("Ak_Play_VO_Ep2_Pt1_02_live_Claptrap"));
+    assert!(vo_ctrl.was_live_kismet_vo_fired("id:305419896"));
+    assert!(!vo_ctrl.mark_live_kismet_vo_short_id_fired(0x1234_5678));
+
+    // Finding 2 & 3: Cooked Eye-Rip with empty AkEvents, no HideRotatingFan, heavy 0.15x slomo,
+    // and re-show visibility key after 10.5 s!
+    let stage_pos = [650.0, 120.0, 0.0];
+    let mut empty_ak_matinee =
+        make_cooked_eye_rip_matinee_fixture(stage_pos, EYE_RIP_CLAPTRAP_FINAL_POS_UU, false);
+    empty_ak_matinee.claptrap.ak_events.clear();
+    empty_ak_matinee.bullymong.ak_events.clear();
+    empty_ak_matinee.events.keys.retain(|k| !k.event_name.eq_ignore_ascii_case("HideRotatingFan"));
+    // Heavy 0.15x slomo from t=0..7.5 so wall_elapsed_sec > 9.0 s while elapsed_sec < 8.20 s!
+    empty_ak_matinee.slomo.curve.keys = vec![
+        FloatKey {
+            time: 0.0,
+            value: 0.15,
+            arrive: 0.0,
+            leave: 0.0,
+            mode: Mode::Constant,
+        },
+        FloatKey {
+            time: 7.5,
+            value: 1.0,
+            arrive: 0.0,
+            leave: 0.0,
+            mode: Mode::Constant,
+        },
+    ];
+    // Add an adversarial VisibilityAction::Show at 11.0 s to verify NO duplicate "claptrap" pose!
+    if let Some(ref mut vis) = empty_ak_matinee.claptrap.visibility_track {
+        vis.keys.push(VisibilityKey {
+            time: 11.0,
+            action: VisibilityAction::Show,
+            active_condition: VisibilityCondition::Always,
+        });
+    }
+    let mut er_ctrl = EarlyCampaignController::for_map(
+        "Glacial_P",
+        origin,
+        CampaignSaveState::new_game_opening(),
+        LevelTravelPortalSet::empty(),
+    )
+    .with_cooked_eye_rip_matinee(empty_ak_matinee);
+    er_ctrl.skip_opening_cinematic();
+    for _ in 0..80 {
+        let ct = er_ctrl.actor_position("claptrap").unwrap();
+        let _ = er_ctrl.step(0.1, ct, 0.0, &mut doors);
+        if er_ctrl.active_eye_rip_cutscene().is_some() {
+            break;
+        }
+    }
+    assert!(
+        !er_ctrl.has_cooked_eye_rip_audio_authority(),
+        "cooked Matinee with zero AkEvents must NOT claim cooked_audio_authority"
+    );
+    let mut saw_blind_vo = false;
+    for _ in 0..700 {
+        let out = er_ctrl.step(0.1, stage_pos, 0.0, &mut doors);
+        let ct_pose_count = out.actors.iter().filter(|a| a.id == "claptrap").count();
+        assert!(
+            ct_pose_count <= 1,
+            "must never emit duplicate claptrap poses on the same frame (got {ct_pose_count})"
+        );
+        assert!(
+            !out.hide_rotating_fan,
+            "cooked Matinee without HideRotatingFan event must NOT fabricate hide_rotating_fan at 1.50 s"
+        );
+        if out
+            .dialog_requests
+            .iter()
+            .any(|d| d.event_name.as_deref() == Some("Ak_Play_VO_Ep2_Pt1_16_live_Claptrap"))
+        {
+            saw_blind_vo = true;
+            let cs = er_ctrl.active_eye_rip_cutscene();
+            assert!(
+                cs.is_none_or(|c| c.eye_toggled_off && c.elapsed_sec >= 8.20),
+                "VO_EP1_EYE_RIP_BLIND must NEVER fire before ToggleEyeOff under 0.15x slomo"
+            );
+        }
+        if er_ctrl.active_eye_rip_cutscene().is_none() {
+            break;
+        }
+    }
+    assert!(saw_blind_vo, "fallback VO_EP1_EYE_RIP_BLIND must still fire after ToggleEyeOff");
+
+    // Empty MoveTrack handoff falls back safely to EYE_RIP_CLAPTRAP_FINAL_POS_UU.
+    let mut empty_move = make_cooked_eye_rip_matinee_fixture(stage_pos, [1.0, 2.0, 3.0], false);
+    empty_move.claptrap.move_track.position.keys.clear();
+    assert_eq!(empty_move.claptrap_handoff_pose_at(10.5).0, EYE_RIP_CLAPTRAP_FINAL_POS_UU);
+
+    // Finding 4: Impassable obstacle must NOT trigger waypoint arrival or teleport through wall;
+    // NaN inputs return cleanly; 10,000 uu chords subdivide cleanly up to 64 segments.
+    let (nan_pos, _) = steer_escort_step_with_obstacle_avoidance(
+        [10.0, 20.0, 30.0],
+        [f32::NAN, 0.0, 0.0],
+        1.0,
+        |_, _| panic!("non-finite input must short-circuit before calling obstacle probe"),
+    );
+    assert_eq!(nan_pos, [10.0, 20.0, 30.0]);
+    let big_sub = subdivide_escort_waypoints([0.0, 0.0, 0.0], &[[10_000.0, 0.0, 0.0]], 350.0);
+    assert!(big_sub.len() >= 28 && big_sub.len() <= 64);
+
+    let mut obs_ctrl = EarlyCampaignController::for_map(
+        "Glacial_P",
+        origin,
+        CampaignSaveState::new_game_opening(),
+        LevelTravelPortalSet::empty(),
+    );
+    obs_ctrl.skip_opening_cinematic();
+    let start_pos = obs_ctrl.actor_position("claptrap").unwrap();
+    for _ in 0..10 {
+        let _ = obs_ctrl.step_with_obstacle_probe(0.5, origin, 0.0, &mut doors, |_, _| true);
+    }
+    let blocked_pos = obs_ctrl.actor_position("claptrap").unwrap();
+    assert_eq!(
+        blocked_pos, start_pos,
+        "completely blocked obstacle must hold Claptrap in place and never teleport to waypoint"
+    );
+
+    // Finding 5: StoryActorLayer pose override sanitizes NaN anim_time_override & clears cleanly.
+    let mut layer = StoryActorLayer::new();
+    layer.set_actor_anim_time_override("boss_kd", Some(f32::NAN));
+    assert_eq!(
+        layer.actor_pose_override("boss_kd").and_then(|o| o.anim_time_override),
+        None
+    );
+    layer.set_actor_anim_time_override("boss_kd", Some(-2.0));
+    assert_eq!(
+        layer.actor_pose_override("boss_kd").and_then(|o| o.anim_time_override),
+        None
+    );
+    layer.set_actor_pose_override(
+        "boss_kd",
+        ow_host::story_actors::StoryActorPoseOverride {
+            anim_time_override: Some(1.5),
+            pitch_deg: f32::INFINITY,
+            roll_deg: -5.0,
+            combat_role: Some(StoryCombatAnimRole::Leap),
+            held_prop: Some(StoryHeldPropKind::ClaptrapEye),
+        },
+    );
+    let ov = layer.actor_pose_override("boss_kd").unwrap();
+    assert_eq!(ov.anim_time_override, Some(1.5));
+    assert_eq!(ov.pitch_deg, 0.0);
+    assert_eq!(ov.held_prop, Some(StoryHeldPropKind::ClaptrapEye));
+    layer.clear_actor_pose_override("boss_kd");
+    assert!(layer.actor_pose_override("boss_kd").is_none());
 }
