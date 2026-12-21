@@ -6036,26 +6036,6 @@ impl WorldEncounterDirector {
 
         let total_damage = shield_damage + health_damage;
         let killed = enemy.hp <= 0.0;
-        if !killed
-            && enemy.archetype == WorldEnemyKind::BossKnuckleDragger
-            && !enemy.enraged
-            && enemy.max_hp > 0.0
-            && enemy.hp < enemy.max_hp * 0.5
-        {
-            enemy.enraged = true;
-            enemy.injured_crawl = false;
-            let pos = [
-                enemy.location[0] as f32,
-                enemy.location[1] as f32,
-                enemy.location[2] as f32,
-            ];
-            self.pending_sfx_events.push(crate::early_campaign::StoryWorldSfxEvent {
-                event_name: "Ak_Play_Mon_BMong_Vox_Roar",
-                position_uu: pos,
-                gain: 0.96,
-                max_distance_uu: 4_000.0,
-            });
-        }
         let hp_frac_after = enemy.health_fraction();
         let mut loot = None;
         if killed {
@@ -6133,13 +6113,15 @@ impl WorldEncounterDirector {
             if enemy.fired_behavior_events.len() < 64 {
                 enemy.fired_behavior_events.extend(dmg_hooks);
             }
-            // Knuckle Dragger `< 50%` HP enrage: speed boost, faster attack cadence, and roar SFX!
+            // Knuckle Dragger `< 50%` HP enrage: speed boost, faster attack cadence, exempt from
+            // `injured_crawl`, and roar SFX (single unified path).
             if (enemy.archetype == WorldEnemyKind::BossKnuckleDragger
                 || enemy.boss_id.as_deref() == Some("knuckle_dragger"))
                 && !enemy.enraged
                 && hp_frac_after < 0.50
             {
                 enemy.enraged = true;
+                enemy.injured_crawl = false;
                 let pos = [enemy.location[0] as f32, enemy.location[1] as f32, enemy.location[2] as f32];
                 self.pending_sfx_events.push(crate::early_campaign::StoryWorldSfxEvent {
                     event_name: "Ak_Play_Mon_BMong_Vox_Roar",

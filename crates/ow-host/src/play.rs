@@ -1671,6 +1671,9 @@ pub struct PlayWorld {
     /// Optional full [`crate::movement::level::LevelCollision`] holding dynamic blocking volumes,
     /// per-source labels, and dynamic door/InterpActor rigid collision transforms (Wave G2-1; **UNVERIFIED**).
     level_collision: Option<crate::movement::level::LevelCollision>,
+    /// Last quantized `(progress, collision_enabled)` at which each dynamic door triggered a full
+    /// `self.world = lc.with_applied_source_transforms()` BVH rebuild (avoids 60 Hz full-map BVH stalls).
+    last_door_bvh_state: DetMap<ExportKey, (f32, bool)>,
     /// Optional per-source mesh/material labels (`Brush::source -> label`) for dynamic `FootstepSurface`
     /// classification from `Mover::ground_source()` (Wave G2-1; **UNVERIFIED**).
     collision_source_labels: DetMap<u32, String>,
@@ -2293,6 +2296,7 @@ impl PlayWorld {
             recent_kismet_ai_cmds: std::collections::VecDeque::new(),
             recent_kismet_mission_cmds: std::collections::VecDeque::new(),
             level_collision: None,
+            last_door_bvh_state: DetMap::new(),
             collision_source_labels: DetMap::new(),
             opening_white_fade_seeded: false,
             level_up_count: 0,
@@ -2300,6 +2304,20 @@ impl PlayWorld {
             last_generic_mission_log_view: None,
             last_weather_exposure: 1.0,
             last_footstep_surface: crate::audio::FootstepSurface::Concrete,
+        }
+    }
+
+    /// Authoritatively toggles a collision source across BOTH `self.world` and `self.level_collision`
+    /// (plus `self.pending_collision_toggles` on transitions) so a later dynamic door BVH rebuild
+    /// (`lc.with_applied_source_transforms()`) can never silently re-enable a disabled source.
+    fn set_collision_source_enabled(&mut self, source: u32, enabled: bool) {
+        let prev = self.world.is_source_enabled(source);
+        self.world.set_source_enabled(source, enabled);
+        if let Some(lc) = self.level_collision.as_mut() {
+            lc.set_source_enabled(source, enabled);
+        }
+        if prev != enabled {
+            self.pending_collision_toggles.push((source, enabled));
         }
     }
 
@@ -2371,11 +2389,7 @@ impl PlayWorld {
                 })
                 .collect();
             for src in matched {
-                let prev = self.world.is_source_enabled(src);
-                self.world.set_source_enabled(src, toggle.enabled);
-                if prev != toggle.enabled {
-                    self.pending_collision_toggles.push((src, toggle.enabled));
-                }
+                self.set_collision_source_enabled(src, toggle.enabled);
                 applied += 1;
             }
         }
@@ -2713,8 +2727,10 @@ impl PlayWorld {
                 .to_ascii_uppercase()
                 .contains("BLINDSIDED")
             {
-                let blindsided_reward = (200, 65);
-                blindsided_reward
+                (
+                    crate::early_campaign::BLINDSIDED_REWARD_XP,
+                    crate::early_campaign::BLINDSIDED_REWARD_CASH,
+                )
             } else {
                 let default_reward = (150, 50);
                 default_reward
@@ -4470,8 +4486,8 @@ impl PlayWorld {
                 summary: "Return Claptrap's eye to him.".to_string(),
                 description: "Hand Claptrap his recovered eye so he can open the barge gate to Southern Shelf.".to_string(),
                 turn_in_giver: "Claptrap".to_string(),
-                xp_reward: 200,
-                cash_reward: 65,
+                xp_reward: crate::early_campaign::BLINDSIDED_REWARD_XP,
+                cash_reward: crate::early_campaign::BLINDSIDED_REWARD_CASH,
                 gear_reward: None,
                 is_accept_vs_turnin: false,
             };
@@ -5491,6 +5507,11 @@ impl PlayWorld {
     /// Read-only view of the interactive door controller.
     pub fn doors(&self) -> &DoorsState {
         &self.doors
+    }
+
+    /// Mutable access to the interactive door controller.
+    pub fn doors_mut(&mut self) -> &mut DoorsState {
+        &mut self.doors
     }
 
     /// Attaches interactive Sanctuary loot containers and 3D ground pickups (lane I2; UNVERIFIED host stand-in).
@@ -13988,17 +14009,34 @@ impl Simulation for PlayWorld {
                 let mut dynamic_lc_dirty = false;
                 for u in updates {
                     if let Some(source) = u.collision_source {
-                        let prev = self.world.is_source_enabled(source);
-                        self.world.set_source_enabled(source, u.collision_enabled);
-                        if prev != u.collision_enabled {
-                            self.pending_collision_toggles.push((source, u.collision_enabled));
-                        }
-                        if let Some(lc) = self.level_collision.as_mut() {
-                            lc.set_source_enabled(source, u.collision_enabled);
-                            if let Some((delta_src, delta_affine)) = self.doors.collision_delta_for_key(u.key) {
-                                if lc.set_source_transform(delta_src, delta_affine) {
-                                    dynamic_lc_dirty = true;
+                        self.set_collision_source_enabled(source, u.collision_enabled);
+                        let cur_prog = self
+                            .doors
+                            .doors()
+                            .iter()
+                            .find(|d| d.key == u.key)
+                            .map(|d| d.progress)
+                            .unwrap_or(0.0);
+                        if let Some((delta_src, delta_affine)) = self.doors.collision_delta_for_key(u.key)
+                            && let Some(lc) = self.level_collision.as_mut()
+                            && lc.set_source_transform(delta_src, delta_affine)
+                        {
+                            let should_rebuild = match self.last_door_bvh_state.get(&u.key).copied() {
+                                None => true,
+                                Some((prev_prog, prev_coll)) => {
+                                    let started = (prev_prog <= 0.001 && cur_prog > 0.001)
+                                        || (prev_prog >= 0.999 && cur_prog < 0.999);
+                                    let finished = (cur_prog <= 0.001 || cur_prog >= 0.999)
+                                        && (cur_prog - prev_prog).abs() > 1e-4;
+                                    let crossed_coll = u.collision_enabled != prev_coll;
+                                    let stepped_bucket = (cur_prog - prev_prog).abs() >= 0.20;
+                                    started || finished || crossed_coll || stepped_bucket
                                 }
+                            };
+                            if should_rebuild {
+                                self.last_door_bvh_state
+                                    .insert(u.key, (cur_prog, u.collision_enabled));
+                                dynamic_lc_dirty = true;
                             }
                         }
                     }
@@ -14104,13 +14142,10 @@ impl Simulation for PlayWorld {
                     self.last_cabinet_open_frac = cab_open;
                     let eased = f64::from(smoothstep(cab_open));
                     let coll_enabled = cab_open < 0.25;
-                    for slot in &self.cabinet_door_slots {
+                    for idx in 0..self.cabinet_door_slots.len() {
+                        let slot = self.cabinet_door_slots[idx];
                         if let Some(source) = slot.collision_source {
-                            let prev = self.world.is_source_enabled(source);
-                            self.world.set_source_enabled(source, coll_enabled);
-                            if prev != coll_enabled {
-                                self.pending_collision_toggles.push((source, coll_enabled));
-                            }
+                            self.set_collision_source_enabled(source, coll_enabled);
                         }
                         let angle = slot.open_yaw_rad * eased;
                         let (sa, ca) = (sin_f64(angle), cos_f64(angle));

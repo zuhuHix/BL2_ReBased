@@ -10,6 +10,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
+use ow_assets::localization::GameTextCatalog;
 use ow_assets::movement::collide::Shape;
 use ow_assets::movement::level::LevelCollision;
 use ow_assets::scene::ExportKey;
@@ -31,14 +32,14 @@ use ow_host::doors::{
 };
 use ow_host::down::DownPhase;
 use ow_host::early_campaign::{
-    BOSS_ID_KNUCKLE_DRAGGER, CLAPTRAP_INDOOR_FLOOR_PROBE_UP_UU,
-    CLAPTRAP_OUTDOOR_FLOOR_PROBE_UP_UU, CookedChapter1Anchors, DOOR_TAG_GLACIAL_BACK_EXIT,
-    DOOR_TAG_GLACIAL_COURTYARD_GATE, DOOR_TAG_GLACIAL_CREVASSE_CONTAINER,
-    DOOR_TAG_GLACIAL_DOGGY_DOOR, DOOR_TAG_GLACIAL_GATE, EarlyCampaignController,
-    EarlyCampaignInteractKind, FLAG_EYE_RIP_COMPLETED, FLAG_GLACIAL_EXIT_UNLOCKED,
-    FLAG_GLACIAL_GATE_UNLOCKED, FLAG_GOT_FIRST_GUN, INTERACTABLE_CLAPTRAP_EYE,
-    INTERACTABLE_CLAPTRAP_POWER_SWITCH, INTERACTABLE_PISTOL_CABINET, MISSION_BLINDSIDED,
-    MISSION_MY_FIRST_GUN, MY_FIRST_GUN_REWARD_CASH, MY_FIRST_GUN_REWARD_XP,
+    BLINDSIDED_REWARD_CASH, BLINDSIDED_REWARD_XP, BOSS_ID_KNUCKLE_DRAGGER,
+    CLAPTRAP_INDOOR_FLOOR_PROBE_UP_UU, CLAPTRAP_OUTDOOR_FLOOR_PROBE_UP_UU, CookedChapter1Anchors,
+    DOOR_TAG_GLACIAL_BACK_EXIT, DOOR_TAG_GLACIAL_COURTYARD_GATE,
+    DOOR_TAG_GLACIAL_CREVASSE_CONTAINER, DOOR_TAG_GLACIAL_DOGGY_DOOR, DOOR_TAG_GLACIAL_GATE,
+    EarlyCampaignController, EarlyCampaignInteractKind, FLAG_EYE_RIP_COMPLETED,
+    FLAG_GLACIAL_EXIT_UNLOCKED, FLAG_GLACIAL_GATE_UNLOCKED, FLAG_GOT_FIRST_GUN,
+    INTERACTABLE_CLAPTRAP_EYE, INTERACTABLE_CLAPTRAP_POWER_SWITCH, INTERACTABLE_PISTOL_CABINET,
+    MISSION_BLINDSIDED, MISSION_MY_FIRST_GUN, MY_FIRST_GUN_REWARD_CASH, MY_FIRST_GUN_REWARD_XP,
 };
 use ow_host::fast_travel_station::{
     FastTravelStationsState, LevelTravelPortal, LevelTravelPortalSet, PlacedTravelStation,
@@ -54,9 +55,10 @@ use ow_host::movement::collide::CollisionWorld;
 use ow_host::movement::geom::V3;
 use ow_host::movement::{Brush, MovementParams, Mover};
 use ow_host::pause_movie::{PauseMenuEntry, VaultHunterClass};
+use ow_host::frame::Affine;
 use ow_host::play::script::parse_play_script;
 use ow_host::play::world_sync::{GameplayStep, GameplayStepReply, GameplayStepRequest};
-use ow_host::play::{PlayStats, PlayWorld};
+use ow_host::play::{CabinetDoorSlot, PlayStats, PlayWorld};
 use ow_host::sim::{HostCommand, PlayActions, PlayInput, Simulation};
 use ow_host::weapon::WeaponStats;
 use ow_host::world::WorldFrame;
@@ -621,7 +623,13 @@ fn d4_beats_8_10_11_12_two_stage_doors_eye_pickup_celebration_and_barge_gate_por
         make_tagged_door(6, "Glacial_P.BargeGate", "windshear_exit_gate", [3050.0, 0.0, 0.0], true),
     ]);
 
-    let mut ctrl = EarlyCampaignController::for_map("Glacial_P", origin, save, portals);
+    let mut text_catalog = GameTextCatalog::default();
+    text_catalog.subtitles.insert(
+        "Ak_Play_VO_Ep2_Pt1_38_EchoX_Claptrap",
+        "Synthetic KD eye drop subtitle.",
+    );
+    let mut ctrl = EarlyCampaignController::for_map("Glacial_P", origin, save, portals)
+        .with_text_catalog(text_catalog);
     let cab_pos = ctrl
         .interactables()
         .get_by_id(INTERACTABLE_PISTOL_CABINET)
@@ -705,7 +713,11 @@ fn d4_beats_8_10_11_12_two_stage_doors_eye_pickup_celebration_and_barge_gate_por
     assert!(ctrl.active_claptrap_eye_pickup_pose().is_none());
 
     let ct_pos = ctrl.actor_position("claptrap").unwrap();
-    let _ = ctrl.interact([ct_pos[0] - 40.0, ct_pos[1], ct_pos[2]], [1.0, 0.0, 0.0], &mut doors).expect("return eye");
+    let ret_out = ctrl
+        .interact([ct_pos[0] - 40.0, ct_pos[1], ct_pos[2]], [1.0, 0.0, 0.0], &mut doors)
+        .expect("return eye");
+    assert_eq!(ret_out.xp_reward, BLINDSIDED_REWARD_XP);
+    assert_eq!(ret_out.cash_reward, BLINDSIDED_REWARD_CASH);
     assert!(!ctrl.is_claptrap_blinded(), "Beat 11 Eye Return must immediately clear claptrap_is_blind");
     assert!(ctrl.save_state().has_story_flag(FLAG_CLAPTRAP_EYE_RETURNED));
 
@@ -1134,4 +1146,113 @@ fn d6_weather_exposure_auto_pickup_ballistic_loot_footstep_surface_door_collisio
     assert_eq!(src, 1);
     assert!(delta.translation[2] > 10.0, "sliding door delta Z must move upward as door opens");
     assert!(lc.set_source_transform(src, delta), "LevelCollision::set_source_transform must update moving door");
+}
+
+#[test]
+fn d6_cabinet_disabled_collision_survives_other_door_bvh_rebuild() {
+    let cab_pos = [140.0f32, 0.0, 0.0];
+    let cab_key = ExportKey { level: 0, export: 10 };
+    let gate_key = ExportKey { level: 0, export: 20 };
+
+    let mut placement_sources = DetMap::new();
+    placement_sources.insert(cab_key, 1);
+    placement_sources.insert(gate_key, 2);
+
+    let lc = LevelCollision::from_world(
+        CollisionWorld::new(vec![
+            box_brush([-10_000.0, -10_000.0, -200.0], [10_000.0, 10_000.0, 0.0], 0),
+            // Cabinet door brush (source 1)
+            box_brush([130.0, -30.0, 0.0], [150.0, 30.0, 120.0], 1),
+            // Separate sliding door brush (source 2)
+            box_brush([500.0, -60.0, 0.0], [520.0, 60.0, 180.0], 2),
+        ]),
+        placement_sources,
+    );
+
+    let sliding_door = Door::synthetic_sliding(
+        gate_key,
+        "Glacial_Dynamic.WillowInteractiveObject_Gate_0",
+        [510.0, 0.0, 0.0],
+        [0.0, 0.0, 200.0],
+        0.6,
+        DoorLockState::Unlocked,
+        Some("other_gate".to_string()),
+        Some(2),
+    );
+    let mut doors = DoorsState::from_doors(vec![sliding_door]);
+    let _ = doors.set_open_by_tag("other_gate", false);
+
+    let cab_slot = CabinetDoorSlot {
+        key: cab_key,
+        rest_affine: Affine {
+            rows: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            translation: [f64::from(cab_pos[0]), f64::from(cab_pos[1]), f64::from(cab_pos[2])],
+        },
+        open_yaw_rad: 1.4,
+        collision_source: Some(1),
+    };
+    let anchors = CookedChapter1Anchors {
+        pistol_cabinet: Some(cab_pos),
+        ..CookedChapter1Anchors::default()
+    };
+
+    let mut sim = PlayWorld::new(
+        open_floor_world(),
+        Mover::spawn(MovementParams::maya(), [60.0, 0.0, 78.0], Rotator::new(0, 0, 0)),
+        None,
+        Rc::new(RefCell::new(PlayStats::default())),
+    )
+    .with_map_name("Glacial_P")
+    .with_level_collision(lc)
+    .with_doors(doors)
+    .with_cabinet_door_slots(vec![cab_slot])
+    .with_cooked_chapter1_anchors(anchors)
+    .with_campaign_start_profile(&CampaignStartProfile::for_map("Glacial_P"));
+
+    let mut save = sim.export_host_save(0, "Glacial_P");
+    save.campaign.mark_story_flag(FLAG_HUD_BOOTED);
+    save.campaign.mark_story_flag(FLAG_EYE_RIP_COMPLETED);
+    sim.import_host_save(&save);
+    let _ = sim.step(&[], FRAME_60).expect("init");
+    sim.early_campaign_mut().unwrap().skip_opening_cinematic();
+    let _ = sim.step(&[], FRAME_60).expect("post-skip");
+
+    assert!(sim.collision_world().is_source_enabled(1), "cabinet collision starts enabled");
+    assert!(sim.level_collision().unwrap().is_source_enabled(1));
+
+    // Step 1: open pistol cabinet -> advance until cab_open >= 0.25 disables source 1.
+    let _ = sim
+        .step(&[HostCommand::PlayActions(PlayActions::new(true, false, false))], FRAME_60)
+        .expect("open cabinet step 1");
+    for _ in 0..25 {
+        let _ = sim.step(&[], FRAME_60).expect("swing cabinet doors");
+    }
+    assert!(
+        !sim.collision_world().is_source_enabled(1),
+        "opened cabinet collision source 1 must be disabled in CollisionWorld"
+    );
+    assert!(
+        !sim.level_collision().unwrap().is_source_enabled(1),
+        "opened cabinet collision source 1 must also be disabled in LevelCollision"
+    );
+
+    // Now open and animate the OTHER door (source 2), triggering `lc.set_source_transform(2, delta)`
+    // and quantized `self.world = lc.with_applied_source_transforms()` BVH rebuilds!
+    sim.doors_mut().set_open_by_tag("other_gate", true);
+    for _ in 0..35 {
+        let _ = sim.step(&[], FRAME_60).expect("animate other gate");
+    }
+
+    assert!(
+        sim.level_collision().unwrap().source_transform(2).is_some(),
+        "other sliding door must have applied a dynamic collision transform on LevelCollision"
+    );
+    assert!(
+        !sim.collision_world().is_source_enabled(1),
+        "animating another door through lc.with_applied_source_transforms() must NEVER re-enable disabled cabinet collision source 1"
+    );
+    assert!(
+        !sim.level_collision().unwrap().is_source_enabled(1),
+        "LevelCollision must retain disabled state for cabinet collision source 1"
+    );
 }

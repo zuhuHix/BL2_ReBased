@@ -67,6 +67,10 @@ pub const MY_FIRST_GUN_REWARD_XP: u32 = 65;
 pub const MY_FIRST_GUN_REWARD_CASH: u32 = 0;
 /// Chapter 1 second mission ID (*Blindsided*, `GD_Episode02.M_Ep2_Henchman`; `UNVERIFIED` host stand-in).
 pub const MISSION_BLINDSIDED: &str = "blindsided";
+/// Unified XP reward for completing *Blindsided* (Eye Return turn-in; matches modal & grant).
+pub const BLINDSIDED_REWARD_XP: u32 = 200;
+/// Unified Cash reward for completing *Blindsided* (Eye Return turn-in; matches modal & grant).
+pub const BLINDSIDED_REWARD_CASH: u32 = 65;
 /// Chapter 2 opening mission ID (*Cleaning Up the Berg*; `UNVERIFIED` host stand-in).
 pub const MISSION_CLEANING_UP_THE_BERG: &str = "cleaning_up_the_berg";
 /// Chapter 2 main mission ID (*Best Minion Ever*; `UNVERIFIED` host stand-in).
@@ -12723,8 +12727,8 @@ impl EarlyCampaignController {
                     self.save.complete_mission(MISSION_BLINDSIDED);
                     self.save.complete_mission(MISSION_MY_FIRST_GUN);
                     self.save.mark_story_flag(FLAG_CLAPTRAP_EYE_RETURNED);
-                    xp_reward = 200;
-                    cash_reward = 65;
+                    xp_reward = BLINDSIDED_REWARD_XP;
+                    cash_reward = BLINDSIDED_REWARD_CASH;
 
                     let has_locked_barge_gate = doors
                         .door_by_tag("windshear_exit_gate")
@@ -13039,7 +13043,7 @@ impl EarlyCampaignController {
                 self.queue_dialog_with_event(
                     "Claptrap",
                     "Echo-Claptrap",
-                    "Knuckle Dragger dropped my eye! Grab it and bring it back to me!",
+                    "[UNVERIFIED] Knuckle Dragger dropped my eye! Grab it and bring it back to me!",
                     DialogDelivery { is_echo: true, priority: 92, duration_sec: 3.6 },
                     Some(VO_EP1_EYE_RECOVERED),
                 );
