@@ -10132,3 +10132,78 @@ fn phase3_delegated_boss_hp_phases_trigger_kd_enrage_boom_dismount_and_flynt_fir
     );
     assert!(fl_sim.world_encounters().unwrap().enemy(flynt_eid).unwrap().hp < hp_before_fire);
 }
+
+#[test]
+fn phase4a_standalone_play_world_keeps_kismet_live_authority_false_until_vm_runtime_attaches() {
+    let stats = Rc::new(RefCell::new(PlayStats::default()));
+    let mut sim = PlayWorld::new(world(), pawn(), None, stats).with_map_name("Glacial_P");
+    assert!(!sim.kismet_live_authority());
+    assert_eq!(sim.kismet_live_telemetry().ticks_with_live_kismet, 0);
+    let snap = sim.step(&[], FRAME_60).expect("standalone Glacial_P step");
+    assert!(!sim.kismet_live_authority());
+    assert!(
+        snap.opening_fade_from_white_alpha > 0.0,
+        "without a live VM KismetRuntime, standalone Glacial_P keeps early_campaign fade fallback"
+    );
+}
+
+#[test]
+fn phase4a_halted_gameplay_world_releases_kismet_live_authority() {
+    use crate::anim::pawns::WorldPawnSnapshot;
+    use crate::down::{DownConfig, DownConstraints, DownPhase};
+    use crate::play::world_sync::{GameplayStep, GameplayStepReply, GameplayStepRequest};
+    use crate::sim::{HudSnapshot, UiSnapshot};
+    use crate::world::{Halt, WorldFrame};
+
+    struct HaltingStep {
+        tick: u64,
+    }
+    impl GameplayStep for HaltingStep {
+        fn initial_frame(&self) -> WorldFrame {
+            WorldFrame::default()
+        }
+        fn initial_pawn_snapshots(&self) -> Vec<WorldPawnSnapshot> {
+            Vec::new()
+        }
+        fn initial_down_constraints(&self) -> DownConstraints {
+            DownConstraints::for_phase(DownPhase::Alive, &DownConfig::default(), false)
+        }
+        fn initial_hud(&self) -> HudSnapshot {
+            HudSnapshot::default()
+        }
+        fn initial_ui(&self) -> Option<UiSnapshot> {
+            None
+        }
+        fn initial_kismet_active(&self) -> bool {
+            true
+        }
+        fn step_gameplay(&mut self, _req: &GameplayStepRequest) -> GameplayStepReply {
+            self.tick += 1;
+            let mut rep = GameplayStepReply::default();
+            rep.world_frame.ticks = self.tick;
+            if self.tick >= 2 {
+                rep.world_frame.halted = Some(Halt {
+                    tick: self.tick,
+                    message: "synthetic halt".to_string(),
+                    not_yet: true,
+                    partial_writes: false,
+                });
+            }
+            rep
+        }
+    }
+
+    let stats = Rc::new(RefCell::new(PlayStats::default()));
+    let mut sim = PlayWorld::new(world(), pawn(), None, stats)
+        .with_map_name("Glacial_P")
+        .with_gameplay_world(Box::new(HaltingStep { tick: 0 }));
+
+    assert!(sim.kismet_live_authority());
+    let _snap1 = sim.step(&[], FRAME_60).expect("tick 1");
+    assert!(sim.kismet_live_authority());
+    let _snap2 = sim.step(&[], FRAME_60).expect("tick 2");
+    assert!(
+        !sim.kismet_live_authority(),
+        "halted GameplayWorld must cleanly release kismet_live_authority"
+    );
+}

@@ -235,6 +235,11 @@ pub trait GameplayStep {
     fn initial_down_constraints(&self) -> DownConstraints;
     fn initial_hud(&self) -> HudSnapshot;
     fn initial_ui(&self) -> Option<UiSnapshot>;
+    /// Returns `true` when this gameplay backend has a live, non-halted VM `KismetRuntime`
+    /// executing cooked map sequences (`Phase 4A`; **UNVERIFIED**).
+    fn initial_kismet_active(&self) -> bool {
+        false
+    }
 }
 
 /// Initial state snapshot captured right after constructing a [`GameplayWorld`].
@@ -245,6 +250,9 @@ pub struct InitialGameplayState {
     pub down_constraints: DownConstraints,
     pub hud: HudSnapshot,
     pub ui: Option<UiSnapshot>,
+    /// True when the underlying `World` has a live, non-halted `KismetRuntime` with indexed or
+    /// bring-up `GameSequences` (`Phase 4A`; **UNVERIFIED**).
+    pub kismet_active: bool,
 }
 
 /// Unified `!Send` gameplay world driving `ow_world::World` plus all Wave-1 host gameplay subsystems in
@@ -474,18 +482,42 @@ impl GameplayWorld {
         &self.gun
     }
 
+    /// Returns `true` when `self.world` is not halted and has an installed VM `KismetRuntime`
+    /// with indexed sequences/ops or registered `GameSequences` (`Phase 4A`; **UNVERIFIED**).
+    pub fn is_kismet_runtime_active(&self) -> bool {
+        if self.world_frame.halted.is_some() {
+            return false;
+        }
+        let Some(rt) = crate::world::kismet_runtime::kismet_runtime_of(&self.world.vm) else {
+            return false;
+        };
+        if let Ok(guard) = rt.try_borrow() {
+            let diag = guard.diagnostics();
+            if diag.sequences_indexed > 0 || diag.ops_indexed > 0 {
+                return true;
+            }
+        }
+        self.world
+            .vm
+            .service::<ow_world::world::GameSequences>()
+            .and_then(|s| s.try_borrow().ok().map(|g| !g.list().is_empty()))
+            .unwrap_or(false)
+    }
+
     pub fn initial_state(&mut self) -> InitialGameplayState {
         let _ = self.read_back_world_frame();
         let (_, pawn) = self.resolve_player_handles();
         let pawn_snapshots = self.collect_pawn_snapshots(pawn);
         let hud = self.build_hud_snapshot(None);
         let ui = (self.ui.player().movie_count() > 0).then(|| self.ui.snapshot());
+        let kismet_active = self.is_kismet_runtime_active();
         InitialGameplayState {
             frame: self.world_frame.clone(),
             pawn_snapshots,
             down_constraints: self.down.constraints(),
             hud,
             ui,
+            kismet_active,
         }
     }
 
@@ -1651,6 +1683,10 @@ impl GameplayStep for GameplayWorld {
             ..UiSnapshot::default()
         })
     }
+
+    fn initial_kismet_active(&self) -> bool {
+        self.is_kismet_runtime_active()
+    }
 }
 
 // ------------------------------------------------------------------------------------------------------ threaded link
@@ -1747,6 +1783,14 @@ impl GameplayStep for GameplayWorldLink {
                     partial_writes: true,
                     message: why,
                 }];
+                self.last.kismet_dialogs.clear();
+                self.last.kismet_camera_fade = None;
+                self.last.kismet_population_cmds.clear();
+                self.last.kismet_ai_cmds.clear();
+                self.last.kismet_mission_cmds.clear();
+                self.last.kismet_door_cmds.clear();
+                self.last.matinee_presentation =
+                    crate::world::matinee::MatineePresentationFrame::default();
                 self.last.clone()
             }
         }
@@ -1770,6 +1814,10 @@ impl GameplayStep for GameplayWorldLink {
 
     fn initial_ui(&self) -> Option<UiSnapshot> {
         self.initial.ui.clone()
+    }
+
+    fn initial_kismet_active(&self) -> bool {
+        self.initial.kismet_active
     }
 }
 

@@ -5432,11 +5432,6 @@ impl RockPaperGenocideState {
         self.active_element.dummy_id()
     }
 
-    /// True when `actor_id` matches the currently active stage's target dummy ID.
-    pub fn is_active_dummy_id(&self, actor_id: &str) -> bool {
-        actor_id == self.active_element.dummy_id()
-    }
-
     /// Current firing-range dummy state (`UNVERIFIED`).
     pub const fn dummy_state(&self) -> RangeDummyTrialState {
         self.dummy_state
@@ -5508,13 +5503,6 @@ impl RockPaperGenocideState {
         self.last_hint.as_deref()
     }
 
-    /// Clears any transient wrong-element or Slag-swap hint.
-    pub fn clear_hint(&mut self) {
-        if self.last_hint.take().is_some() {
-            self.bump_revision();
-        }
-    }
-
     /// Borrowed tutorial pistol descriptor for any specified stage (`Fire`, `Shock`, `Corrosive`,
     /// or `Slag`).
     pub const fn borrowed_weapon_for_stage(
@@ -5526,11 +5514,6 @@ impl RockPaperGenocideState {
     /// Currently lent borrowed tutorial pistol (`None` before accept and after final turn-in).
     pub fn active_borrowed_weapon(&self) -> Option<BorrowedMissionWeaponSpec> {
         self.borrowed_weapon.map(RockPaperGenocideElement::borrowed_weapon_spec)
-    }
-
-    /// Peeks pending borrowed-weapon grant/reclaim actions without draining them.
-    pub fn pending_borrowed_weapon_actions(&self) -> &[BorrowedWeaponAction] {
-        &self.pending_weapon_actions
     }
 
     /// Drains queued [`BorrowedWeaponAction`]s (`Grant` / `Reclaim`) emitted since the last drain
@@ -9736,6 +9719,9 @@ pub struct CampaignMissionRunner {
     missions: Vec<CampaignMissionDef>,
     active_mission_id: Option<String>,
     dialog_toasts: Vec<String>,
+    /// True while live VM-native `KismetRuntime` holds dialog authority on the active map,
+    /// suppressing redundant stand-in dialog toasts (`Phase 4A`; **UNVERIFIED**).
+    kismet_live_authority: bool,
     revision: u64,
 }
 
@@ -9752,14 +9738,6 @@ impl CampaignMissionRunner {
         Self::from_missions(default_campaign_missions())
     }
 
-    /// Creates a new runner from [`Self::new`] and immediately hydrates available
-    /// `MissionDefinition` metadata from the player's installed `CookedPCConsole` directory.
-    pub fn from_cooked(cooked: &Path) -> Self {
-        let mut runner = Self::new();
-        runner.hydrate_from_cooked(cooked);
-        runner
-    }
-
     /// Creates a data-driven runner from caller-supplied [`CampaignMissionDef`] definitions.
     pub fn from_missions(missions: Vec<CampaignMissionDef>) -> Self {
         let missions: Vec<CampaignMissionDef> = missions
@@ -9771,8 +9749,20 @@ impl CampaignMissionRunner {
             missions,
             active_mission_id,
             dialog_toasts: Vec::new(),
+            kismet_live_authority: false,
             revision: 1,
         }
+    }
+
+    /// Enables or disables live VM-native Kismet dialog authority so redundant stand-in dialog
+    /// toasts stay suppressed while real cooked Kismet drives map audio/subtitles (`Phase 4A`).
+    pub fn set_kismet_live_authority(&mut self, active: bool) {
+        self.kismet_live_authority = active;
+    }
+
+    /// Returns `true` when live VM-native Kismet owns dialog triggers (`Phase 4A`).
+    pub const fn kismet_live_authority(&self) -> bool {
+        self.kismet_live_authority
     }
 
     fn pick_initial_tracked_id(missions: &[CampaignMissionDef]) -> Option<String> {
@@ -9946,7 +9936,7 @@ impl CampaignMissionRunner {
     }
 
     fn push_dialog_toast(&mut self, toast: String) {
-        if toast.is_empty() {
+        if self.kismet_live_authority || toast.is_empty() {
             return;
         }
         if self.dialog_toasts.len() >= MAX_CAMPAIGN_DIALOG_TOASTS {
@@ -11065,15 +11055,6 @@ impl SanctuaryHubDirector {
     /// (`LIVE_PLAYER_INTERACT_DISTANCE_UU`, `WAVE_DE_REALGAME_PARITY.md` §3).
     pub fn with_live_interact_distance(mut self) -> Self {
         self.interact_distance_uu = LIVE_PLAYER_INTERACT_DISTANCE_UU;
-        self
-    }
-
-    /// Sets custom positive finite interaction distance (uu).
-    pub fn set_interact_distance_uu(&mut self, dist_uu: f64) -> &mut Self {
-        if dist_uu.is_finite() && dist_uu > 0.0 && self.interact_distance_uu != dist_uu {
-            self.interact_distance_uu = dist_uu;
-            self.bump_revision();
-        }
         self
     }
 

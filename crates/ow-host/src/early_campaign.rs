@@ -257,7 +257,7 @@ const CLAPTRAP_RUMMAGE_FX_INTERVAL_SEC: f32 = 2.8;
 /// Verified BL2 Wwise Episode 1 story VO events confirmed live in `oracle_v2/opening_vo_and_sfx_truth.json`,
 /// `Glacial_Dynamic.upk` (`Main_Sequence` `GearboxSeqAct_TriggerDialog*`), and `Ake_VO_Episode_02.int`
 /// (exact host trigger pacing for post-opening beats remains **UNVERIFIED**).
-const VO_EP1_INTRO_DIG: &str = "Ak_Play_VO_Ep2_Pt1_01a_live_Claptrap";
+pub const VO_EP1_INTRO_DIG: &str = "Ak_Play_VO_Ep2_Pt1_01a_live_Claptrap";
 const VO_EP1_INTRO_ALIVE: &str = "Ak_Play_VO_Ep2_Pt1_02_live_Claptrap";
 const VO_EP1_INTRO_ECHO: &str = "Ak_Play_VO_Ep2_Pt1_04_Live_Claptrap";
 const VO_EP1_ECHO_HANDOVER: &str = "Ak_Play_VO_Ep2_Pt1_07b_Live_Claptrap";
@@ -4717,17 +4717,6 @@ fn scan_package_for_chapter3_anchors(pkg: &Package, out: &mut Chapter3AnchorCand
     }
 }
 
-/// Scans an explicit slice of already-loaded `.upk` packages read-only for Chapter 3 landmark
-/// anchors (`VehicleSpawnStationTerminal`, `PopDef_ReissAttackers`, `MO_Ep3_OuterGateComm`) using
-/// deterministic first-sorted-path selection (lane PERF-4; **UNVERIFIED** host extraction).
-pub fn discover_cooked_chapter3_anchors_in_packages(packages: &[&Package]) -> CookedChapter3Anchors {
-    let mut candidates = Chapter3AnchorCandidates::default();
-    for pkg in packages {
-        scan_package_for_chapter3_anchors(pkg, &mut candidates);
-    }
-    candidates.finalize()
-}
-
 /// Dynamically scans the loaded [`Scene`]'s persistent and streamed level `.upk` packages
 /// read-only at runtime for Chapter 3 (`Ice_P` / Three Horns Divide) landmark anchors:
 /// - `VehicleSpawnStationTerminal` (or `WillowInteractiveObject` matching `CatchARideTerminal`) (`catch_a_ride_terminal`)
@@ -5149,74 +5138,45 @@ fn scan_package_for_sanctuary_anchors(pkg: &Package, out: &mut SanctuaryAnchorCa
         // when both exist for the same NPC.
         let ranked_key = format!("{}:{sort_key}", if is_ai_pawn { "0" } else { "1" });
 
-        if is_ai_pawn {
-            if matches_any("pawn_marcus") || matches_any("gd_marcus") {
+        if is_ai_pawn || is_pop_anchor {
+            let prefix = if is_ai_pawn { "pawn_" } else { "pop_" };
+            let match_npc = |tag: &str| {
+                matches_any(&format!("{prefix}{tag}")) || matches_any(&format!("gd_{tag}"))
+            };
+            if match_npc("marcus") {
                 out.marcus.push((ranked_key.clone(), pose));
             }
-            if matches_any("pawn_hammerlock") || matches_any("gd_hammerlock") {
+            if match_npc("hammerlock") {
                 out.hammerlock.push((ranked_key.clone(), pose));
             }
-            if matches_any("pawn_claptrap") || matches_any("gd_claptrap") {
+            if match_npc("claptrap") {
                 out.claptrap.push((ranked_key.clone(), pose));
             }
-            if matches_any("pawn_roland") || matches_any("gd_roland") {
+            if match_npc("roland") {
                 out.roland.push((ranked_key.clone(), pose));
             }
-            if matches_any("pawn_lilith") || matches_any("gd_lilith") {
+            if match_npc("lilith") {
                 out.lilith.push((ranked_key.clone(), pose));
             }
-            if matches_any("pawn_tannis") || matches_any("gd_tannis") {
+            if match_npc("tannis") {
                 out.tannis.push((ranked_key.clone(), pose));
             }
-            if (matches_any("pawn_zed") || matches_any("gd_zed."))
+            if (matches_any(&format!("{prefix}zed")) || matches_any("gd_zed."))
                 && !matches_any("surgerypatient")
             {
                 out.zed.push((ranked_key.clone(), pose));
             }
-            if matches_any("pawn_scooter") || matches_any("gd_scooter") {
+            if match_npc("scooter") {
                 out.scooter.push((ranked_key.clone(), pose));
             }
-            if matches_any("pawn_moxxi") || matches_any("gd_moxxi") {
-                out.moxxi.push((ranked_key.clone(), pose));
-            }
-            if matches_any("crazyearl") || matches_any("crazy_earl") {
-                out.crazy_earl.push((ranked_key, pose));
-            }
-        } else if is_pop_anchor {
-            if matches_any("pop_scooter") || matches_any("gd_scooter") {
-                out.scooter.push((ranked_key.clone(), pose));
-            }
-            if matches_any("pop_moxxi") || matches_any("gd_moxxi") {
+            if match_npc("moxxi") {
                 out.moxxi.push((ranked_key.clone(), pose));
             }
             if matches_any("crazyearl_blackmarket")
                 || matches_any("crazyearl")
                 || matches_any("crazy_earl")
             {
-                out.crazy_earl.push((ranked_key.clone(), pose));
-            }
-            if matches_any("pop_marcus") || matches_any("gd_marcus") {
-                out.marcus.push((ranked_key.clone(), pose));
-            }
-            if matches_any("pop_hammerlock") || matches_any("gd_hammerlock") {
-                out.hammerlock.push((ranked_key.clone(), pose));
-            }
-            if matches_any("pop_claptrap") || matches_any("gd_claptrap") {
-                out.claptrap.push((ranked_key.clone(), pose));
-            }
-            if matches_any("pop_roland") || matches_any("gd_roland") {
-                out.roland.push((ranked_key.clone(), pose));
-            }
-            if matches_any("pop_lilith") || matches_any("gd_lilith") {
-                out.lilith.push((ranked_key.clone(), pose));
-            }
-            if matches_any("pop_tannis") || matches_any("gd_tannis") {
-                out.tannis.push((ranked_key.clone(), pose));
-            }
-            if (matches_any("pop_zed") || matches_any("gd_zed."))
-                && !matches_any("surgerypatient")
-            {
-                out.zed.push((ranked_key, pose));
+                out.crazy_earl.push((ranked_key, pose));
             }
         }
     }
@@ -5234,29 +5194,6 @@ pub fn discover_cooked_sanctuary_anchors_in_packages(
         scan_package_for_sanctuary_anchors(pkg, &mut candidates);
     }
     candidates.finalize()
-}
-
-/// Dynamically scans installed Sanctuary cooked packages (`Sanctuary_Dynamic.upk`,
-/// `Sanctuary_Combat.upk`, and `Sanctuary_P.upk`) under `cooked_dir` (accepting either
-/// `CookedPCConsole` directly or a Borderlands 2 install root) for exact Sanctuary NPC poses,
-/// `WillowWaypoint_9` Firing Range anchor, and `WillowAIMoveNode` ambient patrol loops
-/// (AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host extraction; zero hardcoded
-/// coordinates).
-pub fn discover_cooked_sanctuary_anchors(cooked_dir: &Path) -> CookedSanctuaryAnchors {
-    let resolved_dir = ow_core::install::cooked_folder(cooked_dir)
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| cooked_dir.to_path_buf());
-    let mut loaded: Vec<std::sync::Arc<Package>> = Vec::new();
-    for name in ["Sanctuary_Dynamic.upk", "Sanctuary_Combat.upk", "Sanctuary_P.upk"] {
-        if let Some(pkg_path) = resolve_scene_level_upk(&resolved_dir, name)
-            && let Ok(pkg) = Package::load(&pkg_path)
-        {
-            loaded.push(pkg);
-        }
-    }
-    let refs: Vec<&Package> = loaded.iter().map(std::sync::Arc::as_ref).collect();
-    discover_cooked_sanctuary_anchors_in_packages(&refs)
 }
 
 /// Dynamically scans the loaded [`Scene`]'s persistent and streamed Sanctuary level packages for
@@ -5413,33 +5350,15 @@ struct ManagedStoryActor {
     move_waypoints_uu: VecDeque<[f32; 3]>,
     /// Previous tick movement state for start/stop rolling Wwise SFX transitions (**UNVERIFIED**).
     was_moving: bool,
-    /// Remaining seconds before Claptrap emits the next `Run_Short_*` rolling burst (**UNVERIFIED**).
+    /// Remaining seconds before Claptrap emits the next `Run_Start_V2` rolling cue (**UNVERIFIED**).
     move_audio_cooldown_sec: f32,
-    /// Step cursor cycling through `CLAPTRAP_RUN_SHORT_SFX` (retained for future ambient tuning).
-    #[allow(dead_code)]
-    move_audio_step: u8,
-    /// Remaining seconds before Claptrap may emit another servo/foley gesture cue (`>= 1.6 s`;
-    /// **UNVERIFIED** anti-stacking cooldown).
+    /// Remaining seconds before Claptrap emits the next `Run_End_V2` stop cue (**UNVERIFIED**).
     servo_audio_cooldown_sec: f32,
-    /// Step cursor cycling through `CLAPTRAP_SERVO_POOL` (retained for future ambient tuning).
-    #[allow(dead_code)]
-    servo_audio_step: u8,
     /// Waiting/beckon state for Claptrap escort pacing (**UNVERIFIED**).
     waiting_for_player: bool,
-    beckon_cooldown_sec: f32,
-    midleg_checkin_remaining_sec: f32,
-    midleg_checkin_done_this_stretch: bool,
-    /// Home anchor position used to leash hostile chasing enemies cleanly around their arena
-    /// (**UNVERIFIED** host combat stand-in).
-    home_pos_uu: [f32; 3],
-    /// Remaining seconds before this hostile actor may launch its next attack (**UNVERIFIED**).
-    attack_cooldown_sec: f32,
     /// Remaining seconds before this actor may emit another pain vocal SFX (prevents multi-pellet
     /// shotgun blasts from stacking simultaneous pain voices; **UNVERIFIED** host anti-stacking).
     pain_sfx_cooldown_sec: f32,
-    /// Remaining seconds before a Bullymong / Knuckle Dragger may hurl a mid-range ice/rock
-    /// projectile (**UNVERIFIED** host ranged attack cadence).
-    ranged_cooldown_sec: f32,
     /// Optional repeating ambient patrol waypoint loop (e.g. `Sanctuary_Combat` `WillowAIMoveNode`
     /// loop; **UNVERIFIED** host ambient locomotion).
     patrol_loop_uu: Vec<[f32; 3]>,
@@ -5453,8 +5372,6 @@ struct ManagedStoryActor {
     boss_enraged: bool,
     /// Remaining seconds in the current timed boss signature phase window (**UNVERIFIED**).
     boss_phase_timer_sec: f32,
-    /// Remaining cooldown seconds before the next boss signature move/telegraph (**UNVERIFIED**).
-    boss_signature_cooldown_sec: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -5503,23 +5420,14 @@ impl ManagedStoryActor {
             move_waypoints_uu: VecDeque::new(),
             was_moving: false,
             move_audio_cooldown_sec: 0.0,
-            move_audio_step: 0,
             servo_audio_cooldown_sec: 0.0,
-            servo_audio_step: 0,
             waiting_for_player: false,
-            beckon_cooldown_sec: 0.0,
-            midleg_checkin_remaining_sec: 0.0,
-            midleg_checkin_done_this_stretch: false,
-            home_pos_uu: feet_pos_uu,
-            attack_cooldown_sec: 0.0,
             pain_sfx_cooldown_sec: 0.0,
-            ranged_cooldown_sec: 0.0,
             patrol_loop_uu: Vec::new(),
             patrol_speed_uu_per_sec: None,
             boss_signature_phase: BossSignaturePhase::Standard,
             boss_enraged: false,
             boss_phase_timer_sec: 0.0,
-            boss_signature_cooldown_sec: 0.0,
         }
     }
 
@@ -5547,11 +5455,6 @@ impl ManagedStoryActor {
                 _ => BossSignaturePhase::Standard,
             }
         };
-        let initial_sig_cd = match archetype {
-            StoryActorArchetype::BossKnuckleDragger => 2.6,
-            StoryActorArchetype::BossBewm => 1.8,
-            _ => 0.0,
-        };
         Self {
             id: id.to_string(),
             archetype,
@@ -5576,25 +5479,14 @@ impl ManagedStoryActor {
             move_waypoints_uu: VecDeque::new(),
             was_moving: false,
             move_audio_cooldown_sec: 0.0,
-            move_audio_step: 0,
             servo_audio_cooldown_sec: 0.0,
-            servo_audio_step: 0,
             waiting_for_player: false,
-            beckon_cooldown_sec: 0.0,
-            midleg_checkin_remaining_sec: 0.0,
-            midleg_checkin_done_this_stretch: false,
-            home_pos_uu: feet_pos_uu,
-            // Opening combat windup (`UNVERIFIED` host tuning so Level 1 players are not
-            // instantly burst-downed on first contact or immediately after boss titlecards).
-            attack_cooldown_sec: 0.85,
             pain_sfx_cooldown_sec: 0.0,
-            ranged_cooldown_sec: 1.4,
             patrol_loop_uu: Vec::new(),
             patrol_speed_uu_per_sec: None,
             boss_signature_phase: initial_phase,
             boss_enraged: false,
             boss_phase_timer_sec: 0.0,
-            boss_signature_cooldown_sec: initial_sig_cd,
         }
     }
 
@@ -5892,6 +5784,10 @@ pub struct EarlyCampaignController {
     /// When `true` (set by `PlayWorld`), ALL hostile combat actors run inside the ONE unified
     /// [`crate::ai::WorldEncounterDirector`] instead of duplicating ungrounded copies here.
     hostiles_delegated_to_world_director: bool,
+    /// When `true` (set by `PlayWorld` when a live non-halted VM `KismetRuntime` is executing
+    /// `Main_Sequence`), redundant hardcoded stand-in opening dialogs, fade timers, and stand-in
+    /// `StoryKismetRunner` steps are suppressed (`Phase 4A`; **UNVERIFIED**).
+    kismet_live_authority: bool,
     next_dialog_line_id: u64,
     next_discovery_seq: u64,
     next_fanfare_seq: u64,
@@ -6179,6 +6075,7 @@ impl EarlyCampaignController {
             boss_flavortext_sfx_emitted: false,
             last_player_pos_uu: None,
             hostiles_delegated_to_world_director: false,
+            kismet_live_authority: false,
             next_dialog_line_id: 1,
             next_discovery_seq: 1,
             next_fanfare_seq: 1,
@@ -6191,6 +6088,23 @@ impl EarlyCampaignController {
     /// `knuckle_dragger`, and post-follow `claptrap_hub`), preserving spawn-relative fallbacks for
     /// any `None` or non-finite anchor and keeping Claptrap near spawn at fresh Chapter 1 start so
     /// the opening `follow_claptrap` framing stays intact (**UNVERIFIED** host placement).
+    fn set_actor_feet(&mut self, id: &str, pos: [f32; 3]) {
+        if let Some(a) = self.actors.iter_mut().find(|a| a.id == id) {
+            a.feet_pos_uu = pos;
+        }
+    }
+
+    fn set_interactable_pos(&mut self, id: &str, pos: [f32; 3]) {
+        if let Some(it) = self
+            .interactables
+            .items_mut()
+            .iter_mut()
+            .find(|it| it.id.eq_ignore_ascii_case(id))
+        {
+            it.position_uu = pos;
+        }
+    }
+
     pub fn with_cooked_chapter1_anchors(mut self, anchors: CookedChapter1Anchors) -> Self {
         let sanitized = anchors.sanitized();
         self.cooked_ch1_anchors = sanitized;
@@ -6198,61 +6112,34 @@ impl EarlyCampaignController {
             return self;
         }
 
-        if let Some(pos) = sanitized.pistol_cabinet
-            && let Some(cab) = self
-                .interactables
-                .items_mut()
-                .iter_mut()
-                .find(|it| it.id.eq_ignore_ascii_case(INTERACTABLE_PISTOL_CABINET))
-        {
-            cab.position_uu = pos;
+        if let Some(pos) = sanitized.pistol_cabinet {
+            self.set_interactable_pos(INTERACTABLE_PISTOL_CABINET, pos);
         }
-
-        if let Some(pos) = sanitized.power_switch
-            && let Some(sw) = self
-                .interactables
-                .items_mut()
-                .iter_mut()
-                .find(|it| it.id.eq_ignore_ascii_case(INTERACTABLE_CLAPTRAP_POWER_SWITCH))
-        {
-            sw.position_uu = pos;
+        if let Some(pos) = sanitized.power_switch {
+            self.set_interactable_pos(INTERACTABLE_CLAPTRAP_POWER_SWITCH, pos);
         }
 
         if let Some(pos) = sanitized.knuckle_dragger {
-            if let Some(kd) = self.actors.iter_mut().find(|a| a.id == "knuckle_dragger") {
-                kd.feet_pos_uu = pos;
-                kd.home_pos_uu = pos;
-            }
-            if let Some(m1) = self.actors.iter_mut().find(|a| a.id == "glacial_monglet_1") {
-                let p = anchor_yaw(
+            self.set_actor_feet("knuckle_dragger", pos);
+            self.set_actor_feet(
+                "glacial_monglet_1",
+                anchor_yaw(
                     pos,
                     self.spawn_yaw_rad,
                     [KD_FLANK_MONGLET_FORWARD_OFFSET_UU, -KD_FLANK_MONGLET_LATERAL_OFFSET_UU, 0.0],
-                );
-                m1.feet_pos_uu = p;
-                m1.home_pos_uu = p;
-            }
-            if let Some(m2) = self.actors.iter_mut().find(|a| a.id == "glacial_monglet_2") {
-                let p = anchor_yaw(
+                ),
+            );
+            self.set_actor_feet(
+                "glacial_monglet_2",
+                anchor_yaw(
                     pos,
                     self.spawn_yaw_rad,
                     [KD_FLANK_MONGLET_FORWARD_OFFSET_UU, KD_FLANK_MONGLET_LATERAL_OFFSET_UU, 0.0],
-                );
-                m2.feet_pos_uu = p;
-                m2.home_pos_uu = p;
-            }
-            if let Some(eye) = self
-                .interactables
-                .items_mut()
-                .iter_mut()
-                .find(|it| it.id.eq_ignore_ascii_case(INTERACTABLE_CLAPTRAP_EYE))
-            {
-                eye.position_uu = [pos[0], pos[1], pos[2] + 25.0];
-            }
+                ),
+            );
+            self.set_interactable_pos(INTERACTABLE_CLAPTRAP_EYE, [pos[0], pos[1], pos[2] + 25.0]);
         }
 
-        // Frostbite Crevasse Bullymong dens live exclusively in `WorldEncounterDirector` (extracted
-        // from `Glacial_Dynamic.upk` with cooked `EnemyBlueprint`s — never duplicated here).
         let _ = sanitized.bullymong_dens_slice();
 
         let followed = self.has_completed_objective(MISSION_MY_FIRST_GUN, "follow_claptrap");
@@ -6263,18 +6150,13 @@ impl EarlyCampaignController {
             || self.save.mission_status(MISSION_BLINDSIDED) == MissionSaveStatus::Completed;
         if eye_returned
             && let Some(portal_pos) = self.portal_position_for_destination("SouthernShelf_P")
-            && let Some(ct) = self.actors.iter_mut().find(|a| a.id == "claptrap")
         {
             let target = anchor_yaw(portal_pos, self.spawn_yaw_rad, [-120.0, -70.0, 0.0]);
-            ct.feet_pos_uu = target;
-            ct.home_pos_uu = target;
+            self.set_actor_feet("claptrap", target);
         } else if followed || got_gun {
             self.glacial_escort_stage = GlacialEscortStage::Completed;
             let stage_pos = self.resolve_glacial_shelter_stage_pos();
-            if let Some(ct) = self.actors.iter_mut().find(|a| a.id == "claptrap") {
-                ct.feet_pos_uu = stage_pos;
-                ct.home_pos_uu = stage_pos;
-            }
+            self.set_actor_feet("claptrap", stage_pos);
         } else {
             if matches!(self.opening_phase, OpeningCinematicPhase::Complete)
                 && self.glacial_escort_stage != GlacialEscortStage::Completed
@@ -6282,8 +6164,6 @@ impl EarlyCampaignController {
                 self.glacial_escort_stage = self.first_active_escort_stage(None);
                 self.glacial_escort_leg_routed = false;
             }
-            // Fresh Windshear Waste opening: dynamically discover the cooked intro stage mark
-            // (`WillowAIMoveNode_18` near spawn, with its cooked yaw) when `move_nodes` are loaded.
             let mut best_stage: Option<(f64, CookedAiMoveNode)> = None;
             for &node in sanitized.move_nodes_slice() {
                 if !node.is_ai_move_node {
@@ -6302,12 +6182,6 @@ impl EarlyCampaignController {
             if let Some((_, stage)) = best_stage
                 && let Some(ct) = self.actors.iter_mut().find(|a| a.id == "claptrap")
             {
-                // Live `Borderlands2.exe` (`oracle_v2/claptrap_props_and_path.json`): `WillowAIPawn_0`
-                // holds constant pawn yaw facing directly at the waking player (`+40.61 deg`, vs
-                // bearing `+42.4 deg`) across all of Act 1 (`ClaptrapIntro`) and Act 2
-                // (`Claptrap_Introduction`). If the cooked move node's yaw deviates > 25 deg from
-                // facing spawn, align directly toward spawn so Claptrap digs right in front of the
-                // player and turns dead-on to face the player cleanly.
                 let toward_player =
                     yaw_toward_f32(stage.location_uu, self.spawn_origin_uu, stage.yaw_rad);
                 let aligned_yaw =
@@ -6317,18 +6191,12 @@ impl EarlyCampaignController {
                         stage.yaw_rad
                     };
                 ct.feet_pos_uu = stage.location_uu;
-                ct.home_pos_uu = stage.location_uu;
                 ct.yaw_rad = aligned_yaw;
                 self.claptrap_intro_stage_yaw_rad = Some(aligned_yaw);
             }
         }
 
         self
-    }
-
-    /// Returns the active Chapter 1 cooked landmark anchors attached to this controller.
-    pub fn cooked_chapter1_anchors(&self) -> CookedChapter1Anchors {
-        self.cooked_ch1_anchors
     }
 
     /// Attaches a dynamically decoded Chapter 1 Eye-Rip Matinee ([`CookedEyeRipMatinee`],
@@ -6364,32 +6232,11 @@ impl EarlyCampaignController {
             || self.save.has_story_flag(FLAG_CAPTAIN_FLYNT_DEFEATED);
 
         if let Some(pos) = sanitized.hammerlock {
-            if let Some(hl) = self.actors.iter_mut().find(|a| a.id == "sir_hammerlock") {
-                hl.feet_pos_uu = pos;
-                hl.home_pos_uu = pos;
-            }
-            // Anchor Liar's Berg Bandit attackers around Sir Hammerlock's town position so the
-            // opening defense fight takes place in Liar's Berg instead of blocking the arrival cave
-            // (**UNVERIFIED** host placement).
+            self.set_actor_feet("sir_hammerlock", pos);
             let berg_yaw = yaw_toward_f32(pos, self.spawn_origin_uu, self.spawn_yaw_rad);
-            if let Some(b1) = self.actors.iter_mut().find(|a| a.id == "liars_berg_bandit_1") {
-                let p = anchor_yaw(pos, berg_yaw, [420.0, -170.0, 0.0]);
-                b1.feet_pos_uu = p;
-                b1.home_pos_uu = p;
-            }
-            if let Some(b2) = self.actors.iter_mut().find(|a| a.id == "liars_berg_bandit_2") {
-                let p = anchor_yaw(pos, berg_yaw, [460.0, 175.0, 0.0]);
-                b2.feet_pos_uu = p;
-                b2.home_pos_uu = p;
-            }
-            if let Some(b3) = self.actors.iter_mut().find(|a| a.id == "liars_berg_bandit_3") {
-                let p = anchor_yaw(pos, berg_yaw, [600.0, 0.0, 0.0]);
-                b3.feet_pos_uu = p;
-                b3.home_pos_uu = p;
-            }
-            // Place Claptrap beside Hammerlock in Liar's Berg (or by the ship portal once Flynt is
-            // already defeated in a continued save), unless a cooked `Pawn_ClapTrap_Ep2` anchor
-            // overrides below.
+            self.set_actor_feet("liars_berg_bandit_1", anchor_yaw(pos, berg_yaw, [420.0, -170.0, 0.0]));
+            self.set_actor_feet("liars_berg_bandit_2", anchor_yaw(pos, berg_yaw, [460.0, 175.0, 0.0]));
+            self.set_actor_feet("liars_berg_bandit_3", anchor_yaw(pos, berg_yaw, [600.0, 0.0, 0.0]));
             let ct_target = if flynt_done {
                 self.portal_position_for_destination("Ice_P")
                     .map(|p| anchor_yaw(p, self.spawn_yaw_rad, [-110.0, -70.0, 0.0]))
@@ -6397,68 +6244,38 @@ impl EarlyCampaignController {
             } else {
                 anchor_yaw(pos, berg_yaw, [110.0, 95.0, 0.0])
             };
-            if let Some(ct) = self.actors.iter_mut().find(|a| a.id == "claptrap") {
-                ct.feet_pos_uu = ct_target;
-                ct.home_pos_uu = ct_target;
-            }
+            self.set_actor_feet("claptrap", ct_target);
         }
 
         if let Some(pos) = sanitized.claptrap_ep2
             && !flynt_done
-            && let Some(ct) = self.actors.iter_mut().find(|a| a.id == "claptrap")
         {
-            ct.feet_pos_uu = pos;
-            ct.home_pos_uu = pos;
+            self.set_actor_feet("claptrap", pos);
         }
 
-        if let Some(pos) = sanitized.liars_berg_switch
-            && let Some(fuse_box) = self
-                .interactables
-                .items_mut()
-                .iter_mut()
-                .find(|it| it.id.eq_ignore_ascii_case(INTERACTABLE_LIARS_BERG_FUSE_BOX))
-        {
-            fuse_box.position_uu = pos;
+        if let Some(pos) = sanitized.liars_berg_switch {
+            self.set_interactable_pos(INTERACTABLE_LIARS_BERG_FUSE_BOX, pos);
         }
 
         if let Some(pos) = sanitized.boom_bewm_arena {
-            if let Some(boom) = self.actors.iter_mut().find(|a| a.id == "boom") {
-                boom.feet_pos_uu = pos;
-                boom.home_pos_uu = pos;
+            self.set_actor_feet("boom", pos);
+            if sanitized.bewm_arena.is_none() {
+                self.set_actor_feet("bewm", anchor_yaw(pos, self.spawn_yaw_rad, [100.0, 180.0, 0.0]));
             }
-            if sanitized.bewm_arena.is_none()
-                && let Some(bewm) = self.actors.iter_mut().find(|a| a.id == "bewm")
-            {
-                let p = anchor_yaw(pos, self.spawn_yaw_rad, [100.0, 180.0, 0.0]);
-                bewm.feet_pos_uu = p;
-                bewm.home_pos_uu = p;
-            }
-            if sanitized.big_bertha_turret.is_none()
-                && let Some(turret) = self
-                    .interactables
-                    .items_mut()
-                    .iter_mut()
-                    .find(|it| it.id.eq_ignore_ascii_case(INTERACTABLE_BIG_BERTHA_TURRET))
-            {
-                turret.position_uu = anchor_yaw(pos, self.spawn_yaw_rad, [180.0, 350.0, 60.0]);
+            if sanitized.big_bertha_turret.is_none() {
+                self.set_interactable_pos(
+                    INTERACTABLE_BIG_BERTHA_TURRET,
+                    anchor_yaw(pos, self.spawn_yaw_rad, [180.0, 350.0, 60.0]),
+                );
             }
         }
 
-        if let Some(pos) = sanitized.bewm_arena
-            && let Some(bewm) = self.actors.iter_mut().find(|a| a.id == "bewm")
-        {
-            bewm.feet_pos_uu = pos;
-            bewm.home_pos_uu = pos;
+        if let Some(pos) = sanitized.bewm_arena {
+            self.set_actor_feet("bewm", pos);
         }
 
-        if let Some(pos) = sanitized.big_bertha_turret
-            && let Some(turret) = self
-                .interactables
-                .items_mut()
-                .iter_mut()
-                .find(|it| it.id.eq_ignore_ascii_case(INTERACTABLE_BIG_BERTHA_TURRET))
-        {
-            turret.position_uu = pos;
+        if let Some(pos) = sanitized.big_bertha_turret {
+            self.set_interactable_pos(INTERACTABLE_BIG_BERTHA_TURRET, pos);
         }
 
         if let Some(pos) = sanitized.flynt_elevator_lever {
@@ -6488,20 +6305,9 @@ impl EarlyCampaignController {
         }
 
         if let Some(pos) = sanitized.captain_flynt_arena {
-            if let Some(flynt) = self.actors.iter_mut().find(|a| a.id == "captain_flynt") {
-                flynt.feet_pos_uu = pos;
-                flynt.home_pos_uu = pos;
-            }
-            if let Some(p1) = self.actors.iter_mut().find(|a| a.id == "flynt_psycho_1") {
-                let p = anchor_yaw(pos, self.spawn_yaw_rad, [-130.0, -140.0, 0.0]);
-                p1.feet_pos_uu = p;
-                p1.home_pos_uu = p;
-            }
-            if let Some(m1) = self.actors.iter_mut().find(|a| a.id == "flynt_marauder_1") {
-                let p = anchor_yaw(pos, self.spawn_yaw_rad, [-130.0, 140.0, 0.0]);
-                m1.feet_pos_uu = p;
-                m1.home_pos_uu = p;
-            }
+            self.set_actor_feet("captain_flynt", pos);
+            self.set_actor_feet("flynt_psycho_1", anchor_yaw(pos, self.spawn_yaw_rad, [-130.0, -140.0, 0.0]));
+            self.set_actor_feet("flynt_marauder_1", anchor_yaw(pos, self.spawn_yaw_rad, [-130.0, 140.0, 0.0]));
         }
 
         self
@@ -6523,51 +6329,15 @@ impl EarlyCampaignController {
             return self;
         }
 
-        if let Some(pos) = sanitized.catch_a_ride_terminal
-            && let Some(car) = self
-                .interactables
-                .items_mut()
-                .iter_mut()
-                .find(|it| it.id.eq_ignore_ascii_case(INTERACTABLE_THREE_HORNS_CATCH_A_RIDE))
-        {
-            car.position_uu = pos;
+        if let Some(pos) = sanitized.catch_a_ride_terminal {
+            self.set_interactable_pos(INTERACTABLE_THREE_HORNS_CATCH_A_RIDE, pos);
         }
 
         if let Some(pos) = sanitized.reiss_camp {
-            if let Some(marauder) = self
-                .actors
-                .iter_mut()
-                .find(|a| a.id == "reiss_bandit_marauder")
-            {
-                marauder.feet_pos_uu = pos;
-                marauder.home_pos_uu = pos;
-            }
-            if let Some(psycho) = self
-                .actors
-                .iter_mut()
-                .find(|a| a.id == "reiss_bandit_psycho")
-            {
-                let p = anchor_yaw(pos, self.spawn_yaw_rad, [-50.0, -110.0, 0.0]);
-                psycho.feet_pos_uu = p;
-                psycho.home_pos_uu = p;
-            }
-            if let Some(reiss) = self
-                .actors
-                .iter_mut()
-                .find(|a| a.id == "corporal_reiss")
-            {
-                let p = anchor_yaw(pos, self.spawn_yaw_rad, [60.0, 55.0, 0.0]);
-                reiss.feet_pos_uu = p;
-                reiss.home_pos_uu = p;
-            }
-            if let Some(core) = self
-                .interactables
-                .items_mut()
-                .iter_mut()
-                .find(|it| it.id.eq_ignore_ascii_case(INTERACTABLE_REISS_POWER_CORE))
-            {
-                core.position_uu = [pos[0], pos[1], pos[2] + 25.0];
-            }
+            self.set_actor_feet("reiss_bandit_marauder", pos);
+            self.set_actor_feet("reiss_bandit_psycho", anchor_yaw(pos, self.spawn_yaw_rad, [-50.0, -110.0, 0.0]));
+            self.set_actor_feet("corporal_reiss", anchor_yaw(pos, self.spawn_yaw_rad, [60.0, 55.0, 0.0]));
+            self.set_interactable_pos(INTERACTABLE_REISS_POWER_CORE, [pos[0], pos[1], pos[2] + 25.0]);
         }
 
         if let Some(pos) = sanitized.sanctuary_gate {
@@ -7170,18 +6940,20 @@ impl EarlyCampaignController {
             doors,
         );
 
-        // 3. Step Kismet story runner and apply any remote door commands.
+        // 3. Step stand-in Kismet story runner ONLY when live VM-native Kismet authority is inactive.
         let signals = std::mem::take(&mut self.pending_kismet_signals);
-        let kismet_cmds = self.kismet.step(dt, safe_player_pos, &signals);
-        for cmd in kismet_cmds {
-            match cmd {
-                StoryKismetCommand::UnlockDoor { tag } => {
-                    doors.unlock_by_tag(&tag);
+        if !self.kismet_live_authority {
+            let kismet_cmds = self.kismet.step(dt, safe_player_pos, &signals);
+            for cmd in kismet_cmds {
+                match cmd {
+                    StoryKismetCommand::UnlockDoor { tag } => {
+                        doors.unlock_by_tag(&tag);
+                    }
+                    StoryKismetCommand::SetDoorOpen { tag, open } => {
+                        let _ = doors.set_open_by_tag(&tag, open);
+                    }
+                    _ => {}
                 }
-                StoryKismetCommand::SetDoorOpen { tag, open } => {
-                    let _ = doors.set_open_by_tag(&tag, open);
-                }
-                _ => {}
             }
         }
 
@@ -7257,15 +7029,8 @@ impl EarlyCampaignController {
             }
         }
 
-        // 7. Update actor locomotion, combat attacks & facing (freeze hostiles during boss card hold).
-        self.update_actors(
-            dt,
-            safe_player_pos,
-            player_pos_valid,
-            hostile_frozen,
-            doors,
-            &mut hostile_attacks,
-        );
+        // 7. Update actor locomotion, boss phase timers & facing (freeze hostiles during boss card hold).
+        self.update_actors(dt, safe_player_pos, player_pos_valid, hostile_frozen, doors);
 
         // 7a. After actor movement, check Blind Claptrap's sequential shelter exit doors
         //     (Doggy Door -> Courtyard Gate -> Rear Exit -> HyperionContainerDoor) and the
@@ -7454,19 +7219,6 @@ impl EarlyCampaignController {
             StoryDamageElement::Kinetic,
             doors,
         )
-    }
-
-    /// Applies elemental weapon/splash damage at `hit_pos_uu`, honoring boss elemental resistances
-    /// such as Captain Flynt's `FireImmune` flame-cloak window (`UNVERIFIED` host stand-in).
-    pub fn apply_elemental_weapon_damage_at(
-        &mut self,
-        hit_pos_uu: [f32; 3],
-        radius_uu: f32,
-        damage: f32,
-        element: StoryDamageElement,
-        doors: &mut DoorsState,
-    ) -> EarlyCampaignDamageOutcome {
-        self.apply_weapon_damage_inner(None, hit_pos_uu, radius_uu, damage, element, doors)
     }
 
     /// Applies single-target elemental weapon damage to `actor_id`, honoring boss elemental
@@ -7765,11 +7517,6 @@ impl EarlyCampaignController {
         self.pending_level_travel.as_ref()
     }
 
-    /// Consumes and returns any staged [`EarlyCampaignTravelTarget`].
-    pub fn take_pending_level_travel(&mut self) -> Option<EarlyCampaignTravelTarget> {
-        self.pending_level_travel.take()
-    }
-
     /// Builds a sanitized [`CampaignTravelCarryover`] snapshot combining player combat/wallet stats
     /// with the controller's live story flags, discovered zones, active mission, and completed
     /// missions for cross-map travel (`UNVERIFIED` host stand-in).
@@ -7846,10 +7593,25 @@ impl EarlyCampaignController {
         self.opening_phase
     }
 
+    /// Enables or disables live VM-native Kismet authority (`Phase 4A`; **UNVERIFIED**).
+    /// When `true`, redundant hardcoded stand-in opening dialogs, opening fade-from-white timers,
+    /// and stand-in `StoryKismetRunner` stepping are suppressed in favor of live cooked Kismet.
+    pub fn set_kismet_live_authority(&mut self, active: bool) {
+        self.kismet_live_authority = active;
+    }
+
+    /// Returns `true` when live VM-native Kismet owns opening dialogs and camera fades (`Phase 4A`).
+    pub fn kismet_live_authority(&self) -> bool {
+        self.kismet_live_authority
+    }
+
     /// Returns the cooked 5.0 s fade-from-white overlay alpha (`1.0 -> 0.0` over `0..5.0 s` of
     /// [`OpeningCinematicPhase::Act1SnowWake`], matching `SeqAct_CameraFade_2.FadeTime = 5.0 s`,
-    /// `0.0` thereafter; **UNVERIFIED** host rendering hook).
+    /// `0.0` thereafter or whenever live VM Kismet owns the camera fade; **UNVERIFIED**).
     pub fn fade_from_white_alpha(&self) -> f32 {
+        if self.kismet_live_authority {
+            return 0.0;
+        }
         match self.opening_phase {
             OpeningCinematicPhase::Act1SnowWake { elapsed_sec } if elapsed_sec.is_finite() => {
                 (1.0 - elapsed_sec.max(0.0) / OPENING_ACT1_FADE_DURATION_SEC).clamp(0.0, 1.0)
@@ -8820,9 +8582,6 @@ impl EarlyCampaignController {
         if let Some(ct) = self.actors.iter_mut().find(|a| a.id == "claptrap") {
             ct.set_move_path(route);
             ct.wave_timer_sec = 0.0;
-            ct.midleg_checkin_remaining_sec = 0.0;
-            ct.midleg_checkin_done_this_stretch = false;
-            ct.beckon_cooldown_sec = 0.0;
         }
         self.glacial_waiting_at_rendezvous = false;
     }
@@ -10764,9 +10523,15 @@ impl EarlyCampaignController {
         // after Act 1 / Act 2 / escort start can never replay his opening greeting a second time.
         if let Some(ev) = explicit_vo_event
             && is_one_shot_ep1_opening_vo(ev)
-            && !self.emitted_one_shot_vo_events.insert(ev)
         {
-            return;
+            if !self.emitted_one_shot_vo_events.insert(ev) {
+                return;
+            }
+            // Phase 4A: when live VM-native Kismet has authority over cooked opening dialogs,
+            // suppress redundant hardcoded stand-in opening/arrival VO triggers (no double lines!).
+            if self.kismet_live_authority && is_opening_vo_suppressed_by_live_kismet(ev) {
+                return;
+            }
         }
         let line_id = self.next_dialog_line_id;
         self.next_dialog_line_id = self.next_dialog_line_id.saturating_add(1);
@@ -11059,18 +10824,16 @@ impl EarlyCampaignController {
             // live frame after the boss intro freeze-frame ends (`UNVERIFIED` host tuning), and
             // orient the boss + nearby aggro'd escorts cleanly toward `player_pos_uu`.
             for actor in &mut self.actors {
-                if actor.hostile && actor.alive {
-                    actor.attack_cooldown_sec = actor.attack_cooldown_sec.max(0.85);
-                    actor.ranged_cooldown_sec = actor.ranged_cooldown_sec.max(1.4);
-                    if player_valid
-                        && actor.visible
-                        && (actor.boss_key == Some(boss_key)
-                            || dist_sq_f64(actor.feet_pos_uu, player_pos_uu)
-                                .is_some_and(|d2| d2 <= aggro_sq))
-                    {
-                        actor.yaw_rad =
-                            yaw_toward_f32(actor.feet_pos_uu, player_pos_uu, actor.yaw_rad);
-                    }
+                if actor.hostile
+                    && actor.alive
+                    && player_valid
+                    && actor.visible
+                    && (actor.boss_key == Some(boss_key)
+                        || dist_sq_f64(actor.feet_pos_uu, player_pos_uu)
+                            .is_some_and(|d2| d2 <= aggro_sq))
+                {
+                    actor.yaw_rad =
+                        yaw_toward_f32(actor.feet_pos_uu, player_pos_uu, actor.yaw_rad);
                 }
             }
         }
@@ -11182,7 +10945,6 @@ impl EarlyCampaignController {
         player_pos_valid: bool,
         hostile_frozen: bool,
         doors: &DoorsState,
-        _hostile_attacks: &mut Vec<StoryHostileAttack>,
     ) {
         let aggro_sq = f64::from(ENEMY_AGGRO_RANGE_UU) * f64::from(ENEMY_AGGRO_RANGE_UU);
         let npc_look_sq = f64::from(NPC_LOOK_AT_RANGE_UU) * f64::from(NPC_LOOK_AT_RANGE_UU);
@@ -11298,7 +11060,6 @@ impl EarlyCampaignController {
                     }
                 }
             } else {
-                let prev_role = actor.anim_role;
                 let prev_waiting = actor.waiting_for_player;
                 actor.anim_time_sec = wrap_anim_time(actor.anim_time_sec + dt);
                 if actor.talk_timer_sec > 0.0 {
@@ -11364,8 +11125,6 @@ impl EarlyCampaignController {
                     && !actor.move_waypoints_uu.is_empty()
                     && player_dist_uu.is_some_and(|d| d > open_leash)
                     && (blind_exit_escort_active || (!on_cooked_escort_leg && !claptrap_is_blind));
-                actor.midleg_checkin_remaining_sec = 0.0;
-                actor.midleg_checkin_done_this_stretch = false;
                 let waiting_at_rendezvous = is_claptrap
                     && self.mode == MapMode::Chapter1Glacial
                     && self.glacial_waiting_at_rendezvous
@@ -11625,7 +11384,6 @@ impl EarlyCampaignController {
                 // real BL2 Claptrap emits ONLY `Ak_Play_Claptrap_Run_Start_V2` when starting to
                 // move and `Ak_Play_Claptrap_Run_End_V2` when stopping — NEVER constant rolling
                 // short loops or periodic servo/beckon noise spam!
-                let _ = (prev_role, prev_waiting);
                 if is_claptrap {
                     if !actor.was_moving && moving {
                         if dt > 0.0 && actor.move_audio_cooldown_sec <= 0.0 {
@@ -11651,7 +11409,6 @@ impl EarlyCampaignController {
                     if dt > 0.0 {
                         actor.was_moving = moving;
                     }
-                    actor.beckon_cooldown_sec = 0.0;
                 }
             }
         }
@@ -13461,63 +13218,25 @@ fn init_chapter1_glacial(
     }
     interactables.push(power_switch);
 
-    // Knuckle Dragger + 2 Bullymong Monglet escorts (visible once gate switch is flipped,
-    // staying dead/inactive when already defeated in save).
     let kd_pos = anchor_yaw(origin, spawn_yaw_rad, [1800.0, 0.0, 0.0]);
     let kd_visible = gate_flipped && !kd_defeated;
-    actors.push(ManagedStoryActor::hostile(
-        "knuckle_dragger",
-        StoryActorArchetype::BossKnuckleDragger,
-        kd_pos,
-        face_player_yaw,
-        ActorVitals {
-            level: 2,
-            max_health: bl2_p1_enemy_max_health(2, KNUCKLE_DRAGGER_HEALTH_MULT),
-            max_shield: 0.0,
-        },
-        Some(BOSS_ID_KNUCKLE_DRAGGER),
-        Some("knuckle_dragger_wave"),
-        kd_visible,
-        !kd_defeated,
-    ));
-    actors.push(ManagedStoryActor::hostile(
-        "glacial_monglet_1",
-        StoryActorArchetype::BullymongMonglet,
-        anchor_yaw(
-            kd_pos,
-            spawn_yaw_rad,
-            [KD_FLANK_MONGLET_FORWARD_OFFSET_UU, -KD_FLANK_MONGLET_LATERAL_OFFSET_UU, 0.0],
-        ),
-        face_player_yaw,
-        ActorVitals {
-            level: 1,
-            max_health: bl2_p1_enemy_max_health(1, BULLYMONG_MONGLET_HEALTH_MULT),
-            max_shield: 0.0,
-        },
-        None,
-        Some("knuckle_dragger_wave"),
-        kd_visible,
-        !kd_defeated,
-    ));
-    actors.push(ManagedStoryActor::hostile(
-        "glacial_monglet_2",
-        StoryActorArchetype::BullymongMonglet,
-        anchor_yaw(
-            kd_pos,
-            spawn_yaw_rad,
-            [KD_FLANK_MONGLET_FORWARD_OFFSET_UU, KD_FLANK_MONGLET_LATERAL_OFFSET_UU, 0.0],
-        ),
-        face_player_yaw,
-        ActorVitals {
-            level: 1,
-            max_health: bl2_p1_enemy_max_health(1, BULLYMONG_MONGLET_HEALTH_MULT),
-            max_shield: 0.0,
-        },
-        None,
-        Some("knuckle_dragger_wave"),
-        kd_visible,
-        !kd_defeated,
-    ));
+    for (id, arch, pos, level, hp_mult, boss_key) in [
+        ("knuckle_dragger", StoryActorArchetype::BossKnuckleDragger, kd_pos, 2u32, KNUCKLE_DRAGGER_HEALTH_MULT, Some(BOSS_ID_KNUCKLE_DRAGGER)),
+        ("glacial_monglet_1", StoryActorArchetype::BullymongMonglet, anchor_yaw(kd_pos, spawn_yaw_rad, [KD_FLANK_MONGLET_FORWARD_OFFSET_UU, -KD_FLANK_MONGLET_LATERAL_OFFSET_UU, 0.0]), 1, BULLYMONG_MONGLET_HEALTH_MULT, None),
+        ("glacial_monglet_2", StoryActorArchetype::BullymongMonglet, anchor_yaw(kd_pos, spawn_yaw_rad, [KD_FLANK_MONGLET_FORWARD_OFFSET_UU, KD_FLANK_MONGLET_LATERAL_OFFSET_UU, 0.0]), 1, BULLYMONG_MONGLET_HEALTH_MULT, None),
+    ] {
+        actors.push(ManagedStoryActor::hostile(
+            id,
+            arch,
+            pos,
+            face_player_yaw,
+            ActorVitals { level, max_health: bl2_p1_enemy_max_health(level, hp_mult), max_shield: 0.0 },
+            boss_key,
+            Some("knuckle_dragger_wave"),
+            kd_visible,
+            !kd_defeated,
+        ));
+    }
 
     // Claptrap's Eye drop (available immediately on reload if Knuckle Dragger was defeated but
     // the player has not picked up the eye yet).
@@ -13604,54 +13323,24 @@ fn init_chapter2_southern_shelf(
         3u32,
     ));
 
-    // Liar's Berg Bandit raid wave (1 Bandit Psycho + 2 Bandit Marauders = 3; Captain Flynt's
-    // raiding party in *Cleaning Up the Berg*; `UNVERIFIED` host stand-in placement & vitals).
     let wave_alive = !berg_cleared;
-    actors.push(ManagedStoryActor::hostile(
-        "liars_berg_bandit_1",
-        StoryActorArchetype::BanditPsycho,
-        anchor_yaw(origin, spawn_yaw_rad, [740.0, -140.0, 0.0]),
-        face_player_yaw,
-        ActorVitals {
-            level: 2,
-            max_health: bl2_p1_enemy_max_health(2, BANDIT_PSYCHO_HEALTH_MULT),
-            max_shield: 0.0,
-        },
-        None,
-        Some("liars_berg_wave"),
-        wave_alive,
-        wave_alive,
-    ));
-    actors.push(ManagedStoryActor::hostile(
-        "liars_berg_bandit_2",
-        StoryActorArchetype::BanditMarauder,
-        anchor_yaw(origin, spawn_yaw_rad, [780.0, 150.0, 0.0]),
-        face_player_yaw,
-        ActorVitals {
-            level: 2,
-            max_health: bl2_p1_enemy_max_health(2, BANDIT_MARAUDER_HEALTH_MULT),
-            max_shield: 0.0,
-        },
-        None,
-        Some("liars_berg_wave"),
-        wave_alive,
-        wave_alive,
-    ));
-    actors.push(ManagedStoryActor::hostile(
-        "liars_berg_bandit_3",
-        StoryActorArchetype::BanditMarauder,
-        anchor_yaw(origin, spawn_yaw_rad, [920.0, 0.0, 0.0]),
-        face_player_yaw,
-        ActorVitals {
-            level: 3,
-            max_health: bl2_p1_enemy_max_health(3, BANDIT_MARAUDER_HEALTH_MULT),
-            max_shield: 20.0,
-        },
-        None,
-        Some("liars_berg_wave"),
-        wave_alive,
-        wave_alive,
-    ));
+    for (id, arch, off, level, hp_mult, max_shield) in [
+        ("liars_berg_bandit_1", StoryActorArchetype::BanditPsycho, [740.0, -140.0, 0.0], 2u32, BANDIT_PSYCHO_HEALTH_MULT, 0.0),
+        ("liars_berg_bandit_2", StoryActorArchetype::BanditMarauder, [780.0, 150.0, 0.0], 2, BANDIT_MARAUDER_HEALTH_MULT, 0.0),
+        ("liars_berg_bandit_3", StoryActorArchetype::BanditMarauder, [920.0, 0.0, 0.0], 3, BANDIT_MARAUDER_HEALTH_MULT, 20.0),
+    ] {
+        actors.push(ManagedStoryActor::hostile(
+            id,
+            arch,
+            anchor_yaw(origin, spawn_yaw_rad, off),
+            face_player_yaw,
+            ActorVitals { level, max_health: bl2_p1_enemy_max_health(level, hp_mult), max_shield },
+            None,
+            Some("liars_berg_wave"),
+            wave_alive,
+            wave_alive,
+        ));
+    }
 
     // Liar's Berg electric fence fuse box (`DestructibleFuseBox`, auto-opens `DOOR_TAG_LIARS_BERG_BARRIER`).
     let mut fuse_box = StoryInteractable::destructible_fuse_box(
@@ -13700,88 +13389,27 @@ fn init_chapter2_southern_shelf(
     }
     interactables.push(big_bertha);
 
-    // Boom & Bewm (active once fuse box is destroyed, unless already defeated; cooked
-    // `bl2_p1_enemy_max_health` multipliers from `SouthernShelf_Dynamic.upk`, live scaling UNVERIFIED).
     let bb_visible = fuse_destroyed && !boom_bewm_defeated;
-    actors.push(ManagedStoryActor::hostile(
-        "boom",
-        StoryActorArchetype::BossBoom,
-        anchor_yaw(origin, spawn_yaw_rad, [2100.0, -90.0, 0.0]),
-        face_player_yaw,
-        ActorVitals {
-            level: 4,
-            max_health: bl2_p1_enemy_max_health(4, BOSS_BOOM_HEALTH_MULT), // UNVERIFIED
-            max_shield: 40.0,
-        },
-        Some(BOSS_ID_BOOM_BEWM),
-        Some("boom_bewm_wave"),
-        bb_visible,
-        !boom_bewm_defeated,
-    ));
-    actors.push(ManagedStoryActor::hostile(
-        "bewm",
-        StoryActorArchetype::BossBewm,
-        anchor_yaw(origin, spawn_yaw_rad, [2200.0, 90.0, 0.0]),
-        face_player_yaw,
-        ActorVitals {
-            level: 4,
-            max_health: bl2_p1_enemy_max_health(4, BOSS_BEWM_HEALTH_MULT), // UNVERIFIED
-            max_shield: 50.0,
-        },
-        Some(BOSS_ID_BOOM_BEWM),
-        Some("boom_bewm_wave"),
-        bb_visible,
-        !boom_bewm_defeated,
-    ));
-
-    // Captain Flynt + Bandit Psycho & Bandit Marauder escorts (active once Boom & Bewm defeated;
-    // cooked `bl2_p1_enemy_max_health` multipliers, live scaling UNVERIFIED).
     let flynt_visible = boom_bewm_defeated && !flynt_defeated;
-    actors.push(ManagedStoryActor::hostile(
-        "captain_flynt",
-        StoryActorArchetype::BossCaptainFlynt,
-        anchor_yaw(origin, spawn_yaw_rad, [3050.0, 0.0, 0.0]),
-        face_player_yaw,
-        ActorVitals {
-            level: 5,
-            max_health: bl2_p1_enemy_max_health(5, BOSS_CAPTAIN_FLYNT_HEALTH_MULT), // UNVERIFIED
-            max_shield: 120.0,
-        },
-        Some(BOSS_ID_CAPTAIN_FLYNT),
-        Some("captain_flynt_wave"),
-        flynt_visible,
-        !flynt_defeated,
-    ));
-    actors.push(ManagedStoryActor::hostile(
-        "flynt_psycho_1",
-        StoryActorArchetype::BanditPsycho,
-        anchor_yaw(origin, spawn_yaw_rad, [2920.0, -140.0, 0.0]),
-        face_player_yaw,
-        ActorVitals {
-            level: 4,
-            max_health: bl2_p1_enemy_max_health(4, BANDIT_PSYCHO_HEALTH_MULT), // UNVERIFIED
-            max_shield: 0.0,
-        },
-        None,
-        Some("captain_flynt_wave"),
-        flynt_visible,
-        !flynt_defeated,
-    ));
-    actors.push(ManagedStoryActor::hostile(
-        "flynt_marauder_1",
-        StoryActorArchetype::BanditMarauder,
-        anchor_yaw(origin, spawn_yaw_rad, [2920.0, 140.0, 0.0]),
-        face_player_yaw,
-        ActorVitals {
-            level: 4,
-            max_health: bl2_p1_enemy_max_health(4, BANDIT_MARAUDER_HEALTH_MULT), // UNVERIFIED
-            max_shield: 30.0,
-        },
-        None,
-        Some("captain_flynt_wave"),
-        flynt_visible,
-        !flynt_defeated,
-    ));
+    for (id, arch, off, level, hp_mult, max_shield, boss_key, wave_tag, visible, alive) in [
+        ("boom", StoryActorArchetype::BossBoom, [2100.0, -90.0, 0.0], 4u32, BOSS_BOOM_HEALTH_MULT, 40.0, Some(BOSS_ID_BOOM_BEWM), "boom_bewm_wave", bb_visible, !boom_bewm_defeated),
+        ("bewm", StoryActorArchetype::BossBewm, [2200.0, 90.0, 0.0], 4, BOSS_BEWM_HEALTH_MULT, 50.0, Some(BOSS_ID_BOOM_BEWM), "boom_bewm_wave", bb_visible, !boom_bewm_defeated),
+        ("captain_flynt", StoryActorArchetype::BossCaptainFlynt, [3050.0, 0.0, 0.0], 5, BOSS_CAPTAIN_FLYNT_HEALTH_MULT, 120.0, Some(BOSS_ID_CAPTAIN_FLYNT), "captain_flynt_wave", flynt_visible, !flynt_defeated),
+        ("flynt_psycho_1", StoryActorArchetype::BanditPsycho, [2920.0, -140.0, 0.0], 4, BANDIT_PSYCHO_HEALTH_MULT, 0.0, None, "captain_flynt_wave", flynt_visible, !flynt_defeated),
+        ("flynt_marauder_1", StoryActorArchetype::BanditMarauder, [2920.0, 140.0, 0.0], 4, BANDIT_MARAUDER_HEALTH_MULT, 30.0, None, "captain_flynt_wave", flynt_visible, !flynt_defeated),
+    ] {
+        actors.push(ManagedStoryActor::hostile(
+            id,
+            arch,
+            anchor_yaw(origin, spawn_yaw_rad, off),
+            face_player_yaw,
+            ActorVitals { level, max_health: bl2_p1_enemy_max_health(level, hp_mult), max_shield },
+            boss_key,
+            Some(wave_tag),
+            visible,
+            alive,
+        ));
+    }
 }
 
 fn init_chapter3_three_horns(
@@ -13847,31 +13475,6 @@ fn init_chapter3_three_horns(
     }
     interactables.push(power_socket);
 
-    // Wildlife Skag Pups in Three Horns Divide.
-    actors.push(ManagedStoryActor::hostile(
-        "three_horns_skag_pup_1",
-        StoryActorArchetype::SkagPup,
-        anchor_yaw(origin, spawn_yaw_rad, [900.0, -240.0, 0.0]),
-        face_player_yaw,
-        ActorVitals { level: 6, max_health: 90.0, max_shield: 0.0 },
-        None,
-        Some("three_horns_wildlife"),
-        true,
-        true,
-    ));
-    actors.push(ManagedStoryActor::hostile(
-        "three_horns_skag_pup_2",
-        StoryActorArchetype::SkagPup,
-        anchor_yaw(origin, spawn_yaw_rad, [980.0, 220.0, 0.0]),
-        face_player_yaw,
-        ActorVitals { level: 6, max_health: 90.0, max_shield: 0.0 },
-        None,
-        Some("three_horns_wildlife"),
-        true,
-        true,
-    ));
-
-    // Corporal Reiss friendly Crimson Raider NPC at the ambush camp (`UNVERIFIED` stand-in).
     let camp_pos = anchor_yaw(origin, spawn_yaw_rad, [1650.0, 0.0, 0.0]);
     let mut reiss = ManagedStoryActor::friendly(
         "corporal_reiss",
@@ -13883,29 +13486,24 @@ fn init_chapter3_three_horns(
     reiss.display_name = "Corporal Reiss".to_string();
     actors.push(reiss);
 
-    // Reiss ambush Bandits (`BanditPsycho` + `BanditMarauder`).
-    actors.push(ManagedStoryActor::hostile(
-        "reiss_bandit_psycho",
-        StoryActorArchetype::BanditPsycho,
-        anchor_yaw(origin, spawn_yaw_rad, [1600.0, -110.0, 0.0]),
-        face_player_yaw,
-        ActorVitals { level: 7, max_health: 140.0, max_shield: 0.0 },
-        None,
-        Some("reiss_bandit_wave"),
-        !bandits_done,
-        !bandits_done,
-    ));
-    actors.push(ManagedStoryActor::hostile(
-        "reiss_bandit_marauder",
-        StoryActorArchetype::BanditMarauder,
-        camp_pos,
-        face_player_yaw,
-        ActorVitals { level: 7, max_health: 160.0, max_shield: 40.0 },
-        None,
-        Some("reiss_bandit_wave"),
-        !bandits_done,
-        !bandits_done,
-    ));
+    for (id, arch, pos, level, max_health, max_shield, wave_tag, active) in [
+        ("three_horns_skag_pup_1", StoryActorArchetype::SkagPup, anchor_yaw(origin, spawn_yaw_rad, [900.0, -240.0, 0.0]), 6u32, 90.0, 0.0, "three_horns_wildlife", true),
+        ("three_horns_skag_pup_2", StoryActorArchetype::SkagPup, anchor_yaw(origin, spawn_yaw_rad, [980.0, 220.0, 0.0]), 6, 90.0, 0.0, "three_horns_wildlife", true),
+        ("reiss_bandit_psycho", StoryActorArchetype::BanditPsycho, anchor_yaw(origin, spawn_yaw_rad, [1600.0, -110.0, 0.0]), 7, 140.0, 0.0, "reiss_bandit_wave", !bandits_done),
+        ("reiss_bandit_marauder", StoryActorArchetype::BanditMarauder, camp_pos, 7, 160.0, 40.0, "reiss_bandit_wave", !bandits_done),
+    ] {
+        actors.push(ManagedStoryActor::hostile(
+            id,
+            arch,
+            pos,
+            face_player_yaw,
+            ActorVitals { level, max_health, max_shield },
+            None,
+            Some(wave_tag),
+            active,
+            active,
+        ));
+    }
 
     // Reiss Power Core pickup (available once bandits are defeated or already collected).
     if bandits_done || core_collected {
@@ -14207,7 +13805,6 @@ fn apply_boss_hp_threshold_transitions(
         if actor.boss_signature_phase == BossSignaturePhase::Standard {
             actor.boss_signature_phase = BossSignaturePhase::KnuckleDraggerEnragedFrenzy;
         }
-        actor.boss_signature_cooldown_sec = actor.boss_signature_cooldown_sec.min(1.0);
         combat_sfx.push(StoryWorldSfxEvent {
             event_name: BULLYMONG_VOX_ROAR_SFX,
             position_uu: actor.feet_pos_uu,
@@ -14528,6 +14125,21 @@ fn find_blocking_door_for_step(
     None
 }
 
+fn is_opening_vo_suppressed_by_live_kismet(event_name: &str) -> bool {
+    matches!(
+        event_name,
+        VO_EP1_INTRO_DIG
+            | VO_EP1_INTRO_ALIVE
+            | VO_EP1_INTRO_ECHO
+            | VO_EP1_ECHO_HANDOVER
+            | VO_EP1_FOLLOW_GO
+            | VO_EP1_ANGEL_ECHO
+            | VO_EP2_LIARS_BERG_ARRIVAL
+            | VO_EP3_ARRIVAL_SCOOTER
+            | VO_SANCTUARY_FIRST_ARRIVAL
+    )
+}
+
 fn is_one_shot_ep1_opening_vo(event_name: &str) -> bool {
     matches!(
         event_name,
@@ -14704,8 +14316,6 @@ fn stamp_claptrap_blind_idle(actors: &mut [ManagedStoryActor]) {
         ct.wave_timer_sec = 0.0;
         ct.talk_timer_sec = 0.0;
         ct.waiting_for_player = false;
-        ct.midleg_checkin_remaining_sec = 0.0;
-        ct.beckon_cooldown_sec = 0.0;
     }
 }
 
@@ -19635,7 +19245,6 @@ mod tests {
         let mut ctrl = EarlyCampaignController::for_map("Glacial_P", origin, save, portals).with_cooked_chapter1_anchors(anchors);
         if let Some(ct) = ctrl.actors.iter_mut().find(|a| a.id == "claptrap") {
             ct.feet_pos_uu = ct_start;
-            ct.home_pos_uu = ct_start;
             ct.move_waypoints_uu.clear();
         }
         let _ = ctrl.step(0.05, kd_pos, 0.0, &mut doors);
