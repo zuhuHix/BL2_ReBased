@@ -45,9 +45,20 @@ pub const HIRC_SWITCH_CNTR: u8 = 0x06;
 pub const HIRC_ACTOR_MIXER: u8 = 0x07;
 pub const HIRC_BUS: u8 = 0x08;
 pub const HIRC_LAYER_CNTR: u8 = 0x09;
+pub const HIRC_MUSIC_SEGMENT: u8 = 0x0A;
+pub const HIRC_MUSIC_TRACK: u8 = 0x0B;
+pub const HIRC_MUSIC_SWITCH_CNTR: u8 = 0x0C;
+pub const HIRC_MUSIC_RAN_SEQ_CNTR: u8 = 0x0D;
 
 /// Action type value observed on Play actions in BL2 bank version 62 (UNVERIFIED name).
 pub const HIRC_ACTION_PLAY: u16 = 0x0403;
+
+/// Verified BL2 Wwise music state group ID: `fnv1_32("Music_States")` (observed on 78/78 BL2 `MusicSwitchCntr`s).
+pub const STATE_GROUP_MUSIC_STATES: u32 = 0x64c5_8dfb;
+/// Verified BL2 Wwise combat music state ID: `fnv1_32("Music_Combat")`.
+pub const STATE_MUSIC_COMBAT: u32 = 0xeb23_9e75;
+/// Observed default exploration/ambient music state ID in BL2 `Music_States` (`UNVERIFIED` name string).
+pub const STATE_MUSIC_EXPLORE_DEFAULT: u32 = 0xc2f9_e7e1;
 
 /// Verified BL2 Wwise switch group ID: `fnv1_32("FirstOrThirdPerson")`.
 pub const SWITCH_GROUP_FIRST_OR_THIRD_PERSON: u32 = 0x336a_82e2;
@@ -95,6 +106,8 @@ pub fn known_switch_name(id: u32) -> Option<&'static str> {
         SWITCH_PM_SNOW => Some("PM_Snow"),
         SWITCH_PM_ICE => Some("PM_Ice"),
         SWITCH_PM_SAND => Some("PM_Sand"),
+        STATE_GROUP_MUSIC_STATES => Some("Music_States"),
+        STATE_MUSIC_COMBAT => Some("Music_Combat"),
         _ => None,
     }
 }
@@ -1154,6 +1167,153 @@ pub struct HircContainer {
     body: Vec<u8>,
 }
 
+/// Decoded Wwise bank v62 `CAkMusicSegment` (`0x0A`) object.
+///
+/// Layout verified empirically against 205/205 `MusicSegment` objects across all 34 installed base + DLC
+/// Borderlands 2 `*Audio_Banks*.pck` archives (0 failures, exact end-of-body agreement).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HircMusicSegment {
+    pub id: u32,
+    pub children: Vec<u32>,
+    pub duration_ms: f64,
+}
+
+/// One `AkBankSourceData` entry inside a Wwise bank v62 `CAkMusicTrack` (`0x0B`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HircMusicTrackSource {
+    pub plugin_id: u32,
+    /// `0` = in-bank (`DIDX`/`DATA`), `1` = streamed (`Audio_Streaming.pck`), `2` = prefetch streamed.
+    pub stream_type: u32,
+    pub source_id: u32,
+    pub file_id: u32,
+}
+
+/// Decoded Wwise bank v62 `CAkMusicTrack` (`0x0B`) object.
+///
+/// Layout verified empirically against 199/199 `MusicTrack` objects across all 34 installed base + DLC
+/// Borderlands 2 `*Audio_Banks*.pck` archives (0 failures, exact end-of-body agreement).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HircMusicTrack {
+    pub id: u32,
+    pub sources: Vec<HircMusicTrackSource>,
+    pub playlist_source_ids: Vec<u32>,
+    pub track_type: u32,
+    pub look_ahead_time_ms: i32,
+}
+
+impl HircMusicTrack {
+    /// Converts this track's playable sources into leaf [`HircSound`] descriptors (preferring playlist order when
+    /// present, falling back to `sources` order; deduplicated by `source_id`).
+    pub fn leaf_sounds(&self) -> Vec<HircSound> {
+        let mut out = Vec::with_capacity(self.sources.len());
+        let mut seen = DetSet::default();
+        if !self.playlist_source_ids.is_empty() {
+            for &pl_sid in &self.playlist_source_ids {
+                if pl_sid == 0 {
+                    continue;
+                }
+                if let Some(src) = self
+                    .sources
+                    .iter()
+                    .find(|s| s.source_id == pl_sid || s.file_id == pl_sid)
+                {
+                    let media_id = if src.source_id != 0 { src.source_id } else { src.file_id };
+                    if media_id != 0 && seen.insert(media_id) {
+                        out.push(HircSound {
+                            id: self.id,
+                            plugin_id: src.plugin_id,
+                            stream_type: src.stream_type,
+                            source_id: media_id,
+                        });
+                    }
+                }
+            }
+        }
+        for src in &self.sources {
+            let media_id = if src.source_id != 0 { src.source_id } else { src.file_id };
+            if media_id != 0 && seen.insert(media_id) {
+                out.push(HircSound {
+                    id: self.id,
+                    plugin_id: src.plugin_id,
+                    stream_type: src.stream_type,
+                    source_id: media_id,
+                });
+            }
+        }
+        out
+    }
+}
+
+/// One switch/state association (`ulSwitchID` -> `ulNodeID`) inside a Wwise bank v62 `CAkMusicSwitchCntr` (`0x0C`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MusicSwitchAssoc {
+    pub switch_id: u32,
+    pub node_id: u32,
+}
+
+/// Decoded Wwise bank v62 `CAkMusicSwitchCntr` (`0x0C`) object.
+///
+/// Layout verified empirically against 78/78 `MusicSwitchCntr` objects across all 34 installed base + DLC
+/// Borderlands 2 `*Audio_Banks*.pck` archives (0 failures, exact end-of-body agreement).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HircMusicSwitchContainer {
+    pub id: u32,
+    /// `0` = Switch group, `1` = State group.
+    pub group_type: u32,
+    /// FNV-1 32-bit hash of the state/switch group (e.g. [`STATE_GROUP_MUSIC_STATES`]).
+    pub group_id: u32,
+    /// Default state/switch ID when no caller-supplied preferred switch matches.
+    pub default_switch: u32,
+    pub is_continue_playback: bool,
+    pub children: Vec<u32>,
+    pub assocs: Vec<MusicSwitchAssoc>,
+}
+
+impl HircMusicSwitchContainer {
+    /// Selects target child node ID(s) for `preferred_switches` (in priority order):
+    /// 1. First switch/state ID in `preferred_switches` that appears in `assocs` with a non-zero `node_id`.
+    /// 2. Otherwise `default_switch` if it appears in `assocs` with a non-zero `node_id`.
+    /// 3. Otherwise falls back to `children` (or all non-zero `assocs` nodes if `children` is empty).
+    ///
+    /// Returns `(selected_node_ids, matched_switch_id)`.
+    pub fn select_children(&self, preferred_switches: &[u32]) -> (Vec<u32>, Option<u32>) {
+        for &pref in preferred_switches {
+            if let Some(assoc) = self.assocs.iter().find(|a| a.switch_id == pref && a.node_id != 0) {
+                return (vec![assoc.node_id], Some(pref));
+            }
+        }
+        if self.default_switch != 0
+            && let Some(assoc) = self
+                .assocs
+                .iter()
+                .find(|a| a.switch_id == self.default_switch && a.node_id != 0)
+        {
+            return (vec![assoc.node_id], Some(self.default_switch));
+        }
+        if !self.children.is_empty() {
+            return (self.children.clone(), None);
+        }
+        let fallback: Vec<u32> = self
+            .assocs
+            .iter()
+            .filter_map(|a| (a.node_id != 0).then_some(a.node_id))
+            .collect();
+        (fallback, None)
+    }
+}
+
+/// Decoded Wwise bank v62 `CAkMusicRanSeqCntr` (`0x0D`) object.
+///
+/// Layout verified empirically against 209/209 `MusicRanSeqCntr` objects across all 34 installed base + DLC
+/// Borderlands 2 `*Audio_Banks*.pck` archives (0 failures, exact end-of-body agreement).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HircMusicRanSeqContainer {
+    pub id: u32,
+    pub children: Vec<u32>,
+    /// Non-zero `segmentID` entries referenced by the container's playlist tree, in playlist order.
+    pub playlist_segment_ids: Vec<u32>,
+}
+
 /// Parsed Wwise sound bank (`BKHD`, `DIDX`, `DATA`, `HIRC`, `STID`).
 #[derive(Debug, Clone)]
 pub struct WwiseBank {
@@ -1172,7 +1332,15 @@ pub struct WwiseBank {
     pub containers: DetMap<u32, HircContainer>,
     /// Fully parsed Wwise bank v62 `SwitchCntr` (`0x06`) objects keyed by container ID.
     pub switch_containers: DetMap<u32, HircSwitchContainer>,
-    /// All HIRC audio-node IDs (`Sound` + container types) in this bank, used by container child extraction.
+    /// Fully parsed Wwise bank v62 `CAkMusicSegment` (`0x0A`) objects keyed by object ID.
+    pub music_segments: DetMap<u32, HircMusicSegment>,
+    /// Fully parsed Wwise bank v62 `CAkMusicTrack` (`0x0B`) objects keyed by object ID.
+    pub music_tracks: DetMap<u32, HircMusicTrack>,
+    /// Fully parsed Wwise bank v62 `CAkMusicSwitchCntr` (`0x0C`) objects keyed by object ID.
+    pub music_switch_containers: DetMap<u32, HircMusicSwitchContainer>,
+    /// Fully parsed Wwise bank v62 `CAkMusicRanSeqCntr` (`0x0D`) objects keyed by object ID.
+    pub music_ran_seq_containers: DetMap<u32, HircMusicRanSeqContainer>,
+    /// All HIRC audio-node IDs (`Sound` + container + interactive music types) in this bank.
     audio_node_ids: DetSet<u32>,
     /// Total HIRC objects parsed (including Settings, Bus, etc.).
     pub hirc_object_count: usize,
@@ -1218,6 +1386,10 @@ impl WwiseBank {
         let mut sounds = DetMap::default();
         let mut containers = DetMap::default();
         let mut switch_containers = DetMap::default();
+        let mut music_segments = DetMap::default();
+        let mut music_tracks = DetMap::default();
+        let mut music_switch_containers = DetMap::default();
+        let mut music_ran_seq_containers = DetMap::default();
         let mut audio_node_ids = DetSet::default();
         let mut hirc_object_count = 0usize;
 
@@ -1313,6 +1485,10 @@ impl WwiseBank {
                         &mut sounds,
                         &mut containers,
                         &mut switch_containers,
+                        &mut music_segments,
+                        &mut music_tracks,
+                        &mut music_switch_containers,
+                        &mut music_ran_seq_containers,
                         &mut audio_node_ids,
                     )?;
                 }
@@ -1377,6 +1553,10 @@ impl WwiseBank {
             sounds,
             containers,
             switch_containers,
+            music_segments,
+            music_tracks,
+            music_switch_containers,
+            music_ran_seq_containers,
             audio_node_ids,
             hirc_object_count,
         })
@@ -1406,13 +1586,24 @@ impl WwiseBank {
         })
     }
 
-    /// Extracts child audio-node IDs for a HIRC container (`RanSeqCntr`, `SwitchCntr`, `ActorMixer`, `LayerCntr`).
+    /// Extracts child audio-node IDs for a HIRC container (`RanSeqCntr`, `SwitchCntr`, `ActorMixer`, `LayerCntr`,
+    /// or interactive music containers `MusicSegment`, `MusicSwitchCntr`, `MusicRanSeqCntr`).
     ///
-    /// For parsed Wwise bank v62 `SwitchCntr` objects, returns the parsed `Children` list directly; otherwise
-    /// falls back to the `[u32 count][u32 id; count]` heuristic matching `tools/audio_census.py` (**UNVERIFIED**).
+    /// For parsed Wwise bank v62 `SwitchCntr` and interactive music containers, returns the parsed `Children` list
+    /// directly; otherwise falls back to the `[u32 count][u32 id; count]` heuristic matching
+    /// `tools/audio_census.py` (**UNVERIFIED**).
     pub fn container_children(&self, container_id: u32) -> Vec<u32> {
         if let Some(sw) = self.switch_containers.get(&container_id) {
             return sw.children.clone();
+        }
+        if let Some(msw) = self.music_switch_containers.get(&container_id) {
+            return msw.children.clone();
+        }
+        if let Some(mrs) = self.music_ran_seq_containers.get(&container_id) {
+            return mrs.children.clone();
+        }
+        if let Some(seg) = self.music_segments.get(&container_id) {
+            return seg.children.clone();
         }
         let Some(container) = self.containers.get(&container_id) else {
             return Vec::new();
@@ -1487,6 +1678,68 @@ impl WwiseBank {
         }
         if let Some(&sound) = self.sounds.get(&node_id) {
             out.push(sound);
+            return;
+        }
+        if let Some(track) = self.music_tracks.get(&node_id) {
+            out.extend(track.leaf_sounds());
+            return;
+        }
+        if let Some(seg) = self.music_segments.get(&node_id) {
+            for &child_id in &seg.children {
+                self.collect_leaf_sounds(
+                    child_id,
+                    depth + 1,
+                    preferred_switches,
+                    visited,
+                    out,
+                    switch_trace.as_deref_mut(),
+                );
+            }
+            return;
+        }
+        if let Some(msw) = self.music_switch_containers.get(&node_id) {
+            let (selected, matched) = msw.select_children(preferred_switches);
+            if let Some(trace) = switch_trace.as_deref_mut() {
+                trace.push(MatchedSwitchTrace {
+                    container_id: msw.id,
+                    group_id: msw.group_id,
+                    matched_switch: matched,
+                    branch_count: msw.assocs.len(),
+                });
+            }
+            for child_id in selected {
+                self.collect_leaf_sounds(
+                    child_id,
+                    depth + 1,
+                    preferred_switches,
+                    visited,
+                    out,
+                    switch_trace.as_deref_mut(),
+                );
+            }
+            return;
+        }
+        if let Some(mrs) = self.music_ran_seq_containers.get(&node_id) {
+            for &seg_id in &mrs.playlist_segment_ids {
+                self.collect_leaf_sounds(
+                    seg_id,
+                    depth + 1,
+                    preferred_switches,
+                    visited,
+                    out,
+                    switch_trace.as_deref_mut(),
+                );
+            }
+            for &child_id in &mrs.children {
+                self.collect_leaf_sounds(
+                    child_id,
+                    depth + 1,
+                    preferred_switches,
+                    visited,
+                    out,
+                    switch_trace.as_deref_mut(),
+                );
+            }
             return;
         }
         if let Some(sw) = self.switch_containers.get(&node_id) {
@@ -3307,6 +3560,7 @@ fn parse_stid(data: &[u8], out: &mut BTreeMap<u32, String>) -> Result<(), WwiseE
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_hirc(
     data: &[u8],
     events: &mut DetMap<u32, HircEvent>,
@@ -3314,6 +3568,10 @@ fn parse_hirc(
     sounds: &mut DetMap<u32, HircSound>,
     containers: &mut DetMap<u32, HircContainer>,
     switch_containers: &mut DetMap<u32, HircSwitchContainer>,
+    music_segments: &mut DetMap<u32, HircMusicSegment>,
+    music_tracks: &mut DetMap<u32, HircMusicTrack>,
+    music_switch_containers: &mut DetMap<u32, HircMusicSwitchContainer>,
+    music_ran_seq_containers: &mut DetMap<u32, HircMusicRanSeqContainer>,
     audio_node_ids: &mut DetSet<u32>,
 ) -> Result<usize, WwiseError> {
     if data.is_empty() {
@@ -3393,6 +3651,30 @@ fn parse_hirc(
                 }
                 containers.insert(id, HircContainer { id, kind, body: body.to_vec() });
                 audio_node_ids.insert(id);
+            }
+            HIRC_MUSIC_SEGMENT => {
+                if let Some(seg) = parse_music_segment_v62(body) {
+                    music_segments.insert(id, seg);
+                    audio_node_ids.insert(id);
+                }
+            }
+            HIRC_MUSIC_TRACK => {
+                if let Some(track) = parse_music_track_v62(body) {
+                    music_tracks.insert(id, track);
+                    audio_node_ids.insert(id);
+                }
+            }
+            HIRC_MUSIC_SWITCH_CNTR => {
+                if let Some(msw) = parse_music_switch_container_v62(body) {
+                    music_switch_containers.insert(id, msw);
+                    audio_node_ids.insert(id);
+                }
+            }
+            HIRC_MUSIC_RAN_SEQ_CNTR => {
+                if let Some(mrs) = parse_music_ran_seq_container_v62(body) {
+                    music_ran_seq_containers.insert(id, mrs);
+                    audio_node_ids.insert(id);
+                }
             }
             _ => {}
         }
@@ -3574,6 +3856,409 @@ pub fn parse_switch_container_v62(body: &[u8]) -> Option<HircSwitchContainer> {
         is_continuous_validation: b_cont != 0,
         children,
         switch_list,
+    })
+}
+
+/// Strictly advances `pos` past a Wwise bank version 62 `NodeBaseParams` block (shared by `0x0A`–`0x0D` music
+/// HIRC objects), including variable-length `StateChunk` groups (`ulNumStateGroups` -> `ulStateGroupID`,
+/// `eStateSyncType`, `uNumStates`, `[ulStateID, ulStateInstanceID]`).
+fn skip_node_base_params_v62(body: &[u8], pos: &mut usize) -> Option<()> {
+    let take_u8 = |p: &mut usize| -> Option<u8> {
+        let b = *body.get(*p)?;
+        *p = p.checked_add(1)?;
+        Some(b)
+    };
+    let take_u16 = |p: &mut usize| -> Option<u16> {
+        let end = p.checked_add(2)?;
+        if end > body.len() {
+            return None;
+        }
+        let v = read_u16_le(body, *p);
+        *p = end;
+        Some(v)
+    };
+    let take_u32 = |p: &mut usize| -> Option<u32> {
+        let end = p.checked_add(4)?;
+        if end > body.len() {
+            return None;
+        }
+        let v = read_u32_le(body, *p);
+        *p = end;
+        Some(v)
+    };
+    let skip = |p: &mut usize, n: usize| -> Option<()> {
+        let end = p.checked_add(n)?;
+        if end > body.len() {
+            return None;
+        }
+        *p = end;
+        Some(())
+    };
+
+    // 1. NodeInitialFxParams
+    let _b_override_fx = take_u8(pos)?;
+    let u_num_fx = usize::from(take_u8(pos)?);
+    if u_num_fx > 0 {
+        skip(pos, 1usize.checked_add(u_num_fx.checked_mul(7)?)?)?;
+    }
+
+    // 2. OverrideBusId (4) + DirectParentID (4) + Priority flags (2)
+    skip(pos, 10)?;
+
+    // 3. NodeInitialParams: AkPropBundle + RangedModifiers
+    let c_props = usize::from(take_u8(pos)?);
+    skip(pos, c_props.checked_mul(5)?)?;
+    let c_ranged = usize::from(take_u8(pos)?);
+    skip(pos, c_ranged.checked_mul(9)?)?;
+
+    // 4. PositioningParams
+    let b_pos_override = take_u8(pos)?;
+    if b_pos_override != 0 {
+        let b_is_3d = take_u8(pos)?;
+        if b_is_3d == 0 {
+            skip(pos, 1)?;
+        } else {
+            let e_3d_pos_type = take_u32(pos)?;
+            skip(pos, 5)?;
+            if e_3d_pos_type == 3 {
+                skip(pos, 1)?;
+            } else {
+                skip(pos, 10)?;
+                let n_verts = usize::try_from(take_u32(pos)?).ok()?;
+                skip(pos, n_verts.checked_mul(16)?)?;
+                let n_pl = usize::try_from(take_u32(pos)?).ok()?;
+                skip(pos, n_pl.checked_mul(20)?)?;
+            }
+        }
+    }
+
+    // 5. AdvSettingsParams (9 bytes)
+    skip(pos, 9)?;
+
+    // 6. StateChunk: ulNumStateGroups (u32), per group: ulStateGroupID (4) + eStateSyncType (1) +
+    //    uNumStates (u16) + [ulStateID (4), ulStateInstanceID (4)] * uNumStates.
+    let num_state_groups = usize::try_from(take_u32(pos)?).ok()?;
+    if num_state_groups > 64 {
+        return None;
+    }
+    for _ in 0..num_state_groups {
+        skip(pos, 5)?;
+        let num_states = usize::from(take_u16(pos)?);
+        if num_states > 256 {
+            return None;
+        }
+        skip(pos, num_states.checked_mul(8)?)?;
+    }
+
+    // 7. InitialRTPC
+    let num_rtpc = usize::from(take_u16(pos)?);
+    for _ in 0..num_rtpc {
+        skip(pos, 13)?;
+        let ul_size = usize::from(take_u16(pos)?);
+        skip(pos, ul_size.checked_mul(12)?)?;
+    }
+    Some(())
+}
+
+/// Parses a Wwise bank version 62 `MusicNodeParams` block (`NodeBaseParams` + `Children` + 23-byte
+/// `AkMeterInfo` + `Stingers`), returning its child node IDs.
+fn parse_music_node_params_v62(body: &[u8], pos: &mut usize) -> Option<Vec<u32>> {
+    skip_node_base_params_v62(body, pos)?;
+    let end = pos.checked_add(4)?;
+    if end > body.len() {
+        return None;
+    }
+    let num_childs = usize::try_from(read_u32_le(body, *pos)).ok()?;
+    *pos = end;
+    if num_childs > MAX_CONTAINER_CHILDREN {
+        return None;
+    }
+    let mut children = Vec::with_capacity(num_childs);
+    for _ in 0..num_childs {
+        let next = pos.checked_add(4)?;
+        if next > body.len() {
+            return None;
+        }
+        children.push(read_u32_le(body, *pos));
+        *pos = next;
+    }
+    // AkMeterInfo (23 bytes: fGridPeriod f64, fGridOffset f64, fTempo f32, uTimeSigNumBeatsBar u8,
+    // uTimeSigBeatValue u8, bMeterInfoFlag u8)
+    let after_meter = pos.checked_add(23)?;
+    if after_meter > body.len() {
+        return None;
+    }
+    *pos = after_meter;
+
+    // Stingers: ulNumStingers (u32) + 24 bytes per stinger.
+    let after_stinger_count = pos.checked_add(4)?;
+    if after_stinger_count > body.len() {
+        return None;
+    }
+    let num_stingers = usize::try_from(read_u32_le(body, *pos)).ok()?;
+    *pos = after_stinger_count;
+    if num_stingers > MAX_CONTAINER_CHILDREN {
+        return None;
+    }
+    let after_stingers = pos.checked_add(num_stingers.checked_mul(24)?)?;
+    if after_stingers > body.len() {
+        return None;
+    }
+    *pos = after_stingers;
+    Some(children)
+}
+
+/// Parses a Wwise bank version 62 `MusicTransNodeParams` block (`MusicNodeParams` + `TransitionRules` of 79 bytes
+/// each), returning its child node IDs.
+fn parse_music_trans_node_params_v62(body: &[u8], pos: &mut usize) -> Option<Vec<u32>> {
+    let children = parse_music_node_params_v62(body, pos)?;
+    let after_rule_count = pos.checked_add(4)?;
+    if after_rule_count > body.len() {
+        return None;
+    }
+    let num_rules = usize::try_from(read_u32_le(body, *pos)).ok()?;
+    *pos = after_rule_count;
+    if num_rules > MAX_CONTAINER_CHILDREN {
+        return None;
+    }
+    let after_rules = pos.checked_add(num_rules.checked_mul(79)?)?;
+    if after_rules > body.len() {
+        return None;
+    }
+    *pos = after_rules;
+    Some(children)
+}
+
+/// Strictly parses a Wwise bank version 62 `CAkMusicSegment` (`0x0A`) HIRC body (starting at `ulID`).
+///
+/// Verified against 205/205 `MusicSegment` objects across all 34 installed BL2 base + DLC `*Audio_Banks*.pck`
+/// archives with 0 failures and exact end-of-body agreement.
+pub fn parse_music_segment_v62(body: &[u8]) -> Option<HircMusicSegment> {
+    if body.len() < 4 {
+        return None;
+    }
+    let id = read_u32_le(body, 0);
+    let mut pos = 4usize;
+    let children = parse_music_node_params_v62(body, &mut pos)?;
+    let after_dur = pos.checked_add(8)?;
+    if after_dur > body.len() {
+        return None;
+    }
+    let duration_ms = f64::from_bits(read_u64_le(body, pos));
+    pos = after_dur;
+    if !duration_ms.is_finite() || duration_ms < 0.0 {
+        return None;
+    }
+    let after_mk_count = pos.checked_add(4)?;
+    if after_mk_count > body.len() {
+        return None;
+    }
+    let num_markers = usize::try_from(read_u32_le(body, pos)).ok()?;
+    pos = after_mk_count;
+    if num_markers > MAX_CONTAINER_CHILDREN {
+        return None;
+    }
+    pos = pos.checked_add(num_markers.checked_mul(12)?)?;
+    if pos != body.len() {
+        return None;
+    }
+    Some(HircMusicSegment { id, children, duration_ms })
+}
+
+/// Strictly parses a Wwise bank version 62 `CAkMusicTrack` (`0x0B`) HIRC body (starting at `ulID`).
+///
+/// Verified against 199/199 `MusicTrack` objects across all 34 installed BL2 base + DLC `*Audio_Banks*.pck`
+/// archives with 0 failures and exact end-of-body agreement.
+pub fn parse_music_track_v62(body: &[u8]) -> Option<HircMusicTrack> {
+    let take_u32 = |p: &mut usize| -> Option<u32> {
+        let end = p.checked_add(4)?;
+        if end > body.len() {
+            return None;
+        }
+        let v = read_u32_le(body, *p);
+        *p = end;
+        Some(v)
+    };
+    let skip = |p: &mut usize, n: usize| -> Option<()> {
+        let end = p.checked_add(n)?;
+        if end > body.len() {
+            return None;
+        }
+        *p = end;
+        Some(())
+    };
+
+    let mut pos = 0usize;
+    let id = take_u32(&mut pos)?;
+    let num_sources = usize::try_from(take_u32(&mut pos)?).ok()?;
+    if num_sources > MAX_CONTAINER_CHILDREN {
+        return None;
+    }
+    let mut sources = Vec::with_capacity(num_sources);
+    for _ in 0..num_sources {
+        let plugin_id = take_u32(&mut pos)?;
+        let stream_type = take_u32(&mut pos)?;
+        let source_id = take_u32(&mut pos)?;
+        let file_id = take_u32(&mut pos)?;
+        if stream_type != 1 {
+            // Embedded (0) or prefetch-streamed (2): uFileOffset (4) + uInMemoryMediaSize (4).
+            skip(&mut pos, 8)?;
+        }
+        // uSourceBits (1 byte)
+        skip(&mut pos, 1)?;
+        // Source plugin parameter payload when plugin type nibble == 2 (e.g. generator/silence).
+        if (plugin_id & 0x0F) == 2 {
+            let param_size = usize::try_from(take_u32(&mut pos)?).ok()?;
+            skip(&mut pos, param_size)?;
+        }
+        sources.push(HircMusicTrackSource {
+            plugin_id,
+            stream_type,
+            source_id,
+            file_id,
+        });
+    }
+
+    let num_playlist = usize::try_from(take_u32(&mut pos)?).ok()?;
+    if num_playlist > MAX_CONTAINER_CHILDREN {
+        return None;
+    }
+    let mut playlist_source_ids = Vec::with_capacity(num_playlist);
+    for _ in 0..num_playlist {
+        // AkTrackSrcInfo (40 bytes): trackID(4), sourceID(4), fPlayAt(8), fBeginTrim(8), fEndTrim(8), fSrcDuration(8)
+        let _track_id = take_u32(&mut pos)?;
+        let pl_source_id = take_u32(&mut pos)?;
+        skip(&mut pos, 32)?;
+        if pl_source_id != 0 {
+            playlist_source_ids.push(pl_source_id);
+        }
+    }
+    if num_playlist > 0 {
+        // numSubTrack (u32) is serialized only when numPlaylistItem > 0 (verified on 4/4 zero-playlist DLC tracks).
+        let _num_sub_track = take_u32(&mut pos)?;
+    }
+
+    skip_node_base_params_v62(body, &mut pos)?;
+
+    let track_type = take_u32(&mut pos)?;
+    let look_ahead_time_ms = take_u32(&mut pos)? as i32;
+    if pos != body.len() {
+        return None;
+    }
+    Some(HircMusicTrack {
+        id,
+        sources,
+        playlist_source_ids,
+        track_type,
+        look_ahead_time_ms,
+    })
+}
+
+/// Strictly parses a Wwise bank version 62 `CAkMusicSwitchCntr` (`0x0C`) HIRC body (starting at `ulID`).
+///
+/// Verified against 78/78 `MusicSwitchCntr` objects across all 34 installed BL2 base + DLC `*Audio_Banks*.pck`
+/// archives with 0 failures and exact end-of-body agreement.
+pub fn parse_music_switch_container_v62(body: &[u8]) -> Option<HircMusicSwitchContainer> {
+    let take_u8 = |p: &mut usize| -> Option<u8> {
+        let b = *body.get(*p)?;
+        *p = p.checked_add(1)?;
+        Some(b)
+    };
+    let take_u32 = |p: &mut usize| -> Option<u32> {
+        let end = p.checked_add(4)?;
+        if end > body.len() {
+            return None;
+        }
+        let v = read_u32_le(body, *p);
+        *p = end;
+        Some(v)
+    };
+
+    let mut pos = 0usize;
+    let id = take_u32(&mut pos)?;
+    let children = parse_music_trans_node_params_v62(body, &mut pos)?;
+
+    let group_type = take_u32(&mut pos)?;
+    if group_type > 1 {
+        return None;
+    }
+    let group_id = take_u32(&mut pos)?;
+    let default_switch = take_u32(&mut pos)?;
+    let b_cont = take_u8(&mut pos)?;
+    if b_cont > 1 {
+        return None;
+    }
+    let num_assocs = usize::try_from(take_u32(&mut pos)?).ok()?;
+    if num_assocs > MAX_CONTAINER_CHILDREN {
+        return None;
+    }
+    let mut assocs = Vec::with_capacity(num_assocs);
+    for _ in 0..num_assocs {
+        let switch_id = take_u32(&mut pos)?;
+        let node_id = take_u32(&mut pos)?;
+        assocs.push(MusicSwitchAssoc { switch_id, node_id });
+    }
+    if pos != body.len() {
+        return None;
+    }
+    Some(HircMusicSwitchContainer {
+        id,
+        group_type,
+        group_id,
+        default_switch,
+        is_continue_playback: b_cont != 0,
+        children,
+        assocs,
+    })
+}
+
+/// Strictly parses a Wwise bank version 62 `CAkMusicRanSeqCntr` (`0x0D`) HIRC body (starting at `ulID`).
+///
+/// Verified against 209/209 `MusicRanSeqCntr` objects across all 34 installed BL2 base + DLC `*Audio_Banks*.pck`
+/// archives with 0 failures and exact end-of-body agreement.
+pub fn parse_music_ran_seq_container_v62(body: &[u8]) -> Option<HircMusicRanSeqContainer> {
+    let take_u32 = |p: &mut usize| -> Option<u32> {
+        let end = p.checked_add(4)?;
+        if end > body.len() {
+            return None;
+        }
+        let v = read_u32_le(body, *p);
+        *p = end;
+        Some(v)
+    };
+    let skip = |p: &mut usize, n: usize| -> Option<()> {
+        let end = p.checked_add(n)?;
+        if end > body.len() {
+            return None;
+        }
+        *p = end;
+        Some(())
+    };
+
+    let mut pos = 0usize;
+    let id = take_u32(&mut pos)?;
+    let children = parse_music_trans_node_params_v62(body, &mut pos)?;
+    let num_items = usize::try_from(take_u32(&mut pos)?).ok()?;
+    if num_items > MAX_CONTAINER_CHILDREN {
+        return None;
+    }
+    let mut playlist_segment_ids = Vec::new();
+    for _ in 0..num_items {
+        // AkMusicRanSeqPlaylistItem (26 bytes): segmentID(4), playlistItemID(4), numChildren(4), eRSType(4),
+        // Loop(2), Weight(4), wAvoidRepeatCount(2), bIsUsingWeight(1), bIsShuffle(1).
+        let segment_id = take_u32(&mut pos)?;
+        skip(&mut pos, 22)?;
+        if segment_id != 0 {
+            playlist_segment_ids.push(segment_id);
+        }
+    }
+    if pos != body.len() {
+        return None;
+    }
+    Some(HircMusicRanSeqContainer {
+        id,
+        children,
+        playlist_segment_ids,
     })
 }
 
@@ -4462,5 +5147,289 @@ mod vo_catalog_tests {
             "expected >= 120/132 Ep2_Pt1 sections to resolve to real .wem audio (got {total_resolved}/{})",
             ep2_sections.len()
         );
+    }
+
+    fn synth_minimal_node_base_params(state_group: Option<u32>) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0, 0]); // bIsOverrideParentFX, uNumFx
+        out.extend_from_slice(&[0u8; 10]); // OverrideBusId(4), DirectParentID(4), Priority(2)
+        out.extend_from_slice(&[0, 0]); // cProps, cRanged
+        out.push(0); // PositioningParams bOverride = 0
+        out.extend_from_slice(&[0u8; 9]); // AdvSettingsParams
+        if let Some(sg) = state_group {
+            out.extend_from_slice(&1u32.to_le_bytes()); // ulNumStateGroups = 1
+            out.extend_from_slice(&sg.to_le_bytes());
+            out.push(0); // eStateSyncType
+            out.extend_from_slice(&0u16.to_le_bytes()); // uNumStates = 0
+        } else {
+            out.extend_from_slice(&0u32.to_le_bytes()); // ulNumStateGroups = 0
+        }
+        out.extend_from_slice(&0u16.to_le_bytes()); // uNumRTPC = 0
+        out
+    }
+
+    fn synth_music_node_params(children: &[u32], state_group: Option<u32>) -> Vec<u8> {
+        let mut out = synth_minimal_node_base_params(state_group);
+        out.extend_from_slice(&(children.len() as u32).to_le_bytes());
+        for &c in children {
+            out.extend_from_slice(&c.to_le_bytes());
+        }
+        out.extend_from_slice(&[0u8; 23]); // AkMeterInfo
+        out.extend_from_slice(&0u32.to_le_bytes()); // ulNumStingers = 0
+        out
+    }
+
+    fn synth_music_track_body(id: u32, stream_type: u32, source_id: u32, include_playlist: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&id.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes()); // numSources
+        out.extend_from_slice(&0x0004_0001u32.to_le_bytes()); // plugin_id
+        out.extend_from_slice(&stream_type.to_le_bytes());
+        out.extend_from_slice(&source_id.to_le_bytes());
+        out.extend_from_slice(&source_id.to_le_bytes()); // file_id
+        if stream_type != 1 {
+            out.extend_from_slice(&0u32.to_le_bytes()); // uFileOffset
+            out.extend_from_slice(&64u32.to_le_bytes()); // uInMemoryMediaSize
+        }
+        out.push(0); // uSourceBits
+        if include_playlist {
+            out.extend_from_slice(&1u32.to_le_bytes()); // numPlaylistItem
+            out.extend_from_slice(&0u32.to_le_bytes()); // trackID
+            out.extend_from_slice(&source_id.to_le_bytes());
+            out.extend_from_slice(&[0u8; 32]); // 4 x f64 timings
+            out.extend_from_slice(&1u32.to_le_bytes()); // numSubTrack
+        } else {
+            out.extend_from_slice(&0u32.to_le_bytes()); // numPlaylistItem = 0 (omits numSubTrack)
+        }
+        out.extend_from_slice(&synth_minimal_node_base_params(None));
+        out.extend_from_slice(&0u32.to_le_bytes()); // eTrackType
+        out.extend_from_slice(&380i32.to_le_bytes()); // iLookAheadTime
+        out
+    }
+
+    fn synth_music_segment_body(id: u32, children: &[u32], duration_ms: f64) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&id.to_le_bytes());
+        out.extend_from_slice(&synth_music_node_params(children, None));
+        out.extend_from_slice(&duration_ms.to_bits().to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // ulNumMarkers
+        out
+    }
+
+    fn synth_music_ran_seq_body(id: u32, children: &[u32], playlist_segs: &[u32]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&id.to_le_bytes());
+        out.extend_from_slice(&synth_music_node_params(children, None));
+        out.extend_from_slice(&0u32.to_le_bytes()); // numRules
+        out.extend_from_slice(&(playlist_segs.len() as u32).to_le_bytes());
+        for &seg in playlist_segs {
+            out.extend_from_slice(&seg.to_le_bytes());
+            out.extend_from_slice(&[0u8; 22]);
+        }
+        out
+    }
+
+    fn synth_music_switch_body(
+        id: u32,
+        children: &[u32],
+        group_id: u32,
+        default_switch: u32,
+        assocs: &[(u32, u32)],
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&id.to_le_bytes());
+        out.extend_from_slice(&synth_music_node_params(children, Some(group_id)));
+        out.extend_from_slice(&1u32.to_le_bytes()); // 1 rule (79 bytes)
+        out.extend_from_slice(&[0u8; 79]);
+        out.extend_from_slice(&1u32.to_le_bytes()); // group_type = State
+        out.extend_from_slice(&group_id.to_le_bytes());
+        out.extend_from_slice(&default_switch.to_le_bytes());
+        out.push(0); // is_continue_playback
+        out.extend_from_slice(&(assocs.len() as u32).to_le_bytes());
+        for &(sw, node) in assocs {
+            out.extend_from_slice(&sw.to_le_bytes());
+            out.extend_from_slice(&node.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn synthetic_v62_interactive_music_hirc_0a_to_0d_resolves_explore_and_combat() {
+        let bank_id = fnv1_32("SynthMusicBank");
+        let ev_id = fnv1_32("Play_Music_SynthZone");
+        let action_id = 0x1001u32;
+        let msw_id = 0x2001u32;
+        let mrs_explore_id = 0x3001u32;
+        let mrs_combat_id = 0x3002u32;
+        let seg_explore_id = 0x4001u32;
+        let seg_combat_id = 0x4002u32;
+        let trk_explore_id = 0x5001u32;
+        let trk_combat_id = 0x5002u32;
+        let src_explore = 0x00AA_1001u32;
+        let src_combat = 0x00AA_2002u32;
+
+        let mut hirc_body = Vec::new();
+        let mut push_obj = |kind: u8, body: &[u8]| {
+            hirc_body.push(kind);
+            hirc_body.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            hirc_body.extend_from_slice(body);
+        };
+
+        // Track 1: streamed (stream_type=1), playlist=1
+        push_obj(HIRC_MUSIC_TRACK, &synth_music_track_body(trk_explore_id, 1, src_explore, true));
+        // Track 2: prefetch streamed (stream_type=2), playlist=0 (omits numSubTrack)
+        push_obj(HIRC_MUSIC_TRACK, &synth_music_track_body(trk_combat_id, 2, src_combat, false));
+        push_obj(HIRC_MUSIC_SEGMENT, &synth_music_segment_body(seg_explore_id, &[trk_explore_id], 90_000.0));
+        push_obj(HIRC_MUSIC_SEGMENT, &synth_music_segment_body(seg_combat_id, &[trk_combat_id], 60_000.0));
+        push_obj(
+            HIRC_MUSIC_RAN_SEQ_CNTR,
+            &synth_music_ran_seq_body(mrs_explore_id, &[seg_explore_id], &[0, seg_explore_id]),
+        );
+        push_obj(
+            HIRC_MUSIC_RAN_SEQ_CNTR,
+            &synth_music_ran_seq_body(mrs_combat_id, &[seg_combat_id], &[seg_combat_id]),
+        );
+        push_obj(
+            HIRC_MUSIC_SWITCH_CNTR,
+            &synth_music_switch_body(
+                msw_id,
+                &[mrs_explore_id, mrs_combat_id],
+                STATE_GROUP_MUSIC_STATES,
+                STATE_MUSIC_EXPLORE_DEFAULT,
+                &[
+                    (0, 0),
+                    (STATE_MUSIC_EXPLORE_DEFAULT, mrs_explore_id),
+                    (STATE_MUSIC_COMBAT, mrs_combat_id),
+                ],
+            ),
+        );
+
+        let mut act = Vec::new();
+        act.extend_from_slice(&action_id.to_le_bytes());
+        act.extend_from_slice(&HIRC_ACTION_PLAY.to_le_bytes());
+        act.extend_from_slice(&msw_id.to_le_bytes());
+        act.extend_from_slice(&[0, 0, 4]);
+        act.extend_from_slice(&bank_id.to_le_bytes());
+        push_obj(HIRC_ACTION, &act);
+
+        let mut ev = Vec::new();
+        ev.extend_from_slice(&ev_id.to_le_bytes());
+        ev.extend_from_slice(&1u32.to_le_bytes());
+        ev.extend_from_slice(&action_id.to_le_bytes());
+        push_obj(HIRC_EVENT, &ev);
+
+        let mut hirc = Vec::new();
+        hirc.extend_from_slice(&9u32.to_le_bytes());
+        hirc.extend_from_slice(&hirc_body);
+
+        let mut bkhd = Vec::new();
+        bkhd.extend_from_slice(&62u32.to_le_bytes());
+        bkhd.extend_from_slice(&bank_id.to_le_bytes());
+
+        let synth_chunk_local = |tag: &[u8; 4], payload: &[u8]| {
+            let mut out = Vec::with_capacity(8 + payload.len());
+            out.extend_from_slice(tag);
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            out.extend_from_slice(payload);
+            out
+        };
+        let mut bnk = Vec::new();
+        bnk.extend_from_slice(&synth_chunk_local(b"BKHD", &bkhd));
+        bnk.extend_from_slice(&synth_chunk_local(b"HIRC", &hirc));
+
+        let bank = WwiseBank::parse(&bnk).expect("parse synthetic music bank");
+        assert_eq!(bank.music_segments.len(), 2);
+        assert_eq!(bank.music_tracks.len(), 2);
+        assert_eq!(bank.music_switch_containers.len(), 1);
+        assert_eq!(bank.music_ran_seq_containers.len(), 2);
+
+        // Default resolution selects default_switch -> exploration track!
+        let default_sounds = bank.resolve_event_sounds(ev_id);
+        assert_eq!(default_sounds.len(), 1);
+        assert_eq!(default_sounds[0].source_id, src_explore);
+        assert_eq!(default_sounds[0].stream_type, 1);
+
+        // Combat switch selection selects combat track!
+        let combat_sounds = bank.resolve_event_sounds_with_switches(ev_id, &[STATE_MUSIC_COMBAT]);
+        assert_eq!(combat_sounds.len(), 1);
+        assert_eq!(combat_sounds[0].source_id, src_combat);
+        assert_eq!(combat_sounds[0].stream_type, 2);
+
+        // Strict bounds check: trailing byte or truncated body MUST return None!
+        let mut bad_track = synth_music_track_body(trk_explore_id, 1, src_explore, true);
+        bad_track.push(0xFF);
+        assert!(parse_music_track_v62(&bad_track).is_none());
+        let short_seg = synth_music_segment_body(seg_explore_id, &[trk_explore_id], 1000.0);
+        assert!(parse_music_segment_v62(&short_seg[..short_seg.len() - 1]).is_none());
+        let bad_sw = synth_music_switch_body(msw_id, &[], STATE_GROUP_MUSIC_STATES, 0, &[]);
+        assert!(parse_music_switch_container_v62(&bad_sw[..bad_sw.len() - 2]).is_none());
+        let bad_rs = synth_music_ran_seq_body(mrs_explore_id, &[], &[]);
+        assert!(parse_music_ran_seq_container_v62(&bad_rs[..bad_rs.len() - 1]).is_none());
+    }
+
+    #[test]
+    #[ignore = "requires local installed Borderlands 2 Audio_Banks.pck and Audio_Streaming.pck"]
+    fn real_install_wwise_interactive_music_hirc_and_glacial_resolution() {
+        let root = std::env::var_os("OW_GAME_DIR")
+            .or_else(|| std::env::var_os("OPENWILLOW_BL2"))
+            .or_else(|| std::env::var_os("OW_BL2_ROOT"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2"));
+        let cooked = ow_core::install::cooked_or_join(&root).expect("Borderlands 2 CookedPCConsole not found");
+        let store = WwiseAudioStore::open(&cooked).expect("open base Wwise store");
+
+        let mut total_seg = 0usize;
+        let mut total_trk = 0usize;
+        let mut total_sw = 0usize;
+        let mut total_rs = 0usize;
+        for bank in store.banks() {
+            total_seg += bank.music_segments.len();
+            total_trk += bank.music_tracks.len();
+            total_sw += bank.music_switch_containers.len();
+            total_rs += bank.music_ran_seq_containers.len();
+        }
+        println!(
+            "Wwise base Audio_Banks.pck interactive music HIRC parsed: 0x0A={total_seg} 0x0B={total_trk} 0x0C={total_sw} 0x0D={total_rs}"
+        );
+        assert_eq!(total_seg, 79, "expected 79/79 MusicSegment (0x0A) parsed");
+        assert_eq!(total_trk, 76, "expected 76/76 MusicTrack (0x0B) parsed");
+        assert_eq!(total_sw, 33, "expected 33/33 MusicSwitchCntr (0x0C) parsed");
+        assert_eq!(total_rs, 83, "expected 83/83 MusicRanSeqCntr (0x0D) parsed");
+
+        // Resolve Ak_Play_Music_Act1_Glacial (default exploration AND combat state) into real playable .wem!
+        let explore_sources = store.resolve_event_sources("Ak_Play_Music_Act1_Glacial");
+        let combat_sources =
+            store.resolve_event_sources_with_switches("Ak_Play_Music_Act1_Glacial", &[STATE_MUSIC_COMBAT]);
+        println!(
+            "Ak_Play_Music_Act1_Glacial: explore_sources={:?} combat_sources={:?}",
+            explore_sources, combat_sources
+        );
+        assert!(
+            !explore_sources.is_empty(),
+            "Ak_Play_Music_Act1_Glacial must resolve >= 1 exploration .wem source"
+        );
+        assert!(
+            !combat_sources.is_empty(),
+            "Ak_Play_Music_Act1_Glacial must resolve >= 1 combat .wem source"
+        );
+        assert_ne!(
+            explore_sources[0].source_id, combat_sources[0].source_id,
+            "exploration and combat music states must resolve distinct .wem tracks"
+        );
+        for (label, src) in [("explore", &explore_sources[0]), ("combat", &combat_sources[0])] {
+            let wem = store
+                .read_wem(src)
+                .unwrap_or_else(|e| panic!("read_wem({label}, {src:?}) failed: {e}"));
+            let hdr = parse_wem_header(&wem)
+                .unwrap_or_else(|e| panic!("parse_wem_header({label}, {src:?}) failed: {e}"));
+            println!(
+                "  Glacial music {label}: source_id=0x{:08x} bytes={} channels={} rate={}Hz",
+                src.source_id,
+                wem.len(),
+                hdr.channels,
+                hdr.sample_rate
+            );
+            assert!(wem.len() > 100_000, "expected full music .wem stream");
+        }
     }
 }

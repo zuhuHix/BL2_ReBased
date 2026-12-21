@@ -41,6 +41,9 @@
 
 use std::fmt;
 
+use crate::movement::collide::{Brush, Plane, WORLD_BOUND};
+use crate::placement::Affine;
+use ow_core::num::sqrt_f64;
 use ow_package::package::{Package, PackageError};
 use ow_package::props::{self, PropEntry, PropError, PropValue};
 use ow_package::schema::SchemaTyper;
@@ -69,14 +72,39 @@ pub struct ConvexHull {
     pub triangles: Vec<[u32; 3]>,
 }
 
-/// What a mesh body holds: its hulls in element order (every `ConvexElems` entry, then every `BoxElems` entry, in the
-/// order the aggregate serialized them).
+/// One sphere element (`KSphereElem`) in the mesh's local space (uu).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SphereElem {
+    pub center: [f64; 3],
+    pub radius: f64,
+}
+
+/// One capsule element (`KSphylElem`) in the mesh's local space (uu).
+///
+/// `axes` are the `TM`'s orthonormal X, Y, Z rows; the capsule's long axis is taken as `axes[2]` with `length`
+/// between the two hemisphere centers (`tools/collision_geometry.py`, decision `2026-10-21-02`; **UNVERIFIED**
+/// against the running game).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SphylElem {
+    pub center: [f64; 3],
+    pub axes: [[f64; 3]; 3],
+    pub radius: f64,
+    pub length: f64,
+}
+
+/// What a mesh body holds: its hulls in element order (every `ConvexElems` entry, then every `BoxElems` entry, and
+/// when decoded via [`read_body_setup_all_shapes`], conservative convex polyhedral hulls for every `SphereElems` and
+/// `SphylElems` entry, in the order the aggregate serialized them), plus structured `spheres` and `capsules`.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub struct BodyCollision {
     /// The body's object path.
     pub path: String,
     pub hulls: Vec<ConvexHull>,
+    pub spheres: Vec<SphereElem>,
+    pub capsules: Vec<SphylElem>,
 }
 
 /// Why a body could not be read. The texts are `collision_geometry.py`'s where it has the case.
@@ -91,8 +119,12 @@ pub enum CollisionError {
     UndecodedField(String),
     /// "Unsupported collision shape: <kind>"
     UnsupportedShape(String),
-    /// "Unsupported collision shape flags"
+    /// "Unsupported collision shape flags" (H4 `read_body_setup` compatibility error)
     UnsupportedFlags,
+    /// Element explicitly disables rigid-body collision (`bNoRBCollision = true`).
+    NoRBCollision,
+    /// Element requests per-polygon collision (`bPerPolyShape = true`).
+    PerPolyShape,
     /// "Nonfinite collision vertex"
     NonFinite,
     /// "Invalid collision triangle indices"
@@ -103,8 +135,12 @@ pub enum CollisionError {
     OutsideBounds,
     /// "Invalid collision box dimensions"
     BoxDimensions,
+    /// "Invalid collision radius or length"
+    InvalidRadius,
     /// "Non-affine collision transform"
     NonAffine,
+    /// "Scaled or sheared sphere/capsule transform"
+    NonRigidTransform,
     /// "Invalid convex vertex count"
     VertexCount,
     /// "Degenerate collision hull"
@@ -124,12 +160,16 @@ impl fmt::Display for CollisionError {
             CollisionError::UndecodedField(n) => write!(f, "Undecoded aggregate collision field: {n}"),
             CollisionError::UnsupportedShape(k) => write!(f, "Unsupported collision shape: {k}"),
             CollisionError::UnsupportedFlags => f.write_str("Unsupported collision shape flags"),
+            CollisionError::NoRBCollision => f.write_str("Collision shape disabled (bNoRBCollision)"),
+            CollisionError::PerPolyShape => f.write_str("Per-poly collision shape (bPerPolyShape)"),
             CollisionError::NonFinite => f.write_str("Nonfinite collision vertex"),
             CollisionError::TriangleIndices => f.write_str("Invalid collision triangle indices"),
             CollisionError::Bounds => f.write_str("Invalid collision bounds"),
             CollisionError::OutsideBounds => f.write_str("Collision vertices outside source bounds"),
             CollisionError::BoxDimensions => f.write_str("Invalid collision box dimensions"),
+            CollisionError::InvalidRadius => f.write_str("Invalid collision radius or length"),
             CollisionError::NonAffine => f.write_str("Non-affine collision transform"),
+            CollisionError::NonRigidTransform => f.write_str("Scaled or sheared sphere/capsule transform"),
             CollisionError::VertexCount => f.write_str("Invalid convex vertex count"),
             CollisionError::Degenerate => f.write_str("Degenerate collision hull"),
             CollisionError::TooManyHulls => f.write_str("Too many collision hulls"),
@@ -160,8 +200,28 @@ impl From<PropError> for CollisionError {
     }
 }
 
-/// Reads body export `index` of `package` (module documentation).
+/// Reads body export `index` of `package` (`ConvexElems` and `BoxElems` only, matching `collision_geometry.py`
+/// `hulls()` and preserving the H4 `--walk` refusal contract for `SphereElems`/`SphylElems`).
 pub fn read_body_setup(package: &Package, index: i32) -> Result<BodyCollision, CollisionError> {
+    read_body_setup_inner(package, index, false)
+}
+
+/// Reads body export `index` of `package` including `ConvexElems`, `BoxElems`, `SphereElems`, and `SphylElems`
+/// (`tools/collision_geometry.py` `shapes()`, with strict rigid-transform and positive-radius checks).
+///
+/// Each decoded `SphereElem` and `SphylElem` is recorded in `BodyCollision::spheres` / `BodyCollision::capsules` AND
+/// also converted into a conservative convex polyhedral [`ConvexHull`] in `BodyCollision::hulls` so the swept-brush
+/// collision world can collide against it immediately. Capsule Z-axis convention (`axes[2]`, `length` between
+/// hemisphere centers) is **UNVERIFIED** against the running game (decision `2026-10-21-02`).
+pub fn read_body_setup_all_shapes(package: &Package, index: i32) -> Result<BodyCollision, CollisionError> {
+    read_body_setup_inner(package, index, true)
+}
+
+fn read_body_setup_inner(
+    package: &Package,
+    index: i32,
+    allow_spheres_and_capsules: bool,
+) -> Result<BodyCollision, CollisionError> {
     let object = package.object(index)?;
     let class = if object.class == 0 {
         String::new()
@@ -176,14 +236,33 @@ pub fn read_body_setup(package: &Package, index: i32) -> Result<BodyCollision, C
         .add_text(COLLISION_ARRAYS)
         .map_err(|e| CollisionError::Malformed(format!("schema: {e}")))?;
     let tagged = props::read_tagged(package, index, BODY_PROPERTY_OFFSET, &typer)?;
-    let hulls = match tagged.entries.iter().find(|e| e.name == "AggGeom") {
-        None => Vec::new(),
-        Some(entry) => aggregate(&entry.value)?,
+    let (hulls, spheres, capsules) = match tagged.entries.iter().find(|e| e.name == "AggGeom") {
+        None => (Vec::new(), Vec::new(), Vec::new()),
+        Some(entry) => aggregate_inner(&entry.value, allow_spheres_and_capsules).map_err(|e| {
+            if !allow_spheres_and_capsules
+                && matches!(e, CollisionError::NoRBCollision | CollisionError::PerPolyShape)
+            {
+                CollisionError::UnsupportedFlags
+            } else {
+                e
+            }
+        })?,
     };
     Ok(BodyCollision {
         path: package.path_of(index)?,
         hulls,
+        spheres,
+        capsules,
     })
+}
+
+/// Decodes a `KAggregateGeom` property (`RB_BodySetup.AggGeom` or `BrushComponent.BrushAggGeom`) supporting all
+/// four UE3 aggregate shape lists (`ConvexElems`, `BoxElems`, `SphereElems`, `SphylElems`) with strict bounds
+/// validation.
+pub fn decode_aggregate_all_shapes(
+    value: &PropValue,
+) -> Result<(Vec<ConvexHull>, Vec<SphereElem>, Vec<SphylElem>), CollisionError> {
+    aggregate_inner(value, true)
 }
 
 /// The fields of a struct value, or an error naming `what`.
@@ -251,10 +330,39 @@ fn affine_rows(value: &PropValue) -> Result<[[f64; 3]; 4], CollisionError> {
     Ok(rows)
 }
 
-/// `collision_geometry.py` `shapes()` then `hulls()`: the aggregate's convex and box elements.
-fn aggregate(value: &PropValue) -> Result<Vec<ConvexHull>, CollisionError> {
+/// Affine rows whose 3x3 axes are orthonormal (spheres and capsules carry no scale/shear;
+/// `tools/collision_geometry.py` `rigid_rows`).
+fn rigid_rows(value: &PropValue) -> Result<[[f64; 3]; 4], CollisionError> {
+    let rows = affine_rows(value)?;
+    for i in 0..3 {
+        for j in 0..3 {
+            let d = rows[i][0] * rows[j][0] + rows[i][1] * rows[j][1] + rows[i][2] * rows[j][2];
+            let expected = if i == j { 1.0 } else { 0.0 };
+            if (d - expected).abs() > 1e-3 {
+                return Err(CollisionError::NonRigidTransform);
+            }
+        }
+    }
+    Ok(rows)
+}
+
+fn positive_radius(value: &PropValue, allow_zero: bool) -> Result<f64, CollisionError> {
+    let r = float(value, "Radius").map_err(|_| CollisionError::InvalidRadius)?;
+    if r < 0.0 || (r == 0.0 && !allow_zero) {
+        return Err(CollisionError::InvalidRadius);
+    }
+    Ok(r)
+}
+
+/// Decodes a `KAggregateGeom` struct (`ConvexElems`, `BoxElems`, and optionally `SphereElems`/`SphylElems`).
+fn aggregate_inner(
+    value: &PropValue,
+    allow_spheres_and_capsules: bool,
+) -> Result<(Vec<ConvexHull>, Vec<SphereElem>, Vec<SphylElem>), CollisionError> {
     let entries = fields(value, "AggGeom")?;
     let mut hulls = Vec::new();
+    let mut spheres = Vec::new();
+    let mut capsules = Vec::new();
     for entry in entries {
         if matches!(entry.value, PropValue::Raw(_)) {
             return Err(CollisionError::UndecodedField(entry.name.clone()));
@@ -274,27 +382,335 @@ fn aggregate(value: &PropValue) -> Result<Vec<ConvexHull>, CollisionError> {
         match kind {
             "ConvexElems" => {
                 for e in elements {
+                    if hulls.len() >= MAX_BODY_HULLS {
+                        return Err(CollisionError::TooManyHulls);
+                    }
                     hulls.push(convex(e)?);
                 }
             }
             "BoxElems" => {
                 for e in elements {
+                    if hulls.len() >= MAX_BODY_HULLS {
+                        return Err(CollisionError::TooManyHulls);
+                    }
                     hulls.push(box_element(e)?);
                 }
             }
-            // `hulls()` refuses spheres and capsules (module documentation), as it refuses any other kind.
+            "SphereElems" if allow_spheres_and_capsules => {
+                for e in elements {
+                    if hulls.len() >= MAX_BODY_HULLS {
+                        return Err(CollisionError::TooManyHulls);
+                    }
+                    let s = sphere_element(e)?;
+                    hulls.push(sphere_to_convex_hull(&s)?);
+                    spheres.push(s);
+                }
+            }
+            "SphylElems" if allow_spheres_and_capsules => {
+                for e in elements {
+                    if hulls.len() >= MAX_BODY_HULLS {
+                        return Err(CollisionError::TooManyHulls);
+                    }
+                    let c = sphyl_element(e)?;
+                    hulls.push(capsule_to_convex_hull(&c)?);
+                    capsules.push(c);
+                }
+            }
             _ => return Err(CollisionError::UnsupportedShape(kind.to_string())),
         }
-        if hulls.len() > MAX_BODY_HULLS {
-            return Err(CollisionError::TooManyHulls);
+    }
+    Ok((hulls, spheres, capsules))
+}
+
+fn sphere_element(value: &PropValue) -> Result<SphereElem, CollisionError> {
+    let entries = fields(value, "KSphereElem")?;
+    shape_flags(entries)?;
+    let radius_val = field(entries, "Radius")?.ok_or(CollisionError::InvalidRadius)?;
+    let radius = positive_radius(radius_val, false)?;
+    let center = if let Some(tm) = field(entries, "TM")? {
+        rigid_rows(tm)?[3]
+    } else if let Some(c) = field(entries, "Center")? {
+        point(c, "KSphereElem.Center")?
+    } else {
+        return Err(CollisionError::Malformed("KSphereElem.TM missing".into()));
+    };
+    Ok(SphereElem { center, radius })
+}
+
+fn sphyl_element(value: &PropValue) -> Result<SphylElem, CollisionError> {
+    let entries = fields(value, "KSphylElem")?;
+    shape_flags(entries)?;
+    let radius_val = field(entries, "Radius")?.ok_or(CollisionError::InvalidRadius)?;
+    let radius = positive_radius(radius_val, false)?;
+    let length = match field(entries, "Length")? {
+        None => 0.0,
+        Some(v) => positive_radius(v, true)?,
+    };
+    let tm = field(entries, "TM")?.ok_or_else(|| CollisionError::Malformed("KSphylElem.TM missing".into()))?;
+    let rows = rigid_rows(tm)?;
+    Ok(SphylElem {
+        center: rows[3],
+        axes: [rows[0], rows[1], rows[2]],
+        radius,
+        length,
+    })
+}
+
+/// Converts a [`SphereElem`] into a strictly convex 26-vertex / 48-triangle polyhedral [`ConvexHull`] (2 poles +
+/// 3 octagonal latitude rings at `-45`, `0`, `+45` degrees) whose cardinal vertices lie exactly on `center ± radius`
+/// and whose surface lies within `>= cos(22.5 deg) ≈ 0.924 * radius` (**UNVERIFIED** polyhedral stand-in).
+pub fn sphere_to_convex_hull(sphere: &SphereElem) -> Result<ConvexHull, CollisionError> {
+    if !sphere.radius.is_finite() || sphere.radius <= 0.0 || !sphere.center.iter().all(|v| v.is_finite()) {
+        return Err(CollisionError::InvalidRadius);
+    }
+    let r = sphere.radius;
+    let c = sphere.center;
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    let ring_dirs: [[f64; 2]; 8] = [
+        [1.0, 0.0],
+        [s, s],
+        [0.0, 1.0],
+        [-s, s],
+        [-1.0, 0.0],
+        [-s, -s],
+        [0.0, -1.0],
+        [s, -s],
+    ];
+    let mut vertices = Vec::with_capacity(26);
+    // 0: north pole
+    vertices.push([c[0], c[1], c[2] + r]);
+    // 1..=8: +45 deg ring
+    for [dx, dy] in ring_dirs {
+        vertices.push([c[0] + dx * r * s, c[1] + dy * r * s, c[2] + r * s]);
+    }
+    // 9..=16: equator ring
+    for [dx, dy] in ring_dirs {
+        vertices.push([c[0] + dx * r, c[1] + dy * r, c[2]]);
+    }
+    // 17..=24: -45 deg ring
+    for [dx, dy] in ring_dirs {
+        vertices.push([c[0] + dx * r * s, c[1] + dy * r * s, c[2] - r * s]);
+    }
+    // 25: south pole
+    vertices.push([c[0], c[1], c[2] - r]);
+
+    let mut triangles = Vec::with_capacity(48);
+    for i in 0..8u32 {
+        let next = (i + 1) % 8;
+        // North cap
+        triangles.push([0, 1 + i, 1 + next]);
+        // Upper band (+45 to equator)
+        triangles.push([1 + i, 9 + i, 9 + next]);
+        triangles.push([1 + i, 9 + next, 1 + next]);
+        // Lower band (equator to -45)
+        triangles.push([9 + i, 17 + i, 17 + next]);
+        triangles.push([9 + i, 17 + next, 9 + next]);
+        // South cap
+        triangles.push([25, 17 + next, 17 + i]);
+    }
+    volume_check(&vertices)?;
+    Ok(ConvexHull { vertices, triangles })
+}
+
+/// Converts a [`SphylElem`] capsule into a strictly convex polyhedral [`ConvexHull`] along `axes[2]` with `length`
+/// between the two hemisphere centers (falls back to [`sphere_to_convex_hull`] when `length == 0.0`; **UNVERIFIED**
+/// capsule axis convention, decision `2026-10-21-02`).
+pub fn capsule_to_convex_hull(capsule: &SphylElem) -> Result<ConvexHull, CollisionError> {
+    if !capsule.radius.is_finite()
+        || capsule.radius <= 0.0
+        || !capsule.length.is_finite()
+        || capsule.length < 0.0
+        || !capsule.center.iter().all(|v| v.is_finite())
+        || !capsule.axes.iter().flatten().all(|v| v.is_finite())
+    {
+        return Err(CollisionError::InvalidRadius);
+    }
+    if capsule.length <= 1e-6 {
+        return sphere_to_convex_hull(&SphereElem {
+            center: capsule.center,
+            radius: capsule.radius,
+        });
+    }
+    let r = capsule.radius;
+    let h = capsule.length * 0.5;
+    let c = capsule.center;
+    let [ax, ay, az] = capsule.axes;
+    let pt = |x: f64, y: f64, z: f64| -> [f64; 3] {
+        [
+            c[0] + x * ax[0] + y * ay[0] + z * az[0],
+            c[1] + x * ax[1] + y * ay[1] + z * az[1],
+            c[2] + x * ax[2] + y * ay[2] + z * az[2],
+        ]
+    };
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    let ring_dirs: [[f64; 2]; 8] = [
+        [1.0, 0.0],
+        [s, s],
+        [0.0, 1.0],
+        [-s, s],
+        [-1.0, 0.0],
+        [-s, -s],
+        [0.0, -1.0],
+        [s, -s],
+    ];
+    let mut vertices = Vec::with_capacity(34);
+    // 0: top pole
+    vertices.push(pt(0.0, 0.0, h + r));
+    // 1..=8: top +45 deg ring
+    for [dx, dy] in ring_dirs {
+        vertices.push(pt(dx * r * s, dy * r * s, h + r * s));
+    }
+    // 9..=16: top equator ring
+    for [dx, dy] in ring_dirs {
+        vertices.push(pt(dx * r, dy * r, h));
+    }
+    // 17..=24: bottom equator ring
+    for [dx, dy] in ring_dirs {
+        vertices.push(pt(dx * r, dy * r, -h));
+    }
+    // 25..=32: bottom -45 deg ring
+    for [dx, dy] in ring_dirs {
+        vertices.push(pt(dx * r * s, dy * r * s, -h - r * s));
+    }
+    // 33: bottom pole
+    vertices.push(pt(0.0, 0.0, -h - r));
+
+    let mut triangles = Vec::with_capacity(64);
+    for i in 0..8u32 {
+        let next = (i + 1) % 8;
+        triangles.push([0, 1 + i, 1 + next]);
+        triangles.push([1 + i, 9 + i, 9 + next]);
+        triangles.push([1 + i, 9 + next, 1 + next]);
+        triangles.push([9 + i, 17 + i, 17 + next]);
+        triangles.push([9 + i, 17 + next, 9 + next]);
+        triangles.push([17 + i, 25 + i, 25 + next]);
+        triangles.push([17 + i, 25 + next, 17 + next]);
+        triangles.push([33, 25 + next, 25 + i]);
+    }
+    volume_check(&vertices)?;
+    Ok(ConvexHull { vertices, triangles })
+}
+
+/// Applies an invertible rigid or affine transform (`p' = p * transform.rows + transform.translation`) to a convex
+/// [`Brush`], transforming every half-space plane via the exact inverse-transpose `(M^{-1})^T` and recomputing its
+/// conservative world AABB (`lo`, `hi`) plus axis-aligned bevel planes.
+///
+/// Returns `None` if `transform` is non-finite, singular (`|det| <= 1e-12`), or moves the brush beyond
+/// [`WORLD_BOUND`].
+pub fn transform_brush(brush: &Brush, transform: &Affine) -> Option<Brush> {
+    if !transform.is_finite() {
+        return None;
+    }
+    let det = transform.determinant();
+    if !det.is_finite() || det.abs() <= 1e-12 {
+        return None;
+    }
+    // In row-vector convention `p' = p * R + t`:
+    //   p = (p' - t) * R^{-1}
+    //   n . p <= d  <=>  (n * (R^{-1})^T) . (p' - t) <= d
+    //   Let m = cof(R) / det = (R^{-1})^T (rows of `m` are rows of `(R^{-1})^T`).
+    //   For row vector `n`, `n_raw = n * m` (or equivalently column-vector `R^{-T} * n` in column convention:
+    //   check `(p' - t) * R^{-1} . n = sum_j ((p' - t)_i * (R^{-1})_{i,j}) * n_j = (p' - t) . (R^{-1} * n)`!
+    //   So `n_raw[i] = sum_j (R^{-1})_{i,j} * n[j]`!)
+    let [r0, r1, r2] = transform.rows;
+    let inv_det = 1.0 / det;
+    // Standard 3x3 inverse `inv = adj(R) / det` where `(R * inv) = I`:
+    let inv = [
+        [
+            (r1[1] * r2[2] - r1[2] * r2[1]) * inv_det,
+            (r0[2] * r2[1] - r0[1] * r2[2]) * inv_det,
+            (r0[1] * r1[2] - r0[2] * r1[1]) * inv_det,
+        ],
+        [
+            (r1[2] * r2[0] - r1[0] * r2[2]) * inv_det,
+            (r0[0] * r2[2] - r0[2] * r2[0]) * inv_det,
+            (r0[2] * r1[0] - r0[0] * r1[2]) * inv_det,
+        ],
+        [
+            (r1[0] * r2[1] - r1[1] * r2[0]) * inv_det,
+            (r0[1] * r2[0] - r0[0] * r2[1]) * inv_det,
+            (r0[0] * r1[1] - r0[1] * r1[0]) * inv_det,
+        ],
+    ];
+
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for corner in 0..8u32 {
+        let p = [
+            if corner & 4 == 0 { brush.lo[0] } else { brush.hi[0] },
+            if corner & 2 == 0 { brush.lo[1] } else { brush.hi[1] },
+            if corner & 1 == 0 { brush.lo[2] } else { brush.hi[2] },
+        ];
+        let tp = transform.point(p);
+        for axis in 0..3 {
+            if !tp[axis].is_finite() || tp[axis].abs() > WORLD_BOUND {
+                return None;
+            }
+            lo[axis] = lo[axis].min(tp[axis]);
+            hi[axis] = hi[axis].max(tp[axis]);
         }
     }
-    Ok(hulls)
+
+    let t = transform.translation;
+    let mut planes = Vec::with_capacity(brush.planes.len() + 6);
+    for plane in &brush.planes {
+        let n_raw = [
+            inv[0][0] * plane.n[0] + inv[0][1] * plane.n[1] + inv[0][2] * plane.n[2],
+            inv[1][0] * plane.n[0] + inv[1][1] * plane.n[1] + inv[1][2] * plane.n[2],
+            inv[2][0] * plane.n[0] + inv[2][1] * plane.n[1] + inv[2][2] * plane.n[2],
+        ];
+        let len = sqrt_f64(n_raw[0] * n_raw[0] + n_raw[1] * n_raw[1] + n_raw[2] * n_raw[2]);
+        if !len.is_finite() || len <= 1e-12 {
+            return None;
+        }
+        let n = [n_raw[0] / len, n_raw[1] / len, n_raw[2] / len];
+        let d = plane.d / len + (n[0] * t[0] + n[1] * t[1] + n[2] * t[2]);
+        if !d.is_finite() {
+            return None;
+        }
+        if !planes.iter().any(|q: &Plane| {
+            let dp = q.n[0] * n[0] + q.n[1] * n[1] + q.n[2] * n[2];
+            dp > 1.0 - 1e-9 && (q.d - d).abs() <= 1e-5
+        }) {
+            planes.push(Plane { n, d });
+        }
+    }
+
+    // Add axis-aligned bevel planes for the transformed AABB so corner sweeps remain tight.
+    for axis in 0..3 {
+        let mut n = [0.0; 3];
+        n[axis] = 1.0;
+        let p_hi = Plane { n, d: hi[axis] };
+        if !planes.iter().any(|q| {
+            let dp = q.n[0] * p_hi.n[0] + q.n[1] * p_hi.n[1] + q.n[2] * p_hi.n[2];
+            dp > 1.0 - 1e-9 && (q.d - p_hi.d).abs() <= 1e-5
+        }) {
+            planes.push(p_hi);
+        }
+        n[axis] = -1.0;
+        let p_lo = Plane { n, d: -lo[axis] };
+        if !planes.iter().any(|q| {
+            let dp = q.n[0] * p_lo.n[0] + q.n[1] * p_lo.n[1] + q.n[2] * p_lo.n[2];
+            dp > 1.0 - 1e-9 && (q.d - p_lo.d).abs() <= 1e-5
+        }) {
+            planes.push(p_lo);
+        }
+    }
+
+    Some(Brush {
+        planes,
+        lo,
+        hi,
+        source: brush.source,
+    })
 }
 
 fn shape_flags(entries: &[PropEntry]) -> Result<(), CollisionError> {
-    if flag(entries, "bNoRBCollision")? || flag(entries, "bPerPolyShape")? {
-        return Err(CollisionError::UnsupportedFlags);
+    if flag(entries, "bNoRBCollision")? {
+        return Err(CollisionError::NoRBCollision);
+    }
+    if flag(entries, "bPerPolyShape")? {
+        return Err(CollisionError::PerPolyShape);
     }
     Ok(())
 }
@@ -428,3 +844,230 @@ fn volume_check(vertices: &[[f64; 3]]) -> Result<(), CollisionError> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod extended_tests {
+    use super::*;
+    use crate::movement::collide::{CollisionWorld, Shape};
+    use ow_package::testkit::PackageBuilder;
+
+    fn f32s(values: &[f32]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    fn plane(p: [f32; 4]) -> Vec<u8> {
+        f32s(&[p[3], p[0], p[1], p[2]])
+    }
+
+    const IDENTITY: [[f32; 4]; 4] = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+
+    fn make_pkg(aggregate: &[u8], b: &mut PackageBuilder) -> Package {
+        let mut payload = 0i32.to_le_bytes().to_vec();
+        payload.extend(b.struct_tag("AggGeom", "KAggregateGeom", aggregate));
+        payload.extend(b.none());
+        let cls = b.add_import("Core", "Class", 0, "RB_BodySetup");
+        b.add_export(cls, "Body", payload);
+        Package::from_decoded(Default::default(), "probe_shapes".into(), b.build()).unwrap()
+    }
+
+    #[test]
+    fn sphere_and_sphyl_elems_decode_strictly_into_convex_hulls() {
+        let mut b = PackageBuilder::new_empty();
+        b.names(["None"]);
+
+        let mut sphere_tm = IDENTITY;
+        sphere_tm[3] = [100.0, 0.0, 50.0, 1.0];
+        let mut sph_el = Vec::new();
+        let mut m = Vec::new();
+        for row in sphere_tm {
+            m.extend(plane(row));
+        }
+        sph_el.extend(b.struct_tag("TM", "Matrix", &m));
+        sph_el.extend(b.float_tag("Radius", 30.0));
+        sph_el.extend(b.none());
+
+        let mut cap_tm = IDENTITY;
+        cap_tm[3] = [0.0, 200.0, 100.0, 1.0];
+        let mut cap_el = Vec::new();
+        let mut cm = Vec::new();
+        for row in cap_tm {
+            cm.extend(plane(row));
+        }
+        cap_el.extend(b.struct_tag("TM", "Matrix", &cm));
+        cap_el.extend(b.float_tag("Radius", 20.0));
+        cap_el.extend(b.float_tag("Length", 80.0));
+        cap_el.extend(b.none());
+
+        let mut agg = Vec::new();
+        agg.extend(b.array_tag("SphereElems", 1, &sph_el));
+        agg.extend(b.array_tag("SphylElems", 1, &cap_el));
+        agg.extend(b.none());
+
+        let pkg = make_pkg(&agg, &mut b);
+        // Existing H4 contract stays untouched:
+        assert_eq!(
+            read_body_setup(&pkg, 1),
+            Err(CollisionError::UnsupportedShape("SphereElems".into()))
+        );
+        // Full-shape reader decodes both sphere and capsule into convex hulls!
+        let body = read_body_setup_all_shapes(&pkg, 1).expect("read_body_setup_all_shapes");
+        assert_eq!(body.spheres.len(), 1);
+        assert_eq!(body.spheres[0], SphereElem { center: [100.0, 0.0, 50.0], radius: 30.0 });
+        assert_eq!(body.capsules.len(), 1);
+        assert_eq!(body.capsules[0].center, [0.0, 200.0, 100.0]);
+        assert_eq!(body.capsules[0].radius, 20.0);
+        assert_eq!(body.capsules[0].length, 80.0);
+        assert_eq!(body.hulls.len(), 2);
+
+        // Build brushes from both hulls and verify swept cylinder traces hit them!
+        let brushes: Vec<Brush> = body
+            .hulls
+            .iter()
+            .enumerate()
+            .map(|(i, h)| Brush::from_hull(&h.vertices, &h.triangles, i as u32).expect("brush from shape hull"))
+            .collect();
+        let world = CollisionWorld::new(brushes);
+        let probe = Shape::Cylinder { radius: 10.0, half_height: 10.0 };
+        let hit_sphere = world.trace(&probe, [0.0, 0.0, 50.0], [200.0, 0.0, 50.0]);
+        assert!(hit_sphere.blocked(), "sphere hull must block sweep");
+        assert_eq!(hit_sphere.brush, Some(0));
+        let hit_capsule = world.trace(&probe, [-100.0, 200.0, 140.0], [100.0, 200.0, 140.0]);
+        assert!(hit_capsule.blocked(), "capsule hull must block sweep along upper hemisphere");
+        assert_eq!(hit_capsule.brush, Some(1));
+    }
+
+    #[test]
+    fn sphere_and_sphyl_reject_invalid_radius_and_scaled_tm() {
+        // Non-rigid (scaled) TM on sphere must fail with NonRigidTransform.
+        let mut b = PackageBuilder::new_empty();
+        b.names(["None"]);
+        let mut scaled_tm = IDENTITY;
+        scaled_tm[0][0] = 2.0;
+        let mut sph_el = Vec::new();
+        let mut m = Vec::new();
+        for row in scaled_tm {
+            m.extend(plane(row));
+        }
+        sph_el.extend(b.struct_tag("TM", "Matrix", &m));
+        sph_el.extend(b.float_tag("Radius", 10.0));
+        sph_el.extend(b.none());
+        let mut agg = Vec::new();
+        agg.extend(b.array_tag("SphereElems", 1, &sph_el));
+        agg.extend(b.none());
+        let pkg = make_pkg(&agg, &mut b);
+        assert_eq!(read_body_setup_all_shapes(&pkg, 1), Err(CollisionError::NonRigidTransform));
+
+        // Zero radius on capsule must fail with InvalidRadius.
+        let mut b2 = PackageBuilder::new_empty();
+        b2.names(["None"]);
+        let mut cap_el = Vec::new();
+        let mut m2 = Vec::new();
+        for row in IDENTITY {
+            m2.extend(plane(row));
+        }
+        cap_el.extend(b2.struct_tag("TM", "Matrix", &m2));
+        cap_el.extend(b2.float_tag("Radius", 0.0));
+        cap_el.extend(b2.float_tag("Length", 10.0));
+        cap_el.extend(b2.none());
+        let mut agg2 = Vec::new();
+        agg2.extend(b2.array_tag("SphylElems", 1, &cap_el));
+        agg2.extend(b2.none());
+        let pkg2 = make_pkg(&agg2, &mut b2);
+        assert_eq!(read_body_setup_all_shapes(&pkg2, 1), Err(CollisionError::InvalidRadius));
+    }
+
+    #[test]
+    fn transform_brush_translates_and_rotates_exact_half_spaces() {
+        let corners = [
+            [-10.0, -50.0, 0.0],
+            [10.0, -50.0, 0.0],
+            [-10.0, 50.0, 0.0],
+            [10.0, 50.0, 0.0],
+            [-10.0, -50.0, 100.0],
+            [10.0, -50.0, 100.0],
+            [-10.0, 50.0, 100.0],
+            [10.0, 50.0, 100.0],
+        ];
+        let box_brush = Brush::from_hull(&corners, &[], 7).unwrap();
+        // Rotate 90 deg around Z (X->Y, Y->-X) and translate by (+200, +300, 0).
+        let xform = Affine {
+            rows: [[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+            translation: [200.0, 300.0, 0.0],
+        };
+        let moved = transform_brush(&box_brush, &xform).expect("rigid transform brush");
+        assert_eq!(moved.source, 7);
+        assert!((moved.lo[0] - 150.0).abs() < 1e-6 && (moved.hi[0] - 250.0).abs() < 1e-6);
+        assert!((moved.lo[1] - 290.0).abs() < 1e-6 && (moved.hi[1] - 310.0).abs() < 1e-6);
+
+        let world = CollisionWorld::new(vec![moved]);
+        let probe = Shape::Cylinder { radius: 5.0, half_height: 5.0 };
+        // Old origin is clear:
+        assert!(!world.trace(&probe, [-50.0, 0.0, 50.0], [50.0, 0.0, 50.0]).blocked());
+        // New rotated bar spans X in [150, 250], Y in [290, 310] -> sweep along Y hits at Y ~ 285:
+        let hit = world.trace(&probe, [200.0, 200.0, 50.0], [200.0, 400.0, 50.0]);
+        assert!(hit.blocked(), "transformed brush must block at rotated world position");
+        assert!((hit.normal[1] + 1.0).abs() < 1e-6, "normal must point -Y, got {:?}", hit.normal);
+
+        // Singular matrix must be refused cleanly:
+        let singular = Affine {
+            rows: [[0.0; 3]; 3],
+            translation: [0.0; 3],
+        };
+        assert!(transform_brush(&box_brush, &singular).is_none());
+    }
+
+    #[test]
+    fn distinguishes_no_rb_collision_from_per_poly_shape_and_enforces_max_body_hulls_early() {
+        let make_flagged_convex = |flag_name: &str| {
+            let mut b = PackageBuilder::new_empty();
+            b.names(["None"]);
+            let verts = [
+                0.0f32, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 10.0,
+            ];
+            let mut el = b.array_tag("VertexData", 4, &f32s(&verts));
+            el.extend(b.bool_tag(flag_name, true));
+            el.extend(b.none());
+            let mut agg = b.array_tag("ConvexElems", 1, &el);
+            agg.extend(b.none());
+            make_pkg(&agg, &mut b)
+        };
+
+        let no_rb_pkg = make_flagged_convex("bNoRBCollision");
+        assert_eq!(read_body_setup(&no_rb_pkg, 1), Err(CollisionError::UnsupportedFlags));
+        assert_eq!(read_body_setup_all_shapes(&no_rb_pkg, 1), Err(CollisionError::NoRBCollision));
+
+        let per_poly_pkg = make_flagged_convex("bPerPolyShape");
+        assert_eq!(read_body_setup(&per_poly_pkg, 1), Err(CollisionError::UnsupportedFlags));
+        assert_eq!(read_body_setup_all_shapes(&per_poly_pkg, 1), Err(CollisionError::PerPolyShape));
+
+        // Early abort at MAX_BODY_HULLS before constructing hull #4097 (adversarial count with invalid trailing entry).
+        let mut b = PackageBuilder::new_empty();
+        b.names(["None"]);
+        let mut m = Vec::new();
+        for row in IDENTITY {
+            m.extend(plane(row));
+        }
+        let mut one_sphere = b.struct_tag("TM", "Matrix", &m);
+        one_sphere.extend(b.float_tag("Radius", 5.0));
+        one_sphere.extend(b.none());
+
+        let mut spheres_bytes = Vec::with_capacity(one_sphere.len() * (MAX_BODY_HULLS + 1));
+        for _ in 0..MAX_BODY_HULLS {
+            spheres_bytes.extend_from_slice(&one_sphere);
+        }
+        // Element #4097 intentionally has Radius = 0.0 (would fail InvalidRadius if parsed before cap check).
+        spheres_bytes.extend(b.struct_tag("TM", "Matrix", &m));
+        spheres_bytes.extend(b.float_tag("Radius", 0.0));
+        spheres_bytes.extend(b.none());
+
+        let mut agg = b.array_tag("SphereElems", (MAX_BODY_HULLS + 1) as i32, &spheres_bytes);
+        agg.extend(b.none());
+        let cap_pkg = make_pkg(&agg, &mut b);
+        assert_eq!(read_body_setup_all_shapes(&cap_pkg, 1), Err(CollisionError::TooManyHulls));
+    }
+}

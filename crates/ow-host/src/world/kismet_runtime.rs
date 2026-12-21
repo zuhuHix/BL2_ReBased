@@ -101,12 +101,44 @@ fn push_bounded_cmd<T>(
     queue.push_back(item);
 }
 
+/// Training prompt emitted by `Engine.SeqAct_DisplayTrainingMessage` / `WillowSeqAct_DisplayTrainingMessage`
+/// (`UNVERIFIED` in game).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct KismetTrainingMessageCommand {
+    pub op_class: String,
+    pub op_name: String,
+    pub title: Option<String>,
+    pub message: Option<String>,
+    pub duration_sec: Option<f32>,
+}
+
+/// Dynamic collision enable/disable toggle emitted by `Engine.SeqAct_Toggle` or `Engine.SeqAct_ChangeCollision`
+/// targeting a `DynamicBlockingVolume` / `BlockingVolume` actor (`UNVERIFIED` in game).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KismetCollisionToggleCommand {
+    pub op_class: String,
+    pub op_name: String,
+    pub actor_path: String,
+    pub enabled: bool,
+}
+
+/// Camera fade invocation command emitted whenever `Engine.SeqAct_CameraFade` executes (`UNVERIFIED` in game).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct KismetCameraFadeCommand {
+    pub op_class: String,
+    pub op_name: String,
+    pub state: KismetCameraFadeState,
+}
+
 /// One frame's drained Kismet + Matinee presentation and gameplay command outputs (`Send` across threads).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct KismetFrameOutputs {
     pub matinee_presentation: MatineePresentationFrame,
     pub dialogs: Vec<KismetDialogCommand>,
     pub camera_fade: Option<KismetCameraFadeState>,
+    pub camera_fade_cmds: Vec<KismetCameraFadeCommand>,
+    pub training_messages: Vec<KismetTrainingMessageCommand>,
+    pub collision_toggles: Vec<KismetCollisionToggleCommand>,
     pub population_cmds: Vec<KismetPopulationCommand>,
     pub ai_cmds: Vec<KismetAiCommand>,
     pub mission_cmds: Vec<KismetMissionCommand>,
@@ -232,6 +264,9 @@ pub struct KismetRuntime {
     discovered_dialog_groups: Option<Vec<ObjRef>>,
     /// Per-frame output command queues drained into `GameplayStepReply` (bounded by [`MAX_FRAME_COMMANDS`]).
     frame_dialogs: VecDeque<KismetDialogCommand>,
+    frame_camera_fade_cmds: VecDeque<KismetCameraFadeCommand>,
+    frame_training_messages: VecDeque<KismetTrainingMessageCommand>,
+    frame_collision_toggles: VecDeque<KismetCollisionToggleCommand>,
     frame_population_cmds: VecDeque<KismetPopulationCommand>,
     frame_ai_cmds: VecDeque<KismetAiCommand>,
     frame_mission_cmds: VecDeque<KismetMissionCommand>,
@@ -323,6 +358,9 @@ impl KismetRuntime {
             active_camera_fade: None,
             discovered_dialog_groups: None,
             frame_dialogs: VecDeque::new(),
+            frame_camera_fade_cmds: VecDeque::new(),
+            frame_training_messages: VecDeque::new(),
+            frame_collision_toggles: VecDeque::new(),
             frame_population_cmds: VecDeque::new(),
             frame_ai_cmds: VecDeque::new(),
             frame_mission_cmds: VecDeque::new(),
@@ -372,6 +410,27 @@ impl KismetRuntime {
         self.active_camera_fade.as_ref()
     }
 
+    /// Seeds the active camera fade state before Kismet ticks run (e.g. seeding a held white `1.0` screen fade on
+    /// new-game entry from `CharacterSelect` `FadeToWhite` so `SeqAct_CameraFade_2` inherits white cleanly).
+    pub fn seed_camera_fade(&mut self, state: KismetCameraFadeState) {
+        self.active_camera_fade = Some(state);
+    }
+
+    /// Convenience helper that seeds a held full-white camera fade at `alpha` (`[0.0, 1.0]`).
+    pub fn seed_white_camera_fade(&mut self, alpha: f32) {
+        let a = if alpha.is_finite() { alpha.clamp(0.0, 1.0) } else { 1.0 };
+        self.active_camera_fade = Some(KismetCameraFadeState {
+            alpha: a,
+            from_alpha: a,
+            to_alpha: a,
+            color: [1.0, 1.0, 1.0],
+            duration_sec: 0.0,
+            elapsed_sec: 0.0,
+            hold_when_finished: true,
+            fade_audio: false,
+        });
+    }
+
     fn push_trace(&mut self, line: String) {
         if self.trace.len() >= 512 {
             self.trace.pop_front();
@@ -391,6 +450,9 @@ impl KismetRuntime {
             matinee_presentation,
             dialogs: std::mem::take(&mut self.frame_dialogs).into_iter().collect(),
             camera_fade: self.active_camera_fade.clone(),
+            camera_fade_cmds: std::mem::take(&mut self.frame_camera_fade_cmds).into_iter().collect(),
+            training_messages: std::mem::take(&mut self.frame_training_messages).into_iter().collect(),
+            collision_toggles: std::mem::take(&mut self.frame_collision_toggles).into_iter().collect(),
             population_cmds: std::mem::take(&mut self.frame_population_cmds).into_iter().collect(),
             ai_cmds: std::mem::take(&mut self.frame_ai_cmds).into_iter().collect(),
             mission_cmds: std::mem::take(&mut self.frame_mission_cmds).into_iter().collect(),
@@ -1448,8 +1510,40 @@ impl KismetRuntime {
             self.fire_named_or_zero(vm, op, "Out");
             return;
         }
-        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_ChangeCollision")
-            || is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_AttachToEvent")
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_StreamInTextures")
+            || leaf.eq_ignore_ascii_case("SeqAct_StreamInTextures")
+        {
+            // Textures are already loaded/streamed asynchronously by the host; fire `Out` immediately so
+            // opening sequences such as `Glacial_Dynamic.ClaptrapIntro` never stall before dialog/fade/Matinee.
+            self.fire_named_or_zero(vm, op, "Out");
+            return;
+        }
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqCond_IsPIE")
+            || leaf.eq_ignore_ascii_case("SeqCond_IsPIE")
+        {
+            // Host runtime is never Play-In-Editor: fire `No` / `False` (never `Yes` / `True`).
+            if let Some(idx) = output_index_by_desc(&vm.space, op, "No")
+                .or_else(|| output_index_by_desc(&vm.space, op, "False"))
+            {
+                self.fire_output_index(vm, op, idx);
+            } else if let Some(Value::Array(links)) = read(&vm.space, op, "OutputLinks")
+                && links.len() > 1
+            {
+                self.fire_output_index(vm, op, 1);
+            }
+            return;
+        }
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_DisplayTrainingMessage")
+            || leaf.contains("DisplayTrainingMessage")
+        {
+            self.exec_display_training_message(vm, op, &cls_path);
+            return;
+        }
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_ChangeCollision") {
+            self.exec_change_collision(vm, op, &cls_path);
+            return;
+        }
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_AttachToEvent")
             || is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_ToggleCinematicMode")
             || leaf.contains("ToggleCinematicMode")
         {
@@ -2405,11 +2499,16 @@ impl KismetRuntime {
             _ => input_idx,
         };
         let mut door_targets = Vec::new();
+        let op_class = self.op_class_of(vm, op);
+        let op_name = object_leaf_name(&vm.space, op);
         for target in &targets {
             let cls = ow_attr::eval::class_path(&vm.space, *target);
+            let target_path = object_full_path(vm, *target);
             if cls.contains("Door") || cls.contains("Mover") || cls.contains("InterpActor") {
-                door_targets.push(object_full_path(vm, *target));
+                door_targets.push(target_path.clone());
             }
+            let is_blocking_vol = cls.contains("BlockingVolume");
+            let mut toggled_enabled: Option<bool> = None;
             if let Some(cur) = read_bool_prop(&vm.space, *target, "bCurrentlyActive") {
                 let next = match mode {
                     0 => true,
@@ -2417,6 +2516,7 @@ impl KismetRuntime {
                     _ => !cur,
                 };
                 let _ = write_bool_prop(&mut vm.space, *target, "bCurrentlyActive", next);
+                toggled_enabled = Some(next);
             } else if let Some(cur) = read_bool_prop(&vm.space, *target, "bEnabled") {
                 let next = match mode {
                     0 => true,
@@ -2424,17 +2524,40 @@ impl KismetRuntime {
                     _ => !cur,
                 };
                 let _ = write_bool_prop(&mut vm.space, *target, "bEnabled", next);
+                toggled_enabled = Some(next);
+            } else if is_blocking_vol {
+                let cur = read_bool_prop(&vm.space, *target, "bCollideActors").unwrap_or(true);
+                let next = match mode {
+                    0 => true,
+                    1 => false,
+                    _ => !cur,
+                };
+                let _ = write_bool_prop(&mut vm.space, *target, "bCollideActors", next);
+                let _ = write_bool_prop(&mut vm.space, *target, "bBlockActors", next);
+                toggled_enabled = Some(next);
+            }
+            if is_blocking_vol && let Some(enabled) = toggled_enabled {
+                push_bounded_cmd(
+                    &mut self.frame_collision_toggles,
+                    &mut self.diagnostics,
+                    "frame_collision_toggles_overflow",
+                    KismetCollisionToggleCommand {
+                        op_class: op_class.clone(),
+                        op_name: op_name.clone(),
+                        actor_path: target_path,
+                        enabled,
+                    },
+                );
             }
         }
         if !door_targets.is_empty() {
-            let op_class = self.op_class_of(vm, op);
             push_bounded_cmd(
                 &mut self.frame_door_cmds,
                 &mut self.diagnostics,
                 "frame_door_cmds_overflow",
                 KismetDoorCommand {
                     op_class,
-                    op_name: object_leaf_name(&vm.space, op),
+                    op_name,
                     action: match mode {
                         0 => "TurnOn",
                         1 => "TurnOff",
@@ -2446,6 +2569,69 @@ impl KismetRuntime {
                 },
             );
         }
+        self.fire_named_or_zero(vm, op, "Out");
+    }
+
+    fn exec_change_collision(&mut self, vm: &mut Vm, op: ObjRef, cls_path: &str) {
+        let targets = self.resolve_object_vars(vm, op, "Target");
+        let collide = read_bool_prop(&vm.space, op, "bCollideActors").unwrap_or(true);
+        let block = read_bool_prop(&vm.space, op, "bBlockActors").unwrap_or(collide);
+        let col_type_blocks = match read(&vm.space, op, "CollisionType") {
+            Some(Value::Byte(b)) => matches!(b, 0 | 2 | 6 | 9),
+            Some(Value::Name(id)) => {
+                let name = vm.space.names.text(id).to_ascii_lowercase();
+                name == "collide_customdefault"
+                    || name == "collide_blockall"
+                    || name == "collide_blockallbutweapons"
+                    || (name.starts_with("collide_blockall") && !name.contains("weapon"))
+            }
+            _ => true,
+        };
+        let enabled = collide && block && col_type_blocks;
+        let op_name = object_leaf_name(&vm.space, op);
+        for target in targets {
+            let _ = write_bool_prop(&mut vm.space, target, "bCollideActors", collide);
+            let _ = write_bool_prop(&mut vm.space, target, "bBlockActors", block);
+            let actor_path = object_full_path(vm, target);
+            push_bounded_cmd(
+                &mut self.frame_collision_toggles,
+                &mut self.diagnostics,
+                "frame_collision_toggles_overflow",
+                KismetCollisionToggleCommand {
+                    op_class: cls_path.to_string(),
+                    op_name: op_name.clone(),
+                    actor_path,
+                    enabled,
+                },
+            );
+        }
+        self.fire_named_or_zero(vm, op, "Out");
+    }
+
+    fn exec_display_training_message(&mut self, vm: &mut Vm, op: ObjRef, cls_path: &str) {
+        let title = read_text_prop(&vm.space, op, "MessageTitle")
+            .or_else(|| read_text_prop(&vm.space, op, "Title"))
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("None"));
+        let message = read_text_prop(&vm.space, op, "Message")
+            .or_else(|| read_text_prop(&vm.space, op, "MessageBody"))
+            .or_else(|| read_text_prop(&vm.space, op, "TrainingMessage"))
+            .or_else(|| read_text_prop(&vm.space, op, "ObjComment"))
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("None"));
+        let duration_sec = read_timer_prop(&vm.space, op, "Duration")
+            .or_else(|| read_timer_prop(&vm.space, op, "DisplayTime"))
+            .map(|d| d as f32);
+        push_bounded_cmd(
+            &mut self.frame_training_messages,
+            &mut self.diagnostics,
+            "frame_training_messages_overflow",
+            KismetTrainingMessageCommand {
+                op_class: cls_path.to_string(),
+                op_name: object_leaf_name(&vm.space, op),
+                title,
+                message,
+                duration_sec,
+            },
+        );
         self.fire_named_or_zero(vm, op, "Out");
     }
 
@@ -2472,17 +2658,46 @@ impl KismetRuntime {
     }
 
     fn exec_camera_fade(&mut self, vm: &mut Vm, op: ObjRef) {
-        let to_alpha = read_f64_prop(&vm.space, op, "FadeOpacity")
-            .or_else(|| read_f64_prop(&vm.space, op, "ToAlpha"))
-            .unwrap_or(1.0)
-            .clamp(0.0, 1.0) as f32;
-        let from_alpha = self
-            .active_camera_fade
-            .as_ref()
-            .map(|f| f.alpha)
-            .or_else(|| read_f64_prop(&vm.space, op, "FromAlpha").map(|v| v as f32))
-            .unwrap_or(0.0)
-            .clamp(0.0, 1.0);
+        let fade_alpha_vec = read_vector2d_prop(&vm.space, op, "FadeAlpha");
+        let explicit_to_prop = read_f64_prop(&vm.space, op, "FadeOpacity")
+            .or_else(|| read_f64_prop(&vm.space, op, "ToAlpha"));
+        let use_current_fade = read_bool_prop(&vm.space, op, "bUseCurrentFade").unwrap_or(false);
+        let prev_fade = self.active_camera_fade.clone();
+
+        let (from_alpha, to_alpha) = if let Some([x, y]) = fade_alpha_vec
+            && (x.abs() > 1e-6 || y.abs() > 1e-6)
+        {
+            let from = if use_current_fade {
+                prev_fade.as_ref().map(|f| f.alpha).unwrap_or(x)
+            } else {
+                x
+            };
+            (from.clamp(0.0, 1.0), y.clamp(0.0, 1.0))
+        } else if let Some(to) = explicit_to_prop {
+            let from = prev_fade
+                .as_ref()
+                .map(|f| f.alpha)
+                .or_else(|| read_f64_prop(&vm.space, op, "FromAlpha").map(|v| v as f32))
+                .unwrap_or(0.0)
+                .clamp(0.0, 1.0);
+            (from, to.clamp(0.0, 1.0) as f32)
+        } else if let Some([x, y]) = fade_alpha_vec {
+            let from = if use_current_fade {
+                prev_fade.as_ref().map(|f| f.alpha).unwrap_or(x)
+            } else {
+                x
+            };
+            (from.clamp(0.0, 1.0), y.clamp(0.0, 1.0))
+        } else {
+            let from = prev_fade
+                .as_ref()
+                .map(|f| f.alpha)
+                .or_else(|| read_f64_prop(&vm.space, op, "FromAlpha").map(|v| v as f32))
+                .unwrap_or(0.0)
+                .clamp(0.0, 1.0);
+            (from, 1.0)
+        };
+
         let duration_sec = read_timer_prop(&vm.space, op, "FadeTime")
             .or_else(|| read_timer_prop(&vm.space, op, "Duration"))
             .unwrap_or(1.0) as f32;
@@ -2490,7 +2705,23 @@ impl KismetRuntime {
             .or_else(|| read_bool_prop(&vm.space, op, "bHoldWhenFinished"))
             .unwrap_or(true);
         let fade_audio = read_bool_prop(&vm.space, op, "bFadeAudio").unwrap_or(false);
-        let color = read_color_rgb_f32(&vm.space, op, "FadeColor").unwrap_or([0.0, 0.0, 0.0]);
+        let raw_color = read_color_rgb_f32(&vm.space, op, "FadeColor");
+        // Preserve/inherit active camera fade color when `FadeColor` is untagged or remains at the black
+        // CDO default while fading out an already-seeded colored fade (e.g. white `1.0 -> 0.0` on new-game entry).
+        let color = match raw_color {
+            Some(c) if c.iter().any(|&v| v > 1e-4) => c,
+            Some(_) => {
+                if let Some(prev) = &prev_fade
+                    && to_alpha < from_alpha
+                    && prev.color.iter().any(|&v| v > 1e-4)
+                {
+                    prev.color
+                } else {
+                    [0.0, 0.0, 0.0]
+                }
+            }
+            None => prev_fade.as_ref().map(|f| f.color).unwrap_or([0.0, 0.0, 0.0]),
+        };
 
         let initial_alpha = if duration_sec <= 1e-5 { to_alpha } else { from_alpha };
         let state = KismetCameraFadeState {
@@ -2503,15 +2734,25 @@ impl KismetRuntime {
             hold_when_finished,
             fade_audio,
         };
+        let op_class = self.op_class_of(vm, op);
+        push_bounded_cmd(
+            &mut self.frame_camera_fade_cmds,
+            &mut self.diagnostics,
+            "frame_camera_fade_cmds_overflow",
+            KismetCameraFadeCommand {
+                op_class,
+                op_name: object_leaf_name(&vm.space, op),
+                state: state.clone(),
+            },
+        );
+        // Cancel any prior in-flight camera fade so an older latent fade can never overwrite this newer fade.
+        self.latent_ops
+            .retain(|l| !matches!(l, LatentOp::CameraFade { .. }));
         self.active_camera_fade = Some(state.clone());
         if duration_sec > 1e-5 {
             self.push_latent_op(LatentOp::CameraFade { op, state });
-        } else {
-            self.latent_ops
-                .retain(|l| !matches!(l, LatentOp::CameraFade { op: o, .. } if *o == op));
-            if !hold_when_finished {
-                self.active_camera_fade = None;
-            }
+        } else if !hold_when_finished {
+            self.active_camera_fade = None;
         }
         self.fire_named_or_zero(vm, op, "Out");
     }
@@ -3376,12 +3617,41 @@ fn read_timer_prop(space: &ObjectSpace, o: ObjRef, name: &str) -> Option<f64> {
     }
 }
 
+fn read_vector2d_prop(space: &ObjectSpace, o: ObjRef, name: &str) -> Option<[f32; 2]> {
+    let val = read(space, o, name)?;
+    let x = field_f32(space, &val, "X")?;
+    let y = field_f32(space, &val, "Y")?;
+    (x.is_finite() && y.is_finite()).then_some([x, y])
+}
+
 fn read_color_rgb_f32(space: &ObjectSpace, o: ObjRef, name: &str) -> Option<[f32; 3]> {
     let val = read(space, o, name)?;
-    let r = field_byte(space, &val, "R")?;
-    let g = field_byte(space, &val, "G")?;
-    let b = field_byte(space, &val, "B")?;
-    Some([f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0])
+    if let (Some(r), Some(g), Some(b)) = (
+        field_byte(space, &val, "R"),
+        field_byte(space, &val, "G"),
+        field_byte(space, &val, "B"),
+    ) {
+        return Some([f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0]);
+    }
+    if let (Some(r), Some(g), Some(b)) = (
+        field_f32(space, &val, "R"),
+        field_f32(space, &val, "G"),
+        field_f32(space, &val, "B"),
+    ) && r.is_finite()
+        && g.is_finite()
+        && b.is_finite()
+    {
+        return Some([r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)]);
+    }
+    None
+}
+
+fn field_f32(space: &ObjectSpace, v: &Value, name: &str) -> Option<f32> {
+    match field(space, v, name)? {
+        Value::Float(f) => Some(*f),
+        Value::Int(i) => Some(*i as f32),
+        _ => None,
+    }
 }
 
 fn field_text(space: &ObjectSpace, v: &Value, name: &str) -> Option<String> {

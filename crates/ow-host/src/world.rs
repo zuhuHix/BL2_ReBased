@@ -3389,6 +3389,68 @@ fn host_live_set_rotation(c: &mut ow_vm::api::NativeCall<'_>) -> Result<Value, V
     Ok(Value::Bool(true))
 }
 
+/// Fires `Engine.SeqEvent_Touch` (`"Touched"` output) on the VM's installed [`kismet_runtime::KismetRuntime`]
+/// for all touch events whose `Originator` is `actor`. Returns how many events were entered (`0` when no
+/// `KismetRuntime` is installed or when in `ParityMode::Reference`).
+pub fn fire_touch_event(vm: &mut Vm, actor: ObjRef, instigator: Option<ObjRef>) -> usize {
+    let Some(rt) = kismet_runtime::kismet_runtime_of(vm) else {
+        return 0;
+    };
+    let Ok(mut guard) = rt.try_borrow_mut() else {
+        return 0;
+    };
+    guard.fire_touch_event(vm, actor, instigator)
+}
+
+/// Fires `Engine.SeqEvent_Touch` (`"UnTouched"` output) and `Engine.SeqEvent_UnTouch` on the VM's installed
+/// [`kismet_runtime::KismetRuntime`] for all touch events whose `Originator` is `actor`.
+pub fn fire_untouch_event(vm: &mut Vm, actor: ObjRef, instigator: Option<ObjRef>) -> usize {
+    let Some(rt) = kismet_runtime::kismet_runtime_of(vm) else {
+        return 0;
+    };
+    let Ok(mut guard) = rt.try_borrow_mut() else {
+        return 0;
+    };
+    guard.fire_untouch_event(vm, actor, instigator)
+}
+
+/// Fires `Engine.SeqEvent_Used` on the VM's installed [`kismet_runtime::KismetRuntime`] for all use events whose
+/// `Originator` is `actor`. Returns how many events were entered (`0` when absent).
+pub fn fire_used_event(vm: &mut Vm, actor: ObjRef, instigator: Option<ObjRef>) -> usize {
+    let Some(rt) = kismet_runtime::kismet_runtime_of(vm) else {
+        return 0;
+    };
+    let Ok(mut guard) = rt.try_borrow_mut() else {
+        return 0;
+    };
+    guard.fire_used_event(vm, actor, instigator)
+}
+
+/// Toggles collision on a `DynamicBlockingVolume` registered in `collision` by actor path or leaf name.
+/// Returns `true` when a matching `DynamicBlockingVolume` source was found and updated.
+pub fn toggle_dynamic_blocking_volume(
+    collision: &mut ow_assets::movement::level::LevelCollision,
+    actor_path: &str,
+    enabled: bool,
+) -> bool {
+    collision.set_dynamic_blocking_volume_enabled(actor_path, enabled)
+}
+
+/// Applies all [`kismet_runtime::KismetCollisionToggleCommand`]s drained from a Kismet frame to `collision`,
+/// returning how many `DynamicBlockingVolume` sources were updated.
+pub fn apply_kismet_collision_toggles(
+    collision: &mut ow_assets::movement::level::LevelCollision,
+    toggles: &[kismet_runtime::KismetCollisionToggleCommand],
+) -> usize {
+    let mut applied = 0usize;
+    for toggle in toggles {
+        if collision.set_dynamic_blocking_volume_enabled(&toggle.actor_path, toggle.enabled) {
+            applied += 1;
+        }
+    }
+    applied
+}
+
 pub mod kismet_runtime;
 pub mod matinee;
 pub mod maya_preload;
