@@ -104,6 +104,1973 @@ pub(super) fn should_reupload_dynamic_lights(
     !dist_sq.is_finite() || dist_sq > threshold * threshold
 }
 
+// ------------------------------------------------------------------------------------------------
+// Wave G2-2 helpers: surface impacts, 240+ FPS interpolation, WorldSkeletalPropLayer + Sm3Skinned,
+// 3D tumbling boulders, 3D ClaptrapEye pickup, and zero-hitch async weapon visual worker.
+// ------------------------------------------------------------------------------------------------
+
+/// Maps the active floor/hit [`crate::audio::FootstepSurface`] (and optional hit surface/material
+/// hint) to a matching [`crate::vfx::ImpactSurfaceKind`] and [`crate::vfx::ImpactDecalKind`] so
+/// bullets hitting snow produce snow puffs + ice cracks while bullets hitting metal surfaces
+/// (e.g. Claptrap's Place cabinet/floors) produce metallic sparks + bullet holes (**UNVERIFIED**).
+pub fn classify_impact_surface_and_decal(
+    hit_surface_hint: Option<&str>,
+    footstep_surface: crate::audio::FootstepSurface,
+    map_name: &str,
+) -> (crate::vfx::ImpactSurfaceKind, crate::vfx::ImpactDecalKind) {
+    let resolved = hit_surface_hint
+        .and_then(crate::audio::cues::try_classify_footstep_surface)
+        .unwrap_or(footstep_surface);
+    let surface = match resolved {
+        crate::audio::FootstepSurface::Snow => crate::vfx::ImpactSurfaceKind::Snow,
+        crate::audio::FootstepSurface::Ice => crate::vfx::ImpactSurfaceKind::Ice,
+        crate::audio::FootstepSurface::Metal => crate::vfx::ImpactSurfaceKind::Metal,
+        crate::audio::FootstepSurface::Wood => crate::vfx::ImpactSurfaceKind::Wood,
+        crate::audio::FootstepSurface::Dirt | crate::audio::FootstepSurface::Water => {
+            crate::vfx::ImpactSurfaceKind::Stone
+        }
+        crate::audio::FootstepSurface::Concrete => {
+            let map_lc = map_name.to_ascii_lowercase();
+            if map_lc.contains("glacial")
+                || map_lc.contains("southernshelf")
+                || map_lc.starts_with("ice")
+            {
+                crate::vfx::ImpactSurfaceKind::Snow
+            } else {
+                crate::vfx::ImpactSurfaceKind::Stone
+            }
+        }
+    };
+    let decal = surface
+        .default_decal_kind()
+        .unwrap_or(crate::vfx::ImpactDecalKind::BulletHole);
+    (surface, decal)
+}
+
+/// Shortest-arc angular interpolation (radians) for enemy / story actor yaw across 60 Hz sim ticks.
+fn lerp_angle_rad(a: f32, b: f32, alpha: f32) -> f32 {
+    if !a.is_finite() || !b.is_finite() {
+        return if b.is_finite() { b } else { 0.0 };
+    }
+    let t = alpha.clamp(0.0, 1.0);
+    let tau = std::f32::consts::TAU;
+    let mut diff = (b - a).rem_euclid(tau);
+    if diff > std::f32::consts::PI {
+        diff -= tau;
+    }
+    a + diff * t
+}
+
+fn lerp_f32(a: f32, b: f32, alpha: f32) -> f32 {
+    if !a.is_finite() || !b.is_finite() {
+        return if b.is_finite() { b } else { 0.0 };
+    }
+    let t = alpha.clamp(0.0, 1.0);
+    a + (b - a) * t
+}
+
+fn lerp_vec3(a: [f32; 3], b: [f32; 3], alpha: f32) -> [f32; 3] {
+    [
+        lerp_f32(a[0], b[0], alpha),
+        lerp_f32(a[1], b[1], alpha),
+        lerp_f32(a[2], b[2], alpha),
+    ]
+}
+
+/// Maximum per-tick translation (uu) over which an actor interpolates smoothly; larger jumps
+/// snap immediately so spawns, teleports, and Matinee cuts never streak across the level.
+const RENDER_INTERP_TELEPORT_GUARD_UU: f32 = 512.0;
+
+/// Simulation tick duration (60 Hz) used to compute sub-tick render interpolation `alpha`.
+const RENDER_INTERP_SIM_TICK_SEC: f32 = 1.0 / 60.0;
+
+/// 240+ FPS render-frame interpolator bridging 60 Hz simulation ticks cleanly across `weapon_feel`,
+/// `ads_blend`, `effective_fov`, and story/enemy actor `[feet_pos_uu, yaw_rad]` (**UNVERIFIED**).
+#[derive(Debug, Clone, Default)]
+pub struct RenderFrameInterpolator {
+    last_sim_time: Option<Duration>,
+    render_elapsed_since_sim: f32,
+    prev_feel_offset: ([f32; 3], [f32; 3]),
+    curr_feel_offset: ([f32; 3], [f32; 3]),
+    prev_ads_blend: f32,
+    curr_ads_blend: f32,
+    prev_effective_fov_deg: Option<f32>,
+    curr_effective_fov_deg: Option<f32>,
+    prev_actor_poses: std::collections::BTreeMap<String, ([f32; 3], f32)>,
+    curr_actor_poses: std::collections::BTreeMap<String, ([f32; 3], f32)>,
+}
+
+impl RenderFrameInterpolator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records the latest simulation snapshot targets, advancing `prev <- curr` whenever
+    /// `sim_time` advances and resetting sub-tick accumulator `render_elapsed_since_sim`.
+    pub fn record_snapshot(
+        &mut self,
+        sim_time: Duration,
+        feel_offset: ([f32; 3], [f32; 3]),
+        ads_blend: f32,
+        effective_fov_deg: Option<f32>,
+        actors: &[crate::story_actors::StoryActorDrawInstance],
+    ) {
+        let sim_advanced = self.last_sim_time.is_some_and(|prev| sim_time > prev);
+        let reset_sample = self.last_sim_time.is_none_or(|prev| sim_time < prev);
+        if reset_sample {
+            self.prev_feel_offset = feel_offset;
+            self.curr_feel_offset = feel_offset;
+            self.prev_ads_blend = ads_blend;
+            self.curr_ads_blend = ads_blend;
+            self.prev_effective_fov_deg = effective_fov_deg;
+            self.curr_effective_fov_deg = effective_fov_deg;
+            self.prev_actor_poses.clear();
+            self.curr_actor_poses.clear();
+            for a in actors {
+                if a.visible && a.feet_pos_uu.iter().all(|c| c.is_finite()) && a.yaw_rad.is_finite() {
+                    self.prev_actor_poses
+                        .insert(a.id.clone(), (a.feet_pos_uu, a.yaw_rad));
+                    self.curr_actor_poses
+                        .insert(a.id.clone(), (a.feet_pos_uu, a.yaw_rad));
+                }
+            }
+            self.last_sim_time = Some(sim_time);
+            self.render_elapsed_since_sim = 0.0;
+            return;
+        }
+        if sim_advanced {
+            self.prev_feel_offset = self.curr_feel_offset;
+            self.prev_ads_blend = self.curr_ads_blend;
+            self.prev_effective_fov_deg = self.curr_effective_fov_deg;
+            std::mem::swap(&mut self.prev_actor_poses, &mut self.curr_actor_poses);
+            self.curr_actor_poses.clear();
+            self.render_elapsed_since_sim = 0.0;
+            self.last_sim_time = Some(sim_time);
+        }
+        self.curr_feel_offset = feel_offset;
+        self.curr_ads_blend = ads_blend;
+        self.curr_effective_fov_deg = effective_fov_deg;
+        self.curr_actor_poses.clear();
+        for a in actors {
+            if a.visible && a.feet_pos_uu.iter().all(|c| c.is_finite()) && a.yaw_rad.is_finite() {
+                self.curr_actor_poses
+                    .insert(a.id.clone(), (a.feet_pos_uu, a.yaw_rad));
+            }
+        }
+    }
+
+    /// Advances the render-frame clock by `dt_sec` and returns the clamped sub-tick interpolation
+    /// factor `alpha` in `[0.0, 1.0]` (`1.0` when `dt_sec == 0.0` or paused).
+    pub fn advance_render_dt(&mut self, dt_sec: f32, paused: bool) -> f32 {
+        if paused || !dt_sec.is_finite() || dt_sec <= 0.0 {
+            return 1.0;
+        }
+        self.render_elapsed_since_sim =
+            (self.render_elapsed_since_sim + dt_sec.min(0.25)).min(RENDER_INTERP_SIM_TICK_SEC);
+        (self.render_elapsed_since_sim / RENDER_INTERP_SIM_TICK_SEC).clamp(0.0, 1.0)
+    }
+
+    /// Returns interpolated `(feel_offset, ads_blend, effective_fov_deg)` at `alpha` (`0.0..=1.0`).
+    pub fn sample_camera_and_viewmodel(
+        &self,
+        alpha: f32,
+        base_fov_deg: f64,
+    ) -> (([f32; 3], [f32; 3]), f32, Option<f32>) {
+        let t = if alpha.is_finite() {
+            alpha.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let feel = (
+            lerp_vec3(self.prev_feel_offset.0, self.curr_feel_offset.0, t),
+            lerp_vec3(self.prev_feel_offset.1, self.curr_feel_offset.1, t),
+        );
+        let ads = lerp_f32(self.prev_ads_blend, self.curr_ads_blend, t).clamp(0.0, 1.0);
+        let fov = match (self.prev_effective_fov_deg, self.curr_effective_fov_deg) {
+            (Some(a), Some(b)) => Some(lerp_f32(a, b, t)),
+            (None, Some(b)) => Some(lerp_f32(base_fov_deg as f32, b, t)),
+            (Some(a), None) => Some(lerp_f32(a, base_fov_deg as f32, t)),
+            (None, None) => None,
+        };
+        (feel, ads, fov)
+    }
+
+    /// Writes interpolated story/enemy actor instances into `out` at `alpha` (`0.0..=1.0`),
+    /// guarding against teleports (`> 512 uu`) and Matinee cuts.
+    pub fn sample_story_actors(
+        &self,
+        src: &[crate::story_actors::StoryActorDrawInstance],
+        alpha: f32,
+        out: &mut Vec<crate::story_actors::StoryActorDrawInstance>,
+    ) {
+        out.clear();
+        out.reserve(src.len());
+        let t = if alpha.is_finite() {
+            alpha.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let guard_sq = RENDER_INTERP_TELEPORT_GUARD_UU * RENDER_INTERP_TELEPORT_GUARD_UU;
+        for inst in src {
+            let mut copy = inst.clone();
+            if inst.visible
+                && !inst.matinee_driven
+                && t < 0.999
+                && let Some(&(prev_pos, prev_yaw)) = self.prev_actor_poses.get(&inst.id)
+            {
+                let dx = inst.feet_pos_uu[0] - prev_pos[0];
+                let dy = inst.feet_pos_uu[1] - prev_pos[1];
+                let dz = inst.feet_pos_uu[2] - prev_pos[2];
+                let dist_sq = dx * dx + dy * dy + dz * dz;
+                if dist_sq.is_finite() && dist_sq <= guard_sq {
+                    copy.feet_pos_uu = lerp_vec3(prev_pos, inst.feet_pos_uu, t);
+                    copy.yaw_rad = lerp_angle_rad(prev_yaw, inst.yaw_rad, t);
+                }
+            }
+            out.push(copy);
+        }
+    }
+}
+
+/// Returns `true` when an actor or skeletal mesh path represents a rotating fan mesh (such as
+/// Claptrap's Place overhead fan hidden during the Eye-Rip cinematic via `Snapshot::hide_rotating_fan`).
+pub fn is_rotating_fan_name(name: &str) -> bool {
+    let lc = name.to_ascii_lowercase();
+    lc.contains("rotatingfan") || lc.contains("rotating_fan") || lc.contains("fanblade") || lc.contains("ceilingfan")
+}
+
+fn has_delimited_token(text_lc: &str, token: &str) -> bool {
+    text_lc
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|part| part == token)
+}
+
+/// Returns `true` when a placed `SkeletalMeshActor` is an interactive loot container or story
+/// character/creature pawn already rendered by `LootContainerMeshLayer` or `StoryActorLayer`
+/// (preserving environment skeletal props like Bullymong den holes and cloth banners!).
+pub fn is_excluded_world_skeletal_prop(actor_path: &str, skeletal_mesh: &str) -> bool {
+    let mesh_lc = skeletal_mesh.to_ascii_lowercase();
+    let actor_lc = actor_path.to_ascii_lowercase();
+    let mesh_leaf = mesh_lc.rsplit('.').next().unwrap_or(&mesh_lc);
+
+    // Whole underscore/dot-delimited den-hole / tunnel tokens on `mesh_lc` only (never raw
+    // substrings and never actor-path tokens, so `Skel_GoldenChest`, `Skel_WoodenCrate`,
+    // `Skel_Warden`, and creature `Skel_Bullymong` actors near a den are NEVER mis-allowed).
+    let is_mesh_den_hole_token = has_delimited_token(&mesh_lc, "den")
+        || has_delimited_token(&mesh_lc, "denhole")
+        || has_delimited_token(&mesh_lc, "hole")
+        || has_delimited_token(&mesh_lc, "tunnel");
+
+    // Check EXCLUDED_MESH_TOKENS first so loot containers & story pawns are never accidentally
+    // allowed by substring collisions (e.g. `golden` != `den`, `wooden` != `den`, `warden` != `den`).
+    const EXCLUDED_MESH_TOKENS: &[&str] = &[
+        "skel_bullymongpile",
+        "bullymongpile",
+        "skel_treasurechest",
+        "skel_goldenchest",
+        "goldenchest",
+        "skel_woodencrate",
+        "woodencrate",
+        "skel_hyperionchest",
+        "skel_dahlchest",
+        "skel_hyperionammolocker",
+        "skel_storagelocker",
+        "skel_cardboardbox",
+        "skel_cashbox",
+        "skel_dumpster",
+        "skel_mailbox",
+        "skel_strongbox",
+        "skel_toilet",
+        "skel_hyperionmisclocker",
+        "skel_hyperion_misc",
+        "skel_claptrap",
+        "skel_primalbeast",
+        "skel_knuckledragger",
+        "skel_warden",
+        "skel_siren",
+        "skel_roland",
+        "skel_lilith",
+        "skel_marcus",
+        "skel_moxxi",
+        "skel_scooter",
+        "skel_zed",
+        "skel_mordecai",
+        "skel_hammerlock",
+    ];
+    if EXCLUDED_MESH_TOKENS
+        .iter()
+        .any(|tok| mesh_lc.contains(tok) || actor_lc.contains(tok))
+    {
+        return true;
+    }
+    // Exclude creature `skel_bullymong` pawns while still preserving explicit den-hole meshes
+    // such as `Skel_Bullymong_DenHole` (matched strictly on delimited `mesh_lc` tokens above).
+    (mesh_leaf == "skel_bullymong" || mesh_lc.contains("skel_bullymong")) && !is_mesh_den_hole_token
+}
+
+/// Filters already-decoded [`DecodedWorldSkeletalProp`]s against live world container and story
+/// actor positions (used when background `world_map_extras_handle` finishes ingesting in `encode()`).
+pub fn filter_decoded_world_skeletal_props_against_positions(
+    props: &mut Vec<DecodedWorldSkeletalProp>,
+    exclude_positions_uu: &[[f32; 3]],
+    proximity_uu: f32,
+) {
+    if exclude_positions_uu.is_empty() || !proximity_uu.is_finite() || proximity_uu <= 0.0 {
+        return;
+    }
+    let prox_sq = f64::from(proximity_uu) * f64::from(proximity_uu);
+    props.retain(|prop| {
+        let origin = prop.placement.world_affine.translation;
+        !exclude_positions_uu.iter().any(|pos| {
+            let dx = origin[0] - f64::from(pos[0]);
+            let dy = origin[1] - f64::from(pos[1]);
+            let dz = origin[2] - f64::from(pos[2]);
+            let d2 = dx * dx + dy * dy + dz * dz;
+            d2.is_finite() && d2 <= prox_sq
+        })
+    });
+}
+
+/// Filters and deduplicates extracted [`ow_assets::scene::SkeletalActorPlacement`]s for
+/// [`WorldSkeletalPropLayer`]: drops hidden actors, excludes interactive loot containers and
+/// story character pawns (avoiding double-draw), drops placements within `proximity_uu` of any
+/// excluded dynamic anchor position, and removes duplicate `(mesh, rounded_origin)` entries.
+pub fn deduplicate_world_skeletal_placements(
+    placements: Vec<ow_assets::scene::SkeletalActorPlacement>,
+    exclude_positions_uu: &[[f32; 3]],
+    proximity_uu: f32,
+) -> Vec<ow_assets::scene::SkeletalActorPlacement> {
+    let prox_sq = if proximity_uu.is_finite() && proximity_uu > 0.0 {
+        f64::from(proximity_uu) * f64::from(proximity_uu)
+    } else {
+        0.0
+    };
+    let mut seen_keys = std::collections::BTreeSet::new();
+    let mut seen_mesh_pos = std::collections::BTreeSet::new();
+    let mut out = Vec::with_capacity(placements.len());
+    for p in placements {
+        if p.hidden.hidden_game || p.hidden.owner_hidden {
+            continue;
+        }
+        if !p.world_affine.is_finite() {
+            continue;
+        }
+        if is_excluded_world_skeletal_prop(&p.actor_path, &p.skeletal_mesh) {
+            continue;
+        }
+        let origin = p.world_affine.translation;
+        if prox_sq > 0.0 {
+            let near_excluded = exclude_positions_uu.iter().any(|pos| {
+                let dx = origin[0] - f64::from(pos[0]);
+                let dy = origin[1] - f64::from(pos[1]);
+                let dz = origin[2] - f64::from(pos[2]);
+                let d2 = dx * dx + dy * dy + dz * dz;
+                d2.is_finite() && d2 <= prox_sq
+            });
+            if near_excluded {
+                continue;
+            }
+        }
+        if !seen_keys.insert(p.key) {
+            continue;
+        }
+        let q = (
+            p.skeletal_mesh.to_ascii_lowercase(),
+            (origin[0].round() as i64),
+            (origin[1].round() as i64),
+            (origin[2].round() as i64),
+        );
+        if !seen_mesh_pos.insert(q) {
+            continue;
+        }
+        out.push(p);
+    }
+    out
+}
+
+/// CPU-decoded world skeletal prop instance ready for GPU upload into [`WorldSkeletalPropLayer`].
+#[derive(Debug, Clone)]
+pub struct DecodedWorldSkeletalProp {
+    pub placement: ow_assets::scene::SkeletalActorPlacement,
+    pub mesh: ow_assets::skeletal::SkeletalMesh,
+    pub normals: Vec<[f32; 3]>,
+    pub section_sm3: Vec<Option<crate::draw::Sm3MaterialData>>,
+    pub section_diffuse_textures: Vec<Option<ow_assets::texture::TextureAsset>>,
+    pub is_rotating_fan: bool,
+}
+
+fn u32_slice_to_le_bytes(data: &[u32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() * 4);
+    for &v in data {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+fn mat4_from_affine(aff: &ow_assets::placement::Affine) -> Mat4 {
+    Mat4 {
+        cols: [
+            [aff.rows[0][0] as f32, aff.rows[1][0] as f32, aff.rows[2][0] as f32, 0.0],
+            [aff.rows[0][1] as f32, aff.rows[1][1] as f32, aff.rows[2][1] as f32, 0.0],
+            [aff.rows[0][2] as f32, aff.rows[1][2] as f32, aff.rows[2][2] as f32, 0.0],
+            [
+                aff.translation[0] as f32,
+                aff.translation[1] as f32,
+                aff.translation[2] as f32,
+                1.0,
+            ],
+        ],
+    }
+}
+
+fn compute_skeletal_smooth_normals(mesh: &ow_assets::skeletal::SkeletalMesh) -> Vec<[f32; 3]> {
+    let mut accum = vec![[0.0f64; 3]; mesh.vertices.len()];
+    for tri in mesh.indices.chunks_exact(3) {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if i0 >= mesh.vertices.len() || i1 >= mesh.vertices.len() || i2 >= mesh.vertices.len() {
+            continue;
+        }
+        let p0 = mesh.vertices[i0].position;
+        let p1 = mesh.vertices[i1].position;
+        let p2 = mesh.vertices[i2].position;
+        let e1 = [
+            f64::from(p1[0] - p0[0]),
+            f64::from(p1[1] - p0[1]),
+            f64::from(p1[2] - p0[2]),
+        ];
+        let e2 = [
+            f64::from(p2[0] - p0[0]),
+            f64::from(p2[1] - p0[1]),
+            f64::from(p2[2] - p0[2]),
+        ];
+        let n = [
+            e1[1] * e2[2] - e1[2] * e2[1],
+            e1[2] * e2[0] - e1[0] * e2[2],
+            e1[0] * e2[1] - e1[1] * e2[0],
+        ];
+        if n.iter().all(|c| c.is_finite()) {
+            for idx in [i0, i1, i2] {
+                accum[idx][0] += n[0];
+                accum[idx][1] += n[1];
+                accum[idx][2] += n[2];
+            }
+        }
+    }
+    accum
+        .into_iter()
+        .map(|a| {
+            let len = ow_core::num::sqrt_f64(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
+            if len.is_finite() && len > 1e-6 {
+                [(a[0] / len) as f32, (a[1] / len) as f32, (a[2] / len) as f32]
+            } else {
+                [0.0, 0.0, 1.0]
+            }
+        })
+        .collect()
+}
+
+/// CPU-decoded `Skel_BullymongPile` mesh + cooked glowing cyan SM3 section materials ready to bind
+/// via [`SceneRenderer::build_sm3_skinned_runtime`] (with atomic fallback to `LootContainerMeshLayer`).
+#[derive(Debug, Clone)]
+pub struct DecodedSm3BullymongPile {
+    pub mesh: ow_assets::skeletal::SkeletalMesh,
+    pub normals: Vec<[f32; 3]>,
+    pub section_sm3: Vec<Option<crate::draw::Sm3MaterialData>>,
+    pub texture_cache: ow_core::DetMap<String, (u32, u32, Vec<u8>)>,
+}
+
+/// Background map-extras payload decoded off the render thread for `PlayDrawer`:
+/// environment skeletal props (den holes, banners), `Skel_BullymongPile` SM3 shader data,
+/// story-actor SM3 probe materials, 3D `AkAmbientSound` placements, and cooked `ClaptrapEye` mesh.
+pub struct LoadedWorldMapExtras {
+    pub skeletal_props: Vec<DecodedWorldSkeletalProp>,
+    pub sm3_bullymong_pile: Option<DecodedSm3BullymongPile>,
+    pub sm3_texture_cache: ow_core::DetMap<String, (u32, u32, Vec<u8>)>,
+    pub ambient_sounds: Vec<ow_assets::scene::AmbientSoundPlacement>,
+    pub claptrap_eye_mesh: Option<(Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<u32>)>,
+}
+
+/// Non-blocking handle for background extraction of environment skeletal props, `Skel_BullymongPile`
+/// SM3 materials, and 3D `AkAmbientSound` placements.
+pub struct WorldMapExtrasLoadHandle {
+    rx: std::sync::mpsc::Receiver<LoadedWorldMapExtras>,
+    pending: bool,
+}
+
+impl WorldMapExtrasLoadHandle {
+    pub fn try_take(&mut self) -> Option<LoadedWorldMapExtras> {
+        if !self.pending {
+            return None;
+        }
+        match self.rx.try_recv() {
+            Ok(payload) => {
+                self.pending = false;
+                Some(payload)
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.pending = false;
+                None
+            }
+        }
+    }
+
+    pub fn is_pending(&self) -> bool {
+        self.pending
+    }
+}
+
+/// Packs transformed world-space skeletal vertices into the exact `Sm3SkinnedRuntime` two-buffer
+/// layout (`OUT_VERTEX_BYTES = 48`: `[pos_w.xyz, 1.0, normal_w.xyz, 0.0, tangent_w.xyz, 1.0]`,
+/// plus 16-byte UV buffer `[uv0.xy, uv1.xy]`).
+fn pack_world_skeletal_sm3_buffers(
+    mesh: &ow_assets::skeletal::SkeletalMesh,
+    normals: &[[f32; 3]],
+    world_affine: &ow_assets::placement::Affine,
+) -> (Vec<u8>, Vec<u8>, Vec<u32>, [f32; 4]) {
+    let mut skinned_bytes = Vec::with_capacity(mesh.vertices.len() * (crate::anim::gpu::OUT_VERTEX_BYTES as usize));
+    let mut uv_bytes = Vec::with_capacity(mesh.vertices.len() * 16);
+    let mut min_p = [f32::INFINITY; 3];
+    let mut max_p = [f32::NEG_INFINITY; 3];
+    for (idx, v) in mesh.vertices.iter().enumerate() {
+        let wp = world_affine.point([f64::from(v.position[0]), f64::from(v.position[1]), f64::from(v.position[2])]);
+        let px = wp[0] as f32;
+        let py = wp[1] as f32;
+        let pz = wp[2] as f32;
+        min_p[0] = min_p[0].min(px);
+        min_p[1] = min_p[1].min(py);
+        min_p[2] = min_p[2].min(pz);
+        max_p[0] = max_p[0].max(px);
+        max_p[1] = max_p[1].max(py);
+        max_p[2] = max_p[2].max(pz);
+
+        let raw_n = normals.get(idx).copied().unwrap_or([0.0, 0.0, 1.0]);
+        let wn = [
+            (world_affine.rows[0][0] * f64::from(raw_n[0])
+                + world_affine.rows[0][1] * f64::from(raw_n[1])
+                + world_affine.rows[0][2] * f64::from(raw_n[2])) as f32,
+            (world_affine.rows[1][0] * f64::from(raw_n[0])
+                + world_affine.rows[1][1] * f64::from(raw_n[1])
+                + world_affine.rows[1][2] * f64::from(raw_n[2])) as f32,
+            (world_affine.rows[2][0] * f64::from(raw_n[0])
+                + world_affine.rows[2][1] * f64::from(raw_n[1])
+                + world_affine.rows[2][2] * f64::from(raw_n[2])) as f32,
+        ];
+        let n_len = ow_core::num::sqrt_f64(
+            f64::from(wn[0]) * f64::from(wn[0])
+                + f64::from(wn[1]) * f64::from(wn[1])
+                + f64::from(wn[2]) * f64::from(wn[2]),
+        ) as f32;
+        let n = if n_len.is_finite() && n_len > 1e-6 {
+            [wn[0] / n_len, wn[1] / n_len, wn[2] / n_len]
+        } else {
+            [0.0, 0.0, 1.0]
+        };
+        // Smooth orthonormal tangent orthogonal to `n`.
+        let up = if n[2].abs() < 0.99 { [0.0f32, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+        let tx = up[1] * n[2] - up[2] * n[1];
+        let ty = up[2] * n[0] - up[0] * n[2];
+        let tz = up[0] * n[1] - up[1] * n[0];
+        let t_len = ow_core::num::sqrt_f64(
+            f64::from(tx) * f64::from(tx) + f64::from(ty) * f64::from(ty) + f64::from(tz) * f64::from(tz),
+        ) as f32;
+        let tang = if t_len.is_finite() && t_len > 1e-6 {
+            [tx / t_len, ty / t_len, tz / t_len]
+        } else {
+            [1.0, 0.0, 0.0]
+        };
+
+        for f in [px, py, pz, 1.0, n[0], n[1], n[2], 0.0, tang[0], tang[1], tang[2], 1.0] {
+            skinned_bytes.extend_from_slice(&f.to_le_bytes());
+        }
+        let u = if v.uv[0].is_finite() { v.uv[0] } else { 0.0 };
+        let vv = if v.uv[1].is_finite() { v.uv[1] } else { 0.0 };
+        for f in [u, vv, u, vv] {
+            uv_bytes.extend_from_slice(&f.to_le_bytes());
+        }
+    }
+    let center_radius = if min_p[0].is_finite() && max_p[0].is_finite() {
+        let cx = 0.5 * (min_p[0] + max_p[0]);
+        let cy = 0.5 * (min_p[1] + max_p[1]);
+        let cz = 0.5 * (min_p[2] + max_p[2]);
+        let rx = 0.5 * (max_p[0] - min_p[0]);
+        let ry = 0.5 * (max_p[1] - min_p[1]);
+        let rz = 0.5 * (max_p[2] - min_p[2]);
+        let rad = (ow_core::num::sqrt_f64(
+            f64::from(rx * rx + ry * ry + rz * rz),
+        ) as f32)
+            .max(32.0);
+        [cx, cy, cz, rad]
+    } else {
+        [
+            world_affine.translation[0] as f32,
+            world_affine.translation[1] as f32,
+            world_affine.translation[2] as f32,
+            128.0,
+        ]
+    };
+    (skinned_bytes, uv_bytes, mesh.indices.clone(), center_radius)
+}
+
+struct GpuWorldSkeletalProp {
+    #[allow(dead_code)]
+    actor_path: String,
+    #[allow(dead_code)]
+    skeletal_mesh: String,
+    is_rotating_fan: bool,
+    world_mat: Mat4,
+    skinned_vb: wgpu::Buffer,
+    uv_vb: wgpu::Buffer,
+    index_buf: wgpu::Buffer,
+    section_ranges: Vec<(usize, std::ops::Range<u32>)>,
+    fallback_mesh: Option<crate::anim::gpu::SkinnedMesh>,
+}
+
+struct GpuSm3BullymongPile {
+    mesh: ow_assets::skeletal::SkeletalMesh,
+    normals: Vec<[f32; 3]>,
+    section_ranges: Vec<(usize, std::ops::Range<u32>)>,
+    sm3_runtime: crate::sm3_runtime::Sm3SkinnedRuntime,
+    all_sections_bound: bool,
+    uv_vb: wgpu::Buffer,
+    index_buf: wgpu::Buffer,
+    instance_vbs: Vec<wgpu::Buffer>,
+    active_count: usize,
+}
+
+/// GPU layer rendering environment `SkeletalMeshActor` placements (e.g. `Glacial_P`'s 3 Bullymong
+/// den holes in ice pillars and hanging cloth/banners) AND glowing cyan `Skel_BullymongPile`
+/// containers via [`crate::sm3_runtime::Sm3SkinnedRuntime`] with clean atomic fallback to
+/// [`crate::anim::gpu::SkinnedMesh`] / [`crate::loot_meshes::LootContainerMeshLayer`] (**UNVERIFIED**).
+pub struct WorldSkeletalPropLayer {
+    props: Vec<GpuWorldSkeletalProp>,
+    sm3_runtime: Option<crate::sm3_runtime::Sm3SkinnedRuntime>,
+    bullymong_pile_sm3: Option<GpuSm3BullymongPile>,
+    last_viewport_size: Option<(u32, u32)>,
+    hide_rotating_fan: bool,
+}
+
+impl Default for WorldSkeletalPropLayer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WorldSkeletalPropLayer {
+    pub fn new() -> Self {
+        Self {
+            props: Vec::new(),
+            sm3_runtime: None,
+            bullymong_pile_sm3: None,
+            last_viewport_size: None,
+            hide_rotating_fan: false,
+        }
+    }
+
+    pub fn set_hide_rotating_fan(&mut self, hidden: bool) {
+        self.hide_rotating_fan = hidden;
+    }
+
+    pub fn prop_count(&self) -> usize {
+        self.props.len()
+    }
+
+    pub fn has_ready_draws(&self) -> bool {
+        !self.props.is_empty()
+            || self
+                .bullymong_pile_sm3
+                .as_ref()
+                .is_some_and(|p| p.all_sections_bound && p.active_count > 0)
+    }
+
+    pub fn has_active_sm3_bullymong_pile(&self) -> bool {
+        self.bullymong_pile_sm3
+            .as_ref()
+            .is_some_and(|p| p.all_sections_bound)
+    }
+
+    /// Returns combined `(bound_sections, total_sections)` across `WorldSkeletalPropLayer` and
+    /// `Skel_BullymongPile`'s `Sm3SkinnedRuntime`s.
+    pub fn sm3_skinned_stats(&self) -> (usize, usize) {
+        let mut bound = 0usize;
+        let mut total = 0usize;
+        if let Some(rt) = self.sm3_runtime.as_ref() {
+            bound += rt.stats.bound_sections;
+            total += rt.stats.total_sections;
+        }
+        if let Some(pile) = self.bullymong_pile_sm3.as_ref() {
+            bound += pile.sm3_runtime.stats.bound_sections;
+            total += pile.sm3_runtime.stats.total_sections;
+        }
+        (bound, total)
+    }
+
+    /// Uploads CPU-decoded world skeletal props and optional `Skel_BullymongPile` SM3 materials
+    /// onto the GPU, building [`crate::sm3_runtime::Sm3SkinnedRuntime`] via
+    /// [`SceneRenderer::build_sm3_skinned_runtime`] whenever the renderer has an SM3 shader library.
+    pub fn ingest_loaded(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene_fmt: wgpu::TextureFormat,
+        renderer: &SceneRenderer,
+        loaded: LoadedWorldMapExtras,
+    ) {
+        use wgpu::util::DeviceExt as _;
+
+        // Pre-upload cached decoded RGBA textures for SM3 sampler resolution.
+        let mut uploaded_views: ow_core::DetMap<(String, bool), wgpu::TextureView> = ow_core::DetMap::new();
+        let upload_rgba = |label: &str, w: u32, h: u32, rgba: &[u8], srgb: bool| -> Option<wgpu::TextureView> {
+            if w == 0 || h == 0 || rgba.len() != (w as usize) * (h as usize) * 4 {
+                return None;
+            }
+            let fmt = if srgb {
+                wgpu::TextureFormat::Rgba8UnormSrgb
+            } else {
+                wgpu::TextureFormat::Rgba8Unorm
+            };
+            let tex = device.create_texture_with_data(
+                queue,
+                &wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: fmt,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                },
+                wgpu::util::TextureDataOrder::LayerMajor,
+                rgba,
+            );
+            Some(tex.create_view(&wgpu::TextureViewDescriptor::default()))
+        };
+
+        let mut section_sm3_storage: Vec<(usize, Option<crate::draw::Sm3MaterialData>, [f32; 4])> = Vec::new();
+        let mut next_global_sec = 0usize;
+        let mut gpu_props = Vec::with_capacity(loaded.skeletal_props.len());
+
+        for prop in loaded.skeletal_props {
+            if prop.mesh.vertices.is_empty() || prop.mesh.indices.is_empty() {
+                continue;
+            }
+            let (skinned_bytes, uv_bytes, indices, center_radius) =
+                pack_world_skeletal_sm3_buffers(&prop.mesh, &prop.normals, &prop.placement.world_affine);
+            let skinned_vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("world skeletal prop skinned vb"),
+                contents: &skinned_bytes,
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            let uv_vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("world skeletal prop uv vb"),
+                contents: &uv_bytes,
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            let index_bytes = u32_slice_to_le_bytes(&indices);
+            let index_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("world skeletal prop ib"),
+                contents: &index_bytes,
+                usage: wgpu::BufferUsages::INDEX,
+            });
+            let mut section_ranges = Vec::new();
+            let raw_sections: Vec<(usize, std::ops::Range<u32>)> = if prop.mesh.sections.is_empty() {
+                vec![(0, 0..indices.len() as u32)]
+            } else {
+                prop.mesh
+                    .sections
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(si, sec)| {
+                        let start = u32::try_from(sec.first_index).ok()?;
+                        let tris = u32::try_from(sec.triangle_count).ok()?;
+                        let end = start.checked_add(tris.saturating_mul(3))?;
+                        (end <= indices.len() as u32 && start < end).then_some((si, start..end))
+                    })
+                    .collect()
+            };
+            for (local_sec, range) in raw_sections {
+                let global_sec = next_global_sec;
+                next_global_sec += 1;
+                let sm3 = prop.section_sm3.get(local_sec).cloned().flatten();
+                section_sm3_storage.push((global_sec, sm3, center_radius));
+                section_ranges.push((global_sec, range));
+            }
+            // Build atomic fallback SkinnedMesh for any section not bound in Sm3SkinnedRuntime.
+            let mat_specs: Vec<crate::anim::gpu::SkinnedMaterialSpec> = prop
+                .section_diffuse_textures
+                .iter()
+                .map(|diff_opt| {
+                    if let Some(tex) = diff_opt {
+                        crate::anim::gpu::SkinnedMaterialSpec::flat([1.0, 1.0, 1.0])
+                            .with_diffuse(Some(tex.clone()))
+                    } else {
+                        crate::anim::gpu::SkinnedMaterialSpec::flat([0.62, 0.66, 0.72])
+                    }
+                })
+                .collect();
+            let fallback_mesh = if mat_specs.is_empty() {
+                crate::anim::gpu::SkinnedMesh::new(device, scene_fmt, &prop.mesh, &prop.normals).ok()
+            } else {
+                crate::anim::gpu::SkinnedMesh::new_with_specs(
+                    device,
+                    queue,
+                    scene_fmt,
+                    &prop.mesh,
+                    Some(&prop.normals),
+                    &mat_specs,
+                )
+                .ok()
+            };
+            let world_mat = mat4_from_affine(&prop.placement.world_affine);
+            gpu_props.push(GpuWorldSkeletalProp {
+                actor_path: prop.placement.actor_path,
+                skeletal_mesh: prop.placement.skeletal_mesh,
+                is_rotating_fan: prop.is_rotating_fan,
+                world_mat,
+                skinned_vb,
+                uv_vb,
+                index_buf,
+                section_ranges,
+                fallback_mesh,
+            });
+        }
+
+        let tex_cache = &loaded.sm3_texture_cache;
+        let sm3_inputs: Vec<crate::sm3_runtime::Sm3SkinnedSectionInput<'_>> = section_sm3_storage
+            .iter()
+            .map(|(sec_idx, sm3_opt, center_radius)| crate::sm3_runtime::Sm3SkinnedSectionInput {
+                section_index: *sec_idx,
+                sm3_data: sm3_opt.as_ref(),
+                pass: crate::sm3_runtime::Sm3PassKind::Opaque,
+                two_sided: false,
+                unlit: false,
+                fallback_diffuse_path: None,
+                object_center_radius: *center_radius,
+            })
+            .collect();
+        self.sm3_runtime = if !sm3_inputs.is_empty() {
+            renderer.build_sm3_skinned_runtime(device, queue, &sm3_inputs, |path, srgb| {
+                let key = (path.to_ascii_lowercase(), srgb);
+                if let Some(v) = uploaded_views.get(&key) {
+                    return Some(v.clone());
+                }
+                let entry = tex_cache
+                    .get(&key.0)
+                    .or_else(|| {
+                        let leaf = key.0.rsplit('.').next().unwrap_or(&key.0);
+                        tex_cache.iter().find_map(|(k, v)| {
+                            k.rsplit('.').next().is_some_and(|kl| kl == leaf).then_some(v)
+                        })
+                    })?;
+                let view = upload_rgba(path, entry.0, entry.1, &entry.2, srgb)?;
+                uploaded_views.insert(key, view.clone());
+                Some(view)
+            })
+        } else {
+            None
+        };
+        self.props = gpu_props;
+
+        // Build glowing cyan `Skel_BullymongPile` Sm3SkinnedRuntime with atomic fallback!
+        self.bullymong_pile_sm3 = None;
+        if let Some(pile) = loaded.sm3_bullymong_pile
+            && !pile.mesh.vertices.is_empty()
+            && !pile.mesh.indices.is_empty()
+        {
+            let raw_sections: Vec<(usize, std::ops::Range<u32>)> = if pile.mesh.sections.is_empty() {
+                vec![(0, 0..pile.mesh.indices.len() as u32)]
+            } else {
+                pile.mesh
+                    .sections
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(si, sec)| {
+                        let start = u32::try_from(sec.first_index).ok()?;
+                        let tris = u32::try_from(sec.triangle_count).ok()?;
+                        let end = start.checked_add(tris.saturating_mul(3))?;
+                        (end <= pile.mesh.indices.len() as u32 && start < end).then_some((si, start..end))
+                    })
+                    .collect()
+            };
+            let pile_inputs: Vec<crate::sm3_runtime::Sm3SkinnedSectionInput<'_>> = raw_sections
+                .iter()
+                .map(|&(si, _)| crate::sm3_runtime::Sm3SkinnedSectionInput {
+                    section_index: si,
+                    sm3_data: pile.section_sm3.get(si).and_then(|o| o.as_ref()),
+                    pass: crate::sm3_runtime::Sm3PassKind::Opaque,
+                    two_sided: false,
+                    unlit: false,
+                    fallback_diffuse_path: None,
+                    object_center_radius: [0.0, 0.0, 26.75, 96.0],
+                })
+                .collect();
+            let pile_tex_cache = &pile.texture_cache;
+            if let Some(pile_rt) = renderer.build_sm3_skinned_runtime(
+                device,
+                queue,
+                &pile_inputs,
+                |path, srgb| {
+                    let key = (path.to_ascii_lowercase(), srgb);
+                    if let Some(v) = uploaded_views.get(&key) {
+                        return Some(v.clone());
+                    }
+                    let entry = pile_tex_cache
+                        .get(&key.0)
+                        .or_else(|| tex_cache.get(&key.0))
+                        .or_else(|| {
+                            let leaf = key.0.rsplit('.').next().unwrap_or(&key.0);
+                            pile_tex_cache
+                                .iter()
+                                .chain(tex_cache.iter())
+                                .find_map(|(k, v)| {
+                                    k.rsplit('.').next().is_some_and(|kl| kl == leaf).then_some(v)
+                                })
+                        })?;
+                    let view = upload_rgba(path, entry.0, entry.1, &entry.2, srgb)?;
+                    uploaded_views.insert(key, view.clone());
+                    Some(view)
+                },
+            ) {
+                let all_sections_bound = !raw_sections.is_empty()
+                    && raw_sections.iter().all(|&(si, _)| pile_rt.has_section(si));
+                if all_sections_bound {
+                    let (_, uv_bytes, indices, _) = pack_world_skeletal_sm3_buffers(
+                        &pile.mesh,
+                        &pile.normals,
+                        &ow_assets::placement::Affine::IDENTITY,
+                    );
+                    let uv_vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("sm3 bullymong pile uv vb"),
+                        contents: &uv_bytes,
+                        usage: wgpu::BufferUsages::VERTEX,
+                    });
+                    let pile_ib_bytes = u32_slice_to_le_bytes(&indices);
+                    let index_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("sm3 bullymong pile ib"),
+                        contents: &pile_ib_bytes,
+                        usage: wgpu::BufferUsages::INDEX,
+                    });
+                    self.bullymong_pile_sm3 = Some(GpuSm3BullymongPile {
+                        mesh: pile.mesh,
+                        normals: pile.normals,
+                        section_ranges: raw_sections,
+                        sm3_runtime: pile_rt,
+                        all_sections_bound,
+                        uv_vb,
+                        index_buf,
+                        instance_vbs: Vec::new(),
+                        active_count: 0,
+                    });
+                }
+            }
+        }
+        self.last_viewport_size = renderer.scene_copy_target_size();
+    }
+
+    /// Prepares fallback skinned props, updates SM3 uniforms, rebinds viewport targets on resize,
+    /// and uploads active `Skel_BullymongPile` instances for SM3 rendering.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        renderer: &SceneRenderer,
+        vp: &Mat4,
+        lighting: &crate::render::Lighting,
+        bullymong_piles: &[&crate::interact::LootContainerTransformUpdate],
+    ) {
+        let cur_vp_size = renderer.scene_copy_target_size();
+        if cur_vp_size != self.last_viewport_size {
+            if let Some(rt) = self.sm3_runtime.as_mut() {
+                let _ = renderer.rebind_sm3_skinned_targets(device, rt);
+            }
+            if let Some(pile) = self.bullymong_pile_sm3.as_mut() {
+                let _ = renderer.rebind_sm3_skinned_targets(device, &mut pile.sm3_runtime);
+            }
+            self.last_viewport_size = cur_vp_size;
+        }
+        if let Some(frame_uniforms) = renderer.last_sm3_frame_uniforms() {
+            if let Some(rt) = self.sm3_runtime.as_mut() {
+                rt.update_uniforms(queue, frame_uniforms);
+            }
+            if let Some(pile) = self.bullymong_pile_sm3.as_mut() {
+                pile.sm3_runtime.update_uniforms(queue, frame_uniforms);
+            }
+        }
+        // Prepare fallback SkinnedMesh draws for any prop without full SM3 section coverage.
+        for prop in &mut self.props {
+            if self.hide_rotating_fan && prop.is_rotating_fan {
+                continue;
+            }
+            let all_bound = !prop.section_ranges.is_empty()
+                && self.sm3_runtime.as_ref().is_some_and(|rt| {
+                    prop.section_ranges
+                        .iter()
+                        .all(|&(sec_idx, _)| rt.has_section(sec_idx))
+                });
+            if !all_bound && let Some(fb) = prop.fallback_mesh.as_mut() {
+                let bone_count = fb.bone_count().max(1);
+                let mats = vec![Mat4::IDENTITY; bone_count];
+                if fb.skin(queue, encoder, &mats, &prop.world_mat).is_ok() {
+                    fb.set_view(queue, vp, lighting);
+                }
+            }
+        }
+        // Upload transformed world vertices for each active glowing cyan `Skel_BullymongPile`.
+        if let Some(pile) = self.bullymong_pile_sm3.as_mut()
+            && pile.all_sections_bound
+        {
+            let count = bullymong_piles.len().min(MAX_SM3_BULLYMONG_PILES);
+            pile.active_count = 0;
+            for u in bullymong_piles.iter().take(count) {
+                let open_scale = (1.0 - 0.55 * u.lid_open_fraction.clamp(0.0, 1.0)).max(0.25);
+                let cy = ow_core::num::cos_f64(f64::from(u.yaw_rad));
+                let sy = ow_core::num::sin_f64(f64::from(u.yaw_rad));
+                // Match cooked BullymongPile `SkeletalMeshComponent.Translation.Z ~= +26.75` lift.
+                let aff = ow_assets::placement::Affine {
+                    rows: [
+                        [cy, -sy, 0.0],
+                        [sy, cy, 0.0],
+                        [0.0, 0.0, f64::from(open_scale)],
+                    ],
+                    translation: [
+                        f64::from(u.pos[0]),
+                        f64::from(u.pos[1]),
+                        f64::from(u.pos[2]) + 26.75 * f64::from(open_scale),
+                    ],
+                };
+                if !aff.is_finite() {
+                    continue;
+                }
+                let (skinned_bytes, _, _, _) =
+                    pack_world_skeletal_sm3_buffers(&pile.mesh, &pile.normals, &aff);
+                let slot_idx = pile.active_count;
+                if slot_idx >= pile.instance_vbs.len() {
+                    let vb = device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("sm3 bullymong pile instance vb"),
+                        size: skinned_bytes.len() as u64,
+                        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    pile.instance_vbs.push(vb);
+                }
+                queue.write_buffer(&pile.instance_vbs[slot_idx], 0, &skinned_bytes);
+                pile.active_count += 1;
+            }
+        }
+    }
+
+    /// Draws all environment skeletal props and SM3-bound `Skel_BullymongPile` containers into the
+    /// scene pass, using `Sm3SkinnedRuntime` only when ALL sections of a prop are bound and falling
+    /// back atomically to `fallback_mesh` otherwise (zero partial-section double draws).
+    pub fn draw(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        globals_group: &wgpu::BindGroup,
+        sun_active: bool,
+    ) {
+        for prop in &self.props {
+            if self.hide_rotating_fan && prop.is_rotating_fan {
+                continue;
+            }
+            let all_bound = !prop.section_ranges.is_empty()
+                && self.sm3_runtime.as_ref().is_some_and(|rt| {
+                    prop.section_ranges
+                        .iter()
+                        .all(|&(sec_idx, _)| rt.has_section(sec_idx))
+                });
+            if all_bound && let Some(rt) = self.sm3_runtime.as_ref() {
+                for &(sec_idx, ref range) in &prop.section_ranges {
+                    let _ = rt.draw_section(
+                        pass,
+                        sec_idx,
+                        globals_group,
+                        prop.skinned_vb.slice(..),
+                        prop.uv_vb.slice(..),
+                        prop.index_buf.slice(..),
+                        range.clone(),
+                        sun_active,
+                    );
+                }
+            } else if let Some(fb) = prop.fallback_mesh.as_ref() {
+                fb.draw_in(pass);
+            }
+        }
+        if let Some(pile) = self.bullymong_pile_sm3.as_ref()
+            && pile.all_sections_bound
+        {
+            for slot_idx in 0..pile.active_count {
+                if let Some(vb) = pile.instance_vbs.get(slot_idx) {
+                    for &(sec_idx, ref range) in &pile.section_ranges {
+                        let _ = pile.sm3_runtime.draw_section(
+                            pass,
+                            sec_idx,
+                            globals_group,
+                            vb.slice(..),
+                            pile.uv_vb.slice(..),
+                            pile.index_buf.slice(..),
+                            range.clone(),
+                            sun_active,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Spawns a background worker thread to extract environment `SkeletalMeshActor` placements
+/// (den holes, banners), `Skel_BullymongPile` SM3 materials, cooked `ClaptrapEye` mesh, and 3D
+/// `AkAmbientSound` placements from `cooked_dir` + `map_name` with zero Frame 1 stall.
+pub fn spawn_world_map_extras_loader(
+    cooked_dir: PathBuf,
+    map_name: String,
+    exclude_positions_uu: Vec<[f32; 3]>,
+) -> WorldMapExtrasLoadHandle {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("ow-world-skeletal-ambient".to_string())
+        .spawn(move || {
+            let payload = load_world_map_extras_cpu(&cooked_dir, &map_name, &exclude_positions_uu);
+            let _ = tx.send(payload);
+        })
+        .is_ok();
+    WorldMapExtrasLoadHandle { rx, pending: spawned }
+}
+
+/// Decodes environment skeletal props, `Skel_BullymongPile` SM3 data, `AkAmbientSound` placements,
+/// and `ClaptrapEye` mesh on CPU (runs on a background thread in live `--play` or directly in tests).
+pub fn load_world_map_extras_cpu(
+    cooked_dir: &Path,
+    map_name: &str,
+    exclude_positions_uu: &[[f32; 3]],
+) -> LoadedWorldMapExtras {
+    let mut out = LoadedWorldMapExtras {
+        skeletal_props: Vec::new(),
+        sm3_bullymong_pile: None,
+        sm3_texture_cache: ow_core::DetMap::new(),
+        ambient_sounds: Vec::new(),
+        claptrap_eye_mesh: None,
+    };
+    let Ok((scene, mut defs, mut space)) =
+        ow_assets::scene::Scene::load_at_cached(cooked_dir, map_name, None)
+    else {
+        return out;
+    };
+    out.ambient_sounds = scene.extract_ambient_sound_placements(&defs);
+
+    let raw_skels = scene.extract_skeletal_actors(&defs);
+    let deduped = deduplicate_world_skeletal_placements(raw_skels, exclude_positions_uu, 24.0);
+    let mut mat_lib = crate::material::MaterialLibrary::read(&mut defs, &mut space, &scene);
+
+    let resolve_tex = |tex_path: &str,
+                       cache: &mut ow_core::DetMap<String, (u32, u32, Vec<u8>)>,
+                       defs: &ow_defs::DefStore,
+                       scene: &ow_assets::scene::Scene,
+                       mat_lib: &crate::material::MaterialLibrary| {
+        let key = tex_path.to_ascii_lowercase();
+        if cache.contains_key(&key) {
+            return;
+        }
+        if let Ok(tex) = crate::material::decode_texture(defs, scene, mat_lib, tex_path)
+            && let Some(mip) = tex.mips.first()
+        {
+            cache.insert(key, (mip.width, mip.height, mip.rgba.clone()));
+        }
+    };
+
+    for placement in deduped {
+        let Some(holder) = placement.mesh_holder.as_ref() else {
+            continue;
+        };
+        let pkg = defs.packages().shared(holder.package);
+        let Ok(native) = ow_assets::skeletal_lods::lod0_to_skeletal_mesh(&pkg, holder.export) else {
+            continue;
+        };
+        let mesh = native.mesh;
+        let normals = compute_skeletal_smooth_normals(&mesh);
+        let sec_count = mesh.sections.len().max(1);
+        let mut section_sm3 = Vec::with_capacity(sec_count);
+        let mut section_diffuse_textures = Vec::with_capacity(sec_count);
+        for si in 0..sec_count {
+            let mat_path = placement
+                .materials
+                .get(si)
+                .and_then(|m| m.as_deref())
+                .or_else(|| mesh.materials.get(si).map(String::as_str));
+            let sm3 = mat_path.and_then(|mp| {
+                mat_lib.resolve_material_sm3_data(&mut defs, &mut space, &scene, mp)
+            });
+            if let Some(ref data) = sm3 {
+                for tp in data.cooked_textures.iter().flatten() {
+                    resolve_tex(tp, &mut out.sm3_texture_cache, &defs, &scene, &mat_lib);
+                }
+                for (_, tp) in &data.named_textures {
+                    resolve_tex(tp, &mut out.sm3_texture_cache, &defs, &scene, &mat_lib);
+                }
+            }
+            let diff_path = sm3
+                .as_ref()
+                .and_then(|data| {
+                    data.named_textures
+                        .iter()
+                        .find(|(k, _)| k.to_ascii_lowercase().contains("diff"))
+                        .map(|(_, v)| v.as_str())
+                        .or_else(|| {
+                            data.cooked_textures
+                                .iter()
+                                .flatten()
+                                .find(|p| {
+                                    let lc = p.to_ascii_lowercase();
+                                    lc.contains("_dif") || lc.contains("diffuse")
+                                })
+                                .map(String::as_str)
+                        })
+                        .or_else(|| data.cooked_textures.iter().flatten().next().map(String::as_str))
+                })
+                .map(str::to_string);
+            let diff_tex = diff_path
+                .and_then(|dp| crate::material::decode_texture(&defs, &scene, &mat_lib, &dp).ok());
+            section_sm3.push(sm3);
+            section_diffuse_textures.push(diff_tex);
+        }
+        let is_fan =
+            is_rotating_fan_name(&placement.actor_path) || is_rotating_fan_name(&placement.skeletal_mesh);
+        out.skeletal_props.push(DecodedWorldSkeletalProp {
+            placement,
+            mesh,
+            normals,
+            section_sm3,
+            section_diffuse_textures,
+            is_rotating_fan: is_fan,
+        });
+    }
+
+    // Locate `Skel_BullymongPile` inside loaded scene packages so it renders with its cooked
+    // glowing cyan ice SM3 shader when `Sm3SkinnedRuntime` binds all sections.
+    let mut pile_holder: Option<(ow_package::package::PackageId, i32)> = None;
+    for level in &scene.levels {
+        let pkg = defs.packages().shared(level.package);
+        for (ei, exp) in pkg.exports.iter().enumerate() {
+            let Ok(cls) = pkg.path_of(exp.class) else { continue };
+            if !cls.ends_with("SkeletalMesh") {
+                continue;
+            }
+            let Ok(rel) = pkg.path_of(ei as i32 + 1) else { continue };
+            if rel.to_ascii_lowercase().contains("skel_bullymongpile") {
+                pile_holder = Some((level.package, ei as i32 + 1));
+                break;
+            }
+        }
+        if pile_holder.is_some() {
+            break;
+        }
+    }
+    if let Some((pid, exp)) = pile_holder {
+        let pkg = defs.packages().shared(pid);
+        if let Ok(native) = ow_assets::skeletal_lods::lod0_to_skeletal_mesh(&pkg, exp) {
+            let mesh = native.mesh;
+            let normals = compute_skeletal_smooth_normals(&mesh);
+            let sec_count = mesh.sections.len().max(1);
+            let mut section_sm3 = Vec::with_capacity(sec_count);
+            let mut texture_cache = ow_core::DetMap::new();
+            for si in 0..sec_count {
+                let sm3 = mesh.materials.get(si).and_then(|mp| {
+                    mat_lib.resolve_material_sm3_data(&mut defs, &mut space, &scene, mp)
+                });
+                if let Some(ref data) = sm3 {
+                    for tp in data.cooked_textures.iter().flatten() {
+                        resolve_tex(tp, &mut texture_cache, &defs, &scene, &mat_lib);
+                    }
+                    for (_, tp) in &data.named_textures {
+                        resolve_tex(tp, &mut texture_cache, &defs, &scene, &mat_lib);
+                    }
+                }
+                section_sm3.push(sm3);
+            }
+            out.sm3_bullymong_pile = Some(DecodedSm3BullymongPile {
+                mesh,
+                normals,
+                section_sm3,
+                texture_cache,
+            });
+        }
+    }
+
+    // Try extracting cooked `ClaptrapEye` geometry for standalone 3D quest pickup rendering.
+    for level in &scene.levels {
+        let pkg = defs.packages().shared(level.package);
+        for (ei, exp) in pkg.exports.iter().enumerate() {
+            let Ok(cls) = pkg.path_of(exp.class) else { continue };
+            if !cls.ends_with("StaticMesh") && !cls.ends_with("SkeletalMesh") {
+                continue;
+            }
+            let Ok(rel) = pkg.path_of(ei as i32 + 1) else { continue };
+            let lc = rel.to_ascii_lowercase();
+            if lc.contains("claptrapeye") || lc.contains("claptrap_eye") {
+                if cls.ends_with("SkeletalMesh")
+                    && let Ok(native) = ow_assets::skeletal_lods::lod0_to_skeletal_mesh(&pkg, ei as i32 + 1)
+                    && !native.mesh.vertices.is_empty()
+                    && !native.mesh.indices.is_empty()
+                {
+                    let normals = compute_skeletal_smooth_normals(&native.mesh);
+                    let verts: Vec<[f32; 3]> = native.mesh.vertices.iter().map(|v| v.position).collect();
+                    out.claptrap_eye_mesh = Some((verts, normals, native.mesh.indices));
+                    break;
+                }
+            }
+        }
+        if out.claptrap_eye_mesh.is_some() {
+            break;
+        }
+    }
+
+    out
+}
+
+/// WGSL shader for lit 3D faceted boulders and standalone 3D quest pickup meshes (reverse-Z HDR).
+const DYNAMIC_PROP_3D_WGSL: &str = r#"
+struct Uniforms {
+    mvp: mat4x4<f32>,
+    model: mat4x4<f32>,
+    base_color: vec4<f32>,
+    emissive_rim: vec4<f32>,
+    sun_dir: vec4<f32>,
+    sun_color: vec4<f32>,
+    sky_color: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+
+struct VsIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+};
+
+struct VsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) world_normal: vec3<f32>,
+    @location(1) local_pos: vec3<f32>,
+};
+
+@vertex
+fn vs_main(v: VsIn) -> VsOut {
+    var out: VsOut;
+    let wp = u.model * vec4<f32>(v.pos, 1.0);
+    out.clip_pos = u.mvp * vec4<f32>(v.pos, 1.0);
+    out.world_normal = normalize((u.model * vec4<f32>(v.normal, 0.0)).xyz);
+    out.local_pos = v.pos;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let n = normalize(in.world_normal);
+    let l = normalize(u.sun_dir.xyz);
+    let ndl = max(dot(n, l), 0.0);
+    // Crisp cel-friendly two-tone ramp + hemisphere sky fill.
+    let diffuse = u.sun_color.rgb * (0.28 + 0.72 * ndl) + u.sky_color.rgb * (0.35 + 0.25 * max(n.z, 0.0));
+    var albedo = u.base_color.rgb;
+    var emissive = u.emissive_rim.rgb * u.emissive_rim.a;
+    // When rendering ClaptrapEye (base_color.a > 1.5), paint the front +X lens iris glowing cyan.
+    if (u.base_color.a > 1.5) {
+        let lp = normalize(in.local_pos);
+        if (lp.x > 0.65) {
+            albedo = vec3<f32>(0.22, 0.88, 1.0);
+            emissive = vec3<f32>(0.45, 1.65, 2.20);
+        } else if (lp.x > 0.45) {
+            albedo = vec3<f32>(0.12, 0.14, 0.18);
+        }
+    }
+    let lit = albedo * diffuse + emissive;
+    return vec4<f32>(lit, 1.0);
+}
+"#;
+
+const MAX_DYNAMIC_PROP_DRAWS: usize = 32;
+const DYNAMIC_PROP_UNIFORM_STRIDE: u64 = 256;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DynamicPropUniforms {
+    mvp: [[f32; 4]; 4],
+    model: [[f32; 4]; 4],
+    base_color: [f32; 4],
+    emissive_rim: [f32; 4],
+    sun_dir: [f32; 4],
+    sun_color: [f32; 4],
+    sky_color: [f32; 4],
+}
+
+fn pack_dynamic_prop_uniforms(u: &DynamicPropUniforms) -> [u8; 208] {
+    let mut out = [0u8; 208];
+    let mut off = 0usize;
+    for col in &u.mvp {
+        for f in col {
+            out[off..off + 4].copy_from_slice(&f.to_le_bytes());
+            off += 4;
+        }
+    }
+    for col in &u.model {
+        for f in col {
+            out[off..off + 4].copy_from_slice(&f.to_le_bytes());
+            off += 4;
+        }
+    }
+    for arr in [&u.base_color, &u.emissive_rim, &u.sun_dir, &u.sun_color, &u.sky_color] {
+        for f in arr {
+            out[off..off + 4].copy_from_slice(&f.to_le_bytes());
+            off += 4;
+        }
+    }
+    out
+}
+
+fn build_dynamic_prop_vb_bytes(vertices: &[[f32; 3]], normals: &[[f32; 3]]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(vertices.len() * 24);
+    for (i, v) in vertices.iter().enumerate() {
+        let n = normals.get(i).copied().unwrap_or([0.0, 0.0, 1.0]);
+        for f in [v[0], v[1], v[2], n[0], n[1], n[2]] {
+            bytes.extend_from_slice(&f.to_le_bytes());
+        }
+    }
+    bytes
+}
+
+struct DynamicPropGpuMesh {
+    vb: wgpu::Buffer,
+    ib: wgpu::Buffer,
+    index_count: u32,
+}
+
+/// GPU renderer for 3D tumbling Bullymong/Knuckle Dragger hurled boulders
+/// (`projectiles::generate_faceted_boulder_mesh` + `projectiles::boulder_world_matrix`) and
+/// standalone 3D `ClaptrapEye` quest pickups (`story_actors::compute_world_pickup_prop_matrix`)
+/// rendered inside the reverse-Z HDR scene pass (**UNVERIFIED** host rendering).
+pub struct Dynamic3dPropRenderer {
+    pipeline: wgpu::RenderPipeline,
+    uniform_buf: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    ice_boulder: DynamicPropGpuMesh,
+    rock_boulder: DynamicPropGpuMesh,
+    claptrap_eye: DynamicPropGpuMesh,
+    active_draws: Vec<(u8, u32)>,
+}
+
+impl Dynamic3dPropRenderer {
+    pub fn new(device: &wgpu::Device, scene_fmt: wgpu::TextureFormat) -> Self {
+        use wgpu::util::DeviceExt as _;
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("dynamic 3d prop shader"),
+            source: wgpu::ShaderSource::Wgsl(DYNAMIC_PROP_3D_WGSL.into()),
+        });
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("dynamic 3d prop bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: std::num::NonZeroU64::new(208),
+                },
+                count: None,
+            }],
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("dynamic 3d prop layout"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("dynamic 3d prop pipeline"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: 24,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3],
+                })],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: crate::render::FRONT_FACE,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: crate::render::DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: scene_fmt,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("dynamic 3d prop uniform ring"),
+            size: (MAX_DYNAMIC_PROP_DRAWS as u64) * DYNAMIC_PROP_UNIFORM_STRIDE,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("dynamic 3d prop bg"),
+            layout: &bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &uniform_buf,
+                    offset: 0,
+                    size: std::num::NonZeroU64::new(208),
+                }),
+            }],
+        });
+
+        let make_mesh = |label: &str, verts: &[[f32; 3]], norms: &[[f32; 3]], indices: &[u32]| {
+            let vb_bytes = build_dynamic_prop_vb_bytes(verts, norms);
+            let ib_bytes = u32_slice_to_le_bytes(indices);
+            let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents: &vb_bytes,
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents: &ib_bytes,
+                usage: wgpu::BufferUsages::INDEX,
+            });
+            DynamicPropGpuMesh {
+                vb,
+                ib,
+                index_count: indices.len() as u32,
+            }
+        };
+
+        // Unit-radius faceted boulders (scaled dynamically by `rock.radius_uu` in `boulder_world_matrix`).
+        let ice_geom = crate::projectiles::generate_faceted_boulder_mesh(1.0, 0x1CEB_001D);
+        let rock_geom = crate::projectiles::generate_faceted_boulder_mesh(1.0, 0x570A_E551);
+        let eye_geom = crate::projectiles::generate_faceted_boulder_mesh(14.0, 0xC1A9_7E7E);
+        let ice_boulder = make_mesh("ice boulder", &ice_geom.vertices, &ice_geom.normals, &ice_geom.indices);
+        let rock_boulder = make_mesh("rock boulder", &rock_geom.vertices, &rock_geom.normals, &rock_geom.indices);
+        let claptrap_eye = make_mesh("claptrap eye", &eye_geom.vertices, &eye_geom.normals, &eye_geom.indices);
+
+        Self {
+            pipeline,
+            uniform_buf,
+            bind_group,
+            ice_boulder,
+            rock_boulder,
+            claptrap_eye,
+            active_draws: Vec::new(),
+        }
+    }
+
+    /// Replaces the `ClaptrapEye` mesh with real cooked geometry extracted from BL2 packages.
+    pub fn set_cooked_claptrap_eye_mesh(
+        &mut self,
+        device: &wgpu::Device,
+        verts: &[[f32; 3]],
+        norms: &[[f32; 3]],
+        indices: &[u32],
+    ) {
+        use wgpu::util::DeviceExt as _;
+        if verts.is_empty() || indices.is_empty() {
+            return;
+        }
+        let vb_bytes = build_dynamic_prop_vb_bytes(verts, norms);
+        let ib_bytes = u32_slice_to_le_bytes(indices);
+        self.claptrap_eye = DynamicPropGpuMesh {
+            vb: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("cooked claptrap eye vb"),
+                contents: &vb_bytes,
+                usage: wgpu::BufferUsages::VERTEX,
+            }),
+            ib: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("cooked claptrap eye ib"),
+                contents: &ib_bytes,
+                usage: wgpu::BufferUsages::INDEX,
+            }),
+            index_count: indices.len() as u32,
+        };
+    }
+
+    pub fn has_ready_draws(&self) -> bool {
+        !self.active_draws.is_empty()
+    }
+
+    pub fn active_draw_count(&self) -> usize {
+        self.active_draws.len()
+    }
+
+    pub fn prepare(
+        &mut self,
+        queue: &wgpu::Queue,
+        vp: &Mat4,
+        lighting: &crate::render::Lighting,
+        thrown_rocks: &[crate::projectiles::ThrownRockVisualSample],
+        claptrap_eye_pose: Option<([f32; 3], f32)>,
+        elapsed_sec: f32,
+    ) {
+        self.active_draws.clear();
+        let sun_dir = [lighting.sun_direction[0], lighting.sun_direction[1], lighting.sun_direction[2], 0.0];
+        let sun_color = [lighting.sun[0], lighting.sun[1], lighting.sun[2], 1.0];
+        let sky_color = [lighting.sky_upper[0], lighting.sky_upper[1], lighting.sky_upper[2], 1.0];
+
+        let mut slot = 0usize;
+        for rock in thrown_rocks {
+            if slot >= MAX_DYNAMIC_PROP_DRAWS {
+                break;
+            }
+            let Some(model_cols) = crate::projectiles::boulder_world_matrix(rock) else {
+                continue;
+            };
+            let model = Mat4 { cols: model_cols };
+            let mvp = vp.mul(&model);
+            let (mesh_kind, base_color, emissive_rim) = if rock.is_ice_rock {
+                (0u8, [0.58, 0.78, 0.96, 1.0], [0.16, 0.42, 0.65, 0.35])
+            } else {
+                (1u8, [0.46, 0.43, 0.40, 1.0], [0.05, 0.05, 0.05, 0.10])
+            };
+            let u = DynamicPropUniforms {
+                mvp: mvp.cols,
+                model: model.cols,
+                base_color,
+                emissive_rim,
+                sun_dir,
+                sun_color,
+                sky_color,
+            };
+            let offset = (slot as u64) * DYNAMIC_PROP_UNIFORM_STRIDE;
+            queue.write_buffer(&self.uniform_buf, offset, &pack_dynamic_prop_uniforms(&u));
+            self.active_draws.push((mesh_kind, offset as u32));
+            slot += 1;
+        }
+
+        if slot < MAX_DYNAMIC_PROP_DRAWS
+            && let Some((eye_pos, eye_yaw)) = claptrap_eye_pose
+            && let Some(model) = crate::story_actors::compute_world_pickup_prop_matrix(
+                eye_pos,
+                eye_yaw,
+                elapsed_sec,
+                1.0,
+            )
+        {
+            let mvp = vp.mul(&model);
+            let u = DynamicPropUniforms {
+                mvp: mvp.cols,
+                model: model.cols,
+                base_color: [0.92, 0.72, 0.16, 2.0], // `a > 1.5` enables cyan iris lens shading
+                emissive_rim: [0.22, 0.75, 1.0, 0.45],
+                sun_dir,
+                sun_color,
+                sky_color,
+            };
+            let offset = (slot as u64) * DYNAMIC_PROP_UNIFORM_STRIDE;
+            queue.write_buffer(&self.uniform_buf, offset, &pack_dynamic_prop_uniforms(&u));
+            self.active_draws.push((2u8, offset as u32));
+        }
+    }
+
+    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
+        if self.active_draws.is_empty() {
+            return;
+        }
+        pass.set_pipeline(&self.pipeline);
+        for &(mesh_kind, dyn_offset) in &self.active_draws {
+            let mesh = match mesh_kind {
+                0 => &self.ice_boulder,
+                1 => &self.rock_boulder,
+                _ => &self.claptrap_eye,
+            };
+            pass.set_bind_group(0, &self.bind_group, &[dyn_offset]);
+            pass.set_vertex_buffer(0, mesh.vb.slice(..));
+            pass.set_index_buffer(mesh.ib.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+        }
+    }
+}
+
+/// Maximum number of `Skel_BullymongPile` instances routed to `Sm3SkinnedRuntime` per frame;
+/// any overflow (or non-finite) instances stay on `LootContainerMeshLayer` so zero piles drop.
+pub const MAX_SM3_BULLYMONG_PILES: usize = 32;
+
+/// Maximum cached pre-warmed [`WeaponVisualSlot`] entries retained in `PlayDrawer` so rapid
+/// weapon switching never accumulates unbounded decoded meshes/textures.
+const MAX_PREWARMED_WEAPON_SLOTS: usize = 8;
+
+/// Splits `loot_container_updates` into `(sm3_piles, fallback_containers)`: only the first
+/// [`MAX_SM3_BULLYMONG_PILES`] finite `BullymongPile` entries route to `Sm3SkinnedRuntime`, while
+/// overflow piles and all other containers stay in `fallback_containers` (zero dropped piles).
+pub fn split_bullymong_piles_for_sm3<'a>(
+    loot_container_updates: &'a [crate::interact::LootContainerTransformUpdate],
+    use_sm3_piles: bool,
+) -> (
+    Vec<&'a crate::interact::LootContainerTransformUpdate>,
+    Vec<crate::interact::LootContainerTransformUpdate>,
+) {
+    if !use_sm3_piles {
+        return (Vec::new(), loot_container_updates.to_vec());
+    }
+    let mut sm3_piles = Vec::new();
+    let mut fallback = Vec::with_capacity(loot_container_updates.len());
+    for u in loot_container_updates {
+        let is_finite_pile = u.mesh_hint == crate::interact::LootContainerMeshHint::BullymongPile
+            && u.pos.iter().all(|c| c.is_finite())
+            && u.yaw_rad.is_finite()
+            && u.lid_open_fraction.is_finite();
+        if is_finite_pile && sm3_piles.len() < MAX_SM3_BULLYMONG_PILES {
+            sm3_piles.push(u);
+        } else {
+            fallback.push(u.clone());
+        }
+    }
+    (sm3_piles, fallback)
+}
+
+/// Non-blocking background worker thread decoding newly looted weapon visual slots
+/// (`DefStore::open` + `assemble_weapon_slot_visual` + 2048² BCn CPU decode) off the render
+/// thread so picking up a gun never hitches the frame loop (**UNVERIFIED** host optimization).
+pub struct AsyncWeaponVisualWorker {
+    req_tx: Option<std::sync::mpsc::Sender<(usize, LoadoutSlot)>>,
+    res_rx: std::sync::mpsc::Receiver<(crate::viewmodel::WeaponVisualKey, Result<WeaponVisualSlot, String>)>,
+    worker_handle: Option<std::thread::JoinHandle<()>>,
+    in_flight: Vec<crate::viewmodel::WeaponVisualKey>,
+    failed: Vec<crate::viewmodel::WeaponVisualKey>,
+    disconnected: bool,
+}
+
+impl Drop for AsyncWeaponVisualWorker {
+    fn drop(&mut self) {
+        drop(self.req_tx.take());
+        if let Some(handle) = self.worker_handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl AsyncWeaponVisualWorker {
+    /// Spawns a background weapon-visual decode worker backed by `cooked_dir`.
+    pub fn spawn(cooked_dir: PathBuf) -> Option<Self> {
+        let (req_tx, req_rx) = std::sync::mpsc::channel::<(usize, LoadoutSlot)>();
+        let (res_tx, res_rx) = std::sync::mpsc::channel::<(
+            crate::viewmodel::WeaponVisualKey,
+            Result<WeaponVisualSlot, String>,
+        )>();
+        let worker_handle = std::thread::Builder::new()
+            .name("ow-weapon-visual-decode".to_string())
+            .spawn(move || {
+                let mut ctx: Option<(
+                    ow_defs::DefStore,
+                    ow_object::heap::ObjectSpace,
+                    ow_assets::scene::Scene,
+                    crate::material::MaterialLibrary,
+                    ow_core::DetMap<String, ow_assets::skeletal_lods::NativeSkeletalMesh>,
+                )> = None;
+                while let Ok((slot_idx, slot)) = req_rx.recv() {
+                    let key = crate::viewmodel::WeaponVisualKey::from_slot(&slot);
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        if ctx.is_none() {
+                            match ow_defs::DefStore::open(
+                                cooked_dir.clone(),
+                                ow_defs::identity::IdentityPolicy::FirstInScanOrder,
+                                ow_core::ParityMode::Off,
+                            ) {
+                                Ok(mut defs) => {
+                                    let mut space = ow_object::heap::ObjectSpace::new();
+                                    let scene = ow_assets::scene::Scene::empty(
+                                        "",
+                                        ow_assets::scene::SceneAssets::new(&cooked_dir),
+                                    );
+                                    let library = crate::material::MaterialLibrary::read(
+                                        &mut defs, &mut space, &scene,
+                                    );
+                                    ctx = Some((defs, space, scene, library, ow_core::DetMap::new()));
+                                }
+                                Err(e) => {
+                                    return Err(format!("open cooked dir: {e}"));
+                                }
+                            }
+                        }
+                        if let Some((defs, space, scene, library, base_cache)) = ctx.as_mut() {
+                            crate::viewmodel::assemble_weapon_slot_visual(
+                                slot_idx,
+                                &slot,
+                                defs,
+                                space,
+                                scene,
+                                library,
+                                base_cache,
+                            )
+                            .map(|(visual, _)| visual)
+                        } else {
+                            Err("weapon decode context unavailable".to_string())
+                        }
+                    }))
+                    .unwrap_or_else(|_| Err("weapon visual decode worker panicked".to_string()));
+                    let _ = res_tx.send((key, result));
+                }
+            })
+            .ok()?;
+        Some(Self {
+            req_tx: Some(req_tx),
+            res_rx,
+            worker_handle: Some(worker_handle),
+            in_flight: Vec::new(),
+            failed: Vec::new(),
+            disconnected: false,
+        })
+    }
+
+    /// Spawns a custom-decoder background worker (used in synthetic unit tests to prove
+    /// non-blocking off-thread weapon handoff without needing installed BL2 `.upk` packages).
+    pub fn spawn_with_decoder<F>(mut decode: F) -> Option<Self>
+    where
+        F: FnMut(usize, &LoadoutSlot) -> Result<WeaponVisualSlot, String> + Send + 'static,
+    {
+        let (req_tx, req_rx) = std::sync::mpsc::channel::<(usize, LoadoutSlot)>();
+        let (res_tx, res_rx) = std::sync::mpsc::channel::<(
+            crate::viewmodel::WeaponVisualKey,
+            Result<WeaponVisualSlot, String>,
+        )>();
+        let worker_handle = std::thread::Builder::new()
+            .name("ow-weapon-visual-test".to_string())
+            .spawn(move || {
+                while let Ok((slot_idx, slot)) = req_rx.recv() {
+                    let key = crate::viewmodel::WeaponVisualKey::from_slot(&slot);
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        decode(slot_idx, &slot)
+                    }))
+                    .unwrap_or_else(|_| Err("weapon visual test decoder panicked".to_string()));
+                    let _ = res_tx.send((key, res));
+                }
+            })
+            .ok()?;
+        Some(Self {
+            req_tx: Some(req_tx),
+            res_rx,
+            worker_handle: Some(worker_handle),
+            in_flight: Vec::new(),
+            failed: Vec::new(),
+            disconnected: false,
+        })
+    }
+
+    /// Closes the worker request sender (useful in tests to exercise clean disconnect recovery).
+    pub fn close_for_test(&mut self) {
+        drop(self.req_tx.take());
+    }
+
+    fn mark_disconnected_and_fail_in_flight(&mut self) -> usize {
+        self.disconnected = true;
+        self.req_tx = None;
+        let mut failed_count = 0usize;
+        for key in self.in_flight.drain(..) {
+            if !self.failed.contains(&key) {
+                self.failed.push(key);
+            }
+            failed_count += 1;
+        }
+        failed_count
+    }
+
+    /// Submits `slot` for off-thread decoding if not already in-flight or permanently failed.
+    /// Returns `true` if newly queued.
+    pub fn enqueue(&mut self, slot_idx: usize, slot: &LoadoutSlot) -> bool {
+        let key = crate::viewmodel::WeaponVisualKey::from_slot(slot);
+        if self.in_flight.contains(&key) || self.failed.contains(&key) {
+            return false;
+        }
+        if self.disconnected {
+            self.failed.push(key);
+            return false;
+        }
+        if let Some(tx) = self.req_tx.as_ref()
+            && tx.send((slot_idx, slot.clone())).is_ok()
+        {
+            self.in_flight.push(key);
+            true
+        } else {
+            let _ = self.mark_disconnected_and_fail_in_flight();
+            if !self.failed.contains(&key) {
+                self.failed.push(key);
+            }
+            false
+        }
+    }
+
+    /// Non-blockingly drains all completed background decodes into `ready_out` (capping
+    /// `ready_out` to `MAX_PREWARMED_WEAPON_SLOTS` via oldest eviction). Returns the number of
+    /// completed or disconnect-failed jobs drained.
+    pub fn drain_ready(&mut self, ready_out: &mut Vec<WeaponVisualSlot>) -> usize {
+        let mut count = 0usize;
+        loop {
+            match self.res_rx.try_recv() {
+                Ok((key, res)) => {
+                    self.in_flight.retain(|k| k != &key);
+                    match res {
+                        Ok(mut visual) => {
+                            if visual.key.is_none() {
+                                visual.key = Some(key.clone());
+                            }
+                            ready_out.retain(|v| v.key.as_ref() != Some(&key));
+                            while ready_out.len() >= MAX_PREWARMED_WEAPON_SLOTS {
+                                ready_out.remove(0);
+                            }
+                            ready_out.push(visual);
+                        }
+                        Err(_) => {
+                            if !self.failed.contains(&key) {
+                                self.failed.push(key);
+                            }
+                        }
+                    }
+                    count += 1;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    count += self.mark_disconnected_and_fail_in_flight();
+                    break;
+                }
+            }
+        }
+        count
+    }
+
+    pub fn in_flight_count(&self) -> usize {
+        self.in_flight.len()
+    }
+
+    pub fn is_failed(&self, key: &crate::viewmodel::WeaponVisualKey) -> bool {
+        self.failed.contains(key)
+    }
+
+    pub fn is_disconnected(&self) -> bool {
+        self.disconnected
+    }
+}
+
 /// Resolves the effective GPU [`wgpu::DeviceType`] profile from the detected wgpu adapter tier and
 /// an optional `OW_GPU_PROFILE` override (`"integrated"` / `"igpu"` / `"low"` -> [`wgpu::DeviceType::IntegratedGpu`],
 /// `"discrete"` / `"dgpu"` / `"high"` -> [`wgpu::DeviceType::DiscreteGpu`]; **UNVERIFIED** host performance profile).
@@ -590,6 +2557,52 @@ pub struct PlayDrawer {
     pub(super) down_camera: DownCameraOverlay,
     /// Active interactive Pause Menu state when open (Wave 2).
     pub(super) pause_menu: Option<PauseMenuState>,
+    /// True while Pause -> `UI_Options.Options` SWF submenu is open (`Snapshot::pause_options_open`).
+    pub(super) pause_options_open: bool,
+    /// Live Pause -> `UI_Options.Options` menu state (`Snapshot::pause_options_menu`).
+    pub(super) pause_options_menu: Option<crate::pause_movie::OptionsMenuState>,
+    /// Monotonic level-up counter forwarded into `Bl2HudState::level_up_count` so native `p1.levelup` fires cleanly.
+    pub(super) level_up_count: u32,
+    /// Environment `SkeletalMeshActor` layer (den holes, cloth/banners) + glowing cyan
+    /// `Skel_BullymongPile` rendered via `Sm3SkinnedRuntime` with atomic fallback.
+    pub(super) world_skeletal_props: WorldSkeletalPropLayer,
+    /// Non-blocking background loader for `WorldSkeletalPropLayer`, `Skel_BullymongPile` SM3,
+    /// cooked `ClaptrapEye`, and 3D `AkAmbientSound` placements.
+    pub(super) world_map_extras_handle: Option<WorldMapExtrasLoadHandle>,
+    /// Pre-configured 3D `AkAmbientSound` placements awaiting `self.audio` ingestion (tests/manual wiring).
+    pub(super) pending_ambient_sounds: Option<Vec<ow_assets::scene::AmbientSoundPlacement>>,
+    /// 3D tumbling boulder + standalone 3D `ClaptrapEye` quest pickup GPU renderer.
+    pub(super) dynamic_3d_props: Option<Dynamic3dPropRenderer>,
+    /// Active `ThrownRockVisualSample` boulders copied from `ProjectileVisualFrame` for 3D rendering.
+    pub(super) pending_thrown_rocks: Vec<crate::projectiles::ThrownRockVisualSample>,
+    /// World pose `(pos_uu, yaw_rad)` of the dropped 3D `ClaptrapEye` quest pickup (`Snapshot::claptrap_eye_pickup_pose`).
+    pub(super) claptrap_eye_pickup_pose: Option<([f32; 3], f32)>,
+    /// Tracked actor IDs that currently hold an active `StoryActorPoseOverride` so departed actors clear cleanly.
+    pub(super) applied_story_actor_override_ids: std::collections::BTreeSet<String>,
+    /// Active Eye-Rip sole audio authority flag (`Snapshot::has_cooked_eye_rip_audio_authority`).
+    pub(super) has_cooked_eye_rip_audio_authority: bool,
+    /// Active Eye-Rip RGB color scale flash (`Snapshot::eye_rip_color_scale`, e.g. `[3.0, 3.0, 3.0]`).
+    pub(super) eye_rip_color_scale: Option<[f32; 3]>,
+    /// True when the overhead rotating fan in Claptrap's Place must be hidden (`Snapshot::hide_rotating_fan`).
+    pub(super) hide_rotating_fan: bool,
+    /// True while Claptrap's damaged eye socket emits sparks (`Snapshot::eye_sparks_active`).
+    pub(super) eye_sparks_active: bool,
+    /// Periodic spawn accumulator for Claptrap's eye-socket sparks while `eye_sparks_active` is true.
+    pub(super) eye_sparks_accum: f32,
+    /// Deduplication set for one-shot Eye-Rip cinematic audio events (prevents double/triple playback).
+    pub(super) played_eye_rip_cinematic_events: std::collections::BTreeSet<String>,
+    /// Active wake-up intro elapsed clock (`Some(t)` while waking up, keeping arms on a single 1x clock).
+    pub(super) active_wake_elapsed: Option<f32>,
+    /// Active floor footstep surface from `Snapshot::footstep_surface` (drives footsteps + impact VFX).
+    pub(super) footstep_surface: crate::audio::FootstepSurface,
+    /// Non-blocking background worker decoding newly looted `WeaponVisualSlot`s off the render thread.
+    pub(super) async_weapon_worker: Option<AsyncWeaponVisualWorker>,
+    /// Pending loadout slots waiting for off-thread weapon visual decoding while keeping the previous mesh visible.
+    pub(super) pending_async_loadout_slots: Option<Vec<LoadoutSlot>>,
+    /// 240+ FPS sub-tick render-frame interpolator bridging 60 Hz simulation ticks cleanly.
+    pub(super) render_interp: RenderFrameInterpolator,
+    /// Reusable scratch buffer holding interpolated story actor instances per render frame.
+    pub(super) interp_story_actors_scratch: Vec<crate::story_actors::StoryActorDrawInstance>,
     /// Active interactive Fast Travel menu state when open (Wave 2).
     pub(super) fast_travel_menu: Option<FastTravelMenuState>,
     /// Rich vendor card/ammo/health details synced from `PlayWorld` over `ActionBridge` (Wave 2).
@@ -896,6 +2909,28 @@ impl PlayDrawer {
                 orbit_yaw_radians: 0.0,
             },
             pause_menu: None,
+            pause_options_open: false,
+            pause_options_menu: None,
+            level_up_count: 0,
+            world_skeletal_props: WorldSkeletalPropLayer::new(),
+            world_map_extras_handle: None,
+            pending_ambient_sounds: None,
+            dynamic_3d_props: None,
+            pending_thrown_rocks: Vec::new(),
+            claptrap_eye_pickup_pose: None,
+            applied_story_actor_override_ids: std::collections::BTreeSet::new(),
+            has_cooked_eye_rip_audio_authority: false,
+            eye_rip_color_scale: None,
+            hide_rotating_fan: false,
+            eye_sparks_active: false,
+            eye_sparks_accum: 0.0,
+            played_eye_rip_cinematic_events: std::collections::BTreeSet::new(),
+            active_wake_elapsed: None,
+            footstep_surface: crate::audio::FootstepSurface::Concrete,
+            async_weapon_worker: None,
+            pending_async_loadout_slots: None,
+            render_interp: RenderFrameInterpolator::new(),
+            interp_story_actors_scratch: Vec::new(),
             fast_travel_menu: None,
             vendor_details: None,
             vendor_thumb_payload: None,
@@ -1297,11 +3332,37 @@ impl PlayDrawer {
             return Some([r, g, b, a]);
         }
         let alpha = self.opening_fade_from_white_alpha;
-        if !(alpha.is_finite() && alpha > 0.001) {
-            return None;
+        if alpha.is_finite() && alpha > 0.001 {
+            let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+            if a > 0 {
+                return Some([255, 255, 255, a]);
+            }
         }
-        let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
-        (a > 0).then_some([255, 255, 255, a])
+        // Apply `Snapshot::eye_rip_color_scale` (e.g. `[3.0, 3.0, 3.0]` 3x white flash during
+        // Eye-Rip impact, or dim scale `< 1.0`) cleanly onto the fullscreen overlay pass.
+        if let Some(cs) = self.eye_rip_color_scale
+            && cs.iter().all(|c| c.is_finite())
+        {
+            let max_c = cs[0].max(cs[1]).max(cs[2]);
+            let min_c = cs[0].min(cs[1]).min(cs[2]);
+            if max_c > 1.02 {
+                let flash_alpha = ((max_c - 1.0) / 2.0).clamp(0.0, 0.92);
+                let a = (flash_alpha * 255.0).round() as u8;
+                if a > 0 {
+                    let r = ((cs[0] / max_c).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    let g = ((cs[1] / max_c).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    let b = ((cs[2] / max_c).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    return Some([r, g, b, a]);
+                }
+            } else if min_c < 0.98 {
+                let dark_alpha = (1.0 - min_c.clamp(0.0, 1.0)).clamp(0.0, 0.95);
+                let a = (dark_alpha * 255.0).round() as u8;
+                if a > 0 {
+                    return Some([0, 0, 0, a]);
+                }
+            }
+        }
+        None
     }
 
     /// Returns the shared first-person reverse-Z depth texture view produced by Maya's most recent
@@ -2067,9 +4128,192 @@ impl PlayDrawer {
         if self.last_applied_options_rev > 0 {
             audio.apply_user_options(&self.user_options);
         }
+        if let Some(placements) = self.pending_ambient_sounds.take() {
+            audio.set_ambient_sound_placements(placements);
+        }
         self.report.borrow_mut().audio = Some(audio.stats());
         self.audio = Some(audio);
         self
+    }
+
+    /// Pre-loads 3D `AkAmbientSound` placements into `PlayAudioBridge`'s spatial ambient loop manager.
+    pub fn with_ambient_sound_placements(
+        mut self,
+        placements: Vec<ow_assets::scene::AmbientSoundPlacement>,
+    ) -> PlayDrawer {
+        if let Some(audio) = self.audio.as_mut() {
+            audio.set_ambient_sound_placements(placements);
+        } else {
+            self.pending_ambient_sounds = Some(placements);
+        }
+        self
+    }
+
+    /// Attaches a custom background [`AsyncWeaponVisualWorker`] (used by tests or custom loaders).
+    pub fn with_async_weapon_worker(mut self, worker: AsyncWeaponVisualWorker) -> PlayDrawer {
+        self.async_weapon_worker = Some(worker);
+        self
+    }
+
+    /// Read-only access to the attached [`WorldSkeletalPropLayer`].
+    pub fn world_skeletal_props(&self) -> &WorldSkeletalPropLayer {
+        &self.world_skeletal_props
+    }
+
+    /// Read-only access to the latest 3D `ClaptrapEye` pickup pose synced from `Snapshot`.
+    pub fn claptrap_eye_pickup_pose(&self) -> Option<([f32; 3], f32)> {
+        self.claptrap_eye_pickup_pose
+    }
+
+    /// Read-only access to the latest active `ThrownRockVisualSample` boulders queued for 3D rendering.
+    pub fn pending_thrown_rocks(&self) -> &[crate::projectiles::ThrownRockVisualSample] {
+        &self.pending_thrown_rocks
+    }
+
+    /// Read-only access to the active [`PlayAudioBridge`], if attached.
+    pub fn audio(&self) -> Option<&PlayAudioBridge> {
+        self.audio.as_ref()
+    }
+
+    /// Mutable access to the active [`PlayAudioBridge`], if attached.
+    pub fn audio_mut(&mut self) -> Option<&mut PlayAudioBridge> {
+        self.audio.as_mut()
+    }
+
+    /// Read-only access to the active [`StoryActorLayer`].
+    pub fn story_actors(&self) -> &crate::story_actors::StoryActorLayer {
+        &self.story_actors
+    }
+
+    /// Read-only access to the latest Pause -> `UI_Options` open flag synced from `Snapshot`.
+    pub fn is_pause_options_open(&self) -> bool {
+        self.pause_options_open
+    }
+
+    /// Read-only access to the latest applied [`crate::pause_movie::HostUserOptions`].
+    pub fn user_options(&self) -> &crate::pause_movie::HostUserOptions {
+        &self.user_options
+    }
+
+    /// Non-blocking loadout visual sync helper used by both `encode()` and `shoot()`:
+    /// - When `self.async_weapon_worker` (or `self.cooked`) is present, dispatches missing weapon
+    ///   slots onto the background worker thread and keeps the previous weapon mesh visible until
+    ///   the decoded `WeaponVisualSlot` arrives (zero render-thread `DefStore::open`/BCn hitch!).
+    /// - When `self.cooked` is `None` and no async worker is attached (synthetic unit tests),
+    ///   falls back directly to `self.weapon_builder`.
+    fn poll_and_sync_loadout_visuals(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene_fmt: wgpu::TextureFormat,
+    ) {
+        let mut drained_any = false;
+        if let Some(worker) = self.async_weapon_worker.as_mut() {
+            let drained = worker.drain_ready(&mut self.prewarmed_weapon_slots);
+            drained_any = drained > 0;
+        }
+        if let Some(updated_slots) = self.pending_loadout_sync.take() {
+            if self.async_weapon_worker.is_none()
+                && let Some(cooked_dir) = self.cooked.clone()
+            {
+                self.async_weapon_worker = AsyncWeaponVisualWorker::spawn(cooked_dir);
+            }
+            if let Some(worker) = self.async_weapon_worker.as_mut() {
+                let mut missing = false;
+                for (idx, slot) in updated_slots.iter().enumerate() {
+                    let wanted = crate::viewmodel::WeaponVisualKey::from_slot(slot);
+                    let already_loaded = self.weapons.as_ref().is_some_and(|w| {
+                        (0..w.slot_count()).any(|i| {
+                            w.slot(i).and_then(|s| s.key.as_ref()).is_some_and(|k| k == &wanted)
+                        })
+                    });
+                    let already_prewarmed = self
+                        .prewarmed_weapon_slots
+                        .iter()
+                        .any(|v| v.key.as_ref() == Some(&wanted));
+                    if !already_loaded && !already_prewarmed && !worker.is_failed(&wanted) {
+                        if worker.enqueue(idx, slot) {
+                            missing = true;
+                        }
+                    }
+                }
+                if missing {
+                    // Hold pending slots and keep previous weapon mesh visible until worker completes!
+                    self.pending_async_loadout_slots = Some(updated_slots);
+                    return;
+                }
+            }
+            self.pending_async_loadout_slots = Some(updated_slots);
+            drained_any = true;
+        }
+        if !drained_any {
+            return;
+        }
+        let Some(updated_slots) = self.pending_async_loadout_slots.clone() else {
+            return;
+        };
+        if let Some(worker) = self.async_weapon_worker.as_ref()
+            && !worker.is_disconnected()
+        {
+            let still_waiting = updated_slots.iter().any(|slot| {
+                let wanted = crate::viewmodel::WeaponVisualKey::from_slot(slot);
+                let already_loaded = self.weapons.as_ref().is_some_and(|w| {
+                    (0..w.slot_count()).any(|i| {
+                        w.slot(i).and_then(|s| s.key.as_ref()).is_some_and(|k| k == &wanted)
+                    })
+                });
+                let already_prewarmed = self
+                    .prewarmed_weapon_slots
+                    .iter()
+                    .any(|v| v.key.as_ref() == Some(&wanted));
+                !already_loaded && !already_prewarmed && !worker.is_failed(&wanted)
+            });
+            if still_waiting {
+                return;
+            }
+        }
+        self.pending_async_loadout_slots = None;
+        if self.weapons.is_none() && !updated_slots.is_empty() {
+            self.weapons = Some(LoadoutVisuals::new(Vec::new()));
+        }
+        let use_async_only = self.async_weapon_worker.is_some();
+        if let Some(weapons) = &mut self.weapons
+            && (self.weapon_builder.is_some()
+                || !self.prewarmed_weapon_slots.is_empty()
+                || use_async_only)
+        {
+            let prewarmed = &mut self.prewarmed_weapon_slots;
+            let builder = &mut self.weapon_builder;
+            weapons.sync_slots(&updated_slots, device, queue, scene_fmt, &mut |idx, slot| {
+                let wanted = crate::viewmodel::WeaponVisualKey::from_slot(slot);
+                if let Some(pos) = prewarmed
+                    .iter()
+                    .position(|v| v.key.as_ref() == Some(&wanted))
+                {
+                    return Ok(prewarmed.remove(pos));
+                }
+                if !use_async_only && let Some(b) = builder.as_mut() {
+                    b(idx, slot)
+                } else {
+                    Err("weapon visual slot still decoding or unavailable".to_string())
+                }
+            });
+            if weapons.slot_count() == 0 {
+                if let Some(arms) = &mut self.arms
+                    && self.pending_active_slot.is_none()
+                {
+                    arms.set_unarmed(true);
+                }
+            } else {
+                if let Some(slot_idx) = self.pending_active_slot {
+                    weapons.set_active(slot_idx);
+                }
+                if let Some(arms) = &mut self.arms {
+                    arms.set_unarmed(false);
+                    arms.set_weapon_family(weapons.active_family());
+                }
+            }
+        }
     }
 
     /// Attaches pre-extracted cooked `Part_VoG_Echo` assets for [`AngelVogPass`] (Wave 5 P5-01 / P5-19).
@@ -2691,6 +4935,11 @@ impl PlayDrawer {
         let _ = self.sync_frame_dynamic_lights(queue, view.eye);
         let _ = self.sync_camera_post_process(view.eye);
         let active_world_discovery = self.active_world_discovery();
+        let scene_fmt = self
+            .renderer
+            .as_ref()
+            .ok_or("the scene is not attached")?
+            .scene_color_format();
         {
             let renderer = self.renderer.as_mut().ok_or("the scene is not attached")?;
             if !self.pending_door_updates.is_empty() {
@@ -2703,46 +4952,8 @@ impl PlayDrawer {
                     renderer.update_placement_transform(queue, &u.key, u.world_matrix);
                 }
             }
-            if let Some(updated_slots) = self.pending_loadout_sync.take() {
-                let scene_fmt = renderer.scene_color_format();
-                if self.weapons.is_none() && !updated_slots.is_empty() {
-                    self.weapons = Some(LoadoutVisuals::new(Vec::new()));
-                }
-                if let Some(weapons) = &mut self.weapons
-                    && (self.weapon_builder.is_some() || !self.prewarmed_weapon_slots.is_empty())
-                {
-                    let prewarmed = &mut self.prewarmed_weapon_slots;
-                    let builder = &mut self.weapon_builder;
-                    weapons.sync_slots(&updated_slots, device, queue, scene_fmt, &mut |idx, slot| {
-                        let wanted = crate::viewmodel::WeaponVisualKey::from_slot(slot);
-                        if let Some(pos) = prewarmed
-                            .iter()
-                            .position(|v| v.key.as_ref() == Some(&wanted))
-                        {
-                            return Ok(prewarmed.remove(pos));
-                        }
-                        if let Some(b) = builder.as_mut() {
-                            b(idx, slot)
-                        } else {
-                            Err("no dynamic weapon builder configured".to_string())
-                        }
-                    });
-                    if weapons.slot_count() == 0 {
-                        if let Some(arms) = &mut self.arms {
-                            arms.set_unarmed(true);
-                        }
-                    } else {
-                        if let Some(slot_idx) = self.pending_active_slot {
-                            weapons.set_active(slot_idx);
-                        }
-                        if let Some(arms) = &mut self.arms {
-                            arms.set_unarmed(false);
-                            arms.set_weapon_family(weapons.active_family());
-                        }
-                    }
-                }
-            }
         }
+        self.poll_and_sync_loadout_visuals(device, queue, scene_fmt);
         let lighting = apply_biome_atmosphere_to_lighting(self.lighting, self.biome_atmosphere);
         let feel_offset = self.feel_offset;
         let combat_viewmodel_pose = self.combat_viewmodel_pose;
@@ -2820,7 +5031,10 @@ impl PlayDrawer {
                     st.grenades = cur.min(max);
                     st.grenades_max = max;
                 }
-                if weapons.as_ref().is_some_and(|w| w.slot_count() == 0) {
+                st.level_up_count = self.level_up_count;
+                // Decouple crosshair/ammo HUD from 3D weapon mesh readiness: authoritative
+                // equipped state comes from `loadout_hud` / `pending_active_slot`, not GPU meshes.
+                if loadout_hud.is_none() && self.pending_active_slot.is_none() {
                     st.weapon_out = false;
                 }
                 let boss_card_active = self.boss_intro_card.is_some();
@@ -3025,6 +5239,7 @@ impl PlayDrawer {
                         backdrop,
                         hide_viewmodel,
                         live_viewmodel_hfov_deg,
+                        self.active_wake_elapsed,
                         renderer,
                         bsp_renderer,
                         arms,
@@ -3041,6 +5256,11 @@ impl PlayDrawer {
                         pending_loot_container_updates,
                         world_pickups,
                         pending_loot_pickups_3d,
+                        &mut self.world_skeletal_props,
+                        &mut self.dynamic_3d_props,
+                        &self.pending_thrown_rocks,
+                        self.claptrap_eye_pickup_pose,
+                        maya_elapsed_secs,
                         gear_builder.as_mut(),
                         weapon_builder.as_mut(),
                         prewarmed_startup.as_deref(),
@@ -3145,13 +5365,15 @@ impl PlayDrawer {
                                 fe_state,
                             )?;
                         } else if let Some(pause_state) = pause_menu {
-                            bl2_pause_ready = ui_layer.encode_pause(
+                            bl2_pause_ready = ui_layer.encode_pause_or_options(
                                 device,
                                 queue,
                                 encoder,
                                 target,
                                 size,
                                 pause_state,
+                                self.pause_options_open,
+                                self.pause_options_menu.as_ref(),
                             )?;
                         } else if let Some(ft_state) = fast_travel_menu {
                             bl2_fast_travel_ready = ui_layer.encode_fast_travel(
@@ -3394,12 +5616,13 @@ impl PlayDrawer {
             {
                 wd3.push_minimap(size, mm);
             }
-            if !boss_card_active
+            if !bl2_hud_ready
+                && !boss_card_active
                 && let Some(ref hm) = self.hitmarker
             {
                 wd3.push_hitmarker(size, hm);
             }
-            if !boss_card_active && !self.directional_damage.is_empty() {
+            if !bl2_hud_ready && !boss_card_active && !self.directional_damage.is_empty() {
                 wd3.push_directional_damage(size, &self.directional_damage);
             }
             let suppress_fallback_xp =
@@ -3550,6 +5773,25 @@ const fn projectile_visual_style_to_vfx_kind(
 /// [`VfxState`]'s `W6-12` visible 3D projectile trail & explosion VFX pipeline (zero overhead
 /// when empty; clean-room host visual approximation, **UNVERIFIED**).
 pub fn render_projectile_visual_frame(vfx: &mut VfxState, frame: &ProjectileVisualFrame) {
+    render_projectile_visual_frame_with_surface(
+        vfx,
+        frame,
+        crate::vfx::ImpactSurfaceKind::Metal,
+        crate::vfx::ImpactDecalKind::BulletHole,
+    );
+}
+
+/// Surface-aware variant of [`render_projectile_visual_frame`] that classifies impact particles
+/// and decals from `impact_surface` / `impact_decal`, suppresses elemental sparks for
+/// [`DamageElement::Normal`] impacts (preventing orange sparks inside snow puffs), and emits
+/// clean dust trail puffs for 3D tumbling boulders (rendered as solid 3D meshes by
+/// [`Dynamic3dPropRenderer`]; **UNVERIFIED**).
+pub fn render_projectile_visual_frame_with_surface(
+    vfx: &mut VfxState,
+    frame: &ProjectileVisualFrame,
+    impact_surface: crate::vfx::ImpactSurfaceKind,
+    impact_decal: crate::vfx::ImpactDecalKind,
+) {
     if frame.is_empty() {
         return;
     }
@@ -3573,30 +5815,12 @@ pub fn render_projectile_visual_frame(vfx: &mut VfxState, frame: &ProjectileVisu
     }
     for rock in &frame.thrown_rocks {
         let pos = [rock.pos[0] as f32, rock.pos[1] as f32, rock.pos[2] as f32];
-        let prev_pos = [
-            rock.prev_pos[0] as f32,
-            rock.prev_pos[1] as f32,
-            rock.prev_pos[2] as f32,
-        ];
         let vel_dir = [rock.vel[0] as f32, rock.vel[1] as f32, rock.vel[2] as f32];
-        if !pos.iter().all(|c| c.is_finite())
-            || !prev_pos.iter().all(|c| c.is_finite())
-            || !vel_dir.iter().all(|c| c.is_finite())
-        {
+        if !pos.iter().all(|c| c.is_finite()) || !vel_dir.iter().all(|c| c.is_finite()) {
             continue;
         }
-        let elem = if rock.is_ice_rock {
-            VfxElement::Shock
-        } else {
-            VfxElement::Kinetic
-        };
-        let _ = vfx.spawn_projectile_trail_fx(
-            pos,
-            prev_pos,
-            vel_dir,
-            crate::vfx::ProjectileVfxKind::TedioreThrow,
-            elem,
-        );
+        // Solid 3D tumbling boulder mesh is rendered in `Dynamic3dPropRenderer`; emit clean
+        // snow/rock dust trail puffs behind it instead of a glowing Tediore-throw ribbon.
         let dust_rgb = if rock.is_ice_rock {
             [0.72, 0.88, 1.0]
         } else {
@@ -3623,20 +5847,18 @@ pub fn render_projectile_visual_frame(vfx: &mut VfxState, frame: &ProjectileVisu
         let _ = vfx.spawn_projectile_explosion_fx(origin, normal, radius_uu, vfx_elem);
     }
     for &(pos, normal, elem) in &frame.impacts {
-        let vfx_elem = damage_element_to_vfx(elem);
-        let _ = vfx.spawn_elemental_impact(pos, normal, vfx_elem);
-        let elem_rgb = if matches!(elem, DamageElement::Normal) {
+        let is_normal = matches!(elem, DamageElement::Normal);
+        if !is_normal {
+            let vfx_elem = damage_element_to_vfx(elem);
+            let _ = vfx.spawn_elemental_impact(pos, normal, vfx_elem);
+        }
+        let elem_rgb = if is_normal {
             None
         } else {
             Some(element_vfx_color(elem))
         };
-        let _ = vfx.spawn_surface_impact(
-            pos,
-            normal,
-            crate::vfx::ImpactSurfaceKind::Metal,
-            elem_rgb,
-        );
-        let _ = vfx.spawn_impact_decal(pos, normal, 8.5, crate::vfx::ImpactDecalKind::BulletHole);
+        let _ = vfx.spawn_surface_impact(pos, normal, impact_surface, elem_rgb);
+        let _ = vfx.spawn_impact_decal(pos, normal, 8.5, impact_decal);
     }
     for &(start, end, elem) in &frame.elemental_tracers {
         vfx.spawn_tracer(start, end, element_vfx_color(elem));
@@ -3663,10 +5885,27 @@ pub fn render_projectile_visual_frame(vfx: &mut VfxState, frame: &ProjectileVisu
 /// trajectory (`W6-12` / `W6-9`; **UNVERIFIED** host presentation polish).
 const PROJECTILE_MUZZLE_BLEND_SEC: f64 = 0.08;
 
+#[allow(dead_code)]
 pub(super) fn render_projectile_visual_frame_with_muzzle(
     vfx: &mut VfxState,
     frame: &ProjectileVisualFrame,
     muzzle: Option<[f32; 3]>,
+) {
+    render_projectile_visual_frame_with_muzzle_and_surface(
+        vfx,
+        frame,
+        muzzle,
+        crate::vfx::ImpactSurfaceKind::Metal,
+        crate::vfx::ImpactDecalKind::BulletHole,
+    );
+}
+
+pub(super) fn render_projectile_visual_frame_with_muzzle_and_surface(
+    vfx: &mut VfxState,
+    frame: &ProjectileVisualFrame,
+    muzzle: Option<[f32; 3]>,
+    impact_surface: crate::vfx::ImpactSurfaceKind,
+    impact_decal: crate::vfx::ImpactDecalKind,
 ) {
     if frame.is_empty() {
         return;
@@ -3700,7 +5939,7 @@ pub(super) fn render_projectile_visual_frame_with_muzzle(
             }
         }
     }
-    render_projectile_visual_frame(vfx, &adjusted);
+    render_projectile_visual_frame_with_surface(vfx, &adjusted, impact_surface, impact_decal);
 }
 
 /// Primes equipped 3D weapon thumbnails directly from already-loaded [`LoadoutVisuals`] (zero `.upk` re-decode).
@@ -3859,6 +6098,7 @@ fn encode_viewmodel_pass<'a>(
     combat_viewmodel_pose: CombatViewmodelPose,
     hide_viewmodel: bool,
     live_viewmodel_hfov_deg: Option<f32>,
+    active_wake_elapsed: Option<f32>,
     arms: &'a mut Option<crate::anim::arms::ArmsLayer>,
     weapons: &mut Option<LoadoutVisuals>,
 ) -> Result<Option<&'a wgpu::TextureView>, String> {
@@ -3873,22 +6113,28 @@ fn encode_viewmodel_pass<'a>(
         .as_ref()
         .is_some_and(crate::anim::arms::ArmsLayer::is_unarmed);
     let pose = combat_viewmodel_pose.sanitized();
-    // Lock foreground FirstPersonMeshFOV strictly to 45.0 deg VFOV for Pistol/Shotgun/AR/Sniper/Launcher
-    // (50.0 deg SMG, 60.0 deg Unarmed) across BOTH hipfire and sprint so world sprint FOV kick never
-    // exposes Maya's shoulder stump (`ORACLE-LIVE-2` `sprint_viewmodel_truth.json`, Wave 6 W6-11 / W6-9),
-    // unless `--live-tune` explicitly overrides `viewmodel_hfov_deg` (Wave 7 W7-6).
+    // Keep hipfire/sprint foreground FirstPersonMeshFOV locked (`45°` Pistol/Shotgun/AR/Sniper/Launcher,
+    // `50°` SMG, `60°` Unarmed) while smoothly narrowing foreground viewmodel FOV during ADS (`0.78x`
+    // base, e.g. `45° -> 35.1°`; `UNVERIFIED` host ADS feel polish) unless `--live-tune` overrides it.
     let locked_vm_vfov = live_viewmodel_hfov_deg
         .filter(|v| v.is_finite())
         .map(|v| v.clamp(10.0, 120.0))
         .unwrap_or_else(|| {
+            let base = crate::anim::arms::foreground_fov_for_stance(weapon_family, arms_unarmed_pre);
+            let ads_narrow_fov = (!arms_unarmed_pre).then(|| (base * 0.78).max(28.0));
             crate::anim::arms::foreground_viewmodel_vfov_deg_for_stance(
                 weapon_family,
                 arms_unarmed_pre,
                 pose.ads_blend,
-                None,
+                ads_narrow_fov,
             )
         });
     if let Some(arms) = arms.as_mut() {
+        // Keep wake-up intro hands strictly on a single 1x clock across arbitrary render frame rates
+        // (60/144/240+ FPS) so `ArmsLayer::encode` never double-advances `native_action_elapsed`.
+        if let Some(elapsed) = active_wake_elapsed {
+            arms.sync_unarmed_intro_time(elapsed);
+        }
         arms.set_viewmodel_fov_deg(Some(locked_vm_vfov));
         let locked_arms_feel = if pose.is_neutral() {
             feel_offset
@@ -3992,6 +6238,7 @@ pub(super) fn draw_world(
     backdrop: InventoryBackdropParams,
     hide_viewmodel: bool,
     live_viewmodel_hfov_deg: Option<f32>,
+    active_wake_elapsed: Option<f32>,
     renderer: &mut SceneRenderer,
     bsp_renderer: &mut Option<BspRenderer>,
     arms: &mut Option<crate::anim::arms::ArmsLayer>,
@@ -4008,6 +6255,11 @@ pub(super) fn draw_world(
     loot_container_updates: &[crate::interact::LootContainerTransformUpdate],
     world_pickups: &mut crate::loot_meshes::WorldPickupMeshLayer,
     loot_pickups_3d: &[crate::loot::LootPickup3dVisual],
+    world_skeletal_props: &mut WorldSkeletalPropLayer,
+    dynamic_3d_props: &mut Option<Dynamic3dPropRenderer>,
+    thrown_rocks: &[crate::projectiles::ThrownRockVisualSample],
+    claptrap_eye_pickup_pose: Option<([f32; 3], f32)>,
+    world_elapsed_secs: f32,
     gear_builder: Option<&mut GearSlotBuilder>,
     weapon_builder: Option<&mut WeaponSlotBuilder>,
     prewarmed_startup: Option<&ow_package::package::Package>,
@@ -4046,6 +6298,33 @@ pub(super) fn draw_world(
         shadow_vp,
         shadow_params,
     ));
+    // Route up to `MAX_SM3_BULLYMONG_PILES` finite `Skel_BullymongPile` containers to
+    // `WorldSkeletalPropLayer`'s `Sm3SkinnedRuntime` whenever ALL sections bound cleanly;
+    // any overflow or non-finite piles stay in `fallback_containers_owned` (zero dropped piles!).
+    let use_sm3_piles = world_skeletal_props.has_active_sm3_bullymong_pile();
+    let (sm3_piles, fallback_containers_owned) =
+        split_bullymong_piles_for_sm3(loot_container_updates, use_sm3_piles);
+    let fallback_containers_slice: &[crate::interact::LootContainerTransformUpdate] =
+        &fallback_containers_owned;
+    world_skeletal_props.prepare(
+        device,
+        queue,
+        encoder,
+        renderer,
+        vp,
+        lighting,
+        &sm3_piles,
+    );
+    if let Some(dyn_props) = dynamic_3d_props.as_mut() {
+        dyn_props.prepare(
+            queue,
+            vp,
+            lighting,
+            thrown_rocks,
+            claptrap_eye_pickup_pose,
+            world_elapsed_secs,
+        );
+    }
     loot_container_meshes.prepare_with_shadow(
         device,
         queue,
@@ -4056,7 +6335,7 @@ pub(super) fn draw_world(
         view.eye,
         &prop_lighting,
         prop_shadow,
-        loot_container_updates,
+        fallback_containers_slice,
     );
     world_pickups.prepare_with_shadow(
         device,
@@ -4153,6 +6432,10 @@ pub(super) fn draw_world(
     let draw_loot_containers = loot_container_meshes.has_ready_draws();
     let draw_world_pickups =
         world_pickups.has_ready_draws() || world_pickups.last_beam_fx_vertex_count() > 0;
+    let draw_world_skeletal_props = world_skeletal_props.has_ready_draws();
+    let draw_dynamic_3d_props = dynamic_3d_props
+        .as_ref()
+        .is_some_and(Dynamic3dPropRenderer::has_ready_draws);
     let has_world_extras = draw_bsp
         || pawns.is_some()
         || draw_vfx
@@ -4160,7 +6443,9 @@ pub(super) fn draw_world(
         || draw_podium
         || draw_story_actors
         || draw_loot_containers
-        || draw_world_pickups;
+        || draw_world_pickups
+        || draw_world_skeletal_props
+        || draw_dynamic_3d_props;
     let bsp_ref = bsp_renderer.as_ref();
     let vfx_ref = vfx_renderer.as_ref();
     let rerez_ref: &RerezMayaRenderer = rerez_maya;
@@ -4168,6 +6453,10 @@ pub(super) fn draw_world(
     let story_actors_ref: &crate::story_actors::StoryActorLayer = story_actors;
     let loot_containers_ref: &crate::loot_meshes::LootContainerMeshLayer = loot_container_meshes;
     let world_pickups_ref: &crate::loot_meshes::WorldPickupMeshLayer = world_pickups;
+    let world_skeletal_ref: &WorldSkeletalPropLayer = world_skeletal_props;
+    let dynamic_3d_ref = dynamic_3d_props.as_ref();
+    let sm3_globals_group = renderer.globals_bind_group().clone();
+    let sm3_sun_active = lighting.sun.iter().any(|&c| c.is_finite() && c > 1e-4);
     let mut vm_err: Option<String> = None;
     // `hdr_target` is allocated at the post-process scaled resolution (e.g. `0.75x` on integrated GPUs
     // or `OW_RENDER_SCALE < 1.0`), so `encode_viewmodel_pass` MUST draw arms/weapons and allocate
@@ -4192,6 +6481,7 @@ pub(super) fn draw_world(
             combat_viewmodel_pose,
             hide_viewmodel,
             live_viewmodel_hfov_deg,
+            active_wake_elapsed,
             arms,
             weapons,
         ) {
@@ -4230,11 +6520,17 @@ pub(super) fn draw_world(
             if draw_story_actors {
                 story_actors_ref.draw(pass);
             }
+            if draw_world_skeletal_props {
+                world_skeletal_ref.draw(pass, &sm3_globals_group, sm3_sun_active);
+            }
             if draw_loot_containers {
                 loot_containers_ref.draw(pass);
             }
             if draw_world_pickups {
                 world_pickups_ref.draw(pass);
+            }
+            if draw_dynamic_3d_props && let Some(dyn_props) = dynamic_3d_ref {
+                dyn_props.draw(pass);
             }
             if draw_vfx && let Some(vfx) = vfx_ref {
                 vfx.draw(pass);
@@ -4766,6 +7062,7 @@ impl Drawer for PlayDrawer {
         if let Ok(vfx) = VfxRenderer::new(device, scene_fmt) {
             self.vfx_renderer = Some(vfx);
         }
+        self.dynamic_3d_props = Some(Dynamic3dPropRenderer::new(device, scene_fmt));
         if let Some(pawns) = &mut self.pawns {
             pawns.attach(device, scene_fmt)?;
         }
@@ -4777,6 +7074,10 @@ impl Drawer for PlayDrawer {
             }
             let initial_size = self.window.unwrap_or(crate::ui::DEFAULT_VIEWPORT_SIZE);
             ui.attach(device, queue, format, initial_size)?;
+            // Pre-warm map boss title cards asynchronously so first boss intro has zero hitch.
+            if !self.map_name.is_empty() && !is_front_end_menu_map(&self.map_name) {
+                let _ = ui.start_background_titlecard_prewarm(&self.map_name);
+            }
         }
         let ui_attach_ms = t_ui.elapsed().as_secs_f64() * 1000.0;
         if profile_startup {
@@ -4844,6 +7145,25 @@ impl Drawer for PlayDrawer {
             } else {
                 self.story_actors.start_background_load(cooked_dir, &self.map_name);
             }
+        }
+        // Spawn background extractor for environment `SkeletalMeshActor` placements (den holes,
+        // cloth/banners), `Skel_BullymongPile` SM3 materials, cooked `ClaptrapEye`, and 3D
+        // `AkAmbientSound` emitters with zero Frame 1 stall.
+        if self.world_map_extras_handle.is_none()
+            && !self.map_name.is_empty()
+            && !is_front_end_menu_map(&self.map_name)
+            && let Some(cooked_dir) = self.cooked.clone()
+        {
+            let exclude_positions: Vec<[f32; 3]> = self
+                .pending_loot_container_updates
+                .iter()
+                .map(|u| u.pos)
+                .collect();
+            self.world_map_extras_handle = Some(spawn_world_map_extras_loader(
+                cooked_dir,
+                self.map_name.clone(),
+                exclude_positions,
+            ));
         }
         if self.inventory_prewarm_enabled
             && self.prewarm_maya_rx.is_none()
@@ -5020,6 +7340,18 @@ impl Drawer for PlayDrawer {
                                 {
                                     bridge.set_front_end_hover(idx);
                                 }
+                            } else if self.pause_menu.is_some()
+                                && self.pause_options_open
+                                && let Some(ref mut opts_state) = self.pause_options_menu
+                            {
+                                if let Some(idx) = self
+                                    .ui
+                                    .as_ref()
+                                    .filter(|u| u.is_bl2_options_ready() || u.is_bl2_pause_ready())
+                                    .and_then(|u| u.handle_options_hover(norm_x, norm_y, opts_state))
+                                {
+                                    bridge.set_front_end_hover(idx);
+                                }
                             } else if self.pause_menu.is_none()
                                 && let Some(ref mut ft_state) = self.fast_travel_menu
                                 && let Some(
@@ -5109,25 +7441,40 @@ impl Drawer for PlayDrawer {
                                 self.menumap_drag_last_pos = Some((px, py));
                             }
                         } else if let Some(ref pause_state) = self.pause_menu {
-                            // Never fall through to invisible centered fallback hitboxes when native
-                            // Scaleform `TitleMenusClik` is rendering the Pause Menu.
-                            let bl2_pause_ready =
-                                self.ui.as_ref().is_some_and(WindowedUiLayer::is_bl2_pause_ready);
-                            let hit = if bl2_pause_ready {
-                                self.ui
+                            if self.pause_options_open
+                                && let Some(ref mut opts_state) = self.pause_options_menu
+                            {
+                                if let Some(action) = self
+                                    .ui
                                     .as_ref()
-                                    .and_then(|u| u.handle_pause_click(norm_x, norm_y, pause_state))
+                                    .filter(|u| u.is_bl2_options_ready() || u.is_bl2_pause_ready())
+                                    .and_then(|u| {
+                                        u.handle_options_click(norm_x, norm_y, opts_state)
+                                    })
+                                {
+                                    super::push_front_end_options_action(bridge, action);
+                                }
                             } else {
-                                crate::overlay::hit_test_pause_menu_overlay(
-                                    viewport.0,
-                                    viewport.1,
-                                    px,
-                                    py,
-                                    pause_state,
-                                )
-                            };
-                            if let Some(idx) = hit {
-                                bridge.push_pause_click(idx);
+                                // Never fall through to invisible centered fallback hitboxes when native
+                                // Scaleform `TitleMenusClik` is rendering the Pause Menu.
+                                let bl2_pause_ready =
+                                    self.ui.as_ref().is_some_and(WindowedUiLayer::is_bl2_pause_ready);
+                                let hit = if bl2_pause_ready {
+                                    self.ui
+                                        .as_ref()
+                                        .and_then(|u| u.handle_pause_click(norm_x, norm_y, pause_state))
+                                } else {
+                                    crate::overlay::hit_test_pause_menu_overlay(
+                                        viewport.0,
+                                        viewport.1,
+                                        px,
+                                        py,
+                                        pause_state,
+                                    )
+                                };
+                                if let Some(idx) = hit {
+                                    bridge.push_pause_click(idx);
+                                }
                             }
                         } else if let Some(ref mut ft_state) = self.fast_travel_menu
                             && let Some(action) = self
@@ -5164,7 +7511,22 @@ impl Drawer for PlayDrawer {
             .find(|a| a.visible && a.anim_role == StoryAnimRole::IntroDig)
             .map(|a| a.anim_time_sec)
             .filter(|t| t.is_finite() && *t >= 0.0);
+        self.active_wake_elapsed = wake;
         self.feel_offset = snapshot.weapon_feel_offset;
+        self.footstep_surface = snapshot.footstep_surface;
+        self.has_cooked_eye_rip_audio_authority = snapshot.has_cooked_eye_rip_audio_authority;
+        self.eye_rip_color_scale = snapshot.eye_rip_color_scale;
+        self.hide_rotating_fan = snapshot.hide_rotating_fan;
+        self.world_skeletal_props
+            .set_hide_rotating_fan(snapshot.hide_rotating_fan);
+        self.eye_sparks_active = snapshot.eye_sparks_active;
+        self.level_up_count = snapshot.level_up_count;
+        self.pause_options_open = snapshot.pause_options_open;
+        self.pause_options_menu = snapshot.pause_options_menu.clone();
+        self.claptrap_eye_pickup_pose = snapshot.claptrap_eye_pickup_pose;
+        if !snapshot.has_cooked_eye_rip_audio_authority {
+            self.played_eye_rip_cinematic_events.clear();
+        }
         self.pending_active_slot = snapshot.active_weapon_slot;
         if let Some(slot_idx) = snapshot.active_weapon_slot
             && let Some(weapons) = &mut self.weapons
@@ -5323,6 +7685,9 @@ impl Drawer for PlayDrawer {
             0.0
         };
         if let Some(ambient) = &mut self.ambient_vfx {
+            // Propagate indoor/outdoor weather exposure so snowfall stops cleanly inside
+            // Claptrap's Place and resumes outdoors (Wave G2-2 P0-D9).
+            ambient.update_weather_exposure(clamped_vfx_dt, snapshot.weather_exposure);
             // Propagate live `ads_blend` so `VfxRenderer`'s `CameraViewFilter` keeps blizzard snow
             // clear of the crosshair and ADS sights (`220/420 uu` clear cone; Wave 5B P5-14 / P5-19).
             ambient.set_ads_blend(self.active_ads_blend);
@@ -5332,6 +7697,33 @@ impl Drawer for PlayDrawer {
         }
         if clamped_vfx_dt > 0.0 {
             self.vfx_state.step(clamped_vfx_dt);
+            // Spawn periodic electric cyan/gold sparks at Claptrap's damaged eye socket while
+            // `Snapshot::eye_sparks_active` is true (Wave G2-2 P0-B5).
+            if self.eye_sparks_active {
+                self.eye_sparks_accum += clamped_vfx_dt;
+                if self.eye_sparks_accum >= 0.14 {
+                    self.eye_sparks_accum = 0.0;
+                    if let Some(ct) = snapshot
+                        .story_actors
+                        .iter()
+                        .find(|a| a.visible && a.archetype == ow_assets::story_cast::StoryActorArchetype::Claptrap)
+                    {
+                        let eye_world = [
+                            ct.feet_pos_uu[0],
+                            ct.feet_pos_uu[1],
+                            ct.feet_pos_uu[2] + 54.0,
+                        ];
+                        let dir = [
+                            ow_core::num::cos_f64(f64::from(ct.yaw_rad)) as f32,
+                            ow_core::num::sin_f64(f64::from(ct.yaw_rad)) as f32,
+                            0.25,
+                        ];
+                        let _ = self.vfx_state.spawn_crit_spark(eye_world, dir, VfxElement::Shock);
+                    }
+                }
+            } else {
+                self.eye_sparks_accum = 0.0;
+            }
         }
         let audio_dt = match self.audio_sim_time.replace(snapshot.sim_time) {
             Some(prev) => {
@@ -5342,13 +7734,46 @@ impl Drawer for PlayDrawer {
         };
         if let Some(audio) = &mut self.audio {
             audio.set_zone_music(snapshot.zone_music_track);
+            // Propagate per-surface floor classification every frame so Snow / Ice / Metal / Wood
+            // footsteps play their authentic Wwise switch (Wave G2-2 P1-D12).
+            audio.set_footstep_surface(snapshot.footstep_surface);
+            // Update bounded 3D `AkAmbientSound` spatial loop manager around the live listener
+            // (nearest 6–8 looping emitters with smooth fade-in/out; Wave G2-2 P1-D14).
+            if let Some(view) = self.view {
+                let [fwd, right, _] = rotator_axes(view.rotation);
+                let listener = crate::audio::SpatialAudioListener {
+                    eye: [f64::from(view.eye[0]), f64::from(view.eye[1]), f64::from(view.eye[2])],
+                    forward: fwd,
+                    right,
+                };
+                let _ = audio.update_spatial_ambient_loops(&listener, audio_dt);
+            }
+            let cooked_eye_rip_auth = snapshot.has_cooked_eye_rip_audio_authority;
             // Play 3D spatial world/container Wwise SFX first so generic `ChestOpen` cues can be
             // suppressed whenever a per-archetype container open event actually played (zero double audio).
             let mut played_container_open_sfx = false;
             for sfx in &snapshot.story_world_sfx_events {
-                let play_2d_cinematic = sfx.is_cinematic_2d()
-                    || crate::audio::is_cinematic_2d_event_name(sfx.event_name)
-                    || self.matinee_director_camera.is_some();
+                let is_container_open =
+                    crate::interact::LootContainerMeshHint::is_container_open_wwise_event(
+                        sfx.event_name,
+                    );
+                let is_eye_rip_cin = sfx
+                    .event_name
+                    .to_ascii_lowercase()
+                    .contains("claptrap_eye_stolen");
+                let eye_rip_cin_key = if cooked_eye_rip_auth && is_eye_rip_cin {
+                    let key = sfx.event_name.to_ascii_lowercase();
+                    if self.played_eye_rip_cinematic_events.contains(&key) {
+                        continue;
+                    }
+                    Some(key)
+                } else {
+                    None
+                };
+                let play_2d_cinematic = !is_container_open
+                    && (sfx.is_cinematic_2d()
+                        || crate::audio::is_cinematic_2d_event_name(sfx.event_name)
+                        || self.matinee_director_camera.is_some());
                 let played = if play_2d_cinematic {
                     audio.engine_mut().play_event(sfx.event_name, sfx.gain)
                 } else if let Some(view) = self.view {
@@ -5358,7 +7783,7 @@ impl Drawer for PlayDrawer {
                         forward: fwd,
                         right,
                     };
-                    audio.engine_mut().play_event_spatial(
+                    let spatial_ok = audio.engine_mut().play_event_spatial(
                         sfx.event_name,
                         &[ow_assets::wwise::SWITCH_FIRST_PERSON],
                         &listener,
@@ -5369,17 +7794,26 @@ impl Drawer for PlayDrawer {
                         ],
                         sfx.gain,
                         sfx.max_distance_uu,
-                    )
+                    );
+                    if spatial_ok {
+                        true
+                    } else if is_container_open {
+                        // Single 2D fallback ONLY when 3D spatial playback returns `false`.
+                        audio.engine_mut().play_event(sfx.event_name, sfx.gain)
+                    } else {
+                        false
+                    }
                 } else {
                     audio.engine_mut().play_event(sfx.event_name, sfx.gain)
                 };
-                if played
-                    && crate::interact::LootContainerMeshHint::is_container_open_wwise_event(
-                        sfx.event_name,
-                    )
-                {
+                if played && let Some(key) = eye_rip_cin_key {
+                    self.played_eye_rip_cinematic_events.insert(key);
+                }
+                if played && is_container_open {
                     played_container_open_sfx = true;
-                } else if !played {
+                } else if !played && !cooked_eye_rip_auth {
+                    // Respect `has_cooked_eye_rip_audio_authority`: never layer synthetic
+                    // `BullymongIceSmash`/`GrabTear`/`Sparks` over `CookedEyeRipMatinee`'s mix!
                     let _ = audio.trigger_eye_rip_token(sfx.event_name);
                 }
             }
@@ -5431,15 +7865,32 @@ impl Drawer for PlayDrawer {
                 let _ = audio.engine_mut().enqueue_dialog(req.clone());
             }
             for matinee_ak in &bridged_matinee_ak_events {
-                if !matinee_ak.trim().is_empty() {
-                    let _ = audio.engine_mut().play_event(matinee_ak, 0.92);
+                let trimmed = matinee_ak.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let eye_rip_cin_key = if cooked_eye_rip_auth
+                    && trimmed.to_ascii_lowercase().contains("claptrap_eye_stolen")
+                {
+                    let key = trimmed.to_ascii_lowercase();
+                    if self.played_eye_rip_cinematic_events.contains(&key) {
+                        continue;
+                    }
+                    Some(key)
+                } else {
+                    None
+                };
+                if audio.engine_mut().play_event(trimmed, 0.92)
+                    && let Some(key) = eye_rip_cin_key
+                {
+                    self.played_eye_rip_cinematic_events.insert(key);
                 }
             }
             self.report.borrow_mut().audio = Some(audio.stats());
         }
         // Synchronize screen-space Angel / Lilith `Part_VoG_Echo` hologram state from live Wwise
-        // dialog / ECHO caller / subtitle and advance its `0.5 s` fade opacity & shader phase
-        // (Wave 5 P5-01 / P5-19).
+        // dialog / ECHO caller / subtitle and drive dynamic flipbook animation via real-time
+        // `VoiceOverBus` RMS (Wave 5 P5-01 / Wave G2-2 P1-A6).
         {
             let paused_or_menu =
                 snapshot.pause_menu.is_some() || snapshot.front_end_menu.is_some();
@@ -5473,7 +7924,12 @@ impl Drawer for PlayDrawer {
                     if self.angel_vog_state.active_caller() != Some(caller)
                         || !self.angel_vog_state.desired_visible()
                     {
-                        self.angel_vog_state.begin_call(caller, None);
+                        let movie_stem = match caller {
+                            crate::angel_vog::VogCaller::Angel => "Angel_Normal",
+                            crate::angel_vog::VogCaller::Lilith => "Lilith_Normal",
+                        };
+                        self.angel_vog_state
+                            .begin_call_with_movie(caller, None, movie_stem);
                     }
                 }
                 None => {
@@ -5483,7 +7939,12 @@ impl Drawer for PlayDrawer {
                 }
             }
             if !paused_or_menu {
-                self.angel_vog_state.tick(clamped_vfx_dt);
+                let vo_rms = self
+                    .audio
+                    .as_ref()
+                    .map_or(0.0, PlayAudioBridge::voice_over_rms);
+                self.angel_vog_state
+                    .advance_with_voice_rms(clamped_vfx_dt, vo_rms);
             }
         }
         let phaselock_hand_world = self.view.map(|view| {
@@ -5525,8 +7986,26 @@ impl Drawer for PlayDrawer {
         // Filter out ground/container pickup beams already drawn by `WorldPickupMeshLayer`'s lifted
         // cooked `Part_ItemLocatorStick` `LootBeamFxRenderer` so opened crate weapons never
         // double-draw a duplicate legacy spire through the weapon receiver (Wave 5A P5-08 / P5-19).
-        let unmatched_legacy_beams =
+        let mut unmatched_legacy_beams =
             filter_unmatched_legacy_loot_beams(&snapshot.loot_beams, &snapshot.loot_pickups_3d);
+        // Ensure the dropped 3D `ClaptrapEye` quest pickup always shows a cyan mission loot beam!
+        if let Some((eye_pos, _)) = snapshot.claptrap_eye_pickup_pose {
+            let already_has_beam = unmatched_legacy_beams.iter().any(|b| {
+                let dx = b.position[0] - eye_pos[0];
+                let dy = b.position[1] - eye_pos[1];
+                let dz = b.position[2] - eye_pos[2];
+                dx * dx + dy * dy + dz * dz < 48.0 * 48.0
+            });
+            if !already_has_beam {
+                unmatched_legacy_beams.push(crate::loot::LootBeamVisual {
+                    position: eye_pos,
+                    color_rgb: [0.20, 0.88, 1.0],
+                    height: 180.0,
+                    radius: 4.0,
+                    rarity_label: "Mission".to_string(),
+                });
+            }
+        }
         self.vfx_state.set_loot_beams(&unmatched_legacy_beams);
         let active_muzzle = self.view.map(|view| {
             self.weapons.as_ref().map_or_else(
@@ -5587,24 +8066,16 @@ impl Drawer for PlayDrawer {
                     }
                     self.vfx_state.spawn_tracer_default(muzzle, ev.end_point);
                     if let Some(normal) = ev.hit_normal {
-                        let map_lc = self.map_name.to_ascii_lowercase();
-                        let is_arctic = map_lc.contains("glacial")
-                            || map_lc.contains("southernshelf")
-                            || map_lc.contains("ice");
-                        let (surface, decal_kind) = if is_arctic {
-                            (
-                                crate::vfx::ImpactSurfaceKind::Snow,
-                                crate::vfx::ImpactDecalKind::IceCrack,
-                            )
-                        } else {
-                            (
-                                crate::vfx::ImpactSurfaceKind::Metal,
-                                crate::vfx::ImpactDecalKind::BulletHole,
-                            )
-                        };
-                        let _ = self
-                            .vfx_state
-                            .spawn_elemental_impact(ev.end_point, normal, vfx_elem);
+                        let (surface, decal_kind) = classify_impact_surface_and_decal(
+                            None,
+                            snapshot.footstep_surface,
+                            &self.map_name,
+                        );
+                        if vfx_elem != VfxElement::Kinetic {
+                            let _ = self
+                                .vfx_state
+                                .spawn_elemental_impact(ev.end_point, normal, vfx_elem);
+                        }
                         let _ = self
                             .vfx_state
                             .spawn_surface_impact(ev.end_point, normal, surface, None);
@@ -5612,7 +8083,9 @@ impl Drawer for PlayDrawer {
                             .vfx_state
                             .spawn_impact_decal(ev.end_point, normal, 8.5, decal_kind);
                     }
-                } else if let Some(normal) = ev.hit_normal {
+                } else if let Some(normal) = ev.hit_normal
+                    && vfx_elem != VfxElement::Kinetic
+                {
                     let _ = self
                         .vfx_state
                         .spawn_elemental_impact(ev.end_point, normal, vfx_elem);
@@ -5739,7 +8212,21 @@ impl Drawer for PlayDrawer {
             self.status_vfx_accum = 0.0;
         }
         if let Some(pvf) = self.action_bridge.as_ref().and_then(ActionBridge::take_projectile_visuals) {
-            render_projectile_visual_frame_with_muzzle(&mut self.vfx_state, &pvf, active_muzzle);
+            self.pending_thrown_rocks = pvf.thrown_rocks.clone();
+            let (surface, decal_kind) = classify_impact_surface_and_decal(
+                None,
+                snapshot.footstep_surface,
+                &self.map_name,
+            );
+            render_projectile_visual_frame_with_muzzle_and_surface(
+                &mut self.vfx_state,
+                &pvf,
+                active_muzzle,
+                surface,
+                decal_kind,
+            );
+        } else {
+            self.pending_thrown_rocks.clear();
         }
         let mut had_bridged_loot_open = false;
         if let Some(w5_vfx) = self.action_bridge.as_ref().and_then(take_wave5_vfx_queues) {
@@ -5896,6 +8383,29 @@ impl Drawer for PlayDrawer {
             .set_active_vault_hunter(snapshot.active_podium_class);
         self.pending_story_actors = snapshot.story_actors.clone();
         self.story_actors.set_claptrap_blinded(snapshot.claptrap_blinded);
+        // Apply per-actor `StoryActorPoseOverride`s (`anim_time_override`, `pitch_deg`, `roll_deg`,
+        // `combat_role`, `held_prop`) every frame and clear stale overrides for departed actors so
+        // ALL projected `WorldEncounterDirector` enemies, collapsing corpses, KD TitleCard, and
+        // KD's held `ClaptrapEye` animate cleanly (Wave G2-2 P0-A2 / P1-A4).
+        {
+            let mut active_ids = std::collections::BTreeSet::new();
+            for (actor_id, pose_override) in &snapshot.story_actor_pose_overrides {
+                self.story_actors
+                    .set_actor_pose_override(actor_id.clone(), *pose_override);
+                active_ids.insert(actor_id.clone());
+            }
+            for stale_id in self.applied_story_actor_override_ids.difference(&active_ids) {
+                self.story_actors.clear_actor_pose_override(stale_id);
+            }
+            self.applied_story_actor_override_ids = active_ids;
+        }
+        self.render_interp.record_snapshot(
+            snapshot.sim_time,
+            self.feel_offset,
+            self.active_ads_blend,
+            self.effective_fov_deg,
+            &self.pending_story_actors,
+        );
         self.pending_loot_container_updates = snapshot.loot_container_updates.clone();
         self.pending_loot_pickups_3d = snapshot.loot_pickups_3d.clone();
         self.opening_fade_from_white_alpha = snapshot.opening_fade_from_white_alpha;
@@ -6099,12 +8609,25 @@ impl Drawer for PlayDrawer {
         let perf_log = perf_log_enabled();
         let perf_total_start = perf_log.then(Instant::now);
         let view = self.view.ok_or("the simulation gave no view")?;
+        let interp_paused = self.pause_menu.is_some()
+            || self.front_end_menu.is_some()
+            || self.inventory_ui.is_some()
+            || self.vendor_ui.is_some()
+            || self.fast_travel_menu.is_some()
+            || self.boss_intro_card.is_some();
+        let render_alpha = self
+            .render_interp
+            .advance_render_dt(dt.as_secs_f32(), interp_paused);
+        let (interp_feel_offset, interp_ads_blend, interp_effective_fov) = self
+            .render_interp
+            .sample_camera_and_viewmodel(render_alpha, self.fov_deg);
         let active_fov_deg = self
             .title_card_fov_deg
             .filter(|f| f.is_finite())
             .map(|f| f.clamp(MIN_RENDER_FOV_DEG, MAX_FOV_DEG))
             .unwrap_or_else(|| {
-                self.effective_fov_deg
+                interp_effective_fov
+                    .or(self.effective_fov_deg)
                     .filter(|f| f.is_finite())
                     .map_or(self.fov_deg, |f| f64::from(f).clamp(MIN_RENDER_FOV_DEG, MAX_FOV_DEG))
             });
@@ -6135,59 +8658,29 @@ impl Drawer for PlayDrawer {
                 self.pending_story_actors.push(claptrap);
             }
         }
-        let renderer = self.renderer.as_mut().ok_or("the scene is not attached")?;
-        if !self.pending_door_updates.is_empty() {
-            for u in self.pending_door_updates.drain(..) {
-                renderer.update_placement_transform(queue, &u.key, u.world_matrix);
+        let scene_fmt = self
+            .renderer
+            .as_ref()
+            .ok_or("the scene is not attached")?
+            .scene_color_format();
+        {
+            let renderer = self.renderer.as_mut().ok_or("the scene is not attached")?;
+            if !self.pending_door_updates.is_empty() {
+                for u in self.pending_door_updates.drain(..) {
+                    renderer.update_placement_transform(queue, &u.key, u.world_matrix);
+                }
             }
-        }
-        if !self.pending_loot_updates.is_empty() {
-            for u in self.pending_loot_updates.drain(..) {
-                renderer.update_placement_transform(queue, &u.key, u.world_matrix);
-            }
-        }
-        if let Some(updated_slots) = self.pending_loadout_sync.take() {
-            let scene_fmt = renderer.scene_color_format();
-            if self.weapons.is_none() && !updated_slots.is_empty() {
-                self.weapons = Some(LoadoutVisuals::new(Vec::new()));
-            }
-            if let Some(weapons) = &mut self.weapons
-                && (self.weapon_builder.is_some() || !self.prewarmed_weapon_slots.is_empty())
-            {
-                let prewarmed = &mut self.prewarmed_weapon_slots;
-                let builder = &mut self.weapon_builder;
-                weapons.sync_slots(&updated_slots, device, queue, scene_fmt, &mut |idx, slot| {
-                    let wanted = crate::viewmodel::WeaponVisualKey::from_slot(slot);
-                    if let Some(pos) = prewarmed
-                        .iter()
-                        .position(|v| v.key.as_ref() == Some(&wanted))
-                    {
-                        return Ok(prewarmed.remove(pos));
-                    }
-                    if let Some(b) = builder.as_mut() {
-                        b(idx, slot)
-                    } else {
-                        Err("no dynamic weapon builder configured".to_string())
-                    }
-                });
-                if weapons.slot_count() == 0 {
-                    if let Some(arms) = &mut self.arms {
-                        arms.set_unarmed(true);
-                    }
-                } else {
-                    if let Some(slot_idx) = self.pending_active_slot {
-                        weapons.set_active(slot_idx);
-                    }
-                    if let Some(arms) = &mut self.arms {
-                        arms.set_unarmed(false);
-                        arms.set_weapon_family(weapons.active_family());
-                    }
+            if !self.pending_loot_updates.is_empty() {
+                for u in self.pending_loot_updates.drain(..) {
+                    renderer.update_placement_transform(queue, &u.key, u.world_matrix);
                 }
             }
         }
+        self.poll_and_sync_loadout_visuals(device, queue, scene_fmt);
         let lighting = apply_biome_atmosphere_to_lighting(self.lighting, self.biome_atmosphere);
-        let feel_offset = self.feel_offset;
-        let combat_viewmodel_pose = self.combat_viewmodel_pose;
+        let feel_offset = interp_feel_offset;
+        let mut combat_viewmodel_pose = self.combat_viewmodel_pose;
+        combat_viewmodel_pose.ads_blend = interp_ads_blend;
         let has_3d_viewmodel =
             self.arms.is_some() || self.weapons.as_ref().is_some_and(|w| w.slot_count() > 0);
 
@@ -6302,10 +8795,56 @@ impl Drawer for PlayDrawer {
                 self.static_pickup_catalog_handle = None;
             }
         }
+        if let Some(handle) = self.world_map_extras_handle.as_mut() {
+            if let Some(mut extras) = handle.try_take() {
+                if !extras.ambient_sounds.is_empty() {
+                    let sounds = std::mem::take(&mut extras.ambient_sounds);
+                    if let Some(audio) = self.audio.as_mut() {
+                        audio.set_ambient_sound_placements(sounds);
+                    } else {
+                        self.pending_ambient_sounds = Some(sounds);
+                    }
+                }
+                if let Some((verts, norms, indices)) = extras.claptrap_eye_mesh.take()
+                    && let Some(dyn_props) = self.dynamic_3d_props.as_mut()
+                {
+                    dyn_props.set_cooked_claptrap_eye_mesh(device, &verts, &norms, &indices);
+                }
+                // Re-filter against live container & story-actor positions now that gameplay
+                // snapshots have populated them (avoiding overlap with dynamic containers/NPCs).
+                let mut live_exclude_positions: Vec<[f32; 3]> = self
+                    .pending_loot_container_updates
+                    .iter()
+                    .map(|u| u.pos)
+                    .collect();
+                live_exclude_positions.extend(
+                    self.pending_story_actors
+                        .iter()
+                        .filter(|a| a.visible)
+                        .map(|a| a.feet_pos_uu),
+                );
+                filter_decoded_world_skeletal_props_against_positions(
+                    &mut extras.skeletal_props,
+                    &live_exclude_positions,
+                    24.0,
+                );
+                let scene_fmt = renderer.scene_color_format();
+                self.world_skeletal_props
+                    .ingest_loaded(device, queue, scene_fmt, renderer, extras);
+                self.world_map_extras_handle = None;
+            } else if !handle.is_pending() {
+                self.world_map_extras_handle = None;
+            }
+        }
         let prewarmed_startup = self
             .inventory_thumbs
             .as_ref()
             .and_then(|t| t.prewarmed_startup_package().cloned());
+        self.render_interp.sample_story_actors(
+            &self.pending_story_actors,
+            render_alpha,
+            &mut self.interp_story_actors_scratch,
+        );
         draw_world(
             device,
             queue,
@@ -6320,6 +8859,7 @@ impl Drawer for PlayDrawer {
             backdrop,
             hide_viewmodel,
             self.live_viewmodel_hfov_deg,
+            self.active_wake_elapsed,
             renderer,
             &mut self.bsp_renderer,
             &mut self.arms,
@@ -6331,11 +8871,16 @@ impl Drawer for PlayDrawer {
             &mut self.rerez_maya,
             &mut self.podium_maya,
             &mut self.story_actors,
-            &self.pending_story_actors,
+            &self.interp_story_actors_scratch,
             &mut self.loot_container_meshes,
             &self.pending_loot_container_updates,
             &mut self.world_pickups,
             &self.pending_loot_pickups_3d,
+            &mut self.world_skeletal_props,
+            &mut self.dynamic_3d_props,
+            &self.pending_thrown_rocks,
+            self.claptrap_eye_pickup_pose,
+            self.vfx_sim_time.as_secs_f32(),
             self.gear_builder.as_mut(),
             self.weapon_builder.as_mut(),
             prewarmed_startup.as_deref(),
@@ -6499,8 +9044,16 @@ impl Drawer for PlayDrawer {
                 if let Some(bridge) = self.action_bridge.as_ref() {
                     super::set_load_character_active(bridge, false);
                 }
-                bl2_pause_ready =
-                    ui.encode_pause(device, queue, encoder, target, size, pause_state)?;
+                bl2_pause_ready = ui.encode_pause_or_options(
+                    device,
+                    queue,
+                    encoder,
+                    target,
+                    size,
+                    pause_state,
+                    self.pause_options_open,
+                    self.pause_options_menu.as_ref(),
+                )?;
             } else if mission_turn_in_open {
                 // Real BL2 `UI_Mission.MissionInterface` modal already encoded above.
             } else if let Some(ref ft_state) = self.fast_travel_menu {
@@ -6563,7 +9116,10 @@ impl Drawer for PlayDrawer {
                         st.grenades = cur.min(max);
                         st.grenades_max = max;
                     }
-                    if self.weapons.as_ref().is_some_and(|w| w.slot_count() == 0) {
+                    st.level_up_count = self.level_up_count;
+                    // Decouple crosshair/ammo HUD from 3D weapon mesh readiness: authoritative
+                    // equipped state comes from `loadout_hud` / `pending_active_slot`, not GPU meshes.
+                    if self.loadout_hud.is_none() && self.pending_active_slot.is_none() {
                         st.weapon_out = false;
                     }
                     let boss_card_active = self.boss_intro_card.is_some();
@@ -6878,12 +9434,13 @@ impl Drawer for PlayDrawer {
                     {
                         wd3.push_minimap(size, mm);
                     }
-                    if !boss_card_active
+                    if !bl2_hud_ready
+                        && !boss_card_active
                         && let Some(ref hm) = self.hitmarker
                     {
                         wd3.push_hitmarker(size, hm);
                     }
-                    if !boss_card_active && !self.directional_damage.is_empty() {
+                    if !bl2_hud_ready && !boss_card_active && !self.directional_damage.is_empty() {
                         wd3.push_directional_damage(size, &self.directional_damage);
                     }
                     let suppress_fallback_xp =
@@ -7104,6 +9661,13 @@ impl crate::app::AdapterDrawer for PlayDrawer {
 
     fn configure_wgpu_context(&mut self, instance: wgpu::Instance, adapter: wgpu::Adapter) {
         PlayDrawer::configure_wgpu_context(self, instance, adapter);
+    }
+
+    fn desired_presentation_settings(&self) -> Option<(bool, Option<u32>)> {
+        if self.last_applied_options_rev == 0 {
+            return None;
+        }
+        Some((self.user_options.vsync, self.user_options.fps_cap.as_fps()))
     }
 }
 

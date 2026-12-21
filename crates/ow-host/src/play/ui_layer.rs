@@ -476,6 +476,7 @@ pub fn bl2_hud_state_from_sim_snapshot(snapshot: &Snapshot) -> Bl2HudState {
     state.mission_fanfare = snapshot.mission_fanfare.clone();
     state.hud_bootup = snapshot.hud_bootup;
     state.hud_booted = snapshot.hud_booted;
+    state.level_up_count = snapshot.level_up_count;
     if let Some(ref sub) = snapshot.dialog_subtitle {
         state.dialog_subtitle = Some((sub.speaker.clone(), sub.line.clone()));
         if sub.remaining_sec.is_finite() && sub.remaining_sec > 0.0 {
@@ -2278,6 +2279,9 @@ pub struct WindowedUiLayer {
     wgpu_adapter: Option<wgpu::Adapter>,
     target_format: Option<wgpu::TextureFormat>,
     titlecard_renderer: Option<TitleCardTextureRenderer>,
+    titlecard_prewarm_rx:
+        Option<mpsc::Receiver<Vec<crate::titlecard_textures::CookedBossTitleCardAssets>>>,
+    titlecard_prewarm_map: Option<String>,
     last_boss_card_used_cooked: bool,
     player: Option<RuffleMoviePlayer>,
     background_menus: Option<BackgroundMenuState>,
@@ -2353,6 +2357,9 @@ pub struct WindowedUiLayer {
     options_boot_failed: bool,
     cached_options_layer: Option<CachedLayerEntry>,
     options_last_size: (u32, u32),
+    options_swf_rx:
+        Option<mpsc::Receiver<Result<crate::pause_movie::OptionsMenuSwfBundle, String>>>,
+    prewarmed_options_bundle: Option<crate::pause_movie::OptionsMenuSwfBundle>,
     front_end_options_menu: Option<OptionsMenuState>,
     load_character_stage: Option<crate::load_character_movie::LoadCharacterMovieStage>,
     load_character_bundle: Option<crate::load_character_movie::LoadCharacterSwfBundle>,
@@ -2419,6 +2426,8 @@ impl WindowedUiLayer {
             wgpu_adapter: None,
             target_format: None,
             titlecard_renderer: None,
+            titlecard_prewarm_rx: None,
+            titlecard_prewarm_map: None,
             last_boss_card_used_cooked: false,
             player: None,
             background_menus: None,
@@ -2494,6 +2503,8 @@ impl WindowedUiLayer {
             options_boot_failed: false,
             cached_options_layer: None,
             options_last_size: DEFAULT_VIEWPORT_SIZE,
+            options_swf_rx: None,
+            prewarmed_options_bundle: None,
             front_end_options_menu: None,
             load_character_stage: None,
             load_character_bundle: None,
@@ -3666,6 +3677,7 @@ impl WindowedUiLayer {
     /// Strictly non-blocking poll draining any secondary menu bundles finished by the background
     /// worker threads and attaching them into their dormant slots (zero Ruffle boot cost).
     pub fn poll_background_menu_loads(&mut self) -> BackgroundMenuPollReport {
+        let _ = self.poll_background_options_prewarm();
         let mut report = BackgroundMenuPollReport::default();
         let mut completed: Vec<(BackgroundMenuKind, Result<BackgroundMenuPayload, String>)> =
             Vec::new();
@@ -5122,6 +5134,9 @@ impl WindowedUiLayer {
                 // keeping `p1.minimapEcho.echo` idle at Frame 1 with zero procedural portrait
                 // (live-confirmed `ORACLE-LIVE-1` `angel_vog.json` & `ref_angel_live.png`).
                 driver.set_use_screen_space_vog_overlay(true);
+                // Enable 30 fps (`1.25x`) rate-scaled `p1.init` `"health"` playback aligned with
+                // Act 2 end (`12.39 s` instead of `15.35 s` at 24 fps; Wave G1-3 / G2-2).
+                driver.set_use_scaled_health_bootup(true);
                 if let Some(ref cooked) = self.cooked_dir {
                     driver.set_reload_prompt_strings(HudReloadPromptStrings::load_from_game(cooked));
                 }
@@ -5151,6 +5166,8 @@ impl WindowedUiLayer {
                 }
             }
         }
+        // Kick off zero-hitch background `UI_Options.Options` SWF conversion after initial UI attach.
+        let _ = self.start_background_options_prewarm();
         Ok(())
     }
 
@@ -5631,6 +5648,9 @@ impl WindowedUiLayer {
             return Ok(None);
         }
         let _ = self.poll_background_menu_loads();
+        if let Some(queue) = self.queue.clone() {
+            let _ = self.poll_background_titlecard_prewarm(device, &queue);
+        }
         let inventory_open = inventory_ui.is_some();
         if inventory_open {
             self.ensure_status_tab_background_ready(self.status_tabs.active_tab());
@@ -6079,7 +6099,15 @@ impl WindowedUiLayer {
         let mut widget_init = false;
         let mut next_entries = Vec::with_capacity(active_handles.len());
         for &handle in &active_handles {
-            match player.advance(handle, advance_dt) {
+            let handle_advance_dt = if !inventory_open
+                && let Some(driver) = self.bl2_hud.as_ref()
+                && driver.movie() == handle
+            {
+                driver.effective_swf_advance_dt(advance_dt)
+            } else {
+                advance_dt
+            };
+            match player.advance(handle, handle_advance_dt) {
                 Ok(report) => {
                     step_callbacks = step_callbacks.saturating_add(report.callbacks.len() as u64);
                     widget_init |= report.post_widget_init_due;
@@ -6624,6 +6652,156 @@ impl WindowedUiLayer {
         Ok(self.cached_pause_layer.is_some())
     }
 
+    /// Starts a background thread to extract and convert `UI_Options.Options` SWF from
+    /// `Startup.upk` off the render thread so opening Pause -> Options or Front-End -> Options
+    /// never hitches the first frame (**UNVERIFIED** host optimization).
+    pub fn start_background_options_prewarm(&mut self) -> bool {
+        if self.options_movie.is_some()
+            || self.options_boot_failed
+            || self.prewarmed_options_bundle.is_some()
+            || self.options_swf_rx.is_some()
+        {
+            return false;
+        }
+        let Some(cooked_dir) = self.cooked_dir.clone() else {
+            return false;
+        };
+        let shared_assets = self.pause_virtual_assets.clone();
+        let (tx, rx) = mpsc::channel();
+        if std::thread::Builder::new()
+            .name("ow-options-swf-prewarm".to_string())
+            .spawn(move || {
+                let res = prepare_options_swf_bundle(&cooked_dir, shared_assets.as_ref());
+                let _ = tx.send(res);
+            })
+            .is_ok()
+        {
+            self.options_swf_rx = Some(rx);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Non-blockingly polls the background `UI_Options.Options` pre-warm worker. Returns `true`
+    /// when a pre-warmed [`crate::pause_movie::OptionsSwfBundle`] is ready in memory.
+    pub fn poll_background_options_prewarm(&mut self) -> bool {
+        if self.prewarmed_options_bundle.is_some() {
+            return true;
+        }
+        let Some(rx) = self.options_swf_rx.as_ref() else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(Ok(bundle)) => {
+                self.prewarmed_options_bundle = Some(bundle);
+                self.options_swf_rx = None;
+                true
+            }
+            Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => {
+                self.options_swf_rx = None;
+                false
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
+        }
+    }
+
+    /// True when a pre-warmed `UI_Options.Options` SWF bundle is cached in memory or mounted.
+    pub fn has_prewarmed_options_bundle(&self) -> bool {
+        self.prewarmed_options_bundle.is_some() || self.options_movie.is_some()
+    }
+
+    /// Spawns a background worker to decode cooked `Prop_TitleCard_02` boss title-card textures
+    /// for `map_name` off the render thread so the first boss title card triggers with zero
+    /// disk/decode hitch (**UNVERIFIED** host optimization).
+    pub fn start_background_titlecard_prewarm(&mut self, map_name: &str) -> bool {
+        let trimmed = map_name.trim();
+        if trimmed.is_empty()
+            || self.titlecard_prewarm_rx.is_some()
+            || self
+                .titlecard_prewarm_map
+                .as_deref()
+                .is_some_and(|prev| prev.eq_ignore_ascii_case(trimmed))
+        {
+            return false;
+        }
+        let Some(cooked_dir) = self.cooked_dir.clone() else {
+            return false;
+        };
+        let map_owned = trimmed.to_string();
+        let (tx, rx) = mpsc::channel();
+        if std::thread::Builder::new()
+            .name("ow-titlecard-prewarm".to_string())
+            .spawn(move || {
+                let cards: Vec<crate::titlecard_textures::CookedBossTitleCardAssets> =
+                    crate::titlecard_textures::load_titlecards_for_map(&cooked_dir, &map_owned)
+                        .into_values()
+                        .collect();
+                let _ = tx.send(cards);
+            })
+            .is_ok()
+        {
+            self.titlecard_prewarm_rx = Some(rx);
+            self.titlecard_prewarm_map = Some(trimmed.to_string());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Non-blockingly drains any completed background boss title-card texture decodes and uploads
+    /// them into [`TitleCardTextureRenderer`]. Returns the number of uploaded boss cards.
+    pub fn poll_background_titlecard_prewarm(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> usize {
+        let Some(rx) = self.titlecard_prewarm_rx.as_ref() else {
+            return 0;
+        };
+        let cards = match rx.try_recv() {
+            Ok(cards) => {
+                self.titlecard_prewarm_rx = None;
+                cards
+            }
+            Err(mpsc::TryRecvError::Empty) => return 0,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.titlecard_prewarm_rx = None;
+                return 0;
+            }
+        };
+        if cards.is_empty() {
+            return 0;
+        }
+        let Some(format) = self.target_format else {
+            return 0;
+        };
+        if self.titlecard_renderer.is_none() {
+            self.titlecard_renderer = Some(TitleCardTextureRenderer::new(
+                device,
+                queue,
+                format,
+                self.cooked_dir.clone(),
+            ));
+        }
+        let mut uploaded = 0usize;
+        if let Some(renderer) = self.titlecard_renderer.as_mut() {
+            if let Some(ref map_name) = self.titlecard_prewarm_map {
+                renderer.set_active_map(Some(map_name.clone()));
+            }
+            for card in cards {
+                renderer.upload_boss(device, queue, &card);
+                uploaded += 1;
+            }
+        }
+        uploaded
+    }
+
+    /// True while a background boss title-card pre-warm worker is in flight.
+    pub fn is_titlecard_prewarm_pending(&self) -> bool {
+        self.titlecard_prewarm_rx.is_some()
+    }
+
     /// Renders (or reuses cached) native Scaleform Pause Menu layer and composites it over
     /// `target` with split `4.0°` header / `15.0°` list [`Menu3dTilt`] perspective (Wave 2,
     /// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
@@ -6867,15 +7045,20 @@ impl WindowedUiLayer {
             if !self.ensure_wgpu_player(render_size) {
                 return Ok(false);
             }
-            let bundle = match prepare_options_swf_bundle(
-                &cooked_dir,
-                self.pause_virtual_assets.as_ref(),
-            ) {
-                Ok(b) => b,
-                Err(err) => {
-                    self.options_boot_failed = true;
-                    self.last_error = Some(err);
-                    return Ok(false);
+            let bundle = if let Some(prewarmed) = self
+                .poll_background_options_prewarm()
+                .then(|| self.prewarmed_options_bundle.take())
+                .flatten()
+            {
+                prewarmed
+            } else {
+                match prepare_options_swf_bundle(&cooked_dir, self.pause_virtual_assets.as_ref()) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        self.options_boot_failed = true;
+                        self.last_error = Some(err);
+                        return Ok(false);
+                    }
                 }
             };
             let Some(player) = self.player.as_mut() else {
@@ -7009,6 +7192,30 @@ impl WindowedUiLayer {
         let layer_ref = entry.bind_group_for(false);
         compositor.encode_cached_layers(encoder, target, &[layer_ref]);
         Ok(true)
+    }
+
+    /// Routes live Pause rendering to Borderlands 2's real cooked `UI_Options.Options` SWF when
+    /// `pause_options_open` is `true` and `pause_options_menu` is present (falling back cleanly to
+    /// `encode_pause` if the Options SWF cannot boot).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_pause_or_options(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        size: (u32, u32),
+        pause_state: &PauseMenuState,
+        pause_options_open: bool,
+        pause_options_menu: Option<&OptionsMenuState>,
+    ) -> Result<bool, String> {
+        if pause_options_open
+            && let Some(opts) = pause_options_menu
+            && self.encode_options(device, queue, encoder, target, size, opts)?
+        {
+            return Ok(true);
+        }
+        self.encode_pause(device, queue, encoder, target, size, pause_state)
     }
 
     /// Stores the live host [`wgpu::Instance`] and [`wgpu::Adapter`] so secondary Scaleform stages

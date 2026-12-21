@@ -1567,6 +1567,30 @@ impl AmbientVfxState {
         }
     }
 
+    /// Smoothly eases [`Self::outdoor_density`] toward `target_exposure` (`0.0` = fully sheltered
+    /// indoors, `1.0` = full outdoor exposure) over `dt_sec` with zero allocations so walking
+    /// indoors (e.g. Claptrap's Place) cleanly stops camera-local snowfall (**UNVERIFIED**).
+    pub fn update_weather_exposure(&mut self, dt_sec: f32, target_exposure: f32) {
+        if !target_exposure.is_finite() {
+            return;
+        }
+        let target = target_exposure.clamp(0.0, 1.0);
+        if !dt_sec.is_finite() || dt_sec <= 0.0 {
+            self.outdoor_density = target;
+            return;
+        }
+        let dt = dt_sec.min(0.25);
+        // Smooth ~0.22 s exponential ramp so doorway transitions feel natural without popping.
+        const WEATHER_EXPOSURE_TAU_SEC: f32 = 0.22;
+        let alpha = (dt / (WEATHER_EXPOSURE_TAU_SEC + dt)).clamp(0.0, 1.0);
+        let next = self.outdoor_density + (target - self.outdoor_density) * alpha;
+        self.outdoor_density = if (next - target).abs() <= 1e-3 {
+            target
+        } else {
+            next.clamp(0.0, 1.0)
+        };
+    }
+
     pub fn outdoor_density(&self) -> f32 {
         self.outdoor_density
     }
@@ -2075,7 +2099,7 @@ pub fn classify_emitter_template(template: &str) -> Option<AmbientEmitterKind> {
     let lower = template.to_ascii_lowercase();
 
     // Explicitly exclude one-shot explosions, gore, combat impacts, debris chunks, and scripted Sanctuary liftoff/skybox fire.
-    const EXCLUDED_TOKENS: [&str; 18] = [
+    const EXCLUDED_TOKENS: [&str; 22] = [
         "explosion",
         "blood",
         "gib",
@@ -2094,6 +2118,10 @@ pub fn classify_emitter_template(template: &str) -> Option<AmbientEmitterKind> {
         "shield_hit",
         "dirtkickup",
         "debris",
+        "flamethrower",
+        "muzzle_flame",
+        "projectile",
+        "fire_dot",
     ];
     if EXCLUDED_TOKENS.iter().any(|tok| lower.contains(tok)) {
         return None;
@@ -2142,6 +2170,8 @@ pub fn classify_emitter_template(template: &str) -> Option<AmbientEmitterKind> {
         return Some(AmbientEmitterKind::BlowingSnow);
     }
     if lower.contains("weathersystem_snow")
+        || lower.contains("weathersystem_blizzard")
+        || lower.contains("blizzard")
         || lower.contains("part_snow_slow")
         || lower.contains("part_snow_cover")
         || lower.contains("part_icep_snow")
@@ -2161,10 +2191,16 @@ pub fn classify_emitter_template(template: &str) -> Option<AmbientEmitterKind> {
         || lower.contains("firebarrel")
         || lower.contains("part_fire_body_eyes")
         || lower.contains("fire_body")
+        || lower.contains("fire_small")
         || lower.contains("fire_medium")
         || lower.contains("fire_large")
+        || lower.contains("part_fire")
         || lower.contains("campfire")
         || lower.contains("torch_fire")
+        || lower.contains("torch")
+        || lower.contains("fireplace")
+        || lower.contains("hearth")
+        || lower.contains("flame")
         || lower.contains("burning")
     {
         return Some(AmbientEmitterKind::FireFlame);
