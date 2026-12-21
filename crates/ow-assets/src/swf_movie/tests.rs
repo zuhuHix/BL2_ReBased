@@ -445,6 +445,7 @@ fn import_url_normalization_and_font_only_inlining() {
 
 #[test]
 fn localization_loads_utf16_latin1_patched_overrides_and_rewrites_edit_text_and_actions() {
+    let _guard = lock_swf_cache_for_test();
     let dir = std::env::temp_dir().join(format!("ow-swf-loc-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -534,6 +535,7 @@ fn localization_loads_utf16_latin1_patched_overrides_and_rewrites_edit_text_and_
 
 #[test]
 fn extract_swf_movie_decodes_synthetic_package_and_sibling_texture() {
+    let _guard = lock_swf_cache_for_test();
     let mut b = PackageBuilder::new_empty();
     b.names(["None"]);
     let pkg_cls = b.add_import("Core", "Class", 0, "Package");
@@ -976,6 +978,7 @@ fn status_menu_bundle_resolve_asset_handles_relative_backslash_and_case() {
 #[test]
 #[ignore = "needs installed Borderlands 2 packages (C:\\Program Files (x86)\\Steam\\steamapps\\common\\Borderlands 2 or OPENWILLOW_BL2)"]
 fn installed_bl2_convert_hud_bundle_converts_all_five_movies() {
+    let _guard = lock_swf_cache_for_test();
     let install_root = std::env::var_os("OPENWILLOW_BL2")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2"));
@@ -1077,6 +1080,7 @@ fn installed_bl2_convert_hud_bundle_converts_all_five_movies() {
 #[test]
 #[ignore = "needs installed Borderlands 2 packages (OW_BL2_ROOT, OPENWILLOW_BL2, or C:\\Program Files (x86)\\Steam\\steamapps\\common\\Borderlands 2)"]
 fn convert_status_menu_bundle_real_install() {
+    let _guard = lock_swf_cache_for_test();
     let install_root = std::env::var_os("OW_BL2_ROOT")
         .or_else(|| std::env::var_os("OPENWILLOW_BL2"))
         .map(PathBuf::from)
@@ -1302,13 +1306,9 @@ fn build_synthetic_single_texture_swf_pkg(
     (pkg, movie_export)
 }
 
-static SWF_CACHE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 #[test]
 fn repeated_extraction_and_conversion_hit_cache_and_stay_byte_identical_across_distinct_packages() {
-    let _guard = SWF_CACHE_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _guard = lock_swf_cache_for_test();
     clear_swf_extraction_cache();
 
     let (pkg_a, movie_a) = build_synthetic_single_texture_swf_pkg("SameName", [10, 20, 30, 255], 9);
@@ -1398,9 +1398,7 @@ fn bounded_cache_eviction_caps_entries_and_bytes_and_concurrent_lookups_coalesce
     assert!(local_cache.get(&99).is_none());
 
     // Concurrent extraction & conversion across 6 threads returns identical bytes and caches once.
-    let _guard = SWF_CACHE_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _guard = lock_swf_cache_for_test();
     clear_swf_extraction_cache();
     let (pkg, movie_idx) = build_synthetic_single_texture_swf_pkg("ConcurrentPkg", [9, 88, 177, 200], 9);
     let pkg_ref = &pkg;
@@ -1551,6 +1549,7 @@ fn multi_image_parallel_conversion_is_bit_identical_to_sequential() {
 
 #[test]
 fn parallel_multi_texture_package_decode_is_bit_identical_to_sequential() {
+    let _guard = lock_swf_cache_for_test();
     let mut b = PackageBuilder::new_empty();
     b.names(["None"]);
     let pkg_cls = b.add_import("Core", "Class", 0, "Package");
@@ -1659,9 +1658,7 @@ fn parallel_multi_texture_package_decode_is_bit_identical_to_sequential() {
 
 #[test]
 fn strict_bounds_and_corruption_checks_preserved_in_parallel_and_cached_paths() {
-    let _guard = SWF_CACHE_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _guard = lock_swf_cache_for_test();
     clear_swf_extraction_cache();
     let empty_tex = BTreeMap::new();
     let opts = ConvertOptions {
