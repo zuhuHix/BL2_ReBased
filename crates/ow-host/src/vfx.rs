@@ -20,11 +20,12 @@
 //! mesh/shader are clean-room host visual approximations; Borderlands 2's Cascade particle systems, DecalMaterials,
 //! and shaders are not read here (AGENTS.md rule 7).
 
-use ow_core::num::{cos_f64, sin_f64, sqrt_f64};
+use ow_core::num::{atan2_f64, cos_f64, sin_f64, sqrt_f64};
 use wgpu::util::DeviceExt;
 
 use crate::ambient_vfx::{
-    AmbientQuad, AmbientQuadShape, AmbientVfxState, CameraViewFilter, MAX_AMBIENT_QUADS,
+    AmbientQuad, AmbientQuadShape, AmbientVfxState, CameraViewFilter, CookedGlacialWeatherTextures,
+    CookedWeatherTexture, MAX_AMBIENT_QUADS, MAX_SCREEN_SNOW_SPLATS, ScreenSnowSplat,
 };
 use crate::frame::Mat4;
 use crate::loot::LootBeamVisual;
@@ -417,6 +418,149 @@ const PART_CORE_SPHERE: f32 = 0.0;
 const PART_RING_A: f32 = 1.0;
 const PART_RING_B: f32 = 2.0;
 const PART_OUTER_BUBBLE: f32 = 3.0;
+
+const WEATHER_SUBUV_SHADER: &str = r#"
+struct Globals {
+    view_proj: mat4x4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> globals: Globals;
+
+@group(1) @binding(0) var snow_flakes_tex: texture_2d<f32>;
+@group(1) @binding(1) var snow_panner_tex: texture_2d<f32>;
+@group(1) @binding(2) var snow_screen_tex: texture_2d<f32>;
+@group(1) @binding(3) var snow_dissipate_tex: texture_2d<f32>;
+@group(1) @binding(4) var weather_sampler: sampler;
+
+struct VertexIn {
+    @location(0) position: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) color: vec4<f32>,
+    // x: 0.0 = 4x4 Snow_Flakes_Dif, 1.0 = 8x4 Snow_Panner_Dif (linear blend),
+    //    2.0 = 4x4 Snow_FlakesScreen_Dif + Snow_Dissipate_Mask, 3.0 = analytic screen snow splat fallback
+    // y: SubUV frame (for x=0/1) or tile_idx + melt * 0.98 (for x=2/3)
+    @location(3) style: vec2<f32>,
+};
+
+struct VertexOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
+    @location(2) style: vec2<f32>,
+};
+
+@vertex
+fn vs_world(v: VertexIn) -> VertexOut {
+    var out: VertexOut;
+    out.clip = globals.view_proj * vec4<f32>(v.position, 1.0);
+    out.uv = v.uv;
+    out.color = v.color;
+    out.style = v.style;
+    return out;
+}
+
+@vertex
+fn vs_screen(v: VertexIn) -> VertexOut {
+    var out: VertexOut;
+    out.clip = vec4<f32>(v.position.x, v.position.y, 0.0, 1.0);
+    out.uv = v.uv;
+    out.color = v.color;
+    out.style = v.style;
+    return out;
+}
+
+fn subuv_coords(local_uv: vec2<f32>, frame_idx: u32, cols: u32, rows: u32) -> vec2<f32> {
+    let total = cols * rows;
+    let idx = frame_idx % total;
+    let col = f32(idx % cols);
+    let row = f32(idx / cols);
+    // Inset slightly inside each atlas cell so bilinear filtering never bleeds neighboring tiles.
+    let pad = 0.025;
+    let u01 = clamp(local_uv * 0.5 + vec2<f32>(0.5, 0.5), vec2<f32>(pad), vec2<f32>(1.0 - pad));
+    return vec2<f32>((col + u01.x) / f32(cols), (row + u01.y) / f32(rows));
+}
+
+@fragment
+fn fs_weather(in: VertexOut) -> @location(0) vec4<f32> {
+    let mode = in.style.x;
+    let uv = in.uv;
+    let r = length(uv);
+    let edge_feather = 1.0 - smoothstep(0.72, 1.0, r);
+
+    if (mode < 0.5) {
+        // 4x4 Snow_Flakes_Dif random SubUV tile (PF_DXT1 luminance-masked sprite).
+        let tile = u32(max(floor(in.style.y), 0.0)) % 16u;
+        let tex_uv = subuv_coords(uv, tile, 4u, 4u);
+        let sample_rgb = textureSample(snow_flakes_tex, weather_sampler, tex_uv).rgb;
+        let luma = max(sample_rgb.r, max(sample_rgb.g, sample_rgb.b));
+        let mask = smoothstep(0.06, 0.55, luma) * edge_feather;
+        let out_alpha = clamp(mask * in.color.a, 0.0, 1.0);
+        if (out_alpha <= 0.004) {
+            discard;
+        }
+        let rgb = in.color.rgb * mix(vec3<f32>(0.82), vec3<f32>(1.08), luma);
+        return vec4<f32>(rgb, out_alpha);
+    } else {
+        // 8x4 Snow_Panner_Dif linear-blended SubUV blowing snow gust (PSUVIM_Linear_Blend).
+        let f_wrap = in.style.y - 32.0 * floor(in.style.y / 32.0);
+        let f0 = u32(max(floor(f_wrap), 0.0)) % 32u;
+        let f1 = (f0 + 1u) % 32u;
+        let frac = fract(max(f_wrap, 0.0));
+        let uv0 = subuv_coords(uv, f0, 8u, 4u);
+        let uv1 = subuv_coords(uv, f1, 8u, 4u);
+        let s0 = textureSample(snow_panner_tex, weather_sampler, uv0).rgb;
+        let s1 = textureSample(snow_panner_tex, weather_sampler, uv1).rgb;
+        let blended = mix(s0, s1, frac);
+        let luma = max(blended.r, max(blended.g, blended.b));
+        let mask = smoothstep(0.05, 0.62, luma) * edge_feather;
+        let out_alpha = clamp(mask * in.color.a, 0.0, 1.0);
+        if (out_alpha <= 0.004) {
+            discard;
+        }
+        let rgb = in.color.rgb * mix(vec3<f32>(0.85), vec3<f32>(1.06), luma);
+        return vec4<f32>(rgb, out_alpha);
+    }
+}
+
+@fragment
+fn fs_screen_splat(in: VertexOut) -> @location(0) vec4<f32> {
+    let uv = in.uv;
+    let r = length(uv);
+    if (r >= 1.0) {
+        discard;
+    }
+    let tile = u32(max(floor(in.style.y), 0.0)) % 16u;
+    let melt = clamp(fract(max(in.style.y, 0.0)) / 0.98, 0.0, 1.0);
+    let edge_feather = 1.0 - smoothstep(0.68, 0.98, r);
+
+    if (in.style.x < 2.5) {
+        // Cooked 4x4 Snow_FlakesScreen_Dif eroded smoothly by Snow_Dissipate_Mask.
+        let splat_uv = subuv_coords(uv, tile, 4u, 4u);
+        let mask_uv = clamp(uv * 0.5 + vec2<f32>(0.5, 0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+        let splat_rgb = textureSample(snow_screen_tex, weather_sampler, splat_uv).rgb;
+        let diss_rgb = textureSample(snow_dissipate_tex, weather_sampler, mask_uv).rgb;
+        let splat_luma = max(splat_rgb.r, max(splat_rgb.g, splat_rgb.b));
+        let diss_luma = max(diss_rgb.r, max(diss_rgb.g, diss_rgb.b));
+        let erode = smoothstep(melt - 0.14, melt + 0.18, diss_luma);
+        let mask = smoothstep(0.08, 0.58, splat_luma) * erode * edge_feather;
+        let out_alpha = clamp(mask * in.color.a, 0.0, 0.38);
+        if (out_alpha <= 0.004) {
+            discard;
+        }
+        return vec4<f32>(in.color.rgb, out_alpha);
+    } else {
+        // Analytic lens-edge frost crystal fallback when cooked weather textures are absent.
+        let ang = select(0.0, atan2(uv.y, uv.x), r > 1e-5);
+        let crystal = 0.80 + 0.20 * cos(ang * 6.0 + f32(tile));
+        let core = (1.0 - smoothstep(0.18, 0.72, r / crystal)) * (1.0 - melt * 0.92);
+        let out_alpha = clamp(core * edge_feather * in.color.a, 0.0, 0.34);
+        if (out_alpha <= 0.004) {
+            discard;
+        }
+        return vec4<f32>(in.color.rgb, out_alpha);
+    }
+}
+"#;
 
 const QUAD_SHADER: &str = r#"
 struct Globals {
@@ -5607,6 +5751,99 @@ fn push_billboard(
     *quads += 1;
 }
 
+/// Emits a camera-facing billboard with optional `PSA_Velocity` velocity-vector alignment and
+/// anisotropic stretch (`stretch > 1.02` elongates the sprite along the screen-projected velocity
+/// direction so snow streaks naturally when sprinting or turning into the blizzard).
+#[allow(clippy::too_many_arguments)]
+fn push_billboard_psa_velocity(
+    out: &mut Vec<u8>,
+    quads: &mut usize,
+    center: [f32; 3],
+    half_size: f32,
+    right: [f64; 3],
+    up: [f64; 3],
+    roll_rad: f32,
+    velocity: [f32; 3],
+    stretch: f32,
+    color: [f32; 4],
+    style: [f32; 2],
+) {
+    if *quads >= MAX_VFX_QUADS
+        || !half_size.is_finite()
+        || half_size <= 0.0
+        || !roll_rad.is_finite()
+        || !style[0].is_finite()
+        || !style[1].is_finite()
+    {
+        return;
+    }
+    let eff_stretch = if stretch.is_finite() {
+        stretch.clamp(1.0, 3.5)
+    } else {
+        1.0
+    };
+    if eff_stretch <= 1.02 {
+        push_billboard(out, quads, center, half_size, right, up, roll_rad, color, style);
+        return;
+    }
+    let Some(color) = sanitize_glow_color(color) else {
+        return;
+    };
+    let eff_roll = if velocity.iter().all(|v| v.is_finite()) {
+        let vx = f64::from(velocity[0]) * right[0]
+            + f64::from(velocity[1]) * right[1]
+            + f64::from(velocity[2]) * right[2];
+        let vy = f64::from(velocity[0]) * up[0]
+            + f64::from(velocity[1]) * up[1]
+            + f64::from(velocity[2]) * up[2];
+        if vx * vx + vy * vy > 1.0 {
+            atan2_f64(vy, vx)
+        } else {
+            f64::from(roll_rad)
+        }
+    } else {
+        f64::from(roll_rad)
+    };
+    let (sr, cr) = (sin_f64(eff_roll), cos_f64(eff_roll));
+    let half_len = f64::from(half_size) * f64::from(eff_stretch);
+    let half_wid = f64::from(half_size);
+    let r = [
+        (right[0] * cr + up[0] * sr) * half_len,
+        (right[1] * cr + up[1] * sr) * half_len,
+        (right[2] * cr + up[2] * sr) * half_len,
+    ];
+    let u = [
+        (-right[0] * sr + up[0] * cr) * half_wid,
+        (-right[1] * sr + up[1] * cr) * half_wid,
+        (-right[2] * sr + up[2] * cr) * half_wid,
+    ];
+    let c = [
+        f64::from(center[0]),
+        f64::from(center[1]),
+        f64::from(center[2]),
+    ];
+    let corner = |sx: f64, sy: f64| -> [f32; 3] {
+        [
+            (c[0] + r[0] * sx + u[0] * sy) as f32,
+            (c[1] + r[1] * sx + u[1] * sy) as f32,
+            (c[2] + r[2] * sx + u[2] * sy) as f32,
+        ]
+    };
+    let corners = [
+        (corner(-1.0, -1.0), [-1.0, -1.0]),
+        (corner(1.0, -1.0), [1.0, -1.0]),
+        (corner(1.0, 1.0), [1.0, 1.0]),
+        (corner(-1.0, 1.0), [-1.0, 1.0]),
+    ];
+    if corners.iter().any(|(p, _)| !is_finite_3(*p)) {
+        return;
+    }
+    for (p, uv) in corners {
+        push_vertex(out, p, uv, color, style);
+    }
+    *quads += 1;
+}
+
 /// Minimum distance ahead of the camera (uu) used to clamp tracer tails that start behind or
 /// inside the near clip plane (`camera::NEAR = 10.0 uu`) so newly fired projectiles never wrap
 /// behind `clip.w <= 0` (**UNVERIFIED** host visibility guard).
@@ -6491,7 +6728,7 @@ pub fn build_ambient_vfx_vertices_into(
             {
                 continue;
             }
-            push_billboard(
+            push_billboard_psa_velocity(
                 out,
                 &mut count,
                 q.position,
@@ -6499,6 +6736,8 @@ pub fn build_ambient_vfx_vertices_into(
                 right,
                 up,
                 q.roll_rad,
+                q.velocity,
+                q.stretch,
                 q.color,
                 [shape_id(q.shape), q.phase],
             );
@@ -6537,6 +6776,340 @@ pub fn build_ambient_vfx_vertices(
         &mut add_bytes,
     )?;
     Ok((alpha_bytes, alpha_quads, add_bytes, add_quads))
+}
+
+/// Builds screen-space NDC vertex bytes for active `Part_Snow_Screen` camera-lens melting snow
+/// splats into `out` (strictly capped at [`MAX_SCREEN_SNOW_SPLATS`]).
+pub fn build_screen_splat_vertices_into(
+    splats: &[ScreenSnowSplat],
+    textured: bool,
+    out: &mut Vec<u8>,
+) -> usize {
+    out.clear();
+    let mode = if textured { 2.0_f32 } else { 3.0_f32 };
+    let mut count = 0usize;
+    for s in splats.iter().take(MAX_SCREEN_SNOW_SPLATS) {
+        if !s.ndc_pos.iter().all(|v| v.is_finite())
+            || !s.half_extent_ndc.iter().all(|v| v.is_finite() && *v > 0.0)
+            || !s.roll_rad.is_finite()
+            || !s.alpha.is_finite()
+            || s.alpha <= 0.004
+        {
+            continue;
+        }
+        let (sr, cr) = (sin_f64(f64::from(s.roll_rad)), cos_f64(f64::from(s.roll_rad)));
+        let cx = f64::from(s.ndc_pos[0]);
+        let cy = f64::from(s.ndc_pos[1]);
+        let hx = f64::from(s.half_extent_ndc[0]);
+        let hy = f64::from(s.half_extent_ndc[1]);
+        let color = [0.84_f32, 0.91, 0.98, s.alpha.clamp(0.0, 0.36)];
+        let packed_style_y = f32::from(s.subuv_tile % 16) + s.melt.clamp(0.0, 1.0) * 0.98;
+        let style = [mode, packed_style_y];
+        let corners = [(-1.0_f64, -1.0_f64), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
+        for (u, v) in corners {
+            let rx = (u * cr - v * sr) * hx;
+            let ry = (u * sr + v * cr) * hy;
+            push_vertex(
+                out,
+                [(cx + rx) as f32, (cy + ry) as f32, 0.0],
+                [u as f32, v as f32],
+                color,
+                style,
+            );
+        }
+        count += 1;
+    }
+    count
+}
+
+/// Convenience helper returning packed screen-space vertex bytes and quad count for active
+/// `Part_Snow_Screen` camera-lens melting snow splats.
+pub fn build_screen_splat_vertices(ambient: &AmbientVfxState, textured: bool) -> (Vec<u8>, usize) {
+    let splats = ambient.collect_screen_snow_splats();
+    let mut bytes = Vec::with_capacity(splats.len() * 4 * VFX_VERTEX_BYTES);
+    let count = build_screen_splat_vertices_into(&splats, textured, &mut bytes);
+    (bytes, count)
+}
+
+/// Splits `ambient` alpha quads into non-weather procedural quads (`alpha_out`) and cooked SubUV
+/// weather sprite quads (`weather_out`, sampling 4×4 `Snow_Flakes_Dif` and 8×4 `Snow_Panner_Dif`
+/// with `PSA_Velocity` stretching), returning `(analytic_alpha_quads, weather_subuv_quads, add_quads)`.
+#[allow(clippy::too_many_arguments)]
+fn build_ambient_vfx_vertices_with_weather_into(
+    camera_pos: [f32; 3],
+    camera_right: [f32; 3],
+    camera_up: [f32; 3],
+    ambient: &AmbientVfxState,
+    use_cooked_weather_subuv: bool,
+    alpha_quads_scratch: &mut Vec<AmbientQuad>,
+    add_quads_scratch: &mut Vec<AmbientQuad>,
+    alpha_out: &mut Vec<u8>,
+    weather_out: &mut Vec<u8>,
+    add_out: &mut Vec<u8>,
+) -> Result<(usize, usize, usize), String> {
+    weather_out.clear();
+    if !use_cooked_weather_subuv {
+        let (a, add) = build_ambient_vfx_vertices_into(
+            camera_pos,
+            camera_right,
+            camera_up,
+            ambient,
+            alpha_quads_scratch,
+            add_quads_scratch,
+            alpha_out,
+            add_out,
+        )?;
+        return Ok((a, 0, add));
+    }
+
+    alpha_out.clear();
+    add_out.clear();
+    if !is_finite_3(camera_pos) || !is_finite_3(camera_right) || !is_finite_3(camera_up) {
+        return Err("ambient VFX camera vectors must be finite".into());
+    }
+    let right = normalize_f64([
+        f64::from(camera_right[0]),
+        f64::from(camera_right[1]),
+        f64::from(camera_right[2]),
+    ])
+    .ok_or_else(|| "ambient VFX camera_right must be non-zero".to_string())?;
+    let up = normalize_f64([
+        f64::from(camera_up[0]),
+        f64::from(camera_up[1]),
+        f64::from(camera_up[2]),
+    ])
+    .ok_or_else(|| "ambient VFX camera_up must be non-zero".to_string())?;
+
+    if ambient.is_empty() {
+        return Ok((0, 0, 0));
+    }
+
+    let view = CameraViewFilter::from_camera_basis(camera_pos, camera_right, camera_up)
+        .with_ads_blend(ambient.ads_blend());
+    ambient.collect_quads_for_view_into(&view, alpha_quads_scratch, add_quads_scratch);
+
+    let shape_id = |s: AmbientQuadShape| -> f32 {
+        match s {
+            AmbientQuadShape::SmokeWisp => SHAPE_SMOKE_WISP,
+            AmbientQuadShape::Spark => SHAPE_SPARK,
+            AmbientQuadShape::DustMote => SHAPE_DUST_MOTE,
+            AmbientQuadShape::HoloWisp => SHAPE_HOLO_WISP,
+            AmbientQuadShape::Snowflake => SHAPE_SNOWFLAKE,
+            AmbientQuadShape::SnowGust => SHAPE_SNOW_GUST,
+            AmbientQuadShape::FlameWisp => SHAPE_FLAME_WISP,
+            AmbientQuadShape::Drip => SHAPE_DRIP,
+        }
+    };
+
+    let mut analytic_alpha = 0usize;
+    let mut weather_subuv = 0usize;
+    for q in alpha_quads_scratch.iter().take(MAX_AMBIENT_QUADS) {
+        if !q.color.iter().all(|v| v.is_finite())
+            || q.color[0] < 0.0
+            || q.color[1] < 0.0
+            || q.color[2] < 0.0
+            || q.color[3] <= 0.002
+            || q.color[0].max(q.color[1]).max(q.color[2]) <= 0.005
+        {
+            continue;
+        }
+        match q.shape {
+            AmbientQuadShape::Snowflake => {
+                push_billboard_psa_velocity(
+                    weather_out,
+                    &mut weather_subuv,
+                    q.position,
+                    q.half_size,
+                    right,
+                    up,
+                    q.roll_rad,
+                    q.velocity,
+                    q.stretch,
+                    q.color,
+                    [0.0, q.subuv_frame],
+                );
+            }
+            AmbientQuadShape::SnowGust => {
+                push_billboard_psa_velocity(
+                    weather_out,
+                    &mut weather_subuv,
+                    q.position,
+                    q.half_size,
+                    right,
+                    up,
+                    q.roll_rad,
+                    q.velocity,
+                    q.stretch,
+                    q.color,
+                    [1.0, q.subuv_frame],
+                );
+            }
+            other => {
+                push_billboard_psa_velocity(
+                    alpha_out,
+                    &mut analytic_alpha,
+                    q.position,
+                    q.half_size,
+                    right,
+                    up,
+                    q.roll_rad,
+                    q.velocity,
+                    q.stretch,
+                    q.color,
+                    [shape_id(other), q.phase],
+                );
+            }
+        }
+    }
+
+    let add_cap = MAX_AMBIENT_QUADS.saturating_sub(analytic_alpha + weather_subuv);
+    let mut add_count = 0usize;
+    for q in add_quads_scratch.iter().take(add_cap) {
+        if !q.color.iter().all(|v| v.is_finite())
+            || q.color[0] < 0.0
+            || q.color[1] < 0.0
+            || q.color[2] < 0.0
+            || q.color[3] <= 0.002
+            || q.color[0].max(q.color[1]).max(q.color[2]) <= 0.005
+        {
+            continue;
+        }
+        push_billboard_psa_velocity(
+            add_out,
+            &mut add_count,
+            q.position,
+            q.half_size,
+            right,
+            up,
+            q.roll_rad,
+            q.velocity,
+            q.stretch,
+            q.color,
+            [shape_id(q.shape), q.phase],
+        );
+    }
+
+    Ok((analytic_alpha, weather_subuv, add_count))
+}
+
+fn create_rgba_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    format: wgpu::TextureFormat,
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let size = wgpu::Extent3d {
+        width,
+        height,
+        depth_or_array_layers: 1,
+    };
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(width.saturating_mul(4)),
+            rows_per_image: Some(height),
+        },
+        size,
+    );
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    (tex, view)
+}
+
+fn create_fallback_weather_texture(
+    device: &wgpu::Device,
+    label: &str,
+    format: wgpu::TextureFormat,
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    (tex, view)
+}
+
+fn build_weather_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    flakes_view: &wgpu::TextureView,
+    panner_view: &wgpu::TextureView,
+    screen_view: &wgpu::TextureView,
+    dissipate_view: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("vfx weather subuv textures"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(flakes_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(panner_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(screen_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(dissipate_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    })
+}
+
+fn upload_weather_tex_or_fallback(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    opt: Option<&CookedWeatherTexture>,
+    format: wgpu::TextureFormat,
+) -> (wgpu::Texture, wgpu::TextureView, bool) {
+    if let Some(tex) = opt
+        && tex.is_valid()
+    {
+        let (t, v) = create_rgba_texture(device, queue, label, tex.width, tex.height, &tex.rgba, format);
+        return (t, v, true);
+    }
+    let (t, v) = create_rgba_texture(device, queue, label, 1, 1, &[255, 255, 255, 255], format);
+    (t, v, false)
 }
 
 fn encode_quad_globals_bytes(view_proj: &Mat4) -> [u8; GLOBALS_BYTES as usize] {
@@ -6718,6 +7291,22 @@ pub struct VfxRenderer {
     active_ambient_alpha_index_count: u32,
     active_ambient_add_index_count: u32,
 
+    weather_world_pipeline: wgpu::RenderPipeline,
+    weather_screen_pipeline: wgpu::RenderPipeline,
+    weather_tex_layout: wgpu::BindGroupLayout,
+    weather_sampler: wgpu::Sampler,
+    weather_tex_group: wgpu::BindGroup,
+    _weather_flakes_tex: wgpu::Texture,
+    _weather_panner_tex: wgpu::Texture,
+    _weather_screen_tex: wgpu::Texture,
+    _weather_dissipate_tex: wgpu::Texture,
+    has_cooked_weather_textures: bool,
+    has_cooked_screen_textures: bool,
+    weather_alpha_vertex_buffer: wgpu::Buffer,
+    active_weather_alpha_index_count: u32,
+    screen_splat_vertex_buffer: wgpu::Buffer,
+    active_screen_splat_index_count: u32,
+
     phaselock_pipeline: wgpu::RenderPipeline,
     phaselock_uniform: wgpu::Buffer,
     phaselock_group: wgpu::BindGroup,
@@ -6733,6 +7322,9 @@ pub struct VfxRenderer {
     decal_scratch: Vec<u8>,
     ambient_alpha_scratch: Vec<u8>,
     ambient_add_scratch: Vec<u8>,
+    weather_alpha_scratch: Vec<u8>,
+    screen_splat_scratch: Vec<u8>,
+    screen_splats_list: Vec<ScreenSnowSplat>,
     ambient_alpha_quads: Vec<AmbientQuad>,
     ambient_add_quads: Vec<AmbientQuad>,
 }
@@ -6941,6 +7533,211 @@ impl VfxRenderer {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let weather_alpha_vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("vfx weather subuv quad vertices"),
+            size: ambient_buf_bytes,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let screen_splat_vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("vfx screen snow splat vertices"),
+            size: (MAX_SCREEN_SNOW_SPLATS * 4 * VFX_VERTEX_BYTES) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let weather_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("vfx weather subuv shader"),
+            source: wgpu::ShaderSource::Wgsl(WEATHER_SUBUV_SHADER.into()),
+        });
+        let weather_tex_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("vfx weather subuv textures"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 4,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
+        let weather_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("vfx weather subuv sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+        let (weather_flakes_tex, weather_flakes_view) = create_fallback_weather_texture(
+            device,
+            "vfx snow_flakes fallback",
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        );
+        let (weather_panner_tex, weather_panner_view) = create_fallback_weather_texture(
+            device,
+            "vfx snow_panner fallback",
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        );
+        let (weather_screen_tex, weather_screen_view) = create_fallback_weather_texture(
+            device,
+            "vfx snow_screen fallback",
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        );
+        let (weather_dissipate_tex, weather_dissipate_view) = create_fallback_weather_texture(
+            device,
+            "vfx snow_dissipate fallback",
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+        let weather_tex_group = build_weather_bind_group(
+            device,
+            &weather_tex_layout,
+            &weather_flakes_view,
+            &weather_panner_view,
+            &weather_screen_view,
+            &weather_dissipate_view,
+            &weather_sampler,
+        );
+        let weather_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("vfx weather subuv pipeline"),
+                bind_group_layouts: &[Some(&quad_globals_layout), Some(&weather_tex_layout)],
+                immediate_size: 0,
+            });
+        let weather_world_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("vfx weather subuv world pipeline"),
+                layout: Some(&weather_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &weather_shader,
+                    entry_point: Some("vs_world"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: VFX_VERTEX_BYTES as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &wgpu::vertex_attr_array![
+                            0 => Float32x3,
+                            1 => Float32x2,
+                            2 => Float32x4,
+                            3 => Float32x2
+                        ],
+                    })],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: FRONT_FACE,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::Greater),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &weather_shader,
+                    entry_point: Some("fs_weather"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(alpha_blend),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            });
+        let weather_screen_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("vfx weather screen splat pipeline"),
+                layout: Some(&weather_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &weather_shader,
+                    entry_point: Some("vs_screen"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: VFX_VERTEX_BYTES as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &wgpu::vertex_attr_array![
+                            0 => Float32x3,
+                            1 => Float32x2,
+                            2 => Float32x4,
+                            3 => Float32x2
+                        ],
+                    })],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: FRONT_FACE,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::Always),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &weather_shader,
+                    entry_point: Some("fs_screen_splat"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(alpha_blend),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            });
 
         let mut quad_indices = Vec::with_capacity(MAX_VFX_INDICES * 4);
         for q in 0..MAX_VFX_QUADS as u32 {
@@ -7077,6 +7874,21 @@ impl VfxRenderer {
             ambient_add_vertex_buffer,
             active_ambient_alpha_index_count: 0,
             active_ambient_add_index_count: 0,
+            weather_world_pipeline,
+            weather_screen_pipeline,
+            weather_tex_layout,
+            weather_sampler,
+            weather_tex_group,
+            _weather_flakes_tex: weather_flakes_tex,
+            _weather_panner_tex: weather_panner_tex,
+            _weather_screen_tex: weather_screen_tex,
+            _weather_dissipate_tex: weather_dissipate_tex,
+            has_cooked_weather_textures: false,
+            has_cooked_screen_textures: false,
+            weather_alpha_vertex_buffer,
+            active_weather_alpha_index_count: 0,
+            screen_splat_vertex_buffer,
+            active_screen_splat_index_count: 0,
             phaselock_pipeline,
             phaselock_uniform,
             phaselock_group,
@@ -7090,9 +7902,93 @@ impl VfxRenderer {
             decal_scratch: Vec::with_capacity(MAX_IMPACT_DECALS * 4 * VFX_VERTEX_BYTES),
             ambient_alpha_scratch: Vec::with_capacity(MAX_AMBIENT_QUADS * 4 * VFX_VERTEX_BYTES),
             ambient_add_scratch: Vec::with_capacity(MAX_AMBIENT_QUADS * 4 * VFX_VERTEX_BYTES),
+            weather_alpha_scratch: Vec::with_capacity(MAX_AMBIENT_QUADS * 4 * VFX_VERTEX_BYTES),
+            screen_splat_scratch: Vec::with_capacity(MAX_SCREEN_SNOW_SPLATS * 4 * VFX_VERTEX_BYTES),
+            screen_splats_list: Vec::with_capacity(MAX_SCREEN_SNOW_SPLATS),
             ambient_alpha_quads: Vec::with_capacity(MAX_AMBIENT_QUADS),
             ambient_add_quads: Vec::with_capacity(MAX_AMBIENT_QUADS),
         })
+    }
+
+    /// Uploads cooked `Glacial_P.upk` Cascade SubUV weather textures (`Snow_Flakes_Dif` 4×4,
+    /// `Snow_Panner_Dif` 8×4, `Snow_FlakesScreen_Dif` 4×4, `Snow_Dissipate_Mask`) to GPU texture
+    /// bindings so snowflakes, blowing snow gusts, and `Part_Snow_Screen` camera-lens splats sample
+    /// real cooked textures (falling back automatically to analytic quads when absent).
+    ///
+    /// Returns the number of cooked textures uploaded (`0..=4`).
+    pub fn upload_cooked_weather_textures(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        textures: &CookedGlacialWeatherTextures,
+    ) -> usize {
+        let (flakes_tex, flakes_view, has_flakes) = upload_weather_tex_or_fallback(
+            device,
+            queue,
+            "vfx Snow_Flakes_Dif",
+            textures.snow_flakes.as_ref(),
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        );
+        let (panner_tex, panner_view, has_panner) = upload_weather_tex_or_fallback(
+            device,
+            queue,
+            "vfx Snow_Panner_Dif",
+            textures.snow_panner.as_ref(),
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        );
+        let (screen_tex, screen_view, has_screen) = upload_weather_tex_or_fallback(
+            device,
+            queue,
+            "vfx Snow_FlakesScreen_Dif",
+            textures.snow_screen.as_ref(),
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        );
+        let (diss_tex, diss_view, has_diss) = upload_weather_tex_or_fallback(
+            device,
+            queue,
+            "vfx Snow_Dissipate_Mask",
+            textures.snow_dissipate_mask.as_ref(),
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+        self.weather_tex_group = build_weather_bind_group(
+            device,
+            &self.weather_tex_layout,
+            &flakes_view,
+            &panner_view,
+            &screen_view,
+            &diss_view,
+            &self.weather_sampler,
+        );
+        self._weather_flakes_tex = flakes_tex;
+        self._weather_panner_tex = panner_tex;
+        self._weather_screen_tex = screen_tex;
+        self._weather_dissipate_tex = diss_tex;
+        self.has_cooked_weather_textures = has_flakes && has_panner;
+        self.has_cooked_screen_textures = has_screen && has_diss;
+        usize::from(has_flakes)
+            + usize::from(has_panner)
+            + usize::from(has_screen)
+            + usize::from(has_diss)
+    }
+
+    /// True when cooked `Snow_Flakes_Dif` and `Snow_Panner_Dif` SubUV weather atlases are uploaded.
+    pub fn has_cooked_weather_textures(&self) -> bool {
+        self.has_cooked_weather_textures
+    }
+
+    /// True when cooked `Snow_FlakesScreen_Dif` and `Snow_Dissipate_Mask` lens splat textures are uploaded.
+    pub fn has_cooked_screen_textures(&self) -> bool {
+        self.has_cooked_screen_textures
+    }
+
+    /// Number of active cooked SubUV weather sprite quads staged for [`Self::draw`].
+    pub fn active_weather_subuv_quad_count(&self) -> usize {
+        (self.active_weather_alpha_index_count / 6) as usize
+    }
+
+    /// Number of active `Part_Snow_Screen` camera-lens snow splat quads staged for [`Self::draw`].
+    pub fn active_screen_splat_quad_count(&self) -> usize {
+        (self.active_screen_splat_index_count / 6) as usize
     }
 
     /// Number of active quad VFX (tracers, muzzle flashes, sparks) currently staged for [`Self::draw`].
@@ -7224,21 +8120,32 @@ impl VfxRenderer {
 
         self.ambient_alpha_scratch.clear();
         self.ambient_add_scratch.clear();
-        let (mut alpha_n, mut add_n) = if let Some(amb) = ambient
+        self.weather_alpha_scratch.clear();
+        self.screen_splat_scratch.clear();
+        let (mut alpha_n, weather_subuv_n, mut add_n, screen_splat_n) = if let Some(amb) = ambient
             && !amb.is_empty()
         {
-            build_ambient_vfx_vertices_into(
+            let (a_n, w_n, ad_n) = build_ambient_vfx_vertices_with_weather_into(
                 camera_pos,
                 camera_right,
                 camera_up,
                 amb,
+                self.has_cooked_weather_textures,
                 &mut self.ambient_alpha_quads,
                 &mut self.ambient_add_quads,
                 &mut self.ambient_alpha_scratch,
+                &mut self.weather_alpha_scratch,
                 &mut self.ambient_add_scratch,
-            )?
+            )?;
+            amb.collect_screen_snow_splats_into(&mut self.screen_splats_list);
+            let s_n = build_screen_splat_vertices_into(
+                &self.screen_splats_list,
+                self.has_cooked_screen_textures,
+                &mut self.screen_splat_scratch,
+            );
+            (a_n, w_n, ad_n, s_n)
         } else {
-            (0usize, 0usize)
+            (0usize, 0usize, 0usize, 0usize)
         };
         if !ground_shadows.is_empty() {
             append_ground_shadow_vertices(&mut self.ambient_alpha_scratch, &mut alpha_n, ground_shadows);
@@ -7259,6 +8166,20 @@ impl VfxRenderer {
                 &self.ambient_alpha_scratch,
             );
         }
+        if !self.weather_alpha_scratch.is_empty() {
+            queue.write_buffer(
+                &self.weather_alpha_vertex_buffer,
+                0,
+                &self.weather_alpha_scratch,
+            );
+        }
+        if !self.screen_splat_scratch.is_empty() {
+            queue.write_buffer(
+                &self.screen_splat_vertex_buffer,
+                0,
+                &self.screen_splat_scratch,
+            );
+        }
         if !self.ambient_add_scratch.is_empty() {
             queue.write_buffer(
                 &self.ambient_add_vertex_buffer,
@@ -7267,8 +8188,11 @@ impl VfxRenderer {
             );
         }
         self.active_ambient_alpha_index_count = u32::try_from(alpha_n * 6).unwrap_or(0);
+        self.active_weather_alpha_index_count = u32::try_from(weather_subuv_n * 6).unwrap_or(0);
+        self.active_screen_splat_index_count = u32::try_from(screen_splat_n * 6).unwrap_or(0);
         self.active_ambient_add_index_count = u32::try_from(add_n * 6).unwrap_or(0);
-        let (ambient_alpha_quads, ambient_add_quads) = (alpha_n, add_n);
+        let (ambient_alpha_quads, ambient_add_quads) =
+            (alpha_n + weather_subuv_n + screen_splat_n, add_n);
 
         if let Some(orb) = &state.phaselock
             && orb.is_valid()
@@ -7322,6 +8246,17 @@ impl VfxRenderer {
             );
             pass.draw_indexed(0..self.active_ambient_alpha_index_count, 0, 0..1);
         }
+        if self.active_weather_alpha_index_count > 0 {
+            pass.set_pipeline(&self.weather_world_pipeline);
+            pass.set_bind_group(0, &self.quad_globals_group, &[]);
+            pass.set_bind_group(1, &self.weather_tex_group, &[]);
+            pass.set_vertex_buffer(0, self.weather_alpha_vertex_buffer.slice(..));
+            pass.set_index_buffer(
+                self.quad_index_buffer.slice(..),
+                wgpu::IndexFormat::Uint32,
+            );
+            pass.draw_indexed(0..self.active_weather_alpha_index_count, 0, 0..1);
+        }
         if self.active_combat_alpha_index_count > 0 {
             pass.set_pipeline(&self.alpha_quad_pipeline);
             pass.set_bind_group(0, &self.quad_globals_group, &[]);
@@ -7361,6 +8296,17 @@ impl VfxRenderer {
                 wgpu::IndexFormat::Uint32,
             );
             pass.draw_indexed(0..self.active_quad_index_count, 0, 0..1);
+        }
+        if self.active_screen_splat_index_count > 0 {
+            pass.set_pipeline(&self.weather_screen_pipeline);
+            pass.set_bind_group(0, &self.quad_globals_group, &[]);
+            pass.set_bind_group(1, &self.weather_tex_group, &[]);
+            pass.set_vertex_buffer(0, self.screen_splat_vertex_buffer.slice(..));
+            pass.set_index_buffer(
+                self.quad_index_buffer.slice(..),
+                wgpu::IndexFormat::Uint32,
+            );
+            pass.draw_indexed(0..self.active_screen_splat_index_count, 0, 0..1);
         }
     }
 }
