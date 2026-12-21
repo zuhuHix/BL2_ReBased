@@ -238,13 +238,25 @@ mod win32_x86 {
 
     impl LoadedDll {
         fn load(path: &Path) -> Result<Self, String> {
-            let wide = to_wide_nul(path);
+            let canonical = std::fs::canonicalize(path).map_err(|e| {
+                format!(
+                    "failed to canonicalize bink2 DLL path {}: {e}",
+                    path.display()
+                )
+            })?;
+            if !canonical.is_file() {
+                return Err(format!(
+                    "canonicalized bink2 DLL path is not a file: {}",
+                    canonical.display()
+                ));
+            }
+            let wide = to_wide_nul(&canonical)?;
             let handle = unsafe { LoadLibraryW(wide.as_ptr()) };
             if handle.is_null() {
                 let err = unsafe { GetLastError() };
                 return Err(format!(
                     "LoadLibraryW failed for {} (win32 error {err})",
-                    path.display()
+                    canonical.display()
                 ));
             }
             Ok(Self { handle })
@@ -417,14 +429,17 @@ mod win32_x86 {
         WriteOutcome::Ok
     }
 
-    fn to_wide_nul(path: &Path) -> Vec<u16> {
+    fn to_wide_nul(path: &Path) -> Result<Vec<u16>, String> {
         let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if wide.contains(&0) {
+            return Err("path contains interior NUL".to_string());
+        }
         wide.push(0);
-        wide
+        Ok(wide)
     }
 
     fn path_to_ansi_nul(path: &Path) -> Result<Vec<u8>, String> {
-        let wide = to_wide_nul(path);
+        let wide = to_wide_nul(path)?;
         let wide_len_no_nul = wide.len().saturating_sub(1);
         if wide_len_no_nul == 0 {
             return Err("empty movie path".to_string());
@@ -468,7 +483,14 @@ mod win32_x86 {
                 path.display()
             ));
         }
+        if used_default != 0 {
+            return Err(format!(
+                "movie path contains characters unrepresentable in ANSI code page: {}",
+                path.display()
+            ));
+        }
         let mut out = vec![0u8; needed as usize];
+        used_default = 0;
         let written = unsafe {
             WideCharToMultiByte(
                 CP_ACP,
@@ -485,6 +507,12 @@ mod win32_x86 {
             let err = unsafe { GetLastError() };
             return Err(format!(
                 "WideCharToMultiByte conversion failed for {} (win32 error {err})",
+                path.display()
+            ));
+        }
+        if used_default != 0 {
+            return Err(format!(
+                "movie path lost characters during ANSI conversion: {}",
                 path.display()
             ));
         }
@@ -567,6 +595,10 @@ mod win32_x86 {
             }
         }
 
+        if cli.max_frames == Some(0) {
+            return Ok(());
+        }
+
         let surface_flag = if has_alpha {
             BINKSURFACE32RA
         } else {
@@ -586,6 +618,15 @@ mod win32_x86 {
 
             unsafe {
                 (api.bink_do_frame)(bink.ptr);
+            }
+            if bink.header().read_error != 0 {
+                return Err(format!(
+                    "bink read error on frame {} (code {})",
+                    bink.header().frame_num,
+                    bink.header().read_error
+                ));
+            }
+            unsafe {
                 (api.bink_copy_to_buffer)(
                     bink.ptr,
                     rgba.as_mut_ptr(),

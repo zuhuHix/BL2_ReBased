@@ -14,7 +14,7 @@ use ow_host::angel_vog::AngelVogState;
 use ow_host::bink_video::{
     BinkOpenError, BinkStream, BinkVideoOptions, MAX_BINK_DIM, MAX_BINK_FPS, MIN_BINK_FPS,
     OWB2_HEADER_BYTES, OWB2_HEADER_MAGIC, OWB2_PROTOCOL_VERSION, parse_bink2_header,
-    parse_owb2_stream_header, resolve_bink_movie, resolve_bink2_bridge_exe,
+    parse_owb2_stream_header, resolve_bink_movie, resolve_bink1_movie, resolve_bink2_bridge_exe,
     resolve_bink2_bridge_exe_with_override, resolve_installed_bink2_dll,
 };
 
@@ -432,6 +432,63 @@ elif mode == "truncated":
             "mode {bad_mode} must fail with InvalidHeader"
         );
     }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn resolve_movie_handles_non_ascii_stems_without_panicking() {
+    let dir = temp_test_dir("non_ascii");
+    let movies = dir.join("WillowGame").join("Movies");
+    fs::create_dir_all(&movies).unwrap();
+
+    // Non-ASCII stems whose byte length exceeds 3 or 4 and whose `len - 3` / `len - 4` falls
+    // inside a multi-byte UTF-8 sequence must never panic in either resolver.
+    for stem in ["aé€", "aébc", "€", "é", "aé.bik", "aé_4K.bik", "café_4k"] {
+        assert_eq!(resolve_bink_movie(&dir, stem), None);
+        assert_eq!(resolve_bink1_movie(&dir, stem), None);
+    }
+
+    // Also verify a valid non-ASCII stem with `.bik` / `_4K.bik` resolves cleanly when present.
+    let kb2 = synthetic_kb2_header(*b"KB2j", 30, 320, 180, 30, 1, 0);
+    let unicode_movie = movies.join("aé_4K.bik");
+    fs::write(&unicode_movie, kb2).unwrap();
+    assert_eq!(resolve_bink_movie(&dir, "aé_4K.bik"), Some(unicode_movie.clone()));
+    assert_eq!(resolve_bink_movie(&dir, "aé"), Some(unicode_movie));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn owb2_header_read_timeout_kills_and_reaps_stalled_subprocess() {
+    let Some(python) = find_python_exe() else {
+        eprintln!("[bink2_bridge_e2e] skipping timeout test: python not on PATH");
+        return;
+    };
+
+    let dir = temp_test_dir("timeout");
+    let stall_script = dir.join("stall_owb2.py");
+    fs::write(&stall_script, "import time\ntime.sleep(30)\n").unwrap();
+
+    let start = Instant::now();
+    let res = BinkStream::open_owb2_subprocess_with_timeout(
+        &python,
+        &[OsString::from(&stall_script)],
+        Path::new("stalled.bik"),
+        BinkVideoOptions::oneshot_silent(),
+        Duration::from_millis(250),
+    );
+    let elapsed = start.elapsed();
+
+    assert!(
+        matches!(res, Err(BinkOpenError::SpawnFailed(ref msg)) if msg.contains("timed out")),
+        "stalled OWB2 subprocess must fail with SpawnFailed timeout"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "timeout + child kill/reap must complete promptly (took {:?})",
+        elapsed
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

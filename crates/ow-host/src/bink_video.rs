@@ -65,6 +65,16 @@ pub const OWB2_PROTOCOL_VERSION: u32 = 1;
 /// Exact byte length of the little-endian `OWB2` stream header (`7 * u32` = 28 bytes).
 pub const OWB2_HEADER_BYTES: usize = 28;
 
+/// Bounded startup timeout waiting for the 28-byte `OWB2` header from `ow-bink2-bridge.exe`
+/// (generous enough for Wine cold start while guaranteeing a stalled subprocess never deadlocks
+/// `BinkVideoPlayer::open`).
+pub const BINK2_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Maximum allowed per-axis mismatch (pixels) between the on-disk `KB2*` header and the decoded
+/// `OWB2` stream header (covers minor coded/display macroblock padding while rejecting corrupt
+/// dimension mismatches).
+const MAX_BINK2_HEADER_DIM_DELTA: u32 = 64;
+
 /// Minimum header size (bytes) required to parse a Bink 1 (`BIK*`) video header.
 pub const BINK1_HEADER_MIN_BYTES: usize = 36;
 
@@ -561,6 +571,17 @@ fn find_on_path(exe_name: &str) -> Option<PathBuf> {
     None
 }
 
+fn strip_ascii_suffix_ignore_case<'a>(s: &'a str, suffix: &[u8]) -> Option<&'a str> {
+    let bytes = s.as_bytes();
+    if bytes.len() > suffix.len()
+        && bytes[bytes.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+    {
+        Some(&s[..bytes.len() - suffix.len()])
+    } else {
+        None
+    }
+}
+
 /// Resolves a Borderlands 2 movie stem (e.g. `"2K_logo"`, `"Gearbox_logo"`, `"NVidia"`,
 /// `"Loading"`, `"Attract"`, `"MegaIntro"`, `"Ep10_AngelEvent"`, or `"VO_*_echo_Angel"`) inside
 /// `<install_root>/WillowGame/Movies/`, **strictly preferring Bink 1 (`BIK*`) `.bik` over
@@ -575,16 +596,8 @@ pub fn resolve_bink1_movie(install_root_or_movies: &Path, stem_or_name: &str) ->
         return None;
     }
     let leaf = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
-    let no_ext = if leaf.len() > 4 && leaf[leaf.len() - 4..].eq_ignore_ascii_case(".bik") {
-        &leaf[..leaf.len() - 4]
-    } else {
-        leaf
-    };
-    let base_stem = if no_ext.len() > 3 && no_ext[no_ext.len() - 3..].eq_ignore_ascii_case("_4k") {
-        &no_ext[..no_ext.len() - 3]
-    } else {
-        no_ext
-    };
+    let no_ext = strip_ascii_suffix_ignore_case(leaf, b".bik").unwrap_or(leaf);
+    let base_stem = strip_ascii_suffix_ignore_case(no_ext, b"_4k").unwrap_or(no_ext);
 
     let candidates = [
         format!("{base_stem}.bik"),
@@ -611,16 +624,8 @@ pub fn resolve_bink_movie(install_root_or_movies: &Path, stem_or_name: &str) -> 
         return None;
     }
     let leaf = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
-    let no_ext = if leaf.len() > 4 && leaf[leaf.len() - 4..].eq_ignore_ascii_case(".bik") {
-        &leaf[..leaf.len() - 4]
-    } else {
-        leaf
-    };
-    let base_stem = if no_ext.len() > 3 && no_ext[no_ext.len() - 3..].eq_ignore_ascii_case("_4k") {
-        &no_ext[..no_ext.len() - 3]
-    } else {
-        no_ext
-    };
+    let no_ext = strip_ascii_suffix_ignore_case(leaf, b".bik").unwrap_or(leaf);
+    let base_stem = strip_ascii_suffix_ignore_case(no_ext, b"_4k").unwrap_or(no_ext);
     let explicit_4k = no_ext.len() != base_stem.len();
     let candidates = if explicit_4k {
         [
@@ -1259,11 +1264,12 @@ enum BinkBackend {
         wine_exe: Option<PathBuf>,
     },
     /// Synthetic / custom `OWB2` subprocess emitter (used by integration tests to validate the
-    /// exact binary wire protocol, ring buffer, and process-safety `Child` cleanup without
-    /// requiring a local Borderlands 2 installation).
+    /// exact binary wire protocol, ring buffer, startup timeout, and process-safety `Child`
+    /// cleanup without requiring a local Borderlands 2 installation).
     Owb2Subprocess {
         program: PathBuf,
         args: Vec<OsString>,
+        header_timeout: Duration,
     },
 }
 
@@ -1427,6 +1433,24 @@ impl BinkVideoPlayer {
         label_path: &Path,
         options: BinkVideoOptions,
     ) -> Result<Self, BinkOpenError> {
+        Self::open_owb2_subprocess_with_timeout(
+            program,
+            args,
+            label_path,
+            options,
+            BINK2_HEADER_READ_TIMEOUT,
+        )
+    }
+
+    /// Variant of [`Self::open_owb2_subprocess`] with an explicit startup header read timeout
+    /// (for deterministic timeout-and-reap testing without waiting 10 seconds).
+    pub fn open_owb2_subprocess_with_timeout(
+        program: &Path,
+        args: &[OsString],
+        label_path: &Path,
+        options: BinkVideoOptions,
+        header_timeout: Duration,
+    ) -> Result<Self, BinkOpenError> {
         let placeholder_header = Bink1Header {
             fourcc: OWB2_HEADER_MAGIC,
             width: 1,
@@ -1441,6 +1465,7 @@ impl BinkVideoPlayer {
             BinkBackend::Owb2Subprocess {
                 program: program.to_path_buf(),
                 args: args.to_vec(),
+                header_timeout,
             },
             label_path.to_path_buf(),
             placeholder_header,
@@ -1576,7 +1601,7 @@ impl BinkVideoPlayer {
                 };
                 (child, stdout, None)
             }
-            BinkBackend::Owb2Subprocess { program, args } => {
+            BinkBackend::Owb2Subprocess { program, args, .. } => {
                 let mut cmd = Command::new(program);
                 configure_child_command(&mut cmd);
                 cmd.args(args);
@@ -1599,15 +1624,61 @@ impl BinkVideoPlayer {
         };
 
         if self.is_bink2_bridge() {
-            let mut hdr_buf = [0u8; OWB2_HEADER_BYTES];
-            if let Err(e) = stdout.read_exact(&mut hdr_buf) {
-                drop(stdout);
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(BinkOpenError::InvalidHeader(format!(
-                    "failed to read {OWB2_HEADER_BYTES}-byte OWB2 stream header: {e}"
-                )));
-            }
+            let header_timeout = match &self.backend {
+                BinkBackend::Owb2Subprocess { header_timeout, .. } => *header_timeout,
+                _ => BINK2_HEADER_READ_TIMEOUT,
+            };
+            let (tx, rx) = std::sync::mpsc::channel();
+            let hdr_thread = thread::Builder::new()
+                .name("ow-bink2-hdr".to_string())
+                .spawn(move || {
+                    let mut hdr_buf = [0u8; OWB2_HEADER_BYTES];
+                    let res = stdout.read_exact(&mut hdr_buf).map(|()| (hdr_buf, stdout));
+                    let _ = tx.send(res);
+                })
+                .map_err(|e| {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    BinkOpenError::SpawnFailed(format!(
+                        "failed to spawn OWB2 header reader thread: {e}"
+                    ))
+                })?;
+
+            let (hdr_buf, next_stdout) = match rx.recv_timeout(header_timeout) {
+                Ok(Ok(pair)) => {
+                    let _ = hdr_thread.join();
+                    pair
+                }
+                Ok(Err(e)) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = hdr_thread.join();
+                    return Err(BinkOpenError::InvalidHeader(format!(
+                        "failed to read {OWB2_HEADER_BYTES}-byte OWB2 stream header: {e}"
+                    )));
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    // Kill & reap our exact tracked Child first so its stdout pipe closes and
+                    // unblocks the helper thread immediately.
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = hdr_thread.join();
+                    return Err(BinkOpenError::SpawnFailed(format!(
+                        "timed out after {} ms waiting for {OWB2_HEADER_BYTES}-byte OWB2 stream header",
+                        header_timeout.as_millis()
+                    )));
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = hdr_thread.join();
+                    return Err(BinkOpenError::SpawnFailed(
+                        "OWB2 header reader thread disconnected".into(),
+                    ));
+                }
+            };
+            stdout = next_stdout;
+
             let wire_header = match parse_owb2_stream_header(&hdr_buf) {
                 Ok(h) => h,
                 Err(err) => {
@@ -1617,6 +1688,21 @@ impl BinkVideoPlayer {
                     return Err(err);
                 }
             };
+            if matches!(self.backend, BinkBackend::Bink2Bridge { .. })
+                && (wire_header.width.abs_diff(self.header.width) > MAX_BINK2_HEADER_DIM_DELTA
+                    || wire_header.height.abs_diff(self.header.height) > MAX_BINK2_HEADER_DIM_DELTA)
+            {
+                drop(stdout);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(BinkOpenError::InvalidHeader(format!(
+                    "OWB2 wire dimensions {}x{} disagree with KB2 container header {}x{}",
+                    wire_header.width,
+                    wire_header.height,
+                    self.header.width,
+                    self.header.height
+                )));
+            }
             self.header = Bink1Header {
                 fourcc: self.header.fourcc,
                 width: wire_header.width,
