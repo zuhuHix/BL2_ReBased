@@ -61,8 +61,9 @@ use crate::missions_movie::{
 };
 use crate::overlay::{Bl2ScopeMovieDriver, ScopeOverlayState};
 use crate::pause_movie::{
-    Bl2PauseMovieDriver, FrontEndMenuAction, FrontEndMenuState, PAUSE_STAGE_HEIGHT,
-    PAUSE_STAGE_WIDTH, PauseMenuState,
+    Bl2OptionsMovieDriver, Bl2PauseMovieDriver, DEFAULT_HEADER_SPLIT_Y_RATIO, FrontEndMenuAction,
+    FrontEndMenuState, FrontEndPage, OptionsMenuAction, OptionsMenuState, PAUSE_STAGE_HEIGHT,
+    PAUSE_STAGE_WIDTH, PauseMenuState, prepare_options_swf_bundle,
 };
 use crate::sim::{HudSnapshot, LoadoutHudView, MovieStatus, Snapshot, UiSnapshot};
 use crate::skills_movie::{
@@ -114,6 +115,11 @@ pub const GROUND_LOOT_TWEEN_DURATION_SEC: f32 = 0.35;
 /// **UNVERIFIED**).
 pub const TITLE_MENU_TILT_SPLIT_X_RATIO: f32 = 0.45;
 
+/// Default normalized vertical split separating `menu.inner.menuHeader` (`4.0°`, live-confirmed in
+/// `docs/verification/WAVE_DE_REALGAME_PARITY.md`) from `menu.inner.list` (`15.0°`) on the left
+/// column of `TitleMenusClik` (`UNVERIFIED` host split calibration).
+pub const TITLE_MENU_HEADER_SPLIT_Y_RATIO: f32 = DEFAULT_HEADER_SPLIT_Y_RATIO;
+
 /// Computes the non-overlapping `(left_tilted, right_flat)` target-pixel scissor rectangles
 /// `[x, y, width, height]` partitioning `(0..size.0, 0..size.1)` at
 /// [`TITLE_MENU_TILT_SPLIT_X_RATIO`] (`576` px on `1280x720`).
@@ -128,6 +134,36 @@ pub fn title_menu_split_scissor_rects(size: (u32, u32)) -> ([u32; 4], [u32; 4]) 
     let split_x = ((w as f32) * TITLE_MENU_TILT_SPLIT_X_RATIO).round() as u32;
     let split_x = split_x.min(w);
     ([0, 0, split_x, h], [split_x, 0, w.saturating_sub(split_x), h])
+}
+
+/// Computes the 3 non-overlapping target-pixel scissor rectangles
+/// `(left_header_4deg, left_list_15deg, right_flat)` partitioning `(0..size.0, 0..size.1)` with
+/// zero overlap and zero seam:
+/// - `left_header_4deg`: `[0, 0, split_x, split_y]` (`menu.inner.menuHeader` at `4.0°`)
+/// - `left_list_15deg`: `[0, split_y, split_x, h - split_y]` (`menu.inner.list` + MOTD at `15.0°`)
+/// - `right_flat`: `[split_x, 0, w - split_x, h]` (`playerList` + `tooltips` flat at `0.0°`)
+///
+/// Non-finite or out-of-range `header_y_ratio` clamps cleanly into `[0.06, 0.25]`.
+pub fn title_menu_split_scissor_rects_3band(
+    size: (u32, u32),
+    header_y_ratio: f32,
+) -> ([u32; 4], [u32; 4], [u32; 4]) {
+    let (w, h) = size;
+    if w == 0 || h == 0 {
+        return ([0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]);
+    }
+    let split_x = (((w as f32) * TITLE_MENU_TILT_SPLIT_X_RATIO).round() as u32).min(w);
+    let clamped_y = if header_y_ratio.is_finite() {
+        header_y_ratio.clamp(0.06, 0.25)
+    } else {
+        TITLE_MENU_HEADER_SPLIT_Y_RATIO
+    };
+    let split_y = (((h as f32) * clamped_y).round() as u32).min(h);
+    (
+        [0, 0, split_x, split_y],
+        [0, split_y, split_x, h.saturating_sub(split_y)],
+        [split_x, 0, w.saturating_sub(split_x), h],
+    )
 }
 
 /// Reads an SWF / Scaleform GFX file from disk into a [`MovieDescriptor`] (used by `--ui-swf`).
@@ -2235,8 +2271,11 @@ impl HudTextureCache {
 /// (`LoadOp::Load` premultiplied-alpha pass over the 3D scene).
 pub struct WindowedUiLayer {
     compositor: Option<UiCompositor>,
+    header_compositor: Option<UiCompositor>,
     device: Option<wgpu::Device>,
     queue: Option<wgpu::Queue>,
+    wgpu_instance: Option<wgpu::Instance>,
+    wgpu_adapter: Option<wgpu::Adapter>,
     target_format: Option<wgpu::TextureFormat>,
     titlecard_renderer: Option<TitleCardTextureRenderer>,
     last_boss_card_used_cooked: bool,
@@ -2300,11 +2339,24 @@ pub struct WindowedUiLayer {
     cached_vendor_layer: Option<CachedLayerEntry>,
     vendor_last_size: (u32, u32),
     pending_bl2_pause: Option<PendingBl2Pause>,
+    pause_virtual_assets: Option<BTreeMap<String, Vec<u8>>>,
     bl2_pause: Option<Bl2PauseMovieDriver>,
     pause_movie: Option<MovieHandle>,
     pause_boot_failed: bool,
     cached_pause_layer: Option<CachedLayerEntry>,
+    cached_pause_header_bg: Option<(MovieHandle, u64, wgpu::BindGroup)>,
+    cached_pause_header_tilt: Option<Menu3dTilt>,
+    cached_pause_header_split_y: f32,
     pause_last_size: (u32, u32),
+    bl2_options: Option<Bl2OptionsMovieDriver>,
+    options_movie: Option<MovieHandle>,
+    options_boot_failed: bool,
+    cached_options_layer: Option<CachedLayerEntry>,
+    options_last_size: (u32, u32),
+    front_end_options_menu: Option<OptionsMenuState>,
+    load_character_stage: Option<crate::load_character_movie::LoadCharacterMovieStage>,
+    load_character_bundle: Option<crate::load_character_movie::LoadCharacterSwfBundle>,
+    load_character_boot_failed: bool,
     last_front_end_state: Option<FrontEndMenuState>,
     front_end_open: bool,
     hide_hip_crosshair: bool,
@@ -2360,8 +2412,11 @@ impl WindowedUiLayer {
     pub fn new() -> Self {
         Self {
             compositor: None,
+            header_compositor: None,
             device: None,
             queue: None,
+            wgpu_instance: None,
+            wgpu_adapter: None,
             target_format: None,
             titlecard_renderer: None,
             last_boss_card_used_cooked: false,
@@ -2425,11 +2480,24 @@ impl WindowedUiLayer {
             cached_vendor_layer: None,
             vendor_last_size: DEFAULT_VIEWPORT_SIZE,
             pending_bl2_pause: None,
+            pause_virtual_assets: None,
             bl2_pause: None,
             pause_movie: None,
             pause_boot_failed: false,
             cached_pause_layer: None,
+            cached_pause_header_bg: None,
+            cached_pause_header_tilt: None,
+            cached_pause_header_split_y: TITLE_MENU_HEADER_SPLIT_Y_RATIO,
             pause_last_size: DEFAULT_VIEWPORT_SIZE,
+            bl2_options: None,
+            options_movie: None,
+            options_boot_failed: false,
+            cached_options_layer: None,
+            options_last_size: DEFAULT_VIEWPORT_SIZE,
+            front_end_options_menu: None,
+            load_character_stage: None,
+            load_character_bundle: None,
+            load_character_boot_failed: false,
             last_front_end_state: None,
             front_end_open: false,
             hide_hip_crosshair: false,
@@ -2766,6 +2834,54 @@ impl WindowedUiLayer {
     /// True when the Front-End Main Menu is open and live in-game HUD movies are suppressed.
     pub const fn is_front_end_open(&self) -> bool {
         self.front_end_open
+    }
+
+    /// Updates the live multi-category [`OptionsMenuState`] synced into the real cooked
+    /// `UI_Options.Options` SWF (or `TitleMenusClik` interactive fallback when no install is
+    /// attached) whenever `FrontEndPage::Options` is open.
+    pub fn set_front_end_options_menu(&mut self, options: Option<OptionsMenuState>) {
+        self.front_end_options_menu = options;
+    }
+
+    /// Returns `true` when the real `UI_Options.Options` SWF is booted and ready.
+    pub fn is_bl2_options_ready(&self) -> bool {
+        self.bl2_options
+            .as_ref()
+            .is_some_and(Bl2OptionsMovieDriver::is_booted)
+    }
+
+    /// Hover hit-test for the active Options screen (prefers real `UI_Options.Options`, falls back
+    /// cleanly to `Bl2PauseMovieDriver::front_end_options_hover_at`).
+    pub fn handle_options_hover(
+        &self,
+        norm_x: f32,
+        norm_y: f32,
+        options_menu: &mut OptionsMenuState,
+    ) -> Option<usize> {
+        if let Some(opt) = self.bl2_options.as_ref().filter(|d| d.is_booted()) {
+            return opt.hover_at(norm_x, norm_y, options_menu);
+        }
+        self.bl2_pause
+            .as_ref()
+            .filter(|d| d.is_booted())
+            .and_then(|d| d.front_end_options_hover_at(norm_x, norm_y, options_menu))
+    }
+
+    /// Click hit-test for the active Options screen (prefers real `UI_Options.Options`, falls back
+    /// cleanly to `Bl2PauseMovieDriver::front_end_options_click_at`).
+    pub fn handle_options_click(
+        &self,
+        norm_x: f32,
+        norm_y: f32,
+        options_menu: &mut OptionsMenuState,
+    ) -> Option<OptionsMenuAction> {
+        if let Some(opt) = self.bl2_options.as_ref().filter(|d| d.is_booted()) {
+            return opt.click_at(norm_x, norm_y, options_menu);
+        }
+        self.bl2_pause
+            .as_ref()
+            .filter(|d| d.is_booted())
+            .and_then(|d| d.front_end_options_click_at(norm_x, norm_y, options_menu))
     }
 
     /// Controls visibility of the native Scaleform `UI_HUD.HUD` outer hip-fire crosshair
@@ -4938,6 +5054,8 @@ impl WindowedUiLayer {
         self.cached_challenges_layer = None;
         self.cached_vendor_layer = None;
         self.cached_pause_layer = None;
+        self.cached_pause_header_bg = None;
+        self.cached_options_layer = None;
         self.cached_fast_travel_layer = None;
         self.cached_scope_layer = None;
         self.prewarm_inventory_key = None;
@@ -4947,6 +5065,7 @@ impl WindowedUiLayer {
         // composite BL2 Scaleform UI directly in sRGB space (`D3DRS_SRGBWRITEENABLE = FALSE`,
         // live-confirmed `ORACLE-LIVE-3` `WillowHUDGFxMovie_4.bEnableGammaCorrection = False`).
         self.compositor = Some(UiCompositor::new(device, format));
+        self.header_compositor = Some(UiCompositor::new(device, format));
         self.device = Some(device.clone());
         self.queue = Some(queue.clone());
         self.target_format = Some(format);
@@ -4957,6 +5076,7 @@ impl WindowedUiLayer {
         self.last_size = render_size;
         self.vendor_last_size = render_size;
         self.pause_last_size = render_size;
+        self.options_last_size = render_size;
         self.fast_travel_last_size = render_size;
         self.scope_last_size = render_size;
 
@@ -6393,10 +6513,11 @@ impl WindowedUiLayer {
             ) {
                 pending.descriptor.bytes = rewritten;
             }
-            match player.load_with_virtual_assets(&pending.descriptor, pending.virtual_assets) {
+            match player.load_with_virtual_assets(&pending.descriptor, pending.virtual_assets.clone()) {
                 Ok(handle) => {
                     let _ = player.set_scale_mode(handle, UiScaleMode::ExactFit);
                     let _ = player.resize(handle, render_size.0, render_size.1);
+                    self.pause_virtual_assets = Some(pending.virtual_assets);
                     self.pause_movie = Some(handle);
                     self.bl2_pause = Some(Bl2PauseMovieDriver::new(handle));
                     self.pause_last_size = render_size;
@@ -6464,6 +6585,9 @@ impl WindowedUiLayer {
                 Ok((texture, texture_gen)) => {
                     self.ruffle_renders_total = self.ruffle_renders_total.saturating_add(1);
                     let layer_tilt = Some(driver.menu_tilt());
+                    self.cached_pause_header_tilt = Some(driver.header_tilt());
+                    self.cached_pause_header_split_y = driver.header_split_y_ratio();
+                    let header_comp = self.header_compositor.as_ref();
                     let entry = match self.cached_pause_layer.take() {
                         Some(mut existing)
                             if existing.handle == handle && existing.texture_gen == texture_gen =>
@@ -6476,6 +6600,9 @@ impl WindowedUiLayer {
                             let tv = texture.create_view(&wgpu::TextureViewDescriptor::default());
                             let flat_bind_group = compositor.create_bind_group(device, &tv);
                             let tilted_bind_group = compositor.create_tilted_bind_group(device, &tv);
+                            self.cached_pause_header_bg = header_comp.map(|hc| {
+                                (handle, texture_gen, hc.create_tilted_bind_group(device, &tv))
+                            });
                             CachedLayerEntry {
                                 handle,
                                 texture_gen,
@@ -6498,8 +6625,8 @@ impl WindowedUiLayer {
     }
 
     /// Renders (or reuses cached) native Scaleform Pause Menu layer and composites it over
-    /// `target` with [`Menu3dTilt`] perspective (Wave 2, AI-assisted (Antigravity / Gemini 4 Neon);
-    /// **UNVERIFIED**).
+    /// `target` with split `4.0°` header / `15.0°` list [`Menu3dTilt`] perspective (Wave 2,
+    /// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
     pub fn encode_pause(
         &mut self,
         device: &wgpu::Device,
@@ -6521,14 +6648,35 @@ impl WindowedUiLayer {
         if use_tilted {
             let tilt = effective_tilt.unwrap_or_else(Menu3dTilt::identity);
             let _ = compositor.update_tilt_uniform(queue, tilt, false);
-            let (left_scissor, right_scissor) = title_menu_split_scissor_rects(size);
-            let layers = [
-                CachedLayerRef::new(&entry.tilted_bind_group, true)
-                    .with_scissor_rect(Some(left_scissor)),
-                CachedLayerRef::new(&entry.flat_bind_group, false)
-                    .with_scissor_rect(Some(right_scissor)),
-            ];
-            compositor.encode_cached_layers_scissored(encoder, target, size, &layers);
+            if let (Some(header_comp), Some((_, _, header_bg)), Some(hdr_tilt)) = (
+                self.header_compositor.as_mut(),
+                self.cached_pause_header_bg.as_ref(),
+                self.cached_pause_header_tilt,
+            ) {
+                let (header_scissor, list_scissor, right_scissor) =
+                    title_menu_split_scissor_rects_3band(size, self.cached_pause_header_split_y);
+                let _ = header_comp.update_tilt_uniform(queue, hdr_tilt, false);
+                let header_layers = [
+                    CachedLayerRef::new(header_bg, true).with_scissor_rect(Some(header_scissor)),
+                ];
+                header_comp.encode_cached_layers_scissored(encoder, target, size, &header_layers);
+                let list_and_right = [
+                    CachedLayerRef::new(&entry.tilted_bind_group, true)
+                        .with_scissor_rect(Some(list_scissor)),
+                    CachedLayerRef::new(&entry.flat_bind_group, false)
+                        .with_scissor_rect(Some(right_scissor)),
+                ];
+                compositor.encode_cached_layers_scissored(encoder, target, size, &list_and_right);
+            } else {
+                let (left_scissor, right_scissor) = title_menu_split_scissor_rects(size);
+                let layers = [
+                    CachedLayerRef::new(&entry.tilted_bind_group, true)
+                        .with_scissor_rect(Some(left_scissor)),
+                    CachedLayerRef::new(&entry.flat_bind_group, false)
+                        .with_scissor_rect(Some(right_scissor)),
+                ];
+                compositor.encode_cached_layers_scissored(encoder, target, size, &layers);
+            }
         } else {
             let layer_ref = entry.bind_group_for(false);
             compositor.encode_cached_layers(encoder, target, &[layer_ref]);
@@ -6575,10 +6723,11 @@ impl WindowedUiLayer {
             ) {
                 pending.descriptor.bytes = rewritten;
             }
-            match player.load_with_virtual_assets(&pending.descriptor, pending.virtual_assets) {
+            match player.load_with_virtual_assets(&pending.descriptor, pending.virtual_assets.clone()) {
                 Ok(handle) => {
                     let _ = player.set_scale_mode(handle, UiScaleMode::ExactFit);
                     let _ = player.resize(handle, render_size.0, render_size.1);
+                    self.pause_virtual_assets = Some(pending.virtual_assets);
                     self.pause_movie = Some(handle);
                     self.bl2_pause = Some(Bl2PauseMovieDriver::new(handle));
                     self.pause_last_size = render_size;
@@ -6629,7 +6778,15 @@ impl WindowedUiLayer {
         }
 
         let state_changed = self.last_front_end_state.as_ref() != Some(state);
-        if let Err(e) = driver.sync_front_end(player, state) {
+        if matches!(state.page, FrontEndPage::Options) {
+            let opts = self.front_end_options_menu.clone().unwrap_or_default();
+            if let Err(e) = driver.sync_front_end_with_options(player, state, &opts, None) {
+                self.last_error = Some(format!(
+                    "syncing native BL2 FrontEnd Options TitleMenusClik: {e}"
+                ));
+                return Ok(self.cached_pause_layer.is_some());
+            }
+        } else if let Err(e) = driver.sync_front_end(player, state) {
             self.last_error = Some(format!("syncing native BL2 FrontEnd TitleMenusClik: {e}"));
             return Ok(self.cached_pause_layer.is_some());
         }
@@ -6641,11 +6798,19 @@ impl WindowedUiLayer {
             if let Err(e) = player.advance(handle, 1.0 / 24.0) {
                 self.last_error = Some(e.to_string());
             }
-            let _ = driver.sync_front_end(player, state);
+            if matches!(state.page, FrontEndPage::Options) {
+                let opts = self.front_end_options_menu.clone().unwrap_or_default();
+                let _ = driver.sync_front_end_with_options(player, state, &opts, None);
+            } else {
+                let _ = driver.sync_front_end(player, state);
+            }
             match player.render_to_texture_with_generation(handle) {
                 Ok((texture, texture_gen)) => {
                     self.ruffle_renders_total = self.ruffle_renders_total.saturating_add(1);
                     let layer_tilt = Some(driver.menu_tilt());
+                    self.cached_pause_header_tilt = Some(driver.header_tilt());
+                    self.cached_pause_header_split_y = driver.header_split_y_ratio();
+                    let header_comp = self.header_compositor.as_ref();
                     let entry = match self.cached_pause_layer.take() {
                         Some(mut existing)
                             if existing.handle == handle && existing.texture_gen == texture_gen =>
@@ -6658,6 +6823,9 @@ impl WindowedUiLayer {
                             let tv = texture.create_view(&wgpu::TextureViewDescriptor::default());
                             let flat_bind_group = compositor.create_bind_group(device, &tv);
                             let tilted_bind_group = compositor.create_tilted_bind_group(device, &tv);
+                            self.cached_pause_header_bg = header_comp.map(|hc| {
+                                (handle, texture_gen, hc.create_tilted_bind_group(device, &tv))
+                            });
                             CachedLayerEntry {
                                 handle,
                                 texture_gen,
@@ -6679,9 +6847,292 @@ impl WindowedUiLayer {
         Ok(self.cached_pause_layer.is_some())
     }
 
+    /// Lazily loads, boots, diff-syncs, and renders Borderlands 2's real cooked
+    /// `UI_Options.Options` SWF from `Startup.upk` into a cached offscreen texture.
+    pub fn render_options(
+        &mut self,
+        device: &wgpu::Device,
+        _queue: &wgpu::Queue,
+        size: (u32, u32),
+        options_menu: &OptionsMenuState,
+    ) -> Result<bool, String> {
+        if self.options_boot_failed || size.0 == 0 || size.1 == 0 {
+            return Ok(false);
+        }
+        let render_size = self.ui_render_size(size);
+        if self.options_movie.is_none() && self.bl2_options.is_none() {
+            let Some(cooked_dir) = self.cooked_dir.clone() else {
+                return Ok(false);
+            };
+            if !self.ensure_wgpu_player(render_size) {
+                return Ok(false);
+            }
+            let bundle = match prepare_options_swf_bundle(
+                &cooked_dir,
+                self.pause_virtual_assets.as_ref(),
+            ) {
+                Ok(b) => b,
+                Err(err) => {
+                    self.options_boot_failed = true;
+                    self.last_error = Some(err);
+                    return Ok(false);
+                }
+            };
+            let Some(player) = self.player.as_mut() else {
+                return Ok(false);
+            };
+            let mut desc = MovieDescriptor::new("UI_Options/Options.swf", bundle.options_swf);
+            if let Ok(rewritten) = rewrite_swf_stage_rect(
+                &desc.bytes,
+                PAUSE_STAGE_WIDTH as u32,
+                PAUSE_STAGE_HEIGHT as u32,
+            ) {
+                desc.bytes = rewritten;
+            }
+            match player.load_with_virtual_assets(&desc, bundle.virtual_assets) {
+                Ok(handle) => {
+                    let _ = player.set_scale_mode(handle, UiScaleMode::ExactFit);
+                    let _ = player.resize(handle, render_size.0, render_size.1);
+                    self.options_movie = Some(handle);
+                    self.bl2_options = Some(Bl2OptionsMovieDriver::new(handle));
+                    self.options_last_size = render_size;
+                }
+                Err(e) => {
+                    self.options_boot_failed = true;
+                    self.last_error = Some(format!("loading native BL2 UI_Options.Options: {e}"));
+                    return Ok(false);
+                }
+            }
+        }
+        let (Some(compositor), Some(player), Some(driver)) = (
+            self.compositor.as_ref(),
+            self.player.as_mut(),
+            self.bl2_options.as_mut(),
+        ) else {
+            return Ok(false);
+        };
+        if !player.is_wgpu() {
+            return Ok(false);
+        }
+        let handle = driver.movie();
+        if !player.is_loaded(handle) {
+            return Ok(false);
+        }
+        if self.options_last_size != render_size {
+            self.cached_options_layer = None;
+            if let Err(e) = player.resize(handle, render_size.0, render_size.1) {
+                self.last_error = Some(e.to_string());
+                return Ok(false);
+            }
+            self.options_last_size = render_size;
+        }
+        if !driver.is_booted() {
+            if let Err(e) = driver.boot(player) {
+                self.options_boot_failed = true;
+                self.last_error = Some(format!("booting native BL2 UI_Options.Options: {e}"));
+                let _ = player.close(handle, true);
+                self.options_movie = None;
+                self.bl2_options = None;
+                self.cached_options_layer = None;
+                return Ok(false);
+            }
+            self.cached_options_layer = None;
+        }
+        let synced = match driver.sync_options(player, options_menu) {
+            Ok(changed) => changed,
+            Err(e) => {
+                self.last_error = Some(format!("syncing native BL2 UI_Options.Options: {e}"));
+                return Ok(self.cached_options_layer.is_some());
+            }
+        };
+        let needs_render =
+            synced || driver.needs_settle_frames() || self.cached_options_layer.is_none();
+        if needs_render {
+            if let Err(e) = player.advance(handle, 1.0 / 24.0) {
+                self.last_error = Some(e.to_string());
+            }
+            let _ = driver.sync_options(player, options_menu);
+            match player.render_to_texture_with_generation(handle) {
+                Ok((texture, texture_gen)) => {
+                    self.ruffle_renders_total = self.ruffle_renders_total.saturating_add(1);
+                    let entry = match self.cached_options_layer.take() {
+                        Some(mut existing)
+                            if existing.handle == handle && existing.texture_gen == texture_gen =>
+                        {
+                            existing.tilt = None;
+                            existing.right_fade = false;
+                            existing
+                        }
+                        _ => {
+                            let tv = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                            let flat_bind_group = compositor.create_bind_group(device, &tv);
+                            let tilted_bind_group = compositor.create_tilted_bind_group(device, &tv);
+                            CachedLayerEntry {
+                                handle,
+                                texture_gen,
+                                flat_bind_group,
+                                tilted_bind_group,
+                                hud_warp_bind_group: None,
+                                tilt: None,
+                                right_fade: false,
+                            }
+                        }
+                    };
+                    self.cached_options_layer = Some(entry);
+                }
+                Err(e) => {
+                    self.last_error = Some(e.to_string());
+                }
+            }
+        }
+        Ok(self.cached_options_layer.is_some())
+    }
+
+    /// Renders and composites Borderlands 2's real cooked `UI_Options.Options` SWF over `target`.
+    pub fn encode_options(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        size: (u32, u32),
+        options_menu: &OptionsMenuState,
+    ) -> Result<bool, String> {
+        if !self.render_options(device, queue, size, options_menu)? {
+            return Ok(false);
+        }
+        let (Some(compositor), Some(entry)) =
+            (self.compositor.as_mut(), self.cached_options_layer.as_ref())
+        else {
+            return Ok(false);
+        };
+        let layer_ref = entry.bind_group_for(false);
+        compositor.encode_cached_layers(encoder, target, &[layer_ref]);
+        Ok(true)
+    }
+
+    /// Stores the live host [`wgpu::Instance`] and [`wgpu::Adapter`] so secondary Scaleform stages
+    /// (such as Track 1's `UI_Lobby_LoadCharacter.LoadCharacter`) reuse them directly without
+    /// creating a duplicate `wgpu::Instance` or calling `request_adapter`.
+    pub fn set_wgpu_context(&mut self, instance: wgpu::Instance, adapter: wgpu::Adapter) {
+        self.wgpu_instance = Some(instance);
+        self.wgpu_adapter = Some(adapter);
+    }
+
+    /// True while Track 1's real `UI_Lobby_LoadCharacter.LoadCharacter` SWF stage is active.
+    pub fn is_load_character_open(&self) -> bool {
+        self.load_character_stage.is_some()
+    }
+
+    /// Closes any open `LoadCharacterMovieStage` instance while keeping its converted SWF bundle
+    /// cached for instant re-opening.
+    pub fn close_load_character(&mut self) {
+        self.load_character_stage = None;
+    }
+
+    /// Forwards keyboard/mouse events into the active `LoadCharacterMovieStage`, returning a
+    /// [`crate::load_character_movie::LoadCharacterOutcome`] when the user selects a character or
+    /// cancels (`Esc`).
+    pub fn handle_load_character_window_event(
+        &mut self,
+        event: &winit::event::WindowEvent,
+    ) -> Option<crate::load_character_movie::LoadCharacterOutcome> {
+        self.load_character_stage
+            .as_mut()
+            .and_then(|stage| stage.window_event(event))
+    }
+
+    /// Lazily initializes and composites Track 1's cooked `UI_Lobby_LoadCharacter.LoadCharacter`
+    /// SWF directly over the live 3D `Menumap` scene (`clear_background = false`), returning
+    /// `Ok(false)` when no local BL2 install / GPU adapter is available so callers can fall back
+    /// gracefully.
+    pub fn encode_load_character(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        size: (u32, u32),
+        dt: std::time::Duration,
+    ) -> Result<bool, String> {
+        if self.load_character_boot_failed || size.0 == 0 || size.1 == 0 {
+            return Ok(false);
+        }
+        if self.load_character_stage.is_none() {
+            let (Some(cooked_dir), Some(format)) =
+                (self.cooked_dir.clone(), self.target_format)
+            else {
+                return Ok(false);
+            };
+            if self.load_character_bundle.is_none() {
+                let cancel = std::sync::atomic::AtomicBool::new(false);
+                match crate::load_character_movie::prepare_load_character_swf_bundle_cancellable(
+                    &cooked_dir,
+                    &cancel,
+                ) {
+                    Ok(bundle) => {
+                        self.load_character_bundle = Some(bundle);
+                    }
+                    Err(err) => {
+                        self.load_character_boot_failed = true;
+                        self.last_error = Some(err);
+                        return Ok(false);
+                    }
+                }
+            }
+            let Some(bundle) = self.load_character_bundle.as_ref() else {
+                return Ok(false);
+            };
+            let owsv_dir = std::env::var_os("OW_SAVE_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("local").join("saves"));
+            let entries = crate::load_character_movie::discover_load_character_entries(
+                Some(&owsv_dir),
+                None,
+                &bundle.available_classes,
+                &bundle.strings,
+            );
+            let (Some(instance), Some(adapter)) =
+                (self.wgpu_instance.clone(), self.wgpu_adapter.clone())
+            else {
+                // Never fabricate a duplicate `wgpu::Instance` or call `request_adapter` here:
+                // when no live `Gpu` instance/adapter was provided (e.g. headless synthetic tests),
+                // fall back gracefully to `TitleMenusClik`.
+                return Ok(false);
+            };
+            match crate::load_character_movie::LoadCharacterMovieStage::from_bundle_with_wgpu(
+                instance,
+                adapter,
+                device,
+                queue,
+                format,
+                bundle,
+                entries,
+                size,
+            ) {
+                Ok(stage) => {
+                    self.load_character_stage = Some(stage);
+                }
+                Err(err) => {
+                    self.load_character_boot_failed = true;
+                    self.last_error = Some(err);
+                    return Ok(false);
+                }
+            }
+        }
+        let Some(stage) = self.load_character_stage.as_mut() else {
+            return Ok(false);
+        };
+        stage.encode(device, encoder, target, size, dt, false)?;
+        Ok(true)
+    }
+
     /// Renders (or reuses cached) native Scaleform Front-End Main Menu / Character Select layer and
-    /// composites it over `target` with [`Menu3dTilt`] perspective (lane WAB-INT, AI-assisted
-    /// (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+    /// composites it over `target` with split `4.0°` header / `15.0°` list [`Menu3dTilt`]
+    /// perspective, or renders Borderlands 2's real cooked `UI_Options.Options` SWF when
+    /// `FrontEndPage::Options` is open, or Track 1's real `UI_Lobby_LoadCharacter.LoadCharacter`
+    /// SWF when `FrontEndPage::SelectCharacter` is open.
     pub fn encode_front_end(
         &mut self,
         device: &wgpu::Device,
@@ -6691,6 +7142,27 @@ impl WindowedUiLayer {
         size: (u32, u32),
         state: &FrontEndMenuState,
     ) -> Result<bool, String> {
+        if !state.open || !matches!(state.page, FrontEndPage::SelectCharacter) {
+            self.close_load_character();
+        }
+        if state.open && matches!(state.page, FrontEndPage::SelectCharacter) {
+            if self.encode_load_character(
+                device,
+                queue,
+                encoder,
+                target,
+                size,
+                std::time::Duration::from_millis(16),
+            )? {
+                return Ok(true);
+            }
+        }
+        if state.open && matches!(state.page, FrontEndPage::Options) {
+            let opts = self.front_end_options_menu.clone().unwrap_or_default();
+            if self.encode_options(device, queue, encoder, target, size, &opts)? {
+                return Ok(true);
+            }
+        }
         if !self.render_front_end(device, queue, size, state)? {
             return Ok(false);
         }
@@ -6703,14 +7175,35 @@ impl WindowedUiLayer {
         if use_tilted {
             let tilt = effective_tilt.unwrap_or_else(Menu3dTilt::identity);
             let _ = compositor.update_tilt_uniform(queue, tilt, false);
-            let (left_scissor, right_scissor) = title_menu_split_scissor_rects(size);
-            let layers = [
-                CachedLayerRef::new(&entry.tilted_bind_group, true)
-                    .with_scissor_rect(Some(left_scissor)),
-                CachedLayerRef::new(&entry.flat_bind_group, false)
-                    .with_scissor_rect(Some(right_scissor)),
-            ];
-            compositor.encode_cached_layers_scissored(encoder, target, size, &layers);
+            if let (Some(header_comp), Some((_, _, header_bg)), Some(hdr_tilt)) = (
+                self.header_compositor.as_mut(),
+                self.cached_pause_header_bg.as_ref(),
+                self.cached_pause_header_tilt,
+            ) {
+                let (header_scissor, list_scissor, right_scissor) =
+                    title_menu_split_scissor_rects_3band(size, self.cached_pause_header_split_y);
+                let _ = header_comp.update_tilt_uniform(queue, hdr_tilt, false);
+                let header_layers = [
+                    CachedLayerRef::new(header_bg, true).with_scissor_rect(Some(header_scissor)),
+                ];
+                header_comp.encode_cached_layers_scissored(encoder, target, size, &header_layers);
+                let list_and_right = [
+                    CachedLayerRef::new(&entry.tilted_bind_group, true)
+                        .with_scissor_rect(Some(list_scissor)),
+                    CachedLayerRef::new(&entry.flat_bind_group, false)
+                        .with_scissor_rect(Some(right_scissor)),
+                ];
+                compositor.encode_cached_layers_scissored(encoder, target, size, &list_and_right);
+            } else {
+                let (left_scissor, right_scissor) = title_menu_split_scissor_rects(size);
+                let layers = [
+                    CachedLayerRef::new(&entry.tilted_bind_group, true)
+                        .with_scissor_rect(Some(left_scissor)),
+                    CachedLayerRef::new(&entry.flat_bind_group, false)
+                        .with_scissor_rect(Some(right_scissor)),
+                ];
+                compositor.encode_cached_layers_scissored(encoder, target, size, &layers);
+            }
         } else {
             let layer_ref = entry.bind_group_for(false);
             compositor.encode_cached_layers(encoder, target, &[layer_ref]);

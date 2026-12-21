@@ -447,6 +447,7 @@ pub use menus::{
 use menus::*;
 #[allow(unused_imports)]
 use rerez_maya::*;
+pub use ui_layer::title_menu_split_scissor_rects_3band;
 pub use vendor_cards::HOST_PREVIEW_MIN_SKILL_POINTS;
 
 /// Per-[`ActionBridge`] internal side-channel bridging live [`HostUserOptions`] (4-bus audio +
@@ -793,6 +794,123 @@ struct Wave5BridgeChannel {
     /// Live VM-native Kismet + Matinee presentation state forwarded from `PlayWorld` to `PlayDrawer`
     /// (`Phase 4A`; **UNVERIFIED**).
     kismet_presentation: Option<KismetPresentationBridgeUpdate>,
+    /// Live multi-category Front-End `OptionsMenuState` mirrored from `PlayWorld` into `PlayDrawer`
+    /// so `WindowedUiLayer` renders the real `UI_Options.Options` SWF with live sliders/tabs.
+    front_end_options_menu: Option<OptionsMenuState>,
+    /// Accumulated `(delta_yaw_deg, delta_pitch_deg)` manual orbit delta pushed by `PlayDrawer`
+    /// on `Menumap` (mouse drag / Q-E) and drained into `MenumapCameraRig` by `PlayWorld`.
+    menumap_orbit_delta: (f32, f32),
+    /// Queued click actions from `UI_Options.Options` pushed by `PlayDrawer` to `PlayWorld`.
+    pending_options_actions: Vec<OptionsMenuAction>,
+    /// Selected existing saved character from Track 1's `UI_Lobby_LoadCharacter.LoadCharacter`
+    /// SWF pushed by `PlayDrawer` to `PlayWorld`.
+    pending_loaded_character: Option<crate::load_character_movie::LoadCharacterEntry>,
+    /// True while Track 1's `LoadCharacterMovieStage` owns keyboard/mouse input on
+    /// `FrontEndPage::SelectCharacter`, preventing `W`/`S`/arrow/confirm leaks into `PlayWorld`.
+    load_character_active: bool,
+}
+
+fn publish_front_end_options_menu(bridge: &ActionBridge, menu: Option<OptionsMenuState>) {
+    let key = wave5_bridge_key(bridge);
+    let map = WAVE5_BRIDGE_CHANNELS.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        guard.entry(key).or_default().front_end_options_menu = menu;
+    }
+}
+
+pub fn read_front_end_options_menu(bridge: &ActionBridge) -> Option<OptionsMenuState> {
+    let key = wave5_bridge_key(bridge);
+    let map = WAVE5_BRIDGE_CHANNELS.get()?;
+    map.lock().ok()?.get(&key)?.front_end_options_menu.clone()
+}
+
+pub(super) fn push_menumap_orbit_delta(bridge: &ActionBridge, delta_yaw_deg: f32, delta_pitch_deg: f32) {
+    if !delta_yaw_deg.is_finite() || !delta_pitch_deg.is_finite() {
+        return;
+    }
+    let key = wave5_bridge_key(bridge);
+    let map = WAVE5_BRIDGE_CHANNELS.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        let entry = guard.entry(key).or_default();
+        entry.menumap_orbit_delta.0 += delta_yaw_deg;
+        entry.menumap_orbit_delta.1 += delta_pitch_deg;
+    }
+}
+
+fn take_menumap_orbit_delta(bridge: &ActionBridge) -> (f32, f32) {
+    let key = wave5_bridge_key(bridge);
+    let Some(map) = WAVE5_BRIDGE_CHANNELS.get() else {
+        return (0.0, 0.0);
+    };
+    let Ok(mut guard) = map.lock() else {
+        return (0.0, 0.0);
+    };
+    let Some(ch) = guard.get_mut(&key) else {
+        return (0.0, 0.0);
+    };
+    let out = ch.menumap_orbit_delta;
+    ch.menumap_orbit_delta = (0.0, 0.0);
+    out
+}
+
+pub fn push_front_end_options_action(bridge: &ActionBridge, action: OptionsMenuAction) {
+    let key = wave5_bridge_key(bridge);
+    let map = WAVE5_BRIDGE_CHANNELS.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        guard.entry(key).or_default().pending_options_actions.push(action);
+    }
+}
+
+pub fn push_loaded_character_selection(
+    bridge: &ActionBridge,
+    entry: crate::load_character_movie::LoadCharacterEntry,
+) {
+    let key = wave5_bridge_key(bridge);
+    let map = WAVE5_BRIDGE_CHANNELS.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        guard.entry(key).or_default().pending_loaded_character = Some(entry);
+    }
+}
+
+fn take_loaded_character_selection(
+    bridge: &ActionBridge,
+) -> Option<crate::load_character_movie::LoadCharacterEntry> {
+    let key = wave5_bridge_key(bridge);
+    let map = WAVE5_BRIDGE_CHANNELS.get()?;
+    map.lock().ok()?.get_mut(&key)?.pending_loaded_character.take()
+}
+
+pub fn set_load_character_active(bridge: &ActionBridge, active: bool) {
+    let key = wave5_bridge_key(bridge);
+    let map = WAVE5_BRIDGE_CHANNELS.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        guard.entry(key).or_default().load_character_active = active;
+    }
+}
+
+fn is_load_character_active(bridge: &ActionBridge) -> bool {
+    let key = wave5_bridge_key(bridge);
+    let Some(map) = WAVE5_BRIDGE_CHANNELS.get() else {
+        return false;
+    };
+    map.lock()
+        .ok()
+        .and_then(|g| g.get(&key).map(|ch| ch.load_character_active))
+        .unwrap_or(false)
+}
+
+fn take_front_end_options_actions(bridge: &ActionBridge) -> Vec<OptionsMenuAction> {
+    let key = wave5_bridge_key(bridge);
+    let Some(map) = WAVE5_BRIDGE_CHANNELS.get() else {
+        return Vec::new();
+    };
+    let Ok(mut guard) = map.lock() else {
+        return Vec::new();
+    };
+    let Some(ch) = guard.get_mut(&key) else {
+        return Vec::new();
+    };
+    std::mem::take(&mut ch.pending_options_actions)
 }
 
 static WAVE5_BRIDGE_CHANNELS: std::sync::OnceLock<
@@ -4390,6 +4508,21 @@ impl PlayWorld {
         })
     }
 
+    /// Applies manual orbital camera yaw/pitch deltas (degrees) onto `Menumap`'s orbital rig.
+    pub fn apply_menumap_orbit(&mut self, delta_yaw_deg: f32, delta_pitch_deg: f32) {
+        if let Some(rig) = self.menumap_camera_rig.as_mut() {
+            rig.apply_manual_orbit(delta_yaw_deg, delta_pitch_deg);
+        }
+    }
+
+    /// Advances `Menumap`'s orbital camera rig by `dt_secs` (useful for tests & vista captures).
+    pub fn advance_menumap_camera(&mut self, dt_secs: f32) -> Option<([f32; 3], Rotator, f32)> {
+        self.menumap_camera_rig.as_mut().map(|rig| {
+            let p = rig.advance(dt_secs);
+            (p.eye, p.rotation, p.fov_deg)
+        })
+    }
+
     /// Installs a pre-hydrated [`CampaignMissionRunner`] built off the main thread during map
     /// preparation and records arrival on the current map.
     pub fn with_prehydrated_campaign_missions(mut self, mut runner: CampaignMissionRunner) -> Self {
@@ -4499,8 +4632,12 @@ impl PlayWorld {
         saved_slot_id: u32,
         saved_summary: Option<String>,
     ) -> Self {
+        let prev_mods = self.front_end_menu.loaded_mods_count;
+        let prev_labels = std::mem::take(&mut self.front_end_menu.localized_labels);
         let mut fe = FrontEndMenuState::new(has_saved_session);
         fe.open = open;
+        fe.loaded_mods_count = prev_mods;
+        fe.localized_labels = prev_labels;
         if has_saved_session {
             fe.saved_slot_id = saved_slot_id;
             if let Some(summary) = saved_summary.filter(|s| !s.trim().is_empty()) {
@@ -4521,7 +4658,38 @@ impl PlayWorld {
     /// Stashes a loaded `OWSV` v1 save to apply only if the player selects `Continue` in the Front-End
     /// menu (lane WAB-INT; **UNVERIFIED**).
     pub fn with_pending_continue_save(mut self, save: Option<PlayerSaveGame>) -> Self {
+        if let Some(ref s) = save {
+            let mission = s
+                .missions
+                .iter()
+                .find(|m| m.active_tracked)
+                .or_else(|| s.missions.first())
+                .map(|m| m.mission_path.trim())
+                .filter(|m| !m.is_empty())
+                .map(|m| m.rsplit('.').next().unwrap_or(m).replace('_', " "))
+                .or_else(|| {
+                    let map_m = s.world.last_map_name.trim();
+                    (!map_m.is_empty() && !is_front_end_menu_map(map_m)).then(|| {
+                        if map_m.eq_ignore_ascii_case("Glacial_P") {
+                            "Windshear Waste".to_string()
+                        } else if map_m.eq_ignore_ascii_case("Sanctuary_P") {
+                            "Sanctuary".to_string()
+                        } else {
+                            map_m.to_string()
+                        }
+                    })
+                });
+            if let Some(m) = mission {
+                self.front_end_menu.active_mission_name = m;
+            }
+        }
         self.pending_continue_save = save;
+        self
+    }
+
+    /// Updates the loaded mod count displayed on the Front-End `MODS` menu entry.
+    pub fn with_loaded_mods_count(mut self, count: usize) -> Self {
+        self.front_end_menu.loaded_mods_count = count;
         self
     }
 
@@ -4536,6 +4704,10 @@ impl PlayWorld {
         self.installed_travel_destinations = destinations;
         if let Some(ref dir) = cooked_dir {
             self.try_init_angel_vog_from_cooked(dir);
+            let loc = crate::pause_movie::load_front_end_labels_from_cooked(dir);
+            if !loc.is_empty() {
+                self.front_end_menu.localized_labels = loc;
+            }
         }
         self.cooked_dir = cooked_dir;
         self
@@ -10261,10 +10433,16 @@ impl Simulation for PlayWorld {
             if let Some(hover_idx) = fe_hover
                 && self.front_end_menu.open
                 && self.fly.is_none()
-                && hover_idx < self.front_end_menu.entry_count()
-                && !self.front_end_menu.is_entry_disabled(hover_idx)
             {
-                self.front_end_menu.selected_index = hover_idx;
+                if self.front_end_menu.page == FrontEndPage::Options {
+                    if hover_idx < self.pause_options_menu.row_count() {
+                        self.pause_options_menu.selected = hover_idx;
+                    }
+                } else if hover_idx < self.front_end_menu.entry_count()
+                    && !self.front_end_menu.is_entry_disabled(hover_idx)
+                {
+                    self.front_end_menu.selected_index = hover_idx;
+                }
             }
             if !ft_actions.is_empty() && self.fly.is_none() {
                 self.pending_fast_travel_actions.extend(ft_actions);
@@ -10376,7 +10554,93 @@ impl Simulation for PlayWorld {
                     self.execute_front_end_action(fe_act);
                 }
                 if self.front_end_menu.open {
-                    if ui_cancel {
+                    let mut loaded_character_this_tick = false;
+                    if let Some(loaded_entry) = self
+                        .action_bridge
+                        .as_ref()
+                        .and_then(take_loaded_character_selection)
+                    {
+                        self.apply_loaded_character_entry(loaded_entry);
+                        loaded_character_this_tick = true;
+                    }
+                    let load_char_owns_input = self.front_end_menu.page
+                        == FrontEndPage::SelectCharacter
+                        && self
+                            .action_bridge
+                            .as_ref()
+                            .is_some_and(is_load_character_active);
+                    // Always drain queued Options actions so stale clicks cannot leak into a
+                    // future Options open, and only apply them while `FrontEndPage::Options` is
+                    // active.
+                    let pending_opts_actions = self
+                        .action_bridge
+                        .as_ref()
+                        .map(take_front_end_options_actions)
+                        .unwrap_or_default();
+                    let mut exited_options_this_tick = false;
+                    if self.front_end_menu.page == FrontEndPage::Options {
+                        for opt_act in pending_opts_actions {
+                            match opt_act {
+                                OptionsMenuAction::OptionsChanged(opts) => {
+                                    self.apply_user_options(opts);
+                                }
+                                OptionsMenuAction::SwitchedCategory(cat) => {
+                                    self.pause_options_menu.set_category(cat);
+                                }
+                                OptionsMenuAction::Back => {
+                                    if let Some(act) = self.front_end_menu.back() {
+                                        self.execute_front_end_action(act);
+                                        exited_options_this_tick = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if exited_options_this_tick || loaded_character_this_tick || load_char_owns_input
+                    {
+                        // Do not fall through into Main Menu / TitleMenusClik keyboard navigation
+                        // on the tick Options or LoadCharacter closed, or while Track 1's
+                        // `LoadCharacterMovieStage` owns keyboard/mouse input.
+                    } else if self.front_end_menu.page == FrontEndPage::Options {
+                        if ui_cancel {
+                            if let Some(act) = self.front_end_menu.back() {
+                                self.execute_front_end_action(act);
+                            }
+                        } else {
+                            if ui_tab_toggle || ui_sort != 0 {
+                                let delta = if ui_sort != 0 { ui_sort } else { 1 };
+                                let _ = self.pause_options_menu.cycle_category(delta);
+                            }
+                            if ui_nav < 0 {
+                                let _ = self.pause_options_menu.handle_key_input(PauseMenuKey::Up);
+                            } else if ui_nav > 0 {
+                                let _ = self.pause_options_menu.handle_key_input(PauseMenuKey::Down);
+                            }
+                            if ui_nav_x < 0 {
+                                let _ = self.pause_options_menu.handle_key_input(PauseMenuKey::Left);
+                            } else if ui_nav_x > 0 {
+                                let _ = self.pause_options_menu.handle_key_input(PauseMenuKey::Right);
+                            }
+                            if (ui_confirm || ui_skill_confirm)
+                                && matches!(
+                                    self.pause_options_menu.handle_key_input(PauseMenuKey::Enter),
+                                    Some(OptionsMenuAction::Back)
+                                )
+                                && let Some(act) = self.front_end_menu.back()
+                            {
+                                self.execute_front_end_action(act);
+                            }
+                            if let Some(changed) = self.pause_options_menu.take_options_changed() {
+                                self.apply_user_options(changed);
+                            }
+                            if self.front_end_menu.page == FrontEndPage::Options {
+                                self.front_end_menu.selected_index =
+                                    self.pause_options_menu.selected;
+                            }
+                        }
+                    } else if ui_cancel {
                         if let Some(act) = self.front_end_menu.back() {
                             self.execute_front_end_action(act);
                         }
@@ -10392,9 +10656,30 @@ impl Simulation for PlayWorld {
                             self.execute_front_end_action(act);
                         }
                     }
+                    if let Some(bridge) = self.action_bridge.as_ref() {
+                        let published_opts = if self.front_end_menu.open
+                            && self.front_end_menu.page == FrontEndPage::Options
+                        {
+                            Some(self.pause_options_menu.clone())
+                        } else {
+                            None
+                        };
+                        publish_front_end_options_menu(bridge, published_opts);
+                    }
+                    let (orbit_dyaw, orbit_dpitch) = self
+                        .action_bridge
+                        .as_ref()
+                        .map(take_menumap_orbit_delta)
+                        .unwrap_or((0.0, 0.0));
                     if let Some(rig) = self.menumap_camera_rig.as_mut() {
+                        if orbit_dyaw.abs() > 1e-4 || orbit_dpitch.abs() > 1e-4 {
+                            rig.apply_manual_orbit(orbit_dyaw, orbit_dpitch);
+                        }
                         let target_view = match self.front_end_menu.page {
-                            FrontEndPage::Main => rerez_maya::MenumapCameraView::TitleMain,
+                            FrontEndPage::Main
+                            | FrontEndPage::NetworkOptions
+                            | FrontEndPage::Extras
+                            | FrontEndPage::Mods => rerez_maya::MenumapCameraView::TitleMain,
                             FrontEndPage::SelectCharacter => {
                                 rerez_maya::MenumapCameraView::CharacterSelect
                             }
@@ -15428,9 +15713,9 @@ mod projectile_play_tests {
 
         let natural = maya_renderer_style(false);
         assert_eq!(natural.emissive_color, [0.0, 0.0, 0.0]);
-        assert!((natural.rim_strength - 0.22).abs() < 1e-6);
+        assert!((natural.rim_strength - 0.42).abs() < 1e-6);
         assert!((natural.ink_strength - 0.72).abs() < 1e-6);
-        assert!((natural.specular_intensity - 0.18).abs() < 1e-6);
+        assert!((natural.specular_intensity - 0.22).abs() < 1e-6);
         assert!((natural.metallic - 0.06).abs() < 1e-6);
 
         // UE3 Pawn capsule center sits +80 UU above boots; live `Menumap` `PlayerStandIn`

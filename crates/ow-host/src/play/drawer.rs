@@ -666,6 +666,18 @@ pub struct PlayDrawer {
     pub(super) dialog_subtitle: Option<DialogSubtitleView>,
     /// Active native Front-End Main Menu / Character Select state from the latest snapshot (lane WAB-INT; UNVERIFIED).
     pub(super) front_end_menu: Option<FrontEndMenuState>,
+    /// Active Front-End `UI_Options.Options` state synced from `PlayWorld` (`MENUMAP-EXACT-1`).
+    pub(super) front_end_options_menu: Option<crate::pause_movie::OptionsMenuState>,
+    /// True while the user is dragging the mouse to orbit `Menumap`'s 360° camera (`MENUMAP-EXACT-1`).
+    pub(super) menumap_orbit_dragging: bool,
+    /// Last physical cursor position while dragging `Menumap`'s orbital camera (`MENUMAP-EXACT-1`).
+    pub(super) menumap_drag_last_pos: Option<(f32, f32)>,
+    /// Live wgpu instance/adapter forwarded from `app.rs` (`AdapterDrawer::configure_wgpu_context`)
+    /// so `WindowedUiLayer` reuses the host's live GPU context for `LoadCharacterMovieStage`.
+    pub(super) wgpu_context: Option<(wgpu::Instance, wgpu::Adapter)>,
+    /// Presentation-only elapsed seconds on `Menumap` driving background Claptrap skits and waterfall
+    /// spray even while `PlayWorld` simulation ticks stay paused (`MENUMAP-EXACT-1`; UNVERIFIED).
+    pub(super) menumap_elapsed_sec: f32,
     /// Live rotating minimap state from the latest snapshot (lane WD-INT / WD3; UNVERIFIED).
     pub(super) minimap: Option<MinimapOverlayState>,
     /// Active reticle hitmarker confirmation state from the latest snapshot (lane WD-INT / WD3; UNVERIFIED).
@@ -918,6 +930,11 @@ impl PlayDrawer {
             enemy_health_bars: Vec::new(),
             dialog_subtitle: None,
             front_end_menu: None,
+            front_end_options_menu: None,
+            menumap_orbit_dragging: false,
+            menumap_drag_last_pos: None,
+            wgpu_context: None,
+            menumap_elapsed_sec: 0.0,
             minimap: None,
             hitmarker: None,
             directional_damage: Vec::new(),
@@ -1564,7 +1581,14 @@ impl PlayDrawer {
             if !dt_sec.is_finite() || dt_sec <= 0.0 {
                 return false;
             }
-            let next_t = (dn.elapsed_sec + dt_sec.min(0.25) * dn.time_scale).rem_euclid(dur);
+            let effective_scale = if is_front_end_menu_map(&self.map_name) {
+                // Run `Menumap`'s cooked 200-second Day/Night Matinee live in real time so Helios,
+                // Elpis, clouds, and sunlight drift smoothly across the canyon vista (`MENUMAP-EXACT-1`).
+                1.0
+            } else {
+                dn.time_scale
+            };
+            let next_t = (dn.elapsed_sec + dt_sec.min(0.25) * effective_scale).rem_euclid(dur);
             dn.elapsed_sec = if next_t == 0.0 { 0.0 } else { next_t };
             None
         };
@@ -1600,6 +1624,33 @@ impl PlayDrawer {
         }
         let sample = dn.cycle.sample_at(dn.elapsed_sec);
         let mut next_lighting = self.lighting.with_daynight_sample(&dn.base_lights, &sample);
+        if is_front_end_menu_map(&self.map_name) {
+            // Preserve daytime ground bounce lift scaled by current sun intensity so Menumap's
+            // live 200 s Day/Night cycle stays crisp in daylight and deepens cleanly at dusk/night
+            // (**UNVERIFIED** host calibration).
+            let day_scale = (next_lighting.sun[0]
+                .max(next_lighting.sun[1])
+                .max(next_lighting.sun[2])
+                / 2.0)
+                .clamp(0.15, 1.0);
+            if let Some((raw_u, raw_l)) = next_lighting.fog.raw_sky {
+                next_lighting.fog.raw_sky = Some((
+                    [
+                        raw_u[0].max(0.55 * day_scale),
+                        raw_u[1].max(0.62 * day_scale),
+                        raw_u[2].max(0.76 * day_scale),
+                    ],
+                    [
+                        raw_l[0].max(0.62 * day_scale),
+                        raw_l[1].max(0.54 * day_scale),
+                        raw_l[2].max(0.46 * day_scale),
+                    ],
+                ));
+            }
+            if next_lighting.rim_color().is_none() {
+                next_lighting = next_lighting.with_rim_color(Some([0.47, 0.59, 0.83]));
+            }
+        }
         if has_extended
             && let Some(ext) = dn.base_lights.day_night_extended.as_ref()
         {
@@ -1622,6 +1673,144 @@ impl PlayDrawer {
             renderer.set_sky_time_of_day(forced_sky_strip.or(sample.sky_time_of_day));
         }
         true
+    }
+
+    /// Sets or clears the Front-End Options menu state directly (also used by headless GPU proof
+    /// tests rendering `UI_Options.Options`; `MENUMAP-EXACT-1`).
+    pub fn set_front_end_options_menu(
+        &mut self,
+        options: Option<crate::pause_movie::OptionsMenuState>,
+    ) {
+        self.front_end_options_menu = options.clone();
+        if let Some(ui) = self.ui.as_mut() {
+            ui.set_front_end_options_menu(options);
+        }
+    }
+
+    /// Synchronously loads `Char_ClapTrap` into `self.story_actors` for deterministic headless
+    /// `Menumap` captures (`MENUMAP-EXACT-1`).
+    pub fn preload_menumap_claptrap_sync(&mut self) -> bool {
+        if self
+            .story_actors
+            .has_archetype(ow_assets::story_cast::StoryActorArchetype::Claptrap)
+        {
+            return true;
+        }
+        let Some(cooked_dir) = self.cooked.as_deref() else {
+            return false;
+        };
+        let cast = ow_assets::story_cast::load_story_cast_for_map(
+            cooked_dir,
+            &self.map_name,
+            &[ow_assets::story_cast::StoryActorArchetype::Claptrap],
+        );
+        self.story_actors.ingest_loaded_cast(cast);
+        self.story_actors
+            .has_archetype(ow_assets::story_cast::StoryActorArchetype::Claptrap)
+    }
+
+    /// Builds the animated background Claptrap draw instance placed on `Menumap`'s ridge/shack
+    /// area behind `PlayerStandIn_2` (cooked `Menumap.upk` `SkeletalMeshActor_0` `Char_ClapTrap`
+    /// plus periodic waving/patrol skits; **UNVERIFIED** host patrol motion).
+    pub fn menumap_background_claptrap_instance(
+        elapsed_sec: f32,
+    ) -> crate::story_actors::StoryActorDrawInstance {
+        let t = if elapsed_sec.is_finite() && elapsed_sec >= 0.0 {
+            elapsed_sec
+        } else {
+            0.0
+        };
+        // Smooth 24-second skit loop around the ridge/shack overlook behind Maya:
+        // Claptrap rolls smoothly between the cooked `SkeletalMeshActor_0` shack anchor and the
+        // canyon vista ridge, pausing to wave/talk in view during orbit and main-menu vistas.
+        let phase = (t % 24.0) / 24.0;
+        let walk_t = if phase < 0.35 {
+            phase / 0.35
+        } else if phase < 0.55 {
+            1.0
+        } else if phase < 0.90 {
+            1.0 - (phase - 0.55) / 0.35
+        } else {
+            0.0
+        };
+        // Cooked `Menumap.upk` `SkeletalMeshActor_0` anchor `(25596.96, 5815.96, 24198.17)` on
+        // the background shack/ridge overlook, patrolling across the ridge toward the sunlit bluff.
+        let start = [26_680.0_f32, 4_120.0_f32, 24_245.0_f32];
+        let end = [26_840.0_f32, 4_290.0_f32, 24_252.0_f32];
+        let pos = [
+            start[0] + (end[0] - start[0]) * walk_t,
+            start[1] + (end[1] - start[1]) * walk_t,
+            start[2] + (end[2] - start[2]) * walk_t,
+        ];
+        let moving = phase < 0.35 || (0.55..0.90).contains(&phase);
+        let yaw_rad = if phase < 0.35 {
+            0.82_f32
+        } else if phase < 0.55 {
+            -1.15_f32 + (ow_core::num::sin_f64(f64::from(t) * 2.0) as f32) * 0.18
+        } else if phase < 0.90 {
+            -2.32_f32
+        } else {
+            -1.05_f32 + (ow_core::num::sin_f64(f64::from(t) * 1.8) as f32) * 0.15
+        };
+        crate::story_actors::StoryActorDrawInstance {
+            id: "menumap_claptrap".to_string(),
+            archetype: ow_assets::story_cast::StoryActorArchetype::Claptrap,
+            feet_pos_uu: pos,
+            yaw_rad,
+            scale_mul: 1.0,
+            anim_role: if moving {
+                ow_assets::story_cast::StoryAnimRole::Move
+            } else {
+                ow_assets::story_cast::StoryAnimRole::Talk
+            },
+            anim_time_sec: t,
+            visible: true,
+            emissive_tint: [0.0, 0.0, 0.0],
+            matinee_driven: false,
+        }
+    }
+
+    /// Builds `Menumap`'s waterfall mist & spray [`AmbientVfxState`] placed at the cooked
+    /// `Prop_Water.Meshes.FallsTall` waterfall coordinates (`[27865.95, 3742.25, 23909.64]`,
+    /// `[28150.05, 3757.24, 23953.78]`, `[23767.11, 6186.49, 24220.91]`; **UNVERIFIED** particle
+    /// tuning).
+    pub fn menumap_waterfall_ambient_vfx() -> AmbientVfxState {
+        use crate::ambient_vfx::{AmbientEmitter, AmbientEmitterKind, CookedCascadeProfile};
+        let template = "Menumap.FX_Water.Part_WaterfallMist";
+            let placements: [([f32; 3], f32, u32); 6] = [
+                // Right-foreground cliff waterfall base + rising spray crest (bottom-right of Main Menu)
+                ([27_865.95, 3_742.25, 24_020.0], 2.2, 0x57A7_0001),
+                ([27_895.0, 3_752.0, 24_145.0], 1.8, 0x57A7_0002),
+                ([28_040.0, 3_755.0, 24_080.0], 2.1, 0x57A7_0003),
+                ([28_150.05, 3_757.24, 24_040.0], 2.0, 0x57A7_0004),
+                ([27_940.0, 3_760.0, 24_200.0], 1.6, 0x57A7_0006),
+                // Distant canyon waterfall mist (visible during 360° orbit vista)
+                ([23_767.11, 6_186.49, 24_245.0], 2.4, 0x57A7_0005),
+            ];
+        let emitters: Vec<AmbientEmitter> = placements
+            .iter()
+            .enumerate()
+            .map(|(idx, &(loc, scale, seed))| AmbientEmitter {
+                level: "Menumap".to_string(),
+                path: format!("Menumap.PersistentLevel.WaterfallSpray_{idx}"),
+                template: template.to_string(),
+                kind: AmbientEmitterKind::SteamVent,
+                location: loc,
+                rotation: Rotator::default(),
+                scale,
+                seed,
+            })
+            .collect();
+        AmbientVfxState::from_emitters(emitters, true).with_cascade_profile(
+            template,
+            CookedCascadeProfile {
+                color_rgb: Some([0.92, 0.96, 1.0]),
+                alpha: Some(0.42),
+                size_uu: Some(82.0),
+                lifetime_sec: Some(3.0),
+                spawn_rate: Some(4.0),
+            },
+        )
     }
 
     /// Uploads dynamic point and spot lights into the scene renderer (lane V4).
@@ -1818,7 +2007,19 @@ impl PlayDrawer {
     }
 
     /// Attaches a windowed Ruffle [`WindowedUiLayer`] (`UiCompositor` over the 3D scene; lane H-PLAY-SYNC).
+    /// Shares the live host [`wgpu::Instance`] and [`wgpu::Adapter`] with `WindowedUiLayer` so
+    /// secondary Scaleform stages (`LoadCharacterMovieStage`) never fabricate a second instance.
+    pub fn configure_wgpu_context(&mut self, instance: wgpu::Instance, adapter: wgpu::Adapter) {
+        if let Some(ui) = self.ui.as_mut() {
+            ui.set_wgpu_context(instance.clone(), adapter.clone());
+        }
+        self.wgpu_context = Some((instance, adapter));
+    }
+
     pub fn with_ui(mut self, mut ui: WindowedUiLayer) -> PlayDrawer {
+        if let Some((ref inst, ref adapter)) = self.wgpu_context {
+            ui.set_wgpu_context(inst.clone(), adapter.clone());
+        }
         if let Some(view) = self.extracted_badass_rank_view.clone() {
             let _ = ui.set_badass_rank_view(view);
         }
@@ -3908,8 +4109,27 @@ pub(super) fn draw_world(
             && let Some((raw_u, raw_l)) = podium_lighting.fog.raw_sky
         {
             podium_lighting.exposure = 1.0;
-            podium_lighting.sky_upper = raw_u;
-            podium_lighting.sky_lower = raw_l;
+            // Warm Pandora rim-lit cel skin shading on `PlayerStandIn_2` matching `Menumap.upk`'s
+            // `PostProcessVolume_0` (`RimShader_Color = (0.47, 0.59, 0.83)`) + sunlit golden bounce
+            // so Maya's face & skin read warm instead of flat cold gray-white (**UNVERIFIED**).
+            podium_lighting.sky_upper = [
+                (raw_u[0] * 0.96).max(0.46),
+                (raw_u[1] * 0.98).max(0.50),
+                (raw_u[2] * 1.02).max(0.56),
+            ];
+            podium_lighting.sky_lower = [
+                (raw_l[0] * 1.24).max(0.76),
+                (raw_l[1] * 1.04).max(0.56),
+                (raw_l[2] * 0.78).max(0.36),
+            ];
+            podium_lighting.sun = [
+                podium_lighting.sun[0] * 1.20,
+                podium_lighting.sun[1] * 1.03,
+                podium_lighting.sun[2] * 0.84,
+            ];
+            if podium_lighting.rim_color().is_none() {
+                podium_lighting = podium_lighting.with_rim_color(Some([0.47, 0.59, 0.83]));
+            }
         }
         podium_maya.prepare_at_feet(
             device,
@@ -4381,6 +4601,17 @@ impl Drawer for PlayDrawer {
             if let Some(pp) = self.post_process.as_mut() {
                 pp.tonemapper_scale = pp.tonemapper_scale.max(1.55);
                 pp.desaturation = pp.desaturation.min(0.06);
+                if pp.rim_shader_color.is_none() {
+                    pp.rim_shader_color = Some([0.47, 0.59, 0.83]);
+                }
+            }
+            if self.lighting.rim_color().is_none() {
+                self.lighting = self.lighting.with_rim_color(Some([0.47, 0.59, 0.83]));
+            }
+            if self.ambient_vfx.is_none() {
+                let mut vfx = Self::menumap_waterfall_ambient_vfx();
+                vfx.step(1.25);
+                self.ambient_vfx = Some(vfx);
             }
         }
         let mut renderer = if let Some(gpu_textures) = &mut gpu_textures {
@@ -4597,15 +4828,22 @@ impl Drawer for PlayDrawer {
             arms.set_player_view_offset(self.live_viewmodel_offset_xyz);
         }
         // Auto-start background cooked 3D story actor cast loading if not already spawned in `main.rs`
-        // (lane STORY-C3, AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED).
+        // (lane STORY-C3 + `MENUMAP-EXACT-1` background Claptrap on `Menumap`; UNVERIFIED).
         if self.story_cast_handle.is_none()
             && !self.story_actors.is_loading()
             && self.story_actors.loaded_archetype_count() == 0
             && !self.map_name.is_empty()
-            && !is_front_end_menu_map(&self.map_name)
             && let Some(cooked_dir) = self.cooked.as_deref()
         {
-            self.story_actors.start_background_load(cooked_dir, &self.map_name);
+            if is_front_end_menu_map(&self.map_name) {
+                self.story_cast_handle = Some(crate::story_actors::spawn_story_cast_loader(
+                    cooked_dir.to_path_buf(),
+                    self.map_name.clone(),
+                    vec![ow_assets::story_cast::StoryActorArchetype::Claptrap],
+                ));
+            } else {
+                self.story_actors.start_background_load(cooked_dir, &self.map_name);
+            }
         }
         if self.inventory_prewarm_enabled
             && self.prewarm_maya_rx.is_none()
@@ -4653,12 +4891,103 @@ impl Drawer for PlayDrawer {
             || self.fast_travel_menu.is_some()
             || self.vendor_ui.is_some()
         {
+            // When Track 1's real `UI_Lobby_LoadCharacter.LoadCharacter` SWF is open for
+            // `[C] Select Character` / `SELECT CHARACTER`, route all keyboard/mouse input
+            // directly into `LoadCharacterMovieStage`.
+            if self.front_end_menu.as_ref().is_some_and(|fe| {
+                fe.open && fe.page == crate::pause_movie::FrontEndPage::SelectCharacter
+            }) && self
+                .ui
+                .as_ref()
+                .is_some_and(WindowedUiLayer::is_load_character_open)
+            {
+                let outcome = self
+                    .ui
+                    .as_mut()
+                    .and_then(|u| u.handle_load_character_window_event(event));
+                if let (Some(outcome), Some(bridge)) = (outcome, self.action_bridge.as_ref()) {
+                    if let Some(u) = self.ui.as_mut() {
+                        u.close_load_character();
+                    }
+                    super::set_load_character_active(bridge, false);
+                    match outcome {
+                        crate::load_character_movie::LoadCharacterOutcome::Cancelled => {
+                            bridge.push_front_end_action(FrontEndMenuAction::BackToMain);
+                        }
+                        crate::load_character_movie::LoadCharacterOutcome::Selected(entry) => {
+                            if entry.is_create_new() {
+                                bridge.push_front_end_action(FrontEndMenuAction::StartNewGame {
+                                    class: entry.class,
+                                });
+                            } else {
+                                super::push_loaded_character_selection(bridge, entry);
+                            }
+                        }
+                    }
+                }
+                return;
+            }
             match event {
+                WindowEvent::KeyboardInput { event: key_ev, .. }
+                    if key_ev.state == ElementState::Pressed
+                        && self.front_end_menu.is_some() =>
+                {
+                    if let (Some(fe_state), Some(bridge)) =
+                        (self.front_end_menu.as_ref(), self.action_bridge.as_ref())
+                    {
+                        match key_ev.physical_key {
+                            winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::KeyN)
+                                if !key_ev.repeat
+                                    && fe_state.page == crate::pause_movie::FrontEndPage::Main =>
+                            {
+                                bridge.push_front_end_action(
+                                    FrontEndMenuAction::CycleNetworkMode,
+                                );
+                            }
+                            winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::KeyM)
+                                if !key_ev.repeat
+                                    && fe_state.page == crate::pause_movie::FrontEndPage::Main =>
+                            {
+                                bridge.push_front_end_action(FrontEndMenuAction::OpenMods);
+                            }
+                            winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::KeyQ)
+                                if fe_state.page == crate::pause_movie::FrontEndPage::Main =>
+                            {
+                                super::push_menumap_orbit_delta(bridge, -6.0, 0.0);
+                            }
+                            winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::KeyE)
+                                if fe_state.page == crate::pause_movie::FrontEndPage::Main =>
+                            {
+                                super::push_menumap_orbit_delta(bridge, 6.0, 0.0);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 WindowEvent::CursorMoved { position, .. } => {
                     if position.x.is_finite() && position.y.is_finite() {
                         let px = position.x as f32;
                         let py = position.y as f32;
+                        let prev_drag = self.menumap_drag_last_pos;
                         self.last_cursor_physical_pos = Some((px, py));
+                        if self.menumap_orbit_dragging {
+                            self.menumap_drag_last_pos = Some((px, py));
+                            if let (Some((lx, ly)), Some(bridge)) =
+                                (prev_drag, self.action_bridge.as_ref())
+                            {
+                                let dx = (px - lx).clamp(-120.0, 120.0);
+                                let dy = (py - ly).clamp(-120.0, 120.0);
+                                if dx.abs() > 0.01 || dy.abs() > 0.01 {
+                                    // Host manual orbit drag sensitivity (`0.25 deg/px` yaw,
+                                    // `0.12 deg/px` pitch; **UNVERIFIED** in running game).
+                                    super::push_menumap_orbit_delta(
+                                        bridge,
+                                        dx * 0.25,
+                                        -dy * 0.12,
+                                    );
+                                }
+                            }
+                        }
                         let viewport = self.size.or(self.window).unwrap_or((1280, 720));
                         let in_bounds = viewport.0 > 0
                             && viewport.1 > 0
@@ -4670,7 +4999,20 @@ impl Drawer for PlayDrawer {
                             let norm_x = px / viewport.0 as f32;
                             let norm_y = py / viewport.1 as f32;
                             if let Some(ref mut fe_state) = self.front_end_menu {
-                                if let Some(idx) = self
+                                if fe_state.page == crate::pause_movie::FrontEndPage::Options
+                                    && let Some(ref mut opts_state) = self.front_end_options_menu
+                                {
+                                    if let Some(idx) = self
+                                        .ui
+                                        .as_ref()
+                                        .filter(|u| u.is_bl2_options_ready() || u.is_bl2_pause_ready())
+                                        .and_then(|u| {
+                                            u.handle_options_hover(norm_x, norm_y, opts_state)
+                                        })
+                                    {
+                                        bridge.set_front_end_hover(idx);
+                                    }
+                                } else if let Some(idx) = self
                                     .ui
                                     .as_ref()
                                     .filter(|u| u.is_bl2_pause_ready())
@@ -4698,6 +5040,26 @@ impl Drawer for PlayDrawer {
                 }
                 WindowEvent::Focused(false) => {
                     self.last_cursor_physical_pos = None;
+                    self.menumap_orbit_dragging = false;
+                    self.menumap_drag_last_pos = None;
+                }
+                WindowEvent::MouseInput {
+                    state: ElementState::Released,
+                    button: MouseButton::Right | MouseButton::Left,
+                    ..
+                } => {
+                    self.menumap_orbit_dragging = false;
+                    self.menumap_drag_last_pos = None;
+                }
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    button: MouseButton::Right,
+                    ..
+                } if self.front_end_menu.as_ref().is_some_and(|fe| {
+                    fe.page == crate::pause_movie::FrontEndPage::Main
+                }) => {
+                    self.menumap_orbit_dragging = true;
+                    self.menumap_drag_last_pos = self.last_cursor_physical_pos;
                 }
                 WindowEvent::MouseInput {
                     state: ElementState::Pressed,
@@ -4719,13 +5081,32 @@ impl Drawer for PlayDrawer {
                         let norm_x = px / viewport.0 as f32;
                         let norm_y = py / viewport.1 as f32;
                         if let Some(ref mut fe_state) = self.front_end_menu {
-                            if let Some(action) = self
+                            if fe_state.page == crate::pause_movie::FrontEndPage::Options
+                                && let Some(ref mut opts_state) = self.front_end_options_menu
+                            {
+                                if let Some(action) = self
+                                    .ui
+                                    .as_ref()
+                                    .filter(|u| u.is_bl2_options_ready() || u.is_bl2_pause_ready())
+                                    .and_then(|u| {
+                                        u.handle_options_click(norm_x, norm_y, opts_state)
+                                    })
+                                {
+                                    super::push_front_end_options_action(bridge, action);
+                                }
+                            } else if let Some(action) = self
                                 .ui
                                 .as_ref()
                                 .filter(|u| u.is_bl2_pause_ready())
                                 .and_then(|u| u.handle_front_end_click(norm_x, norm_y, fe_state))
                             {
                                 bridge.push_front_end_action(action);
+                            } else if norm_x > 0.45
+                                && fe_state.page == crate::pause_movie::FrontEndPage::Main
+                            {
+                                // Dragging on the right 55% 3D viewport orbits `Menumap`'s camera.
+                                self.menumap_orbit_dragging = true;
+                                self.menumap_drag_last_pos = Some((px, py));
                             }
                         } else if let Some(ref pause_state) = self.pause_menu {
                             // Never fall through to invisible centered fallback hitboxes when native
@@ -5544,6 +5925,13 @@ impl Drawer for PlayDrawer {
             ));
         }
         if let Some(bridge) = self.action_bridge.as_ref() {
+            let fe_opts = super::read_front_end_options_menu(bridge);
+            if fe_opts != self.front_end_options_menu {
+                self.front_end_options_menu = fe_opts.clone();
+                if let Some(ui) = self.ui.as_mut() {
+                    ui.set_front_end_options_menu(fe_opts);
+                }
+            }
             if let Some(hunter) = bridge.take_selected_vault_hunter()
                 && let Some(ui) = self.ui.as_mut()
             {
@@ -5728,6 +6116,25 @@ impl Drawer for PlayDrawer {
         // Advance presentation-only Pandora Day/Night Matinee lighting (zero heap allocation,
         // outside PlayWorld simulation so --walk and --slice-gate stay bit-identical; PERF-WIRE).
         self.advance_day_night(dt.as_secs_f32());
+        if is_front_end_menu_map(&self.map_name) {
+            let dt_s = dt.as_secs_f32();
+            if dt_s.is_finite() && dt_s > 0.0 {
+                self.menumap_elapsed_sec += dt_s.min(0.25);
+                if let Some(ambient) = self.ambient_vfx.as_mut() {
+                    ambient.step(dt_s.min(0.25));
+                }
+            }
+            let claptrap = Self::menumap_background_claptrap_instance(self.menumap_elapsed_sec);
+            if let Some(existing) = self
+                .pending_story_actors
+                .iter_mut()
+                .find(|a| a.id == "menumap_claptrap")
+            {
+                *existing = claptrap;
+            } else {
+                self.pending_story_actors.push(claptrap);
+            }
+        }
         let renderer = self.renderer.as_mut().ok_or("the scene is not attached")?;
         if !self.pending_door_updates.is_empty() {
             for u in self.pending_door_updates.drain(..) {
@@ -6085,7 +6492,13 @@ impl Drawer for PlayDrawer {
             if let Some(ref fe_state) = self.front_end_menu {
                 bl2_front_end_ready =
                     ui.encode_front_end(device, queue, encoder, target, size, fe_state)?;
+                if let Some(bridge) = self.action_bridge.as_ref() {
+                    super::set_load_character_active(bridge, ui.is_load_character_open());
+                }
             } else if let Some(ref pause_state) = self.pause_menu {
+                if let Some(bridge) = self.action_bridge.as_ref() {
+                    super::set_load_character_active(bridge, false);
+                }
                 bl2_pause_ready =
                     ui.encode_pause(device, queue, encoder, target, size, pause_state)?;
             } else if mission_turn_in_open {
@@ -6687,6 +7100,10 @@ impl Drawer for PlayDrawer {
 impl crate::app::AdapterDrawer for PlayDrawer {
     fn configure_adapter(&mut self, device_type: wgpu::DeviceType) {
         PlayDrawer::configure_adapter(self, device_type);
+    }
+
+    fn configure_wgpu_context(&mut self, instance: wgpu::Instance, adapter: wgpu::Adapter) {
+        PlayDrawer::configure_wgpu_context(self, instance, adapter);
     }
 }
 

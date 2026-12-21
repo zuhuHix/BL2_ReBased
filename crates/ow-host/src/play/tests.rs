@@ -5843,15 +5843,16 @@ fn wab_front_end_script_directive_keyboard_navigation_and_quit() {
     // Without a saved session, Continue (0) is disabled so selection lands on New Game (1).
     assert_eq!(fe.selected_index, 1);
 
-    // 2. Interactive keyboard navigation: SelectCharacter -> pick Siren -> Back -> StartNewGame -> closes Front-End.
+    // 2. Interactive keyboard navigation across the authentic 10-entry Main Menu:
+    //    SelectCharacter (5) -> pick Siren -> Back -> Options (6) -> Back -> NewGame (1) -> live play.
     let mut sim = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
         .with_front_end_open(true, false, 1, None);
     let s0 = sim.step(&[], FRAME_60).unwrap();
     assert_eq!(s0.front_end_menu.as_ref().unwrap().selected_index, 1); // New Game
 
-    // Move Down to Select Character (2) and press Enter.
+    // Move Down 4 steps from New Game (1) to Select Character (5) and press Enter.
     let mut down = PlayActions::default();
-    down.ui_nav = 1;
+    down.ui_nav = 4;
     let _ = sim.step(&[HostCommand::PlayActions(down)], FRAME_60).unwrap();
     let mut confirm = PlayActions::default();
     confirm.ui_confirm = true;
@@ -5861,7 +5862,7 @@ fn wab_front_end_script_directive_keyboard_navigation_and_quit() {
         FrontEndPage::SelectCharacter
     );
 
-    // Confirm Siren (index 0) and press Escape to go back to Main.
+    // Confirm Siren (index 0) and press Escape to go back to Main on Select Character (5).
     let s_sel = sim.step(&[HostCommand::PlayActions(confirm)], FRAME_60).unwrap();
     assert_eq!(
         s_sel.front_end_menu.as_ref().unwrap().selected_class,
@@ -5871,36 +5872,22 @@ fn wab_front_end_script_directive_keyboard_navigation_and_quit() {
     cancel.ui_cancel = true;
     let s_back = sim.step(&[HostCommand::PlayActions(cancel)], FRAME_60).unwrap();
     assert_eq!(s_back.front_end_menu.as_ref().unwrap().page, FrontEndPage::Main);
+    assert_eq!(s_back.front_end_menu.as_ref().unwrap().selected_index, 5);
 
-    // Move Up from Select Character (2) to New Game (1) and press Enter -> opens New Game character select!
-    let mut up = PlayActions::default();
-    up.ui_nav = -1;
-    let _ = sim.step(&[HostCommand::PlayActions(up)], FRAME_60).unwrap();
-    let s_new_char = sim.step(&[HostCommand::PlayActions(confirm)], FRAME_60).unwrap();
-    assert_eq!(
-        s_new_char.front_end_menu.as_ref().unwrap().page,
-        FrontEndPage::SelectCharacter
-    );
-    assert!(s_new_char.front_end_menu.as_ref().unwrap().new_game_select);
-    // Pressing Escape from New Game character select returns to Main with NEW GAME (index 1) focused!
-    let s_back_ng = sim.step(&[HostCommand::PlayActions(cancel)], FRAME_60).unwrap();
-    assert_eq!(s_back_ng.front_end_menu.as_ref().unwrap().page, FrontEndPage::Main);
-    assert_eq!(s_back_ng.front_end_menu.as_ref().unwrap().selected_index, 1);
-    assert!(!s_back_ng.front_end_menu.as_ref().unwrap().new_game_select);
-    // Navigate down to Options (3), open it, and verify Escape returns to Main on Options (3).
-    let mut down2 = PlayActions::default();
-    down2.ui_nav = 2;
-    let _ = sim.step(&[HostCommand::PlayActions(down2)], FRAME_60).unwrap();
+    // Navigate down 1 step to Options (6), open it, and verify Escape returns to Main on Options (6).
+    let mut down1 = PlayActions::default();
+    down1.ui_nav = 1;
+    let _ = sim.step(&[HostCommand::PlayActions(down1)], FRAME_60).unwrap();
     let s_opt = sim.step(&[HostCommand::PlayActions(confirm)], FRAME_60).unwrap();
     assert_eq!(s_opt.front_end_menu.as_ref().unwrap().page, FrontEndPage::Options);
     let s_back_opt = sim.step(&[HostCommand::PlayActions(cancel)], FRAME_60).unwrap();
     assert_eq!(s_back_opt.front_end_menu.as_ref().unwrap().page, FrontEndPage::Main);
-    assert_eq!(s_back_opt.front_end_menu.as_ref().unwrap().selected_index, 3);
-    // Move back up to New Game (1), enter New Game character select, and confirm Siren -> live play!
-    let mut up2 = PlayActions::default();
-    up2.ui_nav = -2;
-    let _ = sim.step(&[HostCommand::PlayActions(up2)], FRAME_60).unwrap();
-    let _ = sim.step(&[HostCommand::PlayActions(confirm)], FRAME_60).unwrap();
+    assert_eq!(s_back_opt.front_end_menu.as_ref().unwrap().selected_index, 6);
+
+    // Move back up 5 steps to New Game (1) and press Enter -> directly emits StartNewGame!
+    let mut up5 = PlayActions::default();
+    up5.ui_nav = -5;
+    let _ = sim.step(&[HostCommand::PlayActions(up5)], FRAME_60).unwrap();
     let s_play = sim.step(&[HostCommand::PlayActions(confirm)], FRAME_60).unwrap();
     assert!(
         s_play.front_end_menu.is_none(),
@@ -5908,11 +5895,12 @@ fn wab_front_end_script_directive_keyboard_navigation_and_quit() {
     );
     assert!(!s_play.finished);
 
-    // 3. Re-open Front-End, navigate to Quit (4), confirm -> sets Snapshot::finished = true.
+    // 3. Re-open Front-End, wrap Up from New Game (1) past disabled Continue (0) to Quit (9),
+    //    and confirm -> sets Snapshot::finished = true.
     let mut quit_sim = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
         .with_front_end_open(true, false, 1, None);
     let mut to_quit = PlayActions::default();
-    to_quit.ui_nav = 3; // 1 (NewGame) -> 2 (SelectChar) -> 3 (Options) -> 4 (Quit)
+    to_quit.ui_nav = -1; // 1 (NewGame) -> wraps past disabled 0 (Continue) -> 9 (Quit)
     let _ = quit_sim.step(&[HostCommand::PlayActions(to_quit)], FRAME_60).unwrap();
     let s_quit = quit_sim.step(&[HostCommand::PlayActions(confirm)], FRAME_60).unwrap();
     assert!(s_quit.finished, "Quit from Front-End must set finished=true");

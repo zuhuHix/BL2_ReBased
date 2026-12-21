@@ -1588,6 +1588,14 @@ pub(super) const MENUMAP_SWAY_MAX_UU: f32 = 0.60;
 /// Maximum idle handheld camera breathing angular sway in degrees (`UNVERIFIED`).
 #[allow(dead_code)]
 pub(super) const MENUMAP_SWAY_MAX_DEG: f32 = 0.15;
+/// Idle delay (seconds) before `WillowSeqAct_InterpMenu_0` begins its automatic 360° orbital pan
+/// around `InterpActor_0` (`IdleTime = 20.0` in `Menumap.upk`).
+pub(super) const MENUMAP_ORBIT_IDLE_DELAY_SECS: f64 = 20.0;
+/// Automatic orbit angular velocity (deg/s) matching `WillowSeqAct_InterpMenu_0` (`AutoPlayRate = 0.5`
+/// over 30 s -> 60 s full 360° revolution = `6.0 deg/s`; `UNVERIFIED` live).
+pub(super) const MENUMAP_ORBIT_AUTO_DEG_PER_SEC: f64 = 6.0;
+/// Maximum clamped pitch offset (degrees) during idle or manual `Menumap` orbital camera pan.
+pub(super) const MENUMAP_ORBIT_PITCH_MAX_DEG: f64 = 7.0;
 
 const MENUMAP_FOV_MIN_DEG: f64 = 25.0;
 const MENUMAP_FOV_MAX_DEG: f64 = 120.0;
@@ -1676,6 +1684,9 @@ impl MenumapCameraView {
                 }
             }
             FrontEndPage::Options => MenumapCameraView::Options,
+            FrontEndPage::NetworkOptions
+            | FrontEndPage::Extras
+            | FrontEndPage::Mods => MenumapCameraView::TitleMain,
         }
     }
 }
@@ -2166,6 +2177,11 @@ pub(super) struct MenumapCameraRig {
     transition_duration_s: f64,
     idle_time_s: f64,
     sway_enabled: bool,
+    orbit_pivot: [f64; 3],
+    auto_orbit_enabled: bool,
+    idle_orbit_elapsed_s: f64,
+    manual_orbit_yaw_deg: f64,
+    manual_orbit_pitch_deg: f64,
 }
 
 #[allow(dead_code)]
@@ -2267,7 +2283,11 @@ impl MenumapCameraRig {
             Some(base_rot),
             &stage.stand_ins,
         );
-        Self::with_presets(presets, MenumapCameraView::TitleMain)
+        let mut rig = Self::with_presets(presets, MenumapCameraView::TitleMain);
+        // `InterpActor_0` sits ~43.8 uu above `PlayerStandIn_2.Location.Z` (`24316.6` vs `24272.8`).
+        rig.orbit_pivot = [stand_in_raw[0], stand_in_raw[1], stand_in_raw[2] + 43.8];
+        rig.auto_orbit_enabled = true;
+        rig
     }
 
     /// Constructs a rig parametrically from a base camera eye, grounded podium feet position, and
@@ -2353,6 +2373,7 @@ impl MenumapCameraRig {
         }
         let initial_anchor = presets[&initial];
         let duration = f64::from(MENUMAP_DOLLY_DURATION_SECS);
+        let pivot = initial_anchor.target;
         Self {
             presets,
             active_view: initial,
@@ -2362,7 +2383,65 @@ impl MenumapCameraRig {
             transition_duration_s: duration,
             idle_time_s: 0.0,
             sway_enabled: true,
+            orbit_pivot: pivot,
+            auto_orbit_enabled: false,
+            idle_orbit_elapsed_s: 0.0,
+            manual_orbit_yaw_deg: 0.0,
+            manual_orbit_pitch_deg: 0.0,
         }
+    }
+
+    /// Enables or disables automatic 360° idle orbital motion after `MENUMAP_ORBIT_IDLE_DELAY_SECS`.
+    pub(super) fn set_auto_orbit_enabled(&mut self, enabled: bool) {
+        self.auto_orbit_enabled = enabled;
+    }
+
+    /// Applies bounded manual orbital camera deltas (`delta_yaw_deg` wraps across `360°`;
+    /// `delta_pitch_deg` clamps strictly into `[-7.0°, +7.0°]`) and resets the 20 s idle orbit
+    /// delay cleanly (`WillowSeqAct_InterpMenu_0` manual inspect).
+    pub(super) fn apply_manual_orbit(&mut self, delta_yaw_deg: f32, delta_pitch_deg: f32) {
+        if delta_yaw_deg.is_finite() {
+            let next_yaw = (self.manual_orbit_yaw_deg + f64::from(delta_yaw_deg)).rem_euclid(360.0);
+            self.manual_orbit_yaw_deg = if next_yaw.is_finite() { next_yaw } else { 0.0 };
+        }
+        if delta_pitch_deg.is_finite() {
+            self.manual_orbit_pitch_deg = (self.manual_orbit_pitch_deg
+                + f64::from(delta_pitch_deg))
+            .clamp(-MENUMAP_ORBIT_PITCH_MAX_DEG, MENUMAP_ORBIT_PITCH_MAX_DEG);
+        }
+        self.idle_orbit_elapsed_s = 0.0;
+    }
+
+    /// Resets manual and idle orbital camera offsets cleanly back to `TitleMain`.
+    #[allow(dead_code)]
+    pub(super) fn reset_orbit(&mut self) {
+        self.manual_orbit_yaw_deg = 0.0;
+        self.manual_orbit_pitch_deg = 0.0;
+        self.idle_orbit_elapsed_s = 0.0;
+    }
+
+    /// Current effective orbital yaw offset (degrees) combining idle + manual orbit.
+    #[allow(dead_code)]
+    pub(super) fn orbit_yaw_deg(&self) -> f64 {
+        let auto = self.auto_orbit_yaw_deg();
+        (auto + self.manual_orbit_yaw_deg).rem_euclid(360.0)
+    }
+
+    fn auto_orbit_yaw_deg(&self) -> f64 {
+        if !self.sway_enabled || !matches!(self.active_view, MenumapCameraView::TitleMain) {
+            return 0.0;
+        }
+        let excess = self.idle_orbit_elapsed_s - MENUMAP_ORBIT_IDLE_DELAY_SECS;
+        if !excess.is_finite() || excess <= 0.0 {
+            return 0.0;
+        }
+        // Smooth 2.0 s quadratic ramp-in into continuous 360° orbit (`AutoPlayRate = 0.5`, 6 deg/s).
+        let ramp = if excess < 2.0 {
+            0.5 * excess * excess / 2.0
+        } else {
+            1.0 + (excess - 2.0)
+        };
+        (ramp * MENUMAP_ORBIT_AUTO_DEG_PER_SEC).rem_euclid(360.0)
     }
 
     /// Enables or disables subtle idle handheld breathing sway (builder style).
@@ -2441,10 +2520,14 @@ impl MenumapCameraRig {
     }
 
     /// Begins a smooth ease-out cubic dolly transition to `view` from the rig's current unswayed
-    /// pose (no-op if `view` is already active).
+    /// pose (no-op if `view` is already active). Resets manual/idle 360° orbit whenever leaving
+    /// `TitleMain` so `Options` / `SelectCharacter` never inherit a tilted Main Menu orbit.
     pub(super) fn set_view(&mut self, view: MenumapCameraView) {
         if self.active_view == view {
             return;
+        }
+        if view != MenumapCameraView::TitleMain {
+            self.reset_orbit();
         }
         let current = self.current_base_anchor();
         let next_target = self.preset(view);
@@ -2456,6 +2539,9 @@ impl MenumapCameraRig {
 
     /// Snaps immediately to `view` with zero transition lag.
     pub(super) fn snap_to_view(&mut self, view: MenumapCameraView) {
+        if view != MenumapCameraView::TitleMain {
+            self.reset_orbit();
+        }
         let anchor = self.preset(view);
         self.active_view = view;
         self.start_anchor = anchor;
@@ -2512,6 +2598,19 @@ impl MenumapCameraRig {
             let step = dt_f64.min(MENUMAP_SWAY_MAX_STEP_SECS);
             let next_idle = (self.idle_time_s + step).rem_euclid(MENUMAP_SWAY_CLOCK_WRAP_SECS);
             self.idle_time_s = if next_idle.is_finite() { next_idle } else { 0.0 };
+            if self.active_view == MenumapCameraView::TitleMain {
+                let orbit_period = 360.0 / MENUMAP_ORBIT_AUTO_DEG_PER_SEC;
+                let ramp_end = MENUMAP_ORBIT_IDLE_DELAY_SECS + 2.0;
+                let advanced = self.idle_orbit_elapsed_s + dt_f64.min(600.0);
+                // Wrap post-ramp steady-state time around `ramp_end` (`22.0 s`) so `auto_orbit_yaw_deg`
+                // stays exact across every 60 s revolution with zero ~6° ramp-reentry pop.
+                let wrapped = if advanced <= ramp_end {
+                    advanced
+                } else {
+                    ramp_end + (advanced - ramp_end).rem_euclid(orbit_period)
+                };
+                self.idle_orbit_elapsed_s = if wrapped.is_finite() { wrapped } else { 0.0 };
+            }
         }
         self.pose()
     }
@@ -2533,6 +2632,68 @@ impl MenumapCameraRig {
     pub(super) fn pose(&self) -> MenumapCameraPose {
         let a = self.current_base_anchor();
         let base_rot = a.resolved_rotation();
+        let orbit_active = self.active_view == MenumapCameraView::TitleMain;
+        let auto_yaw = if orbit_active && self.auto_orbit_enabled {
+            self.auto_orbit_yaw_deg()
+        } else {
+            0.0
+        };
+        let manual_yaw = if orbit_active {
+            self.manual_orbit_yaw_deg
+        } else {
+            0.0
+        };
+        let manual_pitch = if orbit_active {
+            self.manual_orbit_pitch_deg
+        } else {
+            0.0
+        };
+        let total_yaw_deg = auto_yaw + manual_yaw;
+        let auto_pitch = if auto_yaw.abs() > 1e-5 {
+            sin_f64(auto_yaw.to_radians() * 2.0) * 3.5
+        } else {
+            0.0
+        };
+        let total_pitch_deg = (auto_pitch + manual_pitch)
+            .clamp(-MENUMAP_ORBIT_PITCH_MAX_DEG, MENUMAP_ORBIT_PITCH_MAX_DEG);
+
+        if total_yaw_deg.abs() > 1e-5 || total_pitch_deg.abs() > 1e-5 {
+            let pivot = self.orbit_pivot;
+            let rel_x = a.eye[0] - pivot[0];
+            let rel_y = a.eye[1] - pivot[1];
+            let rel_z = a.eye[2] - pivot[2];
+            let rad = total_yaw_deg.to_radians();
+            let (s, c) = (sin_f64(rad), cos_f64(rad));
+            let rot_x = rel_x * c - rel_y * s;
+            let rot_y = rel_x * s + rel_y * c;
+            let pitch_z = sin_f64(total_pitch_deg.to_radians()) * 14.0;
+            let eye = [
+                (pivot[0] + rot_x) as f32,
+                (pivot[1] + rot_y) as f32,
+                (pivot[2] + rel_z + pitch_z) as f32,
+            ];
+            let rotation = frame::normalize(Rotator::new(
+                base_rot
+                    .pitch
+                    .wrapping_add(menumap_deg_to_rotator_units(total_pitch_deg)),
+                base_rot
+                    .yaw
+                    .wrapping_add(menumap_deg_to_rotator_units(total_yaw_deg)),
+                base_rot.roll,
+            ));
+            let target = menumap_target_along_rotator(
+                [f64::from(eye[0]), f64::from(eye[1]), f64::from(eye[2])],
+                rotation,
+                MENUMAP_LIVE_CAMERA_HORIZ_DIST_UU,
+            );
+            return MenumapCameraPose {
+                eye,
+                target: [target[0] as f32, target[1] as f32, target[2] as f32],
+                fov_deg: a.fov_deg.clamp(MENUMAP_FOV_MIN_DEG, MENUMAP_FOV_MAX_DEG) as f32,
+                rotation,
+            };
+        }
+
         if !self.sway_enabled {
             return MenumapCameraPose {
                 eye: [a.eye[0] as f32, a.eye[1] as f32, a.eye[2] as f32],
@@ -2776,10 +2937,10 @@ pub(super) fn maya_renderer_style(hologram: bool) -> MayaRendererStyle {
         MayaRendererStyle {
             emissive_color: [0.0, 0.0, 0.0],
             ink_strength: 0.72,
-            specular_intensity: 0.18,
+            specular_intensity: 0.22,
             specular_power: 24.0,
             metallic: 0.06,
-            rim_strength: 0.22,
+            rim_strength: 0.42,
         }
     }
 }
@@ -3155,6 +3316,195 @@ pub(super) struct RerezMayaRenderer {
     pub(super) lobby_shadow_passes: Vec<PodiumContactShadowPass>,
     /// Number of secondary lobby shadow passes uploaded for the current frame.
     pub(super) active_secondary_shadow_count: usize,
+    /// Lazy per-Vault-Hunter cooked 3rd-person weapon mesh held in the right-hand socket on
+    /// `PlayerStandIn_2` (`Default__PlayerStandIn.bDisplayGear = True`; `UNVERIFIED` attachment).
+    pub(super) podium_weapon_cache: BTreeMap<VaultHunterId, Option<LoadedPodiumWeapon>>,
+    /// True when the active podium hero's held weapon was skinned and is ready to draw this frame.
+    pub(super) podium_weapon_ready: bool,
+}
+
+/// Cooked 3rd-person BL2 weapon mesh skinned into `PlayerStandIn_2`'s right-hand weapon socket.
+pub(super) struct LoadedPodiumWeapon {
+    pub(super) gpu: SkinnedMesh,
+    pub(super) bind_palette: Vec<Mat4>,
+}
+
+/// Resolves the canonical Gestalt weapon definition export path in `Startup.upk` for each Vault
+/// Hunter's podium display gear (`UNVERIFIED` default starter selection).
+fn podium_weapon_gestalt_path(class: VaultHunterClass) -> &'static str {
+    match class {
+        VaultHunterClass::Siren => "Weap_SMG.GestaltDef_SMG",
+        VaultHunterClass::Commando => "Weap_AssaultRifles.GestaltDef_AssaultRifle",
+        VaultHunterClass::Gunzerker => "Weap_Pistol.GestaltDef_Pistol",
+        VaultHunterClass::Assassin => "Weap_SniperRifles.GestaltDef_SniperRifle",
+        VaultHunterClass::Mechromancer => "Weap_Shotguns.GestaltDef_Shotgun",
+        VaultHunterClass::Psycho => "Weap_Pistol.GestaltDef_Pistol",
+    }
+}
+
+/// Loads one coherent cooked 3rd-person BL2 weapon mesh (Body + Barrel + Grip + Stock/Sight) from
+/// `Startup.upk` for `PlayerStandIn_2`'s right-hand weapon socket (`bDisplayGear = True`).
+fn load_podium_weapon_from_cooked(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    scene_format: wgpu::TextureFormat,
+    cooked: &Path,
+    class: VaultHunterClass,
+) -> Option<LoadedPodiumWeapon> {
+    let startup_path = ow_core::install::resolve_or_join(cooked, "Startup.upk").ok()?;
+    let pkg = ow_package::package::Package::load(&startup_path).ok()?;
+    let gestalt_path = podium_weapon_gestalt_path(class);
+    let def_exp = pkg.find_export(gestalt_path).ok().flatten()?;
+    let def = ow_assets::gestalt_mesh::decode_gestalt_def(&pkg, def_exp).ok()?;
+    // Pick one coherent fragment per major part group (body, barrel, grip, stock, sight) so the
+    // weapon renders as a single crisp gun instead of overlapping every manufacturer variant.
+    let mut picked: Vec<&str> = Vec::new();
+    for prefix in ["Body", "Barrel", "Grip", "Stock", "Sight"] {
+        if let Some(frag) = def
+            .parts
+            .iter()
+            .find(|f| {
+                let lo = f.fragment_name.to_ascii_lowercase();
+                let pref = prefix.to_ascii_lowercase();
+                (lo.starts_with(&pref) || lo.contains(&format!("_{pref}")))
+                    && !lo.contains("none")
+                    && (lo.contains("maliwan")
+                        || lo.contains("dahl")
+                        || lo.contains("hyperion")
+                        || lo.contains("jakobs"))
+            })
+            .or_else(|| {
+                def.parts.iter().find(|f| {
+                    let lo = f.fragment_name.to_ascii_lowercase();
+                    let pref = prefix.to_ascii_lowercase();
+                    (lo.starts_with(&pref) || lo.contains(&format!("_{pref}")))
+                        && !lo.contains("none")
+                })
+            })
+            && !picked.contains(&frag.fragment_name.as_str())
+        {
+            picked.push(frag.fragment_name.as_str());
+        }
+    }
+    if picked.is_empty() {
+        for f in def.parts.iter().take(4) {
+            picked.push(f.fragment_name.as_str());
+        }
+    }
+    let assembled = ow_assets::gestalt_mesh::assemble_gestalt_weapon(&pkg, def_exp, &picked).ok()?;
+    let skeleton = Skeleton::new(&assembled.mesh).ok()?;
+    let bind_pose = skeleton.bind_pose();
+    let bind_palette: Vec<Mat4> = skin_matrices(&skeleton, &bind_pose)
+        .iter()
+        .map(Affine::to_engine)
+        .collect();
+    let normals = if assembled.normals.len() == assembled.mesh.vertices.len() {
+        assembled.normals.clone()
+    } else {
+        bind_normals(&assembled.mesh)
+    };
+    let slot_count = assembled
+        .mesh
+        .sections
+        .iter()
+        .map(|s| usize::from(s.material) + 1)
+        .max()
+        .unwrap_or(1)
+        .max(assembled.material_paths.len());
+    let mut specs = Vec::with_capacity(slot_count);
+    for slot_idx in 0..slot_count {
+        // Resolve the material's cooked diffuse texture from `Startup.upk` / TFC when present.
+        let mat_path = assembled
+            .material_paths
+            .get(slot_idx)
+            .map(String::as_str)
+            .unwrap_or("");
+        let mut gpu_diffuse = None;
+        if !mat_path.is_empty()
+            && let Ok(Some(mat_exp)) = pkg.find_export(mat_path)
+            && let Ok(Some(tex_ref)) = find_diffuse_texture_ref_in_material(&pkg, mat_exp)
+            && let Ok(tex) = ow_assets::texture::read_texture_for_gpu(
+                &pkg,
+                tex_ref,
+                4,
+                &ow_package::props::NoArrayTypes,
+                cooked,
+            )
+        {
+            gpu_diffuse = Some(tex);
+        }
+        let color_fallback = if gpu_diffuse.is_some() {
+            [1.0, 1.0, 1.0]
+        } else {
+            // Gunmetal dark charcoal / Maliwan steel fallback when material uses Master_Gun.
+            [0.14, 0.17, 0.21]
+        };
+        specs.push(SkinnedMaterialSpec {
+            base: SkinnedMaterialInput {
+                diffuse_tint: color_fallback,
+                ..SkinnedMaterialInput::default()
+            },
+            gpu_diffuse,
+            ..SkinnedMaterialSpec::default()
+        });
+    }
+    let shared = Arc::new(SkinnedSharedPipelines::new(device, scene_format));
+    let gpu = SkinnedMesh::new_with_shared_pipelines_and_mip_cap(
+        device,
+        queue,
+        shared,
+        &assembled.mesh,
+        Some(&normals),
+        &specs,
+        Some(PODIUM_SLOT_MIP_CAP),
+    )
+    .ok()?;
+    Some(LoadedPodiumWeapon { gpu, bind_palette })
+}
+
+/// Scans a cooked `MaterialInstanceConstant` / `Material` export's `TextureParameterValues` for a
+/// diffuse texture reference (`p_Diffuse`, `Diffuse`, or first texture parameter).
+fn find_diffuse_texture_ref_in_material(
+    pkg: &ow_package::package::Package,
+    mat_exp: i32,
+) -> Result<Option<i32>, ow_package::package::PackageError> {
+    let Ok(tagged) = ow_package::props::read_tagged(pkg, mat_exp, 4, &HeroMatiArrayTyper) else {
+        return Ok(None);
+    };
+    let mut first_tex: Option<i32> = None;
+    for entry in &tagged.entries {
+        if entry.name.eq_ignore_ascii_case("TextureParameterValues")
+            && let ow_package::props::PropValue::Array(items) = &entry.value
+        {
+            for item in items {
+                if let ow_package::props::PropValue::Struct { fields, .. } = item {
+                    let mut pname = String::new();
+                    let mut tref: i32 = 0;
+                    for f in fields {
+                        if f.name.eq_ignore_ascii_case("ParameterName")
+                            && let ow_package::props::PropValue::Name(n) = &f.value
+                        {
+                            pname = n.clone();
+                        } else if f.name.eq_ignore_ascii_case("ParameterValue")
+                            && let ow_package::props::PropValue::Object(r) = &f.value
+                        {
+                            tref = *r;
+                        }
+                    }
+                    if tref > 0 {
+                        let lo = pname.to_ascii_lowercase();
+                        if lo.contains("diffuse") || lo.contains("dif") {
+                            return Ok(Some(tref));
+                        }
+                        if first_tex.is_none() {
+                            first_tex = Some(tref);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(first_tex)
 }
 
 impl RerezMayaRenderer {
@@ -3172,6 +3522,8 @@ impl RerezMayaRenderer {
             active_lobby_shadows: Vec::new(),
             lobby_shadow_passes: Vec::new(),
             active_secondary_shadow_count: 0,
+            podium_weapon_cache: BTreeMap::new(),
+            podium_weapon_ready: false,
         }
     }
 
@@ -3280,7 +3632,6 @@ impl RerezMayaRenderer {
     /// `Menumap` podium hero's right-hand weapon socket (`Weapon` / `R_Weapon_Bone` / `RightHand`),
     /// or `None` when not in `Podium`/`Lobby` mode, not ready, or the skeleton carries no weapon
     /// socket (`UNVERIFIED` host attachment pose).
-    #[allow(dead_code)]
     pub(super) fn podium_weapon_socket_transform(&self) -> Option<[[f32; 4]; 4]> {
         let affine = self.podium_weapon_socket_affine()?;
         let mat = affine.to_engine();
@@ -3566,6 +3917,7 @@ impl RerezMayaRenderer {
         visual: Option<RerezMayaVisual>,
     ) {
         self.ready_to_draw = false;
+        self.podium_weapon_ready = false;
         self.active_draw_target = None;
         self.active_contact_shadow = None;
         self.active_lobby_draws.clear();
@@ -3696,6 +4048,7 @@ impl RerezMayaRenderer {
         hologram: bool,
     ) {
         self.ready_to_draw = false;
+        self.podium_weapon_ready = false;
         self.active_draw_target = None;
         self.active_contact_shadow = None;
         self.active_lobby_draws.clear();
@@ -3823,6 +4176,43 @@ impl RerezMayaRenderer {
         self.active_contact_shadow = contact_shadow;
         self.active_draw_target = Some(ActiveDrawTarget::Podium(active_id));
         self.ready_to_draw = true;
+
+        // Wire `podium_weapon_socket_transform()` so the active Vault Hunter on `PlayerStandIn_2`
+        // holds their equipped 3rd-person weapon (`Default__PlayerStandIn.bDisplayGear = True`).
+        if let Some(socket_cols) = self.podium_weapon_socket_transform() {
+            let base_socket_affine = self.podium_weapon_socket_affine();
+            if !self.podium_weapon_cache.contains_key(&active_id) {
+                let loaded_wpn = cooked.and_then(|dir| {
+                    load_podium_weapon_from_cooked(device, queue, scene_format, dir, active_class)
+                });
+                self.podium_weapon_cache.insert(active_id, loaded_wpn);
+            }
+            if let Some(Some(wpn)) = self.podium_weapon_cache.get_mut(&active_id) {
+                // Adjust 3rd-person Gestalt weapon local grip orientation so the receiver sits
+                // naturally in Maya's relaxed right hand (barrel angled forward/downward clear of
+                // her torso & leg instead of pointing vertically straight into her chest;
+                // `UNVERIFIED` host 3rd-person grip calibration).
+                let grip_adjust = Placement::new(
+                    [-4.0, 4.5, -2.5],
+                    Rotator::new(-10_500, 1_800, 0),
+                    0.76,
+                    [1.0, 1.0, 1.0],
+                )
+                .affine();
+                let socket_affine = grip_adjust
+                    .zip(base_socket_affine)
+                    .map(|(g, sock)| g.then(&sock));
+                let socket_mat = socket_affine
+                    .filter(|a| a.is_finite())
+                    .map(|a| a.to_engine())
+                    .unwrap_or(Mat4 { cols: socket_cols });
+                if wpn.gpu.skin(queue, encoder, &wpn.bind_palette, &socket_mat).is_ok() {
+                    wpn.gpu.set_foot_grounding(None);
+                    wpn.gpu.set_view(queue, vp, lighting);
+                    self.podium_weapon_ready = true;
+                }
+            }
+        }
     }
 
     /// Skins up to [`MENUMAP_LOBBY_MAX_SLOTS`] (`4`) simultaneous Vault Hunter stand-ins
@@ -3843,6 +4233,7 @@ impl RerezMayaRenderer {
         slots: &[MenumapLobbySlot],
     ) {
         self.ready_to_draw = false;
+        self.podium_weapon_ready = false;
         self.active_draw_target = None;
         self.active_contact_shadow = None;
         self.active_lobby_draws.clear();
@@ -4023,6 +4414,11 @@ impl RerezMayaRenderer {
                     loaded.body_gpu.draw_in(pass);
                     if let Some((_, _, head_gpu)) = loaded.head.as_ref() {
                         head_gpu.draw_in(pass);
+                    }
+                    if self.podium_weapon_ready
+                        && let Some(Some(wpn)) = self.podium_weapon_cache.get(&id)
+                    {
+                        wpn.gpu.draw_in(pass);
                     }
                 }
             }
@@ -4239,7 +4635,7 @@ mod tests {
 
         let podium = maya_renderer_style(false);
         assert_eq!(podium.emissive_color, [0.0, 0.0, 0.0]);
-        assert!((podium.rim_strength - 0.22).abs() < 1e-6);
+        assert!((podium.rim_strength - 0.42).abs() < 1e-6);
 
         assert_eq!(maya_grounded_feet_pos([10.0, 20.0, 180.0]), [10.0, 20.0, 100.0]);
         assert_eq!(maya_standin_feet_pos([10.0, 20.0, 186.0]), [10.0, 20.0, 100.0]);
