@@ -422,14 +422,15 @@ pub use combat::{
 #[allow(unused_imports)]
 use combat::*;
 pub use drawer::{
-    AsyncWeaponVisualWorker, Dynamic3dPropRenderer, PlayDrawer, RenderFrameInterpolator,
-    WorldSkeletalPropLayer, angel_vog_live_overrides_from_params,
+    AsyncWeaponVisualWorker, Dynamic3dPropRenderer, MAX_SM3_BULLYMONG_PILES, PlayDrawer,
+    RenderFrameInterpolator, WorldSkeletalPropLayer, angel_vog_live_overrides_from_params,
     classify_impact_surface_and_decal, collect_cooked_tfc_source_stamps,
     companion_camera_telemetry_path, deduplicate_world_skeletal_placements,
-    is_excluded_world_skeletal_prop, is_rotating_fan_name, live_render_overrides_from_params,
-    load_world_map_extras_cpu, mission_tracker_unlocked_for_hud,
-    post_process_live_overrides_from_params, render_projectile_visual_frame,
-    render_projectile_visual_frame_with_surface,
+    filter_decoded_world_skeletal_props_against_positions, is_excluded_world_skeletal_prop,
+    is_rotating_fan_name, live_render_overrides_from_params, load_world_map_extras_cpu,
+    mission_tracker_unlocked_for_hud, post_process_live_overrides_from_params,
+    render_projectile_visual_frame, render_projectile_visual_frame_with_surface,
+    split_bullymong_piles_for_sm3,
 };
 #[allow(unused_imports)]
 use drawer::*;

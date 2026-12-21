@@ -25,10 +25,12 @@ use ow_host::ambient_vfx::{AmbientEmitterKind, AmbientVfxState, classify_emitter
 use ow_host::app::{AdapterDrawer, compute_fps_cap_wait_until};
 use ow_host::audio::cues::PlayAudioBridge;
 use ow_host::audio::{
-    AudioMixer, FootstepSurface, PcmClip, SpatialAmbientLoopManager, SpatialAudioListener,
+    AudioEngine, AudioMixer, FootstepSurface, PcmClip, SpatialAmbientLoopManager,
+    SpatialAudioListener,
 };
 use ow_host::early_campaign::StoryWorldSfxEvent;
 use ow_host::hud_movie::Bl2HudDriver;
+use ow_host::interact::{LootContainerKind, LootContainerMeshHint, LootContainerTransformUpdate};
 use ow_host::loadout::WeaponFamily;
 use ow_host::pause_movie::{
     FpsCapPreset, HostUserOptions, OptionsCategory, OptionsMenuState, OptionsRow, PauseMenuKey,
@@ -36,11 +38,11 @@ use ow_host::pause_movie::{
 };
 use ow_host::play::ui_layer::{WindowedUiLayer, bl2_hud_state_from_sim_snapshot};
 use ow_host::play::{
-    AsyncWeaponVisualWorker, Dynamic3dPropRenderer, PlayDrawReport, PlayDrawer,
-    ProjectileVisualFrame, RenderFrameInterpolator, WorldSkeletalPropLayer,
+    AsyncWeaponVisualWorker, Dynamic3dPropRenderer, MAX_SM3_BULLYMONG_PILES, PlayDrawReport,
+    PlayDrawer, ProjectileVisualFrame, RenderFrameInterpolator, WorldSkeletalPropLayer,
     classify_impact_surface_and_decal, deduplicate_world_skeletal_placements,
     is_excluded_world_skeletal_prop, is_rotating_fan_name, load_world_map_extras_cpu,
-    render_projectile_visual_frame_with_surface,
+    render_projectile_visual_frame_with_surface, split_bullymong_piles_for_sm3,
 };
 use ow_host::projectiles::{
     ThrownRockVisualSample, boulder_world_matrix, generate_faceted_boulder_mesh,
@@ -651,6 +653,227 @@ fn async_weapon_worker_render_interpolation_p1_init_30fps_and_level_up_forwardin
         Some(35.1),
     );
     assert!(ads_full < hip, "ADS viewmodel FOV ({ads_full}) must narrow below hip ({hip})");
+}
+
+#[test]
+fn review_regressions_vsync_rev0_exclusions_pile_overflow_lockfree_rms_spatial_rewind_and_worker_disconnect() {
+    // 1. CLI `--no-vsync` preservation: `PlayDrawer::desired_presentation_settings()` returns `None`
+    //    while `last_applied_options_rev == 0`, so Frame 1 never clobbers CLI `--no-vsync`!
+    let report = Rc::new(RefCell::new(PlayDrawReport::default()));
+    let drawer_default = PlayDrawer::new_headless(Rc::clone(&report));
+    assert_eq!(
+        AdapterDrawer::desired_presentation_settings(&drawer_default),
+        None,
+        "rev 0 must return None so CLI --no-vsync is preserved on Frame 1"
+    );
+    let mut custom_opts = HostUserOptions::default();
+    custom_opts.vsync = false;
+    custom_opts.fps_cap = FpsCapPreset::Fps144;
+    let drawer_with_opts = PlayDrawer::new_headless(report).with_user_options(custom_opts);
+    assert_eq!(
+        AdapterDrawer::desired_presentation_settings(&drawer_with_opts),
+        Some((false, Some(144)))
+    );
+
+    // 2. `is_excluded_world_skeletal_prop` rejects substring collisions (`golden` != `den`,
+    //    `wooden` != `den`, `warden` != `den`) and excludes combat fire emitters in `ambient_vfx`.
+    assert!(is_excluded_world_skeletal_prop(
+        "TheWorld.PersistentLevel.SkeletalMeshActor_1",
+        "Prop_Loot.Meshes.Skel_GoldenChest"
+    ));
+    assert!(is_excluded_world_skeletal_prop(
+        "TheWorld.PersistentLevel.SkeletalMeshActor_2",
+        "Prop_Loot.Meshes.Skel_WoodenCrate"
+    ));
+    assert!(is_excluded_world_skeletal_prop(
+        "TheWorld.PersistentLevel.SkeletalMeshActor_3",
+        "Char_Warden.Meshes.Skel_Warden"
+    ));
+    assert!(is_excluded_world_skeletal_prop(
+        "TheWorld.PersistentLevel.SkeletalMeshActor_4",
+        "Char_Bullymong.Meshes.Skel_Bullymong"
+    ));
+    assert!(!is_excluded_world_skeletal_prop(
+        "TheWorld.PersistentLevel.SkeletalMeshActor_5",
+        "Prop_Glacial.Meshes.Skel_Bullymong_DenHole"
+    ));
+    for combat_tpl in [
+        "FX_Weapon.Particles.Flamethrower_Flame",
+        "FX_Weapon.Particles.Muzzle_Flame_Bandit",
+        "FX_Combat.Particles.Fire_Projectile_Trail",
+        "FX_Status.Particles.Fire_Dot_Loop",
+    ] {
+        assert_eq!(
+            classify_emitter_template(combat_tpl),
+            None,
+            "combat emitter {combat_tpl} must be excluded from AmbientEmitterKind::FireFlame"
+        );
+    }
+
+    // 3. `split_bullymong_piles_for_sm3` routes only the first `MAX_SM3_BULLYMONG_PILES` (32) finite
+    //    piles to SM3 and retains overflow + non-finite piles in fallback so zero piles vanish!
+    let mut updates = Vec::new();
+    for i in 0..(MAX_SM3_BULLYMONG_PILES + 8) {
+        updates.push(LootContainerTransformUpdate {
+            id: i as u32,
+            kind: LootContainerKind::TrashPile,
+            mesh_hint: LootContainerMeshHint::BullymongPile,
+            pos: [i as f32 * 50.0, 0.0, 0.0],
+            yaw_rad: 0.0,
+            lid_open_fraction: 0.0,
+            lid_pitch_rad: 0.0,
+            glow_intensity: 0.8,
+        });
+    }
+    updates.push(LootContainerTransformUpdate {
+        id: 999,
+        kind: LootContainerKind::TrashPile,
+        mesh_hint: LootContainerMeshHint::BullymongPile,
+        pos: [f32::NAN, 0.0, 0.0],
+        yaw_rad: 0.0,
+        lid_open_fraction: 0.0,
+        lid_pitch_rad: 0.0,
+        glow_intensity: 0.8,
+    });
+    let (sm3_piles, fallback) = split_bullymong_piles_for_sm3(&updates, true);
+    assert_eq!(sm3_piles.len(), MAX_SM3_BULLYMONG_PILES);
+    assert_eq!(
+        fallback.len(),
+        9,
+        "8 overflow piles + 1 non-finite pile must stay on fallback container layer"
+    );
+
+    // 4. `SpatialAmbientLoopManager` excludes failed emitters from `select_nearest_active` and never
+    //    inserts failed events into `active`.
+    let mut amb_mgr = SpatialAmbientLoopManager::new().with_max_active_emitters(1);
+    amb_mgr.push_emitter("Glacial_Audio", "A_Fail", [50.0, 0.0, 0.0], 1000.0, "Ak_Bogus_Fail");
+    amb_mgr.push_emitter("Glacial_Audio", "B_Next", [150.0, 0.0, 0.0], 1000.0, "Ak_Playable_Next");
+    let mut engine = AudioEngine::new_headless(None, 48_000);
+    let listener = SpatialAudioListener {
+        eye: [0.0, 0.0, 0.0],
+        forward: [1.0, 0.0, 0.0],
+        right: [0.0, 1.0, 0.0],
+    };
+    // First update attempts A_Fail -> fails -> 0 active slots wasted, A_Fail marked failed.
+    assert_eq!(amb_mgr.update(&listener, &mut engine, 0.1), 0);
+    // `select_nearest_active` now promotes B_Next into the 1-slot budget!
+    let selected = amb_mgr.select_nearest_active(listener.eye);
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].0, 1);
+
+    // 5. Lock-free `AudioEngine::voice_over_rms()`: holding `engine.mixer().lock()` MUST NOT
+    //    block `engine.voice_over_rms()` on the same thread!
+    {
+        let mut mixer_guard = engine.mixer().lock().unwrap();
+        let clip = Arc::new(PcmClip {
+            sample_rate: 48_000,
+            channels: 1,
+            samples: vec![0.4_f32; 1024],
+        });
+        mixer_guard.set_voice_over(99, clip, 1.0);
+        let mut buf = vec![0.0_f32; 512];
+        mixer_guard.mix_into_stereo(&mut buf);
+        // Call `engine.voice_over_rms()` WHILE `mixer_guard` is held on this thread!
+        let rms = engine.voice_over_rms();
+        assert!(
+            (rms - 0.4).abs() < 0.05,
+            "lock-free voice_over_rms must read ~0.4 even while mixer mutex is held, got {rms}"
+        );
+        mixer_guard.stop_all();
+        assert_eq!(
+            engine.voice_over_rms(),
+            0.0,
+            "stop_all must reset lock-free voice_over_rms to 0.0 immediately"
+        );
+    }
+
+    // 6. `RenderFrameInterpolator::record_snapshot` resets `prev <- curr` when `sim_time < prev`
+    //    (map transition / respawn time rewind).
+    let mut interp = RenderFrameInterpolator::new();
+    let actor_a = StoryActorDrawInstance {
+        id: "npc_1".to_string(),
+        archetype: StoryActorArchetype::Claptrap,
+        feet_pos_uu: [100.0, 0.0, 0.0],
+        yaw_rad: 0.0,
+        scale_mul: 1.0,
+        anim_role: StoryAnimRole::Idle,
+        anim_time_sec: 0.0,
+        visible: true,
+        emissive_tint: [1.0, 1.0, 1.0],
+        matinee_driven: false,
+    };
+    let mut actor_b = actor_a.clone();
+    actor_b.feet_pos_uu = [500.0, 0.0, 0.0];
+    interp.record_snapshot(
+        Duration::from_secs(10),
+        ([5.0, 0.0, 0.0], [0.0; 3]),
+        1.0,
+        Some(70.0),
+        &[actor_a],
+    );
+    // Rewind `sim_time` to 0s (new map / respawn).
+    interp.record_snapshot(
+        Duration::from_secs(0),
+        ([0.0, 0.0, 0.0], [0.0; 3]),
+        0.0,
+        Some(90.0),
+        &[actor_b.clone()],
+    );
+    let (feel_rw, ads_rw, fov_rw) = interp.sample_camera_and_viewmodel(0.0, 90.0);
+    assert_eq!(feel_rw.0, [0.0, 0.0, 0.0], "rewind must snap prev feel_offset");
+    assert_eq!(ads_rw, 0.0, "rewind must snap prev ads_blend");
+    assert_eq!(fov_rw, Some(90.0), "rewind must snap prev effective_fov");
+    let mut out_rw = Vec::new();
+    interp.sample_story_actors(&[actor_b], 0.0, &mut out_rw);
+    assert_eq!(out_rw[0].feet_pos_uu[0], 500.0, "rewind must snap prev actor pose");
+
+    // 7. `AsyncWeaponVisualWorker` catches worker panics cleanly AND recovers on channel disconnect
+    //    (draining all `in_flight` keys into `failed` and marking `is_disconnected() == true`).
+    let panic_slot = ow_host::loadout::LoadoutSlot::new(
+        "Panic Pistol".to_string(),
+        "Bandit".to_string(),
+        WeaponFamily::Pistol,
+        "Common".to_string(),
+        1,
+        ow_host::weapon::WeaponStats::new(10.0, 0.25, None, None),
+        ow_host::loadout::GestaltParts::default(),
+    );
+    let panic_key = WeaponVisualKey::from_slot(&panic_slot);
+    let mut panic_worker = AsyncWeaponVisualWorker::spawn_with_decoder(|_, _| {
+        panic!("intentional synthetic decoder panic");
+    })
+    .expect("spawn panic test worker");
+    assert!(panic_worker.enqueue(0, &panic_slot));
+    let mut ready_out = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while panic_worker.in_flight_count() > 0 && Instant::now() < deadline {
+        let _ = panic_worker.drain_ready(&mut ready_out);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(panic_worker.in_flight_count(), 0);
+    assert!(panic_worker.is_failed(&panic_key), "caught panic must mark key failed");
+    assert!(!panic_worker.is_disconnected(), "worker stays alive after caught panic");
+
+    // Disconnect recovery: close request channel while a second key is enqueued after disconnect.
+    let disc_slot = ow_host::loadout::LoadoutSlot::new(
+        "Disconnected Rifle".to_string(),
+        "Vladof".to_string(),
+        WeaponFamily::AssaultRifle,
+        "Common".to_string(),
+        1,
+        ow_host::weapon::WeaponStats::new(12.0, 0.15, None, None),
+        ow_host::loadout::GestaltParts::default(),
+    );
+    let disc_key = WeaponVisualKey::from_slot(&disc_slot);
+    panic_worker.close_for_test();
+    let deadline2 = Instant::now() + Duration::from_secs(2);
+    while !panic_worker.is_disconnected() && Instant::now() < deadline2 {
+        let _ = panic_worker.drain_ready(&mut ready_out);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(panic_worker.is_disconnected());
+    assert!(!panic_worker.enqueue(0, &disc_slot));
+    assert!(panic_worker.is_failed(&disc_key));
 }
 
 fn find_bl2_cooked_dir() -> Option<PathBuf> {

@@ -947,14 +947,31 @@ impl DialogQueueState {
 ///
 /// Guarantees dialogue lines never overlap on the audio callback thread and applies smooth music/ambient ducking
 /// (`DIALOG_DUCK_GAIN = 0.55` while speaking, smoothly ramping back to `1.0` when idle; **UNVERIFIED** host tuning).
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct VoiceOverBus {
     active_voice: Option<ActiveVoice>,
     active_line_id: Option<u64>,
     external_active: bool,
     bus_gain: f32,
     duck_gain: f32,
-    current_rms: f32,
+    /// Lock-free shared `f32::to_bits` normalized RMS (`0.0..=1.0`) updated by the mixer thread
+    /// so render-thread callers (`AudioEngine::voice_over_rms`) never contend on `AudioEngine::mixer`.
+    current_rms_bits: Arc<std::sync::atomic::AtomicU32>,
+}
+
+impl Clone for VoiceOverBus {
+    fn clone(&self) -> Self {
+        Self {
+            active_voice: self.active_voice.clone(),
+            active_line_id: self.active_line_id,
+            external_active: self.external_active,
+            bus_gain: self.bus_gain,
+            duck_gain: self.duck_gain,
+            current_rms_bits: Arc::new(std::sync::atomic::AtomicU32::new(
+                self.current_rms_bits.load(std::sync::atomic::Ordering::Relaxed),
+            )),
+        }
+    }
 }
 
 impl Default for VoiceOverBus {
@@ -971,8 +988,14 @@ impl VoiceOverBus {
             external_active: false,
             bus_gain: 1.0,
             duck_gain: 1.0,
-            current_rms: 0.0,
+            current_rms_bits: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         }
+    }
+
+    /// Returns a cloned handle to the lock-free `f32::to_bits` RMS atomic updated after each
+    /// mixed audio block (and cleared to `0` on [`Self::stop`]).
+    pub fn rms_atomic(&self) -> Arc<std::sync::atomic::AtomicU32> {
+        Arc::clone(&self.current_rms_bits)
     }
 
     /// Starts or replaces the active VO clip on this bus (center-panned).
@@ -1000,7 +1023,8 @@ impl VoiceOverBus {
         self.active_voice = None;
         self.active_line_id = None;
         self.external_active = false;
-        self.current_rms = 0.0;
+        self.current_rms_bits
+            .store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Marks whether a fallback-timed (subtitle-only) dialogue line is active so background music still ducks.
@@ -1045,19 +1069,25 @@ impl VoiceOverBus {
     /// Real-time normalized RMS level (`0.0..=1.0`) measured over the most recently mixed
     /// [`VoiceOverBus`] block (used to drive Angel/Lilith VoG flipbook cadence; **UNVERIFIED**).
     pub fn current_rms(&self) -> f32 {
-        if self.current_rms.is_finite() {
-            self.current_rms.clamp(0.0, 1.0)
+        let val = f32::from_bits(
+            self.current_rms_bits
+                .load(std::sync::atomic::Ordering::Relaxed),
+        );
+        if val.is_finite() {
+            val.clamp(0.0, 1.0)
         } else {
             0.0
         }
     }
 
     fn record_block_rms(&mut self, block_rms: f32) {
-        if block_rms.is_finite() && block_rms > 0.0 {
-            self.current_rms = block_rms.clamp(0.0, 1.0);
+        let clamped = if block_rms.is_finite() && block_rms > 0.0 {
+            block_rms.clamp(0.0, 1.0)
         } else {
-            self.current_rms = 0.0;
-        }
+            0.0
+        };
+        self.current_rms_bits
+            .store(clamped.to_bits(), std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Steps the bus by one stereo sample frame at `sample_rate`, returning `(left, right, duck_gain)`.
@@ -1344,6 +1374,11 @@ impl AudioMixer {
     /// mixed block (**UNVERIFIED** host metering).
     pub fn voice_over_rms(&self) -> f32 {
         self.voice_over.current_rms()
+    }
+
+    /// Lock-free `f32::to_bits` atomic handle mirroring [`VoiceOverBus::current_rms`].
+    pub fn voice_over_rms_atomic(&self) -> Arc<std::sync::atomic::AtomicU32> {
+        self.voice_over.rms_atomic()
     }
 
     /// Stops all one-shot, looping, and voice-over voices immediately.
@@ -2372,6 +2407,7 @@ fn decode_first_event_source(
 pub struct AudioEngine {
     _stream: Option<cpal::Stream>,
     mixer: Arc<Mutex<AudioMixer>>,
+    voice_over_rms_bits: Arc<std::sync::atomic::AtomicU32>,
     store: Option<Arc<WwiseAudioStore>>,
     vo_catalog: Arc<WwiseVoCatalog>,
     clip_cache: BTreeMap<WwiseSourceRef, Arc<PcmClip>>,
@@ -2413,6 +2449,10 @@ impl AudioEngine {
     /// Wwise `.pck` archives. Never panics or returns a fatal error if audio hardware or archives are absent.
     pub fn new_optional(cooked_dir: impl AsRef<Path>) -> Self {
         let (stream, mixer, output_sample_rate) = open_optional_output_stream();
+        let voice_over_rms_bits = mixer
+            .lock()
+            .map(|m| m.voice_over_rms_atomic())
+            .unwrap_or_else(|_| Arc::new(std::sync::atomic::AtomicU32::new(0)));
         let has_output_device = stream.is_some();
         let store = WwiseAudioStore::open(cooked_dir.as_ref()).ok().map(Arc::new);
         let vo_catalog = Arc::new(WwiseVoCatalog::discover(cooked_dir.as_ref(), None));
@@ -2420,6 +2460,7 @@ impl AudioEngine {
         Self {
             _stream: stream,
             mixer,
+            voice_over_rms_bits,
             store,
             vo_catalog,
             clip_cache: BTreeMap::new(),
@@ -2467,9 +2508,12 @@ impl AudioEngine {
                 .unwrap_or_else(|| WwiseVoCatalog::empty(None)),
         );
         let (async_res_tx, async_res_rx) = mpsc::channel();
+        let mixer_inner = AudioMixer::new(rate);
+        let voice_over_rms_bits = mixer_inner.voice_over_rms_atomic();
         Self {
             _stream: None,
-            mixer: Arc::new(Mutex::new(AudioMixer::new(rate))),
+            mixer: Arc::new(Mutex::new(mixer_inner)),
+            voice_over_rms_bits,
             store,
             vo_catalog,
             clip_cache: BTreeMap::new(),
@@ -3132,12 +3176,18 @@ impl AudioEngine {
     }
 
     /// Real-time normalized RMS level (`0.0..=1.0`) of the [`VoiceOverBus`] over the most recently
-    /// mixed audio block (`0.0` when idle or silent; **UNVERIFIED** host metering).
+    /// mixed audio block (`0.0` when idle or silent; lock-free read without contending on `mixer`;
+    /// **UNVERIFIED** host metering).
     pub fn voice_over_rms(&self) -> f32 {
-        self.mixer
-            .lock()
-            .ok()
-            .map_or(0.0, |m| m.voice_over_rms())
+        let val = f32::from_bits(
+            self.voice_over_rms_bits
+                .load(std::sync::atomic::Ordering::Relaxed),
+        );
+        if val.is_finite() {
+            val.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
     }
 
     /// Number of decoded clips currently cached in memory.
@@ -5058,14 +5108,54 @@ impl SpatialAmbientLoopManager {
             .collect()
     }
 
-    /// Deterministically selects the nearest `max_active` in-radius emitters around `listener_eye`,
-    /// returning `(emitter_index, distance_uu, radius_uu)` sorted nearest-first.
+    /// Adds one synthetic 3D looping ambient emitter directly (for deterministic unit/integration
+    /// testing without installed `.upk` packages).
+    pub fn push_emitter(
+        &mut self,
+        level: impl Into<String>,
+        path: impl Into<String>,
+        location: [f64; 3],
+        radius_uu: f32,
+        play_event: impl Into<String>,
+    ) {
+        let play_event = play_event.into();
+        if play_event.trim().is_empty()
+            || !location.iter().all(|c| c.is_finite())
+            || !radius_uu.is_finite()
+            || radius_uu <= 1.0
+        {
+            return;
+        }
+        let index = self.emitters.len();
+        self.emitters.push(SpatialAmbientEmitter {
+            index,
+            level: level.into(),
+            path: path.into(),
+            location,
+            radius_uu,
+            play_event,
+            stop_event: None,
+        });
+    }
+
+    /// Marks `event_name` as unplayable (used by tests or failed Wwise lookups so `select_nearest_active`
+    /// never wastes a top-N slot on an unplayable emitter).
+    pub fn mark_event_failed(&mut self, event_name: impl Into<String>) {
+        self.failed_events.insert(event_name.into());
+    }
+
+    /// Deterministically selects the nearest `max_active` playable in-radius emitters around
+    /// `listener_eye` (excluding previously failed events so the top-N budget goes strictly to
+    /// playable emitters), returning `(emitter_index, distance_uu, radius_uu)` sorted nearest-first.
     pub fn select_nearest_active(&self, listener_eye: [f64; 3]) -> Vec<(usize, f64, f32)> {
         if !listener_eye.iter().all(|c| c.is_finite()) || self.emitters.is_empty() {
             return Vec::new();
         }
         let mut candidates: Vec<(usize, f64, f32)> = Vec::new();
         for em in &self.emitters {
+            if self.failed_events.contains(&em.play_event) {
+                continue;
+            }
             let dx = em.location[0] - listener_eye[0];
             let dy = em.location[1] - listener_eye[1];
             let dz = em.location[2] - listener_eye[2];
@@ -5144,6 +5234,11 @@ impl SpatialAmbientLoopManager {
                 radius_uu,
             );
             if spatial_gain <= SPATIAL_SILENCE_GAIN_EPS {
+                if let Some(voice) = self.active.remove(&idx)
+                    && voice.started_in_engine
+                {
+                    let _ = engine.stop_loop(&voice.tag);
+                }
                 continue;
             }
             if let Some(voice) = self.active.get_mut(&idx) {
@@ -5184,17 +5279,19 @@ impl SpatialAmbientLoopManager {
                 } else {
                     false
                 };
-                self.active.insert(
-                    idx,
-                    ActiveSpatialAmbientVoice {
-                        tag,
-                        event_name: em.play_event.clone(),
-                        envelope: initial_env,
-                        last_gain: spatial_gain,
-                        last_pan: pan,
-                        started_in_engine: started,
-                    },
-                );
+                if started {
+                    self.active.insert(
+                        idx,
+                        ActiveSpatialAmbientVoice {
+                            tag,
+                            event_name: em.play_event.clone(),
+                            envelope: initial_env,
+                            last_gain: spatial_gain,
+                            last_pan: pan,
+                            started_in_engine: true,
+                        },
+                    );
+                }
             }
         }
         self.active.len()
@@ -6980,5 +7077,66 @@ mod p5_13_audio_tests {
         drop(async_engine);
         drop(sync_engine);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spatial_ambient_loop_manager_stops_silenced_active_voice_and_skips_failed_events() {
+        let mut engine = AudioEngine::new_headless(None, 48_000);
+        let mut mgr = SpatialAmbientLoopManager::new().with_max_active_emitters(1);
+        mgr.push_emitter("Glacial_Audio", "Amb_Fail", [50.0, 0.0, 0.0], 1000.0, "Ak_Missing_Event");
+        mgr.push_emitter("Glacial_Audio", "Amb_Ok", [200.0, 0.0, 0.0], 1000.0, "Ak_Playable_Event");
+
+        // 1. Failed playback does NOT insert a dead slot into `mgr.active` and marks event failed,
+        //    so subsequent `select_nearest_active` immediately promotes the playable emitter.
+        let listener_near = SpatialAudioListener {
+            eye: [0.0, 0.0, 0.0],
+            forward: [1.0, 0.0, 0.0],
+            right: [0.0, 1.0, 0.0],
+        };
+        assert_eq!(mgr.update(&listener_near, &mut engine, 0.1), 0);
+        assert!(mgr.failed_events.contains("Ak_Missing_Event"));
+        let next = mgr.select_nearest_active(listener_near.eye);
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].0, 1, "failed emitter must be excluded from top-N selection");
+
+        // 2. Seed an active spatial loop voice in both `mgr.active` and `engine.mixer`, then move
+        //    listener right to the outer boundary (`dist == radius_uu`) where `spatial_gain <= EPS`:
+        //    `update` must stop and remove the silenced voice instead of leaving it pinned!
+        let clip = Arc::new(PcmClip {
+            sample_rate: 48_000,
+            channels: 2,
+            samples: vec![0.25_f32; 64],
+        });
+        engine
+            .mixer()
+            .lock()
+            .unwrap()
+            .set_loop_on_bus("ambient_3d:1", clip, 0.3, 0.0, AudioBus::Sfx);
+        mgr.active.insert(
+            1,
+            ActiveSpatialAmbientVoice {
+                tag: "ambient_3d:1".to_string(),
+                event_name: "Ak_Playable_Event".to_string(),
+                envelope: 1.0,
+                last_gain: 0.3,
+                last_pan: 0.0,
+                started_in_engine: true,
+            },
+        );
+        assert_eq!(engine.mixer().lock().unwrap().loop_voice_count(), 1);
+
+        // Move listener to exact edge of radius (`dist = 1000.0 <= radius 1000.0`, `spatial_gain == 0.0`).
+        let listener_edge = SpatialAudioListener {
+            eye: [1200.0, 0.0, 0.0],
+            forward: [1.0, 0.0, 0.0],
+            right: [0.0, 1.0, 0.0],
+        };
+        assert_eq!(mgr.update(&listener_edge, &mut engine, 0.1), 0);
+        assert!(mgr.active.is_empty(), "silenced voice must be removed from active map");
+        assert_eq!(
+            engine.mixer().lock().unwrap().loop_voice_count(),
+            0,
+            "silenced voice must be stopped in AudioMixer"
+        );
     }
 }

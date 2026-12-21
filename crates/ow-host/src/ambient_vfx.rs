@@ -2099,7 +2099,7 @@ pub fn classify_emitter_template(template: &str) -> Option<AmbientEmitterKind> {
     let lower = template.to_ascii_lowercase();
 
     // Explicitly exclude one-shot explosions, gore, combat impacts, debris chunks, and scripted Sanctuary liftoff/skybox fire.
-    const EXCLUDED_TOKENS: [&str; 18] = [
+    const EXCLUDED_TOKENS: [&str; 22] = [
         "explosion",
         "blood",
         "gib",
@@ -2118,6 +2118,10 @@ pub fn classify_emitter_template(template: &str) -> Option<AmbientEmitterKind> {
         "shield_hit",
         "dirtkickup",
         "debris",
+        "flamethrower",
+        "muzzle_flame",
+        "projectile",
+        "fire_dot",
     ];
     if EXCLUDED_TOKENS.iter().any(|tok| lower.contains(tok)) {
         return None;
