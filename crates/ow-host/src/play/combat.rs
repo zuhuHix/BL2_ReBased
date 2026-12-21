@@ -1788,6 +1788,33 @@ impl PlayWorld {
         if let Some(hp_pos) = hit_pos {
             self.maybe_trigger_maya_cloud_kill(hp_pos);
         }
+        if outcome.total_damage > 0.0 {
+            let popup_pos = hit_pos
+                .filter(|p| p.iter().all(|c| c.is_finite()))
+                .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32 + 32.0])
+                .unwrap_or([
+                    enemy_loc[0] as f32,
+                    enemy_loc[1] as f32,
+                    enemy_loc[2] as f32 + 48.0,
+                ]);
+            let popup_rgba = if is_crit {
+                [255, 214, 72, 255]
+            } else {
+                [255, 245, 224, 255]
+            };
+            let popup = FloatingDamageView::new(
+                popup_pos,
+                outcome.total_damage.round().max(1.0),
+                popup_rgba,
+                is_crit,
+                false,
+                0.0,
+            );
+            if self.early_campaign_floating_damage.len() >= 24 {
+                self.early_campaign_floating_damage.remove(0);
+            }
+            self.early_campaign_floating_damage.push(popup);
+        }
         let target_name = world_enemy_target_name(entity_id);
         if let Some(entry) = self
             .target_registry
@@ -1886,6 +1913,20 @@ impl PlayWorld {
             self.award_player_xp(archetype.xp_reward());
         }
 
+        let (enemy_boss_id, enemy_enc_tag, enemy_scripted_id, enemy_hh) = self
+            .world_encounters
+            .as_ref()
+            .and_then(|d| d.enemy(entity_id))
+            .map(|e| {
+                (
+                    e.boss_id.clone(),
+                    e.encounter_tag.clone(),
+                    e.scripted_id.clone(),
+                    e.collision_cylinder_uu().1,
+                )
+            })
+            .unwrap_or((None, None, None, archetype.collision_cylinder_uu().1));
+
         let tag = world_enemy_kind_campaign_tag(archetype);
         let mut toasts = self.campaign_missions.record_kill(tag, &self.map_label);
         if toasts.is_empty() {
@@ -1896,6 +1937,63 @@ impl PlayWorld {
         if let Some(last_toast) = toasts.last() {
             self.push_audio_cue(PlayAudioCue::MissionObjective);
             self.set_status_toast(last_toast.clone());
+        }
+
+        // Notify `EarlyCampaignController` when a unified `WorldEncounterDirector` story boss or
+        // wave member dies so quest items (`ClaptrapEye`), doors (`boom_bewm_gate`), and story
+        // objectives advance seamlessly!
+        let feet_pos = [
+            enemy_loc[0] as f32,
+            enemy_loc[1] as f32,
+            (enemy_loc[2] - enemy_hh) as f32,
+        ];
+        if let Some(ec) = self.early_campaign.as_mut() {
+            let boss_key: Option<&'static str> = match enemy_boss_id.as_deref() {
+                Some("knuckle_dragger") => Some(crate::early_campaign::BOSS_ID_KNUCKLE_DRAGGER),
+                Some("boom_bewm") => Some(crate::early_campaign::BOSS_ID_BOOM_BEWM),
+                Some("captain_flynt") => Some(crate::early_campaign::BOSS_ID_CAPTAIN_FLYNT),
+                _ => match archetype {
+                    crate::ai::WorldEnemyKind::BossKnuckleDragger
+                        if crate::ai::is_glacial_story_map(&self.map_label) =>
+                    {
+                        Some(crate::early_campaign::BOSS_ID_KNUCKLE_DRAGGER)
+                    }
+                    crate::ai::WorldEnemyKind::BossBoomBewm
+                        if crate::ai::is_southern_shelf_story_map(&self.map_label) =>
+                    {
+                        Some(crate::early_campaign::BOSS_ID_BOOM_BEWM)
+                    }
+                    crate::ai::WorldEnemyKind::BossCaptainFlynt
+                        if crate::ai::is_southern_shelf_story_map(&self.map_label) =>
+                    {
+                        Some(crate::early_campaign::BOSS_ID_CAPTAIN_FLYNT)
+                    }
+                    _ => None,
+                },
+            };
+            if let Some(bk) = boss_key {
+                let _ = ec.notify_external_boss_defeated(
+                    bk,
+                    enemy_scripted_id.as_deref(),
+                    feet_pos,
+                    &mut self.doors,
+                );
+            }
+            if let Some(etag) = enemy_enc_tag.as_deref() {
+                match etag {
+                    "liars_berg_wave" => ec.notify_external_encounter_member_defeated(
+                        "liars_berg_wave",
+                        enemy_scripted_id.as_deref(),
+                        feet_pos,
+                    ),
+                    "reiss_bandit_wave" => ec.notify_external_encounter_member_defeated(
+                        "reiss_bandit_wave",
+                        enemy_scripted_id.as_deref(),
+                        feet_pos,
+                    ),
+                    _ => {}
+                }
+            }
         }
 
         self.maybe_trigger_host_second_wind();
@@ -2053,9 +2151,6 @@ impl PlayWorld {
         if self.is_boss_intro_freeze_active() {
             return;
         }
-        if self.early_campaign.is_some() && crate::ai::is_glacial_story_map(&self.map_label) {
-            self.strip_story_owned_glacial_world_encounters();
-        }
         let player_loc = self.mover.location;
         let Some(report) = self
             .world_encounters
@@ -2065,24 +2160,10 @@ impl PlayWorld {
             return;
         };
 
-        // Process any DoT-triggered kills emitted during `director.step(...)`.
-        for exp in report.loot_explosions {
-            let origin_f64 = [f64::from(exp.origin[0]), f64::from(exp.origin[1]), f64::from(exp.origin[2])];
-            self.award_player_xp(exp.xp_awarded);
-            if exp.cash_amount > 0 && exp.origin.iter().all(|c| c.is_finite()) {
-                let _ = self
-                    .loot
-                    .spawn_pickup(exp.origin, LootPickupKind::Cash { amount: exp.cash_amount }, None);
-            }
-            if exp.drop_count > 0 {
-                self.spawn_range_weapon_drop(origin_f64);
-            }
-            {
-                let mut stats = self.stats.borrow_mut();
-                stats.combat_kills = stats.combat_kills.saturating_add(1);
-            }
-            self.push_audio_cue(PlayAudioCue::EnemyDeath);
-            self.maybe_trigger_host_second_wind();
+        // Process any DoT-triggered kills emitted during `director.step(...)` through the unified
+        // kill handler so loot, XP, mission progress, and story boss/wave callbacks all fire!
+        for (entity_id, archetype, loc, loot) in report.dot_killed {
+            self.handle_world_enemy_kill(entity_id, archetype, loc, loot);
         }
 
         // Apply melee hits against the player (scaled by cooked AIDamageScaleByLevelDifference when installed).
@@ -2271,6 +2352,20 @@ impl PlayWorld {
             } else {
                 TargetSurface::Flesh
             };
+            let enemy_shape = if enemy
+                .blueprint
+                .as_ref()
+                .and_then(|bp| bp.collision_cylinder_uu)
+                .is_some()
+            {
+                enemy.collision_shape()
+            } else {
+                let (r, hh) = enemy.collision_cylinder_uu();
+                Shape::Cylinder {
+                    radius: r.max(42.0),
+                    half_height: hh.max(82.0),
+                }
+            };
             if let Some(existing) = self
                 .target_registry
                 .targets
@@ -2278,6 +2373,7 @@ impl PlayWorld {
                 .find(|t| t.name == name)
             {
                 existing.location = enemy.location;
+                existing.shape = enemy_shape;
                 existing.hp = f64::from(enemy.hp.max(0.0));
                 existing.max_hp = f64::from(enemy.max_hp.max(1.0));
                 existing.alive = enemy.is_alive();
@@ -2287,7 +2383,7 @@ impl PlayWorld {
                 let obj = self.target_registry.register(
                     name.clone(),
                     enemy.location,
-                    crate::play::world_sync::FALLBACK_ENEMY_SHAPE,
+                    enemy_shape,
                     f64::from(enemy.max_hp.max(1.0)),
                     surface,
                     true,
@@ -3527,21 +3623,9 @@ impl PlayWorld {
             }
         };
 
-        let suppress_glacial_generic =
-            self.early_campaign.is_some() && crate::ai::is_glacial_story_map(&self.map_label);
         if let Some(director) = self.world_encounters.as_ref() {
             for (&entity_id, enemy) in director.enemies() {
                 if !enemy.is_alive() {
-                    continue;
-                }
-                if suppress_glacial_generic
-                    && matches!(
-                        enemy.archetype,
-                        crate::ai::WorldEnemyKind::BossKnuckleDragger
-                            | crate::ai::WorldEnemyKind::BullymongMonglet
-                            | crate::ai::WorldEnemyKind::BullymongAdult
-                    )
-                {
                     continue;
                 }
                 let spine_top = if enemy.is_boss { 140.0 } else { 100.0 };
@@ -3719,11 +3803,6 @@ impl PlayWorld {
         if let Some(director) = self.world_encounters.as_ref() {
             for (&entity_id, enemy) in director.enemies() {
                 if !enemy.is_alive() || !enemy.is_boss || !enemy.location.iter().all(|c| c.is_finite()) {
-                    continue;
-                }
-                if suppress_glacial_generic
-                    && enemy.archetype == crate::ai::WorldEnemyKind::BossKnuckleDragger
-                {
                     continue;
                 }
                 let dx = enemy.location[0] - eye[0];

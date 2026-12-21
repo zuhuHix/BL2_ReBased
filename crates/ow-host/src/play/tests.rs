@@ -7617,6 +7617,7 @@ fn phase_bc_live_wire_opening_combat_map_encounters_loot_xp_and_campaign_turn_in
         den_radius_uu: 80.0,
         max_active: 1,
         respawn_delay_sec: 300.0,
+        blueprint: None,
     };
     let director = WorldEncounterDirector::new(vec![spawn], 0x1234_5678).with_enemy_level(1);
     let mission = CampaignMissionDef {
@@ -7764,6 +7765,7 @@ fn phase_bc_live_wire_all_six_vault_hunter_action_skills_trigger_live_on_f() {
                 den_radius_uu: 64.0,
                 max_active: 1,
                 respawn_delay_sec: 300.0,
+                blueprint: None,
             }],
             0xABCDEF01,
         )
@@ -7909,6 +7911,7 @@ fn phase_bc_live_wire_catch_a_ride_deploy_enter_drive_turret_exit_and_sanctuary_
             den_radius_uu: 64.0,
             max_active: 1,
             respawn_delay_sec: 300.0,
+            blueprint: None,
         }],
         0xCAFE_BABE,
     );
@@ -7979,9 +7982,9 @@ fn phase_bc_live_wire_catch_a_ride_deploy_enter_drive_turret_exit_and_sanctuary_
         .unwrap()
         .enemies()
         .values()
-        .next()
+        .find(|e| e.spawn_id == "synth.ice.turret_target")
         .map(|e| (e.hp, e.max_hp))
-        .unwrap();
+        .expect("turret target enemy must remain tracked in WorldEncounterDirector");
     assert!(
         enemy_hp_after.0 < enemy_hp_after.1,
         "vehicle mounted turret shots must damage WorldEncounterDirector enemy"
@@ -8362,13 +8365,32 @@ fn story_c3_glacial_combat_pistol_pickup_boss_hud_and_level_travel_carryover() {
         "flipping Claptrap power switch must unlock the Glacial gate and spawn Knuckle Dragger"
     );
 
-    // 3. Approach Knuckle Dragger & verify boss intro card + boss_enemy_hud + live weapon damage!
-    let kd = s_switch
-        .story_actors
-        .iter()
-        .find(|a| a.archetype == ow_assets::story_cast::StoryActorArchetype::BossKnuckleDragger)
-        .expect("Knuckle Dragger must be visible after flipping power switch")
-        .feet_pos_uu;
+    // 3. Approach Knuckle Dragger (now owned exclusively by unified `WorldEncounterDirector`,
+    //    NEVER duplicated in `story_actors`!) & verify boss intro card + boss_enemy_hud + live weapon damage!
+    assert!(
+        !s_switch
+            .story_actors
+            .iter()
+            .any(|a| a.archetype == ow_assets::story_cast::StoryActorArchetype::BossKnuckleDragger),
+        "Knuckle Dragger must not be duplicated in story_actors when unified into WorldEncounterDirector"
+    );
+    let kd = {
+        let kd_enemy = sim
+            .world_encounters()
+            .and_then(|d| {
+                d.enemies_matching_boss_id(crate::early_campaign::BOSS_ID_KNUCKLE_DRAGGER)
+                    .into_iter()
+                    .next()
+            })
+            .expect(
+                "Knuckle Dragger must be live in unified WorldEncounterDirector after flipping power switch",
+            );
+        [
+            kd_enemy.location[0] as f32,
+            kd_enemy.location[1] as f32,
+            (kd_enemy.location[2] - kd_enemy.collision_cylinder_uu().1) as f32,
+        ]
+    };
     sim.mover.location = [
         f64::from(kd[0]) - 220.0,
         f64::from(kd[1]),
@@ -9050,6 +9072,7 @@ fn l5_g1_glacial_single_combat_owner_boss_intro_freeze_and_health_gate() {
             den_radius_uu: 120.0,
             max_active: 1,
             respawn_delay_sec: 300.0,
+            blueprint: None,
         },
         WorldEnemySpawnPoint {
             id: "Glacial_Dynamic.TheWorld:PersistentLevel.PopulationOpportunityDen_1".to_string(),
@@ -9061,6 +9084,7 @@ fn l5_g1_glacial_single_combat_owner_boss_intro_freeze_and_health_gate() {
             den_radius_uu: 120.0,
             max_active: 2,
             respawn_delay_sec: 300.0,
+            blueprint: None,
         },
         WorldEnemySpawnPoint {
             id: "Glacial_Dynamic.TheWorld:PersistentLevel.PopulationOpportunityDen_2".to_string(),
@@ -9072,6 +9096,7 @@ fn l5_g1_glacial_single_combat_owner_boss_intro_freeze_and_health_gate() {
             den_radius_uu: 120.0,
             max_active: 3,
             respawn_delay_sec: 300.0,
+            blueprint: None,
         },
     ];
     let director = WorldEncounterDirector::new(duplicate_glacial_spawns, 0x574F_524C_445F_4149)
@@ -9089,16 +9114,17 @@ fn l5_g1_glacial_single_combat_owner_boss_intro_freeze_and_health_gate() {
         .with_campaign_save(save)
         .with_world_encounters(director);
 
-    // (a) Story-owned Knuckle Dragger & Bullymong generic duplicates are filtered BEFORE activation
-    //     and NOT reseeded by `maybe_seed_outdoor_encounters`.
-    assert!(
-        sim.world_encounters().unwrap().spawns().is_empty(),
-        "story-owned Glacial_P BossKnuckleDragger & Bullymong dens must be stripped from WorldEncounterDirector"
+    // (a) Unified Phase 3 architecture: ALL Glacial Bullymongs & Knuckle Dragger stay inside the ONE
+    //     grounded `WorldEncounterDirector` (NEVER stripped, NEVER duplicated in `story_actors` or `sanctuary_range`).
+    assert_eq!(
+        sim.world_encounters().unwrap().spawns().len(),
+        3,
+        "all Glacial_P Bullymong & Knuckle Dragger dens must stay unified in WorldEncounterDirector"
     );
     let s0 = sim.step(&[], FRAME_60).unwrap();
     assert!(
-        sim.world_encounters().unwrap().active_enemy_count() == 0,
-        "zero generic duplicate enemies may activate on Glacial_P"
+        sim.world_encounters().unwrap().active_enemy_count() >= 1,
+        "unified WorldEncounterDirector must activate Glacial_P Bullymongs & Knuckle Dragger"
     );
     assert!(
         sim.sanctuary_range().combatants().is_empty(),
@@ -9110,8 +9136,19 @@ fn l5_g1_glacial_single_combat_owner_boss_intro_freeze_and_health_gate() {
         .filter(|a| a.archetype == StoryActorArchetype::BossKnuckleDragger)
         .count();
     assert_eq!(
-        story_kd_count, 1,
-        "exactly one logical Knuckle Dragger actor must exist on Glacial_P"
+        story_kd_count, 0,
+        "early_campaign story_actors must contain ZERO duplicate hostile Knuckle Dragger actors"
+    );
+    let world_kd_count = sim
+        .world_encounters()
+        .unwrap()
+        .enemies_matching_boss_id("knuckle_dragger")
+        .iter()
+        .filter(|e| e.is_alive())
+        .count();
+    assert_eq!(
+        world_kd_count, 1,
+        "exactly one logical Knuckle Dragger actor must exist in WorldEncounterDirector on Glacial_P"
     );
     let minimap_kd_count = s0
         .minimap
@@ -9133,38 +9170,45 @@ fn l5_g1_glacial_single_combat_owner_boss_intro_freeze_and_health_gate() {
         "minimap must show exactly one Knuckle Dragger marker"
     );
 
-    // (b) Attach a non-story synthetic hostile in BOTH `WorldEncounterDirector` (LoaderBot) AND
-    //     `sanctuary_range` + an in-flight enemy projectile right on top of Maya, then step into
-    //     Knuckle Dragger's boss-intro trigger radius: Maya MUST take EXACTLY 0 incoming damage
-    //     on the trigger tick AND across the ENTIRE boss_intro_card duration!
-    let kd_pos = s0
-        .story_actors
-        .iter()
-        .find(|a| a.archetype == StoryActorArchetype::BossKnuckleDragger)
-        .expect("Knuckle Dragger must be present")
-        .feet_pos_uu;
+    // (b) Step into Knuckle Dragger's boss-intro trigger radius with a nearby melee enemy,
+    //     `sanctuary_range` skirmisher, and in-flight enemy projectile: Maya MUST take EXACTLY 0
+    //     incoming damage on the trigger tick AND across the ENTIRE boss_intro_card duration!
+    let kd_inst = sim
+        .world_encounters()
+        .unwrap()
+        .enemies_matching_boss_id("knuckle_dragger")
+        .into_iter()
+        .find(|e| e.is_alive())
+        .expect("Knuckle Dragger must be present in WorldEncounterDirector");
+    let (_, kd_hh) = kd_inst.collision_cylinder_uu();
+    let kd_pos = [
+        kd_inst.location[0] as f32,
+        kd_inst.location[1] as f32,
+        (kd_inst.location[2] - kd_hh) as f32,
+    ];
     let half_h = sim.player_capsule_half_height();
     let player_stand = [
         f64::from(kd_pos[0]) - 474.0,
         f64::from(kd_pos[1]),
         f64::from(kd_pos[2]) + half_h,
     ];
-    let non_story_dir = WorldEncounterDirector::new(
-        vec![WorldEnemySpawnPoint {
-            id: "synth.non_story.melee_probe".to_string(),
+    let _ = sim.world_encounters_mut().unwrap().spawn_scripted_enemy(
+        crate::ai::ScriptedEnemySpawn {
+            scripted_id: "synth.non_story.melee_probe".to_string(),
             level_name: "Glacial_P".to_string(),
             location: [player_stand[0] + 40.0, player_stand[1], player_stand[2]],
             yaw_deg: 180.0,
             archetype: WorldEnemyKind::PsychoMelee,
-            is_boss: false,
-            den_radius_uu: 64.0,
-            max_active: 1,
-            respawn_delay_sec: 300.0,
-        }],
-        0xCAFE_BABE,
-    )
-    .with_enemy_level(1);
-    sim = sim.with_world_encounters(non_story_dir);
+            level: 1,
+            max_hp_override: None,
+            max_shield_override: None,
+            display_name_override: None,
+            boss_id: None,
+            encounter_tag: None,
+            blueprint: None,
+        },
+        None,
+    );
 
     let mut skirm = SanctuaryRangeCombatant::new_hostile_skirmisher([
         player_stand[0] + 80.0,

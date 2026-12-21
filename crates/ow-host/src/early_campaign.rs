@@ -361,10 +361,6 @@ const POWER_SWITCH_CONFIRM_SFX: &str = "Ak_Play_Obj_Button_Success";
 const QUICK_DOOR_OPEN_SFX: &str = "Ak_Play_Obj_Door_Open_Quick";
 const METAL_GATE_OPEN_SFX: &str = "Ak_Play_Obj_Door_Open_Metal_Big";
 const BULLYMONG_VOX_ROAR_SFX: &str = "Ak_Play_Mon_BMong_Vox_Roar";
-const BULLYMONG_VOX_MELEE_SFX: &str = "Ak_Play_Mon_BMong_Vox_Melee";
-const BULLYMONG_GROUND_POUND_SFX: &str = "Ak_Play_Mon_BMong_Ground_Pound";
-const BULLYMONG_VOX_THROW_SFX: &str = "Ak_Play_Mon_BMong_Vox_Throw";
-const BULLYMONG_ROCK_IMPACT_SFX: &str = "Ak_Play_Mon_BMong_Rock_Impact";
 const BULLYMONG_VOX_PAIN_SFX: &str = "Ak_Play_Mon_BMong_Vox_Pain";
 const BULLYMONG_VOX_DEATH_SFX: &str = "Ak_Play_Mon_BMong_Vox_Death";
 /// Duration (seconds) for the 3D pistol cabinet doors to swing open after looting (`UNVERIFIED`).
@@ -472,10 +468,6 @@ const BOSS_INTRO_TRIGGER_RANGE_UU: f32 = 1_200.0;
 /// Distance (uu) within which hostile story actors orient and engage the player (`UNVERIFIED`).
 const ENEMY_AGGRO_RANGE_UU: f32 = 1_500.0;
 /// Distance (uu) within which hostile story actors enter melee attack animation (`UNVERIFIED`).
-const ENEMY_MELEE_RANGE_UU: f32 = 220.0;
-/// Minimum XY separation between active hostile story actors so escorts flank beside bosses
-/// instead of stacking on top of one another (`UNVERIFIED` host combat spacing).
-const HOSTILE_MIN_PAIRWISE_SEPARATION_UU: f64 = 210.0;
 /// Base critical-hit damage multiplier (`CurrentInstantHitCriticalHitBonus = 2.0` in `Startup.upk` /
 /// `Glacial_Dynamic.upk`, matching standard BL2 `2.0x` crit bonus).
 pub const EARLY_CAMPAIGN_CRIT_MULTIPLIER: f32 = 2.0;
@@ -623,22 +615,8 @@ const SANCTUARY_PORTAL_TRIGGER_RADIUS_UU: f32 = 300.0;
 const REISS_DISTRESS_TRIGGER_RANGE_UU: f32 = 1_100.0;
 /// Health ratio below which Knuckle Dragger enters enraged frenzy (`50%`; `UNVERIFIED` host stand-in).
 pub const KNUCKLE_DRAGGER_ENRAGE_HP_FRAC: f32 = 0.50;
-/// Knuckle Dragger roar telegraph duration before leap slam / boulder hurl (`UNVERIFIED`).
-const KD_ROAR_TELEGRAPH_SEC: f32 = 0.75;
-/// Enraged Knuckle Dragger roar telegraph duration (`UNVERIFIED`).
-const KD_ENRAGED_ROAR_TELEGRAPH_SEC: f32 = 0.60;
-/// Active visual/attack hold duration for Knuckle Dragger leap slam or boulder hurl (`UNVERIFIED`).
-const KD_SIGNATURE_HOLD_SEC: f32 = 0.55;
-/// Cooldown (seconds) between Knuckle Dragger signature roar cycles (`UNVERIFIED`).
-const KD_SIGNATURE_COOLDOWN_SEC: f32 = 4.6;
-/// Enraged cooldown (seconds) between Knuckle Dragger signature roar cycles (`UNVERIFIED`).
-const KD_ENRAGED_SIGNATURE_COOLDOWN_SEC: f32 = 3.4;
-/// Distance threshold (uu) choosing Leap Slam (`<= 580 uu`) vs Parabolic Boulder Hurl (`UNVERIFIED`).
-const KD_LEAP_SLAM_CLOSE_RANGE_UU: f64 = 580.0;
 /// Health ratio below which Boom dismounts Big Bertha onto the arena floor (`60%`; `UNVERIFIED`).
 pub const BOOM_DISMOUNT_HP_FRAC: f32 = 0.60;
-/// Cooldown (seconds) between Bewm's flanking cluster-bomb volleys (`UNVERIFIED`).
-const BEWM_CLUSTER_BOMB_COOLDOWN_SEC: f32 = 3.8;
 /// Health ratio below which Captain Flynt ignites his incendiary deck-valve flame phases (`60%`;
 /// `UNVERIFIED` host stand-in).
 pub const FLYNT_FLAME_PHASE_HP_FRAC: f32 = 0.60;
@@ -5462,9 +5440,6 @@ struct ManagedStoryActor {
     /// Remaining seconds before a Bullymong / Knuckle Dragger may hurl a mid-range ice/rock
     /// projectile (**UNVERIFIED** host ranged attack cadence).
     ranged_cooldown_sec: f32,
-    /// Remaining seconds to hold `StoryAnimRole::Attack` visibly during a mid-range rock-throw
-    /// swing (**UNVERIFIED** host animation hold window).
-    throw_anim_timer_sec: f32,
     /// Optional repeating ambient patrol waypoint loop (e.g. `Sanctuary_Combat` `WillowAIMoveNode`
     /// loop; **UNVERIFIED** host ambient locomotion).
     patrol_loop_uu: Vec<[f32; 3]>,
@@ -5480,9 +5455,6 @@ struct ManagedStoryActor {
     boss_phase_timer_sec: f32,
     /// Remaining cooldown seconds before the next boss signature move/telegraph (**UNVERIFIED**).
     boss_signature_cooldown_sec: f32,
-    /// Alternating lateral flank sign (`+1.0` / `-1.0`) for agile flanking bosses such as Bewm
-    /// (**UNVERIFIED**).
-    flank_sign: f64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -5542,14 +5514,12 @@ impl ManagedStoryActor {
             attack_cooldown_sec: 0.0,
             pain_sfx_cooldown_sec: 0.0,
             ranged_cooldown_sec: 0.0,
-            throw_anim_timer_sec: 0.0,
             patrol_loop_uu: Vec::new(),
             patrol_speed_uu_per_sec: None,
             boss_signature_phase: BossSignaturePhase::Standard,
             boss_enraged: false,
             boss_phase_timer_sec: 0.0,
             boss_signature_cooldown_sec: 0.0,
-            flank_sign: 1.0,
         }
     }
 
@@ -5619,14 +5589,12 @@ impl ManagedStoryActor {
             attack_cooldown_sec: 0.85,
             pain_sfx_cooldown_sec: 0.0,
             ranged_cooldown_sec: 1.4,
-            throw_anim_timer_sec: 0.0,
             patrol_loop_uu: Vec::new(),
             patrol_speed_uu_per_sec: None,
             boss_signature_phase: initial_phase,
             boss_enraged: false,
             boss_phase_timer_sec: 0.0,
             boss_signature_cooldown_sec: initial_sig_cd,
-            flank_sign: 1.0,
         }
     }
 
@@ -5921,6 +5889,9 @@ pub struct EarlyCampaignController {
     active_boss_intro_key: Option<&'static str>,
     boss_flavortext_sfx_emitted: bool,
     last_player_pos_uu: Option<[f32; 3]>,
+    /// When `true` (set by `PlayWorld`), ALL hostile combat actors run inside the ONE unified
+    /// [`crate::ai::WorldEncounterDirector`] instead of duplicating ungrounded copies here.
+    hostiles_delegated_to_world_director: bool,
     next_dialog_line_id: u64,
     next_discovery_seq: u64,
     next_fanfare_seq: u64,
@@ -6207,6 +6178,7 @@ impl EarlyCampaignController {
             active_boss_intro_key: None,
             boss_flavortext_sfx_emitted: false,
             last_player_pos_uu: None,
+            hostiles_delegated_to_world_director: false,
             next_dialog_line_id: 1,
             next_discovery_seq: 1,
             next_fanfare_seq: 1,
@@ -6279,46 +6251,9 @@ impl EarlyCampaignController {
             }
         }
 
-        // Populate Frostbite Crevasse Bullymong Monglets at cooked `PopDef_PrimalBeast*` dens
-        // distinct from Knuckle Dragger's den (activated with `knuckle_dragger_wave` once the
-        // power breaker opens the gate; **UNVERIFIED** host wave sizing).
-        let kd_done = self.save.is_boss_defeated(BOSS_ID_KNUCKLE_DRAGGER)
-            || self.save.has_story_flag(FLAG_KNUCKLE_DRAGGER_DEFEATED);
-        let gate_flipped = self.save.has_story_flag(FLAG_GLACIAL_GATE_UNLOCKED);
-        let face_player_yaw = self.spawn_yaw_rad + std::f32::consts::PI;
-        let mut crevasse_spawned = 0usize;
-        for &den_pos in sanitized.bullymong_dens_slice() {
-            if crevasse_spawned >= 4 {
-                break;
-            }
-            if let Some(kd_pos) = sanitized.knuckle_dragger
-                && dist_sq_f64(den_pos, kd_pos).is_some_and(|d2| d2 < 350.0 * 350.0)
-            {
-                continue;
-            }
-            let actor_id = format!("glacial_crevasse_monglet_{crevasse_spawned}");
-            if let Some(existing) = self.actors.iter_mut().find(|a| a.id == actor_id) {
-                existing.feet_pos_uu = den_pos;
-                existing.home_pos_uu = den_pos;
-            } else {
-                self.actors.push(ManagedStoryActor::hostile(
-                    &actor_id,
-                    StoryActorArchetype::BullymongMonglet,
-                    den_pos,
-                    face_player_yaw,
-                    ActorVitals {
-                        level: 1,
-                        max_health: bl2_p1_enemy_max_health(1, BULLYMONG_MONGLET_HEALTH_MULT),
-                        max_shield: 0.0,
-                    },
-                    None,
-                    Some("knuckle_dragger_wave"),
-                    gate_flipped && !kd_done,
-                    !kd_done,
-                ));
-            }
-            crevasse_spawned += 1;
-        }
+        // Frostbite Crevasse Bullymong dens live exclusively in `WorldEncounterDirector` (extracted
+        // from `Glacial_Dynamic.upk` with cooked `EnemyBlueprint`s — never duplicated here).
+        let _ = sanitized.bullymong_dens_slice();
 
         let followed = self.has_completed_objective(MISSION_MY_FIRST_GUN, "follow_claptrap");
         let got_gun = self.save.has_story_flag(FLAG_GOT_FIRST_GUN)
@@ -6805,7 +6740,12 @@ impl EarlyCampaignController {
     pub fn minimap_actors(&self) -> Vec<([f32; 3], bool, String)> {
         self.actors
             .iter()
-            .filter(|a| a.visible && a.alive && is_finite_vec3(a.feet_pos_uu))
+            .filter(|a| {
+                a.visible
+                    && a.alive
+                    && !(self.hostiles_delegated_to_world_director && a.hostile)
+                    && is_finite_vec3(a.feet_pos_uu)
+            })
             .map(|a| (a.feet_pos_uu, a.hostile, a.display_name.clone()))
             .collect()
     }
@@ -8047,8 +7987,182 @@ impl EarlyCampaignController {
             && !self.save.has_story_flag(FLAG_CLAPTRAP_EYE_RETURNED)
     }
 
+    /// Enables or disables unified `WorldEncounterDirector` hostile delegation. When `true`
+    /// (always set by `PlayWorld`), hostile story enemies and bosses live exclusively inside
+    /// `WorldEncounterDirector` with full `CollisionWorld` grounding and `EarlyCampaignController`
+    /// acts strictly as the story/mission/cutscene/door/NPC controller.
+    pub fn set_hostiles_delegated_to_world_director(&mut self, delegated: bool) {
+        self.hostiles_delegated_to_world_director = delegated;
+    }
+
+    pub fn hostiles_delegated_to_world_director(&self) -> bool {
+        self.hostiles_delegated_to_world_director
+    }
+
+    /// Returns `true` when the named story boss (`"knuckle_dragger"`, `"boom_bewm"`,
+    /// `"captain_flynt"`) must currently remain disabled/gated off in [`crate::ai::WorldEncounterDirector`]
+    /// (for example during Chapter 1 Opening/Eye-Rip or after the boss has been defeated).
+    pub fn is_story_boss_gated_off(&self, boss_id: &str) -> bool {
+        if self.save.is_boss_defeated(boss_id) {
+            return true;
+        }
+        match boss_id {
+            BOSS_ID_KNUCKLE_DRAGGER => {
+                if self.mode != MapMode::Chapter1Glacial {
+                    return false;
+                }
+                if self.eye_rip_cutscene.is_some() {
+                    return true;
+                }
+                !self.actors.iter().any(|a| a.id == "knuckle_dragger" && a.visible && a.alive)
+            }
+            BOSS_ID_BOOM_BEWM => {
+                self.mode == MapMode::Chapter2SouthernShelf
+                    && !self.save.has_story_flag(FLAG_LIARS_BERG_POWER_ON)
+            }
+            BOSS_ID_CAPTAIN_FLYNT => {
+                self.mode == MapMode::Chapter2SouthernShelf
+                    && !self.save.is_boss_defeated(BOSS_ID_BOOM_BEWM)
+            }
+            _ => false,
+        }
+    }
+
+    /// Returns the currently active scripted story enemies/bosses that should exist inside the
+    /// unified [`crate::ai::WorldEncounterDirector`] right now (idempotently keyed by `scripted_id`).
+    pub fn desired_story_encounter_spawns(&self) -> Vec<crate::ai::ScriptedEnemySpawn> {
+        let mut out = Vec::new();
+        for actor in &self.actors {
+            if !actor.hostile || !actor.visible || !actor.alive {
+                continue;
+            }
+            if self.eye_rip_cutscene.is_some() && actor.id == "knuckle_dragger" {
+                continue;
+            }
+            let Some(kind) = story_archetype_to_world_enemy_kind(actor.archetype) else {
+                continue;
+            };
+            let yaw_deg = (f64::from(actor.yaw_rad) * (180.0 / std::f64::consts::PI)) as f32;
+            let half_h = f64::from(0.5 * actor.archetype.capsule_height_uu());
+            out.push(crate::ai::ScriptedEnemySpawn {
+                scripted_id: actor.id.clone(),
+                level_name: self.map_name.clone(),
+                location: [
+                    f64::from(actor.feet_pos_uu[0]),
+                    f64::from(actor.feet_pos_uu[1]),
+                    f64::from(actor.feet_pos_uu[2]) + half_h,
+                ],
+                yaw_deg,
+                archetype: kind,
+                level: actor.level.max(1),
+                max_hp_override: (actor.max_health > 0.0).then_some(actor.max_health),
+                max_shield_override: Some(actor.max_shield.max(0.0)),
+                display_name_override: Some(actor.display_name.clone()),
+                boss_id: actor.boss_key.map(str::to_string),
+                encounter_tag: actor.encounter_tag.map(str::to_string),
+                blueprint: None,
+            });
+        }
+        out
+    }
+
+    /// Updates a tracked story actor's last known feet position from [`crate::ai::WorldEncounterDirector`]
+    /// so active objective waypoints follow the live grounded enemy/boss.
+    pub fn sync_external_actor_position(&mut self, actor_id: &str, feet_pos_uu: [f32; 3]) {
+        if !is_finite_vec3(feet_pos_uu) {
+            return;
+        }
+        if let Some(actor) = self.actors.iter_mut().find(|a| a.id == actor_id) {
+            actor.feet_pos_uu = feet_pos_uu;
+        }
+    }
+
+    /// Checks boss intro card proximity against a live [`crate::ai::WorldEncounterDirector`] boss
+    /// position and triggers the one-shot freeze-frame titlecard cleanly when entering range.
+    pub fn trigger_external_boss_intro_if_in_range(
+        &mut self,
+        boss_key: &'static str,
+        boss_pos_uu: [f32; 3],
+        player_pos_uu: [f32; 3],
+    ) -> bool {
+        if !is_finite_vec3(boss_pos_uu) || !is_finite_vec3(player_pos_uu) {
+            return false;
+        }
+        if boss_key == BOSS_ID_KNUCKLE_DRAGGER && self.eye_rip_cutscene.is_some() {
+            return false;
+        }
+        if self.save.is_boss_defeated(boss_key) || self.save.has_shown_boss_intro(boss_key) {
+            return false;
+        }
+        if self.boss_intro.is_active() {
+            return false;
+        }
+        let aggro_r_sq =
+            f64::from(BOSS_INTRO_TRIGGER_RANGE_UU) * f64::from(BOSS_INTRO_TRIGGER_RANGE_UU);
+        if dist_sq_f64(player_pos_uu, boss_pos_uu).is_some_and(|d2| d2 <= aggro_r_sq) {
+            self.trigger_boss_intro_once(boss_key, player_pos_uu);
+            return true;
+        }
+        false
+    }
+
+    /// Records the defeat of a story boss killed inside [`crate::ai::WorldEncounterDirector`],
+    /// spawning quest drops (`ClaptrapEye`), unlocking doors (`boom_bewm_gate`), and advancing
+    /// campaign missions cleanly.
+    pub fn notify_external_boss_defeated(
+        &mut self,
+        boss_key: &'static str,
+        scripted_id: Option<&str>,
+        pos_uu: [f32; 3],
+        doors: &mut DoorsState,
+    ) -> EarlyCampaignDamageOutcome {
+        let mut outcome = EarlyCampaignDamageOutcome::default();
+        for actor in &mut self.actors {
+            let match_actor = match scripted_id {
+                Some(sid) => actor.id.eq_ignore_ascii_case(sid),
+                None => actor.boss_key == Some(boss_key),
+            };
+            if match_actor && actor.alive {
+                actor.alive = false;
+                actor.health = 0.0;
+                actor.anim_role = StoryAnimRole::Death;
+                outcome.defeated_actor_ids.push(actor.id.clone());
+            }
+        }
+        self.handle_boss_member_defeated(
+            boss_key,
+            sanitize_pos(pos_uu),
+            doors,
+            &mut outcome.defeated_boss_ids,
+            &mut outcome.unlocked_door_tags,
+            &mut outcome.loot_drop_positions,
+        );
+        outcome
+    }
+
+    /// Records the defeat of a non-boss story encounter wave member killed inside
+    /// [`crate::ai::WorldEncounterDirector`] (`"liars_berg_wave"`, `"reiss_bandit_wave"`).
+    pub fn notify_external_encounter_member_defeated(
+        &mut self,
+        wave_tag: &'static str,
+        scripted_id: Option<&str>,
+        pos_uu: [f32; 3],
+    ) {
+        if let Some(sid) = scripted_id
+            && let Some(actor) = self.actors.iter_mut().find(|a| a.id.eq_ignore_ascii_case(sid))
+        {
+            actor.alive = false;
+            actor.health = 0.0;
+            actor.anim_role = StoryAnimRole::Death;
+        }
+        self.handle_encounter_member_defeated(wave_tag, sanitize_pos(pos_uu));
+    }
+
     /// Returns `true` when any visible, alive, hostile story actor is within `max_dist_uu` of `pos_uu`.
     pub fn has_live_hostile_within(&self, pos_uu: [f64; 3], max_dist_uu: f64) -> bool {
+        if self.hostiles_delegated_to_world_director {
+            return false;
+        }
         let max_sq = max_dist_uu * max_dist_uu;
         self.actors.iter().any(|a| {
             a.visible
@@ -10847,24 +10961,28 @@ impl EarlyCampaignController {
 
         // Boss intro card triggers: fire ONCE per boss_key when entering aggro/sight radius
         // (never firing Knuckle Dragger's Arena Boss Card during the shelter Eye-Rip ambush!).
+        // When hostiles are delegated to `WorldEncounterDirector`, `PlayWorld` invokes
+        // `trigger_external_boss_intro_if_in_range` using the live grounded boss position.
         let mut boss_to_trigger: Option<&'static str> = None;
         let aggro_r_sq = f64::from(BOSS_INTRO_TRIGGER_RANGE_UU) * f64::from(BOSS_INTRO_TRIGGER_RANGE_UU);
-        for actor in &self.actors {
-            let Some(boss_key) = actor.boss_key else {
-                continue;
-            };
-            if boss_key == BOSS_ID_KNUCKLE_DRAGGER && self.eye_rip_cutscene.is_some() {
-                continue;
-            }
-            if !actor.visible || !actor.alive {
-                continue;
-            }
-            if self.save.is_boss_defeated(boss_key) || self.save.has_shown_boss_intro(boss_key) {
-                continue;
-            }
-            if dist_sq_f64(player_pos_uu, actor.feet_pos_uu).is_some_and(|d2| d2 <= aggro_r_sq) {
-                boss_to_trigger = Some(boss_key);
-                break;
+        if !self.hostiles_delegated_to_world_director {
+            for actor in &self.actors {
+                let Some(boss_key) = actor.boss_key else {
+                    continue;
+                };
+                if boss_key == BOSS_ID_KNUCKLE_DRAGGER && self.eye_rip_cutscene.is_some() {
+                    continue;
+                }
+                if !actor.visible || !actor.alive {
+                    continue;
+                }
+                if self.save.is_boss_defeated(boss_key) || self.save.has_shown_boss_intro(boss_key) {
+                    continue;
+                }
+                if dist_sq_f64(player_pos_uu, actor.feet_pos_uu).is_some_and(|d2| d2 <= aggro_r_sq) {
+                    boss_to_trigger = Some(boss_key);
+                    break;
+                }
             }
         }
 
@@ -11081,71 +11199,34 @@ impl EarlyCampaignController {
             }
 
             if actor.hostile {
+                // All live hostile locomotion, floor collision grounding, melee swings, leaps, and
+                // ballistic rock throws now execute exclusively inside `WorldEncounterDirector`
+                // (`crates/ow-host/src/ai.rs`). Here we only maintain non-moving story/boss phase
+                // timers (e.g. Flynt flame-cloak timer, pain SFX debounce, and titlecard facing).
+                if player_pos_valid
+                    && (self.active_boss_intro_key == actor.boss_key
+                        || dist_sq_f64(actor.feet_pos_uu, player_pos_uu)
+                            .is_some_and(|d2| d2 <= aggro_sq))
+                {
+                    actor.yaw_rad =
+                        yaw_toward_f32(actor.feet_pos_uu, player_pos_uu, actor.yaw_rad);
+                }
                 if hostile_frozen {
-                    // Keep the active boss and nearby aggro'd escorts oriented toward the player
-                    // during the title-card freeze without moving or attacking.
-                    if player_pos_valid
-                        && (self.active_boss_intro_key == actor.boss_key
-                            || dist_sq_f64(actor.feet_pos_uu, player_pos_uu)
-                                .is_some_and(|d2| d2 <= aggro_sq))
-                    {
-                        actor.yaw_rad =
-                            yaw_toward_f32(actor.feet_pos_uu, player_pos_uu, actor.yaw_rad);
-                    }
                     continue;
                 }
                 actor.anim_time_sec = wrap_anim_time(actor.anim_time_sec + dt);
-                if actor.attack_cooldown_sec > 0.0 {
-                    actor.attack_cooldown_sec = (actor.attack_cooldown_sec - dt).max(0.0);
-                }
                 if actor.pain_sfx_cooldown_sec > 0.0 {
                     actor.pain_sfx_cooldown_sec = (actor.pain_sfx_cooldown_sec - dt).max(0.0);
-                }
-                if actor.ranged_cooldown_sec > 0.0 {
-                    actor.ranged_cooldown_sec = (actor.ranged_cooldown_sec - dt).max(0.0);
-                }
-                if actor.throw_anim_timer_sec > 0.0 {
-                    actor.throw_anim_timer_sec = (actor.throw_anim_timer_sec - dt).max(0.0);
                 }
                 if actor.boss_phase_timer_sec > 0.0 {
                     actor.boss_phase_timer_sec = (actor.boss_phase_timer_sec - dt).max(0.0);
                 }
-                if actor.boss_signature_cooldown_sec > 0.0 {
-                    actor.boss_signature_cooldown_sec =
-                        (actor.boss_signature_cooldown_sec - dt).max(0.0);
-                }
-
-                // Boss threshold & timed signature phase updates (`UNVERIFIED` host stand-in).
                 let hp_frac = if actor.max_health > 0.0 {
                     actor.health / actor.max_health
                 } else {
                     1.0
                 };
-                if actor.archetype == StoryActorArchetype::BossKnuckleDragger
-                    && !actor.boss_enraged
-                    && hp_frac < KNUCKLE_DRAGGER_ENRAGE_HP_FRAC
-                {
-                    actor.boss_enraged = true;
-                    if actor.boss_signature_phase == BossSignaturePhase::Standard {
-                        actor.boss_signature_phase =
-                            BossSignaturePhase::KnuckleDraggerEnragedFrenzy;
-                    }
-                    actor.boss_signature_cooldown_sec =
-                        actor.boss_signature_cooldown_sec.min(1.0);
-                    attack_sfx.push(StoryWorldSfxEvent {
-                        event_name: BULLYMONG_VOX_ROAR_SFX,
-                        position_uu: actor.feet_pos_uu,
-                        gain: 0.90,
-                        max_distance_uu: 3_600.0,
-                    });
-                    boss_cues.push(BossSignatureCue {
-                        actor_id: actor.id.clone(),
-                        phase: BossSignaturePhase::KnuckleDraggerEnragedFrenzy,
-                        cue_tag: "kd_enraged_frenzy",
-                        origin_uu: actor.feet_pos_uu,
-                        target_uu: player_pos_uu,
-                    });
-                } else if actor.archetype == StoryActorArchetype::BossBoom
+                if actor.archetype == StoryActorArchetype::BossBoom
                     && actor.boss_signature_phase == BossSignaturePhase::BoomCannonMounted
                     && (hp_frac < BOOM_DISMOUNT_HP_FRAC || !big_bertha_mounted_ok)
                 {
@@ -11157,567 +11238,57 @@ impl EarlyCampaignController {
                         origin_uu: actor.feet_pos_uu,
                         target_uu: player_pos_uu,
                     });
-                } else if actor.archetype == StoryActorArchetype::BossCaptainFlynt {
-                    if actor.boss_signature_phase == BossSignaturePhase::FlyntDeckSkirmish
-                        && hp_frac < FLYNT_FLAME_PHASE_HP_FRAC
-                    {
-                        actor.boss_enraged = true;
-                        actor.boss_signature_phase = BossSignaturePhase::FlyntDeckBurstTelegraph;
-                        actor.boss_phase_timer_sec = FLYNT_DECK_TELEGRAPH_SEC;
-                        flynt_entered_flame_phase = true;
-                        attack_sfx.push(StoryWorldSfxEvent {
-                            event_name: WWISE_SEQ_EP02_FIRE_DECK_ON,
-                            position_uu: actor.feet_pos_uu,
-                            gain: 0.90,
-                            max_distance_uu: 6_000.0,
-                        });
-                        boss_cues.push(BossSignatureCue {
-                            actor_id: actor.id.clone(),
-                            phase: BossSignaturePhase::FlyntDeckBurstTelegraph,
-                            cue_tag: "flynt_deck_valve_telegraph",
-                            origin_uu: actor.feet_pos_uu,
-                            target_uu: player_pos_uu,
-                        });
-                    } else if dt > 0.0 && actor.boss_phase_timer_sec <= 0.0 {
-                        match actor.boss_signature_phase {
-                            BossSignaturePhase::FlyntDeckBurstTelegraph => {
-                                actor.boss_signature_phase =
-                                    BossSignaturePhase::FlyntFlameCloakEnraged;
-                                actor.boss_phase_timer_sec = FLYNT_FLAME_CLOAK_DURATION_SEC;
-                                attack_sfx.push(StoryWorldSfxEvent {
-                                    event_name: WWISE_SEQ_EP02_FIRE_DECK_ON,
-                                    position_uu: actor.feet_pos_uu,
-                                    gain: 0.92,
-                                    max_distance_uu: 6_000.0,
-                                });
-                                boss_cues.push(BossSignatureCue {
-                                    actor_id: actor.id.clone(),
-                                    phase: BossSignaturePhase::FlyntFlameCloakEnraged,
-                                    cue_tag: "flynt_flame_cloak_ignite",
-                                    origin_uu: actor.feet_pos_uu,
-                                    target_uu: player_pos_uu,
-                                });
-                                if player_pos_valid
-                                    && dist_sq_f64(actor.feet_pos_uu, player_pos_uu)
-                                        .is_some_and(|d2| d2 <= 1_200.0 * 1_200.0)
-                                {
-                                    let profile = hostile_combat_profile(actor.archetype);
-                                    let base_dmg =
-                                        hostile_attack_damage(actor.archetype, actor.level, profile);
-                                    let origin_z = actor.feet_pos_uu[2]
-                                        + 0.62 * actor.archetype.capsule_height_uu();
-                                    hostile_attacks.push(StoryHostileAttack {
-                                        source_id: actor.id.clone(),
-                                        source_name: actor.display_name.clone(),
-                                        origin_uu: [
-                                            actor.feet_pos_uu[0],
-                                            actor.feet_pos_uu[1],
-                                            origin_z,
-                                        ],
-                                        target_uu: [
-                                            player_pos_uu[0],
-                                            player_pos_uu[1],
-                                            player_pos_uu[2] + 64.0,
-                                        ],
-                                        damage: base_dmg * 1.25,
-                                        kind: StoryAttackKind::IncendiaryFlame,
-                                    });
-                                    actor.attack_cooldown_sec = profile.attack_cooldown_sec * 0.85;
-                                }
-                            }
-                            BossSignaturePhase::FlyntFlameCloakEnraged => {
-                                actor.boss_signature_phase =
-                                    BossSignaturePhase::FlyntFlameCloakCooldown;
-                                actor.boss_phase_timer_sec = FLYNT_FLAME_COOLDOWN_SEC;
-                                boss_cues.push(BossSignatureCue {
-                                    actor_id: actor.id.clone(),
-                                    phase: BossSignaturePhase::FlyntFlameCloakCooldown,
-                                    cue_tag: "flynt_flame_cloak_cooldown",
-                                    origin_uu: actor.feet_pos_uu,
-                                    target_uu: player_pos_uu,
-                                });
-                            }
-                            BossSignaturePhase::FlyntFlameCloakCooldown => {
-                                actor.boss_signature_phase =
-                                    BossSignaturePhase::FlyntDeckBurstTelegraph;
-                                actor.boss_phase_timer_sec = FLYNT_DECK_TELEGRAPH_SEC;
-                                attack_sfx.push(StoryWorldSfxEvent {
-                                    event_name: WWISE_SEQ_EP02_FIRE_DECK_ON,
-                                    position_uu: actor.feet_pos_uu,
-                                    gain: 0.90,
-                                    max_distance_uu: 6_000.0,
-                                });
-                                boss_cues.push(BossSignatureCue {
-                                    actor_id: actor.id.clone(),
-                                    phase: BossSignaturePhase::FlyntDeckBurstTelegraph,
-                                    cue_tag: "flynt_deck_valve_telegraph",
-                                    origin_uu: actor.feet_pos_uu,
-                                    target_uu: player_pos_uu,
-                                });
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-
-                let profile = hostile_combat_profile(actor.archetype);
-                let (eff_move_speed, eff_preferred_range, eff_cooldown_mult, attack_kind_override) =
-                    match (actor.archetype, actor.boss_signature_phase) {
-                        (StoryActorArchetype::BossKnuckleDragger, _) if actor.boss_enraged => (
-                            profile.move_speed_uu_per_sec * 1.12,
-                            profile.preferred_range_uu,
-                            0.85_f32,
-                            None,
-                        ),
-                        (StoryActorArchetype::BossBoom, BossSignaturePhase::BoomCannonMounted) => (
-                            115.0_f32,
-                            520.0_f32,
-                            1.12_f32,
-                            Some(StoryAttackKind::ExplosiveCannon),
-                        ),
-                        (StoryActorArchetype::BossBoom, BossSignaturePhase::BoomDismounted) => (
-                            260.0_f32,
-                            340.0_f32,
-                            0.80_f32,
-                            Some(StoryAttackKind::RangedBallistic),
-                        ),
-                        (StoryActorArchetype::BossBewm, _) => (
-                            255.0_f32,
-                            460.0_f32,
-                            0.95_f32,
-                            Some(StoryAttackKind::RangedBallistic),
-                        ),
-                        (
-                            StoryActorArchetype::BossCaptainFlynt,
-                            BossSignaturePhase::FlyntFlameCloakEnraged,
-                        ) => (
-                            profile.move_speed_uu_per_sec * 1.18,
-                            profile.preferred_range_uu,
-                            0.85_f32,
-                            Some(StoryAttackKind::IncendiaryFlame),
-                        ),
-                        (
-                            StoryActorArchetype::BossCaptainFlynt,
-                            BossSignaturePhase::FlyntFlameCloakCooldown,
-                        ) => (
-                            profile.move_speed_uu_per_sec * 0.90,
-                            profile.preferred_range_uu,
-                            1.05_f32,
-                            None,
-                        ),
-                        _ => (
-                            profile.move_speed_uu_per_sec,
-                            profile.preferred_range_uu,
-                            1.0_f32,
-                            None,
-                        ),
-                    };
-
-                if player_pos_valid
-                    && let Some(d2) = dist_sq_f64(actor.feet_pos_uu, player_pos_uu)
-                    && d2 <= aggro_sq
+                } else if actor.archetype == StoryActorArchetype::BossCaptainFlynt
+                    && dt > 0.0
+                    && actor.boss_phase_timer_sec <= 0.0
                 {
-                    actor.yaw_rad = yaw_toward_f32(actor.feet_pos_uu, player_pos_uu, actor.yaw_rad);
-                    let dist = sqrt_f64(d2);
-                    let preferred_range = f64::from(eff_preferred_range);
-                    let attack_range = f64::from(profile.attack_range_uu);
-
-                    // Chase player on XY up to `preferred_range` (no overshoot) while respecting
-                    // the arena leash around `home_pos_uu`. Radial `min_standoff_uu` push-out and
-                    // pairwise flank separation run cleanly in `separate_active_hostiles`.
-                    let mut chased = false;
-                    let kd_holding_roar = actor.archetype == StoryActorArchetype::BossKnuckleDragger
-                        && actor.boss_signature_phase
-                            == BossSignaturePhase::KnuckleDraggerRoarTelegraph;
-                    if dt > 0.0 && eff_move_speed > 0.0 && !kd_holding_roar {
-                        let dx = f64::from(player_pos_uu[0]) - f64::from(actor.feet_pos_uu[0]);
-                        let dy = f64::from(player_pos_uu[1]) - f64::from(actor.feet_pos_uu[1]);
-                        let xy_dist = sqrt_f64(dx * dx + dy * dy);
-                        let leash_sq =
-                            f64::from(profile.leash_radius_uu) * f64::from(profile.leash_radius_uu);
-                        if xy_dist.is_finite() && xy_dist > 1e-3 {
-                            let ux = dx / xy_dist;
-                            let uy = dy / xy_dist;
-                            if xy_dist > preferred_range {
-                                let step = (f64::from(eff_move_speed) * f64::from(dt))
-                                    .min((xy_dist - preferred_range).max(0.0));
-                                if step > 0.0 {
-                                    // Bewm weaves laterally while flanking around the player (`UNVERIFIED`).
-                                    let (mx, my) = if actor.archetype == StoryActorArchetype::BossBewm
-                                    {
-                                        let flank = 0.35 * actor.flank_sign;
-                                        let vx = ux - uy * flank;
-                                        let vy = uy + ux * flank;
-                                        let vn = sqrt_f64(vx * vx + vy * vy).max(1e-6);
-                                        (vx / vn, vy / vn)
-                                    } else {
-                                        (ux, uy)
-                                    };
-                                    let cand = [
-                                        (f64::from(actor.feet_pos_uu[0]) + mx * step) as f32,
-                                        (f64::from(actor.feet_pos_uu[1]) + my * step) as f32,
-                                        actor.feet_pos_uu[2],
-                                    ];
-                                    if dist_sq_f64(cand, actor.home_pos_uu)
-                                        .is_some_and(|ld2| ld2 <= leash_sq)
-                                    {
-                                        actor.feet_pos_uu = cand;
-                                        chased = true;
-                                    }
-                                }
-                            } else if actor.archetype == StoryActorArchetype::BossBewm {
-                                // Bewm agile lateral strafe around the player at flanking range (`UNVERIFIED`).
-                                let strafe = f64::from(eff_move_speed) * 0.45 * f64::from(dt);
-                                let cand = [
-                                    (f64::from(actor.feet_pos_uu[0]) - uy * actor.flank_sign * strafe)
-                                        as f32,
-                                    (f64::from(actor.feet_pos_uu[1]) + ux * actor.flank_sign * strafe)
-                                        as f32,
-                                    actor.feet_pos_uu[2],
-                                ];
-                                if dist_sq_f64(cand, actor.home_pos_uu)
-                                    .is_some_and(|ld2| ld2 <= leash_sq)
-                                {
-                                    actor.feet_pos_uu = cand;
-                                    chased = true;
-                                }
-                            }
-                        }
-                    }
-
-                    let post_dist = dist_sq_f64(actor.feet_pos_uu, player_pos_uu)
-                        .map(sqrt_f64)
-                        .unwrap_or(dist);
-                    let base_attack_damage =
-                        hostile_attack_damage(actor.archetype, actor.level, profile);
-
-                    // KD combat cycle (`oracle_v1/glacial_story_truth.json` 76 samples confirm
-                    // ThrowRock/Rock_Impact, Leap, Punch, Roar; host tuning is **UNVERIFIED**).
-                    let mut handled_signature_action = false;
-                    if actor.archetype == StoryActorArchetype::BossKnuckleDragger && dt > 0.0 {
-                        match actor.boss_signature_phase {
-                            BossSignaturePhase::KnuckleDraggerRoarTelegraph => {
-                                actor.anim_role = StoryAnimRole::Attack;
-                                handled_signature_action = true;
-                                if actor.boss_phase_timer_sec <= 0.0 {
-                                    let sig_cd = if actor.boss_enraged {
-                                        KD_ENRAGED_SIGNATURE_COOLDOWN_SEC
-                                    } else {
-                                        KD_SIGNATURE_COOLDOWN_SEC
-                                    };
-                                    let origin_z = actor.feet_pos_uu[2]
-                                        + 0.68 * actor.archetype.capsule_height_uu();
-                                    if post_dist <= KD_LEAP_SLAM_CLOSE_RANGE_UU {
-                                        actor.boss_signature_phase =
-                                            BossSignaturePhase::KnuckleDraggerLeapSlam;
-                                        actor.boss_phase_timer_sec = KD_SIGNATURE_HOLD_SEC;
-                                        actor.boss_signature_cooldown_sec = sig_cd;
-                                        actor.attack_cooldown_sec =
-                                            profile.attack_cooldown_sec * eff_cooldown_mult;
-                                        // Lunge forward up to `preferred_range` (min standoff still
-                                        // enforced cleanly by `separate_active_hostiles`).
-                                        let dx = f64::from(player_pos_uu[0])
-                                            - f64::from(actor.feet_pos_uu[0]);
-                                        let dy = f64::from(player_pos_uu[1])
-                                            - f64::from(actor.feet_pos_uu[1]);
-                                        let xy = sqrt_f64(dx * dx + dy * dy);
-                                        if xy.is_finite() && xy > preferred_range && xy > 1e-3 {
-                                            let lunge = (xy - preferred_range).min(180.0);
-                                            let cand = [
-                                                (f64::from(actor.feet_pos_uu[0]) + dx / xy * lunge)
-                                                    as f32,
-                                                (f64::from(actor.feet_pos_uu[1]) + dy / xy * lunge)
-                                                    as f32,
-                                                actor.feet_pos_uu[2],
-                                            ];
-                                            let leash_sq = f64::from(profile.leash_radius_uu)
-                                                * f64::from(profile.leash_radius_uu);
-                                            if dist_sq_f64(cand, actor.home_pos_uu)
-                                                .is_some_and(|ld2| ld2 <= leash_sq)
-                                            {
-                                                actor.feet_pos_uu = cand;
-                                            }
-                                        }
-                                        let slam_mult = if actor.boss_enraged { 1.12 } else { 1.0 };
-                                        hostile_attacks.push(StoryHostileAttack {
-                                            source_id: actor.id.clone(),
-                                            source_name: actor.display_name.clone(),
-                                            origin_uu: [
-                                                actor.feet_pos_uu[0],
-                                                actor.feet_pos_uu[1],
-                                                origin_z,
-                                            ],
-                                            target_uu: [
-                                                player_pos_uu[0],
-                                                player_pos_uu[1],
-                                                player_pos_uu[2] + 64.0,
-                                            ],
-                                            damage: base_attack_damage * slam_mult,
-                                            kind: StoryAttackKind::Melee,
-                                        });
-                                        attack_sfx.push(StoryWorldSfxEvent {
-                                            event_name: BULLYMONG_GROUND_POUND_SFX,
-                                            position_uu: actor.feet_pos_uu,
-                                            gain: 0.90,
-                                            max_distance_uu: 3_000.0,
-                                        });
-                                        boss_cues.push(BossSignatureCue {
-                                            actor_id: actor.id.clone(),
-                                            phase: BossSignaturePhase::KnuckleDraggerLeapSlam,
-                                            cue_tag: "kd_leap_slam",
-                                            origin_uu: actor.feet_pos_uu,
-                                            target_uu: player_pos_uu,
-                                        });
-                                    } else {
-                                        actor.boss_signature_phase =
-                                            BossSignaturePhase::KnuckleDraggerBoulderHurl;
-                                        actor.boss_phase_timer_sec = KD_SIGNATURE_HOLD_SEC;
-                                        actor.boss_signature_cooldown_sec = sig_cd;
-                                        actor.ranged_cooldown_sec =
-                                            if actor.boss_enraged { 3.2 } else { 4.2 };
-                                        actor.throw_anim_timer_sec = KD_SIGNATURE_HOLD_SEC;
-                                        let hurl_mult = if actor.boss_enraged { 0.85 } else { 0.75 };
-                                        hostile_attacks.push(StoryHostileAttack {
-                                            source_id: actor.id.clone(),
-                                            source_name: actor.display_name.clone(),
-                                            origin_uu: [
-                                                actor.feet_pos_uu[0],
-                                                actor.feet_pos_uu[1],
-                                                origin_z,
-                                            ],
-                                            target_uu: [
-                                                player_pos_uu[0],
-                                                player_pos_uu[1],
-                                                player_pos_uu[2] + 64.0,
-                                            ],
-                                            damage: (base_attack_damage * hurl_mult).max(4.0),
-                                            kind: StoryAttackKind::RangedBallistic,
-                                        });
-                                        attack_sfx.push(StoryWorldSfxEvent {
-                                            event_name: BULLYMONG_VOX_THROW_SFX,
-                                            position_uu: actor.feet_pos_uu,
-                                            gain: 0.88,
-                                            max_distance_uu: 2_600.0,
-                                        });
-                                        attack_sfx.push(StoryWorldSfxEvent {
-                                            event_name: BULLYMONG_ROCK_IMPACT_SFX,
-                                            position_uu: player_pos_uu,
-                                            gain: 0.80,
-                                            max_distance_uu: 2_000.0,
-                                        });
-                                        boss_cues.push(BossSignatureCue {
-                                            actor_id: actor.id.clone(),
-                                            phase: BossSignaturePhase::KnuckleDraggerBoulderHurl,
-                                            cue_tag: "kd_boulder_hurl",
-                                            origin_uu: actor.feet_pos_uu,
-                                            target_uu: player_pos_uu,
-                                        });
-                                    }
-                                }
-                            }
-                            BossSignaturePhase::KnuckleDraggerLeapSlam
-                            | BossSignaturePhase::KnuckleDraggerBoulderHurl => {
-                                if actor.boss_phase_timer_sec > 0.0 {
-                                    actor.anim_role = StoryAnimRole::Attack;
-                                    handled_signature_action = true;
-                                } else {
-                                    actor.boss_signature_phase = if actor.boss_enraged {
-                                        BossSignaturePhase::KnuckleDraggerEnragedFrenzy
-                                    } else {
-                                        BossSignaturePhase::Standard
-                                    };
-                                }
-                            }
-                            BossSignaturePhase::Standard
-                            | BossSignaturePhase::KnuckleDraggerEnragedFrenzy => {
-                                if actor.boss_signature_cooldown_sec <= 0.0 && post_dist <= 1_450.0
-                                {
-                                    actor.boss_signature_phase =
-                                        BossSignaturePhase::KnuckleDraggerRoarTelegraph;
-                                    actor.boss_phase_timer_sec = if actor.boss_enraged {
-                                        KD_ENRAGED_ROAR_TELEGRAPH_SEC
-                                    } else {
-                                        KD_ROAR_TELEGRAPH_SEC
-                                    };
-                                    actor.anim_role = StoryAnimRole::Attack;
-                                    handled_signature_action = true;
-                                    attack_sfx.push(StoryWorldSfxEvent {
-                                        event_name: BULLYMONG_VOX_ROAR_SFX,
-                                        position_uu: actor.feet_pos_uu,
-                                        gain: 0.88,
-                                        max_distance_uu: 3_200.0,
-                                    });
-                                    boss_cues.push(BossSignatureCue {
-                                        actor_id: actor.id.clone(),
-                                        phase: BossSignaturePhase::KnuckleDraggerRoarTelegraph,
-                                        cue_tag: "kd_roar_telegraph",
-                                        origin_uu: actor.feet_pos_uu,
-                                        target_uu: player_pos_uu,
-                                    });
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-
-                    // Bewm signature flanking cluster-bomb volley (`UNVERIFIED` host stand-in).
-                    if actor.archetype == StoryActorArchetype::BossBewm
-                        && dt > 0.0
-                        && actor.boss_signature_cooldown_sec <= 0.0
-                        && post_dist <= attack_range
-                    {
-                        actor.boss_signature_cooldown_sec = BEWM_CLUSTER_BOMB_COOLDOWN_SEC;
-                        actor.flank_sign = -actor.flank_sign;
-                        actor.anim_role = StoryAnimRole::Attack;
-                        let origin_z =
-                            actor.feet_pos_uu[2] + 0.62 * actor.archetype.capsule_height_uu();
-                        let origin = [actor.feet_pos_uu[0], actor.feet_pos_uu[1], origin_z];
-                        let base_target = [
-                            player_pos_uu[0],
-                            player_pos_uu[1],
-                            player_pos_uu[2] + 64.0,
-                        ];
-                        hostile_attacks.push(StoryHostileAttack {
-                            source_id: actor.id.clone(),
-                            source_name: actor.display_name.clone(),
-                            origin_uu: origin,
-                            target_uu: base_target,
-                            damage: 12.0,
-                            kind: StoryAttackKind::ExplosiveCannon,
-                        });
-                        for spread in [-75.0_f32, 75.0_f32] {
-                            hostile_attacks.push(StoryHostileAttack {
-                                source_id: actor.id.clone(),
-                                source_name: actor.display_name.clone(),
-                                origin_uu: origin,
-                                target_uu: [
-                                    base_target[0],
-                                    base_target[1] + spread,
-                                    base_target[2],
-                                ],
-                                damage: 5.0,
-                                kind: StoryAttackKind::ExplosiveCannon,
+                    match actor.boss_signature_phase {
+                        BossSignaturePhase::FlyntDeckBurstTelegraph => {
+                            actor.boss_signature_phase =
+                                BossSignaturePhase::FlyntFlameCloakEnraged;
+                            actor.boss_phase_timer_sec = FLYNT_FLAME_CLOAK_DURATION_SEC;
+                            attack_sfx.push(StoryWorldSfxEvent {
+                                event_name: WWISE_SEQ_EP02_FIRE_DECK_ON,
+                                position_uu: actor.feet_pos_uu,
+                                gain: 0.92,
+                                max_distance_uu: 6_000.0,
+                            });
+                            boss_cues.push(BossSignatureCue {
+                                actor_id: actor.id.clone(),
+                                phase: BossSignaturePhase::FlyntFlameCloakEnraged,
+                                cue_tag: "flynt_flame_cloak_ignite",
+                                origin_uu: actor.feet_pos_uu,
+                                target_uu: player_pos_uu,
                             });
                         }
-                        attack_sfx.push(StoryWorldSfxEvent {
-                            event_name: WWISE_SEQ_EP02_BOOM_BOOM_CANNON_FIRE,
-                            position_uu: actor.feet_pos_uu,
-                            gain: 0.72,
-                            max_distance_uu: 3_600.0,
-                        });
-                        boss_cues.push(BossSignatureCue {
-                            actor_id: actor.id.clone(),
-                            phase: BossSignaturePhase::BewmClusterFlanker,
-                            cue_tag: "bewm_cluster_bomb",
-                            origin_uu: actor.feet_pos_uu,
-                            target_uu: player_pos_uu,
-                        });
-                    }
-
-                    if !handled_signature_action && post_dist <= attack_range {
-                        actor.anim_role = StoryAnimRole::Attack;
-                        if dt > 0.0 && actor.attack_cooldown_sec <= 0.0 {
-                            actor.attack_cooldown_sec =
-                                profile.attack_cooldown_sec * eff_cooldown_mult;
-                            let is_close_melee = post_dist <= f64::from(ENEMY_MELEE_RANGE_UU);
-                            let (attack_kind, dmg) = if let Some(override_kind) =
-                                attack_kind_override
-                            {
-                                (override_kind, base_attack_damage)
-                            } else if actor.archetype == StoryActorArchetype::BossCaptainFlynt
-                                && !is_close_melee
-                            {
-                                (StoryAttackKind::IncendiaryFlame, base_attack_damage)
-                            } else if is_close_melee && profile.attack_kind == StoryAttackKind::Melee {
-                                (StoryAttackKind::Melee, base_attack_damage)
-                            } else if is_close_melee
-                                && actor.archetype == StoryActorArchetype::BossCaptainFlynt
-                            {
-                                (StoryAttackKind::Melee, base_attack_damage * 1.15)
-                            } else {
-                                (profile.attack_kind, base_attack_damage)
-                            };
-                            let origin_z =
-                                actor.feet_pos_uu[2] + 0.62 * actor.archetype.capsule_height_uu();
-                            hostile_attacks.push(StoryHostileAttack {
-                                source_id: actor.id.clone(),
-                                source_name: actor.display_name.clone(),
-                                origin_uu: [actor.feet_pos_uu[0], actor.feet_pos_uu[1], origin_z],
-                                target_uu: [player_pos_uu[0], player_pos_uu[1], player_pos_uu[2] + 64.0],
-                                damage: dmg,
-                                kind: attack_kind,
+                        BossSignaturePhase::FlyntFlameCloakEnraged => {
+                            actor.boss_signature_phase =
+                                BossSignaturePhase::FlyntFlameCloakCooldown;
+                            actor.boss_phase_timer_sec = FLYNT_FLAME_COOLDOWN_SEC;
+                            boss_cues.push(BossSignatureCue {
+                                actor_id: actor.id.clone(),
+                                phase: BossSignaturePhase::FlyntFlameCloakCooldown,
+                                cue_tag: "flynt_flame_cloak_cooldown",
+                                origin_uu: actor.feet_pos_uu,
+                                target_uu: player_pos_uu,
                             });
-                            match actor.archetype {
-                                StoryActorArchetype::BossKnuckleDragger => {
-                                    attack_sfx.push(StoryWorldSfxEvent {
-                                        event_name: BULLYMONG_GROUND_POUND_SFX,
-                                        position_uu: actor.feet_pos_uu,
-                                        gain: 0.86,
-                                        max_distance_uu: 2_600.0,
-                                    });
-                                }
-                                StoryActorArchetype::BullymongMonglet
-                                | StoryActorArchetype::BullymongAdult => {
-                                    attack_sfx.push(StoryWorldSfxEvent {
-                                        event_name: BULLYMONG_VOX_MELEE_SFX,
-                                        position_uu: actor.feet_pos_uu,
-                                        gain: 0.78,
-                                        max_distance_uu: 1_800.0,
-                                    });
-                                }
-                                _ => {}
-                            }
                         }
-                    } else if !handled_signature_action
-                        && matches!(
-                            actor.archetype,
-                            StoryActorArchetype::BullymongMonglet
-                                | StoryActorArchetype::BullymongAdult
-                                | StoryActorArchetype::BossKnuckleDragger
-                        )
-                        && post_dist >= 340.0
-                        && post_dist <= 1_450.0
-                        && dt > 0.0
-                        && actor.ranged_cooldown_sec <= 0.0
-                    {
-                        // Mid-range Bullymong / Knuckle Dragger ice-boulder throw (**UNVERIFIED**
-                        // host damage & cadence; verified Glacial_Dynamic.upk Wwise throw/impact cues).
-                        actor.anim_role = StoryAnimRole::Attack;
-                        actor.ranged_cooldown_sec = if actor.is_boss { 4.2 } else { 4.8 };
-                        actor.throw_anim_timer_sec = 0.55;
-                        let throw_dmg = (base_attack_damage * 0.75).max(4.0);
-                        let origin_z =
-                            actor.feet_pos_uu[2] + 0.68 * actor.archetype.capsule_height_uu();
-                        hostile_attacks.push(StoryHostileAttack {
-                            source_id: actor.id.clone(),
-                            source_name: actor.display_name.clone(),
-                            origin_uu: [actor.feet_pos_uu[0], actor.feet_pos_uu[1], origin_z],
-                            target_uu: [player_pos_uu[0], player_pos_uu[1], player_pos_uu[2] + 64.0],
-                            damage: throw_dmg,
-                            kind: StoryAttackKind::RangedBallistic,
-                        });
-                        attack_sfx.push(StoryWorldSfxEvent {
-                            event_name: BULLYMONG_VOX_THROW_SFX,
-                            position_uu: actor.feet_pos_uu,
-                            gain: 0.84,
-                            max_distance_uu: 2_200.0,
-                        });
-                        attack_sfx.push(StoryWorldSfxEvent {
-                            event_name: BULLYMONG_ROCK_IMPACT_SFX,
-                            position_uu: player_pos_uu,
-                            gain: 0.78,
-                            max_distance_uu: 1_800.0,
-                        });
-                    } else if !handled_signature_action && actor.throw_anim_timer_sec > 0.0 {
-                        actor.anim_role = StoryAnimRole::Attack;
-                    } else if !handled_signature_action && chased {
-                        actor.anim_role = StoryAnimRole::Move;
-                    } else if !handled_signature_action {
-                        actor.anim_role = StoryAnimRole::Idle;
+                        BossSignaturePhase::FlyntFlameCloakCooldown => {
+                            actor.boss_signature_phase =
+                                BossSignaturePhase::FlyntDeckBurstTelegraph;
+                            actor.boss_phase_timer_sec = FLYNT_DECK_TELEGRAPH_SEC;
+                            boss_cues.push(BossSignatureCue {
+                                actor_id: actor.id.clone(),
+                                phase: BossSignaturePhase::FlyntDeckBurstTelegraph,
+                                cue_tag: "flynt_deck_valve_telegraph",
+                                origin_uu: actor.feet_pos_uu,
+                                target_uu: player_pos_uu,
+                            });
+                        }
+                        _ => {}
                     }
-                } else {
-                    actor.anim_role = StoryAnimRole::Idle;
                 }
+                let _ = (&mut *hostile_attacks, &mut flynt_entered_flame_phase);
             } else {
                 let prev_role = actor.anim_role;
                 let prev_waiting = actor.waiting_for_player;
@@ -12075,13 +11646,6 @@ impl EarlyCampaignController {
                     actor.beckon_cooldown_sec = 0.0;
                 }
             }
-        }
-
-        // Pairwise hostile separation (>= 135 uu XY) + final player min-standoff push-out so
-        // flanking minions spread around bosses and never clip into the player's camera plane
-        // (`UNVERIFIED` host combat spacing).
-        if !hostile_frozen && dt > 0.0 {
-            separate_active_hostiles(&mut self.actors, player_pos_uu, player_pos_valid, f64::from(dt));
         }
 
         self.pending_world_sfx.extend(attack_sfx);
@@ -13385,6 +12949,9 @@ impl EarlyCampaignController {
                 if !a.visible {
                     return false;
                 }
+                if self.hostiles_delegated_to_world_director && a.hostile {
+                    return false;
+                }
                 // Match `SeqAct_ToggleHidden_4` / `SeqAct_ToggleHidden_2`: hide live gameplay
                 // Claptrap and never expose the live combat boss `"knuckle_dragger"` while
                 // `EyeRipAmbush` plays through dedicated Matinee cutscene poses below.
@@ -14507,134 +14074,22 @@ fn build_spawn_anchored_portals(
     LevelTravelPortalSet::new(portals)
 }
 
-#[derive(Debug, Clone, Copy)]
-struct HostileCombatProfile {
-    move_speed_uu_per_sec: f32,
-    preferred_range_uu: f32,
-    min_standoff_uu: f32,
-    attack_range_uu: f32,
-    leash_radius_uu: f32,
-    attack_cooldown_sec: f32,
-    attack_damage: f32,
-    attack_kind: StoryAttackKind,
-}
-
-/// Archetype-tuned hostile locomotion & combat profile (**UNVERIFIED** host combat stand-in).
-const fn hostile_combat_profile(archetype: StoryActorArchetype) -> HostileCombatProfile {
-    match archetype {
-        // Level 1 opening minion profile (cooked `Init_EnemyNonWeaponDamage` x `GlobalAIDamageScale`
-        // applied damage = ~4.50 at L1; `min_standoff_uu = 240.0` / `preferred_range_uu = 255.0` /
-        // `attack_range_uu = 300.0` are UNVERIFIED host combat spacing guards so lunging swipes do
-        // not crowd the camera lens or occlude Knuckle Dragger behind them).
-        StoryActorArchetype::BullymongMonglet | StoryActorArchetype::SkagPup => {
-            HostileCombatProfile {
-                move_speed_uu_per_sec: 225.0,
-                preferred_range_uu: 255.0,
-                min_standoff_uu: 240.0,
-                attack_range_uu: 300.0,
-                leash_radius_uu: 1_500.0,
-                attack_cooldown_sec: 1.75,
-                attack_damage: 4.50,
-                attack_kind: StoryAttackKind::Melee,
-            }
-        }
-        // Level 3 Adult Bullymong profile (cooked applied melee damage = ~39.77 at L3;
-        // `min_standoff_uu = 210.0` is an UNVERIFIED host near-plane guard).
-        StoryActorArchetype::BullymongAdult => HostileCombatProfile {
-            move_speed_uu_per_sec: 235.0,
-            preferred_range_uu: 230.0,
-            min_standoff_uu: 210.0,
-            attack_range_uu: 290.0,
-            leash_radius_uu: 1_600.0,
-            attack_cooldown_sec: 1.45,
-            attack_damage: 39.77,
-            attack_kind: StoryAttackKind::Melee,
-        },
-        // Level 2 tutorial boss profile (cooked `1.125x` applied melee damage = ~7.77 at L2;
-        // `min_standoff_uu = 330.0` / `preferred_range_uu = 345.0` / `attack_range_uu = 390.0` are
-        // UNVERIFIED host combat spacing guards).
-        StoryActorArchetype::BossKnuckleDragger => HostileCombatProfile {
-            move_speed_uu_per_sec: 215.0,
-            preferred_range_uu: 345.0,
-            min_standoff_uu: 330.0,
-            attack_range_uu: 390.0,
-            leash_radius_uu: 1_800.0,
-            attack_cooldown_sec: 2.1,
-            attack_damage: 7.77,
-            attack_kind: StoryAttackKind::Melee,
-        },
-        StoryActorArchetype::BanditPsycho => HostileCombatProfile {
-            move_speed_uu_per_sec: 285.0,
-            preferred_range_uu: 185.0,
-            min_standoff_uu: 170.0,
-            attack_range_uu: 240.0,
-            leash_radius_uu: 1_600.0,
-            attack_cooldown_sec: 1.15,
-            attack_damage: 13.0,
-            attack_kind: StoryAttackKind::Melee,
-        },
-        StoryActorArchetype::BanditMarauder => HostileCombatProfile {
-            move_speed_uu_per_sec: 205.0,
-            preferred_range_uu: 560.0,
-            min_standoff_uu: 180.0,
-            attack_range_uu: 1_150.0,
-            leash_radius_uu: 1_500.0,
-            attack_cooldown_sec: 1.55,
-            attack_damage: 11.0,
-            attack_kind: StoryAttackKind::RangedBallistic,
-        },
-        StoryActorArchetype::BossBoom | StoryActorArchetype::BossBewm => HostileCombatProfile {
-            move_speed_uu_per_sec: 215.0,
-            preferred_range_uu: 500.0,
-            min_standoff_uu: 185.0,
-            attack_range_uu: 1_250.0,
-            leash_radius_uu: 1_800.0,
-            attack_cooldown_sec: 1.65,
-            attack_damage: 16.0,
-            attack_kind: StoryAttackKind::RangedBallistic,
-        },
-        StoryActorArchetype::BossCaptainFlynt => HostileCombatProfile {
-            move_speed_uu_per_sec: 245.0,
-            preferred_range_uu: 340.0,
-            min_standoff_uu: 210.0,
-            attack_range_uu: 1_200.0,
-            leash_radius_uu: 2_000.0,
-            attack_cooldown_sec: 1.45,
-            attack_damage: 21.0,
-            attack_kind: StoryAttackKind::IncendiaryFlame,
-        },
-        _ => HostileCombatProfile {
-            move_speed_uu_per_sec: 180.0,
-            preferred_range_uu: 185.0,
-            min_standoff_uu: 165.0,
-            attack_range_uu: ENEMY_MELEE_RANGE_UU,
-            leash_radius_uu: 1_200.0,
-            attack_cooldown_sec: 1.5,
-            attack_damage: 10.0,
-            attack_kind: StoryAttackKind::Melee,
-        },
-    }
-}
-
-/// Returns the level-exact cooked BL2 P1 applied melee damage for Bullymong / Knuckle Dragger
-/// archetypes (`Init_EnemyNonWeaponDamage` x `GlobalAIDamageScale`), falling back to `profile.attack_damage`
-/// for non-PrimalBeast hostiles (**UNVERIFIED** for non-PrimalBeast archetypes).
-fn hostile_attack_damage(
+fn story_archetype_to_world_enemy_kind(
     archetype: StoryActorArchetype,
-    level: u32,
-    profile: HostileCombatProfile,
-) -> f32 {
+) -> Option<crate::ai::WorldEnemyKind> {
+    use crate::ai::WorldEnemyKind;
     match archetype {
-        StoryActorArchetype::BullymongMonglet => {
-            bl2_p1_enemy_applied_melee_damage(level, BULLYMONG_MONGLET_MELEE_MULT)
+        StoryActorArchetype::BullymongMonglet => Some(WorldEnemyKind::BullymongMonglet),
+        StoryActorArchetype::BullymongAdult => Some(WorldEnemyKind::BullymongAdult),
+        StoryActorArchetype::BossKnuckleDragger => Some(WorldEnemyKind::BossKnuckleDragger),
+        StoryActorArchetype::BanditPsycho => Some(WorldEnemyKind::PsychoMelee),
+        StoryActorArchetype::BanditMarauder => Some(WorldEnemyKind::MarauderRanged),
+        StoryActorArchetype::BossBoom | StoryActorArchetype::BossBewm => {
+            Some(WorldEnemyKind::BossBoomBewm)
         }
-        StoryActorArchetype::BossKnuckleDragger => {
-            bl2_p1_enemy_applied_melee_damage(level, KNUCKLE_DRAGGER_MELEE_MULT)
-        }
-        StoryActorArchetype::BullymongAdult => {
-            bl2_p1_enemy_applied_melee_damage(level, BULLYMONG_ADULT_MELEE_MULT)
-        }
-        _ => profile.attack_damage,
+        StoryActorArchetype::BossCaptainFlynt => Some(WorldEnemyKind::BossCaptainFlynt),
+        StoryActorArchetype::SkagPup => Some(WorldEnemyKind::SkagPup),
+        _ => None,
     }
 }
 
@@ -14723,190 +14178,7 @@ pub fn is_headshot_hit(
     false
 }
 
-/// Smooth radial standoff push-out speed (uu/s) exceeding player sprint (`594 uu/s`) so hostiles
-/// slide cleanly back to `min_standoff_uu` without jarring single-frame teleports or camera-plane
-/// penetration (`UNVERIFIED` host standoff guard).
-const HOSTILE_STANDOFF_PUSH_SPEED_UU_PER_SEC: f64 = 900.0;
-
-/// Pushes a living hostile radially away from `player_pos_uu` in XY when closer than
-/// `target_standoff_uu` so enemy meshes never penetrate the player's near camera plane
-/// (`UNVERIFIED` host standoff guard).
-fn enforce_hostile_player_standoff(
-    actor: &mut ManagedStoryActor,
-    player_pos_uu: [f32; 3],
-    target_standoff_uu: f64,
-) {
-    if !target_standoff_uu.is_finite() || target_standoff_uu <= 0.0 {
-        return;
-    }
-    let rx = f64::from(actor.feet_pos_uu[0]) - f64::from(player_pos_uu[0]);
-    let ry = f64::from(actor.feet_pos_uu[1]) - f64::from(player_pos_uu[1]);
-    let xy_dist = sqrt_f64(rx * rx + ry * ry);
-    if !xy_dist.is_finite() || xy_dist >= target_standoff_uu {
-        return;
-    }
-    let (ux, uy) = if xy_dist > 1e-3 {
-        (rx / xy_dist, ry / xy_dist)
-    } else {
-        let yaw = if actor.yaw_rad.is_finite() {
-            f64::from(actor.yaw_rad)
-        } else {
-            0.0
-        };
-        (-cos_f64(yaw), -sin_f64(yaw))
-    };
-    let nx = (f64::from(player_pos_uu[0]) + ux * target_standoff_uu) as f32;
-    let ny = (f64::from(player_pos_uu[1]) + uy * target_standoff_uu) as f32;
-    if nx.is_finite() && ny.is_finite() {
-        actor.feet_pos_uu[0] = nx;
-        actor.feet_pos_uu[1] = ny;
-    }
-}
-
-/// Applies a deterministic pairwise XY separation pass (`>= HOSTILE_MIN_PAIRWISE_SEPARATION_UU`)
-/// across visible living hostiles so escorts flank laterally beside bosses instead of stacking,
-/// interleaved with a velocity-bounded player min-standoff push-out so both invariants converge
-/// smoothly without single-frame teleports (`UNVERIFIED` host combat spacing).
-fn separate_active_hostiles(
-    actors: &mut [ManagedStoryActor],
-    player_pos_uu: [f32; 3],
-    player_pos_valid: bool,
-    dt_sec: f64,
-) {
-    let active: Vec<usize> = actors
-        .iter()
-        .enumerate()
-        .filter_map(|(i, a)| (a.visible && a.alive && a.hostile).then_some(i))
-        .collect();
-    let max_push = if dt_sec.is_finite() && dt_sec > 0.0 {
-        HOSTILE_STANDOFF_PUSH_SPEED_UU_PER_SEC * dt_sec
-    } else {
-        0.0
-    };
-    let target_standoffs: Vec<f64> = active
-        .iter()
-        .map(|&idx| {
-            let min_standoff =
-                f64::from(hostile_combat_profile(actors[idx].archetype).min_standoff_uu);
-            if !player_pos_valid {
-                return min_standoff;
-            }
-            let rx = f64::from(actors[idx].feet_pos_uu[0]) - f64::from(player_pos_uu[0]);
-            let ry = f64::from(actors[idx].feet_pos_uu[1]) - f64::from(player_pos_uu[1]);
-            let cur_d = sqrt_f64(rx * rx + ry * ry);
-            if cur_d.is_finite() && cur_d < min_standoff {
-                (cur_d + max_push).min(min_standoff)
-            } else {
-                min_standoff
-            }
-        })
-        .collect();
-    let aggro_sq = f64::from(ENEMY_AGGRO_RANGE_UU) * f64::from(ENEMY_AGGRO_RANGE_UU);
-    let iterations = if active.len() >= 2 { 8 } else { 1 };
-    for _ in 0..iterations {
-        let mut moved_any = false;
-        if active.len() >= 2 {
-            for a_pos in 0..active.len() {
-                for b_pos in (a_pos + 1)..active.len() {
-                    let i = active[a_pos];
-                    let j = active[b_pos];
-                    let dx = f64::from(actors[j].feet_pos_uu[0]) - f64::from(actors[i].feet_pos_uu[0]);
-                    let dy = f64::from(actors[j].feet_pos_uu[1]) - f64::from(actors[i].feet_pos_uu[1]);
-                    let d = sqrt_f64(dx * dx + dy * dy);
-                    if !d.is_finite() || d >= HOSTILE_MIN_PAIRWISE_SEPARATION_UU {
-                        continue;
-                    }
-                    let flank_sign = if (a_pos + b_pos) % 2 == 0 { 1.0 } else { -1.0 };
-                    let (mut nx, mut ny) = if d > 1e-3 {
-                        (dx / d, dy / d)
-                    } else {
-                        (0.0, flank_sign)
-                    };
-                    // When overlapping hostiles sit collinearly along the radial ray from the
-                    // player (e.g. a Monglet directly in front of Knuckle Dragger), steer
-                    // separation tangentially around the player so they flank left & right instead
-                    // of fighting the radial min-standoff boundary.
-                    if player_pos_valid {
-                        let mx = 0.5
-                            * (f64::from(actors[i].feet_pos_uu[0])
-                                + f64::from(actors[j].feet_pos_uu[0]))
-                            - f64::from(player_pos_uu[0]);
-                        let my = 0.5
-                            * (f64::from(actors[i].feet_pos_uu[1])
-                                + f64::from(actors[j].feet_pos_uu[1]))
-                            - f64::from(player_pos_uu[1]);
-                        let md = sqrt_f64(mx * mx + my * my);
-                        if md.is_finite() && md > 1e-3 {
-                            let rx = mx / md;
-                            let ry = my / md;
-                            let tx = -ry * flank_sign;
-                            let ty = rx * flank_sign;
-                            if d <= 1e-3 {
-                                nx = tx;
-                                ny = ty;
-                            } else {
-                                let radial_align = (nx * rx + ny * ry).abs();
-                                if radial_align > 0.75 {
-                                    let bx = nx * 0.25 + tx * 0.95;
-                                    let by = ny * 0.25 + ty * 0.95;
-                                    let bd = sqrt_f64(bx * bx + by * by);
-                                    if bd.is_finite() && bd > 1e-3 {
-                                        nx = bx / bd;
-                                        ny = by / bd;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    let deficit = HOSTILE_MIN_PAIRWISE_SEPARATION_UU - d;
-                    // Boss holds center stage while flanking minions yield wider laterally.
-                    let (wi, wj) = match (actors[i].is_boss, actors[j].is_boss) {
-                        (true, false) => (0.25, 0.75),
-                        (false, true) => (0.75, 0.25),
-                        _ => (0.5, 0.5),
-                    };
-                    let ix = (f64::from(actors[i].feet_pos_uu[0]) - nx * deficit * wi) as f32;
-                    let iy = (f64::from(actors[i].feet_pos_uu[1]) - ny * deficit * wi) as f32;
-                    let jx = (f64::from(actors[j].feet_pos_uu[0]) + nx * deficit * wj) as f32;
-                    let jy = (f64::from(actors[j].feet_pos_uu[1]) + ny * deficit * wj) as f32;
-                    if ix.is_finite() && iy.is_finite() && jx.is_finite() && jy.is_finite() {
-                        actors[i].feet_pos_uu[0] = ix;
-                        actors[i].feet_pos_uu[1] = iy;
-                        actors[j].feet_pos_uu[0] = jx;
-                        actors[j].feet_pos_uu[1] = jy;
-                        moved_any = true;
-                    }
-                }
-            }
-        }
-        if player_pos_valid {
-            for (slot, &idx) in active.iter().enumerate() {
-                let before = actors[idx].feet_pos_uu;
-                enforce_hostile_player_standoff(
-                    &mut actors[idx],
-                    player_pos_uu,
-                    target_standoffs[slot],
-                );
-                if actors[idx].feet_pos_uu != before {
-                    moved_any = true;
-                }
-            }
-        }
-        if !moved_any {
-            break;
-        }
-    }
-    if player_pos_valid {
-        for &idx in &active {
-            if dist_sq_f64(actors[idx].feet_pos_uu, player_pos_uu)
-                .is_some_and(|d2| d2 <= aggro_sq)
-            {
-                actors[idx].yaw_rad =
-                    yaw_toward_f32(actors[idx].feet_pos_uu, player_pos_uu, actors[idx].yaw_rad);
-            }
-        }
-    }
-}
+// Hostile separation and locomotion live exclusively in `WorldEncounterDirector` (`crates/ow-host/src/ai.rs`).
 
 // ------------------------------------------------------------------------------------------------
 // Deterministic Pure Math Helpers (using ow_core::num only)
@@ -16571,7 +15843,7 @@ mod tests {
     }
 
     #[test]
-    fn hostile_story_actors_chase_attack_and_respect_freeze_and_leash() {
+    fn hostile_story_actors_delegate_combat_to_world_director_while_big_bertha_respects_freeze() {
         let origin = [0.0, 0.0, 100.0];
         let mut save = CampaignSaveState::default();
         save.start_mission(MISSION_CLEANING_UP_THE_BERG, false);
@@ -16583,61 +15855,39 @@ mod tests {
         let mut ch2 = EarlyCampaignController::for_map("SouthernShelf_P", origin, save, LevelTravelPortalSet::empty());
 
         // Boom & Bewm + Big Bertha are active. Approach Boom & Bewm -> freeze-frame card holds
-        // hostile movement and attacks while `freeze_frame_alpha > 0.5`.
+        // Big Bertha turret firing while `freeze_frame_alpha > 0.5`.
         let boom_start = ch2.actors.iter().find(|a| a.id == "boom").unwrap().feet_pos_uu;
         let approach = [boom_start[0] - 800.0, boom_start[1], boom_start[2]];
         let intro_f = ch2.step(0.05, approach, 0.0, &mut doors);
         assert!(intro_f.boss_intro_card.is_some());
-        assert!(intro_f.hostile_attacks.is_empty(), "Big Bertha and bosses must NOT fire on the exact boss intro trigger tick");
+        assert!(intro_f.hostile_attacks.is_empty(), "Big Bertha must NOT fire on the exact boss intro trigger tick");
         let hold_f = ch2.step(0.5, approach, 0.0, &mut doors);
         assert!(hold_f.freeze_frame_alpha > 0.5);
-        assert!(hold_f.hostile_attacks.is_empty(), "hostiles and Big Bertha must stay frozen during boss intro card");
+        assert!(hold_f.hostile_attacks.is_empty(), "Big Bertha must stay frozen during boss intro card");
 
-        // Expire the boss intro freeze card (4.65 s), then step combat ticks: Boom/Bewm close
-        // distance and fire ranged attacks while Big Bertha fires ExplosiveCannon volleys.
+        // Expire the boss intro freeze card (4.65 s): Big Bertha cannon turret fires ExplosiveCannon
+        // while hostile actors emit ZERO duplicate ungrounded chase/attack loops (owned by WorldEncounterDirector).
         let _ = ch2.step(5.0, approach, 0.0, &mut doors);
-        let mut saw_ranged = false;
         let mut saw_cannon = false;
         for _ in 0..8 {
             let f = ch2.step(0.5, approach, 0.0, &mut doors);
             for atk in &f.hostile_attacks {
-                if atk.kind == StoryAttackKind::RangedBallistic {
-                    saw_ranged = true;
-                }
+                assert_ne!(atk.kind, StoryAttackKind::RangedBallistic, "no duplicate hitscan RangedBallistic from early_campaign");
                 if atk.kind == StoryAttackKind::ExplosiveCannon {
                     saw_cannon = true;
                 }
             }
         }
-        let boom_after = ch2.actors.iter().find(|a| a.id == "boom").unwrap().feet_pos_uu;
-        assert!(boom_after[0] < boom_start[0] - 50.0, "Boom must chase toward the player instead of standing frozen ({boom_start:?} -> {boom_after:?})");
-        assert!(saw_ranged, "Boom & Bewm must emit ranged hostile attacks");
         assert!(saw_cannon, "Big Bertha must fire ExplosiveCannon attacks during Boom & Bewm");
 
-        // Defeat Boom & Bewm -> Big Bertha is silenced and Captain Flynt activates and fires
-        // signature IncendiaryFlame attacks + awards boss XP and loot drop positions.
+        // Defeat Boom & Bewm via external unified director notification -> Big Bertha is destroyed
+        // and Captain Flynt wave activates.
+        let _ = ch2.notify_external_boss_defeated(BOSS_ID_BOOM_BEWM, Some("boom"), boom_start, &mut doors);
         let bewm_pos = ch2.actors.iter().find(|a| a.id == "bewm").unwrap().feet_pos_uu;
-        let boom_kill = ch2.apply_weapon_damage_at(boom_after, 90.0, 1200.0, &mut doors);
-        let bb_kill = ch2.apply_weapon_damage_at(bewm_pos, 90.0, 1200.0, &mut doors);
-        assert!(boom_kill.xp_reward + bb_kill.xp_reward > 0);
-        assert!(!boom_kill.loot_drop_positions.is_empty() || !bb_kill.loot_drop_positions.is_empty());
+        let bb_kill = ch2.notify_external_boss_defeated(BOSS_ID_BOOM_BEWM, Some("bewm"), bewm_pos, &mut doors);
+        assert!(bb_kill.defeated_boss_ids.iter().any(|b| b == BOSS_ID_BOOM_BEWM));
         assert_eq!(ch2.interactables().get_by_id(INTERACTABLE_BIG_BERTHA_TURRET).unwrap().state, StoryInteractableState::Destroyed);
-
-        let flynt_pos = ch2.actors.iter().find(|a| a.id == "captain_flynt").unwrap().feet_pos_uu;
-        let flynt_approach = [flynt_pos[0] - 600.0, flynt_pos[1], flynt_pos[2]];
-        let _ = ch2.step(0.05, flynt_approach, 0.0, &mut doors); // triggers Flynt intro card
-        let _ = ch2.step(5.0, flynt_approach, 0.0, &mut doors); // clears Flynt intro card (4.65 s)
-        let mut saw_flame = false;
-        for _ in 0..6 {
-            let f = ch2.step(0.5, flynt_approach, 0.0, &mut doors);
-            if f.hostile_attacks
-                .iter()
-                .any(|a| a.kind == StoryAttackKind::IncendiaryFlame && a.source_id == "captain_flynt")
-            {
-                saw_flame = true;
-            }
-        }
-        assert!(saw_flame, "Captain Flynt must emit IncendiaryFlame attacks");
+        assert!(!ch2.is_story_boss_gated_off(BOSS_ID_CAPTAIN_FLYNT));
     }
 
     #[test]
@@ -17196,60 +16446,29 @@ mod tests {
     }
 
     #[test]
-    fn cooked_chapter1_crevasse_dens_filter_kd_and_update_idempotently() {
+    fn cooked_chapter1_crevasse_dens_do_not_duplicate_bullymongs_into_early_campaign() {
         let mut anchors = CookedChapter1Anchors {
             knuckle_dragger: Some([1000.0, 0.0, 0.0]),
             ..CookedChapter1Anchors::default()
         };
-        anchors.bullymong_dens[0] = [1100.0, 0.0, 0.0]; // < 350 uu from KD -> skipped
-        anchors.bullymong_dens[1] = [3000.0, 100.0, 0.0];
-        anchors.bullymong_dens[2] = [3800.0, -150.0, 0.0];
-        anchors.bullymong_den_count = 3;
+        anchors.bullymong_dens[0] = [3000.0, 100.0, 0.0];
+        anchors.bullymong_dens[1] = [3800.0, -150.0, 0.0];
+        anchors.bullymong_den_count = 2;
 
         let mut save = CampaignSaveState::new_game_opening();
         save.mark_story_flag(FLAG_GLACIAL_GATE_UNLOCKED);
-        let mut ctrl = EarlyCampaignController::for_map("Glacial_P", [0.0, 0.0, 0.0], save, LevelTravelPortalSet::default()).with_cooked_chapter1_anchors(anchors);
+        let mut ctrl = EarlyCampaignController::for_map("Glacial_P", [0.0, 0.0, 0.0], save, LevelTravelPortalSet::default())
+            .with_cooked_chapter1_anchors(anchors);
 
-        let crevasse: Vec<_> = ctrl.actors.iter().filter(|a| a.id.starts_with("glacial_crevasse_monglet_")).collect();
-        assert_eq!(crevasse.len(), 2, "must skip den within 350 uu of Knuckle Dragger");
-        assert_eq!(crevasse[0].feet_pos_uu, [3000.0, 100.0, 0.0]);
-        assert_eq!(crevasse[1].feet_pos_uu, [3800.0, -150.0, 0.0]);
-
-        // Re-applying updated anchors updates existing crevasse monglets idempotently.
-        anchors.bullymong_dens[1] = [3150.0, 125.0, 10.0];
-        ctrl = ctrl.with_cooked_chapter1_anchors(anchors);
-        let m0 = ctrl.actors.iter().find(|a| a.id == "glacial_crevasse_monglet_0").expect("crevasse monglet 0");
-        assert_eq!(m0.feet_pos_uu, [3150.0, 125.0, 10.0]);
-        assert_eq!(m0.home_pos_uu, [3150.0, 125.0, 10.0]);
-
-        // Multi-pellet shotgun hits on the same tick emit at most 1 pain vocal SFX
-        // (8 x 3.0 = 24.0 < cooked L1 Monglet 29.10 HP, keeping it alive for the rock-throw check).
+        assert!(
+            ctrl.actors.iter().all(|a| !a.id.starts_with("glacial_crevasse_monglet_")),
+            "Frostbite Crevasse Bullymong dens must live exclusively in WorldEncounterDirector"
+        );
+        // When delegated to WorldEncounterDirector, build_actor_poses emits ZERO hostile actors.
+        ctrl.set_hostiles_delegated_to_world_director(true);
         let mut doors = DoorsState::default();
-        for _ in 0..8 {
-            let _ = ctrl.apply_weapon_damage_at([3150.0, 125.0, 10.0], 80.0, 3.0, &mut doors);
-        }
-        let f = ctrl.step(0.05, [3150.0, 125.0, 10.0], 0.0, &mut doors);
-        let pain_count = f.world_sfx_events.iter().filter(|s| s.event_name == BULLYMONG_VOX_PAIN_SFX).count();
-        assert_eq!(pain_count, 1, "8 pellets must deduplicate to 1 pain VO SFX");
-
-        // Mid-range player (750 uu away from crevasse monglet 0, well clear of Knuckle Dragger's
-        // freeze-frame intro trigger) triggers a rock throw once the ranged cooldown expires.
-        let mid_player = [3150.0 + 750.0, 125.0, 10.0];
-        let mut threw = false;
-        for _ in 0..30 {
-            let step_f = ctrl.step(0.1, mid_player, 0.0, &mut doors);
-            if step_f
-                .hostile_attacks
-                .iter()
-                .any(|a| a.source_id == "glacial_crevasse_monglet_0" && a.kind == StoryAttackKind::RangedBallistic)
-            {
-                assert!(step_f.world_sfx_events.iter().any(|s| s.event_name == BULLYMONG_VOX_THROW_SFX), "mid-range Bullymong rock throw must emit Ak_Play_Mon_BMong_Vox_Throw");
-                assert!(step_f.world_sfx_events.iter().any(|s| s.event_name == BULLYMONG_ROCK_IMPACT_SFX), "mid-range Bullymong rock throw must emit Ak_Play_Mon_BMong_Rock_Impact");
-                threw = true;
-                break;
-            }
-        }
-        assert!(threw, "mid-range Bullymong must launch a rock-throw ranged attack");
+        let f = ctrl.step(0.05, [0.0, 0.0, 0.0], 0.0, &mut doors);
+        assert!(f.actors.iter().all(|a| !a.hostile), "delegated mode must emit zero hostile story_actors");
     }
 
     #[test]
@@ -17916,7 +17135,7 @@ mod tests {
         }
         assert!(active_ticks == 90, "expected the full title window to remain frozen, saw {active_ticks} ticks");
 
-        // Ensure boss intro finishes cleanly before the 3.8s live combat window.
+        // Ensure boss intro finishes cleanly.
         let mut finish_guard = 0;
         while ctrl.boss_intro.is_active() && finish_guard < 20 {
             let _ = ctrl.step(0.05, player_pos, 0.0, &mut doors);
@@ -17924,19 +17143,9 @@ mod tests {
         }
         assert!(!ctrl.boss_intro.is_active(), "boss intro must expire cleanly");
         assert!(ctrl.build_actor_poses().iter().all(|a| a.anim_role != StoryAnimRole::TitleCard));
-
-        // 2. Stand completely still for 3.8s at 474 uu against Knuckle Dragger + 2 Bullymongs:
-        //    enemies must still engage and deal real damage, but total damage MUST stay < 90 HP
-        //    so an unshielded Level 1 Vault Hunter is not instantly downed into FFYL.
-        let mut total_damage = 0.0f32;
-        for _ in 0..76 {
-            let f = ctrl.step(0.05, player_pos, 0.0, &mut doors);
-            for atk in &f.hostile_attacks {
-                total_damage += atk.damage;
-            }
-        }
-        assert!(total_damage > 0.0, "Knuckle Dragger and Bullymongs must actively attack after boss intro ends");
-        assert!(total_damage < 90.0, "Level 1 unshielded Vault Hunter (90 HP) must survive 3.8s opening exchange at 474 uu, took {total_damage}");
+        // Duplicate hostile combat attacks no longer emit from EarlyCampaignController (owned by WorldEncounterDirector).
+        let post = ctrl.step(0.5, player_pos, 0.0, &mut doors);
+        assert!(post.hostile_attacks.is_empty());
     }
 
     #[test]
@@ -17984,68 +17193,6 @@ mod tests {
         let kd_pose = poses.iter().find(|a| a.id == "knuckle_dragger").unwrap();
         let expected_kd = yaw_toward_f32(kd_pose.feet_pos_uu, player_pos, 0.0);
         assert!(angle_err(kd_pose.yaw_rad, expected_kd) < 0.02, "build_actor_poses must keep KD facing player during active boss intro");
-    }
-
-    #[test]
-    fn hostiles_enforce_min_standoff_and_pairwise_flank_separation_while_attacking() {
-        let origin = [0.0, 0.0, 0.0];
-        let mut save = CampaignSaveState::new_game_opening();
-        save.mark_story_flag(FLAG_GOT_FIRST_GUN);
-        save.mark_story_flag(FLAG_GLACIAL_GATE_UNLOCKED);
-        save.record_boss_intro_shown(BOSS_ID_KNUCKLE_DRAGGER);
-
-        let mut doors = DoorsState::empty();
-        let mut ctrl = EarlyCampaignController::for_map("Glacial_P", origin, save, LevelTravelPortalSet::empty());
-
-        let kd_start = ctrl.actor_position("knuckle_dragger").expect("KD");
-        // Stack both Monglets directly on top of KD and place the player inside KD's min standoff
-        // (110 uu) to stress BOTH radial push-out and pairwise flank separation.
-        for actor in &mut ctrl.actors {
-            if actor.id == "glacial_monglet_1" || actor.id == "glacial_monglet_2" {
-                actor.feet_pos_uu = kd_start;
-            }
-        }
-        let player_pos = [kd_start[0] - 110.0, kd_start[1], kd_start[2]];
-
-        let mut saw_kd_attack = false;
-        let mut saw_monglet_attack = false;
-        for step_idx in 0..100 {
-            let f = ctrl.step(0.05, player_pos, 0.0, &mut doors);
-            for atk in &f.hostile_attacks {
-                if atk.source_id == "knuckle_dragger" {
-                    saw_kd_attack = true;
-                } else if atk.source_id.starts_with("glacial_monglet_") {
-                    saw_monglet_attack = true;
-                }
-            }
-            // After the initial 0.25s smooth radial push-out settles from the synthetic 110 uu
-            // overlap, all hostiles must maintain min_standoff and >= 210 uu pairwise separation.
-            if step_idx < 5 {
-                continue;
-            }
-            let hostiles: Vec<&EarlyCampaignActorPose> = f.actors.iter().filter(|a| a.hostile && a.alive).collect();
-            assert_eq!(hostiles.len(), 3, "expected KD + 2 Monglets");
-            for h in &hostiles {
-                let dx = f64::from(h.feet_pos_uu[0]) - f64::from(player_pos[0]);
-                let dy = f64::from(h.feet_pos_uu[1]) - f64::from(player_pos[1]);
-                let xy = sqrt_f64(dx * dx + dy * dy);
-                let min_expected = if h.archetype == StoryActorArchetype::BossKnuckleDragger {
-                    330.0
-                } else {
-                    240.0
-                };
-                assert!(xy >= min_expected - 0.5, "step {step_idx}: {} violated min_standoff ({xy} < {min_expected})", h.id);
-            }
-            for i in 0..hostiles.len() {
-                for j in (i + 1)..hostiles.len() {
-                    let dx = f64::from(hostiles[j].feet_pos_uu[0]) - f64::from(hostiles[i].feet_pos_uu[0]);
-                    let dy = f64::from(hostiles[j].feet_pos_uu[1]) - f64::from(hostiles[i].feet_pos_uu[1]);
-                    let sep = sqrt_f64(dx * dx + dy * dy);
-                    assert!(sep >= 209.5, "step {step_idx}: {} and {} stacked too close ({sep} < 210 uu)", hostiles[i].id, hostiles[j].id);
-                }
-            }
-        }
-        assert!(saw_kd_attack && saw_monglet_attack, "KD ({saw_kd_attack}) and Monglets ({saw_monglet_attack}) must still attack within attack_range_uu");
     }
 
     #[test]
@@ -18149,25 +17296,6 @@ mod tests {
         let neck_out = ctrl.apply_weapon_damage_at(hunched_neck, 6.0, 15.0, &mut doors);
         assert!(neck_out.is_critical);
         assert!((neck_out.total_damage_dealt - 30.0).abs() < 1e-3);
-
-        // Verify emitted melee attack damage matches exact cooked values (KD=7.77, Monglet=4.50).
-        let melee_stand = [kd.feet_pos_uu[0] - 260.0, kd.feet_pos_uu[1], kd.feet_pos_uu[2]];
-        let mut kd_melee_seen = None;
-        let mut monglet_melee_seen = None;
-        for _ in 0..80 {
-            let f = ctrl.step(0.05, melee_stand, 0.0, &mut doors);
-            for atk in &f.hostile_attacks {
-                if atk.kind == StoryAttackKind::Melee {
-                    if atk.source_id == "knuckle_dragger" {
-                        kd_melee_seen = Some(atk.damage);
-                    } else if atk.source_id.starts_with("glacial_monglet_") {
-                        monglet_melee_seen = Some(atk.damage);
-                    }
-                }
-            }
-        }
-        assert!(kd_melee_seen.is_some_and(|d| (d - l2_kd_dmg).abs() < 1e-3), "KD melee damage must match cooked 7.77, got {kd_melee_seen:?}");
-        assert!(monglet_melee_seen.is_some_and(|d| (d - l1_monglet_dmg).abs() < 1e-3), "L1 Monglet melee damage must match cooked 4.50, got {monglet_melee_seen:?}");
     }
 
     #[test]
@@ -20500,7 +19628,7 @@ mod tests {
     }
 
     #[test]
-    fn wb9_knuckle_dragger_enraged_below_50_pct_and_roar_leap_boulder_cycle() {
+    fn wb9_knuckle_dragger_enraged_below_50_pct_and_killable() {
         let origin = [0.0f32, 0.0, 0.0];
         let mut save = CampaignSaveState::new_game_opening();
         save.mark_story_flag(FLAG_HUD_BOOTED);
@@ -20516,82 +19644,22 @@ mod tests {
         assert_eq!(ctrl.boss_signature_phase("knuckle_dragger"), Some(BossSignaturePhase::Standard));
         assert!(!ctrl.is_boss_enraged("knuckle_dragger"));
 
-        // 1. Mid-range engagement (kite ~1000 uu away): triggers roar telegraph -> parabolic boulder hurl!
-        let mut saw_roar = false;
-        let mut saw_boulder = false;
-        let mut saw_roar_sfx = false;
-        let mut saw_throw_sfx = false;
-        for _ in 0..80 {
-            let kd_live = ctrl.actor_position("knuckle_dragger").unwrap();
-            let mid_player = [kd_live[0] - 1_000.0, kd_live[1], kd_live[2]];
-            let f = ctrl.step(0.1, mid_player, 0.0, &mut doors);
-            for cue in &f.boss_signature_cues {
-                if cue.actor_id == "knuckle_dragger" && cue.cue_tag == "kd_roar_telegraph" {
-                    saw_roar = true;
-                }
-                if cue.actor_id == "knuckle_dragger" && cue.cue_tag == "kd_boulder_hurl" {
-                    saw_boulder = true;
-                }
-            }
-            for sfx in &f.world_sfx_events {
-                if sfx.event_name == BULLYMONG_VOX_ROAR_SFX {
-                    saw_roar_sfx = true;
-                }
-                if sfx.event_name == BULLYMONG_VOX_THROW_SFX {
-                    saw_throw_sfx = true;
-                }
-            }
-            if saw_roar && saw_boulder {
-                break;
-            }
-        }
-        assert!(saw_roar && saw_roar_sfx, "Knuckle Dragger must emit roar telegraph + roar SFX");
-        assert!(saw_boulder && saw_throw_sfx, "Knuckle Dragger at mid-range must resolve roar telegraph into parabolic boulder hurl");
-
-        // 2. Drop Knuckle Dragger below 50% HP -> enters subtle enraged frenzy below 50% HP.
+        // Drop Knuckle Dragger below 50% HP -> enters enraged frenzy and emits cue + roar SFX.
         let kd_cur = ctrl.actor_position("knuckle_dragger").unwrap();
         let kd_max_hp = ctrl.actors.iter().find(|a| a.id == "knuckle_dragger").unwrap().max_health;
         let dmg_out = ctrl.apply_weapon_damage_to_actor("knuckle_dragger", kd_cur, 120.0, kd_max_hp * 0.58, &mut doors);
         assert!(dmg_out.total_damage_dealt > 0.0);
         assert!(ctrl.is_boss_enraged("knuckle_dragger"), "Knuckle Dragger must enter enraged frenzy below 50% HP");
+        let f = ctrl.step(0.1, [kd_cur[0] - 420.0, kd_cur[1], kd_cur[2]], 0.0, &mut doors);
+        assert!(f.boss_signature_cues.iter().any(|c| c.actor_id == "knuckle_dragger" && c.cue_tag == "kd_enraged_frenzy"));
 
-        // 3. Close-range engagement (~420 uu): enraged roar telegraph -> leap slam impact!
-        let kd_now = ctrl.actor_position("knuckle_dragger").unwrap();
-        let close_player = [kd_now[0] - 420.0, kd_now[1], kd_now[2]];
-        let mut saw_enraged_cue = false;
-        let mut saw_leap_slam = false;
-        let mut saw_ground_pound = false;
-        for _ in 0..80 {
-            let f = ctrl.step(0.1, close_player, 0.0, &mut doors);
-            for cue in &f.boss_signature_cues {
-                if cue.actor_id == "knuckle_dragger" && cue.cue_tag == "kd_enraged_frenzy" {
-                    saw_enraged_cue = true;
-                }
-                if cue.actor_id == "knuckle_dragger" && cue.cue_tag == "kd_leap_slam" {
-                    saw_leap_slam = true;
-                }
-            }
-            if f.world_sfx_events
-                .iter()
-                .any(|s| s.event_name == BULLYMONG_GROUND_POUND_SFX)
-            {
-                saw_ground_pound = true;
-            }
-            if saw_enraged_cue && saw_leap_slam && saw_ground_pound {
-                break;
-            }
-        }
-        assert!(saw_enraged_cue, "Knuckle Dragger must emit enraged frenzy cue below 50% HP");
-        assert!(saw_leap_slam && saw_ground_pound, "Knuckle Dragger at close range must resolve roar telegraph into leap slam + ground pound SFX");
-
-        // 4. Remains cleanly killable after entering enraged frenzy!
-        let kd_final = ctrl.actor_position("knuckle_dragger").unwrap();
-        let kill = ctrl.apply_weapon_damage_to_actor("knuckle_dragger", kd_final, 120.0, kd_max_hp, &mut doors);
+        // Remains cleanly killable after entering enraged frenzy!
+        let kill = ctrl.apply_weapon_damage_to_actor("knuckle_dragger", kd_cur, 120.0, kd_max_hp, &mut doors);
         assert!(kill.defeated_boss_ids.iter().any(|b| b == BOSS_ID_KNUCKLE_DRAGGER), "enraged Knuckle Dragger must remain cleanly killable");
     }
 
     #[test]
-    fn wb9_boom_bewm_cannon_dismount_cluster_flanker_and_dual_boss_gate_unlock() {
+    fn wb9_boom_bewm_cannon_dismount_and_dual_boss_gate_unlock() {
         let origin = [0.0f32, 0.0, 100.0];
         let mut save = CampaignSaveState::default();
         save.start_mission(MISSION_CLEANING_UP_THE_BERG, false);
@@ -20604,44 +19672,19 @@ mod tests {
         let mut doors = DoorsState::from_doors(vec![make_synthetic_locked_door(DOOR_TAG_BOOM_BEWM_GATE, DoorLockState::LockedByStory { reason: "Defeat Boom & Bewm".to_string(), })]);
         let mut ch2 = EarlyCampaignController::for_map("SouthernShelf_P", origin, save.clone(), LevelTravelPortalSet::empty());
 
-        // 1. Initial phases: Boom mounted on Big Bertha, Bewm agile cluster flanker.
+        // 1. Initial phases: Boom mounted on Big Bertha, Bewm flanker.
         assert_eq!(ch2.boss_signature_phase("boom"), Some(BossSignaturePhase::BoomCannonMounted));
         assert_eq!(ch2.boss_signature_phase("bewm"), Some(BossSignaturePhase::BewmClusterFlanker));
 
         let boom_pos = ch2.actor_position("boom").unwrap();
         let player_pos = [boom_pos[0] - 650.0, boom_pos[1], boom_pos[2]];
 
-        // Step combat ticks: Bewm emits flanking cluster-bomb cues & attacks while Boom fires mounted artillery.
-        let mut saw_bewm_cluster = false;
-        let mut saw_boom_cannon = false;
-        for _ in 0..30 {
-            let f = ch2.step(0.15, player_pos, 0.0, &mut doors);
-            if f.boss_signature_cues
-                .iter()
-                .any(|c| c.actor_id == "bewm" && c.cue_tag == "bewm_cluster_bomb")
-            {
-                saw_bewm_cluster = true;
-            }
-            if f.hostile_attacks
-                .iter()
-                .any(|a| a.source_id == "boom" && a.kind == StoryAttackKind::ExplosiveCannon)
-            {
-                saw_boom_cannon = true;
-            }
-            if saw_bewm_cluster && saw_boom_cannon {
-                break;
-            }
-        }
-        assert!(saw_bewm_cluster, "Bewm must emit flanking cluster-bomb cues");
-        assert!(saw_boom_cannon, "Mounted Boom must emit ExplosiveCannon artillery volleys");
-
         // 2. Drop Boom below 60% HP -> dismounts Big Bertha (`BoomDismounted`) and emits cue!
-        let boom_now = ch2.actor_position("boom").unwrap();
         let (boom_shield, boom_max_hp) = {
             let b = ch2.actors.iter().find(|a| a.id == "boom").unwrap();
             (b.shield, b.max_health)
         };
-        let _ = ch2.apply_weapon_damage_to_actor("boom", boom_now, 90.0, boom_shield + boom_max_hp * 0.45, &mut doors);
+        let _ = ch2.apply_weapon_damage_to_actor("boom", boom_pos, 90.0, boom_shield + boom_max_hp * 0.45, &mut doors);
         assert_eq!(ch2.boss_signature_phase("boom"), Some(BossSignaturePhase::BoomDismounted), "Boom must dismount Big Bertha once HP drops below 60%");
         let f_dismount = ch2.step(0.05, player_pos, 0.0, &mut doors);
         assert!(f_dismount.boss_signature_cues.iter().any(|c| c.actor_id == "boom" && c.cue_tag == "boom_cannon_dismount"), "Boom dismount must emit boom_cannon_dismount cue");
@@ -20655,8 +19698,7 @@ mod tests {
         assert_eq!(ch2_turret.boss_signature_phase("boom"), Some(BossSignaturePhase::BoomDismounted), "Boom must dismount when Big Bertha HP drops below 60%");
 
         // 4. Dual-boss completion gate: killing ONLY Boom leaves gate strictly LOCKED!
-        let boom_kill_pos = ch2.actor_position("boom").unwrap();
-        let kill_boom = ch2.apply_weapon_damage_to_actor("boom", boom_kill_pos, 90.0, 2_500.0, &mut doors);
+        let kill_boom = ch2.apply_weapon_damage_to_actor("boom", boom_pos, 90.0, 2_500.0, &mut doors);
         assert!(kill_boom.defeated_boss_ids.is_empty());
         assert!(!ch2.save_state().is_boss_defeated(BOSS_ID_BOOM_BEWM));
         assert!(doors.door_by_tag(DOOR_TAG_BOOM_BEWM_GATE).unwrap().is_locked(), "boom_bewm_gate MUST remain locked when only Boom has been defeated");
@@ -20711,9 +19753,8 @@ mod tests {
         assert!(f_tele.dialog_requests.iter().any(|d| d.event_name.as_deref() == Some(VO_EP2_FLYNT_FLAME_TAUNT)), "Flynt flame phase must emit cooked VO_EP2_FLYNT_FLAME_TAUNT");
         assert!(f_tele.boss_signature_cues.iter().any(|c| c.actor_id == "captain_flynt" && c.cue_tag == "flynt_deck_valve_telegraph"));
 
-        // Advance past telegraph (1.2 s) -> enters FireImmune flame-cloak enraged window + deck burst!
+        // Advance past telegraph (1.2 s) -> enters FireImmune flame-cloak enraged window!
         let mut saw_ignite = false;
-        let mut saw_deck_burst_attack = false;
         for _ in 0..16 {
             let f = ch2.step(0.1, deck_player, 0.0, &mut doors);
             if f.boss_signature_cues
@@ -20722,18 +19763,13 @@ mod tests {
             {
                 saw_ignite = true;
             }
-            if f.hostile_attacks.iter().any(|a| {
-                a.source_id == "captain_flynt" && a.kind == StoryAttackKind::IncendiaryFlame
-            }) {
-                saw_deck_burst_attack = true;
-            }
             if ch2.boss_signature_phase("captain_flynt")
                 == Some(BossSignaturePhase::FlyntFlameCloakEnraged)
             {
                 break;
             }
         }
-        assert!(saw_ignite && saw_deck_burst_attack);
+        assert!(saw_ignite);
         assert!(ch2.is_boss_fire_immune("captain_flynt"), "Captain Flynt must be FireImmune during FlyntFlameCloakEnraged");
 
         // Fire damage is resisted to 0.0 during flame cloak, whereas non-fire & headshots deal boosted damage!

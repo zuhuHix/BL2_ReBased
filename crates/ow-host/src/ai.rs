@@ -28,12 +28,13 @@ use std::cell::RefCell;
 use std::fmt;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use ow_ai::awareness::actions::{BrainReport, tick_brain_with_delta};
 use ow_ai::awareness::tick::TickReport;
 use ow_ai::awareness::vm::{Host, VmSenses, tick_mind};
 use ow_ai::awareness::{dot_unit, facing, length, length_2d, sub};
-use ow_core::num::{atan2_f64, cos_f64, sin_f64, sqrt_f64};
+use ow_core::num::{atan2_f64, cos_f64, pow_f64, sin_f64, sqrt_f64};
 use ow_core::units::Rotator;
 use ow_core::{DetMap, DetSet, NotYet, ParityMode};
 use ow_object::ids::{ObjRef, PropAddr, PropId};
@@ -2522,6 +2523,1241 @@ impl WorldEnemyKind {
     }
 }
 
+/// Lightweight data-driven trigger category decoded from a cooked `BehaviorProviderDefinition` /
+/// `AIBehaviorProviderDefinition` (`EventData2` + `BehaviorData2` + `VariableData`).
+/// Host runtime dispatch of these hooks remains `UNVERIFIED` against the live game.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EnemyBehaviorTriggerKind {
+    OnSpawn,
+    OnDamaged,
+    OnHealthThreshold { fraction: f32 },
+    OnDeath,
+    Custom(String),
+}
+
+/// One decoded behavior hook attached to an enemy instance from cooked `BehaviorProviderDefinition` data.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnemyBehaviorTrigger {
+    pub sequence_name: String,
+    pub event_name: String,
+    pub kind: EnemyBehaviorTriggerKind,
+    pub behavior_classes: Vec<String>,
+    pub max_trigger_count: i32,
+    pub re_trigger_delay_sec: f32,
+    pub fired_count: u32,
+    pub cooldown_remaining_sec: f32,
+}
+
+impl EnemyBehaviorTrigger {
+    fn can_fire(&self) -> bool {
+        if self.cooldown_remaining_sec > 0.0 {
+            return false;
+        }
+        if self.max_trigger_count > 0 && self.fired_count >= self.max_trigger_count as u32 {
+            return false;
+        }
+        true
+    }
+
+    fn record_fired(&mut self) -> String {
+        self.fired_count = self.fired_count.saturating_add(1);
+        if self.re_trigger_delay_sec.is_finite() && self.re_trigger_delay_sec > 0.0 {
+            self.cooldown_remaining_sec = self.re_trigger_delay_sec;
+        }
+        format!("{}:{}", self.sequence_name, self.event_name)
+    }
+}
+
+/// Collection of cooked data-driven behavior triggers attached to an [`EnemyBlueprint`] and cloned onto
+/// each spawned [`WorldEnemyInstance`] (decoded via [`ow_behavior::provider::ProviderData`] or direct
+/// package tag + [`ow_behavior::provider::VALUE_SIZES`] extraction; runtime hook dispatch `UNVERIFIED`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EnemyBehaviorHooks {
+    pub provider_paths: Vec<String>,
+    pub triggers: Vec<EnemyBehaviorTrigger>,
+    pub values_decoded: bool,
+}
+
+impl EnemyBehaviorHooks {
+    /// Builds [`EnemyBehaviorHooks`] directly from a decoded [`ow_behavior::provider::ProviderData`].
+    pub fn from_provider_data(provider: &ow_behavior::provider::ProviderData) -> Self {
+        let mut out = Self {
+            provider_paths: if provider.path.is_empty() {
+                Vec::new()
+            } else {
+                vec![provider.path.clone()]
+            },
+            triggers: Vec::new(),
+            values_decoded: provider.values_decoded,
+        };
+        for seq in &provider.sequences {
+            for ev in &seq.events {
+                if !ev.enabled {
+                    continue;
+                }
+                let end = ev.start.saturating_add(ev.length).min(seq.links.len());
+                let mut behavior_classes: Vec<String> = Vec::new();
+                let mut threshold_frac: Option<f32> = None;
+                for link in seq.links.get(ev.start..end).unwrap_or(&[]) {
+                    let Some(beh) = seq.behaviors.get(link.behavior) else {
+                        continue;
+                    };
+                    if !beh.class.is_empty() && !behavior_classes.iter().any(|c| c == &beh.class) {
+                        behavior_classes.push(beh.class.clone());
+                    }
+                    if provider.values_decoded
+                        && threshold_frac.is_none()
+                        && beh.class.to_ascii_lowercase().contains("comparefloat")
+                    {
+                        for vlink in &beh.variables {
+                            for &vidx in &vlink.variables {
+                                if let Some(var) = seq.variables.get(vidx)
+                                    && var.var_type == "BVAR_Float"
+                                {
+                                    let f = f32::from_bits(var.word as u32);
+                                    if f.is_finite() && f > 0.0 && f < 1.0 {
+                                        threshold_frac = Some(f);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let kind = classify_behavior_event_kind(&ev.name, threshold_frac);
+                out.triggers.push(EnemyBehaviorTrigger {
+                    sequence_name: seq.name.clone(),
+                    event_name: ev.name.clone(),
+                    kind,
+                    behavior_classes,
+                    max_trigger_count: ev.max_trigger_count,
+                    re_trigger_delay_sec: if ev.re_trigger_delay.is_finite() && ev.re_trigger_delay > 0.0 {
+                        ev.re_trigger_delay as f32
+                    } else {
+                        0.0
+                    },
+                    fired_count: 0,
+                    cooldown_remaining_sec: 0.0,
+                });
+            }
+        }
+        out
+    }
+
+    /// Merges another decoded provider's hooks into `self` without duplicating identical provider paths.
+    pub fn merge(&mut self, other: EnemyBehaviorHooks) {
+        for path in other.provider_paths {
+            if !self.provider_paths.iter().any(|p| p.eq_ignore_ascii_case(&path)) {
+                self.provider_paths.push(path);
+            }
+        }
+        self.values_decoded |= other.values_decoded;
+        self.triggers.extend(other.triggers);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.triggers.is_empty()
+    }
+
+    /// Ticks trigger re-trigger cooldowns by `dt_sec`.
+    pub fn tick_cooldowns(&mut self, dt_sec: f32) {
+        if !dt_sec.is_finite() || dt_sec <= 0.0 {
+            return;
+        }
+        for trig in &mut self.triggers {
+            if trig.cooldown_remaining_sec > 0.0 {
+                trig.cooldown_remaining_sec = (trig.cooldown_remaining_sec - dt_sec).max(0.0);
+            }
+        }
+    }
+
+    /// Fires all eligible `OnSpawn` triggers and returns fired `sequence:event` keys.
+    pub fn fire_on_spawn(&mut self) -> Vec<String> {
+        let mut fired = Vec::new();
+        for trig in &mut self.triggers {
+            if matches!(trig.kind, EnemyBehaviorTriggerKind::OnSpawn) && trig.can_fire() {
+                fired.push(trig.record_fired());
+            }
+        }
+        fired
+    }
+
+    /// Fires all eligible `OnDamaged` and `OnHealthThreshold` triggers at `health_frac`.
+    pub fn fire_on_damaged(&mut self, health_frac: f32) -> Vec<String> {
+        let mut fired = Vec::new();
+        for trig in &mut self.triggers {
+            if !trig.can_fire() {
+                continue;
+            }
+            let matched = match trig.kind {
+                EnemyBehaviorTriggerKind::OnDamaged => true,
+                EnemyBehaviorTriggerKind::OnHealthThreshold { fraction } => {
+                    health_frac.is_finite() && health_frac <= fraction && trig.fired_count == 0
+                }
+                _ => false,
+            };
+            if matched {
+                fired.push(trig.record_fired());
+            }
+        }
+        fired
+    }
+
+    /// Fires all eligible `OnDeath` triggers.
+    pub fn fire_on_death(&mut self) -> Vec<String> {
+        let mut fired = Vec::new();
+        for trig in &mut self.triggers {
+            if matches!(trig.kind, EnemyBehaviorTriggerKind::OnDeath) && trig.can_fire() {
+                fired.push(trig.record_fired());
+            }
+        }
+        fired
+    }
+}
+
+fn classify_behavior_event_kind(event_name: &str, threshold_frac: Option<f32>) -> EnemyBehaviorTriggerKind {
+    let lower = event_name.trim().to_ascii_lowercase();
+    if lower == "onspawn" || lower == "onspawned" || lower == "onbehaviorsequenceenabled" {
+        EnemyBehaviorTriggerKind::OnSpawn
+    } else if lower == "ondeath" || lower == "ondied" || lower == "onkilled" {
+        EnemyBehaviorTriggerKind::OnDeath
+    } else if lower == "ontakedamage" || lower == "ondamaged" || lower == "onhealthchanged" {
+        if let Some(frac) = threshold_frac {
+            EnemyBehaviorTriggerKind::OnHealthThreshold { fraction: frac }
+        } else {
+            EnemyBehaviorTriggerKind::OnDamaged
+        }
+    } else {
+        EnemyBehaviorTriggerKind::Custom(event_name.to_string())
+    }
+}
+
+/// Cooked per-enemy stat & behavior blueprint extracted directly from `.upk`
+/// `AIPawnBalanceDefinition` -> `WillowAIPawn` -> `AIClassDefinition` -> `AIDefinition` /
+/// `WillowAIDenDefinition` -> `BehaviorProviderDefinition` chains.
+///
+/// Whenever attached onto [`WorldEnemySpawnPoint`] / [`WorldEnemyInstance`], cooked fields override
+/// the legacy [`WorldEnemyKind`] fallback tables cleanly while leaving synthetic unit tests
+/// (`blueprint: None`) unchanged. Host combat formulas consuming these values remain `UNVERIFIED`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnemyBlueprint {
+    /// Canonical cache key (balance definition path, else class definition path).
+    pub balance_path: String,
+    /// Optional resolved `AIClassDefinition` path.
+    pub ai_class_path: Option<String>,
+    /// Optional resolved `AIDefinition` / `WillowAIDefinition` path.
+    pub ai_def_path: Option<String>,
+    /// Optional resolved `WillowAIDenDefinition` path (from `PopulationDef.AIDef`).
+    pub den_def_path: Option<String>,
+    /// Cooked `PlayThroughs[0].DisplayName` (or `AIClassDefinition.DefaultDisplayName`).
+    pub display_name: Option<String>,
+    /// Cooked `Attribute_HealthMultiplier` (or explicit `HealthMultiplier`).
+    pub health_multiplier: Option<f32>,
+    /// Optional explicit `BaseHealth` override when declared directly on a balance definition.
+    pub base_health: Option<f32>,
+    /// Optional cooked shield capacity / shield balance hint.
+    pub shield_capacity: Option<f32>,
+    /// Cooked `Attribute_EnemyNonWeaponDamageMultiplier` when declared.
+    pub non_weapon_damage_multiplier: Option<f32>,
+    /// Cooked `AIClassDefinition.GroundSpeed` (uu/s).
+    pub move_speed_uu: Option<f32>,
+    /// Cooked `CylinderComponent.(CollisionRadius, CollisionHeight)` (half-height in uu).
+    pub collision_cylinder_uu: Option<(f64, f64)>,
+    /// Cooked `AIDefinition.TargetSearchRadius` (uu).
+    pub aggro_radius_uu: Option<f64>,
+    /// Cooked `WillowAIDenDefinition.MinEngagementTime` (seconds).
+    pub min_engagement_time_sec: Option<f32>,
+    /// Cooked `WillowAIDenDefinition.MinProvokedTime` (seconds).
+    pub min_provoked_time_sec: Option<f32>,
+    /// Cooked `ExperienceAwarded` or resolved `Attribute_ExperienceMultiplier` level-1 XP.
+    pub xp_reward: Option<u32>,
+    /// Cooked `AIPawnBalanceDefinition.Champion` flag.
+    pub is_champion: bool,
+    /// Decoded `BehaviorProviderDefinition` / `AIBehaviorProviderDefinition` triggers.
+    pub behavior_hooks: EnemyBehaviorHooks,
+}
+
+impl EnemyBlueprint {
+    /// Computes level-scaled max HP from cooked `base_health` / `health_multiplier` using BL2's
+    /// Playthrough 1 enemy health curve (`50.5 * (1 + 0.02 * L) * 1.13^L * mult`, `UNVERIFIED` live),
+    /// returning `None` when neither cooked field was present so callers fall back to [`WorldEnemyKind`].
+    pub fn compute_max_hp(&self, level: u32) -> Option<f32> {
+        let lvl = f64::from(level.max(1));
+        if let Some(base) = self.base_health.filter(|v| v.is_finite() && *v > 0.0) {
+            let mult = self
+                .health_multiplier
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(1.0);
+            let scale = 1.0 + 0.12 * (lvl - 1.0);
+            let hp = f64::from(base) * f64::from(mult) * scale;
+            return (hp.is_finite() && hp >= 1.0).then_some(hp as f32);
+        }
+        if let Some(mult) = self.health_multiplier.filter(|v| v.is_finite() && *v > 0.0) {
+            let base = (50.5 * (1.0 + 0.02 * lvl) * pow_f64(1.13, lvl)).max(1.0);
+            let hp = base * f64::from(mult);
+            return (hp.is_finite() && hp >= 1.0).then_some(hp as f32);
+        }
+        None
+    }
+
+    /// Computes level-scaled applied melee damage from cooked `non_weapon_damage_multiplier` using
+    /// BL2's Playthrough 1 melee curve (`8.0 * 1.13^L * mult * 0.65 * (1 + 0.02 * L)`), returning
+    /// `None` when absent.
+    pub fn compute_applied_melee_damage(&self, level: u32) -> Option<f32> {
+        let mult = self
+            .non_weapon_damage_multiplier
+            .filter(|v| v.is_finite() && *v > 0.0)?;
+        let lvl = f64::from(level.max(1));
+        let arrival = (8.0 * pow_f64(1.13, lvl) * f64::from(mult)).max(1.0);
+        let applied = arrival * 0.65 * (1.0 + 0.02 * lvl);
+        (applied.is_finite() && applied > 0.0).then_some(applied as f32)
+    }
+}
+
+/// Deterministic cache of decoded cooked [`EnemyBlueprint`]s keyed by lowercase balance/class path.
+#[derive(Debug, Clone, Default)]
+pub struct EnemyBlueprintCache {
+    entries: DetMap<String, Arc<EnemyBlueprint>>,
+}
+
+impl EnemyBlueprintCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get(&self, key: &str) -> Option<Arc<EnemyBlueprint>> {
+        self.entries.get(&key.to_ascii_lowercase()).cloned()
+    }
+
+    pub fn insert(&mut self, key: String, bp: Arc<EnemyBlueprint>) {
+        self.entries.insert(key.to_ascii_lowercase(), bp);
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &Arc<EnemyBlueprint>> {
+        self.entries.values()
+    }
+}
+
+/// Array typer for cooked population, pawn balance, AI class, and behavior provider struct arrays.
+struct EnemyBlueprintArrayTyper;
+
+impl props::ArrayTyper for EnemyBlueprintArrayTyper {
+    fn element(&self, _scope: &props::ArrayScope<'_>, property: &str) -> Option<props::ElementType> {
+        if property.eq_ignore_ascii_case("ActorArchetypeList") {
+            Some(props::ElementType::Struct("PopulationActorArchetype".to_string()))
+        } else if property.eq_ignore_ascii_case("PlayThroughs") {
+            Some(props::ElementType::Struct("PlayThroughData".to_string()))
+        } else if property.eq_ignore_ascii_case("Grades")
+            || property.eq_ignore_ascii_case("GradeModifiers")
+        {
+            Some(props::ElementType::Struct("BalanceGradeData".to_string()))
+        } else if property.eq_ignore_ascii_case("AttributeStartingValues") {
+            Some(props::ElementType::Struct("AttributeStartingValueData".to_string()))
+        } else if property.eq_ignore_ascii_case("BehaviorSequences") {
+            Some(props::ElementType::Struct("BehaviorSequenceData".to_string()))
+        } else if property.eq_ignore_ascii_case("EventData2") {
+            Some(props::ElementType::Struct("BehaviorEventData2".to_string()))
+        } else if property.eq_ignore_ascii_case("BehaviorData2") {
+            Some(props::ElementType::Struct("BehaviorData2".to_string()))
+        } else if property.eq_ignore_ascii_case("ConsolidatedOutputLinkData") {
+            Some(props::ElementType::Struct("BehaviorOutputLinkData".to_string()))
+        } else if property.eq_ignore_ascii_case("VariableData") {
+            Some(props::ElementType::Struct("BehaviorVariableData".to_string()))
+        } else if property.eq_ignore_ascii_case("ConsolidatedVariableLinkData") {
+            Some(props::ElementType::Struct("BehaviorVariableLinkData".to_string()))
+        } else if property.eq_ignore_ascii_case("ConsolidatedLinkedVariables") {
+            Some(props::ElementType::Int)
+        } else {
+            None
+        }
+    }
+}
+
+fn read_blueprint_export_props(pkg: &Package, export_idx: i32) -> Option<(Vec<PropEntry>, usize)> {
+    for prefix in [
+        PropertyPrefix::Ordinary,
+        PropertyPrefix::Component,
+        PropertyPrefix::PlacedActor,
+    ] {
+        if let Ok(stream) = props::read_tagged(pkg, export_idx, prefix.bytes(), &EnemyBlueprintArrayTyper) {
+            return Some((stream.entries, stream.end));
+        }
+    }
+    None
+}
+
+fn prop_str_clean(entries: &[PropEntry], names: &[&str]) -> Option<String> {
+    for &name in names {
+        if let Some(entry) = entries.iter().find(|e| e.name.eq_ignore_ascii_case(name)) {
+            let raw = match &entry.value {
+                PropValue::Str(s) | PropValue::Name(s) => s.as_str(),
+                _ => continue,
+            };
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("None") {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn prop_int_ci(entries: &[PropEntry], names: &[&str]) -> Option<i32> {
+    for &name in names {
+        if let Some(entry) = entries.iter().find(|e| e.name.eq_ignore_ascii_case(name)) {
+            match entry.value {
+                PropValue::Int(v) => return Some(v),
+                PropValue::Byte(v) => return Some(i32::from(v)),
+                PropValue::Float(v) if v.is_finite() => return Some(v as i32),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn prop_bool_ci(entries: &[PropEntry], name: &str) -> Option<bool> {
+    match entries
+        .iter()
+        .find(|e| e.name.eq_ignore_ascii_case(name))
+        .map(|e| &e.value)
+    {
+        Some(PropValue::Bool(v)) => Some(*v),
+        _ => None,
+    }
+}
+
+fn prop_f32_ci(entries: &[PropEntry], names: &[&str]) -> Option<f32> {
+    for &name in names {
+        let Some(entry) = entries.iter().find(|e| e.name.eq_ignore_ascii_case(name)) else {
+            continue;
+        };
+        match &entry.value {
+            PropValue::Float(v) if v.is_finite() => return Some(*v),
+            PropValue::Int(v) => return Some(*v as f32),
+            PropValue::Byte(v) => return Some(f32::from(*v)),
+            PropValue::Struct { fields, .. } => {
+                if let Some(base) = fields
+                    .iter()
+                    .find(|f| f.name.eq_ignore_ascii_case("BaseValueConstant"))
+                {
+                    match base.value {
+                        PropValue::Float(v) if v.is_finite() => return Some(v),
+                        PropValue::Int(v) => return Some(v as f32),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn prop_object_ci(entries: &[PropEntry], names: &[&str]) -> Option<i32> {
+    for &name in names {
+        if let Some(PropValue::Object(r)) = entries
+            .iter()
+            .find(|e| e.name.eq_ignore_ascii_case(name))
+            .map(|e| &e.value)
+            && *r != 0
+        {
+            return Some(*r);
+        }
+    }
+    None
+}
+
+fn unpack_behavior_subarray(entries: &[PropEntry], field_name: &str) -> (usize, usize) {
+    let Some(PropValue::Struct { fields, .. }) = entries
+        .iter()
+        .find(|e| e.name.eq_ignore_ascii_case(field_name))
+        .map(|e| &e.value)
+    else {
+        return (0, 0);
+    };
+    let raw = prop_int_ci(fields, &["ArrayIndexAndLength"]).unwrap_or(0) as u32;
+    ((raw >> 16) as usize, (raw & 0xFFFF) as usize)
+}
+
+/// Decodes a cooked `BehaviorProviderDefinition` / `AIBehaviorProviderDefinition` export directly
+/// from `pkg` into [`EnemyBehaviorHooks`], applying the exact trailing value-block consumption oracle
+/// from [`ow_behavior::provider::VALUE_SIZES`].
+pub fn decode_behavior_hooks_from_package(pkg: &Package, export_idx: i32) -> Option<EnemyBehaviorHooks> {
+    let exp = pkg.object(export_idx).ok()?;
+    let class_path = pkg.path_of(exp.class).ok()?;
+    let class_leaf = class_path.rsplit('.').next().unwrap_or(&class_path);
+    if !class_leaf.eq_ignore_ascii_case("BehaviorProviderDefinition")
+        && !class_leaf.eq_ignore_ascii_case("AIBehaviorProviderDefinition")
+    {
+        return None;
+    }
+    let path = pkg.path_of(export_idx).ok().unwrap_or_default();
+    let (entries, consumed) = read_blueprint_export_props(pkg, export_idx)?;
+    let mut out = EnemyBehaviorHooks {
+        provider_paths: if path.is_empty() { Vec::new() } else { vec![path] },
+        triggers: Vec::new(),
+        values_decoded: false,
+    };
+
+    let Some(PropValue::Array(seqs)) = entries
+        .iter()
+        .find(|e| e.name.eq_ignore_ascii_case("BehaviorSequences"))
+        .map(|e| &e.value)
+    else {
+        return Some(out);
+    };
+
+    // Pass 1: parse each sequence's variables so we can validate the trailing untagged value block
+    // using the exact fitted byte table `ow_behavior::provider::VALUE_SIZES` (`BEHAVIOR_DATA_DECODE.md`).
+    // Enum order matches `GearboxFramework.BehaviorProviderDefinition.EBehaviorVariableType` (0..=14).
+    const VAR_TYPE_BY_BYTE: [&str; 15] = [
+        "BVAR_None",
+        "BVAR_Bool",
+        "BVAR_Int",
+        "BVAR_Float",
+        "BVAR_Vector",
+        "BVAR_Object",
+        "BVAR_AllPlayers",
+        "BVAR_Attribute",
+        "BVAR_InstanceData",
+        "BVAR_NamedVariable",
+        "BVAR_NamedKismetVariable",
+        "BVAR_DirectionVector",
+        "BVAR_AttachmentLocation",
+        "BVAR_UnaryMath",
+        "BVAR_BinaryMath",
+    ];
+    struct SeqVar {
+        type_name: &'static str,
+        word: i32,
+    }
+    let mut all_seq_vars: Vec<Vec<SeqVar>> = Vec::with_capacity(seqs.len());
+    let mut expected_tail_bytes = 0usize;
+    let mut all_var_sizes_known = true;
+    for seq_val in seqs {
+        let mut vars = Vec::new();
+        if let PropValue::Struct { fields, .. } = seq_val
+            && let Some(PropValue::Array(var_arr)) = fields
+                .iter()
+                .find(|f| f.name.eq_ignore_ascii_case("VariableData"))
+                .map(|f| &f.value)
+        {
+            for v in var_arr {
+                if let PropValue::Struct { fields: vf, .. } = v {
+                    let t_byte = prop_int_ci(vf, &["Type"]).unwrap_or(-1);
+                    let type_name = usize::try_from(t_byte)
+                        .ok()
+                        .and_then(|i| VAR_TYPE_BY_BYTE.get(i).copied())
+                        .unwrap_or("BVAR_None");
+                    if let Some(sz) = ow_behavior::provider::value_size(type_name) {
+                        expected_tail_bytes = expected_tail_bytes.saturating_add(sz);
+                    } else if type_name != "BVAR_None" {
+                        all_var_sizes_known = false;
+                    }
+                    vars.push(SeqVar { type_name, word: 0 });
+                }
+            }
+        }
+        all_seq_vars.push(vars);
+    }
+
+    // Apply the exact consumption oracle on the trailing value block (`stream.consumed..exp.size`).
+    let exp_start = usize::try_from(exp.offset).ok()?;
+    let exp_size = usize::try_from(exp.size).ok()?;
+    let tail_len = exp_size.saturating_sub(consumed);
+    if all_var_sizes_known && tail_len == expected_tail_bytes && expected_tail_bytes > 0 {
+        let mut r = pkg.reader().with_limit(exp_start.saturating_add(exp_size));
+        r.set_pos(exp_start.saturating_add(consumed));
+        let mut ok = true;
+        for seq_vars in &mut all_seq_vars {
+            for var in seq_vars {
+                let Some(sz) = ow_behavior::provider::value_size(var.type_name) else {
+                    continue;
+                };
+                if sz >= 4 {
+                    match r.i32() {
+                        Ok(w) => var.word = w,
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if sz > 4 {
+                        r.set_pos(r.pos().saturating_add(sz - 4));
+                    }
+                }
+            }
+            if !ok {
+                break;
+            }
+        }
+        if ok && r.pos() == exp_start.saturating_add(exp_size) {
+            out.values_decoded = true;
+        }
+    }
+
+    // Pass 2: collect events, output links, variable links, and float thresholds per sequence.
+    for (seq_idx, seq_val) in seqs.iter().enumerate() {
+        let PropValue::Struct { fields, .. } = seq_val else {
+            continue;
+        };
+        let seq_name = prop_str_clean(fields, &["BehaviorSequenceName"])
+            .unwrap_or_else(|| format!("Seq{seq_idx}"));
+        let seq_vars = &all_seq_vars[seq_idx];
+
+        let mut links: Vec<usize> = Vec::new();
+        if let Some(PropValue::Array(link_arr)) = fields
+            .iter()
+            .find(|f| f.name.eq_ignore_ascii_case("ConsolidatedOutputLinkData"))
+            .map(|f| &f.value)
+        {
+            for l in link_arr {
+                if let PropValue::Struct { fields: lf, .. } = l {
+                    let raw = prop_int_ci(lf, &["LinkIdAndLinkedBehavior"]).unwrap_or(0) as u32;
+                    links.push((raw & 0x00FF_FFFF) as usize);
+                }
+            }
+        }
+
+        let mut linked_vars: Vec<usize> = Vec::new();
+        if let Some(PropValue::Array(lv_arr)) = fields
+            .iter()
+            .find(|f| f.name.eq_ignore_ascii_case("ConsolidatedLinkedVariables"))
+            .map(|f| &f.value)
+        {
+            for v in lv_arr {
+                if let PropValue::Int(i) = v
+                    && *i >= 0
+                {
+                    linked_vars.push(*i as usize);
+                }
+            }
+        }
+
+        let mut var_link_ranges: Vec<(usize, usize)> = Vec::new();
+        if let Some(PropValue::Array(vl_arr)) = fields
+            .iter()
+            .find(|f| f.name.eq_ignore_ascii_case("ConsolidatedVariableLinkData"))
+            .map(|f| &f.value)
+        {
+            for vl in vl_arr {
+                if let PropValue::Struct { fields: vlf, .. } = vl {
+                    var_link_ranges.push(unpack_behavior_subarray(vlf, "LinkedVariables"));
+                }
+            }
+        }
+
+        let mut behaviors: Vec<(String, (usize, usize))> = Vec::new();
+        if let Some(PropValue::Array(beh_arr)) = fields
+            .iter()
+            .find(|f| f.name.eq_ignore_ascii_case("BehaviorData2"))
+            .map(|f| &f.value)
+        {
+            for b in beh_arr {
+                if let PropValue::Struct { fields: bf, .. } = b {
+                    let class_name = prop_object_ci(bf, &["Behavior"])
+                        .and_then(|r| {
+                            if r > 0 {
+                                pkg.object(r).ok().and_then(|e| pkg.path_of(e.class).ok())
+                            } else {
+                                pkg.path_of(r).ok()
+                            }
+                        })
+                        .unwrap_or_default();
+                    let vlinks = unpack_behavior_subarray(bf, "LinkedVariables");
+                    behaviors.push((class_name, vlinks));
+                }
+            }
+        }
+
+        if let Some(PropValue::Array(ev_arr)) = fields
+            .iter()
+            .find(|f| f.name.eq_ignore_ascii_case("EventData2"))
+            .map(|f| &f.value)
+        {
+            for ev in ev_arr {
+                let PropValue::Struct { fields: ef, .. } = ev else {
+                    continue;
+                };
+                let Some(PropValue::Struct { fields: uf, .. }) = ef
+                    .iter()
+                    .find(|f| f.name.eq_ignore_ascii_case("UserData"))
+                    .map(|f| &f.value)
+                else {
+                    continue;
+                };
+                let enabled = prop_bool_ci(uf, "bEnabled").unwrap_or(true);
+                if !enabled {
+                    continue;
+                }
+                let Some(ev_name) = prop_str_clean(uf, &["EventName"]) else {
+                    continue;
+                };
+                let max_trigger_count = prop_int_ci(uf, &["MaxTriggerCount"]).unwrap_or(0);
+                let re_trigger_delay_sec = prop_f32_ci(uf, &["ReTriggerDelay"]).unwrap_or(0.0);
+                let (start, len) = unpack_behavior_subarray(ef, "OutputLinks");
+                let end = start.saturating_add(len).min(links.len());
+                let mut behavior_classes = Vec::new();
+                let mut threshold_frac: Option<f32> = None;
+                for &beh_idx in links.get(start..end).unwrap_or(&[]) {
+                    let Some((b_class, (vl_start, vl_len))) = behaviors.get(beh_idx) else {
+                        continue;
+                    };
+                    if !b_class.is_empty() && !behavior_classes.iter().any(|c| c == b_class) {
+                        behavior_classes.push(b_class.clone());
+                    }
+                    if out.values_decoded
+                        && threshold_frac.is_none()
+                        && b_class.to_ascii_lowercase().contains("comparefloat")
+                    {
+                        let vl_end = vl_start.saturating_add(*vl_len).min(var_link_ranges.len());
+                        for &(lv_start, lv_len) in var_link_ranges.get(*vl_start..vl_end).unwrap_or(&[]) {
+                            let lv_end = lv_start.saturating_add(lv_len).min(linked_vars.len());
+                            for &vidx in linked_vars.get(lv_start..lv_end).unwrap_or(&[]) {
+                                if let Some(var) = seq_vars.get(vidx)
+                                    && var.type_name == "BVAR_Float"
+                                {
+                                    let f = f32::from_bits(var.word as u32);
+                                    if f.is_finite() && f > 0.0 && f < 1.0 {
+                                        threshold_frac = Some(f);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let kind = classify_behavior_event_kind(&ev_name, threshold_frac);
+                out.triggers.push(EnemyBehaviorTrigger {
+                    sequence_name: seq_name.clone(),
+                    event_name: ev_name,
+                    kind,
+                    behavior_classes,
+                    max_trigger_count,
+                    re_trigger_delay_sec: if re_trigger_delay_sec.is_finite() && re_trigger_delay_sec > 0.0 {
+                        re_trigger_delay_sec
+                    } else {
+                        0.0
+                    },
+                    fired_count: 0,
+                    cooldown_remaining_sec: 0.0,
+                });
+            }
+        }
+    }
+
+    Some(out)
+}
+
+fn resolve_xp_from_init_def_path(init_path: &str, scale: f32) -> Option<u32> {
+    let leaf = init_path.rsplit('.').next().unwrap_or(init_path).to_ascii_lowercase();
+    let mult = if leaf.contains("01_chump") {
+        0.5_f32
+    } else if leaf.contains("02_normal") {
+        1.0_f32
+    } else if leaf.contains("03_medium") || leaf.contains("03_") {
+        1.5_f32
+    } else if leaf.contains("04_strong") || leaf.contains("04_") {
+        2.5_f32
+    } else if leaf.contains("05_super") || leaf.contains("05_") {
+        4.0_f32
+    } else if leaf.contains("06_badass") || leaf.contains("badass") {
+        5.5_f32
+    } else if leaf.contains("07_boss") || leaf.contains("boss") {
+        8.0_f32
+    } else {
+        return None;
+    };
+    let eff_scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    // Clean-room host XP base (60 XP * cooked tier mult * BaseValueScaleConstant; UNVERIFIED live).
+    Some((60.0 * mult * eff_scale).round().max(10.0) as u32)
+}
+
+fn apply_attribute_starting_values(pkg: &Package, entries: &[PropEntry], bp: &mut EnemyBlueprint) {
+    let Some(PropValue::Array(attrs)) = entries
+        .iter()
+        .find(|e| e.name.eq_ignore_ascii_case("AttributeStartingValues"))
+        .map(|e| &e.value)
+    else {
+        return;
+    };
+    for elem in attrs {
+        let PropValue::Struct { fields, .. } = elem else {
+            continue;
+        };
+        let Some(attr_ref) = prop_object_ci(fields, &["Attribute"]) else {
+            continue;
+        };
+        let Ok(attr_path) = pkg.path_of(attr_ref) else {
+            continue;
+        };
+        let attr_lower = attr_path.to_ascii_lowercase();
+        let Some(PropValue::Struct { fields: bv, .. }) = fields
+            .iter()
+            .find(|f| f.name.eq_ignore_ascii_case("BaseValue"))
+            .map(|f| &f.value)
+        else {
+            continue;
+        };
+        let base_const = prop_f32_ci(bv, &["BaseValueConstant"]).unwrap_or(0.0);
+        let scale_const = prop_f32_ci(bv, &["BaseValueScaleConstant"]).unwrap_or(1.0);
+        let init_path = prop_object_ci(bv, &["InitializationDefinition"])
+            .and_then(|r| pkg.path_of(r).ok());
+
+        if attr_lower.contains("healthmultiplier") {
+            let v = base_const * if scale_const.is_finite() && scale_const > 0.0 { scale_const } else { 1.0 };
+            if v.is_finite() && v > 0.0 {
+                bp.health_multiplier = Some(v);
+            }
+        } else if attr_lower.contains("enemynonweapondamagemultiplier") {
+            let v = base_const * if scale_const.is_finite() && scale_const > 0.0 { scale_const } else { 1.0 };
+            if v.is_finite() && v > 0.0 {
+                bp.non_weapon_damage_multiplier = Some(v);
+            }
+        } else if attr_lower.contains("experiencemultiplier") {
+            if let Some(ip) = init_path.as_deref()
+                && let Some(xp) = resolve_xp_from_init_def_path(ip, scale_const)
+            {
+                bp.xp_reward = Some(xp);
+            } else if base_const.is_finite() && base_const > 0.0 {
+                let eff_scale = if scale_const.is_finite() && scale_const > 0.0 { scale_const } else { 1.0 };
+                bp.xp_reward = Some((60.0 * base_const * eff_scale).round().max(10.0) as u32);
+            }
+        } else if attr_lower.contains("shield") && base_const.is_finite() && base_const > 0.0 {
+            bp.shield_capacity = Some(base_const);
+        }
+    }
+}
+
+struct MultiPackageExportResolver<'a> {
+    packages: &'a [&'a Package],
+    by_path: DetMap<String, (usize, i32)>,
+}
+
+impl<'a> MultiPackageExportResolver<'a> {
+    fn new(packages: &'a [&'a Package]) -> Self {
+        let mut by_path = DetMap::new();
+        for (pkg_idx, pkg) in packages.iter().enumerate() {
+            for exp_idx in 1..=pkg.exports.len() as i32 {
+                if let Ok(path) = pkg.path_of(exp_idx) {
+                    by_path.entry(path.to_ascii_lowercase()).or_insert((pkg_idx, exp_idx));
+                }
+            }
+        }
+        Self { packages, by_path }
+    }
+
+    fn resolve_ref(&self, pkg_idx: usize, obj_ref: i32) -> Option<(usize, i32)> {
+        if obj_ref > 0 {
+            Some((pkg_idx, obj_ref))
+        } else if obj_ref < 0 {
+            let path = self.packages.get(pkg_idx)?.path_of(obj_ref).ok()?;
+            self.by_path.get(&path.to_ascii_lowercase()).copied()
+        } else {
+            None
+        }
+    }
+
+    fn class_leaf(&self, pkg_idx: usize, exp_idx: i32) -> Option<String> {
+        let pkg = self.packages.get(pkg_idx)?;
+        let exp = pkg.object(exp_idx).ok()?;
+        let class_path = pkg.path_of(exp.class).ok()?;
+        Some(class_path.rsplit('.').next().unwrap_or(&class_path).to_string())
+    }
+}
+
+/// Extracts and caches a cooked [`EnemyBlueprint`] starting from any export in the BL2 population/AI
+/// chain (`PopulationOpportunityDen` / `WillowPopulationPoint` -> `PopulationDefinition` ->
+/// `ActorArchetypeList[*].SpawnFactory` -> `AIPawnBalanceDefinition` -> `WillowAIPawn` ->
+/// `AIClassDefinition` -> `AIDefinition` / `WillowAIDenDefinition` -> `BehaviorProviderDefinition`).
+pub fn extract_enemy_blueprint_from_package(
+    pkg: &Package,
+    root_export_idx: i32,
+    cache: &mut EnemyBlueprintCache,
+) -> Option<Arc<EnemyBlueprint>> {
+    let pkgs = [pkg];
+    let resolver = MultiPackageExportResolver::new(&pkgs);
+    extract_enemy_blueprint_with_resolver(&resolver, 0, root_export_idx, cache)
+}
+
+fn extract_enemy_blueprint_with_resolver(
+    resolver: &MultiPackageExportResolver<'_>,
+    start_pkg_idx: usize,
+    start_exp_idx: i32,
+    cache: &mut EnemyBlueprintCache,
+) -> Option<Arc<EnemyBlueprint>> {
+    let mut den_def_loc: Option<(usize, i32)> = None;
+    let mut balance_loc: Option<(usize, i32)> = None;
+    let mut pawn_loc: Option<(usize, i32)> = None;
+    let mut class_loc: Option<(usize, i32)> = None;
+    let mut ai_def_loc: Option<(usize, i32)> = None;
+
+    let mut cur = (start_pkg_idx, start_exp_idx);
+    // Walk down the population chain up to 6 hops (Den -> PopDef -> Factory -> Balance -> Pawn -> Class).
+    for _ in 0..6 {
+        let Some(leaf) = resolver.class_leaf(cur.0, cur.1) else {
+            break;
+        };
+        let pkg = resolver.packages[cur.0];
+        let Some((entries, _)) = read_blueprint_export_props(pkg, cur.1) else {
+            break;
+        };
+
+        if leaf.eq_ignore_ascii_case("PopulationOpportunityDen")
+            || leaf.eq_ignore_ascii_case("WillowPopulationOpportunityDen")
+            || leaf.eq_ignore_ascii_case("WillowPopulationPoint")
+            || leaf.eq_ignore_ascii_case("PopulationPoint")
+            || leaf.eq_ignore_ascii_case("WillowPopulationOpportunityPoint")
+            || leaf.eq_ignore_ascii_case("PopulationOpportunityPoint")
+        {
+            if let Some(pop_ref) = prop_object_ci(&entries, &["PopulationDef", "ParentEncounter", "Encounter"])
+                && let Some(next) = resolver.resolve_ref(cur.0, pop_ref)
+            {
+                cur = next;
+                continue;
+            }
+            if let Some(bal_ref) = prop_object_ci(&entries, &["PawnBalanceDefinition", "BalanceDefinition"])
+                && let Some(next) = resolver.resolve_ref(cur.0, bal_ref)
+            {
+                balance_loc = Some(next);
+                cur = next;
+                continue;
+            }
+            break;
+        } else if leaf.eq_ignore_ascii_case("WillowPopulationDefinition")
+            || leaf.eq_ignore_ascii_case("PopulationDefinition")
+        {
+            if let Some(d_ref) = prop_object_ci(&entries, &["AIDef"])
+                && let Some(d_loc) = resolver.resolve_ref(cur.0, d_ref)
+            {
+                den_def_loc = Some(d_loc);
+            }
+            // Pick the highest-probability (or first valid) SpawnFactory from ActorArchetypeList.
+            let mut chosen_factory: Option<(usize, i32)> = None;
+            if let Some(PropValue::Array(list)) = entries
+                .iter()
+                .find(|e| e.name.eq_ignore_ascii_case("ActorArchetypeList"))
+                .map(|e| &e.value)
+            {
+                let mut best_prob = -1.0f32;
+                for elem in list {
+                    let PropValue::Struct { fields, .. } = elem else {
+                        continue;
+                    };
+                    let Some(sf_ref) = prop_object_ci(fields, &["SpawnFactory"]) else {
+                        continue;
+                    };
+                    let Some(sf_loc) = resolver.resolve_ref(cur.0, sf_ref) else {
+                        continue;
+                    };
+                    let prob = prop_f32_ci(fields, &["Probability"]).unwrap_or(1.0);
+                    if chosen_factory.is_none() || prob > best_prob {
+                        best_prob = prob;
+                        chosen_factory = Some(sf_loc);
+                    }
+                }
+            }
+            if let Some(sf_loc) = chosen_factory {
+                cur = sf_loc;
+                continue;
+            }
+            break;
+        } else if leaf.to_ascii_lowercase().contains("populationfactory") {
+            if let Some(bal_ref) = prop_object_ci(&entries, &["PawnBalanceDefinition", "BalanceDefinition"])
+                && let Some(next) = resolver.resolve_ref(cur.0, bal_ref)
+            {
+                balance_loc = Some(next);
+                cur = next;
+                continue;
+            }
+            break;
+        } else if leaf.eq_ignore_ascii_case("AIPawnBalanceDefinition") {
+            balance_loc = Some(cur);
+            if let Some(pawn_ref) = prop_object_ci(&entries, &["AIPawnArchetype", "PawnArchetype"])
+                && let Some(p_loc) = resolver.resolve_ref(cur.0, pawn_ref)
+            {
+                pawn_loc = Some(p_loc);
+                cur = p_loc;
+                continue;
+            }
+            if let Some(cls_ref) = prop_object_ci(&entries, &["AIClass", "AIClassDefinition"])
+                && let Some(c_loc) = resolver.resolve_ref(cur.0, cls_ref)
+            {
+                class_loc = Some(c_loc);
+            }
+            break;
+        } else if leaf.eq_ignore_ascii_case("WillowAIPawn") || leaf.eq_ignore_ascii_case("AIPawn") {
+            pawn_loc = Some(cur);
+            if let Some(cls_ref) = prop_object_ci(&entries, &["AIClass", "AIClassDefinition"])
+                && let Some(c_loc) = resolver.resolve_ref(cur.0, cls_ref)
+            {
+                class_loc = Some(c_loc);
+            }
+            break;
+        } else if leaf.eq_ignore_ascii_case("AIClassDefinition") {
+            class_loc = Some(cur);
+            break;
+        } else {
+            break;
+        }
+    }
+
+    let key_loc = balance_loc.or(class_loc)?;
+    let key_path = resolver.packages[key_loc.0].path_of(key_loc.1).ok()?;
+    let cache_key = match den_def_loc {
+        Some((dp, de)) => {
+            let dpath = resolver.packages[dp].path_of(de).unwrap_or_default();
+            format!("{key_path}@{dpath}")
+        }
+        None => key_path.clone(),
+    };
+    if let Some(hit) = cache.get(&cache_key) {
+        return Some(hit);
+    }
+
+    let mut bp = EnemyBlueprint {
+        balance_path: key_path,
+        ai_class_path: None,
+        ai_def_path: None,
+        den_def_path: None,
+        display_name: None,
+        health_multiplier: None,
+        base_health: None,
+        shield_capacity: None,
+        non_weapon_damage_multiplier: None,
+        move_speed_uu: None,
+        collision_cylinder_uu: None,
+        aggro_radius_uu: None,
+        min_engagement_time_sec: None,
+        min_provoked_time_sec: None,
+        xp_reward: None,
+        is_champion: false,
+        behavior_hooks: EnemyBehaviorHooks::default(),
+    };
+
+    // 1. Decode `AIClassDefinition` first so `AIPawnBalanceDefinition` overrides win if both specify values.
+    if let Some((cp, ce)) = class_loc {
+        let pkg = resolver.packages[cp];
+        bp.ai_class_path = pkg.path_of(ce).ok();
+        if let Some((entries, _)) = read_blueprint_export_props(pkg, ce) {
+            if let Some(name) = prop_str_clean(&entries, &["DefaultDisplayName", "DisplayName", "Title"]) {
+                bp.display_name = Some(name);
+            }
+            if let Some(gs) = prop_f32_ci(&entries, &["GroundSpeed"])
+                && gs.is_finite()
+                && gs > 10.0
+            {
+                bp.move_speed_uu = Some(gs);
+            }
+            let r_opt = prop_f32_ci(&entries, &["CollisionRadius"]).filter(|v| v.is_finite() && *v > 0.0);
+            let h_opt = prop_f32_ci(&entries, &["CollisionHeight"]).filter(|v| v.is_finite() && *v > 0.0);
+            if let (Some(r), Some(h)) = (r_opt, h_opt) {
+                bp.collision_cylinder_uu = Some((f64::from(r).clamp(16.0, 160.0), f64::from(h).clamp(24.0, 160.0)));
+            }
+            apply_attribute_starting_values(pkg, &entries, &mut bp);
+            if let Some(aid_ref) = prop_object_ci(&entries, &["AIDef"])
+                && let Some(loc) = resolver.resolve_ref(cp, aid_ref)
+            {
+                ai_def_loc = Some(loc);
+            }
+            if let Some(bpd_ref) = prop_object_ci(&entries, &["BehaviorProviderDefinition"])
+                && let Some((bp_p, bp_e)) = resolver.resolve_ref(cp, bpd_ref)
+                && let Some(hooks) = decode_behavior_hooks_from_package(resolver.packages[bp_p], bp_e)
+            {
+                bp.behavior_hooks.merge(hooks);
+            }
+        }
+    }
+
+    // 2. Decode `WillowAIPawn` (`CylinderComponent` radius/height).
+    if let Some((pp, pe)) = pawn_loc {
+        let pkg = resolver.packages[pp];
+        if let Some((entries, _)) = read_blueprint_export_props(pkg, pe) {
+            if let Some(cyl_ref) = prop_object_ci(&entries, &["CylinderComponent", "CollisionComponent"])
+                && let Some((cy_p, cy_e)) = resolver.resolve_ref(pp, cyl_ref)
+                && let Some((cy_entries, _)) = read_blueprint_export_props(resolver.packages[cy_p], cy_e)
+            {
+                let r = prop_f32_ci(&cy_entries, &["CollisionRadius"]).filter(|v| v.is_finite() && *v > 0.0);
+                let h = prop_f32_ci(&cy_entries, &["CollisionHeight"]).filter(|v| v.is_finite() && *v > 0.0);
+                if let (Some(rv), Some(hv)) = (r, h) {
+                    bp.collision_cylinder_uu =
+                        Some((f64::from(rv).clamp(16.0, 160.0), f64::from(hv).clamp(24.0, 160.0)));
+                }
+            }
+        }
+    }
+
+    // 3. Decode `AIPawnBalanceDefinition` (`PlayThroughs[0]`, `HealthMultiplier`, `BaseHealth`,
+    //    `ShieldBalance`, `ExperienceAwarded`, `GradeModifiers`, `Champion`).
+    if let Some((bp_pkg_idx, bp_exp_idx)) = balance_loc {
+        let pkg = resolver.packages[bp_pkg_idx];
+        if let Some((entries, _)) = read_blueprint_export_props(pkg, bp_exp_idx) {
+            bp.is_champion = prop_bool_ci(&entries, "Champion").unwrap_or(false);
+            if let Some(hm) = prop_f32_ci(&entries, &["HealthMultiplier"])
+                && hm.is_finite()
+                && hm > 0.0
+            {
+                bp.health_multiplier = Some(hm);
+            }
+            if let Some(bh) = prop_f32_ci(&entries, &["BaseHealth"])
+                && bh.is_finite()
+                && bh > 0.0
+            {
+                bp.base_health = Some(bh);
+            }
+            if let Some(xp) = prop_int_ci(&entries, &["ExperienceAwarded"])
+                && xp > 0
+            {
+                bp.xp_reward = Some(xp as u32);
+            }
+            if let Some(sh) = prop_f32_ci(&entries, &["ShieldCapacity", "BaseShield"])
+                && sh.is_finite()
+                && sh >= 0.0
+            {
+                bp.shield_capacity = Some(sh);
+            }
+            if prop_object_ci(&entries, &["ShieldBalance"]).is_some() && bp.shield_capacity.is_none() {
+                // Balance def references an equipped shield balance definition; seed a clean host shield pool.
+                bp.shield_capacity = Some(60.0);
+            }
+            apply_attribute_starting_values(pkg, &entries, &mut bp);
+
+            if let Some(PropValue::Array(pts)) = entries
+                .iter()
+                .find(|e| e.name.eq_ignore_ascii_case("PlayThroughs"))
+                .map(|e| &e.value)
+                && let Some(PropValue::Struct { fields: pt0, .. }) = pts.first()
+            {
+                if let Some(dn) = prop_str_clean(pt0, &["DisplayName", "Title"]) {
+                    bp.display_name = Some(dn);
+                }
+                if let Some(hm) = prop_f32_ci(pt0, &["HealthMultiplier"])
+                    && hm.is_finite()
+                    && hm > 0.0
+                {
+                    bp.health_multiplier = Some(hm);
+                }
+                if let Some(bh) = prop_f32_ci(pt0, &["BaseHealth"])
+                    && bh.is_finite()
+                    && bh > 0.0
+                {
+                    bp.base_health = Some(bh);
+                }
+                if let Some(xp) = prop_int_ci(pt0, &["ExperienceAwarded"])
+                    && xp > 0
+                {
+                    bp.xp_reward = Some(xp as u32);
+                }
+                if prop_object_ci(pt0, &["ShieldBalance"]).is_some() && bp.shield_capacity.is_none() {
+                    bp.shield_capacity = Some(60.0);
+                }
+                apply_attribute_starting_values(pkg, pt0, &mut bp);
+            }
+
+            if let Some(PropValue::Array(grades)) = entries
+                .iter()
+                .find(|e| {
+                    e.name.eq_ignore_ascii_case("Grades")
+                        || e.name.eq_ignore_ascii_case("GradeModifiers")
+                })
+                .map(|e| &e.value)
+                && let Some(PropValue::Struct { fields: g0, .. }) = grades.first()
+            {
+                if let Some(dn) = prop_str_clean(g0, &["DisplayName", "Title"])
+                    && bp.display_name.is_none()
+                {
+                    bp.display_name = Some(dn);
+                }
+                if let Some(hm) = prop_f32_ci(g0, &["HealthMultiplier"])
+                    && hm.is_finite()
+                    && hm > 0.0
+                    && bp.health_multiplier.is_none()
+                {
+                    bp.health_multiplier = Some(hm);
+                }
+                if let Some(xp) = prop_int_ci(g0, &["ExperienceAwarded"])
+                    && xp > 0
+                    && bp.xp_reward.is_none()
+                {
+                    bp.xp_reward = Some(xp as u32);
+                }
+            }
+        }
+    }
+
+    // 4. Decode `AIDefinition` (`TargetSearchRadius`, `MinEngagementTime`, `MinProvokedTime`, `BehaviorProviderDefinition`).
+    if let Some((ap, ae)) = ai_def_loc {
+        let pkg = resolver.packages[ap];
+        bp.ai_def_path = pkg.path_of(ae).ok();
+        if let Some((entries, _)) = read_blueprint_export_props(pkg, ae) {
+            if let Some(r) = prop_f32_ci(&entries, &["TargetSearchRadius"])
+                && r.is_finite()
+                && r > 0.0
+            {
+                bp.aggro_radius_uu = Some(f64::from(r));
+            }
+            if let Some(t) = prop_f32_ci(&entries, &["MinEngagementTime"])
+                && t.is_finite()
+                && t > 0.0
+            {
+                bp.min_engagement_time_sec = Some(t);
+            }
+            if let Some(t) = prop_f32_ci(&entries, &["MinProvokedTime"])
+                && t.is_finite()
+                && t > 0.0
+            {
+                bp.min_provoked_time_sec = Some(t);
+            }
+            if let Some(bpd_ref) = prop_object_ci(&entries, &["BehaviorProviderDefinition"])
+                && let Some((bp_p, bp_e)) = resolver.resolve_ref(ap, bpd_ref)
+                && let Some(hooks) = decode_behavior_hooks_from_package(resolver.packages[bp_p], bp_e)
+            {
+                bp.behavior_hooks.merge(hooks);
+            }
+        }
+    }
+
+    // 5. Decode `WillowAIDenDefinition` (from `PopulationDef.AIDef`) for den forget timers.
+    if let Some((dp, de)) = den_def_loc {
+        let pkg = resolver.packages[dp];
+        bp.den_def_path = pkg.path_of(de).ok();
+        if let Some((entries, _)) = read_blueprint_export_props(pkg, de) {
+            if let Some(r) = prop_f32_ci(&entries, &["TargetSearchRadius"])
+                && r.is_finite()
+                && r > 0.0
+                && bp.aggro_radius_uu.is_none()
+            {
+                bp.aggro_radius_uu = Some(f64::from(r));
+            }
+            if let Some(t) = prop_f32_ci(&entries, &["MinEngagementTime"])
+                && t.is_finite()
+                && t > 0.0
+            {
+                bp.min_engagement_time_sec = Some(t);
+            }
+            if let Some(t) = prop_f32_ci(&entries, &["MinProvokedTime"])
+                && t.is_finite()
+                && t > 0.0
+            {
+                bp.min_provoked_time_sec = Some(t);
+            }
+        }
+    }
+
+    let arc = Arc::new(bp);
+    cache.insert(cache_key, Arc::clone(&arc));
+    Some(arc)
+}
+
 /// One extracted or fallback world enemy spawn point (den or population point).
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorldEnemySpawnPoint {
@@ -2534,6 +3770,9 @@ pub struct WorldEnemySpawnPoint {
     pub den_radius_uu: f32,
     pub max_active: usize,
     pub respawn_delay_sec: f32,
+    /// Optional cooked [`EnemyBlueprint`] decoded directly from the map's `.upk` packages.
+    /// When `Some`, overrides legacy [`WorldEnemyKind`] stat tables; `None` keeps synthetic tests working.
+    pub blueprint: Option<Arc<EnemyBlueprint>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2844,8 +4083,21 @@ fn collect_population_hints(pkg: &Package, export_idx: i32, entries: &[PropEntry
 }
 
 /// Scans a single loaded `.upk` [`Package`] for placed `PopulationOpportunityDen` and `WillowPopulationPoint`
-/// enemy spawn points, skipping non-finite coordinates and hidden/non-enemy points (HOST STAND-IN, UNVERIFIED).
+/// enemy spawn points, resolving cooked [`EnemyBlueprint`]s when present and skipping non-finite coordinates
+/// and hidden/non-enemy points (HOST STAND-IN, UNVERIFIED).
 pub fn extract_population_dens_from_package(pkg: &Package) -> Vec<WorldEnemySpawnPoint> {
+    let pkgs = [pkg];
+    let resolver = MultiPackageExportResolver::new(&pkgs);
+    let mut cache = EnemyBlueprintCache::new();
+    extract_population_dens_from_pkg_with_resolver(&resolver, 0, &mut cache)
+}
+
+fn extract_population_dens_from_pkg_with_resolver(
+    resolver: &MultiPackageExportResolver<'_>,
+    pkg_idx: usize,
+    cache: &mut EnemyBlueprintCache,
+) -> Vec<WorldEnemySpawnPoint> {
+    let pkg = resolver.packages[pkg_idx];
     let mut out = Vec::new();
     let mut seen_ids: DetSet<String> = DetSet::new();
 
@@ -2891,11 +4143,21 @@ pub fn extract_population_dens_from_package(pkg: &Package) -> Vec<WorldEnemySpaw
         }
         collect_population_hints(pkg, idx, &entries, &mut hints);
 
+        let blueprint = extract_enemy_blueprint_with_resolver(resolver, pkg_idx, idx, cache);
+        if let Some(bp) = blueprint.as_ref() {
+            hints.push(bp.balance_path.clone());
+            if let Some(ref dn) = bp.display_name {
+                hints.push(dn.clone());
+            }
+            if let Some(ref ac) = bp.ai_class_path {
+                hints.push(ac.clone());
+            }
+        }
         let is_den = kind == PopulationExportKind::Den;
         let Some(archetype) = classify_world_enemy_hints(&hints, &pkg.name, is_den) else {
             continue;
         };
-        let is_boss = archetype.is_boss();
+        let is_boss = archetype.is_boss() || blueprint.as_ref().is_some_and(|b| b.is_champion);
 
         let yaw_deg = pop_prop_yaw_deg(&entries, "Rotation").unwrap_or(0.0);
         let den_radius_uu = pop_prop_f32(&entries, &["OpportunityRadius", "SpawnRadius", "ActivationRadius"])
@@ -2908,8 +4170,11 @@ pub fn extract_population_dens_from_package(pkg: &Package) -> Vec<WorldEnemySpaw
         } else {
             2
         };
-        let max_active = pop_prop_usize(&entries, &["MaxActiveActors", "MaxActiveActorsInDen", "MaxActors"])
-            .map_or(default_max, |n| n.clamp(1, MAX_ACTIVE_ENEMIES_PER_DEN));
+        let max_active = pop_prop_usize(
+            &entries,
+            &["MaxActiveActors", "MaxActiveActorsIsNormal", "MaxActiveActorsInDen", "MaxActors"],
+        )
+        .map_or(default_max, |n| n.clamp(1, MAX_ACTIVE_ENEMIES_PER_DEN));
         let default_respawn = if is_boss {
             DEFAULT_BOSS_RESPAWN_DELAY_SEC
         } else {
@@ -2946,6 +4211,7 @@ pub fn extract_population_dens_from_package(pkg: &Package) -> Vec<WorldEnemySpaw
             den_radius_uu,
             max_active,
             respawn_delay_sec,
+            blueprint,
         });
     }
 
@@ -3025,13 +4291,12 @@ fn resolve_level_upk(cooked: &Path, stem: &str) -> Option<std::path::PathBuf> {
 /// Deterministically caps output at [`MAX_WORLD_ENEMY_SPAWN_POINTS`] (`64`) and skips missing files, unreadable
 /// exports, non-enemy points, and non-finite coordinates (HOST STAND-IN extraction, UNVERIFIED in game).
 pub fn extract_population_dens_from_packages(cooked: &Path, level_names: &[&str]) -> Vec<WorldEnemySpawnPoint> {
-    let mut out = Vec::new();
+    let mut loaded: Vec<Arc<Package>> = Vec::new();
     let mut seen_packages: DetSet<String> = DetSet::new();
-    let mut seen_ids: DetSet<String> = DetSet::new();
     let mut queue: Vec<String> = level_names.iter().map(|s| (*s).to_string()).collect();
     let mut cursor = 0usize;
 
-    while cursor < queue.len() && out.len() < MAX_WORLD_ENEMY_SPAWN_POINTS {
+    while cursor < queue.len() {
         let raw_name = queue[cursor].clone();
         cursor += 1;
         if raw_name.trim().is_empty() {
@@ -3050,15 +4315,26 @@ pub fn extract_population_dens_from_packages(cooked: &Path, level_names: &[&str]
         let Ok(pkg) = Package::load(&pkg_path) else {
             continue;
         };
-
         for sub in discover_streaming_sublevels(&pkg) {
             let sub_key = sub.to_ascii_lowercase();
             if !seen_packages.contains(&sub_key) {
                 queue.push(sub);
             }
         }
+        loaded.push(pkg);
+    }
 
-        for sp in extract_population_dens_from_package(&pkg) {
+    let pkg_refs: Vec<&Package> = loaded.iter().map(Arc::as_ref).collect();
+    let resolver = MultiPackageExportResolver::new(&pkg_refs);
+    let mut cache = EnemyBlueprintCache::new();
+    let mut out = Vec::new();
+    let mut seen_ids: DetSet<String> = DetSet::new();
+
+    for pkg_idx in 0..pkg_refs.len() {
+        if out.len() >= MAX_WORLD_ENEMY_SPAWN_POINTS {
+            break;
+        }
+        for sp in extract_population_dens_from_pkg_with_resolver(&resolver, pkg_idx, &mut cache) {
             if out.len() >= MAX_WORLD_ENEMY_SPAWN_POINTS {
                 break;
             }
@@ -3072,8 +4348,7 @@ pub fn extract_population_dens_from_packages(cooked: &Path, level_names: &[&str]
 }
 
 /// Returns `true` when `map_name` identifies Chapter 1's Windshear Waste (`Glacial_P` / `GlacialIntro_P`
-/// or a streamed `Glacial_*` sublevel) whose opening Bullymong dens and Knuckle Dragger boss are
-/// exclusively owned by [`crate::early_campaign::EarlyCampaignController`] (lane L5-G1; **UNVERIFIED**).
+/// or a streamed `Glacial_*` sublevel).
 pub fn is_glacial_story_map(map_name: &str) -> bool {
     let trimmed = map_name.trim().to_ascii_lowercase();
     let leaf = trimmed.rsplit(['/', '\\']).next().unwrap_or(&trimmed);
@@ -3084,46 +4359,8 @@ pub fn is_glacial_story_map(map_name: &str) -> bool {
     ) || stem.starts_with("glacial_")
 }
 
-/// Returns `true` when `spawn` is a generic `WorldEncounterDirector` Knuckle Dragger or Bullymong den
-/// overlapping Chapter 1's [`crate::early_campaign::EarlyCampaignController`] on `Glacial_P` so it must
-/// be filtered out BEFORE activation (lane L5-G1; **UNVERIFIED** host ownership rule).
-pub fn is_story_owned_glacial_spawn(map_name: &str, spawn: &WorldEnemySpawnPoint) -> bool {
-    if !is_glacial_story_map(map_name) && !is_glacial_story_map(&spawn.level_name) {
-        return false;
-    }
-    if matches!(
-        spawn.archetype,
-        WorldEnemyKind::BossKnuckleDragger
-            | WorldEnemyKind::BullymongMonglet
-            | WorldEnemyKind::BullymongAdult
-    ) {
-        return true;
-    }
-    let id_lower = spawn.id.to_ascii_lowercase();
-    id_lower.contains("knuckledragger")
-        || id_lower.contains("knuckle_dragger")
-        || id_lower.contains("primalbeast")
-        || id_lower.contains("bullymong")
-        || id_lower.contains("monglet")
-}
-
-/// Filters out generic spawns owned by [`crate::early_campaign::EarlyCampaignController`] on Chapter 1's
-/// `Glacial_P` (`BossKnuckleDragger` and overlapping Bullymong dens) BEFORE director activation
-/// (lane L5-G1; **UNVERIFIED** host ownership rule).
-pub fn filter_story_owned_glacial_spawns(
-    map_name: &str,
-    spawns: Vec<WorldEnemySpawnPoint>,
-) -> Vec<WorldEnemySpawnPoint> {
-    spawns
-        .into_iter()
-        .filter(|sp| !is_story_owned_glacial_spawn(map_name, sp))
-        .collect()
-}
-
 /// Returns `true` when `map_name` identifies Chapter 2's Southern Shelf (`SouthernShelf_P` or a
-/// streamed `SouthernShelf_*` sublevel) whose Boom & Bewm, Captain Flynt, and opening Liar's Berg
-/// Bullymong wave are owned by [`crate::early_campaign::EarlyCampaignController`]
-/// (lane W2-AI-DOORS; **UNVERIFIED** host ownership rule).
+/// streamed `SouthernShelf_*` sublevel).
 pub fn is_southern_shelf_story_map(map_name: &str) -> bool {
     let trimmed = map_name.trim().to_ascii_lowercase();
     let leaf = trimmed.rsplit(['/', '\\']).next().unwrap_or(&trimmed);
@@ -3133,95 +4370,6 @@ pub fn is_southern_shelf_story_map(map_name: &str) -> bool {
         "southernshelf_p" | "southernshelf" | "southern_shelf_p" | "southern_shelf"
     ) || stem.starts_with("southernshelf_")
         || stem.starts_with("southern_shelf_")
-}
-
-fn is_story_owned_southern_shelf_entry(archetype: WorldEnemyKind, id: &str) -> bool {
-    // Story bosses owned by EarlyCampaignController on Southern Shelf (`PopDef_Boom`,
-    // `PopDef_BoomBoom`, `PopDef_Flynt`).
-    if matches!(
-        archetype,
-        WorldEnemyKind::BossBoomBewm | WorldEnemyKind::BossCaptainFlynt
-    ) {
-        return true;
-    }
-
-    let id_lower = id.to_ascii_lowercase();
-    if id_lower.contains("popdef_boomboom")
-        || id_lower.contains("popdef_boom")
-        || id_lower.contains("boombewm")
-        || id_lower.contains("boom_bewm")
-        || id_lower.contains("popdef_flynt")
-        || id_lower.contains("captainflynt")
-        || id_lower.contains("captain_flynt")
-        || id_lower.contains("boss_flynt")
-        || id_lower.contains("boss_boombewm")
-    {
-        return true;
-    }
-
-    // Preserve ALL open-world Bandit (`PopDef_BanditMix_Glacial`, Marauder, Psycho), Rakk
-    // (`PopDef_Rakk`), and Tundra Bullymong (`PopDef_PrimalBeastMix_Ice`, `tundra`) dens.
-    if id_lower.contains("popdef_banditmix")
-        || id_lower.contains("bandit")
-        || id_lower.contains("marauder")
-        || id_lower.contains("psycho")
-        || id_lower.contains("popdef_rakk")
-        || id_lower.contains("rakk")
-        || id_lower.contains("primalbeastmix_ice")
-        || id_lower.contains("tundra")
-    {
-        return false;
-    }
-
-    // Strip opening Liar's Berg story Bullymong dens (`PopDef_PrimalBeastMix_GlacialIntro`,
-    // `PopDef_PrimalBeast_Monglet`, fallback `monglet_den_0`, and explicitly Liar's Berg tagged
-    // Bullymong dens) while keeping generic adult Tundra Bullymong dens (`PopDef_PrimalBeast`) alive.
-    if archetype == WorldEnemyKind::BullymongMonglet {
-        return true;
-    }
-    let is_bullymong = archetype == WorldEnemyKind::BullymongAdult
-        || id_lower.contains("primalbeast")
-        || id_lower.contains("bullymong")
-        || id_lower.contains("monglet");
-    if is_bullymong
-        && (id_lower.contains("glacialintro")
-            || id_lower.contains("primalbeast_monglet")
-            || id_lower.contains("monglet")
-            || id_lower.contains("liarsberg")
-            || id_lower.contains("liars_berg")
-            || id_lower.contains("opening_bullymong")
-            || id_lower.contains("story_bullymong"))
-    {
-        return true;
-    }
-
-    false
-}
-
-/// Returns `true` when `spawn` is a story-owned Chapter 2 Southern Shelf boss (`PopDef_Boom`,
-/// `PopDef_BoomBoom`, `PopDef_Flynt`) or opening Liar's Berg story Bullymong den overlapping
-/// [`crate::early_campaign::EarlyCampaignController`], while preserving open-world Bandit
-/// (`PopDef_BanditMix_Glacial`, Marauder, Psycho), Rakk (`PopDef_Rakk`), and Tundra Bullymong dens
-/// (lane W2-AI-DOORS; **UNVERIFIED** host ownership rule).
-pub fn is_story_owned_southern_shelf_spawn(map_name: &str, spawn: &WorldEnemySpawnPoint) -> bool {
-    if !is_southern_shelf_story_map(map_name) && !is_southern_shelf_story_map(&spawn.level_name) {
-        return false;
-    }
-    is_story_owned_southern_shelf_entry(spawn.archetype, &spawn.id)
-}
-
-/// Filters out story-owned Chapter 2 Southern Shelf bosses (`PopDef_Boom`, `PopDef_BoomBoom`,
-/// `PopDef_Flynt`) and opening Liar's Berg story Bullymong dens BEFORE director activation while
-/// preserving open-world Bandit, Rakk, and Tundra Bullymong dens
-/// (lane W2-AI-DOORS; **UNVERIFIED** host ownership rule).
-pub fn filter_story_owned_southern_shelf_spawns(
-    map_name: &str,
-    spawns: Vec<WorldEnemySpawnPoint>,
-) -> Vec<WorldEnemySpawnPoint> {
-    spawns
-        .into_iter()
-        .filter(|sp| !is_story_owned_southern_shelf_spawn(map_name, sp))
-        .collect()
 }
 
 /// Convenience wrapper over [`extract_population_dens_from_packages`] that extracts world enemy spawn points for
@@ -3261,6 +4409,7 @@ pub fn fallback_opening_zone_spawns(map_name: &str) -> Vec<WorldEnemySpawnPoint>
             } else {
                 DEFAULT_DEN_RESPAWN_DELAY_SEC
             },
+            blueprint: None,
         }
     };
 
@@ -3498,6 +4647,37 @@ pub struct WorldEnemyInstance {
     pub cover_peek_timer_sec: f32,
     /// True when a Bullymong drops to `<= 20%` HP (`InjuredHealthPct = 0.20` cooked), slowing to `0.5x` and blocking leaps.
     pub injured_crawl: bool,
+    /// Optional cooked [`EnemyBlueprint`] overriding legacy [`WorldEnemyKind`] stats when decoded from `.upk` data.
+    pub blueprint: Option<Arc<EnemyBlueprint>>,
+    /// Cooked data-driven behavior triggers (`OnSpawn`, `OnDamaged`, `OnHealthThreshold`, `OnDeath`).
+    pub behavior_hooks: EnemyBehaviorHooks,
+    /// Ordered history of fired behavior hook keys (`sequence:event`, bounded for diagnostics/tests).
+    pub fired_behavior_events: Vec<String>,
+    /// Optional story/Kismet encounter tag (e.g. `"knuckle_dragger_wave"`, `"liars_berg_wave"`).
+    pub encounter_tag: Option<String>,
+    /// Optional canonical story boss identifier (e.g. `"knuckle_dragger"`, `"boom_bewm"`, `"captain_flynt"`).
+    pub boss_id: Option<String>,
+    /// Optional deterministic scripted actor identifier (e.g. `"knuckle_dragger"`, `"boom"`, `"bewm"`).
+    pub scripted_id: Option<String>,
+}
+
+/// Specification for spawning a scripted story enemy or boss directly into [`WorldEncounterDirector`]
+/// (e.g. from `EarlyCampaignController` or Kismet `WillowSeqAct_Population*`) so ALL combat runs in ONE
+/// grounded collision-swept engine with cooked [`EnemyBlueprint`] overrides when available.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScriptedEnemySpawn {
+    pub scripted_id: String,
+    pub level_name: String,
+    pub location: [f64; 3],
+    pub yaw_deg: f32,
+    pub archetype: WorldEnemyKind,
+    pub level: u32,
+    pub max_hp_override: Option<f32>,
+    pub max_shield_override: Option<f32>,
+    pub display_name_override: Option<String>,
+    pub boss_id: Option<String>,
+    pub encounter_tag: Option<String>,
+    pub blueprint: Option<Arc<EnemyBlueprint>>,
 }
 
 impl WorldEnemyInstance {
@@ -3539,10 +4719,66 @@ impl WorldEnemyInstance {
         true
     }
 
+    /// Effective collision cylinder `(radius_uu, half_height_uu)`, preferring cooked [`EnemyBlueprint`]
+    /// `CylinderComponent` dimensions when decoded from `.upk` data.
+    pub fn collision_cylinder_uu(&self) -> (f64, f64) {
+        self.blueprint
+            .as_ref()
+            .and_then(|bp| bp.collision_cylinder_uu)
+            .unwrap_or_else(|| self.archetype.collision_cylinder_uu())
+    }
+
+    /// Collision cylinder [`Shape`] used when sweeping this instance against [`CollisionWorld`].
+    pub fn collision_shape(&self) -> Shape {
+        let (radius, half_height) = self.collision_cylinder_uu();
+        Shape::Cylinder { radius, half_height }
+    }
+
+    /// Effective aggro radius (uu), preferring cooked `AIDefinition.TargetSearchRadius` when present.
+    pub fn aggro_radius_uu(&self, director_default: f64) -> f64 {
+        self.blueprint
+            .as_ref()
+            .and_then(|bp| bp.aggro_radius_uu)
+            .filter(|r| r.is_finite() && *r > 0.0)
+            .unwrap_or(director_default)
+    }
+
+    /// Effective base XP reward, preferring cooked `EnemyBlueprint::xp_reward` when present.
+    pub fn xp_reward(&self) -> u32 {
+        self.blueprint
+            .as_ref()
+            .and_then(|bp| bp.xp_reward)
+            .unwrap_or_else(|| self.archetype.xp_reward())
+    }
+
+    /// Effective per-attack damage, preferring cooked `Attribute_EnemyNonWeaponDamageMultiplier` when present.
+    pub fn attack_damage(&self) -> f32 {
+        self.blueprint
+            .as_ref()
+            .and_then(|bp| bp.compute_applied_melee_damage(self.enemy_level))
+            .unwrap_or_else(|| self.archetype.damage())
+    }
+
+    /// Effective `(engagement_forget_sec, provoked_forget_sec)`, preferring cooked den definition timers.
+    pub fn den_forget_times_sec(&self) -> (f32, f32) {
+        let profile = self.archetype.combat_profile();
+        let eng = self
+            .blueprint
+            .as_ref()
+            .and_then(|bp| bp.min_engagement_time_sec)
+            .unwrap_or(profile.den_engagement_forget_sec);
+        let prov = self
+            .blueprint
+            .as_ref()
+            .and_then(|bp| bp.min_provoked_time_sec)
+            .unwrap_or(profile.den_provoked_forget_sec);
+        (eng, prov)
+    }
+
     /// World-space raised hand/forearm rock release origin computed from `location`, `yaw_deg`, and the
-    /// archetype's collision cylinder (raised above shoulder height, never out of the feet; HOST STAND-IN, UNVERIFIED).
+    /// instance's collision cylinder (raised above shoulder height, never out of the feet; HOST STAND-IN, UNVERIFIED).
     pub fn hand_throw_origin(&self) -> [f64; 3] {
-        let (radius, half_h) = self.archetype.collision_cylinder_uu();
+        let (radius, half_h) = self.collision_cylinder_uu();
         let yaw_rad = f64::from(self.yaw_deg) * (std::f64::consts::PI / 180.0);
         let fwd_x = cos_f64(yaw_rad);
         let fwd_y = sin_f64(yaw_rad);
@@ -3615,10 +4851,16 @@ impl WorldEnemyInstance {
         self.is_alive() && self.cryo_slow_remaining_sec > 0.0 && self.cryo_slow_factor > 0.0
     }
 
-    /// Effective locomotion speed (uu/s) after Bullymong injured-crawl (`0.5x` cooked) and cryo slow.
+    /// Effective locomotion speed (uu/s) after cooked `GroundSpeed`, Bullymong injured-crawl (`0.5x` cooked), and cryo slow.
     pub fn effective_move_speed_uu(&self) -> f64 {
         let profile = self.archetype.combat_profile();
-        let mut speed = f64::from(self.archetype.move_speed_uu());
+        let base_speed = self
+            .blueprint
+            .as_ref()
+            .and_then(|bp| bp.move_speed_uu)
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .unwrap_or_else(|| self.archetype.move_speed_uu());
+        let mut speed = f64::from(base_speed);
         if self.injured_crawl && profile.injured_speed_scale.is_finite() && profile.injured_speed_scale > 0.0 {
             speed *= f64::from(profile.injured_speed_scale);
         }
@@ -3631,10 +4873,11 @@ impl WorldEnemyInstance {
 
     /// World-space eye position used for LOS traces and projectile launch origins (HOST STAND-IN, UNVERIFIED).
     pub fn eye_location(&self) -> [f64; 3] {
+        let (_, half_h) = self.collision_cylinder_uu();
         [
             self.location[0],
             self.location[1],
-            self.location[2] + self.archetype.eye_height_offset_uu(),
+            self.location[2] + (half_h * 0.80).max(32.0),
         ]
     }
 
@@ -3660,8 +4903,12 @@ impl WorldEnemyInstance {
         }
     }
 
-    pub fn display_name(&self) -> &'static str {
-        self.archetype.display_name()
+    pub fn display_name(&self) -> &str {
+        self.blueprint
+            .as_ref()
+            .and_then(|bp| bp.display_name.as_deref())
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| self.archetype.display_name())
     }
 }
 
@@ -3674,14 +4921,77 @@ pub struct WorldEncounterStepReport {
     pub player_melee_damage: f32,
     pub dot_damage_dealt: f32,
     pub loot_explosions: Vec<EnemyLootExplosion>,
+    /// Enemies killed by elemental DoTs during this step: `(entity_id, archetype, location, loot)`.
+    pub dot_killed: Vec<(u64, WorldEnemyKind, [f64; 3], Option<EnemyLootExplosion>)>,
     pub xp_awarded: u32,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 struct DenRuntimeState {
     active_entity_ids: Vec<u64>,
     respawn_timer_sec: f32,
     activated_once: bool,
+    enabled: bool,
+    encounter_tag: Option<String>,
+    boss_id: Option<String>,
+}
+
+impl Default for DenRuntimeState {
+    fn default() -> Self {
+        Self {
+            active_entity_ids: Vec::new(),
+            respawn_timer_sec: 0.0,
+            activated_once: false,
+            enabled: true,
+            encounter_tag: None,
+            boss_id: None,
+        }
+    }
+}
+
+fn canonical_boss_id_for_archetype(archetype: WorldEnemyKind) -> Option<&'static str> {
+    match archetype {
+        WorldEnemyKind::BossKnuckleDragger => Some("knuckle_dragger"),
+        WorldEnemyKind::BossBoomBewm => Some("boom_bewm"),
+        WorldEnemyKind::BossCaptainFlynt => Some("captain_flynt"),
+        _ => None,
+    }
+}
+
+fn encounter_matches_tag_or_id(
+    tag_or_id: &str,
+    spawn_id: &str,
+    archetype: WorldEnemyKind,
+    encounter_tag: Option<&str>,
+    boss_id: Option<&str>,
+    scripted_id: Option<&str>,
+) -> bool {
+    let needle = tag_or_id.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return false;
+    }
+    if spawn_id.eq_ignore_ascii_case(&needle) || spawn_id.to_ascii_lowercase().contains(&needle) {
+        return true;
+    }
+    if encounter_tag.is_some_and(|t| t.eq_ignore_ascii_case(&needle)) {
+        return true;
+    }
+    if boss_id.is_some_and(|b| b.eq_ignore_ascii_case(&needle)) {
+        return true;
+    }
+    if scripted_id.is_some_and(|s| s.eq_ignore_ascii_case(&needle)) {
+        return true;
+    }
+    if let Some(canon_boss) = canonical_boss_id_for_archetype(archetype)
+        && (needle == canon_boss
+            || needle == format!("{canon_boss}_wave")
+            || (canon_boss == "knuckle_dragger" && needle.contains("knuckledragger"))
+            || (canon_boss == "boom_bewm" && (needle == "boom" || needle == "bewm" || needle.contains("boombewm")))
+            || (canon_boss == "captain_flynt" && needle.contains("flynt")))
+    {
+        return true;
+    }
+    false
 }
 
 /// Deterministic encounter director that spawns world enemies from [`WorldEnemySpawnPoint`] dens as the player
@@ -3747,7 +5057,14 @@ impl WorldEncounterDirector {
                 };
                 sp.id = disambiguated;
             }
-            den_states.insert(sp.id.clone(), DenRuntimeState::default());
+            let inferred_boss = canonical_boss_id_for_archetype(sp.archetype).map(str::to_string);
+            den_states.insert(
+                sp.id.clone(),
+                DenRuntimeState {
+                    boss_id: inferred_boss,
+                    ..DenRuntimeState::default()
+                },
+            );
             clean_spawns.push(sp);
         }
 
@@ -3775,61 +5092,305 @@ impl WorldEncounterDirector {
         self
     }
 
-    /// Removes any story-owned spawns owned by [`crate::early_campaign::EarlyCampaignController`]
-    /// and any already-active instances spawned from them:
-    /// - Chapter 1 `Glacial_P`: `BossKnuckleDragger` and Bullymong dens (lane L5-G1);
-    /// - Chapter 2 `SouthernShelf_P`: `PopDef_Boom`, `PopDef_BoomBoom`, `PopDef_Flynt`, and opening
-    ///   Liar's Berg story Bullymong dens while preserving open-world Bandit, Rakk, and Tundra
-    ///   Bullymong dens (lane W2-AI-DOORS).
+    /// Enables or disables every den matching `tag_or_id` (spawn ID, encounter tag, boss ID, or boss alias)
+    /// inside this unified director so story controllers or Kismet `WillowSeqAct_Population*` gate encounters
+    /// in place instead of spawning duplicate copies.
     ///
-    /// (**UNVERIFIED** host ownership rule).
-    pub fn filter_story_owned_spawns(&mut self, map_name: &str) -> usize {
-        let mut removed_spawn_ids: DetSet<String> = DetSet::new();
-        let before_spawns = self.spawns.len();
-        self.spawns.retain(|sp| {
-            if is_story_owned_glacial_spawn(map_name, sp)
-                || is_story_owned_southern_shelf_spawn(map_name, sp)
-            {
-                removed_spawn_ids.insert(sp.id.clone());
-                false
-            } else {
-                true
+    /// When `enabled == false`, prevents matching dens from spawning and despawns any active enemies from
+    /// matching dens/tags so gated encounters stay completely inactive until unlocked.
+    pub fn set_encounter_enabled(&mut self, tag_or_id: &str, enabled: bool) -> usize {
+        let mut matched = 0usize;
+        let mut disabled_spawn_ids: DetSet<String> = DetSet::new();
+        for sp in &self.spawns {
+            let ds = self.den_states.get(&sp.id);
+            let etag = ds.and_then(|d| d.encounter_tag.as_deref());
+            let bid = ds.and_then(|d| d.boss_id.as_deref());
+            if encounter_matches_tag_or_id(tag_or_id, &sp.id, sp.archetype, etag, bid, None) {
+                matched += 1;
+                if let Some(ds_mut) = self.den_states.get_mut(&sp.id) {
+                    ds_mut.enabled = enabled;
+                    if !enabled {
+                        ds_mut.active_entity_ids.clear();
+                        ds_mut.activated_once = false;
+                        ds_mut.respawn_timer_sec = 0.0;
+                    }
+                }
+                if !enabled {
+                    disabled_spawn_ids.insert(sp.id.clone());
+                }
             }
-        });
-        for id in &removed_spawn_ids {
-            self.den_states.remove(id);
         }
-        let before_enemies = self.enemies.len();
-        self.enemies.retain(|_, enemy| {
-            if removed_spawn_ids.contains(&enemy.spawn_id) {
-                return false;
-            }
-            if (is_glacial_story_map(map_name) || is_glacial_story_map(&enemy.level_name))
-                && matches!(
-                    enemy.archetype,
-                    WorldEnemyKind::BossKnuckleDragger
-                        | WorldEnemyKind::BullymongMonglet
-                        | WorldEnemyKind::BullymongAdult
-                )
-            {
-                return false;
-            }
-            if (is_southern_shelf_story_map(map_name)
-                || is_southern_shelf_story_map(&enemy.level_name))
-                && is_story_owned_southern_shelf_entry(enemy.archetype, &enemy.spawn_id)
-            {
-                return false;
-            }
-            true
-        });
-        before_spawns.saturating_sub(self.spawns.len())
-            + before_enemies.saturating_sub(self.enemies.len())
+        if !enabled {
+            self.enemies.retain(|_, enemy| {
+                let hit = disabled_spawn_ids.contains(&enemy.spawn_id)
+                    || encounter_matches_tag_or_id(
+                        tag_or_id,
+                        &enemy.spawn_id,
+                        enemy.archetype,
+                        enemy.encounter_tag.as_deref(),
+                        enemy.boss_id.as_deref(),
+                        enemy.scripted_id.as_deref(),
+                    );
+                if hit {
+                    matched += 1;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        matched
     }
 
-    /// Builder convenience over [`Self::filter_story_owned_spawns`].
-    pub fn without_story_owned_spawns(mut self, map_name: &str) -> Self {
-        let _ = self.filter_story_owned_spawns(map_name);
-        self
+    /// Spawns (or returns the existing ID of) a scripted story enemy or boss directly inside this unified
+    /// [`WorldEncounterDirector`], grounded onto `collision` when supplied so scripted encounters share the
+    /// exact same floor sweeping, animation clips, and 3D ballistic rock simulation as open-world dens.
+    pub fn spawn_scripted_enemy(
+        &mut self,
+        spec: ScriptedEnemySpawn,
+        collision: Option<&CollisionWorld>,
+    ) -> u64 {
+        if let Some((&existing_id, _)) = self.enemies.iter().find(|(_, e)| {
+            e.scripted_id
+                .as_deref()
+                .is_some_and(|sid| sid.eq_ignore_ascii_case(&spec.scripted_id))
+        }) {
+            return existing_id;
+        }
+        let level = spec.level.max(1);
+        let level_scale = 1.0 + 0.12 * ((level - 1) as f32);
+        let mut blueprint = spec.blueprint;
+        if let Some(dn_override) = spec.display_name_override.filter(|s| !s.trim().is_empty()) {
+            let mut bp = blueprint
+                .as_deref()
+                .cloned()
+                .unwrap_or_else(|| EnemyBlueprint {
+                    balance_path: format!("scripted.{}", spec.scripted_id),
+                    ai_class_path: None,
+                    ai_def_path: None,
+                    den_def_path: None,
+                    display_name: None,
+                    health_multiplier: None,
+                    base_health: None,
+                    shield_capacity: None,
+                    non_weapon_damage_multiplier: None,
+                    move_speed_uu: None,
+                    collision_cylinder_uu: None,
+                    aggro_radius_uu: None,
+                    min_engagement_time_sec: None,
+                    min_provoked_time_sec: None,
+                    xp_reward: None,
+                    is_champion: spec.boss_id.is_some() || spec.archetype.is_boss(),
+                    behavior_hooks: EnemyBehaviorHooks::default(),
+                });
+            bp.display_name = Some(dn_override);
+            blueprint = Some(Arc::new(bp));
+        }
+
+        let max_hp = spec
+            .max_hp_override
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .or_else(|| blueprint.as_ref().and_then(|bp| bp.compute_max_hp(level)))
+            .unwrap_or_else(|| spec.archetype.base_hp() * level_scale);
+        let max_shield = spec
+            .max_shield_override
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .or_else(|| {
+                blueprint
+                    .as_ref()
+                    .and_then(|bp| bp.shield_capacity)
+                    .map(|s| s * level_scale)
+            })
+            .unwrap_or_else(|| spec.archetype.shield_hp() * level_scale);
+        let (cyl_r, cyl_hh) = blueprint
+            .as_ref()
+            .and_then(|bp| bp.collision_cylinder_uu)
+            .unwrap_or_else(|| spec.archetype.collision_cylinder_uu());
+        let shape = Shape::Cylinder {
+            radius: cyl_r,
+            half_height: cyl_hh,
+        };
+        let safe_loc = if spec.location.iter().all(|c| c.is_finite()) {
+            spec.location
+        } else {
+            [0.0, 0.0, 0.0]
+        };
+        let loc = if let Some(world) = collision {
+            ground_spawn_point(world, &shape, safe_loc)
+        } else {
+            safe_loc
+        };
+
+        let entity_id = self.next_entity_id;
+        self.next_entity_id = self.next_entity_id.wrapping_add(1).max(1);
+        let strafe_dir = if (self.next_u64() & 1) == 0 { 1.0 } else { -1.0 };
+        let strafe_timer = 1.4 + self.next_unit_f32() * 1.1;
+        let spawn_id = format!("scripted.{}", spec.scripted_id);
+        let boss_id = spec
+            .boss_id
+            .or_else(|| canonical_boss_id_for_archetype(spec.archetype).map(str::to_string));
+        let is_boss = boss_id.is_some() || spec.archetype.is_boss();
+
+        let mut behavior_hooks = blueprint
+            .as_ref()
+            .map(|bp| bp.behavior_hooks.clone())
+            .unwrap_or_default();
+        let fired_behavior_events = behavior_hooks.fire_on_spawn();
+
+        let inst = WorldEnemyInstance {
+            entity_id,
+            spawn_id,
+            level_name: spec.level_name,
+            archetype: spec.archetype,
+            is_boss,
+            enemy_level: level,
+            home_location: loc,
+            location: loc,
+            yaw_deg: if spec.yaw_deg.is_finite() { spec.yaw_deg } else { 0.0 },
+            hp: max_hp,
+            max_hp,
+            shield: max_shield,
+            max_shield,
+            shield_recharge_delay_sec: 0.0,
+            state: WorldEnemyAiState::Idle,
+            attack_cooldown_sec: 0.85,
+            boulder_cooldown_sec: 0.0,
+            strafe_dir,
+            strafe_timer_sec: strafe_timer,
+            active_dots: Vec::new(),
+            loot_emitted: false,
+            phaselock_remaining_sec: 0.0,
+            phaselock_elapsed_sec: 0.0,
+            phaselock_hover_lift_uu: 0.0,
+            phaselock_base_z: loc[2],
+            knockback_velocity_uu_s: [0.0; 3],
+            vertical_velocity_uu_s: 0.0,
+            grounded_z: loc[2],
+            airborne: false,
+            last_known_player_pos: None,
+            has_los_to_player: collision.is_none(),
+            provoked: false,
+            combat_action: EnemyCombatAction::Idle,
+            leap_cooldown_sec: 0.0,
+            stagger_remaining_sec: 0.0,
+            stagger_immunity_sec: 0.0,
+            cryo_slow_remaining_sec: 0.0,
+            cryo_slow_factor: 0.0,
+            time_since_los_sec: 0.0,
+            burst_shots_remaining: 0,
+            burst_shot_timer_sec: 0.0,
+            cover_peeking: true,
+            cover_peek_timer_sec: BL2_BANDIT_COVER_FIRE_MIN_SEC,
+            injured_crawl: false,
+            blueprint,
+            behavior_hooks,
+            fired_behavior_events,
+            encounter_tag: spec.encounter_tag,
+            boss_id,
+            scripted_id: Some(spec.scripted_id),
+        };
+        self.enemies.insert(entity_id, inst);
+        entity_id
+    }
+
+    /// Force-activates any enabled, unactivated dens matching `tag_or_id`, spawning their grounded enemies
+    /// immediately (used by story triggers when entering an arena).
+    pub fn force_activate_encounter(
+        &mut self,
+        tag_or_id: &str,
+        collision: Option<&CollisionWorld>,
+    ) -> Vec<u64> {
+        let mut spawned = Vec::new();
+        for den_idx in 0..self.spawns.len() {
+            let (sp_id, arch) = (self.spawns[den_idx].id.clone(), self.spawns[den_idx].archetype);
+            let Some(ds) = self.den_states.get(&sp_id) else {
+                continue;
+            };
+            if !ds.enabled || ds.activated_once {
+                continue;
+            }
+            if encounter_matches_tag_or_id(
+                tag_or_id,
+                &sp_id,
+                arch,
+                ds.encounter_tag.as_deref(),
+                ds.boss_id.as_deref(),
+                None,
+            ) {
+                spawned.extend(self.spawn_from_den(den_idx, collision));
+            }
+        }
+        spawned
+    }
+
+    /// Returns `true` when at least one enemy matching `tag_or_id` has spawned and ALL matching enemies are dead.
+    pub fn is_encounter_defeated(&self, tag_or_id: &str) -> bool {
+        let mut saw_any = false;
+        for enemy in self.enemies.values() {
+            if encounter_matches_tag_or_id(
+                tag_or_id,
+                &enemy.spawn_id,
+                enemy.archetype,
+                enemy.encounter_tag.as_deref(),
+                enemy.boss_id.as_deref(),
+                enemy.scripted_id.as_deref(),
+            ) {
+                saw_any = true;
+                if enemy.is_alive() {
+                    return false;
+                }
+            }
+        }
+        saw_any
+    }
+
+    /// Returns every enemy instance (alive or dead) matching `boss_id` (e.g. `"knuckle_dragger"`,
+    /// `"boom_bewm"`, `"captain_flynt"`).
+    pub fn enemies_matching_boss_id(&self, boss_id: &str) -> Vec<&WorldEnemyInstance> {
+        self.enemies
+            .values()
+            .filter(|enemy| {
+                encounter_matches_tag_or_id(
+                    boss_id,
+                    &enemy.spawn_id,
+                    enemy.archetype,
+                    enemy.encounter_tag.as_deref(),
+                    enemy.boss_id.as_deref(),
+                    enemy.scripted_id.as_deref(),
+                )
+            })
+            .collect()
+    }
+
+    /// Returns any cooked [`EnemyBlueprint`] already present on a den matching `archetype`.
+    pub fn blueprint_for_archetype(&self, archetype: WorldEnemyKind) -> Option<Arc<EnemyBlueprint>> {
+        self.spawns
+            .iter()
+            .find(|sp| sp.archetype == archetype && sp.blueprint.is_some())
+            .and_then(|sp| sp.blueprint.clone())
+    }
+
+    /// Turns an alive enemy smoothly to face `target` (used when boss intro freeze starts).
+    pub fn set_enemy_yaw_toward(&mut self, entity_id: u64, target: [f64; 3]) {
+        if let Some(enemy) = self.enemies.get_mut(&entity_id)
+            && enemy.is_alive()
+            && let Some((ux, uy)) = unit_dir_2d(enemy.location, target)
+        {
+            enemy.yaw_deg = yaw_deg_from_xy(ux, uy);
+        }
+    }
+
+    /// Applies a minimum attack/boulder windup cooldown across all alive enemies (e.g. post boss-intro).
+    pub fn suppress_enemy_attacks_for(&mut self, duration_sec: f32) {
+        if !duration_sec.is_finite() || duration_sec <= 0.0 {
+            return;
+        }
+        for enemy in self.enemies.values_mut() {
+            if enemy.is_alive() {
+                enemy.attack_cooldown_sec = enemy.attack_cooldown_sec.max(duration_sec);
+                enemy.boulder_cooldown_sec = enemy.boulder_cooldown_sec.max(duration_sec);
+            }
+        }
     }
 
     pub fn set_enemy_level(&mut self, level: u32) {
@@ -3904,9 +5465,33 @@ impl WorldEncounterDirector {
         let spread = f64::from(sp.den_radius_uu) * 0.35;
         let level = self.enemy_level.max(1);
         let level_scale = 1.0 + 0.12 * ((level - 1) as f32);
-        let max_hp = sp.archetype.base_hp() * level_scale;
-        let max_shield = sp.archetype.shield_hp() * level_scale;
-        let shape = sp.archetype.collision_shape();
+        let max_hp = sp
+            .blueprint
+            .as_ref()
+            .and_then(|bp| bp.compute_max_hp(level))
+            .unwrap_or_else(|| sp.archetype.base_hp() * level_scale);
+        let max_shield = sp
+            .blueprint
+            .as_ref()
+            .and_then(|bp| bp.shield_capacity)
+            .map(|s| s * level_scale)
+            .unwrap_or_else(|| sp.archetype.shield_hp() * level_scale);
+        let (cyl_r, cyl_hh) = sp
+            .blueprint
+            .as_ref()
+            .and_then(|bp| bp.collision_cylinder_uu)
+            .unwrap_or_else(|| sp.archetype.collision_cylinder_uu());
+        let shape = Shape::Cylinder {
+            radius: cyl_r,
+            half_height: cyl_hh,
+        };
+        let (den_tag, den_boss_id) = self
+            .den_states
+            .get(&sp.id)
+            .map(|ds| (ds.encounter_tag.clone(), ds.boss_id.clone()))
+            .unwrap_or((None, None));
+        let boss_id = den_boss_id
+            .or_else(|| canonical_boss_id_for_archetype(sp.archetype).map(str::to_string));
 
         // Ground den origin once when world collision is present so spread offsets sweep along the real floor.
         let den_center = if let Some(world) = collision {
@@ -3936,13 +5521,19 @@ impl WorldEncounterDirector {
 
             let strafe_dir = if (self.next_u64() & 1) == 0 { 1.0 } else { -1.0 };
             let strafe_timer = 1.4 + self.next_unit_f32() * 1.1;
+            let mut behavior_hooks = sp
+                .blueprint
+                .as_ref()
+                .map(|bp| bp.behavior_hooks.clone())
+                .unwrap_or_default();
+            let fired_behavior_events = behavior_hooks.fire_on_spawn();
 
             let inst = WorldEnemyInstance {
                 entity_id,
                 spawn_id: sp.id.clone(),
                 level_name: sp.level_name.clone(),
                 archetype: sp.archetype,
-                is_boss: sp.is_boss || sp.archetype.is_boss(),
+                is_boss: sp.is_boss || sp.archetype.is_boss() || sp.blueprint.as_ref().is_some_and(|b| b.is_champion),
                 enemy_level: level,
                 home_location: loc,
                 location: loc,
@@ -3982,6 +5573,12 @@ impl WorldEncounterDirector {
                 cover_peeking: true,
                 cover_peek_timer_sec: BL2_BANDIT_COVER_FIRE_MIN_SEC,
                 injured_crawl: false,
+                blueprint: sp.blueprint.clone(),
+                behavior_hooks,
+                fired_behavior_events,
+                encounter_tag: den_tag.clone(),
+                boss_id: boss_id.clone(),
+                scripted_id: None,
             };
             self.enemies.insert(entity_id, inst);
             spawned.push(entity_id);
@@ -4105,8 +5702,13 @@ impl WorldEncounterDirector {
 
         let total_damage = shield_damage + health_damage;
         let killed = enemy.hp <= 0.0;
+        let hp_frac_after = enemy.health_fraction();
         let mut loot = None;
         if killed {
+            let death_hooks = enemy.behavior_hooks.fire_on_death();
+            if enemy.fired_behavior_events.len() < 64 {
+                enemy.fired_behavior_events.extend(death_hooks);
+            }
             enemy.state = WorldEnemyAiState::Dead;
             enemy.active_dots.clear();
             enemy.phaselock_remaining_sec = 0.0;
@@ -4141,7 +5743,7 @@ impl WorldEncounterDirector {
                         ^ entity_id.wrapping_mul(0xBF58_476D_1CE4_E5B9)
                         ^ kill_index.wrapping_mul(0x94D0_49BB_1331_11EB),
                 );
-                let base_xp = archetype.xp_reward();
+                let base_xp = enemy.xp_reward();
                 let xp_awarded = base_xp.saturating_add(base_xp.saturating_mul(enemy_level.saturating_sub(1)) / 5);
                 let drop_count = archetype.loot_drop_count();
                 let cash_base = if is_boss { 250u32 } else { 25u32 };
@@ -4163,6 +5765,10 @@ impl WorldEncounterDirector {
                 });
             }
         } else {
+            let dmg_hooks = enemy.behavior_hooks.fire_on_damaged(hp_frac_after);
+            if enemy.fired_behavior_events.len() < 64 {
+                enemy.fired_behavior_events.extend(dmg_hooks);
+            }
             // Cooked `BodyClass_PrimalBeast*.InjuredHealthPct = 0.20`: Bullymongs drop into injured crawl at <= 20% HP.
             if profile.injured_health_pct > 0.0 && enemy.health_fraction() <= profile.injured_health_pct {
                 enemy.injured_crawl = true;
@@ -4450,7 +6056,7 @@ impl WorldEncounterDirector {
             let delta_xy = [(dx / dist_xy) * pull_dist, (dy / dist_xy) * pull_dist];
             let prev = enemy.location;
             if let Some(world) = collision {
-                let shape = enemy.archetype.collision_shape();
+                let shape = enemy.collision_shape();
                 let start = ensure_enemy_floor_clearance(world, &shape, prev);
                 let (mut moved, _) = move_enemy_horizontal_with_slide(world, &shape, start, delta_xy);
                 if let Some(snapped) = snap_grounded_enemy_to_floor(world, &shape, moved) {
@@ -4619,21 +6225,24 @@ impl WorldEncounterDirector {
                 continue;
             }
 
-            let (activated_once, ready_to_respawn) = {
+            let (enabled, activated_once, ready_to_respawn) = {
                 let Some(ds) = self.den_states.get_mut(&spawn_id) else {
                     continue;
                 };
-                if !ds.activated_once {
-                    (false, false)
+                if !ds.enabled {
+                    (false, ds.activated_once, false)
+                } else if !ds.activated_once {
+                    (true, false, false)
                 } else if respawn_delay > 0.0 {
                     ds.respawn_timer_sec += dt_sec;
-                    (true, ds.respawn_timer_sec >= respawn_delay)
+                    (true, true, ds.respawn_timer_sec >= respawn_delay)
                 } else {
-                    (true, false)
+                    (true, true, false)
                 }
             };
 
-            let should_spawn = dist_to_den <= self.activation_range_uu && (!activated_once || ready_to_respawn);
+            let should_spawn =
+                enabled && dist_to_den <= self.activation_range_uu && (!activated_once || ready_to_respawn);
             if should_spawn {
                 let spawned = self.spawn_from_den(den_idx, collision);
                 report.spawned_ids.extend(spawned);
@@ -4653,7 +6262,7 @@ impl WorldEncounterDirector {
             let Some(mut dead) = self.enemies.get(&id).cloned() else {
                 continue;
             };
-            let shape = dead.archetype.collision_shape();
+            let shape = dead.collision_shape();
             dead.knockback_velocity_uu_s = [0.0; 3];
             dead.burst_shots_remaining = 0;
             dead.burst_shot_timer_sec = 0.0;
@@ -4763,11 +6372,19 @@ impl WorldEncounterDirector {
                 {
                     took_dot_damage = true;
                     report.dot_damage_dealt += outcome.total_damage;
-                    if let Some(loot) = outcome.loot {
+                    if let Some(loot) = outcome.loot.clone() {
                         report.xp_awarded = report.xp_awarded.saturating_add(loot.xp_awarded);
                         report.loot_explosions.push(loot);
                     }
                     if outcome.killed {
+                        if let Some(dead_enemy) = self.enemies.get(&id) {
+                            report.dot_killed.push((
+                                id,
+                                dead_enemy.archetype,
+                                dead_enemy.location,
+                                outcome.loot,
+                            ));
+                        }
                         break;
                     }
                 }
@@ -4809,9 +6426,10 @@ impl WorldEncounterDirector {
                 continue;
             }
 
-            let shape = snapshot.archetype.collision_shape();
+            let shape = snapshot.collision_shape();
             let profile = snapshot.archetype.combat_profile();
             let mut next = snapshot;
+            next.behavior_hooks.tick_cooldowns(dt_sec);
             next.attack_cooldown_sec = (next.attack_cooldown_sec - dt_sec).max(0.0);
             next.boulder_cooldown_sec = (next.boulder_cooldown_sec - dt_sec).max(0.0);
             next.leap_cooldown_sec = (next.leap_cooldown_sec - dt_sec).max(0.0);
@@ -4932,11 +6550,8 @@ impl WorldEncounterDirector {
 
             let dist_player = dist_3d(next.location, player_location);
             let dist_home = dist_3d(next.location, next.home_location);
-            let forget_limit = if next.provoked {
-                profile.den_provoked_forget_sec
-            } else {
-                profile.den_engagement_forget_sec
-            };
+            let (eng_forget, prov_forget) = next.den_forget_times_sec();
+            let forget_limit = if next.provoked { prov_forget } else { eng_forget };
             let los_forgotten = !matches!(next.state, WorldEnemyAiState::Idle | WorldEnemyAiState::LeashReturn)
                 && !has_los
                 && next.time_since_los_sec >= forget_limit
@@ -4956,7 +6571,7 @@ impl WorldEncounterDirector {
             let mut skip_default_gravity = false;
             if !knockback_staggered {
                 if next.state == WorldEnemyAiState::LeashReturn {
-                    let speed = f64::from(next.archetype.move_speed_uu()) * 1.15;
+                    let speed = next.effective_move_speed_uu() * 1.15;
                     let horiz_home = dist_2d(next.location, next.home_location);
                     let reached = if collision.is_some() {
                         horiz_home <= 48.0 && (next.location[2] - next.home_location[2]).abs() <= 180.0
@@ -5193,7 +6808,7 @@ impl WorldEncounterDirector {
                             || dist_2d(next.location, player_location) <= BL2_BULLYMONG_LEAP_LANDING_RADIUS_UU;
                         let in_slam_z = (player_location[2] - next.location[2]).abs() <= 192.0;
                         if post_los && in_slam_xy && in_slam_z {
-                            let dmg = next.archetype.damage();
+                            let dmg = next.attack_damage();
                             let elem = next.archetype.attack_element();
                             report.player_melee_damage += dmg;
                             report.melee_hits.push(EnemyMeleeHit {
@@ -5281,7 +6896,7 @@ impl WorldEncounterDirector {
                                         gravity_uu_s2: BOULDER_GRAVITY_UU_S2,
                                         flight_time_sec: flight_t as f32,
                                         is_ballistic: true,
-                                        damage: (next.archetype.damage() * 0.85).max(4.0),
+                                        damage: (next.attack_damage() * 0.85).max(4.0),
                                         element: next.archetype.attack_element(),
                                     });
                                 }
@@ -5315,7 +6930,8 @@ impl WorldEncounterDirector {
                         WorldEnemyAiState::Dead | WorldEnemyAiState::LeashReturn => {}
                         WorldEnemyAiState::Idle => {
                             let edge_dist = (dist_player - shape.extent()[0]).max(0.0);
-                            let can_acquire = dist_player <= self.aggro_range_uu
+                            let eff_aggro = next.aggro_radius_uu(self.aggro_range_uu);
+                            let can_acquire = dist_player <= eff_aggro
                                 && (has_los || next.provoked || edge_dist < self.close_threat_radius_uu);
                             if can_acquire {
                                 next.state = if next.archetype.is_ranged() {
@@ -5370,7 +6986,7 @@ impl WorldEncounterDirector {
                                 remaining_sec -= dt_sec;
                                 if remaining_sec <= 0.0 {
                                     if post_los && cur_dist <= attack_range * 1.15 {
-                                        let dmg = next.archetype.damage();
+                                        let dmg = next.attack_damage();
                                         let elem = next.archetype.attack_element();
                                         report.player_melee_damage += dmg;
                                         report.melee_hits.push(EnemyMeleeHit {
@@ -5485,7 +7101,7 @@ impl WorldEncounterDirector {
                                 if post_los && cur_dist <= attack_range && next.attack_cooldown_sec <= 0.0 {
                                     if cur_dist < 1.0 {
                                         // Point-blank exact overlap executes an immediate close-quarters strike.
-                                        let dmg = next.archetype.damage();
+                                        let dmg = next.attack_damage();
                                         let elem = next.archetype.attack_element();
                                         report.player_melee_damage += dmg;
                                         report.melee_hits.push(EnemyMeleeHit {
@@ -6660,6 +8276,7 @@ mod world_enemy_tests {
             den_radius_uu: 300.0,
             max_active: 1,
             respawn_delay_sec: 10.0,
+            blueprint: None,
         });
         mixed.push(WorldEnemySpawnPoint {
             id: "inf_spawn".to_string(),
@@ -6671,6 +8288,7 @@ mod world_enemy_tests {
             den_radius_uu: 300.0,
             max_active: 1,
             respawn_delay_sec: 10.0,
+            blueprint: None,
         });
         let director = WorldEncounterDirector::new(mixed, 42);
         assert_eq!(director.spawns().len(), 7);
@@ -6688,6 +8306,7 @@ mod world_enemy_tests {
             den_radius_uu: 200.0,
             max_active: 1,
             respawn_delay_sec: 10.0,
+            blueprint: None,
         };
         let ranged_den = WorldEnemySpawnPoint {
             id: "den.ranged".to_string(),
@@ -6699,6 +8318,7 @@ mod world_enemy_tests {
             den_radius_uu: 200.0,
             max_active: 1,
             respawn_delay_sec: 10.0,
+            blueprint: None,
         };
         let mut dir = WorldEncounterDirector::new(vec![melee_den, ranged_den], 1337);
 
@@ -6751,6 +8371,7 @@ mod world_enemy_tests {
             den_radius_uu: 100.0,
             max_active: 1,
             respawn_delay_sec: 30.0,
+            blueprint: None,
         };
         // Shielded + armored target (LoaderBot) tests Shock vs shield (2.0x), Corrosive vs armor (1.5x), and shield recharge.
         let loader_den = WorldEnemySpawnPoint {
@@ -6763,6 +8384,7 @@ mod world_enemy_tests {
             den_radius_uu: 100.0,
             max_active: 1,
             respawn_delay_sec: 30.0,
+            blueprint: None,
         };
         let mut dir = WorldEncounterDirector::new(vec![flesh_den, loader_den], 99);
         let r0 = dir.step([0.0, 0.0, 0.0], 0.1);
@@ -6833,6 +8455,7 @@ mod world_enemy_tests {
             den_radius_uu: 250.0,
             max_active: 1,
             respawn_delay_sec: 120.0,
+            blueprint: None,
         };
         let minion_den = WorldEnemySpawnPoint {
             id: "den.monglet".to_string(),
@@ -6844,6 +8467,7 @@ mod world_enemy_tests {
             den_radius_uu: 150.0,
             max_active: 1,
             respawn_delay_sec: 2.0,
+            blueprint: None,
         };
 
         let mut dir = WorldEncounterDirector::new(vec![boss_den, minion_den], 2026)
@@ -6916,6 +8540,7 @@ mod world_enemy_tests {
             respawn_delay_sec: 10.0,
             is_boss: false,
             level_name: String::new(),
+            blueprint: None,
         };
         let mut dir = WorldEncounterDirector::new(vec![melee_sp], 42);
         dir.step([0.0, 0.0, 0.0], 0.1); // spawn + Idle -> RushMelee
@@ -6937,6 +8562,7 @@ mod world_enemy_tests {
             respawn_delay_sec: 10.0,
             is_boss: false,
             level_name: String::new(),
+            blueprint: None,
         };
         let mut sdir = WorldEncounterDirector::new(vec![shielded_sp], 7);
         sdir.step([200.0, 0.0, 0.0], 0.1);
@@ -6958,245 +8584,308 @@ mod world_enemy_tests {
     }
 
     #[test]
-    fn glacial_story_owned_spawn_filter_strips_kd_and_bullymongs_before_activation() {
+    fn unified_director_story_encounter_control_and_blueprint_overrides() {
         assert!(is_glacial_story_map("Glacial_P"));
         assert!(is_glacial_story_map("Glacial_Dynamic.upk"));
-        assert!(is_glacial_story_map("GlacialIntro_P"));
-        assert!(is_glacial_story_map("WindshearWaste"));
         assert!(!is_glacial_story_map("SouthernShelf_P"));
-        assert!(!is_glacial_story_map("Frost_P"));
-        assert!(!is_glacial_story_map("Sanctuary_P"));
+        assert!(is_southern_shelf_story_map("SouthernShelf_P"));
+        assert!(is_southern_shelf_story_map("SouthernShelf_Dynamic.upk"));
+        assert!(!is_southern_shelf_story_map("Glacial_P"));
 
-        let glacial_spawns = fallback_opening_zone_spawns("Glacial_P");
-        assert!(
-            glacial_spawns
-                .iter()
-                .any(|s| s.archetype == WorldEnemyKind::BossKnuckleDragger),
-            "fallback_opening_zone_spawns(\"Glacial_P\") fixture must contain BossKnuckleDragger"
-        );
-        let filtered = filter_story_owned_glacial_spawns("Glacial_P", glacial_spawns.clone());
-        assert!(
-            filtered.is_empty(),
-            "all Chapter 1 Glacial Bullymong & Knuckle Dragger generic dens must be filtered out"
-        );
-
-        // Non-story-owned enemy (e.g. synthetic LoaderBot) survives on Glacial, while story-owned dens are stripped.
-        let mut mixed = glacial_spawns;
-        mixed.push(WorldEnemySpawnPoint {
-            id: "synth.glacial.non_story_loader".to_string(),
-            level_name: "Glacial_P".to_string(),
-            location: [500.0, 0.0, 0.0],
-            yaw_deg: 180.0,
-            archetype: WorldEnemyKind::LoaderBot,
-            is_boss: false,
-            den_radius_uu: 120.0,
-            max_active: 1,
-            respawn_delay_sec: 300.0,
+        // Cooked EnemyBlueprint overrides legacy WorldEnemyKind fallback stats + drives BehaviorHooks.
+        let hooks = EnemyBehaviorHooks {
+            provider_paths: vec!["Synth.Provider_0".to_string()],
+            values_decoded: true,
+            triggers: vec![
+                EnemyBehaviorTrigger {
+                    sequence_name: "Default".to_string(),
+                    event_name: "OnSpawn".to_string(),
+                    kind: EnemyBehaviorTriggerKind::OnSpawn,
+                    behavior_classes: vec!["Synth.Behavior_SpawnFx".to_string()],
+                    max_trigger_count: 1,
+                    re_trigger_delay_sec: 0.0,
+                    fired_count: 0,
+                    cooldown_remaining_sec: 0.0,
+                },
+                EnemyBehaviorTrigger {
+                    sequence_name: "Default".to_string(),
+                    event_name: "OnTakeDamage".to_string(),
+                    kind: EnemyBehaviorTriggerKind::OnHealthThreshold { fraction: 0.66 },
+                    behavior_classes: vec!["WillowGame.Behavior_CompareFloat".to_string()],
+                    max_trigger_count: 1,
+                    re_trigger_delay_sec: 0.0,
+                    fired_count: 0,
+                    cooldown_remaining_sec: 0.0,
+                },
+                EnemyBehaviorTrigger {
+                    sequence_name: "Default".to_string(),
+                    event_name: "OnDeath".to_string(),
+                    kind: EnemyBehaviorTriggerKind::OnDeath,
+                    behavior_classes: vec!["Synth.Behavior_DropLoot".to_string()],
+                    max_trigger_count: 1,
+                    re_trigger_delay_sec: 0.0,
+                    fired_count: 0,
+                    cooldown_remaining_sec: 0.0,
+                },
+            ],
+        };
+        let bp = Arc::new(EnemyBlueprint {
+            balance_path: "Synth.PawnBalance_FrostBeast".to_string(),
+            ai_class_path: Some("Synth.CharClass_FrostBeast".to_string()),
+            ai_def_path: Some("Synth.AIDef_FrostBeast".to_string()),
+            den_def_path: Some("Synth.AIDenDef_FrostBeast".to_string()),
+            display_name: Some("Cooked Frost Alpha".to_string()),
+            health_multiplier: Some(4.0),
+            base_health: None,
+            shield_capacity: Some(0.0),
+            non_weapon_damage_multiplier: Some(1.25),
+            move_speed_uu: Some(460.0),
+            collision_cylinder_uu: Some((88.0, 92.0)),
+            aggro_radius_uu: Some(3200.0),
+            min_engagement_time_sec: Some(12.0),
+            min_provoked_time_sec: Some(28.0),
+            xp_reward: Some(330),
+            is_champion: true,
+            behavior_hooks: hooks,
         });
-        let mut dir = WorldEncounterDirector::new(mixed, 0x1234).without_story_owned_spawns("Glacial_P");
-        assert_eq!(dir.spawns().len(), 1);
-        assert_eq!(dir.spawns()[0].archetype, WorldEnemyKind::LoaderBot);
-        let rep = dir.step([400.0, 0.0, 0.0], 0.1);
-        assert_eq!(rep.spawned_ids.len(), 1);
-        assert!(
-            dir.enemies()
-                .values()
-                .all(|e| e.archetype == WorldEnemyKind::LoaderBot)
-        );
 
-        // Non-Glacial maps (e.g. SouthernShelf_P) keep all their spawns intact.
-        let shelf = fallback_opening_zone_spawns("SouthernShelf_P");
-        let shelf_len = shelf.len();
-        let shelf_filtered = filter_story_owned_glacial_spawns("SouthernShelf_P", shelf);
-        assert_eq!(shelf_filtered.len(), shelf_len);
+        let kd_den = WorldEnemySpawnPoint {
+            id: "Glacial_Dynamic.TheWorld.PersistentLevel.PopulationOpportunityDen_36.PopDef_PrimalBeastKnuckleDragger".to_string(),
+            level_name: "Glacial_Dynamic".to_string(),
+            location: [600.0, 0.0, 0.0],
+            yaw_deg: 180.0,
+            archetype: WorldEnemyKind::BossKnuckleDragger,
+            is_boss: true,
+            den_radius_uu: 200.0,
+            max_active: 1,
+            respawn_delay_sec: 0.0,
+            blueprint: Some(Arc::clone(&bp)),
+        };
+        let mut dir = WorldEncounterDirector::new(vec![kd_den], 0x5150).with_enemy_level(2);
+
+        // 1. Gated off during Eye-Rip: approaching within activation range must NOT spawn KD.
+        assert_eq!(dir.set_encounter_enabled("knuckle_dragger", false), 1);
+        let gated_rep = dir.step([500.0, 0.0, 0.0], 0.1);
+        assert!(gated_rep.spawned_ids.is_empty());
+        assert!(dir.enemies_matching_boss_id("knuckle_dragger").is_empty());
+        assert!(!dir.is_encounter_defeated("knuckle_dragger"));
+
+        // 2. Re-enable after Eye-Rip -> KD spawns with cooked EnemyBlueprint overrides & OnSpawn fired.
+        assert_eq!(dir.set_encounter_enabled("knuckle_dragger", true), 1);
+        let live_rep = dir.step([500.0, 0.0, 0.0], 0.1);
+        assert_eq!(live_rep.spawned_ids.len(), 1);
+        let kd_id = live_rep.spawned_ids[0];
+        let kd = dir.enemy(kd_id).unwrap();
+        assert_eq!(kd.display_name(), "Cooked Frost Alpha");
+        assert_eq!(kd.collision_cylinder_uu(), (88.0, 92.0));
+        assert!((kd.effective_move_speed_uu() - 460.0).abs() < 1e-3);
+        assert_eq!(kd.aggro_radius_uu(1800.0), 3200.0);
+        assert_eq!(kd.xp_reward(), 330);
+        assert_eq!(kd.den_forget_times_sec(), (12.0, 28.0));
+        assert_eq!(dir.enemies_matching_boss_id("knuckle_dragger").len(), 1);
+        assert!(kd.fired_behavior_events.iter().any(|e| e == "Default:OnSpawn"));
+
+        // 3. Damage below 66% threshold fires OnHealthThreshold; lethal damage fires OnDeath & defeats encounter.
+        let half_hp = kd.max_hp * 0.5;
+        let _ = dir.apply_damage(kd_id, half_hp, None).unwrap();
+        assert!(
+            dir.enemy(kd_id)
+                .unwrap()
+                .fired_behavior_events
+                .iter()
+                .any(|e| e == "Default:OnTakeDamage")
+        );
+        let kill = dir.apply_damage(kd_id, 9999.0, None).unwrap();
+        assert!(kill.killed);
+        assert!(
+            dir.enemy(kd_id)
+                .unwrap()
+                .fired_behavior_events
+                .iter()
+                .any(|e| e == "Default:OnDeath")
+        );
+        assert!(dir.is_encounter_defeated("knuckle_dragger"));
+
+        // 4. spawn_scripted_enemy is idempotent and integrates cleanly with boss/tag queries.
+        let s1 = dir.spawn_scripted_enemy(
+            ScriptedEnemySpawn {
+                scripted_id: "synth_boss_boom".to_string(),
+                level_name: "SouthernShelf_P".to_string(),
+                location: [1200.0, 0.0, 0.0],
+                yaw_deg: 90.0,
+                archetype: WorldEnemyKind::BossBoomBewm,
+                level: 4,
+                max_hp_override: Some(420.0),
+                max_shield_override: Some(40.0),
+                display_name_override: Some("Boom".to_string()),
+                boss_id: Some("boom_bewm".to_string()),
+                encounter_tag: Some("boom_bewm_wave".to_string()),
+                blueprint: None,
+            },
+            None,
+        );
+        let s2 = dir.spawn_scripted_enemy(
+            ScriptedEnemySpawn {
+                scripted_id: "synth_boss_boom".to_string(),
+                level_name: "SouthernShelf_P".to_string(),
+                location: [1200.0, 0.0, 0.0],
+                yaw_deg: 90.0,
+                archetype: WorldEnemyKind::BossBoomBewm,
+                level: 4,
+                max_hp_override: Some(420.0),
+                max_shield_override: Some(40.0),
+                display_name_override: Some("Boom".to_string()),
+                boss_id: Some("boom_bewm".to_string()),
+                encounter_tag: Some("boom_bewm_wave".to_string()),
+                blueprint: None,
+            },
+            None,
+        );
+        assert_eq!(s1, s2, "spawn_scripted_enemy must be idempotent by scripted_id");
+        assert_eq!(dir.enemies_matching_boss_id("boom_bewm").len(), 1);
+        assert_eq!(dir.enemy(s1).unwrap().display_name(), "Boom");
     }
 
     #[test]
-    fn southern_shelf_story_owned_spawn_filter_strips_bosses_and_opening_bullymongs_but_keeps_open_world() {
-        assert!(is_southern_shelf_story_map("SouthernShelf_P"));
-        assert!(is_southern_shelf_story_map("SouthernShelf_Dynamic.upk"));
-        assert!(is_southern_shelf_story_map("SouthernShelf_Freighter"));
-        assert!(is_southern_shelf_story_map("SouthernShelf_LiarsBerg"));
-        assert!(is_southern_shelf_story_map("SouthernShelf"));
-        assert!(!is_southern_shelf_story_map("Glacial_P"));
-        assert!(!is_southern_shelf_story_map("Glacial_Dynamic.upk"));
-        assert!(!is_southern_shelf_story_map("Sanctuary_P"));
-        assert!(!is_southern_shelf_story_map("Ice_P"));
+    fn extract_enemy_blueprint_from_synthetic_upk_chain_and_cache() {
+        use ow_package::testkit::PackageBuilder;
 
-        // Non-enemy Southern Shelf props (e.g. Flynt arena plates) never classify as bosses,
-        // while PopDef_Flynt (under GD_Population_Nomad) classifies as BossCaptainFlynt and
-        // PopDef_Rakk classifies cleanly as an open-world enemy.
-        assert_eq!(
-            classify_world_enemy_hints(
-                &[
-                    "TheWorld.PersistentLevel.WillowPopulationOpportunityPoint_0".into(),
-                    "GD_Episode02Data.PopDef.Pop_FlyntPlate".into(),
-                ],
-                "SouthernShelf_Dynamic",
-                false,
-            ),
-            None
-        );
-        assert_eq!(
-            classify_world_enemy_hints(
-                &[
-                    "TheWorld.PersistentLevel.PopulationOpportunityDen_15".into(),
-                    "GD_Population_Nomad.Population.Unique.PopDef_Flynt".into(),
-                ],
-                "SouthernShelf_Dynamic",
-                true,
-            ),
-            Some(WorldEnemyKind::BossCaptainFlynt)
-        );
-        assert!(classify_world_enemy_hints(
-            &[
-                "TheWorld.PersistentLevel.PopulationOpportunityDen_11".into(),
-                "GD_Population_Rakk.Population.PopDef_Rakk".into(),
-            ],
-            "SouthernShelf_P",
-            true,
-        )
-        .is_some());
+        let mut b = PackageBuilder::new_empty();
+        let pkg_willow = b.add_import("Core", "Package", 0, "WillowGame");
+        let pkg_engine = b.add_import("Core", "Package", 0, "Engine");
+        let cls_den = b.add_import("Core", "Class", pkg_willow, "PopulationOpportunityDen");
+        let cls_pop = b.add_import("Core", "Class", pkg_willow, "WillowPopulationDefinition");
+        let cls_fac = b.add_import("Core", "Class", pkg_willow, "PopulationFactoryBalancedAIPawn");
+        let cls_bal = b.add_import("Core", "Class", pkg_willow, "AIPawnBalanceDefinition");
+        let cls_pawn = b.add_import("Core", "Class", pkg_willow, "WillowAIPawn");
+        let cls_cyl = b.add_import("Core", "Class", pkg_engine, "CylinderComponent");
+        let cls_aic = b.add_import("Core", "Class", pkg_willow, "AIClassDefinition");
+        let cls_aid = b.add_import("Core", "Class", pkg_willow, "WillowAIDefinition");
+        let cls_ddef = b.add_import("Core", "Class", pkg_willow, "WillowAIDenDefinition");
 
-        let mk = |id: &str, level: &str, archetype: WorldEnemyKind, x: f64| WorldEnemySpawnPoint {
-            id: id.to_string(),
-            level_name: level.to_string(),
-            location: [x, 0.0, 0.0],
-            yaw_deg: 0.0,
-            archetype,
-            is_boss: archetype.is_boss(),
-            den_radius_uu: 200.0,
-            max_active: 1,
-            respawn_delay_sec: 300.0,
+        let build_payload = |b: &mut PackageBuilder, prefix: &[u8], tags: Vec<Vec<u8>>| -> Vec<u8> {
+            let mut out = prefix.to_vec();
+            for t in tags {
+                out.extend_from_slice(&t);
+            }
+            out.extend_from_slice(&b.none());
+            out
         };
 
-        let shelf_spawns = vec![
-            // Story-owned bosses: MUST be stripped (0 duplicate bosses).
-            mk(
-                "SouthernShelf_Dynamic.TheWorld.PersistentLevel.PopulationOpportunityDen_3.PopDef_Boom",
-                "SouthernShelf_Dynamic",
-                WorldEnemyKind::BossBoomBewm,
-                100.0,
-            ),
-            mk(
-                "SouthernShelf_Dynamic.TheWorld.PersistentLevel.PopulationOpportunityDen_34.PopDef_BoomBoom",
-                "SouthernShelf_Dynamic",
-                WorldEnemyKind::BossBoomBewm,
-                200.0,
-            ),
-            mk(
-                "SouthernShelf_Dynamic.TheWorld.PersistentLevel.PopulationOpportunityDen_15.PopDef_Flynt",
-                "SouthernShelf_Dynamic",
-                WorldEnemyKind::BossCaptainFlynt,
-                300.0,
-            ),
-            // Opening Liar's Berg story Bullymong dens: MUST be stripped.
-            mk(
-                "SouthernShelf_Dynamic.TheWorld.PersistentLevel.PopulationOpportunityDen_43.PopDef_PrimalBeastMix_GlacialIntro",
-                "SouthernShelf_Dynamic",
-                WorldEnemyKind::BullymongAdult,
-                400.0,
-            ),
-            mk(
-                "SouthernShelf_Dynamic.TheWorld.PersistentLevel.PopulationOpportunityDen_39.PopDef_PrimalBeast_Monglet",
-                "SouthernShelf_Dynamic",
-                WorldEnemyKind::BullymongMonglet,
-                500.0,
-            ),
-            // Open-world Bandits, Rakk, and Tundra Bullymong dens: MUST be preserved!
-            mk(
-                "SouthernShelf_Dynamic.TheWorld.PersistentLevel.PopulationOpportunityDen_1.PopDef_BanditMix_Glacial",
-                "SouthernShelf_Dynamic",
-                WorldEnemyKind::MarauderRanged,
-                600.0,
-            ),
-            mk(
-                "SouthernShelf_Dynamic.TheWorld.PersistentLevel.PopulationOpportunityDen_19.PopDef_MarauderMix_Regular",
-                "SouthernShelf_Dynamic",
-                WorldEnemyKind::MarauderRanged,
-                700.0,
-            ),
-            mk(
-                "SouthernShelf_Dynamic.TheWorld.PersistentLevel.PopulationOpportunityDen_8.PopDef_Psycho",
-                "SouthernShelf_Dynamic",
-                WorldEnemyKind::PsychoMelee,
-                800.0,
-            ),
-            mk(
-                "SouthernShelf_P.TheWorld.PersistentLevel.PopulationOpportunityDen_11.PopDef_Rakk",
-                "SouthernShelf_P",
-                WorldEnemyKind::MarauderRanged,
-                900.0,
-            ),
-            mk(
-                "SouthernShelf_Dynamic.TheWorld.PersistentLevel.PopulationOpportunityDen_0.PopDef_PrimalBeastMix_Ice",
-                "SouthernShelf_Dynamic",
-                WorldEnemyKind::BullymongAdult,
-                1000.0,
-            ),
-            mk(
-                "SouthernShelf_Dynamic.TheWorld.PersistentLevel.PopulationOpportunityDen_16.PopDef_PrimalBeast",
-                "SouthernShelf_Dynamic",
-                WorldEnemyKind::BullymongAdult,
-                1100.0,
-            ),
-        ];
+        let p_ddef = {
+            let t = vec![
+                b.float_tag("MinEngagementTime", 11.0),
+                b.float_tag("MinProvokedTime", 27.0),
+            ];
+            build_payload(&mut b, &[0u8; 4], t)
+        };
+        let e_ddef = b.add_export(cls_ddef, "AIDenDef_SynthBeast", p_ddef);
 
-        // 1. Standalone helper strips all 3 boss dens + 2 opening Liar's Berg Bullymong dens,
-        //    preserving all 6 open-world Bandit, Rakk, and Tundra Bullymong dens.
-        let filtered = filter_story_owned_southern_shelf_spawns("SouthernShelf_P", shelf_spawns.clone());
-        assert_eq!(filtered.len(), 6);
+        let p_aid = {
+            let t = vec![b.float_tag("TargetSearchRadius", 3840.0)];
+            build_payload(&mut b, &[0u8; 4], t)
+        };
+        let e_aid = b.add_export(cls_aid, "AIDef_SynthBeast", p_aid);
+
+        let p_aic = {
+            let t = vec![
+                b.str_tag("DefaultDisplayName", "Synth Beast Class"),
+                b.float_tag("GroundSpeed", 475.0),
+                b.object_tag("AIDef", e_aid),
+            ];
+            build_payload(&mut b, &[0u8; 4], t)
+        };
+        let e_aic = b.add_export(cls_aic, "CharClass_SynthBeast", p_aic);
+
+        let p_cyl = {
+            let t = vec![
+                b.float_tag("CollisionRadius", 92.0),
+                b.float_tag("CollisionHeight", 88.0),
+            ];
+            build_payload(&mut b, &[0u8; 8], t)
+        };
+        let e_cyl = b.add_export(cls_cyl, "CylinderComponent_0", p_cyl);
+
+        let p_pawn = {
+            let t = vec![
+                b.object_tag("AIClass", e_aic),
+                b.object_tag("CylinderComponent", e_cyl),
+            ];
+            build_payload(&mut b, &[0u8; 4], t)
+        };
+        let e_pawn = b.add_export(cls_pawn, "Pawn_SynthBeast", p_pawn);
+
+        let p_bal = {
+            let t = vec![
+                b.bool_tag("Champion", true),
+                b.float_tag("HealthMultiplier", 5.5),
+                b.int_tag("ExperienceAwarded", 390),
+                b.object_tag("AIPawnArchetype", e_pawn),
+            ];
+            build_payload(&mut b, &[0u8; 4], t)
+        };
+        let e_bal = b.add_export(cls_bal, "PawnBalance_SynthBeast", p_bal);
+
+        let p_fac = {
+            let t = vec![b.object_tag("PawnBalanceDefinition", e_bal)];
+            build_payload(&mut b, &[0u8; 4], t)
+        };
+        let e_fac = b.add_export(cls_fac, "PopulationFactoryBalancedAIPawn_0", p_fac);
+
+        let p_pop = {
+            let mut elem = b.object_tag("SpawnFactory", e_fac);
+            elem.extend_from_slice(&b.none());
+            let t = vec![
+                b.object_tag("AIDef", e_ddef),
+                b.array_tag("ActorArchetypeList", 1, &elem),
+            ];
+            build_payload(&mut b, &[0u8; 4], t)
+        };
+        let e_pop = b.add_export(cls_pop, "PopDef_PrimalBeast_Synth", p_pop);
+
+        let p_den = {
+            let mut vec3_bytes = Vec::with_capacity(12);
+            for f in [100.0_f32, 200.0_f32, 300.0_f32] {
+                vec3_bytes.extend_from_slice(&f.to_le_bytes());
+            }
+            let t = vec![
+                b.object_tag("PopulationDef", e_pop),
+                b.struct_tag("Location", "Vector", &vec3_bytes),
+            ];
+            build_payload(&mut b, &[0u8; 26], t)
+        };
+        let e_den = b.add_export(cls_den, "PopulationOpportunityDen_0", p_den);
+
+        let raw = b.build();
+        let pkg = Package::from_bytes(
+            PathBuf::from("SynthBlueprint_Dynamic.upk"),
+            "SynthBlueprint_Dynamic".to_string(),
+            &raw,
+        )
+        .expect("valid synthetic package");
+        let mut cache = EnemyBlueprintCache::new();
+        let bp1 = extract_enemy_blueprint_from_package(&pkg, e_den, &mut cache)
+            .expect("synthetic UPK chain must decode into EnemyBlueprint");
+        let bp2 = extract_enemy_blueprint_from_package(&pkg, e_den, &mut cache)
+            .expect("second lookup must hit cache");
+        assert!(Arc::ptr_eq(&bp1, &bp2), "EnemyBlueprintCache must reuse Arc on repeat lookup");
+        assert_eq!(bp1.display_name.as_deref(), Some("Synth Beast Class"));
+        assert_eq!(bp1.health_multiplier, Some(5.5));
+        assert_eq!(bp1.move_speed_uu, Some(475.0));
+        assert_eq!(bp1.collision_cylinder_uu, Some((92.0, 88.0)));
+        assert_eq!(bp1.aggro_radius_uu, Some(3840.0));
+        assert_eq!(bp1.min_engagement_time_sec, Some(11.0));
+        assert_eq!(bp1.min_provoked_time_sec, Some(27.0));
+        assert_eq!(bp1.xp_reward, Some(390));
+        assert!(bp1.is_champion);
+
+        let extracted = extract_population_dens_from_package(&pkg);
+        assert_eq!(extracted.len(), 1);
+        assert!(extracted[0].blueprint.is_some());
         assert_eq!(
-            filtered.iter().filter(|s| s.is_boss || s.archetype.is_boss()).count(),
-            0,
-            "zero duplicate bosses may remain on SouthernShelf_P"
+            extracted[0].blueprint.as_ref().unwrap().move_speed_uu,
+            Some(475.0)
         );
-        assert!(filtered.iter().any(|s| s.id.contains("PopDef_BanditMix_Glacial")));
-        assert!(filtered.iter().any(|s| s.id.contains("PopDef_MarauderMix_Regular")));
-        assert!(filtered.iter().any(|s| s.id.contains("PopDef_Psycho")));
-        assert!(filtered.iter().any(|s| s.id.contains("PopDef_Rakk")));
-        assert!(filtered.iter().any(|s| s.id.contains("PopDef_PrimalBeastMix_Ice")));
-        assert!(filtered.iter().any(|s| s.id.ends_with(".PopDef_PrimalBeast")));
-        assert!(!filtered.iter().any(|s| s.id.contains("PopDef_Boom")));
-        assert!(!filtered.iter().any(|s| s.id.contains("PopDef_Flynt")));
-        assert!(!filtered.iter().any(|s| s.id.contains("GlacialIntro")));
-        assert!(!filtered.iter().any(|s| s.id.contains("Monglet")));
-
-        // 2. WorldEncounterDirector::without_story_owned_spawns / filter_story_owned_spawns strips
-        //    both queued dens and already-activated story bosses.
-        let dir = WorldEncounterDirector::new(shelf_spawns.clone(), 0x55AA)
-            .without_story_owned_spawns("SouthernShelf_P");
-        assert_eq!(dir.spawns().len(), 6);
-        assert_eq!(dir.spawns().iter().filter(|s| s.is_boss).count(), 0);
-
-        let mut live_dir = WorldEncounterDirector::new(shelf_spawns, 0x55BB);
-        let _ = live_dir.step([200.0, 0.0, 0.0], 0.1);
-        assert!(live_dir.enemies().values().any(|e| e.is_boss));
-        let removed = live_dir.filter_story_owned_spawns("SouthernShelf_P");
-        assert!(removed >= 5);
-        assert!(live_dir.enemies().values().all(|e| !e.is_boss));
-        assert!(live_dir.spawns().iter().any(|s| s.id.contains("PopDef_BanditMix_Glacial")));
-        assert!(live_dir.spawns().iter().any(|s| s.id.contains("PopDef_Rakk")));
-
-        // 3. Glacial_P and Sanctuary_P remain completely invariant under Southern Shelf filter.
-        let glacial_spawns = fallback_opening_zone_spawns("Glacial_P");
-        let glacial_len = glacial_spawns.len();
-        assert_eq!(
-            filter_story_owned_southern_shelf_spawns("Glacial_P", glacial_spawns).len(),
-            glacial_len
-        );
-        let sanctuary_spawns = vec![
-            mk("synth.sanc.marauder", "Sanctuary_P", WorldEnemyKind::MarauderRanged, 100.0),
-            mk("synth.sanc.psycho", "Sanctuary_P", WorldEnemyKind::PsychoMelee, 200.0),
-            mk("synth.sanc.boss_boom", "Sanctuary_P", WorldEnemyKind::BossBoomBewm, 300.0),
-        ];
-        assert_eq!(
-            filter_story_owned_southern_shelf_spawns("Sanctuary_P", sanctuary_spawns.clone()).len(),
-            3
-        );
-        let sanc_dir = WorldEncounterDirector::new(sanctuary_spawns, 0x77)
-            .without_story_owned_spawns("Sanctuary_P");
-        assert_eq!(sanc_dir.spawns().len(), 3);
     }
 
     #[test]
@@ -7261,6 +8950,7 @@ mod world_enemy_tests {
             den_radius_uu: 120.0,
             max_active,
             respawn_delay_sec: 120.0,
+            blueprint: None,
         }
     }
 

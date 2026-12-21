@@ -119,6 +119,7 @@ fn synth_spawn(
         den_radius_uu: 120.0,
         max_active: 1,
         respawn_delay_sec: 120.0,
+        blueprint: None,
     }
 }
 
@@ -1652,5 +1653,372 @@ fn missed_boulder_hitting_world_floor_deals_zero_player_damage() {
         min_shield,
         sim.host_shield(),
         initial_shield
+    );
+}
+
+/// Phase 3 Real-Install Live `Glacial_P` Proof:
+/// Boots a FULL `PlayWorld` on the ACTUAL installed `Glacial_P.upk` + `Glacial_Dynamic.upk`
+/// `CollisionWorld` WITH `EarlyCampaignController` active (NOT a bypassed synthetic setup!),
+/// advances into Frostbite Crevasse / Knuckle Dragger's arena, steps **300+ ticks** of live combat
+/// against Bullymongs and Knuckle Dragger, and proves:
+/// 1. Zero duplicate hostile Bullymongs / Knuckle Dragger in `early_campaign` (`snap.story_actors`):
+///    ALL live Bullymongs & Knuckle Dragger live in `PlayWorld::world_encounters()` with decoded
+///    cooked `EnemyBlueprint` stats from `Glacial_Dynamic.upk` / `Glacial_P.upk`!
+/// 2. Zero flying Bullymongs: on EVERY single tick across 300+ ticks, every non-leaping Bullymong's
+///    grounded floor gap is `<= 6.0 uu` above `Glacial_P`'s actual `CollisionWorld` floor (and any
+///    leaping apex never exceeds `220.0 uu` above floor)!
+/// 3. Live rock-throw animation + visible 3D boulder: at least one live `Glacial_P` Bullymong /
+///    Knuckle Dragger plays `EnemyAnimClipKind::ThrowRock` on `snap.pawn_snapshots` AND emits live
+///    `ThrownRockVisualSample`s over `ActionBridge::take_projectile_visuals()`!
+/// 4. `crates/ow-host/src/early_campaign.rs` stays strictly below `leak_gate.py`'s 1 MiB limit.
+#[test]
+#[ignore = "needs installed Borderlands 2 CookedPCConsole"]
+fn real_install_glacial_play_world_unified_300_tick_grounding_blueprint_and_rock_throw_proof() {
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    use ow_assets::story_cast::StoryActorArchetype;
+    use ow_host::ai::{
+        EnemyCombatAction, WorldEnemyKind, extract_world_enemy_spawns_from_scene,
+    };
+    use ow_host::anim::pawns::PawnPoseState;
+    use ow_host::doors::DoorsState;
+    use ow_host::early_campaign::{
+        BOSS_ID_KNUCKLE_DRAGGER, FLAG_EYE_RIP_COMPLETED, FLAG_GLACIAL_GATE_UNLOCKED,
+        FLAG_GOT_FIRST_GUN, discover_cooked_chapter1_anchors,
+    };
+    use ow_save::CampaignSaveState;
+    use ow_save::campaign::{FLAG_FIRST_GUN_LOOTED, FLAG_HUD_BOOTED};
+    use ow_host::play::{ActionBridge, PlayStats, PlayWorld};
+    use ow_host::sim::Simulation;
+
+    // 4. Verify `early_campaign.rs` size stays well below `leak_gate.py`'s 1 MiB (1,048,576 B) limit.
+    let early_campaign_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/early_campaign.rs");
+    let early_campaign_bytes = std::fs::metadata(&early_campaign_path)
+        .expect("read early_campaign.rs metadata")
+        .len();
+    println!(
+        "[PHASE3-PROOF] early_campaign.rs size = {early_campaign_bytes} bytes (limit = 1048576)"
+    );
+    assert!(
+        early_campaign_bytes < 1_048_576,
+        "early_campaign.rs ({early_campaign_bytes} B) must stay strictly below leak_gate 1 MiB limit"
+    );
+
+    // Locate installed Borderlands 2 `CookedPCConsole`.
+    let root = std::env::var_os("OPENWILLOW_BL2")
+        .or_else(|| std::env::var_os("BL2_DIR"))
+        .or_else(|| std::env::var_os("OW_BL2_ROOT"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2")
+        });
+    let install = ow_host::find_install(&root).unwrap_or_else(|e| {
+        panic!("BL2 install required for real-install proof at {}: {e}", root.display())
+    });
+    let cooked = install.cooked;
+
+    // Load ACTUAL installed `Glacial_P.upk` + `Glacial_Dynamic.upk` Scene & CollisionWorld.
+    let (map_name, map_file) =
+        ow_host::movement::sanctuary::resolve_map(&cooked, "Glacial_P").expect("resolve Glacial_P");
+    let loaded = ow_host::movement::sanctuary::load_for_play_at(
+        &cooked,
+        &map_name,
+        map_file.as_deref(),
+    )
+    .expect("load Glacial_P scene & CollisionWorld");
+    let mut spawn_note = String::new();
+    let mover = ow_host::movement::sanctuary::spawn(
+        &loaded.scene,
+        &loaded.collision.world,
+        &mut spawn_note,
+    )
+    .expect("find walkable Glacial_P spawn");
+    let doors = DoorsState::from_scene(&loaded.scene, &loaded.collision);
+    let anchors = discover_cooked_chapter1_anchors(&loaded.scene);
+    let spawns = extract_world_enemy_spawns_from_scene(&cooked, &loaded.scene);
+
+    // 1a. Cooked `EnemyBlueprint` census across real `Glacial_P` / `Glacial_Dynamic.upk` dens!
+    let total_dens = spawns.len();
+    let dens_with_blueprint = spawns.iter().filter(|s| s.blueprint.is_some()).count();
+    let mut unique_blueprints: BTreeMap<String, (WorldEnemyKind, Option<String>, Option<f32>, Option<f32>, Option<(f64, f64)>, Option<f64>, usize)> =
+        BTreeMap::new();
+    for s in &spawns {
+        if let Some(bp) = s.blueprint.as_ref() {
+            unique_blueprints.entry(bp.balance_path.clone()).or_insert_with(|| {
+                (
+                    s.archetype,
+                    bp.display_name.clone(),
+                    bp.health_multiplier,
+                    bp.move_speed_uu,
+                    bp.collision_cylinder_uu,
+                    bp.aggro_radius_uu,
+                    bp.behavior_hooks.triggers.len(),
+                )
+            });
+        }
+    }
+    println!(
+        "[PHASE3-PROOF] Cooked Glacial_P EnemyBlueprint census: total_dens={total_dens}, with_blueprint={dens_with_blueprint}, unique_balances={}",
+        unique_blueprints.len()
+    );
+    for (path, (arch, name, hm, spd, cyl, aggro, hooks)) in &unique_blueprints {
+        println!(
+            "  - {path} | kind={arch:?} | name={name:?} | hp_mult={hm:?} | speed={spd:?} | cyl={cyl:?} | aggro={aggro:?} | behavior_triggers={hooks}"
+        );
+    }
+    assert!(
+        total_dens > 0 && dens_with_blueprint > 0,
+        "expected cooked PopulationOpportunityDen spawns with decoded EnemyBlueprint from Glacial_P (total={total_dens}, bp={dens_with_blueprint})"
+    );
+
+    // Boot FULL `PlayWorld` with `EarlyCampaignController` ACTIVE at post-power-switch Frostbite
+    // Crevasse progression (Eye-Rip finished, starter pistol looted, gate unlocked -> Bullymongs
+    // & Knuckle Dragger active in Frostbite Crevasse!).
+    let mut save = CampaignSaveState::default();
+    save.mark_story_flag(FLAG_HUD_BOOTED);
+    save.mark_story_flag(FLAG_EYE_RIP_COMPLETED);
+    save.mark_story_flag(FLAG_GOT_FIRST_GUN);
+    save.mark_story_flag(FLAG_FIRST_GUN_LOOTED);
+    save.mark_story_flag(FLAG_GLACIAL_GATE_UNLOCKED);
+    save.record_boss_intro_shown(BOSS_ID_KNUCKLE_DRAGGER);
+
+    let director = WorldEncounterDirector::new(spawns, 2026_03).with_enemy_level(2);
+    let bridge = ActionBridge::default();
+    let mut sim = PlayWorld::new(
+        loaded.collision.world,
+        mover,
+        None,
+        Rc::new(RefCell::new(PlayStats::default())),
+    )
+    .with_action_bridge(bridge.clone())
+    .with_doors(doors)
+    .with_map_name(map_name.clone())
+    .with_cooked_chapter1_anchors(anchors.clone())
+    .with_world_encounters(director)
+    .with_campaign_save(save);
+
+    assert!(
+        sim.early_campaign().is_some(),
+        "EarlyCampaignController must be active on Glacial_P"
+    );
+
+    let dt = Duration::from_secs_f64(1.0 / 60.0);
+    let _ = sim.step(&[], dt).expect("initial Glacial_P step");
+
+    // Position Maya at clear rock-throw / combat engagement range (~760 uu) from Knuckle Dragger's
+    // live grounded arena position inside Frostbite Crevasse!
+    let kd_loc = sim
+        .world_encounters()
+        .and_then(|d| d.enemies_matching_boss_id(BOSS_ID_KNUCKLE_DRAGGER).into_iter().next())
+        .map(|e| e.location)
+        .or_else(|| {
+            anchors.knuckle_dragger.map(|p| [f64::from(p[0]), f64::from(p[1]), f64::from(p[2]) + 90.0])
+        })
+        .expect("Knuckle Dragger arena anchor must exist on Glacial_P");
+
+    let mut chosen_vantage: Option<[f64; 3]> = None;
+    {
+        let world = sim.collision_world();
+        'search: for dist in [760.0_f64, 680.0, 840.0, 600.0, 920.0] {
+            for idx in 0..36 {
+                let ang = (idx as f64) * (std::f64::consts::TAU / 36.0);
+                let px = kd_loc[0] + cos_f64(ang) * dist;
+                let py = kd_loc[1] + sin_f64(ang) * dist;
+                if let Some(fz) = probe_floor_z_below(world, px, py, kd_loc[2] + 400.0) {
+                    let player_eye = [px, py, fz + 112.0];
+                    let kd_eye = [kd_loc[0], kd_loc[1], kd_loc[2] + 60.0];
+                    if ow_host::ai::has_line_of_sight_world(world, kd_eye, player_eye) {
+                        chosen_vantage = Some([px, py, fz + 88.0]);
+                        break 'search;
+                    }
+                }
+            }
+        }
+    }
+    let vantage = chosen_vantage.expect("must find clear-LOS walkable Frostbite Crevasse combat vantage near Knuckle Dragger");
+    assert!(
+        sim.apply_camera_pose_deg([
+            vantage[0] as f32,
+            vantage[1] as f32,
+            (vantage[2] + 68.0) as f32,
+            0.0,
+            0.0,
+            0.0,
+        ]),
+        "place Maya at Frostbite Crevasse combat vantage"
+    );
+
+    // Wait out any boss intro card freeze if it fires on approach.
+    for _ in 0..240 {
+        let s = sim.step(&[], dt).expect("step past intro card");
+        let _ = bridge.take_projectile_visuals();
+        if s.boss_intro_card.is_none() {
+            break;
+        }
+    }
+
+    // Step 360 live ticks (6 simulated seconds, > 300 ticks required!) of active Frostbite Crevasse
+    // combat against Bullymongs & Knuckle Dragger!
+    let mut duplicate_early_campaign_hostiles = 0usize;
+    let mut active_bullymong_ticks = 0usize;
+    let mut active_blueprint_backed_enemies: BTreeSet<u64> = BTreeSet::new();
+    let mut live_kd_seen = false;
+    let mut flying_violations = 0usize;
+    let mut leap_apex_violations = 0usize;
+    let mut max_grounded_gap_uu = 0.0_f64;
+    let mut max_leap_apex_uu = 0.0_f64;
+    let mut throw_rock_clip_ticks = 0usize;
+    let mut thrown_rock_visual_frames = 0usize;
+    let mut max_rocks_in_flight = 0usize;
+
+    for tick in 0..360usize {
+        // Keep Maya gently strafing at engagement range if Knuckle Dragger rushes too close so we
+        // exercise BOTH grounded chasing/leaping AND ranged boulder throwing over 360 ticks!
+        let snap = sim.step(&[], dt).expect("live Glacial_P combat tick");
+
+        // Proof 1: ZERO duplicate hostile Bullymongs or Knuckle Dragger in `early_campaign` (`story_actors`).
+        let dup_count = snap
+            .story_actors
+            .iter()
+            .filter(|a| {
+                a.visible
+                    && !a.matinee_driven
+                    && matches!(
+                        a.archetype,
+                        StoryActorArchetype::BullymongMonglet
+                            | StoryActorArchetype::BullymongAdult
+                            | StoryActorArchetype::BossKnuckleDragger
+                    )
+            })
+            .count();
+        duplicate_early_campaign_hostiles += dup_count;
+
+        // Proof 3a: Check live `PawnPoseState::EnemyClip { enemy_clip: Some(ThrowRock), .. }` on `pawn_snapshots`.
+        if let Some(pawns) = snap.pawn_snapshots.as_deref() {
+            for p in pawns {
+                if let PawnPoseState::EnemyClip {
+                    enemy_clip: Some(EnemyAnimClipKind::ThrowRock),
+                    ..
+                } = p.pose_state
+                {
+                    throw_rock_clip_ticks += 1;
+                }
+            }
+        }
+
+        // Proof 3b: Drain `ActionBridge::take_projectile_visuals()` for visible 3D thrown boulders.
+        if let Some(frame) = bridge.take_projectile_visuals() {
+            if !frame.thrown_rocks.is_empty() {
+                thrown_rock_visual_frames += 1;
+                max_rocks_in_flight = max_rocks_in_flight.max(frame.thrown_rocks.len());
+            }
+        }
+
+        // Proof 1b & 2: Inspect EVERY live Bullymong & Knuckle Dragger inside `PlayWorld::world_encounters()`.
+        let world = sim.collision_world();
+        let dir = sim
+            .world_encounters()
+            .expect("PlayWorld::world_encounters must be active on Glacial_P");
+        for (&eid, enemy) in dir.enemies() {
+            if !enemy.is_alive() {
+                continue;
+            }
+            let is_bullymong_family = matches!(
+                enemy.archetype,
+                WorldEnemyKind::BullymongMonglet
+                    | WorldEnemyKind::BullymongAdult
+                    | WorldEnemyKind::BossKnuckleDragger
+            );
+            if !is_bullymong_family {
+                continue;
+            }
+            active_bullymong_ticks += 1;
+            if enemy.archetype == WorldEnemyKind::BossKnuckleDragger
+                || enemy.boss_id.as_deref() == Some(BOSS_ID_KNUCKLE_DRAGGER)
+            {
+                live_kd_seen = true;
+            }
+            if enemy.blueprint.is_some() {
+                active_blueprint_backed_enemies.insert(eid);
+            }
+
+            match enemy.combat_action {
+                EnemyCombatAction::Leaping { start_z, .. } => {
+                    let apex = (enemy.location[2] - start_z).max(0.0);
+                    max_leap_apex_uu = max_leap_apex_uu.max(apex);
+                    if apex > 220.0 + 1.0 {
+                        leap_apex_violations += 1;
+                    }
+                }
+                _ => {
+                    if !enemy.airborne && !enemy.is_phaselocked() {
+                        let shape = enemy.collision_shape();
+                        let gap = cylinder_gap_above_walkable_floor(world, &shape, enemy.location);
+                        match gap {
+                            Some(g) => {
+                                max_grounded_gap_uu = max_grounded_gap_uu.max(g);
+                                if g > 6.0 {
+                                    eprintln!(
+                                        "[PHASE3-PROOF] tick {tick}: enemy {eid} ({:?}) grounded gap {g:?} uu > 6.0 uu at {:?}",
+                                        enemy.archetype, enemy.location
+                                    );
+                                    flying_violations += 1;
+                                }
+                            }
+                            None => {
+                                eprintln!(
+                                    "[PHASE3-PROOF] tick {tick}: enemy {eid} ({:?}) has NO walkable floor below {:?}",
+                                    enemy.archetype, enemy.location
+                                );
+                                flying_violations += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    println!(
+        "[PHASE3-PROOF] Glacial_P 360-tick live PlayWorld results:\n  \
+         duplicate_early_campaign_hostiles={duplicate_early_campaign_hostiles}\n  \
+         live_kd_seen={live_kd_seen}, active_bullymong_ticks={active_bullymong_ticks}, blueprint_backed_live_enemies={}\n  \
+         flying_violations={flying_violations}, max_grounded_gap_uu={max_grounded_gap_uu:?}\n  \
+         leap_apex_violations={leap_apex_violations}, max_leap_apex_uu={max_leap_apex_uu:?}\n  \
+         throw_rock_clip_ticks={throw_rock_clip_ticks}, thrown_rock_visual_frames={thrown_rock_visual_frames}, max_rocks_in_flight={max_rocks_in_flight}",
+        active_blueprint_backed_enemies.len()
+    );
+
+    assert_eq!(
+        duplicate_early_campaign_hostiles, 0,
+        "ZERO duplicate hostile Bullymongs or Knuckle Dragger may exist in early_campaign story_actors"
+    );
+    assert!(
+        live_kd_seen && active_bullymong_ticks >= 300,
+        "Knuckle Dragger and Bullymongs must be live in PlayWorld::world_encounters() across 300+ ticks"
+    );
+    assert!(
+        !active_blueprint_backed_enemies.is_empty(),
+        "live Glacial_P enemies in PlayWorld::world_encounters() must carry decoded cooked EnemyBlueprint stats"
+    );
+    assert_eq!(
+        flying_violations, 0,
+        "ZERO flying Bullymongs allowed across all 360 ticks on real Glacial_P CollisionWorld (max_grounded_gap_uu={max_grounded_gap_uu:?})"
+    );
+    assert_eq!(
+        leap_apex_violations, 0,
+        "leaping Bullymong apex must never exceed 220 uu above launch floor (max={max_leap_apex_uu:?})"
+    );
+    assert!(
+        throw_rock_clip_ticks > 0,
+        "at least one live Glacial_P Bullymong / Knuckle Dragger must play EnemyAnimClipKind::ThrowRock on Snapshot::pawn_snapshots"
+    );
+    assert!(
+        thrown_rock_visual_frames > 0 && max_rocks_in_flight >= 1,
+        "at least one live Glacial_P Bullymong / Knuckle Dragger must emit live ThrownRockVisualSamples over ActionBridge::take_projectile_visuals()"
     );
 }

@@ -1315,19 +1315,45 @@ fn southern_shelf_full_playthrough_e2e_bot() {
         }
         _ => false,
     };
-    let initial_bandits: Vec<(String, StoryActorArchetype, [f32; 3])> = snap_settle
-        .story_actors
-        .iter()
-        .filter(|a| a.visible && a.id.starts_with("liars_berg_bandit_"))
-        .map(|a| (a.id.clone(), a.archetype, a.feet_pos_uu))
-        .collect();
+    let initial_bandits: Vec<(String, ow_host::ai::WorldEnemyKind, [f32; 3])> = bot
+        .sim
+        .world_encounters()
+        .map(|d| {
+            d.enemies()
+                .values()
+                .filter(|e| {
+                    e.is_alive()
+                        && e.scripted_id
+                            .as_deref()
+                            .is_some_and(|s| s.starts_with("liars_berg_bandit_"))
+                })
+                .map(|e| {
+                    let (_, hh) = e.collision_cylinder_uu();
+                    (
+                        e.scripted_id.clone().unwrap_or_default(),
+                        e.archetype,
+                        [
+                            e.location[0] as f32,
+                            e.location[1] as f32,
+                            (e.location[2] - hh) as f32,
+                        ],
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let bandits_ok = initial_bandits.len() == 3
         && initial_bandits.iter().all(|(_, arch, _)| {
             matches!(
                 arch,
-                StoryActorArchetype::BanditPsycho | StoryActorArchetype::BanditMarauder
+                ow_host::ai::WorldEnemyKind::PsychoMelee
+                    | ow_host::ai::WorldEnemyKind::MarauderRanged
             )
-        });
+        })
+        && !snap_settle
+            .story_actors
+            .iter()
+            .any(|a| a.visible && a.id.starts_with("liars_berg_bandit_"));
     let zero_bullymongs = !snap_settle.story_actors.iter().any(|a| {
         matches!(
             a.archetype,
@@ -1405,16 +1431,31 @@ fn southern_shelf_full_playthrough_e2e_bot() {
     // =========================================================================
     // PHASE 4: Clear Liar's Berg Bandits + Hammerlock Eye-Repair Interaction
     // =========================================================================
-    let live_liars_berg_bandits = |snap: &Snapshot| -> Vec<(String, [f32; 3])> {
-        snap.story_actors
-            .iter()
-            .filter(|a| {
-                a.visible
-                    && a.anim_role != StoryAnimRole::Death
-                    && a.id.starts_with("liars_berg_bandit_")
+    let live_liars_berg_bandits = |sim: &PlayWorld| -> Vec<(String, [f32; 3])> {
+        sim.world_encounters()
+            .map(|d| {
+                d.enemies()
+                    .values()
+                    .filter(|e| {
+                        e.is_alive()
+                            && e.scripted_id
+                                .as_deref()
+                                .is_some_and(|s| s.starts_with("liars_berg_bandit_"))
+                    })
+                    .map(|e| {
+                        let (_, hh) = e.collision_cylinder_uu();
+                        (
+                            e.scripted_id.clone().unwrap_or_default(),
+                            [
+                                e.location[0] as f32,
+                                e.location[1] as f32,
+                                (e.location[2] - hh) as f32,
+                            ],
+                        )
+                    })
+                    .collect()
             })
-            .map(|a| (a.id.clone(), a.feet_pos_uu))
-            .collect()
+            .unwrap_or_default()
     };
 
     let mut saw_eye_fix_sfx = false;
@@ -1422,7 +1463,7 @@ fn southern_shelf_full_playthrough_e2e_bot() {
     let mut bandits_engaged: BTreeSet<String> = BTreeSet::new();
 
     for round in 0..24 {
-        let live = live_liars_berg_bandits(&bot.last_snap);
+        let live = live_liars_berg_bandits(&bot.sim);
         if live.is_empty() {
             break;
         }
@@ -1462,7 +1503,7 @@ fn southern_shelf_full_playthrough_e2e_bot() {
                         loc[1] as f32,
                         (loc[2] - shape_half_height(sim.mover().params.shape)) as f32,
                     ];
-                    live_liars_berg_bandits(snap)
+                    live_liars_berg_bandits(sim)
                         .iter()
                         .any(|(_, pos)| xy_dist(f, *pos) <= 620.0)
                 },
@@ -1484,7 +1525,7 @@ fn southern_shelf_full_playthrough_e2e_bot() {
 
         let hits_before = bot.sim.projectile_damage_log().len();
         for burst_tick in 0..180 {
-            let live_pos = live_liars_berg_bandits(&bot.last_snap)
+            let live_pos = live_liars_berg_bandits(&bot.sim)
                 .into_iter()
                 .find(|(id, _)| *id == target_id)
                 .map(|(_, pos)| pos);
@@ -1587,7 +1628,7 @@ fn southern_shelf_full_playthrough_e2e_bot() {
         post_hl_save.mission_status(MISSION_CLEANING_UP_THE_BERG) == MissionSaveStatus::Completed;
     let minion_active =
         post_hl_save.mission_status(MISSION_BEST_MINION_EVER) == MissionSaveStatus::Active;
-    let remaining_bandits = live_liars_berg_bandits(&bot.last_snap).len();
+    let remaining_bandits = live_liars_berg_bandits(&bot.sim).len();
 
     inv.record(
         "Phase 4 (Hammerlock)",
