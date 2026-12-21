@@ -102,28 +102,56 @@ pub const DEFAULT_LILITH_VOG_HUE: [f32; 4] = [2.35, 0.90, 2.85, 1.0];
 /// Derives a Borderlands 2 VoG `.bik` movie stem from an optional Wwise dialog event name or
 /// explicit movie stem (e.g. `"Ak_Play_VO_Ep2_Pt1_01_echo_Angel"` -> `"VO_Ep2_Pt1_01_echo_Angel"`).
 ///
-/// Strips any leading `"Ak_Play_"` prefix (ASCII case-insensitive) and trailing `".bik"` suffix.
-/// Returns `None` for empty/whitespace-only inputs.
+/// Strips any leading `"Ak_Play_"` prefix (ASCII case-insensitive) and trailing `".bik"` suffix
+/// using byte-safe ASCII checks (never slicing mid-UTF-8 codepoint), and rejects empty / `"."` /
+/// `".."` leaves.
 pub fn derive_vog_movie_stem(event_or_stem: Option<&str>) -> Option<String> {
     let raw = event_or_stem?.trim();
     if raw.is_empty() {
         return None;
     }
     let leaf = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
-    let without_prefix = if leaf.len() > 8 && leaf[..8].eq_ignore_ascii_case("ak_play_") {
-        &leaf[8..]
-    } else {
-        leaf
-    };
-    let without_ext = if without_prefix.len() > 4
-        && without_prefix[without_prefix.len() - 4..].eq_ignore_ascii_case(".bik")
-    {
-        &without_prefix[..without_prefix.len() - 4]
-    } else {
-        without_prefix
-    };
+    if leaf.is_empty() || leaf == "." || leaf == ".." {
+        return None;
+    }
+    let leaf_bytes = leaf.as_bytes();
+    let without_prefix =
+        if leaf_bytes.len() > 8 && leaf_bytes[..8].eq_ignore_ascii_case(b"ak_play_") {
+            &leaf[8..]
+        } else {
+            leaf
+        };
+    let wp_bytes = without_prefix.as_bytes();
+    let without_ext =
+        if wp_bytes.len() > 4 && wp_bytes[wp_bytes.len() - 4..].eq_ignore_ascii_case(b".bik") {
+            &without_prefix[..wp_bytes.len() - 4]
+        } else {
+            without_prefix
+        };
     let clean = without_ext.trim();
-    (!clean.is_empty()).then(|| clean.to_string())
+    if clean.is_empty() || clean == "." || clean == ".." {
+        return None;
+    }
+    Some(clean.to_string())
+}
+
+/// Resolves the requested VoG movie stem for `caller` without letting unrelated NPC dialogue
+/// (e.g. Claptrap speaking while Angel's ECHO banner is active) hijack Angel/Lilith's movie stem.
+pub(crate) fn select_live_vog_movie_stem(
+    caller: VogCaller,
+    active_dialog_speaker: Option<&str>,
+    active_dialog_event: Option<&str>,
+    snapshot_echo_vog_movie: Option<&str>,
+) -> Option<String> {
+    let dialog_matches_caller = active_dialog_speaker
+        .and_then(VogCaller::from_speaker_name)
+        .is_some_and(|dialog_caller| dialog_caller == caller);
+    if dialog_matches_caller
+        && let Some(stem) = derive_vog_movie_stem(active_dialog_event)
+    {
+        return Some(stem);
+    }
+    derive_vog_movie_stem(snapshot_echo_vog_movie)
 }
 
 /// Active Voice of God (VoG) screen-space hologram speaker.
@@ -278,6 +306,9 @@ pub struct AngelVogState {
     active_caller: Option<VogCaller>,
     active_emote: Option<String>,
     active_movie: Option<String>,
+    /// Last explicitly requested movie stem (kept separate from `active_movie` so falling back to
+    /// a table movie never tricks per-frame sync into killing and respawning the Bink subprocess).
+    requested_movie: Option<String>,
     desired_visible: bool,
     opacity: f32,
     fade_time_sec: f32,
@@ -306,6 +337,7 @@ impl std::fmt::Debug for AngelVogState {
             .field("active_caller", &self.active_caller)
             .field("active_emote", &self.active_emote)
             .field("active_movie", &self.active_movie)
+            .field("requested_movie", &self.requested_movie)
             .field("desired_visible", &self.desired_visible)
             .field("opacity", &self.opacity)
             .field("voice_rms", &self.voice_rms)
@@ -321,6 +353,7 @@ impl Clone for AngelVogState {
             active_caller: self.active_caller,
             active_emote: self.active_emote.clone(),
             active_movie: self.active_movie.clone(),
+            requested_movie: self.requested_movie.clone(),
             desired_visible: self.desired_visible,
             opacity: self.opacity,
             fade_time_sec: self.fade_time_sec,
@@ -361,6 +394,7 @@ impl AngelVogState {
             active_caller: None,
             active_emote: None,
             active_movie: None,
+            requested_movie: None,
             desired_visible: false,
             opacity: 0.0,
             fade_time_sec: DEFAULT_ECHO_PSC_FADE_TIME_SEC,
@@ -423,7 +457,8 @@ impl AngelVogState {
         self.start_bink_movie(&bik_path, looping)
     }
 
-    /// Immediately stops any active Bink video player (killing ONLY its own `ffmpeg` child PID).
+    /// Immediately stops any active Bink video player (killing ONLY its own `ffmpeg` or
+    /// `ow-bink2-bridge.exe` child PID).
     pub fn stop_bink_movie(&mut self) {
         if let Some(mut player) = self.bink_player.take() {
             player.stop();
@@ -504,6 +539,7 @@ impl AngelVogState {
         self.live_video_frame = None;
         self.active_caller = Some(caller);
         self.active_emote = clean_emote;
+        self.requested_movie = explicit_clean;
         self.active_movie = resolved_movie;
         self.desired_visible = true;
         self.voice_rms = 0.0;
@@ -586,6 +622,7 @@ impl AngelVogState {
         self.active_caller = None;
         self.active_emote = None;
         self.active_movie = None;
+        self.requested_movie = None;
         self.desired_visible = false;
         self.opacity = 0.0;
         self.phase_sec = 0.0;
@@ -637,6 +674,7 @@ impl AngelVogState {
             self.active_caller = None;
             self.active_emote = None;
             self.active_movie = None;
+            self.requested_movie = None;
             self.voice_rms = 0.0;
             self.flipbook_phase = 0.0;
             self.rms_driven = false;
@@ -784,6 +822,10 @@ impl AngelVogState {
 
     pub fn active_movie(&self) -> Option<&str> {
         self.active_movie.as_deref()
+    }
+
+    pub fn requested_movie(&self) -> Option<&str> {
+        self.requested_movie.as_deref()
     }
 
     pub fn desired_visible(&self) -> bool {
@@ -3441,7 +3483,88 @@ mod tests {
             derive_vog_movie_stem(Some("VO_Ep12_Pt1_02_echo_Angel.BIK")),
             Some("VO_Ep12_Pt1_02_echo_Angel".to_string())
         );
+        // Non-ASCII multi-byte UTF-8 boundaries must never panic.
+        assert_eq!(
+            derive_vog_movie_stem(Some("abcdefgé")),
+            Some("abcdefgé".to_string())
+        );
+        assert_eq!(
+            derive_vog_movie_stem(Some("éabc")),
+            Some("éabc".to_string())
+        );
+        assert_eq!(
+            derive_vog_movie_stem(Some("Ak_Play_é.bik")),
+            Some("é".to_string())
+        );
+        // Reject dot/parent path traversal leaves and empty strings.
+        assert_eq!(derive_vog_movie_stem(Some(".")), None);
+        assert_eq!(derive_vog_movie_stem(Some("..")), None);
+        assert_eq!(derive_vog_movie_stem(Some("foo/..")), None);
+        assert_eq!(derive_vog_movie_stem(Some("Ak_Play_..")), None);
         assert_eq!(derive_vog_movie_stem(Some("   ")), None);
         assert_eq!(derive_vog_movie_stem(None), None);
+    }
+
+    #[test]
+    fn fallback_preserves_requested_movie_and_blocks_unrelated_dialog_hijack() {
+        // B2: When an explicit movie falls back to a portrait-table movie, `requested_movie()`
+        // stays equal to the explicit request so per-frame sync does not kill/respawn Bink.
+        let mut state = AngelVogState::new();
+        state.angel_portraits = Some(VogDialogPortraitTable {
+            dialog_name_path: "DialogName_Angel".into(),
+            caller_name: "Angel".into(),
+            name_tag: "DialogName_Angel".into(),
+            default_portrait_kind: ow_assets::vog_assets::VogPortraitKind::Video,
+            default_video_movie: Some(ow_assets::vog_assets::VogVideoMovieRef {
+                object_path: "GD_AngelBinks.Binks.Angel_Normal".into(),
+                movie_name: "Angel_Normal.bik".into(),
+                width: 960,
+                height: 540,
+                looping: true,
+            }),
+            default_scaleform_name: None,
+            default_scaleform_movie_path: None,
+            emote_portraits: Vec::new(),
+        });
+        state.begin_call_with_movie(VogCaller::Angel, None, "VO_Missing_echo_Angel");
+        assert_eq!(state.requested_movie(), Some("VO_Missing_echo_Angel"));
+        assert_eq!(state.active_caller(), Some(VogCaller::Angel));
+        assert!(state.desired_visible());
+        // Simulate fallback updating `active_movie` to the table movie: `requested_movie` still
+        // matches the incoming snapshot stem so `movie_changed` remains false.
+        state.active_movie = Some("Angel_Normal".into());
+        assert_eq!(state.requested_movie(), Some("VO_Missing_echo_Angel"));
+        assert_eq!(state.active_movie(), Some("Angel_Normal"));
+
+        // B3: Claptrap's active Wwise dialog must NEVER hijack Angel's snapshot ECHO movie stem.
+        assert_eq!(
+            select_live_vog_movie_stem(
+                VogCaller::Angel,
+                Some("Claptrap"),
+                Some("Ak_Play_VO_Ep1_Follow_Go"),
+                Some("VO_Ep2_Pt1_01_echo_Angel"),
+            ),
+            Some("VO_Ep2_Pt1_01_echo_Angel".to_string())
+        );
+        // Lilith's active dialog must not hijack Angel either.
+        assert_eq!(
+            select_live_vog_movie_stem(
+                VogCaller::Angel,
+                Some("Lilith"),
+                Some("Ak_Play_VO_Ep9_echo_Lilith"),
+                Some("VO_Ep2_Pt1_01_echo_Angel"),
+            ),
+            Some("VO_Ep2_Pt1_01_echo_Angel".to_string())
+        );
+        // Angel's own active dialog DOES supply the live movie stem.
+        assert_eq!(
+            select_live_vog_movie_stem(
+                VogCaller::Angel,
+                Some("Angel"),
+                Some("Ak_Play_VO_Ep2_Pt1_01_echo_Angel"),
+                Some("VO_Fallback_Other"),
+            ),
+            Some("VO_Ep2_Pt1_01_echo_Angel".to_string())
+        );
     }
 }

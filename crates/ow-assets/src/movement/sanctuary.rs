@@ -143,29 +143,33 @@ fn load_with_options_and_interactive_defs_at(
     let assets = SceneAssets::new(cooked.to_path_buf());
     let name = PackageName::parse(map).map_err(|e| format!("{map}: {e:?}"))?;
     let mut scene = Scene::load_at(&mut defs, &mut space, &assets, &name, file).map_err(|e| format!("scene: {e}"))?;
-    let synthesized_iodefs = if synthesize_interactive_defs {
+    let (synthesized_iodefs, synthesized_signs) = if synthesize_interactive_defs {
         let iodefs = scene
             .synthesize_interactive_object_definition_placements(&mut defs, &mut space)
             .unwrap_or(0);
         let signs = scene
             .synthesize_mesh_particle_sign_placements(&mut defs, &mut space)
             .unwrap_or(0);
-        iodefs + signs
+        (iodefs, signs)
     } else {
-        0
+        (0, 0)
     };
     let scene_time = started.elapsed();
     let built = Instant::now();
     let collision = level::build_with_options(&scene, &mut defs, &mut space, options);
     let build_time = built.elapsed();
     let mut text = String::new();
-    if synthesized_iodefs > 0 {
+    if synthesized_iodefs > 0 || synthesized_signs > 0 {
+        let synth_label = if synthesized_signs > 0 {
+            format!("(+{synthesized_iodefs} interactive-def, +{synthesized_signs} sign)")
+        } else {
+            format!("(+{synthesized_iodefs} interactive-def)")
+        };
         let _ = writeln!(
             text,
-            "scene: {map}, {} levels, {} placements (+{} interactive-def), loaded in {} s; collision built in {} s",
+            "scene: {map}, {} levels, {} placements {synth_label}, loaded in {} s; collision built in {} s",
             scene.levels.len(),
             scene.placements.len(),
-            synthesized_iodefs,
             fmt_f(scene_time.as_secs_f64(), 1),
             fmt_f(build_time.as_secs_f64(), 1)
         );

@@ -7930,18 +7930,17 @@ impl Drawer for PlayDrawer {
                 .filter(|e| e.active)
                 .map(|e| e.caller_name.as_str())
                 .or_else(|| live_sub.as_ref().map(|(sp, _)| sp.as_str()));
-            let live_vog_movie = self
-                .audio
-                .as_ref()
-                .and_then(|a| a.engine().active_dialog())
-                .and_then(|line| crate::angel_vog::derive_vog_movie_stem(line.event_name.as_deref()))
-                .or_else(|| {
-                    crate::angel_vog::derive_vog_movie_stem(snapshot.echo_vog_movie.as_deref())
-                });
+            let active_dialog = self.audio.as_ref().and_then(|a| a.engine().active_dialog());
             match vog_speaker.and_then(crate::angel_vog::VogCaller::from_speaker_name) {
                 Some(caller) => {
+                    let live_vog_movie = crate::angel_vog::select_live_vog_movie_stem(
+                        caller,
+                        active_dialog.map(|line| line.speaker.as_str()),
+                        active_dialog.and_then(|line| line.event_name.as_deref()),
+                        snapshot.echo_vog_movie.as_deref(),
+                    );
                     let movie_changed = live_vog_movie.is_some()
-                        && self.angel_vog_state.active_movie() != live_vog_movie.as_deref();
+                        && self.angel_vog_state.requested_movie() != live_vog_movie.as_deref();
                     if self.angel_vog_state.active_caller() != Some(caller)
                         || !self.angel_vog_state.desired_visible()
                         || movie_changed

@@ -34,10 +34,13 @@ screenshots (`ref_01` and `ref_03`) were missing from `ow_assets::scene::Scene::
 2. **Map-agnostic local-space mesh-particle sign synthesis (`crates/ow-assets/src/scene.rs`,
    `crates/ow-assets/src/movement/sanctuary.rs`, `crates/ow-host/src/main.rs`):**
    - Add `Scene::synthesize_mesh_particle_sign_placements(&mut self, defs, space)` which scans non-hidden
-     `Engine.Emitter` actors whose `ParticleSystem` lives under `FX_ENV_Advertisements`, inspects their
+     `Engine.Emitter` actors whose non-default `ParticleSystem` lives under `FX_ENV_Advertisements`, inspects their
      `Emitters[].LODLevels[0]` for `ParticleModuleTypeDataMesh` (`bUseLocalSpace = true`), reads constant initial
      location/rotation/size modules (`ParticleModuleLocation`, `ParticleModuleMeshRotation`, `ParticleModuleSize`), and
-     synthesizes static-mesh placements with strict finite + world-bound (`1e6 uu`) + non-zero scale checks.
+     synthesizes static-mesh placements with strict actor-pose and local-offset bounds (`<= 1_000_000.0 uu` world
+     location, `<= 50_000.0 uu` local offset, `0.001..=1000.0` scale, non-finite `LookupTable` rejection) plus hard
+     synthesis caps (`MAX_SIGN_EMITTERS_PER_SYSTEM = 64`, `MAX_SIGN_CANDIDATES = 1024`,
+     `MAX_SYNTHESIZED_SIGN_PLACEMENTS = 512`).
 3. **Non-blocking collision classification (`crates/ow-assets/src/movement/level.rs`):**
    - Treat visual/movable placements owned by `"Engine.Emitter"`, `"Engine.KActor"`, and
      `"WillowGame.WillowWaterSMActor"` as non-blocking (`collide = false, block = false`) in `CollisionWorld` so

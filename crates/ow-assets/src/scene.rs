@@ -96,6 +96,115 @@ use ow_package::reader::ReadError;
 use ow_package::store::StoreError;
 use ow_package::tables::TableError;
 
+/// Hard synthesis caps and pose bounds for local-space mesh-particle advertisement signs
+/// (`Scene::synthesize_mesh_particle_sign_placements`, **UNVERIFIED** host guards).
+const MAX_SIGN_EMITTERS_PER_SYSTEM: usize = 64;
+const MAX_SIGN_CANDIDATES: usize = 1024;
+const MAX_SYNTHESIZED_SIGN_PLACEMENTS: usize = 512;
+const SIGN_ACTOR_WORLD_BOUND_UU: f32 = 1_000_000.0;
+const SIGN_LOCAL_OFFSET_BOUND_UU: f32 = 50_000.0;
+const SIGN_SCALE_MIN: f32 = 0.001;
+const SIGN_SCALE_MAX: f32 = 1_000.0;
+
+fn validate_sign_actor_pose(actor: &ActorPose) -> bool {
+    actor
+        .location
+        .iter()
+        .all(|c| c.is_finite() && c.abs() <= SIGN_ACTOR_WORLD_BOUND_UU)
+        && actor.draw_scale.is_finite()
+        && (SIGN_SCALE_MIN..=SIGN_SCALE_MAX).contains(&actor.draw_scale)
+        && actor
+            .draw_scale3d
+            .iter()
+            .all(|c| c.is_finite() && (SIGN_SCALE_MIN..=SIGN_SCALE_MAX).contains(c))
+}
+
+fn eval_sign_dist_lookup_table(
+    table: &[f32],
+    op: u8,
+    num_elem_opt: Option<u8>,
+    chunk_opt: Option<u8>,
+) -> Result<[f32; 3], ()> {
+    if table.len() < 5 || !table.iter().all(|v| v.is_finite()) {
+        return Err(());
+    }
+    let num_elem = usize::from(num_elem_opt.unwrap_or(if op == 2 { 2 } else { 1 })).max(1);
+    let default_chunk = if num_elem >= 2 { 6u8 } else { 3u8 };
+    let chunk = usize::from(chunk_opt.unwrap_or(default_chunk)).max(3);
+    if table.len() < 2 + chunk {
+        return Err(());
+    }
+    let samples = &table[2..];
+    let val = if chunk >= 6 {
+        [
+            0.5 * (samples[0] + samples[3]),
+            0.5 * (samples[1] + samples[4]),
+            0.5 * (samples[2] + samples[5]),
+        ]
+    } else {
+        [samples[0], samples[1], samples[2]]
+    };
+    if val.iter().all(|v| v.is_finite()) {
+        Ok(val)
+    } else {
+        Err(())
+    }
+}
+
+/// Evaluates a constant/uniform `RawDistributionVector` `LookupTable` from a particle module
+/// property struct. Returns:
+/// - `Ok(None)` when the struct has no `LookupTable` entry (caller keeps default value),
+/// - `Ok(Some(v))` when a valid finite vector was evaluated,
+/// - `Err(())` when `LookupTable` is present but malformed, truncated, or contains non-finite
+///   values (caller must reject the emitter part rather than silently defaulting).
+fn eval_sign_dist_vec3(fields: &[props::PropEntry]) -> Result<Option<[f32; 3]>, ()> {
+    let Some(table_entry) = fields
+        .iter()
+        .find(|e| e.name.eq_ignore_ascii_case("LookupTable"))
+    else {
+        return Ok(None);
+    };
+    let PropValue::Array(items) = &table_entry.value else {
+        return Err(());
+    };
+    let mut table = Vec::with_capacity(items.len());
+    for item in items {
+        let PropValue::Float(v) = item else {
+            return Err(());
+        };
+        if !v.is_finite() {
+            return Err(());
+        }
+        table.push(*v);
+    }
+    let op = fields
+        .iter()
+        .find(|e| e.name.eq_ignore_ascii_case("Op"))
+        .and_then(|e| match e.value {
+            PropValue::Byte(b) => Some(b),
+            PropValue::Int(i) => u8::try_from(i).ok(),
+            _ => None,
+        })
+        .unwrap_or(1);
+    let num_elem_opt = fields
+        .iter()
+        .find(|e| e.name.eq_ignore_ascii_case("LookupTableNumElements"))
+        .and_then(|e| match e.value {
+            PropValue::Byte(b) => Some(b),
+            PropValue::Int(i) => u8::try_from(i).ok(),
+            _ => None,
+        });
+    let chunk_opt = fields
+        .iter()
+        .find(|e| e.name.eq_ignore_ascii_case("LookupTableChunkSize"))
+        .and_then(|e| match e.value {
+            PropValue::Byte(b) => Some(b),
+            PropValue::Int(i) => u8::try_from(i).ok(),
+            _ => None,
+        });
+    eval_sign_dist_lookup_table(&table, op, num_elem_opt, chunk_opt).map(Some)
+}
+
 /// The record a `NotYet` of this module names.
 pub const RECORD: &str = "docs/decisions/2026-11/2026-11-16-46-rust-host-scene-loading-stage-1-sanctuary-as-plain-data.md";
 
@@ -3369,79 +3478,6 @@ impl Scene {
             }
         }
 
-        fn eval_dist_vec3(fields: &[props::PropEntry]) -> Option<[f32; 3]> {
-            let table: Vec<f32> = fields.iter().find_map(|e| {
-                if !e.name.eq_ignore_ascii_case("LookupTable") {
-                    return None;
-                }
-                let PropValue::Array(items) = &e.value else {
-                    return None;
-                };
-                let mut out = Vec::with_capacity(items.len());
-                for item in items {
-                    let PropValue::Float(v) = item else {
-                        return None;
-                    };
-                    if !v.is_finite() {
-                        return None;
-                    }
-                    out.push(*v);
-                }
-                Some(out)
-            })?;
-            if table.len() < 5 {
-                return None;
-            }
-            let op = fields
-                .iter()
-                .find(|e| e.name.eq_ignore_ascii_case("Op"))
-                .and_then(|e| match e.value {
-                    PropValue::Byte(b) => Some(b),
-                    PropValue::Int(i) => u8::try_from(i).ok(),
-                    _ => None,
-                })
-                .unwrap_or(1);
-            let num_elem = usize::from(
-                fields
-                    .iter()
-                    .find(|e| e.name.eq_ignore_ascii_case("LookupTableNumElements"))
-                    .and_then(|e| match e.value {
-                        PropValue::Byte(b) => Some(b),
-                        PropValue::Int(i) => u8::try_from(i).ok(),
-                        _ => None,
-                    })
-                    .unwrap_or(if op == 2 { 2 } else { 1 }),
-            )
-            .max(1);
-            let default_chunk = if num_elem >= 2 { 6u8 } else { 3u8 };
-            let chunk = usize::from(
-                fields
-                    .iter()
-                    .find(|e| e.name.eq_ignore_ascii_case("LookupTableChunkSize"))
-                    .and_then(|e| match e.value {
-                        PropValue::Byte(b) => Some(b),
-                        PropValue::Int(i) => u8::try_from(i).ok(),
-                        _ => None,
-                    })
-                    .unwrap_or(default_chunk),
-            )
-            .max(3);
-            if table.len() < 2 + chunk {
-                return None;
-            }
-            let samples = &table[2..];
-            let val = if chunk >= 6 {
-                [
-                    0.5 * (samples[0] + samples[3]),
-                    0.5 * (samples[1] + samples[4]),
-                    0.5 * (samples[2] + samples[5]),
-                ]
-            } else {
-                [samples[0], samples[1], samples[2]]
-            };
-            val.iter().all(|v| v.is_finite()).then_some(val)
-        }
-
         fn turns_to_rot_units(turns: f32) -> i32 {
             if !turns.is_finite() {
                 return 0;
@@ -3560,6 +3596,9 @@ impl Scene {
                 let Some(actor) = read_actor_pose_strict(&actor_entries) else {
                     continue;
                 };
+                if !validate_sign_actor_pose(&actor) {
+                    continue;
+                }
                 let psc_exp = io_prop_object(&actor_entries, "ParticleSystemComponent")
                     .filter(|&r| r > 0)
                     .or_else(|| child_pscs.get(&actor_exp).copied());
@@ -3585,6 +3624,9 @@ impl Scene {
                 let Ok(template_path) = pkg.path_of(template_ref) else {
                     continue;
                 };
+                if is_default_object_path(&template_path) {
+                    continue;
+                }
                 let template_path_lower = template_path.to_ascii_lowercase();
                 // Restrict to advertisement/neon/hologram sign ParticleSystems (`FX_ENV_Advertisements.*`),
                 // avoiding transient combat/weather burst emitters.
@@ -3634,6 +3676,7 @@ impl Scene {
         if candidates.is_empty() {
             return Ok(0);
         }
+        candidates.truncate(MAX_SIGN_CANDIDATES);
 
         let assets_copy = self.assets.clone();
         let mut loader = Loader::new(
@@ -3663,6 +3706,9 @@ impl Scene {
         let mut added: usize = 0;
 
         for cand in candidates {
+            if added >= MAX_SYNTHESIZED_SIGN_PLACEMENTS {
+                break;
+            }
             let resolved_ps = if cand.template_ref > 0 {
                 Some((cand.pkg_id, cand.template_ref))
             } else {
@@ -3678,7 +3724,7 @@ impl Scene {
                     .get(&(ps_pkg, ps_exp))
                     .cloned()
                     .unwrap_or_default();
-                for em_exp in em_exps {
+                for em_exp in em_exps.into_iter().take(MAX_SIGN_EMITTERS_PER_SYSTEM) {
                     let lod_exp = lods_index
                         .get(&(ps_pkg, em_exp))
                         .and_then(|v| v.first().copied());
@@ -3798,10 +3844,18 @@ impl Scene {
                                     .iter()
                                     .find(|e| e.name.eq_ignore_ascii_case("StartLocation"))
                                     .map(|e| &e.value)
-                                && let Some(v) = eval_dist_vec3(fields)
                             {
-                                for k in 0..3 {
-                                    loc[k] += v[k];
+                                match eval_sign_dist_vec3(fields) {
+                                    Ok(Some(v)) => {
+                                        for k in 0..3 {
+                                            loc[k] += v[k];
+                                        }
+                                    }
+                                    Ok(None) => {}
+                                    Err(()) => {
+                                        valid_pose = false;
+                                        break;
+                                    }
                                 }
                             } else if m_short.eq_ignore_ascii_case("ParticleModuleSize")
                                 && let Some(PropValue::Struct { fields, .. }) = m_stream
@@ -3809,14 +3863,26 @@ impl Scene {
                                     .iter()
                                     .find(|e| e.name.eq_ignore_ascii_case("StartSize"))
                                     .map(|e| &e.value)
-                                && let Some(v) = eval_dist_vec3(fields)
                             {
-                                if v.iter().all(|c| c.is_finite() && *c > 0.001 && *c <= 1000.0) {
-                                    for k in 0..3 {
-                                        scale3d[k] *= v[k];
+                                match eval_sign_dist_vec3(fields) {
+                                    Ok(Some(v)) => {
+                                        if v.iter().all(|c| {
+                                            c.is_finite()
+                                                && (SIGN_SCALE_MIN..=SIGN_SCALE_MAX).contains(c)
+                                        }) {
+                                            for k in 0..3 {
+                                                scale3d[k] *= v[k];
+                                            }
+                                        } else {
+                                            valid_pose = false;
+                                            break;
+                                        }
                                     }
-                                } else {
-                                    valid_pose = false;
+                                    Ok(None) => {}
+                                    Err(()) => {
+                                        valid_pose = false;
+                                        break;
+                                    }
                                 }
                             } else if m_short.eq_ignore_ascii_case("ParticleModuleMeshRotation")
                                 && let Some(PropValue::Struct { fields, .. }) = m_stream
@@ -3824,19 +3890,31 @@ impl Scene {
                                     .iter()
                                     .find(|e| e.name.eq_ignore_ascii_case("StartRotation"))
                                     .map(|e| &e.value)
-                                && let Some(v) = eval_dist_vec3(fields)
                             {
-                                rot = Rotator::new(
-                                    turns_to_rot_units(v[1]),
-                                    turns_to_rot_units(v[2]),
-                                    turns_to_rot_units(v[0]),
-                                );
+                                match eval_sign_dist_vec3(fields) {
+                                    Ok(Some(v)) => {
+                                        rot = Rotator::new(
+                                            turns_to_rot_units(v[1]),
+                                            turns_to_rot_units(v[2]),
+                                            turns_to_rot_units(v[0]),
+                                        );
+                                    }
+                                    Ok(None) => {}
+                                    Err(()) => {
+                                        valid_pose = false;
+                                        break;
+                                    }
+                                }
                             }
                         }
 
                         if !valid_pose
-                            || !loc.iter().all(|c| c.is_finite() && c.abs() <= 50_000.0)
-                            || !scale3d.iter().all(|c| c.is_finite() && *c > 0.001 && *c <= 1000.0)
+                            || !loc
+                                .iter()
+                                .all(|c| c.is_finite() && c.abs() <= SIGN_LOCAL_OFFSET_BOUND_UU)
+                            || !scale3d.iter().all(|c| {
+                                c.is_finite() && (SIGN_SCALE_MIN..=SIGN_SCALE_MAX).contains(c)
+                            })
                         {
                             continue;
                         }
@@ -3883,6 +3961,9 @@ impl Scene {
 
             if let Some(parts) = ps_parts_cache.get(&(ps_pkg, ps_exp)) {
                 for part in parts {
+                    if added >= MAX_SYNTHESIZED_SIGN_PLACEMENTS {
+                        break;
+                    }
                     let key = ExportKey {
                         level: cand.level_idx,
                         export: synth_export,
@@ -13300,12 +13381,262 @@ mod disk_cache_tests {
         assert!(PLACED_OWNER_CLASSES.contains(&"Engine.KActor"));
         assert!(PLACED_OWNER_CLASSES.contains(&"WillowGame.WillowWaterSMActor"));
         assert!(DEDUPLICATED_OWNER_CLASSES.contains(&"WillowGame.WillowPopulationPoint"));
+
+        // Build a synthetic package containing a `WillowGame.WillowPopulationPoint` with TWO
+        // identical child `StaticMeshComponent`s and verify `Scene::load` places the first and
+        // deduplicates the second (`Exclusion::DuplicateComponent`).
+        let scratch = std::env::temp_dir().join(format!(
+            "ow_scene_pop_dedup_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).unwrap();
+
+        let core = {
+            let mut d = Declarations::new(&["Int", "Float"]);
+            let object = d.cls("Object", 0);
+            d.default_object(object, "Object");
+            let vector = d.struct_in(object, "Vector", 0, None);
+            for f in ["Z", "Y", "X"] {
+                d.prop("Float", vector, f, 0);
+            }
+            let rotator = d.struct_in(object, "Rotator", 0, None);
+            for f in ["Roll", "Yaw", "Pitch"] {
+                d.prop("Int", rotator, f, 0);
+            }
+            let component = d.cls("Component", object);
+            d.default_object(component, "Component");
+            let package = d.cls("Package", object);
+            d.default_object(package, "Package");
+            d.build()
+        };
+        let engine = {
+            let mut d = Declarations::new(&["Bool", "Float", "Struct", "Object", "Array", "Name"]);
+            let core_imp = d.p.add_import("Core", "Package", 0, "Core");
+            let object = d.p.add_import("Core", "Class", core_imp, "Object");
+            let component = d.p.add_import("Core", "Class", core_imp, "Component");
+            let vector = d.p.add_import("Core", "ScriptStruct", object, "Vector");
+            let rotator = d.p.add_import("Core", "ScriptStruct", object, "Rotator");
+            let one = f32s(&[1.0, 1.0, 1.0]);
+
+            let actor = d.cls("Actor", object);
+            d.prop("Struct", actor, "Location", vector);
+            d.prop("Struct", actor, "Rotation", rotator);
+            d.prop("Float", actor, "DrawScale", 0);
+            d.prop("Struct", actor, "DrawScale3D", vector);
+            d.prop("Bool", actor, "bHidden", 0);
+            let mut cdo = ints(&[0]);
+            cdo.extend(d.p.float_tag("DrawScale", 1.0));
+            cdo.extend(d.p.struct_tag("DrawScale3D", "Vector", &one));
+            cdo.extend_from_slice(&d.none);
+            d.p.add_export(actor, "Default__Actor", cdo);
+
+            let actor_component = d.cls("ActorComponent", component);
+            d.default_object(actor_component, "ActorComponent");
+            let primitive = d.cls("PrimitiveComponent", actor_component);
+            for flag in DUPLICATE_FLAGS {
+                d.prop("Bool", primitive, flag, 0);
+            }
+            d.prop("Struct", primitive, "Translation", vector);
+            d.prop("Struct", primitive, "Rotation", rotator);
+            d.prop("Float", primitive, "Scale", 0);
+            d.prop("Struct", primitive, "Scale3D", vector);
+            let mut cdo = ints(&[0]);
+            cdo.extend(d.p.float_tag("Scale", 1.0));
+            cdo.extend(d.p.struct_tag("Scale3D", "Vector", &one));
+            cdo.extend_from_slice(&d.none);
+            d.p.add_export(primitive, "Default__PrimitiveComponent", cdo);
+
+            let smc = d.cls("StaticMeshComponent", primitive);
+            d.prop("Object", smc, "StaticMesh", object);
+            d.array_of(smc, "Materials", "Object", object);
+            d.default_object(smc, "StaticMeshComponent");
+
+            let streaming = d.cls("LevelStreaming", object);
+            d.prop("Name", streaming, "PackageName", 0);
+            d.default_object(streaming, "LevelStreaming");
+            for (name, super_ref) in [
+                ("StaticMeshActor", actor),
+                ("PlayerStart", actor),
+                ("LightComponent", actor_component),
+                ("Terrain", actor),
+                ("Level", object),
+                ("World", object),
+            ] {
+                let cls = d.cls(name, super_ref);
+                d.default_object(cls, name);
+            }
+            let mat_if = d.cls("MaterialInterface", object);
+            d.default_object(mat_if, "MaterialInterface");
+            let mat = d.cls("Material", mat_if);
+            d.array_of(mat, "Expressions", "Object", object);
+            d.default_object(mat, "Material");
+            let mat_inst = d.cls("MaterialInstance", mat_if);
+            d.prop("Object", mat_inst, "Parent", mat_if);
+            d.default_object(mat_inst, "MaterialInstance");
+            d.build()
+        };
+        let willow = {
+            let mut d = Declarations::new(&[]);
+            let eng_imp = d.p.add_import("Core", "Package", 0, "Engine");
+            let actor = d.p.add_import("Core", "Class", eng_imp, "Actor");
+            let pop = d.cls("WillowPopulationPoint", actor);
+            d.default_object(pop, "WillowPopulationPoint");
+            d.build()
+        };
+
+        let mut p = PackageBuilder::new_empty();
+        let core_imp = p.add_import("Core", "Package", 0, "Core");
+        let eng_imp = p.add_import("Core", "Package", 0, "Engine");
+        let wg_imp = p.add_import("Core", "Package", 0, "WillowGame");
+        let pkg_cls = p.add_import("Core", "Class", core_imp, "Package");
+        let world_cls = p.add_import("Core", "Class", eng_imp, "World");
+        let level_cls = p.add_import("Core", "Class", eng_imp, "Level");
+        let pop_cls = p.add_import("Core", "Class", wg_imp, "WillowPopulationPoint");
+        let smc_cls = p.add_import("Core", "Class", eng_imp, "StaticMeshComponent");
+        let sm_cls = p.add_import("Core", "Class", eng_imp, "StaticMesh");
+        let mat_cls = p.add_import("Core", "Class", eng_imp, "Material");
+
+        let add = |p: &mut PackageBuilder, cls: i32, name: &str, outer: i32, data: Vec<u8>| {
+            let mut e = Export::new(cls, name, data);
+            e.outer = outer;
+            p.add_export_with(e)
+        };
+        let empty = |p: &mut PackageBuilder| {
+            let mut b = vec![0u8; 4];
+            b.extend(p.none());
+            b
+        };
+        let w_data = empty(&mut p);
+        let world = add(&mut p, world_cls, "TheWorld", 0, w_data);
+        let l_data = empty(&mut p);
+        let level = add(&mut p, level_cls, "PersistentLevel", world, l_data);
+        let g_data = empty(&mut p);
+        let group = add(&mut p, pkg_cls, "SynthDen", 0, g_data);
+        let m_data = empty(&mut p);
+        let mat = add(&mut p, mat_cls, "Mat_Den", group, m_data);
+        let mesh_data = synthetic_mesh_bytes(&mut p, mat, 24.0);
+        let mesh = add(&mut p, sm_cls, "PrimalBeastDenTop", group, mesh_data);
+
+        let mut pop_data = vec![0u8; 26];
+        pop_data.extend(p.struct_tag("Location", "Vector", &f32s(&[120.0, 240.0, 60.0])));
+        pop_data.extend(p.none());
+        let pop = add(&mut p, pop_cls, "WillowPopulationPoint_0", level, pop_data);
+
+        let mut comp1 = vec![0u8; 8];
+        comp1.extend(p.object_tag("StaticMesh", mesh));
+        comp1.extend(p.none());
+        add(&mut p, smc_cls, "StaticMeshComponent_0", pop, comp1);
+
+        let mut comp2 = vec![0u8; 8];
+        comp2.extend(p.object_tag("StaticMesh", mesh));
+        comp2.extend(p.none());
+        add(&mut p, smc_cls, "StaticMeshComponent_1", pop, comp2);
+
+        std::fs::write(scratch.join("Core.upk"), core).unwrap();
+        std::fs::write(scratch.join("Engine.upk"), engine).unwrap();
+        std::fs::write(scratch.join("WillowGame.upk"), willow).unwrap();
+        std::fs::write(scratch.join("PopDedup_P.upk"), p.build()).unwrap();
+
+        let packages = ow_package::store::PackageStore::open(scratch.clone()).unwrap();
+        let mut defs = ow_defs::DefStore::new(
+            packages,
+            ow_defs::identity::IdentityPolicy::FirstInScanOrder,
+            ow_core::ParityMode::Off,
+        );
+        let mut space = ObjectSpace::new();
+        let scene = Scene::load(
+            &mut defs,
+            &mut space,
+            &SceneAssets::new(&scratch),
+            &ow_core::PackageName::parse("PopDedup_P").unwrap(),
+        )
+        .expect("load synthetic WillowPopulationPoint scene");
+        assert_eq!(
+            scene.placements.len(),
+            1,
+            "duplicate StaticMeshComponent on WillowPopulationPoint must be deduplicated"
+        );
+        let placed = scene.placements.values().next().unwrap();
+        assert_eq!(placed.owner_class, "WillowGame.WillowPopulationPoint");
+        assert!(
+            scene
+                .excluded
+                .values()
+                .any(|e| matches!(e.reason, Exclusion::DuplicateComponent)),
+            "second identical StaticMeshComponent must be recorded as Exclusion::DuplicateComponent"
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 
     #[test]
     fn wave_g3_mesh_particle_sign_synthesis_respects_bounds_and_non_finite() {
-        // Synthetic unit check: a scene with no levels yields 0 synthesized sign placements,
-        // and invalid/non-finite transforms are rejected by the finite/world-bound guard.
+        // 1. Verify hard synthesis caps are strictly bounded and positive.
+        assert!(MAX_SIGN_EMITTERS_PER_SYSTEM > 0 && MAX_SIGN_EMITTERS_PER_SYSTEM <= 64);
+        assert!(MAX_SIGN_CANDIDATES > 0 && MAX_SIGN_CANDIDATES <= 1024);
+        assert!(MAX_SYNTHESIZED_SIGN_PLACEMENTS > 0 && MAX_SYNTHESIZED_SIGN_PLACEMENTS <= 512);
+
+        // 2. Verify `validate_sign_actor_pose` accepts valid finite world poses and rejects NaN,
+        //    Inf, out-of-world-bound coordinates (> 1_000_000 uu), and zero/negative/huge scales.
+        let valid_actor = ActorPose {
+            location: [33_022.0, 24_241.0, 8_782.0],
+            rotation: Rotator::default(),
+            draw_scale: 1.0,
+            draw_scale3d: [1.0, 1.0, 1.0],
+        };
+        assert!(validate_sign_actor_pose(&valid_actor));
+        assert!(!validate_sign_actor_pose(&ActorPose {
+            location: [f32::NAN, 0.0, 0.0],
+            ..valid_actor
+        }));
+        assert!(!validate_sign_actor_pose(&ActorPose {
+            location: [SIGN_ACTOR_WORLD_BOUND_UU + 1.0, 0.0, 0.0],
+            ..valid_actor
+        }));
+        assert!(!validate_sign_actor_pose(&ActorPose {
+            draw_scale: 0.0,
+            ..valid_actor
+        }));
+        assert!(!validate_sign_actor_pose(&ActorPose {
+            draw_scale: -1.0,
+            ..valid_actor
+        }));
+        assert!(!validate_sign_actor_pose(&ActorPose {
+            draw_scale3d: [1.0, SIGN_SCALE_MAX + 1.0, 1.0],
+            ..valid_actor
+        }));
+
+        // 3. Verify `eval_sign_dist_vec3` / `eval_sign_dist_lookup_table` reject non-finite or
+        //    truncated `LookupTable` with Err(()) instead of silently defaulting to [0,0,0] / [1,1,1],
+        //    while an absent `LookupTable` returns Ok(None) and valid tables return Ok(..).
+        assert_eq!(eval_sign_dist_vec3(&[]), Ok(None));
+        assert_eq!(
+            eval_sign_dist_lookup_table(&[0.0, 1.0, f32::NAN, 2.0, 3.0], 1, None, None),
+            Err(())
+        );
+        assert_eq!(
+            eval_sign_dist_lookup_table(&[0.0, 1.0, f32::INFINITY, 2.0, 3.0], 1, None, None),
+            Err(())
+        );
+        assert_eq!(
+            eval_sign_dist_lookup_table(&[0.0, 1.0], 1, None, None),
+            Err(())
+        );
+        assert_eq!(
+            eval_sign_dist_lookup_table(&[0.0, 1.0, 10.0, -20.0, 30.0], 1, None, None),
+            Ok([10.0, -20.0, 30.0])
+        );
+        assert_eq!(
+            eval_sign_dist_lookup_table(
+                &[0.0, 1.0, 10.0, 20.0, 30.0, 30.0, 40.0, 50.0],
+                2,
+                Some(2),
+                Some(6),
+            ),
+            Ok([20.0, 30.0, 40.0])
+        );
+
+        // 4. Empty scene synthesizes 0 sign placements cleanly.
         let scratch = std::env::temp_dir().join(format!(
             "ow_scene_sign_synth_{}",
             std::process::id()
