@@ -2337,3 +2337,392 @@ fn run_real_install_generic_kismet_e2e() {
         failures.join("\n")
     );
 }
+
+#[test]
+fn synthetic_opening_unblock_stream_in_textures_is_pie_training_fade_and_world_hooks() {
+    let (mut world, t) = build_synthetic_world(ParityMode::Off);
+    attach_world_info(&mut world, &t);
+
+    let seq_act_cls = world.vm.space.classes.by_path("Engine.SequenceAction").unwrap();
+    let seq_cond_cls = world.vm.space.classes.by_path("Engine.SequenceCondition").unwrap();
+    let vec2_ty = define_struct(
+        &mut world.vm.space,
+        "Core.Object.Vector2D",
+        &[("X", PropKind::Float), ("Y", PropKind::Float)],
+    );
+    let stream_tex_cls = define_class(
+        &mut world.vm.space,
+        "Engine.SeqAct_StreamInTextures",
+        Some(seq_act_cls),
+        &[],
+    );
+    let is_pie_cls = define_class(&mut world.vm.space, "Engine.SeqCond_IsPIE", Some(seq_cond_cls), &[]);
+    let training_cls = define_class(
+        &mut world.vm.space,
+        "Engine.SeqAct_DisplayTrainingMessage",
+        Some(seq_act_cls),
+        &[
+            ("MessageTitle", PropKind::Str),
+            ("Message", PropKind::Str),
+            ("Duration", PropKind::Float),
+        ],
+    );
+    let toggle_cls = define_class(&mut world.vm.space, "Engine.SeqAct_Toggle", Some(seq_act_cls), &[]);
+    let dyn_bv_cls = define_class(
+        &mut world.vm.space,
+        "Engine.DynamicBlockingVolume",
+        Some(t.actor_cls),
+        &[
+            ("bEnabled", PropKind::Bool),
+            ("bCollideActors", PropKind::Bool),
+            ("bBlockActors", PropKind::Bool),
+        ],
+    );
+    let fade2d_cls = define_class(
+        &mut world.vm.space,
+        "WillowGame.WillowSeqAct_CameraFade",
+        Some(t.camera_fade_cls),
+        &[("FadeAlpha", PropKind::Struct(vec2_ty))],
+    );
+
+    let main_seq = alloc_obj(&mut world.vm, t.seq_cls, "Main_Sequence", None);
+
+    // Chain: StreamInTextures -> SeqCond_IsPIE (No -> DisplayTrainingMessage -> CameraFade(FadeAlpha 1.0->0.0, 5.0s))
+    //        and SeqCond_IsPIE (Yes -> SetPieYes, must NOT fire!)
+    let pie_yes_flag = alloc_obj(&mut world.vm, t.var_bool_cls, "PieYesFlag", Some(main_seq));
+    set_prop(&mut world.vm, pie_yes_flag, "bValue", Value::Int(0));
+    let set_pie_yes = alloc_obj(&mut world.vm, t.set_bool_cls, "SetPieYes", Some(main_seq));
+    set_prop(&mut world.vm, set_pie_yes, "DefaultValue", Value::Bool(true));
+    set_prop(
+        &mut world.vm,
+        set_pie_yes,
+        "VariableLinks",
+        Value::array(vec![make_var_link(&t, "Target", &[pie_yes_flag])]),
+    );
+
+    let fade_op = alloc_obj(&mut world.vm, fade2d_cls, "SeqAct_CameraFade_2", Some(main_seq));
+    set_prop(
+        &mut world.vm,
+        fade_op,
+        "FadeAlpha",
+        Value::structure(vec2_ty, vec![Value::Float(1.0), Value::Float(0.0)]),
+    );
+    set_prop(&mut world.vm, fade_op, "FadeTime", Value::Float(5.0));
+    set_prop(&mut world.vm, fade_op, "bPersistFade", Value::Bool(false));
+    // Leave FadeColor at black default (0,0,0,0) to verify inheriting seeded white color on 1.0 -> 0.0 fade-out!
+    set_prop(
+        &mut world.vm,
+        fade_op,
+        "FadeColor",
+        Value::structure(
+            t.color_ty,
+            vec![Value::Byte(0), Value::Byte(0), Value::Byte(0), Value::Byte(0)],
+        ),
+    );
+
+    let training_op = alloc_obj(
+        &mut world.vm,
+        training_cls,
+        "SeqAct_DisplayTrainingMessage_0",
+        Some(main_seq),
+    );
+    set_prop(&mut world.vm, training_op, "MessageTitle", Value::Str("LOOK".into()));
+    set_prop(&mut world.vm, training_op, "Message", Value::Str("Move mouse to look around".into()));
+    set_prop(&mut world.vm, training_op, "Duration", Value::Float(4.0));
+    set_prop(
+        &mut world.vm,
+        training_op,
+        "OutputLinks",
+        Value::array(vec![make_out_link(&t, "Out", &[(fade_op, 0)])]),
+    );
+
+    let is_pie_op = alloc_obj(&mut world.vm, is_pie_cls, "SeqCond_IsPIE_0", Some(main_seq));
+    set_prop(
+        &mut world.vm,
+        is_pie_op,
+        "OutputLinks",
+        Value::array(vec![
+            make_out_link(&t, "Yes", &[(set_pie_yes, 0)]),
+            make_out_link(&t, "No", &[(training_op, 0)]),
+        ]),
+    );
+
+    let stream_op = alloc_obj(
+        &mut world.vm,
+        stream_tex_cls,
+        "SeqAct_StreamInTextures_0",
+        Some(main_seq),
+    );
+    set_prop(
+        &mut world.vm,
+        stream_op,
+        "OutputLinks",
+        Value::array(vec![make_out_link(&t, "Out", &[(is_pie_op, 0)])]),
+    );
+
+    // Touch / Used -> SeqAct_Toggle (Turn Off) on DynamicBlockingVolume_Gate
+    let trigger_actor = alloc_obj(&mut world.vm, t.actor_cls, "GateTrigger_0", None);
+    let gate_actor = alloc_obj(&mut world.vm, dyn_bv_cls, "DynamicBlockingVolume_Gate", None);
+    set_prop(&mut world.vm, gate_actor, "bEnabled", Value::Bool(true));
+    set_prop(&mut world.vm, gate_actor, "bCollideActors", Value::Bool(true));
+    set_prop(&mut world.vm, gate_actor, "bBlockActors", Value::Bool(true));
+    let gate_var = alloc_obj(&mut world.vm, t.var_obj_cls, "GateVar", Some(main_seq));
+    set_prop(&mut world.vm, gate_var, "ObjValue", Value::Object(Some(gate_actor)));
+
+    let toggle_gate = alloc_obj(&mut world.vm, toggle_cls, "ToggleGate", Some(main_seq));
+    set_prop(
+        &mut world.vm,
+        toggle_gate,
+        "InputLinks",
+        Value::array(vec![
+            Value::structure(
+                t.in_link_ty,
+                vec![Value::Str("Turn On".into()), Value::Bool(false), Value::Float(0.0)],
+            ),
+            Value::structure(
+                t.in_link_ty,
+                vec![Value::Str("Turn Off".into()), Value::Bool(false), Value::Float(0.0)],
+            ),
+        ]),
+    );
+    set_prop(
+        &mut world.vm,
+        toggle_gate,
+        "VariableLinks",
+        Value::array(vec![make_var_link(&t, "Target", &[gate_var])]),
+    );
+
+    let touch_ev = alloc_obj(&mut world.vm, t.touch_ev_cls, "SeqEvent_Touch_0", Some(main_seq));
+    set_prop(&mut world.vm, touch_ev, "bEnabled", Value::Bool(true));
+    set_prop(&mut world.vm, touch_ev, "MaxTriggerCount", Value::Int(0));
+    set_prop(&mut world.vm, touch_ev, "Originator", Value::Object(Some(trigger_actor)));
+    set_prop(
+        &mut world.vm,
+        touch_ev,
+        "OutputLinks",
+        Value::array(vec![make_out_link(&t, "Touched", &[(toggle_gate, 1)])]),
+    );
+
+    let used_flag = alloc_obj(&mut world.vm, t.var_bool_cls, "UsedFlag", Some(main_seq));
+    set_prop(&mut world.vm, used_flag, "bValue", Value::Int(0));
+    let set_used = alloc_obj(&mut world.vm, t.set_bool_cls, "SetUsed", Some(main_seq));
+    set_prop(&mut world.vm, set_used, "DefaultValue", Value::Bool(true));
+    set_prop(
+        &mut world.vm,
+        set_used,
+        "VariableLinks",
+        Value::array(vec![make_var_link(&t, "Target", &[used_flag])]),
+    );
+    let used_ev = alloc_obj(&mut world.vm, t.used_ev_cls, "SeqEvent_Used_0", Some(main_seq));
+    set_prop(&mut world.vm, used_ev, "bEnabled", Value::Bool(true));
+    set_prop(&mut world.vm, used_ev, "MaxTriggerCount", Value::Int(0));
+    set_prop(&mut world.vm, used_ev, "Originator", Value::Object(Some(trigger_actor)));
+    set_prop(
+        &mut world.vm,
+        used_ev,
+        "OutputLinks",
+        Value::array(vec![make_out_link(&t, "Used", &[(set_used, 0)])]),
+    );
+
+    set_prop(
+        &mut world.vm,
+        main_seq,
+        "SequenceObjects",
+        Value::array(vec![
+            Value::Object(Some(stream_op)),
+            Value::Object(Some(is_pie_op)),
+            Value::Object(Some(set_pie_yes)),
+            Value::Object(Some(pie_yes_flag)),
+            Value::Object(Some(training_op)),
+            Value::Object(Some(fade_op)),
+            Value::Object(Some(touch_ev)),
+            Value::Object(Some(toggle_gate)),
+            Value::Object(Some(gate_var)),
+            Value::Object(Some(used_ev)),
+            Value::Object(Some(set_used)),
+            Value::Object(Some(used_flag)),
+        ]),
+    );
+    world.record_game_sequences([main_seq]).unwrap();
+
+    let matinee = Rc::new(RefCell::new(MatineeRuntime::default().with_kismet_driven(true)));
+    let kismet = Rc::new(RefCell::new(KismetRuntime::new(matinee, None)));
+    install_kismet_runtime(&mut world, Rc::clone(&kismet)).unwrap();
+    kismet.borrow_mut().index_world_sequences(&mut world.vm, &[main_seq]);
+
+    // Seed white 1.0 fade (new-game entry from CharacterSelect FadeToWhite).
+    kismet.borrow_mut().seed_white_camera_fade(1.0);
+    kismet.borrow_mut().activate_op(&mut world.vm, stream_op, 0);
+    world.tick(0.016).unwrap();
+
+    let out = take_frame_outputs(&world.vm);
+    assert_eq!(get_prop(&world.vm, pie_yes_flag, "bValue"), Value::Int(0), "SeqCond_IsPIE must take No branch");
+    assert_eq!(out.training_messages.len(), 1);
+    assert_eq!(out.training_messages[0].title.as_deref(), Some("LOOK"));
+    assert_eq!(out.training_messages[0].duration_sec, Some(4.0));
+    assert_eq!(out.camera_fade_cmds.len(), 1);
+    let fade_cmd = &out.camera_fade_cmds[0].state;
+    assert!((fade_cmd.from_alpha - 1.0).abs() < 1e-5);
+    assert!((fade_cmd.to_alpha - 0.0).abs() < 1e-5);
+    assert!((fade_cmd.duration_sec - 5.0).abs() < 1e-5);
+    assert_eq!(fade_cmd.color, [1.0, 1.0, 1.0], "must preserve seeded white fade color");
+
+    // Advance 2.5s -> alpha ~ 0.5, then another 2.6s -> finished and cleared (bPersistFade=false).
+    world.tick(2.5).unwrap();
+    let mid = kismet.borrow().active_camera_fade().cloned().expect("fade mid-flight");
+    assert!((mid.alpha - 0.5).abs() < 0.05, "expected ~0.5 alpha at t=2.5s, got {}", mid.alpha);
+    world.tick(2.6).unwrap();
+    assert!(kismet.borrow().active_camera_fade().is_none(), "fade clears after 5.0s when bPersistFade=false");
+
+    // Test world.rs Touch / Used helpers + DynamicBlockingVolume toggle propagation!
+    let mut level_col = ow_assets::movement::level::LevelCollision::from_world(
+        CollisionWorld::new(vec![
+            ow_assets::movement::collide::Brush::from_hull(
+                &[
+                    [-10.0, -50.0, 0.0],
+                    [10.0, -50.0, 0.0],
+                    [-10.0, 50.0, 0.0],
+                    [10.0, 50.0, 0.0],
+                    [-10.0, -50.0, 100.0],
+                    [10.0, -50.0, 100.0],
+                    [-10.0, 50.0, 100.0],
+                    [10.0, 50.0, 100.0],
+                ],
+                &[],
+                77,
+            )
+            .unwrap(),
+        ]),
+        ow_core::DetMap::new(),
+    );
+    level_col
+        .dynamic_blocking_volume_sources
+        .insert("DynamicBlockingVolume_Gate".into(), 77);
+    assert!(level_col.world.is_source_enabled(77));
+
+    assert_eq!(ow_host::world::fire_touch_event(&mut world.vm, trigger_actor, None), 1);
+    assert_eq!(ow_host::world::fire_used_event(&mut world.vm, trigger_actor, None), 1);
+    world.tick(0.016).unwrap();
+    let out2 = take_frame_outputs(&world.vm);
+    assert_eq!(get_prop(&world.vm, used_flag, "bValue"), Value::Int(1));
+    assert_eq!(out2.collision_toggles.len(), 1);
+    assert!(!out2.collision_toggles[0].enabled);
+    assert_eq!(
+        ow_host::world::apply_kismet_collision_toggles(&level_col, &out2.collision_toggles),
+        1
+    );
+    assert!(!level_col.world.is_source_enabled(77), "DynamicBlockingVolume_Gate must be disabled by Kismet toggle");
+    assert!(ow_host::world::toggle_dynamic_blocking_volume(&level_col, "DynamicBlockingVolume_Gate", true));
+    assert!(level_col.world.is_source_enabled(77));
+}
+
+#[test]
+#[ignore = "reads real installed Glacial_P / Glacial_Dynamic.upk to prove ClaptrapIntro flows past SeqAct_StreamInTextures_0"]
+fn real_install_glacial_claptrap_intro_unblocked_without_manual_op_kick() {
+    let handle = std::thread::Builder::new()
+        .name("kismet-glacial-intro-e2e".into())
+        .stack_size(ow_vm::interp::STACK_SIZE)
+        .spawn(run_real_install_glacial_claptrap_intro_unblocked)
+        .expect("spawn deep-stack thread for real-install ClaptrapIntro test");
+    handle.join().unwrap();
+}
+
+fn run_real_install_glacial_claptrap_intro_unblocked() {
+    let cooked = discover_cooked_dir().expect("BL2 install not found");
+    let (mut world, _summary) =
+        build_installed(cooked.clone(), "Glacial_P".to_string(), ParityMode::Off).expect("build Glacial_P");
+    let kismet_rc = kismet_runtime_of(&world.vm).expect("KismetRuntime installed");
+
+    // Seed white 1.0 fade as new-game entry from CharacterSelect FadeToWhite.
+    kismet_rc.borrow_mut().seed_white_camera_fade(1.0);
+
+    // Run 30 frames of natural LevelLoaded/LevelStartup first.
+    let dt = 1.0 / 60.0;
+    let mut all_dialogs = Vec::new();
+    let mut all_fade_cmds = Vec::new();
+    let mut all_training_cmds = Vec::new();
+    for _ in 0..30 {
+        world.tick(dt).expect("startup tick");
+        let out = take_frame_outputs(&world.vm);
+        all_dialogs.extend(out.dialogs);
+        all_fade_cmds.extend(out.camera_fade_cmds);
+        all_training_cmds.extend(out.training_messages);
+    }
+
+    // Activate ONLY the ClaptrapIntro sub-sequence entry (NO manual op kicking of TriggerDialog_1 /
+    // SeqAct_CameraFade_2 / SeqAct_Interp_1!).
+    let intro_seqs = kismet_rc.borrow().find_subsequences_by_name("ClaptrapIntro");
+    assert!(!intro_seqs.is_empty(), "Glacial_P must index ClaptrapIntro sub-sequence");
+    for seq in &intro_seqs {
+        kismet_rc.borrow_mut().activate_subsequence(&mut world.vm, *seq, "");
+    }
+
+    // Advance 660 frames (11.0s) so cooked `TriggerDialog_1.InputLinks[0].ActivateDelay = 9.0s` fires naturally!
+    for _ in 0..660 {
+        world.tick(dt).expect("intro tick");
+        let out = take_frame_outputs(&world.vm);
+        all_dialogs.extend(out.dialogs);
+        all_fade_cmds.extend(out.camera_fade_cmds);
+        all_training_cmds.extend(out.training_messages);
+    }
+
+    let diag = kismet_rc.borrow().diagnostics().clone();
+    println!(
+        "=== GLACIAL CLAPTRAP INTRO UNBLOCKED ===\n\
+         stream_in_textures_execs={:?} is_pie_execs={:?} camera_fade_cmds={} dialogs={} training_cmds={} matinee_activations={}",
+        diag.op_class_counts.get("Engine.SeqAct_StreamInTextures"),
+        diag.op_class_counts.get("Engine.SeqCond_IsPIE"),
+        all_fade_cmds.len(),
+        all_dialogs.len(),
+        all_training_cmds.len(),
+        diag.matinee_activations,
+    );
+    for cmd in &all_fade_cmds {
+        println!(
+            "  fade_cmd: {} ({}) from={} to={} dur={}s color={:?}",
+            cmd.op_name,
+            cmd.op_class,
+            cmd.state.from_alpha,
+            cmd.state.to_alpha,
+            cmd.state.duration_sec,
+            cmd.state.color
+        );
+    }
+    for d in all_dialogs.iter().take(10) {
+        println!("  dialog: event='{}' short_id={:?} speaker={:?}", d.event_name, d.ak_event_id, d.speaker_hint);
+    }
+    println!("{}", diag.summary_text());
+
+    assert!(
+        !diag.unhandled_op_classes.contains_key("Engine.SeqAct_StreamInTextures"),
+        "Engine.SeqAct_StreamInTextures must NOT be unhandled"
+    );
+    assert!(
+        !diag.unhandled_op_classes.contains_key("Engine.SeqCond_IsPIE"),
+        "Engine.SeqCond_IsPIE must NOT be unhandled"
+    );
+    assert!(
+        !all_fade_cmds.is_empty(),
+        "ClaptrapIntro must emit SeqAct_CameraFade_2 without manual op kicking"
+    );
+    let has_5s_fade = all_fade_cmds
+        .iter()
+        .any(|c| (c.state.from_alpha - 1.0).abs() < 0.05 && c.state.to_alpha.abs() < 0.05 && (c.state.duration_sec - 5.0).abs() < 0.5);
+    assert!(
+        has_5s_fade,
+        "expected SeqAct_CameraFade_2 (1.0 -> 0.0 over 5.0s) in ClaptrapIntro, got {:?}",
+        all_fade_cmds
+    );
+    let has_claptrap_dialog = all_dialogs
+        .iter()
+        .any(|d| d.event_name.to_ascii_lowercase().contains("vo_ep2_pt1_01a_live_claptrap"));
+    assert!(
+        has_claptrap_dialog,
+        "expected TriggerDialog_1 (VO_Ep2_Pt1_01a_Live_Claptrap) in ClaptrapIntro, got {:?}",
+        all_dialogs
+    );
+    assert!(
+        diag.matinee_activations > 0,
+        "expected SeqAct_Interp_1 Matinee activation in ClaptrapIntro"
+    );
+}

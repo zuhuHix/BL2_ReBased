@@ -1145,6 +1145,46 @@ impl StaticMeshCollisionFlags {
     }
 }
 
+/// Strict upper bound on `AkAmbientSound` placements extracted per map (bounded memory/audio budget;
+/// **UNVERIFIED** host cap).
+pub const MAX_AMBIENT_SOUND_PLACEMENTS: usize = 4096;
+
+/// A cooked 3D ambient audio emitter extracted from `AkAudio.AkAmbientSound` exports (typically inside
+/// `*_Audio` streaming sublevels) for spatial 3D ambient loop playback (**UNVERIFIED** against live
+/// `Borderlands2.exe`).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct AmbientSoundPlacement {
+    /// Level index (into [`Scene::levels`]) and `AkAmbientSound` export index.
+    pub key: ExportKey,
+    /// Owning level package name (e.g. `"Glacial_Audio"`).
+    pub level: String,
+    /// Full export path inside its level package (e.g. `"TheWorld.PersistentLevel.AkAmbientSound_0"`).
+    pub path: String,
+    /// Export leaf actor name (e.g. `"AkAmbientSound_0"`).
+    pub name: String,
+    /// Full UE3 class path of the ambient sound actor.
+    pub class: String,
+    /// World-space emitter location in Unreal units (`[x, y, z]`, strictly finite).
+    pub location: [f32; 3],
+    /// Serialized actor pose in uu and rotator units (all float components strictly finite).
+    pub pose: ActorPose,
+    /// Resolved `PlayEvent` / `AkEvent` leaf name (e.g. `"Ak_Play_Env_Wind_Loop"`), when present.
+    pub play_event: Option<String>,
+    /// Full resolved `PlayEvent` / `AkEvent` object path, when present.
+    pub play_event_path: Option<String>,
+    /// Optional `StopEvent` leaf name, when present.
+    pub stop_event: Option<String>,
+    /// Optional attenuation / draw radius in uu (from actor, `DrawSphereComponent`, `AkComponent`, or
+    /// `AkEvent.MaxAttenuationRadius`), strictly finite and positive when present.
+    pub radius: Option<f32>,
+    /// Whether the emitter auto-plays on spawn (`bAutoPlay` / `bPlayOnSpawn`, defaults to `true` when untagged;
+    /// **UNVERIFIED**).
+    pub auto_play: bool,
+    /// Optional actor `Tag` name (when set and not `"None"`).
+    pub tag: Option<String>,
+}
+
 /// Category of a runtime-extracted named level anchor actor (`Scene::extract_named_actors`).
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1786,6 +1826,220 @@ impl Scene {
                                 || a.name.eq_ignore_ascii_case(rest))
                     })
         })
+    }
+
+    /// Extracts cooked `AkAudio.AkAmbientSound` 3D ambient audio emitter placements across all loaded levels
+    /// (including `*_Audio` streaming sublevels) in deterministic level + export order, bounded by
+    /// [`MAX_AMBIENT_SOUND_PLACEMENTS`]. Zero hardcoded coordinates (**UNVERIFIED** against live
+    /// `Borderlands2.exe`).
+    pub fn extract_ambient_sound_placements(&self, defs: &DefStore) -> Vec<AmbientSoundPlacement> {
+        self.extract_ambient_sound_placements_excluding(defs, &[])
+    }
+
+    /// [`Scene::extract_ambient_sound_placements`], skipping any level listed in `excluded_levels` (matched
+    /// ASCII case-insensitively).
+    pub fn extract_ambient_sound_placements_excluding(
+        &self,
+        defs: &DefStore,
+        excluded_levels: &[String],
+    ) -> Vec<AmbientSoundPlacement> {
+        let packages = defs.packages();
+        let active_levels: Vec<(u32, String, Arc<Package>)> = self
+            .levels
+            .iter()
+            .enumerate()
+            .filter(|(_, level)| {
+                !excluded_levels
+                    .iter()
+                    .any(|ex| ex.eq_ignore_ascii_case(&level.name))
+            })
+            .map(|(level_idx, level)| {
+                (
+                    u32::try_from(level_idx).unwrap_or(u32::MAX),
+                    level.name.clone(),
+                    packages.shared(level.package),
+                )
+            })
+            .collect();
+
+        let per_level = parallel_map(&active_levels, |(level_u32, level_name, pkg)| {
+            let mut local = Vec::new();
+            let count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
+            let mut class_cache = ClassPathCache::new(pkg);
+            let mut child_ak_comps: FixedHashMap<i32, i32> = FixedHashMap::default();
+            let mut child_spheres: FixedHashMap<i32, i32> = FixedHashMap::default();
+            let mut child_cylinders: FixedHashMap<i32, i32> = FixedHashMap::default();
+            let mut candidates: Vec<(i32, String)> = Vec::new();
+
+            for export in 1..=count {
+                let Ok(entry) = pkg.object(export) else { continue };
+                if entry.class == 0 {
+                    continue;
+                }
+                let Ok(cls) = class_cache.resolve(pkg, entry.class) else {
+                    continue;
+                };
+                let short = cls.rsplit('.').next().unwrap_or(cls);
+                if entry.outer > 0 {
+                    if short.eq_ignore_ascii_case("AkComponent")
+                        || short.eq_ignore_ascii_case("WillowAkComponent")
+                    {
+                        child_ak_comps.entry(entry.outer).or_insert(export);
+                    } else if short.eq_ignore_ascii_case("DrawSphereComponent")
+                        || short.eq_ignore_ascii_case("DrawSoundRadiusComponent")
+                    {
+                        child_spheres.entry(entry.outer).or_insert(export);
+                    } else if short.eq_ignore_ascii_case("CylinderComponent") {
+                        child_cylinders.entry(entry.outer).or_insert(export);
+                    }
+                }
+                if short.eq_ignore_ascii_case("AkAmbientSound")
+                    || short.eq_ignore_ascii_case("WillowAkAmbientSound")
+                {
+                    candidates.push((export, cls.to_string()));
+                }
+            }
+
+            let resolve_event_ref = |r: i32| -> Option<(String, String, Option<f32>)> {
+                if r == 0 {
+                    return None;
+                }
+                let ev_path = pkg.path_of(r).ok()?;
+                let leaf = ev_path.rsplit('.').next().unwrap_or(&ev_path).to_string();
+                if leaf.is_empty() || leaf.eq_ignore_ascii_case("None") {
+                    return None;
+                }
+                let ev_radius = if r > 0 {
+                    props::read_tagged(pkg, r, PropertyPrefix::Ordinary.bytes(), &NoArrayTypes)
+                        .ok()
+                        .and_then(|t| {
+                            ["MaxAttenuationRadius", "AttenuationRadius", "Radius"]
+                                .into_iter()
+                                .find_map(|p| io_prop_float(&t.entries, p))
+                                .filter(|v| v.is_finite() && *v > 0.0)
+                        })
+                } else {
+                    None
+                };
+                Some((leaf, ev_path, ev_radius))
+            };
+
+            let read_comp_radius = |comp_exp: i32| -> Option<f32> {
+                let tagged =
+                    props::read_tagged(pkg, comp_exp, PropertyPrefix::Component.bytes(), &NoArrayTypes).ok()?;
+                [
+                    "SphereRadius",
+                    "MaxAttenuationRadius",
+                    "AttenuationRadius",
+                    "Radius",
+                    "MaxRadius",
+                    "CollisionRadius",
+                ]
+                .into_iter()
+                .find_map(|p| io_prop_float(&tagged.entries, p))
+                .filter(|v| v.is_finite() && *v > 0.0)
+            };
+
+            for (export, class) in candidates {
+                let Ok(path) = pkg.path_of(export) else { continue };
+                if !path.starts_with(LEVEL_PREFIX) || is_default_object_path(&path) {
+                    continue;
+                }
+                let Some(entries) = read_placed_actor_tags(pkg, export) else {
+                    continue;
+                };
+                let Some(pose) = read_actor_pose_strict(&entries) else {
+                    continue;
+                };
+
+                // Optional child/referenced AkComponent for component-hosted PlayEvent / attenuation fields.
+                let ak_comp_exp = io_prop_object(&entries, "AkComponent")
+                    .filter(|&r| r > 0)
+                    .or_else(|| child_ak_comps.get(&export).copied());
+                let ak_comp_entries = ak_comp_exp.and_then(|c| {
+                    props::read_tagged(pkg, c, PropertyPrefix::Component.bytes(), &NoArrayTypes)
+                        .ok()
+                        .map(|t| t.entries)
+                });
+
+                let play_ref = ["PlayEvent", "AkEvent", "AmbientEvent", "SoundEvent"]
+                    .into_iter()
+                    .find_map(|p| io_prop_object(&entries, p))
+                    .or_else(|| {
+                        ak_comp_entries.as_deref().and_then(|ce| {
+                            ["PlayEvent", "AkEvent", "AmbientEvent", "SoundEvent"]
+                                .into_iter()
+                                .find_map(|p| io_prop_object(ce, p))
+                        })
+                    });
+                let (play_event, play_event_path, event_radius) = match play_ref.and_then(resolve_event_ref) {
+                    Some((leaf, full, r)) => (Some(leaf), Some(full), r),
+                    None => (None, None, None),
+                };
+
+                let stop_event = io_prop_object(&entries, "StopEvent")
+                    .or_else(|| ak_comp_entries.as_deref().and_then(|ce| io_prop_object(ce, "StopEvent")))
+                    .and_then(resolve_event_ref)
+                    .map(|(leaf, _, _)| leaf);
+
+                let actor_radius = ["Radius", "AttenuationRadius", "MaxAttenuationRadius", "MaxRadius", "SphereRadius"]
+                    .into_iter()
+                    .find_map(|p| io_prop_float(&entries, p))
+                    .filter(|v| v.is_finite() && *v > 0.0);
+
+                let comp_radius = ak_comp_entries
+                    .as_deref()
+                    .and_then(|ce| {
+                        ["MaxAttenuationRadius", "AttenuationRadius", "Radius", "MaxRadius", "SphereRadius"]
+                            .into_iter()
+                            .find_map(|p| io_prop_float(ce, p))
+                            .filter(|v| v.is_finite() && *v > 0.0)
+                    })
+                    .or_else(|| child_spheres.get(&export).copied().and_then(read_comp_radius))
+                    .or_else(|| child_cylinders.get(&export).copied().and_then(read_comp_radius));
+
+                let radius = actor_radius.or(comp_radius).or(event_radius);
+                let auto_play = io_prop_bool(&entries, "bAutoPlay")
+                    .or_else(|| io_prop_bool(&entries, "bPlayOnSpawn"))
+                    .or_else(|| ak_comp_entries.as_deref().and_then(|ce| io_prop_bool(ce, "bAutoPlay")))
+                    .unwrap_or(true);
+                let tag = io_prop_name_or_str(&entries, "Tag")
+                    .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("None"))
+                    .map(str::to_string);
+                let name = path.rsplit('.').next().unwrap_or(&path).to_string();
+
+                local.push(AmbientSoundPlacement {
+                    key: ExportKey {
+                        level: *level_u32,
+                        export,
+                    },
+                    level: level_name.clone(),
+                    path,
+                    name,
+                    class,
+                    location: pose.location,
+                    pose,
+                    play_event,
+                    play_event_path,
+                    stop_event,
+                    radius,
+                    auto_play,
+                    tag,
+                });
+            }
+            local
+        });
+
+        let mut out = Vec::new();
+        for batch in per_level {
+            for item in batch {
+                if out.len() >= MAX_AMBIENT_SOUND_PLACEMENTS {
+                    return out;
+                }
+                out.push(item);
+            }
+        }
+        out
     }
 
     /// Extracts cooked `Engine.DecalActor` + `Engine.DecalComponent` placements across all loaded
@@ -12284,5 +12538,155 @@ mod disk_cache_tests {
             defs_warm_fresh.packages().loaded_count(),
         );
         eprintln!("================================================================================");
+    }
+
+    #[test]
+    fn synthetic_extract_ambient_sound_placements_decodes_location_event_and_radius() {
+        let scratch = std::env::temp_dir().join(format!("ow-assets-ambient-sound-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        let core_bytes = {
+            let mut d = ow_package::testkit::reflect::Declarations::new(&["Float", "Int"]);
+            let obj = d.cls("Object", 0);
+            d.default_object(obj, "Object");
+            d.build()
+        };
+        let audio_level_bytes = {
+            let mut p = ow_package::testkit::PackageBuilder::new_empty();
+            p.names(["None"]);
+            let engine = p.add_import("Core", "Package", 0, "Engine");
+            let ak_pkg = p.add_import("Core", "Package", 0, "AkAudio");
+            let cls_world = p.add_import("Core", "Class", engine, "World");
+            let cls_level = p.add_import("Core", "Class", engine, "Level");
+            let cls_ak_amb = p.add_import("Core", "Class", ak_pkg, "AkAmbientSound");
+            let cls_ak_ev = p.add_import("Core", "Class", ak_pkg, "AkEvent");
+            let cls_draw_sphere = p.add_import("Core", "Class", engine, "DrawSphereComponent");
+
+            let world = p.add_export(cls_world, "TheWorld", vec![0u8; 4]);
+            let mut lvl = ow_package::testkit::Export::new(cls_level, "PersistentLevel", vec![0u8; 4]);
+            lvl.outer = world;
+            let level = p.add_export_with(lvl);
+
+            let mut ev_body = vec![0u8; 4];
+            ev_body.extend(p.float_tag("MaxAttenuationRadius", 1800.0));
+            ev_body.extend(p.none());
+            let ak_ev = p.add_export(cls_ak_ev, "Ak_Play_Env_Glacial_Wind", ev_body);
+
+            let loc_bytes: Vec<u8> = [120.0f32, -450.0, 88.5]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            let mut a1_body = vec![0u8; 26];
+            a1_body.extend(p.struct_tag("Location", "Vector", &loc_bytes));
+            a1_body.extend(p.object_tag("PlayEvent", ak_ev));
+            a1_body.extend(p.float_tag("Radius", 2400.0));
+            a1_body.extend(p.bool_tag("bAutoPlay", true));
+            a1_body.extend(p.none());
+            let mut a1 = ow_package::testkit::Export::new(cls_ak_amb, "AkAmbientSound_0", a1_body);
+            a1.outer = level;
+            let a1_idx = p.add_export_with(a1);
+
+            let mut a2_body = vec![0u8; 26];
+            a2_body.extend(p.struct_tag("Location", "Vector", &loc_bytes));
+            a2_body.extend(p.object_tag("PlayEvent", ak_ev));
+            a2_body.extend(p.bool_tag("bAutoPlay", false));
+            a2_body.extend(p.none());
+            let mut a2 = ow_package::testkit::Export::new(cls_ak_amb, "AkAmbientSound_1", a2_body);
+            a2.outer = level;
+            let a2_idx = p.add_export_with(a2);
+
+            let mut sph_body = vec![0u8; 8];
+            sph_body.extend(p.float_tag("SphereRadius", 1500.0));
+            sph_body.extend(p.none());
+            let mut sph = ow_package::testkit::Export::new(cls_draw_sphere, "DrawSphereComponent_0", sph_body);
+            sph.outer = a2_idx;
+            let _ = p.add_export_with(sph);
+            let _ = a1_idx;
+            p.build()
+        };
+
+        let files: [(&str, &[u8]); 2] = [("Core.upk", &core_bytes), ("Synth_Audio.upk", &audio_level_bytes)];
+        let mut defs = ow_defs::DefStore::from_synthetic(
+            &scratch,
+            &files,
+            ow_defs::identity::IdentityPolicy::FirstInScanOrder,
+            ow_core::ParityMode::Off,
+        )
+        .expect("synthetic DefStore");
+        let audio_pkg = defs
+            .code_mut()
+            .1
+            .load(&ow_core::PackageName::parse("Synth_Audio").unwrap())
+            .unwrap();
+        let mut scene = Scene::empty("Synth_P", SceneAssets::new(&scratch));
+        scene.levels.push(SceneLevel {
+            name: "Synth_Audio".into(),
+            package: audio_pkg,
+        });
+
+        let emitters = scene.extract_ambient_sound_placements(&defs);
+        assert_eq!(emitters.len(), 2);
+        assert_eq!(emitters[0].name, "AkAmbientSound_0");
+        assert_eq!(emitters[0].location, [120.0, -450.0, 88.5]);
+        assert_eq!(emitters[0].play_event.as_deref(), Some("Ak_Play_Env_Glacial_Wind"));
+        assert_eq!(emitters[0].radius, Some(2400.0));
+        assert!(emitters[0].auto_play);
+
+        assert_eq!(emitters[1].name, "AkAmbientSound_1");
+        assert_eq!(emitters[1].play_event.as_deref(), Some("Ak_Play_Env_Glacial_Wind"));
+        assert_eq!(emitters[1].radius, Some(1500.0));
+        assert!(!emitters[1].auto_play);
+
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    #[ignore = "requires local installed Borderlands 2 Glacial_Audio.upk"]
+    fn real_install_glacial_audio_ak_ambient_sound_extraction() {
+        let root = std::env::var_os("OW_GAME_DIR")
+            .or_else(|| std::env::var_os("OPENWILLOW_BL2"))
+            .or_else(|| std::env::var_os("OW_BL2_ROOT"))
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2"));
+        let cooked = ow_core::install::cooked_or_join(&root).expect("BL2 CookedPCConsole");
+        let assets = SceneAssets::new(&cooked);
+        let packages = ow_package::store::PackageStore::open(cooked).expect("open PackageStore");
+        let mut defs = ow_defs::DefStore::new(
+            packages,
+            ow_defs::identity::IdentityPolicy::FirstInScanOrder,
+            ow_core::ParityMode::Off,
+        );
+        let audio_pkg = defs
+            .code_mut()
+            .1
+            .load(&ow_core::PackageName::parse("Glacial_Audio").unwrap())
+            .expect("load Glacial_Audio.upk");
+        let mut scene = Scene::empty("Glacial_P", assets);
+        scene.levels.push(SceneLevel {
+            name: "Glacial_Audio".into(),
+            package: audio_pkg,
+        });
+        let emitters = scene.extract_ambient_sound_placements(&defs);
+        let with_event = emitters.iter().filter(|e| e.play_event.is_some()).count();
+        let with_radius = emitters.iter().filter(|e| e.radius.is_some()).count();
+        println!(
+            "Glacial_Audio AkAmbientSound extraction: total={} with_play_event={} with_radius={}",
+            emitters.len(),
+            with_event,
+            with_radius
+        );
+        for e in emitters.iter().take(10) {
+            println!(
+                "  {} loc={:?} play_event={:?} radius={:?} auto_play={}",
+                e.name, e.location, e.play_event, e.radius, e.auto_play
+            );
+        }
+        assert!(
+            !emitters.is_empty(),
+            "expected >= 1 AkAmbientSound emitter in Glacial_Audio.upk"
+        );
+        assert!(
+            with_event > 0,
+            "expected >= 1 AkAmbientSound emitter with resolved PlayEvent in Glacial_Audio.upk"
+        );
     }
 }

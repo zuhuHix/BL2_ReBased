@@ -215,6 +215,10 @@ pub struct Mover {
     pub view: Rotator,
     /// The floor's normal while walking.
     pub floor_normal: V3,
+    /// The [`Brush::source`](super::collide::Brush::source) tag of the brush currently supporting the pawn while
+    /// [`Physics::Walking`], or `None` when airborne (`Physics::Falling`) or when the floor hit carried no brush
+    /// index. Enables per-surface footstep and decal classification in `PlayWorld` without guessing (`UNVERIFIED`).
+    pub ground_source: Option<u32>,
     /// Pre-landing downward impact speed in uu/s recorded on the exact airborne-to-grounded landing tick when
     /// `(-prev_vel_z) > LANDING_IMPACT_MIN_SPEED_UU_S`, reset to `0.0` at the start of every step. Drives
     /// camera landing dip and heavy footstep thud SFX with zero fall damage (verified BL2 design rule;
@@ -250,6 +254,7 @@ impl Mover {
             physics: Physics::Falling,
             view,
             floor_normal: [0.0, 0.0, 1.0],
+            ground_source: None,
             landing_impact_speed_uu_s: 0.0,
             crouched: false,
             crouch_requested: false,
@@ -257,6 +262,12 @@ impl Mover {
             old_location_z: None,
             steep_slope_normal: None,
         }
+    }
+
+    /// Returns the [`Brush::source`](super::collide::Brush::source) of the grounded floor brush while walking,
+    /// or `None` while airborne (`UNVERIFIED`).
+    pub fn ground_source(&self) -> Option<u32> {
+        (self.physics == Physics::Walking).then_some(self.ground_source).flatten()
     }
 
     /// Pre-landing downward impact speed in uu/s from the most recent step (`> LANDING_IMPACT_MIN_SPEED_UU_S`
@@ -512,6 +523,7 @@ impl Mover {
                 // Section 13: walking, Z velocity becomes JumpZ and physics falling.
                 self.velocity[2] = self.params.jump_z;
                 self.physics = Physics::Falling;
+                self.ground_source = None;
                 self.steep_slope_normal = None;
                 events.left_ground = true;
             }
@@ -681,14 +693,22 @@ impl Mover {
         let p = self.params;
         let shape = self.active_shape();
         let start = self.location;
-        if let Some((pos, floor_n, climb)) =
+        if let Some((pos, floor_n, floor_src, climb)) =
             Self::try_step_up_height(world, &shape, p, start, across, p.max_step_height, events)
         {
             self.location = pos;
             self.floor_normal = floor_n;
+            self.ground_source = floor_src;
             return Some(climb);
         }
         None
+    }
+
+    fn hit_source(world: &CollisionWorld, hit: &Hit) -> Option<u32> {
+        hit.brush
+            .and_then(|idx| usize::try_from(idx).ok())
+            .and_then(|idx| world.brushes().get(idx))
+            .map(|b| b.source)
     }
 
     fn try_step_up_height(
@@ -699,7 +719,7 @@ impl Mover {
         across: V3,
         step_height: f64,
         events: &mut TickEvents,
-    ) -> Option<(V3, V3, f64)> {
+    ) -> Option<(V3, V3, Option<u32>, f64)> {
         let mut up = world.trace(shape, start, add(start, [0.0, 0.0, step_height]));
         events.start_solid |= up.start_solid;
         let mut lifted = up.end[2] - start[2];
@@ -791,9 +811,9 @@ impl Mover {
             if world.trace(shape, stepped_pos, stepped_pos).start_solid {
                 return None;
             }
-            return Some((stepped_pos, probe_down.normal, target_z - start[2]));
+            return Some((stepped_pos, probe_down.normal, Self::hit_source(world, &probe_down), target_z - start[2]));
         }
-        Some((down.end, down.normal, down.end[2] - start[2]))
+        Some((down.end, down.normal, Self::hit_source(world, &down), down.end[2] - start[2]))
     }
 
     /// After a walking move: down by up to `MaxStepHeight` onto a walkable floor, else falling (stand-in).
@@ -806,10 +826,12 @@ impl Mover {
         if down.blocked() && down.normal[2] >= p.walkable_floor_z {
             self.location = down.end;
             self.floor_normal = down.normal;
+            self.ground_source = Self::hit_source(world, &down);
             self.velocity[2] = 0.0;
             self.steep_slope_normal = None;
         } else {
             self.physics = Physics::Falling;
+            self.ground_source = None;
             self.velocity[2] = 0.0;
             self.steep_slope_normal = (down.blocked()
                 && !down.start_solid
@@ -936,6 +958,7 @@ impl Mover {
                 }
                 self.physics = Physics::Walking;
                 self.floor_normal = hit.normal;
+                self.ground_source = Self::hit_source(world, &hit);
                 self.steep_slope_normal = None;
                 self.velocity[2] = 0.0;
                 return true;
@@ -1773,5 +1796,62 @@ mod p3_movement_tests {
             max_z < STAND_REST + 340.0,
             "jumping into steep cliff must not skyrim-climb above normal jump apex, max_z={max_z:?}"
         );
+    }
+
+    #[test]
+    fn mover_tracks_grounded_floor_brush_source_and_clears_when_airborne() {
+        let make_slab = |lo: V3, hi: V3, source: u32| -> Brush {
+            let pts = [
+                [lo[0], lo[1], lo[2]],
+                [hi[0], lo[1], lo[2]],
+                [lo[0], hi[1], lo[2]],
+                [hi[0], hi[1], lo[2]],
+                [lo[0], lo[1], hi[2]],
+                [hi[0], lo[1], hi[2]],
+                [lo[0], hi[1], hi[2]],
+                [hi[0], hi[1], hi[2]],
+            ];
+            Brush::from_hull(&pts, &[], source).unwrap()
+        };
+        let snow_slab = make_slab([-500.0, -500.0, -40.0], [100.0, 500.0, 0.0], 101);
+        let metal_slab = make_slab([100.0, -500.0, -40.0], [1500.0, 500.0, 0.0], 202);
+        let world = CollisionWorld::new(vec![snow_slab, metal_slab]);
+
+        let mut m = Mover::spawn(MovementParams::maya(), [0.0, 0.0, 200.0], Rotator::default());
+        assert_eq!(m.ground_source(), None, "airborne at spawn");
+
+        // Settle onto snow slab (source = 101).
+        let idle = MoveInput::new(0.0, 0.0, false, 0, 0);
+        for _ in 0..120 {
+            m.tick(&world, &idle, DT);
+            if m.physics == Physics::Walking {
+                break;
+            }
+        }
+        assert_eq!(m.physics, Physics::Walking);
+        assert_eq!(m.ground_source(), Some(101));
+
+        // Walk forward onto metal slab (source = 202).
+        let walk_fwd = MoveInput::new(1.0, 0.0, false, 0, 0);
+        for _ in 0..90 {
+            m.tick(&world, &walk_fwd, DT);
+        }
+        assert_eq!(m.physics, Physics::Walking);
+        assert!(m.location[0] > 160.0, "expected pawn on second slab, x={:?}", m.location[0]);
+        assert_eq!(m.ground_source(), Some(202));
+
+        // Jump: immediately clears ground_source while airborne, then restores on landing.
+        let jump = MoveInput::new(0.0, 0.0, true, 0, 0);
+        m.tick(&world, &jump, DT);
+        assert_eq!(m.physics, Physics::Falling);
+        assert_eq!(m.ground_source(), None);
+        for _ in 0..180 {
+            m.tick(&world, &idle, DT);
+            if m.physics == Physics::Walking {
+                break;
+            }
+        }
+        assert_eq!(m.physics, Physics::Walking);
+        assert_eq!(m.ground_source(), Some(202));
     }
 }

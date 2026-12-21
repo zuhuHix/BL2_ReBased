@@ -20,7 +20,8 @@
 
 use crate::bsp::{self, BspBatchOptions, ModelPrefixPolicy};
 use crate::collision::{
-    BodyCollision, COLLISION_ARRAYS, ConvexHull, MAX_BODY_HULLS, MAX_HULL_VERTICES, read_body_setup,
+    BodyCollision, COLLISION_ARRAYS, ConvexHull, decode_aggregate_all_shapes, read_body_setup,
+    read_body_setup_all_shapes, transform_brush,
 };
 use ow_core::{DetMap, NotYet};
 use ow_defs::DefStore;
@@ -32,7 +33,7 @@ use ow_package::package::Package;
 use ow_package::props::{self, NoArrayTypes, PropEntry, PropValue};
 use ow_package::schema::SchemaTyper;
 
-use super::collide::{Brush, CollisionWorld};
+use super::collide::{Brush, CollisionWorld, Hit, Shape};
 use super::geom::{V3, is_finite};
 use crate::placement::{Affine, Placement as FramePlacement, Ue3Matrix, component_to_world};
 use crate::scene::{ExportKey, MeshStatus, Pose, Scene, StaticMeshCollisionFlags};
@@ -149,6 +150,11 @@ pub struct CollisionCensus {
     pub blocking_volumes: usize,
     pub blocking_volume_brushes: usize,
     pub blocking_volumes_skipped: usize,
+    /// Dynamic blocking volumes (`DynamicBlockingVolume` / `WillowDynamicBlockingVolume`) ingested with toggleable
+    /// source IDs for live Kismet / `PlayWorld` toggling (`UNVERIFIED`).
+    pub dynamic_blocking_volumes: usize,
+    /// Refused `RB_BodySetup` placements rescued via `append_mesh_per_poly` when `per_poly_fallback` is enabled.
+    pub refused_bodies_rescued_per_poly: usize,
     /// Brushes by the level their placement/model/terrain/volume belongs to.
     pub brushes_by_level: DetMap<String, usize>,
     /// Hulls or triangles that did not become a brush, by reason.
@@ -165,8 +171,19 @@ pub struct LevelCollision {
     pub census: CollisionCensus,
     /// Mapping from placement [`ExportKey`] to the [`Brush::source`] tag assigned to its brushes in [`Self::world`].
     pub placement_sources: DetMap<ExportKey, u32>,
-    /// Human-readable labels for non-placement collision sources (BSP and terrain), keyed by [`Brush::source`].
+    /// Human-readable labels for non-placement collision sources (BSP, terrain, blocking volumes), keyed by
+    /// [`Brush::source`].
     pub extra_source_labels: DetMap<u32, String>,
+    /// Mapping from cooked `DynamicBlockingVolume` actor path (`TheWorld.PersistentLevel.<Actor>`) to its
+    /// [`Brush::source`] tag so `KismetRuntime` / `PlayWorld` can toggle it dynamically (`UNVERIFIED`).
+    pub dynamic_blocking_volume_sources: DetMap<String, u32>,
+    /// Active per-source rigid/affine delta transforms (moving doors, Matinee `InterpActor`s; `UNVERIFIED`).
+    source_transforms: DetMap<u32, Affine>,
+    /// Lazily captured rest-pose brushes for each source that has been transformed via [`Self::set_source_transform`].
+    source_rest_brushes: DetMap<u32, Vec<Brush>>,
+    /// Compact BVH holding ONLY the brushes of currently-transformed sources (the rest-pose copies in `self.world`
+    /// are disabled via `set_source_enabled(source, false)` so moving doors never rebuild the static map BVH).
+    dynamic_world: Option<CollisionWorld>,
 }
 
 impl LevelCollision {
@@ -178,6 +195,10 @@ impl LevelCollision {
             census: CollisionCensus::default(),
             placement_sources,
             extra_source_labels: DetMap::new(),
+            dynamic_blocking_volume_sources: DetMap::new(),
+            source_transforms: DetMap::new(),
+            source_rest_brushes: DetMap::new(),
+            dynamic_world: None,
         }
     }
 
@@ -186,8 +207,185 @@ impl LevelCollision {
         self.placement_sources.get(key).copied()
     }
 
+    /// Looks up the [`Brush::source`] assigned to a `DynamicBlockingVolume` by full path, leaf actor name, or
+    /// `"<Level>:<Path>"` (ASCII case-insensitive).
+    pub fn dynamic_blocking_volume_source(&self, actor_path: &str) -> Option<u32> {
+        let needle = actor_path.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        if let Some(&src) = self.dynamic_blocking_volume_sources.get(needle) {
+            return Some(src);
+        }
+        let stripped = needle.rsplit_once(':').map_or(needle, |(_, rest)| rest);
+        let leaf = stripped.rsplit('.').next().unwrap_or(stripped);
+        for (path, &src) in &self.dynamic_blocking_volume_sources {
+            if path.eq_ignore_ascii_case(stripped) {
+                return Some(src);
+            }
+            let p_leaf = path.rsplit('.').next().unwrap_or(path.as_str());
+            if p_leaf.eq_ignore_ascii_case(leaf) {
+                return Some(src);
+            }
+        }
+        None
+    }
+
+    /// Enables or disables collision for the `DynamicBlockingVolume` matching `actor_path`. Returns `true` when a
+    /// matching dynamic volume was found.
+    pub fn set_dynamic_blocking_volume_enabled(&self, actor_path: &str, enabled: bool) -> bool {
+        let Some(source) = self.dynamic_blocking_volume_source(actor_path) else {
+            return false;
+        };
+        self.world.set_source_enabled(source, enabled);
+        true
+    }
+
+    /// Applies a rigid/affine delta transform (`p' = p * transform.rows + transform.translation`) to all brushes
+    /// tagged with `source`, disabling their rest-pose copies in `self.world` and rebuilding only the compact
+    /// `dynamic_world` BVH for transformed sources.
+    ///
+    /// Returns `true` when `source` had at least one brush and every transformed brush stayed finite and within
+    /// bounds; returns `false` (leaving previous state intact) when `source` has no brushes or `transform` is
+    /// invalid/singular.
+    pub fn set_source_transform(&mut self, source: u32, transform: Affine) -> bool {
+        if !self.source_rest_brushes.contains_key(&source) {
+            let mut rest = Vec::new();
+            for (idx, packed) in self.world.brushes().iter().enumerate() {
+                if packed.source == source
+                    && let Some(planes) = self.world.brush_planes(idx)
+                {
+                    rest.push(Brush {
+                        planes: planes.to_vec(),
+                        lo: packed.lo,
+                        hi: packed.hi,
+                        source: packed.source,
+                    });
+                }
+            }
+            if rest.is_empty() {
+                return false;
+            }
+            self.source_rest_brushes.insert(source, rest);
+        }
+        let Some(rest) = self.source_rest_brushes.get(&source) else {
+            return false;
+        };
+        // Validate every brush transforms cleanly before mutating state.
+        if rest.iter().any(|b| transform_brush(b, &transform).is_none()) {
+            return false;
+        }
+        self.source_transforms.insert(source, transform);
+        self.world.set_source_enabled(source, false);
+        self.rebuild_dynamic_world();
+        true
+    }
+
+    /// Clears any active rigid transform for `source`, re-enabling its rest-pose brushes in `self.world`.
+    /// Returns `true` if `source` previously had an active transform.
+    pub fn clear_source_transform(&mut self, source: u32) -> bool {
+        let removed = self.source_transforms.remove(&source).is_some();
+        if removed {
+            self.world.set_source_enabled(source, true);
+            self.rebuild_dynamic_world();
+        }
+        removed
+    }
+
+    /// Returns the active rigid/affine transform for `source`, if any.
+    pub fn source_transform(&self, source: u32) -> Option<Affine> {
+        self.source_transforms.get(&source).copied()
+    }
+
+    /// Sweeps `shape` from `start` to `end` against both static `self.world` and any currently-transformed dynamic
+    /// sources, merging nearest-hit and `start_solid` semantics identically to a single unified [`CollisionWorld`].
+    pub fn trace(&self, shape: &Shape, start: V3, end: V3) -> Hit {
+        let static_hit = self.world.trace(shape, start, end);
+        let Some(dyn_world) = &self.dynamic_world else {
+            return static_hit;
+        };
+        let dyn_hit = dyn_world.trace(shape, start, end);
+        let start_solid = static_hit.start_solid || dyn_hit.start_solid;
+        if dyn_hit.blocked() && (!static_hit.blocked() || dyn_hit.fraction < static_hit.fraction) {
+            Hit {
+                fraction: dyn_hit.fraction,
+                end: dyn_hit.end,
+                normal: dyn_hit.normal,
+                brush: dyn_hit.brush,
+                start_solid,
+            }
+        } else {
+            Hit {
+                fraction: static_hit.fraction,
+                end: static_hit.end,
+                normal: static_hit.normal,
+                brush: static_hit.brush,
+                start_solid,
+            }
+        }
+    }
+
+    /// Materializes a standalone [`CollisionWorld`] with all currently active `source_transforms` baked directly
+    /// into their brushes (preserving disabled flags for non-transformed disabled sources), useful when passing a
+    /// single `&CollisionWorld` into `Mover::tick`.
+    pub fn with_applied_source_transforms(&self) -> CollisionWorld {
+        if self.source_transforms.is_empty() {
+            return self.world.clone();
+        }
+        let mut brushes = Vec::with_capacity(self.world.brushes().len());
+        let mut disabled_to_preserve = Vec::new();
+        for (idx, packed) in self.world.brushes().iter().enumerate() {
+            let Some(planes) = self.world.brush_planes(idx) else {
+                continue;
+            };
+            let rest = Brush {
+                planes: planes.to_vec(),
+                lo: packed.lo,
+                hi: packed.hi,
+                source: packed.source,
+            };
+            if let Some(xform) = self.source_transforms.get(&packed.source) {
+                if let Some(moved) = transform_brush(&rest, xform) {
+                    brushes.push(moved);
+                }
+            } else {
+                if !self.world.is_source_enabled(packed.source) {
+                    disabled_to_preserve.push(packed.source);
+                }
+                brushes.push(rest);
+            }
+        }
+        let out = CollisionWorld::new(brushes);
+        for src in disabled_to_preserve {
+            out.set_source_enabled(src, false);
+        }
+        out
+    }
+
+    fn rebuild_dynamic_world(&mut self) {
+        if self.source_transforms.is_empty() {
+            self.dynamic_world = None;
+            return;
+        }
+        let mut dyn_brushes = Vec::new();
+        for (&source, xform) in &self.source_transforms {
+            if let Some(rest_list) = self.source_rest_brushes.get(&source) {
+                for brush in rest_list {
+                    if let Some(moved) = transform_brush(brush, xform) {
+                        dyn_brushes.push(moved);
+                    }
+                }
+            }
+        }
+        self.dynamic_world = if dyn_brushes.is_empty() {
+            None
+        } else {
+            Some(CollisionWorld::new(dyn_brushes))
+        };
+    }
+
     /// Builds the dense label table indexed by [`Brush::source`] for shot/impact logs: placement ordinals first,
-    /// followed by any BSP and terrain sources recorded in [`Self::extra_source_labels`].
+    /// followed by any BSP, terrain, and blocking-volume sources recorded in [`Self::extra_source_labels`].
     pub fn source_labels(&self, scene: &Scene) -> Vec<String> {
         let mut labels: Vec<String> = scene
             .placements
@@ -237,6 +435,8 @@ pub fn build_with_options(
     let mut brushes = Vec::new();
     let mut placement_sources: DetMap<ExportKey, u32> = DetMap::new();
     let mut extra_source_labels: DetMap<u32, String> = DetMap::new();
+    let mut dynamic_blocking_volume_sources: DetMap<String, u32> = DetMap::new();
+    let mut initially_disabled_sources: Vec<u32> = Vec::new();
 
     for (placement_idx, (key, placement)) in scene.placements.iter().enumerate() {
         census.placements = census.placements.saturating_add(1);
@@ -279,7 +479,7 @@ pub fn build_with_options(
         }
         census.blocking = census.blocking.saturating_add(1);
         if !bodies.contains_key(placement.mesh.as_str()) {
-            let state = body_of(scene, defs, &placement.mesh);
+            let state = body_of(scene, defs, &placement.mesh, options.per_poly_fallback);
             match &state {
                 BodyState::Decoded(b) => {
                     census.meshes_with_body = census.meshes_with_body.saturating_add(1);
@@ -309,6 +509,7 @@ pub fn build_with_options(
         };
         let requires_complex =
             collision_flags.is_some_and(StaticMeshCollisionFlags::requires_per_poly_collision);
+        let mut rescued_refused_body = false;
         let mut fallback_needed = match bodies.get(placement.mesh.as_str()) {
             Some(BodyState::Decoded(b)) if !b.hulls.is_empty() => false,
             Some(BodyState::Decoded(_)) => {
@@ -321,7 +522,8 @@ pub fn build_with_options(
             }
             Some(BodyState::Refused(_)) => {
                 census.body_refused = census.body_refused.saturating_add(1);
-                if requires_complex {
+                if options.per_poly_fallback {
+                    rescued_refused_body = true;
                     true
                 } else {
                     continue;
@@ -361,6 +563,10 @@ pub fn build_with_options(
                 census.placed_per_poly = census.placed_per_poly.saturating_add(1);
                 if requires_complex {
                     census.placed_complex_mesh = census.placed_complex_mesh.saturating_add(1);
+                }
+                if rescued_refused_body {
+                    census.refused_bodies_rescued_per_poly =
+                        census.refused_bodies_rescued_per_poly.saturating_add(1);
                 }
                 placement_sources.insert(*key, source);
             }
@@ -433,6 +639,8 @@ pub fn build_with_options(
             &mut next_extra_source,
             &mut brushes,
             &mut extra_source_labels,
+            &mut dynamic_blocking_volume_sources,
+            &mut initially_disabled_sources,
             &mut census,
         );
     }
@@ -467,11 +675,19 @@ pub fn build_with_options(
             NotYet::not_read("per-polygon (kDOP) static mesh collision", RECORD),
         ));
     }
+    let world = CollisionWorld::new(brushes);
+    for src in initially_disabled_sources {
+        world.set_source_enabled(src, false);
+    }
     LevelCollision {
-        world: CollisionWorld::new(brushes),
+        world,
         census,
         placement_sources,
         extra_source_labels,
+        dynamic_blocking_volume_sources,
+        source_transforms: DetMap::new(),
+        source_rest_brushes: DetMap::new(),
+        dynamic_world: None,
     }
 }
 
@@ -781,13 +997,18 @@ const PERSISTENT_LEVEL_PREFIX: &str = "TheWorld.PersistentLevel.";
 
 /// True when `class_path` is a static cooked UE3 blocking volume (`Engine.BlockingVolume` or
 /// `WillowGame.WillowBlockingVolume`).
-///
-/// Explicitly excludes Kismet-toggled `DynamicBlockingVolume` (must not seal walkable doors/gates without
-/// live Kismet state), AI-only `PathBlockingVolume`, `VehicleBlockingVolume`, and trigger/physics volumes.
 fn is_static_blocking_volume_class(class_path: &str) -> bool {
     let short = class_path.rsplit_once('.').map_or(class_path, |(_, tail)| tail);
     short.eq_ignore_ascii_case("BlockingVolume")
         || short.eq_ignore_ascii_case("WillowBlockingVolume")
+}
+
+/// True when `class_path` is a Kismet-toggleable cooked UE3 dynamic blocking volume
+/// (`Engine.DynamicBlockingVolume` or `WillowGame.WillowDynamicBlockingVolume`).
+fn is_dynamic_blocking_volume_class(class_path: &str) -> bool {
+    let short = class_path.rsplit_once('.').map_or(class_path, |(_, tail)| tail);
+    short.eq_ignore_ascii_case("DynamicBlockingVolume")
+        || short.eq_ignore_ascii_case("WillowDynamicBlockingVolume")
 }
 
 /// True when an `Engine.Actor.ECollisionType` byte value blocks non-zero-extent pawn sweeps
@@ -976,206 +1197,13 @@ fn validate_volume_component_transform(entries: &[PropEntry]) -> Result<(), Stri
     Ok(())
 }
 
-/// Validates that `vertices` contains 4..=MAX_HULL_VERTICES non-coplanar points (same rule as `collision.rs`).
-fn volume_hull_check(vertices: &[V3]) -> Result<(), String> {
-    if !(4..=MAX_HULL_VERTICES).contains(&vertices.len()) {
-        return Err("invalid blocking volume convex vertex count".into());
-    }
-    let base = vertices[0];
-    let edges: Vec<V3> = vertices[1..]
-        .iter()
-        .map(|v| [v[0] - base[0], v[1] - base[1], v[2] - base[2]])
-        .collect();
-    let dot = |a: V3, b: V3| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-    let Some(edge) = edges.iter().copied().find(|e| dot(*e, *e) > 1e-12) else {
-        return Err("degenerate blocking volume hull".into());
-    };
-    for e in &edges {
-        let n = [
-            edge[1] * e[2] - edge[2] * e[1],
-            edge[2] * e[0] - edge[0] * e[2],
-            edge[0] * e[1] - edge[1] * e[0],
-        ];
-        let squared = dot(n, n);
-        if squared > 1e-16 {
-            if edges.iter().any(|x| {
-                let d = dot(n, *x);
-                d * d > 1e-10 * squared
-            }) {
-                return Ok(());
-            }
-            return Err("degenerate blocking volume hull".into());
-        }
-    }
-    Err("degenerate blocking volume hull".into())
-}
-
-fn volume_shape_flags(entries: &[PropEntry]) -> Result<(), String> {
-    for name in ["bNoRBCollision", "bPerPolyShape"] {
-        match volume_unique_field(entries, name)? {
-            None | Some(PropValue::Bool(false)) => {}
-            Some(PropValue::Bool(true)) => return Err("unsupported blocking volume shape flags".into()),
-            Some(_) => return Err(format!("{name} is not a bool")),
-        }
-    }
-    Ok(())
-}
-
-fn decode_volume_convex_elem(value: &PropValue) -> Result<ConvexHull, String> {
-    let entries = volume_struct_fields(value, "KConvexElem")?;
-    volume_shape_flags(entries)?;
-    let mut vertices = Vec::new();
-    match volume_unique_field(entries, "VertexData")? {
-        None => {}
-        Some(PropValue::Array(items)) => {
-            for v in items {
-                vertices.push(volume_point(v, "VertexData")?);
-            }
-        }
-        Some(_) => return Err("VertexData is not a vector array".into()),
-    }
-    let mut indices = Vec::new();
-    match volume_unique_field(entries, "FaceTriData")? {
-        None => {}
-        Some(PropValue::Array(items)) => {
-            for item in items {
-                match item {
-                    PropValue::Int(n) => indices.push(*n),
-                    _ => return Err("invalid blocking volume triangle indices".into()),
-                }
-            }
-        }
-        Some(_) => return Err("invalid blocking volume triangle indices".into()),
-    }
-    let count = vertices.len();
-    if indices.len() % 3 != 0
-        || indices
-            .iter()
-            .any(|&i| usize::try_from(i).map_or(true, |u| u >= count))
-    {
-        return Err("invalid blocking volume triangle indices".into());
-    }
-    if let Some(bounds) = volume_unique_field(entries, "ElemBox")? {
-        let b = volume_struct_fields(bounds, "ElemBox")?;
-        let lo = volume_point(
-            volume_unique_field(b, "Min")?.ok_or_else(|| "ElemBox.Min missing".to_string())?,
-            "ElemBox.Min",
-        )?;
-        let hi = volume_point(
-            volume_unique_field(b, "Max")?.ok_or_else(|| "ElemBox.Max missing".to_string())?,
-            "ElemBox.Max",
-        )?;
-        let valid = matches!(volume_unique_field(b, "IsValid")?, Some(PropValue::Byte(1)));
-        if !valid || (0..3).any(|i| lo[i] > hi[i]) {
-            return Err("invalid blocking volume ElemBox bounds".into());
-        }
-        if vertices
-            .iter()
-            .any(|v| (0..3).any(|i| v[i] < lo[i] - 0.1 || v[i] > hi[i] + 0.1))
-        {
-            return Err("blocking volume vertices outside ElemBox bounds".into());
-        }
-    }
-    volume_hull_check(&vertices)?;
-    let mut triangles = Vec::with_capacity(indices.len() / 3);
-    for t in indices.chunks_exact(3) {
-        let i0 = u32::try_from(t[0]).map_err(|_| "invalid blocking volume triangle indices".to_string())?;
-        let i1 = u32::try_from(t[1]).map_err(|_| "invalid blocking volume triangle indices".to_string())?;
-        let i2 = u32::try_from(t[2]).map_err(|_| "invalid blocking volume triangle indices".to_string())?;
-        triangles.push([i0, i1, i2]);
-    }
-    Ok(ConvexHull { vertices, triangles })
-}
-
-fn decode_volume_box_elem(value: &PropValue) -> Result<ConvexHull, String> {
-    let entries = volume_struct_fields(value, "KBoxElem")?;
-    volume_shape_flags(entries)?;
-    let mut sizes = [0.0; 3];
-    for (slot, axis) in sizes.iter_mut().zip(["X", "Y", "Z"]) {
-        let raw = volume_unique_field(entries, axis)?
-            .ok_or_else(|| format!("KBoxElem.{axis} missing"))?;
-        let v = volume_float(raw, axis)?;
-        if v <= 0.0 {
-            return Err("invalid blocking volume box dimensions".into());
-        }
-        *slot = v;
-    }
-    let tm = volume_unique_field(entries, "TM")?
-        .ok_or_else(|| "KBoxElem.TM missing".to_string())?;
-    let tm_fields = volume_struct_fields(tm, "TM")?;
-    let mut rows = [[0.0; 3]; 4];
-    for (i, plane_name) in ["XPlane", "YPlane", "ZPlane", "WPlane"].into_iter().enumerate() {
-        let p = volume_unique_field(tm_fields, plane_name)?
-            .ok_or_else(|| format!("TM.{plane_name} missing"))?;
-        rows[i] = volume_point(p, plane_name)?;
-        let w = volume_unique_field(volume_struct_fields(p, plane_name)?, "W")?
-            .ok_or_else(|| format!("TM.{plane_name}.W missing"))?;
-        let w = volume_float(w, plane_name)?;
-        let expected = if i == 3 { 1.0 } else { 0.0 };
-        if (w - expected).abs() > 1e-5 {
-            return Err("non-affine blocking volume box transform".into());
-        }
-    }
-    let mut vertices = Vec::with_capacity(8);
-    for corner in 0..8u32 {
-        let signs = [
-            if corner & 4 == 0 { -1.0 } else { 1.0 },
-            if corner & 2 == 0 { -1.0 } else { 1.0 },
-            if corner & 1 == 0 { -1.0 } else { 1.0 },
-        ];
-        let mut v = rows[3];
-        for (i, cell) in v.iter_mut().enumerate() {
-            for j in 0..3 {
-                *cell += signs[j] * sizes[j] * 0.5 * rows[j][i];
-            }
-        }
-        vertices.push(v);
-    }
-    volume_hull_check(&vertices)?;
-    Ok(ConvexHull {
-        vertices,
-        triangles: Vec::new(),
-    })
-}
-
 /// Decodes a `BrushComponent.BrushAggGeom` (`KAggregateGeom`) property into convex hulls using the exact
-/// same strict validation rules as `ow_assets::collision::read_body_setup` (`tools/collision_volumes.py`).
+/// same strict validation rules as `ow_assets::collision::decode_aggregate_all_shapes` (supporting `ConvexElems`,
+/// `BoxElems`, `SphereElems`, and `SphylElems`; `tools/collision_volumes.py`).
 fn decode_volume_agg_geom(value: &PropValue) -> Result<Vec<ConvexHull>, String> {
-    let entries = volume_struct_fields(value, "BrushAggGeom")?;
-    for entry in entries {
-        if matches!(entry.value, PropValue::Raw(_)) {
-            return Err(format!("undecoded blocking volume aggregate field: {}", entry.name));
-        }
-    }
-    let mut hulls = Vec::new();
-    for entry in entries {
-        let kind = entry.name.as_str();
-        let elements: &[PropValue] = match &entry.value {
-            PropValue::Array(items) => items,
-            PropValue::Bool(false) | PropValue::Int(0) | PropValue::Byte(0) => &[],
-            _ => return Err(format!("unsupported blocking volume shape: {kind}")),
-        };
-        if elements.is_empty() {
-            continue;
-        }
-        match kind {
-            "ConvexElems" => {
-                for elem in elements {
-                    hulls.push(decode_volume_convex_elem(elem)?);
-                }
-            }
-            "BoxElems" => {
-                for elem in elements {
-                    hulls.push(decode_volume_box_elem(elem)?);
-                }
-            }
-            _ => return Err(format!("unsupported blocking volume shape: {kind}")),
-        }
-        if hulls.len() > MAX_BODY_HULLS {
-            return Err("too many blocking volume hulls".into());
-        }
-    }
-    Ok(hulls)
+    decode_aggregate_all_shapes(value)
+        .map(|(hulls, _, _)| hulls)
+        .map_err(|e| e.to_string())
 }
 
 /// Fallback when a `BlockingVolume` has no `BrushAggGeom`: decodes a volume-owned `Engine.Model` (`Brush`)
@@ -1303,12 +1331,14 @@ fn find_volume_brush_component(pkg: &Package, volume_export: i32, actor_entries:
     None
 }
 
-/// Extracts active static cooked UE3 `BlockingVolume` and `WillowBlockingVolume` collision brushes across all
-/// non-excluded levels (`tools/collision_volumes.py`, decision `2026-10-21-02`; **UNVERIFIED** beyond Sanctuary).
+/// Extracts cooked UE3 static (`BlockingVolume` / `WillowBlockingVolume`) and Kismet-toggleable dynamic
+/// (`DynamicBlockingVolume` / `WillowDynamicBlockingVolume`) collision brushes across all non-excluded levels
+/// (`tools/collision_volumes.py`, decision `2026-10-21-02`; **UNVERIFIED** beyond Sanctuary).
 ///
-/// Strictly respects actor `bCollideActors`, `bBlockActors`, `bEnabled`, `CollisionType` (`!= COLLIDE_NoCollision`
-/// and non-touch/non-weapon-only modes), and `BrushComponent` `CollideActors`/`BlockActors`/`BlockNonZeroExtent`
-/// so trigger, dynamic, path, and disabled volumes never create invisible walls.
+/// Static volumes with non-blocking flags are skipped. Dynamic volumes are always ingested with a dedicated
+/// [`Brush::source`] recorded in `dynamic_blocking_volume_sources` so `KismetRuntime` / `PlayWorld` can toggle
+/// them live; dynamic volumes whose initial cooked flags are non-blocking/disabled are appended to
+/// `initially_disabled_sources` so they start passable until Kismet enables them.
 #[allow(clippy::too_many_arguments)]
 fn append_blocking_volume_collision(
     scene: &Scene,
@@ -1318,6 +1348,8 @@ fn append_blocking_volume_collision(
     next_source: &mut u32,
     brushes: &mut Vec<Brush>,
     extra_source_labels: &mut DetMap<u32, String>,
+    dynamic_blocking_volume_sources: &mut DetMap<String, u32>,
+    initially_disabled_sources: &mut Vec<u32>,
     census: &mut CollisionCensus,
 ) {
     let mut typer = SchemaTyper::new_empty();
@@ -1329,7 +1361,7 @@ fn append_blocking_volume_collision(
         if is_excluded_level(&level.name, excluded_levels) {
             continue;
         }
-        let candidates: Vec<(i32, String)> = {
+        let candidates: Vec<(i32, String, bool)> = {
             let pkg = defs.packages().get(level.package);
             let count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
             let mut found = Vec::new();
@@ -1343,7 +1375,9 @@ fn append_blocking_volume_collision(
                 let Ok(class_path) = pkg.path_of(obj.class) else {
                     continue;
                 };
-                if !is_static_blocking_volume_class(&class_path) {
+                let is_static = is_static_blocking_volume_class(&class_path);
+                let is_dynamic = !is_static && is_dynamic_blocking_volume_class(&class_path);
+                if !is_static && !is_dynamic {
                     continue;
                 }
                 let Ok(path) = pkg.path_of(export) else {
@@ -1352,12 +1386,12 @@ fn append_blocking_volume_collision(
                 if !path.starts_with(PERSISTENT_LEVEL_PREFIX) {
                     continue;
                 }
-                found.push((export, path));
+                found.push((export, path, is_dynamic));
             }
             found
         };
 
-        for (export, path) in candidates {
+        for (export, path, is_dynamic) in candidates {
             let actor_obj = defs
                 .load_export(space, level.package, export, PropertyPrefix::PlacedActor)
                 .ok();
@@ -1377,8 +1411,9 @@ fn append_blocking_volume_collision(
             let actor_enabled = resolve_volume_bool(&actor_tagged.entries, space, actor_obj, "bEnabled", true);
             let actor_col_type_blocks =
                 resolve_volume_collision_type_blocks_pawns(&actor_tagged.entries, space, actor_obj);
+            let actor_initially_blocks = actor_collide && actor_block && actor_enabled && actor_col_type_blocks;
 
-            if !(actor_collide && actor_block && actor_enabled && actor_col_type_blocks) {
+            if !is_dynamic && !actor_initially_blocks {
                 census.blocking_volumes_skipped = census.blocking_volumes_skipped.saturating_add(1);
                 continue;
             }
@@ -1418,7 +1453,8 @@ fn append_blocking_volume_collision(
             let comp_block = resolve_volume_bool(&comp_tagged.entries, space, comp_obj, "BlockActors", true);
             let comp_block_nz =
                 resolve_volume_bool(&comp_tagged.entries, space, comp_obj, "BlockNonZeroExtent", true);
-            if !(comp_collide && comp_block && comp_block_nz) {
+            let comp_initially_blocks = comp_collide && comp_block && comp_block_nz;
+            if !is_dynamic && !comp_initially_blocks {
                 census.blocking_volumes_skipped = census.blocking_volumes_skipped.saturating_add(1);
                 continue;
             }
@@ -1488,8 +1524,17 @@ fn append_blocking_volume_collision(
             }
 
             if volume_added > 0 {
-                census.blocking_volumes = census.blocking_volumes.saturating_add(1);
-                extra_source_labels.insert(source, format!("BlockingVolume {}:{path}", level.name));
+                if is_dynamic {
+                    census.dynamic_blocking_volumes = census.dynamic_blocking_volumes.saturating_add(1);
+                    extra_source_labels.insert(source, format!("DynamicBlockingVolume {}:{path}", level.name));
+                    dynamic_blocking_volume_sources.insert(path, source);
+                    if !(actor_initially_blocks && comp_initially_blocks) {
+                        initially_disabled_sources.push(source);
+                    }
+                } else {
+                    census.blocking_volumes = census.blocking_volumes.saturating_add(1);
+                    extra_source_labels.insert(source, format!("BlockingVolume {}:{path}", level.name));
+                }
                 *next_source = next_source.saturating_add(1);
             }
         }
@@ -1497,7 +1542,7 @@ fn append_blocking_volume_collision(
 }
 
 /// The mesh's body: resolved from its `body_setup` reference in the holder package, then read.
-fn body_of(scene: &Scene, defs: &mut DefStore, mesh: &str) -> BodyState {
+fn body_of(scene: &Scene, defs: &mut DefStore, mesh: &str, allow_all_shapes: bool) -> BodyState {
     let Some(m) = scene.meshes.get(mesh) else {
         return BodyState::NotDecoded;
     };
@@ -1509,10 +1554,18 @@ fn body_of(scene: &Scene, defs: &mut DefStore, mesh: &str) -> BodyState {
     }
     let resolved = defs.code_mut().1.resolve(holder.package, asset.body_setup);
     match resolved {
-        Ok(Some((package, index))) => match read_body_setup(defs.packages().get(package), index) {
-            Ok(body) => BodyState::Decoded(body),
-            Err(e) => BodyState::Refused(e.to_string()),
-        },
+        Ok(Some((package, index))) => {
+            let pkg = defs.packages().get(package);
+            let res = if allow_all_shapes {
+                read_body_setup_all_shapes(pkg, index)
+            } else {
+                read_body_setup(pkg, index)
+            };
+            match res {
+                Ok(body) => BodyState::Decoded(body),
+                Err(e) => BodyState::Refused(e.to_string()),
+            }
+        }
         Ok(None) => BodyState::NoBody,
         Err(e) => BodyState::Refused(e.to_string()),
     }
@@ -2763,7 +2816,8 @@ mod tests {
         assert_eq!(walk_col.world.brushes().len(), 0);
         assert!(walk_col.census.not_yet.iter().any(|(what, _, _)| what == "blocking volumes"));
 
-        // 2. `full_play` (excluding VolTest_Outer) extracts ONLY the 3 active static blocking volumes.
+        // 2. `full_play` (excluding VolTest_Outer) extracts the 3 active static blocking volumes PLUS the
+        //    Kismet-toggleable `DynamicBlockingVolume_Gate` (tagged with its dynamic source ID).
         let play_col = build_with_options(
             &scene,
             &mut defs,
@@ -2771,7 +2825,8 @@ mod tests {
             &CollisionOptions::full_play(vec!["voltest_outer".into()]),
         );
         assert_eq!(play_col.census.blocking_volumes, 3, "expected 3 active static blocking volumes");
-        assert_eq!(play_col.census.blocking_volume_brushes, 3);
+        assert_eq!(play_col.census.dynamic_blocking_volumes, 1, "expected 1 DynamicBlockingVolume ingested");
+        assert_eq!(play_col.census.blocking_volume_brushes, 4);
         assert_eq!(play_col.census.blocking_volumes_skipped, 7, "7 inactive/filtered blocking volumes skipped");
         assert_eq!(
             play_col
@@ -2782,13 +2837,14 @@ mod tests {
             Some(1),
             "rotated volume must be refused rather than guessed"
         );
-        assert_eq!(play_col.world.brushes().len(), 3);
+        assert_eq!(play_col.world.brushes().len(), 4);
         assert!(!play_col.census.not_yet.iter().any(|(what, _, _)| what == "blocking volumes"));
         let labels = play_col.source_labels(&scene);
-        assert_eq!(labels.len(), 3);
-        assert!(labels.iter().all(|l| l.starts_with("BlockingVolume VolTest_P:")));
+        assert_eq!(labels.len(), 4);
+        assert!(labels[..3].iter().all(|l| l.starts_with("BlockingVolume VolTest_P:")));
+        assert!(labels[3].starts_with("DynamicBlockingVolume VolTest_P:"));
 
-        // Active volumes at x = 200, 600, 1000 MUST block pawn sweeps.
+        // Active static volumes at x = 200, 600, 1000 MUST block pawn sweeps.
         for &(label, x) in &[
             ("ActiveConvex", 200.0),
             ("ActiveBox", 600.0),
@@ -2798,7 +2854,22 @@ mod tests {
             assert!(hit.blocked() && hit.fraction < 1.0, "{label} at x={x:?} must block pawn sweep: {hit:?}");
         }
 
-        // Every filtered, disabled, trigger, dynamic, rotated, and excluded-level volume MUST stay completely passable!
+        // DynamicBlockingVolume_Gate at x = 4200 starts active (CDO defaults) and toggles cleanly via API!
+        assert!(
+            play_col.dynamic_blocking_volume_source("DynamicBlockingVolume_Gate").is_some(),
+            "DynamicBlockingVolume_Gate must be registered in dynamic_blocking_volume_sources"
+        );
+        let hit_dyn_on = play_col.world.trace(&pawn, [4050.0, 0.0, 100.0], [4350.0, 0.0, 100.0]);
+        assert!(hit_dyn_on.blocked(), "DynamicBlockingVolume_Gate blocks while enabled");
+        assert!(play_col.set_dynamic_blocking_volume_enabled("DynamicBlockingVolume_Gate", false));
+        let hit_dyn_off = play_col.world.trace(&pawn, [4050.0, 0.0, 100.0], [4350.0, 0.0, 100.0]);
+        assert!(!hit_dyn_off.blocked() && hit_dyn_off.fraction == 1.0, "DynamicBlockingVolume_Gate passable when disabled");
+        assert!(play_col.set_dynamic_blocking_volume_enabled("DynamicBlockingVolume_Gate", true));
+        assert!(play_col.world.trace(&pawn, [4050.0, 0.0, 100.0], [4350.0, 0.0, 100.0]).blocked());
+        // Disable gate again before sweeping neighboring PathNav at x = 4400 (start = 4250 overlaps 4100..4300).
+        assert!(play_col.set_dynamic_blocking_volume_enabled("DynamicBlockingVolume_Gate", false));
+
+        // Every filtered, disabled, trigger, rotated, and excluded-level volume MUST stay completely passable!
         for &(label, x) in &[
             ("NoColEnum", 1400.0),
             ("NoColByte", 1800.0),
@@ -2807,7 +2878,6 @@ mod tests {
             ("CollideFalse", 3000.0),
             ("WillowDisabled", 3400.0),
             ("CompNoNz", 3800.0),
-            ("DynamicGate", 4200.0),
             ("PathNav", 4400.0),
             ("TriggerZone", 4600.0),
             ("RotatedRefused", 4800.0),
@@ -2821,5 +2891,240 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn refused_body_falls_back_to_per_poly_and_per_source_rigid_transform_moves_sweeps() {
+        // 1. Synthetic mesh whose RB_BodySetup has `bPerPolyShape = true` (refused by read_body_setup_all_shapes)
+        //    must fall back to `append_mesh_per_poly` when `per_poly_fallback` is true instead of dropping collision.
+        let core_bytes = {
+            let mut d = Declarations::new(&["Float", "Int"]);
+            let obj = d.cls("Object", 0);
+            d.default_object(obj, "Object");
+            let comp = d.cls("Component", obj);
+            d.default_object(comp, "Component");
+            d.build()
+        };
+        let engine_bytes = {
+            let mut d = Declarations::new(&["Bool"]);
+            let core = d.p.add_import("Core", "Package", 0, "Core");
+            let obj = d.p.add_import("Core", "Class", core, "Object");
+            let comp_base = d.p.add_import("Core", "Class", core, "Component");
+            let actor_comp = d.cls("ActorComponent", comp_base);
+            d.default_object(actor_comp, "ActorComponent");
+            let prim = d.cls("PrimitiveComponent", actor_comp);
+            for b in ["CollideActors", "BlockActors", "BlockNonZeroExtent"] {
+                d.prop("Bool", prim, b, 0);
+            }
+            let mut prim_cdo = ints(&[0]);
+            for b in ["CollideActors", "BlockActors", "BlockNonZeroExtent"] {
+                prim_cdo.extend(d.p.bool_tag(b, true));
+            }
+            prim_cdo.extend_from_slice(&d.none);
+            d.p.add_export(prim, "Default__PrimitiveComponent", prim_cdo);
+            let comp = d.cls("StaticMeshComponent", prim);
+            d.default_object(comp, "StaticMeshComponent");
+            let rb = d.cls("RB_BodySetup", obj);
+            d.default_object(rb, "RB_BodySetup");
+            d.build()
+        };
+        let level_bytes = {
+            let mut p = PackageBuilder::new_empty();
+            p.names(["None"]);
+            let eng = p.add_import("Core", "Package", 0, "Engine");
+            let cls_smc = p.add_import("Core", "Class", eng, "StaticMeshComponent");
+            let cls_rb = p.add_import("Core", "Class", eng, "RB_BodySetup");
+            let mut comp_body = vec![0u8; 8];
+            comp_body.extend(p.bool_tag("CollideActors", true));
+            comp_body.extend(p.bool_tag("BlockActors", true));
+            comp_body.extend(p.bool_tag("BlockNonZeroExtent", true));
+            comp_body.extend(p.none());
+            p.add_export(cls_smc, "StaticMeshComponent_0", comp_body);
+
+            // RB_BodySetup with bPerPolyShape = true -> triggers BodyState::Refused
+            let mut convex_el = Vec::new();
+            let verts: Vec<f32> = vec![
+                0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 10.0,
+            ];
+            convex_el.extend(p.array_tag("VertexData", 4, &f32s(&verts)));
+            convex_el.extend(p.bool_tag("bPerPolyShape", true));
+            convex_el.extend(p.none());
+            let mut agg = p.array_tag("ConvexElems", 1, &convex_el);
+            agg.extend(p.none());
+            let mut rb_body = 0i32.to_le_bytes().to_vec();
+            rb_body.extend(p.struct_tag("AggGeom", "KAggregateGeom", &agg));
+            rb_body.extend(p.none());
+            p.add_export(cls_rb, "RB_BodySetup_0", rb_body);
+            p.build()
+        };
+
+        let scratch = std::env::temp_dir().join(format!("ow-assets-refused-fallback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        let files: [(&str, &[u8]); 3] = [
+            ("Core.upk", &core_bytes),
+            ("Engine.upk", &engine_bytes),
+            ("RefusedMap_P.upk", &level_bytes),
+        ];
+        let mut defs = DefStore::from_synthetic(&scratch, &files, IdentityPolicy::FirstInScanOrder, ParityMode::Off)
+            .expect("synthetic DefStore");
+        let pkg = defs.code_mut().1.load(&PackageName::parse("RefusedMap_P").unwrap()).unwrap();
+
+        let mut scene = Scene::empty("RefusedMap_P", SceneAssets::new(&scratch));
+        scene.levels.push(SceneLevel { name: "RefusedMap_P".into(), package: pkg });
+        let mesh_path = "RefusedMap_P.FloorMesh".to_string();
+        let mut lod = MeshLod::default();
+        for pos in [
+            [-200.0, -200.0, 0.0],
+            [200.0, -200.0, 0.0],
+            [200.0, 200.0, 0.0],
+            [-200.0, 200.0, 0.0],
+        ] {
+            let mut v = MeshVertex::default();
+            v.position = pos;
+            v.normal = [0.0, 0.0, 1.0];
+            lod.vertices.push(v);
+        }
+        lod.indices = vec![0, 1, 2, 0, 2, 3];
+        let mut sec = MeshSection::default();
+        sec.face_count = 2;
+        sec.max_vertex = 3;
+        sec.enable_collision = true;
+        lod.sections.push(sec);
+        let mut asset = MeshAsset::default();
+        asset.path = mesh_path.clone();
+        asset.body_setup = 2; // RB_BodySetup_0
+        asset.lods.push(lod);
+        scene.meshes.insert(
+            mesh_path.clone(),
+            SceneMesh {
+                holder: Some(Holder { package: pkg, file: "RefusedMap_P".into(), export: 1 }),
+                status: MeshStatus::Decoded(asset),
+                section_materials: vec![None],
+            },
+        );
+        let key = ExportKey { level: 0, export: 1 };
+        scene.placements.insert(
+            key,
+            Placement {
+                path: "TheWorld.PersistentLevel.FloorActor_0.StaticMeshComponent_0".into(),
+                owner_class: "Engine.StaticMeshActor".into(),
+                mesh: mesh_path,
+                pose: Pose::Attached {
+                    actor: ActorPose {
+                        location: [0.0, 0.0, 0.0],
+                        rotation: Rotator::default(),
+                        draw_scale: 1.0,
+                        draw_scale3d: [1.0, 1.0, 1.0],
+                    },
+                    component: ComponentPose {
+                        translation: [0.0, 0.0, 0.0],
+                        rotation: Rotator::default(),
+                        scale: 1.0,
+                        scale3d: [1.0, 1.0, 1.0],
+                    },
+                },
+                materials: Vec::new(),
+                hidden: HiddenFlags::default(),
+            },
+        );
+
+        let mut space = ObjectSpace::new();
+        let walk_col = build_with_options(&scene, &mut defs, &mut space, &CollisionOptions::walk_default());
+        assert_eq!(walk_col.census.body_refused, 1);
+        assert_eq!(walk_col.world.brushes().len(), 0, "walk_default keeps H4 refusal behavior");
+
+        let mut play_col = build_with_options(
+            &scene,
+            &mut defs,
+            &mut space,
+            &CollisionOptions::full_play(Vec::new()),
+        );
+        assert_eq!(play_col.census.body_refused, 1);
+        assert_eq!(play_col.census.refused_bodies_rescued_per_poly, 1);
+        assert_eq!(play_col.world.brushes().len(), 2, "per-poly fallback must emit LOD 0 triangles");
+
+        let pawn = Shape::Cylinder { radius: 30.0, half_height: 80.0 };
+        let hit_floor = play_col.trace(&pawn, [0.0, 0.0, 200.0], [0.0, 0.0, -50.0]);
+        assert!(hit_floor.blocked(), "rescued per-poly floor must support pawn");
+
+        // 2. Per-source rigid transform: lift the floor slab by +500 uu along Z and shift +1000 uu along X.
+        let src = play_col.placement_source(&key).expect("source assigned");
+        let delta = Affine {
+            rows: Affine::IDENTITY.rows,
+            translation: [1000.0, 0.0, 500.0],
+        };
+        assert!(play_col.set_source_transform(src, delta));
+        assert_eq!(play_col.source_transform(src), Some(delta));
+
+        // Old position (0, 0) is now empty!
+        let miss_old = play_col.trace(&pawn, [0.0, 0.0, 200.0], [0.0, 0.0, -50.0]);
+        assert!(!miss_old.blocked(), "old rest position must be passable after transform");
+        // New position (1000, 0, 500) blocks!
+        let hit_new = play_col.trace(&pawn, [1000.0, 0.0, 700.0], [1000.0, 0.0, 400.0]);
+        assert!(hit_new.blocked(), "transformed source must block at new location");
+        assert!((hit_new.end[2] - 580.0).abs() < 1.0, "expected hit near z=580, got {:?}", hit_new.end);
+
+        // Materialized snapshot world also blocks at new location and misses old!
+        let baked = play_col.with_applied_source_transforms();
+        assert!(!baked.trace(&pawn, [0.0, 0.0, 200.0], [0.0, 0.0, -50.0]).blocked());
+        assert!(baked.trace(&pawn, [1000.0, 0.0, 700.0], [1000.0, 0.0, 400.0]).blocked());
+
+        // Clear transform restores rest position!
+        assert!(play_col.clear_source_transform(src));
+        assert_eq!(play_col.source_transform(src), None);
+        assert!(play_col.trace(&pawn, [0.0, 0.0, 200.0], [0.0, 0.0, -50.0]).blocked());
+        assert!(!play_col.trace(&pawn, [1000.0, 0.0, 700.0], [1000.0, 0.0, 400.0]).blocked());
+
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    #[ignore = "requires local installed Borderlands 2 Glacial_P"]
+    fn real_install_glacial_p_collision_refused_body_drop_reduction() {
+        let root = std::env::var_os("OW_GAME_DIR")
+            .or_else(|| std::env::var_os("OPENWILLOW_BL2"))
+            .or_else(|| std::env::var_os("OW_BL2_ROOT"))
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2"));
+        let cooked = ow_core::install::cooked_or_join(&root).expect("BL2 CookedPCConsole");
+        let assets = SceneAssets::new(&cooked);
+        let packages = ow_package::store::PackageStore::open(cooked).expect("open PackageStore");
+        let mut defs = DefStore::new(packages, IdentityPolicy::FirstInScanOrder, ParityMode::Off);
+        let mut space = ObjectSpace::new();
+        let map = PackageName::parse("Glacial_P").unwrap();
+        let scene = Scene::load(&mut defs, &mut space, &assets, &map).expect("load Glacial_P scene");
+
+        let walk_col = build_with_options(&scene, &mut defs, &mut space, &CollisionOptions::walk_default());
+        let play_col = build_with_options(
+            &scene,
+            &mut defs,
+            &mut space,
+            &CollisionOptions::full_play(Vec::new()),
+        );
+        let unrescued_play = play_col
+            .census
+            .body_refused
+            .saturating_sub(play_col.census.refused_bodies_rescued_per_poly);
+        println!(
+            "Glacial_P collision census: walk_default(body_refused={}, meshes_body_refused={:?}) \
+             full_play(body_refused={}, rescued_per_poly={}, unrescued_drops={}, meshes_body_refused={:?}, \
+             static_blocking_vols={}, dynamic_blocking_vols={})",
+            walk_col.census.body_refused,
+            walk_col.census.meshes_body_refused,
+            play_col.census.body_refused,
+            play_col.census.refused_bodies_rescued_per_poly,
+            unrescued_play,
+            play_col.census.meshes_body_refused,
+            play_col.census.blocking_volumes,
+            play_col.census.dynamic_blocking_volumes,
+        );
+        assert!(
+            play_col.census.body_refused <= walk_col.census.body_refused,
+            "full_play must refuse <= walk_default bodies"
+        );
+        assert!(
+            unrescued_play <= walk_col.census.body_refused,
+            "refused-body drops must not increase"
+        );
     }
 }
