@@ -228,9 +228,6 @@ const CLAPTRAP_RENDEZVOUS_ARRIVE_TOLERANCE_UU: f64 = 160.0;
 /// Synthetic/headless shelter trigger fallback radius (uu) when no cooked `ShelterStage`
 /// `WillowTrigger` is loaded (`UNVERIFIED`, matched to `WillowTrigger_18` radius).
 const SYNTHETIC_SHELTER_TRIGGER_RADIUS_UU: f64 = 658.75;
-/// Interval (seconds) between spatialized snow-rummaging / shoveling foley bursts while Claptrap
-/// digs in Windshear Waste before the player greets him (`UNVERIFIED`).
-const CLAPTRAP_RUMMAGE_FX_INTERVAL_SEC: f32 = 2.8;
 /// Verified BL2 Wwise Episode 1 story VO events confirmed live in `oracle_v2/opening_vo_and_sfx_truth.json`,
 /// `Glacial_Dynamic.upk` (`Main_Sequence` `GearboxSeqAct_TriggerDialog*`), and `Ake_VO_Episode_02.int`
 /// (exact host trigger pacing for post-opening beats remains **UNVERIFIED**).
@@ -253,11 +250,9 @@ const VO_EP1_BARGE_HACKING: &str = "Ak_Play_VO_Ep2_Pt1_42_EchoX_Claptrap";
 const VO_EP1_BARGE_ANGEL_HELP: &str = "Ak_Play_VO_Ep2_Pt1_45_Echo_Angel";
 const VO_EP1_BARGE_GRANTED: &str = "Ak_Play_VO_Ep2_Pt1_45a_Echo_HyperionFemale";
 const VO_EP1_BARGE_OPENED: &str = "Ak_Play_VO_Ep2_Pt1_46_EchoX_Claptrap";
-/// Verified BL2 Wwise Episode 1 foley events confirmed in `Glacial_Dynamic.upk` and `Audio_Banks.pck`
-/// (beat timing is **UNVERIFIED** host stand-in).
-const CLAPTRAP_RUMMAGE_SFX_PRIMARY: &str = "Ak_Play_Fol_Claptrap_Rummaging";
-const CLAPTRAP_RUMMAGE_SFX_SHOVEL: &str = "Ak_Play_Seq_Ep01_Claptrap_Shovel_In";
-const CLAPTRAP_RUMMAGE_SFX_SHOVEL_OUT: &str = "Ak_Play_Seq_Ep01_Claptrap_Shovel_Out";
+/// Verified BL2 Wwise Episode 1 non-notify foley cues confirmed in `Glacial_Dynamic.upk` and
+/// `Audio_Banks.pck` (Claptrap shovel/intro servo foley is now driven directly by cooked
+/// `AnimNotify_AkEvent` on `StoryActorLayer`; fallback timing is **UNVERIFIED**).
 const CLAPTRAP_ECHO_PICKUP_SFX: &str = "Ak_Play_Seq_Ep01_Claptrap_Pickup_Echo";
 const WEAPON_LOCKER_OPEN_SFX: &str = "Ak_Play_Hyperion_WeaponsLocker_open";
 const CLAPTRAP_EYE_PICKUP_SFX: &str = "Ak_Play_Obj_Pickup_Claptraps_Eye";
@@ -371,8 +366,15 @@ const BARGE_GATE_HACK_DURATION_SEC: f32 = 5.5;
 /// Scripted Frostbite Crevasse `HyperionContainerDoor` stop-and-open beat duration (**UNVERIFIED**).
 const CREVASSE_CONTAINER_GATE_OPEN_SEC: f32 = 2.2;
 /// Maximum angular yaw slew rate (rad/s) for Claptrap's smooth curved wheel turning
-/// (live `oracle_v2` `RotationRate.Yaw = 40000` -> `219.73 deg/s = 3.835 rad/s`; exact host damping curve **UNVERIFIED**).
-pub const CLAPTRAP_TURN_RATE_RAD_PER_SEC: f32 = 4.2;
+/// (live `oracle_v2` `RotationRate.Yaw = 40000` -> `219.73 deg/s = 3.835 rad/s`; exact host damping
+/// curve & jitter deadband **UNVERIFIED**).
+pub const CLAPTRAP_TURN_RATE_RAD_PER_SEC: f32 = 3.835;
+/// Exponential yaw smoothing time constant (seconds; **UNVERIFIED** host polish).
+const CLAPTRAP_YAW_SMOOTH_TAU_SEC: f64 = 0.23;
+/// Tiny yaw jitter deadband (`1.0 deg <= 2 deg`) for player-facing look-at tracking (**UNVERIFIED**).
+const CLAPTRAP_LOOK_AT_DEADBAND_RAD: f32 = 0.0175;
+/// Maximum horizontal distance (uu) at which sighted Claptrap smoothly faces the player (**UNVERIFIED**).
+const CLAPTRAP_LOOK_AT_RANGE_UU: f32 = 2_400.0;
 /// Maximum angular yaw slew rate (rad/s) for non-Claptrap NPC turning (**UNVERIFIED**).
 const NPC_TURN_RATE_RAD_PER_SEC: f32 = 6.0;
 /// Cooked Front Door scanner/open Matinee duration (`InterpData_2 = 3.51 s`; **UNVERIFIED**).
@@ -5910,8 +5912,6 @@ pub struct EarlyCampaignController {
     pending_kismet_signals: Vec<StoryKismetSignal>,
     pending_level_travel: Option<EarlyCampaignTravelTarget>,
     pending_grant_starter_pistol: bool,
-    claptrap_rummage_fx_timer_sec: f32,
-    claptrap_rummage_fx_step: u8,
     claptrap_greeted_player: bool,
     claptrap_opened_front_door: bool,
     /// One-shot guard preventing Chapter 1 opening / escort Wwise VO cues from firing twice
@@ -6221,8 +6221,6 @@ impl EarlyCampaignController {
             pending_kismet_signals: Vec::new(),
             pending_level_travel: None,
             pending_grant_starter_pistol: false,
-            claptrap_rummage_fx_timer_sec: 0.6,
-            claptrap_rummage_fx_step: 0,
             claptrap_greeted_player: false,
             claptrap_opened_front_door: false,
             emitted_one_shot_vo_events: DetSet::new(),
@@ -6344,17 +6342,9 @@ impl EarlyCampaignController {
             if let Some((_, stage)) = best_stage
                 && let Some(ct) = self.actors.iter_mut().find(|a| a.id == "claptrap")
             {
-                let toward_player =
-                    yaw_toward_f32(stage.location_uu, self.spawn_origin_uu, stage.yaw_rad);
-                let aligned_yaw =
-                    if shortest_yaw_delta_rad(stage.yaw_rad, toward_player).abs() > 0.44 {
-                        toward_player
-                    } else {
-                        stage.yaw_rad
-                    };
                 ct.feet_pos_uu = stage.location_uu;
-                ct.yaw_rad = aligned_yaw;
-                self.claptrap_intro_stage_yaw_rad = Some(aligned_yaw);
+                ct.yaw_rad = stage.yaw_rad;
+                self.claptrap_intro_stage_yaw_rad = Some(stage.yaw_rad);
             }
         }
 
@@ -9666,16 +9656,11 @@ impl EarlyCampaignController {
         match self.opening_phase {
             OpeningCinematicPhase::Act1SnowWake { elapsed_sec } => {
                 let next_t = elapsed_sec + dt;
-                // Cooked `Anim_UnarmedHands.ClaptrapIntro` + `Anim_Glacial_Claptrap.ClaptrapIntro`
-                // timed `AnimNotify_AkEvent` & dialog cues (`Glacial_Dynamic.upk`).
-                let act1_sfx: [(u16, f32, &'static str, [f32; 3]); 8] = [
+                // First-person unarmed-hands snow-rise cues (`Anim_UnarmedHands.ClaptrapIntro`);
+                // Claptrap's 5/5 shovel foley hits now play directly from cooked `AnimNotify_AkEvent`.
+                let act1_sfx: [(u16, f32, &'static str, [f32; 3]); 3] = [
                     (1 << 0, 11.425, AK_PLAYER_HAND_SNOW_01, safe_player_pos),
-                    (1 << 1, 12.526, CLAPTRAP_RUMMAGE_SFX_SHOVEL, ct_pos),
-                    (1 << 3, 15.390, CLAPTRAP_RUMMAGE_SFX_SHOVEL_OUT, ct_pos),
-                    (1 << 4, 17.342, CLAPTRAP_RUMMAGE_SFX_SHOVEL, ct_pos),
-                    (1 << 5, 19.360, CLAPTRAP_RUMMAGE_SFX_SHOVEL_OUT, ct_pos),
                     (1 << 6, 19.844, AK_PLAYER_HAND_SNOW_02, safe_player_pos),
-                    (1 << 7, 22.744, CLAPTRAP_RUMMAGE_SFX_SHOVEL, ct_pos),
                     (1 << 8, 23.753, AK_PLAYER_SNOW_RISE, safe_player_pos),
                 ];
                 for (bit, trigger_t, event_name, pos) in act1_sfx {
@@ -9740,17 +9725,8 @@ impl EarlyCampaignController {
                 Some(VO_EP1_INTRO_ECHO),
             );
         }
-        if (self.opening_cue_flags & (1 << 10)) == 0 && next_t >= OPENING_ACT2_ECHO_PICKUP_SEC {
-            self.opening_cue_flags |= 1 << 10;
-            self.pending_world_sfx.push(StoryWorldSfxEvent {
-                event_name: CLAPTRAP_ECHO_PICKUP_SFX,
-                position_uu: ct_pos,
-                gain: 0.78,
-                max_distance_uu: 1_200.0,
-            });
-        }
         if (self.opening_cue_flags & (1 << 11)) == 0 && next_t >= OPENING_ACT2_ECHO_HANDOVER_SEC {
-            self.opening_cue_flags |= 1 << 11;
+            self.opening_cue_flags |= (1 << 10) | (1 << 11);
             self.claptrap_greeted_player = true;
             // Live `oracle_v2/opening_vo_and_sfx_truth.json` (`t=44.68 s`): Claptrap hands over
             // the ECHO communicator with `VO_Ep2_Pt1_07b_Live_Claptrap` right as `p1.init` starts.
@@ -11716,7 +11692,6 @@ impl EarlyCampaignController {
             && !self.has_completed_objective(MISSION_MY_FIRST_GUN, "follow_claptrap");
         let ready_to_return_claptrap_eye = self.is_ready_to_return_claptrap_eye();
         let big_bertha_mounted_ok = self.is_big_bertha_intact_above_dismount();
-        let mut emit_rummage_pos: Option<[f32; 3]> = None;
         let mut attack_sfx: Vec<StoryWorldSfxEvent> = Vec::new();
         let mut boss_cues: Vec<BossSignatureCue> = Vec::new();
 
@@ -11893,7 +11868,6 @@ impl EarlyCampaignController {
                     && actor.move_waypoints_uu.is_empty();
 
                 let mut moving = false;
-                let mut waiting_at_closed_door = false;
                 let claptrap_front_door_scanning =
                     is_claptrap && self.front_door_anim_elapsed_sec.is_some();
                 let claptrap_hacking_hyperion_gate = is_claptrap
@@ -12048,10 +12022,11 @@ impl EarlyCampaignController {
                             && let Some(door_pos) =
                                 find_blocking_door_for_step(doors, prev_pos, next_pos)
                         {
-                            desired_move_yaw =
-                                Some(yaw_toward_f32(prev_pos, door_pos, actor.yaw_rad));
+                            if claptrap_is_blind {
+                                desired_move_yaw =
+                                    Some(yaw_toward_f32(prev_pos, door_pos, actor.yaw_rad));
+                            }
                             moving = false;
-                            waiting_at_closed_door = true;
                             break;
                         }
                         actor.feet_pos_uu = next_pos;
@@ -12093,20 +12068,36 @@ impl EarlyCampaignController {
                     }
                 }
 
+                let claptrap_digging_locked = is_claptrap
+                    && self.mode == MapMode::Chapter1Glacial
+                    && matches!(
+                        self.opening_phase,
+                        OpeningCinematicPhase::Act1SnowWake { elapsed_sec }
+                            if elapsed_sec < OPENING_ACT1_SHOVEL_DETACH_SEC
+                    );
                 let is_rummaging_claptrap =
                     claptrap_ch1_rummaging && is_claptrap && !moving;
+                let look_range_sq = if is_claptrap {
+                    f64::from(CLAPTRAP_LOOK_AT_RANGE_UU) * f64::from(CLAPTRAP_LOOK_AT_RANGE_UU)
+                } else {
+                    npc_look_sq
+                };
                 if !moving
-                    && !waiting_at_closed_door
                     && !claptrap_front_door_scanning
                     && !claptrap_hacking_hyperion_gate
                     && !claptrap_is_blind
-                    && !(claptrap_in_opening && self.claptrap_intro_stage_yaw_rad.is_some())
+                    && !claptrap_digging_locked
                     && player_pos_valid
-                    && dist_sq_f64(actor.feet_pos_uu, player_pos_uu).is_some_and(|d2| d2 <= npc_look_sq)
+                    && dist_sq_f64(actor.feet_pos_uu, player_pos_uu)
+                        .is_some_and(|d2| d2 <= look_range_sq)
                 {
                     let target_yaw =
                         yaw_toward_f32(actor.feet_pos_uu, player_pos_uu, actor.yaw_rad);
-                    actor.yaw_rad = slew_yaw_rad(actor.yaw_rad, target_yaw, turn_rate, dt);
+                    if shortest_yaw_delta_rad(actor.yaw_rad, target_yaw).abs()
+                        > CLAPTRAP_LOOK_AT_DEADBAND_RAD
+                    {
+                        actor.yaw_rad = slew_yaw_rad(actor.yaw_rad, target_yaw, turn_rate, dt);
+                    }
                 }
                 if let Some(scan_t) = self.front_door_anim_elapsed_sec
                     && is_claptrap
@@ -12121,7 +12112,9 @@ impl EarlyCampaignController {
                 {
                     actor.anim_role = StoryAnimRole::IntroDig;
                     actor.anim_time_sec = elapsed_sec;
-                    if let Some(stage_yaw) = self.claptrap_intro_stage_yaw_rad {
+                    if claptrap_digging_locked
+                        && let Some(stage_yaw) = self.claptrap_intro_stage_yaw_rad
+                    {
                         actor.yaw_rad = stage_yaw;
                     }
                 } else if is_claptrap
@@ -12130,9 +12123,6 @@ impl EarlyCampaignController {
                 {
                     actor.anim_role = StoryAnimRole::IntroSpeech;
                     actor.anim_time_sec = elapsed_sec;
-                    if let Some(stage_yaw) = self.claptrap_intro_stage_yaw_rad {
-                        actor.yaw_rad = stage_yaw;
-                    }
                 } else if claptrap_is_blind {
                     actor.anim_role = if moving {
                         StoryAnimRole::BlindMove
@@ -12145,7 +12135,6 @@ impl EarlyCampaignController {
                         actor.anim_time_sec = elapsed;
                     } else {
                         actor.anim_role = StoryAnimRole::Work;
-                        emit_rummage_pos = Some(actor.feet_pos_uu);
                     }
                 } else if actor.waiting_for_player {
                     actor.anim_role = StoryAnimRole::Wave;
@@ -12239,26 +12228,6 @@ impl EarlyCampaignController {
 
         self.pending_world_sfx.extend(attack_sfx);
         self.pending_boss_cues.extend(boss_cues);
-        if let Some(pos) = emit_rummage_pos
-            && dt > 0.0
-        {
-            self.claptrap_rummage_fx_timer_sec = (self.claptrap_rummage_fx_timer_sec - dt).max(0.0);
-            if self.claptrap_rummage_fx_timer_sec <= 0.0 {
-                let event_name = match self.claptrap_rummage_fx_step {
-                    0 => CLAPTRAP_RUMMAGE_SFX_PRIMARY,
-                    1 => CLAPTRAP_RUMMAGE_SFX_SHOVEL,
-                    _ => CLAPTRAP_RUMMAGE_SFX_SHOVEL_OUT,
-                };
-                self.claptrap_rummage_fx_step = (self.claptrap_rummage_fx_step + 1) % 3;
-                self.claptrap_rummage_fx_timer_sec = CLAPTRAP_RUMMAGE_FX_INTERVAL_SEC;
-                self.pending_world_sfx.push(StoryWorldSfxEvent {
-                    event_name,
-                    position_uu: pos,
-                    gain: 0.72,
-                    max_distance_uu: 1_200.0,
-                });
-            }
-        }
     }
 
     // --------------------------------------------------------------------------------------------
@@ -14804,9 +14773,10 @@ pub fn slew_yaw_rad(
     }
     let diff = shortest_yaw_delta_rad(current_yaw, target_yaw);
     let max_step = (f64::from(max_rate_rad_per_sec) * f64::from(dt)).min(std::f64::consts::PI);
-    // Exponential ease (`1 - exp(-dt / 0.23)`), approximated cleanly without `f64::exp` lint drift
-    // via `dt / (dt + 0.23)` (monotonic in `[0, 1)`, matching `tau ~= 0.23 s` at 30-120 Hz).
-    let alpha = (f64::from(dt) / (f64::from(dt) + 0.23)).clamp(0.0, 1.0);
+    // Frame-rate-invariant exponential ease (`1 - exp(-dt / CLAPTRAP_YAW_SMOOTH_TAU_SEC)`),
+    // capped by `max_rate_rad_per_sec * dt` (`UNVERIFIED` host damping curve).
+    let alpha =
+        (1.0 - ow_core::num::exp_f64(-f64::from(dt) / CLAPTRAP_YAW_SMOOTH_TAU_SEC)).clamp(0.0, 1.0);
     let damped = f64::from(diff) * alpha;
     let step = damped.clamp(-max_step, max_step);
     let mut next = f64::from(current_yaw) + step;
@@ -16618,28 +16588,27 @@ mod tests {
             "opening Claptrap line must carry verified Episode 1 Wwise VO event with is_echo == false"
         );
 
-        // Stepping through Act 1 (`IntroDig`) emits authentic cooked `AnimNotify_AkEvent` shovel
-        // cues (`12.526 s` shovel-in, `15.390 s` shovel-out) and Episode 1 live VO (`VO_EP1_INTRO_ALIVE`
-        // at `15.0 s`) without synthetic rummaging spam every 2 s.
-        let mut saw_shovel_in = false;
-        let mut saw_shovel_out = false;
+        // Stepping through Act 1 (`IntroDig`) emits first-person snow-hand SFX and Episode 1 live
+        // VO (`VO_EP1_INTRO_ALIVE` at `15.0 s`) without hardcoded Claptrap shovel/rummaging stand-ins
+        // (replaced by cooked `AnimNotify_AkEvent` on `StoryActorLayer`).
+        let mut saw_hand_snow = false;
         let mut saw_intro_alive_vo = false;
         for _ in 0..17 {
             let f_dig = ctrl.step(1.0, origin, 0.0, &mut doors);
             if f_dig
                 .world_sfx_events
                 .iter()
-                .any(|e| e.event_name == CLAPTRAP_RUMMAGE_SFX_SHOVEL)
+                .any(|e| e.event_name == AK_PLAYER_HAND_SNOW_01)
             {
-                saw_shovel_in = true;
+                saw_hand_snow = true;
             }
-            if f_dig
-                .world_sfx_events
-                .iter()
-                .any(|e| e.event_name == CLAPTRAP_RUMMAGE_SFX_SHOVEL_OUT)
-            {
-                saw_shovel_out = true;
-            }
+            assert!(
+                !f_dig.world_sfx_events.iter().any(|e| {
+                    e.event_name == "Ak_Play_Seq_Ep01_Claptrap_Shovel_In"
+                        || e.event_name == "Ak_Play_Seq_Ep01_Claptrap_Shovel_Out"
+                }),
+                "hardcoded Claptrap shovel foley stand-ins must stay deleted (driven by AnimNotify_AkEvent)"
+            );
             if f_dig.dialog_requests.iter().any(|r| {
                 r.speaker == "Claptrap"
                     && !r.is_echo
@@ -16648,8 +16617,7 @@ mod tests {
                 saw_intro_alive_vo = true;
             }
         }
-        assert!(saw_shovel_in, "Act 1 IntroDig must emit cooked shovel-in foley at 12.53 s");
-        assert!(saw_shovel_out, "Act 1 IntroDig must emit cooked shovel-out foley at 15.39 s");
+        assert!(saw_hand_snow, "Act 1 IntroDig must emit player hand-in-snow cue at 11.425 s");
 
         // Approaching into greet band (210 uu): Claptrap switches to `IntroSpeech`
         // (`Claptrap_Introduction`), performs ECHO handover (`FLAG_HUD_BOOTED`, `Health` HUD
@@ -18369,8 +18337,6 @@ mod tests {
         assert_eq!(ctrl.fade_from_white_alpha(), 0.0);
         for expected_sfx in [
             AK_PLAYER_HAND_SNOW_01,
-            CLAPTRAP_RUMMAGE_SFX_SHOVEL,
-            CLAPTRAP_RUMMAGE_SFX_SHOVEL_OUT,
             AK_PLAYER_HAND_SNOW_02,
             AK_PLAYER_SNOW_RISE,
         ] {
@@ -18388,17 +18354,11 @@ mod tests {
         let ct2 = f_act2_start.actors.iter().find(|a| a.id == "claptrap").unwrap();
         assert_eq!(ct2.anim_role, StoryAnimRole::IntroSpeech);
 
-        // Step through ECHO pickup (`13.037 s`) and ECHO handover (`14.80 s`) until Act 2 completes (`27.1857 s`).
-        let mut saw_echo_pickup = false;
+        // Step through ECHO handover (`14.80 s`) until Act 2 completes (`27.1857 s`); `Pickup_Echo`
+        // foley now comes from cooked `AnimNotify_AkEvent` rather than a hardcoded Act 2 stand-in.
         let mut saw_hud_boot_mid_act2 = false;
         for _ in 0..60 {
             let f = ctrl.step(0.5, origin, 0.0, &mut doors);
-            if f.world_sfx_events
-                .iter()
-                .any(|s| s.event_name == CLAPTRAP_ECHO_PICKUP_SFX)
-            {
-                saw_echo_pickup = true;
-            }
             if f.hud_bootup
                 .is_some_and(|b| b.active && b.module == HudBootupModule::Health)
             {
@@ -18408,7 +18368,6 @@ mod tests {
                 break;
             }
         }
-        assert!(saw_echo_pickup, "Act 2 must emit Ak_Play_Seq_Ep01_Claptrap_Pickup_Echo");
         assert!(saw_hud_boot_mid_act2, "Act 2 must boot HUD (`health`) at 14.8 s");
         assert!(ctrl.is_hud_booted());
         assert_eq!(ctrl.opening_phase(), OpeningCinematicPhase::Complete);
@@ -19644,7 +19603,7 @@ mod tests {
             assert!(make(cin).is_cinematic_2d(), "cinematic event {cin:?} must be classified as 2D non-spatial");
         }
         for spatial in [
-            CLAPTRAP_RUMMAGE_SFX_PRIMARY,
+            CLAPTRAP_TYPING_SFX,
             METAL_GATE_OPEN_SFX,
             AK_OBJ_ID_BEAM_START,
             POWER_SWITCH_CONFIRM_SFX,
