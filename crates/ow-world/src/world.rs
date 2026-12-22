@@ -1254,6 +1254,10 @@ pub mod set_base;
 pub mod all_controllers;
 pub mod init_nav_handle;
 pub mod physics;
+pub use physics::{
+    CapsuleSweepHit, FloorTraceHit, WorldCollisionProvider, clear_world_collision_provider,
+    install_world_collision_provider, perform_physics_falling, world_collision_provider,
+};
 pub mod player_login;
 pub mod proxy_natives;
 pub mod view_target;
