@@ -581,13 +581,167 @@ pub struct DecodedSm3BullymongPile {
 
 /// Background map-extras payload decoded off the render thread for `PlayDrawer`:
 /// environment skeletal props (den holes, banners), `Skel_BullymongPile` SM3 shader data,
-/// story-actor SM3 probe materials, 3D `AkAmbientSound` placements, and cooked `ClaptrapEye` mesh.
+/// story-actor SM3 probe materials, 3D `AkAmbientSound` placements, cooked `ClaptrapEye` mesh,
+/// dynamic actor placement index (`InterpActor_30` etc.), cooked map soundscape
+/// (`WillowReplicatedAmbientSound` + `WwiseSoundVolume`), cooked Cascade SubUV weather textures,
+/// and cooked `WillowSkelControl_LookAtActor` specs (Wave A2-1; **UNVERIFIED**).
 pub struct LoadedWorldMapExtras {
     pub skeletal_props: Vec<DecodedWorldSkeletalProp>,
     pub sm3_bullymong_pile: Option<DecodedSm3BullymongPile>,
     pub sm3_texture_cache: ow_core::DetMap<String, (u32, u32, Vec<u8>)>,
     pub ambient_sounds: Vec<ow_assets::scene::AmbientSoundPlacement>,
     pub claptrap_eye_mesh: Option<(Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<u32>)>,
+    pub dynamic_actors_scene: Option<ow_assets::scene::Scene>,
+    pub soundscape: ow_assets::sound_volumes::MapSoundscapeExtraction,
+    pub cooked_weather_textures: Option<crate::ambient_vfx::CookedGlacialWeatherTextures>,
+    pub archetype_look_at_controls: Vec<(
+        ow_assets::story_cast::StoryActorArchetype,
+        Vec<crate::anim::tree::data::SkelControlLookAtSpec>,
+    )>,
+}
+
+/// Maximum `AnimNotify_AkEvent` foley dispatches processed per frame (`UNVERIFIED` host bound).
+const MAX_ANIM_NOTIFY_DISPATCH_PER_FRAME: usize = 32;
+/// Base spatial gain for cooked `AnimNotify_AkEvent` foley on `AudioBus::Sfx` (`UNVERIFIED`).
+const ANIM_NOTIFY_FOLEY_GAIN: f32 = 0.80;
+/// Maximum spatial attenuation distance (uu) for cooked `AnimNotify_AkEvent` foley (`UNVERIFIED`).
+const ANIM_NOTIFY_FOLEY_MAX_DIST_UU: f32 = 1_600.0;
+/// Maximum queued visibility overrides retained on `PlayDrawer` before renderer attach (`UNVERIFIED`).
+const MAX_DRAWER_VISIBILITY_QUEUE: usize = 256;
+/// Single-frame camera jump threshold (uu) treated as a teleport / cut when computing weather velocity (`UNVERIFIED`).
+const WEATHER_CAM_TELEPORT_CLAMP_UU: f32 = 1_000.0;
+/// Look-at engagement range (uu) for Claptrap's ±18° body/lens pitch (`UNVERIFIED`).
+const CLAPTRAP_LOOK_AT_MAX_DIST_UU: f64 = 2_400.0;
+/// Look-at engagement range (uu) for Bullymongs and named NPCs (`UNVERIFIED`).
+const NPC_ENEMY_LOOK_AT_MAX_DIST_UU: f64 = 1_800.0;
+
+fn is_snowy_weather_map(map_name: &str) -> bool {
+    let lower = map_name.trim().to_ascii_lowercase();
+    lower.contains("glacial")
+        || lower.contains("southernshelf")
+        || lower.contains("southern_shelf")
+        || lower == "ice_p"
+        || lower.starts_with("ice_")
+        || lower.contains("threehorns")
+}
+
+/// Merges `src` into `dst`, deduplicating `replicated_ambient_sounds` and `sound_volumes` by full
+/// `actor_path` (ASCII case-insensitive) while strictly enforcing `MAX_REPLICATED_AMBIENT_SOUNDS`
+/// and `MAX_SOUND_VOLUMES` (Wave A2-1; **UNVERIFIED**).
+pub fn merge_soundscape_extraction(
+    dst: &mut ow_assets::sound_volumes::MapSoundscapeExtraction,
+    src: ow_assets::sound_volumes::MapSoundscapeExtraction,
+) {
+    for rep in src.replicated_ambient_sounds {
+        if dst.replicated_ambient_sounds.len()
+            >= ow_assets::sound_volumes::MAX_REPLICATED_AMBIENT_SOUNDS
+        {
+            break;
+        }
+        let dup = dst
+            .replicated_ambient_sounds
+            .iter()
+            .any(|existing| existing.actor_path.eq_ignore_ascii_case(&rep.actor_path));
+        if !dup {
+            dst.replicated_ambient_sounds.push(rep);
+        }
+    }
+    for vol in src.sound_volumes {
+        if dst.sound_volumes.len() >= ow_assets::sound_volumes::MAX_SOUND_VOLUMES {
+            break;
+        }
+        let dup = dst
+            .sound_volumes
+            .iter()
+            .any(|existing| existing.actor_path.eq_ignore_ascii_case(&vol.actor_path));
+        if !dup {
+            dst.sound_volumes.push(vol);
+        }
+    }
+    dst.replicated_ambient_sounds
+        .sort_by(|a, b| a.level.cmp(&b.level).then_with(|| a.actor_path.cmp(&b.actor_path)));
+    dst.sound_volumes
+        .sort_by(|a, b| a.level.cmp(&b.level).then_with(|| a.actor_path.cmp(&b.actor_path)));
+}
+
+/// Extracts and merges cooked `WillowReplicatedAmbientSound` + `WwiseSoundVolume` zones across
+/// every loaded level in `scene` plus an optional `<map_stem>_Audio.upk` sibling package when
+/// not already in `scene.levels` (Wave A2-1; **UNVERIFIED**).
+pub fn extract_merged_soundscape_from_scene(
+    defs: &ow_defs::DefStore,
+    scene: &ow_assets::scene::Scene,
+    cooked_dir: Option<&Path>,
+    map_name: &str,
+) -> ow_assets::sound_volumes::MapSoundscapeExtraction {
+    let mut merged = ow_assets::sound_volumes::MapSoundscapeExtraction::default();
+    let packages = defs.packages();
+    let mut saw_audio_sublevel = false;
+    for level in &scene.levels {
+        if level.name.to_ascii_lowercase().ends_with("_audio") {
+            saw_audio_sublevel = true;
+        }
+        let pkg = packages.get(level.package);
+        let local = ow_assets::sound_volumes::extract_soundscape_from_package(pkg, &level.name);
+        merge_soundscape_extraction(&mut merged, local);
+    }
+    if !saw_audio_sublevel
+        && let Some(dir) = cooked_dir
+    {
+        let trimmed = map_name.trim();
+        let leaf = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+        let stem = leaf
+            .strip_suffix(".upk")
+            .or_else(|| leaf.strip_suffix(".UPK"))
+            .unwrap_or(leaf);
+        let base = stem
+            .strip_suffix("_P")
+            .or_else(|| stem.strip_suffix("_p"))
+            .unwrap_or(stem);
+        if !base.is_empty() {
+            let audio_upk = format!("{base}_Audio.upk");
+            if let Ok(Some(path)) = ow_core::install::resolve(dir, &audio_upk)
+                && path.is_file()
+                && let Ok(pkg) = ow_package::package::Package::load(&path)
+            {
+                let level_label = format!("{base}_Audio");
+                let local =
+                    ow_assets::sound_volumes::extract_soundscape_from_package(&pkg, &level_label);
+                merge_soundscape_extraction(&mut merged, local);
+            }
+        }
+    }
+    merged
+}
+
+/// Resolves `(actor_path, visible)` through `scene.find_placements_for_actor` onto exact UPK
+/// `p.path` keys registered on `renderer` (with direct `set_actor_visibility(&actor_path, visible)`
+/// fallback when `scene` is absent or finds no placements; Wave A2-1; **UNVERIFIED**).
+pub fn resolve_and_apply_actor_visibility(
+    renderer: &mut SceneRenderer,
+    scene: Option<&ow_assets::scene::Scene>,
+    actor_path: &str,
+    visible: bool,
+) -> bool {
+    let trimmed = actor_path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Some(sc) = scene {
+        let matches = sc.find_placements_for_actor(trimmed);
+        if !matches.is_empty() {
+            let mut seen = std::collections::BTreeSet::<&str>::new();
+            let mut applied_any = false;
+            for (_, placement) in matches {
+                if seen.insert(placement.path.as_str()) {
+                    applied_any |= renderer.set_actor_visibility(placement.path.as_str(), visible);
+                }
+            }
+            if applied_any {
+                return true;
+            }
+        }
+    }
+    renderer.set_actor_visibility(trimmed, visible)
 }
 
 /// Non-blocking handle for background extraction of environment skeletal props, `Skel_BullymongPile`
@@ -1257,13 +1411,71 @@ pub fn load_world_map_extras_cpu(
         sm3_texture_cache: ow_core::DetMap::new(),
         ambient_sounds: Vec::new(),
         claptrap_eye_mesh: None,
+        dynamic_actors_scene: None,
+        soundscape: ow_assets::sound_volumes::MapSoundscapeExtraction::default(),
+        cooked_weather_textures: None,
+        archetype_look_at_controls: Vec::new(),
     };
-    let Ok((scene, mut defs, mut space)) =
+    if is_snowy_weather_map(map_name) {
+        let weather = crate::ambient_vfx::load_cooked_glacial_weather_textures(cooked_dir);
+        if weather.loaded_count() > 0 {
+            out.cooked_weather_textures = Some(weather);
+        }
+    }
+    let Ok((mut scene, mut defs, mut space)) =
         ow_assets::scene::Scene::load_at_cached(cooked_dir, map_name, None)
     else {
         return out;
     };
     out.ambient_sounds = scene.extract_ambient_sound_placements(&defs);
+    out.soundscape =
+        extract_merged_soundscape_from_scene(&defs, &scene, Some(cooked_dir), map_name);
+
+    // Extract cooked `WillowSkelControl_LookAtActor` specs from open level packages for
+    // Bullymongs (`AnimTree_PrimalBeastShared`) and named NPC `AnimTree`s (Wave A2-1; UNVERIFIED).
+    {
+        use ow_assets::story_cast::StoryActorArchetype;
+        let mut by_archetype: DetMap<
+            StoryActorArchetype,
+            Vec<crate::anim::tree::data::SkelControlLookAtSpec>,
+        > = DetMap::new();
+        let npc_filters: [(&str, &[StoryActorArchetype]); 11] = [
+            (
+                "AnimTree_PrimalBeastShared",
+                &[
+                    StoryActorArchetype::BullymongMonglet,
+                    StoryActorArchetype::BullymongAdult,
+                    StoryActorArchetype::BossKnuckleDragger,
+                ],
+            ),
+            ("AnimTree_Claptrap", &[StoryActorArchetype::Claptrap]),
+            ("AnimTree_Hammerlock", &[StoryActorArchetype::SirHammerlock]),
+            ("AnimTree_Marcus", &[StoryActorArchetype::Marcus]),
+            ("AnimTree_Scooter", &[StoryActorArchetype::Scooter]),
+            ("AnimTree_Moxxi", &[StoryActorArchetype::Moxxi]),
+            ("AnimTree_Roland", &[StoryActorArchetype::Roland]),
+            ("AnimTree_Lilith", &[StoryActorArchetype::Lilith]),
+            ("AnimTree_DrZed", &[StoryActorArchetype::DrZed]),
+            ("AnimTree_Tannis", &[StoryActorArchetype::Tannis]),
+            ("AnimTree_CrazyEarl", &[StoryActorArchetype::CrazyEarl]),
+        ];
+        for level in &scene.levels {
+            let pkg = defs.packages().shared(level.package);
+            for &(tree_filter, archetypes) in &npc_filters {
+                let controls = crate::anim::tree::eval::extract_look_at_controls_from_package(
+                    &pkg,
+                    Some(tree_filter),
+                );
+                if controls.is_empty() {
+                    continue;
+                }
+                for &arch in archetypes {
+                    by_archetype.entry(arch).or_insert_with(|| controls.clone());
+                }
+            }
+        }
+        out.archetype_look_at_controls = by_archetype.into_iter().collect();
+    }
 
     let raw_skels = scene.extract_skeletal_actors(&defs);
     let deduped = deduplicate_world_skeletal_placements(raw_skels, exclude_positions_uu, 24.0);
@@ -1430,6 +1642,17 @@ pub fn load_world_map_extras_cpu(
             break;
         }
     }
+
+    // Retain a lightweight placement-only `Scene` for dynamic actor registration
+    // (`SceneRenderer::register_dynamic_actors_from_scene`) and exact UPK actor-path lookup
+    // (`scene.find_placements_for_actor`), dropping heavy CPU mesh/material/texture maps first.
+    scene.meshes = ow_core::OrderedMap::new();
+    scene.materials = ow_core::OrderedMap::new();
+    scene.textures = ow_core::OrderedMap::new();
+    scene.terrains = ow_core::OrderedMap::new();
+    scene.models = ow_core::OrderedMap::new();
+    scene.excluded = ow_core::OrderedMap::new();
+    out.dynamic_actors_scene = Some(scene);
 
     out
 }
@@ -2579,6 +2802,38 @@ pub struct PlayDrawer {
     pub(super) claptrap_eye_pickup_pose: Option<([f32; 3], f32)>,
     /// Tracked actor IDs that currently hold an active `StoryActorPoseOverride` so departed actors clear cleanly.
     pub(super) applied_story_actor_override_ids: std::collections::BTreeSet<String>,
+    /// Tracked actor IDs that currently hold a `look_at_target_uu` so departed actors clear cleanly (Wave A2-1).
+    pub(super) applied_story_actor_look_at_ids: std::collections::BTreeSet<String>,
+    /// Placement-only [`ow_assets::scene::Scene`] retained for dynamic actor registration and
+    /// `find_placements_for_actor` UPK path lookup (`InterpActor_30`, `SnowClump1/2`; Wave A2-1).
+    pub(super) dynamic_actors_scene: Option<ow_assets::scene::Scene>,
+    /// Queued `(actor_path, visible)` overrides waiting for renderer attach or next `encode()` flush.
+    pub(super) pending_visibility_overrides: Vec<(String, bool)>,
+    /// Retained history of applied visibility overrides replayed when dynamic actors register asynchronously.
+    pub(super) replay_visibility_overrides: DetMap<String, bool>,
+    /// True when `renderer.reset_actor_visibility()` must run on the next `encode()` (map reload / reset).
+    pub(super) pending_visibility_reset: bool,
+    /// Pre-configured cooked map soundscape awaiting `self.audio` attach (`with_audio`; Wave A2-1).
+    pub(super) pending_soundscape: Option<ow_assets::sound_volumes::MapSoundscapeExtraction>,
+    /// True when a non-empty cooked map soundscape (`WillowReplicatedAmbientSound` / `WwiseSoundVolume`)
+    /// is active, suppressing legacy `PlayAudioCue::GlacialAmbience` (prevents double blizzard wind!).
+    pub(super) soundscape_active: bool,
+    /// Cooked `Glacial_P.upk` Cascade SubUV weather textures awaiting GPU upload into `VfxRenderer`.
+    pub(super) pending_weather_textures: Option<crate::ambient_vfx::CookedGlacialWeatherTextures>,
+    /// Previous camera eye position (uu) used to compute finite, teleport-clamped camera velocity for
+    /// `PSA_Velocity` + `VelocityInheritParent` weather streaks (Wave A2-1; **UNVERIFIED**).
+    pub(super) last_ambient_cam_pos: Option<[f32; 3]>,
+    /// Cooked `WillowSkelControl_LookAtActor` specs extracted from character/enemy packages and applied
+    /// onto `self.story_actors` as archetypes become ready (Wave A2-1; **UNVERIFIED**).
+    pub(super) pending_archetype_look_at_controls: Vec<(
+        ow_assets::story_cast::StoryActorArchetype,
+        Vec<crate::anim::tree::data::SkelControlLookAtSpec>,
+    )>,
+    /// Last `story_actors.loaded_archetype_count()` observed so late async cast loads receive look-at controls.
+    pub(super) last_story_cast_archetype_count: usize,
+    /// Diagnostic counters for cooked `AnimNotify_AkEvent` foley dispatches & VO-prefix skips (Wave A2-1).
+    pub(super) anim_notify_foley_dispatched: u64,
+    pub(super) anim_notify_vo_suppressed: u64,
     /// Active Eye-Rip sole audio authority flag (`Snapshot::has_cooked_eye_rip_audio_authority`).
     pub(super) has_cooked_eye_rip_audio_authority: bool,
     /// Active Eye-Rip RGB color scale flash (`Snapshot::eye_rip_color_scale`, e.g. `[3.0, 3.0, 3.0]`).
@@ -2919,6 +3174,19 @@ impl PlayDrawer {
             pending_thrown_rocks: Vec::new(),
             claptrap_eye_pickup_pose: None,
             applied_story_actor_override_ids: std::collections::BTreeSet::new(),
+            applied_story_actor_look_at_ids: std::collections::BTreeSet::new(),
+            dynamic_actors_scene: None,
+            pending_visibility_overrides: Vec::new(),
+            replay_visibility_overrides: DetMap::new(),
+            pending_visibility_reset: false,
+            pending_soundscape: None,
+            soundscape_active: false,
+            pending_weather_textures: None,
+            last_ambient_cam_pos: None,
+            pending_archetype_look_at_controls: Vec::new(),
+            last_story_cast_archetype_count: 0,
+            anim_notify_foley_dispatched: 0,
+            anim_notify_vo_suppressed: 0,
             has_cooked_eye_rip_audio_authority: false,
             eye_rip_color_scale: None,
             hide_rotating_fan: false,
@@ -4131,9 +4399,269 @@ impl PlayDrawer {
         if let Some(placements) = self.pending_ambient_sounds.take() {
             audio.set_ambient_sound_placements(placements);
         }
+        if let Some(soundscape) = self.pending_soundscape.take() {
+            let non_empty = !soundscape.replicated_ambient_sounds.is_empty()
+                || !soundscape.sound_volumes.is_empty();
+            audio.set_soundscape(soundscape);
+            if non_empty {
+                let _ = audio.stop_ambience();
+                self.soundscape_active = true;
+            } else {
+                self.soundscape_active = false;
+            }
+        }
         self.report.borrow_mut().audio = Some(audio.stats());
         self.audio = Some(audio);
         self
+    }
+
+    /// Pre-loads a cooked map soundscape (`WillowReplicatedAmbientSound` + `WwiseSoundVolume`)
+    /// onto `PlayDrawer`, stopping legacy `GlacialAmbience` whenever the soundscape is non-empty
+    /// so `Ak_Play_Amb_Map_Glacial_Wind_Blizzard` never doubles up (Wave A2-1; **UNVERIFIED**).
+    pub fn with_soundscape(
+        mut self,
+        soundscape: ow_assets::sound_volumes::MapSoundscapeExtraction,
+    ) -> PlayDrawer {
+        self.set_soundscape(soundscape);
+        self
+    }
+
+    /// Installs or replaces the cooked map soundscape (`WillowReplicatedAmbientSound` +
+    /// `WwiseSoundVolume`) on `self.audio`, stopping legacy `GlacialAmbience` when non-empty
+    /// (Wave A2-1; **UNVERIFIED**).
+    pub fn set_soundscape(
+        &mut self,
+        soundscape: ow_assets::sound_volumes::MapSoundscapeExtraction,
+    ) {
+        let non_empty = !soundscape.replicated_ambient_sounds.is_empty()
+            || !soundscape.sound_volumes.is_empty();
+        self.soundscape_active = non_empty;
+        if let Some(audio) = self.audio.as_mut() {
+            audio.set_soundscape(soundscape);
+            if non_empty {
+                let _ = audio.stop_ambience();
+            }
+        } else {
+            self.pending_soundscape = Some(soundscape);
+        }
+    }
+
+    /// Returns `true` when a non-empty cooked map soundscape is active (suppressing legacy `GlacialAmbience`).
+    pub fn is_soundscape_active(&self) -> bool {
+        self.soundscape_active
+    }
+
+    /// Attaches a placement-bearing [`ow_assets::scene::Scene`] for dynamic actor visibility
+    /// registration (`register_dynamic_actors_from_scene`) and exact UPK path lookup (Wave A2-1).
+    pub fn with_dynamic_actor_scene(mut self, scene: ow_assets::scene::Scene) -> PlayDrawer {
+        let _ = self.register_dynamic_actors_from_scene(scene);
+        self
+    }
+
+    /// Registers dynamic actors from `scene` onto `self.renderer` (if attached) and resets them to
+    /// their `initially_hidden` states, replaying any queued visibility overrides (Wave A2-1).
+    pub fn register_dynamic_actors_from_scene(
+        &mut self,
+        scene: ow_assets::scene::Scene,
+    ) -> usize {
+        self.dynamic_actors_scene = Some(scene);
+        let mut registered = 0usize;
+        if let (Some(renderer), Some(sc)) =
+            (self.renderer.as_mut(), self.dynamic_actors_scene.as_ref())
+        {
+            registered = renderer.register_dynamic_actors_from_scene(sc);
+            renderer.reset_actor_visibility();
+            for (path, visible) in &self.replay_visibility_overrides {
+                let _ = resolve_and_apply_actor_visibility(renderer, Some(sc), path, *visible);
+            }
+        }
+        registered
+    }
+
+    /// Applies `(actor_path, visible)` overrides through `scene.find_placements_for_actor` onto
+    /// `self.renderer` (buffering them if the renderer is not attached yet; Wave A2-1).
+    pub fn apply_visibility_overrides(&mut self, overrides: &[(String, bool)]) -> usize {
+        let mut applied = 0usize;
+        for (path, visible) in overrides {
+            let trimmed = path.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if self.replay_visibility_overrides.len() < MAX_DRAWER_VISIBILITY_QUEUE
+                || self.replay_visibility_overrides.contains_key(trimmed)
+            {
+                self.replay_visibility_overrides
+                    .insert(trimmed.to_string(), *visible);
+            }
+            if let Some(renderer) = self.renderer.as_mut() {
+                if resolve_and_apply_actor_visibility(
+                    renderer,
+                    self.dynamic_actors_scene.as_ref(),
+                    trimmed,
+                    *visible,
+                ) {
+                    applied += 1;
+                }
+            } else {
+                if self.pending_visibility_overrides.len() >= MAX_DRAWER_VISIBILITY_QUEUE {
+                    self.pending_visibility_overrides.remove(0);
+                }
+                self.pending_visibility_overrides
+                    .push((trimmed.to_string(), *visible));
+            }
+        }
+        applied
+    }
+
+    /// Resets all registered dynamic actors back to their `initially_hidden` visibility state
+    /// and clears queued/replayed visibility overrides (Wave A2-1).
+    pub fn reset_actor_visibility(&mut self) {
+        self.pending_visibility_overrides.clear();
+        self.replay_visibility_overrides.clear();
+        self.pending_visibility_reset = false;
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.reset_actor_visibility();
+        }
+    }
+
+    /// Pre-loads decoded cooked `Glacial_P.upk` Cascade SubUV weather textures for upload into
+    /// `VfxRenderer` during [`Self::attach`] (Wave A2-1).
+    pub fn with_cooked_weather_textures(
+        mut self,
+        textures: crate::ambient_vfx::CookedGlacialWeatherTextures,
+    ) -> PlayDrawer {
+        self.pending_weather_textures = Some(textures);
+        self
+    }
+
+    /// Mutable access to [`StoryActorLayer`] (for tests or LookAt control registration).
+    pub fn story_actors_mut(&mut self) -> &mut crate::story_actors::StoryActorLayer {
+        &mut self.story_actors
+    }
+
+    /// Registers cooked `WillowSkelControl_LookAtActor` specs on `archetype` (also retained so
+    /// asynchronous story-cast loads apply them automatically on completion; Wave A2-1).
+    pub fn register_archetype_look_at_controls(
+        &mut self,
+        archetype: ow_assets::story_cast::StoryActorArchetype,
+        controls: Vec<crate::anim::tree::data::SkelControlLookAtSpec>,
+    ) -> bool {
+        if controls.is_empty() {
+            return false;
+        }
+        let applied = self
+            .story_actors
+            .set_archetype_look_at_controls(archetype, controls.clone());
+        if let Some((_, existing)) = self
+            .pending_archetype_look_at_controls
+            .iter_mut()
+            .find(|(arch, _)| *arch == archetype)
+        {
+            *existing = controls;
+        } else {
+            self.pending_archetype_look_at_controls
+                .push((archetype, controls));
+        }
+        applied
+    }
+
+    fn apply_pending_archetype_look_at_controls(&mut self) {
+        for (archetype, controls) in &self.pending_archetype_look_at_controls {
+            let _ = self
+                .story_actors
+                .set_archetype_look_at_controls(*archetype, controls.clone());
+        }
+        self.last_story_cast_archetype_count = self.story_actors.loaded_archetype_count();
+    }
+
+    /// Drains edge-triggered cooked `AnimNotify_AkEvent` foley events from [`StoryActorLayer`]
+    /// (bounded per frame) and dispatches them spatially onto `AudioBus::Sfx`, skipping VO-prefixed
+    /// events (`ak_play_vo*` / `vo_*` / `play_vo*`) so repeating VO is never re-introduced
+    /// (Wave A2-1; **UNVERIFIED**).
+    pub fn drain_and_dispatch_story_anim_notifies(&mut self) -> usize {
+        let events = self.story_actors.take_anim_notify_audio_events();
+        if events.is_empty() {
+            return 0;
+        }
+        let listener = self.view.map(|view| {
+            let [fwd, right, _] = rotator_axes(view.rotation);
+            crate::audio::SpatialAudioListener {
+                eye: [
+                    f64::from(view.eye[0]),
+                    f64::from(view.eye[1]),
+                    f64::from(view.eye[2]),
+                ],
+                forward: fwd,
+                right,
+            }
+        });
+        let mut dispatched = 0usize;
+        for ev in events.into_iter().take(MAX_ANIM_NOTIFY_DISPATCH_PER_FRAME) {
+            let event_name = ev.event_name.trim();
+            if event_name.is_empty() {
+                continue;
+            }
+            if crate::audio::is_vo_event_name(event_name) {
+                self.anim_notify_vo_suppressed = self.anim_notify_vo_suppressed.saturating_add(1);
+                continue;
+            }
+            if !ev.position_uu.iter().all(|c| c.is_finite()) {
+                continue;
+            }
+            let Some(audio) = self.audio.as_mut() else {
+                continue;
+            };
+            let (gain, pan) = if crate::audio::is_cinematic_2d_event_name(event_name) {
+                (ANIM_NOTIFY_FOLEY_GAIN, 0.0)
+            } else if let Some(ref l) = listener {
+                let ref_dist =
+                    crate::audio::DEFAULT_SPATIAL_REF_DISTANCE_UU.min(ANIM_NOTIFY_FOLEY_MAX_DIST_UU * 0.25);
+                crate::audio::compute_spatial_gain_pan(
+                    l,
+                    [
+                        f64::from(ev.position_uu[0]),
+                        f64::from(ev.position_uu[1]),
+                        f64::from(ev.position_uu[2]),
+                    ],
+                    ANIM_NOTIFY_FOLEY_GAIN,
+                    ref_dist,
+                    ANIM_NOTIFY_FOLEY_MAX_DIST_UU,
+                )
+            } else {
+                (ANIM_NOTIFY_FOLEY_GAIN, 0.0)
+            };
+            if gain <= 1e-4 {
+                continue;
+            }
+            let played = audio.engine_mut().play_event_panned_on_bus_with_switches(
+                event_name,
+                &[ow_assets::wwise::SWITCH_FIRST_PERSON],
+                gain,
+                pan,
+                crate::audio::AudioBus::Sfx,
+            );
+            if played || audio.engine().store().is_none() {
+                dispatched += 1;
+                self.anim_notify_foley_dispatched =
+                    self.anim_notify_foley_dispatched.saturating_add(1);
+            }
+        }
+        dispatched
+    }
+
+    /// Returns `(foley_dispatched, vo_suppressed)` diagnostic counts from `AnimNotify_AkEvent` dispatch.
+    pub fn anim_notify_dispatch_counts(&self) -> (u64, u64) {
+        (self.anim_notify_foley_dispatched, self.anim_notify_vo_suppressed)
+    }
+
+    /// Read-only access to the attached [`SceneRenderer`], if any.
+    pub fn renderer(&self) -> Option<&SceneRenderer> {
+        self.renderer.as_ref()
+    }
+
+    /// Read-only access to the attached [`VfxRenderer`], if any.
+    pub fn vfx_renderer(&self) -> Option<&VfxRenderer> {
+        self.vfx_renderer.as_ref()
     }
 
     /// Pre-loads 3D `AkAmbientSound` placements into `PlayAudioBridge`'s spatial ambient loop manager.
@@ -4945,6 +5473,9 @@ impl PlayDrawer {
             .ok_or("the view's matrices are not finite")?;
         let _ = self.sync_frame_dynamic_lights(queue, view.eye);
         let _ = self.sync_camera_post_process(view.eye);
+        if let Some(ambient) = self.ambient_vfx.as_mut() {
+            ambient.set_screen_splat_viewport_aspect(size.0 as f32 / size.1.max(1) as f32);
+        }
         let active_world_discovery = self.active_world_discovery();
         let scene_fmt = self
             .renderer
@@ -4961,6 +5492,20 @@ impl PlayDrawer {
             if !self.pending_loot_updates.is_empty() {
                 for u in self.pending_loot_updates.drain(..) {
                     renderer.update_placement_transform(queue, &u.key, u.world_matrix);
+                }
+            }
+            if self.pending_visibility_reset {
+                renderer.reset_actor_visibility();
+                self.pending_visibility_reset = false;
+            }
+            if !self.pending_visibility_overrides.is_empty() {
+                for (path, visible) in self.pending_visibility_overrides.drain(..) {
+                    let _ = resolve_and_apply_actor_visibility(
+                        renderer,
+                        self.dynamic_actors_scene.as_ref(),
+                        &path,
+                        visible,
+                    );
                 }
             }
         }
@@ -5128,6 +5673,12 @@ impl PlayDrawer {
             if let Some(cast) = handle.try_take() {
                 self.story_actors.ingest_loaded_cast(cast);
                 self.story_cast_handle = None;
+                for (archetype, controls) in &self.pending_archetype_look_at_controls {
+                    let _ = self
+                        .story_actors
+                        .set_archetype_look_at_controls(*archetype, controls.clone());
+                }
+                self.last_story_cast_archetype_count = self.story_actors.loaded_archetype_count();
             } else if !handle.is_pending() {
                 self.story_cast_handle = None;
             }
@@ -7070,7 +7621,10 @@ impl Drawer for PlayDrawer {
         if let Some(weapons) = &mut self.weapons {
             weapons.attach(device, queue, scene_fmt)?;
         }
-        if let Ok(vfx) = VfxRenderer::new(device, scene_fmt) {
+        if let Ok(mut vfx) = VfxRenderer::new(device, scene_fmt) {
+            if let Some(textures) = self.pending_weather_textures.take() {
+                let _ = vfx.upload_cooked_weather_textures(device, queue, &textures);
+            }
             self.vfx_renderer = Some(vfx);
         }
         self.dynamic_3d_props = Some(Dynamic3dPropRenderer::new(device, scene_fmt));
@@ -7111,6 +7665,28 @@ impl Drawer for PlayDrawer {
         report.draw.bsp_batches = uploaded_bsp_batches;
         report.draw.bsp_triangles = uploaded_bsp_tris;
         report.draw.dynamic_lights = renderer.dynamic_light_count();
+        if let Some(sc) = self.dynamic_actors_scene.as_ref() {
+            let _ = renderer.register_dynamic_actors_from_scene(sc);
+            renderer.reset_actor_visibility();
+            for (path, visible) in &self.replay_visibility_overrides {
+                let _ = resolve_and_apply_actor_visibility(&mut renderer, Some(sc), path, *visible);
+            }
+        }
+        if self.pending_visibility_reset {
+            renderer.reset_actor_visibility();
+            self.pending_visibility_reset = false;
+        }
+        if !self.pending_visibility_overrides.is_empty() {
+            let queued = std::mem::take(&mut self.pending_visibility_overrides);
+            for (path, visible) in queued {
+                let _ = resolve_and_apply_actor_visibility(
+                    &mut renderer,
+                    self.dynamic_actors_scene.as_ref(),
+                    &path,
+                    visible,
+                );
+            }
+        }
         self.renderer = Some(renderer);
         self.overlay = Some(crate::overlay::Overlay::new(device, format));
         // Initialize translucent screen-space `Part_VoG_Echo` Angel/Lilith hologram pass with
@@ -7591,6 +8167,30 @@ impl Drawer for PlayDrawer {
             self.set_kismet_camera_fade(kismet_pres.camera_fade);
             self.live_matinee_fade_alpha = kismet_pres.matinee_fade_alpha.map(sanitize_unit_f32);
             bridged_matinee_ak_events = kismet_pres.matinee_ak_events;
+            if kismet_pres.reset_actor_visibility {
+                self.pending_visibility_overrides.clear();
+                self.replay_visibility_overrides.clear();
+                self.pending_visibility_reset = true;
+            }
+            if !kismet_pres.visibility_overrides.is_empty() {
+                for (path, visible) in kismet_pres.visibility_overrides {
+                    let trimmed = path.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if self.replay_visibility_overrides.len() < MAX_DRAWER_VISIBILITY_QUEUE
+                        || self.replay_visibility_overrides.contains_key(trimmed)
+                    {
+                        self.replay_visibility_overrides
+                            .insert(trimmed.to_string(), visible);
+                    }
+                    if self.pending_visibility_overrides.len() >= MAX_DRAWER_VISIBILITY_QUEUE {
+                        self.pending_visibility_overrides.remove(0);
+                    }
+                    self.pending_visibility_overrides
+                        .push((trimmed.to_string(), visible));
+                }
+            }
         }
         self.last_bridged_matinee_ak_events = bridged_matinee_ak_events.clone();
         self.title_card_fov_deg = None;
@@ -7695,15 +8295,44 @@ impl Drawer for PlayDrawer {
         } else {
             0.0
         };
+        let camera_vel_uu_s = if let (Some(prev), Some(view)) = (self.last_ambient_cam_pos, self.view)
+            && clamped_vfx_dt > 1e-4
+        {
+            let dx = view.eye[0] - prev[0];
+            let dy = view.eye[1] - prev[1];
+            let dz = view.eye[2] - prev[2];
+            let jump_sq = dx * dx + dy * dy + dz * dz;
+            if jump_sq.is_finite()
+                && jump_sq <= WEATHER_CAM_TELEPORT_CLAMP_UU * WEATHER_CAM_TELEPORT_CLAMP_UU
+            {
+                [
+                    (dx / clamped_vfx_dt).clamp(-4_000.0, 4_000.0),
+                    (dy / clamped_vfx_dt).clamp(-4_000.0, 4_000.0),
+                    (dz / clamped_vfx_dt).clamp(-4_000.0, 4_000.0),
+                ]
+            } else {
+                [0.0; 3]
+            }
+        } else {
+            [0.0; 3]
+        };
+        self.last_ambient_cam_pos = self.view.map(|v| v.eye);
         if let Some(ambient) = &mut self.ambient_vfx {
+            let (vp_w, vp_h) = self
+                .size
+                .or(self.window)
+                .unwrap_or(crate::ui::DEFAULT_VIEWPORT_SIZE);
+            ambient.set_screen_splat_viewport_aspect(vp_w as f32 / vp_h.max(1) as f32);
             // Propagate indoor/outdoor weather exposure so snowfall stops cleanly inside
-            // Claptrap's Place and resumes outdoors (Wave G2-2 P0-D9).
+            // Claptrap's Place and resumes outdoors (Wave G2-2 P0-D9 / Wave A2-1).
             ambient.update_weather_exposure(clamped_vfx_dt, snapshot.weather_exposure);
             // Propagate live `ads_blend` so `VfxRenderer`'s `CameraViewFilter` keeps blizzard snow
             // clear of the crosshair and ADS sights (`220/420 uu` clear cone; Wave 5B P5-14 / P5-19).
             ambient.set_ads_blend(self.active_ads_blend);
             if clamped_vfx_dt > 0.0 {
-                ambient.step(clamped_vfx_dt);
+                ambient.step_with_camera_velocity(clamped_vfx_dt, camera_vel_uu_s);
+            } else {
+                ambient.set_camera_velocity(camera_vel_uu_s);
             }
         }
         if clamped_vfx_dt > 0.0 {
@@ -7748,8 +8377,18 @@ impl Drawer for PlayDrawer {
             // Propagate per-surface floor classification every frame so Snow / Ice / Metal / Wood
             // footsteps play their authentic Wwise switch (Wave G2-2 P1-D12).
             audio.set_footstep_surface(snapshot.footstep_surface);
-            // Update bounded 3D `AkAmbientSound` spatial loop manager around the live listener
-            // (nearest 6–8 looping emitters with smooth fade-in/out; Wave G2-2 P1-D14).
+            // Update bounded 3D `AkAmbientSound` spatial loop manager AND cooked `SoundVolumeManager`
+            // (`WillowReplicatedAmbientSound` + `WwiseSoundVolume`) around the live listener, stopping
+            // legacy `GlacialAmbience` whenever a non-empty cooked soundscape is active (Wave A2-1).
+            let cooked_soundscape_active = self.soundscape_active
+                || audio.sound_volume_manager().volume_count() > 0
+                || audio.sound_volume_manager().replicated_sound_count() > 0;
+            if cooked_soundscape_active {
+                self.soundscape_active = true;
+                if audio.stats().ambience_active {
+                    let _ = audio.stop_ambience();
+                }
+            }
             if let Some(view) = self.view {
                 let [fwd, right, _] = rotator_axes(view.rotation);
                 let listener = crate::audio::SpatialAudioListener {
@@ -7758,6 +8397,9 @@ impl Drawer for PlayDrawer {
                     right,
                 };
                 let _ = audio.update_spatial_ambient_loops(&listener, audio_dt);
+                if cooked_soundscape_active {
+                    let _ = audio.update_sound_volumes(&listener, snapshot.weather_exposure, audio_dt);
+                }
             }
             let cooked_eye_rip_auth = snapshot.has_cooked_eye_rip_audio_authority;
             // Play 3D spatial world/container Wwise SFX first so generic `ChestOpen` cues can be
@@ -7834,6 +8476,9 @@ impl Drawer for PlayDrawer {
             let world_has_chest_open = snapshot.world_audio_cues.contains(&WorldAudioCue::ChestOpen);
             let hud_tracks_level_up = snapshot.hud.as_ref().and_then(|h| h.exp_level).is_some();
             for &cue in &snapshot.extra_audio_cues {
+                if self.soundscape_active && cue == PlayAudioCue::GlacialAmbience {
+                    continue;
+                }
                 if matches!(
                     cue,
                     PlayAudioCue::ChestOpen
@@ -8428,6 +9073,72 @@ impl Drawer for PlayDrawer {
             }
             self.applied_story_actor_override_ids = active_ids;
         }
+        // Feed live `player_eye_pos_uu` into `StoryActorLayer`'s look-at targets so Claptrap's ±18°
+        // body/lens pitch and Bullymong/NPC cooked `WillowSkelControl_LookAtActor` track the player
+        // smoothly while preserving authored prop/Matinee beats (Wave A2-1; **UNVERIFIED**).
+        {
+            let player_eye_uu = self
+                .view
+                .map(|v| v.eye)
+                .filter(|eye| eye.iter().all(|c| c.is_finite()));
+            let mut active_look_ids = std::collections::BTreeSet::new();
+            if let Some(eye) = player_eye_uu {
+                for actor in &snapshot.story_actors {
+                    if !actor.visible
+                        || actor.matinee_driven
+                        || !actor.feet_pos_uu.iter().all(|c| c.is_finite())
+                    {
+                        continue;
+                    }
+                    let dx = f64::from(eye[0]) - f64::from(actor.feet_pos_uu[0]);
+                    let dy = f64::from(eye[1]) - f64::from(actor.feet_pos_uu[1]);
+                    let dz = f64::from(eye[2]) - f64::from(actor.feet_pos_uu[2]);
+                    let dist_sq = dx * dx + dy * dy + dz * dz;
+                    if !dist_sq.is_finite() {
+                        continue;
+                    }
+                    let allow_look_at = match actor.archetype {
+                        ow_assets::story_cast::StoryActorArchetype::Claptrap => {
+                            let digging_locked = actor.anim_role == StoryAnimRole::IntroDig
+                                && actor.anim_time_sec
+                                    < crate::early_campaign::OPENING_ACT1_SHOVEL_DETACH_SEC;
+                            !snapshot.claptrap_blinded
+                                && !digging_locked
+                                && !matches!(
+                                    actor.anim_role,
+                                    StoryAnimRole::EyeRip
+                                        | StoryAnimRole::DoorEnter
+                                        | StoryAnimRole::Typing
+                                        | StoryAnimRole::Death
+                                        | StoryAnimRole::BlindIdle
+                                        | StoryAnimRole::BlindMove
+                                )
+                                && dist_sq <= CLAPTRAP_LOOK_AT_MAX_DIST_UU * CLAPTRAP_LOOK_AT_MAX_DIST_UU
+                        }
+                        ow_assets::story_cast::StoryActorArchetype::TargetDummy => false,
+                        _ => {
+                            !matches!(
+                                actor.anim_role,
+                                StoryAnimRole::Death
+                                    | StoryAnimRole::EyeRip
+                                    | StoryAnimRole::TitleCard
+                            ) && dist_sq
+                                <= NPC_ENEMY_LOOK_AT_MAX_DIST_UU * NPC_ENEMY_LOOK_AT_MAX_DIST_UU
+                        }
+                    };
+                    if allow_look_at {
+                        self.story_actors
+                            .set_actor_look_at_target(actor.id.clone(), Some(eye));
+                        active_look_ids.insert(actor.id.clone());
+                    }
+                }
+            }
+            for stale_id in self.applied_story_actor_look_at_ids.difference(&active_look_ids) {
+                self.story_actors
+                    .set_actor_look_at_target(stale_id.clone(), None);
+            }
+            self.applied_story_actor_look_at_ids = active_look_ids;
+        }
         self.render_interp.record_snapshot(
             snapshot.sim_time,
             self.feel_offset,
@@ -8635,6 +9346,9 @@ impl Drawer for PlayDrawer {
         dt: Duration,
     ) -> Result<(), String> {
         self.size = Some(size);
+        if let Some(ambient) = self.ambient_vfx.as_mut() {
+            ambient.set_screen_splat_viewport_aspect(size.0 as f32 / size.1.max(1) as f32);
+        }
         let perf_log = perf_log_enabled();
         let perf_total_start = perf_log.then(Instant::now);
         let view = self.view.ok_or("the simulation gave no view")?;
@@ -8702,6 +9416,20 @@ impl Drawer for PlayDrawer {
             if !self.pending_loot_updates.is_empty() {
                 for u in self.pending_loot_updates.drain(..) {
                     renderer.update_placement_transform(queue, &u.key, u.world_matrix);
+                }
+            }
+            if self.pending_visibility_reset {
+                renderer.reset_actor_visibility();
+                self.pending_visibility_reset = false;
+            }
+            if !self.pending_visibility_overrides.is_empty() {
+                for (path, visible) in self.pending_visibility_overrides.drain(..) {
+                    let _ = resolve_and_apply_actor_visibility(
+                        renderer,
+                        self.dynamic_actors_scene.as_ref(),
+                        &path,
+                        visible,
+                    );
                 }
             }
         }
@@ -8796,14 +9524,18 @@ impl Drawer for PlayDrawer {
         let perf_scene_start = perf_log.then(Instant::now);
         let light_uploaded = self.sync_frame_dynamic_lights(queue, view.eye);
         let _ = self.sync_camera_post_process(view.eye);
+        let mut newly_ingested_extras_soundscape = None;
+        let mut newly_ingested_look_at_controls = Vec::new();
         let renderer = self.renderer.as_mut().ok_or("the scene is not attached")?;
         renderer
             .post_process_mut()
             .set_down_post_process(self.down_post_process);
+        let mut story_cast_just_loaded = false;
         if let Some(handle) = self.story_cast_handle.as_mut() {
             if let Some(cast) = handle.try_take() {
                 self.story_actors.ingest_loaded_cast(cast);
                 self.story_cast_handle = None;
+                story_cast_just_loaded = true;
             } else if !handle.is_pending() {
                 self.story_cast_handle = None;
             }
@@ -8833,6 +9565,35 @@ impl Drawer for PlayDrawer {
                     } else {
                         self.pending_ambient_sounds = Some(sounds);
                     }
+                }
+                if !extras.soundscape.replicated_ambient_sounds.is_empty()
+                    || !extras.soundscape.sound_volumes.is_empty()
+                {
+                    newly_ingested_extras_soundscape = Some(std::mem::take(&mut extras.soundscape));
+                }
+                if let Some(weather_tex) = extras.cooked_weather_textures.take() {
+                    if let Some(vfx) = self.vfx_renderer.as_mut() {
+                        let _ = vfx.upload_cooked_weather_textures(device, queue, &weather_tex);
+                    } else {
+                        self.pending_weather_textures = Some(weather_tex);
+                    }
+                }
+                if !extras.archetype_look_at_controls.is_empty() {
+                    newly_ingested_look_at_controls =
+                        std::mem::take(&mut extras.archetype_look_at_controls);
+                }
+                if let Some(dyn_scene) = extras.dynamic_actors_scene.take() {
+                    let _ = renderer.register_dynamic_actors_from_scene(&dyn_scene);
+                    renderer.reset_actor_visibility();
+                    for (path, visible) in &self.replay_visibility_overrides {
+                        let _ = resolve_and_apply_actor_visibility(
+                            renderer,
+                            Some(&dyn_scene),
+                            path,
+                            *visible,
+                        );
+                    }
+                    self.dynamic_actors_scene = Some(dyn_scene);
                 }
                 if let Some((verts, norms, indices)) = extras.claptrap_eye_mesh.take()
                     && let Some(dyn_props) = self.dynamic_3d_props.as_mut()
@@ -8941,6 +9702,20 @@ impl Drawer for PlayDrawer {
         } else {
             (0, 0)
         };
+        if let Some(soundscape) = newly_ingested_extras_soundscape {
+            self.set_soundscape(soundscape);
+        }
+        for (arch, controls) in newly_ingested_look_at_controls {
+            let _ = self.register_archetype_look_at_controls(arch, controls);
+        }
+        if story_cast_just_loaded
+            || self.story_actors.loaded_archetype_count() != self.last_story_cast_archetype_count
+        {
+            self.apply_pending_archetype_look_at_controls();
+        }
+        // Drain edge-triggered cooked `AnimNotify_AkEvent` foley events emitted while advancing
+        // `StoryActorLayer` and dispatch them spatially onto `AudioBus::Sfx` (Wave A2-1).
+        let _ = self.drain_and_dispatch_story_anim_notifies();
         if wants_inv_3d
             && let Some(inv_view) = self.inventory_ui.as_deref()
             && let Some(format) = self.format

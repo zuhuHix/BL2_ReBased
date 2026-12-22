@@ -174,6 +174,18 @@ pub struct GameplayStepReply {
     pub kismet_door_cmds: Vec<ow_mission::kismet::KismetDoorCommand>,
     /// Dynamic `DynamicBlockingVolume` collision toggles emitted by Kismet during this tick (Wave G2-1; UNVERIFIED).
     pub kismet_collision_toggles: Vec<crate::world::kismet_runtime::KismetCollisionToggleCommand>,
+    /// Dynamic actor visibility overrides (`(actor_path, visible)`) emitted by `SeqAct_ToggleHidden` and
+    /// `InterpTrackVisibility` during this tick (Wave A1-1 / A2-1; UNVERIFIED).
+    pub visibility_overrides: Vec<(String, bool)>,
+    /// Instance-data switch updates emitted by `Behavior_ChangeInstanceDataSwitch` (e.g. `ShovelSwitch = 1 -> 0`;
+    /// Wave A1-1 / A2-1; UNVERIFIED).
+    pub switch_commands: Vec<crate::world::kismet_runtime::KismetSwitchCommand>,
+    /// Actor attachment/detachment commands emitted by `Engine.SeqAct_AttachToActor` (Wave A1-1 / A2-1; UNVERIFIED).
+    pub attachment_commands: Vec<crate::world::kismet_runtime::KismetAttachmentCommand>,
+    /// Active cinematic mode state toggled by `Engine.SeqAct_ToggleCinematicMode` (Wave A1-1 / A2-1; UNVERIFIED).
+    pub cinematic_mode: Option<bool>,
+    /// Active player input lock state toggled by `Engine.SeqAct_ToggleInput` (Wave A1-1 / A2-1; UNVERIFIED).
+    pub input_locked: Option<bool>,
     /// Bounded Kismet runtime telemetry snapshot (`Phase 2B`; UNVERIFIED).
     pub kismet_diagnostics: ow_mission::kismet::KismetRuntimeDiagnostics,
     pub diagnostics: Vec<GameplayStop>,
@@ -208,6 +220,11 @@ impl Default for GameplayStepReply {
             kismet_mission_cmds: Vec::new(),
             kismet_door_cmds: Vec::new(),
             kismet_collision_toggles: Vec::new(),
+            visibility_overrides: Vec::new(),
+            switch_commands: Vec::new(),
+            attachment_commands: Vec::new(),
+            cinematic_mode: None,
+            input_locked: None,
             kismet_diagnostics: ow_mission::kismet::KismetRuntimeDiagnostics::default(),
             diagnostics: Vec::new(),
         }
@@ -228,6 +245,8 @@ const _: fn() = || {
     is_send::<ow_mission::kismet::KismetMissionCommand>();
     is_send::<ow_mission::kismet::KismetDoorCommand>();
     is_send::<crate::world::kismet_runtime::KismetCollisionToggleCommand>();
+    is_send::<crate::world::kismet_runtime::KismetSwitchCommand>();
+    is_send::<crate::world::kismet_runtime::KismetAttachmentCommand>();
     is_send::<ow_mission::kismet::KismetRuntimeDiagnostics>();
 };
 
@@ -1773,6 +1792,11 @@ impl GameplayWorld {
             kismet_mission_cmds: kismet_out.mission_cmds,
             kismet_door_cmds: kismet_out.door_cmds,
             kismet_collision_toggles: kismet_out.collision_toggles,
+            visibility_overrides: kismet_out.visibility_overrides,
+            switch_commands: kismet_out.switch_cmds,
+            attachment_commands: kismet_out.attachment_cmds,
+            cinematic_mode: kismet_out.cinematic_mode,
+            input_locked: kismet_out.input_locked,
             kismet_diagnostics: kismet_out.diagnostics,
             diagnostics,
         }
@@ -1952,6 +1976,12 @@ impl GameplayStep for GameplayWorldLink {
                 self.last.kismet_ai_cmds.clear();
                 self.last.kismet_mission_cmds.clear();
                 self.last.kismet_door_cmds.clear();
+                self.last.kismet_collision_toggles.clear();
+                self.last.visibility_overrides.clear();
+                self.last.switch_commands.clear();
+                self.last.attachment_commands.clear();
+                self.last.cinematic_mode = None;
+                self.last.input_locked = None;
                 self.last.matinee_presentation =
                     crate::world::matinee::MatineePresentationFrame::default();
                 self.last.clone()

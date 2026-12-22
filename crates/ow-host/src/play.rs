@@ -426,10 +426,11 @@ pub use drawer::{
     RenderFrameInterpolator, WorldSkeletalPropLayer, angel_vog_live_overrides_from_params,
     classify_impact_surface_and_decal, collect_cooked_tfc_source_stamps,
     companion_camera_telemetry_path, deduplicate_world_skeletal_placements,
-    filter_decoded_world_skeletal_props_against_positions, is_excluded_world_skeletal_prop,
-    is_rotating_fan_name, live_render_overrides_from_params, load_world_map_extras_cpu,
-    mission_tracker_unlocked_for_hud, post_process_live_overrides_from_params,
-    render_projectile_visual_frame, render_projectile_visual_frame_with_surface,
+    extract_merged_soundscape_from_scene, filter_decoded_world_skeletal_props_against_positions,
+    is_excluded_world_skeletal_prop, is_rotating_fan_name, live_render_overrides_from_params,
+    load_world_map_extras_cpu, merge_soundscape_extraction, mission_tracker_unlocked_for_hud,
+    post_process_live_overrides_from_params, render_projectile_visual_frame,
+    render_projectile_visual_frame_with_surface, resolve_and_apply_actor_visibility,
     split_bullymong_piles_for_sm3,
 };
 #[allow(unused_imports)]
@@ -460,6 +461,9 @@ pub use vendor_cards::HOST_PREVIEW_MIN_SKILL_POINTS;
 /// altering [`Snapshot`] or `play/input.rs` (**UNVERIFIED** host wiring).
 /// Live VM-native Kismet + Matinee presentation state bridged from [`PlayWorld`] to
 /// [`PlayDrawer`] over the shared [`ActionBridge`] side channel (`Phase 4A`; **UNVERIFIED**).
+/// Maximum buffered dynamic actor visibility overrides retained on `PlayWorld` (`UNVERIFIED`).
+const MAX_PENDING_VISIBILITY_OVERRIDES: usize = 256;
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct KismetPresentationBridgeUpdate {
     /// Active sanitized `SeqAct_CameraFade` state (`None` clears any previous live fade).
@@ -472,6 +476,12 @@ pub(super) struct KismetPresentationBridgeUpdate {
     pub matinee_slomo_scale: Option<f32>,
     /// One-shot `InterpTrackAkEvent` Wwise event names fired by live Matinee tracks this frame.
     pub matinee_ak_events: Vec<String>,
+    /// Dynamic actor visibility overrides (`(actor_path, visible)`) from live Kismet/Matinee
+    /// (`SeqAct_ToggleHidden` / `InterpTrackVisibility`; Wave A2-1; **UNVERIFIED**).
+    pub visibility_overrides: Vec<(String, bool)>,
+    /// When `true`, `PlayDrawer` resets all registered dynamic actors to `initially_hidden`
+    /// (emitted on map reload / reset; Wave A2-1; **UNVERIFIED**).
+    pub reset_actor_visibility: bool,
 }
 
 /// Bounded live VM-native Kismet + Matinee runtime telemetry tracked inside [`PlayWorld`]
@@ -987,8 +997,22 @@ fn publish_kismet_presentation(bridge: &ActionBridge, mut update: KismetPresenta
                     existing.matinee_ak_events.push(ev);
                 }
             }
+            if update.reset_actor_visibility {
+                existing.reset_actor_visibility = true;
+                existing.visibility_overrides.clear();
+            }
+            for ov in update.visibility_overrides.drain(..) {
+                if existing.visibility_overrides.len() >= MAX_PENDING_VISIBILITY_OVERRIDES {
+                    existing.visibility_overrides.remove(0);
+                }
+                existing.visibility_overrides.push(ov);
+            }
         } else {
             update.matinee_ak_events.truncate(MAX_KISMET_MATINEE_ITEMS);
+            if update.visibility_overrides.len() > MAX_PENDING_VISIBILITY_OVERRIDES {
+                let drop_n = update.visibility_overrides.len() - MAX_PENDING_VISIBILITY_OVERRIDES;
+                update.visibility_overrides.drain(0..drop_n);
+            }
             entry.kismet_presentation = Some(update);
         }
     }
@@ -1676,6 +1700,24 @@ pub struct PlayWorld {
     recent_kismet_ai_cmds: std::collections::VecDeque<ow_mission::kismet::KismetAiCommand>,
     /// Bounded FIFO log of recent live `KismetMissionCommand`s (`MAX_KISMET_LIVE_COMMAND_LOG`; **UNVERIFIED**).
     recent_kismet_mission_cmds: std::collections::VecDeque<ow_mission::kismet::KismetMissionCommand>,
+    /// Bounded queue of live dynamic actor visibility overrides (`(actor_path, visible)`) drained by
+    /// `PlayDrawer` or tests, cleared on map reload / reset (Wave A2-1; **UNVERIFIED**).
+    pending_visibility_overrides: std::collections::VecDeque<(String, bool)>,
+    /// Bounded FIFO log of recent live `KismetSwitchCommand`s (`ShovelSwitch`, etc.; Wave A2-1; **UNVERIFIED**).
+    recent_kismet_switch_cmds:
+        std::collections::VecDeque<crate::world::kismet_runtime::KismetSwitchCommand>,
+    /// Bounded FIFO log of recent live `KismetAttachmentCommand`s (Wave A2-1; **UNVERIFIED**).
+    recent_kismet_attachment_cmds:
+        std::collections::VecDeque<crate::world::kismet_runtime::KismetAttachmentCommand>,
+    /// Authoritative live Kismet `ShovelSwitch` state (`1` = held in hand, `0` = planted/hidden)
+    /// synchronized in lockstep with `InterpActor_30` visibility (Wave A2-1; **UNVERIFIED**).
+    live_claptrap_shovel_switch: Option<i32>,
+    /// True once live Kismet unhid the planted snow shovel `InterpActor_30` (Wave A2-1; **UNVERIFIED**).
+    live_planted_shovel_visible: bool,
+    /// Active cinematic mode toggled by `Engine.SeqAct_ToggleCinematicMode` (Wave A2-1; **UNVERIFIED**).
+    live_kismet_cinematic_mode: Option<bool>,
+    /// Active player input lock toggled by `Engine.SeqAct_ToggleInput` (Wave A2-1; **UNVERIFIED**).
+    live_kismet_input_locked: Option<bool>,
     /// Optional full [`crate::movement::level::LevelCollision`] holding dynamic blocking volumes,
     /// per-source labels, and dynamic door/InterpActor rigid collision transforms (Wave G2-1; **UNVERIFIED**).
     level_collision: Option<crate::movement::level::LevelCollision>,
@@ -2304,6 +2346,13 @@ impl PlayWorld {
             next_kismet_dialog_line_id: 0x4B49_534D_0000_0001,
             recent_kismet_ai_cmds: std::collections::VecDeque::new(),
             recent_kismet_mission_cmds: std::collections::VecDeque::new(),
+            pending_visibility_overrides: std::collections::VecDeque::new(),
+            recent_kismet_switch_cmds: std::collections::VecDeque::new(),
+            recent_kismet_attachment_cmds: std::collections::VecDeque::new(),
+            live_claptrap_shovel_switch: None,
+            live_planted_shovel_visible: false,
+            live_kismet_cinematic_mode: None,
+            live_kismet_input_locked: None,
             level_collision: None,
             last_door_bvh_state: DetMap::new(),
             collision_source_labels: DetMap::new(),
@@ -3394,6 +3443,7 @@ impl PlayWorld {
         self.last_boss_intro_flavortext_played = false;
         self.dialog_subtitle = None;
         self.dialog_subtitle_queue.clear();
+        self.reset_kismet_dynamic_actor_state();
         if !is_early_campaign_story_map(&self.map_label) || is_front_end_menu_map(&self.map_label) {
             self.early_campaign = None;
             self.last_early_campaign_actors.clear();
@@ -3999,6 +4049,7 @@ impl PlayWorld {
         self.entered_live_play = true;
         self.dialog_subtitle = None;
         self.dialog_subtitle_queue.clear();
+        self.reset_kismet_dynamic_actor_state();
         self.saved_campaign_state = Some(target.campaign_save.clone());
         let dest_map = target.destination_map.clone();
         let target_upk_path = self
@@ -9180,6 +9231,83 @@ impl PlayWorld {
         &self.recent_kismet_mission_cmds
     }
 
+    /// Drains all buffered dynamic actor visibility overrides (`(actor_path, visible)`) queued by
+    /// live Kismet `SeqAct_ToggleHidden` / Matinee `InterpTrackVisibility` (Wave A2-1; **UNVERIFIED**).
+    pub fn take_pending_visibility_overrides(&mut self) -> Vec<(String, bool)> {
+        self.pending_visibility_overrides.drain(..).collect()
+    }
+
+    /// Read-only view of queued dynamic actor visibility overrides awaiting drain (Wave A2-1; **UNVERIFIED**).
+    pub fn pending_visibility_overrides(&self) -> &std::collections::VecDeque<(String, bool)> {
+        &self.pending_visibility_overrides
+    }
+
+    /// Authoritative live Kismet `ShovelSwitch` value (`1` = held in hand, `0` = planted/hidden),
+    /// if received from `Behavior_ChangeInstanceDataSwitch` (Wave A2-1; **UNVERIFIED**).
+    pub fn live_claptrap_shovel_switch(&self) -> Option<i32> {
+        self.live_claptrap_shovel_switch
+    }
+
+    /// True once live Kismet unhid the planted snow shovel `InterpActor_30` (Wave A2-1; **UNVERIFIED**).
+    pub fn live_planted_shovel_visible(&self) -> bool {
+        self.live_planted_shovel_visible
+    }
+
+    /// Active cinematic mode toggled by `Engine.SeqAct_ToggleCinematicMode` (Wave A2-1; **UNVERIFIED**).
+    pub fn live_kismet_cinematic_mode(&self) -> Option<bool> {
+        self.live_kismet_cinematic_mode
+    }
+
+    /// Active player input lock toggled by `Engine.SeqAct_ToggleInput` (Wave A2-1; **UNVERIFIED**).
+    pub fn live_kismet_input_locked(&self) -> Option<bool> {
+        self.live_kismet_input_locked
+    }
+
+    /// Borrows the bounded FIFO log of recent live `KismetSwitchCommand`s (Wave A2-1; **UNVERIFIED**).
+    pub fn recent_kismet_switch_cmds(
+        &self,
+    ) -> &std::collections::VecDeque<crate::world::kismet_runtime::KismetSwitchCommand> {
+        &self.recent_kismet_switch_cmds
+    }
+
+    /// Borrows the bounded FIFO log of recent live `KismetAttachmentCommand`s (Wave A2-1; **UNVERIFIED**).
+    pub fn recent_kismet_attachment_cmds(
+        &self,
+    ) -> &std::collections::VecDeque<crate::world::kismet_runtime::KismetAttachmentCommand> {
+        &self.recent_kismet_attachment_cmds
+    }
+
+    /// Clears buffered dynamic actor visibility overrides, `ShovelSwitch` lockstep state, and
+    /// Kismet cinematic/input flags on map reload or reset (Wave A2-1; **UNVERIFIED**).
+    pub fn reset_kismet_dynamic_actor_state(&mut self) {
+        self.pending_visibility_overrides.clear();
+        self.recent_kismet_switch_cmds.clear();
+        self.recent_kismet_attachment_cmds.clear();
+        self.live_claptrap_shovel_switch = None;
+        self.live_planted_shovel_visible = false;
+        self.live_kismet_cinematic_mode = None;
+        self.live_kismet_input_locked = None;
+        if let Some(bridge) = self.action_bridge.as_ref() {
+            publish_kismet_presentation(
+                bridge,
+                KismetPresentationBridgeUpdate {
+                    reset_actor_visibility: true,
+                    ..KismetPresentationBridgeUpdate::default()
+                },
+            );
+        }
+    }
+
+    fn push_pending_visibility_override(&mut self, actor_path: String, visible: bool) {
+        if actor_path.trim().is_empty() {
+            return;
+        }
+        if self.pending_visibility_overrides.len() >= MAX_PENDING_VISIBILITY_OVERRIDES {
+            self.pending_visibility_overrides.pop_front();
+        }
+        self.pending_visibility_overrides.push_back((actor_path, visible));
+    }
+
     fn set_kismet_live_authority_internal(&mut self, active: bool) {
         self.kismet_live_authority = active;
         self.kismet_live_telemetry.authority_active = active;
@@ -9213,6 +9341,11 @@ impl PlayWorld {
             self.live_matinee_director_camera = None;
             self.live_matinee_presentation =
                 crate::world::matinee::MatineePresentationFrame::default();
+            self.pending_visibility_overrides.clear();
+            self.live_claptrap_shovel_switch = None;
+            self.live_planted_shovel_visible = false;
+            self.live_kismet_cinematic_mode = None;
+            self.live_kismet_input_locked = None;
             if let Some(bridge) = self.action_bridge.as_ref() {
                 clear_kismet_presentation(bridge);
                 self.kismet_bridge_needs_clear = false;
@@ -9228,6 +9361,11 @@ impl PlayWorld {
                 || !reply.kismet_door_cmds.is_empty()
                 || !reply.kismet_ai_cmds.is_empty()
                 || !reply.kismet_mission_cmds.is_empty()
+                || !reply.visibility_overrides.is_empty()
+                || !reply.switch_commands.is_empty()
+                || !reply.attachment_commands.is_empty()
+                || reply.cinematic_mode.is_some()
+                || reply.input_locked.is_some()
                 || reply.matinee_presentation.director_camera.is_some()
                 || reply.matinee_presentation.fade_alpha.is_some()
                 || reply.matinee_presentation.slomo_scale.is_some()
@@ -9506,6 +9644,86 @@ impl PlayWorld {
                 matinee_ak_names.push(ev.event_name.clone());
             }
         }
+        // 3b. Live dynamic actor visibility overrides (`SeqAct_ToggleHidden` / `InterpTrackVisibility`),
+        //     `Behavior_ChangeInstanceDataSwitch` (`ShovelSwitch`), `SeqAct_AttachToActor`, and
+        //     cinematic/input lock states (Wave A2-1; **UNVERIFIED**).
+        let mut bridged_visibility_overrides: Vec<(String, bool)> = Vec::new();
+        let mut interp_actor_30_unhidden_this_tick = false;
+        let mut interp_actor_30_hidden_this_tick = false;
+        for (actor_path, visible) in &reply.visibility_overrides {
+            let trimmed = actor_path.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            self.push_pending_visibility_override(trimmed.to_string(), *visible);
+            if bridged_visibility_overrides.len() < MAX_PENDING_VISIBILITY_OVERRIDES {
+                bridged_visibility_overrides.push((trimmed.to_string(), *visible));
+            }
+            let leaf = trimmed.rsplit(['.', ':']).next().unwrap_or(trimmed);
+            if leaf.eq_ignore_ascii_case("InterpActor_30") {
+                self.live_planted_shovel_visible = *visible;
+                if *visible {
+                    interp_actor_30_unhidden_this_tick = true;
+                } else {
+                    interp_actor_30_hidden_this_tick = true;
+                }
+            }
+        }
+
+        let mut shovel_switch_detached_this_tick = false;
+        let mut shovel_switch_attached_this_tick = false;
+        for cmd in &reply.switch_commands {
+            if self.recent_kismet_switch_cmds.len() >= MAX_KISMET_LIVE_COMMAND_LOG {
+                self.recent_kismet_switch_cmds.pop_front();
+            }
+            self.recent_kismet_switch_cmds.push_back(cmd.clone());
+            if cmd.switch_name.eq_ignore_ascii_case("ShovelSwitch") {
+                self.live_claptrap_shovel_switch = Some(cmd.new_value);
+                if cmd.new_value == 0 {
+                    shovel_switch_detached_this_tick = true;
+                } else {
+                    shovel_switch_attached_this_tick = true;
+                }
+            }
+        }
+
+        // ShovelSwitch <-> InterpActor_30 lockstep: Claptrap's held hand-shovel (`Bone_FingerR_A`)
+        // never disappears before the planted snow shovel (`InterpActor_30`) becomes visible, and
+        // both shovels never appear simultaneously (Wave A2-1; **UNVERIFIED**).
+        if interp_actor_30_unhidden_this_tick {
+            self.live_claptrap_shovel_switch = Some(0);
+        } else if shovel_switch_detached_this_tick && !self.live_planted_shovel_visible {
+            let planted_path = "TheWorld.PersistentLevel.InterpActor_30".to_string();
+            self.push_pending_visibility_override(planted_path.clone(), true);
+            if bridged_visibility_overrides.len() < MAX_PENDING_VISIBILITY_OVERRIDES {
+                bridged_visibility_overrides.push((planted_path, true));
+            }
+            self.live_planted_shovel_visible = true;
+        } else if shovel_switch_attached_this_tick
+            && !interp_actor_30_hidden_this_tick
+            && self.live_planted_shovel_visible
+        {
+            let planted_path = "TheWorld.PersistentLevel.InterpActor_30".to_string();
+            self.push_pending_visibility_override(planted_path.clone(), false);
+            if bridged_visibility_overrides.len() < MAX_PENDING_VISIBILITY_OVERRIDES {
+                bridged_visibility_overrides.push((planted_path, false));
+            }
+            self.live_planted_shovel_visible = false;
+        }
+
+        for cmd in &reply.attachment_commands {
+            if self.recent_kismet_attachment_cmds.len() >= MAX_KISMET_LIVE_COMMAND_LOG {
+                self.recent_kismet_attachment_cmds.pop_front();
+            }
+            self.recent_kismet_attachment_cmds.push_back(cmd.clone());
+        }
+        if reply.cinematic_mode.is_some() {
+            self.live_kismet_cinematic_mode = reply.cinematic_mode;
+        }
+        if reply.input_locked.is_some() {
+            self.live_kismet_input_locked = reply.input_locked;
+        }
+
         self.live_matinee_director_camera = clean_matinee.director_camera.clone();
         let suppress_fade = self.script.is_some() || self.fly.is_some();
         let bridge_update = KismetPresentationBridgeUpdate {
@@ -9522,6 +9740,8 @@ impl PlayWorld {
             matinee_color_scale: clean_matinee.color_scale,
             matinee_slomo_scale: clean_matinee.slomo_scale,
             matinee_ak_events: matinee_ak_names,
+            visibility_overrides: bridged_visibility_overrides,
+            reset_actor_visibility: false,
         };
         self.live_matinee_presentation = clean_matinee;
         if let Some(bridge) = self.action_bridge.as_ref() {
@@ -14343,6 +14563,44 @@ impl Simulation for PlayWorld {
                         .is_some_and(|&rem| rem > 0.0)
                     {
                         inst.emissive_tint = [1.4, 0.45, 0.15];
+                    }
+                    // Wire live Kismet `ShovelSwitch` + `InterpActor_30` lockstep as primary
+                    // authority for Claptrap's held hand-shovel (`Bone_FingerR_A`) whenever live
+                    // Kismet is active or has emitted `ShovelSwitch` (Wave A2-1; **UNVERIFIED**).
+                    if pose.id == "claptrap"
+                        && (self.kismet_live_authority || self.live_claptrap_shovel_switch.is_some())
+                    {
+                        let authoritative_prop = match pose.anim_role {
+                            ow_assets::story_cast::StoryAnimRole::IntroDig => {
+                                if self.live_planted_shovel_visible
+                                    || self.live_claptrap_shovel_switch == Some(0)
+                                {
+                                    ow_assets::story_cast::StoryHeldPropKind::None
+                                } else {
+                                    ow_assets::story_cast::StoryHeldPropKind::Shovel
+                                }
+                            }
+                            _ if self.live_claptrap_shovel_switch == Some(1)
+                                && !self.live_planted_shovel_visible =>
+                            {
+                                ow_assets::story_cast::StoryHeldPropKind::Shovel
+                            }
+                            _ => pose.held_prop(),
+                        };
+                        if let Some((_, existing)) = story_actor_pose_overrides
+                            .iter_mut()
+                            .find(|(id, _)| id == "claptrap")
+                        {
+                            existing.held_prop = Some(authoritative_prop);
+                        } else {
+                            story_actor_pose_overrides.push((
+                                "claptrap".to_string(),
+                                crate::story_actors::StoryActorPoseOverride {
+                                    held_prop: Some(authoritative_prop),
+                                    ..crate::story_actors::StoryActorPoseOverride::default()
+                                },
+                            ));
+                        }
                     }
                     story_actors.push(inst);
                 }
