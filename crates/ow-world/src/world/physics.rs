@@ -10,6 +10,7 @@
 //! (`LayerAbsent`), and unread branch (`NotRead`) runs before any heap write.
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use ow_core::num::{atan2_f64, cos_f64, round_half_even, sin_f64, sqrt_f64, trunc_i32, trunc_i64_wrap_i32};
 use ow_core::units::Rotator;
@@ -40,6 +41,30 @@ const MIN_PHYSICS_DT: f32 = 0.0003;
 const ZERO_MOVE_EPS: f32 = 0.0001;
 /// `Pawn.physWalking` max sub-step duration (section 4).
 const MAX_WALKING_SUBSTEP: f32 = 0.05;
+/// `Pawn.physFalling` max sub-step duration (`NATIVE_PLAYER_MOVEMENT.md` section 7.3; UNVERIFIED).
+const MAX_FALLING_SUBSTEP: f32 = 0.05;
+/// Maximum sub-steps executed per physics tick for 3D walking/falling (host safety cap; UNVERIFIED).
+pub const MAX_PHYSICS_SUBSTEPS: usize = 8;
+/// Maximum wall/ramp slide iterations per substep (host tuning; UNVERIFIED).
+const MAX_SLIDE_ITERS: usize = 4;
+/// Fallback downward gravity acceleration (uu/s^2) when `WorldInfo.WorldGravityZ` is absent or zero (UNVERIFIED).
+pub const DEFAULT_GRAVITY_Z: f32 = -980.0;
+/// Fallback walkable floor normal Z cosine threshold (`WalkableFloorZ` absent; UNVERIFIED).
+pub const DEFAULT_WALKABLE_FLOOR_Z: f32 = 0.7;
+/// Fallback maximum stair step-up height, uu (`MaxStepHeight` absent; UNVERIFIED).
+pub const DEFAULT_MAX_STEP_HEIGHT: f32 = 35.0;
+/// Fallback terminal velocity magnitude, uu/s (`PhysicsVolume.TerminalVelocity` absent; UNVERIFIED).
+pub const DEFAULT_TERMINAL_VELOCITY: f32 = 4000.0;
+/// Fallback physics-volume fluid friction while falling (`PhysicsVolume.FluidFriction` absent; UNVERIFIED).
+const DEFAULT_FLUID_FRICTION: f32 = 0.3;
+/// Fallback horizontal air control factor (`Pawn.AirControl` absent; UNVERIFIED).
+const DEFAULT_AIR_CONTROL: f32 = 0.11;
+/// Fallback capsule radius, uu, when `CylinderComponent`/`CollisionRadius` is absent (UNVERIFIED).
+pub const DEFAULT_CAPSULE_RADIUS: f32 = 42.0;
+/// Fallback capsule half-height, uu, when `CylinderComponent`/`CollisionHeight` is absent (UNVERIFIED).
+pub const DEFAULT_CAPSULE_HALF_HEIGHT: f32 = 80.0;
+/// Extra downward floor-snap probe margin beyond `MaxStepHeight`, uu (host tuning; UNVERIFIED).
+const FLOOR_SNAP_EXTRA: f32 = 2.0;
 /// `Mesh.RootMotionMode == RMM_Accel` (section 4).
 const RMM_ACCEL: u8 = 3;
 /// `ActiveSpecialNavMeshMove == GBXNAVSPECIALMOVE_ForceMoveToDestination` (section 4).
@@ -48,6 +73,100 @@ const SPECIAL_MOVE_REGULAR_WALKING: u8 = 2;
 const FIX_MODE_SKIP_UPDATE_ANCHOR: u8 = 4;
 
 const HALF_TURN: f64 = 32768.0;
+
+// ---------------------------------------------------------------------------------------------------------------
+// Pluggable 3D World Collision Backend (zero extra crate dependencies; UNVERIFIED host interface)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Result of a 3D vertical-capsule sweep against world collision geometry (`UNVERIFIED` host interface).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CapsuleSweepHit {
+    /// Fraction of the sweep completed (`0.0..=1.0`; `1.0` when unobstructed).
+    pub fraction: f32,
+    /// Ending capsule center after the sweep (stopped short of impact surface by the backend's skin margin).
+    pub end: [f32; 3],
+    /// Unit surface normal at the point of impact (`[0.0, 0.0, 0.0]` when `hit == false`).
+    pub normal: [f32; 3],
+    /// True when the sweep impacted solid geometry before reaching `start + delta`.
+    pub hit: bool,
+    /// True when the sweep started penetrating solid geometry.
+    pub start_penetrating: bool,
+}
+
+/// Result of a downward floor probe beneath a vertical capsule (`UNVERIFIED` host interface).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FloorTraceHit {
+    /// World-space Z height of the supporting floor surface (so resting capsule center Z is `floor_z + half_height`).
+    pub floor_z: f32,
+    /// Unit surface normal of the hit floor.
+    pub normal: [f32; 3],
+    /// True when the provider considers the surface walkable (physics also checks the pawn's `WalkableFloorZ`).
+    pub walkable: bool,
+}
+
+/// Pluggable 3D world collision backend stored in a [`Vm`] service slot so `ow-world` executes real 3D
+/// `physWalking`, `physFalling`, and `physNavMeshWalking` without depending on `ow-assets`
+/// (`UNVERIFIED` host interface).
+pub trait WorldCollisionProvider: Send + Sync {
+    /// Sweeps a vertical capsule of `(radius, half_height)` from `start` by `delta`.
+    fn sweep_capsule(&self, start: [f32; 3], delta: [f32; 3], radius: f32, half_height: f32) -> CapsuleSweepHit;
+
+    /// Traces downward from `origin` by up to `max_drop` to locate supporting floor geometry.
+    fn find_floor(&self, origin: [f32; 3], radius: f32, half_height: f32, max_drop: f32) -> Option<FloorTraceHit>;
+
+    /// Returns `true` if a vertical capsule of `(radius, half_height)` at `center` penetrates world geometry.
+    fn encroaches_world(&self, center: [f32; 3], radius: f32, half_height: f32) -> bool;
+}
+
+/// VM service slot holding the optional [`WorldCollisionProvider`].
+#[derive(Clone, Default)]
+pub struct WorldCollisionService {
+    provider: Option<Arc<dyn WorldCollisionProvider>>,
+}
+
+/// Installs (or replaces) a [`WorldCollisionProvider`] on `vm` (`ParityMode::Off` only; no-op in
+/// `ParityMode::Reference` so Reference remains write-free and invariant).
+pub fn install_world_collision_provider(
+    vm: &mut Vm,
+    provider: Arc<dyn WorldCollisionProvider>,
+) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(());
+    }
+    let svc = match vm.service::<WorldCollisionService>() {
+        Some(s) => s,
+        None => vm.add_service(WorldCollisionService::default())?,
+    };
+    let mut guard = svc
+        .try_borrow_mut()
+        .map_err(|_| VmError::ServiceBorrowed("ow_world::world::physics::WorldCollisionService"))?;
+    guard.provider = Some(provider);
+    Ok(())
+}
+
+/// Clears any installed [`WorldCollisionProvider`] on `vm` (`ParityMode::Off` only; no-op in `Reference`).
+pub fn clear_world_collision_provider(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(());
+    }
+    if let Some(svc) = vm.service::<WorldCollisionService>() {
+        let mut guard = svc
+            .try_borrow_mut()
+            .map_err(|_| VmError::ServiceBorrowed("ow_world::world::physics::WorldCollisionService"))?;
+        guard.provider = None;
+    }
+    Ok(())
+}
+
+/// Returns the installed [`WorldCollisionProvider`] when in `ParityMode::Off`, or `None` in
+/// `ParityMode::Reference` or when no provider is installed.
+pub fn world_collision_provider(vm: &Vm) -> Option<Arc<dyn WorldCollisionProvider>> {
+    if vm.parity != ParityMode::Off {
+        return None;
+    }
+    let svc = vm.service::<WorldCollisionService>()?;
+    svc.try_borrow().ok().and_then(|g| g.provider.as_ref().map(Arc::clone))
+}
 
 fn script(what: &str, message: impl Into<String>) -> VmError {
     VmError::Script { function: what.to_string(), message: format!("{what}: {}", message.into()) }
@@ -580,6 +699,573 @@ enum WalkPlan {
         vel_prop: PropId,
         vel: [f32; 3],
     },
+    /// 3D collision-backed walking/falling simulation step (`WorldCollisionProvider` installed, `ParityMode::Off`;
+    /// UNVERIFIED host physics).
+    Simulated3D {
+        loc_prop: PropId,
+        loc: [f32; 3],
+        accel_prop: PropId,
+        accel: [f32; 3],
+        vel_prop: PropId,
+        vel: [f32; 3],
+        floor_prop: Option<PropId>,
+        floor_normal: [f32; 3],
+        phys_prop: PropId,
+        final_physics: u8,
+        base_prop: Option<PropId>,
+        clear_base: bool,
+    },
+}
+
+impl WalkPlan {
+    fn final_physics(&self, default_mode: u8) -> u8 {
+        match self {
+            WalkPlan::Simulated3D { final_physics, .. } => *final_physics,
+            _ => default_mode,
+        }
+    }
+}
+
+fn finite_vec3(v: [f32; 3]) -> bool {
+    v.iter().all(|c| c.is_finite())
+}
+
+fn len_horiz_f64(v: [f32; 3]) -> f64 {
+    sqrt_f64(f64::from(v[0]) * f64::from(v[0]) + f64::from(v[1]) * f64::from(v[1]))
+}
+
+fn len_3d_f64(v: [f32; 3]) -> f64 {
+    sqrt_f64(
+        f64::from(v[0]) * f64::from(v[0])
+            + f64::from(v[1]) * f64::from(v[1])
+            + f64::from(v[2]) * f64::from(v[2]),
+    )
+}
+
+fn normalize_horiz(v: [f32; 3]) -> Option<[f32; 2]> {
+    let len = len_horiz_f64(v);
+    if !len.is_finite() || len <= 1e-6 {
+        return None;
+    }
+    let out = [(f64::from(v[0]) / len) as f32, (f64::from(v[1]) / len) as f32];
+    (out[0].is_finite() && out[1].is_finite()).then_some(out)
+}
+
+fn along_plane_3d(v: [f32; 3], n: [f32; 3]) -> [f32; 3] {
+    let d = f64::from(v[0]) * f64::from(n[0])
+        + f64::from(v[1]) * f64::from(n[1])
+        + f64::from(v[2]) * f64::from(n[2]);
+    [
+        (f64::from(v[0]) - f64::from(n[0]) * d) as f32,
+        (f64::from(v[1]) - f64::from(n[1]) * d) as f32,
+        (f64::from(v[2]) - f64::from(n[2]) * d) as f32,
+    ]
+}
+
+fn validate_sweep_hit(hit: CapsuleSweepHit, what: &str) -> Result<CapsuleSweepHit, VmError> {
+    if !hit.fraction.is_finite() || !finite_vec3(hit.end) || !finite_vec3(hit.normal) {
+        return Err(script(what, "collision provider returned non-finite sweep result"));
+    }
+    Ok(CapsuleSweepHit {
+        fraction: hit.fraction.clamp(0.0, 1.0),
+        ..hit
+    })
+}
+
+fn validate_floor_hit(hit: FloorTraceHit, what: &str) -> Result<FloorTraceHit, VmError> {
+    if !hit.floor_z.is_finite() || !finite_vec3(hit.normal) {
+        return Err(script(what, "collision provider returned non-finite floor result"));
+    }
+    Ok(hit)
+}
+
+fn is_object_resident(vm: &Vm, o: ObjRef) -> bool {
+    let Ok(x) = vm.space.heap.get(o) else {
+        return false;
+    };
+    let defined = vm
+        .space
+        .classes
+        .get_layout(x.class)
+        .is_some_and(|l| l.is_defined() && x.slots.len() >= l.slot_count() as usize);
+    defined && !vm.defs.is_unloaded(&vm.space, o) && !vm.defs.is_failed(&vm.space, o)
+}
+
+/// Reads positive finite `(radius, half_height)` from `CylinderComponent` / `CollisionComponent` (when resident)
+/// or directly from `pawn`, falling back to `(DEFAULT_CAPSULE_RADIUS, DEFAULT_CAPSULE_HALF_HEIGHT)` (UNVERIFIED).
+fn read_pawn_capsule(vm: &Vm, pawn: ObjRef, what: &str) -> Result<(f32, f32), VmError> {
+    for comp_name in ["CylinderComponent", "CollisionComponent"] {
+        if let Some(comp) = opt_object(vm, pawn, comp_name, what)?
+            && is_object_resident(vm, comp)
+        {
+            let r = opt_float(vm, comp, "CollisionRadius", 0.0, what)?;
+            let h = opt_float(vm, comp, "CollisionHeight", 0.0, what)?;
+            if r > 0.0 && h > 0.0 {
+                return Ok((r, h));
+            }
+        }
+    }
+    let r = opt_float(vm, pawn, "CollisionRadius", 0.0, what)?;
+    let h = opt_float(vm, pawn, "CollisionHeight", 0.0, what)?;
+    Ok((
+        if r > 0.0 { r } else { DEFAULT_CAPSULE_RADIUS },
+        if h > 0.0 { h } else { DEFAULT_CAPSULE_HALF_HEIGHT },
+    ))
+}
+
+/// Reads `WorldInfo.WorldGravityZ` from `pawn.WorldInfo` or the world's `Actors` service when resident and non-zero,
+/// falling back to [`DEFAULT_GRAVITY_Z`] (`-980.0` uu/s^2; UNVERIFIED).
+fn read_world_gravity_z(vm: &Vm, pawn: ObjRef, what: &str) -> Result<f32, VmError> {
+    let wi_opt = opt_object(vm, pawn, "WorldInfo", what)?.or_else(|| {
+        vm.service::<actors::Actors>()
+            .and_then(|a| a.try_borrow().ok().and_then(|g| g.world_info()))
+    });
+    if let Some(wi) = wi_opt
+        && is_object_resident(vm, wi)
+    {
+        let g = opt_float(vm, wi, "WorldGravityZ", 0.0, what)?;
+        if g != 0.0 {
+            return Ok(g);
+        }
+    }
+    Ok(DEFAULT_GRAVITY_Z)
+}
+
+/// Attempts a single UE3-style step-up over an obstacle up to `max_step_height` uu tall (UNVERIFIED host step-up):
+/// sweep up by `max_step_height`, sweep across horizontally by `across`, probe downward with `find_floor`, and
+/// confirm the landing surface is walkable and non-penetrating.
+fn try_step_up_3d(
+    provider: &dyn WorldCollisionProvider,
+    start: [f32; 3],
+    across: [f32; 3],
+    radius: f32,
+    half_height: f32,
+    max_step_height: f32,
+    walkable_floor_z: f32,
+    what: &str,
+) -> Result<Option<([f32; 3], [f32; 3])>, VmError> {
+    let across_len = len_horiz_f64(across);
+    if max_step_height <= 0.0 || across_len < f64::from(ZERO_MOVE_EPS) {
+        return Ok(None);
+    }
+    let up = validate_sweep_hit(
+        provider.sweep_capsule(start, [0.0, 0.0, max_step_height], radius, half_height),
+        what,
+    )?;
+    let lifted = up.end[2] - start[2];
+    if up.start_penetrating || !lifted.is_finite() || lifted <= 0.05 {
+        return Ok(None);
+    }
+    let over = validate_sweep_hit(
+        provider.sweep_capsule(up.end, [across[0], across[1], 0.0], radius, half_height),
+        what,
+    )?;
+    if over.start_penetrating {
+        return Ok(None);
+    }
+    let net_dx = over.end[0] - start[0];
+    let net_dy = over.end[1] - start[1];
+    let net_horiz = len_horiz_f64([net_dx, net_dy, 0.0]);
+    if net_horiz < f64::from(ZERO_MOVE_EPS) || net_horiz < 0.25 * across_len.min(1.0) {
+        return Ok(None);
+    }
+    let Some(raw_floor) = provider.find_floor(over.end, radius, half_height, lifted + FLOOR_SNAP_EXTRA) else {
+        return Ok(None);
+    };
+    let floor = validate_floor_hit(raw_floor, what)?;
+    if !floor.walkable || floor.normal[2] < walkable_floor_z {
+        return Ok(None);
+    }
+    let target_z = floor.floor_z + half_height;
+    if !target_z.is_finite() || target_z - start[2] > max_step_height + 0.5 {
+        return Ok(None);
+    }
+    let candidate = [over.end[0], over.end[1], target_z];
+    if !finite_vec3(candidate) || provider.encroaches_world(candidate, radius, half_height) {
+        return Ok(None);
+    }
+    Ok(Some((candidate, floor.normal)))
+}
+
+/// 3D collision-backed `Pawn.physWalking` preflight simulation (`WorldCollisionProvider` installed,
+/// `ParityMode::Off`; host physics tunings UNVERIFIED in the running game).
+fn preflight_walking_3d(
+    vm: &Vm,
+    pawn: ObjRef,
+    dt: f32,
+    provider: &dyn WorldCollisionProvider,
+    what: &str,
+) -> Result<WalkPlan, VmError> {
+    let controller = opt_object(vm, pawn, "Controller", what)?;
+    let b_run_no_ctrl = opt_bool(vm, pawn, "bRunPhysicsWithNoController", false, what)?;
+    if controller.is_none() && !b_run_no_ctrl {
+        let accel_prop = opt_vec3_prop(vm, pawn, "Acceleration", what)?.map(|(p, _)| p);
+        let vel_prop = opt_vec3_prop(vm, pawn, "Velocity", what)?.map(|(p, _)| p);
+        return Ok(WalkPlan::ZeroAndReturn { accel_prop, vel_prop });
+    }
+    if let Some(ctrl) = controller {
+        require_resident(vm, ctrl, what, "Pawn.Controller")?;
+    }
+
+    let (loc_prop, mut loc) = read_vec3_prop(vm, pawn, "Location", what)?;
+    let (vel_prop, mut vel) = read_vec3_prop(vm, pawn, "Velocity", what)?;
+    let (accel_prop, mut accel) = read_vec3_prop(vm, pawn, "Acceleration", what)?;
+    let phys_prop = req_prop(vm, pawn, "Physics", what)?.0;
+    let floor_opt = opt_vec3_prop(vm, pawn, "Floor", what)?;
+    let floor_prop = floor_opt.map(|(p, _)| p);
+    let mut floor_normal = floor_opt.map_or([0.0, 0.0, 1.0], |(_, n)| n);
+    let base_prop = scalar_prop_opt(vm, pawn, "Base", what)?.map(|(p, _, _)| p);
+
+    let ground_speed = opt_float(vm, pawn, "GroundSpeed", 0.0, what)?;
+    let accel_rate = opt_float(vm, pawn, "AccelRate", 0.0, what)?;
+    let braking_decel = opt_float(vm, pawn, "BrakingDeceleration", 0.0, what)?.max(0.0);
+    let max_step_height = opt_float(vm, pawn, "MaxStepHeight", DEFAULT_MAX_STEP_HEIGHT, what)?.max(0.0);
+    let walkable_floor_z = opt_float(vm, pawn, "WalkableFloorZ", DEFAULT_WALKABLE_FLOOR_Z, what)?.clamp(0.0, 1.0);
+    let (radius, half_height) = read_pawn_capsule(vm, pawn, what)?;
+
+    let physics_volume = opt_object(vm, pawn, "PhysicsVolume", what)?;
+    let mut friction = 8.0f32;
+    let mut zone_vel: Option<[f32; 3]> = None;
+    if let Some(pv) = physics_volume {
+        require_resident(vm, pv, what, "Pawn.PhysicsVolume")?;
+        friction = opt_float(vm, pv, "GroundFriction", 8.0, what)?.max(0.0);
+        if opt_bool(vm, pv, "bVelocityAffectsWalking", false, what)? {
+            zone_vel = Some(read_vec3_prop(vm, pv, "ZoneVelocity", what)?.1);
+        }
+    }
+
+    vel[2] = 0.0;
+    accel[2] = 0.0;
+    // Clamp horizontal acceleration magnitude to `AccelRate` when declared and positive (UNVERIFIED).
+    if accel_rate > 0.0 {
+        let a_len = len_horiz_f64(accel);
+        if a_len > f64::from(accel_rate) {
+            let scale = f64::from(accel_rate) / a_len;
+            accel[0] = (f64::from(accel[0]) * scale) as f32;
+            accel[1] = (f64::from(accel[1]) * scale) as f32;
+        }
+    }
+
+    let mut remaining = dt;
+    let mut substeps = 0usize;
+    let mut final_physics = PHYS_WALKING;
+
+    while remaining > 0.0 && substeps < MAX_PHYSICS_SUBSTEPS {
+        substeps += 1;
+        let sub_dt = remaining.min(MAX_WALKING_SUBSTEP);
+        remaining -= sub_dt;
+
+        vel[2] = 0.0;
+        let a_sq = f64::from(accel[0]) * f64::from(accel[0]) + f64::from(accel[1]) * f64::from(accel[1]);
+        let v_sq = f64::from(vel[0]) * f64::from(vel[0]) + f64::from(vel[1]) * f64::from(vel[1]);
+        if a_sq == 0.0 {
+            if v_sq > 0.0 {
+                let vlen = sqrt_f64(v_sq);
+                let decel = f64::from(braking_decel) + vlen.max(100.0) * f64::from(friction);
+                let new_len = (vlen - decel * f64::from(sub_dt)).max(0.0);
+                let scale = new_len / vlen;
+                vel[0] = (f64::from(vel[0]) * scale) as f32;
+                vel[1] = (f64::from(vel[1]) * scale) as f32;
+            }
+        } else {
+            vel[0] += accel[0] * sub_dt;
+            vel[1] += accel[1] * sub_dt;
+            let new_sq = f64::from(vel[0]) * f64::from(vel[0]) + f64::from(vel[1]) * f64::from(vel[1]);
+            if ground_speed > 0.0 && new_sq > f64::from(ground_speed) * f64::from(ground_speed) {
+                let scale = f64::from(ground_speed) / sqrt_f64(new_sq);
+                vel[0] = (f64::from(vel[0]) * scale) as f32;
+                vel[1] = (f64::from(vel[1]) * scale) as f32;
+            }
+        }
+        if let Some(zv) = zone_vel {
+            vel[0] += zv[0] * 25.0 * sub_dt;
+            vel[1] += zv[1] * 25.0 * sub_dt;
+        }
+        if !finite_vec3(vel) {
+            return Err(script(what, "integrated walking Velocity is not finite"));
+        }
+
+        // Horizontal 3D capsule sweep with ramp projection, step-up, and wall-slide.
+        let mut move_rem = [vel[0] * sub_dt, vel[1] * sub_dt, 0.0];
+        if !finite_vec3(move_rem) {
+            return Err(script(what, "walking move delta is not finite"));
+        }
+        if move_rem[0].abs() >= ZERO_MOVE_EPS || move_rem[1].abs() >= ZERO_MOVE_EPS {
+            let mut stepped = false;
+            let mut slide_normals: Vec<[f32; 2]> = Vec::new();
+            for _ in 0..MAX_SLIDE_ITERS {
+                if len_3d_f64(move_rem) < f64::from(ZERO_MOVE_EPS) {
+                    break;
+                }
+                let hit = validate_sweep_hit(
+                    provider.sweep_capsule(loc, move_rem, radius, half_height),
+                    what,
+                )?;
+                loc = hit.end;
+                if !hit.hit {
+                    break;
+                }
+                let remain_frac = (1.0 - hit.fraction).max(0.0);
+                let left = [
+                    move_rem[0] * remain_frac,
+                    move_rem[1] * remain_frac,
+                    move_rem[2] * remain_frac,
+                ];
+                if hit.normal[2] >= walkable_floor_z && hit.normal[2] > 1e-4 {
+                    // Walkable ramp: redirect horizontal remainder along the ramp plane.
+                    let rise = -(f64::from(hit.normal[0]) * f64::from(left[0])
+                        + f64::from(hit.normal[1]) * f64::from(left[1]))
+                        / f64::from(hit.normal[2]);
+                    let next_rem = [left[0], left[1], rise as f32];
+                    if !finite_vec3(next_rem) {
+                        return Err(script(what, "ramp projection became non-finite"));
+                    }
+                    move_rem = next_rem;
+                    continue;
+                }
+                // Try step-up over obstacles <= MaxStepHeight before sliding along as a wall.
+                if !stepped && max_step_height > 0.0 {
+                    stepped = true;
+                    if let Some((stepped_loc, step_n)) = try_step_up_3d(
+                        provider,
+                        loc,
+                        [left[0], left[1], 0.0],
+                        radius,
+                        half_height,
+                        max_step_height,
+                        walkable_floor_z,
+                        what,
+                    )? {
+                        loc = stepped_loc;
+                        floor_normal = step_n;
+                        break;
+                    }
+                }
+                // Wall slide: strip velocity and remaining displacement pushing into the wall normal.
+                let Some(wall_n) = normalize_horiz(hit.normal) else {
+                    break;
+                };
+                let into_rem = f64::from(left[0]) * f64::from(wall_n[0])
+                    + f64::from(left[1]) * f64::from(wall_n[1]);
+                let slide = [
+                    (f64::from(left[0]) - f64::from(wall_n[0]) * into_rem) as f32,
+                    (f64::from(left[1]) - f64::from(wall_n[1]) * into_rem) as f32,
+                ];
+                let corner_blocked = slide_normals.iter().any(|w| {
+                    f64::from(slide[0]) * f64::from(w[0]) + f64::from(slide[1]) * f64::from(w[1]) < -1e-6
+                });
+                let into_vel = f64::from(vel[0]) * f64::from(wall_n[0])
+                    + f64::from(vel[1]) * f64::from(wall_n[1]);
+                if into_vel < 0.0 {
+                    vel[0] = (f64::from(vel[0]) - f64::from(wall_n[0]) * into_vel) as f32;
+                    vel[1] = (f64::from(vel[1]) - f64::from(wall_n[1]) * into_vel) as f32;
+                }
+                if corner_blocked {
+                    vel[0] = 0.0;
+                    vel[1] = 0.0;
+                    break;
+                }
+                slide_normals.push(wall_n);
+                move_rem = [slide[0], slide[1], 0.0];
+            }
+        }
+
+        // Downward floor check: snap onto walkable floor or transition to PHYS_Falling off a ledge.
+        let max_drop = max_step_height + FLOOR_SNAP_EXTRA;
+        if let Some(raw_floor) = provider.find_floor(loc, radius, half_height, max_drop) {
+            let floor = validate_floor_hit(raw_floor, what)?;
+            if floor.walkable && floor.normal[2] >= walkable_floor_z {
+                let snapped_z = floor.floor_z + half_height;
+                if !snapped_z.is_finite() {
+                    return Err(script(what, "snapped floor Z is not finite"));
+                }
+                loc[2] = snapped_z;
+                floor_normal = floor.normal;
+                vel[2] = 0.0;
+            } else {
+                final_physics = PHYS_FALLING;
+                break;
+            }
+        } else {
+            final_physics = PHYS_FALLING;
+            break;
+        }
+    }
+
+    if !finite_vec3(loc) || !finite_vec3(vel) || !finite_vec3(accel) {
+        return Err(script(what, "3D walking step produced non-finite kinematics"));
+    }
+
+    Ok(WalkPlan::Simulated3D {
+        loc_prop,
+        loc,
+        accel_prop,
+        accel,
+        vel_prop,
+        vel,
+        floor_prop,
+        floor_normal,
+        phys_prop,
+        final_physics,
+        base_prop,
+        clear_base: final_physics == PHYS_FALLING,
+    })
+}
+
+/// 3D collision-backed `Pawn.physFalling` preflight simulation (`WorldCollisionProvider` installed,
+/// `ParityMode::Off`; host physics tunings UNVERIFIED in the running game).
+fn preflight_falling_3d(
+    vm: &Vm,
+    pawn: ObjRef,
+    dt: f32,
+    provider: &dyn WorldCollisionProvider,
+    what: &str,
+) -> Result<WalkPlan, VmError> {
+    if let Some(ctrl) = opt_object(vm, pawn, "Controller", what)? {
+        require_resident(vm, ctrl, what, "Pawn.Controller")?;
+    }
+
+    let (loc_prop, mut loc) = read_vec3_prop(vm, pawn, "Location", what)?;
+    let (vel_prop, mut vel) = read_vec3_prop(vm, pawn, "Velocity", what)?;
+    let (accel_prop, accel) = read_vec3_prop(vm, pawn, "Acceleration", what)?;
+    let phys_prop = req_prop(vm, pawn, "Physics", what)?.0;
+    let floor_opt = opt_vec3_prop(vm, pawn, "Floor", what)?;
+    let floor_prop = floor_opt.map(|(p, _)| p);
+    let mut floor_normal = floor_opt.map_or([0.0, 0.0, 1.0], |(_, n)| n);
+    let base_prop = scalar_prop_opt(vm, pawn, "Base", what)?.map(|(p, _, _)| p);
+
+    let walkable_floor_z = opt_float(vm, pawn, "WalkableFloorZ", DEFAULT_WALKABLE_FLOOR_Z, what)?.clamp(0.0, 1.0);
+    let air_control = opt_float(vm, pawn, "AirControl", DEFAULT_AIR_CONTROL, what)?.clamp(0.0, 1.0);
+    let accel_rate = opt_float(vm, pawn, "AccelRate", 0.0, what)?.max(0.0);
+    let gravity_scale = if scalar_prop_opt(vm, pawn, "GravityScale", what)?.is_some() {
+        opt_float(vm, pawn, "GravityScale", 1.0, what)?
+    } else {
+        opt_float(vm, pawn, "CustomGravityScaling", 1.0, what)?
+    };
+    let world_gravity_z = read_world_gravity_z(vm, pawn, what)?;
+    let gravity_z = (f64::from(world_gravity_z) * f64::from(gravity_scale)) as f32;
+    if !gravity_z.is_finite() {
+        return Err(script(what, "effective gravity acceleration is not finite"));
+    }
+
+    let physics_volume = opt_object(vm, pawn, "PhysicsVolume", what)?;
+    let mut fluid_friction = DEFAULT_FLUID_FRICTION;
+    let mut terminal_velocity = DEFAULT_TERMINAL_VELOCITY;
+    if let Some(pv) = physics_volume {
+        require_resident(vm, pv, what, "Pawn.PhysicsVolume")?;
+        fluid_friction = opt_float(vm, pv, "FluidFriction", DEFAULT_FLUID_FRICTION, what)?.max(0.0);
+        let tv = opt_float(vm, pv, "TerminalVelocity", DEFAULT_TERMINAL_VELOCITY, what)?;
+        if tv > 0.0 {
+            terminal_velocity = tv;
+        }
+    }
+
+    let (radius, half_height) = read_pawn_capsule(vm, pawn, what)?;
+
+    // Horizontal air acceleration scaled by AirControl and capped by AccelRate * AirControl when set (UNVERIFIED).
+    let mut air_accel = [accel[0] * air_control, accel[1] * air_control, 0.0];
+    if accel_rate > 0.0 {
+        let cap = f64::from(accel_rate) * f64::from(air_control);
+        let a_len = len_horiz_f64(air_accel);
+        if a_len > cap && a_len > 0.0 {
+            let scale = cap / a_len;
+            air_accel[0] = (f64::from(air_accel[0]) * scale) as f32;
+            air_accel[1] = (f64::from(air_accel[1]) * scale) as f32;
+        }
+    }
+
+    let mut remaining = dt;
+    let mut substeps = 0usize;
+    let mut final_physics = PHYS_FALLING;
+
+    while remaining > 0.0 && substeps < MAX_PHYSICS_SUBSTEPS {
+        substeps += 1;
+        let sub_dt = remaining.min(MAX_FALLING_SUBSTEP);
+        remaining -= sub_dt;
+
+        let damp = (1.0 - (f64::from(fluid_friction) * f64::from(sub_dt)).min(1.0)).max(0.0);
+        vel[0] = (f64::from(vel[0]) * damp + f64::from(air_accel[0]) * f64::from(sub_dt)) as f32;
+        vel[1] = (f64::from(vel[1]) * damp + f64::from(air_accel[1]) * f64::from(sub_dt)) as f32;
+        vel[2] = (f64::from(vel[2]) * damp + f64::from(gravity_z) * f64::from(sub_dt)) as f32;
+
+        // Clamp total velocity magnitude to TerminalVelocity (UNVERIFIED).
+        let speed = len_3d_f64(vel);
+        if speed > f64::from(terminal_velocity) && speed > 0.0 {
+            let scale = f64::from(terminal_velocity) / speed;
+            vel[0] = (f64::from(vel[0]) * scale) as f32;
+            vel[1] = (f64::from(vel[1]) * scale) as f32;
+            vel[2] = (f64::from(vel[2]) * scale) as f32;
+        }
+        if !finite_vec3(vel) {
+            return Err(script(what, "integrated falling Velocity is not finite"));
+        }
+
+        let mut move_rem = [vel[0] * sub_dt, vel[1] * sub_dt, vel[2] * sub_dt];
+        if !finite_vec3(move_rem) {
+            return Err(script(what, "falling move delta is not finite"));
+        }
+        let mut landed = false;
+        for _ in 0..MAX_SLIDE_ITERS {
+            if len_3d_f64(move_rem) < 1e-6 {
+                break;
+            }
+            let hit = validate_sweep_hit(
+                provider.sweep_capsule(loc, move_rem, radius, half_height),
+                what,
+            )?;
+            loc = hit.end;
+            if !hit.hit {
+                break;
+            }
+            if hit.normal[2] >= walkable_floor_z {
+                vel[2] = 0.0;
+                floor_normal = hit.normal;
+                final_physics = PHYS_WALKING;
+                landed = true;
+                break;
+            }
+            let remain_frac = (1.0 - hit.fraction).max(0.0);
+            let left = [
+                move_rem[0] * remain_frac,
+                move_rem[1] * remain_frac,
+                move_rem[2] * remain_frac,
+            ];
+            move_rem = along_plane_3d(left, hit.normal);
+            let into = f64::from(vel[0]) * f64::from(hit.normal[0])
+                + f64::from(vel[1]) * f64::from(hit.normal[1])
+                + f64::from(vel[2]) * f64::from(hit.normal[2]);
+            if into < 0.0 {
+                vel[0] = (f64::from(vel[0]) - f64::from(hit.normal[0]) * into) as f32;
+                vel[1] = (f64::from(vel[1]) - f64::from(hit.normal[1]) * into) as f32;
+                vel[2] = (f64::from(vel[2]) - f64::from(hit.normal[2]) * into) as f32;
+            }
+            if !finite_vec3(move_rem) || !finite_vec3(vel) {
+                return Err(script(what, "falling wall-slide produced non-finite vector"));
+            }
+        }
+        if landed {
+            break;
+        }
+    }
+
+    if !finite_vec3(loc) || !finite_vec3(vel) {
+        return Err(script(what, "3D falling step produced non-finite kinematics"));
+    }
+
+    Ok(WalkPlan::Simulated3D {
+        loc_prop,
+        loc,
+        accel_prop,
+        accel,
+        vel_prop,
+        vel,
+        floor_prop,
+        floor_normal,
+        phys_prop,
+        final_physics,
+        base_prop,
+        clear_base: final_physics == PHYS_FALLING,
+    })
 }
 
 fn fixed_turn(current: i32, desired: i32, delta_rate: i32) -> i32 {
@@ -882,6 +1568,34 @@ fn commit_walk_plan(vm: &mut Vm, pawn: ObjRef, plan: &WalkPlan, what: &str) -> R
             write_vec3_prop(&mut vm.space, pawn, *accel_prop, *accel, what)?;
             write_vec3_prop(&mut vm.space, pawn, *vel_prop, *vel, what)?;
         }
+        WalkPlan::Simulated3D {
+            loc_prop,
+            loc,
+            accel_prop,
+            accel,
+            vel_prop,
+            vel,
+            floor_prop,
+            floor_normal,
+            phys_prop,
+            final_physics,
+            base_prop,
+            clear_base,
+        } => {
+            write_vec3_prop(&mut vm.space, pawn, *loc_prop, *loc, what)?;
+            write_vec3_prop(&mut vm.space, pawn, *accel_prop, *accel, what)?;
+            write_vec3_prop(&mut vm.space, pawn, *vel_prop, *vel, what)?;
+            if let Some(fp) = *floor_prop {
+                write_vec3_prop(&mut vm.space, pawn, fp, *floor_normal, what)?;
+            }
+            vm.space
+                .write(pawn, PropAddr::scalar(*phys_prop), Value::Byte(*final_physics))?;
+            if *clear_base
+                && let Some(bp) = *base_prop
+            {
+                vm.space.write(pawn, PropAddr::scalar(bp), Value::Object(None))?;
+            }
+        }
     }
     Ok(())
 }
@@ -931,16 +1645,73 @@ pub fn perform_physics_walking(vm: &mut Vm, pawn: ObjRef, dt: f32) -> Result<(),
         return Ok(());
     }
 
+    let provider = world_collision_provider(vm);
     let walk_plan = if dt >= MIN_PHYSICS_DT {
-        Some(preflight_walking(vm, pawn, dt, WHAT)?)
+        Some(match provider {
+            Some(p) => preflight_walking_3d(vm, pawn, dt, p.as_ref(), WHAT)?,
+            None => preflight_walking(vm, pawn, dt, WHAT)?,
+        })
     } else {
         None
     };
-    let post = preflight_post_physics(vm, pawn, PHYS_WALKING, dt, WHAT)?;
+    let final_physics = walk_plan
+        .as_ref()
+        .map_or(PHYS_WALKING, |wp| wp.final_physics(PHYS_WALKING));
+    let post = preflight_post_physics(vm, pawn, final_physics, dt, WHAT)?;
 
     let mark = WriteMark::now(vm);
     if let Some(wp) = &walk_plan {
         commit_walk_plan(vm, pawn, wp, WHAT).map_err(|e| mark.mark_all(vm, e))?;
+    }
+    commit_post_physics(vm, pawn, &post, WHAT).map_err(|e| mark.mark_all(vm, e))?;
+    Ok(())
+}
+
+/// Executes `Pawn.performPhysics` -> `Pawn.physFalling` (`PHYS_Falling`) in `ParityMode::Off` when a
+/// [`WorldCollisionProvider`] is installed (UNVERIFIED host 3D falling physics).
+/// Refuses write-free in `ParityMode::Reference` (`NotPorted`) or when no collision provider is installed
+/// (`LayerAbsent`).
+pub fn perform_physics_falling(vm: &mut Vm, pawn: ObjRef, dt: f32) -> Result<(), VmError> {
+    const WHAT: &str = "Pawn.performPhysics(PHYS_Falling)";
+    if vm.parity != ParityMode::Off {
+        return Err(NotYet::not_ported(
+            "Pawn.physFalling under ParityMode::Reference",
+            RECORD,
+        )
+        .into());
+    }
+    if !(dt.is_finite() && dt >= 0.0) {
+        return Err(script(WHAT, format!("delta must be finite and not negative, got {dt}")));
+    }
+    require_resident(vm, pawn, WHAT, "pawn")?;
+    if is_destroyed(&vm.space, pawn)? {
+        return Ok(());
+    }
+    if !preflight_pawn_entry(vm, pawn, WHAT)? {
+        return Ok(());
+    }
+    let Some(provider) = world_collision_provider(vm) else {
+        return Err(NotYet::layer_absent(
+            "Pawn.physFalling 3D collision sweep",
+            "collision (3D world collision geometry)",
+            RECORD,
+        )
+        .into());
+    };
+
+    let fall_plan = if dt >= MIN_PHYSICS_DT {
+        Some(preflight_falling_3d(vm, pawn, dt, provider.as_ref(), WHAT)?)
+    } else {
+        None
+    };
+    let final_physics = fall_plan
+        .as_ref()
+        .map_or(PHYS_FALLING, |fp| fp.final_physics(PHYS_FALLING));
+    let post = preflight_post_physics(vm, pawn, final_physics, dt, WHAT)?;
+
+    let mark = WriteMark::now(vm);
+    if let Some(fp) = &fall_plan {
+        commit_walk_plan(vm, pawn, fp, WHAT).map_err(|e| mark.mark_all(vm, e))?;
     }
     commit_post_physics(vm, pawn, &post, WHAT).map_err(|e| mark.mark_all(vm, e))?;
     Ok(())
@@ -1025,8 +1796,14 @@ pub fn perform_physics_nav_mesh_walking(vm: &mut Vm, pawn: ObjRef, dt: f32) -> R
         false
     };
 
-    // Step 4: Anchor refresh & validation (only when nav != None && !needs_regular).
-    if let Some(nav_ref) = nav
+    let provider = world_collision_provider(vm);
+
+    // Step 4: Anchor refresh & validation (only when nav != None && !needs_regular && no 3D collision provider).
+    // When a `WorldCollisionProvider` is installed in `ParityMode::Off`, route cleanly through floor-snapped
+    // 3D `physWalking` while preserving `PHYS_NavMeshWalking` on grounded pawns instead of failing with `NotYet`
+    // (`UNVERIFIED` host navmesh-walking fallback).
+    if provider.is_none()
+        && let Some(nav_ref) = nav
         && !needs_regular
     {
         // `UpdateAnchor(bForce = false)` runs unless `WillowNavigationHandle.FixMode == 4` (section 4).
@@ -1062,15 +1839,23 @@ pub fn perform_physics_nav_mesh_walking(vm: &mut Vm, pawn: ObjRef, dt: f32) -> R
         }
     }
 
-    // Step 5: Automatic fallback to `PHYS_Walking` for this tick (when nav == None || needs_regular || !IsAnchorValid).
-    let walk_plan = preflight_walking(vm, pawn, dt, WHAT)?;
+    // Step 5: Automatic fallback to `PHYS_Walking` for this tick (when nav == None || needs_regular || !IsAnchorValid
+    // || a 3D `WorldCollisionProvider` is installed in `ParityMode::Off`).
+    let walk_plan = match provider {
+        Some(p) => preflight_walking_3d(vm, pawn, dt, p.as_ref(), WHAT)?,
+        None => preflight_walking(vm, pawn, dt, WHAT)?,
+    };
     let phys_prop = req_prop(vm, pawn, "Physics", WHAT)?.0;
     let walk_phys_prop = match scalar_prop_opt(vm, pawn, "WalkingPhysics", WHAT)? {
         Some((p, PropKind::Byte { .. }, _)) => Some(p),
         Some((_, k, _)) => return Err(script(WHAT, format!("WalkingPhysics is {}, expected byte", k.kind_name()))),
         None => None,
     };
-    let post = preflight_post_physics(vm, pawn, PHYS_NAV_MESH_WALKING, dt, WHAT)?;
+    let post_physics = match walk_plan.final_physics(PHYS_WALKING) {
+        PHYS_WALKING => PHYS_NAV_MESH_WALKING,
+        other => other,
+    };
+    let post = preflight_post_physics(vm, pawn, post_physics, dt, WHAT)?;
 
     // Commit fallback: switch Physics/WalkingPhysics to PHYS_Walking, run physWalking, then restore PHYS_NavMeshWalking.
     let mark = WriteMark::now(vm);

@@ -2076,6 +2076,13 @@ pub fn run_physics_step_with_matinee(
                 ow_world::world::physics::perform_physics_walking(vm, actor, dt)
             }
         }
+        "PHYS_Falling" if ow_world::world::physics::world_collision_provider(vm).is_some() => {
+            if is_host_mover_driven_player_pawn(vm, actor) {
+                Ok(())
+            } else {
+                ow_world::world::physics::perform_physics_falling(vm, actor, dt)
+            }
+        }
         "PHYS_NavMeshWalking" => ow_world::world::physics::perform_physics_nav_mesh_walking(vm, actor, dt),
         _ => {
             let driver = Driver::of(bindings, actor);
@@ -3477,6 +3484,15 @@ pub fn resolve_visibility_overrides_to_scene_keys(
 pub mod kismet_runtime;
 pub mod matinee;
 pub mod maya_preload;
+pub mod mission_bridge;
+pub mod physics_collision;
+
+pub use mission_bridge::{
+    ActiveMissionSnapshot, BehaviorDispatchEffect, DiscoveredMissionAsset, MissionBridgeEvent,
+    MissionDiscoveryReport, ObjectiveProgressSnapshot, WorldMissionBridge, install_world_mission_bridge,
+    world_mission_bridge,
+};
+pub use physics_collision::{LevelCollisionProvider, install_level_collision_provider};
 
 #[cfg(test)]
 mod tests;
