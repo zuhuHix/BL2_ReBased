@@ -4572,6 +4572,10 @@ pub enum EnemyProjectileKind {
     BonusPackageGrenade,
     /// Captain Flynt's incendiary fire shot (`SouthernShelf_P`; `UNVERIFIED`).
     IncendiaryShot,
+    /// Three Horns Divide (`Ice_P`) Bandit Technical explosive rocket volley (`UNVERIFIED`).
+    TechnicalRocket,
+    /// Three Horns Divide (`Ice_P`) Bandit Technical mounted machine-gun burst round (`UNVERIFIED`).
+    TechnicalMgBurst,
 }
 
 /// First-hour enemy & boss behavioral specialization layering cleanly over [`WorldEnemyKind`] without
@@ -4599,6 +4603,48 @@ pub enum FirstHourEnemySubtype {
     BullymongMonglet,
     BullymongBrute,
     KnuckleDragger,
+    /// Three Horns Divide (`Ice_P`) Bandit Technical vehicle-raider (`PopPoint_130` style orbiting/strafing
+    /// MG bursts + telegraphed rocket volley with vulnerable cooldown window; `UNVERIFIED`).
+    BanditTechnical,
+}
+
+/// Three Horns Divide (`Ice_P`) Bandit Technical vehicle-raider combat phase (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TechnicalRaiderPhase {
+    #[default]
+    OrbitStrafe,
+    VolleyTelegraph,
+    VolleyFiring,
+    /// Post-volley overheat / reload vulnerability window: reduced speed + 1.25x damage taken (`UNVERIFIED`).
+    VulnerableCooldown,
+}
+
+/// Per-instance Bandit Technical vehicle-raider combat state (`Ice_P`; `UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BanditTechnicalState {
+    pub phase: TechnicalRaiderPhase,
+    pub orbit_dir: f32,
+    pub orbit_switch_timer_sec: f32,
+    pub mg_burst_cooldown_sec: f32,
+    pub volley_cooldown_sec: f32,
+    pub vulnerable_remaining_sec: f32,
+    pub rockets_remaining: u8,
+    pub rocket_interval_sec: f32,
+}
+
+impl Default for BanditTechnicalState {
+    fn default() -> Self {
+        Self {
+            phase: TechnicalRaiderPhase::OrbitStrafe,
+            orbit_dir: 1.0,
+            orbit_switch_timer_sec: 4.5,
+            mg_burst_cooldown_sec: 0.4,
+            volley_cooldown_sec: 2.2,
+            vulnerable_remaining_sec: 0.0,
+            rockets_remaining: 0,
+            rocket_interval_sec: 0.0,
+        }
+    }
 }
 
 /// Reason Boom dismounted Big Bertha to fight on foot (`UNVERIFIED` host boss phase).
@@ -4658,6 +4704,8 @@ pub enum BossTelegraphKind {
     FlyntPerchJump,
     BullymongLeap,
     BullymongBoulder,
+    /// Three Horns Divide (`Ice_P`) Bandit Technical rocket volley telegraph (`UNVERIFIED`).
+    TechnicalRocketVolley,
 }
 
 /// World-space boss/archetype telegraph warning emitted on windup or phase activation (`UNVERIFIED`).
@@ -4708,6 +4756,158 @@ pub const FLYNT_FLAME_AURA_TICK_SEC: f32 = 0.50;
 /// Host stand-in Captain Flynt melee shockwave radius during Flame Cloak charge, uu (`UNVERIFIED`).
 pub const FLYNT_SHOCKWAVE_RADIUS_UU: f64 = 300.0;
 
+/// Host stand-in Three Horns Divide (`Ice_P`) Bandit Technical minimum orbit radius, uu (`UNVERIFIED`).
+pub const TECHNICAL_ORBIT_MIN_RANGE_UU: f64 = 750.0;
+/// Host stand-in Three Horns Divide (`Ice_P`) Bandit Technical maximum orbit radius, uu (`UNVERIFIED`).
+pub const TECHNICAL_ORBIT_MAX_RANGE_UU: f64 = 1_450.0;
+/// Host stand-in Bandit Technical rocket volley telegraph duration, seconds (`UNVERIFIED`).
+pub const TECHNICAL_VOLLEY_TELEGRAPH_SEC: f32 = 0.85;
+/// Host stand-in Bandit Technical cooldown between rocket volleys, seconds (`UNVERIFIED`).
+pub const TECHNICAL_VOLLEY_COOLDOWN_SEC: f32 = 6.5;
+/// Host stand-in Bandit Technical vulnerable overheat/reload window after rocket volley, seconds (`UNVERIFIED`).
+pub const TECHNICAL_VULNERABLE_WINDOW_SEC: f32 = 3.2;
+/// Host stand-in Bandit Technical rockets fired per volley (`UNVERIFIED`).
+pub const TECHNICAL_ROCKET_VOLLEY_COUNT: u8 = 3;
+/// Host stand-in Bandit Technical rocket speed, uu/s (`UNVERIFIED`).
+pub const TECHNICAL_ROCKET_SPEED_UU_S: f32 = 1_650.0;
+/// Host stand-in Bandit Technical rocket AoE blast radius, uu (`UNVERIFIED`).
+pub const TECHNICAL_ROCKET_BLAST_RADIUS_UU: f32 = 240.0;
+/// Host stand-in Bandit Technical mounted MG burst round speed, uu/s (`UNVERIFIED`).
+pub const TECHNICAL_MG_BURST_SPEED_UU_S: f32 = 2_800.0;
+/// Host stand-in damage multiplier taken by Bandit Technical during its vulnerable cooldown window (`UNVERIFIED`).
+pub const TECHNICAL_VULNERABLE_DAMAGE_MULT: f32 = 1.25;
+
+/// Host stand-in minimum horizontal separation between Bullymong pack members so they never stack on one pixel, uu (`UNVERIFIED`).
+pub const BULLYMONG_PACK_MIN_SEPARATION_UU: f64 = 110.0;
+/// Host stand-in Bullymong pack separation steering speed, uu/s (`UNVERIFIED`).
+pub const BULLYMONG_PACK_SEPARATION_SPEED_UU_S: f64 = 240.0;
+/// Host stand-in post-leash re-aggro grace period after returning home before auto-re-engaging, seconds (`UNVERIFIED`).
+pub const LEASH_REAGGRO_GRACE_SEC: f32 = 1.5;
+
+/// One reinforcement wave stage in a [`MultiWaveEncounterSpec`] (`UNVERIFIED` host pacing helper).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WaveReinforcementStage {
+    pub wave_index: usize,
+    /// Trigger this wave once active alive enemies in the encounter drop to `<= trigger_alive_threshold` (`UNVERIFIED`).
+    pub trigger_alive_threshold: usize,
+    /// Minimum pacing delay (seconds) since the previous wave spawned (`UNVERIFIED`).
+    pub min_delay_after_prev_sec: f32,
+    pub spawns: Vec<ScriptedEnemySpawn>,
+}
+
+/// Multi-wave encounter specification for first-hour arenas such as Liar's Berg & Flynt's Ship (`UNVERIFIED`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MultiWaveEncounterSpec {
+    pub encounter_tag: String,
+    pub initial_wave: Vec<ScriptedEnemySpawn>,
+    pub reinforcement_waves: Vec<WaveReinforcementStage>,
+    /// Optional per-encounter leash range override applied to every enemy spawned by this encounter (`UNVERIFIED`).
+    pub leash_range_uu: Option<f64>,
+}
+
+/// Event emitted when a multi-wave encounter spawns a reinforcement wave (`UNVERIFIED`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WavePacingEvent {
+    pub encounter_tag: String,
+    pub wave_index: usize,
+    pub spawned_entity_ids: Vec<u64>,
+    pub alive_before_spawn: usize,
+}
+
+#[derive(Debug, Clone)]
+struct MultiWaveRuntimeState {
+    encounter_tag: String,
+    leash_range_uu: Option<f64>,
+    next_stage_cursor: usize,
+    total_waves: usize,
+    elapsed_since_last_wave_sec: f32,
+    stages: Vec<WaveReinforcementStage>,
+}
+
+/// Builds a synthetic host stand-in multi-wave encounter spec for Liar's Berg (`SouthernShelf_P`; `UNVERIFIED`).
+pub fn liars_berg_multi_wave_spec(anchor: [f64; 3], enemy_level: u32) -> MultiWaveEncounterSpec {
+    let lvl = enemy_level.max(1);
+    let mk = |id: &str, dx: f64, dy: f64, archetype: WorldEnemyKind, name: &str| ScriptedEnemySpawn {
+        scripted_id: id.to_string(),
+        level_name: "SouthernShelf_P".to_string(),
+        location: [anchor[0] + dx, anchor[1] + dy, anchor[2]],
+        yaw_deg: 180.0,
+        archetype,
+        level: lvl,
+        max_hp_override: None,
+        max_shield_override: None,
+        display_name_override: Some(name.to_string()),
+        boss_id: None,
+        encounter_tag: Some("liars_berg_wave".to_string()),
+        blueprint: None,
+    };
+    MultiWaveEncounterSpec {
+        encounter_tag: "liars_berg_wave".to_string(),
+        initial_wave: vec![
+            mk("lb_w1_psycho_0", 420.0, -140.0, WorldEnemyKind::PsychoMelee, "Bandit Psycho"),
+            mk("lb_w1_marauder_0", 620.0, 140.0, WorldEnemyKind::MarauderRanged, "Bandit Marauder"),
+            mk("lb_w1_midget_0", 480.0, 260.0, WorldEnemyKind::PsychoMelee, "Bandit Midget"),
+        ],
+        reinforcement_waves: vec![
+            WaveReinforcementStage {
+                wave_index: 2,
+                trigger_alive_threshold: 1,
+                min_delay_after_prev_sec: 0.25,
+                spawns: vec![
+                    mk("lb_w2_psycho_0", 720.0, -220.0, WorldEnemyKind::PsychoMelee, "Bandit Psycho"),
+                    mk("lb_w2_marauder_0", 840.0, 180.0, WorldEnemyKind::MarauderRanged, "Bandit Marauder"),
+                ],
+            },
+            WaveReinforcementStage {
+                wave_index: 3,
+                trigger_alive_threshold: 0,
+                min_delay_after_prev_sec: 0.25,
+                spawns: vec![
+                    mk("lb_w3_bruiser_0", 780.0, 0.0, WorldEnemyKind::MarauderRanged, "Bandit Bruiser"),
+                    mk("lb_w3_marauder_0", 900.0, -180.0, WorldEnemyKind::MarauderRanged, "Bandit Marauder"),
+                ],
+            },
+        ],
+        leash_range_uu: Some(2_400.0),
+    }
+}
+
+/// Builds a synthetic host stand-in multi-wave encounter spec for Captain Flynt's Ship (`SouthernShelf_P`; `UNVERIFIED`).
+pub fn flynt_ship_multi_wave_spec(anchor: [f64; 3], enemy_level: u32) -> MultiWaveEncounterSpec {
+    let lvl = enemy_level.max(1);
+    let mk = |id: &str, dx: f64, dy: f64, archetype: WorldEnemyKind, name: &str| ScriptedEnemySpawn {
+        scripted_id: id.to_string(),
+        level_name: "SouthernShelf_P".to_string(),
+        location: [anchor[0] + dx, anchor[1] + dy, anchor[2]],
+        yaw_deg: 180.0,
+        archetype,
+        level: lvl,
+        max_hp_override: None,
+        max_shield_override: None,
+        display_name_override: Some(name.to_string()),
+        boss_id: None,
+        encounter_tag: Some("flynt_ship_wave".to_string()),
+        blueprint: None,
+    };
+    MultiWaveEncounterSpec {
+        encounter_tag: "flynt_ship_wave".to_string(),
+        initial_wave: vec![
+            mk("fs_w1_marauder_0", 540.0, -180.0, WorldEnemyKind::MarauderRanged, "Bandit Marauder"),
+            mk("fs_w1_psycho_0", 460.0, 180.0, WorldEnemyKind::PsychoMelee, "Bandit Psycho"),
+        ],
+        reinforcement_waves: vec![WaveReinforcementStage {
+            wave_index: 2,
+            trigger_alive_threshold: 1,
+            min_delay_after_prev_sec: 0.25,
+            spawns: vec![
+                mk("fs_w2_bruiser_0", 680.0, -120.0, WorldEnemyKind::MarauderRanged, "Bandit Bruiser"),
+                mk("fs_w2_midget_0", 560.0, 220.0, WorldEnemyKind::PsychoMelee, "Bandit Midget"),
+            ],
+        }],
+        leash_range_uu: Some(2_600.0),
+    }
+}
+
 /// Infers [`FirstHourEnemySubtype`] from `archetype`, `scripted_id`, `spawn_id`, and `display_name` (`UNVERIFIED`).
 pub fn infer_first_hour_subtype(
     archetype: WorldEnemyKind,
@@ -4741,6 +4941,9 @@ pub fn infer_first_hour_subtype(
     }
     if archetype == WorldEnemyKind::BossKnuckleDragger {
         return FirstHourEnemySubtype::KnuckleDragger;
+    }
+    if has_token("technical") || has_token("bandit_vehicle") || has_token("poppoint_130") {
+        return FirstHourEnemySubtype::BanditTechnical;
     }
     if has_token("bruiser") || has_token("nomad") {
         return FirstHourEnemySubtype::BanditBruiser;
@@ -4889,6 +5092,17 @@ pub enum EnemyCombatAction {
         remaining_sec: f32,
         target: [f64; 3],
     },
+    /// Three Horns Divide (`Ice_P`) Bandit Technical rocket volley telegraph windup (`UNVERIFIED`).
+    TechnicalVolleyTelegraph {
+        remaining_sec: f32,
+        total_sec: f32,
+        target: [f64; 3],
+        blast_radius_uu: f32,
+    },
+    /// Three Horns Divide (`Ice_P`) Bandit Technical post-volley vulnerable overheat/reload window (`UNVERIFIED`).
+    TechnicalVulnerable {
+        remaining_sec: f32,
+    },
     /// Heavy-hit stagger / flinch interrupt (`StaggeredRestTimeMin = 0.5 s` cooked).
     Staggered {
         remaining_sec: f32,
@@ -5008,6 +5222,18 @@ pub struct WorldEnemyInstance {
     pub grenade_cooldown_sec: f32,
     /// Multi-phase boss state for Captain Flynt (`Some` only for `BossCaptainFlynt`; `UNVERIFIED`).
     pub flynt_state: Option<FlyntBossState>,
+    /// Vehicle-raider combat state for Three Horns Divide (`Ice_P`) Bandit Technical (`UNVERIFIED`).
+    pub technical_state: Option<BanditTechnicalState>,
+    /// Optional per-enemy aggro leash distance override, uu (`UNVERIFIED`).
+    pub leash_range_override_uu: Option<f64>,
+    /// Optional idle/return patrol waypoints walked smoothly when in `Idle` state (`UNVERIFIED`).
+    pub patrol_waypoints: Vec<[f64; 3]>,
+    /// Active patrol waypoint index into [`Self::patrol_waypoints`] (`UNVERIFIED`).
+    pub patrol_waypoint_index: usize,
+    /// Brief pause timer (seconds) at each patrol waypoint before advancing (`UNVERIFIED`).
+    pub patrol_wait_sec: f32,
+    /// Post-leash re-aggro grace timer (seconds) preventing immediate thrashing after returning home (`UNVERIFIED`).
+    pub leash_reaggro_grace_sec: f32,
 }
 
 /// Specification for spawning a scripted story enemy or boss directly into [`WorldEncounterDirector`]
@@ -5092,6 +5318,20 @@ impl WorldEnemyInstance {
         self.is_alive() && self.boom_turret_mounted && self.subtype == FirstHourEnemySubtype::BoomTurret
     }
 
+    /// True if this enemy is a Three Horns Divide (`Ice_P`) Bandit Technical vehicle-raider (`UNVERIFIED`).
+    pub fn is_bandit_technical(&self) -> bool {
+        self.subtype == FirstHourEnemySubtype::BanditTechnical
+    }
+
+    /// True while a Bandit Technical is in its post-volley vulnerable overheat/reload window (`UNVERIFIED`).
+    pub fn is_technical_vulnerable_window(&self) -> bool {
+        self.is_alive()
+            && self.is_bandit_technical()
+            && self
+                .technical_state
+                .is_some_and(|ts| ts.phase == TechnicalRaiderPhase::VulnerableCooldown)
+    }
+
     /// Subtype-aware `(stagger_damage_threshold_frac, stagger_duration_sec, stagger_immunity_sec)` (`UNVERIFIED`).
     pub fn effective_stagger_params(&self) -> (f32, f32, f32) {
         let profile = self.archetype.combat_profile();
@@ -5099,6 +5339,7 @@ impl WorldEnemyInstance {
             FirstHourEnemySubtype::BanditBruiser => (0.45, 0.45, 5.0),
             FirstHourEnemySubtype::BanditMidget => (0.14, 0.50, 1.8),
             FirstHourEnemySubtype::BoomTurret => (0.40, 0.50, 5.0),
+            FirstHourEnemySubtype::BanditTechnical => (0.65, 0.40, 6.0),
             _ => (
                 profile.stagger_damage_threshold_frac,
                 profile.stagger_duration_sec,
@@ -5113,7 +5354,7 @@ impl WorldEnemyInstance {
     }
 
     /// Effective collision cylinder `(radius_uu, half_height_uu)`, preferring cooked [`EnemyBlueprint`]
-    /// `CylinderComponent` dimensions when decoded from `.upk` data, or subtype overrides for Midget/Bruiser (`UNVERIFIED`).
+    /// `CylinderComponent` dimensions when decoded from `.upk` data, or subtype overrides for Midget/Bruiser/Technical (`UNVERIFIED`).
     pub fn collision_cylinder_uu(&self) -> (f64, f64) {
         if let Some(cyl) = self.blueprint.as_ref().and_then(|bp| bp.collision_cylinder_uu) {
             return cyl;
@@ -5121,6 +5362,7 @@ impl WorldEnemyInstance {
         match self.subtype {
             FirstHourEnemySubtype::BanditMidget => (22.0, 44.0),
             FirstHourEnemySubtype::BanditBruiser => (44.0, 92.0),
+            FirstHourEnemySubtype::BanditTechnical => (110.0, 72.0),
             _ => self.archetype.collision_cylinder_uu(),
         }
     }
@@ -5256,6 +5498,10 @@ impl WorldEnemyInstance {
                 (EnemyAnimClipKind::ThrowRock, (total_sec - remaining_sec).max(0.0))
             }
             EnemyCombatAction::FlameCloakCharge { .. } => (EnemyAnimClipKind::Run, alive_t),
+            EnemyCombatAction::TechnicalVolleyTelegraph { remaining_sec, total_sec, .. } => {
+                (EnemyAnimClipKind::MeleeWindup, (total_sec - remaining_sec).max(0.0))
+            }
+            EnemyCombatAction::TechnicalVulnerable { .. } => (EnemyAnimClipKind::Idle, alive_t),
             EnemyCombatAction::Staggered { .. } => (EnemyAnimClipKind::HitStagger, alive_t),
             EnemyCombatAction::Phaselocked => (EnemyAnimClipKind::PhaselockLifted, self.phaselock_elapsed_sec.max(0.0)),
             EnemyCombatAction::CorpseSettling { .. } | EnemyCombatAction::CorpseSettled => {
@@ -5395,6 +5641,7 @@ impl WorldEnemyInstance {
                 FirstHourEnemySubtype::BanditMidget => 540.0,
                 FirstHourEnemySubtype::BewmGrenadier => 420.0,
                 FirstHourEnemySubtype::BoomOnFoot => 360.0,
+                FirstHourEnemySubtype::BanditTechnical => 620.0,
                 _ => self.archetype.move_speed_uu(),
             });
         let mut speed = f64::from(base_speed);
@@ -5403,6 +5650,10 @@ impl WorldEnemyInstance {
         }
         if self.is_flynt_flame_cloak_active() {
             speed *= 1.45;
+        }
+        if self.is_technical_vulnerable_window() {
+            // Post-volley overheat / reload slowdown for Bandit Technical (`UNVERIFIED`).
+            speed *= 0.45;
         }
         if !self.is_boss && self.injured_crawl && profile.injured_speed_scale.is_finite() && profile.injured_speed_scale > 0.0 {
             speed *= f64::from(profile.injured_speed_scale);
@@ -5470,8 +5721,10 @@ pub struct WorldEncounterStepReport {
     pub dot_ticks: Vec<(u64, [f32; 3], ElementalDotKind, f32)>,
     /// 3D-spatialized combat SFX events emitted on live AI transitions (roar, pound, rock grab, death).
     pub world_sfx_events: Vec<crate::early_campaign::StoryWorldSfxEvent>,
-    /// Boss & elite windup telegraphs (Big Bertha cannon, Bewm MIRV grenade, Flynt flame cloak, Bullymong leap/rock; `UNVERIFIED`).
+    /// Boss & elite windup telegraphs (Big Bertha cannon, Bewm MIRV grenade, Flynt flame cloak, Bullymong leap/rock, Technical rocket volley; `UNVERIFIED`).
     pub boss_telegraphs: Vec<BossTelegraphEvent>,
+    /// Multi-wave reinforcement events triggered during this step (Liar's Berg, Flynt's Ship, etc.; `UNVERIFIED`).
+    pub wave_pacing_events: Vec<WavePacingEvent>,
     pub xp_awarded: u32,
 }
 
@@ -5625,6 +5878,7 @@ pub struct WorldEncounterDirector {
     total_kills: u64,
     total_xp_awarded: u64,
     pending_sfx_events: Vec<crate::early_campaign::StoryWorldSfxEvent>,
+    multi_wave_encounters: Vec<MultiWaveRuntimeState>,
 }
 
 impl WorldEncounterDirector {
@@ -5697,6 +5951,7 @@ impl WorldEncounterDirector {
             total_kills: 0,
             total_xp_awarded: 0,
             pending_sfx_events: Vec::new(),
+            multi_wave_encounters: Vec::new(),
         }
     }
 
@@ -5877,10 +6132,16 @@ impl WorldEncounterDirector {
         );
         let boom_turret_mounted = subtype == FirstHourEnemySubtype::BoomTurret;
         let flynt_state = (subtype == FirstHourEnemySubtype::CaptainFlynt).then(FlyntBossState::default);
+        let technical_state = (subtype == FirstHourEnemySubtype::BanditTechnical).then(|| BanditTechnicalState {
+            orbit_dir: strafe_dir,
+            ..BanditTechnicalState::default()
+        });
         let eff_max_hp = if subtype == FirstHourEnemySubtype::BanditBruiser && spec.max_hp_override.is_none() {
             max_hp * 1.85
         } else if subtype == FirstHourEnemySubtype::BanditMidget && spec.max_hp_override.is_none() {
             max_hp * 0.75
+        } else if subtype == FirstHourEnemySubtype::BanditTechnical && spec.max_hp_override.is_none() {
+            max_hp * 3.0
         } else {
             max_hp
         };
@@ -5945,6 +6206,12 @@ impl WorldEncounterDirector {
             boom_dismount_reason: None,
             grenade_cooldown_sec: 0.0,
             flynt_state,
+            technical_state,
+            leash_range_override_uu: None,
+            patrol_waypoints: Vec::new(),
+            patrol_waypoint_index: 0,
+            patrol_wait_sec: 0.0,
+            leash_reaggro_grace_sec: 0.0,
         };
         self.enemies.insert(entity_id, inst);
         Some(entity_id)
@@ -6197,10 +6464,16 @@ impl WorldEncounterDirector {
             let subtype = infer_first_hour_subtype(sp.archetype, None, &sp.id, dn_hint);
             let boom_turret_mounted = subtype == FirstHourEnemySubtype::BoomTurret;
             let flynt_state = (subtype == FirstHourEnemySubtype::CaptainFlynt).then(FlyntBossState::default);
+            let technical_state = (subtype == FirstHourEnemySubtype::BanditTechnical).then(|| BanditTechnicalState {
+                orbit_dir: strafe_dir,
+                ..BanditTechnicalState::default()
+            });
             let eff_max_hp = if subtype == FirstHourEnemySubtype::BanditBruiser {
                 max_hp * 1.85
             } else if subtype == FirstHourEnemySubtype::BanditMidget {
                 max_hp * 0.75
+            } else if subtype == FirstHourEnemySubtype::BanditTechnical {
+                max_hp * 3.0
             } else {
                 max_hp
             };
@@ -6265,6 +6538,12 @@ impl WorldEncounterDirector {
                 boom_dismount_reason: None,
                 grenade_cooldown_sec: 0.0,
                 flynt_state,
+                technical_state,
+                leash_range_override_uu: None,
+                patrol_waypoints: Vec::new(),
+                patrol_waypoint_index: 0,
+                patrol_wait_sec: 0.0,
+                leash_reaggro_grace_sec: 0.0,
             };
             self.enemies.insert(entity_id, inst);
             spawned.push(entity_id);
@@ -6319,7 +6598,164 @@ impl WorldEncounterDirector {
         if subtype == FirstHourEnemySubtype::CaptainFlynt && enemy.flynt_state.is_none() {
             enemy.flynt_state = Some(FlyntBossState::default());
         }
+        if subtype == FirstHourEnemySubtype::BanditTechnical && enemy.technical_state.is_none() {
+            enemy.technical_state = Some(BanditTechnicalState {
+                orbit_dir: enemy.strafe_dir,
+                ..BanditTechnicalState::default()
+            });
+        }
         true
+    }
+
+    /// Configures idle/return patrol waypoints for one enemy (filtering non-finite coordinates; `UNVERIFIED`).
+    pub fn set_enemy_patrol_waypoints(&mut self, entity_id: u64, waypoints: Vec<[f64; 3]>) -> bool {
+        let Some(enemy) = self.enemies.get_mut(&entity_id) else {
+            return false;
+        };
+        enemy.patrol_waypoints = waypoints
+            .into_iter()
+            .filter(|wp| wp.iter().all(|c| c.is_finite()))
+            .collect();
+        enemy.patrol_waypoint_index = 0;
+        enemy.patrol_wait_sec = 0.0;
+        true
+    }
+
+    /// Sets a per-enemy aggro leash distance override in uu (`300.0..=20_000.0`; `UNVERIFIED`).
+    pub fn set_enemy_leash_range(&mut self, entity_id: u64, leash_range_uu: f64) -> bool {
+        if !leash_range_uu.is_finite() || leash_range_uu <= 0.0 {
+            return false;
+        }
+        let Some(enemy) = self.enemies.get_mut(&entity_id) else {
+            return false;
+        };
+        enemy.leash_range_override_uu = Some(leash_range_uu.clamp(300.0, 20_000.0));
+        true
+    }
+
+    /// Registers a multi-wave encounter (such as Liar's Berg or Flynt's Ship), spawns its `initial_wave`
+    /// immediately, and tracks `reinforcement_waves` to trigger automatically as active wave count drops
+    /// at or below each stage's `trigger_alive_threshold` (`UNVERIFIED`).
+    pub fn register_multi_wave_encounter(
+        &mut self,
+        spec: MultiWaveEncounterSpec,
+        collision: Option<&CollisionWorld>,
+    ) -> Vec<u64> {
+        let mut initial_ids = Vec::new();
+        for mut spawn in spec.initial_wave {
+            if spawn.encounter_tag.is_none() {
+                spawn.encounter_tag = Some(spec.encounter_tag.clone());
+            }
+            if let Some(eid) = self.spawn_scripted_enemy(spawn, collision) {
+                if let Some(leash) = spec.leash_range_uu.filter(|l| l.is_finite() && *l > 0.0)
+                    && let Some(e) = self.enemies.get_mut(&eid)
+                {
+                    e.leash_range_override_uu = Some(leash.clamp(300.0, 20_000.0));
+                }
+                initial_ids.push(eid);
+            }
+        }
+        let total_waves = 1 + spec.reinforcement_waves.len();
+        self.multi_wave_encounters.push(MultiWaveRuntimeState {
+            encounter_tag: spec.encounter_tag,
+            leash_range_uu: spec.leash_range_uu.filter(|l| l.is_finite() && *l > 0.0),
+            next_stage_cursor: 0,
+            total_waves,
+            elapsed_since_last_wave_sec: 0.0,
+            stages: spec.reinforcement_waves,
+        });
+        initial_ids
+    }
+
+    /// Evaluates registered multi-wave encounters, spawning the next reinforcement wave whenever active
+    /// alive enemies in that encounter drop to `<= trigger_alive_threshold` after `min_delay_after_prev_sec`
+    /// (`UNVERIFIED`). Also called automatically during [`Self::step_with_collision`].
+    pub fn step_multi_wave_reinforcements(
+        &mut self,
+        dt_sec: f32,
+        collision: Option<&CollisionWorld>,
+    ) -> Vec<WavePacingEvent> {
+        let mut events = Vec::new();
+        let dt = if dt_sec.is_finite() && dt_sec > 0.0 { dt_sec } else { 0.0 };
+        let count = self.multi_wave_encounters.len();
+        for idx in 0..count {
+            let (tag, leash_override, stage_to_spawn, alive_before) = {
+                let state = &mut self.multi_wave_encounters[idx];
+                state.elapsed_since_last_wave_sec += dt;
+                if state.next_stage_cursor >= state.stages.len() {
+                    continue;
+                }
+                let alive_count = self
+                    .enemies
+                    .values()
+                    .filter(|e| {
+                        e.is_alive()
+                            && e.encounter_tag
+                                .as_deref()
+                                .is_some_and(|t| t.eq_ignore_ascii_case(&state.encounter_tag))
+                    })
+                    .count();
+                let next_stage = &state.stages[state.next_stage_cursor];
+                if alive_count <= next_stage.trigger_alive_threshold
+                    && state.elapsed_since_last_wave_sec >= next_stage.min_delay_after_prev_sec.max(0.0)
+                {
+                    let cloned_stage = next_stage.clone();
+                    state.next_stage_cursor += 1;
+                    state.elapsed_since_last_wave_sec = 0.0;
+                    (
+                        state.encounter_tag.clone(),
+                        state.leash_range_uu,
+                        Some(cloned_stage),
+                        alive_count,
+                    )
+                } else {
+                    continue;
+                }
+            };
+
+            if let Some(stage) = stage_to_spawn {
+                let mut spawned_ids = Vec::new();
+                for mut spawn in stage.spawns {
+                    if spawn.encounter_tag.is_none() {
+                        spawn.encounter_tag = Some(tag.clone());
+                    }
+                    if let Some(eid) = self.spawn_scripted_enemy(spawn, collision) {
+                        if let Some(leash) = leash_override
+                            && let Some(e) = self.enemies.get_mut(&eid)
+                        {
+                            e.leash_range_override_uu = Some(leash.clamp(300.0, 20_000.0));
+                        }
+                        spawned_ids.push(eid);
+                    }
+                }
+                events.push(WavePacingEvent {
+                    encounter_tag: tag,
+                    wave_index: stage.wave_index,
+                    spawned_entity_ids: spawned_ids,
+                    alive_before_spawn: alive_before,
+                });
+            }
+        }
+        events
+    }
+
+    /// Returns `(current_wave_number, total_waves, alive_count)` for a registered multi-wave encounter (`UNVERIFIED`).
+    pub fn multi_wave_status(&self, encounter_tag: &str) -> Option<(usize, usize, usize)> {
+        let state = self
+            .multi_wave_encounters
+            .iter()
+            .find(|s| s.encounter_tag.eq_ignore_ascii_case(encounter_tag))?;
+        let alive = self
+            .enemies
+            .values()
+            .filter(|e| {
+                e.is_alive()
+                    && e.encounter_tag
+                        .as_deref()
+                        .is_some_and(|t| t.eq_ignore_ascii_case(encounter_tag))
+            })
+            .count();
+        Some((1 + state.next_stage_cursor, state.total_waves, alive))
     }
 
     /// Forces Boom to dismount Big Bertha and fight on foot, recording `reason` (`UNVERIFIED`).
@@ -6439,9 +6875,15 @@ impl WorldEncounterDirector {
             1.0
         };
 
+        let tech_vuln_mult = if enemy.is_technical_vulnerable_window() {
+            TECHNICAL_VULNERABLE_DAMAGE_MULT
+        } else {
+            1.0
+        };
+
         enemy.provoked = true;
 
-        let mut remaining_raw = raw_damage * fire_resist;
+        let mut remaining_raw = raw_damage * fire_resist * tech_vuln_mult;
         if remaining_raw <= 0.0 {
             return Some(WorldEnemyDamageOutcome {
                 shield_damage: 0.0,
@@ -7340,12 +7782,36 @@ impl WorldEncounterDirector {
         }
 
         // 3. Phaselock freeze/lift, knockback integration, LOS-gated AI state machine, locomotion & grounding.
-        // Precompute whether Bewm is dead in this encounter so Boom automatically dismounts Big Bertha on peer death.
-        let bewm_defeated_in_world = self.enemies.values().any(|e| {
-            !e.is_alive()
-                && (e.subtype == FirstHourEnemySubtype::BewmGrenadier
-                    || e.inferred_boss_member_id() == Some("bewm"))
-        });
+        // Precompute which encounter tags have a defeated Bewm so Boom only dismounts for his own encounter
+        // (never prematurely dismounting from an unrelated encounter elsewhere in the world).
+        let defeated_bewm_tags: DetSet<Option<String>> = self
+            .enemies
+            .values()
+            .filter(|e| {
+                !e.is_alive()
+                    && (e.subtype == FirstHourEnemySubtype::BewmGrenadier
+                        || e.inferred_boss_member_id() == Some("bewm"))
+            })
+            .map(|e| e.encounter_tag.as_deref().map(str::to_ascii_lowercase))
+            .collect();
+        // Precompute Bullymong pack positions & adult leap/boulder telegraph flags for pack flanking + separation (`UNVERIFIED`).
+        let bullymong_pack_snapshot: Vec<(u64, WorldEnemyKind, [f64; 3], bool)> = self
+            .enemies
+            .values()
+            .filter(|e| e.is_alive() && e.is_bullymong_family())
+            .map(|e| {
+                let adult_telegraphing = matches!(
+                    e.archetype,
+                    WorldEnemyKind::BullymongAdult | WorldEnemyKind::BossKnuckleDragger
+                ) && matches!(
+                    e.combat_action,
+                    EnemyCombatAction::LeapWindup { .. }
+                        | EnemyCombatAction::Leaping { .. }
+                        | EnemyCombatAction::ThrowRock { .. }
+                );
+                (e.entity_id, e.archetype, e.location, adult_telegraphing)
+            })
+            .collect();
         let player_eye = [
             player_location[0],
             player_location[1],
@@ -7364,17 +7830,28 @@ impl WorldEncounterDirector {
             let mut next = snapshot;
             next.behavior_hooks.tick_cooldowns(dt_sec);
             next.anim_elapsed_sec = (next.anim_elapsed_sec + dt_sec) % 3600.0;
-            let cd_rate = if next.enraged { 1.33 } else { 1.0 };
+            let mut cd_rate = if next.enraged { 1.33 } else { 1.0 };
+            if next.is_cryo_slowed() {
+                let slow = next.cryo_slow_factor.clamp(0.0, 0.75);
+                cd_rate *= 1.0 - slow;
+            }
             next.attack_cooldown_sec = (next.attack_cooldown_sec - dt_sec * cd_rate).max(0.0);
             next.boulder_cooldown_sec = (next.boulder_cooldown_sec - dt_sec * cd_rate).max(0.0);
             next.leap_cooldown_sec = (next.leap_cooldown_sec - dt_sec * cd_rate).max(0.0);
-            next.boom_cannon_cooldown_sec = (next.boom_cannon_cooldown_sec - dt_sec).max(0.0);
-            next.grenade_cooldown_sec = (next.grenade_cooldown_sec - dt_sec).max(0.0);
+            next.boom_cannon_cooldown_sec = (next.boom_cannon_cooldown_sec - dt_sec * cd_rate).max(0.0);
+            next.grenade_cooldown_sec = (next.grenade_cooldown_sec - dt_sec * cd_rate).max(0.0);
             next.stagger_immunity_sec = (next.stagger_immunity_sec - dt_sec).max(0.0);
-            // Boom Big Bertha dismount triggers: Bewm defeated OR close turret pressure while damaged (`UNVERIFIED`).
+            next.leash_reaggro_grace_sec = (next.leash_reaggro_grace_sec - dt_sec).max(0.0);
+            if let Some(ref mut ts) = next.technical_state {
+                ts.mg_burst_cooldown_sec = (ts.mg_burst_cooldown_sec - dt_sec * cd_rate).max(0.0);
+                ts.volley_cooldown_sec = (ts.volley_cooldown_sec - dt_sec * cd_rate).max(0.0);
+            }
+            // Boom Big Bertha dismount triggers: same-encounter Bewm defeated OR close turret pressure while damaged (`UNVERIFIED`).
             if next.boom_turret_mounted && next.subtype == FirstHourEnemySubtype::BoomTurret {
                 let d_player = dist_3d(next.location, player_location);
-                if bewm_defeated_in_world {
+                let encounter_key = next.encounter_tag.as_deref().map(str::to_ascii_lowercase);
+                let bewm_defeated_in_encounter = defeated_bewm_tags.contains(&encounter_key);
+                if bewm_defeated_in_encounter {
                     next.boom_turret_mounted = false;
                     next.subtype = FirstHourEnemySubtype::BoomOnFoot;
                     next.boom_dismount_reason = Some(BoomDismountReason::BewmDefeated);
@@ -7567,8 +8044,12 @@ impl WorldEncounterDirector {
                 && next.time_since_los_sec >= forget_limit
                 && !matches!(next.combat_action, EnemyCombatAction::Leaping { .. });
 
-            if dist_home > self.leash_range_uu
-                || (next.state != WorldEnemyAiState::Idle && dist_player > self.leash_range_uu)
+            let effective_leash_uu = next
+                .leash_range_override_uu
+                .unwrap_or(self.leash_range_uu)
+                .clamp(300.0, 20_000.0);
+            if dist_home > effective_leash_uu
+                || (next.state != WorldEnemyAiState::Idle && dist_player > effective_leash_uu)
                 || los_forgotten
             {
                 next.state = WorldEnemyAiState::LeashReturn;
@@ -7608,6 +8089,8 @@ impl WorldEncounterDirector {
                         next.cryo_slow_factor = 0.0;
                         next.cover_peeking = true;
                         next.cover_peek_timer_sec = BL2_BANDIT_COVER_FIRE_MIN_SEC;
+                        next.leash_reaggro_grace_sec = LEASH_REAGGRO_GRACE_SEC;
+                        next.patrol_wait_sec = 0.0;
                     } else if let Some(world) = collision {
                         let step_dist = (speed * dt_f64).min(horiz_home);
                         if let Some((ux, uy)) = unit_dir_2d(next.location, next.home_location) {
@@ -8121,6 +8604,48 @@ impl WorldEncounterDirector {
                             target: player_location,
                         };
                     }
+                } else if let EnemyCombatAction::TechnicalVolleyTelegraph {
+                    mut remaining_sec,
+                    total_sec,
+                    target,
+                    blast_radius_uu,
+                } = next.combat_action
+                {
+                    // Three Horns Divide (`Ice_P`) Bandit Technical rocket volley telegraph -> transitions to VolleyFiring (`UNVERIFIED`).
+                    if let Some((ux, uy)) = unit_dir_2d(next.location, target) {
+                        next.yaw_deg = yaw_deg_from_xy(ux, uy);
+                    }
+                    remaining_sec -= dt_sec;
+                    if remaining_sec > 0.0 {
+                        next.combat_action = EnemyCombatAction::TechnicalVolleyTelegraph {
+                            remaining_sec,
+                            total_sec,
+                            target,
+                            blast_radius_uu,
+                        };
+                    } else {
+                        if let Some(ref mut ts) = next.technical_state {
+                            ts.phase = TechnicalRaiderPhase::VolleyFiring;
+                            ts.rockets_remaining = TECHNICAL_ROCKET_VOLLEY_COUNT;
+                            ts.rocket_interval_sec = 0.0;
+                        }
+                        next.combat_action = EnemyCombatAction::Approaching;
+                    }
+                } else if let EnemyCombatAction::TechnicalVulnerable { mut remaining_sec } = next.combat_action {
+                    // Bandit Technical post-volley vulnerable overheat/reload window (`UNVERIFIED`).
+                    remaining_sec -= dt_sec;
+                    if let Some(ref mut ts) = next.technical_state {
+                        ts.vulnerable_remaining_sec = remaining_sec.max(0.0);
+                    }
+                    if remaining_sec > 0.0 {
+                        next.combat_action = EnemyCombatAction::TechnicalVulnerable { remaining_sec };
+                    } else {
+                        if let Some(ref mut ts) = next.technical_state {
+                            ts.phase = TechnicalRaiderPhase::OrbitStrafe;
+                            ts.vulnerable_remaining_sec = 0.0;
+                        }
+                        next.combat_action = EnemyCombatAction::Approaching;
+                    }
                 } else if let EnemyCombatAction::MeleeRecovery { mut remaining_sec } = next.combat_action {
                     if let Some((ux, uy)) = unit_dir_2d(next.location, player_location) {
                         next.yaw_deg = yaw_deg_from_xy(ux, uy);
@@ -8137,10 +8662,12 @@ impl WorldEncounterDirector {
                         WorldEnemyAiState::Idle => {
                             let edge_dist = (dist_player - shape.extent()[0]).max(0.0);
                             let eff_aggro = next.aggro_radius_uu(self.aggro_range_uu);
-                            let can_acquire = dist_player <= eff_aggro
+                            let grace_blocks_auto_aggro = next.leash_reaggro_grace_sec > 0.0 && !next.provoked;
+                            let can_acquire = !grace_blocks_auto_aggro
+                                && dist_player <= eff_aggro
                                 && (has_los || next.provoked || edge_dist < self.close_threat_radius_uu);
                             if can_acquire {
-                                next.state = if next.archetype.is_ranged() {
+                                next.state = if next.archetype.is_ranged() || next.is_bandit_technical() {
                                     WorldEnemyAiState::StrafeCover
                                 } else {
                                     WorldEnemyAiState::RushMelee
@@ -8158,6 +8685,35 @@ impl WorldEncounterDirector {
                                         gain: if next.is_boss { 0.94 } else { 0.80 },
                                         max_distance_uu: if next.is_boss { 4_000.0 } else { 2_600.0 },
                                     });
+                                }
+                            } else if !next.patrol_waypoints.is_empty() {
+                                // Smooth idle/post-leash patrol along configured waypoints (`UNVERIFIED`).
+                                if next.patrol_wait_sec > 0.0 {
+                                    next.patrol_wait_sec = (next.patrol_wait_sec - dt_sec).max(0.0);
+                                } else {
+                                    let wp_idx = next.patrol_waypoint_index % next.patrol_waypoints.len();
+                                    let wp = next.patrol_waypoints[wp_idx];
+                                    let horiz_wp = dist_2d(next.location, wp);
+                                    if horiz_wp <= 36.0 {
+                                        next.patrol_waypoint_index = (wp_idx + 1) % next.patrol_waypoints.len();
+                                        next.patrol_wait_sec = 0.8;
+                                    } else if let Some((ux, uy)) = unit_dir_2d(next.location, wp) {
+                                        let patrol_speed = next.effective_move_speed_uu() * 0.42;
+                                        let step_dist = (patrol_speed * dt_f64).min(horiz_wp);
+                                        next.yaw_deg = yaw_deg_from_xy(ux, uy);
+                                        if let Some(world) = collision {
+                                            let (moved, _) = move_enemy_horizontal_with_slide(
+                                                world,
+                                                &shape,
+                                                next.location,
+                                                [ux * step_dist, uy * step_dist],
+                                            );
+                                            next.location = moved;
+                                        } else {
+                                            next.location[0] += ux * step_dist;
+                                            next.location[1] += uy * step_dist;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -8251,11 +8807,34 @@ impl WorldEncounterDirector {
                                 } else {
                                     next.last_known_player_pos.unwrap_or(player_location)
                                 };
+                                // Bullymong pack coordination: when a nearby adult Bullymong/Brute telegraphs
+                                // a leap or boulder throw, Monglets blend a lateral flanking vector instead of
+                                // running straight down the adult's center-line (`UNVERIFIED`).
+                                let monglet_flank_sign = if next.archetype == WorldEnemyKind::BullymongMonglet
+                                    && has_los
+                                    && bullymong_pack_snapshot.iter().any(|&(other_id, _, other_loc, adult_tel)| {
+                                        other_id != next.entity_id
+                                            && adult_tel
+                                            && dist_2d(next.location, other_loc) <= 1_800.0
+                                    }) {
+                                    let parity = if next.entity_id % 2 == 0 { 1.0 } else { -1.0 };
+                                    Some(parity * f64::from(next.strafe_dir.signum()))
+                                } else {
+                                    None
+                                };
                                 let mut cur_dist = dist_player;
                                 if let Some(world) = collision {
                                     let horiz_target = dist_2d(next.location, pursue_target);
                                     if let Some((ux, uy)) = unit_dir_2d(next.location, pursue_target) {
-                                        next.yaw_deg = yaw_deg_from_xy(ux, uy);
+                                        let (move_ux, move_uy) = if let Some(flank_sign) = monglet_flank_sign {
+                                            let bx = ux * 0.60 - uy * 0.80 * flank_sign;
+                                            let by = uy * 0.60 + ux * 0.80 * flank_sign;
+                                            let blen = sqrt_f64(bx * bx + by * by).max(1e-6);
+                                            (bx / blen, by / blen)
+                                        } else {
+                                            (ux, uy)
+                                        };
+                                        next.yaw_deg = yaw_deg_from_xy(move_ux, move_uy);
                                         let desired_gap = if has_los { attack_range * 0.85 } else { 24.0 };
                                         if horiz_target > desired_gap {
                                             let speed_mult = if next.archetype.can_throw_boulder()
@@ -8280,7 +8859,7 @@ impl WorldEncounterDirector {
                                                 world,
                                                 &shape,
                                                 next.location,
-                                                [ux * step_dist, uy * step_dist],
+                                                [move_ux * step_dist, move_uy * step_dist],
                                             );
                                             next.location = moved;
                                             // When occluded and blocked head-on by a wall, attempt a lateral flank around it.
@@ -8301,7 +8880,15 @@ impl WorldEncounterDirector {
                                         }
                                     }
                                 } else if let Some((ux, uy)) = unit_dir_2d(next.location, player_location) {
-                                    next.yaw_deg = yaw_deg_from_xy(ux, uy);
+                                    let (move_ux, move_uy) = if let Some(flank_sign) = monglet_flank_sign {
+                                        let bx = ux * 0.60 - uy * 0.80 * flank_sign;
+                                        let by = uy * 0.60 + ux * 0.80 * flank_sign;
+                                        let blen = sqrt_f64(bx * bx + by * by).max(1e-6);
+                                        (bx / blen, by / blen)
+                                    } else {
+                                        (ux, uy)
+                                    };
+                                    next.yaw_deg = yaw_deg_from_xy(move_ux, move_uy);
                                     let horiz_dist = dist_2d(next.location, player_location);
                                     if horiz_dist > attack_range {
                                         let speed_mult = if next.archetype.can_throw_boulder()
@@ -8321,8 +8908,8 @@ impl WorldEncounterDirector {
                                         let max_move = (horiz_dist - desired_gap).max(0.0);
                                         let step_dist = (eff_speed * speed_mult * dt_f64).min(max_move);
                                         next.location = [
-                                            next.location[0] + ux * step_dist,
-                                            next.location[1] + uy * step_dist,
+                                            next.location[0] + move_ux * step_dist,
+                                            next.location[1] + move_uy * step_dist,
                                             next.grounded_z,
                                         ];
                                         cur_dist = dist_3d(next.location, player_location);
@@ -8581,6 +9168,190 @@ impl WorldEncounterDirector {
                                     remaining_sec: 1.5,
                                     target: player_location,
                                 };
+                            } else if next.is_bandit_technical() {
+                                // Three Horns Divide (`Ice_P`) Bandit Technical vehicle-raider (`PopPoint_130` style):
+                                // orbits/strafes around player firing MG bursts, telegraphs a 3-rocket volley, then
+                                // enters a clear vulnerable overheat/reload cooldown window (`UNVERIFIED`).
+                                let ts = next.technical_state.get_or_insert_with(|| BanditTechnicalState {
+                                    orbit_dir: next.strafe_dir,
+                                    ..BanditTechnicalState::default()
+                                });
+                                ts.orbit_switch_timer_sec -= dt_sec;
+                                if ts.orbit_switch_timer_sec <= 0.0 {
+                                    ts.orbit_dir = -ts.orbit_dir;
+                                    ts.orbit_switch_timer_sec = 4.0 + self.next_unit_f32() * 2.0;
+                                }
+                                let orbit_dir = ts.orbit_dir;
+                                let tech_phase = ts.phase;
+                                let speed = next.effective_move_speed_uu();
+                                if let Some((ux, uy)) = unit_dir_2d(next.location, player_location) {
+                                    next.yaw_deg = yaw_deg_from_xy(ux, uy);
+                                    let radial_factor = if dist_player > TECHNICAL_ORBIT_MAX_RANGE_UU {
+                                        0.70
+                                    } else if dist_player < TECHNICAL_ORBIT_MIN_RANGE_UU {
+                                        -0.55
+                                    } else {
+                                        0.0
+                                    };
+                                    let tangent_factor = 0.85 * f64::from(orbit_dir);
+                                    let raw_dx = ux * radial_factor - uy * tangent_factor;
+                                    let raw_dy = uy * radial_factor + ux * tangent_factor;
+                                    let dlen = sqrt_f64(raw_dx * raw_dx + raw_dy * raw_dy).max(1e-6);
+                                    let step_dist = speed * dt_f64;
+                                    let delta_xy = [(raw_dx / dlen) * step_dist, (raw_dy / dlen) * step_dist];
+                                    if let Some(world) = collision {
+                                        let (moved, hit_wall) = move_enemy_horizontal_with_slide(
+                                            world,
+                                            &shape,
+                                            next.location,
+                                            delta_xy,
+                                        );
+                                        next.location = moved;
+                                        if hit_wall && let Some(ref mut ts_mut) = next.technical_state {
+                                            ts_mut.orbit_dir = -ts_mut.orbit_dir;
+                                        }
+                                    } else {
+                                        next.location[0] += delta_xy[0];
+                                        next.location[1] += delta_xy[1];
+                                    }
+                                }
+                                let post_los = match collision {
+                                    Some(world) => has_line_of_sight_world(world, next.eye_location(), player_eye),
+                                    None => true,
+                                };
+                                next.has_los_to_player = post_los;
+                                let post_dist = dist_3d(next.location, player_location);
+                                let muzzle = [next.location[0], next.location[1], next.location[2] + 84.0];
+                                let aim_target = [player_location[0], player_location[1], player_location[2] + 40.0];
+                                let tech_attack_dmg = next.attack_damage();
+
+                                match tech_phase {
+                                    TechnicalRaiderPhase::VolleyFiring => {
+                                        if let Some(ref mut ts_mut) = next.technical_state {
+                                            ts_mut.rocket_interval_sec -= dt_sec;
+                                            if ts_mut.rockets_remaining > 0 && ts_mut.rocket_interval_sec <= 0.0 {
+                                                let idx = TECHNICAL_ROCKET_VOLLEY_COUNT
+                                                    .saturating_sub(ts_mut.rockets_remaining);
+                                                let spread_yaw = (f64::from(idx) - 1.0) * 0.06;
+                                                if let Some(shot_dir) = unit_dir_3d(muzzle, aim_target) {
+                                                    let (sy, cy) = (sin_f64(spread_yaw), cos_f64(spread_yaw));
+                                                    let r_dir = [
+                                                        shot_dir[0] * cy - shot_dir[1] * sy,
+                                                        shot_dir[0] * sy + shot_dir[1] * cy,
+                                                        shot_dir[2],
+                                                    ];
+                                                    let r_speed = TECHNICAL_ROCKET_SPEED_UU_S;
+                                                    let flight_t = (dist_3d(muzzle, aim_target) / f64::from(r_speed)) as f32;
+                                                    report.projectiles.push(EnemyProjectileShot {
+                                                        attacker_id: next.entity_id,
+                                                        origin: [muzzle[0] as f32, muzzle[1] as f32, muzzle[2] as f32],
+                                                        direction: [r_dir[0] as f32, r_dir[1] as f32, r_dir[2] as f32],
+                                                        speed_uu: r_speed,
+                                                        initial_velocity: [
+                                                            (r_dir[0] * f64::from(r_speed)) as f32,
+                                                            (r_dir[1] * f64::from(r_speed)) as f32,
+                                                            (r_dir[2] * f64::from(r_speed)) as f32,
+                                                        ],
+                                                        gravity_uu_s2: 0.0,
+                                                        flight_time_sec: flight_t,
+                                                        is_ballistic: false,
+                                                        damage: (tech_attack_dmg * 1.35).max(16.0),
+                                                        element: None,
+                                                        projectile_kind: EnemyProjectileKind::TechnicalRocket,
+                                                        blast_radius_uu: TECHNICAL_ROCKET_BLAST_RADIUS_UU,
+                                                        knockback_speed_uu_s: 380.0,
+                                                        fuse_time_sec: 0.0,
+                                                        mirv_child_count: 0,
+                                                    });
+                                                }
+                                                ts_mut.rockets_remaining -= 1;
+                                                ts_mut.rocket_interval_sec = 0.22;
+                                                if ts_mut.rockets_remaining == 0 {
+                                                    ts_mut.phase = TechnicalRaiderPhase::VulnerableCooldown;
+                                                    ts_mut.vulnerable_remaining_sec = TECHNICAL_VULNERABLE_WINDOW_SEC;
+                                                    ts_mut.volley_cooldown_sec = TECHNICAL_VOLLEY_COOLDOWN_SEC;
+                                                    next.combat_action = EnemyCombatAction::TechnicalVulnerable {
+                                                        remaining_sec: TECHNICAL_VULNERABLE_WINDOW_SEC,
+                                                    };
+                                                }
+                                            }
+                                        }
+                                    }
+                                    TechnicalRaiderPhase::OrbitStrafe => {
+                                        let volley_ready = next
+                                            .technical_state
+                                            .is_some_and(|t| t.volley_cooldown_sec <= 0.0);
+                                        let mg_ready = next
+                                            .technical_state
+                                            .is_some_and(|t| t.mg_burst_cooldown_sec <= 0.0);
+                                        if post_los && post_dist <= 1_900.0 && volley_ready {
+                                            if let Some(ref mut ts_mut) = next.technical_state {
+                                                ts_mut.phase = TechnicalRaiderPhase::VolleyTelegraph;
+                                            }
+                                            next.combat_action = EnemyCombatAction::TechnicalVolleyTelegraph {
+                                                remaining_sec: TECHNICAL_VOLLEY_TELEGRAPH_SEC,
+                                                total_sec: TECHNICAL_VOLLEY_TELEGRAPH_SEC,
+                                                target: player_location,
+                                                blast_radius_uu: TECHNICAL_ROCKET_BLAST_RADIUS_UU,
+                                            };
+                                            report.boss_telegraphs.push(BossTelegraphEvent {
+                                                attacker_id: next.entity_id,
+                                                kind: BossTelegraphKind::TechnicalRocketVolley,
+                                                origin: [muzzle[0] as f32, muzzle[1] as f32, muzzle[2] as f32],
+                                                target: [
+                                                    player_location[0] as f32,
+                                                    player_location[1] as f32,
+                                                    player_location[2] as f32,
+                                                ],
+                                                radius_uu: TECHNICAL_ROCKET_BLAST_RADIUS_UU,
+                                                windup_sec: TECHNICAL_VOLLEY_TELEGRAPH_SEC,
+                                            });
+                                        } else if post_los && post_dist <= 1_800.0 && mg_ready {
+                                            if let Some(shot_dir) = unit_dir_3d(muzzle, aim_target) {
+                                                let mg_speed = TECHNICAL_MG_BURST_SPEED_UU_S;
+                                                let flight_t = (dist_3d(muzzle, aim_target) / f64::from(mg_speed)) as f32;
+                                                for &yaw_off in &[-0.025_f64, 0.025_f64] {
+                                                    let (sy, cy) = (sin_f64(yaw_off), cos_f64(yaw_off));
+                                                    let b_dir = [
+                                                        shot_dir[0] * cy - shot_dir[1] * sy,
+                                                        shot_dir[0] * sy + shot_dir[1] * cy,
+                                                        shot_dir[2],
+                                                    ];
+                                                    report.projectiles.push(EnemyProjectileShot {
+                                                        attacker_id: next.entity_id,
+                                                        origin: [muzzle[0] as f32, muzzle[1] as f32, muzzle[2] as f32],
+                                                        direction: [b_dir[0] as f32, b_dir[1] as f32, b_dir[2] as f32],
+                                                        speed_uu: mg_speed,
+                                                        initial_velocity: [
+                                                            (b_dir[0] * f64::from(mg_speed)) as f32,
+                                                            (b_dir[1] * f64::from(mg_speed)) as f32,
+                                                            (b_dir[2] * f64::from(mg_speed)) as f32,
+                                                        ],
+                                                        gravity_uu_s2: 0.0,
+                                                        flight_time_sec: flight_t,
+                                                        is_ballistic: false,
+                                                        damage: (next.attack_damage() * 0.55).max(5.0),
+                                                        element: None,
+                                                        projectile_kind: EnemyProjectileKind::TechnicalMgBurst,
+                                                        blast_radius_uu: 0.0,
+                                                        knockback_speed_uu_s: 0.0,
+                                                        fuse_time_sec: 0.0,
+                                                        mirv_child_count: 0,
+                                                    });
+                                                }
+                                            }
+                                            if let Some(ref mut ts_mut) = next.technical_state {
+                                                ts_mut.mg_burst_cooldown_sec = 0.55;
+                                            }
+                                            next.combat_action = EnemyCombatAction::RangedBurst {
+                                                shots_remaining: 2,
+                                                shot_timer_sec: 0.12,
+                                            };
+                                        }
+                                    }
+                                    TechnicalRaiderPhase::VolleyTelegraph
+                                    | TechnicalRaiderPhase::VulnerableCooldown => {}
+                                }
                             } else {
                             next.strafe_timer_sec -= dt_sec;
                             if next.strafe_timer_sec <= 0.0 {
@@ -8839,10 +9610,11 @@ impl WorldEncounterDirector {
                                             } else {
                                                 &[0.0]
                                             };
+                                        let base_dmg = next.attack_damage();
                                         let per_pellet_dmg = if pellet_spreads.len() > 1 {
-                                            (next.archetype.damage() * 0.45).max(4.0)
+                                            (base_dmg * 0.45).max(4.0)
                                         } else {
-                                            next.archetype.damage()
+                                            base_dmg
                                         };
                                         for &yaw_off in pellet_spreads {
                                             let (sy, cy) = (sin_f64(yaw_off), cos_f64(yaw_off));
@@ -8896,6 +9668,55 @@ impl WorldEncounterDirector {
                             }
                             }
                         }
+                    }
+                }
+            }
+
+            // 3d-bis. Bullymong pack horizontal separation so pack members never stack onto the exact same pixel (`UNVERIFIED`).
+            if next.is_bullymong_family()
+                && !next.is_phaselocked()
+                && !matches!(
+                    next.combat_action,
+                    EnemyCombatAction::Leaping { .. }
+                        | EnemyCombatAction::CorpseSettling { .. }
+                        | EnemyCombatAction::CorpseSettled
+                )
+            {
+                let mut sep_x = 0.0_f64;
+                let mut sep_y = 0.0_f64;
+                for &(other_id, _, other_loc, _) in &bullymong_pack_snapshot {
+                    if other_id == next.entity_id {
+                        continue;
+                    }
+                    let dx = next.location[0] - other_loc[0];
+                    let dy = next.location[1] - other_loc[1];
+                    let d2 = dx * dx + dy * dy;
+                    if d2 < BULLYMONG_PACK_MIN_SEPARATION_UU * BULLYMONG_PACK_MIN_SEPARATION_UU {
+                        let d = sqrt_f64(d2);
+                        let (nx, ny) = if d > 1e-3 {
+                            (dx / d, dy / d)
+                        } else {
+                            // Deterministic golden-angle tie-breaker when spawned on identical XY coordinates.
+                            let angle = (next.entity_id as f64) * 2.399_963_229_728_653;
+                            (cos_f64(angle), sin_f64(angle))
+                        };
+                        let strength = (BULLYMONG_PACK_MIN_SEPARATION_UU - d) / BULLYMONG_PACK_MIN_SEPARATION_UU;
+                        sep_x += nx * strength;
+                        sep_y += ny * strength;
+                    }
+                }
+                let sep_len = sqrt_f64(sep_x * sep_x + sep_y * sep_y);
+                if sep_len > 1e-4 {
+                    let push = (BULLYMONG_PACK_SEPARATION_SPEED_UU_S * dt_f64)
+                        .min(BULLYMONG_PACK_MIN_SEPARATION_UU * 0.5);
+                    let delta = [(sep_x / sep_len) * push, (sep_y / sep_len) * push];
+                    if let Some(world) = collision {
+                        let (moved, _) =
+                            move_enemy_horizontal_with_slide(world, &shape, next.location, delta);
+                        next.location = moved;
+                    } else {
+                        next.location[0] += delta[0];
+                        next.location[1] += delta[1];
                     }
                 }
             }
@@ -9029,6 +9850,13 @@ impl WorldEncounterDirector {
                 }
             }
         }
+
+        // 5. Evaluate registered multi-wave encounter reinforcements (Liar's Berg, Flynt's Ship, etc.; `UNVERIFIED`).
+        let wave_events = self.step_multi_wave_reinforcements(dt_sec, collision);
+        for ev in &wave_events {
+            report.spawned_ids.extend_from_slice(&ev.spawned_entity_ids);
+        }
+        report.wave_pacing_events = wave_events;
 
         report
     }

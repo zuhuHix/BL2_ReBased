@@ -1287,6 +1287,10 @@ impl ProjectileWorld {
     /// Bridges an [`crate::ai::EnemyProjectileShot`] directly into [`ProjectileWorld`]:
     /// - [`crate::ai::EnemyProjectileKind::BigBerthaCannonShell`] spawns as an arcing explosive
     ///   [`ProjectileKind::CannonShell`] with AoE blast radius and radial knockback momentum,
+    /// - [`crate::ai::EnemyProjectileKind::TechnicalRocket`] spawns as an explosive
+    ///   [`ProjectileKind::Rocket`] with finite velocity/gravity/bounds guards,
+    /// - [`crate::ai::EnemyProjectileKind::TechnicalMgBurst`] spawns as a velocity-clamped
+    ///   [`ProjectileKind::LightBullet`],
     /// - ballistic Bullymong boulder shots spawn as visible [`ProjectileKind::ThrownRock`] boulders,
     /// - straight ranged shots spawn as [`ProjectileKind::LightBullet`] (HOST STAND-IN, UNVERIFIED).
     pub fn spawn_from_enemy_shot(
@@ -1304,6 +1308,13 @@ impl ProjectileWorld {
             f64::from(shot.initial_velocity[1]),
             f64::from(shot.initial_velocity[2]),
         ];
+        if !is_finite(origin) || !is_finite(vel) || !shot.damage.is_finite() || shot.damage < 0.0 {
+            return None;
+        }
+        let speed = length(vel);
+        if !speed.is_finite() || speed <= 1e-3 {
+            return None;
+        }
         let elem = match shot.element {
             Some(crate::ai::ElementalDotKind::Fire) => DamageElement::Fire,
             Some(crate::ai::ElementalDotKind::Shock) => DamageElement::Shock,
@@ -1353,32 +1364,68 @@ impl ProjectileWorld {
                 owner_pawn,
             );
         }
-        if !is_finite(origin) || !is_finite(vel) || !(length(vel) > 1e-3) {
-            return None;
-        }
+        let is_tech_rocket = shot.projectile_kind == crate::ai::EnemyProjectileKind::TechnicalRocket;
+        let is_tech_mg = shot.projectile_kind == crate::ai::EnemyProjectileKind::TechnicalMgBurst;
+        let max_speed = if is_tech_rocket {
+            6_000.0_f64.min(MAX_PROJECTILE_SPEED_UU_S)
+        } else if is_tech_mg {
+            12_000.0_f64.min(MAX_PROJECTILE_SPEED_UU_S)
+        } else {
+            MAX_PROJECTILE_SPEED_UU_S
+        };
+        let clamped_vel = if speed > max_speed {
+            scale(vel, max_speed / speed)
+        } else {
+            vel
+        };
+        let (kind, gravity_uu_s2, trace_extent_uu, splash, max_lifetime_s, splash_only) =
+            if is_tech_rocket {
+                // Bandit Technical rocket volley projectile with strict finite velocity/gravity/bounds guards (`UNVERIFIED`).
+                let g = (shot.gravity_uu_s2.is_finite() && shot.gravity_uu_s2 >= 0.0)
+                    .then(|| f64::from(shot.gravity_uu_s2).clamp(0.0, 2_500.0))
+                    .unwrap_or(0.0);
+                let radius = (shot.blast_radius_uu.is_finite() && shot.blast_radius_uu > 0.0)
+                    .then(|| f64::from(shot.blast_radius_uu).clamp(40.0, 600.0))
+                    .unwrap_or_else(|| f64::from(crate::ai::TECHNICAL_ROCKET_BLAST_RADIUS_UU));
+                let momentum = (shot.knockback_speed_uu_s.is_finite() && shot.knockback_speed_uu_s > 0.0)
+                    .then(|| (f64::from(shot.knockback_speed_uu_s) * 20.0).clamp(1_000.0, 60_000.0))
+                    .unwrap_or(10_000.0);
+                let sp = SplashSpec {
+                    radius,
+                    damage_scale: 1.0,
+                    full_damage: false,
+                    falloff: EXPLOSIVE_FALLOFF,
+                    momentum,
+                    element: elem,
+                };
+                (ProjectileKind::Rocket, g, 10.0, Some(sp), 5.0, true)
+            } else {
+                let life = if is_tech_mg { 3.5 } else { 4.0 };
+                (ProjectileKind::LightBullet, 0.0, 0.0, None, life, false)
+            };
         let id = self.alloc_id();
         let proj = ActiveProjectile {
             id,
-            kind: ProjectileKind::LightBullet,
+            kind,
             pos: origin,
             prev_pos: origin,
-            vel,
+            vel: clamped_vel,
             air_friction: 0.0,
-            gravity_uu_s2: 0.0,
+            gravity_uu_s2,
             acceleration_uu_s2: [0.0; 3],
-            trace_extent_uu: 0.0,
+            trace_extent_uu,
             damage: f64::from(shot.damage.max(0.0)),
             element: elem,
-            splash: None,
+            splash,
             status: None,
             max_bounces: 0,
             bounces_done: 0,
             age_s: 0.0,
-            max_lifetime_s: 4.0,
+            max_lifetime_s,
             split_after_s: None,
             owner_pawn,
             splash_damage_override: None,
-            splash_only: false,
+            splash_only,
             cause_radius_damage_to_instigator: false,
             instigator_self_damage_scale: 0.0,
         };
