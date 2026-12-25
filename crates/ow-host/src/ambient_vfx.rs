@@ -120,24 +120,51 @@ impl CookedGlacialWeatherTextures {
     }
 }
 
-/// Extracts and decodes the 4 real cooked weather `Texture2D` assets (`Snow_Flakes_Dif`,
-/// `Snow_Panner_Dif`, `Snow_FlakesScreen_Dif`, `Snow_Dissipate_Mask`) from `Glacial_P.upk` under
-/// `cooked_dir` with strict bounds checks.
-///
-/// Returns an empty [`CookedGlacialWeatherTextures`] when `Glacial_P.upk` is absent (synthetic /
-/// headless test runs), allowing the GPU renderer to fall back cleanly to procedural quads. Logs a
-/// diagnostic warning if `Glacial_P.upk` exists and any target texture fails to decode.
-pub fn load_cooked_glacial_weather_textures(cooked_dir: &Path) -> CookedGlacialWeatherTextures {
-    let mut result = CookedGlacialWeatherTextures::default();
-    let upk_path = match ow_core::install::resolve(cooked_dir, "Glacial_P.upk") {
+fn normalize_map_upk_name(map_name: &str) -> String {
+    let trimmed = map_name.trim();
+    let stem = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    if stem.is_empty() {
+        return "Glacial_P.upk".to_string();
+    }
+    if stem.len() > 4 && stem[stem.len() - 4..].eq_ignore_ascii_case(".upk") {
+        stem.to_string()
+    } else {
+        format!("{stem}.upk")
+    }
+}
+
+fn fill_weather_textures_from_upk(
+    cooked_dir: &Path,
+    upk_filename: &str,
+    result: &mut CookedGlacialWeatherTextures,
+    warn_missing_slots: bool,
+) {
+    let targets: [(&str, u32, u32, usize); 4] = [
+        (COOKED_SNOW_FLAKES_TEX_PATH, 4, 4, 0),
+        (COOKED_SNOW_PANNER_TEX_PATH, 8, 4, 1),
+        (COOKED_SNOW_SCREEN_TEX_PATH, 4, 4, 2),
+        (COOKED_SNOW_DISSIPATE_MASK_PATH, 1, 1, 3),
+    ];
+
+    let needed = [
+        result.snow_flakes.is_none(),
+        result.snow_panner.is_none(),
+        result.snow_screen.is_none(),
+        result.snow_dissipate_mask.is_none(),
+    ];
+    if !needed.iter().any(|&b| b) {
+        return;
+    }
+
+    let upk_path = match ow_core::install::resolve(cooked_dir, upk_filename) {
         Ok(Some(p)) if p.is_file() => p,
-        Ok(_) => return result,
+        Ok(_) => return,
         Err(err) => {
             eprintln!(
-                "ow-host ambient_vfx WARNING: failed to resolve Glacial_P.upk under {}: {err}",
+                "ow-host ambient_vfx WARNING: failed to resolve {upk_filename} under {}: {err}",
                 cooked_dir.display()
             );
-            return result;
+            return;
         }
     };
     let pkg = match Package::load(&upk_path) {
@@ -147,16 +174,9 @@ pub fn load_cooked_glacial_weather_textures(cooked_dir: &Path) -> CookedGlacialW
                 "ow-host ambient_vfx WARNING: failed to open {}: {err}",
                 upk_path.display()
             );
-            return result;
+            return;
         }
     };
-
-    let targets: [(&str, u32, u32, usize); 4] = [
-        (COOKED_SNOW_FLAKES_TEX_PATH, 4, 4, 0),
-        (COOKED_SNOW_PANNER_TEX_PATH, 8, 4, 1),
-        (COOKED_SNOW_SCREEN_TEX_PATH, 4, 4, 2),
-        (COOKED_SNOW_DISSIPATE_MASK_PATH, 1, 1, 3),
-    ];
 
     let export_count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
     let mut found_slots = [None::<i32>; 4];
@@ -171,21 +191,29 @@ pub fn load_cooked_glacial_weather_textures(cooked_dir: &Path) -> CookedGlacialW
             continue;
         };
         for &(target_path, _, _, slot) in &targets {
-            if found_slots[slot].is_none() && path.eq_ignore_ascii_case(target_path) {
+            if needed[slot]
+                && found_slots[slot].is_none()
+                && path.eq_ignore_ascii_case(target_path)
+            {
                 found_slots[slot] = Some(index);
             }
         }
-        if found_slots.iter().all(Option::is_some) {
+        if (0..4).all(|s| !needed[s] || found_slots[s].is_some()) {
             break;
         }
     }
 
     for &(target_path, cols, rows, slot) in &targets {
+        if !needed[slot] {
+            continue;
+        }
         let Some(export_index) = found_slots[slot] else {
-            eprintln!(
-                "ow-host ambient_vfx WARNING: weather texture {target_path} not found in {}",
-                upk_path.display()
-            );
+            if warn_missing_slots {
+                eprintln!(
+                    "ow-host ambient_vfx WARNING: weather texture {target_path} not found in {}",
+                    upk_path.display()
+                );
+            }
             continue;
         };
         match read_texture(
@@ -242,8 +270,43 @@ pub fn load_cooked_glacial_weather_textures(cooked_dir: &Path) -> CookedGlacialW
             }
         }
     }
+}
 
+/// Map-aware loader for the 4 cooked Cascade weather `Texture2D` assets (`Snow_Flakes_Dif`,
+/// `Snow_Panner_Dif`, `Snow_FlakesScreen_Dif`, `Snow_Dissipate_Mask`).
+///
+/// Probes `map_name`'s own `.upk` first (for example `Glacial_P.upk`, `SouthernShelf_P.upk`,
+/// `Ice_P.upk`), and for arctic/snow maps falls back cleanly to `Glacial_P.upk` for any texture
+/// slot omitted by that map. Non-arctic maps (such as `Sanctuary_P`) do not fall back to
+/// `Glacial_P.upk`. Returns an empty/partial [`CookedGlacialWeatherTextures`] when packages are
+/// absent so the GPU renderer degrades cleanly to procedural quads.
+pub fn load_cooked_map_weather_textures(
+    cooked_dir: &Path,
+    map_name: &str,
+) -> CookedGlacialWeatherTextures {
+    let mut result = CookedGlacialWeatherTextures::default();
+    let primary_upk = normalize_map_upk_name(map_name);
+    let is_arctic = AmbientWeatherPreset::for_map(map_name) == AmbientWeatherPreset::ArcticBlizzard;
+    let is_glacial = primary_upk.eq_ignore_ascii_case("Glacial_P.upk");
+
+    if !is_arctic && !is_glacial {
+        return result;
+    }
+
+    fill_weather_textures_from_upk(cooked_dir, &primary_upk, &mut result, is_glacial);
+    if !result.is_complete() && !is_glacial {
+        fill_weather_textures_from_upk(cooked_dir, "Glacial_P.upk", &mut result, true);
+    }
     result
+}
+
+/// Extracts and decodes the 4 real cooked weather `Texture2D` assets (`Snow_Flakes_Dif`,
+/// `Snow_Panner_Dif`, `Snow_FlakesScreen_Dif`, `Snow_Dissipate_Mask`) from `Glacial_P.upk` under
+/// `cooked_dir` with strict bounds checks.
+///
+/// Thin backwards-compatible wrapper around [`load_cooked_map_weather_textures`].
+pub fn load_cooked_glacial_weather_textures(cooked_dir: &Path) -> CookedGlacialWeatherTextures {
+    load_cooked_map_weather_textures(cooked_dir, "Glacial_P")
 }
 
 /// Screen perimeter zone matching `Part_Snow_Screen`'s edge emitters (`Splat_Top`, `Splat_Bottom`,
@@ -2660,8 +2723,13 @@ pub fn classify_emitter_template(template: &str) -> Option<AmbientEmitterKind> {
         return Some(AmbientEmitterKind::HologramBeam);
     }
     if lower.contains("blowing_snow")
+        || lower.contains("snowblowing")
         || lower.contains("snowgust")
         || lower.contains("snow_gust")
+        || lower.contains("snow_swirl")
+        || lower.contains("snowswirl")
+        || lower.contains("snowroad")
+        || lower.contains("snowridge")
         || lower.contains("snowsplash")
         || lower.contains("snow_drift")
         || lower.contains("icecracks")
@@ -2672,6 +2740,9 @@ pub fn classify_emitter_template(template: &str) -> Option<AmbientEmitterKind> {
     if lower.contains("weathersystem_snow")
         || lower.contains("weathersystem_blizzard")
         || lower.contains("blizzard")
+        || lower.contains("fallingsnow")
+        || lower.contains("falling_snow")
+        || lower.contains("world_snow_trap")
         || lower.contains("part_snow_slow")
         || lower.contains("part_snow_cover")
         || lower.contains("part_icep_snow")
@@ -2696,6 +2767,10 @@ pub fn classify_emitter_template(template: &str) -> Option<AmbientEmitterKind> {
         || lower.contains("fire_large")
         || lower.contains("part_fire")
         || lower.contains("campfire")
+        || lower.contains("brazier")
+        || lower.contains("bonfire")
+        || lower.contains("fire_pit")
+        || lower.contains("firepit")
         || lower.contains("torch_fire")
         || lower.contains("torch")
         || lower.contains("fireplace")
@@ -4980,13 +5055,24 @@ fn emit_fire_flame_emitter(
 
         let orbit = hash_unit(p_seed, 81) * std::f64::consts::TAU + u * 4.2;
         let rad = (8.0 + u * 28.0) * scale;
-        let rise = (18.0 + u * (95.0 + hash_unit(p_seed, 82) * 65.0)) * scale;
+        let rise_speed = (95.0 + hash_unit(p_seed, 82) * 65.0) * scale;
+        let rise = 18.0 * scale + u * rise_speed;
 
         let pos = [
             (f64::from(em.location[0]) + cos_f64(orbit) * rad) as f32,
             (f64::from(em.location[1]) + sin_f64(orbit) * rad) as f32,
             (f64::from(em.location[2]) + rise) as f32,
         ];
+        // Analytical tangent velocity of the rising spiral orbit for crisp PSA_Velocity ember
+        // alignment along Flynt's fiery ship, Liar's Berg braziers, and Three Horns campfires
+        // (UNVERIFIED host tuning).
+        let inv_period = 1.0 / ember_period;
+        let vx = (28.0 * scale * cos_f64(orbit) - rad * 4.2 * sin_f64(orbit)) * inv_period;
+        let vy = (28.0 * scale * sin_f64(orbit) + rad * 4.2 * cos_f64(orbit)) * inv_period;
+        let vz = rise_speed * inv_period;
+        let velocity = [vx as f32, vy as f32, vz as f32];
+        let stretch = (1.65 + hash_unit(p_seed, 84) * 0.65) as f32;
+
         let dist = sqrt_f64(dist_sq_3(pos, cam));
         let far_fade = 1.0 - smoothstep_f64(3800.0, FIRE_EMITTER_MAX_DIST, dist);
         let life_fade = smoothstep_f64(0.0, 0.14, u) * (1.0 - smoothstep_f64(0.68, 1.0, u));
@@ -4997,7 +5083,7 @@ fn emit_fire_flame_emitter(
         let half_size = ((1.8 + hash_unit(p_seed, 83) * 1.6) * (1.0 - 0.35 * u)) as f32;
         let ember_rgb = cascade_color_rgb(profile, [3.10, 1.35, 0.28], true, 4.0);
         let color = [ember_rgb[0], ember_rgb[1], ember_rgb[2], alpha];
-        push_ambient_quad(
+        push_ambient_quad_subuv(
             additive_out,
             pos,
             half_size,
@@ -5006,6 +5092,9 @@ fn emit_fire_flame_emitter(
             AmbientQuadShape::Spark,
             AmbientBlend::Additive,
             u as f32,
+            velocity,
+            stretch,
+            0.0,
             cam,
         );
     }

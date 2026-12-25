@@ -232,6 +232,15 @@ impl WwiseSoundVolumeZone {
                 || lower.contains("igloo")
                 || lower.contains("indoor")
                 || lower.contains("cave")
+                || lower.contains("room")
+                || lower.contains("garage")
+                || lower.contains("office")
+                || lower.contains("bath")
+                || lower.contains("shack")
+                || lower.contains("building")
+                || lower.contains("bunker")
+                || lower.contains("basement")
+                || lower.contains("hall")
             {
                 return true;
             }
@@ -242,14 +251,36 @@ impl WwiseSoundVolumeZone {
     /// Returns `true` if `self` explicitly suppresses `other_actor_path` via `SuppressedEnvironments`
     /// or `OccludedVolumes`.
     pub fn suppresses_volume(&self, other_actor_path: &str) -> bool {
-        self.suppressed_environments
+        self.occlusion_for_volume(other_actor_path).is_some()
+    }
+
+    /// Returns the maximum occlusion factor (`0.0..=1.0`) this zone applies to `other_actor_path`
+    /// via `SuppressedEnvironments` (`1.0`) or `OccludedVolumes` (`max_occlusion`), or `None` if
+    /// `other_actor_path` is not suppressed or occluded by this zone.
+    pub fn occlusion_for_volume(&self, other_actor_path: &str) -> Option<f32> {
+        if self
+            .suppressed_environments
             .iter()
             .any(|p| p.eq_ignore_ascii_case(other_actor_path))
-            || self.occluded_volumes.iter().any(|o| {
-                o.sound_volume_path
-                    .as_deref()
-                    .is_some_and(|p| p.eq_ignore_ascii_case(other_actor_path))
-            })
+        {
+            return Some(1.0);
+        }
+        let mut best: Option<f32> = None;
+        for occ in &self.occluded_volumes {
+            if occ
+                .sound_volume_path
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case(other_actor_path))
+            {
+                let v = if occ.max_occlusion.is_finite() {
+                    occ.max_occlusion.clamp(0.0, 1.0)
+                } else {
+                    0.5
+                };
+                best = Some(best.map_or(v, |prev| prev.max(v)));
+            }
+        }
+        best
     }
 }
 
