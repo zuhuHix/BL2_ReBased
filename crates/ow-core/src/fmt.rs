@@ -66,13 +66,10 @@ fn sign_of(x: f64) -> &'static str {
 /// Splits Rust's `{:e}` text of a non-negative finite value ("1.2345e-7") into its digits ("12345") and the decimal
 /// exponent of the first digit (-7).
 fn split_sci(text: &str) -> (String, i32) {
-    let (mantissa, exponent) = text
-        .split_once('e')
-        .expect("Rust {:e} output has an exponent");
-    (
-        mantissa.replace('.', ""),
-        exponent.parse().expect("Rust {:e} exponent"),
-    )
+    match text.split_once('e') {
+        Some((mantissa, exponent)) => (mantissa.replace('.', ""), exponent.parse().unwrap_or(0)),
+        None => (text.replace('.', ""), 0),
+    }
 }
 
 /// The digits of `|x|` rounded to `significant` digits (exactly rounded, ties to even) and the exponent of the first.
@@ -101,6 +98,9 @@ fn shortest_digits(x: f64) -> (String, i32) {
 
 /// `d.ddde+XX`: the C form of a scientific number (a sign and at least two exponent digits).
 fn sci_text(digits: &str, exponent: i32) -> String {
+    if digits.is_empty() {
+        return "0e+00".to_string();
+    }
     let mut out = String::with_capacity(digits.len() + 6);
     out.push_str(&digits[..1]);
     if digits.len() > 1 {
@@ -244,7 +244,20 @@ pub fn fmt_py_repr(x: f64) -> String {
 /// A JSON string as the C++ `quote()` writes it (`package.cpp:49`, `combat_run.cpp:57`): `"` and `\` escaped with a
 /// backslash, every byte below 0x20 as `\u00xx` (lowercase hex), everything else as it is.
 pub fn json_quote(s: &str) -> String {
-    String::from_utf8(json_quote_bytes(s.as_bytes())).expect("escaping keeps UTF-8 valid")
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\0'..='\u{1f}' => {
+                let _ = write!(out, "\\u{:04x}", u32::from(c));
+            }
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// [`json_quote`] on raw bytes, as the C++ quotes a `std::string`: a byte 0x80 and above passes through unchanged,
