@@ -588,15 +588,6 @@ pub(in crate::play) fn draw_world(
     } else {
         false
     };
-    story_actors.prepare(
-        device,
-        queue,
-        encoder,
-        scene_fmt,
-        vp,
-        lighting,
-        story_actor_instances,
-    );
     let prop_lighting = renderer.world_prop_lighting();
     let (shadow_vp, shadow_params) = renderer.frame_directional_shadow(vp, view.eye, size);
     let prop_shadow = Some((
@@ -605,6 +596,16 @@ pub(in crate::play) fn draw_world(
         shadow_vp,
         shadow_params,
     ));
+    story_actors.prepare_with_shadow(
+        device,
+        queue,
+        encoder,
+        scene_fmt,
+        vp,
+        lighting,
+        prop_shadow,
+        story_actor_instances,
+    );
     // Route up to `MAX_SM3_BULLYMONG_PILES` finite `Skel_BullymongPile` containers to
     // `WorldSkeletalPropLayer`'s `Sm3SkinnedRuntime` whenever ALL sections bound cleanly;
     // any overflow or non-finite piles stay in `fallback_containers_owned` (zero dropped piles!).
@@ -801,6 +802,14 @@ pub(in crate::play) fn draw_world(
             }
         }
     };
+    let mut draw_shadow_casters = |spass: &mut wgpu::RenderPass<'_>, pass_shadow_vp: &Mat4| {
+        if draw_story_actors {
+            if pass_shadow_vp.is_finite() && pass_shadow_vp.cols != shadow_vp.cols {
+                story_actors_ref.set_shadow_caster_view_proj(queue, pass_shadow_vp);
+            }
+            story_actors_ref.draw_shadows(spass);
+        }
+    };
     let mut draw_world_opaque = |pass: &mut wgpu::RenderPass<'_>| {
         if draw_bsp && let Some(bsp) = bsp_ref {
             bsp.draw_bound(pass);
@@ -848,7 +857,9 @@ pub(in crate::play) fn draw_world(
         view.eye,
         backdrop,
         crate::render::ScenePassHooks {
-            shadow_casters: None,
+            shadow_casters: draw_story_actors.then_some(
+                &mut draw_shadow_casters as &mut dyn FnMut(&mut wgpu::RenderPass<'_>, &Mat4),
+            ),
             world_opaque: has_world_opaque_extras.then_some(
                 &mut draw_world_opaque as &mut dyn FnMut(&mut wgpu::RenderPass<'_>),
             ),

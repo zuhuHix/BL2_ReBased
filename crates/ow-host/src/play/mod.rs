@@ -817,6 +817,46 @@ pub(super) struct Wave2PlayBridgeState {
     pub(super) switch_map_audio: Option<String>,
 }
 
+/// Bounded hold-`[E]` consumable area-vacuum radius in `PlayWorld` (within ~260..=320 uu;
+/// **UNVERIFIED** host tuning).
+pub(super) const PLAY_HOLD_VACUUM_RADIUS_UU: f32 = 300.0;
+
+/// Minimum interval (seconds) between repeated `PlayAudioCue::VendorDenied` cues when mashing or
+/// holding `[E]` on ground loot with a full backpack (**UNVERIFIED** host tuning).
+pub(super) const BACKPACK_FULL_DENIED_THROTTLE_SEC: f32 = 0.45;
+
+/// Per-world hold-`[E]` direct-equip & area-vacuum tracker stored directly on [`PlayWorld`]
+/// (eliminates thread-local fragility across worker threads; Wave 8C, **UNVERIFIED**).
+pub(super) struct PlayHoldInteractState {
+    pub(super) tracker: crate::interact::HoldInteractTracker,
+    pub(super) vacuum: crate::interact::VacuumLootCandidates,
+    pub(super) vacuum_items_scratch: Vec<crate::interact::VacuumLootItem>,
+    pub(super) denied_cooldown_sec: f32,
+}
+
+impl Default for PlayHoldInteractState {
+    fn default() -> Self {
+        let cfg = crate::interact::HoldInteractConfig {
+            vacuum_radius_uu: PLAY_HOLD_VACUUM_RADIUS_UU,
+            ..crate::interact::HoldInteractConfig::default()
+        };
+        Self {
+            tracker: crate::interact::HoldInteractTracker::with_config(cfg),
+            vacuum: crate::interact::VacuumLootCandidates::with_capacity(32),
+            vacuum_items_scratch: Vec::with_capacity(32),
+            denied_cooldown_sec: 0.0,
+        }
+    }
+}
+
+/// Live per-actor elemental status coating & Fresnel shield-hit pulse snapshot produced by
+/// [`PlayWorld`] and forwarded onto [`crate::story_actors::StoryActorLayer`] (Wave 8C; **UNVERIFIED**).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActorStatusVisualEntry {
+    pub actor_id: String,
+    pub visual: crate::story_actors::StatusEffectVisual,
+}
+
 #[derive(Default)]
 struct Wave5BridgeChannel {
     options: Option<(u64, HostUserOptions)>,
@@ -843,6 +883,14 @@ struct Wave5BridgeChannel {
     /// True while Track 1's `LoadCharacterMovieStage` owns keyboard/mouse input on
     /// `FrontEndPage::SelectCharacter`, preventing `W`/`S`/arrow/confirm leaks into `PlayWorld`.
     load_character_active: bool,
+    /// Live per-actor elemental status coatings & shield-hit Fresnel pulses bridged from `PlayWorld`
+    /// to `PlayDrawer` (`StoryActorLayer::set_actor_status_visual`, Wave 8C; **UNVERIFIED**).
+    actor_status_visuals: Vec<ActorStatusVisualEntry>,
+    /// True when `actor_status_visuals` was updated since last drawer consumption.
+    actor_status_visuals_dirty: bool,
+    /// Per-actor floor/terrain [`crate::audio::FootstepSurface`] classifications computed by
+    /// `PlayWorld::classify_surface_at` for spatialized NPC/enemy footsteps (Wave 8C; **UNVERIFIED**).
+    actor_footstep_surfaces: DetMap<String, crate::audio::FootstepSurface>,
 }
 
 fn publish_front_end_options_menu(bridge: &ActionBridge, menu: Option<OptionsMenuState>) {
@@ -1177,6 +1225,65 @@ pub fn rotator_from_deg(pitch_deg: f32, yaw_deg: f32, roll_deg: f32) -> Rotator 
         frame::normalize_axis(units)
     };
     Rotator::new(to_axis(pitch_deg), to_axis(yaw_deg), to_axis(roll_deg))
+}
+
+/// Publishes live per-actor elemental status visuals onto the per-bridge side channel for
+/// [`PlayDrawer`] (`StoryActorLayer::set_actor_status_visual`, Wave 8C; **UNVERIFIED**).
+pub(super) fn publish_actor_status_visuals(
+    bridge: &ActionBridge,
+    entries: Vec<ActorStatusVisualEntry>,
+) {
+    let key = wave5_bridge_key(bridge);
+    let map = WAVE5_BRIDGE_CHANNELS.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        let ch = guard.entry(key).or_default();
+        ch.actor_status_visuals = entries;
+        ch.actor_status_visuals_dirty = true;
+    }
+}
+
+/// Drains the latest per-actor elemental status visual snapshot from `bridge` if updated since the
+/// previous drain (Wave 8C; **UNVERIFIED**).
+pub(super) fn take_actor_status_visuals(
+    bridge: &ActionBridge,
+) -> Option<Vec<ActorStatusVisualEntry>> {
+    let key = wave5_bridge_key(bridge);
+    let map = WAVE5_BRIDGE_CHANNELS.get()?;
+    let mut guard = map.lock().ok()?;
+    let ch = guard.get_mut(&key)?;
+    if !ch.actor_status_visuals_dirty {
+        return None;
+    }
+    ch.actor_status_visuals_dirty = false;
+    Some(ch.actor_status_visuals.clone())
+}
+
+/// Publishes per-actor floor/terrain surface classifications onto the per-bridge side channel for
+/// spatialized NPC/enemy footsteps (Wave 8C; **UNVERIFIED**).
+pub(super) fn publish_actor_footstep_surfaces(
+    bridge: &ActionBridge,
+    surfaces: DetMap<String, crate::audio::FootstepSurface>,
+) {
+    let key = wave5_bridge_key(bridge);
+    let map = WAVE5_BRIDGE_CHANNELS.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        guard.entry(key).or_default().actor_footstep_surfaces = surfaces;
+    }
+}
+
+/// Reads the latest per-actor floor/terrain surface classifications from `bridge` (Wave 8C; **UNVERIFIED**).
+pub(super) fn read_actor_footstep_surfaces(
+    bridge: &ActionBridge,
+) -> Option<DetMap<String, crate::audio::FootstepSurface>> {
+    let key = wave5_bridge_key(bridge);
+    let map = WAVE5_BRIDGE_CHANNELS.get()?;
+    let guard = map.lock().ok()?;
+    let ch = guard.get(&key)?;
+    if ch.actor_footstep_surfaces.is_empty() {
+        None
+    } else {
+        Some(ch.actor_footstep_surfaces.clone())
+    }
 }
 
 fn remove_wave5_bridge_channel(bridge: &ActionBridge) {
@@ -1903,6 +2010,8 @@ pub struct PlayWorld {
     /// Live [`crate::movement::PlayerMovementController`] tracking Maya's pre-landing jump buffer
     /// (`JUMP_BUFFER_WINDOW_SEC`) alongside `mover` (Wave 6 live wire; **UNVERIFIED**).
     movement_controller: crate::movement::PlayerMovementController,
+    /// Per-world hold-`[E]` direct-equip & area-vacuum state (direct field on `PlayWorld`; Wave 8C, **UNVERIFIED**).
+    hold_interact: PlayHoldInteractState,
 }
 
 /// Shared handle exposing [`crate::missions_movie::MissionTurnInState`] between [`PlayWorld`] and

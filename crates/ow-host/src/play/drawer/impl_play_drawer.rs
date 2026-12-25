@@ -284,11 +284,118 @@ impl PlayDrawer {
         self.pending_live_tune_snapshot = Some(target);
     }
 
+    /// Forwards live per-actor elemental status coatings (Slag / Burn / Shock / Corrosive) and
+    /// Fresnel shield-hit shell pulses onto [`StoryActorLayer`], advancing decay by `dt_sec` and
+    /// clearing despawned/expired actors cleanly (Wave 8C; **UNVERIFIED**).
+    pub fn apply_actor_status_visuals(
+        &mut self,
+        visuals: &[super::ActorStatusVisualEntry],
+        dt_sec: f32,
+    ) {
+        self.story_actors.tick_actor_status_visuals(dt_sec);
+        let mut active_ids = std::collections::BTreeSet::new();
+        for entry in visuals {
+            let existing = self.story_actors.actor_status_visual(&entry.actor_id);
+            let mut merged = entry.visual.sanitized();
+            if existing.shield_hit_pulse > merged.shield_hit_pulse {
+                merged.shield_hit_pulse = existing.shield_hit_pulse;
+                merged.shield_hit_rgb = existing.shield_hit_rgb;
+                merged.shield_decay_per_sec = existing.shield_decay_per_sec;
+            }
+            self.story_actors
+                .set_actor_status_visual(entry.actor_id.clone(), merged);
+            active_ids.insert(entry.actor_id.as_str());
+        }
+        for actor in &self.pending_story_actors {
+            if !actor.visible
+                || actor.anim_role == ow_assets::story_cast::StoryAnimRole::Death
+            {
+                self.story_actors.clear_actor_status_visual(&actor.id);
+                continue;
+            }
+            if !active_ids.contains(actor.id.as_str()) {
+                let existing = self.story_actors.actor_status_visual(&actor.id);
+                if existing.coat_strength > 0.0 {
+                    if existing.shield_hit_pulse > 0.0 {
+                        let pulse_only = crate::story_actors::StatusEffectVisual {
+                            kind: crate::story_actors::StatusEffectKind::Neutral,
+                            coat_strength: 0.0,
+                            ..existing
+                        };
+                        self.story_actors
+                            .set_actor_status_visual(actor.id.clone(), pulse_only);
+                    } else {
+                        self.story_actors.clear_actor_status_visual(&actor.id);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Drains live per-actor elemental status visuals from the attached [`ActionBridge`] side
+    /// channel and forwards them onto [`StoryActorLayer`], clearing cleanly when no actors remain
+    /// (Wave 8C; **UNVERIFIED**).
+    pub fn sync_actor_status_visuals_from_bridge(&mut self, dt_sec: f32) -> usize {
+        if let Some(entries) = self
+            .action_bridge
+            .as_ref()
+            .and_then(super::take_actor_status_visuals)
+        {
+            let count = entries.len();
+            self.apply_actor_status_visuals(&entries, dt_sec);
+            return count;
+        }
+        self.story_actors.tick_actor_status_visuals(dt_sec);
+        0
+    }
+
+    /// Drives spatialized NPC / enemy footsteps using per-actor floor/terrain surfaces classified
+    /// by `PlayWorld::classify_surface_at` (bridged over [`ActionBridge`]), falling back to
+    /// `self.footstep_surface` when an actor has no explicit classification (Wave 8C; **UNVERIFIED**).
+    pub fn sync_npc_footsteps_with_actor_surfaces(
+        &mut self,
+        actors: &[crate::story_actors::StoryActorDrawInstance],
+        dt_sec: f32,
+    ) -> usize {
+        let Some(view) = self.view else {
+            return 0;
+        };
+        let Some(audio) = self.audio.as_mut() else {
+            return 0;
+        };
+        let [fwd, right, _] = rotator_axes(view.rotation);
+        let listener = crate::audio::SpatialAudioListener {
+            eye: [
+                f64::from(view.eye[0]),
+                f64::from(view.eye[1]),
+                f64::from(view.eye[2]),
+            ],
+            forward: fwd,
+            right,
+        };
+        let per_actor_surfaces = self
+            .action_bridge
+            .as_ref()
+            .and_then(super::read_actor_footstep_surfaces);
+        let fallback_surface = self.footstep_surface;
+        audio.update_npc_footsteps_with_surface(actors, &listener, dt_sec, |actor| {
+            per_actor_surfaces
+                .as_ref()
+                .and_then(|map| map.get(&actor.id).copied())
+                .unwrap_or(fallback_surface)
+        })
+    }
+
     /// Polls the attached [`crate::live_tune::LiveTuneSession`] (internally `>= 100 ms` `stat()`
     /// throttled — zero overhead when idle) and applies any changed visual overrides, viewmodel
     /// tweaks, time-of-day pins, one-shot camera teleports, WGSL shader hot-reloads, or capture
     /// triggers live (Wave 7 W7-6; **UNVERIFIED** host dev tooling).
     pub(in crate::play) fn poll_live_tune(&mut self, device: &wgpu::Device) {
+        // Wave 8C: forward live enemy elemental status coatings & shield-hit Fresnel pulses onto
+        // `StoryActorLayer` every frame right before `draw_world` (runs unconditionally even when
+        // `--live-tune` is inactive).
+        let _ = self.sync_actor_status_visuals_from_bridge(ow_core::sim::DEFAULT_STEP_SECONDS);
+
         let Some(update) = self
             .live_tune
             .as_mut()
@@ -3133,6 +3240,7 @@ impl PlayDrawer {
             self.arms.is_some() || self.weapons.as_ref().is_some_and(|w| w.slot_count() > 0);
         let (resolved_scope_overlay, resolved_scope_hide_vm) = self.resolve_scoped_ads_handoff();
         let boss_intro_active_for_shot = self.boss_intro_card.is_some();
+        let _ = self.sync_actor_status_visuals_from_bridge(0.0);
         let renderer = self.renderer.as_mut().ok_or("the scene is not attached")?;
         let maya_elapsed_secs = self.vfx_sim_time.as_secs_f32();
         let maya_stage_config = self.maya_stage_config;
