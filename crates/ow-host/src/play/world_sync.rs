@@ -637,6 +637,32 @@ impl GameplayWorld {
         self.pending_commands.push_back(cmd);
     }
 
+    /// Number of queued [`GameplayStepCmd`] commands awaiting the next tick.
+    pub fn pending_command_count(&self) -> usize {
+        self.pending_commands.len()
+    }
+
+    /// Discards any queued [`GameplayStepCmd`] commands without executing them (**UNVERIFIED**
+    /// map-transition hygiene helper).
+    pub fn clear_pending_commands(&mut self) {
+        self.pending_commands.clear();
+    }
+
+    /// Clears transient per-map command, trigger-overlap, interaction/Phaselock status, and
+    /// startup diagnostic state cleanly across map transitions while preserving the installed
+    /// [`LevelCollisionProvider`] and [`WorldMissionBridge`] (**UNVERIFIED** host lifecycle helper).
+    pub fn reset_transient_state_for_map_transition(&mut self) {
+        self.pending_commands.clear();
+        self.touched_trigger_actors.clear();
+        self.last_interact_status = None;
+        self.last_mission_status = None;
+        self.last_phaselock = None;
+        self.phaselock_fizzle_remaining = 0.0;
+        self.phaselock_fizzle_pool_remaining = 0.0;
+        self.last_arms_action = None;
+        self.startup_diagnostics.clear();
+    }
+
     /// Sets explicit player controller and pawn handles (useful for synthetic tests without full map bring-up).
     pub fn with_player_handles(mut self, controller: Option<ObjRef>, pawn: Option<ObjRef>) -> Self {
         self.player_controller_override = controller;
@@ -1686,8 +1712,13 @@ impl GameplayWorld {
         }
 
         // 2b. Tick `WorldMissionBridge` (active cooked missions + cached interactive behavior providers;
-        // Wave A3, UNVERIFIED).
+        // Wave A3, UNVERIFIED) and forward any tick-emitted remote events into `KismetRuntime`.
         if self.world_frame.halted.is_none() && req.dt > 0.0 {
+            let (tick_events_before, tick_effects_before) = self
+                .mission_bridge
+                .try_borrow()
+                .map(|b| (b.events_pushed_total(), b.effects_pushed_total()))
+                .unwrap_or((0, 0));
             let tick_res = match self.mission_bridge.try_borrow_mut() {
                 Ok(mut bridge) => bridge.tick(&mut self.world.vm, req.dt),
                 Err(_) => Err("WorldMissionBridge is currently borrowed".to_string()),
@@ -1701,6 +1732,11 @@ impl GameplayWorld {
                     message: msg,
                 });
             }
+            self.forward_bridge_remote_events_to_kismet(
+                tick_events_before,
+                tick_effects_before,
+                cmd_instigator,
+            );
         }
 
         // 3. Step HostAiRuntime (senses + minds + waypoint locomotion).
@@ -2454,7 +2490,58 @@ pub struct GameplayWorldLink {
     last: GameplayStepReply,
 }
 
+/// Clears every per-tick transient combat, teleport, Kismet, Matinee, and mission/behavior field on
+/// a cached [`GameplayStepReply`] so worker panic, stop, or map-transition teardown can NEVER
+/// re-emit stale shots, kills, teleports, or mission events on subsequent frames (**UNVERIFIED**).
+fn clear_transient_reply_state(reply: &mut GameplayStepReply) {
+    reply.pawn_health.clear();
+    reply.respawn_handoff = None;
+    reply.authoritative_teleport = None;
+    reply.shot = None;
+    reply.shot_label = None;
+    reply.pellet_impacts.clear();
+    reply.reload_progress = None;
+    reply.combat_hits = 0;
+    reply.combat_kills = 0;
+    reply.interact_used = false;
+    reply.phaselock_cast = false;
+    reply.arms_trigger = None;
+    reply.kismet_dialogs.clear();
+    reply.kismet_camera_fade = None;
+    reply.kismet_population_cmds.clear();
+    reply.kismet_ai_cmds.clear();
+    reply.kismet_mission_cmds.clear();
+    reply.kismet_door_cmds.clear();
+    reply.kismet_collision_toggles.clear();
+    reply.visibility_overrides.clear();
+    reply.switch_commands.clear();
+    reply.attachment_commands.clear();
+    reply.cinematic_mode = None;
+    reply.input_locked = None;
+    reply.matinee_presentation = crate::world::matinee::MatineePresentationFrame::default();
+    reply.mission_events.clear();
+    reply.behavior_effects.clear();
+    reply.active_missions.clear();
+}
+
 impl GameplayWorldLink {
+    /// Returns `true` while the dedicated `ow-play-world` worker thread and request channel are live.
+    pub fn is_alive(&self) -> bool {
+        self.requests.is_some() && self.thread.is_some()
+    }
+
+    /// Deterministically closes the request channel, joins the worker thread, and clears all
+    /// transient cached frame state so map transitions never race an old map's VM thread
+    /// (**UNVERIFIED** host lifecycle helper).
+    pub fn shutdown(&mut self) {
+        self.requests = None;
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        clear_transient_reply_state(&mut self.last);
+        self.last.diagnostics.clear();
+    }
+
     /// Spawns the dedicated `ow-world` thread, builds the [`GameplayWorld`] via `build`, and returns the
     /// ready link together with the map's [`LoadSummary`].
     pub fn spawn(build: GameplayBuilder) -> Result<(Self, LoadSummary), String> {
@@ -2513,16 +2600,26 @@ impl GameplayStep for GameplayWorldLink {
                 reply
             }
             None => {
-                let why = match self.thread.take().map(JoinHandle::join) {
-                    Some(Err(_)) => "the gameplay world thread panicked".to_string(),
-                    _ => "the gameplay world thread stopped".to_string(),
+                // Close the request channel immediately so subsequent commands/steps never target a
+                // dead worker, and preserve the original panic/stop halt reason across frames.
+                self.requests = None;
+                let why = if let Some(existing) = self.last.world_frame.halted.as_ref() {
+                    existing.message.clone()
+                } else {
+                    match self.thread.take().map(JoinHandle::join) {
+                        Some(Err(_)) => "the gameplay world thread panicked".to_string(),
+                        _ => "the gameplay world thread stopped".to_string(),
+                    }
                 };
-                self.last.world_frame.halted = Some(Halt {
-                    tick: self.last.world_frame.ticks + 1,
-                    message: why.clone(),
-                    not_yet: false,
-                    partial_writes: true,
-                });
+                if self.last.world_frame.halted.is_none() {
+                    self.last.world_frame.halted = Some(Halt {
+                        tick: self.last.world_frame.ticks + 1,
+                        message: why.clone(),
+                        not_yet: false,
+                        partial_writes: true,
+                    });
+                }
+                self.last.hud.world_halted = Some(why.clone());
                 self.last.diagnostics = vec![GameplayStop {
                     step: req.step,
                     subsystem: "world_thread".into(),
@@ -2530,23 +2627,7 @@ impl GameplayStep for GameplayWorldLink {
                     partial_writes: true,
                     message: why,
                 }];
-                self.last.kismet_dialogs.clear();
-                self.last.kismet_camera_fade = None;
-                self.last.kismet_population_cmds.clear();
-                self.last.kismet_ai_cmds.clear();
-                self.last.kismet_mission_cmds.clear();
-                self.last.kismet_door_cmds.clear();
-                self.last.kismet_collision_toggles.clear();
-                self.last.visibility_overrides.clear();
-                self.last.switch_commands.clear();
-                self.last.attachment_commands.clear();
-                self.last.cinematic_mode = None;
-                self.last.input_locked = None;
-                self.last.matinee_presentation =
-                    crate::world::matinee::MatineePresentationFrame::default();
-                self.last.mission_events.clear();
-                self.last.behavior_effects.clear();
-                self.last.active_missions.clear();
+                clear_transient_reply_state(&mut self.last);
                 self.last.clone()
             }
         }

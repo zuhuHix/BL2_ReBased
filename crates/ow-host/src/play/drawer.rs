@@ -2573,6 +2573,34 @@ pub fn mission_tracker_unlocked_for_hud(
     })
 }
 
+/// Live HUD warning pulse & viewport layout snapshot computed each frame from
+/// [`crate::hud_movie::low_health_warning_pulse`],
+/// [`crate::hud_movie::shield_depleted_warning_pulse`], and
+/// [`crate::hud_movie::compute_hud_viewport_layout`] (`w5-hud-echo`, Wave 6 live wire-up;
+/// **UNVERIFIED** host presentation).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct LiveHudWarningState {
+    pub(super) low_health_pulse: f32,
+    pub(super) shield_depleted_pulse: f32,
+    pub(super) viewport_layout: crate::hud_movie::HudViewportLayout,
+}
+
+impl Default for LiveHudWarningState {
+    fn default() -> Self {
+        Self {
+            low_health_pulse: 0.0,
+            shield_depleted_pulse: 0.0,
+            viewport_layout: crate::hud_movie::compute_hud_viewport_layout(
+                crate::hud_movie::HUD_STAGE_WIDTH,
+                crate::hud_movie::HUD_STAGE_HEIGHT,
+            ),
+        }
+    }
+}
+
+/// Maximum tracked Big Bertha cannon shell IDs retained on [`PlayDrawer`] for fire-cue dedup (`UNVERIFIED`).
+const MAX_SEEN_CANNON_SHELL_IDS: usize = 256;
+
 /// H2's scene renderer seen from the snapshot's view.
 /// Live presentation-only Pandora Day/Night Matinee runtime stepped inside [`PlayDrawer::encode`]
 /// (never mutates `PlayWorld` simulation so `--walk` and `--slice-gate` stay bit-identical;
@@ -2616,6 +2644,12 @@ pub struct PlayDrawer {
     /// Rolling 60-frame telemetry state for opt-in `OW_PERF_LOG=1` frame breakdown logging.
     pub(super) perf_log: PlayPerfLogState,
     pub(super) terrain_meshes: Vec<TerrainMesh>,
+    /// Optional explicit per-`(mesh_index, layer_slot)` cooked terrain normal-map path overrides
+    /// queried ahead of `lookup_terrain_layer_normal` during `PlayDrawer::attach` (**UNVERIFIED**).
+    pub(super) terrain_layer_normal_overrides: DetMap<(usize, usize), String>,
+    /// Count of cooked companion terrain normal maps uploaded into `TerrainRenderer` during
+    /// `PlayDrawer::attach` (`w5-visual-ink` live wire-up; **UNVERIFIED**).
+    pub(super) uploaded_terrain_normal_maps: usize,
     pub(super) bsp_batches: Vec<BspSurfaceBatch>,
     pub(super) bsp_materials: DetMap<String, BspMaterialPaths>,
     /// Attached GPU BSP renderer owned by `PlayDrawer` so per-frame capped dynamic lights and
@@ -2987,6 +3021,20 @@ pub struct PlayDrawer {
     pub(super) last_music_map: Option<String>,
     /// Live Big Bertha cannon shell visuals drained from Wave 2 bridge state (`UNVERIFIED`).
     pub(super) pending_cannon_shells: Vec<crate::projectiles::CannonShellVisualSample>,
+    /// Active Big Bertha cannon shell `(last_pos_uu, blast_radius_uu)` tracked by shell ID so
+    /// shell launches trigger `BOOM_BEWM_CANNON_FIRE_SFX` and shell detonations trigger
+    /// `VfxState::spawn_boom_bewm_cannonball_burst` (`w4-sound-foley` / `w5-arms-vfx`; **UNVERIFIED**).
+    pub(super) active_cannon_shells: BTreeMap<u64, ([f32; 3], f32)>,
+    /// Bounded set of already-announced Big Bertha cannon shell IDs (prevents duplicate fire SFX; **UNVERIFIED**).
+    pub(super) seen_cannon_shell_ids: std::collections::BTreeSet<u64>,
+    /// Deduplication latch ensuring `HAMMERLOCK_EYE_FIX_SFX` fires once per eye-repair beat (**UNVERIFIED**).
+    pub(super) hammerlock_eye_fix_dispatched: bool,
+    /// Cooldown pacing Captain Flynt's periodic sweeping `spawn_flynt_fire_wave_burst` during attacks (**UNVERIFIED**).
+    pub(super) flynt_fire_wave_cooldown_sec: f32,
+    /// Recent boss Wwise event names dispatched on the latest snapshot / direct boss-event call (**UNVERIFIED**).
+    pub(super) last_dispatched_boss_sfx_events: Vec<&'static str>,
+    /// Live HUD warning pulse & uniform viewport layout state (`w5-hud-echo`; **UNVERIFIED**).
+    pub(super) live_hud_warning_state: LiveHudWarningState,
     /// Live boss/MIRV grenade fuse warning indicators drained from Wave 2 bridge state (`UNVERIFIED`).
     pub(super) pending_grenade_warnings: Vec<crate::projectiles::GrenadeWarningIndicator>,
     /// Rich vehicle HUD state (`VehicleHudState` with health, boost, turret heat, seat/exit prompts)
@@ -3096,6 +3144,8 @@ impl PlayDrawer {
             last_light_upload_count: 0,
             perf_log: PlayPerfLogState::default(),
             terrain_meshes: Vec::new(),
+            terrain_layer_normal_overrides: DetMap::new(),
+            uploaded_terrain_normal_maps: 0,
             bsp_batches: Vec::new(),
             bsp_materials: DetMap::new(),
             bsp_renderer: None,
@@ -3277,6 +3327,12 @@ impl PlayDrawer {
             driving_vehicle_hud: None,
             last_music_map: None,
             pending_cannon_shells: Vec::new(),
+            active_cannon_shells: BTreeMap::new(),
+            seen_cannon_shell_ids: std::collections::BTreeSet::new(),
+            hammerlock_eye_fix_dispatched: false,
+            flynt_fire_wave_cooldown_sec: 0.0,
+            last_dispatched_boss_sfx_events: Vec::new(),
+            live_hud_warning_state: LiveHudWarningState::default(),
             pending_grenade_warnings: Vec::new(),
             bridged_vehicle_hud: None,
             last_action_skill_hud_cue: None,
@@ -4242,6 +4298,302 @@ impl PlayDrawer {
         self
     }
 
+    /// Supplies optional explicit per-`(mesh_index, layer_slot)` cooked terrain normal-map path
+    /// overrides resolved ahead of [`crate::terrain_draw::lookup_terrain_layer_normal`] during
+    /// [`PlayDrawer::attach`] (`w5-visual-ink`, Wave 6 live wire-up; **UNVERIFIED**).
+    pub fn with_terrain_normal_overrides(
+        mut self,
+        overrides: DetMap<(usize, usize), String>,
+    ) -> PlayDrawer {
+        self.terrain_layer_normal_overrides = overrides;
+        self
+    }
+
+    /// Resolves the cooked companion normal-map path for terrain `(mesh_index, slot)`: checks
+    /// explicit `overrides` first, then [`crate::terrain_draw::lookup_terrain_layer_normal`]
+    /// populated by [`crate::material::MaterialLibrary::prepare_terrain_textures`] (**UNVERIFIED**).
+    pub fn resolve_terrain_layer_normal_path(
+        meshes: &[TerrainMesh],
+        overrides: &DetMap<(usize, usize), String>,
+        mesh_index: usize,
+        slot: usize,
+    ) -> Option<String> {
+        if let Some(explicit) = overrides.get(&(mesh_index, slot)) {
+            let trimmed = explicit.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        let mesh = meshes.get(mesh_index)?;
+        crate::terrain_draw::lookup_terrain_layer_normal(&mesh.name, mesh.vertices.len(), slot)
+    }
+
+    /// Uploads `meshes` via [`TerrainRenderer::from_meshes_with_gpu_textures_and_normals`] using
+    /// GPU-native BC1/BC3 textures (falling back to RGBA8 `rgba_textures`) and cooked companion
+    /// normal maps from `overrides` + `lookup_terrain_layer_normal` (**UNVERIFIED**).
+    pub fn upload_terrain_with_gpu_textures_and_normals(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene_fmt: wgpu::TextureFormat,
+        meshes: &[TerrainMesh],
+        mut gpu_textures: Option<&mut GpuTextureSource>,
+        rgba_textures: &mut TextureSource,
+        overrides: &DetMap<(usize, usize), String>,
+    ) -> Result<TerrainRenderer, crate::terrain_draw::TerrainDrawError> {
+        let mut tex_lookup = |path: &str| -> Result<ow_assets::texture::GpuTexture, String> {
+            if let Some(gpu_src) = gpu_textures.as_deref_mut()
+                && let Ok(tex) = gpu_src(path)
+            {
+                return Ok(tex);
+            }
+            rgba_textures(path).map(ow_assets::texture::GpuTexture::Rgba)
+        };
+        let mut normal_lookup = |mesh_index: usize, slot: usize| -> Option<String> {
+            Self::resolve_terrain_layer_normal_path(meshes, overrides, mesh_index, slot)
+        };
+        TerrainRenderer::from_meshes_with_gpu_textures_and_normals(
+            device,
+            queue,
+            scene_fmt,
+            meshes,
+            &mut tex_lookup,
+            &mut normal_lookup,
+        )
+    }
+
+    /// Number of cooked companion terrain normal maps uploaded during [`PlayDrawer::attach`] (**UNVERIFIED**).
+    pub fn uploaded_terrain_normal_maps(&self) -> usize {
+        self.uploaded_terrain_normal_maps
+    }
+
+    /// Computes live HUD warning pulses (`low_health_warning_pulse`, `shield_depleted_warning_pulse`)
+    /// and uniform `1280x720` -> viewport [`crate::hud_movie::HudViewportLayout`] (**UNVERIFIED**).
+    pub fn compute_hud_warning_pulses_and_layout(
+        hud: Option<&HudSnapshot>,
+        down_phase: DownPhase,
+        time_sec: f32,
+        viewport_size: (u32, u32),
+    ) -> (f32, f32, crate::hud_movie::HudViewportLayout) {
+        let layout = crate::hud_movie::compute_hud_viewport_layout(
+            f64::from(viewport_size.0),
+            f64::from(viewport_size.1),
+        );
+        if down_phase != DownPhase::Alive {
+            return (0.0, 0.0, layout);
+        }
+        let Some(h) = hud else {
+            return (0.0, 0.0, layout);
+        };
+        let hp_pulse = match (h.health, h.max_health) {
+            (Some(hp), Some(max_hp)) => {
+                crate::hud_movie::low_health_warning_pulse(hp, max_hp, time_sec)
+            }
+            _ => 0.0,
+        };
+        let sh_pulse = match (h.shield, h.max_shield) {
+            (Some(sh), Some(max_sh)) => {
+                crate::hud_movie::shield_depleted_warning_pulse(sh, max_sh, time_sec)
+            }
+            _ => 0.0,
+        };
+        (hp_pulse, sh_pulse, layout)
+    }
+
+    /// Appends viewport-safe peripheral warning overlays projected through
+    /// [`crate::hud_movie::HudViewportLayout`] (**UNVERIFIED**). Emits zero rects when both pulses are `0.0`.
+    pub fn append_hud_warning_pulse_overlay_rects(
+        rects: &mut Vec<crate::overlay::Rect>,
+        low_health_pulse: f32,
+        shield_depleted_pulse: f32,
+        layout: crate::hud_movie::HudViewportLayout,
+        bl2_hud_ready: bool,
+    ) {
+        let vw = layout.viewport_width as f32;
+        let vh = layout.viewport_height as f32;
+        if !vw.is_finite() || !vh.is_finite() || vw <= 0.0 || vh <= 0.0 {
+            return;
+        }
+        if low_health_pulse.is_finite() && low_health_pulse > 0.0 {
+            let p = low_health_pulse.clamp(0.0, 1.0);
+            let alpha = (p * 56.0).round().clamp(1.0, 64.0) as u8;
+            let strip_px = (6.0 * layout.scale).clamp(2.0, 18.0) as f32;
+            let edge_color = [212, 26, 30, alpha];
+            let [sx0, sy0] = layout.project_stage_to_viewport(0.0, 0.0);
+            let [sx1, sy1] = layout.project_stage_to_viewport(
+                crate::hud_movie::HUD_STAGE_WIDTH,
+                crate::hud_movie::HUD_STAGE_HEIGHT,
+            );
+            let x0 = (sx0 as f32).clamp(0.0, vw);
+            let y0 = (sy0 as f32).clamp(0.0, vh);
+            let x1 = (sx1 as f32).clamp(x0, vw);
+            let y1 = (sy1 as f32).clamp(y0, vh);
+            if x1 > x0 + 2.0 && y1 > y0 + 2.0 {
+                rects.push(crate::overlay::Rect::new(x0, y0, x1, (y0 + strip_px).min(y1), edge_color));
+                rects.push(crate::overlay::Rect::new(x0, (y1 - strip_px).max(y0), x1, y1, edge_color));
+                rects.push(crate::overlay::Rect::new(x0, y0, (x0 + strip_px).min(x1), y1, edge_color));
+                rects.push(crate::overlay::Rect::new((x1 - strip_px).max(x0), y0, x1, y1, edge_color));
+            }
+        }
+        if !bl2_hud_ready && shield_depleted_pulse.is_finite() && shield_depleted_pulse > 0.0 {
+            let p = shield_depleted_pulse.clamp(0.0, 1.0);
+            let alpha = (p * 96.0).round().clamp(1.0, 110.0) as u8;
+            let [bx0, by0] = layout.project_stage_to_viewport(36.0, 632.0);
+            let [bx1, by1] = layout.project_stage_to_viewport(244.0, 638.0);
+            let x0 = (bx0 as f32).clamp(0.0, vw);
+            let y0 = (by0 as f32).clamp(0.0, vh);
+            let x1 = (bx1 as f32).clamp(x0, vw);
+            let y1 = (by1 as f32).clamp(y0, vh);
+            if x1 > x0 && y1 > y0 {
+                rects.push(crate::overlay::Rect::new(x0, y0, x1, y1, [68, 196, 248, alpha]));
+            }
+        }
+    }
+
+    /// Latest live `(low_health_pulse, shield_depleted_pulse)` evaluated by `PlayDrawer` (**UNVERIFIED**).
+    pub fn live_hud_warning_pulses(&self) -> (f32, f32) {
+        (
+            self.live_hud_warning_state.low_health_pulse,
+            self.live_hud_warning_state.shield_depleted_pulse,
+        )
+    }
+
+    /// Latest live [`crate::hud_movie::HudViewportLayout`] evaluated by `PlayDrawer` (**UNVERIFIED**).
+    pub fn live_hud_viewport_layout(&self) -> crate::hud_movie::HudViewportLayout {
+        self.live_hud_warning_state.viewport_layout
+    }
+
+    /// Boss Wwise SFX event names dispatched during the most recent snapshot or direct boss event call (**UNVERIFIED**).
+    pub fn last_dispatched_boss_sfx_events(&self) -> &[&'static str] {
+        &self.last_dispatched_boss_sfx_events
+    }
+
+    fn play_boss_sfx_event(
+        &mut self,
+        event_name: &'static str,
+        position_uu: [f32; 3],
+        gain: f32,
+        max_distance_uu: f32,
+    ) -> bool {
+        if !self.last_dispatched_boss_sfx_events.contains(&event_name) {
+            self.last_dispatched_boss_sfx_events.push(event_name);
+        }
+        let Some(audio) = self.audio.as_mut() else {
+            return false;
+        };
+        let played = if let Some(view) = self.view
+            && position_uu.iter().all(|c| c.is_finite())
+        {
+            let [fwd, right, _] = rotator_axes(view.rotation);
+            let listener = crate::audio::SpatialAudioListener {
+                eye: [f64::from(view.eye[0]), f64::from(view.eye[1]), f64::from(view.eye[2])],
+                forward: fwd,
+                right,
+            };
+            audio.engine_mut().play_event_spatial(
+                event_name,
+                &[ow_assets::wwise::SWITCH_FIRST_PERSON],
+                &listener,
+                [f64::from(position_uu[0]), f64::from(position_uu[1]), f64::from(position_uu[2])],
+                gain,
+                max_distance_uu,
+            ) || audio.engine_mut().play_event(event_name, gain)
+        } else {
+            audio.engine_mut().play_event(event_name, gain)
+        };
+        if played {
+            self.report.borrow_mut().audio = Some(audio.stats());
+        }
+        played
+    }
+
+    /// Dispatches Sir Hammerlock's eye-repair cue (`HAMMERLOCK_EYE_FIX_SFX` + shock repair spark; **UNVERIFIED**).
+    pub fn dispatch_hammerlock_eye_fix(&mut self, position_uu: [f32; 3]) -> bool {
+        if !position_uu.iter().all(|c| c.is_finite()) {
+            return false;
+        }
+        let _ = self.play_boss_sfx_event(
+            crate::audio::cues::HAMMERLOCK_EYE_FIX_SFX,
+            position_uu,
+            0.95,
+            2_400.0,
+        );
+        let _ = self
+            .vfx_state
+            .spawn_crit_spark(position_uu, [0.0, 0.0, 1.0], VfxElement::Shock);
+        let _ = self
+            .transient_lights
+            .spawn_muzzle_flash(position_uu, [0.35, 0.85, 1.0], 260.0, 0.18);
+        self.hammerlock_eye_fix_dispatched = true;
+        true
+    }
+
+    /// Dispatches Boom & Bewm's Big Bertha cannon fire cue (`BOOM_BEWM_CANNON_FIRE_SFX` + muzzle FX; **UNVERIFIED**).
+    pub fn dispatch_boom_bewm_cannon_fire(&mut self, origin_uu: [f32; 3]) -> bool {
+        if !origin_uu.iter().all(|c| c.is_finite()) {
+            return false;
+        }
+        let _ = self.play_boss_sfx_event(
+            crate::audio::cues::BOOM_BEWM_CANNON_FIRE_SFX,
+            origin_uu,
+            1.0,
+            5_500.0,
+        );
+        let _ = self.vfx_state.spawn_muzzle_flash(origin_uu, 28.0);
+        let _ = self.vfx_state.spawn_rocket_smoke_puff(
+            origin_uu,
+            [0.0, 0.0, 1.0],
+            [0.24, 0.20, 0.16],
+        );
+        let _ = self
+            .transient_lights
+            .spawn_muzzle_flash(origin_uu, [1.0, 0.62, 0.18], 420.0, 0.16);
+        true
+    }
+
+    /// Dispatches Boom & Bewm's Big Bertha cannonball detonation burst (`spawn_boom_bewm_cannonball_burst`; **UNVERIFIED**).
+    pub fn dispatch_boom_bewm_cannonball_burst(
+        &mut self,
+        origin_uu: [f32; 3],
+        normal: [f32; 3],
+        radius_uu: f32,
+    ) -> bool {
+        let spawned = self
+            .vfx_state
+            .spawn_boom_bewm_cannonball_burst(origin_uu, normal, radius_uu);
+        if spawned {
+            let _ = self.transient_lights.spawn_elemental_burst(
+                origin_uu,
+                [1.0, 0.56, 0.16],
+                radius_uu.clamp(240.0, 900.0),
+                6.0,
+                0.42,
+            );
+        }
+        spawned
+    }
+
+    /// Dispatches Captain Flynt's sweeping incendiary fire-wave burst (`spawn_flynt_fire_wave_burst`; **UNVERIFIED**).
+    pub fn dispatch_flynt_fire_wave_burst(
+        &mut self,
+        origin_uu: [f32; 3],
+        forward: [f32; 3],
+        radius_uu: f32,
+    ) -> bool {
+        let spawned = self
+            .vfx_state
+            .spawn_flynt_fire_wave_burst(origin_uu, forward, radius_uu);
+        if spawned {
+            let _ = self.transient_lights.spawn_elemental_burst(
+                origin_uu,
+                [1.0, 0.38, 0.08],
+                radius_uu.clamp(220.0, 900.0),
+                5.5,
+                0.38,
+            );
+        }
+        spawned
+    }
+
     /// Uploads decoded BSP surface batches and their pre-resolved material paths into a [`BspRenderer`] drawn in
     /// the main scene pass (lane V4).
     pub fn with_bsp(
@@ -4787,9 +5139,119 @@ impl PlayDrawer {
         }
     }
 
-    /// Switches map audio (`stop_map_audio` + `switch_map_music`) and camera-local weather preset
-    /// cleanly across `Glacial_P` -> `SouthernShelf_P` -> `Ice_P` -> `Sanctuary_P` with zero
-    /// overlapping music beds (Wave 2; **UNVERIFIED** host tuning).
+    /// Clears transient per-map boss, cannon-shell, menu-hover/options, and VFX tracking state so
+    /// switching maps or returning to `Menumap` never leaves stale overlays, boss shells, or stuck
+    /// menu sub-tabs behind (`w5-menus-gear-visuals`, Wave 6 live wire-up; **UNVERIFIED**).
+    fn clear_transient_map_presentation_state(&mut self, entering_front_end: bool) {
+        self.pause_options_open = false;
+        self.pause_options_menu = None;
+        self.front_end_options_menu = None;
+        self.menumap_orbit_dragging = false;
+        self.menumap_drag_last_pos = None;
+        self.last_cursor_physical_pos = None;
+        self.inventory_pointer.reset();
+        self.active_cannon_shells.clear();
+        self.seen_cannon_shell_ids.clear();
+        self.pending_cannon_shells.clear();
+        self.pending_grenade_warnings.clear();
+        self.pending_thrown_rocks.clear();
+        self.hammerlock_eye_fix_dispatched = false;
+        self.flynt_fire_wave_cooldown_sec = 0.0;
+        self.last_dispatched_boss_sfx_events.clear();
+        self.played_eye_rip_cinematic_events.clear();
+        self.opened_container_vfx_ids.clear();
+        self.anim_notify_servo_last_sec.clear();
+        self.world_discovery_timer = None;
+        self.last_ambient_cam_pos = None;
+        self.live_hud_warning_state = LiveHudWarningState::default();
+        if entering_front_end {
+            if let Some(ref mut fe) = self.front_end_menu {
+                fe.reset_for_main_menu(fe.has_saved_session);
+            }
+        } else {
+            self.front_end_menu = None;
+        }
+    }
+
+    /// Cleanly resets `PlayDrawer`, optional [`crate::pause_movie::PauseMovieState`], optional
+    /// [`crate::char_select_movie::CharacterSelectStage`], and [`FrontEndMenuState`] across a map
+    /// transition (e.g. `Glacial_P` -> `SouthernShelf_P` -> `Ice_P` -> `Sanctuary_P` or back to
+    /// `Menumap`), clearing stale transient VFX/boss/menu/visibility state while preserving
+    /// persistent user options (`w5-menus-gear-visuals`, Wave 6 live wire-up; **UNVERIFIED**).
+    pub fn reset_for_map_transition(
+        &mut self,
+        target_map_name: &str,
+        pause_movie: Option<&mut crate::pause_movie::PauseMovieState>,
+        char_select: Option<&mut crate::char_select_movie::CharacterSelectStage>,
+        has_saved_session: bool,
+    ) -> (bool, bool) {
+        let clean = target_map_name.trim();
+        let effective_map = if clean.is_empty() {
+            self.map_name.clone()
+        } else {
+            clean.to_string()
+        };
+        let entering_front_end = is_front_end_menu_map(&effective_map);
+        if let Some(pm) = pause_movie {
+            pm.reset_for_map_transition(effective_map.as_str());
+        }
+        if let Some(cs) = char_select {
+            cs.reset_for_new_game();
+        }
+        self.pause_menu = None;
+        self.fast_travel_menu = None;
+        self.vendor_ui = None;
+        self.inventory_ui = None;
+        self.boss_intro_card = None;
+        self.world_discovery = None;
+        self.echo_caller = None;
+        self.mission_fanfare = None;
+        self.dialog_subtitle = None;
+        self.audio_saw_story_dialog = false;
+        self.vfx_state = VfxState::new();
+        self.transient_lights = TransientLightPool::new();
+        self.render_interp = RenderFrameInterpolator::new();
+        self.clear_transient_map_presentation_state(entering_front_end);
+        if entering_front_end {
+            match self.front_end_menu.as_mut() {
+                Some(fe) => fe.reset_for_main_menu(has_saved_session),
+                None => {
+                    let mut fe = FrontEndMenuState::new(has_saved_session);
+                    fe.reset_for_main_menu(has_saved_session);
+                    self.front_end_menu = Some(fe);
+                }
+            }
+        }
+        self.reset_actor_visibility();
+        if clean.is_empty() {
+            self.stop_map_audio();
+            (false, false)
+        } else {
+            self.switch_map_audio(clean)
+        }
+    }
+
+    /// Cleanly resets `PlayDrawer` and Front-End / Pause / Character Select menu states when
+    /// returning to the Main Menu (`Menumap`) from gameplay or cancelling Character Select
+    /// (`w5-menus-gear-visuals`, Wave 6 live wire-up; **UNVERIFIED**).
+    pub fn reset_for_front_end_return(
+        &mut self,
+        pause_movie: Option<&mut crate::pause_movie::PauseMovieState>,
+        char_select: Option<&mut crate::char_select_movie::CharacterSelectStage>,
+        has_saved_session: bool,
+    ) {
+        let _ = self.reset_for_map_transition(
+            crate::pause_movie::DEFAULT_LIVE_PLAY_MAP_NAME,
+            pause_movie,
+            char_select,
+            has_saved_session,
+        );
+    }
+
+    /// Switches map audio (`stop_map_audio` + `switch_map_music`), camera-local weather preset, and
+    /// transient per-map presentation state cleanly across `Glacial_P` -> `SouthernShelf_P` ->
+    /// `Ice_P` -> `Sanctuary_P` (or back to `Menumap`) with zero overlapping music beds or stale
+    /// boss/menu state (Wave 2 / Wave 6; **UNVERIFIED** host tuning).
     pub fn switch_map_audio(&mut self, map_name: &str) -> (bool, bool) {
         let clean = map_name.trim();
         if clean.is_empty() {
@@ -4799,6 +5261,7 @@ impl PlayDrawer {
         self.soundscape_active = false;
         self.pending_soundscape = None;
         self.pending_ambient_sounds = None;
+        self.clear_transient_map_presentation_state(is_front_end_menu_map(clean));
         let preset = crate::ambient_vfx::AmbientWeatherPreset::for_map(clean);
         let palette = crate::ambient_vfx::AmbientBiomePalette::for_map(clean);
         if let Some(ambient) = self.ambient_vfx.take() {
@@ -6589,7 +7052,11 @@ pub fn render_projectile_visual_frame_with_surface(
             96.0
         };
         let vfx_elem = damage_element_to_vfx(exp.element);
-        let _ = vfx.spawn_projectile_explosion_fx(origin, normal, radius_uu, vfx_elem);
+        if exp.element == DamageElement::Explosive && radius_uu >= 280.0 {
+            let _ = vfx.spawn_boom_bewm_cannonball_burst(origin, normal, radius_uu);
+        } else {
+            let _ = vfx.spawn_projectile_explosion_fx(origin, normal, radius_uu, vfx_elem);
+        }
     }
     for &(pos, normal, elem) in &frame.impacts {
         let is_normal = matches!(elem, DamageElement::Normal);
@@ -7722,8 +8189,9 @@ impl Drawer for PlayDrawer {
                 used_owtx_cache,
             );
         }
-        // Release GPU texture decoder closure & CPU DrawPlan buffers immediately after static mesh upload!
-        drop(gpu_textures);
+        // Release CPU DrawPlan buffers immediately after static mesh upload; keep `gpu_textures`
+        // alive across terrain upload so `TerrainRenderer::from_meshes_with_gpu_textures_and_normals`
+        // uploads native BC1/BC3 terrain diffuse + cooked companion normal maps, then drop immediately!
         drop(plan);
         let t_pp = Instant::now();
         // Auto-wire real GPU DeviceType (honoring OW_GPU_PROFILE) before initial dynamic-light upload.
@@ -7756,26 +8224,35 @@ impl Drawer for PlayDrawer {
         let initial_light_cap = renderer.max_dynamic_lights();
         let initial_twilight = self.lighting.fog.sky_twilight_weight.clamp(0.0, 1.0);
         let terrain_meshes = std::mem::take(&mut self.terrain_meshes);
-        let (uploaded_terrain_meshes, uploaded_terrain_tris) = if !terrain_meshes.is_empty() {
-            let mut terrain = TerrainRenderer::from_meshes(
-                device,
-                queue,
-                scene_fmt,
-                &terrain_meshes,
-                &mut textures,
-            )
-            .map_err(|e| format!("uploading terrain: {e}"))?;
-            terrain.set_twilight_weight(initial_twilight);
-            if !self.dynamic_lights.is_empty() {
-                let _ = terrain.set_dynamic_lights_capped(queue, &self.dynamic_lights, initial_light_cap);
-            }
-            let stats = terrain.stats();
-            renderer.set_terrain(Some(terrain));
-            (stats.meshes, stats.triangles)
-        } else {
-            (0, 0)
-        };
+        let (uploaded_terrain_meshes, uploaded_terrain_tris, uploaded_terrain_normals) =
+            if !terrain_meshes.is_empty() {
+                let mut terrain = Self::upload_terrain_with_gpu_textures_and_normals(
+                    device,
+                    queue,
+                    scene_fmt,
+                    &terrain_meshes,
+                    gpu_textures.as_mut(),
+                    &mut textures,
+                    &self.terrain_layer_normal_overrides,
+                )
+                .map_err(|e| format!("uploading terrain: {e}"))?;
+                terrain.set_twilight_weight(initial_twilight);
+                if !self.dynamic_lights.is_empty() {
+                    let _ = terrain.set_dynamic_lights_capped(
+                        queue,
+                        &self.dynamic_lights,
+                        initial_light_cap,
+                    );
+                }
+                let stats = terrain.stats();
+                renderer.set_terrain(Some(terrain));
+                (stats.meshes, stats.triangles, stats.normal_maps_uploaded)
+            } else {
+                (0, 0, 0)
+            };
+        self.uploaded_terrain_normal_maps = uploaded_terrain_normals;
         drop(terrain_meshes);
+        drop(gpu_textures);
         let terrain_ms = t_terrain.elapsed().as_secs_f64() * 1000.0;
         let bsp_batches = std::mem::take(&mut self.bsp_batches);
         let bsp_materials = std::mem::take(&mut self.bsp_materials);
@@ -8300,7 +8777,12 @@ impl Drawer for PlayDrawer {
         self.hide_rotating_fan = snapshot.hide_rotating_fan;
         self.world_skeletal_props
             .set_hide_rotating_fan(snapshot.hide_rotating_fan);
+        let prev_eye_sparks_active = self.eye_sparks_active;
         self.eye_sparks_active = snapshot.eye_sparks_active;
+        if snapshot.eye_sparks_active {
+            self.hammerlock_eye_fix_dispatched = false;
+        }
+        self.last_dispatched_boss_sfx_events.clear();
         self.level_up_count = snapshot.level_up_count;
         self.pause_options_open = snapshot.pause_options_open;
         self.pause_options_menu = snapshot.pause_options_menu.clone();
@@ -8960,19 +9442,136 @@ impl Drawer for PlayDrawer {
                 }
             }
         }
+        let mut hammerlock_eye_fix_in_frame = false;
+        let mut boom_cannon_fire_in_frame = false;
+        for sfx in &snapshot.story_world_sfx_events {
+            if sfx
+                .event_name
+                .eq_ignore_ascii_case(crate::audio::cues::HAMMERLOCK_EYE_FIX_SFX)
+            {
+                hammerlock_eye_fix_in_frame = true;
+                self.hammerlock_eye_fix_dispatched = true;
+                if !self
+                    .last_dispatched_boss_sfx_events
+                    .contains(&crate::audio::cues::HAMMERLOCK_EYE_FIX_SFX)
+                {
+                    self.last_dispatched_boss_sfx_events
+                        .push(crate::audio::cues::HAMMERLOCK_EYE_FIX_SFX);
+                }
+                if sfx.position_uu.iter().all(|c| c.is_finite()) {
+                    let _ = self.vfx_state.spawn_crit_spark(
+                        sfx.position_uu,
+                        [0.0, 0.0, 1.0],
+                        VfxElement::Shock,
+                    );
+                }
+            } else if sfx
+                .event_name
+                .eq_ignore_ascii_case(crate::audio::cues::BOOM_BEWM_CANNON_FIRE_SFX)
+            {
+                boom_cannon_fire_in_frame = true;
+                if !self
+                    .last_dispatched_boss_sfx_events
+                    .contains(&crate::audio::cues::BOOM_BEWM_CANNON_FIRE_SFX)
+                {
+                    self.last_dispatched_boss_sfx_events
+                        .push(crate::audio::cues::BOOM_BEWM_CANNON_FIRE_SFX);
+                }
+                if sfx.position_uu.iter().all(|c| c.is_finite()) {
+                    let _ = self.vfx_state.spawn_muzzle_flash(sfx.position_uu, 28.0);
+                    let _ = self.vfx_state.spawn_rocket_smoke_puff(
+                        sfx.position_uu,
+                        [0.0, 0.0, 1.0],
+                        [0.24, 0.20, 0.16],
+                    );
+                }
+            }
+        }
+        if prev_eye_sparks_active
+            && !snapshot.eye_sparks_active
+            && !self.hammerlock_eye_fix_dispatched
+            && !hammerlock_eye_fix_in_frame
+            && let Some(hl) = snapshot.story_actors.iter().find(|a| {
+                a.visible
+                    && a.archetype == ow_assets::story_cast::StoryActorArchetype::SirHammerlock
+            })
+        {
+            let repair_pos = snapshot
+                .story_actors
+                .iter()
+                .find(|a| {
+                    a.visible && a.archetype == ow_assets::story_cast::StoryActorArchetype::Claptrap
+                })
+                .map_or(
+                    [hl.feet_pos_uu[0], hl.feet_pos_uu[1], hl.feet_pos_uu[2] + 64.0],
+                    |ct| [ct.feet_pos_uu[0], ct.feet_pos_uu[1], ct.feet_pos_uu[2] + 54.0],
+                );
+            let _ = self.dispatch_hammerlock_eye_fix(repair_pos);
+        }
+        let active_flynt_pose = snapshot
+            .story_actors
+            .iter()
+            .find(|a| {
+                a.visible
+                    && a.archetype == ow_assets::story_cast::StoryActorArchetype::BossCaptainFlynt
+                    && a.feet_pos_uu.iter().all(|c| c.is_finite())
+                    && a.yaw_rad.is_finite()
+            })
+            .map(|a| {
+                let fwd = [
+                    ow_core::num::cos_f64(f64::from(a.yaw_rad)) as f32,
+                    ow_core::num::sin_f64(f64::from(a.yaw_rad)) as f32,
+                    0.0,
+                ];
+                (a.feet_pos_uu, fwd, a.anim_role)
+            });
+        let mut flynt_fire_wave_dispatched_this_frame = false;
         for &(center, elem, radius) in &snapshot.elemental_bursts {
-            let _ = self.vfx_state.spawn_elemental_burst(center, elem, radius);
-            let scorch_r = if radius.is_finite() && radius > 0.0 {
-                (radius * 0.14).clamp(18.0, 64.0)
+            let near_flynt = elem == VfxElement::Fire
+                && active_flynt_pose.is_some_and(|(flynt_pos, _, _)| {
+                    let dx = f64::from(center[0]) - f64::from(flynt_pos[0]);
+                    let dy = f64::from(center[1]) - f64::from(flynt_pos[1]);
+                    let dz = f64::from(center[2]) - f64::from(flynt_pos[2]);
+                    let d2 = dx * dx + dy * dy + dz * dz;
+                    d2.is_finite() && d2 <= 900.0 * 900.0
+                });
+            if near_flynt && let Some((_, flynt_fwd, _)) = active_flynt_pose {
+                let _ = self.dispatch_flynt_fire_wave_burst(
+                    center,
+                    flynt_fwd,
+                    if radius.is_finite() && radius > 0.0 {
+                        radius
+                    } else {
+                        240.0
+                    },
+                );
+                flynt_fire_wave_dispatched_this_frame = true;
             } else {
-                28.0
-            };
-            let _ = self.vfx_state.spawn_impact_decal(
-                center,
-                [0.0, 0.0, 1.0],
-                scorch_r,
-                crate::vfx::ImpactDecalKind::ScorchRing,
-            );
+                let _ = self.vfx_state.spawn_elemental_burst(center, elem, radius);
+                let scorch_r = if radius.is_finite() && radius > 0.0 {
+                    (radius * 0.14).clamp(18.0, 64.0)
+                } else {
+                    28.0
+                };
+                let _ = self.vfx_state.spawn_impact_decal(
+                    center,
+                    [0.0, 0.0, 1.0],
+                    scorch_r,
+                    crate::vfx::ImpactDecalKind::ScorchRing,
+                );
+            }
+        }
+        self.flynt_fire_wave_cooldown_sec =
+            (self.flynt_fire_wave_cooldown_sec - clamped_vfx_dt).max(0.0);
+        if !flynt_fire_wave_dispatched_this_frame
+            && self.flynt_fire_wave_cooldown_sec <= 0.0
+            && let Some((flynt_pos, flynt_fwd, role)) = active_flynt_pose
+            && role == StoryAnimRole::Attack
+        {
+            let origin_uu = [flynt_pos[0], flynt_pos[1], flynt_pos[2] + 72.0];
+            if self.dispatch_flynt_fire_wave_burst(origin_uu, flynt_fwd, 240.0) {
+                self.flynt_fire_wave_cooldown_sec = 0.85;
+            }
         }
         let pl_modifiers = phaselock_modifiers_from_ui(self.ui.as_ref());
         for maya_ev in &snapshot.maya_vfx_events {
@@ -9168,7 +9767,66 @@ impl Drawer for PlayDrawer {
             if let Some(next_map) = w2.switch_map_audio {
                 let _ = self.switch_map_audio(&next_map);
             } else if w2.stop_map_audio {
+                self.active_cannon_shells.clear();
+                self.seen_cannon_shell_ids.clear();
                 self.stop_map_audio();
+            } else {
+                // Wire live Big Bertha cannon launches (`BOOM_BEWM_CANNON_FIRE_SFX`) & cannonball
+                // detonations (`spawn_boom_bewm_cannonball_burst`; `w4-sound-foley` / `w5-arms-vfx`,
+                // Wave 6 live wire-up; **UNVERIFIED**).
+                let shells_snapshot = self.pending_cannon_shells.clone();
+                let mut next_active = BTreeMap::new();
+                for shell in &shells_snapshot {
+                    let pos_f32 = [shell.pos[0] as f32, shell.pos[1] as f32, shell.pos[2] as f32];
+                    if !pos_f32.iter().all(|c| c.is_finite()) {
+                        continue;
+                    }
+                    let blast_r = if shell.blast_radius_uu.is_finite() && shell.blast_radius_uu > 0.0 {
+                        shell.blast_radius_uu
+                    } else {
+                        crate::projectiles::BIG_BERTHA_BLAST_RADIUS_UU as f32
+                    };
+                    if !self.seen_cannon_shell_ids.contains(&shell.id) {
+                        if self.seen_cannon_shell_ids.len() >= MAX_SEEN_CANNON_SHELL_IDS
+                            && let Some(&oldest) = self.seen_cannon_shell_ids.iter().next()
+                        {
+                            self.seen_cannon_shell_ids.remove(&oldest);
+                        }
+                        self.seen_cannon_shell_ids.insert(shell.id);
+                        if !boom_cannon_fire_in_frame {
+                            let launch_pos = [
+                                shell.prev_pos[0] as f32,
+                                shell.prev_pos[1] as f32,
+                                shell.prev_pos[2] as f32,
+                            ];
+                            let origin = if launch_pos.iter().all(|c| c.is_finite()) {
+                                launch_pos
+                            } else {
+                                pos_f32
+                            };
+                            let _ = self.dispatch_boom_bewm_cannon_fire(origin);
+                        }
+                    }
+                    let vel_f32 = [shell.vel[0] as f32, shell.vel[1] as f32, shell.vel[2] as f32];
+                    if vel_f32.iter().all(|c| c.is_finite()) {
+                        let _ = self.vfx_state.spawn_rocket_smoke_puff(
+                            pos_f32,
+                            vel_f32,
+                            [0.24, 0.20, 0.16],
+                        );
+                    }
+                    next_active.insert(shell.id, (pos_f32, blast_r));
+                }
+                let prev_active = std::mem::replace(&mut self.active_cannon_shells, next_active);
+                for (old_id, (last_pos, blast_r)) in prev_active {
+                    if !self.active_cannon_shells.contains_key(&old_id) {
+                        let _ = self.dispatch_boom_bewm_cannonball_burst(
+                            last_pos,
+                            [0.0, 0.0, 1.0],
+                            blast_r,
+                        );
+                    }
+                }
             }
         } else {
             self.pending_cannon_shells.clear();
@@ -9536,6 +10194,19 @@ impl Drawer for PlayDrawer {
             }
         }
         self.hud = snapshot.hud.clone();
+        let (hp_p, sh_p, layout) = Self::compute_hud_warning_pulses_and_layout(
+            self.hud.as_ref(),
+            self.down_phase,
+            self.vfx_sim_time.as_secs_f32(),
+            self.size
+                .or(self.window)
+                .unwrap_or(crate::ui::DEFAULT_VIEWPORT_SIZE),
+        );
+        self.live_hud_warning_state = LiveHudWarningState {
+            low_health_pulse: hp_p,
+            shield_depleted_pulse: sh_p,
+            viewport_layout: layout,
+        };
         self.finished = snapshot.finished;
         self.shot = snapshot.shot;
 
@@ -10571,6 +11242,26 @@ impl Drawer for PlayDrawer {
                     self.status_toast.as_deref(),
                     bl2_hud_ready,
                 );
+                let (hp_p, sh_p, layout) = Self::compute_hud_warning_pulses_and_layout(
+                    self.hud.as_ref(),
+                    self.down_phase,
+                    self.vfx_sim_time.as_secs_f32(),
+                    size,
+                );
+                self.live_hud_warning_state = LiveHudWarningState {
+                    low_health_pulse: hp_p,
+                    shield_depleted_pulse: sh_p,
+                    viewport_layout: layout,
+                };
+                if !boss_card_active && self.hud_booted {
+                    Self::append_hud_warning_pulse_overlay_rects(
+                        &mut r,
+                        hp_p,
+                        sh_p,
+                        layout,
+                        bl2_hud_ready,
+                    );
+                }
                 if !bl2_hud_ready
                     && let Some((notice, _)) = self.active_respawn_notice.as_ref()
                 {
