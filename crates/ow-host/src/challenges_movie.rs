@@ -216,6 +216,124 @@ impl VerticalSliceChallengeKind {
     }
 }
 
+/// Iconic first-hour Borderlands 2 challenges spanning `Glacial_P`, `SouthernShelf_P`, `Ice_P`
+/// (Three Horns Divide), and `Sanctuary_P` (`UNVERIFIED` host tuning; own-words labels and
+/// descriptions only, zero game-derived payloads).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FirstHourChallengeKind {
+    PistolKills,
+    BullymongKills,
+    BanditKills,
+    LootContainersOpened,
+    SecondWinds,
+    CriticalHits,
+    IncendiaryDamage,
+    ExplosiveDamage,
+    VehicleRoadkills,
+}
+
+impl FirstHourChallengeKind {
+    /// All 9 iconic first-hour challenge hooks in deterministic order.
+    pub const ALL: [FirstHourChallengeKind; 9] = [
+        FirstHourChallengeKind::PistolKills,
+        FirstHourChallengeKind::BullymongKills,
+        FirstHourChallengeKind::BanditKills,
+        FirstHourChallengeKind::LootContainersOpened,
+        FirstHourChallengeKind::SecondWinds,
+        FirstHourChallengeKind::CriticalHits,
+        FirstHourChallengeKind::IncendiaryDamage,
+        FirstHourChallengeKind::ExplosiveDamage,
+        FirstHourChallengeKind::VehicleRoadkills,
+    ];
+
+    /// Stable machine identifier for this first-hour challenge hook.
+    pub const fn id(self) -> &'static str {
+        match self {
+            FirstHourChallengeKind::PistolKills => "fh_pistol_kills",
+            FirstHourChallengeKind::BullymongKills => "fh_bullymong_kills",
+            FirstHourChallengeKind::BanditKills => "fh_bandit_kills",
+            FirstHourChallengeKind::LootContainersOpened => "fh_loot_containers_opened",
+            FirstHourChallengeKind::SecondWinds => "fh_second_winds",
+            FirstHourChallengeKind::CriticalHits => "fh_critical_hits",
+            FirstHourChallengeKind::IncendiaryDamage => "fh_incendiary_damage",
+            FirstHourChallengeKind::ExplosiveDamage => "fh_explosive_damage",
+            FirstHourChallengeKind::VehicleRoadkills => "fh_vehicle_roadkills",
+        }
+    }
+
+    /// Own-words display title (`UNVERIFIED` host placeholder).
+    pub const fn title(self) -> &'static str {
+        match self {
+            FirstHourChallengeKind::PistolKills => "Pistol Kills",
+            FirstHourChallengeKind::BullymongKills => "Bullymong Hunter",
+            FirstHourChallengeKind::BanditKills => "Bandit Takedowns",
+            FirstHourChallengeKind::LootContainersOpened => "Container Scavenger",
+            FirstHourChallengeKind::SecondWinds => "Second Winds",
+            FirstHourChallengeKind::CriticalHits => "Critical Hits",
+            FirstHourChallengeKind::IncendiaryDamage => "Incendiary Damage",
+            FirstHourChallengeKind::ExplosiveDamage => "Explosive Damage",
+            FirstHourChallengeKind::VehicleRoadkills => "Roadkill",
+        }
+    }
+
+    /// Own-words category header for grouping inside the Challenges list (`UNVERIFIED`).
+    pub const fn category(self) -> &'static str {
+        match self {
+            FirstHourChallengeKind::PistolKills => "Weapons",
+            FirstHourChallengeKind::BullymongKills => "Enemies",
+            FirstHourChallengeKind::BanditKills => "Enemies",
+            FirstHourChallengeKind::LootContainersOpened => "Loot",
+            FirstHourChallengeKind::SecondWinds => "Combat",
+            FirstHourChallengeKind::CriticalHits => "Combat",
+            FirstHourChallengeKind::IncendiaryDamage => "Elemental",
+            FirstHourChallengeKind::ExplosiveDamage => "Elemental",
+            FirstHourChallengeKind::VehicleRoadkills => "Vehicles",
+        }
+    }
+
+    /// Own-words summary text (`UNVERIFIED` host placeholder, zero game text).
+    pub const fn description(self) -> &'static str {
+        match self {
+            FirstHourChallengeKind::PistolKills => "Eliminate enemies with pistols.",
+            FirstHourChallengeKind::BullymongKills => "Hunt and defeat Bullymong creatures.",
+            FirstHourChallengeKind::BanditKills => "Eliminate bandit raiders and marauders.",
+            FirstHourChallengeKind::LootContainersOpened => {
+                "Open loot chests, lockers, piles, and supply crates."
+            }
+            FirstHourChallengeKind::SecondWinds => {
+                "Earn Second Winds by defeating an enemy while in Fight For Your Life."
+            }
+            FirstHourChallengeKind::CriticalHits => {
+                "Land critical hits against hostile targets."
+            }
+            FirstHourChallengeKind::IncendiaryDamage => {
+                "Deal fire and burn damage to enemies."
+            }
+            FirstHourChallengeKind::ExplosiveDamage => {
+                "Deal explosive damage with grenades, rockets, or barrels."
+            }
+            FirstHourChallengeKind::VehicleRoadkills => {
+                "Run over enemies with a vehicle in Three Horns Divide and beyond."
+            }
+        }
+    }
+
+    /// Monotonically increasing 5-tier rank thresholds (`UNVERIFIED` first-hour tuning).
+    pub const fn default_tier_thresholds(self) -> [u32; CHALLENGE_TIER_COUNT] {
+        match self {
+            FirstHourChallengeKind::PistolKills => [10, 25, 75, 150, 300],
+            FirstHourChallengeKind::BullymongKills => [5, 15, 40, 100, 250],
+            FirstHourChallengeKind::BanditKills => [10, 30, 80, 200, 500],
+            FirstHourChallengeKind::LootContainersOpened => [5, 15, 40, 100, 250],
+            FirstHourChallengeKind::SecondWinds => [1, 5, 15, 35, 75],
+            FirstHourChallengeKind::CriticalHits => [10, 40, 120, 300, 750],
+            FirstHourChallengeKind::IncendiaryDamage => [100, 500, 2_000, 8_000, 25_000],
+            FirstHourChallengeKind::ExplosiveDamage => [100, 500, 2_000, 8_000, 25_000],
+            FirstHourChallengeKind::VehicleRoadkills => [1, 5, 15, 40, 100],
+        }
+    }
+}
+
 /// The 14 Borderlands 2 Badass Rank Bonus Stats in canonical order matching
 /// [`DEFAULT_BADASS_BONUS_STAT_NAMES`] (`UNVERIFIED` host redemption model).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -513,6 +631,18 @@ impl TrackedChallenge {
         )
     }
 
+    /// Creates a tracked challenge from one of the built-in [`FirstHourChallengeKind`] hooks.
+    pub fn from_first_hour_kind(kind: FirstHourChallengeKind) -> Self {
+        Self::new(
+            kind.id(),
+            kind.title(),
+            kind.category(),
+            kind.description(),
+            kind.default_tier_thresholds(),
+            DEFAULT_TIER_REWARD_POINTS,
+        )
+    }
+
     /// Creates a 5-tier [`TrackedChallenge`] from a runtime-extracted `Startup.upk`
     /// [`ow_assets::challenges::ExtractedChallengeDef`] (padding missing tiers cleanly with the
     /// last goal and `0` reward points when a definition defines fewer than 5 tiers; `UNVERIFIED`).
@@ -721,6 +851,33 @@ impl ChallengeTracker {
         }
     }
 
+    /// Creates a tracker pre-seeded with the 9 iconic [`FirstHourChallengeKind`] hooks
+    /// (`PistolKills`, `BullymongKills`, `BanditKills`, `LootContainersOpened`, `SecondWinds`,
+    /// `CriticalHits`, `IncendiaryDamage`, `ExplosiveDamage`, `VehicleRoadkills`; `UNVERIFIED`).
+    pub fn new_first_hour(area_name: impl Into<String>) -> Self {
+        let challenges = FirstHourChallengeKind::ALL
+            .into_iter()
+            .map(TrackedChallenge::from_first_hour_kind)
+            .collect();
+        Self {
+            area_name: area_name.into().trim().to_string(),
+            badass_rank: 0,
+            tokens_earned_total: 0,
+            tokens_spent_total: 0,
+            bonus_stats_enabled: true,
+            stat_redeem_counts: [0; 14],
+            challenges,
+            redeem_modal: BadassTokenRedeemModal::default(),
+        }
+    }
+
+    /// Registers any missing [`FirstHourChallengeKind`] challenges on this tracker (`UNVERIFIED`).
+    pub fn add_first_hour_challenges(&mut self) {
+        for kind in FirstHourChallengeKind::ALL {
+            let _ = self.add_challenge(TrackedChallenge::from_first_hour_kind(kind));
+        }
+    }
+
     /// Creates an empty tracker with no pre-seeded challenges (useful for custom/area tests).
     pub fn empty(area_name: impl Into<String>) -> Self {
         Self {
@@ -772,6 +929,16 @@ impl ChallengeTracker {
     pub fn record_kind_progress(
         &mut self,
         kind: VerticalSliceChallengeKind,
+        delta: u32,
+    ) -> Option<ChallengeProgressUpdate> {
+        self.record_progress_by_id(kind.id(), delta)
+    }
+
+    /// Records progress on one of the built-in [`FirstHourChallengeKind`] challenges,
+    /// automatically accumulating Badass Rank and unlocking Badass Tokens on tier completions.
+    pub fn record_first_hour_progress(
+        &mut self,
+        kind: FirstHourChallengeKind,
         delta: u32,
     ) -> Option<ChallengeProgressUpdate> {
         self.record_progress_by_id(kind.id(), delta)
