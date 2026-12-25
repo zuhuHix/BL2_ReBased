@@ -1,0 +1,5493 @@
+use super::*;
+
+impl PlayWorld {
+
+    /// Recomputes live aggregated gear combat stats (Shield, Grenade Mod, Class Mod, Relic + Badass Rank)
+    /// from `self.inventory.equipped_gear` (lane WD-INT / WD6; **UNVERIFIED** host stand-in).
+    pub(super) fn recompute_equipped_gear_stats(&mut self, preserve_shield_ratio: bool) {
+        let stats = EquippedGearCombatStats::from_equipped_cards(&self.inventory.equipped_gear)
+            .with_badass_rank(&self.badass_rank);
+        let has_grenade_mod =
+            self.inventory.equipped_gear[GearSlotKind::GrenadeMod.index()].is_some();
+        let base_grenades = match self.campaign_start_profile.as_ref() {
+            Some(p) if !p.is_sanctuary_sandbox && !p.equip_starter_grenade_mod && !has_grenade_mod => {
+                p.starting_grenades
+            }
+            _ => crate::hud_movie::PLAY_FALLBACK_GRENADES,
+        };
+        let next_max_grenades = if base_grenades == 0 && stats.grenade.max_grenades_bonus == 0 {
+            0
+        } else {
+            base_grenades
+                .saturating_add(u32::from(stats.grenade.max_grenades_bonus))
+                .clamp(1, 30)
+        };
+        let prev_max_grenades = self.grenade_max;
+        self.grenade_max = next_max_grenades;
+        if next_max_grenades > prev_max_grenades && self.grenade_count == prev_max_grenades {
+            self.grenade_count = next_max_grenades;
+        } else {
+            self.grenade_count = self.grenade_count.min(self.grenade_max);
+        }
+        self.inventory.set_grenades(
+            i32::try_from(self.grenade_count).unwrap_or(0),
+            i32::try_from(self.grenade_max).unwrap_or(0),
+        );
+
+        let has_equipped_shield =
+            self.inventory.equipped_gear[GearSlotKind::Shield.index()].is_some();
+        if has_equipped_shield && stats.shield.capacity > 0.0 {
+            let prev_max = self.host_max_shield;
+            let ratio = if prev_max > 0.0 && self.host_shield.is_finite() {
+                (self.host_shield / prev_max).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            self.host_base_max_shield = stats.shield.capacity;
+            if stats.shield.recharge_delay_s > 0.0 {
+                self.host_base_shield_delay = stats.shield.recharge_delay_s;
+            }
+            if stats.shield.recharge_rate > 0.0 {
+                self.host_base_shield_rate = stats.shield.recharge_rate;
+            }
+            if preserve_shield_ratio {
+                let next_max = (self.host_base_max_shield
+                    * self.live_skill_mods.shield_capacity_multiplier())
+                .max(1.0);
+                self.host_max_shield = next_max;
+                self.host_shield = (next_max * ratio).clamp(0.0, next_max);
+                self.host_shield_recharge_delay = (self.host_base_shield_delay
+                    * self.live_skill_mods.shield_recharge_delay_multiplier())
+                .max(0.1);
+                self.host_shield_recharge_rate = (self.host_base_shield_rate
+                    * self.live_skill_mods.shield_recharge_rate_multiplier())
+                .max(1.0);
+            }
+        } else if !has_equipped_shield
+            && self
+                .campaign_start_profile
+                .as_ref()
+                .is_some_and(|p| !p.equip_starter_shield)
+        {
+            self.host_base_max_shield = 0.0;
+            self.host_max_shield = 0.0;
+            self.host_shield = 0.0;
+            self.host_shield_delay_timer = 0.0;
+        }
+        self.equipped_gear_stats = stats;
+        self.sync_fleet_move_speed();
+    }
+
+    /// Triggers reticle hitmarker confirmation and plays the matching hitmarker Wwise cue
+    /// (lane WD-INT / WD3 / WD8; **UNVERIFIED** host stand-in).
+    pub(super) fn trigger_hitmarker(&mut self, is_crit: bool, is_kill: bool, element_rgb: Option<[f32; 3]>) {
+        let prev_kill = self
+            .hitmarker
+            .as_ref()
+            .is_some_and(|(hm, rem)| *rem > 0.0 && hm.is_kill);
+        let prev_crit = self
+            .hitmarker
+            .as_ref()
+            .is_some_and(|(hm, rem)| *rem > 0.0 && hm.is_crit);
+        self.hitmarker = Some((
+            HitmarkerOverlayState {
+                alpha: 1.0,
+                is_crit: is_crit || prev_crit,
+                is_kill: is_kill || prev_kill,
+                element_rgb,
+            },
+            HITMARKER_DURATION_S,
+        ));
+        if is_crit {
+            self.push_audio_cue(PlayAudioCue::HitmarkerCrit);
+        } else {
+            self.push_audio_cue(PlayAudioCue::HitmarkerNormal);
+        }
+    }
+
+    /// Pushes a directional incoming-damage arc around the center reticle ring computed from the
+    /// attacker's world position relative to the player's position and yaw (lane WD-INT / WD3; **UNVERIFIED**).
+    pub(super) fn push_directional_damage_arc(&mut self, attacker_pos: [f64; 3], is_shield_hit: bool) {
+        if !attacker_pos.iter().all(|c| c.is_finite())
+            || !self.mover.location.iter().all(|c| c.is_finite())
+        {
+            return;
+        }
+        let dx = attacker_pos[0] - self.mover.location[0];
+        let dy = attacker_pos[1] - self.mover.location[1];
+        let yaw_rad = f64::from(self.mover.view.yaw) * std::f64::consts::TAU / 65536.0;
+        let fwd_x = cos_f64(yaw_rad);
+        let fwd_y = sin_f64(yaw_rad);
+        let right_x = -fwd_y;
+        let right_y = fwd_x;
+        let rel_fwd = dx * fwd_x + dy * fwd_y;
+        let rel_right = dx * right_x + dy * right_y;
+        let relative_yaw_rad = if (rel_fwd * rel_fwd + rel_right * rel_right) > 1e-6 {
+            atan2_f64(rel_right, rel_fwd) as f32
+        } else {
+            0.0
+        };
+        if !relative_yaw_rad.is_finite() {
+            return;
+        }
+        if self.directional_damage_arcs.len() >= 8 {
+            self.directional_damage_arcs.remove(0);
+        }
+        self.directional_damage_arcs.push((
+            DirectionalDamageArc {
+                relative_yaw_rad,
+                alpha: 1.0,
+                is_shield_hit,
+            },
+            DIRECTIONAL_DAMAGE_DURATION_S,
+        ));
+    }
+
+    /// Awards XP, emits a floating `+XP` popup, and triggers a celebratory `"LEVEL UP!"` banner +
+    /// skill point + full heal when crossing a level threshold (lane WD-INT / WD3; **UNVERIFIED**).
+    pub(super) fn award_player_xp(&mut self, xp: u32) {
+        self.award_player_xp_with_popup(xp, true);
+    }
+
+    /// Awards XP with explicit control over floating `p1.xp` kill popups: combat kills pass
+    /// `emit_floating_popup = true`, while plot mission turn-ins pass `false` (`ORACLE-LIVE-2`
+    /// `hud_bootup_truth.json` / `mission_turnin_truth.json`: plot turn-in XP flashes `p1.xpbar`
+    /// without spawning a floating kill `+XP` popup).
+    pub(super) fn award_player_xp_with_popup(&mut self, xp: u32, emit_floating_popup: bool) {
+        if xp == 0 {
+            return;
+        }
+        self.player_experience = self.player_experience.saturating_add(i64::from(xp));
+        if emit_floating_popup {
+            if self.xp_popups.len() >= 6 {
+                self.xp_popups.remove(0);
+            }
+            self.xp_popups.push(XpPopupEntry {
+                xp_amount: xp,
+                age_s: 0.0,
+                max_age_s: XP_POPUP_DURATION_S,
+            });
+        }
+        self.push_audio_cue(PlayAudioCue::XpGain);
+        let mut leveled_up = false;
+        while self.player_level < MAX_LEVEL {
+            let need = xp_required_for_next_level(self.player_level);
+            if self.player_experience >= need {
+                self.player_experience -= need;
+                self.player_level = self.player_level.saturating_add(1).min(MAX_LEVEL);
+                self.saved_skill_points_unspent = self.saved_skill_points_unspent.saturating_add(1);
+                self.level_up_count = self.level_up_count.saturating_add(1);
+                leveled_up = true;
+            } else {
+                break;
+            }
+        }
+        if let Some(mission) = self.sanctuary_mission.as_mut() {
+            let need = xp_required_for_next_level(self.player_level).max(1);
+            let pct = ((self.player_experience.max(0) * 100) / need).clamp(0, 99) as u8;
+            mission.set_player_progression(self.player_level, pct);
+        }
+        if leveled_up {
+            self.melee_state
+                .set_player_level(self.player_level.clamp(1, 80) as u8);
+            if self.campaign_start_profile.is_some() {
+                self.host_max_health =
+                    crate::loadout::bl2_player_max_health_for_level(self.player_level);
+            }
+            self.host_health = self.host_max_health;
+            self.host_shield = self.host_max_shield;
+            self.level_up_banner = Some((
+                LevelUpBannerState {
+                    new_level: self.player_level.clamp(1, 80) as u8,
+                    alpha: 1.0,
+                    skill_point_awarded: true,
+                },
+                LEVEL_UP_BANNER_DURATION_S,
+            ));
+            self.push_audio_cue(PlayAudioCue::LevelUp);
+            self.set_status_toast(format!("LEVEL UP! LV {}", self.player_level));
+        }
+    }
+
+    /// Evaluates shield-break rising edge (`prev_shield > 0.0 && host_shield <= 0.0`), pulsing HUD
+    /// `p1.shielddown` and triggering any equipped Nova Shield burst (lane WD-INT / WD6 / WD7; **UNVERIFIED**).
+    pub(super) fn on_player_shield_damaged(&mut self, prev_shield: f32) {
+        if !(prev_shield.is_finite() && prev_shield > 0.0 && self.host_shield <= 0.0) {
+            return;
+        }
+        self.shield_breaking_pulse = true;
+        let nova = eval_shield_break_nova(prev_shield, self.host_shield, &self.equipped_gear_stats.shield)
+            .map(|(dmg, rad, elem)| (dmg, rad, elem.to_string()));
+        if let Some((nova_dmg, nova_rad, elem_name)) = nova {
+            let center = [
+                self.mover.location[0] as f32,
+                self.mover.location[1] as f32,
+                self.mover.location[2] as f32,
+            ];
+            let vfx_elem = element_name_to_vfx(&elem_name);
+            let range_elem = vfx_element_to_range(vfx_elem);
+            self.pending_elemental_bursts.push((center, vfx_elem, nova_rad));
+            self.push_audio_cue(PlayAudioCue::GrenadeExplosion);
+
+            let targets: Vec<(String, [f64; 3])> = self
+                .sanctuary_range
+                .combatants()
+                .iter()
+                .filter(|c| c.alive)
+                .map(|c| (c.id.clone(), c.location))
+                .collect();
+            let rad_sq = f64::from(nova_rad) * f64::from(nova_rad);
+            let mut hit_any = false;
+            let mut killed_any = false;
+            for (id, loc) in targets {
+                let dx = loc[0] - self.mover.location[0];
+                let dy = loc[1] - self.mover.location[1];
+                let dz = loc[2] - self.mover.location[2];
+                if dx * dx + dy * dy + dz * dz <= rad_sq
+                    && let Some(dmg_ev) = self.sanctuary_range.apply_elemental_damage(
+                        &id,
+                        f64::from(nova_dmg),
+                        range_elem,
+                        false,
+                        f64::from(nova_dmg) * 0.25,
+                        0.45,
+                        Some(loc),
+                    )
+                {
+                    self.record_damaged_range_enemy(&id, dmg_ev.killed);
+                    hit_any = true;
+                    killed_any |= dmg_ev.killed;
+                    if !dmg_ev.killed {
+                        let _ = self.sanctuary_range.notify_enemy_hit_stagger(&id, 0.35);
+                    }
+                    let mut stats = self.stats.borrow_mut();
+                    stats.combat_hits = stats.combat_hits.saturating_add(1);
+                    if dmg_ev.killed {
+                        stats.combat_kills = stats.combat_kills.saturating_add(1);
+                    }
+                }
+            }
+            if hit_any {
+                let tbl = self.sanctuary_range.pawn_health_table();
+                self.target_registry.sync_range_health(&tbl);
+                self.trigger_hitmarker(false, killed_any, Some(range_elem.color_rgb()));
+                for kill_ev in self.sanctuary_range.drain_kill_events() {
+                    self.handle_range_kill_event(kill_ev);
+                }
+            }
+            // Also apply Shield Break Nova to live `WorldEncounterDirector` enemies (lane PHASE-BC-LIVE-WIRE; UNVERIFIED).
+            let world_elem = match vfx_elem {
+                VfxElement::Fire => Some(crate::ai::ElementalDotKind::Fire),
+                VfxElement::Shock => Some(crate::ai::ElementalDotKind::Shock),
+                VfxElement::Corrosive => Some(crate::ai::ElementalDotKind::Corrosive),
+                VfxElement::Slag => Some(crate::ai::ElementalDotKind::Slag),
+                VfxElement::Kinetic | VfxElement::Explosive => None,
+            };
+            self.damage_enemies_in_radius(
+                self.mover.location,
+                f64::from(nova_rad),
+                nova_dmg,
+                world_elem,
+            );
+        }
+    }
+
+    /// Builds a [`GrenadeSpec`] from equipped Grenade Mod + Badass Rank and throws it via [`GrenadePool`]
+    /// (lane WD-INT / WD1 / WD6; **UNVERIFIED** host stand-in).
+    pub(super) fn throw_active_grenade(&mut self) -> bool {
+        if self.grenade_count == 0 {
+            return false;
+        }
+        let eye = self.mover.eye();
+        let [fwd, _, _] = rotator_axes(self.mover.view);
+        let origin = [eye[0] as f32, eye[1] as f32, eye[2] as f32];
+        let dir = [fwd[0] as f32, fwd[1] as f32, fwd[2] as f32];
+        let floor_z = (self.mover.location[2] - self.mover.params.shape.half_height()) as f32;
+        self.grenade_pool.set_floor_z(floor_z);
+
+        let g = &self.equipped_gear_stats.grenade;
+        let lv = self.player_level.clamp(1, 80);
+        let mut lv_scale = 1.0_f64;
+        for _ in 1..lv {
+            lv_scale *= 1.13;
+        }
+        let base_damage = if g.damage.is_finite() && g.damage > 0.0 {
+            // `equipped_gear_stats.grenade.damage` already folds in BadassStat::GrenadeDamage.
+            g.damage
+        } else {
+            let bar_mult = 1.0 + self.badass_rank.effective_bonus_fraction(BadassStat::GrenadeDamage);
+            (120.0 * lv_scale) as f32 * bar_mult
+        };
+        let spec = GrenadeSpec {
+            damage: base_damage,
+            blast_radius_uu: g.blast_radius_uu,
+            fuse_time_s: g.fuse_time_s,
+            element: element_name_to_vfx(&g.element_name),
+            delivery: grenade_delivery_from_tag(&g.delivery_tag),
+            child_count: 4,
+        }
+        .sanitized();
+
+        let mod_hint = self
+            .inventory
+            .equipped_gear[GearSlotKind::GrenadeMod.index()]
+            .as_ref()
+            .map(|item| format!("{} {}", item.title, g.delivery_tag))
+            .unwrap_or_else(|| g.delivery_tag.clone());
+        const RAY_SHAPE: Shape = Shape::Cylinder { radius: 4.0, half_height: 4.0 };
+        let world = &self.world;
+        let thrown = self.grenade_pool.throw_mod_with_trace(
+            origin,
+            dir,
+            &mod_hint,
+            spec,
+            |from, to| {
+                let start = [f64::from(from[0]), f64::from(from[1]), f64::from(from[2])];
+                let end = [f64::from(to[0]), f64::from(to[1]), f64::from(to[2])];
+                let tr = world.trace(&RAY_SHAPE, start, end);
+                if tr.blocked() && !tr.start_solid {
+                    Some((
+                        [tr.end[0] as f32, tr.end[1] as f32, tr.end[2] as f32],
+                        [tr.normal[0] as f32, tr.normal[1] as f32, tr.normal[2] as f32],
+                    ))
+                } else {
+                    None
+                }
+            },
+        );
+        if thrown.is_some() {
+            self.grenade_count = self.grenade_count.saturating_sub(1);
+            self.grenade_throw_timer_s = GRENADE_THROW_ANIM_DURATION_S;
+            self.push_audio_cue(PlayAudioCue::GrenadeThrow);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Steps live ballistic grenades, emitting bounce/explosion audio, elemental bursts, AoE damage,
+    /// hitmarkers, and kill XP (lane WD-INT / WD1 / WD3 / WD8; **UNVERIFIED** host stand-in).
+    pub(super) fn step_grenades(&mut self, dt: f32) {
+        if self.grenade_throw_timer_s > 0.0 {
+            self.grenade_throw_timer_s = (self.grenade_throw_timer_s - dt).max(0.0);
+        }
+        if self.grenade_pool.is_empty() {
+            return;
+        }
+        let prev_bounces: u32 = self
+            .grenade_pool
+            .active()
+            .iter()
+            .map(|g| u32::from(g.bounce_count))
+            .sum();
+        let mut enemy_positions: Vec<[f32; 3]> = self
+            .sanctuary_range
+            .combatants()
+            .iter()
+            .filter(|c| c.alive)
+            .map(|c| [c.location[0] as f32, c.location[1] as f32, c.location[2] as f32])
+            .collect();
+        if let Some(director) = self.world_encounters.as_ref() {
+            for e in director.enemies().values() {
+                if e.is_alive() && e.location.iter().all(|c| c.is_finite()) {
+                    enemy_positions.push([e.location[0] as f32, e.location[1] as f32, e.location[2] as f32]);
+                }
+            }
+        }
+        const RAY_SHAPE: Shape = Shape::Cylinder { radius: 4.0, half_height: 4.0 };
+        let world = &self.world;
+        let report = self
+            .grenade_pool
+            .step_with_signals(dt, &enemy_positions, |from, to| {
+                let start = [f64::from(from[0]), f64::from(from[1]), f64::from(from[2])];
+                let end = [f64::from(to[0]), f64::from(to[1]), f64::from(to[2])];
+                let tr = world.trace(&RAY_SHAPE, start, end);
+                if tr.blocked() && !tr.start_solid {
+                    Some((
+                        [tr.end[0] as f32, tr.end[1] as f32, tr.end[2] as f32],
+                        [tr.normal[0] as f32, tr.normal[1] as f32, tr.normal[2] as f32],
+                    ))
+                } else {
+                    None
+                }
+            });
+        let detonations = report.detonations;
+        let next_bounces: u32 = self
+            .grenade_pool
+            .active()
+            .iter()
+            .map(|g| u32::from(g.bounce_count))
+            .sum();
+        if next_bounces > prev_bounces {
+            self.push_audio_cue(PlayAudioCue::GrenadeBounce);
+        }
+        for det in detonations {
+            self.push_audio_cue(PlayAudioCue::GrenadeExplosion);
+            self.pending_elemental_bursts
+                .push((det.pos, det.element, det.blast_radius_uu));
+            let range_elem = vfx_element_to_range(det.element);
+            let status_chance = if matches!(
+                range_elem,
+                RangeDamageElement::Fire
+                    | RangeDamageElement::Shock
+                    | RangeDamageElement::Corrosive
+                    | RangeDamageElement::Slag
+            ) {
+                0.45
+            } else {
+                0.0
+            };
+            let targets: Vec<(String, [f64; 3])> = self
+                .sanctuary_range
+                .combatants()
+                .iter()
+                .filter(|c| c.alive)
+                .map(|c| (c.id.clone(), c.location))
+                .collect();
+            let mut hit_any = false;
+            let mut killed_any = false;
+            for (id, loc) in targets {
+                let target_f32 = [loc[0] as f32, loc[1] as f32, loc[2] as f32];
+                let dmg = grenade_aoe_damage(&det, target_f32);
+                if dmg > 0.0
+                    && let Some(dmg_ev) = self.sanctuary_range.apply_elemental_damage(
+                        &id,
+                        f64::from(dmg),
+                        range_elem,
+                        false,
+                        f64::from(dmg) * 0.25,
+                        status_chance,
+                        Some(loc),
+                    )
+                {
+                    self.record_damaged_range_enemy(&id, dmg_ev.killed);
+                    hit_any = true;
+                    killed_any |= dmg_ev.killed;
+                    if !dmg_ev.killed {
+                        let _ = self.sanctuary_range.notify_enemy_hit_stagger(&id, 0.35);
+                    }
+                    let mut stats = self.stats.borrow_mut();
+                    stats.combat_hits = stats.combat_hits.saturating_add(1);
+                    if dmg_ev.killed {
+                        stats.combat_kills = stats.combat_kills.saturating_add(1);
+                    }
+                }
+            }
+            if hit_any {
+                let tbl = self.sanctuary_range.pawn_health_table();
+                self.target_registry.sync_range_health(&tbl);
+                self.trigger_hitmarker(false, killed_any, Some(range_elem.color_rgb()));
+                for kill_ev in self.sanctuary_range.drain_kill_events() {
+                    self.handle_range_kill_event(kill_ev);
+                }
+            }
+            // Also apply grenade AoE detonation to live `WorldEncounterDirector` enemies (lane PHASE-BC-LIVE-WIRE; UNVERIFIED).
+            let world_targets: Vec<(u64, [f64; 3])> = self
+                .world_encounters
+                .as_ref()
+                .map(|d| {
+                    d.enemies()
+                        .iter()
+                        .filter_map(|(&id, e)| e.is_alive().then_some((id, e.location)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let world_elem = match det.element {
+                VfxElement::Fire => Some(crate::ai::ElementalDotKind::Fire),
+                VfxElement::Shock => Some(crate::ai::ElementalDotKind::Shock),
+                VfxElement::Corrosive => Some(crate::ai::ElementalDotKind::Corrosive),
+                VfxElement::Slag => Some(crate::ai::ElementalDotKind::Slag),
+                VfxElement::Kinetic | VfxElement::Explosive => None,
+            };
+            for (eid, loc) in world_targets {
+                let target_f32 = [loc[0] as f32, loc[1] as f32, loc[2] as f32];
+                let dmg = grenade_aoe_damage(&det, target_f32);
+                if dmg > 0.0 {
+                    let _ = self.damage_world_enemy(
+                        eid,
+                        dmg,
+                        world_elem,
+                        false,
+                        dmg * 0.25,
+                        3.0,
+                        Some(loc),
+                    );
+                }
+            }
+        }
+        // Handle WB-3 grenade mod archetype signals: Bouncing Betty pop cue, Singularity pull VFX,
+        // and Transfusion heal orbs (`report.detonations` above already handles pulse/nova AoE
+        // damage and primary burst VFX without double-applying; UNVERIFIED host stand-in).
+        for _pulse in &report.bouncing_betty_pulses {
+            self.push_audio_cue(PlayAudioCue::GrenadeBounce);
+        }
+        for pull in &report.singularity_pulls {
+            let pulled_positions: Vec<[f32; 3]> = pull
+                .target_impulses
+                .iter()
+                .filter_map(|imp| enemy_positions.get(imp.target_index).copied())
+                .collect();
+            self.pending_maya_vfx.push(MayaVfxEvent::ConvergePull {
+                center: pull.origin,
+                pull_radius_uu: pull.pull_radius_uu,
+                pulled_positions,
+            });
+        }
+        let player_eye = self.mover.eye();
+        let player_pos_f32 = [player_eye[0] as f32, player_eye[1] as f32, player_eye[2] as f32];
+        for trans in &report.transfusion_spawns {
+            let r_sq = trans.blast_radius_uu.max(1.0) * trans.blast_radius_uu.max(1.0);
+            let hit_enemy = enemy_positions.iter().any(|p| {
+                let dx = p[0] - trans.origin[0];
+                let dy = p[1] - trans.origin[1];
+                let dz = p[2] - trans.origin[2];
+                dx * dx + dy * dy + dz * dz <= r_sq
+            });
+            if hit_enemy {
+                let heal = trans.heal_per_orb.max(0.0) * f32::from(trans.orb_count.max(1));
+                self.heal_host_player(heal);
+                self.pending_maya_vfx.push(MayaVfxEvent::SweetReleaseOrbs {
+                    origin: trans.origin,
+                    target: player_pos_f32,
+                    orb_count: usize::from(trans.orb_count.max(1)),
+                });
+            }
+        }
+    }
+
+    /// Triggers a first-person melee strike (`V`) incorporating level scaling, equipped gear / BAR melee
+    /// bonus, Roid shield depleted bonus, and Decepti0n / Buzz Axe Rampage multipliers (lane WD-INT / WD1 / WD5 / WD6; **UNVERIFIED**).
+    pub(super) fn trigger_melee_strike(&mut self) -> bool {
+        // `equipped_gear_stats.melee_damage_bonus` already folds in BadassStat::MeleeDamage.
+        let skill_melee_mult = self.equipped_gear_stats.melee_damage_bonus;
+        let bladed_bonus = self
+            .loadout
+            .as_ref()
+            .and_then(PlayLoadout::active_slot)
+            .map_or(0.0, |slot| {
+                let t = slot.display_name.to_ascii_lowercase();
+                if t.contains("bayonet") || t.contains("bladed") || t.contains("rapier") || t.contains("law") {
+                    0.50
+                } else {
+                    0.0
+                }
+            });
+        let level = self.player_level.clamp(1, 80) as u8;
+        if self.melee_state.trigger_at_level(level, skill_melee_mult, bladed_bonus) {
+            self.pending_melee_roid_bonus =
+                eval_roid_melee_bonus(self.host_shield, &self.equipped_gear_stats.shield);
+            self.push_audio_cue(PlayAudioCue::MeleeSwing);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Steps [`MeleeState`] and resolves front-cone melee impact (`<= 185 UU`) with Roid + Decepti0n /
+    /// Buzz Axe multipliers, stagger, audio, floating damage, and hitmarker (lane WD-INT / WD1; **UNVERIFIED**).
+    pub(super) fn step_melee(&mut self, dt: f32) {
+        let Some(strike) = self.melee_state.step(dt) else {
+            return;
+        };
+        let roid_bonus = std::mem::take(&mut self.pending_melee_roid_bonus);
+        let was_stealth = self.skill_runtime.is_cloaked() || self.action_skill.stealth_active();
+        let action_melee_mult = if was_stealth {
+            let m = if self.skill_runtime.is_cloaked() {
+                let (_, melee_mult) = self.skill_runtime.break_cloak_bonus();
+                let mut dummy = ProjectileVisualFrame::default();
+                let evs = self.skill_runtime.on_player_attack();
+                self.process_skill_runtime_events(evs, &mut dummy);
+                let _ = self.action_skill.break_deception_on_attack();
+                melee_mult
+            } else {
+                self.action_skill.break_deception_on_attack().1
+            };
+            m
+        } else {
+            self.skill_runtime
+                .live_melee_multiplier()
+                .max(self.action_skill.melee_damage_multiplier())
+        };
+        let total_damage = ((strike.damage + roid_bonus) * action_melee_mult).max(1.0);
+
+        let eye = self.mover.eye();
+        let [fwd, _, _] = rotator_axes(self.mover.view);
+        let max_range = f64::from(strike.range_uu);
+
+        let mut best: Option<(String, [f64; 3], f64)> = None;
+        for c in self.sanctuary_range.combatants() {
+            if !c.alive || !c.location.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            let target_pt = [c.location[0], c.location[1], c.location[2] + 32.0];
+            let dx = target_pt[0] - eye[0];
+            let dy = target_pt[1] - eye[1];
+            let dz = target_pt[2] - eye[2];
+            let dist = sqrt_f64(dx * dx + dy * dy + dz * dz);
+            if !dist.is_finite() || dist > max_range {
+                continue;
+            }
+            let dot = if dist <= 1e-4 {
+                1.0
+            } else {
+                (dx * fwd[0] + dy * fwd[1] + dz * fwd[2]) / dist
+            };
+            if dot < MELEE_AIM_CONE_MIN_DOT {
+                continue;
+            }
+            if best.as_ref().is_none_or(|(_, _, bd)| dist < *bd) {
+                best = Some((c.id.clone(), target_pt, dist));
+            }
+        }
+
+        if let Some((target_id, hit_pt, _)) = best {
+            let crit_zone = self
+                .sanctuary_range
+                .combatants()
+                .iter()
+                .find(|c| c.id == target_id)
+                .is_some_and(|c| {
+                    let half_h = if c.capsule_half_height_uu.is_finite() && c.capsule_half_height_uu > 0.0 {
+                        c.capsule_half_height_uu
+                    } else {
+                        82.0
+                    };
+                    let enemy_pos = [
+                        c.location[0] as f32,
+                        c.location[1] as f32,
+                        (c.location[2] - half_h) as f32,
+                    ];
+                    let enemy_height = (2.0 * half_h) as f32;
+                    let hit_f = [hit_pt[0] as f32, hit_pt[1] as f32, hit_pt[2] as f32];
+                    is_crit_hit_position(enemy_pos, enemy_height, hit_f)
+                });
+            let is_melee_crit = was_stealth || crit_zone;
+            // When `strike.stagger` is set without an actual critical hit, apply non-crit damage
+            // and trigger `notify_enemy_hit_stagger` directly so melee stagger animates without
+            // falsely marking body melee hits as critical (lane WFG-INT / WF6; UNVERIFIED).
+            let (raw_arg, crit_arg) = (f64::from(total_damage), is_melee_crit);
+            if let Some(dmg_ev) = self.sanctuary_range.apply_elemental_damage(
+                &target_id,
+                raw_arg,
+                RangeDamageElement::Kinetic,
+                crit_arg,
+                0.0,
+                0.0,
+                Some(hit_pt),
+            ) {
+                self.record_damaged_range_enemy(&target_id, dmg_ev.killed);
+                if strike.stagger && !dmg_ev.killed {
+                    let _ = self.sanctuary_range.notify_enemy_hit_stagger(&target_id, 0.45);
+                }
+                let tbl = self.sanctuary_range.pawn_health_table();
+                self.target_registry.sync_range_health(&tbl);
+                {
+                    let mut stats = self.stats.borrow_mut();
+                    stats.combat_hits = stats.combat_hits.saturating_add(1);
+                    if dmg_ev.killed {
+                        stats.combat_kills = stats.combat_kills.saturating_add(1);
+                    }
+                }
+                self.push_audio_cue(PlayAudioCue::MeleeImpact);
+                self.trigger_hitmarker(is_melee_crit, dmg_ev.killed, None);
+                if dmg_ev.killed && self.skill_runtime.is_melee_rampage() {
+                    let mut dummy = ProjectileVisualFrame::default();
+                    let evs = self.skill_runtime.on_melee_kill();
+                    self.process_skill_runtime_events(evs, &mut dummy);
+                }
+                for kill_ev in self.sanctuary_range.drain_kill_events() {
+                    self.handle_range_kill_event(kill_ev);
+                }
+            }
+            return;
+        }
+        // Check `WorldEncounterDirector` enemies inside melee cone when no Sanctuary range target was hit.
+        let mut best_world: Option<(u64, [f64; 3], f64)> = None;
+        if let Some(director) = self.world_encounters.as_ref() {
+            for (&eid, e) in director.enemies() {
+                if !e.is_alive() || !e.location.iter().all(|v| v.is_finite()) {
+                    continue;
+                }
+                let target_pt = [e.location[0], e.location[1], e.location[2] + 32.0];
+                let dx = target_pt[0] - eye[0];
+                let dy = target_pt[1] - eye[1];
+                let dz = target_pt[2] - eye[2];
+                let dist = sqrt_f64(dx * dx + dy * dy + dz * dz);
+                if !dist.is_finite() || dist > max_range {
+                    continue;
+                }
+                let dot = if dist <= 1e-4 {
+                    1.0
+                } else {
+                    (dx * fwd[0] + dy * fwd[1] + dz * fwd[2]) / dist
+                };
+                if dot < MELEE_AIM_CONE_MIN_DOT {
+                    continue;
+                }
+                if best_world.as_ref().is_none_or(|(_, _, bd)| dist < *bd) {
+                    best_world = Some((eid, target_pt, dist));
+                }
+            }
+        }
+        if let Some((eid, hit_pt, _)) = best_world
+            && let Some(outcome) = self.damage_world_enemy(
+                eid,
+                total_damage,
+                None,
+                was_stealth,
+                0.0,
+                0.0,
+                Some(hit_pt),
+            )
+        {
+            self.push_audio_cue(PlayAudioCue::MeleeImpact);
+            if outcome.killed && self.skill_runtime.is_melee_rampage() {
+                let mut dummy = ProjectileVisualFrame::default();
+                let evs = self.skill_runtime.on_melee_kill();
+                self.process_skill_runtime_events(evs, &mut dummy);
+            }
+            return;
+        }
+        // Check `EarlyCampaignController` hostile actors & destructibles when no range/world enemy was hit.
+        self.apply_early_campaign_melee_hit(eye, fwd, max_range, total_damage);
+        // Melee smashing a Bullymong pile pops it open with authentic Wwise audio & 3D loot drops.
+        if !self.loot_containers.is_empty() {
+            let eye_f = [eye[0] as f32, eye[1] as f32, eye[2] as f32];
+            let melee_end = [
+                (eye[0] + fwd[0] * max_range) as f32,
+                (eye[1] + fwd[1] * max_range) as f32,
+                (eye[2] + fwd[2] * max_range - 20.0) as f32,
+            ];
+            if let Some(cid) = self
+                .loot_containers
+                .nearest_closed_smashable_on_segment(eye_f, melee_end, 85.0)
+            {
+                let mut ignored_cues = Vec::new();
+                if self.open_loot_container_by_id(cid, &mut ignored_cues) {
+                    self.push_audio_cue(PlayAudioCue::MeleeImpact);
+                }
+            }
+        }
+    }
+
+    /// Spawns real 3D [`LootPickup`] items from WD2 [`ContainerLootDropSpec`] entries: stationary
+    /// socket-bound perched items when `drop_spec.is_perched()` is `true` (all lockers, cabinets,
+    /// safes, boxes, crates, dumpsters, toilets, weapon chests) tracking live unfolding tray poses
+    /// via [`Self::container_socket_poses`], and parabolic arc-ejected items when
+    /// `!drop_spec.is_perched()` (`BullymongPile`; lanes WD-INT / W5-INT / W5-5 / W6B-INT-WIRE-ALL;
+    /// **UNVERIFIED**).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn spawn_container_loot_drops(
+        &mut self,
+        container_id: u32,
+        mesh_hint: crate::interact::LootContainerMeshHint,
+        container_pos: [f32; 3],
+        container_yaw_rad: f32,
+        initial_open_fraction: f32,
+        drops: &[crate::interact::ContainerLootDropSpec],
+    ) {
+        let level = self.player_level.max(1);
+        let container_yaw_deg = if container_yaw_rad.is_finite() {
+            container_yaw_rad.to_degrees()
+        } else {
+            0.0
+        };
+        for (idx, drop_spec) in drops.iter().enumerate() {
+            let origin = drop_spec.origin;
+            let perched = drop_spec.is_perched();
+            let attachment_socket = drop_spec.attachment_socket;
+            let (spawn_pos, spawn_yaw_deg, spawn_pitch_deg, spawn_basis) = if perched
+                && let Some(sock) = attachment_socket
+                && let Some((sock_pos, sock_yaw, sock_pitch, sock_basis)) = self
+                    .container_socket_poses
+                    .evaluate_socket_world_pose_with_basis(
+                        mesh_hint,
+                        container_pos,
+                        container_yaw_rad,
+                        sock,
+                        initial_open_fraction,
+                    )
+                && sock_pos.iter().all(|c| c.is_finite())
+                && sock_yaw.is_finite()
+                && sock_pitch.is_finite()
+            {
+                (sock_pos, sock_yaw, sock_pitch, Some(sock_basis))
+            } else {
+                (origin, container_yaw_deg, 0.0, None)
+            };
+            let drop_probe_up = 64.0;
+            let drop_probe_down = 600.0;
+            let floor_z_fallback = self
+                .probe_story_actor_floor_z(
+                    [
+                        origin[0] + drop_spec.velocity[0] * 0.35,
+                        origin[1] + drop_spec.velocity[1] * 0.35,
+                        origin[2],
+                    ],
+                    drop_probe_up,
+                    drop_probe_down,
+                )
+                .map(|z| z + crate::loot::LOOT_REST_Z_OFFSET_UU)
+                .unwrap_or(origin[2] - 28.0);
+            let spawn_ballistic_item =
+                |loot: &mut LootWorldState,
+                 kind: LootPickupKind,
+                 flavor: Option<crate::loot::StaticPickupFlavor>| {
+                    let _ = loot.spawn_pickup_ballistic(
+                        origin,
+                        drop_spec.velocity,
+                        floor_z_fallback,
+                        kind,
+                        flavor,
+                        None,
+                    );
+                };
+            let spawn_perched_item =
+                |loot: &mut LootWorldState,
+                 kind: LootPickupKind,
+                 flavor: Option<crate::loot::StaticPickupFlavor>| {
+                    let pid = if let Some(sock) = attachment_socket {
+                        loot.spawn_perched_container_pickup(
+                            spawn_pos,
+                            spawn_yaw_deg,
+                            spawn_pitch_deg,
+                            kind,
+                            flavor,
+                            container_id,
+                            sock,
+                            initial_open_fraction,
+                        )
+                    } else {
+                        loot.spawn_perched_pickup(
+                            spawn_pos,
+                            spawn_yaw_deg,
+                            spawn_pitch_deg,
+                            kind,
+                            flavor,
+                            None,
+                        )
+                    };
+                    if let Some(basis) = spawn_basis {
+                        loot.set_pickup_orientation(pid, Some(basis));
+                    }
+                };
+            match drop_spec.item_kind {
+                ContainerDropItemKind::AmmoBox => {
+                    let fam = match (self.loot_container_open_seq as usize + idx) % 4 {
+                        0 => WeaponFamily::Pistol,
+                        1 => WeaponFamily::Smg,
+                        2 => WeaponFamily::AssaultRifle,
+                        _ => WeaponFamily::Shotgun,
+                    };
+                    let amount = match fam {
+                        WeaponFamily::Pistol | WeaponFamily::AssaultRifle => 18,
+                        WeaponFamily::Smg => 24,
+                        WeaponFamily::Shotgun => 8,
+                        WeaponFamily::SniperRifle => 6,
+                        WeaponFamily::Launcher => 3,
+                    };
+                    let kind = LootPickupKind::Ammo { family: fam, amount };
+                    if perched {
+                        spawn_perched_item(
+                            &mut self.loot,
+                            kind,
+                            Some(crate::loot::StaticPickupFlavor::AmmoBox(fam)),
+                        );
+                    } else {
+                        spawn_ballistic_item(
+                            &mut self.loot,
+                            kind,
+                            Some(crate::loot::StaticPickupFlavor::AmmoBox(fam)),
+                        );
+                    }
+                }
+                ContainerDropItemKind::GrenadePickup => {
+                    let kind = LootPickupKind::Grenade { amount: 1 };
+                    let flavor = Some(crate::loot::StaticPickupFlavor::GrenadePickup);
+                    if perched {
+                        spawn_perched_item(&mut self.loot, kind, flavor);
+                    } else {
+                        spawn_ballistic_item(&mut self.loot, kind, flavor);
+                    }
+                }
+                ContainerDropItemKind::HealthVial => {
+                    let kind = LootPickupKind::Health { amount: 35.0 };
+                    let flavor = Some(crate::loot::StaticPickupFlavor::HealthVial);
+                    if perched {
+                        spawn_perched_item(&mut self.loot, kind, flavor);
+                    } else {
+                        spawn_ballistic_item(&mut self.loot, kind, flavor);
+                    }
+                }
+                ContainerDropItemKind::MoneyStack(amount) => {
+                    let kind = LootPickupKind::Cash { amount: amount.max(1) };
+                    let flavor = Some(crate::loot::StaticPickupFlavor::CashStack);
+                    if perched {
+                        spawn_perched_item(&mut self.loot, kind, flavor);
+                    } else {
+                        spawn_ballistic_item(&mut self.loot, kind, flavor);
+                    }
+                }
+                ContainerDropItemKind::EridiumBar(amount) => {
+                    let flavor = if amount >= 4 {
+                        crate::loot::StaticPickupFlavor::EridiumContainer
+                    } else {
+                        crate::loot::StaticPickupFlavor::EridiumBar
+                    };
+                    let kind = LootPickupKind::Eridium { amount: amount.max(1) };
+                    if perched {
+                        spawn_perched_item(&mut self.loot, kind, Some(flavor));
+                    } else {
+                        spawn_ballistic_item(&mut self.loot, kind, Some(flavor));
+                    }
+                }
+                ContainerDropItemKind::RolledWeapon => {
+                    let pick_idx = (self.loot_container_open_seq as usize).wrapping_add(idx);
+                    let slot = if let Some(pooled) = self.loot.pick_pooled_weapon(pick_idx) {
+                        pooled
+                    } else if let Some(loadout) = self.loadout.as_ref()
+                        && !loadout.slots.is_empty()
+                    {
+                        let pick = pick_idx % loadout.slots.len();
+                        loadout.slots[pick].clone()
+                    } else {
+                        let mut ws = WeaponStats::new(36.0 + f64::from(level) * 4.0, 0.20, Some(1.0), Some(4200.0));
+                        ws.clip_size = Some(16);
+                        ws.initial_clip = Some(16);
+                        ws.initial_total_ammo = Some(210);
+                        ws.reload_time = Some(1.5);
+                        LoadoutSlot::new(
+                            "Chest Rolled Repeater",
+                            "Dahl",
+                            WeaponFamily::Pistol,
+                            "Rare",
+                            level,
+                            ws,
+                            crate::loadout::GestaltParts::default(),
+                        )
+                    };
+                    let kind = LootPickupKind::Weapon { slot: Box::new(slot) };
+                    if perched {
+                        spawn_perched_item(&mut self.loot, kind, None);
+                    } else {
+                        spawn_ballistic_item(&mut self.loot, kind, None);
+                    }
+                }
+                ContainerDropItemKind::RolledShield => {
+                    let cap = 160.0 + (level as f32) * 24.0;
+                    let item = GearItem::new(
+                        0,
+                        GearSlotKind::Shield,
+                        "Chest Protective Shield",
+                        "Pangolin",
+                        "Uncommon",
+                        level,
+                        (level as i32) * 45,
+                        vec![
+                            GearStatRow::new("capacity", "Capacity", cap, format!("{}", cap.round() as i32), 0, Some(true)),
+                            GearStatRow::new("rechargerate", "Recharge Rate", 32.0, "32", 0, Some(true)),
+                            GearStatRow::new("rechargedelay", "Recharge Delay", 2.8, "2.80", 2, Some(false)),
+                        ],
+                        None,
+                    );
+                    let kind = LootPickupKind::Gear { item: Box::new(item) };
+                    if perched {
+                        spawn_perched_item(&mut self.loot, kind, None);
+                    } else {
+                        spawn_ballistic_item(&mut self.loot, kind, None);
+                    }
+                }
+                ContainerDropItemKind::RolledGrenadeMod => {
+                    let dmg = 115.0 + (level as f32) * 20.0;
+                    let item = GearItem::new(
+                        0,
+                        GearSlotKind::GrenadeMod,
+                        "Chest Lobbed Explosive",
+                        "Torgue",
+                        "Uncommon",
+                        level,
+                        (level as i32) * 40,
+                        vec![
+                            GearStatRow::new("damage", "Grenade Damage", dmg, format!("{}", dmg.round() as i32), 0, Some(true)),
+                            GearStatRow::new("radius", "Blast Radius", 380.0, "380", 0, Some(true)),
+                            GearStatRow::new("fuse", "Fuse Time", 1.4, "1.4", 1, Some(false)),
+                        ],
+                        None,
+                    );
+                    let kind = LootPickupKind::Gear { item: Box::new(item) };
+                    if perched {
+                        spawn_perched_item(&mut self.loot, kind, None);
+                    } else {
+                        spawn_ballistic_item(&mut self.loot, kind, None);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Synchronizes all container-socket-bound perched pickups with their live cooked skeletal
+    /// socket poses at world timestamp `now_s` as containers unfold `0.0 -> 1.0`
+    /// (lane W6B-INT-WIRE-ALL; **UNVERIFIED**).
+    pub(super) fn sync_perched_container_pickups_at(&mut self, now_s: f64) {
+        if self.loot_containers.is_empty() || self.loot.pickups().is_empty() {
+            return;
+        }
+        let containers = &self.loot_containers;
+        let socket_poses = &self.container_socket_poses;
+        let _ = self.loot.sync_perched_container_pickups_with_basis(|cid, sock| {
+            let container = containers.get(cid)?;
+            let open_frac = containers.linear_open_fraction_at(cid, now_s);
+            let (pos, yaw_deg, pitch_deg, basis) = socket_poses
+                .evaluate_socket_world_pose_with_basis(
+                    container.mesh_hint,
+                    container.pos,
+                    container.yaw_rad,
+                    sock,
+                    open_frac,
+                )?;
+            Some((open_frac, pos, yaw_deg, pitch_deg, Some(basis)))
+        });
+    }
+
+    /// Opens a closed WD2 container by `id`, emitting `ChestOpen` audio, 3D socket-perched or
+    /// ejected drops, and a status toast (lanes WD-INT / WD2 / W6B-INT-WIRE-ALL; **UNVERIFIED**).
+    pub(super) fn open_loot_container_by_id(
+        &mut self,
+        id: u32,
+        frame_world_audio_cues: &mut Vec<WorldAudioCue>,
+    ) -> bool {
+        let (kind, mesh_hint, pos, yaw_rad) = match self.loot_containers.get(id) {
+            Some(c) if c.is_closed() => (c.kind, c.mesh_hint, c.pos, c.yaw_rad),
+            _ => return false,
+        };
+        self.loot_container_open_seq = self.loot_container_open_seq.wrapping_add(1);
+        let seed = crate::loot::DEFAULT_LOOT_SEED
+            ^ self.loot_container_open_seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let level = self.player_level.clamp(1, 80) as u8;
+        let now_s = f64::from(self.sim_time_sec);
+        let socket_poses = &self.container_socket_poses;
+        let Some(drops) = self.loot_containers.open_container_at_with_socket_pose(
+            id,
+            level,
+            seed,
+            now_s,
+            |hint, c_pos, c_yaw, sock| {
+                socket_poses
+                    .evaluate_socket_world_pose(hint, c_pos, c_yaw, sock, 0.0)
+                    .map(|(p, _, _)| p)
+            },
+        ) else {
+            return false;
+        };
+        let initial_open_frac = self.loot_containers.linear_open_fraction_at(id, now_s);
+        self.spawn_container_loot_drops(id, mesh_hint, pos, yaw_rad, initial_open_frac, &drops);
+        frame_world_audio_cues.push(WorldAudioCue::ChestOpen);
+        if pos.iter().all(|c| c.is_finite()) {
+            let loot_open_rgb = match kind {
+                LootContainerKind::GoldenChest => crate::loot::LOOT_BEAM_COLOR_VERY_RARE,
+                LootContainerKind::RedWeaponChest => crate::loot::LOOT_BEAM_COLOR_RARE,
+                LootContainerKind::WhiteWeaponChest => crate::loot::LOOT_BEAM_COLOR_UNCOMMON,
+                LootContainerKind::AmmoCrate => crate::loot::LOOT_BEAM_COLOR_AMMO,
+                LootContainerKind::MoneyBox => crate::loot::LOOT_BEAM_COLOR_CASH,
+                LootContainerKind::Locker
+                | LootContainerKind::CardboardBox
+                | LootContainerKind::TrashPile => crate::loot::LOOT_BEAM_COLOR_COMMON,
+            };
+            self.pending_wave5_vfx
+                .loot_opens
+                .push(([pos[0], pos[1], pos[2] + 14.0], loot_open_rgb));
+            // Emit the 3D spatial `StoryWorldSfxEvent` for all finite world containers, and suppress
+            // redundant 2D `PlayAudioCue::Loot*` stacking (keeping `PlayAudioCue::ChestOpen` for
+            // weapon chests whose legacy host cue is distinct from `PlayAudioCue::Loot*`).
+            self.pending_world_sfx_events.push(crate::early_campaign::StoryWorldSfxEvent {
+                event_name: mesh_hint.open_wwise_event(),
+                position_uu: pos,
+                gain: 0.84,
+                max_distance_uu: 1_500.0,
+            });
+            if matches!(
+                kind,
+                LootContainerKind::RedWeaponChest
+                    | LootContainerKind::WhiteWeaponChest
+                    | LootContainerKind::GoldenChest
+            ) {
+                self.push_audio_cue(PlayAudioCue::ChestOpen);
+            }
+        } else {
+            let container_cue = match (mesh_hint, kind) {
+                (crate::interact::LootContainerMeshHint::BullymongPile, _)
+                | (_, LootContainerKind::TrashPile) => PlayAudioCue::LootIcePileBreak,
+                (crate::interact::LootContainerMeshHint::StorageLocker, _)
+                | (_, LootContainerKind::Locker) => PlayAudioCue::LootLockerOpen,
+                (
+                    crate::interact::LootContainerMeshHint::DahlAmmo
+                    | crate::interact::LootContainerMeshHint::HyperionAmmo
+                    | crate::interact::LootContainerMeshHint::CardboardBox
+                    | crate::interact::LootContainerMeshHint::CashBox
+                    | crate::interact::LootContainerMeshHint::StrongBox
+                    | crate::interact::LootContainerMeshHint::HyperionMinibox
+                    | crate::interact::LootContainerMeshHint::HyperionSmallBox
+                    | crate::interact::LootContainerMeshHint::Mailbox
+                    | crate::interact::LootContainerMeshHint::Dumpster
+                    | crate::interact::LootContainerMeshHint::Toilet,
+                    _,
+                )
+                | (
+                    _,
+                    LootContainerKind::AmmoCrate
+                    | LootContainerKind::MoneyBox
+                    | LootContainerKind::CardboardBox,
+                ) => PlayAudioCue::LootCrateOpen,
+                _ => crate::audio::cues::loot_container_cue_for_token(mesh_hint.open_wwise_event()),
+            };
+            self.push_audio_cue(container_cue);
+        }
+        let toast = if mesh_hint.is_smashable() {
+            "SMASHED BULLYMONG PILE".to_string()
+        } else {
+            format!("OPENED {}", kind.display_name().to_ascii_uppercase())
+        };
+        self.set_status_toast(toast);
+        {
+            let mut stats = self.stats.borrow_mut();
+            stats.interact_uses = stats.interact_uses.saturating_add(1);
+        }
+        true
+    }
+
+    /// Deterministic `open_chest` script helper: opens the nearest aimed closed container, or nearest closed
+    /// container, or seeds and opens a nearby fallback Red Weapon Chest (lane WD-INT / WD2; **UNVERIFIED**).
+    pub(super) fn open_nearest_or_fallback_chest(
+        &mut self,
+        frame_world_audio_cues: &mut Vec<WorldAudioCue>,
+    ) -> bool {
+        let eye = self.mover.eye();
+        let [fwd, _, _] = rotator_axes(self.mover.view);
+        let eye_f = [eye[0] as f32, eye[1] as f32, eye[2] as f32];
+        let fwd_f = [fwd[0] as f32, fwd[1] as f32, fwd[2] as f32];
+        if let Some((id, _, _)) =
+            self.loot_containers
+                .nearest_closed_in_range(eye_f, fwd_f, LOOT_CONTAINER_INTERACT_RANGE_UU)
+        {
+            return self.open_loot_container_by_id(id, frame_world_audio_cues);
+        }
+        if let Some(id) = self
+            .loot_containers
+            .containers()
+            .iter()
+            .filter(|c| c.is_closed())
+            .min_by(|a, b| {
+                let dxa = a.pos[0] - eye_f[0];
+                let dya = a.pos[1] - eye_f[1];
+                let dza = a.pos[2] - eye_f[2];
+                let da = dxa * dxa + dya * dya + dza * dza;
+                let dxb = b.pos[0] - eye_f[0];
+                let dyb = b.pos[1] - eye_f[1];
+                let dzb = b.pos[2] - eye_f[2];
+                let db = dxb * dxb + dyb * dyb + dzb * dzb;
+                da.total_cmp(&db)
+            })
+            .map(|c| c.id)
+        {
+            return self.open_loot_container_by_id(id, frame_world_audio_cues);
+        }
+        let pos_f = [
+            self.mover.location[0] as f32,
+            self.mover.location[1] as f32,
+            self.mover.location[2] as f32,
+        ];
+        let yaw_rad = (f64::from(self.mover.view.yaw) * std::f64::consts::TAU / 65536.0) as f32;
+        let reg = std::mem::take(&mut self.loot_containers);
+        self.loot_containers = reg.with_fallback_sanctuary_and_map_containers(&self.map_label, pos_f, yaw_rad);
+        if let Some(id) = self
+            .loot_containers
+            .containers()
+            .iter()
+            .find(|c| c.is_closed() && c.kind == LootContainerKind::RedWeaponChest)
+            .or_else(|| self.loot_containers.containers().iter().find(|c| c.is_closed()))
+            .map(|c| c.id)
+        {
+            return self.open_loot_container_by_id(id, frame_world_audio_cues);
+        }
+        false
+    }
+
+    /// Seeds outdoor map enemy encounters once on non-Sanctuary maps at live play start
+    /// (lane WD-INT / WD5; **UNVERIFIED** host stand-in).
+    pub(super) fn maybe_seed_outdoor_encounters(&mut self) {
+        if self.outdoor_encounters_seeded
+            || is_sanctuary_map_label(&self.map_label)
+            || is_front_end_menu_map(&self.map_label)
+        {
+            return;
+        }
+        self.outdoor_encounters_seeded = true;
+        // If `main.rs` (or a test) already attached a real `WorldEncounterDirector` with spawns,
+        // do not duplicate synthetic enemies into `sanctuary_range`. On Glacial_P and SouthernShelf_P,
+        // `sync_story_encounters_to_world_director` owns all hostile encounters inside
+        // `WorldEncounterDirector` without seeding `sanctuary_range`.
+        let is_ch12_story_map = crate::ai::is_glacial_story_map(&self.map_label)
+            || crate::ai::is_southern_shelf_story_map(&self.map_label);
+        let has_explicit_world_spawns = self
+            .world_encounters
+            .as_ref()
+            .is_some_and(|d| !d.spawns().is_empty());
+        if !has_explicit_world_spawns {
+            if !is_ch12_story_map && self.sanctuary_range.combatants().is_empty() {
+                let pos = [
+                    self.spawn_location[0] as f32,
+                    self.spawn_location[1] as f32,
+                    self.spawn_location[2] as f32,
+                ];
+                let yaw_rad =
+                    (f64::from(self.spawn_rotation.yaw) * std::f64::consts::TAU / 65536.0) as f32;
+                let level = self.player_level.clamp(1, 80) as u8;
+                let count = self
+                    .sanctuary_range
+                    .spawn_map_encounters(&self.map_label, pos, yaw_rad, level);
+                if count > 0 {
+                    self.sync_sanctuary_range_snapshots();
+                }
+            }
+            if self.world_encounters.is_none() {
+                let spawns = if is_ch12_story_map {
+                    Vec::new()
+                } else {
+                    fallback_opening_zone_spawns(&self.map_label)
+                };
+                self.world_encounters = Some(
+                    WorldEncounterDirector::new(spawns, 0x574F_524C_445F_4149)
+                        .with_enemy_level(self.player_level.max(1)),
+                );
+            }
+        }
+    }
+
+    /// Builds the live rotating top-right minimap snapshot from enemies, deployables, vendors,
+    /// Fast Travel stations, mission objective, rare/legendary loot, and friendly NPCs
+    /// (lane WD-INT / WD3; **UNVERIFIED** host stand-in).
+    pub(super) fn build_minimap_overlay(&self, visible: bool) -> MinimapOverlayState {
+        let mut blips: Vec<MinimapBlip> = Vec::new();
+        for c in self.sanctuary_range.combatants() {
+            if c.alive && c.location.iter().all(|v| v.is_finite()) {
+                blips.push(MinimapBlip {
+                    world_pos: [c.location[0] as f32, c.location[1] as f32, c.location[2] as f32],
+                    kind: MinimapBlipKind::Enemy,
+                    host_label: Some(c.name.clone()),
+                });
+            }
+        }
+        if let Some(director) = self.world_encounters.as_ref() {
+            for enemy in director.enemies().values() {
+                if enemy.is_alive() && enemy.location.iter().all(|v| v.is_finite()) {
+                    blips.push(MinimapBlip {
+                        world_pos: [
+                            enemy.location[0] as f32,
+                            enemy.location[1] as f32,
+                            enemy.location[2] as f32,
+                        ],
+                        kind: MinimapBlipKind::Enemy,
+                        host_label: Some(enemy.display_name().to_string()),
+                    });
+                }
+            }
+        }
+        if let Some(actor) = self.skill_runtime.deployed_actor()
+            && actor.position.iter().all(|v| v.is_finite())
+        {
+            blips.push(MinimapBlip {
+                world_pos: actor.position,
+                kind: MinimapBlipKind::TurretOrCompanion,
+                host_label: Some(self.skill_runtime.class().action_skill_name().to_string()),
+            });
+        } else if self.action_skill.is_active()
+            && let Some(pos) = self.action_skill.deployable_pos
+            && pos.iter().all(|v| v.is_finite())
+        {
+            blips.push(MinimapBlip {
+                world_pos: pos,
+                kind: MinimapBlipKind::TurretOrCompanion,
+                host_label: Some(self.action_skill.kind.display_name().to_string()),
+            });
+        }
+        for m in self.vendors.machines() {
+            if m.location.iter().all(|v| v.is_finite()) {
+                blips.push(MinimapBlip {
+                    world_pos: m.location,
+                    kind: MinimapBlipKind::Vendor,
+                    host_label: Some(m.display_name.clone()),
+                });
+            }
+        }
+        for s in self.fast_travel_stations.stations() {
+            if s.location.iter().all(|v| v.is_finite()) {
+                blips.push(MinimapBlip {
+                    world_pos: s.location,
+                    kind: MinimapBlipKind::FastTravel,
+                    host_label: Some("Fast Travel".to_string()),
+                });
+            }
+        }
+        if let Some(mission) = self.sanctuary_mission.as_ref() {
+            let obj_loc = match mission.stage() {
+                SanctuaryFireMissionStage::NotStarted
+                | SanctuaryFireMissionStage::ReadyToTurnIn => Some(mission.giver_location()),
+                SanctuaryFireMissionStage::GoToRange
+                | SanctuaryFireMissionStage::KillTargetWithFire => Some(mission.range_center()),
+                SanctuaryFireMissionStage::Complete => None,
+            };
+            if let Some(loc) = obj_loc
+                && loc.iter().all(|v| v.is_finite())
+            {
+                blips.push(MinimapBlip {
+                    world_pos: [loc[0] as f32, loc[1] as f32, loc[2] as f32],
+                    kind: MinimapBlipKind::MissionObjective,
+                    host_label: Some(mission.mission_title().to_string()),
+                });
+            }
+        }
+        for marker in self.campaign_missions.npc_markers_for_map(&self.map_label) {
+            if (self.sanctuary_mission.is_some() || is_sanctuary_map_label(&self.map_label))
+                && marker.mission_id.eq_ignore_ascii_case("rock_paper_genocide_fire")
+            {
+                continue;
+            }
+            if marker.location_uu.iter().all(|v| v.is_finite()) {
+                blips.push(MinimapBlip {
+                    world_pos: [
+                        marker.location_uu[0] as f32,
+                        marker.location_uu[1] as f32,
+                        marker.location_uu[2] as f32,
+                    ],
+                    kind: MinimapBlipKind::MissionObjective,
+                    host_label: Some(marker.npc_name),
+                });
+            }
+        }
+        if let Some((wp_loc, wp_label)) = self.campaign_missions.active_waypoint_for_map(&self.map_label)
+            && wp_loc.iter().all(|v| v.is_finite())
+        {
+            blips.push(MinimapBlip {
+                world_pos: [wp_loc[0] as f32, wp_loc[1] as f32, wp_loc[2] as f32],
+                kind: MinimapBlipKind::MissionObjective,
+                host_label: Some(wp_label),
+            });
+        }
+        for p in self.loot.pickups() {
+            if !p.position.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            let rarity = match &p.kind {
+                LootPickupKind::Weapon { slot } => Some(slot.rarity_name.as_str()),
+                LootPickupKind::Gear { item } => Some(item.rarity_name.as_str()),
+                _ => None,
+            };
+            if let Some(r) = rarity {
+                let lower = r.to_ascii_lowercase();
+                if lower.contains("legendary")
+                    || lower.contains("orange")
+                    || lower.contains("pearl")
+                    || lower.contains("seraph")
+                {
+                    blips.push(MinimapBlip {
+                        world_pos: p.position,
+                        kind: MinimapBlipKind::LootLegendary,
+                        host_label: Some(p.kind.display_label()),
+                    });
+                } else if lower.contains("rare")
+                    || lower.contains("blue")
+                    || lower.contains("epic")
+                    || lower.contains("purple")
+                {
+                    blips.push(MinimapBlip {
+                        world_pos: p.position,
+                        kind: MinimapBlipKind::LootRare,
+                        host_label: Some(p.kind.display_label()),
+                    });
+                }
+            }
+        }
+        if let Some(snaps) = self.last_pawn_snapshots.as_ref() {
+            for snap in snaps {
+                if snap.role != PawnRole::LootMarker
+                    && world_sync::is_friendly_npc_hint(
+                        &snap.actor.path,
+                        snap.actor.archetype.as_deref(),
+                    )
+                    && snap.actor.location.iter().all(|v| v.is_finite())
+                {
+                    blips.push(MinimapBlip {
+                        world_pos: snap.actor.location,
+                        kind: MinimapBlipKind::FriendlyNpc,
+                        host_label: None,
+                    });
+                }
+            }
+        }
+        if let Some(ec) = self.early_campaign.as_ref() {
+            for (pos, hostile, name) in ec.minimap_actors() {
+                blips.push(MinimapBlip {
+                    world_pos: pos,
+                    kind: if hostile {
+                        MinimapBlipKind::Enemy
+                    } else {
+                        MinimapBlipKind::FriendlyNpc
+                    },
+                    host_label: Some(name),
+                });
+            }
+            if let Some((wp_pos, wp_label)) = ec.active_objective_waypoint()
+                && wp_pos.iter().all(|c| c.is_finite())
+            {
+                blips.push(MinimapBlip {
+                    world_pos: wp_pos,
+                    kind: MinimapBlipKind::MissionObjective,
+                    host_label: Some(wp_label),
+                });
+            }
+        }
+        MinimapOverlayState {
+            visible,
+            player_pos: [
+                self.mover.location[0] as f32,
+                self.mover.location[1] as f32,
+                self.mover.location[2] as f32,
+            ],
+            player_yaw_rad: (f64::from(self.mover.view.yaw) * std::f64::consts::TAU / 65536.0)
+                as f32,
+            radar_range_uu: 2400.0,
+            area_label: self.map_label.clone(),
+            blips,
+        }
+    }
+
+    /// Builds the native `UI_HUD.HUD` 6-Vault-Hunter class icon, active drain bar, active buff slots,
+    /// and shield-break pulse overlay (lane WD-INT / WD7; **UNVERIFIED** live for non-Siren classes).
+    pub(super) fn build_hud_skill_class_overlay(&mut self) -> Bl2HudSkillClassOverlay {
+        let class = self.front_end_menu.selected_class;
+        let class_icon = vault_hunter_to_hud_icon(class);
+        let action_skill_active_frac = if class == VaultHunterClass::Siren {
+            if self.phaselock_play.is_active() && self.phaselock_play.duration > 0.0 {
+                Some(
+                    (self.phaselock_play.active_remaining / self.phaselock_play.duration)
+                        .clamp(0.0, 1.0),
+                )
+            } else if self.skill_runtime.phase() == SkillEffectsActionSkillPhase::Active {
+                Some(self.skill_runtime.active_fraction())
+            } else {
+                None
+            }
+        } else if self.skill_runtime.phase() == SkillEffectsActionSkillPhase::Active {
+            Some(self.skill_runtime.active_fraction())
+        } else {
+            self.action_skill.active_fraction()
+        };
+
+        let mut active_buffs: Vec<HudSkillBuffSlot> = Vec::new();
+        if let Some(rem) = action_skill_active_frac {
+            let label = match class {
+                VaultHunterClass::Siren => "WRECK",
+                VaultHunterClass::Commando => "SABRE TURRET",
+                VaultHunterClass::Gunzerker => "GUNZERKING",
+                VaultHunterClass::Assassin => "DECEPTI0N",
+                VaultHunterClass::Mechromancer => "DEATHTRAP",
+                VaultHunterClass::Psycho => "RAMPAGE",
+            };
+            if class != VaultHunterClass::Siren
+                || self.live_skill_mods.wreck_fire_rate_bonus > 0.0
+                || self.live_skill_mods.wreck_gun_damage_bonus > 0.0
+            {
+                active_buffs.push(HudSkillBuffSlot::new(label, rem, 0, false));
+            }
+            if class == VaultHunterClass::Siren
+                && self.live_skill_mods.phaselock_health_regen_pct > 0.0
+            {
+                active_buffs.push(HudSkillBuffSlot::new("ELATED", rem, 0, false));
+            }
+        }
+        if self.live_skill_mods.move_speed_bonus > 0.0 && self.host_shield <= 0.0 {
+            active_buffs.push(HudSkillBuffSlot::new("FLEET", 1.0, 0, false));
+        }
+        if eval_roid_melee_bonus(self.host_shield, &self.equipped_gear_stats.shield) > 0.0 {
+            active_buffs.push(HudSkillBuffSlot::new("ROID", 1.0, 0, false));
+        }
+        active_buffs.truncate(5);
+
+        Bl2HudSkillClassOverlay {
+            class_icon,
+            action_skill_active_frac,
+            active_buffs,
+            shield_breaking_pulse: std::mem::take(&mut self.shield_breaking_pulse),
+        }
+    }
+
+    /// Currently active [`LiveMayaSkillModifiers`] applied to this play simulation.
+    pub fn live_skill_modifiers(&self) -> LiveMayaSkillModifiers {
+        self.live_skill_mods
+    }
+
+    /// Read-only view of Maya's host Phaselock play controller.
+    pub fn phaselock_play(&self) -> &PhaselockPlayState {
+        &self.phaselock_play
+    }
+
+    /// Read-only view of Maya's active held [`Gun`].
+    pub fn active_gun(&self) -> &Gun {
+        &self.gun
+    }
+
+    /// Applies updated [`LiveMayaSkillModifiers`] onto Phaselock duration/cooldown, active weapon modifiers
+    /// (including Phaselock-active Wreck gating), and host shield capacity/delay/rate while preserving shield ratio
+    /// cleanly across invest/respec transitions (lane SM2-SKILLS-LIVE-AND-POLISH; **UNVERIFIED**).
+    pub fn apply_skill_modifiers(&mut self, mods: LiveMayaSkillModifiers) {
+        let prev_max = self.host_max_shield;
+        let ratio = if prev_max > 0.0 && self.host_shield.is_finite() {
+            (self.host_shield / prev_max).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.live_skill_mods = mods;
+        self.sync_equipped_shield_base_stats(false);
+        if self.host_base_max_shield <= 0.0 {
+            self.host_max_shield = 0.0;
+            self.host_shield = 0.0;
+            self.host_shield_delay_timer = 0.0;
+        } else {
+            let next_max = (self.host_base_max_shield * mods.shield_capacity_multiplier()).max(1.0);
+            self.host_max_shield = next_max;
+            self.host_shield = (next_max * ratio).clamp(0.0, next_max);
+        }
+        self.host_shield_recharge_delay =
+            (self.host_base_shield_delay * mods.shield_recharge_delay_multiplier()).max(0.1);
+        self.host_shield_recharge_rate =
+            (self.host_base_shield_rate * mods.shield_recharge_rate_multiplier()).max(1.0);
+        if self.host_shield_delay_timer > self.host_shield_recharge_delay {
+            self.host_shield_delay_timer = self.host_shield_recharge_delay;
+        }
+
+        let pl_duration = mods.phaselock_duration(PHASELOCK_DURATION_SECONDS);
+        let pl_cooldown = mods.phaselock_cooldown(PHASELOCK_COOLDOWN_SECONDS);
+        self.phaselock_play.apply_skill_tuning(pl_duration, pl_cooldown);
+        self.sync_skill_runtime_profile();
+        self.sync_active_weapon_skill_modifiers();
+        self.sync_fleet_move_speed();
+    }
+
+    /// Reads equipped Shield card stats into `host_base_*` whenever the equipped shield item changes.
+    pub(super) fn sync_equipped_shield_base_stats(&mut self, preserve_ratio_now: bool) {
+        let shield_item = self.inventory.equipped_gear[GearSlotKind::Shield.index()].as_ref();
+        let next_id = shield_item.map(|g| g.id);
+        if next_id == self.last_equipped_shield_id {
+            if shield_item.is_none()
+                && self
+                    .campaign_start_profile
+                    .as_ref()
+                    .is_some_and(|p| !p.equip_starter_shield)
+            {
+                self.host_base_max_shield = 0.0;
+                self.host_max_shield = 0.0;
+                self.host_shield = 0.0;
+                self.host_shield_delay_timer = 0.0;
+            }
+            return;
+        }
+        let had_equipped_shield = self.last_equipped_shield_id.is_some();
+        self.last_equipped_shield_id = next_id;
+        let Some(item) = shield_item else {
+            if had_equipped_shield {
+                self.host_base_max_shield = 0.0;
+                self.host_max_shield = 0.0;
+                self.host_shield = 0.0;
+                self.host_shield_delay_timer = 0.0;
+                self.sync_fleet_move_speed();
+            }
+            return;
+        };
+        let prev_max = self.host_max_shield;
+        let ratio = if prev_max > 0.0 && self.host_shield.is_finite() {
+            (self.host_shield / prev_max).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        for stat in &item.stats {
+            if !stat.value.is_finite() || stat.value <= 0.0 {
+                continue;
+            }
+            let key = stat.key.to_ascii_lowercase();
+            if key == "capacity" {
+                self.host_base_max_shield = stat.value;
+            } else if key == "rechargedelay" {
+                self.host_base_shield_delay = stat.value;
+            } else if key == "rechargerate" {
+                self.host_base_shield_rate = stat.value;
+            }
+        }
+        if preserve_ratio_now {
+            let next_max =
+                (self.host_base_max_shield * self.live_skill_mods.shield_capacity_multiplier()).max(1.0);
+            self.host_max_shield = next_max;
+            self.host_shield = (next_max * ratio).clamp(0.0, next_max);
+            self.host_shield_recharge_delay = (self.host_base_shield_delay
+                * self.live_skill_mods.shield_recharge_delay_multiplier())
+            .max(0.1);
+            self.host_shield_recharge_rate = (self.host_base_shield_rate
+                * self.live_skill_mods.shield_recharge_rate_multiplier())
+            .max(1.0);
+            self.sync_fleet_move_speed();
+        }
+    }
+
+    /// Synchronizes current [`WeaponSkillModifiers`] (including dynamic Phaselock-active Wreck bonus) onto
+    /// `self.gun`, every slot in `self.loadout`, and any queued `pending_gun_swap` (also queuing a VM
+    /// hitscan gun swap whenever modifiers change on a VM-handled hitscan weapon).
+    pub(super) fn sync_active_weapon_skill_modifiers(&mut self) {
+        let pl_active = self.phaselock_play.is_active()
+            || (self.front_end_menu.selected_class == VaultHunterClass::Siren
+                && self.skill_runtime.phase() == SkillEffectsActionSkillPhase::Active);
+        let prev_wmods = self.gun.skill_modifiers();
+        let wmods = if self.front_end_menu.selected_class == VaultHunterClass::Siren {
+            self.live_skill_mods.to_weapon_modifiers(pl_active)
+        } else {
+            self.skill_runtime.live_weapon_multipliers()
+        };
+        self.last_phaselock_active_for_skills = pl_active;
+        self.gun.set_skill_modifiers(wmods);
+        if let Some(loadout) = self.loadout.as_mut() {
+            for slot in &mut loadout.slots {
+                slot.gun.set_skill_modifiers(wmods);
+            }
+        }
+        if let Some(swap) = self.pending_gun_swap.as_mut() {
+            swap.set_skill_modifiers(wmods);
+        } else if wmods != prev_wmods
+            && self.gameplay.is_some()
+            && !gun_uses_projectile_pipeline(&self.gun)
+        {
+            let synced_gun = self
+                .loadout
+                .as_ref()
+                .and_then(PlayLoadout::active_slot)
+                .map(|slot| slot.gun.clone())
+                .unwrap_or_else(|| self.gun.clone());
+            if synced_gun.stats().is_ok() {
+                self.pending_gun_swap = Some(synced_gun);
+            }
+        }
+        if let (Some(hud), Some(ammo)) = (self.last_hud.as_mut(), self.gun.ammo()) {
+            hud.ammo_clip_size = Some(ammo.clip_size);
+            if hud.ammo_in_clip.is_some_and(|c| c > ammo.clip_size) {
+                hud.ammo_in_clip = Some(ammo.in_clip);
+            }
+        }
+    }
+
+    pub(super) fn heal_host_player(&mut self, amount: f32) {
+        if !(amount.is_finite() && amount > 0.0) {
+            return;
+        }
+        let before = self.host_health;
+        self.host_health = (self.host_health + amount).min(self.host_max_health);
+        let gained = (self.host_health - before).max(0.0);
+        if gained > 0.0 {
+            self.host_heal_bonus = (self.host_heal_bonus + gained).min(self.host_max_health);
+            if let Some(hud) = self.last_hud.as_mut() {
+                hud.health = Some(self.host_health);
+                hud.max_health = Some(self.host_max_health);
+            }
+        }
+    }
+
+    pub(super) fn is_locked_phaselock_target(&self, target_name: &str) -> bool {
+        self.phaselock_play.is_active()
+            && self
+                .locked_phaselock_enemy
+                .as_ref()
+                .is_some_and(|(path, _)| path == target_name)
+    }
+
+    /// Triggers Maya's Sweet Release burst heal at most once per Phaselock cast when the Phaselocked enemy is
+    /// killed (**UNVERIFIED** host stand-in).
+    pub(super) fn maybe_trigger_sweet_release_heal(&mut self, killed_target_name: &str) {
+        if self.sweet_release_triggered {
+            return;
+        }
+        let pct = self.live_skill_mods.phaselock_kill_heal_pct;
+        if pct.is_finite() && pct > 0.0 && self.is_locked_phaselock_target(killed_target_name) {
+            self.sweet_release_triggered = true;
+            let heal = self.host_max_health * pct;
+            self.heal_host_player(heal);
+            let player_target = [
+                self.mover.location[0] as f32,
+                self.mover.location[1] as f32,
+                self.mover.location[2] as f32 + 40.0,
+            ];
+            let orb_origin = self
+                .phaselock_play
+                .orb_position
+                .unwrap_or([player_target[0] + 120.0, player_target[1], player_target[2] + 40.0]);
+            let orb_count = usize::from(self.live_skill_mods.sweet_release_rank.max(1)).min(5);
+            self.pending_maya_vfx.push(MayaVfxEvent::SweetReleaseOrbs {
+                origin: orb_origin,
+                target: player_target,
+                orb_count,
+            });
+        }
+    }
+
+    /// Applies Fleet movement speed bonus while Maya's shield is depleted (restores `standing_params.ground_speed`
+    /// cleanly when shield recharges or on respec; stays disabled while downed/dead; **UNVERIFIED** host stand-in).
+    pub(super) fn sync_fleet_move_speed(&mut self) {
+        if self.down_constraints_active && self.down_constraints.phase != DownPhase::Alive {
+            return;
+        }
+        self.skill_runtime.set_shield_current(self.host_shield);
+        self.skill_runtime.set_maya_modifiers(self.live_skill_mods);
+        let rt_move_mult = f64::from(self.skill_runtime.live_move_speed_multiplier().clamp(0.5, 3.0));
+        let legacy_skill_mult = f64::from(self.action_skill.move_speed_multiplier().clamp(0.5, 3.0));
+        let combined_skill_mult = if self.front_end_menu.selected_class == VaultHunterClass::Siren {
+            rt_move_mult
+        } else {
+            rt_move_mult.max(legacy_skill_mult)
+        };
+        let ads_speed_mult = if self.ads_state.blend.is_finite() && self.ads_state.blend > 0.1 {
+            f64::from(ads_foot_speed_scale(self.active_weapon_sight_part()))
+        } else {
+            1.0
+        };
+        let sprint_mult = if self.sprint_active {
+            SPRINT_SPEED_MULTIPLIER
+        } else {
+            1.0
+        };
+        let target_speed = self.standing_params.ground_speed * combined_skill_mult * ads_speed_mult * sprint_mult;
+        if target_speed.is_finite() && target_speed > 0.0 {
+            self.mover.params.ground_speed = target_speed;
+        }
+    }
+
+    /// Steps BL2-style first-person sprint state (`Shift` toggle + hold, `NATIVE_PLAYER_MOVEMENT.md` sections 10-11;
+    /// **UNVERIFIED** live):
+    /// - Forward cone: `input.forward > 0.0` (`W`, `W+A`, `W+D` — dot >= `0.7071` with forward).
+    /// - Entry requires walking on ground (`Physics::Walking`), alive, no modal/fly/vehicle/fire/ADS/melee.
+    /// - Once active, continues through a jump (`Physics::Falling`) until forward input stops or a blocker occurs.
+    /// Immediately cancels any active or queued sprint state (used when entering modal overlays
+    /// such as Pause or Front-End menus that skip gameplay movement stepping).
+    pub(super) fn cancel_sprint_immediately(&mut self) {
+        self.sprint_active = false;
+        self.sprint_wanted = false;
+        self.sprint_press_latched = false;
+        self.sprint_suppressed_until_release = false;
+        self.sprint_blend = 0.0;
+    }
+
+    pub(super) fn step_sprint_state(&mut self, input: MoveInput, fire_held: bool, dt: f32) {
+        let fast_held = self.held.fast;
+        let fast_pressed = std::mem::take(&mut self.sprint_press_latched);
+        if !fast_held {
+            self.sprint_suppressed_until_release = false;
+        }
+
+        let alive = self.host_down.phase() == DownPhase::Alive
+            && !(self.down_constraints_active && self.down_constraints.phase != DownPhase::Alive);
+        let modal_open = self.front_end_menu.open
+            || self.vendors.is_open()
+            || self.inventory.is_open()
+            || self.pause_menu.open
+            || self.fast_travel_menu.open
+            || self.is_in_respawn_cinematic();
+        let blocked = !alive
+            || modal_open
+            || self.fly.is_some()
+            || self.vehicles.is_driving()
+            || self.script.is_some()
+            || fire_held
+            || self.fire
+            || self.fire_latched
+            || self.ads_held
+            || self.melee_latched
+            || self.melee_state.swing_t > 0.0;
+
+        let forward_cone = input.forward.is_finite() && input.forward > 0.0;
+
+        if blocked {
+            self.sprint_active = false;
+            self.sprint_wanted = false;
+        } else {
+            if !forward_cone {
+                self.sprint_active = false;
+                self.sprint_wanted = false;
+            } else {
+                if fast_pressed {
+                    if self.sprint_active {
+                        self.sprint_active = false;
+                        self.sprint_wanted = false;
+                        if fast_held {
+                            self.sprint_suppressed_until_release = true;
+                        }
+                    } else {
+                        self.sprint_wanted = true;
+                    }
+                }
+                if !self.sprint_active
+                    && !self.sprint_suppressed_until_release
+                    && (self.sprint_wanted || fast_held)
+                    && self.mover.physics == Physics::Walking
+                {
+                    self.sprint_active = true;
+                    self.sprint_wanted = false;
+                }
+            }
+        }
+
+        let target_blend = if self.sprint_active { 1.0 } else { 0.0 };
+        if dt.is_finite() && dt > 0.0 {
+            let alpha = (dt * SPRINT_BLEND_RATE_PER_SEC).clamp(0.0, 1.0);
+            self.sprint_blend = (self.sprint_blend + (target_blend - self.sprint_blend) * alpha).clamp(0.0, 1.0);
+        }
+        if self.sprint_blend < 1e-4 && target_blend == 0.0 {
+            self.sprint_blend = 0.0;
+        }
+    }
+
+    /// Steps host shield recharge delay/recovery, Elated/passive health regeneration, and Fleet move speed.
+    pub(super) fn step_host_shield_and_skill_regen(&mut self, dt: f32) {
+        if !(dt.is_finite() && dt > 0.0) {
+            return;
+        }
+        let standing_alive = self.host_down.phase() == DownPhase::Alive
+            && !(self.down_constraints_active && self.down_constraints.phase != DownPhase::Alive);
+        if standing_alive && self.host_max_shield > 0.0 && self.host_shield < self.host_max_shield {
+            if self.host_shield_delay_timer > 0.0 {
+                self.host_shield_delay_timer = (self.host_shield_delay_timer - dt).max(0.0);
+            } else {
+                self.host_shield = (self.host_shield + self.host_shield_recharge_rate * dt).min(self.host_max_shield);
+            }
+        }
+        let shield_skill_active = self.live_skill_mods.shield_capacity_bonus.abs() > 1e-6
+            || self.live_skill_mods.shield_recharge_delay_bonus.abs() > 1e-6
+            || self.live_skill_mods.shield_recharge_rate_bonus.abs() > 1e-6
+            || self.host_shield < self.host_max_shield
+            || !standing_alive;
+        if shield_skill_active
+            && let Some(hud) = self.last_hud.as_mut()
+        {
+            hud.shield = Some(self.host_shield);
+            hud.max_shield = Some(self.host_max_shield);
+        }
+
+        if standing_alive {
+            let regen_pct = self.live_skill_mods.passive_health_regen_pct
+                + if self.phaselock_play.is_active() {
+                    self.live_skill_mods.phaselock_health_regen_pct
+                } else {
+                    0.0
+                };
+            if regen_pct.is_finite() && regen_pct > 0.0 && self.host_health < self.host_max_health {
+                self.heal_host_player(self.host_max_health * regen_pct * dt);
+            }
+        }
+        self.sync_fleet_move_speed();
+    }
+
+    // ------------------------------------------------------------------------------------ Sanctuary slice & host down helpers
+
+    const STATUS_TOAST_DURATION_SEC: f32 = 3.5;
+
+    /// Computes audio-synced subtitle display duration (seconds): uses `(clip_dur + 0.35).clamp(1.2, 22.0)`
+    /// when a decoded Wwise clip duration is available, or reading-rate `(1.4 + len / 15.0).clamp(2.2, 12.0)`
+    /// when headless or audio is absent.
+    pub fn dialog_subtitle_duration_sec(line: &str, clip_duration_sec: Option<f32>) -> f32 {
+        crate::audio::cues::subtitle_duration_for_dialog_line(line, clip_duration_sec)
+    }
+
+    pub(super) fn set_status_toast(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        if !text.trim().is_empty() {
+            self.status_toast = Some((text, Self::STATUS_TOAST_DURATION_SEC));
+        }
+    }
+
+    /// Sets a neutral own-words host stand-in NPC dialog subtitle (`UNVERIFIED`, zero game prose; `AGENTS.md` rule 1),
+    /// immediately advancing past any fading prior line so subtitles never lag behind speech.
+    pub(super) fn set_dialog_subtitle(&mut self, speaker: impl Into<String>, line: impl Into<String>, duration_sec: f32) {
+        let line = line.into();
+        if !line.trim().is_empty() && duration_sec.is_finite() && duration_sec > 0.0 {
+            self.dialog_subtitle = Some(DialogSubtitleView::new(speaker, line, duration_sec));
+        }
+    }
+
+    /// Enqueues a headless/no-audio fallback subtitle in FIFO order bounded by
+    /// [`MAX_DIALOG_SUBTITLE_QUEUE_LEN`] (`32`), evicting the oldest queued item if full (`UNVERIFIED`).
+    pub(super) fn enqueue_dialog_subtitle(
+        &mut self,
+        speaker: impl Into<String>,
+        line: impl Into<String>,
+        duration_sec: f32,
+    ) {
+        const MAX_DIALOG_SUBTITLE_QUEUE_LEN: usize = 32;
+        let line = line.into();
+        if line.trim().is_empty() || !duration_sec.is_finite() || duration_sec <= 0.0 {
+            return;
+        }
+        if self.dialog_subtitle.is_none() {
+            self.set_dialog_subtitle(speaker, line, duration_sec);
+        } else {
+            while self.dialog_subtitle_queue.len() >= MAX_DIALOG_SUBTITLE_QUEUE_LEN {
+                self.dialog_subtitle_queue.pop_front();
+            }
+            self.dialog_subtitle_queue
+                .push_back((speaker.into(), line, duration_sec));
+        }
+    }
+
+    pub(super) fn push_audio_cue(&mut self, cue: PlayAudioCue) {
+        if self.pending_extra_audio_cues.len() < 64 {
+            self.pending_extra_audio_cues.push(cue);
+        }
+    }
+
+    pub(super) fn active_card_element_and_status(&self) -> (RangeDamageElement, f64, f32) {
+        let profile = self.gun.effective_firing_profile();
+        let slot = self.loadout.as_ref().and_then(PlayLoadout::active_slot);
+        let elem = if profile.element != DamageElement::Normal {
+            weapon_element_to_range(profile.element)
+        } else {
+            RangeDamageElement::from_card_element(slot.and_then(|s| s.card_element.as_deref()))
+        };
+        let (dps, chance) = if let Some(spec) = profile.status {
+            (spec.dps, normalize_card_status_chance(spec.base_chance as f32))
+        } else if let Some(s) = slot {
+            (
+                s.card_status_dps.map_or(0.0, f64::from),
+                s.card_status_chance.map_or(0.0, normalize_card_status_chance),
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        (elem, dps, chance)
+    }
+
+    pub(super) fn active_vfx_element(&self) -> Option<VfxElement> {
+        let profile = self.gun.effective_firing_profile();
+        if profile.element != DamageElement::Normal {
+            return Some(weapon_element_to_vfx(profile.element));
+        }
+        let slot = self.loadout.as_ref().and_then(PlayLoadout::active_slot)?;
+        let range_elem = RangeDamageElement::from_card_element(slot.card_element.as_deref());
+        Some(range_element_to_vfx(range_elem))
+    }
+
+    pub(super) fn is_sanctuary_range_target(&self, path: &str) -> bool {
+        self.sanctuary_range.combatants().iter().any(|c| c.id == path)
+    }
+
+    pub(super) fn default_range_spawn_locations(&self) -> ([f64; 3], [f64; 3]) {
+        let center = self
+            .sanctuary_mission
+            .as_ref()
+            .map_or(DEFAULT_RANGE_CENTER, SanctuaryFireMissionState::range_center);
+        let dummy_loc = center;
+        let skirmisher_loc = [center[0] + 140.0, center[1] + 120.0, center[2]];
+        (dummy_loc, skirmisher_loc)
+    }
+
+    pub(super) fn spawn_default_range_targets(&mut self) {
+        let (dummy_loc, skirmisher_loc) = self.default_range_spawn_locations();
+        self.sanctuary_range.spawn_target_dummy(dummy_loc);
+        self.sanctuary_range
+            .spawn_combatant(SanctuaryRangeCombatant::new_hostile_skirmisher(skirmisher_loc).with_shield(80.0));
+    }
+
+    pub(super) fn ensure_default_range_targets(&mut self) {
+        let (dummy_loc, skirmisher_loc) = self.default_range_spawn_locations();
+        let has_alive_dummy = self
+            .sanctuary_range
+            .combatants()
+            .iter()
+            .any(|c| c.id == RANGE_TARGET_DUMMY_ID && c.alive);
+        if !has_alive_dummy {
+            self.sanctuary_range.spawn_target_dummy(dummy_loc);
+        }
+        let has_alive_skirmisher = self
+            .sanctuary_range
+            .combatants()
+            .iter()
+            .any(|c| c.id == RANGE_SKIRMISHER_ID && c.alive);
+        if !has_alive_skirmisher {
+            self.sanctuary_range
+                .spawn_combatant(SanctuaryRangeCombatant::new_hostile_skirmisher(skirmisher_loc).with_shield(80.0));
+        }
+    }
+
+    /// Merges live `SanctuaryRangeCombatState` animated pawn snapshots into `self.last_pawn_snapshots`
+    /// without overwriting or duplicating VM pawns (lanes SL3 / WFG-INT / WF6; **UNVERIFIED** host stand-in).
+    pub(super) fn sync_sanctuary_range_snapshots(&mut self) {
+        if self.sanctuary_range.combatants().is_empty() {
+            return;
+        }
+        let range_snaps = self.sanctuary_range.to_animated_pawn_snapshots();
+        let snaps = self.last_pawn_snapshots.get_or_insert_with(Vec::new);
+        snaps.retain(|existing| !range_snaps.iter().any(|rs| rs.actor.path == existing.actor.path));
+        snaps.extend(range_snaps);
+    }
+
+    /// Synchronizes live `SanctuaryRangeCombatState` combatants directly into `target_registry` so
+    /// animated enemy snapshots (`PawnPoseState::Animated` from `to_animated_pawn_snapshots()`) always
+    /// remain hittable by projectiles while alive and non-hittable while playing death clips
+    /// (lane WFG-INT / WF6; AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    pub(super) fn sync_sanctuary_range_targets_into_registry(&mut self) {
+        if self.sanctuary_range.combatants().is_empty() {
+            return;
+        }
+        for c in self.sanctuary_range.combatants() {
+            if !c.location.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            if let Some(existing) = self
+                .target_registry
+                .targets
+                .iter_mut()
+                .find(|t| t.from_snapshot && t.name == c.id)
+            {
+                existing.location = c.location;
+                existing.present = c.alive;
+                existing.alive = c.alive;
+                if c.max_hp.is_finite() && c.max_hp > 0.0 {
+                    existing.max_hp = c.max_hp;
+                }
+                existing.hp = if c.hp.is_finite() { c.hp.max(0.0) } else { 0.0 };
+            } else if c.alive {
+                let safe_max_hp = if c.max_hp.is_finite() && c.max_hp > 0.0 {
+                    c.max_hp.max(1.0)
+                } else {
+                    1.0
+                };
+                let obj = self.target_registry.register(
+                    c.id.clone(),
+                    c.location,
+                    crate::play::world_sync::FALLBACK_ENEMY_SHAPE,
+                    safe_max_hp,
+                    TargetSurface::Flesh,
+                    true,
+                );
+                if let Some(added) = self
+                    .target_registry
+                    .targets
+                    .iter_mut()
+                    .find(|t| t.obj == obj)
+                {
+                    added.hp = if c.hp.is_finite() { c.hp.max(0.0) } else { 0.0 };
+                }
+            }
+        }
+    }
+
+    /// Spawns a rolled weapon ground pickup at `location` (uu) so Maya can `[E]` pick it up and equip it
+    /// (lane SL3; **UNVERIFIED** host stand-in).
+    pub(super) fn spawn_range_weapon_drop(&mut self, location: [f64; 3]) {
+        if !location.iter().all(|c| c.is_finite()) {
+            return;
+        }
+        let pos = [location[0] as f32, location[1] as f32, location[2] as f32];
+        if !pos.iter().all(|c| c.is_finite()) {
+            return;
+        }
+        let drop_slot = if let Some(pooled) =
+            self.loot.pick_pooled_weapon(self.loot.pickups().len() + 1)
+        {
+            pooled
+        } else if let Some(loadout) = self.loadout.as_ref()
+            && !loadout.slots.is_empty()
+        {
+            let pick = (self.loot.pickups().len() + 1) % loadout.slots.len();
+            loadout.slots[pick].clone()
+        } else {
+            let mut ws = WeaponStats::new(34.0, 0.22, Some(1.0), Some(4000.0));
+            ws.clip_size = Some(14);
+            ws.initial_clip = Some(14);
+            ws.initial_total_ammo = Some(210);
+            ws.reload_time = Some(1.5);
+            LoadoutSlot::new(
+                "Range Drop Sidearm",
+                "Dahl",
+                WeaponFamily::Pistol,
+                "Uncommon",
+                crate::loadout::DEFAULT_LOADOUT_LEVEL,
+                ws,
+                crate::loadout::GestaltParts::default(),
+            )
+        };
+        let _ = self
+            .loot
+            .spawn_pickup(pos, LootPickupKind::Weapon { slot: Box::new(drop_slot) }, None);
+    }
+
+    pub(super) fn apply_host_second_wind(&mut self, health_fraction: f32, shield_fraction: f32) {
+        let max_hp = self.host_max_health.max(1.0);
+        let max_sh = self.host_max_shield.max(0.0);
+        self.host_health = (max_hp * health_fraction).clamp(1.0, max_hp);
+        self.host_shield = (max_sh * shield_fraction).clamp(0.0, max_sh);
+        self.host_shield_delay_timer = 0.0;
+        self.host_down_health_override = true;
+        if let Some(hud) = self.last_hud.as_mut() {
+            hud.health = Some(self.host_health);
+            hud.max_health = Some(max_hp);
+            hud.shield = Some(self.host_shield);
+            hud.max_shield = Some(max_sh);
+            hud.down_phase = DownPhase::Alive;
+            hud.bleedout_remaining = 0.0;
+        }
+        self.set_status_toast("SECOND WIND!");
+    }
+
+    /// True when the VM (`GameplayWorld`) owns an active non-Alive down state while `host_down` is `Alive`.
+    pub(super) fn is_player_downed_by_vm(&self) -> bool {
+        self.gameplay.is_some()
+            && !self.host_down_owns_constraints
+            && self.down_constraints.phase != DownPhase::Alive
+    }
+
+    pub(super) fn maybe_trigger_host_second_wind(&mut self) {
+        let sw = self.host_down.notify_enemy_killed();
+        if let Some((hf, sf)) = sw.second_wind {
+            self.apply_host_second_wind(hf, sf);
+        }
+    }
+
+    pub(super) fn handle_range_kill_event(&mut self, ev: RangeKillEvent) {
+        self.mark_snapshot_dead_if_needed(&ev.path);
+        self.maybe_trigger_sweet_release_heal(&ev.path);
+        if self.action_skill.on_kill_during_skill() {
+            // Krieg's Buzz Axe Rampage restores full health on kill (UNVERIFIED host stand-in).
+            self.heal_host_player(self.host_max_health);
+        }
+        self.push_audio_cue(PlayAudioCue::EnemyDeath);
+        let kill_xp = 75u32.saturating_add(self.player_level.saturating_mul(15));
+        self.award_player_xp(kill_xp);
+        if let Some(mission) = self.sanctuary_mission.as_mut()
+            && mission.on_range_target_killed(ev.was_fire)
+        {
+            self.push_audio_cue(PlayAudioCue::MissionObjective);
+            self.set_status_toast("Objective Complete - Return to Marcus");
+        }
+        self.maybe_trigger_host_second_wind();
+        if ev.spawn_loot_drop {
+            self.spawn_range_weapon_drop(ev.location);
+        }
+    }
+
+    pub(super) fn apply_sanctuary_mission_completion(
+        &mut self,
+        reward_xp: u32,
+        reward_credits: u32,
+        reward_drop_pos: Option<[f64; 3]>,
+        status_toast: String,
+    ) {
+        self.player_money = self.player_money.saturating_add(reward_credits);
+        if reward_xp > 0 {
+            self.award_player_xp_with_popup(reward_xp, false);
+        }
+        if let Some(drop_pos) = reward_drop_pos {
+            self.spawn_range_weapon_drop(drop_pos);
+        }
+        self.push_audio_cue(PlayAudioCue::MissionComplete);
+        let completion_line = "Good shooting. Here is your payout for completing the training drill.";
+        self.set_dialog_subtitle(
+            "Marcus",
+            completion_line,
+            Self::dialog_subtitle_duration_sec(completion_line, None),
+        );
+        self.set_status_toast(status_toast);
+    }
+
+    pub(super) fn apply_sanctuary_slice_script_directives(&mut self, actions: &SegmentActions) {
+        if actions.spawn_range_targets {
+            self.spawn_default_range_targets();
+            self.sync_sanctuary_range_snapshots();
+            self.set_status_toast("Firing Range Targets Spawned");
+        }
+        if actions.spawn_encounters {
+            let pos = [
+                self.mover.location[0] as f32,
+                self.mover.location[1] as f32,
+                self.mover.location[2] as f32,
+            ];
+            let yaw_rad =
+                (f64::from(self.mover.view.yaw) * std::f64::consts::TAU / 65536.0) as f32;
+            let level = self.player_level.clamp(1, 80) as u8;
+            let count = self
+                .sanctuary_range
+                .spawn_map_encounters(&self.map_label, pos, yaw_rad, level);
+            self.outdoor_encounters_seeded = true;
+            self.sync_sanctuary_range_snapshots();
+            if count > 0 {
+                self.set_status_toast(format!("Encounters Spawned ({count})"));
+            }
+        }
+        if let Some(class) = actions.select_class {
+            self.select_vault_hunter(class);
+            self.set_status_toast(format!(
+                "{} ({} - {})",
+                class.display_name(),
+                class.class_title(),
+                class.action_skill_name()
+            ));
+        }
+        if actions.ads_on {
+            self.script_ads_override = Some(true);
+            self.ads_held = true;
+        }
+        if actions.ads_off {
+            self.script_ads_override = None;
+            self.ads_held = false;
+        }
+        if actions.mission_accept
+            && let Some(mission) = self.sanctuary_mission.as_mut()
+            && mission.stage() == SanctuaryFireMissionStage::NotStarted
+        {
+            mission.force_stage(SanctuaryFireMissionStage::GoToRange);
+            let title = mission.mission_title().to_string();
+            self.ensure_default_range_targets();
+            self.sync_sanctuary_range_snapshots();
+            self.push_audio_cue(PlayAudioCue::MissionAccept);
+            let accept_line = "Head to the firing range and test your weapon on the target.";
+            self.set_dialog_subtitle(
+                "Marcus",
+                accept_line,
+                Self::dialog_subtitle_duration_sec(accept_line, None),
+            );
+            self.set_status_toast(format!("Mission Accepted: {title}"));
+        }
+        if actions.mission_go_range
+            && let Some(mission) = self.sanctuary_mission.as_mut()
+            && matches!(
+                mission.stage(),
+                SanctuaryFireMissionStage::NotStarted | SanctuaryFireMissionStage::GoToRange
+            )
+        {
+            mission.force_stage(SanctuaryFireMissionStage::KillTargetWithFire);
+            self.ensure_default_range_targets();
+            self.sync_sanctuary_range_snapshots();
+            self.push_audio_cue(PlayAudioCue::MissionObjective);
+            let range_line = "You are at the range. Take down the target to complete the drill.";
+            self.set_dialog_subtitle(
+                "Marcus",
+                range_line,
+                Self::dialog_subtitle_duration_sec(range_line, None),
+            );
+            self.set_status_toast("Firing Range Reached - Defeat Target");
+        }
+        if actions.mission_kill_target {
+            let dummy_alive = self
+                .sanctuary_range
+                .combatants()
+                .iter()
+                .any(|c| c.id == RANGE_TARGET_DUMMY_ID && c.alive);
+            if !dummy_alive {
+                let (dummy_loc, _) = self.default_range_spawn_locations();
+                self.sanctuary_range.spawn_target_dummy(dummy_loc);
+            }
+            if let Some(ev) = self
+                .sanctuary_range
+                .apply_damage_by_path(RANGE_TARGET_DUMMY_ID, 1_000_000.0, true)
+            {
+                {
+                    let mut stats = self.stats.borrow_mut();
+                    stats.combat_hits = stats.combat_hits.saturating_add(1);
+                    stats.combat_kills = stats.combat_kills.saturating_add(1);
+                }
+                self.handle_range_kill_event(ev);
+                self.sync_sanctuary_range_snapshots();
+            }
+        }
+        if actions.mission_turn_in
+            && let Some(mission) = self.sanctuary_mission.as_mut()
+            && mission.stage() == SanctuaryFireMissionStage::ReadyToTurnIn
+        {
+            let reward_xp = mission.reward_xp();
+            let reward_credits = mission.reward_credits();
+            let title = mission.mission_title().to_string();
+            let drop_pos = Some(mission.giver_location());
+            mission.force_stage(SanctuaryFireMissionStage::Complete);
+            let toast = if reward_credits > 0 {
+                format!("Mission Complete: {title} (+{reward_xp} XP, +${reward_credits})")
+            } else {
+                format!("Mission Complete: {title} (+{reward_xp} XP)")
+            };
+            self.apply_sanctuary_mission_completion(reward_xp, reward_credits, drop_pos, toast);
+        }
+        if actions.force_down && !self.is_player_downed_by_vm() {
+            let ev = self.host_down.force_down(&mut self.host_health);
+            if ev.entered_ffyl {
+                self.host_down_health_override = true;
+                if let Some(hud) = self.last_hud.as_mut() {
+                    hud.health = Some(0.0);
+                    hud.down_phase = DownPhase::Downed;
+                }
+                self.set_status_toast("FIGHT FOR YOUR LIFE!");
+            }
+        }
+        if actions.give_up && self.host_down.phase() == DownPhase::Downed {
+            let ev = self.host_down.update_give_up(true, HOST_PLAY_GIVE_UP_HOLD_SEC);
+            if ev.bled_out {
+                self.status_toast = None;
+            }
+        }
+        if actions.face_fast_travel
+            && let Some(station) = self.fast_travel_stations.primary_fast_travel().cloned()
+        {
+            let floor_z = station
+                .exit_points
+                .first()
+                .map(|ep| f64::from(ep.location[2]))
+                .unwrap_or_else(|| f64::from(station.location[2]) + 80.0);
+            let [fwd, _, _] = rotator_axes(station.rotation);
+            let fwd_d = sqrt_f64(fwd[0] * fwd[0] + fwd[1] * fwd[1]);
+            let (out_x, out_y) = if fwd_d.is_finite() && fwd_d > 1e-4 {
+                (fwd[0] / fwd_d, fwd[1] / fwd_d)
+            } else if let Some(ep) = station.exit_points.first() {
+                let dx = f64::from(ep.location[0]) - f64::from(station.location[0]);
+                let dy = f64::from(ep.location[1]) - f64::from(station.location[1]);
+                let d = sqrt_f64(dx * dx + dy * dy);
+                if d.is_finite() && d > 1.0 {
+                    (dx / d, dy / d)
+                } else {
+                    (0.0, 1.0)
+                }
+            } else {
+                (0.0, 1.0)
+            };
+            // Stand 240 uu dead-center in front of the deployed station with a gentle +6.2 deg upward pitch
+            // so wings, 4 projector pods, console pad, top Eye lens, and floating map banner stay framed (UNVERIFIED).
+            let stand_loc = [
+                f64::from(station.location[0]) + out_x * 240.0,
+                f64::from(station.location[1]) + out_y * 240.0,
+                floor_z,
+            ];
+            self.mover.params = self.standing_params;
+            self.mover.location = stand_loc;
+            self.mover.velocity = ZERO;
+            self.mover.physics = Physics::Walking;
+            self.mover.lift_out_of_solid(&self.world);
+            let eye = self.mover.eye();
+            let target = [
+                f64::from(station.location[0]),
+                f64::from(station.location[1]),
+                eye[2] + 26.0,
+            ];
+            let dir = [
+                (target[0] - eye[0]) as f32,
+                (target[1] - eye[1]) as f32,
+                (target[2] - eye[2]) as f32,
+            ];
+            let look = frame::direction_to_rotator(dir);
+            let pitch = frame::normalize_axis(look.pitch)
+                .clamp(self.mover.params.view_pitch_min, self.mover.params.view_pitch_max);
+            self.mover.view = Rotator::new(pitch, frame::normalize_axis(look.yaw), 0);
+            self.prev_location = self.mover.location;
+            self.prev_eye = self.mover.eye();
+            self.stats.borrow_mut().end = self.mover.location;
+        }
+        if actions.face_vendor && !self.vendors.machines().is_empty() {
+            // Prefer an unobstructed Weapons / Items / Health machine whose sightline isn't occluded
+            // by a wall or overlapped by an NPC mission prompt (e.g. Marcus standing beside his shop
+            // machine). Try candidates ordered by kind so Sanctuary's open-plaza machines win cleanly.
+            let mut order: Vec<usize> = (0..self.vendors.machines().len()).collect();
+            order.sort_by_key(|&idx| match self.vendors.machines()[idx].kind {
+                ow_mission::vendors::ShopKind::Items => 0u8,
+                ow_mission::vendors::ShopKind::Health => 1,
+                ow_mission::vendors::ShopKind::Weapons => 2,
+                _ => 3,
+            });
+            let mut chosen: Option<([f64; 3], Rotator)> = None;
+            let mut fallback: Option<([f64; 3], Rotator)> = None;
+            for idx in order {
+                let machine = &self.vendors.machines()[idx];
+                let [fwd, right, _] = rotator_axes(machine.rotation);
+                let norm_xy = |v: [f64; 3]| -> Option<(f64, f64)> {
+                    let d = sqrt_f64(v[0] * v[0] + v[1] * v[1]);
+                    (d.is_finite() && d > 1e-4).then_some((v[0] / d, v[1] / d))
+                };
+                let (fx, fy) = norm_xy(fwd).unwrap_or((1.0, 0.0));
+                let (rx, ry) = norm_xy(right).unwrap_or((-fy, fx));
+                let target = [
+                    f64::from(0.5 * (machine.world_min[0] + machine.world_max[0])),
+                    f64::from(0.5 * (machine.world_min[1] + machine.world_max[1])),
+                    f64::from(0.5 * (machine.world_min[2] + machine.world_max[2])),
+                ];
+                let min_z = machine.world_min[2].min(machine.world_max[2]);
+                let floor_z = f64::from(min_z) + self.standing_params.shape.half_height() + 2.0;
+                if !target.iter().all(|v| v.is_finite()) || !floor_z.is_finite() {
+                    continue;
+                }
+                for &(ox, oy) in &[(fx, fy), (-fx, -fy), (rx, ry), (-rx, -ry)] {
+                    let stand = [target[0] + ox * 145.0, target[1] + oy * 145.0, floor_z];
+                    let mut probe = self.mover.clone();
+                    probe.params = self.standing_params;
+                    probe.location = stand;
+                    probe.velocity = ZERO;
+                    probe.physics = Physics::Walking;
+                    probe.lift_out_of_solid(&self.world);
+                    // Reject stand positions that collided/lifted far away from the floor or produced non-finite Z.
+                    let shift_z = (probe.location[2] - floor_z).abs();
+                    if !shift_z.is_finite() || shift_z > 48.0 {
+                        continue;
+                    }
+                    let eye = probe.eye();
+                    let dir = [
+                        (target[0] - eye[0]) as f32,
+                        (target[1] - eye[1]) as f32,
+                        (target[2] - eye[2]) as f32,
+                    ];
+                    let look = frame::direction_to_rotator(dir);
+                    let pitch = frame::normalize_axis(look.pitch)
+                        .clamp(probe.params.view_pitch_min, probe.params.view_pitch_max);
+                    let rot = Rotator::new(pitch, frame::normalize_axis(look.yaw), 0);
+                    let aimed_idx = self.vendors.update_aim(&self.world, eye, rot).map(|(i, _)| i);
+                    let npc_blocks = self
+                        .sanctuary_mission
+                        .as_ref()
+                        .and_then(|m| m.aim_prompt(eye, rot))
+                        .is_some();
+                    if aimed_idx == Some(idx) && !npc_blocks {
+                        chosen = Some((probe.location, rot));
+                        break;
+                    }
+                    if fallback.is_none() && aimed_idx.is_some() {
+                        fallback = Some((probe.location, rot));
+                    }
+                }
+                if chosen.is_some() {
+                    break;
+                }
+            }
+            if let Some((loc, rot)) = chosen.or(fallback) {
+                self.mover.params = self.standing_params;
+                self.mover.location = loc;
+                self.mover.velocity = ZERO;
+                self.mover.physics = Physics::Walking;
+                self.mover.view = rot;
+                self.prev_location = self.mover.location;
+                self.prev_eye = self.mover.eye();
+                self.stats.borrow_mut().end = self.mover.location;
+            }
+            // Refresh vendor aim cache to match Maya's final pose so probe iterations leave no stale aim state.
+            let _ = self.vendors.update_aim(&self.world, self.mover.eye(), self.mover.view);
+        }
+        if actions.face_pistol_cabinet {
+            let cab_pos = self
+                .cooked_ch1_anchors
+                .and_then(|a| a.pistol_cabinet)
+                .or_else(|| {
+                    self.early_campaign
+                        .as_ref()
+                        .and_then(|ec| {
+                            ec.interactables()
+                                .get_by_id(crate::early_campaign::INTERACTABLE_PISTOL_CABINET)
+                        })
+                        .map(|it| it.position_uu)
+                });
+            if let Some(cab) = cab_pos
+                && cab.iter().all(|v| v.is_finite())
+            {
+                let (fx, fy) = self
+                    .cabinet_door_slots
+                    .first()
+                    .map(|s| {
+                        let r = s.rest_affine.rows[0];
+                        let len = sqrt_f64(r[0] * r[0] + r[1] * r[1]);
+                        if len.is_finite() && len > 1e-4 {
+                            (r[0] / len, r[1] / len)
+                        } else {
+                            (1.0, 0.0)
+                        }
+                    })
+                    .unwrap_or((1.0, 0.0));
+                let target = [f64::from(cab[0]), f64::from(cab[1]), f64::from(cab[2]) + 45.0];
+                let stand = [
+                    target[0] + fx * 155.0,
+                    target[1] + fy * 155.0,
+                    f64::from(cab[2]) + self.standing_params.shape.half_height() + 4.0,
+                ];
+                if stand.iter().all(|v| v.is_finite()) {
+                    self.mover.params = self.standing_params;
+                    self.mover.location = stand;
+                    self.mover.velocity = ZERO;
+                    self.mover.physics = Physics::Walking;
+                    self.mover.lift_out_of_solid(&self.world);
+                    let eye = self.mover.eye();
+                    let dir = [
+                        (target[0] - eye[0]) as f32,
+                        (target[1] - eye[1]) as f32,
+                        (target[2] - eye[2]) as f32,
+                    ];
+                    let look = frame::direction_to_rotator(dir);
+                    let pitch = frame::normalize_axis(look.pitch).clamp(
+                        self.mover.params.view_pitch_min,
+                        self.mover.params.view_pitch_max,
+                    );
+                    self.mover.view = Rotator::new(pitch, frame::normalize_axis(look.yaw), 0);
+                    self.prev_location = self.mover.location;
+                    self.prev_eye = self.mover.eye();
+                    self.stats.borrow_mut().end = self.mover.location;
+                }
+            }
+        }
+        if actions.face_power_switch {
+            let sw_pos = self
+                .cooked_ch1_anchors
+                .and_then(|a| a.power_switch)
+                .or_else(|| {
+                    self.early_campaign
+                        .as_ref()
+                        .and_then(|ec| {
+                            ec.interactables()
+                                .get_by_id(crate::early_campaign::INTERACTABLE_CLAPTRAP_POWER_SWITCH)
+                        })
+                        .map(|it| it.position_uu)
+                });
+            if let Some(sw) = sw_pos
+                && sw.iter().all(|v| v.is_finite())
+            {
+                let target = [f64::from(sw[0]), f64::from(sw[1]), f64::from(sw[2])];
+                let mut best_stand: Option<([f64; 3], f64)> = None;
+                let ray = Shape::Cylinder {
+                    radius: 2.0,
+                    half_height: 2.0,
+                };
+                let body = Shape::Cylinder {
+                    radius: 22.0,
+                    half_height: 34.0,
+                };
+                let floor_z_probe = f64::from(sw[2]) - 18.0;
+                for step_i in 0..24 {
+                    let rad = (f64::from(step_i) * 15.0).to_radians();
+                    let dx = cos_f64(rad);
+                    let dy = sin_f64(rad);
+                    for dist in [105.0f64, 130.0f64, 85.0f64] {
+                        let cand = [
+                            target[0] + dx * dist,
+                            target[1] + dy * dist,
+                            floor_z_probe + self.standing_params.shape.half_height(),
+                        ];
+                        if !cand.iter().all(|v| v.is_finite()) {
+                            continue;
+                        }
+                        let body_tr = self.world.trace(&body, cand, target);
+                        if body_tr.start_solid || body_tr.fraction < 0.70 {
+                            continue;
+                        }
+                        let eye = [
+                            cand[0],
+                            cand[1],
+                            cand[2] - self.standing_params.shape.half_height()
+                                + f64::from(self.mover.base_eye_height()),
+                        ];
+                        // Check center + left/right frustum shoulders so no adjacent wall clips into the view.
+                        let right_x = -dy;
+                        let right_y = dx;
+                        let c_tr = self.world.trace(&ray, eye, target);
+                        let l_eye = [eye[0] - right_x * 34.0, eye[1] - right_y * 34.0, eye[2]];
+                        let r_eye = [eye[0] + right_x * 34.0, eye[1] + right_y * 34.0, eye[2]];
+                        let l_tr = self.world.trace(&ray, l_eye, target);
+                        let r_tr = self.world.trace(&ray, r_eye, target);
+                        let l_side = self.world.trace(&ray, eye, l_eye);
+                        let r_side = self.world.trace(&ray, eye, r_eye);
+                        if !c_tr.start_solid
+                            && c_tr.fraction >= 0.96
+                            && !l_tr.start_solid
+                            && l_tr.fraction >= 0.92
+                            && !r_tr.start_solid
+                            && r_tr.fraction >= 0.92
+                            && !l_side.start_solid
+                            && l_side.fraction >= 0.98
+                            && !r_side.start_solid
+                            && r_side.fraction >= 0.98
+                        {
+                            // Prefer the vantage with the deepest unobstructed clearance behind the camera.
+                            let back = [eye[0] + dx * 90.0, eye[1] + dy * 90.0, eye[2]];
+                            let back_tr = self.world.trace(&ray, eye, back);
+                            let score = back_tr.fraction * 100.0 + body_tr.fraction * 40.0
+                                - (dist - 105.0).abs() * 0.25;
+                            if best_stand.is_none_or(|(_, s)| score > s) {
+                                best_stand = Some((cand, score));
+                            }
+                        }
+                    }
+                }
+                let stand = best_stand.map(|(c, _)| c).unwrap_or([
+                    target[0] - 115.0,
+                    target[1] - 40.0,
+                    f64::from(sw[2]) + self.standing_params.shape.half_height() - 28.0,
+                ]);
+                if stand.iter().all(|v| v.is_finite()) {
+                    self.mover.params = self.standing_params;
+                    self.mover.location = stand;
+                    self.mover.velocity = ZERO;
+                    self.mover.physics = Physics::Walking;
+                    self.mover.lift_out_of_solid(&self.world);
+                    let eye = self.mover.eye();
+                    // Aim `+34 uu` above the power-switch anchor Z (`UNVERIFIED` host capture
+                    // framing offset) so the wall-mounted glowing `GenericButton` sits cleanly
+                    // near center-frame while preserving the 3-ray frustum clearance check above.
+                    let look_target_z = f64::from(sw[2]) + 34.0;
+                    let dir = [
+                        (target[0] - eye[0]) as f32,
+                        (target[1] - eye[1]) as f32,
+                        (look_target_z - eye[2]) as f32,
+                    ];
+                    let look = frame::direction_to_rotator(dir);
+                    let pitch = frame::normalize_axis(look.pitch).clamp(
+                        self.mover.params.view_pitch_min,
+                        self.mover.params.view_pitch_max,
+                    );
+                    self.mover.view = Rotator::new(pitch, frame::normalize_axis(look.yaw), 0);
+                    self.prev_location = self.mover.location;
+                    self.prev_eye = self.mover.eye();
+                    self.stats.borrow_mut().end = self.mover.location;
+                }
+            }
+        }
+        if actions.face_smashable_pile && !self.loot_containers.is_empty() {
+            let origin = self.mover.location;
+            let chosen = self
+                .loot_containers
+                .containers()
+                .iter()
+                .filter(|c| {
+                    c.is_closed()
+                        && c.mesh_hint.is_smashable()
+                        && c.pos.iter().all(|v| v.is_finite())
+                        && c.yaw_rad.is_finite()
+                })
+                .min_by(|a, b| {
+                    let dax = f64::from(a.pos[0]) - origin[0];
+                    let day = f64::from(a.pos[1]) - origin[1];
+                    let da = dax * dax + day * day;
+                    let dbx = f64::from(b.pos[0]) - origin[0];
+                    let dby = f64::from(b.pos[1]) - origin[1];
+                    let db = dbx * dbx + dby * dby;
+                    da.total_cmp(&db).then_with(|| a.id.cmp(&b.id))
+                })
+                .map(|c| (c.pos, c.yaw_rad));
+            if let Some((cpos, cyaw)) = chosen {
+                let target = [f64::from(cpos[0]), f64::from(cpos[1]), f64::from(cpos[2]) + 28.0];
+                let stand = [
+                    target[0] + cos_f64(f64::from(cyaw)) * 135.0,
+                    target[1] + sin_f64(f64::from(cyaw)) * 135.0,
+                    f64::from(cpos[2]) + self.standing_params.shape.half_height() + 8.0,
+                ];
+                if stand.iter().all(|v| v.is_finite()) {
+                    self.mover.params = self.standing_params;
+                    self.mover.location = stand;
+                    self.mover.velocity = ZERO;
+                    self.mover.physics = Physics::Walking;
+                    self.mover.lift_out_of_solid(&self.world);
+                    let eye = self.mover.eye();
+                    let dir = [
+                        (target[0] - eye[0]) as f32,
+                        (target[1] - eye[1]) as f32,
+                        (target[2] - eye[2]) as f32,
+                    ];
+                    let look = frame::direction_to_rotator(dir);
+                    let pitch = frame::normalize_axis(look.pitch).clamp(
+                        self.mover.params.view_pitch_min,
+                        self.mover.params.view_pitch_max,
+                    );
+                    self.mover.view = Rotator::new(pitch, frame::normalize_axis(look.yaw), 0);
+                    self.prev_location = self.mover.location;
+                    self.prev_eye = self.mover.eye();
+                    self.stats.borrow_mut().end = self.mover.location;
+                }
+            }
+        }
+        if actions.face_knuckle_dragger {
+            let kd_pos = self
+                .cooked_ch1_anchors
+                .and_then(|a| a.knuckle_dragger)
+                .or_else(|| {
+                    self.early_campaign
+                        .as_ref()
+                        .and_then(|ec| ec.actor_position("knuckle_dragger"))
+                });
+            if let Some(kd) = kd_pos
+                && kd.iter().all(|v| v.is_finite())
+            {
+                let snapped_kd_z = self.snap_perched_den_to_floor(kd);
+                let target = [f64::from(kd[0]), f64::from(kd[1]), f64::from(snapped_kd_z) + 80.0];
+                let stand_xy = [kd[0] - 420.0, kd[1] + 220.0, snapped_kd_z];
+                let stand_z = self.snap_perched_den_to_floor(stand_xy);
+                let stand = [
+                    f64::from(stand_xy[0]),
+                    f64::from(stand_xy[1]),
+                    f64::from(stand_z) + self.standing_params.shape.half_height() + 4.0,
+                ];
+                if stand.iter().all(|v| v.is_finite()) {
+                    self.mover.params = self.standing_params;
+                    self.mover.location = stand;
+                    self.mover.velocity = ZERO;
+                    self.mover.physics = Physics::Walking;
+                    self.mover.lift_out_of_solid(&self.world);
+                    let eye = self.mover.eye();
+                    let dir = [
+                        (target[0] - eye[0]) as f32,
+                        (target[1] - eye[1]) as f32,
+                        (target[2] - eye[2]) as f32,
+                    ];
+                    let look = frame::direction_to_rotator(dir);
+                    let pitch = frame::normalize_axis(look.pitch).clamp(
+                        self.mover.params.view_pitch_min,
+                        self.mover.params.view_pitch_max,
+                    );
+                    self.mover.view = Rotator::new(pitch, frame::normalize_axis(look.yaw), 0);
+                    self.prev_location = self.mover.location;
+                    self.prev_eye = self.mover.eye();
+                    self.stats.borrow_mut().end = self.mover.location;
+                }
+            }
+        }
+        if actions.face_loot_container && !self.loot_containers.is_empty() {
+            let origin = self.mover.location;
+            let chosen = self
+                .loot_containers
+                .containers()
+                .iter()
+                .filter(|c| {
+                    c.is_closed()
+                        && c.pos.iter().all(|v| v.is_finite())
+                        && c.yaw_rad.is_finite()
+                })
+                .min_by(|a, b| {
+                    let prio = |c: &crate::interact::LootContainer| -> u8 {
+                        match c.mesh_hint {
+                            crate::interact::LootContainerMeshHint::HyperionChest
+                            | crate::interact::LootContainerMeshHint::TreasureChest => 0,
+                            crate::interact::LootContainerMeshHint::BullymongPile => 1,
+                            _ => 2,
+                        }
+                    };
+                    let dax = f64::from(a.pos[0]) - origin[0];
+                    let day = f64::from(a.pos[1]) - origin[1];
+                    let da = dax * dax + day * day;
+                    let dbx = f64::from(b.pos[0]) - origin[0];
+                    let dby = f64::from(b.pos[1]) - origin[1];
+                    let db = dbx * dbx + dby * dby;
+                    prio(a)
+                        .cmp(&prio(b))
+                        .then_with(|| da.total_cmp(&db))
+                        .then_with(|| a.id.cmp(&b.id))
+                })
+                .map(|c| (c.pos, c.yaw_rad));
+            if let Some((cpos, cyaw)) = chosen {
+                let fx = cos_f64(f64::from(cyaw));
+                let fy = sin_f64(f64::from(cyaw));
+                let target = [f64::from(cpos[0]), f64::from(cpos[1]), f64::from(cpos[2]) + 28.0];
+                let stand = [
+                    target[0] + fx * 145.0,
+                    target[1] + fy * 145.0,
+                    f64::from(cpos[2]) + self.standing_params.shape.half_height() + 4.0,
+                ];
+                if stand.iter().all(|v| v.is_finite()) {
+                    self.mover.params = self.standing_params;
+                    self.mover.location = stand;
+                    self.mover.velocity = ZERO;
+                    self.mover.physics = Physics::Walking;
+                    self.mover.lift_out_of_solid(&self.world);
+                    let eye = self.mover.eye();
+                    let dir = [
+                        (target[0] - eye[0]) as f32,
+                        (target[1] - eye[1]) as f32,
+                        (target[2] - eye[2]) as f32,
+                    ];
+                    let look = frame::direction_to_rotator(dir);
+                    let pitch = frame::normalize_axis(look.pitch).clamp(
+                        self.mover.params.view_pitch_min,
+                        self.mover.params.view_pitch_max,
+                    );
+                    self.mover.view = Rotator::new(pitch, frame::normalize_axis(look.yaw), 0);
+                    self.prev_location = self.mover.location;
+                    self.prev_eye = self.mover.eye();
+                    self.stats.borrow_mut().end = self.mover.location;
+                }
+            }
+        }
+        if actions.fast_travel_open {
+            self.open_fast_travel_menu();
+        }
+        if actions.force_rerez {
+            if self.vendors.is_open() {
+                let _ = self.vendors.close();
+            }
+            if self.inventory.is_open() {
+                let _ = self.inventory.close();
+            }
+            self.pause_menu.open = false;
+            self.fast_travel_menu.open = false;
+            self.fast_travel_tunnel_sec = None;
+            self.fast_travel_arrival_no_fee = false;
+            let (station_loc, exit_loc, exit_rot) = self.select_active_new_u_respawn_pose(
+                [
+                    self.spawn_location[0] as f32,
+                    self.spawn_location[1] as f32,
+                    self.spawn_location[2] as f32,
+                ],
+                self.spawn_rotation,
+            );
+            self.teleport_to_rerez_exit(station_loc, exit_loc, exit_rot);
+            let rerez_dur = self.host_down.rerez_duration_sec();
+            self.host_down.force_rerez_stage();
+            let _ = self.host_down.step(rerez_dur * 0.45);
+        }
+        if actions.force_respawn_notice {
+            if self.vendors.is_open() {
+                let _ = self.vendors.close();
+            }
+            if self.inventory.is_open() {
+                let _ = self.inventory.close();
+            }
+            self.pause_menu.open = false;
+            self.fast_travel_menu.open = false;
+            self.fast_travel_tunnel_sec = None;
+            self.fast_travel_arrival_no_fee = false;
+            let (station_loc, exit_loc, exit_rot) = self.select_active_new_u_respawn_pose(
+                [
+                    self.spawn_location[0] as f32,
+                    self.spawn_location[1] as f32,
+                    self.spawn_location[2] as f32,
+                ],
+                self.spawn_rotation,
+            );
+            self.teleport_to_rerez_exit(station_loc, exit_loc, exit_rot);
+            let cash = self.player_money.max(250);
+            self.player_money = cash;
+            self.host_down.set_respawn_cash_before_fee(cash);
+            let rerez_dur = self.host_down.rerez_duration_sec();
+            self.host_down.force_rerez_stage();
+            let _ = self.host_down.step(rerez_dur + 0.05);
+        }
+        if actions.second_wind && self.host_down.phase() == DownPhase::Downed {
+            let victim_id = self
+                .sanctuary_range
+                .combatants()
+                .iter()
+                .find(|c| c.alive && c.id == RANGE_SKIRMISHER_ID)
+                .or_else(|| self.sanctuary_range.combatants().iter().find(|c| c.alive))
+                .map(|c| c.id.clone());
+            if let Some(id) = victim_id {
+                if let Some(ev) = self.sanctuary_range.apply_damage_by_path(&id, 1_000_000.0, false) {
+                    {
+                        let mut stats = self.stats.borrow_mut();
+                        stats.combat_hits = stats.combat_hits.saturating_add(1);
+                        stats.combat_kills = stats.combat_kills.saturating_add(1);
+                    }
+                    self.handle_range_kill_event(ev);
+                    self.sync_sanctuary_range_snapshots();
+                }
+            } else {
+                let sw = self.host_down.notify_enemy_killed();
+                if let Some((hf, sf)) = sw.second_wind {
+                    self.apply_host_second_wind(hf, sf);
+                }
+            }
+        }
+    }
+
+    pub(super) fn sync_host_down_constraints(&mut self) {
+        let phase = self.host_down.phase();
+        if phase != DownPhase::Alive {
+            self.down_constraints = self.host_down.constraints();
+            self.down_constraints_active = true;
+            self.host_down_owns_constraints = true;
+            self.mover.params = self.down_constraints.apply_to_movement_params(self.standing_params);
+        } else if self.host_down_owns_constraints {
+            // Host down just recovered to Alive: restore standing constraints (VM may re-apply next tick).
+            self.down_constraints = self.host_down.constraints();
+            self.host_down_owns_constraints = false;
+            self.down_constraints_active = self.gameplay.is_some();
+            self.mover.params = self.down_constraints.apply_to_movement_params(self.standing_params);
+        }
+    }
+
+    /// Triggers bounded Helios (`Fire`) and Ruin (`Slag` / `Shock` / `Corrosive`) elemental lock bursts when
+    /// `trigger_host_phaselock` locks an enemy (**UNVERIFIED** host gameplay stand-in).
+    pub(super) fn trigger_phaselock_elemental_burst(&mut self, step: u64, target_path: &str, orb_position: [f32; 3]) {
+        let helios_rank = self.live_skill_mods.helios_rank;
+        let ruin_rank = self.live_skill_mods.ruin_rank;
+        if helios_rank == 0 && ruin_rank == 0 {
+            return;
+        }
+        let Some(target) = self.target_registry.find_by_name(target_path) else {
+            return;
+        };
+        let point = [
+            f64::from(orb_position[0]),
+            f64::from(orb_position[1]),
+            f64::from(orb_position[2]),
+        ];
+        let mut discarded_impacts = Vec::new();
+        if helios_rank > 0 {
+            self.pending_elemental_bursts
+                .push((orb_position, VfxElement::Fire, 180.0));
+            self.pending_maya_vfx.push(MayaVfxEvent::HeliosFlare {
+                center: orb_position,
+                radius_uu: 180.0,
+            });
+            let rank = f64::from(helios_rank);
+            let burst = DirectHitEvent {
+                projectile_id: 0,
+                kind: ProjectileKind::LightBullet,
+                target: Some(target),
+                point,
+                normal: [0.0, 0.0, 1.0],
+                direction: [1.0, 0.0, 0.0],
+                damage: 25.0 * rank,
+                is_crit: false,
+                bone_name: None,
+                element: DamageElement::Fire,
+                status: Some(StatusEffectSpec {
+                    element: DamageElement::Fire,
+                    dps: 12.0 * rank,
+                    duration_s: default_status_duration_s(DamageElement::Fire),
+                    base_chance: 1.0,
+                }),
+                owner_pawn: None,
+            };
+            self.apply_direct_hit(step, &burst, None, &mut discarded_impacts);
+        }
+        if ruin_rank > 0 {
+            self.pending_elemental_bursts
+                .push((orb_position, VfxElement::Fire, 160.0));
+            self.pending_elemental_bursts
+                .push((orb_position, VfxElement::Shock, 190.0));
+            self.pending_elemental_bursts
+                .push((orb_position, VfxElement::Corrosive, 210.0));
+            self.pending_elemental_bursts
+                .push((orb_position, VfxElement::Slag, 230.0));
+            self.pending_maya_vfx.push(MayaVfxEvent::RuinBurst {
+                center: orb_position,
+                radius_uu: 230.0,
+            });
+            let rank = f64::from(ruin_rank);
+            if self.is_sanctuary_range_target(target_path) {
+                for (elem, dps) in [
+                    (RangeDamageElement::Slag, 0.0),
+                    (RangeDamageElement::Shock, 10.0 * rank),
+                    (RangeDamageElement::Corrosive, 10.0 * rank),
+                ] {
+                    if let Some(dmg_ev) = self.sanctuary_range.apply_elemental_damage(
+                        target_path,
+                        5.0 * rank,
+                        elem,
+                        false,
+                        dps,
+                        1.0,
+                        Some(point),
+                    ) {
+                        self.record_damaged_range_enemy(target_path, dmg_ev.killed);
+                    }
+                }
+                let tbl = self.sanctuary_range.pawn_health_table();
+                self.target_registry.sync_range_health(&tbl);
+                for ev in self.sanctuary_range.drain_kill_events() {
+                    self.handle_range_kill_event(ev);
+                }
+            } else {
+                // Apply Slag, Shock, and Corrosive status effects for non-range targets (UNVERIFIED stand-in).
+                for (elem, dps) in [
+                    (DamageElement::Slag, 0.0),
+                    (DamageElement::Shock, 10.0 * rank),
+                    (DamageElement::Corrosive, 10.0 * rank),
+                ] {
+                    let spec = StatusEffectSpec {
+                        element: elem,
+                        dps,
+                        duration_s: default_status_duration_s(elem),
+                        base_chance: 1.0,
+                    };
+                    self.status_tracker
+                        .roll_and_apply(target, spec, 1.0, 1.0, None, &mut self.loadout_rng);
+                }
+            }
+            let burst = DirectHitEvent {
+                projectile_id: 0,
+                kind: ProjectileKind::LightBullet,
+                target: Some(target),
+                point,
+                normal: [0.0, 0.0, 1.0],
+                direction: [1.0, 0.0, 0.0],
+                damage: 20.0 * rank,
+                is_crit: false,
+                bone_name: None,
+                element: DamageElement::Slag,
+                status: None,
+                owner_pawn: None,
+            };
+            self.apply_direct_hit(step, &burst, None, &mut discarded_impacts);
+        }
+    }
+
+    /// Current per-family reserve ammo pool for `family`.
+    pub fn ammo_reserve_for(&self, family: WeaponFamily) -> i32 {
+        self.ammo_reserves[family_index(family)]
+    }
+
+    /// Read-only view of Maya's live 4-slot loadout, if attached.
+    pub fn loadout(&self) -> Option<&PlayLoadout> {
+        self.loadout.as_ref()
+    }
+
+    /// Current monotonic loadout revision counter.
+    pub fn loadout_revision(&self) -> u64 {
+        self.loadout_revision
+    }
+
+    /// Explicitly sets Aim Down Sights (ADS) hold state (for headless/scripted tests without a window; lane W2B).
+    pub fn set_ads_held(&mut self, ads: bool) {
+        self.ads_held = ads;
+        self.gun.set_aiming_down_sights(ads);
+    }
+
+    /// True while Aim Down Sights (ADS) is held.
+    pub fn ads_held(&self) -> bool {
+        self.ads_held
+    }
+
+    /// Read-only view of the active held [`Gun`].
+    pub fn gun(&self) -> &Gun {
+        &self.gun
+    }
+
+    /// Read-only view of the live [`ProjectileWorld`] simulation.
+    pub fn projectile_world(&self) -> &ProjectileWorld {
+        &self.projectile_world
+    }
+
+    /// Read-only view of the dedicated enemy ballistic [`ProjectileWorld`] (e.g. Bullymong thrown
+    /// ice/rock boulders; **UNVERIFIED** host simulation).
+    pub fn enemy_projectile_world(&self) -> &ProjectileWorld {
+        &self.enemy_projectile_world
+    }
+
+    /// Read-only view of the live elemental [`TargetStatusTracker`].
+    pub fn status_tracker(&self) -> &TargetStatusTracker {
+        &self.status_tracker
+    }
+
+    /// Registers a targetable host enemy/dummy in [`PlayWorld`]'s projectile target registry and returns its
+    /// deterministic [`ObjRef`] handle (host stand-in for testing & non-VM combat targets, **UNVERIFIED**).
+    pub fn register_projectile_target(
+        &mut self,
+        name: impl Into<String>,
+        location: V3,
+        shape: Shape,
+        max_hp: f64,
+        surface: TargetSurface,
+    ) -> ObjRef {
+        self.target_registry
+            .register(name, location, shape, max_hp, surface, false)
+    }
+
+    /// Current HP of a registered projectile combat target, if present.
+    pub fn target_health(&self, target: ObjRef) -> Option<f64> {
+        self.target_registry.target_health(target)
+    }
+
+    /// Bounded log of projectile direct, splash, and elemental DOT damage events recorded during this run.
+    pub fn projectile_damage_log(&self) -> &[ProjectileDamageEvent] {
+        &self.projectile_damage_log
+    }
+
+    /// Active projectile render samples from the latest simulation frame.
+    pub fn last_projectile_samples(&self) -> &[ProjectileRenderSample] {
+        &self.last_projectile_samples
+    }
+
+    /// Explosion VFX events emitted during the latest simulation frame.
+    pub fn last_projectile_explosions(&self) -> &[ExplosionVfxEvent] {
+        &self.last_projectile_explosions
+    }
+
+    /// Connects an [`ActionBridge`] populated by [`InputCollector::take`] so interactive `E`/`R`/`F` presses reach
+    /// [`PlayWorld::step`] alongside [`HostCommand::PlayActions`].
+    pub fn with_action_bridge(mut self, bridge: ActionBridge) -> PlayWorld {
+        if let Some(prev) = self.action_bridge.as_ref()
+            && wave5_bridge_key(prev) != wave5_bridge_key(&bridge)
+        {
+            remove_wave5_bridge_channel(prev);
+        }
+        bridge.set_user_options(&self.user_options);
+        if self.user_options_fov_override {
+            let _ = publish_wave5_user_options(&bridge, self.user_options);
+        }
+        clear_kismet_presentation(&bridge);
+        self.kismet_bridge_needs_clear = true;
+        self.action_bridge = Some(bridge);
+        self
+    }
+
+    /// Replaces the script with an extended [`PlayScript`] (preserving `walk` segments plus per-segment
+    /// `interact`, `reload`, and `phaselock` actions).
+    pub fn with_play_script(mut self, play_script: PlayScript) -> PlayWorld {
+        self.script = Some(ScriptCursor::new(play_script.segments, step_seconds()));
+        self.script_actions = play_script.actions;
+        self.segment_action_fired = None;
+        self
+    }
+
+    /// The same play run on a loaded world (lane H-WORLD): `world` is ticked once per step, after the mover, and
+    /// `pawns` (the world as loaded) go out in the snapshots until the first tick.
+    pub fn with_world(mut self, world: Box<dyn WorldTick>, pawns: Vec<crate::world::PawnActor>) -> PlayWorld {
+        self.loaded = Some(world);
+        let last = WorldFrame { pawns, ..WorldFrame::default() };
+        self.stats.borrow_mut().world = Some(WorldStats { last, ..WorldStats::default() });
+        self
+    }
+
+    /// Attaches a full Wave-2 [`GameplayStep`] driver (lane H-PLAY-SYNC, `ParityMode::Off` only):
+    /// syncs H4 `Mover` <-> world player pawn, gates inputs/movement/view through `DownConstraints`,
+    /// and drives AI, weapon combat, interact/Phaselock, down-state/respawn, pawn snapshots, and headless UI.
+    pub fn with_gameplay_world(mut self, gameplay: Box<dyn GameplayStep>) -> PlayWorld {
+        self.attach_gameplay_world(gameplay);
+        self
+    }
+
+    /// Attaches a non-blocking background `GameplayWorldLink` receiver (Wave 6 W6-9 instant-launch):
+    /// Frame 1 presents immediately while `ParityMode::Off` world bring-up finishes off-thread and
+    /// attaches automatically on the first `step()` tick after completion (`UNVERIFIED`).
+    pub fn with_pending_gameplay_world(
+        mut self,
+        rx: std::sync::mpsc::Receiver<
+            Result<(world_sync::GameplayWorldLink, crate::world::LoadSummary), String>,
+        >,
+    ) -> PlayWorld {
+        self.pending_gameplay_world = Some(rx);
+        self
+    }
+
+    pub(super) fn attach_gameplay_world(&mut self, gameplay: Box<dyn GameplayStep>) {
+        let initial_frame = gameplay.initial_frame();
+        let initial_pawns = gameplay.initial_pawn_snapshots();
+        let initial_constraints = gameplay.initial_down_constraints();
+        let mut initial_hud = gameplay.initial_hud();
+        self.apply_campaign_vitals_to_hud(&mut initial_hud);
+        let initial_ui = gameplay.initial_ui();
+        let initial_kismet_active = gameplay.initial_kismet_active();
+        self.down_constraints = initial_constraints;
+        self.down_constraints_active = true;
+        self.last_pawn_snapshots = Some(initial_pawns);
+        self.last_hud = Some(initial_hud.clone());
+        self.last_ui = initial_ui.clone();
+        self.live_kismet_camera_fade = None;
+        self.live_matinee_presentation = crate::world::matinee::MatineePresentationFrame::default();
+        self.live_matinee_director_camera = None;
+        self.kismet_live_telemetry = KismetLiveTelemetry::default();
+        self.kismet_dialog_dedup_set.clear();
+        self.kismet_dialog_dedup_ring.clear();
+        self.kismet_dispatched_event_names.clear();
+        self.kismet_dispatched_event_names_ring.clear();
+        self.kismet_dispatched_short_ids.clear();
+        self.kismet_dispatched_short_ids_ring.clear();
+        self.recent_kismet_ai_cmds.clear();
+        self.recent_kismet_mission_cmds.clear();
+        self.late_attached_kismet_opening_vo_suppressed = self
+            .early_campaign
+            .as_ref()
+            .is_some_and(EarlyCampaignController::has_passed_opening_late_attach_grace);
+        self.set_kismet_live_authority_internal(initial_kismet_active);
+        self.kismet_bridge_needs_clear = true;
+        if let Some(bridge) = self.action_bridge.as_ref() {
+            clear_kismet_presentation(bridge);
+            if self.live_planted_shovel_visible {
+                publish_kismet_presentation(
+                    bridge,
+                    KismetPresentationBridgeUpdate {
+                        visibility_overrides: vec![(
+                            "TheWorld.PersistentLevel.InterpActor_30".to_string(),
+                            true,
+                        )],
+                        ..KismetPresentationBridgeUpdate::default()
+                    },
+                );
+            }
+        }
+        {
+            let mut stats = self.stats.borrow_mut();
+            stats.world = Some(WorldStats { last: initial_frame, ..WorldStats::default() });
+            stats.hud = Some(initial_hud);
+            stats.ui = initial_ui;
+        }
+        self.gameplay = Some(gameplay);
+    }
+
+    /// Returns `true` while a live non-halted VM `KismetRuntime` holds authority over map opening
+    /// dialogs, fades, Matinee presentation, and Kismet commands (`Phase 4A`; **UNVERIFIED**).
+    pub fn kismet_live_authority(&self) -> bool {
+        self.kismet_live_authority
+    }
+
+    /// Borrows the bounded live VM-native Kismet + Matinee telemetry snapshot (`Phase 4A`; **UNVERIFIED**).
+    pub fn kismet_live_telemetry(&self) -> &KismetLiveTelemetry {
+        &self.kismet_live_telemetry
+    }
+
+    /// Borrows the active sanitized live `SeqAct_CameraFade` state, if any (`Phase 4A`; **UNVERIFIED**).
+    pub fn live_kismet_camera_fade(&self) -> Option<&ow_mission::kismet::KismetCameraFadeState> {
+        self.live_kismet_camera_fade.as_ref()
+    }
+
+    /// Borrows the latest sanitized live `MatineePresentationFrame` (`Phase 4A`; **UNVERIFIED**).
+    pub fn live_matinee_presentation(&self) -> &crate::world::matinee::MatineePresentationFrame {
+        &self.live_matinee_presentation
+    }
+
+    /// Borrows the bounded FIFO log of recent live `KismetAiCommand`s (`Phase 4A`; **UNVERIFIED**).
+    pub fn recent_kismet_ai_cmds(
+        &self,
+    ) -> &std::collections::VecDeque<ow_mission::kismet::KismetAiCommand> {
+        &self.recent_kismet_ai_cmds
+    }
+
+    /// Borrows the bounded FIFO log of recent live `KismetMissionCommand`s (`Phase 4A`; **UNVERIFIED**).
+    pub fn recent_kismet_mission_cmds(
+        &self,
+    ) -> &std::collections::VecDeque<ow_mission::kismet::KismetMissionCommand> {
+        &self.recent_kismet_mission_cmds
+    }
+
+    /// Drains all buffered dynamic actor visibility overrides (`(actor_path, visible)`) queued by
+    /// live Kismet `SeqAct_ToggleHidden` / Matinee `InterpTrackVisibility` (Wave A2-1; **UNVERIFIED**).
+    pub fn take_pending_visibility_overrides(&mut self) -> Vec<(String, bool)> {
+        self.pending_visibility_overrides.drain(..).collect()
+    }
+
+    /// Read-only view of queued dynamic actor visibility overrides awaiting drain (Wave A2-1; **UNVERIFIED**).
+    pub fn pending_visibility_overrides(&self) -> &std::collections::VecDeque<(String, bool)> {
+        &self.pending_visibility_overrides
+    }
+
+    /// Authoritative live Kismet `ShovelSwitch` value (`1` = held in hand, `0` = planted/hidden),
+    /// if received from `Behavior_ChangeInstanceDataSwitch` (Wave A2-1; **UNVERIFIED**).
+    pub fn live_claptrap_shovel_switch(&self) -> Option<i32> {
+        self.live_claptrap_shovel_switch
+    }
+
+    /// True once live Kismet unhid the planted snow shovel `InterpActor_30` (Wave A2-1; **UNVERIFIED**).
+    pub fn live_planted_shovel_visible(&self) -> bool {
+        self.live_planted_shovel_visible
+    }
+
+    /// Active cinematic mode toggled by `Engine.SeqAct_ToggleCinematicMode` (Wave A2-1; **UNVERIFIED**).
+    pub fn live_kismet_cinematic_mode(&self) -> Option<bool> {
+        self.live_kismet_cinematic_mode
+    }
+
+    /// Active player input lock toggled by `Engine.SeqAct_ToggleInput` (Wave A2-1; **UNVERIFIED**).
+    pub fn live_kismet_input_locked(&self) -> Option<bool> {
+        self.live_kismet_input_locked
+    }
+
+    /// Borrows the bounded FIFO log of recent live `KismetSwitchCommand`s (Wave A2-1; **UNVERIFIED**).
+    pub fn recent_kismet_switch_cmds(
+        &self,
+    ) -> &std::collections::VecDeque<crate::world::kismet_runtime::KismetSwitchCommand> {
+        &self.recent_kismet_switch_cmds
+    }
+
+    /// Borrows the bounded FIFO log of recent live `KismetAttachmentCommand`s (Wave A2-1; **UNVERIFIED**).
+    pub fn recent_kismet_attachment_cmds(
+        &self,
+    ) -> &std::collections::VecDeque<crate::world::kismet_runtime::KismetAttachmentCommand> {
+        &self.recent_kismet_attachment_cmds
+    }
+
+    /// Clears buffered dynamic actor visibility overrides, `ShovelSwitch` lockstep state, and
+    /// Kismet cinematic/input flags on map reload or reset (Wave A2-1; **UNVERIFIED**).
+    pub fn reset_kismet_dynamic_actor_state(&mut self) {
+        self.pending_visibility_overrides.clear();
+        self.recent_kismet_switch_cmds.clear();
+        self.recent_kismet_attachment_cmds.clear();
+        self.live_claptrap_shovel_switch = None;
+        self.live_planted_shovel_visible = false;
+        self.live_kismet_cinematic_mode = None;
+        self.live_kismet_input_locked = None;
+        if let Some(bridge) = self.action_bridge.as_ref() {
+            queue_bridge_map_audio_stop(bridge);
+            publish_kismet_presentation(
+                bridge,
+                KismetPresentationBridgeUpdate {
+                    reset_actor_visibility: true,
+                    ..KismetPresentationBridgeUpdate::default()
+                },
+            );
+        }
+    }
+
+    pub(super) fn push_pending_visibility_override(&mut self, actor_path: String, visible: bool) {
+        if actor_path.trim().is_empty() {
+            return;
+        }
+        if self.pending_visibility_overrides.len() >= MAX_PENDING_VISIBILITY_OVERRIDES {
+            self.pending_visibility_overrides.pop_front();
+        }
+        self.pending_visibility_overrides.push_back((actor_path, visible));
+    }
+
+    /// Lockstep animation-clock shovel handoff on `Glacial_P` (`UNVERIFIED`):
+    /// at `Act1SnowWake.elapsed_sec >= OPENING_ACT1_SHOVEL_DETACH_SEC` (`22.75 s`) or upon
+    /// entering `Act2WelcomeEcho` / `Complete`, immediately unhide planted snow shovel
+    /// `InterpActor_30` and detach Claptrap's held hand shovel (`ShovelSwitch = 0`) even if
+    /// async `ow-world-bringup` is still loading, attached late, or halted.
+    pub(super) fn sync_glacial_shovel_lockstep(&mut self) {
+        if !crate::ai::is_glacial_story_map(&self.map_label) || self.live_planted_shovel_visible {
+            return;
+        }
+        if !self
+            .early_campaign
+            .as_ref()
+            .is_some_and(EarlyCampaignController::has_passed_glacial_shovel_detach)
+        {
+            return;
+        }
+        let planted_path = "TheWorld.PersistentLevel.InterpActor_30".to_string();
+        self.live_planted_shovel_visible = true;
+        self.live_claptrap_shovel_switch = Some(0);
+        self.push_pending_visibility_override(planted_path.clone(), true);
+        if let Some(bridge) = self.action_bridge.as_ref() {
+            publish_kismet_presentation(
+                bridge,
+                KismetPresentationBridgeUpdate {
+                    visibility_overrides: vec![(planted_path, true)],
+                    ..KismetPresentationBridgeUpdate::default()
+                },
+            );
+        }
+    }
+
+    pub(super) fn set_kismet_live_authority_internal(&mut self, active: bool) {
+        self.kismet_live_authority = active;
+        self.kismet_live_telemetry.authority_active = active;
+        if let Some(ec) = self.early_campaign.as_mut() {
+            ec.set_kismet_live_authority(active);
+        }
+        self.campaign_missions.set_kismet_live_authority(active);
+    }
+
+    /// Consumes ALL 7 live VM-native Kismet + Matinee output channels plus diagnostics returned on
+    /// [`GameplayStepReply`] (`Phase 4A`; **UNVERIFIED** in game):
+    /// 1. `kismet_dialogs` -> deduplicated 1:1 `VoiceOverBus` (`ak_event_id`) + bounded subtitle queue
+    /// 2. `kismet_camera_fade` -> finite-clamped fullscreen camera fade overlay (`PlayWorld` + `PlayDrawer`)
+    /// 3. `matinee_presentation` -> finite-guarded director camera, fade, slomo, color scale, anim controls, AkEvents, material scalars
+    /// 4. `kismet_population_cmds` -> `WorldEncounterDirector` (`Enable`/`Disable`/`Spawn`/`ResetCount`)
+    /// 5. `kismet_door_cmds` -> `DoorsState` (`Open`/`Close`/`Toggle`/`Lock`/`Unlock`) + audio cues
+    /// 6. `kismet_ai_cmds` -> bounded runtime log + telemetry
+    /// 7. `kismet_mission_cmds` -> bounded runtime log + telemetry
+    pub(super) fn consume_live_kismet_reply(
+        &mut self,
+        reply: &world_sync::GameplayStepReply,
+        frame_story_dialogs: &mut Vec<DialogLineRequest>,
+        frame_door_audio_cues: &mut Vec<DoorAudioCue>,
+    ) {
+        let diag = &reply.kismet_diagnostics;
+        self.kismet_live_telemetry.last_diagnostics = diag.clone();
+
+        if reply.world_frame.halted.is_some() {
+            let preserve_planted_shovel = self
+                .early_campaign
+                .as_ref()
+                .is_some_and(EarlyCampaignController::has_passed_glacial_shovel_detach);
+            self.set_kismet_live_authority_internal(false);
+            self.live_kismet_camera_fade = None;
+            self.live_matinee_director_camera = None;
+            self.live_matinee_presentation =
+                crate::world::matinee::MatineePresentationFrame::default();
+            self.pending_visibility_overrides.clear();
+            if preserve_planted_shovel {
+                self.live_claptrap_shovel_switch = Some(0);
+                self.live_planted_shovel_visible = true;
+            } else {
+                self.live_claptrap_shovel_switch = None;
+                self.live_planted_shovel_visible = false;
+            }
+            self.live_kismet_cinematic_mode = None;
+            self.live_kismet_input_locked = None;
+            if let Some(bridge) = self.action_bridge.as_ref() {
+                clear_kismet_presentation(bridge);
+                if preserve_planted_shovel {
+                    publish_kismet_presentation(
+                        bridge,
+                        KismetPresentationBridgeUpdate {
+                            visibility_overrides: vec![(
+                                "TheWorld.PersistentLevel.InterpActor_30".to_string(),
+                                true,
+                            )],
+                            ..KismetPresentationBridgeUpdate::default()
+                        },
+                    );
+                }
+                self.kismet_bridge_needs_clear = false;
+            }
+            return;
+        } else {
+            let reply_has_live_kismet = diag.sequences_indexed > 0
+                || diag.ops_indexed > 0
+                || diag.impulses_executed > 0
+                || !reply.kismet_dialogs.is_empty()
+                || reply.kismet_camera_fade.is_some()
+                || !reply.kismet_population_cmds.is_empty()
+                || !reply.kismet_door_cmds.is_empty()
+                || !reply.kismet_ai_cmds.is_empty()
+                || !reply.kismet_mission_cmds.is_empty()
+                || !reply.visibility_overrides.is_empty()
+                || !reply.switch_commands.is_empty()
+                || !reply.attachment_commands.is_empty()
+                || reply.cinematic_mode.is_some()
+                || reply.input_locked.is_some()
+                || reply.matinee_presentation.director_camera.is_some()
+                || reply.matinee_presentation.fade_alpha.is_some()
+                || reply.matinee_presentation.slomo_scale.is_some()
+                || reply.matinee_presentation.color_scale.is_some()
+                || !reply.matinee_presentation.anim_controls.is_empty()
+                || !reply.matinee_presentation.ak_events.is_empty()
+                || !reply.matinee_presentation.material_scalars.is_empty();
+            if reply_has_live_kismet {
+                self.set_kismet_live_authority_internal(true);
+                self.kismet_live_telemetry.ticks_with_live_kismet = self
+                    .kismet_live_telemetry
+                    .ticks_with_live_kismet
+                    .saturating_add(1);
+            }
+        }
+
+        // 1. Live cooked `KismetDialogCommand`s -> 1:1 `VoiceOverBus` (`ak_event_id`) + bounded subtitle queue.
+        for cmd in &reply.kismet_dialogs {
+            self.kismet_live_telemetry.dialogs_received = self
+                .kismet_live_telemetry
+                .dialogs_received
+                .saturating_add(1);
+            let event_trimmed = cmd.event_name.trim();
+            if cmd.ak_event_id.is_none() && event_trimmed.is_empty() {
+                continue;
+            }
+            // When async `ow-world-bringup` attached late (`T_attach > 0.5 s` into Act 1),
+            // suppress shifted-late Kismet Act 1 intro dialogs (`01a` / `02` / `04`) BEFORE
+            // recording them in `kismet_dispatched_*` or `early_campaign` so
+            // `EarlyCampaignController`'s synced opening clock still plays any unplayed lines
+            // cleanly on beat (`UNVERIFIED`).
+            if self.late_attached_kismet_opening_vo_suppressed
+                && self.early_campaign.as_ref().is_some_and(|ec| {
+                    ec.is_act1_intro_dialog_event(
+                        cmd.ak_event_id,
+                        (!event_trimmed.is_empty()).then_some(event_trimmed),
+                    )
+                })
+            {
+                self.kismet_live_telemetry.dialogs_deduplicated = self
+                    .kismet_live_telemetry
+                    .dialogs_deduplicated
+                    .saturating_add(1);
+                continue;
+            }
+            let source_key = cmd
+                .tag_path
+                .as_deref()
+                .or(cmd.group_path.as_deref())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            let event_lower = event_trimmed.to_ascii_lowercase();
+            let dedup_key = KismetDialogDedupKey {
+                source_key,
+                event_name: event_lower.clone(),
+                ak_event_id: cmd.ak_event_id,
+            };
+            let dup_exact = self.kismet_dialog_dedup_set.contains(&dedup_key);
+            let dup_short_id = cmd
+                .ak_event_id
+                .is_some_and(|sid| self.kismet_dispatched_short_ids.contains(&sid));
+            if dup_exact || dup_short_id {
+                self.kismet_live_telemetry.dialogs_deduplicated = self
+                    .kismet_live_telemetry
+                    .dialogs_deduplicated
+                    .saturating_add(1);
+                continue;
+            }
+            if self.kismet_dialog_dedup_ring.len() >= MAX_KISMET_DIALOG_DEDUP
+                && let Some(evicted) = self.kismet_dialog_dedup_ring.pop_front()
+            {
+                self.kismet_dialog_dedup_set.remove(&evicted);
+            }
+            self.kismet_dialog_dedup_set.insert(dedup_key.clone());
+            self.kismet_dialog_dedup_ring.push_back(dedup_key);
+            if !event_lower.is_empty() && !self.kismet_dispatched_event_names.contains(&event_lower) {
+                if self.kismet_dispatched_event_names_ring.len() >= MAX_KISMET_DIALOG_DEDUP
+                    && let Some(evicted) = self.kismet_dispatched_event_names_ring.pop_front()
+                {
+                    self.kismet_dispatched_event_names.remove(&evicted);
+                }
+                self.kismet_dispatched_event_names.insert(event_lower.clone());
+                self.kismet_dispatched_event_names_ring.push_back(event_lower);
+            }
+            if let Some(sid) = cmd.ak_event_id
+                && !self.kismet_dispatched_short_ids.contains(&sid)
+            {
+                if self.kismet_dispatched_short_ids_ring.len() >= MAX_KISMET_DIALOG_DEDUP
+                    && let Some(evicted) = self.kismet_dispatched_short_ids_ring.pop_front()
+                {
+                    self.kismet_dispatched_short_ids.remove(&evicted);
+                }
+                self.kismet_dispatched_short_ids.insert(sid);
+                self.kismet_dispatched_short_ids_ring.push_back(sid);
+            }
+            // Wire bidirectional per-event VO dedup into `early_campaign` so live Kismet dialog
+            // and fallback opening VO never silence unrelated lines or double-play fired lines.
+            if let Some(ec) = self.early_campaign.as_mut() {
+                let newly_fired = ec.mark_live_kismet_vo_pair(
+                    cmd.ak_event_id,
+                    (!event_trimmed.is_empty()).then_some(event_trimmed),
+                );
+                if !newly_fired {
+                    self.kismet_live_telemetry.dialogs_deduplicated = self
+                        .kismet_live_telemetry
+                        .dialogs_deduplicated
+                        .saturating_add(1);
+                    continue;
+                }
+            }
+
+            let speaker = resolve_kismet_dialog_speaker(cmd);
+            let subtitle = if !event_trimmed.is_empty() {
+                self.text_catalog
+                    .as_ref()
+                    .and_then(|cat| cat.subtitle_for_event(event_trimmed))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("")
+                    .to_string()
+            } else {
+                String::new()
+            };
+            let delay_dur = if cmd.output_delay_sec.is_finite() && cmd.output_delay_sec > 0.0 {
+                cmd.output_delay_sec.clamp(0.5, 22.0)
+            } else {
+                0.0
+            };
+            let duration_sec = if !subtitle.is_empty() {
+                Self::dialog_subtitle_duration_sec(&subtitle, None)
+                    .max(delay_dur)
+                    .clamp(1.2, 22.0)
+            } else if delay_dur > 0.0 {
+                delay_dur.clamp(1.2, 22.0)
+            } else {
+                2.5
+            };
+
+            let line_id = self.next_kismet_dialog_line_id;
+            self.next_kismet_dialog_line_id = self.next_kismet_dialog_line_id.saturating_add(1);
+            let req = DialogLineRequest {
+                line_id,
+                speaker: speaker.clone(),
+                subtitle_text: subtitle.clone(),
+                portrait_hint: (!speaker.is_empty()).then(|| speaker.clone()),
+                wem_source_id: None,
+                ak_event_id: cmd.ak_event_id,
+                event_name: (!event_trimmed.is_empty()).then(|| event_trimmed.to_string()),
+                is_echo: cmd.is_echo,
+                priority: 96,
+                fallback_duration_sec: duration_sec,
+            };
+            frame_story_dialogs.push(req);
+            if !subtitle.is_empty() {
+                self.enqueue_dialog_subtitle(&speaker, &subtitle, duration_sec);
+            }
+            self.kismet_live_telemetry.dialogs_dispatched = self
+                .kismet_live_telemetry
+                .dialogs_dispatched
+                .saturating_add(1);
+            if cmd.ak_event_id.is_some() {
+                self.kismet_live_telemetry.dialogs_with_short_id = self
+                    .kismet_live_telemetry
+                    .dialogs_with_short_id
+                    .saturating_add(1);
+            }
+        }
+
+        // 2. Live `KismetCameraFadeState` -> sanitized finite `[0.0, 1.0]` overlay state.
+        self.live_kismet_camera_fade = reply
+            .kismet_camera_fade
+            .as_ref()
+            .map(sanitize_kismet_camera_fade);
+        if self
+            .live_kismet_camera_fade
+            .as_ref()
+            .is_some_and(|f| f.alpha > 0.001)
+        {
+            self.kismet_live_telemetry.camera_fade_frames = self
+                .kismet_live_telemetry
+                .camera_fade_frames
+                .saturating_add(1);
+        }
+
+        // 3. Live `MatineePresentationFrame` -> director camera, fade, slomo, color scale, anim controls, AkEvents, scalars.
+        let clean_matinee = sanitize_matinee_presentation(&reply.matinee_presentation);
+        if clean_matinee.director_camera.is_some() {
+            self.kismet_live_telemetry.matinee_director_frames = self
+                .kismet_live_telemetry
+                .matinee_director_frames
+                .saturating_add(1);
+        }
+        if !clean_matinee.anim_controls.is_empty() {
+            self.kismet_live_telemetry.matinee_anim_controls_received = self
+                .kismet_live_telemetry
+                .matinee_anim_controls_received
+                .saturating_add(clean_matinee.anim_controls.len() as u64);
+        }
+        if !clean_matinee.material_scalars.is_empty() {
+            self.kismet_live_telemetry.matinee_material_scalars_received = self
+                .kismet_live_telemetry
+                .matinee_material_scalars_received
+                .saturating_add(clean_matinee.material_scalars.len() as u64);
+        }
+        let mut matinee_ak_names = Vec::new();
+        for ev in &clean_matinee.ak_events {
+            let trimmed = ev.event_name.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if crate::audio::is_vo_event_name(trimmed) {
+                let lower = trimmed.to_ascii_lowercase();
+                let alt_lower = lower
+                    .strip_prefix("ak_")
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("ak_{lower}"));
+                let already_dispatched = self.kismet_dispatched_event_names.contains(&lower)
+                    || self.kismet_dispatched_event_names.contains(&alt_lower);
+                let newly_marked = self
+                    .early_campaign
+                    .as_mut()
+                    .map_or(true, |ec| ec.mark_live_kismet_vo_fired(trimmed));
+                if already_dispatched || !newly_marked {
+                    self.kismet_live_telemetry.dialogs_deduplicated = self
+                        .kismet_live_telemetry
+                        .dialogs_deduplicated
+                        .saturating_add(1);
+                    continue;
+                }
+                if !self.kismet_dispatched_event_names.contains(&lower) {
+                    if self.kismet_dispatched_event_names_ring.len() >= MAX_KISMET_DIALOG_DEDUP
+                        && let Some(evicted) = self.kismet_dispatched_event_names_ring.pop_front()
+                    {
+                        self.kismet_dispatched_event_names.remove(&evicted);
+                    }
+                    self.kismet_dispatched_event_names.insert(lower.clone());
+                    self.kismet_dispatched_event_names_ring.push_back(lower.clone());
+                }
+                let is_echo = lower.contains("_echo");
+                let speaker = resolve_dialog_speaker_from_event_name(trimmed, is_echo);
+                let subtitle = self
+                    .text_catalog
+                    .as_ref()
+                    .and_then(|cat| cat.subtitle_for_event(trimmed))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("")
+                    .to_string();
+                let duration_sec = if !subtitle.is_empty() {
+                    Self::dialog_subtitle_duration_sec(&subtitle, None).clamp(1.2, 22.0)
+                } else {
+                    crate::audio::DEFAULT_DIALOG_FALLBACK_SEC
+                };
+                let line_id = self.next_kismet_dialog_line_id;
+                self.next_kismet_dialog_line_id = self.next_kismet_dialog_line_id.saturating_add(1);
+                frame_story_dialogs.push(DialogLineRequest {
+                    line_id,
+                    speaker: speaker.clone(),
+                    subtitle_text: subtitle.clone(),
+                    portrait_hint: (!speaker.is_empty()).then(|| speaker.clone()),
+                    wem_source_id: None,
+                    ak_event_id: None,
+                    event_name: Some(trimmed.to_string()),
+                    is_echo,
+                    priority: 96,
+                    fallback_duration_sec: duration_sec,
+                });
+                if !subtitle.is_empty() {
+                    self.enqueue_dialog_subtitle(&speaker, &subtitle, duration_sec);
+                }
+                self.kismet_live_telemetry.dialogs_dispatched = self
+                    .kismet_live_telemetry
+                    .dialogs_dispatched
+                    .saturating_add(1);
+                continue;
+            }
+            self.kismet_live_telemetry.matinee_ak_events_dispatched = self
+                .kismet_live_telemetry
+                .matinee_ak_events_dispatched
+                .saturating_add(1);
+            let cooked_eye_rip_auth = self
+                .early_campaign
+                .as_ref()
+                .is_some_and(EarlyCampaignController::has_cooked_eye_rip_audio_authority)
+                || self.cooked_eye_rip_matinee.as_ref().is_some_and(|m| {
+                    !m.bullymong.ak_events.is_empty() || !m.claptrap.ak_events.is_empty()
+                });
+            if !cooked_eye_rip_auth
+                && let Some(cue) = crate::audio::cues::eye_rip_cue_for_token(trimmed)
+                && !self.pending_extra_audio_cues.contains(&cue)
+            {
+                self.push_audio_cue(cue);
+            }
+            if matinee_ak_names.len() < MAX_KISMET_MATINEE_ITEMS {
+                matinee_ak_names.push(ev.event_name.clone());
+            }
+        }
+        // 3b. Live dynamic actor visibility overrides (`SeqAct_ToggleHidden` / `InterpTrackVisibility`),
+        //     `Behavior_ChangeInstanceDataSwitch` (`ShovelSwitch`), `SeqAct_AttachToActor`, and
+        //     cinematic/input lock states (Wave A2-1; **UNVERIFIED**).
+        let past_glacial_shovel_detach = self
+            .early_campaign
+            .as_ref()
+            .is_some_and(EarlyCampaignController::has_passed_glacial_shovel_detach);
+        let mut bridged_visibility_overrides: Vec<(String, bool)> = Vec::new();
+        let mut interp_actor_30_unhidden_this_tick = false;
+        let mut interp_actor_30_hidden_this_tick = false;
+        for (actor_path, visible) in &reply.visibility_overrides {
+            let trimmed = actor_path.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let leaf = trimmed.rsplit(['.', ':']).next().unwrap_or(trimmed);
+            if leaf.eq_ignore_ascii_case("InterpActor_30") && !*visible && past_glacial_shovel_detach {
+                // Late-attaching Kismet must never re-hide `InterpActor_30` once the animation
+                // clock has already passed the `22.75 s` shovel-planting handoff (`UNVERIFIED`).
+                continue;
+            }
+            self.push_pending_visibility_override(trimmed.to_string(), *visible);
+            if bridged_visibility_overrides.len() < MAX_PENDING_VISIBILITY_OVERRIDES {
+                bridged_visibility_overrides.push((trimmed.to_string(), *visible));
+            }
+            if leaf.eq_ignore_ascii_case("InterpActor_30") {
+                self.live_planted_shovel_visible = *visible;
+                if *visible {
+                    interp_actor_30_unhidden_this_tick = true;
+                } else {
+                    interp_actor_30_hidden_this_tick = true;
+                }
+            }
+        }
+
+        let mut shovel_switch_detached_this_tick = false;
+        let mut shovel_switch_attached_this_tick = false;
+        for cmd in &reply.switch_commands {
+            if self.recent_kismet_switch_cmds.len() >= MAX_KISMET_LIVE_COMMAND_LOG {
+                self.recent_kismet_switch_cmds.pop_front();
+            }
+            self.recent_kismet_switch_cmds.push_back(cmd.clone());
+            if cmd.switch_name.eq_ignore_ascii_case("ShovelSwitch") {
+                if cmd.new_value != 0 && past_glacial_shovel_detach {
+                    // Late-attaching `ow-world-bringup` firing `SeqAct_ApplyBehavior_3`
+                    // (`ShovelSwitch = 1`) after `22.75 s` must NEVER re-attach the shovel to
+                    // Claptrap's hand or re-hide `InterpActor_30` (`UNVERIFIED`).
+                    continue;
+                }
+                self.live_claptrap_shovel_switch = Some(cmd.new_value);
+                if cmd.new_value == 0 {
+                    shovel_switch_detached_this_tick = true;
+                } else {
+                    shovel_switch_attached_this_tick = true;
+                }
+            }
+        }
+
+        // ShovelSwitch <-> InterpActor_30 lockstep: Claptrap's held hand-shovel (`Bone_FingerR_A`)
+        // never disappears before the planted snow shovel (`InterpActor_30`) becomes visible, and
+        // both shovels never appear simultaneously (Wave A2-1; **UNVERIFIED**).
+        if interp_actor_30_unhidden_this_tick {
+            self.live_claptrap_shovel_switch = Some(0);
+        } else if shovel_switch_detached_this_tick && !self.live_planted_shovel_visible {
+            let planted_path = "TheWorld.PersistentLevel.InterpActor_30".to_string();
+            self.push_pending_visibility_override(planted_path.clone(), true);
+            if bridged_visibility_overrides.len() < MAX_PENDING_VISIBILITY_OVERRIDES {
+                bridged_visibility_overrides.push((planted_path, true));
+            }
+            self.live_planted_shovel_visible = true;
+        } else if shovel_switch_attached_this_tick
+            && !interp_actor_30_hidden_this_tick
+            && self.live_planted_shovel_visible
+        {
+            let planted_path = "TheWorld.PersistentLevel.InterpActor_30".to_string();
+            self.push_pending_visibility_override(planted_path.clone(), false);
+            if bridged_visibility_overrides.len() < MAX_PENDING_VISIBILITY_OVERRIDES {
+                bridged_visibility_overrides.push((planted_path, false));
+            }
+            self.live_planted_shovel_visible = false;
+        }
+
+        for cmd in &reply.attachment_commands {
+            if self.recent_kismet_attachment_cmds.len() >= MAX_KISMET_LIVE_COMMAND_LOG {
+                self.recent_kismet_attachment_cmds.pop_front();
+            }
+            self.recent_kismet_attachment_cmds.push_back(cmd.clone());
+        }
+        if reply.cinematic_mode.is_some() {
+            self.live_kismet_cinematic_mode = reply.cinematic_mode;
+        }
+        if reply.input_locked.is_some() {
+            self.live_kismet_input_locked = reply.input_locked;
+        }
+
+        self.live_matinee_director_camera = clean_matinee.director_camera.clone();
+        let suppress_fade = self.script.is_some() || self.fly.is_some();
+        let bridge_update = KismetPresentationBridgeUpdate {
+            camera_fade: if suppress_fade {
+                None
+            } else {
+                self.live_kismet_camera_fade.clone()
+            },
+            matinee_fade_alpha: if suppress_fade {
+                None
+            } else {
+                clean_matinee.fade_alpha
+            },
+            matinee_color_scale: clean_matinee.color_scale,
+            matinee_slomo_scale: clean_matinee.slomo_scale,
+            matinee_ak_events: matinee_ak_names,
+            visibility_overrides: bridged_visibility_overrides,
+            reset_actor_visibility: false,
+        };
+        self.live_matinee_presentation = clean_matinee;
+        if let Some(bridge) = self.action_bridge.as_ref() {
+            publish_kismet_presentation(bridge, bridge_update);
+            self.kismet_bridge_needs_clear = true;
+        }
+
+        // 4. Live `KismetPopulationCommand`s -> `WorldEncounterDirector`.
+        self.apply_kismet_population_commands(&reply.kismet_population_cmds);
+
+        // 5. Live `KismetDoorCommand`s -> `DoorsState` (animates & toggles collision on the same tick).
+        self.apply_kismet_door_commands(&reply.kismet_door_cmds, frame_door_audio_cues);
+
+        // 5b. Live `KismetCollisionToggleCommand`s -> `LevelCollision` (`DynamicBlockingVolume`).
+        if !reply.kismet_collision_toggles.is_empty() {
+            let _ = self.apply_kismet_collision_toggles(&reply.kismet_collision_toggles);
+        }
+
+        // 6. Live `KismetAiCommand`s -> bounded runtime log + telemetry.
+        for cmd in &reply.kismet_ai_cmds {
+            self.kismet_live_telemetry.ai_cmds_received = self
+                .kismet_live_telemetry
+                .ai_cmds_received
+                .saturating_add(1);
+            if self.recent_kismet_ai_cmds.len() >= MAX_KISMET_LIVE_COMMAND_LOG {
+                self.recent_kismet_ai_cmds.pop_front();
+            }
+            self.recent_kismet_ai_cmds.push_back(cmd.clone());
+        }
+
+        // 7. Live `KismetMissionCommand`s -> dispatch (`Ep1_Clap_KillYou`, mission start/complete)
+        //    + bounded runtime log & telemetry.
+        for cmd in &reply.kismet_mission_cmds {
+            self.kismet_live_telemetry.mission_cmds_received = self
+                .kismet_live_telemetry
+                .mission_cmds_received
+                .saturating_add(1);
+            if self.recent_kismet_mission_cmds.len() >= MAX_KISMET_LIVE_COMMAND_LOG {
+                self.recent_kismet_mission_cmds.pop_front();
+            }
+            self.recent_kismet_mission_cmds.push_back(cmd.clone());
+            if let Some(ec) = self.early_campaign.as_mut() {
+                let _ = ec.apply_kismet_mission_command(
+                    &cmd.action,
+                    cmd.mission_path.as_deref(),
+                    cmd.objective_name.as_deref(),
+                    cmd.event_name.as_deref(),
+                    &mut self.doors,
+                );
+            }
+        }
+    }
+
+    pub(super) fn apply_kismet_door_commands(
+        &mut self,
+        cmds: &[ow_mission::kismet::KismetDoorCommand],
+        frame_door_audio_cues: &mut Vec<DoorAudioCue>,
+    ) {
+        if cmds.is_empty() {
+            return;
+        }
+        for cmd in cmds {
+            self.kismet_live_telemetry.door_cmds_received = self
+                .kismet_live_telemetry
+                .door_cmds_received
+                .saturating_add(1);
+            if self.doors.is_empty() || cmd.targets.is_empty() {
+                continue;
+            }
+            let Some(op) = parse_kismet_door_action(cmd) else {
+                continue;
+            };
+            let mut matched_indices: Vec<usize> = Vec::new();
+            for (idx, door) in self.doors.doors().iter().enumerate() {
+                if cmd
+                    .targets
+                    .iter()
+                    .any(|target| kismet_door_matches_target(door, target))
+                {
+                    matched_indices.push(idx);
+                }
+            }
+            if matched_indices.is_empty() {
+                continue;
+            }
+            let mut applied_any = false;
+            for idx in matched_indices {
+                match op {
+                    KismetDoorOp::Open => {
+                        if let Some(cue) = self.doors.set_open_index(idx, true) {
+                            frame_door_audio_cues.push(cue);
+                            applied_any = true;
+                        }
+                    }
+                    KismetDoorOp::Close => {
+                        if let Some(cue) = self.doors.set_open_index(idx, false) {
+                            frame_door_audio_cues.push(cue);
+                            applied_any = true;
+                        }
+                    }
+                    KismetDoorOp::Toggle => {
+                        if let Some(cue) = self.doors.toggle_index(idx) {
+                            frame_door_audio_cues.push(cue);
+                            applied_any = true;
+                        }
+                    }
+                    KismetDoorOp::Unlock => {
+                        if let Some(door) = self.doors.doors_mut().get_mut(idx) {
+                            let was_locked = door.is_locked();
+                            door.lock_state = crate::doors::DoorLockState::Unlocked;
+                            if was_locked {
+                                applied_any = true;
+                            }
+                        }
+                    }
+                    KismetDoorOp::Lock => {
+                        if let Some(door) = self.doors.doors_mut().get_mut(idx) {
+                            let was_unlocked = !door.is_locked();
+                            door.lock_state = crate::doors::DoorLockState::LockedByStory {
+                                reason: "Locked".to_string(),
+                            };
+                            if was_unlocked {
+                                applied_any = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if applied_any {
+                self.kismet_live_telemetry.door_cmds_applied = self
+                    .kismet_live_telemetry
+                    .door_cmds_applied
+                    .saturating_add(1);
+            }
+        }
+    }
+
+    pub(super) fn poll_pending_gameplay_world(&mut self) {
+        let outcome = match self.pending_gameplay_world.as_ref() {
+            Some(rx) => match rx.try_recv() {
+                Ok(res) => Some(Ok(res)),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err(())),
+            },
+            None => return,
+        };
+        let Some(outcome) = outcome else {
+            return;
+        };
+        self.pending_gameplay_world = None;
+        match outcome {
+            Ok(Ok((link, summary))) => {
+                print!("{}", summary.text());
+                self.attach_gameplay_world(Box::new(link) as Box<dyn GameplayStep>);
+            }
+            Ok(Err(e)) => {
+                eprintln!(
+                    "world: async bring-up stopped ({e}); continuing windowed --play on scene collision + loadout runtime (UNVERIFIED fallback)"
+                );
+            }
+            Err(()) => {
+                eprintln!(
+                    "world: async bring-up thread exited; continuing windowed --play on scene collision + loadout runtime (UNVERIFIED fallback)"
+                );
+            }
+        }
+    }
+
+    /// Attaches a standalone headless Ruffle UI host (used when running without a `GameplayWorld`, e.g.
+    /// `--no-world --ui-swf`).
+    pub fn with_headless_ui(mut self, mut ui: HeadlessUiHost) -> PlayWorld {
+        let snap = ui.snapshot();
+        self.last_ui = Some(snap.clone());
+        self.stats.borrow_mut().ui = Some(snap);
+        self.headless_ui = Some(ui);
+        self
+    }
+
+    /// The same world with `gun` held, `labels` naming each brush's placement (by `Brush::source`) in the shot log,
+    /// and each shot printed as it fires when `echo` is set.
+    pub fn with_gun(mut self, gun: Gun, labels: Vec<String>, echo: bool) -> PlayWorld {
+        self.gun = gun;
+        self.labels = labels;
+        self.echo = echo;
+        self
+    }
+
+    /// Attaches Maya's 4-slot rolled loadout (`PlayLoadout`) together with live `WeaponFeel` and
+    /// `PhaselockPlayState` (lane G4; **UNVERIFIED** host gameplay).
+    pub fn with_loadout(mut self, loadout: PlayLoadout) -> PlayWorld {
+        if let Some(slot) = loadout.active_slot() {
+            self.gun = slot.gun.clone();
+            self.pending_gun_swap = Some(slot.gun.clone());
+        }
+        self.loadout = Some(loadout);
+        self.sync_ads_weapon_optic();
+        self.sync_active_weapon_skill_modifiers();
+        self
+    }
+
+    pub(super) fn active_weapon_family(&self) -> WeaponFamily {
+        self.loadout
+            .as_ref()
+            .and_then(PlayLoadout::active_slot)
+            .map(|s| s.weapon_type)
+            .unwrap_or(WeaponFamily::Pistol)
+    }
+
+    /// Infers the active weapon slot's [`WeaponOpticKind`] (`IronSights`, `ReflexSight`, or
+    /// `MagnifyingScope`) directly from `PlayLoadout`'s active [`LoadoutSlot`] (weapon family,
+    /// Gestalt / non-Gestalt sight part hints, or title fallback; lane WE-INT / WE1; AI-assisted
+    /// (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in presentation).
+    pub fn active_weapon_optic_kind(&self) -> WeaponOpticKind {
+        let Some(slot) = self.loadout.as_ref().and_then(PlayLoadout::active_slot) else {
+            return infer_weapon_optic_kind(self.active_weapon_family(), None);
+        };
+        if matches!(slot.weapon_type, WeaponFamily::SniperRifle) {
+            let has_unscoped_sniper_sight = slot
+                .gestalt_fragments
+                .iter()
+                .chain(slot.nongestalt_meshes.iter())
+                .any(|p| infer_weapon_optic_kind(WeaponFamily::SniperRifle, Some(p)) == WeaponOpticKind::IronSights);
+            return if has_unscoped_sniper_sight {
+                WeaponOpticKind::IronSights
+            } else {
+                WeaponOpticKind::MagnifyingScope
+            };
+        }
+        let is_sight_hint = |name: &str| {
+            let lower = name.to_ascii_lowercase();
+            lower.contains("sight")
+                || lower.contains("scope")
+                || lower.contains("reflex")
+                || lower.contains("holo")
+                || lower.contains("reddot")
+                || lower.contains("red_dot")
+        };
+        let mut saw_sight_part = false;
+        let mut best = WeaponOpticKind::IronSights;
+        for part in slot
+            .gestalt_fragments
+            .iter()
+            .chain(slot.nongestalt_meshes.iter())
+        {
+            if !is_sight_hint(part) {
+                continue;
+            }
+            saw_sight_part = true;
+            // Use the live-confirmed 40/40 Gestalt `bScoped` optic classifier first so reflex
+            // optics (`Pistol_Scope_Dahl`, `SG_Scope_Torgue`, etc.) stay `ReflexSight` instead of
+            // triggering a magnifying sniper scope overlay (Wave 5A P5-03 / P5-19).
+            let kind = crate::viewmodel::gestalt_sight_fragment_optic_kind(slot.weapon_type, part);
+            match kind {
+                WeaponOpticKind::MagnifyingScope => return WeaponOpticKind::MagnifyingScope,
+                WeaponOpticKind::ReflexSight => best = WeaponOpticKind::ReflexSight,
+                WeaponOpticKind::IronSights => {}
+            }
+        }
+        if saw_sight_part {
+            return best;
+        }
+        infer_weapon_optic_kind(slot.weapon_type, Some(&slot.display_name))
+    }
+
+    /// Returns the best sight-part definition, balance/type path, or Gestalt/non-Gestalt fragment
+    /// name on the active loadout slot, if any (lane W5-INT / W5-1).
+    pub(super) fn active_weapon_sight_part(&self) -> Option<&str> {
+        let slot = self.loadout.as_ref().and_then(PlayLoadout::active_slot)?;
+        let is_sight_hint = |name: &str| {
+            let lower = name.to_ascii_lowercase();
+            lower.contains("sight")
+                || lower.contains("scope")
+                || lower.contains("reflex")
+                || lower.contains("holo")
+                || lower.contains("reddot")
+                || lower.contains("red_dot")
+                || lower.contains("iron")
+        };
+        if let Some(bal) = slot.balance_path.as_deref()
+            && is_sight_hint(bal)
+        {
+            return Some(bal);
+        }
+        if let Some(wt) = slot.weapon_type_path.as_deref()
+            && is_sight_hint(wt)
+        {
+            return Some(wt);
+        }
+        slot.nongestalt_meshes
+            .iter()
+            .chain(slot.gestalt_fragments.iter())
+            .find(|name| is_sight_hint(name))
+            .map(String::as_str)
+    }
+
+    pub(super) fn sync_ads_weapon_optic(&mut self) {
+        let family = self.active_weapon_family();
+        let optic = self.active_weapon_optic_kind();
+        let manufacturer = self
+            .loadout
+            .as_ref()
+            .and_then(PlayLoadout::active_slot)
+            .map(|s| s.manufacturer.clone())
+            .filter(|m| !m.trim().is_empty());
+        let mfr_ref = manufacturer.as_deref();
+        self.ads_state.set_weapon_family_and_optic(family, optic);
+        self.ads_state.set_manufacturer_recoil_scale(mfr_ref);
+        self.weapon_feel.set_manufacturer(mfr_ref);
+        let sight = self.active_weapon_sight_part();
+        let exact_fov = zoom_fov_for_sight_and_manufacturer(family, mfr_ref, sight);
+        self.ads_state.set_zoom_fov_deg(exact_fov);
+        self.sync_active_weapon_manufacturer_feel();
+        self.last_ads_weapon_key = self
+            .loadout
+            .as_ref()
+            .map(|lo| (self.loadout_revision, lo.active_index()));
+    }
+
+    pub(super) fn sync_active_slot_ammo(&mut self, in_clip: Option<i32>, total_ammo: Option<i32>) {
+        if let (Some(loadout), Some(cur)) = (self.loadout.as_mut(), in_clip)
+            && let Some(slot) = loadout.active_slot_mut()
+        {
+            slot.gun.sync_ammo(cur, total_ammo);
+            if let Some(total) = total_ammo {
+                let fi = family_index(slot.weapon_type);
+                let reserve = total.saturating_sub(cur).clamp(0, self.ammo_caps[fi]);
+                self.ammo_reserves[fi] = reserve;
+            }
+        }
+    }
+
+    /// Synchronizes all loadout slots (and active `self.gun` / `pending_gun_swap`) matching `family` with the
+    /// updated host reserve ammo pool in `self.ammo_reserves`.
+    pub(super) fn apply_ammo_reserve_to_loadout(&mut self, family: WeaponFamily) {
+        let reserve = self.ammo_reserves[family_index(family)].max(0);
+        let mut active_updated = None;
+        if let Some(loadout) = self.loadout.as_mut() {
+            let active_idx = loadout.active_index();
+            for (idx, slot) in loadout.slots.iter_mut().enumerate() {
+                if slot.weapon_type != family {
+                    continue;
+                }
+                let in_clip = slot.gun.ammo().map(|a| a.in_clip).unwrap_or(0);
+                let total = in_clip.saturating_add(reserve);
+                slot.gun.sync_ammo(in_clip, Some(total));
+                if idx == active_idx {
+                    active_updated = Some((in_clip, total, slot.gun.clone()));
+                }
+            }
+        }
+        if let Some((in_clip, total, gun_clone)) = active_updated {
+            self.gun.sync_ammo(in_clip, Some(total));
+            self.pending_gun_swap = Some(gun_clone);
+            if let Some(hud) = self.last_hud.as_mut() {
+                hud.ammo_total = Some(total);
+            }
+        }
+    }
+
+    /// Activates the currently selected weapon slot after a chest weapon pickup, vendor purchase, or weapon sale.
+    pub(super) fn sync_loadout_mutation(&mut self, frame_arms_action: &mut Option<ArmsAction>) {
+        self.loadout_revision = self.loadout_revision.saturating_add(1);
+        self.weapon_feel.kick_equip();
+        self.viewmodel_sway.reset();
+        self.crosshair_bloom = 0.0;
+        if let Some(slot) = self.loadout.as_ref().and_then(PlayLoadout::active_slot) {
+            let fam = slot.weapon_type;
+            let reserve = self.ammo_reserves[family_index(fam)].max(0);
+            let mut updated_gun = slot.gun.clone();
+            if let Some(ammo) = updated_gun.ammo() {
+                let total = ammo.in_clip.saturating_add(reserve);
+                updated_gun.sync_ammo(ammo.in_clip, Some(total));
+                if let Some(hud) = self.last_hud.as_mut() {
+                    hud.ammo_in_clip = Some(ammo.in_clip);
+                    hud.ammo_clip_size = Some(ammo.clip_size);
+                    hud.ammo_total = Some(total);
+                }
+            }
+            self.gun = updated_gun.clone();
+            self.pending_gun_swap = Some(updated_gun);
+            self.sync_ads_weapon_optic();
+            self.sync_active_weapon_skill_modifiers();
+            self.recompute_equipped_gear_stats(true);
+            self.projectile_pattern_index = 0;
+            *frame_arms_action = Some(ArmsAction::Equip);
+        }
+    }
+
+    /// Applies a collected 3D ground loot pickup onto player wallet, reserve ammo, HP, or Maya's 4-slot loadout.
+    pub(super) fn apply_collected_pickup(
+        &mut self,
+        collected: crate::loot::CollectedPickup,
+        frame_arms_action: &mut Option<ArmsAction>,
+    ) {
+        match collected.kind {
+            LootPickupKind::Eridium { amount } => {
+                self.player_eridium = self
+                    .player_eridium
+                    .saturating_add(amount)
+                    .min(crate::loot::MAX_PLAYER_ERIDIUM);
+                if self.echo {
+                    println!("loot: picked up {amount} Eridium (wallet: {})", self.player_eridium);
+                }
+            }
+            LootPickupKind::Grenade { amount } => {
+                self.grenade_count = self
+                    .grenade_count
+                    .saturating_add(amount.max(1))
+                    .min(self.grenade_max);
+                if self.echo {
+                    println!(
+                        "loot: picked up {amount} Grenade(s) ({}/{})",
+                        self.grenade_count, self.grenade_max
+                    );
+                }
+            }
+            LootPickupKind::Cash { amount } => {
+                if matches!(
+                    collected.flavor,
+                    Some(StaticPickupFlavor::EridiumBar | StaticPickupFlavor::EridiumContainer)
+                ) {
+                    self.player_eridium = self
+                        .player_eridium
+                        .saturating_add(amount)
+                        .min(crate::loot::MAX_PLAYER_ERIDIUM);
+                } else {
+                    let next = ow_mission::vendors::capped_currency_amount(
+                        0,
+                        (self.player_money as i32).saturating_add(amount as i32),
+                    );
+                    self.player_money = u32::try_from(next.max(0)).unwrap_or(self.player_money);
+                    if self.echo {
+                        println!("loot: picked up ${amount} Cash (wallet: ${})", self.player_money);
+                    }
+                }
+            }
+            LootPickupKind::Ammo { family, amount } => {
+                if collected.flavor == Some(StaticPickupFlavor::GrenadePickup) {
+                    self.grenade_count = self
+                        .grenade_count
+                        .saturating_add(u32::try_from(amount.max(1)).unwrap_or(1))
+                        .min(self.grenade_max);
+                } else {
+                    let fi = family_index(family);
+                    self.ammo_reserves[fi] = self.ammo_reserves[fi].saturating_add(amount).min(self.ammo_caps[fi]);
+                    self.apply_ammo_reserve_to_loadout(family);
+                    if self.echo {
+                        println!(
+                            "loot: picked up {amount} {} Ammo (reserve: {}/{})",
+                            family.label(),
+                            self.ammo_reserves[fi],
+                            self.ammo_caps[fi]
+                        );
+                    }
+                }
+            }
+            LootPickupKind::Health { amount } => {
+                if amount.is_finite() && amount > 0.0 {
+                    let before = self.host_health;
+                    self.host_health = (self.host_health + amount).min(self.host_max_health);
+                    let gained = (self.host_health - before).max(0.0);
+                    self.host_heal_bonus = (self.host_heal_bonus + gained).min(self.host_max_health);
+                    if let Some(hud) = self.last_hud.as_mut() {
+                        hud.health = Some(self.host_health);
+                        hud.max_health = Some(self.host_max_health);
+                    }
+                    if self.echo {
+                        println!(
+                            "loot: picked up Health Vial (+{} HP -> {}/{})",
+                            amount.round() as i32,
+                            self.host_health.round() as i32,
+                            self.host_max_health.round() as i32
+                        );
+                    }
+                }
+            }
+            LootPickupKind::Weapon { slot } => {
+                let title = slot.formatted_title();
+                let rarity = slot.rarity_name.clone();
+                match self.inventory.add_weapon(*slot, &mut self.loadout) {
+                    Ok(InventoryAddResult::Equipped { .. }) => {
+                        self.sync_loadout_mutation(frame_arms_action);
+                        if self.echo {
+                            println!("loot: equipped [{rarity}] {title}");
+                        }
+                    }
+                    Ok(InventoryAddResult::Backpack { .. }) => {
+                        self.inventory.set_toast(format!("ADDED TO BACKPACK: {title}"), false);
+                        if self.echo {
+                            println!(
+                                "loot: added [{rarity}] {title} to backpack ({}/{})",
+                                self.inventory.used(),
+                                self.inventory.capacity()
+                            );
+                        }
+                    }
+                    Err(slot) => {
+                        // Defensive fallback if backpack became full before collection completed.
+                        let [fwd, _, _] = rotator_axes(self.mover.view);
+                        self.loot
+                            .spawn_dropped_weapon(slot, self.mover.eye(), fwd, &self.world);
+                        if self.echo {
+                            println!("loot: backpack full, could not pick up [{rarity}] {title}");
+                        }
+                    }
+                }
+            }
+            LootPickupKind::Gear { item } => {
+                let title = item.title.clone();
+                let rarity = item.rarity_name.clone();
+                match self.inventory.add_gear_to_backpack(*item) {
+                    Ok(_) => {
+                        self.inventory.set_toast(format!("ADDED TO BACKPACK: {title}"), false);
+                        if self.echo {
+                            println!(
+                                "loot: added [{rarity}] {title} to backpack ({}/{})",
+                                self.inventory.used(),
+                                self.inventory.capacity()
+                            );
+                        }
+                    }
+                    Err(item) => {
+                        let [fwd, _, _] = rotator_axes(self.mover.view);
+                        self.loot
+                            .spawn_dropped_gear(item, self.mover.eye(), fwd, &self.world);
+                        if self.echo {
+                            println!("loot: backpack full, could not pick up [{rarity}] {title}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Effective ADS spread multiplier combining [`AdsState::spread_multiplier`] with the active
+    /// sight part's live-confirmed [`ads_spread_modifier`] (lane WFG-INT / WF1; AI-assisted
+    /// (Antigravity / Gemini 4 Neon); **UNVERIFIED** host blend curve).
+    pub fn effective_ads_spread_multiplier(&self) -> f32 {
+        let base = self.ads_state.spread_multiplier();
+        let sight_mod = ads_spread_modifier(self.active_weapon_sight_part());
+        let blend = self.ads_state.smooth_blend();
+        let sight_scale = if sight_mod.is_finite() {
+            (1.0 + sight_mod * blend).clamp(0.25, 1.0)
+        } else {
+            1.0
+        };
+        (base * sight_scale).clamp(0.10, 1.0)
+    }
+
+    /// Effective weapon spread in degrees after Hyperion reverse recoil and sight-part ADS spread
+    /// reduction (lane WFG-INT / WF1; AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+    pub fn effective_weapon_spread_degrees(&self) -> f64 {
+        self.gun.effective_spread_degrees() * f64::from(self.effective_ads_spread_multiplier())
+    }
+
+    /// First-person foreground weapon/arms FOV in degrees for the currently equipped weapon family
+    /// (`foreground_fov_deg_for_family`; lane WFG-INT / WF1; AI-assisted (Antigravity / Gemini 4 Neon)).
+    pub fn active_viewmodel_fov_deg(&self) -> f32 {
+        foreground_fov_deg_for_family(self.active_weapon_family())
+    }
+
+    /// Computes the active Wwise zone music track (`Menumap`, `Combat`, or `Sanctuary`; lane WFG-INT / WF3;
+    /// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    pub(super) fn compute_zone_music_track(&self) -> ZoneMusicTrack {
+        if is_front_end_menu_map(&self.map_label) || self.front_end_menu.open {
+            ZoneMusicTrack::Menumap
+        } else if self
+            .sanctuary_range
+            .combatants()
+            .iter()
+            .any(|c| c.alive && c.hostile)
+            || self
+                .early_campaign
+                .as_ref()
+                .is_some_and(|ec| ec.has_live_hostile_within(self.mover.location, 2_200.0))
+        {
+            ZoneMusicTrack::Combat
+        } else {
+            let track = crate::audio::zone_music_track_for_map(&self.map_label);
+            if track == ZoneMusicTrack::None {
+                ZoneMusicTrack::Sanctuary
+            } else {
+                track
+            }
+        }
+    }
+
+    /// Builds a native `UI_HUD.HUD` ground-loot comparison card (`p1.outerequip.equipcard`) for an
+    /// aimed ground pickup, comparing its stats against the active equipped weapon or matching gear
+    /// slot (lane WFG-INT / WF5; AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    pub(super) fn build_ground_loot_card(&self, pickup: &crate::loot::LootPickup) -> Option<HudGroundLootCardView> {
+        let cmp_higher = |cand: f64, eq: Option<f64>| -> HudLootCompareArrow {
+            let Some(eq_v) = eq.filter(|v| v.is_finite()) else {
+                return HudLootCompareArrow::None;
+            };
+            if !cand.is_finite() {
+                return HudLootCompareArrow::None;
+            }
+            if (cand - eq_v).abs() <= 1e-3 {
+                HudLootCompareArrow::Equal
+            } else if cand > eq_v {
+                HudLootCompareArrow::Better
+            } else {
+                HudLootCompareArrow::Worse
+            }
+        };
+        let cmp_lower = |cand: f64, eq: Option<f64>| -> HudLootCompareArrow {
+            let Some(eq_v) = eq.filter(|v| v.is_finite()) else {
+                return HudLootCompareArrow::None;
+            };
+            if !cand.is_finite() {
+                return HudLootCompareArrow::None;
+            }
+            if (cand - eq_v).abs() <= 1e-3 {
+                HudLootCompareArrow::Equal
+            } else if cand < eq_v {
+                HudLootCompareArrow::Better
+            } else {
+                HudLootCompareArrow::Worse
+            }
+        };
+
+        match &pickup.kind {
+            LootPickupKind::Weapon { slot } => {
+                let eq_stats = self
+                    .loadout
+                    .as_ref()
+                    .and_then(PlayLoadout::active_slot)
+                    .map(|s| &s.stats);
+                let s = &slot.stats;
+                let safe_pellets = s
+                    .projectiles
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(1.0)
+                    .round()
+                    .clamp(1.0, 999.0);
+                let pellets = safe_pellets as u32;
+                let safe_dmg = if s.damage.is_finite() && s.damage >= 0.0 {
+                    s.damage.min(1.0e9)
+                } else {
+                    0.0
+                };
+                let total_dmg = safe_dmg * f64::from(pellets);
+                let eq_total_dmg = eq_stats.and_then(|e| {
+                    if !e.damage.is_finite() || e.damage < 0.0 {
+                        return None;
+                    }
+                    let ep = e
+                        .projectiles
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .unwrap_or(1.0)
+                        .round()
+                        .clamp(1.0, 999.0);
+                    let prod = e.damage * ep;
+                    prod.is_finite().then_some(prod)
+                });
+                let dmg_str = if pellets > 1 {
+                    format!("{}x{}", safe_dmg.round() as u32, pellets)
+                } else {
+                    format!("{}", safe_dmg.round() as u32)
+                };
+                let accuracy = if s.spread_degrees.is_finite() {
+                    (100.0 - s.spread_degrees * 8.0).clamp(10.0, 99.9)
+                } else {
+                    10.0
+                };
+                let eq_accuracy = eq_stats
+                    .filter(|e| e.spread_degrees.is_finite())
+                    .map(|e| (100.0 - e.spread_degrees * 8.0).clamp(10.0, 99.9));
+                let fire_rate = if s.fire_interval.is_finite() && s.fire_interval > 1e-4 {
+                    1.0 / s.fire_interval
+                } else {
+                    0.0
+                };
+                let eq_fire_rate = eq_stats
+                    .filter(|e| e.fire_interval.is_finite() && e.fire_interval > 1e-4)
+                    .map(|e| 1.0 / e.fire_interval);
+                let reload_s = s
+                    .reload_time
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .unwrap_or(2.0);
+                let eq_reload_s = eq_stats
+                    .and_then(|e| e.reload_time)
+                    .filter(|v| v.is_finite() && *v >= 0.0);
+                let mag = s.clip_size.unwrap_or(0).max(0) as f64;
+                let eq_mag = eq_stats.and_then(|e| e.clip_size).map(|m| m.max(0) as f64);
+
+                let stat_rows = vec![
+                    HudGroundLootStatRow::new("Damage", dmg_str, cmp_higher(total_dmg, eq_total_dmg)),
+                    HudGroundLootStatRow::new(
+                        "Accuracy",
+                        ow_core::fmt::fmt_f(accuracy, 1),
+                        cmp_higher(accuracy, eq_accuracy),
+                    ),
+                    HudGroundLootStatRow::new(
+                        "Fire Rate",
+                        ow_core::fmt::fmt_f(fire_rate, 1),
+                        cmp_higher(fire_rate, eq_fire_rate),
+                    ),
+                    HudGroundLootStatRow::new(
+                        "Reload Speed",
+                        ow_core::fmt::fmt_f(reload_s, 1),
+                        cmp_lower(reload_s, eq_reload_s),
+                    ),
+                    HudGroundLootStatRow::new(
+                        "Magazine Size",
+                        format!("{}", mag as u32),
+                        cmp_higher(mag, eq_mag),
+                    ),
+                ];
+                let element_label = match s.firing_profile.element {
+                    DamageElement::Normal => None,
+                    other => Some(other.label().to_string()),
+                };
+                let value_credits = slot
+                    .level
+                    .max(1)
+                    .saturating_mul(45)
+                    .saturating_add((total_dmg.round().clamp(0.0, f64::from(u32::MAX)) as u32).saturating_mul(2));
+                Some(HudGroundLootCardView {
+                    title: slot.formatted_title(),
+                    rarity_name: slot.rarity_name.clone(),
+                    rarity_color_rgb: slot.rarity_color,
+                    manufacturer: slot.manufacturer.clone(),
+                    item_kind_label: slot.weapon_type.label().to_string(),
+                    level_req: slot.level,
+                    value_credits,
+                    stat_rows,
+                    element_label,
+                    action_prompt: Some("[E] Pick Up".to_string()),
+                })
+            }
+            LootPickupKind::Gear { item } => {
+                let eq_gear = self.inventory.equipped_gear[item.slot.index()].as_ref();
+                let stat_rows: Vec<HudGroundLootStatRow> = item
+                    .stats
+                    .iter()
+                    .take(crate::hud_movie::MAX_GROUND_LOOT_STAT_ROWS)
+                    .map(|row| {
+                        let eq_val = eq_gear.and_then(|eq| {
+                            eq.stats
+                                .iter()
+                                .find(|er| er.key == row.key || er.label.eq_ignore_ascii_case(&row.label))
+                                .map(|er| f64::from(er.value))
+                        });
+                        let arrow = match row.higher_is_better {
+                            Some(true) => cmp_higher(f64::from(row.value), eq_val),
+                            Some(false) => cmp_lower(f64::from(row.value), eq_val),
+                            None => HudLootCompareArrow::None,
+                        };
+                        HudGroundLootStatRow::new(row.label.clone(), row.display.clone(), arrow)
+                    })
+                    .collect();
+                Some(HudGroundLootCardView {
+                    title: item.title.clone(),
+                    rarity_name: item.rarity_name.clone(),
+                    rarity_color_rgb: item.rarity_color,
+                    manufacturer: item.manufacturer.clone(),
+                    item_kind_label: item.slot.label().to_string(),
+                    level_req: item.level,
+                    value_credits: item.monetary_value.max(0) as u32,
+                    stat_rows,
+                    element_label: item.element.clone(),
+                    action_prompt: Some("[E] Pick Up".to_string()),
+                })
+            }
+            LootPickupKind::Cash { .. }
+            | LootPickupKind::Ammo { .. }
+            | LootPickupKind::Health { .. }
+            | LootPickupKind::Grenade { .. }
+            | LootPickupKind::Eridium { .. } => None,
+        }
+    }
+
+    /// Triggers hit-stagger animation clips on live `SanctuaryRangeCombatState` enemies for any new
+    /// direct projectile/weapon hits recorded since `prev_log_len` (lane WFG-INT / WF6; **UNVERIFIED**).
+    pub(super) fn stagger_range_combatants_from_damage_log(&mut self, prev_log_len: usize) {
+        if self.projectile_damage_log.len() <= prev_log_len
+            || self.sanctuary_range.combatants().is_empty()
+        {
+            return;
+        }
+        let staggers: Vec<(String, f32)> = self.projectile_damage_log[prev_log_len..]
+            .iter()
+            .filter(|ev| !ev.killed && ev.kind == ProjectileDamageKind::Direct)
+            .map(|ev| (ev.target_name.clone(), if ev.is_crit { 0.45 } else { 0.25 }))
+            .collect();
+        for (target_name, dur) in staggers {
+            let _ = self.sanctuary_range.notify_enemy_hit_stagger(&target_name, dur);
+        }
+    }
+
+    pub(super) fn kick_crosshair_bloom(&mut self, family: WeaponFamily) {
+        let base_kick = match family {
+            WeaponFamily::Shotgun | WeaponFamily::Launcher => 0.85,
+            WeaponFamily::SniperRifle => 0.70,
+            WeaponFamily::Pistol | WeaponFamily::AssaultRifle => 0.45,
+            WeaponFamily::Smg => 0.30,
+        };
+        let kick = base_kick
+            * self.ads_state.recoil_multiplier()
+            * self.effective_ads_spread_multiplier();
+        self.crosshair_bloom = (self.crosshair_bloom + kick).clamp(0.0, 1.0);
+    }
+
+    pub(super) fn build_loadout_hud(&self) -> Option<LoadoutHudView> {
+        let loadout = self.loadout.as_ref()?;
+        let slot = loadout.active_slot()?;
+        let (ammo_in_clip, ammo_clip_size, ammo_total, reloading) = if let Some(hud) = self.last_hud.as_ref()
+            && (hud.ammo_in_clip.is_some() || hud.ammo_clip_size.is_some())
+        {
+            (hud.ammo_in_clip, hud.ammo_clip_size, hud.ammo_total, hud.reloading)
+        } else {
+            let ammo = self.gun.ammo().or_else(|| slot.gun.ammo());
+            (
+                ammo.map(|a| a.in_clip),
+                ammo.map(|a| a.clip_size),
+                ammo.and_then(|a| a.total_ammo),
+                self.gun.is_reloading() || slot.gun.is_reloading(),
+            )
+        };
+        let ammo_reserve = ammo_total
+            .map(|total| (total - ammo_in_clip.unwrap_or(0)).max(0))
+            .or_else(|| {
+                if !self.loot.is_empty() || !self.vendors.is_empty() {
+                    Some(self.ammo_reserves[family_index(slot.weapon_type)])
+                } else {
+                    None
+                }
+            });
+        let (phaselock_label, phaselock) =
+            if self.front_end_menu.selected_class == VaultHunterClass::Siren {
+                (self.phaselock_play.hud_label(), self.phaselock_play.to_hud_state())
+            } else {
+                let skill_name = self
+                    .front_end_menu
+                    .selected_class
+                    .action_skill_name()
+                    .to_ascii_uppercase();
+                let mut hud = crate::sim::PhaselockHudState::default();
+                let cd_max = self.skill_runtime.profile().base_action_cooldown_sec;
+                hud.cooldown_max = Some(cd_max);
+                let label = match self.skill_runtime.phase() {
+                    SkillEffectsActionSkillPhase::Active => {
+                        hud.state_name = Some("Active".to_string());
+                        hud.duration_seconds = Some(self.skill_runtime.active_remaining_sec());
+                        format!("{skill_name} ACTIVE")
+                    }
+                    SkillEffectsActionSkillPhase::Cooldown => {
+                        let rem = self.skill_runtime.cooldown_remaining_sec();
+                        hud.state_name = Some("Cooldown".to_string());
+                        hud.on_cooldown = true;
+                        hud.cooldown_remaining = Some(rem);
+                        let rem_secs = (rem + 0.99).max(1.0) as u32;
+                        format!("{skill_name} ({rem_secs}S)")
+                    }
+                    _ => {
+                        hud.state_name = Some("Ready".to_string());
+                        hud.cooldown_remaining = Some(0.0);
+                        format!("{skill_name} READY")
+                    }
+                };
+                (label, hud)
+            };
+        Some(LoadoutHudView {
+            slot_index: loadout.active_index(),
+            slot_count: loadout.len(),
+            title: slot.formatted_title(),
+            manufacturer: slot.manufacturer.clone(),
+            weapon_type: slot.weapon_type.label().to_string(),
+            weapon_family: slot.weapon_type,
+            rarity_name: slot.rarity_name.clone(),
+            rarity_color: slot.rarity_color,
+            ammo_in_clip,
+            ammo_clip_size,
+            ammo_reserve,
+            reloading,
+            crosshair_bloom: self.crosshair_bloom,
+            phaselock_label,
+            phaselock,
+        })
+    }
+
+    pub(super) fn current_phaselock_orb(&self) -> Option<PhaselockOrb> {
+        if self.loadout.is_none() || !self.phaselock_play.is_active() {
+            return None;
+        }
+        let pos = self.phaselock_play.orb_position?;
+        let mut orb = PhaselockOrb::new(pos, 34.0, self.phaselock_play.duration)?;
+        orb.remaining = self.phaselock_play.active_remaining;
+        Some(orb)
+    }
+
+    pub(super) fn trigger_host_phaselock(&mut self, step: u64) -> PhaselockCastResult {
+        let eye = self.mover.eye();
+        let axes = rotator_axes(self.mover.view);
+        const RAY_SHAPE: Shape = Shape::Cylinder { radius: 0.0, half_height: 0.0 };
+        let mut candidate_snap_indices: Vec<usize> = Vec::new();
+        let mut candidates: Vec<PhaselockTargetCandidate> = Vec::new();
+        if let Some(snaps) = self.last_pawn_snapshots.as_ref() {
+            for (snap_idx, s) in snaps.iter().enumerate() {
+                // Strictly hostile enemy pawns ONLY: alive (including EnemyClip live clips), visible,
+                // never dead/downed, friendly NPCs, or loot markers.
+                if s.role != PawnRole::Enemy
+                    || s.pose_state.is_dead()
+                    || matches!(s.pose_state, PawnPoseState::Downed)
+                    || !s.visible.unwrap_or(true)
+                    || world_sync::is_friendly_npc_hint(&s.actor.path, s.actor.archetype.as_deref())
+                {
+                    continue;
+                }
+                let loc = s.actor.location;
+                if !loc.iter().all(|c| c.is_finite()) {
+                    continue;
+                }
+                // Host stand-in chest aim point (+32 uu above pawn centre; NATIVE_PHASELOCK_TARGETING.md §3, UNVERIFIED).
+                let chest_off = crate::loadout::PHASELOCK_CHEST_AIM_Z_OFFSET_UU;
+                let target_pt = [
+                    f64::from(loc[0]),
+                    f64::from(loc[1]),
+                    f64::from(loc[2]) + f64::from(chest_off),
+                ];
+                let trace = self.world.trace(&RAY_SHAPE, eye, target_pt);
+                let los = !trace.blocked() && !trace.start_solid;
+                candidates.push(
+                    PhaselockTargetCandidate::enemy(loc, 42.0, true, los).with_aim_z_offset(chest_off),
+                );
+                candidate_snap_indices.push(snap_idx);
+            }
+        }
+        let eye_f = [eye[0] as f32, eye[1] as f32, eye[2] as f32];
+        let vfov = vertical_fov_deg_for(self.fov_deg);
+        let result = self
+            .phaselock_play
+            .try_cast_with_view(eye_f, axes, vfov, None, &candidates);
+        let mut locked_path: Option<(String, [f32; 3])> = None;
+        if let PhaselockCastResult::LockedEnemy { target_index, orb_position } = result
+            && let Some(&snap_idx) = candidate_snap_indices.get(target_index)
+            && let Some(snaps) = self.last_pawn_snapshots.as_mut()
+            && let Some(snap) = snaps.get_mut(snap_idx)
+        {
+            self.locked_phaselock_enemy = Some((snap.actor.path.clone(), snap.actor.location[2]));
+            let world_id = parse_world_enemy_target_id(&snap.actor.path)
+                .map(|id| (id as u32) & !SKILL_RANGE_TARGET_ID_BIT)
+                .unwrap_or(0);
+            let initial_elapsed = 0.0_f32;
+            self.phaselock_lift_anchor = Some((
+                world_id,
+                snap.actor.location,
+                initial_elapsed,
+                self.phaselock_play.duration.max(0.5),
+            ));
+            self.sweet_release_triggered = false;
+            locked_path = Some((snap.actor.path.clone(), orb_position));
+            if self.gameplay.is_none() {
+                snap.actor.location[2] = orb_position[2];
+            }
+        }
+        if let Some((path, orb_position)) = locked_path {
+            self.pending_maya_vfx.push(MayaVfxEvent::PhaselockCast {
+                center: orb_position,
+                radius_uu: 38.0,
+            });
+            if self.live_skill_mods.converge_rank > 0 {
+                let pull_radius = crate::skill_effects::CONVERGE_DATA_PULL_RADIUS_UU.min(720.0);
+                let pulled: Vec<[f32; 3]> = self
+                    .last_pawn_snapshots
+                    .as_ref()
+                    .map(|snaps| {
+                        snaps
+                            .iter()
+                            .filter(|s| {
+                                s.role == PawnRole::Enemy
+                                    && !s.pose_state.is_dead()
+                                    && s.actor.path != path
+                                    && s.actor.location.iter().all(|c| c.is_finite())
+                            })
+                            .map(|s| s.actor.location)
+                            .filter(|loc| {
+                                let dx = loc[0] - orb_position[0];
+                                let dy = loc[1] - orb_position[1];
+                                let dz = loc[2] - orb_position[2];
+                                (dx * dx + dy * dy + dz * dz) <= pull_radius * pull_radius
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.pending_maya_vfx.push(MayaVfxEvent::ConvergePull {
+                    center: orb_position,
+                    pull_radius_uu: pull_radius,
+                    pulled_positions: pulled,
+                });
+            }
+            self.sync_active_weapon_skill_modifiers();
+            self.trigger_phaselock_elemental_burst(step, &path, orb_position);
+        } else if matches!(result, PhaselockCastResult::NoTarget) {
+            let fwd = [axes[0][0] as f32, axes[0][1] as f32, axes[0][2] as f32];
+            let fizzle_pos = [
+                eye_f[0] + fwd[0] * 56.0,
+                eye_f[1] + fwd[1] * 56.0,
+                eye_f[2] + fwd[2] * 56.0 - 8.0,
+            ];
+            self.pending_maya_vfx.push(MayaVfxEvent::PhaselockMiss {
+                position: fizzle_pos,
+                forward: fwd,
+            });
+        }
+        result
+    }
+
+    /// Drains Wave 2 [`MayaCombatEvent`]s from `self.skill_runtime.drain_maya_events()` (plus newly
+    /// spawned Cloud Kill zones) and dispatches Maya's 3-tree capstone 3D VFX (`spawn_phaselock_cast_fx`,
+    /// `spawn_converge_pull`, `spawn_helios_flare`, `spawn_cloud_kill`, `spawn_ruin_burst`,
+    /// `spawn_sweet_release_orbs`) and sustain effects into live combat (lane W3-INTEGRATION-HOST;
+    /// **UNVERIFIED** host stand-in).
+    pub(super) fn drain_and_apply_maya_combat_events(
+        &mut self,
+        skill_enemies: &[(u32, [f32; 3], bool)],
+    ) {
+        let player_pos = [
+            self.mover.location[0] as f32,
+            self.mover.location[1] as f32,
+            self.mover.location[2] as f32 + 40.0,
+        ];
+        let resolve_target_pos = |target_id: u32, fallback_orb: Option<[f32; 3]>| -> [f32; 3] {
+            skill_enemies
+                .iter()
+                .find(|&&(id, _, _)| id == target_id)
+                .map(|&(_, pos, _)| pos)
+                .or(fallback_orb)
+                .unwrap_or(player_pos)
+        };
+        let fallback_orb = self.phaselock_play.orb_position;
+        for ev in self.skill_runtime.drain_maya_events() {
+            match ev {
+                MayaCombatEvent::SubSequenceRelock { new_target_id, .. } => {
+                    let center = resolve_target_pos(new_target_id, fallback_orb);
+                    self.pending_maya_vfx.push(MayaVfxEvent::PhaselockCast {
+                        center,
+                        radius_uu: 38.0,
+                    });
+                }
+                MayaCombatEvent::ConvergeSingularity { target_id, payload } => {
+                    let center = resolve_target_pos(target_id, fallback_orb);
+                    let r = payload.radius_uu.clamp(60.0, 900.0);
+                    let pulled: Vec<[f32; 3]> = skill_enemies
+                        .iter()
+                        .filter(|&&(id, _, alive)| id != target_id && alive)
+                        .map(|&(_, pos, _)| pos)
+                        .filter(|p| {
+                            let dx = p[0] - center[0];
+                            let dy = p[1] - center[1];
+                            let dz = p[2] - center[2];
+                            (dx * dx + dy * dy + dz * dz) <= r * r
+                        })
+                        .collect();
+                    self.pending_maya_vfx.push(MayaVfxEvent::ConvergePull {
+                        center,
+                        pull_radius_uu: r,
+                        pulled_positions: pulled,
+                    });
+                }
+                MayaCombatEvent::HeliosFireNova { target_id, payload } => {
+                    let center = resolve_target_pos(target_id, fallback_orb);
+                    let r = payload.radius_uu.clamp(48.0, 900.0);
+                    self.pending_elemental_bursts
+                        .push((center, VfxElement::Fire, r.min(260.0)));
+                    self.pending_maya_vfx.push(MayaVfxEvent::HeliosFlare {
+                        center,
+                        radius_uu: r,
+                    });
+                }
+                MayaCombatEvent::RuinElementalCombo { target_id, payload } => {
+                    let center = resolve_target_pos(target_id, fallback_orb);
+                    let r = payload.radius_uu.clamp(48.0, 900.0);
+                    self.pending_elemental_bursts
+                        .push((center, VfxElement::Slag, r.min(260.0)));
+                    self.pending_maya_vfx.push(MayaVfxEvent::RuinBurst {
+                        center,
+                        radius_uu: r,
+                    });
+                }
+                MayaCombatEvent::SweetReleaseOrbs { payload } => {
+                    let origin = fallback_orb.unwrap_or([
+                        player_pos[0] + 120.0,
+                        player_pos[1],
+                        player_pos[2] + 32.0,
+                    ]);
+                    self.pending_maya_vfx.push(MayaVfxEvent::SweetReleaseOrbs {
+                        origin,
+                        target: player_pos,
+                        orb_count: usize::from(payload.orb_count.max(1)),
+                    });
+                }
+                MayaCombatEvent::ScornOrbLaunched { origin, forward, .. } => {
+                    self.pending_maya_vfx
+                        .push(MayaVfxEvent::PhaselockMiss { position: origin, forward });
+                }
+                MayaCombatEvent::BackdraftShieldNova { origin, payload } => {
+                    self.pending_maya_vfx.push(MayaVfxEvent::HeliosFlare {
+                        center: origin,
+                        radius_uu: payload.radius_uu.clamp(48.0, 600.0),
+                    });
+                }
+                MayaCombatEvent::BlightPhoenixAoE { origin, payload } => {
+                    self.pending_maya_vfx.push(MayaVfxEvent::HeliosFlare {
+                        center: origin,
+                        radius_uu: payload.radius_uu.clamp(48.0, 400.0),
+                    });
+                }
+                MayaCombatEvent::LifeTapHeal { amount } => {
+                    if amount.is_finite() && amount > 0.0 {
+                        self.heal_host_player(amount);
+                    }
+                }
+                MayaCombatEvent::InertiaShieldRegen { amount } => {
+                    if amount.is_finite() && amount > 0.0 && self.host_max_shield > 0.0 {
+                        self.host_shield = (self.host_shield + amount).min(self.host_max_shield);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(zone) = self.skill_runtime.active_cloud_kill_zone() {
+            let is_new = self.last_cloud_kill_center.is_none_or(|prev| {
+                (prev[0] - zone.origin[0]).abs() > 1.0
+                    || (prev[1] - zone.origin[1]).abs() > 1.0
+                    || (prev[2] - zone.origin[2]).abs() > 1.0
+            });
+            if is_new {
+                self.last_cloud_kill_center = Some(zone.origin);
+                self.pending_maya_vfx.push(MayaVfxEvent::CloudKill {
+                    center: zone.origin,
+                    radius_uu: zone.radius_uu,
+                    duration_sec: zone.remaining_sec.max(0.5),
+                });
+            }
+        } else {
+            self.last_cloud_kill_center = None;
+        }
+    }
+
+    /// Keeps a host-lifted enemy suspended at `orb_position[2]` while `phaselock_play` is active, and restores its
+    /// ground height when Phaselock finishes (only when `GameplayWorld` did not already lift the pawn itself).
+    pub(super) fn sync_host_phaselock_lift(&mut self, vm_lifted: bool) {
+        if self.phaselock_play.is_active() {
+            if let Some((locked_path, _)) = self.locked_phaselock_enemy.as_ref() {
+                self.sanctuary_range.set_phaselocked(locked_path, true);
+            }
+            if !vm_lifted
+                && let (Some((locked_path, _)), Some(orb_pos)) =
+                    (&self.locked_phaselock_enemy, self.phaselock_play.orb_position)
+                && let Some(snaps) = self.last_pawn_snapshots.as_mut()
+                && let Some(snap) = snaps.iter_mut().find(|s| s.actor.path == *locked_path)
+            {
+                snap.actor.location[2] = orb_pos[2];
+            }
+        } else {
+            self.sweet_release_triggered = false;
+            if let Some((locked_path, orig_z)) = self.locked_phaselock_enemy.take() {
+                self.sanctuary_range.set_phaselocked(&locked_path, false);
+                if self.gameplay.is_none()
+                    && let Some(snaps) = self.last_pawn_snapshots.as_mut()
+                    && let Some(snap) = snaps.iter_mut().find(|s| s.actor.path == locked_path)
+                {
+                    snap.actor.location[2] = orig_z;
+                }
+            }
+        }
+    }
+
+    /// Current down-state constraints active on this play simulation.
+    pub fn down_constraints(&self) -> DownConstraints {
+        self.down_constraints
+    }
+
+    /// One step's trigger: the script segment's, else the player's, held or latched since the last step (never while
+    /// the fly camera is on). The latch is used up by the step either way.
+    pub(super) fn trigger(&mut self, segment: Option<usize>) -> bool {
+        let latched = std::mem::take(&mut self.fire_latched);
+        match (&self.script, segment) {
+            (Some(cursor), Some(s)) => cursor.script().get(s).is_some_and(|s| s.fire),
+            (Some(_), None) => false,
+            (None, _) => (self.fire || latched) && self.fly.is_none(),
+        }
+    }
+
+    /// One step's one-shot gameplay actions (`interact`, `reload`, `phaselock`, `slot_select`): the script segment's
+    /// first tick, else the player's latched presses (never while the fly camera is on).
+    pub(super) fn step_actions(&mut self, segment: Option<usize>) -> (SegmentActions, i32) {
+        let player = SegmentActions {
+            interact: std::mem::take(&mut self.interact_latched),
+            reload: std::mem::take(&mut self.reload_latched),
+            phaselock: std::mem::take(&mut self.phaselock_latched),
+            slot_select: self.slot_select_latched.take(),
+            ..SegmentActions::none()
+        };
+        let cycle = std::mem::take(&mut self.slot_cycle_latched);
+        if self.fly.is_some() {
+            return (SegmentActions::none(), 0);
+        }
+        match (&self.script, segment) {
+            (Some(_), Some(seg)) => {
+                if self.segment_action_fired != Some(seg) {
+                    self.segment_action_fired = Some(seg);
+                    (self.script_actions.get(seg).copied().unwrap_or_default(), 0)
+                } else {
+                    (SegmentActions::none(), 0)
+                }
+            }
+            (Some(_), None) => (SegmentActions::none(), 0),
+            (None, _) => (player, cycle),
+        }
+    }
+
+    /// The label of brush `brush`'s placement.
+    pub(super) fn label(&self, brush: u32) -> String {
+        self.world
+            .brushes()
+            .get(brush as usize)
+            .and_then(|b| self.labels.get(b.source as usize))
+            .cloned()
+            .unwrap_or_else(|| format!("brush {brush}"))
+    }
+
+    /// Reports every script segment before `limit` not reported yet, at the steps and digest so far.
+    pub(super) fn report_segments_before(&mut self, limit: usize) {
+        let Some(cursor) = &self.script else { return };
+        let mut stats = self.stats.borrow_mut();
+        while self.reported < limit {
+            let Some(s) = cursor.script().get(self.reported) else { break };
+            let (steps, digest) = (stats.steps, stats.digest);
+            stats.segments.push((self.reported, s.name.to_string(), steps, digest));
+            self.reported = self.reported.saturating_add(1);
+        }
+    }
+
+    pub fn mover(&self) -> &Mover {
+        &self.mover
+    }
+
+    /// The next step's input and, for a script, the segment it comes from: the script's, or the player's (nothing
+    /// while the fly camera is on). `None`: the script is done.
+    pub(super) fn next_input(&mut self) -> Option<(Option<usize>, MoveInput)> {
+        if let Some(cursor) = self.script.as_mut() {
+            return cursor.next_input().map(|(segment, input)| (Some(segment), input));
+        }
+        if self.fly.is_some() {
+            return Some((None, MoveInput::default()));
+        }
+        let (opening_move_locked, opening_look_locked) =
+            self.early_campaign.as_ref().map_or((false, false), |ec| {
+                (ec.is_opening_movement_locked(), ec.is_opening_look_locked())
+            });
+        let axis = |plus: bool, minus: bool| f64::from(u8::from(plus)) - f64::from(u8::from(minus));
+        let (mut yaw, mut pitch) = std::mem::take(&mut self.turn);
+        let mut jump = std::mem::take(&mut self.jump);
+        let (forward, right) = if opening_move_locked {
+            jump = false;
+            (0.0, 0.0)
+        } else {
+            (
+                axis(self.held.forward, self.held.back),
+                axis(self.held.right, self.held.left),
+            )
+        };
+        if opening_look_locked {
+            yaw = 0;
+            pitch = 0;
+            self.ads_turn_rem = (0.0, 0.0);
+        }
+        Some((None, MoveInput::new(forward, right, jump, yaw, pitch)))
+    }
+
+    pub(super) fn hear(&mut self, input: &PlayInput) {
+        if input.toggle_fly {
+            self.stats.borrow_mut().fly_toggles += 1;
+            self.fly = match self.fly {
+                Some(_) => None,
+                None => Some(FlyCamera::at(self.view(1.0).eye, self.view(1.0).rotation)),
+            };
+        }
+        // Gate pawn inputs through active DownConstraints, Respawn cinematic, or open modal overlays (debug FlyCamera bypasses).
+        let modal_open = (self.front_end_menu.open
+            || self.vendors.is_open()
+            || self.inventory.is_open()
+            || self.pause_menu.open
+            || self.fast_travel_menu.open
+            || self.is_in_respawn_cinematic())
+            && self.fly.is_none();
+        self.interact_held = input.up && !modal_open && self.fly.is_none();
+        let mut effective = if modal_open {
+            PlayInput::default()
+        } else if self.down_constraints_active && self.fly.is_none() {
+            self.down_constraints.gate_play_input(*input)
+        } else {
+            *input
+        };
+        if self.fly.is_none()
+            && self.script.is_none()
+            && let Some(ec) = self.early_campaign.as_ref()
+        {
+            if ec.is_opening_movement_locked() {
+                effective.forward = false;
+                effective.back = false;
+                effective.left = false;
+                effective.right = false;
+                effective.jump = false;
+                effective.fast = false;
+            }
+            if ec.is_opening_look_locked() {
+                effective.yaw = 0;
+                effective.pitch = 0;
+                self.ads_turn_rem = (0.0, 0.0);
+            }
+        }
+        if effective.fast && !self.prev_heard_fast && !modal_open && self.fly.is_none() {
+            self.sprint_press_latched = true;
+        }
+        self.prev_heard_fast = effective.fast;
+        self.held = effective;
+        self.fire = effective.fire;
+        self.fire_latched |= effective.fire;
+        if modal_open {
+            self.ads_held = false;
+            self.sprint_press_latched = false;
+        }
+        if modal_open {
+            self.fire = false;
+            self.fire_latched = false;
+            self.jump = false;
+            self.turn = (0, 0);
+            self.ads_turn_rem = (0.0, 0.0);
+        }
+        match self.fly.as_mut() {
+            Some(fly) => {
+                fly.yaw = (f64::from(fly.yaw) + f64::from(input.yaw)).rem_euclid(65536.0) as f32;
+                fly.pitch = (fly.pitch + input.pitch as f32).clamp(-PITCH_LIMIT, PITCH_LIMIT);
+            }
+            None if self.script.is_none() => {
+                self.jump |= effective.jump;
+                let base_fov = if self.fov_deg.is_finite() {
+                    self.fov_deg
+                } else {
+                    PLAY_DEFAULT_FOV_DEG
+                };
+                let sens = self.ads_state.fov_sensitivity_scale(base_fov);
+                let (scaled_yaw, scaled_pitch) = if (sens - 1.0).abs() > 1e-6 {
+                    let raw_yaw = self.ads_turn_rem.0 + f64::from(effective.yaw) * sens;
+                    let raw_pitch = self.ads_turn_rem.1 + f64::from(effective.pitch) * sens;
+                    let int_yaw = raw_yaw.trunc();
+                    let int_pitch = raw_pitch.trunc();
+                    self.ads_turn_rem = (raw_yaw - int_yaw, raw_pitch - int_pitch);
+                    (trunc_i32_f64(int_yaw), trunc_i32_f64(int_pitch))
+                } else {
+                    self.ads_turn_rem = (0.0, 0.0);
+                    (effective.yaw, effective.pitch)
+                };
+                self.turn = (
+                    self.turn.0.saturating_add(scaled_yaw),
+                    self.turn.1.saturating_add(scaled_pitch),
+                );
+            }
+            None => {}
+        }
+    }
+
+    /// Queues one typed Inventory mouse command directly (for host tests without a window).
+    pub fn push_inventory_mouse(&mut self, cmd: InventoryMouseCommand) {
+        self.pending_inv_mouse.push(cmd);
+    }
+
+    /// Applies an [`InventoryActionOutcome`] onto loadout, arms feel, audio cues, and echo log.
+    pub(super) fn apply_inventory_outcome(
+        &mut self,
+        outcome: InventoryActionOutcome,
+        frame_world_audio_cues: &mut Vec<WorldAudioCue>,
+        frame_arms_action: &mut Option<ArmsAction>,
+    ) {
+        if let Some(cue) = outcome.audio_cue {
+            frame_world_audio_cues.push(cue);
+        }
+        if outcome.loadout_changed {
+            self.sync_loadout_mutation(frame_arms_action);
+        } else if outcome.active_slot_changed {
+            self.weapon_feel.kick_equip();
+            self.viewmodel_sway.reset();
+            self.crosshair_bloom = 0.0;
+            if let Some(slot) = self.loadout.as_ref().and_then(PlayLoadout::active_slot) {
+                self.gun = slot.gun.clone();
+                self.pending_gun_swap = Some(slot.gun.clone());
+                self.sync_active_weapon_skill_modifiers();
+                self.projectile_pattern_index = 0;
+            }
+            *frame_arms_action = Some(ArmsAction::Equip);
+        }
+        self.sync_equipped_shield_base_stats(true);
+        self.recompute_equipped_gear_stats(true);
+        if self.echo
+            && let Some(toast) = outcome.toast
+        {
+            println!("inventory: {toast}");
+        }
+    }
+
+    pub(super) fn hear_actions(&mut self, mut actions: PlayActions) {
+        if self.fly.is_some() || self.script.is_some() {
+            return;
+        }
+        if self.down_constraints_active {
+            if !self.down_constraints.allow_fire {
+                actions.reload = false;
+            }
+            if self.down_constraints.phase != DownPhase::Alive {
+                actions.interact = false;
+                actions.phaselock = false;
+            }
+        }
+        self.interact_latched |= actions.interact;
+        self.reload_latched |= actions.reload;
+        self.phaselock_latched |= actions.phaselock;
+        if let Some(slot) = actions.slot_select {
+            self.slot_select_latched = Some(slot);
+            self.slot_cycle_latched = 0;
+        }
+        if actions.slot_cycle != 0 {
+            self.slot_cycle_latched = self.slot_cycle_latched.saturating_add(actions.slot_cycle);
+        }
+        if actions.ui_nav != 0 {
+            self.ui_nav_latched = self.ui_nav_latched.saturating_add(actions.ui_nav);
+        }
+        if actions.ui_nav_x != 0 {
+            self.ui_nav_x_latched = self.ui_nav_x_latched.saturating_add(actions.ui_nav_x);
+        }
+        self.ui_tab_toggle_latched |= actions.ui_tab_toggle;
+        self.ui_confirm_latched |= actions.ui_confirm;
+        self.ui_cancel_latched |= actions.ui_cancel;
+        self.ui_inventory_toggle_latched |= actions.ui_inventory_toggle;
+        self.ui_panel_switch_latched |= actions.ui_panel_switch;
+        self.ui_compare_latched |= actions.ui_compare;
+        if actions.ui_sort != 0 {
+            self.ui_sort_latched = self.ui_sort_latched.saturating_add(actions.ui_sort);
+        }
+        self.ui_drop_latched |= actions.ui_drop;
+        self.ui_unequip_latched |= actions.ui_unequip;
+        self.ui_inspect_latched |= actions.ui_inspect;
+        if actions.ui_zoom != 0 {
+            self.ui_zoom_latched = self.ui_zoom_latched.saturating_add(actions.ui_zoom);
+        }
+        self.ui_mark_fav_latched |= actions.ui_mark_fav;
+        self.ui_mark_junk_latched |= actions.ui_mark_junk;
+        if let Some(tab) = actions.ui_status_tab_hotkey {
+            self.ui_status_tab_hotkey_latched = Some(tab);
+        }
+        if actions.ui_status_tab_cycle != 0 {
+            self.ui_status_tab_cycle_latched = self
+                .ui_status_tab_cycle_latched
+                .saturating_add(actions.ui_status_tab_cycle);
+        }
+        self.ui_skill_confirm_latched |= actions.ui_skill_confirm;
+        self.ui_skill_overview_latched |= actions.ui_skill_overview;
+        let standing_alive = self.host_down.phase() == DownPhase::Alive
+            && (!self.down_constraints_active || self.down_constraints.phase == DownPhase::Alive);
+        if standing_alive {
+            self.grenade_throw_latched |= actions.grenade_throw;
+            self.melee_latched |= actions.melee;
+        }
+        if let Some(ads) = actions.ads_held
+            && self.script_ads_override.is_none()
+        {
+            let can_ads = !self.is_unarmed()
+                && (!self.down_constraints_active || self.down_constraints.allow_fire);
+            self.ads_held = can_ads && ads;
+        }
+    }
+
+    /// The view at `alpha` (0: the step before the last, 1: the last) of the way between the last two steps.
+    pub(super) fn view(&self, alpha: f64) -> ViewPose {
+        if let Some(fly) = &self.fly {
+            return ViewPose { eye: fly.position, rotation: fly.rotation(), fly: true };
+        }
+        let eye = self.mover.eye();
+        let a = alpha.clamp(0.0, 1.0);
+        let lerp_eye = |i: usize| (self.prev_eye[i] + (eye[i] - self.prev_eye[i]) * a) as f32;
+        let lerp_loc = |i: usize| self.prev_location[i] + (self.mover.location[i] - self.prev_location[i]) * a;
+        let (min_pitch, max_pitch) = if self.down_constraints_active {
+            (
+                self.down_constraints.pitch_min.max(self.mover.params.view_pitch_min),
+                self.down_constraints.pitch_max.min(self.mover.params.view_pitch_max),
+            )
+        } else {
+            (self.mover.params.view_pitch_min, self.mover.params.view_pitch_max)
+        };
+        let (turn_yaw, turn_pitch) = if self.down_constraints_active && !self.down_constraints.allow_look {
+            (0, 0)
+        } else {
+            self.turn
+        };
+        // Apply BL2 `ow_combat::firing::Kick` (`WeaponFeel.view_kick`) purely as a view offset so
+        // `mover.view` never permanently shifts and returns cleanly to original aim
+        // (`WEAPON_PROJECTILES.md` section 10, confirmed live).
+        let view_kick = self.weapon_feel.view_kick();
+        let kick_pitch_ru = if view_kick.current_pitch.is_finite() {
+            trunc_i32_f64(view_kick.current_pitch.clamp(-16_384.0, 16_384.0).round())
+        } else {
+            0
+        };
+        let kick_yaw_ru = if view_kick.current_yaw.is_finite() {
+            trunc_i32_f64(view_kick.current_yaw.clamp(-16_384.0, 16_384.0).round())
+        } else {
+            0
+        };
+        let pitch = self
+            .mover
+            .view
+            .pitch
+            .saturating_add(turn_pitch)
+            .saturating_add(kick_pitch_ru)
+            .clamp(min_pitch, max_pitch);
+        let yaw = frame::normalize_axis(
+            self.mover
+                .view
+                .yaw
+                .wrapping_add(turn_yaw)
+                .wrapping_add(kick_yaw_ru),
+        );
+
+        // Apply progressive FFYL knock-down eye drop + Dutch roll and 3rd-person Bleed-Out death
+        // camera pull-back/orbit (Wave 2, AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED).
+        let down_camera = self.host_down.camera_overlay(self.sim_time_sec);
+        let roll = (f64::from(down_camera.roll_radians) * (65536.0 / std::f64::consts::TAU))
+            .round() as i32;
+        match self.host_down.phase() {
+            DownPhase::Downed => {
+                // Compute eye Z from `mover.location[2] + down_camera.eye_height_uu` so the knock-down
+                // eye drop eases smoothly from 70 -> 28 uu over 0.35 s with zero single-frame snap.
+                let loc = [lerp_loc(0), lerp_loc(1), lerp_loc(2)];
+                let eye_z = loc[2] + down_camera.eye_height_uu;
+                ViewPose {
+                    eye: [loc[0] as f32, loc[1] as f32, eye_z as f32],
+                    rotation: Rotator::new(pitch, yaw, roll),
+                    fly: false,
+                }
+            }
+            DownPhase::BleedingOut => {
+                // Smooth 3rd-person pull-back along -forward, +Z lift, and slow yaw orbit looking
+                // back toward Maya's downed body (clamped to collision walls to prevent clipping).
+                let loc = [lerp_loc(0), lerp_loc(1), lerp_loc(2)];
+                let target = [loc[0], loc[1], loc[2] + down_camera.eye_height_uu];
+                let orbit_units =
+                    (f64::from(down_camera.orbit_yaw_radians) * (65536.0 / std::f64::consts::TAU))
+                        .round() as i32;
+                let orbited_yaw = frame::normalize_axis(yaw.wrapping_add(orbit_units));
+                let [fwd, _, _] = rotator_axes(Rotator::new(0, orbited_yaw, 0));
+                let raw_cam = [
+                    target[0] - fwd[0] * down_camera.pull_back_uu,
+                    target[1] - fwd[1] * down_camera.pull_back_uu,
+                    target[2] + down_camera.pull_up_uu,
+                ];
+                let hit = self.world.trace(
+                    &Shape::Cylinder { radius: 8.0, half_height: 8.0 },
+                    target,
+                    raw_cam,
+                );
+                let frac = if hit.fraction.is_finite() && hit.fraction < 1.0 {
+                    (hit.fraction * 0.9).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let cam_eye = [
+                    target[0] + (raw_cam[0] - target[0]) * frac,
+                    target[1] + (raw_cam[1] - target[1]) * frac,
+                    target[2] + (raw_cam[2] - target[2]) * frac,
+                ];
+                let to_target = [
+                    target[0] - cam_eye[0],
+                    target[1] - cam_eye[1],
+                    target[2] - cam_eye[2],
+                ];
+                let dist = sqrt_f64(
+                    to_target[0] * to_target[0]
+                        + to_target[1] * to_target[1]
+                        + to_target[2] * to_target[2],
+                );
+                let (out_pitch, out_yaw) = if dist.is_finite() && dist > 1e-3 {
+                    let look = frame::direction_to_rotator([
+                        to_target[0] as f32,
+                        to_target[1] as f32,
+                        to_target[2] as f32,
+                    ]);
+                    let blend = (dist / 40.0).clamp(0.0, 1.0);
+                    let blended_pitch =
+                        (f64::from(pitch) + f64::from(look.pitch - pitch) * blend).round() as i32;
+                    (blended_pitch, look.yaw)
+                } else {
+                    (pitch, orbited_yaw)
+                };
+                ViewPose {
+                    eye: [cam_eye[0] as f32, cam_eye[1] as f32, cam_eye[2] as f32],
+                    rotation: Rotator::new(out_pitch, out_yaw, roll),
+                    fly: false,
+                }
+            }
+            DownPhase::Alive | DownPhase::Respawning => {
+                let eye_loc = [lerp_eye(0), lerp_eye(1), lerp_eye(2)];
+                if matches!(self.host_down.respawn_stage(), RespawnStage::ReMaterializing { .. })
+                    && let Some((cam_loc, cam_yaw, cam_pitch)) = self.host_down.rerez_camera_pose(
+                        self.rerez_station_loc,
+                        self.rerez_exit_loc,
+                        self.rerez_exit_yaw_rad,
+                        eye_loc,
+                    )
+                {
+                    let yaw_ru = frame::normalize_axis(
+                        (f64::from(cam_yaw) * (65536.0 / std::f64::consts::TAU)).round() as i32,
+                    );
+                    let pitch_ru =
+                        (f64::from(cam_pitch) * (65536.0 / std::f64::consts::TAU)).round() as i32;
+                    return ViewPose {
+                        eye: cam_loc,
+                        rotation: Rotator::new(pitch_ru, yaw_ru, 0),
+                        fly: false,
+                    };
+                }
+                ViewPose {
+                    eye: eye_loc,
+                    rotation: Rotator::new(pitch, yaw, self.mover.view.roll),
+                    fly: false,
+                }
+            }
+        }
+    }
+
+    pub(super) fn finished(&self) -> bool {
+        self.quit_requested || self.script.as_ref().is_some_and(ScriptCursor::done)
+    }
+
+
+}
