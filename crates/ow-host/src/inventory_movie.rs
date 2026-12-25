@@ -359,6 +359,58 @@ pub fn format_backpack_count_spaced(used: usize, capacity: usize) -> String {
     }
 }
 
+/// Formats the full backpack capacity header surfaced on full inventory headers and ground-loot
+/// cards (`"Backpack 12/12 — FULL"` when at or above capacity, `"Backpack 5/12"` when open;
+/// Wave 8A #5, **UNVERIFIED** live in-game).
+pub fn format_backpack_capacity_header(used: usize, capacity: usize) -> String {
+    if capacity > 0 && used >= capacity {
+        format!("Backpack {used}/{capacity} — FULL")
+    } else if capacity > 0 {
+        format!("Backpack {used}/{capacity}")
+    } else {
+        format!("Backpack {used}")
+    }
+}
+
+/// Formats the compact storage capacity plate string (`"12/12 — FULL"` when full, otherwise
+/// `"{used} / {capacity}"` via [`format_backpack_count_spaced`]; **UNVERIFIED** live).
+pub fn format_backpack_plate_text(used: usize, capacity: usize) -> String {
+    if capacity > 0 && used >= capacity {
+        format!("{used}/{capacity} — FULL")
+    } else {
+        format_backpack_count_spaced(used, capacity)
+    }
+}
+
+/// Projects the inventory backpack capacity header stage rectangle into target viewport pixels
+/// across `1280x720`, `1920x1080`, `2560x1440`, `3840x2160` and degenerate `0x0`/`1x1`/non-finite
+/// viewports with zero panics and strictly ordered finite bounds (**UNVERIFIED** host layout).
+pub fn compute_inventory_header_viewport_bounds(viewport_w: f64, viewport_h: f64) -> [f64; 4] {
+    // Stage rect `[x_min, y_min, x_max, y_max]` for the right-hand backpack header/plate on the
+    // `1280x720` StatusMenu reference canvas (`UNVERIFIED` host layout).
+    const HEADER_STAGE_RECT: [f64; 4] = [760.0, 84.0, 1188.0, 134.0];
+    let w = if viewport_w.is_finite() && viewport_w > 0.0 {
+        viewport_w
+    } else {
+        STATUS_MENU_STAGE_WIDTH
+    };
+    let h = if viewport_h.is_finite() && viewport_h > 0.0 {
+        viewport_h
+    } else {
+        STATUS_MENU_STAGE_HEIGHT
+    };
+    let scale = (w / STATUS_MENU_STAGE_WIDTH).min(h / STATUS_MENU_STAGE_HEIGHT);
+    let scaled_w = STATUS_MENU_STAGE_WIDTH * scale;
+    let scaled_h = STATUS_MENU_STAGE_HEIGHT * scale;
+    let ox = (w - scaled_w) * 0.5;
+    let oy = (h - scaled_h) * 0.5;
+    let x0 = (ox + HEADER_STAGE_RECT[0] * scale).clamp(0.0, w);
+    let y0 = (oy + HEADER_STAGE_RECT[1] * scale).clamp(0.0, h);
+    let x1 = (ox + HEADER_STAGE_RECT[2] * scale).clamp(x0, w);
+    let y1 = (oy + HEADER_STAGE_RECT[3] * scale).clamp(y0, h);
+    [x0, y0, x1, y1]
+}
+
 /// Maps a [`WeaponFamily`] to its `inventory.ammo.highlight` frame label.
 pub const fn ammo_highlight_frame_for_weapon_family(family: WeaponFamily) -> &'static str {
     match family {
@@ -678,6 +730,17 @@ pub const fn compare_arrow_label(arrow: CompareArrow) -> &'static str {
         CompareArrow::Better => "up",
         CompareArrow::Worse => "down",
         CompareArrow::Equal | CompareArrow::None => "blank",
+    }
+}
+
+/// Maps a [`CompareArrow`] to its crisp readable delta glyph (`"▲"` green upgrade, `"▼"` red
+/// downgrade, `"="` equal, `""` none; **UNVERIFIED** host presentation).
+pub const fn compare_arrow_glyph(arrow: CompareArrow) -> &'static str {
+    match arrow {
+        CompareArrow::Better => "▲",
+        CompareArrow::Worse => "▼",
+        CompareArrow::Equal => "=",
+        CompareArrow::None => "",
     }
 }
 
@@ -1372,21 +1435,39 @@ impl CurrencyAndSduReadout {
         )
     }
 
+    /// Formats the backpack slot counter header (`"Backpack 12/12 — FULL"` when full, else
+    /// `"Backpack N/MAX"`; **UNVERIFIED**).
+    pub fn backpack_header(&self) -> String {
+        format_backpack_capacity_header(self.backpack_used, self.backpack_max_slots)
+    }
+
     /// Formats a compact `$WillowBody` Flash HTML readout combining Cash, Eridium, and Backpack
-    /// SDU slot usage (`UNVERIFIED`).
+    /// SDU slot usage (highlighting `— FULL` in red when at capacity; `UNVERIFIED`).
     pub fn format_flash_html(&self) -> String {
         let cap_col = if self.backpack_full {
             COMPARE_WORSE_HEX
         } else {
             CARD_TEXT_COLOUR
         };
+        let cap_label = if self.backpack_full {
+            format!("{} — FULL", self.capacity_display)
+        } else {
+            self.capacity_display.clone()
+        };
         format!(
             "<font face=\"$WillowBody\" size=\"15\"><font color=\"#{CREDITS_TEXT_HEX:06x}\">{}</font>   <font color=\"#{ERIDIUM_TEXT_HEX:06x}\">{}</font>   <font color=\"#{cap_col:06x}\">BACKPACK {}</font></font>",
             escape_flash_html(&self.cash_display),
             escape_flash_html(&self.eridium_display),
-            escape_flash_html(&self.capacity_display),
+            escape_flash_html(&cap_label),
         )
     }
+}
+
+fn compact_compare_key(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
 }
 
 /// Canonical stat categories for side-by-side item compare delta formatting (`UNVERIFIED`).
@@ -1401,39 +1482,90 @@ pub enum CompareStatKind {
     ShieldRechargeRate,
     ShieldRechargeDelay,
     FuseTime,
+    BlastRadius,
+    ClassModBonus,
     Other { higher_is_better: Option<bool> },
 }
 
 impl CompareStatKind {
-    /// Classifies a stat row key (or label fallback) into a [`CompareStatKind`], preserving explicit
-    /// `higher_is_better` polarity for unrecognized keys (`UNVERIFIED`).
+    /// Classifies a stat row key (or label fallback) into a [`CompareStatKind`] across ALL weapon,
+    /// shield, grenade, and class mod stats, preserving explicit `higher_is_better` polarity for
+    /// unrecognized keys and strictly treating `ReloadTime`/`ReloadSpeed`, `RechargeDelay`, and
+    /// `FuseTime` as lower-is-better (`UNVERIFIED`).
     pub fn from_stat_key(key: &str, higher_is_better_fallback: Option<bool>) -> Self {
-        match key.trim().to_ascii_lowercase().as_str() {
-            "damage" | "dmg" => CompareStatKind::Damage,
+        let compact = compact_compare_key(key);
+        match compact.as_str() {
+            "damage"
+            | "dmg"
+            | "weapondamage"
+            | "grenadedamage"
+            | "burndamage"
+            | "shockdamage"
+            | "corrosivedamage"
+            | "explosivedamage"
+            | "ampdamage"
+            | "novadamage"
+            | "roiddamage"
+            | "spikedamage" => CompareStatKind::Damage,
             "accuracy" | "acc" => CompareStatKind::Accuracy,
-            "fire_rate" | "firerate" | "fire rate" => CompareStatKind::FireRate,
-            "reload_speed" | "reloadspeed" | "reload_time" | "reload" | "reload speed" => {
-                CompareStatKind::ReloadSpeed
-            }
-            "magazine_size" | "mag_size" | "magazine" | "magazine size" => {
+            "firerate" | "rateoffire" => CompareStatKind::FireRate,
+            "reloadspeed" | "reloadtime" | "reload" => CompareStatKind::ReloadSpeed,
+            "magazinesize" | "magsize" | "magazine" | "clipsize" | "clip" => {
                 CompareStatKind::MagazineSize
             }
-            "capacity" | "shield_capacity" | "shield capacity" => CompareStatKind::ShieldCapacity,
-            "recharge_rate" | "shield_recharge_rate" | "recharge rate" => {
-                CompareStatKind::ShieldRechargeRate
-            }
-            "recharge_delay" | "shield_recharge_delay" | "recharge delay" => {
+            "capacity" | "shieldcapacity" => CompareStatKind::ShieldCapacity,
+            "rechargerate" | "shieldrechargerate" => CompareStatKind::ShieldRechargeRate,
+            "rechargedelay" | "shieldrechargedelay" | "delay" => {
                 CompareStatKind::ShieldRechargeDelay
             }
-            "fuse_time" | "fusetime" | "fuse time" => CompareStatKind::FuseTime,
-            _ => CompareStatKind::Other {
-                higher_is_better: higher_is_better_fallback,
-            },
+            "fusetime" | "grenadefusetime" | "fuse" => CompareStatKind::FuseTime,
+            "blastradius" | "grenadeblastradius" | "radius" => CompareStatKind::BlastRadius,
+            "smgdamage"
+            | "gundamage"
+            | "pistoldamage"
+            | "shotgundamage"
+            | "sniperdamage"
+            | "assaultrifledamage"
+            | "launcherdamage"
+            | "meleedamage"
+            | "critdamage"
+            | "criticaldamage"
+            | "criticalhitdamage"
+            | "cooldownrate"
+            | "actionskillcooldown"
+            | "actionskillcooldownrate"
+            | "maxhealth"
+            | "healthregen"
+            | "teamhealthregen"
+            | "elementalchance"
+            | "effectchance"
+            | "ignitechance"
+            | "electrocutechance"
+            | "corrodechance"
+            | "slagchance"
+            | "absorbchance"
+            | "elementalresistance"
+            | "reloadspeedbonus"
+            | "shieldcapacitybonus" => CompareStatKind::ClassModBonus,
+            _ => {
+                if compact.contains("delay")
+                    || compact.contains("fusetime")
+                    || compact.contains("reloadtime")
+                {
+                    CompareStatKind::Other {
+                        higher_is_better: Some(false),
+                    }
+                } else {
+                    CompareStatKind::Other {
+                        higher_is_better: higher_is_better_fallback,
+                    }
+                }
+            }
         }
     }
 
-    /// True when a numerically larger value is better (`false` for Reload Speed, Shield Recharge
-    /// Delay, and Grenade Fuse Time where fewer seconds is better; `UNVERIFIED`).
+    /// True when a numerically larger value is better (`false` for Reload Speed / `ReloadTime`,
+    /// Shield `RechargeDelay`, and Grenade `FuseTime` where fewer seconds is better; `UNVERIFIED`).
     pub const fn higher_is_better(self) -> Option<bool> {
         match self {
             CompareStatKind::Damage
@@ -1441,7 +1573,9 @@ impl CompareStatKind {
             | CompareStatKind::FireRate
             | CompareStatKind::MagazineSize
             | CompareStatKind::ShieldCapacity
-            | CompareStatKind::ShieldRechargeRate => Some(true),
+            | CompareStatKind::ShieldRechargeRate
+            | CompareStatKind::BlastRadius
+            | CompareStatKind::ClassModBonus => Some(true),
             CompareStatKind::ReloadSpeed
             | CompareStatKind::ShieldRechargeDelay
             | CompareStatKind::FuseTime => Some(false),
@@ -1464,8 +1598,132 @@ pub struct StatCompareDelta {
     pub quality_sign: &'static str,
     /// Tint color (`COMPARE_BETTER_HEX` green, `COMPARE_WORSE_HEX` red, `COMPARE_EQUAL_HEX` neutral).
     pub color_hex: u32,
-    /// Escaped Flash HTML snippet (`<font color="#58e058">+12</font>` etc.).
+    /// Escaped Flash HTML snippet (`<font color="#58e058">▲ (+12)</font>` etc.).
     pub flash_html: String,
+}
+
+impl StatCompareDelta {
+    /// Crisp Unicode delta glyph (`"▲"` green upgrade, `"▼"` red downgrade, `"="` equal, `""` none;
+    /// **UNVERIFIED**).
+    pub const fn arrow_glyph(&self) -> &'static str {
+        compare_arrow_glyph(self.arrow)
+    }
+
+    /// Plain-text delta string pairing [`Self::arrow_glyph`] with [`Self::formatted_delta`]
+    /// (e.g. `"▲ +24"`, `"▼ -2.5"`, `"= 0.0"`, `""` when incomparable; **UNVERIFIED**).
+    pub fn format_arrow_delta_text(&self) -> String {
+        let glyph = self.arrow_glyph();
+        if glyph.is_empty() || self.formatted_delta.is_empty() {
+            String::new()
+        } else {
+            format!("{glyph} {}", self.formatted_delta)
+        }
+    }
+}
+
+fn is_non_finite_card_token(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    if matches!(lower.as_str(), "nan" | "inf" | "infinity" | "nans" | "infs") {
+        return true;
+    }
+    if let Some((left, right)) = lower.split_once('x')
+        && (!left.is_empty() || !right.is_empty())
+        && (matches!(left, "nan" | "inf" | "infinity")
+            || matches!(right, "nan" | "inf" | "infinity"))
+    {
+        return true;
+    }
+    false
+}
+
+/// Formats an unsigned/signed finite value using pure integer math (N6 clean, zero Rust float
+/// format specs) for card fallback display (**UNVERIFIED**).
+fn format_unsigned_or_signed_fixed(value: f64, decimals: u8) -> Option<String> {
+    if !value.is_finite() {
+        return None;
+    }
+    let dec = decimals.min(2);
+    let scale: u64 = match dec {
+        0 => 1,
+        1 => 10,
+        _ => 100,
+    };
+    let clamped = value.clamp(-1.0e12, 1.0e12);
+    let scaled_f = (clamped * scale as f64).round();
+    if !scaled_f.is_finite() {
+        return None;
+    }
+    let signed = scaled_f as i64;
+    let sign = if signed < 0 { "-" } else { "" };
+    let mag = signed.unsigned_abs();
+    let whole = mag / scale;
+    let frac = mag % scale;
+    Some(match dec {
+        0 => format!("{sign}{whole}"),
+        1 => format!("{sign}{whole}.{frac}"),
+        _ => format!("{sign}{whole}.{frac:02}"),
+    })
+}
+
+/// Scrubs non-finite float tokens (`"NaN"`, `"inf"`, `"-inf"`, `"Infinity"`, `"NaNx6"`, etc.)
+/// out of item card stat display strings before formatting into Flash/Ruffle so cards NEVER print
+/// `"NaN"` or `"inf"`. Falls back to formatting finite `fallback_value` (with optional `pellets`),
+/// or `"--"` if no finite fallback exists (**UNVERIFIED** host guard).
+pub fn scrub_card_stat_value_text(
+    raw: &str,
+    fallback_value: Option<f64>,
+    pellets: Option<u32>,
+    decimals: u8,
+) -> String {
+    let trimmed = raw.trim();
+    let has_bad_token = trimmed
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .any(is_non_finite_card_token);
+    if !trimmed.is_empty() && !has_bad_token {
+        return trimmed.to_string();
+    }
+    if let Some(val) = fallback_value.filter(|v| v.is_finite())
+        && let Some(mut formatted) = format_unsigned_or_signed_fixed(val, decimals)
+    {
+        if let Some(p) = pellets.filter(|&p| p > 1) {
+            formatted.push_str(&format!("x{p}"));
+        }
+        return formatted;
+    }
+    "--".to_string()
+}
+
+fn find_matching_compare_stat<'a>(
+    stat: &InventoryStatRowView,
+    other_stats: &'a [InventoryStatRowView],
+) -> Option<&'a InventoryStatRowView> {
+    if let Some(exact) = other_stats.iter().find(|c| c.key == stat.key) {
+        return Some(exact);
+    }
+    let compact_key = compact_compare_key(&stat.key);
+    if !compact_key.is_empty()
+        && let Some(norm) = other_stats
+            .iter()
+            .find(|c| compact_compare_key(&c.key) == compact_key)
+    {
+        return Some(norm);
+    }
+    let trimmed_label = stat.label.trim();
+    if !trimmed_label.is_empty() {
+        return other_stats
+            .iter()
+            .find(|c| c.label.trim().eq_ignore_ascii_case(trimmed_label));
+    }
+    None
+}
+
+fn resolve_compare_stat_kind(stat: &InventoryStatRowView) -> CompareStatKind {
+    let by_key = CompareStatKind::from_stat_key(&stat.key, stat.higher_is_better);
+    if !matches!(by_key, CompareStatKind::Other { higher_is_better: None }) {
+        return by_key;
+    }
+    CompareStatKind::from_stat_key(&stat.label, stat.higher_is_better)
 }
 
 /// Formats a finite signed number with `0..=2` decimal places using pure integer math (no Rust
@@ -1504,13 +1762,14 @@ pub fn format_signed_fixed(value: f64, decimals: u8) -> Option<String> {
 }
 
 /// Computes a formatted side-by-side stat compare delta for `stat` against `other_stats` with full
-/// NaN/Inf guards (`UNVERIFIED`).
+/// NaN/Inf guards and strict lower-is-better handling for `ReloadTime`, `RechargeDelay`, and
+/// `FuseTime` (`UNVERIFIED`).
 pub fn format_stat_compare_delta(
     stat: &InventoryStatRowView,
     other_stats: &[InventoryStatRowView],
 ) -> StatCompareDelta {
-    let kind = CompareStatKind::from_stat_key(&stat.key, stat.higher_is_better);
-    let Some(other) = other_stats.iter().find(|c| c.key == stat.key) else {
+    let kind = resolve_compare_stat_kind(stat);
+    let Some(other) = find_matching_compare_stat(stat, other_stats) else {
         return StatCompareDelta {
             key: stat.key.clone(),
             label: stat.label.clone(),
@@ -1541,7 +1800,9 @@ pub fn format_stat_compare_delta(
         };
     }
 
-    let polarity = stat.higher_is_better.or_else(|| kind.higher_is_better());
+    // Known stat categories enforce canonical polarity (strictly lower-is-better for ReloadTime,
+    // RechargeDelay, and FuseTime), falling back to `stat.higher_is_better` for custom stats.
+    let polarity = kind.higher_is_better().or(stat.higher_is_better);
     let arrow = match polarity {
         None => CompareArrow::Equal,
         Some(higher_is_better) => {
@@ -1562,13 +1823,14 @@ pub fn format_stat_compare_delta(
         CompareArrow::Equal => ("=", COMPARE_EQUAL_HEX),
         CompareArrow::None => ("", COMPARE_EQUAL_HEX),
     };
+    let arrow_glyph = compare_arrow_glyph(arrow);
     let formatted_delta = format_signed_fixed(raw_delta, stat.decimals).unwrap_or_default();
     let flash_html = if formatted_delta.is_empty() {
         String::new()
     } else {
         format!(
             "<font face=\"$WillowBody\" size=\"{CARD_TEXT_SIZE}\" color=\"#{color_hex:06x}\">{} ({})</font>",
-            escape_flash_html(quality_sign),
+            escape_flash_html(arrow_glyph),
             escape_flash_html(&formatted_delta),
         )
     };
@@ -1623,19 +1885,26 @@ fn format_flash_font(html_body: &str, size: u32, tint: u32, align: Option<&str>)
     }
 }
 
-/// Formats a stat value for `ItemCard.statN.mainField`, rendering multi-pellet suffixes like `21x7`
-/// with a smaller gold `x7` matching `tools/hud_overlay/item_card.js:194-197`.
+/// Formats a stat value for `ItemCard.statN.mainField`, scrubbing non-finite `"NaN"`/`"inf"`
+/// tokens first and rendering multi-pellet suffixes like `21x7` with a smaller gold `x7`
+/// matching `tools/hud_overlay/item_card.js:194-197`.
 fn format_stat_main_html(stat: &InventoryStatRowView) -> String {
+    let clean_display = scrub_card_stat_value_text(
+        &stat.display,
+        Some(f64::from(stat.value)),
+        stat.pellets,
+        stat.decimals,
+    );
     if let Some(pellets) = stat.pellets.filter(|&p| p > 1) {
         let suffix = format!("x{pellets}");
-        if let Some(prefix) = stat.display.strip_suffix(&suffix) {
+        if let Some(prefix) = clean_display.strip_suffix(&suffix) {
             return format!(
                 "{}<font size=\"{PROJECTILE_COUNT_SIZE}\" color=\"#{CARD_PROJECTILE_COLOUR:06x}\">{suffix}</font>",
                 escape_flash_html(prefix),
             );
         }
     }
-    if let Some((left, right)) = stat.display.split_once('x')
+    if let Some((left, right)) = clean_display.split_once('x')
         && !left.is_empty()
         && !right.is_empty()
         && left.chars().all(|c| c.is_ascii_digit() || c == '.')
@@ -1646,20 +1915,21 @@ fn format_stat_main_html(stat: &InventoryStatRowView) -> String {
             escape_flash_html(left),
         );
     }
-    escape_flash_html(&stat.display)
+    escape_flash_html(&clean_display)
 }
 
 /// Computes a compare arrow for `stat` against `other_stats` (`tools/hud_overlay/item_card.js:134-143`),
-/// used for the secondary `compareCard` so both cards show matching green-up / red-down arrows.
+/// strictly enforcing lower-is-better polarity for `ReloadTime`, `RechargeDelay`, and `FuseTime`
+/// and guarding against `NaN`/`Inf` inputs.
 fn compute_compare_arrow(
     stat: &InventoryStatRowView,
     other_stats: &[InventoryStatRowView],
 ) -> CompareArrow {
-    let Some(other) = other_stats.iter().find(|c| c.key == stat.key) else {
+    let Some(other) = find_matching_compare_stat(stat, other_stats) else {
         return CompareArrow::None;
     };
-    let kind = CompareStatKind::from_stat_key(&stat.key, stat.higher_is_better);
-    let Some(higher_is_better) = stat.higher_is_better.or_else(|| kind.higher_is_better()) else {
+    let kind = resolve_compare_stat_kind(stat);
+    let Some(higher_is_better) = kind.higher_is_better().or(stat.higher_is_better) else {
         return CompareArrow::Equal;
     };
     let v = f64::from(stat.value) * f64::from(stat.pellets.unwrap_or(1).max(1));
@@ -3782,13 +4052,18 @@ impl Bl2InventoryDriver {
             || self.last.backpack_capacity != Some(view.backpack_capacity)
             || mode_changed
         {
-            let cap_text = format_backpack_count_spaced(view.backpack_used, view.backpack_capacity);
+            let cap_text = format_backpack_plate_text(view.backpack_used, view.backpack_capacity);
             let backpack_full =
                 view.backpack_capacity > 0 && view.backpack_used >= view.backpack_capacity;
+            let header_title = if backpack_full {
+                format_backpack_capacity_header(view.backpack_used, view.backpack_capacity)
+            } else {
+                "BACKPACK".to_string()
+            };
             self.invoke_raw(
                 player,
                 "inventory.SetStorageInfoCardTitle",
-                &[AsValue::String("BACKPACK".to_string())],
+                &[AsValue::String(header_title)],
             )?;
             self.invoke_raw(
                 player,
@@ -5438,13 +5713,19 @@ impl Bl2InventoryDriver {
             } else {
                 stat.icon.clone()
             };
+            let clean_display = scrub_card_stat_value_text(
+                &stat.display,
+                Some(f64::from(stat.value)),
+                stat.pellets,
+                stat.decimals,
+            );
             self.invoke_raw(
                 player,
                 &format!("{card}.SetTopStat"),
                 &[
                     AsValue::Number(idx as f64),
                     AsValue::String(stat.label.clone()),
-                    AsValue::String(stat.display.clone()),
+                    AsValue::String(clean_display),
                     AsValue::String(arrow.to_string()),
                     AsValue::String(String::new()),
                     AsValue::String(icon),

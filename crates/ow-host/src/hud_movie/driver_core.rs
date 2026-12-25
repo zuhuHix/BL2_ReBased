@@ -1,5 +1,559 @@
 use super::*;
 
+/// Root MovieClip name for the host Full-Backpack / Ammo-Full pickup-denied HUD banner
+/// (`_root.__ow_denied_toast`, Wave 8A #5; **UNVERIFIED** live in-game).
+pub(super) const HUD_DENIED_TOAST_ROOT_CLIP: &str = "__ow_denied_toast";
+/// Depth on `_root` for `_root.__ow_denied_toast` (above `__ow_weapon_card` at `19_100`,
+/// below `__ow_xp_popups` at `19_200` and `__ow_boss_card` at `19_500`; **UNVERIFIED**).
+pub(super) const HUD_DENIED_TOAST_ROOT_DEPTH: f64 = 19_150.0;
+/// Default display lifetime in seconds for pickup-denied HUD banners (**UNVERIFIED** host tuning).
+pub(super) const HUD_DENIED_TOAST_DEFAULT_DURATION_SEC: f32 = 2.6;
+/// Minimum clamped display lifetime in seconds for pickup-denied HUD banners (**UNVERIFIED**).
+pub(super) const HUD_DENIED_TOAST_MIN_DURATION_SEC: f32 = 0.5;
+/// Maximum clamped display lifetime in seconds for pickup-denied HUD banners (**UNVERIFIED**).
+pub(super) const HUD_DENIED_TOAST_MAX_DURATION_SEC: f32 = 8.0;
+/// Trailing smooth alpha fade-out window in seconds before hiding (**UNVERIFIED** host tuning).
+pub(super) const HUD_DENIED_TOAST_FADE_OUT_SEC: f32 = 0.35;
+/// Reference `1280x720` stage bounds `[x_min, y_min, x_max, y_max]` for `_root.__ow_denied_toast`
+/// (centered above crosshair and clear of `_root.__ow_weapon_card`; **UNVERIFIED** host layout).
+pub(super) const HUD_DENIED_TOAST_STAGE_RECT: [f64; 4] = [430.0, 128.0, 850.0, 186.0];
+/// Reference `1280x720` stage bounds `[x_min, y_min, x_max, y_max]` for `_root.__ow_weapon_card`
+/// (**UNVERIFIED** host layout).
+pub(super) const HUD_WEAPON_CARD_STAGE_RECT: [f64; 4] = [716.0, 200.0, 1060.0, 520.0];
+
+fn is_non_finite_numeric_token(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    if matches!(lower.as_str(), "nan" | "inf" | "infinity" | "nans" | "infs") {
+        return true;
+    }
+    if let Some((left, right)) = lower.split_once('x')
+        && (!left.is_empty() || !right.is_empty())
+        && (matches!(left, "nan" | "inf" | "infinity")
+            || matches!(right, "nan" | "inf" | "infinity"))
+    {
+        return true;
+    }
+    false
+}
+
+/// Scrubs non-finite float strings (`"NaN"`, `"inf"`, `"-inf"`, `"Infinity"`, `"NaNx6"`, etc.)
+/// out of HUD ground-loot card stat values so cards never print `"NaN"` or `"inf"`, while leaving
+/// ordinary words (`"Info"`, `"Reinforced"`) and finite numbers intact (**UNVERIFIED** host guard).
+pub(super) fn scrub_hud_stat_text(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "--".to_string();
+    }
+    let has_bad_token = trimmed
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .any(is_non_finite_numeric_token);
+    if has_bad_token {
+        "--".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Formats a finite stat value using pure integer math (N6 clean, zero float format specs),
+/// returning `"--"` for any `NaN`/`Inf` input (**UNVERIFIED** host formatter).
+pub(super) fn format_scrubbed_hud_stat_value(
+    value: f64,
+    pellets: Option<u32>,
+    decimals: u8,
+    suffix: &str,
+) -> String {
+    if !value.is_finite() {
+        return "--".to_string();
+    }
+    let dec = decimals.min(2);
+    let scale: u64 = match dec {
+        0 => 1,
+        1 => 10,
+        _ => 100,
+    };
+    let clamped = value.clamp(-1.0e12, 1.0e12);
+    let scaled_f = (clamped * scale as f64).round();
+    if !scaled_f.is_finite() {
+        return "--".to_string();
+    }
+    let signed = scaled_f as i64;
+    let sign = if signed < 0 { "-" } else { "" };
+    let mag = signed.unsigned_abs();
+    let whole = mag / scale;
+    let frac = mag % scale;
+    let mut out = match dec {
+        0 => format!("{sign}{whole}"),
+        1 => format!("{sign}{whole}.{frac}"),
+        _ => format!("{sign}{whole}.{frac:02}"),
+    };
+    if let Some(p) = pellets.filter(|&p| p > 1) {
+        let _ = write!(out, "x{p}");
+    }
+    let clean_suffix = suffix.trim();
+    if !clean_suffix.is_empty() {
+        out.push_str(clean_suffix);
+    }
+    out
+}
+
+fn compact_stat_key(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// Resolves whether a higher numeric value is better (`Some(true)`) or lower is better
+/// (`Some(false)`) across all weapon, shield, grenade, and class mod stats (**UNVERIFIED**).
+///
+/// Strictly treats `ReloadTime` / `ReloadSpeed`, `RechargeDelay` / `ShieldRechargeDelay`, and
+/// `FuseTime` / `GrenadeFuseTime` as lower-is-better (`Some(false)`).
+pub(super) fn stat_polarity_higher_is_better(stat_name: &str) -> Option<bool> {
+    let key = compact_stat_key(stat_name);
+    if key.is_empty() {
+        return None;
+    }
+    match key.as_str() {
+        "reloadtime"
+        | "reloadspeed"
+        | "reload"
+        | "rechargedelay"
+        | "shieldrechargedelay"
+        | "delay"
+        | "fusetime"
+        | "grenadefusetime"
+        | "fuse" => Some(false),
+        "damage"
+        | "dmg"
+        | "weapondamage"
+        | "grenadedamage"
+        | "gundamage"
+        | "smgdamage"
+        | "pistoldamage"
+        | "shotgundamage"
+        | "sniperdamage"
+        | "assaultrifledamage"
+        | "launcherdamage"
+        | "meleedamage"
+        | "critdamage"
+        | "criticaldamage"
+        | "criticalhitdamage"
+        | "elementaldamage"
+        | "burndamage"
+        | "shockdamage"
+        | "corrosivedamage"
+        | "explosivedamage"
+        | "ampdamage"
+        | "novadamage"
+        | "roiddamage"
+        | "spikedamage"
+        | "accuracy"
+        | "acc"
+        | "firerate"
+        | "rateoffire"
+        | "magazinesize"
+        | "magsize"
+        | "magazine"
+        | "clipsize"
+        | "clip"
+        | "capacity"
+        | "shieldcapacity"
+        | "rechargerate"
+        | "shieldrechargerate"
+        | "blastradius"
+        | "grenadeblastradius"
+        | "radius"
+        | "elementalchance"
+        | "effectchance"
+        | "ignitechance"
+        | "electrocutechance"
+        | "corrodechance"
+        | "slagchance"
+        | "absorbchance"
+        | "maxhealth"
+        | "healthregen"
+        | "teamhealthregen"
+        | "cooldownrate"
+        | "actionskillcooldownrate"
+        | "actionskillcooldown"
+        | "elementalresistance"
+        | "shieldcapacitybonus"
+        | "reloadspeedbonus" => Some(true),
+        _ => {
+            if key.contains("delay") || key.contains("fusetime") || key.contains("reloadtime") {
+                Some(false)
+            } else if key.contains("damage")
+                || key.contains("capacity")
+                || key.contains("accuracy")
+                || key.contains("firerate")
+                || key.contains("recharge")
+                || key.contains("radius")
+                || key.contains("chance")
+                || key.contains("health")
+                || key.contains("regen")
+                || key.contains("cooldown")
+                || key.contains("resist")
+                || key.contains("crit")
+                || key.contains("bonus")
+                || key.contains("shield")
+            {
+                Some(true)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Classifies a [`Bl2HudState::status_toast`] string into `(dedupe_key, header, detail)` when it
+/// represents a Full-Backpack or Ammo-Full pickup refusal; returns `None` for normal status toasts
+/// so mission/Second Wind toasts remain untouched (**UNVERIFIED** host classifier).
+pub(super) fn parse_pickup_denied_status_toast(raw: &str) -> Option<(String, String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("backpack") && lower.contains("full") {
+        let detail = if trimmed.eq_ignore_ascii_case("backpack full") {
+            "Backpack FULL — Hold [E] to Equip".to_string()
+        } else {
+            trimmed.to_string()
+        };
+        return Some((
+            "backpack_full".to_string(),
+            "BACKPACK FULL".to_string(),
+            detail,
+        ));
+    }
+    if lower.contains("ammo") && lower.contains("full") {
+        let family_slug = if lower.contains("pistol") {
+            "pistol"
+        } else if lower.contains("smg") {
+            "smg"
+        } else if lower.contains("shotgun") {
+            "shotgun"
+        } else if lower.contains("sniper") {
+            "sniper"
+        } else if lower.contains("rocket") || lower.contains("launcher") {
+            "launcher"
+        } else if lower.contains("assault") || lower.contains("rifle") {
+            "ar"
+        } else if lower.contains("grenade") {
+            "grenade"
+        } else {
+            "all"
+        };
+        let header = trimmed.to_ascii_uppercase();
+        let detail = if family_slug == "all" {
+            "All Ammo reserves at maximum capacity".to_string()
+        } else {
+            format!("{trimmed} — at maximum capacity")
+        };
+        return Some((format!("ammo_full:{family_slug}"), header, detail));
+    }
+    None
+}
+
+impl HudLootCompareArrow {
+    /// Crisp Unicode delta glyph (`"▲"` upgrade, `"▼"` downgrade, `"="` equal, `""` none;
+    /// **UNVERIFIED** host presentation).
+    pub const fn delta_glyph(self) -> &'static str {
+        match self {
+            Self::Better => "▲",
+            Self::Worse => "▼",
+            Self::Equal => "=",
+            Self::None => "",
+        }
+    }
+
+    /// Accent color hex for ground-loot compare card stat deltas (`#68FF82` green upgrade,
+    /// `#FF6E6E` red downgrade, `#B8C8D8` equal, `#FFFFFF` none; **UNVERIFIED**).
+    pub const fn color_hex(self) -> &'static str {
+        match self {
+            Self::Better => "#68FF82",
+            Self::Worse => "#FF6E6E",
+            Self::Equal => "#B8C8D8",
+            Self::None => "#FFFFFF",
+        }
+    }
+
+    /// Compares a candidate stat value against an optional equipped baseline across ALL weapon,
+    /// shield, grenade, and class mod stats, strictly respecting lower-is-better stats
+    /// (`ReloadTime`, `RechargeDelay`, `FuseTime`) and scrubbing `NaN`/`Inf` inputs
+    /// (**UNVERIFIED**).
+    pub fn compare_stat_values(stat_name: &str, candidate: f64, equipped: Option<f64>) -> Self {
+        if !candidate.is_finite() {
+            return Self::None;
+        }
+        let Some(eq_val) = equipped.filter(|v| v.is_finite()) else {
+            return Self::None;
+        };
+        let Some(higher_is_better) = stat_polarity_higher_is_better(stat_name) else {
+            return Self::None;
+        };
+        let delta = candidate - eq_val;
+        if !delta.is_finite() {
+            return Self::None;
+        }
+        if delta.abs() <= 1.0e-3 {
+            Self::Equal
+        } else if (higher_is_better && delta > 0.0) || (!higher_is_better && delta < 0.0) {
+            Self::Better
+        } else {
+            Self::Worse
+        }
+    }
+}
+
+impl HudGroundLootStatRow {
+    /// Builds a scrubbed, polarity-aware [`HudGroundLootStatRow`] from numeric `candidate` and
+    /// `equipped` values across weapon/shield/grenade/classmod stats. Non-finite inputs never
+    /// format `"NaN"` or `"inf"` (formatting `"--"` with [`HudLootCompareArrow::None`]; **UNVERIFIED**).
+    pub fn from_compared_stat(
+        label: &str,
+        candidate: f64,
+        equipped: Option<f64>,
+        pellets: Option<u32>,
+        decimals: u8,
+        suffix: &str,
+    ) -> Self {
+        let mult = f64::from(pellets.unwrap_or(1).max(1));
+        let cand_total = if candidate.is_finite() {
+            candidate * mult
+        } else {
+            f64::NAN
+        };
+        let value = format_scrubbed_hud_stat_value(candidate, pellets, decimals, suffix);
+        let compare = HudLootCompareArrow::compare_stat_values(label, cand_total, equipped);
+        Self::new(label.trim(), value, compare)
+    }
+
+    /// Returns a copy whose display `value` is scrubbed of `"NaN"` / `"inf"` tokens.
+    pub fn scrubbed(&self) -> Self {
+        let mut clean = self.sanitized();
+        clean.value = scrub_hud_stat_text(&clean.value);
+        clean
+    }
+
+    /// Formats the scrubbed stat value paired with its `▲` / `▼` / `=` comparison glyph
+    /// (**UNVERIFIED** host readability helper).
+    pub fn formatted_value_with_arrow(&self) -> String {
+        let val = scrub_hud_stat_text(&self.value);
+        let glyph = self.compare.delta_glyph();
+        if glyph.is_empty() {
+            val
+        } else {
+            format!("{val} {glyph}")
+        }
+    }
+}
+
+impl HudGroundLootCardView {
+    /// Returns a sanitized copy with every stat row's text scrubbed so `"NaN"` / `"inf"` never
+    /// reach `p1.outerequip.equipcard` (**UNVERIFIED** host guard).
+    pub fn with_scrubbed_stats(&self) -> Self {
+        let mut clean = self.sanitized();
+        for row in &mut clean.stat_rows {
+            row.value = scrub_hud_stat_text(&row.value);
+        }
+        clean
+    }
+
+    /// Updates `action_prompt` with the live backpack slot counter (`"Backpack 12/12 — FULL"` when
+    /// at capacity) plus `Hold [E] Equip` guidance when direct-swap is available (**UNVERIFIED**).
+    pub fn with_backpack_capacity_prompt(
+        mut self,
+        used: usize,
+        capacity: usize,
+        can_direct_equip: bool,
+    ) -> Self {
+        let prompt = if capacity > 0 && used >= capacity {
+            if can_direct_equip {
+                format!("Backpack {used}/{capacity} — FULL  |  Hold [E] Equip")
+            } else {
+                format!("Backpack {used}/{capacity} — FULL")
+            }
+        } else if capacity > 0 {
+            if can_direct_equip {
+                format!("[E] Pick Up ({used}/{capacity})  |  Hold [E] Equip")
+            } else {
+                format!("[E] Pick Up ({used}/{capacity})")
+            }
+        } else if can_direct_equip {
+            "[E] Pick Up  |  Hold [E] Equip".to_string()
+        } else {
+            "[E] Pick Up".to_string()
+        };
+        self.action_prompt = Some(prompt);
+        self
+    }
+}
+
+impl GroundLootStatRow {
+    /// Builds a scrubbed, polarity-aware [`GroundLootStatRow`] for `_root.__ow_weapon_card` across
+    /// all weapon, shield, grenade, and class mod stats. Respects lower-is-better stats
+    /// (`ReloadTime`, `RechargeDelay`, `FuseTime`) and scrubs `NaN`/`Inf` to `"--"` (**UNVERIFIED**).
+    pub fn from_compared_stat(
+        label: &str,
+        candidate: f64,
+        equipped: Option<f64>,
+        pellets: Option<u32>,
+        decimals: u8,
+        suffix: &str,
+    ) -> Self {
+        let mult = f64::from(pellets.unwrap_or(1).max(1));
+        let cand_total = if candidate.is_finite() {
+            candidate * mult
+        } else {
+            f64::NAN
+        };
+        let value_text = format_scrubbed_hud_stat_value(candidate, pellets, decimals, suffix);
+        let arrow = HudLootCompareArrow::compare_stat_values(label, cand_total, equipped);
+        let delta = match arrow {
+            HudLootCompareArrow::Better => 1_i8,
+            HudLootCompareArrow::Worse => -1_i8,
+            HudLootCompareArrow::Equal | HudLootCompareArrow::None => 0_i8,
+        };
+        Self::new(label.trim(), value_text, delta)
+    }
+
+    /// Returns a sanitized copy with `value_text` scrubbed of `"NaN"` / `"inf"` tokens.
+    pub fn scrubbed(&self) -> Self {
+        let mut clean = self.sanitized();
+        clean.value_text = scrub_hud_stat_text(&clean.value_text);
+        clean
+    }
+
+    /// Crisp delta glyph (`"▲"` upgrade, `"▼"` downgrade, `"="` equal; **UNVERIFIED**).
+    pub const fn arrow_glyph(&self) -> &'static str {
+        if self.compare_delta > 0 {
+            "▲"
+        } else if self.compare_delta < 0 {
+            "▼"
+        } else {
+            "="
+        }
+    }
+}
+
+impl GroundLootCardSnapshot {
+    /// Returns a sanitized copy with every stat row scrubbed of `"NaN"` / `"inf"` tokens.
+    pub fn with_scrubbed_stats(&self) -> Self {
+        let mut clean = self.sanitized();
+        for row in &mut clean.stat_rows {
+            row.value_text = scrub_hud_stat_text(&row.value_text);
+        }
+        clean
+    }
+
+    /// Formats the backpack slot counter shown on full/active ground-loot cards
+    /// (`"Backpack 12/12 — FULL"` when at capacity, `"Backpack 5/12"` when open; **UNVERIFIED**).
+    pub fn format_backpack_slot_header(used: usize, capacity: usize) -> String {
+        if capacity > 0 && used >= capacity {
+            format!("Backpack {used}/{capacity} — FULL")
+        } else if capacity > 0 {
+            format!("Backpack {used}/{capacity}")
+        } else {
+            format!("Backpack {used}")
+        }
+    }
+
+    /// Formats the `Hold [E] Equip` / `Hold [E] Take All` action label with NaN-safe progress
+    /// percentage when a hold is actively charging (**UNVERIFIED** host prompt).
+    pub fn format_hold_action_prompt(
+        can_direct_equip: bool,
+        take_all_available: bool,
+        hold_progress: f32,
+    ) -> Option<String> {
+        let base = match (can_direct_equip, take_all_available) {
+            (true, true) => "Hold [E] Equip / Take All",
+            (true, false) => "Hold [E] Equip",
+            (false, true) => "Hold [E] Take All",
+            (false, false) => return None,
+        };
+        let progress = sanitize_unit_frac(hold_progress);
+        let pct = (f64::from(progress) * 100.0).round().clamp(0.0, 100.0) as u32;
+        if pct == 0 {
+            Some(base.to_string())
+        } else {
+            Some(format!("{base} ({pct}%)"))
+        }
+    }
+
+    /// Surfaces backpack slot capacity (`"Backpack 12/12 — FULL"` when at capacity) and
+    /// `Hold [E] Equip` / `Hold [E] Take All` progress directly on this ground-loot card so the
+    /// player instantly knows why normal `[E]` pickup failed or that Hold-`[E]` can direct-swap
+    /// (**UNVERIFIED** host UX polish).
+    pub fn apply_backpack_capacity_prompts(
+        &mut self,
+        used: usize,
+        capacity: usize,
+        can_direct_equip: bool,
+        take_all_available: bool,
+        hold_progress: f32,
+    ) {
+        let clamped_progress = sanitize_unit_frac(hold_progress);
+        self.hold_progress_0_to_1 = clamped_progress;
+        self.primary_prompt = if capacity > 0 && used >= capacity {
+            Self::format_backpack_slot_header(used, capacity)
+        } else if capacity > 0 {
+            format!("[E] Pick Up  ({used}/{capacity})")
+        } else {
+            "[E] Pick Up".to_string()
+        };
+        self.hold_prompt =
+            Self::format_hold_action_prompt(can_direct_equip, take_all_available, clamped_progress);
+    }
+}
+
+impl HudViewportLayout {
+    /// Projects a `1280x720` stage rect `[x_min, y_min, x_max, y_max]` into target viewport
+    /// pixels, clamping strictly inside `[0, viewport_width] x [0, viewport_height]` with finite
+    /// ordered bounds (`x0 <= x1`, `y0 <= y1`) and zero panics on degenerate viewports
+    /// (**UNVERIFIED** host helper).
+    pub fn project_stage_rect_clamped(&self, stage_rect: [f64; 4]) -> [f64; 4] {
+        let sx0 = if stage_rect[0].is_finite() {
+            stage_rect[0].clamp(0.0, HUD_STAGE_WIDTH)
+        } else {
+            0.0
+        };
+        let sy0 = if stage_rect[1].is_finite() {
+            stage_rect[1].clamp(0.0, HUD_STAGE_HEIGHT)
+        } else {
+            0.0
+        };
+        let sx1 = if stage_rect[2].is_finite() {
+            stage_rect[2].clamp(sx0, HUD_STAGE_WIDTH)
+        } else {
+            sx0
+        };
+        let sy1 = if stage_rect[3].is_finite() {
+            stage_rect[3].clamp(sy0, HUD_STAGE_HEIGHT)
+        } else {
+            sy0
+        };
+        let p0 = self.project_stage_to_viewport(sx0, sy0);
+        let p1 = self.project_stage_to_viewport(sx1, sy1);
+        let max_w = if self.viewport_width.is_finite() && self.viewport_width > 0.0 {
+            self.viewport_width
+        } else {
+            HUD_STAGE_WIDTH
+        };
+        let max_h = if self.viewport_height.is_finite() && self.viewport_height > 0.0 {
+            self.viewport_height
+        } else {
+            HUD_STAGE_HEIGHT
+        };
+        let x0 = p0[0].clamp(0.0, max_w);
+        let y0 = p0[1].clamp(0.0, max_h);
+        let x1 = p1[0].clamp(x0, max_w);
+        let y1 = p1[1].clamp(y0, max_h);
+        [x0, y0, x1, y1]
+    }
+}
+
 impl Bl2HudDriver {
     /// Creates a new driver bound to a loaded `UI_HUD/HUD.swf` [`MovieHandle`].
     pub fn new(movie: MovieHandle) -> Self {
@@ -472,11 +1026,12 @@ impl Bl2HudDriver {
     /// diff-pushed on the next [`Self::sync_state`] / [`Self::tick`] / [`Self::sync_after_advance`]
     /// (Lane WF5; AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** live in-game).
     ///
-    /// Inputs are sanitized and clamped (`rarity_color_rgb` to `0.0..=1.0`, `level_req` to `0..=99`,
-    /// `value_credits` to `0..=99_999_999`, `stat_rows` capped at [`MAX_GROUND_LOOT_STAT_ROWS`] = 7).
+    /// Inputs are sanitized, clamped, and scrubbed so non-finite `"NaN"`/`"inf"` stat text never
+    /// reaches Flash (`rarity_color_rgb` to `0.0..=1.0`, `level_req` to `0..=99`, `value_credits`
+    /// to `0..=99_999_999`, `stat_rows` capped at [`MAX_GROUND_LOOT_STAT_ROWS`] = 7).
     /// Passing `None` hides `p1.outerequip` (`"off"` + `_visible = false`) cleanly.
     pub fn sync_ground_loot_card(&mut self, card: Option<&HudGroundLootCardView>) {
-        self.desired_ground_loot_card = card.map(HudGroundLootCardView::sanitized);
+        self.desired_ground_loot_card = card.map(HudGroundLootCardView::with_scrubbed_stats);
     }
 
     /// Returns the currently queued sanitized [`HudGroundLootCardView`], or `None` when hidden.
@@ -490,14 +1045,157 @@ impl Bl2HudDriver {
     /// red flavor text, primary prompt, and `Hold [E] Equip` progress bar; Lane WD-1, **UNVERIFIED** live).
     ///
     /// Additive to [`Self::sync_ground_loot_card`] so existing callers and `HudSnapshot` initializers
-    /// remain 100% backwards-compatible. Passing `None` hides `_root.__ow_weapon_card` cleanly.
+    /// remain 100% backwards-compatible. Scrubs `"NaN"`/`"inf"` stat strings cleanly. Passing `None`
+    /// hides `_root.__ow_weapon_card` cleanly.
     pub fn set_ground_loot_card(&mut self, card: Option<&GroundLootCardSnapshot>) {
-        self.desired_weapon_card = card.map(GroundLootCardSnapshot::sanitized);
+        self.desired_weapon_card = card.map(GroundLootCardSnapshot::with_scrubbed_stats);
     }
 
     /// Returns the currently queued sanitized [`GroundLootCardSnapshot`], or `None` when hidden.
     pub fn ground_loot_card(&self) -> Option<&GroundLootCardSnapshot> {
         self.desired_weapon_card.as_ref()
+    }
+
+    /// Displays or refreshes (coalescing without stacking or flickering) the Full-Backpack HUD
+    /// denied toast (`_root.__ow_denied_toast`) showing `"Backpack {used}/{capacity} — FULL"` and
+    /// Hold-`[E]` direct-equip guidance (**UNVERIFIED** host tuning).
+    pub fn show_backpack_full_toast(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        used: usize,
+        capacity: usize,
+    ) -> Result<(), MovieError> {
+        let cap_header = if capacity > 0 {
+            let eff_used = used.max(capacity);
+            format!("Backpack {eff_used}/{capacity} — FULL  |  Hold [E] to Equip")
+        } else {
+            "Backpack FULL  |  Hold [E] to Equip".to_string()
+        };
+        self.show_pickup_denied_toast(
+            player,
+            "backpack_full",
+            "BACKPACK FULL",
+            &cap_header,
+            HUD_DENIED_TOAST_DEFAULT_DURATION_SEC,
+        )
+    }
+
+    /// Displays or refreshes (coalescing without stacking or flickering) an Ammo-Full HUD denied
+    /// toast (`_root.__ow_denied_toast`) for `ammo_label` (e.g. `"Pistol"`, `"SMG"`, `"Shotgun"`,
+    /// or empty for `"ALL AMMO FULL"`; **UNVERIFIED** host tuning).
+    pub fn show_ammo_full_toast(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        ammo_label: &str,
+    ) -> Result<(), MovieError> {
+        let clean = ammo_label.trim();
+        let (dedupe_key, header, detail) = if clean.is_empty() {
+            (
+                "ammo_full:all".to_string(),
+                "ALL AMMO FULL".to_string(),
+                "All ammo reserves at maximum capacity".to_string(),
+            )
+        } else {
+            let slug = compact_stat_key(clean);
+            let upper = clean.to_ascii_uppercase();
+            (
+                format!("ammo_full:{slug}"),
+                format!("{upper} AMMO FULL"),
+                format!("{clean} ammo reserve at maximum capacity"),
+            )
+        };
+        self.show_pickup_denied_toast(
+            player,
+            &dedupe_key,
+            &header,
+            &detail,
+            HUD_DENIED_TOAST_DEFAULT_DURATION_SEC,
+        )
+    }
+
+    /// Displays or coalesces a pickup-denied HUD banner on persistent `_root.__ow_denied_toast`
+    /// with finite lifetime decay (**UNVERIFIED** host tuning). Repeated calls with the same
+    /// `dedupe_key` while visible refresh `remainingSec` and increment `repeatCount` in-place
+    /// without stacking clips or flickering visibility.
+    pub fn show_pickup_denied_toast(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        dedupe_key: &str,
+        header: &str,
+        detail: &str,
+        duration_sec: f32,
+    ) -> Result<(), MovieError> {
+        self.sync_pickup_denied_toast_clip(player, dedupe_key, header, detail, duration_sec)
+    }
+
+    /// Returns `Some((header, detail, remaining_sec, repeat_count))` while `_root.__ow_denied_toast`
+    /// is actively visible and unexpired, or `None` when hidden/expired.
+    pub fn active_denied_toast(
+        &self,
+        player: &mut RuffleMoviePlayer,
+    ) -> Result<Option<(String, String, f32, u32)>, MovieError> {
+        self.read_active_denied_toast(player)
+    }
+
+    /// Immediately clears and hides `_root.__ow_denied_toast` if present.
+    pub fn clear_denied_toast(&mut self, player: &mut RuffleMoviePlayer) -> Result<(), MovieError> {
+        self.hide_denied_toast_clip(player)
+    }
+
+    /// Reference `1280x720` stage bounds `[x_min, y_min, x_max, y_max]` for `_root.__ow_denied_toast`
+    /// (**UNVERIFIED** host layout).
+    pub const fn denied_toast_stage_bounds() -> [f64; 4] {
+        HUD_DENIED_TOAST_STAGE_RECT
+    }
+
+    /// Reference `1280x720` stage bounds `[x_min, y_min, x_max, y_max]` for `_root.__ow_weapon_card`
+    /// (**UNVERIFIED** host layout).
+    pub const fn weapon_card_stage_bounds() -> [f64; 4] {
+        HUD_WEAPON_CARD_STAGE_RECT
+    }
+
+    /// Projects `_root.__ow_denied_toast` into target viewport pixels for any resolution
+    /// (`1280x720`, `1920x1080`, `2560x1440`, `3840x2160`) with strict finite clamping and zero
+    /// panics on `0x0`, `1x1`, negative, `NaN`, or `Inf` viewports (**UNVERIFIED**).
+    pub fn denied_toast_viewport_bounds(viewport_w: f64, viewport_h: f64) -> [f64; 4] {
+        let layout = compute_hud_viewport_layout(viewport_w, viewport_h);
+        layout.project_stage_rect_clamped(HUD_DENIED_TOAST_STAGE_RECT)
+    }
+
+    /// Projects `_root.__ow_weapon_card` into target viewport pixels for any resolution
+    /// (`1280x720`, `1920x1080`, `2560x1440`, `3840x2160`) with strict finite clamping and zero
+    /// panics on `0x0`, `1x1`, negative, `NaN`, or `Inf` viewports (**UNVERIFIED**).
+    pub fn weapon_card_viewport_bounds(viewport_w: f64, viewport_h: f64) -> [f64; 4] {
+        let layout = compute_hud_viewport_layout(viewport_w, viewport_h);
+        layout.project_stage_rect_clamped(HUD_WEAPON_CARD_STAGE_RECT)
+    }
+
+    /// Validates and computes viewport-clamped bounds for `_root.__ow_denied_toast` (recording
+    /// safe finite anchor coords when the clip exists) with zero panics on `0x0`/`1x1` viewports
+    /// (**UNVERIFIED**).
+    pub fn apply_denied_toast_viewport(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        viewport_w: f64,
+        viewport_h: f64,
+    ) -> Result<[f64; 4], MovieError> {
+        let bounds = Self::denied_toast_viewport_bounds(viewport_w, viewport_h);
+        if matches!(
+            player.get_variable(self.movie, &format!("{HUD_DENIED_TOAST_ROOT_CLIP}._visible"))?,
+            AsValue::Bool(_)
+        ) {
+            self.set_number(
+                player,
+                &format!("{HUD_DENIED_TOAST_ROOT_CLIP}._x"),
+                HUD_DENIED_TOAST_STAGE_RECT[0],
+            )?;
+            self.set_number(
+                player,
+                &format!("{HUD_DENIED_TOAST_ROOT_CLIP}._y"),
+                HUD_DENIED_TOAST_STAGE_RECT[1],
+            )?;
+        }
+        Ok(bounds)
     }
 
     /// Advances the HUD movie by `delta_seconds`, completes the boot sequence if needed, and diff-pushes
@@ -591,6 +1289,7 @@ impl Bl2HudDriver {
             if let Some((_, elapsed)) = self.world_discovery_elapsed.as_mut() {
                 *elapsed += delta_seconds;
             }
+            self.tick_denied_toast_decay(player, delta_seconds)?;
         }
         let pending_bkgd = if delta_seconds.is_finite() && delta_seconds > 0.0 {
             std::mem::take(&mut self.pending_mission_bkgd_widths)
@@ -732,6 +1431,7 @@ impl Bl2HudDriver {
             self.sync_world_waypoint(player, None, false)?;
             self.sync_xp_popups(player, &[], false)?;
             self.sync_weapon_card_overlay(player, false)?;
+            self.sync_denied_toast_from_state(player, None, false)?;
             self.sync_minimap_extra_overlay(player, false, None)?;
             self.sync_reload_prompt(player, state, true)?;
             return Ok(());
@@ -1459,10 +2159,17 @@ impl Bl2HudDriver {
         self.sync_training_text(player)?;
         self.sync_cash_delta(player)?;
 
-        // 15. Native BL2 ground-loot comparison card (`p1.outerequip` / `p1.outerequip.equipcard`)
-        //     and additive in-world `Weapon_Card` inspection popup (`_root.__ow_weapon_card`; Lane WD-1, UNVERIFIED).
+        // 15. Native BL2 ground-loot comparison card (`p1.outerequip` / `p1.outerequip.equipcard`),
+        //     additive in-world `Weapon_Card` inspection popup (`_root.__ow_weapon_card`; Lane WD-1,
+        //     UNVERIFIED), and Full-Backpack / Ammo-Full pickup-denied toast (`_root.__ow_denied_toast`;
+        //     Wave 8A #5, UNVERIFIED).
         self.sync_ground_loot_card_movie(player)?;
         self.sync_weapon_card_overlay(player, state.hud_booted && !health_bootup_in_flight)?;
+        self.sync_denied_toast_from_state(
+            player,
+            state.status_toast.as_deref(),
+            state.hud_booted && !health_bootup_in_flight,
+        )?;
 
         // 16. Native BL2 target enemy bar (`p1.ring`) & dedicated boss bar (`p1.bossModule`).
         // Matches `WillowHUDGFxMovie.UpdateCurrentTarget` (`docs/verification/NATIVE_HUD_RING_AND_NOTIFICATIONS.md`):
