@@ -456,7 +456,7 @@ pub fn smooth_pan_clamped(
         1.0
     };
     let blended = [cx + (tx - cx) * t, cy + (ty - cy) * t];
-    clamp_pan(blended, player_movie, rect, scale_percent)
+    clamp_pan_bounded(blended, player_movie, rect, scale_percent)
 }
 
 /// Computes one pan step as a fraction of the map's current pixel size

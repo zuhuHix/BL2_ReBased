@@ -803,6 +803,27 @@ fn is_sanctuary_destination(loc: &FastTravelLocationEntry) -> bool {
         || loc.display_name.trim().eq_ignore_ascii_case("sanctuary")
 }
 
+/// Returns `true` when `station_id` or `display_name` identifies a hidden arrival/respawn anchor
+/// or send-only station (e.g. `Glacial_P`'s `FastTravelStation_2`, `FastTravelMachine_Hidden`, or
+/// `bSendOnly` markers) that must never be exposed as a selectable Fast Travel destination
+/// (`UNVERIFIED` host heuristic).
+pub fn is_hidden_or_send_only_station_hint(station_id: &str, display_name: &str) -> bool {
+    let matches_token = |raw: &str| -> bool {
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return false;
+        }
+        lower.contains("fasttravelmachine_hidden")
+            || lower.contains("bsendonly")
+            || lower.contains("send_only")
+            || lower.contains("sendonly")
+            || lower == "fasttravelstation_2"
+            || lower.ends_with(".fasttravelstation_2")
+            || lower.ends_with("_fasttravelstation_2")
+    };
+    matches_token(station_id) || matches_token(display_name)
+}
+
 /// Builds the vertical-slice destination catalog (`Glacial_P`, `SouthernShelf_P`, `Ice_P`,
 /// `Sanctuary_P`) merged with any additional runtime-supplied cooked station rows (`UNVERIFIED`).
 pub fn build_vertical_slice_stations(
@@ -826,9 +847,10 @@ pub fn build_vertical_slice_stations(
 
     for (map_stem, station_id, display_name) in VERTICAL_SLICE_MAPS {
         let key = normalize_map_key(map_stem);
-        let cooked_match = cooked_rows
-            .iter()
-            .find(|c| normalize_map_key(&c.map_package_name) == key);
+        let cooked_match = cooked_rows.iter().find(|c| {
+            normalize_map_key(&c.map_package_name) == key
+                && !is_hidden_or_send_only_station_hint(&c.station_id, &c.display_name)
+        });
         let profile = map_zone_profile_for(map_stem);
         let is_current = !current_key.is_empty() && key == current_key;
         let discovered = is_discovered_key(&key);
@@ -860,6 +882,8 @@ pub fn build_vertical_slice_stations(
         if key.is_empty() || seen_keys.iter().any(|s| s == &key) {
             continue;
         }
+        let send_only =
+            is_hidden_or_send_only_station_hint(&cooked.station_id, &cooked.display_name);
         let is_current = cooked.is_current_map || (!current_key.is_empty() && key == current_key);
         let discovered = cooked.installed && (is_discovered_key(&key) || discovered_maps.is_empty());
         let entry =
@@ -867,6 +891,7 @@ pub fn build_vertical_slice_stations(
         stations.push(
             FastTravelStationMeta::new(entry)
                 .with_discovered(discovered)
+                .with_send_only(send_only)
                 .with_discovery_order(order_counter),
         );
         seen_keys.push(key);
@@ -4928,6 +4953,45 @@ mod tests {
             &["Glacial_P", "SouthernShelf_P", "Sanctuary_P", "Grass_P"],
             &[cooked_extra],
         );
+        // Also confirm a hidden/send-only Glacial_P anchor (`FastTravelStation_2`) never shadows
+        // `GlacialIgloo` and an extra `FastTravelMachine_Hidden` row is marked `send_only`.
+        let hidden_glacial = InstalledTravelDestination {
+            station_id: "TheWorld.PersistentLevel.FastTravelStation_2".to_string(),
+            display_name: "Hidden Spawn".to_string(),
+            map_package_name: "Glacial_P".to_string(),
+            upk_path: None,
+            is_current_map: false,
+            installed: true,
+        };
+        let real_glacial = InstalledTravelDestination {
+            station_id: "GlacialIgloo".to_string(),
+            display_name: "Claptrap's Place".to_string(),
+            map_package_name: "Glacial_P".to_string(),
+            upk_path: None,
+            is_current_map: false,
+            installed: true,
+        };
+        let extra_hidden = InstalledTravelDestination {
+            station_id: "FastTravelMachine_Hidden".to_string(),
+            display_name: "Secret Anchor".to_string(),
+            map_package_name: "HiddenAnchor_P".to_string(),
+            upk_path: None,
+            is_current_map: false,
+            installed: true,
+        };
+        let filtered = build_vertical_slice_stations(
+            "Sanctuary_P",
+            &["Glacial_P", "SouthernShelf_P", "Ice_P", "Sanctuary_P"],
+            &[hidden_glacial, real_glacial, extra_hidden],
+        );
+        assert_eq!(filtered[0].entry.id, "GlacialIgloo");
+        assert_eq!(filtered[0].entry.display_name, "Claptrap's Place");
+        let hidden_idx = filtered
+            .iter()
+            .position(|s| s.entry.id == "FastTravelMachine_Hidden")
+            .unwrap();
+        assert!(filtered[hidden_idx].send_only);
+        assert_eq!(filter_travelable_stations(&filtered).len(), 4);
         // Glacial_P, SouthernShelf_P, Ice_P (undiscovered!), Sanctuary_P, Grass_P.
         assert_eq!(stations.len(), 5);
         assert!(stations.iter().any(|s| s.entry.outpost_name == "Glacial_P" && s.discovered));
