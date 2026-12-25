@@ -35,6 +35,14 @@ impl CookedChapter3Anchors {
             || self.reiss_camp.is_some_and(is_finite_vec3)
             || self.sanctuary_gate.is_some_and(is_finite_vec3)
     }
+
+    /// Returns `true` when all three Chapter 3 landmark anchors (`catch_a_ride_terminal`,
+    /// `reiss_camp`, and `sanctuary_gate`) are populated with finite coordinates.
+    pub fn is_complete(&self) -> bool {
+        self.catch_a_ride_terminal.is_some_and(is_finite_vec3)
+            && self.reiss_camp.is_some_and(is_finite_vec3)
+            && self.sanctuary_gate.is_some_and(is_finite_vec3)
+    }
 }
 
 #[derive(Default)]
@@ -42,6 +50,7 @@ pub(super) struct Chapter3AnchorCandidates {
     pub(super) catch_a_ride_primary: Vec<(String, [f32; 3])>,
     pub(super) catch_a_ride_fallback: Vec<(String, [f32; 3])>,
     pub(super) reiss_camp: Vec<(String, [f32; 3])>,
+    pub(super) reiss_camp_fallback: Vec<(String, [f32; 3])>,
     pub(super) sanctuary_gate_primary: Vec<(String, [f32; 3])>,
     pub(super) sanctuary_gate_fallback: Vec<(String, [f32; 3])>,
 }
@@ -54,11 +63,13 @@ impl Chapter3AnchorCandidates {
         };
         let catch_a_ride_terminal = pick(&mut self.catch_a_ride_primary)
             .or_else(|| pick(&mut self.catch_a_ride_fallback));
+        let reiss_camp =
+            pick(&mut self.reiss_camp).or_else(|| pick(&mut self.reiss_camp_fallback));
         let sanctuary_gate = pick(&mut self.sanctuary_gate_primary)
             .or_else(|| pick(&mut self.sanctuary_gate_fallback));
         CookedChapter3Anchors {
             catch_a_ride_terminal,
-            reiss_camp: pick(&mut self.reiss_camp),
+            reiss_camp,
             sanctuary_gate,
         }
         .sanitized()
@@ -89,6 +100,7 @@ pub(super) fn scan_package_for_chapter3_anchors(pkg: &Package, out: &mut Chapter
         let is_interactive = class_short.eq_ignore_ascii_case("WillowInteractiveObject");
         let is_level_travel = class_short.eq_ignore_ascii_case("LevelTravelStation");
         let is_ai_pawn = class_short.eq_ignore_ascii_case("WillowAIPawn");
+        let is_interp_actor = class_short.eq_ignore_ascii_case("InterpActor");
         let is_pop_den = matches!(
             class_short,
             "PopulationOpportunityDen"
@@ -101,6 +113,7 @@ pub(super) fn scan_package_for_chapter3_anchors(pkg: &Package, out: &mut Chapter
             && !is_level_travel
             && !is_ai_pawn
             && !is_pop_den
+            && !is_interp_actor
         {
             continue;
         }
@@ -123,7 +136,11 @@ pub(super) fn scan_package_for_chapter3_anchors(pkg: &Package, out: &mut Chapter
                 && let Ok(def_path) = pkg.path_of(def_ref)
             {
                 let def_lower = def_path.to_ascii_lowercase();
-                if def_lower.contains("catcharideterminal") || def_lower.contains("catcharide") {
+                if def_lower.contains("catcharideterminal")
+                    || def_lower.contains("catcharide")
+                    || def_lower.contains("mo_ep3_networkinterfaceinstall")
+                    || def_lower.contains("networkinterfaceinstall")
+                {
                     out.catch_a_ride_fallback.push((sort_key.clone(), location));
                 }
                 if def_lower.contains("mo_ep3_outergatecomm")
@@ -148,8 +165,17 @@ pub(super) fn scan_package_for_chapter3_anchors(pkg: &Package, out: &mut Chapter
         let matches_any = |needle: &str| hints_lower.iter().any(|h| h.contains(needle));
 
         if is_level_travel {
-            if matches_any("icetosanctuary") || matches_any("sanctuary") {
+            if matches_any("icetosanctuaryhole") {
+                out.sanctuary_gate_fallback.push((sort_key, location));
+            } else if matches_any("icetosanctuary") || matches_any("sanctuary") {
                 out.sanctuary_gate_primary.push((sort_key, location));
+            }
+            continue;
+        }
+
+        if is_interp_actor {
+            if matches_any("transitionwallbase") || matches_any("sanctuarygate") {
+                out.sanctuary_gate_fallback.push((sort_key, location));
             }
             continue;
         }
@@ -161,6 +187,11 @@ pub(super) fn scan_package_for_chapter3_anchors(pkg: &Package, out: &mut Chapter
                 || matches_any("pawn_reiss"))
         {
             out.reiss_camp.push((sort_key.clone(), location));
+        } else if is_ai_pawn
+            && (matches_any("pawn_rolandsoldier") || matches_any("gd_rolandsoldier"))
+        {
+            // Cooked Corporal Reiss `WillowAIPawn` uses `GD_RolandSoldier.Character.Pawn_RolandSoldier`.
+            out.reiss_camp_fallback.push((sort_key.clone(), location));
         }
         if (is_pop_den || is_ai_pawn) && matches_any("sanctuarygate") {
             out.sanctuary_gate_fallback.push((sort_key, location));
@@ -413,6 +444,230 @@ impl EarlyCampaignController {
                     mission_id: MISSION_ROAD_TO_SANCTUARY.to_string(),
                     objective_id: "activate_catch_a_ride".to_string(),
                 });
+        }
+    }
+
+    /// Returns the active 1-indexed Chapter 3 (*The Road to Sanctuary* / `Ice_P`) story beat
+    /// (`1..=4`, or `0` outside Chapter 3; **UNVERIFIED** host progression classification):
+    /// - `1`: Arrival at Three Horns dock -> inspect offline Catch-A-Ride station.
+    /// - `2`: Respond to Corporal Reiss's distress call -> defeat ambush bandits (`Den_60`) ->
+    ///   recover Sanctuary Power Core (`INTERACTABLE_REISS_POWER_CORE`).
+    /// - `3`: Socket Power Core into Catch-A-Ride (`MO_Ep3_NetworkInterfaceInstall`) -> deploy
+    ///   Outrunner & cross Three Horns Divide (bridge collapse beat) -> reach Sanctuary outer gate.
+    /// - `4`: Sanctuary outer gate powered & unlocked (`InterpActor_68`/`_60`) -> travel to
+    ///   `Sanctuary_P` (`IceToSanctuary`).
+    pub fn chapter3_story_beat(&self) -> u8 {
+        if self.mode != MapMode::Chapter3ThreeHornsDivide {
+            return 0;
+        }
+        if self.is_chapter3_gate_powered() {
+            4
+        } else if self.has_chapter3_power_core_collected() {
+            3
+        } else if self.save.has_story_flag(FLAG_CATCH_A_RIDE_ACTIVATED)
+            || self.save.has_story_flag(FLAG_REISS_BANDITS_DEFEATED)
+            || self
+                .emitted_one_shot_vo_events
+                .contains(VO_EP3_REISS_DISTRESS)
+        {
+            2
+        } else {
+            1
+        }
+    }
+
+    /// Synchronizes `vehicles`' Catch-A-Ride station locks with Chapter 3's Power Core state
+    /// (**UNVERIFIED** host integration):
+    /// - Before Catch-A-Ride is activated and before the Sanctuary gate is powered, locks all
+    ///   Catch-A-Ride stations as requiring Corporal Reiss's Power Core.
+    /// - Once Catch-A-Ride is activated (or the Sanctuary gate is powered), unlocks every station
+    ///   waiting on the Power Core via [`crate::vehicles::VehicleWorldManager::socket_power_core`]
+    ///   and returns the number of newly unlocked stations.
+    pub fn sync_chapter3_catch_a_ride_lock(
+        &self,
+        vehicles: &mut crate::vehicles::VehicleWorldManager,
+    ) -> usize {
+        if self.mode != MapMode::Chapter3ThreeHornsDivide {
+            return 0;
+        }
+        if self.save.has_story_flag(FLAG_CATCH_A_RIDE_ACTIVATED) || self.is_chapter3_gate_powered() {
+            vehicles.socket_power_core()
+        } else {
+            vehicles.lock_stations_for_power_core(
+                "Catch-A-Ride offline: recover Power Core from Corporal Reiss",
+            );
+            0
+        }
+    }
+
+    /// Sockets the recovered Sanctuary Power Core (`INTERACTABLE_REISS_POWER_CORE`) into the
+    /// Three Horns Catch-A-Ride Power Core socket (`MO_Ep3_NetworkInterfaceInstall`), unlocking
+    /// Catch-A-Ride vehicle deployment (`socket_power_core`) and completing the Catch-A-Ride
+    /// mission objective (**UNVERIFIED** host Beat 3 choreography).
+    ///
+    /// Returns the number of Catch-A-Ride stations unlocked (or `0` if called outside Chapter 3
+    /// or before the Power Core has been collected from Corporal Reiss).
+    pub fn socket_chapter3_power_core_into_catch_a_ride(
+        &mut self,
+        vehicles: &mut crate::vehicles::VehicleWorldManager,
+    ) -> usize {
+        if self.mode != MapMode::Chapter3ThreeHornsDivide {
+            return 0;
+        }
+        if !self.has_chapter3_power_core_collected() {
+            vehicles.lock_stations_for_power_core(
+                "Catch-A-Ride offline: recover Power Core from Corporal Reiss",
+            );
+            self.queue_dialog_with_event(
+                "Scooter",
+                "Echo-Scooter",
+                "[UNVERIFIED] Scooter reports the Catch-A-Ride is missing a Power Core and points toward Corporal Reiss's distress signal.",
+                DialogDelivery {
+                    is_echo: true,
+                    priority: 86,
+                    duration_sec: 3.4,
+                },
+                Some(VO_EP3_ARRIVAL_SCOOTER),
+            );
+            return 0;
+        }
+
+        let unlocked = vehicles.socket_power_core();
+        let was_active = self.save.has_story_flag(FLAG_CATCH_A_RIDE_ACTIVATED);
+        self.complete_catch_a_ride_objective();
+        if let Some(car_pos) = self
+            .interactables
+            .get_by_id(INTERACTABLE_THREE_HORNS_CATCH_A_RIDE)
+            .map(|it| it.position_uu)
+            .filter(|p| is_finite_vec3(*p))
+        {
+            self.pending_world_sfx.push(StoryWorldSfxEvent {
+                event_name: POWER_SWITCH_CONFIRM_SFX,
+                position_uu: car_pos,
+                gain: 0.88,
+                max_distance_uu: 2_200.0,
+            });
+        }
+        if !was_active {
+            self.pending_kismet_signals
+                .push(StoryKismetSignal::RemoteEvent(
+                    "ep3_catch_a_ride_power_core_socketed".to_string(),
+                ));
+            self.pending_kismet_signals
+                .push(StoryKismetSignal::RemoteEvent(
+                    "ep3_bridge_collapse_ready".to_string(),
+                ));
+        }
+        unlocked
+    }
+
+    /// Triggers Chapter 3's one-shot bridge-collapse story beat (`Episode03.SeqAct_Interp_0`,
+    /// `10.0 s`, `InterpActor_19` `bHidden=True`) once the Catch-A-Ride is online (**UNVERIFIED**
+    /// host Beat 3 choreography). Persists via story flag `"ep3_bridge_collapse_triggered"` so
+    /// reloads never replay the collapse.
+    pub fn trigger_chapter3_bridge_collapse_beat(&mut self) -> bool {
+        if self.mode != MapMode::Chapter3ThreeHornsDivide
+            || !self.save.has_story_flag(FLAG_CATCH_A_RIDE_ACTIVATED)
+        {
+            return false;
+        }
+        if !self.save.mark_story_flag("ep3_bridge_collapse_triggered") {
+            return false;
+        }
+        let sfx_pos = self.last_player_pos_uu.unwrap_or(self.spawn_origin_uu);
+        self.pending_world_sfx.push(StoryWorldSfxEvent {
+            event_name: METAL_GATE_OPEN_SFX,
+            position_uu: sfx_pos,
+            gain: 0.90,
+            max_distance_uu: 6_000.0,
+        });
+        self.pending_kismet_signals
+            .push(StoryKismetSignal::RemoteEvent(
+                "ep3_bridge_collapse".to_string(),
+            ));
+        true
+    }
+
+    /// Powers and opens Sanctuary's main outer gate (`Episode03.SeqAct_Interp_5`, `6.0 s`,
+    /// `InterpActor_68`/`_60`) once the Sanctuary Power Core has been recovered, unlocking the
+    /// `IceToSanctuary` travel portal to `Sanctuary_P` (**UNVERIFIED** host Beat 4 choreography).
+    ///
+    /// Returns `true` when the gate newly transitioned from locked to unlocked & opening.
+    pub fn open_chapter3_sanctuary_main_gate(&mut self, doors: &mut DoorsState) -> bool {
+        if self.mode != MapMode::Chapter3ThreeHornsDivide
+            || !self.has_chapter3_power_core_collected()
+        {
+            return false;
+        }
+        let already_powered = self.is_chapter3_gate_powered();
+        self.complete_single_objective(MISSION_ROAD_TO_SANCTUARY, "install_power_core");
+        self.save.mark_story_flag(FLAG_POWER_CORE_COLLECTED);
+        self.save.mark_story_flag(FLAG_POWER_CORE_RECOVERED);
+        self.save.mark_story_flag(FLAG_SANCTUARY_GATE_POWERED);
+        self.save.mark_story_flag(FLAG_SANCTUARY_POWER_CORE_INSTALLED);
+        self.save.mark_story_flag(FLAG_ICE_SANCTUARY_GATE_UNLOCKED);
+        self.save.complete_mission(MISSION_ROAD_TO_SANCTUARY);
+        self.save.unlock_fast_travel("Station_ThreeHornsDivide");
+
+        if let Some(socket) = self
+            .interactables
+            .items_mut()
+            .iter_mut()
+            .find(|it| it.id.eq_ignore_ascii_case(INTERACTABLE_SANCTUARY_POWER_SOCKET))
+        {
+            socket.state = StoryInteractableState::Activated;
+        }
+
+        doors.unlock_by_tag(DOOR_TAG_SANCTUARY_OUTER_GATE);
+        let _ = doors.set_open_by_tag(DOOR_TAG_SANCTUARY_OUTER_GATE, true);
+
+        if !already_powered {
+            if let Some(socket_pos) = self
+                .interactables
+                .get_by_id(INTERACTABLE_SANCTUARY_POWER_SOCKET)
+                .map(|it| it.position_uu)
+                .filter(|p| is_finite_vec3(*p))
+            {
+                self.pending_world_sfx.push(StoryWorldSfxEvent {
+                    event_name: POWER_SWITCH_CONFIRM_SFX,
+                    position_uu: socket_pos,
+                    gain: 0.88,
+                    max_distance_uu: 2_000.0,
+                });
+                self.pending_world_sfx.push(StoryWorldSfxEvent {
+                    event_name: METAL_GATE_OPEN_SFX,
+                    position_uu: socket_pos,
+                    gain: 0.90,
+                    max_distance_uu: 4_500.0,
+                });
+            }
+            self.trigger_mission_fanfare(
+                MissionFanfareKind::Completed,
+                "THE ROAD TO SANCTUARY",
+                Some("Travel to Sanctuary"),
+            );
+            self.queue_dialog_with_event(
+                "Roland",
+                "Echo-Roland",
+                "[UNVERIFIED] Roland confirms Sanctuary's power core is online and opens the outer gate.",
+                DialogDelivery {
+                    is_echo: true,
+                    priority: 94,
+                    duration_sec: 4.0,
+                },
+                Some(VO_EP3_SANCTUARY_GATE_POWERED),
+            );
+            self.pending_kismet_signals
+                .push(StoryKismetSignal::InteractableActivated {
+                    tag: INTERACTABLE_SANCTUARY_POWER_SOCKET.to_string(),
+                });
+            self.pending_kismet_signals
+                .push(StoryKismetSignal::RemoteEvent(
+                    "sanctuary_outer_gate_open".to_string(),
+                ));
+            true
+        } else {
+            false
         }
     }
 
