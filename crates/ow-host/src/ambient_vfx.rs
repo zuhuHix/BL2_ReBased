@@ -706,6 +706,14 @@ pub enum AmbientEmitterKind {
     BlowingSnow,
     FireFlame,
     Drip,
+    /// Falling waterfall mist sheet and rising base splash/spray puffs (**UNVERIFIED**).
+    WaterfallMist,
+    /// Slow elevated orbital flight silhouettes for distant circling Rakks (**UNVERIFIED**).
+    DistantRakks,
+    /// Soft drifting glowbug fireflies and subtle dusty flying insects (**UNVERIFIED**).
+    AmbientInsects,
+    /// Gentle wind-swirling orbiting paper/trash eddies (**UNVERIFIED**).
+    BlowingTrash,
 }
 
 /// Camera-local atmospheric weather mode active on [`AmbientVfxState`] (**UNVERIFIED** host approximation).
@@ -1375,6 +1383,10 @@ pub struct AmbientEmitterCounts {
     pub blowing_snow: usize,
     pub fire: usize,
     pub drip: usize,
+    pub waterfall: usize,
+    pub rakks: usize,
+    pub insects: usize,
+    pub blowing_trash: usize,
 }
 
 impl AmbientEmitterCounts {
@@ -1388,6 +1400,10 @@ impl AmbientEmitterCounts {
             + self.blowing_snow
             + self.fire
             + self.drip
+            + self.waterfall
+            + self.rakks
+            + self.insects
+            + self.blowing_trash
     }
 }
 
@@ -1795,6 +1811,10 @@ impl AmbientVfxState {
                 AmbientEmitterKind::BlowingSnow => counts.blowing_snow += 1,
                 AmbientEmitterKind::FireFlame => counts.fire += 1,
                 AmbientEmitterKind::Drip => counts.drip += 1,
+                AmbientEmitterKind::WaterfallMist => counts.waterfall += 1,
+                AmbientEmitterKind::DistantRakks => counts.rakks += 1,
+                AmbientEmitterKind::AmbientInsects => counts.insects += 1,
+                AmbientEmitterKind::BlowingTrash => counts.blowing_trash += 1,
             }
         }
         let snowfall_intensity = if dust_motes_enabled {
@@ -1917,6 +1937,10 @@ impl AmbientVfxState {
                 AmbientEmitterKind::BlowingSnow => counts.blowing_snow += 1,
                 AmbientEmitterKind::FireFlame => counts.fire += 1,
                 AmbientEmitterKind::Drip => counts.drip += 1,
+                AmbientEmitterKind::WaterfallMist => counts.waterfall += 1,
+                AmbientEmitterKind::DistantRakks => counts.rakks += 1,
+                AmbientEmitterKind::AmbientInsects => counts.insects += 1,
+                AmbientEmitterKind::BlowingTrash => counts.blowing_trash += 1,
             }
         }
 
@@ -2292,6 +2316,18 @@ impl AmbientVfxState {
         if c.drip > 0 {
             parts.push(format!("{} drip", c.drip));
         }
+        if c.waterfall > 0 {
+            parts.push(format!("{} waterfall", c.waterfall));
+        }
+        if c.rakks > 0 {
+            parts.push(format!("{} rakks", c.rakks));
+        }
+        if c.insects > 0 {
+            parts.push(format!("{} insects", c.insects));
+        }
+        if c.blowing_trash > 0 {
+            parts.push(format!("{} trash", c.blowing_trash));
+        }
         let breakdown = parts.join(", ");
         let cooked_matched = self.cooked_cascade_matched_count();
         let detail = if cooked_matched > 0 {
@@ -2429,11 +2465,15 @@ impl AmbientVfxState {
                 | AmbientEmitterKind::HologramBeam
                 | AmbientEmitterKind::Snowfall
                 | AmbientEmitterKind::BlowingSnow => (SKYLINE_EMITTER_MAX_DIST, 380.0_f32),
+                AmbientEmitterKind::WaterfallMist
+                | AmbientEmitterKind::DistantRakks => (SKYLINE_EMITTER_MAX_DIST, 420.0_f32),
                 AmbientEmitterKind::FireFlame => (FIRE_EMITTER_MAX_DIST, 240.0_f32),
                 AmbientEmitterKind::SteamVent
                 | AmbientEmitterKind::ElectricSpark
                 | AmbientEmitterKind::AmbientDust
-                | AmbientEmitterKind::Drip => (LOCAL_EMITTER_MAX_DIST, 220.0_f32),
+                | AmbientEmitterKind::Drip
+                | AmbientEmitterKind::AmbientInsects
+                | AmbientEmitterKind::BlowingTrash => (LOCAL_EMITTER_MAX_DIST, 220.0_f32),
             };
             if d2 > max_d * max_d {
                 continue;
@@ -2588,6 +2628,26 @@ impl AmbientVfxState {
                 AmbientEmitterKind::Drip => {
                     emit_drip_emitter(em, profile, cam, self.elapsed, remaining, alpha_quads);
                 }
+                AmbientEmitterKind::WaterfallMist => {
+                    emit_waterfall_mist(em, profile, cam, self.elapsed, remaining, alpha_quads);
+                }
+                AmbientEmitterKind::DistantRakks => {
+                    emit_distant_rakks(em, profile, cam, self.elapsed, remaining, alpha_quads);
+                }
+                AmbientEmitterKind::AmbientInsects => {
+                    emit_ambient_insects(
+                        em,
+                        profile,
+                        cam,
+                        self.elapsed,
+                        remaining,
+                        additive_quads,
+                        alpha_quads,
+                    );
+                }
+                AmbientEmitterKind::BlowingTrash => {
+                    emit_blowing_trash(em, profile, cam, self.elapsed, remaining, alpha_quads);
+                }
             }
         }
 
@@ -2695,6 +2755,14 @@ pub fn classify_emitter_template(template: &str) -> Option<AmbientEmitterKind> {
         return None;
     }
 
+    if lower.contains("waterfall")
+        || lower.contains("water_jump_splash")
+        || lower.contains("waterjumpsplash")
+        || lower.contains("watersplash")
+        || lower.contains("water_splash")
+    {
+        return Some(AmbientEmitterKind::WaterfallMist);
+    }
     if lower.contains("steam") {
         return Some(AmbientEmitterKind::SteamVent);
     }
@@ -2702,7 +2770,7 @@ pub fn classify_emitter_template(template: &str) -> Option<AmbientEmitterKind> {
         || lower.contains("crater_smoke")
         || lower.contains("exhaust_smoke")
         || lower.contains("chimney")
-        || (lower.contains("smoke") && !lower.contains("dust"))
+        || (lower.contains("smoke") && !lower.contains("dust") && !lower.contains("nosmoke"))
     {
         return Some(AmbientEmitterKind::ChimneySmoke);
     }
@@ -2724,6 +2792,11 @@ pub fn classify_emitter_template(template: &str) -> Option<AmbientEmitterKind> {
         || lower.contains("quickchange")
         || lower.contains("cmholo")
         || lower.contains("holo")
+        || lower.contains("part_welcome")
+        || lower.contains("hyperionaccessscan")
+        || lower.contains("accessscan")
+        || lower.contains("loader_eyeglow")
+        || lower.contains("eyeglow")
     {
         return Some(AmbientEmitterKind::HologramBeam);
     }
@@ -2761,6 +2834,15 @@ pub fn classify_emitter_template(template: &str) -> Option<AmbientEmitterKind> {
         || lower.contains("icicle_melt")
     {
         return Some(AmbientEmitterKind::Drip);
+    }
+    if lower.contains("distant_rakk") || lower.contains("distantrakk") {
+        return Some(AmbientEmitterKind::DistantRakks);
+    }
+    if lower.contains("glowbug") || lower.contains("part_insects") {
+        return Some(AmbientEmitterKind::AmbientInsects);
+    }
+    if lower.contains("blowing_trash") || lower.contains("trash_orbit") {
+        return Some(AmbientEmitterKind::BlowingTrash);
     }
     if lower.contains("furnace_fire")
         || lower.contains("fire_barrel")
@@ -3927,6 +4009,24 @@ fn emit_hologram_beam(
 
     if is_roland_projector || is_quick_change {
         emit_cyan_projector_shimmer(em, profile, cam, elapsed, max_quads, is_roland_projector, out);
+        return;
+    }
+
+    let is_welcome = tpl_lower.contains("part_welcome");
+    let is_access_scan =
+        tpl_lower.contains("hyperionaccessscan") || tpl_lower.contains("accessscan");
+    let is_eye_glow = tpl_lower.contains("loader_eyeglow") || tpl_lower.contains("eyeglow");
+    if is_welcome || is_access_scan || is_eye_glow {
+        emit_glacial_scanner_or_eye_glow(
+            em,
+            profile,
+            cam,
+            elapsed,
+            max_quads,
+            is_access_scan,
+            is_eye_glow,
+            out,
+        );
         return;
     }
 
@@ -5238,6 +5338,526 @@ fn emit_drip_emitter(
             AmbientQuadShape::Drip,
             AmbientBlend::Alpha,
             u as f32,
+            cam,
+        );
+    }
+}
+
+/// Emits crisp subtle cyan/orange holographic scan wisps (`Part_Welcome`, `Part_HyperionAccessScan`)
+/// or a compact glowing red/amber eye flare (`Part_Loader_EyeGlow`).
+///
+/// Zero per-frame heap allocations; all procedural sizing/motion/color tunings are **UNVERIFIED**
+/// against the running game.
+#[allow(clippy::too_many_arguments)]
+fn emit_glacial_scanner_or_eye_glow(
+    em: &AmbientEmitter,
+    profile: Option<&CookedCascadeProfile>,
+    cam: [f64; 3],
+    elapsed: f32,
+    max_quads: usize,
+    is_access_scan: bool,
+    is_eye_glow: bool,
+    out: &mut Vec<AmbientQuad>,
+) {
+    if max_quads == 0 {
+        return;
+    }
+    let scale = f64::from(em.scale);
+    let t = f64::from(elapsed);
+
+    if is_eye_glow {
+        let pulse = 0.80 + 0.20 * sin_f64(t * 4.2 + hash_unit(em.seed, 101) * std::f64::consts::TAU);
+        let dist = sqrt_f64(dist_sq_3(em.location, cam));
+        let far_fade = 1.0 - smoothstep_f64(3600.0, SKYLINE_EMITTER_MAX_DIST, dist);
+        let base_alpha = cascade_alpha(profile, 0.86, 1.0);
+        let rgb = cascade_color_rgb(profile, [2.95, 0.45, 0.14], true, 3.8);
+
+        let core_alpha = (base_alpha * pulse * far_fade) as f32;
+        if core_alpha > 0.005 {
+            let core_size = cascade_half_size(
+                profile,
+                (10.0 + 3.0 * pulse) * pow_f64(scale, 0.55),
+                4.0,
+                40.0,
+                scale,
+                0.70,
+            );
+            push_ambient_quad(
+                out,
+                em.location,
+                core_size,
+                0.0,
+                [rgb[0], rgb[1], rgb[2], core_alpha],
+                AmbientQuadShape::Spark,
+                AmbientBlend::Additive,
+                (t * 2.0) as f32,
+                cam,
+            );
+        }
+        if max_quads >= 2 {
+            let halo_alpha = (base_alpha * 0.40 * pulse * far_fade) as f32;
+            if halo_alpha > 0.005 {
+                let halo_size = cascade_half_size(
+                    profile,
+                    (22.0 + 6.0 * pulse) * pow_f64(scale, 0.55),
+                    8.0,
+                    64.0,
+                    scale,
+                    0.95,
+                );
+                push_ambient_quad(
+                    out,
+                    em.location,
+                    halo_size,
+                    0.0,
+                    [rgb[0] * 0.85, rgb[1] * 0.90, rgb[2] * 0.70, halo_alpha],
+                    AmbientQuadShape::HoloWisp,
+                    AmbientBlend::Additive,
+                    (t * 1.4) as f32,
+                    cam,
+                );
+            }
+        }
+        return;
+    }
+
+    // `Part_Welcome` (cyan) and `Part_HyperionAccessScan` (orange/amber sweeping scan wisps).
+    let period = cascade_period(profile, if is_access_scan { 2.2 } else { 3.0 }, 0.8, 8.0);
+    let wisps = cascade_particle_count(profile, 5, 3, 8, period).min(max_quads);
+    let base_alpha = cascade_alpha(profile, if is_access_scan { 0.48 } else { 0.42 }, 0.76);
+    let default_rgb = if is_access_scan {
+        [2.35_f32, 1.15, 0.25]
+    } else {
+        [0.35_f32, 1.75, 2.55]
+    };
+    let rgb = cascade_color_rgb(profile, default_rgb, true, 3.6);
+    let t_base = t / period;
+
+    for i in 0..wisps {
+        let salt = (i as u32).wrapping_mul(59).wrapping_add(107);
+        let phase_off = i as f64 / wisps as f64;
+        let u = (t_base + phase_off).rem_euclid(1.0);
+        let p_seed = em.seed.wrapping_add(salt);
+
+        let (dx, dy, dz) = if is_access_scan {
+            // Sweeping horizontal scan band oscillating back and forth across the doorway anchor.
+            let sweep = sin_f64(u * std::f64::consts::TAU + hash_unit(p_seed, 108) * 1.2) * 32.0 * scale;
+            let height = (u - 0.5) * 86.0 * scale;
+            (sweep, cos_f64(u * std::f64::consts::TAU) * 8.0 * scale, height)
+        } else {
+            // Soft ascending cyan welcome holographic ring wisps.
+            let ang = u * std::f64::consts::TAU + hash_unit(p_seed, 109) * std::f64::consts::TAU;
+            let rad = (12.0 + 18.0 * (1.0 - 0.35 * u)) * scale;
+            (cos_f64(ang) * rad, sin_f64(ang) * rad, (u - 0.35) * 90.0 * scale)
+        };
+        let pos = [
+            (f64::from(em.location[0]) + dx) as f32,
+            (f64::from(em.location[1]) + dy) as f32,
+            (f64::from(em.location[2]) + dz) as f32,
+        ];
+        let dist = sqrt_f64(dist_sq_3(pos, cam));
+        let near_fade = smoothstep_f64(30.0, 95.0, dist);
+        let far_fade = 1.0 - smoothstep_f64(3200.0, SKYLINE_EMITTER_MAX_DIST, dist);
+        let life_fade = smoothstep_f64(0.0, 0.20, u) * (1.0 - smoothstep_f64(0.75, 1.0, u));
+        let alpha = (base_alpha * life_fade * near_fade * far_fade) as f32;
+        if alpha <= 0.005 {
+            continue;
+        }
+        let half_size = cascade_half_size(
+            profile,
+            (if is_access_scan { 14.0 } else { 16.0 } + 10.0 * (1.0 - u * 0.35))
+                * pow_f64(scale, 0.55),
+            6.0,
+            84.0,
+            scale,
+            0.75 + 0.35 * u,
+        );
+        push_ambient_quad(
+            out,
+            pos,
+            half_size,
+            0.0,
+            [rgb[0], rgb[1], rgb[2], alpha],
+            AmbientQuadShape::HoloWisp,
+            AmbientBlend::Additive,
+            (t * 2.1 + phase_off * 6.0) as f32,
+            cam,
+        );
+    }
+}
+
+/// Emits falling misty water sheets and rising base spray/mist puffs for placed waterfall and
+/// water-splash emitters (`Part_WaterfallTall`, `Part_WaterfallBaseSplashesNoSmoke`,
+/// `Part_Water_Jump_Splash`).
+///
+/// Zero per-frame heap allocations; all procedural sizing/motion/color tunings are **UNVERIFIED**
+/// against the running game.
+fn emit_waterfall_mist(
+    em: &AmbientEmitter,
+    profile: Option<&CookedCascadeProfile>,
+    cam: [f64; 3],
+    elapsed: f32,
+    max_quads: usize,
+    out: &mut Vec<AmbientQuad>,
+) {
+    if max_quads == 0 {
+        return;
+    }
+    let scale = f64::from(em.scale);
+    let tpl_lower = em.template.to_ascii_lowercase();
+    let is_tall = tpl_lower.contains("waterfalltall");
+    let t = f64::from(elapsed);
+    let base_alpha = cascade_alpha(profile, if is_tall { 0.30 } else { 0.24 }, 0.52);
+    let default_rgb = [0.68_f32, 0.84, 0.95];
+    let rgb = cascade_color_rgb(profile, default_rgb, false, 0.96);
+
+    let before = out.len();
+    let sheet_target = if is_tall { 5usize } else { 3usize };
+    let sheet_count = sheet_target.min(max_quads);
+    let sheet_period = cascade_period(profile, if is_tall { 1.9 } else { 1.25 }, 0.6, 6.0);
+    let t_sheet = t / sheet_period;
+
+    for i in 0..sheet_count {
+        let salt = (i as u32).wrapping_mul(113);
+        let phase_off = (i as f64 / sheet_target as f64) + hash_unit(em.seed, salt + 1) * 0.14;
+        let cycle = t_sheet + phase_off;
+        let u = cycle.rem_euclid(1.0);
+        let epoch = cycle.floor() as i64 as u32;
+        let p_seed = em.seed.wrapping_add(epoch.wrapping_mul(0x7F4A_7C15)).wrapping_add(salt);
+
+        let lateral = (hash_unit(p_seed, 2) - 0.5) * (if is_tall { 90.0 } else { 48.0 }) * scale;
+        let depth = (hash_unit(p_seed, 3) - 0.5) * 28.0 * scale;
+        let (dz, vz, shape, stretch) = if is_tall {
+            // Falling misty water sheet descending cleanly below the anchor.
+            ((60.0 - 380.0 * u) * scale, -220.0 * scale, AmbientQuadShape::SnowGust, 2.2_f32)
+        } else {
+            // Rising & arcing splash spray droplets.
+            let arc = (48.0 + hash_unit(p_seed, 4) * 32.0) * (u * (1.0 - u) * 4.0) * scale;
+            (arc, 95.0 * (1.0 - 2.0 * u) * scale, AmbientQuadShape::Drip, 1.5_f32)
+        };
+        let pos = [
+            (f64::from(em.location[0]) + lateral) as f32,
+            (f64::from(em.location[1]) + depth) as f32,
+            (f64::from(em.location[2]) + dz) as f32,
+        ];
+        let dist = sqrt_f64(dist_sq_3(pos, cam));
+        let near_fade = smoothstep_f64(55.0, 160.0, dist);
+        let far_fade = 1.0 - smoothstep_f64(4200.0, SKYLINE_EMITTER_MAX_DIST, dist);
+        let life_fade = smoothstep_f64(0.0, 0.16, u) * (1.0 - smoothstep_f64(0.72, 1.0, u));
+        let alpha = (base_alpha * life_fade * near_fade * far_fade) as f32;
+        if alpha <= 0.004 {
+            continue;
+        }
+        let half_size = cascade_half_size(
+            profile,
+            (if is_tall { 42.0 + 36.0 * u } else { 14.0 + 18.0 * u }) * pow_f64(scale, 0.55),
+            6.0,
+            140.0,
+            scale,
+            0.70 + 0.55 * u,
+        );
+        push_ambient_quad_subuv(
+            out,
+            pos,
+            half_size,
+            if is_tall { std::f32::consts::FRAC_PI_2 } else { 0.0 },
+            [rgb[0].max(0.18), rgb[1].max(0.22), rgb[2].max(0.26), alpha],
+            shape,
+            AmbientBlend::Alpha,
+            (t * 1.4 + phase_off * 6.0) as f32,
+            [0.0, 0.0, vz as f32],
+            stretch,
+            0.0,
+            cam,
+        );
+    }
+
+    // Soft rising base mist puffs around the plunge pool / splash zone.
+    let rem = max_quads.saturating_sub(out.len().saturating_sub(before));
+    let puff_target = if is_tall { 4usize } else { 3usize };
+    let puff_count = puff_target.min(rem);
+    let mist_period = 3.2 + hash_unit(em.seed, 117) * 1.1;
+    let t_mist = t / mist_period;
+    for i in 0..puff_count {
+        let salt = (i as u32).wrapping_mul(127);
+        let phase_off = (i as f64 / puff_target as f64) + hash_unit(em.seed, salt + 1) * 0.16;
+        let cycle = t_mist + phase_off;
+        let u = cycle.rem_euclid(1.0);
+        let epoch = cycle.floor() as i64 as u32;
+        let p_seed = em.seed.wrapping_add(epoch.wrapping_mul(0x9E37_79B9)).wrapping_add(salt);
+
+        let ang = hash_unit(p_seed, 2) * std::f64::consts::TAU;
+        let rad = (12.0 + hash_unit(p_seed, 3) * (if is_tall { 65.0 } else { 42.0 }) * u) * scale;
+        let base_z = if is_tall { -240.0 * scale } else { 8.0 * scale };
+        let rise = u * (if is_tall { 115.0 } else { 62.0 }) * scale;
+        let pos = [
+            (f64::from(em.location[0]) + cos_f64(ang) * rad) as f32,
+            (f64::from(em.location[1]) + sin_f64(ang) * rad) as f32,
+            (f64::from(em.location[2]) + base_z + rise) as f32,
+        ];
+        let dist = sqrt_f64(dist_sq_3(pos, cam));
+        let near_fade = smoothstep_f64(60.0, 180.0, dist);
+        let far_fade = 1.0 - smoothstep_f64(4200.0, SKYLINE_EMITTER_MAX_DIST, dist);
+        let life_fade = smoothstep_f64(0.0, 0.22, u) * (1.0 - smoothstep_f64(0.60, 1.0, u));
+        let alpha = (base_alpha * 0.72 * life_fade * near_fade * far_fade) as f32;
+        if alpha <= 0.004 {
+            continue;
+        }
+        let half_size = ((28.0 + 44.0 * u) * pow_f64(scale, 0.55)).clamp(12.0, 120.0) as f32;
+        let roll = ((hash_unit(p_seed, 4) - 0.5) * std::f64::consts::TAU + u * 0.8) as f32;
+        push_ambient_quad(
+            out,
+            pos,
+            half_size,
+            roll,
+            [rgb[0].max(0.22), rgb[1].max(0.26), rgb[2].max(0.30), alpha],
+            AmbientQuadShape::SmokeWisp,
+            AmbientBlend::Alpha,
+            (hash_unit(p_seed, 5) * 10.0 + u * 2.0) as f32,
+            cam,
+        );
+    }
+}
+
+/// Emits slow elevated orbital flight silhouettes for distant circling Rakks
+/// (`Part_Distant_Rakks_SubUVLess`).
+///
+/// Zero per-frame heap allocations; all procedural sizing/motion/color tunings are **UNVERIFIED**
+/// against the running game.
+fn emit_distant_rakks(
+    em: &AmbientEmitter,
+    profile: Option<&CookedCascadeProfile>,
+    cam: [f64; 3],
+    elapsed: f32,
+    max_quads: usize,
+    out: &mut Vec<AmbientQuad>,
+) {
+    if max_quads == 0 {
+        return;
+    }
+    let scale = f64::from(em.scale);
+    let t = f64::from(elapsed);
+    let period = cascade_period(profile, 10.5, 4.0, 12.0);
+    let birds = cascade_particle_count(profile, 6, 3, 10, period).min(max_quads);
+    let base_alpha = cascade_alpha(profile, 0.68, 0.88);
+    let default_rgb = [0.22_f32, 0.19, 0.18];
+    let rgb = cascade_color_rgb(profile, default_rgb, false, 0.45);
+
+    for i in 0..birds {
+        let salt = (i as u32).wrapping_mul(131);
+        let p_seed = em.seed.wrapping_add(salt);
+        let orbit_radius = (180.0 + hash_unit(p_seed, 1) * 260.0) * scale;
+        let omega = (std::f64::consts::TAU / period) * (0.78 + hash_unit(p_seed, 2) * 0.44);
+        let angle = hash_unit(p_seed, 3) * std::f64::consts::TAU + t * omega;
+        let alt_base = (85.0 + hash_unit(p_seed, 4) * 140.0) * scale;
+        let bob = sin_f64(t * 1.15 + hash_unit(p_seed, 5) * std::f64::consts::TAU) * 22.0 * scale;
+
+        let pos = [
+            (f64::from(em.location[0]) + cos_f64(angle) * orbit_radius) as f32,
+            (f64::from(em.location[1]) + sin_f64(angle) * orbit_radius) as f32,
+            (f64::from(em.location[2]) + alt_base + bob) as f32,
+        ];
+        let vx = -sin_f64(angle) * orbit_radius * omega;
+        let vy = cos_f64(angle) * orbit_radius * omega;
+        let vz = cos_f64(t * 1.15 + hash_unit(p_seed, 5) * std::f64::consts::TAU) * 22.0 * scale * 1.15;
+
+        let dist = sqrt_f64(dist_sq_3(pos, cam));
+        let near_fade = smoothstep_f64(140.0, 320.0, dist);
+        let far_fade = 1.0 - smoothstep_f64(4800.0, SKYLINE_EMITTER_MAX_DIST, dist);
+        let alpha = (base_alpha * near_fade * far_fade) as f32;
+        if alpha <= 0.005 {
+            continue;
+        }
+        let flap = 0.85 + 0.15 * sin_f64(t * 4.8 + hash_unit(p_seed, 6) * std::f64::consts::TAU);
+        let half_size = cascade_half_size(
+            profile,
+            (18.0 + hash_unit(p_seed, 7) * 10.0) * flap * pow_f64(scale, 0.55),
+            10.0,
+            56.0,
+            scale,
+            0.75,
+        );
+        let roll = (0.18 * sin_f64(angle)) as f32;
+        push_ambient_quad_subuv(
+            out,
+            pos,
+            half_size,
+            roll,
+            [rgb[0].max(0.12), rgb[1].max(0.12), rgb[2].max(0.12), alpha],
+            AmbientQuadShape::SmokeWisp,
+            AmbientBlend::Alpha,
+            (t * 0.9 + hash_unit(p_seed, 8) * 6.0) as f32,
+            [vx as f32, vy as f32, vz as f32],
+            2.35,
+            0.0,
+            cam,
+        );
+    }
+}
+
+/// Emits soft drifting firefly glowbugs (`Part_InsectsGlowBugs`, warm additive glow) or subtle
+/// dusty flying insects (`Part_Insects01_Flying`, soft alpha motes).
+///
+/// Zero per-frame heap allocations; all procedural sizing/motion/color tunings are **UNVERIFIED**
+/// against the running game.
+#[allow(clippy::too_many_arguments)]
+fn emit_ambient_insects(
+    em: &AmbientEmitter,
+    profile: Option<&CookedCascadeProfile>,
+    cam: [f64; 3],
+    elapsed: f32,
+    max_quads: usize,
+    additive_out: &mut Vec<AmbientQuad>,
+    alpha_out: &mut Vec<AmbientQuad>,
+) {
+    if max_quads == 0 {
+        return;
+    }
+    let scale = f64::from(em.scale);
+    let t = f64::from(elapsed);
+    let is_glowbugs = em.template.to_ascii_lowercase().contains("glowbug");
+    let count = cascade_particle_count(profile, if is_glowbugs { 8 } else { 6 }, 3, 12, 4.0)
+        .min(max_quads);
+    let base_alpha = cascade_alpha(profile, if is_glowbugs { 0.72 } else { 0.38 }, 0.90);
+    let default_rgb = if is_glowbugs {
+        [1.45_f32, 1.95, 0.45]
+    } else {
+        [0.34_f32, 0.29, 0.22]
+    };
+    let rgb = cascade_color_rgb(profile, default_rgb, is_glowbugs, if is_glowbugs { 3.2 } else { 0.65 });
+
+    for i in 0..count {
+        let salt = (i as u32).wrapping_mul(137);
+        let p_seed = em.seed.wrapping_add(salt);
+        let base_ang = hash_unit(p_seed, 1) * std::f64::consts::TAU;
+        let rad = (18.0 + hash_unit(p_seed, 2) * 78.0) * scale;
+        let freq = 0.65 + hash_unit(p_seed, 3) * 0.95;
+        let ph = hash_unit(p_seed, 4) * std::f64::consts::TAU;
+
+        let dx = cos_f64(base_ang + t * freq * 0.35) * rad + sin_f64(t * freq * 1.4 + ph) * 14.0;
+        let dy = sin_f64(base_ang + t * freq * 0.35) * rad + cos_f64(t * freq * 1.2 + ph) * 14.0;
+        let dz = (hash_unit(p_seed, 5) - 0.3) * 60.0 * scale + sin_f64(t * freq * 1.7 + ph) * 16.0;
+        let pos = [
+            (f64::from(em.location[0]) + dx) as f32,
+            (f64::from(em.location[1]) + dy) as f32,
+            (f64::from(em.location[2]) + dz) as f32,
+        ];
+        let dist = sqrt_f64(dist_sq_3(pos, cam));
+        let near_fade = smoothstep_f64(45.0, 130.0, dist);
+        let far_fade = 1.0 - smoothstep_f64(2100.0, LOCAL_EMITTER_MAX_DIST, dist);
+        let blink = if is_glowbugs {
+            0.35 + 0.65 * (0.5 + 0.5 * sin_f64(t * (1.8 + hash_unit(p_seed, 6) * 2.2) + ph))
+        } else {
+            0.78 + 0.22 * sin_f64(t * 2.4 + ph)
+        };
+        let alpha = (base_alpha * blink * near_fade * far_fade) as f32;
+        if alpha <= 0.005 {
+            continue;
+        }
+        let half_size = cascade_half_size(
+            profile,
+            (if is_glowbugs { 3.2 } else { 2.4 } + hash_unit(p_seed, 7) * 1.8) * pow_f64(scale, 0.35),
+            1.8,
+            10.0,
+            scale,
+            0.75,
+        );
+        if is_glowbugs {
+            push_ambient_quad(
+                additive_out,
+                pos,
+                half_size,
+                0.0,
+                [rgb[0], rgb[1], rgb[2], alpha],
+                AmbientQuadShape::DustMote,
+                AmbientBlend::Additive,
+                (t * 1.5 + ph) as f32,
+                cam,
+            );
+        } else {
+            push_ambient_quad(
+                alpha_out,
+                pos,
+                half_size,
+                (t * 3.0 + ph) as f32,
+                [rgb[0].max(0.14), rgb[1].max(0.12), rgb[2].max(0.10), alpha],
+                AmbientQuadShape::Snowflake,
+                AmbientBlend::Alpha,
+                (t * 2.0 + ph) as f32,
+                cam,
+            );
+        }
+    }
+}
+
+/// Emits gentle wind-swirling orbiting paper/debris eddies for `Blowing_Trash_Orbit_Part`.
+///
+/// Zero per-frame heap allocations; all procedural sizing/motion/color tunings are **UNVERIFIED**
+/// against the running game.
+fn emit_blowing_trash(
+    em: &AmbientEmitter,
+    profile: Option<&CookedCascadeProfile>,
+    cam: [f64; 3],
+    elapsed: f32,
+    max_quads: usize,
+    out: &mut Vec<AmbientQuad>,
+) {
+    if max_quads == 0 {
+        return;
+    }
+    let scale = f64::from(em.scale);
+    let t = f64::from(elapsed);
+    let period = cascade_period(profile, 5.4, 2.0, 12.0);
+    let pieces = cascade_particle_count(profile, 6, 3, 10, period).min(max_quads);
+    let base_alpha = cascade_alpha(profile, 0.56, 0.80);
+    let default_rgb = [0.58_f32, 0.50, 0.38];
+    let rgb = cascade_color_rgb(profile, default_rgb, false, 0.85);
+
+    for i in 0..pieces {
+        let salt = (i as u32).wrapping_mul(139);
+        let p_seed = em.seed.wrapping_add(salt);
+        let orbit_radius = (34.0 + hash_unit(p_seed, 1) * 76.0) * scale;
+        let omega = (std::f64::consts::TAU / period) * (0.75 + hash_unit(p_seed, 2) * 0.50);
+        let ang = hash_unit(p_seed, 3) * std::f64::consts::TAU + t * omega;
+        let bob = 18.0 * scale + sin_f64(t * 2.1 + hash_unit(p_seed, 4) * std::f64::consts::TAU) * 28.0 * scale;
+
+        let pos = [
+            (f64::from(em.location[0]) + cos_f64(ang) * orbit_radius) as f32,
+            (f64::from(em.location[1]) + sin_f64(ang) * orbit_radius) as f32,
+            (f64::from(em.location[2]) + bob) as f32,
+        ];
+        let vx = -sin_f64(ang) * orbit_radius * omega;
+        let vy = cos_f64(ang) * orbit_radius * omega;
+        let vz = cos_f64(t * 2.1 + hash_unit(p_seed, 4) * std::f64::consts::TAU) * 28.0 * scale * 2.1;
+
+        let dist = sqrt_f64(dist_sq_3(pos, cam));
+        let near_fade = smoothstep_f64(50.0, 140.0, dist);
+        let far_fade = 1.0 - smoothstep_f64(2100.0, LOCAL_EMITTER_MAX_DIST, dist);
+        let alpha = (base_alpha * near_fade * far_fade) as f32;
+        if alpha <= 0.005 {
+            continue;
+        }
+        let half_size = cascade_half_size(
+            profile,
+            (6.0 + hash_unit(p_seed, 5) * 6.0) * pow_f64(scale, 0.5),
+            4.0,
+            24.0,
+            scale,
+            0.75,
+        );
+        let roll = (hash_unit(p_seed, 6) * std::f64::consts::TAU + t * (1.8 + hash_unit(p_seed, 7) * 2.4)) as f32;
+        push_ambient_quad_subuv(
+            out,
+            pos,
+            half_size,
+            roll,
+            [rgb[0].max(0.16), rgb[1].max(0.14), rgb[2].max(0.12), alpha],
+            AmbientQuadShape::SmokeWisp,
+            AmbientBlend::Alpha,
+            (t * 1.2 + hash_unit(p_seed, 8) * 6.0) as f32,
+            [vx as f32, vy as f32, vz as f32],
+            1.45,
+            0.0,
             cam,
         );
     }
