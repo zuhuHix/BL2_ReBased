@@ -383,7 +383,7 @@ fn synthetic_postprocess_tonemap_vignette_bloom_flut_and_gpu_pipeline() {
     };
     let ink = InkParams::with_default_fov(1280, 720, NEAR, 1.0);
     let packed = pack_resolve_params_with_ink_and_overrides(ink, &cfg, false, bad_ov);
-    assert_eq!(packed.len(), 320);
+    assert_eq!(packed.len(), 352);
     for chunk in packed.chunks_exact(4) {
         let f = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         assert!(f.is_finite(), "ResolveParams uniform must never pack non-finite float");
