@@ -4250,7 +4250,8 @@ fn weapon_card_view(
     category_header: Option<String>,
 ) -> InventoryItemCardView {
     let ws = &slot.stats;
-    let dmg_rounded = card_round_ceil(ws.damage as f32).max(0.0);
+    let scrub_nonneg = |x: f32| if x.is_finite() { x.max(0.0) } else { 0.0 };
+    let dmg_rounded = scrub_nonneg(card_round_ceil(ws.damage as f32));
     let pellets_u32 = ws
         .projectiles
         .filter(|p| p.is_finite() && *p > 1.5)
@@ -4264,17 +4265,17 @@ fn weapon_card_view(
         .card_accuracy
         .filter(|v| v.is_finite())
         .unwrap_or_else(|| accuracy_from_spread(ws.spread_degrees));
-    let acc_rounded = card_round_half_up(acc_raw, 1).clamp(0.0, 100.0);
+    let acc_rounded = scrub_nonneg(card_round_half_up(acc_raw, 1)).clamp(0.0, 100.0);
     let fire_rate_raw = if ws.fire_interval.is_finite() && ws.fire_interval > 1e-4 {
         (1.0 / ws.fire_interval) as f32
     } else {
         0.0
     };
-    let fire_rate_rounded = card_round_half_up(fire_rate_raw, 1).max(0.0);
-    let reload_raw = ws.reload_time.unwrap_or(DEFAULT_RELOAD_TIME) as f32;
-    let reload_rounded = card_round_half_up(reload_raw.max(0.0), 1).max(0.0);
+    let fire_rate_rounded = scrub_nonneg(card_round_half_up(fire_rate_raw, 1));
+    let reload_raw = scrub_nonneg(ws.reload_time.unwrap_or(DEFAULT_RELOAD_TIME) as f32);
+    let reload_rounded = scrub_nonneg(card_round_half_up(reload_raw, 1));
     let mag_raw = ws.clip_size.unwrap_or(0).max(0) as f32;
-    let mag_rounded = card_round_floor(mag_raw);
+    let mag_rounded = scrub_nonneg(card_round_floor(mag_raw));
 
     let mut stats = vec![
         InventoryStatRowView {

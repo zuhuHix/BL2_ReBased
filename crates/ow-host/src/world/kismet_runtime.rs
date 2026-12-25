@@ -3630,6 +3630,9 @@ impl KismetRuntime {
                 let hi = read_f64_prop(&vm.space, var, "Max")
                     .or_else(|| read_f64_prop(&vm.space, var, "MaxValue"));
                 if let (Some(lo), Some(hi)) = (lo, hi) {
+                    if !lo.is_finite() || !hi.is_finite() {
+                        return None;
+                    }
                     let (min_v, max_v) = if lo <= hi { (lo, hi) } else { (hi, lo) };
                     let t = f64::from(vm.rng.crt(CrtStream::Dialog).rand15()) / 32767.0;
                     return Some(min_v + (max_v - min_v) * t);

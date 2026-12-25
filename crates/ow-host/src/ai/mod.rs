@@ -1917,5 +1917,5 @@ use physics::{
     clamp_leap_arc_to_physical_bounds, dist_3d, ensure_enemy_floor_clearance,
     ground_after_leap_timeout, ground_spawn_point, move_enemy_horizontal_with_slide,
     probe_walkable_floor_z, resting_center_on_floor, snap_grounded_enemy_to_floor, splitmix64,
-    try_enemy_step_up, unit_dir_2d, unit_dir_3d, yaw_deg_from_xy,
+    unit_dir_2d, unit_dir_3d, yaw_deg_from_xy,
 };

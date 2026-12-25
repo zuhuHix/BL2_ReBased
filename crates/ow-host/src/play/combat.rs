@@ -2314,6 +2314,7 @@ impl PlayWorld {
             return;
         }
         let player_vulnerable = self.host_down.phase() == DownPhase::Alive
+            && !self.is_second_wind_invulnerable()
             && !self.is_player_downed_by_vm()
             && !self.is_in_respawn_cinematic()
             && !self.is_player_cloaked()
@@ -5212,6 +5213,52 @@ mod level_damage_tests {
         assert!(
             max_pair_angle_deg > 2.0,
             "ADS 8-pellet shotgun must retain a >2 deg pellet cone (never 0.0 deg), got max_pair={max_pair_angle_deg}"
+        );
+    }
+
+    #[test]
+    fn incoming_ai_enemy_damage_during_second_wind_invulnerability_does_not_reset_shield_delay() {
+        let world = CollisionWorld::new(Vec::new());
+        let mover = Mover::spawn(MovementParams::maya(), [0.0, 0.0, 100.0], Rotator::new(0, 0, 0));
+        let stats = Rc::new(RefCell::new(PlayStats::default()));
+        let mut sim = PlayWorld::new(world, mover, None, stats);
+        sim.host_max_health = 100.0;
+        sim.host_health = 0.0;
+        sim.host_max_shield = 50.0;
+        sim.host_shield = 0.0;
+        sim.host_shield_recharge_delay = 4.0;
+        sim.host_shield_delay_timer = 0.0;
+
+        // Enter Downed then trigger Second Wind recovery to arm the 1.5 s invulnerability grace.
+        let entered = sim.host_down.apply_ai_incoming_damage(
+            500.0,
+            &mut sim.host_shield,
+            &mut sim.host_health,
+            sim.host_max_health,
+            false,
+        );
+        assert!(entered.entered_ffyl, "expected to enter FFYL");
+        let sw = sim.host_down.apply_second_wind_recovery(
+            &mut sim.host_health,
+            sim.host_max_health,
+            &mut sim.host_shield,
+            sim.host_max_shield,
+        );
+        assert!(sw.second_wind.is_some(), "expected Second Wind recovery");
+        assert!(sim.is_second_wind_invulnerable());
+
+        let hp_before = sim.host_health;
+        let shield_before = sim.host_shield;
+        sim.host_shield_delay_timer = 0.25;
+
+        sim.apply_incoming_ai_enemy_damage(25.0, [100.0, 0.0, 0.0], "bandit_test", "world_encounter", false);
+
+        assert_eq!(sim.host_health, hp_before);
+        assert_eq!(sim.host_shield, shield_before);
+        assert!(
+            (sim.host_shield_delay_timer - 0.25).abs() < 1e-6,
+            "Second Wind invulnerability must not reset host_shield_delay_timer, got {}",
+            sim.host_shield_delay_timer
         );
     }
 }
