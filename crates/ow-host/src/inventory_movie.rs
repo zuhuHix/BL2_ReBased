@@ -1400,6 +1400,7 @@ pub enum CompareStatKind {
     ShieldCapacity,
     ShieldRechargeRate,
     ShieldRechargeDelay,
+    FuseTime,
     Other { higher_is_better: Option<bool> },
 }
 
@@ -1424,14 +1425,15 @@ impl CompareStatKind {
             "recharge_delay" | "shield_recharge_delay" | "recharge delay" => {
                 CompareStatKind::ShieldRechargeDelay
             }
+            "fuse_time" | "fusetime" | "fuse time" => CompareStatKind::FuseTime,
             _ => CompareStatKind::Other {
                 higher_is_better: higher_is_better_fallback,
             },
         }
     }
 
-    /// True when a numerically larger value is better (`false` for Reload Speed / Shield Recharge
-    /// Delay where fewer seconds is better; `UNVERIFIED`).
+    /// True when a numerically larger value is better (`false` for Reload Speed, Shield Recharge
+    /// Delay, and Grenade Fuse Time where fewer seconds is better; `UNVERIFIED`).
     pub const fn higher_is_better(self) -> Option<bool> {
         match self {
             CompareStatKind::Damage
@@ -1440,7 +1442,9 @@ impl CompareStatKind {
             | CompareStatKind::MagazineSize
             | CompareStatKind::ShieldCapacity
             | CompareStatKind::ShieldRechargeRate => Some(true),
-            CompareStatKind::ReloadSpeed | CompareStatKind::ShieldRechargeDelay => Some(false),
+            CompareStatKind::ReloadSpeed
+            | CompareStatKind::ShieldRechargeDelay
+            | CompareStatKind::FuseTime => Some(false),
             CompareStatKind::Other { higher_is_better } => higher_is_better,
         }
     }
@@ -1654,7 +1658,8 @@ fn compute_compare_arrow(
     let Some(other) = other_stats.iter().find(|c| c.key == stat.key) else {
         return CompareArrow::None;
     };
-    let Some(higher_is_better) = stat.higher_is_better else {
+    let kind = CompareStatKind::from_stat_key(&stat.key, stat.higher_is_better);
+    let Some(higher_is_better) = stat.higher_is_better.or_else(|| kind.higher_is_better()) else {
         return CompareArrow::Equal;
     };
     let v = f64::from(stat.value) * f64::from(stat.pellets.unwrap_or(1).max(1));

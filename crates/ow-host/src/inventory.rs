@@ -2613,6 +2613,10 @@ impl InventoryState {
                 let Some(bp_idx) = self.selected_backpack_raw_index() else {
                     return None;
                 };
+                if self.backpack[bp_idx].mark() == ItemMark::Favorite {
+                    self.set_toast("UNMARK FAVORITE BEFORE DROPPING", true);
+                    return None;
+                }
                 let removed = self.backpack.remove(bp_idx);
                 self.clamp_backpack_cursor();
                 let dropped = match removed {
@@ -2635,6 +2639,10 @@ impl InventoryState {
                         return None;
                     }
                     let idx = self.equipped_cursor;
+                    if idx < MAX_LOADOUT_SLOTS && self.equipped_weapon_marks[idx] == ItemMark::Favorite {
+                        self.set_toast("UNMARK FAVORITE BEFORE DROPPING", true);
+                        return None;
+                    }
                     let removed = lo.slots.remove(idx);
                     self.remove_equipped_weapon_mark(idx);
                     if idx < lo.active {
@@ -2647,6 +2655,13 @@ impl InventoryState {
                     self.set_toast(format!("DROPPED {}", dropped.title()), false);
                     Some((dropped, true))
                 } else if let Some(slot_kind) = GearSlotKind::from_index(self.equipped_cursor - MAX_LOADOUT_SLOTS) {
+                    if self.equipped_gear[slot_kind.index()]
+                        .as_ref()
+                        .is_some_and(|g| g.mark == ItemMark::Favorite)
+                    {
+                        self.set_toast("UNMARK FAVORITE BEFORE DROPPING", true);
+                        return None;
+                    }
                     let Some(removed) = self.equipped_gear[slot_kind.index()].take() else {
                         return None;
                     };
@@ -4235,7 +4250,7 @@ fn weapon_card_view(
     category_header: Option<String>,
 ) -> InventoryItemCardView {
     let ws = &slot.stats;
-    let dmg_rounded = card_round_ceil(ws.damage as f32);
+    let dmg_rounded = card_round_ceil(ws.damage as f32).max(0.0);
     let pellets_u32 = ws
         .projectiles
         .filter(|p| p.is_finite() && *p > 1.5)
@@ -4249,15 +4264,15 @@ fn weapon_card_view(
         .card_accuracy
         .filter(|v| v.is_finite())
         .unwrap_or_else(|| accuracy_from_spread(ws.spread_degrees));
-    let acc_rounded = card_round_half_up(acc_raw, 1);
+    let acc_rounded = card_round_half_up(acc_raw, 1).clamp(0.0, 100.0);
     let fire_rate_raw = if ws.fire_interval.is_finite() && ws.fire_interval > 1e-4 {
         (1.0 / ws.fire_interval) as f32
     } else {
         0.0
     };
-    let fire_rate_rounded = card_round_half_up(fire_rate_raw, 1);
+    let fire_rate_rounded = card_round_half_up(fire_rate_raw, 1).max(0.0);
     let reload_raw = ws.reload_time.unwrap_or(DEFAULT_RELOAD_TIME) as f32;
-    let reload_rounded = card_round_half_up(reload_raw, 1);
+    let reload_rounded = card_round_half_up(reload_raw.max(0.0), 1).max(0.0);
     let mag_raw = ws.clip_size.unwrap_or(0).max(0) as f32;
     let mag_rounded = card_round_floor(mag_raw);
 
@@ -4374,7 +4389,7 @@ fn weapon_card_view(
         rarity_name: slot.rarity_name.clone(),
         rarity_color: slot.rarity_color,
         level: slot.level,
-        monetary_value: slot.monetary_value,
+        monetary_value: slot.monetary_value.max(0),
         mark,
         equipped,
         active_weapon,
@@ -4409,11 +4424,12 @@ fn gear_card_view(
         .map(|s| {
             let norm_key = normalize_stat_key(&s.key);
             let icon = gear_stat_icon(&norm_key);
+            let safe_value = if s.value.is_finite() { s.value.max(0.0) } else { 0.0 };
             InventoryStatRowView {
                 key: norm_key,
                 label: s.label.clone(),
                 display: s.display.clone(),
-                value: s.value,
+                value: safe_value,
                 pellets: None,
                 decimals: s.decimals,
                 higher_is_better: s.higher_is_better,
@@ -4436,7 +4452,7 @@ fn gear_card_view(
         rarity_name: gear.rarity_name.clone(),
         rarity_color: gear.rarity_color,
         level: gear.level,
-        monetary_value: gear.monetary_value,
+        monetary_value: gear.monetary_value.max(0),
         mark: gear.mark,
         equipped,
         active_weapon: false,
