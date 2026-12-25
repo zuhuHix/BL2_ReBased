@@ -27,6 +27,7 @@
 //!   backdrop, FFYL/New-U tunnel effects, optional `--live-tune` contrast/saturation overrides,
 //!   and live A/B visual parity in `ow-host`.
 
+use std::path::Path;
 use std::sync::OnceLock;
 
 use ow_assets::texture::TextureAsset;
@@ -90,6 +91,20 @@ pub const BL2_TONEMAPPER_TOE_FACTOR: f32 = 0.0;
 /// (`2.0`, matching `Glacial_Light.PostProcessVolume_0`; overridden per volume, e.g. `10.0` in
 /// live `ORACLE-LIVE-3` `Sanctuary_P` / `Glacial_P`).
 pub const BL2_BLOOM_SCREEN_BLEND_THRESHOLD: f32 = 2.0;
+
+/// Strict positive floor for clamped `Bloom_ScreenBlendThreshold` uniforms (`> 0.0`; **UNVERIFIED**).
+pub const MIN_BLOOM_SCREEN_BLEND_THRESHOLD: f32 = 0.05;
+
+/// Maximum linear depth (uu) evaluated by World Depth-of-Field (`1_000_000 uu` so distant maps
+/// like `SouthernShelf_Light` `DOF_FocusDistance = 100_000` resolve cleanly; **UNVERIFIED**).
+pub const WORLD_DOF_MAX_DEPTH_UU: f32 = 1_000_000.0;
+
+/// Minimum far-field CoC transition span in UE3 uu (**UNVERIFIED** host-fitted DOF CoC curve).
+const WORLD_DOF_MIN_FAR_SPAN_UU: f32 = 500.0;
+
+/// Far-field CoC transition span ratio relative to `DOF_FocusDistance` (**UNVERIFIED** host-fitted
+/// DOF CoC curve).
+const WORLD_DOF_FAR_SPAN_RATIO: f32 = 0.5;
 
 /// BL2 `UberPostProcessEffect_0.VignetteColor` (`Startup.upk`: warm amber-orange top tint).
 pub const BL2_VIGNETTE_COLOR: [f32; 3] = [1.39559, 0.56675, 0.23907];
@@ -214,11 +229,11 @@ const BLOOM_PARAMS_BYTES: u64 = 32;
 /// Bytes of `SsaoParams` uniform (`2 x vec4<f32>`).
 const SSAO_PARAMS_BYTES: u64 = 32;
 
-/// Bytes of `ResolveParams` uniform (`20 x vec4<f32>` = 320 bytes: 8 HDR/grade/ink rows + 2
+/// Bytes of `ResolveParams` uniform (`22 x vec4<f32>` = 352 bytes: 8 HDR/grade/ink rows + 2
 /// inventory backdrop rows + 4 FFYL/bleed-out/New-U tunnel/ReRez rows + 2 dual-fog ink & fast
 /// 4-tap iGPU ink rows + 2 live-tune contrast/saturation/ink rows + 2 exact BL2 dynamic
-/// `Tonemapper_Customizable` & `Vignette_Gray` rows).
-const RESOLVE_PARAMS_BYTES: u64 = 320;
+/// `Tonemapper_Customizable` & `Vignette_Gray` rows + 2 world depth-of-field rows).
+const RESOLVE_PARAMS_BYTES: u64 = 352;
 
 /// Default post-tonemap world brightness gain while the Inventory / Compare overlay is open (`UNVERIFIED`).
 pub const DEFAULT_INVENTORY_WORLD_GAIN: f32 = 0.60;
@@ -493,6 +508,12 @@ struct ResolveParams {
     tonemap_abz_s: vec4<f32>,
     // xyz = VignetteColor (1.39559, 0.56675, 0.23907), w = VignetteBrightness (0.3)
     vignette_params: vec4<f32>,
+    // x = world_dof_enabled (0/1), y = dof_focus_distance_uu, z = dof_focus_inner_radius_uu,
+    // w = dof_falloff_exponent (UNVERIFIED host-fitted CoC curve)
+    world_dof_params_0: vec4<f32>,
+    // x = dof_max_far_blur_amount (0..1), y = dof_max_near_blur_amount (0..1),
+    // z = dof_blur_kernel_size, w = far_transition_span_uu (UNVERIFIED host-fitted CoC curve)
+    world_dof_params_1: vec4<f32>,
 };
 
 @group(0) @binding(0) var scene_color: texture_2d<f32>;
@@ -1090,6 +1111,34 @@ fn sanitize_resolve_hdr(c: vec3<f32>) -> vec3<f32> {
     let finite = (c == c);
     return select(vec3<f32>(0.0), min(max(c, vec3<f32>(0.0)), vec3<f32>(65504.0)), finite);
 }
+
+// Distance-based World Depth-of-Field far CoC blend weight in [0, 1] (UNVERIFIED host-fitted
+// curve approximating UE3 `FOCUS_Distance` far blur against cooked `PostProcessVolume` parameters).
+// - Strictly 0.0 when disabled, for `is_vm` foreground viewmodel pixels, for sky (`d_c <= 1e-6`),
+//   and for in-focus/near pixels (`z <= focus_distance + focus_inner_radius`), keeping Maya's
+//   first-person gun/hands, near silhouettes, and sky 100% sharp and artifact-free.
+fn eval_world_dof_coc(d_c: f32, is_vm: bool) -> f32 {
+    if (pp.world_dof_params_0.x <= 0.5 || is_vm || !(d_c > 1e-6)) {
+        return 0.0;
+    }
+    let max_far = clamp(pp.world_dof_params_1.x, 0.0, 1.0);
+    if (max_far <= 1e-4) {
+        return 0.0;
+    }
+    let z_dof = min(pp.size_near_ink.z / d_c, 1000000.0);
+    let far_start = max(pp.world_dof_params_0.y, 0.0) + max(pp.world_dof_params_0.z, 0.0);
+    if (z_dof <= far_start) {
+        return 0.0;
+    }
+    let far_span = max(pp.world_dof_params_1.w, 1.0);
+    let falloff_exp = clamp(pp.world_dof_params_0.w, 0.1, 16.0);
+    let far_t = clamp((z_dof - far_start) / far_span, 0.0, 1.0);
+    return select(
+        0.0,
+        clamp(pow(max(far_t, 1e-6), falloff_exp) * max_far, 0.0, 1.0),
+        far_t > 0.0,
+    );
+}
 "#;
 
 const RESOLVE_SHADER_ENTRY: &str = r#"
@@ -1121,7 +1170,9 @@ fn fs_resolve(in: VsOut) -> @location(0) vec4<f32> {
         clamp(pp.down_grade.w, 0.0, 1.0),
         pp.down_grade.w > 1e-4,
     );
-    let dof_blur = max(inv_blur, down_blur);
+    let ui_dof_blur = max(inv_blur, down_blur);
+    let world_dof_blur = eval_world_dof_coc(d_c, is_vm);
+    let dof_blur = max(ui_dof_blur, world_dof_blur);
     if (dof_blur > 1e-4) {
         let dof_rgb = sanitize_resolve_hdr(textureSampleLevel(dof_tex, linear_sampler, in.uv, 0.0).rgb);
         rgb = mix(rgb, dof_rgb, dof_blur);
@@ -1668,7 +1719,7 @@ impl PostProcessLiveOverrides {
     }
 }
 
-/// GPU uniform layout for the final HDR resolve pass (`20 x vec4<f32>` = 320 bytes), matching
+/// GPU uniform layout for the final HDR resolve pass (`22 x vec4<f32>` = 352 bytes), matching
 /// `struct ResolveParams` in WGSL (AI-assisted (Antigravity / Gemini 4 Neon)).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1703,10 +1754,16 @@ pub struct ResolveParams {
     pub tonemap_abz_s: [f32; 4],
     /// `[vignette_r, vignette_g, vignette_b, vignette_brightness]` for exact pre-tonemap `Vignette_Gray`.
     pub vignette_params: [f32; 4],
+    /// `[world_dof_enabled, focus_distance_uu, focus_inner_radius_uu, falloff_exponent]`
+    /// (**UNVERIFIED** host-fitted world DOF CoC parameters).
+    pub world_dof_params_0: [f32; 4],
+    /// `[max_far_blur_amount, max_near_blur_amount, blur_kernel_size, far_transition_span_uu]`
+    /// (**UNVERIFIED** host-fitted world DOF CoC parameters).
+    pub world_dof_params_1: [f32; 4],
 }
 
 impl ResolveParams {
-    /// Serializes this `#[repr(C)]` uniform block into little-endian GPU buffer bytes (`320` bytes).
+    /// Serializes this `#[repr(C)]` uniform block into little-endian GPU buffer bytes (`352` bytes).
     pub fn to_le_bytes(&self) -> [u8; RESOLVE_PARAMS_BYTES as usize] {
         let rows = [
             self.size_near_ink,
@@ -1729,6 +1786,8 @@ impl ResolveParams {
             self.live_ink,
             self.tonemap_abz_s,
             self.vignette_params,
+            self.world_dof_params_0,
+            self.world_dof_params_1,
         ];
         let mut out = [0u8; RESOLVE_PARAMS_BYTES as usize];
         let mut idx = 0usize;
@@ -1764,6 +1823,10 @@ pub struct PostProcessConfig {
     /// [`PostProcessPass::set_integrated_gpu_profile`] on integrated/software GPUs while keeping
     /// tonemapping, BL2 grading, and comic ink intact; **UNVERIFIED** host performance toggle).
     pub bloom_enabled: bool,
+    /// Master toggle for distance-based World Depth-of-Field (`false` gates world DOF off cleanly
+    /// on low/integrated GPU profiles while keeping Inventory/FFYL/New-U uniform blur intact;
+    /// **UNVERIFIED** host performance toggle).
+    pub world_dof_enabled: bool,
     /// Internal 3D offscreen render scale in `0.5..=1.0` (`1.0` = native resolution; `< 1.0`
     /// renders HDR + depth at [`scaled_size`] and bilinearly upscales during resolve while HUD/UI
     /// compositing stays at full native resolution; **UNVERIFIED** host performance toggle).
@@ -1831,6 +1894,7 @@ impl Default for PostProcessConfig {
             ssao_strength: DEFAULT_SSAO_STRENGTH,
             ssao_enabled: true,
             bloom_enabled: true,
+            world_dof_enabled: true,
             render_scale: DEFAULT_RENDER_SCALE,
             ink_strength: DEFAULT_WORLD_INK_STRENGTH,
             ink_fog_density: 0.0,
@@ -1858,11 +1922,27 @@ impl Default for PostProcessConfig {
 impl PostProcessConfig {
     /// Full HDR post-process configuration built from decoded `settings` (enabled for live world views).
     pub fn hdr(settings: PostProcessSettings) -> Self {
+        let sanitized = settings.sanitized();
+        let bloom_screen_blend_threshold = sanitized
+            .bloom_screen_blend_threshold
+            .clamp(MIN_BLOOM_SCREEN_BLEND_THRESHOLD, 64.0);
         Self {
-            settings: settings.sanitized(),
+            settings: sanitized,
             hdr_enabled: true,
+            bloom_screen_blend_threshold,
             ..Default::default()
         }
+    }
+
+    /// Returns `true` when distance-based World Depth-of-Field should execute this frame (requires
+    /// HDR enabled, perf-profile `world_dof_enabled`, `settings.enable_dof`, and
+    /// `settings.dof_max_far_blur_amount > 1e-4`; **UNVERIFIED**).
+    pub fn effective_world_dof_active(&self) -> bool {
+        if !self.hdr_enabled || !self.world_dof_enabled {
+            return false;
+        }
+        let s = self.settings.sanitized();
+        s.enable_dof && s.dof_max_far_blur_amount > 1e-4
     }
 
     /// Effective clamped bloom scale (`0.0` when HDR or bloom is disabled).
@@ -1890,13 +1970,19 @@ impl PostProcessConfig {
         s.bloom_threshold.clamp(MIN_EFFECTIVE_BLOOM_THRESHOLD, 8.0)
     }
 
-    /// Effective clamped `Bloom_ScreenBlendThreshold` multiplier (`default 2.0`, clamped `0.0..=64.0`).
+    /// Effective clamped `Bloom_ScreenBlendThreshold` multiplier (wired from active blended
+    /// [`PostProcessSettings::bloom_screen_blend_threshold`] or explicit config override; strictly
+    /// finite `> 0.0`, clamped to `0.05..=64.0`, default `2.0`).
     pub fn effective_bloom_screen_blend_threshold(&self) -> f32 {
-        if self.bloom_screen_blend_threshold.is_finite() {
-            self.bloom_screen_blend_threshold.clamp(0.0, 64.0)
+        let settings_val = self.settings.sanitized().bloom_screen_blend_threshold;
+        let chosen = if (settings_val - BL2_BLOOM_SCREEN_BLEND_THRESHOLD).abs() > 1e-4 {
+            settings_val
+        } else if self.bloom_screen_blend_threshold.is_finite() {
+            self.bloom_screen_blend_threshold
         } else {
             BL2_BLOOM_SCREEN_BLEND_THRESHOLD
-        }
+        };
+        chosen.clamp(MIN_BLOOM_SCREEN_BLEND_THRESHOLD, 64.0)
     }
 
     /// Effective dynamic `S = max(tonemapper_scale, 1e-4)` fed directly into exact BL2
@@ -1958,6 +2044,128 @@ impl PostProcessConfig {
     pub fn tonemapper_clip_radiance(&self) -> f32 {
         self.effective_tonemapper_range() / self.effective_hdr_exposure().max(1e-4)
     }
+}
+
+/// Host-fitted far-field Depth-of-Field transition span in UE3 uu (**UNVERIFIED** against the
+/// running game; scales with `DOF_FocusDistance` and `DOF_FocusInnerRadius` so far geometry blends
+/// smoothly into `dof_tex` across `focus_distance + inner_radius .. + span`).
+pub fn world_dof_far_transition_span_uu(focus_distance_uu: f32, focus_inner_radius_uu: f32) -> f32 {
+    let fd = if focus_distance_uu.is_finite() {
+        focus_distance_uu.max(0.0)
+    } else {
+        0.0
+    };
+    let ir = if focus_inner_radius_uu.is_finite() {
+        focus_inner_radius_uu.max(0.0)
+    } else {
+        2000.0
+    };
+    (fd * WORLD_DOF_FAR_SPAN_RATIO)
+        .max(ir)
+        .max(WORLD_DOF_MIN_FAR_SPAN_UU)
+        .clamp(WORLD_DOF_MIN_FAR_SPAN_UU, WORLD_DOF_MAX_DEPTH_UU)
+}
+
+/// CPU mirror of WGSL `eval_world_dof_coc`: distance-based World Depth-of-Field far CoC blend
+/// weight in `[0.0, 1.0]` (**UNVERIFIED** host-fitted curve approximating UE3 `FOCUS_Distance`).
+///
+/// Returns `0.0` when `enable_dof == false`, `dof_max_far_blur_amount <= 1e-4`, `z_uu` is non-finite
+/// or `<= focus_distance + focus_inner_radius`.
+pub fn eval_world_dof_coc(z_uu: f32, settings: &PostProcessSettings) -> f32 {
+    let s = settings.sanitized();
+    if !s.enable_dof || s.dof_max_far_blur_amount <= 1e-4 || !z_uu.is_finite() || z_uu <= 0.0 {
+        return 0.0;
+    }
+    let z = z_uu.min(WORLD_DOF_MAX_DEPTH_UU);
+    let far_start = s.dof_focus_distance + s.dof_focus_inner_radius;
+    if z <= far_start {
+        return 0.0;
+    }
+    let far_span = world_dof_far_transition_span_uu(s.dof_focus_distance, s.dof_focus_inner_radius);
+    let far_t = ((z - far_start) / far_span.max(1.0)).clamp(0.0, 1.0);
+    (pow_f32(far_t, s.dof_falloff_exponent) * s.dof_max_far_blur_amount).clamp(0.0, 1.0)
+}
+
+/// Decodes cooked `Common_Textures.Gray.Vignette_Gray` (`256x128` mirrored `PF_G8` -> RGBA8) from
+/// an installed Borderlands 2 `CookedPCConsole` directory or install root (`Startup.upk`),
+/// returning `None` gracefully with zero panics when `Startup.upk` or the export is missing or
+/// unreadable.
+pub fn decode_cooked_vignette_gray_from_dir(cooked_or_root: &Path) -> Option<TextureAsset> {
+    if !cooked_or_root.is_dir() {
+        return None;
+    }
+    let cooked_dir = if ow_core::install::resolve_child(cooked_or_root, "Startup.upk")
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        cooked_or_root.to_path_buf()
+    } else {
+        ow_core::install::cooked_folder(cooked_or_root).ok().flatten()?
+    };
+    let startup_path = ow_core::install::resolve_child(&cooked_dir, "Startup.upk")
+        .ok()
+        .flatten()?;
+    let pkg = ow_package::package::Package::load(&startup_path).ok()?;
+    decode_cooked_vignette_gray_from_package(&pkg, &cooked_dir)
+}
+
+/// Decodes `Common_Textures.Gray.Vignette_Gray` from an already-loaded `Startup.upk` [`ow_package::package::Package`],
+/// returning `None` gracefully on missing/malformed exports.
+pub fn decode_cooked_vignette_gray_from_package(
+    pkg: &ow_package::package::Package,
+    tfc_root: &Path,
+) -> Option<TextureAsset> {
+    let count = i32::try_from(pkg.exports.len()).ok()?;
+    let mut fallback_exp: Option<i32> = None;
+    let mut exact_exp: Option<i32> = None;
+    for exp in 1..=count {
+        let Ok(obj) = pkg.object(exp) else {
+            continue;
+        };
+        if obj.class == 0 {
+            continue;
+        }
+        let Ok(cls) = pkg.path_of(obj.class) else {
+            continue;
+        };
+        if cls.rsplit('.').next() != Some("Texture2D") {
+            continue;
+        }
+        let Ok(path) = pkg.path_of(exp) else {
+            continue;
+        };
+        if path.eq_ignore_ascii_case("Common_Textures.Gray.Vignette_Gray") {
+            exact_exp = Some(exp);
+            break;
+        }
+        if fallback_exp.is_none()
+            && path
+                .rsplit('.')
+                .next()
+                .is_some_and(|leaf| leaf.eq_ignore_ascii_case("Vignette_Gray"))
+        {
+            fallback_exp = Some(exp);
+        }
+    }
+    let exp_idx = exact_exp.or(fallback_exp)?;
+    let tex = ow_assets::texture::read_texture(
+        pkg,
+        exp_idx,
+        ow_object::prefix::PropertyPrefix::Ordinary.bytes(),
+        &ow_package::props::NoArrayTypes,
+        tfc_root,
+    )
+    .ok()?;
+    let has_valid_mip = tex.mips.iter().any(|m| {
+        m.width > 0
+            && m.height > 0
+            && m.rgba.len()
+                == (m.width as usize)
+                    .saturating_mul(m.height as usize)
+                    .saturating_mul(4)
+    });
+    has_valid_mip.then_some(tex)
 }
 
 /// Builds a 256x16 RGBA8 identity colour-grading LUT (16 blue slices of 16x16 R-by-G).
@@ -2646,6 +2854,10 @@ pub fn pack_resolve_params_with_ink_and_overrides(
         config.linear_fog_ink_end,
     );
     let (ink_fade_start, ink_fade_end) = ink_ov.resolved_far_fade_range();
+    let world_dof_active = config.effective_world_dof_active();
+    let world_dof_flag = if world_dof_active { 1.0 } else { 0.0 };
+    let world_dof_far_span =
+        world_dof_far_transition_span_uu(s.dof_focus_distance, s.dof_focus_inner_radius);
     let params = ResolveParams {
         size_near_ink: [ink.width as f32, ink.height as f32, ink.near_plane, ink.strength],
         flags: [hdr_flag, lut_flag, ssao, bloom_scale],
@@ -2697,6 +2909,18 @@ pub fn pack_resolve_params_with_ink_and_overrides(
         ],
         tonemap_abz_s: [tm_a, tm_b, tm_z, tm_scale],
         vignette_params: [vig_color[0], vig_color[1], vig_color[2], vig_brightness],
+        world_dof_params_0: [
+            world_dof_flag,
+            s.dof_focus_distance,
+            s.dof_focus_inner_radius,
+            s.dof_falloff_exponent,
+        ],
+        world_dof_params_1: [
+            s.dof_max_far_blur_amount,
+            s.dof_max_near_blur_amount,
+            s.dof_blur_kernel_size,
+            world_dof_far_span,
+        ],
     };
     params.to_le_bytes()
 }
@@ -3447,11 +3671,23 @@ impl PostProcessPass {
         self.config.bloom_enabled
     }
 
+    /// Enables or disables distance-based World Depth-of-Field (`false` skips world DOF passes on
+    /// low/integrated GPU profiles while keeping Inventory/FFYL/New-U blur intact; **UNVERIFIED**).
+    pub fn set_world_dof_enabled(&mut self, enabled: bool) {
+        self.config.world_dof_enabled = enabled;
+    }
+
+    /// Whether distance-based World Depth-of-Field is enabled by the performance profile.
+    pub fn world_dof_enabled(&self) -> bool {
+        self.config.world_dof_enabled
+    }
+
     /// Applies the integrated/software GPU (`true`: `0.75x` internal 3D render scale unless
-    /// overridden by `OW_RENDER_SCALE`, SSAO and the 3-pass bloom chain skipped, fast 4-tap
-    /// cardinal cross Sobel ink enabled while keeping BL2 tonemap, grading, and comic ink intact)
-    /// or discrete GPU (`false`: `1.0x` unless overridden by `OW_RENDER_SCALE`, SSAO, bloom, and
-    /// full 8-tap Sobel ink enabled) post-process profile (**UNVERIFIED** host performance profile).
+    /// overridden by `OW_RENDER_SCALE`, SSAO, world DOF, and the 3-pass bloom chain skipped, fast
+    /// 4-tap cardinal cross Sobel ink enabled while keeping BL2 tonemap, grading, and comic ink
+    /// intact) or discrete GPU (`false`: `1.0x` unless overridden by `OW_RENDER_SCALE`, SSAO,
+    /// world DOF, bloom, and full 8-tap Sobel ink enabled) post-process profile (**UNVERIFIED**
+    /// host performance profile).
     pub fn set_integrated_gpu_profile(&mut self, integrated: bool) {
         let base_scale = if integrated {
             INTEGRATED_GPU_RENDER_SCALE
@@ -3461,6 +3697,7 @@ impl PostProcessPass {
         self.config.render_scale = env_render_scale_override().unwrap_or(base_scale);
         self.config.ssao_enabled = !integrated;
         self.config.bloom_enabled = !integrated;
+        self.config.world_dof_enabled = !integrated;
         self.config.fast_ink_4tap = integrated;
     }
 
@@ -3494,8 +3731,8 @@ impl PostProcessPass {
         self.targets_gen
     }
 
-    #[cfg(test)]
-    pub(crate) fn last_dof_pass_count(&self) -> u32 {
+    /// Number of quarter-resolution DOF passes executed during the most recent resolve (`0` or `3`).
+    pub fn last_dof_pass_count(&self) -> u32 {
         self.last_dof_pass_count
     }
 
@@ -3521,13 +3758,35 @@ impl PostProcessPass {
         self.config.ink_applied_pre_fog
     }
 
-    /// Updates `Bloom_ScreenBlendThreshold` (default `2.0`, e.g. `10.0` in live `Sanctuary_P` / `Glacial_P`).
+    /// Updates `Bloom_ScreenBlendThreshold` (default `2.0`, e.g. `10.0` in live `Sanctuary_P` /
+    /// `Glacial_P`; clamped strictly finite `> 0.0` in `0.05..=64.0`).
     pub fn set_bloom_screen_blend_threshold(&mut self, threshold: f32) {
-        self.config.bloom_screen_blend_threshold = if threshold.is_finite() {
-            threshold.clamp(0.0, 64.0)
+        let clamped = if threshold.is_finite() {
+            threshold.clamp(MIN_BLOOM_SCREEN_BLEND_THRESHOLD, 64.0)
         } else {
             BL2_BLOOM_SCREEN_BLEND_THRESHOLD
         };
+        self.config.bloom_screen_blend_threshold = clamped;
+        self.config.settings.bloom_screen_blend_threshold = clamped;
+    }
+
+    /// Synchronizes active blended World Depth-of-Field (`bEnableDOF`, `DOF_*`) and
+    /// `Bloom_ScreenBlendThreshold` fields from `settings` into `self.config` with zero heap
+    /// allocations (clamped finite; `Bloom_ScreenBlendThreshold > 0.0`).
+    pub fn set_world_dof_and_bloom_from_settings(&mut self, settings: &PostProcessSettings) {
+        let s = settings.sanitized();
+        let screen_blend = s
+            .bloom_screen_blend_threshold
+            .clamp(MIN_BLOOM_SCREEN_BLEND_THRESHOLD, 64.0);
+        self.config.bloom_screen_blend_threshold = screen_blend;
+        self.config.settings.bloom_screen_blend_threshold = screen_blend;
+        self.config.settings.enable_dof = s.enable_dof;
+        self.config.settings.dof_focus_distance = s.dof_focus_distance;
+        self.config.settings.dof_focus_inner_radius = s.dof_focus_inner_radius;
+        self.config.settings.dof_falloff_exponent = s.dof_falloff_exponent;
+        self.config.settings.dof_max_near_blur_amount = s.dof_max_near_blur_amount;
+        self.config.settings.dof_max_far_blur_amount = s.dof_max_far_blur_amount;
+        self.config.settings.dof_blur_kernel_size = s.dof_blur_kernel_size;
     }
 
     /// Enables or disables BL2's pre-tonemap linear-HDR `Vignette_Gray` pass.
@@ -3820,7 +4079,9 @@ impl PostProcessPass {
         let run_ssao = self.config.hdr_enabled && self.config.ssao_enabled && ssao_strength > 1e-4;
         let bd = self.config.inventory_backdrop.sanitized();
         let down = self.config.down_post_process.sanitized();
-        let run_dof = (bd.enabled && bd.blur_strength > 1e-4) || down.blur_strength > 1e-4;
+        let run_ui_dof = (bd.enabled && bd.blur_strength > 1e-4) || down.blur_strength > 1e-4;
+        let run_world_dof = self.config.effective_world_dof_active();
+        let run_dof = run_ui_dof || run_world_dof;
         self.last_bloom_pass_count = 0;
         self.last_dof_pass_count = 0;
         self.last_ssao_pass_count = 0;
@@ -3967,15 +4228,23 @@ impl PostProcessPass {
             self.last_bloom_pass_count = 3;
         }
 
-        // Quarter-res world DOF blur (strictly gated on active inventory backdrop blur or down-state
-        // blur > 1e-4; zero passes and 0.00 ms GPU overhead when both are inactive).
+        // Quarter-res DOF blur (gated on active inventory backdrop blur, down-state blur, or
+        // distance-based World DOF; zero passes and 0.00 ms GPU overhead when all are inactive).
         if run_dof {
+            let dof_step_scale = if run_ui_dof {
+                DOF_BLUR_STEP_SCALE
+            } else {
+                let kernel = self.config.settings.sanitized().dof_blur_kernel_size;
+                // UNVERIFIED host-fitted quarter-res Gaussian blur step derived from cooked UE3
+                // `DOF_BlurKernelSize` / `DOF_BlurBloomKernelSize` (16 -> ~0.91, 200 -> 1.60).
+                (0.85 + 0.75 * (kernel / 200.0).clamp(0.0, 1.5)).clamp(0.85, 2.0)
+            };
             let dof_down_bytes = pack_bloom_params(scene_size, 0.1, 0.01, [0.0, 0.0], 1.0, 64.0);
             let dof_blur_h_bytes = pack_bloom_params(
                 (bw, bh),
                 0.1,
                 0.01,
-                [DOF_BLUR_STEP_SCALE / bw.max(1) as f32, 0.0],
+                [dof_step_scale / bw.max(1) as f32, 0.0],
                 1.0,
                 64.0,
             );
@@ -3983,7 +4252,7 @@ impl PostProcessPass {
                 (bw, bh),
                 0.1,
                 0.01,
-                [0.0, DOF_BLUR_STEP_SCALE / bh.max(1) as f32],
+                [0.0, dof_step_scale / bh.max(1) as f32],
                 1.0,
                 64.0,
             );
@@ -5150,9 +5419,9 @@ mod down_post_process_tests {
         assert_eq!(
             std::mem::size_of::<ResolveParams>(),
             RESOLVE_PARAMS_BYTES as usize,
-            "Rust #[repr(C)] ResolveParams must exactly match RESOLVE_PARAMS_BYTES (320)"
+            "Rust #[repr(C)] ResolveParams must exactly match RESOLVE_PARAMS_BYTES (352)"
         );
-        assert_eq!(RESOLVE_PARAMS_BYTES, 320);
+        assert_eq!(RESOLVE_PARAMS_BYTES, 352);
         assert_eq!(RESOLVE_PARAMS_BYTES % 16, 0, "uniform block must stay 16-byte aligned");
 
         let mut cfg = PostProcessConfig::default();
@@ -5229,7 +5498,9 @@ mod down_post_process_tests {
         assert!(wgsl.contains("down_tunnel: vec4<f32>"));
         assert!(wgsl.contains("fn render_new_u_tunnel("));
         assert!(wgsl.contains("fn apply_down_post_process("));
-        assert!(wgsl.contains("let dof_blur = max(inv_blur, down_blur);"));
+        assert!(wgsl.contains("let ui_dof_blur = max(inv_blur, down_blur);"));
+        assert!(wgsl.contains("let world_dof_blur = eval_world_dof_coc(d_c, is_vm);"));
+        assert!(wgsl.contains("let dof_blur = max(ui_dof_blur, world_dof_blur);"));
 
         let down_call = wgsl
             .find("apply_down_post_process(rgb, in.uv)")
@@ -7330,14 +7601,14 @@ mod wa4_ink_dual_fog_tests {
 
     #[test]
     fn resolve_params_256_byte_alignment_and_dual_fog_uniform_packing() {
-        assert_eq!(std::mem::size_of::<ResolveParams>(), 320);
-        assert_eq!(RESOLVE_PARAMS_BYTES, 320);
+        assert_eq!(std::mem::size_of::<ResolveParams>(), 352);
+        assert_eq!(RESOLVE_PARAMS_BYTES, 352);
         assert_eq!(std::mem::size_of::<ResolveParams>() % 16, 0);
 
         // Default config packs zero secondary fog, zero far dissolve, and 8-tap (fast_ink_4tap = 0).
         let mut cfg = PostProcessConfig::default();
         let def_bytes = pack_resolve_params((1280, 720), 10.0, &cfg, false);
-        assert_eq!(def_bytes.len(), 320);
+        assert_eq!(def_bytes.len(), 352);
         for idx in 56..64 {
             assert_eq!(read_word(&def_bytes, idx), 0.0, "default word {idx} must be 0.0");
         }
