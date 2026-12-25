@@ -2370,8 +2370,14 @@ pub(super) struct GpuBatch {
     pub(super) is_decal: bool,
     pub(super) first_index: u32,
     pub(super) index_count: u32,
-    pub(super) instance_offset: u64,
+    /// Precomputed first instance index (`instance_offset / INSTANCE_BYTES`) avoiding per-draw
+    /// 64-bit division in Pass 0/1/2/5 (`UNVERIFIED` host hot-path optimization).
+    pub(super) base_instance: u32,
     pub(super) instances: u32,
+    /// Pre-resolved bind-group / vertex-light indices avoiding per-draw table lookups.
+    pub(super) resolved_material: Option<u32>,
+    pub(super) resolved_lighting: Option<u32>,
+    pub(super) resolved_vertex_light: Option<u32>,
     /// Original index in [`DrawPlan::batches`], used to resolve dynamic instance slots after pass sorting.
     pub(super) plan_batch_index: usize,
     /// World-space AABB `(min, max)` enclosing all instances of this batch, or `None` when uncullable
@@ -2668,16 +2674,46 @@ pub struct SceneRenderer {
     pub(super) opaque_visible_scratch: Vec<usize>,
     pub(super) masked_visible_scratch: Vec<usize>,
     pub(super) blended_scratch: Vec<(usize, u32, [f32; 3])>,
+    pub(super) blended_sort_scratch: Vec<(f64, usize, u32)>,
     pub(super) sm3_light_spheres_scratch: Vec<([f32; 3], f32)>,
+    /// Precomputed pass-partitioned, state-sorted draw-order index lists built ONCE at upload time
+    /// so every pass minimizes GPU pipeline/bind-group/mesh switches with zero per-frame sorting
+    /// (`UNVERIFIED` host hot-path optimization).
+    pub(super) sky_batches: Vec<usize>,
+    pub(super) opaque_batches: Vec<usize>,
+    pub(super) masked_batches: Vec<usize>,
+    pub(super) blended_batches: Vec<usize>,
+    pub(super) shadow_opaque_batches: Vec<usize>,
+    pub(super) shadow_masked_batches: Vec<usize>,
+    pub(super) depth_prepass_batches: Vec<usize>,
+    pub(super) sm3_sun_batches: Vec<usize>,
+    pub(super) sm3_dl_batches: Vec<usize>,
+    /// Generation-stamped per-batch visibility table (`batch_visible_mark[idx] == visible_frame_gen`
+    /// means `batches[idx]` passed Pass 2 frustum/detail culling this frame; zero per-frame clearing).
+    pub(super) batch_visible_mark: Vec<u32>,
+    pub(super) visible_frame_gen: u32,
+    /// Cached 4-variant additive SM3 dynamic-light pipelines (avoids per-frame mutex locks & clones).
+    pub(super) sm3_dyn_light_pipelines_cache: Option<[wgpu::RenderPipeline; 4]>,
+    /// Last bit-exact `Sm3FrameUniforms` uploaded to static `sm3_runtime` and attached `terrain`,
+    /// plus last-written per-frame uniform buffer bytes to skip redundant `queue.write_buffer` calls
+    /// on steady-state frames (`UNVERIFIED` host hot-path optimization).
+    pub(super) last_uploaded_sm3_frame: Option<Sm3FrameUniforms>,
+    pub(super) last_uploaded_terrain_sm3_frame: Option<Sm3FrameUniforms>,
+    pub(super) last_globals_bytes: Option<[u8; GLOBALS_BYTES as usize]>,
+    pub(super) last_shadow_globals_bytes: Option<[u8; 64]>,
+    pub(super) last_height_fog_bytes: Option<[u8; HEIGHT_FOG_UNIFORM_BYTES as usize]>,
+    pub(super) last_light_atten_bytes: Option<[u8; LIGHT_ATTENUATION_UNIFORM_BYTES as usize]>,
+    pub(super) last_edge_world_bytes: Option<[u8; EDGE_APPLY_UNIFORM_BYTES as usize]>,
+    pub(super) last_scene_copy_bytes: Option<[u8; SCENE_COPY_UNIFORM_BYTES as usize]>,
+    pub(super) last_terrain_shadow_bytes: Option<[u8; 80]>,
+    pub(super) last_terrain_uniform_key: Option<(Mat4, [f32; 3], TerrainLightingUniform, f32)>,
     pub(super) globals_group: wgpu::BindGroup,
     pub(super) lighting: Lighting,
     pub(super) sky_time_of_day: Option<f32>,
     pub(super) material_groups: Vec<wgpu::BindGroup>,
     pub(super) default_group: wgpu::BindGroup,
-    /// Deduplicated lighting bind groups referenced via `lighting_slot_group`.
+    /// Deduplicated lighting bind groups referenced via `GpuBatch::resolved_lighting`.
     pub(super) lighting_groups: Vec<wgpu::BindGroup>,
-    /// By lighting slot: index into `lighting_groups`.
-    pub(super) lighting_slot_group: Vec<u32>,
     pub(super) default_lighting: wgpu::BindGroup,
     /// Merged GPU arena buffers holding per-vertex light map / `OverrideVertexColors` streams.
     pub(super) vertex_light_arenas: Vec<wgpu::Buffer>,
