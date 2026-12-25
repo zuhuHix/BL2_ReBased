@@ -1098,13 +1098,27 @@ pub const MAX_PENDING_ANIM_NOTIFY_AUDIO_EVENTS: usize = 256;
 /// when looking up at the player's eyes from his `60 uu` eye height (**UNVERIFIED** host polish).
 pub const CLAPTRAP_LOOK_AT_MAX_PITCH_DEG: f32 = 18.0;
 
-/// Claptrap's cooked eye height above feet (`EyeHeight = 60 uu`) used as the vertical origin for
-/// Claptrap's upward/downward look-at pitch (**UNVERIFIED** host calibration).
-const CLAPTRAP_EYE_HEIGHT_UU: f64 = 60.0;
+/// Claptrap's cooked eye lens height above feet (`Skel_ClapTrap` `Bone_Lens` bind Z ≈ `88.87 uu`)
+/// used as the vertical origin for Claptrap's fallback upward/downward look-at pitch (**UNVERIFIED**
+/// host calibration).
+const CLAPTRAP_EYE_HEIGHT_UU: f64 = 89.0;
 
 /// Exponential damping time constant (seconds) for Claptrap's smooth frame-rate-invariant look-at
 /// pitch tilt (`alpha = 1 - exp(-dt / tau)`; **UNVERIFIED** host polish).
 const CLAPTRAP_LOOK_AT_PITCH_TAU_SEC: f64 = 0.12;
+
+/// Exponential blend-in time constant (seconds) for per-actor `SkelControlLookAt` activation
+/// (**UNVERIFIED** host smoothing approximating UE3 `BlendInTime`).
+const LOOK_AT_BLEND_IN_TAU_SEC: f64 = 0.14;
+
+/// Exponential blend-out time constant (seconds) when a look-at target leaves the front cone or
+/// is cleared, preventing snaps across the 180-degree behind-the-back seam (**UNVERIFIED** host
+/// smoothing approximating UE3 `OutOfRangeBlendTime` / `BlendOutTime`).
+const LOOK_AT_BLEND_OUT_TAU_SEC: f64 = 0.18;
+
+/// Fallback target location smoothing speed (1/s) when controls do not override
+/// `TargetLocationInterpSpeed` (**UNVERIFIED** host smoothing).
+const LOOK_AT_DEFAULT_INTERP_SPEED: f64 = 10.0;
 
 /// Edge-triggered cooked `AnimNotify_AkEvent` foley/audio trigger emitted by [`StoryActorLayer`]
 /// when an actor's clip playback crosses a notify timestamp (**UNVERIFIED** in the running game).
@@ -2369,9 +2383,15 @@ pub fn compute_claptrap_look_pitch_rad(
     raw.clamp(-max_rad, max_rad)
 }
 
-fn world_point_to_actor_model_uu(
+/// Transforms a world-space point `world_target_uu` (UE3 uu) into an actor's model space
+/// (inverting [`story_actor_world_matrix_with_pitch_roll`] with full yaw, pitch, roll, scale, and
+/// `ground_offset_z_uu`). Returns `None` if any input is non-finite or scale is non-positive.
+#[allow(clippy::too_many_arguments)]
+pub fn world_point_to_actor_model_uu_with_pitch_roll(
     feet_pos_uu: [f32; 3],
     yaw_rad: f32,
+    pitch_deg: f32,
+    roll_deg: f32,
     effective_scale: f32,
     ground_offset_z_uu: f32,
     world_target_uu: [f32; 3],
@@ -2379,6 +2399,8 @@ fn world_point_to_actor_model_uu(
     if !feet_pos_uu.iter().all(|c| c.is_finite())
         || !world_target_uu.iter().all(|c| c.is_finite())
         || !yaw_rad.is_finite()
+        || !pitch_deg.is_finite()
+        || !roll_deg.is_finite()
         || !(effective_scale.is_finite() && effective_scale > 1e-4)
         || !ground_offset_z_uu.is_finite()
     {
@@ -2386,17 +2408,33 @@ fn world_point_to_actor_model_uu(
     }
     let origin_x = f64::from(feet_pos_uu[0]);
     let origin_y = f64::from(feet_pos_uu[1]);
-    let origin_z = f64::from(feet_pos_uu[2]) - f64::from(ground_offset_z_uu) * f64::from(effective_scale);
-    let dx = f64::from(world_target_uu[0]) - origin_x;
-    let dy = f64::from(world_target_uu[1]) - origin_y;
-    let dz = f64::from(world_target_uu[2]) - origin_z;
-    let c = cos_f64(f64::from(yaw_rad));
-    let s = sin_f64(f64::from(yaw_rad));
+    let origin_z =
+        f64::from(feet_pos_uu[2]) - f64::from(ground_offset_z_uu) * f64::from(effective_scale);
     let inv_scale = 1.0 / f64::from(effective_scale);
-    // Rotate by `-yaw_rad` around Z and divide by `effective_scale`.
-    let mx = (dx * c + dy * s) * inv_scale;
-    let my = (-dx * s + dy * c) * inv_scale;
-    let mz = dz * inv_scale;
+    let dx = (f64::from(world_target_uu[0]) - origin_x) * inv_scale;
+    let dy = (f64::from(world_target_uu[1]) - origin_y) * inv_scale;
+    let dz = (f64::from(world_target_uu[2]) - origin_z) * inv_scale;
+
+    let y = f64::from(yaw_rad);
+    let (sy, cy) = (sin_f64(y), cos_f64(y));
+    let (mx, my, mz) = if pitch_deg.abs() < 1e-6 && roll_deg.abs() < 1e-6 {
+        (dx * cy + dy * sy, -dx * sy + dy * cy, dz)
+    } else {
+        let p = f64::from(pitch_deg).to_radians();
+        let r = f64::from(roll_deg).to_radians();
+        let (sp, cp) = (sin_f64(p), cos_f64(p));
+        let (sr, cr) = (sin_f64(r), cos_f64(r));
+        // Inverse of the orthonormal UE3 basis rows in `story_actor_world_matrix_with_pitch_roll`:
+        // `p_model = d * R^T` = `[dot(d, row0), dot(d, row1), dot(d, row2)]`.
+        let r0 = [cp * cy, cp * sy, sp];
+        let r1 = [sr * sp * cy - cr * sy, sr * sp * sy + cr * cy, -sr * cp];
+        let r2 = [-cr * sp * cy - sr * sy, -cr * sp * sy + sr * cy, cr * cp];
+        (
+            dx * r0[0] + dy * r0[1] + dz * r0[2],
+            dx * r1[0] + dy * r1[1] + dz * r1[2],
+            dx * r2[0] + dy * r2[1] + dz * r2[2],
+        )
+    };
     if mx.is_finite() && my.is_finite() && mz.is_finite() {
         Some([mx as f32, my as f32, mz as f32])
     } else {
@@ -2404,29 +2442,179 @@ fn world_point_to_actor_model_uu(
     }
 }
 
-fn default_look_at_controls_for_skeleton(
+/// Yaw-only convenience wrapper around [`world_point_to_actor_model_uu_with_pitch_roll`].
+pub fn world_point_to_actor_model_uu(
+    feet_pos_uu: [f32; 3],
+    yaw_rad: f32,
+    effective_scale: f32,
+    ground_offset_z_uu: f32,
+    world_target_uu: [f32; 3],
+) -> Option<[f32; 3]> {
+    world_point_to_actor_model_uu_with_pitch_roll(
+        feet_pos_uu,
+        yaw_rad,
+        0.0,
+        0.0,
+        effective_scale,
+        ground_offset_z_uu,
+        world_target_uu,
+    )
+}
+
+/// Infers a bone's local forward (`+X` model) and distinct local up (`+Z` model) signed axes
+/// directly from its bind-pose model matrix (`skeleton.bind_model[bone_idx]`).
+///
+/// Matches every real cooked BL2 rig (`Head`/`Neck` `-Y` forward & `+X` up on humanoids,
+/// `Bone_Body` `+Z` forward & `-Y` up + `Bone_Lens` `+X` forward & `-Y` up on Claptrap,
+/// `Head` `-Z` forward & `-Y` up on PrimalBeasts, `lEye`/`rEye` `+X` forward) as well as
+/// identity-bind synthetic skeletons (**UNVERIFIED** fallback when cooked `AnimTree` controls are
+/// not injected).
+pub fn infer_bone_forward_and_up_axes(
+    skeleton: &Skeleton,
+    bone_idx: usize,
+) -> (LookAtAxis, bool, LookAtAxis, bool) {
+    let Some(bm) = skeleton.bind_model.get(bone_idx) else {
+        return (LookAtAxis::X, false, LookAtAxis::Z, false);
+    };
+    let axes = [LookAtAxis::X, LookAtAxis::Y, LookAtAxis::Z];
+    let mut best_fwd = (LookAtAxis::X, false, -1.0f64);
+    for (row_idx, ax) in axes.iter().copied().enumerate() {
+        let vx = bm.rows[row_idx][0];
+        let abs_vx = vx.abs();
+        if abs_vx.is_finite() && abs_vx > best_fwd.2 {
+            best_fwd = (ax, vx < 0.0, abs_vx);
+        }
+    }
+    let mut best_up = (LookAtAxis::Z, false, -1.0f64);
+    for (row_idx, ax) in axes.iter().copied().enumerate() {
+        if ax == best_fwd.0 {
+            continue;
+        }
+        let vz = bm.rows[row_idx][2];
+        let abs_vz = vz.abs();
+        if abs_vz.is_finite() && abs_vz > best_up.2 {
+            best_up = (ax, vz < 0.0, abs_vz);
+        }
+    }
+    (best_fwd.0, best_fwd.1, best_up.0, best_up.1)
+}
+
+/// Builds clean default [`SkelControlLookAtSpec`] entries for `archetype` and `skeleton` in
+/// parent-first skeleton order, matching observed cooked `WillowSkelControl_LookAtActor` axes
+/// (`Neck` + `Head` `-Y` fwd / `+X` up + `lEye`/`rEye` `+X` fwd on humanoids; `Bone_Body` `+Z`
+/// fwd / `-Y` up + `Bone_Lens` `+X` fwd / `-Y` up on Claptrap; `Head` `-Z` fwd / `-Y` up on
+/// Bullymongs; `Head` `+X` fwd / `-Y` up on Skags; **UNVERIFIED** in running game).
+pub fn default_look_at_controls_for_skeleton(
     archetype: StoryActorArchetype,
     skeleton: &Skeleton,
 ) -> Vec<SkelControlLookAtSpec> {
     if matches!(
         archetype,
-        StoryActorArchetype::Claptrap | StoryActorArchetype::BigBertha
+        StoryActorArchetype::BigBertha
+            | StoryActorArchetype::TargetDummy
+            | StoryActorArchetype::CrazyEarl
     ) {
         return Vec::new();
     }
+    let mut controls = Vec::new();
+
+    if archetype == StoryActorArchetype::Claptrap {
+        if let Some(body_idx) = skeleton
+            .names
+            .iter()
+            .position(|n| n.eq_ignore_ascii_case("Bone_Body"))
+        {
+            let (fwd_ax, inv_fwd, up_ax, inv_up) = infer_bone_forward_and_up_axes(skeleton, body_idx);
+            let mut spec = SkelControlLookAtSpec::new(
+                skeleton.names[body_idx].clone(),
+                "WillowGame.WillowSkelControl_LookAtActor",
+                format!("DefaultLookAt.{}", skeleton.names[body_idx]),
+            );
+            spec.look_at_axis = fwd_ax;
+            spec.invert_look_at_axis = inv_fwd;
+            spec.up_axis = up_ax;
+            spec.invert_up_axis = inv_up;
+            spec.define_up_axis = true;
+            spec.limit_based_on_ref_pose = true;
+            spec.dead_zone_angle_deg = 0.0;
+            spec.max_angle_deg = 32.0;
+            spec.outer_max_angle_deg = 105.0;
+            spec.control_strength = 0.55;
+            spec.target_interp_speed = 10.0;
+            spec.out_of_range_blend_time_sec = 0.35;
+            controls.push(spec.sanitized());
+        }
+        if let Some(lens_idx) = skeleton
+            .names
+            .iter()
+            .position(|n| n.eq_ignore_ascii_case("Bone_Lens"))
+        {
+            let (fwd_ax, inv_fwd, up_ax, inv_up) = infer_bone_forward_and_up_axes(skeleton, lens_idx);
+            let mut spec = SkelControlLookAtSpec::new(
+                skeleton.names[lens_idx].clone(),
+                "WillowGame.WillowSkelControl_LookAtActor",
+                format!("DefaultLookAt.{}", skeleton.names[lens_idx]),
+            );
+            spec.look_at_axis = fwd_ax;
+            spec.invert_look_at_axis = inv_fwd;
+            spec.up_axis = up_ax;
+            spec.invert_up_axis = inv_up;
+            spec.define_up_axis = true;
+            spec.limit_based_on_ref_pose = true;
+            spec.dead_zone_angle_deg = 0.0;
+            spec.max_angle_deg = 38.0;
+            spec.outer_max_angle_deg = 110.0;
+            spec.control_strength = 1.0;
+            spec.target_interp_speed = 14.0;
+            spec.out_of_range_blend_time_sec = 0.35;
+            controls.push(spec.sanitized());
+        }
+        return controls;
+    }
+
     let is_bullymong = matches!(
         archetype,
         StoryActorArchetype::BullymongMonglet
             | StoryActorArchetype::BullymongAdult
             | StoryActorArchetype::BossKnuckleDragger
     );
-    let mut controls = Vec::new();
-    if let Some(head_name) = ["Head", "Bip01_Head", "Bone_Head"].into_iter().find_map(|cand| {
+    let is_skag = matches!(archetype, StoryActorArchetype::SkagPup);
+
+    if !is_bullymong
+        && !is_skag
+        && let Some(neck_idx) = ["Neck", "Bip01_Neck", "Bone_Neck"].into_iter().find_map(|cand| {
+            skeleton
+                .names
+                .iter()
+                .position(|n| n.eq_ignore_ascii_case(cand))
+        })
+    {
+        let (fwd_ax, inv_fwd, up_ax, inv_up) = infer_bone_forward_and_up_axes(skeleton, neck_idx);
+        let mut spec = SkelControlLookAtSpec::new(
+            skeleton.names[neck_idx].clone(),
+            "WillowGame.WillowSkelControl_LookAtActor",
+            format!("DefaultLookAt.{}", skeleton.names[neck_idx]),
+        );
+        spec.look_at_axis = fwd_ax;
+        spec.invert_look_at_axis = inv_fwd;
+        spec.up_axis = up_ax;
+        spec.invert_up_axis = inv_up;
+        spec.define_up_axis = true;
+        spec.limit_based_on_ref_pose = true;
+        spec.dead_zone_angle_deg = 0.0;
+        spec.max_angle_deg = 30.0;
+        spec.outer_max_angle_deg = 95.0;
+        spec.control_strength = 0.40;
+        controls.push(spec.sanitized());
+    }
+
+    if let Some(head_idx) = ["Head", "Bip01_Head", "Bone_Head"].into_iter().find_map(|cand| {
         skeleton
             .names
             .iter()
-            .find(|n| n.eq_ignore_ascii_case(cand))
+            .position(|n| n.eq_ignore_ascii_case(cand))
     }) {
+        let head_name = skeleton.names[head_idx].clone();
         let mut spec = SkelControlLookAtSpec::new(
             head_name.clone(),
             "WillowGame.WillowSkelControl_LookAtActor",
@@ -2434,31 +2622,56 @@ fn default_look_at_controls_for_skeleton(
         );
         if is_bullymong {
             // Matches cooked `AnimTree_PrimalBeastShared.WillowSkelControl_LookAtActor_4`
-            // (`LookAtAxis = AXIS_Z`, `bInvertLookAtAxis = true`, `MaxAngle = 90`).
+            // (`LookAtAxis = AXIS_Z`, `bInvertLookAtAxis = true`, inherited `UpAxis = AXIS_Y`,
+            // `bDefineUpAxis = true`, `bInvertUpAxis = true`).
             spec.look_at_axis = LookAtAxis::Z;
             spec.invert_look_at_axis = true;
+            spec.up_axis = LookAtAxis::Y;
+            spec.invert_up_axis = true;
+            spec.define_up_axis = true;
             spec.max_angle_deg = 70.0;
-            spec.outer_max_angle_deg = 90.0;
-        } else {
+            spec.outer_max_angle_deg = 95.0;
+        } else if is_skag {
+            // Matches cooked `AnimTree_SkagPup.WillowSkelControl_LookAtActor_0` (`AXIS_X`,
+            // inherited `UpAxis = AXIS_Y`, `bDefineUpAxis = true`, `bInvertUpAxis = true`,
+            // `MaxAngle = 90.0` — Skag bind head pitches ~48 deg down so 90 deg reaches upward).
             spec.look_at_axis = LookAtAxis::X;
             spec.invert_look_at_axis = false;
-            spec.max_angle_deg = 55.0;
-            spec.outer_max_angle_deg = 85.0;
+            spec.up_axis = LookAtAxis::Y;
+            spec.invert_up_axis = true;
+            spec.define_up_axis = true;
+            spec.max_angle_deg = 90.0;
+            spec.outer_max_angle_deg = 95.0;
+        } else {
+            let (fwd_ax, inv_fwd, up_ax, inv_up) = infer_bone_forward_and_up_axes(skeleton, head_idx);
+            spec.look_at_axis = fwd_ax;
+            spec.invert_look_at_axis = inv_fwd;
+            spec.up_axis = up_ax;
+            spec.invert_up_axis = inv_up;
+            spec.define_up_axis = true;
+            spec.max_angle_deg = 60.0;
+            spec.outer_max_angle_deg = 100.0;
         }
-        spec.dead_zone_angle_deg = 2.0;
+        spec.limit_based_on_ref_pose = true;
+        spec.dead_zone_angle_deg = 0.0;
         controls.push(spec.sanitized());
     }
     for eye in ["lEye", "rEye"] {
-        if let Some(eye_name) = skeleton.names.iter().find(|n| n.eq_ignore_ascii_case(eye)) {
+        if let Some(eye_idx) = skeleton.names.iter().position(|n| n.eq_ignore_ascii_case(eye)) {
+            let (fwd_ax, inv_fwd, _, _) = infer_bone_forward_and_up_axes(skeleton, eye_idx);
             let mut spec = SkelControlLookAtSpec::new(
-                eye_name.clone(),
+                skeleton.names[eye_idx].clone(),
                 "WillowGame.WillowSkelControl_LookAtActor",
-                format!("DefaultLookAt.{eye_name}"),
+                format!("DefaultLookAt.{}", skeleton.names[eye_idx]),
             );
-            spec.look_at_axis = LookAtAxis::X;
-            spec.dead_zone_angle_deg = 1.0;
-            spec.max_angle_deg = 25.0;
-            spec.outer_max_angle_deg = 60.0;
+            spec.look_at_axis = fwd_ax;
+            spec.invert_look_at_axis = inv_fwd;
+            spec.define_up_axis = false;
+            spec.limit_based_on_ref_pose = false;
+            spec.dead_zone_angle_deg = 15.0;
+            spec.max_angle_deg = 35.0;
+            spec.outer_max_angle_deg = 65.0;
+            spec.target_interp_speed = 40.0;
             controls.push(spec.sanitized());
         }
     }
@@ -2641,46 +2854,69 @@ pub const CLAPTRAP_ECHO_HANDOVER_DETACH_SEC: f32 = 14.80;
 /// begins holding it in his left hand (`lFinger43`, confirmed live in `ORACLE-LIVE-2`).
 pub const KD_EYE_RIP_HOLD_START_SEC: f32 = 7.70;
 
-/// Precomposes a [`StoryHeldPropAsset`]'s cooked `StaticMeshComponent` transform (`Translation`,
-/// `Rotation`, `Scale`) followed by its `SkeletalMeshSocket` / `InterpActor.Relative*` transform
-/// (`RelativeLocation`, `RelativeRotation`, `RelativeScale`) into a single UE3 row-vector [`Affine`]
-/// in parent-bone local space (`component_affine.then(&socket_affine)`).
-pub fn held_prop_local_in_bone_affine(prop: &StoryHeldPropAsset) -> Option<Affine> {
-    if !prop.component_translation.iter().all(|c| c.is_finite())
-        || !prop.component_scale.iter().all(|c| c.is_finite())
-        || !prop.socket_location.iter().all(|c| c.is_finite())
-        || !prop.socket_scale.iter().all(|c| c.is_finite())
+/// Composes a held prop's `StaticMeshComponent` transform (`comp_t`, `comp_r_ru`, `comp_s`)
+/// followed by its `SkeletalMeshSocket` / `InterpActor.Relative*` transform (`sock_t`,
+/// `sock_r_ru`, `sock_s`) into a single UE3 row-vector [`Affine`] in parent-bone local space
+/// (`component_affine.then(&socket_affine)`).
+///
+/// Rejects non-finite inputs, collapsed/zero scale axes, and singular determinants so malformed
+/// socket transforms never collapse a held prop (such as Claptrap's `Bone_FingerR_A` shovel).
+pub fn compose_held_prop_local_affine(
+    comp_t: [f32; 3],
+    comp_r_ru: [i32; 3],
+    comp_s: [f32; 3],
+    sock_t: [f32; 3],
+    sock_r_ru: [i32; 3],
+    sock_s: [f32; 3],
+) -> Option<Affine> {
+    if !comp_t.iter().all(|c| c.is_finite())
+        || !comp_s.iter().all(|c| c.is_finite() && c.abs() > 1e-5)
+        || !sock_t.iter().all(|c| c.is_finite())
+        || !sock_s.iter().all(|c| c.is_finite() && c.abs() > 1e-5)
     {
         return None;
     }
     let comp_place = Placement::new(
-        prop.component_translation,
-        Rotator::new(
-            prop.component_rotation_ru[0],
-            prop.component_rotation_ru[1],
-            prop.component_rotation_ru[2],
-        ),
+        comp_t,
+        Rotator::new(comp_r_ru[0], comp_r_ru[1], comp_r_ru[2]),
         1.0,
-        prop.component_scale,
+        comp_s,
     );
     let sock_place = Placement::new(
-        prop.socket_location,
-        Rotator::new(
-            prop.socket_rotation_ru[0],
-            prop.socket_rotation_ru[1],
-            prop.socket_rotation_ru[2],
-        ),
+        sock_t,
+        Rotator::new(sock_r_ru[0], sock_r_ru[1], sock_r_ru[2]),
         1.0,
-        prop.socket_scale,
+        sock_s,
     );
     let comp_aff = comp_place.affine()?;
     let sock_aff = sock_place.affine()?;
     let combined = comp_aff.then(&sock_aff);
-    combined.is_finite().then_some(combined)
+    let det = combined.determinant();
+    (combined.is_finite() && det.is_finite() && det.abs() > 1e-9).then_some(combined)
+}
+
+/// Precomposes a [`StoryHeldPropAsset`]'s cooked `StaticMeshComponent` transform (`Translation`,
+/// `Rotation`, `Scale`) followed by its `SkeletalMeshSocket` / `InterpActor.Relative*` transform
+/// (`RelativeLocation`, `RelativeRotation`, `RelativeScale`) into a single UE3 row-vector [`Affine`]
+/// in parent-bone local space (`component_affine.then(&socket_affine)`).
+///
+/// Rejects non-finite inputs, collapsed/zero scale axes, and singular determinants so malformed
+/// socket transforms never collapse a held prop (such as Claptrap's `Bone_FingerR_A` shovel).
+pub fn held_prop_local_in_bone_affine(prop: &StoryHeldPropAsset) -> Option<Affine> {
+    compose_held_prop_local_affine(
+        prop.component_translation,
+        prop.component_rotation_ru,
+        prop.component_scale,
+        prop.socket_location,
+        prop.socket_rotation_ru,
+        prop.socket_scale,
+    )
 }
 
 /// Computes the engine-space world matrix placing a rigid bone-attached 3D prop on an animated
 /// story actor: `actor_world_mat * (prop_local_in_bone.then(bone_model_affine)).to_engine()`.
+///
+/// Rejects non-finite or collapsed/singular transforms cleanly (`None`).
 pub fn compute_held_prop_world_matrix(
     actor_world_mat: &Mat4,
     bone_model_affine: &Affine,
@@ -2693,11 +2929,22 @@ pub fn compute_held_prop_world_matrix(
         return None;
     }
     let prop_in_actor = prop_local_in_bone.then(bone_model_affine);
-    if !prop_in_actor.is_finite() {
+    let local_det = prop_in_actor.determinant();
+    if !prop_in_actor.is_finite() || !local_det.is_finite() || local_det.abs() <= 1e-9 {
         return None;
     }
     let world = actor_world_mat.mul(&prop_in_actor.to_engine());
-    world.is_finite().then_some(world)
+    if !world.is_finite() {
+        return None;
+    }
+    let basis_ok = (0..3).all(|c| {
+        let col = world.cols[c];
+        let norm_sq = f64::from(col[0]) * f64::from(col[0])
+            + f64::from(col[1]) * f64::from(col[1])
+            + f64::from(col[2]) * f64::from(col[2]);
+        norm_sq.is_finite() && norm_sq > 1e-9
+    });
+    basis_ok.then_some(world)
 }
 
 /// Automatically infers which cooked 3D rigid prop (`Shovel`, `EchoDevice`, `ClaptrapEye`, or
@@ -3602,8 +3849,9 @@ fn pose_bone_center_xy_and_min_z(pose: &Pose) -> ([f32; 2], f32) {
     }
 }
 
-/// Per-actor runtime animation, cross-fade, procedural wheel-spin, and grounded floor-Z tracking
-/// retained across frames inside [`StoryActorLayer`] (**UNVERIFIED** host state).
+/// Per-actor runtime animation, cross-fade, procedural wheel-spin, temporal look-at smoothing,
+/// and grounded floor-Z tracking retained across frames inside [`StoryActorLayer`]
+/// (**UNVERIFIED** host state).
 #[derive(Debug, Clone)]
 struct StoryActorRuntimeState {
     archetype: StoryActorArchetype,
@@ -3618,6 +3866,11 @@ struct StoryActorRuntimeState {
     blend_elapsed_sec: f32,
     wheel_angle_rad: f64,
     claptrap_look_pitch_rad: f64,
+    /// Temporally damped model-space look-at target `[x, y, z]` (uu) held steady while blending
+    /// out behind the actor so crossing the 180-degree rear seam never snaps (**UNVERIFIED**).
+    look_at_smoothed_target_model_uu: Option<[f32; 3]>,
+    /// Temporally damped look-at blend weight in `0.0..=1.0` (**UNVERIFIED**).
+    look_at_blend_weight: f64,
     last_notify_clip_name: Option<String>,
     last_notify_time_sec: f32,
     clip_zero_notify_fired: bool,
@@ -3678,6 +3931,82 @@ fn smooth_visual_yaw_rad(current_yaw: f32, target_yaw: f32, dt_sec: f32) -> f32 
     next as f32
 }
 
+/// Checks whether `target_model_uu` lies inside the active front look-at cone of
+/// `template.look_at_controls` and returns `(in_range, interp_speed, blend_out_tau_sec)` for
+/// smooth temporal look-at damping (**UNVERIFIED** host smoothing).
+fn classify_look_at_target_model(
+    template: &StoryActorTemplate,
+    target_model_uu: [f32; 3],
+) -> (bool, f64, f64) {
+    if template.look_at_controls.is_empty() || !target_model_uu.iter().all(|c| c.is_finite()) {
+        return (false, LOOK_AT_DEFAULT_INTERP_SPEED, LOOK_AT_BLEND_OUT_TAU_SEC);
+    }
+    let mut best_cutoff = 0.0f64;
+    let mut all_limited = true;
+    let mut ref_origin = [0.0f64; 3];
+    let mut ref_fwd = [1.0f64, 0.0, 0.0];
+    let mut best_interp = LOOK_AT_DEFAULT_INTERP_SPEED;
+    let mut best_out_tau = LOOK_AT_BLEND_OUT_TAU_SEC;
+    let mut found_bone = false;
+
+    for ctrl in &template.look_at_controls {
+        let Some(bi) = template
+            .skeleton
+            .names
+            .iter()
+            .position(|n| n.eq_ignore_ascii_case(&ctrl.bone))
+        else {
+            continue;
+        };
+        if !(ctrl.enable_limit && ctrl.disable_beyond_limit) {
+            all_limited = false;
+        }
+        let outer = f64::from(ctrl.outer_max_angle_deg).max(f64::from(ctrl.max_angle_deg));
+        if !found_bone || outer >= best_cutoff {
+            best_cutoff = outer;
+            if let Some(bm) = template.skeleton.bind_model.get(bi) {
+                ref_origin = bm.translation;
+                let ax = ctrl.look_at_axis.unit_vec(ctrl.invert_look_at_axis);
+                let f = [
+                    ax[0] * bm.rows[0][0] + ax[1] * bm.rows[1][0] + ax[2] * bm.rows[2][0],
+                    ax[0] * bm.rows[0][1] + ax[1] * bm.rows[1][1] + ax[2] * bm.rows[2][1],
+                    ax[0] * bm.rows[0][2] + ax[1] * bm.rows[1][2] + ax[2] * bm.rows[2][2],
+                ];
+                let fl = sqrt_f64(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]);
+                if fl.is_finite() && fl > 1e-6 {
+                    ref_fwd = [f[0] / fl, f[1] / fl, f[2] / fl];
+                }
+            }
+            if ctrl.target_interp_speed.is_finite() && ctrl.target_interp_speed > 0.0 {
+                best_interp = f64::from(ctrl.target_interp_speed).clamp(4.0, 40.0);
+            }
+            if ctrl.out_of_range_blend_time_sec.is_finite() && ctrl.out_of_range_blend_time_sec > 0.0
+            {
+                best_out_tau = (f64::from(ctrl.out_of_range_blend_time_sec) * 0.45).clamp(0.08, 0.45);
+            }
+            found_bone = true;
+        }
+    }
+    if !found_bone {
+        return (false, LOOK_AT_DEFAULT_INTERP_SPEED, LOOK_AT_BLEND_OUT_TAU_SEC);
+    }
+    let dx = f64::from(target_model_uu[0]) - ref_origin[0];
+    let dy = f64::from(target_model_uu[1]) - ref_origin[1];
+    let dz = f64::from(target_model_uu[2]) - ref_origin[2];
+    let dist = sqrt_f64(dx * dx + dy * dy + dz * dz);
+    if !dist.is_finite() || dist <= 1e-3 {
+        return (false, best_interp, best_out_tau);
+    }
+    let dot = ((dx * ref_fwd[0] + dy * ref_fwd[1] + dz * ref_fwd[2]) / dist).clamp(-1.0, 1.0);
+    let angle_deg = acos_f64(dot).to_degrees();
+    let cutoff = if all_limited {
+        best_cutoff.min(165.0)
+    } else {
+        165.0
+    };
+    (angle_deg.is_finite() && angle_deg <= cutoff, best_interp, best_out_tau)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn evaluate_actor_frame_cpu(
     template: &StoryActorTemplate,
@@ -3719,6 +4048,8 @@ fn evaluate_actor_frame_cpu(
         rendered_yaw_rad,
         wheel_angle_rad,
         claptrap_look_pitch_rad,
+        look_at_eval_target_model_uu,
+        look_at_eval_weight,
         mut cached_grounded_z,
         mut min_matinee_z,
     ) =
@@ -3738,11 +4069,11 @@ fn evaluate_actor_frame_cpu(
             let role_changed = state.last_role != inst.anim_role;
             let clip_changed = state.last_clip_name.as_deref() != clip_name_ref;
 
-        let step_dt_sec = match clean_explicit_dt {
-            Some(dt) => dt,
-            None if role_changed || clip_changed => 0.0,
-            None => infer_anim_dt_sec(state.last_anim_time_sec, safe_anim_time),
-        };
+            let step_dt_sec = match clean_explicit_dt {
+                Some(dt) => dt,
+                None if role_changed || clip_changed => 0.0,
+                None => infer_anim_dt_sec(state.last_anim_time_sec, safe_anim_time),
+            };
 
             if archetype_changed || teleported || cinematic_cut {
                 state.blend_from_locals = None;
@@ -3758,7 +4089,9 @@ fn evaluate_actor_frame_cpu(
                         state.last_grounded_z_uu = None;
                     }
                 }
-            } else if role_changed && (clip_changed || safe_anim_time < state.last_anim_time_sec) {
+            } else if clip_changed
+                || (role_changed && safe_anim_time < state.last_anim_time_sec)
+            {
                 state.blend_from_locals = Some(state.last_locals.clone());
                 state.blend_elapsed_sec = clean_explicit_dt.unwrap_or(0.0);
             } else if state.blend_from_locals.is_some() {
@@ -3800,15 +4133,17 @@ fn evaluate_actor_frame_cpu(
                 && !archetype_changed
                 && !teleported
             {
-        let speed_dt = if let Some(dt) = clean_explicit_dt {
-            dt
-        } else if step_dt_sec > 0.0 {
-            step_dt_sec
-        } else if dist_xy > 0.0 {
-            // Nominal 60 Hz frame interval when position moved on a clip-switch frame
-            // without an explicit `dt_sec` parameter.
-            1.0 / 60.0
-        } else { 0.0 };
+                let speed_dt = if let Some(dt) = clean_explicit_dt {
+                    dt
+                } else if step_dt_sec > 0.0 {
+                    step_dt_sec
+                } else if dist_xy > 0.0 {
+                    // Nominal 60 Hz frame interval when position moved on a clip-switch frame
+                    // without an explicit `dt_sec` parameter.
+                    1.0 / 60.0
+                } else {
+                    0.0
+                };
                 let d_angle = claptrap_wheel_delta_angle_rad(
                     [state.last_feet_pos_uu[0], state.last_feet_pos_uu[1]],
                     [inst.feet_pos_uu[0], inst.feet_pos_uu[1]],
@@ -3822,7 +4157,84 @@ fn evaluate_actor_frame_cpu(
                 }
             }
 
+            // Smooth temporal look-at state (target damping + smooth behind-the-back blend-out).
+            let raw_target_model = if !inst.matinee_driven
+                && !is_cinematic_cut_role(inst.anim_role)
+                && !template.look_at_controls.is_empty()
+                && let Some(target_uu) = look_at_target_uu
+            {
+                world_point_to_actor_model_uu_with_pitch_roll(
+                    inst.feet_pos_uu,
+                    state.rendered_yaw_rad,
+                    pitch_deg,
+                    roll_deg,
+                    effective_scale,
+                    ground_offset_z_uu,
+                    target_uu,
+                )
+            } else {
+                None
+            };
+            let (in_range, interp_speed, out_tau) = match raw_target_model {
+                Some(t) => classify_look_at_target_model(template, t),
+                None => (false, LOOK_AT_DEFAULT_INTERP_SPEED, LOOK_AT_BLEND_OUT_TAU_SEC),
+            };
+            if archetype_changed || teleported || cinematic_cut {
+                if in_range && let Some(t) = raw_target_model {
+                    state.look_at_smoothed_target_model_uu = Some(t);
+                    state.look_at_blend_weight = 1.0;
+                } else {
+                    state.look_at_smoothed_target_model_uu = None;
+                    state.look_at_blend_weight = 0.0;
+                }
+            } else if step_dt_sec > 0.0 {
+                let dt_f64 = f64::from(step_dt_sec);
+                if in_range && let Some(t) = raw_target_model {
+                    let prev_w = state.look_at_blend_weight;
+                    let w_alpha =
+                        (1.0 - exp_f64(-dt_f64 / LOOK_AT_BLEND_IN_TAU_SEC)).clamp(0.0, 1.0);
+                    state.look_at_blend_weight = (prev_w + (1.0 - prev_w) * w_alpha).clamp(0.0, 1.0);
+                    state.look_at_smoothed_target_model_uu =
+                        if prev_w <= 0.02 || state.look_at_smoothed_target_model_uu.is_none() {
+                            Some(t)
+                        } else if let Some(prev_t) = state.look_at_smoothed_target_model_uu {
+                            let t_alpha = (1.0 - exp_f64(-dt_f64 * interp_speed)).clamp(0.0, 1.0);
+                            Some([
+                                (f64::from(prev_t[0])
+                                    + (f64::from(t[0]) - f64::from(prev_t[0])) * t_alpha)
+                                    as f32,
+                                (f64::from(prev_t[1])
+                                    + (f64::from(t[1]) - f64::from(prev_t[1])) * t_alpha)
+                                    as f32,
+                                (f64::from(prev_t[2])
+                                    + (f64::from(t[2]) - f64::from(prev_t[2])) * t_alpha)
+                                    as f32,
+                            ])
+                        } else {
+                            Some(t)
+                        };
+                } else {
+                    let w_alpha = (1.0 - exp_f64(-dt_f64 / out_tau)).clamp(0.0, 1.0);
+                    state.look_at_blend_weight =
+                        (state.look_at_blend_weight * (1.0 - w_alpha)).clamp(0.0, 1.0);
+                    if state.look_at_blend_weight < 1e-4 {
+                        state.look_at_blend_weight = 0.0;
+                        state.look_at_smoothed_target_model_uu = None;
+                    }
+                }
+            } else if clean_explicit_dt.is_none() {
+                // Stateless / inferred-dt=0 frame: snap directly to current target state.
+                if in_range && let Some(t) = raw_target_model {
+                    state.look_at_smoothed_target_model_uu = Some(t);
+                    state.look_at_blend_weight = 1.0;
+                } else {
+                    state.look_at_smoothed_target_model_uu = None;
+                    state.look_at_blend_weight = 0.0;
+                }
+            }
+
             let desired_ct_pitch = if inst.archetype == StoryActorArchetype::Claptrap
+                && template.look_at_controls.is_empty()
                 && !inst.matinee_driven
                 && !is_cinematic_cut_role(inst.anim_role)
                 && let Some(target_uu) = look_at_target_uu
@@ -3861,12 +4273,41 @@ fn evaluate_actor_frame_cpu(
                 state.rendered_yaw_rad,
                 state.wheel_angle_rad,
                 state.claptrap_look_pitch_rad,
+                state.look_at_smoothed_target_model_uu,
+                state.look_at_blend_weight,
                 state.last_grounded_z_uu,
                 state.min_matinee_feet_z_uu,
             )
         } else {
             let init_grounded = (!inst.matinee_driven).then_some(inst.feet_pos_uu[2]);
+            let init_target_model = if !inst.matinee_driven
+                && !is_cinematic_cut_role(inst.anim_role)
+                && !template.look_at_controls.is_empty()
+                && let Some(target_uu) = look_at_target_uu
+            {
+                world_point_to_actor_model_uu_with_pitch_roll(
+                    inst.feet_pos_uu,
+                    inst.yaw_rad,
+                    pitch_deg,
+                    roll_deg,
+                    effective_scale,
+                    ground_offset_z_uu,
+                    target_uu,
+                )
+            } else {
+                None
+            };
+            let (init_in_range, _, _) = match init_target_model {
+                Some(t) => classify_look_at_target_model(template, t),
+                None => (false, LOOK_AT_DEFAULT_INTERP_SPEED, LOOK_AT_BLEND_OUT_TAU_SEC),
+            };
+            let (init_smoothed, init_weight) = if init_in_range && let Some(t) = init_target_model {
+                (Some(t), 1.0)
+            } else {
+                (None, 0.0)
+            };
             let init_ct_pitch = if inst.archetype == StoryActorArchetype::Claptrap
+                && template.look_at_controls.is_empty()
                 && !inst.matinee_driven
                 && !is_cinematic_cut_role(inst.anim_role)
                 && let Some(target_uu) = look_at_target_uu
@@ -3895,6 +4336,8 @@ fn evaluate_actor_frame_cpu(
                     blend_elapsed_sec: 0.0,
                     wheel_angle_rad: 0.0,
                     claptrap_look_pitch_rad: init_ct_pitch,
+                    look_at_smoothed_target_model_uu: init_smoothed,
+                    look_at_blend_weight: init_weight,
                     last_notify_clip_name: None,
                     last_notify_time_sec: 0.0,
                     clip_zero_notify_fired: false,
@@ -3903,7 +4346,16 @@ fn evaluate_actor_frame_cpu(
                     last_seen_frame: frame_counter,
                 },
             );
-            (target_locals, inst.yaw_rad, 0.0, init_ct_pitch, init_grounded, None)
+            (
+                target_locals,
+                inst.yaw_rad,
+                0.0,
+                init_ct_pitch,
+                init_smoothed,
+                init_weight,
+                init_grounded,
+                None,
+            )
         };
 
     let world_mat = story_actor_world_matrix_with_pitch_roll(
@@ -3930,28 +4382,24 @@ fn evaluate_actor_frame_cpu(
     }
 
     // Apply bone-level look-at rotations:
-    // 1. Cooked / default `SkelControlLookAt` (`Head`, `lEye`, `rEye`) for Bullymongs and humanoid NPCs.
-    // 2. Smooth-damped clamped ±18° `Bone_Body` / `Bone_Lens` pitch tilt for Claptrap.
-    if let Some(target_uu) = look_at_target_uu
-        && !inst.matinee_driven
-        && !is_cinematic_cut_role(inst.anim_role)
-    {
-        if !template.look_at_controls.is_empty()
-            && let Some(target_model_uu) = world_point_to_actor_model_uu(
-                inst.feet_pos_uu,
-                rendered_yaw_rad,
-                effective_scale,
-                ground_offset_z_uu,
-                target_uu,
-            )
-        {
-            let _ = apply_skel_control_look_at(
-                &template.skeleton,
-                &mut final_locals,
-                &template.look_at_controls,
-                target_model_uu,
-                1.0,
-            );
+    // 1. Cooked / inferred `SkelControlLookAt` (`Bone_Body` + `Bone_Lens` on Claptrap; `Neck`,
+    //    `Head`, `lEye`, `rEye` on humanoids; `Head` on Bullymongs & Skags) using temporally
+    //    smoothed target & blend weight so behind-the-back crossings and target clears decay
+    //    smoothly without snapping (**UNVERIFIED** in running game).
+    // 2. Fallback pitch-only tilt for Claptrap only when `look_at_controls` was explicitly cleared.
+    if !inst.matinee_driven && !is_cinematic_cut_role(inst.anim_role) {
+        if !template.look_at_controls.is_empty() {
+            if look_at_eval_weight > 1e-4
+                && let Some(target_model_uu) = look_at_eval_target_model_uu
+            {
+                let _ = apply_skel_control_look_at(
+                    &template.skeleton,
+                    &mut final_locals,
+                    &template.look_at_controls,
+                    target_model_uu,
+                    look_at_eval_weight as f32,
+                );
+            }
         } else if inst.archetype == StoryActorArchetype::Claptrap
             && claptrap_look_pitch_rad.abs() > 1e-5
         {
@@ -4408,6 +4856,82 @@ impl StoryActorLayer {
         } else {
             false
         }
+    }
+
+    /// Returns the active [`SkelControlLookAtSpec`] list registered for `archetype`, if loaded.
+    pub fn archetype_look_at_controls(
+        &self,
+        archetype: StoryActorArchetype,
+    ) -> Option<&[SkelControlLookAtSpec]> {
+        self.templates
+            .get(&archetype)
+            .map(|tpl| tpl.look_at_controls.as_slice())
+    }
+
+    /// Returns the temporally damped look-at blend weight (`0.0..=1.0`) currently tracked for
+    /// `actor_id`, if any (**UNVERIFIED** host smoothing state).
+    pub fn actor_look_at_blend_weight(&self, actor_id: &str) -> Option<f32> {
+        self.actor_states
+            .get(actor_id)
+            .map(|s| s.look_at_blend_weight as f32)
+    }
+
+    /// Evaluates one frame of CPU animation poses, look-at bone rotations, and edge-triggered
+    /// `AnimNotify_AkEvent` foley events, returning `(actor_id, world_mat, bone_models)` per
+    /// active actor for headless bone-aim and socket attachment verification (**UNVERIFIED**).
+    pub fn evaluate_cpu_frame_with_bones(
+        &mut self,
+        instances: &[StoryActorDrawInstance],
+        dt_sec: Option<f32>,
+    ) -> Vec<(String, Mat4, Vec<Affine>)> {
+        self.active_ground_shadows.clear();
+        self.frame_counter = self.frame_counter.saturating_add(1);
+        let selected_indices = select_prioritized_story_actor_indices_with_filter(
+            instances,
+            None,
+            MAX_STORY_ACTOR_INSTANCES,
+            MAX_SLOTS_PER_ARCHETYPE,
+            |arch| self.templates.contains_key(&arch),
+        );
+        let grounded_refs =
+            self.collect_grounded_refs(instances, &selected_indices, &mut |_, _| None);
+        let mut results = Vec::with_capacity(selected_indices.len());
+        for idx in selected_indices {
+            let inst = &instances[idx];
+            if !inst.visible {
+                continue;
+            }
+            let Some(template) = self.templates.get(&inst.archetype) else {
+                continue;
+            };
+            let explicit_gz = self.ground_z_overrides.get(&inst.id).copied();
+            let pose_override = self.pose_overrides.get(&inst.id).copied();
+            let look_at_target = self.look_at_targets.get(&inst.id).copied();
+            let Some(eval) = evaluate_actor_frame_cpu(
+                template,
+                inst,
+                pose_override.as_ref(),
+                look_at_target,
+                &mut self.actor_states,
+                &grounded_refs,
+                explicit_gz,
+                dt_sec,
+                [0.4, 0.3, 0.85],
+                self.frame_counter,
+            ) else {
+                continue;
+            };
+            if let Some(sh) = eval.ground_shadow {
+                self.active_ground_shadows.push(sh);
+            }
+            push_anim_notify_events_into(
+                &mut self.pending_anim_notify_audio_events,
+                eval.emitted_notifies,
+            );
+            results.push((inst.id.clone(), eval.world_mat, eval.bone_models));
+        }
+        self.prune_stale_actor_states();
+        results
     }
 
     /// Registers cooked `AnimNotify_AkEvent` entries onto a loaded archetype's `role` clip.
