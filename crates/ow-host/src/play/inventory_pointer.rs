@@ -158,8 +158,8 @@ pub fn normalize_pointer_to_stage(pos: (f64, f64), viewport: (u32, u32)) -> Opti
     if viewport.0 == 0 || viewport.1 == 0 || !pos.0.is_finite() || !pos.1.is_finite() {
         return None;
     }
-    let sx = (pos.0 as f32 / viewport.0 as f32) * STATUS_MENU_STAGE_WIDTH as f32;
-    let sy = (pos.1 as f32 / viewport.1 as f32) * STATUS_MENU_STAGE_HEIGHT as f32;
+    let sx = ((pos.0 / f64::from(viewport.0)) * f64::from(STATUS_MENU_STAGE_WIDTH)) as f32;
+    let sy = ((pos.1 / f64::from(viewport.1)) * f64::from(STATUS_MENU_STAGE_HEIGHT)) as f32;
     if sx.is_finite() && sy.is_finite() {
         Some((sx, sy))
     } else {
@@ -175,6 +175,9 @@ pub(super) fn point_in_rect(x: f32, y: f32, rect: [f32; 4]) -> bool {
     let y0 = rect[1].min(rect[3]);
     let x1 = rect[0].max(rect[2]);
     let y1 = rect[1].max(rect[3]);
+    if x1 <= x0 || y1 <= y0 {
+        return false;
+    }
     x >= x0 && x <= x1 && y >= y0 && y <= y1
 }
 
@@ -661,6 +664,99 @@ impl InventoryPointerState {
                 .push(InventoryMouseCommand::ScrollBackpack(delta_rows));
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::inventory_movie::CellVisualSlot;
+
+    #[test]
+    fn pointer_hit_testing_rejects_zero_area_hidden_tabs_and_scales_across_four_resolutions() {
+        let mut inv = InventoryState::new();
+        let _ = inv.open(Some(0));
+        let ammo = [0; 6];
+        let caps = [100; 6];
+        let view = inv
+            .build_overlay_view(None, 0, 0, 4, &ammo, &caps)
+            .expect("open overlay view");
+
+        let mut layout = InventoryVisualLayout::default();
+        layout.close_button_rect = Some([1180.0, 24.0, 1244.0, 64.0]);
+        layout.nav_tab_rects[0] = Some([220.0, 28.0, 340.0, 68.0]);
+        // Zero-area collapsed/hidden tab must never register phantom clicks.
+        layout.nav_tab_rects[1] = Some([400.0, 48.0, 400.0, 48.0]);
+        layout.nav_tab_rects[2] = Some([450.0, 28.0, 450.0, 68.0]);
+        layout.backpack_clip_rect = Some([520.0, 140.0, 960.0, 620.0]);
+        layout.equipped_cells[0] = Some(CellVisualSlot {
+            screen_rect: [120.0, 160.0, 320.0, 240.0],
+            item_id: Some(77),
+            is_weapon: true,
+            weapon_family: Some(WeaponFamily::Pistol),
+            gear_slot: None,
+            rarity_color: [1.0, 1.0, 1.0],
+            selected: false,
+            empty: false,
+            locked: false,
+            favorite_rect: None,
+            trash_rect: None,
+        });
+        layout.backpack_cells.push(CellVisualSlot {
+            screen_rect: [540.0, 160.0, 780.0, 230.0],
+            item_id: Some(99),
+            is_weapon: true,
+            weapon_family: Some(WeaponFamily::Smg),
+            gear_slot: None,
+            rarity_color: [0.3, 0.9, 0.4],
+            selected: false,
+            empty: false,
+            locked: false,
+            favorite_rect: None,
+            trash_rect: None,
+        });
+
+        for (w, h) in [(1280u32, 720u32), (1920, 1080), (2560, 1440), (3840, 2160)] {
+            let px = |sx: f32| (f64::from(sx) / f64::from(STATUS_MENU_STAGE_WIDTH)) * f64::from(w);
+            let py = |sy: f32| (f64::from(sy) / f64::from(STATUS_MENU_STAGE_HEIGHT)) * f64::from(h);
+
+            let p_eq = normalize_pointer_to_stage((px(220.0), py(200.0)), (w, h)).expect("pos");
+            assert_eq!(
+                hit_test_inventory(p_eq.0, p_eq.1, &layout, &view),
+                Some(InventoryHit::EquippedCell {
+                    slot: 0,
+                    item_id: Some(77),
+                    locked: false,
+                })
+            );
+
+            let p_bp = normalize_pointer_to_stage((px(660.0), py(195.0)), (w, h)).expect("pos");
+            assert_eq!(
+                hit_test_inventory(p_bp.0, p_bp.1, &layout, &view),
+                Some(InventoryHit::BackpackCell {
+                    visible_idx: 0,
+                    row_idx: 0,
+                    item_id: Some(99),
+                })
+            );
+
+            let p_hidden1 = normalize_pointer_to_stage((px(400.0), py(48.0)), (w, h)).expect("pos");
+            assert_eq!(hit_test_inventory(p_hidden1.0, p_hidden1.1, &layout, &view), None);
+            let p_hidden2 = normalize_pointer_to_stage((px(450.0), py(48.0)), (w, h)).expect("pos");
+            assert_eq!(hit_test_inventory(p_hidden2.0, p_hidden2.1, &layout, &view), None);
+        }
+
+        let mut ptr = InventoryPointerState::default();
+        let t0 = Instant::now();
+        let _ = ptr.on_cursor_moved((660.0, 195.0), Some(&layout), &view);
+        let _ = ptr.on_left_button(true, t0, Some(&layout), &view);
+        let c1 = ptr.on_left_button(false, t0 + Duration::from_millis(20), Some(&layout), &view);
+        assert_eq!(c1.commands.len(), 1);
+        let _ = ptr.on_left_button(true, t0 + Duration::from_millis(120), Some(&layout), &view);
+        let c2 = ptr.on_left_button(false, t0 + Duration::from_millis(140), Some(&layout), &view);
+        assert_eq!(c2.commands.len(), 1);
+        assert!(!ptr.on_wheel(1.0, &view).commands.is_empty());
+        assert!(!ptr.on_wheel(-1.0, &view).commands.is_empty());
     }
 }
 
