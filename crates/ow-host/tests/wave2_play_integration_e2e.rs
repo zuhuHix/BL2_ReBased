@@ -902,6 +902,38 @@ fn pillar3_flynt_elevator_carry_power_core_boost_fov_and_vendor_refill_all() {
         Rc::new(RefCell::new(PlayStats::default())),
     )
     .with_vendors(vendors);
+
+    // Regression check: missing grenades + unstocked Assault Rifle + 1 stocked missing Pistol pack ($20)
+    // with $25 cash must quote exact $20 & affordable=true (never inflated by grenades/unstocked pools
+    // or integer-truncated across multi-pool packs).
+    let pistol_cap = vend_sim.ammo_cap(WeaponFamily::Pistol);
+    let smg_cap = vend_sim.ammo_cap(WeaponFamily::Smg);
+    vend_sim.set_ammo_reserve(WeaponFamily::Pistol, (pistol_cap - 10).max(0));
+    vend_sim.set_ammo_reserve(WeaponFamily::Smg, smg_cap);
+    vend_sim.set_ammo_reserve(WeaponFamily::AssaultRifle, 0);
+    vend_sim.set_player_money(25);
+    vend_sim.set_grenade_count(0, 3);
+    let one_pool_cue = vend_sim
+        .open_vendor_ammo_refill_cue()
+        .expect("single-pool ammo refill cue");
+    assert_eq!(one_pool_cue.pools_needing_refill, 1);
+    assert_eq!(one_pool_cue.estimated_cost, 20);
+    assert!(one_pool_cue.affordable);
+    assert_eq!(one_pool_cue.label, "[R] Refill All Ammo ($20)");
+
+    // Multi-pool non-divisible total: Pistol ($20) + SMG ($25) = exact $45 (never truncated to $44).
+    vend_sim.set_ammo_reserve(WeaponFamily::Smg, (smg_cap - 10).max(0));
+    vend_sim.set_player_money(45);
+    let two_pool_cue = vend_sim
+        .open_vendor_ammo_refill_cue()
+        .expect("two-pool exact-total ammo refill cue");
+    assert_eq!(two_pool_cue.pools_needing_refill, 2);
+    assert_eq!(two_pool_cue.estimated_cost, 45);
+    assert!(two_pool_cue.affordable);
+    assert_eq!(two_pool_cue.label, "[R] Refill All Ammo ($45)");
+
+    // Now test full multi-pack Refill All Ammo with ample cash.
+    vend_sim.set_player_money(1250);
     vend_sim.set_ammo_reserve(WeaponFamily::Pistol, 10);
     vend_sim.set_ammo_reserve(WeaponFamily::Smg, 20);
     let cue_before = vend_sim
@@ -909,6 +941,7 @@ fn pillar3_flynt_elevator_carry_power_core_boost_fov_and_vendor_refill_all() {
         .expect("ammo refill cue while open");
     assert!(cue_before.pools_needing_refill >= 2);
     assert!(cue_before.total_missing_rounds > 0);
+    assert!(cue_before.affordable);
 
     let outcome = vend_sim
         .trigger_vendor_refill_all_ammo()

@@ -2625,6 +2625,11 @@ impl PlayWorld {
         }
     }
 
+    /// Returns the carried ammo cap for a specific [`WeaponFamily`].
+    pub fn ammo_cap(&self, family: WeaponFamily) -> i32 {
+        self.ammo_caps[family_index(family)]
+    }
+
     /// Sets the carried grenade count and capacity.
     pub fn set_grenade_count(&mut self, count: u32, max: u32) {
         self.grenade_max = max.max(1);
@@ -5567,7 +5572,9 @@ impl PlayWorld {
     }
 
     /// Computes the live [`crate::vendor_movie::VendorAmmoRefillCue`] for the currently open ammo
-    /// vending machine (`UNVERIFIED`).
+    /// vending machine, deriving exact pool count, cost, and affordability directly from
+    /// [`crate::vendors::VendorsState::refill_all_ammo_quote`] so the HUD cue always matches
+    /// [`crate::vendors::VendorsState::confirm_refill_all_ammo`] (`UNVERIFIED`).
     pub fn open_vendor_ammo_refill_cue(&self) -> Option<crate::vendor_movie::VendorAmmoRefillCue> {
         if !self.vendors.is_open() || self.is_open_vendor_black_market() {
             return None;
@@ -5577,47 +5584,58 @@ impl PlayWorld {
             &self.ammo_reserves,
             &self.ammo_caps,
         )?;
+        // Populate only stocked non-grenade ammo families into the panel snapshot so unstocked
+        // pools and grenades never inflate `total_missing_rounds` or skew cue pricing.
+        let mut stocked = [false; 6];
+        if let Some(machine) = self
+            .vendors
+            .open_machine_index()
+            .and_then(|idx| self.vendors.machines().get(idx))
+        {
+            for item in &machine.stock {
+                if item.sold_out || item.title.to_ascii_lowercase().contains("grenade") {
+                    continue;
+                }
+                if let crate::vendors::VendorItemKind::Ammo { family, .. } = item.kind {
+                    stocked[family_index(family)] = true;
+                }
+            }
+        }
+        let pool_entry = |family: WeaponFamily| -> VendorAmmoPoolEntry {
+            let fi = family_index(family);
+            let max = self.ammo_caps[fi];
+            let current = if stocked[fi] { self.ammo_reserves[fi] } else { max };
+            VendorAmmoPoolEntry { current, max }
+        };
+        let grenade_cap = i32::try_from(self.grenade_max).unwrap_or(3);
         let panel = VendorAmmoPanelSnapshot {
-            pistol: VendorAmmoPoolEntry {
-                current: self.ammo_reserves[family_index(WeaponFamily::Pistol)],
-                max: self.ammo_caps[family_index(WeaponFamily::Pistol)],
-            },
-            ar: VendorAmmoPoolEntry {
-                current: self.ammo_reserves[family_index(WeaponFamily::AssaultRifle)],
-                max: self.ammo_caps[family_index(WeaponFamily::AssaultRifle)],
-            },
-            shotgun: VendorAmmoPoolEntry {
-                current: self.ammo_reserves[family_index(WeaponFamily::Shotgun)],
-                max: self.ammo_caps[family_index(WeaponFamily::Shotgun)],
-            },
-            smg: VendorAmmoPoolEntry {
-                current: self.ammo_reserves[family_index(WeaponFamily::Smg)],
-                max: self.ammo_caps[family_index(WeaponFamily::Smg)],
-            },
-            sniper: VendorAmmoPoolEntry {
-                current: self.ammo_reserves[family_index(WeaponFamily::SniperRifle)],
-                max: self.ammo_caps[family_index(WeaponFamily::SniperRifle)],
-            },
-            launcher: VendorAmmoPoolEntry {
-                current: self.ammo_reserves[family_index(WeaponFamily::Launcher)],
-                max: self.ammo_caps[family_index(WeaponFamily::Launcher)],
-            },
-            grenade: VendorAmmoPoolEntry {
-                current: i32::try_from(self.grenade_count).unwrap_or(0),
-                max: i32::try_from(self.grenade_max).unwrap_or(3),
-            },
+            pistol: pool_entry(WeaponFamily::Pistol),
+            ar: pool_entry(WeaponFamily::AssaultRifle),
+            shotgun: pool_entry(WeaponFamily::Shotgun),
+            smg: pool_entry(WeaponFamily::Smg),
+            sniper: pool_entry(WeaponFamily::SniperRifle),
+            launcher: pool_entry(WeaponFamily::Launcher),
+            grenade: VendorAmmoPoolEntry { current: grenade_cap, max: grenade_cap },
             highlighted: None,
         };
-        let cost_per_pool = if quote.pools_missing > 0 {
-            i32::try_from(quote.total_cost / quote.pools_missing as u32)
-                .unwrap_or(i32::MAX)
-                .max(1)
-        } else { i32::default() };
-        Some(crate::vendor_movie::compute_ammo_refill_cue(
-            &panel,
-            self.player_money,
-            cost_per_pool,
-        ))
+        let zero_unit = i32::default();
+        let base_cue = crate::vendor_movie::compute_ammo_refill_cue(&panel, self.player_money, zero_unit);
+        let estimated_cost = i32::try_from(quote.total_cost).unwrap_or(i32::MAX);
+        let affordable = quote.all_full || quote.can_afford_all;
+        let label = if quote.all_full || quote.pools_missing == 0 {
+            "ALL AMMO FULL".to_string()
+        } else if quote.can_afford_all {
+            format!("[R] Refill All Ammo (${estimated_cost})")
+        } else {
+            format!("[R] Refill All Ammo (${estimated_cost}) - Insufficient Funds")
+        };
+        Some(crate::vendor_movie::VendorAmmoRefillCue {
+            pools_needing_refill: quote.pools_missing,
+            total_missing_rounds: if quote.all_full { 0 } else { base_cue.total_missing_rounds },
+            estimated_cost,
+            affordable,
+            label,
+        })
     }
 
     /// Formats the unspent skill points badge (`"1 UNSPENT POINT"` / `"N UNSPENT POINTS"`) from
@@ -12600,7 +12618,10 @@ impl Simulation for PlayWorld {
                                 &mut frame_world_audio_cues,
                                 &mut frame_arms_action,
                             );
-                        } else if vendor_refill_all_pressed && !is_black_market {
+                        } else if vendor_refill_all_pressed
+                            && !is_black_market
+                            && self.vendors.page() == crate::vendors::VendorPage::Buy
+                        {
                             let _ = self.refill_all_open_vendor_ammo(&mut frame_world_audio_cues);
                         }
                     }
@@ -14864,8 +14885,6 @@ impl Simulation for PlayWorld {
                     if step_res.rider_carry_delta[2] > 0.0 && self.mover.velocity[2] < 0.0 {
                         self.mover.velocity[2] = 0.0;
                     }
-                    self.prev_location = self.mover.location;
-                    self.prev_eye = self.mover.eye();
                 }
                 let updates = step_res.updates;
                 let mut dynamic_lc_dirty = false;
