@@ -529,12 +529,21 @@ impl GameplayWorld {
     /// `ow-world` pawns execute real 3D `physWalking`, `physFalling`, and `physNavMeshWalking` during world
     /// ticks instead of deferring to `NotYet` (Wave A3; **UNVERIFIED**).
     ///
-    /// Also installs a default Off-mode `run_physics_step_with_matinee` hook if the underlying [`World`] does
-    /// not yet have one (for example synthetic worlds built via `World::new`); when `build_installed` already
-    /// installed the Matinee-backed physics step, it is preserved untouched.
+    /// Also installs a default Off-mode `run_physics_step_with_matinee` hook ONLY if the underlying [`World`]
+    /// does not yet have one (for example synthetic worlds built via `World::new`); any pre-installed
+    /// physics step (such as `build_installed`'s Matinee-backed hook) is preserved untouched because
+    /// `World::set_physics_step` is strictly set-once (`VmError::Registration { reason: "already set" }`).
     pub fn install_level_collision(
         &mut self,
         collision: Arc<RwLock<LevelCollision>>,
+    ) -> Result<(), VmError> {
+        self.install_level_collision_inner(collision, true)
+    }
+
+    fn install_level_collision_inner(
+        &mut self,
+        collision: Arc<RwLock<LevelCollision>>,
+        install_default_physics_if_unset: bool,
     ) -> Result<(), VmError> {
         if self.world.vm.parity != ParityMode::Off {
             return Err(NotYet::not_read(
@@ -546,18 +555,30 @@ impl GameplayWorld {
         let provider = install_level_collision_provider(&mut self.world, collision)
             .map_err(|msg| bad_sync("install_level_collision", msg))?;
         self.level_collision_provider = Some(provider);
-        let bindings = Rc::new(MatineeBindings::default());
-        let matinee_rt = Rc::new(RefCell::new(
-            crate::world::matinee::MatineeRuntime::default().with_live_play_diagnostics(true),
-        ));
-        let _ = self
-            .world
-            .set_physics_step(Rc::new(move |vm: &mut Vm, actor: ObjRef, dt: f32| {
-                let rt = matinee_rt
-                    .try_borrow()
-                    .map_err(|_| VmError::ServiceBorrowed("MatineeRuntime"))?;
-                run_physics_step_with_matinee(vm, actor, dt, &bindings, &rt)
-            }));
+        if install_default_physics_if_unset {
+            let bindings = Rc::new(MatineeBindings::default());
+            let matinee_rt = Rc::new(RefCell::new(
+                crate::world::matinee::MatineeRuntime::default().with_live_play_diagnostics(true),
+            ));
+            match self
+                .world
+                .set_physics_step(Rc::new(move |vm: &mut Vm, actor: ObjRef, dt: f32| {
+                    let rt = matinee_rt
+                        .try_borrow()
+                        .map_err(|_| VmError::ServiceBorrowed("MatineeRuntime"))?;
+                    run_physics_step_with_matinee(vm, actor, dt, &bindings, &rt)
+                })) {
+                Ok(()) => {}
+                // `World::set_physics_step` is set-once: preserve any already-installed hook (e.g.
+                // `build_installed`'s live Matinee-backed physics step) untouched.
+                Err(WorldError::Vm(VmError::Registration {
+                    reason: "already set",
+                    ..
+                })) => {}
+                Err(WorldError::Vm(e)) => return Err(e),
+                Err(other) => return Err(bad_sync("install_level_collision", other.to_string())),
+            }
+        }
         Ok(())
     }
 
@@ -1061,8 +1082,8 @@ impl GameplayWorld {
 
     fn forward_bridge_remote_events_to_kismet(
         &mut self,
-        events_start: usize,
-        effects_start: usize,
+        events_pushed_before: u64,
+        effects_pushed_before: u64,
         instigator: Option<ObjRef>,
     ) {
         let Some(rt) = crate::world::kismet_runtime::kismet_runtime_of(&self.world.vm) else {
@@ -1071,6 +1092,11 @@ impl GameplayWorld {
         let (mission_remotes, kismet_remotes): (Vec<(String, String)>, Vec<String>) =
             match self.mission_bridge.try_borrow() {
                 Ok(bridge) => {
+                    let new_events = (bridge
+                        .events_pushed_total()
+                        .saturating_sub(events_pushed_before) as usize)
+                        .min(bridge.pending_events().len());
+                    let events_start = bridge.pending_events().len().saturating_sub(new_events);
                     let m = bridge
                         .pending_events()
                         .iter()
@@ -1083,6 +1109,11 @@ impl GameplayWorld {
                             _ => None,
                         })
                         .collect();
+                    let new_effects = (bridge
+                        .effects_pushed_total()
+                        .saturating_sub(effects_pushed_before) as usize)
+                        .min(bridge.pending_effects().len());
+                    let effects_start = bridge.pending_effects().len().saturating_sub(new_effects);
                     let k = bridge
                         .pending_effects()
                         .iter()
@@ -1574,10 +1605,10 @@ impl GameplayWorld {
         // 0b. Execute queued structured commands (collision toggles, cooked mission lifecycle,
         // interactive BehaviorProviderDefinition evaluation) BEFORE `world.tick` so updated collision and
         // mission/behavior remote events take effect on the same tick (Wave A3; UNVERIFIED).
-        let (events_before_cmds, effects_before_cmds) = self
+        let (events_pushed_before, effects_pushed_before) = self
             .mission_bridge
             .try_borrow()
-            .map(|b| (b.pending_events().len(), b.pending_effects().len()))
+            .map(|b| (b.events_pushed_total(), b.effects_pushed_total()))
             .unwrap_or((0, 0));
         let cmds: Vec<GameplayStepCmd> = self.pending_commands.drain(..).collect();
         if !cmds.is_empty() {
@@ -1585,8 +1616,8 @@ impl GameplayWorld {
                 self.execute_step_command(req.step, cmd, cmd_instigator, &mut diagnostics);
             }
             self.forward_bridge_remote_events_to_kismet(
-                events_before_cmds,
-                effects_before_cmds,
+                events_pushed_before,
+                effects_pushed_before,
                 cmd_instigator,
             );
         }
@@ -2667,7 +2698,9 @@ pub fn build_installed_gameplay_with_collision(
     let mut gw = GameplayWorld::new(world, collision, nav_map, gun, weapon_override)
         .map_err(|e| format!("initialising gameplay world: {e}"))?;
     if let Some(col) = level_collision {
-        gw.install_level_collision(col)
+        // `build_installed` already installed the live Matinee-backed physics step on `world`, so attach
+        // `LevelCollisionProvider` directly without attempting to replace `world`'s physics step.
+        gw.install_level_collision_inner(col, false)
             .map_err(|e| format!("installing level collision provider: {e}"))?;
     }
     let _ = gw.register_world_missions_from_summary(&summary);

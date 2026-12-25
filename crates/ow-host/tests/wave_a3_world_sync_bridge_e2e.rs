@@ -407,6 +407,91 @@ fn gameplay_world_level_collision_provider_runs_3d_physics_and_step_cmd_toggles(
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn install_level_collision_preserves_preinstalled_physics_step_and_exposes_provider() {
+    let dir = std::env::temp_dir().join(format!(
+        "ow-a3-phys-preserve-{}-{}",
+        std::process::id(),
+        NEXT_TMP.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let eng = synthetic_engine_physics_pkg();
+    let files: [(&str, &[u8]); 1] = [("Engine.upk", &eng)];
+    let defs = DefStore::from_synthetic(&dir, &files, IdentityPolicy::FirstInScanOrder, ParityMode::Off)
+        .expect("defs");
+    let vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    let mut world = World::new(vm, play_balance().expect("balance"), &[]).expect("world");
+    let wi = spawn_obj(&mut world.vm, "Engine.WorldInfo");
+    set_prop(&mut world.vm, wi, "WorldGravityZ", Value::Float(-980.0));
+    set_prop(&mut world.vm, wi, "TimeDilation", Value::Float(1.0));
+    set_prop(&mut world.vm, wi, "Role", Value::Byte(3));
+    world
+        .actors()
+        .borrow_mut()
+        .place_world_info(wi)
+        .expect("place world_info");
+
+    let pawn = spawn_obj(&mut world.vm, "Engine.Pawn");
+    set_prop(&mut world.vm, pawn, "WorldInfo", Value::Object(Some(wi)));
+    set_prop(&mut world.vm, pawn, "Role", Value::Byte(3));
+    set_prop(&mut world.vm, pawn, "Physics", Value::Byte(PHYS_WALKING));
+    set_prop(&mut world.vm, pawn, "CustomTimeDilation", Value::Float(1.0));
+    world
+        .actors()
+        .borrow_mut()
+        .place(pawn)
+        .expect("place pawn");
+
+    // Pre-install a custom physics step (simulating build_installed's Matinee-backed physics hook).
+    let spy_calls = Rc::new(std::cell::Cell::new(0u32));
+    let saw_provider = Rc::new(std::cell::Cell::new(false));
+    let spy_calls_hook = Rc::clone(&spy_calls);
+    let saw_provider_hook = Rc::clone(&saw_provider);
+    world
+        .set_physics_step(Rc::new(move |vm: &mut Vm, _actor: ObjRef, _dt: f32| {
+            spy_calls_hook.set(spy_calls_hook.get() + 1);
+            if ow_world::world::physics::world_collision_provider(vm).is_some() {
+                saw_provider_hook.set(true);
+            }
+            Ok(())
+        }))
+        .expect("pre-install custom physics step");
+
+    let cw = CollisionWorld::new(vec![make_box_brush(
+        [-500.0, -500.0, -100.0],
+        [500.0, 500.0, 0.0],
+        10,
+    )]);
+    let shared_level_col = Arc::new(RwLock::new(LevelCollision::from_world(
+        cw.clone(),
+        DetMap::new(),
+    )));
+
+    let mut gw = GameplayWorld::new(world, cw, NavMap::new(Vec::new()), empty_gun(), true)
+        .expect("GameplayWorld::new")
+        .with_level_collision(shared_level_col)
+        .expect("with_level_collision must preserve pre-installed physics step");
+
+    let rep = gw.step_gameplay(&step_req(1, 0.02));
+    assert!(rep.world_frame.halted.is_none(), "{:?}", rep.world_frame.halted);
+    assert_eq!(
+        spy_calls.get(),
+        1,
+        "pre-installed physics_step must remain active after install_level_collision"
+    );
+    assert!(
+        saw_provider.get(),
+        "pre-installed physics_step must observe live LevelCollisionProvider on world.vm"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Synthetic mission & interactive behavior packages (reusable across Tests 2, 3, and 4)
 // ---------------------------------------------------------------------------------------------------------------

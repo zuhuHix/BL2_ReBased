@@ -209,6 +209,8 @@ pub struct WorldMissionBridge {
     effect_sink: Rc<RefCell<Vec<BehaviorDispatchEffect>>>,
     pending_events: VecDeque<MissionBridgeEvent>,
     pending_effects: VecDeque<BehaviorDispatchEffect>,
+    events_pushed_total: u64,
+    effects_pushed_total: u64,
 }
 
 impl std::fmt::Debug for WorldMissionBridge {
@@ -263,6 +265,8 @@ impl WorldMissionBridge {
             effect_sink: Rc::new(RefCell::new(Vec::new())),
             pending_events: VecDeque::new(),
             pending_effects: VecDeque::new(),
+            events_pushed_total: 0,
+            effects_pushed_total: 0,
         }
     }
 
@@ -851,6 +855,16 @@ impl WorldMissionBridge {
         &self.pending_effects
     }
 
+    /// Monotonic count of [`MissionBridgeEvent`]s pushed onto this bridge (safe across ring-buffer wraps).
+    pub fn events_pushed_total(&self) -> u64 {
+        self.events_pushed_total
+    }
+
+    /// Monotonic count of [`BehaviorDispatchEffect`]s pushed onto this bridge (safe across ring-buffer wraps).
+    pub fn effects_pushed_total(&self) -> u64 {
+        self.effects_pushed_total
+    }
+
     fn find_mission_key(&self, needle: &str) -> Option<String> {
         let trimmed = needle.trim();
         if trimmed.is_empty() {
@@ -881,6 +895,7 @@ impl WorldMissionBridge {
             self.pending_events.pop_front();
         }
         self.pending_events.push_back(event);
+        self.events_pushed_total = self.events_pushed_total.saturating_add(1);
     }
 
     fn push_effect(&mut self, effect: BehaviorDispatchEffect) {
@@ -888,6 +903,7 @@ impl WorldMissionBridge {
             self.pending_effects.pop_front();
         }
         self.pending_effects.push_back(effect);
+        self.effects_pushed_total = self.effects_pushed_total.saturating_add(1);
     }
 
     fn drain_sink(&self) -> Vec<BehaviorDispatchEffect> {
