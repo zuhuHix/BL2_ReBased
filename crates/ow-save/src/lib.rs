@@ -15,7 +15,8 @@ pub mod model;
 
 pub use campaign::{
     CampaignChapter, CampaignCodecError, CampaignSaveState, MissionSaveRecord, MissionSaveStatus,
-    decode_campaign_kv, encode_campaign_kv,
+    decode_campaign_kv, encode_campaign_kv, normalize_first_hour_map_stem,
+    resolve_first_hour_map_from_station_or_map,
 };
 pub use model::{
     PlayerSaveGame, SaveError, decode_host_session, read_host_session_file,

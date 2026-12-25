@@ -36,6 +36,9 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
+use crate::campaign::{
+    normalize_first_hour_map_stem, resolve_first_hour_map_from_station_or_map,
+};
 use crate::model::{
     MAX_AMMO_POOLS, MAX_LEVEL, MAX_MISSIONS, MAX_OBJECTIVES_PER_MISSION, MAX_SKILLS, MAX_STR_LEN,
     MAX_TELEPORTERS, MIN_LEVEL, PlayerSaveGame, SaveAmmoPool, SaveMissionRecord, SaveMissionStatus,
@@ -221,20 +224,22 @@ pub enum CharacterClass {
 }
 
 impl CharacterClass {
-    /// Classify a UE3 `PlayerClassDefinition` path or class token into a [`CharacterClass`].
+    /// Classify a UE3 `PlayerClassDefinition` path or class/display token into a
+    /// [`CharacterClass`].
     pub fn from_player_class_path(path: &str) -> Self {
-        let lower = path.to_ascii_lowercase();
-        if lower.contains("siren") {
+        let lower = path.trim().to_ascii_lowercase();
+        if lower.contains("siren") || lower == "maya" {
             Self::Siren
-        } else if lower.contains("soldier") || lower.contains("commando") {
+        } else if lower.contains("soldier") || lower.contains("commando") || lower == "axton" {
             Self::Soldier
-        } else if lower.contains("mercenary") || lower.contains("gunzerker") {
+        } else if lower.contains("mercenary") || lower.contains("gunzerker") || lower == "salvador"
+        {
             Self::Mercenary
-        } else if lower.contains("assassin") {
+        } else if lower.contains("assassin") || lower == "zero" || lower == "zer0" {
             Self::Assassin
-        } else if lower.contains("mechromancer") || lower.contains("tulip") {
+        } else if lower.contains("mechromancer") || lower.contains("tulip") || lower == "gaige" {
             Self::Mechromancer
-        } else if lower.contains("psycho") || lower.contains("lilac") {
+        } else if lower.contains("psycho") || lower.contains("lilac") || lower == "krieg" {
             Self::Psycho
         } else {
             Self::Unknown
@@ -448,13 +453,39 @@ impl Default for Bl2SavSummary {
 }
 
 impl Bl2SavSummary {
+    /// Resolve this `.sav` summary's active location to a canonical first-hour persistent map stem
+    /// (`"Glacial_P"`, `"SouthernShelf_P"`, `"Ice_P"`, or `"Sanctuary_P"`) when identifiable from
+    /// `last_traveled_teleporter`, `visited_teleporters`, or a fresh Lv 1 Normal-mode opening save
+    /// (`UNVERIFIED` host stand-in).
+    pub fn resolved_first_hour_map_name(&self) -> Option<&'static str> {
+        if let Some(map) = resolve_first_hour_map_from_station_or_map(&self.last_traveled_teleporter)
+        {
+            return Some(map);
+        }
+        let trimmed = self.last_traveled_teleporter.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+            if let Some(last_known) = self
+                .visited_teleporters
+                .iter()
+                .rev()
+                .find_map(|station| resolve_first_hour_map_from_station_or_map(station))
+            {
+                return Some(last_known);
+            }
+            if self.exp_level <= MIN_LEVEL && self.playthroughs_completed == 0 {
+                return Some("Glacial_P");
+            }
+        }
+        None
+    }
+
     /// Convert this decoded `.sav` summary into a validated, normalized OpenWillow
     /// [`PlayerSaveGame`] (`UNVERIFIED` field mapping).
     pub fn to_player_save_game(&self) -> PlayerSaveGame {
         let mut save = PlayerSaveGame::new(self.save_game_id);
 
-        save.character.character_class = truncate_utf8(&self.player_class, MAX_STR_LEN);
-        save.character.character_name = truncate_utf8(&self.character_name, MAX_STR_LEN);
+        save.character.character_class = truncate_utf8(self.player_class.trim(), MAX_STR_LEN);
+        save.character.character_name = truncate_utf8(self.character_name.trim(), MAX_STR_LEN);
         save.character.level = self.exp_level.clamp(MIN_LEVEL, MAX_LEVEL);
         save.character.experience = i64::from(self.exp_points);
         save.character.skill_points_unspent = self.general_skill_points;
@@ -464,11 +495,16 @@ impl Bl2SavSummary {
         save.wallet.seraph_crystals = self.seraph_crystals;
         save.wallet.torgue_tokens = self.torgue_tokens;
 
-        for entry in self.resource_data.iter().take(MAX_AMMO_POOLS) {
-            let raw_key = if !entry.pool.is_empty() {
-                entry.pool.as_str()
+        for entry in self
+            .resource_data
+            .iter()
+            .filter(|e| !e.pool.trim().is_empty() || !e.resource.trim().is_empty())
+            .take(MAX_AMMO_POOLS)
+        {
+            let raw_key = if !entry.pool.trim().is_empty() {
+                entry.pool.trim()
             } else {
-                entry.resource.as_str()
+                entry.resource.trim()
             };
             let pool_key = truncate_utf8(raw_key, MAX_STR_LEN);
             let current = float_amount_to_u32(entry.amount);
@@ -479,22 +515,28 @@ impl Bl2SavSummary {
                 .push(SaveAmmoPool::new(pool_key, current, current, sdu_level));
         }
 
-        for skill in self.skill_data.iter().take(MAX_SKILLS) {
-            if skill.skill_path.is_empty() {
-                continue;
-            }
-            let path = truncate_utf8(&skill.skill_path, MAX_STR_LEN);
+        for skill in self
+            .skill_data
+            .iter()
+            .filter(|s| !s.skill_path.trim().is_empty())
+            .take(MAX_SKILLS)
+        {
+            let path = truncate_utf8(skill.skill_path.trim(), MAX_STR_LEN);
             let grade = skill.grade.clamp(0, i32::from(u8::MAX)) as u8;
             save.skills.push(SaveSkillAllocation::new(path, grade));
         }
 
         if let Some(pt) = self.select_primary_mission_playthrough() {
-            for m in pt.missions.iter().take(MAX_MISSIONS) {
-                if m.mission_name.is_empty() {
-                    continue;
-                }
+            let active_trimmed = pt.active_mission.trim();
+            for m in pt
+                .missions
+                .iter()
+                .filter(|m| !m.mission_name.trim().is_empty())
+                .take(MAX_MISSIONS)
+            {
                 let mut rec = SaveMissionRecord::default();
-                rec.mission_path = truncate_utf8(&m.mission_name, MAX_STR_LEN);
+                let mission_name = m.mission_name.trim();
+                rec.mission_path = truncate_utf8(mission_name, MAX_STR_LEN);
                 rec.status = map_mission_status(m.status);
                 rec.objective_progress = m
                     .objectives_progress
@@ -503,18 +545,29 @@ impl Bl2SavSummary {
                     .take(MAX_OBJECTIVES_PER_MISSION)
                     .collect();
                 rec.active_tracked =
-                    !pt.active_mission.is_empty() && pt.active_mission == m.mission_name;
+                    !active_trimmed.is_empty() && active_trimmed.eq_ignore_ascii_case(mission_name);
                 save.missions.push(rec);
             }
         }
 
-        let last_station = truncate_utf8(&self.last_traveled_teleporter, MAX_STR_LEN);
-        save.world.last_map_name = last_station.clone();
+        let raw_station = self.last_traveled_teleporter.trim();
+        let last_station = if raw_station.is_empty() || raw_station.eq_ignore_ascii_case("none") {
+            String::new()
+        } else {
+            truncate_utf8(raw_station, MAX_STR_LEN)
+        };
+        save.world.last_map_name = if let Some(canonical_map) = self.resolved_first_hour_map_name()
+        {
+            canonical_map.to_owned()
+        } else {
+            normalize_first_hour_map_stem(&last_station)
+        };
         save.world.last_travel_station = last_station;
         save.world.visited_teleporters = self
             .visited_teleporters
             .iter()
-            .filter(|s| !s.is_empty())
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
             .take(MAX_TELEPORTERS)
             .map(|s| truncate_utf8(s, MAX_STR_LEN))
             .collect();
@@ -1032,13 +1085,19 @@ fn check_depth(depth: usize, context: &'static str) -> Result<(), SavImportError
 }
 
 fn decode_utf8_field(bytes: &[u8], field: &'static str) -> Result<String, SavImportError> {
-    // Strip trailing NUL bytes that UE3/BL2 occasionally leaves in C-string protobuf fields.
+    // Strip trailing NUL bytes that UE3/BL2 occasionally leaves in C-string protobuf fields, then
+    // validate UTF-8 and drop any embedded ASCII control characters so untrusted saves cannot
+    // smuggle NUL/CR/LF bytes downstream.
     let trimmed = match bytes.iter().rposition(|&b| b != 0) {
         Some(last) => &bytes[..=last],
         None => &[],
     };
     let text = std::str::from_utf8(trimmed).map_err(|_| SavImportError::InvalidUtf8 { field })?;
-    Ok(text.to_owned())
+    if text.chars().any(char::is_control) {
+        Ok(text.chars().filter(|c| !c.is_control()).collect())
+    } else {
+        Ok(text.to_owned())
+    }
 }
 
 fn varint_to_u32_clamped(v: u64) -> u32 {
@@ -1170,15 +1229,28 @@ fn parse_willow_save_protobuf(
             (23, WireValue::Bytes(raw)) => {
                 if summary.visited_teleporters.len() < MAX_TELEPORTERS {
                     let station = decode_utf8_field(raw, "visited_teleporters")?;
-                    if !station.is_empty() {
-                        summary.visited_teleporters.push(station);
+                    let clean = station.trim();
+                    if !clean.is_empty()
+                        && !clean.eq_ignore_ascii_case("none")
+                        && !summary
+                            .visited_teleporters
+                            .iter()
+                            .any(|existing| existing.eq_ignore_ascii_case(clean))
+                    {
+                        summary.visited_teleporters.push(clean.to_owned());
                     }
                 }
             }
             // Field 24 (UNVERIFIED): last_traveled_teleporter (string)
             (24, WireValue::Bytes(raw)) => {
+                let decoded = decode_utf8_field(raw, "last_traveled_teleporter")?;
+                let clean = decoded.trim();
                 summary.last_traveled_teleporter =
-                    decode_utf8_field(raw, "last_traveled_teleporter")?;
+                    if clean.is_empty() || clean.eq_ignore_ascii_case("none") {
+                        String::new()
+                    } else {
+                        clean.to_owned()
+                    };
             }
             // Field 29 (UNVERIFIED): total_play_time (varint seconds)
             (29, WireValue::Varint(v)) => {
@@ -1241,7 +1313,12 @@ fn parse_resource_entry(
                 entry.pool = decode_utf8_field(b, "resource_data.pool")?;
             }
             (3, WireValue::Fixed32(b)) => {
-                entry.amount = f32::from_le_bytes(b);
+                let raw = f32::from_le_bytes(b);
+                entry.amount = if raw.is_finite() && raw > 0.0 {
+                    raw
+                } else {
+                    0.0
+                };
             }
             (3, WireValue::Varint(v)) => {
                 entry.amount = varint_to_u32_clamped(v) as f32;
@@ -2458,5 +2535,76 @@ mod tests {
             .validate()
             .expect("clamped conversion must validate cleanly");
         assert_eq!(converted.character.character_class.len(), MAX_STR_LEN);
+    }
+
+    #[test]
+    fn first_hour_pc_sav_station_mapping_none_sentinel_and_nan_resource_hardening() {
+        // 1. Fresh Windshear Waste Maya `.sav` with UE3 "None" teleporter sentinel & NaN/Inf
+        //    resource amounts must resolve to `Glacial_P` with clean empty teleporter list.
+        let mut pb_fresh = Vec::new();
+        pb_string(&mut pb_fresh, 1, "GD_Siren.Character.CharClass_Siren");
+        pb_varint(&mut pb_fresh, 2, 1);
+        pb_varint(&mut pb_fresh, 3, 0);
+        pb_varint(&mut pb_fresh, 4, 0);
+        {
+            let mut ui = Vec::new();
+            pb_string(&mut ui, 1, "SynthMaya\0\r\n");
+            pb_bytes(&mut pb_fresh, 19, &ui);
+        }
+        pb_string(&mut pb_fresh, 23, "None");
+        pb_string(&mut pb_fresh, 23, "   ");
+        pb_string(&mut pb_fresh, 24, "None");
+        // Resource entry with NaN float and another with -Inf float.
+        for bad_amount in [f32::NAN, f32::NEG_INFINITY, -42.0] {
+            let mut res = Vec::new();
+            pb_string(&mut res, 1, "Synth_Res");
+            pb_string(&mut res, 2, "Pistol");
+            pb_fixed32_f32(&mut res, 3, bad_amount);
+            pb_varint(&mut res, 4, 0);
+            pb_bytes(&mut pb_fresh, 13, &res);
+        }
+
+        let sav_fresh = encode_synthetic_wsg_sav(&pb_fresh, WsgEndian::Little, true, false);
+        let summary_fresh = parse_bl2_sav_bytes(&sav_fresh).expect("parse fresh first-hour .sav");
+        assert_eq!(summary_fresh.character_class, CharacterClass::Siren);
+        assert_eq!(summary_fresh.character_name, "SynthMaya");
+        assert_eq!(summary_fresh.last_traveled_teleporter, "");
+        assert!(summary_fresh.visited_teleporters.is_empty());
+        assert_eq!(summary_fresh.resolved_first_hour_map_name(), Some("Glacial_P"));
+        for res in &summary_fresh.resource_data {
+            assert_eq!(res.amount, 0.0, "non-finite/negative resource amounts sanitize to 0.0");
+        }
+        let converted_fresh = summary_fresh.to_player_save_game();
+        converted_fresh.validate().expect("converted fresh save validates");
+        assert_eq!(converted_fresh.world.last_map_name, "Glacial_P");
+        assert_eq!(converted_fresh.world.last_travel_station, "");
+        assert!(converted_fresh.world.visited_teleporters.is_empty());
+
+        // 2. First-hour station tokens map cleanly to canonical persistent map stems.
+        for (station_token, expected_map) in [
+            ("GlacialIgloo", "Glacial_P"),
+            ("WindshearWaste", "Glacial_P"),
+            ("SouthernShelfTown", "SouthernShelf_P"),
+            ("LiarsBerg", "SouthernShelf_P"),
+            ("IceEast", "Ice_P"),
+            ("ThreeHornsDivide", "Ice_P"),
+            ("Sanctuary", "Sanctuary_P"),
+            ("sanctuary_p", "Sanctuary_P"),
+        ] {
+            let mut pb = Vec::new();
+            pb_string(&mut pb, 1, "Maya");
+            pb_varint(&mut pb, 2, 6);
+            pb_string(&mut pb, 23, station_token);
+            pb_string(&mut pb, 23, &station_token.to_ascii_lowercase());
+            pb_string(&mut pb, 24, station_token);
+            let sav = encode_synthetic_wsg_sav(&pb, WsgEndian::Little, false, false);
+            let sum = parse_bl2_sav_bytes(&sav).expect("parse station .sav");
+            assert_eq!(sum.character_class, CharacterClass::Siren);
+            assert_eq!(sum.visited_teleporters.len(), 1, "case-duplicate station deduped");
+            assert_eq!(sum.resolved_first_hour_map_name(), Some(expected_map));
+            let save = sum.to_player_save_game();
+            assert_eq!(save.world.last_map_name, expected_map);
+            assert_eq!(save.world.last_travel_station, station_token);
+        }
     }
 }
