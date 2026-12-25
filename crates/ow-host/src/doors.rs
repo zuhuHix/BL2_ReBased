@@ -37,6 +37,11 @@ pub const DOOR_INTERACT_DISTANCE: f64 = PLAYER_INTERACTION_DISTANCE as f64;
 /// Default open/close travel duration in seconds (**UNVERIFIED** host stand-in).
 pub const DEFAULT_DOOR_TRAVEL_SECONDS: f32 = 0.85;
 
+/// Maximum single tick step accepted by [`DoorsState::step_with_rider_carry`] (seconds) to avoid
+/// elevator/door teleportation on frame stalls (**UNVERIFIED** host safety clamp, matching
+/// `camera::MAX_IMPULSE_DT_SEC`).
+pub const MAX_DOOR_STEP_DT_SEC: f32 = 0.25;
+
 /// Normalized progress threshold above which a door's collision source is disabled (**UNVERIFIED** host stand-in).
 pub const COLLISION_OPEN_THRESHOLD: f32 = 0.35;
 
@@ -1667,14 +1672,22 @@ impl DoorsState {
         unlocked
     }
 
-    /// Applies `lock_state` to all doors matching `tag` (ASCII case-insensitive), returning how many doors matched.
+    /// Applies `lock_state` to all closed/closing doors matching `tag` (ASCII case-insensitive),
+    /// returning how many doors were updated.
+    ///
+    /// Already-opened or opening doors are never re-locked by a blocked `lock_state` (matching
+    /// [`Self::bind_nearest_story_door`]'s invariant).
     pub fn lock_by_tag(&mut self, tag: &str, lock_state: DoorLockState) -> usize {
         if tag.trim().is_empty() {
             return 0;
         }
+        let blocks = lock_state.is_blocked();
         let mut matched = 0usize;
         for door in &mut self.doors {
             if door.story_tag.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(tag)) {
+                if blocks && door.phase.is_open_or_opening() {
+                    continue;
+                }
                 door.lock_state = lock_state.clone();
                 matched += 1;
             }
@@ -1855,7 +1868,11 @@ impl DoorsState {
         player_location: V3,
         player_shape: &Shape,
     ) -> DoorStepResult {
-        if self.doors.is_empty() || !dt.is_finite() || dt <= 0.0 {
+        if self.doors.is_empty()
+            || !dt.is_finite()
+            || dt <= 0.0
+            || !player_location.iter().all(|c| c.is_finite())
+        {
             return DoorStepResult {
                 updates: Vec::new(),
                 rider_carry_delta: [0.0, 0.0, 0.0],
@@ -1881,7 +1898,14 @@ impl DoorsState {
             } else {
                 DEFAULT_DOOR_TRAVEL_SECONDS
             };
-            let delta = dt / duration;
+            // Clamp frame-stall dt only on elevators so riders are never teleported vertically;
+            // non-elevator doors keep their existing single-step fast-forward contract (`step(2.0)`).
+            let eff_dt = if is_elevator {
+                dt.min(MAX_DOOR_STEP_DT_SEC)
+            } else {
+                dt
+            };
+            let delta = eff_dt / duration;
             let mut moved = false;
 
             match door.phase {
