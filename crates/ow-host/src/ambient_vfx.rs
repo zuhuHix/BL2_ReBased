@@ -54,6 +54,11 @@ pub const WEATHER_PSA_MAX_STRETCH: f32 = 3.2;
 /// active lens splats melt away cleanly; **UNVERIFIED** host calibration).
 pub const SCREEN_SNOW_SPLAT_EXPOSURE_THRESHOLD: f32 = 0.25;
 
+/// Maximum frame delta-time step (seconds, `UNVERIFIED` dt-spike clamp) accepted by
+/// [`AmbientVfxState::step`] and [`AmbientVfxState::update_weather_exposure`] (`0.25 s`, preserving
+/// the `play::tests` stall-clamp contract so pause hitches never teleport weather pools or lens splats).
+pub const MAX_AMBIENT_STEP_DT_S: f32 = 0.25;
+
 /// Fixed inline slot cap for `Part_Snow_Screen` camera-lens melting snow splats (**UNVERIFIED**).
 pub const MAX_SCREEN_SNOW_SPLATS: usize = 16;
 
@@ -2089,7 +2094,7 @@ impl AmbientVfxState {
             self.outdoor_density = target;
             return;
         }
-        let dt = dt_sec.min(0.25);
+        let dt = dt_sec.min(MAX_AMBIENT_STEP_DT_S);
         // Smooth ~0.22 s exponential ramp so doorway transitions feel natural without popping.
         const WEATHER_EXPOSURE_TAU_SEC: f32 = 0.22;
         let alpha = (dt / (WEATHER_EXPOSURE_TAU_SEC + dt)).clamp(0.0, 1.0);
@@ -2317,12 +2322,12 @@ impl AmbientVfxState {
 
     /// Deterministically advances ambient animation time, pre-allocated weather pools, and inline
     /// transient ring buffer in-place by `dt` seconds with **zero heap allocations** (clamped to
-    /// `0.25 s` and finite-guarded).
+    /// [`MAX_AMBIENT_STEP_DT_S`] = `0.25 s`, `UNVERIFIED`, and finite-guarded).
     pub fn step(&mut self, dt: f32) {
         if !dt.is_finite() || dt <= 0.0 {
             return;
         }
-        let clamped_dt = dt.min(0.25);
+        let clamped_dt = dt.min(MAX_AMBIENT_STEP_DT_S);
         let next = self.elapsed + clamped_dt;
         self.elapsed = if next.is_finite() {
             next.rem_euclid(1_000_000.0)
@@ -6924,7 +6929,8 @@ mod tests {
             assert_eq!(state.dust_pool.as_ptr(), dust_ptr);
         }
         assert_eq!(state.transient_ring_len(), AMBIENT_TRANSIENT_RING_CAP);
-        state.step(0.20);
+        state.step(0.10);
+        state.step(0.10);
         assert_eq!(state.transient_ring_len(), 0);
     }
 }
