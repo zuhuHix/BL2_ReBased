@@ -38,6 +38,7 @@ use crate::inventory_movie::status_tabs::{
 };
 use crate::inventory_movie::escape_flash_html;
 use crate::pause_movie::VaultHunterClass;
+use crate::skill_effects::{LiveMayaSkillModifiers, MayaSkillId, SkillEffectModifiers};
 use crate::ui::{ClipBounds, Menu3dTilt, RuffleMoviePlayer};
 
 /// Clean-room verification records cited by this module.
@@ -240,6 +241,29 @@ impl LoadedSkillsRuntime {
     /// game-derived payloads for tests and package-free fallback sessions.
     pub fn synthetic_fallback(player_level: u32) -> Self {
         Self::synthetic_fallback_for_class(VaultHunterClass::Siren, player_level)
+    }
+
+    /// Computes live [`SkillEffectModifiers`] from the current [`MayaSkillTreeState`].
+    pub fn live_skill_modifiers(&self) -> SkillEffectModifiers {
+        LiveMayaSkillModifiers::from_skill_tree(&self.tree)
+    }
+
+    /// Syncs `target` with the current [`MayaSkillTreeState`], returning `true` when modifiers
+    /// or tree revision changed.
+    pub fn sync_skill_modifiers(&self, target: &mut SkillEffectModifiers) -> bool {
+        sync_skill_modifiers_from_tree(&self.tree, target)
+    }
+
+    /// Dispatches a [`SkillsInputAction`] against `self.tree` and immediately synchronizes
+    /// `target` with the updated skill tree, returning `(outcome, modifiers_changed)`.
+    pub fn handle_input_and_sync_modifiers(
+        &mut self,
+        action: SkillsInputAction,
+        target: &mut SkillEffectModifiers,
+    ) -> (SkillsNavOutcome, bool) {
+        let outcome = handle_skills_input(&mut self.tree, action);
+        let synced = sync_skill_modifiers_from_tree(&self.tree, target);
+        (outcome, synced)
     }
 
     /// Builds a clean synthetic 3-branch Skills runtime for any of the 6 playable Borderlands 2
@@ -979,6 +1003,83 @@ pub fn handle_skills_input(
     }
 }
 
+/// Forward sync (`skills_movie` -> `skill_effects`): recomputes [`SkillEffectModifiers`] from
+/// `skills` and updates `target`, returning `true` if any modifier or revision changed.
+pub fn sync_skill_modifiers_from_tree(
+    skills: &MayaSkillTreeState,
+    target: &mut SkillEffectModifiers,
+) -> bool {
+    target.sync_from_tree(skills)
+}
+
+/// Reverse sync (`skill_effects` -> `skills_movie`): atomically applies a `(MayaSkillId, rank)`
+/// build and `phaselock_unlocked` state onto `skills` using real [`MayaSkillTreeState`] allocation
+/// gates (available points, Phaselock unlock, 5-points-per-tier unlock, and per-skill max rank),
+/// returning the freshly synchronized [`SkillEffectModifiers`].
+///
+/// If any allocation violates tree rules, `skills` is rolled back untouched and the
+/// [`SkillSpendError`] is returned (`UNVERIFIED` host bidirectional sync).
+pub fn apply_maya_ranks_to_tree(
+    skills: &mut MayaSkillTreeState,
+    phaselock_unlocked: bool,
+    ranks: &[(MayaSkillId, u8)],
+) -> Result<SkillEffectModifiers, SkillSpendError> {
+    let snapshot = skills.clone();
+    let _ = skills.set_overview_mode(false);
+    let _ = skills.refund_all();
+
+    if phaselock_unlocked {
+        if let Err(err) = skills.allocate_action_skill() {
+            *skills = snapshot;
+            return Err(err);
+        }
+    }
+
+    let mut ordered: Vec<(u8, usize, u8, MayaSkillId, u8)> = ranks
+        .iter()
+        .copied()
+        .filter(|&(_, rank)| rank > 0)
+        .map(|(skill, rank)| {
+            let spec = skill.spec();
+            (spec.tier, spec.branch.index(), spec.column, skill, rank)
+        })
+        .collect();
+    ordered.sort_by_key(|&(tier, branch, col, skill, _)| (tier, branch, col, skill));
+
+    for (_, branch_idx, _, skill, target_rank) in ordered {
+        let spec = skill.spec();
+        let node_idx = skills
+            .branches()
+            .get(branch_idx)
+            .and_then(|b| {
+                b.nodes
+                    .iter()
+                    .position(|n| MayaSkillId::from_node_id_or_name(&n.id, &n.name) == Some(skill))
+                    .or_else(|| {
+                        b.nodes.iter().position(|n| {
+                            n.tier == usize::from(spec.tier) && n.column == usize::from(spec.column)
+                        })
+                    })
+            });
+        let Some(node_idx) = node_idx else {
+            *skills = snapshot;
+            return Err(SkillSpendError::InvalidSelection);
+        };
+        if !skills.select_node(branch_idx, node_idx) && skills.is_action_skill_selected() {
+            *skills = snapshot;
+            return Err(SkillSpendError::InvalidSelection);
+        }
+        for _ in 0..target_rank {
+            if let Err(err) = skills.allocate_selected() {
+                *skills = snapshot;
+                return Err(err);
+            }
+        }
+    }
+
+    Ok(LiveMayaSkillModifiers::from_skill_tree(skills))
+}
+
 /// Interactive hit-test targets sampled via `getBounds(_root)` and projected through [`Menu3dTilt`]
 /// into `1280x720` stage space.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1329,6 +1430,7 @@ pub struct Bl2SkillsDriver {
     settle_frames_remaining: u8,
     last_frames_stepped: u64,
     avm_calls_total: u64,
+    last_skill_modifiers: SkillEffectModifiers,
 }
 
 impl Bl2SkillsDriver {
@@ -1373,7 +1475,13 @@ impl Bl2SkillsDriver {
             settle_frames_remaining: 0,
             last_frames_stepped: 0,
             avm_calls_total: 0,
+            last_skill_modifiers: SkillEffectModifiers::default(),
         }
+    }
+
+    /// Latest [`SkillEffectModifiers`] synchronized from the active [`MayaSkillTreeState`].
+    pub const fn live_skill_modifiers(&self) -> &SkillEffectModifiers {
+        &self.last_skill_modifiers
     }
 
     /// Underlying [`MovieHandle`] driven by this Skills driver.
@@ -1452,6 +1560,7 @@ impl Bl2SkillsDriver {
         self.last_info_key = None;
         self.last_tooltip_html = None;
         self.respec_confirm = RespecConfirmState::Idle;
+        self.last_skill_modifiers = SkillEffectModifiers::default();
         self.settle_frames_remaining = self.settle_frames_remaining.max(SKILLS_TRANSITION_SETTLE_FRAMES);
     }
 
@@ -1500,6 +1609,7 @@ impl Bl2SkillsDriver {
         let executed = self.respec_confirm.confirm(skills, player_cash);
         if executed.is_some() {
             self.last_tooltip_html = None;
+            let _ = self.last_skill_modifiers.sync_from_tree(skills);
             if self.booted {
                 let _ = self.sync_after_advance(player, skills)?;
             }
@@ -1517,6 +1627,7 @@ impl Bl2SkillsDriver {
         action: SkillsInputAction,
     ) -> Result<SkillsNavOutcome, MovieError> {
         let outcome = handle_skills_input(skills, action);
+        let _ = self.last_skill_modifiers.sync_from_tree(skills);
         if self.booted && !matches!(outcome, SkillsNavOutcome::Ignored | SkillsNavOutcome::SpendRefused(_)) {
             let _ = self.sync_after_advance(player, skills)?;
         }
@@ -1629,6 +1740,7 @@ impl Bl2SkillsDriver {
 
         if state_changed {
             let is_initial = self.last_sync_key.is_none();
+            let _ = self.last_skill_modifiers.sync_from_tree(skills);
             // Always pass `immediate = false` to `TweenBranch` (matching `skills.js:491`) so
             // Scaleform's `TweenBranch` executes cleanly on initial populate as well as transitions.
             let transition_triggered = self.sync_state_inner(player, skills, false)?;

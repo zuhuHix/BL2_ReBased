@@ -613,6 +613,64 @@ impl MayaSkillId {
         }
         None
     }
+
+    /// Resolves Maya's canonical `(branch, tier, column)` grid slot to its [`MayaSkillId`].
+    pub const fn from_branch_tier_col(
+        branch: MayaSkillBranch,
+        tier: u8,
+        column: u8,
+    ) -> Option<Self> {
+        let mut i = 0;
+        while i < Self::ALL.len() {
+            let skill = Self::ALL[i];
+            let spec = skill.spec();
+            if spec.branch as u8 == branch as u8 && spec.tier == tier && spec.column == column {
+                return Some(skill);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Returns a clean canonical `(id, display_name)` pair for this Maya tree skill (short own-words
+    /// identifiers only; zero game-derived descriptions or stat tables; `AGENTS.md` rule 1).
+    pub const fn canonical_id_and_name(self) -> (&'static str, &'static str) {
+        match self {
+            // Motion
+            Self::Ward => ("ward", "Ward"),
+            Self::Accelerate => ("accelerate", "Accelerate"),
+            Self::Suspension => ("suspension", "Suspension"),
+            Self::KineticReflection => ("kinetic_reflection", "Kinetic Reflection"),
+            Self::Fleet => ("fleet", "Fleet"),
+            Self::Converge => ("converge", "Converge"),
+            Self::Inertia => ("inertia", "Inertia"),
+            Self::Quicken => ("quicken", "Quicken"),
+            Self::SubSequence => ("sub_sequence", "Sub-Sequence"),
+            Self::Thoughtlock => ("thoughtlock", "Thoughtlock"),
+            // Harmony
+            Self::MindsEye => ("minds_eye", "Mind's Eye"),
+            Self::SweetRelease => ("sweet_release", "Sweet Release"),
+            Self::Restoration => ("restoration", "Restoration"),
+            Self::Wreck => ("wreck", "Wreck"),
+            Self::Elated => ("elated", "Elated"),
+            Self::Res => ("res", "Res"),
+            Self::Recompense => ("recompense", "Recompense"),
+            Self::Sustenance => ("sustenance", "Sustenance"),
+            Self::LifeTap => ("life_tap", "Life Tap"),
+            Self::Scorn => ("scorn", "Scorn"),
+            // Cataclysm
+            Self::Flicker => ("flicker", "Flicker"),
+            Self::Foresight => ("foresight", "Foresight"),
+            Self::Immolate => ("immolate", "Immolate"),
+            Self::Helios => ("helios", "Helios"),
+            Self::ChainReaction => ("chain_reaction", "Chain Reaction"),
+            Self::CloudKill => ("cloud_kill", "Cloud Kill"),
+            Self::Backdraft => ("backdraft", "Backdraft"),
+            Self::BlightPhoenix => ("blight_phoenix", "Blight Phoenix"),
+            Self::Reaper => ("reaper", "Reaper"),
+            Self::Ruin => ("ruin", "Ruin"),
+        }
+    }
 }
 
 fn strip_separators(text: &str) -> String {
@@ -1136,6 +1194,9 @@ pub struct LiveMayaSkillModifiers {
     pub revision: u64,
 }
 
+/// Canonical alias for [`LiveMayaSkillModifiers`] used by host gameplay & Skills UI sync callers.
+pub type SkillEffectModifiers = LiveMayaSkillModifiers;
+
 impl LiveMayaSkillModifiers {
     /// Computes live Maya skill modifiers strictly from `tree`'s trained nodes (`node.rank >= 1`),
     /// Class Mod rank bonuses (`tree.skill_bonus(&node.id)`), and per-grade `stats_by_grade` lines.
@@ -1149,7 +1210,7 @@ impl LiveMayaSkillModifiers {
             ..Self::default()
         };
 
-        for branch in tree.branches() {
+        for (branch_idx, branch) in tree.branches().iter().enumerate() {
             for node in &branch.nodes {
                 if node.rank == 0 {
                     continue;
@@ -1160,7 +1221,18 @@ impl LiveMayaSkillModifiers {
 
                 let id_lower = node.id.to_ascii_lowercase();
                 let name_lower = node.name.to_ascii_lowercase();
-                let recognized = MayaSkillId::from_node_id_or_name(&node.id, &node.name);
+                let recognized = MayaSkillId::from_node_id_or_name(&node.id, &node.name).or_else(|| {
+                    if node.stats_by_grade.is_empty()
+                        && is_maya_fallback_slot(branch_idx, &branch.name, &id_lower)
+                    {
+                        let maya_branch = MayaSkillBranch::from_index(branch_idx)?;
+                        let tier = u8::try_from(node.tier).ok()?;
+                        let col = u8::try_from(node.column).ok()?;
+                        MayaSkillId::from_branch_tier_col(maya_branch, tier, col)
+                    } else {
+                        None
+                    }
+                });
                 if let Some(skill_id) = recognized {
                     out.record_skill_rank(skill_id, effective_rank_u8);
                 }
@@ -1222,6 +1294,75 @@ impl LiveMayaSkillModifiers {
 
         out.sanitize_fields();
         out
+    }
+
+    /// Synchronizes `self` from `tree` via [`Self::from_skill_tree`], returning `true` when any
+    /// modifier, rank, unlock state, or tree revision changed (`UNVERIFIED` host sync helper).
+    pub fn sync_from_tree(&mut self, tree: &MayaSkillTreeState) -> bool {
+        let next = Self::from_skill_tree(tree);
+        if *self != next {
+            *self = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns `true` when all skill bonuses are `0.0`, `Phaselock` is locked, and every effective
+    /// skill rank is `0` (clean initial / post-respec state).
+    pub fn is_neutral(&self) -> bool {
+        !self.phaselock_unlocked
+            && self.skill_ranks == [0u8; MayaSkillId::COUNT]
+            && self.shield_capacity_bonus == 0.0
+            && self.shield_recharge_delay_bonus == 0.0
+            && self.shield_recharge_rate_bonus == 0.0
+            && self.gun_damage_bonus == 0.0
+            && self.wreck_gun_damage_bonus == 0.0
+            && self.fire_rate_bonus == 0.0
+            && self.wreck_fire_rate_bonus == 0.0
+            && self.projectile_speed_bonus == 0.0
+            && self.reload_speed_bonus == 0.0
+            && self.mag_size_bonus == 0.0
+            && self.crit_damage_bonus == 0.0
+            && self.elemental_chance_bonus == 0.0
+            && self.phaselock_duration_add_sec == 0.0
+            && self.phaselock_cooldown_add_sec == 0.0
+            && self.cooldown_rate_bonus == 0.0
+            && self.phaselock_health_regen_pct == 0.0
+            && self.passive_health_regen_pct == 0.0
+            && self.phaselock_kill_heal_pct == 0.0
+            && self.move_speed_bonus == 0.0
+            && self.melee_damage_bonus == 0.0
+            && self.max_health_bonus == 0.0
+            && self.restoration_ally_heal_pct == 0.0
+            && self.sustenance_missing_hp_regen_pct == 0.0
+            && self.kill_skill_shield_regen_pct == 0.0
+            && self.kill_skill_reload_speed_bonus == 0.0
+            && self.kinetic_reflection_damage_reduction_pct == 0.0
+            && self.kinetic_reflection_reflect_damage_scale == 0.0
+            && self.life_tap_lifesteal_pct == 0.0
+            && self.immolate_ffyl_fire_bonus_pct == 0.0
+            && self.reaper_over_half_hp_gun_damage_bonus == 0.0
+            && self.helios_rank == 0
+            && self.ruin_rank == 0
+            && self.converge_rank == 0
+            && self.cloud_kill_rank == 0
+            && self.chain_reaction_rank == 0
+            && self.thoughtlock_rank == 0
+            && self.sub_sequence_rank == 0
+            && self.sweet_release_rank == 0
+            && self.recompense_rank == 0
+            && self.res_rank == 0
+            && self.scorn_rank == 0
+            && self.backdraft_rank == 0
+            && self.blight_phoenix_rank == 0
+            && self.kinetic_reflection_rank == 0
+            && self.inertia_rank == 0
+            && self.life_tap_rank == 0
+            && self.immolate_rank == 0
+            && self.reaper_rank == 0
+            && self.sustenance_rank == 0
+            && self.restoration_rank == 0
     }
 
     /// Builds [`LiveMayaSkillModifiers`] directly from explicit `(MayaSkillId, effective_rank)` pairs
@@ -1956,6 +2097,15 @@ fn sanitize_f32(value: f32, fallback: f32) -> f32 {
 
 fn has_keyword(id_lower: &str, name_lower: &str, needle: &str) -> bool {
     id_lower.contains(needle) || name_lower.contains(needle)
+}
+
+fn is_maya_fallback_slot(branch_idx: usize, branch_name: &str, id_lower: &str) -> bool {
+    match branch_idx {
+        0 => branch_name.eq_ignore_ascii_case("motion") && id_lower.starts_with("motion_t"),
+        1 => branch_name.eq_ignore_ascii_case("harmony") && id_lower.starts_with("harmony_t"),
+        2 => branch_name.eq_ignore_ascii_case("cataclysm") && id_lower.starts_with("cataclysm_t"),
+        _ => false,
+    }
 }
 
 /// Returns the active grade stat lines for `effective_grade`, clamping to the last available non-empty grade
@@ -4515,6 +4665,7 @@ pub fn classify_phaselock_target(is_boss: bool, actor_hint: &str) -> PhaselockTa
         || compact.contains("knuckledragger")
         || compact.contains("captainflynt")
         || compact.contains("boombewm")
+        || compact.contains("boomboom")
         || compact.contains("bigbertha")
         || compact.contains("popdefboom")
         || compact.contains("bossflynt")
