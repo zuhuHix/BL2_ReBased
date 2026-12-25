@@ -3117,6 +3117,19 @@ fn extract_ordered_exit_points(
         });
         return sorted.into_iter().cloned().collect();
     }
+    // Fallback: if `TeleportDest` exists with a finite `Location` but has no `ExitPoints`
+    // array or owned `StationTeleporterExitPoint` actors, use the destination actor's own pose
+    // instead of dropping back to the station/door pivot (`UNVERIFIED`).
+    if let Some(dest_props) = read_actor_props(pkg, teleport_dest_ref)
+        && let Some(location) = find_vec3_prop(&dest_props, "Location")
+        && location.iter().all(|c| c.is_finite())
+    {
+        let rotation = find_rotator_prop(&dest_props, "Rotation").unwrap_or_default();
+        let dest_path = pkg
+            .path_of(teleport_dest_ref)
+            .unwrap_or_else(|_| format!("TeleportDest_{teleport_dest_ref}"));
+        return vec![StationExitPoint::new(dest_path, location, rotation)];
+    }
     Vec::new()
 }
 
