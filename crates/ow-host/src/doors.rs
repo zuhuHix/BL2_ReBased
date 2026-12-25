@@ -1879,7 +1879,6 @@ impl DoorsState {
                 carried_door_index: None,
             };
         }
-        let dt = dt.min(MAX_DOOR_STEP_DT_SEC);
         let (player_radius, player_half_height) = match *player_shape {
             Shape::Cylinder { radius, half_height }
             | Shape::Capsule { radius, half_height } => (radius.max(0.0), half_height.max(0.0)),
@@ -1899,7 +1898,14 @@ impl DoorsState {
             } else {
                 DEFAULT_DOOR_TRAVEL_SECONDS
             };
-            let delta = dt / duration;
+            // Clamp frame-stall dt only on elevators so riders are never teleported vertically;
+            // non-elevator doors keep their existing single-step fast-forward contract (`step(2.0)`).
+            let eff_dt = if is_elevator {
+                dt.min(MAX_DOOR_STEP_DT_SEC)
+            } else {
+                dt
+            };
+            let delta = eff_dt / duration;
             let mut moved = false;
 
             match door.phase {
