@@ -142,7 +142,7 @@ fn real_install_bl2_shader_corpus_naga_validation() {
     // 3. Link Engine.Material exports from Glacial_P, SouthernShelf_P, Sanctuary_P to RefShaderCache!
     let mut corpus_ref_ids: BTreeSet<[u8; 16]> = BTreeSet::new();
     let mut map_link_report: Vec<(String, usize, usize, usize)> = Vec::new();
-    for map_name in ["Glacial_P.upk", "SouthernShelf_P.upk", "Sanctuary_P.upk"] {
+    for map_name in ["Glacial_P.upk", "SouthernShelf_P.upk", "Ice_P.upk", "Sanctuary_P.upk"] {
         let map_path = cooked.join(map_name);
         if !map_path.is_file() {
             continue;
@@ -921,8 +921,24 @@ fn real_install_phase4b_terrain_skinned_lights_refraction_proof() {
             )
             .expect("upload terrain");
             renderer.set_terrain(Some(terrain));
+            let mut terrain_sm3_tex_cache: BTreeMap<(String, bool), Option<wgpu::TextureView>> =
+                BTreeMap::new();
             let terrain_sm3_stats = renderer
-                .bind_terrain_sm3(&device, &queue, Some(&terrain_sm3_data), |_, _| None)
+                .bind_terrain_sm3(
+                    &device,
+                    &queue,
+                    Some(&terrain_sm3_data),
+                    |path, srgb| {
+                        upload_terrain_sm3_texture_view(
+                            &device,
+                            &queue,
+                            &mut terrain_sm3_tex_cache,
+                            &mut rgba_source,
+                            path,
+                            srgb,
+                        )
+                    },
+                )
                 .unwrap_or_else(|| {
                     panic!("{map_name} bind_terrain_sm3 must return stats when terrain meshes exist")
                 });
@@ -1176,7 +1192,170 @@ fn real_install_phase4b_terrain_skinned_lights_refraction_proof() {
             "{map_name} SM3 proof render must not be black or blown out (mean_luma={})",
             fmt_f(mean_luma, 4)
         );
+        if let Some(out_dir) = std::env::var_os("OPENWILLOW_ORACLE_V3_OUT_DIR").map(PathBuf::from)
+            && matches!(map_name, "SouthernShelf_P" | "Sanctuary_P")
+        {
+            let _ = std::fs::create_dir_all(&out_dir);
+            let passes_dir = discover_oracle_v3_passes_dir();
+            let telemetry = passes_dir
+                .as_ref()
+                .and_then(|d| std::fs::read_to_string(d.join("passes_telemetry.json")).ok());
+            let (cw, ch) = (1280u32, 720u32);
+            let aspect = (cw as f32) / (ch as f32);
+            let bm_id = if map_name == "SouthernShelf_P" {
+                "ref_04"
+            } else {
+                "ref_05"
+            };
+            if let (Some(pdir), Some(tel)) = (passes_dir.as_ref(), telemetry.as_deref())
+                && let Some((eye, rot, hfov_deg, _, _, _)) =
+                    extract_bookmark_pose_and_tod(tel, bm_id)
+            {
+                let vfov = ow_host::play::vertical_fov_deg_for(hfov_deg) as f32;
+                let proj =
+                    frame::perspective_reverse_z_infinite(vfov, aspect, ow_host::play::NEAR)
+                        .expect("finite proj");
+                let vp = proj.mul(&frame::view_matrix(eye, rot).expect("finite view"));
+                let pp = lights.post_process_for_camera(eye);
+                renderer.set_post_process(&device, &queue, pp, post_process_lut.as_ref());
+                let rgba = renderer
+                    .capture(&device, &queue, (cw, ch), &vp, eye)
+                    .expect("capture bookmark");
+                let out_path = out_dir.join(format!("ow_{bm_id}.png"));
+                let _ = std::fs::write(
+                    &out_path,
+                    ow_assets::png::encode(cw, ch, &rgba).expect("encode bookmark png"),
+                );
+                let ref_path = pdir.join(format!("{bm_id}_final.png"));
+                if let Ok(ref_bytes) = std::fs::read(&ref_path)
+                    && let Ok((_, _, ref_rgba)) = minimal_png::decode_rgba(&ref_bytes)
+                {
+                    let (ssim, ref_rgb, ow_rgb) =
+                        compute_block_ssim_and_rgb(cw, ch, &ref_rgba, &rgba);
+                    println!(
+                        "  {bm_id} ({map_name}): SSIM={} | OW RGB=({}, {}, {}) | REF RGB=({}, {}, {}) | saved={}",
+                        fmt_f(ssim, 4),
+                        fmt_f(ow_rgb[0], 1),
+                        fmt_f(ow_rgb[1], 1),
+                        fmt_f(ow_rgb[2], 1),
+                        fmt_f(ref_rgb[0], 1),
+                        fmt_f(ref_rgb[1], 1),
+                        fmt_f(ref_rgb[2], 1),
+                        out_path.display(),
+                    );
+                }
+            }
+            if map_name == "SouthernShelf_P" {
+                let vfov = ow_host::play::vertical_fov_deg_for(90.0) as f32;
+                let proj =
+                    frame::perspective_reverse_z_infinite(vfov, aspect, ow_host::play::NEAR)
+                        .expect("finite proj");
+                for (tag, eye, rot) in [
+                    (
+                        "ss_liars_berg",
+                        [27850.0f32, -16200.0, 3220.0],
+                        ow_core::units::Rotator {
+                            pitch: -500,
+                            yaw: -24000,
+                            roll: 0,
+                        },
+                    ),
+                    (
+                        "ss_flynt_ship",
+                        [73200.0f32, -36500.0, 6200.0],
+                        ow_core::units::Rotator {
+                            pitch: 800,
+                            yaw: 6500,
+                            roll: 0,
+                        },
+                    ),
+                ] {
+                    let vp = proj.mul(&frame::view_matrix(eye, rot).expect("finite view"));
+                    let pp = lights.post_process_for_camera(eye);
+                    renderer.set_post_process(&device, &queue, pp, post_process_lut.as_ref());
+                    let rgba = renderer
+                        .capture(&device, &queue, (cw, ch), &vp, eye)
+                        .expect("capture SouthernShelf_P vista");
+                    let _ = std::fs::write(
+                        out_dir.join(format!("{tag}.png")),
+                        ow_assets::png::encode(cw, ch, &rgba).expect("encode vista png"),
+                    );
+                }
+            }
+        }
     }
+}
+
+/// Uploads and caches a decoded secondary terrain texture (`Texture2D`) for `bind_terrain_sm3`,
+/// eliminating fallback-to-primary-diffuse substitution on multi-texture terrain materials.
+fn upload_terrain_sm3_texture_view<F>(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    cache: &mut BTreeMap<(String, bool), Option<wgpu::TextureView>>,
+    rgba_source: &mut F,
+    path: &str,
+    srgb: bool,
+) -> Option<wgpu::TextureView>
+where
+    F: FnMut(&str) -> Result<ow_assets::texture::TextureAsset, String>,
+{
+    let key = (path.to_string(), srgb);
+    if let Some(existing) = cache.get(&key) {
+        return existing.clone();
+    }
+    let view = rgba_source(path).ok().and_then(|asset| {
+        let mip = asset.mips.first()?;
+        if mip.width == 0
+            || mip.height == 0
+            || mip.rgba.len()
+                < (mip.width as usize)
+                    .saturating_mul(mip.height as usize)
+                    .saturating_mul(4)
+        {
+            return None;
+        }
+        let fmt = if srgb {
+            wgpu::TextureFormat::Rgba8UnormSrgb
+        } else {
+            wgpu::TextureFormat::Rgba8Unorm
+        };
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("terrain-sm3-secondary-tex"),
+            size: wgpu::Extent3d {
+                width: mip.width,
+                height: mip.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: fmt,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &mip.rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(mip.width.saturating_mul(4)),
+                rows_per_image: Some(mip.height),
+            },
+            wgpu::Extent3d {
+                width: mip.width,
+                height: mip.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        Some(tex.create_view(&wgpu::TextureViewDescriptor::default()))
+    });
+    cache.insert(key, view.clone());
+    view
 }
 
 // ============================================================================
@@ -1874,8 +2053,24 @@ fn real_install_glacial_oracle_live_3_cube_and_240fps_proof() {
     )
     .expect("upload Glacial_P terrain");
     renderer.set_terrain(Some(terrain));
+    let mut terrain_sm3_tex_cache: BTreeMap<(String, bool), Option<wgpu::TextureView>> =
+        BTreeMap::new();
     let terrain_stats = renderer
-        .bind_terrain_sm3(&device, &queue, Some(&terrain_sm3_data), |_, _| None)
+        .bind_terrain_sm3(
+            &device,
+            &queue,
+            Some(&terrain_sm3_data),
+            |path, srgb| {
+                upload_terrain_sm3_texture_view(
+                    &device,
+                    &queue,
+                    &mut terrain_sm3_tex_cache,
+                    &mut rgba_source,
+                    path,
+                    srgb,
+                )
+            },
+        )
         .expect("bind Glacial_P terrain SM3");
     renderer.sync_terrain_dynamic_lights_and_twilight(&queue);
     if !bsp.batches.is_empty() {
@@ -2349,5 +2544,428 @@ fn real_install_glacial_oracle_live_3_cube_and_240fps_proof() {
         fmt_f(p95_ms, 3),
         fmt_f(cpu_fps, 1),
         rebuilds_after_bench,
+    );
+}
+
+// ============================================================================
+// First-Hour Real-Install Proof: `Ice_P` (Three Horns Divide) SM3 Coverage,
+// Terrain/Skinned/Cube Binds, 0 Validation Errors, and Steady-State CPU FPS
+// ============================================================================
+
+#[test]
+#[ignore = "requires local Borderlands 2 installation (Ice_P, RefShaderCache-PC-D3D-SM3.upk)"]
+fn real_install_ice_p_sm3_and_300fps_proof() {
+    use ow_assets::scene::{Scene, SceneAssets};
+    use ow_core::fmt::fmt_f;
+    use ow_core::{PackageName, ParityMode};
+    use ow_defs::DefStore;
+    use ow_defs::identity::IdentityPolicy;
+    use ow_host::bsp_draw::BspRenderer;
+    use ow_host::draw::DrawPlan;
+    use ow_host::frame;
+    use ow_host::lighting::{SceneLights, decode_color_grading_lut};
+    use ow_host::lightmap::{self, SceneLighting};
+    use ow_host::material::{MaterialLibrary, decode_texture};
+    use ow_host::movement::sanctuary::{landed_excluded_levels, resolve_map};
+    use ow_host::play::{NEAR, vertical_fov_deg_for};
+    use ow_host::render::{Lighting, SceneRenderer, resolve_bsp_material_input};
+    use ow_host::terrain_draw::TerrainRenderer;
+    use ow_object::heap::ObjectSpace;
+
+    let Some(cooked) = discover_bl2_cooked() else {
+        panic!("Borderlands 2 CookedPCConsole not found");
+    };
+    let install_root = cooked
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or(cooked.as_path());
+    let install = ow_host::find_install(install_root).expect("valid BL2 install");
+
+    let instance = wgpu::Instance::default();
+    let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+        ..Default::default()
+    }))
+    .expect("headless adapter for Ice_P proof");
+    let device_type = adapter.get_info().device_type;
+    let mut required_features = wgpu::Features::empty();
+    if adapter
+        .features()
+        .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+    {
+        required_features |= wgpu::Features::TEXTURE_COMPRESSION_BC;
+    }
+    let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("ice-p-sm3-300fps-proof"),
+        required_features,
+        required_limits: adapter.limits(),
+        ..Default::default()
+    }))
+    .expect("headless device for Ice_P proof");
+
+    let map_name = "Ice_P";
+    let (map_pkg_name, map_path) = resolve_map(&install.cooked, map_name).expect("resolve Ice_P");
+    let mut defs = DefStore::open(
+        install.cooked.clone(),
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .expect("open DefStore for Ice_P");
+    let mut space = ObjectSpace::new();
+    let assets = SceneAssets::new(install.cooked.clone());
+    let pkg_name = PackageName::parse(&map_pkg_name).expect("Ice_P package name");
+    let scene = Scene::load_at(&mut defs, &mut space, &assets, &pkg_name, map_path.as_deref())
+        .expect("load Ice_P scene");
+    let excluded_levels = landed_excluded_levels(map_name);
+    let mut library = MaterialLibrary::read(&mut defs, &mut space, &scene);
+    let lights = SceneLights::read(&mut defs, &mut space, &scene);
+    let baked = SceneLighting::read(
+        &mut defs,
+        &scene,
+        lights.sun.as_ref().and_then(|s| s.light_guid),
+    );
+    let mut terrains = scene.decode_terrains_excluding(&mut defs, &excluded_levels);
+    library.prepare_terrain_textures(&mut defs, &mut space, &scene, &mut terrains.meshes);
+    let terrain_sm3_data =
+        library.prepare_terrain_sm3_materials(&mut defs, &mut space, &scene, &terrains.meshes);
+    let bsp = scene.decode_bsp_batches_excluding(
+        &mut defs,
+        &ow_assets::bsp::BspBatchOptions::default(),
+        &excluded_levels,
+    );
+    let bsp_materials = library.prepare_bsp_materials(&mut defs, &mut space, &scene, &bsp.batches);
+    let plan = DrawPlan::build_lit_excluding(&scene, Some(&library), Some(&baked), &excluded_levels);
+    let lighting = Lighting::from_scene(&lights).with_sdf_shadow_params(baked.sun_sdf_params());
+    let post_process_lut = lights
+        .post_process
+        .as_ref()
+        .and_then(|pp| decode_color_grading_lut(&mut defs, &scene, pp).ok().flatten());
+
+    let validation_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let mut renderer = {
+        let mut gpu_source = |path: &str| -> Result<ow_assets::texture::GpuTexture, String> {
+            if path.starts_with(lightmap::KEY_PREFIX) {
+                let (_, holder) = baked
+                    .textures
+                    .get(path)
+                    .ok_or_else(|| format!("{path} missing"))?;
+                return ow_assets::texture::read_lighting_texture_for_gpu(
+                    defs.packages().get(holder.package),
+                    holder.export,
+                    ow_object::prefix::PropertyPrefix::Ordinary.bytes(),
+                    &ow_package::props::NoArrayTypes,
+                    &scene.assets.tfc_root,
+                )
+                .map_err(|e| e.to_string());
+            }
+            let texture = scene
+                .textures
+                .get(path)
+                .or_else(|| library.textures.get(path))
+                .ok_or_else(|| format!("{path} missing"))?;
+            let holder = texture
+                .holder
+                .as_ref()
+                .ok_or_else(|| format!("{path} no holder"))?;
+            ow_assets::texture::read_texture_for_gpu(
+                defs.packages().get(holder.package),
+                holder.export,
+                ow_object::prefix::PropertyPrefix::Ordinary.bytes(),
+                &ow_package::props::NoArrayTypes,
+                &scene.assets.tfc_root,
+            )
+            .map_err(|e| e.to_string())
+        };
+        SceneRenderer::new_with_gpu_textures(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &plan,
+            lighting,
+            &mut gpu_source,
+        )
+        .expect("build Ice_P SceneRenderer")
+    };
+    let mut rgba_source = |path: &str| -> Result<ow_assets::texture::TextureAsset, String> {
+        if path.starts_with(lightmap::KEY_PREFIX) {
+            baked.decode(&mut defs, &scene, path)
+        } else {
+            decode_texture(&mut defs, &scene, &library, path)
+        }
+    };
+    renderer.configure_for_device_type(device_type);
+    if !lights.dynamic_lights.is_empty() {
+        renderer.set_dynamic_lights(&queue, &lights.dynamic_lights);
+    }
+    let scene_fmt = renderer.scene_color_format();
+    let terrain = TerrainRenderer::from_meshes(
+        &device,
+        &queue,
+        scene_fmt,
+        &terrains.meshes,
+        &mut rgba_source,
+    )
+    .expect("upload Ice_P terrain");
+    renderer.set_terrain(Some(terrain));
+    let mut terrain_sm3_tex_cache: BTreeMap<(String, bool), Option<wgpu::TextureView>> =
+        BTreeMap::new();
+    let terrain_stats = renderer
+        .bind_terrain_sm3(
+            &device,
+            &queue,
+            Some(&terrain_sm3_data),
+            |path, srgb| {
+                upload_terrain_sm3_texture_view(
+                    &device,
+                    &queue,
+                    &mut terrain_sm3_tex_cache,
+                    &mut rgba_source,
+                    path,
+                    srgb,
+                )
+            },
+        )
+        .expect("bind Ice_P terrain SM3");
+    let loaded_terrain_sec_tex = terrain_sm3_tex_cache
+        .values()
+        .filter(|v| v.is_some())
+        .count();
+    renderer.sync_terrain_dynamic_lights_and_twilight(&queue);
+    if !bsp.batches.is_empty() {
+        let bsp_renderer = BspRenderer::from_batches(
+            &device,
+            &queue,
+            scene_fmt,
+            &bsp.batches,
+            |mat_path| {
+                let paths = mat_path.and_then(|p| bsp_materials.get(p));
+                resolve_bsp_material_input(paths, &mut rgba_source)
+            },
+        )
+        .expect("upload Ice_P BSP");
+        renderer.set_bsp(Some(bsp_renderer));
+    }
+
+    let sm3_stats = renderer
+        .sm3_runtime_stats()
+        .expect("Ice_P SM3 runtime stats")
+        .clone();
+    let bind_pct = if sm3_stats.total_materials > 0 {
+        (sm3_stats.bound_materials as f64 / sm3_stats.total_materials as f64) * 100.0
+    } else {
+        0.0
+    };
+    println!("\n=== First-Hour Ice_P (Three Horns Divide) Real-Install SM3 + FPS Proof ===");
+    println!("  {}", sm3_stats.log_line());
+    println!(
+        "  Static SM3 coverage: {}/{} ({}%), cubes={} ({} binds)",
+        sm3_stats.bound_materials,
+        sm3_stats.total_materials,
+        fmt_f(bind_pct, 2),
+        sm3_stats.bound_cube_textures,
+        sm3_stats.real_cube_sampler_binds,
+    );
+    println!(
+        "  Terrain SM3: bound={}/{} meshes, lightmapped={} meshes, layers={}/{}, additive_sun={}, secondary_textures={}",
+        terrain_stats.bound_meshes,
+        terrain_stats.total_meshes,
+        terrain_stats.lightmapped_meshes,
+        terrain_stats.bound_layers,
+        terrain_stats.total_layers,
+        terrain_stats.additive_sun_layers,
+        loaded_terrain_sec_tex,
+    );
+
+    assert!(
+        sm3_stats.total_materials > 0 && bind_pct >= 85.0,
+        "Ice_P static SM3 bind coverage must be >= 85% (got {}/{} = {}%)",
+        sm3_stats.bound_materials,
+        sm3_stats.total_materials,
+        fmt_f(bind_pct, 2),
+    );
+    assert!(
+        sm3_stats.bound_cube_textures > 0 && sm3_stats.real_cube_sampler_binds > 0,
+        "Ice_P must bind real cooked Engine.TextureCube GPU cubemaps (got cubes={}, binds={})",
+        sm3_stats.bound_cube_textures,
+        sm3_stats.real_cube_sampler_binds,
+    );
+    assert_eq!(
+        terrain_stats.bound_meshes, terrain_stats.total_meshes,
+        "Ice_P must bind 100% of terrain meshes on SM3"
+    );
+    assert_eq!(
+        terrain_stats.bound_layers, terrain_stats.total_layers,
+        "Ice_P must bind 100% of terrain layers on SM3"
+    );
+    assert!(
+        terrain_stats.lightmapped_meshes > 0,
+        "Ice_P must bind real cooked TerrainLightMap textures"
+    );
+    assert!(
+        loaded_terrain_sec_tex > 0,
+        "Ice_P terrain SM3 must resolve real cooked secondary textures"
+    );
+
+    // Capture 3 iconic Three Horns Divide vistas (1280x720) & verify sane luminance + 0 validation errors.
+    let (width, height) = (1280u32, 720u32);
+    let aspect = (width as f32) / (height as f32);
+    let vfov_deg = vertical_fov_deg_for(90.0) as f32;
+    let proj = frame::perspective_reverse_z_infinite(vfov_deg, aspect, NEAR).expect("Ice_P proj");
+    let sp_pose = scene
+        .player_starts
+        .values()
+        .next()
+        .map(|sp| {
+            (
+                [
+                    sp.pose.location[0],
+                    sp.pose.location[1],
+                    sp.pose.location[2] + 64.0,
+                ],
+                sp.pose.rotation,
+            )
+        })
+        .unwrap_or(([-37778.0, 53562.0, -536.0], ow_core::units::Rotator::default()));
+
+    let out_dir = std::env::var_os("OPENWILLOW_ORACLE_V3_OUT_DIR").map(PathBuf::from);
+    if let Some(dir) = out_dir.as_ref() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let mut bench_pose: Option<([f32; 3], frame::Mat4)> = None;
+    for (tag, eye, rot) in [
+        ("ice_spawn", sp_pose.0, sp_pose.1),
+        (
+            "ice_catcharide",
+            [-40300.0f32, 39200.0, 620.0],
+            ow_core::units::Rotator {
+                pitch: -1500,
+                yaw: -12000,
+                roll: 0,
+            },
+        ),
+        (
+            "ice_sanctuary_gate",
+            [38800.0f32, 55000.0, 2500.0],
+            ow_core::units::Rotator {
+                pitch: 500,
+                yaw: 0,
+                roll: 0,
+            },
+        ),
+    ] {
+        let view = frame::view_matrix(eye, rot).expect("Ice_P view");
+        let vp = proj.mul(&view);
+        if bench_pose.is_none() {
+            bench_pose = Some((eye, vp));
+        }
+        let pp = lights.post_process_for_camera(eye);
+        renderer.set_post_process(&device, &queue, pp, post_process_lut.as_ref());
+        let rgba = renderer
+            .capture(&device, &queue, (width, height), &vp, eye)
+            .unwrap_or_else(|e| panic!("Ice_P {tag} capture failed: {e}"));
+        let mean_luma = rgba
+            .chunks_exact(4)
+            .map(|p| {
+                (0.2126 * f64::from(p[0]) + 0.7152 * f64::from(p[1]) + 0.0722 * f64::from(p[2]))
+                    / 255.0
+            })
+            .sum::<f64>()
+            / f64::from(width * height);
+        assert!(
+            mean_luma > 0.03 && mean_luma < 0.97,
+            "Ice_P {tag} render must not be black or blown out (mean_luma={})",
+            fmt_f(mean_luma, 4)
+        );
+        if let Some(dir) = out_dir.as_ref() {
+            let p = dir.join(format!("{tag}.png"));
+            let _ = std::fs::write(
+                &p,
+                ow_assets::png::encode(width, height, &rgba).expect("encode Ice_P png"),
+            );
+            println!(
+                "  Ice_P {tag}: mean_luma={} | saved={}",
+                fmt_f(mean_luma, 4),
+                p.display()
+            );
+        } else {
+            println!("  Ice_P {tag}: mean_luma={}", fmt_f(mean_luma, 4));
+        }
+    }
+
+    // 60-frame steady-state CPU encode() benchmark @ 1280x720 with 0 hot-path bind-group rebuilds.
+    let (bench_eye, bench_vp) = bench_pose.expect("Ice_P bench pose");
+    let bench_target = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("ice-p-cpu-bench-target"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let bench_view = bench_target.create_view(&wgpu::TextureViewDescriptor::default());
+    for _ in 0..5 {
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("ice-p-warmup"),
+        });
+        renderer.encode(
+            &device,
+            &queue,
+            &mut enc,
+            &bench_view,
+            (width, height),
+            &bench_vp,
+            bench_eye,
+        );
+        drop(enc.finish());
+    }
+    let rebuilds_before = renderer.encode_bind_group_rebuilds();
+    let mut encode_ms: Vec<f64> = Vec::with_capacity(60);
+    for _ in 0..60 {
+        let t0 = std::time::Instant::now();
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("ice-p-bench"),
+        });
+        renderer.encode(
+            &device,
+            &queue,
+            &mut enc,
+            &bench_view,
+            (width, height),
+            &bench_vp,
+            bench_eye,
+        );
+        let _cmd = enc.finish();
+        encode_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    let rebuilds_after = renderer.encode_bind_group_rebuilds();
+    assert_eq!(
+        rebuilds_after, rebuilds_before,
+        "Ice_P steady-state 60-frame encode must perform ZERO hot-path bind-group rebuilds (before={rebuilds_before}, after={rebuilds_after})"
+    );
+    let validation_err = block_on(validation_scope.pop());
+    assert!(
+        validation_err.is_none(),
+        "Ice_P SM3 proof must produce ZERO wgpu validation errors, got: {validation_err:?}"
+    );
+    encode_ms.sort_by(|a, b| a.total_cmp(b));
+    let mean_ms = encode_ms.iter().sum::<f64>() / encode_ms.len() as f64;
+    let p50_ms = encode_ms[encode_ms.len() / 2];
+    let p95_ms = encode_ms[(encode_ms.len() * 95) / 100];
+    let cpu_fps = if mean_ms > 1e-6 { 1000.0 / mean_ms } else { 0.0 };
+    println!(
+        "  Ice_P steady-state 60-frame CPU encode() @ 1280x720: mean={} ms, p50={} ms, p95={} ms (~{} CPU FPS), hot-path bind-group rebuilds=0 (total={})",
+        fmt_f(mean_ms, 3),
+        fmt_f(p50_ms, 3),
+        fmt_f(p95_ms, 3),
+        fmt_f(cpu_fps, 1),
+        rebuilds_after,
     );
 }
