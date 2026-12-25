@@ -286,18 +286,22 @@ impl ClassPathCache {
         }
         if class_ref < 0 {
             if let Ok(slot_idx) = usize::try_from(-(i64::from(class_ref) + 1))
-                && slot_idx < self.imports.len()
+                && let Some(slot) = self.imports.get_mut(slot_idx)
             {
-                if self.imports[slot_idx].is_none() {
-                    self.imports[slot_idx] = Some(pkg.path_of(class_ref));
-                }
-                return match self.imports[slot_idx].as_ref().expect("just populated") {
+                let entry = slot.get_or_insert_with(|| pkg.path_of(class_ref));
+                return match entry {
                     Ok(s) => Ok(s.as_str()),
                     Err(e) => Err(e.clone()),
                 };
             }
-            pkg.path_of(class_ref)?;
-            unreachable!("out-of-range negative class reference must fail in path_of");
+            let entry = self
+                .exports
+                .entry(class_ref)
+                .or_insert_with(|| pkg.path_of(class_ref));
+            return match entry {
+                Ok(s) => Ok(s.as_str()),
+                Err(e) => Err(e.clone()),
+            };
         }
         let entry = self
             .exports
@@ -763,10 +767,7 @@ where
             slots[idx] = Some(value);
         }
     }
-    slots
-        .into_iter()
-        .map(|slot| slot.expect("every parallel_map item was processed"))
-        .collect()
+    slots.into_iter().flatten().collect()
 }
 
 /// Decodes static mesh exports `(package, export_index)` in parallel using bounded `std::thread::scope` workers
@@ -815,10 +816,7 @@ fn decode_meshes_parallel(jobs: &[(Arc<Package>, i32)]) -> Vec<Result<MeshAsset,
     for (orig_idx, result) in ordered_results {
         slots[orig_idx] = Some(result);
     }
-    slots
-        .into_iter()
-        .map(|slot| slot.expect("every mesh job was decoded"))
-        .collect()
+    slots.into_iter().flatten().collect()
 }
 
 /// Why a scene could not be loaded at all. A part that cannot be read is not an error: it is a [`Gap`] or an

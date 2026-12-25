@@ -748,10 +748,7 @@ where
             slots[orig_idx] = Some(result);
         }
     }
-    slots
-        .into_iter()
-        .map(|slot| slot.expect("every texture job was decoded"))
-        .collect()
+    slots.into_iter().flatten().collect()
 }
 
 /// Decodes a batch of texture exports `(package, export_index)` in parallel using bounded `std::thread::scope`
@@ -987,7 +984,10 @@ fn read_mips_for_gpu(
             )?;
             let expected = format.expected_bytes(record.width, record.height)?;
             check(payload.len() == expected, AssetError::DxtSize)?;
-            let decoded_rgba_len = record.width as usize * record.height as usize * 4;
+            let decoded_rgba_len = (record.width as usize)
+                .checked_mul(record.height as usize)
+                .and_then(|px| px.checked_mul(4))
+                .ok_or(AssetError::DecodedLimit)?;
             check(
                 decoded_rgba_len <= 512 * MIB && total_decoded <= 512 * MIB - decoded_rgba_len,
                 AssetError::DecodedLimit,
@@ -1028,7 +1028,7 @@ fn read_mips_for_gpu(
             let rgba = match parsed.format {
                 PixelFormat::G8 => grayscale(&payload, record.width, record.height)?,
                 PixelFormat::A8R8G8B8 => argb(payload.into_owned(), record.width, record.height)?,
-                PixelFormat::Dxt1 | PixelFormat::Dxt5 => unreachable!(),
+                PixelFormat::Dxt1 | PixelFormat::Dxt5 => return Err(AssetError::UnsupportedFormat),
             };
             check(
                 rgba.len() <= 512 * MIB && total_decoded <= 512 * MIB - rgba.len(),
