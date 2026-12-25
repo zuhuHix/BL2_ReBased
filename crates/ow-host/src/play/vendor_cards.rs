@@ -99,6 +99,9 @@ pub(super) fn build_vendor_weapon_card_detail(
     // (confirmed visually in `05_real_vendor_weapons_buy.png`: Pistol equipped vs Sniper/SMG/AR vendor cards).
     let cmp = equipped_compare;
     let dmg_cmp = cmp.map_or(VendorCompareArrow::None, |eq| {
+        if !ws.damage.is_finite() || !eq.stats.damage.is_finite() {
+            return VendorCompareArrow::None;
+        }
         let cand_total = dmg * f64::from(pellets.unwrap_or(1));
         let eq_pellets = eq
             .stats
@@ -113,19 +116,32 @@ pub(super) fn build_vendor_weapon_card_detail(
             .card_accuracy
             .filter(|v| v.is_finite())
             .map(f64::from)
-            .unwrap_or_else(|| (100.0 - eq.stats.spread_degrees.max(0.0) * 10.0).clamp(0.0, 100.0));
+            .unwrap_or_else(|| {
+                if !eq.stats.spread_degrees.is_finite() || eq.stats.spread_degrees <= 0.0 {
+                    100.0
+                } else {
+                    (100.0 - eq.stats.spread_degrees * 10.0).clamp(0.0, 100.0)
+                }
+            });
         vendor_compare_f64(acc, eq_acc, true)
     });
     let fr_cmp = cmp.map_or(VendorCompareArrow::None, |eq| {
-        let eq_fr = if eq.stats.fire_interval.is_finite() && eq.stats.fire_interval > 1e-4 {
-            1.0 / eq.stats.fire_interval
-        } else {
-            0.0
-        };
+        if !ws.fire_interval.is_finite()
+            || ws.fire_interval <= 1e-4
+            || !eq.stats.fire_interval.is_finite()
+            || eq.stats.fire_interval <= 1e-4
+        {
+            return VendorCompareArrow::None;
+        }
+        let eq_fr = 1.0 / eq.stats.fire_interval;
         vendor_compare_f64(fire_rate, eq_fr, true)
     });
     let rel_cmp = cmp.map_or(VendorCompareArrow::None, |eq| {
-        let eq_rel = eq.stats.reload_time.unwrap_or(crate::weapon::DEFAULT_RELOAD_TIME);
+        let eq_rel = eq
+            .stats
+            .reload_time
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(crate::weapon::DEFAULT_RELOAD_TIME);
         vendor_compare_f64(reload, eq_rel, false)
     });
     let mag_cmp = cmp.map_or(VendorCompareArrow::None, |eq| {
@@ -212,7 +228,8 @@ pub(super) fn build_vendor_gear_card_detail(
         .stats
         .iter()
         .map(|st| {
-            let icon = crate::inventory::gear_stat_icon(&st.key);
+            let norm_key = st.key.trim().to_ascii_lowercase();
+            let icon = crate::inventory::gear_stat_icon(&norm_key);
             let arrow = cmp_gear
                 .and_then(|eq| {
                     eq.stats
@@ -577,4 +594,141 @@ pub(super) fn encode_vendor_3d_thumbs(
 /// so opening `K` / `Skills` immediately lets the player unlock Phaselock and invest points across
 /// `Motion`, `Harmony`, and `Cataclysm` (**UNVERIFIED** host preview default; lane A6).
 pub const HOST_PREVIEW_MIN_SKILL_POINTS: u32 = 6;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::inventory::{GearItem, GearSlotKind, GearStatRow};
+    use crate::loadout::GestaltParts;
+
+    fn make_weapon(
+        name: &str,
+        family: WeaponFamily,
+        damage: f64,
+        fire_interval: f64,
+        reload_time: f64,
+        clip_size: i32,
+        spread: f64,
+    ) -> LoadoutSlot {
+        let mut stats = WeaponStats::new(damage, fire_interval, None, Some(10000.0));
+        stats.reload_time = Some(reload_time);
+        stats.clip_size = Some(clip_size);
+        stats.spread_degrees = spread;
+        LoadoutSlot::new(
+            name.to_string(),
+            "Dahl".to_string(),
+            family,
+            "Common".to_string(),
+            3,
+            stats,
+            GestaltParts::default(),
+        )
+    }
+
+    #[test]
+    fn vendor_weapon_card_handles_non_finite_equipped_stats_without_false_arrows() {
+        let cand = make_weapon("Repeater", WeaponFamily::Pistol, 20.0, 0.25, 1.8, 12, 2.0);
+        let mut broken_eq = make_weapon("Broken", WeaponFamily::Pistol, f64::NAN, 0.0, f64::NAN, 12, f64::NAN);
+        broken_eq.stats.damage = f64::NAN;
+        broken_eq.stats.fire_interval = 0.0;
+        broken_eq.stats.reload_time = Some(f64::NAN);
+        broken_eq.stats.spread_degrees = f64::NAN;
+
+        let detail = build_vendor_weapon_card_detail(&cand, Some(&broken_eq), false);
+        let by_label = |lbl: &str| {
+            detail
+                .stats
+                .iter()
+                .find(|s| s.label == lbl)
+                .map(|s| s.compare)
+                .unwrap_or(VendorCompareArrow::None)
+        };
+        assert_eq!(by_label("Damage"), VendorCompareArrow::None);
+        assert_eq!(by_label("Fire Rate"), VendorCompareArrow::None);
+        // NaN reload falls back to DEFAULT_RELOAD_TIME, still finite and valid.
+        assert_ne!(by_label("Reload Speed"), VendorCompareArrow::None);
+        assert_eq!(by_label("Magazine Size"), VendorCompareArrow::Equal);
+    }
+
+    #[test]
+    fn vendor_gear_card_normalizes_stat_key_case_for_icons_and_lower_is_better_arrows() {
+        let eq_shield = GearItem::new(
+            1,
+            GearSlotKind::Shield,
+            "Basic Shield".to_string(),
+            "Pangolin".to_string(),
+            "Common".to_string(),
+            2,
+            50,
+            vec![
+                GearStatRow::new("Capacity", "Capacity", 60.0, "60", 0, Some(true)),
+                GearStatRow::new("RechargeRate", "Recharge Rate", 12.0, "12", 0, Some(true)),
+                GearStatRow::new("RechargeDelay", "Recharge Delay", 3.5, "3.5", 1, Some(false)),
+            ],
+            None,
+        );
+        let cand_shield = GearItem::new(
+            2,
+            GearSlotKind::Shield,
+            "Quick Shield".to_string(),
+            "Tediore".to_string(),
+            "Uncommon".to_string(),
+            3,
+            90,
+            vec![
+                GearStatRow::new("Capacity", "Capacity", 80.0, "80", 0, Some(true)),
+                GearStatRow::new("RechargeRate", "Recharge Rate", 10.0, "10", 0, Some(true)),
+                GearStatRow::new("RechargeDelay", "Recharge Delay", 2.1, "2.1", 1, Some(false)),
+            ],
+            None,
+        );
+
+        let detail = build_vendor_gear_card_detail(&cand_shield, Some(&eq_shield), false);
+        assert_eq!(detail.stats.len(), 3);
+        assert_eq!(detail.stats[0].icon, "shieldCapacity");
+        assert_eq!(detail.stats[0].compare, VendorCompareArrow::Better);
+        assert_eq!(detail.stats[1].icon, "shieldRechargeRate");
+        assert_eq!(detail.stats[1].compare, VendorCompareArrow::Worse);
+        assert_eq!(detail.stats[2].icon, "shieldRechargeDelay");
+        // Lower recharge delay (2.1 < 3.5) is Better.
+        assert_eq!(detail.stats[2].compare, VendorCompareArrow::Better);
+    }
+
+    #[test]
+    fn vendor_grenade_card_lower_fuse_time_is_better() {
+        let eq_gren = GearItem::new(
+            10,
+            GearSlotKind::GrenadeMod,
+            "Lobbed Frag".to_string(),
+            "Vladof".to_string(),
+            "Common".to_string(),
+            3,
+            40,
+            vec![
+                GearStatRow::new("damage", "Grenade Damage", 120.0, "120", 0, Some(true)),
+                GearStatRow::new("fusetime", "Fuse Time", 2.2, "2.2", 1, Some(false)),
+            ],
+            None,
+        );
+        let cand_gren = GearItem::new(
+            11,
+            GearSlotKind::GrenadeMod,
+            "Bonus Package MIRV".to_string(),
+            "Torgue".to_string(),
+            "Rare".to_string(),
+            4,
+            180,
+            vec![
+                GearStatRow::new("damage", "Grenade Damage", 160.0, "160", 0, Some(true)),
+                GearStatRow::new("fusetime", "Fuse Time", 1.1, "1.1", 1, Some(false)),
+            ],
+            None,
+        );
+
+        let detail = build_vendor_gear_card_detail(&cand_gren, Some(&eq_gren), false);
+        assert_eq!(detail.stats[0].icon, "weaponDamage");
+        assert_eq!(detail.stats[0].compare, VendorCompareArrow::Better);
+        assert_eq!(detail.stats[1].compare, VendorCompareArrow::Better);
+    }
+}
 
