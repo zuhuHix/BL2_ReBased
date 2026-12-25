@@ -771,7 +771,9 @@ impl Gpu {
                 return Ok(FrameOutcome::Skipped);
             }
             wgpu::CurrentSurfaceTexture::Outdated => {
-                self.surface.configure(&self.device, &self.config);
+                if self.config.width > 0 && self.config.height > 0 {
+                    self.surface.configure(&self.device, &self.config);
+                }
                 return Ok(FrameOutcome::Skipped);
             }
             wgpu::CurrentSurfaceTexture::Lost => {
@@ -779,7 +781,9 @@ impl Gpu {
                     .instance
                     .create_surface(Arc::clone(&self.window))
                     .map_err(|e| GpuError::Surface(e.to_string()))?;
-                self.surface.configure(&self.device, &self.config);
+                if self.config.width > 0 && self.config.height > 0 {
+                    self.surface.configure(&self.device, &self.config);
+                }
                 return Ok(FrameOutcome::Skipped);
             }
             wgpu::CurrentSurfaceTexture::Validation => {
@@ -797,7 +801,7 @@ impl Gpu {
         self.queue.submit([encoder.finish()]);
         self.window.pre_present_notify();
         self.queue.present(frame);
-        if suboptimal {
+        if suboptimal && self.config.width > 0 && self.config.height > 0 {
             self.surface.configure(&self.device, &self.config);
         }
         self.check()?;

@@ -215,11 +215,14 @@ impl ParsedArgs {
     }
 }
 
-/// `WxH` with both parts positive whole numbers.
+/// Maximum physical window width or height accepted by `--size WxH` (**UNVERIFIED** host sanity cap).
+pub const MAX_WINDOW_DIMENSION_PX: u32 = 16_384;
+
+/// `WxH` with both parts positive whole numbers within [`MAX_WINDOW_DIMENSION_PX`].
 fn parse_size(text: &str) -> Option<(u32, u32)> {
     let (w, h) = text.split_once(['x', 'X'])?;
     let (w, h) = (w.parse::<u32>().ok()?, h.parse::<u32>().ok()?);
-    (w > 0 && h > 0).then_some((w, h))
+    (w > 0 && h > 0 && w <= MAX_WINDOW_DIMENSION_PX && h <= MAX_WINDOW_DIMENSION_PX).then_some((w, h))
 }
 
 fn parse_camera_deg(text: &str) -> Result<[f32; 6], String> {
@@ -357,6 +360,9 @@ pub fn parse_full(args: &[OsString]) -> Result<ParsedArgs, String> {
             }
             "--map" => {
                 let name = it.next().and_then(|n| n.to_str()).ok_or("--map needs a package name")?;
+                if name.trim().is_empty() {
+                    return Err("--map needs a non-empty package name".into());
+                }
                 if map.replace(name.to_string()).is_some() {
                     return Err("--map given twice".into());
                 }
