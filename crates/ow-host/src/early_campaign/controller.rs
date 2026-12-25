@@ -77,6 +77,27 @@ impl EarlyCampaignController {
                 })
                 .collect();
             LevelTravelPortalSet::new(normalized)
+        } else if mode == MapMode::Chapter2SouthernShelf {
+            let normalized: Vec<LevelTravelPortal> = portals
+                .portals()
+                .iter()
+                .cloned()
+                .map(|mut p| {
+                    if p.destination_map.eq_ignore_ascii_case("Ice_P") {
+                        let already_flynt_gated = p.locked_by_story_flag.as_deref().is_some_and(|f| {
+                            f.eq_ignore_ascii_case(FLAG_CAPTAIN_FLYNT_DEFEATED)
+                                || f.eq_ignore_ascii_case(FLAG_CAPTAIN_FLYNT_DEFEATED_ALIAS)
+                                || f.eq_ignore_ascii_case(FLAG_SOUTHERN_SHELF_EXIT_UNLOCKED)
+                        });
+                        if !already_flynt_gated {
+                            p.locked_by_story_flag = Some(FLAG_CAPTAIN_FLYNT_DEFEATED.to_string());
+                            p.locked_hint = Some("Defeat Captain Flynt".to_string());
+                        }
+                    }
+                    p
+                })
+                .collect();
+            LevelTravelPortalSet::new(normalized)
         } else if mode == MapMode::Chapter3ThreeHornsDivide {
             let normalized: Vec<LevelTravelPortal> = portals
                 .portals()
@@ -172,6 +193,47 @@ impl EarlyCampaignController {
         let eye_returned = save.has_story_flag(FLAG_CLAPTRAP_EYE_RETURNED)
             || save.has_story_flag(FLAG_GLACIAL_EXIT_UNLOCKED)
             || save.mission_status(MISSION_BLINDSIDED) == MissionSaveStatus::Completed;
+        // Prevent save/reload deadlock if the player saved right after returning Claptrap's eye
+        // before the 5.5 s barge gate hack finished (`UNVERIFIED` host reload consistency).
+        if mode == MapMode::Chapter1Glacial && eye_returned {
+            save.mark_story_flag(FLAG_CLAPTRAP_EYE_RETURNED);
+            save.mark_story_flag(FLAG_GLACIAL_EXIT_UNLOCKED);
+        }
+        // Prevent skipped Sanctuary arrival triggers from re-firing after free-roam unlock
+        // (`UNVERIFIED` host reload consistency).
+        if mode == MapMode::SanctuaryHub
+            && save.has_story_flag("sanctuary_arrival_free_roam_ready")
+        {
+            for flag in [
+                "sanctuary_arrival_trigger_12",
+                "sanctuary_arrival_davis_moonshots",
+                "sanctuary_arrival_open_gate",
+                "sanctuary_arrival_welcome",
+                "sanctuary_arrival_jack_broadcast",
+                "sanctuary_arrival_over_here",
+                "sanctuary_arrival_hq_entered",
+                "sanctuary_arrival_scooter_doors_open",
+                FLAG_SANCTUARY_ARRIVAL_VO_PLAYED,
+            ] {
+                save.mark_story_flag(flag);
+            }
+        }
+        let mut emitted_one_shot_vo_events: DetSet<&'static str> = DetSet::new();
+        if save.has_story_flag(FLAG_HUD_BOOTED) {
+            emitted_one_shot_vo_events.insert(VO_EP1_INTRO_DIG);
+        }
+        if save.has_story_flag("ep2_arrival_vo_played") {
+            emitted_one_shot_vo_events.insert(VO_EP2_LIARS_BERG_ARRIVAL);
+        }
+        if save.has_story_flag("ep3_arrival_vo_played") {
+            emitted_one_shot_vo_events.insert(VO_EP3_ARRIVAL_SCOOTER);
+        }
+        if save.has_story_flag("ep3_reiss_distress_vo_played") {
+            emitted_one_shot_vo_events.insert(VO_EP3_REISS_DISTRESS);
+        }
+        if save.has_story_flag(FLAG_SANCTUARY_ARRIVAL_VO_PLAYED) {
+            emitted_one_shot_vo_events.insert(VO_SANCTUARY_FIRST_ARRIVAL);
+        }
         let claptrap_blinded = match mode {
             MapMode::Chapter1Glacial => eye_rip_done,
             MapMode::Chapter2SouthernShelf => !save.has_story_flag(FLAG_HAMMERLOCK_MET),
@@ -280,7 +342,7 @@ impl EarlyCampaignController {
             pending_grant_starter_pistol: false,
             claptrap_greeted_player: false,
             claptrap_opened_front_door: false,
-            emitted_one_shot_vo_events: DetSet::new(),
+            emitted_one_shot_vo_events,
             prev_boss_progress: 0.0,
             active_boss_intro_key: None,
             boss_flavortext_sfx_emitted: false,
@@ -2327,6 +2389,15 @@ impl EarlyCampaignController {
                         doors.unlock_by_tag(tag);
                         let _ = doors.set_open_by_tag(tag, true);
                     }
+                } else if (self.save.has_story_flag(FLAG_GOT_FIRST_GUN)
+                    || self.save.has_story_flag(FLAG_FIRST_GUN_LOOTED))
+                    && !self.save.is_boss_defeated(BOSS_ID_KNUCKLE_DRAGGER)
+                {
+                    // Resume Blind Claptrap's shelter exit route and activate Knuckle Dragger's
+                    // wave when reloading a save taken right after looting the pistol cabinet
+                    // (`UNVERIFIED` host reload deadlock prevention).
+                    self.activate_encounter_actors("knuckle_dragger_wave");
+                    self.start_blind_claptrap_exit_route(doors);
                 }
                 if self.save.has_story_flag(FLAG_GLACIAL_EXIT_UNLOCKED)
                     || self.save.has_story_flag(FLAG_CLAPTRAP_EYE_RETURNED)
@@ -2368,6 +2439,7 @@ impl EarlyCampaignController {
                 if self.save.mission_status(MISSION_CLEANING_UP_THE_BERG)
                     == MissionSaveStatus::Active
                     && !self.has_completed_objective(MISSION_CLEANING_UP_THE_BERG, "clear_liars_berg")
+                    && self.save.mark_story_flag("ep2_arrival_vo_played")
                 {
                     self.queue_dialog_with_event(
                         "Sir Hammerlock",
@@ -2389,6 +2461,10 @@ impl EarlyCampaignController {
                     let _ = doors.set_open_by_tag(DOOR_TAG_SANCTUARY_OUTER_GATE, true);
                 }
                 if self.save.mission_status(MISSION_ROAD_TO_SANCTUARY) == MissionSaveStatus::Active
+                    && !self.save.has_story_flag(FLAG_CATCH_A_RIDE_ACTIVATED)
+                    && !self.save.has_story_flag(FLAG_REISS_BANDITS_DEFEATED)
+                    && !self.has_chapter3_power_core_collected()
+                    && self.save.mark_story_flag("ep3_arrival_vo_played")
                 {
                     self.queue_dialog_with_event(
                         "Scooter",
@@ -2413,7 +2489,22 @@ impl EarlyCampaignController {
                 {
                     self.save.complete_mission(MISSION_ROAD_TO_SANCTUARY);
                 }
-                if self.save.mark_story_flag(FLAG_SANCTUARY_ARRIVAL_VO_PLAYED) {
+                let free_roam_ready = self.save.has_story_flag("sanctuary_arrival_free_roam_ready");
+                if free_roam_ready || self.save.has_story_flag("sanctuary_arrival_open_gate") {
+                    for tag in ["sanctuary_gate", "SanctuaryGate"] {
+                        doors.unlock_by_tag(tag);
+                        let _ = doors.set_open_by_tag(tag, true);
+                    }
+                }
+                if free_roam_ready
+                    || self.save.has_story_flag("sanctuary_arrival_scooter_doors_open")
+                {
+                    for tag in ["InterpActor_42", "InterpActor_43", "scooter_garage"] {
+                        doors.unlock_by_tag(tag);
+                        let _ = doors.set_open_by_tag(tag, true);
+                    }
+                }
+                if !free_roam_ready && self.save.mark_story_flag(FLAG_SANCTUARY_ARRIVAL_VO_PLAYED) {
                     self.queue_dialog_with_event(
                         "Angel",
                         "Echo-Angel",
@@ -2842,6 +2933,7 @@ impl EarlyCampaignController {
         // ambush camp before the bandits are defeated (`UNVERIFIED` host trigger range).
         if self.mode == MapMode::Chapter3ThreeHornsDivide
             && !self.save.has_story_flag(FLAG_REISS_BANDITS_DEFEATED)
+            && !self.save.has_story_flag("ep3_reiss_distress_vo_played")
             && !self.emitted_one_shot_vo_events.contains(VO_EP3_REISS_DISTRESS)
         {
             let distress_r_sq =
@@ -2852,7 +2944,7 @@ impl EarlyCampaignController {
                     && (a.id == "corporal_reiss" || a.encounter_tag == Some("reiss_bandit_wave"))
                     && dist_sq_f64(player_pos_uu, a.feet_pos_uu).is_some_and(|d2| d2 <= distress_r_sq)
             });
-            if near_reiss {
+            if near_reiss && self.save.mark_story_flag("ep3_reiss_distress_vo_played") {
                 self.queue_dialog_with_event(
                     "Corporal Reiss",
                     "Echo-Generic",
