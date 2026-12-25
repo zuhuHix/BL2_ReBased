@@ -670,6 +670,12 @@ pub struct FastTravelStationsState {
     /// Normalized canonical identifiers of Fast Travel stations already discovered on this map
     /// (ensures proximity auto-discovery fires once per station; `UNVERIFIED`; lane WD-9).
     discovered_station_keys: DetSet<String>,
+    /// Normalized (ASCII-lowercased) actor paths of hidden Fast Travel stations (`bHidden = True`
+    /// or `InteractiveObjectDefinition` containing `FastTravelMachine_Hidden`, e.g.
+    /// `Glacial_P.upk` `FastTravelStation_2`). Kept in [`Self::stations`] for arrival/respawn
+    /// exit-point resolution, but excluded from rendering, collision, holograms, aim, beacons,
+    /// interactive primary queries, and proximity discovery.
+    hidden_station_paths: DetSet<String>,
     /// Deployed `"FastTravel_Open_idle"` (or bind-pose fallback) LOD 0 `Skel_FastTravel` mesh.
     mesh: Option<MeshData>,
     /// Closed `"FastTravel_Closed_idle"` (or bind-pose fallback) LOD 0 `Skel_FastTravel` mesh
@@ -716,6 +722,7 @@ impl FastTravelStationsState {
             station_tags: DetMap::new(),
             station_display_names: DetMap::new(),
             discovered_station_keys: DetSet::new(),
+            hidden_station_paths: DetSet::new(),
             mesh: None,
             checkpoint_mesh: None,
             anchors: StationVisualAnchors::default(),
@@ -778,6 +785,7 @@ impl FastTravelStationsState {
             station_tags: DetMap::new(),
             station_display_names: DetMap::new(),
             discovered_station_keys: DetSet::new(),
+            hidden_station_paths: DetSet::new(),
             mesh: None,
             checkpoint_mesh: None,
             anchors: StationVisualAnchors::default(),
@@ -799,6 +807,32 @@ impl FastTravelStationsState {
         let clean = trimmed.trim();
         self.map_name = (!clean.is_empty()).then(|| clean.to_string());
         self
+    }
+
+    /// Marks a placed station actor path as hidden (`bHidden = True` /
+    /// `FastTravelMachine_Hidden`), excluding it from rendering, collision, holograms, aim,
+    /// beacons, interactive primary queries, and proximity discovery while retaining its
+    /// `exit_points` for arrival and respawn resolution.
+    pub fn mark_station_hidden(&mut self, actor_path: impl Into<String>) {
+        let raw = actor_path.into();
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            self.hidden_station_paths
+                .insert(trimmed.to_ascii_lowercase());
+        }
+    }
+
+    /// Builder helper marking `actor_path` as hidden.
+    pub fn with_hidden_station(mut self, actor_path: impl Into<String>) -> Self {
+        self.mark_station_hidden(actor_path);
+        self
+    }
+
+    /// Returns `true` when `station` is a hidden arrival/respawn anchor (`bHidden = True` or
+    /// `InteractiveObjectDefinition` containing `FastTravelMachine_Hidden`).
+    pub fn is_station_hidden(&self, station: &PlacedTravelStation) -> bool {
+        self.hidden_station_paths
+            .contains(&station.path.trim().to_ascii_lowercase())
     }
 
     /// Attaches placed `LevelTravelStation` arrival entries in deterministic order without altering
@@ -1078,6 +1112,7 @@ impl FastTravelStationsState {
         let mut player_starts = Vec::new();
         let mut station_tags: DetMap<String, Vec<String>> = DetMap::new();
         let mut station_display_names: DetMap<String, String> = DetMap::new();
+        let mut hidden_station_paths: DetSet<String> = DetSet::new();
         for level in &scene.levels {
             let pkg = defs.packages().get(level.package);
             let mut scanned = scan_level_stations(
@@ -1089,6 +1124,7 @@ impl FastTravelStationsState {
             stations.append(&mut scanned.stations);
             level_travel_arrivals.append(&mut scanned.level_travel_arrivals);
             player_starts.append(&mut scanned.player_starts);
+            hidden_station_paths.extend(scanned.hidden_station_paths);
             for (path, tags) in scanned.station_tags {
                 let entry = station_tags.entry(path).or_default();
                 for tag in tags {
@@ -1133,10 +1169,16 @@ impl FastTravelStationsState {
             .sort_by(|a, b| a.level.cmp(&b.level).then_with(|| a.path.cmp(&b.path)));
         player_starts.sort_by(|a, b| a.level.cmp(&b.level).then_with(|| a.path.cmp(&b.path)));
 
-        // 6. Generate clean alpha-blended procedural RGBA textures for Fast Travel visual elements
-        //    (projector lenses, top beam cone, green console pad, and per-station floating cyan map banner).
+        // 6. Generate clean alpha-blended procedural RGBA textures for visible Fast Travel visual
+        //    elements (projector lenses, top beam cone, green console pad, and per-station
+        //    floating cyan map banner).
+        let visible_stations: Vec<PlacedTravelStation> = stations
+            .iter()
+            .filter(|s| !hidden_station_paths.contains(&s.path.trim().to_ascii_lowercase()))
+            .cloned()
+            .collect();
         populate_procedural_hologram_textures_with_names(
-            &stations,
+            &visible_stations,
             &station_display_names,
             &mut textures,
         );
@@ -1151,6 +1193,7 @@ impl FastTravelStationsState {
             station_tags,
             station_display_names,
             discovered_station_keys: DetSet::new(),
+            hidden_station_paths,
             mesh: open_mesh,
             checkpoint_mesh: closed_mesh,
             anchors,
@@ -1188,12 +1231,13 @@ impl FastTravelStationsState {
         &self.player_starts
     }
 
-    /// The map's primary interactive `WillowGame.FastTravelStation` (in `Sanctuary_P`:
-    /// `TheWorld.PersistentLevel.FastTravelStation_0`).
+    /// The map's primary visible interactive `WillowGame.FastTravelStation` (in `Sanctuary_P`:
+    /// `TheWorld.PersistentLevel.FastTravelStation_0`; in `Glacial_P`: `FastTravelStation_0`
+    /// `GlacialIgloo`, skipping hidden `FastTravelStation_2`).
     pub fn primary_fast_travel(&self) -> Option<&PlacedTravelStation> {
         self.stations
             .iter()
-            .find(|s| s.kind == TravelStationKind::FastTravel)
+            .find(|s| s.kind == TravelStationKind::FastTravel && !self.is_station_hidden(s))
     }
 
     /// Decoded deployed-open (or bind-pose fallback) `Skel_FastTravel` [`MeshData`], if present.
@@ -1264,6 +1308,11 @@ impl FastTravelStationsState {
         {
             return Some(pose);
         }
+        if self.is_glacial_context()
+            && let Some(pose) = self.glacial_preferred_arrival_pose()
+        {
+            return Some(pose);
+        }
         self.primary_initial_spawn_exit_point()
     }
 
@@ -1273,10 +1322,17 @@ impl FastTravelStationsState {
     /// `Southern_Shelf`, ignoring `.upk` and ASCII case), prefers `WaterfrontToGlacial` /
     /// `LevelTravelStation_0` (the dock arrival point from Windshear Waste) across placed
     /// `LevelTravelStation` arrivals and stations before falling back to the map's primary exit
-    /// point. On all other maps, delegates directly to the primary exit logic.
+    /// point. When `map_name` is `Glacial_P`, prefers the Windshear Waste opening arrival station
+    /// (`GD_FastTravelStations.Zone1.Glacial` / `FastTravelStation_2`) over `GlacialIgloo`
+    /// (`FastTravelStation_0`). On all other maps, delegates directly to the primary exit logic.
     pub fn initial_arrival_exit_point(&self, map_name: &str) -> Option<([f32; 3], f32)> {
         if is_southern_shelf_map_name(map_name)
             && let Some(pose) = self.southern_shelf_preferred_arrival_pose()
+        {
+            return Some(pose);
+        }
+        if is_glacial_map_name(map_name)
+            && let Some(pose) = self.glacial_preferred_arrival_pose()
         {
             return Some(pose);
         }
@@ -1379,6 +1435,67 @@ impl FastTravelStationsState {
             .map(|m| (m.location, m.yaw_deg))
     }
 
+    fn is_glacial_context(&self) -> bool {
+        if self
+            .map_name
+            .as_deref()
+            .is_some_and(is_glacial_map_name)
+        {
+            return true;
+        }
+        if self
+            .level_travel_arrivals
+            .iter()
+            .chain(self.stations.iter())
+            .any(|s| is_glacial_level_name(&s.level))
+        {
+            return true;
+        }
+        self.stations.iter().any(|s| {
+            s.travel_definition
+                .as_deref()
+                .is_some_and(|def| token_leaf_matches(def, "Glacial"))
+        })
+    }
+
+    fn glacial_preferred_arrival_pose(&self) -> Option<([f32; 3], f32)> {
+        let first_finite = |st: &PlacedTravelStation| -> Option<([f32; 3], f32)> {
+            let exit = st.exit_points.iter().find(|e| is_finite_exit_point(e))?;
+            Some((exit.location, exit.yaw_deg))
+        };
+
+        // 1. Prefer the exact `GD_FastTravelStations.Zone1.Glacial` opening snowfield arrival
+        //    station over `GlacialIgloo` (`FastTravelStation_0`, 18,500 uu away).
+        if let Some(pose) = self
+            .stations
+            .iter()
+            .filter(|s| {
+                s.travel_definition
+                    .as_deref()
+                    .is_some_and(|def| token_leaf_matches(def, "Glacial"))
+            })
+            .find_map(first_finite)
+        {
+            return Some(pose);
+        }
+
+        // 2. Fallback to `FastTravelStation_2` by actor path leaf.
+        if let Some(pose) = self
+            .stations
+            .iter()
+            .filter(|s| token_leaf_matches(&s.path, "FastTravelStation_2"))
+            .find_map(first_finite)
+        {
+            return Some(pose);
+        }
+
+        // 3. Fallback to any hidden send-only FastTravel arrival anchor with finite exit points.
+        self.stations
+            .iter()
+            .filter(|s| s.kind.is_fast_travel() && self.is_station_hidden(s))
+            .find_map(first_finite)
+    }
+
     /// Returns the next respawn `(location, yaw_deg)` round-robin across `FastTravelStation_0`'s
     /// extracted `ExitPoints`, advancing from exit `1` on the first respawn after initial load
     /// (`SLICE_WORLD_PLACEMENT.md` §1e; `UNVERIFIED` as general load-counter rule).
@@ -1430,7 +1547,7 @@ impl FastTravelStationsState {
         let mut best_cone: Option<(f64, usize)> = None;
 
         for (idx, station) in self.stations.iter().enumerate() {
-            if !station.kind.is_fast_travel() {
+            if !station.kind.is_fast_travel() || self.is_station_hidden(station) {
                 continue;
             }
             if !station.world_aabb.min.iter().all(|v| v.is_finite())
@@ -1511,7 +1628,7 @@ impl FastTravelStationsState {
     /// **Status:** Procedural holographic visuals and 3-stop paint compositing are **UNVERIFIED**
     /// host visual approximations.
     pub fn append_to_draw_plan(&self, plan: &mut DrawPlan) {
-        if self.stations.is_empty() {
+        if !self.stations.iter().any(|s| !self.is_station_hidden(s)) {
             return;
         }
 
@@ -1526,10 +1643,9 @@ impl FastTravelStationsState {
                 Some(id)
             });
 
-        let has_checkpoints = self
-            .stations
-            .iter()
-            .any(|s| s.kind == TravelStationKind::ResurrectCheckpoint);
+        let has_checkpoints = self.stations.iter().any(|s| {
+            s.kind == TravelStationKind::ResurrectCheckpoint && !self.is_station_hidden(s)
+        });
 
         let closed_mesh_id = if has_checkpoints {
             if let Some(cm) = self
@@ -1602,6 +1718,9 @@ impl FastTravelStationsState {
             };
 
             for station in &self.stations {
+                if self.is_station_hidden(station) {
+                    continue;
+                }
                 let (mesh_id, mesh_ref, mat_id) = match station.kind {
                     TravelStationKind::FastTravel => (open_mesh_id, self.mesh.as_ref(), ft_slot_id),
                     TravelStationKind::ResurrectCheckpoint => (
@@ -1652,7 +1771,7 @@ impl FastTravelStationsState {
         let fast_travel_stations: Vec<&PlacedTravelStation> = self
             .stations
             .iter()
-            .filter(|s| s.kind.is_fast_travel())
+            .filter(|s| s.kind.is_fast_travel() && !self.is_station_hidden(s))
             .collect();
         if fast_travel_stations.is_empty() {
             return;
@@ -1816,6 +1935,9 @@ impl FastTravelStationsState {
 
         let mut hints = Vec::with_capacity(self.stations.len());
         for station in &self.stations {
+            if self.is_station_hidden(station) {
+                continue;
+            }
             let is_ft = station.kind.is_fast_travel();
             let canonical_id = self.canonical_station_discovery_id(station);
             let disc_key = normalize_arrival_tag(&canonical_id);
@@ -1902,7 +2024,7 @@ impl FastTravelStationsState {
         let t = if time_sec.is_finite() { f64::from(time_sec) } else { 0.0_f64 };
         let mut markers = Vec::new();
         for station in &self.stations {
-            if !station.kind.is_fast_travel() {
+            if !station.kind.is_fast_travel() || self.is_station_hidden(station) {
                 continue;
             }
             let yaw_rad = station.yaw_deg().to_radians();
@@ -2013,6 +2135,9 @@ impl FastTravelStationsState {
         }
         let mut brushes = Vec::new();
         for station in &self.stations {
+            if self.is_station_hidden(station) {
+                continue;
+            }
             let mesh = match station.kind {
                 TravelStationKind::FastTravel => self.mesh.as_ref(),
                 TravelStationKind::ResurrectCheckpoint => {
@@ -2275,6 +2400,7 @@ impl FastTravelStationsState {
         let mut newly_discovered = Vec::new();
         for station in &self.stations {
             if !station.kind.is_fast_travel()
+                || self.is_station_hidden(station)
                 || !station.is_within_discovery_volume(player_pos, radius_uu)
             {
                 continue;
@@ -2309,6 +2435,7 @@ impl FastTravelStationsState {
         let mut newly_discovered = Vec::new();
         for station in &self.stations {
             if !station.kind.is_fast_travel()
+                || self.is_station_hidden(station)
                 || !station.is_within_discovery_volume(player_pos, radius_uu)
             {
                 continue;
@@ -2856,6 +2983,7 @@ struct ScannedLevelStations {
     player_starts: Vec<PlacedPlayerStart>,
     station_tags: DetMap<String, Vec<String>>,
     station_display_names: DetMap<String, String>,
+    hidden_station_paths: DetSet<String>,
 }
 
 fn scan_level_stations(
@@ -2870,6 +2998,7 @@ fn scan_level_stations(
     let mut player_starts = Vec::new();
     let mut station_tags: DetMap<String, Vec<String>> = DetMap::new();
     let mut station_display_names: DetMap<String, String> = DetMap::new();
+    let mut hidden_station_paths: DetSet<String> = DetSet::new();
     let mut exit_points_by_owner: DetMap<i32, Vec<(i32, StationExitPoint)>> = DetMap::new();
     let mut exit_points_by_index: DetMap<i32, StationExitPoint> = DetMap::new();
 
@@ -2981,6 +3110,17 @@ fn scan_level_stations(
             .flatten();
         let touch_radius = find_f32_prop(&entries, "StationTouchRadius");
         let touch_height = find_f32_prop(&entries, "StationTouchHeight");
+        let actor_hidden = find_bool_prop(&entries, "bHidden").unwrap_or(false);
+        let io_def_hidden = find_object_prop(&entries, "InteractiveObjectDefinition")
+            .filter(|r| *r != 0)
+            .and_then(|r| pkg.path_of(r).ok())
+            .or_else(|| {
+                find_text_prop(&entries, "InteractiveObjectDefinition").map(str::to_string)
+            })
+            .is_some_and(|p| p.to_ascii_lowercase().contains("fasttravelmachine_hidden"));
+        if !is_level_travel && (actor_hidden || io_def_hidden) {
+            hidden_station_paths.insert(path.trim().to_ascii_lowercase());
+        }
 
         // Record actor-level tags and optional display name for normalized arrival matching and
         // proximity discovery (`UNVERIFIED`; lane WD-9).
@@ -3077,6 +3217,7 @@ fn scan_level_stations(
         player_starts,
         station_tags,
         station_display_names,
+        hidden_station_paths,
     })
 }
 
@@ -6004,7 +6145,7 @@ pub fn discover_installed_travel_destinations_sorted_with_cache_dir(
 /// Gemini 4 Neon); `UNVERIFIED` host cache format).
 const FT_DEST_DISK_CACHE_MAGIC: &[u8; 8] = b"OWFTDS01";
 const FT_SCENE_DISK_CACHE_MAGIC: &[u8; 8] = b"OWFTST01";
-const FT_DISK_CACHE_VERSION: u32 = 1;
+const FT_DISK_CACHE_VERSION: u32 = 2;
 const FT_DISK_CACHE_HEADER_LEN: usize = 8 + 4 + 8;
 const FT_DEST_DISK_CACHE_MAX_BYTES: u64 = 16 * 1024 * 1024;
 const FT_SCENE_DISK_CACHE_MAX_BYTES: u64 = 64 * 1024 * 1024;
@@ -7012,6 +7153,13 @@ fn encode_ft_scene_disk_cache(
     body.write_opt_str(state.checkpoint_texture_key.as_deref())?;
     body.write_bool(state.has_distinct_checkpoint_material);
     body.write_u32(u32::try_from(state.respawn_exit_cursor).ok()?);
+    if state.hidden_station_paths.len() > FT_DISK_CACHE_MAX_STATIONS {
+        return None;
+    }
+    body.write_u32(u32::try_from(state.hidden_station_paths.len()).ok()?);
+    for hidden_path in &state.hidden_station_paths {
+        body.write_str(hidden_path)?;
+    }
 
     let total_len = FT_DISK_CACHE_HEADER_LEN.checked_add(body.buf.len())?;
     if total_len as u64 > FT_SCENE_DISK_CACHE_MAX_BYTES {
@@ -7183,6 +7331,14 @@ fn decode_ft_scene_disk_cache(
     let checkpoint_texture_key = r.read_opt_str()?;
     let has_distinct_checkpoint_material = r.read_bool()?;
     let respawn_exit_cursor = usize::try_from(r.read_u32()?).ok()?;
+    let hidden_count = usize::try_from(r.read_u32()?).ok()?;
+    if hidden_count > FT_DISK_CACHE_MAX_STATIONS {
+        return None;
+    }
+    let mut hidden_station_paths: DetSet<String> = DetSet::new();
+    for _ in 0..hidden_count {
+        hidden_station_paths.insert(r.read_str()?);
+    }
 
     if r.remaining() != 0 {
         return None;
@@ -7195,6 +7351,7 @@ fn decode_ft_scene_disk_cache(
         station_tags,
         station_display_names,
         discovered_station_keys: DetSet::new(),
+        hidden_station_paths,
         mesh,
         checkpoint_mesh,
         anchors,
@@ -10796,6 +10953,22 @@ fn is_southern_shelf_level_name(level_name: &str) -> bool {
         || lower.starts_with("southern_shelf_")
 }
 
+fn is_glacial_map_name(map_name: &str) -> bool {
+    let trimmed = map_name.trim();
+    let stem = strip_ascii_suffix_ignore_case(trimmed, ".upk").unwrap_or(trimmed);
+    matches!(
+        stem.to_ascii_lowercase().as_str(),
+        "glacial_p" | "glacial" | "windshear_waste" | "windshearwaste"
+    )
+}
+
+fn is_glacial_level_name(level_name: &str) -> bool {
+    let trimmed = level_name.trim();
+    let stem = strip_ascii_suffix_ignore_case(trimmed, ".upk").unwrap_or(trimmed);
+    let lower = stem.to_ascii_lowercase();
+    is_glacial_map_name(&lower) || lower.starts_with("glacial_")
+}
+
 fn station_mentions_token(station: &PlacedTravelStation, token: &str) -> bool {
     contains_ascii_ignore_case(&station.path, token)
         || station
@@ -11429,7 +11602,7 @@ impl FastTravelNetworkState {
     pub fn discover_from_placed_stations(&mut self, placed: &FastTravelStationsState) -> usize {
         let mut count = 0usize;
         for station in placed.stations() {
-            if !station.kind.is_fast_travel() {
+            if !station.kind.is_fast_travel() || placed.is_station_hidden(station) {
                 continue;
             }
             if let Some(def) = station.travel_definition.as_deref()
