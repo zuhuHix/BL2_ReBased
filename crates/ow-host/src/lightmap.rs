@@ -566,6 +566,20 @@ impl LightMap {
         }
     }
 
+    /// Returns [`Self::active_scales`] with every channel strictly sanitized to finite non-negative floats
+    /// (mapping NaN, Inf, or negative values to `0.0`).
+    pub fn sanitized_active_scales(&self) -> [[f32; 3]; ACTIVE_LIGHTMAP_CHANNELS] {
+        let raw = self.active_scales();
+        let clean = |v: [f32; 3]| {
+            [
+                if v[0].is_finite() && v[0] > 0.0 { v[0] } else { 0.0 },
+                if v[1].is_finite() && v[1] > 0.0 { v[1] } else { 0.0 },
+                if v[2].is_finite() && v[2] > 0.0 { v[2] } else { 0.0 },
+            ]
+        };
+        [clean(raw[0]), clean(raw[1])]
+    }
+
     /// Returns the two active BL2 directional lightmap texture keys (`LightMapTextures[0..2]`), or `None`
     /// for a per-vertex light map. Never reads empty slot 2.
     pub fn active_textures(&self) -> Option<[Option<&str>; ACTIVE_LIGHTMAP_CHANNELS]> {
@@ -1293,10 +1307,20 @@ fn read_component_body(
             scales,
             ..
         } => {
+            // In cooked UE3 packages (`SouthernShelf_P`, `Ice_Dynamic`), duplicated/sub-objected
+            // `StaticMeshComponent`s may carry a valid per-vertex `FLightMap1D` whose `Owner`
+            // points to a sibling `StaticMeshComponent` export in the same package rather than
+            // `export` itself. Still strictly refuse non-export, out-of-range, or non-component
+            // owners.
             if *owner != export {
-                return Err(format!(
-                    "a per-vertex light map owned by {owner}, not by the component"
-                ));
+                let valid_sibling = *owner > 0
+                    && class_of(pkg, *owner)
+                        .is_ok_and(|c| c.ends_with("StaticMeshComponent") || c.ends_with("MeshComponent"));
+                if !valid_sibling {
+                    return Err(format!(
+                        "a per-vertex light map owned by {owner}, not by a valid component"
+                    ));
+                }
             }
             Some(LightMap::Vertex {
                 samples: samples.clone(),
@@ -1365,7 +1389,11 @@ fn read_component_body(
                 tex_cache,
                 &mut outcome.discovered_textures,
             )?,
-            _ => return Err("a shadow map with no texture".into()),
+            // Cooked `ShadowMap2D` exports with omitted or null (`0`) `Texture` occur in streaming
+            // sublevels (e.g. `SouthernShelf_Px`); skip the empty shadow map without discarding
+            // the component's valid baked lightmap.
+            Some(PropValue::Object(0)) | None => continue,
+            _ => return Err("a shadow map with an invalid texture reference".into()),
         };
         shadow = Some(ShadowMap {
             texture,
