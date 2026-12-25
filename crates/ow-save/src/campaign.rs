@@ -79,7 +79,7 @@ pub const FLAG_SANCTUARY_POWER_CORE_INSTALLED: &str = "story_sanctuary_power_cor
 pub const FLAG_ICE_SANCTUARY_GATE_UNLOCKED: &str = "ice_sanctuary_gate_unlocked";
 
 fn strip_upk_extension_ascii(s: &str) -> &str {
-    if s.len() >= 4 && s[s.len() - 4..].eq_ignore_ascii_case(".upk") {
+    if s.len() >= 4 && s.as_bytes()[s.len() - 4..].eq_ignore_ascii_case(b".upk") {
         &s[..s.len() - 4]
     } else {
         s
@@ -1862,5 +1862,16 @@ mod tests {
         assert_eq!(decoded.unlocked_fast_travel_stations, vec!["Station_LiarsBerg"]);
         assert!(decoded.has_story_flag(FLAG_CATCH_A_RIDE_ACTIVATED));
         assert!(decoded.has_story_flag(FLAG_POWER_CORE_COLLECTED));
+    }
+
+    #[test]
+    fn strip_upk_extension_ascii_handles_multibyte_utf8_without_panic() {
+        for input in ["\u{1F600}a", "ééa", "éé.UPK", "a\u{1F600}"] {
+            assert_eq!(normalize_first_hour_map_stem(input), input);
+            assert_eq!(resolve_first_hour_map_from_station_or_map(input), None);
+        }
+        assert_eq!(strip_upk_extension_ascii("\u{1F600}a"), "\u{1F600}a");
+        assert_eq!(strip_upk_extension_ascii("ééa"), "ééa");
+        assert_eq!(strip_upk_extension_ascii("éé.UPK"), "éé");
     }
 }

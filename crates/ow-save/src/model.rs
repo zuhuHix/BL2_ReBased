@@ -1915,14 +1915,6 @@ fn sanitize_finite_f64(value: f64, fallback: f64) -> f64 {
     }
 }
 
-fn sanitize_non_neg_f32(value: f32, fallback: f32) -> f32 {
-    if value.is_finite() && value >= 0.0 {
-        canonical_f32(value)
-    } else {
-        fallback
-    }
-}
-
 fn validate_weapon_detail(detail: &SaveWeaponDetail) -> Result<(), SaveError> {
     check_non_neg_finite_f64("weapons[].detail.damage", detail.damage)?;
     check_non_neg_finite_f64("weapons[].detail.fire_interval", detail.fire_interval)?;
@@ -2127,7 +2119,7 @@ fn canonicalize_gear_detail(detail: &mut SaveGearDetail) {
         row.value = if row.value.is_finite() {
             canonical_f32(row.value)
         } else {
-            sanitize_non_neg_f32(row.value, 0.0)
+            0.0
         };
     }
 }
