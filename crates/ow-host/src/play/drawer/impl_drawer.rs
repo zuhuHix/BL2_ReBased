@@ -138,7 +138,20 @@ impl Drawer for PlayDrawer {
                 self.base_rim_color = self.lighting.rim_color();
             }
         }
-        renderer.set_post_process(device, queue, pp, post_process_lut.as_ref());
+        renderer.set_post_process(device, queue, pp.clone(), post_process_lut.as_ref());
+        renderer
+            .post_process_mut()
+            .set_world_dof_and_bloom_from_settings(&pp);
+        // Load & upload cooked `Common_Textures.Gray.Vignette_Gray` from installed `Startup.upk`
+        // (gracefully falling back to the analytic 256x128 vignette on synthetic/missing installs).
+        if let Some(cooked_dir) = self.cooked.as_deref()
+            && let Some(vignette_tex) =
+                crate::postprocess::decode_cooked_vignette_gray_from_dir(cooked_dir)
+        {
+            let _ = renderer
+                .post_process_mut()
+                .set_vignette_texture(device, queue, Some(&vignette_tex));
+        }
         drop(post_process_lut);
         if !self.dynamic_lights.is_empty() {
             renderer.set_dynamic_lights(queue, &self.dynamic_lights);
@@ -2403,9 +2416,17 @@ impl Drawer for PlayDrawer {
         let mut newly_ingested_extras_soundscape = None;
         let mut newly_ingested_look_at_controls = Vec::new();
         let renderer = self.renderer.as_mut().ok_or("the scene is not attached")?;
-        renderer
-            .post_process_mut()
-            .set_down_post_process(self.down_post_process);
+        let active_pp = self
+            .last_camera_post_process
+            .as_ref()
+            .or(self.post_process.as_ref())
+            .map(PostProcessSettings::sanitized)
+            .unwrap_or_default();
+        {
+            let pp_pass = renderer.post_process_mut();
+            pp_pass.set_world_dof_and_bloom_from_settings(&active_pp);
+            pp_pass.set_down_post_process(self.down_post_process);
+        }
         let mut story_cast_just_loaded = false;
         if let Some(handle) = self.story_cast_handle.as_mut() {
             if let Some(cast) = handle.try_take() {

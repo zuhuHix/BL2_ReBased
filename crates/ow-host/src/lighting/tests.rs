@@ -140,6 +140,7 @@ fn post_process_settings_sanitizes_and_selects_highest_priority_unbound_volume()
         has_explicit_settings: true,
         color_grading_lut: Some("Tex.Lut".into()),
         color_grading_lut_holder: None,
+        ..Default::default()
     };
     let s = bad.sanitized();
     assert_eq!(s.priority, 0.0);

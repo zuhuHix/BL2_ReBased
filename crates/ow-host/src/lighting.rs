@@ -934,6 +934,22 @@ pub struct PostProcessSettings {
     pub bloom_threshold: f32,
     /// Linear RGB bloom tint (`Bloom_Tint`, default `[1.0, 1.0, 1.0]`).
     pub bloom_tint: [f32; 3],
+    /// Luminance-attenuated bloom screen-blend threshold (`Bloom_ScreenBlendThreshold`, default `2.0`).
+    pub bloom_screen_blend_threshold: f32,
+    /// Whether world distance-based depth-of-field is enabled (`bEnableDOF`, default `false`).
+    pub enable_dof: bool,
+    /// World depth-of-field focus distance in UE3 uu (`DOF_FocusDistance`, default `0.0`).
+    pub dof_focus_distance: f32,
+    /// World depth-of-field sharp focus inner radius in UE3 uu (`DOF_FocusInnerRadius`, default `2000.0`).
+    pub dof_focus_inner_radius: f32,
+    /// World depth-of-field blur falloff exponent (`DOF_FalloffExponent`, default `4.0`).
+    pub dof_falloff_exponent: f32,
+    /// Maximum near-field depth-of-field blur amount in `[0.0, 1.0]` (`DOF_MaxNearBlurAmount`, default `0.0`).
+    pub dof_max_near_blur_amount: f32,
+    /// Maximum far-field depth-of-field blur amount in `[0.0, 1.0]` (`DOF_MaxFarBlurAmount`, default `0.0`).
+    pub dof_max_far_blur_amount: f32,
+    /// Depth-of-field blur kernel size (`DOF_BlurKernelSize` / `DOF_BlurBloomKernelSize`, default `16.0`).
+    pub dof_blur_kernel_size: f32,
     /// UE3 tonemapper scale (`Scene_TonemapperScale`, default `1.0`).
     pub tonemapper_scale: f32,
     /// Scene desaturation in `[0.0, 1.0]` (`Scene_Desaturation`, default `0.0`).
@@ -967,6 +983,14 @@ impl Default for PostProcessSettings {
             bloom_scale: 1.0,
             bloom_threshold: 1.0,
             bloom_tint: [1.0, 1.0, 1.0],
+            bloom_screen_blend_threshold: 2.0,
+            enable_dof: false,
+            dof_focus_distance: 0.0,
+            dof_focus_inner_radius: 2000.0,
+            dof_falloff_exponent: 4.0,
+            dof_max_near_blur_amount: 0.0,
+            dof_max_far_blur_amount: 0.0,
+            dof_blur_kernel_size: 16.0,
             tonemapper_scale: 1.0,
             desaturation: 0.0,
             shadows: [0.0, 0.0, 0.0],
@@ -1012,6 +1036,22 @@ impl PostProcessSettings {
             bloom_scale: finite_or(self.bloom_scale, 1.0).clamp(0.0, 4.0),
             bloom_threshold: finite_or(self.bloom_threshold, 1.0).clamp(0.1, 16.0),
             bloom_tint: clamp_rgb(self.bloom_tint, 0.0, 4.0, [1.0, 1.0, 1.0]),
+            bloom_screen_blend_threshold: finite_or(self.bloom_screen_blend_threshold, 2.0)
+                .clamp(0.05, 64.0),
+            enable_dof: self.enable_dof,
+            dof_focus_distance: finite_or(self.dof_focus_distance, 0.0).clamp(0.0, 1_000_000.0),
+            dof_focus_inner_radius: finite_or(self.dof_focus_inner_radius, 2000.0)
+                .clamp(0.0, 1_000_000.0),
+            dof_falloff_exponent: if self.dof_falloff_exponent.is_finite()
+                && self.dof_falloff_exponent > 0.0
+            {
+                self.dof_falloff_exponent.clamp(0.1, 16.0)
+            } else {
+                4.0
+            },
+            dof_max_near_blur_amount: finite_or(self.dof_max_near_blur_amount, 0.0).clamp(0.0, 1.0),
+            dof_max_far_blur_amount: finite_or(self.dof_max_far_blur_amount, 0.0).clamp(0.0, 1.0),
+            dof_blur_kernel_size: finite_or(self.dof_blur_kernel_size, 16.0).clamp(0.0, 512.0),
             tonemapper_scale: finite_or(self.tonemapper_scale, 1.0).clamp(0.0, 4.0),
             desaturation: finite_or(self.desaturation, 0.0).clamp(0.0, 1.0),
             shadows: clamp_rgb(self.shadows, -0.5, 0.5, [0.0, 0.0, 0.0]),
@@ -1034,13 +1074,17 @@ impl PostProcessSettings {
         };
         let lut = self.color_grading_lut.as_deref().unwrap_or("none");
         format!(
-            "post-process ({src}, unbound={}, priority={}): bloom={} (scale={}, threshold={}), \
-             tonemap_scale={}, desat={}, lut={lut}",
+            "post-process ({src}, unbound={}, priority={}): bloom={} (scale={}, threshold={}, screen_blend={}), \
+             dof={} (focus={}, max_far={}), tonemap_scale={}, desat={}, lut={lut}",
             self.b_unbound,
             fmt_f(f64::from(self.priority), 1),
             self.enable_bloom,
             fmt_f(f64::from(self.bloom_scale), 3),
             fmt_f(f64::from(self.bloom_threshold), 3),
+            fmt_f(f64::from(self.bloom_screen_blend_threshold), 3),
+            self.enable_dof,
+            fmt_f(f64::from(self.dof_focus_distance), 1),
+            fmt_f(f64::from(self.dof_max_far_blur_amount), 3),
             fmt_f(f64::from(self.tonemapper_scale), 3),
             fmt_f(f64::from(self.desaturation), 3),
         )
@@ -1063,6 +1107,14 @@ pub struct PostProcessOverrideMask {
     pub bloom_scale: bool,
     pub bloom_threshold: bool,
     pub bloom_tint: bool,
+    pub bloom_screen_blend_threshold: bool,
+    pub enable_dof: bool,
+    pub dof_focus_distance: bool,
+    pub dof_focus_inner_radius: bool,
+    pub dof_falloff_exponent: bool,
+    pub dof_max_near_blur_amount: bool,
+    pub dof_max_far_blur_amount: bool,
+    pub dof_blur_kernel_size: bool,
     pub tonemapper_scale: bool,
     pub desaturation: bool,
     pub shadows: bool,
@@ -1088,6 +1140,14 @@ impl PostProcessOverrideMask {
             bloom_scale: true,
             bloom_threshold: true,
             bloom_tint: true,
+            bloom_screen_blend_threshold: true,
+            enable_dof: true,
+            dof_focus_distance: true,
+            dof_focus_inner_radius: true,
+            dof_falloff_exponent: true,
+            dof_max_near_blur_amount: true,
+            dof_max_far_blur_amount: true,
+            dof_blur_kernel_size: true,
             tonemapper_scale: true,
             desaturation: true,
             shadows: true,
@@ -1108,6 +1168,14 @@ impl PostProcessOverrideMask {
             bloom_scale: true,
             bloom_threshold: true,
             bloom_tint: true,
+            bloom_screen_blend_threshold: false,
+            enable_dof: false,
+            dof_focus_distance: false,
+            dof_focus_inner_radius: false,
+            dof_falloff_exponent: false,
+            dof_max_near_blur_amount: false,
+            dof_max_far_blur_amount: false,
+            dof_blur_kernel_size: false,
             tonemapper_scale: false,
             desaturation: true,
             shadows: true,
@@ -1289,6 +1357,58 @@ fn blend_post_process_masked(
             lerp_rgb(base.bloom_tint, over_s.bloom_tint, w)
         } else {
             base.bloom_tint
+        },
+        bloom_screen_blend_threshold: if mask.bloom_screen_blend_threshold {
+            lerp_f32(
+                base.bloom_screen_blend_threshold,
+                over_s.bloom_screen_blend_threshold,
+                w,
+            )
+        } else {
+            base.bloom_screen_blend_threshold
+        },
+        enable_dof: if mask.enable_dof && take_discrete {
+            over_s.enable_dof
+        } else {
+            base.enable_dof
+        },
+        dof_focus_distance: if mask.dof_focus_distance {
+            lerp_f32(base.dof_focus_distance, over_s.dof_focus_distance, w)
+        } else {
+            base.dof_focus_distance
+        },
+        dof_focus_inner_radius: if mask.dof_focus_inner_radius {
+            lerp_f32(base.dof_focus_inner_radius, over_s.dof_focus_inner_radius, w)
+        } else {
+            base.dof_focus_inner_radius
+        },
+        dof_falloff_exponent: if mask.dof_falloff_exponent {
+            lerp_f32(base.dof_falloff_exponent, over_s.dof_falloff_exponent, w)
+        } else {
+            base.dof_falloff_exponent
+        },
+        dof_max_near_blur_amount: if mask.dof_max_near_blur_amount {
+            lerp_f32(
+                base.dof_max_near_blur_amount,
+                over_s.dof_max_near_blur_amount,
+                w,
+            )
+        } else {
+            base.dof_max_near_blur_amount
+        },
+        dof_max_far_blur_amount: if mask.dof_max_far_blur_amount {
+            lerp_f32(
+                base.dof_max_far_blur_amount,
+                over_s.dof_max_far_blur_amount,
+                w,
+            )
+        } else {
+            base.dof_max_far_blur_amount
+        },
+        dof_blur_kernel_size: if mask.dof_blur_kernel_size {
+            lerp_f32(base.dof_blur_kernel_size, over_s.dof_blur_kernel_size, w)
+        } else {
+            base.dof_blur_kernel_size
         },
         tonemapper_scale: if mask.tonemapper_scale {
             lerp_f32(base.tonemapper_scale, over_s.tonemapper_scale, w)
@@ -2112,6 +2232,15 @@ impl SceneLights {
                 mask.colorize = vol.colorize.iter().any(|&c| (c - 1.0).abs() > 1e-4);
                 mask.rim_shader_color = vol.rim_shader_color.is_some();
                 mask.color_grading_lut = vol.color_grading_lut.is_some();
+                mask.bloom_screen_blend_threshold =
+                    (vol.bloom_screen_blend_threshold - 2.0).abs() > 1e-4;
+                mask.enable_dof = vol.enable_dof;
+                mask.dof_focus_distance = vol.dof_focus_distance > 0.0;
+                mask.dof_focus_inner_radius = (vol.dof_focus_inner_radius - 2000.0).abs() > 1e-4;
+                mask.dof_falloff_exponent = (vol.dof_falloff_exponent - 4.0).abs() > 1e-4;
+                mask.dof_max_near_blur_amount = vol.dof_max_near_blur_amount > 0.0;
+                mask.dof_max_far_blur_amount = vol.dof_max_far_blur_amount > 0.0;
+                mask.dof_blur_kernel_size = (vol.dof_blur_kernel_size - 16.0).abs() > 1e-4;
                 active.push((idx, 1.0, mask, vol));
             }
         }
@@ -3867,9 +3996,25 @@ struct RawPostProcessTags {
     explicit_tonemapper_scale: Option<f32>,
     explicit_colorize: Option<[f32; 3]>,
     explicit_rim_shader_color: Option<[f32; 3]>,
+    explicit_bloom_screen_blend_threshold: Option<f32>,
+    explicit_enable_dof: Option<bool>,
+    explicit_dof_focus_distance: Option<f32>,
+    explicit_dof_focus_inner_radius: Option<f32>,
+    explicit_dof_falloff_exponent: Option<f32>,
+    explicit_dof_max_near_blur_amount: Option<f32>,
+    explicit_dof_max_far_blur_amount: Option<f32>,
+    explicit_dof_blur_kernel_size: Option<f32>,
     explicit_override_tonemapper: Option<bool>,
     explicit_override_colorize: Option<bool>,
     explicit_override_rim: Option<bool>,
+    explicit_override_bloom_screen_blend: Option<bool>,
+    explicit_override_enable_dof: Option<bool>,
+    explicit_override_dof_focus_distance: Option<bool>,
+    explicit_override_dof_focus_inner_radius: Option<bool>,
+    explicit_override_dof_falloff_exponent: Option<bool>,
+    explicit_override_dof_max_near_blur: Option<bool>,
+    explicit_override_dof_max_far_blur: Option<bool>,
+    explicit_override_dof_blur_kernel_size: Option<bool>,
     actor_entries: Option<Vec<PropEntry>>,
 }
 
@@ -3883,9 +4028,25 @@ fn inspect_serialized_pp_tags(pkg: &Package, index: i32, prop_name: &str) -> Raw
             explicit_tonemapper_scale: None,
             explicit_colorize: None,
             explicit_rim_shader_color: None,
+            explicit_bloom_screen_blend_threshold: None,
+            explicit_enable_dof: None,
+            explicit_dof_focus_distance: None,
+            explicit_dof_focus_inner_radius: None,
+            explicit_dof_falloff_exponent: None,
+            explicit_dof_max_near_blur_amount: None,
+            explicit_dof_max_far_blur_amount: None,
+            explicit_dof_blur_kernel_size: None,
             explicit_override_tonemapper: None,
             explicit_override_colorize: None,
             explicit_override_rim: None,
+            explicit_override_bloom_screen_blend: None,
+            explicit_override_enable_dof: None,
+            explicit_override_dof_focus_distance: None,
+            explicit_override_dof_focus_inner_radius: None,
+            explicit_override_dof_falloff_exponent: None,
+            explicit_override_dof_max_near_blur: None,
+            explicit_override_dof_max_far_blur: None,
+            explicit_override_dof_blur_kernel_size: None,
             actor_entries: None,
         };
     };
@@ -3893,9 +4054,25 @@ fn inspect_serialized_pp_tags(pkg: &Package, index: i32, prop_name: &str) -> Raw
     let mut explicit_tonemapper_scale = None;
     let mut explicit_colorize = None;
     let mut explicit_rim_shader_color = None;
+    let mut explicit_bloom_screen_blend_threshold = None;
+    let mut explicit_enable_dof = None;
+    let mut explicit_dof_focus_distance = None;
+    let mut explicit_dof_focus_inner_radius = None;
+    let mut explicit_dof_falloff_exponent = None;
+    let mut explicit_dof_max_near_blur_amount = None;
+    let mut explicit_dof_max_far_blur_amount = None;
+    let mut explicit_dof_blur_kernel_size = None;
     let mut explicit_override_tonemapper = None;
     let mut explicit_override_colorize = None;
     let mut explicit_override_rim = None;
+    let mut explicit_override_bloom_screen_blend = None;
+    let mut explicit_override_enable_dof = None;
+    let mut explicit_override_dof_focus_distance = None;
+    let mut explicit_override_dof_focus_inner_radius = None;
+    let mut explicit_override_dof_falloff_exponent = None;
+    let mut explicit_override_dof_max_near_blur = None;
+    let mut explicit_override_dof_max_far_blur = None;
+    let mut explicit_override_dof_blur_kernel_size = None;
     for e in &tagged.entries {
         if e.name == prop_name
             && let PropValue::Struct { fields, .. } = &e.value
@@ -3912,8 +4089,61 @@ fn inspect_serialized_pp_tags(pkg: &Package, index: i32, prop_name: &str) -> Raw
                     ("bOverride_OverrideRimShaderColor", PropValue::Bool(b)) => {
                         explicit_override_rim = Some(*b);
                     }
+                    ("bOverride_Bloom_ScreenBlendThreshold", PropValue::Bool(b)) => {
+                        explicit_override_bloom_screen_blend = Some(*b);
+                    }
+                    ("bOverride_EnableDOF", PropValue::Bool(b)) => {
+                        explicit_override_enable_dof = Some(*b);
+                    }
+                    ("bOverride_DOF_FocusDistance", PropValue::Bool(b)) => {
+                        explicit_override_dof_focus_distance = Some(*b);
+                    }
+                    ("bOverride_DOF_FocusInnerRadius", PropValue::Bool(b)) => {
+                        explicit_override_dof_focus_inner_radius = Some(*b);
+                    }
+                    ("bOverride_DOF_FalloffExponent", PropValue::Bool(b)) => {
+                        explicit_override_dof_falloff_exponent = Some(*b);
+                    }
+                    ("bOverride_DOF_MaxNearBlurAmount", PropValue::Bool(b)) => {
+                        explicit_override_dof_max_near_blur = Some(*b);
+                    }
+                    ("bOverride_DOF_MaxFarBlurAmount", PropValue::Bool(b)) => {
+                        explicit_override_dof_max_far_blur = Some(*b);
+                    }
+                    (
+                        "bOverride_DOF_BlurKernelSize" | "bOverride_DOF_BlurBloomKernelSize",
+                        PropValue::Bool(b),
+                    ) => {
+                        explicit_override_dof_blur_kernel_size = Some(*b);
+                    }
                     ("Scene_TonemapperScale", PropValue::Float(v)) if v.is_finite() => {
                         explicit_tonemapper_scale = Some(*v);
+                    }
+                    ("Bloom_ScreenBlendThreshold", PropValue::Float(v)) if v.is_finite() => {
+                        explicit_bloom_screen_blend_threshold = Some(*v);
+                    }
+                    ("bEnableDOF", PropValue::Bool(b)) => {
+                        explicit_enable_dof = Some(*b);
+                    }
+                    ("DOF_FocusDistance", PropValue::Float(v)) if v.is_finite() => {
+                        explicit_dof_focus_distance = Some(*v);
+                    }
+                    ("DOF_FocusInnerRadius", PropValue::Float(v)) if v.is_finite() => {
+                        explicit_dof_focus_inner_radius = Some(*v);
+                    }
+                    ("DOF_FalloffExponent", PropValue::Float(v)) if v.is_finite() => {
+                        explicit_dof_falloff_exponent = Some(*v);
+                    }
+                    ("DOF_MaxNearBlurAmount", PropValue::Float(v)) if v.is_finite() => {
+                        explicit_dof_max_near_blur_amount = Some(*v);
+                    }
+                    ("DOF_MaxFarBlurAmount", PropValue::Float(v)) if v.is_finite() => {
+                        explicit_dof_max_far_blur_amount = Some(*v);
+                    }
+                    ("DOF_BlurKernelSize" | "DOF_BlurBloomKernelSize", PropValue::Float(v))
+                        if v.is_finite() =>
+                    {
+                        explicit_dof_blur_kernel_size = Some(*v);
                     }
                     ("Scene_Colorize", PropValue::Struct { fields: cf, .. }) => {
                         if let Some(rgb) = tagged_color_or_vec3_fields(cf)
@@ -3941,9 +4171,25 @@ fn inspect_serialized_pp_tags(pkg: &Package, index: i32, prop_name: &str) -> Raw
         explicit_tonemapper_scale,
         explicit_colorize,
         explicit_rim_shader_color,
+        explicit_bloom_screen_blend_threshold,
+        explicit_enable_dof,
+        explicit_dof_focus_distance,
+        explicit_dof_focus_inner_radius,
+        explicit_dof_falloff_exponent,
+        explicit_dof_max_near_blur_amount,
+        explicit_dof_max_far_blur_amount,
+        explicit_dof_blur_kernel_size,
         explicit_override_tonemapper,
         explicit_override_colorize,
         explicit_override_rim,
+        explicit_override_bloom_screen_blend,
+        explicit_override_enable_dof,
+        explicit_override_dof_focus_distance,
+        explicit_override_dof_focus_inner_radius,
+        explicit_override_dof_falloff_exponent,
+        explicit_override_dof_max_near_blur,
+        explicit_override_dof_max_far_blur,
+        explicit_override_dof_blur_kernel_size,
         actor_entries: Some(tagged.entries),
     }
 }
@@ -3967,6 +4213,14 @@ fn parse_post_process_tagged_fields_with_mask(
     let mut explicit_override_colorize = None;
     let mut explicit_override_rim = None;
     let mut explicit_override_lut = None;
+    let mut explicit_override_bloom_screen_blend = None;
+    let mut explicit_override_enable_dof = None;
+    let mut explicit_override_dof_focus_distance = None;
+    let mut explicit_override_dof_focus_inner_radius = None;
+    let mut explicit_override_dof_falloff_exponent = None;
+    let mut explicit_override_dof_max_near_blur = None;
+    let mut explicit_override_dof_max_far_blur = None;
+    let mut explicit_override_dof_blur_kernel_size = None;
     out.has_explicit_settings = !fields.is_empty();
     for f in fields {
         match (f.name.as_str(), &f.value) {
@@ -3974,6 +4228,41 @@ fn parse_post_process_tagged_fields_with_mask(
             ("bOverride_Bloom_Scale", PropValue::Bool(b)) => mask.bloom_scale = *b,
             ("bOverride_Bloom_Threshold", PropValue::Bool(b)) => mask.bloom_threshold = *b,
             ("bOverride_Bloom_Tint", PropValue::Bool(b)) => mask.bloom_tint = *b,
+            ("bOverride_Bloom_ScreenBlendThreshold", PropValue::Bool(b)) => {
+                explicit_override_bloom_screen_blend = Some(*b);
+                mask.bloom_screen_blend_threshold = *b;
+            }
+            ("bOverride_EnableDOF", PropValue::Bool(b)) => {
+                explicit_override_enable_dof = Some(*b);
+                mask.enable_dof = *b;
+            }
+            ("bOverride_DOF_FocusDistance", PropValue::Bool(b)) => {
+                explicit_override_dof_focus_distance = Some(*b);
+                mask.dof_focus_distance = *b;
+            }
+            ("bOverride_DOF_FocusInnerRadius", PropValue::Bool(b)) => {
+                explicit_override_dof_focus_inner_radius = Some(*b);
+                mask.dof_focus_inner_radius = *b;
+            }
+            ("bOverride_DOF_FalloffExponent", PropValue::Bool(b)) => {
+                explicit_override_dof_falloff_exponent = Some(*b);
+                mask.dof_falloff_exponent = *b;
+            }
+            ("bOverride_DOF_MaxNearBlurAmount", PropValue::Bool(b)) => {
+                explicit_override_dof_max_near_blur = Some(*b);
+                mask.dof_max_near_blur_amount = *b;
+            }
+            ("bOverride_DOF_MaxFarBlurAmount", PropValue::Bool(b)) => {
+                explicit_override_dof_max_far_blur = Some(*b);
+                mask.dof_max_far_blur_amount = *b;
+            }
+            (
+                "bOverride_DOF_BlurKernelSize" | "bOverride_DOF_BlurBloomKernelSize",
+                PropValue::Bool(b),
+            ) => {
+                explicit_override_dof_blur_kernel_size = Some(*b);
+                mask.dof_blur_kernel_size = *b;
+            }
             ("bOverride_Scene_TonemapperScale", PropValue::Bool(b)) => {
                 explicit_override_tonemap = Some(*b);
                 mask.tonemapper_scale = *b;
@@ -4000,6 +4289,56 @@ fn parse_post_process_tagged_fields_with_mask(
             ("Bloom_Tint", PropValue::Struct { fields: cf, .. }) => {
                 if let Some(rgb) = tagged_color_or_vec3_fields(cf) {
                     out.bloom_tint = rgb;
+                }
+            }
+            ("Bloom_ScreenBlendThreshold", PropValue::Float(v)) if v.is_finite() => {
+                out.bloom_screen_blend_threshold = *v;
+                if explicit_override_bloom_screen_blend.is_none() {
+                    mask.bloom_screen_blend_threshold = true;
+                }
+            }
+            ("bEnableDOF", PropValue::Bool(b)) => {
+                out.enable_dof = *b;
+                if explicit_override_enable_dof.is_none() {
+                    mask.enable_dof = true;
+                }
+            }
+            ("DOF_FocusDistance", PropValue::Float(v)) if v.is_finite() => {
+                out.dof_focus_distance = *v;
+                if explicit_override_dof_focus_distance.is_none() {
+                    mask.dof_focus_distance = true;
+                }
+            }
+            ("DOF_FocusInnerRadius", PropValue::Float(v)) if v.is_finite() => {
+                out.dof_focus_inner_radius = *v;
+                if explicit_override_dof_focus_inner_radius.is_none() {
+                    mask.dof_focus_inner_radius = true;
+                }
+            }
+            ("DOF_FalloffExponent", PropValue::Float(v)) if v.is_finite() => {
+                out.dof_falloff_exponent = *v;
+                if explicit_override_dof_falloff_exponent.is_none() {
+                    mask.dof_falloff_exponent = true;
+                }
+            }
+            ("DOF_MaxNearBlurAmount", PropValue::Float(v)) if v.is_finite() => {
+                out.dof_max_near_blur_amount = *v;
+                if explicit_override_dof_max_near_blur.is_none() {
+                    mask.dof_max_near_blur_amount = true;
+                }
+            }
+            ("DOF_MaxFarBlurAmount", PropValue::Float(v)) if v.is_finite() => {
+                out.dof_max_far_blur_amount = *v;
+                if explicit_override_dof_max_far_blur.is_none() {
+                    mask.dof_max_far_blur_amount = true;
+                }
+            }
+            ("DOF_BlurKernelSize" | "DOF_BlurBloomKernelSize", PropValue::Float(v))
+                if v.is_finite() =>
+            {
+                out.dof_blur_kernel_size = *v;
+                if explicit_override_dof_blur_kernel_size.is_none() {
+                    mask.dof_blur_kernel_size = true;
                 }
             }
             ("Scene_TonemapperScale", PropValue::Float(v)) if v.is_finite() => {
@@ -4074,6 +4413,30 @@ fn parse_post_process_tagged_fields_with_mask(
     if !mask.rim_shader_color {
         out.rim_shader_color = None;
     }
+    if !mask.bloom_screen_blend_threshold {
+        out.bloom_screen_blend_threshold = 2.0;
+    }
+    if !mask.enable_dof {
+        out.enable_dof = false;
+    }
+    if !mask.dof_focus_distance {
+        out.dof_focus_distance = 0.0;
+    }
+    if !mask.dof_focus_inner_radius {
+        out.dof_focus_inner_radius = 2000.0;
+    }
+    if !mask.dof_falloff_exponent {
+        out.dof_falloff_exponent = 4.0;
+    }
+    if !mask.dof_max_near_blur_amount {
+        out.dof_max_near_blur_amount = 0.0;
+    }
+    if !mask.dof_max_far_blur_amount {
+        out.dof_max_far_blur_amount = 0.0;
+    }
+    if !mask.dof_blur_kernel_size {
+        out.dof_blur_kernel_size = 16.0;
+    }
     (out, mask)
 }
 
@@ -4094,6 +4457,35 @@ fn parse_post_process_override_mask(
     mask.bloom_scale = read_flag("bOverride_Bloom_Scale", mask.bloom_scale);
     mask.bloom_threshold = read_flag("bOverride_Bloom_Threshold", mask.bloom_threshold);
     mask.bloom_tint = read_flag("bOverride_Bloom_Tint", mask.bloom_tint);
+    mask.bloom_screen_blend_threshold = read_flag(
+        "bOverride_Bloom_ScreenBlendThreshold",
+        mask.bloom_screen_blend_threshold,
+    ) || (raw.explicit_bloom_screen_blend_threshold.is_some()
+        && raw.explicit_override_bloom_screen_blend != Some(false));
+    mask.enable_dof = read_flag("bOverride_EnableDOF", mask.enable_dof)
+        || (raw.explicit_enable_dof.is_some() && raw.explicit_override_enable_dof != Some(false));
+    mask.dof_focus_distance = read_flag("bOverride_DOF_FocusDistance", mask.dof_focus_distance)
+        || (raw.explicit_dof_focus_distance.is_some()
+            && raw.explicit_override_dof_focus_distance != Some(false));
+    mask.dof_focus_inner_radius =
+        read_flag("bOverride_DOF_FocusInnerRadius", mask.dof_focus_inner_radius)
+            || (raw.explicit_dof_focus_inner_radius.is_some()
+                && raw.explicit_override_dof_focus_inner_radius != Some(false));
+    mask.dof_falloff_exponent = read_flag("bOverride_DOF_FalloffExponent", mask.dof_falloff_exponent)
+        || (raw.explicit_dof_falloff_exponent.is_some()
+            && raw.explicit_override_dof_falloff_exponent != Some(false));
+    mask.dof_max_near_blur_amount =
+        read_flag("bOverride_DOF_MaxNearBlurAmount", mask.dof_max_near_blur_amount)
+            || (raw.explicit_dof_max_near_blur_amount.is_some()
+                && raw.explicit_override_dof_max_near_blur != Some(false));
+    mask.dof_max_far_blur_amount =
+        read_flag("bOverride_DOF_MaxFarBlurAmount", mask.dof_max_far_blur_amount)
+            || (raw.explicit_dof_max_far_blur_amount.is_some()
+                && raw.explicit_override_dof_max_far_blur != Some(false));
+    mask.dof_blur_kernel_size = read_flag("bOverride_DOF_BlurKernelSize", mask.dof_blur_kernel_size)
+        || read_flag("bOverride_DOF_BlurBloomKernelSize", false)
+        || (raw.explicit_dof_blur_kernel_size.is_some()
+            && raw.explicit_override_dof_blur_kernel_size != Some(false));
     mask.tonemapper_scale = read_flag("bOverride_Scene_TonemapperScale", mask.tonemapper_scale);
     mask.desaturation = read_flag("bOverride_Scene_Desaturation", mask.desaturation);
     mask.shadows = read_flag("bOverride_Scene_Shadows", mask.shadows);
@@ -4107,9 +4499,9 @@ fn parse_post_process_override_mask(
     mask
 }
 
-/// Applies explicit serialized tag metadata (`has_explicit_settings`, `Scene_Colorize`, and
-/// `RimShader_Color`) on top of a `DefStore`-decoded `PostProcessSettings` so CDO defaults never
-/// impersonate authored overrides.
+/// Applies explicit serialized tag metadata (`has_explicit_settings`, `Scene_Colorize`,
+/// `RimShader_Color`, `Bloom_ScreenBlendThreshold`, and `DOF_*`) on top of a `DefStore`-decoded
+/// `PostProcessSettings` so CDO defaults never impersonate authored overrides.
 fn apply_raw_pp_metadata(settings: &mut PostProcessSettings, raw: &RawPostProcessTags) {
     if !raw.parsed_tags {
         settings.has_explicit_settings = true;
@@ -4125,6 +4517,36 @@ fn apply_raw_pp_metadata(settings: &mut PostProcessSettings, raw: &RawPostProces
         settings.colorize = [1.0, 1.0, 1.0];
     }
     settings.rim_shader_color = raw.explicit_rim_shader_color;
+    if let Some(v) = raw.explicit_bloom_screen_blend_threshold {
+        settings.bloom_screen_blend_threshold = v;
+    }
+    if let Some(b) = raw.explicit_enable_dof {
+        settings.enable_dof = b;
+    }
+    if let Some(v) = raw.explicit_dof_focus_distance {
+        settings.dof_focus_distance = v;
+    }
+    if let Some(v) = raw.explicit_dof_focus_inner_radius {
+        settings.dof_focus_inner_radius = v;
+    }
+    if let Some(v) = raw.explicit_dof_falloff_exponent {
+        settings.dof_falloff_exponent = v;
+    }
+    // Never let UE3's Engine.upk CDO default `DOF_MaxNearBlurAmount = 1.0` leak onto volumes that
+    // did not explicitly author near blur; honor explicit values only.
+    if let Some(v) = raw.explicit_dof_max_near_blur_amount {
+        settings.dof_max_near_blur_amount = v;
+    } else if raw.explicit_override_dof_max_near_blur != Some(true) {
+        settings.dof_max_near_blur_amount = 0.0;
+    }
+    if let Some(v) = raw.explicit_dof_max_far_blur_amount {
+        settings.dof_max_far_blur_amount = v;
+    } else if !settings.enable_dof && raw.explicit_override_dof_max_far_blur != Some(true) {
+        settings.dof_max_far_blur_amount = 0.0;
+    }
+    if let Some(v) = raw.explicit_dof_blur_kernel_size {
+        settings.dof_blur_kernel_size = v;
+    }
 }
 
 /// Reads `WorldInfo.DefaultPostProcessSettings` from export `index` at `PropertyPrefix::PlacedActor`.
@@ -4679,6 +5101,53 @@ fn parse_post_process_struct(
         && let Some(rgb) = read_struct_color_or_linear(space, tint_val)
     {
         out.bloom_tint = rgb;
+    }
+    if let Some(Value::Float(f)) = struct_field(space, pp_val, "Bloom_ScreenBlendThreshold")
+        && f.is_finite()
+        && *f > 0.0
+    {
+        out.bloom_screen_blend_threshold = *f;
+    }
+    if let Some(Value::Bool(b)) = struct_field(space, pp_val, "bEnableDOF") {
+        out.enable_dof = *b;
+    }
+    if let Some(Value::Float(f)) = struct_field(space, pp_val, "DOF_FocusDistance")
+        && f.is_finite()
+    {
+        out.dof_focus_distance = *f;
+    }
+    if let Some(Value::Float(f)) = struct_field(space, pp_val, "DOF_FocusInnerRadius")
+        && f.is_finite()
+    {
+        out.dof_focus_inner_radius = *f;
+    }
+    if let Some(Value::Float(f)) = struct_field(space, pp_val, "DOF_FalloffExponent")
+        && f.is_finite()
+        && *f > 0.0
+    {
+        out.dof_falloff_exponent = *f;
+    }
+    if let Some(Value::Float(f)) = struct_field(space, pp_val, "DOF_MaxNearBlurAmount")
+        && f.is_finite()
+    {
+        out.dof_max_near_blur_amount = *f;
+    }
+    if let Some(Value::Float(f)) = struct_field(space, pp_val, "DOF_MaxFarBlurAmount")
+        && f.is_finite()
+    {
+        out.dof_max_far_blur_amount = *f;
+    }
+    if let Some(Value::Float(f)) = struct_field(space, pp_val, "DOF_BlurKernelSize")
+        && f.is_finite()
+        && *f > 0.0
+    {
+        out.dof_blur_kernel_size = *f;
+    }
+    if let Some(Value::Float(f)) = struct_field(space, pp_val, "DOF_BlurBloomKernelSize")
+        && f.is_finite()
+        && *f > 0.0
+    {
+        out.dof_blur_kernel_size = *f;
     }
     if let Some(Value::Float(f)) = struct_field(space, pp_val, "Scene_TonemapperScale")
         && f.is_finite()
