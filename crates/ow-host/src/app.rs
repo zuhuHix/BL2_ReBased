@@ -47,6 +47,16 @@ pub const WINDOW_TITLE: &str = "BL2_ReBased";
 pub const WINDOW_SIZE: (u32, u32) = (1280, 720);
 /// How long the loop waits after a frame it could not draw.
 pub const SKIP_WAIT: Duration = Duration::from_millis(10);
+/// Maximum single-frame delta time forwarded to simulation and rendering (`250 ms`; **UNVERIFIED**
+/// host frame-pacing safety cap). Prevents tab-out, window drag, debugger pauses, or long shader
+/// hitches from causing spiral-of-death or huge simulation jumps.
+pub const MAX_FRAME_DT: Duration = Duration::from_millis(250);
+
+/// Clamps a frame delta duration to [`MAX_FRAME_DT`] so hitches or backgrounding never inject
+/// runaway elapsed time into simulation steps or animations (**UNVERIFIED** host safety clamp).
+pub fn clamp_frame_dt(dt: Duration) -> Duration {
+    dt.min(MAX_FRAME_DT)
+}
 /// How many frames in a row a finished simulation may fail to present (a minimised or hidden window) before the run
 /// ends without a last presented frame: about a second at [`SKIP_WAIT`] (review r1 of PR #355).
 pub const FINISHED_SKIP_LIMIT: u32 = 100;
@@ -1093,7 +1103,8 @@ impl<S: Simulation> App<S> {
             .drawer
             .as_ref()
             .and_then(|d| d.window_size())
-            .or(self.initial_window_size);
+            .or(self.initial_window_size)
+            .filter(|&(w, h)| w > 0 && h > 0);
         let attributes = match requested_size {
             Some((w, h)) => attributes.with_inner_size(PhysicalSize::new(w, h)),
             None => attributes.with_inner_size(LogicalSize::new(WINDOW_SIZE.0, WINDOW_SIZE.1)),
@@ -1397,9 +1408,11 @@ impl<S: Simulation> App<S> {
         let (Some(loading), Some(gpu)) = (self.loading.as_mut(), self.gpu.as_mut()) else {
             return;
         };
-        let dt = loading
-            .last_frame
-            .map_or(Duration::ZERO, |last| now.duration_since(last));
+        let dt = clamp_frame_dt(
+            loading
+                .last_frame
+                .map_or(Duration::ZERO, |last| now.duration_since(last)),
+        );
         loading.last_frame = Some(now);
         let progress = loading.progress.clone();
         let LoadingPhase {
@@ -1491,7 +1504,10 @@ impl<S: Simulation> App<S> {
             return;
         }
         let now = Instant::now();
-        let dt = self.last_step.map_or(Duration::ZERO, |last| now.duration_since(last));
+        let dt = clamp_frame_dt(
+            self.last_step
+                .map_or(Duration::ZERO, |last| now.duration_since(last)),
+        );
         self.last_step = Some(now);
         self.sync_grab();
         if let Some(input) = self.input.as_mut() {
@@ -1651,7 +1667,10 @@ impl<S: Simulation> ApplicationHandler for App<S> {
                 if let Some(sim) = self.sim.as_mut() {
                     self.pending.push(HostCommand::CloseRequested);
                     // The simulation hears of the close in one last step; its snapshot is not drawn.
-                    let dt = self.last_step.map_or(Duration::ZERO, |last| last.elapsed());
+                    let dt = clamp_frame_dt(
+                        self.last_step
+                            .map_or(Duration::ZERO, |last| last.elapsed()),
+                    );
                     if let Err(e) = sim.step(&self.pending, dt) {
                         return self.stop(event_loop, Outcome::Failed(e.to_string()));
                     }
