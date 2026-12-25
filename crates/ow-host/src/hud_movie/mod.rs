@@ -907,6 +907,15 @@ impl VehicleHudState {
             (true, true) => String::new(),
         }
     }
+
+    /// Converts vehicle speed in Unreal units/s (cm/s) into clamped km/h (`0..=400`, NaN-safe;
+    /// **UNVERIFIED** host readout).
+    pub fn speed_kph_clamped(speed_uu_per_sec: f32) -> u32 {
+        if !speed_uu_per_sec.is_finite() {
+            return 0;
+        }
+        (speed_uu_per_sec.abs() * 0.036).clamp(0.0, 400.0).round() as u32
+    }
 }
 
 /// Encodes `text` for Flash `TextField.htmlText`, replacing every non-ASCII code point (including
@@ -4899,20 +4908,22 @@ pub fn format_enemy_elemental_badge_html(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HudToastKind {
     LevelUp,
+    BadassRank,
     AreaDiscovery,
     ChallengeCompleted,
     EridiumPickup,
 }
 
 impl HudToastKind {
-    /// Deterministic display priority (`0` = highest: `LevelUp` > `AreaDiscovery` > `ChallengeCompleted` >
-    /// `EridiumPickup`; **UNVERIFIED**).
+    /// Deterministic display priority (`0` = highest: `LevelUp` > `BadassRank` > `AreaDiscovery` >
+    /// `ChallengeCompleted` > `EridiumPickup`; **UNVERIFIED**).
     pub const fn priority_rank(self) -> u8 {
         match self {
             Self::LevelUp => 0,
-            Self::AreaDiscovery => 1,
-            Self::ChallengeCompleted => 2,
-            Self::EridiumPickup => 3,
+            Self::BadassRank => 1,
+            Self::AreaDiscovery => 2,
+            Self::ChallengeCompleted => 3,
+            Self::EridiumPickup => 4,
         }
     }
 
@@ -4920,6 +4931,7 @@ impl HudToastKind {
     pub const fn default_header(self) -> &'static str {
         match self {
             Self::LevelUp => "LEVEL UP!",
+            Self::BadassRank => "BADASS RANK UP",
             Self::AreaDiscovery => "AREA DISCOVERED",
             Self::ChallengeCompleted => "CHALLENGE COMPLETED",
             Self::EridiumPickup => "ERIDIUM",
@@ -4930,6 +4942,7 @@ impl HudToastKind {
     pub const fn default_duration_sec(self) -> f32 {
         match self {
             Self::LevelUp => 4.0,
+            Self::BadassRank => 3.8,
             Self::AreaDiscovery => 3.5,
             Self::ChallengeCompleted => 3.5,
             Self::EridiumPickup => 2.2,
@@ -4939,7 +4952,9 @@ impl HudToastKind {
     /// Default trailing fade-out window in seconds (**UNVERIFIED**).
     pub const fn default_fade_out_sec(self) -> f32 {
         match self {
-            Self::LevelUp | Self::AreaDiscovery | Self::ChallengeCompleted => 0.45,
+            Self::LevelUp | Self::BadassRank | Self::AreaDiscovery | Self::ChallengeCompleted => {
+                0.45
+            }
             Self::EridiumPickup => 0.35,
         }
     }
@@ -4948,6 +4963,7 @@ impl HudToastKind {
     pub const fn accent_color_hex(self) -> &'static str {
         match self {
             Self::LevelUp => "#FFD84D",
+            Self::BadassRank => "#66E3FF",
             Self::AreaDiscovery => "#8CE8FF",
             Self::ChallengeCompleted => "#78F08A",
             Self::EridiumPickup => "#C05CFF",
@@ -5265,6 +5281,20 @@ impl HudToastQueue {
         )
     }
 
+    /// Convenience helper for a Badass Rank popup toast (**UNVERIFIED**).
+    pub fn push_badass_rank(&mut self, rank: u32, tokens: u32) -> Option<u64> {
+        let detail = if tokens > 0 {
+            format!("RANK {rank} (+{tokens} TOKEN{})", if tokens == 1 { "" } else { "S" })
+        } else {
+            format!("RANK {rank}")
+        };
+        self.push(
+            HudToastKind::BadassRank,
+            HudToastKind::BadassRank.default_header(),
+            Some(detail),
+        )
+    }
+
     /// Advances the active toast timer by `dt_sec`, expiring completed toasts and promoting the
     /// next highest-priority pending toast. Ignores non-finite or non-positive `dt_sec`.
     pub fn tick(&mut self, dt_sec: f32) {
@@ -5280,6 +5310,331 @@ impl HudToastQueue {
         if self.active.is_none() && !self.pending.is_empty() {
             self.active = Some(self.pending.remove(0));
         }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ first-hour HUD polish helpers (UNVERIFIED)
+
+/// Uniform viewport transform mapping the `1280x720` reference HUD stage onto any target display
+/// resolution (`1280x720`, `1920x1080`, `2560x1440`, `3840x2160`, etc.) with strict
+/// NaN/Inf/zero-division guards (**UNVERIFIED** host helper).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HudViewportLayout {
+    pub viewport_width: f64,
+    pub viewport_height: f64,
+    pub scale: f64,
+    pub offset_x: f64,
+    pub offset_y: f64,
+    pub scaled_width: f64,
+    pub scaled_height: f64,
+}
+
+impl HudViewportLayout {
+    /// Projects a point in `1280x720` reference stage pixels into target viewport pixels.
+    pub fn project_stage_to_viewport(&self, stage_x: f64, stage_y: f64) -> [f64; 2] {
+        let sx = if stage_x.is_finite() { stage_x } else { HUD_STAGE_CX };
+        let sy = if stage_y.is_finite() { stage_y } else { HUD_STAGE_CY };
+        let x = self.offset_x + sx * self.scale;
+        let y = self.offset_y + sy * self.scale;
+        [
+            if x.is_finite() { x } else { 0.0 },
+            if y.is_finite() { y } else { 0.0 },
+        ]
+    }
+}
+
+/// Computes a safe uniform `1280x720` -> `(viewport_w, viewport_h)` HUD layout. Non-finite or
+/// non-positive dimensions fall back to the `1280x720` reference stage.
+pub fn compute_hud_viewport_layout(viewport_w: f64, viewport_h: f64) -> HudViewportLayout {
+    let w = if viewport_w.is_finite() && viewport_w > 0.0 {
+        viewport_w
+    } else {
+        HUD_STAGE_WIDTH
+    };
+    let h = if viewport_h.is_finite() && viewport_h > 0.0 {
+        viewport_h
+    } else {
+        HUD_STAGE_HEIGHT
+    };
+    let scale = (w / HUD_STAGE_WIDTH).min(h / HUD_STAGE_HEIGHT);
+    let scaled_width = HUD_STAGE_WIDTH * scale;
+    let scaled_height = HUD_STAGE_HEIGHT * scale;
+    HudViewportLayout {
+        viewport_width: w,
+        viewport_height: h,
+        scale,
+        offset_x: (w - scaled_width) * 0.5,
+        offset_y: (h - scaled_height) * 0.5,
+        scaled_width,
+        scaled_height,
+    }
+}
+
+/// Returns a smooth `0.0..=1.0` pulsing intensity for the critical-health warning overlay when
+/// alive and at or below [`HUD_CRITICAL_HEALTH_FRAC`] (`<= 25%`; **UNVERIFIED**).
+pub fn low_health_warning_pulse(health: f32, max_health: f32, time_sec: f32) -> f32 {
+    if !is_critical_health(health, max_health) {
+        return 0.0;
+    }
+    let t = if time_sec.is_finite() { time_sec } else { 0.0 };
+    let wave = (0.5 + 0.5 * ow_core::num::sin_f64(f64::from(t) * 6.0)) as f32;
+    sanitize_unit_frac(0.35 + 0.65 * wave)
+}
+
+/// Returns a smooth `0.0..=1.0` pulsing intensity for the shield-depleted warning overlay when
+/// `max_shield > 0` and current `shield <= 0` (**UNVERIFIED**).
+pub fn shield_depleted_warning_pulse(shield: f32, max_shield: f32, time_sec: f32) -> f32 {
+    if !max_shield.is_finite() || max_shield <= 0.0 || !shield.is_finite() || shield > 0.0 {
+        return 0.0;
+    }
+    let t = if time_sec.is_finite() { time_sec } else { 0.0 };
+    let wave = (0.5 + 0.5 * ow_core::num::sin_f64(f64::from(t) * 4.5)) as f32;
+    sanitize_unit_frac(0.25 + 0.55 * wave)
+}
+
+/// Maximum simultaneous directional damage arcs tracked by [`DirectionalDamageArcState`].
+pub const MAX_DIRECTIONAL_DAMAGE_ARCS: usize = 8;
+
+/// One decaying directional incoming-damage arc centered on the reticle (**UNVERIFIED**).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DirectionalDamageArc {
+    /// Relative hit direction in degrees (`0` = front, `90` = right, `180` = rear, `270` = left).
+    pub angle_deg: f32,
+    /// Initial normalized hit severity in `0.0..=1.0`.
+    pub intensity: f32,
+    pub age_sec: f32,
+    pub lifetime_sec: f32,
+}
+
+impl DirectionalDamageArc {
+    /// Current faded opacity in `0.0..=1.0` (NaN-safe).
+    pub fn alpha(&self) -> f32 {
+        if !self.lifetime_sec.is_finite()
+            || self.lifetime_sec <= 0.0
+            || !self.age_sec.is_finite()
+            || self.age_sec >= self.lifetime_sec
+        {
+            return 0.0;
+        }
+        let life_frac = sanitize_unit_frac(1.0 - (self.age_sec / self.lifetime_sec));
+        sanitize_unit_frac(self.intensity) * life_frac
+    }
+
+    /// True once the arc has fully decayed or holds non-finite timing.
+    pub fn is_expired(&self) -> bool {
+        self.alpha() <= 0.0
+    }
+}
+
+/// Bounded queue of decaying directional damage arcs (**UNVERIFIED** host helper).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DirectionalDamageArcState {
+    arcs: Vec<DirectionalDamageArc>,
+}
+
+impl DirectionalDamageArcState {
+    pub fn new() -> Self {
+        Self { arcs: Vec::new() }
+    }
+
+    pub fn active(&self) -> &[DirectionalDamageArc] {
+        &self.arcs
+    }
+
+    /// Records a directional hit arc with safe angle normalization and intensity/lifetime clamping.
+    pub fn push_hit(&mut self, angle_deg: f32, intensity: f32, lifetime_sec: f32) {
+        let angle = if angle_deg.is_finite() {
+            angle_deg.rem_euclid(360.0)
+        } else {
+            0.0
+        };
+        let clamped_intensity = sanitize_unit_frac(intensity);
+        if clamped_intensity <= 0.0 {
+            return;
+        }
+        let life = if lifetime_sec.is_finite() && lifetime_sec > 0.0 {
+            lifetime_sec.clamp(0.1, 4.0)
+        } else {
+            0.85
+        };
+        if self.arcs.len() >= MAX_DIRECTIONAL_DAMAGE_ARCS {
+            self.arcs.remove(0);
+        }
+        self.arcs.push(DirectionalDamageArc {
+            angle_deg: angle,
+            intensity: clamped_intensity,
+            age_sec: 0.0,
+            lifetime_sec: life,
+        });
+    }
+
+    /// Advances all active arcs by `dt_sec` and prunes expired arcs.
+    pub fn tick(&mut self, dt_sec: f32) {
+        if !dt_sec.is_finite() || dt_sec <= 0.0 {
+            return;
+        }
+        for arc in &mut self.arcs {
+            arc.age_sec += dt_sec;
+        }
+        self.arcs.retain(|arc| !arc.is_expired());
+    }
+}
+
+/// Elemental color category for floating damage numbers (**UNVERIFIED** host palette).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DamageNumberElement {
+    Normal,
+    Incendiary,
+    Shock,
+    Corrosive,
+    Slag,
+    Explosive,
+}
+
+impl DamageNumberElement {
+    /// Hex tint matching BL2's floating combat text palette (**UNVERIFIED**).
+    pub const fn color_hex(self) -> &'static str {
+        match self {
+            Self::Normal => "#FFFFFF",
+            Self::Incendiary => "#FF6A1A",
+            Self::Shock => "#38B6FF",
+            Self::Corrosive => "#5CFF47",
+            Self::Slag => "#C05CFF",
+            Self::Explosive => "#FFD84D",
+        }
+    }
+}
+
+/// Maximum simultaneous floating damage numbers tracked by [`FloatingDamageNumberFeed`].
+pub const MAX_FLOATING_DAMAGE_NUMBERS: usize = 24;
+
+/// One rising/fading floating combat damage readout (**UNVERIFIED**).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FloatingDamageNumber {
+    pub amount: u32,
+    pub critical: bool,
+    pub element: DamageNumberElement,
+    pub stage_x: f64,
+    pub stage_y: f64,
+    pub age_sec: f32,
+    pub lifetime_sec: f32,
+}
+
+impl FloatingDamageNumber {
+    /// Display string including `"CRITICAL!"` marker for critical hits.
+    pub fn label(&self) -> String {
+        if self.critical {
+            format!("{} CRITICAL!", self.amount)
+        } else {
+            self.amount.to_string()
+        }
+    }
+
+    /// Hex color for this readout (critical normal hits shift warm yellow-gold; elemental hits keep
+    /// their elemental hue).
+    pub const fn color_hex(&self) -> &'static str {
+        match (self.critical, self.element) {
+            (true, DamageNumberElement::Normal) => "#FFE033",
+            _ => self.element.color_hex(),
+        }
+    }
+
+    /// Current upward-shifted stage position in `1280x720` coordinates (NaN-safe).
+    pub fn current_stage_pos(&self) -> [f64; 2] {
+        let base_x = if self.stage_x.is_finite() {
+            self.stage_x
+        } else {
+            HUD_STAGE_CX
+        };
+        let base_y = if self.stage_y.is_finite() {
+            self.stage_y
+        } else {
+            HUD_STAGE_CY
+        };
+        let progress = if self.lifetime_sec.is_finite() && self.lifetime_sec > 0.0 && self.age_sec.is_finite() {
+            (f64::from(self.age_sec) / f64::from(self.lifetime_sec)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        [base_x, base_y - progress * 48.0]
+    }
+
+    /// Fading opacity in `0.0..=1.0` (NaN-safe).
+    pub fn alpha(&self) -> f32 {
+        if !self.lifetime_sec.is_finite()
+            || self.lifetime_sec <= 0.0
+            || !self.age_sec.is_finite()
+            || self.age_sec >= self.lifetime_sec
+        {
+            return 0.0;
+        }
+        sanitize_unit_frac(1.0 - (self.age_sec / self.lifetime_sec))
+    }
+
+    /// True once expired or non-finite.
+    pub fn is_expired(&self) -> bool {
+        self.alpha() <= 0.0
+    }
+}
+
+/// Bounded feed of rising/fading floating damage numbers (**UNVERIFIED** host helper).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FloatingDamageNumberFeed {
+    entries: Vec<FloatingDamageNumber>,
+}
+
+impl FloatingDamageNumberFeed {
+    pub fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    pub fn active(&self) -> &[FloatingDamageNumber] {
+        &self.entries
+    }
+
+    /// Appends a damage readout, ignoring zero-damage hits and sanitizing non-finite coordinates.
+    pub fn push(
+        &mut self,
+        amount: u32,
+        critical: bool,
+        element: DamageNumberElement,
+        stage_x: f64,
+        stage_y: f64,
+        lifetime_sec: f32,
+    ) {
+        if amount == 0 {
+            return;
+        }
+        let life = if lifetime_sec.is_finite() && lifetime_sec > 0.0 {
+            lifetime_sec.clamp(0.15, 3.0)
+        } else {
+            0.9
+        };
+        if self.entries.len() >= MAX_FLOATING_DAMAGE_NUMBERS {
+            self.entries.remove(0);
+        }
+        self.entries.push(FloatingDamageNumber {
+            amount,
+            critical,
+            element,
+            stage_x: if stage_x.is_finite() { stage_x } else { HUD_STAGE_CX },
+            stage_y: if stage_y.is_finite() { stage_y } else { HUD_STAGE_CY },
+            age_sec: 0.0,
+            lifetime_sec: life,
+        });
+    }
+
+    /// Advances all active floating damage numbers by `dt_sec` and prunes expired ones.
+    pub fn tick(&mut self, dt_sec: f32) {
+        if !dt_sec.is_finite() || dt_sec <= 0.0 {
+            return;
+        }
+        for entry in &mut self.entries {
+            entry.age_sec += dt_sec;
+        }
+        self.entries.retain(|entry| !entry.is_expired());
     }
 }
 
