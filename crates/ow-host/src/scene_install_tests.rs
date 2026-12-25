@@ -63,15 +63,12 @@ fn pose_columns(pose: &Pose) -> String {
     }
 }
 
-/// Sanctuary on the installed game: `OW_BL2_ROOT` is the install folder. Run with
+/// Sanctuary on the installed game: resolves the install via unified env vars / Steam defaults. Run with
 /// `cargo test --release -p ow-host --locked -- --ignored sanctuary_on_the_installed_game`.
 #[test]
-#[ignore = "reads the installed game (OW_BL2_ROOT); writes local/p2/h2-scene/"]
+#[ignore = "reads the installed game (OW_BL2_ROOT / unified discovery); writes local/p2/h2-scene/"]
 fn sanctuary_on_the_installed_game() {
-    let Some(root) = std::env::var_os("OW_BL2_ROOT") else {
-        panic!("set OW_BL2_ROOT to the Borderlands 2 install folder");
-    };
-    let install = crate::find_install(Path::new(&root)).expect("an install");
+    let install = resolve_local_bl2_install();
     let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/p2/h2-scene");
     std::fs::create_dir_all(&out).expect("the output folder");
     let started = std::time::Instant::now();
@@ -366,14 +363,11 @@ impl std::fmt::Write for Digest {
 /// `local/p2/scene-load/<OW_RUN_TAG or "run">.txt`. Run with
 /// `cargo test --release -p ow-host --locked -- --ignored sanctuary_load_digest_on_the_installed_game --nocapture`.
 #[test]
-#[ignore = "reads the installed game (OW_BL2_ROOT); writes local/p2/scene-load/"]
+#[ignore = "reads the installed game (OW_BL2_ROOT / unified discovery); writes local/p2/scene-load/"]
 fn sanctuary_load_digest_on_the_installed_game() {
     use crate::lighting::SceneLights;
     use crate::material::MaterialLibrary;
-    let Some(root) = std::env::var_os("OW_BL2_ROOT") else {
-        panic!("set OW_BL2_ROOT to the Borderlands 2 install folder");
-    };
-    let install = crate::find_install(Path::new(&root)).expect("an install");
+    let install = resolve_local_bl2_install();
     let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/p2/scene-load");
     std::fs::create_dir_all(&out).expect("the output folder");
     let tag = std::env::var("OW_RUN_TAG").unwrap_or_else(|_| "run".into());
@@ -432,22 +426,175 @@ impl Drop for TempDirGuard {
     }
 }
 
-/// Resolves the local Borderlands 2 installation from `OW_BL2_ROOT` / `OPENWILLOW_BL2` or standard Steam paths.
-fn resolve_local_bl2_install() -> crate::Install {
-    if let Some(root) = std::env::var_os("OW_BL2_ROOT").or_else(|| std::env::var_os("OPENWILLOW_BL2")) {
-        return crate::find_install(Path::new(&root))
-            .unwrap_or_else(|e| panic!("invalid BL2 install at {:?}: {e}", root));
+/// Unified env vars checked in priority order for local Borderlands 2 install / cooked discovery.
+const BL2_INSTALL_ENV_VARS: &[&str] = &[
+    "OW_COOKED_DIR",
+    "BL2_COOKED",
+    "OW_BL2_ROOT",
+    "OPENWILLOW_BL2",
+    "BL2_ROOT",
+    "OW_GAME_DIR",
+    "BL2_GAME_DIR",
+];
+
+/// Resolves a candidate path that may be either an install root (`WillowGame/CookedPCConsole` or
+/// `steamassets/willowgame/cookedpcconsole`, case-insensitive) or a direct cooked package directory.
+fn resolve_install_candidate(candidate: &Path) -> Option<crate::Install> {
+    if let Ok(install) = crate::find_install(candidate) {
+        return Some(install);
     }
-    for candidate in [
-        r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2",
-        r"D:\SteamLibrary\steamapps\common\Borderlands 2",
-        r"C:\SteamLibrary\steamapps\common\Borderlands 2",
-    ] {
-        if let Ok(install) = crate::find_install(Path::new(candidate)) {
-            return install;
+    if !candidate.is_dir() {
+        return None;
+    }
+    for name in crate::REQUIRED_PACKAGES {
+        let pkg = ow_core::install::resolve_or_join(candidate, name).ok()?;
+        if !pkg.is_file() {
+            return None;
         }
     }
-    panic!("set OW_BL2_ROOT (or OPENWILLOW_BL2) to the local Borderlands 2 install folder");
+    let root = candidate
+        .parent()
+        .and_then(|p| {
+            let parent_name = p.file_name()?.to_str()?;
+            if parent_name.eq_ignore_ascii_case("WillowGame") {
+                p.parent().map(|gp| {
+                    let gp_name = gp.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    if gp_name.eq_ignore_ascii_case("steamassets") {
+                        gp.parent().unwrap_or(gp)
+                    } else {
+                        gp
+                    }
+                })
+            } else {
+                None
+            }
+        })
+        .unwrap_or(candidate);
+    Some(crate::Install {
+        root: root.to_path_buf(),
+        cooked: candidate.to_path_buf(),
+    })
+}
+
+/// Pure helper that picks the first valid Borderlands 2 install from ordered env values and fallback roots.
+fn resolve_install_from_candidates(
+    env_candidates: impl IntoIterator<Item = std::path::PathBuf>,
+    fallback_candidates: impl IntoIterator<Item = std::path::PathBuf>,
+) -> Option<crate::Install> {
+    for candidate in env_candidates.into_iter().chain(fallback_candidates) {
+        if let Some(install) = resolve_install_candidate(&candidate) {
+            return Some(install);
+        }
+    }
+    None
+}
+
+/// Builds the cross-platform Windows + Linux Steam fallback list for Borderlands 2 installs.
+fn steam_fallback_install_roots(home: Option<&Path>) -> Vec<std::path::PathBuf> {
+    let mut roots = vec![
+        std::path::PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2"),
+        std::path::PathBuf::from(r"C:\Program Files\Steam\steamapps\common\Borderlands 2"),
+        std::path::PathBuf::from(r"D:\SteamLibrary\steamapps\common\Borderlands 2"),
+        std::path::PathBuf::from(r"E:\SteamLibrary\steamapps\common\Borderlands 2"),
+        std::path::PathBuf::from(r"F:\SteamLibrary\steamapps\common\Borderlands 2"),
+        std::path::PathBuf::from(r"C:\SteamLibrary\steamapps\common\Borderlands 2"),
+        std::path::PathBuf::from("/mnt/games/SteamLibrary/steamapps/common/Borderlands 2"),
+    ];
+    if let Some(h) = home {
+        roots.push(h.join(".local/share/Steam/steamapps/common/Borderlands 2"));
+        roots.push(h.join(".steam/debian-installation/steamapps/common/Borderlands 2"));
+        roots.push(h.join(".steam/steam/steamapps/common/Borderlands 2"));
+    }
+    roots
+}
+
+/// Resolves the local Borderlands 2 installation from unified env vars or Windows/Linux Steam paths.
+fn resolve_local_bl2_install() -> crate::Install {
+    let env_candidates: Vec<std::path::PathBuf> = BL2_INSTALL_ENV_VARS
+        .iter()
+        .filter_map(std::env::var_os)
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .collect();
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let fallbacks = steam_fallback_install_roots(home.as_deref());
+    resolve_install_from_candidates(env_candidates, fallbacks).unwrap_or_else(|| {
+        panic!(
+            "BL2 install not found; checked env vars {:?} and standard Windows/Linux Steam paths",
+            BL2_INSTALL_ENV_VARS
+        )
+    })
+}
+
+/// AI-assisted (Antigravity / Gemini Helium Medium).
+/// Synthetic check verifying unified Windows + Linux Steam install & direct cooked discovery.
+#[test]
+fn unified_install_discovery_accepts_windows_and_linux_cooked_layouts() {
+    let dir = std::env::temp_dir().join(format!(
+        "ow-host-unified-install-discovery-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _guard = TempDirGuard(dir.clone());
+
+    let win_root = dir.join("win_bl2");
+    let win_cooked = win_root.join("WillowGame").join("CookedPCConsole");
+    std::fs::create_dir_all(&win_cooked).expect("create synthetic windows cooked dir");
+    for name in crate::REQUIRED_PACKAGES {
+        std::fs::write(win_cooked.join(name), b"").expect("write synthetic core package");
+    }
+
+    let linux_root = dir.join("linux_bl2");
+    let linux_cooked = linux_root
+        .join("steamassets")
+        .join("willowgame")
+        .join("cookedpcconsole");
+    std::fs::create_dir_all(&linux_cooked).expect("create synthetic linux cooked dir");
+    for name in crate::REQUIRED_PACKAGES {
+        std::fs::write(linux_cooked.join(name.to_ascii_lowercase()), b"")
+            .expect("write synthetic lowercase core package");
+    }
+
+    let resolved_win = resolve_install_from_candidates([win_root.clone()], std::iter::empty())
+        .expect("windows install root must resolve");
+    assert_eq!(resolved_win.cooked, win_cooked);
+    assert_eq!(resolved_win.root, win_root);
+
+    let resolved_linux =
+        resolve_install_from_candidates([linux_root.clone()], std::iter::empty())
+            .expect("linux steamassets install root must resolve");
+    assert!(resolved_linux.cooked.is_dir());
+    assert!(resolved_linux.cooked.to_string_lossy().eq_ignore_ascii_case(&linux_cooked.to_string_lossy()));
+    assert_eq!(resolved_linux.root, linux_root);
+
+    let direct_win = resolve_install_from_candidates([win_cooked.clone()], std::iter::empty())
+        .expect("direct windows cooked dir must resolve");
+    assert_eq!(direct_win.cooked, win_cooked);
+    assert_eq!(direct_win.root, win_root);
+
+    let direct_linux = resolve_install_from_candidates([linux_cooked.clone()], std::iter::empty())
+        .expect("direct linux cooked dir must resolve");
+    assert_eq!(direct_linux.cooked, linux_cooked);
+    assert_eq!(direct_linux.root, linux_root);
+
+    let fallback_hit = resolve_install_from_candidates(
+        [dir.join("does_not_exist")],
+        [linux_root.clone()],
+    )
+    .expect("fallback must resolve after missing env candidate");
+    assert!(fallback_hit.cooked.is_dir());
+    assert!(fallback_hit.cooked.to_string_lossy().eq_ignore_ascii_case(&linux_cooked.to_string_lossy()));
+
+    let linux_fallbacks = steam_fallback_install_roots(Some(Path::new("/virtual/account")));
+    assert!(linux_fallbacks.iter().any(|p| p
+        .to_string_lossy()
+        .contains(".local/share/Steam/steamapps/common/Borderlands 2")));
+    assert!(linux_fallbacks.iter().any(|p| p
+        .to_string_lossy()
+        .contains(".steam/debian-installation/steamapps/common/Borderlands 2")));
+    assert!(linux_fallbacks.iter().any(|p| p
+        .to_string_lossy()
+        .contains("/mnt/games/SteamLibrary/steamapps/common/Borderlands 2")));
 }
 
 fn aabb_is_finite(min: [f32; 3], max: [f32; 3]) -> bool {
