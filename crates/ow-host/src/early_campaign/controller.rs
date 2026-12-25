@@ -899,12 +899,22 @@ impl EarlyCampaignController {
                         "Claptrap",
                         "Echo-Claptrap",
                         "[UNVERIFIED] Claptrap rummages in the Windshear Waste snow ahead of the Vault Hunter.",
-                        DialogDelivery { is_echo: false, priority: 90, duration_sec: OPENING_ACT1_DURATION_SEC },
+                        DialogDelivery {
+                            is_echo: false,
+                            priority: 90,
+                            duration_sec: constants::VO_EP1_INTRO_DIG_DURATION_SEC,
+                        },
                         Some(VO_EP1_INTRO_DIG),
                     );
                 }
             }
         }
+
+        // 2a-bis. Trigger Angel's Beat 4 ECHO cleanly on a subsequent tick after `VO_EP1_FOLLOW_GO`
+        //         was queued (never on the exact same tick!), as the player starts walking up the
+        //         first ridge (`>= 350 uu` from spawn) or once `VO_EP1_FOLLOW_GO` finishes, and
+        //         strictly after `Health` HUD bootup finishes (`UNVERIFIED` host pacing).
+        self.step_glacial_angel_echo_trigger(safe_player_pos, player_pos_valid);
 
         // 2b. Advance cooked 2-act Chapter 1 opening sequence (`Act1SnowWake` -> `Act2WelcomeEcho`
         //     -> `Complete`) and headless-script teleport escape compatibility.
@@ -1097,7 +1107,7 @@ impl EarlyCampaignController {
             pistol_cabinet_open_frac: self.pistol_cabinet_open_frac,
             director_camera,
             boss_signature_cues,
-            front_door_id_scan_active: self.front_door_anim_elapsed_sec.is_some(),
+            front_door_id_scan_active: self.is_front_door_id_scan_active(),
             hide_rotating_fan: self.is_rotating_fan_hidden(),
             eye_sparks_active: self.is_claptrap_eye_sparks_active(),
             eye_rip_color_scale: self.active_eye_rip_color_scale(),
@@ -1851,15 +1861,25 @@ impl EarlyCampaignController {
         }
     }
 
-    /// Returns `true` while Claptrap's Front Door ID-scan sequence (`InterpData_2`) is running.
+    /// Returns `true` while Claptrap's Front Door ID-scan laser beam (`InterpData_2`, `0..3.51 s`)
+    /// is actively firing (Claptrap continues holding at the doorway through `6.75 s` to finish
+    /// `VO_EP1_ADDED_SECURITY` before rolling inside; **UNVERIFIED**).
     pub fn is_front_door_id_scan_active(&self) -> bool {
-        self.front_door_anim_elapsed_sec.is_some()
+        self.front_door_anim_elapsed_sec
+            .is_some_and(|t| t < FRONT_DOOR_SCAN_DURATION_SEC)
     }
 
     /// Returns `0.0..=1.0` progress of Claptrap's Front Door ID-scan sequence when active.
     pub fn front_door_id_scan_progress(&self) -> Option<f32> {
         self.front_door_anim_elapsed_sec
+            .filter(|&t| t < FRONT_DOOR_SCAN_DURATION_SEC)
             .map(|t| (t / FRONT_DOOR_SCAN_DURATION_SEC).clamp(0.0, 1.0))
+    }
+
+    /// Returns `true` while Claptrap is holding at Claptrap's Place Front Door (covering both the
+    /// `3.51 s` scan beam and the `VO_EP1_ADDED_SECURITY` hold through `6.75 s`; **UNVERIFIED**).
+    pub fn is_front_door_hold_active(&self) -> bool {
+        self.front_door_anim_elapsed_sec.is_some()
     }
 
     /// Recommended upward floor-probe distance (uu) for Claptrap's ground snapper: `32 uu` indoors
@@ -1888,6 +1908,19 @@ impl EarlyCampaignController {
         }
     }
 
+    /// Returns the raw cooked 5.0 s fade-from-white overlay alpha (`1.0 -> 0.0` over `0..5.0 s` of
+    /// [`OpeningCinematicPhase::Act1SnowWake`], independent of `kismet_live_authority`), used both
+    /// to seed late-attaching `GameplayWorld` white fades and as fallback whenever live Kismet has
+    /// not yet published a `live_kismet_camera_fade` (**UNVERIFIED**).
+    pub fn opening_white_fade_alpha_raw(&self) -> f32 {
+        match self.opening_phase {
+            OpeningCinematicPhase::Act1SnowWake { elapsed_sec } if elapsed_sec.is_finite() => {
+                (1.0 - elapsed_sec.max(0.0) / OPENING_ACT1_FADE_DURATION_SEC).clamp(0.0, 1.0)
+            }
+            _ => 0.0,
+        }
+    }
+
     /// Returns the cooked 5.0 s fade-from-white overlay alpha (`1.0 -> 0.0` over `0..5.0 s` of
     /// [`OpeningCinematicPhase::Act1SnowWake`], matching `SeqAct_CameraFade_2.FadeTime = 5.0 s`,
     /// `0.0` thereafter or whenever live VM Kismet owns the camera fade; **UNVERIFIED**).
@@ -1895,12 +1928,81 @@ impl EarlyCampaignController {
         if self.kismet_live_authority {
             return 0.0;
         }
-        match self.opening_phase {
-            OpeningCinematicPhase::Act1SnowWake { elapsed_sec } if elapsed_sec.is_finite() => {
-                (1.0 - elapsed_sec.max(0.0) / OPENING_ACT1_FADE_DURATION_SEC).clamp(0.0, 1.0)
+        self.opening_white_fade_alpha_raw()
+    }
+
+    /// Returns `true` on `Glacial_P` once the opening animation clock has reached or passed the
+    /// cooked shovel-planting handoff (`OPENING_ACT1_SHOVEL_DETACH_SEC = 22.75 s`), including
+    /// `Act2WelcomeEcho` and `Complete` (**UNVERIFIED** live clock lockstep).
+    pub fn has_passed_glacial_shovel_detach(&self) -> bool {
+        self.mode == MapMode::Chapter1Glacial
+            && match self.opening_phase {
+                OpeningCinematicPhase::Act1SnowWake { elapsed_sec } => {
+                    elapsed_sec.is_finite() && elapsed_sec >= OPENING_ACT1_SHOVEL_DETACH_SEC
+                }
+                OpeningCinematicPhase::Act2WelcomeEcho { .. }
+                | OpeningCinematicPhase::Complete => true,
             }
-            _ => 0.0,
+    }
+
+    /// Returns `true` on `Glacial_P` once `Act1SnowWake` has progressed past `0.5 s` (or entered
+    /// `Act2WelcomeEcho` / `Complete`), meaning an async `ow-world-bringup` attach arrived too
+    /// late to drive Act 1 intro dialogs in lockstep (`UNVERIFIED`).
+    pub fn has_passed_opening_late_attach_grace(&self) -> bool {
+        self.mode == MapMode::Chapter1Glacial
+            && match self.opening_phase {
+                OpeningCinematicPhase::Act1SnowWake { elapsed_sec } => {
+                    elapsed_sec.is_finite() && elapsed_sec > 0.5
+                }
+                OpeningCinematicPhase::Act2WelcomeEcho { .. }
+                | OpeningCinematicPhase::Complete => true,
+            }
+    }
+
+    /// Returns `true` if `(short_id, event_name)` identifies one of the Act 1 / early-opening
+    /// Claptrap intro dialogs (`01a` / `02` / `04`) that must not replay shifted-late when async
+    /// `ow-world-bringup` attaches after `t = 0.5 s` (`UNVERIFIED`).
+    pub fn is_act1_intro_dialog_event(
+        &self,
+        short_id: Option<u32>,
+        event_name: Option<&str>,
+    ) -> bool {
+        const ACT1_INTRO_EVENTS: [&str; 3] = [
+            VO_EP1_INTRO_DIG,
+            VO_EP1_INTRO_ALIVE,
+            VO_EP1_INTRO_ECHO,
+        ];
+        let matches_name = |name: &str| {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                return false;
+            }
+            let stripped = trimmed
+                .strip_prefix("Ak_")
+                .or_else(|| trimmed.strip_prefix("ak_"))
+                .or_else(|| trimmed.strip_prefix("AK_"))
+                .unwrap_or(trimmed);
+            ACT1_INTRO_EVENTS.iter().any(|ev| {
+                ev.eq_ignore_ascii_case(trimmed)
+                    || ev
+                        .strip_prefix("Ak_")
+                        .unwrap_or(ev)
+                        .eq_ignore_ascii_case(stripped)
+            })
+        };
+        if event_name.is_some_and(matches_name) {
+            return true;
         }
+        if let Some(sid) = short_id {
+            if self
+                .resolve_event_name_for_short_id(sid)
+                .as_deref()
+                .is_some_and(matches_name)
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Returns `true` while player movement (WASD) should stay locked during the opening cinematic
@@ -2413,7 +2515,11 @@ impl EarlyCampaignController {
                         "Claptrap",
                         "Echo-Claptrap",
                         "[UNVERIFIED] Claptrap rummages in the Windshear Waste snow ahead of the Vault Hunter.",
-                        DialogDelivery { is_echo: false, priority: 90, duration_sec: OPENING_ACT1_DURATION_SEC },
+                        DialogDelivery {
+                            is_echo: false,
+                            priority: 90,
+                            duration_sec: constants::VO_EP1_INTRO_DIG_DURATION_SEC,
+                        },
                         Some(VO_EP1_INTRO_DIG),
                     );
                 }
@@ -2623,7 +2729,10 @@ impl EarlyCampaignController {
         let seq = self.next_bootup_seq;
         self.next_bootup_seq = self.next_bootup_seq.saturating_add(1);
         self.hud_bootup = Some(HudBootupHudState::for_module(module, seq));
-        self.hud_bootup_remaining_sec = module.duration_sec();
+        self.hud_bootup_remaining_sec = match module {
+            HudBootupModule::Health => constants::HEALTH_HUD_BOOTUP_DURATION_SEC,
+            _ => module.duration_sec(),
+        };
     }
 
     pub(super) fn queue_dialog_and_echo(
@@ -2753,16 +2862,11 @@ impl EarlyCampaignController {
                 .chain(self.pending_echo_queue.iter())
                 .map(|b| b.delay_sec + b.remaining_sec)
                 .sum();
-            // Keep Angel's opening ECHO transmission cleanly behind BOTH `VO_EP1_FOLLOW_GO` AND
-            // any remaining `p1.init` `"health"` bootup timer (at least `hud_bootup.max(4.0)` s)
-            // so the ECHO banner never collides with HUD bootup completion (`UNVERIFIED`).
-            let min_wait_sec = if explicit_vo_event == Some(VO_EP1_ANGEL_ECHO) {
-                prior_dialog_tail_sec
-                    .max(self.hud_bootup_remaining_sec)
-                    .max(4.0)
-            } else {
-                prior_dialog_tail_sec.max(self.hud_bootup_remaining_sec)
-            };
+            // Keep Angel's opening ECHO transmission cleanly behind BOTH any active preceding
+            // Claptrap line (`prior_dialog_tail_sec`) AND any remaining `p1.init` `"health"`
+            // bootup timer so the ECHO banner never collides with HUD bootup or interrupts
+            // Claptrap mid-sentence (`UNVERIFIED`).
+            let min_wait_sec = prior_dialog_tail_sec.max(self.hud_bootup_remaining_sec);
             let banner = ActiveEchoBanner {
                 state: EchoCallerHudState {
                     caller_name: speaker.to_string(),
@@ -2827,7 +2931,11 @@ impl EarlyCampaignController {
                         "Claptrap",
                         "Echo-Claptrap",
                         "[UNVERIFIED] Claptrap realizes the Vault Hunter is alive, introduces himself, and hands over the ECHO device.",
-                        DialogDelivery { is_echo: false, priority: 94, duration_sec: 4.5 },
+                        DialogDelivery {
+                            is_echo: false,
+                            priority: 94,
+                            duration_sec: constants::VO_EP1_INTRO_ALIVE_DURATION_SEC,
+                        },
                         Some(VO_EP1_INTRO_ALIVE),
                     );
                 }
@@ -2837,7 +2945,11 @@ impl EarlyCampaignController {
                         "Claptrap",
                         "Echo-Claptrap",
                         "[UNVERIFIED] Claptrap finishes his introduction in Windshear Waste.",
-                        DialogDelivery { is_echo: false, priority: 93, duration_sec: 5.0 },
+                        DialogDelivery {
+                            is_echo: false,
+                            priority: 93,
+                            duration_sec: constants::VO_EP1_INTRO_ECHO_DURATION_SEC,
+                        },
                         Some(VO_EP1_INTRO_ECHO),
                     );
                 }
@@ -3258,10 +3370,10 @@ impl EarlyCampaignController {
                 } else {
                     CLAPTRAP_WAIT_PLAYER_DIST_UU
                 };
-                // Confirmed live in `oracle_v2/run_v2.log` standstill test: on cooked escort legs
-                // Claptrap rolls uninterrupted straight to the next cooked Kismet wait gate
-                // (~2,760 uu) with ZERO mid-snowfield stops; only synthetic/uncooked fallback
-                // paths apply the generous `CLAPTRAP_WAIT_PLAYER_DIST_UU` leash.
+                // Apply gentle mid-snowfield player-distance leash (`750 uu` slow-down, `1,100 uu`
+                // wait-and-beckon, `750 uu` resume) on sighted escort legs and Blind Claptrap's
+                // shack-exit escort so Claptrap does not immediately abandon the player into the
+                // snowstorm mid-sentence (`UNVERIFIED` host pacing).
                 let blind_exit_escort_active = is_claptrap
                     && claptrap_is_blind
                     && matches!(
@@ -3276,11 +3388,16 @@ impl EarlyCampaignController {
                     && !is_ambient_patrol
                     && !actor.move_waypoints_uu.is_empty()
                     && player_dist_uu.is_some_and(|d| d > open_leash)
-                    && (blind_exit_escort_active || (!on_cooked_escort_leg && !claptrap_is_blind));
+                    && (blind_exit_escort_active || !claptrap_is_blind);
                 let waiting_at_rendezvous = is_claptrap
                     && self.mode == MapMode::Chapter1Glacial
                     && self.glacial_waiting_at_rendezvous
                     && actor.move_waypoints_uu.is_empty();
+                let claptrap_escort_beckon_pause = is_claptrap
+                    && self.mode == MapMode::Chapter1Glacial
+                    && !claptrap_is_blind
+                    && actor.wave_timer_sec > 0.0
+                    && !actor.move_waypoints_uu.is_empty();
 
                 let mut moving = false;
                 let claptrap_front_door_scanning =
@@ -3309,6 +3426,13 @@ impl EarlyCampaignController {
                     || waiting_for_eye_return
                 {
                     actor.waiting_for_player = false;
+                } else if claptrap_escort_beckon_pause {
+                    actor.waiting_for_player = false;
+                    if player_pos_valid {
+                        let target_yaw =
+                            yaw_toward_f32(actor.feet_pos_uu, player_pos_uu, actor.yaw_rad);
+                        actor.yaw_rad = slew_yaw_rad(actor.yaw_rad, target_yaw, turn_rate, dt);
+                    }
                 } else if player_too_far || waiting_at_rendezvous {
                     actor.waiting_for_player = true;
                     if player_pos_valid && !claptrap_is_blind {
@@ -3517,8 +3641,12 @@ impl EarlyCampaignController {
                 if let Some(scan_t) = self.front_door_anim_elapsed_sec
                     && is_claptrap
                 {
-                    actor.anim_role = StoryAnimRole::DoorEnter;
-                    actor.anim_time_sec = scan_t;
+                    if scan_t < FRONT_DOOR_SCAN_DURATION_SEC {
+                        actor.anim_role = StoryAnimRole::DoorEnter;
+                        actor.anim_time_sec = scan_t;
+                    } else {
+                        actor.anim_role = StoryAnimRole::Talk;
+                    }
                 } else if claptrap_hacking_hyperion_gate {
                     actor.anim_role = StoryAnimRole::Typing;
                 } else if is_claptrap
@@ -3557,7 +3685,10 @@ impl EarlyCampaignController {
                     actor.anim_role = if moving {
                         StoryAnimRole::Move
                     } else if actor.wave_timer_sec > 0.0 {
-                        if self.mode == MapMode::Chapter1Glacial && is_claptrap {
+                        if self.mode == MapMode::Chapter1Glacial
+                            && is_claptrap
+                            && !self.glacial_escort_vo_started
+                        {
                             StoryAnimRole::IntroSpeech
                         } else {
                             StoryAnimRole::Wave
@@ -3602,6 +3733,12 @@ impl EarlyCampaignController {
             }
         }
 
+        let claptrap_waiting_for_player = self
+            .actors
+            .iter()
+            .any(|a| a.id == "claptrap" && a.visible && a.waiting_for_player);
+        let claptrap_is_waiting_for_beckon =
+            self.glacial_waiting_at_rendezvous || claptrap_waiting_for_player;
         let mut emit_beckon_vo = false;
         if self.mode == MapMode::Chapter1Glacial
             && dt > 0.0
@@ -3609,7 +3746,7 @@ impl EarlyCampaignController {
             && self.eye_rip_cutscene.is_none()
             && !self.claptrap_blinded
             && self.front_door_anim_elapsed_sec.is_none()
-            && self.glacial_waiting_at_rendezvous
+            && claptrap_is_waiting_for_beckon
         {
             if self.dialog_queue_tail_sec <= 0.0 && self.claptrap_wait_beckon_count < 2 {
                 self.claptrap_wait_beckon_timer_sec += dt;
@@ -3627,7 +3764,7 @@ impl EarlyCampaignController {
             }
         } else if dt > 0.0 {
             self.claptrap_wait_beckon_timer_sec = 0.0;
-            if !self.glacial_waiting_at_rendezvous {
+            if !claptrap_is_waiting_for_beckon {
                 self.claptrap_wait_beckon_count = 0;
             }
         }

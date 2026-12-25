@@ -4704,7 +4704,13 @@ impl EarlyCampaignController {
             if let Some(dest) = dest_opt {
                 self.route_claptrap_to(dest);
                 if let Some(ct) = self.actors.iter_mut().find(|a| a.id == "claptrap") {
-                    ct.talk_timer_sec = 4.0;
+                    ct.talk_timer_sec = constants::VO_EP1_FOLLOW_GO_DURATION_SEC;
+                    // Natural Act 2 -> Escort transition pauses briefly (~1.5 s) to beckon before
+                    // rolling down the snowfield so Claptrap does not bolt away mid-sentence
+                    // (`UNVERIFIED` host pacing; skipped on explicit `skip_opening_cinematic()`).
+                    if emit_start_vo {
+                        ct.wave_timer_sec = constants::CLAPTRAP_ESCORT_START_BECKON_PAUSE_SEC;
+                    }
                 }
                 self.glacial_escort_leg_routed = true;
             } else {
@@ -4719,20 +4725,66 @@ impl EarlyCampaignController {
                 "Claptrap",
                 "Echo-Claptrap",
                 "[UNVERIFIED] Claptrap leads the Vault Hunter along the snow road toward Claptrap's Place.",
-                // Equal priority `95` to `VO_EP1_ANGEL_ECHO` so Angel queues strictly FIFO behind
-                // Claptrap's follow cue instead of preempting it on the same tick (`UNVERIFIED`).
-                DialogDelivery { is_echo: false, priority: 95, duration_sec: 4.0 },
+                // Accurate WEM-matched `14.7 s` fallback duration; Angel's ECHO (`VO_EP1_ANGEL_ECHO`)
+                // is intentionally NOT queued on this same tick (`step_glacial_angel_echo_trigger`
+                // triggers it cleanly as the player walks up the first ridge or after `FOLLOW_GO`
+                // finishes; **UNVERIFIED** host pacing).
+                DialogDelivery {
+                    is_echo: false,
+                    priority: 95,
+                    duration_sec: constants::VO_EP1_FOLLOW_GO_DURATION_SEC,
+                },
                 Some(VO_EP1_FOLLOW_GO),
             );
+        }
+    }
+
+    /// Triggers Angel's Beat 4 ECHO (`VO_EP1_ANGEL_ECHO`, `7.1 s`) on a subsequent tick AFTER
+    /// `VO_EP1_FOLLOW_GO` was queued — never on the exact same tick — once the player starts
+    /// moving up the first ridge (`>= 350 uu` from spawn), advances past Ridge 1, or once
+    /// `VO_EP1_FOLLOW_GO` finishes, and strictly after `Health` HUD bootup completes (`UNVERIFIED`).
+    pub(super) fn step_glacial_angel_echo_trigger(
+        &mut self,
+        safe_player_pos: [f32; 3],
+        player_pos_valid: bool,
+    ) {
+        const OPENING_CUE_ANGEL_ECHO_BIT: u16 = 1 << 12;
+        if self.mode != MapMode::Chapter1Glacial
+            || !matches!(self.opening_phase, OpeningCinematicPhase::Complete)
+            || !self.glacial_escort_vo_started
+            || (self.opening_cue_flags & OPENING_CUE_ANGEL_ECHO_BIT) != 0
+            || self.emitted_one_shot_vo_events.contains(VO_EP1_ANGEL_ECHO)
+            || self.hud_bootup_remaining_sec > 0.0
+        {
+            return;
+        }
+        let ridge_dist_sq =
+            constants::ANGEL_ECHO_RIDGE_ADVANCE_DIST_UU * constants::ANGEL_ECHO_RIDGE_ADVANCE_DIST_UU;
+        let player_moved_forward = player_pos_valid
+            && xy_dist_sq(safe_player_pos, self.spawn_origin_uu)
+                .is_some_and(|d2| d2 >= ridge_dist_sq);
+        let past_first_ridge = self
+            .cooked_ch1_anchors
+            .rendezvous_gate(Chapter1RendezvousRole::SnowfieldRidge1)
+            .is_some()
+            && !matches!(
+                self.glacial_escort_stage,
+                GlacialEscortStage::Opening | GlacialEscortStage::SnowfieldRidge1
+            );
+        let follow_vo_finished = self.dialog_queue_tail_sec <= 0.0;
+        if player_moved_forward || past_first_ridge || follow_vo_finished {
+            self.opening_cue_flags |= OPENING_CUE_ANGEL_ECHO_BIT;
             self.queue_dialog_with_event(
                 "Angel",
                 "Echo-Angel",
                 "[UNVERIFIED] Angel opens an ECHO link to guide the Vault Hunter across Pandora.",
-                // Realistic ~9.5 s fallback duration for Angel's opening ECHO speech (`UNVERIFIED`;
-                // live audio overrides with exact decoded Wwise PCM duration in `PlayDrawer`).
-                // Priority `95` outranks Claptrap's `92`/`93` cues so gameplay barks never preempt
-                // Angel's opening ECHO transmission (`UNVERIFIED`).
-                DialogDelivery { is_echo: true, priority: 95, duration_sec: 9.5 },
+                // Cooked WEM-matched `7.1 s` fallback duration; priority `95` outranks Claptrap's
+                // `92`/`93` cues so gameplay barks never preempt Angel (`UNVERIFIED`).
+                DialogDelivery {
+                    is_echo: true,
+                    priority: 95,
+                    duration_sec: constants::VO_EP1_ANGEL_ECHO_DURATION_SEC,
+                },
                 Some(VO_EP1_ANGEL_ECHO),
             );
         }
@@ -4937,8 +4989,12 @@ impl EarlyCampaignController {
         let arrive_sq =
             CLAPTRAP_RENDEZVOUS_ARRIVE_TOLERANCE_UU * CLAPTRAP_RENDEZVOUS_ARRIVE_TOLERANCE_UU;
         let at_wait_node = |wait_pos: [f32; 3]| -> bool {
-            ct_waypoints_empty
-                && xy_dist_sq(ct_pos, wait_pos).is_some_and(|d2| d2 <= arrive_sq)
+            xy_dist_sq(ct_pos, wait_pos).is_some_and(|d2| d2 <= arrive_sq)
+                && (ct_waypoints_empty
+                    || self
+                        .actors
+                        .iter()
+                        .any(|a| a.id == "claptrap" && a.waiting_for_player))
         };
 
         match self.glacial_escort_stage {
@@ -5136,7 +5192,11 @@ impl EarlyCampaignController {
                         "Claptrap",
                         "Echo-Claptrap",
                         "[UNVERIFIED] Claptrap realizes the Vault Hunter is still alive in the snow.",
-                        DialogDelivery { is_echo: false, priority: 94, duration_sec: 5.0 },
+                        DialogDelivery {
+                            is_echo: false,
+                            priority: 94,
+                            duration_sec: constants::VO_EP1_INTRO_ALIVE_DURATION_SEC,
+                        },
                         Some(VO_EP1_INTRO_ALIVE),
                     );
                 }
@@ -5157,7 +5217,11 @@ impl EarlyCampaignController {
                             "Claptrap",
                             "Echo-Claptrap",
                             "[UNVERIFIED] Claptrap welcomes the Vault Hunter and prepares the ECHO handover.",
-                            DialogDelivery { is_echo: false, priority: 93, duration_sec: 6.0 },
+                            DialogDelivery {
+                                is_echo: false,
+                                priority: 93,
+                                duration_sec: constants::VO_EP1_INTRO_ECHO_DURATION_SEC,
+                            },
                             Some(VO_EP1_INTRO_ECHO),
                         );
                     }
@@ -5182,7 +5246,11 @@ impl EarlyCampaignController {
                 "Claptrap",
                 "Echo-Claptrap",
                 "[UNVERIFIED] Claptrap welcomes the Vault Hunter and prepares the ECHO handover.",
-                DialogDelivery { is_echo: false, priority: 93, duration_sec: 6.0 },
+                DialogDelivery {
+                    is_echo: false,
+                    priority: 93,
+                    duration_sec: constants::VO_EP1_INTRO_ECHO_DURATION_SEC,
+                },
                 Some(VO_EP1_INTRO_ECHO),
             );
         }
@@ -5195,12 +5263,17 @@ impl EarlyCampaignController {
                 "Claptrap",
                 "Echo-Claptrap",
                 "[UNVERIFIED] Claptrap hands the Vault Hunter an ECHO communicator to boot the HUD.",
-                DialogDelivery { is_echo: false, priority: 95, duration_sec: 7.5 },
+                DialogDelivery {
+                    is_echo: false,
+                    priority: 95,
+                    duration_sec: constants::VO_EP1_ECHO_HANDOVER_DURATION_SEC,
+                },
                 Some(VO_EP1_ECHO_HANDOVER),
             );
             // During the live 2-act opening cinematic (`Act2WelcomeEcho`), defer `WorldDiscovery`
-            // and `MissionFanfare(Accepted)` until `p1.init` `"health"` finishes its 16.0 s 24 fps
-            // boot sequence so `"BOOT SEQUENCE INITIATED"` -> `"READY..."` renders cleanly unobstructed.
+            // and `MissionFanfare(Accepted)` until `p1.init` `"health"` finishes its `12.0 s`
+            // boot sequence (`44.87 + 12.0 = 56.87 s <= 57.25 s`) so `"BOOT SEQUENCE INITIATED"`
+            // -> `"READY..."` completes cleanly BEFORE Claptrap begins escort (`UNVERIFIED`).
             self.trigger_glacial_echo_handover(ct_pos, true);
         }
         if next_t < OPENING_ACT2_DURATION_SEC {
@@ -5280,7 +5353,11 @@ impl EarlyCampaignController {
                     "Claptrap",
                     "Echo-Claptrap",
                     "[UNVERIFIED] Claptrap remarks on his front door security scan.",
-                    DialogDelivery { is_echo: false, priority: 88, duration_sec: 3.0 },
+                    DialogDelivery {
+                        is_echo: false,
+                        priority: 88,
+                        duration_sec: constants::VO_EP1_ADDED_SECURITY_DURATION_SEC,
+                    },
                     Some(VO_EP1_ADDED_SECURITY),
                 );
                 self.pending_kismet_signals
@@ -5303,7 +5380,10 @@ impl EarlyCampaignController {
                 doors.unlock_by_tag(DOOR_TAG_GLACIAL_SIDE_DOOR);
                 let _ = doors.set_open_by_tag(DOOR_TAG_GLACIAL_SIDE_DOOR, true);
             }
-            if next_t >= FRONT_DOOR_SCAN_DURATION_SEC {
+            // Hold Claptrap at the doorway until `VO_EP1_ADDED_SECURITY` (`1.52 + 5.22 = 6.74 s`,
+            // held to `6.75 s`) finishes before rolling into `ShelterStage` so he completes his
+            // sentence cleanly (`UNVERIFIED` host pacing).
+            if next_t >= constants::FRONT_DOOR_HOLD_DURATION_SEC {
                 self.front_door_anim_elapsed_sec = None;
                 self.claptrap_opened_front_door = true;
                 doors.unlock_by_tag(DOOR_TAG_GLACIAL_FRONT_DOOR);
@@ -5500,7 +5580,11 @@ impl EarlyCampaignController {
                     "Claptrap",
                     "Echo-Claptrap",
                     "[UNVERIFIED] Claptrap panics as Knuckle Dragger bursts into his shelter.",
-                    DialogDelivery { is_echo: false, priority: 96, duration_sec: 4.5 },
+                    DialogDelivery {
+                        is_echo: false,
+                        priority: 96,
+                        duration_sec: constants::VO_EP1_EYE_RIP_ECHO_DURATION_SEC,
+                    },
                     Some(VO_EP1_EYE_RIP_ECHO),
                 );
             }
@@ -5527,7 +5611,11 @@ impl EarlyCampaignController {
                     "Claptrap",
                     "Echo-Claptrap",
                     "[UNVERIFIED] Blinded Claptrap cries out after losing his eye and directs the Vault Hunter to the weapon cabinet.",
-                    DialogDelivery { is_echo: false, priority: 96, duration_sec: 4.5 },
+                    DialogDelivery {
+                        is_echo: false,
+                        priority: 96,
+                        duration_sec: constants::VO_EP1_EYE_RIP_BLIND_DURATION_SEC,
+                    },
                     Some(VO_EP1_EYE_RIP_BLIND),
                 );
             }

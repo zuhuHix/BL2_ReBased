@@ -602,6 +602,11 @@ pub struct LoadedWorldMapExtras {
 
 /// Maximum `AnimNotify_AkEvent` foley dispatches processed per frame (`UNVERIFIED` host bound).
 const MAX_ANIM_NOTIFY_DISPATCH_PER_FRAME: usize = 32;
+/// Minimum cooldown (seconds) per `(actor_id, event_name)` for rapid Claptrap servo/pneumatic
+/// `AnimNotify_AkEvent` cues so looping idle/wave wraps never spam noise bursts (`UNVERIFIED`).
+const ANIM_NOTIFY_SERVO_COOLDOWN_SEC: f32 = 2.0;
+/// Maximum tracked `(actor_id, event_name)` cooldown entries retained on `PlayDrawer` (`UNVERIFIED`).
+const MAX_ANIM_NOTIFY_COOLDOWN_KEYS: usize = 64;
 /// Base spatial gain for cooked `AnimNotify_AkEvent` foley on `AudioBus::Sfx` (`UNVERIFIED`).
 const ANIM_NOTIFY_FOLEY_GAIN: f32 = 0.80;
 /// Maximum spatial attenuation distance (uu) for cooked `AnimNotify_AkEvent` foley (`UNVERIFIED`).
@@ -2822,6 +2827,9 @@ pub struct PlayDrawer {
     /// Diagnostic counters for cooked `AnimNotify_AkEvent` foley dispatches & VO-prefix skips (Wave A2-1).
     pub(super) anim_notify_foley_dispatched: u64,
     pub(super) anim_notify_vo_suppressed: u64,
+    /// Per-`(actor_id, event_name)` last dispatch timestamp (s) enforcing a minimum cooldown on
+    /// rapid Claptrap servo/pneumatic notifies across looping idle/wave wraps (`UNVERIFIED`).
+    pub(super) anim_notify_servo_last_sec: std::collections::BTreeMap<(String, String), f32>,
     /// Active Eye-Rip sole audio authority flag (`Snapshot::has_cooked_eye_rip_audio_authority`).
     pub(super) has_cooked_eye_rip_audio_authority: bool,
     /// Active Eye-Rip RGB color scale flash (`Snapshot::eye_rip_color_scale`, e.g. `[3.0, 3.0, 3.0]`).
@@ -3197,6 +3205,7 @@ impl PlayDrawer {
             last_story_cast_archetype_count: 0,
             anim_notify_foley_dispatched: 0,
             anim_notify_vo_suppressed: 0,
+            anim_notify_servo_last_sec: std::collections::BTreeMap::new(),
             has_cooked_eye_rip_audio_authority: false,
             eye_rip_color_scale: None,
             hide_rotating_fan: false,
@@ -4596,8 +4605,10 @@ impl PlayDrawer {
 
     /// Drains edge-triggered cooked `AnimNotify_AkEvent` foley events from [`StoryActorLayer`]
     /// (bounded per frame) and dispatches them spatially onto `AudioBus::Sfx`, skipping VO-prefixed
-    /// events (`ak_play_vo*` / `vo_*` / `play_vo*`) so repeating VO is never re-introduced
-    /// (Wave A2-1; **UNVERIFIED**).
+    /// events (`ak_play_vo*` / `vo_*` / `play_vo*`), suppressing Claptrap's repeating
+    /// `Ak_Play_Claptrap_Run_Short_*` notifies (case-insensitive), and enforcing a minimum per-actor
+    /// cooldown on rapid servo/pneumatic notifies across looping idle/wave wraps
+    /// (Wave A2-1 / Wave 4B; **UNVERIFIED**).
     pub fn drain_and_dispatch_story_anim_notifies(&mut self) -> usize {
         let events = self.story_actors.take_anim_notify_audio_events();
         if events.is_empty() {
@@ -4615,6 +4626,7 @@ impl PlayDrawer {
                 right,
             }
         });
+        let now_sec = self.vfx_sim_time.as_secs_f32();
         let mut dispatched = 0usize;
         for ev in events.into_iter().take(MAX_ANIM_NOTIFY_DISPATCH_PER_FRAME) {
             let event_name = ev.event_name.trim();
@@ -4624,6 +4636,31 @@ impl PlayDrawer {
             if crate::audio::is_vo_event_name(event_name) {
                 self.anim_notify_vo_suppressed = self.anim_notify_vo_suppressed.saturating_add(1);
                 continue;
+            }
+            let event_lower = event_name.to_ascii_lowercase();
+            // Suppress Claptrap repeating `Ak_Play_Claptrap_Run_Short_*` notifies (e.g.
+            // `Run_Short_point5`) that cause rhythmic noise bursts on looping clips (`UNVERIFIED`).
+            if event_lower.contains("claptrap_run_short") {
+                continue;
+            }
+            let is_servo_notify = event_lower.contains("ct_servo")
+                || event_lower.contains("claptrap_pneumatic")
+                || event_lower.contains("claptrap_flaps")
+                || event_lower.contains("ct_shoulder");
+            if is_servo_notify {
+                let key = (ev.actor_id.trim().to_ascii_lowercase(), event_lower);
+                if let Some(&last_sec) = self.anim_notify_servo_last_sec.get(&key)
+                    && now_sec >= last_sec
+                    && (now_sec - last_sec) < ANIM_NOTIFY_SERVO_COOLDOWN_SEC
+                {
+                    continue;
+                }
+                if self.anim_notify_servo_last_sec.len() >= MAX_ANIM_NOTIFY_COOLDOWN_KEYS
+                    && !self.anim_notify_servo_last_sec.contains_key(&key)
+                {
+                    self.anim_notify_servo_last_sec.clear();
+                }
+                self.anim_notify_servo_last_sec.insert(key, now_sec);
             }
             if !ev.position_uu.iter().all(|c| c.is_finite()) {
                 continue;
@@ -4672,6 +4709,12 @@ impl PlayDrawer {
     /// Returns `(foley_dispatched, vo_suppressed)` diagnostic counts from `AnimNotify_AkEvent` dispatch.
     pub fn anim_notify_dispatch_counts(&self) -> (u64, u64) {
         (self.anim_notify_foley_dispatched, self.anim_notify_vo_suppressed)
+    }
+
+    /// Returns the most recently resolved render [`ViewPose`] after wake-up / Matinee camera
+    /// offsets (diagnostic helper for headless tests; **UNVERIFIED**).
+    pub fn last_view(&self) -> Option<ViewPose> {
+        self.view
     }
 
     /// Read-only access to the attached [`SceneRenderer`], if any.
@@ -7405,11 +7448,7 @@ fn append_matinee_director_fade_rect(
 
 /// Standing player collision capsule half-height (uu above feet; Maya's `CollisionHeight = 80.0`).
 const PLAYER_CAPSULE_HALF_HEIGHT_UU: f64 = 80.0;
-/// Host floor-clearance safety bound (uu above spawn feet) during the `Glacial_P` opening snow wake-up,
-/// keeping the camera and its `10 uu` near clip plane safely above sloped snow terrain even when
-/// `Hands_Siren`'s `Camera` bone (`166.7 uu` standing vs `144-150 uu` pawn standing eye) drops `-140.7 uu`
-/// (**UNVERIFIED**).
-const INTRO_CAMERA_MIN_FEET_CLEARANCE_UU: f64 = 36.0;
+use crate::anim::arms::INTRO_CAMERA_MIN_FEET_CLEARANCE_UU;
 /// Host horizontal sanity bound (`|dX|, |dY| <= 60 uu`) for cooked intro `Camera` bone displacement
 /// (all 902 frames of `ClaptrapIntro` stay within `dX in [-0.01, +41.9]`, `dY in [-8.5, +7.2]`; **UNVERIFIED**).
 const INTRO_CAMERA_MAX_HORIZ_OFFSET_UU: f64 = 60.0;
@@ -7417,14 +7456,17 @@ const INTRO_CAMERA_MAX_HORIZ_OFFSET_UU: f64 = 60.0;
 /// Resolves opening wake-up camera full 6-DOF `(world_pos_offset_uu, rot_offset)` from the cooked
 /// `Camera` bone displacement (`ArmsLayer::active_intro_camera_delta_6dof`) across the full
 /// `30.0667 s` `Act1SnowWake` duration with smooth `1.0 s` (`UNARMED_INTRO_BLEND_OUT_SECS`) tail
-/// blend-out, yaw rotation of `[dX, dY, dZ]`, eye-height scaling (capped at `1.0` so standing
-/// `STANDING_EYE_HEIGHT = 70.0` does not over-scale cooked `Camera` bone motion), horizontal sanity
-/// bounds (`±60 uu`), and a snow-surface ground-clearance floor (`>= 36 uu` above spawn feet;
+/// blend-out for position, early `rot_offset` blend-out completing cleanly by
+/// [`crate::early_campaign::OPENING_ACT1_LOOK_UNLOCK_SEC`] (`27.40 s`) so player mouse look never
+/// fights `Camera` bone rotation during `27.40..30.07 s`, yaw rotation of `[dX, dY, dZ]`,
+/// eye-height scaling (capped at `1.0` so standing `STANDING_EYE_HEIGHT = 70.0` does not over-scale
+/// cooked `Camera` bone motion), horizontal sanity bounds (`±60 uu`), and a snow-surface
+/// ground-clearance floor (`>= 18 uu` above spawn feet via [`INTRO_CAMERA_MIN_FEET_CLEARANCE_UU`];
 /// **UNVERIFIED**).
 ///
 /// Falls back to [`crate::early_campaign::wake_camera_offset`] ONLY when no native arms intro clip
-/// delta is available (headless / synthetic tests; lane W5-INT / W5-2 / W5-4 / W6-3; **UNVERIFIED**).
-fn resolve_wake_camera_offset(
+/// delta is available (headless / synthetic tests; lane W5-INT / W5-2 / W5-4 / W6-3 / W4B; **UNVERIFIED**).
+pub(crate) fn resolve_wake_camera_offset(
     elapsed: f32,
     clip_duration_secs: Option<f32>,
     intro_delta_6dof: Option<([f32; 3], Rotator)>,
@@ -7457,6 +7499,18 @@ fn resolve_wake_camera_offset(
         } else {
             1.0
         };
+        // Smoothly blend out `Camera` bone rotation offset to `0.0` before/by `27.40 s`
+        // (`OPENING_ACT1_LOOK_UNLOCK_SEC`) so mouse turning never fights `rot_off` during
+        // `27.40..30.0667 s` (`UNVERIFIED` host blend).
+        let rot_end = crate::early_campaign::OPENING_ACT1_LOOK_UNLOCK_SEC.min(dur);
+        let rot_blend = blend_out.min(rot_end).max(1e-4);
+        let rot_weight = if elapsed >= rot_end {
+            0.0
+        } else if elapsed > rot_end - rot_blend {
+            f64::from(((rot_end - elapsed) / rot_blend).clamp(0.0, 1.0))
+        } else {
+            1.0
+        };
         let effective_eye_height = if eye_height_uu.is_finite() && eye_height_uu > 0.0 {
             f64::from(eye_height_uu)
         } else {
@@ -7467,7 +7521,7 @@ fn resolve_wake_camera_offset(
         // shorter/crouched eye heights.
         let eye_scale = (effective_eye_height / 64.0).clamp(0.5, 1.0);
         // Host snow-surface ground-clearance safety bound (UNVERIFIED): keep camera eye at least
-        // `INTRO_CAMERA_MIN_FEET_CLEARANCE_UU` (36 uu) above spawn feet (`feet_z = eye_z - (80 + eye_height)`).
+        // `INTRO_CAMERA_MIN_FEET_CLEARANCE_UU` (18 uu) above spawn feet (`feet_z = eye_z - (80 + eye_height)`).
         let max_safe_drop_z = (PLAYER_CAPSULE_HALF_HEIGHT_UU + effective_eye_height
             - INTRO_CAMERA_MIN_FEET_CLEARANCE_UU)
             .max(0.0);
@@ -7484,9 +7538,9 @@ fn resolve_wake_camera_offset(
         ];
         if world_offset.iter().all(|c| c.is_finite()) {
             let rot_offset = Rotator::new(
-                trunc_i32_f64(f64::from(drot.pitch) * tail_weight),
-                trunc_i32_f64(f64::from(drot.yaw) * tail_weight),
-                trunc_i32_f64(f64::from(drot.roll) * tail_weight),
+                trunc_i32_f64(f64::from(drot.pitch) * rot_weight),
+                trunc_i32_f64(f64::from(drot.yaw) * rot_weight),
+                trunc_i32_f64(f64::from(drot.roll) * rot_weight),
             );
             return (world_offset, rot_offset);
         }
@@ -11603,8 +11657,17 @@ mod tests {
         assert!((pos_6dof[0] - 20.0).abs() < 1e-3 && (pos_6dof[1] - (-4.0)).abs() < 1e-3);
         assert!((pos_6dof[2] - (-80.0)).abs() < 1e-3, "got dz={}", pos_6dof[2]);
         assert_eq!(rot_6dof, Rotator::new(-4364, 3416, -1159));
-        // Tail 1.0 s blend-out at t = 29.5667 s (halfway through final 1.0 s) scales by 0.5x and
-        // settles to zero at t >= clip duration.
+        // Rotation blends out smoothly across `26.40..27.40 s` (halfway at `26.90 s` = 0.5x) so
+        // `rot_off` is strictly zero at/after `27.40 s` (`is_opening_look_locked() == false`),
+        // while position tail blend-out at `29.5667 s` scales by 0.5x and settles to zero at dur.
+        let (_, rot_mid_blend) = resolve_wake_camera_offset(
+            26.90,
+            Some(30.0667),
+            Some(([0.0, 0.0, -100.0], Rotator::new(2000, -1000, 600))),
+            0,
+            64.0,
+        );
+        assert!((rot_mid_blend.pitch - 1000).abs() <= 2);
         let (pos_tail, rot_tail) = resolve_wake_camera_offset(
             29.5667,
             Some(30.0667),
@@ -11613,7 +11676,7 @@ mod tests {
             64.0,
         );
         assert!((pos_tail[2] - (-50.0)).abs() < 1.0, "expected midpoint tail blend, got {}", pos_tail[2]);
-        assert!((rot_tail.pitch - 1000).abs() <= 2);
+        assert_eq!(rot_tail, Rotator::new(0, 0, 0), "rot_off must be zero once mouse look unlocks at 27.40 s");
         assert_eq!(
             resolve_wake_camera_offset(
                 30.0667,
@@ -12054,8 +12117,8 @@ mod tests {
     #[test]
     fn resolve_wake_camera_offset_enforces_snow_surface_ground_clearance_floor() {
         // 1. Standing at eye_height_uu = 64.0 (standing eye = feet_z + 80 + 64 = feet_z + 144):
-        //    even an extreme -150 uu clip drop must clamp world_offset[2] to -108 uu so eye_z
-        //    never drops below feet_z + INTRO_CAMERA_MIN_FEET_CLEARANCE_UU (36 uu).
+        //    even an extreme -150 uu clip drop must clamp world_offset[2] to -126 uu so eye_z
+        //    never drops below feet_z + INTRO_CAMERA_MIN_FEET_CLEARANCE_UU (18 uu).
         let feet_z = 250.0_f32;
         let standing_eye_64 = feet_z + (PLAYER_CAPSULE_HALF_HEIGHT_UU as f32) + 64.0;
         let (off_150, rot_150) = resolve_wake_camera_offset(
@@ -12067,19 +12130,19 @@ mod tests {
         );
         let eye_z_150 = standing_eye_64 + off_150[2];
         assert!(
-            (off_150[2] - (-108.0)).abs() < 1e-3,
-            "expected -150 uu drop clamped to -108 uu at eye_height=64, got {:?}",
+            (off_150[2] - (-126.0)).abs() < 1e-3,
+            "expected -150 uu drop clamped to -126 uu at eye_height=64, got {:?}",
             off_150
         );
         assert!(
             eye_z_150 >= feet_z + (INTRO_CAMERA_MIN_FEET_CLEARANCE_UU as f32) - 1e-3,
-            "eye_z ({eye_z_150:?}) must stay >= feet_z + 36 uu"
+            "eye_z ({eye_z_150:?}) must stay >= feet_z + 18 uu"
         );
         assert_eq!(rot_150, Rotator::new(-4000, 1200, -500));
 
         // 2. Live Maya standing eye height (STANDING_EYE_HEIGHT = 70.0 -> standing eye = feet_z + 150):
         //    a -140.7 uu drop must NOT be amplified by 70/64 (which used to push eye_z below feet_z)
-        //    and must clamp cleanly to -114 uu (eye_z = feet_z + 36 uu).
+        //    and must clamp cleanly to -132 uu (eye_z = feet_z + 18 uu).
         let standing_eye_70 =
             feet_z + (PLAYER_CAPSULE_HALF_HEIGHT_UU as f32) + (crate::down::STANDING_EYE_HEIGHT as f32);
         let (off_maya, _) = resolve_wake_camera_offset(
@@ -12095,12 +12158,12 @@ mod tests {
             "standing eye_height=70 must not amplify horizontal displacement by 70/64, got {off_maya:?}"
         );
         assert!(
-            (off_maya[2] - (-114.0)).abs() < 1e-3,
-            "expected -140.7 uu drop clamped to -114 uu at eye_height=70, got {off_maya:?}"
+            (off_maya[2] - (-132.0)).abs() < 1e-3,
+            "expected -140.7 uu drop clamped to -132 uu at eye_height=70, got {off_maya:?}"
         );
         assert!(
             eye_z_maya >= feet_z + (INTRO_CAMERA_MIN_FEET_CLEARANCE_UU as f32) - 1e-3,
-            "Maya eye_z ({eye_z_maya:?}) must stay >= feet_z + 36 uu"
+            "Maya eye_z ({eye_z_maya:?}) must stay >= feet_z + 18 uu"
         );
 
         // 3. Extreme horizontal displacements are bounded to +/- 60 uu while safe drops and positive
