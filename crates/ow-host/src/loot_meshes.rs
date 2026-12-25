@@ -5695,6 +5695,17 @@ impl WorldPickupMeshLayer {
         !self.active_draws.is_empty()
     }
 
+    /// True when at least one opaque 3D pickup mesh is prepared for Pass 2 (`scene`).
+    pub fn has_ready_opaque_draws(&self) -> bool {
+        !self.active_draws.is_empty()
+    }
+
+    /// True when at least one translucent additive Borderlands rarity loot beam is prepared for
+    /// the post-fog / post-ink translucent pass (`post_ink_translucent`).
+    pub fn has_ready_beam_draws(&self) -> bool {
+        self.last_beam_fx_vertex_count() > 0
+    }
+
     /// Cumulative GPU allocations for the additive loot beam FX pipeline/buffers (stays `1` for
     /// a steady target format; zero per-frame allocations).
     pub fn beam_fx_gpu_allocations(&self) -> u64 {
@@ -6296,17 +6307,35 @@ impl WorldPickupMeshLayer {
         }
     }
 
-    /// Issues draw calls for all prepared 3D world pickups and their additive loot beam halo/core/
-    /// aura/sparkle FX in the active world pass.
-    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
+    /// Issues draw calls for all prepared opaque 3D world pickup static/skeletal meshes ONLY
+    /// (for Pass 2 `scene` so pickup meshes write reverse-Z depth and receive directional shadows,
+    /// `HeightFog`, and `#000000` comic ink outlines).
+    pub fn draw_opaque_meshes(&self, pass: &mut wgpu::RenderPass<'_>) {
         for (key, slot_idx) in &self.active_draws {
             if let Some(slot) = self.pools.get(key).and_then(|p| p.get(*slot_idx)) {
                 slot.mesh.draw_in(pass);
             }
         }
+    }
+
+    /// Issues draw calls for all prepared translucent additive Borderlands rarity loot beams
+    /// (base halo pool, tapered core/aura spire, and top diamond sparkle) ONLY, intended for the
+    /// post-fog / post-ink translucent pass (`post_ink_translucent`) with read-only reverse-Z
+    /// scene depth testing (`CompareFunction::GreaterEqual`, `depth_write_enabled: false`;
+    /// **UNVERIFIED** host blend/depth tuning) so beams still occlude behind opaque geometry
+    /// without being crushed by background-depth height fog or receiving black Sobel ink lines.
+    pub fn draw_loot_beams(&self, pass: &mut wgpu::RenderPass<'_>) {
         if let Some(bfx) = &self.beam_fx {
             bfx.draw_in(pass);
         }
+    }
+
+    /// Issues draw calls for all prepared 3D world pickups and their additive loot beam halo/core/
+    /// aura/sparkle FX in a single render pass (kept for backward compatibility; prefer
+    /// [`Self::draw_opaque_meshes`] in Pass 2 + [`Self::draw_loot_beams`] in `post_ink_translucent`).
+    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
+        self.draw_opaque_meshes(pass);
+        self.draw_loot_beams(pass);
     }
 }
 

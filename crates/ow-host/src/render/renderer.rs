@@ -2448,6 +2448,17 @@ impl SceneRenderer {
         &self.shared_resources.shadow_sampler
     }
 
+    /// Borrowed bind group (`@group(0) @binding(0)`) carrying the active frame's directional sun
+    /// shadow view-projection matrix (`mat4x4<f32>`) for Pass 0 `shadow_casters` callbacks.
+    pub fn shadow_globals_bind_group(&self) -> &wgpu::BindGroup {
+        &self.shadow_globals_group
+    }
+
+    /// Borrowed bind group layout paired with [`Self::shadow_globals_bind_group`].
+    pub fn shadow_globals_bind_group_layout(&self) -> &wgpu::BindGroupLayout {
+        &self.shared_resources.shadow_globals_layout
+    }
+
     fn effective_frame_lighting(&self) -> (Lighting, f32, f32, Option<[f32; 3]>) {
         let mut lit = self.lighting;
         let ov = &self.live_overrides;
@@ -3520,6 +3531,52 @@ impl SceneRenderer {
     ) where
         F: FnOnce(&mut wgpu::CommandEncoder, &wgpu::TextureView) -> Option<wgpu::TextureView>,
     {
+        let mut vm_once = Some(viewmodel_pass);
+        let mut vm_cb = |enc: &mut wgpu::CommandEncoder, hdr: &wgpu::TextureView| {
+            vm_once.take().and_then(|f| f(enc, hdr))
+        };
+        self.encode_with_hooks(
+            device,
+            queue,
+            encoder,
+            target,
+            size,
+            view_proj,
+            eye,
+            backdrop,
+            ScenePassHooks {
+                shadow_casters: None,
+                world_opaque: Some(world),
+                post_ink_translucent: None,
+                viewmodel_pass: Some(&mut vm_cb),
+            },
+        );
+    }
+
+    /// Full multi-pass scene render entry point exposing optional zero-allocation callbacks for:
+    /// - Pass 0 (`directional_shadow_pass`, `Depth32Float`) via `hooks.shadow_casters`,
+    /// - Pass 2 (`scene` opaque pass, HDR color + depth write) via `hooks.world_opaque`,
+    /// - Pass 7 (`post_ink_translucent`, HDR color + **read-only** scene depth test AFTER Pass 3
+    ///   `fullscreen_height_fog`, Pass 5 `scene_blended`, and Pass 6 `post_fog_edge_apply`) via
+    ///   `hooks.post_ink_translucent`, and
+    /// - Foreground HDR viewmodel pass via `hooks.viewmodel_pass`.
+    ///
+    /// When `hooks.shadow_casters` and `hooks.post_ink_translucent` are `None`, no extra GPU
+    /// render passes are opened, preserving bit-identical output against the opaque baseline
+    /// (**UNVERIFIED** against live `Borderlands2.exe` pass ordering).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_with_hooks(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        size: (u32, u32),
+        view_proj: &Mat4,
+        eye: [f32; 3],
+        backdrop: crate::postprocess::InventoryBackdropParams,
+        mut hooks: ScenePassHooks<'_>,
+    ) {
         self.flush_dirty_actor_visibility(queue);
         let sky_tod = self.sky_time_of_day();
         let (mut eff_lighting, raw_shadow_strength, shadow_bias, sky_tint_rgb) =
@@ -3554,10 +3611,11 @@ impl SceneRenderer {
             .sun[0]
             .max(eff_lighting.sun[1])
             .max(eff_lighting.sun[2]);
+        let has_shadow_casters = hooks.shadow_casters.is_some();
         let shadow_vp_opt = if shadow_strength > 0.0
             && sun_peak.is_finite()
             && sun_peak > 1e-4
-            && self.instances.is_some()
+            && (self.instances.is_some() || has_shadow_casters)
             && size.0 > 0
             && size.1 > 0
         {
@@ -3878,30 +3936,31 @@ impl SceneRenderer {
         // Pass 0: Real-time 2048x2048 directional sun shadow map pass (opaque + masked casters
         // inside the texel-snapped orthographic shadow frustum; skips sky & blended geometry).
         // Uses pre-sorted `shadow_opaque_batches` (by mesh) and `shadow_masked_batches` (by
-        // material, mesh) to minimize redundant GPU buffer/bind-group switches.
-        if shadow_active
-            && let Some(instances) = &self.instances
-        {
+        // material, mesh) to minimize redundant GPU buffer/bind-group switches, then invokes any
+        // caller-supplied `shadow_casters` callback (e.g. real-time skinned character shadows).
+        if shadow_active && (self.instances.is_some() || hooks.shadow_casters.is_some()) {
             let shadow_frustum = Frustum::from_view_proj(&shadow_vp);
             self.shadow_opaque_scratch.clear();
             self.shadow_masked_scratch.clear();
-            for &i in &self.shadow_opaque_batches {
-                let b = &self.batches[i];
-                if let Some((min, max)) = b.bounds
-                    && !shadow_frustum.intersects_prevalidated_aabb(min, max)
-                {
-                    continue;
+            if self.instances.is_some() {
+                for &i in &self.shadow_opaque_batches {
+                    let b = &self.batches[i];
+                    if let Some((min, max)) = b.bounds
+                        && !shadow_frustum.intersects_prevalidated_aabb(min, max)
+                    {
+                        continue;
+                    }
+                    self.shadow_opaque_scratch.push(i);
                 }
-                self.shadow_opaque_scratch.push(i);
-            }
-            for &i in &self.shadow_masked_batches {
-                let b = &self.batches[i];
-                if let Some((min, max)) = b.bounds
-                    && !shadow_frustum.intersects_prevalidated_aabb(min, max)
-                {
-                    continue;
+                for &i in &self.shadow_masked_batches {
+                    let b = &self.batches[i];
+                    if let Some((min, max)) = b.bounds
+                        && !shadow_frustum.intersects_prevalidated_aabb(min, max)
+                    {
+                        continue;
+                    }
+                    self.shadow_masked_scratch.push(i);
                 }
-                self.shadow_masked_scratch.push(i);
             }
             let mut spass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("directional_shadow_pass"),
@@ -3917,59 +3976,64 @@ impl SceneRenderer {
                 ..Default::default()
             });
             spass.set_bind_group(0, &self.shadow_globals_group, &[]);
-            spass.set_vertex_buffer(1, instances.slice(..));
-            if !self.shadow_opaque_scratch.is_empty() {
-                spass.set_pipeline(&self.shared_resources.shadow_opaque_pipeline);
-                let mut bound_mesh: Option<u32> = None;
-                for &batch_idx in &self.shadow_opaque_scratch {
-                    let b = &self.batches[batch_idx];
-                    let Some(mesh) = self.meshes.get(b.key.mesh as usize) else {
-                        continue;
-                    };
-                    if bound_mesh != Some(b.key.mesh) {
-                        let vslice = self.vertex_arenas[mesh.vertices.arena]
-                            .slice(mesh.vertices.range.clone());
-                        let islice = self.index_arenas[mesh.indices.arena]
-                            .slice(mesh.indices.range.clone());
-                        spass.set_vertex_buffer(0, vslice);
-                        spass.set_index_buffer(islice, wgpu::IndexFormat::Uint32);
-                        bound_mesh = Some(b.key.mesh);
+            if let Some(instances) = &self.instances {
+                spass.set_vertex_buffer(1, instances.slice(..));
+                if !self.shadow_opaque_scratch.is_empty() {
+                    spass.set_pipeline(&self.shared_resources.shadow_opaque_pipeline);
+                    let mut bound_mesh: Option<u32> = None;
+                    for &batch_idx in &self.shadow_opaque_scratch {
+                        let b = &self.batches[batch_idx];
+                        let Some(mesh) = self.meshes.get(b.key.mesh as usize) else {
+                            continue;
+                        };
+                        if bound_mesh != Some(b.key.mesh) {
+                            let vslice = self.vertex_arenas[mesh.vertices.arena]
+                                .slice(mesh.vertices.range.clone());
+                            let islice = self.index_arenas[mesh.indices.arena]
+                                .slice(mesh.indices.range.clone());
+                            spass.set_vertex_buffer(0, vslice);
+                            spass.set_index_buffer(islice, wgpu::IndexFormat::Uint32);
+                            bound_mesh = Some(b.key.mesh);
+                        }
+                        let base = b.base_instance;
+                        let first = b.first_index;
+                        spass.draw_indexed(first..first + b.index_count, 0, base..base + b.instances);
                     }
-                    let base = b.base_instance;
-                    let first = b.first_index;
-                    spass.draw_indexed(first..first + b.index_count, 0, base..base + b.instances);
+                }
+                if !self.shadow_masked_scratch.is_empty() {
+                    spass.set_pipeline(&self.shared_resources.shadow_masked_pipeline);
+                    let mut bound_mat: Option<Option<u32>> = None;
+                    let mut bound_mesh: Option<u32> = None;
+                    for &batch_idx in &self.shadow_masked_scratch {
+                        let b = &self.batches[batch_idx];
+                        let Some(mesh) = self.meshes.get(b.key.mesh as usize) else {
+                            continue;
+                        };
+                        let resolved_mat = b.resolved_material;
+                        if bound_mat != Some(resolved_mat) {
+                            let group = resolved_mat
+                                .and_then(|m| self.material_groups.get(m as usize))
+                                .unwrap_or(&self.default_group);
+                            spass.set_bind_group(1, group, &[]);
+                            bound_mat = Some(resolved_mat);
+                        }
+                        if bound_mesh != Some(b.key.mesh) {
+                            let vslice = self.vertex_arenas[mesh.vertices.arena]
+                                .slice(mesh.vertices.range.clone());
+                            let islice = self.index_arenas[mesh.indices.arena]
+                                .slice(mesh.indices.range.clone());
+                            spass.set_vertex_buffer(0, vslice);
+                            spass.set_index_buffer(islice, wgpu::IndexFormat::Uint32);
+                            bound_mesh = Some(b.key.mesh);
+                        }
+                        let base = b.base_instance;
+                        let first = b.first_index;
+                        spass.draw_indexed(first..first + b.index_count, 0, base..base + b.instances);
+                    }
                 }
             }
-            if !self.shadow_masked_scratch.is_empty() {
-                spass.set_pipeline(&self.shared_resources.shadow_masked_pipeline);
-                let mut bound_mat: Option<Option<u32>> = None;
-                let mut bound_mesh: Option<u32> = None;
-                for &batch_idx in &self.shadow_masked_scratch {
-                    let b = &self.batches[batch_idx];
-                    let Some(mesh) = self.meshes.get(b.key.mesh as usize) else {
-                        continue;
-                    };
-                    let resolved_mat = b.resolved_material;
-                    if bound_mat != Some(resolved_mat) {
-                        let group = resolved_mat
-                            .and_then(|m| self.material_groups.get(m as usize))
-                            .unwrap_or(&self.default_group);
-                        spass.set_bind_group(1, group, &[]);
-                        bound_mat = Some(resolved_mat);
-                    }
-                    if bound_mesh != Some(b.key.mesh) {
-                        let vslice = self.vertex_arenas[mesh.vertices.arena]
-                            .slice(mesh.vertices.range.clone());
-                        let islice = self.index_arenas[mesh.indices.arena]
-                            .slice(mesh.indices.range.clone());
-                        spass.set_vertex_buffer(0, vslice);
-                        spass.set_index_buffer(islice, wgpu::IndexFormat::Uint32);
-                        bound_mesh = Some(b.key.mesh);
-                    }
-                    let base = b.base_instance;
-                    let first = b.first_index;
-                    spass.draw_indexed(first..first + b.index_count, 0, base..base + b.instances);
-                }
+            if let Some(shadow_casters) = hooks.shadow_casters.as_deref_mut() {
+                shadow_casters(&mut spass, &shadow_vp);
             }
         }
 
@@ -4740,7 +4804,9 @@ impl SceneRenderer {
                 bsp.draw_bound(&mut pass);
             }
             // The world objects drawn by the caller (encode_with) — opaque pawns & world actors.
-            world(&mut pass);
+            if let Some(world_opaque) = hooks.world_opaque.as_deref_mut() {
+                world_opaque(&mut pass);
+            }
         }
 
         // Pass 3: Exact BL2 fullscreen `HeightFog` pass (disjoint slabs, sharp ceiling, view-space
@@ -5159,7 +5225,40 @@ impl SceneRenderer {
             epass.set_bind_group(0, &cached.edge_apply_world_bg, &[]);
             epass.draw(0..3, 0..1);
         }
-        let returned_vm_depth = viewmodel_pass(encoder, &scene_color_view);
+
+        // Pass 7: Post-fog & post-ink translucent VFX / rarity loot beam / camera-lens splat pass.
+        // Executes AFTER Pass 3 (`fullscreen_height_fog`), Pass 5 (`scene_blended`), and
+        // `post_fog_edge_apply` targeting the HDR scene color attachment (`Load`/`Store`) with
+        // **read-only** reverse-Z scene depth testing (`depth_ops: None`) so near VFX & loot
+        // beams still occlude cleanly behind opaque geometry while staying immune to background-
+        // depth height fog attenuation and `#000000` Sobel comic ink outlines (**UNVERIFIED**
+        // against live `Borderlands2.exe` pass ordering).
+        if let Some(post_ink_translucent) = hooks.post_ink_translucent.as_deref_mut() {
+            let mut tpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("post_ink_translucent"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &scene_color_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth,
+                    depth_ops: None,
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            post_ink_translucent(&mut tpass);
+        }
+
+        let returned_vm_depth = hooks
+            .viewmodel_pass
+            .as_deref_mut()
+            .and_then(|vm| vm(encoder, &scene_color_view));
         let fallback_vm_depth = self.pending_vm_depth.take();
         let vm_depth = returned_vm_depth.or(fallback_vm_depth);
         if vm_depth.is_none() {
@@ -5351,6 +5450,42 @@ impl SceneRenderer {
         drop(data);
         readback.unmap();
         Ok(out)
+    }
+}
+
+/// Optional per-frame pass callbacks supplied to [`SceneRenderer::encode_with_hooks`]
+/// (zero heap allocation; any omitted hook defaults to a no-op with zero GPU pass overhead).
+pub struct ScenePassHooks<'a> {
+    /// Pass 0 (`directional_shadow_pass`, `Depth32Float`, `Clear(1.0)`): optional external
+    /// directional shadow casters (e.g. real-time skinned characters) drawn into the directional
+    /// sun shadow map using the frame's directional shadow view-projection matrix (`&Mat4`).
+    pub shadow_casters: Option<&'a mut dyn FnMut(&mut wgpu::RenderPass<'_>, &Mat4)>,
+    /// Pass 2 (`scene`, HDR color + reverse-Z `Depth32Float` write): opaque world actors,
+    /// pawns, props, containers, and opaque pickup static meshes that receive depth write,
+    /// `HeightFog`, and world `EdgeApply` comic ink outlines.
+    pub world_opaque: Option<&'a mut dyn FnMut(&mut wgpu::RenderPass<'_>)>,
+    /// Pass 7 (`post_ink_translucent`, HDR color `Load`/`Store` + **read-only** reverse-Z
+    /// `Depth32Float` testing): translucent VFX, additive Borderlands rarity loot beams, and
+    /// camera-lens snow splats that execute AFTER Pass 3 (`fullscreen_height_fog`), Pass 5
+    /// (`scene_blended`), and `post_fog_edge_apply`, so they occlude cleanly behind opaque
+    /// geometry without background-depth fog attenuation or `#000000` Sobel comic ink lines.
+    pub post_ink_translucent: Option<&'a mut dyn FnMut(&mut wgpu::RenderPass<'_>)>,
+    /// Foreground HDR first-person viewmodel pass invoked after `post_ink_translucent` and before
+    /// `foreground_edge_apply` + `PostProcessPass` resolve, returning an optional foreground
+    /// reverse-Z `Depth32Float` view for viewmodel-isolated comic ink.
+    pub viewmodel_pass: Option<
+        &'a mut dyn FnMut(&mut wgpu::CommandEncoder, &wgpu::TextureView) -> Option<wgpu::TextureView>,
+    >,
+}
+
+impl Default for ScenePassHooks<'_> {
+    fn default() -> Self {
+        Self {
+            shadow_casters: None,
+            world_opaque: None,
+            post_ink_translucent: None,
+            viewmodel_pass: None,
+        }
     }
 }
 

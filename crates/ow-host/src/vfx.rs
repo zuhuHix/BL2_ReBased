@@ -466,7 +466,11 @@ fn vs_world(v: VertexIn) -> VertexOut {
 @vertex
 fn vs_screen(v: VertexIn) -> VertexOut {
     var out: VertexOut;
-    out.clip = vec4<f32>(v.position.x, v.position.y, 0.0, 1.0);
+    // Place camera-lens snow splats strictly inside clip depth near the reverse-Z near clip plane
+    // (`z = 0.999`; UNVERIFIED host lens-overlay depth constant) paired with
+    // `CompareFunction::Always` and `depth_write_enabled: Some(false)` so lens splats bypass world
+    // depth testing cleanly in `post_ink_translucent` and never clip into nearby walls or snow.
+    out.clip = vec4<f32>(v.position.x, v.position.y, 0.999, 1.0);
     out.uv = v.uv;
     out.color = v.color;
     out.style = v.style;
@@ -556,6 +560,7 @@ fn fs_screen_splat(in: VertexOut) -> @location(0) vec4<f32> {
         let diss_luma = max(diss_rgb.r, max(diss_rgb.g, diss_rgb.b));
         let erode = smoothstep(melt - 0.14, melt + 0.18, diss_luma);
         let mask = smoothstep(0.08, 0.58, splat_luma) * erode * edge_feather;
+        // Host-tuned lens-splat alpha ceiling (0.38; UNVERIFIED against running game).
         let out_alpha = clamp(mask * in.color.a, 0.0, 0.38);
         if (out_alpha <= 0.004) {
             discard;
@@ -566,6 +571,7 @@ fn fs_screen_splat(in: VertexOut) -> @location(0) vec4<f32> {
         let ang = select(0.0, atan2(uv.y, uv.x), r > 1e-5);
         let crystal = 0.80 + 0.20 * cos(ang * 6.0 + f32(tile));
         let core = (1.0 - smoothstep(0.18, 0.72, r / crystal)) * (1.0 - melt * 0.92);
+        // Host-tuned analytic lens-splat alpha ceiling (0.34; UNVERIFIED against running game).
         let out_alpha = clamp(core * edge_feather * in.color.a, 0.0, 0.34);
         if (out_alpha <= 0.004) {
             discard;
@@ -8404,10 +8410,23 @@ impl VfxRenderer {
             + ambient_add_quads)
     }
 
-    /// Draws all staged persistent impact decals, ambient atmospheric wisps, alpha-blended surface impact
-    /// plumes, 3D Phaselock vortex geometry, and additive quad VFX into an active scene render pass
-    /// (`Depth32Float`, reverse-Z). Safe no-op when nothing is staged.
-    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
+    /// True when any staged world VFX, 3D Phaselock vortex, or camera-lens splat draw is active.
+    pub fn has_active_draws(&self) -> bool {
+        self.active_decal_index_count > 0
+            || self.active_ambient_alpha_index_count > 0
+            || self.active_weather_alpha_index_count > 0
+            || self.active_combat_alpha_index_count > 0
+            || (self.phaselock_active && self.phaselock_index_count > 0)
+            || self.active_ambient_add_index_count > 0
+            || self.active_quad_index_count > 0
+            || self.active_screen_splat_index_count > 0
+    }
+
+    /// Draws all staged world-space translucent VFX (impact decals, ambient atmospheric wisps,
+    /// cooked SubUV snowfall/gusts, alpha-blended surface impact plumes, 3D Phaselock vortex, and
+    /// additive combat/ambient quad VFX) into a reverse-Z depth-tested render pass (depth-write OFF;
+    /// intended for `post_ink_translucent` with read-only scene depth). Safe no-op when empty.
+    pub fn draw_world_vfx(&self, pass: &mut wgpu::RenderPass<'_>) {
         if self.active_decal_index_count > 0 {
             pass.set_pipeline(&self.alpha_quad_pipeline);
             pass.set_bind_group(0, &self.quad_globals_group, &[]);
@@ -8479,6 +8498,12 @@ impl VfxRenderer {
             );
             pass.draw_indexed(0..self.active_quad_index_count, 0, 0..1);
         }
+    }
+
+    /// Draws staged `Part_Snow_Screen` camera-lens melting snow splats (`CompareFunction::Always`,
+    /// depth-write OFF, `z = 0.999` reverse-Z near clip; **UNVERIFIED** host depth mapping).
+    /// Safe no-op when empty.
+    pub fn draw_screen_splats(&self, pass: &mut wgpu::RenderPass<'_>) {
         if self.active_screen_splat_index_count > 0 {
             pass.set_pipeline(&self.weather_screen_pipeline);
             pass.set_bind_group(0, &self.quad_globals_group, &[]);
@@ -8490,6 +8515,15 @@ impl VfxRenderer {
             );
             pass.draw_indexed(0..self.active_screen_splat_index_count, 0, 0..1);
         }
+    }
+
+    /// Draws all staged world-space translucent VFX followed by `Part_Snow_Screen` camera-lens
+    /// splats into an active HDR scene render pass (`Depth32Float`, reverse-Z, depth-write OFF;
+    /// intended for `SceneRenderer`'s post-fog / post-ink `post_ink_translucent` pass). Safe no-op
+    /// when nothing is staged.
+    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
+        self.draw_world_vfx(pass);
+        self.draw_screen_splats(pass);
     }
 }
 

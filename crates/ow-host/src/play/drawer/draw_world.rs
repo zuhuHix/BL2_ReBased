@@ -737,22 +737,24 @@ pub(in crate::play) fn draw_world(
     let draw_podium = podium_maya.ready_to_draw;
     let draw_story_actors = story_actors.has_ready_draws();
     let draw_loot_containers = loot_container_meshes.has_ready_draws();
-    let draw_world_pickups =
-        world_pickups.has_ready_draws() || world_pickups.last_beam_fx_vertex_count() > 0;
+    let draw_world_pickups_opaque = world_pickups.has_ready_opaque_draws();
+    let draw_world_pickup_beams = world_pickups.has_ready_beam_draws();
+    let draw_vfx_post_ink =
+        draw_vfx && vfx_renderer.as_ref().is_some_and(VfxRenderer::has_active_draws);
     let draw_world_skeletal_props = world_skeletal_props.has_ready_draws();
     let draw_dynamic_3d_props = dynamic_3d_props
         .as_ref()
         .is_some_and(Dynamic3dPropRenderer::has_ready_draws);
-    let has_world_extras = draw_bsp
+    let has_world_opaque_extras = draw_bsp
         || pawns.is_some()
-        || draw_vfx
         || draw_rerez
         || draw_podium
         || draw_story_actors
         || draw_loot_containers
-        || draw_world_pickups
+        || draw_world_pickups_opaque
         || draw_world_skeletal_props
         || draw_dynamic_3d_props;
+    let has_post_ink_translucent = draw_world_pickup_beams || draw_vfx_post_ink;
     let bsp_ref = bsp_renderer.as_ref();
     let vfx_ref = vfx_renderer.as_ref();
     let rerez_ref: &RerezMayaRenderer = rerez_maya;
@@ -773,7 +775,7 @@ pub(in crate::play) fn draw_world(
         size.1,
         renderer.post_process().render_scale(),
     );
-    let encode_vm = |enc: &mut wgpu::CommandEncoder, hdr_target: &wgpu::TextureView| {
+    let mut encode_vm = |enc: &mut wgpu::CommandEncoder, hdr_target: &wgpu::TextureView| {
         // Forward `arms.depth_texture_view()` into L8-1's post-process viewmodel-depth ink pass so
         // world ink/SSAO never bleed onto the viewmodel and foreground edges render cleanly.
         match encode_viewmodel_pass(
@@ -799,7 +801,44 @@ pub(in crate::play) fn draw_world(
             }
         }
     };
-    renderer.encode_with_backdrop_and_viewmodel_depth(
+    let mut draw_world_opaque = |pass: &mut wgpu::RenderPass<'_>| {
+        if draw_bsp && let Some(bsp) = bsp_ref {
+            bsp.draw_bound(pass);
+        }
+        if let Some(p) = pawns.as_ref() {
+            p.draw(pass);
+        }
+        if draw_rerez {
+            rerez_ref.draw(pass);
+        }
+        if draw_podium {
+            podium_ref.draw(pass);
+        }
+        if draw_story_actors {
+            story_actors_ref.draw(pass);
+        }
+        if draw_world_skeletal_props {
+            world_skeletal_ref.draw(pass, &sm3_globals_group, sm3_sun_active);
+        }
+        if draw_loot_containers {
+            loot_containers_ref.draw(pass);
+        }
+        if draw_world_pickups_opaque {
+            world_pickups_ref.draw_opaque_meshes(pass);
+        }
+        if draw_dynamic_3d_props && let Some(dyn_props) = dynamic_3d_ref {
+            dyn_props.draw(pass);
+        }
+    };
+    let mut draw_post_ink_translucent = |pass: &mut wgpu::RenderPass<'_>| {
+        if draw_world_pickup_beams {
+            world_pickups_ref.draw_loot_beams(pass);
+        }
+        if draw_vfx_post_ink && let Some(vfx) = vfx_ref {
+            vfx.draw(pass);
+        }
+    };
+    renderer.encode_with_hooks(
         device,
         queue,
         encoder,
@@ -808,42 +847,16 @@ pub(in crate::play) fn draw_world(
         vp,
         view.eye,
         backdrop,
-        &mut |pass| {
-            if !has_world_extras {
-                return;
-            }
-            if draw_bsp && let Some(bsp) = bsp_ref {
-                bsp.draw_bound(pass);
-            }
-            if let Some(p) = pawns.as_ref() {
-                p.draw(pass);
-            }
-            if draw_rerez {
-                rerez_ref.draw(pass);
-            }
-            if draw_podium {
-                podium_ref.draw(pass);
-            }
-            if draw_story_actors {
-                story_actors_ref.draw(pass);
-            }
-            if draw_world_skeletal_props {
-                world_skeletal_ref.draw(pass, &sm3_globals_group, sm3_sun_active);
-            }
-            if draw_loot_containers {
-                loot_containers_ref.draw(pass);
-            }
-            if draw_world_pickups {
-                world_pickups_ref.draw(pass);
-            }
-            if draw_dynamic_3d_props && let Some(dyn_props) = dynamic_3d_ref {
-                dyn_props.draw(pass);
-            }
-            if draw_vfx && let Some(vfx) = vfx_ref {
-                vfx.draw(pass);
-            }
+        crate::render::ScenePassHooks {
+            shadow_casters: None,
+            world_opaque: has_world_opaque_extras.then_some(
+                &mut draw_world_opaque as &mut dyn FnMut(&mut wgpu::RenderPass<'_>),
+            ),
+            post_ink_translucent: has_post_ink_translucent.then_some(
+                &mut draw_post_ink_translucent as &mut dyn FnMut(&mut wgpu::RenderPass<'_>),
+            ),
+            viewmodel_pass: Some(&mut encode_vm),
         },
-        encode_vm,
     );
     if let Some(err) = vm_err {
         return Err(err);
