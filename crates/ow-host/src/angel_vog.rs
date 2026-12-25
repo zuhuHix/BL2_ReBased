@@ -103,15 +103,28 @@ pub const DEFAULT_LILITH_VOG_HUE: [f32; 4] = [2.35, 0.90, 2.85, 1.0];
 /// explicit movie stem (e.g. `"Ak_Play_VO_Ep2_Pt1_01_echo_Angel"` -> `"VO_Ep2_Pt1_01_echo_Angel"`).
 ///
 /// Strips any leading `"Ak_Play_"` prefix (ASCII case-insensitive) and trailing `".bik"` suffix
-/// using byte-safe ASCII checks (never slicing mid-UTF-8 codepoint), and rejects empty / `"."` /
-/// `".."` leaves.
+/// using byte-safe ASCII checks (never slicing mid-UTF-8 codepoint), and strictly rejects path
+/// traversal (`..`, `.`, leading `/` or `\`, drive/stream `:`), control characters (including NUL),
+/// empty leaves, and dot-prefixed stems.
 pub fn derive_vog_movie_stem(event_or_stem: Option<&str>) -> Option<String> {
     let raw = event_or_stem?.trim();
-    if raw.is_empty() {
+    if raw.is_empty()
+        || raw.starts_with('/')
+        || raw.starts_with('\\')
+        || raw.contains(':')
+        || raw.chars().any(char::is_control)
+    {
         return None;
     }
-    let leaf = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
-    if leaf.is_empty() || leaf == "." || leaf == ".." {
+    let mut leaf = "";
+    for seg in raw.split(['/', '\\']) {
+        let s = seg.trim();
+        if s.is_empty() || s == "." || s == ".." {
+            return None;
+        }
+        leaf = s;
+    }
+    if leaf.is_empty() {
         return None;
     }
     let leaf_bytes = leaf.as_bytes();
@@ -129,7 +142,13 @@ pub fn derive_vog_movie_stem(event_or_stem: Option<&str>) -> Option<String> {
             without_prefix
         };
     let clean = without_ext.trim();
-    if clean.is_empty() || clean == "." || clean == ".." || clean.eq_ignore_ascii_case(".bik") {
+    if clean.is_empty()
+        || clean == "."
+        || clean == ".."
+        || clean.starts_with('.')
+        || clean.contains("..")
+        || clean.eq_ignore_ascii_case(".bik")
+    {
         return None;
     }
     Some(clean.to_string())
@@ -137,7 +156,7 @@ pub fn derive_vog_movie_stem(event_or_stem: Option<&str>) -> Option<String> {
 
 /// Resolves the requested VoG movie stem for `caller` without letting unrelated NPC dialogue
 /// (e.g. Claptrap speaking while Angel's ECHO banner is active) hijack Angel/Lilith's movie stem.
-pub(crate) fn select_live_vog_movie_stem(
+pub fn select_live_vog_movie_stem(
     caller: VogCaller,
     active_dialog_speaker: Option<&str>,
     active_dialog_event: Option<&str>,
@@ -529,10 +548,7 @@ impl AngelVogState {
         let table_movie = table
             .and_then(|t| t.resolve_video_movie(clean_emote.as_deref()))
             .map(|m| m.movie_name.clone());
-        let explicit_clean = explicit_movie
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+        let explicit_clean = derive_vog_movie_stem(explicit_movie);
         let resolved_movie = explicit_clean.clone().or_else(|| table_movie.clone());
 
         self.stop_bink_movie();
@@ -616,7 +632,8 @@ impl AngelVogState {
         self.desired_visible = false;
     }
 
-    /// Immediately clears active call state, opacity, and any pushed live RGBA video frame.
+    /// Immediately clears active call state, opacity, and any pushed live RGBA video frame,
+    /// stopping and reaping any attached Bink subprocess.
     pub fn reset(&mut self) {
         self.stop_bink_movie();
         self.active_caller = None;
@@ -630,6 +647,12 @@ impl AngelVogState {
         self.flipbook_phase = 0.0;
         self.rms_driven = false;
         self.live_video_frame = None;
+    }
+
+    /// Stops and reaps any live Bink bridge subprocess and clears transient VoG state across map
+    /// transitions while preserving configured `movies_root` and loaded portrait/material assets.
+    pub fn reset_for_map_transition(&mut self) {
+        self.reset();
     }
 
     /// Advances the fade-in/out state machine and animated scanline/static clock by `dt_sec`.
@@ -1865,22 +1888,43 @@ pub fn flipbook_frame_cursor(phase_sec: f32, frame_count: u32) -> f32 {
 fn prepare_fallback_monitor_rgba(mon: &DecodedVogTexture) -> (u32, u32, Vec<u8>, bool, u32) {
     if let Some(frames) = unpack_all_angel_monitor_frames(mon)
         && let Some(&(fw, fh, _)) = frames.first()
-        && !frames.is_empty()
     {
         let frame_count = frames.len() as u32;
         if frame_count == 1 {
-            let (w, h, rgba) = frames.into_iter().next().unwrap();
-            return (w, h, rgba, true, 1);
+            if let Some((w, h, rgba)) = frames.into_iter().next() {
+                return (w, h, rgba, true, 1);
+            }
+            return (mon.width, mon.height, mon.rgba.clone(), false, 1);
         }
-        let strip_w = fw * frame_count;
-        let mut strip = vec![0u8; (strip_w * fh * 4) as usize];
+        let Some(strip_w) = fw.checked_mul(frame_count) else {
+            return (mon.width, mon.height, mon.rgba.clone(), false, 1);
+        };
+        let Some(frame_row_bytes) = (fw as usize).checked_mul(4) else {
+            return (mon.width, mon.height, mon.rgba.clone(), false, 1);
+        };
+        let Some(expected_frame_bytes) = (fh as usize).checked_mul(frame_row_bytes) else {
+            return (mon.width, mon.height, mon.rgba.clone(), false, 1);
+        };
+        let Some(strip_bytes) = (strip_w as usize)
+            .checked_mul(fh as usize)
+            .and_then(|px| px.checked_mul(4))
+        else {
+            return (mon.width, mon.height, mon.rgba.clone(), false, 1);
+        };
+        if !frames
+            .iter()
+            .all(|&(w, h, ref rgba)| w == fw && h == fh && rgba.len() == expected_frame_bytes)
+        {
+            return (mon.width, mon.height, mon.rgba.clone(), false, 1);
+        }
+        let mut strip = vec![0u8; strip_bytes];
         for (fi, &(_, _, ref rgba)) in frames.iter().enumerate() {
             let x_off = fi * (fw as usize);
             for y in 0..(fh as usize) {
-                let src_row = y * (fw as usize) * 4;
+                let src_row = y * frame_row_bytes;
                 let dst_row = (y * (strip_w as usize) + x_off) * 4;
-                strip[dst_row..dst_row + (fw as usize) * 4]
-                    .copy_from_slice(&rgba[src_row..src_row + (fw as usize) * 4]);
+                strip[dst_row..dst_row + frame_row_bytes]
+                    .copy_from_slice(&rgba[src_row..src_row + frame_row_bytes]);
             }
         }
         (strip_w, fh, strip, true, frame_count)

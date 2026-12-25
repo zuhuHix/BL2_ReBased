@@ -1152,7 +1152,11 @@ impl CombatScreenFeedbackState {
         shield_frac: f32,
         in_ffyl: bool,
     ) -> CombatVignetteOutput {
-        let dt_safe = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
+        let dt_safe = if dt.is_finite() && dt > 0.0 {
+            dt.min(MAX_DOWN_TIMING_SEC)
+        } else {
+            0.0
+        };
 
         if in_ffyl {
             self.heartbeat_cycle = 0.0;
@@ -1457,12 +1461,14 @@ impl HealthGateTimer {
         self.maintained_floor = 0.0;
     }
 
-    /// Advances the protection timer by `dt` seconds (ignoring non-finite or `<= 0.0` values).
+    /// Advances the protection timer by `dt` seconds (ignoring non-finite or `<= 0.0` values,
+    /// clamping extreme spikes to [`MAX_DOWN_TIMING_SEC`]).
     pub fn step(&mut self, dt: f32) {
         if !dt.is_finite() || dt <= 0.0 || !self.is_active() {
             return;
         }
-        self.remaining_sec = (self.remaining_sec - dt).max(0.0);
+        let dt_safe = dt.min(MAX_DOWN_TIMING_SEC);
+        self.remaining_sec = (self.remaining_sec - dt_safe).max(0.0);
         if self.remaining_sec <= 0.0 {
             self.maintained_floor = 0.0;
         }
@@ -1590,6 +1596,13 @@ pub const NEW_U_FEE_PERCENT: u64 = 7;
 /// on the 5 non-rocket/non-grenade ammo pools; `docs/verification/COMBAT_DOWN_RESPAWN.md`, **UNVERIFIED** live).
 pub const RESPAWN_AMMO_REFILL_PERCENT: f32 = 0.32;
 
+/// Upper safety bound (seconds) on timing durations and step deltas in [`HostPlayDownRuntime`]
+/// so extreme `dt` spikes (`f32::MAX`) or malformed configs can never overflow into `Inf`/`NaN`
+/// (**UNVERIFIED** host guard).
+pub const MAX_DOWN_TIMING_SEC: f32 = 3600.0;
+/// Recommended real-time single-tick `dt` clamp for [`HostPlayDownRuntime::step_clamped`],
+/// preventing a 1-frame stall from instantly skipping FFYL bleed-out (**UNVERIFIED** host guard).
+pub const HOST_PLAY_MAX_TICK_DT_SEC: f32 = 0.25;
 /// Maximum `WillowGame.int` file size read at runtime (16 MiB safety cap).
 const MAX_LOCALIZATION_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -1598,6 +1611,13 @@ const MAX_LOCALIZATION_BYTES: u64 = 16 * 1024 * 1024;
 /// AI-assisted (Antigravity / Gemini 4 Neon)).
 pub fn compute_new_u_fee(credits: u32) -> u32 {
     ((u64::from(credits) * NEW_U_FEE_PERCENT + 50) / 100).min(u64::from(credits)) as u32
+}
+
+/// Computes a safe floored `7%` New-U respawn cash fee for unsigned `u32` balances, never
+/// negative, never overflowing even at `u32::MAX`, and never exceeding `credits` (**UNVERIFIED**
+/// floor variant alongside live half-up [`compute_new_u_fee`]).
+pub const fn compute_new_u_fee_floored_u32(credits: u32) -> u32 {
+    (((credits as u64) * NEW_U_FEE_PERCENT) / 100) as u32
 }
 
 /// Computes a safe floored `7%` New-U respawn cash fee for signed `i64` balances, returning `0`
@@ -2029,11 +2049,19 @@ pub struct HostPlayDownEvent {
 }
 
 fn sanitize_positive_f32(v: f32, fallback: f32) -> f32 {
-    if v.is_finite() && v > 0.0 { v } else { fallback }
+    if v.is_finite() && v > 0.0 {
+        v.min(MAX_DOWN_TIMING_SEC)
+    } else {
+        fallback.min(MAX_DOWN_TIMING_SEC)
+    }
 }
 
 fn sanitize_non_negative_f32(v: f32, fallback: f32) -> f32 {
-    if v.is_finite() && v >= 0.0 { v } else { fallback }
+    if v.is_finite() && v >= 0.0 {
+        v.min(MAX_DOWN_TIMING_SEC)
+    } else {
+        fallback.min(MAX_DOWN_TIMING_SEC)
+    }
 }
 
 fn is_valid_station_location(location: [f64; 3]) -> bool {
@@ -2041,19 +2069,19 @@ fn is_valid_station_location(location: [f64; 3]) -> bool {
 }
 
 /// Deterministic placeholder [`ObjRef`] used by [`HostPlayDownRuntime`] when emitting a VM-free [`RespawnHandoff`].
-fn standalone_station_obj_ref() -> ObjRef {
-    static REF: std::sync::OnceLock<ObjRef> = std::sync::OnceLock::new();
+fn standalone_station_obj_ref() -> Option<ObjRef> {
+    static REF: std::sync::OnceLock<Option<ObjRef>> = std::sync::OnceLock::new();
     *REF.get_or_init(|| {
         let mut space = ObjectSpace::new();
         let cls = space
             .classes
             .define("HostStandalone.NewUStation", None, Vec::new())
-            .expect("standalone station class defines cleanly");
+            .ok()?;
         let name = space.names.intern("NewUStation");
         space
             .heap
             .alloc_stand_in(&space.classes, cls, name, Origin::Default { class: cls })
-            .expect("standalone station stand-in allocation succeeds")
+            .ok()
     })
 }
 
@@ -2451,6 +2479,54 @@ impl HostPlayDownRuntime {
         }
     }
 
+    /// Resets any active FFYL, Bleed-Out, New-U tunnel, Re-Rez, Give-Up, Second Wind, health-gate,
+    /// or combat-screen alert state back to a clean [`DownPhase::Alive`] baseline across map
+    /// transitions (e.g. `Glacial_P` -> `SouthernShelf_P` -> `Ice_P` -> `Sanctuary_P`), preserving
+    /// configuration, speed mode, localization strings, exit points, and session respawn count
+    /// (**UNVERIFIED**).
+    pub fn reset_for_map_transition(&mut self) {
+        self.phase = DownPhase::Alive;
+        self.respawn_stage = RespawnStage::None;
+        self.ffyl_remaining_sec = 0.0;
+        self.ffyl_total_sec = 0.0;
+        self.recent_downs = 0;
+        self.time_since_last_down_sec = 0.0;
+        self.phase_elapsed_sec = 0.0;
+        self.rerez_elapsed_sec = 0.0;
+        self.cost_notice_remaining_sec = 0.0;
+        self.second_wind_flash_sec = 0.0;
+        self.second_wind_invuln_sec = 0.0;
+        self.give_up_hold_sec = 0.0;
+        self.respawn_flash_sec = 0.0;
+        self.heartbeat_phase_rad = 0.0;
+        self.pending_cost_notice = None;
+        self.health_gate.clear();
+        self.combat_feedback.reset();
+    }
+
+    /// Restores `health` and `shield` to the configured New-U respawn fractions (default `100%`
+    /// HP and `100%` shield), strictly sanitizing non-finite or non-positive inputs.
+    pub fn apply_respawn_restore(
+        &self,
+        health: &mut f32,
+        max_health: f32,
+        shield: &mut f32,
+        max_shield: f32,
+    ) {
+        if max_health.is_finite() && max_health > 0.0 {
+            let frac = self.config.down_config.respawn_health_fraction.clamp(0.0, 1.0);
+            *health = (max_health * frac).clamp(0.0, max_health);
+        } else {
+            *health = 0.0;
+        }
+        if max_shield.is_finite() && max_shield > 0.0 {
+            let frac = self.config.down_config.respawn_shield_fraction.clamp(0.0, 1.0);
+            *shield = (max_shield * frac).clamp(0.0, max_shield);
+        } else {
+            *shield = 0.0;
+        }
+    }
+
     /// Deterministically enters [`RespawnStage::ReMaterializing`] at `progress = 0.0` for scripted
     /// screenshot verification of the 3rd-person `Player_ReRez` station materialization stage
     /// (AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
@@ -2596,8 +2672,12 @@ impl HostPlayDownRuntime {
             self.give_up_hold_sec = 0.0;
             return HostPlayDownEvent::default();
         }
+        if !self.give_up_hold_sec.is_finite() || self.give_up_hold_sec < 0.0 {
+            self.give_up_hold_sec = 0.0;
+        }
+        let dt_safe = dt.min(MAX_DOWN_TIMING_SEC);
         if holding {
-            self.give_up_hold_sec += dt;
+            self.give_up_hold_sec = (self.give_up_hold_sec + dt_safe).min(HOST_PLAY_GIVE_UP_HOLD_SEC);
             if self.give_up_hold_sec >= HOST_PLAY_GIVE_UP_HOLD_SEC {
                 self.phase = DownPhase::BleedingOut;
                 self.ffyl_remaining_sec = 0.0;
@@ -2609,7 +2689,7 @@ impl HostPlayDownRuntime {
                 };
             }
         } else {
-            self.give_up_hold_sec = (self.give_up_hold_sec - 3.0 * dt).max(0.0);
+            self.give_up_hold_sec = (self.give_up_hold_sec - 3.0 * dt_safe).max(0.0);
         }
         HostPlayDownEvent::default()
     }
@@ -2924,6 +3004,7 @@ impl HostPlayDownRuntime {
         if !amount.is_finite()
             || amount <= 0.0
             || self.phase != DownPhase::Alive
+            || matches!(self.respawn_stage, RespawnStage::ReMaterializing { .. })
             || self.second_wind_invuln_sec > 0.0
         {
             return HostPlayDownEvent::default();
@@ -2984,6 +3065,7 @@ impl HostPlayDownRuntime {
         if !amount.is_finite()
             || amount <= 0.0
             || self.phase != DownPhase::Alive
+            || matches!(self.respawn_stage, RespawnStage::ReMaterializing { .. })
             || self.second_wind_invuln_sec > 0.0
         {
             return HostPlayDownEvent::default();
@@ -3048,7 +3130,10 @@ impl HostPlayDownRuntime {
         health: &mut f32,
         max_health: f32,
     ) -> HostPlayDownEvent {
-        if self.phase != DownPhase::Alive || self.second_wind_invuln_sec > 0.0 {
+        if self.phase != DownPhase::Alive
+            || matches!(self.respawn_stage, RespawnStage::ReMaterializing { .. })
+            || self.second_wind_invuln_sec > 0.0
+        {
             return HostPlayDownEvent::default();
         }
         let scaled = scale_player_self_damage(raw_explosion_damage, is_rocket_jump_or_grenade);
@@ -3113,9 +3198,13 @@ impl HostPlayDownRuntime {
             if max_health.is_finite() && max_health > 0.0 {
                 let floor_hp = 1.0_f32.min(max_health);
                 *health = (max_health * SECOND_WIND_HEALTH_FRACTION).clamp(floor_hp, max_health);
+            } else if !health.is_finite() || *health < 0.0 {
+                *health = 0.0;
             }
             if max_shield.is_finite() && max_shield > 0.0 {
                 *shield = max_shield;
+            } else {
+                *shield = 0.0;
             }
             self.second_wind_invuln_sec = HOST_PLAY_SECOND_WIND_INVULN_SEC;
         }
@@ -3147,14 +3236,26 @@ impl HostPlayDownRuntime {
         }
     }
 
+    /// Real-time frame-hitch-safe wrapper around [`Self::step`] clamping `dt` to
+    /// [`HOST_PLAY_MAX_TICK_DT_SEC`] (`0.25 s`) so a single render stall cannot blow through an
+    /// entire FFYL bleed-out timer (**UNVERIFIED** host guard).
+    pub fn step_clamped(&mut self, dt: f32) -> HostPlayDownEvent {
+        if !dt.is_finite() || dt <= 0.0 {
+            return HostPlayDownEvent::default();
+        }
+        self.step(dt.min(HOST_PLAY_MAX_TICK_DT_SEC))
+    }
+
     /// Advances FFYL bleed-out, Second Wind flash decay, consecutive-down decay reset, and New-U respawn timers.
     ///
     /// Carries unused `dt` across phase boundaries (`Downed -> BleedingOut -> Respawning -> Alive`) in a
     /// bounded loop so large ticks, frame hitches, and zero-duration phases advance cleanly without losing time.
+    /// Clamps extreme finite spikes to [`MAX_DOWN_TIMING_SEC`] to prevent `f32` overflow.
     pub fn step(&mut self, dt: f32) -> HostPlayDownEvent {
         if !dt.is_finite() || dt <= 0.0 {
             return HostPlayDownEvent::default();
         }
+        let dt = dt.min(MAX_DOWN_TIMING_SEC);
 
         self.second_wind_flash_sec = (self.second_wind_flash_sec - dt).max(0.0);
         self.second_wind_invuln_sec = (self.second_wind_invuln_sec - dt).max(0.0);
@@ -3283,7 +3384,7 @@ impl HostPlayDownRuntime {
                         } else {
                             self.enter_post_arrival_cost_notice();
                         }
-                        event.respawn_handoff = Some(self.build_respawn_handoff());
+                        event.respawn_handoff = self.build_respawn_handoff();
                         event.respawn_restore_fractions = Some((
                             self.config.down_config.respawn_health_fraction,
                             self.config.down_config.respawn_shield_fraction,
@@ -3371,7 +3472,7 @@ impl HostPlayDownRuntime {
         }
     }
 
-    fn build_respawn_handoff(&mut self) -> RespawnHandoff {
+    fn build_respawn_handoff(&mut self) -> Option<RespawnHandoff> {
         let (exit_point_index, loc, rot) = if !self.respawn_exit_points.is_empty() {
             let len = self.respawn_exit_points.len();
             let idx = self.next_respawn_exit_index % len;
@@ -3390,8 +3491,8 @@ impl HostPlayDownRuntime {
         let fee = compute_new_u_fee(self.respawn_cash_before_fee);
         self.last_respawn_fee = Some(fee);
         self.last_respawn_remaining_cash = Some(self.respawn_cash_before_fee.saturating_sub(fee));
-        let station_ref = standalone_station_obj_ref();
-        RespawnHandoff {
+        let station_ref = standalone_station_obj_ref()?;
+        Some(RespawnHandoff {
             source: StationSelectionSource::ActiveStation,
             station_actor: None,
             teleport_dest: station_ref,
@@ -3404,7 +3505,7 @@ impl HostPlayDownRuntime {
             restored_shield: Some(self.config.down_config.respawn_shield_fraction),
             max_shield: Some(1.0),
             respawn_fee: Some(i64::from(fee)),
-        }
+        })
     }
 }
 
@@ -4308,7 +4409,18 @@ pub struct DownController {
 
 impl Default for DownController {
     fn default() -> Self {
-        Self::new(DownConfig::default()).expect("default DownConfig is valid")
+        Self {
+            config: DownConfig::default(),
+            state: HostDownState::default(),
+            down_at: None,
+            targeted_sent: false,
+            dead_at: None,
+            ragdoll_sent: false,
+            camera_ended: false,
+            respawn_started_at: None,
+            respawn_input_restored: false,
+            respawn_dialog_sent: false,
+        }
     }
 }
 
@@ -4328,6 +4440,20 @@ impl DownController {
             respawn_input_restored: false,
             respawn_dialog_sent: false,
         })
+    }
+
+    /// Resets transient down, bleed-out, and respawn lifecycle state across map transitions
+    /// while preserving `config`.
+    pub fn reset(&mut self) {
+        self.state = HostDownState::default();
+        self.down_at = None;
+        self.targeted_sent = false;
+        self.dead_at = None;
+        self.ragdoll_sent = false;
+        self.camera_ended = false;
+        self.respawn_started_at = None;
+        self.respawn_input_restored = false;
+        self.respawn_dialog_sent = false;
     }
 
     pub fn config(&self) -> &DownConfig {
@@ -4506,8 +4632,8 @@ impl DownController {
     ) -> Result<DownStepReport, VmError> {
         const WHAT: &str = "DownController::step";
         host_only(&world.vm, WHAT)?;
-        if !(dt.is_finite() && dt > 0.0) {
-            return Err(bad(WHAT, format!("dt must be finite and > 0, got {dt}")));
+        if !(dt.is_finite() && dt > 0.0 && (dt as f32).is_finite()) {
+            return Err(bad(WHAT, format!("dt must be finite (in f32) and > 0, got {dt}")));
         }
 
         let before = Counters::read(&world.vm);

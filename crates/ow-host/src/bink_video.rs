@@ -89,6 +89,29 @@ pub const MAX_BINK_FPS: f64 = 120.0;
 /// Bounded video frame ring buffer capacity so memory stays compact (~22 MiB max at 720p RGBA).
 pub const MAX_RING_FRAMES: usize = 6;
 
+/// Soft byte budget (`64 MiB`) used by [`effective_ring_capacity`] to cap frame-ring depth for
+/// high-resolution (e.g. 4K) streams while keeping full 6-frame buffering at 720p/1080p.
+pub const MAX_RING_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum seek timestamp (seconds, 24 hours) forwarded to external decoders.
+const MAX_SEEK_SEC: f64 = 86_400.0;
+
+/// Computes the effective bounded frame-ring capacity (`2..=MAX_RING_FRAMES`) for one RGBA8 frame's
+/// byte length so 4K streams stay compact in RAM while 540p/720p/1080p retain full 6-frame depth.
+pub const fn effective_ring_capacity(frame_bytes: usize) -> usize {
+    if frame_bytes == 0 {
+        return MAX_RING_FRAMES;
+    }
+    let by_budget = MAX_RING_BUFFER_BYTES / frame_bytes;
+    if by_budget < 2 {
+        2
+    } else if by_budget > MAX_RING_FRAMES {
+        MAX_RING_FRAMES
+    } else {
+        by_budget
+    }
+}
+
 /// Target sample rate (Hz) requested from `ffmpeg` for stereo `f32le` audio playback.
 const AUDIO_DECODE_SAMPLE_RATE: u32 = 48_000;
 
@@ -582,22 +605,46 @@ fn strip_ascii_suffix_ignore_case<'a>(s: &'a str, suffix: &[u8]) -> Option<&'a s
     }
 }
 
+fn sanitize_movie_leaf(stem_or_name: &str) -> Option<&str> {
+    let trimmed = stem_or_name.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.contains(':')
+        || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let mut leaf = "";
+    for seg in trimmed.split(['/', '\\']) {
+        let s = seg.trim();
+        if s.is_empty() || s == "." || s == ".." {
+            return None;
+        }
+        leaf = s;
+    }
+    if leaf.is_empty() || leaf.starts_with('.') || leaf.contains("..") {
+        return None;
+    }
+    Some(leaf)
+}
+
 /// Resolves a Borderlands 2 movie stem (e.g. `"2K_logo"`, `"Gearbox_logo"`, `"NVidia"`,
 /// `"Loading"`, `"Attract"`, `"MegaIntro"`, `"Ep10_AngelEvent"`, or `"VO_*_echo_Angel"`) inside
 /// `<install_root>/WillowGame/Movies/`, **strictly preferring Bink 1 (`BIK*`) `.bik` over
 /// `*_4K.bik`**.
 ///
 /// If `<stem>.bik` is absent, falls back to `<stem>_4K.bik` ONLY if that file is also Bink 1
-/// (`BIK*`); Bink 2 (`KB2*`) files are never returned.
+/// (`BIK*`); Bink 2 (`KB2*`) files are never returned. Rejects path traversal (`..`, `.`, leading
+/// slashes, drive colons, and control characters) cleanly.
 pub fn resolve_bink1_movie(install_root_or_movies: &Path, stem_or_name: &str) -> Option<PathBuf> {
     let movies_dir = resolve_movies_dir(install_root_or_movies)?;
-    let trimmed = stem_or_name.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let leaf = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    let leaf = sanitize_movie_leaf(stem_or_name)?;
     let no_ext = strip_ascii_suffix_ignore_case(leaf, b".bik").unwrap_or(leaf);
     let base_stem = strip_ascii_suffix_ignore_case(no_ext, b"_4k").unwrap_or(no_ext);
+    if base_stem.is_empty() || base_stem.starts_with('.') || base_stem.contains("..") {
+        return None;
+    }
 
     let candidates = [
         format!("{base_stem}.bik"),
@@ -618,14 +665,14 @@ pub fn resolve_bink1_movie(install_root_or_movies: &Path, stem_or_name: &str) ->
 /// Resolves a Borderlands 2 movie stem inside `<install_root>/WillowGame/Movies/` (or DLC movie
 /// directories), accepting either Bink 1 (`BIK*`) or Bink 2 (`KB2*`, e.g. `VO_*_echo_Angel.bik`
 /// or `*_4K.bik`). Prefers exact/base stem over `_4K` fallback unless `_4K` was explicitly named.
+/// Rejects path traversal (`..`, `.`, leading slashes, drive colons, and control characters) cleanly.
 pub fn resolve_bink_movie(install_root_or_movies: &Path, stem_or_name: &str) -> Option<PathBuf> {
-    let trimmed = stem_or_name.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let leaf = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    let leaf = sanitize_movie_leaf(stem_or_name)?;
     let no_ext = strip_ascii_suffix_ignore_case(leaf, b".bik").unwrap_or(leaf);
     let base_stem = strip_ascii_suffix_ignore_case(no_ext, b"_4k").unwrap_or(no_ext);
+    if base_stem.is_empty() || base_stem.starts_with('.') || base_stem.contains("..") {
+        return None;
+    }
     let explicit_4k = no_ext.len() != base_stem.len();
     let candidates = if explicit_4k {
         [
@@ -731,16 +778,19 @@ pub struct BinkFrame {
 struct VideoRing {
     frames: VecDeque<BinkFrame>,
     free_buffers: Vec<Vec<u8>>,
+    capacity: usize,
     eof: bool,
     stop: bool,
     failed: bool,
 }
 
 impl VideoRing {
-    fn new() -> Self {
+    fn new(capacity: usize) -> Self {
+        let cap = capacity.clamp(1, MAX_RING_FRAMES);
         Self {
-            frames: VecDeque::with_capacity(MAX_RING_FRAMES),
-            free_buffers: Vec::with_capacity(MAX_RING_FRAMES),
+            frames: VecDeque::with_capacity(cap),
+            free_buffers: Vec::with_capacity(cap),
+            capacity: cap,
             eof: false,
             stop: false,
             failed: false,
@@ -799,7 +849,8 @@ impl BinkAudioHandle {
         }
         cmd.arg("-i").arg(bik_path);
         if start_sec.is_finite() && start_sec > 0.001 {
-            cmd.arg("-ss").arg(ow_core::fmt::fmt_f(start_sec, 3));
+            cmd.arg("-ss")
+                .arg(ow_core::fmt::fmt_f(start_sec.min(MAX_SEEK_SEC), 3));
         }
         cmd.args([
             "-vn",
@@ -894,11 +945,13 @@ impl BinkAudioHandle {
         self.stream = None;
         {
             let (lock, cvar) = &*self.ring;
-            if let Ok(mut guard) = lock.lock() {
-                guard.stop = true;
-                guard.samples.clear();
-                cvar.notify_all();
-            }
+            let mut guard = match lock.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.stop = true;
+            guard.samples.clear();
+            cvar.notify_all();
         }
         kill_and_reap_child(&self.child);
         if let Some(handle) = self.reader.take() {
@@ -986,10 +1039,12 @@ fn audio_reader_loop(
     drop(stdout);
     {
         let (lock, cvar) = &*ring;
-        if let Ok(mut guard) = lock.lock() {
-            guard.eof = true;
-            cvar.notify_all();
-        }
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.eof = true;
+        cvar.notify_all();
     }
     if stopped.load(Ordering::Acquire) {
         kill_and_reap_child(&child_slot);
@@ -1187,7 +1242,7 @@ fn video_reader_loop(
                 Ok(g) => g,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            while !guard.stop && guard.frames.len() >= MAX_RING_FRAMES {
+            while !guard.stop && guard.frames.len() >= guard.capacity {
                 guard = match cvar.wait(guard) {
                     Ok(g) => g,
                     Err(poisoned) => poisoned.into_inner(),
@@ -1207,13 +1262,15 @@ fn video_reader_loop(
 
         if let Err(err) = stdout.read_exact(&mut buf) {
             let (lock, cvar) = &*ring;
-            if let Ok(mut guard) = lock.lock() {
-                guard.eof = true;
-                if err.kind() != std::io::ErrorKind::UnexpectedEof && frame_index == 0 {
-                    guard.failed = true;
-                }
-                cvar.notify_all();
+            let mut guard = match lock.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.eof = true;
+            if err.kind() != std::io::ErrorKind::UnexpectedEof && frame_index == 0 {
+                guard.failed = true;
             }
+            cvar.notify_all();
             break;
         }
 
@@ -1240,10 +1297,12 @@ fn video_reader_loop(
     drop(stdout);
     {
         let (lock, cvar) = &*ring;
-        if let Ok(mut guard) = lock.lock() {
-            guard.eof = true;
-            cvar.notify_all();
-        }
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.eof = true;
+        cvar.notify_all();
     }
     if stopped.load(Ordering::Acquire) {
         kill_and_reap_child(&child_slot);
@@ -1505,12 +1564,16 @@ impl BinkVideoPlayer {
         header: Bink1Header,
         options: BinkVideoOptions,
     ) -> Result<Self, BinkOpenError> {
+        let initial_cap = header
+            .frame_byte_len()
+            .map(effective_ring_capacity)
+            .unwrap_or(MAX_RING_FRAMES);
         let mut player = Self {
             backend,
             bik_path,
             header,
             options,
-            ring: Arc::new((Mutex::new(VideoRing::new()), Condvar::new())),
+            ring: Arc::new((Mutex::new(VideoRing::new(initial_cap)), Condvar::new())),
             video_child: Arc::new(Mutex::new(None)),
             video_reader: None,
             video_stopped: Arc::new(AtomicBool::new(false)),
@@ -1537,7 +1600,8 @@ impl BinkVideoPlayer {
                 }
                 cmd.arg("-i").arg(&self.bik_path);
                 if start_sec.is_finite() && start_sec > 0.001 {
-                    cmd.arg("-ss").arg(ow_core::fmt::fmt_f(start_sec, 3));
+                    cmd.arg("-ss")
+                        .arg(ow_core::fmt::fmt_f(start_sec.min(MAX_SEEK_SEC), 3));
                 }
                 cmd.args(["-an", "-f", "rawvideo", "-pix_fmt", "rgba", "-"]);
                 cmd.stdin(Stdio::null())
@@ -1578,7 +1642,8 @@ impl BinkVideoPlayer {
                     cmd.arg("--loop");
                 }
                 if start_sec.is_finite() && start_sec > 0.001 {
-                    let start_frame = ((start_sec * self.header.fps).floor().max(0.0) as u32)
+                    let clamped_start = start_sec.min(MAX_SEEK_SEC);
+                    let start_frame = ((clamped_start * self.header.fps).floor().max(0.0) as u32)
                         .saturating_add(1)
                         .clamp(1, self.header.frame_count.max(1));
                     if start_frame > 1 {
@@ -1659,10 +1724,13 @@ impl BinkVideoPlayer {
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     // Kill & reap our exact tracked Child first so its stdout pipe closes and
-                    // unblocks the helper thread immediately.
+                    // unblocks the helper thread promptly; avoid hanging indefinitely if an
+                    // external grandchild inherited stdout.
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = hdr_thread.join();
+                    if rx.recv_timeout(Duration::from_millis(500)).is_ok() {
+                        let _ = hdr_thread.join();
+                    }
                     return Err(BinkOpenError::SpawnFailed(format!(
                         "timed out after {} ms waiting for {OWB2_HEADER_BYTES}-byte OWB2 stream header",
                         header_timeout.as_millis()
@@ -1724,7 +1792,8 @@ impl BinkVideoPlayer {
             ));
         };
 
-        self.ring = Arc::new((Mutex::new(VideoRing::new()), Condvar::new()));
+        let ring_cap = effective_ring_capacity(frame_bytes);
+        self.ring = Arc::new((Mutex::new(VideoRing::new(ring_cap)), Condvar::new()));
         self.video_child = Arc::new(Mutex::new(Some(child)));
         self.video_stopped = Arc::new(AtomicBool::new(false));
         self.current_frame = None;
@@ -1846,7 +1915,7 @@ impl BinkVideoPlayer {
                 self.elapsed_sec = 0.0;
                 self.frames_presented = 1;
                 if let Some(old) = self.current_frame.replace(first)
-                    && guard.free_buffers.len() < MAX_RING_FRAMES
+                    && guard.free_buffers.len() < guard.capacity
                 {
                     guard.free_buffers.push(old.rgba);
                 }
@@ -1866,7 +1935,7 @@ impl BinkVideoPlayer {
             };
             self.frames_presented = self.frames_presented.saturating_add(1);
             if let Some(old) = self.current_frame.replace(next)
-                && guard.free_buffers.len() < MAX_RING_FRAMES
+                && guard.free_buffers.len() < guard.capacity
             {
                 guard.free_buffers.push(old.rgba);
             }
@@ -1940,22 +2009,25 @@ impl BinkVideoPlayer {
         self.seek(0.0)
     }
 
-    /// Immediately stops playback, silences audio, kills & reaps ONLY the exact `ffmpeg` child
-    /// PID(s) spawned by this player, and joins its background reader thread(s).
+    /// Immediately stops playback, silences audio, releases buffered video frames, kills & reaps
+    /// ONLY the exact child PID(s) spawned by this player, and joins its background reader thread(s).
     pub fn stop(&mut self) {
         self.stopped_by_user = true;
+        self.current_frame = None;
         self.video_stopped.store(true, Ordering::Release);
         if let Some(mut audio) = self.audio.take() {
             audio.stop();
         }
         {
             let (lock, cvar) = &*self.ring;
-            if let Ok(mut guard) = lock.lock() {
-                guard.stop = true;
-                guard.frames.clear();
-                guard.free_buffers.clear();
-                cvar.notify_all();
-            }
+            let mut guard = match lock.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.stop = true;
+            guard.frames.clear();
+            guard.free_buffers.clear();
+            cvar.notify_all();
         }
         kill_and_reap_child(&self.video_child);
         if let Some(handle) = self.video_reader.take() {
@@ -2056,16 +2128,13 @@ impl TimedMovieSubtitles {
     }
 
     /// Loads `Movies/<movie_stem>.txt` (base or DLC) and resolves its timed cues through
-    /// `WillowGame/Localization/INT/Subtitles.int`.
+    /// `WillowGame/Localization/INT/Subtitles.int`. Rejects path traversal inputs cleanly.
     pub fn load_for_movie(install_root: &Path, movie_stem: &str) -> Option<Self> {
-        let trimmed = movie_stem.trim();
-        if trimmed.is_empty() {
+        let leaf = sanitize_movie_leaf(movie_stem)?;
+        let stem = strip_ascii_suffix_ignore_case(leaf, b".bik").unwrap_or(leaf);
+        if stem.is_empty() || stem.starts_with('.') || stem.contains("..") {
             return None;
         }
-        let stem = trimmed
-            .strip_suffix(".bik")
-            .or_else(|| trimmed.strip_suffix(".BIK"))
-            .unwrap_or(trimmed);
         let txt_name = format!("{stem}.txt");
 
         let txt_path = resolve_all_movies_dirs(install_root)

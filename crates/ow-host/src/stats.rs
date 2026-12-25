@@ -193,6 +193,12 @@ pub const fn skill_points_awarded_at_level(level: u8) -> u32 {
     }
 }
 
+/// Returns `true` when Maya's action skill (Phaselock) and skill points are unlocked (`level >= 5`;
+/// `UNVERIFIED`).
+pub const fn action_skill_unlocked_at_level(level: u8) -> bool {
+    level >= FIRST_SKILL_POINT_LEVEL
+}
+
 /// Total cumulative Skill Points earned by a Vault Hunter of `level` (`UNVERIFIED`).
 pub const fn total_skill_points_for_level(level: u8) -> u32 {
     let clamped = if level > MAX_PLAYER_LEVEL {
@@ -576,11 +582,54 @@ impl PlayerProgressionState {
             self.level = self.max_level;
             self.total_xp = xp_threshold_for_level(self.level);
             self.unspent_skill_points = total_skill_points_for_level(self.level);
+        } else {
+            self.total_xp = self.total_xp.min(xp_threshold_for_level(self.max_level));
         }
         self.recompute_caps(bar);
         self.health = self.health.clamp(0.0, self.max_health);
         self.shield = self.shield.clamp(0.0, self.max_shield);
         self
+    }
+
+    /// Returns `true` once Maya has reached Level 5 (Phaselock & skill point unlock; `UNVERIFIED`).
+    pub const fn is_action_skill_unlocked(&self) -> bool {
+        action_skill_unlocked_at_level(self.level)
+    }
+
+    /// Applies positive finite damage against `shield` first, spilling any remainder into `health`,
+    /// never producing `NaN`, `Inf`, or negative pools. Returns `true` if `health` reached `0.0`.
+    pub fn apply_damage(&mut self, amount: f32) -> bool {
+        if !amount.is_finite() || amount <= 0.0 {
+            return false;
+        }
+        self.max_health = sanitize_pos_f32(self.max_health, MAYA_BASE_HEALTH_L1, 1e9);
+        self.max_shield = sanitize_non_neg_f32(self.max_shield, 0.0, 1e9);
+        self.shield = sanitize_non_neg_f32(self.shield, 0.0, self.max_shield);
+        self.health = sanitize_non_neg_f32(self.health, 0.0, self.max_health);
+
+        let absorbed = amount.min(self.shield);
+        self.shield = (self.shield - absorbed).max(0.0);
+        let spill = (amount - absorbed).max(0.0);
+        self.health = (self.health - spill).clamp(0.0, self.max_health);
+        self.health <= 0.0
+    }
+
+    /// Restores positive finite `amount` of health, clamped to `0.0..=max_health`.
+    pub fn heal(&mut self, amount: f32) {
+        if !amount.is_finite() || amount <= 0.0 {
+            return;
+        }
+        self.max_health = sanitize_pos_f32(self.max_health, MAYA_BASE_HEALTH_L1, 1e9);
+        let cur = sanitize_non_neg_f32(self.health, 0.0, self.max_health);
+        self.health = (cur + amount).clamp(0.0, self.max_health);
+    }
+
+    /// Restores both `health` and `shield` to their sanitized maxima (e.g. on New-U respawn).
+    pub fn restore_full(&mut self) {
+        self.max_health = sanitize_pos_f32(self.max_health, MAYA_BASE_HEALTH_L1, 1e9);
+        self.max_shield = sanitize_non_neg_f32(self.max_shield, 0.0, 1e9);
+        self.health = self.max_health;
+        self.shield = self.max_shield;
     }
 
     /// Recomputes `max_health` and `max_shield` after BAR or shield equipment changes.
@@ -851,6 +900,419 @@ impl CombatStatSheet {
     }
 }
 
+// =================================================================================================
+// Wave 5B: Shield Capacity / Recharge Delay / Recharge Rate, Elemental Resistance & DoT Application
+// AI-assisted (Antigravity / Gemini 4 Neon).
+//
+// Status: UNVERIFIED host stand-in vitals runtime (`AGENTS.md` rules 4 & 7).
+// =================================================================================================
+
+/// Maximum single-step delta (seconds) accepted by [`PlayerVitalsState::step`] before clamping,
+/// preventing extreme `dt` spikes (`f32::MAX`) from corrupting shield recharge or DoT timers
+/// (`UNVERIFIED`).
+pub const MAX_VITALS_STEP_DT_SEC: f32 = 60.0;
+
+/// Maximum duration (seconds) accepted for any single status DoT application (`UNVERIFIED`).
+pub const MAX_DOT_DURATION_SEC: f32 = 30.0;
+
+/// Damage element channel for player shield/health resistance and elemental DoTs (`UNVERIFIED`).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StatElement {
+    Kinetic,
+    Fire,
+    Shock,
+    Corrosive,
+    Explosive,
+    Slag,
+}
+
+impl StatElement {
+    /// Fixed DoT slot index `0..4` for elemental status effects (`None` for non-DoT channels).
+    pub const fn dot_slot(self) -> Option<usize> {
+        match self {
+            Self::Fire => Some(0),
+            Self::Shock => Some(1),
+            Self::Corrosive => Some(2),
+            Self::Slag => Some(3),
+            Self::Kinetic | Self::Explosive => None,
+        }
+    }
+}
+
+/// Per-element fractional damage resistance in `0.0..=1.0` (`0.0` = no reduction, `1.0` = immune,
+/// e.g. Inflammable / Grounded / Alkaline shields; `UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ElementalResistances {
+    pub fire: f32,
+    pub shock: f32,
+    pub corrosive: f32,
+    pub explosive: f32,
+    pub slag: f32,
+}
+
+impl ElementalResistances {
+    fn sanitize_unit_resist(v: f32) -> f32 {
+        if v.is_finite() {
+            v.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Returns a sanitized copy with every resistance finite and clamped to `0.0..=1.0`.
+    pub fn sanitized(&self) -> Self {
+        Self {
+            fire: Self::sanitize_unit_resist(self.fire),
+            shock: Self::sanitize_unit_resist(self.shock),
+            corrosive: Self::sanitize_unit_resist(self.corrosive),
+            explosive: Self::sanitize_unit_resist(self.explosive),
+            slag: Self::sanitize_unit_resist(self.slag),
+        }
+    }
+
+    /// Fractional resistance (`0.0..=1.0`) for `element` (`0.0` for `Kinetic`).
+    pub fn resistance_for(&self, element: StatElement) -> f32 {
+        match element {
+            StatElement::Kinetic => 0.0,
+            StatElement::Fire => Self::sanitize_unit_resist(self.fire),
+            StatElement::Shock => Self::sanitize_unit_resist(self.shock),
+            StatElement::Corrosive => Self::sanitize_unit_resist(self.corrosive),
+            StatElement::Explosive => Self::sanitize_unit_resist(self.explosive),
+            StatElement::Slag => Self::sanitize_unit_resist(self.slag),
+        }
+    }
+
+    /// Post-resistance damage multiplier (`1.0 - resistance`, in `0.0..=1.0`).
+    pub fn damage_multiplier(&self, element: StatElement) -> f32 {
+        (1.0 - self.resistance_for(element)).clamp(0.0, 1.0)
+    }
+}
+
+/// Active elemental damage-over-time (DoT) status ticking on [`PlayerVitalsState`] (`UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ActiveStatusDot {
+    pub element: StatElement,
+    pub dps: f32,
+    pub remaining_sec: f32,
+}
+
+/// Equipped shield parameters driving [`PlayerVitalsState`] recharge delay and rate (`UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShieldRechargeConfig {
+    pub capacity: f32,
+    pub recharge_rate_per_sec: f32,
+    pub recharge_delay_sec: f32,
+}
+
+impl Default for ShieldRechargeConfig {
+    fn default() -> Self {
+        Self {
+            capacity: 60.0,
+            recharge_rate_per_sec: 12.0,
+            recharge_delay_sec: 3.5,
+        }
+    }
+}
+
+impl ShieldRechargeConfig {
+    /// Returns a strictly finite, non-negative, bounded copy of this shield config.
+    pub fn sanitized(&self) -> Self {
+        Self {
+            capacity: sanitize_non_neg_f32(self.capacity, 0.0, 1e9),
+            recharge_rate_per_sec: sanitize_non_neg_f32(self.recharge_rate_per_sec, 0.0, 1e9),
+            recharge_delay_sec: sanitize_non_neg_f32(self.recharge_delay_sec, 0.0, 60.0),
+        }
+    }
+
+    /// Builds a sanitized shield config directly from a computed [`CombatStatSheet`].
+    pub fn from_stat_sheet(sheet: &CombatStatSheet) -> Self {
+        Self {
+            capacity: sheet.effective_shield_capacity,
+            recharge_rate_per_sec: sheet.effective_shield_recharge_rate,
+            recharge_delay_sec: sheet.effective_shield_recharge_delay_sec,
+        }
+        .sanitized()
+    }
+}
+
+/// Result of one [`PlayerVitalsState::apply_damage`] or [`PlayerVitalsState::step`] call (`UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ShieldDamageReport {
+    pub shield_absorbed: f32,
+    pub health_damage: f32,
+    pub shield_broke: bool,
+    pub depleted_health: bool,
+}
+
+/// Zero-allocation runtime player vitals controller tracking Health, Shield capacity/delay/rate,
+/// elemental resistances, and active elemental DoTs with strict `NaN`/`Inf`/negative guards
+/// (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlayerVitalsState {
+    pub health: f32,
+    pub max_health: f32,
+    pub shield: f32,
+    pub shield_config: ShieldRechargeConfig,
+    pub recharge_delay_remaining_sec: f32,
+    pub resistances: ElementalResistances,
+    active_dots: [Option<ActiveStatusDot>; 4],
+}
+
+impl PlayerVitalsState {
+    /// Initializes player vitals at full health and shield with zero active DoTs (`UNVERIFIED`).
+    pub fn new(
+        max_health: f32,
+        shield_config: ShieldRechargeConfig,
+        resistances: ElementalResistances,
+    ) -> Self {
+        let safe_max_hp = sanitize_pos_f32(max_health, MAYA_BASE_HEALTH_L1, 1e9);
+        let safe_shield = shield_config.sanitized();
+        let safe_res = resistances.sanitized();
+        Self {
+            health: safe_max_hp,
+            max_health: safe_max_hp,
+            shield: safe_shield.capacity,
+            shield_config: safe_shield,
+            recharge_delay_remaining_sec: 0.0,
+            resistances: safe_res,
+            active_dots: [None; 4],
+        }
+    }
+
+    /// Builds vitals synced to a [`PlayerProgressionState`] and [`CombatStatSheet`] (`UNVERIFIED`).
+    pub fn from_progression_and_sheet(
+        progression: &PlayerProgressionState,
+        sheet: &CombatStatSheet,
+        resistances: ElementalResistances,
+    ) -> Self {
+        let safe_max_hp = sanitize_pos_f32(sheet.effective_max_health, MAYA_BASE_HEALTH_L1, 1e9);
+        let safe_shield = ShieldRechargeConfig::from_stat_sheet(sheet);
+        let safe_res = resistances.sanitized();
+        Self {
+            health: sanitize_non_neg_f32(progression.health, safe_max_hp, safe_max_hp),
+            max_health: safe_max_hp,
+            shield: sanitize_non_neg_f32(progression.shield, safe_shield.capacity, safe_shield.capacity),
+            shield_config: safe_shield,
+            recharge_delay_remaining_sec: 0.0,
+            resistances: safe_res,
+            active_dots: [None; 4],
+        }
+    }
+
+    /// Resyncs caps from `sheet` without resetting active recharge delay or DoTs, clamping current
+    /// health and shield strictly to finite bounds.
+    pub fn sync_from_stat_sheet(&mut self, sheet: &CombatStatSheet) {
+        self.max_health = sanitize_pos_f32(sheet.effective_max_health, MAYA_BASE_HEALTH_L1, 1e9);
+        self.shield_config = ShieldRechargeConfig::from_stat_sheet(sheet);
+        self.health = sanitize_non_neg_f32(self.health, 0.0, self.max_health);
+        self.shield = sanitize_non_neg_f32(self.shield, 0.0, self.shield_config.capacity);
+        self.recharge_delay_remaining_sec = sanitize_non_neg_f32(
+            self.recharge_delay_remaining_sec,
+            0.0,
+            self.shield_config.recharge_delay_sec,
+        );
+    }
+
+    /// Applies `raw_amount` damage of `element`, reduced by [`ElementalResistances`], draining
+    /// shield before health and restarting shield recharge delay on any positive hit.
+    ///
+    /// Rejects `NaN`, `Inf`, and `<= 0.0` damage with zero state mutation (`UNVERIFIED`).
+    pub fn apply_damage(&mut self, raw_amount: f32, element: StatElement) -> ShieldDamageReport {
+        if !raw_amount.is_finite() || raw_amount <= 0.0 {
+            return ShieldDamageReport::default();
+        }
+        self.max_health = sanitize_pos_f32(self.max_health, MAYA_BASE_HEALTH_L1, 1e9);
+        self.shield_config = self.shield_config.sanitized();
+        self.resistances = self.resistances.sanitized();
+        self.health = sanitize_non_neg_f32(self.health, 0.0, self.max_health);
+        self.shield = sanitize_non_neg_f32(self.shield, 0.0, self.shield_config.capacity);
+
+        let mult = self.resistances.damage_multiplier(element);
+        let effective = raw_amount * mult;
+        if !effective.is_finite() || effective <= 0.0 {
+            return ShieldDamageReport::default();
+        }
+
+        // Any damage taken restarts shield recharge delay.
+        self.recharge_delay_remaining_sec = self.shield_config.recharge_delay_sec;
+
+        let prev_shield = self.shield;
+        let shield_absorbed = effective.min(self.shield);
+        self.shield = (self.shield - shield_absorbed).max(0.0);
+        let shield_broke = prev_shield > 0.0 && self.shield <= 0.0;
+
+        let spill = (effective - shield_absorbed).max(0.0);
+        let prev_health = self.health;
+        self.health = (self.health - spill).clamp(0.0, self.max_health);
+        let health_damage = (prev_health - self.health).max(0.0);
+
+        ShieldDamageReport {
+            shield_absorbed,
+            health_damage,
+            shield_broke,
+            depleted_health: self.health <= 0.0,
+        }
+    }
+
+    /// Applies (or refreshes) an elemental DoT (`Fire`, `Shock`, `Corrosive`, `Slag`).
+    ///
+    /// Rejects non-DoT elements (`Kinetic`, `Explosive`), non-finite or `<= 0.0` `dps`/`duration_sec`,
+    /// or full immunity (`resistance >= 1.0`). Returns `true` when accepted (`UNVERIFIED`).
+    pub fn apply_dot(&mut self, element: StatElement, dps: f32, duration_sec: f32) -> bool {
+        let Some(slot_idx) = element.dot_slot() else {
+            return false;
+        };
+        if !dps.is_finite() || dps <= 0.0 || !duration_sec.is_finite() || duration_sec <= 0.0 {
+            return false;
+        }
+        self.resistances = self.resistances.sanitized();
+        if self.resistances.damage_multiplier(element) <= 0.0 {
+            return false;
+        }
+        let safe_dps = dps.min(1e9);
+        let safe_dur = duration_sec.min(MAX_DOT_DURATION_SEC);
+        let updated = match self.active_dots[slot_idx] {
+            Some(existing) => ActiveStatusDot {
+                element,
+                dps: existing.dps.max(safe_dps),
+                remaining_sec: existing.remaining_sec.max(safe_dur),
+            },
+            None => ActiveStatusDot {
+                element,
+                dps: safe_dps,
+                remaining_sec: safe_dur,
+            },
+        };
+        self.active_dots[slot_idx] = Some(updated);
+        true
+    }
+
+    /// Returns the currently active DoT for `element`, if any.
+    pub fn active_dot(&self, element: StatElement) -> Option<ActiveStatusDot> {
+        element.dot_slot().and_then(|idx| self.active_dots[idx])
+    }
+
+    /// Clears all active elemental DoTs (e.g. on Second Wind, New-U respawn, or map transition).
+    pub fn clear_dots(&mut self) {
+        self.active_dots = [None; 4];
+    }
+
+    /// Steps active elemental DoTs and shield recharge delay / recharge rate by `dt_sec`.
+    ///
+    /// - Rejects `NaN`, `Inf`, and `<= 0.0` `dt_sec`; clamps spikes to [`MAX_VITALS_STEP_DT_SEC`].
+    /// - Active DoTs tick first and keep shield recharge delay reset while dealing damage.
+    /// - Once no DoT deals damage on this tick, counts down `recharge_delay_remaining_sec` and
+    ///   carries any remaining `dt` smoothly into `shield += recharge_rate_per_sec * dt`, clamped
+    ///   to `shield_config.capacity` (`UNVERIFIED`).
+    pub fn step(&mut self, dt_sec: f32) -> ShieldDamageReport {
+        if !dt_sec.is_finite() || dt_sec <= 0.0 {
+            return ShieldDamageReport::default();
+        }
+        let dt = dt_sec.min(MAX_VITALS_STEP_DT_SEC);
+        self.max_health = sanitize_pos_f32(self.max_health, MAYA_BASE_HEALTH_L1, 1e9);
+        self.shield_config = self.shield_config.sanitized();
+        self.health = sanitize_non_neg_f32(self.health, 0.0, self.max_health);
+        self.shield = sanitize_non_neg_f32(self.shield, 0.0, self.shield_config.capacity);
+        self.recharge_delay_remaining_sec = sanitize_non_neg_f32(
+            self.recharge_delay_remaining_sec,
+            0.0,
+            self.shield_config.recharge_delay_sec,
+        );
+
+        let mut total_report = ShieldDamageReport::default();
+        let mut any_dot_hit = false;
+
+        for idx in 0..self.active_dots.len() {
+            if let Some(mut dot) = self.active_dots[idx] {
+                if !dot.dps.is_finite()
+                    || dot.dps <= 0.0
+                    || !dot.remaining_sec.is_finite()
+                    || dot.remaining_sec <= 0.0
+                {
+                    self.active_dots[idx] = None;
+                    continue;
+                }
+                let tick_dt = dt.min(dot.remaining_sec);
+                let raw_tick_dmg = dot.dps * tick_dt;
+                let rep = self.apply_damage(raw_tick_dmg, dot.element);
+                if rep.shield_absorbed > 0.0 || rep.health_damage > 0.0 {
+                    any_dot_hit = true;
+                    total_report.shield_absorbed += rep.shield_absorbed;
+                    total_report.health_damage += rep.health_damage;
+                    total_report.shield_broke |= rep.shield_broke;
+                    total_report.depleted_health |= rep.depleted_health;
+                }
+                dot.remaining_sec = (dot.remaining_sec - tick_dt).max(0.0);
+                self.active_dots[idx] = if dot.remaining_sec > 0.0 {
+                    Some(dot)
+                } else {
+                    None
+                };
+            }
+        }
+
+        if !any_dot_hit && self.shield < self.shield_config.capacity {
+            let mut recharge_dt = dt;
+            if self.recharge_delay_remaining_sec > 0.0 {
+                let consumed = recharge_dt.min(self.recharge_delay_remaining_sec);
+                self.recharge_delay_remaining_sec =
+                    (self.recharge_delay_remaining_sec - consumed).max(0.0);
+                recharge_dt = (recharge_dt - consumed).max(0.0);
+            }
+            if recharge_dt > 0.0 && self.shield_config.recharge_rate_per_sec > 0.0 {
+                let gain = self.shield_config.recharge_rate_per_sec * recharge_dt;
+                if gain.is_finite() && gain > 0.0 {
+                    self.shield = (self.shield + gain).clamp(0.0, self.shield_config.capacity);
+                }
+            }
+        }
+
+        total_report
+    }
+
+    /// Heals `health` by positive finite `amount`, clamped to `0.0..=max_health`.
+    pub fn heal(&mut self, amount: f32) {
+        if !amount.is_finite() || amount <= 0.0 {
+            return;
+        }
+        self.max_health = sanitize_pos_f32(self.max_health, MAYA_BASE_HEALTH_L1, 1e9);
+        let cur = sanitize_non_neg_f32(self.health, 0.0, self.max_health);
+        self.health = (cur + amount).clamp(0.0, self.max_health);
+    }
+
+    /// Restores full health & shield and clears recharge delay and all active DoTs (e.g. New-U
+    /// respawn or level-up refill).
+    pub fn restore_full(&mut self) {
+        self.max_health = sanitize_pos_f32(self.max_health, MAYA_BASE_HEALTH_L1, 1e9);
+        self.shield_config = self.shield_config.sanitized();
+        self.health = self.max_health;
+        self.shield = self.shield_config.capacity;
+        self.recharge_delay_remaining_sec = 0.0;
+        self.clear_dots();
+    }
+
+    /// Applies Second Wind health/shield fraction recovery and clears active DoTs & recharge delay.
+    pub fn apply_second_wind(&mut self, health_frac: f32, shield_frac: f32) {
+        self.max_health = sanitize_pos_f32(self.max_health, MAYA_BASE_HEALTH_L1, 1e9);
+        self.shield_config = self.shield_config.sanitized();
+        let hf = if health_frac.is_finite() {
+            health_frac.clamp(0.0, 1.0)
+        } else {
+            0.25
+        };
+        let sf = if shield_frac.is_finite() {
+            shield_frac.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.health = (self.max_health * hf).clamp(0.0, self.max_health);
+        self.shield = (self.shield_config.capacity * sf).clamp(0.0, self.shield_config.capacity);
+        self.recharge_delay_remaining_sec = 0.0;
+        self.clear_dots();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1074,5 +1536,90 @@ mod progression_bar_tests {
         assert!(telem.contains("bar=on"));
         assert!(telem.contains("dmg=138.0"));
         assert!(!telem.contains("nan") && !telem.contains("inf"));
+    }
+
+    #[test]
+    fn player_vitals_shield_break_delay_recharge_resistances_dot_and_nan_guards() {
+        let cfg = ShieldRechargeConfig {
+            capacity: 100.0,
+            recharge_rate_per_sec: 25.0,
+            recharge_delay_sec: 3.0,
+        };
+        let res = ElementalResistances {
+            fire: 0.5,
+            shock: 0.0,
+            corrosive: 1.0, // immune (e.g. Alkaline shield)
+            explosive: f32::NAN,
+            slag: -0.5,
+        };
+        let mut v = PlayerVitalsState::new(120.0, cfg, res);
+        assert_eq!(v.health, 120.0);
+        assert_eq!(v.shield, 100.0);
+        assert_eq!(v.resistances.explosive, 0.0);
+        assert_eq!(v.resistances.slag, 0.0);
+
+        // NaN / Inf / negative damage is strictly rejected with zero mutation.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -50.0] {
+            let rep = v.apply_damage(bad, StatElement::Kinetic);
+            assert_eq!(rep, ShieldDamageReport::default());
+        }
+        assert_eq!(v.shield, 100.0);
+        assert_eq!(v.health, 120.0);
+
+        // Break shield with 130 kinetic damage -> 100 absorbed, 30 spills into HP (90 remaining).
+        let brk = v.apply_damage(130.0, StatElement::Kinetic);
+        assert!(brk.shield_broke);
+        assert!(!brk.depleted_health);
+        assert!((brk.shield_absorbed - 100.0).abs() < 1e-4);
+        assert!((brk.health_damage - 30.0).abs() < 1e-4);
+        assert_eq!(v.shield, 0.0);
+        assert!((v.health - 90.0).abs() < 1e-4);
+        assert!((v.recharge_delay_remaining_sec - 3.0).abs() < 1e-4);
+
+        // Stepping 2.0 s (< 3.0 s delay) does NOT recharge shield yet.
+        let _ = v.step(2.0);
+        assert_eq!(v.shield, 0.0);
+        assert!((v.recharge_delay_remaining_sec - 1.0).abs() < 1e-4);
+
+        // Stepping 3.0 s consumes the final 1.0 s delay and recharges 2.0 s * 25/s = 50 shield.
+        let _ = v.step(3.0);
+        assert_eq!(v.recharge_delay_remaining_sec, 0.0);
+        assert!((v.shield - 50.0).abs() < 1e-4);
+
+        // Stepping 10.0 s caps cleanly at full capacity (100.0).
+        let _ = v.step(10.0);
+        assert!((v.shield - 100.0).abs() < 1e-4);
+
+        // Corrosive immunity rejects corrosive damage & DoT completely.
+        assert_eq!(v.apply_damage(80.0, StatElement::Corrosive), ShieldDamageReport::default());
+        assert!(!v.apply_dot(StatElement::Corrosive, 20.0, 5.0));
+        assert_eq!(v.shield, 100.0);
+
+        // Fire 50% resistance halves a 20 dps fire DoT to 10 dps effective and interrupts recharge.
+        assert!(v.apply_dot(StatElement::Fire, 20.0, 2.0));
+        assert!(v.active_dot(StatElement::Fire).is_some());
+        let dot_rep = v.step(1.0);
+        assert!((dot_rep.shield_absorbed - 10.0).abs() < 1e-4);
+        assert!((v.shield - 90.0).abs() < 1e-4);
+        assert!((v.recharge_delay_remaining_sec - 3.0).abs() < 1e-4);
+
+        // DoT finishes after second 1.0 s, then recharge delay + recharge resume cleanly.
+        let _ = v.step(1.0);
+        assert!(v.active_dot(StatElement::Fire).is_none());
+        assert!((v.shield - 80.0).abs() < 1e-4);
+
+        // Bad dt values never corrupt state.
+        for bad_dt in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -5.0] {
+            assert_eq!(v.step(bad_dt), ShieldDamageReport::default());
+        }
+        assert!(v.health.is_finite() && v.shield.is_finite());
+
+        // Full restore clears delay, DoTs, and fills HP + shield.
+        assert!(v.apply_dot(StatElement::Shock, 15.0, 4.0));
+        v.restore_full();
+        assert_eq!(v.health, 120.0);
+        assert_eq!(v.shield, 100.0);
+        assert_eq!(v.recharge_delay_remaining_sec, 0.0);
+        assert!(v.active_dot(StatElement::Shock).is_none());
     }
 }
