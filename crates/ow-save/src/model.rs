@@ -25,8 +25,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::campaign::{
-    CampaignCodecError, CampaignSaveState, MAX_CAMPAIGN_KV_BYTES, decode_campaign_kv,
-    encode_campaign_kv,
+    CampaignChapter, CampaignCodecError, CampaignSaveState, MAX_CAMPAIGN_KV_BYTES,
+    decode_campaign_kv, encode_campaign_kv, normalize_first_hour_map_stem,
+    resolve_first_hour_map_from_station_or_map,
 };
 
 /// Four-byte magic prefix for the OpenWillow host-session snapshot format (`UNVERIFIED` host
@@ -935,6 +936,13 @@ impl PlayerSaveGame {
             check_str_len("weapons[].manufacturer", &weapon.manufacturer)?;
             check_str_len("weapons[].title", &weapon.title)?;
             check_str_len("weapons[].rarity_name", &weapon.rarity_name)?;
+            if !(MIN_LEVEL..=MAX_LEVEL).contains(&weapon.level) {
+                return Err(SaveError::InvalidLevel {
+                    level: weapon.level,
+                    min: MIN_LEVEL,
+                    max: MAX_LEVEL,
+                });
+            }
             check_collection_len(
                 "weapons[].part_paths",
                 weapon.part_paths.len(),
@@ -970,6 +978,13 @@ impl PlayerSaveGame {
             check_str_len("gear[].manufacturer", &item.manufacturer)?;
             check_str_len("gear[].title", &item.title)?;
             check_str_len("gear[].rarity_name", &item.rarity_name)?;
+            if !(MIN_LEVEL..=MAX_LEVEL).contains(&item.level) {
+                return Err(SaveError::InvalidLevel {
+                    level: item.level,
+                    min: MIN_LEVEL,
+                    max: MAX_LEVEL,
+                });
+            }
             check_collection_len(
                 "gear[].part_paths",
                 item.part_paths.len(),
@@ -1014,6 +1029,12 @@ impl PlayerSaveGame {
         for teleporter in &self.world.visited_teleporters {
             check_str_len("world.visited_teleporters[]", teleporter)?;
         }
+        if self.world.active_weapon_slot >= MAX_WEAPON_SLOTS {
+            return Err(SaveError::InvalidWeaponSlot {
+                slot: self.world.active_weapon_slot,
+                max_slots: MAX_WEAPON_SLOTS,
+            });
+        }
         if !self.world.play_time_seconds.is_finite() || self.world.play_time_seconds < 0.0 {
             return Err(SaveError::InvalidPlayTime {
                 seconds: self.world.play_time_seconds,
@@ -1037,17 +1058,64 @@ impl PlayerSaveGame {
     /// Normalize soft load-time invariants before applying a save to the host session
     /// (`UNVERIFIED` host stand-in):
     ///
-    /// 1. Clamp every ammo pool's `current` to `<= max`.
-    /// 2. Ensure `world.active_weapon_slot < 4` (falling back to the lowest valid equipped weapon
-    ///    slot, or `0` if none).
-    /// 3. Deduplicate `world.visited_teleporters` while preserving first-seen order.
-    /// 4. Ensure at most one mission has `active_tracked == true` (keeping the first tracked
+    /// 1. Clamp `character.level` (`1..=80`), `character.experience` (`>= 0`), and item levels.
+    /// 2. Clamp every ammo pool's `current` to `<= max`.
+    /// 3. Demote invalid/duplicate equipped weapon slots and duplicate equipped gear slots cleanly
+    ///    to the backpack, and ensure `world.active_weapon_slot < 4` (falling back to the lowest
+    ///    valid equipped weapon slot, or `0` if none).
+    /// 4. Normalize first-hour map stem casing (`Glacial_P`, `SouthernShelf_P`, `Ice_P`,
+    ///    `Sanctuary_P`), trim/deduplicate `world.visited_teleporters` case-insensitively while
+    ///    preserving first-seen order and stripping `"None"` / empty entries, and guard fresh
+    ///    Windshear Waste (`Glacial_P`) saves from carrying spurious later-chapter stations.
+    /// 5. Ensure at most one mission has `active_tracked == true` (keeping the first tracked
     ///    mission in slice order).
-    /// 5. Canonicalize `-0.0` play time to `+0.0`.
+    /// 6. Sanitize non-finite / negative play time, Badass bonus floats, and `-0.0` bits, then
+    ///    sanitize `campaign`.
     pub fn normalize_for_load(&mut self) {
+        self.character.level = self.character.level.clamp(MIN_LEVEL, MAX_LEVEL);
+        if self.character.experience < 0 {
+            self.character.experience = 0;
+        }
+
         for pool in &mut self.ammo_pools {
             if pool.current > pool.max {
                 pool.current = pool.max;
+            }
+        }
+
+        let mut claimed_weapon_slots = [false; MAX_WEAPON_SLOTS as usize];
+        for weapon in &mut self.weapons {
+            weapon.level = weapon.level.clamp(MIN_LEVEL, MAX_LEVEL);
+            if let Some(slot) = weapon.equipped_slot {
+                if slot >= MAX_WEAPON_SLOTS {
+                    weapon.equipped_slot = None;
+                } else {
+                    let idx = usize::from(slot);
+                    if claimed_weapon_slots[idx] {
+                        weapon.equipped_slot = None;
+                    } else {
+                        claimed_weapon_slots[idx] = true;
+                    }
+                }
+            }
+            if let Some(ref mut detail) = weapon.detail {
+                canonicalize_weapon_detail(detail);
+            }
+        }
+
+        let mut claimed_gear_slots = [false; 4];
+        for item in &mut self.gear {
+            item.level = item.level.clamp(MIN_LEVEL, MAX_LEVEL);
+            if item.equipped {
+                let kind_idx = usize::from(item.slot_kind.to_u8());
+                if claimed_gear_slots[kind_idx] {
+                    item.equipped = false;
+                } else {
+                    claimed_gear_slots[kind_idx] = true;
+                }
+            }
+            if let Some(ref mut detail) = item.detail {
+                canonicalize_gear_detail(detail);
             }
         }
 
@@ -1060,10 +1128,30 @@ impl PlayerSaveGame {
                 .unwrap_or(0);
         }
 
+        self.world.last_map_name = normalize_first_hour_map_stem(&self.world.last_map_name);
+        let trimmed_station = self.world.last_travel_station.trim();
+        if trimmed_station.is_empty() || trimmed_station.eq_ignore_ascii_case("none") {
+            self.world.last_travel_station.clear();
+        } else if trimmed_station.len() != self.world.last_travel_station.len() {
+            self.world.last_travel_station = trimmed_station.to_owned();
+        }
+
         let mut seen_teleporters = BTreeSet::new();
-        self.world
-            .visited_teleporters
-            .retain(|station| seen_teleporters.insert(station.clone()));
+        let mut clean_teleporters = Vec::with_capacity(self.world.visited_teleporters.len());
+        for raw_station in self.world.visited_teleporters.drain(..) {
+            let trimmed = raw_station.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+                continue;
+            }
+            let key = trimmed.to_ascii_lowercase();
+            if seen_teleporters.insert(key) {
+                clean_teleporters.push(trimmed.to_owned());
+                if clean_teleporters.len() >= MAX_TELEPORTERS {
+                    break;
+                }
+            }
+        }
+        self.world.visited_teleporters = clean_teleporters;
 
         let mut saw_tracked = false;
         for mission in &mut self.missions {
@@ -1076,24 +1164,41 @@ impl PlayerSaveGame {
             }
         }
 
-        if self.world.play_time_seconds == 0.0 {
+        if !self.world.play_time_seconds.is_finite() || self.world.play_time_seconds <= 0.0 {
             self.world.play_time_seconds = 0.0;
         }
         for pct in &mut self.world.badass_stat_bonuses_pct {
-            *pct = canonical_f32(*pct);
-        }
-        for weapon in &mut self.weapons {
-            if let Some(ref mut detail) = weapon.detail {
-                canonicalize_weapon_detail(detail);
-            }
-        }
-        for item in &mut self.gear {
-            if let Some(ref mut detail) = item.detail {
-                canonicalize_gear_detail(detail);
-            }
+            *pct = if pct.is_finite() && *pct > 0.0 {
+                *pct
+            } else {
+                0.0
+            };
         }
 
         self.campaign.sanitize();
+
+        // Guard fresh Windshear Waste (`Glacial_P`) opening saves against leaking later-chapter
+        // Fast Travel stations (e.g. a host default `"Sanctuary"` station before the player has
+        // ever left Chapter 1 or unlocked any campaign Fast Travel station).
+        let is_unprogressed_windshear = !self.campaign.is_default_empty()
+            && self.campaign.chapter == CampaignChapter::WindshearWaste
+            && self.campaign.unlocked_fast_travel_stations.is_empty()
+            && resolve_first_hour_map_from_station_or_map(&self.campaign.current_map)
+                == Some("Glacial_P")
+            && (self.world.last_map_name.is_empty()
+                || resolve_first_hour_map_from_station_or_map(&self.world.last_map_name)
+                    == Some("Glacial_P"));
+        if is_unprogressed_windshear {
+            self.world.visited_teleporters.retain(|station| {
+                !CampaignChapter::from_first_hour_map_or_station(station)
+                    .is_some_and(|ch| ch > CampaignChapter::WindshearWaste)
+            });
+            if CampaignChapter::from_first_hour_map_or_station(&self.world.last_travel_station)
+                .is_some_and(|ch| ch > CampaignChapter::WindshearWaste)
+            {
+                self.world.last_travel_station.clear();
+            }
+        }
     }
 
     /// True when any optional `OWHD` host-detail extension field carries non-default data.
@@ -1128,13 +1233,13 @@ impl PlayerSaveGame {
         write_u32(&mut out, self.schema_version);
 
         // Character identity.
-        write_str(&mut out, &self.character.character_class);
-        write_str(&mut out, &self.character.character_name);
+        write_str(&mut out, &self.character.character_class)?;
+        write_str(&mut out, &self.character.character_name)?;
         write_u32(&mut out, self.character.level);
         write_i64(&mut out, self.character.experience);
         write_u32(&mut out, self.character.skill_points_unspent);
-        write_str(&mut out, &self.character.head_customization);
-        write_str(&mut out, &self.character.skin_customization);
+        write_str(&mut out, &self.character.head_customization)?;
+        write_str(&mut out, &self.character.skin_customization)?;
 
         // Wallet.
         write_u32(&mut out, self.wallet.money);
@@ -1143,35 +1248,35 @@ impl PlayerSaveGame {
         write_u32(&mut out, self.wallet.torgue_tokens);
 
         // Ammo pools.
-        write_len(&mut out, self.ammo_pools.len());
+        write_len(&mut out, self.ammo_pools.len())?;
         for pool in &self.ammo_pools {
-            write_str(&mut out, &pool.pool_key);
+            write_str(&mut out, &pool.pool_key)?;
             write_u32(&mut out, pool.current);
             write_u32(&mut out, pool.max);
             out.push(pool.sdu_level);
         }
 
         // Skills.
-        write_len(&mut out, self.skills.len());
+        write_len(&mut out, self.skills.len())?;
         for skill in &self.skills {
-            write_str(&mut out, &skill.skill_path);
+            write_str(&mut out, &skill.skill_path)?;
             out.push(skill.grade);
         }
 
         // Weapons.
-        write_len(&mut out, self.weapons.len());
+        write_len(&mut out, self.weapons.len())?;
         for weapon in &self.weapons {
-            write_str(&mut out, &weapon.balance_path);
-            write_str(&mut out, &weapon.definition_path);
-            write_str(&mut out, &weapon.manufacturer);
-            write_str(&mut out, &weapon.title);
+            write_str(&mut out, &weapon.balance_path)?;
+            write_str(&mut out, &weapon.definition_path)?;
+            write_str(&mut out, &weapon.manufacturer)?;
+            write_str(&mut out, &weapon.title)?;
             out.push(weapon.weapon_family);
             write_u32(&mut out, weapon.level);
-            write_str(&mut out, &weapon.rarity_name);
+            write_str(&mut out, &weapon.rarity_name)?;
             write_i32(&mut out, weapon.monetary_value);
-            write_len(&mut out, weapon.part_paths.len());
+            write_len(&mut out, weapon.part_paths.len())?;
             for part in &weapon.part_paths {
-                write_str(&mut out, part);
+                write_str(&mut out, part)?;
             }
             match weapon.equipped_slot {
                 None => out.push(0),
@@ -1184,30 +1289,30 @@ impl PlayerSaveGame {
         }
 
         // Gear.
-        write_len(&mut out, self.gear.len());
+        write_len(&mut out, self.gear.len())?;
         for item in &self.gear {
             out.push(item.slot_kind.to_u8());
-            write_str(&mut out, &item.balance_path);
-            write_str(&mut out, &item.definition_path);
-            write_str(&mut out, &item.manufacturer);
-            write_str(&mut out, &item.title);
+            write_str(&mut out, &item.balance_path)?;
+            write_str(&mut out, &item.definition_path)?;
+            write_str(&mut out, &item.manufacturer)?;
+            write_str(&mut out, &item.title)?;
             write_u32(&mut out, item.level);
-            write_str(&mut out, &item.rarity_name);
+            write_str(&mut out, &item.rarity_name)?;
             write_i32(&mut out, item.monetary_value);
-            write_len(&mut out, item.part_paths.len());
+            write_len(&mut out, item.part_paths.len())?;
             for part in &item.part_paths {
-                write_str(&mut out, part);
+                write_str(&mut out, part)?;
             }
             out.push(u8::from(item.equipped));
             out.push(item.mark.to_u8());
         }
 
         // Missions.
-        write_len(&mut out, self.missions.len());
+        write_len(&mut out, self.missions.len())?;
         for mission in &self.missions {
-            write_str(&mut out, &mission.mission_path);
+            write_str(&mut out, &mission.mission_path)?;
             out.push(mission.status.to_u8());
-            write_len(&mut out, mission.objective_progress.len());
+            write_len(&mut out, mission.objective_progress.len())?;
             for &progress in &mission.objective_progress {
                 write_i32(&mut out, progress);
             }
@@ -1215,11 +1320,11 @@ impl PlayerSaveGame {
         }
 
         // World state.
-        write_str(&mut out, &self.world.last_map_name);
-        write_str(&mut out, &self.world.last_travel_station);
-        write_len(&mut out, self.world.visited_teleporters.len());
+        write_str(&mut out, &self.world.last_map_name)?;
+        write_str(&mut out, &self.world.last_travel_station)?;
+        write_len(&mut out, self.world.visited_teleporters.len())?;
         for station in &self.world.visited_teleporters {
-            write_str(&mut out, station);
+            write_str(&mut out, station)?;
         }
         out.push(self.world.playthrough_index);
         write_u32(&mut out, self.world.backpack_capacity);
@@ -1249,7 +1354,7 @@ impl PlayerSaveGame {
                 ));
             }
             out.extend_from_slice(&CAMPAIGN_SECTION_MAGIC);
-            write_len(&mut out, campaign_kv.len());
+            write_len(&mut out, campaign_kv.len())?;
             out.extend_from_slice(campaign_kv.as_bytes());
         }
 
@@ -1257,10 +1362,10 @@ impl PlayerSaveGame {
         // Omitted when all extended weapon/gear/SDU/Badass Rank fields are default so legacy v1
         // snapshots remain byte-identical.
         if self.has_host_detail_extension() {
-            let detail_bytes = encode_host_detail_section(self);
+            let detail_bytes = encode_host_detail_section(self)?;
             out.extend_from_slice(&HOST_DETAIL_SECTION_MAGIC);
             write_u32(&mut out, HOST_DETAIL_SECTION_VERSION);
-            write_len(&mut out, detail_bytes.len());
+            write_len(&mut out, detail_bytes.len())?;
             out.extend_from_slice(&detail_bytes);
         }
 
@@ -1511,74 +1616,84 @@ pub fn decode_host_session(bytes: &[u8]) -> Result<PlayerSaveGame, SaveError> {
     let playthrough_index = cur.read_u8("world.playthrough_index")?;
     let backpack_capacity = cur.read_u32("world.backpack_capacity")?;
     let active_weapon_slot = cur.read_u8("world.active_weapon_slot")?;
-    let play_time_seconds = f64::from_bits(cur.read_u64("world.play_time_seconds")?);
+    let raw_play_time_seconds = f64::from_bits(cur.read_u64("world.play_time_seconds")?);
+    let play_time_seconds = if raw_play_time_seconds == 0.0 {
+        0.0
+    } else {
+        raw_play_time_seconds
+    };
     let badass_rank = cur.read_u32("world.badass_rank")?;
     let badass_tokens = cur.read_u32("world.badass_tokens")?;
 
-    // Optional additive campaign progression section (`OWCM`, lane STORY-D1, UNVERIFIED).
-    // Legacy `OWSV` v1 files end cleanly here and decode with `CampaignSaveState::default()`.
-    let campaign = if cur.peek_magic() == Some(CAMPAIGN_SECTION_MAGIC) {
-        let _ = cur.read_exact(4, "campaign.magic")?;
-        let kv_len_u32 = cur.read_u32("campaign.len")?;
-        let kv_len = usize::try_from(kv_len_u32).map_err(|_| {
-            SaveError::InvalidCampaign(CampaignCodecError::PayloadTooLarge {
-                size: usize::MAX,
-                max: MAX_CAMPAIGN_KV_BYTES,
-            })
-        })?;
-        if kv_len > MAX_CAMPAIGN_KV_BYTES {
-            return Err(SaveError::InvalidCampaign(
-                CampaignCodecError::PayloadTooLarge {
-                    size: kv_len,
-                    max: MAX_CAMPAIGN_KV_BYTES,
-                },
-            ));
-        }
-        let raw_kv = cur.read_exact(kv_len, "campaign.kv")?;
-        let kv_text = std::str::from_utf8(raw_kv).map_err(|_| SaveError::InvalidUtf8 {
-            field: "campaign.kv",
-        })?;
-        decode_campaign_kv(kv_text).map_err(SaveError::InvalidCampaign)?
-    } else {
-        CampaignSaveState::default()
-    };
-
-    // Optional additive host-detail binary extension (`OWHD`, lane WA-10, UNVERIFIED).
+    // Optional additive extension sections (`OWCM` campaign KV + `OWHD` host details).
+    // Legacy `OWSV` v1 files end cleanly here; each optional section may appear at most once in
+    // either order, and duplicates or unknown trailing bytes are strictly rejected.
+    let mut campaign_opt: Option<CampaignSaveState> = None;
+    let mut saw_host_detail = false;
     let mut backpack_sdu_level: u8 = 0;
     let mut bank_sdu_level: u8 = 0;
     let mut badass_bonuses_enabled = true;
     let mut badass_stat_bonuses_pct = [0.0_f32; BADASS_STAT_COUNT];
-    if cur.peek_magic() == Some(HOST_DETAIL_SECTION_MAGIC) {
-        let _ = cur.read_exact(4, "host_detail.magic")?;
-        let sec_version = cur.read_u32("host_detail.version")?;
-        if sec_version != HOST_DETAIL_SECTION_VERSION {
-            return Err(SaveError::UnsupportedSchemaVersion {
-                found: sec_version,
-                expected: HOST_DETAIL_SECTION_VERSION,
-            });
-        }
-        let sec_len_u32 = cur.read_u32("host_detail.len")?;
-        let sec_len = usize::try_from(sec_len_u32).map_err(|_| SaveError::PayloadTooLarge {
-            size: usize::MAX,
-            max: MAX_SESSION_BYTES,
-        })?;
-        if sec_len > MAX_SESSION_BYTES {
-            return Err(SaveError::PayloadTooLarge {
-                size: sec_len,
+
+    while let Some(tag) = cur.peek_magic() {
+        if tag == CAMPAIGN_SECTION_MAGIC && campaign_opt.is_none() {
+            let _ = cur.read_exact(4, "campaign.magic")?;
+            let kv_len_u32 = cur.read_u32("campaign.len")?;
+            let kv_len = usize::try_from(kv_len_u32).map_err(|_| {
+                SaveError::InvalidCampaign(CampaignCodecError::PayloadTooLarge {
+                    size: usize::MAX,
+                    max: MAX_CAMPAIGN_KV_BYTES,
+                })
+            })?;
+            if kv_len > MAX_CAMPAIGN_KV_BYTES {
+                return Err(SaveError::InvalidCampaign(
+                    CampaignCodecError::PayloadTooLarge {
+                        size: kv_len,
+                        max: MAX_CAMPAIGN_KV_BYTES,
+                    },
+                ));
+            }
+            let raw_kv = cur.read_exact(kv_len, "campaign.kv")?;
+            let kv_text = std::str::from_utf8(raw_kv).map_err(|_| SaveError::InvalidUtf8 {
+                field: "campaign.kv",
+            })?;
+            campaign_opt = Some(decode_campaign_kv(kv_text).map_err(SaveError::InvalidCampaign)?);
+        } else if tag == HOST_DETAIL_SECTION_MAGIC && !saw_host_detail {
+            let _ = cur.read_exact(4, "host_detail.magic")?;
+            let sec_version = cur.read_u32("host_detail.version")?;
+            if sec_version != HOST_DETAIL_SECTION_VERSION {
+                return Err(SaveError::UnsupportedSchemaVersion {
+                    found: sec_version,
+                    expected: HOST_DETAIL_SECTION_VERSION,
+                });
+            }
+            let sec_len_u32 = cur.read_u32("host_detail.len")?;
+            let sec_len = usize::try_from(sec_len_u32).map_err(|_| SaveError::PayloadTooLarge {
+                size: usize::MAX,
                 max: MAX_SESSION_BYTES,
-            });
+            })?;
+            if sec_len > MAX_SESSION_BYTES {
+                return Err(SaveError::PayloadTooLarge {
+                    size: sec_len,
+                    max: MAX_SESSION_BYTES,
+                });
+            }
+            let raw_sec = cur.read_exact(sec_len, "host_detail.body")?;
+            decode_host_detail_section(
+                raw_sec,
+                &mut weapons,
+                &mut gear,
+                &mut backpack_sdu_level,
+                &mut bank_sdu_level,
+                &mut badass_bonuses_enabled,
+                &mut badass_stat_bonuses_pct,
+            )?;
+            saw_host_detail = true;
+        } else {
+            break;
         }
-        let raw_sec = cur.read_exact(sec_len, "host_detail.body")?;
-        decode_host_detail_section(
-            raw_sec,
-            &mut weapons,
-            &mut gear,
-            &mut backpack_sdu_level,
-            &mut bank_sdu_level,
-            &mut badass_bonuses_enabled,
-            &mut badass_stat_bonuses_pct,
-        )?;
     }
+    let campaign = campaign_opt.unwrap_or_default();
 
     if cur.remaining() != 0 {
         return Err(SaveError::TrailingBytes {
@@ -1762,6 +1877,20 @@ fn check_finite_f32(field: &'static str, value: f32) -> Result<(), SaveError> {
     Ok(())
 }
 
+fn check_non_neg_finite_f64(field: &'static str, value: f64) -> Result<(), SaveError> {
+    if !value.is_finite() || value < 0.0 {
+        return Err(SaveError::InvalidFloat { field });
+    }
+    Ok(())
+}
+
+fn check_non_neg_finite_f32(field: &'static str, value: f32) -> Result<(), SaveError> {
+    if !value.is_finite() || value < 0.0 {
+        return Err(SaveError::InvalidFloat { field });
+    }
+    Ok(())
+}
+
 fn canonical_f32(value: f32) -> f32 {
     if value == 0.0 { 0.0 } else { value }
 }
@@ -1770,35 +1899,62 @@ fn canonical_f64(value: f64) -> f64 {
     if value == 0.0 { 0.0 } else { value }
 }
 
+fn sanitize_non_neg_f64(value: f64, fallback: f64) -> f64 {
+    if value.is_finite() && value >= 0.0 {
+        canonical_f64(value)
+    } else {
+        fallback
+    }
+}
+
+fn sanitize_finite_f64(value: f64, fallback: f64) -> f64 {
+    if value.is_finite() {
+        canonical_f64(value)
+    } else {
+        fallback
+    }
+}
+
+fn sanitize_non_neg_f32(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() && value >= 0.0 {
+        canonical_f32(value)
+    } else {
+        fallback
+    }
+}
+
 fn validate_weapon_detail(detail: &SaveWeaponDetail) -> Result<(), SaveError> {
-    check_finite_f64("weapons[].detail.damage", detail.damage)?;
-    check_finite_f64("weapons[].detail.fire_interval", detail.fire_interval)?;
+    check_non_neg_finite_f64("weapons[].detail.damage", detail.damage)?;
+    check_non_neg_finite_f64("weapons[].detail.fire_interval", detail.fire_interval)?;
     if let Some(p) = detail.projectiles {
-        check_finite_f64("weapons[].detail.projectiles", p)?;
+        check_non_neg_finite_f64("weapons[].detail.projectiles", p)?;
     }
     if let Some(r) = detail.range {
-        check_finite_f64("weapons[].detail.range", r)?;
+        check_non_neg_finite_f64("weapons[].detail.range", r)?;
     }
-    check_finite_f64("weapons[].detail.burst_interval", detail.burst_interval)?;
-    check_finite_f64("weapons[].detail.spread_degrees", detail.spread_degrees)?;
+    check_non_neg_finite_f64("weapons[].detail.burst_interval", detail.burst_interval)?;
+    check_non_neg_finite_f64("weapons[].detail.spread_degrees", detail.spread_degrees)?;
     if let Some(rt) = detail.reload_time {
-        check_finite_f64("weapons[].detail.reload_time", rt)?;
+        check_non_neg_finite_f64("weapons[].detail.reload_time", rt)?;
     }
-    check_finite_f64(
-        "weapons[].detail.reload_complete_percent",
-        detail.reload_complete_percent,
-    )?;
+    if !detail.reload_complete_percent.is_finite()
+        || !(0.0..=1.0).contains(&detail.reload_complete_percent)
+    {
+        return Err(SaveError::InvalidFloat {
+            field: "weapons[].detail.reload_complete_percent",
+        });
+    }
     if let Some(ref elem) = detail.card_element {
         check_str_len("weapons[].detail.card_element", elem)?;
     }
     if let Some(dps) = detail.card_status_dps {
-        check_finite_f32("weapons[].detail.card_status_dps", dps)?;
+        check_non_neg_finite_f32("weapons[].detail.card_status_dps", dps)?;
     }
     if let Some(ch) = detail.card_status_chance {
-        check_finite_f32("weapons[].detail.card_status_chance", ch)?;
+        check_non_neg_finite_f32("weapons[].detail.card_status_chance", ch)?;
     }
     if let Some(acc) = detail.card_accuracy {
-        check_finite_f32("weapons[].detail.card_accuracy", acc)?;
+        check_non_neg_finite_f32("weapons[].detail.card_accuracy", acc)?;
     }
     check_collection_len(
         "weapons[].detail.card_text_lines",
@@ -1846,27 +2002,27 @@ fn validate_weapon_detail(detail: &SaveWeaponDetail) -> Result<(), SaveError> {
             value: detail.fire_kind,
         });
     }
-    check_finite_f64("weapons[].detail.speed_uu_s", detail.speed_uu_s)?;
+    check_non_neg_finite_f64("weapons[].detail.speed_uu_s", detail.speed_uu_s)?;
     check_finite_f64("weapons[].detail.air_friction", detail.air_friction)?;
     check_finite_f64("weapons[].detail.gravity_scale", detail.gravity_scale)?;
-    check_finite_f64("weapons[].detail.trace_extent_uu", detail.trace_extent_uu)?;
-    check_finite_f64("weapons[].detail.max_lifetime_s", detail.max_lifetime_s)?;
-    check_finite_f64(
+    check_non_neg_finite_f64("weapons[].detail.trace_extent_uu", detail.trace_extent_uu)?;
+    check_non_neg_finite_f64("weapons[].detail.max_lifetime_s", detail.max_lifetime_s)?;
+    check_non_neg_finite_f64(
         "weapons[].detail.zoom_fire_interval_scale",
         detail.zoom_fire_interval_scale,
     )?;
-    check_finite_f64(
+    check_non_neg_finite_f64(
         "weapons[].detail.zoom_spread_scale",
         detail.zoom_spread_scale,
     )?;
-    check_finite_f64(
+    check_non_neg_finite_f64(
         "weapons[].detail.zoomed_recoil_anim_scale",
         detail.zoomed_recoil_anim_scale,
     )?;
     if let Some(sr) = detail.splash_radius {
-        check_finite_f64("weapons[].detail.splash_radius", sr)?;
+        check_non_neg_finite_f64("weapons[].detail.splash_radius", sr)?;
     }
-    check_finite_f64(
+    check_non_neg_finite_f64(
         "weapons[].detail.splash_damage_scale",
         detail.splash_damage_scale,
     )?;
@@ -1906,51 +2062,73 @@ fn validate_gear_detail(detail: &SaveGearDetail) -> Result<(), SaveError> {
 }
 
 fn canonicalize_weapon_detail(detail: &mut SaveWeaponDetail) {
-    detail.damage = canonical_f64(detail.damage);
-    detail.fire_interval = canonical_f64(detail.fire_interval);
-    if let Some(ref mut v) = detail.projectiles {
-        *v = canonical_f64(*v);
-    }
-    if let Some(ref mut v) = detail.range {
-        *v = canonical_f64(*v);
-    }
-    detail.burst_interval = canonical_f64(detail.burst_interval);
-    detail.spread_degrees = canonical_f64(detail.spread_degrees);
-    if let Some(ref mut v) = detail.reload_time {
-        *v = canonical_f64(*v);
-    }
-    detail.reload_complete_percent = canonical_f64(detail.reload_complete_percent);
-    if let Some(ref mut v) = detail.card_status_dps {
-        *v = canonical_f32(*v);
-    }
-    if let Some(ref mut v) = detail.card_status_chance {
-        *v = canonical_f32(*v);
-    }
-    if let Some(ref mut v) = detail.card_accuracy {
-        *v = canonical_f32(*v);
-    }
+    detail.damage = sanitize_non_neg_f64(detail.damage, 10.0);
+    detail.fire_interval = sanitize_non_neg_f64(detail.fire_interval, 0.25);
+    detail.projectiles = detail
+        .projectiles
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(canonical_f64);
+    detail.range = detail
+        .range
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(canonical_f64);
+    detail.burst_interval = sanitize_non_neg_f64(detail.burst_interval, 0.0);
+    detail.spread_degrees = sanitize_non_neg_f64(detail.spread_degrees, 0.0);
+    detail.reload_time = detail
+        .reload_time
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(canonical_f64);
+    detail.reload_complete_percent = if detail.reload_complete_percent.is_finite() {
+        canonical_f64(detail.reload_complete_percent.clamp(0.0, 1.0))
+    } else {
+        0.75
+    };
+    detail.card_status_dps = detail
+        .card_status_dps
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(canonical_f32);
+    detail.card_status_chance = detail
+        .card_status_chance
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(canonical_f32);
+    detail.card_accuracy = detail
+        .card_accuracy
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(canonical_f32);
     for (_, rgba) in &mut detail.part_vector_overrides {
         for c in rgba.iter_mut() {
-            *c = canonical_f32(*c);
+            *c = if c.is_finite() {
+                canonical_f32(*c)
+            } else {
+                0.0
+            };
         }
     }
-    detail.speed_uu_s = canonical_f64(detail.speed_uu_s);
-    detail.air_friction = canonical_f64(detail.air_friction);
-    detail.gravity_scale = canonical_f64(detail.gravity_scale);
-    detail.trace_extent_uu = canonical_f64(detail.trace_extent_uu);
-    detail.max_lifetime_s = canonical_f64(detail.max_lifetime_s);
-    detail.zoom_fire_interval_scale = canonical_f64(detail.zoom_fire_interval_scale);
-    detail.zoom_spread_scale = canonical_f64(detail.zoom_spread_scale);
-    detail.zoomed_recoil_anim_scale = canonical_f64(detail.zoomed_recoil_anim_scale);
-    if let Some(ref mut v) = detail.splash_radius {
-        *v = canonical_f64(*v);
+    if detail.fire_kind > 3 {
+        detail.fire_kind = 0;
     }
-    detail.splash_damage_scale = canonical_f64(detail.splash_damage_scale);
+    detail.speed_uu_s = sanitize_non_neg_f64(detail.speed_uu_s, 0.0);
+    detail.air_friction = sanitize_finite_f64(detail.air_friction, 0.0);
+    detail.gravity_scale = sanitize_finite_f64(detail.gravity_scale, 0.0);
+    detail.trace_extent_uu = sanitize_non_neg_f64(detail.trace_extent_uu, 0.0);
+    detail.max_lifetime_s = sanitize_non_neg_f64(detail.max_lifetime_s, 5.0);
+    detail.zoom_fire_interval_scale = sanitize_non_neg_f64(detail.zoom_fire_interval_scale, 1.0);
+    detail.zoom_spread_scale = sanitize_non_neg_f64(detail.zoom_spread_scale, 1.0);
+    detail.zoomed_recoil_anim_scale = sanitize_non_neg_f64(detail.zoomed_recoil_anim_scale, 0.1);
+    detail.splash_radius = detail
+        .splash_radius
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(canonical_f64);
+    detail.splash_damage_scale = sanitize_non_neg_f64(detail.splash_damage_scale, 1.0);
 }
 
 fn canonicalize_gear_detail(detail: &mut SaveGearDetail) {
     for row in &mut detail.stats {
-        row.value = canonical_f32(row.value);
+        row.value = if row.value.is_finite() {
+            canonical_f32(row.value)
+        } else {
+            sanitize_non_neg_f32(row.value, 0.0)
+        };
     }
 }
 
@@ -2002,17 +2180,18 @@ fn write_opt_bool(out: &mut Vec<u8>, value: Option<bool>) {
     }
 }
 
-fn write_opt_str(out: &mut Vec<u8>, value: Option<&str>) {
+fn write_opt_str(out: &mut Vec<u8>, value: Option<&str>) -> Result<(), SaveError> {
     match value {
         None => out.push(0),
         Some(s) => {
             out.push(1);
-            write_str(out, s);
+            write_str(out, s)?;
         }
     }
+    Ok(())
 }
 
-fn encode_host_detail_section(save: &PlayerSaveGame) -> Vec<u8> {
+fn encode_host_detail_section(save: &PlayerSaveGame) -> Result<Vec<u8>, SaveError> {
     let mut out = Vec::with_capacity(128);
     out.push(save.world.backpack_sdu_level);
     out.push(save.world.bank_sdu_level);
@@ -2021,7 +2200,7 @@ fn encode_host_detail_section(save: &PlayerSaveGame) -> Vec<u8> {
         write_f32(&mut out, pct);
     }
 
-    write_len(&mut out, save.weapons.len());
+    write_len(&mut out, save.weapons.len())?;
     for weapon in &save.weapons {
         match weapon.detail.as_ref() {
             None => out.push(0),
@@ -2039,26 +2218,26 @@ fn encode_host_detail_section(save: &PlayerSaveGame) -> Vec<u8> {
                 write_opt_f64(&mut out, d.reload_time);
                 write_f64(&mut out, d.reload_complete_percent);
                 write_opt_i32(&mut out, d.in_clip);
-                write_opt_str(&mut out, d.card_element.as_deref());
+                write_opt_str(&mut out, d.card_element.as_deref())?;
                 write_opt_f32(&mut out, d.card_status_dps);
                 write_opt_f32(&mut out, d.card_status_chance);
                 write_opt_f32(&mut out, d.card_accuracy);
-                write_len(&mut out, d.card_text_lines.len());
+                write_len(&mut out, d.card_text_lines.len())?;
                 for line in &d.card_text_lines {
-                    write_str(&mut out, line);
+                    write_str(&mut out, line)?;
                 }
-                write_opt_str(&mut out, d.card_fun_stats_markup.as_deref());
+                write_opt_str(&mut out, d.card_fun_stats_markup.as_deref())?;
                 out.push(u8::from(d.mission_weapon));
                 write_i32(&mut out, d.grade_index);
-                write_opt_str(&mut out, d.gestalt_def_path.as_deref());
-                write_len(&mut out, d.nongestalt_meshes.len());
+                write_opt_str(&mut out, d.gestalt_def_path.as_deref())?;
+                write_len(&mut out, d.nongestalt_meshes.len())?;
                 for mesh in &d.nongestalt_meshes {
-                    write_str(&mut out, mesh);
+                    write_str(&mut out, mesh)?;
                 }
-                write_opt_str(&mut out, d.skin_material_path.as_deref());
-                write_len(&mut out, d.part_vector_overrides.len());
+                write_opt_str(&mut out, d.skin_material_path.as_deref())?;
+                write_len(&mut out, d.part_vector_overrides.len())?;
                 for (name, rgba) in &d.part_vector_overrides {
-                    write_str(&mut out, name);
+                    write_str(&mut out, name)?;
                     for &c in rgba {
                         write_f32(&mut out, c);
                     }
@@ -2079,34 +2258,34 @@ fn encode_host_detail_section(save: &PlayerSaveGame) -> Vec<u8> {
         }
     }
 
-    write_len(&mut out, save.gear.len());
+    write_len(&mut out, save.gear.len())?;
     for item in &save.gear {
         match item.detail.as_ref() {
             None => out.push(0),
             Some(d) => {
                 out.push(1);
-                write_len(&mut out, d.stats.len());
+                write_len(&mut out, d.stats.len())?;
                 for row in &d.stats {
-                    write_str(&mut out, &row.key);
-                    write_str(&mut out, &row.label);
+                    write_str(&mut out, &row.key)?;
+                    write_str(&mut out, &row.label)?;
                     write_f32(&mut out, row.value);
-                    write_str(&mut out, &row.display);
+                    write_str(&mut out, &row.display)?;
                     out.push(row.decimals);
                     write_opt_bool(&mut out, row.higher_is_better);
                 }
-                write_opt_str(&mut out, d.flavor.as_deref());
+                write_opt_str(&mut out, d.flavor.as_deref())?;
                 write_i32(&mut out, d.grade_index);
-                write_opt_str(&mut out, d.element.as_deref());
-                write_opt_str(&mut out, d.fun_stats_markup.as_deref());
-                write_opt_str(&mut out, d.gestalt_def_path.as_deref());
-                write_opt_str(&mut out, d.gestalt_mesh_path.as_deref());
-                write_opt_str(&mut out, d.skeletal_mesh_path.as_deref());
-                write_opt_str(&mut out, d.material_path.as_deref());
+                write_opt_str(&mut out, d.element.as_deref())?;
+                write_opt_str(&mut out, d.fun_stats_markup.as_deref())?;
+                write_opt_str(&mut out, d.gestalt_def_path.as_deref())?;
+                write_opt_str(&mut out, d.gestalt_mesh_path.as_deref())?;
+                write_opt_str(&mut out, d.skeletal_mesh_path.as_deref())?;
+                write_opt_str(&mut out, d.material_path.as_deref())?;
             }
         }
     }
 
-    out
+    Ok(out)
 }
 
 fn decode_host_detail_section(
@@ -2352,14 +2531,19 @@ fn write_i64(out: &mut Vec<u8>, value: i64) {
     out.extend_from_slice(&value.to_le_bytes());
 }
 
-fn write_len(out: &mut Vec<u8>, len: usize) {
-    let len_u32 = u32::try_from(len).expect("validated save length fits in u32");
+fn write_len(out: &mut Vec<u8>, len: usize) -> Result<(), SaveError> {
+    let len_u32 = u32::try_from(len).map_err(|_| SaveError::PayloadTooLarge {
+        size: len,
+        max: MAX_SESSION_BYTES,
+    })?;
     write_u32(out, len_u32);
+    Ok(())
 }
 
-fn write_str(out: &mut Vec<u8>, s: &str) {
-    write_len(out, s.len());
+fn write_str(out: &mut Vec<u8>, s: &str) -> Result<(), SaveError> {
+    write_len(out, s.len())?;
     out.extend_from_slice(s.as_bytes());
+    Ok(())
 }
 
 struct DecoderCursor<'a> {
@@ -2435,7 +2619,7 @@ impl<'a> DecoderCursor<'a> {
         if !val.is_finite() {
             return Err(SaveError::InvalidFloat { field });
         }
-        Ok(val)
+        Ok(canonical_f32(val))
     }
 
     fn read_f64(&mut self, field: &'static str) -> Result<f64, SaveError> {
@@ -2443,7 +2627,7 @@ impl<'a> DecoderCursor<'a> {
         if !val.is_finite() {
             return Err(SaveError::InvalidFloat { field });
         }
-        Ok(val)
+        Ok(canonical_f64(val))
     }
 
     fn read_opt_f32(&mut self, field: &'static str) -> Result<Option<f32>, SaveError> {
@@ -2916,13 +3100,13 @@ mod tests {
         let mut bad_count = Vec::new();
         write_u32(&mut bad_count, 1); // save_slot_id
         write_u32(&mut bad_count, HOST_SESSION_VERSION); // schema_version
-        write_str(&mut bad_count, ""); // class
-        write_str(&mut bad_count, ""); // name
+        write_str(&mut bad_count, "").expect("str"); // class
+        write_str(&mut bad_count, "").expect("str"); // name
         write_u32(&mut bad_count, 1); // level
         write_i64(&mut bad_count, 0); // xp
         write_u32(&mut bad_count, 0); // skill_points
-        write_str(&mut bad_count, ""); // head
-        write_str(&mut bad_count, ""); // skin
+        write_str(&mut bad_count, "").expect("str"); // head
+        write_str(&mut bad_count, "").expect("str"); // skin
         write_u32(&mut bad_count, 0); // money
         write_u32(&mut bad_count, 0); // eridium
         write_u32(&mut bad_count, 0); // seraph
@@ -3163,13 +3347,13 @@ mod tests {
         write_u32(&mut payload, 3); // save_slot_id
         write_u32(&mut payload, HOST_SESSION_VERSION); // schema_version
         // character (4 empty strs + level + xp + unspent)
-        write_str(&mut payload, "");
-        write_str(&mut payload, "");
+        write_str(&mut payload, "").expect("str");
+        write_str(&mut payload, "").expect("str");
         write_u32(&mut payload, 1);
         write_i64(&mut payload, 0);
         write_u32(&mut payload, 0);
-        write_str(&mut payload, "");
-        write_str(&mut payload, "");
+        write_str(&mut payload, "").expect("str");
+        write_str(&mut payload, "").expect("str");
         // wallet (4 * u32)
         for _ in 0..4 {
             write_u32(&mut payload, 0);
@@ -3178,11 +3362,11 @@ mod tests {
         write_u32(&mut payload, 0); // skills
         write_u32(&mut payload, 1); // 1 weapon
         for _ in 0..4 {
-            write_str(&mut payload, "");
+            write_str(&mut payload, "").expect("str");
         }
         payload.push(0); // weapon_family
         write_u32(&mut payload, 1); // level
-        write_str(&mut payload, ""); // rarity
+        write_str(&mut payload, "").expect("str"); // rarity
         write_i32(&mut payload, 0); // value
         write_u32(&mut payload, 0); // part_paths
         payload.push(9); // invalid equipped_slot Option tag (must be 0 or 1)
@@ -3214,10 +3398,10 @@ mod tests {
         write_u32(&mut payload, 1); // 1 gear item
         payload.push(0); // Shield
         for _ in 0..4 {
-            write_str(&mut payload, "");
+            write_str(&mut payload, "").expect("str");
         }
         write_u32(&mut payload, 1); // level
-        write_str(&mut payload, ""); // rarity
+        write_str(&mut payload, "").expect("str"); // rarity
         write_i32(&mut payload, 0); // value
         write_u32(&mut payload, 0); // part_paths
         payload.push(2); // invalid bool for equipped
@@ -3437,7 +3621,7 @@ mod tests {
         let mut mismatch_payload = base_payload.to_vec();
         mismatch_payload.extend_from_slice(&HOST_DETAIL_SECTION_MAGIC);
         write_u32(&mut mismatch_payload, HOST_DETAIL_SECTION_VERSION);
-        write_len(&mut mismatch_payload, mismatch_body.len());
+        write_len(&mut mismatch_payload, mismatch_body.len()).expect("len");
         mismatch_payload.extend_from_slice(&mismatch_body);
         let framed_mismatch = make_raw_with_valid_crc(&mismatch_payload);
         assert!(matches!(
@@ -3459,6 +3643,152 @@ mod tests {
         assert!(matches!(
             decode_host_session(&framed_tail),
             Err(SaveError::TrailingBytes { remaining: 2 })
+        ));
+    }
+
+    #[test]
+    fn fresh_windshear_station_guard_map_normalization_and_bounds_hardening() {
+        // 1. Fresh Windshear Waste save must NEVER retain leaked later-chapter stations (such as
+        //    default "Sanctuary" or "LiarsBerg") after `normalize_for_load()`, and normalizes
+        //    mixed/lowercase first-hour map stems & case-duplicate teleporters.
+        let mut fresh = PlayerSaveGame::new(1);
+        fresh.campaign = CampaignSaveState::new_game_opening();
+        fresh.campaign.current_map = "  glacial_p.upk ".to_owned();
+        fresh.world.last_map_name = "GLACIAL_P".to_owned();
+        fresh.world.last_travel_station = "Sanctuary".to_owned();
+        fresh.world.visited_teleporters = vec![
+            "Sanctuary".to_owned(),
+            "Station_LiarsBerg".to_owned(),
+            "IceEast".to_owned(),
+            "None".to_owned(),
+            "  ".to_owned(),
+            "Glacial_P".to_owned(),
+            "glacial_p".to_owned(),
+        ];
+        fresh.normalize_for_load();
+        assert_eq!(fresh.world.last_map_name, "Glacial_P");
+        assert_eq!(fresh.campaign.current_map, "Glacial_P");
+        assert_eq!(fresh.world.last_travel_station, "");
+        assert_eq!(fresh.world.visited_teleporters, vec!["Glacial_P"]);
+        assert!(fresh.validate().is_ok());
+
+        // 2. Progressed Southern Shelf / Sanctuary saves keep all legitimate unlocked stations.
+        let mut progressed = PlayerSaveGame::new(2);
+        progressed.campaign = CampaignSaveState::new_game_opening();
+        progressed.campaign.set_chapter_and_map(
+            CampaignChapter::SouthernShelf,
+            "southernshelf_p.upk",
+            Some("Spawn_LiarsBerg"),
+        );
+        progressed.campaign.unlock_fast_travel("Station_LiarsBerg");
+        progressed.world.last_map_name = "southernshelf_p".to_owned();
+        progressed.world.last_travel_station = "LiarsBerg".to_owned();
+        progressed.world.visited_teleporters = vec![
+            "Glacial_P".to_owned(),
+            "LiarsBerg".to_owned(),
+            "liarsberg".to_owned(),
+        ];
+        progressed.normalize_for_load();
+        assert_eq!(progressed.world.last_map_name, "SouthernShelf_P");
+        assert_eq!(progressed.campaign.current_map, "SouthernShelf_P");
+        assert_eq!(progressed.world.last_travel_station, "LiarsBerg");
+        assert_eq!(
+            progressed.world.visited_teleporters,
+            vec!["Glacial_P", "LiarsBerg"]
+        );
+
+        // 3. Strict validation rejects invalid active_weapon_slot, invalid item level, and
+        //    negative SaveWeaponDetail floats; normalize_for_load() repairs them cleanly.
+        let mut dirty = synthetic_full_save();
+        dirty.world.active_weapon_slot = 7;
+        assert!(matches!(
+            dirty.validate(),
+            Err(SaveError::InvalidWeaponSlot {
+                slot: 7,
+                max_slots: MAX_WEAPON_SLOTS
+            })
+        ));
+        dirty.weapons[0].level = 0;
+        dirty.world.active_weapon_slot = 0;
+        assert!(matches!(
+            dirty.validate(),
+            Err(SaveError::InvalidLevel { level: 0, .. })
+        ));
+        dirty.weapons[0].level = 10;
+        dirty.gear[0].level = MAX_LEVEL + 5;
+        assert!(matches!(
+            dirty.validate(),
+            Err(SaveError::InvalidLevel { level: 85, .. })
+        ));
+        dirty.gear[0].level = 10;
+        dirty.weapons[0].detail = Some(SaveWeaponDetail {
+            damage: -12.0,
+            reload_complete_percent: 1.5,
+            ..SaveWeaponDetail::default()
+        });
+        assert!(matches!(
+            dirty.validate(),
+            Err(SaveError::InvalidFloat {
+                field: "weapons[].detail.damage"
+            })
+        ));
+
+        dirty.character.level = 0;
+        dirty.character.experience = -500;
+        dirty.world.play_time_seconds = f64::NAN;
+        dirty.world.badass_stat_bonuses_pct[0] = f32::INFINITY;
+        dirty.world.active_weapon_slot = 9;
+        dirty.weapons[0].equipped_slot = Some(1);
+        dirty.weapons[1].equipped_slot = Some(1); // duplicate slot
+        dirty.gear[0].equipped = true;
+        dirty.gear[1].slot_kind = SaveGearSlotKind::Shield;
+        dirty.gear[1].equipped = true; // duplicate equipped shield
+
+        dirty.normalize_for_load();
+        dirty.validate().expect("normalized save must validate cleanly");
+        assert_eq!(dirty.character.level, MIN_LEVEL);
+        assert_eq!(dirty.character.experience, 0);
+        assert_eq!(dirty.world.play_time_seconds, 0.0);
+        assert_eq!(dirty.world.badass_stat_bonuses_pct[0], 0.0);
+        assert_eq!(dirty.world.active_weapon_slot, 1);
+        assert_eq!(dirty.weapons[1].equipped_slot, None);
+        assert!(!dirty.gear[1].equipped);
+        assert!(dirty.encode_host_session().is_ok());
+
+        // 4. Optional OWHD + OWCM sections decode in reverse order, while duplicates are rejected.
+        let mut both = synthetic_full_save();
+        both.campaign = CampaignSaveState::new_game_opening();
+        both.world.backpack_sdu_level = 2;
+        let canonical = both.encode_host_session().expect("encode both");
+        let base_only = {
+            let mut stripped = both.clone();
+            stripped.campaign = CampaignSaveState::default();
+            stripped.world.backpack_sdu_level = 0;
+            let b = stripped.encode_host_session().expect("encode base");
+            b[HEADER_LEN..b.len() - TRAILER_LEN].to_vec()
+        };
+        let kv = encode_campaign_kv(&both.campaign);
+        let detail_bytes = encode_host_detail_section(&both).expect("encode owhd");
+        let mut reversed = base_only.clone();
+        reversed.extend_from_slice(&HOST_DETAIL_SECTION_MAGIC);
+        write_u32(&mut reversed, HOST_DETAIL_SECTION_VERSION);
+        write_len(&mut reversed, detail_bytes.len()).expect("len");
+        reversed.extend_from_slice(&detail_bytes);
+        reversed.extend_from_slice(&CAMPAIGN_SECTION_MAGIC);
+        write_len(&mut reversed, kv.len()).expect("len");
+        reversed.extend_from_slice(kv.as_bytes());
+        let decoded_rev = decode_host_session(&make_raw_with_valid_crc(&reversed))
+            .expect("OWHD before OWCM must decode cleanly");
+        assert_eq!(decoded_rev, decode_host_session(&canonical).expect("canonical"));
+
+        // Duplicate OWCM section rejected with TrailingBytes.
+        let mut dup_owcm = reversed;
+        dup_owcm.extend_from_slice(&CAMPAIGN_SECTION_MAGIC);
+        write_len(&mut dup_owcm, kv.len()).expect("len");
+        dup_owcm.extend_from_slice(kv.as_bytes());
+        assert!(matches!(
+            decode_host_session(&make_raw_with_valid_crc(&dup_owcm)),
+            Err(SaveError::TrailingBytes { .. })
         ));
     }
 }

@@ -72,7 +72,80 @@ pub const FLAG_CLAPTRAP_EYE_RETURNED: &str = "story_claptrap_eye_returned";
 pub const FLAG_LIARS_BERG_POWER_ON: &str = "story_liars_berg_power_on";
 pub const FLAG_BOOM_BEWM_DEFEATED: &str = "story_boom_bewm_defeated";
 pub const FLAG_CAPTAIN_FLYNT_DEFEATED: &str = "story_captain_flynt_defeated";
+pub const FLAG_CATCH_A_RIDE_ACTIVATED: &str = "catch_a_ride_activated";
+pub const FLAG_POWER_CORE_COLLECTED: &str = "power_core_collected";
+pub const FLAG_SANCTUARY_GATE_POWERED: &str = "sanctuary_gate_powered";
 pub const FLAG_SANCTUARY_POWER_CORE_INSTALLED: &str = "story_sanctuary_power_core_installed";
+pub const FLAG_ICE_SANCTUARY_GATE_UNLOCKED: &str = "ice_sanctuary_gate_unlocked";
+
+fn strip_upk_extension_ascii(s: &str) -> &str {
+    if s.len() >= 4 && s[s.len() - 4..].eq_ignore_ascii_case(".upk") {
+        &s[..s.len() - 4]
+    } else {
+        s
+    }
+}
+
+/// Normalize exact first-hour persistent map package stems (case-insensitive, stripping optional
+/// surrounding whitespace and trailing `.upk` extension) to their canonical mixed-case UE3 stem
+/// (`Glacial_P`, `GlacialIntro_P`, `SouthernShelf_P`, `Ice_P`, `Sanctuary_P`).
+///
+/// Unknown or synthetic map names (e.g. `"Synth_Hub_P"`) are returned trimmed and unchanged;
+/// UE3's `"None"` sentinel clears to an empty string (`UNVERIFIED` host stand-in).
+pub fn normalize_first_hour_map_stem(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return String::new();
+    }
+    let without_ext = strip_upk_extension_ascii(trimmed);
+    match without_ext.to_ascii_lowercase().as_str() {
+        "glacial_p" => "Glacial_P".to_owned(),
+        "glacialintro_p" => "GlacialIntro_P".to_owned(),
+        "southernshelf_p" => "SouthernShelf_P".to_owned(),
+        "ice_p" => "Ice_P".to_owned(),
+        "sanctuary_p" => "Sanctuary_P".to_owned(),
+        _ => trimmed.to_owned(),
+    }
+}
+
+/// Resolve a Borderlands 2 first-hour persistent map stem or Fast Travel station / outpost token
+/// (case-insensitive, ignoring surrounding whitespace and optional `.upk` suffix) to its canonical
+/// base-game persistent map package stem: `"Glacial_P"`, `"SouthernShelf_P"`, `"Ice_P"`, or
+/// `"Sanctuary_P"`.
+///
+/// Returns `None` for empty inputs, UE3 `"None"` sentinels, or unknown/synthetic tokens
+/// (`UNVERIFIED` host stand-in).
+pub fn resolve_first_hour_map_from_station_or_map(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    let stem = strip_upk_extension_ascii(trimmed);
+    match stem.to_ascii_lowercase().as_str() {
+        "glacial_p"
+        | "glacialintro_p"
+        | "glacial"
+        | "glacialigloo"
+        | "glacialintro"
+        | "windshearwaste"
+        | "claptrapsplace"
+        | "station_windshearwaste"
+        | "station_claptrapsplace" => Some("Glacial_P"),
+        "southernshelf_p"
+        | "southernshelf"
+        | "southernshelftown"
+        | "liarsberg"
+        | "station_liarsberg"
+        | "station_southernshelf" => Some("SouthernShelf_P"),
+        "ice_p"
+        | "ice"
+        | "iceeast"
+        | "threehornsdivide"
+        | "station_threehornsdivide" => Some("Ice_P"),
+        "sanctuary_p" | "sanctuary" | "station_sanctuary" => Some("Sanctuary_P"),
+        _ => None,
+    }
+}
 
 /// Coarse early-game campaign chapter milestone (`UNVERIFIED` host stand-in).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -116,6 +189,18 @@ impl CampaignChapter {
             Self::SouthernShelf => "SouthernShelf_P",
             Self::ThreeHornsDivide => "Ice_P",
             Self::Sanctuary | Self::OpenWorld => "Sanctuary_P",
+        }
+    }
+
+    /// Infer the canonical first-hour [`CampaignChapter`] from a persistent map stem or Fast
+    /// Travel station identifier (`UNVERIFIED` host stand-in).
+    pub fn from_first_hour_map_or_station(raw: &str) -> Option<Self> {
+        match resolve_first_hour_map_from_station_or_map(raw)? {
+            "Glacial_P" => Some(Self::WindshearWaste),
+            "SouthernShelf_P" => Some(Self::SouthernShelf),
+            "Ice_P" => Some(Self::ThreeHornsDivide),
+            "Sanctuary_P" => Some(Self::Sanctuary),
+            _ => None,
         }
     }
 }
@@ -238,7 +323,8 @@ impl CampaignSaveState {
         spawn_tag: Option<&str>,
     ) {
         self.chapter = chapter;
-        self.current_map = sanitize_token(map_name, MAX_CAMPAIGN_STR_LEN);
+        self.current_map =
+            normalize_first_hour_map_stem(&sanitize_token(map_name, MAX_CAMPAIGN_STR_LEN));
         self.last_spawn_tag = spawn_tag.and_then(|tag| {
             let clean = sanitize_token(tag, MAX_CAMPAIGN_STR_LEN);
             if clean.is_empty() { None } else { Some(clean) }
@@ -271,18 +357,38 @@ impl CampaignSaveState {
     }
 
     /// Unlock a Fast Travel station identifier. Returns `true` if newly unlocked, `false` if
-    /// already unlocked, empty after sanitization, or at [`MAX_FAST_TRAVEL_STATIONS`].
+    /// already unlocked (matched case-insensitively), empty/`"None"` after sanitization, or at
+    /// [`MAX_FAST_TRAVEL_STATIONS`].
     pub fn unlock_fast_travel(&mut self, station_id: &str) -> bool {
-        insert_sorted_unique(
-            &mut self.unlocked_fast_travel_stations,
-            station_id,
-            MAX_FAST_TRAVEL_STATIONS,
-        )
+        let clean = sanitize_token(station_id, MAX_CAMPAIGN_STR_LEN);
+        if clean.is_empty() || clean.eq_ignore_ascii_case("none") {
+            return false;
+        }
+        if self
+            .unlocked_fast_travel_stations
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&clean))
+        {
+            return false;
+        }
+        if self.unlocked_fast_travel_stations.len() >= MAX_FAST_TRAVEL_STATIONS {
+            return false;
+        }
+        self.unlocked_fast_travel_stations.push(clean);
+        self.unlocked_fast_travel_stations.sort();
+        self.unlocked_fast_travel_stations.dedup();
+        true
     }
 
-    /// Check whether a Fast Travel station identifier is unlocked.
+    /// Check whether a Fast Travel station identifier is unlocked (matched case-insensitively).
     pub fn is_fast_travel_unlocked(&self, station_id: &str) -> bool {
-        contains_cleaned(&self.unlocked_fast_travel_stations, station_id)
+        let clean = sanitize_token(station_id, MAX_CAMPAIGN_STR_LEN);
+        if clean.is_empty() || clean.eq_ignore_ascii_case("none") {
+            return false;
+        }
+        self.unlocked_fast_travel_stations
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&clean))
     }
 
     /// Record that a one-shot boss intro title card has been shown.
@@ -490,7 +596,8 @@ impl CampaignSaveState {
     /// - Rebuilds `mission_progress` into deterministic key order, merging colliding dirty keys
     ///   and capping both missions and per-mission objectives.
     pub fn sanitize(&mut self) {
-        self.current_map = sanitize_token(&self.current_map, MAX_CAMPAIGN_STR_LEN);
+        self.current_map =
+            normalize_first_hour_map_stem(&sanitize_token(&self.current_map, MAX_CAMPAIGN_STR_LEN));
         sanitize_optional_token(&mut self.last_spawn_tag, MAX_CAMPAIGN_STR_LEN);
         sanitize_optional_token(&mut self.active_mission_id, MAX_CAMPAIGN_STR_LEN);
 
@@ -500,7 +607,7 @@ impl CampaignSaveState {
             MAX_DISCOVERED_ZONES,
             MAX_CAMPAIGN_STR_LEN,
         );
-        sanitize_sorted_vec(
+        sanitize_station_vec(
             &mut self.unlocked_fast_travel_stations,
             MAX_FAST_TRAVEL_STATIONS,
             MAX_CAMPAIGN_STR_LEN,
@@ -1116,19 +1223,14 @@ fn get_or_insert_mission<'a>(
     map: &'a mut DetMap<String, MissionSaveRecord>,
     mission_id: &str,
 ) -> Result<&'a mut MissionSaveRecord, CampaignCodecError> {
-    if !map.contains_key(mission_id) {
-        if map.len() >= MAX_CAMPAIGN_MISSIONS {
-            return Err(CampaignCodecError::CollectionTooLarge {
-                field: "mission_progress",
-                count: map.len() + 1,
-                max: MAX_CAMPAIGN_MISSIONS,
-            });
-        }
-        map.insert(mission_id.to_owned(), MissionSaveRecord::default());
+    if !map.contains_key(mission_id) && map.len() >= MAX_CAMPAIGN_MISSIONS {
+        return Err(CampaignCodecError::CollectionTooLarge {
+            field: "mission_progress",
+            count: map.len() + 1,
+            max: MAX_CAMPAIGN_MISSIONS,
+        });
     }
-    Ok(map
-        .get_mut(mission_id)
-        .expect("mission_id was just checked or inserted"))
+    Ok(map.entry(mission_id.to_owned()).or_default())
 }
 
 fn push_kv_raw(out: &mut String, key: &str, val: &str) {
@@ -1242,6 +1344,30 @@ fn sanitize_sorted_vec(list: &mut Vec<String>, max_items: usize, max_str_bytes: 
     cleaned.dedup();
     cleaned.truncate(max_items);
     *list = cleaned;
+}
+
+fn sanitize_station_vec(list: &mut Vec<String>, max_items: usize, max_str_bytes: usize) {
+    let mut cleaned = Vec::with_capacity(list.len().min(max_items));
+    for item in list.drain(..) {
+        let clean = sanitize_token(&item, max_str_bytes);
+        if !clean.is_empty() && !clean.eq_ignore_ascii_case("none") {
+            cleaned.push(clean);
+        }
+    }
+    cleaned.sort();
+    let mut deduped = Vec::with_capacity(cleaned.len().min(max_items));
+    for station in cleaned {
+        if !deduped
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(&station))
+        {
+            deduped.push(station);
+            if deduped.len() >= max_items {
+                break;
+            }
+        }
+    }
+    *list = deduped;
 }
 
 fn insert_sorted_unique(list: &mut Vec<String>, raw: &str, max_items: usize) -> bool {
@@ -1663,5 +1789,78 @@ mod tests {
         assert!(encoded_full.len() <= MAX_CAMPAIGN_KV_BYTES);
         let decoded_full = decode_campaign_kv(&encoded_full).expect("max sanitized state must decode");
         assert_eq!(decoded_full, full);
+    }
+
+    #[test]
+    fn first_hour_map_normalization_station_resolution_and_fast_travel_hardening() {
+        // Exact first-hour map stem normalization (Linux lowercase, uppercase, whitespace, `.upk`).
+        assert_eq!(normalize_first_hour_map_stem("glacial_p"), "Glacial_P");
+        assert_eq!(normalize_first_hour_map_stem("  GLACIAL_P.UPK "), "Glacial_P");
+        assert_eq!(normalize_first_hour_map_stem("glacialintro_p.upk"), "GlacialIntro_P");
+        assert_eq!(normalize_first_hour_map_stem("southernshelf_p"), "SouthernShelf_P");
+        assert_eq!(normalize_first_hour_map_stem("SouthernShelf_P.upk"), "SouthernShelf_P");
+        assert_eq!(normalize_first_hour_map_stem("ice_p"), "Ice_P");
+        assert_eq!(normalize_first_hour_map_stem("ICE_P.UPK"), "Ice_P");
+        assert_eq!(normalize_first_hour_map_stem("sanctuary_p"), "Sanctuary_P");
+        assert_eq!(normalize_first_hour_map_stem("None"), "");
+        assert_eq!(normalize_first_hour_map_stem("Synth_Custom_P"), "Synth_Custom_P");
+
+        // Station & map alias resolution across the entire first-hour arc.
+        for (token, expected_map, expected_chapter) in [
+            ("Glacial_P", "Glacial_P", CampaignChapter::WindshearWaste),
+            ("GlacialIntro_P", "Glacial_P", CampaignChapter::WindshearWaste),
+            ("GlacialIgloo", "Glacial_P", CampaignChapter::WindshearWaste),
+            ("WindshearWaste", "Glacial_P", CampaignChapter::WindshearWaste),
+            ("ClaptrapsPlace", "Glacial_P", CampaignChapter::WindshearWaste),
+            ("SouthernShelf", "SouthernShelf_P", CampaignChapter::SouthernShelf),
+            ("SouthernShelfTown", "SouthernShelf_P", CampaignChapter::SouthernShelf),
+            ("LiarsBerg", "SouthernShelf_P", CampaignChapter::SouthernShelf),
+            ("Station_LiarsBerg", "SouthernShelf_P", CampaignChapter::SouthernShelf),
+            ("IceEast", "Ice_P", CampaignChapter::ThreeHornsDivide),
+            ("ThreeHornsDivide", "Ice_P", CampaignChapter::ThreeHornsDivide),
+            ("Station_ThreeHornsDivide", "Ice_P", CampaignChapter::ThreeHornsDivide),
+            ("Sanctuary", "Sanctuary_P", CampaignChapter::Sanctuary),
+            ("Station_Sanctuary", "Sanctuary_P", CampaignChapter::Sanctuary),
+        ] {
+            assert_eq!(
+                resolve_first_hour_map_from_station_or_map(token),
+                Some(expected_map),
+                "token={token}"
+            );
+            assert_eq!(
+                CampaignChapter::from_first_hour_map_or_station(token),
+                Some(expected_chapter),
+                "token={token}"
+            );
+        }
+        assert_eq!(resolve_first_hour_map_from_station_or_map("None"), None);
+        assert_eq!(resolve_first_hour_map_from_station_or_map("Synth_Unknown"), None);
+
+        // Fast Travel unlock hardening: ignores "None", deduplicates case-insensitively, and
+        // preserves Catch-A-Ride & Power Core flags through KV round-trip.
+        let mut state = CampaignSaveState::new_game_opening();
+        state.set_chapter_and_map(
+            CampaignChapter::ThreeHornsDivide,
+            "  ice_p.upk ",
+            Some("Spawn_ThreeHorns_CatchARide"),
+        );
+        assert_eq!(state.current_map, "Ice_P");
+        assert!(!state.unlock_fast_travel("None"));
+        assert!(!state.unlock_fast_travel("   "));
+        assert!(state.unlock_fast_travel("Station_LiarsBerg"));
+        assert!(!state.unlock_fast_travel("station_liarsberg"));
+        assert!(state.is_fast_travel_unlocked("STATION_LIARSBERG"));
+        assert!(state.mark_story_flag(FLAG_CATCH_A_RIDE_ACTIVATED));
+        assert!(state.mark_story_flag(FLAG_POWER_CORE_COLLECTED));
+        assert!(state.mark_story_flag(FLAG_SANCTUARY_GATE_POWERED));
+        assert!(state.mark_story_flag(FLAG_ICE_SANCTUARY_GATE_UNLOCKED));
+
+        let kv = encode_campaign_kv(&state);
+        let decoded = decode_campaign_kv(&kv).expect("decode first-hour kv");
+        assert_eq!(decoded, state);
+        assert_eq!(decoded.current_map, "Ice_P");
+        assert_eq!(decoded.unlocked_fast_travel_stations, vec!["Station_LiarsBerg"]);
+        assert!(decoded.has_story_flag(FLAG_CATCH_A_RIDE_ACTIVATED));
+        assert!(decoded.has_story_flag(FLAG_POWER_CORE_COLLECTED));
     }
 }
