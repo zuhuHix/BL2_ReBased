@@ -6513,10 +6513,7 @@ fn load_packages_parallel(paths: &[PathBuf]) -> Vec<Option<Arc<Package>>> {
             slots[idx] = Some(pkg);
         }
     }
-    slots
-        .into_iter()
-        .map(|slot| slot.expect("every package path was processed"))
-        .collect()
+    slots.into_iter().flatten().collect()
 }
 
 fn queue_unique_upk(
