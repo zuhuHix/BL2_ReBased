@@ -63,8 +63,11 @@ pub const OUT_VERTEX_BYTES: u64 = 48;
 const UV_VERTEX_BYTES: u64 = 16;
 /// Bytes of the compute uniform: the placement (mat4) and the vertex count (vec4<u32>).
 const PARAMS_BYTES: u64 = 80;
-/// Bytes of the draw uniform: view-projection (64) + 13 vec4 rows (208) = 272 bytes.
-const GLOBALS_BYTES: u64 = 352;
+/// Bytes of the draw uniform: view-projection (64) + 13 vec4 rows (208) + shadow mat4 (64) + shadow params (16)
+/// + per-actor elemental status tint (16) + per-actor Fresnel shield-hit shell (16) = 384 bytes.
+const GLOBALS_BYTES: u64 = 384;
+/// Bytes of the depth-only skinned shadow-caster uniform (`light_view_proj: mat4x4<f32>` = 64 bytes).
+const SHADOW_CASTER_BYTES: u64 = 64;
 /// Default neutral cool sky rim colour `[r, g, b, blend_weight]` retained for public API compatibility.
 /// `RE-Shader-1` confirmed zero compiled BL2 `FGPUSkinVertexFactory` shaders bind `PostProcessSettings.RimShader_Color`,
 /// so the skinned fragment shader no longer reads `RimShader_Color`.
@@ -73,8 +76,8 @@ pub const DEFAULT_SKINNED_RIM_COLOR: [f32; 4] = [0.55, 0.72, 0.96, 1.0];
 /// viewmodels (arms and held weapons) stay crisp and fog-free while world actors and loot containers
 /// blend into scene fog (`UNVERIFIED` host heuristic).
 pub const SKINNED_HEIGHT_FOG_MIN_DIST_UU: f32 = 140.0;
-/// Bytes of the per-section material uniform (25 `vec4<f32>` rows = 400 bytes).
-const MATERIAL_BYTES: u64 = 400;
+/// Bytes of the per-section material uniform (27 `vec4<f32>` rows = 432 bytes).
+const MATERIAL_BYTES: u64 = 432;
 /// Default grazing-angle comic ink contour strength on skinned meshes (`UNVERIFIED` host stylized shading).
 pub const DEFAULT_SKINNED_INK_STRENGTH: f32 = 0.55;
 /// Lighter grazing-angle comic ink contour strength on `Master_Gun` weapons so thin curved parts keep crisp outlines
@@ -106,6 +109,22 @@ pub const SKIN_LOD_NEAR_DIST_UU: f32 = 1_800.0;
 /// (`interval = 4`); distances in `SKIN_LOD_NEAR_DIST_UU..=SKIN_LOD_MID_DIST_UU` update every 2nd
 /// frame (`interval = 2`; **UNVERIFIED** host skinning-LOD heuristic).
 pub const SKIN_LOD_MID_DIST_UU: f32 = 4_000.0;
+
+const SHADOW_CASTER_SHADER: &str = r#"
+struct ShadowCasterUniform {
+    light_view_proj: mat4x4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> shadow_caster: ShadowCasterUniform;
+
+// Depth-only skinned shadow caster reading the already-computed `dst` skinned vertex buffer
+// (`OUT_VERTEX_BYTES` stride, world-space position in `@location(0)`). Clean-room host shadow
+// casting matching `SceneRenderer`'s `Depth32Float` directional shadow map (`UNVERIFIED`).
+@vertex
+fn vs_shadow_skinned(@location(0) position: vec4<f32>) -> @builtin(position) vec4<f32> {
+    return shadow_caster.light_view_proj * vec4<f32>(position.xyz, 1.0);
+}
+"#;
 
 const SHADER: &str = r#"
 struct Params {
@@ -183,6 +202,10 @@ struct Globals {
     shadow_view_proj: mat4x4<f32>,
     // x = shadow_strength (0..1), y = depth bias, z = 1.0 / shadow_map_size, w = shadow_active (0/1; UNVERIFIED).
     shadow_params: vec4<f32>,
+    // xyz = per-actor elemental status glaze linear RGB, w = coat strength (0..1; 0 = neutral; UNVERIFIED).
+    actor_status_tint: vec4<f32>,
+    // xyz = per-actor Fresnel shield-hit shell linear RGB, w = pulse strength (0..1; 0 = neutral; UNVERIFIED).
+    actor_fresnel_rim: vec4<f32>,
 };
 
 struct GpuLight {
@@ -248,6 +271,10 @@ struct SkinMaterial {
     mg_reflect_color: vec4<f32>,
     // 24: xyz = p_ReflectionChannelScale, w = rim_strength (0..1)
     mg_reflect_ch_scale: vec4<f32>,
+    // 25: xyz = per-material elemental status glaze linear RGB, w = coat strength (0..1; 0 = neutral; UNVERIFIED)
+    status_tint: vec4<f32>,
+    // 26: xyz = per-material Fresnel shield-hit shell linear RGB, w = pulse strength (0..1; 0 = neutral; UNVERIFIED)
+    fresnel_rim: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -1168,9 +1195,53 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         reflected = reflected + (base_rgb * dyn_light_rgb + dyn_spec_rgb) * ground_ao;
     }
     var out_rgb = reflected + emis_rgb;
+
+    // Per-actor / per-material elemental status coating (Slag purple, Burn fire, Shock cyan,
+    // Corrosive acid-green; UNVERIFIED host-tuned glaze mix & quadratic grazing sheen weights).
+    // Strictly skipped when both strengths are 0.0 so neutral actors are bit-identical.
+    let mat_status_s = clamp(material.status_tint.w, 0.0, 1.0);
+    let inst_status_s = clamp(globals.actor_status_tint.w, 0.0, 1.0);
+    let status_strength = max(mat_status_s, inst_status_s);
+    if (status_strength > 0.0) {
+        let status_rgb = select(
+            max(material.status_tint.rgb, vec3<f32>(0.0)),
+            max(globals.actor_status_tint.rgb, vec3<f32>(0.0)),
+            inst_status_s > 0.0,
+        );
+        let glaze_mix = clamp(status_strength * 0.55, 0.0, 0.72);
+        var status_edge = 0.35;
+        if (has_eye) {
+            let omv_s = clamp(1.0 - clamp(dot(shaded_n, v_dir), 0.0, 1.0), 0.0, 1.0);
+            status_edge = omv_s * omv_s;
+        }
+        let body_luma = max(dot(out_rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.08);
+        let glazed = mix(out_rgb, status_rgb * (body_luma * 1.15 + 0.12), glaze_mix);
+        let sheen = status_rgb * (status_strength * (0.28 + 0.65 * status_edge));
+        out_rgb = glazed + sheen;
+    }
+
     if (ink_alpha > 0.0) {
         let ink_color = vec3<f32>(0.025, 0.025, 0.032);
         out_rgb = mix(out_rgb, ink_color, ink_alpha);
+    }
+
+    // Per-actor / per-material Fresnel shield-hit shell (energy shield flash wrapping character
+    // silhouette; UNVERIFIED host-tuned cubic Fresnel shell omv^3 & pulse gain).
+    // Strictly skipped when both strengths are 0.0 so neutral actors are bit-identical.
+    let mat_fresnel_s = clamp(material.fresnel_rim.w, 0.0, 1.0);
+    let inst_fresnel_s = clamp(globals.actor_fresnel_rim.w, 0.0, 1.0);
+    let fresnel_strength = max(mat_fresnel_s, inst_fresnel_s);
+    if (fresnel_strength > 0.0) {
+        let fresnel_rgb = select(
+            max(material.fresnel_rim.rgb, vec3<f32>(0.0)),
+            max(globals.actor_fresnel_rim.rgb, vec3<f32>(0.0)),
+            inst_fresnel_s > 0.0,
+        );
+        let ndotv_f = select(0.5, clamp(dot(shaded_n, v_dir), 0.0, 1.0), has_eye);
+        let omv_f = clamp(1.0 - ndotv_f, 0.0, 1.0);
+        let fresnel_shell = omv_f * omv_f * omv_f;
+        let shell_energy = (0.14 + 1.35 * fresnel_shell) * fresnel_strength;
+        out_rgb = out_rgb + fresnel_rgb * shell_energy;
     }
 
     // World height fog gated on `eye_dist > 140.0` so first-person arms/weapons NEVER fog while
@@ -1377,6 +1448,12 @@ pub struct SkinnedMaterialSpec {
     pub metallic: f32,
     /// Sky-tinted Borderlands 2 comic silhouette rim strength in `0.0..=1.0` (default [`DEFAULT_SKINNED_RIM_STRENGTH`]).
     pub rim_strength: f32,
+    /// Optional per-material elemental status glaze `[r, g, b, strength]` (`strength` in `0.0..=1.0`,
+    /// defaulting strictly to `[0.0; 4]` so neutral actors are bit-identical; **UNVERIFIED**).
+    pub status_tint: [f32; 4],
+    /// Optional per-material Fresnel shield-hit shell `[r, g, b, strength]` (`strength` in `0.0..=1.0`,
+    /// defaulting strictly to `[0.0; 4]` so neutral actors are bit-identical; **UNVERIFIED**).
+    pub fresnel_rim: [f32; 4],
 }
 
 impl Default for SkinnedMaterialSpec {
@@ -1410,6 +1487,8 @@ impl From<SkinnedMaterialInput> for SkinnedMaterialSpec {
             specular_power: DEFAULT_SKINNED_SPECULAR_POWER,
             metallic: 0.0,
             rim_strength: DEFAULT_SKINNED_RIM_STRENGTH,
+            status_tint: [0.0; 4],
+            fresnel_rim: [0.0; 4],
         }
     }
 }
@@ -1601,6 +1680,20 @@ impl SkinnedMaterialSpec {
 
     pub fn with_rim_strength(mut self, rim_strength: f32) -> Self {
         self.rim_strength = rim_strength;
+        self
+    }
+
+    /// Sets per-material elemental status glaze `[r, g, b, strength]` (`strength` in `0.0..=1.0`;
+    /// **UNVERIFIED**).
+    pub fn with_status_tint(mut self, status_tint: [f32; 4]) -> Self {
+        self.status_tint = status_tint;
+        self
+    }
+
+    /// Sets per-material Fresnel shield-hit shell `[r, g, b, strength]` (`strength` in `0.0..=1.0`;
+    /// **UNVERIFIED**).
+    pub fn with_fresnel_rim(mut self, fresnel_rim: [f32; 4]) -> Self {
+        self.fresnel_rim = fresnel_rim;
         self
     }
 }
@@ -1853,6 +1946,22 @@ fn validate_non_negative_rgb(rgb: [f32; 3], label: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn sanitize_status_vec4(v: [f32; 4]) -> [f32; 4] {
+    let clean_rgb = |c: f32| if c.is_finite() { c.clamp(0.0, 16.0) } else { 0.0 };
+    let clean_w = |w: f32| if w.is_finite() { w.clamp(0.0, 1.0) } else { 0.0 };
+    [clean_rgb(v[0]), clean_rgb(v[1]), clean_rgb(v[2]), clean_w(v[3])]
+}
+
+fn validate_status_vec4(v: [f32; 4], label: &str) -> Result<(), String> {
+    if !v[..3].iter().all(|c| c.is_finite() && *c >= 0.0) {
+        return Err(format!("{label} RGB must be finite and non-negative"));
+    }
+    if !(v[3].is_finite() && (0.0..=1.0).contains(&v[3])) {
+        return Err(format!("{label} strength must be finite and in 0.0..=1.0"));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn pack_material_uniform(
     diffuse_color: [f32; 3],
@@ -1870,7 +1979,8 @@ fn pack_material_uniform(
     metallic: f32,
     rim_strength: f32,
 ) -> [u8; MATERIAL_BYTES as usize] {
-    pack_material_uniform_with_mask_split(
+    let neutral = [0.0; 4];
+    pack_material_uniform_full(
         diffuse_color,
         emissive_color,
         alpha_clip,
@@ -1886,9 +1996,12 @@ fn pack_material_uniform(
         specular_power,
         metallic,
         rim_strength,
+        neutral,
+        neutral,
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn pack_material_uniform_with_mask_split(
     diffuse_color: [f32; 3],
@@ -1906,6 +2019,48 @@ fn pack_material_uniform_with_mask_split(
     specular_power: f32,
     metallic: f32,
     rim_strength: f32,
+) -> [u8; MATERIAL_BYTES as usize] {
+    let neutral = [0.0; 4];
+    pack_material_uniform_full(
+        diffuse_color,
+        emissive_color,
+        alpha_clip,
+        flags,
+        master_gun,
+        use_masks,
+        masks_horizontal_split,
+        use_pattern,
+        use_decal,
+        use_reflect,
+        ink_strength,
+        specular_intensity,
+        specular_power,
+        metallic,
+        rim_strength,
+        neutral,
+        neutral,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pack_material_uniform_full(
+    diffuse_color: [f32; 3],
+    emissive_color: [f32; 3],
+    alpha_clip: f32,
+    flags: [f32; 4],
+    master_gun: Option<MasterGunGpuParams>,
+    use_masks: bool,
+    masks_horizontal_split: bool,
+    use_pattern: bool,
+    use_decal: bool,
+    use_reflect: bool,
+    ink_strength: f32,
+    specular_intensity: f32,
+    specular_power: f32,
+    metallic: f32,
+    rim_strength: f32,
+    status_tint: [f32; 4],
+    fresnel_rim: [f32; 4],
 ) -> [u8; MATERIAL_BYTES as usize] {
     let mg = master_gun.map(MasterGunGpuParams::sanitized).unwrap_or_default();
     let mg_enabled = if mg.enabled { 1.0f32 } else { 0.0 };
@@ -1939,6 +2094,8 @@ fn pack_material_uniform_with_mask_split(
     } else {
         DEFAULT_SKINNED_RIM_STRENGTH
     };
+    let status = sanitize_status_vec4(status_tint);
+    let fresnel = sanitize_status_vec4(fresnel_rim);
     let raw: [f32; (MATERIAL_BYTES / 4) as usize] = [
         // 0: diffuse_color (w = detail_channel)
         diffuse_color[0], diffuse_color[1], diffuse_color[2], mg.detail_channel as f32,
@@ -1984,6 +2141,10 @@ fn pack_material_uniform_with_mask_split(
         mg.reflect_color[0], mg.reflect_color[1], mg.reflect_color[2], ink,
         // 24: mg_reflect_ch_scale (w = rim_strength)
         mg.reflect_channel_scale[0], mg.reflect_channel_scale[1], mg.reflect_channel_scale[2], rim,
+        // 25: status_tint (w = coat strength)
+        status[0], status[1], status[2], status[3],
+        // 26: fresnel_rim (w = shield-hit Fresnel pulse strength)
+        fresnel[0], fresnel[1], fresnel[2], fresnel[3],
     ];
     let mut out = [0u8; MATERIAL_BYTES as usize];
     for (i, v) in raw.iter().enumerate() {
@@ -2399,11 +2560,15 @@ fn pack_dynamic_lights_into(
 pub struct SkinnedSharedPipelines {
     target_format: wgpu::TextureFormat,
     _shader: wgpu::ShaderModule,
+    _shadow_caster_shader: wgpu::ShaderModule,
     compute_layout: wgpu::BindGroupLayout,
     compute: wgpu::ComputePipeline,
     globals_layout: wgpu::BindGroupLayout,
     material_layout: wgpu::BindGroupLayout,
     draw: wgpu::RenderPipeline,
+    shadow_caster_pipeline: wgpu::RenderPipeline,
+    shadow_caster_buf: wgpu::Buffer,
+    shadow_caster_group: wgpu::BindGroup,
     samplers: [[wgpu::Sampler; 3]; 3],
     dummy_srgb_tex: wgpu::Texture,
     dummy_srgb: wgpu::TextureView,
@@ -2432,6 +2597,10 @@ impl SkinnedSharedPipelines {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("skin shader"),
             source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+        });
+        let shadow_caster_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("skin shadow caster shader"),
+            source: wgpu::ShaderSource::Wgsl(SHADOW_CASTER_SHADER.into()),
         });
         let storage = |binding: u32, read_only: bool| wgpu::BindGroupLayoutEntry {
             binding,
@@ -2677,6 +2846,78 @@ impl SkinnedSharedPipelines {
             cache: None,
         });
 
+        let shadow_caster_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("skin shadow caster globals"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                }],
+            });
+        let shadow_caster_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("skin shadow caster"),
+                bind_group_layouts: &[Some(&shadow_caster_layout)],
+                immediate_size: 0,
+            });
+        let shadow_caster_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("skin shadow caster"),
+                layout: Some(&shadow_caster_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shadow_caster_shader,
+                    entry_point: Some("vs_shadow_skinned"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: OUT_VERTEX_BYTES,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &wgpu::vertex_attr_array![0 => Float32x4],
+                    })],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: crate::render::FRONT_FACE,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: Default::default(),
+                    bias: wgpu::DepthBiasState {
+                        constant: 2,
+                        slope_scale: 1.75,
+                        clamp: 0.0,
+                    },
+                }),
+                multisample: Default::default(),
+                fragment: None,
+                multiview_mask: None,
+                cache: None,
+            });
+        let shadow_caster_init = palette_bytes(std::slice::from_ref(&Mat4::IDENTITY));
+        debug_assert_eq!(shadow_caster_init.len(), SHADOW_CASTER_BYTES as usize);
+        let shadow_caster_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("skin shadow caster uniform"),
+            contents: &shadow_caster_init,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let shadow_caster_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("skin shadow caster"),
+            layout: &shadow_caster_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: shadow_caster_buf.as_entire_binding(),
+            }],
+        });
+
         let zero_lights = vec![0u8; LIGHTS_BUFFER_BYTES as usize];
         let dynamic_lights_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("skin dynamic lights"),
@@ -2687,11 +2928,15 @@ impl SkinnedSharedPipelines {
         Self {
             target_format: format,
             _shader: shader,
+            _shadow_caster_shader: shadow_caster_shader,
             compute_layout,
             compute,
             globals_layout,
             material_layout,
             draw,
+            shadow_caster_pipeline,
+            shadow_caster_buf,
+            shadow_caster_group,
             samplers,
             dummy_srgb_tex,
             dummy_srgb,
@@ -2717,6 +2962,18 @@ impl SkinnedSharedPipelines {
     /// Target colour attachment format this shared pipeline set was compiled for.
     pub fn target_format(&self) -> wgpu::TextureFormat {
         self.target_format
+    }
+
+    /// Writes the light-space `light_view_proj` matrix used by [`SkinnedMesh::draw_shadow`] across
+    /// all pooled skinned meshes sharing this [`SkinnedSharedPipelines`] bundle. Non-finite
+    /// matrices are ignored cleanly without panic.
+    pub fn set_shadow_caster_view_proj(&self, queue: &wgpu::Queue, light_view_proj: &Mat4) {
+        if !light_view_proj.is_finite() {
+            return;
+        }
+        let bytes = palette_bytes(std::slice::from_ref(light_view_proj));
+        debug_assert_eq!(bytes.len(), SHADOW_CASTER_BYTES as usize);
+        queue.write_buffer(&self.shadow_caster_buf, 0, &bytes);
     }
 
     /// Packs up to `max_lights.min(MAX_DYNAMIC_LIGHTS)` valid finite point/spot lights in caller
@@ -2870,6 +3127,8 @@ fn build_material_groups(
                 "material[{i}].rim_strength must be finite and in 0.0..=1.0"
             ));
         }
+        validate_status_vec4(spec.status_tint, &format!("material[{i}].status_tint"))?;
+        validate_status_vec4(spec.fresnel_rim, &format!("material[{i}].fresnel_rim"))?;
     }
     // Populate canonical 1x1 fallback textures once per shared pipeline set.
     shared.ensure_dummy_textures_initialized(queue);
@@ -2957,7 +3216,7 @@ fn build_material_groups(
             [0.0, 0.0, 0.0]
         };
         let alpha_clip = mat.alpha_clip.unwrap_or(-1.0);
-        let params = pack_material_uniform_with_mask_split(
+        let params = pack_material_uniform_full(
             diffuse_color,
             emissive_color,
             alpha_clip,
@@ -2973,6 +3232,8 @@ fn build_material_groups(
             spec.specular_power,
             spec.metallic,
             spec.rim_strength,
+            spec.status_tint,
+            spec.fresnel_rim,
         );
 
         let diff_view = uploaded_diff.as_ref().unwrap_or(&shared.dummy_srgb);
@@ -3424,6 +3685,8 @@ pub struct SkinnedMesh {
     shadow_view_proj: Mat4,
     shadow_params: [f32; 4],
     shadow_bound_ptr: usize,
+    status_tint: [f32; 4],
+    fresnel_rim: [f32; 4],
 }
 
 impl SkinnedMesh {
@@ -3556,6 +3819,8 @@ impl SkinnedMesh {
             shadow_view_proj: Mat4::IDENTITY,
             shadow_params: [0.0; 4],
             shadow_bound_ptr: 0,
+            status_tint: [0.0; 4],
+            fresnel_rim: [0.0; 4],
         }
     }
 
@@ -4103,6 +4368,36 @@ impl SkinnedMesh {
         self.foot_ground_z = ground_z.filter(|z| z.is_finite());
     }
 
+    /// Sets per-instance elemental status coating `[r, g, b, strength]` (`strength` clamped finite
+    /// `0.0..=1.0`, `[0.0; 4]` = neutral / bit-identical; **UNVERIFIED**). Written into `Globals`
+    /// on the next [`Self::set_view`] / [`Self::set_story_actor_view`], so pooled actors sharing
+    /// an immutable [`SkinnedTemplateGpu`] can change status every frame with zero allocations.
+    pub fn set_status_tint(&mut self, status_tint: [f32; 4]) {
+        self.status_tint = sanitize_status_vec4(status_tint);
+    }
+
+    /// Returns the active per-instance elemental status coating `[r, g, b, strength]`.
+    pub fn status_tint(&self) -> [f32; 4] {
+        self.status_tint
+    }
+
+    /// Sets per-instance Fresnel shield-hit shell `[r, g, b, strength]` (`strength` clamped finite
+    /// `0.0..=1.0`, `[0.0; 4]` = neutral / bit-identical; **UNVERIFIED**).
+    pub fn set_fresnel_rim(&mut self, fresnel_rim: [f32; 4]) {
+        self.fresnel_rim = sanitize_status_vec4(fresnel_rim);
+    }
+
+    /// Returns the active per-instance Fresnel shield-hit shell `[r, g, b, strength]`.
+    pub fn fresnel_rim(&self) -> [f32; 4] {
+        self.fresnel_rim
+    }
+
+    /// Updates the light-space `light_view_proj` uniform used by [`Self::draw_shadow`].
+    pub fn set_shadow_caster_view_proj(&self, queue: &wgpu::Queue, light_view_proj: &Mat4) {
+        self.shared
+            .set_shadow_caster_view_proj(queue, light_view_proj);
+    }
+
     /// Packs up to `max_lights.min(MAX_DYNAMIC_LIGHTS)` valid finite point/spot lights in caller
     /// priority order and uploads them into the GPU `LightBuffer` bound by this mesh's
     /// [`SkinnedSharedPipelines`] (for standalone meshes like Maya's arms, held weapons, and
@@ -4239,8 +4534,62 @@ impl SkinnedMesh {
         ]));
         globals.extend(palette_bytes(std::slice::from_ref(&self.shadow_view_proj)));
         globals.extend(floats(&self.shadow_params));
+        globals.extend(floats(&self.status_tint));
+        globals.extend(floats(&self.fresnel_rim));
         debug_assert_eq!(globals.len(), GLOBALS_BYTES as usize);
         queue.write_buffer(&self.globals, 0, &globals);
+    }
+
+    /// Draws this mesh's already-skinned `dst` vertex buffer into a caller-owned depth-only
+    /// `Depth32Float` directional shadow render pass (`vs_shadow_skinned`, `CompareFunction::LessEqual`;
+    /// **UNVERIFIED**). Call [`Self::skin`] and [`Self::set_shadow_caster_view_proj`] (or
+    /// [`SkinnedSharedPipelines::set_shadow_caster_view_proj`]) before opening the pass.
+    pub fn draw_shadow(&self, pass: &mut wgpu::RenderPass<'_>) {
+        if self.template.sections.is_empty() {
+            return;
+        }
+        pass.set_pipeline(&self.shared.shadow_caster_pipeline);
+        pass.set_bind_group(0, &self.shared.shadow_caster_group, &[]);
+        pass.set_vertex_buffer(0, self.out.slice(..));
+        pass.set_index_buffer(self.template.indices.slice(..), wgpu::IndexFormat::Uint32);
+        for sec in &self.template.sections {
+            pass.draw_indexed(sec.index_start..sec.index_end, 0, 0..1);
+        }
+    }
+
+    /// Convenience helper that writes `light_view_proj`, opens a depth-only `Depth32Float` shadow
+    /// render pass on `depth_view` (`Clear(1.0)` when `clear` is `true`, otherwise `Load`), and
+    /// calls [`Self::draw_shadow`].
+    pub fn draw_shadow_into(
+        &self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        depth_view: &wgpu::TextureView,
+        light_view_proj: &Mat4,
+        clear: bool,
+    ) {
+        if self.template.sections.is_empty() || !light_view_proj.is_finite() {
+            return;
+        }
+        self.set_shadow_caster_view_proj(queue, light_view_proj);
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("skin shadow caster pass"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: if clear {
+                        wgpu::LoadOp::Clear(1.0)
+                    } else {
+                        wgpu::LoadOp::Load
+                    },
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        self.draw_shadow(&mut pass);
     }
 
     /// Draws the skinned vertices section by section into a pass the caller owns, which must have this mesh's target
@@ -4364,8 +4713,12 @@ mod sampler_tests {
     fn skinned_address_samplers_enable_16x_anisotropic_filtering_with_linear_mips() {
         assert_eq!(SKINNED_SAMPLER_ANISOTROPY_CLAMP, 16);
         assert!(SKINNED_SAMPLER_ANISOTROPY_CLAMP > 1);
-        assert_eq!(GLOBALS_BYTES, 352);
+        assert_eq!(GLOBALS_BYTES, 384);
         assert_eq!(GLOBALS_BYTES % 16, 0);
+        assert_eq!(MATERIAL_BYTES, 432);
+        assert_eq!(MATERIAL_BYTES % 16, 0);
+        assert_eq!(SHADOW_CASTER_BYTES, 64);
+        assert_eq!(SHADOW_CASTER_BYTES % 16, 0);
         assert_eq!(DEFAULT_SKINNED_RIM_COLOR, [0.55, 0.72, 0.96, 1.0]);
         assert!((SKINNED_HEIGHT_FOG_MIN_DIST_UU - 140.0).abs() < 1e-6);
         let modes = [TexAddressMode::Wrap, TexAddressMode::Clamp, TexAddressMode::Mirror];
@@ -4378,6 +4731,56 @@ mod sampler_tests {
                 assert_eq!(desc.mipmap_filter, wgpu::MipmapFilterMode::Linear);
             }
         }
+    }
+
+    #[test]
+    fn skin_material_status_tint_and_fresnel_rim_default_zero_and_pack_aligned() {
+        let default_spec = SkinnedMaterialSpec::default();
+        assert_eq!(default_spec.status_tint, [0.0; 4]);
+        assert_eq!(default_spec.fresnel_rim, [0.0; 4]);
+
+        let white_rgb = [1.0; 3];
+        let zero_rgb = [0.0; 3];
+        let no_clip = -1.0f32;
+        let zero_flags = [0.0; 4];
+        let zero_f = 0.0f32;
+        let spec_pow = 16.0f32;
+        let slag_status = [0.62, 0.10, 0.96, 0.85];
+        let shield_fresnel = [0.10, 0.85, 1.20, 0.60];
+        let bytes = pack_material_uniform_full(
+            white_rgb,
+            zero_rgb,
+            no_clip,
+            zero_flags,
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+            zero_f,
+            zero_f,
+            spec_pow,
+            zero_f,
+            zero_f,
+            slag_status,
+            shield_fresnel,
+        );
+        let read_f = |word: usize| -> f32 {
+            f32::from_le_bytes(bytes[word * 4..(word + 1) * 4].try_into().unwrap())
+        };
+        // Row 25 (words 100..104) = status_tint, Row 26 (words 104..108) = fresnel_rim.
+        assert_eq!([read_f(100), read_f(101), read_f(102), read_f(103)], slag_status);
+        assert_eq!([read_f(104), read_f(105), read_f(106), read_f(107)], shield_fresnel);
+
+        // Sanitization clamps negative/NaN/Inf and >1.0 strengths cleanly.
+        let sanitized = sanitize_status_vec4([f32::NAN, -2.0, f32::INFINITY, 2.5]);
+        assert_eq!(sanitized, [0.0, 0.0, 0.0, 1.0]);
+        assert!(validate_status_vec4([0.5, 0.2, 0.8, 1.0], "ok").is_ok());
+        assert!(validate_status_vec4([0.5, 0.2, 0.8, 1.5], "hi").is_err());
+        assert!(validate_status_vec4([-0.1, 0.2, 0.8, 0.5], "neg").is_err());
+        assert!(validate_status_vec4([f32::NAN, 0.2, 0.8, 0.5], "nan").is_err());
+        assert!(SHADOW_CASTER_SHADER.contains("fn vs_shadow_skinned"));
     }
 
     #[test]
