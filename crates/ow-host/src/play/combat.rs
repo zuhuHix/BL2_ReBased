@@ -618,6 +618,7 @@ pub(super) fn gun_uses_projectile_pipeline(gun: &Gun) -> bool {
 
 impl PlayWorld {
     pub(super) fn record_shot(&mut self, shot: Shot, label_override: Option<String>) {
+        self.muzzle_kick_spring.on_shot(self.ads_state.smooth_blend());
         let label = match label_override {
             Some(l) => l,
             None => shot.hit.map_or_else(String::new, |h| {
@@ -1774,13 +1775,13 @@ impl PlayWorld {
             return None;
         }
         let player_level = self.player_level;
-        let flynt_fire_immune = self
+        let early_flynt_fire_immune = self
             .early_campaign
             .as_ref()
             .is_some_and(|ec| ec.is_boss_fire_immune(crate::early_campaign::BOSS_ID_CAPTAIN_FLYNT));
         let (archetype, is_boss, enemy_loc, boss_sync, outcome, pending_sfx) = {
             let director = self.world_encounters.as_mut()?;
-            let (archetype, is_boss, enemy_loc, enemy_level, boss_id, member_id) = {
+            let (archetype, is_boss, enemy_loc, enemy_level, boss_id, member_id, ai_flynt_cloak_immune) = {
                 let e = director.enemy(entity_id)?;
                 if !e.is_alive() {
                     return None;
@@ -1789,6 +1790,10 @@ impl PlayWorld {
                     .scripted_id
                     .clone()
                     .or_else(|| e.inferred_boss_member_id().map(str::to_string));
+                let ai_cloak = e.flynt_state.is_some_and(|fs| {
+                    fs.phase == crate::ai::FlyntPhase::FlameCloakActive
+                        && fs.cloak_remaining_sec > 0.0
+                });
                 (
                     e.archetype,
                     e.is_boss,
@@ -1796,16 +1801,18 @@ impl PlayWorld {
                     e.enemy_level,
                     e.boss_id.clone(),
                     member_id,
+                    ai_cloak,
                 )
             };
             let is_flynt = archetype == crate::ai::WorldEnemyKind::BossCaptainFlynt
                 || boss_id.as_deref() == Some(crate::early_campaign::BOSS_ID_CAPTAIN_FLYNT);
+            let flynt_fire_immune = early_flynt_fire_immune || ai_flynt_cloak_immune;
             if is_flynt
                 && flynt_fire_immune
                 && element == Some(crate::ai::ElementalDotKind::Fire)
             {
-                // Captain Flynt's `FlyntFlameCloakEnraged` phase is FireImmune: resist fire damage
-                // and fire DoTs to 0 without reducing HP (`UNVERIFIED` host stand-in).
+                // Captain Flynt's `FlameCloakActive` / `FlyntFlameCloakEnraged` phase is 100% FireImmune:
+                // resist fire damage and fire DoTs to 0 without reducing HP (`UNVERIFIED` host stand-in).
                 return Some(crate::ai::WorldEnemyDamageOutcome {
                     shield_damage: 0.0,
                     health_damage: 0.0,
@@ -2362,29 +2369,98 @@ impl PlayWorld {
             self.handle_world_enemy_kill(entity_id, archetype, loc, loot);
         }
 
+        // Process boss & elite windup telegraphs (Big Bertha cannon, Bewm MIRV grenade, Flynt Flame Cloak;
+        // Wave 2 live wiring, **UNVERIFIED** host presentation).
+        for tel in &report.boss_telegraphs {
+            if !tel.origin.iter().all(|c| c.is_finite()) {
+                continue;
+            }
+            match tel.kind {
+                crate::ai::BossTelegraphKind::FlyntFlameCloak => {
+                    self.pending_elemental_bursts.push((
+                        tel.origin,
+                        VfxElement::Fire,
+                        tel.radius_uu.clamp(120.0, 420.0),
+                    ));
+                }
+                crate::ai::BossTelegraphKind::BigBerthaCannon => {
+                    self.pending_elemental_bursts.push((
+                        tel.origin,
+                        VfxElement::Explosive,
+                        120.0,
+                    ));
+                }
+                crate::ai::BossTelegraphKind::BewmGrenade => {
+                    self.push_audio_cue(PlayAudioCue::GrenadeThrow);
+                }
+                _ => {}
+            }
+        }
+        self.last_boss_telegraphs = report.boss_telegraphs;
+
         // Apply melee hits against the player (scaled by cooked AIDamageScaleByLevelDifference when installed).
+        // Captain Flynt's `FlameCloakActive` incendiary DoT aura & blazing charge shockwave emit fire bursts
+        // and outward shockwave knockback cleanly through `play/combat.rs` (**UNVERIFIED** host tuning).
         for hit in report.melee_hits {
             let origin = [f64::from(hit.origin[0]), f64::from(hit.origin[1]), f64::from(hit.origin[2])];
-            let attacker_level = self
+            let (attacker_level, is_flynt_cloak_active) = self
                 .world_encounters
                 .as_ref()
                 .and_then(|d| d.enemy(hit.attacker_id))
-                .map_or(self.player_level, |e| e.enemy_level);
+                .map_or((self.player_level, false), |e| {
+                    let cloak = e.flynt_state.is_some_and(|fs| {
+                        fs.phase == crate::ai::FlyntPhase::FlameCloakActive
+                            && fs.cloak_remaining_sec > 0.0
+                    });
+                    (e.enemy_level, cloak)
+                });
             let level_mult = level_difference_damage_multiplier(attacker_level, self.player_level, false);
+            let is_flynt_fire = hit.archetype == crate::ai::WorldEnemyKind::BossCaptainFlynt
+                && hit.element == Some(crate::ai::ElementalDotKind::Fire);
+            let subsystem = if is_flynt_fire {
+                if hit.origin.iter().all(|c| c.is_finite()) {
+                    let burst_r = if is_flynt_cloak_active { 220.0 } else { 140.0 };
+                    self.pending_elemental_bursts
+                        .push((hit.origin, VfxElement::Fire, burst_r));
+                }
+                // Blazing charge shockwave pushes the player radially outward (`UNVERIFIED` host stand-in).
+                if is_flynt_cloak_active && hit.damage >= 18.0 && !self.vehicles.is_driving() {
+                    let dx = player_loc[0] - origin[0];
+                    let dy = player_loc[1] - origin[1];
+                    let len = ow_core::num::sqrt_f64(dx * dx + dy * dy);
+                    if len.is_finite() && len > 1e-3 {
+                        let push_xy = 360.0;
+                        self.mover.velocity[0] = (self.mover.velocity[0] + (dx / len) * push_xy)
+                            .clamp(-1200.0, 1200.0);
+                        self.mover.velocity[1] = (self.mover.velocity[1] + (dy / len) * push_xy)
+                            .clamp(-1200.0, 1200.0);
+                        self.mover.velocity[2] = self.mover.velocity[2].max(180.0);
+                    }
+                    "flynt_flame_cloak_shockwave"
+                } else {
+                    "flynt_flame_cloak_aura"
+                }
+            } else {
+                "world_encounter_melee"
+            };
             let attacker_id = format!("world_enemy_{}", hit.attacker_id);
             self.apply_incoming_ai_enemy_damage(
                 hit.damage * level_mult,
                 origin,
                 &attacker_id,
-                "world_encounter_melee",
+                subsystem,
                 false,
             );
         }
 
         // Spawn in-flight projectiles fired by ranged enemies:
-        // - Ballistic Bullymong boulders go EXCLUSIVELY into `self.enemy_projectile_world` (single
-        //   authoritative simulation stepped strictly against `CollisionWorld` + player cylinder so
-        //   they never self-hit enemies, never credit player weapons, and never double-render).
+        // - Bewm's Bonus Package MIRV grenades go into `self.enemy_grenade_pool` (`GrenadePool::spawn_from_enemy_shot`)
+        //   so they bounce, emit fuse warning indicators (`active_warning_indicators`), detonate into MIRV children,
+        //   and deal radial AoE damage against the player (never enemies).
+        // - Boom's Big Bertha cannon shells and ballistic Bullymong boulders go EXCLUSIVELY into
+        //   `self.enemy_projectile_world` (`ProjectileWorld::spawn_from_enemy_shot`) so they arc, render via
+        //   `active_cannon_shell_visuals` / `active_thrown_rock_visuals`, detonate with AoE splash + knockback,
+        //   and never self-hit enemies or credit player weapons.
         // - Straight ranged shots continue on `self.enemy_projectiles`.
         for mut shot in report.projectiles {
             if !shot.origin.iter().all(|c| c.is_finite())
@@ -2394,7 +2470,28 @@ impl PlayWorld {
             {
                 continue;
             }
-            if shot.is_ballistic {
+            if shot.projectile_kind == crate::ai::EnemyProjectileKind::BonusPackageGrenade {
+                let v_len_sq = shot.initial_velocity[0] * shot.initial_velocity[0]
+                    + shot.initial_velocity[1] * shot.initial_velocity[1]
+                    + shot.initial_velocity[2] * shot.initial_velocity[2];
+                if !shot.initial_velocity.iter().all(|c| c.is_finite()) || v_len_sq <= 1.0 {
+                    shot.initial_velocity = [
+                        shot.direction[0] * shot.speed_uu,
+                        shot.direction[1] * shot.speed_uu,
+                        shot.direction[2] * shot.speed_uu,
+                    ];
+                }
+                let floor_z =
+                    (self.mover.location[2] - self.mover.params.shape.half_height()) as f32;
+                self.enemy_grenade_pool.set_floor_z(floor_z);
+                if self.enemy_grenade_pool.spawn_from_enemy_shot(&shot).is_some() {
+                    self.push_audio_cue(PlayAudioCue::GrenadeThrow);
+                }
+                continue;
+            }
+            if shot.projectile_kind == crate::ai::EnemyProjectileKind::BigBerthaCannonShell
+                || shot.is_ballistic
+            {
                 let v_len_sq = shot.initial_velocity[0] * shot.initial_velocity[0]
                     + shot.initial_velocity[1] * shot.initial_velocity[1]
                     + shot.initial_velocity[2] * shot.initial_velocity[2];
@@ -2485,21 +2582,130 @@ impl PlayWorld {
                 {
                     hits_to_apply.push((sh.damage as f32, sh.origin));
                 }
+                // Apply radial knockback impulse strictly from Big Bertha cannon shell blasts
+                // (never Bullymong thrown boulders; `UNVERIFIED`).
+                if sh.kind == crate::projectiles::ProjectileKind::CannonShell
+                    && sh.target == self.target_registry.player_obj
+                    && sh.momentum.iter().all(|c| c.is_finite())
+                    && sh.origin.iter().all(|c| c.is_finite())
+                    && !self.vehicles.is_driving()
+                {
+                    let mom_len = ow_core::num::sqrt_f64(
+                        sh.momentum[0] * sh.momentum[0]
+                            + sh.momentum[1] * sh.momentum[1]
+                            + sh.momentum[2] * sh.momentum[2],
+                    );
+                    if mom_len.is_finite() && mom_len > 0.0 {
+                        let dx = player_center[0] - sh.origin[0];
+                        let dy = player_center[1] - sh.origin[1];
+                        let len = ow_core::num::sqrt_f64(dx * dx + dy * dy);
+                        let push = (mom_len / 25.0).clamp(120.0, 720.0);
+                        if len.is_finite() && len > 1e-3 {
+                            self.mover.velocity[0] = (self.mover.velocity[0] + (dx / len) * push)
+                                .clamp(-1400.0, 1400.0);
+                            self.mover.velocity[1] = (self.mover.velocity[1] + (dy / len) * push)
+                                .clamp(-1400.0, 1400.0);
+                        }
+                        self.mover.velocity[2] =
+                            self.mover.velocity[2].max((push * 0.45).min(320.0));
+                    }
+                }
             }
             for exp in &rock_rep.explosions {
                 if exp.origin.iter().all(|c| c.is_finite()) {
-                    self.pending_world_sfx_events.push(crate::early_campaign::StoryWorldSfxEvent {
-                        event_name: "Ak_Play_Mon_BMong_Rock_Impact",
-                        position_uu: [exp.origin[0] as f32, exp.origin[1] as f32, exp.origin[2] as f32],
-                        gain: 0.88,
-                        max_distance_uu: 2_600.0,
-                    });
+                    let exp_pos_f32 = [
+                        exp.origin[0] as f32,
+                        exp.origin[1] as f32,
+                        exp.origin[2] as f32,
+                    ];
+                    if exp.element == DamageElement::Explosive {
+                        self.push_audio_cue(PlayAudioCue::GrenadeExplosion);
+                        self.pending_elemental_bursts.push((
+                            exp_pos_f32,
+                            VfxElement::Explosive,
+                            (exp.radius as f32).clamp(80.0, 600.0),
+                        ));
+                    } else {
+                        self.pending_world_sfx_events.push(crate::early_campaign::StoryWorldSfxEvent {
+                            event_name: "Ak_Play_Mon_BMong_Rock_Impact",
+                            position_uu: exp_pos_f32,
+                            gain: 0.88,
+                            max_distance_uu: 2_600.0,
+                        });
+                    }
                 }
             }
             frame_visuals.explosions.extend(rock_rep.explosions);
             frame_visuals.thrown_rocks = self.enemy_projectile_world.active_thrown_rock_visuals();
+            self.last_cannon_shell_visuals = self.enemy_projectile_world.active_cannon_shell_visuals();
         } else {
             frame_visuals.thrown_rocks.clear();
+            self.last_cannon_shell_visuals.clear();
+        }
+
+        // Advance Bewm's Bonus Package MIRV grenades (`self.enemy_grenade_pool`) strictly against
+        // `CollisionWorld` + the player position, publishing live fuse warning indicators and dealing
+        // radial AoE damage on parent and child cluster detonations (**UNVERIFIED** host stand-in).
+        if !self.enemy_grenade_pool.is_empty() {
+            let player_f32 = [
+                player_center[0] as f32,
+                player_center[1] as f32,
+                player_center[2] as f32,
+            ];
+            let floor_z = (self.mover.location[2] - self.mover.params.shape.half_height()) as f32;
+            self.enemy_grenade_pool.set_floor_z(floor_z);
+            const RAY_SHAPE: Shape = Shape::Cylinder {
+                radius: 4.0,
+                half_height: 4.0,
+            };
+            let world = &self.world;
+            let gre_rep = self.enemy_grenade_pool.step_with_signals(
+                dt_sec,
+                &[player_f32],
+                |from, to| {
+                    let start = [f64::from(from[0]), f64::from(from[1]), f64::from(from[2])];
+                    let end = [f64::from(to[0]), f64::from(to[1]), f64::from(to[2])];
+                    let tr = world.trace(&RAY_SHAPE, start, end);
+                    if tr.blocked() && !tr.start_solid {
+                        Some((
+                            [tr.end[0] as f32, tr.end[1] as f32, tr.end[2] as f32],
+                            [tr.normal[0] as f32, tr.normal[1] as f32, tr.normal[2] as f32],
+                        ))
+                    } else {
+                        None
+                    }
+                },
+            );
+            for det in gre_rep.detonations {
+                self.push_audio_cue(PlayAudioCue::GrenadeExplosion);
+                self.pending_elemental_bursts
+                    .push((det.pos, det.element, det.blast_radius_uu));
+                frame_visuals.explosions.push(ExplosionVfxEvent {
+                    origin: [
+                        f64::from(det.pos[0]),
+                        f64::from(det.pos[1]),
+                        f64::from(det.pos[2]),
+                    ],
+                    normal: [0.0, 0.0, 1.0],
+                    radius: f64::from(det.blast_radius_uu),
+                    element: DamageElement::Explosive,
+                    kind: ProjectileKind::Rocket,
+                });
+                let aoe_dmg = grenade_aoe_damage(&det, player_f32);
+                if aoe_dmg.is_finite() && aoe_dmg > 0.0 {
+                    hits_to_apply.push((
+                        aoe_dmg,
+                        [
+                            f64::from(det.pos[0]),
+                            f64::from(det.pos[1]),
+                            f64::from(det.pos[2]),
+                        ],
+                    ));
+                }
+            }
+            self.last_grenade_warnings = self.enemy_grenade_pool.active_warning_indicators();
+        } else {
+            self.last_grenade_warnings.clear();
         }
 
         // Advance active non-ballistic enemy projectiles and check player collision.
@@ -2730,6 +2936,12 @@ impl PlayWorld {
             let mut emissive_tint = [0.0f32; 3];
             if enemy.is_phaselocked() {
                 emissive_tint = [0.35, 0.72, 1.35];
+            } else if enemy.flynt_state.is_some_and(|fs| {
+                fs.phase == crate::ai::FlyntPhase::FlameCloakActive
+                    && fs.cloak_remaining_sec > 0.0
+            }) && enemy.is_alive()
+            {
+                emissive_tint = [2.20, 0.65, 0.12];
             } else if let Some(dot) = enemy.active_dots.first() {
                 emissive_tint = match dot.kind {
                     crate::ai::ElementalDotKind::Fire => [1.25, 0.42, 0.08],
@@ -4322,6 +4534,338 @@ impl PlayWorld {
             }
             self.sync_world_encounters_snapshots_and_registry();
         }
+    }
+
+    // --------------------------------------------------------------------------------------------
+    // Wave 2 live wiring: Maya Lv 5 `activate_phaselock_detailed` + `evaluate_phaselock_orb_position`,
+    // manufacturer gun-feel (`apply_manufacturer_feel_profile` / `MuzzleKickSpring` /
+    // `evaluate_reload_phase_pose` / `evaluate_ads_viewmodel_lerp`), and boss projectile accessors
+    // (**UNVERIFIED** host runtime tunings).
+    // --------------------------------------------------------------------------------------------
+
+    /// Active Big Bertha cannon shell render samples currently in flight in `enemy_projectile_world`
+    /// (**UNVERIFIED** host visual stand-in).
+    pub fn active_cannon_shell_visuals(&self) -> &[crate::projectiles::CannonShellVisualSample] {
+        &self.last_cannon_shell_visuals
+    }
+
+    /// Active incoming boss/MIRV grenade fuse warning indicators from `enemy_grenade_pool`
+    /// (**UNVERIFIED** host stand-in).
+    pub fn active_grenade_warning_indicators(&self) -> &[crate::projectiles::GrenadeWarningIndicator] {
+        &self.last_grenade_warnings
+    }
+
+    /// Read-only access to the enemy grenade pool (e.g. Bewm's Bonus Package MIRV grenades).
+    pub fn enemy_grenade_pool(&self) -> &GrenadePool {
+        &self.enemy_grenade_pool
+    }
+
+    /// Most recent boss & elite windup telegraphs emitted on the last encounter step.
+    pub fn last_boss_telegraphs(&self) -> &[crate::ai::BossTelegraphEvent] {
+        &self.last_boss_telegraphs
+    }
+
+    /// Most recently evaluated [`crate::viewmodel::ReloadPhasePose`] while reloading (`None` at rest).
+    pub fn last_reload_phase_pose(&self) -> Option<crate::viewmodel::ReloadPhasePose> {
+        self.last_reload_phase_pose
+    }
+
+    /// Most recently evaluated [`crate::viewmodel::AdsViewmodelLerpSample`] from `evaluate_ads_viewmodel_lerp`.
+    pub fn last_ads_viewmodel_sample(&self) -> Option<crate::viewmodel::AdsViewmodelLerpSample> {
+        self.last_ads_viewmodel_sample
+    }
+
+    /// Most recent near-plane-safe [`crate::viewmodel::MuzzleKickSpring`] offset `(pos_uu, rot_rad)`.
+    pub fn last_muzzle_kick_offset(&self) -> ([f32; 3], [f32; 3]) {
+        self.last_muzzle_kick_offset
+    }
+
+    /// Most recently evaluated [`crate::skill_effects::PhaselockOrbMotion`] while Phaselock is active.
+    pub fn last_phaselock_orb_motion(&self) -> Option<crate::skill_effects::PhaselockOrbMotion> {
+        self.last_phaselock_orb_motion
+    }
+
+    /// Collects live enemy samples with boss classification for Maya's
+    /// [`crate::skill_effects::ActionSkillRuntime::activate_phaselock_detailed`] (**UNVERIFIED**).
+    pub(super) fn collect_phaselock_detailed_samples(
+        &self,
+    ) -> Vec<crate::skill_effects::PhaselockEnemySample> {
+        let mut samples = Vec::new();
+        if let Some(director) = self.world_encounters.as_ref() {
+            for (&entity_id, enemy) in director.enemies() {
+                if !enemy.is_alive() || !enemy.location.iter().all(|c| c.is_finite()) {
+                    continue;
+                }
+                let masked_id = (entity_id as u32) & !SKILL_RANGE_TARGET_ID_BIT;
+                if masked_id == 0 {
+                    continue;
+                }
+                let is_boss = enemy.is_boss
+                    || matches!(
+                        enemy.archetype,
+                        crate::ai::WorldEnemyKind::BossKnuckleDragger
+                            | crate::ai::WorldEnemyKind::BossBoomBewm
+                            | crate::ai::WorldEnemyKind::BossCaptainFlynt
+                    );
+                let target_kind = crate::skill_effects::classify_phaselock_target(
+                    is_boss,
+                    enemy.archetype.display_name(),
+                );
+                samples.push(crate::skill_effects::PhaselockEnemySample::new(
+                    masked_id,
+                    [
+                        enemy.location[0] as f32,
+                        enemy.location[1] as f32,
+                        enemy.location[2] as f32,
+                    ],
+                    true,
+                    target_kind,
+                ));
+            }
+        }
+        for (idx, c) in self.sanctuary_range.combatants().iter().enumerate() {
+            if !c.alive || !c.hostile || !c.location.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            let id = SKILL_RANGE_TARGET_ID_BIT | (idx as u32);
+            samples.push(crate::skill_effects::PhaselockEnemySample::new(
+                id,
+                [c.location[0] as f32, c.location[1] as f32, c.location[2] as f32],
+                true,
+                crate::skill_effects::PhaselockTargetKind::StandardLiftable,
+            ));
+        }
+        samples
+    }
+
+    /// Executes Maya's Level 5+ [`crate::skill_effects::ActionSkillRuntime::activate_phaselock_detailed`]
+    /// enforcing [`crate::skill_effects::MAYA_ACTION_SKILL_UNLOCK_LEVEL`] (`5`), routing standard
+    /// enemies into smooth [`crate::skill_effects::evaluate_phaselock_orb_position`] lift/hover,
+    /// immune bosses into instant Phaselock blast damage + shorter cooldown, and whiffs into the
+    /// `~3.0 s` cooldown refund (**UNVERIFIED** host stand-in).
+    pub fn activate_maya_phaselock_detailed(
+        &mut self,
+    ) -> crate::skill_effects::PhaselockActivationOutcome {
+        use crate::skill_effects::{
+            PhaselockActivationOutcome, evaluate_phaselock_orb_position,
+            is_maya_phaselock_unlocked_at_level,
+        };
+
+        let level_u8 = self.player_level.clamp(1, 80) as u8;
+        if !is_maya_phaselock_unlocked_at_level(level_u8, 1) {
+            let cue = self.active_action_skill_hud_cue();
+            self.set_status_toast(cue.prompt_label);
+            return PhaselockActivationOutcome::NotReady;
+        }
+        self.sync_skill_runtime_profile();
+        let player_pos = [
+            self.mover.location[0] as f32,
+            self.mover.location[1] as f32,
+            self.mover.location[2] as f32,
+        ];
+        let samples = self.collect_phaselock_detailed_samples();
+        let outcome = self.skill_runtime.activate_phaselock_detailed(
+            player_pos,
+            &samples,
+            Some(&self.live_skill_mods),
+        );
+        match &outcome {
+            PhaselockActivationOutcome::Lifted(plan) => {
+                let target_pos = samples
+                    .iter()
+                    .find(|s| s.id == plan.target_id)
+                    .map(|s| s.position)
+                    .unwrap_or(player_pos);
+                let motion =
+                    evaluate_phaselock_orb_position(target_pos, 0.0, plan.hold_duration_sec);
+                self.phaselock_lift_anchor = Some((
+                    plan.target_id,
+                    target_pos,
+                    0.0,
+                    plan.hold_duration_sec.max(0.5),
+                ));
+                self.last_phaselock_orb_motion = Some(motion);
+                self.pending_maya_vfx.push(MayaVfxEvent::PhaselockCast {
+                    center: motion.position_uu,
+                    radius_uu: 38.0,
+                });
+                if (plan.target_id & SKILL_RANGE_TARGET_ID_BIT) == 0
+                    && let Some(director) = self.world_encounters.as_mut()
+                {
+                    let _ = director.apply_phaselock(
+                        u64::from(plan.target_id),
+                        plan.hold_duration_sec,
+                        f64::from(crate::skill_effects::PHASELOCK_LIFT_HEIGHT_UU),
+                    );
+                }
+                let mut stats = self.stats.borrow_mut();
+                stats.phaselock_casts = stats.phaselock_casts.saturating_add(1);
+            }
+            PhaselockActivationOutcome::BossInstantBlast(plan) => {
+                self.phaselock_lift_anchor = None;
+                self.last_phaselock_orb_motion = None;
+                let target_pos = samples
+                    .iter()
+                    .find(|s| s.id == plan.target_id)
+                    .map(|s| s.position)
+                    .unwrap_or(player_pos);
+                self.pending_maya_vfx.push(MayaVfxEvent::PhaselockCast {
+                    center: target_pos,
+                    radius_uu: 56.0,
+                });
+                if plan.direct_burst_damage.is_finite()
+                    && plan.direct_burst_damage > 0.0
+                    && (plan.target_id & SKILL_RANGE_TARGET_ID_BIT) == 0
+                {
+                    let hit_pt = [
+                        f64::from(target_pos[0]),
+                        f64::from(target_pos[1]),
+                        f64::from(target_pos[2]),
+                    ];
+                    let _ = self.damage_world_enemy(
+                        u64::from(plan.target_id),
+                        plan.direct_burst_damage,
+                        None,
+                        false,
+                        0.0,
+                        0.0,
+                        Some(hit_pt),
+                    );
+                }
+                self.set_status_toast("Phaselock: Boss Blast!");
+                let mut stats = self.stats.borrow_mut();
+                stats.phaselock_casts = stats.phaselock_casts.saturating_add(1);
+            }
+            PhaselockActivationOutcome::Whiffed { .. } => {
+                self.phaselock_lift_anchor = None;
+                self.last_phaselock_orb_motion = None;
+                let [fwd, _, _] = rotator_axes(self.mover.view);
+                let eye = self.mover.eye();
+                let fwd_f = [fwd[0] as f32, fwd[1] as f32, fwd[2] as f32];
+                let fizzle_pos = [
+                    eye[0] as f32 + fwd_f[0] * 56.0,
+                    eye[1] as f32 + fwd_f[1] * 56.0,
+                    eye[2] as f32 + fwd_f[2] * 56.0 - 8.0,
+                ];
+                self.pending_maya_vfx.push(MayaVfxEvent::PhaselockMiss {
+                    position: fizzle_pos,
+                    forward: fwd_f,
+                });
+                self.push_audio_cue(PlayAudioCue::PhaselockMiss);
+            }
+            PhaselockActivationOutcome::NotReady => {}
+        }
+        outcome
+    }
+
+    /// Advances active Phaselock orb hover motion via
+    /// [`crate::skill_effects::evaluate_phaselock_orb_position`] (smooth `0.45 s` lift + `±30 uu`
+    /// vertical oscillation + subtle XY sway; **UNVERIFIED** host presentation).
+    pub(super) fn step_phaselock_orb_motion(
+        &mut self,
+        dt_sec: f32,
+    ) -> Option<crate::skill_effects::PhaselockOrbMotion> {
+        let active = self.phaselock_play.is_active()
+            || (self.front_end_menu.selected_class == VaultHunterClass::Siren
+                && self.skill_runtime.phase() == SkillEffectsActionSkillPhase::Active);
+        if !active {
+            self.phaselock_lift_anchor = None;
+            self.last_phaselock_orb_motion = None;
+            return None;
+        }
+        let (target_id, base_pos, elapsed, dur) = self.phaselock_lift_anchor.as_mut()?;
+        if dt_sec.is_finite() && dt_sec > 0.0 {
+            *elapsed += dt_sec;
+        }
+        let motion = crate::skill_effects::evaluate_phaselock_orb_position(*base_pos, *elapsed, *dur);
+        self.last_phaselock_orb_motion = Some(motion);
+        if *target_id != 0
+            && (*target_id & SKILL_RANGE_TARGET_ID_BIT) == 0
+            && let Some(snaps) = self.last_pawn_snapshots.as_mut()
+        {
+            let target_name = world_enemy_target_name(u64::from(*target_id));
+            if let Some(snap) = snaps.iter_mut().find(|s| s.actor.path == target_name) {
+                snap.actor.location = motion.position_uu;
+            }
+        }
+        Some(motion)
+    }
+
+    /// Applies the active weapon's first-hour manufacturer gun-feel profile
+    /// ([`Gun::apply_manufacturer_feel_profile`]) and re-calibrates [`MuzzleKickSpring`]
+    /// while preserving explicit loaded magazine counts (**UNVERIFIED** host gun-feel wiring).
+    pub(super) fn sync_active_weapon_manufacturer_feel(&mut self) {
+        let family = self.active_weapon_family();
+        let manufacturer = self
+            .loadout
+            .as_ref()
+            .and_then(PlayLoadout::active_slot)
+            .map(|s| s.manufacturer.clone())
+            .filter(|m| !m.trim().is_empty());
+        let mfr_ref = manufacturer.as_deref();
+        let prev_ammo = self.gun.ammo();
+        let _ = self.gun.apply_manufacturer_feel_profile(mfr_ref, family);
+        if let Some(prev) = prev_ammo {
+            self.gun.sync_ammo(prev.in_clip, prev.total_ammo);
+        }
+        let vm_class = crate::viewmodel::WeaponViewmodelClass::from_family(family);
+        let mfr_feel = crate::weapon::WeaponManufacturerFeel::from_name(mfr_ref);
+        self.muzzle_kick_spring = crate::viewmodel::MuzzleKickSpring::new(vm_class, mfr_feel);
+        self.last_muzzle_kick_offset = ([0.0; 3], [0.0; 3]);
+    }
+
+    /// Advances [`MuzzleKickSpring`], evaluates [`crate::viewmodel::evaluate_reload_phase_pose`]
+    /// during reloads, and evaluates [`crate::viewmodel::evaluate_ads_viewmodel_lerp`] for ADS
+    /// framing & FOV (**UNVERIFIED** host gun-feel presentation).
+    pub(super) fn step_live_gun_feel_and_viewmodel(&mut self, dt_sec: f32) {
+        self.last_muzzle_kick_offset = self.muzzle_kick_spring.step(dt_sec);
+        let family = self.active_weapon_family();
+        let vm_class = crate::viewmodel::WeaponViewmodelClass::from_family(family);
+        if let Some(rel) = self.gun.reload_state() {
+            let progress = if rel.duration > 1e-4 && rel.elapsed.is_finite() {
+                (rel.elapsed / rel.duration).clamp(0.0, 1.0) as f32
+            } else {
+                0.0
+            };
+            let is_tediore = self.gun.manufacturer_feel()
+                == crate::weapon::WeaponManufacturerFeel::Tediore
+                || self.gun.stats().as_ref().is_ok_and(|ws| {
+                    ws.firing_profile.quirks.tediore_reload_throw.enabled
+                });
+            let refill_pct = self
+                .gun
+                .stats()
+                .as_ref()
+                .ok()
+                .and_then(|ws| {
+                    let pct = ws.firing_profile.reload_complete_percent;
+                    (pct.is_finite() && pct > 0.0).then_some(pct as f32)
+                })
+                .unwrap_or(0.75);
+            self.last_reload_phase_pose = Some(crate::viewmodel::evaluate_reload_phase_pose(
+                vm_class,
+                progress,
+                refill_pct,
+                is_tediore,
+            ));
+        } else {
+            self.last_reload_phase_pose = None;
+        }
+        let (w, h) = self.viewport;
+        let aspect = if w > 0 && h > 0 {
+            w as f32 / h.max(1) as f32
+        } else {
+            16.0 / 9.0
+        };
+        let base_fov = self.fov_deg as f32;
+        let zoom_fov = self.ads_state.zoom_fov_deg;
+        self.last_ads_viewmodel_sample = Some(crate::viewmodel::evaluate_ads_viewmodel_lerp(
+            family,
+            self.ads_state.blend,
+            base_fov,
+            zoom_fov,
+            aspect,
+        ));
     }
 }
 

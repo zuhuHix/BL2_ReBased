@@ -802,10 +802,27 @@ fn kismet_door_matches_target(door: &crate::doors::Door, target: &str) -> bool {
             || (leaf.len() >= 2 && door.display_name.eq_ignore_ascii_case(leaf)))
 }
 
+/// Wave 2 live HUD/combat/map-audio side-channel state bridged from [`PlayWorld`] to [`PlayDrawer`]
+/// over [`ActionBridge`] without widening `Snapshot` (`UNVERIFIED` host runtime wiring).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(super) struct Wave2PlayBridgeState {
+    pub(super) cannon_shells: Vec<crate::projectiles::CannonShellVisualSample>,
+    pub(super) grenade_warnings: Vec<crate::projectiles::GrenadeWarningIndicator>,
+    pub(super) vehicle_hud: Option<crate::hud_movie::VehicleHudState>,
+    pub(super) action_skill_cue: Option<crate::hud_movie::ActionSkillHudCue>,
+    pub(super) mission_turn_in_banner: Option<crate::missions_movie::MissionTurnInBanner>,
+    pub(super) vendor_ammo_refill_cue: Option<crate::vendor_movie::VendorAmmoRefillCue>,
+    pub(super) unspent_points_badge: Option<String>,
+    pub(super) stop_map_audio: bool,
+    pub(super) switch_map_audio: Option<String>,
+}
+
 #[derive(Default)]
 struct Wave5BridgeChannel {
     options: Option<(u64, HostUserOptions)>,
     vfx: Wave5VfxQueues,
+    /// Wave 2 live combat visuals, vehicle HUD, UI cues, and map-audio transition commands (`UNVERIFIED`).
+    wave2_live: Wave2PlayBridgeState,
     /// One-shot edge-triggered `--live-tune` camera teleport `[x, y, z, pitch_deg, yaw_deg, roll_deg]`
     /// pushed by `PlayDrawer` and consumed once by `PlayWorld::step` (Wave 7 W7-6; **UNVERIFIED**).
     pending_camera_teleport: Option<[f32; 6]>,
@@ -1022,8 +1039,98 @@ fn clear_kismet_presentation(bridge: &ActionBridge) {
     let key = wave5_bridge_key(bridge);
     let map = WAVE5_BRIDGE_CHANNELS.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
     if let Ok(mut guard) = map.lock() {
-        guard.entry(key).or_default().kismet_presentation =
-            Some(KismetPresentationBridgeUpdate::default());
+        let entry = guard.entry(key).or_default();
+        // Preserve queued `reset_actor_visibility: true` even if `world_frame.halted` triggers
+        // before `PlayDrawer` drains it (Wave A2-1 polish note; **UNVERIFIED**).
+        let preserve_reset = entry
+            .kismet_presentation
+            .as_ref()
+            .is_some_and(|existing| existing.reset_actor_visibility);
+        entry.kismet_presentation = Some(KismetPresentationBridgeUpdate {
+            reset_actor_visibility: preserve_reset,
+            ..KismetPresentationBridgeUpdate::default()
+        });
+    }
+}
+
+/// Returns true if `bridge` currently holds a queued `reset_actor_visibility` flag awaiting
+/// consumption by [`PlayDrawer`] (`UNVERIFIED` host diagnostic helper).
+pub fn has_pending_visibility_reset(bridge: &ActionBridge) -> bool {
+    let key = wave5_bridge_key(bridge);
+    let Some(map) = WAVE5_BRIDGE_CHANNELS.get() else {
+        return false;
+    };
+    map.lock()
+        .ok()
+        .and_then(|guard| {
+            guard
+                .get(&key)
+                .and_then(|entry| entry.kismet_presentation.as_ref())
+                .map(|update| update.reset_actor_visibility)
+        })
+        .unwrap_or(false)
+}
+
+/// Constructs a synthetic halted [`crate::world::WorldFrame`] for integration testing of
+/// halt-handling paths (`UNVERIFIED` test helper).
+pub fn synthetic_halted_world_frame(tick: u64, message: &str) -> crate::world::WorldFrame {
+    let mut frame = crate::world::WorldFrame::default();
+    frame.ticks = tick;
+    frame.halted = Some(crate::world::Halt {
+        tick,
+        message: message.to_string(),
+        not_yet: false,
+        partial_writes: false,
+    });
+    frame
+}
+
+fn publish_wave2_bridge_state(bridge: &ActionBridge, state: Wave2PlayBridgeState) {
+    let key = wave5_bridge_key(bridge);
+    let map = WAVE5_BRIDGE_CHANNELS.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        let entry = guard.entry(key).or_default();
+        let preserve_stop = entry.wave2_live.stop_map_audio || state.stop_map_audio;
+        let preserve_switch = state
+            .switch_map_audio
+            .or_else(|| entry.wave2_live.switch_map_audio.take());
+        entry.wave2_live = Wave2PlayBridgeState {
+            stop_map_audio: preserve_stop,
+            switch_map_audio: preserve_switch,
+            ..state
+        };
+    }
+}
+
+pub(super) fn take_wave2_bridge_state(bridge: &ActionBridge) -> Option<Wave2PlayBridgeState> {
+    let key = wave5_bridge_key(bridge);
+    let map = WAVE5_BRIDGE_CHANNELS.get()?;
+    let mut guard = map.lock().ok()?;
+    let entry = guard.get_mut(&key)?;
+    let out = entry.wave2_live.clone();
+    entry.wave2_live.stop_map_audio = false;
+    entry.wave2_live.switch_map_audio = None;
+    Some(out)
+}
+
+fn queue_bridge_map_audio_stop(bridge: &ActionBridge) {
+    let key = wave5_bridge_key(bridge);
+    let map = WAVE5_BRIDGE_CHANNELS.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        guard.entry(key).or_default().wave2_live.stop_map_audio = true;
+    }
+}
+
+fn queue_bridge_map_audio_switch(bridge: &ActionBridge, map_name: String) {
+    if map_name.trim().is_empty() {
+        return;
+    }
+    let key = wave5_bridge_key(bridge);
+    let map = WAVE5_BRIDGE_CHANNELS.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        let entry = guard.entry(key).or_default();
+        entry.wave2_live.stop_map_audio = true;
+        entry.wave2_live.switch_map_audio = Some(map_name);
     }
 }
 
@@ -1299,10 +1406,32 @@ pub struct PlayWorld {
     ads_held: bool,
     /// Deterministic Wave-1 projectile world (light bullets, gyrojets, rockets, Tediore throws, bounces/splits; lane W2B).
     projectile_world: ProjectileWorld,
-    /// Dedicated authoritative [`ProjectileWorld`] for enemy ballistic projectiles (e.g. Bullymong
-    /// thrown boulders), stepped strictly against `CollisionWorld` + the player cylinder so enemy
-    /// boulders can never friendly-fire/self-hit enemies or credit the player's weapon (`UNVERIFIED`).
+    /// Dedicated authoritative [`ProjectileWorld`] for enemy ballistic projectiles (Bullymong
+    /// thrown boulders & Boom's Big Bertha cannon shells), stepped strictly against `CollisionWorld`
+    /// + the player cylinder so enemy ordnance never friendly-fires enemies or credits player weapons (`UNVERIFIED`).
     enemy_projectile_world: ProjectileWorld,
+    /// Dedicated authoritative [`GrenadePool`] for enemy grenades (e.g. Bewm's Bonus Package MIRV
+    /// grenades) stepped against `CollisionWorld` + the player position (`UNVERIFIED` host stand-in).
+    enemy_grenade_pool: GrenadePool,
+    /// Most recent live Big Bertha cannon shell visuals from `enemy_projectile_world` (`UNVERIFIED`).
+    last_cannon_shell_visuals: Vec<crate::projectiles::CannonShellVisualSample>,
+    /// Most recent live boss/MIRV grenade fuse warning indicators from `enemy_grenade_pool` (`UNVERIFIED`).
+    last_grenade_warnings: Vec<crate::projectiles::GrenadeWarningIndicator>,
+    /// Most recent boss & elite windup telegraphs from `WorldEncounterDirector` (`UNVERIFIED`).
+    last_boss_telegraphs: Vec<crate::ai::BossTelegraphEvent>,
+    /// Active Phaselock hover anchor `(target_id, base_pos_uu, elapsed_sec, duration_sec)` driving
+    /// `evaluate_phaselock_orb_position` (`UNVERIFIED` host stand-in).
+    phaselock_lift_anchor: Option<(u32, [f32; 3], f32, f32)>,
+    /// Most recent `evaluate_phaselock_orb_position` sample while Phaselock is active (`UNVERIFIED`).
+    last_phaselock_orb_motion: Option<crate::skill_effects::PhaselockOrbMotion>,
+    /// Per-manufacturer critically-damped muzzle kick spring (`UNVERIFIED` host gun-feel presentation).
+    muzzle_kick_spring: crate::viewmodel::MuzzleKickSpring,
+    /// Most recent near-plane-safe muzzle-kick offset `(pos_uu, rot_rad)` (`UNVERIFIED`).
+    last_muzzle_kick_offset: ([f32; 3], [f32; 3]),
+    /// Most recent multi-phase reload pose evaluated while reloading (`UNVERIFIED`).
+    last_reload_phase_pose: Option<crate::viewmodel::ReloadPhasePose>,
+    /// Most recent unified ADS viewmodel lerp sample (`UNVERIFIED`).
+    last_ads_viewmodel_sample: Option<crate::viewmodel::AdsViewmodelLerpSample>,
     /// Deterministic Wave-1 per-target elemental DOT (`0.33 s` clock) & Slag `2x` tracker (lane W2B).
     status_tracker: TargetStatusTracker,
     /// `FiringPatternLines` cursor advanced per pellet by [`ProjectileWorld::spawn_shot`] (reset on weapon switch).
@@ -2158,6 +2287,19 @@ impl PlayWorld {
             ads_held: false,
             projectile_world: ProjectileWorld::new(),
             enemy_projectile_world: ProjectileWorld::new(),
+            enemy_grenade_pool: GrenadePool::new(),
+            last_cannon_shell_visuals: Vec::new(),
+            last_grenade_warnings: Vec::new(),
+            last_boss_telegraphs: Vec::new(),
+            phaselock_lift_anchor: None,
+            last_phaselock_orb_motion: None,
+            muzzle_kick_spring: crate::viewmodel::MuzzleKickSpring::new(
+                crate::viewmodel::WeaponViewmodelClass::Pistol,
+                crate::weapon::WeaponManufacturerFeel::Standard,
+            ),
+            last_muzzle_kick_offset: ([0.0; 3], [0.0; 3]),
+            last_reload_phase_pose: None,
+            last_ads_viewmodel_sample: None,
             status_tracker: TargetStatusTracker::new(),
             projectile_pattern_index: 0,
             empty_collision: CollisionWorld::new(Vec::new()),
@@ -2454,10 +2596,10 @@ impl PlayWorld {
         applied
     }
 
-    /// Returns `true` once the player has reached BL2's Action Skill unlock level (`level >= 5`;
-    /// Wave G2-1; **UNVERIFIED**).
+    /// Returns `true` once the player has reached BL2's Action Skill unlock level
+    /// (`MAYA_ACTION_SKILL_UNLOCK_LEVEL = 5`; Wave G2-1 / Wave 2; **UNVERIFIED**).
     pub fn is_action_skill_unlocked(&self) -> bool {
-        self.player_level >= 5
+        self.player_level >= u32::from(crate::skill_effects::MAYA_ACTION_SKILL_UNLOCK_LEVEL)
     }
 
     /// Monotonic count of real gameplay level-ups for native `Bl2HudState` (`p1.levelup`).
@@ -2483,6 +2625,11 @@ impl PlayWorld {
         }
     }
 
+    /// Returns the carried ammo cap for a specific [`WeaponFamily`].
+    pub fn ammo_cap(&self, family: WeaponFamily) -> i32 {
+        self.ammo_caps[family_index(family)]
+    }
+
     /// Sets the carried grenade count and capacity.
     pub fn set_grenade_count(&mut self, count: u32, max: u32) {
         self.grenade_max = max.max(1);
@@ -2497,6 +2644,7 @@ impl PlayWorld {
         }
         self.loadout = Some(loadout);
         self.loadout_revision = self.loadout_revision.wrapping_add(1);
+        self.sync_active_weapon_manufacturer_feel();
     }
 
     /// Returns `true` when fast travel is unlocked for the current map/session (always `true`
@@ -4748,9 +4896,24 @@ impl PlayWorld {
         if outcome.grant_starter_shield {
             self.ensure_liars_berg_starter_shield_equipped();
         }
+        if matches!(
+            outcome.kind,
+            crate::early_campaign::EarlyCampaignInteractKind::ActivatedCatchARide
+        ) || self.early_campaign.as_ref().is_some_and(|ec| {
+            ec.save_state()
+                .has_story_flag(crate::early_campaign::FLAG_SANCTUARY_GATE_POWERED)
+        }) {
+            let unlocked = self.vehicles.socket_power_core();
+            if unlocked > 0 {
+                self.set_status_toast("Catch-A-Ride Online — Power Core Installed!");
+            }
+        }
         if let Some(target) = outcome.level_travel
             && !self.quit_requested
         {
+            if let Some(bridge) = self.action_bridge.as_ref() {
+                queue_bridge_map_audio_switch(bridge, target.destination_map.clone());
+            }
             self.trigger_early_campaign_level_travel(target);
         }
     }
@@ -5249,6 +5412,320 @@ impl PlayWorld {
         &mut self.vehicles
     }
 
+    /// Locks all Catch-A-Ride stations on the current map (`Ice_P`) until the Power Core is socketed
+    /// (`UNVERIFIED` live).
+    pub fn lock_catch_a_ride_for_power_core(&mut self, reason: impl Into<String>) {
+        self.vehicles.lock_stations_for_power_core(reason);
+    }
+
+    /// Sockets the Reiss Power Core, unlocking all locked Catch-A-Ride stations on `Ice_P` and
+    /// returning how many stations transitioned to unlocked (`UNVERIFIED` live).
+    pub fn socket_catch_a_ride_power_core(&mut self) -> usize {
+        let unlocked = self.vehicles.socket_power_core();
+        if unlocked > 0 {
+            self.set_status_toast("Catch-A-Ride Online — Power Core Installed!");
+        }
+        unlocked
+    }
+
+    /// Executes **Refill All Ammo** on the currently open vending machine via
+    /// [`VendorsState::confirm_refill_all_ammo`], syncing reserves onto equipped slots (`UNVERIFIED`).
+    pub fn trigger_vendor_refill_all_ammo(
+        &mut self,
+    ) -> Option<crate::vendors::VendorConfirmOutcome> {
+        let mut audio_cues = Vec::new();
+        self.refill_all_open_vendor_ammo(&mut audio_cues)
+    }
+
+    fn refill_all_open_vendor_ammo(
+        &mut self,
+        frame_world_audio_cues: &mut Vec<WorldAudioCue>,
+    ) -> Option<crate::vendors::VendorConfirmOutcome> {
+        if !self.vendors.is_open() || self.is_open_vendor_black_market() {
+            return None;
+        }
+        let mut ctx = VendorTransactionContext {
+            player_money: &mut self.player_money,
+            player_eridium: &mut self.player_eridium,
+            ammo_reserves: &mut self.ammo_reserves,
+            ammo_caps: &self.ammo_caps,
+            player_health: &mut self.host_health,
+            player_max_health: self.host_max_health,
+            loadout: self.loadout.as_mut(),
+            inventory: Some(&mut self.inventory),
+        };
+        let outcome = self.vendors.confirm_refill_all_ammo(&mut ctx)?;
+        frame_world_audio_cues.push(outcome.audio_cue);
+        if outcome.succeeded {
+            for fam in [
+                WeaponFamily::Pistol,
+                WeaponFamily::AssaultRifle,
+                WeaponFamily::Smg,
+                WeaponFamily::Shotgun,
+                WeaponFamily::SniperRifle,
+                WeaponFamily::Launcher,
+            ] {
+                self.apply_ammo_reserve_to_loadout(fam);
+            }
+        }
+        self.set_status_toast(outcome.toast.clone());
+        Some(outcome)
+    }
+
+    /// Builds the rich [`crate::hud_movie::VehicleHudState`] for the actively driven vehicle
+    /// (Outrunner health, boost bar, turret heat, seat role, and exit/switch-seat prompts; `UNVERIFIED`).
+    pub fn active_vehicle_hud_state(&self) -> Option<crate::hud_movie::VehicleHudState> {
+        let veh = self.vehicles.active_vehicle()?;
+        let seat = match veh.active_seat().unwrap_or(VehicleSeatRole::Driver) {
+            VehicleSeatRole::Driver => crate::hud_movie::VehicleSeatKind::Driver,
+            VehicleSeatRole::Gunner => crate::hud_movie::VehicleSeatKind::Gunner,
+            VehicleSeatRole::RearPassengerLeft | VehicleSeatRole::RearPassengerRight => {
+                crate::hud_movie::VehicleSeatKind::Passenger
+            }
+        };
+        let mut hud = crate::hud_movie::VehicleHudState::new_outrunner(
+            veh.health,
+            veh.max_health,
+            veh.boost_fraction(),
+            veh.boost_active,
+            seat,
+        );
+        hud.vehicle_name = veh.chassis.label().to_ascii_uppercase();
+        let active_wpn = veh.active_weapon_state();
+        hud.turret_heat_frac = active_wpn.heat.clamp(0.0, 1.0);
+        hud.turret_overheated = active_wpn.overheated;
+        Some(hud)
+    }
+
+    /// Computes the live [`crate::hud_movie::ActionSkillHudCue`] (`[F] Phaselock`, active bar,
+    /// cooldown percentage, or `LOCKED (LV 5)` below Level 5; `UNVERIFIED`).
+    pub fn active_action_skill_hud_cue(&self) -> crate::hud_movie::ActionSkillHudCue {
+        let class = self.front_end_menu.selected_class;
+        let class_icon = vault_hunter_to_hud_icon(class);
+        let (cd_rem, active_rem) = if class == VaultHunterClass::Siren {
+            if self.phaselock_play.is_active() && self.phaselock_play.duration > 0.0 {
+                let frac = (self.phaselock_play.active_remaining / self.phaselock_play.duration)
+                    .clamp(0.0, 1.0);
+                (1.0_f32, Some(frac))
+            } else if self.phaselock_play.is_on_cooldown() && self.phaselock_play.cooldown > 0.0 {
+                (
+                    (self.phaselock_play.cooldown_remaining / self.phaselock_play.cooldown)
+                        .clamp(0.0, 1.0),
+                    None,
+                )
+            } else if self.skill_runtime.phase() == SkillEffectsActionSkillPhase::Active {
+                (1.0, Some(self.skill_runtime.active_fraction()))
+            } else if self.skill_runtime.phase() == SkillEffectsActionSkillPhase::Cooldown {
+                (self.skill_runtime.cooldown_fraction(), None)
+            } else {
+                (0.0, None)
+            }
+        } else if self.skill_runtime.phase() == SkillEffectsActionSkillPhase::Active {
+            (1.0, Some(self.skill_runtime.active_fraction()))
+        } else if self.skill_runtime.phase() == SkillEffectsActionSkillPhase::Cooldown {
+            (self.skill_runtime.cooldown_fraction(), None)
+        } else {
+            (0.0, self.action_skill.active_fraction())
+        };
+        crate::hud_movie::action_skill_hud_cue(class_icon, self.player_level, cd_rem, active_rem)
+    }
+
+    /// Computes the active [`crate::missions_movie::MissionTurnInBanner`] when a tracked mission
+    /// is in `TurnIn` or `Complete` status (`UNVERIFIED`).
+    pub fn active_mission_turn_in_banner(&self) -> Option<crate::missions_movie::MissionTurnInBanner> {
+        let log = self
+            .sanctuary_mission
+            .as_ref()
+            .map(SanctuaryFireMissionState::to_mission_log_view)
+            .or_else(|| self.build_generic_mission_log_view(None))?;
+        let mut records = crate::missions_movie::mission_records_from_tab_view(&log);
+        let sanctuary_ready = self
+            .sanctuary_mission
+            .as_ref()
+            .is_some_and(|m| m.stage() == SanctuaryFireMissionStage::ReadyToTurnIn);
+        for rec in &mut records {
+            if rec.status == crate::missions_movie::MissionStatus::Active {
+                let has_turn_in_obj = rec.objectives.iter().any(|o| {
+                    !o.done && o.text.to_ascii_lowercase().starts_with("turn in")
+                });
+                if (sanctuary_ready && rec.tracked) || has_turn_in_obj {
+                    rec.status = crate::missions_movie::MissionStatus::TurnIn;
+                    if rec.turn_in.is_empty()
+                        && let Some(obj) = rec.objectives.iter().find(|o| {
+                            !o.done && o.text.to_ascii_lowercase().starts_with("turn in")
+                        })
+                    {
+                        rec.turn_in = obj.text.clone();
+                    }
+                }
+            }
+        }
+        let m = records.iter().find(|m| {
+            matches!(
+                m.status,
+                crate::missions_movie::MissionStatus::TurnIn
+                    | crate::missions_movie::MissionStatus::Complete
+            )
+        })?;
+        let reward = crate::missions_movie::MissionRewardPreview::from_mission(m);
+        crate::missions_movie::build_mission_turn_in_banner(m, &reward)
+    }
+
+    /// Computes the live [`crate::vendor_movie::VendorAmmoRefillCue`] for the currently open ammo
+    /// vending machine, deriving exact pool count, cost, and affordability directly from
+    /// [`crate::vendors::VendorsState::refill_all_ammo_quote`] so the HUD cue always matches
+    /// [`crate::vendors::VendorsState::confirm_refill_all_ammo`] (`UNVERIFIED`).
+    pub fn open_vendor_ammo_refill_cue(&self) -> Option<crate::vendor_movie::VendorAmmoRefillCue> {
+        if !self.vendors.is_open() || self.is_open_vendor_black_market() {
+            return None;
+        }
+        let quote = self.vendors.refill_all_ammo_quote(
+            self.player_money,
+            &self.ammo_reserves,
+            &self.ammo_caps,
+        )?;
+        // Populate only stocked non-grenade ammo families into the panel snapshot so unstocked
+        // pools and grenades never inflate `total_missing_rounds` or skew cue pricing.
+        let mut stocked = [false; 6];
+        if let Some(machine) = self
+            .vendors
+            .open_machine_index()
+            .and_then(|idx| self.vendors.machines().get(idx))
+        {
+            for item in &machine.stock {
+                if item.sold_out || item.title.to_ascii_lowercase().contains("grenade") {
+                    continue;
+                }
+                if let crate::vendors::VendorItemKind::Ammo { family, .. } = item.kind {
+                    stocked[family_index(family)] = true;
+                }
+            }
+        }
+        let pool_entry = |family: WeaponFamily| -> VendorAmmoPoolEntry {
+            let fi = family_index(family);
+            let max = self.ammo_caps[fi];
+            let current = if stocked[fi] { self.ammo_reserves[fi] } else { max };
+            VendorAmmoPoolEntry { current, max }
+        };
+        let grenade_cap = i32::try_from(self.grenade_max).unwrap_or(3);
+        let panel = VendorAmmoPanelSnapshot {
+            pistol: pool_entry(WeaponFamily::Pistol),
+            ar: pool_entry(WeaponFamily::AssaultRifle),
+            shotgun: pool_entry(WeaponFamily::Shotgun),
+            smg: pool_entry(WeaponFamily::Smg),
+            sniper: pool_entry(WeaponFamily::SniperRifle),
+            launcher: pool_entry(WeaponFamily::Launcher),
+            grenade: VendorAmmoPoolEntry { current: grenade_cap, max: grenade_cap },
+            highlighted: None,
+        };
+        let zero_unit = i32::default();
+        let base_cue = crate::vendor_movie::compute_ammo_refill_cue(&panel, self.player_money, zero_unit);
+        let estimated_cost = i32::try_from(quote.total_cost).unwrap_or(i32::MAX);
+        let affordable = quote.all_full || quote.can_afford_all;
+        let label = if quote.all_full || quote.pools_missing == 0 {
+            "ALL AMMO FULL".to_string()
+        } else if quote.can_afford_all {
+            format!("[R] Refill All Ammo (${estimated_cost})")
+        } else {
+            format!("[R] Refill All Ammo (${estimated_cost}) - Insufficient Funds")
+        };
+        Some(crate::vendor_movie::VendorAmmoRefillCue {
+            pools_needing_refill: quote.pools_missing,
+            total_missing_rounds: if quote.all_full { 0 } else { base_cue.total_missing_rounds },
+            estimated_cost,
+            affordable,
+            label,
+        })
+    }
+
+    /// Formats the unspent skill points badge (`"1 UNSPENT POINT"` / `"N UNSPENT POINTS"`) from
+    /// live unspent points (`UNVERIFIED`).
+    pub fn unspent_skill_points_badge(&self) -> Option<String> {
+        crate::skills_movie::format_unspent_points_badge(self.saved_skill_points_unspent)
+    }
+
+    /// Resolves the canonical equipped gear cell index (`4..=7`: Shield->4, GrenadeMod->5,
+    /// ClassMod->6, Relic->7) for the currently selected Inventory item via
+    /// [`crate::inventory_movie::resolve_compare_equipped_cell_index`] (`UNVERIFIED`).
+    pub fn resolve_inventory_compare_equipped_cell(&self) -> Option<usize> {
+        let view = self.inventory.build_overlay_view(
+            self.loadout.as_ref(),
+            self.player_money,
+            self.player_eridium,
+            self.player_level,
+            &self.ammo_reserves,
+            &self.ammo_caps,
+        )?;
+        let card = view.selected_card.as_ref()?;
+        crate::inventory_movie::resolve_compare_equipped_cell_index(card)
+    }
+
+    /// Validates and attempts to drop the currently selected Inventory item, enforcing Favorite-star
+    /// drop protection via [`crate::inventory_movie::format_drop_feedback`] (`UNVERIFIED`).
+    pub fn try_drop_selected_inventory_item(
+        &mut self,
+    ) -> Option<crate::inventory_movie::InventoryDropFeedback> {
+        let mut audio_cues = Vec::new();
+        let mut arms_action = None;
+        self.drop_selected_inventory_item_guarded(&mut audio_cues, &mut arms_action)
+    }
+
+    fn drop_selected_inventory_item_guarded(
+        &mut self,
+        frame_world_audio_cues: &mut Vec<WorldAudioCue>,
+        frame_arms_action: &mut Option<ArmsAction>,
+    ) -> Option<crate::inventory_movie::InventoryDropFeedback> {
+        if !self.inventory.is_open() {
+            return None;
+        }
+        let view = self.inventory.build_overlay_view(
+            self.loadout.as_ref(),
+            self.player_money,
+            self.player_eridium,
+            self.player_level,
+            &self.ammo_reserves,
+            &self.ammo_caps,
+        )?;
+        let card = view.selected_card.as_ref()?;
+        let feedback = crate::inventory_movie::format_drop_feedback(
+            card.id,
+            &card.title,
+            card.mark,
+            card.equipped,
+        );
+        if !feedback.allowed {
+            self.inventory.set_toast(feedback.toast_text.clone(), true);
+            self.set_status_toast(feedback.toast_text.clone());
+            frame_world_audio_cues.push(WorldAudioCue::VendorDenied);
+            return Some(feedback);
+        }
+        if let Some((dropped, loadout_changed)) = self.inventory.drop_selected(&mut self.loadout) {
+            let title = dropped.title();
+            let [fwd, _, _] = rotator_axes(self.mover.view);
+            let eye = self.mover.eye();
+            match dropped {
+                DroppedInventoryItem::Weapon(slot) => {
+                    self.loot.spawn_dropped_weapon(*slot, eye, fwd, &self.world);
+                }
+                DroppedInventoryItem::Gear(gear) => {
+                    self.loot.spawn_dropped_gear(gear, eye, fwd, &self.world);
+                }
+            }
+            self.inventory.set_toast(feedback.toast_text.clone(), false);
+            self.set_status_toast(feedback.toast_text.clone());
+            frame_world_audio_cues.push(WorldAudioCue::InventoryDrop);
+            if loadout_changed {
+                self.sync_loadout_mutation(frame_arms_action);
+            }
+            if self.echo {
+                println!("inventory: dropped {title} to ground");
+            }
+            Some(feedback)
+        } else {
+            None
+        }
+    }
+
     /// Synchronizes `skill_runtime` with the selected [`VaultHunterClass`], level, max health,
     /// shield amount, and [`LiveMayaSkillModifiers`] (lane PHASE-BC-LIVE-WIRE; **UNVERIFIED**).
     pub(super) fn sync_skill_runtime_profile(&mut self) {
@@ -5432,6 +5909,16 @@ impl PlayWorld {
     /// Host-tracked player level persisted in OWSV v1 saves (lane WAB-INT; **UNVERIFIED**).
     pub const fn player_level(&self) -> u32 {
         self.player_level
+    }
+
+    /// Configures player level and matching earned unspent skill points for live play & tests
+    /// (`UNVERIFIED` host builder).
+    pub fn with_player_level(mut self, level: u32) -> Self {
+        let clamped = level.clamp(1, 80);
+        self.player_level = clamped;
+        self.saved_skill_points_unspent = earned_points_for_level(clamped);
+        self.sync_skill_runtime_profile();
+        self
     }
 
     /// Host-tracked player experience points persisted in OWSV v1 saves (lane WAB-INT; **UNVERIFIED**).
@@ -5644,17 +6131,29 @@ impl PlayWorld {
         self.weapon_feel.set_native_arms_active(active);
     }
 
-    /// Effective horizontal camera FOV in degrees after ADS zoom and sprint FOV interpolation (lane WD-INT / WD1).
+    /// Effective horizontal camera FOV in degrees after Outrunner turbo-boost chase FOV kick,
+    /// ADS zoom (`evaluate_ads_viewmodel_lerp`), and sprint FOV interpolation (lane WD-INT / Wave 2;
+    /// **UNVERIFIED** live).
     pub fn effective_fov_deg(&self) -> f32 {
         let base_fov = self.fov_deg as f32;
+        if let Some(veh_fov) = self.vehicles.active_chase_fov_deg(base_fov) {
+            return veh_fov.clamp(MIN_FOV_DEG as f32, MAX_FOV_DEG as f32);
+        }
         if self.ads_state.blend > 1e-4 {
             let (w, h) = self.viewport;
-            if w > 0 && h > 0 {
-                let aspect = w as f32 / h.max(1) as f32;
-                self.ads_state.effective_fov_deg_with_aspect(base_fov, aspect)
+            let aspect = if w > 0 && h > 0 {
+                w as f32 / h.max(1) as f32
             } else {
-                self.ads_state.effective_fov_deg(base_fov)
-            }
+                16.0 / 9.0
+            };
+            let lerp = crate::viewmodel::evaluate_ads_viewmodel_lerp(
+                self.active_weapon_family(),
+                self.ads_state.blend,
+                base_fov,
+                self.ads_state.zoom_fov_deg,
+                aspect,
+            );
+            lerp.effective_fov_deg
         } else if self.sprint_blend > 1e-4 {
             (base_fov + self.sprint_blend * SPRINT_FOV_BOOST_DEG).clamp(MIN_FOV_DEG as f32, MAX_FOV_DEG as f32)
         } else {
@@ -5893,6 +6392,11 @@ impl PlayWorld {
     /// Read-only view of Maya's inventory and backpack state.
     pub fn inventory(&self) -> &InventoryState {
         &self.inventory
+    }
+
+    /// Mutable access to Maya's interactive inventory state.
+    pub fn inventory_mut(&mut self) -> &mut InventoryState {
+        &mut self.inventory
     }
 
     /// Currently active `UI_StatusMenu` tab (`Inventory` by default; lane A6, **UNVERIFIED**).
@@ -9288,6 +9792,7 @@ impl PlayWorld {
         self.live_kismet_cinematic_mode = None;
         self.live_kismet_input_locked = None;
         if let Some(bridge) = self.action_bridge.as_ref() {
+            queue_bridge_map_audio_stop(bridge);
             publish_kismet_presentation(
                 bridge,
                 KismetPresentationBridgeUpdate {
@@ -10053,6 +10558,7 @@ impl PlayWorld {
         let sight = self.active_weapon_sight_part();
         let exact_fov = zoom_fov_for_sight_and_manufacturer(family, mfr_ref, sight);
         self.ads_state.set_zoom_fov_deg(exact_fov);
+        self.sync_active_weapon_manufacturer_feel();
         self.last_ads_weapon_key = self
             .loadout
             .as_ref()
@@ -10683,6 +11189,16 @@ impl PlayWorld {
             && let Some(snap) = snaps.get_mut(snap_idx)
         {
             self.locked_phaselock_enemy = Some((snap.actor.path.clone(), snap.actor.location[2]));
+            let world_id = parse_world_enemy_target_id(&snap.actor.path)
+                .map(|id| (id as u32) & !SKILL_RANGE_TARGET_ID_BIT)
+                .unwrap_or(0);
+            let initial_elapsed = 0.0_f32;
+            self.phaselock_lift_anchor = Some((
+                world_id,
+                snap.actor.location,
+                initial_elapsed,
+                self.phaselock_play.duration.max(0.5),
+            ));
             self.sweet_release_triggered = false;
             locked_path = Some((snap.actor.path.clone(), orb_position));
             if self.gameplay.is_none() {
@@ -11997,6 +12513,7 @@ impl Simulation for PlayWorld {
                 && self.vendors.is_open()
                 && self.fly.is_none();
             if vendor_was_open {
+                let vendor_refill_all_pressed = actions.reload;
                 input = MoveInput::default();
                 held = false;
                 actions.reload = false;
@@ -12101,6 +12618,11 @@ impl Simulation for PlayWorld {
                                 &mut frame_world_audio_cues,
                                 &mut frame_arms_action,
                             );
+                        } else if vendor_refill_all_pressed
+                            && !is_black_market
+                            && self.vendors.page() == crate::vendors::VendorPage::Buy
+                        {
+                            let _ = self.refill_all_open_vendor_ammo(&mut frame_world_audio_cues);
                         }
                     }
                 }
@@ -12396,28 +12918,11 @@ impl Simulation for PlayWorld {
                                             &mut frame_arms_action,
                                         );
                                     }
-                                    if ui_drop
-                                        && let Some((dropped, loadout_changed)) =
-                                            self.inventory.drop_selected(&mut self.loadout)
-                                    {
-                                        let title = dropped.title();
-                                        let [fwd, _, _] = rotator_axes(self.mover.view);
-                                        let eye = self.mover.eye();
-                                        match dropped {
-                                            DroppedInventoryItem::Weapon(slot) => {
-                                                self.loot.spawn_dropped_weapon(*slot, eye, fwd, &self.world);
-                                            }
-                                            DroppedInventoryItem::Gear(gear) => {
-                                                self.loot.spawn_dropped_gear(gear, eye, fwd, &self.world);
-                                            }
-                                        }
-                                        frame_world_audio_cues.push(WorldAudioCue::InventoryDrop);
-                                        if loadout_changed {
-                                            self.sync_loadout_mutation(&mut frame_arms_action);
-                                        }
-                                        if self.echo {
-                                            println!("inventory: dropped {title} to ground");
-                                        }
+                                    if ui_drop {
+                                        let _ = self.drop_selected_inventory_item_guarded(
+                                            &mut frame_world_audio_cues,
+                                            &mut frame_arms_action,
+                                        );
                                     }
                                     if ui_confirm || actions.interact {
                                         let outcome = self.inventory.confirm_action(&mut self.loadout);
@@ -12594,6 +13099,7 @@ impl Simulation for PlayWorld {
                     );
                     self.pending_map_transition = Some(req.clone());
                     if let Some(bridge) = self.action_bridge.as_ref() {
+                        queue_bridge_map_audio_switch(bridge, req.target_map_name.clone());
                         bridge.set_session_save(carryover);
                         bridge.set_map_transition(req);
                     }
@@ -12622,6 +13128,7 @@ impl Simulation for PlayWorld {
                             &req.target_map_name,
                         );
                         if let Some(bridge) = self.action_bridge.as_ref() {
+                            queue_bridge_map_audio_switch(bridge, req.target_map_name.clone());
                             bridge.set_session_save(carryover);
                             bridge.set_map_transition(req);
                         }
@@ -13457,34 +13964,44 @@ impl Simulation for PlayWorld {
             let player_fwd_f32 = [fwd_d[0] as f32, fwd_d[1] as f32, fwd_d[2] as f32];
             let skill_enemies = self.collect_skill_runtime_enemies();
             let prev_rt_phase = self.skill_runtime.phase();
-            // When Maya has an active live loadout, `self.phaselock_play` is the single authoritative
-            // Phaselock state machine (aim + LOS + Helios/Ruin/Elated/Sweet Release); keep `skill_runtime`
-            // out of Siren activation so Phaselock effects never double-fire or desync HUD/cooldown,
-            // while still ticking `skill_runtime` for Cloud Kill zones.
+            // When Maya has an active live loadout or VM `GameplayWorld`, those systems are the
+            // authoritative Phaselock owners (`self.phaselock_play` / VM `ActionSkillCooldownPool`);
+            // keep `skill_runtime` out of Siren activation so Phaselock effects never double-fire
+            // or clobber VM cooldown HUD state on empty-air presses.
             let siren_owned_by_phaselock_play =
-                active_class == VaultHunterClass::Siren && self.loadout.is_some();
+                active_class == VaultHunterClass::Siren
+                    && (self.loadout.is_some() || self.gameplay.is_some());
             if effective_phaselock_pressed && combat_actions_allowed && !siren_owned_by_phaselock_play {
-                let maya_mods_opt = (active_class == VaultHunterClass::Siren)
-                    .then_some(&self.live_skill_mods);
-                let act_events = self.skill_runtime.activate(
-                    player_pos_f32,
-                    player_fwd_f32,
-                    &skill_enemies,
-                    maya_mods_opt,
-                );
-                if active_class == VaultHunterClass::Siren
-                    && self.loadout.is_none()
-                    && self.gameplay.is_none()
-                    && self.skill_runtime.phase() == SkillEffectsActionSkillPhase::Active
-                {
-                    let mut stats = self.stats.borrow_mut();
-                    stats.phaselock_casts = stats.phaselock_casts.saturating_add(1);
-                }
-                self.process_skill_runtime_events(act_events, &mut frame_projectile_visuals);
-                self.drain_and_apply_maya_combat_events(&skill_enemies);
-                // Mirror-activate legacy `sanctuary_slice::ActionSkillRuntime` for non-Siren WD-INT test parity
-                // (audio/toast/heal/cast count already emitted cleanly by `process_skill_runtime_events`).
-                if active_class != VaultHunterClass::Siren {
+                let use_siren_augment_runtime = active_class == VaultHunterClass::Siren
+                    && self.live_skill_mods.phaselock_unlocked
+                    && (self.live_skill_mods.helios_rank > 0
+                        || self.live_skill_mods.ruin_rank > 0
+                        || self.live_skill_mods.converge_rank > 0);
+                if active_class == VaultHunterClass::Siren && !use_siren_augment_runtime {
+                    let outcome = self.activate_maya_phaselock_detailed();
+                    if matches!(
+                        outcome,
+                        crate::skill_effects::PhaselockActivationOutcome::Whiffed { .. }
+                    ) {
+                        frame_arms_action = Some(ArmsAction::PhaselockMiss);
+                        frame_world_audio_cues.push(WorldAudioCue::PhaselockMiss);
+                    } else if matches!(
+                        outcome,
+                        crate::skill_effects::PhaselockActivationOutcome::Lifted(_)
+                            | crate::skill_effects::PhaselockActivationOutcome::BossInstantBlast(_)
+                    ) {
+                        frame_arms_action = Some(ArmsAction::PhaselockCast);
+                    }
+                    self.drain_and_apply_maya_combat_events(&skill_enemies);
+                } else {
+                    let act_events = self.skill_runtime.activate(
+                        player_pos_f32,
+                        player_fwd_f32,
+                        &skill_enemies,
+                        None,
+                    );
+                    self.process_skill_runtime_events(act_events, &mut frame_projectile_visuals);
+                    self.drain_and_apply_maya_combat_events(&skill_enemies);
                     let player_yaw_rad =
                         (f64::from(self.mover.view.yaw) * std::f64::consts::TAU / 65536.0) as f32;
                     let kind = vault_hunter_to_action_skill(active_class);
@@ -13757,12 +14274,14 @@ impl Simulation for PlayWorld {
             self.sync_host_down_constraints();
 
             self.step_host_shield_and_skill_regen(DEFAULT_STEP_SECONDS);
+            let _ = self.step_phaselock_orb_motion(DEFAULT_STEP_SECONDS);
             if self.loadout.is_some() {
                 let vx = self.mover.velocity[0];
                 let vy = self.mover.velocity[1];
                 let speed = sqrt_f64(vx * vx + vy * vy) as f32;
                 let grounded = self.mover.physics == Physics::Walking;
                 self.weapon_feel.step(DEFAULT_STEP_SECONDS, speed, grounded, self.ads_held);
+                self.step_live_gun_feel_and_viewmodel(DEFAULT_STEP_SECONDS);
                 let (dyaw_rad, dpitch_rad) = match self.prev_sway_view {
                     Some(prev) => {
                         let ru_to_rad = std::f64::consts::TAU / 65536.0;
@@ -13960,24 +14479,34 @@ impl Simulation for PlayWorld {
                             && let Some(st_idx) =
                                 self.vehicles.nearest_station_in_range(self.mover.location)
                         {
-                            let chassis = self.vehicles.menu.selected_chassis;
-                            let turret = self.vehicles.menu.selected_turret;
-                            let skin = self.vehicles.menu.selected_skin_idx;
-                            let level = self.player_level.clamp(1, 80) as u8;
-                            if self
-                                .vehicles
-                                .deploy_vehicle(st_idx, chassis, turret, skin, level)
-                                .is_some()
-                            {
-                                self.vehicles.menu.cycle_chassis();
-                                self.set_status_toast(format!(
-                                    "Catch-A-Ride: Deployed {} ({})",
-                                    chassis.label(),
-                                    turret.label()
-                                ));
-                                let mut stats = self.stats.borrow_mut();
-                                stats.interact_uses = stats.interact_uses.saturating_add(1);
+                            if self.vehicles.is_station_locked(st_idx) {
+                                let msg = self
+                                    .vehicles
+                                    .station_prompt(st_idx)
+                                    .unwrap_or_else(|| "[LOCKED] Power Core Required".to_string());
+                                self.set_status_toast(msg);
+                                frame_world_audio_cues.push(WorldAudioCue::VendorDenied);
                                 interact_consumed = true;
+                            } else {
+                                let chassis = self.vehicles.menu.selected_chassis;
+                                let turret = self.vehicles.menu.selected_turret;
+                                let skin = self.vehicles.menu.selected_skin_idx;
+                                let level = self.player_level.clamp(1, 80) as u8;
+                                if self
+                                    .vehicles
+                                    .deploy_vehicle(st_idx, chassis, turret, skin, level)
+                                    .is_some()
+                                {
+                                    self.vehicles.menu.cycle_chassis();
+                                    self.set_status_toast(format!(
+                                        "Catch-A-Ride: Deployed {} ({})",
+                                        chassis.label(),
+                                        turret.label()
+                                    ));
+                                    let mut stats = self.stats.borrow_mut();
+                                    stats.interact_uses = stats.interact_uses.saturating_add(1);
+                                    interact_consumed = true;
+                                }
                             }
                         }
                         // Priority #3: live ground loot pickup (checks backpack capacity before removing item!).
@@ -14347,11 +14876,23 @@ impl Simulation for PlayWorld {
                 }
             }
             if !self.doors.is_empty() {
-                let updates = self.doors.step(
+                let step_res = self.doors.step_with_rider_carry(
                     DEFAULT_STEP_SECONDS,
                     self.mover.location,
                     &self.mover.params.shape,
                 );
+                if step_res.carried_door_index.is_some()
+                    && step_res.rider_carry_delta.iter().all(|c| c.is_finite())
+                    && step_res.rider_carry_delta.iter().any(|c| c.abs() > 1e-6)
+                {
+                    self.mover.location[0] += step_res.rider_carry_delta[0];
+                    self.mover.location[1] += step_res.rider_carry_delta[1];
+                    self.mover.location[2] += step_res.rider_carry_delta[2];
+                    if step_res.rider_carry_delta[2] > 0.0 && self.mover.velocity[2] < 0.0 {
+                        self.mover.velocity[2] = 0.0;
+                    }
+                }
+                let updates = step_res.updates;
                 let mut dynamic_lc_dirty = false;
                 for u in updates {
                     if let Some(source) = u.collision_source {
@@ -14847,6 +15388,18 @@ impl Simulation for PlayWorld {
             if !frame_status_menu_actions.is_empty() {
                 bridge.push_status_menu_actions(frame_status_menu_actions.clone());
             }
+            let wave2_state = Wave2PlayBridgeState {
+                cannon_shells: self.last_cannon_shell_visuals.clone(),
+                grenade_warnings: self.last_grenade_warnings.clone(),
+                vehicle_hud: self.active_vehicle_hud_state(),
+                action_skill_cue: Some(self.active_action_skill_hud_cue()),
+                mission_turn_in_banner: self.active_mission_turn_in_banner(),
+                vendor_ammo_refill_cue: self.open_vendor_ammo_refill_cue(),
+                unspent_points_badge: self.unspent_skill_points_badge(),
+                stop_map_audio: false,
+                switch_map_audio: None,
+            };
+            publish_wave2_bridge_state(bridge, wave2_state);
         }
         if self.pause_menu.open {
             let map_name_display = Self::pause_map_display_name(&self.map_label);
@@ -14954,15 +15507,20 @@ impl Simulation for PlayWorld {
                     .map_or("VEHICLE", |v| v.chassis.label());
                 Some(format!("[E] ENTER {}", label.to_ascii_uppercase()))
             } else if self.vehicles.supports_vehicles
-                && self
+                && let Some(st_idx) = self
                     .vehicles
                     .nearest_station_in_range(self.mover.location)
-                    .is_some()
             {
-                Some(format!(
-                    "[E] CATCH-A-RIDE: DEPLOY {}",
-                    self.vehicles.menu.selected_chassis.label().to_ascii_uppercase()
-                ))
+                if self.vehicles.is_station_locked(st_idx) {
+                    self.vehicles
+                        .station_prompt(st_idx)
+                        .or_else(|| Some("[LOCKED] CATCH-A-RIDE — Power Core Required".to_string()))
+                } else {
+                    Some(format!(
+                        "[E] CATCH-A-RIDE: DEPLOY {}",
+                        self.vehicles.menu.selected_chassis.label().to_ascii_uppercase()
+                    ))
+                }
             } else {
                 let eye = [f64::from(view.eye[0]), f64::from(view.eye[1]), f64::from(view.eye[2])];
                 let loot_aim = world_loot_aim;
@@ -15287,7 +15845,8 @@ impl Simulation for PlayWorld {
         let hud_skill_class = Some(self.build_hud_skill_class_overlay());
         let active_grenades = self.grenade_pool.active_render_positions();
         let effective_fov_deg = menu_stage_fov_deg.or_else(|| {
-            (self.ads_state.blend > 1e-4
+            (self.vehicles.is_driving()
+                || self.ads_state.blend > 1e-4
                 || self.sprint_blend > 1e-4
                 || self.user_options_fov_override)
                 .then(|| self.effective_fov_deg())
@@ -15547,9 +16106,10 @@ impl Simulation for PlayWorld {
             weapon_feel_offset: if self.loadout.as_ref().is_some_and(|lo| !lo.is_empty()) {
                 let (mut pos, mut rot) = self.weapon_feel.local_offset();
                 let (sway_pos, sway_rot) = self.viewmodel_sway.local_offset();
+                let (kick_pos, kick_rot) = self.last_muzzle_kick_offset;
                 for i in 0..3 {
-                    pos[i] += sway_pos[i];
-                    rot[i] += sway_rot[i];
+                    pos[i] += sway_pos[i] + kick_pos[i];
+                    rot[i] += sway_rot[i] + kick_rot[i];
                 }
                 if self.sprint_blend > 1e-4 {
                     let sb = self.sprint_blend * (1.0 - active_ads_blend).clamp(0.0, 1.0);

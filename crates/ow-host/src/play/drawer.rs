@@ -615,16 +615,6 @@ const CLAPTRAP_LOOK_AT_MAX_DIST_UU: f64 = 2_400.0;
 /// Look-at engagement range (uu) for Bullymongs and named NPCs (`UNVERIFIED`).
 const NPC_ENEMY_LOOK_AT_MAX_DIST_UU: f64 = 1_800.0;
 
-fn is_snowy_weather_map(map_name: &str) -> bool {
-    let lower = map_name.trim().to_ascii_lowercase();
-    lower.contains("glacial")
-        || lower.contains("southernshelf")
-        || lower.contains("southern_shelf")
-        || lower == "ice_p"
-        || lower.starts_with("ice_")
-        || lower.contains("threehorns")
-}
-
 /// Merges `src` into `dst`, deduplicating `replicated_ambient_sounds` and `sound_volumes` by full
 /// `actor_path` (ASCII case-insensitive) while strictly enforcing `MAX_REPLICATED_AMBIENT_SOUNDS`
 /// and `MAX_SOUND_VOLUMES` (Wave A2-1; **UNVERIFIED**).
@@ -1416,11 +1406,9 @@ pub fn load_world_map_extras_cpu(
         cooked_weather_textures: None,
         archetype_look_at_controls: Vec::new(),
     };
-    if is_snowy_weather_map(map_name) {
-        let weather = crate::ambient_vfx::load_cooked_glacial_weather_textures(cooked_dir);
-        if weather.loaded_count() > 0 {
-            out.cooked_weather_textures = Some(weather);
-        }
+    let weather = crate::ambient_vfx::load_cooked_map_weather_textures(cooked_dir, map_name);
+    if weather.loaded_count() > 0 {
+        out.cooked_weather_textures = Some(weather);
     }
     let Ok((mut scene, mut defs, mut space)) =
         ow_assets::scene::Scene::load_at_cached(cooked_dir, map_name, None)
@@ -2987,6 +2975,28 @@ pub struct PlayDrawer {
     /// Compact Catch-A-Ride driving HUD telemetry while seated in a vehicle (`None` on foot;
     /// lane PHASE-BC-LIVE-WIRE, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
     pub(super) driving_vehicle_hud: Option<crate::sim::DrivingVehicleHudSnapshot>,
+    /// Map name for which dual-slot map music was most recently switched (Wave 2; **UNVERIFIED**).
+    pub(super) last_music_map: Option<String>,
+    /// Live Big Bertha cannon shell visuals drained from Wave 2 bridge state (`UNVERIFIED`).
+    pub(super) pending_cannon_shells: Vec<crate::projectiles::CannonShellVisualSample>,
+    /// Live boss/MIRV grenade fuse warning indicators drained from Wave 2 bridge state (`UNVERIFIED`).
+    pub(super) pending_grenade_warnings: Vec<crate::projectiles::GrenadeWarningIndicator>,
+    /// Rich vehicle HUD state (`VehicleHudState` with health, boost, turret heat, seat/exit prompts)
+    /// bridged from `PlayWorld` (`UNVERIFIED`).
+    pub(super) bridged_vehicle_hud: Option<crate::hud_movie::VehicleHudState>,
+    /// Most recent computed [`crate::hud_movie::ActionSkillHudCue`] (`UNVERIFIED`).
+    pub(super) last_action_skill_hud_cue: Option<crate::hud_movie::ActionSkillHudCue>,
+    /// Most recent computed [`crate::missions_movie::MissionTurnInBanner`] (`UNVERIFIED`).
+    pub(super) last_mission_turn_in_banner: Option<crate::missions_movie::MissionTurnInBanner>,
+    /// Most recent computed [`crate::vendor_movie::VendorAmmoRefillCue`] (`UNVERIFIED`).
+    pub(super) last_vendor_ammo_refill_cue: Option<crate::vendor_movie::VendorAmmoRefillCue>,
+    /// Most recent formatted unspent skill points badge (`UNVERIFIED`).
+    pub(super) last_unspent_points_badge: Option<String>,
+    /// Manufacturer-calibrated weapon firing glow impulse mirror (`FiringGlowImpulse::for_manufacturer`;
+    /// synchronized with `LoadoutVisuals::glow_impulse_mut`; **UNVERIFIED**).
+    pub(super) firing_glow_impulse: crate::viewmodel::FiringGlowImpulse,
+    /// Last active weapon manufacturer synced into `firing_glow_impulse` (`UNVERIFIED`).
+    pub(super) last_glow_manufacturer: Option<String>,
     /// True once a real `VoiceOverBus` story/ECHO dialog line has been queued or played on `self.audio`,
     /// letting `resolved_echo_and_subtitle` treat `audio.engine().active_dialog()` as authoritative
     /// without letting stale fallback timers resurrect finished ECHO banners (UNVERIFIED host sync).
@@ -3256,6 +3266,16 @@ impl PlayDrawer {
             active_podium_class: VaultHunterClass::Siren,
             biome_atmosphere: None,
             driving_vehicle_hud: None,
+            last_music_map: None,
+            pending_cannon_shells: Vec::new(),
+            pending_grenade_warnings: Vec::new(),
+            bridged_vehicle_hud: None,
+            last_action_skill_hud_cue: None,
+            last_mission_turn_in_banner: None,
+            last_vendor_ammo_refill_cue: None,
+            last_unspent_points_badge: None,
+            firing_glow_impulse: crate::viewmodel::FiringGlowImpulse::default(),
+            last_glow_manufacturer: None,
             audio_saw_story_dialog: false,
             status_vfx_accum: 0.0,
             fov_deg: PLAY_DEFAULT_FOV_DEG,
@@ -4713,6 +4733,122 @@ impl PlayDrawer {
         self.audio.as_mut()
     }
 
+    /// Stops all map-scoped music and ambient bed loops cleanly via [`AudioEngine::stop_map_audio`]
+    /// so transitioning out of a map never leaves overlapping beds playing (Wave 2; **UNVERIFIED**).
+    pub fn stop_map_audio(&mut self) {
+        self.last_music_map = None;
+        self.soundscape_active = false;
+        self.pending_soundscape = None;
+        if let Some(audio) = self.audio.as_mut() {
+            audio.engine_mut().stop_map_audio();
+        }
+    }
+
+    /// Switches map audio (`stop_map_audio` + `switch_map_music`) and camera-local weather preset
+    /// cleanly across `Glacial_P` -> `SouthernShelf_P` -> `Ice_P` -> `Sanctuary_P` with zero
+    /// overlapping music beds (Wave 2; **UNVERIFIED** host tuning).
+    pub fn switch_map_audio(&mut self, map_name: &str) -> (bool, bool) {
+        let clean = map_name.trim();
+        if clean.is_empty() {
+            return (false, false);
+        }
+        self.map_name = clean.to_string();
+        self.soundscape_active = false;
+        self.pending_soundscape = None;
+        self.pending_ambient_sounds = None;
+        let preset = crate::ambient_vfx::AmbientWeatherPreset::for_map(clean);
+        let palette = crate::ambient_vfx::AmbientBiomePalette::for_map(clean);
+        if let Some(ambient) = self.ambient_vfx.take() {
+            self.ambient_vfx = Some(
+                ambient
+                    .with_weather_preset(preset)
+                    .with_biome_palette(palette),
+            );
+        }
+        let Some(audio) = self.audio.as_mut() else {
+            self.last_music_map = Some(clean.to_string());
+            return (false, false);
+        };
+        if is_front_end_menu_map(clean) {
+            audio.engine_mut().stop_map_audio();
+            self.last_music_map = Some(clean.to_string());
+            return (false, false);
+        }
+        let started = audio.engine_mut().switch_map_music(clean, 0.35, 0.45);
+        self.last_music_map = Some(clean.to_string());
+        self.report.borrow_mut().audio = Some(audio.stats());
+        started
+    }
+
+    /// Builds the live [`crate::hud_movie::VehicleHudState`] when seated in a vehicle, preferring
+    /// rich bridged state (turret heat, seat role) and falling back to `driving_vehicle_hud`
+    /// (`UNVERIFIED`).
+    pub fn build_live_vehicle_hud_state(&self) -> Option<crate::hud_movie::VehicleHudState> {
+        resolve_live_vehicle_hud_state(
+            self.bridged_vehicle_hud.as_ref(),
+            self.driving_vehicle_hud.as_ref(),
+        )
+    }
+
+    /// Builds the live [`crate::hud_movie::Bl2HudState`] from the most recent snapshot including
+    /// [`crate::hud_movie::Bl2HudState::with_vehicle`] when driving an Outrunner (`UNVERIFIED`).
+    pub fn build_live_bl2_hud_state(&self) -> crate::hud_movie::Bl2HudState {
+        let mut st = build_bl2_hud_state_from_snapshot(
+            self.hud.as_ref(),
+            self.loadout_hud.as_ref(),
+            self.mission_tracker.as_ref(),
+            self.down_phase,
+            self.ffyl_remaining_ratio,
+            self.second_wind_active,
+            self.status_toast.as_deref(),
+            self.injured_tip.as_deref(),
+            self.interact_prompt.as_deref(),
+        )
+        .with_vehicle(self.build_live_vehicle_hud_state());
+        if let Some((cur, max)) = self.grenade_counts {
+            st.grenades = cur.min(max);
+            st.grenades_max = max;
+        }
+        st.level_up_count = self.level_up_count;
+        st.hud_booted = self.hud_booted;
+        st
+    }
+
+    /// Read-only access to the drawer's manufacturer-tuned [`crate::viewmodel::FiringGlowImpulse`].
+    pub fn firing_glow_impulse(&self) -> &crate::viewmodel::FiringGlowImpulse {
+        &self.firing_glow_impulse
+    }
+
+    /// Active Big Bertha cannon shell visuals drained on the most recent snapshot (`UNVERIFIED`).
+    pub fn pending_cannon_shells(&self) -> &[crate::projectiles::CannonShellVisualSample] {
+        &self.pending_cannon_shells
+    }
+
+    /// Active incoming boss/MIRV grenade fuse warning indicators drained on the most recent snapshot (`UNVERIFIED`).
+    pub fn pending_grenade_warnings(&self) -> &[crate::projectiles::GrenadeWarningIndicator] {
+        &self.pending_grenade_warnings
+    }
+
+    /// Most recent live [`crate::hud_movie::ActionSkillHudCue`] synced on this drawer (`UNVERIFIED`).
+    pub fn last_action_skill_hud_cue(&self) -> Option<&crate::hud_movie::ActionSkillHudCue> {
+        self.last_action_skill_hud_cue.as_ref()
+    }
+
+    /// Most recent live [`crate::missions_movie::MissionTurnInBanner`] synced on this drawer (`UNVERIFIED`).
+    pub fn last_mission_turn_in_banner(&self) -> Option<&crate::missions_movie::MissionTurnInBanner> {
+        self.last_mission_turn_in_banner.as_ref()
+    }
+
+    /// Most recent live [`crate::vendor_movie::VendorAmmoRefillCue`] synced on this drawer (`UNVERIFIED`).
+    pub fn last_vendor_ammo_refill_cue(&self) -> Option<&crate::vendor_movie::VendorAmmoRefillCue> {
+        self.last_vendor_ammo_refill_cue.as_ref()
+    }
+
+    /// Most recent formatted unspent skill points badge synced on this drawer (`UNVERIFIED`).
+    pub fn last_unspent_points_badge(&self) -> Option<&str> {
+        self.last_unspent_points_badge.as_deref()
+    }
+
     /// Read-only access to the active [`StoryActorLayer`].
     pub fn story_actors(&self) -> &crate::story_actors::StoryActorLayer {
         &self.story_actors
@@ -5582,7 +5718,11 @@ impl PlayDrawer {
                     self.status_toast.as_deref(),
                     self.injured_tip.as_deref(),
                     self.interact_prompt.as_deref(),
-                );
+                )
+                .with_vehicle(resolve_live_vehicle_hud_state(
+                    self.bridged_vehicle_hud.as_ref(),
+                    self.driving_vehicle_hud.as_ref(),
+                ));
                 if let Some((cur, max)) = self.grenade_counts {
                     st.grenades = cur.min(max);
                     st.grenades_max = max;
@@ -8931,6 +9071,92 @@ impl Drawer for PlayDrawer {
                     .interrupt_phaselock_timeline_for_kill(next_target);
             }
         }
+        // Sync manufacturer-calibrated `FiringGlowImpulse::for_manufacturer` on weapon switch / shot / tick
+        // (`UNVERIFIED` host gun-feel presentation).
+        if snapshot.active_weapon_manufacturer != self.last_glow_manufacturer {
+            self.last_glow_manufacturer = snapshot.active_weapon_manufacturer.clone();
+            let base_glow = self
+                .weapons
+                .as_ref()
+                .map_or(1.0, |w| w.glow_impulse().base_glow_scale);
+            let next_glow = crate::viewmodel::FiringGlowImpulse::for_manufacturer(
+                snapshot.active_weapon_manufacturer.as_deref(),
+                base_glow,
+            );
+            self.firing_glow_impulse = next_glow;
+            if let Some(weapons) = self.weapons.as_mut() {
+                *weapons.glow_impulse_mut() = next_glow;
+            }
+        }
+        if snapshot.shot.is_some_and(|s| s.this_frame) {
+            self.firing_glow_impulse.on_shot();
+            if let Some(weapons) = self.weapons.as_mut() {
+                weapons.on_weapon_fired();
+            }
+        }
+        if clamped_vfx_dt > 0.0 {
+            let _ = self.firing_glow_impulse.tick(clamped_vfx_dt);
+            if let Some(weapons) = self.weapons.as_mut() {
+                let _ = weapons.tick_glow_impulse(clamped_vfx_dt);
+            }
+        }
+        // Drain Wave 2 live bridge state (Big Bertha cannon shells, Bewm MIRV grenade warnings,
+        // rich VehicleHudState, ActionSkillHudCue, MissionTurnInBanner, VendorAmmoRefillCue,
+        // unspent skill points badge, and clean map-audio switches; **UNVERIFIED**).
+        if let Some(w2) = self.action_bridge.as_ref().and_then(take_wave2_bridge_state) {
+            self.pending_cannon_shells = w2.cannon_shells;
+            self.pending_grenade_warnings = w2.grenade_warnings;
+            self.bridged_vehicle_hud = w2.vehicle_hud;
+            self.last_action_skill_hud_cue = w2.action_skill_cue;
+            self.last_mission_turn_in_banner = w2.mission_turn_in_banner;
+            self.last_vendor_ammo_refill_cue = w2.vendor_ammo_refill_cue;
+            self.last_unspent_points_badge = w2.unspent_points_badge;
+            if let Some(next_map) = w2.switch_map_audio {
+                let _ = self.switch_map_audio(&next_map);
+            } else if w2.stop_map_audio {
+                self.stop_map_audio();
+            }
+        } else {
+            self.pending_cannon_shells.clear();
+            self.pending_grenade_warnings.clear();
+            self.bridged_vehicle_hud = None;
+            let class_icon = snapshot
+                .hud_skill_class
+                .as_ref()
+                .map_or(crate::hud_movie::HudVaultHunterIcon::Siren, |o| o.class_icon);
+            let level = snapshot
+                .hud
+                .as_ref()
+                .and_then(|h| h.exp_level)
+                .filter(|&l| l > 0)
+                .map_or(1, |l| l as u32);
+            let active_rem = snapshot
+                .hud_skill_class
+                .as_ref()
+                .and_then(|o| o.action_skill_active_frac);
+            let cd_rem = snapshot
+                .hud
+                .as_ref()
+                .and_then(|h| h.phaselock.as_ref())
+                .map_or(0.0, |p| match (p.cooldown_remaining, p.cooldown_max) {
+                    (Some(rem), Some(max)) if rem.is_finite() && max.is_finite() && max > 0.0 => {
+                        (rem / max).clamp(0.0, 1.0)
+                    }
+                    _ => 0.0,
+                });
+            self.last_action_skill_hud_cue = Some(crate::hud_movie::action_skill_hud_cue(
+                class_icon,
+                level,
+                cd_rem,
+                active_rem,
+            ));
+        }
+        if self.last_unspent_points_badge.is_none()
+            && let Some(ui) = self.ui.as_ref()
+        {
+            let pts = ui.skill_tree().available_points();
+            self.last_unspent_points_badge = crate::skills_movie::format_unspent_points_badge(pts);
+        }
         for u in &snapshot.loot_container_updates {
             if u.lid_open_fraction > 0.01 && self.opened_container_vfx_ids.insert(u.id) && !had_bridged_loot_open {
                 let rarity_rgb = match u.kind {
@@ -9915,7 +10141,11 @@ impl Drawer for PlayDrawer {
                         self.status_toast.as_deref(),
                         self.injured_tip.as_deref(),
                         self.interact_prompt.as_deref(),
-                    );
+                    )
+                    .with_vehicle(resolve_live_vehicle_hud_state(
+                    self.bridged_vehicle_hud.as_ref(),
+                    self.driving_vehicle_hud.as_ref(),
+                ));
                     if let Some((cur, max)) = self.grenade_counts {
                         st.grenades = cur.min(max);
                         st.grenades_max = max;
@@ -10669,6 +10899,25 @@ pub(super) fn render_vehicle_proxy(
 }
 
 /// Formats a compact Catch-A-Ride driving HUD indicator line (`UNVERIFIED` host stand-in).
+pub(super) fn resolve_live_vehicle_hud_state(
+    bridged: Option<&crate::hud_movie::VehicleHudState>,
+    snap: Option<&crate::sim::DrivingVehicleHudSnapshot>,
+) -> Option<crate::hud_movie::VehicleHudState> {
+    if let Some(veh) = bridged {
+        return Some(veh.clone());
+    }
+    let snap = snap?;
+    let mut hud = crate::hud_movie::VehicleHudState::new_outrunner(
+        snap.health,
+        snap.max_health,
+        snap.boost_fuel,
+        snap.boost_active,
+        crate::hud_movie::VehicleSeatKind::Driver,
+    );
+    hud.vehicle_name = snap.chassis_label.to_ascii_uppercase();
+    Some(hud)
+}
+
 pub(super) fn format_driving_vehicle_hud(hud: &crate::sim::DrivingVehicleHudSnapshot) -> String {
     let spd = if hud.speed_uu.is_finite() {
         hud.speed_uu.max(0.0).round() as i32
