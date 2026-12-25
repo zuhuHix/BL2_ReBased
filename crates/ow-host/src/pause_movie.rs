@@ -2628,12 +2628,21 @@ impl OptionsMenuState {
         }
     }
 
+    /// Resets transient navigation focus back to `Gameplay` row `0` and sanitizes all slider values
+    /// without discarding persisted preferences (`UNVERIFIED` host reset helper).
+    pub fn reset_navigation(&mut self) {
+        self.category = OptionsCategory::Gameplay;
+        self.selected = 0;
+        self.options = self.options.sanitized();
+    }
+
     /// Handles a mouse click on `row` with normalized horizontal click position `local_x_ratio`
     /// in `[0.0, 1.0]` inside the row's hit rect.
     ///
-    /// On slider rows and the category tab row, clicking the left third (`local_x_ratio < 0.35`)
-    /// steps backward (`-1`), while clicking center/right (`>= 0.35`) steps forward (`+1`).
-    /// Toggles flip immediately; read-only keybinds focus without mutating options.
+    /// On slider rows, the category tab row, and the `FpsCap` preset cycler, clicking the left
+    /// third (`local_x_ratio < 0.35`) steps backward (`-1`), while clicking center/right (`>= 0.35`)
+    /// steps forward (`+1`). Toggles flip immediately; read-only keybinds focus without mutating
+    /// options.
     pub fn click_row(&mut self, row: usize, local_x_ratio: f32) -> Option<OptionsMenuAction> {
         self.hover_row(row)?;
         let target = self.selected_row();
@@ -2642,7 +2651,7 @@ impl OptionsMenuState {
         } else {
             0.5
         };
-        if matches!(target, OptionsRow::CategoryTab) || target.is_slider() {
+        if matches!(target, OptionsRow::CategoryTab | OptionsRow::FpsCap) || target.is_slider() {
             let delta = if x_ratio < 0.35 { -1 } else { 1 };
             self.adjust_row(target, delta)
         } else {
@@ -2812,18 +2821,28 @@ impl PauseMovieState {
         self.pause.open
     }
 
-    /// Opens the Pause Menu at its top-level `Root` page with `RESUME` focused.
+    /// Opens the Pause Menu at its top-level `Root` page with `RESUME` focused and all modal
+    /// sub-panels cleanly reset (`UNVERIFIED` host lifecycle helper).
     pub fn open_pause(&mut self) {
         self.pause.open = true;
         self.pause.selected = 0;
+        self.pause.status_note = None;
         self.page = PauseMoviePage::Root;
+        self.options_menu.reset_navigation();
+        self.pause.fast_warp_respawn = self.options_menu.options.fast_warp_respawn;
         self.quit_confirm = PauseSaveQuitConfirm::closed();
     }
 
-    /// Closes the Pause Menu and resets active sub-pages cleanly.
+    /// Closes the Pause Menu and cleanly resets modal sub-panels (`Options` category/focus,
+    /// `QuitConfirm`, and transient status note) while preserving persistent user options
+    /// (`UNVERIFIED` host lifecycle helper).
     pub fn close_pause(&mut self) {
         self.pause.open = false;
+        self.pause.selected = 0;
+        self.pause.status_note = None;
         self.page = PauseMoviePage::Root;
+        self.options_menu.reset_navigation();
+        self.pause.fast_warp_respawn = self.options_menu.options.fast_warp_respawn;
         self.quit_confirm = PauseSaveQuitConfirm::closed();
     }
 
@@ -2836,9 +2855,19 @@ impl PauseMovieState {
         self.pause.map_label = map_label.into();
         self.pause.status_note = None;
         self.page = PauseMoviePage::Root;
-        self.options_menu.category = OptionsCategory::Gameplay;
-        self.options_menu.selected = 0;
+        self.options_menu.reset_navigation();
+        self.pause.fast_warp_respawn = self.options_menu.options.fast_warp_respawn;
         self.quit_confirm = PauseSaveQuitConfirm::closed();
+    }
+
+    /// Sanitizes every slider/toggle inside [`Self::options_menu`] (guarding `NaN`, `±Inf`, and
+    /// out-of-range values) and synchronizes `pause.fast_warp_respawn`, returning the sanitized
+    /// [`HostUserOptions`] (`UNVERIFIED` host validation helper).
+    pub fn validate_options(&mut self) -> HostUserOptions {
+        let sanitized = self.options_menu.options.sanitized();
+        self.options_menu.options = sanitized;
+        self.pause.fast_warp_respawn = sanitized.fast_warp_respawn;
+        sanitized
     }
 
     /// Opens the interactive Options submenu directly (ensuring `pause.open = true`).
@@ -3930,6 +3959,19 @@ impl FrontEndMenuState {
     /// Front-End character podium (`UNVERIFIED` host stand-in).
     pub const fn podium_preview(&self) -> FrontEndPodiumPreview {
         self.active_preview_class().podium_preview()
+    }
+
+    /// Resets transient Front-End menu navigation, sub-page, selection, and hints cleanly when
+    /// returning to the Main Menu from gameplay or cancelling Character Select so starting a fresh
+    /// New Game carries zero stale menu state (`UNVERIFIED` host re-entry helper).
+    pub fn reset_for_main_menu(&mut self, has_saved_session: bool) {
+        self.open = true;
+        self.page = FrontEndPage::Main;
+        self.has_saved_session = has_saved_session;
+        self.selected_index = if has_saved_session { 0 } else { 1 };
+        self.selected_class = VaultHunterClass::Siren;
+        self.new_game_select = false;
+        self.status_hint = None;
     }
 
     /// Navigates back from a sub-page to [`FrontEndPage::Main`],
@@ -7352,14 +7394,27 @@ impl Bl2OptionsMovieDriver {
         norm_y: f32,
         options_menu: &mut OptionsMenuState,
     ) -> Option<usize> {
-        if !norm_x.is_finite() || !norm_y.is_finite() {
+        if !norm_x.is_finite()
+            || !norm_y.is_finite()
+            || !(0.0..=1.0).contains(&norm_x)
+            || !(0.0..=1.0).contains(&norm_y)
+        {
             return None;
         }
         let sx = norm_x * (PAUSE_STAGE_WIDTH as f32);
         let sy = norm_y * (PAUSE_STAGE_HEIGHT as f32);
-        let count = options_menu.row_count().min(self.entry_hit_rects.len());
-        for (idx, rect) in self.entry_hit_rects.iter().take(count).enumerate() {
-            if point_in_rect(sx, sy, *rect) {
+        let row_count = options_menu.row_count();
+        if self.entry_hit_rects.len() == row_count {
+            for (idx, rect) in self.entry_hit_rects.iter().enumerate() {
+                if point_in_rect(sx, sy, *rect) {
+                    return options_menu.hover_row(idx);
+                }
+            }
+            return None;
+        }
+        for idx in 0..row_count {
+            let rect = fallback_row_rect(idx, row_count);
+            if point_in_rect(sx, sy, rect) {
                 return options_menu.hover_row(idx);
             }
         }
@@ -7372,14 +7427,29 @@ impl Bl2OptionsMovieDriver {
         norm_y: f32,
         options_menu: &mut OptionsMenuState,
     ) -> Option<OptionsMenuAction> {
-        if !norm_x.is_finite() || !norm_y.is_finite() {
+        if !norm_x.is_finite()
+            || !norm_y.is_finite()
+            || !(0.0..=1.0).contains(&norm_x)
+            || !(0.0..=1.0).contains(&norm_y)
+        {
             return None;
         }
         let sx = norm_x * (PAUSE_STAGE_WIDTH as f32);
         let sy = norm_y * (PAUSE_STAGE_HEIGHT as f32);
-        let count = options_menu.row_count().min(self.entry_hit_rects.len());
-        for (idx, rect) in self.entry_hit_rects.iter().take(count).enumerate() {
-            if point_in_rect(sx, sy, *rect) {
+        let row_count = options_menu.row_count();
+        if self.entry_hit_rects.len() == row_count {
+            for (idx, rect) in self.entry_hit_rects.iter().enumerate() {
+                if point_in_rect(sx, sy, *rect) {
+                    let w = (rect[2] - rect[0]).max(1.0);
+                    let ratio = ((sx - rect[0]) / w).clamp(0.0, 1.0);
+                    return options_menu.click_row(idx, ratio);
+                }
+            }
+            return None;
+        }
+        for idx in 0..row_count {
+            let rect = fallback_row_rect(idx, row_count);
+            if point_in_rect(sx, sy, rect) {
                 let w = (rect[2] - rect[0]).max(1.0);
                 let ratio = ((sx - rect[0]) / w).clamp(0.0, 1.0);
                 return options_menu.click_row(idx, ratio);

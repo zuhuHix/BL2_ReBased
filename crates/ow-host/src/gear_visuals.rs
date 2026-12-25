@@ -609,6 +609,14 @@ pub fn native_skeletal_to_assembled(native: &NativeSkeletalMesh) -> Result<Assem
     if parts.is_empty() {
         return Err("plain SkeletalMesh has no non-empty triangle sections".into());
     }
+    let all_verts_finite = native
+        .mesh
+        .vertices
+        .iter()
+        .all(|v| v.position.iter().all(|c| c.is_finite()));
+    if !all_verts_finite {
+        return Err("plain SkeletalMesh contains non-finite vertex coordinates".into());
+    }
     let part_bounds = if native.bounds_origin.iter().all(|c| c.is_finite())
         && native.bounds_extent.iter().all(|c| c.is_finite() && *c >= 0.0)
     {
@@ -750,6 +758,11 @@ fn static_mesh_lod_to_native_skeletal(lod: &MeshLod) -> Result<NativeSkeletalMes
         (0.5 * (mx[1] - mn[1])).max(0.0) as f32,
         (0.5 * (mx[2] - mn[2])).max(0.0) as f32,
     ];
+    if !bounds_origin.iter().all(|c| c.is_finite())
+        || !bounds_extent.iter().all(|c| c.is_finite() && *c >= 0.0)
+    {
+        return Err("StaticMesh LOD 0 computed non-finite bounding box".into());
+    }
     let mesh = SkeletalMesh::new(
         bones,
         vertices,
@@ -938,23 +951,62 @@ fn assemble_gestalt_gear_mesh(
     let base = base_cache
         .get(&cache_key)
         .ok_or_else(|| format!("cached Gestalt base mesh {base_mesh_key} missing"))?;
-    let frags: Vec<&str> = spec.gestalt_fragments.iter().map(String::as_str).collect();
+    let frags: Vec<&str> = spec
+        .gestalt_fragments
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("None"))
+        .collect();
+    if frags.is_empty() {
+        return Err(format!("Gestalt gear {def_path} has no valid gestalt_fragments"));
+    }
     match filter_gestalt_mesh(base, &def, &frags) {
         Ok(assembled) => Ok(assembled),
         Err(first_err) => {
-            // If a vendor/generated manufacturer fragment wasn't present in Startup.upk, fall back cleanly
-            // to the first available body/type fragment in `def.parts` rather than failing the whole thumbnail!
-            let fallback_frags: Vec<&str> = def
-                .parts
-                .first()
-                .map(|p| vec![p.fragment_name.as_str()])
-                .unwrap_or_default();
-            if fallback_frags.is_empty() {
-                Err(format!("filtering Gestalt gear {def_path}: {first_err}"))
-            } else {
-                filter_gestalt_mesh(base, &def, &fallback_frags)
-                    .map_err(|e| format!("filtering Gestalt gear {def_path}: {first_err} (fallback: {e})"))
+            // 1. Keep any requested fragments that actually exist in `def.parts` with non-zero
+            //    triangles so a single missing accessory/manufacturer part never drops valid body parts.
+            let matched_frags: Vec<&str> = frags
+                .iter()
+                .copied()
+                .filter(|req| {
+                    def.parts.iter().any(|p| {
+                        p.num_primitives > 0 && p.fragment_name.eq_ignore_ascii_case(req)
+                    })
+                })
+                .collect();
+            if !matched_frags.is_empty()
+                && let Ok(assembled) = filter_gestalt_mesh(base, &def, &matched_frags)
+            {
+                return Ok(assembled);
             }
+
+            // 2. If none of the requested fragments matched (e.g. vendor/DLC manufacturer tag absent
+            //    from Startup.upk), fall back cleanly to the first non-empty body/core part in `def.parts`.
+            let mut candidates: Vec<&str> = def
+                .parts
+                .iter()
+                .filter(|p| {
+                    p.num_primitives > 0 && p.fragment_name.to_ascii_lowercase().contains("body")
+                })
+                .map(|p| p.fragment_name.as_str())
+                .collect();
+            for p in &def.parts {
+                if p.num_primitives > 0
+                    && !candidates
+                        .iter()
+                        .any(|c| c.eq_ignore_ascii_case(&p.fragment_name))
+                {
+                    candidates.push(p.fragment_name.as_str());
+                }
+            }
+            for cand in candidates {
+                if let Ok(assembled) = filter_gestalt_mesh(base, &def, &[cand]) {
+                    return Ok(assembled);
+                }
+            }
+            Err(format!(
+                "filtering Gestalt gear {def_path}: {first_err} (no non-empty fallback part matched)"
+            ))
         }
     }
 }
@@ -3899,9 +3951,9 @@ pub fn roll_starter_gear_loadout(
 
     let mut dummy_id = 0u64;
     let starter_defaults = starter_siren_gear(lvl, &mut dummy_id);
-    let mut equipped_vec: Vec<GearItem> = Vec::with_capacity(4);
-    for (idx, kind) in GearSlotKind::ALL.into_iter().enumerate() {
-        let item = match roll_one_of_kind(kind, idx, None) {
+    let equipped: [GearItem; 4] = std::array::from_fn(|idx| {
+        let kind = GearSlotKind::ALL[idx];
+        match roll_one_of_kind(kind, idx, None) {
             Some(rolled) => rolled,
             None => {
                 notes.push(format!(
@@ -3912,12 +3964,11 @@ pub fn roll_starter_gear_loadout(
                 fb.id = 0;
                 fb
             }
-        };
-        equipped_vec.push(item);
-    }
+        }
+    });
 
-    let equipped_shield_bal = equipped_vec[GearSlotKind::Shield.index()].balance_path.clone();
-    let equipped_grenade_bal = equipped_vec[GearSlotKind::GrenadeMod.index()].balance_path.clone();
+    let equipped_shield_bal = equipped[GearSlotKind::Shield.index()].balance_path.clone();
+    let equipped_grenade_bal = equipped[GearSlotKind::GrenadeMod.index()].balance_path.clone();
 
     let spare_shield = match roll_one_of_kind(GearSlotKind::Shield, 4, equipped_shield_bal.as_deref()) {
         Some(rolled) => rolled,
@@ -3938,9 +3989,6 @@ pub fn roll_starter_gear_loadout(
         }
     };
 
-    let equipped: [GearItem; 4] = equipped_vec
-        .try_into()
-        .expect("GearSlotKind::ALL always yields 4 equipped gear items");
     (
         RolledStarterGear::new(equipped, vec![spare_shield, spare_grenade]),
         notes,
@@ -5138,6 +5186,51 @@ mod tests {
     use crate::loadout::rarity_color_for_band;
     use crate::scene::SceneAssets;
 
+    fn discover_test_bl2_install() -> crate::Install {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        for key in [
+            "OW_COOKED_DIR",
+            "BL2_COOKED",
+            "OW_BL2_ROOT",
+            "OPENWILLOW_BL2",
+            "BL2_ROOT",
+            "BL2_GAME_DIR",
+            "OW_GAME_DIR",
+        ] {
+            if let Some(val) = std::env::var_os(key)
+                && !val.is_empty()
+            {
+                let p = PathBuf::from(val);
+                candidates.push(p.clone());
+                if let Some(root) = p.parent().and_then(|q| q.parent()) {
+                    candidates.push(root.to_path_buf());
+                }
+            }
+        }
+        candidates.push(PathBuf::from(
+            "/mnt/games/SteamLibrary/steamapps/common/Borderlands 2",
+        ));
+        if let Some(home) = std::env::var_os("HOME") {
+            let h = PathBuf::from(home);
+            candidates.push(h.join(".steam/steam/steamapps/common/Borderlands 2"));
+            candidates.push(h.join(".local/share/Steam/steamapps/common/Borderlands 2"));
+        }
+        candidates.push(PathBuf::from(
+            r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2",
+        ));
+        candidates.push(PathBuf::from(
+            r"D:\SteamLibrary\steamapps\common\Borderlands 2",
+        ));
+        for candidate in &candidates {
+            if let Ok(install) = crate::find_install(candidate) {
+                return install;
+            }
+        }
+        panic!(
+            "BL2 install not found; set OW_BL2_ROOT or OW_COOKED_DIR (checked: {candidates:?})"
+        );
+    }
+
     #[test]
     fn starter_and_default_gear_visual_specs_cover_all_slots_deterministically() {
         let specs = [
@@ -5545,13 +5638,7 @@ mod tests {
     #[test]
     #[ignore = "requires local Borderlands 2 installation"]
     fn real_install_assembles_all_10_pickup_static_meshes_from_startup_upk() {
-        let root = std::env::var_os("OW_BL2_ROOT")
-            .or_else(|| std::env::var_os("OPENWILLOW_BL2"))
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2")
-            });
-        let install = crate::find_install(&root).expect("find BL2 install");
+        let install = discover_test_bl2_install();
         let mut defs = DefStore::open(
             install.cooked.clone(),
             IdentityPolicy::FirstInScanOrder,
@@ -5749,13 +5836,7 @@ mod tests {
     #[test]
     #[ignore = "requires local Borderlands 2 installation"]
     fn real_install_assembles_all_6_starter_gear_visuals_from_startup_upk() {
-        let root = std::env::var_os("OW_BL2_ROOT")
-            .or_else(|| std::env::var_os("OPENWILLOW_BL2"))
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2")
-            });
-        let install = crate::find_install(&root).expect("find BL2 install");
+        let install = discover_test_bl2_install();
         let mut defs = DefStore::open(
             install.cooked.clone(),
             IdentityPolicy::FirstInScanOrder,
@@ -6404,13 +6485,7 @@ mod tests {
     #[test]
     #[ignore = "reads installed Borderlands 2 packages"]
     fn real_install_rolls_and_assembles_nonweapon_gear_census() {
-        let root = std::env::var_os("OW_BL2_ROOT")
-            .or_else(|| std::env::var_os("OPENWILLOW_BL2"))
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2")
-            });
-        let install = crate::find_install(&root).expect("find BL2 install");
+        let install = discover_test_bl2_install();
 
         // 1. Catalog counts: Startup.upk fast path and full BaseAndDlc scan.
         let startup_catalog = list_gear_balances(&install.cooked, GearRegistryScope::BaseStartupOnly)

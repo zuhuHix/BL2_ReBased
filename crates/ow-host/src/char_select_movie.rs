@@ -135,14 +135,27 @@ pub const fn should_run_char_select_stage(
     is_new_game_opening && !skip_intro && !scripted && !headless
 }
 
+/// Native `UI_CharacterSelectRedux` stage width (`1280x720`).
+pub const CHAR_SELECT_STAGE_WIDTH: f32 = 1280.0;
+/// Native `UI_CharacterSelectRedux` stage height (`1280x720`).
+pub const CHAR_SELECT_STAGE_HEIGHT: f32 = 720.0;
+
 /// Computes the exact `UiScaleMode::ShowAll` aspect-preserving rectangle `(x, y, w, h)` in
 /// viewport pixels for a `stage` canvas (`1280×720`) inside `viewport` (matching Ruffle's
 /// `ShowAll` letterbox/pillarbox placement on ultrawide 21:9, 16:10, and 4:3 displays).
 pub fn show_all_stage_rect(viewport: (u32, u32), stage: (f32, f32)) -> (f32, f32, f32, f32) {
     let vp_w = (viewport.0.max(1)) as f32;
     let vp_h = (viewport.1.max(1)) as f32;
-    let stage_w = stage.0.max(1.0);
-    let stage_h = stage.1.max(1.0);
+    let stage_w = if stage.0.is_finite() && stage.0 > 0.0 {
+        stage.0.max(1.0)
+    } else {
+        CHAR_SELECT_STAGE_WIDTH
+    };
+    let stage_h = if stage.1.is_finite() && stage.1 > 0.0 {
+        stage.1.max(1.0)
+    } else {
+        CHAR_SELECT_STAGE_HEIGHT
+    };
     let vp_aspect = vp_w / vp_h;
     let stage_aspect = stage_w / stage_h;
     if vp_aspect > stage_aspect {
@@ -156,6 +169,171 @@ pub fn show_all_stage_rect(viewport: (u32, u32), stage: (f32, f32)) -> (f32, f32
         let rect_y = (vp_h - rect_h) * 0.5;
         (0.0, rect_y, rect_w, rect_h)
     }
+}
+
+/// Interactive hit target on the `1280x720` `UI_CharacterSelectRedux` stage (`UNVERIFIED` clean-room
+/// host hit-box layout matching the left portrait grid / customization menu and right 3D showcase).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CharSelectHitTarget {
+    /// Vault Hunter portrait card `0..characters.len()` during [`CharacterSelectUiState::ChooseCharacter`].
+    PortraitCard(usize),
+    /// One of the 4 customization rows (`Head`, `Skin`, `Name`, `Confirm`) during
+    /// [`CharacterSelectUiState::CustomizeCharacter`].
+    CustomizeEntry(CustomizeMenuEntry),
+    /// One selectable Head or Skin row during [`CharacterSelectUiState::ChooseCustomization`].
+    CustomizationOptionRow(usize),
+    /// Right-hand 3D Vault Hunter showcase region (`PlayerStandIn_0`) supporting turntable drag.
+    TurntableViewport,
+}
+
+/// Converts physical viewport pointer coordinates `cursor_px` into `1280x720` `UI_CharacterSelectRedux`
+/// stage coordinates by inverting [`show_all_stage_rect`], giving pixel-crisp identical hitboxes at
+/// `720p`, `1080p`, `1440p`, `4K`, ultrawide 21:9, and 4:3.
+///
+/// Returns `None` on zero viewport, non-finite coordinates, or points outside the letterboxed/pillarboxed
+/// 16:9 stage rectangle.
+pub fn normalize_char_select_pointer(
+    cursor_px: (f64, f64),
+    viewport: (u32, u32),
+) -> Option<(f32, f32)> {
+    if viewport.0 == 0 || viewport.1 == 0 || !cursor_px.0.is_finite() || !cursor_px.1.is_finite() {
+        return None;
+    }
+    let (rx, ry, rw, rh) =
+        show_all_stage_rect(viewport, (CHAR_SELECT_STAGE_WIDTH, CHAR_SELECT_STAGE_HEIGHT));
+    if !rw.is_finite() || !rh.is_finite() || rw <= 0.0 || rh <= 0.0 {
+        return None;
+    }
+    let lx = cursor_px.0 - f64::from(rx);
+    let ly = cursor_px.1 - f64::from(ry);
+    if lx < 0.0 || ly < 0.0 || lx > f64::from(rw) || ly > f64::from(rh) {
+        return None;
+    }
+    let sx = ((lx / f64::from(rw)) * f64::from(CHAR_SELECT_STAGE_WIDTH)) as f32;
+    let sy = ((ly / f64::from(rh)) * f64::from(CHAR_SELECT_STAGE_HEIGHT)) as f32;
+    if sx.is_finite() && sy.is_finite() {
+        Some((
+            sx.clamp(0.0, CHAR_SELECT_STAGE_WIDTH),
+            sy.clamp(0.0, CHAR_SELECT_STAGE_HEIGHT),
+        ))
+    } else {
+        None
+    }
+}
+
+/// Returns the non-overlapping `1280x720` stage hitbox `[x0, y0, x1, y1]` for character portrait
+/// tile `index` in a 2-column grid of `total_count` (4 or 6) Vault Hunters (`UNVERIFIED` host
+/// hitbox layout calibrated to clear the right-hand 3D `PlayerStandIn_0` showcase).
+pub fn char_select_portrait_rect(index: usize, total_count: usize) -> Option<[f32; 4]> {
+    if index >= total_count || total_count == 0 {
+        return None;
+    }
+    let col = (index % 2) as f32;
+    let row = (index / 2) as f32;
+    let rows = total_count.div_ceil(2);
+    let card_w = 200.0_f32;
+    let gap_x = 18.0_f32;
+    let start_x = 76.0_f32;
+    let (start_y, card_h, gap_y) = if rows <= 2 {
+        (160.0_f32, 168.0_f32, 20.0_f32)
+    } else {
+        (124.0_f32, 132.0_f32, 16.0_f32)
+    };
+    let x0 = start_x + col * (card_w + gap_x);
+    let y0 = start_y + row * (card_h + gap_y);
+    Some([x0, y0, x0 + card_w, y0 + card_h])
+}
+
+/// Returns the non-overlapping `1280x720` stage hitbox `[x0, y0, x1, y1]` for one of the 4
+/// customization rows (`Head`, `Skin`, `Name`, `Confirm`) (`UNVERIFIED` host hitbox layout).
+pub fn char_select_customize_rect(entry: CustomizeMenuEntry) -> [f32; 4] {
+    let idx = entry.index() as f32;
+    let x0 = 84.0_f32;
+    let x1 = 524.0_f32;
+    let y0 = 196.0_f32 + idx * 72.0_f32;
+    [x0, y0, x1, y0 + 56.0_f32]
+}
+
+/// Returns the non-overlapping `1280x720` stage hitbox `[x0, y0, x1, y1]` for one visible row
+/// (`0..10`) in the Head/Skin scrolling customization picker (`UNVERIFIED` host hitbox layout).
+pub fn char_select_option_row_rect(index: usize) -> Option<[f32; 4]> {
+    if index >= 10 {
+        return None;
+    }
+    let x0 = 84.0_f32;
+    let x1 = 524.0_f32;
+    let y0 = 152.0_f32 + (index as f32) * 46.0_f32;
+    Some([x0, y0, x1, y0 + 38.0_f32])
+}
+
+/// Right-hand 3D Vault Hunter turntable showcase hitbox in `1280x720` stage space (`UNVERIFIED`).
+pub const CHAR_SELECT_TURNTABLE_RECT: [f32; 4] = [560.0, 64.0, 1236.0, 660.0];
+
+fn stage_point_in_rect(x: f32, y: f32, r: [f32; 4]) -> bool {
+    x.is_finite()
+        && y.is_finite()
+        && r.iter().all(|c| c.is_finite())
+        && r[2] > r[0]
+        && r[3] > r[1]
+        && x >= r[0]
+        && x <= r[2]
+        && y >= r[1]
+        && y <= r[3]
+}
+
+/// Pure hit-testing of `1280x720` stage coordinates `(stage_x, stage_y)` against the current
+/// [`CharacterSelectState`] (`UNVERIFIED` host hit-testing).
+pub fn hit_test_char_select(
+    stage_x: f32,
+    stage_y: f32,
+    state: &CharacterSelectState,
+) -> Option<CharSelectHitTarget> {
+    if state.cancelled
+        || state.ui_state == CharacterSelectUiState::Confirmed
+        || !stage_x.is_finite()
+        || !stage_y.is_finite()
+    {
+        return None;
+    }
+    match state.ui_state {
+        CharacterSelectUiState::ChooseCharacter => {
+            let count = state.characters.len();
+            for idx in 0..count {
+                if let Some(rect) = char_select_portrait_rect(idx, count)
+                    && stage_point_in_rect(stage_x, stage_y, rect)
+                {
+                    return Some(CharSelectHitTarget::PortraitCard(idx));
+                }
+            }
+        }
+        CharacterSelectUiState::CustomizeCharacter => {
+            for entry in CustomizeMenuEntry::ALL {
+                if stage_point_in_rect(stage_x, stage_y, char_select_customize_rect(entry)) {
+                    return Some(CharSelectHitTarget::CustomizeEntry(entry));
+                }
+            }
+        }
+        CharacterSelectUiState::ChooseCustomization(slot) => {
+            if let Some(entry) = state.current_entry() {
+                let len = match slot {
+                    CustomizationSlot::Head => entry.heads.len(),
+                    CustomizationSlot::Skin => entry.skins.len(),
+                };
+                for idx in 0..len.min(10) {
+                    if let Some(rect) = char_select_option_row_rect(idx)
+                        && stage_point_in_rect(stage_x, stage_y, rect)
+                    {
+                        return Some(CharSelectHitTarget::CustomizationOptionRow(idx));
+                    }
+                }
+            }
+        }
+        CharacterSelectUiState::Confirmed => return None,
+    }
+    if stage_point_in_rect(stage_x, stage_y, CHAR_SELECT_TURNTABLE_RECT) {
+        return Some(CharSelectHitTarget::TurntableViewport);
+    }
+    None
 }
 
 /// Normalized `[x0, y0, x1, y1]` (`0.0..=1.0`) version of [`show_all_stage_rect`] for shader UVs.
@@ -1538,6 +1716,7 @@ pub struct CharacterSelectState {
     pub turntable_yaw_offset_deg: f32,
     pub fade_to_white_duration_sec: f32,
     pub fade_to_white_elapsed_sec: f32,
+    pub hovered_target: Option<CharSelectHitTarget>,
     pub cancelled: bool,
     confirmed: Option<ConfirmedCharacterSelection>,
 }
@@ -1570,6 +1749,7 @@ impl CharacterSelectState {
             turntable_yaw_offset_deg: 0.0,
             fade_to_white_duration_sec: CHARACTER_SELECT_FADE_TO_WHITE_SEC,
             fade_to_white_elapsed_sec: 0.0,
+            hovered_target: None,
             cancelled: false,
             confirmed: None,
         }
@@ -1623,6 +1803,101 @@ impl CharacterSelectState {
             mk(VaultHunterClass::Assassin, "SynthZer0", "Assassin", "Synth Decoy", "Synth Precision"),
         ];
         Self::new(chars, CharacterSelectCaptions::default())
+    }
+
+    /// Builds a synthetic all-6 Vault Hunter state machine (`Commando`, `Siren` [Maya default],
+    /// `Gunzerker`, `Assassin`, `Mechromancer`, `Psycho`) for headless/unit tests (zero game prose).
+    pub fn synthetic_all_six() -> Self {
+        let mk = |class: VaultHunterClass, name: &str, title: &str, skill: &str, style: &str| {
+            CharacterSelectEntry {
+                class,
+                character_name: name.to_string(),
+                class_name: title.to_string(),
+                action_skill_description: skill.to_string(),
+                combat_style_description: style.to_string(),
+                portrait_swf_url: portrait_export_and_url(class).1.to_string(),
+                heads: vec![
+                    CustomizationOption {
+                        display_name: "Synth Head Default".to_string(),
+                        package_path: None,
+                        is_default: true,
+                    },
+                    CustomizationOption {
+                        display_name: "Synth Head Variant B".to_string(),
+                        package_path: None,
+                        is_default: false,
+                    },
+                    CustomizationOption {
+                        display_name: "Synth Head Variant C".to_string(),
+                        package_path: None,
+                        is_default: false,
+                    },
+                ],
+                skins: vec![
+                    CustomizationOption {
+                        display_name: "Synth Skin Default".to_string(),
+                        package_path: None,
+                        is_default: true,
+                    },
+                    CustomizationOption {
+                        display_name: "Synth Skin Variant B".to_string(),
+                        package_path: None,
+                        is_default: false,
+                    },
+                ],
+            }
+        };
+        let chars = vec![
+            mk(VaultHunterClass::Commando, "SynthAxton", "Commando", "Synth Turret", "Synth Rifle"),
+            mk(VaultHunterClass::Siren, "SynthMaya", "Siren", "Synth Phaselock", "Synth Elemental"),
+            mk(VaultHunterClass::Gunzerker, "SynthSalvador", "Gunzerker", "Synth Dual", "Synth Heavy"),
+            mk(VaultHunterClass::Assassin, "SynthZer0", "Assassin", "Synth Decoy", "Synth Precision"),
+            mk(VaultHunterClass::Mechromancer, "SynthGaige", "Mechromancer", "Synth Companion", "Synth Anarchy"),
+            mk(VaultHunterClass::Psycho, "SynthKrieg", "Psycho", "Synth BuzzAxe", "Synth Melee"),
+        ];
+        Self::new(chars, CharacterSelectCaptions::default())
+    }
+
+    /// Resets every transient field back to a pristine `ChooseCharacter` state with Maya
+    /// (`VaultHunterClass::Siren`, or index `0` if absent) focused so returning to the Main Menu
+    /// and starting a fresh New Game leaves zero stale name, head/skin, turntable, cancel, or
+    /// confirmation state (`UNVERIFIED` host re-entry lifecycle helper).
+    pub fn reset_for_new_game(&mut self) {
+        let initial_idx = self
+            .characters
+            .iter()
+            .position(|c| c.class == VaultHunterClass::Siren)
+            .unwrap_or(0);
+        let default_name = self
+            .characters
+            .get(initial_idx)
+            .map(|c| clamp_character_name(&c.character_name))
+            .unwrap_or_else(|| "Vault Hunter".to_string());
+        self.ui_state = CharacterSelectUiState::ChooseCharacter;
+        self.selected_class_index = initial_idx;
+        self.customize_focus = CustomizeMenuEntry::Confirm;
+        self.head_index = 0;
+        self.skin_index = 0;
+        self.preview_head_index = 0;
+        self.preview_skin_index = 0;
+        self.player_name = default_name;
+        self.name_edited_by_user = false;
+        self.turntable_yaw_offset_deg = 0.0;
+        self.fade_to_white_duration_sec = CHARACTER_SELECT_FADE_TO_WHITE_SEC;
+        self.fade_to_white_elapsed_sec = 0.0;
+        self.hovered_target = None;
+        self.cancelled = false;
+        self.confirmed = None;
+    }
+
+    /// Directly selects `class` if present in [`Self::characters`]. Returns `true` when selection
+    /// changed.
+    pub fn select_class(&mut self, class: VaultHunterClass) -> bool {
+        if let Some(idx) = self.characters.iter().position(|c| c.class == class) {
+            self.select_class_index(idx)
+        } else {
+            false
+        }
     }
 
     pub fn current_entry(&self) -> Option<&CharacterSelectEntry> {
@@ -1683,7 +1958,10 @@ impl CharacterSelectState {
 
     /// Moves selection in the character grid by `delta` (wrapping cleanly).
     pub fn move_grid(&mut self, delta: i32) -> bool {
-        if self.characters.is_empty() || self.ui_state != CharacterSelectUiState::ChooseCharacter {
+        if self.cancelled
+            || self.characters.is_empty()
+            || self.ui_state != CharacterSelectUiState::ChooseCharacter
+        {
             return false;
         }
         let len = self.characters.len() as i32;
@@ -1694,7 +1972,10 @@ impl CharacterSelectState {
     /// Transitions `STATE_CHOOSE_CHARACTER` -> `STATE_CUSTOMIZE_CHARACTER`, focusing **Confirm**
     /// (`entry 3`) by default matching `CharacterSelectionReduxGFxMovie.UpdateCustomizations`.
     pub fn enter_customize(&mut self) -> bool {
-        if self.ui_state != CharacterSelectUiState::ChooseCharacter || self.characters.is_empty() {
+        if self.cancelled
+            || self.ui_state != CharacterSelectUiState::ChooseCharacter
+            || self.characters.is_empty()
+        {
             return false;
         }
         self.ui_state = CharacterSelectUiState::CustomizeCharacter;
@@ -1706,7 +1987,7 @@ impl CharacterSelectState {
 
     /// Moves focus among the 4 customization menu entries (`Head`, `Skin`, `Name`, `Confirm`).
     pub fn move_customize_focus(&mut self, delta: i32) -> bool {
-        if self.ui_state != CharacterSelectUiState::CustomizeCharacter {
+        if self.cancelled || self.ui_state != CharacterSelectUiState::CustomizeCharacter {
             return false;
         }
         let next = ((self.customize_focus.index() as i32 + delta).rem_euclid(4)) as usize;
@@ -1716,6 +1997,9 @@ impl CharacterSelectState {
 
     /// Cycles the active Head customization by `delta` (wrapping) and updates live preview.
     pub fn cycle_head(&mut self, delta: i32) -> bool {
+        if self.cancelled {
+            return false;
+        }
         let Some(entry) = self.current_entry() else {
             return false;
         };
@@ -1740,6 +2024,9 @@ impl CharacterSelectState {
 
     /// Cycles the active Skin customization by `delta` (wrapping) and updates live preview.
     pub fn cycle_skin(&mut self, delta: i32) -> bool {
+        if self.cancelled {
+            return false;
+        }
         let Some(entry) = self.current_entry() else {
             return false;
         };
@@ -1764,7 +2051,7 @@ impl CharacterSelectState {
 
     /// Opens the scrolling customization picker for `Head` or `Skin`.
     pub fn open_customization_list(&mut self, slot: CustomizationSlot) -> bool {
-        if self.ui_state != CharacterSelectUiState::CustomizeCharacter {
+        if self.cancelled || self.ui_state != CharacterSelectUiState::CustomizeCharacter {
             return false;
         }
         self.preview_head_index = self.head_index;
@@ -1776,6 +2063,9 @@ impl CharacterSelectState {
     /// Commits the currently highlighted Head/Skin inside `ChooseCustomization` and returns to
     /// `CustomizeCharacter`.
     pub fn commit_customization_list(&mut self) -> bool {
+        if self.cancelled {
+            return false;
+        }
         match self.ui_state {
             CharacterSelectUiState::ChooseCustomization(CustomizationSlot::Head) => {
                 self.head_index = self.preview_head_index;
@@ -1793,7 +2083,8 @@ impl CharacterSelectState {
 
     /// Appends a character to `player_name`, strictly enforcing [`MAX_CHARACTER_NAME_CHARS`] (15).
     pub fn push_name_char(&mut self, ch: char) -> bool {
-        if self.ui_state != CharacterSelectUiState::CustomizeCharacter
+        if self.cancelled
+            || self.ui_state != CharacterSelectUiState::CustomizeCharacter
             || ch.is_control()
             || self.player_name.chars().count() >= MAX_CHARACTER_NAME_CHARS
         {
@@ -1806,7 +2097,8 @@ impl CharacterSelectState {
 
     /// Deletes the last character from `player_name`.
     pub fn backspace_name(&mut self) -> bool {
-        if self.ui_state != CharacterSelectUiState::CustomizeCharacter
+        if self.cancelled
+            || self.ui_state != CharacterSelectUiState::CustomizeCharacter
             || self.player_name.is_empty()
         {
             return false;
@@ -1818,6 +2110,9 @@ impl CharacterSelectState {
 
     /// Replaces `player_name` with a sanitized string capped to [`MAX_CHARACTER_NAME_CHARS`] (15).
     pub fn set_player_name(&mut self, raw: &str) {
+        if self.cancelled || self.ui_state == CharacterSelectUiState::Confirmed {
+            return;
+        }
         self.player_name = clamp_character_name(raw);
         self.name_edited_by_user = true;
     }
@@ -1908,9 +2203,165 @@ impl CharacterSelectState {
 
     /// Rotates the foreground 3D Vault Hunter turntable by `delta_deg` degrees.
     pub fn rotate_turntable_deg(&mut self, delta_deg: f32) {
-        if delta_deg.is_finite() {
-            self.turntable_yaw_offset_deg =
-                (self.turntable_yaw_offset_deg + delta_deg).rem_euclid(360.0);
+        if !self.cancelled && delta_deg.is_finite() {
+            let base = if self.turntable_yaw_offset_deg.is_finite() {
+                self.turntable_yaw_offset_deg
+            } else {
+                0.0
+            };
+            self.turntable_yaw_offset_deg = (base + delta_deg).rem_euclid(360.0);
+        }
+    }
+
+    /// Updates hover focus from physical viewport coordinates `cursor_px` at `viewport` resolution
+    /// (`720p/1080p/1440p/4K`, ultrawide, or 4:3; `UNVERIFIED` host mouse hover).
+    ///
+    /// Returns `(hit_target, state_changed, standin_changed)`.
+    pub fn hover_at_viewport(
+        &mut self,
+        cursor_px: (f64, f64),
+        viewport: (u32, u32),
+    ) -> (Option<CharSelectHitTarget>, bool, bool) {
+        let Some((sx, sy)) = normalize_char_select_pointer(cursor_px, viewport) else {
+            self.hovered_target = None;
+            return (None, false, false);
+        };
+        let hit = hit_test_char_select(sx, sy, self);
+        self.hovered_target = hit;
+        let mut dirty = false;
+        let mut standin_dirty = false;
+        match hit {
+            Some(CharSelectHitTarget::PortraitCard(idx)) => {
+                if self.select_class_index(idx) {
+                    dirty = true;
+                    standin_dirty = true;
+                }
+            }
+            Some(CharSelectHitTarget::CustomizeEntry(entry)) => {
+                if self.ui_state == CharacterSelectUiState::CustomizeCharacter
+                    && self.customize_focus != entry
+                {
+                    self.customize_focus = entry;
+                    dirty = true;
+                }
+            }
+            Some(CharSelectHitTarget::CustomizationOptionRow(idx)) => {
+                match self.ui_state {
+                    CharacterSelectUiState::ChooseCustomization(CustomizationSlot::Head) => {
+                        if let Some(c) = self.current_entry()
+                            && idx < c.heads.len()
+                            && self.preview_head_index != idx
+                        {
+                            self.preview_head_index = idx;
+                            dirty = true;
+                            standin_dirty = true;
+                        }
+                    }
+                    CharacterSelectUiState::ChooseCustomization(CustomizationSlot::Skin) => {
+                        if let Some(c) = self.current_entry()
+                            && idx < c.skins.len()
+                            && self.preview_skin_index != idx
+                        {
+                            self.preview_skin_index = idx;
+                            dirty = true;
+                            standin_dirty = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Some(CharSelectHitTarget::TurntableViewport) | None => {}
+        }
+        (hit, dirty, standin_dirty)
+    }
+
+    /// Handles a primary mouse click at physical viewport coordinates `cursor_px` at `viewport`
+    /// resolution (`720p/1080p/1440p/4K`, ultrawide, or 4:3; `UNVERIFIED` host mouse click).
+    ///
+    /// - On [`CharacterSelectUiState::ChooseCharacter`]: clicking a portrait card selects that
+    ///   Vault Hunter and advances cleanly to [`CharacterSelectUiState::CustomizeCharacter`] when
+    ///   already selected (or selects immediately on first click).
+    /// - On [`CharacterSelectUiState::CustomizeCharacter`]: clicking `Head`/`Skin` opens its
+    ///   picker, clicking `Name` focuses `Name`, and clicking `Confirm` confirms the Vault Hunter.
+    /// - On [`CharacterSelectUiState::ChooseCustomization`]: clicking an option row selects &
+    ///   commits it cleanly.
+    ///
+    /// Returns `(hit_target, state_changed, standin_changed)`.
+    pub fn click_at_viewport(
+        &mut self,
+        cursor_px: (f64, f64),
+        viewport: (u32, u32),
+    ) -> (Option<CharSelectHitTarget>, bool, bool) {
+        let Some((sx, sy)) = normalize_char_select_pointer(cursor_px, viewport) else {
+            return (None, false, false);
+        };
+        let hit = hit_test_char_select(sx, sy, self);
+        self.hovered_target = hit;
+        match hit {
+            Some(CharSelectHitTarget::PortraitCard(idx)) => {
+                if self.selected_class_index == idx {
+                    let entered = self.enter_customize();
+                    (hit, entered, false)
+                } else {
+                    let changed = self.select_class_index(idx);
+                    (hit, changed, changed)
+                }
+            }
+            Some(CharSelectHitTarget::CustomizeEntry(entry)) => {
+                if self.ui_state != CharacterSelectUiState::CustomizeCharacter {
+                    return (hit, false, false);
+                }
+                self.customize_focus = entry;
+                match entry {
+                    CustomizeMenuEntry::Name => (hit, true, false),
+                    CustomizeMenuEntry::Head => {
+                        let ok = self.open_customization_list(CustomizationSlot::Head);
+                        (hit, ok, false)
+                    }
+                    CustomizeMenuEntry::Skin => {
+                        let ok = self.open_customization_list(CustomizationSlot::Skin);
+                        (hit, ok, false)
+                    }
+                    CustomizeMenuEntry::Confirm => {
+                        let ok = self.confirm_character();
+                        (hit, ok, false)
+                    }
+                }
+            }
+            Some(CharSelectHitTarget::CustomizationOptionRow(idx)) => match self.ui_state {
+                CharacterSelectUiState::ChooseCustomization(CustomizationSlot::Head) => {
+                    if let Some(c) = self.current_entry()
+                        && idx < c.heads.len()
+                    {
+                        self.preview_head_index = idx;
+                        let committed = self.commit_customization_list();
+                        (hit, committed, committed)
+                    } else {
+                        (hit, false, false)
+                    }
+                }
+                CharacterSelectUiState::ChooseCustomization(CustomizationSlot::Skin) => {
+                    if let Some(c) = self.current_entry()
+                        && idx < c.skins.len()
+                    {
+                        self.preview_skin_index = idx;
+                        let committed = self.commit_customization_list();
+                        (hit, committed, committed)
+                    } else {
+                        (hit, false, false)
+                    }
+                }
+                _ => (hit, false, false),
+            },
+            Some(CharSelectHitTarget::TurntableViewport) | None => (hit, false, false),
+        }
+    }
+
+    fn sanitized_fade_duration_sec(&self) -> f32 {
+        if self.fade_to_white_duration_sec.is_finite() {
+            self.fade_to_white_duration_sec.clamp(0.0, 10.0)
+        } else {
+            CHARACTER_SELECT_FADE_TO_WHITE_SEC
         }
     }
 
@@ -1919,6 +2370,9 @@ impl CharacterSelectState {
     pub fn advance_fade_to_white(&mut self, dt_sec: f32) -> f32 {
         if self.ui_state != CharacterSelectUiState::Confirmed {
             return 0.0;
+        }
+        if !self.fade_to_white_elapsed_sec.is_finite() || self.fade_to_white_elapsed_sec < 0.0 {
+            self.fade_to_white_elapsed_sec = 0.0;
         }
         if dt_sec.is_finite() && dt_sec > 0.0 {
             self.fade_to_white_elapsed_sec += dt_sec.min(MAX_DT_SEC);
@@ -1931,10 +2385,16 @@ impl CharacterSelectState {
         if self.ui_state != CharacterSelectUiState::Confirmed {
             return 0.0;
         }
-        if self.fade_to_white_duration_sec <= 1e-4 {
+        let dur = self.sanitized_fade_duration_sec();
+        if dur <= 1e-4 {
             return 1.0;
         }
-        let t = (self.fade_to_white_elapsed_sec / self.fade_to_white_duration_sec).clamp(0.0, 1.0);
+        let elapsed = if self.fade_to_white_elapsed_sec.is_finite() {
+            self.fade_to_white_elapsed_sec.max(0.0)
+        } else {
+            dur
+        };
+        let t = (elapsed / dur).clamp(0.0, 1.0);
         t * t * (3.0 - 2.0 * t)
     }
 
@@ -1946,9 +2406,14 @@ impl CharacterSelectState {
     /// True once `STATE_CHARACTER_CONFIRMED` has finished `FadeToWhite`, or once the user backed
     /// out via `Escape` (`cancelled == true`).
     pub fn is_complete(&self) -> bool {
+        let dur = self.sanitized_fade_duration_sec();
+        let elapsed = if self.fade_to_white_elapsed_sec.is_finite() {
+            self.fade_to_white_elapsed_sec.max(0.0)
+        } else {
+            dur
+        };
         self.cancelled
-            || (self.ui_state == CharacterSelectUiState::Confirmed
-                && self.fade_to_white_elapsed_sec >= self.fade_to_white_duration_sec)
+            || (self.ui_state == CharacterSelectUiState::Confirmed && elapsed >= dur)
     }
 
     /// Returns the confirmed character selection (present once confirmed and not cancelled).
@@ -2152,9 +2617,19 @@ fn deg_to_ru(deg: f64) -> i32 {
 
 /// Converts horizontal FOV (degrees) and viewport aspect ratio to vertical FOV (degrees).
 fn horizontal_to_vertical_fov_deg(hfov_deg: f32, aspect: f32) -> f32 {
-    let hfov_rad = f64::from(hfov_deg.clamp(30.0, 120.0)).to_radians();
+    let safe_hfov = if hfov_deg.is_finite() {
+        hfov_deg.clamp(30.0, 120.0)
+    } else {
+        CHARACTER_SELECT_CAMERA_FOV_DEG
+    };
+    let safe_aspect = if aspect.is_finite() && aspect > 0.0 {
+        aspect.max(0.25)
+    } else {
+        16.0 / 9.0
+    };
+    let hfov_rad = f64::from(safe_hfov).to_radians();
     let half_tan_x = tan_f64(hfov_rad * 0.5).max(0.05);
-    let half_tan_y = (half_tan_x / f64::from(aspect.max(0.25))).max(0.05);
+    let half_tan_y = (half_tan_x / f64::from(safe_aspect)).max(0.05);
     (2.0 * atan_f64(half_tan_y).to_degrees()).clamp(20.0, 110.0) as f32
 }
 
@@ -2710,12 +3185,17 @@ impl ForegroundVaultHunterPass {
             viewport_size,
             (FOREGROUND_3D_W as f32, FOREGROUND_3D_H as f32),
         );
+        let safe_fade = if fade_to_white.is_finite() {
+            fade_to_white.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let uniforms: [[f32; 4]; 3] = [
             [
                 FOREGROUND_3D_W as f32,
                 FOREGROUND_3D_H as f32,
                 if has_char { 1.0 } else { 0.0 },
-                fade_to_white.clamp(0.0, 1.0),
+                safe_fade,
             ],
             [if self.srgb_target { 1.0 } else { 0.0 }, 1.0, 0.0, 0.0],
             stage_uv_rect,
@@ -2784,6 +3264,7 @@ pub struct CharacterSelectStage {
     elapsed_sec: f64,
     dragging_turntable: bool,
     last_cursor_x: Option<f64>,
+    last_cursor_pos: Option<(f64, f64)>,
     audio_loop_active: bool,
     audio_engine: Option<Arc<Mutex<AudioEngine>>>,
     external_images_found: usize,
@@ -2880,6 +3361,7 @@ impl CharacterSelectStage {
             elapsed_sec: 0.0,
             dragging_turntable: false,
             last_cursor_x: None,
+            last_cursor_pos: None,
             audio_loop_active: false,
             audio_engine: None,
             external_images_found: bundle.external_images_found,
@@ -3232,6 +3714,19 @@ impl CharacterSelectStage {
         self.foreground_3d.standin.is_some()
     }
 
+    /// Resets the live [`CharacterSelectStage`] cleanly for a fresh New Game entry, clearing any
+    /// stale cursor/turntable drag, re-syncing the SWF to `ChooseCharacter` with Maya focused, and
+    /// requesting the default stand-in mesh (`UNVERIFIED` host re-entry lifecycle helper).
+    pub fn reset_for_new_game(&mut self) {
+        self.dragging_turntable = false;
+        self.last_cursor_x = None;
+        self.last_cursor_pos = None;
+        self.last_synced_standin = None;
+        self.state.reset_for_new_game();
+        self.sync_swf_from_state();
+        self.request_current_standin_async();
+    }
+
     /// Forwards live window keyboard & mouse events into the `CharacterSelectRedux` state machine
     /// and 3D Vault Hunter turntable.
     pub fn window_event(&mut self, event: &winit::event::WindowEvent) {
@@ -3247,18 +3742,43 @@ impl CharacterSelectStage {
                 button: MouseButton::Left,
                 ..
             } => {
-                self.dragging_turntable = *state == ElementState::Pressed;
-                if !self.dragging_turntable {
+                if *state == ElementState::Pressed {
+                    if let Some(pos) = self.last_cursor_pos {
+                        let (hit, click_dirty, click_standin) =
+                            self.state.click_at_viewport(pos, self.render_size);
+                        dirty |= click_dirty;
+                        standin_dirty |= click_standin;
+                        self.dragging_turntable =
+                            matches!(hit, Some(CharSelectHitTarget::TurntableViewport) | None);
+                        if self.dragging_turntable {
+                            self.last_cursor_x = Some(pos.0);
+                        } else {
+                            self.last_cursor_x = None;
+                        }
+                    } else {
+                        self.dragging_turntable = true;
+                    }
+                } else {
+                    self.dragging_turntable = false;
                     self.last_cursor_x = None;
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
-                if self.dragging_turntable {
-                    if let Some(prev_x) = self.last_cursor_x {
-                        let dx = (position.x - prev_x) as f32;
-                        self.state.rotate_turntable_deg(dx * 0.45);
+                if position.x.is_finite() && position.y.is_finite() {
+                    self.last_cursor_pos = Some((position.x, position.y));
+                    if self.dragging_turntable {
+                        if let Some(prev_x) = self.last_cursor_x {
+                            let dx = (position.x - prev_x) as f32;
+                            self.state.rotate_turntable_deg(dx * 0.45);
+                        }
+                        self.last_cursor_x = Some(position.x);
+                    } else {
+                        let (_hit, hover_dirty, hover_standin) = self
+                            .state
+                            .hover_at_viewport((position.x, position.y), self.render_size);
+                        dirty |= hover_dirty;
+                        standin_dirty |= hover_standin;
                     }
-                    self.last_cursor_x = Some(position.x);
                 }
             }
             WindowEvent::KeyboardInput { event: key_ev, .. }
@@ -3304,18 +3824,42 @@ impl CharacterSelectStage {
                         },
                         _ => {}
                     },
-                    PhysicalKey::Code(KeyCode::KeyA) if !editing_name => {
-                        if self.state.ui_state == CharacterSelectUiState::ChooseCharacter {
+                    PhysicalKey::Code(KeyCode::KeyA) if !editing_name => match self.state.ui_state {
+                        CharacterSelectUiState::ChooseCharacter => {
                             dirty = self.state.move_grid(-1);
                             standin_dirty = dirty;
                         }
-                    }
-                    PhysicalKey::Code(KeyCode::KeyD) if !editing_name => {
-                        if self.state.ui_state == CharacterSelectUiState::ChooseCharacter {
+                        CharacterSelectUiState::CustomizeCharacter => match self.state.customize_focus {
+                            CustomizeMenuEntry::Head => {
+                                dirty = self.state.cycle_head(-1);
+                                standin_dirty = dirty;
+                            }
+                            CustomizeMenuEntry::Skin => {
+                                dirty = self.state.cycle_skin(-1);
+                                standin_dirty = dirty;
+                            }
+                            _ => {}
+                        },
+                        _ => {}
+                    },
+                    PhysicalKey::Code(KeyCode::KeyD) if !editing_name => match self.state.ui_state {
+                        CharacterSelectUiState::ChooseCharacter => {
                             dirty = self.state.move_grid(1);
                             standin_dirty = dirty;
                         }
-                    }
+                        CharacterSelectUiState::CustomizeCharacter => match self.state.customize_focus {
+                            CustomizeMenuEntry::Head => {
+                                dirty = self.state.cycle_head(1);
+                                standin_dirty = dirty;
+                            }
+                            CustomizeMenuEntry::Skin => {
+                                dirty = self.state.cycle_skin(1);
+                                standin_dirty = dirty;
+                            }
+                            _ => {}
+                        },
+                        _ => {}
+                    },
                     PhysicalKey::Code(KeyCode::ArrowUp) | PhysicalKey::Code(KeyCode::KeyW)
                         if !editing_name || matches!(key_ev.physical_key, PhysicalKey::Code(KeyCode::ArrowUp)) =>
                     {

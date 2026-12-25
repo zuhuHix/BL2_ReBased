@@ -915,13 +915,49 @@ impl<K: Clone + Ord, V> ThumbLruCache<K, V> {
     where
         F: FnOnce() -> Result<V, E>,
     {
+        use std::collections::btree_map::Entry;
         if self.entries.contains_key(&key) {
-            return Ok(self.get(&key).expect("checked entry exists"));
+            self.access_counter = self.access_counter.saturating_add(1);
+            let new_tick = self.access_counter;
+            self.hits = self.hits.saturating_add(1);
+            match self.entries.entry(key) {
+                Entry::Occupied(mut occ) => {
+                    let old_tick = occ.get().1;
+                    occ.get_mut().1 = new_tick;
+                    if let Some(moved_key) = self.lru_order.remove(&old_tick) {
+                        self.lru_order.insert(new_tick, moved_key);
+                    }
+                    Ok(&occ.into_mut().0)
+                }
+                Entry::Vacant(vac) => {
+                    let value = make()?;
+                    self.lru_order.insert(new_tick, vac.key().clone());
+                    Ok(&vac.insert((value, new_tick)).0)
+                }
+            }
+        } else {
+            self.misses = self.misses.saturating_add(1);
+            let value = make()?;
+            if self.entries.len() >= self.capacity
+                && let Some((_, oldest_key)) = self.lru_order.pop_first()
+                && self.entries.remove(&oldest_key).is_some()
+            {
+                self.evictions = self.evictions.saturating_add(1);
+            }
+            self.access_counter = self.access_counter.saturating_add(1);
+            let new_tick = self.access_counter;
+            self.lru_order.insert(new_tick, key.clone());
+            let entry = match self.entries.entry(key) {
+                Entry::Occupied(mut occ) => {
+                    let old_tick = occ.get().1;
+                    self.lru_order.remove(&old_tick);
+                    occ.insert((value, new_tick));
+                    occ.into_mut()
+                }
+                Entry::Vacant(vac) => vac.insert((value, new_tick)),
+            };
+            Ok(&entry.0)
         }
-        self.misses = self.misses.saturating_add(1);
-        let value = make()?;
-        self.insert(key.clone(), value);
-        Ok(self.peek(&key).expect("inserted entry exists"))
     }
 
     /// Executes a prioritized, deduplicated, per-frame budgeted render batch against this cache.
@@ -1149,6 +1185,9 @@ fn compute_centered_vertices_with_rot(
         (aabb_max[1] - center[1]) as f32,
         (aabb_max[2] - center[2]) as f32,
     ];
+    if !centered_min.iter().all(|c| c.is_finite()) || !centered_max.iter().all(|c| c.is_finite()) {
+        return Err(format!("computed {mesh_label} thumbnail bounds are not finite"));
+    }
     Ok((placement, centered_pts, centered_min, centered_max))
 }
 
@@ -1210,7 +1249,20 @@ fn compute_framing_for_points_with_fill(
     if points.is_empty() {
         return Err("weapon mesh has no finite vertices".into());
     }
-    let cam_rot = Rotator::new(deg_to_ru(cam_pitch_deg), deg_to_ru(cam_yaw_deg), 0);
+    if !centered_min.iter().all(|c| c.is_finite()) || !centered_max.iter().all(|c| c.is_finite()) {
+        return Err("mesh bounding box contains non-finite coordinates".into());
+    }
+    let safe_yaw = if cam_yaw_deg.is_finite() {
+        cam_yaw_deg
+    } else {
+        WEAPON_THUMB_CAM_YAW_DEG
+    };
+    let safe_pitch = if cam_pitch_deg.is_finite() {
+        cam_pitch_deg.clamp(-85.0, 85.0)
+    } else {
+        WEAPON_THUMB_CAM_PITCH_DEG
+    };
+    let cam_rot = Rotator::new(deg_to_ru(safe_pitch), deg_to_ru(safe_yaw), 0);
     let [cam_fwd, cam_right, cam_up] = rotator_axes(cam_rot);
 
     let aspect = f64::from(width) / f64::from(height);
@@ -1235,6 +1287,9 @@ fn compute_framing_for_points_with_fill(
     for _iter in 0..3 {
         let mut req_dist = 10.0f64;
         for p in points {
+            if !p.iter().all(|c| c.is_finite()) {
+                continue;
+            }
             let rel = [p[0] - target[0], p[1] - target[1], p[2] - target[2]];
             let vr = dot3(rel, cam_right);
             let vu = dot3(rel, cam_up);
@@ -1242,37 +1297,65 @@ fn compute_framing_for_points_with_fill(
             let d_x = vr.abs() / (fill_x * tan_x) - vf;
             let d_y = vu.abs() / (fill_y * tan_y) - vf;
             let d_near = f64::from(near) * 4.0 - vf;
-            req_dist = req_dist.max(d_x).max(d_y).max(d_near);
+            if d_x.is_finite() {
+                req_dist = req_dist.max(d_x);
+            }
+            if d_y.is_finite() {
+                req_dist = req_dist.max(d_y);
+            }
+            if d_near.is_finite() {
+                req_dist = req_dist.max(d_near);
+            }
         }
         let dist = req_dist;
+        if !dist.is_finite() || dist <= 0.0 {
+            return Err("degenerate thumbnail camera distance".into());
+        }
 
         let mut ndc_x_min = f64::INFINITY;
         let mut ndc_x_max = f64::NEG_INFINITY;
         let mut ndc_y_min = f64::INFINITY;
         let mut ndc_y_max = f64::NEG_INFINITY;
         for p in points {
+            if !p.iter().all(|c| c.is_finite()) {
+                continue;
+            }
             let rel = [p[0] - target[0], p[1] - target[1], p[2] - target[2]];
             let vr = dot3(rel, cam_right);
             let vu = dot3(rel, cam_up);
             let z = (dist + dot3(rel, cam_fwd)).max(0.1);
             let nx = vr / (z * tan_x);
             let ny = vu / (z * tan_y);
-            ndc_x_min = ndc_x_min.min(nx);
-            ndc_x_max = ndc_x_max.max(nx);
-            ndc_y_min = ndc_y_min.min(ny);
-            ndc_y_max = ndc_y_max.max(ny);
+            if nx.is_finite() && ny.is_finite() {
+                ndc_x_min = ndc_x_min.min(nx);
+                ndc_x_max = ndc_x_max.max(nx);
+                ndc_y_min = ndc_y_min.min(ny);
+                ndc_y_max = ndc_y_max.max(ny);
+            }
+        }
+        if !(ndc_x_min.is_finite()
+            && ndc_x_max.is_finite()
+            && ndc_y_min.is_finite()
+            && ndc_y_max.is_finite())
+        {
+            return Err("degenerate thumbnail point cloud produced non-finite NDC bounds".into());
         }
         let mid_nx = 0.5 * (ndc_x_min + ndc_x_max);
         let mid_ny = 0.5 * (ndc_y_min + ndc_y_max);
         let shift_r = mid_nx * dist * tan_x;
         let shift_u = mid_ny * dist * tan_y;
-        target[0] += cam_right[0] * shift_r + cam_up[0] * shift_u;
-        target[1] += cam_right[1] * shift_r + cam_up[1] * shift_u;
-        target[2] += cam_right[2] * shift_r + cam_up[2] * shift_u;
+        if shift_r.is_finite() && shift_u.is_finite() {
+            target[0] += cam_right[0] * shift_r + cam_up[0] * shift_u;
+            target[1] += cam_right[1] * shift_r + cam_up[1] * shift_u;
+            target[2] += cam_right[2] * shift_r + cam_up[2] * shift_u;
+        }
     }
 
     let mut base_dist = 10.0f64;
     for p in points {
+        if !p.iter().all(|c| c.is_finite()) {
+            continue;
+        }
         let rel = [p[0] - target[0], p[1] - target[1], p[2] - target[2]];
         let vr = dot3(rel, cam_right);
         let vu = dot3(rel, cam_up);
@@ -1280,11 +1363,22 @@ fn compute_framing_for_points_with_fill(
         let d_x = vr.abs() / (fill_x * tan_x) - vf;
         let d_y = vu.abs() / (fill_y * tan_y) - vf;
         let d_near = f64::from(near) * 4.0 - vf;
-        base_dist = base_dist.max(d_x).max(d_y).max(d_near);
+        if d_x.is_finite() {
+            base_dist = base_dist.max(d_x);
+        }
+        if d_y.is_finite() {
+            base_dist = base_dist.max(d_y);
+        }
+        if d_near.is_finite() {
+            base_dist = base_dist.max(d_near);
+        }
     }
 
     let safe_zoom = if zoom.is_finite() { zoom.clamp(0.4, 3.0) } else { 1.0 };
     let final_dist = (base_dist / safe_zoom).max(f64::from(near) * 4.0);
+    if !final_dist.is_finite() {
+        return Err("degenerate thumbnail final camera distance".into());
+    }
 
     // Optional screen-space NDC shift (e.g. Inspect shifting the weapon slightly right of the left ItemCard).
     let off_x = if center_offset_ndc[0].is_finite() {
@@ -1310,6 +1404,9 @@ fn compute_framing_for_points_with_fill(
         (target[1] - cam_fwd[1] * final_dist) as f32,
         (target[2] - cam_fwd[2] * final_dist) as f32,
     ];
+    if !eye.iter().all(|c| c.is_finite()) {
+        return Err("thumbnail camera eye position is not finite".into());
+    }
     let view = view_matrix(eye, cam_rot).ok_or_else(|| "invalid thumbnail view matrix".to_string())?;
     let proj = perspective_reverse_z_infinite(WEAPON_THUMB_FOV_DEG, aspect as f32, near)
         .ok_or_else(|| "invalid thumbnail projection matrix".to_string())?;
@@ -1321,15 +1418,29 @@ fn compute_framing_for_points_with_fill(
     let mut ndc_min = [f32::INFINITY; 2];
     let mut ndc_max = [f32::NEG_INFINITY; 2];
     for p in points {
-        let clip = view_proj.apply([p[0] as f32, p[1] as f32, p[2] as f32, 1.0]);
-        if clip[3].abs() > 1e-6 {
+        if !p.iter().all(|c| c.is_finite()) {
+            continue;
+        }
+        let px = p[0] as f32;
+        let py = p[1] as f32;
+        let pz = p[2] as f32;
+        if !(px.is_finite() && py.is_finite() && pz.is_finite()) {
+            continue;
+        }
+        let clip = view_proj.apply([px, py, pz, 1.0]);
+        if clip[3].is_finite() && clip[3].abs() > 1e-6 {
             let nx = clip[0] / clip[3];
             let ny = clip[1] / clip[3];
-            ndc_min[0] = ndc_min[0].min(nx);
-            ndc_min[1] = ndc_min[1].min(ny);
-            ndc_max[0] = ndc_max[0].max(nx);
-            ndc_max[1] = ndc_max[1].max(ny);
+            if nx.is_finite() && ny.is_finite() {
+                ndc_min[0] = ndc_min[0].min(nx);
+                ndc_min[1] = ndc_min[1].min(ny);
+                ndc_max[0] = ndc_max[0].max(nx);
+                ndc_max[1] = ndc_max[1].max(ny);
+            }
         }
+    }
+    if !ndc_min.iter().all(|c| c.is_finite()) || !ndc_max.iter().all(|c| c.is_finite()) {
+        return Err("degenerate thumbnail framing: no vertices projected into finite NDC".into());
     }
 
     let lighting = studio_weapon_lighting_for_basis(cam_fwd, cam_right, cam_up);
@@ -1366,8 +1477,13 @@ fn compute_framing_for_points(
     if width == 0 || height == 0 {
         return Err("thumbnail dimensions must be non-zero".into());
     }
-    let fill_x = ((f64::from(width) - 2.0 * margin_px) / f64::from(width)).clamp(0.40, 0.96);
-    let fill_y = ((f64::from(height) - 2.0 * margin_px) / f64::from(height)).clamp(0.40, 0.92);
+    let safe_margin = if margin_px.is_finite() {
+        margin_px.max(0.0)
+    } else {
+        WEAPON_THUMB_GEOM_MARGIN_PX
+    };
+    let fill_x = ((f64::from(width) - 2.0 * safe_margin) / f64::from(width)).clamp(0.40, 0.96);
+    let fill_y = ((f64::from(height) - 2.0 * safe_margin) / f64::from(height)).clamp(0.40, 0.92);
     compute_framing_for_points_with_fill(
         placement,
         points,
@@ -1474,66 +1590,12 @@ fn compute_centered_gear_geometry(
     kind: GearSlotKind,
     visual: &WeaponVisualSlot,
 ) -> Result<(Affine, Vec<[f64; 3]>, [f32; 3], [f32; 3]), String> {
-    if visual.assembled.mesh.vertices.is_empty() {
-        return Err("gear mesh has no vertices".into());
-    }
-    let base_rot = gear_thumb_alignment(kind);
-
-    let mut rotated_pts: Vec<[f64; 3]> = Vec::with_capacity(visual.assembled.mesh.vertices.len());
-    let mut aabb_min = [f64::INFINITY; 3];
-    let mut aabb_max = [f64::NEG_INFINITY; 3];
-    for v in &visual.assembled.mesh.vertices {
-        let sp = bind_skinned_vertex_position(v, &visual.bind_palette);
-        let rp = base_rot.point(sp);
-        if !rp.iter().all(|c| c.is_finite()) {
-            continue;
-        }
-        for k in 0..3 {
-            if rp[k] < aabb_min[k] {
-                aabb_min[k] = rp[k];
-            }
-            if rp[k] > aabb_max[k] {
-                aabb_max[k] = rp[k];
-            }
-        }
-        rotated_pts.push(rp);
-    }
-    if rotated_pts.is_empty()
-        || !aabb_min.iter().all(|c| c.is_finite())
-        || !aabb_max.iter().all(|c| c.is_finite())
-    {
-        return Err("gear mesh has no finite vertices".into());
-    }
-
-    let center = [
-        0.5 * (aabb_min[0] + aabb_max[0]),
-        0.5 * (aabb_min[1] + aabb_max[1]),
-        0.5 * (aabb_min[2] + aabb_max[2]),
-    ];
-    let recenter = Affine {
-        rows: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-        translation: [-center[0], -center[1], -center[2]],
-    };
-    let placement = base_rot.then(&recenter);
-    if !placement.is_finite() {
-        return Err("computed gear thumbnail placement is not finite".into());
-    }
-
-    let centered_pts: Vec<[f64; 3]> = rotated_pts
-        .iter()
-        .map(|p| [p[0] - center[0], p[1] - center[1], p[2] - center[2]])
-        .collect();
-    let centered_min = [
-        (aabb_min[0] - center[0]) as f32,
-        (aabb_min[1] - center[1]) as f32,
-        (aabb_min[2] - center[2]) as f32,
-    ];
-    let centered_max = [
-        (aabb_max[0] - center[0]) as f32,
-        (aabb_max[1] - center[1]) as f32,
-        (aabb_max[2] - center[2]) as f32,
-    ];
-    Ok((placement, centered_pts, centered_min, centered_max))
+    compute_centered_vertices_with_rot(
+        &visual.assembled.mesh.vertices,
+        &visual.bind_palette,
+        gear_thumb_alignment(kind),
+        "gear",
+    )
 }
 
 /// Computes the heroic 3/4 framing and camera-relative studio [`Lighting`] for a 3D non-weapon gear thumbnail
@@ -2591,18 +2653,13 @@ impl InspectWeaponPass {
         }
         queue.write_buffer(&self.uniform_buffer, 0, &uniform_bytes);
 
-        let weapon_color_view = self
-            .weapon_color_view
-            .as_ref()
-            .expect("inspect offscreen color view allocated");
-        let weapon_depth_view = self
-            .weapon_depth_view
-            .as_ref()
-            .expect("inspect offscreen depth view allocated");
-        let composite_bg = self
-            .composite_bind_group
-            .as_ref()
-            .expect("inspect composite bind group allocated");
+        let (Some(weapon_color_view), Some(weapon_depth_view), Some(composite_bg)) = (
+            self.weapon_color_view.as_ref(),
+            self.weapon_depth_view.as_ref(),
+            self.composite_bind_group.as_ref(),
+        ) else {
+            return Err("inspect offscreen targets not initialized".into());
+        };
 
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2804,6 +2861,93 @@ impl OffscreenThumbScratch {
             resolved_color_view,
         })
     }
+
+    fn new_clamped(
+        device: &wgpu::Device,
+        resolve_layout: &wgpu::BindGroupLayout,
+        requested_width: u32,
+        requested_height: u32,
+    ) -> Self {
+        let max_base = (device.limits().max_texture_dimension_2d / 2).max(1);
+        let width = requested_width.clamp(1, max_base);
+        let height = requested_height.clamp(1, max_base);
+        let ssaa_width = width.saturating_mul(2);
+        let ssaa_height = height.saturating_mul(2);
+
+        let ssaa_color = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ow-host thumb scratch ssaa color"),
+            size: wgpu::Extent3d {
+                width: ssaa_width,
+                height: ssaa_height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: THUMB_TEXTURE_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let ssaa_color_view = ssaa_color.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let ssaa_depth = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ow-host thumb scratch ssaa depth"),
+            size: wgpu::Extent3d {
+                width: ssaa_width,
+                height: ssaa_height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let ssaa_depth_view = ssaa_depth.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let resolve_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ow-host thumb scratch resolve bind group"),
+            layout: resolve_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&ssaa_color_view),
+            }],
+        });
+
+        let resolved_color = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ow-host thumb scratch resolved color"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: THUMB_TEXTURE_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let resolved_color_view =
+            resolved_color.create_view(&wgpu::TextureViewDescriptor::default());
+
+        Self {
+            width,
+            height,
+            ssaa_width,
+            ssaa_height,
+            _ssaa_color: ssaa_color,
+            ssaa_color_view,
+            _ssaa_depth: ssaa_depth,
+            ssaa_depth_view,
+            resolve_bind_group,
+            resolved_color,
+            resolved_color_view,
+        }
+    }
 }
 
 /// Reusable GPU-to-CPU RGBA8 readback staging buffer allocated ONCE per `(width, height)` inside
@@ -2993,27 +3137,23 @@ impl WeaponThumbRenderer {
             cache: None,
         });
 
-        let weapon_scratch = OffscreenThumbScratch::new(
+        let weapon_scratch = OffscreenThumbScratch::new_clamped(
             device,
             &resolve_layout,
             WEAPON_THUMB_WIDTH,
             WEAPON_THUMB_HEIGHT,
-            "weapon thumb",
-        )
-        .expect("default weapon thumb scratch dimensions must fit GPU limits");
+        );
         debug_assert_eq!(
             (weapon_scratch.ssaa_width, weapon_scratch.ssaa_height),
             (WEAPON_SSAA_WIDTH, WEAPON_SSAA_HEIGHT)
         );
 
-        let gear_scratch = OffscreenThumbScratch::new(
+        let gear_scratch = OffscreenThumbScratch::new_clamped(
             device,
             &resolve_layout,
             GEAR_ICON_WIDTH,
             GEAR_ICON_HEIGHT,
-            "gear thumb",
-        )
-        .expect("default gear thumb scratch dimensions must fit GPU limits");
+        );
         debug_assert_eq!(
             (gear_scratch.ssaa_width, gear_scratch.ssaa_height),
             (GEAR_SSAA_WIDTH, GEAR_SSAA_HEIGHT)
@@ -3621,9 +3761,11 @@ impl WeaponThumbRenderer {
             .as_ref()
             .is_none_or(|p| p.target_format() != target_format);
         if needs_new {
-            self.inspect_pass = Some(InspectWeaponPass::new(device, target_format, shared));
+            self.inspect_pass = None;
         }
-        let pass = self.inspect_pass.as_mut().expect("inspect pass initialized");
+        let pass = self
+            .inspect_pass
+            .get_or_insert_with(|| InspectWeaponPass::new(device, target_format, shared));
         pass.set_weapon_from_visual(device, queue, item_id, key, visual)?;
         pass.render_to_texture(device, queue, size, params)
     }
@@ -3673,10 +3815,16 @@ impl WeaponThumbRenderer {
             library.set_max_decode_mip_dim(prev_cap);
             self.prune_base_cache();
             let (visual, _report) = assembled?;
-            let pass = self.inspect_pass.as_mut().expect("inspect pass initialized");
+            let pass = self
+                .inspect_pass
+                .as_mut()
+                .ok_or_else(|| "inspect pass not initialized".to_string())?;
             pass.set_weapon_from_visual(device, queue, item_id, key, &visual)?;
         }
-        let pass = self.inspect_pass.as_mut().expect("inspect pass initialized");
+        let pass = self
+            .inspect_pass
+            .as_mut()
+            .ok_or_else(|| "inspect pass not initialized".to_string())?;
         pass.render_to_texture(device, queue, size, params)
     }
 
@@ -3940,10 +4088,16 @@ impl WeaponThumbRenderer {
                 &mut self.base_cache,
             )?;
             self.prune_base_cache();
-            let pass = self.inspect_pass.as_mut().expect("inspect pass initialized");
+            let pass = self
+                .inspect_pass
+                .as_mut()
+                .ok_or_else(|| "inspect pass not initialized".to_string())?;
             pass.set_gear_from_visual(device, queue, item_id, key, kind, &visual)?;
         }
-        let pass = self.inspect_pass.as_mut().expect("inspect pass initialized");
+        let pass = self
+            .inspect_pass
+            .as_mut()
+            .ok_or_else(|| "inspect pass not initialized".to_string())?;
         pass.render_to_texture(device, queue, size, params)
     }
 }
@@ -5072,21 +5226,22 @@ impl InventoryThumbCache {
         self.signature_index
             .insert(key.visual_signature(), key.clone());
         self.lru_order.insert(now, key.clone());
-        self.entries.insert(
-            key.clone(),
-            CachedThumb {
-                texture,
-                view,
-                bind_group,
-                width,
-                height,
-                is_3d,
-                last_used_tick: now,
-            },
-        );
-        self.entries
-            .get(&key)
-            .expect("inserted thumbnail entry must exist")
+        let thumb = CachedThumb {
+            texture,
+            view,
+            bind_group,
+            width,
+            height,
+            is_3d,
+            last_used_tick: now,
+        };
+        match self.entries.entry(key) {
+            std::collections::btree_map::Entry::Occupied(mut occ) => {
+                occ.insert(thumb);
+                occ.into_mut()
+            }
+            std::collections::btree_map::Entry::Vacant(vac) => vac.insert(thumb),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5902,18 +6057,22 @@ pub fn contain_fit_rect(cell_px: [f32; 4], thumb_size: (u32, u32)) -> [f32; 4] {
     if !cell_px.iter().all(|c| c.is_finite()) {
         return [0.0; 4];
     }
-    let cw = (cell_px[2] - cell_px[0]).max(0.0);
-    let ch = (cell_px[3] - cell_px[1]).max(0.0);
+    let x0 = cell_px[0].min(cell_px[2]);
+    let y0 = cell_px[1].min(cell_px[3]);
+    let x1 = cell_px[0].max(cell_px[2]);
+    let y1 = cell_px[1].max(cell_px[3]);
+    let cw = (x1 - x0).max(0.0);
+    let ch = (y1 - y0).max(0.0);
     if cw <= 0.0 || ch <= 0.0 || thumb_size.0 == 0 || thumb_size.1 == 0 {
-        return cell_px;
+        return [x0, y0, x1, y1];
     }
     let tw = thumb_size.0 as f32;
     let th = thumb_size.1 as f32;
     let scale = (cw / tw).min(ch / th);
     let fit_w = tw * scale;
     let fit_h = th * scale;
-    let fx0 = cell_px[0] + 0.5 * (cw - fit_w);
-    let fy0 = cell_px[1] + 0.5 * (ch - fit_h);
+    let fx0 = x0 + 0.5 * (cw - fit_w);
+    let fy0 = y0 + 0.5 * (ch - fit_h);
     [fx0, fy0, fx0 + fit_w, fy0 + fit_h]
 }
 
@@ -6520,7 +6679,9 @@ impl InventoryThumbCompositor {
             self.vertex_buffer_allocations = self.vertex_buffer_allocations.saturating_add(1);
         }
 
-        let vertex_buffer = self.vertex_buffer.as_ref().expect("persistent vertex buffer");
+        let Some(vertex_buffer) = self.vertex_buffer.as_ref() else {
+            return;
+        };
         if self.scratch_vertices != self.last_vertex_bytes {
             queue.write_buffer(vertex_buffer, 0, &self.scratch_vertices);
             self.last_vertex_bytes.clear();
@@ -7006,13 +7167,12 @@ impl InventoryThumbLayer {
             .as_ref()
             .is_none_or(|p| p.target_format() != target_format);
         if needs_new {
-            self.inspect_pass = Some(InspectWeaponPass::new(
-                device,
-                target_format,
-                self.renderer.shared_pipelines(),
-            ));
+            self.inspect_pass = None;
         }
-        let pass = self.inspect_pass.as_mut().expect("inspect pass initialized");
+        let shared = self.renderer.shared_pipelines();
+        let pass = self
+            .inspect_pass
+            .get_or_insert_with(|| InspectWeaponPass::new(device, target_format, shared));
         let key = ThumbKey::for_weapon(item_id, slot);
         pass.set_weapon_from_visual(device, queue, item_id, key, visual)?;
         pass.encode_into_target(device, queue, encoder, target, viewport_size, params)
@@ -7104,10 +7264,16 @@ impl InventoryThumbLayer {
                 let (v, _) = assembled?;
                 v
             };
-            let pass = self.inspect_pass.as_mut().expect("inspect pass initialized");
+            let pass = self
+                .inspect_pass
+                .as_mut()
+                .ok_or_else(|| "inspect pass not initialized".to_string())?;
             pass.set_weapon_from_visual(device, queue, item_id, key, &visual)?;
         }
-        let pass = self.inspect_pass.as_mut().expect("inspect pass initialized");
+        let pass = self
+            .inspect_pass
+            .as_mut()
+            .ok_or_else(|| "inspect pass not initialized".to_string())?;
         pass.encode_into_target(device, queue, encoder, target, viewport_size, params)
     }
 
@@ -7137,13 +7303,12 @@ impl InventoryThumbLayer {
             .as_ref()
             .is_none_or(|p| p.target_format() != target_format);
         if needs_new {
-            self.inspect_pass = Some(InspectWeaponPass::new(
-                device,
-                target_format,
-                self.renderer.shared_pipelines(),
-            ));
+            self.inspect_pass = None;
         }
-        let pass = self.inspect_pass.as_mut().expect("inspect pass initialized");
+        let shared = self.renderer.shared_pipelines();
+        let pass = self
+            .inspect_pass
+            .get_or_insert_with(|| InspectWeaponPass::new(device, target_format, shared));
         let key = ThumbKey::for_gear_3d(item_id, kind, spec, rarity_color);
         pass.set_gear_from_visual(device, queue, item_id, key, kind, visual)?;
         pass.encode_into_target(device, queue, encoder, target, viewport_size, params)
@@ -7260,10 +7425,16 @@ impl InventoryThumbLayer {
                     &mut self.renderer.base_cache,
                 )?
             };
-            let pass = self.inspect_pass.as_mut().expect("inspect pass initialized");
+            let pass = self
+                .inspect_pass
+                .as_mut()
+                .ok_or_else(|| "inspect pass not initialized".to_string())?;
             pass.set_gear_from_visual(device, queue, item_id, key, kind, &visual)?;
         }
-        let pass = self.inspect_pass.as_mut().expect("inspect pass initialized");
+        let pass = self
+            .inspect_pass
+            .as_mut()
+            .ok_or_else(|| "inspect pass not initialized".to_string())?;
         pass.encode_into_target(device, queue, encoder, target, viewport_size, params)
     }
 
@@ -8507,16 +8678,55 @@ mod tests {
         buf
     }
 
+    fn discover_test_bl2_install() -> crate::Install {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        for key in [
+            "OW_COOKED_DIR",
+            "BL2_COOKED",
+            "OW_BL2_ROOT",
+            "OPENWILLOW_BL2",
+            "BL2_ROOT",
+            "BL2_GAME_DIR",
+            "OW_GAME_DIR",
+        ] {
+            if let Some(val) = std::env::var_os(key)
+                && !val.is_empty()
+            {
+                let p = PathBuf::from(val);
+                candidates.push(p.clone());
+                if let Some(root) = p.parent().and_then(|q| q.parent()) {
+                    candidates.push(root.to_path_buf());
+                }
+            }
+        }
+        candidates.push(PathBuf::from(
+            "/mnt/games/SteamLibrary/steamapps/common/Borderlands 2",
+        ));
+        if let Some(home) = std::env::var_os("HOME") {
+            let h = PathBuf::from(home);
+            candidates.push(h.join(".steam/steam/steamapps/common/Borderlands 2"));
+            candidates.push(h.join(".local/share/Steam/steamapps/common/Borderlands 2"));
+        }
+        candidates.push(PathBuf::from(
+            r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2",
+        ));
+        candidates.push(PathBuf::from(
+            r"D:\SteamLibrary\steamapps\common\Borderlands 2",
+        ));
+        for candidate in &candidates {
+            if let Ok(install) = crate::find_install(candidate) {
+                return install;
+            }
+        }
+        panic!(
+            "BL2 install not found; set OW_BL2_ROOT or OW_COOKED_DIR (checked: {candidates:?})"
+        );
+    }
+
     #[test]
     #[ignore = "requires local Borderlands 2 installation and GPU adapter"]
     fn real_install_renders_3d_starter_weapon_and_gear_thumbnails() {
-        let root = std::env::var_os("OW_BL2_ROOT")
-            .or_else(|| std::env::var_os("OPENWILLOW_BL2"))
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2")
-            });
-        let install = crate::find_install(&root).expect("find BL2 install");
+        let install = discover_test_bl2_install();
         let (device, queue, errors) = headless_gpu().expect("GPU adapter required");
 
         // 1. Roll Maya's 4 equipped starter weapons + 3 extra backpack weapons (exact main.rs starter mix).
@@ -8957,13 +9167,7 @@ mod tests {
     fn real_install_renders_3d_gear_contact_sheet_and_shield_inspect() {
         use crate::inventory::InventoryState;
 
-        let root = std::env::var_os("OW_BL2_ROOT")
-            .or_else(|| std::env::var_os("OPENWILLOW_BL2"))
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2")
-            });
-        let install = crate::find_install(&root).expect("find BL2 install");
+        let install = discover_test_bl2_install();
         let (device, queue, errors) = headless_gpu().expect("GPU adapter required");
 
         // 1. Starter 4 equipped weapons + 2 extra backpack weapons + all 6 starter gear items via InventoryState!
@@ -9465,14 +9669,7 @@ mod tests {
 
         use crate::loadout::{WeaponRegistryScope, list_weapon_balances, roll_weapon_balance};
 
-        let root = std::env::var_os("OW_BL2_ROOT")
-            .or_else(|| std::env::var_os("OPENWILLOW_BL2"))
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2")
-            });
-        let install = crate::find_install(&root)
-            .unwrap_or_else(|e| panic!("BL2 install not found at {}: {e}", root.display()));
+        let install = discover_test_bl2_install();
         let (device, queue, errors) = headless_gpu().expect("headless GPU adapter required");
         let bc_enabled = device
             .features()

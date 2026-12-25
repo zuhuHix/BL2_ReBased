@@ -484,13 +484,23 @@ impl BinkSkipPromptState {
         cfg: &FullScreenMovieConfig,
         localized: &BinkSkipLocalizedText,
     ) -> SkipInputOutcome {
-        if self.movie_elapsed_sec < cfg.bink_skip_delay {
+        let skip_delay = if cfg.bink_skip_delay.is_finite() {
+            cfg.bink_skip_delay.clamp(0.0, 30.0)
+        } else {
+            0.5
+        };
+        let skip_timeout = if cfg.bink_skip_timeout.is_finite() {
+            cfg.bink_skip_timeout.clamp(0.1, 60.0)
+        } else {
+            5.0
+        };
+        if !self.movie_elapsed_sec.is_finite() || self.movie_elapsed_sec < skip_delay {
             return SkipInputOutcome::IgnoredDelay;
         }
         let skippable = cfg.is_skippable(movie_stem);
         if !skippable || !can_skip_now {
             let text = localized.skip_disabled_loading.clone();
-            self.prompt_remaining_sec = cfg.bink_skip_timeout;
+            self.prompt_remaining_sec = skip_timeout;
             self.prompt_text = if text.is_empty() { None } else { Some(text.clone()) };
             self.awaiting_confirm = false;
             return SkipInputOutcome::ShowDisabledLoading(text);
@@ -509,7 +519,7 @@ impl BinkSkipPromptState {
             }
             let text = localized.skip_movie.clone();
             if has_skip_prompt_text {
-                self.prompt_remaining_sec = cfg.bink_skip_timeout;
+                self.prompt_remaining_sec = skip_timeout;
                 self.prompt_text = Some(text.clone());
                 self.awaiting_confirm = true;
             } else {
@@ -534,7 +544,7 @@ impl BinkSkipPromptState {
             return SkipInputOutcome::SkipMovie;
         }
         let text = localized.skip_movie.clone();
-        self.prompt_remaining_sec = cfg.bink_skip_timeout;
+        self.prompt_remaining_sec = skip_timeout;
         self.prompt_text = Some(text.clone());
         self.awaiting_confirm = true;
         SkipInputOutcome::ShowPrompt(text)
@@ -574,7 +584,10 @@ impl IntroStage {
     /// Maps a `[FullScreenMovie]` INI stem (case-insensitive) to an [`IntroStage`].
     pub fn from_movie_stem(stem: &str) -> Option<Self> {
         let raw = stem.trim();
-        let trimmed = if raw.len() > 4 && raw[raw.len() - 4..].eq_ignore_ascii_case(".bik") {
+        let raw_bytes = raw.as_bytes();
+        let trimmed = if raw_bytes.len() > 4
+            && raw_bytes[raw_bytes.len() - 4..].eq_ignore_ascii_case(b".bik")
+        {
             &raw[..raw.len() - 4]
         } else {
             raw
@@ -892,6 +905,9 @@ pub struct StartupIntroState {
     stage: IntroStage,
     stage_elapsed_sec: f32,
     total_elapsed_sec: f32,
+    fade_out_duration_sec: f32,
+    fade_out_elapsed_sec: f32,
+    fading_out: bool,
     skip_prompt: BinkSkipPromptState,
     active_subtitles: Option<TimedMovieSubtitles>,
     auto_bink_playback: bool,
@@ -960,6 +976,9 @@ impl StartupIntroState {
             stage: initial_stage,
             stage_elapsed_sec: 0.0,
             total_elapsed_sec: 0.0,
+            fade_out_duration_sec: 0.0,
+            fade_out_elapsed_sec: 0.0,
+            fading_out: false,
             skip_prompt: BinkSkipPromptState::new(),
             active_subtitles: None,
             auto_bink_playback: false,
@@ -1058,6 +1077,84 @@ impl StartupIntroState {
     /// Returns `true` once the startup intro sequence has reached [`IntroStage::Complete`].
     pub const fn is_complete(&self) -> bool {
         matches!(self.stage, IntroStage::Complete)
+    }
+
+    /// Resets this state machine cleanly for a fresh startup or New Game movie sequence (`config`),
+    /// stopping any active `BinkVideoPlayer`, clearing stale frames, skip prompts, fade-out state,
+    /// and subtitles (`UNVERIFIED` host re-entry helper).
+    pub fn reset_for_config(&mut self, config: StartupIntroConfig) {
+        self.stop_active_player();
+        self.config = config;
+        self.stage_queue = build_stage_queue(config, &self.discovered.full_screen_movie_config);
+        self.stage_cursor = 0;
+        self.stage = self
+            .stage_queue
+            .first()
+            .copied()
+            .unwrap_or(IntroStage::Complete);
+        self.stage_elapsed_sec = 0.0;
+        self.total_elapsed_sec = 0.0;
+        self.fade_out_duration_sec = 0.0;
+        self.fade_out_elapsed_sec = 0.0;
+        self.fading_out = false;
+        self.skip_prompt.reset_for_new_movie();
+        self.active_subtitles = None;
+        self.clear_video_frame();
+        if self.auto_bink_playback && self.stage != IntroStage::Complete {
+            if find_ffmpeg_executable().is_none() {
+                self.stage = IntroStage::Complete;
+            } else {
+                self.start_or_skip_current_stage();
+            }
+        }
+    }
+
+    /// Begins a smooth fade-out to matte black over `duration_sec` seconds (`UNVERIFIED` host
+    /// transition guard; non-finite or `<= 1e-4` durations finish immediately via [`Self::skip_all`]).
+    pub fn begin_fade_out(&mut self, duration_sec: f32) {
+        if self.stage == IntroStage::Complete {
+            return;
+        }
+        let dur = if duration_sec.is_finite() {
+            duration_sec.clamp(0.0, 5.0)
+        } else {
+            0.0
+        };
+        if dur <= 1e-4 {
+            self.skip_all();
+            return;
+        }
+        self.fade_out_duration_sec = dur;
+        self.fade_out_elapsed_sec = 0.0;
+        self.fading_out = true;
+    }
+
+    /// Current finite presentation fade multiplier in `[0.0, 1.0]` (`1.0` during active playback,
+    /// smoothstep `1.0 -> 0.0` during [`Self::begin_fade_out`], and `0.0` once [`IntroStage::Complete`];
+    /// `UNVERIFIED` host transition curve).
+    pub fn active_fade(&self) -> f32 {
+        if self.stage == IntroStage::Complete {
+            return 0.0;
+        }
+        if !self.fading_out {
+            return 1.0;
+        }
+        if !self.fade_out_duration_sec.is_finite() || self.fade_out_duration_sec <= 1e-4 {
+            return 0.0;
+        }
+        let elapsed = if self.fade_out_elapsed_sec.is_finite() {
+            self.fade_out_elapsed_sec.max(0.0)
+        } else {
+            self.fade_out_duration_sec
+        };
+        let t = (elapsed / self.fade_out_duration_sec).clamp(0.0, 1.0);
+        let smooth = t * t * (3.0 - 2.0 * t);
+        (1.0 - smooth).clamp(0.0, 1.0)
+    }
+
+    /// Returns `true` while a fade-out transition initiated by [`Self::begin_fade_out`] is running.
+    pub const fn is_fading_out(&self) -> bool {
+        self.fading_out && !matches!(self.stage, IntroStage::Complete)
     }
 
     /// Returns `true` when a live [`BinkVideoPlayer`] is actively streaming the current stage.
@@ -1161,6 +1258,19 @@ impl StartupIntroState {
         self.total_elapsed_sec += step;
         self.skip_prompt.tick(step);
 
+        if self.fading_out {
+            self.fade_out_elapsed_sec += step;
+            let dur = if self.fade_out_duration_sec.is_finite() {
+                self.fade_out_duration_sec.clamp(0.0, 5.0)
+            } else {
+                0.0
+            };
+            if self.fade_out_elapsed_sec >= dur {
+                self.skip_all();
+                return IntroStage::Complete;
+            }
+        }
+
         if self.active_player.is_some() {
             let polled = if let Some(ref mut player) = self.active_player {
                 let maybe_frame = player.poll_frame().and_then(|f| {
@@ -1216,6 +1326,9 @@ impl StartupIntroState {
         self.stage = IntroStage::Complete;
         self.stage_cursor = self.stage_queue.len();
         self.stage_elapsed_sec = 0.0;
+        self.fade_out_duration_sec = 0.0;
+        self.fade_out_elapsed_sec = 0.0;
+        self.fading_out = false;
         self.skip_prompt.reset_for_new_movie();
         self.active_subtitles = None;
         self.clear_video_frame();
@@ -1785,11 +1898,21 @@ impl StartupIntroPass {
             state.active_subtitle().unwrap_or("")
         };
         let fsm = state.full_screen_movie_config();
+        let skip_x = if fsm.bink_skip_text_x.is_finite() {
+            fsm.bink_skip_text_x.clamp(0.0, 0.95)
+        } else {
+            0.6
+        };
+        let skip_y = if fsm.bink_skip_text_y.is_finite() {
+            fsm.bink_skip_text_y.clamp(0.0, 0.95)
+        } else {
+            0.8
+        };
         let key = IntroOverlayKey {
             skip_prompt: skip_text.to_string(),
             subtitle: sub_text.to_string(),
-            skip_x_permille: (fsm.bink_skip_text_x * 1000.0).round() as i32,
-            skip_y_permille: (fsm.bink_skip_text_y * 1000.0).round() as i32,
+            skip_x_permille: (skip_x * 1000.0).round() as i32,
+            skip_y_permille: (skip_y * 1000.0).round() as i32,
             has_fonts: self.bl2_fonts.is_some(),
         };
         if key == self.last_overlay_key {
@@ -1801,8 +1924,8 @@ impl StartupIntroPass {
             let body_face = self.bl2_fonts.as_ref().map(|f| &f.body);
             // 1. Localized skip prompt positioned at `(BinkSkipTextX, BinkSkipTextY)` in `$WillowBody`.
             if !skip_text.is_empty() {
-                let x = (fsm.bink_skip_text_x * OVERLAY_CANVAS_W as f32).clamp(32.0, OVERLAY_CANVAS_W as f32 - 120.0);
-                let y = (fsm.bink_skip_text_y * OVERLAY_CANVAS_H as f32).clamp(36.0, OVERLAY_CANVAS_H as f32 - 24.0);
+                let x = (skip_x * OVERLAY_CANVAS_W as f32).clamp(32.0, OVERLAY_CANVAS_W as f32 - 120.0);
+                let y = (skip_y * OVERLAY_CANVAS_H as f32).clamp(36.0, OVERLAY_CANVAS_H as f32 - 24.0);
                 self.overlay_canvas.draw_text_line(
                     body_face,
                     x,
@@ -1883,7 +2006,7 @@ impl StartupIntroPass {
             None => [0.0, 0.0, 1.0, 1.0],
         };
         let overlay_rect = compute_video_contain_uv_rect(size, (OVERLAY_CANVAS_W, OVERLAY_CANVAS_H));
-        let active_fade = if state.is_complete() { 0.0 } else { 1.0 };
+        let active_fade = state.active_fade();
 
         let uniform_floats: [f32; 16] = [
             state.stage_elapsed_sec(),
@@ -2297,12 +2420,30 @@ mod tests {
     #[test]
     #[ignore = "reads installed Borderlands 2 WillowGame/Movies/*.bik and streams live frames"]
     fn real_install_startup_intro_discovers_and_streams_bl2_bink1_movies() {
-        let root = std::env::var_os("OW_BL2_ROOT")
-            .or_else(|| std::env::var_os("OPENWILLOW_BL2"))
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2")
-            });
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        for key in [
+            "OW_BL2_ROOT",
+            "OPENWILLOW_BL2",
+            "OW_GAME_DIR",
+            "BL2_ROOT",
+            "BL2_GAME_DIR",
+        ] {
+            if let Some(val) = std::env::var_os(key)
+                && !val.is_empty()
+            {
+                candidates.push(PathBuf::from(val));
+            }
+        }
+        candidates.push(PathBuf::from(
+            "/mnt/games/SteamLibrary/steamapps/common/Borderlands 2",
+        ));
+        candidates.push(PathBuf::from(
+            r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2",
+        ));
+        let root = candidates
+            .into_iter()
+            .find(|p| p.is_dir())
+            .expect("BL2 install folder not found; set OW_BL2_ROOT or OW_GAME_DIR");
         assert!(root.is_dir(), "BL2 install folder not found at {:?}", root);
 
         let discovered = DiscoveredStartupMovies::discover(&root);
