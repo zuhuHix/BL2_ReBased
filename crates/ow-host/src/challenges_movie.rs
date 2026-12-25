@@ -1325,13 +1325,14 @@ pub fn challenge_window_top(
         return 0;
     }
     let max_top = row_count.saturating_sub(entries);
+    let sel = selected.min(row_count.saturating_sub(1));
     let mut top = previous_top.min(max_top);
-    if selected < top {
-        top = selected;
-    } else if selected >= top.saturating_add(entries) {
-        top = selected.saturating_add(1).saturating_sub(entries);
+    if sel < top {
+        top = sel;
+    } else if sel >= top.saturating_add(entries) {
+        top = sel.saturating_add(1).saturating_sub(entries);
     }
-    top
+    top.min(max_top)
 }
 
 /// Computes a 0..=100 progress bar percentage for one [`ChallengeRowView`].
