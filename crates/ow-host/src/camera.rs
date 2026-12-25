@@ -46,6 +46,19 @@ pub const CAMERA_TRAUMA_MAX_PITCH_DEG: f32 = 2.8;
 pub const CAMERA_TRAUMA_MAX_YAW_DEG: f32 = 2.2;
 /// Maximum roll shake amplitude in degrees at trauma `1.0` (**UNVERIFIED** host stand-in).
 pub const CAMERA_TRAUMA_MAX_ROLL_DEG: f32 = 3.5;
+/// First-hour boss screen-shake tuning for Boom's Big Bertha cannonballs (**UNVERIFIED** host feel;
+/// AI-assisted (Antigravity / Gemini 4 Neon Medium)).
+pub const BIG_BERTHA_SHAKE_RADIUS_UU: f32 = 1800.0;
+/// Peak trauma intensity for Boom's Big Bertha cannonball blasts (**UNVERIFIED** host feel).
+pub const BIG_BERTHA_SHAKE_INTENSITY: f32 = 0.95;
+/// First-hour boss screen-shake radius for Bewm's Bonus Package MIRV clusters (**UNVERIFIED** host feel).
+pub const BONUS_PACKAGE_MIRV_SHAKE_RADIUS_UU: f32 = 950.0;
+/// Peak trauma intensity for Bewm's Bonus Package MIRV explosions (**UNVERIFIED** host feel).
+pub const BONUS_PACKAGE_MIRV_SHAKE_INTENSITY: f32 = 0.65;
+/// First-hour boss screen-shake radius for Captain Flynt's fiery leap/charge (**UNVERIFIED** host feel).
+pub const FLYNT_LEAP_SHAKE_RADIUS_UU: f32 = 1200.0;
+/// Peak trauma intensity for Captain Flynt's fiery leap/charge slam (**UNVERIFIED** host feel).
+pub const FLYNT_LEAP_SHAKE_INTENSITY: f32 = 0.80;
 /// Minimum safe vertical FOV in degrees for camera impulse/blend helpers (**UNVERIFIED**).
 pub const CAMERA_FOV_MIN_DEG: f32 = 40.0;
 /// Maximum safe vertical FOV in degrees for camera impulse/blend helpers (**UNVERIFIED**).
@@ -433,6 +446,21 @@ impl CombatCameraFeel {
         self.trauma = (self.trauma + added).clamp(0.0, 1.0);
         if dy.abs() > 1e-3 {
             self.trauma_yaw_sign = if dy >= 0.0 { 1.0 } else { -1.0 };
+        }
+        added
+    }
+
+    /// Adds distance-based explosion/boss screen-shake trauma with quadratic falloff
+    /// `(1 - distance_uu / radius_uu)^2` (tailored for Boom's Big Bertha cannonballs,
+    /// Bewm's Bonus Package MIRVs, and Captain Flynt's fiery leap/charge; **UNVERIFIED** host feel;
+    /// AI-assisted (Antigravity / Gemini 4 Neon Medium)).
+    ///
+    /// Rejects non-finite, negative `distance_uu`, non-positive `radius_uu`, non-positive `intensity`,
+    /// or `distance_uu >= radius_uu` cleanly with `0.0`.
+    pub fn add_explosion_shake(&mut self, distance_uu: f32, radius_uu: f32, intensity: f32) -> f32 {
+        let added = compute_explosion_shake_trauma(distance_uu, radius_uu, intensity);
+        if added > 0.0 {
+            self.trauma = (self.trauma + added).clamp(0.0, 1.0);
         }
         added
     }
@@ -850,6 +878,46 @@ fn sanitize_ads_render_fov_deg(fov_deg: f32, fallback: f32) -> f32 {
     base.clamp(ADS_FOV_MIN_DEG, CAMERA_FOV_MAX_DEG)
 }
 
+/// Evaluates quadratic distance-falloff trauma for an explosion or boss shockwave
+/// (`(1 - distance_uu / radius_uu)^2 * clamp(intensity, 0, 1)`), rejecting non-finite,
+/// negative distances, non-positive radius/intensity, and out-of-range blasts cleanly with `0.0`
+/// (**UNVERIFIED** host feel; AI-assisted (Antigravity / Gemini 4 Neon Medium)).
+pub fn compute_explosion_shake_trauma(distance_uu: f32, radius_uu: f32, intensity: f32) -> f32 {
+    if !distance_uu.is_finite()
+        || distance_uu < 0.0
+        || !radius_uu.is_finite()
+        || radius_uu <= 0.0
+        || !intensity.is_finite()
+        || intensity <= 0.0
+        || distance_uu >= radius_uu
+    {
+        return 0.0;
+    }
+    let linear = (1.0 - distance_uu / radius_uu).clamp(0.0, 1.0);
+    let added = intensity.clamp(0.0, 1.0) * linear * linear;
+    if added.is_finite() {
+        added.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn sample_trauma_shake_deg(trauma: f32, trauma_time: f32, yaw_sign: f32) -> (f32, f32, f32) {
+    if !trauma.is_finite() || trauma <= 0.0 || !trauma_time.is_finite() {
+        return (0.0, 0.0, 0.0);
+    }
+    let t = f64::from(trauma_time);
+    let intensity = trauma.clamp(0.0, 1.0) * trauma.clamp(0.0, 1.0);
+    let p = (sin_f64(t * 37.0) * 0.65 + cos_f64(t * 23.0) * 0.35) as f32;
+    let y = (cos_f64(t * 31.0) * 0.65 + sin_f64(t * 19.0) * 0.35) as f32;
+    let r = (sin_f64(t * 29.0 + 0.7) * 0.70 + cos_f64(t * 17.0) * 0.30) as f32;
+    (
+        sanitize_finite(p * CAMERA_TRAUMA_MAX_PITCH_DEG * intensity, 0.0),
+        sanitize_finite(y * CAMERA_TRAUMA_MAX_YAW_DEG * intensity * yaw_sign, 0.0),
+        sanitize_finite(r * CAMERA_TRAUMA_MAX_ROLL_DEG * intensity, 0.0),
+    )
+}
+
 /// Exact analytical 1D critically-damped spring around zero equilibrium (`zeta = 1.0`).
 ///
 /// Unconditionally stable for any finite `dt > 0` using `ow_core::num::exp_f64`, with zero
@@ -966,6 +1034,12 @@ pub struct CameraFeelSample {
     pub flinch_pitch_offset_deg: f32,
     /// Directional damage hit-flinch roll kick in degrees (`|roll| <= 2.5`).
     pub flinch_roll_offset_deg: f32,
+    /// Explosion/boss screen-shake pitch offset in degrees (**UNVERIFIED** host feel).
+    pub shake_pitch_offset_deg: f32,
+    /// Explosion/boss screen-shake yaw offset in degrees (**UNVERIFIED** host feel).
+    pub shake_yaw_offset_deg: f32,
+    /// Explosion/boss screen-shake roll offset in degrees (**UNVERIFIED** host feel).
+    pub shake_roll_offset_deg: f32,
 }
 
 impl Default for CameraFeelSample {
@@ -978,6 +1052,9 @@ impl Default for CameraFeelSample {
             landing_pitch_offset_deg: 0.0,
             flinch_pitch_offset_deg: 0.0,
             flinch_roll_offset_deg: 0.0,
+            shake_pitch_offset_deg: 0.0,
+            shake_yaw_offset_deg: 0.0,
+            shake_roll_offset_deg: 0.0,
         }
     }
 }
@@ -992,19 +1069,32 @@ impl CameraFeelSample {
             && self.landing_pitch_offset_deg.is_finite()
             && self.flinch_pitch_offset_deg.is_finite()
             && self.flinch_roll_offset_deg.is_finite()
+            && self.shake_pitch_offset_deg.is_finite()
+            && self.shake_yaw_offset_deg.is_finite()
+            && self.shake_roll_offset_deg.is_finite()
     }
 
-    /// Combined additive pitch offset in degrees (`landing_pitch_offset_deg + flinch_pitch_offset_deg`).
+    /// Combined additive pitch offset in degrees (`landing + flinch + explosion shake`).
     pub fn total_pitch_offset_deg(&self) -> f32 {
         sanitize_finite(
-            self.landing_pitch_offset_deg + self.flinch_pitch_offset_deg,
+            self.landing_pitch_offset_deg
+                + self.flinch_pitch_offset_deg
+                + self.shake_pitch_offset_deg,
             0.0,
         )
     }
 
-    /// Combined additive roll offset in degrees (`flinch_roll_offset_deg`).
+    /// Combined additive yaw offset in degrees (`shake_yaw_offset_deg`).
+    pub fn total_yaw_offset_deg(&self) -> f32 {
+        sanitize_finite(self.shake_yaw_offset_deg, 0.0)
+    }
+
+    /// Combined additive roll offset in degrees (`flinch_roll_offset_deg + shake_roll_offset_deg`).
     pub fn total_roll_offset_deg(&self) -> f32 {
-        sanitize_finite(self.flinch_roll_offset_deg, 0.0)
+        sanitize_finite(
+            self.flinch_roll_offset_deg + self.shake_roll_offset_deg,
+            0.0,
+        )
     }
 
     /// Converts positional/angular feel offsets into a [`CameraImpulseSample`] (additive FOV set to
@@ -1014,7 +1104,7 @@ impl CameraFeelSample {
         CameraImpulseSample {
             fov_offset_deg: sanitize_finite(self.sprint_fov_kick_deg, 0.0),
             pitch_offset_deg: self.total_pitch_offset_deg(),
-            yaw_offset_deg: 0.0,
+            yaw_offset_deg: self.total_yaw_offset_deg(),
             roll_offset_deg: self.total_roll_offset_deg(),
             eye_height_offset_uu: sanitize_finite(self.landing_z_offset_uu, 0.0),
         }
@@ -1035,7 +1125,10 @@ impl CameraFeelSample {
                 self.total_pitch_offset_deg() + sanitize_finite(combat.pitch_offset_deg, 0.0),
                 0.0,
             ),
-            yaw_offset_deg: sanitize_finite(combat.yaw_offset_deg, 0.0),
+            yaw_offset_deg: sanitize_finite(
+                self.total_yaw_offset_deg() + sanitize_finite(combat.yaw_offset_deg, 0.0),
+                0.0,
+            ),
             roll_offset_deg: sanitize_finite(
                 self.total_roll_offset_deg() + sanitize_finite(combat.roll_offset_deg, 0.0),
                 0.0,
@@ -1077,6 +1170,8 @@ pub struct CameraFeelState {
     flinch_pitch_spring: CriticallyDampedSpring,
     flinch_roll_spring: CriticallyDampedSpring,
     flinch_suppression: f32,
+    explosion_trauma: f32,
+    explosion_trauma_time: f32,
 }
 
 impl Default for CameraFeelState {
@@ -1100,6 +1195,8 @@ impl CameraFeelState {
             flinch_pitch_spring: CriticallyDampedSpring::default(),
             flinch_roll_spring: CriticallyDampedSpring::default(),
             flinch_suppression: 0.0,
+            explosion_trauma: 0.0,
+            explosion_trauma_time: 0.0,
         }
     }
 
@@ -1284,18 +1381,39 @@ impl CameraFeelState {
         self.trigger_damage_flinch(right, forward, intensity);
     }
 
-    /// True while any landing dip, damage flinch, sprint FOV kick, or ADS blend is non-zero.
+    /// Adds distance-based explosion/boss screen-shake trauma with quadratic falloff
+    /// `(1 - distance_uu / radius_uu)^2` (tailored for Boom's Big Bertha cannonballs,
+    /// Bewm's Bonus Package MIRVs, and Captain Flynt's fiery leap/charge; **UNVERIFIED** host feel;
+    /// AI-assisted (Antigravity / Gemini 4 Neon Medium)).
+    ///
+    /// Rejects non-finite, negative `distance_uu`, non-positive `radius_uu`, non-positive `intensity`,
+    /// or `distance_uu >= radius_uu` cleanly with `0.0`. Returns the finite trauma increment added.
+    pub fn add_explosion_shake(&mut self, distance_uu: f32, radius_uu: f32, intensity: f32) -> f32 {
+        let added = compute_explosion_shake_trauma(distance_uu, radius_uu, intensity);
+        if added > 0.0 {
+            self.explosion_trauma = (self.explosion_trauma + added).clamp(0.0, 1.0);
+        }
+        added
+    }
+
+    /// Current explosion/boss screen-shake trauma level in `0.0..=1.0`.
+    pub fn explosion_trauma(&self) -> f32 {
+        self.explosion_trauma
+    }
+
+    /// True while any landing dip, damage flinch, explosion shake, sprint FOV kick, or ADS blend is non-zero.
     pub fn is_active(&self) -> bool {
         self.landing_z_spring.is_active()
             || self.landing_pitch_spring.is_active()
             || self.flinch_pitch_spring.is_active()
             || self.flinch_roll_spring.is_active()
+            || self.explosion_trauma > 0.0
             || self.sprint_fov_kick_deg.abs() > 1e-4
             || self.ads_fov_blend > 1e-4
     }
 
-    /// Resets all transient camera feel springs, flinch, sprint FOV kick, and ADS blend while
-    /// preserving the user's configured [`Self::base_fov_deg`].
+    /// Resets all transient camera feel springs, flinch, explosion shake, sprint FOV kick, and ADS
+    /// blend while preserving the user's configured [`Self::base_fov_deg`].
     pub fn reset(&mut self) {
         self.sprint_fov_kick_deg = 0.0;
         self.ads_fov_blend = 0.0;
@@ -1304,6 +1422,8 @@ impl CameraFeelState {
         self.flinch_pitch_spring.reset();
         self.flinch_roll_spring.reset();
         self.flinch_suppression = 0.0;
+        self.explosion_trauma = 0.0;
+        self.explosion_trauma_time = 0.0;
     }
 
     /// Evaluates the current finite [`CameraFeelSample`] without advancing timers (**UNVERIFIED**).
@@ -1328,6 +1448,8 @@ impl CameraFeelState {
             .clamp(-DAMAGE_FLINCH_MAX_DEG, DAMAGE_FLINCH_MAX_DEG);
         let flinch_roll_offset_deg = sanitize_finite(self.flinch_roll_spring.value as f32, 0.0)
             .clamp(-DAMAGE_FLINCH_MAX_DEG, DAMAGE_FLINCH_MAX_DEG);
+        let (shake_pitch_offset_deg, shake_yaw_offset_deg, shake_roll_offset_deg) =
+            sample_trauma_shake_deg(self.explosion_trauma, self.explosion_trauma_time, 1.0);
 
         CameraFeelSample {
             effective_fov_deg,
@@ -1337,6 +1459,9 @@ impl CameraFeelState {
             landing_pitch_offset_deg,
             flinch_pitch_offset_deg,
             flinch_roll_offset_deg,
+            shake_pitch_offset_deg,
+            shake_yaw_offset_deg,
+            shake_roll_offset_deg,
         }
     }
 
@@ -1445,6 +1570,17 @@ impl CameraFeelState {
             self.flinch_suppression = (f64::from(self.flinch_suppression) * supp_keep) as f32;
             if !self.flinch_suppression.is_finite() || self.flinch_suppression < 1e-4 {
                 self.flinch_suppression = 0.0;
+            }
+
+            // 5. Explosion/boss screen-shake trauma decay.
+            if self.explosion_trauma > 0.0 {
+                let dt_shake = (dt as f32).min(MAX_IMPULSE_DT_SEC);
+                self.explosion_trauma_time = (self.explosion_trauma_time + dt_shake) % 1024.0;
+                self.explosion_trauma =
+                    (self.explosion_trauma - CAMERA_TRAUMA_DECAY_PER_SEC * dt_shake).max(0.0);
+                if self.explosion_trauma == 0.0 {
+                    self.explosion_trauma_time = 0.0;
+                }
             }
         }
         self.sample()

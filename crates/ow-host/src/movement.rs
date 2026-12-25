@@ -204,6 +204,12 @@ pub const PLAYER_MAX_KNOCKBACK_HORIZ_UU_S: f64 = 2400.0;
 /// Maximum upward player knockback launch clamp (uu/s) (HOST STAND-IN guardrail, UNVERIFIED).
 pub const PLAYER_MAX_KNOCKBACK_UP_UU_S: f64 = 1200.0;
 
+/// Brief ledge-drop jump forgiveness ("coyote-time") window in seconds so stepping off stairs or
+/// ledges (Liar's Berg, Flynt's ship, Sanctuary) still grants a crisp jump without allowing
+/// mid-air double-jumps (**UNVERIFIED** host movement feel stand-in;
+/// AI-assisted (Antigravity / Gemini 4 Neon Medium)).
+pub const COYOTE_TIME_WINDOW_SEC: f64 = 0.12;
+
 /// Evaluates Borderlands 2's exact `MT_Scale` attribute stack multiplier:
 /// `(1.0 + sum_positive_scale) / (1.0 - sum_negative_scale)` (`NATIVE_PLAYER_MOVEMENT.md` sec 2,
 /// `ow_attr::stack`; positive values multiply by `1 + pos`, negative values divide by `1 + |neg|`).
@@ -687,6 +693,8 @@ pub struct PlayerMovementController {
     pub sprint: PlayerSprintState,
     pub mode: PlayerMovementMode,
     pub fall_duration_sec: f64,
+    /// Remaining ledge-drop coyote-time jump window in seconds (**UNVERIFIED** host feel).
+    pub coyote_time_remaining_sec: f64,
     pub on_ladder: bool,
     pub knockback_velocity_uu_s: [f64; 3],
     pub skill_pos_scale: f64,
@@ -703,11 +711,17 @@ impl PlayerMovementController {
             sprint: PlayerSprintState::new(),
             mode: PlayerMovementMode::Standing,
             fall_duration_sec: 0.0,
+            coyote_time_remaining_sec: 0.0,
             on_ladder: false,
             knockback_velocity_uu_s: [0.0; 3],
             skill_pos_scale: 0.0,
             skill_neg_scale: 0.0,
         }
+    }
+
+    /// Remaining ledge-drop coyote-time jump forgiveness window in seconds (**UNVERIFIED**).
+    pub fn coyote_time_remaining_sec(&self) -> f64 {
+        self.coyote_time_remaining_sec
     }
 
     /// Sets passive skill `FootSpeed` `MT_Scale` modifier sums (e.g. Maya's Fleet `+0.50` -> `skill_pos_scale = 0.5`).
@@ -916,6 +930,7 @@ impl PlayerMovementController {
         // 5. Step either ladder climb or standard Mover ground/air/crouch/slope physics.
         let mut tick_events = mover::TickEvents::default();
         if self.on_ladder {
+            self.coyote_time_remaining_sec = 0.0;
             if input.move_input.jump {
                 // `Pawn.DoJump` on ladder: detach with Z velocity 0 and fall.
                 self.on_ladder = false;
@@ -945,23 +960,50 @@ impl PlayerMovementController {
             } else {
                 input.move_input
             };
-            // Injured players cannot jump (`WillowPlayerPawn` injured state).
-            if input.is_injured {
+            // Injured or dead players cannot jump (`WillowPlayerPawn` injured state).
+            if input.is_injured || input.is_dead {
                 step_in.jump = false;
+                self.coyote_time_remaining_sec = 0.0;
             }
             let was_walking = self.mover.physics == Physics::Walking;
             let jumped_now = was_walking && step_in.jump && !self.mover.is_crouched();
+            // Coyote-time ledge-drop forgiveness (**UNVERIFIED** host movement feel):
+            // grants a single crisp jump if the player stepped off a ledge within COYOTE_TIME_WINDOW_SEC.
+            let coyote_jumped = !was_walking
+                && self.mover.physics == Physics::Falling
+                && self.coyote_time_remaining_sec > 0.0
+                && step_in.jump
+                && !self.mover.is_crouched();
+            if coyote_jumped {
+                self.mover.velocity[2] = self.base_params.jump_z;
+                self.coyote_time_remaining_sec = 0.0;
+                self.fall_duration_sec = BL2_JUMP_FALL_DURATION_INIT_SEC;
+                step_in.jump = false;
+            }
             tick_events = self
                 .mover
                 .step_with_crouch(world, &step_in, effective_crouch_req, sprint_out.is_sprinting, dt);
+            if coyote_jumped {
+                tick_events.left_ground = true;
+            }
 
-            // Track `PlayerFallDuration` (`DoJump` stamps 0.5 s; ledge drop counts up from 0.0 s).
+            // Track `PlayerFallDuration` (`DoJump` stamps 0.5 s; ledge drop counts up from 0.0 s)
+            // and coyote-time window (refreshed on ground, cleared on jump, decayed while falling).
             if self.mover.physics == Physics::Walking {
                 self.fall_duration_sec = 0.0;
+                self.coyote_time_remaining_sec = if input.is_injured || input.is_dead {
+                    0.0
+                } else {
+                    COYOTE_TIME_WINDOW_SEC
+                };
             } else if jumped_now && tick_events.left_ground {
                 self.fall_duration_sec = BL2_JUMP_FALL_DURATION_INIT_SEC;
+                self.coyote_time_remaining_sec = 0.0;
+            } else if coyote_jumped {
+                self.coyote_time_remaining_sec = 0.0;
             } else {
                 self.fall_duration_sec += dt;
+                self.coyote_time_remaining_sec = (self.coyote_time_remaining_sec - dt).max(0.0);
             }
 
             // Apply deterministic decaying horizontal knockback impulse with swept CollisionWorld wall sliding.

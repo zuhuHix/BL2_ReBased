@@ -53,6 +53,11 @@ pub const RECORD: &str =
 /// `movement::mover::MovementParams::maya`). A host choice for the stand-in.
 pub const STEP_UP: f64 = 35.0;
 
+/// Maximum triangle expansions allowed in [`NavMap::find_path`] A* before aborting with
+/// [`NavError::NoPath`] so malformed or huge meshes never stall or loop infinitely
+/// (**UNVERIFIED** host safety bound; AI-assisted (Antigravity / Gemini 4 Neon Medium)).
+pub const MAX_NAVMESH_ASTAR_EXPANSIONS: usize = 8192;
+
 /// Which point a query could not place.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -485,22 +490,41 @@ impl NavMap {
         let n = hi - lo;
         let mut cost = vec![f64::INFINITY; n];
         let mut came = vec![usize::MAX; n];
+        let mut closed = vec![false; n];
         let mut open = BinaryHeap::new();
+        let mut expansions = 0usize;
         cost[from - lo] = 0.0;
         open.push(Reverse((
             Cost(dist(Self::centroid(mesh, from), goal)),
             from,
         )));
         while let Some(Reverse((_, t))) = open.pop() {
+            if closed[t - lo] {
+                continue;
+            }
+            closed[t - lo] = true;
+            expansions += 1;
             if t == to {
                 let mut path = vec![t];
                 let mut at = t;
-                while at != from {
-                    at = came[at - lo];
+                let mut guard = 0usize;
+                while at != from && guard < n {
+                    let prev = came[at - lo];
+                    if prev == usize::MAX || prev < lo || prev >= hi {
+                        return Err(NavError::NoPath);
+                    }
+                    at = prev;
                     path.push(at);
+                    guard += 1;
+                }
+                if at != from {
+                    return Err(NavError::NoPath);
                 }
                 path.reverse();
                 return Ok(path);
+            }
+            if expansions >= MAX_NAVMESH_ASTAR_EXPANSIONS {
+                return Err(NavError::NoPath);
             }
             let here = Self::centroid(mesh, t);
             for &nb in &mesh.polys[t].neighbours {
@@ -508,6 +532,7 @@ impl NavMap {
                 if nb == NONE
                     || u < lo
                     || u >= hi
+                    || closed[u - lo]
                     || !usable(u)
                     || Self::portal(mesh, t, u).is_none()
                 {
@@ -2478,6 +2503,196 @@ impl PatrolLoopState {
             arrived_node,
             is_dwelling: false,
             laps_completed: self.laps_completed,
+        }
+    }
+}
+
+// =================================================================================================
+// Wave 3 (w3-movement-nav-feel): Deterministic Stuck Detection & Recovery Nudge
+// AI-assisted (Antigravity / Gemini 4 Neon Medium).
+//
+// Status: UNVERIFIED in the running game (AGENTS.md rules 4 & 7).
+// Stuck progress window, lateral recovery nudge velocity, and bounded repath/abort escalation
+// are deterministic clean-room host stand-ins preventing Claptrap and enemies from wedging on
+// Liar's Berg stairs, Flynt's ship ramps, or Three Horns rocks.
+// =================================================================================================
+
+/// Default observation window (seconds) before flagging a non-advancing pawn as stuck (**UNVERIFIED**).
+pub const DEFAULT_STUCK_WINDOW_SEC: f64 = 0.75;
+
+/// Minimum planar progress (uu) expected within [`DEFAULT_STUCK_WINDOW_SEC`] (**UNVERIFIED**).
+pub const DEFAULT_STUCK_MIN_PROGRESS_UU: f64 = 18.0;
+
+/// Default lateral recovery nudge speed (uu/s) applied perpendicular to desired travel (**UNVERIFIED**).
+pub const DEFAULT_STUCK_NUDGE_SPEED_UU_S: f64 = 140.0;
+
+/// Maximum consecutive lateral nudges before escalating to a repath request (**UNVERIFIED**).
+pub const DEFAULT_STUCK_MAX_NUDGES: u32 = 3;
+
+/// Configuration for [`NavStuckDetector`] (**UNVERIFIED** host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StuckRecoveryConfig {
+    pub stuck_window_sec: f64,
+    pub min_progress_uu: f64,
+    pub nudge_speed_uu_s: f64,
+    pub max_nudges: u32,
+}
+
+impl Default for StuckRecoveryConfig {
+    fn default() -> Self {
+        Self {
+            stuck_window_sec: DEFAULT_STUCK_WINDOW_SEC,
+            min_progress_uu: DEFAULT_STUCK_MIN_PROGRESS_UU,
+            nudge_speed_uu_s: DEFAULT_STUCK_NUDGE_SPEED_UU_S,
+            max_nudges: DEFAULT_STUCK_MAX_NUDGES,
+        }
+    }
+}
+
+/// Recovery action emitted by [`NavStuckDetector::update`] (**UNVERIFIED** host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum StuckRecoveryAction {
+    /// Pawn is advancing normally (or not attempting to move).
+    Clear,
+    /// Pawn stalled; apply bounded perpendicular recovery nudge velocity `[vx, vy]` (uu/s).
+    Nudge { velocity_xy: [f64; 2], attempt: u32 },
+    /// Nudges exhausted once; caller should recompute the path around the obstacle.
+    RepathRequested,
+    /// Target remains unreachable after repath + nudges; abort cleanly without looping infinitely.
+    UnreachableAbort,
+}
+
+/// Deterministic stuck-detection and recovery-nudge controller for companions (Claptrap) and
+/// enemies traversing stairs, ship ramps, and uneven terrain (**UNVERIFIED** host stand-in;
+/// AI-assisted (Antigravity / Gemini 4 Neon Medium)).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NavStuckDetector {
+    anchor_pos: Option<V3>,
+    elapsed_sec: f64,
+    nudge_attempts: u32,
+    repath_attempts: u32,
+    last_side_sign: f64,
+}
+
+impl Default for NavStuckDetector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NavStuckDetector {
+    /// Creates an idle stuck detector with zero accumulated stall time.
+    pub fn new() -> Self {
+        Self {
+            anchor_pos: None,
+            elapsed_sec: 0.0,
+            nudge_attempts: 0,
+            repath_attempts: 0,
+            last_side_sign: -1.0,
+        }
+    }
+
+    /// Resets anchor position, stall timer, and nudge/repath counters cleanly (e.g. on new goal).
+    pub fn reset(&mut self) {
+        self.anchor_pos = None;
+        self.elapsed_sec = 0.0;
+        self.nudge_attempts = 0;
+        self.repath_attempts = 0;
+        self.last_side_sign = -1.0;
+    }
+
+    /// Number of lateral recovery nudges emitted since the last progress or reset.
+    pub fn nudge_attempts(&self) -> u32 {
+        self.nudge_attempts
+    }
+
+    /// Number of repath escalations emitted since the last progress or reset.
+    pub fn repath_attempts(&self) -> u32 {
+        self.repath_attempts
+    }
+
+    /// Advances stuck detection by `dt_sec` and returns a deterministic [`StuckRecoveryAction`].
+    /// Non-finite coordinates, direction vectors, or `dt_sec <= 0.0` are safely ignored.
+    pub fn update(
+        &mut self,
+        current_pos: V3,
+        desired_dir_xy: [f64; 2],
+        is_attempting_move: bool,
+        cfg: &StuckRecoveryConfig,
+        dt_sec: f64,
+    ) -> StuckRecoveryAction {
+        if !is_attempting_move || !is_finite_v3(current_pos) {
+            self.anchor_pos = if is_finite_v3(current_pos) {
+                Some(current_pos)
+            } else {
+                None
+            };
+            self.elapsed_sec = 0.0;
+            return StuckRecoveryAction::Clear;
+        }
+
+        let dt = sanitize_patrol_dt(dt_sec);
+        if dt <= 0.0 {
+            return StuckRecoveryAction::Clear;
+        }
+
+        let window = sanitize_pos(cfg.stuck_window_sec, DEFAULT_STUCK_WINDOW_SEC, 30.0);
+        let min_progress = sanitize_pos(cfg.min_progress_uu, DEFAULT_STUCK_MIN_PROGRESS_UU, 512.0);
+        let nudge_speed = sanitize_pos(cfg.nudge_speed_uu_s, DEFAULT_STUCK_NUDGE_SPEED_UU_S, 1000.0);
+
+        let Some(anchor) = self.anchor_pos else {
+            self.anchor_pos = Some(current_pos);
+            self.elapsed_sec = 0.0;
+            return StuckRecoveryAction::Clear;
+        };
+
+        if dist_xy(anchor, current_pos) >= min_progress {
+            self.anchor_pos = Some(current_pos);
+            self.elapsed_sec = 0.0;
+            self.nudge_attempts = 0;
+            self.repath_attempts = 0;
+            return StuckRecoveryAction::Clear;
+        }
+
+        self.elapsed_sec += dt;
+        if self.elapsed_sec < window {
+            return StuckRecoveryAction::Clear;
+        }
+
+        // Stall window expired without sufficient planar progress.
+        self.elapsed_sec = 0.0;
+        self.anchor_pos = Some(current_pos);
+
+        if self.nudge_attempts < cfg.max_nudges {
+            self.nudge_attempts = self.nudge_attempts.saturating_add(1);
+            self.last_side_sign = -self.last_side_sign;
+            let (ux, uy) = if desired_dir_xy[0].is_finite() && desired_dir_xy[1].is_finite() {
+                let len_sq =
+                    desired_dir_xy[0] * desired_dir_xy[0] + desired_dir_xy[1] * desired_dir_xy[1];
+                if len_sq.is_finite() && len_sq > 1e-10 {
+                    let inv = 1.0 / sqrt_f64(len_sq);
+                    (desired_dir_xy[0] * inv, desired_dir_xy[1] * inv)
+                } else {
+                    (1.0, 0.0)
+                }
+            } else {
+                (1.0, 0.0)
+            };
+            // Perpendicular lateral nudge alternating left/right.
+            let vx = -uy * self.last_side_sign * nudge_speed;
+            let vy = ux * self.last_side_sign * nudge_speed;
+            return StuckRecoveryAction::Nudge {
+                velocity_xy: [vx, vy],
+                attempt: self.nudge_attempts,
+            };
+        }
+
+        if self.repath_attempts == 0 {
+            self.repath_attempts = 1;
+            self.nudge_attempts = 0;
+            StuckRecoveryAction::RepathRequested
+        } else {
+            StuckRecoveryAction::UnreachableAbort
         }
     }
 }
