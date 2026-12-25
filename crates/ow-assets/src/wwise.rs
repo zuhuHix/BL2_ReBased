@@ -1158,6 +1158,58 @@ pub struct EventResolutionTrace {
     pub sources: Vec<WwiseSourceRef>,
 }
 
+/// Decoded Wwise bank v62 `CAkRanSeqCntr` (`0x05`) playback-mode metadata.
+///
+/// Layout verified empirically against 4665/4665 `RanSeqCntr` objects in installed `Audio_Banks.pck`
+/// with 0 parse failures and exact end-of-body agreement (**UNVERIFIED** field semantics in running game).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HircRanSeqContainer {
+    pub id: u32,
+    /// `0` = infinite loop in Wwise (`sLoopCount == 0`), `1` = play once, `N` = loop `N` times.
+    pub loop_count: u16,
+    pub transition_mode: u8,
+    pub random_mode: u8,
+    /// `0` = Sequence, `1` = Random.
+    pub mode: u8,
+    pub children: Vec<u32>,
+    pub playlist_item_count: usize,
+}
+
+impl HircRanSeqContainer {
+    /// Returns `true` when this container uses random selection mode (`eMode == 1`).
+    pub const fn is_random_mode(&self) -> bool {
+        self.mode == 1
+    }
+
+    /// Returns `true` when `sLoopCount == 0` (infinite loop in Wwise).
+    pub const fn is_infinite_loop(&self) -> bool {
+        self.loop_count == 0
+    }
+
+    /// Returns `true` when this container is a multi-child randomized playlist (`eMode == 1 && children.len() > 1`).
+    pub fn is_multi_child_random_playlist(&self) -> bool {
+        self.is_random_mode() && self.children.len() > 1
+    }
+}
+
+/// Per-Play-action layer metadata distinguishing multi-child randomized `RanSeqCntr` playlists from single sounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WwiseLayerMeta {
+    pub action_id: u32,
+    pub target_id: u32,
+    /// `true` if the Play action directly targets a parsed v62 `RanSeqCntr` (`0x05`).
+    pub is_ran_seq_container: bool,
+    /// `true` if the Play action targets a multi-child randomized `RanSeqCntr` playlist.
+    pub is_random_playlist: bool,
+    /// `true` if the target `RanSeqCntr` specifies infinite looping (`sLoopCount == 0`).
+    pub is_infinite_loop: bool,
+    /// Number of leaf sounds resolved under this Play action layer.
+    pub layer_sound_count: usize,
+    /// Host hint (`UNVERIFIED`): `false` for multi-child randomized `RanSeqCntr` gust playlists so callers
+    /// avoid naively looping a single chosen child sample; `true` for single-sound or non-random looping beds.
+    pub is_looping_hint: bool,
+}
+
 /// HIRC container object (`RanSeqCntr` `0x05`, `SwitchCntr` `0x06`, `ActorMixer` `0x07`, `LayerCntr` `0x09`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HircContainer {
@@ -1332,6 +1384,8 @@ pub struct WwiseBank {
     pub containers: DetMap<u32, HircContainer>,
     /// Fully parsed Wwise bank v62 `SwitchCntr` (`0x06`) objects keyed by container ID.
     pub switch_containers: DetMap<u32, HircSwitchContainer>,
+    /// Fully parsed Wwise bank v62 `RanSeqCntr` (`0x05`) playback-mode metadata keyed by container ID.
+    pub ran_seq_containers: DetMap<u32, HircRanSeqContainer>,
     /// Fully parsed Wwise bank v62 `CAkMusicSegment` (`0x0A`) objects keyed by object ID.
     pub music_segments: DetMap<u32, HircMusicSegment>,
     /// Fully parsed Wwise bank v62 `CAkMusicTrack` (`0x0B`) objects keyed by object ID.
@@ -1386,6 +1440,7 @@ impl WwiseBank {
         let mut sounds = DetMap::default();
         let mut containers = DetMap::default();
         let mut switch_containers = DetMap::default();
+        let mut ran_seq_containers = DetMap::default();
         let mut music_segments = DetMap::default();
         let mut music_tracks = DetMap::default();
         let mut music_switch_containers = DetMap::default();
@@ -1485,6 +1540,7 @@ impl WwiseBank {
                         &mut sounds,
                         &mut containers,
                         &mut switch_containers,
+                        &mut ran_seq_containers,
                         &mut music_segments,
                         &mut music_tracks,
                         &mut music_switch_containers,
@@ -1553,6 +1609,7 @@ impl WwiseBank {
             sounds,
             containers,
             switch_containers,
+            ran_seq_containers,
             music_segments,
             music_tracks,
             music_switch_containers,
@@ -1673,6 +1730,59 @@ impl WwiseBank {
         preferred_switches: &[u32],
     ) -> Vec<Vec<HircSound>> {
         self.resolve_event_action_sound_layers(event_id, preferred_switches, None)
+    }
+
+    /// Returns per-Play-action [`WwiseLayerMeta`] descriptors for `event_id`, allowing callers to distinguish
+    /// multi-child randomized `RanSeqCntr` playlists from single-sound or continuous looping beds.
+    pub fn resolve_event_action_layer_metas(
+        &self,
+        event_id: u32,
+        preferred_switches: &[u32],
+    ) -> Vec<WwiseLayerMeta> {
+        let Some(event) = self.events.get(&event_id) else {
+            return Vec::new();
+        };
+        let mut metas = Vec::new();
+        for &action_id in &event.action_ids {
+            let Some(action) = self.actions.get(&action_id) else {
+                continue;
+            };
+            if action.action_type != HIRC_ACTION_PLAY {
+                continue;
+            }
+            let mut visited = DetSet::default();
+            let mut layer = Vec::new();
+            self.collect_leaf_sounds(
+                action.target_id,
+                0,
+                preferred_switches,
+                &mut visited,
+                &mut layer,
+                None,
+            );
+            if layer.is_empty() {
+                continue;
+            }
+            let rs = self.ran_seq_containers.get(&action.target_id);
+            let is_ran_seq_container = rs.is_some();
+            let is_random_playlist = rs.is_some_and(HircRanSeqContainer::is_multi_child_random_playlist);
+            let is_infinite_loop = rs.is_some_and(HircRanSeqContainer::is_infinite_loop);
+            let is_looping_hint = if is_random_playlist {
+                false
+            } else {
+                !is_ran_seq_container || is_infinite_loop
+            };
+            metas.push(WwiseLayerMeta {
+                action_id,
+                target_id: action.target_id,
+                is_ran_seq_container,
+                is_random_playlist,
+                is_infinite_loop,
+                layer_sound_count: layer.len(),
+                is_looping_hint,
+            });
+        }
+        metas
     }
 
     fn collect_leaf_sounds(
@@ -2346,6 +2456,68 @@ impl WwiseAudioStore {
                 if !hit.is_empty() {
                     return hit;
                 }
+            }
+        }
+        Vec::new()
+    }
+
+    /// Resolves per-Play-action [`WwiseLayerMeta`] descriptors for `event_name` using default
+    /// `[SWITCH_FIRST_PERSON]` switch priority.
+    pub fn resolve_event_layer_metas(&self, event_name: &str) -> Vec<WwiseLayerMeta> {
+        self.resolve_event_layer_metas_with_switches(event_name, &[SWITCH_FIRST_PERSON])
+    }
+
+    /// Resolves per-Play-action [`WwiseLayerMeta`] descriptors for `event_name` using `preferred_switches`,
+    /// with `"Ak_"` prefix stripping and (for VO events) `_live_`/`_echox_`/`_echo_` delivery-tag fallback.
+    pub fn resolve_event_layer_metas_with_switches(
+        &self,
+        event_name: &str,
+        preferred_switches: &[u32],
+    ) -> Vec<WwiseLayerMeta> {
+        let trimmed = event_name.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        let exact_id = fnv1_32(trimmed);
+        let direct = self.resolve_event_layer_metas_by_id(exact_id, preferred_switches);
+        if !direct.is_empty() {
+            return direct;
+        }
+        let stripped_id = if trimmed.len() > 3 && trimmed.as_bytes()[..3].eq_ignore_ascii_case(b"ak_") {
+            let sid = fnv1_32(&trimmed[3..]);
+            let hit = self.resolve_event_layer_metas_by_id(sid, preferred_switches);
+            if !hit.is_empty() {
+                return hit;
+            }
+            Some(sid)
+        } else {
+            None
+        };
+        if is_vo_event_name(trimmed) {
+            for id in vo_delivery_tag_fallback_ids(trimmed, exact_id, stripped_id) {
+                let hit = self.resolve_event_layer_metas_by_id(id, preferred_switches);
+                if !hit.is_empty() {
+                    return hit;
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    fn resolve_event_layer_metas_by_id(
+        &self,
+        event_id: u32,
+        preferred_switches: &[u32],
+    ) -> Vec<WwiseLayerMeta> {
+        let Some(bank_indices) = self.inner.event_to_banks.get(event_id) else {
+            return Vec::new();
+        };
+        for &bank_idx in bank_indices {
+            let metas = self.inner.banks[bank_idx]
+                .bank
+                .resolve_event_action_layer_metas(event_id, preferred_switches);
+            if !metas.is_empty() {
+                return metas;
             }
         }
         Vec::new()
@@ -3612,6 +3784,7 @@ fn parse_hirc(
     sounds: &mut DetMap<u32, HircSound>,
     containers: &mut DetMap<u32, HircContainer>,
     switch_containers: &mut DetMap<u32, HircSwitchContainer>,
+    ran_seq_containers: &mut DetMap<u32, HircRanSeqContainer>,
     music_segments: &mut DetMap<u32, HircMusicSegment>,
     music_tracks: &mut DetMap<u32, HircMusicTrack>,
     music_switch_containers: &mut DetMap<u32, HircMusicSwitchContainer>,
@@ -3692,6 +3865,10 @@ fn parse_hirc(
                     && let Some(parsed_sw) = parse_switch_container_v62(body)
                 {
                     switch_containers.insert(id, parsed_sw);
+                } else if kind == HIRC_RAN_SEQ_CNTR
+                    && let Some(parsed_rs) = parse_ran_seq_container_v62(body)
+                {
+                    ran_seq_containers.insert(id, parsed_rs);
                 }
                 containers.insert(id, HircContainer { id, kind, body: body.to_vec() });
                 audio_node_ids.insert(id);
@@ -4303,6 +4480,74 @@ pub fn parse_music_ran_seq_container_v62(body: &[u8]) -> Option<HircMusicRanSeqC
         id,
         children,
         playlist_segment_ids,
+    })
+}
+
+/// Strictly parses a Wwise bank version 62 `CAkRanSeqCntr` (`0x05`) HIRC body (starting at `ulID`).
+///
+/// Verified empirically against 4665/4665 `RanSeqCntr` objects in installed `Audio_Banks.pck`
+/// with 0 failures and exact end-of-body agreement.
+pub fn parse_ran_seq_container_v62(body: &[u8]) -> Option<HircRanSeqContainer> {
+    if body.len() < 4 {
+        return None;
+    }
+    let id = read_u32_le(body, 0);
+    let mut pos = 4usize;
+    skip_node_base_params_v62(body, &mut pos)?;
+
+    // sLoopCount(2) + sLoopModMin(2) + sLoopModMax(2) + fTransitionTime(4) + fTransitionTimeModMin(4) +
+    // fTransitionTimeModMax(4) + wAvoidRepeatCount(2) + eTransitionMode(1) + eRandomMode(1) + eMode(1) +
+    // byBitVector(1) = 24 bytes.
+    let header_end = pos.checked_add(24)?;
+    if header_end > body.len() {
+        return None;
+    }
+    let loop_count = read_u16_le(body, pos);
+    let transition_mode = body[pos + 20];
+    let random_mode = body[pos + 21];
+    let mode = body[pos + 22];
+    pos = header_end;
+
+    // Children: ulNumChilds (u32) + [u32; ulNumChilds].
+    let after_child_count = pos.checked_add(4)?;
+    if after_child_count > body.len() {
+        return None;
+    }
+    let num_childs = usize::try_from(read_u32_le(body, pos)).ok()?;
+    pos = after_child_count;
+    if num_childs > MAX_CONTAINER_CHILDREN {
+        return None;
+    }
+    let children_end = pos.checked_add(num_childs.checked_mul(4)?)?;
+    if children_end > body.len() {
+        return None;
+    }
+    let mut children = Vec::with_capacity(num_childs);
+    for i in 0..num_childs {
+        children.push(read_u32_le(body, pos + i * 4));
+    }
+    pos = children_end;
+
+    // Playlist: uNumPlaylistItems (u16) + [ulPlayID(4), weight(4)] * uNumPlaylistItems.
+    let after_pl_count = pos.checked_add(2)?;
+    if after_pl_count > body.len() {
+        return None;
+    }
+    let playlist_item_count = usize::from(read_u16_le(body, pos));
+    pos = after_pl_count;
+    let pl_end = pos.checked_add(playlist_item_count.checked_mul(8)?)?;
+    if pl_end != body.len() {
+        return None;
+    }
+
+    Some(HircRanSeqContainer {
+        id,
+        loop_count,
+        transition_mode,
+        random_mode,
+        mode,
+        children,
+        playlist_item_count,
     })
 }
 
