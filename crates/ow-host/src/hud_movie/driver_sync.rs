@@ -1,3 +1,9 @@
+use super::driver_core::{
+    HUD_DENIED_TOAST_DEFAULT_DURATION_SEC, HUD_DENIED_TOAST_FADE_OUT_SEC,
+    HUD_DENIED_TOAST_MAX_DURATION_SEC, HUD_DENIED_TOAST_MIN_DURATION_SEC,
+    HUD_DENIED_TOAST_ROOT_CLIP, HUD_DENIED_TOAST_ROOT_DEPTH, HUD_DENIED_TOAST_STAGE_RECT,
+    parse_pickup_denied_status_toast, scrub_hud_stat_text,
+};
 use super::*;
 
 impl Bl2HudDriver {
@@ -2221,10 +2227,16 @@ impl Bl2HudDriver {
                     for idx in 0..MAX_GROUND_LOOT_STAT_ROWS {
                         let stat_clip = format!("{HUD_GROUND_LOOT_CARD_CLIP}.stat{}", idx + 1);
                         if let Some(row) = card.stat_rows.get(idx) {
+                            let clean_value = scrub_hud_stat_text(&row.value);
+                            let value_color = match row.compare {
+                                HudLootCompareArrow::Better => "#68FF82",
+                                HudLootCompareArrow::Worse => "#FF6E6E",
+                                HudLootCompareArrow::Equal | HudLootCompareArrow::None => "#E6E6E6",
+                            };
                             let label_html = escape_card_html(&row.label);
                             let main_html = format!(
-                                "<font face=\"$WillowBody\" size=\"15\" color=\"#E6E6E6\"><b>{}</b></font>",
-                                escape_card_html(&row.value)
+                                "<font face=\"$WillowBody\" size=\"15\" color=\"{value_color}\"><b>{}</b></font>",
+                                escape_card_html(&clean_value)
                             );
                             let arrow_label = row.compare.frame_label();
                             let icon_label = row.resolved_icon_label();
@@ -2461,7 +2473,10 @@ impl Bl2HudDriver {
             let divider_y = cur_y + 2.0;
             cur_y += 8.0;
             let prompt_y = cur_y;
-            cur_y += 24.0;
+            let combined_prompt_chars = desired_body.primary_prompt.len()
+                + desired_body.hold_prompt.as_deref().map_or(0, |s| s.len() + 7);
+            let prompt_h = if combined_prompt_chars > 36 { 38.0 } else { 24.0 };
+            cur_y += prompt_h;
             let hold_bar_y = if has_hold {
                 let y = cur_y + 2.0;
                 cur_y += 14.0;
@@ -2573,7 +2588,7 @@ impl Bl2HudDriver {
                 &[AsValue::Number(CARD_W - 10.0), AsValue::Number(divider_y)],
             )?;
 
-            // 2. Redraw vector comparison arrows (`+1` green up, `-1` red down, `0` neutral bar).
+            // 2. Redraw vector comparison arrows (`+1` green ▲, `-1` red ▼, `0` neutral `=` double-bar).
             let arr_clip = format!("{ROOT}.arrows");
             self.invoke_raw(player, &format!("{arr_clip}.clear"), &[])?;
             for (idx, row) in desired_body.stat_rows.iter().enumerate() {
@@ -2600,16 +2615,26 @@ impl Bl2HudDriver {
                         &down_tri,
                     )?;
                 } else {
-                    let neutral = rect_pts(ax - 4.5, ay - 1.5, ax + 4.5, ay + 1.5);
+                    let eq_top = rect_pts(ax - 4.5, ay - 3.0, ax + 4.5, ay - 1.0);
+                    let eq_bot = rect_pts(ax - 4.5, ay + 1.0, ax + 4.5, ay + 3.0);
                     self.draw_boss_card_polygon(
                         player,
                         &arr_clip,
                         ARROW_NEUTRAL_RGB,
                         ARROW_NEUTRAL_ALPHA,
                         None,
-                        &neutral,
+                        &eq_top,
+                    )?;
+                    self.draw_boss_card_polygon(
+                        player,
+                        &arr_clip,
+                        ARROW_NEUTRAL_RGB,
+                        ARROW_NEUTRAL_ALPHA,
+                        None,
+                        &eq_bot,
                     )?;
                 }
+                self.set_string(player, &format!("{ROOT}.stat{idx}_arrow"), row.arrow_glyph())?;
             }
 
             // 3. Populate header, level, manufacturer/type, and cash value TextFields.
@@ -2668,11 +2693,12 @@ impl Bl2HudDriver {
                 self.set_bool(player, &format!("{ROOT}.value_tf._visible"), false)?;
             }
 
-            // 4. Populate up to 5 stat rows and hide unused rows.
+            // 4. Populate up to 5 stat rows (scrubbing NaN/Inf tokens) and hide unused rows.
             for idx in 0..GROUND_LOOT_CARD_MAX_STAT_ROWS {
                 let lbl_tf = format!("{ROOT}.stat{idx}_lbl");
                 let val_tf = format!("{ROOT}.stat{idx}_val");
                 if let Some(row) = desired_body.stat_rows.get(idx) {
+                    let clean_val = scrub_hud_stat_text(&row.value_text);
                     let lbl_html = format!(
                         "<font face=\"$WillowBody\" size=\"13\" color=\"#C6D8E8\">{}</font>",
                         escape_card_html(&row.label)
@@ -2686,7 +2712,7 @@ impl Bl2HudDriver {
                     };
                     let val_html = format!(
                         "<p align=\"right\"><font face=\"$WillowCompact\" size=\"14\" color=\"{val_color}\"><b>{}</b></font></p>",
-                        escape_card_html(&row.value_text)
+                        escape_card_html(&clean_val)
                     );
                     self.set_string(player, &format!("{lbl_tf}.htmlText"), &lbl_html)?;
                     self.set_string(player, &format!("{val_tf}.htmlText"), &val_html)?;
@@ -2697,6 +2723,7 @@ impl Bl2HudDriver {
                     self.set_string(player, &format!("{val_tf}.htmlText"), "")?;
                     self.set_bool(player, &format!("{lbl_tf}._visible"), false)?;
                     self.set_bool(player, &format!("{val_tf}._visible"), false)?;
+                    self.set_string(player, &format!("{ROOT}.stat{idx}_arrow"), "")?;
                 }
             }
 
@@ -2728,12 +2755,22 @@ impl Bl2HudDriver {
                 self.set_bool(player, &format!("{ROOT}.flavor_tf._visible"), false)?;
             }
 
-            // 6. Primary + optional Hold-to-Equip prompts & hold bar geometry.
+            // 6. Primary (highlighting full-backpack capacity warnings in red `#FF5A5A`, UNVERIFIED)
+            //    + optional Hold-to-Equip / Take All prompts & hold bar geometry.
+            let is_backpack_full_prompt = desired_body
+                .primary_prompt
+                .to_ascii_lowercase()
+                .contains("full");
+            let primary_color = if is_backpack_full_prompt {
+                "#FF5A5A"
+            } else {
+                "#FFFFFF"
+            };
             let mut prompt_html = String::new();
             if !desired_body.primary_prompt.is_empty() {
                 let _ = write!(
                     prompt_html,
-                    "<font face=\"$WillowCompact\" size=\"14\" color=\"#FFFFFF\"><b>{}</b></font>",
+                    "<font face=\"$WillowCompact\" size=\"14\" color=\"{primary_color}\"><b>{}</b></font>",
                     escape_card_html(&desired_body.primary_prompt)
                 );
             }
@@ -2750,8 +2787,10 @@ impl Bl2HudDriver {
                 );
             }
             self.set_number(player, &format!("{ROOT}.prompt_tf._y"), prompt_y)?;
+            self.set_number(player, &format!("{ROOT}.prompt_tf._height"), prompt_h)?;
             self.set_string(player, &format!("{ROOT}.prompt_tf.htmlText"), &prompt_html)?;
             self.set_bool(player, &format!("{ROOT}.prompt_tf._visible"), !prompt_html.is_empty())?;
+            self.set_bool(player, &format!("{ROOT}.backpackFull"), is_backpack_full_prompt)?;
 
             let track_clip = format!("{ROOT}.hold_track");
             let fill_clip = format!("{ROOT}.hold_fill");
@@ -2818,6 +2857,384 @@ impl Bl2HudDriver {
             self.last.weapon_card_visible = Some(true);
         }
 
+        Ok(())
+    }
+
+    /// Creates (once) and updates persistent `_root.__ow_denied_toast` for Full-Backpack /
+    /// Ammo-Full pickup refusals (Wave 8A #5, AI-assisted (Antigravity / remote zuhuPC worker);
+    /// **UNVERIFIED** live layout, colors, and timings).
+    ///
+    /// Deduplication & coalescing:
+    /// - If `_root.__ow_denied_toast` is already visible with the same `dedupe_key`, refreshes
+    ///   `remainingSec`, snaps `_alpha` cleanly back to `100.0`, increments `repeatCount`, and
+    ///   updates detail text only if it changed — zero clip stacking and zero visibility flicker.
+    /// - If a different `dedupe_key` arrives while visible, swaps content cleanly in-place on the
+    ///   same single persistent clip (`createdCount` stays `1`).
+    pub(super) fn sync_pickup_denied_toast_clip(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        dedupe_key: &str,
+        header: &str,
+        detail: &str,
+        duration_sec: f32,
+    ) -> Result<(), MovieError> {
+        const ROOT: &str = HUD_DENIED_TOAST_ROOT_CLIP;
+        const TOAST_W: f64 = HUD_DENIED_TOAST_STAGE_RECT[2] - HUD_DENIED_TOAST_STAGE_RECT[0];
+        const TOAST_H: f64 = HUD_DENIED_TOAST_STAGE_RECT[3] - HUD_DENIED_TOAST_STAGE_RECT[1];
+        const BG_RGB: u32 = 0x160C10;
+        const BG_ALPHA: f64 = 93.0;
+        const BACKPACK_ACCENT_RGB: u32 = 0xFF4242;
+        const AMMO_ACCENT_RGB: u32 = 0xFFB830;
+
+        let clean_header = header.trim();
+        let clean_detail = detail.trim();
+        if clean_header.is_empty() && clean_detail.is_empty() {
+            return Ok(());
+        }
+        let clean_key = if dedupe_key.trim().is_empty() {
+            clean_header.to_ascii_lowercase()
+        } else {
+            dedupe_key.trim().to_ascii_lowercase()
+        };
+        let dur = if duration_sec.is_finite() && duration_sec > 0.0 {
+            duration_sec.clamp(
+                HUD_DENIED_TOAST_MIN_DURATION_SEC,
+                HUD_DENIED_TOAST_MAX_DURATION_SEC,
+            )
+        } else {
+            HUD_DENIED_TOAST_DEFAULT_DURATION_SEC
+        };
+
+        let existing_name = player
+            .get_variable(self.movie, &format!("{ROOT}._name"))
+            .ok();
+        let clip_exists = matches!(existing_name, Some(AsValue::String(ref s)) if !s.is_empty());
+
+        if !clip_exists {
+            if self
+                .invoke_raw(
+                    player,
+                    "createEmptyMovieClip",
+                    &[
+                        AsValue::String(ROOT.to_string()),
+                        AsValue::Number(HUD_DENIED_TOAST_ROOT_DEPTH),
+                    ],
+                )
+                .is_err()
+                || !matches!(
+                    player.get_variable(self.movie, &format!("{ROOT}._name")).ok(),
+                    Some(AsValue::String(ref s)) if !s.is_empty()
+                )
+            {
+                return Ok(());
+            }
+            let _ = self.set_number(player, &format!("{ROOT}._x"), HUD_DENIED_TOAST_STAGE_RECT[0]);
+            let _ = self.set_number(player, &format!("{ROOT}._y"), HUD_DENIED_TOAST_STAGE_RECT[1]);
+            let _ = self.set_number(player, &format!("{ROOT}.createdCount"), 1.0);
+            if self
+                .invoke_raw(
+                    player,
+                    &format!("{ROOT}.createEmptyMovieClip"),
+                    &[AsValue::String("bg".to_string()), AsValue::Number(1.0)],
+                )
+                .is_err()
+            {
+                return Ok(());
+            }
+            for (name, depth, y, h) in [
+                ("header_tf", 2.0, 6.0, 24.0),
+                ("detail_tf", 3.0, 30.0, 22.0),
+            ] {
+                if self
+                    .invoke_raw(
+                        player,
+                        &format!("{ROOT}.createTextField"),
+                        &[
+                            AsValue::String(name.to_string()),
+                            AsValue::Number(depth),
+                            AsValue::Number(14.0),
+                            AsValue::Number(y),
+                            AsValue::Number(TOAST_W - 28.0),
+                            AsValue::Number(h),
+                        ],
+                    )
+                    .is_err()
+                {
+                    return Ok(());
+                }
+                let tf = format!("{ROOT}.{name}");
+                let _ = self.set_bool(player, &format!("{tf}.embedFonts"), true);
+                let _ = self.set_bool(player, &format!("{tf}.html"), true);
+                let _ = self.set_string(player, &format!("{tf}.antiAliasType"), "advanced");
+                let _ = self.set_bool(player, &format!("{tf}.selectable"), false);
+                let _ = self.set_bool(player, &format!("{tf}.multiline"), false);
+                let _ = self.set_bool(player, &format!("{tf}.wordWrap"), false);
+                let _ = self.set_bool(player, &format!("{tf}.border"), false);
+                let _ = self.set_bool(player, &format!("{tf}.background"), false);
+            }
+        }
+
+        let was_visible = matches!(
+            player.get_variable(self.movie, &format!("{ROOT}._visible")).ok(),
+            Some(AsValue::Bool(true))
+        );
+        let prev_key = match player
+            .get_variable(self.movie, &format!("{ROOT}.dedupeKey"))
+            .ok()
+        {
+            Some(AsValue::String(s)) => s,
+            _ => String::new(),
+        };
+        let prev_detail = match player
+            .get_variable(self.movie, &format!("{ROOT}.detail"))
+            .ok()
+        {
+            Some(AsValue::String(s)) => s,
+            _ => String::new(),
+        };
+        let prev_repeats = match player
+            .get_variable(self.movie, &format!("{ROOT}.repeatCount"))
+            .ok()
+        {
+            Some(AsValue::Number(n)) if n.is_finite() && n >= 0.0 => n.round() as u32,
+            _ => 0,
+        };
+
+        let is_ammo = clean_key.starts_with("ammo_full");
+        let kind_str = if is_ammo { "ammo_full" } else { "backpack_full" };
+        let accent_rgb = if is_ammo {
+            AMMO_ACCENT_RGB
+        } else {
+            BACKPACK_ACCENT_RGB
+        };
+        let accent_hex = if is_ammo { "#FFD24C" } else { "#FF5A5A" };
+
+        if was_visible && prev_key == clean_key {
+            // Coalesce repeated pickup attempt in-place: refresh timer & bump repeatCount without
+            // stacking another banner or flickering `_visible`.
+            let next_repeats = prev_repeats.saturating_add(1).max(2);
+            self.set_number(player, &format!("{ROOT}.repeatCount"), f64::from(next_repeats))?;
+            self.set_number(player, &format!("{ROOT}.durationSec"), f64::from(dur))?;
+            self.set_number(player, &format!("{ROOT}.remainingSec"), f64::from(dur))?;
+            self.set_number(player, &format!("{ROOT}._alpha"), 100.0)?;
+            if prev_detail != clean_detail {
+                let detail_html = format!(
+                    "<p align=\"center\"><font face=\"$WillowBody\" size=\"13\" color=\"#EEF6FF\">{}</font></p>",
+                    escape_card_html(clean_detail)
+                );
+                self.set_string(player, &format!("{ROOT}.detail"), clean_detail)?;
+                self.set_string(player, &format!("{ROOT}.detail_tf.htmlText"), &detail_html)?;
+            }
+            self.oneshot_anim_remaining_sec = self.oneshot_anim_remaining_sec.max(dur);
+            return Ok(());
+        }
+
+        // Redraw chamfered banner backing inside persistent `bg` clip.
+        let bg_clip = format!("{ROOT}.bg");
+        self.invoke_raw(player, &format!("{bg_clip}.clear"), &[])?;
+        let outer_pts = [
+            (0.0, 0.0),
+            (TOAST_W - 10.0, 0.0),
+            (TOAST_W, 10.0),
+            (TOAST_W, TOAST_H),
+            (10.0, TOAST_H),
+            (0.0, TOAST_H - 10.0),
+        ];
+        self.draw_boss_card_polygon(
+            player,
+            &bg_clip,
+            BG_RGB,
+            BG_ALPHA,
+            Some((1.5, accent_rgb, 96.0)),
+            &outer_pts,
+        )?;
+        let top_bar = [(0.0, 0.0), (TOAST_W - 10.0, 0.0), (TOAST_W - 10.0, 3.5), (0.0, 3.5)];
+        self.draw_boss_card_polygon(player, &bg_clip, accent_rgb, 100.0, None, &top_bar)?;
+        let left_bar = [(0.0, 0.0), (4.5, 0.0), (4.5, TOAST_H - 10.0), (0.0, TOAST_H - 10.0)];
+        self.draw_boss_card_polygon(player, &bg_clip, accent_rgb, 100.0, None, &left_bar)?;
+
+        let header_html = format!(
+            "<p align=\"center\"><font face=\"$WillowCompact\" size=\"17\" color=\"{accent_hex}\"><b>{}</b></font></p>",
+            escape_card_html(clean_header)
+        );
+        let detail_html = format!(
+            "<p align=\"center\"><font face=\"$WillowBody\" size=\"13\" color=\"#EEF6FF\">{}</font></p>",
+            escape_card_html(clean_detail)
+        );
+        self.set_string(player, &format!("{ROOT}.header_tf.htmlText"), &header_html)?;
+        self.set_string(player, &format!("{ROOT}.detail_tf.htmlText"), &detail_html)?;
+        self.set_bool(player, &format!("{ROOT}.detail_tf._visible"), !clean_detail.is_empty())?;
+        self.set_string(player, &format!("{ROOT}.kind"), kind_str)?;
+        self.set_string(player, &format!("{ROOT}.dedupeKey"), &clean_key)?;
+        self.set_string(player, &format!("{ROOT}.header"), clean_header)?;
+        self.set_string(player, &format!("{ROOT}.detail"), clean_detail)?;
+        self.set_number(player, &format!("{ROOT}.repeatCount"), 1.0)?;
+        self.set_number(player, &format!("{ROOT}.durationSec"), f64::from(dur))?;
+        self.set_number(player, &format!("{ROOT}.remainingSec"), f64::from(dur))?;
+        self.set_number(player, &format!("{ROOT}._alpha"), 100.0)?;
+        self.set_bool(player, &format!("{ROOT}._visible"), true)?;
+        self.oneshot_anim_remaining_sec = self.oneshot_anim_remaining_sec.max(dur);
+        Ok(())
+    }
+
+    /// Advances `_root.__ow_denied_toast` lifetime decay by `delta_seconds` during
+    /// [`Self::sync_after_advance`]. Issues zero AVM1 writes when no denied toast is visible so
+    /// steady idle HUD frames retain 0 AVM1 churn (**UNVERIFIED** fade curve).
+    pub(super) fn tick_denied_toast_decay(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        delta_seconds: f32,
+    ) -> Result<(), MovieError> {
+        if !delta_seconds.is_finite() || delta_seconds <= 0.0 {
+            return Ok(());
+        }
+        const ROOT: &str = HUD_DENIED_TOAST_ROOT_CLIP;
+        let visible = matches!(
+            player.get_variable(self.movie, &format!("{ROOT}._visible")).ok(),
+            Some(AsValue::Bool(true))
+        );
+        if !visible {
+            return Ok(());
+        }
+        let rem = match player
+            .get_variable(self.movie, &format!("{ROOT}.remainingSec"))
+            .ok()
+        {
+            Some(AsValue::Number(n)) if n.is_finite() => n as f32,
+            _ => 0.0,
+        };
+        let next_rem = (rem - delta_seconds).max(0.0);
+        if next_rem <= 0.0 {
+            self.hide_denied_toast_clip(player)?;
+            return Ok(());
+        }
+        self.set_number(player, &format!("{ROOT}.remainingSec"), f64::from(next_rem))?;
+        let fade_window = HUD_DENIED_TOAST_FADE_OUT_SEC;
+        let target_alpha = if next_rem < fade_window && fade_window > 0.0 {
+            (f64::from(next_rem / fade_window) * 100.0).clamp(0.0, 100.0)
+        } else {
+            100.0
+        };
+        let cur_alpha = match player
+            .get_variable(self.movie, &format!("{ROOT}._alpha"))
+            .ok()
+        {
+            Some(AsValue::Number(n)) if n.is_finite() => n,
+            _ => 100.0,
+        };
+        if (cur_alpha - target_alpha).abs() >= 0.5 {
+            self.set_number(player, &format!("{ROOT}._alpha"), target_alpha)?;
+        }
+        Ok(())
+    }
+
+    /// Mirrors Full-Backpack / Ammo-Full `Bl2HudState::status_toast` messages onto
+    /// `_root.__ow_denied_toast` with diff-skip so identical status_toast frames never churn AVM1,
+    /// and hides the denied toast cleanly during boss intro cards or pre-ECHO boot (**UNVERIFIED**).
+    pub(super) fn sync_denied_toast_from_state(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        status_toast: Option<&str>,
+        allow_visible: bool,
+    ) -> Result<(), MovieError> {
+        const ROOT: &str = HUD_DENIED_TOAST_ROOT_CLIP;
+        if !allow_visible {
+            let visible = matches!(
+                player.get_variable(self.movie, &format!("{ROOT}._visible")).ok(),
+                Some(AsValue::Bool(true))
+            );
+            if visible {
+                self.hide_denied_toast_clip(player)?;
+            }
+            return Ok(());
+        }
+        let Some(raw) = status_toast.map(str::trim).filter(|s| !s.is_empty()) else {
+            // Clear `lastStatusToast` only if previously non-empty so subsequent identical denied
+            // attempts re-trigger/refresh cleanly while idle frames issue 0 AVM1 calls.
+            if matches!(
+                player
+                    .get_variable(self.movie, &format!("{ROOT}.lastStatusToast"))
+                    .ok(),
+                Some(AsValue::String(ref s)) if !s.is_empty()
+            ) {
+                self.set_string(player, &format!("{ROOT}.lastStatusToast"), "")?;
+            }
+            return Ok(());
+        };
+        let Some((dedupe_key, header, detail)) = parse_pickup_denied_status_toast(raw) else {
+            return Ok(());
+        };
+        let already_synced = matches!(
+            player
+                .get_variable(self.movie, &format!("{ROOT}.lastStatusToast"))
+                .ok(),
+            Some(AsValue::String(ref prev)) if prev == raw
+        );
+        if already_synced {
+            return Ok(());
+        }
+        self.sync_pickup_denied_toast_clip(
+            player,
+            &dedupe_key,
+            &header,
+            &detail,
+            HUD_DENIED_TOAST_DEFAULT_DURATION_SEC,
+        )?;
+        self.set_string(player, &format!("{ROOT}.lastStatusToast"), raw)?;
+        Ok(())
+    }
+
+    /// Reads `(header, detail, remaining_sec, repeat_count)` from `_root.__ow_denied_toast` when
+    /// visible and unexpired.
+    pub(super) fn read_active_denied_toast(
+        &self,
+        player: &mut RuffleMoviePlayer,
+    ) -> Result<Option<(String, String, f32, u32)>, MovieError> {
+        const ROOT: &str = HUD_DENIED_TOAST_ROOT_CLIP;
+        let visible = matches!(
+            player.get_variable(self.movie, &format!("{ROOT}._visible"))?,
+            AsValue::Bool(true)
+        );
+        if !visible {
+            return Ok(None);
+        }
+        let rem = match player.get_variable(self.movie, &format!("{ROOT}.remainingSec"))? {
+            AsValue::Number(n) if n.is_finite() && n > 0.0 => n as f32,
+            _ => return Ok(None),
+        };
+        let header = match player.get_variable(self.movie, &format!("{ROOT}.header"))? {
+            AsValue::String(s) => s,
+            _ => String::new(),
+        };
+        let detail = match player.get_variable(self.movie, &format!("{ROOT}.detail"))? {
+            AsValue::String(s) => s,
+            _ => String::new(),
+        };
+        let repeats = match player.get_variable(self.movie, &format!("{ROOT}.repeatCount"))? {
+            AsValue::Number(n) if n.is_finite() && n >= 1.0 => n.round() as u32,
+            _ => 1,
+        };
+        Ok(Some((header, detail, rem, repeats)))
+    }
+
+    /// Hides and resets `_root.__ow_denied_toast` cleanly when expired or dismissed.
+    pub(super) fn hide_denied_toast_clip(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+    ) -> Result<(), MovieError> {
+        const ROOT: &str = HUD_DENIED_TOAST_ROOT_CLIP;
+        let exists = matches!(
+            player.get_variable(self.movie, &format!("{ROOT}._name")).ok(),
+            Some(AsValue::String(ref s)) if !s.is_empty()
+        );
+        if !exists {
+            return Ok(());
+        }
+        self.set_bool(player, &format!("{ROOT}._visible"), false)?;
+        self.set_number(player, &format!("{ROOT}._alpha"), 0.0)?;
+        self.set_number(player, &format!("{ROOT}.remainingSec"), 0.0)?;
+        self.set_number(player, &format!("{ROOT}.repeatCount"), 0.0)?;
+        self.set_string(player, &format!("{ROOT}.dedupeKey"), "")?;
         Ok(())
     }
 
