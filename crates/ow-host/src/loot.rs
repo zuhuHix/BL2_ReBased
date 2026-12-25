@@ -1777,6 +1777,67 @@ impl LootWorldState {
         ids
     }
 
+    /// Rolls and spawns a first-hour boss loot fountain with explicit `first_kill` handling:
+    /// - `KnuckleDragger` (`Glacial_P`): starter pistol + ammo/cash/health fountain (no shield) +
+    ///   [`FIRST_HOUR_DEDICATED_LEGENDARY_CHANCE_PCT`] (10%, **UNVERIFIED**) legendary corrosive burst pistol chance.
+    /// - `BoomBewm` (`SouthernShelf_P`): guaranteed first grenade mod + real grenade pickup + ammo/cash fountain +
+    ///   [`FIRST_HOUR_DEDICATED_LEGENDARY_CHANCE_PCT`] (10%, **UNVERIFIED**) legendary MIRV grenade mod chance.
+    /// - `CaptainFlynt` (`SouthernShelf_P`): guaranteed unique (`Rare`) Bandit incendiary pistol on `first_kill`
+    ///   + chest-tier weapon fountain (10% **UNVERIFIED** chance on repeat kills).
+    pub fn spawn_first_hour_boss_loot(
+        &mut self,
+        pool: BossLootPoolKind,
+        origin: [f32; 3],
+        base_yaw_rad: f64,
+        enemy_level: u32,
+        first_kill: bool,
+    ) -> Vec<u64> {
+        self.seed = mix_u64(self.seed ^ pool.seed_salt() ^ u64::from(first_kill));
+        let roll_seed = self.seed;
+        let entries = roll_first_hour_boss_drops(pool, enemy_level, first_kill, roll_seed);
+        let base = sanitize_finite_vec3(origin, [0.0; 3]);
+        let pop_origin = [base[0], base[1], base[2] + 24.0];
+        let floor_z = base[2] + LOOT_REST_Z_OFFSET_UU;
+        let count = entries.len();
+        let mut ids = Vec::with_capacity(count);
+        for (i, entry) in entries.into_iter().enumerate() {
+            let vel = compute_fountain_velocity(i, count, base_yaw_rad, &mut self.seed);
+            let id = self.spawn_pickup_ballistic(
+                pop_origin,
+                vel,
+                floor_z,
+                entry.kind,
+                entry.flavor,
+                None,
+            );
+            ids.push(id);
+        }
+        ids
+    }
+
+    /// Spawns Sir Hammerlock's first-hour starter shield reward (Lv 2–3 Tediore/Anshin/Pangolin)
+    /// cleanly grounded above `origin[2]` (**UNVERIFIED** host tuning).
+    pub fn spawn_hammerlock_starter_shield(
+        &mut self,
+        origin: [f32; 3],
+        level: u32,
+        manufacturer_index: u64,
+    ) -> u64 {
+        self.seed = mix_u64(self.seed ^ 0x4841_4D4D_4552_0001 ^ manufacturer_index);
+        let item = make_hammerlock_starter_shield(level, manufacturer_index, self.seed);
+        let base = sanitize_finite_vec3(origin, [0.0; 3]);
+        let rest_pos = [base[0], base[1], base[2] + LOOT_REST_Z_OFFSET_UU];
+        let spawn_pos = [base[0], base[1], base[2] + 24.0];
+        self.spawn_pickup_with_arc(
+            spawn_pos,
+            rest_pos,
+            LootPickupKind::Gear {
+                item: Box::new(item),
+            },
+            None,
+        )
+    }
+
     /// Rolls and spawns level-scaled drops for a Southern Shelf boss at `origin` (**UNVERIFIED**).
     pub fn spawn_southern_shelf_boss_loot(
         &mut self,
@@ -4582,8 +4643,16 @@ fn step_ballistic_flight(
     let Some(mut flight) = pickup.ballistic else {
         return false;
     };
+    let safe_floor_z = if flight.floor_z_fallback.is_finite() {
+        flight.floor_z_fallback
+    } else if pickup.position[2].is_finite() {
+        pickup.position[2]
+    } else {
+        LOOT_REST_Z_OFFSET_UU
+    };
+    flight.floor_z_fallback = safe_floor_z;
     if !pickup.position.iter().all(|c| c.is_finite()) {
-        pickup.position = [0.0, 0.0, flight.floor_z_fallback];
+        pickup.position = [0.0, 0.0, safe_floor_z];
         pickup.ballistic = None;
         return true;
     }
@@ -4686,15 +4755,18 @@ fn step_ballistic_flight(
         }
 
         if flight.elapsed >= LOOT_MAX_BALLISTIC_FLIGHT_SEC {
-            if let Some(world) = collision
-                && let Some(exact_z) = trace_exact_floor_z(
+            let snapped = collision.and_then(|world| {
+                trace_exact_floor_z(
                     world,
                     f64::from(pickup.position[0]),
                     f64::from(pickup.position[1]),
                     f64::from(pickup.position[2]),
                 )
-            {
+            });
+            if let Some(exact_z) = snapped {
                 pickup.position[2] = exact_z;
+            } else if pickup.position[2] < safe_floor_z {
+                pickup.position[2] = safe_floor_z;
             }
             pickup.ballistic = None;
             return true;
@@ -5910,6 +5982,224 @@ pub fn roll_boss_signature_drop(
         | BossLootPoolKind::StandardEnemy
         | BossLootPoolKind::WeaponChest => None,
     }
+}
+
+/// Deterministic first-hour dedicated boss drop chance in percent (`0..=100`; **UNVERIFIED**
+/// host tuning approximating BL2's ~10% dedicated legendary drop rate).
+pub const FIRST_HOUR_DEDICATED_LEGENDARY_CHANCE_PCT: u64 = 10;
+
+/// Builds Sir Hammerlock's first-hour starter shield reward (Lv 2–3 Tediore/Anshin/Pangolin)
+/// so the player's shield bar comes online in Liar's Berg (`SouthernShelf_P`; **UNVERIFIED**
+/// clean-room stand-in with zero verbatim item names).
+pub fn make_hammerlock_starter_shield(
+    level: u32,
+    manufacturer_index: u64,
+    id_seed: u64,
+) -> GearItem {
+    let lvl = level.clamp(2, 3);
+    let (manufacturer, title, base_capacity, recharge_ratio, delay) =
+        match manufacturer_index % 3 {
+            0 => ("Tediore", "Liar's Berg Quick-Charge Shield", 46.0_f64, 0.30_f64, 2.2_f32),
+            1 => ("Anshin", "Liar's Berg Field Shield", 54.0_f64, 0.22_f64, 2.8_f32),
+            _ => ("Pangolin", "Liar's Berg Heavy Shield", 64.0_f64, 0.18_f64, 3.3_f32),
+        };
+    let scale = bl2_level_scale(lvl);
+    let capacity = ((base_capacity * scale).max(30.0).round()) as f32;
+    let recharge_rate = ((base_capacity * recharge_ratio * scale).max(6.0).round()) as f32;
+    let monetary_value = ((36.0 * scale).round() as i32).max(12);
+    let visual = GearVisualSpec::default_for_gear(GearSlotKind::Shield, manufacturer, "Common");
+    let mut item = GearItem::new(
+        (id_seed & 0x0FFF_FFFF) | 0x4100_0000,
+        GearSlotKind::Shield,
+        title,
+        manufacturer,
+        "Common",
+        lvl,
+        monetary_value,
+        vec![
+            GearStatRow::new("capacity", "Capacity", capacity, format!("{}", capacity as i32), 0, Some(true)),
+            GearStatRow::new("rechargerate", "Recharge Rate", recharge_rate, format!("{}", recharge_rate as i32), 0, Some(true)),
+            GearStatRow::new("rechargedelay", "Recharge Delay", delay, fmt_f(f64::from(delay), 1), 1, Some(false)),
+        ],
+        None,
+    );
+    item.visual = visual;
+    item
+}
+
+/// Builds the unique (`Rare` / Blue) Bandit incendiary pistol archetype guaranteed on the player's
+/// first kill of Captain Flynt in `SouthernShelf_P` (own-words stand-in; **UNVERIFIED**).
+fn make_flynt_first_kill_incendiary_pistol(enemy_level: u32) -> LoadoutSlot {
+    let lvl = enemy_level.clamp(1, 80);
+    let scale = bl2_level_scale(lvl) * LootRarityTier::Rare.stat_multiplier();
+    let spread = 1.8;
+    let mut stats = WeaponStats::new((24.0 * scale).max(1.0).round(), 0.19, Some(1.0), Some(5000.0));
+    stats.clip_size = Some(22);
+    stats.initial_clip = Some(22);
+    stats.reload_time = Some(2.05);
+    stats.spread_degrees = spread;
+    let mut slot = LoadoutSlot::new(
+        "Captains Ember Repeater",
+        "Bandit",
+        WeaponFamily::Pistol,
+        LootRarityTier::Rare.name(),
+        lvl,
+        stats,
+        GestaltParts::default(),
+    );
+    slot.card_accuracy = Some(accuracy_card_from_spread(spread));
+    slot.card_element = Some("fire".to_string());
+    slot.card_status_dps = Some(((16.0 * scale) as f32).max(1.0).round());
+    slot.card_status_chance = Some(25.0);
+    let profile = fallback_firing_profile_for_slot(&slot);
+    attach_firing_profile_to_slot(&mut slot, profile);
+    slot
+}
+
+/// Rolls a first-hour campaign boss loot burst with explicit `first_kill` semantics and
+/// [`FIRST_HOUR_DEDICATED_LEGENDARY_CHANCE_PCT`] (10%, **UNVERIFIED**):
+/// - `KnuckleDragger` (`Glacial_P`): guaranteed starter pistol + ammo/cash/health fountain (never drops
+///   shields on `Glacial_P`) + 10% dedicated legendary corrosive Dahl burst pistol archetype.
+/// - `BoomBewm` (`SouthernShelf_P`): guaranteed first grenade mod (even below cooked `Gamestage_07`) +
+///   real [`LootPickupKind::Grenade`] pickup + ammo/cash fountain + 10% dedicated legendary Torgue MIRV
+///   grenade mod archetype.
+/// - `CaptainFlynt` (`SouthernShelf_P`): guaranteed unique (`Rare` / Blue) Bandit incendiary pistol
+///   archetype on `first_kill == true` (10% on repeat kills) + chest-tier weapon/ammo/cash/Eridium fountain.
+/// - Non-boss pools delegate to [`roll_boss_pool_drops`].
+pub fn roll_first_hour_boss_drops(
+    pool: BossLootPoolKind,
+    enemy_level: u32,
+    first_kill: bool,
+    seed: u64,
+) -> Vec<LootDropEntry> {
+    if !pool.is_boss() {
+        return roll_boss_pool_drops(pool, enemy_level, seed);
+    }
+    let lvl = enemy_level.clamp(1, 80);
+    let scale = bl2_level_scale(lvl);
+    let mut rng = mix_u64(seed ^ pool.seed_salt() ^ 0xF157_4800_0000_0001);
+
+    let cash_drop = |rng: &mut u64, base: f64, span: u64| -> (LootPickupKind, Option<StaticPickupFlavor>) {
+        let jitter = (next_rng_u64(rng) % span.max(1)) as f64;
+        let amount = (((base + jitter) * scale).round() as u32).max(5);
+        (LootPickupKind::Cash { amount }, Some(StaticPickupFlavor::CashStack))
+    };
+    let health_drop = |lvl_scale: f64| -> (LootPickupKind, Option<StaticPickupFlavor>) {
+        let hp = ((22.0 * lvl_scale).round() as f32).clamp(20.0, 250_000.0);
+        (LootPickupKind::Health { amount: hp }, Some(StaticPickupFlavor::HealthVial))
+    };
+
+    let mut raw: Vec<(LootPickupKind, Option<StaticPickupFlavor>)> = Vec::new();
+    match pool {
+        BossLootPoolKind::KnuckleDragger => {
+            let starter_rarity = if (next_rng_u64(&mut rng) % 100) < 45 {
+                LootRarityTier::Uncommon
+            } else {
+                LootRarityTier::Common
+            };
+            let starter_wep = roll_procedural_weapon(
+                lvl,
+                starter_rarity,
+                Some(WeaponFamily::Pistol),
+                None,
+                &mut rng,
+            );
+            raw.push((LootPickupKind::Weapon { slot: Box::new(starter_wep) }, None));
+            raw.push((
+                LootPickupKind::Ammo { family: WeaponFamily::Pistol, amount: 18 },
+                Some(StaticPickupFlavor::AmmoBox(WeaponFamily::Pistol)),
+            ));
+            raw.push((
+                LootPickupKind::Ammo { family: WeaponFamily::Pistol, amount: 18 },
+                Some(StaticPickupFlavor::AmmoBox(WeaponFamily::Pistol)),
+            ));
+            raw.push(cash_drop(&mut rng, 18.0, 16));
+            raw.push(health_drop(scale));
+            if (next_rng_u64(&mut rng) % 100) < FIRST_HOUR_DEDICATED_LEGENDARY_CHANCE_PCT
+                && let Some(sig) = roll_boss_signature_drop(pool, lvl, next_rng_u64(&mut rng))
+            {
+                raw.push(sig);
+            }
+        }
+        BossLootPoolKind::BoomBewm => {
+            let gren_rarity = if (next_rng_u64(&mut rng) % 100) < 35 {
+                LootRarityTier::Rare
+            } else {
+                LootRarityTier::Uncommon
+            };
+            let mut starter_gren = make_scaled_grenade_mod(
+                next_rng_u64(&mut rng), "Artillery Frag Grenade", "Torgue", gren_rarity, lvl,
+                56.0, 440.0, 1.4, Some("explosive"), Some(4),
+            );
+            starter_gren.visual =
+                GearVisualSpec::default_for_gear(GearSlotKind::GrenadeMod, "Torgue", gren_rarity.name());
+            raw.push((
+                LootPickupKind::Gear {
+                    item: Box::new(starter_gren),
+                },
+                None,
+            ));
+            raw.push((
+                LootPickupKind::Grenade { amount: 2 },
+                Some(StaticPickupFlavor::GrenadePickup),
+            ));
+            raw.push((
+                LootPickupKind::Ammo { family: WeaponFamily::Pistol, amount: 18 },
+                Some(StaticPickupFlavor::AmmoBox(WeaponFamily::Pistol)),
+            ));
+            raw.push((
+                LootPickupKind::Ammo { family: WeaponFamily::Shotgun, amount: 8 },
+                Some(StaticPickupFlavor::AmmoBox(WeaponFamily::Shotgun)),
+            ));
+            raw.push(cash_drop(&mut rng, 24.0, 22));
+            raw.push(cash_drop(&mut rng, 16.0, 14));
+            if (next_rng_u64(&mut rng) % 100) < FIRST_HOUR_DEDICATED_LEGENDARY_CHANCE_PCT
+                && let Some(sig) = roll_boss_signature_drop(pool, lvl, next_rng_u64(&mut rng))
+            {
+                raw.push(sig);
+            }
+        }
+        BossLootPoolKind::CaptainFlynt => {
+            let chest_rarity = roll_rarity_for_pool(BossLootPoolKind::WeaponChest, &mut rng);
+            let chest_wep = roll_procedural_weapon(lvl, chest_rarity, None, None, &mut rng);
+            raw.push((LootPickupKind::Weapon { slot: Box::new(chest_wep) }, None));
+            let drop_unique = first_kill
+                || (next_rng_u64(&mut rng) % 100) < FIRST_HOUR_DEDICATED_LEGENDARY_CHANCE_PCT;
+            if drop_unique {
+                let unique_pistol = make_flynt_first_kill_incendiary_pistol(lvl);
+                raw.push((
+                    LootPickupKind::Weapon {
+                        slot: Box::new(unique_pistol),
+                    },
+                    None,
+                ));
+            }
+            raw.push((
+                LootPickupKind::Ammo { family: WeaponFamily::Pistol, amount: 18 },
+                Some(StaticPickupFlavor::AmmoBox(WeaponFamily::Pistol)),
+            ));
+            raw.push((
+                LootPickupKind::Ammo { family: WeaponFamily::Smg, amount: 24 },
+                Some(StaticPickupFlavor::AmmoBox(WeaponFamily::Smg)),
+            ));
+            raw.push(cash_drop(&mut rng, 28.0, 24));
+            raw.push((
+                LootPickupKind::Eridium { amount: 2 },
+                Some(StaticPickupFlavor::EridiumBar),
+            ));
+        }
+        _ => unreachable!(),
+    }
+
+    let total = raw.len();
+    raw.into_iter()
+        .enumerate()
+        .map(|(i, (kind, flavor))| LootDropEntry {
+            kind,
+            flavor,
+            scatter_velocity: compute_fountain_velocity(i, total, 0.0, &mut rng),
+        })
+        .collect()
 }
 
 /// Rolls a complete procedural, level-scaled loot table burst for `pool` at `enemy_level` using
