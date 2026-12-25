@@ -237,7 +237,8 @@ impl LookAtAxis {
 }
 
 /// Cooked parameters of an `Engine.SkelControlLookAt` / `WillowGame.WillowSkelControl_LookAtActor`
-/// skeletal control (`Head`, `lEye`, `rEye`, etc.; **UNVERIFIED** in the running game).
+/// skeletal control (`Neck`, `Head`, `lEye`, `rEye`, `Bone_Body`, `Bone_Lens`, etc.;
+/// **UNVERIFIED** in the running game).
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub struct SkelControlLookAtSpec {
@@ -246,12 +247,26 @@ pub struct SkelControlLookAtSpec {
     pub path: String,
     pub look_at_axis: LookAtAxis,
     pub invert_look_at_axis: bool,
+    /// Optional local up axis kept aligned with model `+Z` when [`Self::define_up_axis`] is `true`
+    /// (`UpAxis` / `bDefineUpAxis` / `bInvertUpAxis`; observed on cooked
+    /// `WillowSkelControl_LookAtActor`, **UNVERIFIED** in game).
+    pub up_axis: LookAtAxis,
+    pub define_up_axis: bool,
+    pub invert_up_axis: bool,
+    /// When `true` (`bLimitBasedOnRefPose`, UE3 default `true`), angular dead-zone and clamp cones
+    /// are measured relative to the bone's reference/bind pose in parent space rather than its
+    /// animated pose (**UNVERIFIED** in game).
+    pub limit_based_on_ref_pose: bool,
+    /// Per-axis local rotation enables (`bAllowRotationX/Y/Z`, UE3 default `true`).
+    pub allow_rotation_x: bool,
+    pub allow_rotation_y: bool,
+    pub allow_rotation_z: bool,
     /// Dead-zone cone half-angle in degrees (`DeadZoneAngle`; no rotation inside this cone).
     pub dead_zone_angle_deg: f32,
     /// Inner maximum deflection angle in degrees (`MaxAngle`, clamped to `0.0..=180.0`).
     pub max_angle_deg: f32,
     /// Outer cutoff angle in degrees (`OuterMaxAngle`; when `disable_beyond_limit` is true, targets
-    /// beyond `max(max_angle_deg, outer_max_angle_deg)` are ignored).
+    /// beyond `max(max_angle_deg, outer_max_angle_deg)` smoothly decay out instead of snapping).
     pub outer_max_angle_deg: f32,
     pub enable_limit: bool,
     pub disable_beyond_limit: bool,
@@ -259,11 +274,19 @@ pub struct SkelControlLookAtSpec {
     pub control_strength: f32,
     /// Target smoothing rate (`TargetLocationInterpSpeed`).
     pub target_interp_speed: f32,
+    /// Blend-out time (seconds) when a target exits the outer limit cone (`OutOfRangeBlendTime`).
+    pub out_of_range_blend_time_sec: f32,
+    /// Blend-in time (seconds) (`BlendInTime`).
+    pub blend_in_time_sec: f32,
+    /// Blend-out time (seconds) (`BlendOutTime`).
+    pub blend_out_time_sec: f32,
 }
 
 impl SkelControlLookAtSpec {
-    /// Builds a validated `SkelControlLookAtSpec` with standard UE3 defaults (`AXIS_X`,
-    /// `dead_zone = 0`, `max = 90`, `outer_max = 90`, `strength = 1.0`).
+    /// Builds a validated `SkelControlLookAtSpec` with standard UE3 `Engine.SkelControlLookAt`
+    /// defaults (`LookAtAxis = AXIS_X`, `UpAxis = AXIS_Z`, `bDefineUpAxis = false`,
+    /// `bLimitBasedOnRefPose = true`, `dead_zone = 0`, `max = 90`, `outer_max = 90`,
+    /// `strength = 1.0`).
     pub fn new(
         bone: impl Into<String>,
         class: impl Into<String>,
@@ -275,6 +298,13 @@ impl SkelControlLookAtSpec {
             path: path.into(),
             look_at_axis: LookAtAxis::X,
             invert_look_at_axis: false,
+            up_axis: LookAtAxis::Z,
+            define_up_axis: false,
+            invert_up_axis: false,
+            limit_based_on_ref_pose: true,
+            allow_rotation_x: true,
+            allow_rotation_y: true,
+            allow_rotation_z: true,
             dead_zone_angle_deg: 0.0,
             max_angle_deg: 90.0,
             outer_max_angle_deg: 90.0,
@@ -282,6 +312,9 @@ impl SkelControlLookAtSpec {
             disable_beyond_limit: true,
             control_strength: 1.0,
             target_interp_speed: 10.0,
+            out_of_range_blend_time_sec: 0.33,
+            blend_in_time_sec: 0.33,
+            blend_out_time_sec: 0.33,
         }
     }
 
@@ -312,6 +345,25 @@ impl SkelControlLookAtSpec {
         } else {
             10.0
         };
+        self.out_of_range_blend_time_sec = if self.out_of_range_blend_time_sec.is_finite()
+            && self.out_of_range_blend_time_sec >= 0.0
+        {
+            self.out_of_range_blend_time_sec.min(10.0)
+        } else {
+            0.33
+        };
+        self.blend_in_time_sec =
+            if self.blend_in_time_sec.is_finite() && self.blend_in_time_sec >= 0.0 {
+                self.blend_in_time_sec.min(10.0)
+            } else {
+                0.33
+            };
+        self.blend_out_time_sec =
+            if self.blend_out_time_sec.is_finite() && self.blend_out_time_sec >= 0.0 {
+                self.blend_out_time_sec.min(10.0)
+            } else {
+                0.33
+            };
         self
     }
 }

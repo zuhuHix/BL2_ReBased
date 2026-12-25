@@ -33,13 +33,13 @@
 use std::fmt;
 
 use ow_assets::animation::BoundClip;
-use ow_core::num::{acos_f64, cos_f64, sin_f64, sqrt_f64};
+use ow_core::num::{acos_f64, atan2_f64, cos_f64, sin_f64, sqrt_f64};
 use ow_core::{DetMap, DetSet, NotYet, OrderedMap};
 use ow_package::package::Package;
 use ow_package::props::{self, ArrayScope, ArrayTyper, ElementType, PropValue};
 
 use super::data::{Kind, LookAtAxis, NodeId, Selector, SkelControlLookAtSpec, TreeDef};
-use crate::anim::math::{Quat, affine, mul, nlerp, normalize};
+use crate::anim::math::{Quat, affine, dot as quat_dot, mul, nlerp, normalize, rotate as quat_rotate};
 use crate::anim::pose::{AnimError, Local, Skeleton, Wrap};
 use crate::frame::Affine;
 
@@ -1359,42 +1359,75 @@ pub fn extract_look_at_controls_from_package(
                     break;
                 };
                 let ctrl_leaf = ctrl_cls.rsplit('.').next().unwrap_or(&ctrl_cls);
-                if ctrl_leaf.to_ascii_lowercase().contains("skelcontrollookat")
-                    || ctrl_leaf.to_ascii_lowercase().contains("lookatactor")
-                {
+                let ctrl_leaf_lower = ctrl_leaf.to_ascii_lowercase();
+                let is_willow_actor = ctrl_leaf_lower.contains("lookatactor");
+                if ctrl_leaf_lower.contains("skelcontrollookat") || is_willow_actor {
                     let mut spec = SkelControlLookAtSpec::new(bone.clone(), ctrl_cls, ctrl_path);
+                    // Observed cooked `WillowGame.Default__WillowSkelControl_LookAtActor` defaults
+                    // (`UpAxis = AXIS_Y`, `bDefineUpAxis = true`, `bInvertUpAxis = true`,
+                    // `OutOfRangeBlendTime = 1.0`, `bEnableLimit = true`, `bDisableBeyondLimit = true`;
+                    // **UNVERIFIED** in running game).
+                    if is_willow_actor {
+                        spec.up_axis = LookAtAxis::Y;
+                        spec.define_up_axis = true;
+                        spec.invert_up_axis = true;
+                        spec.out_of_range_blend_time_sec = 1.0;
+                    }
+                    let parse_axis = |v: &PropValue| -> Option<LookAtAxis> {
+                        match v {
+                            PropValue::Enum(value) => LookAtAxis::from_ue3_name(value),
+                            PropValue::Byte(b) => LookAtAxis::from_ue3_byte(*b),
+                            PropValue::Name(n) => LookAtAxis::from_ue3_name(n),
+                            _ => None,
+                        }
+                    };
                     for p in &ctrl_props.entries {
                         if p.index != 0 {
                             continue;
                         }
                         if p.name.eq_ignore_ascii_case("LookAtAxis") {
-                            match &p.value {
-                                PropValue::Enum(value) => {
-                                    if let Some(ax) = LookAtAxis::from_ue3_name(value) {
-                                        spec.look_at_axis = ax;
-                                    }
-                                }
-                                PropValue::Byte(b) => {
-                                    if let Some(ax) = LookAtAxis::from_ue3_byte(*b) {
-                                        spec.look_at_axis = ax;
-                                    }
-                                }
-                                PropValue::Name(n) => {
-                                    if let Some(ax) = LookAtAxis::from_ue3_name(n) {
-                                        spec.look_at_axis = ax;
-                                    }
-                                }
-                                _ => {}
+                            if let Some(ax) = parse_axis(&p.value) {
+                                spec.look_at_axis = ax;
                             }
                         } else if p.name.eq_ignore_ascii_case("bInvertLookAtAxis")
                             && let PropValue::Bool(b) = p.value
                         {
                             spec.invert_look_at_axis = b;
+                        } else if p.name.eq_ignore_ascii_case("UpAxis") {
+                            if let Some(ax) = parse_axis(&p.value) {
+                                spec.up_axis = ax;
+                            }
+                        } else if p.name.eq_ignore_ascii_case("bDefineUpAxis")
+                            && let PropValue::Bool(b) = p.value
+                        {
+                            spec.define_up_axis = b;
+                        } else if p.name.eq_ignore_ascii_case("bInvertUpAxis")
+                            && let PropValue::Bool(b) = p.value
+                        {
+                            spec.invert_up_axis = b;
+                        } else if p.name.eq_ignore_ascii_case("bLimitBasedOnRefPose")
+                            && let PropValue::Bool(b) = p.value
+                        {
+                            spec.limit_based_on_ref_pose = b;
+                        } else if p.name.eq_ignore_ascii_case("bAllowRotationX")
+                            && let PropValue::Bool(b) = p.value
+                        {
+                            spec.allow_rotation_x = b;
+                        } else if p.name.eq_ignore_ascii_case("bAllowRotationY")
+                            && let PropValue::Bool(b) = p.value
+                        {
+                            spec.allow_rotation_y = b;
+                        } else if p.name.eq_ignore_ascii_case("bAllowRotationZ")
+                            && let PropValue::Bool(b) = p.value
+                        {
+                            spec.allow_rotation_z = b;
                         } else if p.name.eq_ignore_ascii_case("DeadZoneAngle")
                             && let PropValue::Float(v) = p.value
                         {
                             spec.dead_zone_angle_deg = v;
-                        } else if p.name.eq_ignore_ascii_case("MaxAngle")
+                        } else if (p.name.eq_ignore_ascii_case("MaxAngle")
+                            || p.name.eq_ignore_ascii_case("InnerMaxAngle")
+                            || p.name.eq_ignore_ascii_case("LookAtClamp"))
                             && let PropValue::Float(v) = p.value
                         {
                             spec.max_angle_deg = v;
@@ -1418,6 +1451,18 @@ pub fn extract_look_at_controls_from_package(
                             && let PropValue::Float(v) = p.value
                         {
                             spec.target_interp_speed = v;
+                        } else if p.name.eq_ignore_ascii_case("OutOfRangeBlendTime")
+                            && let PropValue::Float(v) = p.value
+                        {
+                            spec.out_of_range_blend_time_sec = v;
+                        } else if p.name.eq_ignore_ascii_case("BlendInTime")
+                            && let PropValue::Float(v) = p.value
+                        {
+                            spec.blend_in_time_sec = v;
+                        } else if p.name.eq_ignore_ascii_case("BlendOutTime")
+                            && let PropValue::Float(v) = p.value
+                        {
+                            spec.blend_out_time_sec = v;
                         }
                     }
                     out.push(spec.sanitized());
@@ -1439,9 +1484,98 @@ pub fn extract_look_at_controls_from_package(
     out
 }
 
-/// Applies a slice of [`SkelControlLookAtSpec`] bone controls to `locals` so each matched bone
-/// aims its cooked [`LookAtAxis`] (optionally inverted) toward `target_model_uu` (model space, uu)
-/// within its clamped `[DeadZoneAngle, MaxAngle]` / `OuterMaxAngle` limits.
+fn vec3_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn vec3_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn vec3_normalize(v: [f64; 3]) -> Option<[f64; 3]> {
+    let len = sqrt_f64(vec3_dot(v, v));
+    if len.is_finite() && len > 1e-8 {
+        let inv = 1.0 / len;
+        let out = [v[0] * inv, v[1] * inv, v[2] * inv];
+        out.iter().all(|c| c.is_finite()).then_some(out)
+    } else {
+        None
+    }
+}
+
+fn mul_row_vec(v: [f64; 3], rows: &[[f64; 3]; 3]) -> [f64; 3] {
+    [
+        v[0] * rows[0][0] + v[1] * rows[1][0] + v[2] * rows[2][0],
+        v[0] * rows[0][1] + v[1] * rows[1][1] + v[2] * rows[2][1],
+        v[0] * rows[0][2] + v[1] * rows[1][2] + v[2] * rows[2][2],
+    ]
+}
+
+fn mul_row_vec_transpose(v: [f64; 3], rows: &[[f64; 3]; 3]) -> [f64; 3] {
+    [
+        vec3_dot(rows[0], v),
+        vec3_dot(rows[1], v),
+        vec3_dot(rows[2], v),
+    ]
+}
+
+fn smoothstep_01(t: f64) -> f64 {
+    let x = t.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+fn slerp_shortest_eval(a: Quat, b: Quat, alpha: f64) -> Option<Quat> {
+    if !alpha.is_finite() {
+        return None;
+    }
+    let qa = normalize(a)?;
+    let mut qb = normalize(b)?;
+    let mut d = quat_dot(qa, qb);
+    if !d.is_finite() {
+        return None;
+    }
+    if d < 0.0 {
+        qb = qb.map(|c| -c);
+        d = -d;
+    }
+    let t = alpha.clamp(0.0, 1.0);
+    if t <= 0.0 {
+        return Some(qa);
+    }
+    if t >= 1.0 {
+        return Some(qb);
+    }
+    if d > 0.9995 {
+        return nlerp(qa, qb, t);
+    }
+    let theta = acos_f64(d.clamp(0.0, 1.0));
+    let sin_theta = sin_f64(theta);
+    if !sin_theta.is_finite() || sin_theta.abs() <= 1e-8 {
+        return nlerp(qa, qb, t);
+    }
+    let w0 = sin_f64((1.0 - t) * theta) / sin_theta;
+    let w1 = sin_f64(t * theta) / sin_theta;
+    normalize([
+        qa[0] * w0 + qb[0] * w1,
+        qa[1] * w0 + qb[1] * w1,
+        qa[2] * w0 + qb[2] * w1,
+        qa[3] * w0 + qb[3] * w1,
+    ])
+}
+
+/// Applies a slice of [`SkelControlLookAtSpec`] bone controls to `locals` in parent-first skeleton
+/// hierarchy order (`Neck` before `Head` before `lEye`/`rEye`, `Bone_Body` before `Bone_Lens`) so
+/// each matched bone aims its cooked [`LookAtAxis`] (optionally inverted, with optional `UpAxis`
+/// roll stabilization) toward `target_model_uu` (model space, uu) within its clamped
+/// `[DeadZoneAngle, MaxAngle]` / `OuterMaxAngle` limits.
+///
+/// Smoothly tapers deflection past `OuterMaxAngle` and across the 180-degree behind-the-back seam
+/// so walking behind an actor never causes an instantaneous flip or NaN quaternion (**UNVERIFIED**
+/// smooth taper heuristic in the running game).
 ///
 /// Rejects non-finite targets/weights (`0` bones modified, `locals` untouched). Returns the number
 /// of bones rotated (**UNVERIFIED** in the running game).
@@ -1468,8 +1602,13 @@ pub fn apply_skel_control_look_at(
         f64::from(target_model_uu[1]),
         f64::from(target_model_uu[2]),
     ];
-    let mut applied = 0usize;
-    for raw_ctrl in controls {
+
+    // Resolve matched controls and sort in parent-first bone-index order (`Skeleton` guarantees
+    // `parent < child`). Cooked `AnimTree` `SkelControlLists` frequently list `Neck` after `Head`
+    // (`AnimTree_Hammerlock`, `AnimTree_Moxxi`, `AnimTree_LilithNPC`, `AnimTree_NPCShared`);
+    // evaluating parents first prevents double-rotating child bones past the target.
+    let mut resolved: Vec<(usize, usize, SkelControlLookAtSpec)> = Vec::with_capacity(controls.len());
+    for (orig_idx, raw_ctrl) in controls.iter().enumerate() {
         let ctrl = raw_ctrl.clone().sanitized();
         let strength = f64::from(ctrl.control_strength) * global_weight;
         if strength <= 1e-6 || (ctrl.enable_limit && ctrl.max_angle_deg <= 1e-4) {
@@ -1482,8 +1621,16 @@ pub fn apply_skel_control_look_at(
         else {
             continue;
         };
-        // Compose ancestor chain so parent-space and bone model-space bases are exact even after
-        // earlier parent look-at bones (e.g. `Head` before `lEye` / `rEye`) were rotated.
+        resolved.push((bone_idx, orig_idx, ctrl));
+    }
+    resolved.sort_by_key(|&(bone_idx, orig_idx, _)| (bone_idx, orig_idx));
+
+    let mut applied = 0usize;
+    for (bone_idx, _, ctrl) in resolved {
+        let strength = f64::from(ctrl.control_strength) * global_weight;
+
+        // Compose ancestor chain so parent-space and bone model-space bases reflect any earlier
+        // parent look-at controls (`Neck` -> `Head` -> `lEye`/`rEye`, `Bone_Body` -> `Bone_Lens`).
         let mut ancestors = Vec::new();
         let mut cur = skeleton.parents[bone_idx];
         let mut valid_chain = true;
@@ -1520,168 +1667,226 @@ pub fn apply_skel_control_look_at(
             target[1] - bone_model.translation[1],
             target[2] - bone_model.translation[2],
         ];
-        let dist = sqrt_f64(
-            to_target[0] * to_target[0]
-                + to_target[1] * to_target[1]
-                + to_target[2] * to_target[2],
-        );
+        let dist = sqrt_f64(vec3_dot(to_target, to_target));
         if !dist.is_finite() || dist <= 1e-4 {
             continue;
         }
         let desired_dir = [to_target[0] / dist, to_target[1] / dist, to_target[2] / dist];
 
-        // Current bone look axis expressed in model space (row-vector UE3 `v * R_bone_model`).
+        // Current animated bone look axis expressed in model space (row-vector `v * R_bone_model`).
         let local_axis = ctrl.look_at_axis.unit_vec(ctrl.invert_look_at_axis);
-        let cur_dir_raw = [
-            local_axis[0] * bone_model.rows[0][0]
-                + local_axis[1] * bone_model.rows[1][0]
-                + local_axis[2] * bone_model.rows[2][0],
-            local_axis[0] * bone_model.rows[0][1]
-                + local_axis[1] * bone_model.rows[1][1]
-                + local_axis[2] * bone_model.rows[2][1],
-            local_axis[0] * bone_model.rows[0][2]
-                + local_axis[1] * bone_model.rows[1][2]
-                + local_axis[2] * bone_model.rows[2][2],
-        ];
-        let cur_len = sqrt_f64(
-            cur_dir_raw[0] * cur_dir_raw[0]
-                + cur_dir_raw[1] * cur_dir_raw[1]
-                + cur_dir_raw[2] * cur_dir_raw[2],
-        );
-        if !cur_len.is_finite() || cur_len <= 1e-6 {
+        let Some(cur_dir) = vec3_normalize(mul_row_vec(local_axis, &bone_model.rows)) else {
             continue;
-        }
-        let cur_dir = [
-            cur_dir_raw[0] / cur_len,
-            cur_dir_raw[1] / cur_len,
-            cur_dir_raw[2] / cur_len,
-        ];
+        };
 
-        let dot = (cur_dir[0] * desired_dir[0]
-            + cur_dir[1] * desired_dir[1]
-            + cur_dir[2] * desired_dir[2])
-            .clamp(-1.0, 1.0);
-        let angle_rad = acos_f64(dot);
-        if !angle_rad.is_finite() || angle_rad <= 1e-6 {
+        // Limit cone reference direction: bind pose in current parent space when
+        // `bLimitBasedOnRefPose` is set, otherwise the current animated bone direction.
+        let ref_dir = if ctrl.limit_based_on_ref_pose
+            && let Some(bind_local) = skeleton.bind.get(bone_idx)
+            && let Some(bind_aff) = affine(bind_local.rotation, bind_local.translation)
+        {
+            let bind_model = bind_aff.then(&parent_model);
+            vec3_normalize(mul_row_vec(local_axis, &bind_model.rows)).unwrap_or(cur_dir)
+        } else {
+            cur_dir
+        };
+
+        let ref_dot = vec3_dot(ref_dir, desired_dir).clamp(-1.0, 1.0);
+        let ref_angle_rad = acos_f64(ref_dot);
+        if !ref_angle_rad.is_finite() {
             continue;
         }
-        let angle_deg = angle_rad.to_degrees();
+        let ref_angle_deg = ref_angle_rad.to_degrees();
         let dead_zone = f64::from(ctrl.dead_zone_angle_deg);
         let max_angle = f64::from(ctrl.max_angle_deg);
         let outer_max = f64::from(ctrl.outer_max_angle_deg).max(max_angle);
-        if angle_deg <= dead_zone {
-            continue;
-        }
-        if ctrl.enable_limit && ctrl.disable_beyond_limit && angle_deg > outer_max {
-            continue;
-        }
-        let clamped_deg = if ctrl.enable_limit {
-            (angle_deg - dead_zone).min(max_angle)
-        } else {
-            angle_deg - dead_zone
-        };
-        let effective_rad = (clamped_deg * strength).to_radians();
-        if !effective_rad.is_finite() || effective_rad <= 1e-6 {
+
+        if dead_zone > 0.0 && ref_angle_deg <= dead_zone {
             continue;
         }
 
-        // Cross product `cur_dir x desired_dir` gives the model-space axis rotating `cur_dir` -> `desired_dir`.
-        let cross_model = [
-            cur_dir[1] * desired_dir[2] - cur_dir[2] * desired_dir[1],
-            cur_dir[2] * desired_dir[0] - cur_dir[0] * desired_dir[2],
-            cur_dir[0] * desired_dir[1] - cur_dir[1] * desired_dir[0],
-        ];
-        let cross_len = sqrt_f64(
-            cross_model[0] * cross_model[0]
-                + cross_model[1] * cross_model[1]
-                + cross_model[2] * cross_model[2],
-        );
-        if !cross_len.is_finite() || cross_len <= 1e-6 {
-            continue;
-        }
-        let axis_model = [
-            cross_model[0] / cross_len,
-            cross_model[1] / cross_len,
-            cross_model[2] / cross_len,
-        ];
-        // Map model-space rotation axis into parent's local frame (`axis_model * R_parent^T`).
-        let axis_parent_raw = [
-            parent_model.rows[0][0] * axis_model[0]
-                + parent_model.rows[0][1] * axis_model[1]
-                + parent_model.rows[0][2] * axis_model[2],
-            parent_model.rows[1][0] * axis_model[0]
-                + parent_model.rows[1][1] * axis_model[1]
-                + parent_model.rows[1][2] * axis_model[2],
-            parent_model.rows[2][0] * axis_model[0]
-                + parent_model.rows[2][1] * axis_model[1]
-                + parent_model.rows[2][2] * axis_model[2],
-        ];
-        let ap_len = sqrt_f64(
-            axis_parent_raw[0] * axis_parent_raw[0]
-                + axis_parent_raw[1] * axis_parent_raw[1]
-                + axis_parent_raw[2] * axis_parent_raw[2],
-        );
-        if !ap_len.is_finite() || ap_len <= 1e-6 {
-            continue;
-        }
-        let axis_parent = [
-            axis_parent_raw[0] / ap_len,
-            axis_parent_raw[1] / ap_len,
-            axis_parent_raw[2] / ap_len,
-        ];
-        let half = effective_rad * 0.5;
-        let s = sin_f64(half);
-        let c = cos_f64(half);
-        let q_delta = [
-            axis_parent[0] * s,
-            axis_parent[1] * s,
-            axis_parent[2] * s,
-            c,
-        ];
-        // In UE3 row-vector convention (`anim::math::affine` uses active transpose), rotating a bone's
-        // model vector around `axis_parent` by `effective_rad` corresponds to `q_delta_row` = conjugate
-        // or premultiply depending on handedness. Let's verify sign explicitly: `apply_wheel_spin_to_pose`
-        // uses `quat_mul(q_spin, local.rotation)`. Wait: check whether `q_delta` moves `cur_dir` closer
-        // to `desired_dir`, and pick the sign that increases dot product with `desired_dir`!
-        let cand_pos = normalize(mul(q_delta, locals[bone_idx].rotation));
-        let cand_neg = normalize(mul(
-            [-q_delta[0], -q_delta[1], -q_delta[2], q_delta[3]],
-            locals[bone_idx].rotation,
-        ));
-        let score = |q: Option<Quat>| -> f64 {
-            let Some(q) = q else {
-                return f64::NEG_INFINITY;
-            };
-            let Some(la) = affine(q, locals[bone_idx].translation) else {
-                return f64::NEG_INFINITY;
-            };
-            let bm = la.then(&parent_model);
-            let d = [
-                local_axis[0] * bm.rows[0][0]
-                    + local_axis[1] * bm.rows[1][0]
-                    + local_axis[2] * bm.rows[2][0],
-                local_axis[0] * bm.rows[0][1]
-                    + local_axis[1] * bm.rows[1][1]
-                    + local_axis[2] * bm.rows[2][1],
-                local_axis[0] * bm.rows[0][2]
-                    + local_axis[1] * bm.rows[1][2]
-                    + local_axis[2] * bm.rows[2][2],
-            ];
-            let l = sqrt_f64(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
-            if !l.is_finite() || l <= 1e-6 {
-                return f64::NEG_INFINITY;
+        // Smooth fade-out beyond `OuterMaxAngle` plus antipodal seam decay across 140..175 deg so
+        // stepping behind an actor never snaps abruptly or flips 180 deg across the rear seam
+        // (**UNVERIFIED** host smoothing).
+        let mut outer_weight = 1.0f64;
+        if ctrl.enable_limit && ctrl.disable_beyond_limit && ref_angle_deg > outer_max {
+            let fade_end = (outer_max + 35.0).min(170.0);
+            if fade_end > outer_max && ref_angle_deg < fade_end {
+                outer_weight = smoothstep_01((fade_end - ref_angle_deg) / (fade_end - outer_max));
+            } else {
+                outer_weight = 0.0;
             }
-            (d[0] * desired_dir[0] + d[1] * desired_dir[1] + d[2] * desired_dir[2]) / l
-        };
-        let best = if score(cand_pos) >= score(cand_neg) {
-            cand_pos
+        }
+        if ref_angle_deg > 140.0 {
+            let seam_fade = smoothstep_01((175.0 - ref_angle_deg) / 35.0);
+            outer_weight *= seam_fade;
+        }
+        let effective_weight = (strength * outer_weight).clamp(0.0, 1.0);
+        if effective_weight <= 1e-6 {
+            continue;
+        }
+
+        // Compute the clamped target aim direction along the great circle from `ref_dir` to
+        // `desired_dir`.
+        let deflect_deg = if ctrl.enable_limit {
+            (ref_angle_deg - dead_zone).max(0.0).min(max_angle)
         } else {
-            cand_neg
+            (ref_angle_deg - dead_zone).max(0.0)
         };
-        if let Some(q_rot) = best
-            && q_rot.iter().all(|v| v.is_finite())
-        {
-            locals[bone_idx].rotation = q_rot;
+        let clamped_desired_dir = if deflect_deg <= 1e-6 {
+            ref_dir
+        } else if (deflect_deg - ref_angle_deg).abs() <= 1e-5 {
+            desired_dir
+        } else {
+            let perp = [
+                desired_dir[0] - ref_dir[0] * ref_dot,
+                desired_dir[1] - ref_dir[1] * ref_dot,
+                desired_dir[2] - ref_dir[2] * ref_dot,
+            ];
+            let Some(perp_unit) = vec3_normalize(perp) else {
+                continue;
+            };
+            let a = deflect_deg.to_radians();
+            let ca = cos_f64(a);
+            let sa = sin_f64(a);
+            let Some(dir) = vec3_normalize([
+                ref_dir[0] * ca + perp_unit[0] * sa,
+                ref_dir[1] * ca + perp_unit[1] * sa,
+                ref_dir[2] * ca + perp_unit[2] * sa,
+            ]) else {
+                continue;
+            };
+            dir
+        };
+
+        // Stage 1: shortest-arc model-space quaternion rotating `cur_dir` -> `clamped_desired_dir`.
+        // Under Hamilton `anim::math::rotate(q, v)`, `q = [normalize(u x w) * sin(a/2), cos(a/2)]`
+        // rotates `u` onto `w` cleanly with zero sign ambiguity.
+        let aim_dot = vec3_dot(cur_dir, clamped_desired_dir).clamp(-1.0, 1.0);
+        let aim_ang = acos_f64(aim_dot);
+        let q_aim_model = if aim_ang.is_finite() && aim_ang > 1e-6 {
+            let cross = vec3_cross(cur_dir, clamped_desired_dir);
+            if let Some(axis) = vec3_normalize(cross) {
+                let half = aim_ang * 0.5;
+                let s = sin_f64(half);
+                let c = cos_f64(half);
+                [axis[0] * s, axis[1] * s, axis[2] * s, c]
+            } else {
+                // Antipodal fallback: skip rather than choosing an arbitrary flip axis.
+                continue;
+            }
+        } else {
+            [0.0, 0.0, 0.0, 1.0]
+        };
+
+        // Stage 2: optional `UpAxis` twist stabilization keeping the bone's cooked up axis aligned
+        // with model `+Z` perpendicular to `clamped_desired_dir` (smoothly attenuated near zenith
+        // / nadir so steep vertical look-at never gimbal-rolls; **UNVERIFIED** in game).
+        let mut q_full_model = q_aim_model;
+        if ctrl.define_up_axis && ctrl.up_axis != ctrl.look_at_axis {
+            let local_up = ctrl.up_axis.unit_vec(ctrl.invert_up_axis);
+            if let Some(cur_up) = vec3_normalize(mul_row_vec(local_up, &bone_model.rows)) {
+                let aimed_up = quat_rotate(q_aim_model, cur_up);
+                let up_dot = vec3_dot(aimed_up, clamped_desired_dir);
+                let u_cur_raw = [
+                    aimed_up[0] - clamped_desired_dir[0] * up_dot,
+                    aimed_up[1] - clamped_desired_dir[1] * up_dot,
+                    aimed_up[2] - clamped_desired_dir[2] * up_dot,
+                ];
+                let model_up = [0.0, 0.0, 1.0];
+                let ref_up_dot = clamped_desired_dir[2];
+                let u_ref_raw = [
+                    model_up[0] - clamped_desired_dir[0] * ref_up_dot,
+                    model_up[1] - clamped_desired_dir[1] * ref_up_dot,
+                    model_up[2] - clamped_desired_dir[2] * ref_up_dot,
+                ];
+                let u_ref_len = sqrt_f64(vec3_dot(u_ref_raw, u_ref_raw));
+                if u_ref_len.is_finite()
+                    && u_ref_len > 0.15
+                    && let Some(u_cur) = vec3_normalize(u_cur_raw)
+                    && let Some(u_ref) = vec3_normalize(u_ref_raw)
+                {
+                    let twist_cos = vec3_dot(u_cur, u_ref).clamp(-1.0, 1.0);
+                    let twist_sin = vec3_dot(clamped_desired_dir, vec3_cross(u_cur, u_ref));
+                    let twist_ang = atan2_f64(twist_sin, twist_cos);
+                    let zenith_fade = smoothstep_01((u_ref_len - 0.15) / 0.20);
+                    let applied_twist = twist_ang * zenith_fade;
+                    if applied_twist.is_finite() && applied_twist.abs() > 1e-6 {
+                        let half = applied_twist * 0.5;
+                        let s = sin_f64(half);
+                        let c = cos_f64(half);
+                        let q_twist = [
+                            clamped_desired_dir[0] * s,
+                            clamped_desired_dir[1] * s,
+                            clamped_desired_dir[2] * s,
+                            c,
+                        ];
+                        if let Some(combined) = normalize(mul(q_twist, q_aim_model)) {
+                            q_full_model = combined;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Ensure shortest-arc hemisphere (`w >= 0`).
+        if q_full_model[3] < 0.0 {
+            q_full_model = q_full_model.map(|c| -c);
+        }
+
+        // Optional per-axis local rotation mask (`bAllowRotationX/Y/Z`).
+        if !(ctrl.allow_rotation_x && ctrl.allow_rotation_y && ctrl.allow_rotation_z) {
+            let mut v_bone = mul_row_vec_transpose(
+                [q_full_model[0], q_full_model[1], q_full_model[2]],
+                &bone_model.rows,
+            );
+            if !ctrl.allow_rotation_x {
+                v_bone[0] = 0.0;
+            }
+            if !ctrl.allow_rotation_y {
+                v_bone[1] = 0.0;
+            }
+            if !ctrl.allow_rotation_z {
+                v_bone[2] = 0.0;
+            }
+            let v_masked_model = mul_row_vec(v_bone, &bone_model.rows);
+            if let Some(masked) = normalize([
+                v_masked_model[0],
+                v_masked_model[1],
+                v_masked_model[2],
+                q_full_model[3],
+            ]) {
+                q_full_model = masked;
+            } else {
+                continue;
+            }
+        }
+
+        // Skip negligible identity rotations.
+        if (1.0 - q_full_model[3].abs()) < 1e-12 {
+            continue;
+        }
+
+        // Map model-space delta quaternion into parent's local frame (`v_parent = v_model * R_parent^T`),
+        // apply to current local rotation, and SLERP by `effective_weight`.
+        let v_parent = mul_row_vec_transpose(
+            [q_full_model[0], q_full_model[1], q_full_model[2]],
+            &parent_model.rows,
+        );
+        let Some(q_delta_parent) = normalize([v_parent[0], v_parent[1], v_parent[2], q_full_model[3]])
+        else {
+            continue;
+        };
+        let Some(q_target_local) = normalize(mul(q_delta_parent, locals[bone_idx].rotation)) else {
+            continue;
+        };
+        let Some(q_blended) =
+            slerp_shortest_eval(locals[bone_idx].rotation, q_target_local, effective_weight)
+        else {
+            continue;
+        };
+        if q_blended.iter().all(|v| v.is_finite()) {
+            locals[bone_idx].rotation = q_blended;
             applied += 1;
         }
     }
