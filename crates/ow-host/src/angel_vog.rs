@@ -129,7 +129,7 @@ pub fn derive_vog_movie_stem(event_or_stem: Option<&str>) -> Option<String> {
             without_prefix
         };
     let clean = without_ext.trim();
-    if clean.is_empty() || clean == "." || clean == ".." {
+    if clean.is_empty() || clean == "." || clean == ".." || clean.eq_ignore_ascii_case(".bik") {
         return None;
     }
     Some(clean.to_string())
