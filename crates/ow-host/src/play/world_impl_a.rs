@@ -539,14 +539,9 @@ impl PlayWorld {
         (clear as f32 / rays.len() as f32).clamp(0.0, 1.0)
     }
 
-    /// Classifies `Mover::ground_source()` into a [`crate::audio::FootstepSurface`] using attached
-    /// source mesh/material labels, falling back to `footstep_surface_for_map(&self.map_label)`
-    /// (Wave G2-1; **UNVERIFIED**).
-    pub fn compute_footstep_surface(&self) -> crate::audio::FootstepSurface {
-        let map_default = crate::audio::footstep_surface_for_map(&self.map_label);
-        let Some(src) = self.mover.ground_source() else {
-            return map_default;
-        };
+    /// Resolves a collision source index into a [`crate::audio::FootstepSurface`] using attached
+    /// source mesh/material labels (Wave G2-1 / Wave 8A; **UNVERIFIED**).
+    fn classify_collision_source_surface(&self, src: u32) -> Option<crate::audio::FootstepSurface> {
         let label = self
             .collision_source_labels
             .get(&src)
@@ -558,8 +553,42 @@ impl PlayWorld {
                     .map(String::as_str)
             })
             .or_else(|| self.labels.get(src as usize).map(String::as_str));
-        label
-            .and_then(crate::audio::cues::try_classify_footstep_surface)
+        label.and_then(crate::audio::cues::try_classify_footstep_surface)
+    }
+
+    /// Classifies `Mover::ground_source()` into a [`crate::audio::FootstepSurface`] using attached
+    /// source mesh/material labels, falling back to `footstep_surface_for_map(&self.map_label)`
+    /// (Wave G2-1; **UNVERIFIED**).
+    pub fn compute_footstep_surface(&self) -> crate::audio::FootstepSurface {
+        let map_default = crate::audio::footstep_surface_for_map(&self.map_label);
+        let Some(src) = self.mover.ground_source() else {
+            return map_default;
+        };
+        self.classify_collision_source_surface(src)
+            .unwrap_or(map_default)
+    }
+
+    /// Traces downward beneath an arbitrary world actor position `pos_uu` to classify the
+    /// supporting floor/terrain [`crate::audio::FootstepSurface`] (for spatialized NPC/enemy
+    /// footsteps), falling back to `footstep_surface_for_map(&self.map_label)` (Wave 8A; **UNVERIFIED**).
+    pub fn classify_surface_at(&self, pos_uu: [f64; 3]) -> crate::audio::FootstepSurface {
+        let map_default = crate::audio::footstep_surface_for_map(&self.map_label);
+        if self.world.brushes().is_empty() || !pos_uu.iter().all(|c| c.is_finite()) {
+            return map_default;
+        }
+        const PROBE: Shape = Shape::Cylinder {
+            radius: 4.0,
+            half_height: 4.0,
+        };
+        let start = [pos_uu[0], pos_uu[1], pos_uu[2] + 32.0];
+        let end = [pos_uu[0], pos_uu[1], pos_uu[2] - 128.0];
+        let hit = self.world.trace(&PROBE, start, end);
+        if !hit.blocked() {
+            return map_default;
+        }
+        hit.brush
+            .and_then(|idx| self.world.brushes().get(idx as usize))
+            .and_then(|b| self.classify_collision_source_surface(b.source))
             .unwrap_or(map_default)
     }
 

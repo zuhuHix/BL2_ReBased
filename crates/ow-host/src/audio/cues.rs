@@ -55,6 +55,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
 
+use ow_assets::story_cast::{StoryActorArchetype, StoryAnimRole};
 use ow_assets::wwise::{
     SWITCH_FIRST_PERSON, SWITCH_PM_CONCRETE, SWITCH_PM_DIRT, SWITCH_PM_ICE, SWITCH_PM_METAL_SOLID,
     SWITCH_PM_SNOW, SWITCH_PM_WATER, SWITCH_PM_WOOD, WwiseSourceRef,
@@ -75,6 +76,7 @@ use crate::doors::DoorAudioCue;
 use crate::down::DownPhase;
 use crate::loadout::WeaponFamily;
 use crate::sim::{LoadoutHudView, Snapshot, WorldAudioCue};
+use crate::story_actors::StoryActorDrawInstance;
 
 /// Tail padding (seconds) appended to a decoded Wwise dialogue clip duration so subtitles remain
 /// legible for a brief beat after speech concludes (**UNVERIFIED** host calibration).
@@ -2772,6 +2774,326 @@ impl ZoneMusicController {
     }
 }
 
+/// Maximum audible range (Unreal Units) for spatialized NPC/enemy footsteps (**UNVERIFIED** host stand-in).
+pub const NPC_FOOTSTEP_MAX_DISTANCE_UU: f32 = 1_800.0;
+
+/// Minimum horizontal ground speed (uu/s) before an NPC/enemy/Claptrap stride accumulator advances
+/// (**UNVERIFIED** host stand-in; stationary actors emit 0 footsteps).
+pub const NPC_FOOTSTEP_MIN_HORIZ_SPEED_UU: f32 = 25.0;
+
+/// Maximum absolute vertical speed (uu/s) treated as grounded for NPC/enemy footsteps
+/// (**UNVERIFIED** host stand-in; airborne actors emit 0 footsteps).
+pub const NPC_FOOTSTEP_MAX_ABS_VZ_UU: f32 = 120.0;
+
+/// Single-tick displacement threshold (uu) above which actor motion is treated as a teleport/spawn/warp
+/// and resets the stride accumulator with 0 footsteps (**UNVERIFIED** host stand-in).
+pub const NPC_FOOTSTEP_TELEPORT_DIST_UU: f32 = 300.0;
+
+/// Nominal humanoid NPC/bandit stride length in Unreal Units (**UNVERIFIED** host stand-in).
+pub const NPC_FOOTSTEP_HUMANOID_STRIDE_UU: f32 = 145.0;
+
+/// Heavier/slower stride length (uu) for Bullymong adults, Bruisers, Big Bertha, and bosses
+/// (**UNVERIFIED** host stand-in).
+pub const NPC_FOOTSTEP_HEAVY_STRIDE_UU: f32 = 210.0;
+
+/// Shorter/faster stride length (uu) for smaller creatures and midgets (**UNVERIFIED** host stand-in).
+pub const NPC_FOOTSTEP_SMALL_STRIDE_UU: f32 = 105.0;
+
+/// Clean wheel-tread cadence stride length (uu) for Claptrap when actually moving horizontally
+/// (never triggers `Ak_Play_Claptrap_Run_Short_*` AnimNotify servo spam; **UNVERIFIED** host stand-in).
+pub const NPC_FOOTSTEP_CLAPTRAP_STRIDE_UU: f32 = 160.0;
+
+/// Maximum number of NPC/enemy/Claptrap footstep cues emitted on any single simulation tick
+/// (**UNVERIFIED** host voice cap).
+pub const NPC_FOOTSTEP_MAX_PER_TICK: usize = 3;
+
+/// Maximum number of NPC/enemy/Claptrap footstep cues emitted across a sliding 1-second window
+/// so large packs of enemies never exhaust audio voices (**UNVERIFIED** host voice cap).
+pub const NPC_FOOTSTEP_MAX_PER_SEC: usize = 12;
+
+/// Minimum spacing (seconds) between footstep cues from the same actor (**UNVERIFIED** host stand-in).
+pub const NPC_FOOTSTEP_ACTOR_MIN_INTERVAL_SEC: f32 = 0.16;
+
+/// Relative mix gain scale for humanoid NPC/enemy footsteps (**UNVERIFIED** host stand-in).
+pub const NPC_FOOTSTEP_HUMANOID_GAIN_SCALE: f32 = 0.65;
+
+/// Relative mix gain scale for heavy Bullymong/boss footsteps (**UNVERIFIED** host stand-in).
+pub const NPC_FOOTSTEP_HEAVY_GAIN_SCALE: f32 = 0.90;
+
+/// Relative mix gain scale for Claptrap's subtle wheel-on-surface tread (**UNVERIFIED** host stand-in).
+pub const NPC_FOOTSTEP_CLAPTRAP_GAIN_SCALE: f32 = 0.45;
+
+/// Nominal per-archetype stride distance (uu) before emitting a spatialized footstep cue (**UNVERIFIED**).
+pub const fn npc_footstep_stride_uu(archetype: StoryActorArchetype) -> f32 {
+    match archetype {
+        StoryActorArchetype::Claptrap => NPC_FOOTSTEP_CLAPTRAP_STRIDE_UU,
+        StoryActorArchetype::BullymongAdult
+        | StoryActorArchetype::BossKnuckleDragger
+        | StoryActorArchetype::BossBoom
+        | StoryActorArchetype::BossBewm
+        | StoryActorArchetype::BossCaptainFlynt
+        | StoryActorArchetype::BanditBruiser
+        | StoryActorArchetype::BigBertha => NPC_FOOTSTEP_HEAVY_STRIDE_UU,
+        StoryActorArchetype::BullymongMonglet
+        | StoryActorArchetype::SkagPup
+        | StoryActorArchetype::BanditMidget => NPC_FOOTSTEP_SMALL_STRIDE_UU,
+        StoryActorArchetype::SirHammerlock
+        | StoryActorArchetype::Marcus
+        | StoryActorArchetype::Scooter
+        | StoryActorArchetype::BanditPsycho
+        | StoryActorArchetype::BanditMarauder
+        | StoryActorArchetype::Moxxi
+        | StoryActorArchetype::Roland
+        | StoryActorArchetype::Lilith
+        | StoryActorArchetype::DrZed
+        | StoryActorArchetype::Tannis
+        | StoryActorArchetype::CrazyEarl
+        | StoryActorArchetype::TargetDummy
+        | StoryActorArchetype::CitizenMale
+        | StoryActorArchetype::CitizenFemale
+        | StoryActorArchetype::ResistanceFighter
+        | StoryActorArchetype::CorporalReiss
+        | _ => NPC_FOOTSTEP_HUMANOID_STRIDE_UU,
+    }
+}
+
+/// Relative mix gain scale applied to spatialized footsteps for `archetype` (**UNVERIFIED**).
+pub const fn npc_footstep_gain_scale(archetype: StoryActorArchetype) -> f32 {
+    match archetype {
+        StoryActorArchetype::Claptrap => NPC_FOOTSTEP_CLAPTRAP_GAIN_SCALE,
+        StoryActorArchetype::BullymongAdult
+        | StoryActorArchetype::BossKnuckleDragger
+        | StoryActorArchetype::BossBoom
+        | StoryActorArchetype::BossBewm
+        | StoryActorArchetype::BossCaptainFlynt
+        | StoryActorArchetype::BanditBruiser
+        | StoryActorArchetype::BigBertha => NPC_FOOTSTEP_HEAVY_GAIN_SCALE,
+        _ => NPC_FOOTSTEP_HUMANOID_GAIN_SCALE,
+    }
+}
+
+/// Returns `true` for static props represented as story actors (never emit footsteps).
+pub const fn npc_is_stationary_archetype(archetype: StoryActorArchetype) -> bool {
+    matches!(archetype, StoryActorArchetype::TargetDummy)
+}
+
+/// One spatialized, surface-matched NPC/enemy/Claptrap footstep emitted by [`NpcFootstepTracker`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct NpcFootstepEvent {
+    pub actor_id: String,
+    pub archetype: StoryActorArchetype,
+    pub surface: FootstepSurface,
+    pub cue: PlayAudioCue,
+    pub position_uu: [f64; 3],
+    pub gain_scale: f32,
+    pub distance_uu: f32,
+}
+
+#[derive(Debug, Clone)]
+struct ActorFootstepState {
+    prev_pos_uu: [f32; 3],
+    stride_accum_uu: f32,
+    cooldown_sec: f32,
+    last_seen_tick: u64,
+}
+
+/// Per-actor stride tracker emitting distance-culled, rate-limited, surface-matched spatialized
+/// footsteps for moving story NPCs, Claptrap, and `WorldEncounterDirector` enemies
+/// (**UNVERIFIED** host stride, distance, and voice-cap tunings).
+#[derive(Debug, Clone, Default)]
+pub struct NpcFootstepTracker {
+    actors: BTreeMap<String, ActorFootstepState>,
+    tick_counter: u64,
+    clock_sec: f64,
+    recent_emit_times: Vec<f64>,
+}
+
+impl NpcFootstepTracker {
+    /// Creates an empty [`NpcFootstepTracker`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Clears all per-actor stride accumulators and rate-limit history (e.g. on map reset/change).
+    pub fn clear(&mut self) {
+        self.actors.clear();
+        self.recent_emit_times.clear();
+        self.tick_counter = 0;
+        self.clock_sec = 0.0;
+    }
+
+    /// Alias for [`Self::clear`] matching [`NpcVoiceDirector::reset`].
+    pub fn reset(&mut self) {
+        self.clear();
+    }
+
+    /// Number of currently tracked live actors.
+    pub fn tracked_actor_count(&self) -> usize {
+        self.actors.len()
+    }
+
+    /// Current accumulated stride distance (uu) for `actor_id`, if tracked.
+    pub fn actor_stride_accum(&self, actor_id: &str) -> Option<f32> {
+        self.actors.get(actor_id).map(|s| s.stride_accum_uu)
+    }
+
+    /// Advances stride accumulators for `actors`, prunes despawned/dead/invisible actors, enforces
+    /// teleport guards, airborne/stationary guards, distance culling, and per-tick + per-second
+    /// voice caps, and returns the emitted footstep events sorted closest-first.
+    pub fn update<F>(
+        &mut self,
+        actors: &[StoryActorDrawInstance],
+        listener_eye: [f64; 3],
+        dt: f32,
+        mut resolve_surface: F,
+    ) -> Vec<NpcFootstepEvent>
+    where
+        F: FnMut(&StoryActorDrawInstance) -> FootstepSurface,
+    {
+        if !dt.is_finite() || dt <= 1e-5 || dt >= 1.0 || !listener_eye.iter().all(|c| c.is_finite()) {
+            return Vec::new();
+        }
+        self.tick_counter = self.tick_counter.wrapping_add(1);
+        let tick = self.tick_counter;
+        self.clock_sec += f64::from(dt);
+        let window_start = self.clock_sec - 1.0;
+        self.recent_emit_times.retain(|&t| t.is_finite() && t > window_start);
+
+        let mut candidates: Vec<(f32, String, StoryActorArchetype, [f64; 3], FootstepSurface)> =
+            Vec::new();
+
+        for actor in actors {
+            if !actor.visible
+                || actor.anim_role == StoryAnimRole::Death
+                || npc_is_stationary_archetype(actor.archetype)
+                || !actor.feet_pos_uu.iter().all(|c| c.is_finite())
+            {
+                continue;
+            }
+
+            let pos_f64 = [
+                f64::from(actor.feet_pos_uu[0]),
+                f64::from(actor.feet_pos_uu[1]),
+                f64::from(actor.feet_pos_uu[2]),
+            ];
+            let ldx = pos_f64[0] - listener_eye[0];
+            let ldy = pos_f64[1] - listener_eye[1];
+            let ldz = pos_f64[2] - listener_eye[2];
+            let dist_sq = ldx * ldx + ldy * ldy + ldz * ldz;
+            let dist_uu = if dist_sq.is_finite() {
+                sqrt_f64(dist_sq) as f32
+            } else {
+                f32::INFINITY
+            };
+
+            let Some(state) = self.actors.get_mut(&actor.id) else {
+                self.actors.insert(
+                    actor.id.clone(),
+                    ActorFootstepState {
+                        prev_pos_uu: actor.feet_pos_uu,
+                        stride_accum_uu: 0.0,
+                        cooldown_sec: 0.0,
+                        last_seen_tick: tick,
+                    },
+                );
+                continue;
+            };
+
+            let dx = f64::from(actor.feet_pos_uu[0]) - f64::from(state.prev_pos_uu[0]);
+            let dy = f64::from(actor.feet_pos_uu[1]) - f64::from(state.prev_pos_uu[1]);
+            let dz = f64::from(actor.feet_pos_uu[2]) - f64::from(state.prev_pos_uu[2]);
+            state.prev_pos_uu = actor.feet_pos_uu;
+            state.last_seen_tick = tick;
+            state.cooldown_sec = if state.cooldown_sec.is_finite() {
+                (state.cooldown_sec - dt).max(0.0)
+            } else {
+                0.0
+            };
+
+            if !dist_uu.is_finite() || dist_uu >= NPC_FOOTSTEP_MAX_DISTANCE_UU {
+                state.stride_accum_uu = 0.0;
+                continue;
+            }
+
+            let horiz_sq = dx * dx + dy * dy;
+            let total_sq = horiz_sq + dz * dz;
+            if !horiz_sq.is_finite() || !total_sq.is_finite() {
+                state.stride_accum_uu = 0.0;
+                continue;
+            }
+            let horiz_dist = sqrt_f64(horiz_sq);
+            let total_dist = sqrt_f64(total_sq);
+
+            // Guard against spawn/warp/teleport jumps so no burst of footsteps fires.
+            if total_dist > f64::from(NPC_FOOTSTEP_TELEPORT_DIST_UU) {
+                state.stride_accum_uu = 0.0;
+                continue;
+            }
+
+            let dt_f64 = f64::from(dt);
+            let horiz_speed = horiz_dist / dt_f64;
+            let abs_vz = dz.abs() / dt_f64;
+            if !horiz_speed.is_finite()
+                || !abs_vz.is_finite()
+                || abs_vz > f64::from(NPC_FOOTSTEP_MAX_ABS_VZ_UU)
+                || horiz_speed < f64::from(NPC_FOOTSTEP_MIN_HORIZ_SPEED_UU)
+            {
+                state.stride_accum_uu = 0.0;
+                continue;
+            }
+
+            let next_accum = state.stride_accum_uu + horiz_dist as f32;
+            state.stride_accum_uu = if next_accum.is_finite() {
+                next_accum
+            } else {
+                0.0
+            };
+
+            let stride_len = npc_footstep_stride_uu(actor.archetype);
+            if state.stride_accum_uu >= stride_len && state.cooldown_sec <= 0.0 {
+                state.stride_accum_uu = (state.stride_accum_uu - stride_len).clamp(0.0, stride_len * 0.5);
+                let surface = resolve_surface(actor);
+                candidates.push((dist_uu, actor.id.clone(), actor.archetype, pos_f64, surface));
+            }
+        }
+
+        // Prune dead, invisible, or despawned actors immediately so the map never grows unbounded.
+        self.actors.retain(|_, s| s.last_seen_tick == tick);
+
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+
+        // Closest actors win when voice caps throttle a crowded pack.
+        candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+        let remaining_sec_budget = NPC_FOOTSTEP_MAX_PER_SEC.saturating_sub(self.recent_emit_times.len());
+        let budget = NPC_FOOTSTEP_MAX_PER_TICK.min(remaining_sec_budget);
+        if budget == 0 {
+            return Vec::new();
+        }
+
+        let mut emitted = Vec::with_capacity(budget.min(candidates.len()));
+        for (dist_uu, actor_id, archetype, position_uu, surface) in candidates.into_iter().take(budget) {
+            if let Some(state) = self.actors.get_mut(&actor_id) {
+                state.cooldown_sec = NPC_FOOTSTEP_ACTOR_MIN_INTERVAL_SEC;
+            }
+            self.recent_emit_times.push(self.clock_sec);
+            let cue = footstep_cue_for_surface(surface);
+            emitted.push(NpcFootstepEvent {
+                actor_id,
+                archetype,
+                surface,
+                cue,
+                position_uu,
+                gain_scale: npc_footstep_gain_scale(archetype),
+                distance_uu: dist_uu,
+            });
+        }
+        emitted
+    }
+}
+
 /// Sanctuary NPC voice gating director (**UNVERIFIED** host timing).
 ///
 /// Enforces two deterministic rules so Sanctuary NPCs never spam or talk over each other:
@@ -3150,6 +3472,8 @@ pub struct PlayAudioBridge {
     zone_music: ZoneMusicController,
     zone_music_loop_track: ZoneMusicTrack,
     npc_voice: NpcVoiceDirector,
+    npc_footsteps: NpcFootstepTracker,
+    last_npc_footsteps: Vec<NpcFootstepEvent>,
     reload_scheduler: ReloadNotifyScheduler,
     spatial_ambient: crate::audio::SpatialAmbientLoopManager,
     sound_volumes: crate::audio::SoundVolumeManager,
@@ -3216,6 +3540,8 @@ impl PlayAudioBridge {
             zone_music: ZoneMusicController::new(),
             zone_music_loop_track: ZoneMusicTrack::None,
             npc_voice: NpcVoiceDirector::new(),
+            npc_footsteps: NpcFootstepTracker::new(),
+            last_npc_footsteps: Vec::new(),
             reload_scheduler: ReloadNotifyScheduler::new(),
             spatial_ambient: crate::audio::SpatialAmbientLoopManager::new(),
             sound_volumes: crate::audio::SoundVolumeManager::new(),
@@ -3622,6 +3948,80 @@ impl PlayAudioBridge {
     /// Shared access to the [`NpcVoiceDirector`] gating Sanctuary NPC barks.
     pub fn npc_voice_director(&self) -> &NpcVoiceDirector {
         &self.npc_voice
+    }
+
+    /// Shared access to the [`NpcFootstepTracker`] driving spatialized NPC/enemy/Claptrap footsteps.
+    pub fn npc_footsteps(&self) -> &NpcFootstepTracker {
+        &self.npc_footsteps
+    }
+
+    /// Spatialized NPC/enemy/Claptrap footstep events emitted during the most recent tick.
+    pub fn last_npc_footsteps(&self) -> &[NpcFootstepEvent] {
+        &self.last_npc_footsteps
+    }
+
+    /// Clears all NPC/enemy/Claptrap stride state and recent footstep events (e.g. on map reset).
+    pub fn reset_npc_footsteps(&mut self) {
+        self.npc_footsteps.clear();
+        self.last_npc_footsteps.clear();
+    }
+
+    /// Advances [`NpcFootstepTracker`] against `actors` using a caller-supplied per-actor surface
+    /// resolver (e.g. `|a| world.classify_surface_at(...)`) and emits spatialized 3D `Footstep*`
+    /// cues into [`AudioEngine`] (**UNVERIFIED** host stride/distance/voice-cap tunings).
+    ///
+    /// Never triggers `Ak_Play_Claptrap_Run_Short_*` AnimNotify servo spam.
+    pub fn update_npc_footsteps_with_surface<F>(
+        &mut self,
+        actors: &[StoryActorDrawInstance],
+        listener: &SpatialAudioListener,
+        dt: f32,
+        resolve_surface: F,
+    ) -> usize
+    where
+        F: FnMut(&StoryActorDrawInstance) -> FootstepSurface,
+    {
+        self.last_npc_footsteps.clear();
+        let events = self.npc_footsteps.update(actors, listener.eye, dt, resolve_surface);
+        for ev in &events {
+            let switches = cue_switches_for_surface(ev.cue, ev.surface);
+            let gain = cue_default_gain(ev.cue) * ev.gain_scale;
+            let mut played = false;
+            if let Some(&cached) = self.resolved_cues.get(&ev.cue)
+                && self.engine.play_event_spatial(
+                    cached,
+                    switches,
+                    listener,
+                    ev.position_uu,
+                    gain,
+                    NPC_FOOTSTEP_MAX_DISTANCE_UU,
+                )
+            {
+                self.last_triggered_event = Some(cached);
+                self.total_triggered = self.total_triggered.saturating_add(1);
+                played = true;
+            }
+            if !played {
+                for &candidate in cue_candidates(ev.cue) {
+                    if self.engine.play_event_spatial(
+                        candidate,
+                        switches,
+                        listener,
+                        ev.position_uu,
+                        gain,
+                        NPC_FOOTSTEP_MAX_DISTANCE_UU,
+                    ) {
+                        self.resolved_cues.insert(ev.cue, candidate);
+                        self.last_triggered_event = Some(candidate);
+                        self.total_triggered = self.total_triggered.saturating_add(1);
+                        break;
+                    }
+                }
+            }
+        }
+        let count = events.len();
+        self.last_npc_footsteps = events;
+        count
     }
 
     /// Mutable access to the [`NpcVoiceDirector`] (e.g. to reset cooldowns on map change).
@@ -4293,6 +4693,21 @@ impl PlayAudioBridge {
         }
         self.update_zone_music(dt);
         let _ = self.engine.tick_music_crossfade(dt);
+
+        // 12. Spatialized surface-matched footsteps for moving story NPCs, Claptrap, and enemies
+        //     (distance-culled, voice-capped, teleport-guarded; UNVERIFIED).
+        if let Some(listener) = self.last_listener {
+            let default_surface = snap.footstep_surface;
+            let _ = self.update_npc_footsteps_with_surface(
+                &snap.story_actors,
+                &listener,
+                dt,
+                |_| default_surface,
+            );
+        } else {
+            self.npc_footsteps.clear();
+            self.last_npc_footsteps.clear();
+        }
 
         self.last_frame_cues.len()
     }
