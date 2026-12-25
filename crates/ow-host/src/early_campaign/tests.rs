@@ -811,18 +811,23 @@ fn cooked_chapter1_anchors_override_landmarks_and_preserve_fallbacks() {
     assert_eq!(anchored.actors.iter().find(|a| a.id == "knuckle_dragger").unwrap().feet_pos_uu, syn_kd);
     // Fresh Chapter 1 start keeps Claptrap near spawn for the opening follow-Claptrap framing.
     assert_eq!(anchored.actors.iter().find(|a| a.id == "claptrap").unwrap().feet_pos_uu, default_ct);
-    // Approaching Claptrap completes `follow_claptrap` and smoothly rolls Claptrap toward
-    // `claptrap_hub`; if the player stays behind (`> 900 uu`), Claptrap pauses and waves,
+    // Approaching Claptrap starts his brief ~1.5 s beckon pause (`Wave`), then rolls Claptrap
+    // toward `claptrap_hub`; if the player stays behind (`> 1,100 uu`), Claptrap pauses and waves,
     // then resumes and reaches `syn_hub` once the player follows along.
     let mut doors = DoorsState::empty();
     let _ = anchored.step(0.05, default_ct, 0.0, &mut doors);
+    let ct_beckon = anchored.actors.iter().find(|a| a.id == "claptrap").unwrap();
+    assert_eq!(ct_beckon.anim_role, StoryAnimRole::Wave);
+    for _ in 0..32 {
+        let _ = anchored.step(0.05, default_ct, 0.0, &mut doors);
+    }
     let ct_mid = anchored.actors.iter().find(|a| a.id == "claptrap").unwrap();
     assert_eq!(ct_mid.anim_role, StoryAnimRole::Move);
-    for _ in 0..120 {
+    for _ in 0..140 {
         let _ = anchored.step(0.05, default_ct, 0.0, &mut doors);
     }
     let ct_wait = anchored.actors.iter().find(|a| a.id == "claptrap").unwrap();
-    assert_eq!(ct_wait.anim_role, StoryAnimRole::Wave, "Claptrap should pause and wave when player falls > 900 uu behind");
+    assert_eq!(ct_wait.anim_role, StoryAnimRole::Wave, "Claptrap should pause and wave when player falls > 1,100 uu behind");
     for _ in 0..200 {
         let ct_now = anchored.actor_position("claptrap").unwrap();
         let _ = anchored.step(0.05, ct_now, 0.0, &mut doors);
@@ -1456,21 +1461,36 @@ fn glacial_claptrap_digs_waves_speaks_and_shows_single_active_objective() {
     }
     assert!(saw_intro_alive_vo, "Act 1 / approaching Claptrap should trigger Episode 1 in-person Wwise VO greeting");
 
-    // Walking close (100 uu) in synthetic mode (no cooked rendezvous gates): starts Claptrap
-    // rolling (`Move`) and opens Angel's ECHO call WITHOUT prematurely completing
-    // `follow_claptrap`! Only after Claptrap reaches the shelter and Eye-Rip finishes does
-    // `follow_claptrap` complete, switching the tracker to `"Open cabinet"`.
+    // Walking close (100 uu) in synthetic mode (no cooked rendezvous gates): starts Claptrap's
+    // brief ~1.5 s beckon pause (`Wave`) and queues `VO_EP1_FOLLOW_GO` (without queueing
+    // `VO_EP1_ANGEL_ECHO` on the exact same tick) WITHOUT prematurely completing `follow_claptrap`!
+    // After the beckon pause expires he rolls (`Move`), and Angel's ECHO fires once walking forward
+    // / `VO_EP1_FOLLOW_GO` completes. Only after Eye-Rip finishes does `follow_claptrap` complete!
     let close_pos = [ct1.feet_pos_uu[0] - 100.0, ct1.feet_pos_uu[1], ct1.feet_pos_uu[2]];
     let f_follow = ctrl.step(0.1, close_pos, 0.0, &mut doors);
     assert!(!ctrl.has_completed_objective(MISSION_MY_FIRST_GUN, "follow_claptrap"), "approaching Claptrap at spawn MUST NOT prematurely complete follow_claptrap");
     assert!(f_follow.mission_fanfare.as_ref().is_none_or(|m| m.kind != MissionFanfareKind::ObjectiveComplete), "approaching Claptrap at spawn MUST NOT emit ObjectiveComplete fanfare");
-    let ct_move = f_follow.actors.iter().find(|a| a.id == "claptrap").expect("Claptrap present");
-    assert_eq!(ct_move.anim_role, StoryAnimRole::Move);
-    assert!(f_follow.dialog_requests.iter().any(|r| r.speaker == "Angel" && r.is_echo && r.event_name.as_deref() == Some(VO_EP1_ANGEL_ECHO)), "following Claptrap should queue Angel's Episode 1 ECHO transmission");
-    for _ in 0..80 {
-        let ct_now = ctrl.actor_position("claptrap").unwrap();
-        let _ = ctrl.step(0.1, ct_now, 0.0, &mut doors);
+    assert!(!f_follow.dialog_requests.iter().any(|r| r.event_name.as_deref() == Some(VO_EP1_ANGEL_ECHO)), "VO_EP1_ANGEL_ECHO must NOT queue on the exact same tick as VO_EP1_FOLLOW_GO");
+    let mut saw_ct_move = false;
+    let mut saw_angel_echo = false;
+    for _ in 0..20 {
+        let f_step = ctrl.step(0.1, close_pos, 0.0, &mut doors);
+        if f_step.actors.iter().any(|a| a.id == "claptrap" && a.anim_role == StoryAnimRole::Move) {
+            saw_ct_move = true;
+        }
+        if f_step.dialog_requests.iter().any(|r| r.speaker == "Angel" && r.is_echo && r.event_name.as_deref() == Some(VO_EP1_ANGEL_ECHO)) {
+            saw_angel_echo = true;
+        }
     }
+    assert!(saw_ct_move, "Claptrap must transition to Move after the brief 1.5 s beckon pause");
+    for _ in 0..140 {
+        let ct_now = ctrl.actor_position("claptrap").unwrap();
+        let f_step = ctrl.step(0.1, ct_now, 0.0, &mut doors);
+        if f_step.dialog_requests.iter().any(|r| r.speaker == "Angel" && r.is_echo && r.event_name.as_deref() == Some(VO_EP1_ANGEL_ECHO)) {
+            saw_angel_echo = true;
+        }
+    }
+    assert!(saw_angel_echo, "following Claptrap should queue Angel's Episode 1 ECHO transmission once moving forward / after bootup");
     for _ in 0..130 {
         let ct_now = ctrl.actor_position("claptrap").unwrap();
         let _ = ctrl.step(0.1, ct_now, 0.0, &mut doors);
@@ -2147,16 +2167,23 @@ fn claptrap_wwise_rolling_servo_eye_stolen_and_flavortext_audio_without_stacking
     let servo_stacked = f_start.world_sfx_events.iter().filter(|s| CLAPTRAP_SERVO_POOL.contains(&s.event_name)).count();
     assert_eq!(servo_stacked, 0, "talk must NOT emit servo spam");
 
-    // 2. Claptrap starts rolling (`false -> true`) -> `Ak_Play_Claptrap_Run_Start_V2`, ZERO
-    //    `Run_Short_*` loop spam while rolling, then `Run_End_V2` on arrival.
-    assert!(f_start.world_sfx_events.iter().any(|s| s.event_name == CLAPTRAP_RUN_START_SFX), "move start must emit Ak_Play_Claptrap_Run_Start_V2");
+    // 2. After the brief 1.5 s beckon pause, Claptrap starts rolling (`false -> true`) ->
+    //    `Ak_Play_Claptrap_Run_Start_V2`, ZERO `Run_Short_*` loop spam while rolling, then
+    //    `Run_End_V2` on arrival.
+    let mut saw_run_start = f_start
+        .world_sfx_events
+        .iter()
+        .any(|s| s.event_name == CLAPTRAP_RUN_START_SFX);
     let mut saw_shorts: Vec<&'static str> = Vec::new();
     let mut saw_end = false;
     let mut saw_eye_stolen_in_shelter = false;
-    for _ in 0..190 {
+    for _ in 0..220 {
         let ct_now = ctrl.actor_position("claptrap").unwrap();
         let f = ctrl.step(0.1, ct_now, 0.0, &mut doors);
         for s in &f.world_sfx_events {
+            if s.event_name == CLAPTRAP_RUN_START_SFX {
+                saw_run_start = true;
+            }
             if CLAPTRAP_RUN_SHORT_SFX.contains(&s.event_name) {
                 saw_shorts.push(s.event_name);
             }
@@ -2168,6 +2195,7 @@ fn claptrap_wwise_rolling_servo_eye_stolen_and_flavortext_audio_without_stacking
             }
         }
     }
+    assert!(saw_run_start, "move start must emit Ak_Play_Claptrap_Run_Start_V2");
     assert!(saw_shorts.is_empty(), "rolling Claptrap must NOT spam Run_Short_* cues (live BL2 uses Run_Start_V2/Run_End_V2 only), got {:?}", saw_shorts);
     assert!(saw_end, "stopping Claptrap must emit Ak_Play_Claptrap_Run_End_V2");
     assert!(saw_eye_stolen_in_shelter, "Eye-Rip in shelter must emit Ak_Play_Cin_Claptrap_Eye_Stolen");
@@ -2439,17 +2467,23 @@ fn unverified_standin_narration_is_suppressed_from_subtitles_while_vo_talk_and_e
     assert!(!ctrl.has_completed_objective(MISSION_MY_FIRST_GUN, "follow_claptrap"), "approaching Claptrap must NOT prematurely complete follow_claptrap");
     assert!(f_follow.echo_caller.is_none(), "Angel ECHO banner must wait behind preceding Claptrap VO before appearing");
     assert!(f_follow.dialog_requests.iter().any(|d| d.event_name.as_deref() == Some(VO_EP1_FOLLOW_GO)), "Claptrap follow Wwise VO event must still emit");
-    assert!(f_follow.dialog_requests.iter().any(|d| d.event_name.as_deref() == Some(VO_EP1_ANGEL_ECHO) && d.is_echo), "Angel ECHO Wwise VO event must still emit");
+    assert!(!f_follow.dialog_requests.iter().any(|d| d.event_name.as_deref() == Some(VO_EP1_ANGEL_ECHO)), "Angel ECHO must NOT queue on the exact same tick as VO_EP1_FOLLOW_GO");
     // Once preceding Claptrap VO lines (`VO_EP1_INTRO_DIG` + `VO_EP1_FOLLOW_GO`) finish,
-    // Angel's ECHO portrait activates cleanly even when `.int` subtitles are absent.
+    // Angel's ECHO Wwise VO event AND portrait activate cleanly even when `.int` subtitles are absent.
+    let mut saw_angel_vo = false;
     let mut saw_angel_echo = false;
     for _ in 0..400 {
         let f_wait = ctrl.step(0.1, ct_pos, 0.0, &mut doors);
+        if let Some(req) = f_wait.dialog_requests.iter().find(|d| d.event_name.as_deref() == Some(VO_EP1_ANGEL_ECHO) && d.is_echo) {
+            saw_angel_vo = true;
+            assert!(req.subtitle_text.is_empty(), "unlocalized [UNVERIFIED] stand-in must never appear as subtitle, got {:?}", req.subtitle_text);
+        }
         if f_wait.echo_caller.as_ref().is_some_and(|e| e.active) {
             saw_angel_echo = true;
             break;
         }
     }
+    assert!(saw_angel_vo, "Angel ECHO Wwise VO event must still emit after VO_EP1_FOLLOW_GO finishes");
     assert!(saw_angel_echo, "ECHO caller portrait must still activate after preceding Claptrap VO finishes when .int subtitle is absent");
     for d in &f_follow.dialog_requests {
         assert!(d.subtitle_text.is_empty(), "unlocalized [UNVERIFIED] stand-in must never appear as subtitle, got {:?}", d.subtitle_text);
@@ -3615,19 +3649,20 @@ fn claptrap_waits_at_each_cooked_rendezvous_until_player_enters_trigger_volume()
     let _ = ctrl.step(0.05, origin, 0.0, &mut doors);
     ctrl.skip_opening_cinematic();
 
-    // 1. Step Claptrap until he reaches Signpost wait node while player stays back at spawn.
-    let mut last_sign_frame = ctrl.step(0.1, origin, 0.0, &mut doors);
+    // 1. Walk along behind Claptrap (outside Signpost trigger) so he clears the 1,100 uu
+    //    mid-snowfield leash and reaches the Signpost wait node, then verify he waits there!
+    let outside_sign = [signpost_pos[0] - 420.0, 0.0, 0.0];
+    let mut last_sign_frame = ctrl.step(0.1, outside_sign, 0.0, &mut doors);
     for _ in 0..80 {
-        last_sign_frame = ctrl.step(0.1, origin, 0.0, &mut doors);
+        last_sign_frame = ctrl.step(0.1, outside_sign, 0.0, &mut doors);
     }
     let ct_at_sign = last_sign_frame.actors.iter().find(|a| a.id == "claptrap").expect("claptrap present");
-    assert!(xy_dist_sq(ct_at_sign.feet_pos_uu, signpost_pos).is_some_and(|d2| d2 <= 25.0 * 25.0), "Claptrap must reach Signpost wait node even while player stays at spawn");
+    assert!(xy_dist_sq(ct_at_sign.feet_pos_uu, signpost_pos).is_some_and(|d2| d2 <= 25.0 * 25.0), "Claptrap must reach Signpost wait node when player stays outside Signpost trigger");
     assert_eq!(ct_at_sign.anim_role, StoryAnimRole::Wave, "Claptrap must stop and Wave while waiting at Signpost");
     assert_eq!(ctrl.glacial_escort_stage, GlacialEscortStage::Signpost);
 
-    // Move player outside Signpost radius (`R + 50 uu`, plus player capsule `34 uu` -> `R + 100 uu`):
+    // Stay outside Signpost radius (`R + 50 uu`, plus player capsule `34 uu` -> `R + 100 uu`):
     // Claptrap must KEEP waiting!
-    let outside_sign = [signpost_pos[0] - 420.0, 0.0, 0.0];
     for _ in 0..10 {
         let _ = ctrl.step(0.1, outside_sign, 0.0, &mut doors);
     }
@@ -4126,22 +4161,29 @@ fn claptrap_does_not_stall_mid_road_when_player_is_1200_uu_behind_on_cooked_esco
     let _ = ctrl.step(0.05, origin, 0.0, &mut doors);
     ctrl.skip_opening_cinematic();
 
-    // Keep the player stationary at spawn (`origin`) while Claptrap runs `> 1,200 uu` ahead
-    // all the way to `ridge1_pos` (`2,000 uu` from spawn): he must NEVER stall mid-road!
-    let mut crossed_1200 = false;
-    let mut last_frame = ctrl.step(0.1, origin, 0.0, &mut doors);
-    for _ in 0..120 {
-        last_frame = ctrl.step(0.1, origin, 0.0, &mut doors);
+    // Keep the player stationary at spawn (`origin`) while Claptrap rolls ahead on the cooked
+    // escort leg: the gentle mid-snowfield leash (`1,100 uu` wait-and-beckon) MUST pause Claptrap
+    // around ~1,100 uu so he doesn't abandon the player into the snowstorm, then resume cleanly
+    // all the way to `ridge1_pos` (`2,000 uu`) as soon as the player catches up!
+    let mut paused_on_leash = false;
+    for _ in 0..80 {
+        let f = ctrl.step(0.1, origin, 0.0, &mut doors);
         let ct = ctrl.actor_position("claptrap").unwrap();
-        if ct[0] > 1_200.0 && ct[0] < 1_900.0 {
-            crossed_1200 = true;
-            let ct_pose = last_frame.actors.iter().find(|a| a.id == "claptrap").unwrap();
-            assert_eq!(ct_pose.anim_role, StoryAnimRole::Move, "Claptrap must keep moving at x={:?} even when player is > 1200 uu behind", ct[0]);
+        let ct_pose = f.actors.iter().find(|a| a.id == "claptrap").unwrap();
+        if ct[0] > 950.0 && ct[0] < 1_300.0 && ct_pose.anim_role == StoryAnimRole::Wave {
+            paused_on_leash = true;
+            break;
         }
     }
-    assert!(crossed_1200, "Claptrap must advance past 1200 uu without stalling mid-road");
+    assert!(paused_on_leash, "gentle mid-snowfield leash must pause and beckon Claptrap around ~1,100 uu when player stays at spawn");
+    // Player walks up to x = 1,400 uu (outside ridge1 trigger): Claptrap resumes and reaches ridge1_pos!
+    let follow_pos = [1_400.0, 0.0, 0.0];
+    let mut last_frame = ctrl.step(0.1, follow_pos, 0.0, &mut doors);
+    for _ in 0..80 {
+        last_frame = ctrl.step(0.1, follow_pos, 0.0, &mut doors);
+    }
     let ct_final = ctrl.actor_position("claptrap").unwrap();
-    assert!(xy_dist_sq(ct_final, ridge1_pos).is_some_and(|d2| d2 <= 25.0 * 25.0), "Claptrap must run all the way to SnowfieldRidge1 wait node (got {:?})", ct_final);
+    assert!(xy_dist_sq(ct_final, ridge1_pos).is_some_and(|d2| d2 <= 25.0 * 25.0), "Claptrap must resume and run all the way to SnowfieldRidge1 wait node (got {:?})", ct_final);
     let ct_pose = last_frame.actors.iter().find(|a| a.id == "claptrap").unwrap();
     assert_eq!(ct_pose.anim_role, StoryAnimRole::Wave, "Claptrap should wait and Wave once he reaches the rendezvous wait node");
 }
@@ -4330,11 +4372,13 @@ fn angel_echo_banner_waits_for_claptrap_follow_vo_via_delay_sec_and_bootup_defer
     }
     let f_handover = handover_out.expect("Act2WelcomeEcho must trigger Health HUD bootup at t=14.80s");
     assert_eq!(f_handover.hud_bootup.map(|b| (b.active, b.module)), Some((true, HudBootupModule::Health)));
-    assert!((ctrl.hud_bootup_remaining_sec - HudBootupModule::Health.duration_sec()).abs() < 1e-4, "Health bootup timer must match 24 fps 16.0 s duration_sec(), got {:?}", ctrl.hud_bootup_remaining_sec);
+    assert!((ctrl.hud_bootup_remaining_sec - constants::HEALTH_HUD_BOOTUP_DURATION_SEC).abs() < 1e-4, "Health bootup timer must match 12.0 s duration, got {:?}", ctrl.hud_bootup_remaining_sec);
     assert!(f_handover.world_discovery.is_none() && f_handover.mission_fanfare.is_none(), "WorldDiscovery & MissionFanfare(Accepted) must stay deferred while Health bootup plays");
 
-    // Advance through the rest of Act 2 (`14.80 s -> 27.1857 s`, `~12.39 s`) until `begin_glacial_escort`
-    // queues BOTH `VO_EP1_FOLLOW_GO` (`4.0 s`) and `VO_EP1_ANGEL_ECHO` (`9.5 s`) in the same tick.
+    // Advance through the rest of Act 2 (`14.80 s -> 27.1857 s`): `Health` bootup (`12.0 s`)
+    // completes at `26.80 s <= 27.1857 s`, releasing `"WINDSHEAR WASTE"` & `"MY FIRST GUN"`
+    // BEFORE `begin_glacial_escort` queues `VO_EP1_FOLLOW_GO` (`14.7 s`) — and Angel's ECHO
+    // MUST NOT queue on that exact same tick!
     let mut escort_out = None;
     let mut saw_discovery = false;
     let mut saw_accepted = false;
@@ -4349,53 +4393,55 @@ fn angel_echo_banner_waits_for_claptrap_follow_vo_via_delay_sec_and_bootup_defer
         if out
             .dialog_requests
             .iter()
-            .any(|d| d.event_name.as_deref() == Some(VO_EP1_ANGEL_ECHO))
+            .any(|d| d.event_name.as_deref() == Some(VO_EP1_FOLLOW_GO))
         {
             escort_out = Some(out);
             break;
         }
-        // While Health bootup (`12.39 s`) is still running, banners stay deferred.
+        // While Health bootup (`12.0 s`) is still running, banners stay deferred.
         if out.hud_bootup.is_some_and(|b| b.active) {
             assert!(out.world_discovery.is_none());
             assert!(out.mission_fanfare.is_none());
         }
     }
-    let f_trigger = escort_out.expect("Act2 completion must queue VO_EP1_FOLLOW_GO + VO_EP1_ANGEL_ECHO");
-    assert!(f_trigger.dialog_requests.iter().any(|d| d.event_name.as_deref() == Some(VO_EP1_FOLLOW_GO)), "Claptrap follow VO must queue first");
-    let angel_req = f_trigger.dialog_requests.iter().find(|d| d.event_name.as_deref() == Some(VO_EP1_ANGEL_ECHO)).expect("Angel ECHO VO must queue behind Claptrap");
-    assert!(angel_req.fallback_duration_sec >= 9.0, "Angel ECHO fallback duration must be ~9.5 s, got {:?}", angel_req.fallback_duration_sec);
-
-    // While Claptrap is speaking (`0..3.9 s`), Angel's ECHO banner MUST stay hidden (`delay_sec > 0`).
+    let f_trigger = escort_out.expect("Act2 completion must queue VO_EP1_FOLLOW_GO");
+    assert!(f_trigger.hud_bootup.is_none(), "12.0 s Health bootup must complete BEFORE Act 2 ends");
+    assert!(saw_discovery, "deferred WorldDiscovery must fire BEFORE Act 2 escort begins");
+    assert!(saw_accepted, "deferred MissionFanfare(Accepted) must fire BEFORE Act 2 escort begins");
+    assert!(!f_trigger.dialog_requests.iter().any(|d| d.event_name.as_deref() == Some(VO_EP1_ANGEL_ECHO)), "VO_EP1_ANGEL_ECHO must NOT queue on the exact same tick as VO_EP1_FOLLOW_GO");
     assert!(f_trigger.echo_caller.is_none(), "Angel ECHO must not appear on the same tick Claptrap starts VO_EP1_FOLLOW_GO");
-    let f_mid_ct = ctrl.step(3.5, origin, 0.0, &mut doors);
-    assert!(f_mid_ct.echo_caller.is_none(), "Angel ECHO must still wait while Claptrap has ~0.5 s left");
-    if f_mid_ct.world_discovery.as_ref().map(|w| w.area_name.as_str()) == Some("WINDSHEAR WASTE") {
-        saw_discovery = true;
-    }
-    if f_mid_ct.mission_fanfare.as_ref().map(|m| m.kind) == Some(MissionFanfareKind::Accepted) {
-        saw_accepted = true;
-    }
 
-    // Right around Act 2 end (`12.39 s` after handover at `14.80 s` -> `27.19 s`), `Health`
-    // bootup finishes and releases the deferred `WINDSHEAR WASTE` discovery & `Accepted` fanfare,
-    // AND at `+4.1 s` Claptrap finishes `VO_EP1_FOLLOW_GO` so Angel's ECHO banner appears!
-    let f_angel_start = ctrl.step(0.6, origin, 0.0, &mut doors);
-    if f_angel_start.world_discovery.as_ref().map(|w| w.area_name.as_str()) == Some("WINDSHEAR WASTE") {
-        saw_discovery = true;
+    // While Claptrap is speaking `VO_EP1_FOLLOW_GO` (`14.7 s`), Angel's ECHO banner stays hidden;
+    // once `VO_EP1_FOLLOW_GO` finishes, Angel's ECHO (`7.1 s`) queues and appears cleanly!
+    for _ in 0..100 {
+        let f_mid_ct = ctrl.step(0.1, origin, 0.0, &mut doors);
+        assert!(f_mid_ct.echo_caller.is_none(), "Angel ECHO must wait while Claptrap still speaks VO_EP1_FOLLOW_GO");
     }
-    if f_angel_start.mission_fanfare.as_ref().map(|m| m.kind) == Some(MissionFanfareKind::Accepted) {
-        saw_accepted = true;
+    let mut angel_req_dur = None;
+    let mut angel_started = false;
+    for _ in 0..80 {
+        let out = ctrl.step(0.1, origin, 0.0, &mut doors);
+        if let Some(req) = out.dialog_requests.iter().find(|d| d.event_name.as_deref() == Some(VO_EP1_ANGEL_ECHO)) {
+            angel_req_dur = Some(req.fallback_duration_sec);
+        }
+        if out.echo_caller.as_ref().map(|e| e.caller_name.as_str()) == Some("Angel") {
+            angel_started = true;
+            break;
+        }
     }
-    assert_eq!(f_angel_start.echo_caller.as_ref().map(|e| e.caller_name.as_str()), Some("Angel"), "Angel ECHO must appear once Claptrap finishes VO_EP1_FOLLOW_GO");
-    assert!(f_angel_start.hud_bootup.is_none(), "Health bootup must have completed cleanly");
-    assert!(saw_discovery, "deferred WorldDiscovery must fire once Health bootup completes");
-    assert!(saw_accepted, "deferred MissionFanfare(Accepted) must fire once Health bootup completes");
+    assert_eq!(angel_req_dur, Some(7.1), "Angel ECHO fallback duration must match 7.1 s WEM");
+    assert!(angel_started, "Angel ECHO must appear once Claptrap finishes VO_EP1_FOLLOW_GO");
 
-    // Angel's ECHO banner must remain visible across its full ~9.5 s duration and then expire!
-    let f_angel_mid = ctrl.step(8.5, origin, 0.0, &mut doors);
-    assert_eq!(f_angel_mid.echo_caller.as_ref().map(|e| e.caller_name.as_str()), Some("Angel"), "Angel ECHO must remain visible throughout its ~9.5 s duration");
-    let f_angel_end = ctrl.step(1.5, origin, 0.0, &mut doors);
-    assert!(f_angel_end.echo_caller.is_none(), "Angel ECHO must expire cleanly after its 9.5 s duration finishes");
+    // Angel's ECHO banner must remain visible across its ~7.1 s duration and then expire cleanly!
+    for _ in 0..60 {
+        let f_angel_mid = ctrl.step(0.1, origin, 0.0, &mut doors);
+        assert_eq!(f_angel_mid.echo_caller.as_ref().map(|e| e.caller_name.as_str()), Some("Angel"), "Angel ECHO must remain visible throughout its ~7.1 s duration");
+    }
+    let mut f_angel_end = ctrl.step(0.1, origin, 0.0, &mut doors);
+    for _ in 0..15 {
+        f_angel_end = ctrl.step(0.1, origin, 0.0, &mut doors);
+    }
+    assert!(f_angel_end.echo_caller.is_none(), "Angel ECHO must expire cleanly after its 7.1 s duration finishes");
 }
 
 #[test]
@@ -4486,11 +4532,11 @@ fn blinded_claptrap_does_not_swivel_toward_player_until_eye_returned() {
 #[test]
 fn angel_echo_has_priority_95_and_waits_for_hud_bootup_remaining_sec() {
     let origin = [0.0f32, 0.0, 0.0];
+    let ridge_pos = [400.0f32, 0.0, 0.0];
     let mut doors = DoorsState::empty();
     let mut ctrl = EarlyCampaignController::for_map("Glacial_P", origin, CampaignSaveState::new_game_opening(), LevelTravelPortalSet::empty());
-    // Drain opening intro dialog tail, then trigger ECHO handover (`16.0 s` Health bootup)
-    // immediately before `begin_glacial_escort` so `hud_bootup_remaining_sec` (`16.0 s`)
-    // strictly exceeds `VO_EP1_FOLLOW_GO` (`4.0 s`).
+    // Drain opening intro dialog tail, then trigger ECHO handover (`12.0 s` Health bootup)
+    // immediately before `begin_glacial_escort`.
     let _ = ctrl.step(0.05, origin, 0.0, &mut doors);
     ctrl.dialog_queue_tail_sec = 0.0;
     ctrl.opening_phase = OpeningCinematicPhase::Complete;
@@ -4498,32 +4544,43 @@ fn angel_echo_has_priority_95_and_waits_for_hud_bootup_remaining_sec() {
     ctrl.trigger_glacial_echo_handover(origin, true);
     ctrl.begin_glacial_escort(Some(&doors), true);
 
-    let f_queued = ctrl.step(0.05, origin, 0.0, &mut doors);
+    let f_queued = ctrl.step(0.05, ridge_pos, 0.0, &mut doors);
     assert!(
         !f_queued
             .dialog_requests
             .iter()
             .any(|d| d.event_name.as_deref() == Some(VO_EP1_ANGEL_ECHO)),
-        "VO_EP1_ANGEL_ECHO dialog request must stay deferred while 16s Health bootup runs so audio and portrait stay in sync"
+        "VO_EP1_ANGEL_ECHO dialog request must stay deferred while 12s Health bootup runs so audio and portrait stay in sync"
     );
     assert!(f_queued.echo_caller.is_none(), "Angel ECHO must wait behind Health HUD bootup");
 
-    // Past VO_EP1_FOLLOW_GO (`+5.0 s`) and near end of Health bootup (`+14.55 s` of `15.35 s`),
-    // Angel's ECHO banner must STILL wait so it never collides with `p1.init` `"health"`.
-    let f_after_follow = ctrl.step(5.0, origin, 0.0, &mut doors);
-    assert!(f_after_follow.hud_bootup.is_some_and(|b| b.active), "Health HUD bootup should still be running at +5.05 s");
-    assert!(f_after_follow.echo_caller.is_none(), "Angel ECHO must stay hidden while Health bootup is still running");
-    let f_near_boot_end = ctrl.step(9.5, origin, 0.0, &mut doors);
-    assert!(f_near_boot_end.hud_bootup.is_some_and(|b| b.active), "Health HUD bootup should still be running at +14.55 s");
+    // Near end of Health bootup (`+11.05 s` of `12.0 s`), Angel's ECHO must STILL wait so it
+    // never collides with `p1.init` `"health"`.
+    let f_mid = ctrl.step(5.0, ridge_pos, 0.0, &mut doors);
+    assert!(f_mid.hud_bootup.is_some_and(|b| b.active), "Health HUD bootup should still be running at +5.05 s");
+    assert!(f_mid.echo_caller.is_none(), "Angel ECHO must stay hidden while Health bootup is still running");
+    let f_near_boot_end = ctrl.step(6.0, ridge_pos, 0.0, &mut doors);
+    assert!(f_near_boot_end.hud_bootup.is_some_and(|b| b.active), "Health HUD bootup should still be running at +11.05 s");
     assert!(f_near_boot_end.echo_caller.is_none(), "Angel ECHO must not collide with the final second of Health bootup");
 
-    // Once the full `15.35 s` Health bootup completes (`+16.05 s`), Angel's ECHO dialog request
-    // (priority 95) AND ECHO banner emit together in lockstep.
-    let f_after_boot = ctrl.step(1.5, origin, 0.0, &mut doors);
-    let angel_req = f_after_boot.dialog_requests.iter().find(|d| d.event_name.as_deref() == Some(VO_EP1_ANGEL_ECHO)).expect("VO_EP1_ANGEL_ECHO request must emit once Health bootup completes");
+    // Once the `12.0 s` Health bootup completes (`+12.55 s`, and after VO_EP1_FOLLOW_GO finishes),
+    // Angel's ECHO dialog request (priority 95) AND ECHO banner emit cleanly.
+    let mut angel_req = None;
+    let mut angel_banner_seen = false;
+    for _ in 0..40 {
+        let out = ctrl.step(0.2, ridge_pos, 0.0, &mut doors);
+        if let Some(req) = out.dialog_requests.iter().find(|d| d.event_name.as_deref() == Some(VO_EP1_ANGEL_ECHO)) {
+            angel_req = Some(req.clone());
+        }
+        if out.echo_caller.as_ref().map(|e| e.caller_name.as_str()) == Some("Angel") {
+            assert!(out.hud_bootup.is_none(), "Health HUD bootup must be complete before Angel ECHO appears");
+            angel_banner_seen = true;
+            break;
+        }
+    }
+    let angel_req = angel_req.expect("VO_EP1_ANGEL_ECHO request must emit once Health bootup completes");
     assert_eq!(angel_req.priority, 95, "VO_EP1_ANGEL_ECHO must have priority 95 so Claptrap barks never preempt Angel");
-    assert!(f_after_boot.hud_bootup.is_none(), "Health HUD bootup must be complete at +16.05 s");
-    assert_eq!(f_after_boot.echo_caller.as_ref().map(|e| e.caller_name.as_str()), Some("Angel"), "Angel ECHO must activate cleanly right after Health bootup completes");
+    assert!(angel_banner_seen, "Angel ECHO must activate cleanly right after Health bootup and FOLLOW_GO finish");
 }
 
 #[test]
@@ -5414,12 +5471,12 @@ fn p5_12_pacing_hysteresis_cooked_checkin_and_switch_gating() {
     cc.skip_opening_cinematic();
 
     let mut servo_spam_count = 0usize;
-    let mut premature_midleg_stops = 0usize;
-    for _ in 0..160 {
+    let mut paused_on_midfield_leash = false;
+    for _ in 0..80 {
         let f = cc.step(0.1, o, 0.0, &mut d);
         let c = ct_of(&f);
-        if c.feet_pos_uu[0] < r1[0] - 200.0 && c.anim_role == StoryAnimRole::Wave {
-            premature_midleg_stops += 1;
+        if c.feet_pos_uu[0] > 950.0 && c.feet_pos_uu[0] < 1_300.0 && c.anim_role == StoryAnimRole::Wave {
+            paused_on_midfield_leash = true;
         }
         servo_spam_count += f
             .world_sfx_events
@@ -5427,9 +5484,21 @@ fn p5_12_pacing_hysteresis_cooked_checkin_and_switch_gating() {
             .filter(|s| CLAPTRAP_SERVO_POOL.contains(&s.event_name) || CLAPTRAP_RUN_SHORT_SFX.contains(&s.event_name))
             .count();
     }
-    assert_eq!(premature_midleg_stops, 0, "cooked escort must NOT freeze mid-snowfield before wait gate");
+    assert!(paused_on_midfield_leash, "gentle mid-snowfield leash must pause Claptrap around ~1,100 uu when player stays at spawn");
+    // As player walks along behind Claptrap (stopping 500 uu short of r1), Claptrap resumes cleanly
+    // and reaches r1 wait gate with zero servo / Run_Short spam!
+    for _ in 0..160 {
+        let c_now = cc.actor_position("claptrap").unwrap();
+        let follow_x = (c_now[0] - 400.0).clamp(0.0, r1[0] - 500.0);
+        let f = cc.step(0.1, [follow_x, 0.0, 0.0], 0.0, &mut d);
+        servo_spam_count += f
+            .world_sfx_events
+            .iter()
+            .filter(|s| CLAPTRAP_SERVO_POOL.contains(&s.event_name) || CLAPTRAP_RUN_SHORT_SFX.contains(&s.event_name))
+            .count();
+    }
     assert_eq!(servo_spam_count, 0, "Claptrap escort must emit zero servo / Run_Short spam");
-    let ce = ct_of(&cc.step(0.1, o, 0.0, &mut d));
+    let ce = ct_of(&cc.step(0.1, [r1[0] - 500.0, 0.0, 0.0], 0.0, &mut d));
     assert!(
         xy_dist_sq(ce.feet_pos_uu, r1).is_some_and(|x| x <= 625.0) && ce.anim_role == StoryAnimRole::Wave,
         "Claptrap must reach cooked rendezvous gate r1 and wait there (pos={:?}, role={:?})",

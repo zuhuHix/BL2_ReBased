@@ -1858,6 +1858,10 @@ pub struct PlayWorld {
     collision_source_labels: DetMap<u32, String>,
     /// True once new-game `Glacial_P` opening white fade (`1.0 -> 0.0`) has been seeded into `KismetRuntime`.
     opening_white_fade_seeded: bool,
+    /// True when async `ow-world-bringup` attached `GameplayWorld` after `t = 0.5 s` of `Glacial_P`
+    /// `Act1SnowWake`, suppressing late-shifted Kismet Act 1 intro dialogs (`01a`/`02`/`04`) so they
+    /// never overlap or replay after `EarlyCampaignController`'s synced opening clock (`UNVERIFIED`).
+    late_attached_kismet_opening_vo_suppressed: bool,
     /// Monotonic gameplay level-up counter incremented on real level-ups for `Bl2HudState` (`p1.levelup`).
     level_up_count: u32,
     /// Index of the most recently activated downstream New-U checkpoint in `self.fast_travel_stations`.
@@ -2499,6 +2503,7 @@ impl PlayWorld {
             last_door_bvh_state: DetMap::new(),
             collision_source_labels: DetMap::new(),
             opening_white_fade_seeded: false,
+            late_attached_kismet_opening_vo_suppressed: false,
             level_up_count: 0,
             active_new_u_station_idx: None,
             last_generic_mission_log_view: None,
@@ -3744,6 +3749,7 @@ impl PlayWorld {
             }
             self.saved_campaign_state = Some(ec.save_state().clone());
         }
+        self.sync_glacial_shovel_lockstep();
         if frame_out.grant_starter_pistol && !*starter_pistol_granted_this_step {
             *starter_pistol_granted_this_step = true;
             self.ensure_starter_pistol_equipped(frame_arms_action);
@@ -9686,10 +9692,26 @@ impl PlayWorld {
         self.kismet_dispatched_short_ids_ring.clear();
         self.recent_kismet_ai_cmds.clear();
         self.recent_kismet_mission_cmds.clear();
+        self.late_attached_kismet_opening_vo_suppressed = self
+            .early_campaign
+            .as_ref()
+            .is_some_and(EarlyCampaignController::has_passed_opening_late_attach_grace);
         self.set_kismet_live_authority_internal(initial_kismet_active);
         self.kismet_bridge_needs_clear = true;
         if let Some(bridge) = self.action_bridge.as_ref() {
             clear_kismet_presentation(bridge);
+            if self.live_planted_shovel_visible {
+                publish_kismet_presentation(
+                    bridge,
+                    KismetPresentationBridgeUpdate {
+                        visibility_overrides: vec![(
+                            "TheWorld.PersistentLevel.InterpActor_30".to_string(),
+                            true,
+                        )],
+                        ..KismetPresentationBridgeUpdate::default()
+                    },
+                );
+            }
         }
         {
             let mut stats = self.stats.borrow_mut();
@@ -9813,6 +9835,37 @@ impl PlayWorld {
         self.pending_visibility_overrides.push_back((actor_path, visible));
     }
 
+    /// Lockstep animation-clock shovel handoff on `Glacial_P` (`UNVERIFIED`):
+    /// at `Act1SnowWake.elapsed_sec >= OPENING_ACT1_SHOVEL_DETACH_SEC` (`22.75 s`) or upon
+    /// entering `Act2WelcomeEcho` / `Complete`, immediately unhide planted snow shovel
+    /// `InterpActor_30` and detach Claptrap's held hand shovel (`ShovelSwitch = 0`) even if
+    /// async `ow-world-bringup` is still loading, attached late, or halted.
+    fn sync_glacial_shovel_lockstep(&mut self) {
+        if !crate::ai::is_glacial_story_map(&self.map_label) || self.live_planted_shovel_visible {
+            return;
+        }
+        if !self
+            .early_campaign
+            .as_ref()
+            .is_some_and(EarlyCampaignController::has_passed_glacial_shovel_detach)
+        {
+            return;
+        }
+        let planted_path = "TheWorld.PersistentLevel.InterpActor_30".to_string();
+        self.live_planted_shovel_visible = true;
+        self.live_claptrap_shovel_switch = Some(0);
+        self.push_pending_visibility_override(planted_path.clone(), true);
+        if let Some(bridge) = self.action_bridge.as_ref() {
+            publish_kismet_presentation(
+                bridge,
+                KismetPresentationBridgeUpdate {
+                    visibility_overrides: vec![(planted_path, true)],
+                    ..KismetPresentationBridgeUpdate::default()
+                },
+            );
+        }
+    }
+
     fn set_kismet_live_authority_internal(&mut self, active: bool) {
         self.kismet_live_authority = active;
         self.kismet_live_telemetry.authority_active = active;
@@ -9841,18 +9894,39 @@ impl PlayWorld {
         self.kismet_live_telemetry.last_diagnostics = diag.clone();
 
         if reply.world_frame.halted.is_some() {
+            let preserve_planted_shovel = self
+                .early_campaign
+                .as_ref()
+                .is_some_and(EarlyCampaignController::has_passed_glacial_shovel_detach);
             self.set_kismet_live_authority_internal(false);
             self.live_kismet_camera_fade = None;
             self.live_matinee_director_camera = None;
             self.live_matinee_presentation =
                 crate::world::matinee::MatineePresentationFrame::default();
             self.pending_visibility_overrides.clear();
-            self.live_claptrap_shovel_switch = None;
-            self.live_planted_shovel_visible = false;
+            if preserve_planted_shovel {
+                self.live_claptrap_shovel_switch = Some(0);
+                self.live_planted_shovel_visible = true;
+            } else {
+                self.live_claptrap_shovel_switch = None;
+                self.live_planted_shovel_visible = false;
+            }
             self.live_kismet_cinematic_mode = None;
             self.live_kismet_input_locked = None;
             if let Some(bridge) = self.action_bridge.as_ref() {
                 clear_kismet_presentation(bridge);
+                if preserve_planted_shovel {
+                    publish_kismet_presentation(
+                        bridge,
+                        KismetPresentationBridgeUpdate {
+                            visibility_overrides: vec![(
+                                "TheWorld.PersistentLevel.InterpActor_30".to_string(),
+                                true,
+                            )],
+                            ..KismetPresentationBridgeUpdate::default()
+                        },
+                    );
+                }
                 self.kismet_bridge_needs_clear = false;
             }
             return;
@@ -9895,6 +9969,25 @@ impl PlayWorld {
                 .saturating_add(1);
             let event_trimmed = cmd.event_name.trim();
             if cmd.ak_event_id.is_none() && event_trimmed.is_empty() {
+                continue;
+            }
+            // When async `ow-world-bringup` attached late (`T_attach > 0.5 s` into Act 1),
+            // suppress shifted-late Kismet Act 1 intro dialogs (`01a` / `02` / `04`) BEFORE
+            // recording them in `kismet_dispatched_*` or `early_campaign` so
+            // `EarlyCampaignController`'s synced opening clock still plays any unplayed lines
+            // cleanly on beat (`UNVERIFIED`).
+            if self.late_attached_kismet_opening_vo_suppressed
+                && self.early_campaign.as_ref().is_some_and(|ec| {
+                    ec.is_act1_intro_dialog_event(
+                        cmd.ak_event_id,
+                        (!event_trimmed.is_empty()).then_some(event_trimmed),
+                    )
+                })
+            {
+                self.kismet_live_telemetry.dialogs_deduplicated = self
+                    .kismet_live_telemetry
+                    .dialogs_deduplicated
+                    .saturating_add(1);
                 continue;
             }
             let source_key = cmd
@@ -10152,6 +10245,10 @@ impl PlayWorld {
         // 3b. Live dynamic actor visibility overrides (`SeqAct_ToggleHidden` / `InterpTrackVisibility`),
         //     `Behavior_ChangeInstanceDataSwitch` (`ShovelSwitch`), `SeqAct_AttachToActor`, and
         //     cinematic/input lock states (Wave A2-1; **UNVERIFIED**).
+        let past_glacial_shovel_detach = self
+            .early_campaign
+            .as_ref()
+            .is_some_and(EarlyCampaignController::has_passed_glacial_shovel_detach);
         let mut bridged_visibility_overrides: Vec<(String, bool)> = Vec::new();
         let mut interp_actor_30_unhidden_this_tick = false;
         let mut interp_actor_30_hidden_this_tick = false;
@@ -10160,11 +10257,16 @@ impl PlayWorld {
             if trimmed.is_empty() {
                 continue;
             }
+            let leaf = trimmed.rsplit(['.', ':']).next().unwrap_or(trimmed);
+            if leaf.eq_ignore_ascii_case("InterpActor_30") && !*visible && past_glacial_shovel_detach {
+                // Late-attaching Kismet must never re-hide `InterpActor_30` once the animation
+                // clock has already passed the `22.75 s` shovel-planting handoff (`UNVERIFIED`).
+                continue;
+            }
             self.push_pending_visibility_override(trimmed.to_string(), *visible);
             if bridged_visibility_overrides.len() < MAX_PENDING_VISIBILITY_OVERRIDES {
                 bridged_visibility_overrides.push((trimmed.to_string(), *visible));
             }
-            let leaf = trimmed.rsplit(['.', ':']).next().unwrap_or(trimmed);
             if leaf.eq_ignore_ascii_case("InterpActor_30") {
                 self.live_planted_shovel_visible = *visible;
                 if *visible {
@@ -10183,6 +10285,12 @@ impl PlayWorld {
             }
             self.recent_kismet_switch_cmds.push_back(cmd.clone());
             if cmd.switch_name.eq_ignore_ascii_case("ShovelSwitch") {
+                if cmd.new_value != 0 && past_glacial_shovel_detach {
+                    // Late-attaching `ow-world-bringup` firing `SeqAct_ApplyBehavior_3`
+                    // (`ShovelSwitch = 1`) after `22.75 s` must NEVER re-attach the shovel to
+                    // Claptrap's hand or re-hide `InterpActor_30` (`UNVERIFIED`).
+                    continue;
+                }
                 self.live_claptrap_shovel_switch = Some(cmd.new_value);
                 if cmd.new_value == 0 {
                     shovel_switch_detached_this_tick = true;
@@ -13504,21 +13612,22 @@ impl Simulation for PlayWorld {
                 self.set_status_toast("Action Skill unlocks at Level 5");
             }
             let effective_phaselock_pressed = actions.phaselock && action_skill_unlocked;
-            let seed_white_camera_fade = if !self.opening_white_fade_seeded
-                && crate::ai::is_glacial_story_map(&self.map_label)
-                && self
-                    .early_campaign
-                    .as_ref()
-                    .is_some_and(|ec| !ec.is_hud_booted())
-            {
-                self.opening_white_fade_seeded = true;
-                Some(1.0)
-            } else {
-                None
-            };
             if let Some(mut gameplay) = self.gameplay.take() {
-                if let Some(alpha) = seed_white_camera_fade {
-                    gameplay.seed_white_camera_fade(alpha);
+                if !self.opening_white_fade_seeded
+                    && crate::ai::is_glacial_story_map(&self.map_label)
+                    && self
+                        .early_campaign
+                        .as_ref()
+                        .is_some_and(|ec| !ec.is_hud_booted())
+                {
+                    self.opening_white_fade_seeded = true;
+                    let remaining_alpha = self
+                        .early_campaign
+                        .as_ref()
+                        .map_or(0.0, EarlyCampaignController::opening_white_fade_alpha_raw);
+                    if remaining_alpha > 0.0 {
+                        gameplay.seed_white_camera_fade(remaining_alpha);
+                    }
                 }
                 let req = GameplayStepRequest {
                     step,
@@ -15109,7 +15218,9 @@ impl Simulation for PlayWorld {
                     // authority for Claptrap's held hand-shovel (`Bone_FingerR_A`) whenever live
                     // Kismet is active or has emitted `ShovelSwitch` (Wave A2-1; **UNVERIFIED**).
                     if pose.id == "claptrap"
-                        && (self.kismet_live_authority || self.live_claptrap_shovel_switch.is_some())
+                        && (self.kismet_live_authority
+                            || self.live_claptrap_shovel_switch.is_some()
+                            || self.live_planted_shovel_visible)
                     {
                         let authoritative_prop = match pose.anim_role {
                             ow_assets::story_cast::StoryAnimRole::IntroDig => {
@@ -15992,6 +16103,18 @@ impl Simulation for PlayWorld {
         if self.gameplay.is_none() && self.kismet_bridge_needs_clear {
             if let Some(bridge) = self.action_bridge.as_ref() {
                 clear_kismet_presentation(bridge);
+                if self.live_planted_shovel_visible {
+                    publish_kismet_presentation(
+                        bridge,
+                        KismetPresentationBridgeUpdate {
+                            visibility_overrides: vec![(
+                                "TheWorld.PersistentLevel.InterpActor_30".to_string(),
+                                true,
+                            )],
+                            ..KismetPresentationBridgeUpdate::default()
+                        },
+                    );
+                }
             }
             self.kismet_bridge_needs_clear = false;
         }
@@ -15999,7 +16122,12 @@ impl Simulation for PlayWorld {
             if self.kismet_live_authority {
                 self.live_kismet_camera_fade
                     .as_ref()
-                    .map_or(0.0, |f| f.alpha.clamp(0.0, 1.0))
+                    .map(|f| f.alpha.clamp(0.0, 1.0))
+                    .unwrap_or_else(|| {
+                        self.early_campaign
+                            .as_ref()
+                            .map_or(0.0, EarlyCampaignController::opening_white_fade_alpha_raw)
+                    })
             } else {
                 self.early_campaign
                     .as_ref()

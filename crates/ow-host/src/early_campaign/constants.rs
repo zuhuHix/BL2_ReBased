@@ -187,7 +187,7 @@ pub(super) const VO_EP1_INTRO_ECHO: &str = "Ak_Play_VO_Ep2_Pt1_04_Live_Claptrap"
 pub(super) const VO_EP1_ECHO_HANDOVER: &str = "Ak_Play_VO_Ep2_Pt1_07b_Live_Claptrap";
 pub(super) const VO_EP1_FOLLOW_GO: &str = "Ak_Play_VO_Ep2_Pt1_05_Live_Claptrap";
 pub(super) const VO_EP1_ANGEL_ECHO: &str = "Ak_Play_VO_Ep2_Pt1_01_echo_Angel";
-pub(super) const VO_EP1_IGLOO_CABINET: &str = "Ak_Play_VO_Ep2_Pt1_07d_EchoX_Claptrap";
+pub(super) const VO_EP1_IGLOO_CABINET: &str = "Ak_Play_VO_Ep2_Pt1_07d_Live_Claptrap";
 pub(super) const VO_EP1_POWER_SWITCH: &str = "Ak_Play_VO_Ep2_Pt1_21_EchoX_Claptrap";
 pub(super) const VO_EP1_KNUCKLE_DRAGGER: &str = "Ak_Play_VO_Ep2_Pt1_29_EchoX_Claptrap";
 pub const VO_EP1_EYE_RECOVERED: &str = "Ak_Play_VO_Ep2_Pt1_38_EchoX_Claptrap";
@@ -327,8 +327,34 @@ pub(super) const CLAPTRAP_LOOK_AT_DEADBAND_RAD: f32 = 0.0175;
 pub(super) const CLAPTRAP_LOOK_AT_RANGE_UU: f32 = 2_400.0;
 /// Maximum angular yaw slew rate (rad/s) for non-Claptrap NPC turning (**UNVERIFIED**).
 pub(super) const NPC_TURN_RATE_RAD_PER_SEC: f32 = 6.0;
+/// Cooked WEM-matched fallback VO durations (seconds) for Chapter 1 opening & shelter beats
+/// (`Audio_Banks.pck` / `English(US)/Audio_Banks.pck` WEM lengths rounded up cleanly; host
+/// pacing alignment remains **UNVERIFIED** live).
+pub(super) const VO_EP1_INTRO_DIG_DURATION_SEC: f32 = 4.7;
+pub(super) const VO_EP1_INTRO_ALIVE_DURATION_SEC: f32 = 9.2;
+pub(super) const VO_EP1_INTRO_ECHO_DURATION_SEC: f32 = 13.4;
+pub(super) const VO_EP1_ECHO_HANDOVER_DURATION_SEC: f32 = 12.0;
+pub(super) const VO_EP1_FOLLOW_GO_DURATION_SEC: f32 = 14.7;
+pub(super) const VO_EP1_ANGEL_ECHO_DURATION_SEC: f32 = 7.1;
+pub(super) const VO_EP1_ADDED_SECURITY_DURATION_SEC: f32 = 5.2;
+pub(super) const VO_EP1_EYE_RIP_ECHO_DURATION_SEC: f32 = 1.5;
+pub(super) const VO_EP1_EYE_RIP_BLIND_DURATION_SEC: f32 = 1.5;
+/// Host `HudBootupModule::Health` duration (`12.0 s`) so `44.87 + 12.0 = 56.87 s <= 57.25 s`,
+/// letting `"WINDSHEAR WASTE"` discovery and `"MY FIRST GUN"` accepted fanfare fire cleanly
+/// BEFORE Act 2 finishes and Claptrap starts escort (**UNVERIFIED** host pacing).
+pub(super) const HEALTH_HUD_BOOTUP_DURATION_SEC: f32 = 12.0;
+/// Brief beckon pause (seconds) before Claptrap accelerates down the snowfield at the natural
+/// Act 2 -> Escort transition so he does not bolt away mid-sentence (**UNVERIFIED** host pacing).
+pub(super) const CLAPTRAP_ESCORT_START_BECKON_PAUSE_SEC: f32 = 1.5;
+/// Minimum horizontal distance (uu) from spawn at which the player starting up the first ridge
+/// triggers Angel's Beat 4 ECHO cleanly after `VO_EP1_FOLLOW_GO` was queued (**UNVERIFIED**).
+pub(super) const ANGEL_ECHO_RIDGE_ADVANCE_DIST_UU: f64 = 350.0;
 /// Cooked Front Door scanner/open Matinee duration (`InterpData_2 = 3.51 s`; **UNVERIFIED**).
 pub(super) const FRONT_DOOR_SCAN_DURATION_SEC: f32 = 3.51;
+/// Total hold duration (seconds) at Claptrap's Place Front Door so Claptrap finishes
+/// `VO_EP1_ADDED_SECURITY` (`1.52 + 5.223 = 6.743 s`) before rolling into `ShelterStage`
+/// (**UNVERIFIED** host pacing).
+pub(super) const FRONT_DOOR_HOLD_DURATION_SEC: f32 = 6.75;
 /// Cooked Front Door unlock/open event timestamp (`InterpData_2` `Open` at `3.20 s`; **UNVERIFIED**).
 pub(super) const FRONT_DOOR_OPEN_AT_SEC: f32 = 3.20;
 /// Rendezvous range (uu) within which the player must approach the locked Front Door for Claptrap
@@ -363,8 +389,9 @@ pub(super) const VO_EP1_ADDED_SECURITY: &str = "Ak_Play_VO_Ep2_Pt1_06_Live_Clapt
 pub(super) const VO_EP1_YOU_MADE_IT: &str = "Ak_Play_VO_Ep2_Pt1_12_Live_Claptrap";
 pub(super) const VO_EP1_EYE_RIP_ECHO: &str = "Ak_Play_VO_Ep17_Pt1_09g_EchoX_Claptrap_01";
 pub(super) const VO_EP1_EYE_RIP_BLIND: &str = "Ak_Play_VO_Ep2_Pt1_16_live_Claptrap";
-/// Throttled Beat 5 wait-beckon VO event emitted when Claptrap waits long at a rendezvous gate (**UNVERIFIED**).
-pub const VO_EP1_WAIT_BECKON: &str = "Ak_Play_VO_Ep2_Pt1_05b_Live_Claptrap";
+/// Throttled Beat 5 wait-beckon VO event emitted when Claptrap waits long at a rendezvous gate
+/// (confirmed `Play_VO_Ep2_Pt1_05a_Live_Claptrap` in `English(US)/Audio_Banks.pck`; **UNVERIFIED** live timing).
+pub const VO_EP1_WAIT_BECKON: &str = "Ak_Play_VO_Ep2_Pt1_05a_Live_Claptrap";
 
 /// Maximum number of `NextNodes` forward links retained per cooked AI move node.
 pub const MAX_MOVE_NODE_NEXT_LINKS: usize = 4;
@@ -389,11 +416,12 @@ pub(super) const CLAPTRAP_MOVE_SPEED_UU_PER_SEC: f64 = 240.0;
 pub(super) const CLAPTRAP_ESCORT_CLOSE_SPEED_UU_PER_SEC: f64 = 380.0;
 pub(super) const CLAPTRAP_ESCORT_TRAILING_SPEED_UU_PER_SEC: f64 = 260.0;
 pub(super) const CLAPTRAP_ESCORT_ADVANCE_SPEED_UU_PER_SEC: f64 = 450.0;
-pub(super) const CLAPTRAP_ESCORT_SLOWDOWN_DIST_UU: f64 = 900.0;
-/// Wait-for-player leash (uu) used on fallback escort legs and Blind Claptrap's shack-exit escort
-/// so Claptrap pauses and waits when the player falls behind (**UNVERIFIED** host pacing).
-pub(super) const CLAPTRAP_WAIT_PLAYER_DIST_UU: f64 = 1_200.0;
-pub(super) const CLAPTRAP_RESUME_PLAYER_DIST_UU: f64 = 850.0;
+pub(super) const CLAPTRAP_ESCORT_SLOWDOWN_DIST_UU: f64 = 750.0;
+/// Gentle mid-snowfield wait-for-player leash (uu) used on escort legs and Blind Claptrap's
+/// shack-exit escort so Claptrap slows down past `750 uu` and pauses/beckons past `1,100 uu`
+/// instead of abandoning the player into the snowstorm mid-sentence (**UNVERIFIED** host pacing).
+pub(super) const CLAPTRAP_WAIT_PLAYER_DIST_UU: f64 = 1_100.0;
+pub(super) const CLAPTRAP_RESUME_PLAYER_DIST_UU: f64 = 750.0;
 /// Minimum cooldown (seconds) between Claptrap servo/foley gesture cues so cues never stack
 /// (**UNVERIFIED**).
 pub(super) const CLAPTRAP_SERVO_AUDIO_COOLDOWN_SEC: f32 = 1.6;
