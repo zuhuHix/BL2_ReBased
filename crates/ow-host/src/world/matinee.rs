@@ -823,6 +823,16 @@ impl MatineeRuntime {
         out
     }
 
+    /// Total number of registered `SeqAct_Interp` ops.
+    pub fn op_count(&self) -> usize {
+        self.op_order.len()
+    }
+
+    /// Deterministic registration order of all `SeqAct_Interp` ops known to this runtime.
+    pub fn op_order(&self) -> &[ObjRef] {
+        &self.op_order
+    }
+
     /// Number of currently active `SeqAct_Interp` ops.
     pub fn active_op_count(&self) -> usize {
         self.ops.values().filter(|s| s.active).count()

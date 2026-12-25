@@ -260,6 +260,14 @@ fn opt_object(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<ObjRe
     }
 }
 
+fn opt_object_prop(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<PropId>, VmError> {
+    match scalar_prop_opt(vm, o, name, what)? {
+        None => Ok(None),
+        Some((p, PropKind::Object { .. }, _)) => Ok(Some(p)),
+        Some((_, k, _)) => Err(script(what, format!("{name} is {}, expected object", k.kind_name()))),
+    }
+}
+
 fn struct_field_checked<'a>(
     space: &'a ObjectSpace,
     v: &'a Value,
@@ -751,6 +759,19 @@ fn normalize_horiz(v: [f32; 3]) -> Option<[f32; 2]> {
     (out[0].is_finite() && out[1].is_finite()).then_some(out)
 }
 
+fn normalize_3d(v: [f32; 3]) -> Option<[f32; 3]> {
+    let len = len_3d_f64(v);
+    if !len.is_finite() || len <= 1e-6 {
+        return None;
+    }
+    let out = [
+        (f64::from(v[0]) / len) as f32,
+        (f64::from(v[1]) / len) as f32,
+        (f64::from(v[2]) / len) as f32,
+    ];
+    finite_vec3(out).then_some(out)
+}
+
 fn along_plane_3d(v: [f32; 3], n: [f32; 3]) -> [f32; 3] {
     let d = f64::from(v[0]) * f64::from(n[0])
         + f64::from(v[1]) * f64::from(n[1])
@@ -914,7 +935,7 @@ fn preflight_walking_3d(
     let floor_opt = opt_vec3_prop(vm, pawn, "Floor", what)?;
     let floor_prop = floor_opt.map(|(p, _)| p);
     let mut floor_normal = floor_opt.map_or([0.0, 0.0, 1.0], |(_, n)| n);
-    let base_prop = scalar_prop_opt(vm, pawn, "Base", what)?.map(|(p, _, _)| p);
+    let base_prop = opt_object_prop(vm, pawn, "Base", what)?;
 
     let ground_speed = opt_float(vm, pawn, "GroundSpeed", 0.0, what)?;
     let accel_rate = opt_float(vm, pawn, "AccelRate", 0.0, what)?;
@@ -1132,7 +1153,11 @@ fn preflight_falling_3d(
     let floor_opt = opt_vec3_prop(vm, pawn, "Floor", what)?;
     let floor_prop = floor_opt.map(|(p, _)| p);
     let mut floor_normal = floor_opt.map_or([0.0, 0.0, 1.0], |(_, n)| n);
-    let base_prop = scalar_prop_opt(vm, pawn, "Base", what)?.map(|(p, _, _)| p);
+    let base_prop = opt_object_prop(vm, pawn, "Base", what)?;
+    let landing_physics = match opt_byte(vm, pawn, "WalkingPhysics", PHYS_WALKING, what)? {
+        PHYS_NAV_MESH_WALKING => PHYS_NAV_MESH_WALKING,
+        _ => PHYS_WALKING,
+    };
 
     let walkable_floor_z = opt_float(vm, pawn, "WalkableFloorZ", DEFAULT_WALKABLE_FLOOR_Z, what)?.clamp(0.0, 1.0);
     let air_control = opt_float(vm, pawn, "AirControl", DEFAULT_AIR_CONTROL, what)?.clamp(0.0, 1.0);
@@ -1205,6 +1230,7 @@ fn preflight_falling_3d(
             return Err(script(what, "falling move delta is not finite"));
         }
         let mut landed = false;
+        let mut slide_normals: Vec<[f32; 3]> = Vec::new();
         for _ in 0..MAX_SLIDE_ITERS {
             if len_3d_f64(move_rem) < 1e-6 {
                 break;
@@ -1220,28 +1246,47 @@ fn preflight_falling_3d(
             if hit.normal[2] >= walkable_floor_z {
                 vel[2] = 0.0;
                 floor_normal = hit.normal;
-                final_physics = PHYS_WALKING;
+                final_physics = landing_physics;
                 landed = true;
                 break;
             }
+            // Zero-length impact normal (e.g. `solid_block_brush` start-penetrating): break instead of
+            // wasting the remaining slide iterations (UNVERIFIED).
+            let Some(hit_n) = normalize_3d(hit.normal) else {
+                break;
+            };
             let remain_frac = (1.0 - hit.fraction).max(0.0);
             let left = [
                 move_rem[0] * remain_frac,
                 move_rem[1] * remain_frac,
                 move_rem[2] * remain_frac,
             ];
-            move_rem = along_plane_3d(left, hit.normal);
-            let into = f64::from(vel[0]) * f64::from(hit.normal[0])
-                + f64::from(vel[1]) * f64::from(hit.normal[1])
-                + f64::from(vel[2]) * f64::from(hit.normal[2]);
+            let slide = along_plane_3d(left, hit_n);
+            let corner_blocked = slide_normals.iter().any(|w| {
+                f64::from(slide[0]) * f64::from(w[0])
+                    + f64::from(slide[1]) * f64::from(w[1])
+                    + f64::from(slide[2]) * f64::from(w[2])
+                    < -1e-6
+            });
+            let into = f64::from(vel[0]) * f64::from(hit_n[0])
+                + f64::from(vel[1]) * f64::from(hit_n[1])
+                + f64::from(vel[2]) * f64::from(hit_n[2]);
             if into < 0.0 {
-                vel[0] = (f64::from(vel[0]) - f64::from(hit.normal[0]) * into) as f32;
-                vel[1] = (f64::from(vel[1]) - f64::from(hit.normal[1]) * into) as f32;
-                vel[2] = (f64::from(vel[2]) - f64::from(hit.normal[2]) * into) as f32;
+                vel[0] = (f64::from(vel[0]) - f64::from(hit_n[0]) * into) as f32;
+                vel[1] = (f64::from(vel[1]) - f64::from(hit_n[1]) * into) as f32;
+                vel[2] = (f64::from(vel[2]) - f64::from(hit_n[2]) * into) as f32;
             }
-            if !finite_vec3(move_rem) || !finite_vec3(vel) {
+            if !finite_vec3(slide) || !finite_vec3(vel) {
                 return Err(script(what, "falling wall-slide produced non-finite vector"));
             }
+            if corner_blocked {
+                vel[0] = 0.0;
+                vel[1] = 0.0;
+                vel[2] = 0.0;
+                break;
+            }
+            slide_normals.push(hit_n);
+            move_rem = slide;
         }
         if landed {
             break;
