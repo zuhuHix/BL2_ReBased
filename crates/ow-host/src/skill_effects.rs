@@ -3002,6 +3002,12 @@ pub struct ActionSkillRuntime {
     phaselock_charmed: bool,
     pending_maya_events: Vec<MayaCombatEvent>,
     cached_maya_mods: LiveMayaSkillModifiers,
+    /// Active Borderlands 2 playthrough scaling mode used by elemental/Slag DoT evaluators
+    /// (`Normal` default; `UNVERIFIED` host stand-in).
+    playthrough_mode: Bl2PlaythroughMode,
+    /// Per-world deterministic throttler for elemental DoT tick VFX bursts, 3D spatial crackle/sizzle
+    /// audio cues, and continuous-tick floating damage numbers (`UNVERIFIED` host tuning).
+    dot_fx_throttler: ElementalDotFxThrottler,
 }
 
 impl Default for ActionSkillRuntime {
@@ -3041,6 +3047,8 @@ impl ActionSkillRuntime {
             phaselock_charmed: false,
             pending_maya_events: Vec::new(),
             cached_maya_mods: LiveMayaSkillModifiers::default(),
+            playthrough_mode: Bl2PlaythroughMode::Normal,
+            dot_fx_throttler: ElementalDotFxThrottler::new(),
         }
     }
 
@@ -3120,6 +3128,28 @@ impl ActionSkillRuntime {
     pub fn set_maya_modifiers(&mut self, mut mods: LiveMayaSkillModifiers) {
         mods.sanitize_fields();
         self.cached_maya_mods = mods;
+    }
+
+    /// Returns the active [`Bl2PlaythroughMode`] (`Normal`, `Tvhm`, or `Uvhm`) used by elemental/Slag
+    /// DoT evaluators (`UNVERIFIED` host stand-in).
+    pub const fn playthrough_mode(&self) -> Bl2PlaythroughMode {
+        self.playthrough_mode
+    }
+
+    /// Updates the active [`Bl2PlaythroughMode`] (`Normal`, `Tvhm`, or `Uvhm`) used by elemental/Slag
+    /// DoT evaluators (`UNVERIFIED` host stand-in).
+    pub fn set_playthrough_mode(&mut self, mode: Bl2PlaythroughMode) {
+        self.playthrough_mode = mode;
+    }
+
+    /// Read-only view of this world's [`ElementalDotFxThrottler`] (`UNVERIFIED` host tuning).
+    pub fn dot_fx_throttler(&self) -> &ElementalDotFxThrottler {
+        &self.dot_fx_throttler
+    }
+
+    /// Mutable access to this world's [`ElementalDotFxThrottler`] (`UNVERIFIED` host tuning).
+    pub fn dot_fx_throttler_mut(&mut self) -> &mut ElementalDotFxThrottler {
+        &mut self.dot_fx_throttler
     }
 
     /// Current lifecycle phase of the Action Skill.
@@ -5981,6 +6011,394 @@ pub fn compute_knockback_velocity(
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Elemental DoT Tick Damage Resolution & Throttled Audio / VFX Feedback (UNVERIFIED host tunings)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Upper safety clamp for a single elemental DoT tick damage value (`UNVERIFIED` host guardrail).
+pub const MAX_STATUS_DOT_TICK_DAMAGE: f64 = 1_000_000.0;
+
+/// Minimum global per-element cooldown (seconds) between elemental DoT tick crackle/sizzle audio
+/// cues so multiple burning, electrocuted, or corroding enemies never audio-spam (`UNVERIFIED`
+/// host tuning against the running game).
+pub const DOT_TICK_AUDIO_COOLDOWN_SEC: f32 = 0.35;
+
+/// Minimum per-(target, element) cooldown (seconds) between elemental DoT tick VFX bursts so rapid
+/// 60 Hz continuous ticks emit clean periodic ember/arc/splatter/droplet puffs without particle
+/// spam (`UNVERIFIED` host tuning against the running game).
+pub const DOT_TICK_VFX_COOLDOWN_SEC: f32 = 0.25;
+
+/// Minimum per-(target, element) cooldown (seconds) between floating elemental tick damage numbers
+/// accumulated from continuous 60 Hz world-encounter DoTs (`UNVERIFIED` host tuning matching BL2's
+/// `0.33 s` DoT clock).
+pub const DOT_TICK_DAMAGE_NUMBER_COOLDOWN_SEC: f32 = 0.33;
+
+/// Hard cap on tracked per-(target, element) DoT throttle entries (`UNVERIFIED` host guardrail).
+const MAX_DOT_FX_TRACKED_ENTRIES: usize = 128;
+
+/// Evaluates finite, non-negative, clamped elemental DoT tick damage applying Borderlands 2 Slag
+/// (`2.0x` Normal/TVHM, `3.0x` UVHM, `1.0x`/`1.5x` Slag-vs-Slag) and Elemental × Defense surface
+/// multipliers (`Fire` vs `Flesh`, `Shock` vs `Shield`, `Corrosive` vs `Armor`).
+///
+/// Returns `0.0` for NaN, infinite, or non-positive `base_tick_damage`.
+/// Verification status: NVHM Flesh Fire (`1.5x`), Corrosive (`0.9x`), and Slag (`2.0x`) match
+/// `docs/verification/WEAPON_PROJECTILES.md`; all other table cells and UVHM scaling remain
+/// **UNVERIFIED** in the running game.
+pub fn eval_status_dot_tick_damage(
+    base_tick_damage: f64,
+    element: DamageElement,
+    surface: TargetSurface,
+    target_slagged: bool,
+    mode: Bl2PlaythroughMode,
+) -> f64 {
+    if !base_tick_damage.is_finite() || base_tick_damage <= 0.0 {
+        return 0.0;
+    }
+    let slag_mult = f64::from(bl2_slag_multiplier(mode, element, target_slagged, None));
+    let surf_mult = f64::from(bl2_element_surface_multiplier(mode, element, surface));
+    if !slag_mult.is_finite() || slag_mult < 0.0 || !surf_mult.is_finite() || surf_mult < 0.0 {
+        return 0.0;
+    }
+    let scaled = base_tick_damage * slag_mult * surf_mult;
+    if scaled.is_finite() && scaled > 0.0 {
+        return scaled.clamp(0.0, MAX_STATUS_DOT_TICK_DAMAGE);
+    }
+    if scaled.is_infinite() && scaled.is_sign_positive() {
+        return MAX_STATUS_DOT_TICK_DAMAGE;
+    }
+    return 0.0;
+}
+
+/// Active elemental DoT presentation channel driving compact tick VFX bursts and subtle spatial
+/// crackle/sizzle audio cues (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ElementalDotFxKind {
+    /// Incendiary burn flame embers (`Fire`).
+    Burn = 0,
+    /// Electrocute electric arcs (`Shock`).
+    Shock = 1,
+    /// Corrosive acid splatter (`Corrosive`).
+    Corrosive = 2,
+    /// Slag purple droplets (`Slag`).
+    Slag = 3,
+}
+
+impl ElementalDotFxKind {
+    pub const COUNT: usize = 4;
+
+    /// Maps a [`DamageElement`] onto its elemental DoT FX channel (`None` for Normal / Explosive).
+    pub const fn from_damage_element(element: DamageElement) -> Option<Self> {
+        match element {
+            DamageElement::Fire => Some(Self::Burn),
+            DamageElement::Shock => Some(Self::Shock),
+            DamageElement::Corrosive => Some(Self::Corrosive),
+            DamageElement::Slag => Some(Self::Slag),
+            DamageElement::Normal | DamageElement::Explosive => None,
+        }
+    }
+
+    /// Converts back to [`DamageElement`].
+    pub const fn to_damage_element(self) -> DamageElement {
+        match self {
+            Self::Burn => DamageElement::Fire,
+            Self::Shock => DamageElement::Shock,
+            Self::Corrosive => DamageElement::Corrosive,
+            Self::Slag => DamageElement::Slag,
+        }
+    }
+
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    /// Compact per-tick VFX burst radius in Unreal units (`UNVERIFIED` host visual tuning).
+    pub const fn burst_radius_uu(self) -> f32 {
+        match self {
+            Self::Burn => 42.0,
+            Self::Shock => 48.0,
+            Self::Corrosive => 38.0,
+            Self::Slag => 44.0,
+        }
+    }
+
+    /// Bank-verified `Startup_SFX` Wwise event name used for subtle 3D spatial DoT crackle/sizzle
+    /// playback (`UNVERIFIED` host DoT cue pairing against the running game).
+    pub const fn sfx_event_name(self) -> &'static str {
+        match self {
+            Self::Burn => "Ak_Play_FX_Player_Shield_Nova_Power_On",
+            Self::Shock => "Ak_Play_UI_Shield_Impact",
+            Self::Corrosive => "Ak_Play_Imp_Debris_Light",
+            Self::Slag => "Ak_Play_UI_Player_Shield_Absorption",
+        }
+    }
+
+    /// Subtle linear mix gain for 3D spatial elemental DoT crackle/sizzle cues (`UNVERIFIED` host
+    /// mix tuning).
+    pub const fn sfx_gain(self) -> f32 {
+        match self {
+            Self::Burn => 0.24,
+            Self::Shock => 0.26,
+            Self::Corrosive => 0.26,
+            Self::Slag => 0.24,
+        }
+    }
+
+    /// Audible spatial attenuation radius in Unreal units for DoT crackle/sizzle cues (`UNVERIFIED`).
+    pub const fn sfx_max_distance_uu(self) -> f32 {
+        1_800.0
+    }
+}
+
+/// Throttled VFX, audio, and floating-damage emission decision for one active elemental DoT tick
+/// (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ElementalDotTickFxOutput {
+    pub kind: ElementalDotFxKind,
+    /// Sanitized finite world position `[x, y, z]` (uu) of the afflicted enemy.
+    pub position_uu: [f32; 3],
+    /// When `true`, emit a compact elemental tick VFX burst at `position_uu` with `vfx_radius_uu`.
+    pub emit_vfx: bool,
+    pub vfx_radius_uu: f32,
+    /// When `true`, emit a subtle 3D-spatialized elemental crackle/sizzle cue.
+    pub emit_audio: bool,
+    pub sfx_event_name: &'static str,
+    pub sfx_gain: f32,
+    pub sfx_max_distance_uu: f32,
+    /// When `true`, push a floating elemental tick damage readout with `display_damage`.
+    pub emit_damage_number: bool,
+    pub display_damage: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct DotFxTargetStamp {
+    target_key: u64,
+    kind_idx: u8,
+    last_time_sec: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct DotDamageAccumEntry {
+    target_key: u64,
+    kind_idx: u8,
+    last_emit_time_sec: f32,
+    accumulated_damage: f32,
+}
+
+/// Deterministic per-world throttler governing elemental DoT tick VFX bursts, per-element audio
+/// crackle/sizzle cooldowns (`>= 0.35 s` so multiple burning bandits never audio-spam), and
+/// continuous-tick floating damage number aggregation (`UNVERIFIED` host tuning).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ElementalDotFxThrottler {
+    last_audio_time_sec: [Option<f32>; ElementalDotFxKind::COUNT],
+    target_vfx_stamps: Vec<DotFxTargetStamp>,
+    target_damage_accums: Vec<DotDamageAccumEntry>,
+    audio_cooldown_sec: f32,
+    vfx_cooldown_sec: f32,
+    damage_number_cooldown_sec: f32,
+}
+
+impl Default for ElementalDotFxThrottler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ElementalDotFxThrottler {
+    /// Creates a throttler with default host cooldowns (`0.35 s` audio, `0.25 s` VFX, `0.33 s`
+    /// continuous damage readout; **UNVERIFIED** against the running game).
+    pub fn new() -> Self {
+        Self::with_cooldowns(
+            DOT_TICK_AUDIO_COOLDOWN_SEC,
+            DOT_TICK_VFX_COOLDOWN_SEC,
+            DOT_TICK_DAMAGE_NUMBER_COOLDOWN_SEC,
+        )
+    }
+
+    /// Creates a throttler with custom sanitized cooldown intervals (`UNVERIFIED` host tuning).
+    pub fn with_cooldowns(
+        audio_cooldown_sec: f32,
+        vfx_cooldown_sec: f32,
+        damage_number_cooldown_sec: f32,
+    ) -> Self {
+        let audio_cd = if audio_cooldown_sec.is_finite() && audio_cooldown_sec > 0.0 {
+            audio_cooldown_sec.clamp(0.05, 10.0)
+        } else {
+            DOT_TICK_AUDIO_COOLDOWN_SEC
+        };
+        let vfx_cd = if vfx_cooldown_sec.is_finite() && vfx_cooldown_sec > 0.0 {
+            vfx_cooldown_sec.clamp(0.01, 10.0)
+        } else {
+            DOT_TICK_VFX_COOLDOWN_SEC
+        };
+        let dmg_cd = if damage_number_cooldown_sec.is_finite() && damage_number_cooldown_sec > 0.0 {
+            damage_number_cooldown_sec.clamp(0.01, 10.0)
+        } else {
+            DOT_TICK_DAMAGE_NUMBER_COOLDOWN_SEC
+        };
+        Self {
+            last_audio_time_sec: [None; ElementalDotFxKind::COUNT],
+            target_vfx_stamps: Vec::new(),
+            target_damage_accums: Vec::new(),
+            audio_cooldown_sec: audio_cd,
+            vfx_cooldown_sec: vfx_cd,
+            damage_number_cooldown_sec: dmg_cd,
+        }
+    }
+
+    pub const fn audio_cooldown_sec(&self) -> f32 {
+        self.audio_cooldown_sec
+    }
+
+    pub const fn vfx_cooldown_sec(&self) -> f32 {
+        self.vfx_cooldown_sec
+    }
+
+    pub const fn damage_number_cooldown_sec(&self) -> f32 {
+        self.damage_number_cooldown_sec
+    }
+
+    /// Removes all per-target VFX and floating-damage state when an enemy dies or despawns so
+    /// dead enemies immediately stop emitting DoT tick feedback.
+    pub fn clear_target(&mut self, target_key: u64) {
+        self.target_vfx_stamps
+            .retain(|entry| entry.target_key != target_key);
+        self.target_damage_accums
+            .retain(|entry| entry.target_key != target_key);
+    }
+
+    /// Resets all cooldown timers and tracked targets (e.g. on map transition).
+    pub fn reset(&mut self) {
+        self.last_audio_time_sec = [None; ElementalDotFxKind::COUNT];
+        self.target_vfx_stamps.clear();
+        self.target_damage_accums.clear();
+    }
+
+    /// Evaluates throttled VFX, audio, and floating-damage emission for one active elemental DoT
+    /// tick at `now_sec`.
+    ///
+    /// Returns `None` cleanly (never panicking or emitting bogus cues) when:
+    /// - `!target_alive` (and purges `target_key` from tracked state),
+    /// - `element` is non-elemental (`Normal` / `Explosive`),
+    /// - `damage_dealt` is non-finite or `<= 0.0`,
+    /// - `position_uu` contains any NaN/Inf coordinate, or
+    /// - `now_sec` is non-finite or `< 0.0`.
+    ///
+    /// When `discrete_tick` is `true` (e.g. BL2's discrete `0.33 s` `TargetStatusTracker` tick),
+    /// `emit_damage_number` is always `true` with `display_damage = damage_dealt`. When `false`
+    /// (continuous 60 Hz ticks), fractional tick damage is accumulated and emitted on the first
+    /// tick and thereafter every `>= damage_number_cooldown_sec` seconds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_tick(
+        &mut self,
+        target_key: u64,
+        element: DamageElement,
+        position_uu: [f32; 3],
+        damage_dealt: f32,
+        target_alive: bool,
+        now_sec: f32,
+        discrete_tick: bool,
+    ) -> Option<ElementalDotTickFxOutput> {
+        if !target_alive {
+            self.clear_target(target_key);
+            return None;
+        }
+        let kind = ElementalDotFxKind::from_damage_element(element)?;
+        if !damage_dealt.is_finite()
+            || damage_dealt <= 0.0
+            || !is_finite_pos(position_uu)
+            || !now_sec.is_finite()
+            || now_sec < 0.0
+        {
+            return None;
+        }
+        let clamped_dmg = damage_dealt.clamp(0.0, MAX_STATUS_DOT_TICK_DAMAGE as f32);
+        let kind_idx = kind.index();
+        let kind_u8 = kind_idx as u8;
+
+        // 1. Per-element global audio cooldown (`>= 0.35 s` default) prevents N burning bandits
+        //    from spamming overlapping crackle/sizzle cues.
+        let emit_audio = match self.last_audio_time_sec[kind_idx] {
+            None => true,
+            Some(prev) => now_sec < prev || (now_sec - prev) >= self.audio_cooldown_sec - 1e-5,
+        };
+        if emit_audio {
+            self.last_audio_time_sec[kind_idx] = Some(now_sec);
+        }
+
+        // 2. Per-(target, element) VFX burst cooldown (`>= 0.25 s` default) emits clean periodic
+        //    flame embers / electric arcs / acid splatter / slag droplets at each enemy's position.
+        let emit_vfx = if let Some(entry) = self
+            .target_vfx_stamps
+            .iter_mut()
+            .find(|e| e.target_key == target_key && e.kind_idx == kind_u8)
+        {
+            let ready = now_sec < entry.last_time_sec
+                || (now_sec - entry.last_time_sec) >= self.vfx_cooldown_sec - 1e-5;
+            if ready {
+                entry.last_time_sec = now_sec;
+            }
+            ready
+        } else {
+            if self.target_vfx_stamps.len() >= MAX_DOT_FX_TRACKED_ENTRIES {
+                self.target_vfx_stamps.remove(0);
+            }
+            self.target_vfx_stamps.push(DotFxTargetStamp {
+                target_key,
+                kind_idx: kind_u8,
+                last_time_sec: now_sec,
+            });
+            true
+        };
+
+        // 3. Floating damage readout throttling: discrete 0.33 s ticks emit directly; continuous
+        //    60 Hz ticks emit immediately on first tick and accumulate between 0.33 s windows.
+        let (emit_damage_number, display_damage) = if discrete_tick {
+            (true, clamped_dmg)
+        } else if let Some(entry) = self
+            .target_damage_accums
+            .iter_mut()
+            .find(|e| e.target_key == target_key && e.kind_idx == kind_u8)
+        {
+            let next_sum = (entry.accumulated_damage + clamped_dmg)
+                .clamp(0.0, MAX_STATUS_DOT_TICK_DAMAGE as f32);
+            let ready = now_sec < entry.last_emit_time_sec
+                || (now_sec - entry.last_emit_time_sec) >= self.damage_number_cooldown_sec - 1e-5;
+            if ready {
+                entry.last_emit_time_sec = now_sec;
+                entry.accumulated_damage = 0.0;
+                (true, next_sum)
+            } else {
+                entry.accumulated_damage = next_sum;
+                (false, 0.0)
+            }
+        } else {
+            if self.target_damage_accums.len() >= MAX_DOT_FX_TRACKED_ENTRIES {
+                self.target_damage_accums.remove(0);
+            }
+            self.target_damage_accums.push(DotDamageAccumEntry {
+                target_key,
+                kind_idx: kind_u8,
+                last_emit_time_sec: now_sec,
+                accumulated_damage: 0.0,
+            });
+            (true, clamped_dmg)
+        };
+
+        Some(ElementalDotTickFxOutput {
+            kind,
+            position_uu,
+            emit_vfx,
+            vfx_radius_uu: kind.burst_radius_uu(),
+            emit_audio,
+            sfx_event_name: kind.sfx_event_name(),
+            sfx_gain: kind.sfx_gain(),
+            sfx_max_distance_uu: kind.sfx_max_distance_uu(),
+            emit_damage_number,
+            display_damage,
+        })
+    }
+}
+
 // Compile-time Send guarantee so `ActionBridge` can move modifiers across UI/sim thread boundaries.
 const _: fn() = || {
     fn is_send<T: Send>() {}
@@ -6031,6 +6449,9 @@ const _: fn() = || {
     is_send::<ShieldArmorDamageSplit>();
     is_send::<MeleeLungeTarget>();
     is_send::<MeleeLungeStep>();
+    is_send::<ElementalDotFxKind>();
+    is_send::<ElementalDotTickFxOutput>();
+    is_send::<ElementalDotFxThrottler>();
 };
 
 #[cfg(test)]
@@ -8448,5 +8869,119 @@ mod tests {
         );
         let nan_force = compute_knockback_velocity([0.0, 0.0, 0.0], [10.0, 0.0, 0.0], f32::NAN, f32::NEG_INFINITY);
         assert_eq!(nan_force, [0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn eval_status_dot_tick_damage_applies_slag_surface_and_guards_non_finite() {
+        let normal = Bl2PlaythroughMode::Normal;
+        // NVHM Fire vs Flesh = 1.5x, Slag = 2.0x -> 3.0x total.
+        let slagged_fire = eval_status_dot_tick_damage(20.0, DamageElement::Fire, TargetSurface::Flesh, true, normal);
+        assert!((slagged_fire - 60.0).abs() < 1e-6, "got {slagged_fire}");
+
+        // UVHM Fire vs Flesh = 1.75x, Slag = 3.0x -> 5.25x total.
+        let uvhm_slagged_fire =
+            eval_status_dot_tick_damage(20.0, DamageElement::Fire, TargetSurface::Flesh, true, Bl2PlaythroughMode::Uvhm);
+        assert!((uvhm_slagged_fire - 105.0).abs() < 1e-6, "got {uvhm_slagged_fire}");
+
+        // Shock vs Shield = 2.0x (unslagged), 4.0x (slagged).
+        let shock_shield = eval_status_dot_tick_damage(15.0, DamageElement::Shock, TargetSurface::Shield, false, normal);
+        assert!((shock_shield - 30.0).abs() < 1e-6, "got {shock_shield}");
+        let slagged_shock_shield =
+            eval_status_dot_tick_damage(15.0, DamageElement::Shock, TargetSurface::Shield, true, normal);
+        assert!((slagged_shock_shield - 60.0).abs() < 1e-6, "got {slagged_shock_shield}");
+
+        // Corrosive vs Armor = 1.5x (unslagged), 3.0x (slagged).
+        let corr_armor = eval_status_dot_tick_damage(18.0, DamageElement::Corrosive, TargetSurface::Armor, false, normal);
+        assert!((corr_armor - 27.0).abs() < 1e-6, "got {corr_armor}");
+
+        // Slag vs Slagged target in Normal stays 1.0x (no self-amplification).
+        let slag_on_slag = eval_status_dot_tick_damage(10.0, DamageElement::Slag, TargetSurface::Flesh, true, normal);
+        assert!((slag_on_slag - 10.0).abs() < 1e-6, "got {slag_on_slag}");
+
+        // Non-finite, zero, and negative inputs clamp safely to 0.0; extreme values cap cleanly.
+        for bad in [f64::NAN, f64::INFINITY, -25.0, 0.0] {
+            let clamped = eval_status_dot_tick_damage(bad, DamageElement::Fire, TargetSurface::Flesh, true, normal);
+            assert_eq!(clamped, 0.0);
+        }
+        let capped = eval_status_dot_tick_damage(1e12, DamageElement::Fire, TargetSurface::Flesh, true, normal);
+        assert_eq!(capped, MAX_STATUS_DOT_TICK_DAMAGE);
+    }
+
+    #[test]
+    fn elemental_dot_fx_throttler_prevents_audio_spam_across_five_bandits_and_stops_on_death() {
+        let mut throttler = ElementalDotFxThrottler::new();
+        assert!(throttler.audio_cooldown_sec() >= 0.35);
+
+        // 5 burning bandits tick simultaneously at t = 0.33 s:
+        // all 5 get VFX at their own positions, but ONLY 1 Fire crackle audio cue fires!
+        let mut fire_audio_count = 0usize;
+        let mut fire_vfx_count = 0usize;
+        for bandit_id in 1..=5u64 {
+            let pos = [bandit_id as f32 * 100.0, 0.0, 80.0];
+            let out = throttler
+                .evaluate_tick(bandit_id, DamageElement::Fire, pos, 12.0, true, 0.33, true)
+                .expect("alive burning bandit tick");
+            assert_eq!(out.kind, ElementalDotFxKind::Burn);
+            assert_eq!(out.position_uu, pos);
+            if out.emit_vfx {
+                fire_vfx_count += 1;
+            }
+            if out.emit_audio {
+                fire_audio_count += 1;
+            }
+        }
+        assert_eq!(fire_vfx_count, 5, "each burning bandit must emit its own flame-ember VFX");
+        assert_eq!(fire_audio_count, 1, "5 simultaneous burning bandits must emit only 1 Fire audio cue");
+
+        // Independent element (Shock) at the exact same timestamp t = 0.33 s still plays its own cue!
+        let shock_out = throttler
+            .evaluate_tick(99, DamageElement::Shock, [50.0, 50.0, 80.0], 10.0, true, 0.33, true)
+            .expect("shock tick");
+        assert_eq!(shock_out.kind, ElementalDotFxKind::Shock);
+        assert!(shock_out.emit_vfx);
+        assert!(shock_out.emit_audio);
+
+        // Next Fire tick at t = 0.66 s (delta = 0.33 s < 0.35 s) still suppresses Fire audio,
+        // while allowing per-target VFX (0.33 s >= 0.25 s).
+        let second_fire = throttler
+            .evaluate_tick(1, DamageElement::Fire, [100.0, 0.0, 80.0], 12.0, true, 0.66, true)
+            .expect("second fire tick");
+        assert!(second_fire.emit_vfx);
+        assert!(!second_fire.emit_audio, "Fire audio must remain on cooldown at +0.33 s");
+
+        // At t = 0.70 s (delta = 0.37 s >= 0.35 s), Fire audio is allowed once again.
+        let third_fire = throttler
+            .evaluate_tick(2, DamageElement::Fire, [200.0, 0.0, 80.0], 12.0, true, 0.70, true)
+            .expect("third fire tick");
+        assert!(third_fire.emit_audio, "Fire audio must fire again after >= 0.35 s cooldown");
+
+        // Dead enemy returns None immediately and clears tracked state.
+        assert!(
+            throttler
+                .evaluate_tick(1, DamageElement::Fire, [100.0, 0.0, 80.0], 12.0, false, 1.20, true)
+                .is_none()
+        );
+
+        // Non-finite position/damage/time and non-elemental Normal/Explosive return None safely.
+        assert!(
+            throttler
+                .evaluate_tick(2, DamageElement::Fire, [f32::NAN, 0.0, 80.0], 12.0, true, 1.50, true)
+                .is_none()
+        );
+        assert!(
+            throttler
+                .evaluate_tick(2, DamageElement::Fire, [200.0, 0.0, 80.0], f32::NAN, true, 1.50, true)
+                .is_none()
+        );
+        assert!(
+            throttler
+                .evaluate_tick(2, DamageElement::Fire, [200.0, 0.0, 80.0], 12.0, true, -0.1, true)
+                .is_none()
+        );
+        assert!(
+            throttler
+                .evaluate_tick(2, DamageElement::Normal, [200.0, 0.0, 80.0], 12.0, true, 1.50, true)
+                .is_none()
+        );
     }
 }
