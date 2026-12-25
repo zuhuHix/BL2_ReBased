@@ -57,8 +57,8 @@ use ow_items::value::{part_value_total, sale_value_cap};
 use ow_mission::interactive::PLAYER_INTERACTION_DISTANCE;
 use ow_mission::vendors::{
     GenerateInventoryOptions, GeneratedInventory, LevelView, Machine, MachineRead, MapView, Markup, ShopKind,
-    ShopResetState, capped_currency_amount, generate_inventory, reset_interval_seconds, roll_attachment, sell_price,
-    shop_price, tick_shop_reset,
+    ShopResetState, capped_currency_amount, generate_inventory, read_machine, reset_interval_seconds, roll_attachment,
+    sell_price, shop_price, tick_shop_reset,
 };
 use ow_object::heap::ObjectSpace;
 use ow_object::ids::{ObjRef, PropId};
@@ -83,8 +83,8 @@ use crate::loadout::{
     roll_weapon_balance,
 };
 use crate::loot::{
-    build_scoped_interactive_map_census, facing_toward, is_occluded_by_wall, ray_aabb_distance, read_pv_location,
-    read_pv_rotation,
+    build_scoped_interactive_map_census, facing_toward, is_occluded_by_wall, is_opportunity_point_class,
+    ray_aabb_distance, read_pv_location, read_pv_rotation,
 };
 use crate::material::{Blend, DEFAULT_CLIP, cap_texture_asset_mips};
 use crate::scene::Scene;
@@ -653,7 +653,8 @@ pub struct VendorMachine {
 }
 
 impl VendorStockItem {
-    /// Constructs a synthetic vendor stock row for integration tests and host fixtures.
+    /// Constructs a synthetic vendor stock row for integration tests and host fixtures, sanitizing
+    /// negative prices/values and non-finite rarity colors cleanly.
     #[allow(clippy::too_many_arguments)]
     pub fn synthetic(
         title: impl Into<String>,
@@ -668,14 +669,19 @@ impl VendorStockItem {
         infinite_stock: bool,
         kind: VendorItemKind,
     ) -> Self {
+        let safe_color = [
+            if rarity_color[0].is_finite() { rarity_color[0].clamp(0.0, 1.0) } else { 1.0 },
+            if rarity_color[1].is_finite() { rarity_color[1].clamp(0.0, 1.0) } else { 1.0 },
+            if rarity_color[2].is_finite() { rarity_color[2].clamp(0.0, 1.0) } else { 1.0 },
+        ];
         Self {
             title: title.into(),
             subtitle: subtitle.into(),
             rarity_name: rarity_name.into(),
-            rarity_color,
-            item_level,
-            monetary_value,
-            price,
+            rarity_color: safe_color,
+            item_level: item_level.clamp(1, 80),
+            monetary_value: monetary_value.clamp(0, MAX_VENDOR_CREDITS_CAP as i32),
+            price: price.clamp(0, MAX_VENDOR_CREDITS_CAP as i32),
             currency,
             featured,
             infinite_stock,
@@ -811,6 +817,39 @@ pub struct VendorRowView {
     pub affordable: bool,
 }
 
+impl VendorRowView {
+    /// Constructs a synthetic vendor row view for integration tests and host fixtures.
+    #[allow(clippy::too_many_arguments)]
+    pub fn synthetic(
+        title: impl Into<String>,
+        subtitle: impl Into<String>,
+        rarity_name: impl Into<String>,
+        rarity_color: [f32; 3],
+        price: i32,
+        currency_symbol: impl Into<String>,
+        featured: bool,
+        sold_out: bool,
+        affordable: bool,
+    ) -> Self {
+        let safe_color = [
+            if rarity_color[0].is_finite() { rarity_color[0].clamp(0.0, 1.0) } else { 1.0 },
+            if rarity_color[1].is_finite() { rarity_color[1].clamp(0.0, 1.0) } else { 1.0 },
+            if rarity_color[2].is_finite() { rarity_color[2].clamp(0.0, 1.0) } else { 1.0 },
+        ];
+        Self {
+            title: title.into(),
+            subtitle: subtitle.into(),
+            rarity_name: rarity_name.into(),
+            rarity_color: safe_color,
+            price: price.clamp(0, MAX_VENDOR_CREDITS_CAP as i32),
+            currency_symbol: currency_symbol.into(),
+            featured,
+            sold_out,
+            affordable,
+        }
+    }
+}
+
 /// Plain-data view of the open vendor overlay sent over [`crate::sim::Snapshot::vendor_ui`].
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
@@ -825,6 +864,34 @@ pub struct VendorOverlayView {
     pub rows: Vec<VendorRowView>,
     pub toast: Option<String>,
     pub toast_is_error: bool,
+}
+
+impl VendorOverlayView {
+    /// Constructs a synthetic vendor overlay view for integration tests and host fixtures.
+    #[allow(clippy::too_many_arguments)]
+    pub fn synthetic(
+        vendor_name: impl Into<String>,
+        shop_kind_label: impl Into<String>,
+        tab: VendorTab,
+        selected_index: usize,
+        player_money: u32,
+        countdown_text: impl Into<String>,
+        featured: Option<VendorRowView>,
+        rows: Vec<VendorRowView>,
+    ) -> Self {
+        Self {
+            vendor_name: vendor_name.into(),
+            shop_kind_label: shop_kind_label.into(),
+            tab,
+            selected_index,
+            player_money,
+            countdown_text: countdown_text.into(),
+            featured,
+            rows,
+            toast: None,
+            toast_is_error: false,
+        }
+    }
 }
 
 /// Exact multi-pool quote returned by [`VendorsState::refill_all_ammo_quote`] for a machine's
@@ -992,7 +1059,7 @@ impl VendorsState {
         let mut machines = Vec::new();
         let mut rolled_gear = Vec::new();
         let mut pool_summaries = Vec::new();
-        for (lvl_idx, mread) in map_view.machines() {
+        for (lvl_idx, mread) in collect_map_view_machines(map_view) {
             let MachineRead::Machine(m) = mread else {
                 continue;
             };
@@ -1112,7 +1179,7 @@ impl VendorsState {
         let mut pool_summaries = Vec::new();
         let mut machine_specs = Vec::new();
 
-        for (lvl_idx, mread) in map_view.machines() {
+        for (lvl_idx, mread) in collect_map_view_machines(map_view) {
             let MachineRead::Machine(m) = mread else {
                 continue;
             };
@@ -1353,6 +1420,16 @@ impl VendorsState {
         self.selected_index
     }
 
+    /// Current item level used when restocking machines (`1..=80`).
+    pub const fn item_level(&self) -> i32 {
+        self.item_level
+    }
+
+    /// Updates the item level used on subsequent shop restocks (clamped to `1..=80`).
+    pub fn set_item_level(&mut self, level: i32) {
+        self.item_level = level.clamp(1, 80);
+    }
+
     pub fn seconds_until_reset(&self) -> f32 {
         self.reset_state.seconds_until_reset
     }
@@ -1379,6 +1456,11 @@ impl VendorsState {
         let mut best_cone: Option<(f64, usize)> = None;
 
         for (idx, m) in self.machines.iter().enumerate() {
+            if !m.world_min.iter().all(|v| v.is_finite())
+                || !m.world_max.iter().all(|v| v.is_finite())
+            {
+                continue;
+            }
             let min_b = [
                 f64::from(m.world_min[0].min(m.world_max[0])),
                 f64::from(m.world_min[1].min(m.world_max[1])),
@@ -1674,6 +1756,19 @@ impl VendorsState {
             });
         }
 
+        if item.price < 0 {
+            let msg = "INVALID PRICE".to_string();
+            self.set_toast(&msg, true);
+            return Some(VendorConfirmOutcome {
+                audio_cue: WorldAudioCue::VendorDenied,
+                toast: msg,
+                succeeded: false,
+                loadout_changed: false,
+                ammo_family_refilled: None,
+                health_changed: false,
+            });
+        }
+
         if let VendorItemKind::EridiumPreview { .. } = &item.kind {
             let msg = "NEED ERIDIUM (SDU PREVIEW)".to_string();
             self.set_toast(&msg, true);
@@ -1879,7 +1974,11 @@ impl VendorsState {
                 }
             }
             VendorItemKind::Health { .. } => {
-                if *ctx.player_health >= ctx.player_max_health - 0.5 {
+                if !ctx.player_health.is_finite()
+                    || !ctx.player_max_health.is_finite()
+                    || ctx.player_max_health <= 0.0
+                    || *ctx.player_health >= ctx.player_max_health - 0.5
+                {
                     let msg = "HEALTH FULL".to_string();
                     self.set_toast(&msg, true);
                     return Some(VendorConfirmOutcome {
@@ -1909,13 +2008,21 @@ impl VendorsState {
             VendorItemKind::Ammo { family, amount } => {
                 if !is_grenade_ammo_row {
                     let fi = family_index(*family);
-                    ctx.ammo_reserves[fi] = ctx.ammo_reserves[fi].saturating_add(*amount).min(ctx.ammo_caps[fi]);
+                    let safe_amount = (*amount).max(1);
+                    ctx.ammo_reserves[fi] = ctx.ammo_reserves[fi]
+                        .saturating_add(safe_amount)
+                        .min(ctx.ammo_caps[fi]);
                     ammo_family_refilled = Some(*family);
                 }
                 format!("BOUGHT {title}")
             }
             VendorItemKind::Health { heal_fraction } => {
-                let heal = (ctx.player_max_health * (*heal_fraction).clamp(0.05, 1.0)).max(1.0);
+                let frac = if heal_fraction.is_finite() {
+                    heal_fraction.clamp(0.05, 1.0)
+                } else {
+                    0.25
+                };
+                let heal = (ctx.player_max_health * frac).max(1.0);
                 *ctx.player_health = (*ctx.player_health + heal).min(ctx.player_max_health);
                 health_changed = true;
                 format!("HEALED +{} HP", heal.round() as i32)
@@ -2981,9 +3088,16 @@ impl VendorsState {
                                     && i64::from(player_eridium) >= i64::from(item.price.max(0))
                             }
                             (_, VendorCurrency::Credits) => {
-                                !item.sold_out && i64::from(player_money) >= i64::from(item.price.max(0))
+                                !item.sold_out
+                                    && item.price >= 0
+                                    && i64::from(player_money) >= i64::from(item.price)
                             }
-                            (_, VendorCurrency::Eridium) => false,
+                            (VendorItemKind::EridiumPreview { .. }, VendorCurrency::Eridium) => false,
+                            (_, VendorCurrency::Eridium) => {
+                                !item.sold_out
+                                    && item.price >= 0
+                                    && i64::from(player_eridium) >= i64::from(item.price)
+                            }
                         }
                     };
                     let row = VendorRowView {
@@ -4986,19 +5100,29 @@ pub fn format_countdown_mm_ss(seconds: f32) -> String {
     format!("{mins:02}:{secs:02}")
 }
 
-/// Computes the exact BL2 non-weapon item `MonetaryValue` (`VENDORS.md` §6: `trunc(part_total * 1.12^level * base_cost)`).
+/// Computes the exact BL2 non-weapon item `MonetaryValue` (`VENDORS.md` §6: `trunc(part_total * 1.12^level * base_cost)`),
+/// sanitizing non-finite (`NaN`/`±Inf`) or non-positive inputs and capping to [`MAX_VENDOR_CREDITS_CAP`].
 pub fn bl2_non_weapon_monetary_value(level: i32, base_cost: f64, part_total: f64) -> i32 {
+    if !base_cost.is_finite() || base_cost <= 0.0 || !part_total.is_finite() || part_total <= 0.0 {
+        return 1;
+    }
     let lvl = f64::from(level.clamp(1, 80));
-    let val = trunc_i32_f64(part_total * pow_f64(BL2_ECONOMY_LEVEL_SCALER, lvl) * base_cost);
-    val.max(1)
+    let raw = part_total * pow_f64(BL2_ECONOMY_LEVEL_SCALER, lvl) * base_cost;
+    if !raw.is_finite() || raw <= 0.0 {
+        return 1;
+    }
+    let clamped = raw.min(f64::from(MAX_VENDOR_CREDITS_CAP));
+    let val = trunc_i32_f64(clamped);
+    val.clamp(1, MAX_VENDOR_CREDITS_CAP as i32)
 }
 
 /// Computes the exact BL2 Sanctuary shop buy price (`VENDORS.md` §3: `trunc(monetary_value * (level * 0.14 + 4.1))`,
 /// capped at `99_999_999` Credits).
 pub fn bl2_sanctuary_buy_price(monetary_value: i32, item_level: i32) -> i32 {
+    let mv = monetary_value.clamp(1, MAX_VENDOR_CREDITS_CAP as i32);
     let factor = Markup::SANCTUARY_LIVE.at(item_level.clamp(1, 80));
-    let raw = shop_price(monetary_value.max(1), factor).unwrap_or(monetary_value.max(1));
-    capped_currency_amount(0, raw).max(1)
+    let raw = shop_price(mv, factor).unwrap_or(mv);
+    capped_currency_amount(0, raw).clamp(1, MAX_VENDOR_CREDITS_CAP as i32)
 }
 
 /// Exact BL2 Sanctuary shop buy-to-sell markup ratio at `item_level` (`level * 0.14 + 4.1`, confirmed 79/79 live in
@@ -5010,7 +5134,58 @@ pub fn bl2_buy_to_sell_ratio(item_level: i32) -> f32 {
 /// Exact BL2 player sell / buy-back value (`1.0x` of `MonetaryValue`, zero vendor discount or markup;
 /// `NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md` §3.2).
 pub fn bl2_sell_price_for_value(monetary_value: i32) -> i32 {
-    sell_price(monetary_value.max(1), 1).unwrap_or(monetary_value.max(1)).max(1)
+    let mv = monetary_value.clamp(1, MAX_VENDOR_CREDITS_CAP as i32);
+    sell_price(mv, 1)
+        .unwrap_or(mv)
+        .clamp(1, MAX_VENDOR_CREDITS_CAP as i32)
+}
+
+/// Discovers every placed vending machine opportunity point across `map_view.levels`, matching
+/// BOTH `WillowGame.WillowPopulationOpportunityPoint` (Sanctuary) and
+/// `GearboxFramework.PopulationOpportunityPoint` (`SouthernShelf_P`, `Ice_P`, and Sanctuary's
+/// `Sanctuary_Dynamic:PopulationOpportunityPoint_0` Dr. Zed machine observed live in `VENDORS.md` §1).
+///
+/// Skips `Default__*` templates, explicit `bHidden = True` points, and duplicate `(level, point)` entries.
+pub fn collect_map_view_machines(map_view: &MapView) -> Vec<(usize, MachineRead)> {
+    let mut out = Vec::new();
+    let mut seen: DetSet<(String, String)> = DetSet::new();
+    for (i, level) in map_view.levels.iter().enumerate() {
+        for (path, class) in &level.exports {
+            if path.matches('.').count() != 2 || !path.starts_with("TheWorld.PersistentLevel.") {
+                continue;
+            }
+            if path.split('.').any(|seg| seg.starts_with("Default__")) {
+                continue;
+            }
+            if !is_opportunity_point_class(class) {
+                continue;
+            }
+            if !seen.insert((level.name.clone(), path.clone())) {
+                continue;
+            }
+            let name = path.rsplit('.').next().unwrap_or(path);
+            let id = format!("{}:{name}", level.name);
+            let point = match level.props(path) {
+                Ok(Some(p)) => p,
+                Ok(None) => continue,
+                Err(e) => {
+                    out.push((
+                        i,
+                        MachineRead::Skipped(format!("{id}: the point did not decode: {e}")),
+                    ));
+                    continue;
+                }
+            };
+            if point.at("bHidden").truthy() {
+                continue;
+            }
+            match read_machine(level, &id, path, &point) {
+                MachineRead::NotAShop => {}
+                read => out.push((i, read)),
+            }
+        }
+    }
+    out
 }
 
 /// Human-readable Sanctuary vending machine name for each [`ShopKind`].

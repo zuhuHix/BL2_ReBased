@@ -712,6 +712,21 @@ impl BlackMarketCatalog {
         Ok(&self.rows[idx])
     }
 
+    /// Attempts to purchase the next tier of the SDU at row `index`, deducting from
+    /// `player_eridium` on success and rejecting out-of-bounds indices cleanly.
+    pub fn try_purchase_at(
+        &mut self,
+        index: usize,
+        player_eridium: &mut u32,
+    ) -> Result<&BlackMarketSduRow, BlackMarketPurchaseError> {
+        let kind = self
+            .rows
+            .get(index)
+            .map(|r| r.kind)
+            .ok_or(BlackMarketPurchaseError::UnknownUpgrade)?;
+        self.try_purchase(kind, player_eridium)
+    }
+
     /// Builds a ready-to-sync `(VendorOverlayView, VendorMovieDetails)` pair for
     /// [`Bl2VendorMovieDriver::sync_view_with_details`].
     pub fn build_overlay_view(
@@ -985,6 +1000,24 @@ impl VendorMovieTab {
             VendorMovieTab::Buy => "SHOP",
             VendorMovieTab::Sell => "BACKPACK",
             VendorMovieTab::BuyBack => "BUY BACK",
+        }
+    }
+
+    /// Advances to the next tab in `Buy -> Sell -> BuyBack -> Buy` order.
+    pub const fn next(self) -> Self {
+        match self {
+            VendorMovieTab::Buy => VendorMovieTab::Sell,
+            VendorMovieTab::Sell => VendorMovieTab::BuyBack,
+            VendorMovieTab::BuyBack => VendorMovieTab::Buy,
+        }
+    }
+
+    /// Moves to the previous tab in `Buy -> BuyBack -> Sell -> Buy` order.
+    pub const fn prev(self) -> Self {
+        match self {
+            VendorMovieTab::Buy => VendorMovieTab::BuyBack,
+            VendorMovieTab::BuyBack => VendorMovieTab::Sell,
+            VendorMovieTab::Sell => VendorMovieTab::Buy,
         }
     }
 }
@@ -3570,19 +3603,27 @@ impl Bl2VendorMovieDriver {
         self.sync_view_with_details(player, &view, &details)
     }
 
+    fn effective_selected_index(view: &VendorOverlayView) -> usize {
+        if view.rows.is_empty() {
+            0
+        } else {
+            view.selected_index.min(view.rows.len() - 1)
+        }
+    }
+
     fn iotd_should_be_visible(
         &self,
         view: &VendorOverlayView,
         active_tab: VendorMovieTab,
         theme: VendorShopTheme,
     ) -> bool {
-        if self.is_inspect_active() {
+        if self.is_inspect_active() || active_tab != VendorMovieTab::Buy {
             return false;
         }
         if view.featured.is_some() {
             return true;
         }
-        active_tab == VendorMovieTab::Buy && theme != VendorShopTheme::BlackMarket
+        theme != VendorShopTheme::BlackMarket
     }
 
     /// Diff-pushes `view` into the booted Vending Machine Scaleform movie.
@@ -3643,13 +3684,11 @@ impl Bl2VendorMovieDriver {
         {
             let theme = VendorShopTheme::from_vendor_view(view);
             let show_iotd = self.iotd_should_be_visible(view, active_tab, theme);
+            let sel_idx = Self::effective_selected_index(view);
             let featured_selected = active_tab == VendorMovieTab::Buy
                 && view.featured.is_some()
                 && (view.rows.is_empty()
-                    || view
-                        .rows
-                        .get(view.selected_index)
-                        .is_some_and(|r| r.featured));
+                    || view.rows.get(sel_idx).is_some_and(|r| r.featured));
             if show_iotd && self.boot_report.has_iotd {
                 let secs = parse_iotd_countdown_seconds(&sync_key.sanitized_countdown);
                 self.last_iotd_frame_style = Some(iotd_frame_style(secs, featured_selected));
@@ -3795,13 +3834,20 @@ impl Bl2VendorMovieDriver {
             }
         }
 
-        // Reset scroll offset when switching tabs or opening a different vending machine.
+        // Reset scroll offset when switching tabs or opening a different vending machine;
+        // also exit stale Compare/Inspect sub-modes when switching to a different vendor machine.
         let tab_changed = self.last_active_tab != Some(active_tab);
+        let had_previous_vendor = self.last_vendor_name.is_some();
         let vendor_changed = self.last_vendor_name.as_deref() != Some(view.vendor_name.as_str());
         if tab_changed || vendor_changed {
             self.list_top = 0;
             self.last_active_tab = Some(active_tab);
             self.last_vendor_name = Some(view.vendor_name.clone());
+            if had_previous_vendor && vendor_changed {
+                self.movie_state.compare_active = false;
+                self.movie_state.inspect_active = false;
+                self.movie_state.inspected_item = None;
+            }
         }
 
         // Clear any previously attached `owIcons` / `owThumbs` clips unconditionally so partial
@@ -3825,7 +3871,8 @@ impl Bl2VendorMovieDriver {
         self.pending_thumb_fits.clear();
 
         // 2. Currency counters, Ammo Dump `ammo` panel, and Dr. Zed `healthBar`/`shieldBar`.
-        let selected_row = view.rows.get(view.selected_index).or_else(|| {
+        let sel_idx = Self::effective_selected_index(view);
+        let selected_row = view.rows.get(sel_idx).or_else(|| {
             (active_tab == VendorMovieTab::Buy)
                 .then_some(view.featured.as_ref())
                 .flatten()
@@ -3838,11 +3885,7 @@ impl Bl2VendorMovieDriver {
         // 3. Scrollable item list rows & centered white uppercase section headers (`storagePanel`).
         let featured_selected = active_tab == VendorMovieTab::Buy
             && view.featured.is_some()
-            && (view.rows.is_empty()
-                || view
-                    .rows
-                    .get(view.selected_index)
-                    .is_some_and(|r| r.featured));
+            && (view.rows.is_empty() || view.rows.get(sel_idx).is_some_and(|r| r.featured));
         self.sync_list_rows(
             player,
             view,
@@ -3852,7 +3895,7 @@ impl Bl2VendorMovieDriver {
             effective_sort_mode,
         )?;
 
-        // 4. Item of the Day (`vendingMachine.iotd`) — hidden during 3D Inspect or on empty Sell/BuyBack.
+        // 4. Item of the Day (`vendingMachine.iotd`) — hidden during 3D Inspect or on Sell/BuyBack.
         if effective_inspect_active {
             self.last_iotd_frame_style = None;
             if self.boot_report.has_iotd {
@@ -3867,12 +3910,9 @@ impl Bl2VendorMovieDriver {
             self.details
                 .featured_detail
                 .clone()
-                .or_else(|| self.details.row_details.get(view.selected_index).and_then(Clone::clone))
+                .or_else(|| self.details.row_details.get(sel_idx).and_then(Clone::clone))
         } else {
-            self.details
-                .row_details
-                .get(view.selected_index)
-                .and_then(Clone::clone)
+            self.details.row_details.get(sel_idx).and_then(Clone::clone)
         };
         let compare_card = if effective_compare_active {
             self.details.compare_card.clone()
@@ -4377,12 +4417,13 @@ impl Bl2VendorMovieDriver {
             }
         }
 
+        let sel_idx = Self::effective_selected_index(view);
         if let Some((cell, scale, pitch, _fits)) = cell_layout {
             self.using_dynamic_rows = true;
             // Native BL2 `TwoPanelInterface` path: draw centered white uppercase section headers
             // (`inventory - storage panel - header`) + scaled `inventory - cell` rows.
             let budget_h = list_h + VENDOR_ROW_GAP;
-            let selected_for_list = (!featured_selected).then_some(view.selected_index);
+            let selected_for_list = (!featured_selected).then_some(sel_idx);
             self.list_top = vendor_entry_scroll_top_px(
                 &entries,
                 selected_for_list,
@@ -4456,7 +4497,7 @@ impl Bl2VendorMovieDriver {
                     }
                     VendorListEntry::Row { row_index } => {
                         let row = &view.rows[row_index];
-                        let cell_selected = !featured_selected && row_index == view.selected_index;
+                        let cell_selected = !featured_selected && row_index == sel_idx;
                         let color_hex = rgb_f32_to_hex_u32(row.rarity_color);
                         let status = evaluate_vendor_row_purchase_status(
                             row,
@@ -4567,7 +4608,7 @@ impl Bl2VendorMovieDriver {
         // Synthetic mock SWF fallback (`storagePanel.row0..row7` fixed slots).
         self.list_top = vendor_scroll_top(
             view.rows.len(),
-            view.selected_index,
+            sel_idx,
             self.list_top,
             VENDOR_VISIBLE_ROWS,
         );
@@ -4587,7 +4628,7 @@ impl Bl2VendorMovieDriver {
         }
         for (slot, row_idx) in (self.list_top..end).enumerate() {
             let row = &view.rows[row_idx];
-            let selected = !featured_selected && row_idx == view.selected_index;
+            let selected = !featured_selected && row_idx == sel_idx;
             let color_hex = rgb_f32_to_hex_u32(row.rarity_color);
             let status =
                 evaluate_vendor_row_purchase_status(row, theme, active_tab, &self.details);
@@ -5429,16 +5470,16 @@ impl Bl2VendorMovieDriver {
         }
 
         let theme = VendorShopTheme::from_vendor_view(view);
+        let sel_idx = Self::effective_selected_index(view);
+        let show_iotd = self.iotd_should_be_visible(view, active_tab, theme);
         let featured_selected = active_tab == VendorMovieTab::Buy
             && view.featured.is_some()
-            && (view.rows.is_empty()
-                || view
-                    .rows
-                    .get(view.selected_index)
-                    .is_some_and(|r| r.featured));
+            && (view.rows.is_empty() || view.rows.get(sel_idx).is_some_and(|r| r.featured));
 
         // 2. Item of the Day panel + exported `iotd_cell` slot for 3D thumbnails.
-        if let Some(ref feat) = view.featured {
+        if show_iotd
+            && let Some(ref feat) = view.featured
+        {
             let live = if self.boot_report.has_iotd {
                 match self.read_bounds_root(player, "vendingMachine.iotd.cell.hitTestClip")? {
                     Some(b) => Some(b),
@@ -5534,7 +5575,7 @@ impl Bl2VendorMovieDriver {
                         row_index: Some(*row_idx),
                         screen_rect: rect,
                         rarity_color: row.rarity_color,
-                        selected: !featured_selected && *row_idx == view.selected_index,
+                        selected: !featured_selected && *row_idx == sel_idx,
                         affordable: purchasable,
                         sold_out: row.sold_out,
                         featured: row.featured,
@@ -5567,7 +5608,7 @@ impl Bl2VendorMovieDriver {
                         row_index: Some(row_idx),
                         screen_rect: rect,
                         rarity_color: row.rarity_color,
-                        selected: !featured_selected && row_idx == view.selected_index,
+                        selected: !featured_selected && row_idx == sel_idx,
                         affordable: purchasable,
                         sold_out: row.sold_out,
                         featured: row.featured,
