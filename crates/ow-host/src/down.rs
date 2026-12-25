@@ -1538,6 +1538,10 @@ pub const HOST_PLAY_POLISH_FFYL_DECAY_RESET_SEC: f32 = 60.0;
 pub const HOST_PLAY_BLEED_OUT_ANIM_SEC: f32 = 1.2;
 /// Default host stand-in Second Wind HUD flash banner duration, seconds (**UNVERIFIED**).
 pub const HOST_PLAY_SECOND_WIND_FLASH_SEC: f32 = 2.5;
+/// Host stand-in brief invulnerability grace frame after Second Wind recovery so immediate
+/// follow-up cannonballs or fire ticks do not insta-down the player (**UNVERIFIED**;
+/// AI-assisted (Antigravity / Gemini 4 Neon Medium)).
+pub const HOST_PLAY_SECOND_WIND_INVULN_SEC: f32 = 1.5;
 /// Live-measured Borderlands 2 death camera duration from dead state to end of death camera,
 /// seconds (`5.76` s in `docs/verification/COMBAT_DOWN_RESPAWN.md`, `down.camera.k`; host stand-in
 /// camera pull-back and visual fade wiring remain **UNVERIFIED**).
@@ -1594,6 +1598,18 @@ const MAX_LOCALIZATION_BYTES: u64 = 16 * 1024 * 1024;
 /// AI-assisted (Antigravity / Gemini 4 Neon)).
 pub fn compute_new_u_fee(credits: u32) -> u32 {
     ((u64::from(credits) * NEW_U_FEE_PERCENT + 50) / 100).min(u64::from(credits)) as u32
+}
+
+/// Computes a safe floored `7%` New-U respawn cash fee for signed `i64` balances, returning `0`
+/// for non-positive balances, never overflowing, never negative, and never exceeding `cash`
+/// (**UNVERIFIED** floor variant alongside live half-up [`compute_new_u_fee`];
+/// AI-assisted (Antigravity / Gemini 4 Neon Medium)).
+pub fn compute_new_u_fee_floored_i64(cash: i64) -> i64 {
+    if cash <= 0 {
+        return 0;
+    }
+    let fee = ((cash as u128) * u128::from(NEW_U_FEE_PERCENT)) / 100;
+    (fee.min(cash as u128)) as i64
 }
 
 /// Computes the Borderlands 2 station-respawn ammo refill for one of the 5 refilled ammo pools
@@ -2073,6 +2089,7 @@ pub struct HostPlayDownRuntime {
     rerez_elapsed_sec: f32,
     cost_notice_remaining_sec: f32,
     second_wind_flash_sec: f32,
+    second_wind_invuln_sec: f32,
     give_up_hold_sec: f32,
     respawn_flash_sec: f32,
     heartbeat_phase_rad: f64,
@@ -2149,6 +2166,7 @@ impl HostPlayDownRuntime {
             rerez_elapsed_sec: 0.0,
             cost_notice_remaining_sec: 0.0,
             second_wind_flash_sec: 0.0,
+            second_wind_invuln_sec: 0.0,
             give_up_hold_sec: 0.0,
             respawn_flash_sec: 0.0,
             heartbeat_phase_rad: 0.0,
@@ -2903,7 +2921,11 @@ impl HostPlayDownRuntime {
         health: &mut f32,
         max_health: f32,
     ) -> HostPlayDownEvent {
-        if !amount.is_finite() || amount <= 0.0 || self.phase != DownPhase::Alive {
+        if !amount.is_finite()
+            || amount <= 0.0
+            || self.phase != DownPhase::Alive
+            || self.second_wind_invuln_sec > 0.0
+        {
             return HostPlayDownEvent::default();
         }
         let cur_shield = if shield.is_finite() && *shield > 0.0 {
@@ -2959,7 +2981,11 @@ impl HostPlayDownRuntime {
         max_health: f32,
         is_vehicle_ai: bool,
     ) -> HostPlayDownEvent {
-        if !amount.is_finite() || amount <= 0.0 || self.phase != DownPhase::Alive {
+        if !amount.is_finite()
+            || amount <= 0.0
+            || self.phase != DownPhase::Alive
+            || self.second_wind_invuln_sec > 0.0
+        {
             return HostPlayDownEvent::default();
         }
         let cur_shield = if shield.is_finite() && *shield > 0.0 {
@@ -3022,7 +3048,7 @@ impl HostPlayDownRuntime {
         health: &mut f32,
         max_health: f32,
     ) -> HostPlayDownEvent {
-        if self.phase != DownPhase::Alive {
+        if self.phase != DownPhase::Alive || self.second_wind_invuln_sec > 0.0 {
             return HostPlayDownEvent::default();
         }
         let scaled = scale_player_self_damage(raw_explosion_damage, is_rocket_jump_or_grenade);
@@ -3057,6 +3083,43 @@ impl HostPlayDownRuntime {
             }
             HostPlayDownEvent::default()
         }
+    }
+
+    /// Remaining Second Wind post-recovery invulnerability grace frame in seconds (`0.0` when inactive;
+    /// **UNVERIFIED** host feel stand-in).
+    pub fn second_wind_invuln_remaining_sec(&self) -> f32 {
+        self.second_wind_invuln_sec
+    }
+
+    /// True while the brief post-Second-Wind invulnerability grace frame is active (**UNVERIFIED**).
+    pub fn is_second_wind_invulnerable(&self) -> bool {
+        self.second_wind_invuln_sec > 0.0
+    }
+
+    /// Triggers Second Wind recovery when currently in [`DownPhase::Downed`], restoring full shield
+    /// (`max_shield`; **UNVERIFIED** host feel — `COMBAT_DOWN_RESPAWN.md` observed `0.90` on the
+    /// immediate frame before shield recharge), partial HP (`SECOND_WIND_HEALTH_FRACTION * max_health`),
+    /// and arming the brief [`HOST_PLAY_SECOND_WIND_INVULN_SEC`] invulnerability grace frame
+    /// (AI-assisted (Antigravity / Gemini 4 Neon Medium)).
+    pub fn apply_second_wind_recovery(
+        &mut self,
+        health: &mut f32,
+        max_health: f32,
+        shield: &mut f32,
+        max_shield: f32,
+    ) -> HostPlayDownEvent {
+        let ev = self.notify_enemy_killed();
+        if ev.second_wind.is_some() {
+            if max_health.is_finite() && max_health > 0.0 {
+                let floor_hp = 1.0_f32.min(max_health);
+                *health = (max_health * SECOND_WIND_HEALTH_FRACTION).clamp(floor_hp, max_health);
+            }
+            if max_shield.is_finite() && max_shield > 0.0 {
+                *shield = max_shield;
+            }
+            self.second_wind_invuln_sec = HOST_PLAY_SECOND_WIND_INVULN_SEC;
+        }
+        ev
     }
 
     /// Triggers an immediate Second Wind recovery if currently in [`DownPhase::Downed`]; no-op otherwise.
@@ -3094,6 +3157,7 @@ impl HostPlayDownRuntime {
         }
 
         self.second_wind_flash_sec = (self.second_wind_flash_sec - dt).max(0.0);
+        self.second_wind_invuln_sec = (self.second_wind_invuln_sec - dt).max(0.0);
         self.health_gate.step(dt);
 
         let mut event = HostPlayDownEvent::default();
@@ -3294,6 +3358,7 @@ impl HostPlayDownRuntime {
         self.rerez_elapsed_sec = 0.0;
         self.cost_notice_remaining_sec = 0.0;
         self.second_wind_flash_sec = 0.0;
+        self.second_wind_invuln_sec = 0.0;
         self.give_up_hold_sec = 0.0;
         self.respawn_flash_sec = 0.0;
         self.heartbeat_phase_rad = 0.0;
