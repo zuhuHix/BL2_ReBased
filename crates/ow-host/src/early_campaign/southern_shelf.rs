@@ -694,8 +694,8 @@ impl EarlyCampaignController {
     }
 
     /// One-shot Chapter 2 Sir Hammerlock eye-repair beat: unblinds Claptrap, marks
-    /// [`FLAG_HAMMERLOCK_MET`], and emits [`WWISE_SEQ_EP02_HAMMERLOCK_EYE_FIX`] once
-    /// (`UNVERIFIED` host stand-in).
+    /// [`FLAG_HAMMERLOCK_MET`], emits [`WWISE_SEQ_EP02_HAMMERLOCK_EYE_FIX`], and queues
+    /// Claptrap's cooked eye-repair VO cue once (`UNVERIFIED` host stand-in).
     pub(super) fn trigger_hammerlock_eye_repair(&mut self, pos_uu: [f32; 3]) -> bool {
         let newly_met = self.save.mark_story_flag(FLAG_HAMMERLOCK_MET);
         let was_blind = self.claptrap_blinded;
@@ -707,9 +707,152 @@ impl EarlyCampaignController {
                 gain: 0.88,
                 max_distance_uu: 3_000.0,
             });
+            if self.save.mark_story_flag("ep2_vo_claptrap_eye_repaired") {
+                self.queue_dialog_with_event(
+                    "Claptrap",
+                    "Echo-Claptrap",
+                    "[UNVERIFIED] Claptrap reacts as Sir Hammerlock repairs his optics in Liar's Berg.",
+                    DialogDelivery {
+                        is_echo: false,
+                        priority: 85,
+                        duration_sec: 3.4,
+                    },
+                    Some(constants::VO_EP2_CLAPTRAP_EYE_REPAIRED),
+                );
+            }
             return true;
         }
         false
+    }
+
+    /// Returns the canonical slice of verified cooked Wwise VO event names wired for Chapter 2
+    /// (`SouthernShelf_P`; host trigger timings remain **UNVERIFIED** against the running game).
+    pub const fn chapter2_cooked_vo_events() -> &'static [&'static str] {
+        constants::CHAPTER2_COOKED_VO_EVENTS
+    }
+
+    /// Triggers a one-shot Chapter 2 (`SouthernShelf_P`) story beat VO cue idempotently via
+    /// persistent story flags so repeated ticks or save/reloads never spam duplicate lines
+    /// (**UNVERIFIED** host trigger timing).
+    ///
+    /// Supported beat tags:
+    /// - `"liars_berg_welcome"` (Claptrap Liar's Berg arrival / Flynt & boat overview)
+    /// - `"eye_repair"` (Claptrap optics repair reaction)
+    /// - `"berg_cleared"` (Sir Hammerlock after clearing Liar's Berg)
+    /// - `"shield_gift"` (Sir Hammerlock starter shield reward)
+    /// - `"fuse_box"` (Claptrap electric fence fuse box cue)
+    /// - `"boom_bewm_defeat"` (Claptrap post Boom & Bewm defeat cue)
+    /// - `"flynt_elevator"` (Claptrap Captain Flynt ship hoist / elevator cue)
+    /// - `"board_boat"` (Claptrap boarding boat to Three Horns Divide)
+    pub fn trigger_chapter2_story_beat_vo(&mut self, beat_tag: &str) -> bool {
+        if self.mode != MapMode::Chapter2SouthernShelf {
+            return false;
+        }
+        let norm = beat_tag.trim().to_ascii_lowercase();
+        let (flag, speaker, portrait, subtitle, delivery, event_name) = match norm.as_str() {
+            "liars_berg_welcome" | "welcome" => (
+                "ep2_vo_liars_berg_welcome",
+                "Claptrap",
+                "Echo-Claptrap",
+                "[UNVERIFIED] Claptrap welcomes the Vault Hunter to Southern Shelf and mentions Captain Flynt and his boat.",
+                DialogDelivery {
+                    is_echo: true,
+                    priority: 82,
+                    duration_sec: 3.8,
+                },
+                constants::VO_EP2_CLAPTRAP_LIARS_BERG_WELCOME,
+            ),
+            "eye_repair" | "claptrap_eye_repaired" => (
+                "ep2_vo_claptrap_eye_repaired",
+                "Claptrap",
+                "Echo-Claptrap",
+                "[UNVERIFIED] Claptrap reacts as Sir Hammerlock repairs his optics in Liar's Berg.",
+                DialogDelivery {
+                    is_echo: false,
+                    priority: 85,
+                    duration_sec: 3.4,
+                },
+                constants::VO_EP2_CLAPTRAP_EYE_REPAIRED,
+            ),
+            "berg_cleared" | "cleaning_up_the_berg" => (
+                "ep2_vo_hammerlock_berg_cleared",
+                "Sir Hammerlock",
+                "Echo-SirHammerlock",
+                "[UNVERIFIED] Sir Hammerlock acknowledges Liar's Berg is cleared and power can be restored.",
+                DialogDelivery {
+                    is_echo: true,
+                    priority: 84,
+                    duration_sec: 3.6,
+                },
+                constants::VO_EP2_HAMMERLOCK_BERG_CLEARED,
+            ),
+            "shield_gift" | "starter_shield" => (
+                "ep2_vo_hammerlock_shield_gift",
+                "Sir Hammerlock",
+                "Echo-SirHammerlock",
+                "[UNVERIFIED] Sir Hammerlock remarks on providing a protective shield for the road ahead.",
+                DialogDelivery {
+                    is_echo: true,
+                    priority: 83,
+                    duration_sec: 3.0,
+                },
+                constants::VO_EP2_HAMMERLOCK_SHIELD_GIFT,
+            ),
+            "fuse_box" | "electric_fence" => (
+                "ep2_vo_claptrap_fuse_box",
+                "Claptrap",
+                "Echo-Claptrap",
+                "[UNVERIFIED] Claptrap points out the electric fence fuse box blocking the exit from Liar's Berg.",
+                DialogDelivery {
+                    is_echo: true,
+                    priority: 84,
+                    duration_sec: 3.4,
+                },
+                constants::VO_EP2_CLAPTRAP_FUSE_BOX,
+            ),
+            "boom_bewm_defeat" | "boom_bewm_cleared" => (
+                "ep2_vo_boom_bewm_defeat",
+                "Claptrap",
+                "Echo-Claptrap",
+                "[UNVERIFIED] Claptrap celebrates the defeat of Boom and Bewm at the gate.",
+                DialogDelivery {
+                    is_echo: true,
+                    priority: 88,
+                    duration_sec: 3.2,
+                },
+                constants::VO_EP2_BOOM_BEWM_DEFEAT,
+            ),
+            "flynt_elevator" | "ship_elevator" | "flynt_ship" => (
+                "ep2_vo_flynt_ship_elevator",
+                "Claptrap",
+                "Echo-Claptrap",
+                "[UNVERIFIED] Claptrap calls out the power hoist leading up to Captain Flynt's ship.",
+                DialogDelivery {
+                    is_echo: true,
+                    priority: 86,
+                    duration_sec: 3.4,
+                },
+                constants::VO_EP2_FLYNT_SHIP_ELEVATOR,
+            ),
+            "board_boat" | "claptrap_boat" | "board_ship" => (
+                "ep2_vo_board_claptrap_boat",
+                "Claptrap",
+                "Echo-Claptrap",
+                "[UNVERIFIED] Claptrap invites the Vault Hunter aboard his boat to depart for Three Horns Divide.",
+                DialogDelivery {
+                    is_echo: true,
+                    priority: 90,
+                    duration_sec: 3.6,
+                },
+                constants::VO_EP2_BOARD_CLAPTRAP_BOAT,
+            ),
+            _ => return false,
+        };
+        if !self.save.mark_story_flag(flag) {
+            return false;
+        }
+        self.queue_dialog_with_event(speaker, portrait, subtitle, delivery, Some(event_name));
+        true
     }
 
 }

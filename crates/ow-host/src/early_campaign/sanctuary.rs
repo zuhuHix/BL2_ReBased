@@ -832,6 +832,17 @@ impl EarlyCampaignController {
                             Some("Report to Lt. Davis at the Sanctuary gate"),
                         );
                     }
+                    self.queue_dialog_with_event(
+                        "Angel",
+                        "Echo-Angel",
+                        "[UNVERIFIED] Angel briefs the Vault Hunter on Sanctuary and the Crimson Raiders upon arrival.",
+                        DialogDelivery {
+                            is_echo: true,
+                            priority: 87,
+                            duration_sec: 3.8,
+                        },
+                        Some(constants::VO_SANCTUARY_ARRIVAL_ANGEL),
+                    );
                 }
             }
             "willowtrigger_25" | "trigger_25" | "davismoonshots" | "davis_moonshots" => {
@@ -849,7 +860,7 @@ impl EarlyCampaignController {
                             priority: 86,
                             duration_sec: 3.2,
                         },
-                        None,
+                        Some(constants::VO_SANCTUARY_DAVIS_MOONSHOTS),
                     );
                 }
             }
@@ -875,7 +886,7 @@ impl EarlyCampaignController {
                             priority: 87,
                             duration_sec: 3.0,
                         },
-                        None,
+                        Some(constants::VO_SANCTUARY_DAVIS_OPEN_GATE),
                     );
                 }
             }
@@ -920,7 +931,7 @@ impl EarlyCampaignController {
                             priority: 92,
                             duration_sec: 4.5,
                         },
-                        None,
+                        Some(constants::VO_SANCTUARY_JACK_BROADCAST),
                     );
                 }
             }
@@ -987,6 +998,17 @@ impl EarlyCampaignController {
                         );
                     }
                     self.queue_dialog_with_event(
+                        "Roland",
+                        "Echo-Roland",
+                        "[UNVERIFIED] Roland briefs the Vault Hunter at Crimson Raiders HQ in Sanctuary.",
+                        DialogDelivery {
+                            is_echo: true,
+                            priority: 90,
+                            duration_sec: 4.0,
+                        },
+                        Some(constants::VO_SANCTUARY_ROLAND_HQ),
+                    );
+                    self.queue_dialog_with_event(
                         "Marcus",
                         "Echo-Generic",
                         "[UNVERIFIED] Sanctuary hub is open for free roam across Marcus, Zed, Moxxi, Scooter, Hammerlock, and Claptrap.",
@@ -1002,6 +1024,165 @@ impl EarlyCampaignController {
             _ => {}
         }
         unlocked_doors
+    }
+
+    /// Returns the canonical slice of verified cooked Wwise VO event names wired for Chapter 4
+    /// (`Sanctuary_P`; host trigger timings remain **UNVERIFIED** against the running game).
+    pub const fn sanctuary_cooked_vo_events() -> &'static [&'static str] {
+        constants::SANCTUARY_COOKED_VO_EVENTS
+    }
+
+    /// Triggers a one-shot Sanctuary (`Sanctuary_P`) hub NPC intro VO cue idempotently via
+    /// persistent story flags so repeated ticks or save/reloads never spam duplicate lines
+    /// (**UNVERIFIED** host trigger timing).
+    ///
+    /// Supported NPC IDs: `"lt_davis"`, `"roland"`, `"scooter"`, `"dr_zed"`, `"tannis"`,
+    /// `"marcus"`, `"moxxi"`, `"crazy_earl"`, `"lilith"`, `"sir_hammerlock"`, `"claptrap"`.
+    pub fn trigger_sanctuary_npc_intro_vo(&mut self, npc_id: &str) -> bool {
+        if self.mode != MapMode::SanctuaryHub {
+            return false;
+        }
+        let norm = npc_id.trim().to_ascii_lowercase();
+        let (flag, speaker, portrait, subtitle, delivery, event_name) = match norm.as_str() {
+            "lt_davis" | "davis" => (
+                "sanctuary_npc_intro_vo_lt_davis",
+                "Lt. Davis",
+                "Echo-Generic",
+                "[UNVERIFIED] Lt. Davis greets the Vault Hunter at Sanctuary's main gate.",
+                DialogDelivery {
+                    is_echo: false,
+                    priority: 76,
+                    duration_sec: 3.0,
+                },
+                constants::VO_SANCTUARY_DAVIS_OPEN_GATE,
+            ),
+            "roland" | "hq" => (
+                "sanctuary_npc_intro_vo_roland",
+                "Roland",
+                "Echo-Roland",
+                "[UNVERIFIED] Roland briefs the Vault Hunter from Crimson Raiders HQ.",
+                DialogDelivery {
+                    is_echo: true,
+                    priority: 82,
+                    duration_sec: 3.8,
+                },
+                constants::VO_SANCTUARY_ROLAND_HQ,
+            ),
+            "scooter" | "plan_b" => (
+                "sanctuary_npc_intro_vo_scooter",
+                "Scooter",
+                "Echo-Scooter",
+                "[UNVERIFIED] Scooter introduces his Sanctuary garage and Plan B.",
+                DialogDelivery {
+                    is_echo: false,
+                    priority: 78,
+                    duration_sec: 3.6,
+                },
+                constants::VO_SANCTUARY_SCOOTER_PLAN_B,
+            ),
+            "dr_zed" | "zed" => (
+                "sanctuary_npc_intro_vo_dr_zed",
+                "Dr. Zed",
+                "Echo-Generic",
+                "[UNVERIFIED] Dr. Zed welcomes the Vault Hunter to his Sanctuary clinic.",
+                DialogDelivery {
+                    is_echo: false,
+                    priority: 75,
+                    duration_sec: 3.0,
+                },
+                constants::VO_SANCTUARY_ZED_GREET,
+            ),
+            "tannis" | "patricia_tannis" => (
+                "sanctuary_npc_intro_vo_tannis",
+                "Patricia Tannis",
+                "Echo-Generic",
+                "[UNVERIFIED] Patricia Tannis addresses the Vault Hunter inside Sanctuary HQ.",
+                DialogDelivery {
+                    is_echo: false,
+                    priority: 75,
+                    duration_sec: 3.4,
+                },
+                constants::VO_SANCTUARY_TANNIS_GREET,
+            ),
+            "marcus" => (
+                "sanctuary_npc_intro_vo_marcus",
+                "Marcus",
+                "Echo-Generic",
+                "[UNVERIFIED] Marcus introduces his Sanctuary munitions shop.",
+                DialogDelivery {
+                    is_echo: false,
+                    priority: 75,
+                    duration_sec: 3.0,
+                },
+                constants::VO_SANCTUARY_MARCUS_INTRO,
+            ),
+            "moxxi" => (
+                "sanctuary_npc_intro_vo_moxxi",
+                "Moxxi",
+                "Echo-Generic",
+                "[UNVERIFIED] Moxxi greets the Vault Hunter inside her Sanctuary bar.",
+                DialogDelivery {
+                    is_echo: false,
+                    priority: 75,
+                    duration_sec: 3.0,
+                },
+                constants::VO_SANCTUARY_MOXXI_GREET,
+            ),
+            "crazy_earl" | "earl" => (
+                "sanctuary_npc_intro_vo_crazy_earl",
+                "Crazy Earl",
+                "Echo-Generic",
+                "[UNVERIFIED] Crazy Earl barks at the Vault Hunter from his Black Market door.",
+                DialogDelivery {
+                    is_echo: false,
+                    priority: 74,
+                    duration_sec: 3.0,
+                },
+                constants::VO_SANCTUARY_EARL_GREET,
+            ),
+            "lilith" => (
+                "sanctuary_npc_intro_vo_lilith",
+                "Lilith",
+                "Echo-Generic",
+                "[UNVERIFIED] Lilith greets the Vault Hunter in Sanctuary.",
+                DialogDelivery {
+                    is_echo: false,
+                    priority: 76,
+                    duration_sec: 3.0,
+                },
+                constants::VO_SANCTUARY_LILITH_GREET,
+            ),
+            "sir_hammerlock" | "hammerlock" => (
+                "sanctuary_npc_intro_vo_hammerlock",
+                "Sir Hammerlock",
+                "Echo-SirHammerlock",
+                "[UNVERIFIED] Sir Hammerlock greets the Vault Hunter in Sanctuary.",
+                DialogDelivery {
+                    is_echo: false,
+                    priority: 74,
+                    duration_sec: 2.8,
+                },
+                VO_SANCTUARY_HAMMERLOCK_GREET,
+            ),
+            "claptrap" => (
+                "sanctuary_npc_intro_vo_claptrap",
+                "Claptrap",
+                "Echo-Claptrap",
+                "[UNVERIFIED] Claptrap greets the Vault Hunter in Sanctuary Plaza.",
+                DialogDelivery {
+                    is_echo: false,
+                    priority: 74,
+                    duration_sec: 2.8,
+                },
+                VO_SANCTUARY_CLAPTRAP_GREET,
+            ),
+            _ => return false,
+        };
+        if !self.save.mark_story_flag(flag) {
+            return false;
+        }
+        self.queue_dialog_with_event(speaker, portrait, subtitle, delivery, Some(event_name));
+        true
     }
 
     /// Overrides Sanctuary (`Sanctuary_P` / `Sanctuary_Dynamic` + `Sanctuary_Combat`) NPC poses

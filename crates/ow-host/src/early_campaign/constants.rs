@@ -240,6 +240,35 @@ pub const VO_EP2_BOOM_BEWM_TAUNT: &str = "Ak_Play_VO_Ep2_Pt3_04a_Live_BoomBoom";
 pub const VO_EP2_FLYNT_TAUNT: &str = "Ak_Play_VO_Ep2_Pt3_31_EchoX_Flynt";
 pub const VO_EP2_FLYNT_FLAME_TAUNT: &str = "Ak_Play_VO_Ep2_Pt3_32_EchoX_Flynt";
 pub const VO_EP2_FLYNT_DEFEAT: &str = "Ak_Play_VO_Ep2_Pt3_51_EchoX_Claptrap";
+pub(super) const VO_EP2_CLAPTRAP_LIARS_BERG_WELCOME: &str = "Ak_Play_VO_Ep2_Pt1_48_EchoX_Claptrap";
+pub(super) const VO_EP2_CLAPTRAP_EYE_REPAIRED: &str = "Ak_Play_VO_Ep2_Pt1_51b_EchoX_Claptrap";
+pub(super) const VO_EP2_HAMMERLOCK_BERG_CLEARED: &str = "Ak_Play_VO_Ep2_Pt1_51q_EchoX_Hammerlock";
+pub(super) const VO_EP2_HAMMERLOCK_SHIELD_GIFT: &str = "Ak_Play_VO_Ep2_Pt1_51t_EchoX_Hammerlock";
+pub(super) const VO_EP2_CLAPTRAP_FUSE_BOX: &str = "Ak_Play_VO_Ep2_Pt2_38_EchoX_Claptrap";
+pub(super) const VO_EP2_BOOM_BEWM_DEFEAT: &str = "Ak_Play_VO_Ep2_Pt3_06_EchoX_Claptrap";
+pub(super) const VO_EP2_FLYNT_SHIP_ELEVATOR: &str = "Ak_Play_VO_Ep2_Pt2_35_EchoX_Claptrap";
+pub(super) const VO_EP2_BOARD_CLAPTRAP_BOAT: &str = "Ak_Play_VO_Ep2_Pt4_01_EchoX_Claptrap";
+
+pub(super) const CHAPTER2_COOKED_VO_EVENTS: &[&str] = &[
+    VO_EP2_LIARS_BERG_ARRIVAL,
+    VO_EP2_CLAPTRAP_LIARS_BERG_WELCOME,
+    VO_EP2_HAMMERLOCK_GREETING,
+    VO_EP2_HAMMERLOCK_EYE_REPAIR,
+    VO_EP2_CLAPTRAP_EYE_REPAIRED,
+    VO_EP2_HAMMERLOCK_BERG_CLEARED,
+    VO_EP2_HAMMERLOCK_SHIELD_GIFT,
+    VO_EP2_HAMMERLOCK_BEST_MINION,
+    VO_EP2_CLAPTRAP_FUSE_BOX,
+    VO_EP2_BOOM_BEWM_ENCOUNTER,
+    VO_EP2_BOOM_BEWM_TAUNT,
+    VO_EP2_BOOM_BEWM_DEFEAT,
+    VO_EP2_FLYNT_SHIP_ELEVATOR,
+    VO_EP2_FLYNT_TAUNT,
+    VO_EP2_FLYNT_FLAME_TAUNT,
+    VO_EP2_FLYNT_DEFEAT,
+    VO_EP2_BOARD_CLAPTRAP_BOAT,
+];
+
 /// Verified BL2 Wwise Episode 3 (`Ice_P` / Three Horns - Divide) story VO events confirmed in
 /// `Ake_VO_Episode_03.int` and `English(US)/Audio_Banks.pck` (exact live-game trigger timing
 /// and beat pairing remain **UNVERIFIED**).
@@ -250,6 +279,23 @@ pub const VO_EP3_REISS_BANDITS_CLEARED: &str = "Ak_Play_VO_Ep3_Pt1_16c_Echo_Reis
 pub const VO_EP3_REISS_BANDITS_CLEARED_SCOOTER: &str = "Ak_Play_VO_Ep3_Pt1_12_Live_Scooter";
 pub const VO_EP3_POWER_CORE_PICKUP: &str = "Ak_Play_VO_Ep3_Pt2_02_EchoX_Reiss";
 pub const VO_EP3_SANCTUARY_GATE_POWERED: &str = "Ak_Play_VO_Ep3_Pt4_12_Echo_Roland";
+pub(super) const VO_EP3_ARRIVAL_ANGEL: &str = "Ak_Play_VO_Ep3_Pt1_07_Echo_Angel";
+pub(super) const VO_EP3_BRIDGE_COLLAPSE: &str = "Ak_Play_VO_Ep3_Pt1_15_Echo_Angel";
+pub(super) const VO_EP3_SANCTUARY_GATE_DAVIS: &str = "Ak_Play_VO_Ep3_Pt4_06_Echo_LtDavis";
+
+pub(super) const CHAPTER3_COOKED_VO_EVENTS: &[&str] = &[
+    VO_EP3_ARRIVAL_ANGEL,
+    VO_EP3_ARRIVAL_SCOOTER,
+    VO_EP3_CATCH_A_RIDE_ONLINE,
+    VO_EP3_BRIDGE_COLLAPSE,
+    VO_EP3_REISS_DISTRESS,
+    VO_EP3_REISS_BANDITS_CLEARED,
+    VO_EP3_REISS_BANDITS_CLEARED_SCOOTER,
+    VO_EP3_POWER_CORE_PICKUP,
+    VO_EP3_SANCTUARY_GATE_DAVIS,
+    VO_EP3_SANCTUARY_GATE_POWERED,
+];
+
 /// Verified BL2 Wwise Episode 4 / contextual Sanctuary Plaza VO events confirmed in
 /// `Ake_VO_Episode_04.int`, `Ake_VOCT_Contextual.int`, and `English(US)/Audio_Banks.pck`
 /// (exact live-game trigger timing and beat pairing remain **UNVERIFIED**).
@@ -258,6 +304,38 @@ pub const VO_SANCTUARY_MARCUS_GREET: &str = "Ak_Play_VOCT_Marcus_Quest_New";
 pub const VO_SANCTUARY_SCOOTER_GREET: &str = "Ak_Play_VO_Ep4_Pt4_10_Live_Scooter";
 pub const VO_SANCTUARY_HAMMERLOCK_GREET: &str = "Ak_Play_VOCT_Hammerlock_Quest_New";
 pub const VO_SANCTUARY_CLAPTRAP_GREET: &str = "Ak_Play_VOCT_Claptrap_Quest_New";
+pub(super) const VO_SANCTUARY_ARRIVAL_ANGEL: &str = "Ak_Play_VO_Ep4_Pt1_01_Echo_Angel";
+pub(super) const VO_SANCTUARY_DAVIS_MOONSHOTS: &str = "Ak_Play_VO_Ep4_Pt4_08_EchoX_LtDavis";
+pub(super) const VO_SANCTUARY_DAVIS_OPEN_GATE: &str = "Ak_Play_VO_Ep4_Pt4_03_EchoX_LtDavis";
+pub(super) const VO_SANCTUARY_JACK_BROADCAST: &str = "Ak_Play_VO_Ep4_Pt1_02a_Echo_Jack";
+pub(super) const VO_SANCTUARY_SCOOTER_PLAN_B: &str = "Ak_Play_VO_Ep4_Pt4_13_EchoX_Scooter";
+pub(super) const VO_SANCTUARY_ROLAND_HQ: &str = "Ak_Play_VO_Ep4_Pt4_17_Echo_Roland";
+pub(super) const VO_SANCTUARY_ZED_GREET: &str = "Ak_Play_VOCT_Zed_Quest_New";
+pub(super) const VO_SANCTUARY_TANNIS_GREET: &str = "Ak_Play_VOCT_Tannis_Quest_New";
+pub(super) const VO_SANCTUARY_MARCUS_INTRO: &str = "Ak_Play_VO_Ep4_Pt2_26_Live_Marcus";
+pub(super) const VO_SANCTUARY_EARL_GREET: &str = "Ak_Play_VO_Ep4_Pt3_08_EchoX_CrazyEarl";
+pub(super) const VO_SANCTUARY_MOXXI_GREET: &str = "Ak_Play_VOCT_Moxxi_Quest_New";
+pub(super) const VO_SANCTUARY_LILITH_GREET: &str = "Ak_Play_VOCT_Lilith_Quest_New";
+
+pub(super) const SANCTUARY_COOKED_VO_EVENTS: &[&str] = &[
+    VO_SANCTUARY_ARRIVAL_ANGEL,
+    VO_SANCTUARY_FIRST_ARRIVAL,
+    VO_SANCTUARY_DAVIS_MOONSHOTS,
+    VO_SANCTUARY_DAVIS_OPEN_GATE,
+    VO_SANCTUARY_JACK_BROADCAST,
+    VO_SANCTUARY_SCOOTER_GREET,
+    VO_SANCTUARY_SCOOTER_PLAN_B,
+    VO_SANCTUARY_ROLAND_HQ,
+    VO_SANCTUARY_ZED_GREET,
+    VO_SANCTUARY_TANNIS_GREET,
+    VO_SANCTUARY_MARCUS_INTRO,
+    VO_SANCTUARY_MARCUS_GREET,
+    VO_SANCTUARY_EARL_GREET,
+    VO_SANCTUARY_MOXXI_GREET,
+    VO_SANCTUARY_LILITH_GREET,
+    VO_SANCTUARY_HAMMERLOCK_GREET,
+    VO_SANCTUARY_CLAPTRAP_GREET,
+];
 /// Verified BL2 Wwise Claptrap locomotion and servo/foley cues confirmed `SFX=True` in
 /// `Audio_Banks.pck` (cadence & cooldowns are **UNVERIFIED** host heuristics).
 pub(super) const CLAPTRAP_RUN_START_SFX: &str = "Ak_Play_Claptrap_Run_Start_V2";
