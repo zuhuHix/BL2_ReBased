@@ -209,6 +209,10 @@ pub const TITLECARD_FLAVORTEXT_SFX_BOOM_BEWM: &str = "Ak_Play_Cin_Titlecard_Boom
 pub const TITLECARD_SFX_FLYNT: &str = "Ak_Play_Cin_Titlecard_Flynt";
 pub const TITLECARD_FLAVORTEXT_SFX_FLYNT: &str = "Ak_Play_Cin_Titlecard_Flynt_FLAVORTEXT";
 
+/// Bank-verified Chapter 2 Southern Shelf story & boss sequence SFX (`SouthernShelf_P_SFX` in `Audio_Banks.pck`).
+pub const HAMMERLOCK_EYE_FIX_SFX: &str = "Ak_Play_Seq_Ep02_Hammerlock_Eye_Fix";
+pub const BOOM_BEWM_CANNON_FIRE_SFX: &str = "Ak_Play_Seq_Ep02_Boom_Boom_Cannon_Fire";
+
 /// Maps a Chapter 1 / Chapter 2 boss or character intro key to its bank-verified `(main_sting, flavortext_sting)`
 /// Wwise `AkEvent` pair (`SouthernShelf_Dynamic.upk` / `Glacial_Dynamic.upk` -> `Audio_Banks.pck`).
 pub fn titlecard_sfx_events(boss_key: &str) -> Option<(&'static str, &'static str)> {
@@ -1063,8 +1067,8 @@ pub const fn cue_candidates(cue: PlayAudioCue) -> &'static [&'static str] {
             "Ak_Play_VOCT_Moxxi_Idle",
         ],
         PlayAudioCue::NpcVoiceScooter => &[
-            "Ak_Play_VOCT_Scooter_Quest_New",
             "Ak_Play_VOCT_Scooter_Quest_During",
+            "Ak_Play_VOCT_Scooter_Quest_New",
             "Ak_Play_VOCT_Scooter_Quest_No_New",
             "Ak_Play_VOCT_Scooter_Idle",
         ],
@@ -1088,14 +1092,14 @@ pub const fn cue_candidates(cue: PlayAudioCue) -> &'static [&'static str] {
             "Ak_Play_VOCT_Lilith_Idle",
         ],
         PlayAudioCue::ScopeZoomIn => &[
+            "Ak_Play_Fol_Player_Weapon_Up",
             "Ak_Play_Wep_Scope_Zoom_In",
             "Ak_Play_Fol_Player_Zoom_In",
-            "Ak_Play_Fol_Player_Weapon_Up",
         ],
         PlayAudioCue::ScopeZoomOut => &[
+            "Ak_Play_Fol_Player_Weapon_Down",
             "Ak_Play_Wep_Scope_Zoom_Out",
             "Ak_Play_Fol_Player_Zoom_Out",
-            "Ak_Play_Fol_Player_Weapon_Down",
             "Ak_Play_UI_Generic_InGame_Movement",
         ],
         // WD-6 UX/menu, weapon feel, reload-phase, and surface footstep cues (primary Wwise UI/weapon patterns +
@@ -1123,13 +1127,13 @@ pub const fn cue_candidates(cue: PlayAudioCue) -> &'static [&'static str] {
             "Ak_Play_UI_Generic_Error",
         ],
         PlayAudioCue::WeaponDryFire => &[
+            "Ak_Play_Wep_Pistol_Dahl_Action",
+            "Ak_Play_Wep_Pistol_Vladof_Action",
+            "Ak_Play_Obj_Button_Fail",
             "Ak_Play_Wep_Dry_Fire",
             "Ak_Play_Wep_Generic_Dry_Fire",
             "Ak_Play_Wep_Pistol_Dry_Fire",
             "Ak_Play_Wep_DryFire",
-            "Ak_Play_Wep_Pistol_Dahl_Action",
-            "Ak_Play_Wep_Pistol_Vladof_Action",
-            "Ak_Play_Obj_Button_Fail",
             "Ak_Play_UI_Generic_InGame_Movement",
         ],
         PlayAudioCue::ReloadMagOut => &[
