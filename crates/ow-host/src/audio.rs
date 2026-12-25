@@ -4312,6 +4312,54 @@ impl AudioEngine {
         self.music_state.combat_target = 0.0;
     }
 
+    /// Stops all map-scoped music and ambient bed loops cleanly (`MUSIC_AMBIENT_LOOP_TAG`,
+    /// `MUSIC_COMBAT_LOOP_TAG`, `ZONE_MUSIC_LOOP_TAG`, and `SANCTUARY_AMBIENCE_LOOP_TAG`) so
+    /// transitioning between maps never leaves overlapping beds playing.
+    pub fn stop_map_audio(&mut self) {
+        self.stop_dual_slot_music();
+        let _ = self.stop_loop(cues::ZONE_MUSIC_LOOP_TAG);
+        let _ = self.stop_loop(cues::SANCTUARY_AMBIENCE_LOOP_TAG);
+    }
+
+    /// Cleanly switches dual-slot exploration + combat music for `map_name` across the first-hour
+    /// maps (`Glacial_P`, `SouthernShelf_P`, `Ice_P`, `Sanctuary_P`), stopping any prior map's
+    /// music/ambience beds first and resetting combat blend to `0.0` (**UNVERIFIED** host tuning).
+    ///
+    /// Returns `(ambient_started, combat_started)`. In headless archive-less mode, records the
+    /// primary candidate metadata cleanly and returns `(false, false)`.
+    pub fn switch_map_music(
+        &mut self,
+        map_name: &str,
+        ambient_gain: f32,
+        combat_gain: f32,
+    ) -> (bool, bool) {
+        self.stop_map_audio();
+        let (amb_cands, com_cands) = map_music_event_candidates(map_name);
+        let mut amb_started = false;
+        for &ev in amb_cands {
+            if self.set_ambient_music_event(ev, ambient_gain) {
+                amb_started = true;
+                break;
+            }
+        }
+        if !amb_started && let Some(&primary) = amb_cands.first() {
+            self.music_state.ambient_event = Some(primary.to_string());
+            self.music_state.ambient_base_gain = sanitize_gain(ambient_gain, MAX_VOICE_GAIN);
+        }
+        let mut com_started = false;
+        for &ev in com_cands {
+            if self.set_combat_music_event(ev, combat_gain) {
+                com_started = true;
+                break;
+            }
+        }
+        if !com_started && let Some(&primary) = com_cands.first() {
+            self.music_state.combat_event = Some(primary.to_string());
+            self.music_state.combat_base_gain = sanitize_gain(combat_gain, MAX_VOICE_GAIN);
+        }
+        (amb_started, com_started)
+    }
+
     /// Requests a smooth equal-power crossfade toward combat (`true` -> `1.0`) or ambient (`false` -> `0.0`) music
     /// (**UNVERIFIED** transition curve).
     pub fn set_combat_music_active(&mut self, active: bool) {
@@ -5867,6 +5915,8 @@ pub struct SoundVolumeManager {
     active_replicated: BTreeMap<usize, ActiveReplicatedAmbientVoice>,
     failed_events: BTreeSet<String>,
     interior_blend: f32,
+    active_reverb_effect: Option<String>,
+    active_interior_zone: Option<String>,
     replicated_gain: f32,
     exterior_volume_gain: f32,
     interior_volume_gain: f32,
@@ -5888,6 +5938,8 @@ impl SoundVolumeManager {
             active_replicated: BTreeMap::new(),
             failed_events: BTreeSet::new(),
             interior_blend: 0.0,
+            active_reverb_effect: None,
+            active_interior_zone: None,
             replicated_gain: DEFAULT_REPLICATED_AMBIENT_GAIN,
             exterior_volume_gain: DEFAULT_EXTERIOR_SOUND_VOLUME_GAIN,
             interior_volume_gain: DEFAULT_INTERIOR_SOUND_VOLUME_GAIN,
@@ -5906,6 +5958,8 @@ impl SoundVolumeManager {
         self.active_replicated.clear();
         self.failed_events.clear();
         self.interior_blend = 0.0;
+        self.active_reverb_effect = None;
+        self.active_interior_zone = None;
     }
 
     pub fn volume_count(&self) -> usize {
@@ -5924,6 +5978,22 @@ impl SoundVolumeManager {
     /// Current smooth exterior storm gain multiplier (`1.0` outdoors -> [`INTERIOR_EXTERIOR_WIND_FLOOR`] indoors).
     pub fn exterior_blend(&self) -> f32 {
         (1.0 - self.interior_blend * (1.0 - INTERIOR_EXTERIOR_WIND_FLOOR)).clamp(0.0, 1.0)
+    }
+
+    /// Active acoustic reverb/environmental effect name resolved from the innermost non-suppressed
+    /// containing `WwiseSoundVolume` (preferring interior zones over exterior zones).
+    pub fn active_reverb_effect(&self) -> Option<&str> {
+        self.active_reverb_effect.as_deref()
+    }
+
+    /// Actor path of the innermost non-suppressed active interior `WwiseSoundVolume`, if any.
+    pub fn active_interior_zone(&self) -> Option<&str> {
+        self.active_interior_zone.as_deref()
+    }
+
+    /// Returns the number of tracked per-volume fade envelopes (exposed for leak-regression tests).
+    pub fn volume_envelope_count(&self) -> usize {
+        self.volume_envelopes.len()
     }
 
     /// Currently active `WwiseSoundVolume` event names.
@@ -6033,6 +6103,56 @@ impl SoundVolumeManager {
         }
         let exterior_scale = self.exterior_blend();
 
+        // Determine non-suppressed active interior volumes (handles nested interiors such as
+        // Sanctuary_Audio.upk's WwiseSoundVolume_7 suppressing WwiseSoundVolume_5) and resolve
+        // the innermost active reverb effect + interior zone deterministically.
+        let non_suppressed_interiors: Vec<usize> = active_interior_indices
+            .iter()
+            .copied()
+            .filter(|&idx| {
+                !active_interior_indices.iter().any(|&other_idx| {
+                    other_idx != idx
+                        && self.volumes[other_idx]
+                            .occlusion_for_volume(&self.volumes[idx].actor_path)
+                            .is_some_and(|occ| occ >= 0.99)
+                })
+            })
+            .collect();
+        let rank_zone = |a: &usize, b: &usize| {
+            self.volumes[*a]
+                .radius_uu
+                .total_cmp(&self.volumes[*b].radius_uu)
+                .then_with(|| self.volumes[*a].actor_path.cmp(&self.volumes[*b].actor_path))
+        };
+        let mut best_interior: Option<usize> = None;
+        for &idx in &non_suppressed_interiors {
+            if best_interior.is_none_or(|cur| rank_zone(&idx, &cur).is_lt()) {
+                best_interior = Some(idx);
+            }
+        }
+        self.active_interior_zone = best_interior.map(|i| self.volumes[i].actor_path.clone());
+
+        let mut best_reverb_idx: Option<usize> = None;
+        for &idx in &non_suppressed_interiors {
+            if self.volumes[idx].reverb_effect.is_some()
+                && best_reverb_idx.is_none_or(|cur| rank_zone(&idx, &cur).is_lt())
+            {
+                best_reverb_idx = Some(idx);
+            }
+        }
+        if best_reverb_idx.is_none() {
+            for &idx in &inside_indices {
+                if !self.volumes[idx].is_interior_zone()
+                    && self.volumes[idx].reverb_effect.is_some()
+                    && best_reverb_idx.is_none_or(|cur| rank_zone(&idx, &cur).is_lt())
+                {
+                    best_reverb_idx = Some(idx);
+                }
+            }
+        }
+        self.active_reverb_effect =
+            best_reverb_idx.and_then(|i| self.volumes[i].reverb_effect.clone());
+
         // 2. Update multi-layer `WillowReplicatedAmbientSound` beds (e.g. howling blizzard gusts).
         let mut desired_replicated: BTreeMap<usize, f32> = BTreeMap::new();
         for (idx, rep) in self.replicated_sounds.iter().enumerate() {
@@ -6125,6 +6245,7 @@ impl SoundVolumeManager {
                 } else if engine.store().is_some() {
                     if !engine.store_has_playable_event(event, &[SWITCH_FIRST_PERSON]) {
                         self.failed_events.insert(event.to_string());
+                        self.volume_envelopes.remove(&idx);
                     }
                 } else {
                     // Headless archive-less test mode: track logical crossfade gain cleanly.
@@ -6161,13 +6282,25 @@ impl SoundVolumeManager {
                 continue;
             };
             if self.failed_events.contains(event) {
+                self.volume_envelopes.remove(&idx);
                 continue;
             }
             let is_interior = zone.is_interior_zone();
             let inside = inside_indices.contains(&idx);
+            let max_occ = active_interior_indices
+                .iter()
+                .filter(|&&i_idx| i_idx != idx)
+                .filter_map(|&i_idx| self.volumes[i_idx].occlusion_for_volume(&zone.actor_path))
+                .fold(0.0_f32, f32::max);
             let target_gain = if is_interior {
+                let suppressed_by_nested_interior = inside && max_occ >= 0.99;
+                let effective_inside = inside && !suppressed_by_nested_interior;
                 let prev_env = self.volume_envelopes.get(&idx).copied().unwrap_or(0.0);
-                let target_env = if inside { 1.0_f32 } else { 0.0_f32 };
+                let target_env = if effective_inside {
+                    (1.0 - max_occ).clamp(0.0, 1.0)
+                } else {
+                    0.0_f32
+                };
                 let next_env = if dt > 0.0 {
                     let stepped = prev_env + (target_env - prev_env) * env_alpha;
                     if (stepped - target_env).abs() <= 1e-3 {
@@ -6178,7 +6311,7 @@ impl SoundVolumeManager {
                 } else {
                     target_env
                 };
-                if next_env <= 0.01 && !inside {
+                if next_env <= 0.01 && !effective_inside {
                     self.volume_envelopes.remove(&idx);
                     0.0
                 } else {
@@ -6186,11 +6319,8 @@ impl SoundVolumeManager {
                     (self.interior_volume_gain * next_env).clamp(0.0, MAX_VOICE_GAIN)
                 }
             } else if inside && zone.auto_play {
-                let explicitly_suppressed = active_interior_indices
-                    .iter()
-                    .any(|&i_idx| self.volumes[i_idx].suppresses_volume(&zone.actor_path));
-                let suppression = if explicitly_suppressed {
-                    (1.0 - self.interior_blend).clamp(0.0, 1.0)
+                let suppression = if max_occ > 0.0 {
+                    (1.0 - max_occ * self.interior_blend).clamp(0.0, 1.0)
                 } else {
                     exterior_scale
                 };
@@ -6250,6 +6380,7 @@ impl SoundVolumeManager {
                 } else if engine.store().is_some() {
                     if !engine.store_has_playable_event(event, &[SWITCH_FIRST_PERSON]) {
                         self.failed_events.insert(event.to_string());
+                        self.volume_envelopes.remove(&idx);
                     }
                 } else {
                     self.active_volumes.insert(
@@ -6281,6 +6412,43 @@ impl SoundVolumeManager {
         self.active_volumes.clear();
         self.volume_envelopes.clear();
         self.active_replicated.clear();
+        self.active_reverb_effect = None;
+        self.active_interior_zone = None;
+    }
+}
+
+/// Returns ordered `(ambient_music_candidates, combat_music_candidates)` Wwise event names for
+/// Borderlands 2's first-hour maps (`Glacial_P`, `SouthernShelf_P`, `Ice_P`, `Sanctuary_P`), plus
+/// `Menumap`. Exact `MusicSwitchCntr` transitions remain **UNVERIFIED** against running game.
+pub fn map_music_event_candidates(map_name: &str) -> (&'static [&'static str], &'static [&'static str]) {
+    let trimmed = map_name.trim();
+    let stem = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    let lower = stem.to_ascii_lowercase();
+    let lower = lower.strip_suffix(".upk").unwrap_or(&lower);
+    let combat = cues::cue_candidates(cues::PlayAudioCue::CombatMusic);
+
+    if lower.contains("menumap") {
+        (cues::cue_candidates(cues::PlayAudioCue::MenumapMusic), &[])
+    } else if lower.contains("southernshelf") || lower.contains("southern_shelf") {
+        (cues::cue_candidates(cues::PlayAudioCue::SouthernShelfMusic), combat)
+    } else if lower == "ice_p"
+        || lower == "ice"
+        || lower.starts_with("ice_")
+        || lower.contains("threehorns")
+    {
+        (
+            &[
+                "Ak_Play_Music_Act1_Ice",
+                "Ak_Play_Music_Act1_Glacial",
+            ],
+            combat,
+        )
+    } else if lower.contains("glacial") {
+        (cues::cue_candidates(cues::PlayAudioCue::GlacialMusic), combat)
+    } else if lower.contains("sanctuary") {
+        (cues::cue_candidates(cues::PlayAudioCue::SanctuaryMusic), combat)
+    } else {
+        (&[], combat)
     }
 }
 
