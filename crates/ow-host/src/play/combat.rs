@@ -228,6 +228,65 @@ pub(super) fn parse_early_campaign_prop_target_id(name: &str) -> Option<&str> {
     name.strip_prefix(EARLY_CAMPAIGN_PROP_TARGET_PREFIX)
 }
 
+/// Bit flag separating non-world `HostTargetRegistry` `ObjRef` keys from `WorldEncounterDirector`
+/// entity IDs inside [`crate::skill_effects::ElementalDotFxThrottler`] (`UNVERIFIED`).
+const DOT_FX_NON_WORLD_TARGET_BIT: u64 = 1u64 << 63;
+
+/// Hard cap on per-frame queued elemental bursts (`UNVERIFIED` host guardrail).
+const MAX_PENDING_ELEMENTAL_BURSTS: usize = 32;
+
+/// Hard cap on per-frame queued spatial world SFX events (`UNVERIFIED` host guardrail).
+const MAX_PENDING_WORLD_SFX_EVENTS: usize = 64;
+
+fn dot_fx_obj_target_key(obj: ObjRef) -> u64 {
+    DOT_FX_NON_WORLD_TARGET_BIT
+        | (u64::from(obj.generation() & 0x7FFF_FFFF) << 32)
+        | u64::from(obj.index())
+}
+
+const fn damage_element_to_hud_number(
+    element: DamageElement,
+) -> crate::hud_movie::DamageNumberElement {
+    match element {
+        DamageElement::Fire => crate::hud_movie::DamageNumberElement::Incendiary,
+        DamageElement::Shock => crate::hud_movie::DamageNumberElement::Shock,
+        DamageElement::Corrosive => crate::hud_movie::DamageNumberElement::Corrosive,
+        DamageElement::Slag => crate::hud_movie::DamageNumberElement::Slag,
+        DamageElement::Explosive => crate::hud_movie::DamageNumberElement::Explosive,
+        DamageElement::Normal => crate::hud_movie::DamageNumberElement::Normal,
+    }
+}
+
+const fn damage_element_to_floating_rgba(element: DamageElement) -> [u8; 4] {
+    match element {
+        DamageElement::Fire => [255, 118, 38, 255],
+        DamageElement::Shock => [72, 198, 255, 255],
+        DamageElement::Corrosive => [118, 245, 68, 255],
+        DamageElement::Slag => [198, 76, 255, 255],
+        DamageElement::Explosive => [255, 206, 68, 255],
+        DamageElement::Normal => [255, 245, 224, 255],
+    }
+}
+
+const fn world_dot_to_damage_element(dot: crate::ai::ElementalDotKind) -> DamageElement {
+    match dot {
+        crate::ai::ElementalDotKind::Fire => DamageElement::Fire,
+        crate::ai::ElementalDotKind::Shock => DamageElement::Shock,
+        crate::ai::ElementalDotKind::Corrosive => DamageElement::Corrosive,
+        crate::ai::ElementalDotKind::Slag => DamageElement::Slag,
+    }
+}
+
+fn world_enemy_active_surface(enemy: &crate::ai::WorldEnemyInstance) -> TargetSurface {
+    if enemy.shield.is_finite() && enemy.shield > 0.0 {
+        TargetSurface::Shield
+    } else if enemy.archetype.is_armored() {
+        TargetSurface::Armor
+    } else {
+        TargetSurface::Flesh
+    }
+}
+
 /// Maps a weapon [`DamageElement`] into [`crate::ai::ElementalDotKind`] (`None` for Kinetic/Explosive).
 pub(super) const fn weapon_element_to_world_dot(
     element: DamageElement,
@@ -1283,34 +1342,212 @@ impl PlayWorld {
         }
     }
 
+    /// Returns the registered [`ObjRef`] target handle for a live [`crate::ai::WorldEncounterDirector`]
+    /// enemy, if synced into `target_registry` (`UNVERIFIED` host combat helper).
+    pub fn world_enemy_target_obj(&self, entity_id: u64) -> Option<ObjRef> {
+        let name = world_enemy_target_name(entity_id);
+        self.target_registry.find_by_name(&name)
+    }
+
+    /// Applies a [`StatusEffectSpec`] directly to a live [`crate::ai::WorldEncounterDirector`] enemy
+    /// inside [`PlayWorld::status_tracker`], synchronizing `target_registry` first when needed.
+    ///
+    /// Returns `false` cleanly if `entity_id` is absent, dead, or if `spec` is invalid/non-finite
+    /// (`UNVERIFIED` host combat helper).
+    pub fn apply_status_effect_to_world_enemy(
+        &mut self,
+        entity_id: u64,
+        spec: StatusEffectSpec,
+        source_weapon_id: Option<u32>,
+    ) -> bool {
+        if !spec.duration_s.is_finite()
+            || spec.duration_s <= 0.0
+            || !spec.dps.is_finite()
+            || spec.dps < 0.0
+        {
+            return false;
+        }
+        let alive = self
+            .world_encounters
+            .as_ref()
+            .and_then(|d| d.enemy(entity_id))
+            .is_some_and(crate::ai::WorldEnemyInstance::is_alive);
+        if !alive {
+            return false;
+        }
+        let name = world_enemy_target_name(entity_id);
+        let obj = match self.target_registry.find_by_name(&name) {
+            Some(existing) => existing,
+            None => {
+                self.sync_world_encounters_snapshots_and_registry();
+                match self.target_registry.find_by_name(&name) {
+                    Some(synced) => synced,
+                    None => return false,
+                }
+            }
+        };
+        self.status_tracker.apply(obj, spec, source_weapon_id)
+    }
+
+    /// Emits throttled elemental DoT tick VFX bursts (Burn flame embers, Shock electric arcs,
+    /// Corrosive acid splatter, Slag purple droplets), subtle 3D-spatialized crackle/sizzle audio
+    /// cues (per-element cooldown `>= 0.35 s`), and optional floating elemental tick damage numbers
+    /// (`UNVERIFIED` host presentation tunings).
+    #[allow(clippy::too_many_arguments)]
+    fn emit_elemental_dot_tick_fx(
+        &mut self,
+        target_key: u64,
+        element: DamageElement,
+        position_uu: [f32; 3],
+        damage_dealt: f32,
+        target_alive: bool,
+        discrete_tick: bool,
+        emit_popups: bool,
+    ) {
+        let now_sec = if self.sim_time_sec.is_finite() && self.sim_time_sec >= 0.0 {
+            self.sim_time_sec
+        } else {
+            0.0
+        };
+        let Some(fx) = self.skill_runtime.dot_fx_throttler_mut().evaluate_tick(
+            target_key,
+            element,
+            position_uu,
+            damage_dealt,
+            target_alive,
+            now_sec,
+            discrete_tick,
+        ) else {
+            return;
+        };
+        if fx.emit_vfx && self.pending_elemental_bursts.len() < MAX_PENDING_ELEMENTAL_BURSTS {
+            self.pending_elemental_bursts.push((
+                fx.position_uu,
+                damage_element_to_vfx(element),
+                fx.vfx_radius_uu,
+            ));
+        }
+        if fx.emit_audio && self.pending_world_sfx_events.len() < MAX_PENDING_WORLD_SFX_EVENTS {
+            self.pending_world_sfx_events
+                .push(crate::early_campaign::StoryWorldSfxEvent {
+                    event_name: fx.sfx_event_name,
+                    position_uu: fx.position_uu,
+                    gain: fx.sfx_gain,
+                    max_distance_uu: fx.sfx_max_distance_uu,
+                });
+        }
+        if emit_popups
+            && fx.emit_damage_number
+            && fx.display_damage.is_finite()
+            && fx.display_damage > 0.0
+        {
+            let popup = FloatingDamageView::new(
+                fx.position_uu,
+                fx.display_damage.round().max(1.0),
+                damage_element_to_floating_rgba(element),
+                false,
+                true,
+                0.0,
+            );
+            if self.early_campaign_floating_damage.len() >= 24 {
+                self.early_campaign_floating_damage.remove(0);
+            }
+            self.early_campaign_floating_damage.push(popup);
+            self.push_hud_floating_damage(
+                [
+                    f64::from(fx.position_uu[0]),
+                    f64::from(fx.position_uu[1]),
+                    f64::from(fx.position_uu[2]),
+                ],
+                fx.display_damage,
+                false,
+                damage_element_to_hud_number(element),
+            );
+        }
+    }
+
     pub(super) fn apply_status_tick(&mut self, step: u64, tick: &StatusTickEvent) {
-        let surface = self.target_registry.target_surface(tick.target);
-        let slag_mult = self.status_tracker.slag_damage_multiplier(tick.target, tick.element);
-        let surf_mult = element_surface_multiplier(tick.element, surface);
-        let final_dmg = tick.damage * slag_mult * surf_mult;
-        let tick_target_info = self.target_registry.alive_target_info(tick.target);
-        if let Some((name, _, _)) = tick_target_info.as_ref()
-            && let Some(entity_id) = parse_world_enemy_target_id(name)
+        if !tick.damage.is_finite() || tick.damage <= 0.0 {
+            return;
+        }
+        let Some((target_name_init, _, _)) = self.target_registry.alive_target_info(tick.target) else {
+            self.status_tracker.clear_target(tick.target);
+            self.skill_runtime
+                .dot_fx_throttler_mut()
+                .clear_target(dot_fx_obj_target_key(tick.target));
+            return;
+        };
+        let mode = self.skill_runtime.playthrough_mode();
+        if let Some(entity_id) = parse_world_enemy_target_id(&target_name_init)
             && self.world_encounters.is_some()
         {
-            let name = name.clone();
+            let Some((enemy_surface, dir_slagged, enemy_fx_pos)) = self
+                .world_encounters
+                .as_ref()
+                .and_then(|d| d.enemy(entity_id))
+                .filter(|e| e.is_alive())
+                .map(|e| {
+                    let fx_pos = [
+                        e.location[0] as f32,
+                        e.location[1] as f32,
+                        (e.location[2] + 44.0) as f32,
+                    ];
+                    (world_enemy_active_surface(e), e.is_slagged(), fx_pos)
+                })
+            else {
+                self.status_tracker.clear_target(tick.target);
+                self.skill_runtime
+                    .dot_fx_throttler_mut()
+                    .clear_target(entity_id);
+                return;
+            };
+            let is_slagged = self.status_tracker.is_slagged(tick.target) || dir_slagged;
+            let final_dmg = crate::skill_effects::eval_status_dot_tick_damage(
+                tick.damage,
+                tick.element,
+                enemy_surface,
+                is_slagged,
+                mode,
+            );
+            if !(final_dmg.is_finite() && final_dmg > 0.0) {
+                return;
+            }
+            let final_dmg_f32 = (final_dmg as f32)
+                .clamp(0.0, crate::skill_effects::MAX_STATUS_DOT_TICK_DAMAGE as f32);
             let world_elem = weapon_element_to_world_dot(tick.element);
-            if let Some(outcome) = self.damage_world_enemy(
+            if let Some(outcome) = self.damage_world_enemy_inner(
                 entity_id,
-                tick.damage as f32,
+                final_dmg_f32,
                 world_elem,
                 false,
                 0.0,
                 0.0,
                 None,
+                true,
             ) {
+                if outcome.total_damage > 0.0 {
+                    // `damage_world_enemy_inner` already emits the floating DoT damage popup &
+                    // `FloatingDamageNumberFeed` entry; emit throttled VFX & spatial audio here.
+                    self.emit_elemental_dot_tick_fx(
+                        entity_id,
+                        tick.element,
+                        enemy_fx_pos,
+                        outcome.total_damage,
+                        true,
+                        true,
+                        false,
+                    );
+                }
                 if outcome.killed {
                     self.status_tracker.clear_target(tick.target);
+                    self.skill_runtime
+                        .dot_fx_throttler_mut()
+                        .clear_target(entity_id);
                 }
                 self.push_damage_event(ProjectileDamageEvent {
                     step,
                     target: tick.target,
-                    target_name: name,
+                    target_name: target_name_init,
                     kind: ProjectileDamageKind::StatusDot,
                     element: tick.element,
                     damage: f64::from(outcome.total_damage),
@@ -1320,15 +1557,40 @@ impl PlayWorld {
             }
             return;
         }
-        if let Some((name, _, _)) = tick_target_info.as_ref()
-            && self.early_campaign.is_some()
-            && parse_early_campaign_actor_target_id(name).is_some()
+        let surface = self.target_registry.target_surface(tick.target);
+        let is_slagged = self.status_tracker.is_slagged(tick.target);
+        let final_dmg = crate::skill_effects::eval_status_dot_tick_damage(
+            tick.damage,
+            tick.element,
+            surface,
+            is_slagged,
+            mode,
+        );
+        if !(final_dmg.is_finite() && final_dmg > 0.0) {
+            return;
+        }
+        let non_world_key = dot_fx_obj_target_key(tick.target);
+        let target_fx_pos = self
+            .target_registry
+            .targets
+            .iter()
+            .find(|t| t.obj == tick.target && t.alive)
+            .filter(|t| t.location.iter().all(|c| c.is_finite()))
+            .map(|t| {
+                [
+                    t.location[0] as f32,
+                    t.location[1] as f32,
+                    (t.location[2] + 44.0) as f32,
+                ]
+            });
+        if self.early_campaign.is_some()
+            && parse_early_campaign_actor_target_id(&target_name_init).is_some()
         {
-            let name = name.clone();
+            let prev_log_len = self.projectile_damage_log.len();
             self.damage_early_campaign_target(
                 step,
                 tick.target,
-                &name,
+                &target_name_init,
                 ProjectileDamageKind::StatusDot,
                 tick.element,
                 final_dmg,
@@ -1337,16 +1599,35 @@ impl PlayWorld {
                 1.0,
                 None,
             );
+            if self.projectile_damage_log.len() > prev_log_len
+                && let Some(ev) = self.projectile_damage_log.last().cloned()
+            {
+                if ev.damage > 0.0
+                    && let Some(pos) = target_fx_pos
+                {
+                    self.emit_elemental_dot_tick_fx(
+                        non_world_key,
+                        tick.element,
+                        pos,
+                        ev.damage as f32,
+                        true,
+                        true,
+                        false,
+                    );
+                }
+                if ev.killed {
+                    self.skill_runtime
+                        .dot_fx_throttler_mut()
+                        .clear_target(non_world_key);
+                }
+            }
             return;
         }
-        let is_range_target = tick_target_info
-            .as_ref()
-            .is_some_and(|(name, _, _)| self.is_sanctuary_range_target(name));
-        let vm_backed = !is_range_target && self.gameplay.is_some() && self.target_registry.is_from_snapshot(tick.target);
+        let is_range_target = self.is_sanctuary_range_target(&target_name_init);
+        let vm_backed = !is_range_target
+            && self.gameplay.is_some()
+            && self.target_registry.is_from_snapshot(tick.target);
         if vm_backed {
-            if !(final_dmg.is_finite() && final_dmg > 0.0) {
-                return;
-            }
             if let Some((name, hp_before, max_hp)) = self.target_registry.alive_target_info(tick.target) {
                 self.pending_vm_projectile_hits.push(HostProjectileDamage {
                     target_path: name.clone(),
@@ -1356,7 +1637,21 @@ impl PlayWorld {
                 });
                 let hp_after = (hp_before - final_dmg).max(0.0);
                 let predicted_killed = hp_before > 0.0 && hp_after <= 0.0;
+                if let Some(pos) = target_fx_pos {
+                    self.emit_elemental_dot_tick_fx(
+                        non_world_key,
+                        tick.element,
+                        pos,
+                        final_dmg as f32,
+                        true,
+                        true,
+                        true,
+                    );
+                }
                 if predicted_killed {
+                    self.skill_runtime
+                        .dot_fx_throttler_mut()
+                        .clear_target(non_world_key);
                     self.maybe_trigger_sweet_release_heal(&name);
                 }
                 if self.echo {
@@ -1411,8 +1706,22 @@ impl PlayWorld {
                     self.handle_range_kill_event(kill_ev);
                 }
             }
+            if let Some(pos) = target_fx_pos {
+                self.emit_elemental_dot_tick_fx(
+                    non_world_key,
+                    tick.element,
+                    pos,
+                    final_dmg as f32,
+                    true,
+                    true,
+                    true,
+                );
+            }
             if killed {
                 self.status_tracker.clear_target(tick.target);
+                self.skill_runtime
+                    .dot_fx_throttler_mut()
+                    .clear_target(non_world_key);
                 self.mark_snapshot_dead_if_needed(&name);
                 self.maybe_trigger_sweet_release_heal(&name);
                 self.maybe_trigger_host_second_wind();
@@ -1812,6 +2121,30 @@ impl PlayWorld {
         status_duration: f32,
         hit_pos: Option<[f64; 3]>,
     ) -> Option<crate::ai::WorldEnemyDamageOutcome> {
+        self.damage_world_enemy_inner(
+            entity_id,
+            raw_damage,
+            element,
+            is_crit,
+            status_dps,
+            status_duration,
+            hit_pos,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn damage_world_enemy_inner(
+        &mut self,
+        entity_id: u64,
+        raw_damage: f32,
+        element: Option<crate::ai::ElementalDotKind>,
+        is_crit: bool,
+        status_dps: f32,
+        status_duration: f32,
+        hit_pos: Option<[f64; 3]>,
+        pre_multiplied_dot: bool,
+    ) -> Option<crate::ai::WorldEnemyDamageOutcome> {
         if !raw_damage.is_finite() || raw_damage <= 0.0 {
             return None;
         }
@@ -1822,7 +2155,17 @@ impl PlayWorld {
             .is_some_and(|ec| ec.is_boss_fire_immune(crate::early_campaign::BOSS_ID_CAPTAIN_FLYNT));
         let (archetype, is_boss, enemy_loc, boss_sync, outcome, pending_sfx) = {
             let director = self.world_encounters.as_mut()?;
-            let (archetype, is_boss, enemy_loc, enemy_level, boss_id, member_id, ai_flynt_cloak_immune) = {
+            let (
+                archetype,
+                is_boss,
+                enemy_loc,
+                enemy_level,
+                boss_id,
+                member_id,
+                ai_flynt_cloak_immune,
+                enemy_has_shield,
+                enemy_is_slagged,
+            ) = {
                 let e = director.enemy(entity_id)?;
                 if !e.is_alive() {
                     return None;
@@ -1843,6 +2186,8 @@ impl PlayWorld {
                     e.boss_id.clone(),
                     member_id,
                     ai_cloak,
+                    e.shield.is_finite() && e.shield > 0.0,
+                    e.is_slagged(),
                 )
             };
             let is_flynt = archetype == crate::ai::WorldEnemyKind::BossCaptainFlynt
@@ -1862,7 +2207,12 @@ impl PlayWorld {
                     loot: None,
                 });
             }
-            let level_mult = level_difference_damage_multiplier(player_level, enemy_level, true);
+            let level_mult_raw = level_difference_damage_multiplier(player_level, enemy_level, true);
+            let level_mult = if level_mult_raw.is_finite() && level_mult_raw > 0.0 {
+                level_mult_raw
+            } else {
+                1.0
+            };
             let crit_flynt_mult = if is_flynt
                 && flynt_fire_immune
                 && is_crit
@@ -1873,10 +2223,41 @@ impl PlayWorld {
                 1.0
             };
             let scaled_damage = raw_damage * level_mult * crit_flynt_mult;
-            let outcome = director.apply_damage(entity_id, scaled_damage, element)?;
+            if !scaled_damage.is_finite() || scaled_damage <= 0.0 {
+                return None;
+            }
+            // When `apply_status_tick` has already applied `slag_mult * surf_mult` (`pre_multiplied_dot`),
+            // divide out `director.apply_damage`'s internal slag & active-layer surface multipliers so
+            // they are applied exactly once while preserving Flynt fire-resistance, Technical windows,
+            // and two-stage shield-to-health overflow.
+            let director_damage = if pre_multiplied_dot {
+                let dir_slag = if enemy_is_slagged
+                    && element != Some(crate::ai::ElementalDotKind::Slag)
+                {
+                    crate::ai::SLAG_DAMAGE_MULTIPLIER
+                } else {
+                    1.0
+                };
+                let dir_layer_mult = if enemy_has_shield {
+                    element.map_or(1.0, crate::ai::ElementalDotKind::vs_shield_multiplier)
+                } else if archetype.is_armored() {
+                    element.map_or(1.0, crate::ai::ElementalDotKind::vs_armor_multiplier)
+                } else {
+                    element.map_or(1.0, crate::ai::ElementalDotKind::vs_flesh_multiplier)
+                };
+                let denom = dir_slag * dir_layer_mult;
+                if denom.is_finite() && denom > 1e-6 {
+                    scaled_damage / denom
+                } else {
+                    scaled_damage
+                }
+            } else {
+                scaled_damage
+            };
+            let outcome = director.apply_damage(entity_id, director_damage, element)?;
             if outcome.killed {
                 let _ = director.trigger_death_collapse(entity_id);
-            } else {
+            } else if !pre_multiplied_dot {
                 // Trigger hit-flinch / stagger and knockback impulse away from the player on crits or heavy hits.
                 let max_hp = director.enemy(entity_id).map_or(100.0, |e| e.max_hp.max(1.0));
                 if is_crit || outcome.total_damage >= max_hp * 0.12 {
@@ -1955,59 +2336,63 @@ impl PlayWorld {
             let popup_pos = hit_pos
                 .filter(|p| p.iter().all(|c| c.is_finite()))
                 .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32 + 32.0])
-                .unwrap_or([
-                    enemy_loc[0] as f32,
-                    enemy_loc[1] as f32,
-                    enemy_loc[2] as f32 + 48.0,
-                ]);
-            let popup_rgba = if is_crit {
-                [255, 214, 72, 255]
-            } else {
-                match element {
-                    Some(crate::ai::ElementalDotKind::Fire) => [255, 118, 38, 255],
-                    Some(crate::ai::ElementalDotKind::Shock) => [72, 198, 255, 255],
-                    Some(crate::ai::ElementalDotKind::Corrosive) => [118, 245, 68, 255],
-                    Some(crate::ai::ElementalDotKind::Slag) => [198, 76, 255, 255],
-                    None => [255, 245, 224, 255],
+                .or_else(|| {
+                    enemy_loc.iter().all(|c| c.is_finite()).then_some([
+                        enemy_loc[0] as f32,
+                        enemy_loc[1] as f32,
+                        enemy_loc[2] as f32 + 48.0,
+                    ])
+                });
+            if let Some(popup_pos) = popup_pos {
+                let popup_rgba = if is_crit {
+                    [255, 214, 72, 255]
+                } else {
+                    match element {
+                        Some(crate::ai::ElementalDotKind::Fire) => [255, 118, 38, 255],
+                        Some(crate::ai::ElementalDotKind::Shock) => [72, 198, 255, 255],
+                        Some(crate::ai::ElementalDotKind::Corrosive) => [118, 245, 68, 255],
+                        Some(crate::ai::ElementalDotKind::Slag) => [198, 76, 255, 255],
+                        None => [255, 245, 224, 255],
+                    }
+                };
+                let popup = FloatingDamageView::new(
+                    popup_pos,
+                    outcome.total_damage.round().max(1.0),
+                    popup_rgba,
+                    is_crit,
+                    pre_multiplied_dot,
+                    0.0,
+                );
+                if self.early_campaign_floating_damage.len() >= 24 {
+                    self.early_campaign_floating_damage.remove(0);
                 }
-            };
-            let popup = FloatingDamageView::new(
-                popup_pos,
-                outcome.total_damage.round().max(1.0),
-                popup_rgba,
-                is_crit,
-                false,
-                0.0,
-            );
-            if self.early_campaign_floating_damage.len() >= 24 {
-                self.early_campaign_floating_damage.remove(0);
+                self.early_campaign_floating_damage.push(popup);
+                let hud_elem = match element {
+                    Some(crate::ai::ElementalDotKind::Fire) => {
+                        crate::hud_movie::DamageNumberElement::Incendiary
+                    }
+                    Some(crate::ai::ElementalDotKind::Shock) => {
+                        crate::hud_movie::DamageNumberElement::Shock
+                    }
+                    Some(crate::ai::ElementalDotKind::Corrosive) => {
+                        crate::hud_movie::DamageNumberElement::Corrosive
+                    }
+                    Some(crate::ai::ElementalDotKind::Slag) => {
+                        crate::hud_movie::DamageNumberElement::Slag
+                    }
+                    None => crate::hud_movie::DamageNumberElement::Normal,
+                };
+                self.push_hud_floating_damage(
+                    [
+                        f64::from(popup_pos[0]),
+                        f64::from(popup_pos[1]),
+                        f64::from(popup_pos[2]),
+                    ],
+                    outcome.total_damage,
+                    is_crit,
+                    hud_elem,
+                );
             }
-            self.early_campaign_floating_damage.push(popup);
-            let hud_elem = match element {
-                Some(crate::ai::ElementalDotKind::Fire) => {
-                    crate::hud_movie::DamageNumberElement::Incendiary
-                }
-                Some(crate::ai::ElementalDotKind::Shock) => {
-                    crate::hud_movie::DamageNumberElement::Shock
-                }
-                Some(crate::ai::ElementalDotKind::Corrosive) => {
-                    crate::hud_movie::DamageNumberElement::Corrosive
-                }
-                Some(crate::ai::ElementalDotKind::Slag) => {
-                    crate::hud_movie::DamageNumberElement::Slag
-                }
-                None => crate::hud_movie::DamageNumberElement::Normal,
-            };
-            self.push_hud_floating_damage(
-                [
-                    f64::from(popup_pos[0]),
-                    f64::from(popup_pos[1]),
-                    f64::from(popup_pos[2]),
-                ],
-                outcome.total_damage,
-                is_crit,
-                hud_elem,
-            );
             if is_crit {
                 self.record_first_hour_challenge(
                     crate::challenges_movie::FirstHourChallengeKind::CriticalHits,
@@ -2034,6 +2419,7 @@ impl PlayWorld {
                 entry.max_hp = f64::from(e.max_hp.max(1.0));
                 entry.alive = e.is_alive();
                 entry.present = e.is_alive();
+                entry.surface = world_enemy_active_surface(e);
             } else {
                 entry.hp = 0.0;
                 entry.alive = false;
@@ -2044,18 +2430,20 @@ impl PlayWorld {
             let mut stats = self.stats.borrow_mut();
             stats.combat_hits = stats.combat_hits.saturating_add(1);
         }
-        if is_crit {
-            self.push_audio_cue(PlayAudioCue::CritHit);
-        } else {
-            self.push_audio_cue(PlayAudioCue::EnemyHit);
+        if !pre_multiplied_dot {
+            if is_crit {
+                self.push_audio_cue(PlayAudioCue::CritHit);
+            } else {
+                self.push_audio_cue(PlayAudioCue::EnemyHit);
+            }
+            let elem_rgb = element.map(|el| match el {
+                crate::ai::ElementalDotKind::Fire => [1.0, 0.42, 0.12],
+                crate::ai::ElementalDotKind::Shock => [0.24, 0.72, 1.0],
+                crate::ai::ElementalDotKind::Corrosive => [0.44, 0.96, 0.24],
+                crate::ai::ElementalDotKind::Slag => [0.74, 0.26, 0.98],
+            });
+            self.trigger_hitmarker(is_crit, outcome.killed, elem_rgb);
         }
-        let elem_rgb = element.map(|el| match el {
-            crate::ai::ElementalDotKind::Fire => [1.0, 0.42, 0.12],
-            crate::ai::ElementalDotKind::Shock => [0.24, 0.72, 1.0],
-            crate::ai::ElementalDotKind::Corrosive => [0.44, 0.96, 0.24],
-            crate::ai::ElementalDotKind::Slag => [0.74, 0.26, 0.98],
-        });
-        self.trigger_hitmarker(is_crit, outcome.killed, elem_rgb);
 
         if outcome.killed {
             self.handle_world_enemy_kill(entity_id, archetype, enemy_loc, outcome.loot.clone());
@@ -2074,6 +2462,18 @@ impl PlayWorld {
         loot: Option<crate::ai::EnemyLootExplosion>,
     ) {
         let target_name = world_enemy_target_name(entity_id);
+        if let Some(obj) = self
+            .target_registry
+            .targets
+            .iter()
+            .find(|t| t.name == target_name)
+            .map(|t| t.obj)
+        {
+            self.status_tracker.clear_target(obj);
+        }
+        self.skill_runtime
+            .dot_fx_throttler_mut()
+            .clear_target(entity_id);
         {
             let mut stats = self.stats.borrow_mut();
             stats.combat_kills = stats.combat_kills.saturating_add(1);
@@ -2433,28 +2833,37 @@ impl PlayWorld {
             self.pending_world_sfx_events.extend(report.world_sfx_events);
         }
 
-        // Emit elemental DoT tick floating damage numbers & subtle tick aura bursts for live world enemies.
-        for (_entity_id, dot_pos, dot_kind, dot_dmg) in report.dot_ticks {
-            if dot_dmg > 0.0 && dot_pos.iter().all(|c| c.is_finite()) {
-                let rgba = match dot_kind {
-                    crate::ai::ElementalDotKind::Fire => [255, 118, 38, 255],
-                    crate::ai::ElementalDotKind::Shock => [72, 198, 255, 255],
-                    crate::ai::ElementalDotKind::Corrosive => [118, 245, 68, 255],
-                    crate::ai::ElementalDotKind::Slag => [198, 76, 255, 255],
-                };
-                let popup = FloatingDamageView::new(
-                    dot_pos,
-                    dot_dmg.round().max(1.0),
-                    rgba,
-                    false,
-                    true,
-                    0.0,
-                );
-                if self.early_campaign_floating_damage.len() >= 24 {
-                    self.early_campaign_floating_damage.remove(0);
-                }
-                self.early_campaign_floating_damage.push(popup);
+        // Emit throttled elemental DoT tick VFX bursts, spatial crackle/sizzle audio cues, and
+        // accumulated floating elemental damage numbers for live world enemies (`UNVERIFIED` host
+        // throttle intervals in `skill_effects::ElementalDotFxThrottler`).
+        for (entity_id, dot_pos, dot_kind, dot_dmg) in report.dot_ticks {
+            if !dot_dmg.is_finite() || dot_dmg <= 0.0 || !dot_pos.iter().all(|c| c.is_finite()) {
+                continue;
             }
+            let alive_or_killed_this_tick = self
+                .world_encounters
+                .as_ref()
+                .and_then(|d| d.enemy(entity_id))
+                .is_some_and(crate::ai::WorldEnemyInstance::is_alive)
+                || report
+                    .dot_killed
+                    .iter()
+                    .any(|(killed_id, _, _, _)| *killed_id == entity_id);
+            if !alive_or_killed_this_tick {
+                self.skill_runtime
+                    .dot_fx_throttler_mut()
+                    .clear_target(entity_id);
+                continue;
+            }
+            self.emit_elemental_dot_tick_fx(
+                entity_id,
+                world_dot_to_damage_element(dot_kind),
+                dot_pos,
+                dot_dmg,
+                true,
+                false,
+                true,
+            );
         }
 
         // Process any DoT-triggered kills emitted during `director.step(...)` through the unified
@@ -2937,11 +3346,7 @@ impl PlayWorld {
             }
             let name = world_enemy_target_name(entity_id);
             seen_names.push(name.clone());
-            let surface = if enemy.archetype.is_armored() {
-                TargetSurface::Armor
-            } else {
-                TargetSurface::Flesh
-            };
+            let surface = world_enemy_active_surface(enemy);
             let enemy_shape = if enemy
                 .blueprint
                 .as_ref()
