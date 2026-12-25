@@ -6245,7 +6245,6 @@ impl SoundVolumeManager {
                 } else if engine.store().is_some() {
                     if !engine.store_has_playable_event(event, &[SWITCH_FIRST_PERSON]) {
                         self.failed_events.insert(event.to_string());
-                        self.volume_envelopes.remove(&idx);
                     }
                 } else {
                     // Headless archive-less test mode: track logical crossfade gain cleanly.

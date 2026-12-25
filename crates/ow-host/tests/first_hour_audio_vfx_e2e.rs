@@ -366,6 +366,46 @@ fn missing_event_interior_volume_cleans_up_volume_envelopes() {
     assert_eq!(svm.volume_envelope_count(), 0);
     assert_eq!(svm.active_reverb_effect(), Some("AkEffect_Interior_MD_Room"));
 
+    // Regression check: a missing WillowReplicatedAmbientSound at index 0 MUST NOT wipe the
+    // envelope of an unrelated valid interior WwiseSoundVolume at index 0.
+    let valid_int_vol = synth_zone(
+        "WwiseSoundVolume_Valid",
+        [0.0, 0.0, 0.0],
+        1_000.0,
+        Some("Ak_Play_Existing_Event"),
+        Some("AkEffect_Interior_MD_Room"),
+        false,
+        Vec::new(),
+        Vec::new(),
+    );
+    let missing_rep = ow_assets::sound_volumes::ReplicatedAmbientSoundPlacement {
+        level: "Synth_Audio".into(),
+        actor_path: "TheWorld.PersistentLevel.WillowReplicatedAmbientSound_Missing".into(),
+        name: "WillowReplicatedAmbientSound_Missing".into(),
+        location: [0.0, 0.0, 0.0],
+        play_event: Some("Ak_Play_Missing_Rep_Event".into()),
+        play_event_path: None,
+        stop_event: None,
+        enabled: true,
+        max_attenuation_radius: Some(50_000.0),
+        min_duration_sec: None,
+        max_duration_sec: None,
+    };
+    let mut svm_rep = SoundVolumeManager::new();
+    svm_rep.set_soundscape(MapSoundscapeExtraction {
+        replicated_ambient_sounds: vec![missing_rep],
+        sound_volumes: vec![valid_int_vol],
+    });
+    for _ in 0..25 {
+        svm_rep.update(&inside, 0.0, &mut engine, 0.1);
+    }
+    assert!(svm_rep.is_event_blacklisted("Ak_Play_Missing_Rep_Event"));
+    assert_eq!(svm_rep.volume_envelope_count(), 1);
+    assert!(
+        svm_rep.active_volume_gain("Ak_Play_Existing_Event").is_some_and(|g| g > 0.30),
+        "missing replicated ambient at idx 0 must not wipe interior volume envelope at idx 0"
+    );
+
     let _ = std::fs::remove_dir_all(&root);
 }
 
