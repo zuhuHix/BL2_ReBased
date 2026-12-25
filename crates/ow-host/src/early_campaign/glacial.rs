@@ -3429,15 +3429,22 @@ pub(super) fn init_chapter1_glacial(
         }
     }
     let gate_flipped = save.has_story_flag(FLAG_GLACIAL_GATE_UNLOCKED);
+    let eye_picked_up = save.has_story_flag(FLAG_CLAPTRAP_EYE_PICKED_UP);
     let eye_collected = save.has_story_flag(FLAG_CLAPTRAP_EYE_RETURNED)
         || save.has_story_flag(FLAG_GLACIAL_EXIT_UNLOCKED)
         || save.mission_status(MISSION_BLINDSIDED) == MissionSaveStatus::Completed;
     let kd_defeated = save.is_boss_defeated(BOSS_ID_KNUCKLE_DRAGGER)
         || save.has_story_flag(FLAG_KNUCKLE_DRAGGER_DEFEATED)
-        || save.has_story_flag(FLAG_CLAPTRAP_EYE_PICKED_UP)
+        || eye_picked_up
         || eye_collected;
     if kd_defeated {
         save.record_boss_defeated(BOSS_ID_KNUCKLE_DRAGGER);
+    }
+    if eye_picked_up && !eye_collected {
+        if save.mission_status(MISSION_BLINDSIDED) == MissionSaveStatus::NotStarted {
+            save.start_mission(MISSION_BLINDSIDED, true);
+        }
+        save.mark_mission_ready_to_turn_in(MISSION_BLINDSIDED);
     }
     if eye_collected {
         save.mark_story_flag(FLAG_CLAPTRAP_EYE_PICKED_UP);
@@ -3524,7 +3531,7 @@ pub(super) fn init_chapter1_glacial(
             Some("claptrap_eye".to_string()),
         )
         .with_prompt("[E] Pick Up Claptrap's Eye");
-        if eye_collected {
+        if eye_collected || eye_picked_up {
             eye.state = StoryInteractableState::Collected;
         }
         interactables.push(eye);
@@ -3919,19 +3926,22 @@ impl EarlyCampaignController {
             self.set_interactable_pos(INTERACTABLE_CLAPTRAP_EYE, [pos[0], pos[1], pos[2] + 25.0]);
         }
 
-        let _ = sanitized.bullymong_dens_slice();
-
         let followed = self.has_completed_objective(MISSION_MY_FIRST_GUN, "follow_claptrap");
         let got_gun = self.save.has_story_flag(FLAG_GOT_FIRST_GUN)
             || self.save.has_story_flag(FLAG_FIRST_GUN_LOOTED);
+        let eye_picked_up = self.save.has_story_flag(FLAG_CLAPTRAP_EYE_PICKED_UP);
         let eye_returned = self.save.has_story_flag(FLAG_CLAPTRAP_EYE_RETURNED)
             || self.save.has_story_flag(FLAG_GLACIAL_EXIT_UNLOCKED)
             || self.save.mission_status(MISSION_BLINDSIDED) == MissionSaveStatus::Completed;
         if eye_returned
-            && let Some(portal_pos) = self.portal_position_for_destination("SouthernShelf_P")
+            && let Some(target) = self.resolve_glacial_barge_boarding_pos(None)
         {
-            let target = anchor_yaw(portal_pos, self.spawn_yaw_rad, [-120.0, -70.0, 0.0]);
             self.set_actor_feet("claptrap", target);
+        } else if eye_picked_up
+            && let Some(wait_pos) = self.resolve_glacial_barge_wait_pos(&DoorsState::empty(), None)
+        {
+            self.glacial_escort_stage = GlacialEscortStage::Completed;
+            self.set_actor_feet("claptrap", wait_pos);
         } else if followed || got_gun {
             self.glacial_escort_stage = GlacialEscortStage::Completed;
             let stage_pos = self.resolve_glacial_shelter_stage_pos();
@@ -5324,7 +5334,8 @@ impl EarlyCampaignController {
             if !self.glacial_front_door_action_stepped {
                 let blocked_at_wait_threshold = self.actors[ct_idx]
                     .move_waypoints_uu
-                    .front()
+                    .back()
+                    .or_else(|| self.actors[ct_idx].move_waypoints_uu.front())
                     .is_some_and(|&wp| {
                         xy_dist_sq(wp, gate.claptrap_wait_node_uu)
                             .is_some_and(|d2| d2 <= 25.0 * 25.0)
@@ -5771,12 +5782,15 @@ impl EarlyCampaignController {
         };
         let doggy_door_pos = doors
             .door_by_tag(DOOR_TAG_GLACIAL_DOGGY_DOOR)
+            .filter(|d| d.is_locked() || !d.phase.is_open_or_opening())
             .map(door_rest_center);
         let courtyard_door_pos = doors
             .door_by_tag(DOOR_TAG_GLACIAL_COURTYARD_GATE)
+            .filter(|d| d.is_locked() || !d.phase.is_open_or_opening())
             .map(door_rest_center);
         let back_exit_pos = doors
             .door_by_tag(DOOR_TAG_GLACIAL_BACK_EXIT)
+            .filter(|d| d.is_locked() || !d.phase.is_open_or_opening())
             .map(door_rest_center);
         let crevasse_dir_target = back_exit_pos
             .or(self.cooked_ch1_anchors.knuckle_dragger)
@@ -6066,6 +6080,18 @@ impl EarlyCampaignController {
                 }
             }
             BlindExitStage::WaitingCrevasseContainerOpen => {
+                if let Some(gp) = doors
+                    .door_by_tag(DOOR_TAG_GLACIAL_CREVASSE_CONTAINER)
+                    .map(door_rest_center)
+                {
+                    let ty = yaw_toward_f32(ct_pos, gp, self.actors[ct_idx].yaw_rad);
+                    self.actors[ct_idx].yaw_rad = slew_yaw_rad(
+                        self.actors[ct_idx].yaw_rad,
+                        ty,
+                        CLAPTRAP_TURN_RATE_RAD_PER_SEC,
+                        dt.max(1.0 / 60.0),
+                    );
+                }
                 self.unlock_and_open_blind_exit_door(doors, DOOR_TAG_GLACIAL_CREVASSE_CONTAINER);
                 if door_clear(doors, DOOR_TAG_GLACIAL_CREVASSE_CONTAINER) {
                     self.finish_blind_exit_to_barge(doors);
@@ -6200,12 +6226,51 @@ impl EarlyCampaignController {
         }
     }
 
+    /// Computes Claptrap's Beat 12 barge-boarding stand-point beside the `GlacialToWaterfront`
+    /// (`SouthernShelf_P`) exit anchor, oriented from the actual barge entry axis (`windshear_exit_gate`
+    /// -> `portal_pos`, or `knuckle_dragger` -> `portal_pos`) rather than `spawn_yaw_rad` so Claptrap
+    /// always boards onto the barge deck cleanly without blocking the `[E]` travel trigger
+    /// (**UNVERIFIED** host offset).
+    pub(super) fn resolve_glacial_barge_boarding_pos(
+        &self,
+        doors: Option<&DoorsState>,
+    ) -> Option<[f32; 3]> {
+        let portal_pos = self.portal_position_for_destination("SouthernShelf_P")?;
+        if !is_finite_vec3(portal_pos) {
+            return None;
+        }
+        let approach_ref = doors
+            .and_then(|d| d.door_by_tag("windshear_exit_gate"))
+            .map(door_rest_center)
+            .filter(|p| is_finite_vec3(*p))
+            .or_else(|| self.cooked_ch1_anchors.knuckle_dragger.filter(|p| is_finite_vec3(*p)));
+        if let Some(ref_pos) = approach_ref {
+            let dx = f64::from(portal_pos[0]) - f64::from(ref_pos[0]);
+            let dy = f64::from(portal_pos[1]) - f64::from(ref_pos[1]);
+            let len = sqrt_f64(dx * dx + dy * dy);
+            if len.is_finite() && len > 1.0 {
+                let ux = dx / len;
+                let uy = dy / len;
+                let rx = -uy;
+                let ry = ux;
+                return Some([
+                    (f64::from(portal_pos[0]) - ux * 70.0 + rx * 75.0) as f32,
+                    (f64::from(portal_pos[1]) - uy * 70.0 + ry * 75.0) as f32,
+                    portal_pos[2],
+                ]);
+            }
+        }
+        Some(anchor_yaw(portal_pos, self.spawn_yaw_rad, [-120.0, -70.0, 0.0]))
+    }
+
     pub(super) fn complete_barge_gate_unlock(&mut self, doors: &mut DoorsState) {
         self.barge_gate_hack_state = BargeGateHackState::Opened;
         self.save.mark_story_flag(FLAG_GLACIAL_EXIT_UNLOCKED);
         self.unlock_and_open_blind_exit_door(doors, DOOR_TAG_GLACIAL_CREVASSE_CONTAINER);
         doors.unlock_by_tag("windshear_exit_gate");
         let _ = doors.set_open_by_tag("windshear_exit_gate", true);
+        self.pending_kismet_signals
+            .push(StoryKismetSignal::RemoteEvent("windshear_exit_gate_open".to_string()));
         if let Some(gate_pos) = doors.door_by_tag("windshear_exit_gate").map(door_rest_center) {
             self.pending_world_sfx.push(StoryWorldSfxEvent {
                 event_name: METAL_GATE_OPEN_SFX,
@@ -6214,8 +6279,7 @@ impl EarlyCampaignController {
                 max_distance_uu: 3_000.0,
             });
         }
-        if let Some(portal_pos) = self.portal_position_for_destination("SouthernShelf_P") {
-            let dest = anchor_yaw(portal_pos, self.spawn_yaw_rad, [-120.0, -70.0, 0.0]);
+        if let Some(dest) = self.resolve_glacial_barge_boarding_pos(Some(doors)) {
             self.route_claptrap_to(dest);
             if let Some(ct) = self.actors.iter_mut().find(|a| a.id == "claptrap") {
                 ct.talk_timer_sec = NPC_TALK_ANIM_SEC;

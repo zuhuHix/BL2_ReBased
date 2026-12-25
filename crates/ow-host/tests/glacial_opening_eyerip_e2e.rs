@@ -26,18 +26,23 @@ use ow_host::anim::tree::{ClipLibrary, TreeDef};
 use ow_host::audio::{
     DIALOG_RECENT_REPLAY_COOLDOWN_SEC, DialogEnqueueOutcome, DialogLineRequest, DialogQueueState,
 };
-use ow_host::doors::DoorsState;
+use ow_host::doors::{Door, DoorLockState, DoorsState, StoryInteractableState};
 use ow_host::down::{DownConfig, DownConstraints, DownPhase};
 use ow_host::early_campaign::{
     BOSS_ID_KNUCKLE_DRAGGER, CLAPTRAP_ESCORT_MAX_SEGMENT_UU, CLAPTRAP_INDOOR_FLOOR_PROBE_UP_UU,
-    CLAPTRAP_OUTDOOR_FLOOR_PROBE_UP_UU, Chapter1RendezvousRole, CookedChapter1Anchors,
-    CookedEyeRipMatinee, CookedMatineeActorGroup, CookedMatineeCameraGroup, CookedRendezvousGate,
-    CookedTriggerShape, EYE_RIP_CLAPTRAP_FINAL_POS_UU, EarlyCampaignController,
-    INTERACTABLE_CLAPTRAP_EYE, OPENING_ACT1_DURATION_SEC, OPENING_ACT2_DURATION_SEC,
+    CLAPTRAP_OUTDOOR_FLOOR_PROBE_UP_UU, Chapter1RendezvousRole, CookedAiMoveNode,
+    CookedChapter1Anchors, CookedEyeRipMatinee, CookedMatineeActorGroup, CookedMatineeCameraGroup,
+    CookedRendezvousGate, CookedTriggerShape, DOOR_TAG_GLACIAL_BACK_EXIT,
+    DOOR_TAG_GLACIAL_COURTYARD_GATE, DOOR_TAG_GLACIAL_CREVASSE_CONTAINER,
+    DOOR_TAG_GLACIAL_DOGGY_DOOR, DOOR_TAG_GLACIAL_FRONT_DOOR, EYE_RIP_CLAPTRAP_FINAL_POS_UU,
+    EarlyCampaignController, EarlyCampaignInteractKind, FLAG_CLAPTRAP_EYE_PICKED_UP,
+    FLAG_EYE_RIP_COMPLETED, FLAG_GLACIAL_EXIT_UNLOCKED, FLAG_GLACIAL_GATE_UNLOCKED,
+    FLAG_GOT_FIRST_GUN, INTERACTABLE_CLAPTRAP_EYE, MAX_CHAPTER1_MOVE_NODES, MISSION_BLINDSIDED,
+    MISSION_MY_FIRST_GUN, OPENING_ACT1_DURATION_SEC, OPENING_ACT2_DURATION_SEC,
     OPENING_ACT2_ECHO_HANDOVER_SEC, VO_EP1_EYE_RECOVERED, VO_EP1_INTRO_DIG, VO_EP1_WAIT_BECKON,
     steer_escort_step_with_obstacle_avoidance, subdivide_escort_waypoints,
 };
-use ow_host::fast_travel_station::LevelTravelPortalSet;
+use ow_host::fast_travel_station::{LevelTravelPortal, LevelTravelPortalSet};
 use ow_host::hud_movie::{
     Bl2HudState, HUD_BOOTUP_HEALTH_SWF_RATE_SCALE, HudBootupHudState, HudBootupModule,
 };
@@ -1638,4 +1643,517 @@ fn bug5_dialog_queue_rejects_duplicate_in_flight_queued_and_recent_replay_events
         q.enqueue(make_vo(9, Some(VO_EP1_INTRO_DIG), None, 90), None),
         DialogEnqueueOutcome::StartedImmediately
     );
+}
+
+// ================================================================================================
+// Wave 2B Chapter 1 (`Glacial_P`) Polish Regressions:
+// Beat 12 `GlacialToWaterfront` Exit Alignment, Smooth Beats 1-12 Pacing, & Save/Reload Resilience
+// ================================================================================================
+
+fn make_synth_sliding_door(
+    export: i32,
+    path: &str,
+    mesh: &str,
+    pos: [f32; 3],
+) -> Door {
+    let mut door = Door::synthetic_sliding(
+        ow_assets::scene::ExportKey { level: 0, export },
+        path,
+        pos,
+        [0.0, 180.0, 0.0],
+        0.5,
+        DoorLockState::Unlocked,
+        None,
+        None,
+    );
+    door.mesh = mesh.to_string();
+    door
+}
+
+fn step_synth_doors(doors: &mut DoorsState, dt: f32, player_pos: [f32; 3]) {
+    let shape = ow_assets::movement::collide::Shape::Cylinder {
+        radius: 34.0,
+        half_height: 78.0,
+    };
+    let _ = doors.step(
+        dt,
+        [
+            f64::from(player_pos[0]),
+            f64::from(player_pos[1]),
+            f64::from(player_pos[2]) + 78.0,
+        ],
+        &shape,
+    );
+}
+
+#[test]
+fn w2b_beat12_glacial_to_waterfront_exit_anchor_alignment_and_barge_boarding() {
+    // Deliberately use a non-zero spawn yaw (`-2.60 rad`, pointing SW) while placing the barge
+    // gate + `GlacialToWaterfront` exit portal oriented ENE (`+26.5 deg`) so we verify Claptrap's
+    // Beat 12 barge-boarding stand-point aligns with the actual gate -> portal axis (NEVER rotated
+    // arbitrarily by `spawn_yaw_rad`).
+    let spawn_origin = [4_000.0f32, 3_000.0, 500.0];
+    let spawn_yaw_rad = -2.60f32;
+    let kd_pos = [1_200.0f32, -400.0, 300.0];
+    let barge_gate_pos = [1_600.0f32, -200.0, 300.0];
+    let portal_pos = [1_900.0f32, -50.0, 300.0];
+
+    let portals = LevelTravelPortalSet::new(vec![LevelTravelPortal::new(
+        "GlacialToWaterfront",
+        "Travel to Southern Shelf",
+        "Glacial_P",
+        "SouthernShelf_P",
+        "SouthernShelfFromGlacial",
+        portal_pos,
+        240.0,
+        true,
+        Some(FLAG_GLACIAL_EXIT_UNLOCKED.to_string()),
+    )]);
+
+    let mut anchors = CookedChapter1Anchors::default();
+    anchors.knuckle_dragger = Some(kd_pos);
+    let mut move_nodes = [CookedAiMoveNode::default(); MAX_CHAPTER1_MOVE_NODES];
+    move_nodes[0] = CookedAiMoveNode {
+        location_uu: kd_pos,
+        is_ai_move_node: true,
+        ..Default::default()
+    };
+    move_nodes[1] = CookedAiMoveNode {
+        location_uu: [1_400.0, -300.0, 300.0],
+        is_ai_move_node: true,
+        ..Default::default()
+    };
+    anchors.move_nodes = move_nodes;
+    anchors.move_node_count = 2;
+
+    let mut save = CampaignSaveState::new_game_opening();
+    save.mark_story_flag(ow_save::campaign::FLAG_HUD_BOOTED);
+    save.mark_story_flag(FLAG_EYE_RIP_COMPLETED);
+    save.mark_story_flag(FLAG_GOT_FIRST_GUN);
+    save.mark_story_flag(FLAG_GLACIAL_GATE_UNLOCKED);
+
+    let mut doors = DoorsState::from_doors(vec![make_synth_sliding_door(
+        901,
+        "Glacial_P.PersistentLevel.BargeExitDoor_0",
+        "Prop_Ship.Meshes.DropshipDoorFront",
+        barge_gate_pos,
+    )]);
+
+    let mut ctrl = EarlyCampaignController::for_map_with_yaw(
+        "Glacial_P",
+        spawn_origin,
+        spawn_yaw_rad,
+        save,
+        portals,
+    )
+    .with_cooked_chapter1_anchors(anchors);
+    let _ = ctrl.step(0.05, kd_pos, 0.0, &mut doors);
+    assert!(
+        doors
+            .door_by_tag("windshear_exit_gate")
+            .expect("barge gate bound")
+            .is_locked()
+    );
+
+    // Beat 10: Defeat Knuckle Dragger and pick up Claptrap's Eye.
+    let _ = ctrl.apply_weapon_damage_at(kd_pos, 150.0, 9_999.0, &mut doors);
+    let eye_pos = ctrl
+        .interactables()
+        .get_by_id(INTERACTABLE_CLAPTRAP_EYE)
+        .expect("eye spawned")
+        .position_uu;
+    let _ = ctrl
+        .interact(eye_pos, [1.0, 0.0, 0.0], &mut doors)
+        .expect("collect eye");
+
+    // Let Claptrap walk organically to the barge wait node outside `windshear_exit_gate`
+    // (keep the player 400 uu behind him so `waiting_for_eye_return` does not pause his walk).
+    for _ in 0..220 {
+        let ct_now = ctrl.actor_position("claptrap").unwrap();
+        let follow_pos = [ct_now[0] - 400.0, ct_now[1], ct_now[2]];
+        let _ = ctrl.step(0.1, follow_pos, 0.0, &mut doors);
+        step_synth_doors(&mut doors, 0.1, follow_pos);
+    }
+    let ct_wait = ctrl.actor_position("claptrap").unwrap();
+
+    // Beat 11 -> 12: Return eye -> 5.5 s barge gate hack -> gate opens -> Claptrap boards barge!
+    let ret = ctrl
+        .interact([ct_wait[0] - 40.0, ct_wait[1], ct_wait[2]], [1.0, 0.0, 0.0], &mut doors)
+        .expect("return eye");
+    assert_eq!(ret.kind, EarlyCampaignInteractKind::TalkedToNpc);
+    assert!(
+        doors.door_by_tag("windshear_exit_gate").unwrap().is_locked(),
+        "barge gate stays locked during 5.5 s hacking sequence"
+    );
+
+    for _ in 0..120 {
+        let ct_now = ctrl.actor_position("claptrap").unwrap();
+        let _ = ctrl.step(0.1, ct_now, 0.0, &mut doors);
+        step_synth_doors(&mut doors, 0.1, ct_now);
+    }
+
+    assert!(ctrl.save_state().has_story_flag(FLAG_GLACIAL_EXIT_UNLOCKED));
+    let gate = doors.door_by_tag("windshear_exit_gate").unwrap();
+    assert!(!gate.is_locked() && gate.phase.is_open_or_opening());
+
+    // Claptrap must board cleanly onto the barge deck beside `GlacialToWaterfront` (within ~115 uu
+    // of `portal_pos`, on the barge side of `barge_gate_pos`, and not blocking `[E]` center).
+    let ct_boarded = ctrl.actor_position("claptrap").unwrap();
+    let dx = f64::from(ct_boarded[0] - portal_pos[0]);
+    let dy = f64::from(ct_boarded[1] - portal_pos[1]);
+    let dist_to_portal = ow_core::num::sqrt_f64(dx * dx + dy * dy);
+    assert!(
+        (45.0..=140.0).contains(&dist_to_portal),
+        "Claptrap should stand cleanly beside GlacialToWaterfront on the barge deck (dist={dist_to_portal}, pos={ct_boarded:?})"
+    );
+    // Projection along gate -> portal axis must place Claptrap past the gate (inside the barge).
+    let gx = f64::from(portal_pos[0] - barge_gate_pos[0]);
+    let gy = f64::from(portal_pos[1] - barge_gate_pos[1]);
+    let cx = f64::from(ct_boarded[0] - barge_gate_pos[0]);
+    let cy = f64::from(ct_boarded[1] - barge_gate_pos[1]);
+    assert!(
+        cx * gx + cy * gy > 0.0,
+        "Claptrap must board through the opened gate onto the barge deck side, got {ct_boarded:?}"
+    );
+
+    // Activate `GlacialToWaterfront` -> clean travel target to `SouthernShelf_P`.
+    let travel = ctrl
+        .interact(portal_pos, [1.0, 0.0, 0.0], &mut doors)
+        .expect("activate GlacialToWaterfront");
+    assert_eq!(travel.kind, EarlyCampaignInteractKind::ActivatedLevelTravel);
+    assert_eq!(
+        travel.level_travel.as_ref().map(|t| t.destination_map.as_str()),
+        Some("SouthernShelf_P")
+    );
+}
+
+#[test]
+fn w2b_full_beats_1_to_12_pacing_including_subdivided_front_door_and_crevasse_gates() {
+    let origin = [0.0f32, 0.0, 0.0];
+    let ridge1_pos = [600.0f32, 0.0, 0.0];
+    let front_door_wait = [1_600.0f32, 0.0, 0.0];
+    let front_door_pos = [1_680.0f32, 0.0, 0.0];
+    let stage_pos = [2_000.0f32, 0.0, 0.0];
+    let cabinet_pos = [2_120.0f32, 60.0, 0.0];
+    let doggy_pos = [2_350.0f32, 0.0, 0.0];
+    let courtyard_pos = [2_650.0f32, 0.0, 0.0];
+    let back_exit_pos = [2_950.0f32, 0.0, 0.0];
+    let crevasse_container_pos = [3_450.0f32, 0.0, 0.0];
+    let kd_pos = [3_900.0f32, 0.0, 0.0];
+    let barge_gate_pos = [4_450.0f32, 0.0, 0.0];
+    let portal_pos = [4_700.0f32, 0.0, 0.0];
+
+    let mut gates: [Option<CookedRendezvousGate>; 5] = Default::default();
+    gates[Chapter1RendezvousRole::SnowfieldRidge1.index()] = Some(CookedRendezvousGate {
+        role: Chapter1RendezvousRole::SnowfieldRidge1,
+        trigger: CookedTriggerShape::Cylinder {
+            center_uu: ridge1_pos,
+            radius_uu: 180.0,
+            half_height_uu: 150.0,
+        },
+        secondary_trigger: None,
+        claptrap_wait_node_uu: ridge1_pos,
+        claptrap_action_node_uu: None,
+    });
+    gates[Chapter1RendezvousRole::FrontDoor.index()] = Some(CookedRendezvousGate {
+        role: Chapter1RendezvousRole::FrontDoor,
+        trigger: CookedTriggerShape::Cylinder {
+            center_uu: front_door_wait,
+            radius_uu: 220.0,
+            half_height_uu: 150.0,
+        },
+        secondary_trigger: None,
+        claptrap_wait_node_uu: front_door_wait,
+        claptrap_action_node_uu: None,
+    });
+    gates[Chapter1RendezvousRole::ShelterStage.index()] = Some(CookedRendezvousGate {
+        role: Chapter1RendezvousRole::ShelterStage,
+        trigger: CookedTriggerShape::Cylinder {
+            center_uu: stage_pos,
+            radius_uu: 260.0,
+            half_height_uu: 150.0,
+        },
+        secondary_trigger: None,
+        claptrap_wait_node_uu: stage_pos,
+        claptrap_action_node_uu: None,
+    });
+
+    let mut anchors = CookedChapter1Anchors::default();
+    anchors.pistol_cabinet = Some(cabinet_pos);
+    anchors.knuckle_dragger = Some(kd_pos);
+    anchors.rendezvous_gates = gates;
+
+    let portals = LevelTravelPortalSet::new(vec![LevelTravelPortal::new(
+        "GlacialToWaterfront",
+        "Travel to Southern Shelf",
+        "Glacial_P",
+        "SouthernShelf_P",
+        "SouthernShelfFromGlacial",
+        portal_pos,
+        240.0,
+        true,
+        Some(FLAG_GLACIAL_EXIT_UNLOCKED.to_string()),
+    )]);
+
+    let mut doors = DoorsState::from_doors(vec![
+        make_synth_sliding_door(101, "Glacial_P.FrontDoor", "BanditDoorVar2Door", front_door_pos),
+        make_synth_sliding_door(102, "Glacial_P.DoggyDoor", "DoggyDoor", doggy_pos),
+        make_synth_sliding_door(103, "Glacial_P.CourtyardGate", "FlyntMainGate", courtyard_pos),
+        make_synth_sliding_door(104, "Glacial_P.BackExit", "BanditDoorVar2Door", back_exit_pos),
+        make_synth_sliding_door(
+            105,
+            "Glacial_P.CrevasseContainer",
+            "HyperionContainerDoor",
+            crevasse_container_pos,
+        ),
+        make_synth_sliding_door(106, "Glacial_P.BargeGate", "DropshipDoorFront", barge_gate_pos),
+    ]);
+
+    let matinee = make_cooked_eye_rip_matinee_fixture(stage_pos, [2_040.0, 20.0, 0.0], false);
+    let mut ctrl = EarlyCampaignController::for_map(
+        "Glacial_P",
+        origin,
+        CampaignSaveState::new_game_opening(),
+        portals,
+    )
+    .with_cooked_chapter1_anchors(anchors)
+    .with_cooked_eye_rip_matinee(matinee);
+
+    // Beat 1-2: Complete Act 1 + Act 2 opening smoothly (no skip!).
+    let total_opening = OPENING_ACT1_DURATION_SEC + OPENING_ACT2_DURATION_SEC + 0.5;
+    let steps = (total_opening / 0.25).ceil() as usize;
+    for _ in 0..steps {
+        let _ = ctrl.step(0.25, origin, 0.0, &mut doors);
+        step_synth_doors(&mut doors, 0.25, origin);
+    }
+    assert!(ctrl.is_hud_booted(), "ECHO handover must boot HUD by end of Act 2");
+    assert!(
+        doors.door_by_tag(DOOR_TAG_GLACIAL_FRONT_DOOR).unwrap().is_locked(),
+        "Front door must stay locked before Claptrap arrives and scans it"
+    );
+
+    // Beat 5: Ridge 1 -> Front Door (1,000 uu subdivided leg ending right at locked door threshold!)
+    for _ in 0..40 {
+        let _ = ctrl.step(0.1, ridge1_pos, 0.0, &mut doors);
+        step_synth_doors(&mut doors, 0.1, ridge1_pos);
+    }
+    let mut saw_front_door_scan = false;
+    for _ in 0..120 {
+        let out = ctrl.step(0.1, front_door_wait, 0.0, &mut doors);
+        step_synth_doors(&mut doors, 0.1, front_door_wait);
+        if out.front_door_id_scan_active {
+            saw_front_door_scan = true;
+        }
+        if !doors.door_by_tag(DOOR_TAG_GLACIAL_FRONT_DOOR).unwrap().is_locked()
+            && !out.front_door_id_scan_active
+        {
+            break;
+        }
+    }
+    assert!(
+        saw_front_door_scan,
+        "Front Door subdivided arrival must NOT deadlock; ID scan must trigger cleanly"
+    );
+    assert!(
+        !doors.door_by_tag(DOOR_TAG_GLACIAL_FRONT_DOOR).unwrap().is_locked(),
+        "Front Door must unlock after ID scan"
+    );
+
+    // Beat 6-7: Enter ShelterStage -> Eye-Rip ambush plays & unlocks Pistol Cabinet.
+    let mut saw_eye_rip = false;
+    for _ in 0..220 {
+        let _ = ctrl.step(0.1, stage_pos, 0.0, &mut doors);
+        step_synth_doors(&mut doors, 0.1, stage_pos);
+        if ctrl.active_eye_rip_cutscene().is_some() {
+            saw_eye_rip = true;
+        }
+        if saw_eye_rip && ctrl.active_eye_rip_cutscene().is_none() {
+            break;
+        }
+    }
+    assert!(saw_eye_rip, "Eye-Rip ambush must play at ShelterStage");
+    assert!(ctrl.save_state().has_story_flag(FLAG_EYE_RIP_COMPLETED));
+    assert!(ctrl.is_pistol_cabinet_unlocked());
+
+    // Beat 8: 2-step Pistol Cabinet open + pickup.
+    let step1 = ctrl
+        .interact(cabinet_pos, [1.0, 0.0, 0.0], &mut doors)
+        .expect("open cabinet");
+    assert!(!step1.grant_starter_pistol);
+    let step2 = ctrl
+        .interact(cabinet_pos, [1.0, 0.0, 0.0], &mut doors)
+        .expect("loot pistol");
+    assert!(step2.grant_starter_pistol);
+    assert!(ctrl.save_state().has_story_flag(FLAG_GOT_FIRST_GUN));
+    assert_eq!(
+        ctrl.save_state().mission_status(MISSION_MY_FIRST_GUN),
+        ow_save::MissionSaveStatus::Completed
+    );
+    assert_eq!(
+        ctrl.save_state().mission_status(MISSION_BLINDSIDED),
+        ow_save::MissionSaveStatus::Active
+    );
+
+    // Beat 9: Follow Blind Claptrap through DoggyDoor -> CourtyardGate -> BackExit -> CrevasseContainer.
+    for _ in 0..260 {
+        let ct_now = ctrl.actor_position("claptrap").unwrap();
+        let _ = ctrl.step(0.1, ct_now, 0.0, &mut doors);
+        step_synth_doors(&mut doors, 0.1, ct_now);
+        if !doors
+            .door_by_tag(DOOR_TAG_GLACIAL_CREVASSE_CONTAINER)
+            .unwrap()
+            .is_locked()
+        {
+            break;
+        }
+    }
+    for tag in [
+        DOOR_TAG_GLACIAL_DOGGY_DOOR,
+        DOOR_TAG_GLACIAL_COURTYARD_GATE,
+        DOOR_TAG_GLACIAL_BACK_EXIT,
+        DOOR_TAG_GLACIAL_CREVASSE_CONTAINER,
+    ] {
+        assert!(
+            !doors.door_by_tag(tag).unwrap().is_locked(),
+            "Blind Claptrap must unlock {tag} cleanly in sequence"
+        );
+    }
+
+    // Beat 10-12: Defeat Knuckle Dragger -> Pick up Eye -> Return Eye -> Barge Hack -> Travel!
+    let _ = ctrl.apply_weapon_damage_at(kd_pos, 150.0, 9_999.0, &mut doors);
+    let eye_pos = ctrl
+        .interactables()
+        .get_by_id(INTERACTABLE_CLAPTRAP_EYE)
+        .expect("eye dropped")
+        .position_uu;
+    let _ = ctrl
+        .interact(eye_pos, [1.0, 0.0, 0.0], &mut doors)
+        .expect("pick up eye");
+    let ct_eye_pos = ctrl.actor_position("claptrap").unwrap();
+    let _ = ctrl
+        .interact([ct_eye_pos[0] - 40.0, ct_eye_pos[1], ct_eye_pos[2]], [1.0, 0.0, 0.0], &mut doors)
+        .expect("return eye");
+    for _ in 0..100 {
+        let ct_now = ctrl.actor_position("claptrap").unwrap();
+        let _ = ctrl.step(0.1, ct_now, 0.0, &mut doors);
+        step_synth_doors(&mut doors, 0.1, ct_now);
+    }
+    let travel = ctrl
+        .interact(portal_pos, [1.0, 0.0, 0.0], &mut doors)
+        .expect("board barge to SouthernShelf_P");
+    assert_eq!(travel.kind, EarlyCampaignInteractKind::ActivatedLevelTravel);
+    assert_eq!(
+        travel.level_travel.as_ref().map(|t| t.destination_map.as_str()),
+        Some("SouthernShelf_P")
+    );
+}
+
+#[test]
+fn w2b_mid_chapter_save_reload_resilience_eye_pickup_and_barge_checkpoints() {
+    let origin = [0.0f32, 0.0, 0.0];
+    let kd_pos = [2_400.0f32, 0.0, 0.0];
+    let barge_gate_pos = [3_100.0f32, 0.0, 0.0];
+    let portal_pos = [3_350.0f32, 0.0, 0.0];
+
+    let make_portals = || {
+        LevelTravelPortalSet::new(vec![LevelTravelPortal::new(
+            "GlacialToWaterfront",
+            "Travel to Southern Shelf",
+            "Glacial_P",
+            "SouthernShelf_P",
+            "SouthernShelfFromGlacial",
+            portal_pos,
+            240.0,
+            true,
+            Some(FLAG_GLACIAL_EXIT_UNLOCKED.to_string()),
+        )])
+    };
+    let make_doors = || {
+        DoorsState::from_doors(vec![
+            make_synth_sliding_door(201, "Glacial_P.DoggyDoor", "DoggyDoor", [800.0, 0.0, 0.0]),
+            make_synth_sliding_door(202, "Glacial_P.BargeGate", "DropshipDoorFront", barge_gate_pos),
+        ])
+    };
+    let mut anchors = CookedChapter1Anchors::default();
+    anchors.knuckle_dragger = Some(kd_pos);
+
+    // Checkpoint C: Knuckle Dragger defeated AND Claptrap's Eye ALREADY picked up, before returning!
+    let mut save_eye_picked = CampaignSaveState::new_game_opening();
+    save_eye_picked.mark_story_flag(ow_save::campaign::FLAG_HUD_BOOTED);
+    save_eye_picked.mark_story_flag(FLAG_EYE_RIP_COMPLETED);
+    save_eye_picked.mark_story_flag(FLAG_GOT_FIRST_GUN);
+    save_eye_picked.mark_story_flag(FLAG_GLACIAL_GATE_UNLOCKED);
+    save_eye_picked.record_boss_defeated(BOSS_ID_KNUCKLE_DRAGGER);
+    save_eye_picked.mark_story_flag(FLAG_CLAPTRAP_EYE_PICKED_UP);
+
+    let mut doors_c = make_doors();
+    let mut ctrl_c = EarlyCampaignController::for_map(
+        "Glacial_P",
+        origin,
+        save_eye_picked,
+        make_portals(),
+    )
+    .with_cooked_chapter1_anchors(anchors);
+    let _ = ctrl_c.step(0.05, kd_pos, 0.0, &mut doors_c);
+
+    // Eye pickup must NOT respawn on reload after FLAG_CLAPTRAP_EYE_PICKED_UP!
+    let eye_item = ctrl_c
+        .interactables()
+        .get_by_id(INTERACTABLE_CLAPTRAP_EYE)
+        .expect("eye entry present");
+    assert_eq!(
+        eye_item.state,
+        StoryInteractableState::Collected,
+        "reloading with FLAG_CLAPTRAP_EYE_PICKED_UP must keep Claptrap's Eye Collected (no duplicate pickup)"
+    );
+    assert_eq!(
+        ctrl_c.save_state().mission_status(MISSION_BLINDSIDED),
+        ow_save::MissionSaveStatus::ReadyToTurnIn,
+        "MISSION_BLINDSIDED must restore ReadyToTurnIn when eye was already picked up"
+    );
+    assert!(
+        doors_c.door_by_tag("windshear_exit_gate").unwrap().is_locked(),
+        "barge gate must remain locked until eye is actually returned"
+    );
+    assert!(
+        !doors_c.door_by_tag(DOOR_TAG_GLACIAL_DOGGY_DOOR).unwrap().is_locked(),
+        "already-unlocked shelter doors must remain open on reload"
+    );
+    // Claptrap must be positioned near the barge wait area (not back inside the shelter at origin!).
+    let ct_c = ctrl_c.actor_position("claptrap").unwrap();
+    assert!(
+        ct_c[0] > kd_pos[0],
+        "reloading after eye pickup should position Claptrap near the barge exit, got {ct_c:?}"
+    );
+
+    // Checkpoint D: Eye returned -> barge unlocked -> reload lands Claptrap on the barge deck
+    // beside `GlacialToWaterfront` and portal is immediately activatable!
+    let mut save_eye_returned = ctrl_c.save_state().clone();
+    save_eye_returned.mark_story_flag(ow_save::campaign::FLAG_CLAPTRAP_EYE_RETURNED);
+    let mut doors_d = make_doors();
+    let mut ctrl_d = EarlyCampaignController::for_map(
+        "Glacial_P",
+        origin,
+        save_eye_returned,
+        make_portals(),
+    )
+    .with_cooked_chapter1_anchors(anchors);
+    for _ in 0..15 {
+        let _ = ctrl_d.step(0.1, portal_pos, 0.0, &mut doors_d);
+        step_synth_doors(&mut doors_d, 0.1, portal_pos);
+    }
+    assert!(ctrl_d.save_state().has_story_flag(FLAG_GLACIAL_EXIT_UNLOCKED));
+    assert!(!doors_d.door_by_tag("windshear_exit_gate").unwrap().is_locked());
+    let ct_d = ctrl_d.actor_position("claptrap").unwrap();
+    let dx = f64::from(ct_d[0] - portal_pos[0]);
+    let dy = f64::from(ct_d[1] - portal_pos[1]);
+    let dist_d = ow_core::num::sqrt_f64(dx * dx + dy * dy);
+    assert!(
+        dist_d <= 140.0,
+        "reloading after eye return must place Claptrap beside GlacialToWaterfront (dist={dist_d})"
+    );
+    let travel_d = ctrl_d
+        .interact(portal_pos, [1.0, 0.0, 0.0], &mut doors_d)
+        .expect("activate portal on reload");
+    assert_eq!(travel_d.kind, EarlyCampaignInteractKind::ActivatedLevelTravel);
 }
