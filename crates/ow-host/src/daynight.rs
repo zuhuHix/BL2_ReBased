@@ -2893,6 +2893,25 @@ impl CelestialSkyState {
                 };
                 out.star_visibility = out.star_visibility.max(star_floor).clamp(0.0, 1.0);
                 out.sunlit_horizon_glow = (out.sunlit_horizon_glow * day_w).clamp(0.0, 1.0);
+                // Align sky zenith/horizon/cloud tints and base cloud brightness with the biome's
+                // twilight palette when cooked `SkyColor.Time_of_Day` places the scene in twilight
+                // (e.g. Glacial_P at 41.90 s / 200 s where raw cycle fraction maps to 17.03 h;
+                // UNVERIFIED host calibration).
+                let tw_atmo = evaluate_pandora_lighting(out.preset, 21.25);
+                let blend_w = ((tw - 0.35) / 0.65).clamp(0.0, 1.0);
+                let lerp3 = |a: [f32; 3], b: [f32; 3], w: f32| -> [f32; 3] {
+                    [
+                        (a[0] + (b[0] - a[0]) * w).max(0.0),
+                        (a[1] + (b[1] - a[1]) * w).max(0.0),
+                        (a[2] + (b[2] - a[2]) * w).max(0.0),
+                    ]
+                };
+                out.sky_zenith_tint = lerp3(out.sky_zenith_tint, tw_atmo.sky_zenith_tint, blend_w);
+                out.sky_horizon_tint = lerp3(out.sky_horizon_tint, tw_atmo.sky_horizon_tint, blend_w);
+                out.cloud_tint_rgb = lerp3(out.cloud_tint_rgb, tw_atmo.cloud_tint_rgb, blend_w);
+                out.cloud_brightness = (out.cloud_brightness
+                    + (tw_atmo.cloud_brightness - out.cloud_brightness) * blend_w)
+                    .clamp(0.30, 2.0);
             } else if day_w > 0.65 {
                 // Crisp daytime sky (e.g. SouthernShelf_P at strip axis ~192): suppress stars and
                 // boost sunlit arctic cloud / horizon glow.
@@ -2931,9 +2950,11 @@ impl CelestialSkyState {
 
         if let Some(cb) = ext.cloud_brightness.filter(|v| v.is_finite() && *v >= 0.0) {
             // Cooked `p_CouldBrightness` modulates cloud luminance; preserve crisp sunlit lift in
-            // bright daytime while honoring cooked twilight dimming.
-            let day_scale = cooked_twilight.map_or(1.0, |tw| 1.0 + 0.35 * (1.0 - tw));
-            let cooked_lift = (0.85 + cb * 0.65).clamp(0.35, 1.85) * day_scale;
+            // bright daytime while honoring cooked twilight dimming (e.g. Glacial_P cb ~ 0.004).
+            let tw = cooked_twilight.unwrap_or(0.0).clamp(0.0, 1.0);
+            let base_floor = 0.85 - 0.40 * tw;
+            let day_scale = 1.0 + 0.35 * (1.0 - tw);
+            let cooked_lift = (base_floor + cb * 0.65).clamp(0.35, 1.85) * day_scale;
             out.cloud_brightness = (0.5 * out.cloud_brightness + 0.5 * cooked_lift).clamp(0.30, 2.0);
         }
 

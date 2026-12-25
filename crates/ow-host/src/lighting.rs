@@ -1751,6 +1751,7 @@ impl SceneLights {
     /// with).
     pub fn read(defs: &mut DefStore, space: &mut ObjectSpace, scene: &Scene) -> SceneLights {
         let mut lights = SceneLights::default();
+        let mut best_sky_rank: Option<(bool, bool)> = None;
         let mut world_info_pp: Option<PostProcessSettings> = None;
         let mut seen_light_components: DetSet<(PackageId, i32)> = DetSet::new();
         let mut collected_fogs: Vec<HeightFog> = Vec::new();
@@ -1838,15 +1839,24 @@ impl SceneLights {
                     }
                     "Engine.SkyLightComponent" if path.starts_with("TheWorld.PersistentLevel.") => {
                         lights.skies += 1;
-                        if lights.sky.is_none() {
+                        // Prefer live standalone/toggleable SkyLightComponents over baked
+                        // StaticLightCollectionActor children (e.g. Ice_Px's baked SkyLight_0_LC
+                        // must not shadow Ice_Light's SkyLightToggleable_0), and prefer *_Light
+                        // lighting sublevels on ties.
+                        let is_standalone = !is_static_light_collection_class(&outer_class);
+                        let is_light_level = level.name.to_ascii_lowercase().ends_with("_light");
+                        let rank = (is_standalone, is_light_level);
+                        if best_sky_rank.is_none_or(|cur| rank > cur) {
                             match read_sky(defs, space, package, index) {
-                                Ok(sky) => {
+                                Ok(Some(sky)) => {
+                                    best_sky_rank = Some(rank);
                                     lights.sky = Some(SkyLight {
                                         path,
                                         level: level.name.clone(),
                                         ..sky
-                                    })
+                                    });
                                 }
+                                Ok(None) => {}
                                 Err(e) => lights.errors.push(format!("{}:{path}: {e}", level.name)),
                             }
                         }
@@ -2699,15 +2709,19 @@ pub fn anchored_tags(
     }
 }
 
-/// A sky light component's colours and brightnesses, through the store (with raw tagged fallback for
-/// synthetic packages lacking full Engine CDO schemas; path and level filled by the caller).
+/// An enabled sky light component's colours and brightnesses, through the store (with raw tagged
+/// fallback for synthetic packages lacking full Engine CDO schemas; returns `Ok(None)` when
+/// `bEnabled = false`; path and level filled by the caller).
 fn read_sky(
     defs: &mut DefStore,
     space: &mut ObjectSpace,
     package: u32,
     index: i32,
-) -> Result<SkyLight, String> {
+) -> Result<Option<SkyLight>, String> {
     if let Ok(o) = defs.load_export(space, package, index, PropertyPrefix::Component) {
+        if matches!(read_bool(space, o, "bEnabled"), Ok(false)) {
+            return Ok(None);
+        }
         let color = |name: &str| -> Result<[f32; 3], String> {
             let v = read(space, o, name)?.ok_or_else(|| format!("the class declares no {name}"))?;
             let byte = |c: &str| match struct_field(space, v, c) {
@@ -2716,25 +2730,32 @@ fn read_sky(
             };
             Ok(linear_color([byte("R")?, byte("G")?, byte("B")?]))
         };
-        return Ok(SkyLight {
+        let brightness = read_float(space, o, "Brightness")?;
+        let lower_brightness = read_float(space, o, "LowerBrightness")?;
+        if !brightness.is_finite() || !lower_brightness.is_finite() {
+            return Ok(None);
+        }
+        return Ok(Some(SkyLight {
             path: String::new(),
             level: String::new(),
             color: color("LightColor")?,
-            brightness: read_float(space, o, "Brightness")?,
+            brightness: brightness.max(0.0),
             lower_color: color("LowerColor")?,
-            lower_brightness: read_float(space, o, "LowerBrightness")?,
-        });
+            lower_brightness: lower_brightness.max(0.0),
+        }));
     }
 
     let pkg = defs.packages().get(package);
     let tagged = props::read_tagged(pkg, index, PropertyPrefix::Component.bytes(), &NoArrayTypes)
         .map_err(|e| e.to_string())?;
+    let mut enabled = true;
     let mut light_color = [1.0f32; 3];
     let mut brightness = 1.0f32;
     let mut lower_color = [0.0f32; 3];
     let mut lower_brightness = 0.0f32;
     for e in &tagged.entries {
         match (e.name.as_str(), &e.value) {
+            ("bEnabled", PropValue::Bool(b)) => enabled = *b,
             ("LightColor", PropValue::Struct { fields, .. }) => {
                 if let Some(c) = tagged_color_fields(fields) {
                     light_color = c;
@@ -2750,14 +2771,17 @@ fn read_sky(
             _ => {}
         }
     }
-    Ok(SkyLight {
+    if !enabled {
+        return Ok(None);
+    }
+    Ok(Some(SkyLight {
         path: String::new(),
         level: String::new(),
         color: light_color,
         brightness: brightness.max(0.0),
         lower_color,
         lower_brightness: lower_brightness.max(0.0),
-    })
+    }))
 }
 
 /// Returns `true` when the owning `HeightFog` / `ExponentialHeightFog` actor (`outer`) explicitly

@@ -313,7 +313,8 @@ fn eval_fog_inscatter_color(
     }
     let sun_dir = sun_dir_raw / sun_len;
     let cos_angle = max(dot(ray_dir, sun_dir), 0.0);
-    let scatter = pow(cos_angle, 6.0) * clamp(inscatter_strength, 0.0, 1.0);
+    let cos2 = cos_angle * cos_angle;
+    let scatter = (cos2 * cos2 * cos2) * clamp(inscatter_strength, 0.0, 1.0);
     let sun_lit = clamp(sun_rgb * exposure * vec3<f32>(1.15, 0.98, 0.78), vec3<f32>(0.0), vec3<f32>(1.2));
     let inscatter_target = max(fog_color, sun_lit);
     return mix(fog_color, inscatter_target, scatter);
@@ -324,8 +325,9 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     // Sample all textures in uniform control flow.
     let diffuse = textureSample(diffuse_tex, tex_sampler, in.uv);
     let normal_sample = textureSample(normal_tex, tex_sampler, in.uv).xyz;
-    let lm_uv = in.lm_uv * bsp_lightmap.lm_rect.xy + bsp_lightmap.lm_rect.zw;
-    let sm_uv = in.lm_uv * bsp_lightmap.sm_rect.xy + bsp_lightmap.sm_rect.zw;
+    let lm_uv_base = clamp(in.lm_uv, vec2<f32>(0.0), vec2<f32>(1.0));
+    let lm_uv = clamp(lm_uv_base * bsp_lightmap.lm_rect.xy + bsp_lightmap.lm_rect.zw, vec2<f32>(0.0), vec2<f32>(1.0));
+    let sm_uv = clamp(lm_uv_base * bsp_lightmap.sm_rect.xy + bsp_lightmap.sm_rect.zw, vec2<f32>(0.0), vec2<f32>(1.0));
     let lm_c0 = textureSample(lm_coeff_0, lm_sampler, lm_uv).rgb;
     let lm_c1 = textureSample(lm_coeff_1, lm_sampler, lm_uv).rgb;
     let shadow_texel = textureSample(shadow_map, lm_sampler, sm_uv).r;
@@ -431,7 +433,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         if (sun_ndotl > 0.0 && sun_visible > 0.0) {
             let rdotl = max(dot(reflect_dir, sun_unit), 0.0);
             if (rdotl > 0.0) {
-                let spec_lobe = pow(rdotl, spec_power);
+                let spec_lobe = pow(max(rdotl, 1e-6), spec_power);
                 sun_spec = lighting.sun_color.rgb * (spec_lobe * spec_norm * fresnel_schlick * sun_visible);
             }
         }
@@ -487,7 +489,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                             let falloff = clamp(dl.cone_params.y, 0.25, 16.0);
                             var atten = 0.0;
                             if (base_atten > 0.0) {
-                                atten = pow(base_atten, falloff) * spot_atten;
+                                atten = pow(max(base_atten, 1e-6), falloff) * spot_atten;
                             }
                             if (atten > 0.0) {
                                 let contrib = dl.color_kind.rgb * (ndotl * atten);
@@ -499,7 +501,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                                 if (atten > 0.02) {
                                     let rdotl = max(dot(reflect_dir, l_dir), 0.0);
                                     if (rdotl > 0.0) {
-                                        let spec_lobe = pow(rdotl, spec_power);
+                                        let spec_lobe = pow(max(rdotl, 1e-6), spec_power);
                                         let spec_contrib = dl.color_kind.rgb * (spec_lobe * spec_norm * fresnel_schlick * atten);
                                         if (is_static_baked) {
                                             static_spec = static_spec + spec_contrib;
@@ -1396,9 +1398,40 @@ pub fn pack_batch_buffers_with_lighting(
     })
 }
 
+/// Normalizes a BSP vertex normal in `f64` precision so degenerate zero-length normals fall back
+/// cleanly to Z-up `[0.0, 0.0, 1.0]` and huge-magnitude normals never overflow `length()` in WGSL,
+/// while preserving already unit-length normals verbatim.
+pub fn sanitize_bsp_normal(normal: [f32; 3]) -> [f32; 3] {
+    if !is_finite_3(normal) {
+        return [0.0, 0.0, 1.0];
+    }
+    let nx = f64::from(normal[0]);
+    let ny = f64::from(normal[1]);
+    let nz = f64::from(normal[2]);
+    let len_sq = nx * nx + ny * ny + nz * nz;
+    if !len_sq.is_finite() || len_sq <= 1e-12 {
+        return [0.0, 0.0, 1.0];
+    }
+    let len = sqrt_f64(len_sq);
+    if !len.is_finite() || len <= 1e-6 {
+        return [0.0, 0.0, 1.0];
+    }
+    if (len - 1.0).abs() <= 1e-4 {
+        return normal;
+    }
+    let inv = 1.0 / len;
+    let out = [(nx * inv) as f32, (ny * inv) as f32, (nz * inv) as f32];
+    if is_finite_3(out) {
+        out
+    } else {
+        [0.0, 0.0, 1.0]
+    }
+}
+
 fn pack_vertex_full(v: &BspVertex, lm_uv: [f32; 2], vertex_ao: f32, out: &mut Vec<u8>) {
+    let normal = sanitize_bsp_normal(v.normal);
     push_f32s(out, &v.position);
-    push_f32s(out, &v.normal);
+    push_f32s(out, &normal);
     push_f32s(out, &v.uv);
     push_f32s(out, &lm_uv);
     push_f32s(out, &[vertex_ao]);

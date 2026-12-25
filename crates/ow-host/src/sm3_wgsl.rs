@@ -2402,10 +2402,38 @@ pub fn emit_wgsl(shader: &DecodedSm3Shader) -> Result<CompiledSm3Shader, Sm3Erro
         shader.major_version, shader.minor_version
     );
 
-    // Safe math helpers (NaN/Inf/div-by-zero guards)
+    // Safe D3D9 SM3 math helpers (exact 0^0 / abs(base) / zero-length nrm / NaN+Inf guards)
     em.out.push_str(
         "fn ow_safe_nz(x: f32) -> f32 {\n\
-         \x20   return select(x, select(1e-6, -1e-6, x < 0.0), abs(x) < 1e-6);\n\
+         \x20   return select(x, select(1e-12, -1e-12, x < 0.0), abs(x) < 1e-12);\n\
+         }\n\
+         fn ow_rcp(x: f32) -> f32 {\n\
+         \x20   return 1.0 / ow_safe_nz(x);\n\
+         }\n\
+         fn ow_rsq(x: f32) -> f32 {\n\
+         \x20   return inverseSqrt(max(abs(x), 1e-20));\n\
+         }\n\
+         fn ow_nrm(v: vec4<f32>) -> vec4<f32> {\n\
+         \x20   let len_sq = dot(v.xyz, v.xyz);\n\
+         \x20   if (len_sq <= 1e-20) {\n\
+         \x20       return vec4<f32>(0.0);\n\
+         \x20   }\n\
+         \x20   return v * inverseSqrt(len_sq);\n\
+         }\n\
+         fn ow_pow(a: f32, b: f32) -> f32 {\n\
+         \x20   let base = abs(a);\n\
+         \x20   if (b == 0.0) {\n\
+         \x20       return 1.0;\n\
+         \x20   }\n\
+         \x20   if (base <= 1e-12) {\n\
+         \x20       return select(0.0, 1e6, b < 0.0);\n\
+         \x20   }\n\
+         \x20   return exp2(clamp(log2(base) * b, -80.0, 80.0));\n\
+         }\n\
+         fn ow_lit(v: vec4<f32>) -> vec4<f32> {\n\
+         \x20   let p = clamp(v.w, -128.0, 128.0);\n\
+         \x20   let spec = select(0.0, ow_pow(max(v.y, 0.0), p), v.x > 0.0 && (v.y > 0.0 || p == 0.0));\n\
+         \x20   return vec4<f32>(1.0, max(v.x, 0.0), spec, 1.0);\n\
          }\n\
          fn ow_div_z(v: vec4<f32>) -> vec4<f32> {\n\
          \x20   let d = ow_safe_nz(v.z);\n\
@@ -2683,11 +2711,11 @@ pub fn emit_wgsl(shader: &DecodedSm3Shader) -> Result<CompiledSm3Shader, Sm3Erro
             }
             Sm3Inst::Rcp(dst, s0) => {
                 let x = em.src_scalar_x(s0);
-                em.emit_write_vec4(dst, &format!("vec4<f32>(1.0 / ow_safe_nz({x}))"));
+                em.emit_write_vec4(dst, &format!("vec4<f32>(ow_rcp({x}))"));
             }
             Sm3Inst::Rsq(dst, s0) => {
                 let x = em.src_scalar_x(s0);
-                em.emit_write_vec4(dst, &format!("vec4<f32>(inverseSqrt(max(abs({x}), 1e-12)))"));
+                em.emit_write_vec4(dst, &format!("vec4<f32>(ow_rsq({x}))"));
             }
             Sm3Inst::Exp(dst, s0) => {
                 let x = em.src_scalar_x(s0);
@@ -2695,18 +2723,16 @@ pub fn emit_wgsl(shader: &DecodedSm3Shader) -> Result<CompiledSm3Shader, Sm3Erro
             }
             Sm3Inst::Log(dst, s0) => {
                 let x = em.src_scalar_x(s0);
-                em.emit_write_vec4(dst, &format!("vec4<f32>(log2(max(abs({x}), 1e-12)))"));
+                em.emit_write_vec4(dst, &format!("vec4<f32>(log2(max(abs({x}), 1e-20)))"));
             }
             Sm3Inst::Pow(dst, s0, s1) => {
                 let a = em.src_scalar_x(s0);
                 let b = em.src_scalar_x(s1);
-                em.emit_write_vec4(dst, &format!("vec4<f32>(pow(max({a}, 1e-6), {b}))"));
+                em.emit_write_vec4(dst, &format!("vec4<f32>(ow_pow({a}, {b}))"));
             }
             Sm3Inst::Lit(dst, s0) => {
                 let v0 = em.src_vec4(s0);
-                em.line(&format!("_ow_t = {v0};"));
-                let expr = "vec4<f32>(1.0, max(_ow_t.x, 0.0), select(0.0, pow(max(_ow_t.y, 1e-6), clamp(_ow_t.w, -128.0, 128.0)), _ow_t.x > 0.0 && _ow_t.y > 0.0), 1.0)";
-                em.emit_write_vec4(dst, expr);
+                em.emit_write_vec4(dst, &format!("ow_lit({v0})"));
             }
             Sm3Inst::Dst(dst, s0, s1) => {
                 let v0 = em.src_vec4(s0);
@@ -2726,11 +2752,7 @@ pub fn emit_wgsl(shader: &DecodedSm3Shader) -> Result<CompiledSm3Shader, Sm3Erro
             }
             Sm3Inst::Nrm(dst, s0) => {
                 let v0 = em.src_vec4(s0);
-                em.line(&format!("_ow_t = {v0};"));
-                em.emit_write_vec4(
-                    dst,
-                    "(_ow_t * inverseSqrt(max(dot(_ow_t.xyz, _ow_t.xyz), 1e-12)))",
-                );
+                em.emit_write_vec4(dst, &format!("ow_nrm({v0})"));
             }
             Sm3Inst::SinCos(dst, s0) => {
                 let x = em.src_scalar_x(s0);
@@ -2802,12 +2824,16 @@ pub fn emit_wgsl(shader: &DecodedSm3Shader) -> Result<CompiledSm3Shader, Sm3Erro
                 em.emit_tex_sample(dst, coord, sampler, TexSampleKind::Grad(ddx, ddy), is_nu);
             }
             Sm3Inst::Texkill(dst) => {
-                if shader.stage == Sm3Stage::Fragment
-                    && let Some(var) = em.dst_var_name(dst)
-                {
-                    em.line(&format!(
-                        "if ({var}.x < 0.0 || {var}.y < 0.0 || {var}.z < 0.0) {{ _ow_discard = true; }}"
-                    ));
+                if shader.stage == Sm3Stage::Fragment {
+                    let var = match dst.reg_type {
+                        Sm3RegType::Input | Sm3RegType::AddrOrTex => Some(format!("v{}", dst.reg_num)),
+                        _ => em.dst_var_name(dst),
+                    };
+                    if let Some(var) = var {
+                        em.line(&format!(
+                            "if ({var}.x < 0.0 || {var}.y < 0.0 || {var}.z < 0.0) {{ _ow_discard = true; }}"
+                        ));
+                    }
                 }
             }
             Sm3Inst::If(s0) => {
@@ -4362,9 +4388,14 @@ fn fnv1a_64_update(mut hash: u64, bytes: &[u8]) -> u64 {
     hash
 }
 
-/// Deterministic 64-bit cache key derived from raw SM3 bytecode.
+/// Emitter semantics revision mixed into [`sm3_bytecode_cache_key`] so disk-cached WGSL blobs
+/// automatically invalidate when instruction lowering changes (preserving `SM3_DISK_CACHE_MAGIC`).
+const SM3_EMITTER_REVISION: &[u8] = b"ow_sm3_emit_v2";
+
+/// Deterministic 64-bit cache key derived from raw SM3 bytecode and emitter revision.
 pub fn sm3_bytecode_cache_key(bytecode: &[u8]) -> u64 {
     let h = fnv1a_64_update(FNV1A_OFFSET_BASIS, SM3_DISK_CACHE_MAGIC);
+    let h = fnv1a_64_update(h, SM3_EMITTER_REVISION);
     fnv1a_64_update(h, bytecode)
 }
 
@@ -5053,7 +5084,7 @@ mod tests {
         assert_eq!(compiled.samplers_used.len(), 3);
         assert_eq!(compiled.bool_regs_used, vec![0]);
         assert_eq!(compiled.param_map.len(), 6);
-        assert!(compiled.wgsl.contains("pow(max("));
+        assert!(compiled.wgsl.contains("ow_pow("));
         assert!(compiled.wgsl.contains("textureSampleLevel(t_s0, smp_s0"));
         assert!(compiled.wgsl.contains("if (_ow_discard) { discard; }"));
         assert!(compiled.wgsl.contains("@builtin(frag_depth)"));
