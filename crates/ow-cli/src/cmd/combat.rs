@@ -509,7 +509,10 @@ pub(crate) const PLAYER_TREE_PATH: &str = "GD_PlayerShared.Character.AnimTree_Pl
 /// the pawn archetype. In the game the tree arrives with the streamed player package; this stands in for that load
 /// (UNVERIFIED). The natives load nothing: the tree copy's preflight refuses an unloaded node.
 fn preload_player_tree(vm: &mut Vm) -> Result<(), VmError> {
-    let path = ObjectPath::parse(PLAYER_TREE_PATH).expect("a valid path");
+    let path = ObjectPath::parse(PLAYER_TREE_PATH).map_err(|e| VmError::Script {
+        function: "combat-run".into(),
+        message: e.to_string(),
+    })?;
     vm.log.push(format!("harness input: preload {PLAYER_TREE_PATH} (UNVERIFIED stand-in for the streaming load)"));
     let found = vm.defs.find(&mut vm.space, &path);
     vm.log.extend(vm.defs.take_log());
