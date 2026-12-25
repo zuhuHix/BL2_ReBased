@@ -550,10 +550,11 @@ impl NavMap {
                     continue;
                 }
                 let c = cost[t - lo] + step_cost;
-                if c.is_finite() && c < cost[u - lo] {
+                let f = c + h;
+                if c.is_finite() && f.is_finite() && c < cost[u - lo] {
                     cost[u - lo] = c;
                     came[u - lo] = t;
-                    open.push(Reverse((Cost(c + h), u)));
+                    open.push(Reverse((Cost(f), u)));
                 }
             }
         }

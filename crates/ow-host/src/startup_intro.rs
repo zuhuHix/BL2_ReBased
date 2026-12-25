@@ -1259,6 +1259,9 @@ impl StartupIntroState {
         self.skip_prompt.tick(step);
 
         if self.fading_out {
+            if !self.fade_out_elapsed_sec.is_finite() {
+                self.fade_out_elapsed_sec = 0.0;
+            }
             self.fade_out_elapsed_sec += step;
             let dur = if self.fade_out_duration_sec.is_finite() {
                 self.fade_out_duration_sec.clamp(0.0, 5.0)
