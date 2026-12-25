@@ -3588,6 +3588,24 @@ impl KismetRuntime {
 
     fn read_first_int_var(&mut self, vm: &mut Vm, op: ObjRef, desc: &str) -> Option<i32> {
         for var in self.linked_variable_handles(vm, op, desc) {
+            let cls_path = ow_attr::eval::class_path(&vm.space, var);
+            if let Ok(obj) = vm.space.heap.get(var)
+                && is_class_or_child(&vm.space, obj.class, &cls_path, "Engine.SeqVar_RandomInt")
+            {
+                let lo = read_int_prop(&vm.space, var, "Min")
+                    .or_else(|| read_int_prop(&vm.space, var, "MinValue"));
+                let hi = read_int_prop(&vm.space, var, "Max")
+                    .or_else(|| read_int_prop(&vm.space, var, "MaxValue"));
+                if let (Some(lo), Some(hi)) = (lo, hi) {
+                    let (min_v, max_v) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+                    let span = i64::from(max_v) - i64::from(min_v) + 1;
+                    if span <= 1 {
+                        return Some(min_v);
+                    }
+                    let r = i64::from(vm.rng.crt(CrtStream::Dialog).rand15());
+                    return Some((i64::from(min_v) + (r % span)) as i32);
+                }
+            }
             if let Some(i) = read_int_prop(&vm.space, var, "IntValue") {
                 return Some(i);
             }
@@ -3603,6 +3621,20 @@ impl KismetRuntime {
 
     fn read_first_float_var(&mut self, vm: &mut Vm, op: ObjRef, desc: &str) -> Option<f64> {
         for var in self.linked_variable_handles(vm, op, desc) {
+            let cls_path = ow_attr::eval::class_path(&vm.space, var);
+            if let Ok(obj) = vm.space.heap.get(var)
+                && is_class_or_child(&vm.space, obj.class, &cls_path, "Engine.SeqVar_RandomFloat")
+            {
+                let lo = read_f64_prop(&vm.space, var, "Min")
+                    .or_else(|| read_f64_prop(&vm.space, var, "MinValue"));
+                let hi = read_f64_prop(&vm.space, var, "Max")
+                    .or_else(|| read_f64_prop(&vm.space, var, "MaxValue"));
+                if let (Some(lo), Some(hi)) = (lo, hi) {
+                    let (min_v, max_v) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+                    let t = f64::from(vm.rng.crt(CrtStream::Dialog).rand15()) / 32767.0;
+                    return Some(min_v + (max_v - min_v) * t);
+                }
+            }
             if let Some(f) = read_f64_prop(&vm.space, var, "FloatValue") {
                 return Some(f);
             }
