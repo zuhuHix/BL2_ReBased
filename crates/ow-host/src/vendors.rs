@@ -652,7 +652,71 @@ pub struct VendorMachine {
     pub restock_count: u32,
 }
 
+impl VendorStockItem {
+    /// Constructs a synthetic vendor stock row for integration tests and host fixtures.
+    #[allow(clippy::too_many_arguments)]
+    pub fn synthetic(
+        title: impl Into<String>,
+        subtitle: impl Into<String>,
+        rarity_name: impl Into<String>,
+        rarity_color: [f32; 3],
+        item_level: i32,
+        monetary_value: i32,
+        price: i32,
+        currency: VendorCurrency,
+        featured: bool,
+        infinite_stock: bool,
+        kind: VendorItemKind,
+    ) -> Self {
+        Self {
+            title: title.into(),
+            subtitle: subtitle.into(),
+            rarity_name: rarity_name.into(),
+            rarity_color,
+            item_level,
+            monetary_value,
+            price,
+            currency,
+            featured,
+            infinite_stock,
+            sold_out: false,
+            kind,
+        }
+    }
+}
+
 impl VendorMachine {
+    /// Constructs a synthetic vending machine for integration tests and deterministic host fixtures.
+    pub fn synthetic(
+        id: impl Into<String>,
+        kind: ShopKind,
+        location: [f32; 3],
+        stock: Vec<VendorStockItem>,
+    ) -> Self {
+        let id = id.into();
+        let rotation = Rotator {
+            pitch: 0,
+            yaw: 0,
+            roll: 0,
+        };
+        let affine = FramePlacement::new(location, rotation, 1.0, [1.0; 3])
+            .affine()
+            .unwrap_or(crate::frame::Affine::IDENTITY);
+        let (world_min, world_max) = transform_aabb(VENDOR_LOCAL_MIN, VENDOR_LOCAL_MAX, &affine);
+        Self {
+            point: format!("TheWorld.PersistentLevel.{id}"),
+            id,
+            kind,
+            display_name: vendor_display_name(kind).to_string(),
+            location,
+            rotation,
+            world_min,
+            world_max,
+            stock,
+            restock_count: 0,
+        }
+    }
+
     /// Returns the in-world interaction prompt string (`"[E] SHOP"`, live-confirmed in
     /// `docs/verification/CONTROLS.md:156` for BL2 vending machines; drives `p1.tools` frame `"shop"`).
     pub fn prompt_text(&self) -> String {
@@ -761,6 +825,20 @@ pub struct VendorOverlayView {
     pub rows: Vec<VendorRowView>,
     pub toast: Option<String>,
     pub toast_is_error: bool,
+}
+
+/// Exact multi-pool quote returned by [`VendorsState::refill_all_ammo_quote`] for a machine's
+/// **Refill All Ammo** button (**UNVERIFIED** host convenience helper).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VendorRefillAllQuote {
+    pub pools_missing: usize,
+    pub packs_to_buy: u32,
+    pub total_cost: u32,
+    pub affordable_packs: u32,
+    pub affordable_cost: u32,
+    pub all_full: bool,
+    pub can_afford_all: bool,
 }
 
 /// Player context passed into vendor buy/sell confirmation so transactions validate live wallet, Eridium, ammo,
@@ -1690,14 +1768,71 @@ impl VendorsState {
                             health_changed: false,
                         });
                     }
+                } else {
+                    let has_open_equipped_slot = ctx
+                        .loadout
+                        .as_ref()
+                        .is_some_and(|lo| lo.slots.len() < MAX_LOADOUT_SLOTS);
+                    if !has_open_equipped_slot {
+                        let msg = if ctx.loadout.is_some() {
+                            "BACKPACK FULL".to_string()
+                        } else {
+                            "INVENTORY UNAVAILABLE".to_string()
+                        };
+                        self.set_toast(&msg, true);
+                        return Some(VendorConfirmOutcome {
+                            audio_cue: WorldAudioCue::VendorDenied,
+                            toast: msg,
+                            succeeded: false,
+                            loadout_changed: false,
+                            ammo_family_refilled: None,
+                            health_changed: false,
+                        });
+                    }
                 }
             }
             VendorItemKind::Gear { category, .. } => {
-                if let Some(inv) = ctx.inventory.as_ref()
-                    && (rolled_gear_for_row.is_some() || GearSlotKind::from_category_hint(category).is_some())
-                    && inv.is_full()
-                {
-                    let msg = "BACKPACK FULL".to_string();
+                match ctx.inventory.as_ref() {
+                    Some(inv)
+                        if (rolled_gear_for_row.is_some()
+                            || GearSlotKind::from_category_hint(category).is_some())
+                            && inv.is_full() =>
+                    {
+                        let msg = "BACKPACK FULL".to_string();
+                        self.set_toast(&msg, true);
+                        return Some(VendorConfirmOutcome {
+                            audio_cue: WorldAudioCue::VendorDenied,
+                            toast: msg,
+                            succeeded: false,
+                            loadout_changed: false,
+                            ammo_family_refilled: None,
+                            health_changed: false,
+                        });
+                    }
+                    None => {
+                        let msg = "INVENTORY UNAVAILABLE".to_string();
+                        self.set_toast(&msg, true);
+                        return Some(VendorConfirmOutcome {
+                            audio_cue: WorldAudioCue::VendorDenied,
+                            toast: msg,
+                            succeeded: false,
+                            loadout_changed: false,
+                            ammo_family_refilled: None,
+                            health_changed: false,
+                        });
+                    }
+                    Some(_) => {}
+                }
+            }
+            _ => {}
+        }
+
+        let price_u32 = u32::try_from(item.price.max(0)).unwrap_or(u32::MAX);
+        let currency = item.currency;
+        match currency {
+            VendorCurrency::Credits => {
+                if *ctx.player_money < price_u32 {
+                    let msg = "INSUFFICIENT FUNDS".to_string();
                     self.set_toast(&msg, true);
                     return Some(VendorConfirmOutcome {
                         audio_cue: WorldAudioCue::VendorDenied,
@@ -1709,21 +1844,20 @@ impl VendorsState {
                     });
                 }
             }
-            _ => {}
-        }
-
-        let price_u32 = u32::try_from(item.price.max(0)).unwrap_or(u32::MAX);
-        if *ctx.player_money < price_u32 {
-            let msg = "INSUFFICIENT FUNDS".to_string();
-            self.set_toast(&msg, true);
-            return Some(VendorConfirmOutcome {
-                audio_cue: WorldAudioCue::VendorDenied,
-                toast: msg,
-                succeeded: false,
-                loadout_changed: false,
-                ammo_family_refilled: None,
-                health_changed: false,
-            });
+            VendorCurrency::Eridium => {
+                if *ctx.player_eridium < price_u32 {
+                    let msg = "INSUFFICIENT ERIDIUM".to_string();
+                    self.set_toast(&msg, true);
+                    return Some(VendorConfirmOutcome {
+                        audio_cue: WorldAudioCue::VendorDenied,
+                        toast: msg,
+                        succeeded: false,
+                        loadout_changed: false,
+                        ammo_family_refilled: None,
+                        health_changed: false,
+                    });
+                }
+            }
         }
 
         match &item.kind {
@@ -1761,8 +1895,8 @@ impl VendorsState {
             _ => {}
         }
 
-        // Deduct funds and deliver the item!
-        *ctx.player_money -= price_u32;
+        // Deliver item cleanly first before finalizing funds/sold_out so zero cash loss or
+        // item duplication can occur if storage rejects the insert.
         let title = item.title.clone();
         let rarity_name = item.rarity_name.clone();
         let item_level = u32::try_from(item.item_level.max(1)).unwrap_or(1);
@@ -1770,6 +1904,7 @@ impl VendorsState {
         let mut loadout_changed = false;
         let mut ammo_family_refilled = None;
         let mut health_changed = false;
+        let mut delivery_failed: Option<&'static str> = None;
         let msg = match &item.kind {
             VendorItemKind::Ammo { family, amount } => {
                 if !is_grenade_ammo_row {
@@ -1796,31 +1931,31 @@ impl VendorsState {
                             lo.select_slot(new_idx);
                             loadout_changed = true;
                             false
-                        } else {
-                            // All 4 weapon slots occupied -> store in backpack without overwriting active gun!
-                            let _ = inv.add_weapon_to_backpack(purchased);
+                        } else if inv.add_weapon_to_backpack(purchased).is_ok() {
                             true
-                        }
-                    } else {
-                        // No live loadout attached -> store directly in backpack!
-                        let _ = inv.add_weapon_to_backpack(purchased);
-                        true
-                    }
-                } else {
-                    if let Some(loadout) = ctx.loadout.as_mut() {
-                        if loadout.slots.len() < MAX_LOADOUT_SLOTS {
-                            loadout.slots.push(purchased);
-                            let new_idx = loadout.slots.len() - 1;
-                            loadout.select_slot(new_idx);
                         } else {
-                            let active = loadout.active_index().min(loadout.slots.len() - 1);
-                            loadout.slots[active] = purchased;
+                            delivery_failed = Some("BACKPACK FULL");
+                            false
                         }
-                        loadout_changed = true;
+                    } else if inv.add_weapon_to_backpack(purchased).is_ok() {
+                        true
+                    } else {
+                        delivery_failed = Some("BACKPACK FULL");
+                        false
                     }
+                } else if let Some(loadout) = ctx.loadout.as_mut()
+                    && loadout.slots.len() < MAX_LOADOUT_SLOTS
+                {
+                    loadout.slots.push(purchased);
+                    let new_idx = loadout.slots.len() - 1;
+                    loadout.select_slot(new_idx);
+                    loadout_changed = true;
+                    false
+                } else {
+                    delivery_failed = Some("BACKPACK FULL");
                     false
                 };
-                if !item.infinite_stock {
+                if delivery_failed.is_none() && !item.infinite_stock {
                     item.sold_out = true;
                 }
                 if delivered_to_backpack {
@@ -1852,7 +1987,9 @@ impl VendorsState {
                 } else {
                     false
                 };
-                if !item.infinite_stock {
+                if !stored {
+                    delivery_failed = Some("BACKPACK FULL");
+                } else if !item.infinite_stock {
                     item.sold_out = true;
                 }
                 if stored {
@@ -1863,6 +2000,26 @@ impl VendorsState {
             }
             VendorItemKind::BackpackSdu { .. } | VendorItemKind::EridiumPreview { .. } => unreachable!(),
         };
+
+        if let Some(err_msg) = delivery_failed {
+            let msg = err_msg.to_string();
+            self.set_toast(&msg, true);
+            return Some(VendorConfirmOutcome {
+                audio_cue: WorldAudioCue::VendorDenied,
+                toast: msg,
+                succeeded: false,
+                loadout_changed: false,
+                ammo_family_refilled: None,
+                health_changed: false,
+            });
+        }
+
+        match currency {
+            VendorCurrency::Credits => *ctx.player_money = ctx.player_money.saturating_sub(price_u32),
+            VendorCurrency::Eridium => {
+                *ctx.player_eridium = ctx.player_eridium.saturating_sub(price_u32)
+            }
+        }
 
         self.set_toast(&msg, false);
         Some(VendorConfirmOutcome {
@@ -2045,23 +2202,22 @@ impl VendorsState {
                         health_changed: false,
                     });
                 }
-                if let Some(inv) = ctx.inventory.as_ref() {
-                    let has_open_equipped_slot = ctx
-                        .loadout
-                        .as_ref()
-                        .is_some_and(|lo| lo.slots.len() < MAX_LOADOUT_SLOTS);
-                    if !has_open_equipped_slot && inv.is_full() {
-                        let msg = "BACKPACK FULL".to_string();
-                        self.set_toast(&msg, true);
-                        return Some(VendorConfirmOutcome {
-                            audio_cue: WorldAudioCue::VendorDenied,
-                            toast: msg,
-                            succeeded: false,
-                            loadout_changed: false,
-                            ammo_family_refilled: None,
-                            health_changed: false,
-                        });
-                    }
+                let has_open_equipped_slot = ctx
+                    .loadout
+                    .as_ref()
+                    .is_some_and(|lo| lo.slots.len() < MAX_LOADOUT_SLOTS);
+                let backpack_full = ctx.inventory.as_ref().is_none_or(|inv| inv.is_full());
+                if !has_open_equipped_slot && backpack_full {
+                    let msg = "BACKPACK FULL".to_string();
+                    self.set_toast(&msg, true);
+                    return Some(VendorConfirmOutcome {
+                        audio_cue: WorldAudioCue::VendorDenied,
+                        toast: msg,
+                        succeeded: false,
+                        loadout_changed: false,
+                        ammo_family_refilled: None,
+                        health_changed: false,
+                    });
                 }
             }
             BuyBackItemKind::Gear(_) => match ctx.inventory.as_ref() {
@@ -2106,14 +2262,10 @@ impl VendorsState {
             });
         }
 
-        *ctx.player_money -= price_u32;
-        let entry = self.buy_back.remove(idx);
-        if self.selected_index >= self.buy_back.len() {
-            self.selected_index = self.buy_back.len().saturating_sub(1);
-        }
-
-        let title = entry.title;
         let mut loadout_changed = false;
+        let title = self.buy_back[idx].title.clone();
+        let entry = self.buy_back.remove(idx);
+        let mut restore_back: Option<BuyBackEntry> = None;
         match entry.kind {
             BuyBackItemKind::Weapon(slot) => {
                 let restored = *slot;
@@ -2125,30 +2277,67 @@ impl VendorsState {
                             inv.equipped_weapon_marks[new_idx] = ItemMark::None;
                             lo.select_slot(new_idx);
                             loadout_changed = true;
-                        } else {
-                            let _ = inv.add_weapon_to_backpack(restored);
+                        } else if let Err(returned) = inv.add_weapon_to_backpack(restored) {
+                            restore_back = Some(BuyBackEntry {
+                                kind: BuyBackItemKind::Weapon(Box::new(returned)),
+                                ..entry
+                            });
                         }
-                    } else {
-                        let _ = inv.add_weapon_to_backpack(restored);
+                    } else if let Err(returned) = inv.add_weapon_to_backpack(restored) {
+                        restore_back = Some(BuyBackEntry {
+                            kind: BuyBackItemKind::Weapon(Box::new(returned)),
+                            ..entry
+                        });
                     }
-                } else if let Some(loadout) = ctx.loadout.as_mut() {
-                    if loadout.slots.len() < MAX_LOADOUT_SLOTS {
-                        loadout.slots.push(restored);
-                        let new_idx = loadout.slots.len() - 1;
-                        loadout.select_slot(new_idx);
-                    } else {
-                        let active = loadout.active_index().min(loadout.slots.len() - 1);
-                        loadout.slots[active] = restored;
-                    }
+                } else if let Some(loadout) = ctx.loadout.as_mut()
+                    && loadout.slots.len() < MAX_LOADOUT_SLOTS
+                {
+                    loadout.slots.push(restored);
+                    let new_idx = loadout.slots.len() - 1;
+                    loadout.select_slot(new_idx);
                     loadout_changed = true;
+                } else {
+                    restore_back = Some(BuyBackEntry {
+                        kind: BuyBackItemKind::Weapon(Box::new(restored)),
+                        ..entry
+                    });
                 }
             }
             BuyBackItemKind::Gear(mut gear) => {
                 if let Some(inv) = ctx.inventory.as_mut() {
                     gear.id = 0;
-                    let _ = inv.add_gear_to_backpack(*gear);
+                    if let Err(returned) = inv.add_gear_to_backpack(*gear) {
+                        restore_back = Some(BuyBackEntry {
+                            kind: BuyBackItemKind::Gear(Box::new(returned)),
+                            ..entry
+                        });
+                    }
+                } else {
+                    restore_back = Some(BuyBackEntry {
+                        kind: BuyBackItemKind::Gear(gear),
+                        ..entry
+                    });
                 }
             }
+        }
+
+        if let Some(original) = restore_back {
+            self.buy_back.insert(idx.min(self.buy_back.len()), original);
+            let msg = "BACKPACK FULL".to_string();
+            self.set_toast(&msg, true);
+            return Some(VendorConfirmOutcome {
+                audio_cue: WorldAudioCue::VendorDenied,
+                toast: msg,
+                succeeded: false,
+                loadout_changed: false,
+                ammo_family_refilled: None,
+                health_changed: false,
+            });
+        }
+
+        *ctx.player_money = ctx.player_money.saturating_sub(price_u32);
+        if self.selected_index >= self.buy_back.len() {
+            self.selected_index = self.buy_back.len().saturating_sub(1);
         }
 
         let msg = format!("BOUGHT BACK {title}");
@@ -2504,7 +2693,19 @@ impl VendorsState {
         } else {
             (*ctx.player_money / avail.pack_price).min(avail.packs_needed)
         };
-        let packs_bought = affordable_packs.max(1);
+        if affordable_packs == 0 {
+            let msg = "INSUFFICIENT FUNDS".to_string();
+            self.set_toast(&msg, true);
+            return Some(VendorConfirmOutcome {
+                audio_cue: WorldAudioCue::VendorDenied,
+                toast: msg,
+                succeeded: false,
+                loadout_changed: false,
+                ammo_family_refilled: None,
+                health_changed: false,
+            });
+        }
+        let packs_bought = affordable_packs;
         let total_cost = packs_bought.saturating_mul(avail.pack_price);
         *ctx.player_money = ctx.player_money.saturating_sub(total_cost);
         let fi = family_index(family);
@@ -2524,6 +2725,184 @@ impl VendorsState {
             succeeded: true,
             loadout_changed: false,
             ammo_family_refilled: Some(family),
+            health_changed: false,
+        })
+    }
+
+    /// Computes a quote for topping up every non-grenade ammo pool stocked by the open machine
+    /// (**Refill All Ammo** button; **UNVERIFIED** host convenience helper).
+    pub fn refill_all_ammo_quote(
+        &self,
+        player_money: u32,
+        ammo_reserves: &[i32; 6],
+        ammo_caps: &[i32; 6],
+    ) -> Option<VendorRefillAllQuote> {
+        let m_idx = self.open_machine?;
+        let machine = self.machines.get(m_idx)?;
+        let mut seen = [false; 6];
+        let mut pools_missing = 0usize;
+        let mut packs_to_buy = 0u32;
+        let mut total_cost = 0u32;
+        let mut remaining_money = player_money;
+        let mut affordable_packs = 0u32;
+        let mut affordable_cost = 0u32;
+        let mut found_any_ammo_row = false;
+
+        for item in &machine.stock {
+            if item.sold_out {
+                continue;
+            }
+            let VendorItemKind::Ammo { family, .. } = item.kind else {
+                continue;
+            };
+            if item.title.to_ascii_lowercase().contains("grenade") {
+                continue;
+            }
+            let fi = family_index(family);
+            if seen[fi] {
+                continue;
+            }
+            seen[fi] = true;
+            found_any_ammo_row = true;
+            let Some(avail) =
+                Self::ammo_refill_availability(item, remaining_money, ammo_reserves, ammo_caps, None)
+            else {
+                continue;
+            };
+            if avail.is_full {
+                continue;
+            }
+            pools_missing += 1;
+            packs_to_buy = packs_to_buy.saturating_add(avail.packs_needed);
+            total_cost = total_cost.saturating_add(avail.full_refill_cost);
+            let buy_now = if avail.pack_price == 0 {
+                avail.packs_needed
+            } else {
+                (remaining_money / avail.pack_price).min(avail.packs_needed)
+            };
+            let spend = buy_now.saturating_mul(avail.pack_price);
+            affordable_packs = affordable_packs.saturating_add(buy_now);
+            affordable_cost = affordable_cost.saturating_add(spend);
+            remaining_money = remaining_money.saturating_sub(spend);
+        }
+
+        if !found_any_ammo_row {
+            return None;
+        }
+        let all_full = pools_missing == 0;
+        let can_afford_all = !all_full && affordable_packs == packs_to_buy;
+        Some(VendorRefillAllQuote {
+            pools_missing,
+            packs_to_buy,
+            total_cost,
+            affordable_packs,
+            affordable_cost,
+            all_full,
+            can_afford_all,
+        })
+    }
+
+    /// Executes the **Refill All Ammo** button on the currently open machine, topping up every
+    /// non-grenade ammo pool stocked by that machine without exceeding caps or driving cash
+    /// negative (**UNVERIFIED** host convenience helper).
+    pub fn confirm_refill_all_ammo(
+        &mut self,
+        ctx: &mut VendorTransactionContext<'_>,
+    ) -> Option<VendorConfirmOutcome> {
+        let m_idx = self.open_machine?;
+        let quote = self.refill_all_ammo_quote(*ctx.player_money, ctx.ammo_reserves, ctx.ammo_caps)?;
+        if quote.all_full {
+            let msg = "AMMO FULL".to_string();
+            self.set_toast(&msg, true);
+            return Some(VendorConfirmOutcome {
+                audio_cue: WorldAudioCue::VendorDenied,
+                toast: msg,
+                succeeded: false,
+                loadout_changed: false,
+                ammo_family_refilled: None,
+                health_changed: false,
+            });
+        }
+        if quote.affordable_packs == 0 {
+            let msg = "INSUFFICIENT FUNDS".to_string();
+            self.set_toast(&msg, true);
+            return Some(VendorConfirmOutcome {
+                audio_cue: WorldAudioCue::VendorDenied,
+                toast: msg,
+                succeeded: false,
+                loadout_changed: false,
+                ammo_family_refilled: None,
+                health_changed: false,
+            });
+        }
+
+        let stock_snapshot: Vec<VendorStockItem> = self.machines.get(m_idx)?.stock.clone();
+        let mut seen = [false; 6];
+        let mut total_packs = 0u32;
+        let mut total_spent = 0u32;
+        let mut first_family = None;
+
+        for item in &stock_snapshot {
+            if item.sold_out {
+                continue;
+            }
+            let VendorItemKind::Ammo { family, amount } = item.kind else {
+                continue;
+            };
+            if item.title.to_ascii_lowercase().contains("grenade") {
+                continue;
+            }
+            let fi = family_index(family);
+            if seen[fi] {
+                continue;
+            }
+            seen[fi] = true;
+            let Some(avail) = Self::ammo_refill_availability(
+                item,
+                *ctx.player_money,
+                ctx.ammo_reserves,
+                ctx.ammo_caps,
+                None,
+            ) else {
+                continue;
+            };
+            if avail.is_full {
+                continue;
+            }
+            let buy_now = if avail.pack_price == 0 {
+                avail.packs_needed
+            } else {
+                (*ctx.player_money / avail.pack_price).min(avail.packs_needed)
+            };
+            if buy_now == 0 {
+                continue;
+            }
+            let spend = buy_now.saturating_mul(avail.pack_price);
+            *ctx.player_money = ctx.player_money.saturating_sub(spend);
+            let added = i32::try_from(buy_now)
+                .unwrap_or(i32::MAX)
+                .saturating_mul(amount.max(1));
+            ctx.ammo_reserves[fi] =
+                ctx.ammo_reserves[fi].saturating_add(added).min(ctx.ammo_caps[fi]);
+            total_packs = total_packs.saturating_add(buy_now);
+            total_spent = total_spent.saturating_add(spend);
+            if first_family.is_none() {
+                first_family = Some(family);
+            }
+        }
+
+        let msg = if total_packs == quote.packs_to_buy {
+            format!("REFILLED ALL AMMO (x{total_packs}, -${total_spent})")
+        } else {
+            format!("PARTIAL AMMO REFILL (x{total_packs}, -${total_spent})")
+        };
+        self.set_toast(&msg, false);
+        Some(VendorConfirmOutcome {
+            audio_cue: WorldAudioCue::VendorBuy,
+            toast: msg,
+            succeeded: true,
+            loadout_changed: false,
+            ammo_family_refilled: first_family,
             health_changed: false,
         })
     }

@@ -4349,6 +4349,11 @@ pub enum InteractCandidateKind {
     QuickChange,
     VendingMachine,
     BlackMarket,
+    CatchARide,
+    VehicleEnter,
+    PowerCoreSocket,
+    ElevatorSwitch,
+    MapTravel,
     LootContainer,
     LootPickup,
     SwitchOrLever,
@@ -4366,6 +4371,11 @@ impl InteractCandidateKind {
             Self::QuickChange => "Customize",
             Self::VendingMachine => "Shop",
             Self::BlackMarket => "Black Market",
+            Self::CatchARide => "Catch-A-Ride",
+            Self::VehicleEnter => "Drive",
+            Self::PowerCoreSocket => "Insert Power Core",
+            Self::ElevatorSwitch => "Activate Lift",
+            Self::MapTravel => "Travel",
             Self::LootContainer => "Open",
             Self::LootPickup => "Pick Up",
             Self::SwitchOrLever => "Use",
@@ -4383,6 +4393,11 @@ impl InteractCandidateKind {
             Self::QuickChange => 260.0,
             Self::VendingMachine => 260.0,
             Self::BlackMarket => 260.0,
+            Self::CatchARide => 350.0,
+            Self::VehicleEnter => 320.0,
+            Self::PowerCoreSocket => 260.0,
+            Self::ElevatorSwitch => 240.0,
+            Self::MapTravel => 280.0,
             Self::LootContainer => 220.0,
             Self::SwitchOrLever => 240.0,
             Self::Door => 240.0,
@@ -4400,6 +4415,11 @@ impl InteractCandidateKind {
             | Self::QuickChange
             | Self::VendingMachine
             | Self::BlackMarket
+            | Self::CatchARide
+            | Self::VehicleEnter
+            | Self::PowerCoreSocket
+            | Self::ElevatorSwitch
+            | Self::MapTravel
             | Self::SwitchOrLever
             | Self::Door
             | Self::ReviveAlly => 0.80,
@@ -4413,9 +4433,10 @@ impl InteractCandidateKind {
         match self {
             Self::ReviveAlly => 0.06,
             Self::NpcTalk => 0.03,
-            Self::FastTravel | Self::QuickChange => 0.025,
+            Self::FastTravel | Self::QuickChange | Self::MapTravel => 0.025,
+            Self::CatchARide | Self::VehicleEnter | Self::PowerCoreSocket => 0.022,
             Self::VendingMachine | Self::BlackMarket => 0.02,
-            Self::SwitchOrLever | Self::Door => 0.015,
+            Self::SwitchOrLever | Self::ElevatorSwitch | Self::Door => 0.015,
             Self::LootContainer => 0.01,
             Self::LootPickup => 0.0,
         }
@@ -4425,12 +4446,12 @@ impl InteractCandidateKind {
     pub const fn hud_frame_hint(self) -> &'static str {
         match self {
             Self::NpcTalk => "talk",
-            Self::FastTravel => "computer",
-            Self::QuickChange => "use",
+            Self::FastTravel | Self::MapTravel => "computer",
+            Self::QuickChange | Self::CatchARide | Self::VehicleEnter | Self::PowerCoreSocket => "use",
             Self::VendingMachine | Self::BlackMarket => "shop",
             Self::LootContainer | Self::Door => "open",
             Self::LootPickup => "pickup",
-            Self::SwitchOrLever => "use",
+            Self::SwitchOrLever | Self::ElevatorSwitch => "use",
             Self::ReviveAlly => "heal",
         }
     }

@@ -270,7 +270,18 @@ pub const COOKED_RUNNER_TURRET_MIN_PITCH_RAD: f64 = -10.0 * PI / 180.0;
 pub const COOKED_RUNNER_TURRET_MAX_PITCH_RAD: f64 = 30.0 * PI / 180.0;
 /// Cooked `WillowSkelControl_TurretConstrained.LagDegreesPerSecond*` (`1440 deg/s`; `UNVERIFIED` live).
 pub const COOKED_TURRET_SLEW_RATE_DEG_PER_SEC: f64 = 1440.0;
+/// Additional FOV kick (degrees) when a vehicle lacks a higher cooked `AfterburnerMaxFOV`
+/// (`UNVERIFIED` host stand-in).
+pub const DEFAULT_BOOST_FOV_KICK_DEG: f32 = 12.0;
+
+/// Maximum downward floor-grounding probe reach (uu) used when validating safe vehicle dismount
+/// coordinates on sloped terrain (`UNVERIFIED` host stand-in).
+const EXIT_GROUND_PROBE_DOWN_UU: f64 = 180.0;
+/// Maximum drop (uu) below vehicle ground contact accepted by the safe dismount floor probe
+/// (`UNVERIFIED` host stand-in).
+const EXIT_MAX_DROP_BELOW_VEHICLE_UU: f64 = 120.0;
 /// Player standing capsule radius used by safe vehicle exit collision validation (`UNVERIFIED`).
+
 const PLAYER_EXIT_CAPSULE_RADIUS_UU: f64 = 34.0;
 /// Player standing capsule half-height used by safe vehicle exit collision validation (`UNVERIFIED`).
 const PLAYER_EXIT_CAPSULE_HALF_HEIGHT_UU: f64 = 82.0;
@@ -1651,7 +1662,8 @@ impl VehicleInstance {
                 let cx = safe_pos[0] + dir[0] * (base_dist * ring_scale);
                 let cy = safe_pos[1] + dir[1] * (base_dist * ring_scale);
                 for z_step in 0..COOKED_EXIT_MAX_Z_ATTEMPTS {
-                    let feet_z = safe_pos[2] + DISMOUNT_Z_LIFT_UU + (z_step as f64) * COOKED_EXIT_Z_STEP_UU;
+                    let mut feet_z =
+                        safe_pos[2] + DISMOUNT_Z_LIFT_UU + (z_step as f64) * COOKED_EXIT_Z_STEP_UU;
                     let center = [cx, cy, feet_z + PLAYER_EXIT_CAPSULE_HALF_HEIGHT_UU];
                     // 1. Check destination volume is not embedded inside solid geometry.
                     let occ = world.trace(&player_shape, center, [center[0], center[1], center[2] + 0.5]);
@@ -1662,6 +1674,35 @@ impl VehicleInstance {
                     let egress = world.trace(&player_shape, trace_origin, center);
                     if egress.blocked() && !egress.start_solid {
                         continue;
+                    }
+                    // 3. Snap gently onto sloped terrain underneath the exit spot when grounded
+                    //    surface exists so dismounting on hills never leaves the player floating
+                    //    or clipping slightly into rising ground (`UNVERIFIED`).
+                    let foot_probe = Shape::Cylinder {
+                        radius: 2.0,
+                        half_height: 2.0,
+                    };
+                    let probe_start = [cx, cy, feet_z + 40.0];
+                    let probe_end = [cx, cy, feet_z - EXIT_GROUND_PROBE_DOWN_UU];
+                    let ground_hit = world.trace(&foot_probe, probe_start, probe_end);
+                    if ground_hit.start_solid {
+                        continue;
+                    }
+                    if ground_hit.blocked() && is_finite_vec3(ground_hit.end) {
+                        let surface_z = ground_hit.end[2] - 2.0;
+                        let min_allowed_z = safe_pos[2] - EXIT_MAX_DROP_BELOW_VEHICLE_UU;
+                        if surface_z >= min_allowed_z && surface_z <= feet_z + 32.0 {
+                            feet_z = (surface_z + 2.0).max(min_allowed_z);
+                            let grounded_center = [cx, cy, feet_z + PLAYER_EXIT_CAPSULE_HALF_HEIGHT_UU];
+                            let re_occ = world.trace(
+                                &player_shape,
+                                grounded_center,
+                                [grounded_center[0], grounded_center[1], grounded_center[2] + 0.5],
+                            );
+                            if re_occ.start_solid {
+                                continue;
+                            }
+                        }
                     }
                     return VehicleSafeExitResult {
                         position: [cx, cy, feet_z],
@@ -1735,6 +1776,50 @@ impl VehicleInstance {
     /// behind the vehicle using `aim_yaw_rad` and `aim_pitch_rad` (`UNVERIFIED` host stand-in).
     pub fn chase_camera_pose(&self, aim_yaw_rad: f64, aim_pitch_rad: f64) -> ([f64; 3], f64, f64) {
         self.compute_chase_camera_with_collision(aim_yaw_rad, aim_pitch_rad, None)
+    }
+
+    /// Dynamic turbo-boost camera FOV kick in degrees derived from `self.boost_glow` and the
+    /// chassis's cooked `AfterburnerMaxFOV` (`100°` Light Runner, `90°` Bandit Technical; falls
+    /// back to `0.0` when destroyed or when `base_fov_deg` is invalid; `UNVERIFIED` live).
+    pub fn boost_fov_kick_deg(&self, base_fov_deg: f32) -> f32 {
+        if self.destroyed || !base_fov_deg.is_finite() || base_fov_deg <= 0.0 {
+            return 0.0;
+        }
+        let glow = if self.boost_glow.is_finite() {
+            self.boost_glow.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if glow <= 0.0 {
+            return 0.0;
+        }
+        let cooked_max = self.chassis.cooked_profile().afterburner_max_fov_deg;
+        let max_kick = if cooked_max > base_fov_deg {
+            (cooked_max - base_fov_deg).min(30.0)
+        } else {
+            DEFAULT_BOOST_FOV_KICK_DEG
+        };
+        max_kick * glow
+    }
+
+    /// Effective 3rd-person chase camera vertical/horizontal FOV (degrees) combining
+    /// `base_fov_deg` with [`Self::boost_fov_kick_deg`] (`UNVERIFIED` live).
+    pub fn chase_fov_deg(&self, base_fov_deg: f32) -> f32 {
+        let base = if base_fov_deg.is_finite() && base_fov_deg > 0.0 {
+            base_fov_deg.clamp(30.0, 120.0)
+        } else {
+            70.0
+        };
+        (base + self.boost_fov_kick_deg(base)).clamp(30.0, 130.0)
+    }
+
+    /// Normalized turbo boost fuel bar fill in `0.0..=1.0`.
+    pub fn boost_fraction(&self) -> f32 {
+        if self.boost_fuel.is_finite() {
+            self.boost_fuel.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
     }
 
     /// Computes a 3rd-person trailing chase camera pose `(position, yaw_rad, pitch_rad)` behind
@@ -3128,8 +3213,18 @@ impl VehicleInstance {
             muzzle.muzzle_pos[2] as f32,
         ];
 
+        // In cooked-calibrated mode, Seat 0 (`Driver`) fires the coax nose MG (`WeaponType_FrontMachineGun`)
+        // while Seat 1 (`Gunner`) fires the roof-mounted `self.turret` (e.g. Rocket Launcher).
+        let active_turret = if self.use_cooked_handling_profile
+            && self.active_seat == Some(VehicleSeatRole::Driver)
+        {
+            VehicleTurretKind::MachineGun
+        } else {
+            self.turret
+        };
+
         // Deterministic micro-spread inside the turret's cone (zero RNG, fully reproducible).
-        let spread = f64::from(self.turret.spread_rad());
+        let spread = f64::from(active_turret.spread_rad());
         let phase = f64::from(self.shot_sequence % 16) * (TAU / 16.0);
         let ring = if self.shot_sequence == 0 { 0.0 } else { 0.5 };
         let aim_yaw = wrap_angle_rad(muzzle.yaw_rad + cos_f64(phase) * spread * ring);
@@ -3146,10 +3241,10 @@ impl VehicleInstance {
         VehicleTurretShot {
             origin,
             direction: [dir[0] as f32, dir[1] as f32, dir[2] as f32],
-            speed_uu: self.turret.projectile_speed_uu(),
-            damage: self.turret.damage_at_level(self.level),
-            explosive_radius_uu: self.turret.explosive_radius_uu(),
-            turret: self.turret,
+            speed_uu: active_turret.projectile_speed_uu(),
+            damage: active_turret.damage_at_level(self.level),
+            explosive_radius_uu: active_turret.explosive_radius_uu(),
+            turret: active_turret,
         }
     }
 
@@ -3251,6 +3346,44 @@ impl VehicleInstance {
     }
 }
 
+/// Lock state gating a [`CatchARideStation`] kiosk before story milestones such as socketing
+/// the Reiss Power Core in Three Horns - Divide (`Ice_P`) (`UNVERIFIED` host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum CatchARideStationLock {
+    /// Station is powered and ready to digistruct vehicles.
+    #[default]
+    Unlocked,
+    /// Station lacks power until the player inserts the Reiss Power Core.
+    LockedRequiresPowerCore { reason: String },
+    /// Station is locked by another story/mission trigger.
+    LockedByStory { reason: String },
+}
+
+impl CatchARideStationLock {
+    pub fn is_locked(&self) -> bool {
+        !matches!(self, Self::Unlocked)
+    }
+
+    pub fn requires_power_core(&self) -> bool {
+        matches!(self, Self::LockedRequiresPowerCore { .. })
+    }
+
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            Self::Unlocked => None,
+            Self::LockedRequiresPowerCore { reason } | Self::LockedByStory { reason } => {
+                let trimmed = reason.trim();
+                if trimmed.is_empty() {
+                    Some("Power Core Required")
+                } else {
+                    Some(trimmed)
+                }
+            }
+        }
+    }
+}
+
 /// Interactive Catch-A-Ride station kiosk placement on a map (`UNVERIFIED` host stand-in).
 #[derive(Debug, Clone, PartialEq)]
 pub struct CatchARideStation {
@@ -3259,6 +3392,7 @@ pub struct CatchARideStation {
     pub spawn_yaw_rad: f64,
     pub map_name: String,
     pub interact_radius_uu: f64,
+    pub lock_state: CatchARideStationLock,
 }
 
 impl CatchARideStation {
@@ -3281,6 +3415,56 @@ impl CatchARideStation {
             spawn_yaw_rad: sanitize_angle_rad(spawn_yaw_rad, 0.0),
             map_name: map_name.into(),
             interact_radius_uu: safe_radius,
+            lock_state: CatchARideStationLock::Unlocked,
+        }
+    }
+
+    /// Builder setting the station's initial lock state (e.g. locked until Power Core is socketed).
+    pub fn with_lock_state(mut self, lock_state: CatchARideStationLock) -> Self {
+        self.lock_state = lock_state;
+        self
+    }
+
+    /// True while this station refuses vehicle deployment.
+    pub fn is_locked(&self) -> bool {
+        self.lock_state.is_locked()
+    }
+
+    /// True when this station specifically awaits the Reiss Power Core.
+    pub fn requires_power_core(&self) -> bool {
+        self.lock_state.requires_power_core()
+    }
+
+    /// Unlocks this station for Catch-A-Ride vehicle deployment.
+    pub fn unlock(&mut self) {
+        self.lock_state = CatchARideStationLock::Unlocked;
+    }
+
+    /// Locks this station with `lock_state`.
+    pub fn lock(&mut self, lock_state: CatchARideStationLock) {
+        self.lock_state = lock_state;
+    }
+
+    /// Interaction prompt displayed when the player approaches this station.
+    pub fn prompt_text(&self) -> String {
+        match &self.lock_state {
+            CatchARideStationLock::Unlocked => "[E] Catch-A-Ride".to_string(),
+            CatchARideStationLock::LockedRequiresPowerCore { reason } => {
+                let text = reason.trim();
+                if text.is_empty() {
+                    "[LOCKED] Power Core Required".to_string()
+                } else {
+                    format!("[LOCKED] {text}")
+                }
+            }
+            CatchARideStationLock::LockedByStory { reason } => {
+                let text = reason.trim();
+                if text.is_empty() {
+                    "[LOCKED] Offline".to_string()
+                } else {
+                    format!("[LOCKED] {text}")
+                }
+            }
         }
     }
 }
@@ -3457,8 +3641,10 @@ impl VehicleWorldManager {
 
     /// Digistruct-deploys a vehicle onto `station_idx`'s spawn pad.
     ///
-    /// Enforces [`MAX_DEPLOYED_VEHICLES`] by evicting the oldest deployed vehicle (index `0`)
-    /// before inserting the new one, updating [`Self::active_vehicle_idx`] if needed.
+    /// Returns `None` when the station does not exist or is currently locked (for example waiting
+    /// on the Reiss Power Core in `Ice_P`). Enforces [`MAX_DEPLOYED_VEHICLES`] by evicting the
+    /// oldest deployed vehicle (index `0`) before inserting the new one, updating
+    /// [`Self::active_vehicle_idx`] if needed.
     pub fn deploy_vehicle(
         &mut self,
         station_idx: usize,
@@ -3468,6 +3654,9 @@ impl VehicleWorldManager {
         player_level: u8,
     ) -> Option<usize> {
         let station = self.stations.get(station_idx)?.clone();
+        if station.is_locked() {
+            return None;
+        }
         while self.vehicles.len() >= MAX_DEPLOYED_VEHICLES {
             self.vehicles.remove(0);
             self.active_vehicle_idx = match self.active_vehicle_idx {
@@ -3487,6 +3676,71 @@ impl VehicleWorldManager {
         let new_idx = self.vehicles.len() - 1;
         self.menu.selected_vehicle_slot = new_idx;
         Some(new_idx)
+    }
+
+    /// Locks all Catch-A-Ride stations until the Reiss Power Core is socketed (`Ice_P` flow;
+    /// `UNVERIFIED` live).
+    pub fn lock_stations_for_power_core(&mut self, reason: impl Into<String>) {
+        let msg = reason.into();
+        for station in &mut self.stations {
+            station.lock(CatchARideStationLock::LockedRequiresPowerCore {
+                reason: msg.clone(),
+            });
+        }
+    }
+
+    /// Inserts the Reiss Power Core, unlocking every station awaiting it and returning the number
+    /// of stations unlocked (`Ice_P` flow; `UNVERIFIED` live).
+    pub fn socket_power_core(&mut self) -> usize {
+        let mut unlocked = 0usize;
+        for station in &mut self.stations {
+            if station.requires_power_core() {
+                station.unlock();
+                unlocked += 1;
+            }
+        }
+        unlocked
+    }
+
+    /// Unlocks a specific Catch-A-Ride station by index, returning `true` if it transitioned from
+    /// locked to unlocked.
+    pub fn unlock_station(&mut self, station_idx: usize) -> bool {
+        let Some(station) = self.stations.get_mut(station_idx) else {
+            return false;
+        };
+        if station.is_locked() {
+            station.unlock();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns `true` if `station_idx` exists and is currently locked.
+    pub fn is_station_locked(&self, station_idx: usize) -> bool {
+        self.stations
+            .get(station_idx)
+            .is_some_and(CatchARideStation::is_locked)
+    }
+
+    /// Returns the interaction prompt string for `station_idx`, if present.
+    pub fn station_prompt(&self, station_idx: usize) -> Option<String> {
+        self.stations.get(station_idx).map(CatchARideStation::prompt_text)
+    }
+
+    /// Digistruct-spawns a vehicle at `station_idx` and teleports the player straight into its
+    /// driver seat (`None` if the station is missing or still locked).
+    pub fn spawn_and_enter_at_station(
+        &mut self,
+        station_idx: usize,
+        chassis: VehicleChassisKind,
+        turret: VehicleTurretKind,
+        skin_idx: usize,
+        player_level: u8,
+    ) -> Option<VehicleSeatTransition> {
+        let deployed = self.deploy_vehicle(station_idx, chassis, turret, skin_idx, player_level)?;
+        self.menu.close();
+        self.enter_vehicle_index(deployed)
     }
 
     /// Executes a high-level [`CatchARideAction`] from the kiosk UI.
@@ -3652,6 +3906,12 @@ impl VehicleWorldManager {
     ) -> Option<([f64; 3], f64, f64)> {
         self.active_vehicle()
             .map(|v| v.compute_chase_camera_with_collision(aim_yaw_rad, aim_pitch_rad, collision))
+    }
+
+    /// Computes dynamic turbo-boost chase camera FOV (degrees) for the actively driven vehicle,
+    /// or `None` when not driving (`UNVERIFIED` live).
+    pub fn active_chase_fov_deg(&self, base_fov_deg: f32) -> Option<f32> {
+        self.active_vehicle().map(|v| v.chase_fov_deg(base_fov_deg))
     }
 
     /// Builds 3D render proxies for every deployed vehicle on the map (`UNVERIFIED` host stand-in).
@@ -3985,6 +4245,7 @@ pub const MAX_SUSPENSION_VELOCITY_UU_PER_SEC: f64 = 480.0;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SpawnPadValidationError {
     StationNotFound(usize),
+    StationLocked(usize),
     NonFiniteStationPosition,
     NonFinitePadPosition,
     NonFiniteSpawnYaw,
@@ -4071,6 +4332,9 @@ impl VehicleWorldManager {
             .stations
             .get(station_idx)
             .ok_or(SpawnPadValidationError::StationNotFound(station_idx))?;
+        if station.is_locked() {
+            return Err(SpawnPadValidationError::StationLocked(station_idx));
+        }
         station.validate_pose()?;
 
         let new_radius = CatchARideStation::pad_footprint_radius_uu(chassis);

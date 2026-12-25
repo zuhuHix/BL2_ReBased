@@ -188,6 +188,16 @@ pub struct DoorTransformUpdate {
     pub collision_enabled: bool,
 }
 
+/// Output of [`DoorsState::step_with_rider_carry`], pairing transform/collision updates with any
+/// platform carry delta applied to a player standing on a moving elevator deck (`UNVERIFIED`).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct DoorStepResult {
+    pub updates: Vec<DoorTransformUpdate>,
+    pub rider_carry_delta: V3,
+    pub carried_door_index: Option<usize>,
+}
+
 /// Static or dynamic mesh placement inset inside a [`Door`] (such as a circular porthole window,
 /// security eye, glass pane, handle, or padlock) that moves and toggles collision in lockstep with
 /// its parent door (**UNVERIFIED** host heuristic).
@@ -267,6 +277,56 @@ impl Door {
             rest_world_min: world_min,
             rest_world_max: world_max,
             lock_state,
+            story_tag,
+            attachments: Vec::new(),
+        }
+    }
+
+    /// Constructs a synthetic vertical elevator platform (e.g. Captain Flynt's ship lift on
+    /// `SouthernShelf_P`) whose collision stays permanently enabled while moving and carrying
+    /// riders (`UNVERIFIED` host fixture).
+    pub fn synthetic_elevator(
+        key: ExportKey,
+        path: impl Into<String>,
+        pos: [f32; 3],
+        half_extents_xy: [f32; 2],
+        deck_thickness_z: f32,
+        travel_z: f32,
+        travel_seconds: f32,
+        story_tag: Option<String>,
+        collision_source: Option<u32>,
+    ) -> Self {
+        let hx = half_extents_xy[0].abs().max(20.0);
+        let hy = half_extents_xy[1].abs().max(20.0);
+        let hz = deck_thickness_z.abs().max(4.0);
+        let local_min = [-hx, -hy, -hz];
+        let local_max = [hx, hy, 0.0];
+        let world_min = [pos[0] + local_min[0], pos[1] + local_min[1], pos[2] + local_min[2]];
+        let world_max = [pos[0] + local_max[0], pos[1] + local_max[1], pos[2] + local_max[2]];
+        Self {
+            key,
+            path: path.into(),
+            mesh: "PanelHousePlatform".to_string(),
+            display_name: "Elevator".to_string(),
+            rest_affine: Affine {
+                rows: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                translation: [f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2])],
+            },
+            local_min,
+            local_max,
+            motion: DoorMotion::Slide {
+                delta_local: [0.0, 0.0, travel_z],
+            },
+            travel_seconds: travel_seconds.max(0.05),
+            phase: DoorPhase::Closed,
+            progress: 0.0,
+            collision_source,
+            collision_enabled: true,
+            world_min,
+            world_max,
+            rest_world_min: world_min,
+            rest_world_max: world_max,
+            lock_state: DoorLockState::Unlocked,
             story_tag,
             attachments: Vec::new(),
         }
@@ -1681,6 +1741,25 @@ impl DoorsState {
         cues
     }
 
+    /// Toggles every door matching `tag` (ASCII case-insensitive), ignoring locks (used by
+    /// repeatable levers such as Captain Flynt's ship elevator switch; `UNVERIFIED`).
+    pub fn toggle_by_tag(&mut self, tag: &str) -> Vec<DoorAudioCue> {
+        let needle = tag.trim();
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let target_open = self
+            .doors
+            .iter()
+            .find(|d| {
+                d.story_tag
+                    .as_deref()
+                    .is_some_and(|t| t.eq_ignore_ascii_case(needle))
+            })
+            .is_some_and(|d| !d.phase.is_open_or_opening());
+        self.set_open_by_tag(needle, target_open)
+    }
+
     /// Binds `story_tag` and `lock_state` onto the nearest untagged discovered door whose rest
     /// bounding-box center lies within `max_radius_uu` of `anchor_uu` (**UNVERIFIED** host binding).
     ///
@@ -1763,11 +1842,40 @@ impl DoorsState {
     /// Advances all animating doors by `dt` seconds and resolves collision toggling safely against the player's
     /// location and shape (never re-enabling collision while the player overlaps the closed doorway bounds).
     pub fn step(&mut self, dt: f32, player_location: V3, player_shape: &Shape) -> Vec<DoorTransformUpdate> {
+        self.step_with_rider_carry(dt, player_location, player_shape)
+            .updates
+    }
+
+    /// Advances all animating doors and elevators by `dt` seconds, keeping elevator platform
+    /// collision permanently enabled across `0.0..=1.0` travel and computing the exact
+    /// `rider_carry_delta` for a player standing atop a moving elevator deck (`UNVERIFIED`).
+    pub fn step_with_rider_carry(
+        &mut self,
+        dt: f32,
+        player_location: V3,
+        player_shape: &Shape,
+    ) -> DoorStepResult {
         if self.doors.is_empty() || !dt.is_finite() || dt <= 0.0 {
-            return Vec::new();
+            return DoorStepResult {
+                updates: Vec::new(),
+                rider_carry_delta: [0.0, 0.0, 0.0],
+                carried_door_index: None,
+            };
         }
+        let (player_radius, player_half_height) = match *player_shape {
+            Shape::Cylinder { radius, half_height }
+            | Shape::Capsule { radius, half_height } => (radius.max(0.0), half_height.max(0.0)),
+            _ => (0.0, 0.0),
+        };
+        let player_feet_z = player_location[2] - player_half_height;
+        let mut rider_carry_delta = [0.0, 0.0, 0.0];
+        let mut carried_door_index = None;
         let mut updates = Vec::new();
-        for door in &mut self.doors {
+        for idx in 0..self.doors.len() {
+            let is_elevator = self.policy_at(idx).class == DoorInteractivityClass::Elevator;
+            let door = &mut self.doors[idx];
+            let prev_min = door.world_min;
+            let prev_max = door.world_max;
             let duration = if door.travel_seconds.is_finite() && door.travel_seconds > 1e-4 {
                 door.travel_seconds
             } else {
@@ -1800,7 +1908,11 @@ impl DoorsState {
                 DoorPhase::Open | DoorPhase::Closed => {}
             }
 
-            let want_collision = if door.progress >= COLLISION_OPEN_THRESHOLD {
+            // Vertical/platform elevators MUST keep collision enabled throughout their entire
+            // travel range (`0.0..=1.0`) so standing players never fall through the deck!
+            let want_collision = if is_elevator {
+                true
+            } else if door.progress >= COLLISION_OPEN_THRESHOLD {
                 false
             } else if door.collision_enabled {
                 true
@@ -1823,6 +1935,32 @@ impl DoorsState {
                 let affine = door.affine_at(smoothstep(door.progress));
                 if moved {
                     door.refresh_world_bounds(&affine);
+                    if is_elevator && carried_door_index.is_none() {
+                        let prev_top = f64::from(prev_max[2]);
+                        let pad = player_radius + 4.0;
+                        let on_deck_xy = player_location[0] >= f64::from(prev_min[0]) - pad
+                            && player_location[0] <= f64::from(prev_max[0]) + pad
+                            && player_location[1] >= f64::from(prev_min[1]) - pad
+                            && player_location[1] <= f64::from(prev_max[1]) + pad;
+                        let dz_from_top = player_feet_z - prev_top;
+                        let new_top = f64::from(door.world_max[2]);
+                        let step_dz = new_top - prev_top;
+                        let downward_grace = if step_dz < 0.0 {
+                            step_dz.abs() + 24.0
+                        } else {
+                            24.0
+                        };
+                        if on_deck_xy && dz_from_top >= -12.0 && dz_from_top <= downward_grace {
+                            let prev_cx = 0.5 * (f64::from(prev_min[0]) + f64::from(prev_max[0]));
+                            let prev_cy = 0.5 * (f64::from(prev_min[1]) + f64::from(prev_max[1]));
+                            let new_cx =
+                                0.5 * (f64::from(door.world_min[0]) + f64::from(door.world_max[0]));
+                            let new_cy =
+                                0.5 * (f64::from(door.world_min[1]) + f64::from(door.world_max[1]));
+                            rider_carry_delta = [new_cx - prev_cx, new_cy - prev_cy, step_dz];
+                            carried_door_index = Some(idx);
+                        }
+                    }
                 }
                 updates.push(DoorTransformUpdate {
                     key: door.key,
@@ -1844,7 +1982,11 @@ impl DoorsState {
             }
         }
         self.refresh_aimed_prompt();
-        updates
+        DoorStepResult {
+            updates,
+            rider_carry_delta,
+            carried_door_index,
+        }
     }
 }
 
@@ -3567,7 +3709,15 @@ pub fn seed_early_game_story_interactables(map_stem: &str) -> StoryInteractables
                 Some("flynt_ship_lift".to_string()),
             )
             .with_prompt("[E] Activate Ship Lift")
-            .with_auto_open_door(true),
+            .with_auto_open_door(true)
+            .with_repeatable(true),
+            StoryInteractable::power_switch(
+                "claptrap_barge_travel",
+                "Claptrap's Barge",
+                [4650.0, 1180.0, 280.0],
+                None,
+            )
+            .with_prompt("[E] Travel to Three Horns - Divide"),
         ],
         "ice_p" => vec![
             // UNVERIFIED host stand-in positions for Three Horns Divide power core & barrier.
@@ -3579,6 +3729,14 @@ pub fn seed_early_game_story_interactables(map_stem: &str) -> StoryInteractables
             )
             .with_prompt("[E] Pick Up Power Core")
             .with_target_door_tag("three_horns_gate"),
+            StoryInteractable::power_switch(
+                "three_horns_power_core_socket",
+                "Power Core Socket",
+                [980.0, -180.0, 150.0],
+                Some("catch_a_ride_unlock".to_string()),
+            )
+            .with_prompt("[E] Insert Power Core")
+            .with_auto_open_door(true),
             StoryInteractable::destructible_fuse_box(
                 "three_horns_fuse_box",
                 "Barrier Fuse Box",
@@ -3586,6 +3744,14 @@ pub fn seed_early_game_story_interactables(map_stem: &str) -> StoryInteractables
                 120.0,
                 Some("three_horns_barrier".to_string()),
             ),
+            StoryInteractable::power_switch(
+                "sanctuary_main_gate_buzzer",
+                "Sanctuary Gate Buzzer",
+                [2450.0, 420.0, 165.0],
+                Some("sanctuary_main_gate".to_string()),
+            )
+            .with_prompt("[E] Open Sanctuary Gate")
+            .with_auto_open_door(true),
         ],
         "sanctuary_p" => vec![
             // UNVERIFIED host stand-in positions for Sanctuary main gate controls.
