@@ -485,7 +485,9 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         let sun_ndotl = max(dot(unit_n, sun_dir), 0.0);
         let rt_shadow = sample_terrain_directional_shadow(in.world_pos, geom_n, sun_dir);
         let shadow_strength = clamp(shadow_u.shadow_params.x, 0.0, 1.0);
-        let sun_vis = mix(1.0, rt_shadow * rt_shadow, shadow_strength);
+        // Linear directional shadow attenuation matching UE3 `LightAttenuationTexture` semantics
+        // (avoids squaring PCF penumbras to `rt_shadow * rt_shadow`).
+        let sun_vis = mix(1.0, rt_shadow, shadow_strength);
         sun_term = frame.sun_color_fog_end.rgb * (sun_ndotl * sun_vis);
         if (sun_ndotl > 0.0 && sun_vis > 0.0) {
             let rdotl = max(dot(reflect_dir, sun_dir), 0.0);
