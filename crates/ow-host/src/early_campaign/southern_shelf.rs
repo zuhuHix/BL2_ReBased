@@ -35,6 +35,28 @@ pub struct CookedChapter2Anchors {
 }
 
 impl CookedChapter2Anchors {
+    /// Cooked `GATE_SEQUENCE.SeqAct_Interp_14` duration (s) for Liar's Berg gate (`InterpActor_19`,
+    /// `CorrugatedGateHoles`; host animation timing **UNVERIFIED** live).
+    pub const LIARS_BERG_GATE_INTERP_SEC: f32 = 5.71;
+    /// Cooked `SeqAct_Interp_5` duration (s) for Hammerlock's Liar's Berg gate (`InterpActor_195`;
+    /// host animation timing **UNVERIFIED** live).
+    pub const HAMMERLOCK_GATE_INTERP_SEC: f32 = 6.0;
+    /// Cooked `SeqAct_Interp_2` duration (s) for the Boom & Bewm drawbridge (`InterpActor_115` /
+    /// `InterpActor_66`; host animation timing **UNVERIFIED** live).
+    pub const BOOM_DRAWBRIDGE_INTERP_SEC: f32 = 12.05;
+    /// Cooked `SeqAct_Interp_6` duration (s) for the destroyed Boom & Bewm arena gate
+    /// (`InterpActor_182` / `InterpActor_183` `FlyntMainGateDestroyed`; **UNVERIFIED** live).
+    pub const BOOM_ARENA_GATE_INTERP_SEC: f32 = 10.48;
+    /// Cooked `SeqAct_Interp_15` / `InterpData_7` duration (s) for Captain Flynt's ship hoist
+    /// (`WillowInteractiveObject_4` `GenericFloorLever`; **UNVERIFIED** live).
+    pub const FLYNT_HOIST_INTERP_SEC: f32 = 7.46;
+    /// Cooked `SeqAct_Interp_8` / `InterpData_15` duration (s) for `WillowElevator_1` ascent
+    /// (**UNVERIFIED** live).
+    pub const FLYNT_ELEVATOR_INTERP_SEC: f32 = 2.01;
+    /// Cooked `WillowElevator_1` vertical Z-travel distance (uu, `InterpData_15` `+292 uu` ascent;
+    /// **UNVERIFIED** live).
+    pub const FLYNT_ELEVATOR_Z_TRAVEL_UU: f32 = 292.0;
+
     /// Returns a copy with any non-finite coordinate cleared to `None`.
     pub fn sanitized(self) -> Self {
         Self {
@@ -49,16 +71,31 @@ impl CookedChapter2Anchors {
         }
     }
 
+    /// Returns the number of populated finite Chapter 2 anchors (`0..=8`).
+    pub fn anchor_count(&self) -> usize {
+        [
+            self.hammerlock,
+            self.claptrap_ep2,
+            self.boom_bewm_arena,
+            self.bewm_arena,
+            self.big_bertha_turret,
+            self.captain_flynt_arena,
+            self.liars_berg_switch,
+            self.flynt_elevator_lever,
+        ]
+        .into_iter()
+        .filter(|slot| slot.is_some_and(is_finite_vec3))
+        .count()
+    }
+
+    /// Returns `true` when all 8 cooked Chapter 2 landmark anchors are populated and finite.
+    pub fn is_complete(&self) -> bool {
+        self.anchor_count() == 8
+    }
+
     /// Returns `true` when at least one finite Chapter 2 anchor coordinate is populated.
     pub fn has_any(&self) -> bool {
-        self.hammerlock.is_some_and(is_finite_vec3)
-            || self.claptrap_ep2.is_some_and(is_finite_vec3)
-            || self.boom_bewm_arena.is_some_and(is_finite_vec3)
-            || self.bewm_arena.is_some_and(is_finite_vec3)
-            || self.big_bertha_turret.is_some_and(is_finite_vec3)
-            || self.captain_flynt_arena.is_some_and(is_finite_vec3)
-            || self.liars_berg_switch.is_some_and(is_finite_vec3)
-            || self.flynt_elevator_lever.is_some_and(is_finite_vec3)
+        self.anchor_count() > 0
     }
 }
 
@@ -72,6 +109,7 @@ pub(super) struct Chapter2AnchorCandidates {
     pub(super) big_bertha_turret: Vec<(String, [f32; 3])>,
     pub(super) captain_flynt_arena: Vec<(String, [f32; 3])>,
     pub(super) liars_berg_fuse_box: Vec<(String, [f32; 3])>,
+    pub(super) liars_berg_electrical_box: Vec<(String, [f32; 3])>,
     pub(super) liars_berg_switch_fallback: Vec<(String, [f32; 3])>,
     pub(super) flynt_elevator_lever: Vec<(String, [f32; 3])>,
 }
@@ -86,17 +124,34 @@ impl Chapter2AnchorCandidates {
             .or_else(|| pick(&mut self.claptrap_ep2_fallback));
         let bewm_arena = pick(&mut self.bewm_arena);
         let boom_bewm_arena = pick(&mut self.boom_primary).or(bewm_arena);
-        let liars_berg_switch =
-            pick(&mut self.liars_berg_fuse_box).or_else(|| pick(&mut self.liars_berg_switch_fallback));
+        let captain_flynt_arena = pick(&mut self.captain_flynt_arena);
+        let liars_berg_switch = pick(&mut self.liars_berg_fuse_box)
+            .or_else(|| pick(&mut self.liars_berg_electrical_box))
+            .or_else(|| pick(&mut self.liars_berg_switch_fallback));
+        // When multiple `GenericFloorLever` actors exist (e.g. Captain Flynt's ship hoist lever
+        // vs Matchstick's side-quest lever), prefer the one closest to Captain Flynt's arena so
+        // export numbering never hijacks the ship hoist (`UNVERIFIED` host disambiguation).
+        let flynt_elevator_lever = if let Some(flynt_pos) = captain_flynt_arena
+            && self.flynt_elevator_lever.len() > 1
+        {
+            self.flynt_elevator_lever.sort_by(|a, b| {
+                let da = dist_sq_f64(a.1, flynt_pos).unwrap_or(f64::INFINITY);
+                let db = dist_sq_f64(b.1, flynt_pos).unwrap_or(f64::INFINITY);
+                da.total_cmp(&db).then_with(|| a.0.cmp(&b.0))
+            });
+            self.flynt_elevator_lever.first().map(|(_, pos)| *pos)
+        } else {
+            pick(&mut self.flynt_elevator_lever)
+        };
         CookedChapter2Anchors {
             hammerlock: pick(&mut self.hammerlock),
             claptrap_ep2,
             boom_bewm_arena,
             bewm_arena,
             big_bertha_turret: pick(&mut self.big_bertha_turret),
-            captain_flynt_arena: pick(&mut self.captain_flynt_arena),
+            captain_flynt_arena,
             liars_berg_switch,
-            flynt_elevator_lever: pick(&mut self.flynt_elevator_lever),
+            flynt_elevator_lever,
         }
         .sanitized()
     }
@@ -143,6 +198,9 @@ pub(super) fn scan_package_for_chapter2_anchors(pkg: &Package, out: &mut Chapter
         let Some(location) = anchor_prop_vec3(&entries, "Location") else {
             continue;
         };
+        if !is_finite_vec3(location) {
+            continue;
+        }
         let sort_key = format!("{pkg_key}:{}", obj_path.to_ascii_lowercase());
 
         if is_interactive {
@@ -208,6 +266,9 @@ pub(super) fn scan_package_for_chapter2_anchors(pkg: &Package, out: &mut Chapter
             {
                 out.big_bertha_turret.push((sort_key.clone(), location));
             }
+            if matches_any("pop_electricalbox") || matches_any("electricalbox") {
+                out.liars_berg_electrical_box.push((sort_key.clone(), location));
+            }
             if matches_any("popdef_flynt")
                 || matches_any("pawn_flynt")
                 || matches_any("captainflynt")
@@ -270,26 +331,6 @@ pub(super) fn init_chapter2_southern_shelf(
         save.mark_mission_ready_to_turn_in(MISSION_CLEANING_UP_THE_BERG);
     }
 
-    let berg_cleared = matches!(
-        save.mission_status(MISSION_CLEANING_UP_THE_BERG),
-        MissionSaveStatus::ReadyToTurnIn | MissionSaveStatus::Completed
-    ) || save.has_story_flag(FLAG_LIARS_BERG_CLEARED);
-    if berg_cleared {
-        save.mark_story_flag(FLAG_LIARS_BERG_CLEARED);
-    }
-    let fuse_destroyed = save.has_story_flag(FLAG_LIARS_BERG_POWER_ON);
-    if save.mission_status(MISSION_CLEANING_UP_THE_BERG) == MissionSaveStatus::Completed
-        || fuse_destroyed
-    {
-        save.record_boss_intro_shown(BOSS_ID_SIR_HAMMERLOCK);
-        save.mark_story_flag(FLAG_HAMMERLOCK_MET);
-    }
-    let boom_bewm_defeated = save.is_boss_defeated(BOSS_ID_BOOM_BEWM)
-        || save.has_story_flag(FLAG_BOOM_BEWM_DEFEATED);
-    if boom_bewm_defeated {
-        save.record_boss_defeated(BOSS_ID_BOOM_BEWM);
-        save.mark_story_flag(FLAG_BOOM_BEWM_DEFEATED);
-    }
     let flynt_defeated = save.is_boss_defeated(BOSS_ID_CAPTAIN_FLYNT)
         || save.has_story_flag(FLAG_CAPTAIN_FLYNT_DEFEATED)
         || save.has_story_flag(FLAG_CAPTAIN_FLYNT_DEFEATED_ALIAS)
@@ -298,7 +339,40 @@ pub(super) fn init_chapter2_southern_shelf(
         save.record_boss_defeated(BOSS_ID_CAPTAIN_FLYNT);
         save.mark_story_flag(FLAG_CAPTAIN_FLYNT_DEFEATED);
         save.mark_story_flag(FLAG_CAPTAIN_FLYNT_DEFEATED_ALIAS);
+        save.mark_story_flag(FLAG_FLYNT_ELEVATOR_ACTIVATED);
         save.mark_story_flag(FLAG_SOUTHERN_SHELF_EXIT_UNLOCKED);
+    }
+
+    // Monotonic Chapter 2 save-state consistency: defeating a later boss implies all earlier
+    // mandatory gates (Liar's Berg raid, Hammerlock eye repair, fuse box, Boom & Bewm) are cleared
+    // so reloading a mid/late Chapter 2 save never leaves stale blockers or respawns (`UNVERIFIED`).
+    let boom_bewm_defeated = save.is_boss_defeated(BOSS_ID_BOOM_BEWM)
+        || save.has_story_flag(FLAG_BOOM_BEWM_DEFEATED)
+        || flynt_defeated;
+    if boom_bewm_defeated {
+        save.record_boss_defeated(BOSS_ID_BOOM_BEWM);
+        save.mark_story_flag(FLAG_BOOM_BEWM_DEFEATED);
+    }
+
+    let fuse_destroyed = save.has_story_flag(FLAG_LIARS_BERG_POWER_ON) || boom_bewm_defeated;
+    if fuse_destroyed {
+        save.mark_story_flag(FLAG_LIARS_BERG_POWER_ON);
+    }
+
+    let berg_cleared = matches!(
+        save.mission_status(MISSION_CLEANING_UP_THE_BERG),
+        MissionSaveStatus::ReadyToTurnIn | MissionSaveStatus::Completed
+    ) || save.has_story_flag(FLAG_LIARS_BERG_CLEARED)
+        || fuse_destroyed;
+    if berg_cleared {
+        save.mark_story_flag(FLAG_LIARS_BERG_CLEARED);
+    }
+    if save.mission_status(MISSION_CLEANING_UP_THE_BERG) == MissionSaveStatus::Completed
+        || fuse_destroyed
+    {
+        save.record_boss_intro_shown(BOSS_ID_SIR_HAMMERLOCK);
+        save.mark_story_flag(FLAG_HAMMERLOCK_MET);
+        save.unlock_fast_travel("Station_LiarsBerg");
     }
 
     // Friendly Sir Hammerlock & Claptrap at Liar's Berg cleanly ahead-left of spawn, clear of
@@ -424,12 +498,24 @@ impl EarlyCampaignController {
         let flynt_done = self.save.is_boss_defeated(BOSS_ID_CAPTAIN_FLYNT)
             || self.save.has_story_flag(FLAG_CAPTAIN_FLYNT_DEFEATED);
 
+        let set_actor_yaw = |actors: &mut [ManagedStoryActor], id: &str, yaw: f32| {
+            if yaw.is_finite()
+                && let Some(actor) = actors.iter_mut().find(|a| a.id == id)
+            {
+                actor.yaw_rad = yaw;
+            }
+        };
+
         if let Some(pos) = sanitized.hammerlock {
             self.set_actor_feet("sir_hammerlock", pos);
             let berg_yaw = yaw_toward_f32(pos, self.spawn_origin_uu, self.spawn_yaw_rad);
+            set_actor_yaw(&mut self.actors, "sir_hammerlock", berg_yaw);
             self.set_actor_feet("liars_berg_bandit_1", anchor_yaw(pos, berg_yaw, [420.0, -170.0, 0.0]));
             self.set_actor_feet("liars_berg_bandit_2", anchor_yaw(pos, berg_yaw, [460.0, 175.0, 0.0]));
             self.set_actor_feet("liars_berg_bandit_3", anchor_yaw(pos, berg_yaw, [600.0, 0.0, 0.0]));
+            set_actor_yaw(&mut self.actors, "liars_berg_bandit_1", berg_yaw);
+            set_actor_yaw(&mut self.actors, "liars_berg_bandit_2", berg_yaw);
+            set_actor_yaw(&mut self.actors, "liars_berg_bandit_3", berg_yaw);
             let ct_target = if flynt_done {
                 self.portal_position_for_destination("Ice_P")
                     .map(|p| anchor_yaw(p, self.spawn_yaw_rad, [-110.0, -70.0, 0.0]))
@@ -438,22 +524,36 @@ impl EarlyCampaignController {
                 anchor_yaw(pos, berg_yaw, [110.0, 95.0, 0.0])
             };
             self.set_actor_feet("claptrap", ct_target);
+            set_actor_yaw(&mut self.actors, "claptrap", berg_yaw);
         }
 
         if let Some(pos) = sanitized.claptrap_ep2
             && !flynt_done
         {
             self.set_actor_feet("claptrap", pos);
+            let ct_yaw = yaw_toward_f32(
+                pos,
+                self.spawn_origin_uu,
+                self.spawn_yaw_rad + std::f32::consts::PI,
+            );
+            set_actor_yaw(&mut self.actors, "claptrap", ct_yaw);
         }
 
         if let Some(pos) = sanitized.liars_berg_switch {
             self.set_interactable_pos(INTERACTABLE_LIARS_BERG_FUSE_BOX, pos);
         }
 
+        let bb_approach_ref = sanitized
+            .liars_berg_switch
+            .or(sanitized.hammerlock)
+            .unwrap_or(self.spawn_origin_uu);
         if let Some(pos) = sanitized.boom_bewm_arena {
             self.set_actor_feet("boom", pos);
+            let boom_yaw = yaw_toward_f32(pos, bb_approach_ref, self.spawn_yaw_rad + std::f32::consts::PI);
+            set_actor_yaw(&mut self.actors, "boom", boom_yaw);
             if sanitized.bewm_arena.is_none() {
                 self.set_actor_feet("bewm", anchor_yaw(pos, self.spawn_yaw_rad, [100.0, 180.0, 0.0]));
+                set_actor_yaw(&mut self.actors, "bewm", boom_yaw);
             }
             if sanitized.big_bertha_turret.is_none() {
                 self.set_interactable_pos(
@@ -465,6 +565,8 @@ impl EarlyCampaignController {
 
         if let Some(pos) = sanitized.bewm_arena {
             self.set_actor_feet("bewm", pos);
+            let bewm_yaw = yaw_toward_f32(pos, bb_approach_ref, self.spawn_yaw_rad + std::f32::consts::PI);
+            set_actor_yaw(&mut self.actors, "bewm", bewm_yaw);
         }
 
         if let Some(pos) = sanitized.big_bertha_turret {
@@ -501,6 +603,18 @@ impl EarlyCampaignController {
             self.set_actor_feet("captain_flynt", pos);
             self.set_actor_feet("flynt_psycho_1", anchor_yaw(pos, self.spawn_yaw_rad, [-130.0, -140.0, 0.0]));
             self.set_actor_feet("flynt_marauder_1", anchor_yaw(pos, self.spawn_yaw_rad, [-130.0, 140.0, 0.0]));
+            let flynt_approach_ref = sanitized
+                .flynt_elevator_lever
+                .or(sanitized.boom_bewm_arena)
+                .unwrap_or(self.spawn_origin_uu);
+            let flynt_yaw = yaw_toward_f32(
+                pos,
+                flynt_approach_ref,
+                self.spawn_yaw_rad + std::f32::consts::PI,
+            );
+            set_actor_yaw(&mut self.actors, "captain_flynt", flynt_yaw);
+            set_actor_yaw(&mut self.actors, "flynt_psycho_1", flynt_yaw);
+            set_actor_yaw(&mut self.actors, "flynt_marauder_1", flynt_yaw);
         }
 
         self
@@ -509,6 +623,64 @@ impl EarlyCampaignController {
     /// Returns the active Chapter 2 cooked landmark anchors attached to this controller.
     pub fn cooked_chapter2_anchors(&self) -> CookedChapter2Anchors {
         self.cooked_ch2_anchors
+    }
+
+    /// Returns the active Chapter 2 (`SouthernShelf_P`) story beat (`1..=5`), or `0` when not in
+    /// Chapter 2 (`UNVERIFIED` host progression index):
+    /// - `1`: Arrival from `Glacial_P` (`WaterfrontToGlacial`) -> clear Liar's Berg bandits
+    /// - `2`: Meet Sir Hammerlock (title card, eye repair, starter shield, Liar's Berg vendors) ->
+    ///   accept *Best Minion Ever* -> destroy electric fence fuse box
+    /// - `3`: Southern Shelf tundra -> Boom & Bewm + Big Bertha dual-boss arena
+    /// - `4`: Ascend to Flynt's ship (hoist/elevator lever) -> defeat Captain Flynt
+    /// - `5`: Board Claptrap's ship -> travel to `Ice_P` (`WaterfrontToIce`)
+    pub fn chapter2_beat_index(&self) -> u8 {
+        if self.mode != MapMode::Chapter2SouthernShelf {
+            return 0;
+        }
+        if self.chapter2_ship_exit_unlocked() {
+            return 5;
+        }
+        if self.save.is_boss_defeated(BOSS_ID_BOOM_BEWM)
+            || self.save.has_story_flag(FLAG_BOOM_BEWM_DEFEATED)
+        {
+            return 4;
+        }
+        if self.save.has_story_flag(FLAG_LIARS_BERG_POWER_ON) {
+            return 3;
+        }
+        let berg = self.save.mission_status(MISSION_CLEANING_UP_THE_BERG);
+        if matches!(berg, MissionSaveStatus::ReadyToTurnIn | MissionSaveStatus::Completed)
+            || self.save.has_story_flag(FLAG_LIARS_BERG_CLEARED)
+        {
+            return 2;
+        }
+        1
+    }
+
+    /// Returns `true` once Beat 2's Sir Hammerlock eye-repair / Liar's Berg clear unlocks the
+    /// Liar's Berg vending machines (`VendingMachine_HealthItems`, `VendingMachine_Weapons`,
+    /// `VendingMachine_GrenadesAndAmmo`; **UNVERIFIED** host progression flag).
+    pub fn chapter2_liars_berg_vendors_unlocked(&self) -> bool {
+        self.mode == MapMode::Chapter2SouthernShelf
+            && (self.save.has_story_flag(FLAG_HAMMERLOCK_MET)
+                || self.save.mission_status(MISSION_CLEANING_UP_THE_BERG)
+                    == MissionSaveStatus::Completed)
+    }
+
+    /// Returns `true` once Beat 4's Captain Flynt ship hoist / elevator lever
+    /// (`INTERACTABLE_FLYNT_ELEVATOR_LEVER`) has been activated (**UNVERIFIED**).
+    pub fn chapter2_flynt_elevator_activated(&self) -> bool {
+        self.mode == MapMode::Chapter2SouthernShelf
+            && self.save.has_story_flag(FLAG_FLYNT_ELEVATOR_ACTIVATED)
+    }
+
+    /// Returns `true` once Beat 4's Captain Flynt boss encounter is defeated and Beat 5's
+    /// `WaterfrontToIce` ship travel station is unlocked (**UNVERIFIED**).
+    pub fn chapter2_ship_exit_unlocked(&self) -> bool {
+        self.mode == MapMode::Chapter2SouthernShelf
+            && (self.save.has_story_flag(FLAG_SOUTHERN_SHELF_EXIT_UNLOCKED)
+                || self.save.is_boss_defeated(BOSS_ID_CAPTAIN_FLYNT)
+                || self.save.has_story_flag(FLAG_CAPTAIN_FLYNT_DEFEATED))
     }
 
     pub(super) fn is_big_bertha_intact_above_dismount(&self) -> bool {
@@ -531,7 +703,7 @@ impl EarlyCampaignController {
         if newly_met || was_blind {
             self.pending_world_sfx.push(StoryWorldSfxEvent {
                 event_name: WWISE_SEQ_EP02_HAMMERLOCK_EYE_FIX,
-                position_uu: pos_uu,
+                position_uu: sanitize_pos(pos_uu),
                 gain: 0.88,
                 max_distance_uu: 3_000.0,
             });
