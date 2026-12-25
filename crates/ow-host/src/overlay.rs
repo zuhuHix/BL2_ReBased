@@ -485,10 +485,15 @@ pub fn rects_interact_prompt(width: u32, height: u32, prompt: &str) -> Vec<Rect>
 
     let cx = w * 0.5;
     let cy = h * 0.68;
-    let x0 = (cx - banner_w * 0.5).max(8.0);
-    let x1 = (cx + banner_w * 0.5).min(w - 8.0);
-    let y0 = (cy - banner_h * 0.5).max(8.0);
-    let y1 = (cy + banner_h * 0.5).min(h - 8.0);
+    let margin_x = 8.0_f32.min(w * 0.5);
+    let margin_y = 8.0_f32.min(h * 0.5);
+    let x0 = (cx - banner_w * 0.5).max(margin_x);
+    let x1 = (cx + banner_w * 0.5).min(w - margin_x);
+    let y0 = (cy - banner_h * 0.5).max(margin_y);
+    let y1 = (cy + banner_h * 0.5).min(h - margin_y);
+    if x1 <= x0 || y1 <= y0 {
+        return Vec::new();
+    }
 
     let est_glyph_chars = keycap.map_or(0, str::len) + fitted_label.len();
     let mut out = Vec::with_capacity(64 + est_glyph_chars * 8);
@@ -513,6 +518,7 @@ pub fn rects_interact_prompt(width: u32, height: u32, prompt: &str) -> Vec<Rect>
     if !fitted_label.is_empty() {
         push_bitmap_text(&mut out, cursor_x, text_y, scale, &fitted_label, HUD_TEXT_MAIN);
     }
+    clamp_rects_to_viewport(&mut out, width, height);
     out
 }
 
@@ -2899,6 +2905,7 @@ pub fn rects_with_hud(
         let cy = h * 0.62;
         out.push(Rect::new(cx - 24.0, cy - 3.0, cx + 24.0, cy + 3.0, PROMPT_FILL));
     }
+    clamp_rects_to_viewport(&mut out, width, height);
     out
 }
 
@@ -2917,7 +2924,10 @@ pub fn rects(width: u32, height: u32, shot: Option<&ShotView>, view_proj: &Mat4)
     // The weapon placeholder: a body at the lower right and a barrel toward the centre.
     out.push(Rect::new(0.62 * w, 0.80 * h, 0.82 * w, h, BODY));
     out.push(Rect::new(0.58 * w, 0.76 * h, 0.66 * w, 0.82 * h, BARREL));
-    let Some(shot) = shot else { return out };
+    let Some(shot) = shot else {
+        clamp_rects_to_viewport(&mut out, width, height);
+        return out;
+    };
     if shot.this_frame {
         out.push(Rect::new(0.555 * w, 0.725 * h, 0.595 * w, 0.775 * h, FLASH));
     }
@@ -2928,6 +2938,7 @@ pub fn rects(width: u32, height: u32, shot: Option<&ShotView>, view_proj: &Mat4)
         let colour = if shot.damage_known { HIT } else { NOT_YET };
         out.push(Rect::new(px - 4.0, py - 4.0, px + 4.0, py + 4.0, colour));
     }
+    clamp_rects_to_viewport(&mut out, width, height);
     out
 }
 
@@ -5605,6 +5616,24 @@ pub fn early_game_boss_intro_spec(boss_key: &str) -> Option<BossIntroCardSpec> {
                 "CAPTAIN FLYNT",
                 String::new(),
                 BossIntroCardTheme::PyroCaptain,
+            )
+            .with_duration(BOSS_TITLE_WINDOW_SEC),
+        ),
+        "claptrap" => Some(
+            BossIntroCardSpec::new(
+                "claptrap",
+                "CLAPTRAP",
+                String::new(),
+                BossIntroCardTheme::HyperionGold,
+            )
+            .with_duration(BOSS_TITLE_WINDOW_SEC),
+        ),
+        "maya" => Some(
+            BossIntroCardSpec::new(
+                "maya",
+                "MAYA",
+                String::new(),
+                BossIntroCardTheme::ArcticBeast,
             )
             .with_duration(BOSS_TITLE_WINDOW_SEC),
         ),
