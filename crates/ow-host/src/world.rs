@@ -2048,9 +2048,13 @@ pub fn install_physics(world: &mut World, bindings: MatineeBindings) -> Result<(
 ///   - `PHYS_None`: no-op.
 ///   - `PHYS_Interpolating`: delegates to [`physics_step_with_matinee`].
 ///   - `PHYS_Rotating`: runs `ow_world::world::physics::perform_physics_rotating` (§2, UNVERIFIED in game).
-///   - `PHYS_Walking`: runs `ow_world::world::physics::perform_physics_walking` (§4, UNVERIFIED in game).
+///   - `PHYS_Walking`: runs `ow_world::world::physics::perform_physics_walking` (§4, UNVERIFIED in game; skips the
+///     host-`Mover`-driven local player pawn when `NoLevelBaseSearch` is active and `Base` is `None`).
+///   - `PHYS_Falling`: when a `WorldCollisionProvider` is installed, runs
+///     `ow_world::world::physics::perform_physics_falling` (skipping the host-`Mover`-driven local player pawn);
+///     otherwise stays strictly `NotYet` via [`physics_rule`] (UNVERIFIED in game).
 ///   - `PHYS_NavMeshWalking`: runs `ow_world::world::physics::perform_physics_nav_mesh_walking` (§4, UNVERIFIED in game).
-///   - Every other mode (`PHYS_Falling`, `PHYS_Projectile`, ...) stays strictly `NotYet` via [`physics_rule`].
+///   - Every other mode (`PHYS_Projectile`, ...) stays strictly `NotYet` via [`physics_rule`].
 pub fn run_physics_step_with_matinee(
     vm: &mut Vm,
     actor: ObjRef,
