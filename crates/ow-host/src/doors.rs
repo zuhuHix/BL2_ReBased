@@ -52,6 +52,11 @@ pub const BOOM_DRAWBRIDGE_DURATION_SEC: f32 = 12.05;
 /// audio sync remains **UNVERIFIED** in the running game).
 pub const THREE_HORNS_SANCTUARY_GATE_DURATION_SEC: f32 = 6.0;
 
+/// Maximum number of undrained edge-triggered door/elevator audio events retained in
+/// `DoorsState::pending_edge_audio` (oldest events are evicted first so sessions without an active
+/// audio consumer never grow unboundedly; **UNVERIFIED** host safety cap).
+pub const MAX_PENDING_EDGE_AUDIO_EVENTS: usize = 64;
+
 /// Maximum single tick step accepted by [`DoorsState::step_with_rider_carry`] (seconds) to avoid
 /// elevator/door teleportation on frame stalls (**UNVERIFIED** host safety clamp, matching
 /// `camera::MAX_IMPULSE_DT_SEC`).
@@ -1460,6 +1465,22 @@ impl DoorsState {
         &self.pending_edge_audio
     }
 
+    fn push_edge_audio(&mut self, key: ExportKey, event: DoorEdgeAudioEvent) {
+        Self::push_edge_audio_into(&mut self.pending_edge_audio, key, event);
+    }
+
+    fn push_edge_audio_into(
+        queue: &mut Vec<(ExportKey, DoorEdgeAudioEvent)>,
+        key: ExportKey,
+        event: DoorEdgeAudioEvent,
+    ) {
+        if queue.len() >= MAX_PENDING_EDGE_AUDIO_EVENTS {
+            let excess = queue.len() + 1 - MAX_PENDING_EDGE_AUDIO_EVENTS;
+            queue.drain(0..excess);
+        }
+        queue.push((key, event));
+    }
+
     fn policy_at(&self, idx: usize) -> DoorInteractionPolicy {
         self.interactivity.get(idx).copied().unwrap_or_default()
     }
@@ -1618,7 +1639,7 @@ impl DoorsState {
                     DoorAudioCue::Close => DoorEdgeAudioEvent::DoorClose,
                 }
             };
-            self.pending_edge_audio.push((key, edge));
+            self.push_edge_audio(key, edge);
             self.refresh_aimed_prompt();
         }
         cue
@@ -1794,8 +1815,7 @@ impl DoorsState {
             if self.aimed == Some(idx) {
                 self.active_prompt = Some(door.prompt_text());
             }
-            self.pending_edge_audio
-                .push((key, DoorEdgeAudioEvent::LockedRattle));
+            self.push_edge_audio(key, DoorEdgeAudioEvent::LockedRattle);
             return Some(DoorToggleOutcome::Locked);
         }
         let outcome = match door.phase {
@@ -1820,7 +1840,7 @@ impl DoorsState {
                 DoorToggleOutcome::Locked => DoorEdgeAudioEvent::LockedRattle,
             }
         };
-        self.pending_edge_audio.push((key, edge));
+        self.push_edge_audio(key, edge);
         Some(outcome)
     }
 
@@ -1933,6 +1953,7 @@ impl DoorsState {
             if !door.story_tag.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(tag)) {
                 continue;
             }
+            let key = door.key;
             if open {
                 if door.is_locked() {
                     continue;
@@ -1945,7 +1966,7 @@ impl DoorsState {
                     } else {
                         DoorEdgeAudioEvent::DoorOpen
                     };
-                    self.pending_edge_audio.push((door.key, edge));
+                    self.push_edge_audio(key, edge);
                 }
             } else if matches!(door.phase, DoorPhase::Open | DoorPhase::Opening(_)) {
                 door.phase = DoorPhase::Closing(door.progress);
@@ -1955,7 +1976,7 @@ impl DoorsState {
                 } else {
                     DoorEdgeAudioEvent::DoorClose
                 };
-                self.pending_edge_audio.push((door.key, edge));
+                self.push_edge_audio(key, edge);
             }
         }
         if !cues.is_empty() {
@@ -2118,14 +2139,15 @@ impl DoorsState {
             let delta = eff_dt / duration;
             let mut moved = false;
 
+            let door_key = door.key;
+            let mut arrived_elevator = false;
             match door.phase {
                 DoorPhase::Opening(p) => {
                     let next = (p + delta).min(1.0);
                     door.progress = next;
                     door.phase = if next >= 1.0 {
                         if is_elevator {
-                            self.pending_edge_audio
-                                .push((door.key, DoorEdgeAudioEvent::ElevatorArrive));
+                            arrived_elevator = true;
                         }
                         DoorPhase::Open
                     } else {
@@ -2138,8 +2160,7 @@ impl DoorsState {
                     door.progress = next;
                     door.phase = if next <= 0.0 {
                         if is_elevator {
-                            self.pending_edge_audio
-                                .push((door.key, DoorEdgeAudioEvent::ElevatorArrive));
+                            arrived_elevator = true;
                         }
                         DoorPhase::Closed
                     } else {
@@ -2148,6 +2169,13 @@ impl DoorsState {
                     moved = true;
                 }
                 DoorPhase::Open | DoorPhase::Closed => {}
+            }
+            if arrived_elevator {
+                Self::push_edge_audio_into(
+                    &mut self.pending_edge_audio,
+                    door_key,
+                    DoorEdgeAudioEvent::ElevatorArrive,
+                );
             }
 
             // Vertical/platform elevators MUST keep collision enabled throughout their entire

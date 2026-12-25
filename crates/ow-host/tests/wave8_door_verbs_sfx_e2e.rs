@@ -10,8 +10,8 @@ use ow_assets::scene::ExportKey;
 use ow_host::doors::{
     BOOM_DRAWBRIDGE_DURATION_SEC, Door, DoorAudioCue, DoorEdgeAudioEvent, DoorInteractivityClass,
     DoorLockState, DoorPhase, DoorToggleOutcome, DoorsState, FLYNT_ELEVATOR_DURATION_SEC,
-    FLYNT_ELEVATOR_TRAVEL_UU, MAX_DOOR_STEP_DT_SEC, StoryInteractable,
-    THREE_HORNS_SANCTUARY_GATE_DURATION_SEC,
+    FLYNT_ELEVATOR_TRAVEL_UU, MAX_DOOR_STEP_DT_SEC, MAX_PENDING_EDGE_AUDIO_EVENTS,
+    StoryInteractable, THREE_HORNS_SANCTUARY_GATE_DURATION_SEC,
 };
 use ow_host::early_campaign::EarlyCampaignController;
 use ow_host::fast_travel_station::LevelTravelPortalSet;
@@ -399,6 +399,19 @@ fn locked_door_attempt_emits_single_rattle_without_moving() {
     );
     // Draining again returns empty (no phantom repeat).
     assert!(doors.drain_edge_audio_events().is_empty());
+
+    // Queue cap: repeated locked attempts without draining never exceed MAX_PENDING_EDGE_AUDIO_EVENTS.
+    for _ in 0..(MAX_PENDING_EDGE_AUDIO_EVENTS + 20) {
+        assert_eq!(doors.try_toggle_index(0), Some(DoorToggleOutcome::Locked));
+    }
+    assert_eq!(
+        doors.peek_edge_audio_events().len(),
+        MAX_PENDING_EDGE_AUDIO_EVENTS
+    );
+    let drained = doors.drain_edge_audio_events();
+    assert_eq!(drained.len(), MAX_PENDING_EDGE_AUDIO_EVENTS);
+    assert!(drained.iter().all(|(k, e)| *k == key && *e == DoorEdgeAudioEvent::LockedRattle));
+    assert!(doors.peek_edge_audio_events().is_empty());
 }
 
 #[test]
