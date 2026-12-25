@@ -55,9 +55,9 @@ pub const WEATHER_PSA_MAX_STRETCH: f32 = 3.2;
 pub const SCREEN_SNOW_SPLAT_EXPOSURE_THRESHOLD: f32 = 0.25;
 
 /// Maximum frame delta-time step (seconds, `UNVERIFIED` dt-spike clamp) accepted by
-/// [`AmbientVfxState::step`] and [`AmbientVfxState::update_weather_exposure`] so pause hitches
-/// never teleport weather pools or lens-splat erosion.
-pub const MAX_AMBIENT_STEP_DT_S: f32 = 0.1;
+/// [`AmbientVfxState::step`] and [`AmbientVfxState::update_weather_exposure`] (`0.25 s`, preserving
+/// the `play::tests` stall-clamp contract so pause hitches never teleport weather pools or lens splats).
+pub const MAX_AMBIENT_STEP_DT_S: f32 = 0.25;
 
 /// Fixed inline slot cap for `Part_Snow_Screen` camera-lens melting snow splats (**UNVERIFIED**).
 pub const MAX_SCREEN_SNOW_SPLATS: usize = 16;
@@ -2322,7 +2322,7 @@ impl AmbientVfxState {
 
     /// Deterministically advances ambient animation time, pre-allocated weather pools, and inline
     /// transient ring buffer in-place by `dt` seconds with **zero heap allocations** (clamped to
-    /// [`MAX_AMBIENT_STEP_DT_S`] = `0.1 s`, `UNVERIFIED`, and finite-guarded).
+    /// [`MAX_AMBIENT_STEP_DT_S`] = `0.25 s`, `UNVERIFIED`, and finite-guarded).
     pub fn step(&mut self, dt: f32) {
         if !dt.is_finite() || dt <= 0.0 {
             return;

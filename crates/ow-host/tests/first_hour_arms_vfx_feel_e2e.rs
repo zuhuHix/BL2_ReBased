@@ -228,11 +228,12 @@ fn equip_holster_reload_and_melee_curves_are_continuous_with_zero_pop() {
 
 #[test]
 fn dt_spike_nan_clamping_intro_clearance_and_weapon_socket_transforms_stay_rock_solid() {
-    // 1. Strict dt <= 0.1 s clamp constants (UNVERIFIED) & intro camera feet clearance (18.0 uu).
+    // 1. Strict dt <= 0.1 s clamp constants for arms/viewmodel/vfx and 0.25 s stall clamp for ambient_vfx
+    //    (UNVERIFIED) & intro camera feet clearance (18.0 uu).
     assert!((MAX_CONTINUOUS_FRAME_DT_SECS - 0.1).abs() < 1e-9);
     assert!((VIEWMODEL_MAX_DT_S - 0.1).abs() < 1e-9);
     assert!((VFX_MAX_FRAME_DT_S - 0.1).abs() < 1e-6);
-    assert!((MAX_AMBIENT_STEP_DT_S - 0.1).abs() < 1e-6);
+    assert!((MAX_AMBIENT_STEP_DT_S - 0.25).abs() < 1e-6);
     assert!((INTRO_CAMERA_MIN_FEET_CLEARANCE_UU - 18.0).abs() < 1e-9);
 
     // 2. ViewModelSway clamps dt = 5.0 identically to dt = 0.1 and ignores NaN/Inf.
