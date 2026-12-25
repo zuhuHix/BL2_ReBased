@@ -581,10 +581,89 @@ impl EarlyCampaignController {
             gain: 0.90,
             max_distance_uu: 6_000.0,
         });
+        if self.save.mark_story_flag("ep3_vo_bridge_collapse") {
+            self.queue_dialog_with_event(
+                "Angel",
+                "Echo-Angel",
+                "[UNVERIFIED] Angel instructs the Vault Hunter to use a Catch-A-Ride vehicle to clear the collapsed bridge.",
+                DialogDelivery {
+                    is_echo: true,
+                    priority: 90,
+                    duration_sec: 3.6,
+                },
+                Some(constants::VO_EP3_BRIDGE_COLLAPSE),
+            );
+        }
         self.pending_kismet_signals
             .push(StoryKismetSignal::RemoteEvent(
                 "ep3_bridge_collapse".to_string(),
             ));
+        true
+    }
+
+    /// Returns the canonical slice of verified cooked Wwise VO event names wired for Chapter 3
+    /// (`Ice_P` / Three Horns Divide; host trigger timings remain **UNVERIFIED** against the
+    /// running game).
+    pub const fn chapter3_cooked_vo_events() -> &'static [&'static str] {
+        constants::CHAPTER3_COOKED_VO_EVENTS
+    }
+
+    /// Triggers a one-shot Chapter 3 (`Ice_P` / Three Horns Divide) story beat VO cue idempotently
+    /// via persistent story flags so repeated ticks or save/reloads never spam duplicate lines
+    /// (**UNVERIFIED** host trigger timing).
+    ///
+    /// Supported beat tags:
+    /// - `"arrival_angel"` (Angel arrival briefing on Three Horns Divide & Catch-A-Ride)
+    /// - `"bridge_collapse"` (Angel Catch-A-Ride bridge-jump cue)
+    /// - `"sanctuary_gate_davis"` (Lt. Davis outer gate Power Core confirmation)
+    pub fn trigger_chapter3_story_beat_vo(&mut self, beat_tag: &str) -> bool {
+        if self.mode != MapMode::Chapter3ThreeHornsDivide {
+            return false;
+        }
+        let norm = beat_tag.trim().to_ascii_lowercase();
+        let (flag, speaker, portrait, subtitle, delivery, event_name) = match norm.as_str() {
+            "arrival_angel" | "three_horns_arrival" => (
+                "ep3_vo_arrival_angel",
+                "Angel",
+                "Echo-Angel",
+                "[UNVERIFIED] Angel briefs the Vault Hunter on reaching Sanctuary via Three Horns Divide.",
+                DialogDelivery {
+                    is_echo: true,
+                    priority: 86,
+                    duration_sec: 3.8,
+                },
+                constants::VO_EP3_ARRIVAL_ANGEL,
+            ),
+            "bridge_collapse" | "bridge_jump" => (
+                "ep3_vo_bridge_collapse",
+                "Angel",
+                "Echo-Angel",
+                "[UNVERIFIED] Angel instructs the Vault Hunter to use a Catch-A-Ride vehicle to clear the collapsed bridge.",
+                DialogDelivery {
+                    is_echo: true,
+                    priority: 90,
+                    duration_sec: 3.6,
+                },
+                constants::VO_EP3_BRIDGE_COLLAPSE,
+            ),
+            "sanctuary_gate_davis" | "outer_gate_davis" => (
+                "ep3_vo_sanctuary_gate_davis",
+                "Lt. Davis",
+                "Echo-Generic",
+                "[UNVERIFIED] Lt. Davis hails from Sanctuary's outer gate requesting the replacement Power Core.",
+                DialogDelivery {
+                    is_echo: true,
+                    priority: 88,
+                    duration_sec: 3.4,
+                },
+                constants::VO_EP3_SANCTUARY_GATE_DAVIS,
+            ),
+            _ => return false,
+        };
+        if !self.save.mark_story_flag(flag) {
+            return false;
+        }
+        self.queue_dialog_with_event(speaker, portrait, subtitle, delivery, Some(event_name));
         true
     }
 
