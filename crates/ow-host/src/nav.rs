@@ -353,8 +353,13 @@ impl NavMap {
             usize::try_from(g.x_cells).ok()?,
             usize::try_from(g.y_cells).ok()?,
         );
-        let fx = (p[0] - f64::from(g.origin[0])) / f64::from(g.cell_size[0]);
-        let fy = (p[1] - f64::from(g.origin[1])) / f64::from(g.cell_size[1]);
+        let cell_x = f64::from(g.cell_size[0]);
+        let cell_y = f64::from(g.cell_size[1]);
+        if !cell_x.is_finite() || cell_x <= 0.0 || !cell_y.is_finite() || cell_y <= 0.0 {
+            return None;
+        }
+        let fx = (p[0] - f64::from(g.origin[0])) / cell_x;
+        let fy = (p[1] - f64::from(g.origin[1])) / cell_y;
         if !(fx >= 0.0 && fy >= 0.0) || x_cells == 0 || y_cells == 0 {
             return None;
         }
@@ -539,11 +544,16 @@ impl NavMap {
                     continue;
                 }
                 let there = Self::centroid(mesh, u);
-                let c = cost[t - lo] + dist(here, there);
-                if c < cost[u - lo] {
+                let step_cost = dist(here, there);
+                let h = dist(there, goal);
+                if !step_cost.is_finite() || !h.is_finite() {
+                    continue;
+                }
+                let c = cost[t - lo] + step_cost;
+                if c.is_finite() && c < cost[u - lo] {
                     cost[u - lo] = c;
                     came[u - lo] = t;
-                    open.push(Reverse((Cost(c + dist(there, goal)), u)));
+                    open.push(Reverse((Cost(c + h), u)));
                 }
             }
         }
@@ -2609,6 +2619,12 @@ impl NavStuckDetector {
     /// Number of repath escalations emitted since the last progress or reset.
     pub fn repath_attempts(&self) -> u32 {
         self.repath_attempts
+    }
+
+    /// True if the detector has emitted at least one recovery nudge or repath escalation since
+    /// the last progress or reset (**UNVERIFIED** host stand-in).
+    pub fn is_stalled(&self) -> bool {
+        self.nudge_attempts > 0 || self.repath_attempts > 0
     }
 
     /// Advances stuck detection by `dt_sec` and returns a deterministic [`StuckRecoveryAction`].

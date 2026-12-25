@@ -140,6 +140,8 @@ pub const DEFAULT_STATION_INTERACT_RADIUS_UU: f64 = 350.0;
 pub const DEFAULT_VEHICLE_ENTER_RADIUS_UU: f64 = 320.0;
 /// Time (seconds) a destroyed vehicle wreck lingers before respawn timer finishes (`UNVERIFIED`).
 pub const VEHICLE_DESTROYED_LINGER_SEC: f32 = 4.0;
+/// Duration (seconds) of the Catch-A-Ride digistruct spawn materialization animation (`UNVERIFIED`).
+pub const VEHICLE_DIGISTRUCT_DURATION_SEC: f32 = 1.15;
 
 /// Minimum surface normal Z treated as driveable terrain/ramp instead of a blocking wall (`~56.6` deg; `UNVERIFIED`).
 pub const VEHICLE_WALKABLE_FLOOR_Z: f64 = 0.55;
@@ -1227,6 +1229,10 @@ pub struct VehicleInstance {
     /// When `true` (constructed via [`Self::new_cooked_calibrated`]), applies cooked `AfterburnerPool_*`,
     /// `HandlingDef_*`, `CustomGravityZ = -2400`, seat turret aim limits, and weapon clip/reload cadence.
     use_cooked_handling_profile: bool,
+    /// Catch-A-Ride digistruct spawn materialization progress in `0.0..=1.0` (`1.0` = solid; `UNVERIFIED`).
+    digistruct_progress: f32,
+    /// Live 4-wheel spring-damper suspension compression state (`UNVERIFIED` host stand-in).
+    suspension: VehicleSuspensionState,
 }
 
 impl VehicleInstance {
@@ -1289,6 +1295,8 @@ impl VehicleInstance {
             shield_recharge_rate_per_sec: 0.0,
             time_since_last_damage_sec: 0.0,
             use_cooked_handling_profile: false,
+            digistruct_progress: 1.0,
+            suspension: VehicleSuspensionState::new(),
         }
     }
 
@@ -1312,6 +1320,47 @@ impl VehicleInstance {
     /// True when this vehicle steps with cooked `WillowVehicle` handling/boost/turret calibration.
     pub const fn uses_cooked_handling_profile(&self) -> bool {
         self.use_cooked_handling_profile
+    }
+
+    /// Starts the Catch-A-Ride digistruct materialization animation from `0.0` (`UNVERIFIED`).
+    pub fn begin_digistruct(&mut self) {
+        self.digistruct_progress = 0.0;
+    }
+
+    /// Current Catch-A-Ride digistruct materialization progress in `0.0..=1.0` (`1.0` = fully
+    /// materialized; `UNVERIFIED`).
+    pub fn digistruct_progress(&self) -> f32 {
+        if self.digistruct_progress.is_finite() {
+            self.digistruct_progress.clamp(0.0, 1.0)
+        } else {
+            1.0
+        }
+    }
+
+    /// True while the Catch-A-Ride digistruct spawn animation is still materializing (`UNVERIFIED`).
+    pub fn is_digistructing(&self) -> bool {
+        !self.destroyed && self.digistruct_progress() < 1.0
+    }
+
+    /// Smooth digistruct cyan wireframe emissive pulse in `0.0..=1.0` (peaks at mid-materialization,
+    /// `0.0` once solid; `UNVERIFIED`).
+    pub fn digistruct_emissive_pulse(&self) -> f32 {
+        let p = self.digistruct_progress();
+        if self.destroyed || p >= 1.0 {
+            0.0
+        } else {
+            (4.0 * p * (1.0 - p)).clamp(0.0, 1.0)
+        }
+    }
+
+    /// Snapshot of the live 4-wheel spring-damper suspension state (`UNVERIFIED`).
+    pub const fn suspension_state(&self) -> VehicleSuspensionState {
+        self.suspension
+    }
+
+    /// Live per-wheel suspension compression offsets `[FL, FR, RL, RR]` in uu (`UNVERIFIED`).
+    pub const fn wheel_compression_uu(&self) -> [f64; 4] {
+        self.suspension.compression_uu
     }
 
     /// Returns the cooked `WillowVehicle` calibration profile for this vehicle's chassis.
@@ -1688,7 +1737,11 @@ impl VehicleInstance {
                     if ground_hit.start_solid {
                         continue;
                     }
-                    if ground_hit.blocked() && is_finite_vec3(ground_hit.end) {
+                    if ground_hit.blocked()
+                        && is_finite_vec3(ground_hit.end)
+                        && is_finite_vec3(ground_hit.normal)
+                        && ground_hit.normal[2] >= VEHICLE_WALKABLE_FLOOR_Z
+                    {
                         let surface_z = ground_hit.end[2] - 2.0;
                         let min_allowed_z = safe_pos[2] - EXIT_MAX_DROP_BELOW_VEHICLE_UU;
                         if surface_z >= min_allowed_z && surface_z <= feet_z + 32.0 {
@@ -2002,10 +2055,14 @@ impl VehicleInstance {
         }
         let dt_f32 = dt as f32;
 
-        // Tick destruction wreck timer, turret cooldown, weapon reload/cooling, idle regen, and ram cooldowns.
+        // Tick destruction wreck timer, digistruct spawn animation, turret cooldown, weapon reload/cooling, idle regen, and ram cooldowns.
         if self.destroyed {
             self.respawn_timer_sec = (self.respawn_timer_sec - dt_f32).max(0.0);
         } else {
+            if self.digistruct_progress < 1.0 {
+                let step = dt_f32 / VEHICLE_DIGISTRUCT_DURATION_SEC.max(0.05);
+                self.digistruct_progress = (self.digistruct_progress + step).min(1.0);
+            }
             self.time_since_last_damage_sec =
                 (self.time_since_last_damage_sec + dt_f32).min(3600.0);
             if self.max_shield > 0.0
@@ -2285,6 +2342,18 @@ impl VehicleInstance {
             .clamp(-MAX_SLOPE_TILT_RAD, MAX_SLOPE_TILT_RAD);
         self.roll_rad = (self.roll_rad + (target_roll - self.roll_rad) * align_alpha)
             .clamp(-MAX_SLOPE_TILT_RAD, MAX_SLOPE_TILT_RAD);
+
+        // Update 4-wheel spring-damper suspension compression from probed wheel heights (`UNVERIFIED`).
+        let mut target_wheel_offsets = [0.0f64; 4];
+        for (i, wz) in self.wheel_ground_z.iter().enumerate() {
+            if let Some(z) = wz
+                && z.is_finite()
+            {
+                target_wheel_offsets[i] =
+                    (z - self.position[2]).clamp(-MAX_SUSPENSION_TRAVEL_UU, MAX_SUSPENSION_TRAVEL_UU);
+            }
+        }
+        let _ = self.suspension.step(target_wheel_offsets, dt_f32);
 
         // Update planar speed and cumulative monotonic wheel rotation proportional to rolled distance.
         let planar_speed =
@@ -2673,11 +2742,26 @@ impl VehicleInstance {
             safe_pos[2] + fwd[2] * mount[0] + right[2] * mount[1] + up[2] * mount[2],
         ];
         let aim_yaw = sanitize_angle_rad(self.turret_yaw_rad, safe_yaw);
-        let aim_pitch = sanitize_clamped_f64(
-            self.turret_pitch_rad,
-            TURRET_MIN_PITCH_RAD,
-            TURRET_MAX_PITCH_RAD,
-        );
+        let (min_pitch, max_pitch) = if self.use_cooked_handling_profile {
+            match self.active_seat.unwrap_or(VehicleSeatRole::Driver) {
+                VehicleSeatRole::Driver => (-COOKED_COAX_AIM_LIMIT_RAD, COOKED_COAX_AIM_LIMIT_RAD),
+                VehicleSeatRole::Gunner => match self.chassis {
+                    VehicleChassisKind::LightRunner => (
+                        COOKED_RUNNER_TURRET_MIN_PITCH_RAD,
+                        COOKED_RUNNER_TURRET_MAX_PITCH_RAD,
+                    ),
+                    VehicleChassisKind::BanditTechnical => {
+                        (TURRET_MIN_PITCH_RAD, TURRET_MAX_PITCH_RAD)
+                    }
+                },
+                VehicleSeatRole::RearPassengerLeft | VehicleSeatRole::RearPassengerRight => {
+                    (TURRET_MIN_PITCH_RAD, TURRET_MAX_PITCH_RAD)
+                }
+            }
+        } else {
+            (TURRET_MIN_PITCH_RAD, TURRET_MAX_PITCH_RAD)
+        };
+        let aim_pitch = sanitize_clamped_f64(self.turret_pitch_rad, min_pitch, max_pitch);
         let cp = cos_f64(aim_pitch);
         let sp = sin_f64(aim_pitch);
         let cy = cos_f64(aim_yaw);
@@ -3266,8 +3350,15 @@ impl VehicleInstance {
         self.pitch_rad = sanitize_clamped_f64(self.pitch_rad, -MAX_SLOPE_TILT_RAD, MAX_SLOPE_TILT_RAD);
         self.roll_rad = sanitize_clamped_f64(self.roll_rad, -MAX_SLOPE_TILT_RAD, MAX_SLOPE_TILT_RAD);
         self.turret_yaw_rad = sanitize_angle_rad(self.turret_yaw_rad, self.yaw_rad);
-        self.turret_pitch_rad =
-            sanitize_clamped_f64(self.turret_pitch_rad, TURRET_MIN_PITCH_RAD, TURRET_MAX_PITCH_RAD);
+        let (pitch_min, pitch_max) = if self.use_cooked_handling_profile {
+            (
+                (-COOKED_COAX_AIM_LIMIT_RAD).min(TURRET_MIN_PITCH_RAD),
+                COOKED_COAX_AIM_LIMIT_RAD.max(TURRET_MAX_PITCH_RAD),
+            )
+        } else {
+            (TURRET_MIN_PITCH_RAD, TURRET_MAX_PITCH_RAD)
+        };
+        self.turret_pitch_rad = sanitize_clamped_f64(self.turret_pitch_rad, pitch_min, pitch_max);
         self.speed_uu = if self.speed_uu.is_finite() && self.speed_uu >= 0.0 {
             self.speed_uu
         } else {
@@ -3342,6 +3433,12 @@ impl VehicleInstance {
             } else {
                 0.0
             };
+        self.digistruct_progress = if self.digistruct_progress.is_finite() {
+            self.digistruct_progress.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let _ = self.suspension.sanitize();
         self.skin_index %= VEHICLE_SKIN_PRESETS.len();
     }
 }
@@ -3664,7 +3761,7 @@ impl VehicleWorldManager {
                 Some(idx) => Some(idx - 1),
             };
         }
-        let vehicle = VehicleInstance::new(
+        let mut vehicle = VehicleInstance::new(
             chassis,
             turret,
             skin_idx,
@@ -3672,6 +3769,7 @@ impl VehicleWorldManager {
             station.spawn_pad,
             station.spawn_yaw_rad,
         );
+        vehicle.begin_digistruct();
         self.vehicles.push(vehicle);
         let new_idx = self.vehicles.len() - 1;
         self.menu.selected_vehicle_slot = new_idx;
