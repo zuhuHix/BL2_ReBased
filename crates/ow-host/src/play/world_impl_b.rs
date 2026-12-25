@@ -4823,9 +4823,7 @@ impl PlayWorld {
                         let [fwd, _, _] = rotator_axes(self.mover.view);
                         self.loot
                             .spawn_dropped_weapon(slot, self.mover.eye(), fwd, &self.world);
-                        if self.echo {
-                            println!("loot: backpack full, could not pick up [{rarity}] {title}");
-                        }
+                        let _ = self.emit_backpack_full_denied(Some(&title));
                     }
                 }
             }
@@ -4847,9 +4845,7 @@ impl PlayWorld {
                         let [fwd, _, _] = rotator_axes(self.mover.view);
                         self.loot
                             .spawn_dropped_gear(item, self.mover.eye(), fwd, &self.world);
-                        if self.echo {
-                            println!("loot: backpack full, could not pick up [{rarity}] {title}");
-                        }
+                        let _ = self.emit_backpack_full_denied(Some(&title));
                     }
                 }
             }
@@ -5051,7 +5047,7 @@ impl PlayWorld {
                     value_credits,
                     stat_rows,
                     element_label,
-                    action_prompt: Some("[E] Pick Up".to_string()),
+                    action_prompt: Some(self.ground_loot_prompt_for_pickup(pickup)),
                 })
             }
             LootPickupKind::Gear { item } => {
@@ -5085,7 +5081,7 @@ impl PlayWorld {
                     value_credits: item.monetary_value.max(0) as u32,
                     stat_rows,
                     element_label: item.element.clone(),
-                    action_prompt: Some("[E] Pick Up".to_string()),
+                    action_prompt: Some(self.ground_loot_prompt_for_pickup(pickup)),
                 })
             }
             LootPickupKind::Cash { .. }
@@ -5983,5 +5979,678 @@ impl PlayWorld {
         self.quit_requested || self.script.as_ref().is_some_and(ScriptCursor::done)
     }
 
+    // ---------------------------------------------------------------------------------------------
+    // Wave 8A: Live Hold-[E] Direct-Equip, Area Vacuum, Hold Progress & Full-Backpack Feedback
+    //
+    // AI-assisted (Antigravity / Gemini 4 Neon).
+    // **UNVERIFIED** host stand-in tunings:
+    // - Hold vacuum radius `PLAY_HOLD_VACUUM_RADIUS_UU = 300.0` uu (within ~260..=320 uu).
+    // - Full-backpack denied audio throttle `BACKPACK_FULL_DENIED_THROTTLE_SEC = 0.45` s.
+    // ---------------------------------------------------------------------------------------------
 
+    /// Stable per-world key for hold-interact state (unique `Rc` allocation per `PlayWorld`).
+    fn hold_interact_key(&self) -> usize {
+        Rc::as_ptr(&self.mission_turn_in) as usize
+    }
+
+    /// True when the player can currently interact with ground loot in the 3D world (no modal
+    /// menu open, not downed/respawning, not flying).
+    fn can_hold_interact_in_world(&self) -> bool {
+        let bridge_modal = self
+            .action_bridge
+            .as_ref()
+            .is_some_and(ActionBridge::is_modal_open);
+        !(bridge_modal
+            || self.front_end_menu.open
+            || self.inventory.is_open()
+            || self.pause_menu.open
+            || self.fast_travel_menu.open
+            || self.vendors.is_open()
+            || self.fly.is_some()
+            || self.host_down.phase() != DownPhase::Alive
+            || self.down_constraints.phase != DownPhase::Alive
+            || self.is_in_respawn_cinematic())
+    }
+
+    /// Classifies the currently aimed ground loot pickup into a [`crate::interact::HoldAimedTarget`].
+    fn classify_aimed_hold_target(&self) -> crate::interact::HoldAimedTarget {
+        if !self.can_hold_interact_in_world() {
+            return crate::interact::HoldAimedTarget::None;
+        }
+        let Some(pickup) = self.loot.peek_aimed_pickup() else {
+            return crate::interact::HoldAimedTarget::None;
+        };
+        if pickup.non_interactive {
+            return crate::interact::HoldAimedTarget::None;
+        }
+        match &pickup.kind {
+            LootPickupKind::Weapon { .. } => {
+                crate::interact::HoldAimedTarget::GroundWeapon { id: pickup.id }
+            }
+            LootPickupKind::Gear { .. } => {
+                crate::interact::HoldAimedTarget::GroundGear { id: pickup.id }
+            }
+            LootPickupKind::Cash { .. }
+            | LootPickupKind::Ammo { .. }
+            | LootPickupKind::Health { .. }
+            | LootPickupKind::Grenade { .. }
+            | LootPickupKind::Eridium { .. } => {
+                crate::interact::HoldAimedTarget::Consumable { id: pickup.id }
+            }
+        }
+    }
+
+    /// Dynamic BL2-style interact prompt text for a ground pickup (**UNVERIFIED** host stand-in).
+    ///
+    /// When a ground weapon would already equip into an open unlocked weapon slot on quick tap
+    /// (and `[E]` is not currently held), keeps `"[E] Pick Up"`; once all unlocked weapon slots
+    /// are occupied (or on any equippable gear / active hold), advertises
+    /// `"[E] Pick Up | Hold [E] Equip"`. Consumables advertise `"[E] Pick Up | Hold [E] Take All"`.
+    pub fn ground_loot_prompt_for_pickup(&self, pickup: &crate::loot::LootPickup) -> String {
+        match &pickup.kind {
+            LootPickupKind::Weapon { .. } => {
+                let unlocked = self.inventory.unlocked_weapon_slots();
+                let equipped_len = self.loadout.as_ref().map_or(0, PlayLoadout::len);
+                if equipped_len >= unlocked || self.interact_hold_progress() > 0.0 {
+                    crate::interact::HoldInteractTracker::prompt_hint_for_target(
+                        crate::interact::HoldAimedTarget::GroundWeapon { id: pickup.id },
+                    )
+                    .unwrap_or("[E] Pick Up | Hold [E] Equip")
+                    .to_string()
+                } else {
+                    "[E] Pick Up".to_string()
+                }
+            }
+            LootPickupKind::Gear { .. } => {
+                crate::interact::HoldInteractTracker::prompt_hint_for_target(
+                    crate::interact::HoldAimedTarget::GroundGear { id: pickup.id },
+                )
+                .unwrap_or("[E] Pick Up | Hold [E] Equip")
+                .to_string()
+            }
+            LootPickupKind::Cash { .. }
+            | LootPickupKind::Ammo { .. }
+            | LootPickupKind::Health { .. }
+            | LootPickupKind::Grenade { .. }
+            | LootPickupKind::Eridium { .. } => {
+                crate::interact::HoldInteractTracker::prompt_hint_for_target(
+                    crate::interact::HoldAimedTarget::Consumable { id: pickup.id },
+                )
+                .unwrap_or("[E] Pick Up | Hold [E] Take All")
+                .to_string()
+            }
+        }
+    }
+
+    /// Normalized finite `0.0..=1.0` hold-`[E]` progress for HUD hold-bar rendering (**UNVERIFIED**).
+    pub fn interact_hold_progress(&self) -> f32 {
+        if !self.can_hold_interact_in_world() {
+            return 0.0;
+        }
+        let key = self.hold_interact_key();
+        with_hold_interact_state_ref(key, |state| state.tracker.hold_progress())
+            .filter(|v| v.is_finite())
+            .map_or(0.0, |v| v.clamp(0.0, 1.0))
+    }
+
+    /// Returns the dynamic prompt text and normalized `0.0..=1.0` hold progress for the currently
+    /// aimed ground pickup, or `(None, 0.0)` when no ground pickup is aimed or modals are open.
+    pub fn aimed_ground_loot_prompt_and_progress(&self) -> (Option<String>, f32) {
+        if !self.can_hold_interact_in_world() {
+            return (None, 0.0);
+        }
+        let Some(pickup) = self.loot.peek_aimed_pickup() else {
+            return (None, 0.0);
+        };
+        if pickup.non_interactive {
+            return (None, 0.0);
+        }
+        (
+            Some(self.ground_loot_prompt_for_pickup(pickup)),
+            self.interact_hold_progress(),
+        )
+    }
+
+    /// Resets live hold-`[E]` progress cleanly (call on modal pause, focus loss, or map transition).
+    pub fn reset_hold_interact(&mut self) {
+        let key = self.hold_interact_key();
+        let owner = Rc::downgrade(&self.mission_turn_in);
+        with_hold_interact_state_mut(key, owner, |state| {
+            state.tracker.reset();
+            state.vacuum.clear();
+        });
+        if let Some(bridge) = self.action_bridge.as_ref() {
+            bridge.set_interact_held(false);
+            bridge.set_interact_hold_secs(0.0);
+        }
+    }
+
+    /// Mutable access to the world's ground loot state (for tests and live world wiring).
+    pub fn loot_mut(&mut self) -> &mut LootWorldState {
+        &mut self.loot
+    }
+
+    /// Refreshes ground-loot ray/cone aim from the player's current eye pose and view rotation.
+    pub fn refresh_ground_loot_aim(&mut self) -> Option<LootAimTarget> {
+        let eye = self.mover.eye();
+        self.loot
+            .update_aim(&self.world, eye, self.mover.view)
+            .map(|(target, _)| target)
+    }
+
+    /// Builds the HUD ground-loot comparison card for the currently aimed pickup, if any.
+    pub fn aimed_ground_loot_card(&self) -> Option<HudGroundLootCardView> {
+        if !self.can_hold_interact_in_world() {
+            return None;
+        }
+        self.loot
+            .peek_aimed_pickup()
+            .and_then(|p| self.build_ground_loot_card(p))
+    }
+
+    /// Currently active top-center HUD status toast text, if any.
+    pub fn status_toast_text(&self) -> Option<&str> {
+        self.status_toast.as_ref().map(|(text, _)| text.as_str())
+    }
+
+    /// Pending one-shot audio cues queued on this `PlayWorld` (e.g. `PlayAudioCue::VendorDenied`).
+    pub fn pending_audio_cues(&self) -> &[PlayAudioCue] {
+        &self.pending_extra_audio_cues
+    }
+
+    /// Drains and returns all pending one-shot audio cues queued on this `PlayWorld`.
+    pub fn drain_pending_audio_cues(&mut self) -> Vec<PlayAudioCue> {
+        std::mem::take(&mut self.pending_extra_audio_cues)
+    }
+
+    /// Emits throttled full-backpack denied HUD feedback + [`PlayAudioCue::VendorDenied`]
+    /// instead of stdout-only printing (**UNVERIFIED** host throttle).
+    ///
+    /// Returns `true` when the audio cue was emitted this call, or `false` when throttled.
+    pub(super) fn emit_backpack_full_denied(&mut self, item_title: Option<&str>) -> bool {
+        let toast_msg = match item_title.map(str::trim).filter(|t| !t.is_empty()) {
+            Some(title) => format!(
+                "BACKPACK FULL ({}/{}) - Cannot pick up {title}",
+                self.inventory.used(),
+                self.inventory.capacity()
+            ),
+            None => format!(
+                "BACKPACK FULL ({}/{})",
+                self.inventory.used(),
+                self.inventory.capacity()
+            ),
+        };
+        self.inventory.set_toast("BACKPACK FULL", true);
+        self.set_status_toast(toast_msg);
+
+        let key = self.hold_interact_key();
+        let owner = Rc::downgrade(&self.mission_turn_in);
+        let should_play_audio = with_hold_interact_state_mut(key, owner, |state| {
+            if state.denied_cooldown_sec <= 0.0 {
+                state.denied_cooldown_sec = BACKPACK_FULL_DENIED_THROTTLE_SEC;
+                true
+            } else {
+                false
+            }
+        });
+        if should_play_audio {
+            self.push_audio_cue(PlayAudioCue::VendorDenied);
+        }
+        should_play_audio
+    }
+
+    /// Steps the live [`crate::interact::HoldInteractTracker`] for ground-loot interaction:
+    /// - Quick tap (`< 0.25 s`): normal pickup (backpack/open slot or single consumable), with
+    ///   throttled full-backpack denied HUD toast + [`PlayAudioCue::VendorDenied`] preserving the
+    ///   ground item when full.
+    /// - Hold (`>= 0.28 s`) on Weapon/Gear: direct-equips into active weapon slot or matching
+    ///   gear slot, swapping the old item safely into the backpack or dropping it to the ground
+    ///   if the backpack is full (never deleting player gear).
+    /// - Hold (`>= 0.28 s`) on Consumable (or empty aim): vacuums eligible nearby consumables
+    ///   within `PLAY_HOLD_VACUUM_RADIUS_UU` (`300.0` uu, **UNVERIFIED**), respecting ammo,
+    ///   grenade, health, and Eridium capacity caps so full-capacity consumables stay on ground.
+    pub fn step_hold_interact(
+        &mut self,
+        dt_sec: f32,
+        interact_down: bool,
+    ) -> crate::interact::HoldInteractExecutionReport {
+        let clean_dt = if dt_sec.is_finite() && dt_sec > 0.0 {
+            dt_sec.min(1.0)
+        } else {
+            0.0
+        };
+        let key = self.hold_interact_key();
+        let owner = Rc::downgrade(&self.mission_turn_in);
+
+        // Advance denied-audio throttle cooldown regardless of modal state.
+        with_hold_interact_state_mut(key, owner.clone(), |state| {
+            state.denied_cooldown_sec = (state.denied_cooldown_sec - clean_dt).max(0.0);
+        });
+
+        if !self.can_hold_interact_in_world() {
+            with_hold_interact_state_mut(key, owner, |state| {
+                state.tracker.reset();
+                state.vacuum.clear();
+            });
+            return crate::interact::HoldInteractExecutionReport {
+                hold_progress: 0.0,
+                ..Default::default()
+            };
+        }
+
+        let aimed = self.classify_aimed_hold_target();
+        let backpack_non_empty = !self.inventory.backpack.is_empty();
+        let (outcome, progress) = with_hold_interact_state_mut(key, owner, |state| {
+            let out = state
+                .tracker
+                .update(clean_dt, interact_down, aimed, backpack_non_empty);
+            (out, state.tracker.hold_progress())
+        });
+
+        let mut report = crate::interact::HoldInteractExecutionReport {
+            outcome: if outcome == crate::interact::HoldInteractOutcome::None {
+                None
+            } else {
+                Some(outcome)
+            },
+            aimed_target: Some(aimed),
+            hold_progress: if progress.is_finite() {
+                progress.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+            prompt_text: self
+                .loot
+                .peek_aimed_pickup()
+                .filter(|p| !p.non_interactive)
+                .map(|p| self.ground_loot_prompt_for_pickup(p)),
+            ..Default::default()
+        };
+
+        let mut frame_arms_action: Option<ArmsAction> = None;
+        match outcome {
+            crate::interact::HoldInteractOutcome::PickUp { target_id } => {
+                self.execute_tap_pickup(target_id, &mut frame_arms_action, &mut report);
+            }
+            crate::interact::HoldInteractOutcome::EquipDirectly { target_id } => {
+                self.execute_direct_equip(target_id, &mut frame_arms_action, &mut report);
+            }
+            crate::interact::HoldInteractOutcome::VacuumConsumables { radius_uu } => {
+                self.execute_consumable_vacuum(radius_uu, &mut frame_arms_action, &mut report);
+            }
+            _ => {}
+        }
+
+        // Refresh prompt after pickup/equip/vacuum so callers see updated ground state immediately.
+        report.prompt_text = self
+            .loot
+            .peek_aimed_pickup()
+            .filter(|p| !p.non_interactive)
+            .map(|p| self.ground_loot_prompt_for_pickup(p));
+        report
+    }
+
+    fn map_world_audio_cue(cue: WorldAudioCue) -> PlayAudioCue {
+        match cue {
+            WorldAudioCue::ChestOpen => PlayAudioCue::ChestOpen,
+            WorldAudioCue::PickupCash => PlayAudioCue::PickupCash,
+            WorldAudioCue::PickupAmmo => PlayAudioCue::PickupAmmo,
+            WorldAudioCue::PickupHealth => PlayAudioCue::PickupHealth,
+            WorldAudioCue::PickupWeapon => PlayAudioCue::PickupWeapon,
+            WorldAudioCue::VendorOpen => PlayAudioCue::VendorOpen,
+            WorldAudioCue::VendorBuy => PlayAudioCue::VendorBuy,
+            WorldAudioCue::VendorSell => PlayAudioCue::VendorSell,
+            WorldAudioCue::VendorDenied => PlayAudioCue::VendorDenied,
+            WorldAudioCue::VendorClose => PlayAudioCue::VendorClose,
+            WorldAudioCue::PhaselockMiss => PlayAudioCue::PhaselockMiss,
+            WorldAudioCue::InventoryOpen => PlayAudioCue::InventoryOpen,
+            WorldAudioCue::InventoryClose => PlayAudioCue::InventoryClose,
+            WorldAudioCue::InventoryEquip => PlayAudioCue::InventoryEquip,
+            WorldAudioCue::InventoryDrop => PlayAudioCue::InventoryDrop,
+        }
+    }
+
+    fn execute_tap_pickup(
+        &mut self,
+        target_id: u64,
+        frame_arms_action: &mut Option<ArmsAction>,
+        report: &mut crate::interact::HoldInteractExecutionReport,
+    ) {
+        let Some(pickup) = self.loot.pickups().iter().find(|p| p.id == target_id) else {
+            return;
+        };
+        if pickup.non_interactive {
+            return;
+        }
+        let blocked_title = match &pickup.kind {
+            LootPickupKind::Weapon { slot } => {
+                let unlocked = self.inventory.unlocked_weapon_slots();
+                let equipped_len = self.loadout.as_ref().map_or(0, PlayLoadout::len);
+                if equipped_len >= unlocked && self.inventory.is_full() {
+                    Some(slot.formatted_title())
+                } else {
+                    None
+                }
+            }
+            LootPickupKind::Gear { item } => {
+                if self.inventory.is_full() {
+                    Some(item.title.clone())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(title) = blocked_title {
+            report.backpack_full_denied = true;
+            report.denied_audio_emitted = self.emit_backpack_full_denied(Some(&title));
+            return;
+        }
+        if let Some(collected) = self.loot.collect_pickup(target_id) {
+            self.push_audio_cue(Self::map_world_audio_cue(collected.audio_cue));
+            self.apply_collected_pickup(collected, frame_arms_action);
+            report.picked_up_id = Some(target_id);
+        }
+    }
+
+    fn execute_direct_equip(
+        &mut self,
+        target_id: u64,
+        frame_arms_action: &mut Option<ArmsAction>,
+        report: &mut crate::interact::HoldInteractExecutionReport,
+    ) {
+        let is_valid = self.loot.pickups().iter().any(|p| {
+            p.id == target_id
+                && !p.non_interactive
+                && matches!(
+                    p.kind,
+                    LootPickupKind::Weapon { .. } | LootPickupKind::Gear { .. }
+                )
+        });
+        if !is_valid {
+            return;
+        }
+        let Some(collected) = self.loot.collect_pickup(target_id) else {
+            return;
+        };
+        let [fwd, _, _] = rotator_axes(self.mover.view);
+        let eye = self.mover.eye();
+
+        match collected.kind {
+            LootPickupKind::Weapon { slot } => {
+                let new_slot = *slot;
+                let title = new_slot.formatted_title();
+                let unlocked = self.inventory.unlocked_weapon_slots().max(1);
+                let current_len = self.loadout.as_ref().map_or(0, PlayLoadout::len);
+
+                if current_len < unlocked {
+                    let lo = self.loadout.get_or_insert_with(PlayLoadout::empty);
+                    let idx = lo.slots.len();
+                    lo.slots.push(new_slot);
+                    if idx < self.inventory.equipped_weapon_marks.len() {
+                        self.inventory.equipped_weapon_marks[idx] = crate::inventory::ItemMark::None;
+                    }
+                    lo.select_slot(idx);
+                    self.inventory.set_toast(format!("EQUIPPED: {title}"), false);
+                    self.set_status_toast(format!("EQUIPPED: {title}"));
+                } else if let Some(lo) = self.loadout.as_mut()
+                    && !lo.slots.is_empty()
+                {
+                    let active_idx = lo.active_index().min(lo.slots.len().saturating_sub(1));
+                    let displaced = std::mem::replace(&mut lo.slots[active_idx], new_slot);
+                    if active_idx < self.inventory.equipped_weapon_marks.len() {
+                        self.inventory.equipped_weapon_marks[active_idx] = crate::inventory::ItemMark::None;
+                    }
+                    lo.select_slot(active_idx);
+                    match self.inventory.add_weapon_to_backpack(displaced) {
+                        Ok(_) => {
+                            report.swapped_to_backpack = true;
+                            self.inventory.set_toast(format!("EQUIPPED: {title}"), false);
+                            self.set_status_toast(format!("EQUIPPED: {title}"));
+                        }
+                        Err(displaced) => {
+                            // Backpack is full: safely drop the displaced weapon to the ground
+                            // so player gear is never deleted!
+                            self.loot
+                                .spawn_dropped_weapon(displaced, eye, fwd, &self.world);
+                            report.swapped_dropped_to_ground = true;
+                            self.inventory
+                                .set_toast(format!("EQUIPPED: {title} (DROPPED OLD)"), false);
+                            self.set_status_toast(format!("EQUIPPED: {title} (DROPPED OLD)"));
+                        }
+                    }
+                } else {
+                    // Defensive fallback: empty loadout with 0 slots.
+                    let mut lo = PlayLoadout::empty();
+                    lo.slots.push(new_slot);
+                    lo.select_slot(0);
+                    self.loadout = Some(lo);
+                    self.inventory.set_toast(format!("EQUIPPED: {title}"), false);
+                    self.set_status_toast(format!("EQUIPPED: {title}"));
+                }
+
+                self.sync_loadout_mutation(frame_arms_action);
+                self.push_audio_cue(PlayAudioCue::InventoryEquip);
+                report.direct_equipped_id = Some(target_id);
+            }
+            LootPickupKind::Gear { item } => {
+                let mut new_gear = *item;
+                if new_gear.id == 0 {
+                    new_gear.id = self.inventory.alloc_id();
+                }
+                let title = new_gear.title.clone();
+                let slot_idx = new_gear.slot.index();
+                if slot_idx < self.inventory.equipped_gear.len() {
+                    let displaced = self.inventory.equipped_gear[slot_idx].replace(new_gear);
+                    if let Some(old_gear) = displaced {
+                        match self.inventory.add_gear_to_backpack(old_gear) {
+                            Ok(_) => {
+                                report.swapped_to_backpack = true;
+                                self.inventory.set_toast(format!("EQUIPPED: {title}"), false);
+                                self.set_status_toast(format!("EQUIPPED: {title}"));
+                            }
+                            Err(old_gear) => {
+                                // Backpack is full: safely drop displaced gear to the ground
+                                // so player gear is never deleted!
+                                self.loot
+                                    .spawn_dropped_gear(old_gear, eye, fwd, &self.world);
+                                report.swapped_dropped_to_ground = true;
+                                self.inventory
+                                    .set_toast(format!("EQUIPPED: {title} (DROPPED OLD)"), false);
+                                self.set_status_toast(format!("EQUIPPED: {title} (DROPPED OLD)"));
+                            }
+                        }
+                    } else {
+                        self.inventory.set_toast(format!("EQUIPPED: {title}"), false);
+                        self.set_status_toast(format!("EQUIPPED: {title}"));
+                    }
+                    self.recompute_equipped_gear_stats(true);
+                    self.push_audio_cue(PlayAudioCue::InventoryEquip);
+                    report.direct_equipped_id = Some(target_id);
+                } else {
+                    // Unrecognized slot index: drop back cleanly so item is never lost.
+                    self.loot.spawn_dropped_gear(new_gear, eye, fwd, &self.world);
+                }
+            }
+            other => {
+                // Non-equippable fallback (should not happen for EquipDirectly).
+                let fallback = crate::loot::CollectedPickup {
+                    id: collected.id,
+                    label: collected.label,
+                    kind: other,
+                    audio_cue: collected.audio_cue,
+                    flavor: collected.flavor,
+                };
+                self.apply_collected_pickup(fallback, frame_arms_action);
+            }
+        }
+    }
+
+    fn execute_consumable_vacuum(
+        &mut self,
+        radius_uu: f32,
+        frame_arms_action: &mut Option<ArmsAction>,
+        report: &mut crate::interact::HoldInteractExecutionReport,
+    ) {
+        let player_pos = [
+            self.mover.location[0] as f32,
+            self.mover.location[1] as f32,
+            self.mover.location[2] as f32,
+        ];
+        let pools = crate::interact::VacuumPoolState {
+            ammo_reserves: self.ammo_reserves,
+            ammo_caps: self.ammo_caps,
+            grenade_count: self.grenade_count,
+            grenade_max: self.grenade_max,
+            health: self.host_health,
+            max_health: self.host_max_health,
+            eridium: self.player_eridium,
+            eridium_cap: crate::loot::MAX_PLAYER_ERIDIUM,
+        };
+
+        let key = self.hold_interact_key();
+        let owner = Rc::downgrade(&self.mission_turn_in);
+        let selected_ids: Vec<u64> = with_hold_interact_state_mut(key, owner, |state| {
+            state.vacuum_items_scratch.clear();
+            for p in self.loot.pickups() {
+                let kind = match &p.kind {
+                    LootPickupKind::Cash { amount } => {
+                        if matches!(
+                            p.flavor,
+                            Some(
+                                StaticPickupFlavor::EridiumBar
+                                    | StaticPickupFlavor::EridiumContainer
+                            )
+                        ) {
+                            crate::interact::VacuumLootKind::Eridium { amount: *amount }
+                        } else {
+                            crate::interact::VacuumLootKind::Cash { amount: *amount }
+                        }
+                    }
+                    LootPickupKind::Eridium { amount } => {
+                        crate::interact::VacuumLootKind::Eridium { amount: *amount }
+                    }
+                    LootPickupKind::Ammo { family, amount } => {
+                        if p.flavor == Some(StaticPickupFlavor::GrenadePickup) {
+                            crate::interact::VacuumLootKind::Grenade {
+                                amount: u32::try_from((*amount).max(1)).unwrap_or(1),
+                            }
+                        } else {
+                            crate::interact::VacuumLootKind::Ammo {
+                                family: *family,
+                                amount: *amount,
+                            }
+                        }
+                    }
+                    LootPickupKind::Grenade { amount } => {
+                        crate::interact::VacuumLootKind::Grenade {
+                            amount: (*amount).max(1),
+                        }
+                    }
+                    LootPickupKind::Health { amount } => {
+                        crate::interact::VacuumLootKind::Health { amount: *amount }
+                    }
+                    LootPickupKind::Weapon { .. } => crate::interact::VacuumLootKind::Weapon,
+                    LootPickupKind::Gear { .. } => crate::interact::VacuumLootKind::Gear,
+                };
+                state.vacuum_items_scratch.push(
+                    crate::interact::VacuumLootItem::new(p.id, p.position, kind)
+                        .with_collectible(!p.non_interactive),
+                );
+            }
+            state
+                .vacuum
+                .collect(player_pos, radius_uu, &pools, &state.vacuum_items_scratch)
+                .to_vec()
+        });
+
+        let mut emitted_cues: Vec<PlayAudioCue> = Vec::new();
+        for id in selected_ids {
+            if let Some(collected) = self.loot.collect_pickup(id) {
+                let cue = Self::map_world_audio_cue(collected.audio_cue);
+                if !emitted_cues.contains(&cue) {
+                    emitted_cues.push(cue);
+                    self.push_audio_cue(cue);
+                }
+                self.apply_collected_pickup(collected, frame_arms_action);
+                report.vacuumed_ids.push(id);
+            }
+        }
+    }
+}
+
+/// Bounded hold-`[E]` consumable area-vacuum radius in `PlayWorld` (within ~260..=320 uu;
+/// **UNVERIFIED** host tuning).
+const PLAY_HOLD_VACUUM_RADIUS_UU: f32 = 300.0;
+
+/// Minimum interval (seconds) between repeated `PlayAudioCue::VendorDenied` cues when mashing or
+/// holding `[E]` on ground loot with a full backpack (**UNVERIFIED** host tuning).
+const BACKPACK_FULL_DENIED_THROTTLE_SEC: f32 = 0.45;
+
+struct PlayHoldInteractState {
+    tracker: crate::interact::HoldInteractTracker,
+    vacuum: crate::interact::VacuumLootCandidates,
+    vacuum_items_scratch: Vec<crate::interact::VacuumLootItem>,
+    denied_cooldown_sec: f32,
+}
+
+impl Default for PlayHoldInteractState {
+    fn default() -> Self {
+        let cfg = crate::interact::HoldInteractConfig {
+            vacuum_radius_uu: PLAY_HOLD_VACUUM_RADIUS_UU,
+            ..crate::interact::HoldInteractConfig::default()
+        };
+        Self {
+            tracker: crate::interact::HoldInteractTracker::with_config(cfg),
+            vacuum: crate::interact::VacuumLootCandidates::with_capacity(32),
+            vacuum_items_scratch: Vec::with_capacity(32),
+            denied_cooldown_sec: 0.0,
+        }
+    }
+}
+
+struct PlayHoldInteractEntry {
+    key: usize,
+    owner: std::rc::Weak<RefCell<crate::missions_movie::MissionTurnInState>>,
+    state: PlayHoldInteractState,
+}
+
+thread_local! {
+    static PLAY_HOLD_INTERACT_STATES: RefCell<Vec<PlayHoldInteractEntry>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+fn with_hold_interact_state_ref<R>(
+    key: usize,
+    f: impl FnOnce(&PlayHoldInteractState) -> R,
+) -> Option<R> {
+    PLAY_HOLD_INTERACT_STATES.with(|cell| {
+        let states = cell.borrow();
+        states
+            .iter()
+            .find(|e| e.key == key && e.owner.strong_count() > 0)
+            .map(|e| f(&e.state))
+    })
+}
+
+fn with_hold_interact_state_mut<R>(
+    key: usize,
+    owner: std::rc::Weak<RefCell<crate::missions_movie::MissionTurnInState>>,
+    f: impl FnOnce(&mut PlayHoldInteractState) -> R,
+) -> R {
+    PLAY_HOLD_INTERACT_STATES.with(|cell| {
+        let mut states = cell.borrow_mut();
+        states.retain(|e| e.owner.strong_count() > 0);
+        if let Some(pos) = states.iter().position(|e| e.key == key) {
+            f(&mut states[pos].state)
+        } else {
+            states.push(PlayHoldInteractEntry {
+                key,
+                owner,
+                state: PlayHoldInteractState::default(),
+            });
+            let last_idx = states.len().saturating_sub(1);
+            f(&mut states[last_idx].state)
+        }
+    })
 }

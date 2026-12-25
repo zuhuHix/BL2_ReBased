@@ -5108,6 +5108,34 @@ pub enum HoldInteractOutcome {
     VacuumConsumables { radius_uu: f32 },
 }
 
+/// Summary of one live `PlayWorld` hold-`[E]` ground-loot interaction step
+/// (Wave 8A; **UNVERIFIED** host stand-in).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HoldInteractExecutionReport {
+    /// Raw [`HoldInteractOutcome`] emitted by [`HoldInteractTracker::update`] this step.
+    pub outcome: Option<HoldInteractOutcome>,
+    /// Currently aimed ground-loot category tracked by the hold state machine.
+    pub aimed_target: Option<HoldAimedTarget>,
+    /// Finite normalized hold progress in `0.0..=1.0` after this step.
+    pub hold_progress: f32,
+    /// Dynamic HUD prompt hint for the currently aimed ground pickup, if any.
+    pub prompt_text: Option<String>,
+    /// ID of the ground pickup collected via quick tap (`< 0.25 s`), if any.
+    pub picked_up_id: Option<u64>,
+    /// ID of the ground weapon or gear direct-equipped via hold (`>= 0.28 s`), if any.
+    pub direct_equipped_id: Option<u64>,
+    /// True when direct-equip swapped the previously equipped item safely into the backpack.
+    pub swapped_to_backpack: bool,
+    /// True when direct-equip swapped the previously equipped item safely to the ground (backpack full).
+    pub swapped_dropped_to_ground: bool,
+    /// IDs of nearby consumables vacuumed during a hold-`[E]` area vacuum sweep.
+    pub vacuumed_ids: Vec<u64>,
+    /// True when a tap pickup was blocked by a full backpack (ground item preserved).
+    pub backpack_full_denied: bool,
+    /// True when full-backpack denied audio (`VendorDenied`) fired (false if throttled).
+    pub denied_audio_emitted: bool,
+}
+
 /// Timing and radius tuning for [`HoldInteractTracker`] (**UNVERIFIED** host stand-in).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HoldInteractConfig {
@@ -5167,6 +5195,7 @@ pub struct HoldInteractTracker {
     is_down: bool,
     held_sec: f64,
     hold_fired: bool,
+    last_aimed: HoldAimedTarget,
 }
 
 impl Default for HoldInteractTracker {
@@ -5188,6 +5217,7 @@ impl HoldInteractTracker {
             is_down: false,
             held_sec: 0.0,
             hold_fired: false,
+            last_aimed: HoldAimedTarget::None,
         }
     }
 
@@ -5201,6 +5231,7 @@ impl HoldInteractTracker {
         self.is_down = false;
         self.held_sec = 0.0;
         self.hold_fired = false;
+        self.last_aimed = HoldAimedTarget::None;
     }
 
     /// True while `[E]` is currently tracked as held down.
@@ -5218,10 +5249,15 @@ impl HoldInteractTracker {
         self.hold_fired
     }
 
+    /// Most recently tracked aimed target while `[E]` is held (`HoldAimedTarget::None` when idle).
+    pub const fn aimed_target(&self) -> HoldAimedTarget {
+        self.last_aimed
+    }
+
     /// Normalized `[E]` hold progress in `0.0..=1.0` toward [`HoldInteractConfig::hold_threshold_sec`]
     /// (for driving HUD hold-ring fills; **UNVERIFIED**).
     pub fn hold_progress(&self) -> f32 {
-        if !self.is_down {
+        if !self.is_down || !self.held_sec.is_finite() {
             return 0.0;
         }
         let thresh = f64::from(self.config.hold_threshold_sec);
@@ -5229,6 +5265,19 @@ impl HoldInteractTracker {
             return 1.0;
         }
         (self.held_sec / thresh).clamp(0.0, 1.0) as f32
+    }
+
+    /// Returns a dynamic BL2-style interact hint for ground loot targets (**UNVERIFIED** host stand-in).
+    pub const fn prompt_hint_for_target(aimed: HoldAimedTarget) -> Option<&'static str> {
+        match aimed {
+            HoldAimedTarget::GroundWeapon { .. } | HoldAimedTarget::GroundGear { .. } => {
+                Some("[E] Pick Up | Hold [E] Equip")
+            }
+            HoldAimedTarget::Consumable { .. } => Some("[E] Pick Up | Hold [E] Take All"),
+            HoldAimedTarget::None
+            | HoldAimedTarget::ClosedContainer { .. }
+            | HoldAimedTarget::InteractiveObject { .. } => None,
+        }
     }
 
     /// Returns `true` when the HUD should display a secondary `[Hold E] Equip` prompt alongside `[E] Pick Up`
@@ -5274,6 +5323,14 @@ impl HoldInteractTracker {
                 self.is_down = true;
                 self.held_sec = 0.0;
                 self.hold_fired = false;
+                self.last_aimed = aimed;
+            } else if aimed != self.last_aimed {
+                // Target changed mid-hold: reset hold progress cleanly so partial hold
+                // duration on one item never carries over onto another target.
+                self.held_sec = 0.0;
+                self.hold_fired = false;
+                self.last_aimed = aimed;
+                return HoldInteractOutcome::None;
             }
             self.held_sec = (self.held_sec + dt).min(HOLD_INTERACT_MAX_TRACKED_SEC);
             if !self.hold_fired
@@ -5306,9 +5363,13 @@ impl HoldInteractTracker {
         }
         let was_fired = self.hold_fired;
         let held = self.held_sec;
+        let prev_aimed = self.last_aimed;
         self.reset();
 
-        if was_fired || held + HOLD_DURATION_EPSILON_SEC >= f64::from(self.config.tap_max_sec) {
+        if was_fired
+            || aimed != prev_aimed
+            || held + HOLD_DURATION_EPSILON_SEC >= f64::from(self.config.tap_max_sec)
+        {
             return HoldInteractOutcome::None;
         }
 

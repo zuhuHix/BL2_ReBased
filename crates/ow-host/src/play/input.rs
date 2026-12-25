@@ -302,6 +302,10 @@ impl ActionBridge {
     /// [`InputCollector`] releases cursor grab smoothly while the menu is open and restores play on close.
     pub fn set_modal_open(&self, open: bool) {
         self.modal_open.store(open, Ordering::Relaxed);
+        if open {
+            self.interact_held.store(false, Ordering::Relaxed);
+            self.interact_hold_millis.store(0, Ordering::Relaxed);
+        }
     }
 
     /// True when a modal overlay (Vendor, Inventory, or Pause Menu) is open and wants the cursor released.
@@ -369,6 +373,19 @@ impl ActionBridge {
         self.is_interact_held()
             && !self.is_modal_open()
             && self.interact_hold_secs() + INTERACT_HOLD_EPSILON_SECS >= HOLD_VACUUM_THRESHOLD_SEC
+    }
+
+    /// Normalized `[E]` hold progress in `0.0..=1.0` toward [`HOLD_VACUUM_THRESHOLD_SEC`] (`0.28 s`),
+    /// clamped and finite (`0.0` when released or modal open; **UNVERIFIED**).
+    pub fn interact_hold_progress(&self) -> f32 {
+        if !self.is_interact_held() || self.is_modal_open() {
+            return 0.0;
+        }
+        let secs = self.interact_hold_secs();
+        if !secs.is_finite() || secs <= 0.0 || HOLD_VACUUM_THRESHOLD_SEC <= 0.0 {
+            return 0.0;
+        }
+        (secs / HOLD_VACUUM_THRESHOLD_SEC).clamp(0.0, 1.0)
     }
 
     /// Queues a live gameplay `[T]` weapon-inspect request (**UNVERIFIED**).
@@ -1306,6 +1323,21 @@ impl InputCollector {
             && self.interact_hold_secs + INTERACT_HOLD_EPSILON_SECS >= HOLD_VACUUM_THRESHOLD_SEC
     }
 
+    /// Normalized `[E]` hold progress in `0.0..=1.0` toward [`HOLD_VACUUM_THRESHOLD_SEC`] (`0.28 s`),
+    /// clamped and finite (`0.0` when released, unfocused, or modal open; **UNVERIFIED**).
+    pub fn interact_hold_progress(&self) -> f32 {
+        if !self.interact_held || self.wants_cursor_released() {
+            return 0.0;
+        }
+        if !self.interact_hold_secs.is_finite()
+            || self.interact_hold_secs <= 0.0
+            || HOLD_VACUUM_THRESHOLD_SEC <= 0.0
+        {
+            return 0.0;
+        }
+        (self.interact_hold_secs / HOLD_VACUUM_THRESHOLD_SEC).clamp(0.0, 1.0)
+    }
+
     /// True if a live gameplay `[T]` weapon-inspect press is pending outside modal menus.
     pub fn weapon_inspect_pending(&self) -> bool {
         self.weapon_inspect && !self.wants_cursor_released()
@@ -2059,8 +2091,12 @@ impl InputCollector {
         }
 
         if self.interact_held && !modal_open {
-            self.interact_hold_secs =
-                (self.interact_hold_secs + secs_f32).min(MAX_INTERACT_HOLD_TRACKED_SECS);
+            let base = if self.interact_hold_secs.is_finite() && self.interact_hold_secs >= 0.0 {
+                self.interact_hold_secs
+            } else {
+                0.0
+            };
+            self.interact_hold_secs = (base + secs_f32).min(MAX_INTERACT_HOLD_TRACKED_SECS);
         } else {
             self.interact_hold_secs = 0.0;
         }
