@@ -121,9 +121,10 @@ pub const INTRO_CAMERA_MAX_DOWNWARD_PITCH_DEG: f64 = 15.0;
 /// Recommended minimum eye clearance (uu) above player spawn feet during the `ClaptrapIntro` snow
 /// wake-up (low in the snow rather than artificially floating at 36 uu; **UNVERIFIED**).
 pub const INTRO_CAMERA_MIN_FEET_CLEARANCE_UU: f64 = 18.0;
-/// Maximum continuous frame `dt` (seconds) applied in a single [`Arms::advance_dt`] /
-/// [`ArmsLayer::encode`] call so huge stalls or pause hitches stay safely bounded.
-pub const MAX_CONTINUOUS_FRAME_DT_SECS: f64 = 0.25;
+/// Maximum continuous frame `dt` (seconds, `UNVERIFIED` dt-spike clamp) applied in a single
+/// [`Arms::advance_dt`] / [`ArmsLayer::encode`] call so huge stalls or pause hitches stay safely
+/// bounded (`<= 0.1 s`) for smooth 240 Hz first-person arms animation.
+pub const MAX_CONTINUOUS_FRAME_DT_SECS: f64 = 0.1;
 
 /// Smoothly limits downward intro camera pitch (`pitch < 0`) toward `-INTRO_CAMERA_MAX_DOWNWARD_PITCH_DEG`
 /// via a C-infinity rational curve (`-limit * d / (d + limit)`), passing upward and zero pitch

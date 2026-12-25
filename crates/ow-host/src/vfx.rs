@@ -31,6 +31,10 @@ use crate::frame::Mat4;
 use crate::loot::LootBeamVisual;
 use crate::render::{DEPTH_FORMAT, FRONT_FACE, supports_scene_target};
 
+/// Maximum real-time frame delta-time step (seconds, `UNVERIFIED` dt-spike clamp) used by
+/// [`VfxState::step_clamped`] so frame hitches never skip entire bursts in a single tick.
+pub const VFX_MAX_FRAME_DT_S: f32 = 0.1;
+
 /// Hard cap on simultaneously rendered VFX quads so dynamic GPU vertex uploads stay strictly bounded.
 pub const MAX_VFX_QUADS: usize = 1024;
 /// Maximum vertices corresponding to [`MAX_VFX_QUADS`].
@@ -2504,6 +2508,16 @@ impl VfxState {
         }
     }
 
+    /// Real-time 240 Hz frame-safe wrapper around [`Self::step`] that clamps positive finite `dt`
+    /// spikes to [`VFX_MAX_FRAME_DT_S`] (`0.1 s`, `UNVERIFIED`) so pause hitches never skip short
+    /// muzzle flashes, impact bursts, or boss explosions in a single frame.
+    pub fn step_clamped(&mut self, dt: f32) {
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        self.step(dt.min(VFX_MAX_FRAME_DT_S));
+    }
+
     /// Deterministically advances all active effects by `dt` seconds and expires finished ones.
     /// Non-finite or non-positive `dt` values are ignored safely.
     pub fn step(&mut self, dt: f32) {
@@ -3545,18 +3559,26 @@ impl VfxState {
 
         match surface {
             ImpactSurfaceKind::Flesh => {
-                // Directional crimson/dark-red blood droplets arcing under gravity + fine crimson mist.
+                // Directional crimson/dark-red blood droplets arcing under gravity + fine crimson mist
+                // + crisp short-lived crimson hit-flash burst (alpha channel so kinetic flesh never emits
+                // metallic sparks; **UNVERIFIED** host approximation).
                 self.emit_alpha_cone(
-                    pos, n, t1, t2, 7, SHAPE_BLOOD_SPLATTER,
+                    pos, n, t1, t2, 6, SHAPE_BLOOD_SPLATTER,
                     [[0.78, 0.045, 0.035], [0.44, 0.022, 0.020]],
                     (0.25, 0.85), (95.0, 235.0), -560.0, 0.55,
                     (2.6, 4.8), (4.2, 6.8), 0.92, 9.0, (0.28, 0.44),
                 );
                 self.emit_alpha_cone(
-                    pos, n, t1, t2, 3, SHAPE_BLOOD_SPLATTER,
+                    pos, n, t1, t2, 2, SHAPE_BLOOD_SPLATTER,
                     [[0.50, 0.025, 0.024], [0.42, 0.020, 0.020]],
                     (0.35, 0.85), (35.0, 80.0), -90.0, 3.2,
                     (4.8, 6.8), (13.5, 17.5), 0.54, 2.8, (0.30, 0.46),
+                );
+                self.emit_alpha_cone(
+                    pos, n, t1, t2, 2, SHAPE_BLOOD_SPLATTER,
+                    [[1.25, 0.07, 0.06], [0.95, 0.05, 0.04]],
+                    (0.35, 0.90), (20.0, 55.0), -40.0, 4.0,
+                    (5.5, 7.5), (11.0, 14.5), 0.86, 4.0, (0.09, 0.14),
                 );
                 if let Some(elem) = elem_bright {
                     self.emit_spark_cone(
@@ -3681,12 +3703,19 @@ impl VfxState {
                 );
             }
             ImpactSurfaceKind::Wood => {
-                // Warm ochre/timber sawdust plumes + small friction sparks.
+                // Warm ochre/timber sawdust plumes + tumbling wood splinters + small friction sparks
+                // (2 sawdust + 3 splinters = 5 alpha particles; **UNVERIFIED** host approximation).
                 self.emit_alpha_cone(
-                    pos, n, t1, t2, 5, SHAPE_SMOKE_WISP,
+                    pos, n, t1, t2, 2, SHAPE_SMOKE_WISP,
                     [[0.56, 0.38, 0.20], [0.38, 0.24, 0.12]],
                     (0.30, 0.85), (35.0, 95.0), -140.0, 2.6,
                     (3.5, 5.6), (12.0, 16.5), 0.58, 3.2, (0.32, 0.48),
+                );
+                self.emit_alpha_cone(
+                    pos, n, t1, t2, 3, SHAPE_SLAG_CRYSTAL,
+                    [[0.74, 0.48, 0.22], [0.46, 0.28, 0.12]],
+                    (0.22, 0.82), (95.0, 210.0), -500.0, 0.50,
+                    (2.0, 3.6), (1.8, 3.0), 0.90, 12.0, (0.26, 0.44),
                 );
                 let spark = elem_bright.unwrap_or([2.10, 1.35, 0.48]);
                 self.emit_spark_cone(
@@ -4107,6 +4136,136 @@ impl VfxState {
         let _ = self.spawn_elemental_burst(origin, element, clamped_r);
         let _ = self.spawn_elemental_impact(origin, normal, element);
         let _ = self.spawn_impact_decal(origin, normal, scorch_r, ImpactDecalKind::ScorchRing);
+        true
+    }
+
+    /// Spawns Boom & Bewm's heavy cannonball detonation burst: bright amber blast flash, double
+    /// staggered explosive shockwave rings, high-velocity radial shrapnel sparks, billowing dark
+    /// cannon smoke plumes, and a wide `ScorchRing` surface decal (**UNVERIFIED** host approximation).
+    ///
+    /// Rejects non-finite coordinates/normals or non-positive/non-finite `radius_uu` (`false`).
+    pub fn spawn_boom_bewm_cannonball_burst(
+        &mut self,
+        origin: [f32; 3],
+        normal: [f32; 3],
+        radius_uu: f32,
+    ) -> bool {
+        if !is_finite_3(origin)
+            || !is_finite_3(normal)
+            || !radius_uu.is_finite()
+            || radius_uu <= 0.0
+        {
+            return false;
+        }
+        let r = radius_uu.clamp(60.0, 900.0);
+        let _ = self.spawn_projectile_explosion_fx(origin, normal, r, VfxElement::Explosive);
+        let n = normalize_or_default(normal, [0.0, 0.0, 1.0]);
+        let (t1, t2) = orthonormal_basis(n);
+        let n_f32 = [n[0] as f32, n[1] as f32, n[2] as f32];
+        // Secondary ground-hugging shockwave ring + heavy charred artillery smoke.
+        self.push_burst_ring_shaped(
+            origin,
+            (r * 1.18).clamp(80.0, 960.0),
+            [3.80, 1.95, 0.35],
+            0.46,
+            false,
+            SHAPE_NOVA_RING,
+            Some(n_f32),
+        );
+        self.emit_alpha_cone_spec(
+            origin,
+            n,
+            t1,
+            t2,
+            AlphaConeSpec {
+                count: 8,
+                shape: SHAPE_SMOKE_WISP,
+                colors: [[0.18, 0.16, 0.14], [0.28, 0.22, 0.18]],
+                elev_range: (0.20, 0.90),
+                speed_range: (65.0, 165.0),
+                gravity_z: 36.0,
+                drag: 2.0,
+                start_sz_range: (12.0, 18.0),
+                end_sz_range: (44.0, 68.0),
+                base_alpha: 0.72,
+                spin_range: 2.5,
+                dur_range: (0.55, 0.95),
+            },
+        );
+        true
+    }
+
+    /// Spawns Captain Flynt's sweeping incendiary fire-wave burst: expanding `VfxElement::Fire` nova
+    /// ring, forward-sweeping flame wisps (`SHAPE_FLAME_WISP`), blazing ember spray, charred heat
+    /// smoke, and a `ScorchRing` surface decal (**UNVERIFIED** host approximation).
+    ///
+    /// Rejects non-finite coordinates/directions or non-positive/non-finite `radius_uu` (`false`).
+    pub fn spawn_flynt_fire_wave_burst(
+        &mut self,
+        origin: [f32; 3],
+        forward: [f32; 3],
+        radius_uu: f32,
+    ) -> bool {
+        if !is_finite_3(origin)
+            || !is_finite_3(forward)
+            || !radius_uu.is_finite()
+            || radius_uu <= 0.0
+        {
+            return false;
+        }
+        let r = radius_uu.clamp(60.0, 900.0);
+        let fwd = normalize_or_default(forward, [1.0, 0.0, 0.0]);
+        let up = [0.0, 0.0, 1.0];
+        let (t1, t2) = orthonormal_basis(fwd);
+        let fire_rgb = VfxElement::Fire.element_color_rgb();
+
+        let _ = self.spawn_muzzle_flash(origin, (r * 0.30).clamp(24.0, 88.0));
+        let _ = self.spawn_elemental_burst(origin, VfxElement::Fire, r);
+        let _ = self.spawn_impact_decal(origin, [0.0, 0.0, 1.0], (r * 0.20).clamp(22.0, 72.0), ImpactDecalKind::ScorchRing);
+
+        // Sweeping directional fire-wave flame plumes along `forward` + upward lift.
+        for i in 0..8usize {
+            let spread = ((i as f64 / 7.0) - 0.5) * 1.15;
+            let (sa, ca) = (sin_f64(spread), cos_f64(spread));
+            let speed = 130.0 + f64::from(self.next_unit()) * 140.0;
+            let vel = [
+                ((fwd[0] * ca + t1[0] * sa) * speed) as f32,
+                ((fwd[1] * ca + t1[1] * sa) * speed) as f32,
+                (55.0 + f64::from(self.next_unit()) * 75.0 + t2[2] * sa * 25.0) as f32,
+            ];
+            let half_size = 7.5 + self.next_unit() * 4.5;
+            let dur = 0.34 + self.next_unit() * 0.22;
+            self.push_spark(SparkEffect {
+                position: origin,
+                velocity: vel,
+                half_size,
+                color: fire_rgb,
+                shape: SHAPE_FLAME_WISP,
+                age: 0.0,
+                duration: dur,
+            });
+        }
+        let (ut1, ut2) = orthonormal_basis(up);
+        self.emit_alpha_cone_spec(
+            origin,
+            up,
+            ut1,
+            ut2,
+            AlphaConeSpec {
+                count: 6,
+                shape: SHAPE_SMOKE_WISP,
+                colors: [[0.24, 0.16, 0.12], [0.34, 0.22, 0.15]],
+                elev_range: (0.25, 0.90),
+                speed_range: (45.0, 120.0),
+                gravity_z: 55.0,
+                drag: 2.2,
+                start_sz_range: (9.0, 14.0),
+                end_sz_range: (32.0, 48.0),
+                base_alpha: 0.58,
+                spin_range: 2.8,
+                dur_range: (0.48, 0.80),
+            },
+        );
         true
     }
 

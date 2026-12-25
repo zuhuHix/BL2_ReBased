@@ -95,6 +95,10 @@ pub const WEAPON_ATTACH_BONES: [&str; 3] = ["R_Weapon_Bone", "Weapon", "R_Hand"]
 /// Default steel fallback linear RGB for weapon sections whose material has no decodable diffuse (`UNVERIFIED`).
 const WEAPON_FALLBACK_COLOR: [f32; 3] = [0.22, 0.24, 0.27];
 
+/// Maximum frame delta-time step (seconds, `UNVERIFIED` dt-spike clamp) accepted by 240 Hz
+/// first-person viewmodel sway and recoil/recovery springs so pause hitches never cause pops.
+pub const VIEWMODEL_MAX_DT_S: f64 = 0.1;
+
 /// Cooked class default `WillowWeapon.ViewModelRotationOriginOffset` (`docs/verification/NATIVE_WEAPON_VISUALS.md`
 /// section 4: `[150.0, 0.0, 0.0]` uu).
 pub const VIEW_MODEL_ROTATION_ORIGIN_OFFSET: [f32; 3] = [150.0, 0.0, 0.0];
@@ -173,7 +177,7 @@ impl ViewModelSway {
         if !(dt.is_finite() && dt > 0.0) {
             return;
         }
-        let dt_f = f64::from(dt).min(0.25);
+        let dt_f = f64::from(dt).min(VIEWMODEL_MAX_DT_S);
         let speed = if self.leading_speed.is_finite() && self.leading_speed > 0.0 {
             f64::from(self.leading_speed)
         } else {
@@ -2834,7 +2838,8 @@ pub fn ads_rig_camera_offset_for_arms_coaxial(
     let mut yaw = 0.0f32;
     let mut roll = 0.0f32;
 
-    // 1. Melee slash arc (windup pull-back -> brisk forward-and-across lunge + pitch/yaw/roll kick).
+    // 1. Melee slash arc (C1-smooth windup pull-back blending seamlessly into brisk forward-and-across lunge
+    //    with zero discontinuity at the 0.14 transition; UNVERIFIED host feel).
     let melee_env = if p.melee_t > 0.0 && p.melee_t < 1.0 {
         (sin_f64(std::f64::consts::PI * f64::from(p.melee_t)) as f32).clamp(0.0, 1.0)
     } else {
@@ -2843,7 +2848,7 @@ pub fn ads_rig_camera_offset_for_arms_coaxial(
     if p.melee_t > 0.0 && p.melee_t < 1.0 {
         let m = p.melee_t;
         if m < 0.14 {
-            let w = m / 0.14;
+            let w = combat_smoothstep(m / 0.14);
             dx -= 2.5 * w;
             dy += 3.2 * w;
             dz += 2.2 * w;
@@ -2851,13 +2856,14 @@ pub fn ads_rig_camera_offset_for_arms_coaxial(
             roll += 0.14 * w;
         } else {
             let u = ((m - 0.14) / 0.86).clamp(0.0, 1.0);
+            let windup_fade = 1.0 - combat_smoothstep((u / 0.22).min(1.0));
             let arc = (sin_f64(std::f64::consts::PI * f64::from(u)) as f32).clamp(0.0, 1.0);
-            dx += 11.0 * arc;
-            dy -= 12.0 * arc;
-            dz += (0.35 - u) * arc * 6.0;
-            pitch -= 0.24 * arc;
+            dx += -2.5 * windup_fade + 11.0 * arc;
+            dy += 3.2 * windup_fade - 12.0 * arc;
+            dz += 2.2 * windup_fade + (0.35 - u) * arc * 6.0;
+            pitch += 0.10 * windup_fade - 0.24 * arc;
             yaw -= 0.30 * arc;
-            roll -= 0.38 * arc;
+            roll += 0.14 * windup_fade - 0.38 * arc;
         }
     }
 
@@ -2991,7 +2997,8 @@ fn combat_pose_delta(family: WeaponFamily, pose: CombatViewmodelPose) -> ([f32; 
     let mut yaw = 0.0f32;
     let mut roll = 0.0f32;
 
-    // 1. Melee slash arc (windup pull-back -> brisk forward-and-across lunge + pitch/roll kick).
+    // 1. Melee slash arc (C1-smooth windup pull-back blending seamlessly into brisk forward-and-across lunge
+    //    with zero discontinuity at the 0.14 transition; UNVERIFIED host feel).
     let melee_env = if p.melee_t > 0.0 {
         (sin_f64(std::f64::consts::PI * f64::from(p.melee_t)) as f32).clamp(0.0, 1.0)
     } else {
@@ -3000,7 +3007,7 @@ fn combat_pose_delta(family: WeaponFamily, pose: CombatViewmodelPose) -> ([f32; 
     if p.melee_t > 0.0 && p.melee_t < 1.0 {
         let m = p.melee_t;
         if m < 0.14 {
-            let w = m / 0.14;
+            let w = combat_smoothstep(m / 0.14);
             dx -= 3.0 * w;
             dy += 4.0 * w;
             dz += 3.0 * w;
@@ -3008,13 +3015,14 @@ fn combat_pose_delta(family: WeaponFamily, pose: CombatViewmodelPose) -> ([f32; 
             roll += 0.20 * w;
         } else {
             let u = ((m - 0.14) / 0.86).clamp(0.0, 1.0);
+            let windup_fade = 1.0 - combat_smoothstep((u / 0.22).min(1.0));
             let arc = (sin_f64(std::f64::consts::PI * f64::from(u)) as f32).clamp(0.0, 1.0);
-            dx += 14.0 * arc;
-            dy -= 16.0 * arc;
-            dz += (0.35 - u) * arc * 8.0;
-            pitch -= 0.34 * arc;
+            dx += -3.0 * windup_fade + 14.0 * arc;
+            dy += 4.0 * windup_fade - 16.0 * arc;
+            dz += 3.0 * windup_fade + (0.35 - u) * arc * 8.0;
+            pitch += 0.14 * windup_fade - 0.34 * arc;
             yaw -= 0.45 * arc;
-            roll -= 0.58 * arc;
+            roll += 0.20 * windup_fade - 0.58 * arc;
         }
     }
 
@@ -3405,7 +3413,7 @@ impl Default for CriticallyDampedSpring {
 
 impl CriticallyDampedSpring {
     const REST_EPS: f64 = 1e-5;
-    const MAX_DT_S: f64 = 0.25;
+    const MAX_DT_S: f64 = VIEWMODEL_MAX_DT_S;
 
     pub fn new(initial: f32, natural_freq: f32) -> Self {
         Self {
@@ -3562,6 +3570,35 @@ impl MuzzleKickSpring {
         self.kick_pitch.reset(0.0);
         self.kick_roll.reset(0.0);
     }
+}
+
+/// Evaluates a smooth, monotonic, near-plane-safe equip-raise (`is_holster == false`, `progress 0 -> 1`
+/// raises weapon from `equip_dip_z_uu` / `equip_pitch_rad` cleanly to `[0, 0, 0]`) or holster-stow
+/// (`is_holster == true`, `progress 0 -> 1` lowers weapon smoothly from `[0, 0, 0]` into stow) offset
+/// `(pos_uu, [pitch, yaw, roll]_rad)` (`UNVERIFIED` host gun-feel curve).
+pub fn evaluate_equip_holster_pose(
+    class: WeaponViewmodelClass,
+    progress_0_to_1: f32,
+    is_holster: bool,
+) -> ([f32; 3], [f32; 3]) {
+    let p = if progress_0_to_1.is_finite() {
+        progress_0_to_1.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let w = if is_holster {
+        combat_smoothstep(p)
+    } else {
+        1.0 - combat_smoothstep(p)
+    };
+    if w <= 1e-6 {
+        return ([0.0; 3], [0.0; 3]);
+    }
+    let framing = viewmodel_class_framing(class);
+    clamp_viewmodel_offset_near_plane_safe(
+        [-1.0 * w, 0.8 * w, framing.equip_dip_z_uu * w],
+        [framing.equip_pitch_rad * w, -0.06 * w, 0.12 * w],
+    )
 }
 
 /// Distinct phase within a weapon reload animation curve (`UNVERIFIED` host presentation).
@@ -3861,13 +3898,18 @@ fn evaluate_procedural_arms_pose_inner(
 
     let combat = combat.sanitized();
     let ads_damp = f64::from((1.0 - 0.8 * combat.ads_blend).clamp(0.2, 1.0));
+    let safe_time_s = if time_s.is_finite() { time_s } else { 0.0 };
 
     // Subtle idle breathing wave (damped by `1.0 - 0.8 * ads_blend` while aiming down sights).
-    let breath_z = sin_f64(time_s * 1.9) * 0.45 * ads_damp;
-    let breath_y = cos_f64(time_s * 0.95) * 0.25 * ads_damp;
+    let breath_z = sin_f64(safe_time_s * 1.9) * 0.45 * ads_damp;
+    let breath_y = cos_f64(safe_time_s * 0.95) * 0.25 * ads_damp;
 
-    // Action envelopes (0..1 smooth curves).
-    let p = action_progress.clamp(0.0, 1.0);
+    // Action envelopes (0..1 smooth curves, NaN/Inf-guarded).
+    let p = if action_progress.is_finite() {
+        action_progress.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let env = sin_f64(std::f64::consts::PI * p).clamp(0.0, 1.0);
 
     // Right hand grip target in Camera space (+X forward, +Y right, +Z up).
@@ -3943,7 +3985,7 @@ fn evaluate_procedural_arms_pose_inner(
             r_cam[2] -= 1.5 * lift;
         }
         ArmsAction::Equip => {
-            let dip = (1.0 - p).clamp(0.0, 1.0);
+            let dip = f64::from(1.0 - combat_smoothstep(p as f32));
             r_cam[2] -= 10.0 * dip;
             l_cam[2] -= 8.0 * dip;
             r_pitch = -0.30 * dip;
