@@ -76,8 +76,8 @@ use crate::render::Lighting;
 use crate::scene::Scene;
 use crate::sim::ViewPose;
 use crate::weapon::{
-    ADS_FOV_LERP_PCT, ADS_IN_DURATION_S, AdsState, WeaponOpticKind, infer_weapon_optic_kind,
-    zoom_fov_for_sight_and_manufacturer,
+    ADS_FOV_LERP_PCT, ADS_IN_DURATION_S, AdsState, WeaponManufacturerFeel, WeaponOpticKind,
+    infer_weapon_optic_kind, manufacturer_gun_feel_profile, zoom_fov_for_sight_and_manufacturer,
 };
 
 /// Package holding Maya's native first-person arms mesh (`Char_Siren.Hands_Siren`) and textures.
@@ -325,6 +325,22 @@ impl FiringGlowImpulse {
             decay_delay_s: GLOW_IMPULSE_DECAY_DELAY_S,
             decay_rate_per_s: GLOW_IMPULSE_DECAY_RATE_PER_S,
         }
+    }
+
+    /// Creates a manufacturer-tuned [`FiringGlowImpulse`] so Maliwan elemental weapons emit a
+    /// richer charge/glow ramp (`+0.45` per shot, cap `6.0`, slower glowing decay `2.2 / s`) while
+    /// preserving BL2 defaults for other manufacturers (`UNVERIFIED` host presentation tuning).
+    pub fn for_manufacturer(manufacturer: Option<&str>, base_glow_scale: f32) -> Self {
+        let mut glow = Self::new(base_glow_scale);
+        let mfr = WeaponManufacturerFeel::from_name(manufacturer);
+        let profile = manufacturer_gun_feel_profile(mfr, WeaponFamily::Pistol);
+        glow.firing_glow_impulse = profile.emissive_charge_per_shot;
+        glow.max_glow_impulse_scale = profile.max_emissive_charge;
+        if mfr == WeaponManufacturerFeel::Maliwan {
+            glow.decay_delay_s = 0.28;
+            glow.decay_rate_per_s = 2.2;
+        }
+        glow
     }
 
     /// Adds one shot's `FiringGlowImpulse` (`+0.25`, capped at `MaxGlowImpulseScale = 5.0`) and resets the hold
@@ -3458,6 +3474,274 @@ impl CriticallyDampedSpring {
             self.velocity = v_next as f32;
         }
         self.value
+    }
+}
+
+/// Manufacturer- and class-calibrated critically-damped muzzle-kick spring producing punchy
+/// backward kick (`-X`), upward pitch snap, and subtle yaw/roll recovery clamped strictly past
+/// the camera near plane (`UNVERIFIED` host gun-feel presentation).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MuzzleKickSpring {
+    class: WeaponViewmodelClass,
+    manufacturer: WeaponManufacturerFeel,
+    kick_x: CriticallyDampedSpring,
+    kick_pitch: CriticallyDampedSpring,
+    kick_roll: CriticallyDampedSpring,
+    shot_parity: bool,
+}
+
+impl MuzzleKickSpring {
+    pub fn new(class: WeaponViewmodelClass, manufacturer: WeaponManufacturerFeel) -> Self {
+        let framing = viewmodel_class_framing(class);
+        let freq_scale = match manufacturer {
+            WeaponManufacturerFeel::Jakobs => 1.25,
+            WeaponManufacturerFeel::Dahl => 1.15,
+            WeaponManufacturerFeel::Vladof => 1.12,
+            WeaponManufacturerFeel::Bandit => 0.82,
+            WeaponManufacturerFeel::Maliwan => 0.95,
+            _ => 1.0,
+        };
+        let omega = (framing.recoil_stiffness * freq_scale).clamp(6.0, 48.0);
+        Self {
+            class,
+            manufacturer,
+            kick_x: CriticallyDampedSpring::new(0.0, omega * 1.1),
+            kick_pitch: CriticallyDampedSpring::new(0.0, omega),
+            kick_roll: CriticallyDampedSpring::new(0.0, omega * 0.9),
+            shot_parity: false,
+        }
+    }
+
+    /// Injects one fired shot's muzzle kick impulse, damped cleanly during ADS by
+    /// `ZoomedRecoilAnimScale` (`0.9` Maliwan, `0.1` default -> soft-clamped floor `0.35` so
+    /// iron-sight shots remain crisp and tactile; `UNVERIFIED` host feel).
+    pub fn on_shot(&mut self, ads_blend: f32) {
+        let framing = viewmodel_class_framing(self.class);
+        let ads = if ads_blend.is_finite() { ads_blend.clamp(0.0, 1.0) } else { 0.0 };
+        let ads_floor = if self.manufacturer == WeaponManufacturerFeel::Maliwan {
+            0.85
+        } else {
+            0.35
+        };
+        let ads_scale = 1.0 - (1.0 - ads_floor) * ads;
+        let (x_imp, pitch_imp, roll_imp) = match self.manufacturer {
+            WeaponManufacturerFeel::Jakobs => (-28.0, 1.45, 0.42),
+            WeaponManufacturerFeel::Maliwan => (-15.0, 0.72, 0.24),
+            WeaponManufacturerFeel::Dahl => (-16.0, 0.70, 0.18),
+            WeaponManufacturerFeel::Tediore => (-18.0, 0.85, 0.28),
+            WeaponManufacturerFeel::Vladof => (-17.5, 0.82, 0.30),
+            WeaponManufacturerFeel::Bandit => (-22.0, 1.05, 0.56),
+            WeaponManufacturerFeel::Torgue => (-26.0, 1.35, 0.48),
+            WeaponManufacturerFeel::Hyperion | WeaponManufacturerFeel::Standard => (-18.0, 0.88, 0.26),
+        };
+        let sign = if self.shot_parity { 1.0 } else { -1.0 };
+        self.shot_parity = !self.shot_parity;
+        self.kick_x.add_impulse(x_imp * ads_scale);
+        self.kick_pitch.add_impulse(pitch_imp * framing.recoil_pitch_scale * ads_scale);
+        self.kick_roll.add_impulse(roll_imp * framing.recoil_roll_scale * ads_scale * sign);
+    }
+
+    /// Advances kick recovery over `dt` seconds and returns near-plane-safe camera-space
+    /// `(pos_uu, [pitch, yaw, roll]_rad)` muzzle-kick offset (`UNVERIFIED`).
+    pub fn step(&mut self, dt: f32) -> ([f32; 3], [f32; 3]) {
+        let x = self.kick_x.step(0.0, dt);
+        let pitch = self.kick_pitch.step(0.0, dt);
+        let roll = self.kick_roll.step(0.0, dt);
+        clamp_viewmodel_offset_near_plane_safe([x, 0.0, pitch * 1.4], [pitch, 0.0, roll])
+    }
+
+    pub fn current_offset(&self) -> ([f32; 3], [f32; 3]) {
+        clamp_viewmodel_offset_near_plane_safe(
+            [self.kick_x.value, 0.0, self.kick_pitch.value * 1.4],
+            [self.kick_pitch.value, 0.0, self.kick_roll.value],
+        )
+    }
+
+    pub fn reset(&mut self) {
+        self.kick_x.reset(0.0);
+        self.kick_pitch.reset(0.0);
+        self.kick_roll.reset(0.0);
+    }
+}
+
+/// Distinct phase within a weapon reload animation curve (`UNVERIFIED` host presentation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ReloadAnimPhase {
+    MagOut,
+    MagSwap,
+    BoltChamber,
+    TedioreThrowPrep,
+    TedioreThrowRelease,
+    TedioreDigistructRise,
+}
+
+/// Evaluated reload-phase viewmodel pose returned by [`evaluate_reload_phase_pose`] (`UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReloadPhasePose {
+    pub phase: ReloadAnimPhase,
+    pub pos_offset_uu: [f32; 3],
+    pub rot_offset_rad: [f32; 3],
+    /// Normalized throw-prep readiness in `0.0..=1.0` (`> 0.0` during Tediore throw windup/release).
+    pub throw_prep_weight: f32,
+}
+
+/// Evaluates a smooth multi-phase reload animation offset `(pos_offset_uu, rot_offset_rad)` across
+/// `progress_0_to_1 in 0.0..=1.0` for standard mag-swap reloads (`MagOut -> MagSwap -> BoltChamber`)
+/// and Tediore reload-throw reloads (`TedioreThrowPrep -> TedioreThrowRelease -> TedioreDigistructRise`),
+/// clamped strictly near-plane-safe (`UNVERIFIED` host feel).
+pub fn evaluate_reload_phase_pose(
+    class: WeaponViewmodelClass,
+    progress_0_to_1: f32,
+    refill_pct: f32,
+    is_tediore_throw: bool,
+) -> ReloadPhasePose {
+    let p = if progress_0_to_1.is_finite() {
+        progress_0_to_1.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let refill = if refill_pct.is_finite() {
+        refill_pct.clamp(0.35, 0.90)
+    } else {
+        0.75
+    };
+    let framing = viewmodel_class_framing(class);
+
+    if is_tediore_throw {
+        let (phase, raw_pos, raw_rot, prep_w) = if p < 0.24 {
+            let u = combat_smoothstep(p / 0.24);
+            (
+                ReloadAnimPhase::TedioreThrowPrep,
+                [-2.4 * u, 2.2 * u, 3.2 * u],
+                [0.26 * u, -0.18 * u, 0.22 * u],
+                u,
+            )
+        } else if p < 0.48 {
+            let u = combat_smoothstep((p - 0.24) / 0.24);
+            (
+                ReloadAnimPhase::TedioreThrowRelease,
+                [-2.4 + 10.4 * u, 2.2 - 4.2 * u, 3.2 - 5.2 * u],
+                [0.26 - 0.62 * u, -0.18 + 0.10 * u, 0.22 - 0.36 * u],
+                1.0 - u,
+            )
+        } else {
+            let u = combat_smoothstep((p - 0.48) / 0.52);
+            let inv = 1.0 - u;
+            (
+                ReloadAnimPhase::TedioreDigistructRise,
+                [-1.2 * inv, 0.0, framing.equip_dip_z_uu * inv],
+                [framing.equip_pitch_rad * inv, 0.0, 0.14 * inv],
+                0.0,
+            )
+        };
+        let (pos_offset_uu, rot_offset_rad) = clamp_viewmodel_offset_near_plane_safe(raw_pos, raw_rot);
+        return ReloadPhasePose {
+            phase,
+            pos_offset_uu,
+            rot_offset_rad,
+            throw_prep_weight: prep_w,
+        };
+    }
+
+    let (phase, raw_pos, raw_rot) = if p < 0.28 {
+        let u = combat_smoothstep(p / 0.28);
+        (
+            ReloadAnimPhase::MagOut,
+            [
+                framing.reload_dip_pos_uu[0] * u,
+                framing.reload_dip_pos_uu[1] * u,
+                framing.reload_dip_pos_uu[2] * u,
+            ],
+            [
+                framing.reload_dip_rot_rad[0] * u,
+                framing.reload_dip_rot_rad[1] * u,
+                framing.reload_dip_rot_rad[2] * u,
+            ],
+        )
+    } else if p < refill {
+        let span = (refill - 0.28).max(0.05);
+        let u = ((p - 0.28) / span).clamp(0.0, 1.0);
+        // Subtle tactile mag-seat bump near the end of MagSwap.
+        let seat_bump = (sin_f64(std::f64::consts::PI * f64::from(u)) as f32).clamp(0.0, 1.0) * 1.1;
+        (
+            ReloadAnimPhase::MagSwap,
+            [
+                framing.reload_dip_pos_uu[0],
+                framing.reload_dip_pos_uu[1],
+                framing.reload_dip_pos_uu[2] + seat_bump,
+            ],
+            [
+                framing.reload_dip_rot_rad[0] + seat_bump * 0.05,
+                framing.reload_dip_rot_rad[1],
+                framing.reload_dip_rot_rad[2],
+            ],
+        )
+    } else {
+        let span = (1.0 - refill).max(0.05);
+        let u = combat_smoothstep((p - refill) / span);
+        let inv = 1.0 - u;
+        let bolt_rack = (sin_f64(std::f64::consts::PI * f64::from(u)) as f32).clamp(0.0, 1.0);
+        (
+            ReloadAnimPhase::BoltChamber,
+            [
+                framing.reload_dip_pos_uu[0] * inv - 1.2 * bolt_rack,
+                framing.reload_dip_pos_uu[1] * inv,
+                framing.reload_dip_pos_uu[2] * inv + 0.6 * bolt_rack,
+            ],
+            [
+                framing.reload_dip_rot_rad[0] * inv + 0.06 * bolt_rack,
+                framing.reload_dip_rot_rad[1] * inv,
+                framing.reload_dip_rot_rad[2] * inv,
+            ],
+        )
+    };
+    let (pos_offset_uu, rot_offset_rad) = clamp_viewmodel_offset_near_plane_safe(raw_pos, raw_rot);
+    ReloadPhasePose {
+        phase,
+        pos_offset_uu,
+        rot_offset_rad,
+        throw_prep_weight: 0.0,
+    }
+}
+
+/// Unified ADS FOV + viewmodel offset + sway-damping interpolation sample returned by
+/// [`evaluate_ads_viewmodel_lerp`] (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AdsViewmodelLerpSample {
+    pub smooth_blend: f32,
+    pub effective_fov_deg: f32,
+    pub pos_offset_uu: [f32; 3],
+    pub rot_offset_rad: [f32; 3],
+    pub sway_damp_scale: f32,
+}
+
+/// Evaluates a smooth, monotonic, near-plane-safe ADS transition across `ads_blend in 0.0..=1.0`,
+/// pairing [`AdsState::effective_fov_deg_with_aspect`] with [`class_ads_framing_offset`] and
+/// `LeadingZoomedScale = 0.1` sway damping (`UNVERIFIED` host gun-feel helper).
+pub fn evaluate_ads_viewmodel_lerp(
+    family: WeaponFamily,
+    ads_blend: f32,
+    base_fov_deg: f32,
+    zoom_fov_deg: f32,
+    aspect: f32,
+) -> AdsViewmodelLerpSample {
+    let clean_blend = if ads_blend.is_finite() { ads_blend.clamp(0.0, 1.0) } else { 0.0 };
+    let mut ads = AdsState::new(family);
+    ads.set_zoom_fov_deg(zoom_fov_deg);
+    ads.blend = clean_blend;
+    let smooth_blend = ads.smooth_blend();
+    let eff_aspect = if aspect.is_finite() && aspect > 0.1 { aspect } else { 16.0 / 9.0 };
+    let effective_fov_deg = ads.effective_fov_deg_with_aspect(base_fov_deg, eff_aspect);
+    let (pos_offset_uu, rot_offset_rad) =
+        class_ads_framing_offset(WeaponViewmodelClass::from_family(family), clean_blend);
+    let floor = VIEW_MODEL_LEADING_ZOOMED_SCALE;
+    let sway_damp_scale = (1.0 - (1.0 - floor) * smooth_blend).clamp(floor, 1.0);
+    AdsViewmodelLerpSample {
+        smooth_blend,
+        effective_fov_deg,
+        pos_offset_uu,
+        rot_offset_rad,
+        sway_damp_scale,
     }
 }
 
