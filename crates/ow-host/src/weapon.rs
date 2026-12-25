@@ -1583,6 +1583,311 @@ pub fn vladof_shredifier_spin_up_spec() -> SpinUpSpec {
     }
 }
 
+/// Canonical Borderlands 2 weapon manufacturer gun-feel identity (`UNVERIFIED` host taxonomy).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum WeaponManufacturerFeel {
+    #[default]
+    Standard,
+    Jakobs,
+    Maliwan,
+    Dahl,
+    Tediore,
+    Vladof,
+    Bandit,
+    Hyperion,
+    Torgue,
+}
+
+impl WeaponManufacturerFeel {
+    /// Classifies a manufacturer name string (case-insensitive) into [`WeaponManufacturerFeel`].
+    pub fn from_name(manufacturer: Option<&str>) -> Self {
+        let Some(raw) = manufacturer else {
+            return Self::Standard;
+        };
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower.contains("jakob") {
+            Self::Jakobs
+        } else if lower.contains("maliwan") {
+            Self::Maliwan
+        } else if lower.contains("dahl") {
+            Self::Dahl
+        } else if lower.contains("tedior") {
+            Self::Tediore
+        } else if lower.contains("vladof") {
+            Self::Vladof
+        } else if lower.contains("bandit") || lower.contains("scav") {
+            Self::Bandit
+        } else if lower.contains("hyperion") {
+            Self::Hyperion
+        } else if lower.contains("torgue") {
+            Self::Torgue
+        } else {
+            Self::Standard
+        }
+    }
+}
+
+/// First-hour per-manufacturer firing, recoil, recovery, reload, magazine, and glow profile
+/// (`UNVERIFIED` host gun-feel calibration except cooked Dahl burst impulse & Maliwan zoomed recoil scales).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ManufacturerGunFeelProfile {
+    pub manufacturer: WeaponManufacturerFeel,
+    pub kick_data: KickData,
+    pub per_shot_accuracy_impulse_deg: f64,
+    /// ADS burst count (`3` for Dahl ADS burst, `0` otherwise).
+    pub ads_burst_count: i32,
+    pub burst_shot_accuracy_impulse_scale: f64,
+    /// Multiplier applied to reload duration (`< 1.0` faster for Tediore, `> 1.0` slower for Bandit; `UNVERIFIED`).
+    pub reload_time_scale: f64,
+    /// Multiplier applied to magazine capacity (`> 1.0` large mag for Bandit; `UNVERIFIED`).
+    pub mag_size_scale: f64,
+    /// Emissive charge glow added per shot (`0.45` Maliwan elemental pulse vs `0.25` default; `UNVERIFIED`).
+    pub emissive_charge_per_shot: f32,
+    /// Maximum accumulated emissive charge glow (`6.0` Maliwan vs `5.0` default; `UNVERIFIED`).
+    pub max_emissive_charge: f32,
+    pub zoomed_recoil_anim_scale: f32,
+    pub jakobs_semi_auto: bool,
+    pub tediore_throw_prep: bool,
+    pub vladof_spin_up: bool,
+    pub hyperion_reverse_recoil: bool,
+}
+
+/// Returns the calibrated per-manufacturer gun-feel profile for `(manufacturer, family)` (`UNVERIFIED` host curves).
+pub const fn manufacturer_gun_feel_profile(
+    manufacturer: WeaponManufacturerFeel,
+    family: WeaponFamily,
+) -> ManufacturerGunFeelProfile {
+    match manufacturer {
+        WeaponManufacturerFeel::Jakobs => ManufacturerGunFeelProfile {
+            manufacturer,
+            kick_data: KickData {
+                up: 1.55,
+                down: 0.05,
+                left: 0.65,
+                right: 0.65,
+                min_vertical: 0.62,
+                min_horizontal: 0.0,
+                speed: 24.0,
+                recovery_time: 0.22,
+                zoom_multiplier: 1.45,
+            },
+            per_shot_accuracy_impulse_deg: 3.4,
+            ads_burst_count: 0,
+            burst_shot_accuracy_impulse_scale: 1.0,
+            reload_time_scale: 0.92,
+            mag_size_scale: 0.85,
+            emissive_charge_per_shot: 0.20,
+            max_emissive_charge: 4.0,
+            zoomed_recoil_anim_scale: DEFAULT_ZOOMED_RECOIL_ANIM_SCALE,
+            jakobs_semi_auto: true,
+            tediore_throw_prep: false,
+            vladof_spin_up: false,
+            hyperion_reverse_recoil: false,
+        },
+        WeaponManufacturerFeel::Maliwan => ManufacturerGunFeelProfile {
+            manufacturer,
+            kick_data: KickData {
+                up: 0.85,
+                down: 0.08,
+                left: 0.70,
+                right: 0.70,
+                min_vertical: 0.38,
+                min_horizontal: 0.0,
+                speed: 14.0,
+                recovery_time: 0.32,
+                zoom_multiplier: 1.25,
+            },
+            per_shot_accuracy_impulse_deg: 2.1,
+            ads_burst_count: 0,
+            burst_shot_accuracy_impulse_scale: 1.0,
+            reload_time_scale: 1.0,
+            mag_size_scale: 1.0,
+            emissive_charge_per_shot: 0.45,
+            max_emissive_charge: 6.0,
+            zoomed_recoil_anim_scale: MALIWAN_ZOOMED_RECOIL_ANIM_SCALE,
+            jakobs_semi_auto: false,
+            tediore_throw_prep: false,
+            vladof_spin_up: false,
+            hyperion_reverse_recoil: false,
+        },
+        WeaponManufacturerFeel::Dahl => ManufacturerGunFeelProfile {
+            manufacturer,
+            kick_data: KickData {
+                up: 0.80,
+                down: 0.08,
+                left: 0.55,
+                right: 0.55,
+                min_vertical: 0.35,
+                min_horizontal: 0.0,
+                speed: 18.0,
+                recovery_time: 0.24,
+                zoom_multiplier: 1.15,
+            },
+            per_shot_accuracy_impulse_deg: COOKED_DAHL_PISTOL_IMPULSE_DEG,
+            ads_burst_count: 3,
+            burst_shot_accuracy_impulse_scale: cooked_dahl_burst_impulse_scale(family),
+            reload_time_scale: 0.95,
+            mag_size_scale: 1.0,
+            emissive_charge_per_shot: 0.25,
+            max_emissive_charge: 5.0,
+            zoomed_recoil_anim_scale: DEFAULT_ZOOMED_RECOIL_ANIM_SCALE,
+            jakobs_semi_auto: false,
+            tediore_throw_prep: false,
+            vladof_spin_up: false,
+            hyperion_reverse_recoil: false,
+        },
+        WeaponManufacturerFeel::Tediore => ManufacturerGunFeelProfile {
+            manufacturer,
+            kick_data: KickData {
+                up: 0.90,
+                down: 0.10,
+                left: 0.85,
+                right: 0.85,
+                min_vertical: 0.40,
+                min_horizontal: 0.0,
+                speed: 17.0,
+                recovery_time: 0.26,
+                zoom_multiplier: 1.30,
+            },
+            per_shot_accuracy_impulse_deg: 2.3,
+            ads_burst_count: 0,
+            burst_shot_accuracy_impulse_scale: 1.0,
+            reload_time_scale: 0.68,
+            mag_size_scale: 0.95,
+            emissive_charge_per_shot: 0.25,
+            max_emissive_charge: 5.0,
+            zoomed_recoil_anim_scale: DEFAULT_ZOOMED_RECOIL_ANIM_SCALE,
+            jakobs_semi_auto: false,
+            tediore_throw_prep: true,
+            vladof_spin_up: false,
+            hyperion_reverse_recoil: false,
+        },
+        WeaponManufacturerFeel::Vladof => ManufacturerGunFeelProfile {
+            manufacturer,
+            kick_data: KickData {
+                up: 0.95,
+                down: 0.10,
+                left: 0.70,
+                right: 0.70,
+                min_vertical: 0.42,
+                min_horizontal: 0.0,
+                speed: 19.0,
+                recovery_time: 0.25,
+                zoom_multiplier: 1.30,
+            },
+            per_shot_accuracy_impulse_deg: 2.0,
+            ads_burst_count: 0,
+            burst_shot_accuracy_impulse_scale: 1.0,
+            reload_time_scale: 1.0,
+            mag_size_scale: 1.15,
+            emissive_charge_per_shot: 0.30,
+            max_emissive_charge: 5.5,
+            zoomed_recoil_anim_scale: DEFAULT_ZOOMED_RECOIL_ANIM_SCALE,
+            jakobs_semi_auto: false,
+            tediore_throw_prep: false,
+            vladof_spin_up: matches!(
+                family,
+                WeaponFamily::AssaultRifle | WeaponFamily::Pistol | WeaponFamily::Shotgun
+            ),
+            hyperion_reverse_recoil: false,
+        },
+        WeaponManufacturerFeel::Bandit => ManufacturerGunFeelProfile {
+            manufacturer,
+            kick_data: KickData {
+                up: 1.10,
+                down: 0.15,
+                left: 1.35,
+                right: 1.35,
+                min_vertical: 0.45,
+                min_horizontal: 0.15,
+                speed: 13.0,
+                recovery_time: 0.36,
+                zoom_multiplier: 1.45,
+            },
+            per_shot_accuracy_impulse_deg: 2.9,
+            ads_burst_count: 0,
+            burst_shot_accuracy_impulse_scale: 1.0,
+            reload_time_scale: 1.25,
+            mag_size_scale: 1.65,
+            emissive_charge_per_shot: 0.22,
+            max_emissive_charge: 4.5,
+            zoomed_recoil_anim_scale: DEFAULT_ZOOMED_RECOIL_ANIM_SCALE,
+            jakobs_semi_auto: false,
+            tediore_throw_prep: false,
+            vladof_spin_up: false,
+            hyperion_reverse_recoil: false,
+        },
+        WeaponManufacturerFeel::Hyperion => ManufacturerGunFeelProfile {
+            manufacturer,
+            kick_data: KickData {
+                up: 1.0,
+                down: 0.10,
+                left: 0.90,
+                right: 0.90,
+                min_vertical: 0.35,
+                min_horizontal: 0.0,
+                speed: 16.0,
+                recovery_time: 0.28,
+                zoom_multiplier: 1.20,
+            },
+            per_shot_accuracy_impulse_deg: cooked_hyperion_impulse_deg(family).abs(),
+            ads_burst_count: 0,
+            burst_shot_accuracy_impulse_scale: 1.0,
+            reload_time_scale: 1.0,
+            mag_size_scale: 1.0,
+            emissive_charge_per_shot: 0.25,
+            max_emissive_charge: 5.0,
+            zoomed_recoil_anim_scale: DEFAULT_ZOOMED_RECOIL_ANIM_SCALE,
+            jakobs_semi_auto: false,
+            tediore_throw_prep: false,
+            vladof_spin_up: false,
+            hyperion_reverse_recoil: true,
+        },
+        WeaponManufacturerFeel::Torgue => ManufacturerGunFeelProfile {
+            manufacturer,
+            kick_data: KickData {
+                up: 1.40,
+                down: 0.10,
+                left: 1.10,
+                right: 1.10,
+                min_vertical: 0.55,
+                min_horizontal: 0.05,
+                speed: 14.0,
+                recovery_time: 0.34,
+                zoom_multiplier: 1.50,
+            },
+            per_shot_accuracy_impulse_deg: 3.1,
+            ads_burst_count: 0,
+            burst_shot_accuracy_impulse_scale: 1.0,
+            reload_time_scale: 1.10,
+            mag_size_scale: 0.90,
+            emissive_charge_per_shot: 0.35,
+            max_emissive_charge: 5.5,
+            zoomed_recoil_anim_scale: DEFAULT_ZOOMED_RECOIL_ANIM_SCALE,
+            jakobs_semi_auto: false,
+            tediore_throw_prep: false,
+            vladof_spin_up: false,
+            hyperion_reverse_recoil: false,
+        },
+        WeaponManufacturerFeel::Standard => ManufacturerGunFeelProfile {
+            manufacturer,
+            kick_data: COOKED_PISTOL_KICK_DATA,
+            per_shot_accuracy_impulse_deg: COOKED_DAHL_PISTOL_IMPULSE_DEG,
+            ads_burst_count: 0,
+            burst_shot_accuracy_impulse_scale: 1.0,
+            reload_time_scale: 1.0,
+            mag_size_scale: 1.0,
+            emissive_charge_per_shot: 0.25,
+            max_emissive_charge: 5.0,
+            zoomed_recoil_anim_scale: DEFAULT_ZOOMED_RECOIL_ANIM_SCALE,
+            jakobs_semi_auto: false,
+            tediore_throw_prep: false,
+            vladof_spin_up: false,
+            hyperion_reverse_recoil: false,
+        },
+    }
+}
+
 /// Barrel spin-up state tracked alongside `BarrelSpinUpPercent` (`NATIVE_WEAPON_FIRING.md` section 1.5, UNVERIFIED).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BarrelSpinState {
@@ -1952,6 +2257,14 @@ pub struct Gun {
     alternative_kick_enabled: bool,
     /// Optional explicit override enabling/disabling Jakobs semi-auto (`AutomaticBurstCount = 1`, ignores `BurstInterval`).
     jakobs_semi_auto_override: Option<bool>,
+    /// Optional explicit Dahl ADS burst override applied by [`Gun::apply_manufacturer_feel_profile`] (`UNVERIFIED`).
+    dahl_ads_burst_override: Option<i32>,
+    /// Per-manufacturer reload duration multiplier (`1.0` default; `0.68` Tediore, `1.25` Bandit; `UNVERIFIED`).
+    manufacturer_reload_scale: f64,
+    /// Per-manufacturer magazine size multiplier (`1.0` default; `1.65` Bandit; `UNVERIFIED`).
+    manufacturer_mag_scale: f64,
+    /// Active manufacturer feel classification applied via [`Gun::apply_manufacturer_feel_profile`].
+    manufacturer_feel: WeaponManufacturerFeel,
     /// Tracks whether the most recent spin-up tick was actively spinning up (for [`Gun::barrel_spin_state`]).
     last_spinning_up: bool,
 }
@@ -2058,6 +2371,10 @@ impl Gun {
             current_burst_shot_count: 0,
             alternative_kick_enabled: false,
             jakobs_semi_auto_override: None,
+            dahl_ads_burst_override: None,
+            manufacturer_reload_scale: 1.0,
+            manufacturer_mag_scale: 1.0,
+            manufacturer_feel: WeaponManufacturerFeel::Standard,
             last_spinning_up: false,
         }
     }
@@ -2072,17 +2389,24 @@ impl Gun {
     }
 
     /// Updates live [`WeaponSkillModifiers`] on this weapon (sanitizing finite bounds and scaling effective magazine
-    /// capacity cleanly from `stats.clip_size`, clamping `in_clip` if reduced on respec; **UNVERIFIED**).
+    /// capacity cleanly from `stats.clip_size * manufacturer_mag_scale * skill_modifiers.mag_size_mult`, clamping
+    /// `in_clip` if reduced on respec; **UNVERIFIED**).
     pub fn set_skill_modifiers(&mut self, mods: WeaponSkillModifiers) {
         let sanitized = mods.sanitized();
         self.skill_modifiers = sanitized;
         if let (Ok(stats), Some(ammo)) = (&self.stats, self.ammo.as_mut())
             && let Some(base_clip) = stats.clip_size.filter(|&c| c > 0)
         {
-            let new_clip = if (sanitized.mag_size_mult - 1.0).abs() > 1e-6 {
-                ((base_clip as f32) * sanitized.mag_size_mult)
+            let mfr_mag = if self.manufacturer_mag_scale.is_finite() && self.manufacturer_mag_scale > 0.0 {
+                self.manufacturer_mag_scale
+            } else {
+                1.0
+            };
+            let combined_mult = mfr_mag * f64::from(sanitized.mag_size_mult);
+            let new_clip = if (combined_mult - 1.0).abs() > 1e-6 {
+                (f64::from(base_clip) * combined_mult)
                     .round()
-                    .clamp(1.0, i32::MAX as f32) as i32
+                    .clamp(1.0, f64::from(i32::MAX)) as i32
             } else {
                 base_clip
             };
@@ -2686,6 +3010,69 @@ impl Gun {
         self.set_vladof_spin_up(lower.contains("vladof") && vladof_spin_family && is_auto);
     }
 
+    /// Applies the full first-hour per-manufacturer gun-feel profile (recoil/recovery [`KickData`],
+    /// Jakobs semi-auto snappy kick, Maliwan elemental feel, Dahl 3-round ADS burst + burst impulse scaling,
+    /// Tediore fast reload + throw prep, Vladof rapid spin-up, Bandit large magazine + heavy rattle, and
+    /// Hyperion reverse recoil; `UNVERIFIED` host gun-feel calibration).
+    pub fn apply_manufacturer_feel_profile(
+        &mut self,
+        manufacturer: Option<&str>,
+        family: WeaponFamily,
+    ) -> ManufacturerGunFeelProfile {
+        self.weapon_family = family;
+        let mfr = WeaponManufacturerFeel::from_name(manufacturer);
+        let profile = manufacturer_gun_feel_profile(mfr, family);
+        self.manufacturer_feel = mfr;
+        self.kick_data = profile.kick_data;
+        self.per_shot_accuracy_impulse = profile.per_shot_accuracy_impulse_deg;
+        self.burst_shot_accuracy_impulse_scale = profile.burst_shot_accuracy_impulse_scale;
+        self.manufacturer_reload_scale = profile.reload_time_scale.clamp(0.25, 3.0);
+        let prev_mag_scale = self.manufacturer_mag_scale;
+        self.manufacturer_mag_scale = profile.mag_size_scale.clamp(0.25, 4.0);
+        self.dahl_ads_burst_override = if profile.ads_burst_count > 1 {
+            Some(profile.ads_burst_count)
+        } else {
+            None
+        };
+        self.set_jakobs_semi_auto(profile.jakobs_semi_auto);
+        self.set_hyperion_reverse_recoil(profile.hyperion_reverse_recoil);
+        self.set_alternative_kick_enabled(profile.hyperion_reverse_recoil);
+        self.set_tediore_reload_throw_enabled(profile.tediore_throw_prep);
+        let is_auto = self.effective_burst_count() == 0;
+        self.set_vladof_spin_up(profile.vladof_spin_up && is_auto);
+        if let (Ok(stats), Some(ammo)) = (&self.stats, self.ammo.as_mut())
+            && let Some(base_clip) = stats.clip_size.filter(|&c| c > 0)
+            && ((self.manufacturer_mag_scale - 1.0).abs() > 1e-6
+                || (self.manufacturer_mag_scale - prev_mag_scale).abs() > 1e-6)
+        {
+            let skill_mult = f64::from(self.skill_modifiers.mag_size_mult);
+            let scaled = (f64::from(base_clip) * self.manufacturer_mag_scale * skill_mult)
+                .round()
+                .clamp(1.0, f64::from(i32::MAX)) as i32;
+            let was_full = ammo.in_clip >= ammo.clip_size;
+            ammo.clip_size = scaled;
+            if was_full {
+                ammo.in_clip = match ammo.total_ammo {
+                    Some(t) => scaled.min(t),
+                    None => scaled,
+                };
+            } else if ammo.in_clip > scaled {
+                ammo.in_clip = scaled;
+            }
+        }
+        profile
+    }
+
+    /// Active [`WeaponManufacturerFeel`] configured on this gun.
+    pub const fn manufacturer_feel(&self) -> WeaponManufacturerFeel {
+        self.manufacturer_feel
+    }
+
+    /// Active per-manufacturer reload duration multiplier (`1.0` default; `0.68` Tediore, `1.25` Bandit; `UNVERIFIED`).
+    pub const fn manufacturer_reload_scale(&self) -> f64 {
+        self.manufacturer_reload_scale
+    }
+
     /// Computes the active fire interval in seconds before `skill_modifiers.fire_rate_mult`, applying either a cooked
     /// `SpinUpSpec` or Vladof's `0.65x -> 1.15x` spin-up curve, plus `ZoomWeaponAttributeEffects`
     /// `zoom_fire_interval_scale` when aiming down sights (`UNVERIFIED`).
@@ -2771,16 +3158,25 @@ impl Gun {
         self.spin_fire_rate_scale() * f64::from(self.skill_modifiers.fire_rate_mult)
     }
 
-    /// Effective burst count for the current stance (Dahl uses `dahl_ads_burst_count` when ADS and falls back to its
-    /// non-ADS burst count when hip-firing; Jakobs uses semi-auto `1`; otherwise `WeaponStats::automatic_burst_count`).
+    /// Effective burst count for the current stance (Dahl uses `dahl_ads_burst_count` / `dahl_ads_burst_override`
+    /// when ADS and falls back to its non-ADS burst count when hip-firing; Jakobs uses semi-auto `1`; otherwise
+    /// `WeaponStats::automatic_burst_count`).
     pub fn effective_burst_count(&self) -> i32 {
         let Ok(stats) = &self.stats else {
             return 0;
         };
         let quirks = &stats.firing_profile.quirks;
-        if quirks.dahl_ads_burst_count > 0 && self.aiming_down_sights {
-            quirks.dahl_ads_burst_count
-        } else if self.is_jakobs_semi_auto() && stats.automatic_burst_count == 0 {
+        if self.aiming_down_sights {
+            if quirks.dahl_ads_burst_count > 0 {
+                return quirks.dahl_ads_burst_count;
+            }
+            if let Some(dahl_burst) = self.dahl_ads_burst_override
+                && dahl_burst > 0
+            {
+                return dahl_burst;
+            }
+        }
+        if self.is_jakobs_semi_auto() && stats.automatic_burst_count == 0 {
             1
         } else {
             stats.automatic_burst_count
@@ -2988,7 +3384,13 @@ impl Gun {
             });
         }
 
-        let base_duration = stats.reload_time.filter(|t| t.is_finite() && *t > 0.0).unwrap_or(DEFAULT_RELOAD_TIME);
+        let raw_base_duration = stats.reload_time.filter(|t| t.is_finite() && *t > 0.0).unwrap_or(DEFAULT_RELOAD_TIME);
+        let mfr_scale = if self.manufacturer_reload_scale.is_finite() && self.manufacturer_reload_scale > 0.0 {
+            self.manufacturer_reload_scale.clamp(0.25, 3.0)
+        } else {
+            1.0
+        };
+        let base_duration = (raw_base_duration * mfr_scale).max(0.05);
         let reload_mult = f64::from(self.skill_modifiers.reload_speed_mult);
         let duration = if (reload_mult - 1.0).abs() > 1e-6 {
             (base_duration / reload_mult).max(0.05)

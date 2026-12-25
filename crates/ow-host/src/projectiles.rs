@@ -290,7 +290,34 @@ pub enum ProjectileKind {
     /// Parabolic enemy-thrown ice/rock boulder (e.g. Bullymong / Knuckle Dragger `Projectile_IceRock`;
     /// HOST STAND-IN, UNVERIFIED in game).
     ThrownRock,
+    /// Parabolic explosive artillery shell fired by Boom's Big Bertha cannon in `SouthernShelf_P`
+    /// (HOST STAND-IN, UNVERIFIED in game).
+    CannonShell,
     SplitChild,
+}
+
+/// Default collision and visual radius (uu) of Boom's Big Bertha explosive cannon shell (`UNVERIFIED`).
+pub const BIG_BERTHA_SHELL_RADIUS_UU: f64 = 24.0;
+/// Default AoE blast radius (uu) of Boom's Big Bertha explosive cannon shell (`UNVERIFIED`).
+pub const BIG_BERTHA_BLAST_RADIUS_UU: f64 = 360.0;
+/// Default downward gravity acceleration (uu/s^2) of Boom's Big Bertha arcing cannon shell (`UNVERIFIED`).
+pub const BIG_BERTHA_GRAVITY_UU_S2: f64 = 900.0;
+/// Default radial knockback momentum of Boom's Big Bertha cannon shell splash (`UNVERIFIED`).
+pub const BIG_BERTHA_SPLASH_MOMENTUM: f64 = 14_000.0;
+/// Default max flight lifetime (seconds) of Boom's Big Bertha cannon shell (`UNVERIFIED`).
+pub const BIG_BERTHA_MAX_LIFETIME_S: f64 = 6.0;
+
+/// Per-frame 3D visual & telegraph sample for an active [`ProjectileKind::CannonShell`] in flight
+/// (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CannonShellVisualSample {
+    pub id: u64,
+    pub pos: V3,
+    pub prev_pos: V3,
+    pub vel: V3,
+    pub radius_uu: f32,
+    pub blast_radius_uu: f32,
+    pub age_s: f64,
 }
 
 /// Default collision and visual radius (uu) of a Bullymong-thrown ice/rock boulder (`56 uu` diameter,
@@ -543,7 +570,7 @@ impl ActiveProjectile {
     /// Classifies this projectile's visual presentation archetype for 3D VFX rendering (`UNVERIFIED`).
     pub fn visual_style(&self) -> ProjectileVisualStyle {
         match self.kind {
-            ProjectileKind::Rocket => ProjectileVisualStyle::Rocket,
+            ProjectileKind::Rocket | ProjectileKind::CannonShell => ProjectileVisualStyle::Rocket,
             ProjectileKind::ThrownWeapon | ProjectileKind::ThrownRock => ProjectileVisualStyle::TedioreThrow,
             ProjectileKind::LightBullet | ProjectileKind::SplitChild => {
                 if self.is_torgue_gyrojet() {
@@ -612,7 +639,7 @@ impl ProjectileRenderSample {
     /// (`UNVERIFIED` host visual classification).
     pub fn visual_style(&self) -> ProjectileVisualStyle {
         match self.kind {
-            ProjectileKind::Rocket => {
+            ProjectileKind::Rocket | ProjectileKind::CannonShell => {
                 if matches!(self.element, DamageElement::Explosive) {
                     ProjectileVisualStyle::TorgueGyrojet
                 } else {
@@ -1258,8 +1285,10 @@ impl ProjectileWorld {
     }
 
     /// Bridges an [`crate::ai::EnemyProjectileShot`] directly into [`ProjectileWorld`]:
-    /// ballistic Bullymong boulder shots spawn as visible [`ProjectileKind::ThrownRock`] boulders,
-    /// while straight ranged shots spawn as [`ProjectileKind::LightBullet`] (HOST STAND-IN, UNVERIFIED).
+    /// - [`crate::ai::EnemyProjectileKind::BigBerthaCannonShell`] spawns as an arcing explosive
+    ///   [`ProjectileKind::CannonShell`] with AoE blast radius and radial knockback momentum,
+    /// - ballistic Bullymong boulder shots spawn as visible [`ProjectileKind::ThrownRock`] boulders,
+    /// - straight ranged shots spawn as [`ProjectileKind::LightBullet`] (HOST STAND-IN, UNVERIFIED).
     pub fn spawn_from_enemy_shot(
         &mut self,
         shot: &crate::ai::EnemyProjectileShot,
@@ -1282,6 +1311,32 @@ impl ProjectileWorld {
             Some(crate::ai::ElementalDotKind::Slag) => DamageElement::Slag,
             None => DamageElement::Normal,
         };
+        if shot.projectile_kind == crate::ai::EnemyProjectileKind::BigBerthaCannonShell {
+            let g = if shot.gravity_uu_s2.is_finite() && shot.gravity_uu_s2 > 0.0 {
+                f64::from(shot.gravity_uu_s2)
+            } else {
+                BIG_BERTHA_GRAVITY_UU_S2
+            };
+            let radius = if shot.blast_radius_uu.is_finite() && shot.blast_radius_uu > 0.0 {
+                f64::from(shot.blast_radius_uu)
+            } else {
+                BIG_BERTHA_BLAST_RADIUS_UU
+            };
+            let momentum = if shot.knockback_speed_uu_s.is_finite() && shot.knockback_speed_uu_s > 0.0 {
+                (f64::from(shot.knockback_speed_uu_s) * 25.0).clamp(1_000.0, 80_000.0)
+            } else {
+                BIG_BERTHA_SPLASH_MOMENTUM
+            };
+            return self.spawn_cannon_shell(
+                origin,
+                vel,
+                f64::from(shot.damage.max(0.0)),
+                radius,
+                momentum,
+                g,
+                owner_pawn,
+            );
+        }
         if shot.is_ballistic {
             let g = if shot.gravity_uu_s2.is_finite() && shot.gravity_uu_s2 > 0.0 {
                 f64::from(shot.gravity_uu_s2)
@@ -1729,6 +1784,104 @@ impl ProjectileWorld {
             instigator_self_damage_scale: DEFAULT_TEDIORE_SELF_DAMAGE_SCALE,
         };
         Some(self.push_bounded(proj))
+    }
+
+    /// Launches Boom's arcing explosive **Big Bertha** cannon shell (`ProjectileKind::CannonShell`) from `origin`
+    /// with ballistic `initial_velocity` (uu/s), downward gravity [`BIG_BERTHA_GRAVITY_UU_S2`], AoE `blast_radius_uu`,
+    /// and radial knockback `momentum` (`UNVERIFIED` host stand-in).
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_cannon_shell(
+        &mut self,
+        origin: V3,
+        initial_velocity: V3,
+        damage: f64,
+        blast_radius_uu: f64,
+        momentum: f64,
+        gravity_uu_s2: f64,
+        owner_pawn: Option<ObjRef>,
+    ) -> Option<u64> {
+        if !is_finite(origin)
+            || !is_finite(initial_velocity)
+            || !(damage.is_finite() && damage >= 0.0)
+        {
+            return None;
+        }
+        let speed = length(initial_velocity);
+        if !(speed.is_finite() && speed > 1e-3) {
+            return None;
+        }
+        let vel = if speed > MAX_PROJECTILE_SPEED_UU_S {
+            scale(initial_velocity, MAX_PROJECTILE_SPEED_UU_S / speed)
+        } else {
+            initial_velocity
+        };
+        let radius = if blast_radius_uu.is_finite() && blast_radius_uu > 0.0 {
+            blast_radius_uu.clamp(48.0, 2000.0)
+        } else {
+            BIG_BERTHA_BLAST_RADIUS_UU
+        };
+        let mom = if momentum.is_finite() && momentum >= 0.0 {
+            momentum.clamp(0.0, 80_000.0)
+        } else {
+            BIG_BERTHA_SPLASH_MOMENTUM
+        };
+        let grav = if gravity_uu_s2.is_finite() && gravity_uu_s2 >= 0.0 {
+            gravity_uu_s2.clamp(0.0, 6_000.0)
+        } else {
+            BIG_BERTHA_GRAVITY_UU_S2
+        };
+        let id = self.alloc_id();
+        let proj = ActiveProjectile {
+            id,
+            kind: ProjectileKind::CannonShell,
+            pos: origin,
+            prev_pos: origin,
+            vel,
+            air_friction: 0.0,
+            gravity_uu_s2: grav,
+            acceleration_uu_s2: [0.0; 3],
+            trace_extent_uu: BIG_BERTHA_SHELL_RADIUS_UU,
+            damage,
+            element: DamageElement::Explosive,
+            splash: Some(SplashSpec {
+                radius,
+                damage_scale: 1.0,
+                full_damage: false,
+                falloff: EXPLOSIVE_FALLOFF,
+                momentum: mom,
+                element: DamageElement::Explosive,
+            }),
+            status: None,
+            max_bounces: 0,
+            bounces_done: 0,
+            age_s: 0.0,
+            max_lifetime_s: BIG_BERTHA_MAX_LIFETIME_S,
+            split_after_s: None,
+            owner_pawn,
+            splash_damage_override: Some(damage),
+            splash_only: false,
+            cause_radius_damage_to_instigator: false,
+            instigator_self_damage_scale: DEFAULT_ROCKET_SELF_DAMAGE_SCALE,
+        };
+        Some(self.push_bounded(proj))
+    }
+
+    /// Returns 3D render/telegraph samples for all currently in-flight [`ProjectileKind::CannonShell`] projectiles
+    /// (`UNVERIFIED` host stand-in).
+    pub fn active_cannon_shell_visuals(&self) -> Vec<CannonShellVisualSample> {
+        self.projectiles
+            .iter()
+            .filter(|p| p.kind == ProjectileKind::CannonShell)
+            .map(|p| CannonShellVisualSample {
+                id: p.id,
+                pos: p.pos,
+                prev_pos: p.prev_pos,
+                vel: p.vel,
+                radius_uu: p.trace_extent_uu.max(BIG_BERTHA_SHELL_RADIUS_UU) as f32,
+                blast_radius_uu: p.splash.map_or(BIG_BERTHA_BLAST_RADIUS_UU as f32, |s| s.radius as f32),
+                age_s: p.age_s,
+            })
+            .collect()
     }
 
     /// Advances every active projectile by `dt` seconds: applies `AirFriction` (`vel *= 1.0 - air_friction * dt`,
@@ -4503,6 +4656,130 @@ impl GrenadePool {
             })
             .collect()
     }
+
+    /// Throws a boss bouncing/timed **Bonus Package / MIRV** grenade (e.g. Bewm in `SouthernShelf_P`) with an
+    /// explicit ballistic launch velocity `initial_velocity_uu_s`, armed fuse timer `fuse_time_s`, and MIRV child
+    /// cluster split on detonation (`UNVERIFIED` host stand-in).
+    pub fn throw_boss_bonus_package(
+        &mut self,
+        origin: [f32; 3],
+        initial_velocity_uu_s: [f32; 3],
+        damage: f32,
+        blast_radius_uu: f32,
+        fuse_time_s: f32,
+        child_count: u8,
+    ) -> Option<u64> {
+        if !is_finite_f3(origin) || !is_finite_f3(initial_velocity_uu_s) {
+            return None;
+        }
+        let vel = clamp_grenade_vel_f3(initial_velocity_uu_s);
+        let clamped_children = child_count.clamp(1, MAX_GRENADE_CHILDREN);
+        let spec = GrenadeSpec {
+            damage: if damage.is_finite() && damage > 0.0 { damage } else { 80.0 },
+            blast_radius_uu: if blast_radius_uu.is_finite() && blast_radius_uu > 0.0 {
+                blast_radius_uu.clamp(64.0, 1200.0)
+            } else {
+                340.0
+            },
+            fuse_time_s: if fuse_time_s.is_finite() && fuse_time_s > 0.0 {
+                fuse_time_s.clamp(0.25, 10.0)
+            } else {
+                1.65
+            },
+            element: VfxElement::Explosive,
+            delivery: GrenadeDelivery::Lobbed,
+            child_count: clamped_children,
+        }
+        .sanitized();
+        let id = self.alloc_id();
+        let init_yaw = yaw_from_xy_f32(vel[0], vel[1]);
+        Some(self.push_bounded(ActiveGrenade {
+            id,
+            pos: origin,
+            vel,
+            fuse_remaining_s: spec.fuse_time_s,
+            spec,
+            is_child: false,
+            landed: false,
+            bounce_count: 0,
+            contact_fuse_armed: true,
+            longbow_ray: None,
+            payload: GrenadePayload::Mirv {
+                child_count: clamped_children,
+            },
+            singularity_pulled: false,
+            age_s: 0.0,
+            orientation_rad: [0.0, init_yaw, 0.0],
+            betty_active: false,
+            betty_pulses_remaining: 0,
+            betty_pulses_emitted: 0,
+            betty_pulse_timer_s: 0.0,
+            use_distance_falloff: false,
+            falloff_edge_scale: GRENADE_AOE_EDGE_FALLOFF,
+        }))
+    }
+
+    /// Bridges a boss grenade [`crate::ai::EnemyProjectileShot`] (e.g. Bewm's
+    /// [`crate::ai::EnemyProjectileKind::BonusPackageGrenade`]) directly into [`GrenadePool`] (`UNVERIFIED`).
+    pub fn spawn_from_enemy_shot(&mut self, shot: &crate::ai::EnemyProjectileShot) -> Option<u64> {
+        if shot.projectile_kind != crate::ai::EnemyProjectileKind::BonusPackageGrenade {
+            return None;
+        }
+        let child_count = if shot.mirv_child_count > 0 {
+            shot.mirv_child_count
+        } else {
+            crate::ai::BEWM_GRENADE_MIRV_CHILDREN
+        };
+        self.throw_boss_bonus_package(
+            shot.origin,
+            shot.initial_velocity,
+            shot.damage,
+            shot.blast_radius_uu,
+            shot.fuse_time_sec,
+            child_count,
+        )
+    }
+
+    /// Returns active HUD/world warning descriptors (position, remaining fuse, blast radius, and urgency in
+    /// `0.0..=1.0`) for every live grenade in the pool so incoming boss/MIRV grenades display clear fuse warnings
+    /// (`UNVERIFIED` host stand-in).
+    pub fn active_warning_indicators(&self) -> Vec<GrenadeWarningIndicator> {
+        self.grenades
+            .iter()
+            .map(|g| {
+                let total_fuse = g.spec.fuse_time_s.max(0.25);
+                let rem = if g.fuse_remaining_s.is_finite() {
+                    g.fuse_remaining_s.max(0.0)
+                } else {
+                    0.0
+                };
+                let urgency = (1.0 - (rem / total_fuse)).clamp(0.0, 1.0);
+                GrenadeWarningIndicator {
+                    id: g.id,
+                    pos_uu: g.pos,
+                    fuse_remaining_s: rem,
+                    blast_radius_uu: g.spec.blast_radius_uu,
+                    urgency_0_to_1: urgency,
+                    is_mirv_parent: !g.is_child && g.archetype() == GrenadeArchetype::Mirv,
+                    is_child: g.is_child,
+                }
+            })
+            .collect()
+    }
+}
+
+/// Active fuse warning indicator emitted by [`GrenadePool::active_warning_indicators`] for HUD/world grenade
+/// danger markers (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GrenadeWarningIndicator {
+    pub id: u64,
+    pub pos_uu: [f32; 3],
+    pub fuse_remaining_s: f32,
+    pub blast_radius_uu: f32,
+    /// Normalized countdown urgency in `0.0..=1.0` (`0.0` just thrown, `1.0` imminent detonation).
+    pub urgency_0_to_1: f32,
+    pub is_mirv_parent: bool,
+    pub is_child: bool,
 }
 
 /// Computes radial splash damage for a [`GrenadeDetonationEvent`] against `target_pos`:

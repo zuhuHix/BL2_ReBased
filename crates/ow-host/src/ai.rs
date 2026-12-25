@@ -4560,6 +4560,203 @@ pub struct EnemyLootExplosion {
     pub xp_awarded: u32,
 }
 
+/// Category of ranged/ballistic attack emitted in [`EnemyProjectileShot`] (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum EnemyProjectileKind {
+    #[default]
+    StandardBullet,
+    ThrownBoulder,
+    /// Boom's arcing explosive Big Bertha artillery shell (`SouthernShelf_P`; `UNVERIFIED`).
+    BigBerthaCannonShell,
+    /// Bewm's bouncing/timed Bonus Package MIRV grenade (`SouthernShelf_P`; `UNVERIFIED`).
+    BonusPackageGrenade,
+    /// Captain Flynt's incendiary fire shot (`SouthernShelf_P`; `UNVERIFIED`).
+    IncendiaryShot,
+}
+
+/// First-hour enemy & boss behavioral specialization layering cleanly over [`WorldEnemyKind`] without
+/// breaking exhaustive matches in other modules (`UNVERIFIED` host combat taxonomy).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum FirstHourEnemySubtype {
+    #[default]
+    Standard,
+    /// Bandit Psycho: sprint-rush + buzz-axe melee lunge + reliable stagger on crit (`UNVERIFIED`).
+    BanditPsycho,
+    /// Bandit Marauder: mid-range strafe + 3..5 round burst rifle + crouch/cover cadence (`UNVERIFIED`).
+    BanditMarauder,
+    /// Bandit Bruiser: slow heavy shotgun push + high stagger resistance (`UNVERIFIED`).
+    BanditBruiser,
+    /// Bandit Midget: fast low-profile sprint + compact collision profile (`UNVERIFIED`).
+    BanditMidget,
+    /// Boom mounted inside Big Bertha turret firing arcing explosive shells (`UNVERIFIED`).
+    BoomTurret,
+    /// Boom dismounted from Big Bertha fighting aggressively on foot (`UNVERIFIED`).
+    BoomOnFoot,
+    /// Bewm flanking and lobbing bouncing/timed Bonus Package MIRV grenades (`UNVERIFIED`).
+    BewmGrenadier,
+    /// Captain Flynt with perch jump-down + Incendiary Flame Cloak / cooldown vulnerability phases (`UNVERIFIED`).
+    CaptainFlynt,
+    BullymongMonglet,
+    BullymongBrute,
+    KnuckleDragger,
+}
+
+/// Reason Boom dismounted Big Bertha to fight on foot (`UNVERIFIED` host boss phase).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BoomDismountReason {
+    TurretHealthThreshold,
+    BewmDefeated,
+    CloseRangePressure,
+}
+
+/// Captain Flynt multi-phase boss combat state (`SouthernShelf_P`; `UNVERIFIED` host boss phases).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum FlyntPhase {
+    PerchIntro,
+    #[default]
+    NormalCombat,
+    /// Ignited Incendiary Flame Cloak active: 100% fire damage immunity + blazing melee charge/shockwave
+    /// + incendiary DoT aura (`UNVERIFIED`).
+    FlameCloakActive,
+    /// Clear post-cloak cooldown vulnerability window (`8.5 s` default; `UNVERIFIED`).
+    FlameCloakCooldownVulnerable,
+}
+
+/// Per-instance Captain Flynt boss phase timers & aura tracker (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FlyntBossState {
+    pub phase: FlyntPhase,
+    pub has_jumped_from_perch: bool,
+    pub cloak_remaining_sec: f32,
+    pub cloak_cooldown_sec: f32,
+    pub aura_tick_accum_sec: f32,
+    pub engaged_sec: f32,
+    pub charge_shockwave_cooldown_sec: f32,
+}
+
+impl Default for FlyntBossState {
+    fn default() -> Self {
+        Self {
+            phase: FlyntPhase::NormalCombat,
+            has_jumped_from_perch: false,
+            cloak_remaining_sec: 0.0,
+            cloak_cooldown_sec: 0.0,
+            aura_tick_accum_sec: 0.0,
+            engaged_sec: 0.0,
+            charge_shockwave_cooldown_sec: 0.0,
+        }
+    }
+}
+
+/// Telegraphed boss or elite enemy warning emitted during [`WorldEncounterDirector::step_with_collision`]
+/// (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BossTelegraphKind {
+    BigBerthaCannon,
+    BewmGrenade,
+    FlyntFlameCloak,
+    FlyntPerchJump,
+    BullymongLeap,
+    BullymongBoulder,
+}
+
+/// World-space boss/archetype telegraph warning emitted on windup or phase activation (`UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BossTelegraphEvent {
+    pub attacker_id: u64,
+    pub kind: BossTelegraphKind,
+    pub origin: [f32; 3],
+    pub target: [f32; 3],
+    pub radius_uu: f32,
+    pub windup_sec: f32,
+}
+
+/// Host stand-in Boom Big Bertha cannon telegraph windup duration, seconds (`UNVERIFIED`).
+pub const BOOM_CANNON_TELEGRAPH_SEC: f32 = 0.95;
+/// Host stand-in Boom Big Bertha cannon cooldown between shots, seconds (`UNVERIFIED`).
+pub const BOOM_CANNON_COOLDOWN_SEC: f32 = 3.2;
+/// Host stand-in Boom Big Bertha shell AoE blast radius, uu (`UNVERIFIED`).
+pub const BOOM_CANNON_BLAST_RADIUS_UU: f32 = 360.0;
+/// Host stand-in Boom Big Bertha shell nominal speed, uu/s (`UNVERIFIED`).
+pub const BOOM_CANNON_SPEED_UU_S: f32 = 1_500.0;
+/// Host stand-in Boom Big Bertha shell gravity, uu/s^2 (`UNVERIFIED`).
+pub const BOOM_CANNON_GRAVITY_UU_S2: f32 = 900.0;
+/// Host stand-in Boom Big Bertha shell knockback impulse speed, uu/s (`UNVERIFIED`).
+pub const BOOM_CANNON_KNOCKBACK_SPEED_UU_S: f32 = 540.0;
+/// Host stand-in Boom turret dismount health fraction threshold (`<= 60%` HP; `UNVERIFIED`).
+pub const BOOM_DISMOUNT_HEALTH_FRAC: f32 = 0.60;
+
+/// Host stand-in Bewm Bonus Package MIRV grenade throw telegraph windup, seconds (`UNVERIFIED`).
+pub const BEWM_GRENADE_WINDUP_SEC: f32 = 0.65;
+/// Host stand-in Bewm grenade cooldown between throws, seconds (`UNVERIFIED`).
+pub const BEWM_GRENADE_COOLDOWN_SEC: f32 = 3.6;
+/// Host stand-in Bewm Bonus Package MIRV grenade fuse duration, seconds (`UNVERIFIED`).
+pub const BEWM_GRENADE_FUSE_SEC: f32 = 1.65;
+/// Host stand-in Bewm Bonus Package MIRV grenade blast radius, uu (`UNVERIFIED`).
+pub const BEWM_GRENADE_BLAST_RADIUS_UU: f32 = 340.0;
+/// Host stand-in Bewm Bonus Package MIRV grenade child cluster count (`UNVERIFIED`).
+pub const BEWM_GRENADE_MIRV_CHILDREN: u8 = 4;
+
+/// Host stand-in Captain Flynt Flame Cloak active duration, seconds (`UNVERIFIED`).
+pub const FLYNT_FLAME_CLOAK_DURATION_SEC: f32 = 6.0;
+/// Host stand-in Captain Flynt post-cloak vulnerable cooldown window, seconds (`UNVERIFIED`).
+pub const FLYNT_FLAME_CLOAK_COOLDOWN_SEC: f32 = 8.5;
+/// Host stand-in Captain Flynt incendiary aura radius during Flame Cloak, uu (`UNVERIFIED`).
+pub const FLYNT_FLAME_AURA_RADIUS_UU: f64 = 260.0;
+/// Host stand-in Captain Flynt incendiary aura tick period, seconds (`UNVERIFIED`).
+pub const FLYNT_FLAME_AURA_TICK_SEC: f32 = 0.50;
+/// Host stand-in Captain Flynt melee shockwave radius during Flame Cloak charge, uu (`UNVERIFIED`).
+pub const FLYNT_SHOCKWAVE_RADIUS_UU: f64 = 300.0;
+
+/// Infers [`FirstHourEnemySubtype`] from `archetype`, `scripted_id`, `spawn_id`, and `display_name` (`UNVERIFIED`).
+pub fn infer_first_hour_subtype(
+    archetype: WorldEnemyKind,
+    scripted_id: Option<&str>,
+    spawn_id: &str,
+    display_name: &str,
+) -> FirstHourEnemySubtype {
+    let has_token = |needle: &str| -> bool {
+        for cand in [scripted_id.unwrap_or(""), spawn_id, display_name] {
+            let lower = cand.to_ascii_lowercase();
+            if lower.contains(needle) {
+                return true;
+            }
+        }
+        false
+    };
+    if archetype == WorldEnemyKind::BossBoomBewm {
+        if has_token("boomboom") || has_token("cannonturret") || has_token("big_boom") {
+            return FirstHourEnemySubtype::BoomTurret;
+        }
+        if has_token("little_boom") {
+            return FirstHourEnemySubtype::BewmGrenadier;
+        }
+        return match infer_dual_boss_member_id("boom_bewm", scripted_id, spawn_id, display_name) {
+            Some("bewm") => FirstHourEnemySubtype::BewmGrenadier,
+            _ => FirstHourEnemySubtype::BoomTurret,
+        };
+    }
+    if archetype == WorldEnemyKind::BossCaptainFlynt {
+        return FirstHourEnemySubtype::CaptainFlynt;
+    }
+    if archetype == WorldEnemyKind::BossKnuckleDragger {
+        return FirstHourEnemySubtype::KnuckleDragger;
+    }
+    if has_token("bruiser") || has_token("nomad") {
+        return FirstHourEnemySubtype::BanditBruiser;
+    }
+    if has_token("midget") || has_token("tink") {
+        return FirstHourEnemySubtype::BanditMidget;
+    }
+    match archetype {
+        WorldEnemyKind::PsychoMelee => FirstHourEnemySubtype::BanditPsycho,
+        WorldEnemyKind::MarauderRanged => FirstHourEnemySubtype::BanditMarauder,
+        WorldEnemyKind::BullymongMonglet => FirstHourEnemySubtype::BullymongMonglet,
+        WorldEnemyKind::BullymongAdult => FirstHourEnemySubtype::BullymongBrute,
+        _ => FirstHourEnemySubtype::Standard,
+    }
+}
+
 /// Ranged projectile or parabolic boulder fired by an enemy toward the player (HOST STAND-IN, UNVERIFIED in game).
 #[derive(Debug, Clone, PartialEq)]
 pub struct EnemyProjectileShot {
@@ -4579,6 +4776,16 @@ pub struct EnemyProjectileShot {
     pub is_ballistic: bool,
     pub damage: f32,
     pub element: Option<ElementalDotKind>,
+    /// Specific projectile class (bullet, boulder, Big Bertha cannon shell, Bewm MIRV grenade, fire shot; `UNVERIFIED`).
+    pub projectile_kind: EnemyProjectileKind,
+    /// AoE blast radius in uu (`> 0.0` for Big Bertha cannon shells and Bewm grenades; `UNVERIFIED`).
+    pub blast_radius_uu: f32,
+    /// Outward knockback impulse speed on detonation, uu/s (`UNVERIFIED`).
+    pub knockback_speed_uu_s: f32,
+    /// Timed fuse in seconds for bouncing/MIRV grenades (`0.0` for impact-detonated shots; `UNVERIFIED`).
+    pub fuse_time_sec: f32,
+    /// MIRV child count for Bonus Package grenades (`0` for non-MIRV projectiles; `UNVERIFIED`).
+    pub mirv_child_count: u8,
 }
 
 /// Melee hit landed by a rushing enemy on the player during a director step (HOST STAND-IN, UNVERIFIED in game).
@@ -4661,6 +4868,26 @@ pub enum EnemyCombatAction {
     CoverPeek {
         peeking: bool,
         timer_sec: f32,
+    },
+    /// Boom Big Bertha visible artillery telegraph windup before launching an arcing explosive shell (`UNVERIFIED`).
+    CannonTelegraph {
+        remaining_sec: f32,
+        total_sec: f32,
+        target: [f64; 3],
+        blast_radius_uu: f32,
+    },
+    /// Bewm visible Bonus Package MIRV grenade throw windup & fuse warning (`UNVERIFIED`).
+    GrenadeWindup {
+        remaining_sec: f32,
+        total_sec: f32,
+        target: [f64; 3],
+        fuse_time_sec: f32,
+        blast_radius_uu: f32,
+    },
+    /// Captain Flynt blazing Flame Cloak melee charge toward the player (`UNVERIFIED`).
+    FlameCloakCharge {
+        remaining_sec: f32,
+        target: [f64; 3],
     },
     /// Heavy-hit stagger / flinch interrupt (`StaggeredRestTimeMin = 0.5 s` cooked).
     Staggered {
@@ -4769,6 +4996,18 @@ pub struct WorldEnemyInstance {
     pub boss_id: Option<String>,
     /// Optional deterministic scripted actor identifier (e.g. `"knuckle_dragger"`, `"boom"`, `"bewm"`).
     pub scripted_id: Option<String>,
+    /// First-hour combat specialization (Psycho, Marauder, Bruiser, Midget, Boom turret/foot, Bewm, Flynt, Bullymong; `UNVERIFIED`).
+    pub subtype: FirstHourEnemySubtype,
+    /// True while Boom is mounted inside Big Bertha firing explosive shells (`UNVERIFIED`).
+    pub boom_turret_mounted: bool,
+    /// Cooldown between Boom's Big Bertha cannon volleys, seconds (`UNVERIFIED`).
+    pub boom_cannon_cooldown_sec: f32,
+    /// Trigger reason recorded once Boom dismounts Big Bertha to fight on foot (`UNVERIFIED`).
+    pub boom_dismount_reason: Option<BoomDismountReason>,
+    /// Cooldown between Bewm's Bonus Package MIRV grenade throws, seconds (`UNVERIFIED`).
+    pub grenade_cooldown_sec: f32,
+    /// Multi-phase boss state for Captain Flynt (`Some` only for `BossCaptainFlynt`; `UNVERIFIED`).
+    pub flynt_state: Option<FlyntBossState>,
 }
 
 /// Specification for spawning a scripted story enemy or boss directly into [`WorldEncounterDirector`]
@@ -4824,18 +5063,66 @@ impl WorldEnemyInstance {
         self.is_alive() && matches!(self.combat_action, EnemyCombatAction::ThrowRock { .. })
     }
 
+    /// True while a ranged bandit (e.g. Marauder) is actively crouched / taking cover between peek bursts (`UNVERIFIED`).
+    pub fn is_crouched_in_cover(&self) -> bool {
+        self.is_alive()
+            && self.state == WorldEnemyAiState::StrafeCover
+            && !self.cover_peeking
+            && matches!(self.subtype, FirstHourEnemySubtype::BanditMarauder | FirstHourEnemySubtype::Standard)
+    }
+
+    /// True while Captain Flynt's Incendiary Flame Cloak is active (temporary 100% fire damage immunity; `UNVERIFIED`).
+    pub fn is_flynt_flame_cloak_active(&self) -> bool {
+        self.is_alive()
+            && self
+                .flynt_state
+                .is_some_and(|fs| fs.phase == FlyntPhase::FlameCloakActive && fs.cloak_remaining_sec > 0.0)
+    }
+
+    /// True while Captain Flynt is in his clear post-cloak cooldown vulnerability window (`UNVERIFIED`).
+    pub fn is_flynt_vulnerable_window(&self) -> bool {
+        self.is_alive()
+            && self
+                .flynt_state
+                .is_some_and(|fs| fs.phase == FlyntPhase::FlameCloakCooldownVulnerable && fs.cloak_cooldown_sec > 0.0)
+    }
+
+    /// True while Boom is mounted inside Big Bertha (`UNVERIFIED`).
+    pub fn is_boom_mounted(&self) -> bool {
+        self.is_alive() && self.boom_turret_mounted && self.subtype == FirstHourEnemySubtype::BoomTurret
+    }
+
+    /// Subtype-aware `(stagger_damage_threshold_frac, stagger_duration_sec, stagger_immunity_sec)` (`UNVERIFIED`).
+    pub fn effective_stagger_params(&self) -> (f32, f32, f32) {
+        let profile = self.archetype.combat_profile();
+        match self.subtype {
+            FirstHourEnemySubtype::BanditBruiser => (0.45, 0.45, 5.0),
+            FirstHourEnemySubtype::BanditMidget => (0.14, 0.50, 1.8),
+            FirstHourEnemySubtype::BoomTurret => (0.40, 0.50, 5.0),
+            _ => (
+                profile.stagger_damage_threshold_frac,
+                profile.stagger_duration_sec,
+                profile.stagger_immunity_sec,
+            ),
+        }
+    }
+
     /// True for non-flying ground enemy classes that must remain collision-swept onto walkable floors every tick.
     pub const fn is_ground_enemy(&self) -> bool {
         true
     }
 
     /// Effective collision cylinder `(radius_uu, half_height_uu)`, preferring cooked [`EnemyBlueprint`]
-    /// `CylinderComponent` dimensions when decoded from `.upk` data.
+    /// `CylinderComponent` dimensions when decoded from `.upk` data, or subtype overrides for Midget/Bruiser (`UNVERIFIED`).
     pub fn collision_cylinder_uu(&self) -> (f64, f64) {
-        self.blueprint
-            .as_ref()
-            .and_then(|bp| bp.collision_cylinder_uu)
-            .unwrap_or_else(|| self.archetype.collision_cylinder_uu())
+        if let Some(cyl) = self.blueprint.as_ref().and_then(|bp| bp.collision_cylinder_uu) {
+            return cyl;
+        }
+        match self.subtype {
+            FirstHourEnemySubtype::BanditMidget => (22.0, 44.0),
+            FirstHourEnemySubtype::BanditBruiser => (44.0, 92.0),
+            _ => self.archetype.collision_cylinder_uu(),
+        }
     }
 
     /// Collision cylinder [`Shape`] used when sweeping this instance against [`CollisionWorld`].
@@ -4962,6 +5249,13 @@ impl WorldEnemyInstance {
                     (EnemyAnimClipKind::Idle, alive_t)
                 }
             }
+            EnemyCombatAction::CannonTelegraph { remaining_sec, total_sec, .. } => {
+                (EnemyAnimClipKind::MeleeWindup, (total_sec - remaining_sec).max(0.0))
+            }
+            EnemyCombatAction::GrenadeWindup { remaining_sec, total_sec, .. } => {
+                (EnemyAnimClipKind::ThrowRock, (total_sec - remaining_sec).max(0.0))
+            }
+            EnemyCombatAction::FlameCloakCharge { .. } => (EnemyAnimClipKind::Run, alive_t),
             EnemyCombatAction::Staggered { .. } => (EnemyAnimClipKind::HitStagger, alive_t),
             EnemyCombatAction::Phaselocked => (EnemyAnimClipKind::PhaselockLifted, self.phaselock_elapsed_sec.max(0.0)),
             EnemyCombatAction::CorpseSettling { .. } | EnemyCombatAction::CorpseSettled => {
@@ -5086,7 +5380,8 @@ impl WorldEnemyInstance {
         self.is_alive() && self.cryo_slow_remaining_sec > 0.0 && self.cryo_slow_factor > 0.0
     }
 
-    /// Effective locomotion speed (uu/s) after cooked `GroundSpeed`, Bullymong injured-crawl (`0.5x` cooked), and cryo slow.
+    /// Effective locomotion speed (uu/s) after cooked `GroundSpeed`, first-hour subtype tuning,
+    /// Bullymong injured-crawl (`0.5x` cooked), Captain Flynt Flame Cloak surge, and cryo slow (`UNVERIFIED`).
     pub fn effective_move_speed_uu(&self) -> f64 {
         let profile = self.archetype.combat_profile();
         let base_speed = self
@@ -5095,10 +5390,19 @@ impl WorldEnemyInstance {
             .and_then(|bp| bp.move_speed_uu)
             .filter(|s| s.is_finite() && *s > 0.0)
             .map(|s| s.clamp(10.0, MAX_BLUEPRINT_MOVE_SPEED_UU))
-            .unwrap_or_else(|| self.archetype.move_speed_uu());
+            .unwrap_or_else(|| match self.subtype {
+                FirstHourEnemySubtype::BanditBruiser => 260.0,
+                FirstHourEnemySubtype::BanditMidget => 540.0,
+                FirstHourEnemySubtype::BewmGrenadier => 420.0,
+                FirstHourEnemySubtype::BoomOnFoot => 360.0,
+                _ => self.archetype.move_speed_uu(),
+            });
         let mut speed = f64::from(base_speed);
         if self.enraged {
             speed *= 1.30;
+        }
+        if self.is_flynt_flame_cloak_active() {
+            speed *= 1.45;
         }
         if !self.is_boss && self.injured_crawl && profile.injured_speed_scale.is_finite() && profile.injured_speed_scale > 0.0 {
             speed *= f64::from(profile.injured_speed_scale);
@@ -5166,6 +5470,8 @@ pub struct WorldEncounterStepReport {
     pub dot_ticks: Vec<(u64, [f32; 3], ElementalDotKind, f32)>,
     /// 3D-spatialized combat SFX events emitted on live AI transitions (roar, pound, rock grab, death).
     pub world_sfx_events: Vec<crate::early_campaign::StoryWorldSfxEvent>,
+    /// Boss & elite windup telegraphs (Big Bertha cannon, Bewm MIRV grenade, Flynt flame cloak, Bullymong leap/rock; `UNVERIFIED`).
+    pub boss_telegraphs: Vec<BossTelegraphEvent>,
     pub xp_awarded: u32,
 }
 
@@ -5559,6 +5865,25 @@ impl WorldEncounterDirector {
             .map(|bp| bp.behavior_hooks.clone())
             .unwrap_or_default();
         let fired_behavior_events = behavior_hooks.fire_on_spawn();
+        let dn_hint = blueprint
+            .as_ref()
+            .and_then(|bp| bp.display_name.as_deref())
+            .unwrap_or_else(|| spec.archetype.display_name());
+        let subtype = infer_first_hour_subtype(
+            spec.archetype,
+            Some(&spec.scripted_id),
+            &spawn_id,
+            dn_hint,
+        );
+        let boom_turret_mounted = subtype == FirstHourEnemySubtype::BoomTurret;
+        let flynt_state = (subtype == FirstHourEnemySubtype::CaptainFlynt).then(FlyntBossState::default);
+        let eff_max_hp = if subtype == FirstHourEnemySubtype::BanditBruiser && spec.max_hp_override.is_none() {
+            max_hp * 1.85
+        } else if subtype == FirstHourEnemySubtype::BanditMidget && spec.max_hp_override.is_none() {
+            max_hp * 0.75
+        } else {
+            max_hp
+        };
 
         let inst = WorldEnemyInstance {
             entity_id,
@@ -5570,8 +5895,8 @@ impl WorldEncounterDirector {
             home_location: loc,
             location: loc,
             yaw_deg: if spec.yaw_deg.is_finite() { spec.yaw_deg } else { 0.0 },
-            hp: max_hp,
-            max_hp,
+            hp: eff_max_hp,
+            max_hp: eff_max_hp,
             shield: max_shield,
             max_shield,
             shield_recharge_delay_sec: 0.0,
@@ -5614,6 +5939,12 @@ impl WorldEncounterDirector {
             encounter_tag: spec.encounter_tag,
             boss_id,
             scripted_id: Some(spec.scripted_id),
+            subtype,
+            boom_turret_mounted,
+            boom_cannon_cooldown_sec: 0.0,
+            boom_dismount_reason: None,
+            grenade_cooldown_sec: 0.0,
+            flynt_state,
         };
         self.enemies.insert(entity_id, inst);
         Some(entity_id)
@@ -5858,6 +6189,21 @@ impl WorldEncounterDirector {
                 .map(|bp| bp.behavior_hooks.clone())
                 .unwrap_or_default();
             let fired_behavior_events = behavior_hooks.fire_on_spawn();
+            let dn_hint = sp
+                .blueprint
+                .as_ref()
+                .and_then(|bp| bp.display_name.as_deref())
+                .unwrap_or_else(|| sp.archetype.display_name());
+            let subtype = infer_first_hour_subtype(sp.archetype, None, &sp.id, dn_hint);
+            let boom_turret_mounted = subtype == FirstHourEnemySubtype::BoomTurret;
+            let flynt_state = (subtype == FirstHourEnemySubtype::CaptainFlynt).then(FlyntBossState::default);
+            let eff_max_hp = if subtype == FirstHourEnemySubtype::BanditBruiser {
+                max_hp * 1.85
+            } else if subtype == FirstHourEnemySubtype::BanditMidget {
+                max_hp * 0.75
+            } else {
+                max_hp
+            };
 
             let inst = WorldEnemyInstance {
                 entity_id,
@@ -5869,8 +6215,8 @@ impl WorldEncounterDirector {
                 home_location: loc,
                 location: loc,
                 yaw_deg: sp.yaw_deg,
-                hp: max_hp,
-                max_hp,
+                hp: eff_max_hp,
+                max_hp: eff_max_hp,
                 shield: max_shield,
                 max_shield,
                 shield_recharge_delay_sec: 0.0,
@@ -5913,6 +6259,12 @@ impl WorldEncounterDirector {
                 encounter_tag: den_tag.clone(),
                 boss_id: boss_id.clone(),
                 scripted_id: None,
+                subtype,
+                boom_turret_mounted,
+                boom_cannon_cooldown_sec: 0.0,
+                boom_dismount_reason: None,
+                grenade_cooldown_sec: 0.0,
+                flynt_state,
             };
             self.enemies.insert(entity_id, inst);
             spawned.push(entity_id);
@@ -5932,7 +6284,8 @@ impl WorldEncounterDirector {
     }
 
     /// Applies an elemental DoT (or Slag debuff when `dps >= 0.0`) onto an alive enemy.
-    /// Rejects non-finite values, negative DPS, non-positive durations, or unknown/dead enemies.
+    /// Rejects non-finite values, negative DPS, non-positive durations, unknown/dead enemies, or Fire DoTs
+    /// while Captain Flynt's Flame Cloak is actively granting temporary fire immunity (`UNVERIFIED`).
     pub fn apply_elemental_dot(&mut self, entity_id: u64, dot: ActiveElementalDot) -> bool {
         if !dot.dps.is_finite() || dot.dps < 0.0 || !dot.remaining_sec.is_finite() || dot.remaining_sec <= 0.0 {
             return false;
@@ -5941,6 +6294,9 @@ impl WorldEncounterDirector {
             return false;
         };
         if !enemy.is_alive() {
+            return false;
+        }
+        if dot.kind == ElementalDotKind::Fire && enemy.is_flynt_flame_cloak_active() {
             return false;
         }
         if let Some(existing) = enemy.active_dots.iter_mut().find(|d| d.kind == dot.kind) {
@@ -5952,20 +6308,87 @@ impl WorldEncounterDirector {
         true
     }
 
+    /// Explicitly sets an enemy's [`FirstHourEnemySubtype`] (e.g. `BanditBruiser`, `BanditMidget`,
+    /// `BoomTurret`, `BewmGrenadier`, `CaptainFlynt`) and updates subtype-specific turret/boss state (`UNVERIFIED`).
+    pub fn set_enemy_subtype(&mut self, entity_id: u64, subtype: FirstHourEnemySubtype) -> bool {
+        let Some(enemy) = self.enemies.get_mut(&entity_id) else {
+            return false;
+        };
+        enemy.subtype = subtype;
+        enemy.boom_turret_mounted = subtype == FirstHourEnemySubtype::BoomTurret;
+        if subtype == FirstHourEnemySubtype::CaptainFlynt && enemy.flynt_state.is_none() {
+            enemy.flynt_state = Some(FlyntBossState::default());
+        }
+        true
+    }
+
+    /// Forces Boom to dismount Big Bertha and fight on foot, recording `reason` (`UNVERIFIED`).
+    pub fn trigger_boom_dismount(&mut self, entity_id: u64, reason: BoomDismountReason) -> bool {
+        let Some(enemy) = self.enemies.get_mut(&entity_id) else {
+            return false;
+        };
+        if !enemy.is_alive() || !enemy.boom_turret_mounted {
+            return false;
+        }
+        enemy.boom_turret_mounted = false;
+        enemy.subtype = FirstHourEnemySubtype::BoomOnFoot;
+        enemy.boom_dismount_reason = Some(reason);
+        if matches!(enemy.combat_action, EnemyCombatAction::CannonTelegraph { .. }) {
+            enemy.combat_action = EnemyCombatAction::Approaching;
+        }
+        true
+    }
+
+    /// Explicitly activates Captain Flynt's Incendiary Flame Cloak (`FLYNT_FLAME_CLOAK_DURATION_SEC`,
+    /// granting temporary 100% fire immunity + clearing active Fire DoTs; `UNVERIFIED`).
+    pub fn activate_flynt_flame_cloak(&mut self, entity_id: u64) -> bool {
+        let Some(enemy) = self.enemies.get_mut(&entity_id) else {
+            return false;
+        };
+        if !enemy.is_alive() || enemy.archetype != WorldEnemyKind::BossCaptainFlynt {
+            return false;
+        }
+        let state = enemy.flynt_state.get_or_insert_with(FlyntBossState::default);
+        if state.phase == FlyntPhase::FlameCloakActive {
+            return false;
+        }
+        state.phase = FlyntPhase::FlameCloakActive;
+        state.cloak_remaining_sec = FLYNT_FLAME_CLOAK_DURATION_SEC;
+        state.cloak_cooldown_sec = 0.0;
+        state.aura_tick_accum_sec = 0.0;
+        enemy.active_dots.retain(|d| d.kind != ElementalDotKind::Fire);
+        enemy.provoked = true;
+        true
+    }
+
     /// Applies direct or elemental damage to an alive enemy, respecting Slag `2.0x`, Shock vs shield,
-    /// Fire vs flesh, and Corrosive vs armor multipliers (HOST STAND-IN, UNVERIFIED). Emits a deterministic
-    /// [`EnemyLootExplosion`] once when the hit kills the enemy.
+    /// Fire vs flesh, Corrosive vs armor, and Captain Flynt's Flame Cloak fire immunity (HOST STAND-IN, UNVERIFIED).
+    /// Emits a deterministic [`EnemyLootExplosion`] once when the hit kills the enemy.
     pub fn apply_damage(
         &mut self,
         entity_id: u64,
         raw_damage: f32,
         element: Option<ElementalDotKind>,
     ) -> Option<WorldEnemyDamageOutcome> {
+        self.apply_damage_detailed(entity_id, raw_damage, element, false)
+    }
+
+    /// Applies direct or elemental damage with explicit critical-hit flag (`is_crit`).
+    /// On `BanditPsycho`, critical hits trigger immediate stagger (unless stagger-immune);
+    /// on `BanditBruiser`, high stagger resistance requires heavy burst damage (`>= 45%` max HP);
+    /// on `BossCaptainFlynt`, active Flame Cloak grants temporary 100% Fire immunity (`UNVERIFIED`).
+    pub fn apply_damage_detailed(
+        &mut self,
+        entity_id: u64,
+        raw_damage: f32,
+        element: Option<ElementalDotKind>,
+        is_crit: bool,
+    ) -> Option<WorldEnemyDamageOutcome> {
         if !raw_damage.is_finite() || raw_damage <= 0.0 {
             return None;
         }
         let is_slagged = self.enemies.get(&entity_id)?.is_slagged();
-        self.apply_damage_with_slag(entity_id, raw_damage, element, is_slagged)
+        self.apply_damage_with_slag_and_crit(entity_id, raw_damage, element, is_slagged, is_crit)
     }
 
     fn apply_damage_with_slag(
@@ -5974,6 +6397,17 @@ impl WorldEncounterDirector {
         raw_damage: f32,
         element: Option<ElementalDotKind>,
         is_slagged: bool,
+    ) -> Option<WorldEnemyDamageOutcome> {
+        self.apply_damage_with_slag_and_crit(entity_id, raw_damage, element, is_slagged, false)
+    }
+
+    fn apply_damage_with_slag_and_crit(
+        &mut self,
+        entity_id: u64,
+        raw_damage: f32,
+        element: Option<ElementalDotKind>,
+        is_slagged: bool,
+        is_crit: bool,
     ) -> Option<WorldEnemyDamageOutcome> {
         if !raw_damage.is_finite() || raw_damage <= 0.0 {
             return None;
@@ -5984,8 +6418,17 @@ impl WorldEncounterDirector {
         }
 
         let profile = enemy.archetype.combat_profile();
+        let flynt_cloaked = enemy.is_flynt_flame_cloak_active();
         let fire_resist = if element == Some(ElementalDotKind::Fire) {
-            enemy.archetype.fire_damage_multiplier()
+            if flynt_cloaked {
+                // Captain Flynt Ignited Flame Cloak grants temporary 100% Fire immunity (`UNVERIFIED`).
+                0.0
+            } else {
+                enemy.archetype.fire_damage_multiplier()
+            }
+        } else if flynt_cloaked {
+            // Active Flame Cloak lightly dampens non-fire damage compared to the clear cooldown window (`UNVERIFIED`).
+            0.75
         } else {
             1.0
         };
@@ -5996,10 +6439,19 @@ impl WorldEncounterDirector {
             1.0
         };
 
-        enemy.shield_recharge_delay_sec = ENEMY_SHIELD_RECHARGE_DELAY_SEC;
         enemy.provoked = true;
 
         let mut remaining_raw = raw_damage * fire_resist;
+        if remaining_raw <= 0.0 {
+            return Some(WorldEnemyDamageOutcome {
+                shield_damage: 0.0,
+                health_damage: 0.0,
+                total_damage: 0.0,
+                killed: false,
+                loot: None,
+            });
+        }
+        enemy.shield_recharge_delay_sec = ENEMY_SHIELD_RECHARGE_DELAY_SEC;
         let mut shield_damage = 0.0f32;
         if enemy.shield > 0.0 {
             let shield_mult = element.map_or(1.0, ElementalDotKind::vs_shield_multiplier);
@@ -6142,20 +6594,35 @@ impl WorldEncounterDirector {
                     enemy.combat_action = EnemyCombatAction::Approaching;
                 }
             }
-            // Heavy-hit stagger / flinch interrupt (UNVERIFIED host threshold; Slag lowers threshold by 25%).
+            // Boom Big Bertha dismount when health drops to <= 60% (`UNVERIFIED` host boss phase).
+            if enemy.boom_turret_mounted
+                && enemy.subtype == FirstHourEnemySubtype::BoomTurret
+                && hp_frac_after <= BOOM_DISMOUNT_HEALTH_FRAC
+            {
+                enemy.boom_turret_mounted = false;
+                enemy.subtype = FirstHourEnemySubtype::BoomOnFoot;
+                enemy.boom_dismount_reason = Some(BoomDismountReason::TurretHealthThreshold);
+                if matches!(enemy.combat_action, EnemyCombatAction::CannonTelegraph { .. }) {
+                    enemy.combat_action = EnemyCombatAction::Approaching;
+                }
+            }
+            // Heavy-hit stagger / flinch interrupt (UNVERIFIED host threshold; Slag lowers threshold by 25%;
+            // Bandit Psychos stagger reliably on critical hits while Bandit Bruisers resist stagger).
+            let (stagger_frac, stagger_dur, stagger_imm) = enemy.effective_stagger_params();
             let slag_stagger_scale = if is_slagged { 0.75 } else { 1.0 };
-            let threshold = enemy.max_hp * profile.stagger_damage_threshold_frac * slag_stagger_scale;
-            if total_damage >= threshold
-                && threshold > 0.0
+            let threshold = enemy.max_hp * stagger_frac * slag_stagger_scale;
+            let psycho_crit_stagger = is_crit
+                && matches!(enemy.subtype, FirstHourEnemySubtype::BanditPsycho)
+                && total_damage > 0.0;
+            if (psycho_crit_stagger || (total_damage >= threshold && threshold > 0.0))
                 && !enemy.is_phaselocked()
                 && enemy.stagger_immunity_sec <= 0.0
                 && !matches!(enemy.combat_action, EnemyCombatAction::Leaping { .. })
             {
-                let dur = profile
-                    .stagger_duration_sec
+                let dur = stagger_dur
                     .clamp(BL2_STAGGER_REST_TIME_MIN_SEC, BL2_STAGGER_REST_TIME_MAX_SEC);
                 enemy.stagger_remaining_sec = dur;
-                enemy.stagger_immunity_sec = profile.stagger_immunity_sec;
+                enemy.stagger_immunity_sec = stagger_imm;
                 enemy.anim_elapsed_sec = 0.0;
                 enemy.burst_shots_remaining = 0;
                 enemy.burst_shot_timer_sec = 0.0;
@@ -6873,6 +7340,12 @@ impl WorldEncounterDirector {
         }
 
         // 3. Phaselock freeze/lift, knockback integration, LOS-gated AI state machine, locomotion & grounding.
+        // Precompute whether Bewm is dead in this encounter so Boom automatically dismounts Big Bertha on peer death.
+        let bewm_defeated_in_world = self.enemies.values().any(|e| {
+            !e.is_alive()
+                && (e.subtype == FirstHourEnemySubtype::BewmGrenadier
+                    || e.inferred_boss_member_id() == Some("bewm"))
+        });
         let player_eye = [
             player_location[0],
             player_location[1],
@@ -6895,7 +7368,79 @@ impl WorldEncounterDirector {
             next.attack_cooldown_sec = (next.attack_cooldown_sec - dt_sec * cd_rate).max(0.0);
             next.boulder_cooldown_sec = (next.boulder_cooldown_sec - dt_sec * cd_rate).max(0.0);
             next.leap_cooldown_sec = (next.leap_cooldown_sec - dt_sec * cd_rate).max(0.0);
+            next.boom_cannon_cooldown_sec = (next.boom_cannon_cooldown_sec - dt_sec).max(0.0);
+            next.grenade_cooldown_sec = (next.grenade_cooldown_sec - dt_sec).max(0.0);
             next.stagger_immunity_sec = (next.stagger_immunity_sec - dt_sec).max(0.0);
+            // Boom Big Bertha dismount triggers: Bewm defeated OR close turret pressure while damaged (`UNVERIFIED`).
+            if next.boom_turret_mounted && next.subtype == FirstHourEnemySubtype::BoomTurret {
+                let d_player = dist_3d(next.location, player_location);
+                if bewm_defeated_in_world {
+                    next.boom_turret_mounted = false;
+                    next.subtype = FirstHourEnemySubtype::BoomOnFoot;
+                    next.boom_dismount_reason = Some(BoomDismountReason::BewmDefeated);
+                    if matches!(next.combat_action, EnemyCombatAction::CannonTelegraph { .. }) {
+                        next.combat_action = EnemyCombatAction::Approaching;
+                    }
+                } else if d_player <= 260.0 && next.health_fraction() < 0.85 {
+                    next.boom_turret_mounted = false;
+                    next.subtype = FirstHourEnemySubtype::BoomOnFoot;
+                    next.boom_dismount_reason = Some(BoomDismountReason::CloseRangePressure);
+                    if matches!(next.combat_action, EnemyCombatAction::CannonTelegraph { .. }) {
+                        next.combat_action = EnemyCombatAction::Approaching;
+                    }
+                }
+            }
+            // Captain Flynt Flame Cloak phase & cooldown vulnerability timer progression (`UNVERIFIED`).
+            let flynt_base_attack_dmg = next.attack_damage();
+            if let Some(ref mut fs) = next.flynt_state {
+                fs.charge_shockwave_cooldown_sec = (fs.charge_shockwave_cooldown_sec - dt_sec).max(0.0);
+                if next.state != WorldEnemyAiState::Idle && next.state != WorldEnemyAiState::LeashReturn {
+                    fs.engaged_sec += dt_sec;
+                }
+                match fs.phase {
+                    FlyntPhase::FlameCloakActive => {
+                        fs.cloak_remaining_sec = (fs.cloak_remaining_sec - dt_sec).max(0.0);
+                        // Active incendiary DoT aura hurts players standing too close (`<= 260 uu`; `UNVERIFIED`).
+                        let aura_dist = dist_3d(next.location, player_location);
+                        if aura_dist <= FLYNT_FLAME_AURA_RADIUS_UU {
+                            fs.aura_tick_accum_sec += dt_sec;
+                            if fs.aura_tick_accum_sec >= FLYNT_FLAME_AURA_TICK_SEC {
+                                fs.aura_tick_accum_sec -= FLYNT_FLAME_AURA_TICK_SEC;
+                                let aura_dmg = (flynt_base_attack_dmg * 0.30).max(6.0);
+                                report.player_melee_damage += aura_dmg;
+                                report.melee_hits.push(EnemyMeleeHit {
+                                    attacker_id: next.entity_id,
+                                    archetype: next.archetype,
+                                    origin: [
+                                        next.location[0] as f32,
+                                        next.location[1] as f32,
+                                        next.location[2] as f32,
+                                    ],
+                                    damage: aura_dmg,
+                                    element: Some(ElementalDotKind::Fire),
+                                });
+                            }
+                        } else {
+                            fs.aura_tick_accum_sec = 0.0;
+                        }
+                        if fs.cloak_remaining_sec <= 0.0 {
+                            fs.phase = FlyntPhase::FlameCloakCooldownVulnerable;
+                            fs.cloak_cooldown_sec = FLYNT_FLAME_CLOAK_COOLDOWN_SEC;
+                            fs.aura_tick_accum_sec = 0.0;
+                            if matches!(next.combat_action, EnemyCombatAction::FlameCloakCharge { .. }) {
+                                next.combat_action = EnemyCombatAction::Approaching;
+                            }
+                        }
+                    }
+                    FlyntPhase::FlameCloakCooldownVulnerable => {
+                        fs.cloak_cooldown_sec = (fs.cloak_cooldown_sec - dt_sec).max(0.0);
+                        if fs.cloak_cooldown_sec <= 0.0 {
+                            fs.phase = FlyntPhase::NormalCombat;
+                        }
+                    }
+                    FlyntPhase::PerchIntro | FlyntPhase::NormalCombat => {}
+                }
+            }
             if next.cryo_slow_remaining_sec > 0.0 {
                 next.cryo_slow_remaining_sec = (next.cryo_slow_remaining_sec - dt_sec).max(0.0);
                 if next.cryo_slow_remaining_sec <= 0.0 {
@@ -7375,6 +7920,11 @@ impl WorldEncounterDirector {
                                         is_ballistic: true,
                                         damage: (next.attack_damage() * 0.85).max(4.0),
                                         element: next.archetype.attack_element(),
+                                        projectile_kind: EnemyProjectileKind::ThrownBoulder,
+                                        blast_radius_uu: 110.0,
+                                        knockback_speed_uu_s: 260.0,
+                                        fuse_time_sec: 0.0,
+                                        mirv_child_count: 0,
                                     });
                                 }
                             }
@@ -7390,6 +7940,185 @@ impl WorldEncounterDirector {
                             total_sec,
                             released,
                             target,
+                        };
+                    }
+                } else if let EnemyCombatAction::CannonTelegraph {
+                    mut remaining_sec,
+                    total_sec,
+                    target,
+                    blast_radius_uu,
+                } = next.combat_action
+                {
+                    // Boom Big Bertha artillery telegraph windup -> fires arcing explosive shell (`UNVERIFIED`).
+                    if let Some((ux, uy)) = unit_dir_2d(next.location, target) {
+                        next.yaw_deg = yaw_deg_from_xy(ux, uy);
+                    }
+                    remaining_sec -= dt_sec;
+                    if remaining_sec > 0.0 {
+                        next.combat_action = EnemyCombatAction::CannonTelegraph {
+                            remaining_sec,
+                            total_sec,
+                            target,
+                            blast_radius_uu,
+                        };
+                    } else {
+                        let muzzle = [next.location[0], next.location[1], next.location[2] + 92.0];
+                        let aim_target = [target[0], target[1], target[2] + 24.0];
+                        if let Some((vel, flight_t)) = solve_ballistic_velocity(
+                            muzzle,
+                            aim_target,
+                            f64::from(BOOM_CANNON_SPEED_UU_S),
+                            f64::from(BOOM_CANNON_GRAVITY_UU_S2),
+                        ) {
+                            let launch_speed =
+                                sqrt_f64(vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]);
+                            if launch_speed.is_finite() && launch_speed > 1e-3 {
+                                report.projectiles.push(EnemyProjectileShot {
+                                    attacker_id: next.entity_id,
+                                    origin: [muzzle[0] as f32, muzzle[1] as f32, muzzle[2] as f32],
+                                    direction: [
+                                        (vel[0] / launch_speed) as f32,
+                                        (vel[1] / launch_speed) as f32,
+                                        (vel[2] / launch_speed) as f32,
+                                    ],
+                                    speed_uu: launch_speed as f32,
+                                    initial_velocity: [vel[0] as f32, vel[1] as f32, vel[2] as f32],
+                                    gravity_uu_s2: BOOM_CANNON_GRAVITY_UU_S2,
+                                    flight_time_sec: flight_t as f32,
+                                    is_ballistic: true,
+                                    damage: (next.attack_damage() * 1.45).max(18.0),
+                                    element: None,
+                                    projectile_kind: EnemyProjectileKind::BigBerthaCannonShell,
+                                    blast_radius_uu,
+                                    knockback_speed_uu_s: BOOM_CANNON_KNOCKBACK_SPEED_UU_S,
+                                    fuse_time_sec: 0.0,
+                                    mirv_child_count: 0,
+                                });
+                            }
+                        }
+                        next.boom_cannon_cooldown_sec = BOOM_CANNON_COOLDOWN_SEC;
+                        next.attack_cooldown_sec = BOOM_CANNON_COOLDOWN_SEC * 0.5;
+                        next.combat_action = EnemyCombatAction::Approaching;
+                    }
+                } else if let EnemyCombatAction::GrenadeWindup {
+                    mut remaining_sec,
+                    total_sec,
+                    target,
+                    fuse_time_sec,
+                    blast_radius_uu,
+                } = next.combat_action
+                {
+                    // Bewm Bonus Package MIRV grenade throw telegraph -> lobs bouncing timed MIRV grenade (`UNVERIFIED`).
+                    if let Some((ux, uy)) = unit_dir_2d(next.location, target) {
+                        next.yaw_deg = yaw_deg_from_xy(ux, uy);
+                    }
+                    remaining_sec -= dt_sec;
+                    if remaining_sec > 0.0 {
+                        next.combat_action = EnemyCombatAction::GrenadeWindup {
+                            remaining_sec,
+                            total_sec,
+                            target,
+                            fuse_time_sec,
+                            blast_radius_uu,
+                        };
+                    } else {
+                        let throw_origin = next.hand_throw_origin();
+                        let aim_target = [target[0], target[1], target[2] + 32.0];
+                        if let Some((vel, flight_t)) = solve_ballistic_velocity(
+                            throw_origin,
+                            aim_target,
+                            1_350.0,
+                            800.0,
+                        ) {
+                            let launch_speed =
+                                sqrt_f64(vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]);
+                            if launch_speed.is_finite() && launch_speed > 1e-3 {
+                                report.projectiles.push(EnemyProjectileShot {
+                                    attacker_id: next.entity_id,
+                                    origin: [
+                                        throw_origin[0] as f32,
+                                        throw_origin[1] as f32,
+                                        throw_origin[2] as f32,
+                                    ],
+                                    direction: [
+                                        (vel[0] / launch_speed) as f32,
+                                        (vel[1] / launch_speed) as f32,
+                                        (vel[2] / launch_speed) as f32,
+                                    ],
+                                    speed_uu: launch_speed as f32,
+                                    initial_velocity: [vel[0] as f32, vel[1] as f32, vel[2] as f32],
+                                    gravity_uu_s2: 800.0,
+                                    flight_time_sec: flight_t as f32,
+                                    is_ballistic: true,
+                                    damage: (next.attack_damage() * 1.25).max(16.0),
+                                    element: None,
+                                    projectile_kind: EnemyProjectileKind::BonusPackageGrenade,
+                                    blast_radius_uu,
+                                    knockback_speed_uu_s: 360.0,
+                                    fuse_time_sec,
+                                    mirv_child_count: BEWM_GRENADE_MIRV_CHILDREN,
+                                });
+                            }
+                        }
+                        next.grenade_cooldown_sec = BEWM_GRENADE_COOLDOWN_SEC;
+                        next.combat_action = EnemyCombatAction::Approaching;
+                    }
+                } else if let EnemyCombatAction::FlameCloakCharge {
+                    mut remaining_sec,
+                    target: _,
+                } = next.combat_action
+                {
+                    // Captain Flynt blazing Flame Cloak charge: sprints at player and unleashes fire melee shockwave (`UNVERIFIED`).
+                    let charge_speed = next.effective_move_speed_uu();
+                    if let Some((ux, uy)) = unit_dir_2d(next.location, player_location) {
+                        next.yaw_deg = yaw_deg_from_xy(ux, uy);
+                        let horiz = dist_2d(next.location, player_location);
+                        let stop_gap = 120.0;
+                        if horiz > stop_gap {
+                            let step_dist = (charge_speed * dt_f64).min(horiz - stop_gap);
+                            if let Some(world) = collision {
+                                let (moved, _) = move_enemy_horizontal_with_slide(
+                                    world,
+                                    &shape,
+                                    next.location,
+                                    [ux * step_dist, uy * step_dist],
+                                );
+                                next.location = moved;
+                            } else {
+                                next.location[0] += ux * step_dist;
+                                next.location[1] += uy * step_dist;
+                            }
+                        }
+                    }
+                    let post_dist = dist_3d(next.location, player_location);
+                    remaining_sec -= dt_sec;
+                    let shock_ready = next
+                        .flynt_state
+                        .is_some_and(|fs| fs.charge_shockwave_cooldown_sec <= 0.0);
+                    if post_dist <= FLYNT_SHOCKWAVE_RADIUS_UU && shock_ready {
+                        let dmg = (next.attack_damage() * 1.35).max(20.0);
+                        report.player_melee_damage += dmg;
+                        report.melee_hits.push(EnemyMeleeHit {
+                            attacker_id: next.entity_id,
+                            archetype: next.archetype,
+                            origin: [
+                                next.location[0] as f32,
+                                next.location[1] as f32,
+                                next.location[2] as f32,
+                            ],
+                            damage: dmg,
+                            element: Some(ElementalDotKind::Fire),
+                        });
+                        if let Some(ref mut fs) = next.flynt_state {
+                            fs.charge_shockwave_cooldown_sec = 2.0;
+                        }
+                        next.combat_action = EnemyCombatAction::MeleeRecovery { remaining_sec: 0.40 };
+                    } else if remaining_sec <= 0.0 || !next.is_flynt_flame_cloak_active() {
+                        next.combat_action = EnemyCombatAction::Approaching;
+                    } else {
+                        next.combat_action = EnemyCombatAction::FlameCloakCharge {
+                            remaining_sec,
+                            target: player_location,
                         };
                     }
                 } else if let EnemyCombatAction::MeleeRecovery { mut remaining_sec } = next.combat_action {
@@ -7535,6 +8264,12 @@ impl WorldEncounterDirector {
                                                 && cur_dist <= attack_range * 2.5
                                             {
                                                 1.25
+                                            } else if next.subtype == FirstHourEnemySubtype::BanditPsycho
+                                                && has_los
+                                                && cur_dist <= 800.0
+                                            {
+                                                // Bandit Psycho sprint-rush surge (`UNVERIFIED`).
+                                                1.18
                                             } else {
                                                 1.0
                                             };
@@ -7574,6 +8309,11 @@ impl WorldEncounterDirector {
                                             && cur_dist <= attack_range * 2.5
                                         {
                                             1.25
+                                        } else if next.subtype == FirstHourEnemySubtype::BanditPsycho
+                                            && cur_dist <= 800.0
+                                        {
+                                            // Bandit Psycho sprint-rush surge (`UNVERIFIED`).
+                                            1.18
                                         } else {
                                             1.0
                                         };
@@ -7653,6 +8393,22 @@ impl WorldEncounterDirector {
                                         remaining_sec: profile.leap_launch_windup_sec,
                                         target: player_location,
                                     };
+                                    report.boss_telegraphs.push(BossTelegraphEvent {
+                                        attacker_id: next.entity_id,
+                                        kind: BossTelegraphKind::BullymongLeap,
+                                        origin: [
+                                            next.location[0] as f32,
+                                            next.location[1] as f32,
+                                            next.location[2] as f32,
+                                        ],
+                                        target: [
+                                            player_location[0] as f32,
+                                            player_location[1] as f32,
+                                            player_location[2] as f32,
+                                        ],
+                                        radius_uu: BL2_BULLYMONG_LEAP_LANDING_RADIUS_UU as f32,
+                                        windup_sec: profile.leap_launch_windup_sec,
+                                    });
                                 } else if post_los
                                     && next.archetype.can_throw_boulder()
                                     && !next.airborne
@@ -7677,6 +8433,22 @@ impl WorldEncounterDirector {
                                         released: false,
                                         target: player_location,
                                     };
+                                    report.boss_telegraphs.push(BossTelegraphEvent {
+                                        attacker_id: next.entity_id,
+                                        kind: BossTelegraphKind::BullymongBoulder,
+                                        origin: [
+                                            next.location[0] as f32,
+                                            next.location[1] as f32,
+                                            next.location[2] as f32,
+                                        ],
+                                        target: [
+                                            player_location[0] as f32,
+                                            player_location[1] as f32,
+                                            player_location[2] as f32,
+                                        ],
+                                        radius_uu: 110.0,
+                                        windup_sec: release_sec,
+                                    });
                                     if next.is_bullymong_family() {
                                         report.world_sfx_events.push(crate::early_campaign::StoryWorldSfxEvent {
                                             event_name: "Ak_Play_Mon_BMong_Rock_Grab",
@@ -7695,6 +8467,121 @@ impl WorldEncounterDirector {
                             }
                         }
                         WorldEnemyAiState::StrafeCover => {
+                            // Boom mounted on Big Bertha turret: stays anchored on turret and telegraphs arcing
+                            // explosive cannon shells until dismounted (`UNVERIFIED` host boss phase).
+                            if next.is_boom_mounted() {
+                                if let Some((ux, uy)) = unit_dir_2d(next.location, player_location) {
+                                    next.yaw_deg = yaw_deg_from_xy(ux, uy);
+                                }
+                                let post_los = match collision {
+                                    Some(world) => has_line_of_sight_world(world, next.eye_location(), player_eye),
+                                    None => true,
+                                };
+                                next.has_los_to_player = post_los;
+                                let post_dist = dist_3d(next.location, player_location);
+                                if post_los
+                                    && post_dist <= f64::from(next.archetype.attack_range_uu()) * 1.15
+                                    && next.boom_cannon_cooldown_sec <= 0.0
+                                {
+                                    next.combat_action = EnemyCombatAction::CannonTelegraph {
+                                        remaining_sec: BOOM_CANNON_TELEGRAPH_SEC,
+                                        total_sec: BOOM_CANNON_TELEGRAPH_SEC,
+                                        target: player_location,
+                                        blast_radius_uu: BOOM_CANNON_BLAST_RADIUS_UU,
+                                    };
+                                    report.boss_telegraphs.push(BossTelegraphEvent {
+                                        attacker_id: next.entity_id,
+                                        kind: BossTelegraphKind::BigBerthaCannon,
+                                        origin: [
+                                            next.location[0] as f32,
+                                            next.location[1] as f32,
+                                            (next.location[2] + 92.0) as f32,
+                                        ],
+                                        target: [
+                                            player_location[0] as f32,
+                                            player_location[1] as f32,
+                                            player_location[2] as f32,
+                                        ],
+                                        radius_uu: BOOM_CANNON_BLAST_RADIUS_UU,
+                                        windup_sec: BOOM_CANNON_TELEGRAPH_SEC,
+                                    });
+                                } else {
+                                    next.combat_action = EnemyCombatAction::Idle;
+                                }
+                            } else if next.archetype == WorldEnemyKind::BossCaptainFlynt
+                                && next.flynt_state.is_some_and(|fs| {
+                                    !fs.has_jumped_from_perch && (next.location[2] - player_location[2]) > 160.0
+                                })
+                                && has_los
+                                && !next.airborne
+                            {
+                                // Captain Flynt jumps down from his ship perch into the arena (`UNVERIFIED`).
+                                if let Some(ref mut fs) = next.flynt_state {
+                                    fs.has_jumped_from_perch = true;
+                                    fs.phase = FlyntPhase::NormalCombat;
+                                }
+                                next.combat_action = EnemyCombatAction::LeapWindup {
+                                    remaining_sec: 0.45,
+                                    target: player_location,
+                                };
+                                report.boss_telegraphs.push(BossTelegraphEvent {
+                                    attacker_id: next.entity_id,
+                                    kind: BossTelegraphKind::FlyntPerchJump,
+                                    origin: [
+                                        next.location[0] as f32,
+                                        next.location[1] as f32,
+                                        next.location[2] as f32,
+                                    ],
+                                    target: [
+                                        player_location[0] as f32,
+                                        player_location[1] as f32,
+                                        player_location[2] as f32,
+                                    ],
+                                    radius_uu: FLYNT_SHOCKWAVE_RADIUS_UU as f32,
+                                    windup_sec: 0.45,
+                                });
+                            } else if next.archetype == WorldEnemyKind::BossCaptainFlynt
+                                && next.flynt_state.is_some_and(|fs| {
+                                    fs.phase == FlyntPhase::NormalCombat
+                                        && fs.cloak_cooldown_sec <= 0.0
+                                        && (next.health_fraction() <= 0.85 || fs.engaged_sec >= 4.0)
+                                })
+                                && has_los
+                            {
+                                // Captain Flynt ignites his Incendiary Flame Cloak + begins blazing charge (`UNVERIFIED`).
+                                if let Some(ref mut fs) = next.flynt_state {
+                                    fs.phase = FlyntPhase::FlameCloakActive;
+                                    fs.cloak_remaining_sec = FLYNT_FLAME_CLOAK_DURATION_SEC;
+                                    fs.cloak_cooldown_sec = 0.0;
+                                    fs.aura_tick_accum_sec = 0.0;
+                                }
+                                next.active_dots.retain(|d| d.kind != ElementalDotKind::Fire);
+                                next.combat_action = EnemyCombatAction::FlameCloakCharge {
+                                    remaining_sec: 2.2,
+                                    target: player_location,
+                                };
+                                report.boss_telegraphs.push(BossTelegraphEvent {
+                                    attacker_id: next.entity_id,
+                                    kind: BossTelegraphKind::FlyntFlameCloak,
+                                    origin: [
+                                        next.location[0] as f32,
+                                        next.location[1] as f32,
+                                        next.location[2] as f32,
+                                    ],
+                                    target: [
+                                        player_location[0] as f32,
+                                        player_location[1] as f32,
+                                        player_location[2] as f32,
+                                    ],
+                                    radius_uu: FLYNT_SHOCKWAVE_RADIUS_UU as f32,
+                                    windup_sec: FLYNT_FLAME_CLOAK_DURATION_SEC,
+                                });
+                            } else if next.is_flynt_flame_cloak_active() && has_los {
+                                next.combat_action = EnemyCombatAction::FlameCloakCharge {
+                                    remaining_sec: 1.5,
+                                    target: player_location,
+                                };
+                            } else {
                             next.strafe_timer_sec -= dt_sec;
                             if next.strafe_timer_sec <= 0.0 {
                                 next.strafe_dir = -next.strafe_dir;
@@ -7718,10 +8605,21 @@ impl WorldEncounterDirector {
                                 next.burst_shot_timer_sec = 0.0;
                             }
 
-                            let attack_range = f64::from(next.archetype.attack_range_uu());
+                            let attack_range = if next.subtype == FirstHourEnemySubtype::BanditBruiser {
+                                750.0
+                            } else {
+                                f64::from(next.archetype.attack_range_uu())
+                            };
                             let speed = next.effective_move_speed_uu();
-                            let min_pref = attack_range * profile.preferred_range_min_frac.clamp(0.15, 0.55);
-                            let max_pref = attack_range * profile.preferred_range_max_frac.clamp(0.60, 0.95);
+                            let (min_pref, max_pref) = if next.subtype == FirstHourEnemySubtype::BanditBruiser {
+                                // Bandit Bruiser advances steadily into close-mid shotgun push range (`UNVERIFIED`).
+                                (160.0, 420.0)
+                            } else {
+                                (
+                                    attack_range * profile.preferred_range_min_frac.clamp(0.15, 0.55),
+                                    attack_range * profile.preferred_range_max_frac.clamp(0.60, 0.95),
+                                )
+                            };
 
                             if let Some(world) = collision {
                                 if !has_los {
@@ -7829,6 +8727,36 @@ impl WorldEncounterDirector {
                                 next.burst_shots_remaining = 0;
                                 next.burst_shot_timer_sec = 0.0;
                                 next.combat_action = EnemyCombatAction::Approaching;
+                            } else if next.subtype == FirstHourEnemySubtype::BewmGrenadier
+                                && post_dist >= 220.0
+                                && post_dist <= 1_500.0
+                                && next.grenade_cooldown_sec <= 0.0
+                                && next.burst_shots_remaining == 0
+                            {
+                                // Bewm flanks and telegraphs a bouncing/timed Bonus Package MIRV grenade (`UNVERIFIED`).
+                                next.combat_action = EnemyCombatAction::GrenadeWindup {
+                                    remaining_sec: BEWM_GRENADE_WINDUP_SEC,
+                                    total_sec: BEWM_GRENADE_WINDUP_SEC,
+                                    target: player_location,
+                                    fuse_time_sec: BEWM_GRENADE_FUSE_SEC,
+                                    blast_radius_uu: BEWM_GRENADE_BLAST_RADIUS_UU,
+                                };
+                                report.boss_telegraphs.push(BossTelegraphEvent {
+                                    attacker_id: next.entity_id,
+                                    kind: BossTelegraphKind::BewmGrenade,
+                                    origin: [
+                                        next.location[0] as f32,
+                                        next.location[1] as f32,
+                                        (next.location[2] + 64.0) as f32,
+                                    ],
+                                    target: [
+                                        player_location[0] as f32,
+                                        player_location[1] as f32,
+                                        player_location[2] as f32,
+                                    ],
+                                    radius_uu: BEWM_GRENADE_BLAST_RADIUS_UU,
+                                    windup_sec: BEWM_GRENADE_WINDUP_SEC,
+                                });
                             } else if next.archetype == WorldEnemyKind::BossCaptainFlynt
                                 && post_dist <= 280.0
                                 && next.attack_cooldown_sec <= 0.0
@@ -7850,7 +8778,9 @@ impl WorldEncounterDirector {
                                 });
                                 next.attack_cooldown_sec = next.archetype.attack_cooldown_sec();
                                 next.combat_action = EnemyCombatAction::MeleeRecovery { remaining_sec: 0.45 };
-                            } else if post_dist <= attack_range && next.cover_peeking {
+                            } else if post_dist <= attack_range
+                                && (next.cover_peeking || next.subtype == FirstHourEnemySubtype::BanditBruiser)
+                            {
                                 let mut fire_now = false;
                                 if next.burst_shots_remaining > 0 {
                                     next.burst_shot_timer_sec -= dt_sec;
@@ -7865,8 +8795,10 @@ impl WorldEncounterDirector {
                                         }
                                     }
                                 } else if next.attack_cooldown_sec <= 0.0 {
-                                    // Cooked `Default__WeaponTypeDefinition.AIBurstCount = 3..=5`.
-                                    let burst_total = if next.archetype == WorldEnemyKind::MarauderRanged {
+                                    // Bruiser fires single heavy multi-pellet shotgun blasts; Marauder fires 3..5 round bursts.
+                                    let burst_total = if next.subtype == FirstHourEnemySubtype::BanditBruiser {
+                                        1
+                                    } else if next.archetype == WorldEnemyKind::MarauderRanged {
                                         let span = BL2_BANDIT_BURST_COUNT_MAX - BL2_BANDIT_BURST_COUNT_MIN + 1;
                                         BL2_BANDIT_BURST_COUNT_MIN + ((self.next_u64() as u32) % span)
                                     } else {
@@ -7877,6 +8809,8 @@ impl WorldEncounterDirector {
                                     if next.burst_shots_remaining > 0 {
                                         next.burst_shot_timer_sec =
                                             profile.ranged_burst_shot_interval_sec.max(0.05);
+                                    } else if next.subtype == FirstHourEnemySubtype::BanditBruiser {
+                                        next.attack_cooldown_sec = 1.35;
                                     } else {
                                         next.attack_cooldown_sec = profile.ranged_burst_pause_sec.max(0.1);
                                     }
@@ -7888,28 +8822,58 @@ impl WorldEncounterDirector {
                                         [player_location[0], player_location[1], player_location[2] + 48.0];
                                     if let Some(shot_dir) = unit_dir_3d(muzzle, aim_target) {
                                         let proj_speed = next.archetype.projectile_speed_uu();
-                                        let init_vel = [
-                                            (shot_dir[0] * f64::from(proj_speed)) as f32,
-                                            (shot_dir[1] * f64::from(proj_speed)) as f32,
-                                            (shot_dir[2] * f64::from(proj_speed)) as f32,
-                                        ];
                                         let flight_t = if proj_speed > 0.0 {
                                             (dist_3d(muzzle, aim_target) / f64::from(proj_speed)) as f32
                                         } else {
                                             0.0
                                         };
-                                        report.projectiles.push(EnemyProjectileShot {
-                                            attacker_id: next.entity_id,
-                                            origin: [muzzle[0] as f32, muzzle[1] as f32, muzzle[2] as f32],
-                                            direction: [shot_dir[0] as f32, shot_dir[1] as f32, shot_dir[2] as f32],
-                                            speed_uu: proj_speed,
-                                            initial_velocity: init_vel,
-                                            gravity_uu_s2: 0.0,
-                                            flight_time_sec: flight_t,
-                                            is_ballistic: false,
-                                            damage: next.archetype.damage(),
-                                            element: next.archetype.attack_element(),
-                                        });
+                                        let elem = next.archetype.attack_element();
+                                        let proj_kind = if elem == Some(ElementalDotKind::Fire) {
+                                            EnemyProjectileKind::IncendiaryShot
+                                        } else {
+                                            EnemyProjectileKind::StandardBullet
+                                        };
+                                        let pellet_spreads: &[f64] =
+                                            if next.subtype == FirstHourEnemySubtype::BanditBruiser {
+                                                &[-0.10, -0.05, 0.0, 0.05, 0.10]
+                                            } else {
+                                                &[0.0]
+                                            };
+                                        let per_pellet_dmg = if pellet_spreads.len() > 1 {
+                                            (next.archetype.damage() * 0.45).max(4.0)
+                                        } else {
+                                            next.archetype.damage()
+                                        };
+                                        for &yaw_off in pellet_spreads {
+                                            let (sy, cy) = (sin_f64(yaw_off), cos_f64(yaw_off));
+                                            let p_dir = [
+                                                shot_dir[0] * cy - shot_dir[1] * sy,
+                                                shot_dir[0] * sy + shot_dir[1] * cy,
+                                                shot_dir[2],
+                                            ];
+                                            let init_vel = [
+                                                (p_dir[0] * f64::from(proj_speed)) as f32,
+                                                (p_dir[1] * f64::from(proj_speed)) as f32,
+                                                (p_dir[2] * f64::from(proj_speed)) as f32,
+                                            ];
+                                            report.projectiles.push(EnemyProjectileShot {
+                                                attacker_id: next.entity_id,
+                                                origin: [muzzle[0] as f32, muzzle[1] as f32, muzzle[2] as f32],
+                                                direction: [p_dir[0] as f32, p_dir[1] as f32, p_dir[2] as f32],
+                                                speed_uu: proj_speed,
+                                                initial_velocity: init_vel,
+                                                gravity_uu_s2: 0.0,
+                                                flight_time_sec: flight_t,
+                                                is_ballistic: false,
+                                                damage: per_pellet_dmg,
+                                                element: elem,
+                                                projectile_kind: proj_kind,
+                                                blast_radius_uu: 0.0,
+                                                knockback_speed_uu_s: 0.0,
+                                                fuse_time_sec: 0.0,
+                                                mirv_child_count: 0,
+                                            });
+                                        }
                                     }
                                 }
 
@@ -7929,6 +8893,7 @@ impl WorldEncounterDirector {
                                     peeking: next.cover_peeking,
                                     timer_sec: next.cover_peek_timer_sec,
                                 };
+                            }
                             }
                         }
                     }

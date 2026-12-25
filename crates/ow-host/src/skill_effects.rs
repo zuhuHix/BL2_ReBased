@@ -100,7 +100,24 @@ const CHAIN_REACTION_CHANCE_PER_RANK: f32 = 0.08;
 /// Maya Chain Reaction maximum ricochet chance cap (`UNVERIFIED` host stand-in).
 const CHAIN_REACTION_MAX_CHANCE: f32 = 0.80;
 /// Maya Phaselock whiff partial cooldown when no target is in range, seconds (`UNVERIFIED` host stand-in).
-const PHASELOCK_WHIFF_COOLDOWN_SEC: f32 = 3.0;
+pub const PHASELOCK_WHIFF_COOLDOWN_SEC: f32 = 3.0;
+/// Player level at which Vault Hunters unlock their first skill point and Action Skill (`Level 5`).
+pub const MAYA_ACTION_SKILL_UNLOCK_LEVEL: u8 = 5;
+/// Smooth rise time for Maya's Phaselock orb lift from ground to hover height, seconds (`UNVERIFIED`).
+pub const PHASELOCK_RISE_DURATION_SEC: f32 = 0.45;
+/// Vertical hover oscillation amplitude while Phaselock suspends an enemy, uu
+/// (live-confirmed `30.0 uu` in `REALGAME_GROUND_TRUTH.md`).
+pub const PHASELOCK_HOVER_AMPLITUDE_UU: f32 = 30.0;
+/// Vertical hover oscillation angular frequency (`PI / 2` rad/s -> `4.0 s` period; live-confirmed).
+pub const PHASELOCK_HOVER_FREQ_RAD_S: f32 = std::f32::consts::FRAC_PI_2;
+/// Subtle horizontal sway amplitude of the suspended Phaselock orb, uu (`UNVERIFIED`).
+pub const PHASELOCK_HOVER_SWAY_XY_UU: f32 = 4.0;
+
+/// Returns `true` when Maya has reached Level 5 (`MAYA_ACTION_SKILL_UNLOCK_LEVEL`) and unlocked
+/// Phaselock with at least 1 skill point (`UNVERIFIED` host unlock helper).
+pub const fn is_maya_phaselock_unlocked_at_level(player_level: u8, phaselock_rank: u8) -> bool {
+    player_level >= MAYA_ACTION_SKILL_UNLOCK_LEVEL && phaselock_rank >= 1
+}
 /// Maya Helios level-1 base fiery burst damage per rank (`UNVERIFIED` host stand-in).
 const HELIOS_BASE_BURST_DAMAGE: f32 = 45.0;
 
@@ -3806,6 +3823,42 @@ impl ActionSkillRuntime {
         Some(plan)
     }
 
+    /// Detailed variant of [`Self::activate_phaselock_classified`] distinguishing standard lift,
+    /// immune-boss instant blast damage, whiff cooldown refund (~3s), and not-ready states
+    /// (`UNVERIFIED` host stand-in).
+    pub fn activate_phaselock_detailed(
+        &mut self,
+        player_pos: [f32; 3],
+        enemies: &[PhaselockEnemySample],
+        maya_mods: Option<&LiveMayaSkillModifiers>,
+    ) -> PhaselockActivationOutcome {
+        if self.phase != ActionSkillPhase::Ready
+            || self.profile.archetype != ActionSkillArchetype::Phaselock
+        {
+            return PhaselockActivationOutcome::NotReady;
+        }
+        let mods_snapshot = maya_mods.copied().unwrap_or(self.cached_maya_mods);
+        let full_cooldown = mods_snapshot.phaselock_cooldown(self.profile.base_action_cooldown_sec);
+        match self.activate_phaselock_classified(player_pos, enemies, maya_mods) {
+            Some(plan) if plan.target_kind == PhaselockTargetKind::UnliftableBoss => {
+                PhaselockActivationOutcome::BossInstantBlast(plan)
+            }
+            Some(plan) => PhaselockActivationOutcome::Lifted(plan),
+            None => {
+                let cd = self.cooldown_remaining_sec();
+                let refunded_frac = if full_cooldown > 0.0 {
+                    ((full_cooldown - cd) / full_cooldown).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                PhaselockActivationOutcome::Whiffed {
+                    cooldown_sec: cd,
+                    refunded_frac,
+                }
+            }
+        }
+    }
+
     /// Triggers Maya's Cloud Kill corrosive acid zone on a gun hit when `mods.cloud_kill_rank > 0`
     /// and the `7.0 s` Cloud Kill cooldown is ready (`UNVERIFIED` host stand-in).
     pub fn trigger_cloud_kill(
@@ -4455,9 +4508,14 @@ pub fn classify_phaselock_target(is_boss: bool, actor_hint: &str) -> PhaselockTa
     }
     let lower = actor_hint.trim().to_ascii_lowercase();
     let compact = strip_separators(&lower);
-    if compact.contains("knuckledragger")
+    let has_boss_token = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| matches!(tok, "boom" | "bewm" | "flynt" | "bertha"));
+    if has_boss_token
+        || compact.contains("knuckledragger")
         || compact.contains("captainflynt")
         || compact.contains("boombewm")
+        || compact.contains("bigbertha")
         || compact.contains("popdefboom")
         || compact.contains("bossflynt")
         || compact.contains("flyntboss")
@@ -4468,13 +4526,125 @@ pub fn classify_phaselock_target(is_boss: bool, actor_hint: &str) -> PhaselockTa
         || compact.contains("thewarrior")
         || lower.contains("boss_")
         || lower.contains("_boss")
-        || lower == "flynt"
-        || lower == "boom"
-        || lower == "bewm"
     {
         PhaselockTargetKind::UnliftableBoss
     } else {
         PhaselockTargetKind::StandardLiftable
+    }
+}
+
+/// Structured outcome of [`ActionSkillRuntime::activate_phaselock_detailed`] (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, PartialEq)]
+pub enum PhaselockActivationOutcome {
+    /// Standard liftable enemy suspended (or charmed via Thoughtlock) in the Phaselock orb.
+    Lifted(PhaselockCastPlan),
+    /// Immune boss resisted lift and took instant Phaselock blast damage + shorter cooldown.
+    BossInstantBlast(PhaselockCastPlan),
+    /// No valid enemy in range -> ~3s short whiff cooldown refund (`UNVERIFIED`).
+    Whiffed {
+        cooldown_sec: f32,
+        refunded_frac: f32,
+    },
+    /// Action skill is currently active, on cooldown, or not Siren Phaselock.
+    NotReady,
+}
+
+/// Sampled world-space Phaselock orb position and hover telemetry returned by
+/// [`evaluate_phaselock_orb_position`] (`UNVERIFIED` rise ease; `30 uu` / `4.0 s` vertical hover
+/// bob anchored to `REALGAME_GROUND_TRUTH.md`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PhaselockOrbMotion {
+    pub position_uu: [f32; 3],
+    /// Current vertical lift above `base_pos[2]` in uu (including hover oscillation).
+    pub lift_offset_z_uu: f32,
+    /// Normalized rise ease progress in `0.0..=1.0`.
+    pub rise_progress_0_to_1: f32,
+    /// Signed vertical hover oscillation component in `[-PHASELOCK_HOVER_AMPLITUDE_UU, +PHASELOCK_HOVER_AMPLITUDE_UU]`.
+    pub hover_oscillation_z_uu: f32,
+}
+
+/// Computes Maya's Phaselock orb position at `elapsed_sec` after casting on a target rooted at
+/// `base_pos`: smoothly rises to `+PHASELOCK_LIFT_HEIGHT_UU` (`120 uu`) over `0.45 s` (`UNVERIFIED`),
+/// then gently oscillates vertically (`±30 uu`, `4.0 s` period) with subtle XY hover sway.
+pub fn evaluate_phaselock_orb_position(
+    base_pos: [f32; 3],
+    elapsed_sec: f32,
+    hold_duration_sec: f32,
+) -> PhaselockOrbMotion {
+    let base = sanitize_pos(base_pos);
+    let max_t = if hold_duration_sec.is_finite() && hold_duration_sec > 0.0 {
+        hold_duration_sec.clamp(0.0, MAX_PHASELOCK_DURATION_SEC)
+    } else {
+        MAX_PHASELOCK_DURATION_SEC
+    };
+    let t = if elapsed_sec.is_finite() && elapsed_sec > 0.0 {
+        elapsed_sec.min(max_t)
+    } else {
+        0.0
+    };
+    let u = (t / PHASELOCK_RISE_DURATION_SEC).clamp(0.0, 1.0);
+    // Smooth cubic ease-out rise so targets snap cleanly into midair without jarring pop.
+    let rise_ease = 1.0 - (1.0 - u) * (1.0 - u) * (1.0 - u);
+    let osc_phase = f64::from(t) * f64::from(PHASELOCK_HOVER_FREQ_RAD_S);
+    let hover_osc_z = (sin_f64(osc_phase) as f32) * PHASELOCK_HOVER_AMPLITUDE_UU * rise_ease;
+    let sway_x = (cos_f64(osc_phase * 0.75) as f32) * PHASELOCK_HOVER_SWAY_XY_UU * rise_ease;
+    let sway_y = (sin_f64(osc_phase * 1.15) as f32) * PHASELOCK_HOVER_SWAY_XY_UU * rise_ease;
+    let lift_z = PHASELOCK_LIFT_HEIGHT_UU * rise_ease + hover_osc_z;
+    PhaselockOrbMotion {
+        position_uu: [base[0] + sway_x, base[1] + sway_y, base[2] + lift_z],
+        lift_offset_z_uu: lift_z,
+        rise_progress_0_to_1: rise_ease,
+        hover_oscillation_z_uu: hover_osc_z,
+    }
+}
+
+/// Combined elemental DoT & status-proc synergy snapshot while Maya fights around Phaselock
+/// (`Flicker`, `Helios`, `Ruin`, `Cloud Kill`, `Wreck`, and Slag `2.0x` amplification; `UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PhaselockElementalSynergy {
+    pub effective_status_chance: f32,
+    pub effective_dot_dps: f32,
+    pub bonus_cataclysm_dps: f32,
+    pub slag_amplified: bool,
+}
+
+/// Evaluates Maya's elemental DoT synergy combining `Flicker` status-chance scaling, active Phaselock
+/// bonus (`+15%` elemental DoT resonance while target is Phaselocked or afflicted by Cataclysm),
+/// `Cloud Kill` acid DPS, and Slag `2.0x` amplification on non-Slag DoTs (`UNVERIFIED` host stand-in).
+pub fn eval_phaselock_elemental_dot_synergy(
+    mods: &LiveMayaSkillModifiers,
+    element: DamageElement,
+    base_dot_dps: f32,
+    base_status_chance: f32,
+    phaselock_active: bool,
+    target_slagged: bool,
+    player_level: u8,
+) -> PhaselockElementalSynergy {
+    let clean_dps = sanitize_f32(base_dot_dps, 0.0).max(0.0);
+    let clean_chance = sanitize_f32(base_status_chance, 0.0).clamp(0.0, 1.0);
+    let chance_mult = (1.0 + sanitize_f32(mods.elemental_chance_bonus, 0.0))
+        .clamp(MIN_STAT_MULTIPLIER, MAX_STAT_MULTIPLIER);
+    let effective_status_chance = (clean_chance * chance_mult).clamp(0.0, 1.0);
+    let slag_amplified = target_slagged && !matches!(element, DamageElement::Slag | DamageElement::Normal);
+    let slag_mult = if slag_amplified { 2.0 } else { 1.0 };
+    let phaselock_dot_mult = if phaselock_active { 1.15 } else { 1.0 };
+    let effective_dot_dps = (clean_dps * slag_mult * phaselock_dot_mult).clamp(0.0, MAX_ACTION_SKILL_DAMAGE);
+    let mut bonus_cataclysm_dps = 0.0f32;
+    if phaselock_active {
+        if mods.effective_rank(MayaSkillId::CloudKill) > 0 {
+            bonus_cataclysm_dps += mods.cloud_kill_dps(player_level);
+        }
+        if mods.effective_rank(MayaSkillId::Helios) > 0 {
+            let helios_dmg = level_scaled_skill_damage(HELIOS_BASE_BURST_DAMAGE, player_level)
+                * f32::from(mods.effective_rank(MayaSkillId::Helios));
+            bonus_cataclysm_dps += helios_dmg * 0.35;
+        }
+    }
+    PhaselockElementalSynergy {
+        effective_status_chance,
+        effective_dot_dps,
+        bonus_cataclysm_dps: (bonus_cataclysm_dps * slag_mult).clamp(0.0, MAX_ACTION_SKILL_DAMAGE),
+        slag_amplified,
     }
 }
 
