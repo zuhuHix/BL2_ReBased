@@ -937,6 +937,248 @@ pub fn spawn_sanctuary_hub_actors(
 }
 
 /// Per-frame draw descriptor for one world-space story NPC, early-game enemy, or boss instance.
+/// BL2 elemental status-effect coating presets for skinned story actors and enemies
+/// (**UNVERIFIED** clean-room host palette; not measured from live game shader constants).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum StatusEffectKind {
+    /// No elemental coating (bit-identical neutral output).
+    #[default]
+    Neutral,
+    /// Slag purple body glaze (BL2's signature purple debuff sheen).
+    Slag,
+    /// Incendiary / Burn fiery orange-red sheen.
+    Burn,
+    /// Shock electric-cyan arc sheen.
+    Shock,
+    /// Corrosive acid-green caustic glaze.
+    Corrosive,
+}
+
+/// Linear RGB glaze colour for Slag status coating (**UNVERIFIED** host palette).
+pub const STATUS_TINT_SLAG_RGB: [f32; 3] = [0.62, 0.10, 0.96];
+/// Linear RGB glaze colour for Incendiary / Burn status coating (**UNVERIFIED** host palette).
+pub const STATUS_TINT_BURN_RGB: [f32; 3] = [1.05, 0.30, 0.04];
+/// Linear RGB glaze colour for Shock status coating (**UNVERIFIED** host palette).
+pub const STATUS_TINT_SHOCK_RGB: [f32; 3] = [0.12, 0.72, 1.10];
+/// Linear RGB glaze colour for Corrosive status coating (**UNVERIFIED** host palette).
+pub const STATUS_TINT_CORROSIVE_RGB: [f32; 3] = [0.34, 0.98, 0.08];
+/// Default linear RGB colour for cyan Fresnel shield-hit shell pulse (**UNVERIFIED** host palette).
+pub const SHIELD_HIT_FRESNEL_CYAN_RGB: [f32; 3] = [0.10, 0.85, 1.20];
+/// Default linear decay rate (per second) for Fresnel shield-hit shell flashes (`~0.29 s` pulse; **UNVERIFIED**).
+pub const DEFAULT_SHIELD_HIT_DECAY_PER_SEC: f32 = 3.5;
+/// Hard upper bound on tracked per-actor status visuals so callers that never invoke `prepare`
+/// cannot grow `StoryActorLayer::status_visuals` without bound.
+pub const MAX_STATUS_VISUAL_ENTRIES: usize = 256;
+
+/// Per-actor elemental status coating + shield-hit Fresnel pulse state applied to a skinned actor
+/// during [`StoryActorLayer::prepare`] / [`StoryActorLayer::prepare_with_shadow`] (**UNVERIFIED**).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StatusEffectVisual {
+    /// Active elemental status preset (`Neutral` clears the status glaze).
+    pub kind: StatusEffectKind,
+    /// Elemental body glaze strength in `0.0..=1.0` (`0.0` = neutral / bit-identical).
+    pub coat_strength: f32,
+    /// Fresnel shield-hit shell pulse strength in `0.0..=1.0` (`0.0` = off / bit-identical).
+    pub shield_hit_pulse: f32,
+    /// Linear RGB colour of the Fresnel shield-hit shell (defaults to [`SHIELD_HIT_FRESNEL_CYAN_RGB`]).
+    pub shield_hit_rgb: [f32; 3],
+    /// Optional automatic linear decay rate per second for `coat_strength` (`0.0` = sticky until cleared).
+    pub coat_decay_per_sec: f32,
+    /// Automatic linear decay rate per second for `shield_hit_pulse`.
+    pub shield_decay_per_sec: f32,
+}
+
+impl Default for StatusEffectVisual {
+    fn default() -> Self {
+        Self::neutral()
+    }
+}
+
+impl StatusEffectVisual {
+    /// Strictly neutral visual (`[0.0; 4]` GPU uniforms; bit-identical to uncoated baseline).
+    pub const fn neutral() -> Self {
+        Self {
+            kind: StatusEffectKind::Neutral,
+            coat_strength: 0.0,
+            shield_hit_pulse: 0.0,
+            shield_hit_rgb: SHIELD_HIT_FRESNEL_CYAN_RGB,
+            coat_decay_per_sec: 0.0,
+            shield_decay_per_sec: DEFAULT_SHIELD_HIT_DECAY_PER_SEC,
+        }
+    }
+
+    /// Purple Slag body glaze at `strength` (`0.0..=1.0`).
+    pub fn slag(strength: f32) -> Self {
+        Self {
+            kind: StatusEffectKind::Slag,
+            coat_strength: strength,
+            ..Self::neutral()
+        }
+        .sanitized()
+    }
+
+    /// Fiery orange-red Burn body glaze at `strength` (`0.0..=1.0`).
+    pub fn burn(strength: f32) -> Self {
+        Self {
+            kind: StatusEffectKind::Burn,
+            coat_strength: strength,
+            ..Self::neutral()
+        }
+        .sanitized()
+    }
+
+    /// Electric-cyan Shock body glaze at `strength` (`0.0..=1.0`).
+    pub fn shock(strength: f32) -> Self {
+        Self {
+            kind: StatusEffectKind::Shock,
+            coat_strength: strength,
+            ..Self::neutral()
+        }
+        .sanitized()
+    }
+
+    /// Acid-green Corrosive body glaze at `strength` (`0.0..=1.0`).
+    pub fn corrosive(strength: f32) -> Self {
+        Self {
+            kind: StatusEffectKind::Corrosive,
+            coat_strength: strength,
+            ..Self::neutral()
+        }
+        .sanitized()
+    }
+
+    /// Cyan Fresnel shield-hit shell pulse at `pulse` (`0.0..=1.0`) with automatic linear decay.
+    pub fn shield_hit(pulse: f32) -> Self {
+        Self {
+            shield_hit_pulse: pulse,
+            ..Self::neutral()
+        }
+        .sanitized()
+    }
+
+    /// Combines an active elemental status coating with a Fresnel shield-hit pulse (`0.0..=1.0`).
+    pub fn with_shield_hit(mut self, pulse: f32) -> Self {
+        self.shield_hit_pulse = pulse;
+        self.sanitized()
+    }
+
+    /// Overrides the Fresnel shield-hit shell linear RGB colour.
+    pub fn with_shield_hit_rgb(mut self, rgb: [f32; 3]) -> Self {
+        self.shield_hit_rgb = rgb;
+        self.sanitized()
+    }
+
+    /// Sets automatic linear decay rate (per second) for `coat_strength`.
+    pub fn with_coat_decay_per_sec(mut self, rate: f32) -> Self {
+        self.coat_decay_per_sec = rate;
+        self.sanitized()
+    }
+
+    /// Sets automatic linear decay rate (per second) for `shield_hit_pulse`.
+    pub fn with_shield_decay_per_sec(mut self, rate: f32) -> Self {
+        self.shield_decay_per_sec = rate;
+        self.sanitized()
+    }
+
+    /// Sanitizes all fields: clamps strengths to finite `0.0..=1.0`, RGB to finite `0.0..=16.0`,
+    /// and decay rates to finite non-negative values.
+    pub fn sanitized(self) -> Self {
+        let clamp01 = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        let clamp_rgb = |c: f32| if c.is_finite() { c.clamp(0.0, 16.0) } else { 0.0 };
+        let clamp_rate = |r: f32| if r.is_finite() && r > 0.0 { r.min(64.0) } else { 0.0 };
+        let coat_strength = if self.kind == StatusEffectKind::Neutral {
+            0.0
+        } else {
+            clamp01(self.coat_strength)
+        };
+        let kind = if coat_strength <= 0.0 {
+            StatusEffectKind::Neutral
+        } else {
+            self.kind
+        };
+        Self {
+            kind,
+            coat_strength,
+            shield_hit_pulse: clamp01(self.shield_hit_pulse),
+            shield_hit_rgb: [
+                clamp_rgb(self.shield_hit_rgb[0]),
+                clamp_rgb(self.shield_hit_rgb[1]),
+                clamp_rgb(self.shield_hit_rgb[2]),
+            ],
+            coat_decay_per_sec: clamp_rate(self.coat_decay_per_sec),
+            shield_decay_per_sec: clamp_rate(self.shield_decay_per_sec),
+        }
+    }
+
+    /// Returns `true` when neither status glaze nor shield-hit Fresnel pulse is active.
+    pub fn is_neutral(&self) -> bool {
+        (self.kind == StatusEffectKind::Neutral || !(self.coat_strength > 0.0))
+            && !(self.shield_hit_pulse > 0.0)
+    }
+
+    /// Advances automatic linear decay by `dt_sec` seconds (ignoring non-finite or non-positive dt).
+    pub fn advance(&mut self, dt_sec: f32) {
+        if !(dt_sec.is_finite() && dt_sec > 0.0) {
+            return;
+        }
+        let dt = dt_sec.min(10.0);
+        if self.coat_decay_per_sec > 0.0 && self.coat_strength > 0.0 {
+            self.coat_strength = (self.coat_strength - self.coat_decay_per_sec * dt).max(0.0);
+            if self.coat_strength <= 0.0 {
+                self.kind = StatusEffectKind::Neutral;
+            }
+        }
+        if self.shield_decay_per_sec > 0.0 && self.shield_hit_pulse > 0.0 {
+            self.shield_hit_pulse =
+                (self.shield_hit_pulse - self.shield_decay_per_sec * dt).max(0.0);
+        }
+    }
+
+    /// Converts this status visual into `(status_tint, fresnel_rim)` GPU uniform `vec4<f32>` pairs.
+    /// Neutral visuals always return `([0.0; 4], [0.0; 4])`.
+    pub fn to_gpu_uniforms(&self) -> ([f32; 4], [f32; 4]) {
+        let s = self.sanitized();
+        let status_tint = match s.kind {
+            StatusEffectKind::Neutral => [0.0; 4],
+            StatusEffectKind::Slag => [
+                STATUS_TINT_SLAG_RGB[0],
+                STATUS_TINT_SLAG_RGB[1],
+                STATUS_TINT_SLAG_RGB[2],
+                s.coat_strength,
+            ],
+            StatusEffectKind::Burn => [
+                STATUS_TINT_BURN_RGB[0],
+                STATUS_TINT_BURN_RGB[1],
+                STATUS_TINT_BURN_RGB[2],
+                s.coat_strength,
+            ],
+            StatusEffectKind::Shock => [
+                STATUS_TINT_SHOCK_RGB[0],
+                STATUS_TINT_SHOCK_RGB[1],
+                STATUS_TINT_SHOCK_RGB[2],
+                s.coat_strength,
+            ],
+            StatusEffectKind::Corrosive => [
+                STATUS_TINT_CORROSIVE_RGB[0],
+                STATUS_TINT_CORROSIVE_RGB[1],
+                STATUS_TINT_CORROSIVE_RGB[2],
+                s.coat_strength,
+            ],
+        };
+        let fresnel_rim = if s.shield_hit_pulse > 0.0 {
+            [
+                s.shield_hit_rgb[0],
+                s.shield_hit_rgb[1],
+                s.shield_hit_rgb[2],
+                s.shield_hit_pulse,
+            ]
+        } else {
+            [0.0; 4]
+        };
+        (status_tint, fresnel_rim)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct StoryActorDrawInstance {
     /// Stable logical instance ID (e.g. "claptrap_glacial", "enemy_1", "boss_knuckle_dragger").
@@ -4687,6 +4929,9 @@ pub struct StoryActorLayer {
     /// Optional per-actor world-space look-at target `[x, y, z]` (uu) applied to cooked
     /// `WillowSkelControl_LookAtActor` / Claptrap `Bone_Body` + `Bone_Lens` pitch (**UNVERIFIED**).
     look_at_targets: DetMap<String, [f32; 3]>,
+    /// Per-actor elemental status-effect shader coating + Fresnel shield-hit shell state keyed by
+    /// logical `StoryActorDrawInstance::id` (**UNVERIFIED** host combat feedback).
+    status_visuals: DetMap<String, StatusEffectVisual>,
     /// Edge-triggered cooked `AnimNotify_AkEvent` foley events queued for draining by Wave A2's
     /// audio bridge (bounded by [`MAX_PENDING_ANIM_NOTIFY_AUDIO_EVENTS`]; **UNVERIFIED**).
     pending_anim_notify_audio_events: Vec<AnimNotifyAudioEvent>,
@@ -4725,6 +4970,7 @@ impl StoryActorLayer {
             held_prop_overrides: DetMap::new(),
             pose_overrides: DetMap::new(),
             look_at_targets: DetMap::new(),
+            status_visuals: DetMap::new(),
             pending_anim_notify_audio_events: Vec::new(),
             frame_counter: 0,
             claptrap_blinded: false,
@@ -4841,6 +5087,77 @@ impl StoryActorLayer {
     /// Returns the active world-space look-at target (uu) for `actor_id`, if set.
     pub fn actor_look_at_target(&self, actor_id: &str) -> Option<[f32; 3]> {
         self.look_at_targets.get(actor_id).copied()
+    }
+
+    /// Sets the per-actor elemental status shader coating and/or Fresnel shield-hit shell pulse
+    /// for `actor_id` (sanitizing strengths to finite `0.0..=1.0`; setting a neutral visual clears
+    /// the entry so the actor renders bit-identically to baseline; **UNVERIFIED**).
+    pub fn set_actor_status_visual(
+        &mut self,
+        actor_id: impl Into<String>,
+        visual: StatusEffectVisual,
+    ) {
+        let key = actor_id.into();
+        let clean = visual.sanitized();
+        if clean.is_neutral() {
+            self.status_visuals.remove(&key);
+        } else {
+            if !self.status_visuals.contains_key(&key)
+                && self.status_visuals.len() >= MAX_STATUS_VISUAL_ENTRIES
+                && let Some(first_key) = self.status_visuals.keys().next().cloned()
+            {
+                self.status_visuals.remove(&first_key);
+            }
+            self.status_visuals.insert(key, clean);
+        }
+    }
+
+    /// Returns the active [`StatusEffectVisual`] for `actor_id`, or [`StatusEffectVisual::neutral`]
+    /// if none is active.
+    pub fn actor_status_visual(&self, actor_id: &str) -> StatusEffectVisual {
+        self.status_visuals
+            .get(actor_id)
+            .copied()
+            .unwrap_or_else(StatusEffectVisual::neutral)
+    }
+
+    /// Clears any active elemental status coating and shield-hit pulse for `actor_id`.
+    pub fn clear_actor_status_visual(&mut self, actor_id: &str) {
+        self.status_visuals.remove(actor_id);
+    }
+
+    /// Clears all active elemental status coatings and shield-hit pulses across every actor.
+    pub fn clear_all_actor_status_visuals(&mut self) {
+        self.status_visuals.clear();
+    }
+
+    /// Advances automatic linear decay on all active [`StatusEffectVisual`] entries by `dt_sec`
+    /// seconds, pruning any actor whose coating and shield-hit pulse have decayed to neutral.
+    pub fn tick_actor_status_visuals(&mut self, dt_sec: f32) {
+        if !(dt_sec.is_finite() && dt_sec > 0.0) {
+            return;
+        }
+        self.status_visuals.retain(|_, v| {
+            v.advance(dt_sec);
+            !v.is_neutral()
+        });
+    }
+
+    /// Clears all per-actor transient runtime state (animation crossfades, elemental status
+    /// coatings, shield-hit pulses, overrides, and active draw lists) while retaining loaded
+    /// templates and GPU pools across map/encounter resets.
+    pub fn reset_runtime_states(&mut self) {
+        self.active_draws.clear();
+        self.active_prop_draws.clear();
+        self.active_glow_flares.clear();
+        self.active_ground_shadows.clear();
+        self.actor_states.clear();
+        self.status_visuals.clear();
+        self.ground_z_overrides.clear();
+        self.held_prop_overrides.clear();
+        self.pose_overrides.clear();
+        self.look_at_targets.clear();
+        self.pending_anim_notify_audio_events.clear();
     }
 
     /// Replaces the `SkelControlLookAt` / `WillowSkelControl_LookAtActor` specs on a loaded
@@ -5257,6 +5574,38 @@ impl StoryActorLayer {
             scene_format,
             vp,
             lighting,
+            None,
+            instances,
+            None,
+            |_, _| None,
+        )
+    }
+
+    /// Variant of [`Self::prepare`] that binds an optional directional sun shadow map
+    /// `(shadow_view, shadow_sampler, shadow_vp, shadow_params)` onto every drawn skinned story
+    /// actor and held prop (so indoor NPCs like Claptrap inside Claptrap's Place or actors under
+    /// overhangs receive real directional shadows) and uploads `shadow_vp` for
+    /// [`Self::draw_shadows`] (**UNVERIFIED**).
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_with_shadow(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        scene_format: wgpu::TextureFormat,
+        vp: &Mat4,
+        lighting: &Lighting,
+        shadow_binding: Option<(&wgpu::TextureView, &wgpu::Sampler, Mat4, [f32; 4])>,
+        instances: &[StoryActorDrawInstance],
+    ) -> usize {
+        self.prepare_internal(
+            device,
+            queue,
+            encoder,
+            scene_format,
+            vp,
+            lighting,
+            shadow_binding,
             instances,
             None,
             |_, _| None,
@@ -5285,6 +5634,7 @@ impl StoryActorLayer {
             scene_format,
             vp,
             lighting,
+            None,
             instances,
             Some(dt_sec),
             |_, _| None,
@@ -5318,6 +5668,40 @@ impl StoryActorLayer {
             scene_format,
             vp,
             lighting,
+            None,
+            instances,
+            Some(dt_sec),
+            ground_z_fn,
+        )
+    }
+
+    /// Full variant of [`Self::prepare`] combining explicit frame delta `dt_sec`, live floor-Z
+    /// resolver `ground_z_fn`, and optional directional sun shadow map binding (**UNVERIFIED**).
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_with_dt_ground_z_and_shadow<F>(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        scene_format: wgpu::TextureFormat,
+        vp: &Mat4,
+        lighting: &Lighting,
+        shadow_binding: Option<(&wgpu::TextureView, &wgpu::Sampler, Mat4, [f32; 4])>,
+        instances: &[StoryActorDrawInstance],
+        dt_sec: f32,
+        ground_z_fn: F,
+    ) -> usize
+    where
+        F: FnMut(&StoryActorDrawInstance, [f32; 2]) -> Option<f32>,
+    {
+        self.prepare_internal(
+            device,
+            queue,
+            encoder,
+            scene_format,
+            vp,
+            lighting,
+            shadow_binding,
             instances,
             Some(dt_sec),
             ground_z_fn,
@@ -5434,6 +5818,7 @@ impl StoryActorLayer {
         scene_format: wgpu::TextureFormat,
         vp: &Mat4,
         lighting: &Lighting,
+        shadow_binding: Option<(&wgpu::TextureView, &wgpu::Sampler, Mat4, [f32; 4])>,
         instances: &[StoryActorDrawInstance],
         explicit_dt_sec: Option<f32>,
         mut ground_z_fn: F,
@@ -5448,8 +5833,27 @@ impl StoryActorLayer {
         self.poll_background_load();
         self.frame_counter = self.frame_counter.saturating_add(1);
 
-        if instances.is_empty() || self.templates.is_empty() {
+        if instances.is_empty() {
+            self.status_visuals.clear();
             return 0;
+        }
+        if self.templates.is_empty() {
+            if let Some(dt) = explicit_dt_sec {
+                self.tick_actor_status_visuals(dt);
+            }
+            return 0;
+        }
+
+        // Automatically clear elemental status coatings for despawned or hidden actors so recycled
+        // IDs / pool slots never inherit stale combat debuffs.
+        if !self.status_visuals.is_empty() {
+            let visible_ids: BTreeSet<&str> = instances
+                .iter()
+                .filter(|inst| inst.visible)
+                .map(|inst| inst.id.as_str())
+                .collect();
+            self.status_visuals
+                .retain(|id, _| visible_ids.contains(id.as_str()));
         }
 
         let need_new_pipelines = self
@@ -5465,11 +5869,12 @@ impl StoryActorLayer {
             self.claptrap_blind_pools.clear();
             self.prop_pools.clear();
         }
-        let shared = Arc::clone(
-            self.shared_pipelines
-                .as_ref()
-                .expect("shared_pipelines initialized above"),
-        );
+        let Some(shared) = self.shared_pipelines.as_ref().map(Arc::clone) else {
+            return 0;
+        };
+        if let Some((_, _, shadow_vp, _)) = shadow_binding {
+            shared.set_shadow_caster_view_proj(queue, &shadow_vp);
+        }
 
         let camera_eye_uu = camera_eye_from_vp(vp);
         let selected_indices = select_prioritized_story_actor_indices_with_filter(
@@ -5606,6 +6011,20 @@ impl StoryActorLayer {
             } else {
                 Some(inst.feet_pos_uu[2])
             });
+            if let Some((shadow_view, shadow_sampler, shadow_vp, shadow_params)) = shadow_binding {
+                slot.set_directional_shadow_map(device, shadow_view, shadow_sampler);
+                slot.set_directional_shadow(shadow_vp, shadow_params);
+            } else {
+                slot.set_directional_shadow(Mat4::IDENTITY, [0.0; 4]);
+            }
+            let (status_tint, fresnel_rim) = self
+                .status_visuals
+                .get(&inst.id)
+                .copied()
+                .unwrap_or_else(StatusEffectVisual::neutral)
+                .to_gpu_uniforms();
+            slot.set_status_tint(status_tint);
+            slot.set_fresnel_rim(fresnel_rim);
             let inst_lighting = apply_emissive_tint_to_lighting(lighting, inst.emissive_tint);
             slot.set_story_actor_view(queue, vp, &inst_lighting);
 
@@ -5684,6 +6103,20 @@ impl StoryActorLayer {
                             .is_ok()
                     {
                         prop_slot.set_foot_grounding(None);
+                        if let Some((shadow_view, shadow_sampler, shadow_vp, shadow_params)) =
+                            shadow_binding
+                        {
+                            prop_slot.set_directional_shadow_map(
+                                device,
+                                shadow_view,
+                                shadow_sampler,
+                            );
+                            prop_slot.set_directional_shadow(shadow_vp, shadow_params);
+                        } else {
+                            prop_slot.set_directional_shadow(Mat4::IDENTITY, [0.0; 4]);
+                        }
+                        prop_slot.set_status_tint([0.0; 4]);
+                        prop_slot.set_fresnel_rim([0.0; 4]);
                         prop_slot.set_story_actor_view(queue, vp, &inst_lighting);
                         used_prop_slots.insert(prop_key, prop_slot_idx + 1);
                         self.active_prop_draws
@@ -5697,6 +6130,9 @@ impl StoryActorLayer {
                 .push((inst.archetype, slot_idx, use_blind_pool));
         }
 
+        if let Some(dt) = explicit_dt_sec {
+            self.tick_actor_status_visuals(dt);
+        }
         self.prune_stale_actor_states();
         self.active_draws.len()
     }
@@ -5734,6 +6170,78 @@ impl StoryActorLayer {
                 prop_slot.draw_in(pass);
             }
         }
+    }
+
+    /// Updates the light-space view-projection matrix used by [`Self::draw_shadows`] for all
+    /// pooled story actors and held props sharing this layer's [`SkinnedSharedPipelines`].
+    pub fn set_shadow_caster_view_proj(&self, queue: &wgpu::Queue, light_view_proj: &Mat4) {
+        if let Some(shared) = self.shared_pipelines.as_ref() {
+            shared.set_shadow_caster_view_proj(queue, light_view_proj);
+        }
+    }
+
+    /// Draws every visible, prepared story actor (and its bone-attached 3D held props) into a
+    /// caller-owned `Depth32Float` directional sun shadow render pass using the already-skinned
+    /// `dst` vertex buffers (**UNVERIFIED** real-time skinned shadow casting).
+    pub fn draw_shadows(&self, pass: &mut wgpu::RenderPass<'_>) {
+        for &(archetype, slot_idx, use_blind_pool) in &self.active_draws {
+            let slot = if use_blind_pool && archetype == StoryActorArchetype::Claptrap {
+                self.claptrap_blind_pools.get(slot_idx)
+            } else {
+                self.pools.get(&archetype).and_then(|p| p.get(slot_idx))
+            };
+            if let Some(slot) = slot {
+                slot.draw_shadow(pass);
+            }
+        }
+        for &(archetype, prop_kind, prop_slot_idx) in &self.active_prop_draws {
+            if let Some(prop_slot) = self
+                .prop_pools
+                .get(&(archetype, prop_kind))
+                .and_then(|p| p.get(prop_slot_idx))
+            {
+                prop_slot.draw_shadow(pass);
+            }
+        }
+    }
+
+    /// Convenience helper that writes `light_view_proj`, opens a depth-only `Depth32Float`
+    /// directional shadow render pass on `shadow_depth_view` (`Clear(1.0)` when `clear` is `true`,
+    /// otherwise `Load`), and draws every visible prepared story actor and held prop via
+    /// [`Self::draw_shadows`].
+    pub fn draw_shadows_into(
+        &self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        shadow_depth_view: &wgpu::TextureView,
+        light_view_proj: &Mat4,
+        clear: bool,
+    ) {
+        if self.active_draws.is_empty() && self.active_prop_draws.is_empty() {
+            return;
+        }
+        if !light_view_proj.is_finite() {
+            return;
+        }
+        self.set_shadow_caster_view_proj(queue, light_view_proj);
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("story actors directional shadow pass"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: shadow_depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: if clear {
+                        wgpu::LoadOp::Clear(1.0)
+                    } else {
+                        wgpu::LoadOp::Load
+                    },
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        self.draw_shadows(&mut pass);
     }
 
     /// Returns `true` when at least one story actor is prepared and ready to draw this frame.
@@ -9231,5 +9739,61 @@ mod tests {
             "blinded Claptrap eye must be strictly extinguished/dark cavity, got {blind_eye:?}"
         );
         assert!(errors.lock().unwrap().is_empty(), "unexpected wgpu validation errors");
+    }
+
+    #[test]
+    fn status_effect_visual_presets_sanitize_decay_and_reset() {
+        let neutral = StatusEffectVisual::neutral();
+        assert!(neutral.is_neutral());
+        assert_eq!(neutral.to_gpu_uniforms(), ([0.0; 4], [0.0; 4]));
+
+        // Presets produce distinct elemental RGB hues and clamped finite strengths.
+        let (slag_t, slag_f) = StatusEffectVisual::slag(2.5).to_gpu_uniforms();
+        assert_eq!(slag_t[3], 1.0);
+        assert!(slag_t[2] > slag_t[0] && slag_t[0] > slag_t[1] * 3.0);
+        assert_eq!(slag_f, [0.0; 4]);
+
+        let (burn_t, _) = StatusEffectVisual::burn(0.8).to_gpu_uniforms();
+        assert!((burn_t[3] - 0.8).abs() < 1e-6);
+        assert!(burn_t[0] > burn_t[1] * 2.0 && burn_t[1] > burn_t[2] * 2.0);
+
+        let (shock_t, _) = StatusEffectVisual::shock(0.75).to_gpu_uniforms();
+        assert!(shock_t[2] > shock_t[1] && shock_t[1] > shock_t[0] * 3.0);
+
+        let (corr_t, _) = StatusEffectVisual::corrosive(0.9).to_gpu_uniforms();
+        assert!(corr_t[1] > corr_t[0] * 2.0 && corr_t[1] > corr_t[2] * 5.0);
+
+        let (sh_t, sh_f) = StatusEffectVisual::shield_hit(0.9).to_gpu_uniforms();
+        assert_eq!(sh_t, [0.0; 4]);
+        assert!((sh_f[3] - 0.9).abs() < 1e-6);
+        assert!(sh_f[2] > sh_f[1] && sh_f[1] > sh_f[0] * 4.0);
+
+        // Non-finite or negative values sanitize cleanly to neutral.
+        assert!(StatusEffectVisual::slag(f32::NAN).is_neutral());
+        assert!(StatusEffectVisual::burn(-1.0).is_neutral());
+        assert!(StatusEffectVisual::shield_hit(f32::NEG_INFINITY).is_neutral());
+
+        // Layer setter, decay tick, and reset lifecycle.
+        let mut layer = StoryActorLayer::new();
+        layer.set_actor_status_visual(
+            "enemy_1",
+            StatusEffectVisual::slag(0.6)
+                .with_coat_decay_per_sec(1.0)
+                .with_shield_hit(0.7)
+                .with_shield_decay_per_sec(2.0),
+        );
+        assert_eq!(layer.actor_status_visual("enemy_1").kind, StatusEffectKind::Slag);
+        layer.tick_actor_status_visuals(0.4);
+        let mid = layer.actor_status_visual("enemy_1");
+        assert!((mid.coat_strength - 0.2).abs() < 1e-5);
+        assert_eq!(mid.shield_hit_pulse, 0.0);
+
+        layer.tick_actor_status_visuals(0.5);
+        assert!(layer.actor_status_visual("enemy_1").is_neutral());
+
+        layer.set_actor_status_visual("enemy_2", StatusEffectVisual::corrosive(1.0));
+        assert!(!layer.actor_status_visual("enemy_2").is_neutral());
+        layer.reset_runtime_states();
+        assert!(layer.actor_status_visual("enemy_2").is_neutral());
     }
 }
