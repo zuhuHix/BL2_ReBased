@@ -125,6 +125,84 @@ pub const INTRO_CAMERA_MIN_FEET_CLEARANCE_UU: f64 = 18.0;
 /// [`Arms::advance_dt`] / [`ArmsLayer::encode`] call so huge stalls or pause hitches stay safely
 /// bounded (`<= 0.1 s`) for smooth 240 Hz first-person arms animation.
 pub const MAX_CONTINUOUS_FRAME_DT_SECS: f64 = 0.1;
+/// Minimum directional sun shadow depth bias applied to eye-anchored first-person viewmodels
+/// (`ArmsLayer` and `LoadoutVisuals`) so thin indoor walls/roofs do not self-acne while still
+/// cleanly shadowing Maya's hands and gun indoors (**UNVERIFIED** host calibration).
+pub const VIEWMODEL_EYE_SHADOW_BIAS_MIN: f32 = 0.0015;
+
+/// Computes an eye-anchored directional shadow `(shadow_view_proj, shadow_params)` pair for
+/// first-person viewmodels (`ArmsLayer` and `LoadoutVisuals`) so viewmodel projection-depth
+/// scaling (`ARMS_NEAR`, `FirstPersonMeshFOV`, `PlayerViewOffset`) and vertex normal offsets
+/// never break or shimmer the world CSM/directional shadow lookup (**UNVERIFIED** host
+/// calibration).
+///
+/// Evaluates `sc_eye = shadow_vp * [eye.x, eye.y, eye.z, 1.0]` in world space and builds a
+/// translation-only shadow matrix `[0, 0, 0, sc_eye]` so `globals.shadow_view_proj *
+/// vec4(world_pos + normal_offset, 1.0)` always samples the directional shadow map at `eye`
+/// while preserving the shader's 3x3 PCF comparison filter. Degrades safely to
+/// `(Mat4::IDENTITY, [0.0; 4])` (graceful `1.0` sunlit fallback) whenever `eye`, `shadow_vp`,
+/// or `shadow_params` contains any non-finite value, `shadow_params[3] < 0.5`, or
+/// `shadow_params[0] <= 0.0`.
+pub fn eye_anchored_viewmodel_shadow(
+    shadow_vp: Mat4,
+    shadow_params: [f32; 4],
+    eye: [f32; 3],
+) -> (Mat4, [f32; 4]) {
+    if !eye.iter().all(|c| c.is_finite())
+        || !shadow_params.iter().all(|c| c.is_finite())
+        || !shadow_vp.cols.iter().flatten().all(|c| c.is_finite())
+    {
+        return (Mat4::IDENTITY, [0.0; 4]);
+    }
+    let strength = shadow_params[0].clamp(0.0, 1.0);
+    let active = shadow_params[3] >= 0.5;
+    if !active || strength <= 0.0 {
+        return (Mat4::IDENTITY, [0.0; 4]);
+    }
+    let sc_x = shadow_vp.cols[0][0] * eye[0]
+        + shadow_vp.cols[1][0] * eye[1]
+        + shadow_vp.cols[2][0] * eye[2]
+        + shadow_vp.cols[3][0];
+    let sc_y = shadow_vp.cols[0][1] * eye[0]
+        + shadow_vp.cols[1][1] * eye[1]
+        + shadow_vp.cols[2][1] * eye[2]
+        + shadow_vp.cols[3][1];
+    let sc_z = shadow_vp.cols[0][2] * eye[0]
+        + shadow_vp.cols[1][2] * eye[1]
+        + shadow_vp.cols[2][2] * eye[2]
+        + shadow_vp.cols[3][2];
+    let sc_w = shadow_vp.cols[0][3] * eye[0]
+        + shadow_vp.cols[1][3] * eye[1]
+        + shadow_vp.cols[2][3] * eye[2]
+        + shadow_vp.cols[3][3];
+    if !(sc_x.is_finite() && sc_y.is_finite() && sc_z.is_finite() && sc_w.is_finite())
+        || sc_w.abs() <= 1e-6
+    {
+        return (Mat4::IDENTITY, [0.0; 4]);
+    }
+    let inv_w = if (sc_w - 1.0).abs() > 1e-5 {
+        1.0 / sc_w
+    } else {
+        1.0
+    };
+    let anchored_col = [sc_x * inv_w, sc_y * inv_w, sc_z * inv_w, 1.0];
+    if !anchored_col.iter().all(|c| c.is_finite()) {
+        return (Mat4::IDENTITY, [0.0; 4]);
+    }
+    let anchored_vp = Mat4 {
+        cols: [
+            [0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0],
+            anchored_col,
+        ],
+    };
+    let bias = shadow_params[1]
+        .max(VIEWMODEL_EYE_SHADOW_BIAS_MIN)
+        .clamp(0.0, 0.1);
+    let inv_dim = shadow_params[2].clamp(0.0, 1.0);
+    (anchored_vp, [strength, bias, inv_dim, 1.0])
+}
 
 /// Smoothly limits downward intro camera pitch (`pitch < 0`) toward `-INTRO_CAMERA_MAX_DOWNWARD_PITCH_DEG`
 /// via a C-infinity rational curve (`-limit * d / (d + limit)`), passing upward and zero pitch
@@ -3207,6 +3285,10 @@ pub struct ArmsLayer {
     /// The palette of the last frame, its allocation reused.
     palette: Vec<Mat4>,
     gpu: Option<SkinnedMesh>,
+    /// Eye-anchored directional sun shadow matrix and parameters (`[strength, bias, inv_dim, active]`).
+    directional_shadow: (Mat4, [f32; 4]),
+    /// True once a live directional sun shadow map has been bound on `self.gpu`.
+    directional_shadow_map_bound: bool,
     view: Option<ViewPose>,
     /// The simulation time of the last snapshot, and of the last frame drawn.
     sim_time: Duration,
@@ -3231,6 +3313,8 @@ impl ArmsLayer {
             last_view_proj: None,
             palette: Vec::new(),
             gpu: None,
+            directional_shadow: (Mat4::IDENTITY, [0.0; 4]),
+            directional_shadow_map_bound: false,
             view: None,
             sim_time: Duration::ZERO,
             drawn_at: Duration::ZERO,
@@ -3737,6 +3821,7 @@ impl ArmsLayer {
             &self.arms.mesh,
             &self.arms.normals,
         )?);
+        self.directional_shadow_map_bound = false;
         Ok(())
     }
 
@@ -3759,6 +3844,7 @@ impl ArmsLayer {
                 Some(&self.arms.normals),
                 &self.material_specs,
             )?);
+            self.directional_shadow_map_bound = false;
             return Ok(());
         }
         if self.materials.is_empty() {
@@ -3772,7 +3858,88 @@ impl ArmsLayer {
             Some(&self.arms.normals),
             &self.materials,
         )?);
+        self.directional_shadow_map_bound = false;
         Ok(())
+    }
+
+    /// Whether the GPU [`SkinnedMesh`] backing Maya's first-person arms has been uploaded.
+    pub fn is_attached(&self) -> bool {
+        self.gpu.is_some()
+    }
+
+    /// Uploads merged frame dynamic point/spot lights (static map lamps/fire barrels + transient
+    /// muzzle flash / explosion / Phaselock lights) to the arms' GPU light buffer. Returns the
+    /// active light count packed (`0` when not yet attached). Invalid/non-finite lights are
+    /// sanitized away cleanly without panicking (**UNVERIFIED**).
+    pub fn set_dynamic_lights(
+        &self,
+        queue: &wgpu::Queue,
+        lights: &[crate::lighting::DynamicLight],
+        max_lights: usize,
+    ) -> usize {
+        self.gpu
+            .as_ref()
+            .map_or(0, |gpu| gpu.set_dynamic_lights(queue, lights, max_lights))
+    }
+
+    /// Number of active dynamic point/spot lights currently uploaded to the arms' GPU light buffer.
+    pub fn dynamic_light_count(&self) -> usize {
+        self.gpu.as_ref().map_or(0, SkinnedMesh::dynamic_light_count)
+    }
+
+    /// Binds the scene's directional sun shadow depth map and comparison sampler to the arms'
+    /// globals bind group (zero GPU allocations after the first bind when the view pointer is
+    /// unchanged) and applies any pending eye-anchored directional shadow parameters (**UNVERIFIED**).
+    pub fn set_directional_shadow_map(
+        &mut self,
+        device: &wgpu::Device,
+        view: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
+    ) {
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.set_directional_shadow_map(device, view, sampler);
+            self.directional_shadow_map_bound = true;
+            gpu.set_directional_shadow(self.directional_shadow.0, self.directional_shadow.1);
+        }
+    }
+
+    /// Updates the arms' eye-anchored directional sun shadow lookup from the world frame's
+    /// `(shadow_vp, shadow_params)` at `eye`. Degrades safely to `1.0` sunlit when `eye`/inputs
+    /// are non-finite or when no directional shadow map has been bound via
+    /// [`Self::set_directional_shadow_map`] (**UNVERIFIED**).
+    pub fn set_directional_shadow(
+        &mut self,
+        shadow_vp: Mat4,
+        shadow_params: [f32; 4],
+        eye: [f32; 3],
+    ) {
+        let anchored = eye_anchored_viewmodel_shadow(shadow_vp, shadow_params, eye);
+        self.directional_shadow = anchored;
+        if let Some(gpu) = self.gpu.as_mut() {
+            if self.directional_shadow_map_bound {
+                gpu.set_directional_shadow(anchored.0, anchored.1);
+            } else {
+                gpu.set_directional_shadow(Mat4::IDENTITY, [0.0; 4]);
+            }
+        }
+    }
+
+    /// Clears directional sun shadow occlusion on the arms back to `1.0` sunlit fallback.
+    pub fn clear_directional_shadow(&mut self) {
+        self.directional_shadow = (Mat4::IDENTITY, [0.0; 4]);
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.set_directional_shadow(Mat4::IDENTITY, [0.0; 4]);
+        }
+    }
+
+    /// Active directional shadow parameters `[strength, bias, inv_dim, active]` currently pushed
+    /// to the GPU (`[0.0; 4]` when unbound or cleared).
+    pub fn directional_shadow_params(&self) -> [f32; 4] {
+        if self.directional_shadow_map_bound {
+            self.directional_shadow.1
+        } else {
+            [0.0; 4]
+        }
     }
 
     /// The snapshot's view and clock. A fly-camera view hides nothing: the arms follow whatever view is drawn.

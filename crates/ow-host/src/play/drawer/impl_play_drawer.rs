@@ -1120,18 +1120,98 @@ impl PlayDrawer {
         self
     }
 
-    /// Conditionally re-sorts and uploads frame dynamic lights to the scene, terrain, and BSP GPU
-    /// uniform buffers only when required by [`should_reupload_dynamic_lights`]; returns `true` when
-    /// an upload ran.
+    /// Binds the scene renderer's directional sun shadow depth map and comparison sampler to Maya's
+    /// first-person arms and held weapon viewmodels (zero GPU allocations after first bind when the
+    /// texture view pointer is unchanged; **UNVERIFIED**).
+    fn bind_viewmodel_directional_shadow_maps(&mut self, device: &wgpu::Device) {
+        let Some(renderer) = self.renderer.as_ref() else {
+            return;
+        };
+        let shadow_view = renderer.directional_shadow_view();
+        let shadow_sampler = renderer.directional_shadow_sampler();
+        if let Some(arms) = self.arms.as_mut() {
+            arms.set_directional_shadow_map(device, shadow_view, shadow_sampler);
+        }
+        if let Some(weapons) = self.weapons.as_mut() {
+            weapons.set_directional_shadow_map(device, shadow_view, shadow_sampler);
+        }
+    }
+
+    /// Synchronizes eye-anchored directional sun shadow parameters onto Maya's first-person arms
+    /// and held weapons from `renderer.frame_directional_shadow` so indoor ceilings/walls shadow
+    /// the viewmodel in world space (**UNVERIFIED**).
+    fn sync_viewmodel_directional_shadow_params(&mut self, eye: [f32; 3]) {
+        if self.arms.is_none() && self.weapons.is_none() {
+            return;
+        }
+        if !eye.iter().all(|c| c.is_finite()) {
+            if let Some(arms) = self.arms.as_mut() {
+                arms.clear_directional_shadow();
+            }
+            if let Some(weapons) = self.weapons.as_mut() {
+                weapons.clear_directional_shadow();
+            }
+            return;
+        }
+        let Some(renderer) = self.renderer.as_ref() else {
+            return;
+        };
+        let (Some(view), Some(size)) = (self.view, self.size) else {
+            return;
+        };
+        let active_fov_deg = self
+            .title_card_fov_deg
+            .filter(|f| f.is_finite())
+            .map(|f| f.clamp(MIN_RENDER_FOV_DEG, MAX_FOV_DEG))
+            .unwrap_or_else(|| {
+                self.effective_fov_deg
+                    .filter(|f| f.is_finite())
+                    .map_or(self.fov_deg, |f| {
+                        f64::from(f).clamp(MIN_RENDER_FOV_DEG, MAX_FOV_DEG)
+                    })
+            });
+        let Some(vp) = view_projection_fov_render(&view, size.0, size.1, NEAR, active_fov_deg)
+        else {
+            if let Some(arms) = self.arms.as_mut() {
+                arms.clear_directional_shadow();
+            }
+            if let Some(weapons) = self.weapons.as_mut() {
+                weapons.clear_directional_shadow();
+            }
+            return;
+        };
+        let (shadow_vp, shadow_params) = renderer.frame_directional_shadow(&vp, eye, size);
+        if let Some(arms) = self.arms.as_mut() {
+            arms.set_directional_shadow(shadow_vp, shadow_params, eye);
+        }
+        if let Some(weapons) = self.weapons.as_mut() {
+            weapons.set_directional_shadow(shadow_vp, shadow_params, eye);
+        }
+    }
+
+    /// Conditionally re-sorts and uploads frame dynamic lights to the scene, terrain, BSP, story
+    /// actor, and first-person viewmodel (`arms` and `weapons`) GPU uniform buffers only when
+    /// required by [`should_reupload_dynamic_lights`]; always keeps viewmodel eye-anchored
+    /// directional sun shadow parameters synchronized for the current frame. Returns `true` when
+    /// dynamic lights were uploaded.
     pub(in crate::play) fn sync_frame_dynamic_lights(&mut self, queue: &wgpu::Queue, eye: [f32; 3]) -> bool {
+        self.sync_viewmodel_directional_shadow_params(eye);
         let has_static = !self.dynamic_lights.is_empty();
         let has_transient = !self.transient_lights.is_empty();
         let skinned_needs_seed = self.last_light_upload_count > 0
             && (has_static || has_transient)
-            && self
+            && (self
                 .story_actors
                 .shared_pipelines()
-                .is_some_and(|shared| shared.dynamic_light_count() == 0);
+                .is_some_and(|shared| shared.dynamic_light_count() == 0)
+                || self
+                    .arms
+                    .as_ref()
+                    .is_some_and(|arms| arms.is_attached() && arms.dynamic_light_count() == 0)
+                || self
+                    .weapons
+                    .as_ref()
+                    .is_some_and(LoadoutVisuals::needs_dynamic_light_seed));
         if !skinned_needs_seed
             && !should_reupload_dynamic_lights(
                 has_static,
@@ -1171,6 +1251,12 @@ impl PlayDrawer {
         }
         if let Some(shared_skinned) = self.story_actors.shared_pipelines() {
             let _ = shared_skinned.set_dynamic_lights(queue, &merged, cap);
+        }
+        if let Some(arms) = self.arms.as_ref() {
+            let _ = arms.set_dynamic_lights(queue, &merged, cap);
+        }
+        if let Some(weapons) = self.weapons.as_ref() {
+            let _ = weapons.set_dynamic_lights(queue, &merged, cap);
         }
         self.last_light_upload_eye = Some(eye);
         self.last_light_upload_had_transient = has_transient;
@@ -2268,6 +2354,7 @@ impl PlayDrawer {
         queue: &wgpu::Queue,
         scene_fmt: wgpu::TextureFormat,
     ) {
+        self.bind_viewmodel_directional_shadow_maps(device);
         let mut drained_any = false;
         if let Some(worker) = self.async_weapon_worker.as_mut() {
             let drained = worker.drain_ready(&mut self.prewarmed_weapon_slots);
@@ -2374,6 +2461,7 @@ impl PlayDrawer {
                     arms.set_weapon_family(weapons.active_family());
                 }
             }
+            self.bind_viewmodel_directional_shadow_maps(device);
         }
     }
 
