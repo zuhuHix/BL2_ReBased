@@ -3543,6 +3543,11 @@ impl PlayWorld {
         &self.status_tracker
     }
 
+    /// Mutable view of the live elemental [`TargetStatusTracker`].
+    pub fn status_tracker_mut(&mut self) -> &mut TargetStatusTracker {
+        &mut self.status_tracker
+    }
+
     /// Registers a targetable host enemy/dummy in [`PlayWorld`]'s projectile target registry and returns its
     /// deterministic [`ObjRef`] handle (host stand-in for testing & non-VM combat targets, **UNVERIFIED**).
     pub fn register_projectile_target(
@@ -5988,14 +5993,9 @@ impl PlayWorld {
     // - Full-backpack denied audio throttle `BACKPACK_FULL_DENIED_THROTTLE_SEC = 0.45` s.
     // ---------------------------------------------------------------------------------------------
 
-    /// Stable per-world key for hold-interact state (unique `Rc` allocation per `PlayWorld`).
-    fn hold_interact_key(&self) -> usize {
-        Rc::as_ptr(&self.mission_turn_in) as usize
-    }
-
     /// True when the player can currently interact with ground loot in the 3D world (no modal
     /// menu open, not downed/respawning, not flying).
-    fn can_hold_interact_in_world(&self) -> bool {
+    pub(super) fn can_hold_interact_in_world(&self) -> bool {
         let bridge_modal = self
             .action_bridge
             .as_ref()
@@ -6087,10 +6087,8 @@ impl PlayWorld {
         if !self.can_hold_interact_in_world() {
             return 0.0;
         }
-        let key = self.hold_interact_key();
-        with_hold_interact_state_ref(key, |state| state.tracker.hold_progress())
-            .filter(|v| v.is_finite())
-            .map_or(0.0, |v| v.clamp(0.0, 1.0))
+        let v = self.hold_interact.tracker.hold_progress();
+        if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
     }
 
     /// Returns the dynamic prompt text and normalized `0.0..=1.0` hold progress for the currently
@@ -6113,16 +6111,23 @@ impl PlayWorld {
 
     /// Resets live hold-`[E]` progress cleanly (call on modal pause, focus loss, or map transition).
     pub fn reset_hold_interact(&mut self) {
-        let key = self.hold_interact_key();
-        let owner = Rc::downgrade(&self.mission_turn_in);
-        with_hold_interact_state_mut(key, owner, |state| {
-            state.tracker.reset();
-            state.vacuum.clear();
-        });
+        self.hold_interact.tracker.reset();
+        self.hold_interact.vacuum.clear();
         if let Some(bridge) = self.action_bridge.as_ref() {
             bridge.set_interact_held(false);
             bridge.set_interact_hold_secs(0.0);
         }
+    }
+
+    /// Resets held gameplay state and hold-`[E]` progress cleanly on window focus loss (Wave 8C).
+    pub fn on_focus_lost(&mut self) {
+        self.held = PlayInput::default();
+        self.jump = false;
+        self.fire = false;
+        self.fire_latched = false;
+        self.ads_held = false;
+        self.interact_held = false;
+        self.reset_hold_interact();
     }
 
     /// Mutable access to the world's ground loot state (for tests and live world wiring).
@@ -6183,16 +6188,12 @@ impl PlayWorld {
         self.inventory.set_toast("BACKPACK FULL", true);
         self.set_status_toast(toast_msg);
 
-        let key = self.hold_interact_key();
-        let owner = Rc::downgrade(&self.mission_turn_in);
-        let should_play_audio = with_hold_interact_state_mut(key, owner, |state| {
-            if state.denied_cooldown_sec <= 0.0 {
-                state.denied_cooldown_sec = BACKPACK_FULL_DENIED_THROTTLE_SEC;
-                true
-            } else {
-                false
-            }
-        });
+        let should_play_audio = if self.hold_interact.denied_cooldown_sec <= 0.0 {
+            self.hold_interact.denied_cooldown_sec = BACKPACK_FULL_DENIED_THROTTLE_SEC;
+            true
+        } else {
+            false
+        };
         if should_play_audio {
             self.push_audio_cue(PlayAudioCue::VendorDenied);
         }
@@ -6214,24 +6215,32 @@ impl PlayWorld {
         dt_sec: f32,
         interact_down: bool,
     ) -> crate::interact::HoldInteractExecutionReport {
+        let mut frame_arms_action: Option<ArmsAction> = None;
+        self.step_hold_interact_with_arms(dt_sec, interact_down, &mut frame_arms_action)
+    }
+
+    pub(super) fn step_hold_interact_with_arms(
+        &mut self,
+        dt_sec: f32,
+        interact_down: bool,
+        frame_arms_action: &mut Option<ArmsAction>,
+    ) -> crate::interact::HoldInteractExecutionReport {
         let clean_dt = if dt_sec.is_finite() && dt_sec > 0.0 {
             dt_sec.min(1.0)
         } else {
             0.0
         };
-        let key = self.hold_interact_key();
-        let owner = Rc::downgrade(&self.mission_turn_in);
 
         // Advance denied-audio throttle cooldown regardless of modal state.
-        with_hold_interact_state_mut(key, owner.clone(), |state| {
-            state.denied_cooldown_sec = (state.denied_cooldown_sec - clean_dt).max(0.0);
-        });
+        self.hold_interact.denied_cooldown_sec =
+            (self.hold_interact.denied_cooldown_sec - clean_dt).max(0.0);
 
         if !self.can_hold_interact_in_world() {
-            with_hold_interact_state_mut(key, owner, |state| {
-                state.tracker.reset();
-                state.vacuum.clear();
-            });
+            self.hold_interact.tracker.reset();
+            self.hold_interact.vacuum.clear();
+            if let Some(bridge) = self.action_bridge.as_ref() {
+                bridge.set_interact_hold_secs(0.0);
+            }
             return crate::interact::HoldInteractExecutionReport {
                 hold_progress: 0.0,
                 ..Default::default()
@@ -6240,12 +6249,14 @@ impl PlayWorld {
 
         let aimed = self.classify_aimed_hold_target();
         let backpack_non_empty = !self.inventory.backpack.is_empty();
-        let (outcome, progress) = with_hold_interact_state_mut(key, owner, |state| {
-            let out = state
-                .tracker
-                .update(clean_dt, interact_down, aimed, backpack_non_empty);
-            (out, state.tracker.hold_progress())
-        });
+        let outcome = self
+            .hold_interact
+            .tracker
+            .update(clean_dt, interact_down, aimed, backpack_non_empty);
+        let progress = self.hold_interact.tracker.hold_progress();
+        if let Some(bridge) = self.action_bridge.as_ref() {
+            bridge.set_interact_hold_secs(self.hold_interact.tracker.held_sec());
+        }
 
         let mut report = crate::interact::HoldInteractExecutionReport {
             outcome: if outcome == crate::interact::HoldInteractOutcome::None {
@@ -6267,16 +6278,15 @@ impl PlayWorld {
             ..Default::default()
         };
 
-        let mut frame_arms_action: Option<ArmsAction> = None;
         match outcome {
             crate::interact::HoldInteractOutcome::PickUp { target_id } => {
-                self.execute_tap_pickup(target_id, &mut frame_arms_action, &mut report);
+                self.execute_tap_pickup(target_id, frame_arms_action, &mut report);
             }
             crate::interact::HoldInteractOutcome::EquipDirectly { target_id } => {
-                self.execute_direct_equip(target_id, &mut frame_arms_action, &mut report);
+                self.execute_direct_equip(target_id, frame_arms_action, &mut report);
             }
             crate::interact::HoldInteractOutcome::VacuumConsumables { radius_uu } => {
-                self.execute_consumable_vacuum(radius_uu, &mut frame_arms_action, &mut report);
+                self.execute_consumable_vacuum(radius_uu, frame_arms_action, &mut report);
             }
             _ => {}
         }
@@ -6398,12 +6408,26 @@ impl PlayWorld {
                 {
                     let active_idx = lo.active_index().min(lo.slots.len().saturating_sub(1));
                     let displaced = std::mem::replace(&mut lo.slots[active_idx], new_slot);
-                    if active_idx < self.inventory.equipped_weapon_marks.len() {
-                        self.inventory.equipped_weapon_marks[active_idx] = crate::inventory::ItemMark::None;
-                    }
+                    let displaced_mark = if active_idx < self.inventory.equipped_weapon_marks.len() {
+                        std::mem::replace(
+                            &mut self.inventory.equipped_weapon_marks[active_idx],
+                            crate::inventory::ItemMark::None,
+                        )
+                    } else {
+                        crate::inventory::ItemMark::None
+                    };
                     lo.select_slot(active_idx);
                     match self.inventory.add_weapon_to_backpack(displaced) {
-                        Ok(_) => {
+                        Ok(bp_id) => {
+                            if displaced_mark != crate::inventory::ItemMark::None
+                                && let Some(item) = self
+                                    .inventory
+                                    .backpack
+                                    .iter_mut()
+                                    .find(|b| b.id() == bp_id)
+                            {
+                                item.set_mark(displaced_mark);
+                            }
                             report.swapped_to_backpack = true;
                             self.inventory.set_toast(format!("EQUIPPED: {title}"), false);
                             self.set_status_toast(format!("EQUIPPED: {title}"));
@@ -6508,61 +6532,63 @@ impl PlayWorld {
             eridium_cap: crate::loot::MAX_PLAYER_ERIDIUM,
         };
 
-        let key = self.hold_interact_key();
-        let owner = Rc::downgrade(&self.mission_turn_in);
-        let selected_ids: Vec<u64> = with_hold_interact_state_mut(key, owner, |state| {
-            state.vacuum_items_scratch.clear();
-            for p in self.loot.pickups() {
-                let kind = match &p.kind {
-                    LootPickupKind::Cash { amount } => {
-                        if matches!(
-                            p.flavor,
-                            Some(
-                                StaticPickupFlavor::EridiumBar
-                                    | StaticPickupFlavor::EridiumContainer
-                            )
-                        ) {
-                            crate::interact::VacuumLootKind::Eridium { amount: *amount }
-                        } else {
-                            crate::interact::VacuumLootKind::Cash { amount: *amount }
-                        }
-                    }
-                    LootPickupKind::Eridium { amount } => {
+        self.hold_interact.vacuum_items_scratch.clear();
+        for p in self.loot.pickups() {
+            let kind = match &p.kind {
+                LootPickupKind::Cash { amount } => {
+                    if matches!(
+                        p.flavor,
+                        Some(
+                            StaticPickupFlavor::EridiumBar
+                                | StaticPickupFlavor::EridiumContainer
+                        )
+                    ) {
                         crate::interact::VacuumLootKind::Eridium { amount: *amount }
+                    } else {
+                        crate::interact::VacuumLootKind::Cash { amount: *amount }
                     }
-                    LootPickupKind::Ammo { family, amount } => {
-                        if p.flavor == Some(StaticPickupFlavor::GrenadePickup) {
-                            crate::interact::VacuumLootKind::Grenade {
-                                amount: u32::try_from((*amount).max(1)).unwrap_or(1),
-                            }
-                        } else {
-                            crate::interact::VacuumLootKind::Ammo {
-                                family: *family,
-                                amount: *amount,
-                            }
-                        }
-                    }
-                    LootPickupKind::Grenade { amount } => {
+                }
+                LootPickupKind::Eridium { amount } => {
+                    crate::interact::VacuumLootKind::Eridium { amount: *amount }
+                }
+                LootPickupKind::Ammo { family, amount } => {
+                    if p.flavor == Some(StaticPickupFlavor::GrenadePickup) {
                         crate::interact::VacuumLootKind::Grenade {
-                            amount: (*amount).max(1),
+                            amount: u32::try_from((*amount).max(1)).unwrap_or(1),
+                        }
+                    } else {
+                        crate::interact::VacuumLootKind::Ammo {
+                            family: *family,
+                            amount: *amount,
                         }
                     }
-                    LootPickupKind::Health { amount } => {
-                        crate::interact::VacuumLootKind::Health { amount: *amount }
+                }
+                LootPickupKind::Grenade { amount } => {
+                    crate::interact::VacuumLootKind::Grenade {
+                        amount: (*amount).max(1),
                     }
-                    LootPickupKind::Weapon { .. } => crate::interact::VacuumLootKind::Weapon,
-                    LootPickupKind::Gear { .. } => crate::interact::VacuumLootKind::Gear,
-                };
-                state.vacuum_items_scratch.push(
-                    crate::interact::VacuumLootItem::new(p.id, p.position, kind)
-                        .with_collectible(!p.non_interactive),
-                );
-            }
-            state
-                .vacuum
-                .collect(player_pos, radius_uu, &pools, &state.vacuum_items_scratch)
-                .to_vec()
-        });
+                }
+                LootPickupKind::Health { amount } => {
+                    crate::interact::VacuumLootKind::Health { amount: *amount }
+                }
+                LootPickupKind::Weapon { .. } => crate::interact::VacuumLootKind::Weapon,
+                LootPickupKind::Gear { .. } => crate::interact::VacuumLootKind::Gear,
+            };
+            self.hold_interact.vacuum_items_scratch.push(
+                crate::interact::VacuumLootItem::new(p.id, p.position, kind)
+                    .with_collectible(!p.non_interactive),
+            );
+        }
+        let selected_ids: Vec<u64> = self
+            .hold_interact
+            .vacuum
+            .collect(
+                player_pos,
+                radius_uu,
+                &pools,
+                &self.hold_interact.vacuum_items_scratch,
+            )
+            .to_vec();
 
         let mut emitted_cues: Vec<PlayAudioCue> = Vec::new();
         for id in selected_ids {
@@ -6577,80 +6603,289 @@ impl PlayWorld {
             }
         }
     }
-}
 
-/// Bounded hold-`[E]` consumable area-vacuum radius in `PlayWorld` (within ~260..=320 uu;
-/// **UNVERIFIED** host tuning).
-const PLAY_HOLD_VACUUM_RADIUS_UU: f32 = 300.0;
+    /// Evaluates active per-actor elemental status coatings (Slag / Burn / Shock / Corrosive) and
+    /// Fresnel shield-hit shell pulses from `status_tracker`, `world_encounters`, `sanctuary_range`,
+    /// and recent `shield_hits` so [`StoryActorLayer`] renders live combat coatings in `--play`
+    /// (Wave 8C; **UNVERIFIED** host visual strength/priority tuning).
+    pub fn collect_actor_status_visuals_with_shield_hits(
+        &self,
+        story_actors: &[StoryActorDrawInstance],
+        shield_hits: &[([f32; 3], [f32; 3], DamageElement)],
+    ) -> Vec<ActorStatusVisualEntry> {
+        use crate::story_actors::{StatusEffectKind, StatusEffectVisual};
 
-/// Minimum interval (seconds) between repeated `PlayAudioCue::VendorDenied` cues when mashing or
-/// holding `[E]` on ground loot with a full backpack (**UNVERIFIED** host tuning).
-const BACKPACK_FULL_DENIED_THROTTLE_SEC: f32 = 0.45;
+        /// Default body glaze strength while an elemental DoT or Slag debuff is active (**UNVERIFIED**).
+        const ACTIVE_COAT_STRENGTH: f32 = 0.80;
+        /// Duration (seconds) of the smooth shield-hit Fresnel flash after a shielded enemy hit (**UNVERIFIED**).
+        const SHIELD_HIT_FLASH_WINDOW_SEC: f32 = 0.35;
+        /// Maximum 3D proximity (uu) matching a world `shield_hit` VFX point to a visible actor (**UNVERIFIED**).
+        const SHIELD_HIT_MATCH_RADIUS_SQ_UU: f64 = 220.0 * 220.0;
 
-struct PlayHoldInteractState {
-    tracker: crate::interact::HoldInteractTracker,
-    vacuum: crate::interact::VacuumLootCandidates,
-    vacuum_items_scratch: Vec<crate::interact::VacuumLootItem>,
-    denied_cooldown_sec: f32,
-}
-
-impl Default for PlayHoldInteractState {
-    fn default() -> Self {
-        let cfg = crate::interact::HoldInteractConfig {
-            vacuum_radius_uu: PLAY_HOLD_VACUUM_RADIUS_UU,
-            ..crate::interact::HoldInteractConfig::default()
-        };
-        Self {
-            tracker: crate::interact::HoldInteractTracker::with_config(cfg),
-            vacuum: crate::interact::VacuumLootCandidates::with_capacity(32),
-            vacuum_items_scratch: Vec::with_capacity(32),
-            denied_cooldown_sec: 0.0,
+        fn kind_priority(kind: StatusEffectKind) -> u8 {
+            match kind {
+                StatusEffectKind::Neutral => 0,
+                StatusEffectKind::Burn => 1,
+                StatusEffectKind::Corrosive => 2,
+                StatusEffectKind::Shock => 3,
+                StatusEffectKind::Slag => 4,
+            }
         }
+
+        fn merge_coat(
+            best: &mut (StatusEffectKind, f32),
+            kind: StatusEffectKind,
+            remaining_sec: f32,
+        ) {
+            if kind == StatusEffectKind::Neutral || !(remaining_sec.is_finite() && remaining_sec > 0.0) {
+                return;
+            }
+            let taper = (remaining_sec / 0.5).clamp(0.25, 1.0);
+            let strength = (ACTIVE_COAT_STRENGTH * taper).clamp(0.0, 1.0);
+            let p_new = kind_priority(kind);
+            let p_old = kind_priority(best.0);
+            if p_new > p_old || (p_new == p_old && strength > best.1) {
+                *best = (kind, strength);
+            }
+        }
+
+        fn status_from_damage_element(elem: DamageElement) -> StatusEffectKind {
+            match elem {
+                DamageElement::Slag => StatusEffectKind::Slag,
+                DamageElement::Fire => StatusEffectKind::Burn,
+                DamageElement::Shock => StatusEffectKind::Shock,
+                DamageElement::Corrosive => StatusEffectKind::Corrosive,
+                DamageElement::Normal | DamageElement::Explosive => StatusEffectKind::Neutral,
+            }
+        }
+
+        fn status_from_ai_dot(kind: crate::ai::ElementalDotKind) -> StatusEffectKind {
+            match kind {
+                crate::ai::ElementalDotKind::Slag => StatusEffectKind::Slag,
+                crate::ai::ElementalDotKind::Fire => StatusEffectKind::Burn,
+                crate::ai::ElementalDotKind::Shock => StatusEffectKind::Shock,
+                crate::ai::ElementalDotKind::Corrosive => StatusEffectKind::Corrosive,
+            }
+        }
+
+        fn build_visual(kind: StatusEffectKind, strength: f32, shield_pulse: f32) -> StatusEffectVisual {
+            let mut visual = match kind {
+                StatusEffectKind::Slag => StatusEffectVisual::slag(strength),
+                StatusEffectKind::Burn => StatusEffectVisual::burn(strength),
+                StatusEffectKind::Shock => StatusEffectVisual::shock(strength),
+                StatusEffectKind::Corrosive => StatusEffectVisual::corrosive(strength),
+                StatusEffectKind::Neutral => StatusEffectVisual::neutral(),
+            };
+            if shield_pulse.is_finite() && shield_pulse > 0.0 {
+                visual = visual.with_shield_hit(shield_pulse);
+            }
+            visual.sanitized()
+        }
+
+        let mut by_actor: DetMap<String, (StatusEffectKind, f32, f32)> = DetMap::new();
+
+        // 1. Live `WorldEncounterDirector` enemies (world_encounters active_dots + status_tracker + shield pulse).
+        if let Some(director) = self.world_encounters.as_ref() {
+            for (&entity_id, enemy) in director.enemies() {
+                if !enemy.is_alive() {
+                    continue;
+                }
+                let actor_id = enemy
+                    .scripted_id
+                    .clone()
+                    .unwrap_or_else(|| world_enemy_target_name(entity_id));
+                let mut best = (StatusEffectKind::Neutral, 0.0f32);
+                for dot in &enemy.active_dots {
+                    merge_coat(&mut best, status_from_ai_dot(dot.kind), dot.remaining_sec);
+                }
+                if enemy.flynt_state.is_some_and(|fs| {
+                    fs.phase == crate::ai::FlyntPhase::FlameCloakActive
+                        && fs.cloak_remaining_sec > 0.0
+                }) {
+                    merge_coat(&mut best, StatusEffectKind::Burn, 1.0);
+                }
+                let canonical_name = world_enemy_target_name(entity_id);
+                for lookup in [canonical_name.as_str(), actor_id.as_str()] {
+                    if let Some(obj) = self.target_registry.find_by_name(lookup) {
+                        for eff in self.status_tracker.active_effects(obj) {
+                            merge_coat(
+                                &mut best,
+                                status_from_damage_element(eff.element),
+                                eff.remaining_s as f32,
+                            );
+                        }
+                    }
+                }
+                let mut shield_pulse = 0.0f32;
+                if enemy.max_shield > 0.0
+                    && enemy.shield < enemy.max_shield
+                    && enemy.shield_recharge_delay_sec.is_finite()
+                {
+                    let age = crate::ai::ENEMY_SHIELD_RECHARGE_DELAY_SEC
+                        - enemy.shield_recharge_delay_sec;
+                    if age >= 0.0 && age < SHIELD_HIT_FLASH_WINDOW_SEC {
+                        shield_pulse =
+                            ((1.0 - age / SHIELD_HIT_FLASH_WINDOW_SEC).clamp(0.0, 1.0)) * 0.95;
+                    }
+                }
+                if best.0 != StatusEffectKind::Neutral || shield_pulse > 0.0 {
+                    by_actor.insert(actor_id, (best.0, best.1, shield_pulse));
+                }
+            }
+        }
+
+        // 2. Sanctuary range combatants (`sanctuary_range` flags + `status_tracker`).
+        for c in self.sanctuary_range.combatants() {
+            if !c.alive {
+                continue;
+            }
+            let mut best = (StatusEffectKind::Neutral, 0.0f32);
+            if c.slag_remaining_sec > 0.0 {
+                merge_coat(&mut best, StatusEffectKind::Slag, c.slag_remaining_sec as f32);
+            }
+            if c.electrocute_dot.is_active() {
+                merge_coat(
+                    &mut best,
+                    StatusEffectKind::Shock,
+                    c.electrocute_dot.remaining_sec as f32,
+                );
+            }
+            if c.corrode_dot.is_active() {
+                merge_coat(
+                    &mut best,
+                    StatusEffectKind::Corrosive,
+                    c.corrode_dot.remaining_sec as f32,
+                );
+            }
+            if c.burn_dot.is_active() {
+                merge_coat(
+                    &mut best,
+                    StatusEffectKind::Burn,
+                    c.burn_dot.remaining_sec as f32,
+                );
+            }
+            if let Some(obj) = self.target_registry.find_by_name(&c.id) {
+                for eff in self.status_tracker.active_effects(obj) {
+                    merge_coat(
+                        &mut best,
+                        status_from_damage_element(eff.element),
+                        eff.remaining_s as f32,
+                    );
+                }
+            }
+            if best.0 != StatusEffectKind::Neutral {
+                let entry = by_actor
+                    .entry(c.id.clone())
+                    .or_insert((StatusEffectKind::Neutral, 0.0, 0.0));
+                let mut cur = (entry.0, entry.1);
+                merge_coat(&mut cur, best.0, 1.0);
+                entry.0 = cur.0;
+                entry.1 = cur.1.max(best.1);
+            }
+        }
+
+        // 3. Any remaining target in `target_registry` carrying active `status_tracker` effects
+        //    (covers synthetic host targets and early-campaign actors registered in `target_registry`).
+        for target in &self.target_registry.targets {
+            if !target.alive {
+                continue;
+            }
+            let effects = self.status_tracker.active_effects(target.obj);
+            if effects.is_empty() {
+                continue;
+            }
+            let mut best = (StatusEffectKind::Neutral, 0.0f32);
+            for eff in effects {
+                merge_coat(
+                    &mut best,
+                    status_from_damage_element(eff.element),
+                    eff.remaining_s as f32,
+                );
+            }
+            if best.0 != StatusEffectKind::Neutral {
+                let entry = by_actor
+                    .entry(target.name.clone())
+                    .or_insert((StatusEffectKind::Neutral, 0.0, 0.0));
+                let mut cur = (entry.0, entry.1);
+                merge_coat(&mut cur, best.0, 1.0);
+                entry.0 = cur.0;
+                entry.1 = cur.1.max(best.1);
+            }
+        }
+
+        // 4. Recent 3D `shield_hits` matched to the closest visible non-dead `StoryActorDrawInstance`.
+        for &(hit_pos, _, _) in shield_hits {
+            if !hit_pos.iter().all(|c| c.is_finite()) {
+                continue;
+            }
+            let mut nearest: Option<(&str, f64)> = None;
+            for actor in story_actors {
+                if !actor.visible
+                    || actor.anim_role == ow_assets::story_cast::StoryAnimRole::Death
+                    || !actor.feet_pos_uu.iter().all(|c| c.is_finite())
+                {
+                    continue;
+                }
+                let cx = f64::from(actor.feet_pos_uu[0]);
+                let cy = f64::from(actor.feet_pos_uu[1]);
+                let cz = f64::from(actor.feet_pos_uu[2]) + 60.0;
+                let dx = f64::from(hit_pos[0]) - cx;
+                let dy = f64::from(hit_pos[1]) - cy;
+                let dz = f64::from(hit_pos[2]) - cz;
+                let d2 = dx * dx + dy * dy + dz * dz;
+                if d2.is_finite()
+                    && d2 <= SHIELD_HIT_MATCH_RADIUS_SQ_UU
+                    && nearest.is_none_or(|(_, best_d2)| d2 < best_d2)
+                {
+                    nearest = Some((actor.id.as_str(), d2));
+                }
+            }
+            if let Some((actor_id, _)) = nearest {
+                let entry = by_actor
+                    .entry(actor_id.to_string())
+                    .or_insert((StatusEffectKind::Neutral, 0.0, 0.0));
+                entry.2 = entry.2.max(0.95);
+            }
+        }
+
+        by_actor
+            .into_iter()
+            .filter_map(|(actor_id, (kind, strength, shield_pulse))| {
+                let visual = build_visual(kind, strength, shield_pulse);
+                (!visual.is_neutral()).then_some(ActorStatusVisualEntry { actor_id, visual })
+            })
+            .collect()
     }
-}
 
-struct PlayHoldInteractEntry {
-    key: usize,
-    owner: std::rc::Weak<RefCell<crate::missions_movie::MissionTurnInState>>,
-    state: PlayHoldInteractState,
-}
+    /// Convenience snapshot query returning active per-actor elemental status coatings and recent
+    /// shield-hit pulses without requiring explicit `story_actors` / `shield_hits` slices (Wave 8C).
+    pub fn active_actor_status_visuals(&self) -> Vec<ActorStatusVisualEntry> {
+        self.collect_actor_status_visuals_with_shield_hits(&[], &[])
+    }
 
-thread_local! {
-    static PLAY_HOLD_INTERACT_STATES: RefCell<Vec<PlayHoldInteractEntry>> =
-        const { RefCell::new(Vec::new()) };
-}
-
-fn with_hold_interact_state_ref<R>(
-    key: usize,
-    f: impl FnOnce(&PlayHoldInteractState) -> R,
-) -> Option<R> {
-    PLAY_HOLD_INTERACT_STATES.with(|cell| {
-        let states = cell.borrow();
-        states
-            .iter()
-            .find(|e| e.key == key && e.owner.strong_count() > 0)
-            .map(|e| f(&e.state))
-    })
-}
-
-fn with_hold_interact_state_mut<R>(
-    key: usize,
-    owner: std::rc::Weak<RefCell<crate::missions_movie::MissionTurnInState>>,
-    f: impl FnOnce(&mut PlayHoldInteractState) -> R,
-) -> R {
-    PLAY_HOLD_INTERACT_STATES.with(|cell| {
-        let mut states = cell.borrow_mut();
-        states.retain(|e| e.owner.strong_count() > 0);
-        if let Some(pos) = states.iter().position(|e| e.key == key) {
-            f(&mut states[pos].state)
-        } else {
-            states.push(PlayHoldInteractEntry {
-                key,
-                owner,
-                state: PlayHoldInteractState::default(),
-            });
-            let last_idx = states.len().saturating_sub(1);
-            f(&mut states[last_idx].state)
+    /// Classifies the supporting floor/terrain [`crate::audio::FootstepSurface`] beneath every
+    /// visible, non-dead, non-dummy `StoryActorDrawInstance` using [`Self::classify_surface_at`]
+    /// (Wave 8C; **UNVERIFIED**).
+    pub fn classify_story_actor_surfaces(
+        &self,
+        actors: &[StoryActorDrawInstance],
+    ) -> DetMap<String, crate::audio::FootstepSurface> {
+        let mut out = DetMap::new();
+        for actor in actors {
+            if !actor.visible
+                || actor.anim_role == ow_assets::story_cast::StoryAnimRole::Death
+                || actor.archetype == ow_assets::story_cast::StoryActorArchetype::TargetDummy
+                || !actor.feet_pos_uu.iter().all(|c| c.is_finite())
+            {
+                continue;
+            }
+            let pos = [
+                f64::from(actor.feet_pos_uu[0]),
+                f64::from(actor.feet_pos_uu[1]),
+                f64::from(actor.feet_pos_uu[2]),
+            ];
+            out.insert(actor.id.clone(), self.classify_surface_at(pos));
         }
-    })
+        out
+    }
 }

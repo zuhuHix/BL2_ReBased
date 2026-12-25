@@ -341,6 +341,7 @@ impl PlayWorld {
                 mc.mover = mover;
                 mc
             },
+            hold_interact: PlayHoldInteractState::default(),
         }
     }
 

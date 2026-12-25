@@ -208,6 +208,7 @@ impl Simulation for PlayWorld {
                 self.grenade_throw_latched = false;
                 self.melee_latched = false;
                 self.interact_held = false;
+                self.reset_hold_interact();
                 if let Some(class) = actions.select_class {
                     self.select_vault_hunter(class);
                 }
@@ -382,6 +383,7 @@ impl Simulation for PlayWorld {
                 self.grenade_throw_latched = false;
                 self.melee_latched = false;
                 self.interact_held = false;
+                self.reset_hold_interact();
                 if self.pause_options_open {
                     if let Some(hover_idx) =
                         self.action_bridge.as_ref().and_then(ActionBridge::take_front_end_hover)
@@ -536,6 +538,7 @@ impl Simulation for PlayWorld {
                 self.turn = (0, 0);
                 self.ads_held = false;
                 self.interact_held = false;
+                self.reset_hold_interact();
                 actions.reload = false;
                 actions.slot_select = None;
                 slot_cycle = 0;
@@ -595,6 +598,7 @@ impl Simulation for PlayWorld {
                 self.turn = (0, 0);
                 self.ads_held = false;
                 self.interact_held = false;
+                self.reset_hold_interact();
                 actions.reload = false;
                 actions.phaselock = false;
                 actions.slot_select = None;
@@ -1218,6 +1222,7 @@ impl Simulation for PlayWorld {
                         &req.target_map_name,
                     );
                     self.pending_map_transition = Some(req.clone());
+                    self.reset_hold_interact();
                     if let Some(bridge) = self.action_bridge.as_ref() {
                         queue_bridge_map_audio_switch(bridge, req.target_map_name.clone());
                         bridge.set_session_save(carryover);
@@ -1506,7 +1511,11 @@ impl Simulation for PlayWorld {
             self.hud_damage_number_feed.tick(DEFAULT_STEP_SECONDS);
             self.update_active_new_u_checkpoint();
             self.last_weather_exposure = self.compute_weather_exposure();
-            self.last_footstep_surface = self.compute_footstep_surface();
+            self.last_footstep_surface = if self.mover.ground_source().is_some() {
+                self.compute_footstep_surface()
+            } else {
+                self.classify_surface_at(self.mover.location)
+            };
             self.sim_time_sec += DEFAULT_STEP_SECONDS;
             self.accumulator -= dt;
             taken += 1;
@@ -2377,7 +2386,10 @@ impl Simulation for PlayWorld {
                 if give_up_ev.bled_out {
                     self.status_toast = None;
                 }
-            } else {
+            } else if matches!(
+                self.host_down.phase(),
+                DownPhase::BleedingOut | DownPhase::Respawning
+            ) {
                 self.interact_held = false;
             }
             if self.host_down.respawn_stage() != RespawnStage::PostArrivalCostNotice {
@@ -2413,7 +2425,11 @@ impl Simulation for PlayWorld {
             if down_ev.bled_out {
                 self.status_toast = None;
             }
-            if self.host_down.phase() != DownPhase::Downed {
+            if matches!(
+                self.host_down.phase(),
+                DownPhase::BleedingOut | DownPhase::Respawning
+            ) || down_ev.bled_out
+            {
                 self.interact_held = false;
             }
             if let Some(handoff) = down_ev.respawn_handoff {
@@ -2515,7 +2531,16 @@ impl Simulation for PlayWorld {
             let host_down_blocking_interact = self.host_down.phase() != DownPhase::Alive
                 || self.down_constraints.phase != DownPhase::Alive
                 || self.is_in_respawn_cinematic();
+            if modal_open {
+                self.reset_hold_interact();
+            } else if host_down_blocking_interact || self.fly.is_some() {
+                // Keep `self.interact_held` intact for FFYL Give Up while clearing loot hold state.
+                self.hold_interact.tracker.reset();
+                self.hold_interact.vacuum.clear();
+            }
+            let tick_door_cues_start = frame_door_audio_cues.len();
             let mut interact_consumed = modal_open || gameplay_interact_used || host_down_blocking_interact;
+            let mut hold_interact_stepped_this_tick = false;
             if self.fly.is_none() && !modal_open && !host_down_blocking_interact {
                 // Firing range trigger zone: GoToRange -> KillTargetWithFire + spawn range targets (lane SL3).
                 let entered_range = self
@@ -2611,6 +2636,53 @@ impl Simulation for PlayWorld {
                         } else if use_target_ready && bridge.consume_buffered_use() {
                             actions.interact = true;
                         }
+                    }
+
+                    let is_aimed_ground_pickup = matches!(loot_aim, Some(LootAimTarget::Pickup(_)));
+                    let is_cabinet_pistol_aimed = is_aimed_ground_pickup
+                        && self.loot.peek_aimed_pickup().is_some_and(|p| {
+                            Some(p.id) == self.cabinet_perched_pistol_id
+                        });
+                    let higher_priority_vehicle = self.vehicles.is_driving()
+                        || (self.vehicles.supports_vehicles
+                            && (self
+                                .vehicles
+                                .nearest_enterable_vehicle(
+                                    self.mover.location,
+                                    DEFAULT_VEHICLE_ENTER_RADIUS_UU,
+                                )
+                                .is_some()
+                                || self
+                                    .vehicles
+                                    .nearest_station_in_range(self.mover.location)
+                                    .is_some()));
+
+                    // Live Hold-[E] Direct-Equip & Tap-[E] Pickup for aimed ground loot (Wave 8C):
+                    // When the player physically holds/releases `[E]` (`interact_held` or active
+                    // `HoldInteractTracker`), route aimed ground loot through `step_hold_interact_with_arms`
+                    // so quick tap picks up on release, hold >= 0.28s direct-equips/vacuums, and
+                    // Priority #3 never double-picks up. Pure one-shot scripted `PlayActions { interact: true }`
+                    // (without `interact_held`) still uses Priority #3 directly for script compatibility.
+                    if !interact_consumed
+                        && !higher_priority_vehicle
+                        && is_aimed_ground_pickup
+                        && !is_cabinet_pistol_aimed
+                        && (self.interact_held || self.hold_interact.tracker.is_down())
+                    {
+                        let hold_rep = self.step_hold_interact_with_arms(
+                            DEFAULT_STEP_SECONDS,
+                            self.interact_held,
+                            &mut frame_arms_action,
+                        );
+                        hold_interact_stepped_this_tick = true;
+                        if hold_rep.picked_up_id.is_some()
+                            || hold_rep.direct_equipped_id.is_some()
+                            || !hold_rep.vacuumed_ids.is_empty()
+                        {
+                            let mut stats = self.stats.borrow_mut();
+                            stats.interact_uses = stats.interact_uses.saturating_add(1);
+                        }
+                        interact_consumed = true;
                     }
 
                     if actions.interact && !interact_consumed {
@@ -2999,6 +3071,7 @@ impl Simulation for PlayWorld {
                         if let Some((cid, _, _)) = wd2_container_aim
                             && self.open_loot_container_by_id(cid, &mut frame_world_audio_cues)
                         {
+                            interact_consumed = true;
                         } else if self.loot_containers.is_empty()
                             && matches!(loot_aim, Some(LootAimTarget::Container(_)))
                             && let Some(opened) = self.loot.open_aimed_container()
@@ -3019,9 +3092,36 @@ impl Simulation for PlayWorld {
                                     opened.spawned_pickup_ids.len()
                                 );
                             }
+                            interact_consumed = true;
+                        }
+                    }
+
+                    // If `[E]` is held or releasing on open ground (e.g. area vacuum without aiming
+                    // directly at a pickup, or releasing after aiming away), advance hold-interact
+                    // once without colliding with higher-priority world targets.
+                    if !hold_interact_stepped_this_tick
+                        && !interact_consumed
+                        && (self.interact_held || self.hold_interact.tracker.is_down())
+                    {
+                        let hold_rep = self.step_hold_interact_with_arms(
+                            DEFAULT_STEP_SECONDS,
+                            self.interact_held,
+                            &mut frame_arms_action,
+                        );
+                        hold_interact_stepped_this_tick = true;
+                        if hold_rep.picked_up_id.is_some()
+                            || hold_rep.direct_equipped_id.is_some()
+                            || !hold_rep.vacuumed_ids.is_empty()
+                        {
+                            let mut stats = self.stats.borrow_mut();
+                            stats.interact_uses = stats.interact_uses.saturating_add(1);
                         }
                     }
                 }
+            }
+            if !hold_interact_stepped_this_tick {
+                self.hold_interact.denied_cooldown_sec =
+                    (self.hold_interact.denied_cooldown_sec - DEFAULT_STEP_SECONDS).max(0.0);
             }
 
             if !self.loot.is_empty() {
@@ -3133,6 +3233,50 @@ impl Simulation for PlayWorld {
                     && let Some(lc) = self.level_collision.as_ref()
                 {
                     self.world = lc.with_applied_source_transforms();
+                }
+                // Drain Wave 8A edge-triggered door / elevator / locked-rattle audio events and map
+                // them into `PlayAudioCue`, suppressing duplicates already emitted by legacy
+                // `frame_door_audio_cues` on this tick (Wave 8C; **UNVERIFIED**).
+                let mut legacy_open_cues = frame_door_audio_cues[tick_door_cues_start..]
+                    .iter()
+                    .filter(|c| **c == DoorAudioCue::Open)
+                    .count();
+                let mut legacy_close_cues = frame_door_audio_cues[tick_door_cues_start..]
+                    .iter()
+                    .filter(|c| **c == DoorAudioCue::Close)
+                    .count();
+                for (_door_key, edge_ev) in self.doors.drain_edge_audio_events() {
+                    match edge_ev {
+                        crate::doors::DoorEdgeAudioEvent::DoorOpen => {
+                            if legacy_open_cues > 0 {
+                                legacy_open_cues -= 1;
+                            } else {
+                                self.push_audio_cue(PlayAudioCue::DoorOpen);
+                            }
+                        }
+                        crate::doors::DoorEdgeAudioEvent::DoorClose => {
+                            if legacy_close_cues > 0 {
+                                legacy_close_cues -= 1;
+                            } else {
+                                self.push_audio_cue(PlayAudioCue::DoorClose);
+                            }
+                        }
+                        crate::doors::DoorEdgeAudioEvent::LockedRattle => {
+                            self.push_audio_cue(PlayAudioCue::VendorDenied);
+                        }
+                        crate::doors::DoorEdgeAudioEvent::ElevatorStart => {
+                            if legacy_open_cues > 0 {
+                                legacy_open_cues -= 1;
+                            } else if legacy_close_cues > 0 {
+                                legacy_close_cues -= 1;
+                            } else {
+                                self.push_audio_cue(PlayAudioCue::DoorOpen);
+                            }
+                        }
+                        crate::doors::DoorEdgeAudioEvent::ElevatorArrive => {
+                            self.push_audio_cue(PlayAudioCue::DoorClose);
+                        }
+                    }
                 }
             }
             if let (Some(segment), Some(cursor)) = (segment, &self.script)
@@ -3527,6 +3671,7 @@ impl Simulation for PlayWorld {
             self.turn = (0, 0);
             self.ads_held = false;
             self.interact_held = false;
+            self.reset_hold_interact();
             self.grenade_throw_latched = false;
             self.melee_latched = false;
             if !self.pause_menu.open {
@@ -3598,6 +3743,13 @@ impl Simulation for PlayWorld {
                 switch_map_audio: None,
             };
             publish_wave2_bridge_state(bridge, wave2_state);
+            let actor_status_visuals = self.collect_actor_status_visuals_with_shield_hits(
+                &story_actors,
+                &frame_projectile_visuals.shield_hits,
+            );
+            publish_actor_status_visuals(bridge, actor_status_visuals);
+            let actor_surfaces = self.classify_story_actor_surfaces(&story_actors);
+            publish_actor_footstep_surfaces(bridge, actor_surfaces);
         }
         if self.pause_menu.open {
             let map_name_display = Self::pause_map_display_name(&self.map_label);
@@ -3723,7 +3875,9 @@ impl Simulation for PlayWorld {
                 let eye = [f64::from(view.eye[0]), f64::from(view.eye[1]), f64::from(view.eye[2])];
                 let loot_aim = world_loot_aim;
                 if let Some((LootAimTarget::Pickup(_), prompt)) = &loot_aim {
-                    Some(prompt.clone())
+                    self.aimed_ground_loot_prompt_and_progress()
+                        .0
+                        .or_else(|| Some(prompt.clone()))
                 } else if let Some(prompt) = self
                     .sanctuary_mission
                     .as_ref()
@@ -4288,6 +4442,13 @@ impl Simulation for PlayWorld {
             || self.kismet_live_telemetry.matinee_ak_events_dispatched > 0;
         let pause_options_open = self.is_pause_options_open();
         let pause_options_menu = pause_options_open.then(|| self.pause_options_menu.clone());
+        if taken == 0 {
+            self.last_footstep_surface = if self.mover.ground_source().is_some() {
+                self.compute_footstep_surface()
+            } else {
+                self.classify_surface_at(self.mover.location)
+            };
+        }
         Ok(Snapshot {
             step: self.stats.borrow().steps,
             sim_time: self.sim_time,
