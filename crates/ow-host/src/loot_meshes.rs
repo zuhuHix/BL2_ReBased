@@ -3797,7 +3797,16 @@ impl LootContainerMeshLayer {
                 self.shared = Some(Arc::clone(&s));
                 s
             }
-            (_, false) => Arc::clone(self.shared.as_ref().expect("shared checked above")),
+            (_, false) => {
+                if let Some(existing) = self.shared.as_ref() {
+                    Arc::clone(existing)
+                } else {
+                    let s = Arc::new(SkinnedSharedPipelines::new(device, target_format));
+                    self.pools.clear();
+                    self.shared = Some(Arc::clone(&s));
+                    s
+                }
+            }
             _ => {
                 let s = Arc::new(SkinnedSharedPipelines::new(device, target_format));
                 self.pools.clear();
@@ -4132,6 +4141,14 @@ pub fn world_pickup_matrix_from_basis(
     {
         return None;
     }
+    if basis.iter().any(|r| {
+        let len_sq = f64::from(r[0]) * f64::from(r[0])
+            + f64::from(r[1]) * f64::from(r[1])
+            + f64::from(r[2]) * f64::from(r[2]);
+        !len_sq.is_finite() || len_sq <= 1e-12
+    }) {
+        return None;
+    }
     let s = f64::from(scale);
     let affine = Affine {
         rows: [
@@ -4322,15 +4339,34 @@ pub fn compute_pickup_beam_anchor(
     beam_pos: [f32; 3],
     world_aabb: Option<&LootLocalAabb>,
 ) -> [f32; 3] {
+    let safe_x = if beam_pos[0].is_finite() {
+        beam_pos[0]
+    } else if pickup_pos[0].is_finite() {
+        pickup_pos[0]
+    } else {
+        0.0
+    };
+    let safe_y = if beam_pos[1].is_finite() {
+        beam_pos[1]
+    } else if pickup_pos[1].is_finite() {
+        pickup_pos[1]
+    } else {
+        0.0
+    };
+    let safe_pickup_z = if pickup_pos[2].is_finite() {
+        pickup_pos[2]
+    } else {
+        0.0
+    };
     let mesh_top_z = world_aabb
         .filter(|b| b.is_finite())
-        .map_or(pickup_pos[2], |b| b.max[2] + PICKUP_BEAM_TOP_CLEARANCE_UU);
+        .map_or(safe_pickup_z, |b| b.max[2] + PICKUP_BEAM_TOP_CLEARANCE_UU);
     let base_z = if beam_pos[2].is_finite() {
         beam_pos[2].max(mesh_top_z)
     } else {
         mesh_top_z
     };
-    [beam_pos[0], beam_pos[1], base_z]
+    [safe_x, safe_y, base_z]
 }
 
 /// Category-specific additive loot beam visual profile (base halo pool, outer aura / white-hot
@@ -4357,26 +4393,36 @@ pub fn classify_pickup_beam_fx_profile(
     beam: &LootBeamVisual,
 ) -> LootBeamFxProfile {
     let label = beam.rarity_label.trim().to_ascii_lowercase();
+    let safe_radius = if beam.radius.is_finite() && beam.radius > 0.0 {
+        beam.radius
+    } else {
+        crate::loot::LOOT_BEAM_PARTICLE_BASE_WIDTH_UU
+    };
+    let safe_height = if beam.height.is_finite() && beam.height > 0.0 {
+        beam.height
+    } else {
+        0.0
+    };
     if matches!(kind, LootPickup3dKind::Weapon { .. } | LootPickup3dKind::Gear { .. }) {
         return LootBeamFxProfile {
-            base_pool_radius_uu: (beam.radius * 1.70).clamp(4.0, 6.0),
-            spire_half_width_uu: (beam.radius * 0.85).clamp(1.6, 3.0),
+            base_pool_radius_uu: (safe_radius * 1.70).clamp(4.0, 6.0),
+            spire_half_width_uu: (safe_radius * 0.85).clamp(1.6, 3.0),
             base_pool_alpha: 0.44,
             spire_alpha: 0.78,
             emit_top_sparkle: true,
             sparkle_height_frac: 0.82,
-            sparkle_radius_uu: (beam.radius * 1.10).clamp(2.2, 3.8),
+            sparkle_radius_uu: (safe_radius * 1.10).clamp(2.2, 3.8),
         };
     }
     match label.as_str() {
         "eridium" => LootBeamFxProfile {
-            base_pool_radius_uu: (beam.radius * 1.65).clamp(3.8, 5.4),
-            spire_half_width_uu: (beam.radius * 0.82).clamp(1.7, 2.7),
+            base_pool_radius_uu: (safe_radius * 1.65).clamp(3.8, 5.4),
+            spire_half_width_uu: (safe_radius * 0.82).clamp(1.7, 2.7),
             base_pool_alpha: 0.44,
             spire_alpha: 0.72,
             emit_top_sparkle: true,
             sparkle_height_frac: 0.80,
-            sparkle_radius_uu: (beam.radius * 1.05).clamp(2.0, 3.4),
+            sparkle_radius_uu: (safe_radius * 1.05).clamp(2.0, 3.4),
         },
         "health" => LootBeamFxProfile {
             base_pool_radius_uu: 4.2,
@@ -4406,13 +4452,13 @@ pub fn classify_pickup_beam_fx_profile(
             sparkle_radius_uu: 0.0,
         },
         _ => LootBeamFxProfile {
-            base_pool_radius_uu: (beam.radius * 1.60).clamp(3.5, 5.6),
-            spire_half_width_uu: (beam.radius * 0.80).clamp(1.5, 2.8),
+            base_pool_radius_uu: (safe_radius * 1.60).clamp(3.5, 5.6),
+            spire_half_width_uu: (safe_radius * 0.80).clamp(1.5, 2.8),
             base_pool_alpha: 0.40,
             spire_alpha: 0.52,
-            emit_top_sparkle: beam.height >= 85.0,
+            emit_top_sparkle: safe_height >= 85.0,
             sparkle_height_frac: 0.82,
-            sparkle_radius_uu: (beam.radius * 1.00).clamp(2.0, 3.4),
+            sparkle_radius_uu: (safe_radius * 1.00).clamp(2.0, 3.4),
         },
     }
 }
@@ -5304,11 +5350,18 @@ fn emit_pickup_beam_fx_vertices(
         return;
     }
     let profile = classify_pickup_beam_fx_profile(kind, beam);
+    if !(profile.base_pool_radius_uu.is_finite()
+        && profile.base_pool_radius_uu > 0.0
+        && profile.spire_half_width_uu.is_finite()
+        && profile.spire_half_width_uu > 0.0)
+    {
+        return;
+    }
     let phase = ((pickup_id % 64) as f32) * 0.37;
     let rgb = [
-        beam.color_rgb[0].max(0.0),
-        beam.color_rgb[1].max(0.0),
-        beam.color_rgb[2].max(0.0),
+        if beam.color_rgb[0].is_finite() { beam.color_rgb[0].max(0.0) } else { 0.0 },
+        if beam.color_rgb[1].is_finite() { beam.color_rgb[1].max(0.0) } else { 0.0 },
+        if beam.color_rgb[2].is_finite() { beam.color_rgb[2].max(0.0) } else { 0.0 },
     ];
 
     // 1. Soft glowing base halo pool right above the pickup silhouette (Mat_LensFlare).
@@ -6052,7 +6105,16 @@ impl WorldPickupMeshLayer {
                 self.shared = Some(Arc::clone(&s));
                 s
             }
-            (_, false) => Arc::clone(self.shared.as_ref().expect("shared checked above")),
+            (_, false) => {
+                if let Some(existing) = self.shared.as_ref() {
+                    Arc::clone(existing)
+                } else {
+                    let s = Arc::new(SkinnedSharedPipelines::new(device, target_format));
+                    self.pools.clear();
+                    self.shared = Some(Arc::clone(&s));
+                    s
+                }
+            }
             _ => {
                 let s = Arc::new(SkinnedSharedPipelines::new(device, target_format));
                 self.pools.clear();
