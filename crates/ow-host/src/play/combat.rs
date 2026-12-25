@@ -2582,8 +2582,10 @@ impl PlayWorld {
                 {
                     hits_to_apply.push((sh.damage as f32, sh.origin));
                 }
-                // Apply radial knockback impulse from Big Bertha cannon shell blasts (`UNVERIFIED`).
-                if sh.target == self.target_registry.player_obj
+                // Apply radial knockback impulse strictly from Big Bertha cannon shell blasts
+                // (never Bullymong thrown boulders; `UNVERIFIED`).
+                if sh.kind == crate::projectiles::ProjectileKind::CannonShell
+                    && sh.target == self.target_registry.player_obj
                     && sh.momentum.iter().all(|c| c.is_finite())
                     && sh.origin.iter().all(|c| c.is_finite())
                     && !self.vehicles.is_driving()
@@ -4777,9 +4779,6 @@ impl PlayWorld {
         }
         let motion = crate::skill_effects::evaluate_phaselock_orb_position(*base_pos, *elapsed, *dur);
         self.last_phaselock_orb_motion = Some(motion);
-        if self.phaselock_play.is_active() {
-            self.phaselock_play.orb_position = Some(motion.position_uu);
-        }
         if *target_id != 0
             && (*target_id & SKILL_RANGE_TARGET_ID_BIT) == 0
             && let Some(snaps) = self.last_pawn_snapshots.as_mut()
@@ -4794,7 +4793,7 @@ impl PlayWorld {
 
     /// Applies the active weapon's first-hour manufacturer gun-feel profile
     /// ([`Gun::apply_manufacturer_feel_profile`]) and re-calibrates [`MuzzleKickSpring`]
-    /// (**UNVERIFIED** host gun-feel wiring).
+    /// while preserving explicit loaded magazine counts (**UNVERIFIED** host gun-feel wiring).
     pub(super) fn sync_active_weapon_manufacturer_feel(&mut self) {
         let family = self.active_weapon_family();
         let manufacturer = self
@@ -4804,7 +4803,11 @@ impl PlayWorld {
             .map(|s| s.manufacturer.clone())
             .filter(|m| !m.trim().is_empty());
         let mfr_ref = manufacturer.as_deref();
+        let prev_ammo = self.gun.ammo();
         let _ = self.gun.apply_manufacturer_feel_profile(mfr_ref, family);
+        if let Some(prev) = prev_ammo {
+            self.gun.sync_ammo(prev.in_clip, prev.total_ammo);
+        }
         let vm_class = crate::viewmodel::WeaponViewmodelClass::from_family(family);
         let mfr_feel = crate::weapon::WeaponManufacturerFeel::from_name(mfr_ref);
         self.muzzle_kick_spring = crate::viewmodel::MuzzleKickSpring::new(vm_class, mfr_feel);

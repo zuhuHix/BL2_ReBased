@@ -13964,14 +13964,20 @@ impl Simulation for PlayWorld {
             let player_fwd_f32 = [fwd_d[0] as f32, fwd_d[1] as f32, fwd_d[2] as f32];
             let skill_enemies = self.collect_skill_runtime_enemies();
             let prev_rt_phase = self.skill_runtime.phase();
-            // When Maya has an active live loadout, `self.phaselock_play` is the single authoritative
-            // Phaselock state machine (aim + LOS + Helios/Ruin/Elated/Sweet Release); keep `skill_runtime`
-            // out of Siren activation so Phaselock effects never double-fire or desync HUD/cooldown,
-            // while still ticking `skill_runtime` for Cloud Kill zones.
+            // When Maya has an active live loadout or VM `GameplayWorld`, those systems are the
+            // authoritative Phaselock owners (`self.phaselock_play` / VM `ActionSkillCooldownPool`);
+            // keep `skill_runtime` out of Siren activation so Phaselock effects never double-fire
+            // or clobber VM cooldown HUD state on empty-air presses.
             let siren_owned_by_phaselock_play =
-                active_class == VaultHunterClass::Siren && self.loadout.is_some();
+                active_class == VaultHunterClass::Siren
+                    && (self.loadout.is_some() || self.gameplay.is_some());
             if effective_phaselock_pressed && combat_actions_allowed && !siren_owned_by_phaselock_play {
-                if active_class == VaultHunterClass::Siren {
+                let use_siren_augment_runtime = active_class == VaultHunterClass::Siren
+                    && self.live_skill_mods.phaselock_unlocked
+                    && (self.live_skill_mods.helios_rank > 0
+                        || self.live_skill_mods.ruin_rank > 0
+                        || self.live_skill_mods.converge_rank > 0);
+                if active_class == VaultHunterClass::Siren && !use_siren_augment_runtime {
                     let outcome = self.activate_maya_phaselock_detailed();
                     if matches!(
                         outcome,
