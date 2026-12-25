@@ -803,6 +803,60 @@ pub fn format_item_mark_feedback(item_id: u64, title: &str, new_mark: ItemMark) 
     }
 }
 
+/// Maps a gear card (Shield, Grenade Mod, Class Mod, Relic) directly to its canonical equipped
+/// panel slot index (`cell5`=`4`, `cell6`=`5`, `cell7`=`6`, `cell8`=`7`), returning `None` for
+/// weapons (`0..4` chosen by player active/target slot) so compare UX always targets the matching
+/// gear slot (`08_real_status_inventory.png`; `UNVERIFIED` helper).
+pub fn resolve_compare_equipped_cell_index(card: &InventoryItemCardView) -> Option<usize> {
+    match card.gear_slot {
+        Some(GearSlotKind::Shield) => Some(4),
+        Some(GearSlotKind::GrenadeMod) => Some(5),
+        Some(GearSlotKind::ClassMod) => Some(6),
+        Some(GearSlotKind::Relic) => Some(7),
+        None => None,
+    }
+}
+
+/// Guard result & toast feedback for `[Q] Drop` interactions inside Inventory (`UNVERIFIED`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InventoryDropFeedback {
+    pub item_id: u64,
+    pub allowed: bool,
+    pub blocked_reason: Option<&'static str>,
+    pub toast_text: String,
+}
+
+/// Validates whether `item` may be dropped from Inventory, protecting Favorite-starred items and
+/// signaling clean feedback for dropped guns/shields/grenade mods (`UNVERIFIED` host guard).
+pub fn format_drop_feedback(
+    item_id: u64,
+    title: &str,
+    mark: ItemMark,
+    is_equipped: bool,
+) -> InventoryDropFeedback {
+    let clean = title.trim();
+    let label = if clean.is_empty() { "Item" } else { clean };
+    if matches!(mark, ItemMark::Favorite) {
+        return InventoryDropFeedback {
+            item_id,
+            allowed: false,
+            blocked_reason: Some("FAVORITE_PROTECTED"),
+            toast_text: format!("Unmark {label} as Favorite before dropping"),
+        };
+    }
+    let toast_text = if is_equipped {
+        format!("Dropped equipped {label}")
+    } else {
+        format!("Dropped {label}")
+    };
+    InventoryDropFeedback {
+        item_id,
+        allowed: true,
+        blocked_reason: None,
+        toast_text,
+    }
+}
+
 /// Deterministic backpack sort mode for the Inventory movie (`Type`, `Rarity`, `Value`, `Level`,
 /// `Manufacturer`, cycling via `PgUp` / `PgDn`; `UNVERIFIED` host sort ordering).
 #[non_exhaustive]

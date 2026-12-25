@@ -1805,6 +1805,40 @@ pub const fn mission_waypoint_badge(mission: &MissionRecord) -> MissionActiveWay
     }
 }
 
+/// Concise banner payload for mission turn-in / completion notifications (`UNVERIFIED` host UI
+/// formatting built cleanly from [`MissionRecord`] and [`MissionRewardPreview`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissionTurnInBanner {
+    pub title: String,
+    pub status_label: &'static str,
+    pub reward_summary: String,
+    pub accent_hex: &'static str,
+    pub ready_to_turn_in: bool,
+}
+
+/// Builds a [`MissionTurnInBanner`] when `mission` is in `TurnIn` or `Complete` status, returning
+/// `None` for active/undiscovered/failed missions (`UNVERIFIED`).
+pub fn build_mission_turn_in_banner(
+    mission: &MissionRecord,
+    reward: &MissionRewardPreview,
+) -> Option<MissionTurnInBanner> {
+    let (status_label, accent_hex, ready_to_turn_in) = match mission.status {
+        MissionStatus::TurnIn => ("READY TO TURN IN", "#66FF00", true),
+        MissionStatus::Complete => ("MISSION COMPLETE", "#FFD100", false),
+        MissionStatus::NotStarted
+        | MissionStatus::Active
+        | MissionStatus::RequiredDone
+        | MissionStatus::Failed => return None,
+    };
+    Some(MissionTurnInBanner {
+        title: mission.name.trim().to_string(),
+        status_label,
+        reward_summary: reward.format_summary_line(64),
+        accent_hex,
+        ready_to_turn_in,
+    })
+}
+
 /// Computes the top row index of a scrolling window of `entries` rows keeping `selected` visible
 /// (`tools/hud_overlay/mission_log.js::windowTop`; `UNVERIFIED`).
 pub fn mission_window_top(
