@@ -1370,6 +1370,11 @@ pub struct TedioreThrowRequest {
 }
 
 impl TedioreThrowRequest {
+    /// True when the thrown weapon carried at least one unspent round in its magazine.
+    pub const fn has_remaining_rounds(&self) -> bool {
+        self.rounds_left > 0
+    }
+
     /// Total reload-throw explosion damage (`card_damage * (1.0 + remaining_rounds)`).
     pub const fn total_damage(&self) -> f64 {
         self.total_throw_damage
@@ -2655,15 +2660,13 @@ impl Gun {
             let hip_burst = self.effective_burst_count();
             if ads_burst > 1 && hip_burst != ads_burst {
                 self.current_burst_shot_count = 0;
-                if self.burst.active() {
-                    if hip_burst == 0 {
-                        // Hipfire is full-auto: drop owed ADS burst rounds without wedging `done = true` if held.
-                        self.burst.left = 0;
-                        self.burst.done = false;
-                    } else {
-                        // Hipfire is semi-auto (e.g. Dahl pistol/sniper): stop burst until next trigger press.
-                        self.burst.interrupt();
-                    }
+                if hip_burst == 0 {
+                    // Hipfire is full-auto: drop any owed ADS burst rounds and clear `done` so full-auto hipfire
+                    // is never wedged if the player un-ADSs mid-burst or right after a burst while holding fire.
+                    self.burst.reset();
+                } else if self.burst.active() {
+                    // Hipfire is semi-auto (e.g. Dahl pistol/sniper): stop burst until next trigger press.
+                    self.burst.interrupt();
                 }
             }
             return;
@@ -3292,6 +3295,17 @@ impl Gun {
                     self.burst.reset();
                     self.current_burst_shot_count = 0;
                 }
+                // Putting a weapon away resets Hyperion reverse-recoil stabilization, barrel spin-up spool,
+                // view kick, and stale trigger/refire state so switching back starts cleanly (UNVERIFIED live).
+                self.hyperion_sustained_shots = 0;
+                self.hyperion_decay_accum = 0.0;
+                self.accuracy_pool.reset(self.is_hyperion_reverse_recoil());
+                self.spin_percent = 0.0;
+                self.last_spinning_up = false;
+                self.kick = Kick::default();
+                self.auto_reload_pending = false;
+                self.held_before = false;
+                self.cooldown = 0.0;
             }
             ReloadInterruptReason::Melee | ReloadInterruptReason::GrenadeThrow => {
                 out.reload_canceled = self.abort_reload();
@@ -3371,7 +3385,12 @@ impl Gun {
                     *total = (*total - rounds_left).max(0);
                 }
             }
-            let card_damage = self.effective_damage().unwrap_or(stats.damage);
+            let raw_card_damage = self.effective_damage().unwrap_or(stats.damage);
+            let card_damage = if raw_card_damage.is_finite() && raw_card_damage >= 0.0 {
+                raw_card_damage
+            } else {
+                0.0
+            };
             let total_throw_damage = tediore_throw_damage(card_damage, rounds_left);
             self.pending_tediore_throw = Some(TedioreThrowRequest {
                 rounds_left,
@@ -3407,6 +3426,7 @@ impl Gun {
         self.burst.interrupt();
         self.current_burst_shot_count = 0;
         self.auto_reload_pending = false;
+        self.last_spinning_up = false;
         self.reloading = Some(ReloadState { elapsed: 0.0, duration, refill_at, refilled: false, manual });
         true
     }

@@ -168,7 +168,11 @@ impl DamageElement {
             DamageElement::Shock
         } else if lower.contains("slag") || has_amp_token {
             DamageElement::Slag
-        } else if lower.contains("fire") || lower.contains("incendiary") || lower.contains("ignite") {
+        } else if lower.contains("fire")
+            || lower.contains("incendiary")
+            || lower.contains("incindiary")
+            || lower.contains("ignite")
+        {
             DamageElement::Fire
         } else {
             DamageElement::Normal
@@ -1332,7 +1336,9 @@ fn extract_weapon_firing_catalog_parallel(
         }
         let mut out = Vec::with_capacity(handles.len());
         for handle in handles {
-            out.push(handle.join().expect("weapon firing catalog worker panicked"));
+            if let Ok(local) = handle.join() {
+                out.push(local);
+            }
         }
         out
     });
@@ -2207,7 +2213,15 @@ fn read_falloff_and_element(
     let Some(dt_path) = damage_type_path else {
         return (falloff, element);
     };
-    let dt_fields = read_fields_with_defaults_indexed(pkg, pkg_index, defaults_pkg, defaults_index, dt_path, typer);
+    let dt_fields = if let Some(idx) = pkg_index.find_export(dt_path) {
+        read_fields_for_export_idx(pkg, pkg_index, defaults_pkg, defaults_index, idx, typer)
+    } else if let (Some(dp), Some(di)) = (defaults_pkg, defaults_index)
+        && let Some(idx) = di.find_export(dt_path)
+    {
+        read_fields_for_export_idx(dp, di, Some(dp), Some(di), idx, typer)
+    } else {
+        MergedProps::default()
+    };
     if let Some(v) = prop_f64(&dt_fields, "MaxDamageRadius") {
         falloff.max_damage_radius = v;
     }
@@ -2217,8 +2231,14 @@ fn read_falloff_and_element(
     if let Some(v) = prop_f64(&dt_fields, "MinDamagePercent") {
         falloff.min_damage_percent = v;
     }
-    // Check explicit DamageType enum before path-name heuristics so `DAMAGE_TYPE_Normal` wins over incidental path text.
-    if let Some(dt_enum) = prop_text(&dt_fields, "DamageType") {
+    // Check explicit DamageType enum on the export's own properties before path-name heuristics so an explicit
+    // `DAMAGE_TYPE_Normal` wins over incidental path text without letting `Default__WillowDamageTypeDefinition`'s
+    // inherited `Normal` default shadow an elemental damage type's path or `fallback_element`.
+    let own_dt_enum = dt_fields
+        .own
+        .as_deref()
+        .and_then(|own| prop_text(own, "DamageType"));
+    if let Some(dt_enum) = own_dt_enum {
         element = DamageElement::from_str_lossy(dt_enum);
     } else {
         let inferred = DamageElement::from_str_lossy(dt_path);
@@ -2738,8 +2758,24 @@ fn extract_firing_profile_indexed(
 
         if let Some(proj_path) = proj_def_path {
             // Rocket / projectile actor definition (`WEAPON_PROJECTILES.md:60-61`, confirmed live).
-            let pd_fields =
-                read_fields_with_defaults_indexed(fm_pkg, fm_index, defaults_pkg, defaults_index, &proj_path, typer);
+            // Fall back to `defaults_pkg` (e.g. `Startup.upk`) when a map-local firing mode imports a shared projectile.
+            let (pd_pkg, pd_index, pd_fields) = if let Some(pd_idx) = fm_index.find_export(&proj_path) {
+                (
+                    fm_pkg,
+                    fm_index,
+                    read_fields_for_export_idx(fm_pkg, fm_index, defaults_pkg, defaults_index, pd_idx, typer),
+                )
+            } else if let (Some(dp), Some(di)) = (defaults_pkg, defaults_index)
+                && let Some(pd_idx) = di.find_export(&proj_path)
+            {
+                (
+                    dp,
+                    di,
+                    read_fields_for_export_idx(dp, di, Some(dp), Some(di), pd_idx, typer),
+                )
+            } else {
+                (fm_pkg, fm_index, MergedProps::default())
+            };
             let raw_speed = prop_init_constant(&pd_fields, "SpeedFormula")
                 .filter(|&s| s > 0.0)
                 .unwrap_or(DEFAULT_ROCKET_SPEED_UU_S);
@@ -2752,14 +2788,14 @@ fn extract_firing_profile_indexed(
             {
                 profile.max_lifetime_s = life;
             }
-            let pd_dt = prop_object_path(fm_pkg, fm_index, &pd_fields, "DefaultDamageTypeDefinition")
+            let pd_dt = prop_object_path(pd_pkg, pd_index, &pd_fields, "DefaultDamageTypeDefinition")
                 .or_else(|| fm_damage_type.clone());
             if profile.element == DamageElement::Normal
                 && let Some(ref dt) = pd_dt
             {
                 let (_, elem) = read_falloff_and_element(
-                    fm_pkg,
-                    fm_index,
+                    pd_pkg,
+                    pd_index,
                     defaults_pkg,
                     defaults_index,
                     Some(dt.as_str()),
@@ -2769,14 +2805,14 @@ fn extract_firing_profile_indexed(
                 profile.element = elem;
             }
 
-            let beh_owner = prop_object_path_cow(fm_pkg, fm_index, &pd_fields, "BehaviorProviderDefinition")
+            let beh_owner = prop_object_path_cow(pd_pkg, pd_index, &pd_fields, "BehaviorProviderDefinition")
                 .unwrap_or(Cow::Borrowed(proj_path.as_str()));
-            let bounce_count = fm_index.count_child_exports_by_class(&beh_owner, "ProjectileBehavior_Bounce");
+            let bounce_count = pd_index.count_child_exports_by_class(&beh_owner, "ProjectileBehavior_Bounce");
             if bounce_count > 0 {
                 let b = u8::try_from(bounce_count).unwrap_or(u8::MAX);
                 profile.max_bounces = profile.max_bounces.saturating_add(b);
             }
-            let explodes = fm_index.find_child_exports_by_class(&beh_owner, "Behavior_Explode");
+            let explodes = pd_index.find_child_exports_by_class(&beh_owner, "Behavior_Explode");
             if let Some(exp_path) = explodes.first() {
                 let fallback_elem = if profile.element == DamageElement::Normal {
                     DamageElement::Explosive
@@ -2784,8 +2820,8 @@ fn extract_firing_profile_indexed(
                     profile.element
                 };
                 profile.impact_splash = Some(extract_splash_from_explode_behavior(
-                    fm_pkg,
-                    fm_index,
+                    pd_pkg,
+                    pd_index,
                     defaults_pkg,
                     defaults_index,
                     exp_path,
