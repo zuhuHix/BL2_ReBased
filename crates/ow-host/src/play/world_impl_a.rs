@@ -325,6 +325,22 @@ impl PlayWorld {
             last_generic_mission_log_view: None,
             last_weather_exposure: 1.0,
             last_footstep_surface: crate::audio::FootstepSurface::Concrete,
+            last_synced_skill_allocations: Vec::new(),
+            camera_impulses: crate::camera::CombatCameraFeel::new(),
+            enemy_explosive_rockets: Vec::new(),
+            dropped_first_hour_bosses: DetSet::new(),
+            hammerlock_starter_shield_gifted: false,
+            challenge_tracker: crate::challenges_movie::ChallengeTracker::new_first_hour("Sanctuary"),
+            hud_toast_queue: crate::hud_movie::HudToastQueue::new(),
+            hud_damage_arcs: crate::hud_movie::DirectionalDamageArcState::new(),
+            hud_damage_number_feed: crate::hud_movie::FloatingDamageNumberFeed::new(),
+            movement_controller: {
+                let mut mc =
+                    crate::movement::PlayerMovementController::spawn_maya(spawn_location, spawn_rotation);
+                mc.base_params = standing_params;
+                mc.mover = mover;
+                mc
+            },
         }
     }
 
@@ -859,7 +875,8 @@ impl PlayWorld {
             if let Some(toast) = arrival_toasts.last() {
                 self.set_status_toast(toast.clone());
             }
-            self.map_label = clean;
+            self.map_label = clean.clone();
+            self.challenge_tracker.set_area_name(&clean);
             self.kismet_bridge_needs_clear = true;
             if let Some(bridge) = self.action_bridge.as_ref() {
                 clear_kismet_presentation(bridge);
@@ -1874,39 +1891,39 @@ impl PlayWorld {
         let _ = self.loot.set_pickup_display_gate(id, doors_closed, doors_closed);
     }
 
-    /// Equips a Level 2 Pangolin starter shield into the Shield gear slot when Sir Hammerlock
-    /// rewards the player for turning in *Cleaning Up the Berg* at Liar's Berg and no shield is
-    /// equipped yet (**UNVERIFIED** host progression stand-in).
+    /// Equips or spawns Sir Hammerlock's first-hour starter shield reward (Lv 2–3 Tediore/Anshin/
+    /// Pangolin) when completing *Cleaning Up the Berg* at Liar's Berg, guarded by an idempotent
+    /// per-session latch so Hammerlock never double-gifts (**UNVERIFIED** host progression stand-in).
     pub(super) fn ensure_liars_berg_starter_shield_equipped(&mut self) {
-        let shield_idx = GearSlotKind::Shield.index();
-        if self.inventory.equipped_gear[shield_idx].is_some() {
+        if self.hammerlock_starter_shield_gifted {
             return;
         }
+        self.hammerlock_starter_shield_gifted = true;
         let level = self.player_level.clamp(2, 80);
-        let cap = 65.0 + (level.saturating_sub(2) as f32) * 18.0;
-        let shield_id = self.inventory.alloc_id();
-        let shield = GearItem::new(
-            shield_id,
-            GearSlotKind::Shield,
-            "Liar's Berg Starter Shield",
-            "Pangolin",
-            "Common",
-            level,
-            (level as i32) * 28,
-            vec![
-                GearStatRow::new(
-                    "capacity",
-                    "Capacity",
-                    cap,
-                    format!("{}", cap.round() as i32),
-                    0,
-                    Some(true),
-                ),
-                GearStatRow::new("rechargerate", "Recharge Rate", 18.0, "18", 0, Some(true)),
-                GearStatRow::new("rechargedelay", "Recharge Delay", 3.1, "3.10", 2, Some(false)),
-            ],
-            None,
-        );
+        let shield_idx = GearSlotKind::Shield.index();
+        if self.inventory.equipped_gear[shield_idx].is_some() {
+            // Player already holds a shield: drop Hammerlock's starter shield cleanly at their feet
+            // via `LootWorldState::spawn_hammerlock_starter_shield` so the reward is never lost.
+            let half_h = self.player_capsule_half_height();
+            let feet = [
+                self.mover.location[0] as f32,
+                self.mover.location[1] as f32,
+                (self.mover.location[2] - half_h) as f32,
+            ];
+            let _ = self.loot.spawn_hammerlock_starter_shield(feet, level, 0);
+            self.set_status_toast("Sir Hammerlock gifted a Starter Shield!");
+            return;
+        }
+        let seed = self.loadout_rng.world_seed()
+            ^ self.loadout_rng.draws().wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ 0x4841_4D4D_4552_0001;
+        let mut shield = crate::loot::make_hammerlock_starter_shield(level, 0, seed);
+        shield.id = self.inventory.alloc_id();
+        let cap = shield
+            .stats
+            .iter()
+            .find(|s| s.key.eq_ignore_ascii_case("capacity"))
+            .map_or(65.0, |s| s.value);
         self.inventory.equipped_gear[shield_idx] = Some(shield);
         self.sync_equipped_shield_base_stats(false);
         self.recompute_equipped_gear_stats(false);
@@ -2000,8 +2017,23 @@ impl PlayWorld {
             match atk.kind {
                 StoryAttackKind::ExplosiveCannon => {
                     self.push_audio_cue(PlayAudioCue::GrenadeExplosion);
+                    let shake_origin = if attacker_pos.iter().all(|c| c.is_finite()) {
+                        attacker_pos
+                    } else {
+                        self.mover.eye()
+                    };
+                    let _ = self.trigger_explosion_camera_shake(shake_origin, 1_200.0, 0.85);
                 }
-                StoryAttackKind::IncendiaryFlame | StoryAttackKind::Melee => {
+                StoryAttackKind::IncendiaryFlame => {
+                    self.push_audio_cue(PlayAudioCue::EnemyHit);
+                    let shake_origin = if attacker_pos.iter().all(|c| c.is_finite()) {
+                        attacker_pos
+                    } else {
+                        self.mover.eye()
+                    };
+                    let _ = self.trigger_explosion_camera_shake(shake_origin, 900.0, 0.65);
+                }
+                StoryAttackKind::Melee => {
                     self.push_audio_cue(PlayAudioCue::EnemyHit);
                 }
                 StoryAttackKind::RangedBallistic => {}
@@ -2105,6 +2137,22 @@ impl PlayWorld {
                 self.early_campaign_floating_damage.remove(0);
             }
             self.early_campaign_floating_damage.push(popup);
+            self.push_hud_floating_damage(
+                [
+                    f64::from(impact_hint[0]),
+                    f64::from(impact_hint[1]),
+                    f64::from(impact_hint[2] + 42.0),
+                ],
+                outcome.total_damage_dealt,
+                outcome.is_critical,
+                crate::hud_movie::DamageNumberElement::Normal,
+            );
+            if outcome.is_critical {
+                self.record_first_hour_challenge(
+                    crate::challenges_movie::FirstHourChallengeKind::CriticalHits,
+                    1,
+                );
+            }
         }
         for id in &outcome.hit_actor_ids {
             self.early_campaign_hit_flash_timers.insert(id.clone(), 0.14);
@@ -2134,40 +2182,96 @@ impl PlayWorld {
         if outcome.xp_reward > 0 {
             self.award_player_xp(outcome.xp_reward);
         }
-        for &drop_pos in &outcome.loot_drop_positions {
-            if drop_pos.iter().all(|c| c.is_finite()) {
-                let snapped_z = self.snap_story_actor_feet_z(drop_pos);
-                let base_z = f64::from(snapped_z) + 18.0;
-                self.spawn_range_weapon_drop([
-                    f64::from(drop_pos[0]),
-                    f64::from(drop_pos[1]),
-                    base_z,
-                ]);
-                // Celebratory BL2 boss loot fountain (ammo, cash, health vials; UNVERIFIED).
-                let origin = [drop_pos[0], drop_pos[1], snapped_z + 36.0];
-                let fountain: [([f32; 2], LootPickupKind); 5] = [
-                    (
-                        [58.0, 28.0],
-                        LootPickupKind::Ammo {
-                            family: WeaponFamily::Pistol,
-                            amount: 24,
-                        },
-                    ),
-                    (
-                        [-54.0, 32.0],
-                        LootPickupKind::Ammo {
-                            family: WeaponFamily::Smg,
-                            amount: 24,
-                        },
-                    ),
-                    ([36.0, -56.0], LootPickupKind::Cash { amount: 18 }),
-                    ([-40.0, -48.0], LootPickupKind::Cash { amount: 14 }),
-                    ([0.0, 64.0], LootPickupKind::Health { amount: 35.0 }),
-                ];
-                for ([ox, oy], kind) in fountain {
-                    let rest = [drop_pos[0] + ox, drop_pos[1] + oy, snapped_z + 10.0];
-                    self.loot.spawn_pickup_with_arc(origin, rest, kind, None);
+        // Spawn idempotent first-hour boss loot fountains (`spawn_first_hour_boss_loot`) when
+        // Knuckle Dragger, Boom & Bewm, or Captain Flynt dies (Wave 6 live wire; **UNVERIFIED**).
+        let mut boss_fountain_handled = false;
+        for (idx, boss_id) in outcome.defeated_boss_ids.iter().enumerate() {
+            let pool_opt = match boss_id.as_str() {
+                "knuckle_dragger" => Some(crate::loot::BossLootPoolKind::KnuckleDragger),
+                "boom_bewm" | "boom" | "bewm" => Some(crate::loot::BossLootPoolKind::BoomBewm),
+                "captain_flynt" => Some(crate::loot::BossLootPoolKind::CaptainFlynt),
+                _ => None,
+            };
+            if let Some(pool) = pool_opt {
+                boss_fountain_handled = true;
+                let drop_pos = outcome
+                    .loot_drop_positions
+                    .get(idx)
+                    .or_else(|| outcome.loot_drop_positions.first())
+                    .copied()
+                    .unwrap_or(impact_hint);
+                if drop_pos.iter().all(|c| c.is_finite()) {
+                    let boss_lv = self.player_level.max(1);
+                    let _ = self.maybe_spawn_first_hour_boss_loot(pool, drop_pos, boss_lv);
                 }
+            }
+        }
+        if !boss_fountain_handled {
+            for &drop_pos in &outcome.loot_drop_positions {
+                if drop_pos.iter().all(|c| c.is_finite()) {
+                    let snapped_z = self.snap_story_actor_feet_z(drop_pos);
+                    let base_z = f64::from(snapped_z) + 18.0;
+                    self.spawn_range_weapon_drop([
+                        f64::from(drop_pos[0]),
+                        f64::from(drop_pos[1]),
+                        base_z,
+                    ]);
+                    // Celebratory BL2 boss loot fountain (ammo, cash, health vials; UNVERIFIED).
+                    let origin = [drop_pos[0], drop_pos[1], snapped_z + 36.0];
+                    let fountain: [([f32; 2], LootPickupKind); 5] = [
+                        (
+                            [58.0, 28.0],
+                            LootPickupKind::Ammo {
+                                family: WeaponFamily::Pistol,
+                                amount: 24,
+                            },
+                        ),
+                        (
+                            [-54.0, 32.0],
+                            LootPickupKind::Ammo {
+                                family: WeaponFamily::Smg,
+                                amount: 24,
+                            },
+                        ),
+                        ([36.0, -56.0], LootPickupKind::Cash { amount: 18 }),
+                        ([-40.0, -48.0], LootPickupKind::Cash { amount: 14 }),
+                        ([0.0, 64.0], LootPickupKind::Health { amount: 35.0 }),
+                    ];
+                    for ([ox, oy], kind) in fountain {
+                        let rest = [drop_pos[0] + ox, drop_pos[1] + oy, snapped_z + 10.0];
+                        self.loot.spawn_pickup_with_arc(origin, rest, kind, None);
+                    }
+                }
+            }
+        }
+        // Advance first-hour Badass challenges for defeated story enemies/bosses (Wave 6; UNVERIFIED).
+        for defeated_id in &outcome.defeated_actor_ids {
+            if self.active_weapon_family() == WeaponFamily::Pistol {
+                self.record_first_hour_challenge(
+                    crate::challenges_movie::FirstHourChallengeKind::PistolKills,
+                    1,
+                );
+            }
+            let lower = defeated_id.to_ascii_lowercase();
+            if lower.contains("bullymong")
+                || lower.contains("monglet")
+                || lower.contains("knuckle_dragger")
+            {
+                self.record_first_hour_challenge(
+                    crate::challenges_movie::FirstHourChallengeKind::BullymongKills,
+                    1,
+                );
+            } else if lower.contains("bandit")
+                || lower.contains("marauder")
+                || lower.contains("psycho")
+                || lower.contains("boom")
+                || lower.contains("bewm")
+                || lower.contains("flynt")
+            {
+                self.record_first_hour_challenge(
+                    crate::challenges_movie::FirstHourChallengeKind::BanditKills,
+                    1,
+                );
             }
         }
         // Drop ammo/cash/health from defeated non-boss hostile story enemies (e.g. Frostbite

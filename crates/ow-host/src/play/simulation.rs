@@ -114,8 +114,15 @@ impl Simulation for PlayWorld {
                 }
             }
             if let Some(mods) = skill_mods {
+                self.last_synced_skill_allocations = self.saved_skill_allocations.clone();
                 self.apply_skill_modifiers(mods);
             }
+        }
+        // Automatically synchronize `LiveMayaSkillModifiers` whenever `saved_skill_allocations`
+        // changed via save-load (`import_host_save`), UI spend, or respec without clobbering
+        // direct `apply_skill_modifiers(...)` overrides when allocations are unchanged (Wave 6).
+        if self.saved_skill_allocations != self.last_synced_skill_allocations {
+            let _ = self.sync_skill_modifiers_from_allocations();
         }
         self.poll_pending_gameplay_world();
         let dt = step_seconds();
@@ -1406,10 +1413,27 @@ impl Simulation for PlayWorld {
                 held = false;
             } else {
                 if !self.vehicles.vehicles.is_empty() {
+                    let (parked_ground_z, parked_ground_normal) =
+                        if let Some(v) = self.vehicles.vehicles.first()
+                            && !self.world.brushes().is_empty()
+                        {
+                            const GROUND_PROBE: Shape =
+                                Shape::Cylinder { radius: 0.0, half_height: 0.0 };
+                            let start = [v.position[0], v.position[1], v.position[2] + 80.0];
+                            let end = [v.position[0], v.position[1], v.position[2] - 600.0];
+                            let tr = self.world.trace(&GROUND_PROBE, start, end);
+                            if tr.fraction < 1.0 && !tr.start_solid && tr.end[2].is_finite() {
+                                (Some(tr.end[2]), Some(tr.normal))
+                            } else {
+                                (None, None)
+                            }
+                        } else {
+                            (None, None)
+                        };
                     let _ = self.vehicles.step_all_with_collision(
                         VehicleControlInput::default(),
-                        None,
-                        None,
+                        parked_ground_z,
+                        parked_ground_normal,
                         DEFAULT_STEP_SECONDS,
                         Some(&self.world),
                     );
@@ -1431,8 +1455,55 @@ impl Simulation for PlayWorld {
                         input.jump = true;
                     }
                 }
+                // Feed jump input through `PlayerMovementController`'s pre-landing jump buffer
+                // (`JUMP_BUFFER_WINDOW_SEC = 0.12 s`; Wave 6 live wire, **UNVERIFIED** host feel).
+                let can_use_jump_buffer = self.script.is_none()
+                    && self.fly.is_none()
+                    && !mission_turn_in_was_open
+                    && !fast_travel_was_open
+                    && !vendor_was_open
+                    && !inventory_was_open
+                    && self.host_down.phase() == DownPhase::Alive
+                    && !self.is_player_downed_by_vm()
+                    && !self.is_in_respawn_cinematic()
+                    && !self.mover.is_crouched();
+                let was_walking = self.mover.physics == Physics::Walking;
+                if can_use_jump_buffer {
+                    if was_walking && self.movement_controller.jump_buffer_remaining_sec > 0.0 {
+                        input.jump = true;
+                        self.movement_controller.jump_buffer_remaining_sec = 0.0;
+                    } else if !was_walking
+                        && self.mover.physics == Physics::Falling
+                        && input.jump
+                    {
+                        self.movement_controller.jump_buffer_remaining_sec =
+                            crate::movement::JUMP_BUFFER_WINDOW_SEC;
+                    }
+                } else {
+                    self.movement_controller.jump_buffer_remaining_sec = 0.0;
+                }
+                let jumped_now = was_walking && input.jump && !self.mover.is_crouched();
                 self.mover.tick(&self.world, &input, dt);
+                let landed_now = !was_walking && self.mover.physics == Physics::Walking;
+                if self.mover.physics == Physics::Walking {
+                    if landed_now && can_use_jump_buffer {
+                        self.movement_controller.jump_buffer_remaining_sec =
+                            (self.movement_controller.jump_buffer_remaining_sec - dt).max(0.0);
+                    } else {
+                        self.movement_controller.jump_buffer_remaining_sec = 0.0;
+                    }
+                } else if jumped_now {
+                    self.movement_controller.jump_buffer_remaining_sec = 0.0;
+                } else if !input.jump {
+                    self.movement_controller.jump_buffer_remaining_sec =
+                        (self.movement_controller.jump_buffer_remaining_sec - dt).max(0.0);
+                }
+                self.movement_controller.mover = self.mover;
             }
+            let _ = self.camera_impulses.tick(DEFAULT_STEP_SECONDS);
+            self.hud_toast_queue.tick(DEFAULT_STEP_SECONDS);
+            self.hud_damage_arcs.tick(DEFAULT_STEP_SECONDS);
+            self.hud_damage_number_feed.tick(DEFAULT_STEP_SECONDS);
             self.update_active_new_u_checkpoint();
             self.last_weather_exposure = self.compute_weather_exposure();
             self.last_footstep_surface = self.compute_footstep_surface();
@@ -2373,12 +2444,19 @@ impl Simulation for PlayWorld {
                     hud.bleedout_remaining = 0.0;
                 }
             }
-            if let Some(notice) = self.host_down.take_respawn_cost_notice() {
+            if let Some(mut notice) = self.host_down.take_respawn_cost_notice() {
                 if self.fast_travel_arrival_no_fee {
                     self.fast_travel_arrival_no_fee = false;
                 } else {
-                    // Live-confirmed 7% New-U cash reconstruction fee (`COMBAT_DOWN_RESPAWN.md`, `down.fee.k`).
-                    self.player_money = self.player_money.saturating_sub(notice.fee);
+                    // Floored 7% New-U cash reconstruction fee (`down::compute_new_u_fee_floored_i64`;
+                    // Wave 6 live wire, **UNVERIFIED** floor variant alongside live half-up).
+                    let floored_fee = crate::down::compute_new_u_fee_floored_i64(i64::from(
+                        self.player_money,
+                    ))
+                    .clamp(0, i64::from(self.player_money)) as u32;
+                    self.player_money = self.player_money.saturating_sub(floored_fee);
+                    notice.fee = floored_fee;
+                    notice.remaining_cash = self.player_money;
                     self.last_respawn_cost_notice = Some(notice.clone());
                     if let Some(bridge) = self.action_bridge.as_ref() {
                         bridge.push_respawn_cost_notice(notice);
@@ -2925,6 +3003,10 @@ impl Simulation for PlayWorld {
                             && matches!(loot_aim, Some(LootAimTarget::Container(_)))
                             && let Some(opened) = self.loot.open_aimed_container()
                         {
+                            self.record_first_hour_challenge(
+                                crate::challenges_movie::FirstHourChallengeKind::LootContainersOpened,
+                                1,
+                            );
                             frame_world_audio_cues.push(opened.audio_cue);
                             {
                                 let mut stats = self.stats.borrow_mut();

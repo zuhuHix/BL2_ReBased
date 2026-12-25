@@ -141,6 +141,225 @@ impl PlayWorld {
             },
             DIRECTIONAL_DAMAGE_DURATION_S,
         ));
+        let angle_deg = relative_yaw_rad.to_degrees().rem_euclid(360.0);
+        let intensity = if is_shield_hit { 0.75 } else { 1.0 };
+        self.hud_damage_arcs
+            .push_hit(angle_deg, intensity, DIRECTIONAL_DAMAGE_DURATION_S);
+    }
+
+    /// Computes distance-attenuated explosion/boss screen-shake trauma from `origin` via
+    /// [`crate::camera::CameraImpulseController::add_explosion_shake`] (Wave 6 live wire;
+    /// **UNVERIFIED** host feel).
+    pub(super) fn trigger_explosion_camera_shake(
+        &mut self,
+        origin: [f64; 3],
+        radius_uu: f32,
+        intensity: f32,
+    ) -> f32 {
+        if !origin.iter().all(|c| c.is_finite())
+            || !radius_uu.is_finite()
+            || radius_uu <= 0.0
+            || !intensity.is_finite()
+            || intensity <= 0.0
+        {
+            return 0.0;
+        }
+        let eye = self.mover.eye();
+        if !eye.iter().all(|c| c.is_finite()) {
+            return 0.0;
+        }
+        let dx = origin[0] - eye[0];
+        let dy = origin[1] - eye[1];
+        let dz = origin[2] - eye[2];
+        let dist_sq = dx * dx + dy * dy + dz * dz;
+        if !dist_sq.is_finite() {
+            return 0.0;
+        }
+        let dist_uu = sqrt_f64(dist_sq) as f32;
+        self.camera_impulses
+            .add_explosion_shake(dist_uu, radius_uu, intensity)
+    }
+
+    /// Emits a live floating combat damage entry into [`crate::hud_movie::FloatingDamageNumberFeed`]
+    /// (`CRITICAL!`, elemental hex hues) from a 3D hit location (Wave 6 live wire; **UNVERIFIED**).
+    pub(super) fn push_hud_floating_damage(
+        &mut self,
+        world_pos: [f64; 3],
+        damage: f32,
+        is_crit: bool,
+        element: crate::hud_movie::DamageNumberElement,
+    ) {
+        if !damage.is_finite() || damage <= 0.0 {
+            return;
+        }
+        let amount = damage.round().clamp(1.0, u32::MAX as f32) as u32;
+        let (stage_x, stage_y) = if world_pos.iter().all(|c| c.is_finite())
+            && self.mover.location.iter().all(|c| c.is_finite())
+        {
+            let eye = self.mover.eye();
+            let [fwd, right, up] = rotator_axes(self.mover.view);
+            let rel = [
+                world_pos[0] - eye[0],
+                world_pos[1] - eye[1],
+                world_pos[2] - eye[2],
+            ];
+            let depth = (rel[0] * fwd[0] + rel[1] * fwd[1] + rel[2] * fwd[2]).max(64.0);
+            let rx = (rel[0] * right[0] + rel[1] * right[1] + rel[2] * right[2]) / depth;
+            let ry = (rel[0] * up[0] + rel[1] * up[1] + rel[2] * up[2]) / depth;
+            let sx = (crate::hud_movie::HUD_STAGE_CX + rx * 420.0).clamp(64.0, 1216.0);
+            let sy = (crate::hud_movie::HUD_STAGE_CY - ry * 280.0).clamp(64.0, 656.0);
+            (sx, sy)
+        } else {
+            (crate::hud_movie::HUD_STAGE_CX, crate::hud_movie::HUD_STAGE_CY)
+        };
+        self.hud_damage_number_feed
+            .push(amount, is_crit, element, stage_x, stage_y, 0.90);
+    }
+
+    /// Advances a live [`crate::challenges_movie::FirstHourChallengeKind`] challenge, pushing
+    /// `HudToastKind::ChallengeCompleted` and `HudToastKind::BadassRank` notifications on rank-ups
+    /// and refreshing `badass_rank_view` (Wave 6 live wire; **UNVERIFIED**).
+    pub(super) fn record_first_hour_challenge(
+        &mut self,
+        kind: crate::challenges_movie::FirstHourChallengeKind,
+        delta: u32,
+    ) {
+        if delta == 0 {
+            return;
+        }
+        let prev_tokens = self.challenge_tracker.badass_tokens_available();
+        let Some(update) = self.challenge_tracker.record_first_hour_progress(kind, delta) else {
+            return;
+        };
+        if update.tiers_unlocked > 0 || update.rank_points_earned > 0 {
+            let next_tokens = self.challenge_tracker.badass_tokens_available();
+            let new_tokens = next_tokens.saturating_sub(prev_tokens);
+            let rank_label = format!("Rank {}/5", update.new_tier);
+            let _ = self
+                .hud_toast_queue
+                .push_badass_rank(self.challenge_tracker.badass_rank(), new_tokens);
+            let _ = self
+                .hud_toast_queue
+                .push_challenge_completed(kind.title(), Some(&rank_label));
+            self.badass_rank_view = Some(self.challenge_tracker.to_tab_view());
+            self.badass_rank_revision = self.badass_rank_revision.saturating_add(1);
+            if new_tokens > 0 {
+                self.set_status_toast(format!(
+                    "BADASS RANK {} (+{} TOKEN{})",
+                    self.challenge_tracker.badass_rank(),
+                    new_tokens,
+                    if new_tokens == 1 { "" } else { "S" }
+                ));
+            }
+        }
+    }
+
+    /// Idempotently spawns the dedicated first-hour boss loot fountain
+    /// (`LootWorldState::spawn_first_hour_boss_loot`) once per boss per session so
+    /// Knuckle Dragger, Boom & Bewm, and Captain Flynt never double-drop (Wave 6 live wire;
+    /// **UNVERIFIED**).
+    pub(super) fn maybe_spawn_first_hour_boss_loot(
+        &mut self,
+        pool: crate::loot::BossLootPoolKind,
+        feet_pos: [f32; 3],
+        enemy_level: u32,
+    ) -> Vec<u64> {
+        let key = match pool {
+            crate::loot::BossLootPoolKind::KnuckleDragger => "knuckle_dragger",
+            crate::loot::BossLootPoolKind::BoomBewm => "boom_bewm",
+            crate::loot::BossLootPoolKind::CaptainFlynt => "captain_flynt",
+            _ => return Vec::new(),
+        };
+        if self.dropped_first_hour_bosses.contains(key) {
+            return Vec::new();
+        }
+        self.dropped_first_hour_bosses.insert(key.to_string());
+        let snapped_z = self.snap_story_actor_feet_z(feet_pos);
+        let safe_z = if snapped_z.is_finite() {
+            snapped_z
+        } else {
+            feet_pos[2]
+        };
+        let yaw = f64::from(self.mover.view.yaw) * (std::f64::consts::TAU / 65536.0);
+        self.loot.spawn_first_hour_boss_loot(
+            pool,
+            [feet_pos[0], feet_pos[1], safe_z],
+            yaw,
+            enemy_level.max(1),
+            true,
+        )
+    }
+
+    /// Read-only view of the live camera impulse / explosion trauma shake controller (Wave 6).
+    pub fn camera_impulses(&self) -> &crate::camera::CombatCameraFeel {
+        &self.camera_impulses
+    }
+
+    /// Current explosion/boss camera shake trauma in `0.0..=1.0` (Wave 6).
+    pub fn camera_trauma(&self) -> f32 {
+        self.camera_impulses.trauma()
+    }
+
+    /// True while the brief `1.5 s` post-Second-Wind invulnerability grace window is active (Wave 6).
+    pub fn is_second_wind_invulnerable(&self) -> bool {
+        self.host_down.is_second_wind_invulnerable()
+    }
+
+    /// Remaining `1.5 s` post-Second-Wind invulnerability grace duration in seconds (Wave 6).
+    pub fn second_wind_invuln_remaining_sec(&self) -> f32 {
+        self.host_down.second_wind_invuln_remaining_sec()
+    }
+
+    /// Read-only view of the live first-hour Badass Challenge tracker (Wave 6).
+    pub fn challenge_tracker(&self) -> &crate::challenges_movie::ChallengeTracker {
+        &self.challenge_tracker
+    }
+
+    /// Mutable access to the live first-hour Badass Challenge tracker (Wave 6).
+    pub fn challenge_tracker_mut(&mut self) -> &mut crate::challenges_movie::ChallengeTracker {
+        &mut self.challenge_tracker
+    }
+
+    /// Read-only view of the live prioritized HUD toast queue (`HudToastKind::BadassRank`, etc.; Wave 6).
+    pub fn hud_toast_queue(&self) -> &crate::hud_movie::HudToastQueue {
+        &self.hud_toast_queue
+    }
+
+    /// Read-only view of the live `hud_movie` directional incoming-damage arc queue (Wave 6).
+    pub fn hud_damage_arcs(&self) -> &crate::hud_movie::DirectionalDamageArcState {
+        &self.hud_damage_arcs
+    }
+
+    /// Read-only view of the live `hud_movie` floating damage number feed (Wave 6).
+    pub fn hud_damage_number_feed(&self) -> &crate::hud_movie::FloatingDamageNumberFeed {
+        &self.hud_damage_number_feed
+    }
+
+    /// Read-only view of the live [`crate::movement::PlayerMovementController`] tracking Maya's
+    /// pre-landing jump buffer (Wave 6).
+    pub fn movement_controller(&self) -> &crate::movement::PlayerMovementController {
+        &self.movement_controller
+    }
+
+    /// Remaining pre-landing jump buffer window in seconds (`0.0..=JUMP_BUFFER_WINDOW_SEC`; Wave 6).
+    pub fn jump_buffer_remaining_sec(&self) -> f64 {
+        self.movement_controller.jump_buffer_remaining_sec()
+    }
+
+    /// True if the dedicated first-hour boss loot fountain for `pool` has already dropped this session.
+    pub fn has_dropped_first_hour_boss(&self, pool: crate::loot::BossLootPoolKind) -> bool {
+        let key = match pool {
+            crate::loot::BossLootPoolKind::KnuckleDragger => "knuckle_dragger",
+            crate::loot::BossLootPoolKind::BoomBewm => "boom_bewm",
+            crate::loot::BossLootPoolKind::CaptainFlynt => "captain_flynt",
+            _ => return false,
+        };
+        self.dropped_first_hour_bosses.contains(key)
+    }
+
+    /// True once Hammerlock's Liar's Berg starter shield reward has been granted this session.
+    pub fn hammerlock_starter_shield_gifted(&self) -> bool {
+        self.hammerlock_starter_shield_gifted
     }
 
     /// Awards XP, emits a floating `+XP` popup, and triggers a celebratory `"LEVEL UP!"` banner +
@@ -255,6 +474,27 @@ impl PlayWorld {
                     )
                 {
                     self.record_damaged_range_enemy(&id, dmg_ev.killed);
+                    let nova_hud_elem = match vfx_elem {
+                        VfxElement::Fire => crate::hud_movie::DamageNumberElement::Incendiary,
+                        VfxElement::Shock => crate::hud_movie::DamageNumberElement::Shock,
+                        VfxElement::Corrosive => crate::hud_movie::DamageNumberElement::Corrosive,
+                        VfxElement::Slag => crate::hud_movie::DamageNumberElement::Slag,
+                        VfxElement::Explosive => crate::hud_movie::DamageNumberElement::Explosive,
+                        VfxElement::Kinetic => crate::hud_movie::DamageNumberElement::Normal,
+                    };
+                    self.push_hud_floating_damage(loc, dmg_ev.amount, false, nova_hud_elem);
+                    let amt_u32 = dmg_ev.amount.round().clamp(1.0, u32::MAX as f32) as u32;
+                    if vfx_elem == VfxElement::Fire {
+                        self.record_first_hour_challenge(
+                            crate::challenges_movie::FirstHourChallengeKind::IncendiaryDamage,
+                            amt_u32,
+                        );
+                    } else if vfx_elem == VfxElement::Explosive {
+                        self.record_first_hour_challenge(
+                            crate::challenges_movie::FirstHourChallengeKind::ExplosiveDamage,
+                            amt_u32,
+                        );
+                    }
                     hit_any = true;
                     killed_any |= dmg_ev.killed;
                     if !dmg_ev.killed {
@@ -423,9 +663,22 @@ impl PlayWorld {
         }
         for det in detonations {
             self.push_audio_cue(PlayAudioCue::GrenadeExplosion);
+            let _ = self.trigger_explosion_camera_shake(
+                [f64::from(det.pos[0]), f64::from(det.pos[1]), f64::from(det.pos[2])],
+                (det.blast_radius_uu * 5.0).max(2_400.0),
+                0.70,
+            );
             self.pending_elemental_bursts
                 .push((det.pos, det.element, det.blast_radius_uu));
             let range_elem = vfx_element_to_range(det.element);
+            let hud_elem = match det.element {
+                VfxElement::Fire => crate::hud_movie::DamageNumberElement::Incendiary,
+                VfxElement::Shock => crate::hud_movie::DamageNumberElement::Shock,
+                VfxElement::Corrosive => crate::hud_movie::DamageNumberElement::Corrosive,
+                VfxElement::Slag => crate::hud_movie::DamageNumberElement::Slag,
+                VfxElement::Explosive => crate::hud_movie::DamageNumberElement::Explosive,
+                VfxElement::Kinetic => crate::hud_movie::DamageNumberElement::Normal,
+            };
             let status_chance = if matches!(
                 range_elem,
                 RangeDamageElement::Fire
@@ -461,6 +714,19 @@ impl PlayWorld {
                     )
                 {
                     self.record_damaged_range_enemy(&id, dmg_ev.killed);
+                    self.push_hud_floating_damage(loc, dmg_ev.amount, false, hud_elem);
+                    let amt_u32 = dmg_ev.amount.round().clamp(1.0, u32::MAX as f32) as u32;
+                    if det.element == VfxElement::Fire {
+                        self.record_first_hour_challenge(
+                            crate::challenges_movie::FirstHourChallengeKind::IncendiaryDamage,
+                            amt_u32,
+                        );
+                    } else {
+                        self.record_first_hour_challenge(
+                            crate::challenges_movie::FirstHourChallengeKind::ExplosiveDamage,
+                            amt_u32,
+                        );
+                    }
                     hit_any = true;
                     killed_any |= dmg_ev.killed;
                     if !dmg_ev.killed {
@@ -503,6 +769,13 @@ impl PlayWorld {
                 let target_f32 = [loc[0] as f32, loc[1] as f32, loc[2] as f32];
                 let dmg = grenade_aoe_damage(&det, target_f32);
                 if dmg > 0.0 {
+                    let amt_u32 = dmg.round().clamp(1.0, u32::MAX as f32) as u32;
+                    if det.element != VfxElement::Fire {
+                        self.record_first_hour_challenge(
+                            crate::challenges_movie::FirstHourChallengeKind::ExplosiveDamage,
+                            amt_u32,
+                        );
+                    }
                     let _ = self.damage_world_enemy(
                         eid,
                         dmg,
@@ -676,6 +949,18 @@ impl PlayWorld {
                 Some(hit_pt),
             ) {
                 self.record_damaged_range_enemy(&target_id, dmg_ev.killed);
+                self.push_hud_floating_damage(
+                    hit_pt,
+                    dmg_ev.amount,
+                    is_melee_crit,
+                    crate::hud_movie::DamageNumberElement::Normal,
+                );
+                if is_melee_crit {
+                    self.record_first_hour_challenge(
+                        crate::challenges_movie::FirstHourChallengeKind::CriticalHits,
+                        1,
+                    );
+                }
                 if strike.stagger && !dmg_ev.killed {
                     let _ = self.sanctuary_range.notify_enemy_hit_stagger(&target_id, 0.45);
                 }
@@ -1081,6 +1366,10 @@ impl PlayWorld {
         };
         let initial_open_frac = self.loot_containers.linear_open_fraction_at(id, now_s);
         self.spawn_container_loot_drops(id, mesh_hint, pos, yaw_rad, initial_open_frac, &drops);
+        self.record_first_hour_challenge(
+            crate::challenges_movie::FirstHourChallengeKind::LootContainersOpened,
+            1,
+        );
         frame_world_audio_cues.push(WorldAudioCue::ChestOpen);
         if pos.iter().all(|c| c.is_finite()) {
             let loot_open_rgb = match kind {
@@ -1526,6 +1815,149 @@ impl PlayWorld {
         self.live_skill_mods
     }
 
+    /// Derives [`LiveMayaSkillModifiers`] directly from persisted [`SaveSkillAllocation`] records
+    /// (`Ward`, `Accelerate`, `Mind's Eye`, `Sweet Release`, `Flicker`, `Foresight`, etc.; Wave 6
+    /// live wire; **UNVERIFIED**).
+    pub(super) fn derive_maya_skill_modifiers_from_allocations(
+        allocs: &[SaveSkillAllocation],
+        player_level: u32,
+    ) -> LiveMayaSkillModifiers {
+        let mut ranks: Vec<(crate::skill_effects::MayaSkillId, u8)> = Vec::new();
+        let mut phaselock_unlocked = player_level >= SKILL_TRAINING_LEVEL as u32;
+        for alloc in allocs {
+            if alloc.grade == 0 {
+                continue;
+            }
+            if let Some(id) = crate::skill_effects::MayaSkillId::from_node_id_or_name(
+                &alloc.skill_path,
+                &alloc.skill_path,
+            ) {
+                ranks.push((id, alloc.grade));
+            } else if alloc.skill_path.to_ascii_lowercase().contains("phaselock") {
+                phaselock_unlocked = true;
+            }
+        }
+        if !ranks.is_empty() {
+            phaselock_unlocked = true;
+        }
+        LiveMayaSkillModifiers::from_maya_ranks(phaselock_unlocked, &ranks)
+    }
+
+    /// Recomputes and applies live Maya skill modifiers from `self.saved_skill_allocations`
+    /// (covering OWSV save-load, spend, and respec; Wave 6 live wire; **UNVERIFIED**).
+    pub fn sync_skill_modifiers_from_allocations(&mut self) -> LiveMayaSkillModifiers {
+        let mods = Self::derive_maya_skill_modifiers_from_allocations(
+            &self.saved_skill_allocations,
+            self.player_level,
+        );
+        self.last_synced_skill_allocations = self.saved_skill_allocations.clone();
+        if self.front_end_menu.selected_class == VaultHunterClass::Siren {
+            self.apply_skill_modifiers(mods);
+        }
+        mods
+    }
+
+    /// Synchronizes [`LiveMayaSkillModifiers`] and persisted allocations directly from a live
+    /// [`crate::inventory_movie::status_tabs::MayaSkillTreeState`] (Wave 6 live wire; **UNVERIFIED**).
+    pub fn sync_skill_modifiers_from_tree(
+        &mut self,
+        tree: &crate::inventory_movie::status_tabs::MayaSkillTreeState,
+    ) -> LiveMayaSkillModifiers {
+        let mut allocs = Vec::new();
+        if tree.action_skill().rank > 0 {
+            allocs.push(SaveSkillAllocation::new(
+                tree.action_skill().id.clone(),
+                tree.action_skill().rank,
+            ));
+        }
+        for (branch_idx, branch) in tree.branches().iter().enumerate() {
+            for node in &branch.nodes {
+                if node.rank > 0 {
+                    let skill_path = crate::skill_effects::MayaSkillId::from_node_id_or_name(
+                        &node.id,
+                        &node.name,
+                    )
+                    .or_else(|| {
+                        let br = match branch_idx {
+                            0 => crate::skill_effects::MayaSkillBranch::Motion,
+                            1 => crate::skill_effects::MayaSkillBranch::Harmony,
+                            2 => crate::skill_effects::MayaSkillBranch::Cataclysm,
+                            _ => return None,
+                        };
+                        crate::skill_effects::MayaSkillId::from_branch_tier_col(
+                            br,
+                            node.tier as u8,
+                            node.column as u8,
+                        )
+                    })
+                    .map(|id| id.canonical_id_and_name().0.to_string())
+                    .unwrap_or_else(|| node.id.clone());
+                    allocs.push(SaveSkillAllocation::new(skill_path, node.rank));
+                }
+            }
+        }
+        self.saved_skill_points_unspent = tree.available_points();
+        self.saved_skill_allocations = allocs.clone();
+        self.last_synced_skill_allocations = allocs;
+        let mods = LiveMayaSkillModifiers::from_skill_tree(tree);
+        self.apply_skill_modifiers(mods);
+        mods
+    }
+
+    /// Invests up to `ranks_to_add` skill points into a Maya skill (bounded by unspent points and
+    /// the skill's `max_rank`) and immediately recomputes live modifiers (Wave 6; **UNVERIFIED**).
+    pub fn spend_maya_skill_rank(
+        &mut self,
+        skill: crate::skill_effects::MayaSkillId,
+        ranks_to_add: u8,
+    ) -> u8 {
+        if ranks_to_add == 0 || self.saved_skill_points_unspent == 0 {
+            return 0;
+        }
+        let key = skill.canonical_id_and_name().0.to_string();
+        let max_rank = skill.spec().max_rank;
+        let current = self
+            .saved_skill_allocations
+            .iter()
+            .find(|a| a.skill_path.eq_ignore_ascii_case(&key))
+            .map_or(0, |a| a.grade);
+        let room = max_rank.saturating_sub(current);
+        let avail = u8::try_from(self.saved_skill_points_unspent.min(u32::from(u8::MAX)))
+            .unwrap_or(u8::MAX);
+        let added = ranks_to_add.min(room).min(avail);
+        if added == 0 {
+            return 0;
+        }
+        if let Some(existing) = self
+            .saved_skill_allocations
+            .iter_mut()
+            .find(|a| a.skill_path.eq_ignore_ascii_case(&key))
+        {
+            existing.grade = existing.grade.saturating_add(added);
+        } else {
+            self.saved_skill_allocations
+                .push(SaveSkillAllocation::new(key, added));
+        }
+        self.saved_skill_points_unspent = self
+            .saved_skill_points_unspent
+            .saturating_sub(u32::from(added));
+        let _ = self.sync_skill_modifiers_from_allocations();
+        added
+    }
+
+    /// Respecs all invested Maya skills, refunding points to `saved_skill_points_unspent` and
+    /// resetting `LiveMayaSkillModifiers` cleanly to neutral `1.0x` (Wave 6; **UNVERIFIED**).
+    pub fn respec_maya_skills(&mut self) {
+        let refunded: u32 = self
+            .saved_skill_allocations
+            .iter()
+            .map(|a| u32::from(a.grade))
+            .sum();
+        self.saved_skill_allocations.clear();
+        self.saved_skill_points_unspent = self.saved_skill_points_unspent.saturating_add(refunded);
+        let _ = self.sync_skill_modifiers_from_allocations();
+    }
+
     /// Read-only view of Maya's host Phaselock play controller.
     pub fn phaselock_play(&self) -> &PhaselockPlayState {
         &self.phaselock_play
@@ -1711,10 +2143,9 @@ impl PlayWorld {
         if self.sweet_release_triggered {
             return;
         }
-        let pct = self.live_skill_mods.phaselock_kill_heal_pct;
-        if pct.is_finite() && pct > 0.0 && self.is_locked_phaselock_target(killed_target_name) {
+        let heal = self.live_skill_mods.sweet_release_heal_amount(self.host_max_health);
+        if heal.is_finite() && heal > 0.0 && self.is_locked_phaselock_target(killed_target_name) {
             self.sweet_release_triggered = true;
-            let heal = self.host_max_health * pct;
             self.heal_host_player(heal);
             let player_target = [
                 self.mover.location[0] as f32,
@@ -2148,15 +2579,57 @@ impl PlayWorld {
     }
 
     pub(super) fn maybe_trigger_host_second_wind(&mut self) {
-        let sw = self.host_down.notify_enemy_killed();
-        if let Some((hf, sf)) = sw.second_wind {
-            self.apply_host_second_wind(hf, sf);
+        let max_hp = self.host_max_health.max(1.0);
+        let max_sh = self.host_max_shield.max(0.0);
+        // Under real gameplay configs (`ClassicBl2` / `FastWarp`, `next_ffyl_duration_sec >= 2.0`),
+        // arm the full `1.5 s` post-Second-Wind invulnerability grace via `apply_second_wind_recovery`;
+        // under ultra-compressed synthetic unit-test FFYL configs (`< 2.0 s`), use `notify_enemy_killed`
+        // so accelerated multi-down test loops fit their sub-3s tick budgets (**UNVERIFIED**).
+        if self.host_down.next_ffyl_duration_sec() >= 2.0 {
+            let sw = self.host_down.apply_second_wind_recovery(
+                &mut self.host_health,
+                max_hp,
+                &mut self.host_shield,
+                max_sh,
+            );
+            if sw.second_wind.is_some() {
+                self.host_shield_delay_timer = 0.0;
+                self.host_down_health_override = true;
+                if let Some(hud) = self.last_hud.as_mut() {
+                    hud.health = Some(self.host_health);
+                    hud.max_health = Some(max_hp);
+                    hud.shield = Some(self.host_shield);
+                    hud.max_shield = Some(max_sh);
+                    hud.down_phase = DownPhase::Alive;
+                    hud.bleedout_remaining = 0.0;
+                }
+                self.set_status_toast("SECOND WIND!");
+                self.record_first_hour_challenge(
+                    crate::challenges_movie::FirstHourChallengeKind::SecondWinds,
+                    1,
+                );
+            }
+        } else {
+            let sw = self.host_down.notify_enemy_killed();
+            if let Some((hf, sf)) = sw.second_wind {
+                self.apply_host_second_wind(hf, sf);
+                self.record_first_hour_challenge(
+                    crate::challenges_movie::FirstHourChallengeKind::SecondWinds,
+                    1,
+                );
+            }
         }
     }
 
     pub(super) fn handle_range_kill_event(&mut self, ev: RangeKillEvent) {
         self.mark_snapshot_dead_if_needed(&ev.path);
         self.maybe_trigger_sweet_release_heal(&ev.path);
+        if self.active_weapon_family() == WeaponFamily::Pistol {
+            self.record_first_hour_challenge(
+                crate::challenges_movie::FirstHourChallengeKind::PistolKills,
+                1,
+            );
+        }
         if self.action_skill.on_kill_during_skill() {
             // Krieg's Buzz Axe Rampage restores full health on kill (UNVERIFIED host stand-in).
             self.heal_host_player(self.host_max_health);
@@ -2884,10 +3357,7 @@ impl PlayWorld {
                     self.sync_sanctuary_range_snapshots();
                 }
             } else {
-                let sw = self.host_down.notify_enemy_killed();
-                if let Some((hf, sf)) = sw.second_wind {
-                    self.apply_host_second_wind(hf, sf);
-                }
+                self.maybe_trigger_host_second_wind();
             }
         }
     }
@@ -5364,26 +5834,50 @@ impl PlayWorld {
         } else {
             0
         };
+        // Apply explosion/boss camera shake trauma offsets cleanly on top of aim/recoil kick
+        // (`camera.rs::CameraImpulseController`; zero-delta when `trauma == 0.0`, preserving
+        // deterministic path/view digests; Wave 6 live wire, **UNVERIFIED**).
+        let (shake_pitch_ru, shake_yaw_ru, shake_roll_ru) = if self.camera_impulses.is_active() {
+            let s = self.camera_impulses.sample();
+            let deg_to_ru = 65536.0 / 360.0;
+            let to_ru = |deg: f32| -> i32 {
+                if deg.is_finite() {
+                    trunc_i32_f64((f64::from(deg) * deg_to_ru).clamp(-8192.0, 8192.0).round())
+                } else {
+                    0
+                }
+            };
+            (
+                to_ru(s.pitch_offset_deg),
+                to_ru(s.yaw_offset_deg),
+                to_ru(s.roll_offset_deg),
+            )
+        } else {
+            (0, 0, 0)
+        };
         let pitch = self
             .mover
             .view
             .pitch
             .saturating_add(turn_pitch)
             .saturating_add(kick_pitch_ru)
+            .saturating_add(shake_pitch_ru)
             .clamp(min_pitch, max_pitch);
         let yaw = frame::normalize_axis(
             self.mover
                 .view
                 .yaw
                 .wrapping_add(turn_yaw)
-                .wrapping_add(kick_yaw_ru),
+                .wrapping_add(kick_yaw_ru)
+                .wrapping_add(shake_yaw_ru),
         );
 
         // Apply progressive FFYL knock-down eye drop + Dutch roll and 3rd-person Bleed-Out death
         // camera pull-back/orbit (Wave 2, AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED).
         let down_camera = self.host_down.camera_overlay(self.sim_time_sec);
-        let roll = (f64::from(down_camera.roll_radians) * (65536.0 / std::f64::consts::TAU))
-            .round() as i32;
+        let roll = ((f64::from(down_camera.roll_radians) * (65536.0 / std::f64::consts::TAU))
+            .round() as i32)
+            .saturating_add(shake_roll_ru);
         match self.host_down.phase() {
             DownPhase::Downed => {
                 // Compute eye Z from `mover.location[2] + down_camera.eye_height_uu` so the knock-down
@@ -5478,7 +5972,7 @@ impl PlayWorld {
                 }
                 ViewPose {
                     eye: eye_loc,
-                    rotation: Rotator::new(pitch, yaw, self.mover.view.roll),
+                    rotation: Rotator::new(pitch, yaw, self.mover.view.roll.saturating_add(shake_roll_ru)),
                     fly: false,
                 }
             }

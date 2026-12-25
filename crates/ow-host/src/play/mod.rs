@@ -1872,6 +1872,37 @@ pub struct PlayWorld {
     last_weather_exposure: f32,
     /// Latest classified floor [`crate::audio::FootstepSurface`] from `Mover::ground_source()`.
     last_footstep_surface: crate::audio::FootstepSurface,
+    /// Snapshot of `saved_skill_allocations` last synchronized into `live_skill_mods` so save-load,
+    /// spend, and respec update live modifiers automatically without clobbering direct test overrides
+    /// (Wave 6 live wire; **UNVERIFIED**).
+    last_synced_skill_allocations: Vec<SaveSkillAllocation>,
+    /// Live camera impulse & explosion trauma shake controller (`camera.rs::CombatCameraFeel::add_explosion_shake`;
+    /// Wave 6 live wire; **UNVERIFIED** host feel).
+    camera_impulses: crate::camera::CombatCameraFeel,
+    /// In-flight enemy explosive rockets (e.g. Three Horns `BanditTechnical` rocket volleys) tracked
+    /// separately so `ActiveEnemyProjectile`'s struct layout stays unchanged (Wave 6; **UNVERIFIED**).
+    enemy_explosive_rockets: Vec<ActiveEnemyProjectile>,
+    /// Idempotent per-boss drop keys (`"knuckle_dragger"`, `"boom_bewm"`, `"captain_flynt"`) ensuring
+    /// `spawn_first_hour_boss_loot` never double-drops (Wave 6 live wire; **UNVERIFIED**).
+    dropped_first_hour_bosses: DetSet<String>,
+    /// Idempotent latch ensuring Hammerlock's Liar's Berg starter shield reward is granted once
+    /// (Wave 6 live wire; **UNVERIFIED**).
+    hammerlock_starter_shield_gifted: bool,
+    /// Live first-hour Badass Rank & Challenge tracker advancing on kills, crits, elemental damage,
+    /// loot opens, Second Winds, and Three Horns vehicle roadkills (Wave 6 live wire; **UNVERIFIED**).
+    challenge_tracker: crate::challenges_movie::ChallengeTracker,
+    /// Live prioritized HUD toast queue emitting `HudToastKind::BadassRank` / `ChallengeCompleted`
+    /// notifications (Wave 6 live wire; **UNVERIFIED**).
+    hud_toast_queue: crate::hud_movie::HudToastQueue,
+    /// Live `hud_movie` directional incoming-damage arc state synced alongside overlay arcs
+    /// (Wave 6 live wire; **UNVERIFIED**).
+    hud_damage_arcs: crate::hud_movie::DirectionalDamageArcState,
+    /// Live `hud_movie` floating damage number feed (`CRITICAL!`, elemental hues) emitted on enemy
+    /// hits (Wave 6 live wire; **UNVERIFIED**).
+    hud_damage_number_feed: crate::hud_movie::FloatingDamageNumberFeed,
+    /// Live [`crate::movement::PlayerMovementController`] tracking Maya's pre-landing jump buffer
+    /// (`JUMP_BUFFER_WINDOW_SEC`) alongside `mover` (Wave 6 live wire; **UNVERIFIED**).
+    movement_controller: crate::movement::PlayerMovementController,
 }
 
 /// Shared handle exposing [`crate::missions_movie::MissionTurnInState`] between [`PlayWorld`] and

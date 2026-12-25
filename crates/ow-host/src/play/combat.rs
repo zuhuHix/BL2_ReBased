@@ -865,7 +865,9 @@ impl PlayWorld {
             let (status_dps, status_chance) = if let Some(spec) = scaled_status {
                 (spec.dps, normalize_card_status_chance(spec.base_chance as f32))
             } else {
-                (card_dps, card_chance)
+                let scaled_card_chance =
+                    (card_chance * (elem_chance_mult as f32)).clamp(0.0, 1.0);
+                (card_dps, scaled_card_chance)
             };
             // Scale critical bonus by Maya's live skill crit multiplier (`apply_elemental_damage` applies base 2.0x).
             let raw_scaled = if is_crit && crit_skill_mult.is_finite() && crit_skill_mult > 0.0 {
@@ -883,6 +885,33 @@ impl PlayWorld {
                 Some(hit.point),
             ) {
                 self.record_damaged_range_enemy(&name, dmg_ev.killed);
+                let hud_elem = match range_elem {
+                    RangeDamageElement::Fire => crate::hud_movie::DamageNumberElement::Incendiary,
+                    RangeDamageElement::Shock => crate::hud_movie::DamageNumberElement::Shock,
+                    RangeDamageElement::Corrosive => crate::hud_movie::DamageNumberElement::Corrosive,
+                    RangeDamageElement::Slag => crate::hud_movie::DamageNumberElement::Slag,
+                    RangeDamageElement::Explosive => crate::hud_movie::DamageNumberElement::Explosive,
+                    RangeDamageElement::Kinetic => crate::hud_movie::DamageNumberElement::Normal,
+                };
+                self.push_hud_floating_damage(hit.point, dmg_ev.amount, dmg_ev.is_critical, hud_elem);
+                if dmg_ev.is_critical {
+                    self.record_first_hour_challenge(
+                        crate::challenges_movie::FirstHourChallengeKind::CriticalHits,
+                        1,
+                    );
+                }
+                let amt_u32 = dmg_ev.amount.round().clamp(1.0, u32::MAX as f32) as u32;
+                if range_elem == RangeDamageElement::Fire {
+                    self.record_first_hour_challenge(
+                        crate::challenges_movie::FirstHourChallengeKind::IncendiaryDamage,
+                        amt_u32,
+                    );
+                } else if range_elem == RangeDamageElement::Explosive {
+                    self.record_first_hour_challenge(
+                        crate::challenges_movie::FirstHourChallengeKind::ExplosiveDamage,
+                        amt_u32,
+                    );
+                }
                 self.maybe_trigger_maya_cloud_kill(hit.point);
                 let tbl = self.sanctuary_range.pawn_health_table();
                 self.target_registry.sync_range_health(&tbl);
@@ -1657,6 +1686,11 @@ impl PlayWorld {
                         self.apply_splash_hit(step, sh, source_id);
                     }
                     if let Some(exp) = ih.explosion_vfx {
+                        let _ = self.trigger_explosion_camera_shake(
+                            exp.origin,
+                            (exp.radius as f32 * 5.0).max(2_200.0),
+                            0.65,
+                        );
                         frame_visuals.explosions.push(exp);
                     }
                     if is_elemental {
@@ -1724,6 +1758,13 @@ impl PlayWorld {
             }
             for sh in &rep.splash_hits {
                 self.apply_splash_hit(step, sh, source_id);
+            }
+            for exp in &rep.explosions {
+                let _ = self.trigger_explosion_camera_shake(
+                    exp.origin,
+                    (exp.radius as f32 * 5.0).max(2_200.0),
+                    0.65,
+                );
             }
             frame_visuals.explosions.extend(rep.explosions);
             frame_visuals.samples = rep.render_samples;
@@ -1942,6 +1983,44 @@ impl PlayWorld {
                 self.early_campaign_floating_damage.remove(0);
             }
             self.early_campaign_floating_damage.push(popup);
+            let hud_elem = match element {
+                Some(crate::ai::ElementalDotKind::Fire) => {
+                    crate::hud_movie::DamageNumberElement::Incendiary
+                }
+                Some(crate::ai::ElementalDotKind::Shock) => {
+                    crate::hud_movie::DamageNumberElement::Shock
+                }
+                Some(crate::ai::ElementalDotKind::Corrosive) => {
+                    crate::hud_movie::DamageNumberElement::Corrosive
+                }
+                Some(crate::ai::ElementalDotKind::Slag) => {
+                    crate::hud_movie::DamageNumberElement::Slag
+                }
+                None => crate::hud_movie::DamageNumberElement::Normal,
+            };
+            self.push_hud_floating_damage(
+                [
+                    f64::from(popup_pos[0]),
+                    f64::from(popup_pos[1]),
+                    f64::from(popup_pos[2]),
+                ],
+                outcome.total_damage,
+                is_crit,
+                hud_elem,
+            );
+            if is_crit {
+                self.record_first_hour_challenge(
+                    crate::challenges_movie::FirstHourChallengeKind::CriticalHits,
+                    1,
+                );
+            }
+            if element == Some(crate::ai::ElementalDotKind::Fire) {
+                let amt_u32 = outcome.total_damage.round().clamp(1.0, u32::MAX as f32) as u32;
+                self.record_first_hour_challenge(
+                    crate::challenges_movie::FirstHourChallengeKind::IncendiaryDamage,
+                    amt_u32,
+                );
+            }
         }
         let target_name = world_enemy_target_name(entity_id);
         if let Some(entry) = self
@@ -2062,10 +2141,7 @@ impl PlayWorld {
         if let Some(exp) = loot {
             self.award_player_xp(exp.xp_awarded);
             if let Some(pool) = boss_pool_opt {
-                let yaw = f64::from(self.mover.view.yaw) * (std::f64::consts::TAU / 65536.0);
-                let _ = self
-                    .loot
-                    .spawn_boss_pool_loot(pool, feet_pos, yaw, enemy_level.max(1));
+                let _ = self.maybe_spawn_first_hour_boss_loot(pool, feet_pos, enemy_level.max(1));
                 boss_pool_spawned = true;
             } else {
                 if exp.cash_amount > 0 && exp.origin.iter().all(|c| c.is_finite()) {
@@ -2153,18 +2229,38 @@ impl PlayWorld {
         }
         if !boss_pool_spawned && !pending_boss_drop_positions.is_empty() {
             let pool = boss_pool_opt.unwrap_or(crate::loot::BossLootPoolKind::KnuckleDragger);
-            let yaw = f64::from(self.mover.view.yaw) * (std::f64::consts::TAU / 65536.0);
             for drop_pos in pending_boss_drop_positions {
                 if drop_pos.iter().all(|c| c.is_finite()) {
-                    let snapped_z = self.snap_story_actor_feet_z(drop_pos);
-                    let _ = self.loot.spawn_boss_pool_loot(
-                        pool,
-                        [drop_pos[0], drop_pos[1], snapped_z],
-                        yaw,
-                        enemy_level.max(1),
-                    );
+                    let _ = self.maybe_spawn_first_hour_boss_loot(pool, drop_pos, enemy_level.max(1));
                 }
             }
+        }
+        // Advance first-hour Badass challenges for kills (pistol / Bullymong / Bandit; Wave 6).
+        if self.active_weapon_family() == WeaponFamily::Pistol {
+            self.record_first_hour_challenge(
+                crate::challenges_movie::FirstHourChallengeKind::PistolKills,
+                1,
+            );
+        }
+        match archetype {
+            crate::ai::WorldEnemyKind::BullymongMonglet
+            | crate::ai::WorldEnemyKind::BullymongAdult
+            | crate::ai::WorldEnemyKind::BossKnuckleDragger => {
+                self.record_first_hour_challenge(
+                    crate::challenges_movie::FirstHourChallengeKind::BullymongKills,
+                    1,
+                );
+            }
+            crate::ai::WorldEnemyKind::MarauderRanged
+            | crate::ai::WorldEnemyKind::PsychoMelee
+            | crate::ai::WorldEnemyKind::BossBoomBewm
+            | crate::ai::WorldEnemyKind::BossCaptainFlynt => {
+                self.record_first_hour_challenge(
+                    crate::challenges_movie::FirstHourChallengeKind::BanditKills,
+                    1,
+                );
+            }
+            _ => {}
         }
 
         self.maybe_trigger_host_second_wind();
@@ -2382,6 +2478,15 @@ impl PlayWorld {
                         VfxElement::Fire,
                         tel.radius_uu.clamp(120.0, 420.0),
                     ));
+                    let _ = self.trigger_explosion_camera_shake(
+                        [
+                            f64::from(tel.origin[0]),
+                            f64::from(tel.origin[1]),
+                            f64::from(tel.origin[2]),
+                        ],
+                        tel.radius_uu.max(850.0),
+                        0.50,
+                    );
                 }
                 crate::ai::BossTelegraphKind::BigBerthaCannon => {
                     self.pending_elemental_bursts.push((
@@ -2389,6 +2494,22 @@ impl PlayWorld {
                         VfxElement::Explosive,
                         120.0,
                     ));
+                }
+                crate::ai::BossTelegraphKind::TechnicalRocketVolley => {
+                    self.pending_elemental_bursts.push((
+                        tel.origin,
+                        VfxElement::Explosive,
+                        140.0,
+                    ));
+                    let _ = self.trigger_explosion_camera_shake(
+                        [
+                            f64::from(tel.origin[0]),
+                            f64::from(tel.origin[1]),
+                            f64::from(tel.origin[2]),
+                        ],
+                        1_800.0,
+                        0.45,
+                    );
                 }
                 crate::ai::BossTelegraphKind::BewmGrenade => {
                     self.push_audio_cue(PlayAudioCue::GrenadeThrow);
@@ -2422,6 +2543,7 @@ impl PlayWorld {
                     let burst_r = if is_flynt_cloak_active { 220.0 } else { 140.0 };
                     self.pending_elemental_bursts
                         .push((hit.origin, VfxElement::Fire, burst_r));
+                    let _ = self.trigger_explosion_camera_shake(origin, 900.0, 0.72);
                 }
                 // Blazing charge shockwave pushes the player radially outward (`UNVERIFIED` host stand-in).
                 if is_flynt_cloak_active && hit.damage >= 18.0 && !self.vehicles.is_driving() {
@@ -2528,7 +2650,7 @@ impl PlayWorld {
             frame_visuals
                 .elemental_tracers
                 .push((shot.origin, end, tracer_elem));
-            self.enemy_projectiles.push(ActiveEnemyProjectile {
+            let proj = ActiveEnemyProjectile {
                 origin: shot.origin,
                 position: [
                     f64::from(shot.origin[0]),
@@ -2543,7 +2665,15 @@ impl PlayWorld {
                 damage: shot.damage,
                 element: shot.element,
                 remaining_sec: ENEMY_PROJ_MAX_LIFETIME_SEC,
-            });
+            };
+            if shot.projectile_kind == crate::ai::EnemyProjectileKind::TechnicalRocket {
+                if self.enemy_explosive_rockets.len() >= MAX_ACTIVE_ENEMY_PROJECTILES {
+                    self.enemy_explosive_rockets.remove(0);
+                }
+                self.enemy_explosive_rockets.push(proj);
+            } else {
+                self.enemy_projectiles.push(proj);
+            }
         }
 
         // Advance enemy ballistic boulders (`self.enemy_projectile_world`) strictly against
@@ -2620,6 +2750,11 @@ impl PlayWorld {
                     ];
                     if exp.element == DamageElement::Explosive {
                         self.push_audio_cue(PlayAudioCue::GrenadeExplosion);
+                        let _ = self.trigger_explosion_camera_shake(
+                            exp.origin,
+                            (exp.radius as f32 * 5.0).max(2_200.0),
+                            0.85,
+                        );
                         self.pending_elemental_bursts.push((
                             exp_pos_f32,
                             VfxElement::Explosive,
@@ -2678,6 +2813,11 @@ impl PlayWorld {
             );
             for det in gre_rep.detonations {
                 self.push_audio_cue(PlayAudioCue::GrenadeExplosion);
+                let _ = self.trigger_explosion_camera_shake(
+                    [f64::from(det.pos[0]), f64::from(det.pos[1]), f64::from(det.pos[2])],
+                    (det.blast_radius_uu * 5.0).max(2_000.0),
+                    0.65,
+                );
                 self.pending_elemental_bursts
                     .push((det.pos, det.element, det.blast_radius_uu));
                 frame_visuals.explosions.push(ExplosionVfxEvent {
@@ -2733,6 +2873,43 @@ impl PlayWorld {
             proj.position = next;
             true
         });
+        let mut rocket_impacts: Vec<[f64; 3]> = Vec::new();
+        self.enemy_explosive_rockets.retain_mut(|proj| {
+            proj.remaining_sec -= dt_sec;
+            if proj.remaining_sec <= 0.0 {
+                rocket_impacts.push(proj.position);
+                return false;
+            }
+            let next = [
+                proj.position[0] + proj.velocity[0] * dt_f64,
+                proj.position[1] + proj.velocity[1] * dt_f64,
+                proj.position[2] + proj.velocity[2] * dt_f64,
+            ];
+            let dx = next[0] - player_center[0];
+            let dy = next[1] - player_center[1];
+            let dz = next[2] - player_center[2];
+            if dx * dx + dy * dy + dz * dz <= hit_r2 {
+                hits_to_apply.push((
+                    proj.damage,
+                    [f64::from(proj.origin[0]), f64::from(proj.origin[1]), f64::from(proj.origin[2])],
+                ));
+                rocket_impacts.push(next);
+                return false;
+            }
+            proj.position = next;
+            true
+        });
+        for imp in rocket_impacts {
+            if imp.iter().all(|c| c.is_finite()) {
+                self.push_audio_cue(PlayAudioCue::GrenadeExplosion);
+                self.pending_elemental_bursts.push((
+                    [imp[0] as f32, imp[1] as f32, imp[2] as f32],
+                    VfxElement::Explosive,
+                    220.0,
+                ));
+                let _ = self.trigger_explosion_camera_shake(imp, 2_000.0, 0.72);
+            }
+        }
         for (dmg, orig) in hits_to_apply {
             self.apply_incoming_ai_enemy_damage(
                 dmg,
@@ -3280,6 +3457,7 @@ impl PlayWorld {
             }
             if killed {
                 self.notify_phaselock_target_killed(target_name);
+                self.maybe_trigger_sweet_release_heal(target_name);
             }
             if let Some(entry) = self
                 .target_registry
@@ -3922,6 +4100,16 @@ impl PlayWorld {
                     VfxElement::Explosive,
                     shot.explosive_radius_uu,
                 ));
+                let _ = self.trigger_explosion_camera_shake(
+                    impact,
+                    (shot.explosive_radius_uu * 2.5).max(800.0),
+                    0.55,
+                );
+                let amt_u32 = shot.damage.round().clamp(1.0, u32::MAX as f32) as u32;
+                self.record_first_hour_challenge(
+                    crate::challenges_movie::FirstHourChallengeKind::ExplosiveDamage,
+                    amt_u32,
+                );
                 self.damage_enemies_in_radius(
                     impact,
                     f64::from(shot.explosive_radius_uu),
@@ -3958,9 +4146,16 @@ impl PlayWorld {
             if ram_dmg > 0.0 {
                 let pos = veh.position;
                 let ram_radius = f64::from(veh.chassis.half_extents_uu()[0]) + 56.0;
+                let kills_before = self.stats.borrow().combat_kills;
                 if self.damage_nearest_enemy_at(pos, ram_radius, ram_dmg, None) {
                     self.vehicle_ram_cooldown_sec = 0.35;
                     self.set_status_toast("ROADKILL!");
+                    if self.stats.borrow().combat_kills > kills_before {
+                        self.record_first_hour_challenge(
+                            crate::challenges_movie::FirstHourChallengeKind::VehicleRoadkills,
+                            1,
+                        );
+                    }
                 }
             }
         }
