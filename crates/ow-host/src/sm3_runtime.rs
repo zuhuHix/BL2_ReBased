@@ -1537,22 +1537,26 @@ impl Sm3UniformParamLookup for MaterialParamLookup<'_> {
             }
             if name.eq_ignore_ascii_case("sky_brightness")
                 && let Some(v) = self.frame.sky_brightness_override
+                && v.is_finite()
             {
                 return Some(v);
             }
             if (name.eq_ignore_ascii_case("p_CouldBrightness")
                 || name.eq_ignore_ascii_case("p_CloudBrightness"))
                 && let Some(v) = self.frame.cloud_brightness_override
+                && v.is_finite()
             {
                 return Some(v);
             }
             if name.eq_ignore_ascii_case("cloud_cap_opacity")
                 && let Some(v) = self.frame.cloud_cap_opacity_override
+                && v.is_finite()
             {
                 return Some(v);
             }
             if name.eq_ignore_ascii_case("Sun_spot_brightness")
                 && let Some(v) = self.frame.sun_spot_brightness_override
+                && v.is_finite()
             {
                 return Some(v);
             }
@@ -1689,6 +1693,11 @@ pub fn pack_sm3_constants(
     } else {
         1.0
     };
+    let time_sec = if frame.time_sec.is_finite() {
+        frame.time_sec
+    } else {
+        0.0
+    };
 
     for param in &compiled.param_map {
         let base = usize::from(param.base_index);
@@ -1699,7 +1708,7 @@ pub fn pack_sm3_constants(
                     let val = exprs
                         .pixel_vectors
                         .get(vec_idx)
-                        .map(|e| e.eval_vec4(&lookup, frame.time_sec, frame.time_sec))
+                        .map(|e| e.eval_vec4(&lookup, time_sec, time_sec))
                         .unwrap_or([0.0, 0.0, 0.0, 1.0]);
                     set_c(&mut c_regs, base, val);
                 } else if let Some(sc_group) =
@@ -1708,7 +1717,7 @@ pub fn pack_sm3_constants(
                     let mut packed = [0.0f32; 4];
                     for lane in 0..4 {
                         if let Some(e) = exprs.pixel_scalars.get(sc_group * 4 + lane) {
-                            packed[lane] = e.eval_scalar(&lookup, frame.time_sec, frame.time_sec);
+                            packed[lane] = e.eval_scalar(&lookup, time_sec, time_sec);
                         }
                     }
                     set_c(&mut c_regs, base, packed);
@@ -1894,7 +1903,30 @@ pub fn pack_sm3_constants(
                 } else if param.name.eq_ignore_ascii_case("SpotAngles") {
                     set_c(&mut c_regs, base, [0.0, 1.0, 0.0, 0.0]);
                 } else if param.name.eq_ignore_ascii_case("Time") {
-                    set_c(&mut c_regs, base, [frame.time_sec; 4]);
+                    set_c(&mut c_regs, base, [time_sec; 4]);
+                } else if param.name.eq_ignore_ascii_case("MatInverseGamma") {
+                    // UE3 inverse display gamma (`1 / 2.2`; prevents `pow(x, 0.0) = 1.0` washout; UNVERIFIED).
+                    const INV_GAMMA: f32 = 1.0 / 2.2;
+                    set_c(&mut c_regs, base, [INV_GAMMA, INV_GAMMA, INV_GAMMA, 1.0]);
+                } else if param.name.eq_ignore_ascii_case("LocalToWorldMatrix") {
+                    // Identity 3x3 + batch world center fallback so world-space transforms never collapse to zero (UNVERIFIED).
+                    let rows: [[f32; 4]; 4] = [
+                        [1.0, 0.0, 0.0, 0.0],
+                        [0.0, 1.0, 0.0, 0.0],
+                        [0.0, 0.0, 1.0, 0.0],
+                        [
+                            batch.object_center_radius[0],
+                            batch.object_center_radius[1],
+                            batch.object_center_radius[2],
+                            1.0,
+                        ],
+                    ];
+                    for (row_idx, row) in rows.iter().take(count.min(4)).enumerate() {
+                        set_c(&mut c_regs, base + row_idx, *row);
+                    }
+                } else if param.name.eq_ignore_ascii_case("ObjectOrientation") {
+                    // Default unit Z-up object orientation so `normalize(ObjectOrientation)` never NaNs (UNVERIFIED).
+                    set_c(&mut c_regs, base, [0.0, 0.0, 1.0, 0.0]);
                 }
             }
             Sm3ParamRegSet::Bool => {
@@ -3703,7 +3735,10 @@ fn create_fallback_cube_texture(
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    let pixels: [u8; 24] = [128, 128, 128, 255].repeat(6).try_into().unwrap();
+    const FALLBACK_CUBE_PIXELS: [u8; 24] = [
+        128, 128, 128, 255, 128, 128, 128, 255, 128, 128, 128, 255, 128, 128, 128, 255, 128, 128,
+        128, 255, 128, 128, 128, 255,
+    ];
     queue.write_texture(
         wgpu::TexelCopyTextureInfo {
             texture: &tex,
@@ -3711,7 +3746,7 @@ fn create_fallback_cube_texture(
             origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,
         },
-        &pixels,
+        &FALLBACK_CUBE_PIXELS,
         wgpu::TexelCopyBufferLayout {
             offset: 0,
             bytes_per_row: Some(4),
@@ -5127,24 +5162,44 @@ pub fn generate_skinned_adapter_vs_wgsl(
     compiled_ps: &CompiledSm3Shader,
     mode: Sm3AdapterMode,
 ) -> String {
+    let has_color0 = compiled_ps
+        .inputs
+        .iter()
+        .any(|i| i.semantic == Sm3Semantic::Color && i.usage_index == 0);
+    let has_color1 = compiled_ps
+        .inputs
+        .iter()
+        .any(|i| i.semantic == Sm3Semantic::Color && i.usage_index == 1);
+    let semantics = Sm3AdapterSemantics {
+        color0: if has_color0 && has_color1 {
+            Sm3Color0Role::WorldTangent
+        } else {
+            Sm3Color0Role::VColor
+        },
+        color1: Sm3Color1Role::WorldNormal,
+        vcolor_texcoord: None,
+    };
+    generate_skinned_adapter_vs_wgsl_with_semantics(compiled_ps, mode, semantics)
+}
+
+/// Like [`generate_skinned_adapter_vs_wgsl`], using explicit [`Sm3AdapterSemantics`] resolved from
+/// the paired `FGPUSkinVertexFactory` vertex shader and preserving per-vertex tangent `handedness`
+/// in `COLOR1.w` (`vec4<f32>(wn, handedness)`) so mirrored skeletal UV halves compute valid
+/// normal-map bitangents (`UNVERIFIED` against live `Borderlands2.exe`).
+pub fn generate_skinned_adapter_vs_wgsl_with_semantics(
+    compiled_ps: &CompiledSm3Shader,
+    mode: Sm3AdapterMode,
+    semantics: Sm3AdapterSemantics,
+) -> String {
     let bp_tc4_translated_world = ps_uses_camera_world_pos(compiled_ps);
     let mut loc_semantics: BTreeMap<u32, (Sm3Semantic, u8)> = BTreeMap::new();
-    let mut has_color0 = false;
-    let mut has_color1 = false;
     for inp in &compiled_ps.inputs {
-        if inp.semantic == Sm3Semantic::Color && inp.usage_index == 0 {
-            has_color0 = true;
-        }
-        if inp.semantic == Sm3Semantic::Color && inp.usage_index == 1 {
-            has_color1 = true;
-        }
         if let Some(loc) = inp.wgsl_location {
             loc_semantics
                 .entry(loc)
                 .or_insert((inp.semantic, inp.usage_index));
         }
     }
-    let color0_is_tangent = has_color0 && has_color1;
 
     let mut out = String::with_capacity(2048);
     out.push_str(
@@ -5220,9 +5275,17 @@ pub fn generate_skinned_adapter_vs_wgsl(
     );
     for (&loc, &(sem, idx)) in &loc_semantics {
         let expr: &str = match (sem, idx, mode) {
-            (Sm3Semantic::Color, 0, _) if color0_is_tangent => "vec4<f32>(wt, 0.0)",
+            (Sm3Semantic::Color, 0, _) if semantics.color0 == Sm3Color0Role::WorldTangent => {
+                "vec4<f32>(wt, 0.0)"
+            }
             (Sm3Semantic::Color, 0, _) => "vec4<f32>(1.0, 1.0, 1.0, 1.0)",
-            (Sm3Semantic::Color, 1, _) => "vec4<f32>(wn, 1.0)",
+            (Sm3Semantic::Color, 1, _) if semantics.color1 == Sm3Color1Role::VColor => {
+                "vec4<f32>(1.0, 1.0, 1.0, 1.0)"
+            }
+            (Sm3Semantic::Color, 1, _) => "vec4<f32>(wn, handedness)",
+            (Sm3Semantic::TexCoord, m, _) if semantics.vcolor_texcoord == Some(m) => {
+                "vec4<f32>(1.0, 1.0, 1.0, 1.0)"
+            }
             (Sm3Semantic::TexCoord, 0, _) => "vec4<f32>(v.uv0.x, v.uv0.y, v.uv1.x, v.uv1.y)",
             (Sm3Semantic::TexCoord, 1, _) => "vec4<f32>(v.uv1.x, v.uv1.y, v.uv0.x, v.uv0.y)",
             (Sm3Semantic::TexCoord, 2, _) => "vec4<f32>(v.uv0.x, v.uv0.y, v.uv1.x, v.uv1.y)",
@@ -5277,6 +5340,7 @@ struct SkinnedPipelineKey {
     shader_id: [u8; 16],
     pass: Sm3PassKind,
     mode: Sm3AdapterMode,
+    semantics: Sm3AdapterSemantics,
     two_sided: bool,
     target_format: wgpu::TextureFormat,
 }
@@ -5293,6 +5357,7 @@ impl Ord for SkinnedPipelineKey {
             self.shader_id,
             self.pass,
             self.mode,
+            self.semantics,
             self.two_sided,
             texture_format_ord_key(self.target_format),
         )
@@ -5300,6 +5365,7 @@ impl Ord for SkinnedPipelineKey {
                 other.shader_id,
                 other.pass,
                 other.mode,
+                other.semantics,
                 other.two_sided,
                 texture_format_ord_key(other.target_format),
             ))
@@ -5319,7 +5385,7 @@ fn build_skinned_sm3_pipeline_safe(
         return None;
     }
     let (_, _, _, uniform_bytes) = sm3_constants_layout(compiled_ps)?;
-    let vs_wgsl = generate_skinned_adapter_vs_wgsl(compiled_ps, key.mode);
+    let vs_wgsl = generate_skinned_adapter_vs_wgsl_with_semantics(compiled_ps, key.mode, key.semantics);
 
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let vs_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -5657,10 +5723,17 @@ impl Sm3SkinnedRuntime {
                 (0, total_arena_bytes)
             };
 
+            let base_semantics = resolve_paired_vs_semantics(
+                library,
+                shader_map,
+                Sm3VertexFactoryKind::GpuSkin,
+                &ps_ref,
+            );
             let pkey = SkinnedPipelineKey {
                 shader_id: ps_ref.shader_id,
                 pass: input.pass,
                 mode: Sm3AdapterMode::from(eff_policy),
+                semantics: base_semantics,
                 two_sided: input.two_sided,
                 target_format,
             };
@@ -5742,10 +5815,17 @@ impl Sm3SkinnedRuntime {
                     Some((0, next_arena))
                 })
             {
+                let sun_semantics = resolve_paired_vs_semantics(
+                    library,
+                    shader_map,
+                    Sm3VertexFactoryKind::GpuSkin,
+                    &sun_ref,
+                );
                 let sun_key = SkinnedPipelineKey {
                     shader_id: sun_ref.shader_id,
                     pass: Sm3PassKind::AdditiveSun,
                     mode: Sm3AdapterMode::AdditiveSunLight,
+                    semantics: sun_semantics,
                     two_sided: input.two_sided,
                     target_format,
                 };
@@ -7010,6 +7090,7 @@ mod tests {
                 shader_id: [0x33; 16],
                 pass,
                 mode,
+                semantics: Sm3AdapterSemantics::default(),
                 two_sided: false,
                 target_format: SCENE_HDR_FORMAT,
             };

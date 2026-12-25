@@ -3658,11 +3658,15 @@ impl MaterialLibrary {
         }
     }
 
-    /// Ensures every terrain layer's diffuse texture path is registered in `scene.textures` or `self.textures`
-    /// so [`decode_texture`] can decode it on demand during GPU upload (lane V4 wiring; UNVERIFIED).
+    /// Ensures every terrain layer's diffuse and companion normal-map texture paths are registered
+    /// in `scene.textures` or `self.textures` so [`decode_texture`] can decode them on demand
+    /// during GPU upload (lane V4 / W5 visual wiring; UNVERIFIED).
     ///
-    /// When a layer's `diffuse_texture_path` is absent, also checks `layer.material_path` against this library's
-    /// material rules (including inspected fallbacks and cooked `_Dif` discovery).
+    /// When a layer's `diffuse_texture_path` is absent, checks `layer.material_path` against this
+    /// library's material rules (including inspected fallbacks and cooked `_Dif` discovery). Also
+    /// resolves cooked companion normal maps from `layer.material_path` (`resolved.normal`) and
+    /// derived `*_Nrm` candidates, registering the first resolvable normal texture both in
+    /// `self.textures` and in [`crate::terrain_draw::register_terrain_layer_normal`].
     pub fn prepare_terrain_textures(
         &mut self,
         defs: &mut DefStore,
@@ -3675,25 +3679,57 @@ impl MaterialLibrary {
         }
         let mut level_tex_index: Option<DetMap<String, (PackageId, i32, String)>> = None;
         for mesh in meshes.iter_mut() {
-            for layer in &mut mesh.layers {
-                if layer.diffuse_texture_path.is_none()
-                    && let Some(mat_path) = layer.material_path.clone()
-                {
+            let mesh_name = mesh.name.clone();
+            let mesh_verts = mesh.vertices.len();
+            for (slot, layer) in mesh.layers.iter_mut().enumerate() {
+                let mut normal_candidates: Vec<String> = Vec::new();
+                if let Some(mat_path) = layer.material_path.clone() {
                     let resolved = self.resolve_material_paths(defs, space, scene, &mat_path);
-                    if let Some(best) = crate::draw::pick_from(&resolved.diffuse, &|_| true) {
+                    if layer.diffuse_texture_path.is_none()
+                        && let Some(best) = crate::draw::pick_from(&resolved.diffuse, &|_| true)
+                    {
                         layer.diffuse_texture_path = Some(best.path.clone());
                     }
+                    for cand in &resolved.normal {
+                        if !cand.stub && !normal_candidates.contains(&cand.path) {
+                            normal_candidates.push(cand.path.clone());
+                        }
+                    }
                 }
-                if let Some(raw_path) = layer.diffuse_texture_path.clone()
-                    && let Some(canonical) = self.ensure_texture_registered(
+                if let Some(raw_path) = layer.diffuse_texture_path.clone() {
+                    if let Some(canonical) = self.ensure_texture_registered(
                         defs,
                         space,
                         scene,
                         &raw_path,
                         &mut level_tex_index,
-                    )
-                {
-                    layer.diffuse_texture_path = Some(canonical);
+                    ) {
+                        layer.diffuse_texture_path = Some(canonical);
+                    }
+                }
+                if let Some(dif_path) = layer.diffuse_texture_path.as_deref() {
+                    for cand in crate::terrain_draw::derive_terrain_normal_candidates(dif_path) {
+                        if !normal_candidates.contains(&cand) {
+                            normal_candidates.push(cand);
+                        }
+                    }
+                }
+                for nrm_cand in &normal_candidates {
+                    if let Some(canonical_nrm) = self.ensure_texture_registered(
+                        defs,
+                        space,
+                        scene,
+                        nrm_cand,
+                        &mut level_tex_index,
+                    ) {
+                        crate::terrain_draw::register_terrain_layer_normal(
+                            &mesh_name,
+                            mesh_verts,
+                            slot,
+                            canonical_nrm,
+                        );
+                        break;
+                    }
                 }
             }
             if let Some(lm_info) =
@@ -8128,6 +8164,22 @@ pub fn resolve_emissive_color(path: &str, info: &MaterialInfo) -> [f32; 3] {
         .iter()
         .any(|t| !is_stub_texture(t));
     if !has_emissive_tex {
+        // Unlit (`MLM_Unlit`) glowing emblems/markers (e.g. `GD_LevelChallenges.Materials.VaultRoy_INST`)
+        // drive emissive directly from an explicit `Emissive_color` / `p_EmissiveColor` vector
+        // parameter without a separate emissive mask texture (UNVERIFIED host approximation).
+        if info.unlit() && info.static_switch("sw_Emissive") != Some(false) {
+            for &param in EMISSIVE_COLOR_PARAMS {
+                if let Some(rgb) = info.vector(param).and_then(valid_rgb)
+                    && rgb[0].max(rgb[1]).max(rgb[2]) > 0.001
+                {
+                    return [
+                        (rgb[0] * intensity).min(MAX_COLOR_COMPONENT),
+                        (rgb[1] * intensity).min(MAX_COLOR_COMPONENT),
+                        (rgb[2] * intensity).min(MAX_COLOR_COMPONENT),
+                    ];
+                }
+            }
+        }
         return [0.0, 0.0, 0.0];
     }
     for &param in EMISSIVE_COLOR_PARAMS {
