@@ -1,7 +1,69 @@
 //! `Sanctuary_P` cooked anchors, initializer & arrival helpers.
 //! Split from `early_campaign.rs` (AI-assisted (Antigravity / Gemini Helium)).
+//! First-time Sanctuary arrival trigger chain, Lt. Davis gate choreography, and hub NPC
+//! availability polish: AI-assisted (Antigravity / Gemini Helium Medium).
+//!
+//! Cooked anchor coordinates below come from static read-only inspection of installed
+//! `Sanctuary_P.upk` / `Sanctuary_Dynamic.upk` exports; live-game runtime parity remains
+//! **`UNVERIFIED`** (`AGENTS.md` rule 7).
 
 use super::*;
+
+/// UE3 rotator units to radians factor (`2*PI / 65536`).
+const UE3_ROT_TO_RAD: f32 = std::f32::consts::TAU / 65536.0;
+
+/// Cooked `Sanctuary_P` `LevelTravelStation_1` (`SanctuaryToIce`) location (**UNVERIFIED** live).
+const SANCTUARY_ARRIVAL_STATION_LOC_UU: [f32; 3] = [-4584.7, -10814.2, 2423.1];
+/// Cooked `SanctuaryToIce` `Dest_3` base location (**UNVERIFIED** live).
+const SANCTUARY_ARRIVAL_DEST_LOC_UU: [f32; 3] = [-4584.7, -10814.2, 2473.1];
+/// Cooked `SanctuaryToIce` `ExitPoints[0]` (`_12`) primary arrival spawn (**UNVERIFIED** live).
+const SANCTUARY_ARRIVAL_EXIT_12_LOC_UU: [f32; 3] = [-4558.0, -10646.3, 2525.2];
+/// Cooked `SanctuaryToIce` `ExitPoints[1]` (`_13`) secondary arrival spawn (**UNVERIFIED** live).
+const SANCTUARY_ARRIVAL_EXIT_13_LOC_UU: [f32; 3] = [-4425.9, -10753.4, 2523.9];
+/// Cooked `SanctuaryToIce` arrival yaw in UE3 rotator units (`9280`, **UNVERIFIED** live).
+const SANCTUARY_ARRIVAL_YAW_ROT: i32 = 9280;
+
+/// Cooked Sanctuary respawn station `Dest_1` location and yaw (`27328`, **UNVERIFIED** live).
+const SANCTUARY_RESPAWN_DEST_LOC_UU: [f32; 3] = [-2257.6, -9872.5, 2671.4];
+const SANCTUARY_RESPAWN_YAW_ROT: i32 = 27328;
+
+/// Cooked Sanctuary Fast Travel station `Dest_0` location and yaw (`16384`, **UNVERIFIED** live).
+const SANCTUARY_FT_DEST_LOC_UU: [f32; 3] = [8194.2, 2782.6, 3678.3];
+const SANCTUARY_FT_YAW_ROT: i32 = 16384;
+
+/// Cooked Lt. Davis-archetype guard `WillowAIPawn_36` (`Pawn_ResistanceFighter`, **UNVERIFIED** live).
+const SANCTUARY_LT_DAVIS_LOC_UU: [f32; 3] = [-554.7, -6762.9, 2803.7];
+/// Cooked `SanctuaryGate` interactive object location (**UNVERIFIED** live).
+const SANCTUARY_GATE_IO_LOC_UU: [f32; 3] = [-98.9, -6960.9, 2748.0];
+/// Cooked Scooter garage doors (`InterpActor_42` / `InterpActor_43`) open duration (**UNVERIFIED** live).
+const SANCTUARY_SCOOTER_GARAGE_DOOR_DURATION_SEC: f32 = 3.0;
+
+/// Mission ID for *Welcome to Sanctuary* (`M_Ep4_WelcomeToSanctuary`, `plot=True`,
+/// `XPReward_04_Large`, `CashReward_01_Smallest`; **UNVERIFIED** host stand-in).
+const MISSION_WELCOME_TO_SANCTUARY: &str = "welcome_to_sanctuary";
+/// Stand-in reward stand-ins matching cooked reward tier labels (**UNVERIFIED** host values).
+const WELCOME_TO_SANCTUARY_XP_REWARD: u32 = 450;
+const WELCOME_TO_SANCTUARY_CASH_REWARD: u32 = 85;
+
+// Idempotent story flags for the cooked `Sanctuary_Dynamic.upk` arrival trigger chain:
+// `WillowTrigger_12` -> `_25` (`DavisMoonshots`) -> `_7` (`Opengate`) -> `_27` (`Welcome`)
+// -> `_28` (`Jack`) -> `_15` (`Overhere`) -> `_17` (Crimson Raiders HQ).
+const FLAG_SANC_ARRIVAL_TRIGGER_12: &str = "sanctuary_arrival_trigger_12";
+const FLAG_SANC_ARRIVAL_DAVIS_MOONSHOTS: &str = "sanctuary_arrival_davis_moonshots";
+const FLAG_SANC_ARRIVAL_OPEN_GATE: &str = "sanctuary_arrival_open_gate";
+const FLAG_SANC_ARRIVAL_WELCOME: &str = "sanctuary_arrival_welcome";
+const FLAG_SANC_ARRIVAL_JACK_BROADCAST: &str = "sanctuary_arrival_jack_broadcast";
+const FLAG_SANC_ARRIVAL_OVER_HERE: &str = "sanctuary_arrival_over_here";
+const FLAG_SANC_ARRIVAL_HQ_ENTERED: &str = "sanctuary_arrival_hq_entered";
+const FLAG_SANC_ARRIVAL_SCOOTER_DOORS_OPEN: &str = "sanctuary_arrival_scooter_doors_open";
+const FLAG_SANC_ARRIVAL_FREE_ROAM_READY: &str = "sanctuary_arrival_free_roam_ready";
+
+const DOOR_TAG_SANCTUARY_MAIN_GATE: &str = "sanctuary_gate";
+const DOOR_TAG_SANCTUARY_MAIN_GATE_IO: &str = "SanctuaryGate";
+const DOOR_TAG_SCOOTER_GARAGE_L: &str = "InterpActor_42";
+const DOOR_TAG_SCOOTER_GARAGE_R: &str = "InterpActor_43";
+const DOOR_TAG_SCOOTER_GARAGE_ALIAS: &str = "scooter_garage";
+
 /// World-space actor pose (`location_uu` + UE3 `yaw_rad`) discovered dynamically from cooked map
 /// packages (**UNVERIFIED** host anchor mapping; zero hardcoded map coordinates).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -509,10 +571,25 @@ pub(super) fn init_sanctuary_hub(
         cooked_anchors.and_then(|a| a.claptrap),
         [440.0, 15.0, 0.0],
     );
+    let (zed_pos, zed_yaw) = pose_or(
+        cooked_anchors.and_then(|a| a.zed),
+        [320.0, 260.0, 0.0],
+    );
+    let (moxxi_pos, moxxi_yaw) = pose_or(
+        cooked_anchors.and_then(|a| a.moxxi),
+        [520.0, 120.0, 0.0],
+    );
 
     // Friendly Sanctuary hub NPCs: uses exact cooked `Sanctuary_Dynamic` poses when supplied,
     // falling back cleanly to the synthetic plaza cluster when no cooked anchors are provided
     // (`UNVERIFIED` host stand-in).
+    actors.push(ManagedStoryActor::friendly(
+        "lt_davis",
+        StoryActorArchetype::ResistanceFighter,
+        SANCTUARY_LT_DAVIS_LOC_UU,
+        face_player_yaw,
+        8u32,
+    ));
     actors.push(ManagedStoryActor::friendly(
         "marcus",
         StoryActorArchetype::Marcus,
@@ -534,6 +611,58 @@ pub(super) fn init_sanctuary_hub(
         hammerlock_yaw,
         8u32,
     ));
+    actors.push(ManagedStoryActor::friendly(
+        "dr_zed",
+        StoryActorArchetype::DrZed,
+        zed_pos,
+        zed_yaw,
+        8u32,
+    ));
+    actors.push(ManagedStoryActor::friendly(
+        "moxxi",
+        StoryActorArchetype::Moxxi,
+        moxxi_pos,
+        moxxi_yaw,
+        8u32,
+    ));
+    if let Some(a) = cooked_anchors {
+        if let Some(p) = a.roland.and_then(CookedAnchorPose::sanitized) {
+            actors.push(ManagedStoryActor::friendly(
+                "roland",
+                StoryActorArchetype::Roland,
+                p.location_uu,
+                p.yaw_rad,
+                8u32,
+            ));
+        }
+        if let Some(p) = a.lilith.and_then(CookedAnchorPose::sanitized) {
+            actors.push(ManagedStoryActor::friendly(
+                "lilith",
+                StoryActorArchetype::Lilith,
+                p.location_uu,
+                p.yaw_rad,
+                8u32,
+            ));
+        }
+        if let Some(p) = a.tannis.and_then(CookedAnchorPose::sanitized) {
+            actors.push(ManagedStoryActor::friendly(
+                "tannis",
+                StoryActorArchetype::Tannis,
+                p.location_uu,
+                p.yaw_rad,
+                8u32,
+            ));
+        }
+        if let Some(p) = a.crazy_earl.and_then(CookedAnchorPose::sanitized) {
+            actors.push(ManagedStoryActor::friendly(
+                "crazy_earl",
+                StoryActorArchetype::CrazyEarl,
+                p.location_uu,
+                p.yaw_rad,
+                8u32,
+            ));
+        }
+    }
     let mut claptrap = ManagedStoryActor::friendly(
         "claptrap",
         StoryActorArchetype::Claptrap,
@@ -562,6 +691,319 @@ pub(super) fn init_sanctuary_hub(
 
 
 impl EarlyCampaignController {
+    /// Cooked `SanctuaryToIce` primary arrival spawn (`ExitPoints[0]` `_12`, yaw `9280`;
+    /// **UNVERIFIED** live).
+    pub const fn sanctuary_arrival_spawn() -> ([f32; 3], f32) {
+        (
+            SANCTUARY_ARRIVAL_EXIT_12_LOC_UU,
+            SANCTUARY_ARRIVAL_YAW_ROT as f32 * UE3_ROT_TO_RAD,
+        )
+    }
+
+    /// Cooked `SanctuaryToIce` station (`LevelTravelStation_1`), base `Dest_3`, and secondary
+    /// exit point (`_13`) positions (**UNVERIFIED** live).
+    pub const fn sanctuary_arrival_station_anchors() -> ([f32; 3], [f32; 3], [f32; 3]) {
+        (
+            SANCTUARY_ARRIVAL_STATION_LOC_UU,
+            SANCTUARY_ARRIVAL_DEST_LOC_UU,
+            SANCTUARY_ARRIVAL_EXIT_13_LOC_UU,
+        )
+    }
+
+    /// Cooked Sanctuary respawn station `Dest_1` location and yaw (`27328`; **UNVERIFIED** live).
+    pub const fn sanctuary_respawn_spawn() -> ([f32; 3], f32) {
+        (
+            SANCTUARY_RESPAWN_DEST_LOC_UU,
+            SANCTUARY_RESPAWN_YAW_ROT as f32 * UE3_ROT_TO_RAD,
+        )
+    }
+
+    /// Cooked Sanctuary Fast Travel station `Dest_0` location and yaw (`16384`; **UNVERIFIED** live).
+    pub const fn sanctuary_fast_travel_spawn() -> ([f32; 3], f32) {
+        (
+            SANCTUARY_FT_DEST_LOC_UU,
+            SANCTUARY_FT_YAW_ROT as f32 * UE3_ROT_TO_RAD,
+        )
+    }
+
+    /// Cooked Lt. Davis-archetype guard `WillowAIPawn_36` location (**UNVERIFIED** live).
+    pub const fn sanctuary_lt_davis_location() -> [f32; 3] {
+        SANCTUARY_LT_DAVIS_LOC_UU
+    }
+
+    /// Cooked `SanctuaryGate` interactive object location (**UNVERIFIED** live).
+    pub const fn sanctuary_gate_io_location() -> [f32; 3] {
+        SANCTUARY_GATE_IO_LOC_UU
+    }
+
+    /// Cooked Scooter garage door (`InterpActor_42/43`) open duration in seconds (**UNVERIFIED** live).
+    pub const fn sanctuary_scooter_garage_door_duration_sec() -> f32 {
+        SANCTUARY_SCOOTER_GARAGE_DOOR_DURATION_SEC
+    }
+
+    /// Returns `true` once the first-time Sanctuary arrival sequence has handed off cleanly into
+    /// free-roam Sanctuary (`WillowTrigger_17` / Crimson Raiders HQ reached).
+    pub fn is_sanctuary_free_roam_ready(&self) -> bool {
+        self.save.has_story_flag(FLAG_SANC_ARRIVAL_FREE_ROAM_READY)
+    }
+
+    /// Returns the ordered `(stage_name, completed)` checklist for the cooked Sanctuary arrival
+    /// trigger chain (`Sanctuary_Dynamic.upk`; **UNVERIFIED** live).
+    pub fn sanctuary_arrival_stage_summary(&self) -> Vec<(&'static str, bool)> {
+        vec![
+            (
+                "WillowTrigger_12",
+                self.save.has_story_flag(FLAG_SANC_ARRIVAL_TRIGGER_12),
+            ),
+            (
+                "DavisMoonshots",
+                self.save.has_story_flag(FLAG_SANC_ARRIVAL_DAVIS_MOONSHOTS),
+            ),
+            (
+                "Opengate",
+                self.save.has_story_flag(FLAG_SANC_ARRIVAL_OPEN_GATE),
+            ),
+            (
+                "Welcome",
+                self.save.has_story_flag(FLAG_SANC_ARRIVAL_WELCOME),
+            ),
+            (
+                "Jack",
+                self.save.has_story_flag(FLAG_SANC_ARRIVAL_JACK_BROADCAST),
+            ),
+            (
+                "Overhere",
+                self.save.has_story_flag(FLAG_SANC_ARRIVAL_OVER_HERE),
+            ),
+            (
+                "CrimsonRaidersHQ",
+                self.save.has_story_flag(FLAG_SANC_ARRIVAL_HQ_ENTERED),
+            ),
+            (
+                "ScooterGarageDoorsOpen",
+                self.save.has_story_flag(FLAG_SANC_ARRIVAL_SCOOTER_DOORS_OPEN),
+            ),
+            (
+                "FreeRoamReady",
+                self.save.has_story_flag(FLAG_SANC_ARRIVAL_FREE_ROAM_READY),
+            ),
+        ]
+    }
+
+    /// Lists all visible, friendly Sanctuary hub NPC IDs currently spawned on this controller.
+    pub fn sanctuary_hub_npcs_available(&self) -> Vec<&str> {
+        self.actors
+            .iter()
+            .filter(|a| !a.hostile && a.visible)
+            .map(|a| a.id.as_str())
+            .collect()
+    }
+
+    /// Advances the cooked `Sanctuary_Dynamic.upk` first-time arrival trigger chain idempotently:
+    /// `WillowTrigger_12` -> `_25` (`DavisMoonshots`) -> `_7` (`Opengate`) -> `_27` (`Welcome`)
+    /// -> `_28` (`Jack`) -> `_15` (`Overhere`) -> `_17` (Crimson Raiders HQ / *Welcome to Sanctuary*
+    /// turn-in + free-roam handoff).
+    ///
+    /// Returns any door tags unlocked on this transition. Every trigger is guarded by a persistent
+    /// story flag so intro triggers and broadcasts NEVER repeat after reloading a save
+    /// (**UNVERIFIED** live).
+    pub fn advance_sanctuary_arrival_trigger(
+        &mut self,
+        trigger_name: &str,
+        doors: &mut DoorsState,
+    ) -> Vec<String> {
+        if self.mode != MapMode::SanctuaryHub {
+            return Vec::new();
+        }
+        let mut unlocked_doors = Vec::new();
+        let norm = trigger_name.trim().to_ascii_lowercase();
+        match norm.as_str() {
+            "willowtrigger_12" | "trigger_12" | "arrival" => {
+                if self.save.mark_story_flag(FLAG_SANC_ARRIVAL_TRIGGER_12) {
+                    self.save.new_game_intro_completed = true;
+                    self.save.unlock_fast_travel("Station_Sanctuary");
+                    if self.save.mission_status(MISSION_WELCOME_TO_SANCTUARY)
+                        == MissionSaveStatus::NotStarted
+                    {
+                        self.save.start_mission(MISSION_WELCOME_TO_SANCTUARY, true);
+                        self.trigger_mission_fanfare(
+                            MissionFanfareKind::Accepted,
+                            "WELCOME TO SANCTUARY",
+                            Some("Report to Lt. Davis at the Sanctuary gate"),
+                        );
+                    }
+                }
+            }
+            "willowtrigger_25" | "trigger_25" | "davismoonshots" | "davis_moonshots" => {
+                if self.save.mark_story_flag(FLAG_SANC_ARRIVAL_DAVIS_MOONSHOTS) {
+                    self.save.mark_story_flag(FLAG_SANC_ARRIVAL_TRIGGER_12);
+                    if let Some(davis) = self.actors.iter_mut().find(|a| a.id == "lt_davis") {
+                        davis.talk_timer_sec = 3.5;
+                    }
+                    self.queue_dialog_with_event(
+                        "Lt. Davis",
+                        "Echo-Generic",
+                        "[UNVERIFIED] Lt. Davis calls out warning as Hyperion moonshots strike outside Sanctuary.",
+                        DialogDelivery {
+                            is_echo: false,
+                            priority: 86,
+                            duration_sec: 3.2,
+                        },
+                        None,
+                    );
+                }
+            }
+            "willowtrigger_7" | "trigger_7" | "opengate" | "open_gate" => {
+                if self.save.mark_story_flag(FLAG_SANC_ARRIVAL_OPEN_GATE) {
+                    self.save.mark_story_flag(FLAG_SANC_ARRIVAL_TRIGGER_12);
+                    self.save.mark_story_flag(FLAG_SANC_ARRIVAL_DAVIS_MOONSHOTS);
+                    for tag in [DOOR_TAG_SANCTUARY_MAIN_GATE, DOOR_TAG_SANCTUARY_MAIN_GATE_IO] {
+                        doors.unlock_by_tag(tag);
+                        let _ = doors.set_open_by_tag(tag, true);
+                        unlocked_doors.push(tag.to_string());
+                    }
+                    if let Some(davis) = self.actors.iter_mut().find(|a| a.id == "lt_davis") {
+                        davis.wave_timer_sec = 1.6;
+                        davis.talk_timer_sec = 3.0;
+                    }
+                    self.queue_dialog_with_event(
+                        "Lt. Davis",
+                        "Echo-Generic",
+                        "[UNVERIFIED] Lt. Davis clears the Vault Hunter and opens the main Sanctuary gate.",
+                        DialogDelivery {
+                            is_echo: false,
+                            priority: 87,
+                            duration_sec: 3.0,
+                        },
+                        None,
+                    );
+                }
+            }
+            "willowtrigger_27" | "trigger_27" | "welcome" => {
+                if self.save.mark_story_flag(FLAG_SANC_ARRIVAL_WELCOME) {
+                    self.save.mark_story_flag(FLAG_SANC_ARRIVAL_OPEN_GATE);
+                    if self.save.mark_story_flag(FLAG_SANCTUARY_ARRIVAL_VO_PLAYED) {
+                        self.queue_dialog_with_event(
+                            "Angel",
+                            "Echo-Angel",
+                            "[UNVERIFIED] Angel welcomes the Vault Hunter upon first arriving in Sanctuary Plaza.",
+                            DialogDelivery {
+                                is_echo: true,
+                                priority: 88,
+                                duration_sec: 4.0,
+                            },
+                            Some(VO_SANCTUARY_FIRST_ARRIVAL),
+                        );
+                    }
+                    self.queue_dialog_with_event(
+                        "Sir Hammerlock",
+                        "Echo-SirHammerlock",
+                        "[UNVERIFIED] Sir Hammerlock welcomes the Vault Hunter to Sanctuary's hub.",
+                        DialogDelivery {
+                            is_echo: false,
+                            priority: 72,
+                            duration_sec: 2.8,
+                        },
+                        Some(VO_SANCTUARY_HAMMERLOCK_GREET),
+                    );
+                }
+            }
+            "willowtrigger_28" | "trigger_28" | "jack" | "handsomejack" | "handsome_jack" => {
+                if self.save.mark_story_flag(FLAG_SANC_ARRIVAL_JACK_BROADCAST) {
+                    self.save.mark_story_flag(FLAG_SANC_ARRIVAL_WELCOME);
+                    self.queue_dialog_with_event(
+                        "Handsome Jack",
+                        "Echo-HandsomeJack",
+                        "[UNVERIFIED] Handsome Jack hijacks ECHO to taunt the Vault Hunter upon reaching Sanctuary.",
+                        DialogDelivery {
+                            is_echo: true,
+                            priority: 92,
+                            duration_sec: 4.5,
+                        },
+                        None,
+                    );
+                }
+            }
+            "willowtrigger_15" | "trigger_15" | "overhere" | "over_here" => {
+                if self.save.mark_story_flag(FLAG_SANC_ARRIVAL_OVER_HERE) {
+                    self.save.mark_story_flag(FLAG_SANC_ARRIVAL_JACK_BROADCAST);
+                    self.save.mark_story_flag(FLAG_SANC_ARRIVAL_SCOOTER_DOORS_OPEN);
+                    for tag in [
+                        DOOR_TAG_SCOOTER_GARAGE_L,
+                        DOOR_TAG_SCOOTER_GARAGE_R,
+                        DOOR_TAG_SCOOTER_GARAGE_ALIAS,
+                    ] {
+                        doors.unlock_by_tag(tag);
+                        let _ = doors.set_open_by_tag(tag, true);
+                        unlocked_doors.push(tag.to_string());
+                    }
+                    self.queue_dialog_with_event(
+                        "Scooter",
+                        "Echo-Scooter",
+                        "[UNVERIFIED] Scooter waves the Vault Hunter over as his garage doors roll open for Plan B.",
+                        DialogDelivery {
+                            is_echo: false,
+                            priority: 85,
+                            duration_sec: 3.5,
+                        },
+                        Some(VO_SANCTUARY_SCOOTER_GREET),
+                    );
+                }
+            }
+            "willowtrigger_17" | "trigger_17" | "crimsonraidershq" | "crimson_raiders_hq" | "hq" => {
+                if self.save.mark_story_flag(FLAG_SANC_ARRIVAL_HQ_ENTERED) {
+                    self.save.mark_story_flag(FLAG_SANC_ARRIVAL_OVER_HERE);
+                    self.save.mark_story_flag(FLAG_SANC_ARRIVAL_SCOOTER_DOORS_OPEN);
+                    self.save.mark_story_flag(FLAG_SANC_ARRIVAL_FREE_ROAM_READY);
+                    // Ensure no Sanctuary arrival or garage doors remain locked on free-roam handoff.
+                    for tag in [
+                        DOOR_TAG_SANCTUARY_MAIN_GATE,
+                        DOOR_TAG_SANCTUARY_MAIN_GATE_IO,
+                        DOOR_TAG_SCOOTER_GARAGE_L,
+                        DOOR_TAG_SCOOTER_GARAGE_R,
+                        DOOR_TAG_SCOOTER_GARAGE_ALIAS,
+                    ] {
+                        doors.unlock_by_tag(tag);
+                        let _ = doors.set_open_by_tag(tag, true);
+                        unlocked_doors.push(tag.to_string());
+                    }
+                    if self.save.mission_status(MISSION_ROAD_TO_SANCTUARY)
+                        != MissionSaveStatus::Completed
+                        && self.save.has_story_flag(FLAG_SANCTUARY_POWER_CORE_INSTALLED)
+                    {
+                        self.save.complete_mission(MISSION_ROAD_TO_SANCTUARY);
+                    }
+                    if self.save.mission_status(MISSION_WELCOME_TO_SANCTUARY)
+                        != MissionSaveStatus::Completed
+                    {
+                        self.save.complete_mission(MISSION_WELCOME_TO_SANCTUARY);
+                        self.trigger_mission_fanfare(
+                            MissionFanfareKind::Completed,
+                            "WELCOME TO SANCTUARY",
+                            Some(&format!(
+                                "+{} XP  +${}",
+                                WELCOME_TO_SANCTUARY_XP_REWARD, WELCOME_TO_SANCTUARY_CASH_REWARD
+                            )),
+                        );
+                    }
+                    self.queue_dialog_with_event(
+                        "Marcus",
+                        "Echo-Generic",
+                        "[UNVERIFIED] Sanctuary hub is open for free roam across Marcus, Zed, Moxxi, Scooter, Hammerlock, and Claptrap.",
+                        DialogDelivery {
+                            is_echo: false,
+                            priority: 65,
+                            duration_sec: 2.5,
+                        },
+                        Some(VO_SANCTUARY_MARCUS_GREET),
+                    );
+                }
+            }
+            _ => {}
+        }
+        unlocked_doors
+    }
+
     /// Overrides Sanctuary (`Sanctuary_P` / `Sanctuary_Dynamic` + `Sanctuary_Combat`) NPC poses
     /// and ambient patrol loops with dynamically discovered [`CookedSanctuaryAnchors`], falling
     /// back cleanly to the spawn-relative plaza cluster for any missing pose (AI-assisted
