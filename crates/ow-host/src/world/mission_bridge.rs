@@ -12,6 +12,7 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use ow_behavior::kernel::{BehaviorId, PayloadElement, Provider};
 use ow_behavior::provider::{provider_path_leaf, stock_path};
@@ -228,6 +229,28 @@ impl Default for WorldMissionBridge {
     }
 }
 
+/// Strips an optional case-insensitive `"Startup."` package prefix so `Startup.<path>` exports and
+/// `<path>` map-sublevel imports canonicalize to the same mission key.
+fn strip_startup_prefix(path: &str) -> &str {
+    let trimmed = path.trim();
+    if trimmed.len() > 8 && trimmed[..8].eq_ignore_ascii_case("startup.") {
+        &trimmed[8..]
+    } else {
+        trimmed
+    }
+}
+
+/// Canonical ASCII-lowercase deduplication key for a [`DiscoveredMissionAsset`] that folds
+/// `Startup.<path>` and `<path>` to one entry while keeping distinct non-`Startup` packages separate.
+fn canonical_mission_dedup_key(asset: &DiscoveredMissionAsset) -> String {
+    strip_startup_prefix(&asset.full_path).to_ascii_lowercase()
+}
+
+/// Canonical ASCII-lowercase lookup key for cached interactive actor [`Provider`]s.
+fn canonical_actor_key(actor_key: &str) -> String {
+    actor_key.trim().to_ascii_lowercase()
+}
+
 impl WorldMissionBridge {
     /// Creates an empty [`WorldMissionBridge`].
     pub fn new() -> Self {
@@ -277,15 +300,15 @@ impl WorldMissionBridge {
                 continue;
             }
             let full_path = format!("{}.{export_path}", pkg.name);
-            let key = full_path.to_ascii_lowercase();
-            if seen.insert(key) {
-                out.push(DiscoveredMissionAsset {
-                    package: pkg.name.clone(),
-                    export_path,
-                    full_path,
-                    export_index,
-                    is_import: false,
-                });
+            let candidate = DiscoveredMissionAsset {
+                package: pkg.name.clone(),
+                export_path,
+                full_path,
+                export_index,
+                is_import: false,
+            };
+            if seen.insert(canonical_mission_dedup_key(&candidate)) {
+                out.push(candidate);
             }
         }
 
@@ -310,25 +333,28 @@ impl WorldMissionBridge {
             if import_path.is_empty() {
                 continue;
             }
-            let key = import_path.to_ascii_lowercase();
-            if seen.insert(key) {
-                out.push(DiscoveredMissionAsset {
-                    package: pkg.name.clone(),
-                    export_path: import_path.clone(),
-                    full_path: import_path,
-                    export_index: import_index,
-                    is_import: true,
-                });
+            let candidate = DiscoveredMissionAsset {
+                package: pkg.name.clone(),
+                export_path: import_path.clone(),
+                full_path: import_path,
+                export_index: import_index,
+                is_import: true,
+            };
+            if seen.insert(canonical_mission_dedup_key(&candidate)) {
+                out.push(candidate);
             }
         }
         out
     }
 
     /// Scans every opened level/sublevel package in `packages` read-only for cooked
-    /// `WillowGame.MissionDefinition` exports (deterministic level load order, bounded, panic-free).
+    /// `WillowGame.MissionDefinition` exports and map-sublevel imports (deterministic level load order,
+    /// deduplicating `Startup.<path>` vs `<path>` and never re-scanning packages already visited in
+    /// `level_names()`, bounded, panic-free).
     pub fn discover_mission_definitions(packages: &LoadedLevelPackages) -> Vec<DiscoveredMissionAsset> {
         let mut out = Vec::new();
         let mut seen: DetSet<String> = DetSet::new();
+        let mut visited_ptrs: DetSet<usize> = DetSet::new();
         for level_name in packages.level_names() {
             if out.len() >= MAX_DISCOVERED_MISSIONS {
                 break;
@@ -336,25 +362,31 @@ impl WorldMissionBridge {
             let Some(pkg) = packages.sublevel_package(level_name) else {
                 continue;
             };
+            if !visited_ptrs.insert(Arc::as_ptr(&pkg) as usize) {
+                continue;
+            }
             for asset in Self::discover_mission_definitions_in_package(&pkg) {
                 if out.len() >= MAX_DISCOVERED_MISSIONS {
                     break;
                 }
-                if seen.insert(asset.full_path.to_ascii_lowercase()) {
+                if seen.insert(canonical_mission_dedup_key(&asset)) {
                     out.push(asset);
                 }
             }
         }
-        // Also scan any open packages keyed in `open_packages()` not listed in `level_names()`.
+        // Also scan any open packages keyed in `open_packages()` not already visited via `level_names()`.
         for pkg in packages.open_packages().values() {
             if out.len() >= MAX_DISCOVERED_MISSIONS {
                 break;
+            }
+            if !visited_ptrs.insert(Arc::as_ptr(pkg) as usize) {
+                continue;
             }
             for asset in Self::discover_mission_definitions_in_package(pkg) {
                 if out.len() >= MAX_DISCOVERED_MISSIONS {
                     break;
                 }
-                if seen.insert(asset.full_path.to_ascii_lowercase()) {
+                if seen.insert(canonical_mission_dedup_key(&asset)) {
                     out.push(asset);
                 }
             }
@@ -398,8 +430,9 @@ impl WorldMissionBridge {
         Ok(key)
     }
 
-    /// Discovers all `MissionDefinition` exports across `packages` and registers every decodable one
-    /// (bounded by [`MAX_REGISTERED_MISSIONS`], panic-free).
+    /// Discovers all `MissionDefinition` exports and imports across `packages` and registers every decodable
+    /// new one (bounded by [`MAX_REGISTERED_MISSIONS`], panic-free, never double-counting already-registered
+    /// missions in [`MissionDiscoveryReport::registered`]).
     pub fn register_from_loaded_packages(
         &mut self,
         vm: &mut Vm,
@@ -412,6 +445,22 @@ impl WorldMissionBridge {
             skipped: Vec::new(),
         };
         for asset in &discovered {
+            let owner_pkg_str = if asset.is_import {
+                "Startup"
+            } else {
+                asset.package.as_str()
+            };
+            let clean_export_path = if asset.is_import {
+                strip_startup_prefix(&asset.export_path)
+            } else {
+                asset.export_path.as_str()
+            };
+            let candidate_key = format!("{owner_pkg_str}.{clean_export_path}");
+            if self.find_mission_key(&candidate_key).is_some()
+                || self.find_mission_key(clean_export_path).is_some()
+            {
+                continue;
+            }
             if self.missions.len() >= MAX_REGISTERED_MISSIONS {
                 if report.skipped.len() < MAX_DISCOVERED_MISSIONS {
                     report.skipped.push((
@@ -421,11 +470,6 @@ impl WorldMissionBridge {
                 }
                 continue;
             }
-            let owner_pkg_str = if asset.is_import {
-                "Startup"
-            } else {
-                asset.package.as_str()
-            };
             let Ok(pkg_name) = PackageName::parse(owner_pkg_str) else {
                 if report.skipped.len() < MAX_DISCOVERED_MISSIONS {
                     report
@@ -434,8 +478,13 @@ impl WorldMissionBridge {
                 }
                 continue;
             };
-            match self.register_mission(vm, &pkg_name, &asset.export_path) {
-                Ok(_) => report.registered += 1,
+            let before = self.missions.len();
+            match self.register_mission(vm, &pkg_name, clean_export_path) {
+                Ok(_) => {
+                    if self.missions.len() > before {
+                        report.registered += 1;
+                    }
+                }
                 Err(reason) => {
                     if report.skipped.len() < MAX_DISCOVERED_MISSIONS {
                         report.skipped.push((asset.full_path.clone(), reason));
@@ -598,8 +647,11 @@ impl WorldMissionBridge {
         }
         let provider_keys: Vec<String> = self.behavior_providers.keys().cloned().collect();
         for key in provider_keys {
-            if let Some(provider) = self.behavior_providers.get_mut(&key) {
-                provider.tick(vm, dt_f64).map_err(|e| e.to_string())?;
+            if let Some(provider) = self.behavior_providers.get_mut(&key)
+                && let Err(e) = provider.tick(vm, dt_f64)
+            {
+                let _ = self.drain_sink();
+                return Err(e.to_string());
             }
         }
         let captured = self.drain_sink();
@@ -609,38 +661,55 @@ impl WorldMissionBridge {
         Ok(())
     }
 
-    /// Registers (or retrieves) a cooked `BehaviorProviderDefinition` for interactive actor `actor_key`,
-    /// binding live host effect-capture handlers for `Behavior_ChangeInstanceDataSwitch`,
-    /// `Behavior_TriggerKismetEvent` / `Behavior_MissionRemoteEvent`, audio/VFX/dialog/objective behaviors,
-    /// and running [`Provider::register_consumer`] so `bEnabledOnSpawn` sequences are active.
+    /// Registers (or retrieves) a cooked `BehaviorProviderDefinition` for interactive actor `actor_key`
+    /// (cached ASCII case-insensitively), binding live host effect-capture handlers for
+    /// `Behavior_ChangeInstanceDataSwitch`, `Behavior_TriggerKismetEvent` / `Behavior_MissionRemoteEvent`,
+    /// audio/VFX/dialog/objective behaviors, and running [`Provider::register_consumer`] so `bEnabledOnSpawn`
+    /// sequences are active.
     pub fn register_behavior_provider(
         &mut self,
         vm: &mut Vm,
         actor_key: &str,
         provider_def: ObjRef,
     ) -> Result<(), String> {
-        let key = actor_key.trim().to_string();
-        if key.is_empty() {
+        let display_key = actor_key.trim();
+        let cache_key = canonical_actor_key(display_key);
+        if cache_key.is_empty() {
             return Err("actor_key must not be empty".to_string());
         }
-        if self.behavior_providers.contains_key(&key) {
+        if self.behavior_providers.contains_key(&cache_key) {
             return Ok(());
         }
         if self.behavior_providers.len() >= MAX_BEHAVIOR_PROVIDERS {
             return Err(format!(
-                "behavior provider cache cap ({MAX_BEHAVIOR_PROVIDERS}) reached while registering {key}"
+                "behavior provider cache cap ({MAX_BEHAVIOR_PROVIDERS}) reached while registering {display_key}"
             ));
         }
         let mut provider = Provider::new(vm, provider_def).map_err(|e| e.to_string())?;
-        bind_interactive_effect_handlers(&mut provider, &key, Rc::clone(&self.effect_sink));
-        provider.register_consumer(vm).map_err(|e| e.to_string())?;
+        bind_interactive_effect_handlers(&mut provider, display_key, Rc::clone(&self.effect_sink));
+        let _ = self.drain_sink();
+        if let Err(e) = provider.register_consumer(vm) {
+            let _ = self.drain_sink();
+            return Err(e.to_string());
+        }
         // Drain any spawn-time effects into pending_effects.
         let spawn_effects = self.drain_sink();
         for eff in spawn_effects {
             self.push_effect(eff);
         }
-        self.behavior_providers.insert(key, provider);
+        self.behavior_providers.insert(cache_key, provider);
         Ok(())
+    }
+
+    /// Returns `true` when `actor_key` already has a cached interactive [`Provider`] (ASCII case-insensitive).
+    pub fn has_behavior_provider(&self, actor_key: &str) -> bool {
+        let cache_key = canonical_actor_key(actor_key);
+        !cache_key.is_empty() && self.behavior_providers.contains_key(&cache_key)
+    }
+
+    /// Number of cached interactive actor [`Provider`]s currently registered.
+    pub fn behavior_provider_count(&self) -> usize {
+        self.behavior_providers.len()
     }
 
     /// Evaluates an interactive actor's `BehaviorProviderDefinition` use sequence (`WillowInteractiveObject`
@@ -653,12 +722,23 @@ impl WorldMissionBridge {
         user: Option<ObjRef>,
     ) -> Result<Vec<BehaviorDispatchEffect>, String> {
         self.register_behavior_provider(vm, actor_key, provider_def)?;
-        let key = actor_key.trim();
+        self.evaluate_registered_interactive_use(vm, actor_key, user)
+    }
+
+    /// Evaluates `"OnUsedBy"` / `"UsedBy"` on an interactive actor whose [`Provider`] is already cached in
+    /// this bridge (ASCII case-insensitive).
+    pub fn evaluate_registered_interactive_use(
+        &mut self,
+        vm: &mut Vm,
+        actor_key: &str,
+        user: Option<ObjRef>,
+    ) -> Result<Vec<BehaviorDispatchEffect>, String> {
+        let cache_key = canonical_actor_key(actor_key);
         let event_name = {
             let provider = self
                 .behavior_providers
-                .get(key)
-                .ok_or_else(|| format!("behavior provider not registered for {key}"))?;
+                .get(&cache_key)
+                .ok_or_else(|| format!("behavior provider not registered for {}", actor_key.trim()))?;
             if provider.has_event("OnUsedBy") {
                 "OnUsedBy"
             } else if provider.has_event("UsedBy") {
@@ -671,11 +751,11 @@ impl WorldMissionBridge {
             Some(u) => vec![PayloadElement::object(Some(u))],
             None => Vec::new(),
         };
-        self.fire_behavior_event(vm, key, event_name, &payload)
+        self.fire_behavior_event(vm, actor_key, event_name, &payload)
     }
 
-    /// Fires a named event on a registered actor's [`Provider`] and returns all bounded
-    /// [`BehaviorDispatchEffect`]s produced by that dispatch (also mirroring them into the bridge's
+    /// Fires a named event on a registered actor's [`Provider`] (ASCII case-insensitive lookup) and returns all
+    /// bounded [`BehaviorDispatchEffect`]s produced by that dispatch (also mirroring them into the bridge's
     /// drainable effect queue).
     pub fn fire_behavior_event(
         &mut self,
@@ -684,16 +764,17 @@ impl WorldMissionBridge {
         event_name: &str,
         payload: &[PayloadElement],
     ) -> Result<Vec<BehaviorDispatchEffect>, String> {
-        let key = actor_key.trim();
+        let cache_key = canonical_actor_key(actor_key);
         let _ = self.drain_sink();
         let provider = self
             .behavior_providers
-            .get_mut(key)
-            .ok_or_else(|| format!("behavior provider not registered for {key}"))?;
+            .get_mut(&cache_key)
+            .ok_or_else(|| format!("behavior provider not registered for {}", actor_key.trim()))?;
         let typed_payload = if payload.is_empty() { None } else { Some(payload) };
-        provider
-            .fire_event_with(vm, event_name, &DetMap::new(), -1, typed_payload)
-            .map_err(|e| e.to_string())?;
+        if let Err(e) = provider.fire_event_with(vm, event_name, &DetMap::new(), -1, typed_payload) {
+            let _ = self.drain_sink();
+            return Err(e.to_string());
+        }
         let produced = self.drain_sink();
         for eff in &produced {
             self.push_effect(eff.clone());
@@ -712,6 +793,31 @@ impl WorldMissionBridge {
             .values()
             .find(|e| matches!(e.system.status(), Status::Active | Status::ReadyToTurnIn))
             .map(snapshot_of)
+    }
+
+    /// Returns snapshots for all currently active or ready-to-turn-in missions in deterministic order
+    /// (putting the tracked `active_mission_key` first when active/ready, bounded by
+    /// [`MAX_REGISTERED_MISSIONS`]).
+    pub fn active_mission_snapshots(&self) -> Vec<ActiveMissionSnapshot> {
+        let mut out = Vec::new();
+        if let Some(key) = &self.active_mission_key
+            && let Some(entry) = self.missions.get(key)
+            && matches!(entry.system.status(), Status::Active | Status::ReadyToTurnIn)
+        {
+            out.push(snapshot_of(entry));
+        }
+        for (key, entry) in &self.missions {
+            if out.len() >= MAX_REGISTERED_MISSIONS {
+                break;
+            }
+            if self.active_mission_key.as_deref() == Some(key.as_str()) {
+                continue;
+            }
+            if matches!(entry.system.status(), Status::Active | Status::ReadyToTurnIn) {
+                out.push(snapshot_of(entry));
+            }
+        }
+        out
     }
 
     /// Returns a snapshot of one registered mission by key, export path, or leaf suffix (case-insensitive).
@@ -733,6 +839,16 @@ impl WorldMissionBridge {
     /// Drains all buffered [`BehaviorDispatchEffect`]s in FIFO order.
     pub fn drain_effects(&mut self) -> Vec<BehaviorDispatchEffect> {
         self.pending_effects.drain(..).collect()
+    }
+
+    /// Read-only view of buffered [`MissionBridgeEvent`]s since the last drain.
+    pub fn pending_events(&self) -> &VecDeque<MissionBridgeEvent> {
+        &self.pending_events
+    }
+
+    /// Read-only view of buffered [`BehaviorDispatchEffect`]s since the last drain.
+    pub fn pending_effects(&self) -> &VecDeque<BehaviorDispatchEffect> {
+        &self.pending_effects
     }
 
     fn find_mission_key(&self, needle: &str) -> Option<String> {

@@ -13,13 +13,17 @@
 //! **`ParityMode::Reference` invariance:** `GameplayWorld::new` and `GameplayWorld::step_gameplay` refuse
 //! `ParityMode::Reference` write-free and load-free with `NotYet::not_read`.
 
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
 
+use ow_assets::movement::level::LevelCollision;
 use ow_core::units::Rotator;
-use ow_core::{DetSet, NotYet, ParityMode};
+use ow_core::{DetSet, NotYet, ObjectPath, ParityMode};
 use ow_mission::interactive::UT_PRIMARY;
 use ow_mission::slice::FireMissionSlice;
 use ow_mission::tracker::Status as MissionStatus;
@@ -52,10 +56,19 @@ use crate::weapon::{
     CombatHitContext, Gun, PawnShotHit, PawnTarget, Shot, ShotHit, TraceTarget, dispatch_combat_shot,
     dispatch_pawn_hit, resolve_equipped_weapon,
 };
-use crate::world::{Halt, LoadSummary, PAWN_CLASS, PawnActor, WorldFrame, build_installed, read_player};
+use crate::world::{
+    ActiveMissionSnapshot, BehaviorDispatchEffect, Halt, LevelCollisionProvider, LoadSummary,
+    LoadedLevelPackages, MatineeBindings, MissionBridgeEvent, MissionDiscoveryReport,
+    ObjectiveProgressSnapshot, PAWN_CLASS, PawnActor, WorldFrame, WorldMissionBridge, build_installed,
+    install_level_collision_provider, install_world_mission_bridge, read_player,
+    run_physics_step_with_matinee, world_mission_bridge,
+};
 
 /// Record cited by `NotYet` refusals emitted by this module.
 pub const RECORD: &str = "docs/rust-port/SLICE_RUN_PLAN.md; lane H-PLAY-SYNC";
+
+/// Upper bound on queued [`GameplayStepCmd`] commands buffered between ticks (`UNVERIFIED` cap).
+pub const MAX_PENDING_STEP_COMMANDS: usize = 256;
 
 /// Minimum position difference (uu) between the pushed H4 mover location and post-tick world pawn `Location`
 /// treated as an authoritative world teleport/displacement (host stand-in, UNVERIFIED in game).
@@ -83,6 +96,40 @@ pub struct HostProjectileDamage {
     pub is_crit: bool,
     /// Damage element carried by the projectile, splash, Tediore throw, or elemental DOT tick.
     pub element: crate::weapon_firing_data::DamageElement,
+}
+
+/// Structured, strictly `Send` command queued via [`GameplayStep::queue_command`] /
+/// [`GameplayStep::step_gameplay_with_commands`] for [`GameplayWorld`] to execute deterministically at the
+/// start of its next tick (`ParityMode::Off` only; **UNVERIFIED**).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GameplayStepCmd {
+    /// Enable or disable a brush collision source tag on both the host `CollisionWorld` and the shared
+    /// `LevelCollision` (`LevelCollisionProvider`, e.g. animated doors/gates).
+    SetCollisionSourceEnabled { source: u32, enabled: bool },
+    /// Enable or disable a cooked `DynamicBlockingVolume` by actor path or leaf name on the shared
+    /// `LevelCollision` (`LevelCollisionProvider`).
+    SetDynamicBlockingVolumeEnabled { actor_path: String, enabled: bool },
+    /// Start (accept) a cooked mission registered in [`WorldMissionBridge`] by full path, export path,
+    /// mission name, or leaf suffix (case-insensitive).
+    StartMission { mission_key: String },
+    /// Advance an objective on a registered cooked mission in [`WorldMissionBridge`].
+    UpdateMissionObjective {
+        mission_key: String,
+        objective_name: String,
+        bit: i32,
+    },
+    /// Turn in and complete a [`MissionStatus::ReadyToTurnIn`] mission in [`WorldMissionBridge`].
+    CompleteMission { mission_key: String },
+    /// Evaluate an interactive actor's cooked `BehaviorProviderDefinition` (`OnUsedBy`/`UsedBy`) via
+    /// [`WorldMissionBridge`]. Resolves `provider_path` when supplied, otherwise reuses a cached provider
+    /// for `actor_path` or reads `BehaviorProvider`/`BehaviorProviderDefinition` from the live VM actor.
+    EvaluateInteractiveUse {
+        actor_path: String,
+        provider_path: Option<String>,
+    },
+    /// Fire a named event on a registered actor's `BehaviorProviderDefinition` in [`WorldMissionBridge`].
+    FireBehaviorEvent { actor_path: String, event_name: String },
 }
 
 /// Per-fixed-tick request sent from `PlayWorld` to [`GameplayStep`] (strictly `Send`).
@@ -188,6 +235,15 @@ pub struct GameplayStepReply {
     pub input_locked: Option<bool>,
     /// Bounded Kismet runtime telemetry snapshot (`Phase 2B`; UNVERIFIED).
     pub kismet_diagnostics: ow_mission::kismet::KismetRuntimeDiagnostics,
+    /// Bounded cooked mission lifecycle events drained from [`WorldMissionBridge`] during this tick
+    /// (Wave A3; **UNVERIFIED**).
+    pub mission_events: Vec<MissionBridgeEvent>,
+    /// Bounded interactive `BehaviorProviderDefinition` dispatch effects drained from [`WorldMissionBridge`]
+    /// during this tick (Wave A3; **UNVERIFIED**).
+    pub behavior_effects: Vec<BehaviorDispatchEffect>,
+    /// Active and ready-to-turn-in cooked mission snapshots read from [`WorldMissionBridge`] after this tick
+    /// (Wave A3; **UNVERIFIED**).
+    pub active_missions: Vec<ActiveMissionSnapshot>,
     pub diagnostics: Vec<GameplayStop>,
 }
 
@@ -226,6 +282,9 @@ impl Default for GameplayStepReply {
             cinematic_mode: None,
             input_locked: None,
             kismet_diagnostics: ow_mission::kismet::KismetRuntimeDiagnostics::default(),
+            mission_events: Vec::new(),
+            behavior_effects: Vec::new(),
+            active_missions: Vec::new(),
             diagnostics: Vec::new(),
         }
     }
@@ -235,8 +294,13 @@ impl Default for GameplayStepReply {
 const _: fn() = || {
     fn is_send<T: Send>() {}
     is_send::<HostProjectileDamage>();
+    is_send::<GameplayStepCmd>();
     is_send::<GameplayStepRequest>();
     is_send::<GameplayStepReply>();
+    is_send::<MissionBridgeEvent>();
+    is_send::<BehaviorDispatchEffect>();
+    is_send::<ActiveMissionSnapshot>();
+    is_send::<ObjectiveProgressSnapshot>();
     is_send::<crate::world::matinee::MatineePresentationFrame>();
     is_send::<ow_mission::kismet::KismetDialogCommand>();
     is_send::<ow_mission::kismet::KismetCameraFadeState>();
@@ -263,6 +327,10 @@ pub trait GameplayStep {
     fn initial_kismet_active(&self) -> bool {
         false
     }
+    /// Active cooked missions captured at bring-up from [`WorldMissionBridge`] (Wave A3; **UNVERIFIED**).
+    fn initial_active_missions(&self) -> Vec<ActiveMissionSnapshot> {
+        Vec::new()
+    }
     /// Seeds a one-shot white camera fade (`alpha` in `0.0..=1.0`, typically `1.0` on fresh
     /// new-game `Glacial_P` entry) into the backend's `KismetRuntime` so `SeqAct_CameraFade_2`
     /// fades cleanly from white `1.0 -> 0.0` over `5.0 s` (Wave G2-1; **UNVERIFIED**).
@@ -271,6 +339,20 @@ pub trait GameplayStep {
     fn fire_kismet_touch_actor(&mut self, _actor_name: &str) {}
     /// Fires `Engine.SeqEvent_Used` on an actor resolved by full path or leaf name (Wave G2-1; **UNVERIFIED**).
     fn fire_kismet_used_actor(&mut self, _actor_name: &str) {}
+    /// Queues a structured [`GameplayStepCmd`] to execute at the start of the next gameplay step
+    /// (Wave A3; **UNVERIFIED**).
+    fn queue_command(&mut self, _cmd: GameplayStepCmd) {}
+    /// Queues a batch of structured [`GameplayStepCmd`]s and immediately steps `req` (Wave A3; **UNVERIFIED**).
+    fn step_gameplay_with_commands(
+        &mut self,
+        req: &GameplayStepRequest,
+        commands: &[GameplayStepCmd],
+    ) -> GameplayStepReply {
+        for cmd in commands {
+            self.queue_command(cmd.clone());
+        }
+        self.step_gameplay(req)
+    }
 }
 
 /// Initial state snapshot captured right after constructing a [`GameplayWorld`].
@@ -284,6 +366,8 @@ pub struct InitialGameplayState {
     /// True when the underlying `World` has a live, non-halted `KismetRuntime` with indexed or
     /// bring-up `GameSequences` (`Phase 4A`; **UNVERIFIED**).
     pub kismet_active: bool,
+    /// Active cooked mission snapshots captured from [`WorldMissionBridge`] at bring-up (Wave A3; **UNVERIFIED**).
+    pub active_missions: Vec<ActiveMissionSnapshot>,
 }
 
 /// Unified `!Send` gameplay world driving `ow_world::World` plus all Wave-1 host gameplay subsystems in
@@ -291,6 +375,9 @@ pub struct InitialGameplayState {
 pub struct GameplayWorld {
     world: World,
     collision: Rc<CollisionWorld>,
+    level_collision_provider: Option<Arc<LevelCollisionProvider>>,
+    mission_bridge: Rc<RefCell<WorldMissionBridge>>,
+    pending_commands: VecDeque<GameplayStepCmd>,
     ai: HostAiRuntime,
     ai_globals: Option<ObjRef>,
     gun: Gun,
@@ -364,6 +451,23 @@ impl GameplayWorld {
             startup_diagnostics.push(vm_stop(0, "presentation_natives", &e));
         }
 
+        let mission_bridge = match world_mission_bridge(&world.vm) {
+            Some(existing) => existing,
+            None => {
+                let fresh = Rc::new(RefCell::new(WorldMissionBridge::new()));
+                if let Err(msg) = install_world_mission_bridge(&mut world, Rc::clone(&fresh)) {
+                    startup_diagnostics.push(GameplayStop {
+                        step: 0,
+                        subsystem: "mission_bridge_install".into(),
+                        not_yet: false,
+                        partial_writes: false,
+                        message: msg,
+                    });
+                }
+                fresh
+            }
+        };
+
         let interact = HostInteract::new(Rc::clone(&collision))
             .with_phaselock_auto_aim(crate::loadout::phaselock_auto_aim())
             .unwrap_or_else(|_| HostInteract::new(Rc::clone(&collision)));
@@ -373,6 +477,9 @@ impl GameplayWorld {
         let mut gw = Self {
             world,
             collision,
+            level_collision_provider: None,
+            mission_bridge,
+            pending_commands: VecDeque::new(),
             ai,
             ai_globals,
             gun,
@@ -416,6 +523,97 @@ impl GameplayWorld {
             }
         }
         let _ = self.read_back_world_frame();
+    }
+
+    /// Installs a shared 3D [`LevelCollision`] onto `world.vm` via [`LevelCollisionProvider`] so live
+    /// `ow-world` pawns execute real 3D `physWalking`, `physFalling`, and `physNavMeshWalking` during world
+    /// ticks instead of deferring to `NotYet` (Wave A3; **UNVERIFIED**).
+    ///
+    /// Also installs a default Off-mode `run_physics_step_with_matinee` hook if the underlying [`World`] does
+    /// not yet have one (for example synthetic worlds built via `World::new`); when `build_installed` already
+    /// installed the Matinee-backed physics step, it is preserved untouched.
+    pub fn install_level_collision(
+        &mut self,
+        collision: Arc<RwLock<LevelCollision>>,
+    ) -> Result<(), VmError> {
+        if self.world.vm.parity != ParityMode::Off {
+            return Err(NotYet::not_read(
+                "GameplayWorld::install_level_collision requires ParityMode::Off (Reference unchanged)",
+                RECORD,
+            )
+            .into());
+        }
+        let provider = install_level_collision_provider(&mut self.world, collision)
+            .map_err(|msg| bad_sync("install_level_collision", msg))?;
+        self.level_collision_provider = Some(provider);
+        let bindings = Rc::new(MatineeBindings::default());
+        let matinee_rt = Rc::new(RefCell::new(
+            crate::world::matinee::MatineeRuntime::default().with_live_play_diagnostics(true),
+        ));
+        let _ = self
+            .world
+            .set_physics_step(Rc::new(move |vm: &mut Vm, actor: ObjRef, dt: f32| {
+                let rt = matinee_rt
+                    .try_borrow()
+                    .map_err(|_| VmError::ServiceBorrowed("MatineeRuntime"))?;
+                run_physics_step_with_matinee(vm, actor, dt, &bindings, &rt)
+            }));
+        Ok(())
+    }
+
+    /// Builder companion to [`Self::install_level_collision`] (optional, non-breaking default is `None`).
+    pub fn with_level_collision(
+        mut self,
+        collision: Arc<RwLock<LevelCollision>>,
+    ) -> Result<Self, VmError> {
+        self.install_level_collision(collision)?;
+        Ok(self)
+    }
+
+    /// Shared handle to the installed 3D [`LevelCollision`], if configured.
+    pub fn level_collision(&self) -> Option<&Arc<RwLock<LevelCollision>>> {
+        self.level_collision_provider.as_ref().map(|p| p.collision())
+    }
+
+    /// Shared handle to the installed [`LevelCollisionProvider`], if configured.
+    pub fn level_collision_provider(&self) -> Option<&Arc<LevelCollisionProvider>> {
+        self.level_collision_provider.as_ref()
+    }
+
+    /// Shared handle to the live [`WorldMissionBridge`] installed on `world.vm`.
+    pub fn mission_bridge(&self) -> &Rc<RefCell<WorldMissionBridge>> {
+        &self.mission_bridge
+    }
+
+    /// Discovers and registers cooked `MissionDefinition` entries from `packages` into the installed
+    /// [`WorldMissionBridge`] (panic-free, bounded).
+    pub fn register_loaded_level_missions(
+        &mut self,
+        packages: &LoadedLevelPackages,
+    ) -> MissionDiscoveryReport {
+        let Ok(mut bridge) = self.mission_bridge.try_borrow_mut() else {
+            return MissionDiscoveryReport::default();
+        };
+        bridge.register_from_loaded_packages(&mut self.world.vm, packages)
+    }
+
+    /// Captures [`LoadedLevelPackages`] from `self.world` + `summary` and registers every decodable cooked
+    /// `MissionDefinition` into [`WorldMissionBridge`] (panic-free, bounded).
+    pub fn register_world_missions_from_summary(
+        &mut self,
+        summary: &LoadSummary,
+    ) -> MissionDiscoveryReport {
+        let packages = LoadedLevelPackages::from_world(&self.world, summary);
+        self.register_loaded_level_missions(&packages)
+    }
+
+    /// Queues a structured [`GameplayStepCmd`] to execute at the start of the next tick (bounded by
+    /// [`MAX_PENDING_STEP_COMMANDS`]).
+    pub fn queue_command(&mut self, cmd: GameplayStepCmd) {
+        if self.pending_commands.len() >= MAX_PENDING_STEP_COMMANDS {
+            self.pending_commands.pop_front();
+        }
+        self.pending_commands.push_back(cmd);
     }
 
     /// Sets explicit player controller and pawn handles (useful for synthetic tests without full map bring-up).
@@ -655,6 +853,11 @@ impl GameplayWorld {
         let hud = self.build_hud_snapshot(None);
         let ui = (self.ui.player().movie_count() > 0).then(|| self.ui.snapshot());
         let kismet_active = self.is_kismet_runtime_active();
+        let active_missions = self
+            .mission_bridge
+            .try_borrow()
+            .map(|b| b.active_mission_snapshots())
+            .unwrap_or_default();
         InitialGameplayState {
             frame: self.world_frame.clone(),
             pawn_snapshots,
@@ -662,6 +865,252 @@ impl GameplayWorld {
             hud,
             ui,
             kismet_active,
+            active_missions,
+        }
+    }
+
+    fn resolve_object_by_path(&mut self, raw_path: &str) -> Result<ObjRef, String> {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            return Err("object path must not be empty".to_string());
+        }
+        if let Ok(path) = ObjectPath::parse(trimmed) {
+            let found = self.world.vm.defs.find(&mut self.world.vm.space, &path);
+            self.world.vm.log.extend(self.world.vm.defs.take_log());
+            match found {
+                Ok(Some(obj)) => {
+                    let loaded = self.world.vm.defs.ensure_loaded(&mut self.world.vm.space, obj);
+                    self.world.vm.log.extend(self.world.vm.defs.take_log());
+                    loaded.map_err(|e| e.to_string())?;
+                    return Ok(obj);
+                }
+                Ok(None) => {}
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        self.resolve_actor_by_path_or_leaf(trimmed)
+            .ok_or_else(|| format!("object not found: {trimmed}"))
+    }
+
+    fn execute_step_command(
+        &mut self,
+        step: u64,
+        cmd: GameplayStepCmd,
+        instigator: Option<ObjRef>,
+        diagnostics: &mut Vec<GameplayStop>,
+    ) {
+        match cmd {
+            GameplayStepCmd::SetCollisionSourceEnabled { source, enabled } => {
+                self.collision.set_source_enabled(source, enabled);
+                if let Some(provider) = &self.level_collision_provider {
+                    provider.set_source_enabled(source, enabled);
+                }
+            }
+            GameplayStepCmd::SetDynamicBlockingVolumeEnabled { actor_path, enabled } => {
+                if let Some(provider) = &self.level_collision_provider {
+                    let _ = provider.set_dynamic_blocking_volume_enabled(&actor_path, enabled);
+                }
+            }
+            GameplayStepCmd::StartMission { mission_key } => {
+                let res = match self.mission_bridge.try_borrow_mut() {
+                    Ok(mut bridge) => bridge.start_mission(&mut self.world.vm, &mission_key),
+                    Err(_) => Err("WorldMissionBridge is currently borrowed".to_string()),
+                };
+                if let Err(msg) = res {
+                    diagnostics.push(GameplayStop {
+                        step,
+                        subsystem: "mission_bridge".into(),
+                        not_yet: false,
+                        partial_writes: false,
+                        message: msg,
+                    });
+                }
+            }
+            GameplayStepCmd::UpdateMissionObjective {
+                mission_key,
+                objective_name,
+                bit,
+            } => {
+                let res = match self.mission_bridge.try_borrow_mut() {
+                    Ok(mut bridge) => {
+                        bridge.update_objective(&mut self.world.vm, &mission_key, &objective_name, bit)
+                    }
+                    Err(_) => Err("WorldMissionBridge is currently borrowed".to_string()),
+                };
+                if let Err(msg) = res {
+                    diagnostics.push(GameplayStop {
+                        step,
+                        subsystem: "mission_bridge".into(),
+                        not_yet: false,
+                        partial_writes: false,
+                        message: msg,
+                    });
+                }
+            }
+            GameplayStepCmd::CompleteMission { mission_key } => {
+                let res = match self.mission_bridge.try_borrow_mut() {
+                    Ok(mut bridge) => bridge.complete_mission(&mut self.world.vm, &mission_key),
+                    Err(_) => Err("WorldMissionBridge is currently borrowed".to_string()),
+                };
+                if let Err(msg) = res {
+                    diagnostics.push(GameplayStop {
+                        step,
+                        subsystem: "mission_bridge".into(),
+                        not_yet: false,
+                        partial_writes: false,
+                        message: msg,
+                    });
+                }
+            }
+            GameplayStepCmd::EvaluateInteractiveUse {
+                actor_path,
+                provider_path,
+            } => {
+                let already_cached = provider_path.is_none()
+                    && self
+                        .mission_bridge
+                        .try_borrow()
+                        .ok()
+                        .is_some_and(|b| b.has_behavior_provider(&actor_path));
+                let res = if already_cached {
+                    match self.mission_bridge.try_borrow_mut() {
+                        Ok(mut bridge) => bridge.evaluate_registered_interactive_use(
+                            &mut self.world.vm,
+                            &actor_path,
+                            instigator,
+                        ),
+                        Err(_) => Err("WorldMissionBridge is currently borrowed".to_string()),
+                    }
+                } else {
+                    let resolved_provider = match provider_path.as_deref() {
+                        Some(path) => self.resolve_object_by_path(path),
+                        None => self
+                            .resolve_actor_by_path_or_leaf(&actor_path)
+                            .ok_or_else(|| format!("interactive actor not found: {actor_path}"))
+                            .and_then(|actor_obj| {
+                                let p_obj = read_scalar_object(
+                                    &self.world.vm.space,
+                                    actor_obj,
+                                    "BehaviorProvider",
+                                )
+                                .or_else(|| {
+                                    read_scalar_object(
+                                        &self.world.vm.space,
+                                        actor_obj,
+                                        "BehaviorProviderDefinition",
+                                    )
+                                })
+                                .ok_or_else(|| {
+                                    format!("interactive actor {actor_path} has no BehaviorProvider")
+                                })?;
+                                let loaded = self
+                                    .world
+                                    .vm
+                                    .defs
+                                    .ensure_loaded(&mut self.world.vm.space, p_obj);
+                                self.world.vm.log.extend(self.world.vm.defs.take_log());
+                                loaded.map_err(|e| e.to_string())?;
+                                Ok(p_obj)
+                            }),
+                    };
+                    match resolved_provider {
+                        Ok(provider_def) => match self.mission_bridge.try_borrow_mut() {
+                            Ok(mut bridge) => bridge.evaluate_interactive_use(
+                                &mut self.world.vm,
+                                &actor_path,
+                                provider_def,
+                                instigator,
+                            ),
+                            Err(_) => Err("WorldMissionBridge is currently borrowed".to_string()),
+                        },
+                        Err(msg) => Err(msg),
+                    }
+                };
+                if let Err(msg) = res {
+                    diagnostics.push(GameplayStop {
+                        step,
+                        subsystem: "mission_bridge".into(),
+                        not_yet: false,
+                        partial_writes: false,
+                        message: msg,
+                    });
+                }
+            }
+            GameplayStepCmd::FireBehaviorEvent {
+                actor_path,
+                event_name,
+            } => {
+                let res = match self.mission_bridge.try_borrow_mut() {
+                    Ok(mut bridge) => {
+                        bridge.fire_behavior_event(&mut self.world.vm, &actor_path, &event_name, &[])
+                    }
+                    Err(_) => Err("WorldMissionBridge is currently borrowed".to_string()),
+                };
+                if let Err(msg) = res {
+                    diagnostics.push(GameplayStop {
+                        step,
+                        subsystem: "mission_bridge".into(),
+                        not_yet: false,
+                        partial_writes: false,
+                        message: msg,
+                    });
+                }
+            }
+        }
+    }
+
+    fn forward_bridge_remote_events_to_kismet(
+        &mut self,
+        events_start: usize,
+        effects_start: usize,
+        instigator: Option<ObjRef>,
+    ) {
+        let Some(rt) = crate::world::kismet_runtime::kismet_runtime_of(&self.world.vm) else {
+            return;
+        };
+        let (mission_remotes, kismet_remotes): (Vec<(String, String)>, Vec<String>) =
+            match self.mission_bridge.try_borrow() {
+                Ok(bridge) => {
+                    let m = bridge
+                        .pending_events()
+                        .iter()
+                        .skip(events_start)
+                        .filter_map(|ev| match ev {
+                            MissionBridgeEvent::RemoteEvent {
+                                mission_path,
+                                event_name,
+                            } => Some((mission_path.clone(), event_name.clone())),
+                            _ => None,
+                        })
+                        .collect();
+                    let k = bridge
+                        .pending_effects()
+                        .iter()
+                        .skip(effects_start)
+                        .filter_map(|eff| match eff {
+                            BehaviorDispatchEffect::KismetRemoteEvent { event_name, .. } => {
+                                Some(event_name.clone())
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    (m, k)
+                }
+                Err(_) => return,
+            };
+        if let Ok(mut guard) = rt.try_borrow_mut() {
+            for (mission_path, event_name) in mission_remotes {
+                let _ = guard.fire_mission_remote_event(
+                    &mut self.world.vm,
+                    Some(&mission_path),
+                    &event_name,
+                    instigator,
+                );
+                let _ = guard.fire_remote_event(&mut self.world.vm, &event_name, instigator);
+            }
+            for event_name in kismet_remotes {
+                let _ = guard.fire_remote_event(&mut self.world.vm, &event_name, instigator);
+            }
         }
     }
 
@@ -1109,13 +1558,38 @@ impl GameplayWorld {
             };
         }
 
-        // 0. Propagate dynamic host collision-source toggles (e.g. opened/closed doors, lane I1) into the shared
-        // `GameplayWorld` collision world BEFORE weapon traces, interact probes, and AI senses run.
+        // 0. Propagate dynamic host collision-source toggles (e.g. opened/closed doors, lane I1) into both the
+        // host `CollisionWorld` and the shared `LevelCollisionProvider` BEFORE weapon traces, physics, interact
+        // probes, and AI senses run.
         for &(source, enabled) in &req.collision_toggles {
             self.collision.set_source_enabled(source, enabled);
+            if let Some(provider) = &self.level_collision_provider {
+                provider.set_source_enabled(source, enabled);
+            }
         }
 
         let (player_ctrl, player_pawn) = self.resolve_player_handles();
+        let cmd_instigator = player_pawn.or(player_ctrl);
+
+        // 0b. Execute queued structured commands (collision toggles, cooked mission lifecycle,
+        // interactive BehaviorProviderDefinition evaluation) BEFORE `world.tick` so updated collision and
+        // mission/behavior remote events take effect on the same tick (Wave A3; UNVERIFIED).
+        let (events_before_cmds, effects_before_cmds) = self
+            .mission_bridge
+            .try_borrow()
+            .map(|b| (b.pending_events().len(), b.pending_effects().len()))
+            .unwrap_or((0, 0));
+        let cmds: Vec<GameplayStepCmd> = self.pending_commands.drain(..).collect();
+        if !cmds.is_empty() {
+            for cmd in cmds {
+                self.execute_step_command(req.step, cmd, cmd_instigator, &mut diagnostics);
+            }
+            self.forward_bridge_remote_events_to_kismet(
+                events_before_cmds,
+                effects_before_cmds,
+                cmd_instigator,
+            );
+        }
 
         // 1. Push H4 Mover pose (Location, Rotation, Velocity) -> world Maya player pawn BEFORE world/AI/combat/interact/down.
         let mut pushed_loc: Option<[f32; 3]> = None;
@@ -1177,6 +1651,24 @@ impl GameplayWorld {
                         message: msg,
                     });
                 }
+            }
+        }
+
+        // 2b. Tick `WorldMissionBridge` (active cooked missions + cached interactive behavior providers;
+        // Wave A3, UNVERIFIED).
+        if self.world_frame.halted.is_none() && req.dt > 0.0 {
+            let tick_res = match self.mission_bridge.try_borrow_mut() {
+                Ok(mut bridge) => bridge.tick(&mut self.world.vm, req.dt),
+                Err(_) => Err("WorldMissionBridge is currently borrowed".to_string()),
+            };
+            if let Err(msg) = tick_res {
+                diagnostics.push(GameplayStop {
+                    step: req.step,
+                    subsystem: "mission_bridge".into(),
+                    not_yet: false,
+                    partial_writes: false,
+                    message: msg,
+                });
             }
         }
 
@@ -1740,7 +2232,7 @@ impl GameplayWorld {
             }
         }
 
-        // 8. Read back WorldFrame, rich WorldPawnSnapshots, HudSnapshot, and headless Ruffle UI.
+        // 8. Read back WorldFrame, rich WorldPawnSnapshots, WorldMissionBridge outputs, HudSnapshot, and UI.
         if let Err(e) = self.read_back_world_frame() {
             diagnostics.push(vm_stop(req.step, "world_readback", &e));
         }
@@ -1748,6 +2240,29 @@ impl GameplayWorld {
         if arms_trigger.is_some() {
             self.last_arms_action = arms_trigger;
         }
+
+        let kismet_out = crate::world::kismet_runtime::take_frame_outputs(&self.world.vm);
+        if let Some(provider) = &self.level_collision_provider {
+            for toggle in &kismet_out.collision_toggles {
+                let _ = provider.set_dynamic_blocking_volume_enabled(&toggle.actor_path, toggle.enabled);
+            }
+        }
+
+        let (mission_events, behavior_effects, active_missions) =
+            match self.mission_bridge.try_borrow_mut() {
+                Ok(mut bridge) => (
+                    bridge.drain_events(),
+                    bridge.drain_effects(),
+                    bridge.active_mission_snapshots(),
+                ),
+                Err(_) => (Vec::new(), Vec::new(), Vec::new()),
+            };
+        if self.fire_mission.is_none()
+            && let Some(primary) = active_missions.first()
+        {
+            self.last_mission_status = Some(format!("{}: {:?}", primary.name, primary.status));
+        }
+
         let hud = self.build_hud_snapshot(target_prompt);
         let ui = if self.ui.player().movie_count() > 0 {
             Some(self.ui.step(req.dt, Some(&hud)))
@@ -1762,8 +2277,6 @@ impl GameplayWorld {
                 0.0
             }
         });
-
-        let kismet_out = crate::world::kismet_runtime::take_frame_outputs(&self.world.vm);
 
         GameplayStepReply {
             world_frame: self.world_frame.clone(),
@@ -1798,6 +2311,9 @@ impl GameplayWorld {
             cinematic_mode: kismet_out.cinematic_mode,
             input_locked: kismet_out.input_locked,
             kismet_diagnostics: kismet_out.diagnostics,
+            mission_events,
+            behavior_effects,
+            active_missions,
             diagnostics,
         }
     }
@@ -1852,6 +2368,13 @@ impl GameplayStep for GameplayWorld {
         self.is_kismet_runtime_active()
     }
 
+    fn initial_active_missions(&self) -> Vec<ActiveMissionSnapshot> {
+        self.mission_bridge
+            .try_borrow()
+            .map(|b| b.active_mission_snapshots())
+            .unwrap_or_default()
+    }
+
     fn seed_white_camera_fade(&mut self, alpha: f32) {
         GameplayWorld::seed_white_camera_fade(self, alpha);
     }
@@ -1871,6 +2394,10 @@ impl GameplayStep for GameplayWorld {
             let _ = crate::world::fire_used_event(&mut self.world.vm, actor_obj, instigator);
         }
     }
+
+    fn queue_command(&mut self, cmd: GameplayStepCmd) {
+        GameplayWorld::queue_command(self, cmd);
+    }
 }
 
 // ------------------------------------------------------------------------------------------------------ threaded link
@@ -1883,6 +2410,7 @@ enum LinkRequest {
     SeedWhiteCameraFade(f32),
     FireKismetTouch(String),
     FireKismetUsed(String),
+    Command(GameplayStepCmd),
 }
 
 /// Threaded host link owning a [`GameplayWorld`] on a deep-stack `ow-world` worker thread and serving
@@ -1926,6 +2454,7 @@ impl GameplayWorldLink {
             down_constraints: initial.down_constraints,
             hud: initial.hud.clone(),
             ui: initial.ui.clone(),
+            active_missions: initial.active_missions.clone(),
             ..GameplayStepReply::default()
         };
         Ok((
@@ -1984,6 +2513,9 @@ impl GameplayStep for GameplayWorldLink {
                 self.last.input_locked = None;
                 self.last.matinee_presentation =
                     crate::world::matinee::MatineePresentationFrame::default();
+                self.last.mission_events.clear();
+                self.last.behavior_effects.clear();
+                self.last.active_missions.clear();
                 self.last.clone()
             }
         }
@@ -2013,6 +2545,10 @@ impl GameplayStep for GameplayWorldLink {
         self.initial.kismet_active
     }
 
+    fn initial_active_missions(&self) -> Vec<ActiveMissionSnapshot> {
+        self.initial.active_missions.clone()
+    }
+
     fn seed_white_camera_fade(&mut self, alpha: f32) {
         if let Some(tx) = self.requests.as_ref() {
             let _ = tx.send(LinkRequest::SeedWhiteCameraFade(alpha));
@@ -2028,6 +2564,12 @@ impl GameplayStep for GameplayWorldLink {
     fn fire_kismet_used_actor(&mut self, actor_name: &str) {
         if let Some(tx) = self.requests.as_ref() {
             let _ = tx.send(LinkRequest::FireKismetUsed(actor_name.to_string()));
+        }
+    }
+
+    fn queue_command(&mut self, cmd: GameplayStepCmd) {
+        if let Some(tx) = self.requests.as_ref() {
+            let _ = tx.send(LinkRequest::Command(cmd));
         }
     }
 }
@@ -2075,11 +2617,16 @@ fn serve_gameplay(
             LinkRequest::FireKismetUsed(actor_name) => {
                 GameplayStep::fire_kismet_used_actor(&mut gw, &actor_name);
             }
+            LinkRequest::Command(cmd) => {
+                GameplayStep::queue_command(&mut gw, cmd);
+            }
         }
     }
 }
 
-/// Builds an installed `ParityMode::Off` [`GameplayWorld`] from `cooked` and `map` (runs on the world thread).
+/// Builds an installed `ParityMode::Off` [`GameplayWorld`] from `cooked` and `map` (runs on the world thread),
+/// automatically registering cooked `MissionDefinition` entries from [`LoadedLevelPackages`] into
+/// [`WorldMissionBridge`].
 #[allow(clippy::too_many_arguments)]
 pub fn build_installed_gameplay(
     cooked: PathBuf,
@@ -2090,9 +2637,40 @@ pub fn build_installed_gameplay(
     weapon_override: bool,
     ui_movies: Vec<MovieDescriptor>,
 ) -> Result<(GameplayWorld, LoadSummary), String> {
+    build_installed_gameplay_with_collision(
+        cooked,
+        map,
+        collision,
+        None,
+        nav_map,
+        gun,
+        weapon_override,
+        ui_movies,
+    )
+}
+
+/// Builds an installed `ParityMode::Off` [`GameplayWorld`] with an optional shared 3D [`LevelCollision`]
+/// installed via [`LevelCollisionProvider`] (default `None` preserves existing behavior) and registers cooked
+/// `MissionDefinition` entries from [`LoadedLevelPackages`] into [`WorldMissionBridge`] (Wave A3; **UNVERIFIED**).
+#[allow(clippy::too_many_arguments)]
+pub fn build_installed_gameplay_with_collision(
+    cooked: PathBuf,
+    map: String,
+    collision: CollisionWorld,
+    level_collision: Option<Arc<RwLock<LevelCollision>>>,
+    nav_map: NavMap,
+    gun: Gun,
+    weapon_override: bool,
+    ui_movies: Vec<MovieDescriptor>,
+) -> Result<(GameplayWorld, LoadSummary), String> {
     let (world, summary) = build_installed(cooked, map, ParityMode::Off)?;
     let mut gw = GameplayWorld::new(world, collision, nav_map, gun, weapon_override)
         .map_err(|e| format!("initialising gameplay world: {e}"))?;
+    if let Some(col) = level_collision {
+        gw.install_level_collision(col)
+            .map_err(|e| format!("installing level collision provider: {e}"))?;
+    }
+    let _ = gw.register_world_missions_from_summary(&summary);
     for desc in &ui_movies {
         gw.load_ui_movie(desc)
             .map_err(|e| format!("loading headless UI movie {}: {e}", desc.path))?;

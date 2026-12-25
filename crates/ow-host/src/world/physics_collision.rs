@@ -233,3 +233,8 @@ pub fn install_level_collision_provider(
     install_world_collision_provider(&mut world.vm, dyn_provider).map_err(|e| e.to_string())?;
     Ok(provider)
 }
+
+const _: fn() = || {
+    fn is_send_sync<T: Send + Sync>() {}
+    is_send_sync::<LevelCollisionProvider>();
+};
