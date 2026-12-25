@@ -80,6 +80,11 @@ pub enum StoryActorArchetype {
     CitizenMale,
     CitizenFemale,
     ResistanceFighter,
+    // First-Hour Extended Cast & Archetypes (Wave 2 w2-story-cast-bosses)
+    CorporalReiss,
+    BanditBruiser,
+    BanditMidget,
+    BigBertha,
 }
 
 /// Ordered package, `SkeletalMesh`, `MaterialInstanceConstant`, and `AnimSet` search hints for a
@@ -99,7 +104,7 @@ pub struct StoryActorSearchHints {
 }
 
 impl StoryActorArchetype {
-    /// All 23 campaign story, Sanctuary cast, enemy, and boss archetypes in deterministic
+    /// All 27 campaign story, Sanctuary cast, enemy, turret, and boss archetypes in deterministic
     /// canonical order.
     pub const ALL: &'static [StoryActorArchetype] = &[
         StoryActorArchetype::Claptrap,
@@ -125,6 +130,10 @@ impl StoryActorArchetype {
         StoryActorArchetype::CitizenMale,
         StoryActorArchetype::CitizenFemale,
         StoryActorArchetype::ResistanceFighter,
+        StoryActorArchetype::CorporalReiss,
+        StoryActorArchetype::BanditBruiser,
+        StoryActorArchetype::BanditMidget,
+        StoryActorArchetype::BigBertha,
     ];
 
     /// Human-readable display name for UI, debug overlays, and reports.
@@ -153,6 +162,10 @@ impl StoryActorArchetype {
             Self::CitizenMale => "Sanctuary Citizen (Male)",
             Self::CitizenFemale => "Sanctuary Citizen (Female)",
             Self::ResistanceFighter => "Resistance Fighter",
+            Self::CorporalReiss => "Corporal Reiss",
+            Self::BanditBruiser => "Bandit Bruiser",
+            Self::BanditMidget => "Bandit Midget",
+            Self::BigBertha => "Big Bertha",
         }
     }
 
@@ -183,6 +196,7 @@ impl StoryActorArchetype {
                 | Self::CitizenMale
                 | Self::CitizenFemale
                 | Self::ResistanceFighter
+                | Self::CorporalReiss
         )
     }
 
@@ -239,6 +253,14 @@ impl StoryActorArchetype {
             Self::CitizenMale => 1.0,
             Self::CitizenFemale => 1.0,
             Self::ResistanceFighter => 1.0,
+            // Corporal Reiss (Ice_Dynamic.upk Pawn_RolandSoldier; UNVERIFIED scale).
+            Self::CorporalReiss => 1.0,
+            // Bandit Bruiser (UNVERIFIED scale).
+            Self::BanditBruiser => 1.15,
+            // Bandit Midget (matches Pawn_Boom midget marauder scale 0.6; UNVERIFIED).
+            Self::BanditMidget => 0.6,
+            // Big Bertha cannon turret (SouthernShelf_Dynamic.upk Pawn_CannonTurret; UNVERIFIED).
+            Self::BigBertha => 1.0,
         }
     }
 
@@ -271,6 +293,10 @@ impl StoryActorArchetype {
             Self::CitizenMale => 160.0,
             Self::CitizenFemale => 160.0,
             Self::ResistanceFighter => 160.0,
+            Self::CorporalReiss => 160.0,
+            Self::BanditBruiser => 190.0,
+            Self::BanditMidget => 110.0,
+            Self::BigBertha => 140.0,
         }
     }
 
@@ -645,6 +671,100 @@ impl StoryActorArchetype {
                 anim_sets: &[
                     "Anim_Generic_NPC.Anim_Generic_NPC",
                     "Anim_Generic_NPC.Gestures",
+                ],
+            },
+            // Corporal Reiss (`Ice_Dynamic.upk` `WillowAIPawn_1`, `GD_RolandSoldier.Character.Pawn_RolandSoldier`).
+            // Audit #22 observed template reads `Skel_BanditMarauder`; Roland / GenericMale kept as fallbacks (UNVERIFIED).
+            Self::CorporalReiss => StoryActorSearchHints {
+                packages: &[
+                    "Ice_Dynamic.upk",
+                    "Ice_P.upk",
+                    "Sanctuary_Dynamic.upk",
+                ],
+                mesh_exports: &[
+                    "Char_Bandit_Marauder.Mesh.Skel_BanditMarauder",
+                    "Skel_BanditMarauder",
+                    "Char_Roland.Mesh.Skel_Roland",
+                    "Skel_Roland",
+                    "Char_GenericMale.Mesh.Skel_GenericMale",
+                    "Skel_GenericMale",
+                ],
+                material_overrides: &[
+                    "Char_Bandit_Marauder.Materials.Mati_BanditMarauder",
+                    "Char_Roland.Material.Mati_UpdatedRolandBody",
+                    "Char_Roland.Material.Mati_RolandBody",
+                    "Char_GenericMale.Materials.GenericMaleBody_Mati",
+                ],
+                anim_sets: &[
+                    "Anim_Bandits.Base_Bandits",
+                    "Anim_Bandits.Rifle_Bandits",
+                    "Anim_Generic_NPC.Anim_Generic_NPC",
+                    "Anim_Generic_NPC.Gestures",
+                ],
+            },
+            Self::BanditBruiser => StoryActorSearchHints {
+                packages: &[
+                    "SouthernShelf_Dynamic.upk",
+                    "SouthernShelf_P.upk",
+                    "SouthernShelf_Freighter.upk",
+                    "Ice_Dynamic.upk",
+                    "Ice_P.upk",
+                ],
+                mesh_exports: &[
+                    "Char_Bandit_Bruiser.Mesh.Skel_BanditBruiser",
+                    "Skel_BanditBruiser",
+                    "Char_Bandit_Marauder.Mesh.Skel_BanditMarauder",
+                    "Skel_BanditMarauder",
+                ],
+                material_overrides: &[
+                    "Char_Bandit_Bruiser.Materials.Mati_BanditBruiser",
+                    "Char_Bandit_Marauder.Materials.Mati_BanditMarauder",
+                ],
+                anim_sets: &[
+                    "Anim_Bruiser.Base_Bruiser",
+                    "Anim_Bandits.Base_Bandits",
+                    "Anim_Bandits.Rifle_Bandits",
+                ],
+            },
+            Self::BanditMidget => StoryActorSearchHints {
+                packages: &[
+                    "SouthernShelf_Dynamic.upk",
+                    "SouthernShelf_P.upk",
+                    "SouthernShelf_Freighter.upk",
+                    "Ice_Dynamic.upk",
+                    "Ice_P.upk",
+                ],
+                mesh_exports: &[
+                    "Char_Bandit_Marauder.Mesh.Skel_BanditMarauder",
+                    "Skel_BanditMarauder",
+                ],
+                material_overrides: &[
+                    "Char_Bandit_Marauder.Materials.Mati_BanditMarauder",
+                ],
+                anim_sets: &[
+                    "Anim_Bandits.Base_Bandits",
+                    "Anim_Bandits.Pistol_Bandits",
+                    "Anim_Bandits.Rifle_Bandits",
+                ],
+            },
+            // Big Bertha (`SouthernShelf_Dynamic.upk` `PopPoint_114`, `GD_CannonTurret.Vehicle.Pawn_CannonTurret`).
+            Self::BigBertha => StoryActorSearchHints {
+                packages: &[
+                    "SouthernShelf_Dynamic.upk",
+                    "SouthernShelf_P.upk",
+                ],
+                mesh_exports: &[
+                    "Char_CannonTurret.Mesh.Skel_CannonTurret",
+                    "Skel_CannonTurret",
+                    "Skel_Turret",
+                ],
+                material_overrides: &[
+                    "Char_CannonTurret.Materials.Mati_CannonTurret",
+                    "Char_CannonTurret.Materials.Mati_Turret",
+                ],
+                anim_sets: &[
+                    "Anim_CannonTurret.Anim_CannonTurret",
+                    "Anim_SouthernShelf.Anim_Cannon_Bandit",
                 ],
             },
         }
@@ -2493,7 +2613,12 @@ pub fn score_story_anim_for_role(sequence_name: &str, role: StoryAnimRole) -> Op
             if n.starts_with("attack_") && !n.ends_with("_end") && !n.ends_with("_stop") {
                 return Some(85);
             }
-            if n.contains("melee") || n.contains("throw_axe") || n.contains("throwrock") {
+            if n.contains("melee")
+                || n.contains("throw_axe")
+                || n.contains("throwrock")
+                || n.contains("throw_rock")
+                || n.contains("rock_throw")
+            {
                 return Some(80);
             }
             if n == "add_firing" || n.contains("shoot") || n.contains("firing") {
@@ -6565,7 +6690,7 @@ mod tests {
 
     #[test]
     fn story_actor_archetype_metadata_covers_all_23_campaign_and_sanctuary_characters() {
-        assert_eq!(StoryActorArchetype::ALL.len(), 23);
+        assert_eq!(StoryActorArchetype::ALL.len(), 27);
 
         let mut names = DetSet::new();
         let mut named_friendly_count = 0usize;
@@ -6616,16 +6741,16 @@ mod tests {
         }
 
         assert_eq!(
-            named_friendly_count, 10,
-            "Claptrap, Hammerlock, Marcus, Scooter, Moxxi, Roland, Lilith, DrZed, Tannis, CrazyEarl"
+            named_friendly_count, 11,
+            "Claptrap, Hammerlock, Marcus, Scooter, Moxxi, Roland, Lilith, DrZed, Tannis, CrazyEarl, CorporalReiss"
         );
         assert_eq!(
             ambient_friendly_count, 3,
             "CitizenMale, CitizenFemale, ResistanceFighter"
         );
         assert_eq!(
-            hostile_or_target_count, 6,
-            "Monglet, Bullymong, Psycho, Marauder, SkagPup, TargetDummy"
+            hostile_or_target_count, 9,
+            "Monglet, Bullymong, Psycho, Marauder, SkagPup, TargetDummy, BanditBruiser, BanditMidget, BigBertha"
         );
         assert_eq!(boss_count, 4, "KnuckleDragger, Boom, Bewm, CaptainFlynt");
         assert!(!StoryActorArchetype::TargetDummy.is_friendly_npc());

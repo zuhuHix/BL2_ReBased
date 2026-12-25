@@ -298,16 +298,23 @@ const SOUTHERN_SHELF_ARCHETYPES: &[StoryActorArchetype] = &[
     StoryActorArchetype::BullymongAdult,
     StoryActorArchetype::BanditPsycho,
     StoryActorArchetype::BanditMarauder,
+    StoryActorArchetype::BanditBruiser,
+    StoryActorArchetype::BanditMidget,
+    StoryActorArchetype::BigBertha,
     StoryActorArchetype::BossBoom,
     StoryActorArchetype::BossBewm,
     StoryActorArchetype::BossCaptainFlynt,
 ];
 
 const ICE_ARCHETYPES: &[StoryActorArchetype] = &[
+    StoryActorArchetype::CorporalReiss,
     StoryActorArchetype::SkagPup,
+    StoryActorArchetype::BullymongMonglet,
     StoryActorArchetype::BullymongAdult,
     StoryActorArchetype::BanditPsycho,
     StoryActorArchetype::BanditMarauder,
+    StoryActorArchetype::BanditBruiser,
+    StoryActorArchetype::BanditMidget,
 ];
 
 const SANCTUARY_ARCHETYPES: &[StoryActorArchetype] = &[
@@ -1325,6 +1332,10 @@ pub const fn story_actor_fallback_color(archetype: StoryActorArchetype) -> [f32;
         StoryActorArchetype::CitizenMale => [0.38, 0.40, 0.44],
         StoryActorArchetype::CitizenFemale => [0.46, 0.36, 0.32],
         StoryActorArchetype::ResistanceFighter => [0.52, 0.12, 0.12],
+        StoryActorArchetype::CorporalReiss => [0.34, 0.20, 0.16],
+        StoryActorArchetype::BanditBruiser => [0.48, 0.22, 0.18],
+        StoryActorArchetype::BanditMidget => [0.56, 0.28, 0.20],
+        StoryActorArchetype::BigBertha => [0.32, 0.30, 0.26],
         _ => [0.50, 0.48, 0.45],
     }
 }
@@ -2397,7 +2408,10 @@ fn default_look_at_controls_for_skeleton(
     archetype: StoryActorArchetype,
     skeleton: &Skeleton,
 ) -> Vec<SkelControlLookAtSpec> {
-    if archetype == StoryActorArchetype::Claptrap {
+    if matches!(
+        archetype,
+        StoryActorArchetype::Claptrap | StoryActorArchetype::BigBertha
+    ) {
         return Vec::new();
     }
     let is_bullymong = matches!(
@@ -2407,11 +2421,12 @@ fn default_look_at_controls_for_skeleton(
             | StoryActorArchetype::BossKnuckleDragger
     );
     let mut controls = Vec::new();
-    if let Some(head_name) = skeleton
-        .names
-        .iter()
-        .find(|n| n.eq_ignore_ascii_case("Head"))
-    {
+    if let Some(head_name) = ["Head", "Bip01_Head", "Bone_Head"].into_iter().find_map(|cand| {
+        skeleton
+            .names
+            .iter()
+            .find(|n| n.eq_ignore_ascii_case(cand))
+    }) {
         let mut spec = SkelControlLookAtSpec::new(
             head_name.clone(),
             "WillowGame.WillowSkelControl_LookAtActor",
@@ -4270,7 +4285,8 @@ impl StoryActorLayer {
     }
 
     /// Registers a cooked combat animation clip (`ThrowRock`, `Leap`, `PhaselockLifted`) onto a
-    /// loaded archetype template.
+    /// loaded archetype template, inheriting matching `AnimNotify_AkEvent` entries when a clip
+    /// with the same name is already registered on the template.
     pub fn register_combat_clip(
         &mut self,
         archetype: StoryActorArchetype,
@@ -4278,6 +4294,15 @@ impl StoryActorLayer {
         clip: BoundClip,
     ) -> bool {
         if let Some(tpl) = self.templates.get_mut(&archetype) {
+            if !tpl.combat_clip_notifies.contains_key(&role)
+                && let Some((_, notifies)) = tpl.clip_notifies.iter().find(|(r, _)| {
+                    tpl.clips
+                        .get(r)
+                        .is_some_and(|c| c.name.eq_ignore_ascii_case(&clip.name))
+                })
+            {
+                tpl.combat_clip_notifies.insert(role, notifies.clone());
+            }
             tpl.combat_clips.insert(role, clip);
             true
         } else {
@@ -4423,6 +4448,18 @@ impl StoryActorLayer {
             Vec::new(),
             ground_offset_z_uu,
         ) {
+            for (combat_role, combat_clip) in &template.combat_clips {
+                if let Some((_, notifies)) = clip_notifies.iter().find(|(r, _)| {
+                    template
+                        .clips
+                        .get(r)
+                        .is_some_and(|c| c.name.eq_ignore_ascii_case(&combat_clip.name))
+                }) {
+                    template
+                        .combat_clip_notifies
+                        .insert(*combat_role, notifies.clone());
+                }
+            }
             template.clip_notifies = clip_notifies;
             self.templates.insert(archetype, template);
             self.pools.remove(&archetype);
@@ -6012,6 +6049,9 @@ mod tests {
                 StoryActorArchetype::BullymongAdult,
                 StoryActorArchetype::BanditPsycho,
                 StoryActorArchetype::BanditMarauder,
+                StoryActorArchetype::BanditBruiser,
+                StoryActorArchetype::BanditMidget,
+                StoryActorArchetype::BigBertha,
                 StoryActorArchetype::BossBoom,
                 StoryActorArchetype::BossBewm,
                 StoryActorArchetype::BossCaptainFlynt,
@@ -6023,10 +6063,14 @@ mod tests {
         assert_eq!(
             ice,
             &[
+                StoryActorArchetype::CorporalReiss,
                 StoryActorArchetype::SkagPup,
+                StoryActorArchetype::BullymongMonglet,
                 StoryActorArchetype::BullymongAdult,
                 StoryActorArchetype::BanditPsycho,
                 StoryActorArchetype::BanditMarauder,
+                StoryActorArchetype::BanditBruiser,
+                StoryActorArchetype::BanditMidget,
             ]
         );
         assert_eq!(story_archetypes_for_map("ThreeHornsDivide"), ice);
