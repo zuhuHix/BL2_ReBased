@@ -958,12 +958,18 @@ impl Vm {
     /// up to another (a shadow), which a hard duplicate (refused by `register_native`) does not cover. For tests and
     /// diagnostics; nothing else changes.
     pub fn audit_native_shadows(&mut self) {
-        *self.shadow_audit.borrow_mut() = Some(Vec::new());
+        if let Ok(mut audit) = self.shadow_audit.try_borrow_mut() {
+            *audit = Some(Vec::new());
+        }
     }
 
     /// The shadows the audit recorded, in the order met, each once (empty when the audit is off).
     pub fn native_shadows(&self) -> Vec<NativeShadow> {
-        self.shadow_audit.borrow().clone().unwrap_or_default()
+        self.shadow_audit
+            .try_borrow()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_default()
     }
 
     /// In `ParityMode::Off` only, a script `None` given by value to a struct parameter of the native bound to `key`
@@ -1064,7 +1070,9 @@ impl Vm {
 
     /// Under the audit: `key` is bound, and `checked_by` met it; recorded when another file bound it.
     fn note_shadow(&self, key: &str, checked_by: &'static str) {
-        if let Some(audit) = self.shadow_audit.borrow_mut().as_mut() {
+        if let Ok(mut guard) = self.shadow_audit.try_borrow_mut()
+            && let Some(audit) = guard.as_mut()
+        {
             let bound_by = self.native_sites.get(key).copied().unwrap_or("?");
             if bound_by != checked_by && !audit.iter().any(|s| s.key == key && s.checked_by == checked_by) {
                 audit.push(NativeShadow { key: key.to_string(), bound_by, checked_by });
@@ -1349,7 +1357,10 @@ impl Vm {
             .ok()
             .and_then(|p| self.function_by_path.get(&p).copied())
             .ok_or(refused("overrideScript needs a script function"))?;
-        let function = &mut self.functions[id.index()];
+        let function = self
+            .functions
+            .get_mut(id.index())
+            .ok_or(refused("overrideScript needs a script function"))?;
         if function.decl.is_native() {
             return Err(refused("overrideScript needs a script function"));
         }
@@ -1376,7 +1387,10 @@ impl Vm {
             .ok()
             .and_then(|p| self.function_by_path.get(&p).copied())
             .ok_or(refused("wrapScript needs a script function"))?;
-        let function = &mut self.functions[id.index()];
+        let function = self
+            .functions
+            .get_mut(id.index())
+            .ok_or(refused("wrapScript needs a script function"))?;
         if function.decl.is_native() {
             return Err(refused("wrapScript needs a script function"));
         }
@@ -1541,7 +1555,10 @@ impl Vm {
         }
         // Match `invoke()`: a script function with a host override (`binding.is_some()`) dispatches directly to
         // `run_native` without requiring package bytecode or a script frame.
-        let function = &self.functions[f.index()];
+        let function = self.functions.get(f.index()).ok_or_else(|| VmError::Script {
+            function: format!("{f:?}"),
+            message: "no such function in this VM".to_string(),
+        })?;
         if function.decl.native_key.is_none() && function.binding.is_some() {
             return Ok(());
         }
@@ -1576,7 +1593,7 @@ impl Vm {
     /// One executed step against the running call's budget (C++ `Interp::tick`): every call takes one here, and the
     /// interpreter (W3-INTERP) one per executed expression.
     pub(crate) fn tick(&mut self) -> Result<(), VmError> {
-        self.steps += 1;
+        self.steps = self.steps.checked_add(1).ok_or(VmError::StepLimit)?;
         if self.steps > self.limits.step_limit {
             return Err(VmError::StepLimit);
         }
@@ -1602,7 +1619,10 @@ impl Vm {
         args: Vec<Arg>,
     ) -> Result<CallResult, VmError> {
         self.tick()?;
-        let function = &self.functions[f.index()];
+        let function = self.functions.get(f.index()).ok_or_else(|| VmError::Script {
+            function: format!("{f:?}"),
+            message: "no such function in this VM".to_string(),
+        })?;
         let path = function.decl.path.as_str().to_string();
         let native = function
             .decl
@@ -1721,13 +1741,22 @@ impl Vm {
     /// arguments as they were (C++ `interp.cpp:692-695`).
     fn stub(&mut self, f: FuncId, key: &str, args: Vec<Arg>) -> Result<CallResult, VmError> {
         self.stub_site(key, format!("UNIMPLEMENTED {key}"))?;
-        if self.stubbed_natives.is_some() {
-            let package = self.functions[f.index()].decl.path.package().to_string();
-            if let Some(stubs) = &mut self.stubbed_natives {
-                stubs.push((package, key.to_string()));
+        let (package, result_decl) = match self.functions.get(f.index()) {
+            Some(entry) => (
+                entry.decl.path.package().to_string(),
+                entry.decl.result.clone(),
+            ),
+            None => {
+                return Err(VmError::Script {
+                    function: format!("{f:?}"),
+                    message: "no such function in this VM".to_string(),
+                });
             }
+        };
+        if let Some(stubs) = &mut self.stubbed_natives {
+            stubs.push((package, key.to_string()));
         }
-        let ret = match &self.functions[f.index()].decl.result {
+        let ret = match &result_decl {
             Some(r) => self
                 .space
                 .classes

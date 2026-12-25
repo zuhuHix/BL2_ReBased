@@ -1070,7 +1070,9 @@ fn map_children(vm: &mut Vm, o: ObjRef, map: &DetMap<ObjRef, ObjRef>, first_only
         let a = field(vm, slot, "Anim", "AnimBlendChild")?;
         set_field(vm, slot, "Anim", mapped(map, &a), "AnimBlendChild")?;
     }
-    *v.array_mut().expect("checked") = slots;
+    if let Some(items) = v.array_mut() {
+        *items = slots;
+    }
     write_fixup(vm, o, "Children", v)
 }
 
@@ -1118,7 +1120,9 @@ fn copy(vm: &mut Vm, component: ObjRef, plan: &Plan) -> Result<(ObjRef, DetMap<O
             set_field(vm, g, "SynchMaster", Value::Object(None), "AnimGroup")?;
             set_field(vm, g, "NotifyMaster", Value::Object(None), "AnimGroup")?;
         }
-        *groups.array_mut().expect("checked") = list;
+        if let Some(items) = groups.array_mut() {
+            *items = list;
+        }
     }
     write_fixup(vm, root, "AnimGroups", groups)?;
     if truth(&read(vm, root, "bRebuildAnimTickArray")?) {
@@ -1150,7 +1154,9 @@ fn copy(vm: &mut Vm, component: ObjRef, plan: &Plan) -> Result<(ObjRef, DetMap<O
             let head = field(vm, l, "ControlHead", "SkelControlListHead")?;
             set_field(vm, l, "ControlHead", mapped(&cmap, &head), "SkelControlListHead")?;
         }
-        *lists.array_mut().expect("checked") = list;
+        if let Some(items) = lists.array_mut() {
+            *items = list;
+        }
     }
     write_fixup(vm, root, "SkelControlLists", lists)?;
     // Section 2 (`CopyMorphNodes`): duplicate gathered morph nodes, remap NodeConns[*].ChildNodes and RootMorphNodes.

@@ -1019,7 +1019,9 @@ fn socket_plan(vm: &Vm, x: &Socket, socket: &Value) -> Result<Option<SocketAttac
     // `Component` the new component's template (the made copy's class). Each field's declared kind is checked, the
     // offsets' too, and the entry's `Component` against the class it takes.
     let kind = vm.space.classes.decl(p).map(|d| d.kind.clone()).ok_or_else(|| script("Attachments has no declaration".into()))?;
-    let PropKind::Array(inner) = &kind else { unreachable!("checked above") };
+    let PropKind::Array(inner) = &kind else {
+        return Err(script("Attachments is not declared as an array".into()));
+    };
     let check = |what: &str, k: &PropKind, v: &Value| -> Result<(), VmError> {
         vm.space
             .heap
@@ -1234,7 +1236,7 @@ fn plan_menu_writes(vm: &Vm, owner: ObjRef, template: ObjRef, class: ClassId, mo
         2 => (Some(1u8), true, false, true),  // EBCAM_BackMenuInspection
         4 => (None, false, false, false),     // EBCAM_Frontend
         5 => (Some(2u8), false, false, false), // EBCAM_Foreground
-        _ => unreachable!(),
+        _ => return Ok(MenuWrites::default()),
     };
     let overrides = [("Owner", Value::Object(Some(owner))), ("bNeedsReattach", Value::Bool(false))];
     let slots = crate::world::component_setters::Slots { object: template, overrides: &overrides };
@@ -1683,7 +1685,9 @@ pub fn plan(vm: &Vm, i: &Inputs) -> Result<Option<Plan>, VmError> {
                             AttachPlan::Actor { delta: None }
                         } else {
                             // §2.4 `ACTOR_SOCKETS`: search existing + earlier actor-attached `Engine.SocketComponent`s.
-                            let Value::Name(want_sock) = socket else { unreachable!() };
+                            let Value::Name(want_sock) = socket else {
+                                return Err(script("MeshSocketName is not a name".into()));
+                            };
                             let mut found_socket: Option<([f32; 3], [i32; 3])> = None;
                             for &ec in &existing_owner_comps {
                                 let ec_class = vm.space.heap.get(ec)?.class;
@@ -1714,8 +1718,8 @@ pub fn plan(vm: &Vm, i: &Inputs) -> Result<Option<Plan>, VmError> {
                             {
                                 // Miss: delegate to `GetWorldBodyAttachmentBase()` (`Pawn.Mesh`).
                                 if let Some(m_idx) = assigned_mesh {
-                                    let Made::Component { template: pt, class: pc, .. } = &made[m_idx] else {
-                                        unreachable!()
+                                    let Some(Made::Component { template: pt, class: pc, .. }) = made.get(m_idx) else {
+                                        return Err(script("assigned mesh index is not a built component".into()));
                                     };
                                     if is_a(vm, *pc, SKELETAL) {
                                         require_resident(vm, *pt)?;
@@ -1756,8 +1760,10 @@ pub fn plan(vm: &Vm, i: &Inputs) -> Result<Option<Plan>, VmError> {
                         }
                     }
                     Parent::Component(b) => {
-                        let Made::Component { template: pt, class: pc, attach: parent_attach, .. } = &made[b] else {
-                            unreachable!("a component parent's record is a component")
+                        let Some(Made::Component { template: pt, class: pc, attach: parent_attach, .. }) =
+                            made.get(b)
+                        else {
+                            return Err(script("component parent index is not a built component".into()));
                         };
                         if is_a(vm, *pc, SKELETAL) {
                             require_resident(vm, *pt)?;
@@ -1818,8 +1824,8 @@ pub fn plan(vm: &Vm, i: &Inputs) -> Result<Option<Plan>, VmError> {
                 // The `Parent` link (section 8.1; hub ruling 3 lifted, lane IMPL-CUSTOMHEAD-PARENT-LINK).
                 let link = match parent {
                     Parent::Component(b) if skeletal_parent && skeletal && name_is(vm, &a.parent_id, PARENT_ID) => {
-                        let Made::Component { template: pt, .. } = &made[b] else {
-                            unreachable!("a component parent's record is a component")
+                        let Some(Made::Component { template: pt, .. }) = made.get(b) else {
+                            return Err(script("component parent index is not a built component".into()));
                         };
                         parent_link_declarations(vm, *pt, class)?;
                         require_resident(vm, template)?;
@@ -1947,7 +1953,7 @@ pub(crate) fn build_with_mesh_check(
         _ => None,
     });
     check(vm, planned_mesh_class)?;
-    let owner = i.owner.expect("a plan has an owner");
+    let owner = i.owner.ok_or_else(|| script("build_with_mesh_check: plan has no owner".into()))?;
     writes(vm, owner, i.set, i.replicated, &plan).map_err(|e| after_writes(vm, before, e))
 }
 

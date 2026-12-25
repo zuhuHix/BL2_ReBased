@@ -695,7 +695,7 @@ fn resolve_and_spawn(
         }
     }
 
-    let (mut cls, branch) = chosen.expect("Steps A-C always choose or return Err");
+    let (mut cls, branch) = chosen.ok_or_else(|| not_found(vm, mark, "Engine.GameInfo"))?;
 
     // Step D: SetGameType(MapName, Options, Portal) on GameClass's CDO (skipped on Step C Engine.GameInfo fallback).
     if branch != GameInfoBranch::FallbackEngineGameInfo {

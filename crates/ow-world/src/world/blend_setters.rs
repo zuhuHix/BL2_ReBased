@@ -585,7 +585,7 @@ fn active_child_plan(vm: &Vm, node: ObjRef, raw_index: i32, time: f32) -> Result
     let children_val = read_as(vm, node, "Children", ACTIVE)?;
     let mut children = children_val.elements().map(<[Value]>::to_vec).unwrap_or_default();
     let (w_at, a_at) = check_children(vm, node, &children, true, ACTIVE)?;
-    let a_at = a_at.unwrap();
+    let a_at = a_at.ok_or_else(|| bad(ACTIVE, "AnimBlendChild has no Anim field"))?;
     if !matches!(declared(vm, node, "TargetWeight", ACTIVE)?, PropKind::Array(inner) if matches!(*inner, PropKind::Float)) {
         return Err(bad(ACTIVE, "TargetWeight is not declared as an array of floats"));
     }
@@ -636,14 +636,14 @@ fn active_child_plan(vm: &Vm, node: ObjRef, raw_index: i32, time: f32) -> Result
             eff = 0.0;
         } else {
             let child_anim = |idx: usize| -> Option<ObjRef> {
-                match &children[idx].as_struct().unwrap().fields[a_at] {
-                    Value::Object(o) | Value::Interface(o) => *o,
+                match children.get(idx).and_then(Value::as_struct).and_then(|s| s.fields.get(a_at)) {
+                    Some(Value::Object(o) | Value::Interface(o)) => *o,
                     _ => None,
                 }
             };
             let child_weight = |idx: usize| -> f32 {
-                match children[idx].as_struct().unwrap().fields[w_at] {
-                    Value::Float(f) => f,
+                match children.get(idx).and_then(Value::as_struct).and_then(|s| s.fields.get(w_at)) {
+                    Some(Value::Float(f)) => *f,
                     _ => 0.0,
                 }
             };
@@ -680,8 +680,12 @@ fn active_child_plan(vm: &Vm, node: ObjRef, raw_index: i32, time: f32) -> Result
 
     let mut on_anim_play = None;
     if play_active {
-        let child_anim = match &children[child_index].as_struct().unwrap().fields[a_at] {
-            Value::Object(o) | Value::Interface(o) => *o,
+        let child_anim = match children
+            .get(child_index)
+            .and_then(Value::as_struct)
+            .and_then(|s| s.fields.get(a_at))
+        {
+            Some(Value::Object(o) | Value::Interface(o)) => *o,
             _ => None,
         };
         if let Some(seq) = child_anim {

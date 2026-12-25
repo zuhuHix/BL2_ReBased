@@ -471,7 +471,10 @@ pub(crate) fn function_of_export(
         return None;
     }
     let rest = pkg.path_of(index).ok()?;
-    let mut outer = pkg.exports[index as usize - 1].outer;
+    let mut outer = pkg
+        .exports
+        .get(usize::try_from(index).ok()?.checked_sub(1)?)?
+        .outer;
     let class_of = |at: i32| -> Option<String> {
         let export = pkg.exports.get(usize::try_from(at).ok()?.checked_sub(1)?)?;
         let class = if export.class == 0 {
@@ -482,7 +485,10 @@ pub(crate) fn function_of_export(
         Some(class)
     };
     if class_of(outer).as_deref() == Some("State") {
-        outer = pkg.exports[outer as usize - 1].outer;
+        outer = pkg
+            .exports
+            .get(usize::try_from(outer).ok()?.checked_sub(1)?)?
+            .outer;
     }
     if outer > 0 && class_of(outer).as_deref() == Some("Class") {
         let class = format!("{}.{}", pkg.name, pkg.path_of(outer).ok()?);

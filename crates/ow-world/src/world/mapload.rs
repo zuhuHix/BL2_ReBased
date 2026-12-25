@@ -167,9 +167,10 @@ pub fn read_level_list(pkg: &Package, level: i32) -> Result<LevelList, String> {
         .get(start.checked_add(tagged.end).ok_or("the tail overflows")?..end)
         .ok_or("the tail is past the data")?;
     let word = |at: usize| -> Result<i32, String> {
-        tail.get(at..at + 4)
+        let end = at.checked_add(4).ok_or("tail offset overflows")?;
+        tail.get(at..end)
             .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-            .ok_or_else(|| format!("the tail ends before byte {}", at + 4))
+            .ok_or_else(|| format!("the tail ends before byte {end}"))
     };
     if word(0)? != level {
         return Err(format!("the list's owner is {}, not the level", word(0)?));
@@ -193,11 +194,17 @@ pub fn read_level_list(pkg: &Package, level: i32) -> Result<LevelList, String> {
         return Err("item 0 (the level's WorldInfo) is null".into());
     }
     // The level URL follows: its protocol, a string (length word, then that many bytes ending in a NUL).
-    let at = 8 + 4 * count;
+    let at = 8usize
+        .checked_add(4usize.checked_mul(count).ok_or("actor list offset overflows")?)
+        .ok_or("actor list offset overflows")?;
     let length =
         usize::try_from(word(at)?).map_err(|_| "the URL's protocol is not an ANSI string")?;
+    let text_start = at.checked_add(4).ok_or("the URL's protocol offset overflows")?;
+    let text_end = text_start
+        .checked_add(length)
+        .ok_or("the URL's protocol length overflows")?;
     let text = tail
-        .get(at + 4..at + 4 + length)
+        .get(text_start..text_end)
         .filter(|t| {
             length > 0
                 && t.last() == Some(&0)

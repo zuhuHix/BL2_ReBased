@@ -789,13 +789,26 @@ impl Census<'_> {
     /// The value at `t` now.
     fn read(&self, t: &Target) -> Result<Value, HeapError> {
         let mut current = self.vm.space.read(t.object, t.addr)?.clone();
-        for step in &t.path {
+        for (at, step) in t.path.iter().enumerate() {
             current = match (step, &current) {
-                (Step::Element(i), Value::Array(items)) => items[*i as usize].clone(),
-                (Step::Field(e), Value::Struct(s)) => s.fields[*e as usize].clone(),
+                (Step::Element(i), Value::Array(items)) => items
+                    .get(*i as usize)
+                    .cloned()
+                    .ok_or(HeapError::BadPath {
+                        at,
+                        reason: "array element index out of range",
+                    })?,
+                (Step::Field(e), Value::Struct(s)) => s
+                    .fields
+                    .get(*e as usize)
+                    .cloned()
+                    .ok_or(HeapError::BadPath {
+                        at,
+                        reason: "struct field index out of range",
+                    })?,
                 _ => {
                     return Err(HeapError::BadPath {
-                        at: 0,
+                        at,
                         reason: "the path no longer matches the value",
                     });
                 }
@@ -1372,7 +1385,8 @@ impl Closure {
         let (target, outer) = {
             let (code, store) = vm.defs.code_mut();
             let (p, i) = code.resolve_ref(store, package, reference)?;
-            ((p, i), store.get(p).exports.get(i as usize - 1)?.outer)
+            let idx = usize::try_from(i).ok()?.checked_sub(1)?;
+            ((p, i), store.get(p).exports.get(idx)?.outer)
         };
         let key = (target.0, outer);
         if !self.children.contains_key(&key) {
@@ -1438,7 +1452,14 @@ impl Closure {
                     code.resolve_ref(store, f.package, reference)
                         .filter(|&(p, i)| {
                             let pkg = store.get(p);
-                            let class = pkg.exports[i as usize - 1].class;
+                            let Some(entry) = usize::try_from(i)
+                                .ok()
+                                .and_then(|u| u.checked_sub(1))
+                                .and_then(|u| pkg.exports.get(u))
+                            else {
+                                return false;
+                            };
+                            let class = entry.class;
                             // A class export has no class reference of its own (0 stands for Class).
                             class == 0 || pkg.object(class).is_ok_and(|c| c.name == "Class")
                         })
@@ -1490,13 +1511,13 @@ impl Closure {
     /// Typed temporaries are assigned once near the top of a function; remember what each is assigned.
     fn learn_slots(&mut self, vm: &mut Vm, e: &Expr, f: &Walking, this: Type) {
         if (e.op == op::LET || e.op == op::OP_5F)
-            && e.kids.len() == 2
-            && is_typed_slot(e.kids[0].op)
-            && let Some(&n) = e.kids[0].ints.first()
+            && let [lhs, rhs] = e.kids.as_slice()
+            && is_typed_slot(lhs.op)
+            && let Some(&n) = lhs.ints.first()
         {
-            let key = (e.kids[0].op, n);
+            let key = (lhs.op, n);
             if !self.slot_types.contains_key(&key) {
-                let ty = self.type_of(vm, &e.kids[1], f, this);
+                let ty = self.type_of(vm, rhs, f, this);
                 if ty.class.is_some() {
                     self.slot_types.insert(key, ty);
                 }
@@ -1568,7 +1589,8 @@ impl Closure {
         let (p, outer) = {
             let (code, store) = vm.defs.code_mut();
             let (p, i) = code.resolve_ref(store, package, reference)?;
-            (p, store.get(p).exports.get(i as usize - 1)?.outer)
+            let idx = usize::try_from(i).ok()?.checked_sub(1)?;
+            (p, store.get(p).exports.get(idx)?.outer)
         };
         if outer <= 0 {
             return None;

@@ -19,7 +19,13 @@ use crate::api::Vm;
 use crate::error::VmError;
 
 pub(crate) fn let_attribute(vm: &mut Vm, f: &mut Frame, e: &Expr, ctx: Ctx) -> Result<(), VmError> {
-    let mut left = &e.kids[0];
+    let path = f.path().to_string();
+    let mut left = e.kids.first().ok_or_else(|| {
+        script_error(&path, format!("let attribute: missing left operand in {path}"))
+    })?;
+    let rhs_expr = e.kids.get(1).ok_or_else(|| {
+        script_error(&path, format!("let attribute: missing right operand in {path}"))
+    })?;
     if left.op == op::DYN_ARRAY_LENGTH {
         vm.log
             .push("Illegal call to execLetAttribute() for Array".to_string());
@@ -31,23 +37,27 @@ pub(crate) fn let_attribute(vm: &mut Vm, f: &mut Frame, e: &Expr, ctx: Ctx) -> R
         if container.is_none() {
             break;
         }
-        left = &left.kids[1];
+        left = left.kids.get(1).ok_or_else(|| {
+            script_error(&path, format!("let attribute: context missing member operand in {path}"))
+        })?;
     }
     let Some(object) = container else {
         note_none_context(vm, f);
         vm.log
             .push("Attempt to assign attribute through None".to_string());
-        eval(vm, f, &e.kids[1], ctx)?;
+        eval(vm, f, rhs_expr, ctx)?;
         return Ok(());
     };
-    let path = f.path().to_string();
     if left.op != op::OP_5E {
         return Err(script_error(
             &path,
             format!("let attribute: the left side is not an attribute reference in {path}"),
         ));
     }
-    let decl = decl_at(vm, f.code.package, left.refs[0], &path)?;
+    let prop_ref = *left.refs.first().ok_or_else(|| {
+        script_error(&path, format!("let attribute: missing property reference in {path}"))
+    })?;
+    let decl = decl_at(vm, f.code.package, prop_ref, &path)?;
     let name = vm.space.names.text(decl.name).into_owned();
     if !decl.kind.is_attribute() || !decl.is_stack_attribute() {
         return Err(script_error(
@@ -64,7 +74,12 @@ pub(crate) fn let_attribute(vm: &mut Vm, f: &mut Frame, e: &Expr, ctx: Ctx) -> R
         )
     };
     let (package, export) = decl.source.ok_or_else(no_companions)?;
-    let outer = vm.defs.packages().get(package).exports[export as usize - 1].outer;
+    let outer = usize::try_from(export)
+        .ok()
+        .and_then(|u| u.checked_sub(1))
+        .and_then(|u| vm.defs.packages().get(package).exports.get(u))
+        .ok_or_else(no_companions)?
+        .outer;
     let declaring = super::load::class_at(vm, package, outer, &path)?.ok_or_else(no_companions)?;
     let companions = vm
         .space
@@ -73,7 +88,7 @@ pub(crate) fn let_attribute(vm: &mut Vm, f: &mut Frame, e: &Expr, ctx: Ctx) -> R
         .and_then(|p| vm.space.classes.decl(p))
         .and_then(|d| d.attr)
         .ok_or_else(no_companions)?;
-    let rhs = eval(vm, f, &e.kids[1], ctx)?;
+    let rhs = eval(vm, f, rhs_expr, ctx)?;
     // The value, its base and its stack are found on the object by name, as the C++ does (`interp.cpp:588-592`).
     let missing = || {
         script_error(

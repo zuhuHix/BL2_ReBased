@@ -541,7 +541,13 @@ pub(crate) fn member_place(
     ctx: Ctx,
 ) -> Result<Place, VmError> {
     let base = lval(vm, f, kid(f, e, 0)?, ctx)?;
-    let member = decl_at(vm, f.code.package, e.refs[0], f.path())?;
+    let member_ref = *e.refs.first().ok_or_else(|| {
+        script_error(
+            f.path(),
+            format!("StructMember missing member reference in {}", f.path()),
+        )
+    })?;
+    let member = decl_at(vm, f.code.package, member_ref, f.path())?;
     match field_of(vm, &base, member.name)? {
         None => Ok(Place::Temp(Value::None)),
         Some((_, dim)) if dim > 1 => Err(static_array()),
@@ -610,14 +616,16 @@ pub(crate) fn names_static(vm: &mut Vm, f: &Frame, e: &Expr) -> bool {
         }
     }
     match e.op {
-        op::LOCAL_VARIABLE | op::LOCAL_OUT_VARIABLE => f
-            .code
-            .by_export
-            .get(&e.refs[0])
-            .is_some_and(|&entry| f.code.locals[entry].decl.array_dim > 1),
-        op::INSTANCE_VARIABLE | op::STATE_VARIABLE | op::DEFAULT_VARIABLE | op::STRUCT_MEMBER => {
-            decl_at(vm, f.code.package, e.refs[0], f.path()).is_ok_and(|d| d.array_dim > 1)
-        }
+        op::LOCAL_VARIABLE | op::LOCAL_OUT_VARIABLE => e
+            .refs
+            .first()
+            .and_then(|r| f.code.by_export.get(r))
+            .and_then(|&entry| f.code.locals.get(entry))
+            .is_some_and(|local| local.decl.array_dim > 1),
+        op::INSTANCE_VARIABLE | op::STATE_VARIABLE | op::DEFAULT_VARIABLE | op::STRUCT_MEMBER => e
+            .refs
+            .first()
+            .is_some_and(|&r| decl_at(vm, f.code.package, r, f.path()).is_ok_and(|d| d.array_dim > 1)),
         _ => false,
     }
 }
@@ -634,8 +642,10 @@ fn static_base_inner(vm: &mut Vm, f: &mut Frame, e: &Expr, ctx: Ctx) -> Result<A
     let temp = |v| Ok(ArrayBase::Place(Place::Temp(v)));
     match e.op {
         op::LOCAL_VARIABLE | op::LOCAL_OUT_VARIABLE => {
-            let entry = f.code.by_export[&e.refs[0]];
-            let dim = dim_of(f.code.locals[entry].decl.array_dim).ok_or_else(static_array)?;
+            let local_ref = *e.refs.first().ok_or_else(static_array)?;
+            let &entry = f.code.by_export.get(&local_ref).ok_or_else(static_array)?;
+            let local = f.code.locals.get(entry).ok_or_else(static_array)?;
+            let dim = dim_of(local.decl.array_dim).ok_or_else(static_array)?;
             match local_place_of(f, entry) {
                 Place::Slot(at, slot) => {
                     Ok(ArrayBase::Static(StaticArray::Local { at, slot, dim }))
@@ -648,7 +658,10 @@ fn static_base_inner(vm: &mut Vm, f: &mut Frame, e: &Expr, ctx: Ctx) -> Result<A
             let Some(object) = ctx else {
                 return temp(Value::None);
             };
-            let decl = decl_at(vm, f.code.package, e.refs[0], f.path())?;
+            let prop_ref = *e.refs.first().ok_or_else(|| {
+                script_error(f.path(), format!("variable expression missing reference in {}", f.path()))
+            })?;
+            let decl = decl_at(vm, f.code.package, prop_ref, f.path())?;
             let object = if e.op == op::DEFAULT_VARIABLE {
                 let class = vm.space.heap.get(object)?.class;
                 class_default(vm, class)?
@@ -674,7 +687,10 @@ fn static_base_inner(vm: &mut Vm, f: &mut Frame, e: &Expr, ctx: Ctx) -> Result<A
         }
         op::STRUCT_MEMBER => {
             let base = lval(vm, f, kid(f, e, 0)?, ctx)?;
-            let member = decl_at(vm, f.code.package, e.refs[0], f.path())?;
+            let member_ref = *e.refs.first().ok_or_else(|| {
+                script_error(f.path(), format!("StructMember missing reference in {}", f.path()))
+            })?;
+            let member = decl_at(vm, f.code.package, member_ref, f.path())?;
             Ok(match field_of(vm, &base, member.name)? {
                 None => ArrayBase::Place(Place::Temp(Value::None)),
                 Some((first, dim)) => match dim_of(dim) {
@@ -686,7 +702,8 @@ fn static_base_inner(vm: &mut Vm, f: &mut Frame, e: &Expr, ctx: Ctx) -> Result<A
         op::CONTEXT | op::CLASS_CONTEXT => match context_target(vm, f, e, ctx)? {
             None => {
                 note_none_context(vm, f);
-                temp(zero_for(vm, f, e.refs[0]))
+                let ret_ref = e.refs.first().copied().unwrap_or(0);
+                temp(zero_for(vm, f, ret_ref))
             }
             Some(target) => static_base(vm, f, kid(f, e, 1)?, Some(target)),
         },

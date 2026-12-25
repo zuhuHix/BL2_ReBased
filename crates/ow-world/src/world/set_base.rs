@@ -626,8 +626,10 @@ fn minus(vm: &Vm, a: &Value, b: &Value) -> Value {
             let Some(id) = vm.space.names.find(f) else { continue };
             let Some((i, _)) = vm.space.classes.struct_layout(s.ty).and_then(|l| l.field(id)) else { continue };
             let i = i as usize;
-            if let (Some(Value::Float(x)), Some(Value::Float(y))) = (s.fields.get(i).cloned(), struct_field(vm, b, f)) {
-                s.fields[i] = Value::Float(x - y);
+            if let (Some(Value::Float(x)), Some(Value::Float(y))) = (s.fields.get(i).cloned(), struct_field(vm, b, f))
+                && let Some(slot) = s.fields.get_mut(i)
+            {
+                *slot = Value::Float(x - y);
             }
         }
     }

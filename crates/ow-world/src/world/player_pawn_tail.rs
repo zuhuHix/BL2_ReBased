@@ -634,7 +634,10 @@ pub fn get_linear_color(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         if !matches!(decl.kind, PropKind::Float) {
             return Err(bad(WHAT, format!("LinearColor.{name} is not a float")));
         }
-        fields[i as usize] = Value::Float(byte_to_linear(b));
+        let slot = fields
+            .get_mut(i as usize)
+            .ok_or_else(|| bad(WHAT, format!("LinearColor.{name} slot out of range")))?;
+        *slot = Value::Float(byte_to_linear(b));
     }
     Ok(Value::structure(ty, fields))
 }

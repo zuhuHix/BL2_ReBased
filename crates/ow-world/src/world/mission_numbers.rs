@@ -264,7 +264,9 @@ fn bad(unit: &str, message: String) -> VmError {
 pub struct Loads(u64);
 
 fn loads(vm: &Vm) -> u64 {
-    vm.service::<Loads>().map_or(0, |l| l.borrow().0)
+    vm.service::<Loads>()
+        .and_then(|l| l.try_borrow().ok().map(|g| g.0))
+        .unwrap_or(0)
 }
 
 /// One native call: the VM's load count when it began (module documentation).
@@ -546,8 +548,17 @@ pub(crate) fn n_update_mission_text_list(c: &mut NativeCall<'_>) -> Result<Value
             return Err(bad(UNIT, format!("{name} has array_dim {}, expected 1", decl.array_dim)));
         }
     }
-    let p = c.vm.space.prop(class, "MissionTextList").expect("checked above");
-    let decl = c.vm.space.classes.decl(p).expect("checked above");
+    let p = c
+        .vm
+        .space
+        .prop(class, "MissionTextList")
+        .ok_or_else(|| bad(UNIT, format!("{} declares no MissionTextList", ow_attr::eval::class_path(&c.vm.space, movie))))?;
+    let decl = c
+        .vm
+        .space
+        .classes
+        .decl(p)
+        .ok_or_else(|| bad(UNIT, "MissionTextList has no declaration".to_string()))?;
     if !matches!(decl.kind, PropKind::Object { .. }) {
         return Err(bad(UNIT, "MissionTextList is not declared as an object".to_string()));
     }
