@@ -328,6 +328,26 @@ decision before implementation.
   linked or vendored, and all `.rdc` capture files and extracted GPU inspection data stay under ignored
   `local/analysis/` (never committed or redistributed).
 
+### DXVK (external D3D9-to-Vulkan translation layer for local RenderDoc captures; maintainer approval 2026-12-25)
+
+- **Source:** https://github.com/doitsujin/dxvk, release `v3.2.1` (published 2026-12-08,
+  https://github.com/doitsujin/dxvk/releases/tag/v3.2.1).
+- **Licence:** zlib/libpng license (upstream `LICENSE` at tag `v3.2.1`, SHA-256
+  `A5CB1A6DED7D2D7E92D550BA28EDD21BE2D1D4044662B399887351023E30CE64`).
+- **Release archive & binary checksums:**
+  - `dxvk-3.2.1.tar.gz` (18,671,440 bytes): SHA-256
+    `18798917339C189A6B310F7F72A52FB85BBFFC3B2C947B7934B5D271E522405C`.
+  - `x32\d3d9.dll`: SHA-256 `A55B3977BE2D0772ACDECAB9C8DD77737CA796482CC9153EBD98E4A915BCFA99`.
+- **Local install (outside repository):** unpacked under `%USERPROFILE%\Tools\dxvk\dxvk-3.2.1\`
+  (`%USERPROFILE%\Tools\dxvk\dxvk-3.2.1\x32\d3d9.dll` and `%USERPROFILE%\Tools\dxvk\dxvk-3.2.1\LICENSE`).
+- **Use:** external local graphics-capture helper (approved by the maintainer on 2026-12-25) so RenderDoc `1.47`
+  (`x86\renderdoccmd.exe`, which captures Vulkan but not native D3D9) can capture frames from the player's installed
+  32-bit `Borderlands2.exe`. `tools/renderdoc_capture_dxvk.ps1` temporarily places `x32\d3d9.dll` beside
+  `Borderlands2.exe` inside a `try/finally` block under `tools/ue_lock.ps1` with full save/config backup and removes
+  it unconditionally on exit, proving byte-identical restoration of `Binaries\Win32\` and all four save/config roots by
+  SHA-256. Strictly outside the repository: not linked, not vendored, zero Cargo dependencies added, and all `.rdc`
+  captures and DXVK logs/caches stay under ignored `local/analysis/renderdoc/`.
+
 ## Rust toolchain (maintainer decision 2026-11-14)
 
 - **Rust** 1.96.0 (`rustc` and `cargo` 1.96.0, released 2026-05-25), https://github.com/rust-lang/rust, licence MIT OR

@@ -71,3 +71,37 @@ Notes on remaining deltas (`UNVERIFIED` until true pre-Uber HDR capture):
 - `real_install_menumap_sm3_vs_wave8_capture`: PASS (`51/62` static SM3, zero sky V-wrap seam visually verified on `menumap_sm3.png`).
 - `real_install_phase4b_terrain_skinned_lights_refraction_proof`: PASS across `Menumap` (82.25%), `Glacial_P` (93.54%), `SouthernShelf_P` (93.12%), and `Sanctuary_P` (88.91%).
 - `cargo test --workspace -- --test-threads=1`: `7506 passed; 0 failed; 270 ignored` across 71 suites (including `a1_3_static_sm3_per_instance_lightmap_scale_and_occluded_sky_sun_guard` and `a1_3_dynamic_actor_visibility_and_initially_hidden_gpu`).
+
+## 5. Wave 3 DXVK `v3.2.1` + RenderDoc `v1.47` Capture Feasibility Test (2026-12-25)
+
+AI-assisted (Antigravity / Gemini 4 Neon Medium).
+
+Following maintainer approval on 2026-12-25 to add 32-bit DXVK (`x32\d3d9.dll`, zlib/libpng license, strictly outside the repository under `%USERPROFILE%\Tools\dxvk\dxvk-3.2.1\`) to `THIRD_PARTY.md`, we built `tools/renderdoc_capture_dxvk.ps1` and executed a backup-protected RenderDoc `v1.47` (`x86\renderdoccmd.exe`) + DXVK `v3.2.1` feasibility capture test on `pc-hummer`.
+
+### 5.1 Tooling & Binary Checksums Verified
+
+- **DXVK release:** `doitsujin/dxvk` `v3.2.1` (`dxvk-3.2.1.tar.gz`, 18,671,440 bytes, SHA-256 `18798917339C189A6B310F7F72A52FB85BBFFC3B2C947B7934B5D271E522405C`).
+- **DXVK 32-bit DLL:** `%USERPROFILE%\Tools\dxvk\dxvk-3.2.1\x32\d3d9.dll` (SHA-256 `A55B3977BE2D0772ACDECAB9C8DD77737CA796482CC9153EBD98E4A915BCFA99`).
+- **RenderDoc x86 CLI:** `C:\Program Files\RenderDoc\x86\renderdoccmd.exe` (`v1.47`, SHA-256 `DEEE3B5FD8A0C7891F4D1339C13361992DD494BD6A9189F6E72723A86E5547EA`; 32-bit Vulkan implicit layer `renderdoc.json` registered under `HKLM\SOFTWARE\WOW6432Node\Khronos\Vulkan\ImplicitLayers`).
+- **Target executable:** `Borderlands2.exe` (SHA-256 `1231B384AEA791BC51286664627D03E27D6A77FFD4EC3BB5001186C136504C17`).
+
+### 5.2 Capture Feasibility Outcome (`UNVERIFIED` pre-Uber HDR / `FLUTBlender` / ShadowMask Buffers)
+
+- `tools/renderdoc_capture_dxvk.ps1 -DryRun` passed with zero mutations, verifying lock acquisition/release, `d3d9.dll` absence in `Binaries\Win32\`, and preflight SHA-256 digests.
+- Live capture run (`tools/renderdoc_capture_dxvk.ps1 -CapturePrefix bl2_dxvk_feas3`) launched `Borderlands2.exe` (`-windowed -ResX=1280 -ResY=720 -NoLauncher -NoSplash -NoStartupMovies`) under `x86\renderdoccmd.exe capture` with `x32\d3d9.dll` placed strictly inside `try/finally`.
+- **Observed behaviour in DXVK log (kept under ignored `local/analysis/renderdoc/`):**
+  - `DXVK 3.2.1` (`x86 gcc 16.2.0`) loaded into `Borderlands2.exe`, initialized Vulkan on `NVIDIA GeForce RTX 5070 Ti` (driver `616.92.0`), created a `1280x720` `VK_FORMAT_B8G8R8A8_UNORM` 3-image swapchain (`VK_PRESENT_MODE_IMMEDIATE_KHR`), and loaded 6,272 cached shaders.
+  - On swapchain presentation / command submission under RenderDoc `v1.47`'s 32-bit Vulkan capture layer, DXVK hit `Presenter: Got VK_ERROR_DEVICE_LOST, recreating swapchain` followed by repeated `DxvkSubmissionQueue: Command submission failed: VK_ERROR_DEVICE_LOST`. This occurred both with default DXVK `v3.2.1` settings and with `DXVK_CONFIG="dxvk.enableDescriptorBuffer = False; dxvk.enableGraphicsPipelineLibrary = False"`.
+  - Consequently, `F12` capture produced `0` `.rdc` files; live pre-Uber HDR, `FLUTBlender`, and shadowmask render-target buffer measurements remain **UNVERIFIED** pending a RenderDoc-compatible Vulkan extension/layer configuration (e.g., disabling newer Vulkan 1.4 / `VK_EXT_present_timing` / `VK_KHR_unified_image_layouts` extensions or isolating competing 32-bit implicit Vulkan overlay layers).
+
+### 5.3 Byte-Identical Hygiene & Restoration Proof (SHA-256)
+
+Every run stopped only its own marker-verified `Borderlands2.exe` PID via `Stop-OwnGame` (never by image name), unconditionally removed temporary `Binaries\Win32\d3d9.dll`, moved DXVK's runtime `Borderlands2_d3d9.log` into ignored `local/analysis/renderdoc/`, restored all four save/config roots via `Complete-BackupRun`, removed the pending record, and released `tools/ue_lock.ps1`:
+
+| Path / Root | Pre-Run File Count | Pre-Run Tree SHA-256 Digest | Post-Run File Count | Post-Run Tree SHA-256 Digest | Status |
+|---|---|---|---|---|---|
+| `Binaries\Win32\` (`d3d9.dll` absent) | `351` | `8C66588EFA5B31F6A2BE13125D446866C68C13C1AF08D108E7E7582B5A3517CF` | `351` | `8C66588EFA5B31F6A2BE13125D446866C68C13C1AF08D108E7E7582B5A3517CF` | **BYTE-IDENTICAL** |
+| `SaveData` | `21` | `39CC0B78C5198C41317302F4AD6290F6E45F89D4495E223E908515E704FB3EC0` | `21` | `39CC0B78C5198C41317302F4AD6290F6E45F89D4495E223E908515E704FB3EC0` | **BYTE-IDENTICAL** |
+| `Config` | `0` | `absent` | `0` | `absent` | **BYTE-IDENTICAL** |
+| `sdk_settings` | `1` | `A8C70B923B0E9C3C18B4FC3C143FB01FFA07A136BF4ED939852CA0BD5892EF4C` | `1` | `A8C70B923B0E9C3C18B4FC3C143FB01FFA07A136BF4ED939852CA0BD5892EF4C` | **BYTE-IDENTICAL** |
+| `SanitySaver` | `0` | `absent` | `0` | `absent` | **BYTE-IDENTICAL** |
