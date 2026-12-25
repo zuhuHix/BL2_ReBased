@@ -46,7 +46,7 @@ use ow_package::schema::SchemaTyper;
 use crate::anim::arms::{
     Arms, ArmsAction, ArmsLayer, CAMERA_BONE, NativeFireClip, NativeHandsClips,
     NativeHandsExtendedClips, NativeWeaponClips, WeaponSocketTransform,
-    canonical_weapon_manufacturer_key, foreground_fov_for_stance,
+    canonical_weapon_manufacturer_key, eye_anchored_viewmodel_shadow, foreground_fov_for_stance,
 };
 pub use crate::anim::arms::{
     FIRST_PERSON_MESH_VFOV_DEG, foreground_viewmodel_vfov_deg,
@@ -4465,6 +4465,8 @@ pub struct WeaponVisualSlot {
     anim_pose: Option<Pose>,
     pub materials: Vec<SkinnedMaterialSpec>,
     gpu: Option<SkinnedMesh>,
+    directional_shadow: (Mat4, [f32; 4]),
+    directional_shadow_map_bound: bool,
 }
 
 impl WeaponVisualSlot {
@@ -4495,6 +4497,8 @@ impl WeaponVisualSlot {
             anim_pose: None,
             materials,
             gpu: None,
+            directional_shadow: (Mat4::IDENTITY, [0.0; 4]),
+            directional_shadow_map_bound: false,
         })
     }
 
@@ -4783,7 +4787,85 @@ impl WeaponVisualSlot {
             &self.materials,
         )?;
         self.gpu = Some(gpu);
+        self.directional_shadow_map_bound = false;
         Ok(())
+    }
+
+    /// Whether this weapon slot's GPU [`SkinnedMesh`] has been uploaded.
+    pub fn is_attached(&self) -> bool {
+        self.gpu.is_some()
+    }
+
+    /// Uploads merged frame dynamic point/spot lights to this weapon slot's GPU light buffer.
+    /// Returns the active light count packed (`0` when not yet attached; **UNVERIFIED**).
+    pub fn set_dynamic_lights(
+        &self,
+        queue: &wgpu::Queue,
+        lights: &[crate::lighting::DynamicLight],
+        max_lights: usize,
+    ) -> usize {
+        self.gpu
+            .as_ref()
+            .map_or(0, |gpu| gpu.set_dynamic_lights(queue, lights, max_lights))
+    }
+
+    /// Number of active dynamic point/spot lights currently uploaded to this weapon slot's GPU buffer.
+    pub fn dynamic_light_count(&self) -> usize {
+        self.gpu.as_ref().map_or(0, SkinnedMesh::dynamic_light_count)
+    }
+
+    /// Binds the scene's directional sun shadow map and comparison sampler to this weapon slot's
+    /// globals bind group and applies any stored eye-anchored shadow parameters (**UNVERIFIED**).
+    pub fn set_directional_shadow_map(
+        &mut self,
+        device: &wgpu::Device,
+        view: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
+    ) {
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.set_directional_shadow_map(device, view, sampler);
+            self.directional_shadow_map_bound = true;
+            gpu.set_directional_shadow(self.directional_shadow.0, self.directional_shadow.1);
+        }
+    }
+
+    /// Applies pre-computed eye-anchored directional shadow `(anchored_vp, anchored_params)` to
+    /// this slot, keeping `1.0` sunlit fallback whenever no shadow map is bound (**UNVERIFIED**).
+    fn apply_anchored_directional_shadow(&mut self, anchored: (Mat4, [f32; 4])) {
+        self.directional_shadow = anchored;
+        if let Some(gpu) = self.gpu.as_mut() {
+            if self.directional_shadow_map_bound {
+                gpu.set_directional_shadow(anchored.0, anchored.1);
+            } else {
+                gpu.set_directional_shadow(Mat4::IDENTITY, [0.0; 4]);
+            }
+        }
+    }
+
+    /// Updates this weapon slot's eye-anchored directional sun shadow lookup at `eye` (**UNVERIFIED**).
+    pub fn set_directional_shadow(
+        &mut self,
+        shadow_vp: Mat4,
+        shadow_params: [f32; 4],
+        eye: [f32; 3],
+    ) {
+        let anchored = eye_anchored_viewmodel_shadow(shadow_vp, shadow_params, eye);
+        self.apply_anchored_directional_shadow(anchored);
+    }
+
+    /// Clears directional sun shadow occlusion on this weapon slot back to `1.0` sunlit fallback.
+    pub fn clear_directional_shadow(&mut self) {
+        self.apply_anchored_directional_shadow((Mat4::IDENTITY, [0.0; 4]));
+    }
+
+    /// Active directional shadow parameters `[strength, bias, inv_dim, active]` currently pushed
+    /// to this slot's GPU (`[0.0; 4]` when unbound or cleared).
+    pub fn directional_shadow_params(&self) -> [f32; 4] {
+        if self.directional_shadow_map_bound {
+            self.directional_shadow.1
+        } else {
+            [0.0; 4]
+        }
     }
 
     /// Finds the active weapon's cooked muzzle socket (`"Muzzle"` exact, case-insensitive
@@ -5005,6 +5087,8 @@ pub struct LoadoutVisuals {
     viewmodel_fov_override_deg: Option<f32>,
     /// Per-shot emissive glow impulse state (`p_EmissiveScale`, `NATIVE_WEAPON_VISUALS.md` section 2).
     glow_impulse: FiringGlowImpulse,
+    /// Eye-anchored directional sun shadow matrix and parameters forwarded to every attached slot.
+    directional_shadow: (Mat4, [f32; 4]),
 }
 
 impl LoadoutVisuals {
@@ -5017,6 +5101,7 @@ impl LoadoutVisuals {
             preferred_target_format: None,
             viewmodel_fov_override_deg: None,
             glow_impulse: FiringGlowImpulse::default(),
+            directional_shadow: (Mat4::IDENTITY, [0.0; 4]),
         }
     }
 
@@ -5194,6 +5279,90 @@ impl LoadoutVisuals {
             slot.attach(device, queue, effective_format)?;
         }
         Ok(())
+    }
+
+    /// Uploads merged frame dynamic point/spot lights (static map lamps/fire barrels + transient
+    /// muzzle flash / explosion / Phaselock lights) to every attached weapon slot so switching
+    /// slots between upload frames stays immediately lit. Returns the active slot's packed light
+    /// count (or the max uploaded count across attached slots when the active slot is empty;
+    /// **UNVERIFIED**).
+    pub fn set_dynamic_lights(
+        &self,
+        queue: &wgpu::Queue,
+        lights: &[crate::lighting::DynamicLight],
+        max_lights: usize,
+    ) -> usize {
+        let mut max_uploaded = 0usize;
+        for slot in self.slots.iter().flatten() {
+            let count = slot.set_dynamic_lights(queue, lights, max_lights);
+            if count > max_uploaded {
+                max_uploaded = count;
+            }
+        }
+        self.active_slot()
+            .filter(|s| s.is_attached())
+            .map_or(max_uploaded, WeaponVisualSlot::dynamic_light_count)
+    }
+
+    /// Number of active dynamic point/spot lights currently uploaded to the active weapon slot.
+    pub fn dynamic_light_count(&self) -> usize {
+        self.active_slot()
+            .map_or(0, WeaponVisualSlot::dynamic_light_count)
+    }
+
+    /// Returns `true` if any attached weapon slot still has `0` dynamic lights uploaded and needs
+    /// seeding from the frame's dynamic light list.
+    pub fn needs_dynamic_light_seed(&self) -> bool {
+        self.slots
+            .iter()
+            .flatten()
+            .any(|s| s.is_attached() && s.dynamic_light_count() == 0)
+    }
+
+    /// Binds the scene's directional sun shadow map and comparison sampler to every attached
+    /// weapon slot and pushes any stored eye-anchored shadow parameters (**UNVERIFIED**).
+    pub fn set_directional_shadow_map(
+        &mut self,
+        device: &wgpu::Device,
+        view: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
+    ) {
+        let stored = self.directional_shadow;
+        for slot in self.slots.iter_mut().flatten() {
+            slot.directional_shadow = stored;
+            slot.set_directional_shadow_map(device, view, sampler);
+        }
+    }
+
+    /// Updates eye-anchored directional sun shadow parameters across all weapon slots from the
+    /// world frame's `(shadow_vp, shadow_params)` at `eye`. Degrades safely to `1.0` sunlit when
+    /// `eye`/inputs are non-finite or when no directional shadow map is bound (**UNVERIFIED**).
+    pub fn set_directional_shadow(
+        &mut self,
+        shadow_vp: Mat4,
+        shadow_params: [f32; 4],
+        eye: [f32; 3],
+    ) {
+        let anchored = eye_anchored_viewmodel_shadow(shadow_vp, shadow_params, eye);
+        self.directional_shadow = anchored;
+        for slot in self.slots.iter_mut().flatten() {
+            slot.apply_anchored_directional_shadow(anchored);
+        }
+    }
+
+    /// Clears directional sun shadow occlusion across all weapon slots back to `1.0` sunlit fallback.
+    pub fn clear_directional_shadow(&mut self) {
+        self.directional_shadow = (Mat4::IDENTITY, [0.0; 4]);
+        for slot in self.slots.iter_mut().flatten() {
+            slot.clear_directional_shadow();
+        }
+    }
+
+    /// Active directional shadow parameters `[strength, bias, inv_dim, active]` on the active
+    /// weapon slot (`[0.0; 4]` when unbound or cleared).
+    pub fn directional_shadow_params(&self) -> [f32; 4] {
+        self.active_slot()
+            .map_or([0.0; 4], WeaponVisualSlot::directional_shadow_params)
     }
 
     /// Synchronizes `self.slots` to match `updated_slots` after a loot pickup, vendor purchase, or weapon sale
