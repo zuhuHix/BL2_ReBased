@@ -2043,21 +2043,33 @@ fn ensure_combat_map_walkable_spawn(
     map: &str,
 ) {
     use ow_host::movement::mover::{MoveInput, Physics};
-    let settles_on_walkable = |candidate: &ow_host::movement::mover::Mover| -> bool {
+    let settle_on_walkable = |candidate: &ow_host::movement::mover::Mover|
+        -> Option<ow_host::movement::mover::Mover> {
         let mut probe = candidate.clone();
         let dt = ow_host::play::step_seconds();
         for _ in 0..60 {
             probe.tick(collision, &MoveInput::default(), dt);
             if !probe.location.iter().all(|c| c.is_finite()) {
-                return false;
+                return None;
             }
             if probe.physics == Physics::Walking {
-                return true;
+                probe.velocity = [0.0, 0.0, 0.0];
+                probe.landing_impact_speed_uu_s = 0.0;
+                probe.view = candidate.view;
+                return Some(probe);
             }
         }
-        probe.physics == Physics::Walking
+        if probe.physics == Physics::Walking && probe.location.iter().all(|c| c.is_finite()) {
+            probe.velocity = [0.0, 0.0, 0.0];
+            probe.landing_impact_speed_uu_s = 0.0;
+            probe.view = candidate.view;
+            Some(probe)
+        } else {
+            None
+        }
     };
-    if settles_on_walkable(mover) {
+    if let Some(settled) = settle_on_walkable(mover) {
+        *mover = settled;
         return;
     }
     if let Some((exit_loc, yaw_deg)) = fast_travel_stations.initial_spawn_exit_point() {
@@ -2081,6 +2093,8 @@ fn ensure_combat_map_walkable_spawn(
             }
         }
         if fallback.location.iter().all(|c| c.is_finite()) && yaw_deg.is_finite() {
+            fallback.velocity = [0.0, 0.0, 0.0];
+            fallback.landing_impact_speed_uu_s = 0.0;
             println!(
                 "spawn: PlayerStart did not settle on {map}; using FastTravelStationsState::initial_spawn_exit_point at ({}, {}, {}) yaw {} deg (physics {:?})",
                 ow_core::fmt::fmt_f(fallback.location[0], 1),
@@ -6343,6 +6357,27 @@ fn assemble_windowed_play_session(
     let spawner_space = (!window.world_pawns.is_empty())
         .then(|| Rc::new(RefCell::new(ow_object::heap::ObjectSpace::new())));
     let cabinet_item1_socket = ow_host::play::extract_cabinet_item1_socket(&scene);
+    // Retain a lightweight placement-only `Scene` (stripping heavy CPU meshes/materials/textures/
+    // terrains/models) so `PlayDrawer` registers all dynamic actors (e.g. `InterpActor_30`
+    // Claptrap's planted shovel) synchronously on Frame 1 with bit-identical `ExportKey`s to
+    // `DrawPlan` (Wave 4B Bug #2c).
+    let placement_only_scene = ow_assets::scene::Scene {
+        map: scene.map.clone(),
+        assets: ow_assets::scene::SceneAssets::new(scene.assets.tfc_root.clone()),
+        levels: scene.levels.clone(),
+        placements: scene.placements.clone(),
+        interactive_component_states: scene.interactive_component_states.clone(),
+        interactive_object_sockets: scene.interactive_object_sockets.clone(),
+        excluded: ow_core::OrderedMap::new(),
+        meshes: ow_core::OrderedMap::new(),
+        materials: ow_core::OrderedMap::new(),
+        textures: ow_core::OrderedMap::new(),
+        player_starts: scene.player_starts.clone(),
+        lights: ow_core::OrderedMap::new(),
+        terrains: ow_core::OrderedMap::new(),
+        models: ow_core::OrderedMap::new(),
+        gaps: Vec::new(),
+    };
     let scene_rc = Rc::new(scene);
     let library_rc = Rc::new(library);
     let baked_rc = Rc::new(baked);
@@ -6428,7 +6463,8 @@ fn assemble_windowed_play_session(
     .with_map_name(map.clone())
     .with_cooked(Some(install.cooked.clone()))
     .with_angel_vog_movies_root(&install.root)
-    .with_inventory_prewarm(!fast_menu_mode);
+    .with_inventory_prewarm(!fast_menu_mode)
+    .with_dynamic_actor_scene(placement_only_scene);
     if let Some(starter_visual) = prewarmed_starter_pistol_visual {
         drawer = drawer.with_prewarmed_weapon_slot(starter_visual);
     }
