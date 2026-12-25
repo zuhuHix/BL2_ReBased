@@ -418,11 +418,14 @@ fn compute_bl2_ink_alpha(
 }
 
 // Exact BL2 multiplicative comic ink (`factor = 1.0 - edge` reaching exact `0.0` pure jet black
-// `#000000`, with BL2's `factor <= 244.0 / 255.0` alpha-test cutoff).
+// `#000000`, with BL2's `factor <= 244.0 / 255.0` alpha-test cutoff and `0.0 * Inf -> NaN` guard).
 fn apply_bl2_ink(rgb: vec3<f32>, ink_alpha: f32) -> vec3<f32> {
     let factor = clamp(1.0 - ink_alpha, 0.0, 1.0);
     if (factor > (244.0 / 255.0)) {
         return rgb;
+    }
+    if (factor <= 1e-6) {
+        return vec3<f32>(0.0, 0.0, 0.0);
     }
     return rgb * factor;
 }
@@ -1266,10 +1269,18 @@ pub fn apply_willow_ink_rgb(rgb: [f32; 3], edge: f32) -> [f32; 3] {
     } else {
         1.0
     };
+    let clean = [
+        if rgb[0].is_finite() { rgb[0] } else { 0.0 },
+        if rgb[1].is_finite() { rgb[1] } else { 0.0 },
+        if rgb[2].is_finite() { rgb[2] } else { 0.0 },
+    ];
     if factor > WILLOW_INK_DARKEN_CUTOFF {
-        return rgb;
+        return clean;
     }
-    [rgb[0] * factor, rgb[1] * factor, rgb[2] * factor]
+    if factor <= 1e-6 {
+        return [0.0, 0.0, 0.0];
+    }
+    [clean[0] * factor, clean[1] * factor, clean[2] * factor]
 }
 
 /// CPU mirror of [`compute_bl2_ink_factor_exact`]: exact BL2 `EdgeDetectionPostProcessEffect_0`
@@ -1294,7 +1305,15 @@ pub fn apply_willow_ink_pre_fog_hdr_rgb(
     strength: f32,
 ) -> [f32; 3] {
     let factor = eval_willow_ink_factor_exact(z_c, z_neighbors_3x3, strength);
-    [hdr_rgb[0] * factor, hdr_rgb[1] * factor, hdr_rgb[2] * factor]
+    let clean = [
+        if hdr_rgb[0].is_finite() { hdr_rgb[0].max(0.0) } else { 0.0 },
+        if hdr_rgb[1].is_finite() { hdr_rgb[1].max(0.0) } else { 0.0 },
+        if hdr_rgb[2].is_finite() { hdr_rgb[2].max(0.0) } else { 0.0 },
+    ];
+    if factor <= 1e-6 {
+        return [0.0, 0.0, 0.0];
+    }
+    [clean[0] * factor, clean[1] * factor, clean[2] * factor]
 }
 
 const STANDALONE_BINDINGS_WGSL: &str = r#"

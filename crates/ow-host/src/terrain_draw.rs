@@ -670,7 +670,8 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
 }
 
 // Bounded additive point & spot light pass composited over SM3-rendered terrain (capped at 32
-// lights, exact UE3 quadratic radial falloff & squared spot cone; UNVERIFIED).
+// lights, exact UE3 quadratic radial falloff, squared spot cone, per-layer cooked *_Nrm tangent
+// perturbation, and Fresnel-normalized Phong specular matching fs_main; UNVERIFIED).
 @fragment
 fn fs_dynamic_lights(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let light_count = min(dynamic_lights.count.x, 32u);
@@ -686,6 +687,12 @@ fn fs_dynamic_lights(in: VertexOut, @builtin(front_facing) front: bool) -> @loca
     let s2 = textureSample(layer_tex_2, layer_sampler, uv2).rgb;
     let s3 = textureSample(layer_tex_3, layer_sampler, uv3).rgb;
     var samples = array<vec3<f32>, 4>(s0, s1, s2, s3);
+
+    let n0 = textureSample(layer_nrm_0, layer_sampler, uv0).xyz;
+    let n1 = textureSample(layer_nrm_1, layer_sampler, uv1).xyz;
+    let n2 = textureSample(layer_nrm_2, layer_sampler, uv2).xyz;
+    let n3 = textureSample(layer_nrm_3, layer_sampler, uv3).xyz;
+    var nrm_samples = array<vec3<f32>, 4>(n0, n1, n2, n3);
 
     let i0 = min(in.layer_indices.x, 3u);
     let i1 = min(in.layer_indices.y, 3u);
@@ -704,11 +711,53 @@ fn fs_dynamic_lights(in: VertexOut, @builtin(front_facing) front: bool) -> @loca
         n = -n;
     }
     let n_len = length(n);
-    let unit_n = select(vec3<f32>(0.0, 0.0, 1.0), n / max(n_len, 1e-6), n_len > 1e-6);
+    var unit_n = select(vec3<f32>(0.0, 0.0, 1.0), n / max(n_len, 1e-6), n_len > 1e-6);
+
+    let dp1 = dpdx(in.world_pos);
+    let dp2 = dpdy(in.world_pos);
+    let duv1 = dpdx(in.uv);
+    let duv2 = dpdy(in.uv);
+    var blend_nrm_xy = vec2<f32>(0.0, 0.0);
+    var blend_nrm_z = 0.0;
+    var nrm_coverage = 0.0;
+    var slot_indices = array<u32, 4>(i0, i1, i2, i3);
+    var slot_weights = array<f32, 4>(w.x, w.y, w.z, w.w);
+    for (var k = 0u; k < 4u; k = k + 1u) {
+        let wt = slot_weights[k];
+        if (wt > 0.0) {
+            let slot = slot_indices[k];
+            let rot = layer_params.uv_rot[slot];
+            let strength = rot.z;
+            if (strength > 0.0) {
+                let ns = nrm_samples[slot];
+                let raw_xy = (ns.xy * 2.0 - 1.0) * strength;
+                let rot_xy = vec2<f32>(
+                    raw_xy.x * rot.x + raw_xy.y * rot.y,
+                    -raw_xy.x * rot.y + raw_xy.y * rot.x,
+                );
+                let raw_z = max(ns.z * 2.0 - 1.0, 0.001);
+                blend_nrm_xy = blend_nrm_xy + rot_xy * wt;
+                blend_nrm_z = blend_nrm_z + raw_z * wt;
+                nrm_coverage = nrm_coverage + wt;
+            } else {
+                blend_nrm_z = blend_nrm_z + wt;
+            }
+        }
+    }
+    if (nrm_coverage > 1e-3) {
+        unit_n = perturb_terrain_normal(unit_n, dp1, dp2, duv1, duv2, blend_nrm_xy, blend_nrm_z);
+    }
+
     let view_raw = frame.camera_pos_exposure.xyz - in.world_pos;
     let view_len = length(view_raw);
     let view_dir = select(vec3<f32>(0.0, 0.0, 1.0), view_raw / max(view_len, 1e-6), view_len > 1e-6);
+    let ndotv = clamp(dot(unit_n, view_dir), 0.0, 1.0);
+    let one_minus_nv = 1.0 - ndotv;
+    let one_minus_nv2 = one_minus_nv * one_minus_nv;
+    let fresnel_schlick = 0.04 + 0.96 * (one_minus_nv2 * one_minus_nv2 * one_minus_nv);
     let reflect_dir = reflect(-view_dir, unit_n);
+    let spec_power = 16.0;
+    let spec_norm = (spec_power + 8.0) / 25.1327412;
 
     var dynamic_sum = vec3<f32>(0.0);
     var dynamic_spec = vec3<f32>(0.0);
@@ -760,7 +809,8 @@ fn fs_dynamic_lights(in: VertexOut, @builtin(front_facing) front: bool) -> @loca
                             if (atten > 0.02) {
                                 let rdotl = dot(reflect_dir, l_dir);
                                 if (rdotl > 1e-6) {
-                                    let sp = dl.color_kind.rgb * (pow(max(rdotl, 1e-6), 24.0) * atten);
+                                    let spec_lobe = pow(max(rdotl, 1e-6), spec_power);
+                                    let sp = dl.color_kind.rgb * (spec_lobe * spec_norm * fresnel_schlick * atten);
                                     if (is_static_baked) {
                                         static_spec = static_spec + sp;
                                     } else {
@@ -2077,6 +2127,55 @@ pub fn lookup_terrain_lightmap(mesh_name: &str, vertex_count: usize) -> Option<T
         .and_then(|reg| reg.get(&(mesh_name.to_string(), vertex_count)).cloned())
 }
 
+const TERRAIN_NRM_REGISTRY_CAP: usize = 2048;
+
+fn terrain_layer_normal_registry() -> &'static Mutex<BTreeMap<(String, usize, usize), String>> {
+    static REG: OnceLock<Mutex<BTreeMap<(String, usize, usize), String>>> = OnceLock::new();
+    REG.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// Registers a resolved cooked normal-map texture path for `(mesh_name, vertex_count, layer_slot)`
+/// discovered from the layer's `TerrainMaterial` / `Material` graph so
+/// [`TerrainRenderer::from_meshes`] binds real normal maps even when their filenames do not match
+/// `<diffuse_stem>_Nrm` (e.g. `DirtySnow_Dif` paired with `WasteLandRock_Nrm`; **UNVERIFIED**).
+pub fn register_terrain_layer_normal(
+    mesh_name: &str,
+    vertex_count: usize,
+    layer_slot: usize,
+    normal_path: String,
+) {
+    let trimmed = normal_path.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Ok(mut reg) = terrain_layer_normal_registry().lock() {
+        let key = (mesh_name.to_string(), vertex_count, layer_slot);
+        if reg.len() >= TERRAIN_NRM_REGISTRY_CAP
+            && !reg.contains_key(&key)
+            && let Some(first_key) = reg.keys().next().cloned()
+        {
+            reg.remove(&first_key);
+        }
+        reg.insert(key, trimmed.to_string());
+    }
+}
+
+/// Looks up a previously registered cooked normal-map texture path for
+/// `(mesh_name, vertex_count, layer_slot)`.
+pub fn lookup_terrain_layer_normal(
+    mesh_name: &str,
+    vertex_count: usize,
+    layer_slot: usize,
+) -> Option<String> {
+    terrain_layer_normal_registry()
+        .lock()
+        .ok()
+        .and_then(|reg| {
+            reg.get(&(mesh_name.to_string(), vertex_count, layer_slot))
+                .cloned()
+        })
+}
+
 struct GpuTerrainLightmap {
     lm0_view: Arc<wgpu::TextureView>,
     lm1_view: Arc<wgpu::TextureView>,
@@ -2613,12 +2712,19 @@ impl TerrainRenderer {
                     }
                 }
 
-                // Resolve optional cooked normal map: explicit override first, then derived *_Nrm candidates.
+                // Resolve optional cooked normal map: explicit override first, then registered
+                // cooked TerrainMaterial normal map, then derived *_Nrm candidates.
                 let mut nrm_candidates: Vec<String> = Vec::new();
                 if let Some(explicit) = normal_paths(mesh_index, slot)
                     && !explicit.trim().is_empty()
                 {
                     nrm_candidates.push(explicit);
+                }
+                if let Some(registered) =
+                    lookup_terrain_layer_normal(&mesh.name, mesh.vertices.len(), slot)
+                    && !nrm_candidates.contains(&registered)
+                {
+                    nrm_candidates.push(registered);
                 }
                 if let Some(p) = path {
                     for cand in derive_terrain_normal_candidates(p) {

@@ -1082,6 +1082,14 @@ fn apply_down_post_process(linear_rgb: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
     // 9. Convert back sRGB -> linear approx (matching apply_inventory_backdrop).
     return srgb_to_linear_approx(clamp(srgb, vec3<f32>(0.0), vec3<f32>(1.0)));
 }
+
+// Guard HDR input against NaN and +Inf fireflies (which otherwise turn `c / (c + A)` into black
+// NaN pixels on bright snow/ice/emissive highlights; bit-identical on finite non-negative RGB;
+// UNVERIFIED host guard).
+fn sanitize_resolve_hdr(c: vec3<f32>) -> vec3<f32> {
+    let finite = (c == c);
+    return select(vec3<f32>(0.0), min(max(c, vec3<f32>(0.0)), vec3<f32>(65504.0)), finite);
+}
 "#;
 
 const RESOLVE_SHADER_ENTRY: &str = r#"
@@ -1102,7 +1110,7 @@ fn fs_resolve(in: VsOut) -> @location(0) vec4<f32> {
     let d_vm = textureLoad(vm_depth_tex, vm_c, 0);
     let is_vm = d_vm > 1e-6;
 
-    var rgb = center.rgb;
+    var rgb = sanitize_resolve_hdr(center.rgb);
     let inv_blur = select(
         0.0,
         clamp(pp.backdrop_grade.w, 0.0, 1.0),
@@ -1115,8 +1123,8 @@ fn fs_resolve(in: VsOut) -> @location(0) vec4<f32> {
     );
     let dof_blur = max(inv_blur, down_blur);
     if (dof_blur > 1e-4) {
-        let dof_rgb = textureSampleLevel(dof_tex, linear_sampler, in.uv, 0.0).rgb;
-        rgb = mix(max(rgb, vec3<f32>(0.0)), max(dof_rgb, vec3<f32>(0.0)), dof_blur);
+        let dof_rgb = sanitize_resolve_hdr(textureSampleLevel(dof_tex, linear_sampler, in.uv, 0.0).rgb);
+        rgb = mix(rgb, dof_rgb, dof_blur);
     }
     var ink_alpha = 0.0;
     var z_world: f32 = 64000.0;
@@ -1242,7 +1250,9 @@ fn fs_resolve(in: VsOut) -> @location(0) vec4<f32> {
         if (pp.flags.w > 1e-4) {
             let scene_luma = dot(scene_hdr, vec3<f32>(0.3, 0.59, 0.11));
             let bloom_atten = clamp(exp2(-3.0 * scene_luma) * pp.live_grade.w, 0.0, 1.0);
-            let bloom_rgb = textureSampleLevel(bloom_tex, linear_sampler, in.uv, 0.0).rgb
+            let bloom_rgb = sanitize_resolve_hdr(
+                textureSampleLevel(bloom_tex, linear_sampler, in.uv, 0.0).rgb,
+            )
                 * pp.bloom_tint_exp.rgb
                 * pp.flags.w
                 * bloom_atten;
@@ -3636,8 +3646,7 @@ impl PostProcessPass {
         height: u32,
     ) -> (wgpu::TextureView, wgpu::TextureView) {
         let (scene_w, scene_h) = scaled_size(width, height, self.render_scale());
-        self.ensure_targets(device, scene_w, scene_h);
-        let t = self.targets.as_ref().expect("targets initialized");
+        let t = self.ensure_targets(device, scene_w, scene_h);
         (t.scene_color.clone(), t.scene_depth.clone())
     }
 
@@ -3825,7 +3834,9 @@ impl PostProcessPass {
         );
 
         self.ensure_targets(device, scene_size.0, scene_size.1);
-        let t = self.targets.as_ref().expect("targets initialized");
+        let Some(t) = self.targets.as_ref() else {
+            return;
+        };
         let bw = t.bloom_width;
         let bh = t.bloom_height;
         let sw = t.ssao_width;
@@ -4050,7 +4061,7 @@ impl PostProcessPass {
         let resolve_bytes =
             pack_resolve_params_with_ink_and_overrides(ink_params, &self.config, self.has_lut, ov);
         queue.write_buffer(&self.resolve_params, 0, &resolve_bytes);
-        if let Some(vm_view) = vm_depth {
+        let resolve_group = if let Some(vm_view) = vm_depth {
             let targets_gen = self.targets_gen;
             let cache_hit = self.cached_vm_resolve.as_ref().is_some_and(|c| {
                 c.targets_gen == targets_gen
@@ -4058,18 +4069,18 @@ impl PostProcessPass {
                     && c.vm_depth_view == *vm_view
             });
             if !cache_hit {
-                let bind_group = {
-                    let t = self.targets.as_ref().expect("targets initialized");
-                    self.create_resolve_bind_group(
-                        device,
-                        &t.scene_color,
-                        &t.scene_depth,
-                        &t.bloom_a,
-                        &t.ssao_view,
-                        &t.dof_a,
-                        vm_view,
-                    )
+                let Some(t) = self.targets.as_ref() else {
+                    return;
                 };
+                let bind_group = self.create_resolve_bind_group(
+                    device,
+                    &t.scene_color,
+                    &t.scene_depth,
+                    &t.bloom_a,
+                    &t.ssao_view,
+                    &t.dof_a,
+                    vm_view,
+                );
                 self.vm_resolve_bind_group_creations =
                     self.vm_resolve_bind_group_creations.saturating_add(1);
                 self.cached_vm_resolve = Some(CachedVmResolveGroup {
@@ -4079,15 +4090,15 @@ impl PostProcessPass {
                     bind_group,
                 });
             }
-        }
-        let resolve_group = if vm_depth.is_some() {
-            &self
-                .cached_vm_resolve
-                .as_ref()
-                .expect("cached vm resolve bind group initialized")
-                .bind_group
+            let Some(cached) = self.cached_vm_resolve.as_ref() else {
+                return;
+            };
+            &cached.bind_group
         } else {
-            &self.targets.as_ref().expect("targets initialized").resolve_group
+            let Some(t) = self.targets.as_ref() else {
+                return;
+            };
+            &t.resolve_group
         };
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -4169,162 +4180,165 @@ impl PostProcessPass {
         })
     }
 
-    fn ensure_targets(&mut self, device: &wgpu::Device, width: u32, height: u32) {
-        let needs_rebuild = match &self.targets {
-            Some(t) => (t.width, t.height) != (width, height),
-            None => true,
+    fn build_targets(&self, device: &wgpu::Device, width: u32, height: u32) -> Targets {
+        let bloom_width = (width / 4).max(1);
+        let bloom_height = (height / 4).max(1);
+        let ssao_width = (width / 2).max(1);
+        let ssao_height = (height / 2).max(1);
+
+        let make_hdr = |label: &str, w: u32, h: u32| {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: SCENE_HDR_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            tex.create_view(&Default::default())
         };
-        if needs_rebuild {
-            let bloom_width = (width / 4).max(1);
-            let bloom_height = (height / 4).max(1);
-            let ssao_width = (width / 2).max(1);
-            let ssao_height = (height / 2).max(1);
 
-            let make_hdr = |label: &str, w: u32, h: u32| {
-                let tex = device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some(label),
-                    size: wgpu::Extent3d {
-                        width: w,
-                        height: h,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: SCENE_HDR_FORMAT,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                        | wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                });
-                tex.create_view(&Default::default())
-            };
+        let scene_color = make_hdr("postprocess hdr scene color", width, height);
+        let bloom_a = make_hdr("postprocess bloom a", bloom_width, bloom_height);
+        let bloom_b = make_hdr("postprocess bloom b", bloom_width, bloom_height);
+        let dof_a = make_hdr("postprocess dof a", bloom_width, bloom_height);
+        let dof_b = make_hdr("postprocess dof b", bloom_width, bloom_height);
 
-            let scene_color = make_hdr("postprocess hdr scene color", width, height);
-            let bloom_a = make_hdr("postprocess bloom a", bloom_width, bloom_height);
-            let bloom_b = make_hdr("postprocess bloom b", bloom_width, bloom_height);
-            let dof_a = make_hdr("postprocess dof a", bloom_width, bloom_height);
-            let dof_b = make_hdr("postprocess dof b", bloom_width, bloom_height);
+        let ssao_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("postprocess ssao half"),
+            size: wgpu::Extent3d {
+                width: ssao_width,
+                height: ssao_height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: SSAO_TARGET_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let ssao_view = ssao_tex.create_view(&Default::default());
 
-            let ssao_tex = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("postprocess ssao half"),
-                size: wgpu::Extent3d {
-                    width: ssao_width,
-                    height: ssao_height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: SSAO_TARGET_FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            });
-            let ssao_view = ssao_tex.create_view(&Default::default());
+        let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("postprocess scene depth"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let scene_depth = depth_tex.create_view(&Default::default());
 
-            let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("postprocess scene depth"),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: DEPTH_FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            });
-            let scene_depth = depth_tex.create_view(&Default::default());
-
-            let make_bloom_group =
-                |label: &str, src: &wgpu::TextureView, buf: &wgpu::Buffer| {
-                    device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some(label),
-                        layout: &self.bloom_layout,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: wgpu::BindingResource::TextureView(src),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 2,
-                                resource: buf.as_entire_binding(),
-                            },
-                        ],
-                    })
-                };
-
-            let bright_group =
-                make_bloom_group("postprocess bright group", &scene_color, &self.bright_params);
-            let blur_h_group =
-                make_bloom_group("postprocess blur h group", &bloom_a, &self.blur_h_params);
-            let blur_v_group =
-                make_bloom_group("postprocess blur v group", &bloom_b, &self.blur_v_params);
-            let dof_down_group =
-                make_bloom_group("postprocess dof down group", &scene_color, &self.dof_down_params);
-            let dof_blur_h_group =
-                make_bloom_group("postprocess dof blur h group", &dof_a, &self.dof_blur_h_params);
-            let dof_blur_v_group =
-                make_bloom_group("postprocess dof blur v group", &dof_b, &self.dof_blur_v_params);
-
-            let ssao_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("postprocess ssao group"),
-                layout: &self.ssao_layout,
+        let make_bloom_group = |label: &str, src: &wgpu::TextureView, buf: &wgpu::Buffer| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &self.bloom_layout,
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&scene_depth),
+                        resource: wgpu::BindingResource::TextureView(src),
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: self.ssao_params.as_entire_binding(),
+                        resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: buf.as_entire_binding(),
                     },
                 ],
-            });
+            })
+        };
 
-            let resolve_group = self.create_resolve_bind_group(
-                device,
-                &scene_color,
-                &scene_depth,
-                &bloom_a,
-                &ssao_view,
-                &dof_a,
-                &self.empty_vm_depth,
-            );
+        let bright_group =
+            make_bloom_group("postprocess bright group", &scene_color, &self.bright_params);
+        let blur_h_group =
+            make_bloom_group("postprocess blur h group", &bloom_a, &self.blur_h_params);
+        let blur_v_group =
+            make_bloom_group("postprocess blur v group", &bloom_b, &self.blur_v_params);
+        let dof_down_group =
+            make_bloom_group("postprocess dof down group", &scene_color, &self.dof_down_params);
+        let dof_blur_h_group =
+            make_bloom_group("postprocess dof blur h group", &dof_a, &self.dof_blur_h_params);
+        let dof_blur_v_group =
+            make_bloom_group("postprocess dof blur v group", &dof_b, &self.dof_blur_v_params);
 
-            self.targets_gen = self.targets_gen.wrapping_add(1);
-            self.cached_vm_resolve = None;
-            self.targets = Some(Targets {
-                width,
-                height,
-                bloom_width,
-                bloom_height,
-                ssao_width,
-                ssao_height,
-                scene_color,
-                scene_depth,
-                bloom_a,
-                bloom_b,
-                dof_a,
-                dof_b,
-                ssao_view,
-                bright_group,
-                blur_h_group,
-                blur_v_group,
-                dof_down_group,
-                dof_blur_h_group,
-                dof_blur_v_group,
-                ssao_group,
-                resolve_group,
-            });
+        let ssao_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("postprocess ssao group"),
+            layout: &self.ssao_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&scene_depth),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.ssao_params.as_entire_binding(),
+                },
+            ],
+        });
+
+        let resolve_group = self.create_resolve_bind_group(
+            device,
+            &scene_color,
+            &scene_depth,
+            &bloom_a,
+            &ssao_view,
+            &dof_a,
+            &self.empty_vm_depth,
+        );
+
+        Targets {
+            width,
+            height,
+            bloom_width,
+            bloom_height,
+            ssao_width,
+            ssao_height,
+            scene_color,
+            scene_depth,
+            bloom_a,
+            bloom_b,
+            dof_a,
+            dof_b,
+            ssao_view,
+            bright_group,
+            blur_h_group,
+            blur_v_group,
+            dof_down_group,
+            dof_blur_h_group,
+            dof_blur_v_group,
+            ssao_group,
+            resolve_group,
         }
+    }
+
+    fn ensure_targets(&mut self, device: &wgpu::Device, width: u32, height: u32) -> &Targets {
+        let targets = match self.targets.take() {
+            Some(t) if (t.width, t.height) == (width, height) => t,
+            _ => {
+                self.targets_gen = self.targets_gen.wrapping_add(1);
+                self.cached_vm_resolve = None;
+                self.build_targets(device, width, height)
+            }
+        };
+        self.targets.insert(targets)
     }
 }
 
