@@ -841,7 +841,15 @@ pub fn find_loaded_event(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<Option
     let object = vm.space.heap.get(o)?;
     let class = object.class;
     let machine = vm.service::<StateMachine>();
-    let framed = machine.as_ref().and_then(|m| m.borrow().frames.get(&o).map(|fr| fr.node));
+    let framed = match &machine {
+        Some(m) => m
+            .try_borrow()
+            .map_err(|_| VmError::ServiceBorrowed("StateMachine"))?
+            .frames
+            .get(&o)
+            .map(|fr| fr.node),
+        None => None,
+    };
     let node = match (framed, object.state) {
         (Some(node), _) => node,
         (None, None) => None,
@@ -855,7 +863,16 @@ pub fn find_loaded_event(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<Option
             break;
         }
         seen.push(key);
-        let Some(s) = machine.as_ref().and_then(|m| m.borrow().states.get(&key).cloned()) else {
+        let state_entry = match &machine {
+            Some(m) => m
+                .try_borrow()
+                .map_err(|_| VmError::ServiceBorrowed("StateMachine"))?
+                .states
+                .get(&key)
+                .cloned(),
+            None => None,
+        };
+        let Some(s) = state_entry else {
             return Ok(None);
         };
         if s.functions.contains(&lower) {

@@ -275,9 +275,21 @@ pub(crate) fn function_at(
         }
         // The owner: the class, or the class owning the state the function is declared in.
         let pkg = store.shared(p);
-        let mut outer = pkg.exports[i as usize - 1].outer;
+        let export_at = |idx: i32| {
+            usize::try_from(idx)
+                .ok()
+                .and_then(|u| u.checked_sub(1))
+                .and_then(|u| pkg.exports.get(u))
+        };
+        let Some(entry) = export_at(i) else {
+            return Ok(None);
+        };
+        let mut outer = entry.outer;
         if outer > 0 && code.class_name(store, p, outer) == "State" {
-            outer = pkg.exports[outer as usize - 1].outer;
+            let Some(state_entry) = export_at(outer) else {
+                return Ok(None);
+            };
+            outer = state_entry.outer;
         }
         let owner = (outer > 0 && code.class_name(store, p, outer) == "Class").then_some(outer);
         ((p, i), owner)
@@ -338,7 +350,13 @@ fn declare_package_function(
     let (name, path, info, decls, failure) = {
         let (code, store) = vm.defs.code_mut();
         let pkg = store.shared(package);
-        let name = pkg.exports[export as usize - 1].name.clone();
+        let name = usize::try_from(export)
+            .ok()
+            .and_then(|u| u.checked_sub(1))
+            .and_then(|u| pkg.exports.get(u))
+            .ok_or_else(|| script_error(&pkg.name, format!("export index {export} out of range")))?
+            .name
+            .clone();
         let path = format!(
             "{}.{}",
             pkg.name,
@@ -558,7 +576,13 @@ pub(crate) fn decl_at(
         let Some((p, i)) = code.resolve_ref(store, package, reference) else {
             return Err(unresolved());
         };
-        ((p, i), store.get(p).exports[i as usize - 1].outer)
+        let outer = usize::try_from(i)
+            .ok()
+            .and_then(|u| u.checked_sub(1))
+            .and_then(|u| store.get(p).exports.get(u))
+            .ok_or_else(unresolved)?
+            .outer;
+        ((p, i), outer)
     };
     let key = (target.0, outer);
     if !vm.code.children.contains_key(&key) {
@@ -578,13 +602,14 @@ pub(crate) fn decl_at(
         // preflight.
         vm.code.children.insert(key, typed);
     }
-    match &vm.code.children[&key] {
-        Ok(list) => list
+    match vm.code.children.get(&key) {
+        Some(Ok(list)) => list
             .iter()
             .find(|d| d.source == Some(target))
             .cloned()
             .ok_or_else(unresolved),
-        Err(why) => Err(script_error(function, why.clone())),
+        Some(Err(why)) => Err(script_error(function, why.clone())),
+        None => Err(unresolved()),
     }
 }
 

@@ -108,9 +108,10 @@ impl From<AttrError> for VmError {
             AttrError::Heap(h) => VmError::Heap(h),
             AttrError::Def(d) => d.into(),
             // A VM error carried through the attribute system comes back as itself (review r1 of #455).
-            AttrError::WorldTyped(w) if w.downcast_ref::<VmError>().is_some() => {
-                w.downcast_ref::<VmError>().cloned().expect("checked")
-            }
+            AttrError::WorldTyped(w) => match w.downcast_ref::<VmError>() {
+                Some(vm_err) => vm_err.clone(),
+                None => VmError::Attr(AttrError::WorldTyped(w)),
+            },
             other => VmError::Attr(other),
         }
     }

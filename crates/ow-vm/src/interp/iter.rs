@@ -336,8 +336,10 @@ fn engine(
 /// The call under any `Context` / `ClassContext` wrappers (each with its two operands).
 fn unwrap_context(e: &Expr) -> &Expr {
     let mut call = e;
-    while matches!(call.op, op::CONTEXT | op::CLASS_CONTEXT) && call.kids.len() == 2 {
-        call = &call.kids[1];
+    while matches!(call.op, op::CONTEXT | op::CLASS_CONTEXT)
+        && let [_, member] = call.kids.as_slice()
+    {
+        call = member;
     }
     call
 }

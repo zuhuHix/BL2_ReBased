@@ -538,7 +538,11 @@ pub(crate) fn check_prepared(vm: &Vm, f: FuncId) -> Result<(), VmError> {
     if let Some(why) = &code.failure {
         return Err(cannot_run(&code.path, why));
     }
-    if let Some(done) = &*code.script.borrow() {
+    if let Some(done) = &*code
+        .script
+        .try_borrow()
+        .map_err(|_| VmError::ServiceBorrowed("FuncCode.script"))?
+    {
         return done.clone().map(|_| ()).map_err(|why| cannot_run(&code.path, &why));
     }
     let package = vm.defs.packages().shared(code.package);
@@ -547,19 +551,89 @@ pub(crate) fn check_prepared(vm: &Vm, f: FuncId) -> Result<(), VmError> {
 
 /// Whether `f`'s decoded body is in the decode cache (a read).
 pub(crate) fn is_decoded(vm: &Vm, f: FuncId) -> bool {
-    code_of(vm, f).is_some_and(|code| code.script.borrow().is_some())
+    code_of(vm, f).is_some_and(|code| code.script.try_borrow().is_ok_and(|g| g.is_some()))
 }
 
 fn decoded(vm: &Vm, code: &FuncCode) -> Result<Rc<Code>, VmError> {
-    if let Some(done) = &*code.script.borrow() {
+    if let Some(done) = &*code
+        .script
+        .try_borrow()
+        .map_err(|_| VmError::ServiceBorrowed("FuncCode.script"))?
+    {
         return done.clone().map_err(|why| cannot_run(&code.path, &why));
     }
     let package = vm.defs.packages().shared(code.package);
     let outcome = ow_script::decode::decode(&package, &code.info)
         .map(Rc::new)
         .map_err(|e| e.to_string());
-    *code.script.borrow_mut() = Some(outcome.clone());
+    *code
+        .script
+        .try_borrow_mut()
+        .map_err(|_| VmError::ServiceBorrowed("FuncCode.script"))? = Some(outcome.clone());
     outcome.map_err(|why| cannot_run(&code.path, &why))
+}
+
+fn kid_at<'e>(f: &Frame, e: &'e Expr, i: usize) -> Result<&'e Expr, VmError> {
+    e.kids.get(i).ok_or_else(|| {
+        script_error(
+            f.path(),
+            format!("expression 0x{:02x} missing operand {i} in {}", e.op, f.path()),
+        )
+    })
+}
+
+fn ref_at(f: &Frame, e: &Expr, i: usize) -> Result<i32, VmError> {
+    e.refs.get(i).copied().ok_or_else(|| {
+        script_error(
+            f.path(),
+            format!("expression 0x{:02x} missing reference {i} in {}", e.op, f.path()),
+        )
+    })
+}
+
+fn word_at(f: &Frame, e: &Expr, i: usize) -> Result<u16, VmError> {
+    e.words.get(i).copied().ok_or_else(|| {
+        script_error(
+            f.path(),
+            format!("expression 0x{:02x} missing word {i} in {}", e.op, f.path()),
+        )
+    })
+}
+
+fn int_at(f: &Frame, e: &Expr, i: usize) -> Result<i32, VmError> {
+    e.ints.get(i).copied().ok_or_else(|| {
+        script_error(
+            f.path(),
+            format!("expression 0x{:02x} missing int {i} in {}", e.op, f.path()),
+        )
+    })
+}
+
+fn float_at(f: &Frame, e: &Expr, i: usize) -> Result<f32, VmError> {
+    e.floats.get(i).copied().ok_or_else(|| {
+        script_error(
+            f.path(),
+            format!("expression 0x{:02x} missing float {i} in {}", e.op, f.path()),
+        )
+    })
+}
+
+fn byte_at(f: &Frame, e: &Expr, i: usize) -> Result<u8, VmError> {
+    e.bytes.get(i).copied().ok_or_else(|| {
+        script_error(
+            f.path(),
+            format!("expression 0x{:02x} missing byte {i} in {}", e.op, f.path()),
+        )
+    })
+}
+
+fn name_at<'e>(f: &Frame, e: &'e Expr, i: usize) -> Result<&'e str, VmError> {
+    e.names.get(i).map(String::as_str).ok_or_else(|| {
+        script_error(
+            f.path(),
+            format!("expression 0x{:02x} missing name {i} in {}", e.op, f.path()),
+        )
+    })
 }
 
 /// The statements (C++ `Interp::run`): the optional-parameter prologue, then each statement in turn.
@@ -581,8 +655,8 @@ fn run(vm: &mut Vm, f: &mut Frame, script: &Code) -> Result<(), VmError> {
             break;
         };
         if s.op == op::DEFAULT_PARM_VALUE {
-            if f.omitted[entry] {
-                let v = eval(vm, f, &s.kids[0], f.this)?;
+            if f.omitted.get(entry).copied().unwrap_or(false) {
+                let v = eval(vm, f, kid_at(f, s, 0)?, f.this)?;
                 let place = local_place_of(f, entry);
                 store(vm, &place, v)?;
             }
@@ -614,8 +688,9 @@ fn run(vm: &mut Vm, f: &mut Frame, script: &Code) -> Result<(), VmError> {
         match s.op {
             op::END_OF_SCRIPT | op::STOP => return Ok(()),
             op::RETURN => {
-                let mut value = eval(vm, f, &s.kids[0], f.this)?;
-                if matches!(s.kids[0].op, op::RETURN_NOTHING | op::NOTHING)
+                let k0 = kid_at(f, s, 0)?;
+                let mut value = eval(vm, f, k0, f.this)?;
+                if matches!(k0.op, op::RETURN_NOTHING | op::NOTHING)
                     && let Some(r) = f.code.result
                 {
                     value = read(vm, &local_place_of(f, r))?;
@@ -624,27 +699,28 @@ fn run(vm: &mut Vm, f: &mut Frame, script: &Code) -> Result<(), VmError> {
                 f.returned = true;
                 return Ok(());
             }
-            op::JUMP => pc = target(f, script, s.words[0])?,
+            op::JUMP => pc = target(f, script, word_at(f, s, 0)?)?,
             op::JUMP_IF_NOT => {
-                if eval(vm, f, &s.kids[0], f.this)?.truth(&vm.space.names) {
+                if eval(vm, f, kid_at(f, s, 0)?, f.this)?.truth(&vm.space.names) {
                     pc += 1;
                 } else {
-                    pc = target(f, script, s.words[0])?;
+                    pc = target(f, script, word_at(f, s, 0)?)?;
                 }
             }
             op::SWITCH => {
-                f.switch_value = eval(vm, f, &s.kids[0], f.this)?;
+                f.switch_value = eval(vm, f, kid_at(f, s, 0)?, f.this)?;
                 pc += 1;
             }
             op::CASE => {
-                if s.words[0] == 0xFFFF {
+                let next_offset = word_at(f, s, 0)?;
+                if next_offset == 0xFFFF {
                     pc += 1; // default: always matches
                 } else {
-                    let value = eval(vm, f, &s.kids[0], f.this)?;
+                    let value = eval(vm, f, kid_at(f, s, 0)?, f.this)?;
                     if same_value(&f.switch_value, &value) {
                         pc += 1;
                     } else {
-                        pc = target(f, script, s.words[0])?;
+                        pc = target(f, script, next_offset)?;
                     }
                 }
             }
@@ -665,7 +741,7 @@ fn run(vm: &mut Vm, f: &mut Frame, script: &Code) -> Result<(), VmError> {
             // the label, updates the receiver's active StateFrame if any, and continues the function at pc + 1.
             op::GOTO_LABEL => match state_object {
                 Some(o) => {
-                    let label = eval(vm, f, &s.kids[0], f.this)?;
+                    let label = eval(vm, f, kid_at(f, s, 0)?, f.this)?;
                     match crate::states::goto_label(vm, o, &label, iterators.is_empty())? {
                         Some(next) => pc = next,
                         None if iterators.is_empty() => return Ok(()),
@@ -674,7 +750,7 @@ fn run(vm: &mut Vm, f: &mut Frame, script: &Code) -> Result<(), VmError> {
                 }
                 None if vm.parity == ParityMode::Reference => pc += 1,
                 None => {
-                    let label = eval(vm, f, &s.kids[0], f.this)?;
+                    let label = eval(vm, f, kid_at(f, s, 0)?, f.this)?;
                     if let Some(o) = f.this {
                         crate::states::goto_label_in_function(vm, o, &label)?;
                     }
@@ -744,22 +820,22 @@ pub(crate) fn lval(vm: &mut Vm, f: &mut Frame, e: &Expr, ctx: Ctx) -> Result<Pla
 fn lval_inner(vm: &mut Vm, f: &mut Frame, e: &Expr, ctx: Ctx) -> Result<Place, VmError> {
     vm.tick()?;
     match e.op {
-        op::LOCAL_VARIABLE | op::LOCAL_OUT_VARIABLE => local_place(vm, f, e.refs[0]),
+        op::LOCAL_VARIABLE | op::LOCAL_OUT_VARIABLE => local_place(vm, f, ref_at(f, e, 0)?),
         op::OP_4C..=op::OP_50 => typed_place(vm, f, e),
         // A state variable reads as an instance variable, as the C++ does (UNVERIFIED in the game).
         op::INSTANCE_VARIABLE | op::OP_5E | op::STATE_VARIABLE => {
-            instance_place(vm, f, e.refs[0], ctx)
+            instance_place(vm, f, ref_at(f, e, 0)?, ctx)
         }
-        op::DEFAULT_VARIABLE => default_place(vm, f, e.refs[0], ctx),
-        op::BOOL_VARIABLE | op::INTERFACE_CONTEXT => lval(vm, f, &e.kids[0], ctx),
+        op::DEFAULT_VARIABLE => default_place(vm, f, ref_at(f, e, 0)?, ctx),
+        op::BOOL_VARIABLE | op::INTERFACE_CONTEXT => lval(vm, f, kid_at(f, e, 0)?, ctx),
         op::STRUCT_MEMBER => aggregate::member_place(vm, f, e, ctx),
         op::ARRAY_ELEMENT | op::DYN_ARRAY_ELEMENT => aggregate::element_place(vm, f, e, ctx),
         op::CONTEXT | op::CLASS_CONTEXT => match context_target(vm, f, e, ctx)? {
             None => {
                 note_none_context(vm, f);
-                Ok(Place::Temp(zero_for(vm, f, e.refs[0])))
+                Ok(Place::Temp(zero_for(vm, f, e.refs.first().copied().unwrap_or(0))))
             }
-            Some(target) => lval(vm, f, &e.kids[1], Some(target)),
+            Some(target) => lval(vm, f, kid_at(f, e, 1)?, Some(target)),
         },
         // Not a storage location: operate on a temporary.
         _ => Ok(Place::Temp(eval(vm, f, e, ctx)?)),
@@ -797,7 +873,7 @@ fn local_place(vm: &mut Vm, f: &Frame, reference: i32) -> Result<Place, VmError>
 /// The operand indexes the function's local-variable array as the engine keeps it (count first, then the values),
 /// so it is odd and selects pair (operand - 1) / 2. A slot nothing wrote yet reads as the typed zero.
 fn typed_place(vm: &mut Vm, f: &Frame, e: &Expr) -> Result<Place, VmError> {
-    let operand = e.ints[0];
+    let operand = int_at(f, e, 0)?;
     let size = f.code.info.hidden_locals.len();
     if operand < 1 || operand & 1 == 0 || operand as usize >= size {
         return Err(script_error(
@@ -1048,7 +1124,7 @@ fn eval_inner(vm: &mut Vm, f: &mut Frame, e: &Expr, ctx: Ctx) -> Result<Value, V
         | op::VECTOR_CONST
         | op::ROTATION_CONST
         | op::BYTE_CONST
-        | op::INT_CONST_BYTE => constant(vm, e),
+        | op::INT_CONST_BYTE => constant(vm, f, e),
         op::SELF => Ok(Value::Object(ctx)),
         op::NOTHING
         | op::EMPTY_PARM_VALUE
@@ -1058,7 +1134,7 @@ fn eval_inner(vm: &mut Vm, f: &mut Frame, e: &Expr, ctx: Ctx) -> Result<Value, V
         | op::FILTER_EDITOR_ONLY
         | op::EAT_RETURN_VALUE
         | op::NATIVE_PARM => Ok(Value::None),
-        op::OBJECT_CONST => object_const(vm, f, e.refs[0]),
+        op::OBJECT_CONST => object_const(vm, f, ref_at(f, e, 0)?),
         op::LOCAL_VARIABLE
         | op::LOCAL_OUT_VARIABLE
         | op::INSTANCE_VARIABLE
@@ -1070,7 +1146,7 @@ fn eval_inner(vm: &mut Vm, f: &mut Frame, e: &Expr, ctx: Ctx) -> Result<Value, V
         | op::STRUCT_MEMBER => variable(vm, f, e, ctx),
         op::ARRAY_ELEMENT | op::DYN_ARRAY_ELEMENT => aggregate::read_element(vm, f, e, ctx),
         op::CONTEXT | op::CLASS_CONTEXT => context(vm, f, e, ctx),
-        op::SKIP => eval(vm, f, &e.kids[0], ctx),
+        op::SKIP => eval(vm, f, kid_at(f, e, 0)?, ctx),
         op::OP_5F => let_attribute(vm, f, e, ctx),
         op::LET | op::LET_BOOL | op::LET_DELEGATE => let_(vm, f, e, ctx),
         op::CONDITIONAL => conditional(vm, f, e, ctx),
@@ -1082,8 +1158,8 @@ fn eval_inner(vm: &mut Vm, f: &mut Frame, e: &Expr, ctx: Ctx) -> Result<Value, V
         op::META_CAST => meta_cast(vm, f, e, ctx),
         op::NEW => new_object(vm, f, e, ctx),
         op::ASSERT => assert(vm, f, e, ctx),
-        op::RETURN_NOTHING => Ok(zero_for(vm, f, e.refs[0])),
-        op::INTERFACE_CONTEXT => eval(vm, f, &e.kids[0], ctx),
+        op::RETURN_NOTHING => Ok(zero_for(vm, f, e.refs.first().copied().unwrap_or(0))),
+        op::INTERFACE_CONTEXT => eval(vm, f, kid_at(f, e, 0)?, ctx),
         op::STRUCT_CMP_EQ
         | op::STRUCT_CMP_NE
         | op::DYN_ARRAY_LENGTH
@@ -1109,13 +1185,13 @@ fn eval_inner(vm: &mut Vm, f: &mut Frame, e: &Expr, ctx: Ctx) -> Result<Value, V
 }
 
 /// The constants.
-fn constant(vm: &mut Vm, e: &Expr) -> Result<Value, VmError> {
+fn constant(vm: &mut Vm, f: &Frame, e: &Expr) -> Result<Value, VmError> {
     Ok(match e.op {
-        op::INT_CONST => Value::Int(e.ints[0]),
-        op::FLOAT_CONST => Value::Float(e.floats[0]),
+        op::INT_CONST => Value::Int(int_at(f, e, 0)?),
+        op::FLOAT_CONST => Value::Float(float_at(f, e, 0)?),
         op::STRING_CONST => Value::Str(convert::ansi_text(&e.text)),
         op::UNICODE_STRING_CONST => Value::Str(convert::unicode_text(&e.text)),
-        op::NAME_CONST => Value::Name(vm.space.names.intern(&e.names[0])),
+        op::NAME_CONST => Value::Name(vm.space.names.intern(name_at(f, e, 0)?)),
         op::INT_ZERO => Value::Int(0),
         op::INT_ONE => Value::Int(1),
         op::TRUE => Value::Bool(true),
@@ -1132,7 +1208,7 @@ fn constant(vm: &mut Vm, e: &Expr) -> Result<Value, VmError> {
             ["Pitch", "Yaw", "Roll"],
             e.ints.iter().map(|&x| Value::Int(x)),
         )?,
-        op::BYTE_CONST | op::INT_CONST_BYTE => Value::Byte(e.bytes[0]),
+        op::BYTE_CONST | op::INT_CONST_BYTE => Value::Byte(byte_at(f, e, 0)?),
         _ => Value::Object(None), // NoObject
     })
 }
@@ -1151,9 +1227,9 @@ fn context(vm: &mut Vm, f: &mut Frame, e: &Expr, ctx: Ctx) -> Result<Value, VmEr
     match context_target(vm, f, e, ctx)? {
         None => {
             note_none_context(vm, f);
-            Ok(zero_for(vm, f, e.refs[0]))
+            Ok(zero_for(vm, f, e.refs.first().copied().unwrap_or(0)))
         }
-        Some(target) => eval(vm, f, &e.kids[1], Some(target)),
+        Some(target) => eval(vm, f, kid_at(f, e, 1)?, Some(target)),
     }
 }
 
@@ -1166,44 +1242,45 @@ fn let_attribute(vm: &mut Vm, f: &mut Frame, e: &Expr, ctx: Ctx) -> Result<Value
 /// `Let` / `LetBool`: the place first, then the value; the assignment's value is what the target now holds (not a
 /// second evaluation of the left side).
 fn let_(vm: &mut Vm, f: &mut Frame, e: &Expr, ctx: Ctx) -> Result<Value, VmError> {
-    let lhs = &e.kids[0];
+    let lhs = kid_at(f, e, 0)?;
     if lhs.op == op::DYN_ARRAY_LENGTH {
         return aggregate::set_length(vm, f, e, ctx);
     }
     let place = lval(vm, f, lhs, ctx)?;
-    let value = eval(vm, f, &e.kids[1], ctx)?;
+    let value = eval(vm, f, kid_at(f, e, 1)?, ctx)?;
     assign_to(vm, &place, value)
 }
 
 fn conditional(vm: &mut Vm, f: &mut Frame, e: &Expr, ctx: Ctx) -> Result<Value, VmError> {
-    let chosen = if eval(vm, f, &e.kids[0], ctx)?.truth(&vm.space.names) {
-        &e.kids[1]
+    let chosen = if eval(vm, f, kid_at(f, e, 0)?, ctx)?.truth(&vm.space.names) {
+        kid_at(f, e, 1)?
     } else {
-        &e.kids[2]
+        kid_at(f, e, 2)?
     };
     eval(vm, f, chosen, ctx)
 }
 
 /// `FinalFunction`: the function the reference names (a super call is one too).
 fn call_final(vm: &mut Vm, f: &mut Frame, e: &Expr, ctx: Ctx) -> Result<Value, VmError> {
-    let Some(function) = function_at(vm, f.code.package, e.refs[0])? else {
+    let fn_ref = ref_at(f, e, 0)?;
+    let Some(function) = function_at(vm, f.code.package, fn_ref)? else {
         return Err(script_error(
             f.path(),
-            format!("call to a missing function (reference {})", e.refs[0]),
+            format!("call to a missing function (reference {fn_ref})"),
         ));
     };
     call_function(vm, f, function, ctx, e)
 }
 
 fn primitive_cast(vm: &mut Vm, f: &mut Frame, e: &Expr, ctx: Ctx) -> Result<Value, VmError> {
-    let v = eval(vm, f, &e.kids[0], ctx)?;
-    convert::cast(vm, e.bytes[0], v)
+    let v = eval(vm, f, kid_at(f, e, 0)?, ctx)?;
+    convert::cast(vm, byte_at(f, e, 0)?, v)
 }
 
 /// `MetaCast`: the class when it is the wanted class or a child of it, else a null class.
 fn meta_cast(vm: &mut Vm, f: &mut Frame, e: &Expr, ctx: Ctx) -> Result<Value, VmError> {
-    let v = eval(vm, f, &e.kids[0], ctx)?;
-    let want = class_at(vm, f.code.package, e.refs[0], f.path())?;
+    let v = eval(vm, f, kid_at(f, e, 0)?, ctx)?;
+    let want = class_at(vm, f.code.package, ref_at(f, e, 0)?, f.path())?;
     Ok(match (v, want) {
         (Value::Class(Some(c)), Some(want)) if is_child(vm, c, want)? => Value::Class(Some(c)),
         _ => Value::Class(None),
@@ -1257,25 +1334,32 @@ const MAX_INSTANCING_DEPTH: usize = 64;
 ///
 /// **Reference:** keeps the C++ four-operand evaluation unchanged.
 fn new_object(vm: &mut Vm, f: &mut Frame, e: &Expr, ctx: Ctx) -> Result<Value, VmError> {
+    let (k0, k1, k2, k3, k4) = (
+        kid_at(f, e, 0)?,
+        kid_at(f, e, 1)?,
+        kid_at(f, e, 2)?,
+        kid_at(f, e, 3)?,
+        kid_at(f, e, 4)?,
+    );
     if vm.parity == ParityMode::Reference {
-        let class = eval(vm, f, &e.kids[3], ctx)?;
+        let class = eval(vm, f, k3, ctx)?;
         let mut made = None;
         if let Value::Class(Some(class)) = class {
             let object = instantiate_from_defaults(vm, class)?;
-            if let Value::Object(outer) = eval(vm, f, &e.kids[0], ctx)? {
+            if let Value::Object(outer) = eval(vm, f, k0, ctx)? {
                 vm.space.heap.get_mut(object)?.outer = outer;
                 vm.space.heap.note_write();
             }
             made = Some(object);
         }
-        eval(vm, f, &e.kids[4], ctx)?;
+        eval(vm, f, k4, ctx)?;
         return Ok(Value::Object(made));
     }
-    let outer = eval(vm, f, &e.kids[0], ctx)?;
-    eval(vm, f, &e.kids[1], ctx)?;
-    eval(vm, f, &e.kids[2], ctx)?;
-    let class = eval(vm, f, &e.kids[3], ctx)?;
-    let template = eval(vm, f, &e.kids[4], ctx)?;
+    let outer = eval(vm, f, k0, ctx)?;
+    eval(vm, f, k1, ctx)?;
+    eval(vm, f, k2, ctx)?;
+    let class = eval(vm, f, k3, ctx)?;
+    let template = eval(vm, f, k4, ctx)?;
     let Value::Class(Some(class)) = class else {
         return Ok(Value::Object(None));
     };
@@ -1846,14 +1930,16 @@ fn instance_owned_subobject(
     // `graph.get(&src)` returns `dest` instead of allocating a duplicate instance.
     graph.insert(src, dest);
     let mapped_outer = match src_outer {
-        Some(parent) if graph.contains_key(&parent) => Some(graph[&parent]),
-        Some(parent) => {
-            if is_owned_by(vm, parent, source_root)? {
-                Some(instance_owned_subobject(vm, parent, source_root, graph, depth + 1)?)
-            } else {
-                Some(parent)
+        Some(parent) => match graph.get(&parent).copied() {
+            Some(mapped) => Some(mapped),
+            None => {
+                if is_owned_by(vm, parent, source_root)? {
+                    Some(instance_owned_subobject(vm, parent, source_root, graph, depth + 1)?)
+                } else {
+                    Some(parent)
+                }
             }
-        }
+        },
         None => None,
     };
     {
@@ -1914,9 +2000,9 @@ fn copy_template(
 }
 
 fn assert(vm: &mut Vm, f: &mut Frame, e: &Expr, ctx: Ctx) -> Result<Value, VmError> {
-    if !eval(vm, f, &e.kids[0], ctx)?.truth(&vm.space.names) {
-        vm.log
-            .push(format!("Assertion failed at line {}", e.words[0]));
+    if !eval(vm, f, kid_at(f, e, 0)?, ctx)?.truth(&vm.space.names) {
+        let line = e.words.first().copied().unwrap_or(0);
+        vm.log.push(format!("Assertion failed at line {line}"));
     }
     Ok(Value::None)
 }
@@ -1984,7 +2070,7 @@ pub(crate) fn context_target(
     e: &Expr,
     ctx: Ctx,
 ) -> Result<Ctx, VmError> {
-    match eval(vm, f, &e.kids[0], ctx)? {
+    match eval(vm, f, kid_at(f, e, 0)?, ctx)? {
         Value::Class(Some(c)) => class_default(vm, c).map(Some),
         Value::Object(o) | Value::Interface(o) => Ok(o),
         _ => Ok(None),
@@ -2011,7 +2097,16 @@ pub(crate) fn zero_for(vm: &mut Vm, f: &Frame, reference: i32) -> Value {
         return Value::None;
     };
     if decl.array_dim > 1 {
-        Value::array(vec![zero; decl.array_dim as usize])
+        let dim = usize::try_from(decl.array_dim).unwrap_or(0);
+        if dim > aggregate::MAX_ARRAY_LEN {
+            return Value::None;
+        }
+        let mut items = Vec::new();
+        if items.try_reserve_exact(dim).is_err() {
+            return Value::None;
+        }
+        items.resize(dim, zero);
+        Value::array(items)
     } else {
         zero
     }
@@ -2021,8 +2116,8 @@ pub(crate) fn zero_for(vm: &mut Vm, f: &Frame, reference: i32) -> Value {
 /// or a child of it, or implements it (`Vm::implements`, the C++ `Runtime::implements`); otherwise None. A "no"
 /// through an engine-native stand-in class is `NotYet` ([`is_child`]).
 fn dynamic_cast(vm: &mut Vm, f: &mut Frame, e: &Expr, ctx: Ctx) -> Result<Value, VmError> {
-    let v = eval(vm, f, &e.kids[0], ctx)?;
-    let want = class_at(vm, f.code.package, e.refs[0], f.path())?;
+    let v = eval(vm, f, kid_at(f, e, 0)?, ctx)?;
+    let want = class_at(vm, f.code.package, ref_at(f, e, 0)?, f.path())?;
     let (Value::Object(Some(object)) | Value::Interface(Some(object))) = v else {
         return Ok(Value::Object(None));
     };
@@ -2106,7 +2201,7 @@ fn call_virtual(
     ctx: Ctx,
     global: bool,
 ) -> Result<Value, VmError> {
-    let name = &e.names[0];
+    let name = name_at(f, e, 0)?;
     let Some(object) = ctx else {
         vm.log.push(format!("call of {name} on a None object"));
         return Ok(Value::None);
@@ -2180,11 +2275,11 @@ fn unbound_native_index(vm: &mut Vm, f: &mut Frame, e: &Expr) -> Result<Value, V
 }
 
 fn short_circuit(vm: &mut Vm, f: &mut Frame, e: &Expr, and: bool) -> Result<Value, VmError> {
-    let first = eval(vm, f, &e.kids[0], f.this)?.truth(&vm.space.names);
+    let first = eval(vm, f, kid_at(f, e, 0)?, f.this)?.truth(&vm.space.names);
     if first != and {
         return Ok(Value::Bool(first));
     }
-    let second = eval(vm, f, &e.kids[1], f.this)?;
+    let second = eval(vm, f, kid_at(f, e, 1)?, f.this)?;
     Ok(Value::Bool(second.truth(&vm.space.names)))
 }
 

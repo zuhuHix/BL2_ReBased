@@ -216,10 +216,11 @@ fn borrow_mut(t: &RefCell<Timers>) -> Result<std::cell::RefMut<'_, Timers>, VmEr
 }
 
 /// Off firing count (`CallCount`) for an entry whose `Count` has already been advanced to `count` (`Rate != 0.0`):
-/// returns `0` when not due (`!(count > rate)`), `1` for a due non-loop entry, and signed `trunc_i32(count / rate)`
-/// for a due looping entry (which may be `<= 0` for negative rates or `>= 2^31` overflows).
+/// returns `0` when not due (`!(count > rate)` or either operand is non-finite), `1` for a due non-loop entry, and
+/// signed `trunc_i32(count / rate)` for a due looping entry (which may be `<= 0` for negative rates or `>= 2^31`
+/// overflows).
 pub fn off_firings(count: f32, rate: f32, looping: bool) -> i32 {
-    if !(count > rate) {
+    if !count.is_finite() || !rate.is_finite() || !(count > rate) {
         return 0;
     }
     if looping {
@@ -229,11 +230,23 @@ pub fn off_firings(count: f32, rate: f32, looping: bool) -> i32 {
     }
 }
 
+/// Sanitizes an Off-mode timer delta or dilation (clamping negative, NaN, and +/-Inf to `0.0`; UNVERIFIED guard).
+fn clamp_non_neg_finite(v: f32) -> f32 {
+    if v.is_finite() && v >= 0.0 { v } else { 0.0 }
+}
+
 /// The engine's timer update pass for `actor` with this tick's `delta` (module documentation).
 pub fn update_pass(vm: &mut Vm, actor: ObjRef, delta: f32) -> Result<(), VmError> {
     let timers = timers_of(vm)?;
     crate::world::check_callback_stop(vm)?;
     let is_off = vm.parity == ParityMode::Off;
+    // UNVERIFIED guard: in Off, clamp non-finite or negative tick deltas to 0.0 so direct `update_pass` callers
+    // cannot corrupt timer counts with NaN/Inf or rewind active timers. Reference keeps its raw delta untouched.
+    let delta = if is_off {
+        clamp_non_neg_finite(delta)
+    } else {
+        delta
+    };
     let off_before = is_off.then(|| crate::pools::Counters::read(vm));
     let timers_before = borrow(&timers)?.writes();
     let entries = borrow(&timers)?.of(actor).to_vec();
@@ -280,7 +293,15 @@ pub fn update_pass(vm: &mut Vm, actor: ObjRef, delta: f32) -> Result<(), VmError
         let mut changed = false;
         for e in t.by_actor.get_mut(&actor).into_iter().flatten() {
             if !e.paused {
-                let next = e.count + e.dilation * delta;
+                let next = if is_off {
+                    // UNVERIFIED guard: clamp non-finite/negative dilation to 0.0 and keep `Count` finite in Off.
+                    let eff_dilation = clamp_non_neg_finite(e.dilation);
+                    let base = if e.count.is_finite() { e.count } else { 0.0 };
+                    let raw = base + eff_dilation * delta;
+                    if raw.is_finite() { raw } else { f32::MAX }
+                } else {
+                    e.count + e.dilation * delta
+                };
                 if next.to_bits() != e.count.to_bits() {
                     changed = true;
                 }
@@ -312,7 +333,10 @@ pub fn update_pass(vm: &mut Vm, actor: ObjRef, delta: f32) -> Result<(), VmError
         let Some(e) = borrow(&timers)?.entry(actor, i) else {
             return Ok(());
         };
-        if e.rate == 0.0 || is_destroyed(&vm.space, e.object).map_err(|e| mark_partial(vm, e))? {
+        if e.rate == 0.0
+            || (is_off && !e.rate.is_finite())
+            || is_destroyed(&vm.space, e.object).map_err(|e| mark_partial(vm, e))?
+        {
             borrow_mut(&timers)?.remove(actor, i);
             continue;
         }
@@ -363,7 +387,8 @@ pub fn update_pass(vm: &mut Vm, actor: ObjRef, delta: f32) -> Result<(), VmError
             let mut t = borrow_mut(&timers)?;
             let mut changed = false;
             if let Some(entry) = t.by_actor.get_mut(&actor).and_then(|v| v.get_mut(i)) {
-                let next = entry.count - firings_f * e.rate;
+                let raw = entry.count - firings_f * e.rate;
+                let next = if is_off && !raw.is_finite() { 0.0 } else { raw };
                 if next.to_bits() != entry.count.to_bits() {
                     changed = true;
                 }
@@ -493,7 +518,14 @@ fn reg(
 /// Registers the nine timer natives.
 pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
     reg(vm, SET, |c, a, t| {
-        let rate = arg_float(c, SET, 0)?;
+        let raw_rate = arg_float(c, SET, 0)?;
+        // UNVERIFIED guard: in Off, non-finite (NaN / +/-Inf) rates disarm to 0.0 instead of poisoning Timers;
+        // finite negative rates stay intact for NATIVE_COMBAT_TIMERS_AND_RECENT_DAMAGE_GAPS.md §3.1-3.2.
+        let rate = if c.vm.parity == ParityMode::Off && !raw_rate.is_finite() {
+            0.0
+        } else {
+            raw_rate
+        };
         let looping = arg_bool(c, SET, 1)?;
         let func = arg_name(c, SET, 2, Some(DEFAULT_TIMER))?;
         let object = target(c, SET, 3, a)?;
@@ -538,7 +570,13 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
     // The name has no default in the two dilation natives (the record): omitted is the name None.
     reg(vm, MODIFY, |c, a, t| {
         let func = arg_name(c, MODIFY, 0, None)?;
-        let dilation = arg_float(c, MODIFY, 1)?;
+        let raw_dilation = arg_float(c, MODIFY, 1)?;
+        // UNVERIFIED guard: in Off, clamp negative / NaN / +/-Inf timer dilation to 0.0.
+        let dilation = if c.vm.parity == ParityMode::Off {
+            clamp_non_neg_finite(raw_dilation)
+        } else {
+            raw_dilation
+        };
         let object = target(c, MODIFY, 2, a)?;
         borrow_mut(t)?.set_dilation(a, func, object, dilation);
         Ok(Value::None)

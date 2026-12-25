@@ -804,8 +804,7 @@ fn unique_net_id_to_string(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     if let Value::Struct(s) = c.arg(0)? {
         for v in &s.fields {
             if let Value::Struct(q) = v
-                && q.fields.len() >= 2
-                && let (Value::Int(a), Value::Int(b)) = (&q.fields[0], &q.fields[1])
+                && let [Value::Int(a), Value::Int(b), ..] = q.fields.as_slice()
             {
                 lo = *a as u32;
                 hi = *b as u32;
@@ -957,7 +956,11 @@ fn to_vfov(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         other => return Err(script(WHAT, format!("HFOV holds {}, expected float", other.kind_name()))),
     };
     // 16:9 horizontal-to-vertical FOV conversion: 2 * atan(tan(hfov / 2) * 9 / 16) (UNVERIFIED).
-    let half_rad = f64::from(hfov).to_radians() * 0.5;
+    // Guard non-finite / non-positive / >= 180 deg inputs so tan(pi/2) cannot produce Inf/NaN.
+    if !hfov.is_finite() || hfov <= 0.0 {
+        return Ok(Value::Float(0.0));
+    }
+    let half_rad = f64::from(hfov.min(179.0)).to_radians() * 0.5;
     let vfov = (2.0 * ow_core::num::atan_f64(ow_core::num::tan_f64(half_rad) * 0.5625)).to_degrees() as f32;
     Ok(Value::Float(vfov))
 }
@@ -1205,7 +1208,8 @@ fn pause_ticker_set_timer(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         None => c.vm.add_service(PauseTickerTimers::default())?,
     };
     let mut table = svc.try_borrow_mut().map_err(|_| VmError::ServiceBorrowed("PauseTickerTimers"))?;
-    if rate <= 0.0 {
+    // UNVERIFIED guard: non-finite (NaN / +/-Inf) or non-positive rates clear the entry instead of storing NaN/Inf.
+    if !rate.is_finite() || rate <= 0.0 {
         table.entries.remove(&(me, target, func));
     } else {
         table.entries.insert((me, target, func), (rate, looping));

@@ -309,7 +309,10 @@ fn vector(space: &ObjectSpace, v: &Value, what: &str) -> Result<[f32; 3], VmErro
 fn with_xyz(space: &ObjectSpace, v: &Value, xyz: [f32; 3], what: &str) -> Result<Value, VmError> {
     vector(space, v, what)?;
     let mut out = v.clone();
-    let ty = out.as_struct().expect("checked by vector").ty;
+    let ty = out
+        .as_struct()
+        .ok_or_else(|| script(format!("{what} is not a struct")))?
+        .ty;
     let at: [usize; 3] = [
         struct_scalar_field(space, ty, "X", what)?.0,
         struct_scalar_field(space, ty, "Y", what)?.0,

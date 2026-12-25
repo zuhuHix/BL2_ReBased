@@ -1686,7 +1686,11 @@ fn get_mesh_linkup_index(vm: &mut Vm, anim_set: ObjRef, mesh: ObjRef) -> Result<
     let mesh_key = super::pawn_meshes::handle_path(vm, mesh);
     let mut cache_list = elements(&read(vm, anim_set, "LinkupCache")?, "LinkupCache")?;
     if let Some(svc) = vm.service::<AnimSetLinkupIndexCache>() {
-        if let Some(&idx) = svc.borrow().entries.get(&(anim_set, mesh_key.clone()))
+        if let Some(&idx) = svc
+            .try_borrow()
+            .map_err(|_| VmError::ServiceBorrowed("AnimSetLinkupIndexCache"))?
+            .entries
+            .get(&(anim_set, mesh_key.clone()))
             && usize::try_from(idx).is_ok_and(|u| u < cache_list.len())
         {
             return Ok(idx);
@@ -1757,7 +1761,10 @@ fn get_mesh_linkup_index(vm: &mut Vm, anim_set: ObjRef, mesh: ObjRef) -> Result<
         let _ = vm.add_service(AnimSetLinkupIndexCache::default());
     }
     if let Some(svc) = vm.service::<AnimSetLinkupIndexCache>() {
-        svc.borrow_mut().entries.insert((anim_set, mesh_key), new_idx);
+        svc.try_borrow_mut()
+            .map_err(|_| VmError::ServiceBorrowed("AnimSetLinkupIndexCache"))?
+            .entries
+            .insert((anim_set, mesh_key), new_idx);
     }
     Ok(new_idx)
 }

@@ -334,6 +334,8 @@ fn sleep(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
             });
         }
     };
+    // UNVERIFIED guard: non-finite (NaN / +/-Inf) sleep durations clamp to 0.0 so a state frame cannot hang forever.
+    let seconds = if seconds.is_finite() { seconds } else { 0.0 };
     let prop = latent_float(c.vm, this)?;
     c.vm
         .space
@@ -377,10 +379,23 @@ pub(crate) fn poll(vm: &mut Vm, o: ObjRef, delta: f32) -> Result<bool, VmError> 
                     });
                 }
             };
-            let left = before - delta;
+            // UNVERIFIED guard: clamp non-finite or negative step deltas to 0.0, and complete immediately on
+            // non-finite LatentFloat so NaN/Inf cannot wedge a sleeping state frame indefinitely.
+            let safe_delta = if delta.is_finite() && delta >= 0.0 {
+                delta
+            } else {
+                0.0
+            };
+            if !before.is_finite() {
+                vm.space
+                    .write(o, PropAddr::scalar(prop), Value::Float(0.0))?;
+                states::set_latent(vm, o, None)?;
+                return Ok(false);
+            }
+            let left = before - safe_delta;
             vm.space
                 .write(o, PropAddr::scalar(prop), Value::Float(left))?;
-            if left < 0.5 * delta {
+            if !(left >= 0.5 * safe_delta) {
                 states::set_latent(vm, o, None)?;
                 Ok(false)
             } else {
