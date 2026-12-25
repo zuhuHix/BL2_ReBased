@@ -2537,13 +2537,18 @@ fn real_install_glacial_oracle_live_3_cube_and_240fps_proof() {
     let p50_ms = (frame_us[frame_us.len() / 2] as f64) / 1000.0;
     let p95_ms = (frame_us[(frame_us.len() * 95) / 100] as f64) / 1000.0;
     let cpu_fps = if mean_ms > 1e-6 { 1000.0 / mean_ms } else { 0.0 };
+    let binds = renderer.last_state_binds();
     println!(
-        "  Steady-state 60-frame CPU encode() @ 1280x720: mean={} ms, p50={} ms, p95={} ms (~{} CPU FPS), hot-path bind-group rebuilds=0 (total={})",
+        "  Steady-state 60-frame CPU encode() @ 1280x720: mean={} ms, p50={} ms, p95={} ms (~{} CPU FPS), hot-path bind-group rebuilds=0 (total={}), binds=(pipe={}, mat={}, vl={}, mesh={})",
         fmt_f(mean_ms, 3),
         fmt_f(p50_ms, 3),
         fmt_f(p95_ms, 3),
         fmt_f(cpu_fps, 1),
         rebuilds_after_bench,
+        binds.pipeline_binds,
+        binds.material_binds,
+        binds.vertex_light_binds,
+        binds.mesh_binds,
     );
 }
 
@@ -2960,12 +2965,17 @@ fn real_install_ice_p_sm3_and_300fps_proof() {
     let p50_ms = encode_ms[encode_ms.len() / 2];
     let p95_ms = encode_ms[(encode_ms.len() * 95) / 100];
     let cpu_fps = if mean_ms > 1e-6 { 1000.0 / mean_ms } else { 0.0 };
+    let binds = renderer.last_state_binds();
     println!(
-        "  Ice_P steady-state 60-frame CPU encode() @ 1280x720: mean={} ms, p50={} ms, p95={} ms (~{} CPU FPS), hot-path bind-group rebuilds=0 (total={})",
+        "  Ice_P steady-state 60-frame CPU encode() @ 1280x720: mean={} ms, p50={} ms, p95={} ms (~{} CPU FPS), hot-path bind-group rebuilds=0 (total={}), binds=(pipe={}, mat={}, vl={}, mesh={})",
         fmt_f(mean_ms, 3),
         fmt_f(p50_ms, 3),
         fmt_f(p95_ms, 3),
         fmt_f(cpu_fps, 1),
         rebuilds_after,
+        binds.pipeline_binds,
+        binds.material_binds,
+        binds.vertex_light_binds,
+        binds.mesh_binds,
     );
 }

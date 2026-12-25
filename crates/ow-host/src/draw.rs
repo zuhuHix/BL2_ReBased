@@ -1580,17 +1580,28 @@ impl MaterialSlot {
     }
 }
 
+/// Sorts blended instances `(batch, instance, origin)` back-to-front (farthest from `eye` first, ties in
+/// `(batch, instance)` order) into caller-owned `scratch` with zero per-frame heap allocation (`UNVERIFIED`
+/// host hot-path optimization).
+pub fn back_to_front_into(
+    items: &[(usize, u32, [f32; 3])],
+    eye: [f32; 3],
+    scratch: &mut Vec<(f64, usize, u32)>,
+) {
+    scratch.clear();
+    scratch.reserve(items.len().saturating_sub(scratch.capacity()));
+    for &(b, i, o) in items {
+        let d = [0, 1, 2].map(|k| f64::from(o[k]) - f64::from(eye[k]));
+        scratch.push((d[0] * d[0] + d[1] * d[1] + d[2] * d[2], b, i));
+    }
+    scratch.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+}
+
 /// The order blended instances are drawn in: farthest from `eye` first (by each instance's origin), ties in
 /// `(batch, instance)` order. `items` are `(batch, instance, origin)`; the result keeps `(batch, instance)`.
 pub fn back_to_front(items: &[(usize, u32, [f32; 3])], eye: [f32; 3]) -> Vec<(usize, u32)> {
-    let mut keyed: Vec<(f64, usize, u32)> = items
-        .iter()
-        .map(|&(b, i, o)| {
-            let d = [0, 1, 2].map(|k| f64::from(o[k]) - f64::from(eye[k]));
-            (d[0] * d[0] + d[1] * d[1] + d[2] * d[2], b, i)
-        })
-        .collect();
-    keyed.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    let mut keyed: Vec<(f64, usize, u32)> = Vec::with_capacity(items.len());
+    back_to_front_into(items, eye, &mut keyed);
     keyed.into_iter().map(|(_, b, i)| (b, i)).collect()
 }
 
@@ -1892,15 +1903,28 @@ impl DrawPlan {
                     }
                     let mut has_component_override_colors = false;
                     let mut uses_mesh_base_colors = false;
+                    let base_vc_opt = mesh_base_colors
+                        .get(mesh_id as usize)
+                        .and_then(Option::as_ref)
+                        .filter(|c| c.len() == mesh.vertices.len());
                     if let Some(colors) = &light.override_colors
                         && colors.len() == mesh.vertices.len()
                     {
-                        slot.override_colors = Some(colors.clone());
-                        has_component_override_colors = true;
-                    } else if let Some(base_colors) =
-                        mesh_base_colors.get(mesh_id as usize).and_then(Option::as_ref)
-                        && base_colors.len() == mesh.vertices.len()
-                    {
+                        // Identity all-white override vertex colors are bit-identical to no vertex
+                        // color override when the mesh has no non-white base colors; skipping them
+                        // lets static placements share instanced draw batches (UNVERIFIED).
+                        if base_vc_opt.is_none()
+                            && colors.iter().all(|&c| c == [255, 255, 255, 255])
+                        {
+                            // Identity white — leave `slot.override_colors = None`.
+                        } else if base_vc_opt.is_some_and(|bc| bc.as_slice() == colors.as_slice()) {
+                            slot.override_colors = Some(colors.clone());
+                            uses_mesh_base_colors = true;
+                        } else {
+                            slot.override_colors = Some(colors.clone());
+                            has_component_override_colors = true;
+                        }
+                    } else if let Some(base_colors) = base_vc_opt {
                         slot.override_colors = Some(base_colors.clone());
                         uses_mesh_base_colors = true;
                     }
@@ -4188,5 +4212,65 @@ mod l6_7_tests {
             clipped_decal_instances > 100,
             "expected > 100 clipped decal instances in Sanctuary DrawPlan, got {clipped_decal_instances}"
         );
+    }
+
+    #[test]
+    fn back_to_front_into_reuses_scratch_and_matches_back_to_front() {
+        let items = [
+            (0usize, 0u32, [10.0, 0.0, 0.0]),
+            (1, 2, [100.0, 0.0, 0.0]),
+            (0, 1, [50.0, 0.0, 0.0]),
+            (2, 0, [100.0, 0.0, 0.0]),
+        ];
+        let eye = [0.0, 0.0, 0.0];
+        let expected = back_to_front(&items, eye);
+        let mut scratch = Vec::with_capacity(8);
+        back_to_front_into(&items, eye, &mut scratch);
+        let cap_after_first = scratch.capacity();
+        let got: Vec<(usize, u32)> = scratch.iter().map(|&(_, b, i)| (b, i)).collect();
+        assert_eq!(got, expected);
+
+        back_to_front_into(&items, eye, &mut scratch);
+        assert_eq!(scratch.capacity(), cap_after_first);
+        let got2: Vec<(usize, u32)> = scratch.iter().map(|&(_, b, i)| (b, i)).collect();
+        assert_eq!(got2, expected);
+    }
+
+    #[test]
+    fn identity_white_override_colors_merge_batches_while_tinted_overrides_stay_split() {
+        let (s, k1, k2, k3) = synth_scene_with_three_placements();
+        let mut lighting = SceneLighting::default();
+        lighting.components.insert(
+            k1,
+            ComponentLight {
+                light_map: None,
+                shadow: None,
+                override_colors: Some(vec![[255, 255, 255, 255]; 3]),
+            },
+        );
+        lighting.components.insert(
+            k2,
+            ComponentLight {
+                light_map: None,
+                shadow: None,
+                override_colors: Some(vec![[255, 255, 255, 255]; 3]),
+            },
+        );
+        lighting.components.insert(
+            k3,
+            ComponentLight {
+                light_map: None,
+                shadow: None,
+                override_colors: Some(vec![[200, 150, 100, 255]; 3]),
+            },
+        );
+
+        let plan = DrawPlan::build_lit(&s, None, Some(&lighting));
+        // k1 & k2 merge into ONE 2-instance batch (identity all-white override on uncolored mesh);
+        // k3 stays in its own 1-instance batch (non-white override vertex colors).
+        assert_eq!(plan.batches.len(), 2, "expected 2 batches, got {}", plan.batches.len());
+        let merged = plan.batches.iter().filter(|b| b.instances.len() == 2).count();
+        assert_eq!(merged, 1);
+        assert_eq!(plan.lightings.len(), 1);
     }
 }

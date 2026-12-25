@@ -1,5 +1,8 @@
 use super::*;
 
+// Retain module-level `render::mod` import of `back_to_front` without modifying `render/mod.rs`.
+const _: fn(&[(usize, u32, [f32; 3])], [f32; 3]) -> Vec<(usize, u32)> = back_to_front;
+
 impl SceneRenderer {
     /// Uploads `plan` for drawing into `format` targets lit by `lighting`, decoding its textures through `textures`.
     /// `Err` for a target format the renderer does not draw into ([`capture_order`]), a buffer larger than the device
@@ -1213,6 +1216,27 @@ impl SceneRenderer {
                 Vec::new()
             };
             let is_decal = slot.is_some_and(|s| s.extra.as_deref().is_some_and(|e| e.is_decal));
+            let base_instance = u32::try_from(instance_offset / INSTANCE_BYTES)
+                .map_err(|_| "instance base index overflows u32")?;
+            let resolved_material = b
+                .key
+                .material
+                .filter(|&m| (m as usize) < material_groups.len());
+            let resolved_lighting = b
+                .key
+                .lighting
+                .and_then(|l| lighting_slot_group.get(l as usize).copied());
+            let resolved_vertex_light = b
+                .key
+                .lighting
+                .filter(|&l| vlight_lens.get(l as usize).copied().unwrap_or(0) > 0);
+            let bounds = bounds.filter(|&(min, max)| {
+                min.iter().all(|c| c.is_finite())
+                    && max.iter().all(|c| c.is_finite())
+                    && min[0] <= max[0]
+                    && min[1] <= max[1]
+                    && min[2] <= max[2]
+            });
             batch_upload_info.insert(plan_batch_index, (instance_offset, light_ok, shadow_ok));
             batches.push(GpuBatch {
                 key: b.key,
@@ -1220,9 +1244,12 @@ impl SceneRenderer {
                 is_decal,
                 first_index: range.first_index,
                 index_count: range.index_count,
-                instance_offset,
+                base_instance,
                 instances: u32::try_from(b.instances.len())
                     .map_err(|_| format!("a batch of {} instances", b.instances.len()))?,
+                resolved_material,
+                resolved_lighting,
+                resolved_vertex_light,
                 plan_batch_index,
                 bounds,
                 bounding_sphere,
@@ -1722,6 +1749,121 @@ impl SceneRenderer {
 
         let postprocess = PostProcessPass::new(device, queue, format)?;
 
+        // Precompute pass-partitioned, state-sorted draw-order index lists ONCE at upload time so
+        // every pass minimizes GPU pipeline/bind-group/vertex-buffer switches with zero per-frame
+        // sorting (`UNVERIFIED` host hot-path optimization).
+        let mut sky_batches = Vec::new();
+        let mut opaque_batches = Vec::new();
+        let mut masked_batches = Vec::new();
+        let mut blended_batches = Vec::new();
+        for (idx, b) in batches.iter().enumerate() {
+            match b.pass {
+                Pass::Sky => sky_batches.push(idx),
+                Pass::Opaque => opaque_batches.push(idx),
+                Pass::Masked => masked_batches.push(idx),
+                Pass::Translucent | Pass::Additive | Pass::Modulate => blended_batches.push(idx),
+            }
+        }
+        let mut shadow_opaque_batches = opaque_batches.clone();
+        shadow_opaque_batches.sort_by_key(|&idx| {
+            let b = &batches[idx];
+            (b.key.mesh, b.key.section)
+        });
+        let mut shadow_masked_batches = masked_batches.clone();
+        shadow_masked_batches.sort_by_key(|&idx| {
+            let b = &batches[idx];
+            (b.key.material, b.key.mesh, b.key.section)
+        });
+        let mut depth_prepass_batches = opaque_batches.clone();
+        depth_prepass_batches.sort_by_key(|&idx| {
+            let b = &batches[idx];
+            (b.key.two_sided, b.key.mirrored, b.key.mesh, b.key.section)
+        });
+
+        // Assign deterministic monotonic pipeline IDs in first-seen batch order (independent of
+        // heap pointer address randomization) for SM3 BasePass and AdditiveSun state grouping.
+        let mut base_pipe_ids: DetMap<usize, u32> = DetMap::new();
+        let mut sun_pipe_ids: DetMap<usize, u32> = DetMap::new();
+        let mut batch_sm3_base_id = vec![u32::MAX; batches.len()];
+        let mut batch_sm3_sun_id = vec![u32::MAX; batches.len()];
+        if let Some(sm3) = sm3_runtime.as_ref() {
+            for idx in 0..batches.len() {
+                if let Some(binding) = sm3.basepass(idx) {
+                    let ptr = Arc::as_ptr(&binding.pipeline) as usize;
+                    let next_id = u32::try_from(base_pipe_ids.len()).unwrap_or(u32::MAX - 1);
+                    let id = *base_pipe_ids.entry(ptr).or_insert(next_id);
+                    batch_sm3_base_id[idx] = id;
+                }
+                if let Some(binding) = sm3.additive_sun(idx) {
+                    let ptr = Arc::as_ptr(&binding.pipeline) as usize;
+                    let next_id = u32::try_from(sun_pipe_ids.len()).unwrap_or(u32::MAX - 1);
+                    let id = *sun_pipe_ids.entry(ptr).or_insert(next_id);
+                    batch_sm3_sun_id[idx] = id;
+                }
+            }
+        }
+        let vlight_key = |b: &GpuBatch| -> (bool, Option<u32>) {
+            (b.resolved_vertex_light.is_some(), b.resolved_vertex_light)
+        };
+        let sort_scene_batches = |list: &mut Vec<usize>| {
+            list.sort_by_key(|&idx| {
+                let b = &batches[idx];
+                let base_id = batch_sm3_base_id[idx];
+                let is_sm3 = base_id != u32::MAX;
+                let (has_vl, vl_slot) = vlight_key(b);
+                (
+                    is_sm3,
+                    base_id,
+                    b.key.two_sided,
+                    b.key.mirrored,
+                    b.key.material,
+                    b.resolved_lighting,
+                    has_vl,
+                    vl_slot,
+                    b.key.mesh,
+                    b.key.section,
+                )
+            });
+        };
+        sort_scene_batches(&mut opaque_batches);
+        sort_scene_batches(&mut masked_batches);
+
+        let mut sm3_sun_batches: Vec<usize> = opaque_batches
+            .iter()
+            .chain(masked_batches.iter())
+            .copied()
+            .filter(|&idx| batch_sm3_sun_id[idx] != u32::MAX)
+            .collect();
+        sm3_sun_batches.sort_by_key(|&idx| {
+            let b = &batches[idx];
+            let (has_vl, vl_slot) = vlight_key(b);
+            (
+                batch_sm3_sun_id[idx],
+                has_vl,
+                vl_slot,
+                b.key.mesh,
+                b.key.section,
+            )
+        });
+
+        let mut sm3_dl_batches: Vec<usize> = opaque_batches
+            .iter()
+            .chain(masked_batches.iter())
+            .copied()
+            .filter(|&idx| batch_sm3_base_id[idx] != u32::MAX)
+            .collect();
+        sm3_dl_batches.sort_by_key(|&idx| {
+            let b = &batches[idx];
+            (
+                b.key.two_sided,
+                b.key.mirrored,
+                b.key.material,
+                b.key.mesh,
+                b.key.section,
+            )
+        });
+        let batch_visible_mark = vec![0u32; batches.len()];
+
         Ok(SceneRenderer {
             format,
             shared_resources: shared.clone(),
@@ -1756,20 +1898,42 @@ impl SceneRenderer {
             dynamic_light_cull_distance_uu: DEFAULT_DYNAMIC_LIGHT_CULL_DISTANCE_UU,
             detail_cull_min_dist_uu: DEFAULT_DETAIL_CULL_MIN_DIST_UU,
             detail_cull_tan_threshold: DEFAULT_DETAIL_CULL_TAN_THRESHOLD,
-            shadow_opaque_scratch: Vec::new(),
-            shadow_masked_scratch: Vec::new(),
-            sky_visible_scratch: Vec::new(),
-            opaque_visible_scratch: Vec::new(),
-            masked_visible_scratch: Vec::new(),
+            shadow_opaque_scratch: Vec::with_capacity(shadow_opaque_batches.len()),
+            shadow_masked_scratch: Vec::with_capacity(shadow_masked_batches.len()),
+            sky_visible_scratch: Vec::with_capacity(sky_batches.len()),
+            opaque_visible_scratch: Vec::with_capacity(opaque_batches.len()),
+            masked_visible_scratch: Vec::with_capacity(masked_batches.len()),
             blended_scratch: Vec::new(),
+            blended_sort_scratch: Vec::new(),
             sm3_light_spheres_scratch: Vec::new(),
+            sky_batches,
+            opaque_batches,
+            masked_batches,
+            blended_batches,
+            shadow_opaque_batches,
+            shadow_masked_batches,
+            depth_prepass_batches,
+            sm3_sun_batches,
+            sm3_dl_batches,
+            batch_visible_mark,
+            visible_frame_gen: 0,
+            sm3_dyn_light_pipelines_cache: None,
+            last_uploaded_sm3_frame: None,
+            last_uploaded_terrain_sm3_frame: None,
+            last_globals_bytes: None,
+            last_shadow_globals_bytes: None,
+            last_height_fog_bytes: None,
+            last_light_atten_bytes: None,
+            last_edge_world_bytes: None,
+            last_scene_copy_bytes: None,
+            last_terrain_shadow_bytes: None,
+            last_terrain_uniform_key: None,
             globals_group,
             lighting,
             sky_time_of_day: None,
             material_groups,
             default_group,
             lighting_groups,
-            lighting_slot_group,
             default_lighting: shared.default_lighting.clone(),
             vertex_light_arenas,
             vertex_lights,
@@ -1901,6 +2065,7 @@ impl SceneRenderer {
         );
         terrain.set_sm3_shaders_enabled(self.sm3_shaders_enabled);
         self.terrain_sm3_bound = true;
+        self.last_uploaded_terrain_sm3_frame = None;
         Some(stats)
     }
 
@@ -3106,6 +3271,9 @@ impl SceneRenderer {
     pub fn set_terrain(&mut self, terrain: Option<TerrainRenderer>) {
         self.terrain = terrain;
         self.terrain_shadow_bound = false;
+        self.last_uploaded_terrain_sm3_frame = None;
+        self.last_terrain_shadow_bytes = None;
+        self.last_terrain_uniform_key = None;
         self.terrain_sm3_bound = self
             .terrain
             .as_ref()
@@ -3127,6 +3295,9 @@ impl SceneRenderer {
     /// Mutable reference to the currently attached [`TerrainRenderer`], if any, allowing callers
     /// such as `play/drawer.rs` to forward per-frame dynamic lights and twilight state directly.
     pub fn terrain_mut(&mut self) -> Option<&mut TerrainRenderer> {
+        self.last_uploaded_terrain_sm3_frame = None;
+        self.last_terrain_shadow_bytes = None;
+        self.last_terrain_uniform_key = None;
         self.terrain.as_mut()
     }
 
@@ -3416,7 +3587,10 @@ impl SceneRenderer {
                     pos += 4;
                 }
             }
-            queue.write_buffer(&self.shadow_globals, 0, &shadow_mat_bytes);
+            if self.last_shadow_globals_bytes.as_ref() != Some(&shadow_mat_bytes) {
+                queue.write_buffer(&self.shadow_globals, 0, &shadow_mat_bytes);
+                self.last_shadow_globals_bytes = Some(shadow_mat_bytes);
+            }
         }
         let has_active_fog = run_fog
             && (eff_lighting.fog.max_opacity > 0.0
@@ -3429,23 +3603,23 @@ impl SceneRenderer {
         let opaque_inline_fog = has_active_fog && !use_fullscreen_fog;
         let has_borealis_effective =
             self.has_borealis_mesh && self.live_overrides.aurora_intensity.is_none();
-        queue.write_buffer(
-            &self.globals,
-            0,
-            &globals_bytes_full(
-                view_proj,
-                eye,
-                cam_fwd_f32,
-                &eff_lighting,
-                sky_tod,
-                &shadow_vp,
-                shadow_params,
-                sky_tint_rgb,
-                opaque_inline_fog,
-                run_fog,
-                has_borealis_effective,
-            ),
+        let next_globals_bytes = globals_bytes_full(
+            view_proj,
+            eye,
+            cam_fwd_f32,
+            &eff_lighting,
+            sky_tod,
+            &shadow_vp,
+            shadow_params,
+            sky_tint_rgb,
+            opaque_inline_fog,
+            run_fog,
+            has_borealis_effective,
         );
+        if self.last_globals_bytes.as_ref() != Some(&next_globals_bytes) {
+            queue.write_buffer(&self.globals, 0, &next_globals_bytes);
+            self.last_globals_bytes = Some(next_globals_bytes);
+        }
         // Auto-bind real BL2 `FTerrainVertexFactory` SM3 shaders onto an attached `TerrainRenderer`
         // once on first active SM3 frame when not explicitly bound via `bind_terrain_sm3`.
         if self.sm3_shaders_enabled
@@ -3507,8 +3681,14 @@ impl SceneRenderer {
                     .fog
                     .sky_horizon_color_multiplier_override,
             };
-            if let Some(sm3) = &mut self.sm3_runtime {
+            if let Some(sm3) = &mut self.sm3_runtime
+                && self
+                    .last_uploaded_sm3_frame
+                    .as_ref()
+                    .is_none_or(|prev| !sm3_frame_bits_eq(prev, &sm3_frame))
+            {
                 sm3.update_uniforms(queue, &sm3_frame);
+                self.last_uploaded_sm3_frame = Some(sm3_frame);
             }
             self.last_sm3_frame_uniforms = Some(sm3_frame);
             Some(sm3_frame)
@@ -3535,21 +3715,46 @@ impl SceneRenderer {
                 );
                 self.terrain_shadow_bound = true;
             }
-            terrain.update_directional_shadow(queue, &shadow_vp, shadow_params);
+            let mut t_sh_bytes = [0u8; 80];
+            let mut t_pos = 0usize;
+            for col in &shadow_vp.cols {
+                for &v in col {
+                    t_sh_bytes[t_pos..t_pos + 4].copy_from_slice(&v.to_le_bytes());
+                    t_pos += 4;
+                }
+            }
+            for &v in &shadow_params {
+                t_sh_bytes[t_pos..t_pos + 4].copy_from_slice(&v.to_le_bytes());
+                t_pos += 4;
+            }
+            if self.last_terrain_shadow_bytes.as_ref() != Some(&t_sh_bytes) {
+                terrain.update_directional_shadow(queue, &shadow_vp, shadow_params);
+                self.last_terrain_shadow_bytes = Some(t_sh_bytes);
+            }
             let twilight = if eff_lighting.fog.sky_twilight_weight.is_finite() {
                 eff_lighting.fog.sky_twilight_weight.clamp(0.0, 1.0)
             } else {
                 0.0
             };
-            terrain.set_twilight_weight(twilight);
-            let cam = TerrainCameraUniform {
-                view_proj: *view_proj,
-                camera_pos: eye,
-            };
             let light = unfogged_lighting.to_terrain_uniform();
-            let _ = terrain.update_uniforms_with_twilight(queue, &cam, &light, twilight);
-            if let Some(ref sm3_frame) = sm3_frame_opt {
+            let terrain_u_key = (*view_proj, eye, light, twilight);
+            if self.last_terrain_uniform_key.as_ref() != Some(&terrain_u_key) {
+                terrain.set_twilight_weight(twilight);
+                let cam = TerrainCameraUniform {
+                    view_proj: *view_proj,
+                    camera_pos: eye,
+                };
+                let _ = terrain.update_uniforms_with_twilight(queue, &cam, &light, twilight);
+                self.last_terrain_uniform_key = Some(terrain_u_key);
+            }
+            if let Some(ref sm3_frame) = sm3_frame_opt
+                && self
+                    .last_uploaded_terrain_sm3_frame
+                    .as_ref()
+                    .is_none_or(|prev| !sm3_frame_bits_eq(prev, sm3_frame))
+            {
                 terrain.update_sm3_uniforms(queue, sm3_frame);
+                self.last_uploaded_terrain_sm3_frame = Some(*sm3_frame);
             }
         }
         if let Some(bsp) = &self.bsp
@@ -3672,26 +3877,31 @@ impl SceneRenderer {
 
         // Pass 0: Real-time 2048x2048 directional sun shadow map pass (opaque + masked casters
         // inside the texel-snapped orthographic shadow frustum; skips sky & blended geometry).
+        // Uses pre-sorted `shadow_opaque_batches` (by mesh) and `shadow_masked_batches` (by
+        // material, mesh) to minimize redundant GPU buffer/bind-group switches.
         if shadow_active
             && let Some(instances) = &self.instances
         {
             let shadow_frustum = Frustum::from_view_proj(&shadow_vp);
             self.shadow_opaque_scratch.clear();
             self.shadow_masked_scratch.clear();
-            for (i, b) in self.batches.iter().enumerate() {
-                if b.pass != Pass::Opaque && b.pass != Pass::Masked {
-                    continue;
-                }
+            for &i in &self.shadow_opaque_batches {
+                let b = &self.batches[i];
                 if let Some((min, max)) = b.bounds
-                    && !shadow_frustum.intersects_aabb(min, max)
+                    && !shadow_frustum.intersects_prevalidated_aabb(min, max)
                 {
                     continue;
                 }
-                if b.pass == Pass::Opaque {
-                    self.shadow_opaque_scratch.push(i);
-                } else {
-                    self.shadow_masked_scratch.push(i);
+                self.shadow_opaque_scratch.push(i);
+            }
+            for &i in &self.shadow_masked_batches {
+                let b = &self.batches[i];
+                if let Some((min, max)) = b.bounds
+                    && !shadow_frustum.intersects_prevalidated_aabb(min, max)
+                {
+                    continue;
                 }
+                self.shadow_masked_scratch.push(i);
             }
             let mut spass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("directional_shadow_pass"),
@@ -3725,9 +3935,7 @@ impl SceneRenderer {
                         spass.set_index_buffer(islice, wgpu::IndexFormat::Uint32);
                         bound_mesh = Some(b.key.mesh);
                     }
-                    let Ok(base) = u32::try_from(b.instance_offset / INSTANCE_BYTES) else {
-                        continue;
-                    };
+                    let base = b.base_instance;
                     let first = b.first_index;
                     spass.draw_indexed(first..first + b.index_count, 0, base..base + b.instances);
                 }
@@ -3741,10 +3949,7 @@ impl SceneRenderer {
                     let Some(mesh) = self.meshes.get(b.key.mesh as usize) else {
                         continue;
                     };
-                    let resolved_mat = b
-                        .key
-                        .material
-                        .filter(|&m| (m as usize) < self.material_groups.len());
+                    let resolved_mat = b.resolved_material;
                     if bound_mat != Some(resolved_mat) {
                         let group = resolved_mat
                             .and_then(|m| self.material_groups.get(m as usize))
@@ -3761,35 +3966,122 @@ impl SceneRenderer {
                         spass.set_index_buffer(islice, wgpu::IndexFormat::Uint32);
                         bound_mesh = Some(b.key.mesh);
                     }
-                    let Ok(base) = u32::try_from(b.instance_offset / INSTANCE_BYTES) else {
-                        continue;
-                    };
+                    let base = b.base_instance;
                     let first = b.first_index;
                     spass.draw_indexed(first..first + b.index_count, 0, base..base + b.instances);
                 }
             }
         }
 
-        // Run frustum and tiny-detail culling ONCE per frame into reusable scratch lists so the
-        // opaque depth pre-pass and main color pass draw the exact same visible batches without
-        // repeating visibility checks or allocating on the heap.
+        // Run frustum and tiny-detail culling ONCE per frame across pre-partitioned, state-sorted
+        // pass lists into reusable scratch buffers and a generation-stamped visibility table so
+        // Pass 1 (depth pre-pass), Pass 2 (BasePass + AdditiveSun + SM3 dynamic lights), and Pass 5
+        // (blended) share exact visibility with zero heap allocation and zero per-frame sorting.
+        self.visible_frame_gen = self.visible_frame_gen.wrapping_add(1);
+        if self.visible_frame_gen == 0 {
+            self.batch_visible_mark.fill(0);
+            self.visible_frame_gen = 1;
+        }
+        let vis_gen = self.visible_frame_gen;
         self.sky_visible_scratch.clear();
         self.opaque_visible_scratch.clear();
         self.masked_visible_scratch.clear();
         self.blended_scratch.clear();
         if self.instances.is_some() {
-            for (i, b) in self.batches.iter().enumerate() {
-                if !self.decals_enabled && b.is_decal {
+            let decals_on = self.decals_enabled;
+            for &i in &self.sky_batches {
+                let b = &self.batches[i];
+                if !decals_on && b.is_decal {
                     continue;
                 }
-                if b.pass.blended() {
-                    if let Some((min, max)) = b.bounds
+                self.sky_visible_scratch.push(i);
+                visible_draws += 1;
+            }
+            for &i in &self.opaque_batches {
+                let b = &self.batches[i];
+                if !decals_on && b.is_decal {
+                    continue;
+                }
+                if let Some((min, max)) = b.bounds
+                    && !frustum.intersects_prevalidated_aabb(min, max)
+                {
+                    culled_draws += 1;
+                    continue;
+                }
+                if let Some((center, radius)) = b.bounding_sphere
+                    && should_cull_tiny_detail_sphere(
+                        center,
+                        radius,
+                        eye,
+                        detail_min_dist,
+                        effective_detail_tan,
+                    )
+                {
+                    culled_draws += 1;
+                    continue;
+                }
+                self.opaque_visible_scratch.push(i);
+                self.batch_visible_mark[i] = vis_gen;
+                visible_draws += 1;
+            }
+            for &i in &self.masked_batches {
+                let b = &self.batches[i];
+                if !decals_on && b.is_decal {
+                    continue;
+                }
+                if let Some((min, max)) = b.bounds
+                    && !frustum.intersects_prevalidated_aabb(min, max)
+                {
+                    culled_draws += 1;
+                    continue;
+                }
+                if let Some((center, radius)) = b.bounding_sphere
+                    && should_cull_tiny_detail_sphere(
+                        center,
+                        radius,
+                        eye,
+                        detail_min_dist,
+                        effective_detail_tan,
+                    )
+                {
+                    culled_draws += 1;
+                    continue;
+                }
+                self.masked_visible_scratch.push(i);
+                self.batch_visible_mark[i] = vis_gen;
+                visible_draws += 1;
+            }
+            for &i in &self.blended_batches {
+                let b = &self.batches[i];
+                if !decals_on && b.is_decal {
+                    continue;
+                }
+                if let Some((min, max)) = b.bounds
+                    && !frustum.intersects_prevalidated_aabb(min, max)
+                {
+                    culled_blended += b.origins.len();
+                    continue;
+                }
+                if let Some((center, radius)) = b.bounding_sphere
+                    && should_cull_tiny_detail_sphere(
+                        center,
+                        radius,
+                        eye,
+                        detail_min_dist,
+                        effective_detail_tan,
+                    )
+                {
+                    culled_blended += b.origins.len();
+                    continue;
+                }
+                for (k, origin) in b.origins.iter().enumerate() {
+                    if let Some((min, max)) = b.instance_bounds.get(k).copied().flatten()
                         && !frustum.intersects_aabb(min, max)
                     {
-                        culled_blended += b.origins.len();
+                        culled_blended += 1;
                         continue;
                     }
-                    if let Some((center, radius)) = b.bounding_sphere
+                    if let Some((center, radius)) = b.instance_spheres.get(k).copied().flatten()
                         && should_cull_tiny_detail_sphere(
                             center,
                             radius,
@@ -3798,66 +4090,20 @@ impl SceneRenderer {
                             effective_detail_tan,
                         )
                     {
-                        culled_blended += b.origins.len();
+                        culled_blended += 1;
                         continue;
                     }
-                    for (k, origin) in b.origins.iter().enumerate() {
-                        if let Some((min, max)) = b.instance_bounds.get(k).copied().flatten()
-                            && !frustum.intersects_aabb(min, max)
-                        {
-                            culled_blended += 1;
-                            continue;
-                        }
-                        if let Some((center, radius)) = b.instance_spheres.get(k).copied().flatten()
-                            && should_cull_tiny_detail_sphere(
-                                center,
-                                radius,
-                                eye,
-                                detail_min_dist,
-                                effective_detail_tan,
-                            )
-                        {
-                            culled_blended += 1;
-                            continue;
-                        }
-                        self.blended_scratch
-                            .push((i, u32::try_from(k).unwrap_or(u32::MAX), *origin));
-                    }
-                } else if b.pass == Pass::Sky {
-                    self.sky_visible_scratch.push(i);
-                    visible_draws += 1;
-                } else {
-                    if let Some((min, max)) = b.bounds
-                        && !frustum.intersects_aabb(min, max)
-                    {
-                        culled_draws += 1;
-                        continue;
-                    }
-                    if let Some((center, radius)) = b.bounding_sphere
-                        && should_cull_tiny_detail_sphere(
-                            center,
-                            radius,
-                            eye,
-                            detail_min_dist,
-                            effective_detail_tan,
-                        )
-                    {
-                        culled_draws += 1;
-                        continue;
-                    }
-                    if b.pass == Pass::Opaque {
-                        self.opaque_visible_scratch.push(i);
-                    } else {
-                        self.masked_visible_scratch.push(i);
-                    }
-                    visible_draws += 1;
+                    self.blended_scratch
+                        .push((i, u32::try_from(k).unwrap_or(u32::MAX), *origin));
                 }
             }
         }
 
         // Pass 1: Vertex-only reverse-Z depth pre-pass for all visible opaque batches and terrain
-        // (zero fragment shading, zero material/lighting binds) so Pass 1.5 `LightAttenuation`
-        // resolves CSM shadows on both static meshes and terrain, and Pass 2 rejects occluded pixels.
+        // (zero fragment shading, zero material/lighting binds) in pre-sorted `(two_sided,
+        // mirrored, mesh, section)` order so Pass 1.5 `LightAttenuation` resolves CSM shadows on
+        // both static meshes and terrain, and Pass 2 rejects occluded pixels with minimal vertex/
+        // index buffer switches.
         let mut depth_prepass_draws = 0usize;
         let has_opaque_prepass =
             self.instances.is_some() && !self.opaque_visible_scratch.is_empty();
@@ -3883,7 +4129,10 @@ impl SceneRenderer {
                 prepass.set_vertex_buffer(1, instances.slice(..));
                 let mut bound_pipeline: Option<(bool, bool)> = None;
                 let mut bound_mesh: Option<u32> = None;
-                for &batch_idx in &self.opaque_visible_scratch {
+                for &batch_idx in &self.depth_prepass_batches {
+                    if self.batch_visible_mark[batch_idx] != vis_gen {
+                        continue;
+                    }
                     let b = &self.batches[batch_idx];
                     let (Some(mesh), Some(pipeline)) = (
                         self.meshes.get(b.key.mesh as usize),
@@ -3906,9 +4155,7 @@ impl SceneRenderer {
                         prepass.set_index_buffer(islice, wgpu::IndexFormat::Uint32);
                         bound_mesh = Some(b.key.mesh);
                     }
-                    let Ok(base) = u32::try_from(b.instance_offset / INSTANCE_BYTES) else {
-                        continue;
-                    };
+                    let base = b.base_instance;
                     let first = b.first_index;
                     prepass.draw_indexed(first..first + b.index_count, 0, base..base + b.instances);
                     depth_prepass_draws += 1;
@@ -4076,7 +4323,10 @@ impl SceneRenderer {
                         scene_size,
                         shadow_params,
                     );
-                    queue.write_buffer(&self.light_attenuation_uniform, 0, &la_bytes);
+                    if self.last_light_atten_bytes.as_ref() != Some(&la_bytes) {
+                        queue.write_buffer(&self.light_attenuation_uniform, 0, &la_bytes);
+                        self.last_light_atten_bytes = Some(la_bytes);
+                    }
                     let mut lapass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("light_attenuation_pass"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -4116,41 +4366,44 @@ impl SceneRenderer {
         }
 
         // Snapshot active dynamic light spheres (capped at SM3_MAX_DYNAMIC_LIGHTS = 32) and
-        // prepare the 4 cached additive dynamic-light pipelines BEFORE beginning Pass 2 so
+        // lazily cache the 4 additive dynamic-light pipelines BEFORE beginning Pass 2 so
         // SM3-rendered opaque/masked batches receive dynamic point & spot lights with tight AABB
-        // culling and zero lock contention inside the render pass (`UNVERIFIED`).
+        // culling, zero mutex locks, and zero pipeline clones (`UNVERIFIED`).
         self.sm3_light_spheres_scratch.clear();
         let active_dyn_lights = self.dynamic_light_count.load(Ordering::Relaxed);
-        let sm3_dyn_light_pipelines: Option<[wgpu::RenderPipeline; 4]> = if self.sm3_shaders_enabled
+        let run_sm3_dyn_lights = if self.sm3_shaders_enabled
             && self.sm3_runtime.is_some()
             && active_dyn_lights > 0
             && self.instances.is_some()
+            && !self.sm3_dl_batches.is_empty()
         {
-            if let Ok(cache) = self.light_cache.lock() {
-                for &idx in cache.visible_indices.iter().take(SM3_MAX_DYNAMIC_LIGHTS) {
-                    if let Some(l) = cache.cached_lights.get(idx)
-                        && l.is_valid()
-                    {
-                        self.sm3_light_spheres_scratch.push((l.position, l.radius));
-                    }
+            let cache = self.light_cache.get_mut().unwrap_or_else(|e| e.into_inner());
+            for &idx in cache.visible_indices.iter().take(SM3_MAX_DYNAMIC_LIGHTS) {
+                if let Some(l) = cache.cached_lights.get(idx)
+                    && l.is_valid()
+                {
+                    self.sm3_light_spheres_scratch.push((l.position, l.radius));
                 }
             }
             if !self.sm3_light_spheres_scratch.is_empty() {
-                Some([
-                    self.shared_resources
-                        .get_sm3_dynamic_lights_pipeline(false, false),
-                    self.shared_resources
-                        .get_sm3_dynamic_lights_pipeline(false, true),
-                    self.shared_resources
-                        .get_sm3_dynamic_lights_pipeline(true, false),
-                    self.shared_resources
-                        .get_sm3_dynamic_lights_pipeline(true, true),
-                ])
+                if self.sm3_dyn_light_pipelines_cache.is_none() {
+                    self.sm3_dyn_light_pipelines_cache = Some([
+                        self.shared_resources
+                            .get_sm3_dynamic_lights_pipeline(false, false),
+                        self.shared_resources
+                            .get_sm3_dynamic_lights_pipeline(false, true),
+                        self.shared_resources
+                            .get_sm3_dynamic_lights_pipeline(true, false),
+                        self.shared_resources
+                            .get_sm3_dynamic_lights_pipeline(true, true),
+                    ]);
+                }
+                true
             } else {
-                None
+                false
             }
         } else {
-            None
+            false
         };
 
         // Pass 2: Main HDR colour pass, loading the pre-filled reverse-Z depth buffer when the
@@ -4198,10 +4451,7 @@ impl SceneRenderer {
                     bound.pipeline = Some(pipeline_key);
                     bound.stats.pipeline_binds += 1;
                 }
-                let resolved_material = b
-                    .key
-                    .material
-                    .filter(|&m| (m as usize) < self.material_groups.len());
+                let resolved_material = b.resolved_material;
                 if bound.material != Some(resolved_material) {
                     let group = resolved_material
                         .and_then(|m| self.material_groups.get(m as usize))
@@ -4210,10 +4460,7 @@ impl SceneRenderer {
                     bound.material = Some(resolved_material);
                     bound.stats.material_binds += 1;
                 }
-                let resolved_lighting = b
-                    .key
-                    .lighting
-                    .and_then(|l| self.lighting_slot_group.get(l as usize).copied());
+                let resolved_lighting = b.resolved_lighting;
                 if bound.lighting != Some(resolved_lighting) {
                     let light_group = resolved_lighting
                         .and_then(|gid| self.lighting_groups.get(gid as usize))
@@ -4222,10 +4469,7 @@ impl SceneRenderer {
                     bound.lighting = Some(resolved_lighting);
                     bound.stats.lighting_binds += 1;
                 }
-                let resolved_vertex_light = b
-                    .key
-                    .lighting
-                    .filter(|&l| self.vertex_lights.get(l as usize).and_then(Option::as_ref).is_some());
+                let resolved_vertex_light = b.resolved_vertex_light;
                 if bound.vertex_light != Some(resolved_vertex_light) {
                     match resolved_vertex_light
                         .and_then(|l| self.vertex_lights.get(l as usize))
@@ -4250,9 +4494,7 @@ impl SceneRenderer {
                     bound.mesh = Some(b.key.mesh);
                     bound.stats.mesh_binds += 1;
                 }
-                let Ok(base) = u32::try_from(b.instance_offset / INSTANCE_BYTES) else {
-                    return;
-                };
+                let base = b.base_instance;
                 let first = b.first_index;
                 pass.draw_indexed(
                     first..first + b.index_count,
@@ -4282,27 +4524,25 @@ impl SceneRenderer {
                             let Some(mesh) = self.meshes.get(b.key.mesh as usize) else {
                                 return;
                             };
-                            let Ok(base) = u32::try_from(b.instance_offset / INSTANCE_BYTES) else {
-                                return;
-                            };
+                            let base = b.base_instance;
                             if !in_sm3_mode {
                                 pass.set_bind_group(2, &self.globals_group, &[]);
                                 bound.pipeline = None;
+                                bound.sm3_pipeline = None;
                                 bound.material = None;
                                 bound.lighting = None;
                                 in_sm3_mode = true;
                             }
-                            pass.set_pipeline(&sm3_draw.pipeline.pipeline);
+                            let pipe_ptr = Arc::as_ptr(&sm3_draw.pipeline) as usize;
+                            if bound.sm3_pipeline != Some(pipe_ptr) {
+                                pass.set_pipeline(&sm3_draw.pipeline.pipeline);
+                                bound.sm3_pipeline = Some(pipe_ptr);
+                                bound.stats.pipeline_binds += 1;
+                            }
                             pass.set_bind_group(0, &sm3_draw.uniform_group, &[]);
                             pass.set_bind_group(1, &sm3_draw.sampler_group, &[]);
-                            bound.stats.pipeline_binds += 1;
                             bound.stats.material_binds += 1;
-                            let resolved_vertex_light = b.key.lighting.filter(|&l| {
-                                self.vertex_lights
-                                    .get(l as usize)
-                                    .and_then(Option::as_ref)
-                                    .is_some()
-                            });
+                            let resolved_vertex_light = b.resolved_vertex_light;
                             if bound.vertex_light != Some(resolved_vertex_light) {
                                 match resolved_vertex_light
                                     .and_then(|l| self.vertex_lights.get(l as usize))
@@ -4332,23 +4572,11 @@ impl SceneRenderer {
                             }
                             let first = b.first_index;
                             pass.draw_indexed(first..first + b.index_count, 0, base..base + b.instances);
-                            if sun_peak.is_finite()
-                                && sun_peak > 1e-4
-                                && let Some(sun_draw) = sm3.additive_sun(batch_idx)
-                            {
-                                pass.set_pipeline(&sun_draw.pipeline.pipeline);
-                                pass.set_bind_group(0, &sun_draw.uniform_group, &[]);
-                                pass.set_bind_group(1, &sun_draw.sampler_group, &[]);
-                                pass.draw_indexed(
-                                    first..first + b.index_count,
-                                    0,
-                                    base..base + b.instances,
-                                );
-                            }
                         } else {
                             if in_sm3_mode {
                                 pass.set_bind_group(0, &self.globals_group, &[]);
                                 bound.pipeline = None;
+                                bound.sm3_pipeline = None;
                                 bound.material = None;
                                 bound.lighting = None;
                                 in_sm3_mode = false;
@@ -4365,19 +4593,87 @@ impl SceneRenderer {
                 for &batch_idx in &self.masked_visible_scratch {
                     draw_batch(&mut pass, &mut bound, batch_idx);
                 }
+                // Decoupled SM3 AdditiveSun pass in pre-sorted `(sun_pipeline, vertex_light, mesh)`
+                // order (depth CompareFunction::Equal, BlendState::ADDITIVE), eliminating BasePass
+                // <-> AdditiveSun pipeline ping-pong and deduplicating SM3 `set_pipeline` calls
+                // (`UNVERIFIED` host hot-path optimization).
+                if sun_peak.is_finite()
+                    && sun_peak > 1e-4
+                    && let Some(sm3) = sm3_active
+                    && !self.sm3_sun_batches.is_empty()
+                {
+                    for &batch_idx in &self.sm3_sun_batches {
+                        if self.batch_visible_mark[batch_idx] != vis_gen {
+                            continue;
+                        }
+                        let Some(sun_draw) = sm3.additive_sun(batch_idx) else {
+                            continue;
+                        };
+                        let b = &self.batches[batch_idx];
+                        let Some(mesh) = self.meshes.get(b.key.mesh as usize) else {
+                            continue;
+                        };
+                        let base = b.base_instance;
+                        if !in_sm3_mode {
+                            pass.set_bind_group(2, &self.globals_group, &[]);
+                            bound.pipeline = None;
+                            bound.sm3_pipeline = None;
+                            bound.material = None;
+                            bound.lighting = None;
+                            in_sm3_mode = true;
+                        }
+                        let pipe_ptr = Arc::as_ptr(&sun_draw.pipeline) as usize;
+                        if bound.sm3_pipeline != Some(pipe_ptr) {
+                            pass.set_pipeline(&sun_draw.pipeline.pipeline);
+                            bound.sm3_pipeline = Some(pipe_ptr);
+                            bound.stats.pipeline_binds += 1;
+                        }
+                        pass.set_bind_group(0, &sun_draw.uniform_group, &[]);
+                        pass.set_bind_group(1, &sun_draw.sampler_group, &[]);
+                        bound.stats.material_binds += 1;
+                        let resolved_vertex_light = b.resolved_vertex_light;
+                        if bound.vertex_light != Some(resolved_vertex_light) {
+                            match resolved_vertex_light
+                                .and_then(|l| self.vertex_lights.get(l as usize))
+                                .and_then(Option::as_ref)
+                            {
+                                Some(slice) => {
+                                    let vl = self.vertex_light_arenas[slice.arena]
+                                        .slice(slice.range.clone());
+                                    pass.set_vertex_buffer(2, vl);
+                                }
+                                None => {
+                                    pass.set_vertex_buffer(2, self.zero_light.slice(..));
+                                }
+                            }
+                            bound.vertex_light = Some(resolved_vertex_light);
+                            bound.stats.vertex_light_binds += 1;
+                        }
+                        if bound.mesh != Some(b.key.mesh) {
+                            let vslice = self.vertex_arenas[mesh.vertices.arena]
+                                .slice(mesh.vertices.range.clone());
+                            let islice = self.index_arenas[mesh.indices.arena]
+                                .slice(mesh.indices.range.clone());
+                            pass.set_vertex_buffer(0, vslice);
+                            pass.set_index_buffer(islice, wgpu::IndexFormat::Uint32);
+                            bound.mesh = Some(b.key.mesh);
+                            bound.stats.mesh_binds += 1;
+                        }
+                        let first = b.first_index;
+                        pass.draw_indexed(first..first + b.index_count, 0, base..base + b.instances);
+                    }
+                }
                 // Bounded additive point & spot lights composited onto HDR SceneColor for every
                 // SM3-rendered opaque/masked batch whose AABB intersects an active dynamic light.
-                if let (Some(sm3), Some(dl_pipes)) = (sm3_active, sm3_dyn_light_pipelines.as_ref()) {
+                if run_sm3_dyn_lights
+                    && let Some(dl_pipes) = self.sm3_dyn_light_pipelines_cache.as_ref()
+                {
                     let mut dl_globals_bound = false;
                     let mut dl_pipe_idx: Option<usize> = None;
                     let mut dl_mat: Option<Option<u32>> = None;
                     let mut dl_mesh: Option<u32> = None;
-                    for &batch_idx in self
-                        .opaque_visible_scratch
-                        .iter()
-                        .chain(self.masked_visible_scratch.iter())
-                    {
-                        if sm3.basepass(batch_idx).is_none() {
+                    for &batch_idx in &self.sm3_dl_batches {
+                        if self.batch_visible_mark[batch_idx] != vis_gen {
                             continue;
                         }
                         let b = &self.batches[batch_idx];
@@ -4392,9 +4688,7 @@ impl SceneRenderer {
                         let Some(mesh) = self.meshes.get(b.key.mesh as usize) else {
                             continue;
                         };
-                        let Ok(base) = u32::try_from(b.instance_offset / INSTANCE_BYTES) else {
-                            continue;
-                        };
+                        let base = b.base_instance;
                         if !dl_globals_bound {
                             pass.set_bind_group(0, &self.globals_group, &[]);
                             pass.set_bind_group(2, &self.default_lighting, &[]);
@@ -4407,10 +4701,7 @@ impl SceneRenderer {
                             pass.set_pipeline(&dl_pipes[pidx]);
                             dl_pipe_idx = Some(pidx);
                         }
-                        let resolved_mat = b
-                            .key
-                            .material
-                            .filter(|&m| (m as usize) < self.material_groups.len());
+                        let resolved_mat = b.resolved_material;
                         if dl_mat != Some(resolved_mat) {
                             let group = resolved_mat
                                 .and_then(|m| self.material_groups.get(m as usize))
@@ -4470,7 +4761,10 @@ impl SceneRenderer {
                 crate::camera::NEAR,
                 &eff_lighting,
             );
-            queue.write_buffer(&self.height_fog_uniform, 0, &fog_bytes);
+            if self.last_height_fog_bytes.as_ref() != Some(&fog_bytes) {
+                queue.write_buffer(&self.height_fog_uniform, 0, &fog_bytes);
+                self.last_height_fog_bytes = Some(fog_bytes);
+            }
             let mut fpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("fullscreen_height_fog"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -4602,7 +4896,10 @@ impl SceneRenderer {
                 && let Some(cached) = self.cached_encode_bgs.as_ref()
             {
                 let copy_bytes = scene_copy_uniform_bytes(crate::camera::NEAR, scene_size);
-                queue.write_buffer(&self.scene_copy_uniform, 0, &copy_bytes);
+                if self.last_scene_copy_bytes.as_ref() != Some(&copy_bytes) {
+                    queue.write_buffer(&self.scene_copy_uniform, 0, &copy_bytes);
+                    self.last_scene_copy_bytes = Some(copy_bytes);
+                }
                 let mut cpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("scene_color_depth_copy_pass"),
                     color_attachments: &[
@@ -4636,6 +4933,13 @@ impl SceneRenderer {
 
         // Pass 5: Blended batches (Translucent, Additive, Modulate, BorealisMesh) back-to-front
         // depth-tested against opaque depth AFTER pre-fog EdgeApply & fullscreen HeightFog.
+        if !self.blended_scratch.is_empty() && self.instances.is_some() {
+            crate::draw::back_to_front_into(
+                &self.blended_scratch,
+                eye,
+                &mut self.blended_sort_scratch,
+            );
+        }
         if let Some(instances) = &self.instances
             && !self.blended_scratch.is_empty()
         {
@@ -4669,7 +4973,7 @@ impl SceneRenderer {
                 None
             };
             let mut in_sm3_mode = false;
-            for (i, k) in back_to_front(&self.blended_scratch, eye) {
+            for &(_, i, k) in &self.blended_sort_scratch {
                 if let Some(b) = self.batches.get(i) {
                     if let Some(sm3) = sm3_active
                         && let Some(sm3_draw) = sm3.basepass(i)
@@ -4680,21 +4984,21 @@ impl SceneRenderer {
                         if !in_sm3_mode {
                             bpass.set_bind_group(2, &self.globals_group, &[]);
                             bound.pipeline = None;
+                            bound.sm3_pipeline = None;
                             bound.material = None;
                             bound.lighting = None;
                             in_sm3_mode = true;
                         }
-                        bpass.set_pipeline(&sm3_draw.pipeline.pipeline);
+                        let pipe_ptr = Arc::as_ptr(&sm3_draw.pipeline) as usize;
+                        if bound.sm3_pipeline != Some(pipe_ptr) {
+                            bpass.set_pipeline(&sm3_draw.pipeline.pipeline);
+                            bound.sm3_pipeline = Some(pipe_ptr);
+                            bound.stats.pipeline_binds += 1;
+                        }
                         bpass.set_bind_group(0, &sm3_draw.uniform_group, &[]);
                         bpass.set_bind_group(1, &sm3_draw.sampler_group, &[]);
-                        bound.stats.pipeline_binds += 1;
                         bound.stats.material_binds += 1;
-                        let resolved_vertex_light = b.key.lighting.filter(|&l| {
-                            self.vertex_lights
-                                .get(l as usize)
-                                .and_then(Option::as_ref)
-                                .is_some()
-                        });
+                        let resolved_vertex_light = b.resolved_vertex_light;
                         if bound.vertex_light != Some(resolved_vertex_light) {
                             match resolved_vertex_light
                                 .and_then(|l| self.vertex_lights.get(l as usize))
@@ -4722,16 +5026,16 @@ impl SceneRenderer {
                             bound.mesh = Some(b.key.mesh);
                             bound.stats.mesh_binds += 1;
                         }
-                        if let Ok(base) = u32::try_from(b.instance_offset / INSTANCE_BYTES) {
-                            let first = b.first_index;
-                            bpass.draw_indexed(first..first + b.index_count, 0, base + k..base + k + 1);
-                            visible_blended += 1;
-                        }
+                        let base = b.base_instance;
+                        let first = b.first_index;
+                        bpass.draw_indexed(first..first + b.index_count, 0, base + k..base + k + 1);
+                        visible_blended += 1;
                         continue;
                     }
                     if in_sm3_mode {
                         bpass.set_bind_group(0, &self.globals_group, &[]);
                         bound.pipeline = None;
+                        bound.sm3_pipeline = None;
                         bound.material = None;
                         bound.lighting = None;
                         in_sm3_mode = false;
@@ -4749,10 +5053,7 @@ impl SceneRenderer {
                         bound.pipeline = Some(pipeline_key);
                         bound.stats.pipeline_binds += 1;
                     }
-                    let resolved_material = b
-                        .key
-                        .material
-                        .filter(|&m| (m as usize) < self.material_groups.len());
+                    let resolved_material = b.resolved_material;
                     if bound.material != Some(resolved_material) {
                         let group = resolved_material
                             .and_then(|m| self.material_groups.get(m as usize))
@@ -4761,10 +5062,7 @@ impl SceneRenderer {
                         bound.material = Some(resolved_material);
                         bound.stats.material_binds += 1;
                     }
-                    let resolved_lighting = b
-                        .key
-                        .lighting
-                        .and_then(|l| self.lighting_slot_group.get(l as usize).copied());
+                    let resolved_lighting = b.resolved_lighting;
                     if bound.lighting != Some(resolved_lighting) {
                         let light_group = resolved_lighting
                             .and_then(|gid| self.lighting_groups.get(gid as usize))
@@ -4773,10 +5071,7 @@ impl SceneRenderer {
                         bound.lighting = Some(resolved_lighting);
                         bound.stats.lighting_binds += 1;
                     }
-                    let resolved_vertex_light = b
-                        .key
-                        .lighting
-                        .filter(|&l| self.vertex_lights.get(l as usize).and_then(Option::as_ref).is_some());
+                    let resolved_vertex_light = b.resolved_vertex_light;
                     if bound.vertex_light != Some(resolved_vertex_light) {
                         match resolved_vertex_light
                             .and_then(|l| self.vertex_lights.get(l as usize))
@@ -4801,15 +5096,14 @@ impl SceneRenderer {
                         bound.mesh = Some(b.key.mesh);
                         bound.stats.mesh_binds += 1;
                     }
-                    if let Ok(base) = u32::try_from(b.instance_offset / INSTANCE_BYTES) {
-                        let first = b.first_index;
-                        bpass.draw_indexed(
-                            first..first + b.index_count,
-                            0,
-                            base + k..base + k + 1,
-                        );
-                        visible_blended += 1;
-                    }
+                    let base = b.base_instance;
+                    let first = b.first_index;
+                    bpass.draw_indexed(
+                        first..first + b.index_count,
+                        0,
+                        base + k..base + k + 1,
+                    );
+                    visible_blended += 1;
                 }
             }
             state_binds.pipeline_binds += bound.stats.pipeline_binds;
@@ -4843,7 +5137,10 @@ impl SceneRenderer {
                 false,
                 world_ink_strength,
             );
-            queue.write_buffer(&self.edge_apply_world_uniform, 0, &edge_bytes);
+            if self.last_edge_world_bytes.as_ref() != Some(&edge_bytes) {
+                queue.write_buffer(&self.edge_apply_world_uniform, 0, &edge_bytes);
+                self.last_edge_world_bytes = Some(edge_bytes);
+            }
             let mut epass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("post_fog_edge_apply"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {

@@ -499,6 +499,91 @@ pub(super) fn edge_apply_uniform_bytes(
     out
 }
 
+/// Writes a column-major 4x4 matrix directly into a stack byte buffer at `*pos` (zero heap alloc).
+#[inline]
+fn write_mat4_bytes(m: &Mat4, out: &mut [u8], pos: &mut usize) {
+    for col in &m.cols {
+        for &v in col {
+            out[*pos..*pos + 4].copy_from_slice(&v.to_le_bytes());
+            *pos += 4;
+        }
+    }
+}
+
+/// Writes `vec4<f32>` rows directly into a stack byte buffer at `*pos` (zero heap alloc).
+#[inline]
+fn write_rows_bytes<const N: usize>(rows: &[[f32; 4]; N], out: &mut [u8], pos: &mut usize) {
+    for row in rows {
+        for &v in row {
+            out[*pos..*pos + 4].copy_from_slice(&v.to_le_bytes());
+            *pos += 4;
+        }
+    }
+}
+
+/// Exact bit-level equality for two [`Sm3FrameUniforms`] snapshots so steady-state frames can skip
+/// redundant per-batch `Sm3RuntimeScene::update_uniforms` constant repacking with zero precision
+/// drift (`UNVERIFIED` host hot-path optimization).
+pub(super) fn sm3_frame_bits_eq(a: &Sm3FrameUniforms, b: &Sm3FrameUniforms) -> bool {
+    let mat_eq = |x: &Mat4, y: &Mat4| -> bool {
+        for c in 0..4 {
+            for r in 0..4 {
+                if x.cols[c][r].to_bits() != y.cols[c][r].to_bits() {
+                    return false;
+                }
+            }
+        }
+        true
+    };
+    let vec3_eq = |x: [f32; 3], y: [f32; 3]| -> bool {
+        x[0].to_bits() == y[0].to_bits()
+            && x[1].to_bits() == y[1].to_bits()
+            && x[2].to_bits() == y[2].to_bits()
+    };
+    let opt_f32_eq = |x: Option<f32>, y: Option<f32>| -> bool {
+        match (x, y) {
+            (Some(xv), Some(yv)) => xv.to_bits() == yv.to_bits(),
+            (None, None) => true,
+            _ => false,
+        }
+    };
+    let opt_vec3_eq = |x: Option<[f32; 3]>, y: Option<[f32; 3]>| -> bool {
+        match (x, y) {
+            (Some(xv), Some(yv)) => vec3_eq(xv, yv),
+            (None, None) => true,
+            _ => false,
+        }
+    };
+    a.viewport_size == b.viewport_size
+        && a.near_plane.to_bits() == b.near_plane.to_bits()
+        && a.exposure.to_bits() == b.exposure.to_bits()
+        && a.time_sec.to_bits() == b.time_sec.to_bits()
+        && a.receive_dynamic_shadows == b.receive_dynamic_shadows
+        && vec3_eq(a.camera_pos, b.camera_pos)
+        && vec3_eq(a.sun_dir, b.sun_dir)
+        && vec3_eq(a.sun_color, b.sun_color)
+        && vec3_eq(a.sky_upper, b.sky_upper)
+        && vec3_eq(a.sky_lower, b.sky_lower)
+        && vec3_eq(a.raw_sky_upper, b.raw_sky_upper)
+        && vec3_eq(a.raw_sky_lower, b.raw_sky_lower)
+        && vec3_eq(a.lightmap_tint, b.lightmap_tint)
+        && vec3_eq(a.tod_specular_tint, b.tod_specular_tint)
+        && vec3_eq(a.sdf_shadow_params, b.sdf_shadow_params)
+        && vec3_eq(a.rim_color, b.rim_color)
+        && opt_f32_eq(a.sky_time_of_day_override, b.sky_time_of_day_override)
+        && opt_f32_eq(a.sky_brightness_override, b.sky_brightness_override)
+        && opt_f32_eq(a.cloud_brightness_override, b.cloud_brightness_override)
+        && opt_f32_eq(a.cloud_cap_opacity_override, b.cloud_cap_opacity_override)
+        && opt_f32_eq(a.sun_spot_brightness_override, b.sun_spot_brightness_override)
+        && opt_f32_eq(a.enable_aurora_override, b.enable_aurora_override)
+        && opt_vec3_eq(
+            a.sky_horizon_color_multiplier_override,
+            b.sky_horizon_color_multiplier_override,
+        )
+        && mat_eq(&a.view_proj, &b.view_proj)
+        && mat_eq(&a.inv_view_proj, &b.inv_view_proj)
+}
+
 /// Packs the 208-byte `HeightFogUniforms` uniform buffer for fullscreen Pass 4.
 /// When `lighting.fog.has_scene_fog` is set, packs the exact BL2 cooked `bEnabled = true`
 /// fog slabs (`bl2_active_fog`, `bl2_active_fog2`); otherwise packs synthetic `FogParams` fields.
@@ -510,7 +595,7 @@ pub(super) fn height_fog_uniform_bytes(
     size: (u32, u32),
     near_plane: f32,
     lighting: &Lighting,
-) -> Vec<u8> {
+) -> [u8; HEIGHT_FOG_UNIFORM_BYTES as usize] {
     let fog = lighting.fog.sanitized();
     let eye = if eye.iter().all(|c| c.is_finite()) { eye } else { [0.0; 3] };
     let fwd = if cam_fwd.iter().all(|c| c.is_finite()) { cam_fwd } else { [1.0, 0.0, 0.0] };
@@ -555,8 +640,9 @@ pub(super) fn height_fog_uniform_bytes(
         ),
         _ => (0.0, [0.0; 4], [0.0; 4], [0.0, 0.0, near_plane, raw_ue3_exp]),
     };
-    let mut out = Vec::with_capacity(HEIGHT_FOG_UNIFORM_BYTES as usize);
-    matrix_bytes(inv_view_proj, &mut out);
+    let mut out = [0u8; HEIGHT_FOG_UNIFORM_BYTES as usize];
+    let mut pos = 0usize;
+    write_mat4_bytes(inv_view_proj, &mut out, &mut pos);
     let rows: [[f32; 4]; 9] = [
         [eye[0], eye[1], eye[2], p_start],
         [fwd[0], fwd[1], fwd[2], p_end],
@@ -568,12 +654,8 @@ pub(super) fn height_fog_uniform_bytes(
         f2_extra,
         [lighting.sun_direction[0], lighting.sun_direction[1], lighting.sun_direction[2], 0.0],
     ];
-    for row in rows {
-        for v in row {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-    }
-    debug_assert_eq!(out.len(), HEIGHT_FOG_UNIFORM_BYTES as usize);
+    write_rows_bytes(&rows, &mut out, &mut pos);
+    debug_assert_eq!(pos, HEIGHT_FOG_UNIFORM_BYTES as usize);
     out
 }
 
@@ -586,27 +668,24 @@ pub(super) fn light_attenuation_uniform_bytes(
     sun_dir: [f32; 3],
     size: (u32, u32),
     shadow_params: [f32; 4],
-) -> Vec<u8> {
+) -> [u8; LIGHT_ATTENUATION_UNIFORM_BYTES as usize] {
     let safe_mat = |m: &Mat4| {
         if m.cols.iter().flatten().all(|v| v.is_finite()) { *m } else { Mat4::IDENTITY }
     };
     let eye = if eye.iter().all(|c| c.is_finite()) { eye } else { [0.0; 3] };
     let sun = if sun_dir.iter().all(|c| c.is_finite()) { sun_dir } else { [0.0, 0.0, 1.0] };
     let sp = shadow_params.map(|v| if v.is_finite() { v } else { 0.0 });
-    let mut out = Vec::with_capacity(LIGHT_ATTENUATION_UNIFORM_BYTES as usize);
-    matrix_bytes(&safe_mat(inv_view_proj), &mut out);
-    matrix_bytes(&safe_mat(shadow_view_proj), &mut out);
+    let mut out = [0u8; LIGHT_ATTENUATION_UNIFORM_BYTES as usize];
+    let mut pos = 0usize;
+    write_mat4_bytes(&safe_mat(inv_view_proj), &mut out, &mut pos);
+    write_mat4_bytes(&safe_mat(shadow_view_proj), &mut out, &mut pos);
     let rows: [[f32; 4]; 3] = [
         [eye[0], eye[1], eye[2], size.0 as f32],
         [sun[0], sun[1], sun[2], size.1 as f32],
         sp,
     ];
-    for row in rows {
-        for v in row {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-    }
-    debug_assert_eq!(out.len(), LIGHT_ATTENUATION_UNIFORM_BYTES as usize);
+    write_rows_bytes(&rows, &mut out, &mut pos);
+    debug_assert_eq!(pos, LIGHT_ATTENUATION_UNIFORM_BYTES as usize);
     out
 }
 
@@ -638,6 +717,7 @@ pub(super) fn globals_bytes_with_sky_time(
         true,
         false,
     )
+    .to_vec()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -653,7 +733,7 @@ pub(super) fn globals_bytes_full(
     opaque_inline_fog: bool,
     blended_fog_enabled: bool,
     has_borealis_mesh: bool,
-) -> Vec<u8> {
+) -> [u8; GLOBALS_BYTES as usize] {
     let fog = lighting.fog.sanitized();
     let eye = if eye.iter().all(|c| c.is_finite()) { eye } else { [0.0; 3] };
     let fwd = if cam_fwd.iter().all(|c| c.is_finite()) { cam_fwd } else { [1.0, 0.0, 0.0] };
@@ -765,8 +845,9 @@ pub(super) fn globals_bytes_full(
     let (raw_u, raw_l) = fog.raw_sky.unwrap_or((lighting.sky_upper, lighting.sky_lower));
     let raw_sky_upper_row = [raw_u[0], raw_u[1], raw_u[2], raw_ue3_exp];
     let raw_sky_lower_row = [raw_l[0], raw_l[1], raw_l[2], 0.0];
-    let mut out = Vec::with_capacity(GLOBALS_BYTES as usize);
-    matrix_bytes(view_proj, &mut out);
+    let mut out = [0u8; GLOBALS_BYTES as usize];
+    let mut pos = 0usize;
+    write_mat4_bytes(view_proj, &mut out, &mut pos);
     let rows: [[f32; 4]; 12] = [
         [lighting.sun_direction[0], lighting.sun_direction[1], lighting.sun_direction[2], p_start],
         [lighting.sun[0], lighting.sun[1], lighting.sun[2], p_end],
@@ -781,12 +862,8 @@ pub(super) fn globals_bytes_full(
         fog2_extra,
         lightmap_tint_row,
     ];
-    for row in rows {
-        for v in row {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-    }
-    matrix_bytes(shadow_view_proj, &mut out);
+    write_rows_bytes(&rows, &mut out, &mut pos);
+    write_mat4_bytes(shadow_view_proj, &mut out, &mut pos);
     let tail_rows: [[f32; 4]; 10] = [
         shadow_params,
         celestial_a,
@@ -799,12 +876,8 @@ pub(super) fn globals_bytes_full(
         raw_sky_upper_row,
         raw_sky_lower_row,
     ];
-    for row in tail_rows {
-        for v in row {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-    }
-    debug_assert_eq!(out.len(), GLOBALS_BYTES as usize);
+    write_rows_bytes(&tail_rows, &mut out, &mut pos);
+    debug_assert_eq!(pos, GLOBALS_BYTES as usize);
     out
 }
 
@@ -3032,14 +3105,23 @@ impl Frustum {
         {
             return true;
         }
+        self.intersects_prevalidated_aabb(min, max)
+    }
+
+    /// Fast-path AABB frustum test for AABBs already validated finite and ordered (`min[k] <= max[k]`)
+    /// at upload time (`UNVERIFIED` host hot-path optimization).
+    #[inline]
+    pub(super) fn intersects_prevalidated_aabb(&self, min: [f32; 3], max: [f32; 3]) -> bool {
+        if !self.valid {
+            return true;
+        }
         let min = [f64::from(min[0]), f64::from(min[1]), f64::from(min[2])];
         let max = [f64::from(max[0]), f64::from(max[1]), f64::from(max[2])];
-        for p in &self.planes {
-            let [a, b, c, d] = *p;
-            let norm_sq = a * a + b * b + c * c;
-            if !norm_sq.is_finite() || norm_sq <= 0.0 {
+        for (p, &norm) in self.planes.iter().zip(self.plane_norms.iter()) {
+            if norm <= 0.0 {
                 continue;
             }
+            let [a, b, c, d] = *p;
             // Positive vertex (p-vertex): maximizes a*x + b*y + c*z + d over the AABB.
             let px = if a >= 0.0 { max[0] } else { min[0] };
             let py = if b >= 0.0 { max[1] } else { min[1] };
@@ -3068,6 +3150,7 @@ pub struct StateBindStats {
 #[derive(Default)]
 pub(super) struct Bound {
     pub(super) pipeline: Option<(Pass, bool, bool)>,
+    pub(super) sm3_pipeline: Option<usize>,
     pub(super) material: Option<Option<u32>>,
     pub(super) lighting: Option<Option<u32>>,
     pub(super) vertex_light: Option<Option<u32>>,
@@ -3108,5 +3191,126 @@ pub(super) fn fnv1a_64_update(mut hash: u64, bytes: &[u8]) -> u64 {
         hash = hash.wrapping_mul(FNV1A_PRIME);
     }
     hash
+}
+
+#[cfg(test)]
+mod hotpath_tests {
+    use super::*;
+    use ow_core::units::Rotator;
+
+    fn sample_sm3_frame() -> Sm3FrameUniforms {
+        Sm3FrameUniforms {
+            view_proj: Mat4::IDENTITY,
+            inv_view_proj: Mat4::IDENTITY,
+            viewport_size: [1280, 720],
+            near_plane: crate::camera::NEAR,
+            camera_pos: [100.0, -200.0, 300.0],
+            sun_dir: [0.0, 0.0, 1.0],
+            sun_color: [1.5, 1.4, 1.2],
+            sky_upper: [0.2, 0.3, 0.5],
+            sky_lower: [0.1, 0.1, 0.12],
+            raw_sky_upper: [0.2, 0.3, 0.5],
+            raw_sky_lower: [0.1, 0.1, 0.12],
+            lightmap_tint: [1.0, 1.0, 1.0],
+            tod_specular_tint: [1.0, 1.0, 1.0],
+            sdf_shadow_params: [0.5, 8.0, 1.0],
+            rim_color: [0.0, 0.0, 0.0],
+            exposure: 1.0,
+            time_sec: 12.5,
+            receive_dynamic_shadows: true,
+            sky_time_of_day_override: Some(64.0),
+            sky_brightness_override: None,
+            cloud_brightness_override: Some(1.2),
+            cloud_cap_opacity_override: None,
+            sun_spot_brightness_override: Some(2.0),
+            enable_aurora_override: None,
+            sky_horizon_color_multiplier_override: Some([1.0, 0.9, 0.8]),
+        }
+    }
+
+    #[test]
+    fn sm3_frame_bits_eq_detects_every_field_and_sign_bit_change() {
+        let base = sample_sm3_frame();
+        assert!(sm3_frame_bits_eq(&base, &base));
+
+        let mut moved = base;
+        moved.camera_pos[0] += 0.001;
+        assert!(!sm3_frame_bits_eq(&base, &moved));
+
+        let mut vp_changed = base;
+        vp_changed.view_proj.cols[3][0] = 1.0;
+        assert!(!sm3_frame_bits_eq(&base, &vp_changed));
+
+        let mut shadow_toggled = base;
+        shadow_toggled.receive_dynamic_shadows = false;
+        assert!(!sm3_frame_bits_eq(&base, &shadow_toggled));
+
+        let mut tod_changed = base;
+        tod_changed.sky_time_of_day_override = Some(64.5);
+        assert!(!sm3_frame_bits_eq(&base, &tod_changed));
+
+        let mut horizon_changed = base;
+        horizon_changed.sky_horizon_color_multiplier_override = None;
+        assert!(!sm3_frame_bits_eq(&base, &horizon_changed));
+    }
+
+    #[test]
+    fn frustum_prevalidated_aabb_matches_general_intersects_aabb() {
+        let cam = FlyCamera::at([10.0, -20.0, 50.0], Rotator::new(-500, 4096, 0));
+        let vp = cam.view_projection(1280, 720).unwrap();
+        let frustum = Frustum::from_view_proj(&vp);
+
+        let boxes = [
+            ([100.0, 100.0, 0.0], [200.0, 200.0, 100.0]),
+            ([-500.0, -500.0, -100.0], [-400.0, -400.0, 0.0]),
+            ([0.0, 0.0, 0.0], [50.0, 50.0, 50.0]),
+            ([2000.0, 2000.0, -50.0], [2200.0, 2200.0, 150.0]),
+            ([-50.0, 5000.0, 0.0], [50.0, 5100.0, 100.0]),
+        ];
+        for (min, max) in boxes {
+            assert_eq!(
+                frustum.intersects_aabb(min, max),
+                frustum.intersects_prevalidated_aabb(min, max),
+                "mismatch for AABB ({min:?}, {max:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn stack_packed_frame_uniforms_have_exact_byte_sizes() {
+        let lighting = Lighting::viewer();
+        let g = globals_bytes_full(
+            &Mat4::IDENTITY,
+            [1.0, 2.0, 3.0],
+            [1.0, 0.0, 0.0],
+            &lighting,
+            None,
+            &Mat4::IDENTITY,
+            [0.7, 0.002, 1.0 / 2048.0, 1.0],
+            None,
+            false,
+            true,
+            false,
+        );
+        assert_eq!(g.len(), GLOBALS_BYTES as usize);
+        let hf = height_fog_uniform_bytes(
+            &Mat4::IDENTITY,
+            [1.0, 2.0, 3.0],
+            [1.0, 0.0, 0.0],
+            (1280, 720),
+            crate::camera::NEAR,
+            &lighting,
+        );
+        assert_eq!(hf.len(), HEIGHT_FOG_UNIFORM_BYTES as usize);
+        let la = light_attenuation_uniform_bytes(
+            &Mat4::IDENTITY,
+            &Mat4::IDENTITY,
+            [1.0, 2.0, 3.0],
+            [0.0, 0.0, 1.0],
+            (1280, 720),
+            [0.7, 0.002, 1.0 / 2048.0, 1.0],
+        );
+        assert_eq!(la.len(), LIGHT_ATTENUATION_UNIFORM_BYTES as usize);
+    }
 }
 
