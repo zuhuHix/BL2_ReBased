@@ -37,6 +37,26 @@ pub const DOOR_INTERACT_DISTANCE: f64 = PLAYER_INTERACTION_DISTANCE as f64;
 /// Default open/close travel duration in seconds (**UNVERIFIED** host stand-in).
 pub const DEFAULT_DOOR_TRAVEL_SECONDS: f32 = 0.85;
 
+/// Cooked Matinee duration (seconds) for Captain Flynt's `WillowElevator_1` vertical lift (`+292 uu`;
+/// host-tuned audio sync remains **UNVERIFIED** in the running game).
+pub const FLYNT_ELEVATOR_DURATION_SEC: f32 = 2.01;
+
+/// Cooked Matinee vertical travel distance (uu) for Captain Flynt's `WillowElevator_1` lift.
+pub const FLYNT_ELEVATOR_TRAVEL_UU: f32 = 292.0;
+
+/// Cooked Matinee duration (seconds) for Boom/Bewm's drawbridge gate (host-tuned audio sync remains
+/// **UNVERIFIED** in the running game).
+pub const BOOM_DRAWBRIDGE_DURATION_SEC: f32 = 12.05;
+
+/// Cooked Matinee duration (seconds) for Three Horns Divide's Sanctuary outer gate (host-tuned
+/// audio sync remains **UNVERIFIED** in the running game).
+pub const THREE_HORNS_SANCTUARY_GATE_DURATION_SEC: f32 = 6.0;
+
+/// Maximum number of undrained edge-triggered door/elevator audio events retained in
+/// `DoorsState::pending_edge_audio` (oldest events are evicted first so sessions without an active
+/// audio consumer never grow unboundedly; **UNVERIFIED** host safety cap).
+pub const MAX_PENDING_EDGE_AUDIO_EVENTS: usize = 64;
+
 /// Maximum single tick step accepted by [`DoorsState::step_with_rider_carry`] (seconds) to avoid
 /// elevator/door teleportation on frame stalls (**UNVERIFIED** host safety clamp, matching
 /// `camera::MAX_IMPULSE_DT_SEC`).
@@ -112,6 +132,24 @@ impl DoorPhase {
 pub enum DoorAudioCue {
     Open,
     Close,
+}
+
+/// Edge-triggered door, gate, and elevator audio event emitted strictly on state transitions or
+/// locked-attempt refusals — never repeated per tick while animating (**UNVERIFIED** host stand-in
+/// awaiting live Wwise event binding).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DoorEdgeAudioEvent {
+    /// Door, gate, drawbridge, or cabinet started opening (`Closed|Closing -> Opening`).
+    DoorOpen,
+    /// Door, gate, drawbridge, or cabinet started closing (`Open|Opening -> Closing`).
+    DoorClose,
+    /// Player attempted to operate a locked door or energized barrier.
+    LockedRattle,
+    /// Elevator platform began moving (`Closed|Open -> Opening|Closing`).
+    ElevatorStart,
+    /// Elevator platform reached an endpoint (`Opening -> Open` or `Closing -> Closed`).
+    ElevatorArrive,
 }
 
 /// Lock or barrier state gating player and script interaction on a [`Door`] (**UNVERIFIED** host stand-in).
@@ -417,6 +455,130 @@ impl Door {
             DoorLockState::Unlocked | DoorLockState::PoweredBarrier { active: false, .. } => {
                 if self.phase.is_open_or_opening() {
                     format!("[E] Close {}", self.display_name)
+                } else {
+                    format!("[E] Open {}", self.display_name)
+                }
+            }
+        }
+    }
+
+    /// Context-specific `[E]` interaction prompt derived from door class, cooked object naming,
+    /// lock state, and travel phase (**UNVERIFIED** host stand-in).
+    ///
+    /// Covers elevators (`"[E] Activate Elevator"` / `"[E] Call Elevator"` / `"Elevator Moving"`),
+    /// levers/switches/buttons (`"[E] Pull Lever"` / `"[E] Flip Switch"` / `"[E] Press Button"`),
+    /// power-core sockets (`"[E] Insert Power Core"`), Claptrap's ship transition
+    /// (`"[E] Board Ship"`), level travel portals (`"[E] Travel to <Destination>"`), locked doors
+    /// (`"[E] Locked — <Reason>"`), and standard doors/gates/drawbridges/cabinets.
+    pub fn context_prompt_text(&self) -> String {
+        if let Some(reason) = self.lock_state.lock_reason() {
+            let trimmed = reason.trim();
+            return if trimmed.is_empty() {
+                "[E] Locked".to_string()
+            } else {
+                format!("[E] Locked \u{2014} {trimmed}")
+            };
+        }
+
+        let path_low = self.path.to_ascii_lowercase();
+        let mesh_low = self.mesh.to_ascii_lowercase();
+        let name_low = self.display_name.to_ascii_lowercase();
+
+        // 1. Elevators (`WillowElevator_*`, `PanelHousePlatform`, `DoorInteractivityClass::Elevator`).
+        if classify_door_interactivity(self) == DoorInteractivityClass::Elevator
+            || path_low.contains("willowelevator")
+            || name_low.contains("elevator")
+        {
+            return match self.phase {
+                DoorPhase::Opening(_) | DoorPhase::Closing(_) => "Elevator Moving".to_string(),
+                DoorPhase::Open => "[E] Call Elevator".to_string(),
+                DoorPhase::Closed => "[E] Activate Elevator".to_string(),
+            };
+        }
+
+        // 2. Power-core sockets / conduits (Three Horns / Sanctuary).
+        if path_low.contains("powercore")
+            || path_low.contains("power_core")
+            || path_low.contains("core_socket")
+            || path_low.contains("conduit")
+            || name_low.contains("power core")
+            || mesh_low.contains("powercore")
+        {
+            return "[E] Insert Power Core".to_string();
+        }
+
+        // 3. Claptrap's boat / ship transition (`SouthernShelf_P` -> `Ice_P`).
+        if path_low.contains("shiptoice")
+            || path_low.contains("ship_to_ice")
+            || path_low.contains("boardship")
+            || path_low.contains("board_ship")
+            || path_low.contains("claptrapship")
+            || name_low.contains("board ship")
+        {
+            return "[E] Board Ship".to_string();
+        }
+
+        // 4. Switches / Levers / Buttons / Circuit Breakers.
+        if path_low.contains("lever")
+            || name_low.contains("lever")
+            || path_low.contains("hoist")
+            || name_low.contains("hoist")
+        {
+            return "[E] Pull Lever".to_string();
+        }
+        if path_low.contains("button") || name_low.contains("button") {
+            return "[E] Press Button".to_string();
+        }
+        if path_low.contains("switch")
+            || path_low.contains("breaker")
+            || name_low.contains("switch")
+            || name_low.contains("breaker")
+        {
+            return "[E] Flip Switch".to_string();
+        }
+
+        // 5. Level travel gates / portals.
+        if name_low.starts_with("travel to ") {
+            return format!("[E] {}", self.display_name.trim());
+        }
+        if let Some(rest) = name_low.strip_prefix("[e] travel to ") {
+            let dest = self
+                .display_name
+                .trim()
+                .get(("[e] travel to ".len())..)
+                .unwrap_or(rest)
+                .trim();
+            return format!("[E] Travel to {dest}");
+        }
+
+        // 6. Standard doors / gates / drawbridges / cabinets.
+        match self.phase {
+            DoorPhase::Opening(_) => "Opening...".to_string(),
+            DoorPhase::Closing(_) => "Closing...".to_string(),
+            DoorPhase::Open => {
+                if name_low.contains("cabinet")
+                    || mesh_low.contains("cabinet")
+                    || mesh_low.contains("locker")
+                {
+                    "[E] Close Cabinet".to_string()
+                } else if name_low.contains("drawbridge") || mesh_low.contains("drawbridge") {
+                    "[E] Raise Drawbridge".to_string()
+                } else if name_low.contains("gate") || mesh_low.contains("gate") {
+                    "[E] Close Gate".to_string()
+                } else {
+                    format!("[E] Close {}", self.display_name)
+                }
+            }
+            DoorPhase::Closed => {
+                if name_low.contains("cabinet")
+                    || mesh_low.contains("cabinet")
+                    || mesh_low.contains("locker")
+                {
+                    "[E] Open Cabinet".to_string()
+                } else if name_low.contains("drawbridge") || mesh_low.contains("drawbridge") {
+                    "[E] Lower Drawbridge".to_string()
+                } else if name_low.contains("gate") || mesh_low.contains("gate") {
+                    "[E] Open Gate".to_string()
                 } else {
                     format!("[E] Open {}", self.display_name)
                 }
@@ -1247,6 +1409,7 @@ pub struct DoorsState {
     interactivity: Vec<DoorInteractionPolicy>,
     aimed: Option<usize>,
     active_prompt: Option<String>,
+    pending_edge_audio: Vec<(ExportKey, DoorEdgeAudioEvent)>,
 }
 
 impl DoorsState {
@@ -1275,6 +1438,7 @@ impl DoorsState {
             interactivity,
             aimed: None,
             active_prompt: None,
+            pending_edge_audio: Vec::new(),
         }
     }
 
@@ -1286,7 +1450,35 @@ impl DoorsState {
             interactivity,
             aimed: None,
             active_prompt: None,
+            pending_edge_audio: Vec::new(),
         }
+    }
+
+    /// Drains all edge-triggered audio events queued since the last drain (empty while idle or
+    /// continuing to animate between endpoints; **UNVERIFIED** host stand-in).
+    pub fn drain_edge_audio_events(&mut self) -> Vec<(ExportKey, DoorEdgeAudioEvent)> {
+        std::mem::take(&mut self.pending_edge_audio)
+    }
+
+    /// Returns a non-destructive snapshot of queued edge-triggered audio events.
+    pub fn peek_edge_audio_events(&self) -> &[(ExportKey, DoorEdgeAudioEvent)] {
+        &self.pending_edge_audio
+    }
+
+    fn push_edge_audio(&mut self, key: ExportKey, event: DoorEdgeAudioEvent) {
+        Self::push_edge_audio_into(&mut self.pending_edge_audio, key, event);
+    }
+
+    fn push_edge_audio_into(
+        queue: &mut Vec<(ExportKey, DoorEdgeAudioEvent)>,
+        key: ExportKey,
+        event: DoorEdgeAudioEvent,
+    ) {
+        if queue.len() >= MAX_PENDING_EDGE_AUDIO_EVENTS {
+            let excess = queue.len() + 1 - MAX_PENDING_EDGE_AUDIO_EVENTS;
+            queue.drain(0..excess);
+        }
+        queue.push((key, event));
     }
 
     fn policy_at(&self, idx: usize) -> DoorInteractionPolicy {
@@ -1419,7 +1611,9 @@ impl DoorsState {
     /// Remotely opens or closes door `idx` for Kismet/story scripts regardless of player `[E]`
     /// interactivity, while still refusing to open a locked door (`UNVERIFIED` host helper).
     pub fn set_open_index(&mut self, idx: usize, open: bool) -> Option<DoorAudioCue> {
+        let is_elevator = self.policy_at(idx).class == DoorInteractivityClass::Elevator;
         let door = self.doors.get_mut(idx)?;
+        let key = door.key;
         let cue = if open {
             if door.is_locked() {
                 return None;
@@ -1436,7 +1630,16 @@ impl DoorsState {
         } else {
             None
         };
-        if cue.is_some() {
+        if let Some(emitted) = cue {
+            let edge = if is_elevator {
+                DoorEdgeAudioEvent::ElevatorStart
+            } else {
+                match emitted {
+                    DoorAudioCue::Open => DoorEdgeAudioEvent::DoorOpen,
+                    DoorAudioCue::Close => DoorEdgeAudioEvent::DoorClose,
+                }
+            };
+            self.push_edge_audio(key, edge);
             self.refresh_aimed_prompt();
         }
         cue
@@ -1605,11 +1808,14 @@ impl DoorsState {
         if !self.is_player_interactive(idx) {
             return None;
         }
+        let is_elevator = self.policy_at(idx).class == DoorInteractivityClass::Elevator;
         let door = self.doors.get_mut(idx)?;
+        let key = door.key;
         if door.is_locked() {
             if self.aimed == Some(idx) {
                 self.active_prompt = Some(door.prompt_text());
             }
+            self.push_edge_audio(key, DoorEdgeAudioEvent::LockedRattle);
             return Some(DoorToggleOutcome::Locked);
         }
         let outcome = match door.phase {
@@ -1625,6 +1831,16 @@ impl DoorsState {
         if self.aimed == Some(idx) {
             self.active_prompt = Some(door.prompt_text());
         }
+        let edge = if is_elevator {
+            DoorEdgeAudioEvent::ElevatorStart
+        } else {
+            match outcome {
+                DoorToggleOutcome::Opened => DoorEdgeAudioEvent::DoorOpen,
+                DoorToggleOutcome::Closed => DoorEdgeAudioEvent::DoorClose,
+                DoorToggleOutcome::Locked => DoorEdgeAudioEvent::LockedRattle,
+            }
+        };
+        self.push_edge_audio(key, edge);
         Some(outcome)
     }
 
@@ -1731,10 +1947,13 @@ impl DoorsState {
             return Vec::new();
         }
         let mut cues = Vec::new();
-        for door in &mut self.doors {
+        for idx in 0..self.doors.len() {
+            let is_elevator = self.policy_at(idx).class == DoorInteractivityClass::Elevator;
+            let door = &mut self.doors[idx];
             if !door.story_tag.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(tag)) {
                 continue;
             }
+            let key = door.key;
             if open {
                 if door.is_locked() {
                     continue;
@@ -1742,10 +1961,22 @@ impl DoorsState {
                 if matches!(door.phase, DoorPhase::Closed | DoorPhase::Closing(_)) {
                     door.phase = DoorPhase::Opening(door.progress);
                     cues.push(DoorAudioCue::Open);
+                    let edge = if is_elevator {
+                        DoorEdgeAudioEvent::ElevatorStart
+                    } else {
+                        DoorEdgeAudioEvent::DoorOpen
+                    };
+                    self.push_edge_audio(key, edge);
                 }
             } else if matches!(door.phase, DoorPhase::Open | DoorPhase::Opening(_)) {
                 door.phase = DoorPhase::Closing(door.progress);
                 cues.push(DoorAudioCue::Close);
+                let edge = if is_elevator {
+                    DoorEdgeAudioEvent::ElevatorStart
+                } else {
+                    DoorEdgeAudioEvent::DoorClose
+                };
+                self.push_edge_audio(key, edge);
             }
         }
         if !cues.is_empty() {
@@ -1908,11 +2139,16 @@ impl DoorsState {
             let delta = eff_dt / duration;
             let mut moved = false;
 
+            let door_key = door.key;
+            let mut arrived_elevator = false;
             match door.phase {
                 DoorPhase::Opening(p) => {
                     let next = (p + delta).min(1.0);
                     door.progress = next;
                     door.phase = if next >= 1.0 {
+                        if is_elevator {
+                            arrived_elevator = true;
+                        }
                         DoorPhase::Open
                     } else {
                         DoorPhase::Opening(next)
@@ -1923,6 +2159,9 @@ impl DoorsState {
                     let next = (p - delta).max(0.0);
                     door.progress = next;
                     door.phase = if next <= 0.0 {
+                        if is_elevator {
+                            arrived_elevator = true;
+                        }
                         DoorPhase::Closed
                     } else {
                         DoorPhase::Closing(next)
@@ -1930,6 +2169,13 @@ impl DoorsState {
                     moved = true;
                 }
                 DoorPhase::Open | DoorPhase::Closed => {}
+            }
+            if arrived_elevator {
+                Self::push_edge_audio_into(
+                    &mut self.pending_edge_audio,
+                    door_key,
+                    DoorEdgeAudioEvent::ElevatorArrive,
+                );
             }
 
             // Vertical/platform elevators MUST keep collision enabled throughout their entire
@@ -2537,6 +2783,10 @@ pub fn derive_door_display_name(mesh: &str) -> String {
         "Hatch".to_string()
     } else if lower.contains("vault") {
         "Vault Door".to_string()
+    } else if lower.contains("drawbridge") {
+        "Drawbridge".to_string()
+    } else if lower.contains("cabinet") || lower.contains("locker") {
+        "Cabinet".to_string()
     } else if lower.contains("elevator")
         || lower.contains("lift")
         || lower.contains("panelhouseplatform")
@@ -3150,9 +3400,48 @@ impl StoryInteractable {
             return Some(custom.clone());
         }
         match self.kind {
-            StoryInteractableKind::PowerSwitch => Some(format!("[E] Flip {}", self.display_name)),
+            StoryInteractableKind::PowerSwitch => {
+                let id_low = self.id.to_ascii_lowercase();
+                let name_low = self.display_name.to_ascii_lowercase();
+                if id_low.contains("power_core")
+                    || id_low.contains("powercore")
+                    || id_low.contains("core_socket")
+                    || name_low.contains("power core")
+                    || name_low.contains("conduit")
+                {
+                    Some("[E] Insert Power Core".to_string())
+                } else if name_low.contains("lever") || id_low.contains("lever") || id_low.contains("hoist") {
+                    if name_low.contains("lever") {
+                        Some(format!("[E] Pull {}", self.display_name))
+                    } else {
+                        Some("[E] Pull Lever".to_string())
+                    }
+                } else if name_low.contains("button") || id_low.contains("button") {
+                    if name_low.contains("button") {
+                        Some(format!("[E] Press {}", self.display_name))
+                    } else {
+                        Some("[E] Press Button".to_string())
+                    }
+                } else if name_low.contains("switch") || name_low.contains("breaker") {
+                    Some(format!("[E] Flip {}", self.display_name))
+                } else {
+                    Some("[E] Flip Switch".to_string())
+                }
+            }
             StoryInteractableKind::StoryPickupObject => {
-                Some(format!("[E] Pick Up {}", self.display_name))
+                let id_low = self.id.to_ascii_lowercase();
+                let name_low = self.display_name.to_ascii_lowercase();
+                if (id_low.contains("socket")
+                    || id_low.contains("conduit")
+                    || id_low.contains("receptacle")
+                    || name_low.contains("socket")
+                    || name_low.contains("conduit"))
+                    && (id_low.contains("core") || name_low.contains("core"))
+                {
+                    Some("[E] Insert Power Core".to_string())
+                } else {
+                    Some(format!("[E] Pick Up {}", self.display_name))
+                }
             }
             StoryInteractableKind::CannonTurret => Some(format!("[E] Fire {}", self.display_name)),
             StoryInteractableKind::DestructibleFuseBox => None,

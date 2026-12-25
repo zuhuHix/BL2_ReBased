@@ -25,7 +25,7 @@ pub(super) fn build_spawn_anchored_portals(
         MapMode::Chapter2SouthernShelf => vec![
             LevelTravelPortal::new(
                 "SouthernShelfShipToIce",
-                "Travel to Three Horns Divide",
+                "Board Ship",
                 "SouthernShelf_P",
                 "Ice_P",
                 "IceFromSouthernShelf",
