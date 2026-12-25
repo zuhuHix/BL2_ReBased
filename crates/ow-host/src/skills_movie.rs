@@ -634,6 +634,21 @@ pub fn format_rank_badge(rank: u8, bonus: u8, max_rank: u8) -> (String, bool) {
     (format!("{effective}/{max_display}"), active_bonus > 0)
 }
 
+/// Returns `true` when the player currently has at least one unspent skill point (`UNVERIFIED`).
+pub fn has_unspent_points(skills: &MayaSkillTreeState) -> bool {
+    skills.available_points() > 0
+}
+
+/// Formats an unspent skill point notification badge (`"1 UNSPENT POINT"` / `"N UNSPENT POINTS"`),
+/// returning `None` when `available_points == 0` (`UNVERIFIED` host UI badge wording).
+pub fn format_unspent_points_badge(available_points: u32) -> Option<String> {
+    match available_points {
+        0 => None,
+        1 => Some("1 UNSPENT POINT".to_string()),
+        n => Some(format!("{n} UNSPENT POINTS")),
+    }
+}
+
 /// Computes the Scaleform `Cell.SetState` label (`"disabled"`, `"enabled"`, `"some"`, `"maxed"`,
 /// prefixed with `"KillSkill_"` for kill skills; `tools/hud_overlay/skills.js:285-288`; `UNVERIFIED`).
 pub fn cell_visual_state(node: &SkillNodeDesc, tier_unlocked: bool) -> String {

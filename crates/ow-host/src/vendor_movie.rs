@@ -1269,6 +1269,76 @@ impl VendorAmmoPanelSnapshot {
             0
         }
     }
+
+    /// Evaluates all 7 ammo pools for a quick `"Refill All Ammo"` action cue (`UNVERIFIED`).
+    pub fn refill_all_cue(
+        self,
+        player_money: u32,
+        cost_per_missing_pool: i32,
+    ) -> VendorAmmoRefillCue {
+        compute_ammo_refill_cue(&self, player_money, cost_per_missing_pool)
+    }
+}
+
+/// Summary & prompt badge for Ammo Dump `"Refill All Ammo"` interaction (`UNVERIFIED` host cue).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VendorAmmoRefillCue {
+    pub pools_needing_refill: usize,
+    pub total_missing_rounds: i32,
+    pub estimated_cost: i32,
+    pub affordable: bool,
+    pub label: String,
+}
+
+/// Computes the Ammo Dump `"Refill All Ammo"` cue from all 7 pools and live player cash
+/// (`UNVERIFIED` host stand-in pricing; zero game-derived price table).
+pub fn compute_ammo_refill_cue(
+    ammo: &VendorAmmoPanelSnapshot,
+    player_money: u32,
+    cost_per_missing_pool: i32,
+) -> VendorAmmoRefillCue {
+    const ALL_POOLS: [VendorAmmoKind; 7] = [
+        VendorAmmoKind::Pistol,
+        VendorAmmoKind::Ar,
+        VendorAmmoKind::Shotgun,
+        VendorAmmoKind::Smg,
+        VendorAmmoKind::Sniper,
+        VendorAmmoKind::Launcher,
+        VendorAmmoKind::Grenade,
+    ];
+    let mut pools_needing_refill = 0usize;
+    let mut total_missing_rounds: i32 = 0;
+    for kind in ALL_POOLS {
+        let missing = ammo.missing(kind);
+        if missing > 0 {
+            pools_needing_refill += 1;
+            total_missing_rounds = total_missing_rounds.saturating_add(missing);
+        }
+    }
+    if pools_needing_refill == 0 {
+        return VendorAmmoRefillCue {
+            pools_needing_refill: 0,
+            total_missing_rounds: 0,
+            estimated_cost: 0,
+            affordable: true,
+            label: "ALL AMMO FULL".to_string(),
+        };
+    }
+    let unit = cost_per_missing_pool.max(0);
+    let estimated_cost = unit.saturating_mul(pools_needing_refill as i32);
+    let affordable = VendorCurrencyKind::Cash.can_afford(estimated_cost, player_money, 0);
+    let label = if affordable {
+        format!("[R] Refill All Ammo (${estimated_cost})")
+    } else {
+        format!("[R] Refill All Ammo (${estimated_cost}) - Insufficient Funds")
+    };
+    VendorAmmoRefillCue {
+        pools_needing_refill,
+        total_missing_rounds,
+        estimated_cost,
+        affordable,
+        label,
+    }
 }
 
 /// Live player health & shield values displayed in `vendingMachine.healthBar` / `shieldBar` on
@@ -2465,6 +2535,46 @@ pub fn format_vendor_tooltip_html_with_availability(
             escape_flash_html(action_label),
             escape_flash_html(&tail)
         )
+    }
+}
+
+/// Formats the Ammo Dump bottom tooltip bar with an optional `"[R] Refill All Ammo ($X)"` cue
+/// when viewing the Buy tab with at least one non-full ammo pool (`UNVERIFIED` host extension
+/// preserving [`format_vendor_tooltip_html_with_availability`] verbatim for non-Ammo screens).
+pub fn format_vendor_tooltip_html_with_ammo_refill(
+    tab: VendorMovieTab,
+    sort_mode: Option<VendorSortMode>,
+    action_enabled: bool,
+    refill_cue: Option<&VendorAmmoRefillCue>,
+) -> String {
+    let base = format_vendor_tooltip_html_with_availability(
+        tab,
+        sort_mode,
+        false,
+        false,
+        action_enabled,
+    );
+    let Some(cue) = refill_cue.filter(|c| c.pools_needing_refill > 0 && tab == VendorMovieTab::Buy)
+    else {
+        return base;
+    };
+    let color = if cue.affordable {
+        TOOLTIP_COLOR
+    } else {
+        ROW_PRICE_ERROR_COLOR
+    };
+    let refill_span = format!(
+        "<font face=\"$WillowBody\" size=\"{TOOLTIP_SIZE}\" color=\"{color}\">   {}</font>",
+        escape_flash_html(&cue.label)
+    );
+    if let Some(idx) = base.rfind("</p>") {
+        let mut out = String::with_capacity(base.len() + refill_span.len());
+        out.push_str(&base[..idx]);
+        out.push_str(&refill_span);
+        out.push_str(&base[idx..]);
+        out
+    } else {
+        base
     }
 }
 

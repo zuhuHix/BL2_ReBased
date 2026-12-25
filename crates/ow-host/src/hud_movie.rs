@@ -714,6 +714,201 @@ pub fn action_skill_active_bar_frame(active_left: f32) -> u32 {
     frame.clamp(1, 100)
 }
 
+/// Concise HUD readout describing the Action Skill readiness/cooldown bar (`[F] Phaselock` etc.;
+/// `UNVERIFIED` host UI prompt formatting).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionSkillHudCue {
+    pub unlocked: bool,
+    pub ready: bool,
+    pub active: bool,
+    pub cooldown_frame: u32,
+    pub active_bar_frame: Option<u32>,
+    pub prompt_label: String,
+}
+
+/// Computes the Action Skill keycap/cooldown cue (`[F] Phaselock` when ready at Level 5+,
+/// `"ACTIVE"` while running, `"COOLDOWN XX%"` while recharging, `"LOCKED (LV 5)"` below Level 5;
+/// `UNVERIFIED` host UI formatting).
+pub fn action_skill_hud_cue(
+    class_icon: HudVaultHunterIcon,
+    level: u32,
+    cooldown_remaining: f32,
+    active_remaining: Option<f32>,
+) -> ActionSkillHudCue {
+    let skill_name = match class_icon {
+        HudVaultHunterIcon::Siren => "Phaselock",
+        HudVaultHunterIcon::Commando => "Sabre Turret",
+        HudVaultHunterIcon::Gunzerker => "Gunzerking",
+        HudVaultHunterIcon::Assassin => "Decepti0n",
+        HudVaultHunterIcon::Mechromancer => "Deathtrap",
+        HudVaultHunterIcon::Psycho => "Buzz Axe Rampage",
+    };
+    if level < HUD_ACTION_SKILL_UNLOCK_LEVEL {
+        return ActionSkillHudCue {
+            unlocked: false,
+            ready: false,
+            active: false,
+            cooldown_frame: 2,
+            active_bar_frame: None,
+            prompt_label: format!("LOCKED (LV {HUD_ACTION_SKILL_UNLOCK_LEVEL})"),
+        };
+    }
+    if let Some(rem) = active_remaining {
+        let clamped = sanitize_unit_frac(rem);
+        return ActionSkillHudCue {
+            unlocked: true,
+            ready: false,
+            active: true,
+            cooldown_frame: action_skill_cooldown_frame(1.0),
+            active_bar_frame: Some(action_skill_active_bar_frame(clamped)),
+            prompt_label: format!("{skill_name} ACTIVE"),
+        };
+    }
+    let cd = sanitize_unit_frac(cooldown_remaining);
+    if cd <= 0.001 {
+        ActionSkillHudCue {
+            unlocked: true,
+            ready: true,
+            active: false,
+            cooldown_frame: action_skill_cooldown_frame(0.0),
+            active_bar_frame: None,
+            prompt_label: format!("[F] {skill_name}"),
+        }
+    } else {
+        let pct_done = ((1.0 - cd) * 100.0).round().clamp(0.0, 99.0) as u32;
+        ActionSkillHudCue {
+            unlocked: true,
+            ready: false,
+            active: false,
+            cooldown_frame: action_skill_cooldown_frame(cd),
+            active_bar_frame: None,
+            prompt_label: format!("{skill_name} {pct_done}%"),
+        }
+    }
+}
+
+/// Persistent `_root` MovieClip name for the host Outrunner / vehicle HUD overlay
+/// (`_root.__ow_vehicle_hud`; **UNVERIFIED** live).
+pub const HUD_VEHICLE_ROOT_CLIP: &str = "__ow_vehicle_hud";
+
+/// Depth on `_root` for [`HUD_VEHICLE_ROOT_CLIP`] (above weapon card `19_100`, below XP popups
+/// `19_200`; **UNVERIFIED**).
+const HUD_VEHICLE_ROOT_DEPTH: f64 = 19_150.0;
+
+/// Occupied seat role inside a first-hour vehicle (Outrunner in `Ice_P`; **UNVERIFIED** live).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum VehicleSeatKind {
+    #[default]
+    Driver,
+    Gunner,
+    Passenger,
+}
+
+impl VehicleSeatKind {
+    /// Short uppercase seat badge shown on the vehicle HUD header (`UNVERIFIED`).
+    pub const fn label(self) -> &'static str {
+        match self {
+            VehicleSeatKind::Driver => "DRIVER",
+            VehicleSeatKind::Gunner => "GUNNER",
+            VehicleSeatKind::Passenger => "PASSENGER",
+        }
+    }
+
+    /// Default seat-switch hint string (`UNVERIFIED` host keybinding label).
+    pub const fn switch_seat_prompt(self) -> &'static str {
+        match self {
+            VehicleSeatKind::Driver => "[C] GUNNER SEAT",
+            VehicleSeatKind::Gunner => "[C] DRIVER SEAT",
+            VehicleSeatKind::Passenger => "[C] SWITCH SEAT",
+        }
+    }
+}
+
+/// Vehicle HUD payload rendered onto `_root.__ow_vehicle_hud` while driving (e.g. Catch-A-Ride
+/// Outrunner in `Ice_P` Three Horns Divide; **UNVERIFIED** host layout & styling).
+#[derive(Debug, Clone, PartialEq)]
+pub struct VehicleHudState {
+    pub vehicle_name: String,
+    pub health: f32,
+    pub max_health: f32,
+    /// Normalized turbo boost fuel fraction in `0.0..=1.0`.
+    pub boost_frac: f32,
+    pub boost_active: bool,
+    pub seat: VehicleSeatKind,
+    /// Optional mounted turret heat fraction in `0.0..=1.0`.
+    pub turret_heat_frac: f32,
+    pub turret_overheated: bool,
+    pub exit_prompt: String,
+    pub switch_seat_prompt: String,
+}
+
+impl VehicleHudState {
+    /// Builds a default Outrunner HUD snapshot for `Ice_P` driving (`UNVERIFIED`).
+    pub fn new_outrunner(
+        health: f32,
+        max_health: f32,
+        boost_frac: f32,
+        boost_active: bool,
+        seat: VehicleSeatKind,
+    ) -> Self {
+        Self {
+            vehicle_name: "OUTRUNNER".to_string(),
+            health,
+            max_health,
+            boost_frac,
+            boost_active,
+            seat,
+            turret_heat_frac: 0.0,
+            turret_overheated: false,
+            exit_prompt: "[E] EXIT".to_string(),
+            switch_seat_prompt: seat.switch_seat_prompt().to_string(),
+        }
+    }
+
+    /// Safe normalized health fraction in `0.0..=1.0`.
+    pub fn health_frac(&self) -> f32 {
+        if self.max_health.is_finite() && self.max_health > 0.0 && self.health.is_finite() {
+            (self.health / self.max_health).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// True when vehicle health is alive and at or below critical threshold (`<= 25%`; `UNVERIFIED`).
+    pub fn is_critical_health(&self) -> bool {
+        is_critical_health(self.health, self.max_health)
+    }
+
+    /// Maps vehicle health onto BL2's 100-frame down bar (`1` full .. `100` empty).
+    pub fn health_frame_down(&self) -> u32 {
+        enemy_bar_frame_down(self.health_frac())
+    }
+
+    /// Maps turbo boost fraction onto a `0..=100` percentage bar fill.
+    pub fn boost_pct(&self) -> u32 {
+        (sanitize_unit_frac(self.boost_frac) * 100.0).round() as u32
+    }
+
+    /// Concise header summary line (`"OUTRUNNER | DRIVER"`; `UNVERIFIED`).
+    pub fn header_text(&self) -> String {
+        let name = self.vehicle_name.trim();
+        let display = if name.is_empty() { "VEHICLE" } else { name };
+        format!("{} | {}", display.to_ascii_uppercase(), self.seat.label())
+    }
+
+    /// Concise footer prompt line (`"[E] EXIT   [C] GUNNER SEAT"`; `UNVERIFIED`).
+    pub fn prompt_text(&self) -> String {
+        let exit = self.exit_prompt.trim();
+        let seat = self.switch_seat_prompt.trim();
+        match (exit.is_empty(), seat.is_empty()) {
+            (false, false) => format!("{exit}   {seat}"),
+            (false, true) => exit.to_string(),
+            (true, false) => seat.to_string(),
+            (true, true) => String::new(),
+        }
+    }
+}
+
 /// Encodes `text` for Flash `TextField.htmlText`, replacing every non-ASCII code point (including
 /// U+00A0 no-break space -> `&#160;` and non-BMP characters) plus `<`, `>`, `&` with numeric HTML
 /// character references (`docs/verification/HUD_PARITY.md`, `tools/hud_overlay/hud_fields.js`).
@@ -1088,6 +1283,26 @@ impl MissionTrackerLine {
     pub fn new(text: impl Into<String>, complete: bool, optional: bool) -> Self {
         Self {
             text: text.into(),
+            complete,
+            optional,
+        }
+    }
+
+    /// Builds a multi-objective tracker row formatted as `"<text>: <progress>/<target>"`, marking
+    /// `complete = true` automatically when `target > 0 && progress >= target` (`UNVERIFIED`).
+    pub fn with_progress(
+        text: impl Into<String>,
+        progress: u32,
+        target: u32,
+        optional: bool,
+    ) -> Self {
+        let base = text.into();
+        let clamped_target = target.max(1);
+        let clamped_prog = progress.min(clamped_target);
+        let complete = target > 0 && progress >= target;
+        let label = format!("{base}: {clamped_prog}/{clamped_target}");
+        Self {
+            text: label,
             complete,
             optional,
         }
@@ -3357,6 +3572,9 @@ pub struct Bl2HudState {
     /// [`HUD_MAX_XP_POPUPS`] = `4`) rendered natively in `_root.__ow_xp_popups` above `p1.xpbar`
     /// (**UNVERIFIED** host stand-in).
     pub xp_popups: Vec<(u32, f32)>,
+    /// Active vehicle HUD state (Outrunner health, boost meter, turret heat, exit/seat prompts)
+    /// rendered onto `_root.__ow_vehicle_hud` while driving (`None` hides cleanly; **UNVERIFIED**).
+    pub vehicle: Option<VehicleHudState>,
 }
 
 impl Default for Bl2HudState {
@@ -3417,6 +3635,7 @@ impl Default for Bl2HudState {
             target_enemy_is_badass: false,
             world_waypoint: None,
             xp_popups: Vec::new(),
+            vehicle: None,
         }
     }
 }
@@ -3740,6 +3959,13 @@ impl Bl2HudState {
         self
     }
 
+    /// Builder helper attaching an optional vehicle HUD snapshot (Outrunner health, boost, seat,
+    /// and exit/switch-seat prompts; **UNVERIFIED**).
+    pub fn with_vehicle(mut self, vehicle: Option<VehicleHudState>) -> Self {
+        self.vehicle = vehicle;
+        self
+    }
+
     /// Applies a [`Bl2HudSkillClassOverlay`] onto this [`Bl2HudState`] in place, clamping
     /// `action_skill_active_frac` and capping `active_buffs` at [`MAX_HUD_SKILL_BUFF_SLOTS`].
     pub fn apply_skill_class_overlay(&mut self, overlay: &Bl2HudSkillClassOverlay) {
@@ -4016,6 +4242,23 @@ struct AppliedHudCache {
     minimap_extra_failed: bool,
     minimap_extra_visible: Option<bool>,
     minimap_extra_key: Option<AppliedMinimapExtraKey>,
+    vehicle_hud_created: bool,
+    vehicle_hud_failed: bool,
+    vehicle_hud_visible: Option<bool>,
+    vehicle_hud_key: Option<AppliedVehicleHud>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AppliedVehicleHud {
+    header_text: String,
+    hp_text: String,
+    hp_pct: u32,
+    hp_critical: bool,
+    boost_text: String,
+    boost_pct: u32,
+    boost_active: bool,
+    turret_text: String,
+    prompt_text: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -5768,6 +6011,14 @@ impl Bl2HudDriver {
         self.sync_xp_popups(
             player,
             &state.xp_popups,
+            state.hud_booted && !health_bootup_in_flight,
+        )?;
+
+        // 22. Host Outrunner / vehicle HUD overlay (`_root.__ow_vehicle_hud`: vehicle name & seat,
+        //     health bar, turbo boost meter, turret heat, exit/seat prompts; **UNVERIFIED** live).
+        self.sync_vehicle_hud(
+            player,
+            state.vehicle.as_ref(),
             state.hud_booted && !health_bootup_in_flight,
         )?;
 
@@ -8328,6 +8579,239 @@ impl Bl2HudDriver {
             self.last.mission_notifications_visible = Some(mn_vis);
         }
         self.last.hud_booted = Some(hud_booted);
+        Ok(())
+    }
+
+    /// Renders or hides the lightweight host Outrunner / vehicle HUD overlay
+    /// (`_root.__ow_vehicle_hud`) with vehicle name/seat header, health bar (critical red tint
+    /// at `<= 25%`), turbo boost bar (cyan/gold when active), optional turret heat readout, and
+    /// `[E] EXIT` / `[C] SWITCH SEAT` prompts (`UNVERIFIED` live). Diff-cached so `None` costs
+    /// 0 AVM1 calls once hidden.
+    fn sync_vehicle_hud(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        vehicle: Option<&VehicleHudState>,
+        allow_visible: bool,
+    ) -> Result<(), MovieError> {
+        const PANEL_X: f64 = 460.0;
+        const PANEL_Y: f64 = 588.0;
+        const PANEL_W: f64 = 360.0;
+        const PANEL_H: f64 = 78.0;
+        const BAR_X: f64 = 16.0;
+        const BAR_W: f64 = 328.0;
+        const HP_BAR_Y: f64 = 24.0;
+        const HP_BAR_H: f64 = 12.0;
+        const BOOST_BAR_Y: f64 = 42.0;
+        const BOOST_BAR_H: f64 = 8.0;
+
+        let desired = if allow_visible {
+            vehicle.map(|v| {
+                let hp_frac = v.health_frac();
+                let hp_pct = (hp_frac * 100.0).round().clamp(0.0, 100.0) as u32;
+                let hp_cur = if v.health.is_finite() {
+                    v.health.max(0.0).round() as u32
+                } else {
+                    0
+                };
+                let hp_max = if v.max_health.is_finite() {
+                    v.max_health.max(0.0).round() as u32
+                } else {
+                    0
+                };
+                let boost_pct = v.boost_pct();
+                let turret_text = if v.turret_overheated {
+                    "TURRET OVERHEATED".to_string()
+                } else if v.turret_heat_frac.is_finite() && v.turret_heat_frac > 0.01 {
+                    let heat_pct = (v.turret_heat_frac.clamp(0.0, 1.0) * 100.0).round() as u32;
+                    format!("HEAT {heat_pct}%")
+                } else {
+                    String::new()
+                };
+                AppliedVehicleHud {
+                    header_text: v.header_text(),
+                    hp_text: format!("HP {hp_cur}/{hp_max}"),
+                    hp_pct,
+                    hp_critical: v.is_critical_health(),
+                    boost_text: if v.boost_active {
+                        format!("BOOST {boost_pct}% [ACTIVE]")
+                    } else {
+                        format!("BOOST {boost_pct}%")
+                    },
+                    boost_pct,
+                    boost_active: v.boost_active,
+                    turret_text,
+                    prompt_text: v.prompt_text(),
+                }
+            })
+        } else {
+            None
+        };
+
+        let Some(cur) = desired else {
+            if self.last.vehicle_hud_visible == Some(true) && self.last.vehicle_hud_created {
+                let _ = self.set_bool(
+                    player,
+                    &format!("{HUD_VEHICLE_ROOT_CLIP}._visible"),
+                    false,
+                );
+            }
+            self.last.vehicle_hud_visible = Some(false);
+            self.last.vehicle_hud_key = None;
+            return Ok(());
+        };
+
+        if self.last.vehicle_hud_failed {
+            return Ok(());
+        }
+        if self.last.vehicle_hud_visible == Some(true) && self.last.vehicle_hud_key.as_ref() == Some(&cur)
+        {
+            return Ok(());
+        }
+
+        if !self.last.vehicle_hud_created {
+            if self
+                .invoke_raw(
+                    player,
+                    "createEmptyMovieClip",
+                    &[
+                        AsValue::String(HUD_VEHICLE_ROOT_CLIP.to_string()),
+                        AsValue::Number(HUD_VEHICLE_ROOT_DEPTH),
+                    ],
+                )
+                .is_err()
+            {
+                self.last.vehicle_hud_failed = true;
+                return Ok(());
+            }
+            let _ = self.set_number(player, &format!("{HUD_VEHICLE_ROOT_CLIP}._x"), PANEL_X);
+            let _ = self.set_number(player, &format!("{HUD_VEHICLE_ROOT_CLIP}._y"), PANEL_Y);
+            for (name, depth, x, y, w, h) in [
+                ("header_tf", 20.0, 12.0, 4.0, 210.0, 20.0),
+                ("hp_tf", 21.0, 224.0, 4.0, 124.0, 20.0),
+                ("boost_tf", 22.0, 12.0, 52.0, 180.0, 18.0),
+                ("turret_tf", 23.0, 196.0, 52.0, 152.0, 18.0),
+                ("prompt_tf", 24.0, 12.0, 66.0, 336.0, 18.0),
+            ] {
+                if self
+                    .invoke_raw(
+                        player,
+                        &format!("{HUD_VEHICLE_ROOT_CLIP}.createTextField"),
+                        &[
+                            AsValue::String(name.to_string()),
+                            AsValue::Number(depth),
+                            AsValue::Number(x),
+                            AsValue::Number(y),
+                            AsValue::Number(w),
+                            AsValue::Number(h),
+                        ],
+                    )
+                    .is_err()
+                {
+                    self.last.vehicle_hud_failed = true;
+                    return Ok(());
+                }
+                let f_path = format!("{HUD_VEHICLE_ROOT_CLIP}.{name}");
+                let _ = self.set_bool(player, &format!("{f_path}.html"), true);
+                let _ = self.set_bool(player, &format!("{f_path}.selectable"), false);
+                let _ = self.set_bool(player, &format!("{f_path}.multiline"), false);
+                let _ = self.set_bool(player, &format!("{f_path}.wordWrap"), false);
+            }
+            for (bar_name, depth) in [("bg", 1.0), ("hp_fill", 2.0), ("boost_fill", 3.0)] {
+                let _ = self.invoke_raw(
+                    player,
+                    &format!("{HUD_VEHICLE_ROOT_CLIP}.createEmptyMovieClip"),
+                    &[AsValue::String(bar_name.to_string()), AsValue::Number(depth)],
+                );
+            }
+            let bg_path = format!("{HUD_VEHICLE_ROOT_CLIP}.bg");
+            let _ = self.draw_boss_card_polygon(
+                player,
+                &bg_path,
+                0x0A141C,
+                78.0,
+                Some((1.5, 0x3A8CA8, 90.0)),
+                &[
+                    (0.0, 0.0),
+                    (PANEL_W, 0.0),
+                    (PANEL_W, PANEL_H),
+                    (0.0, PANEL_H),
+                ],
+            );
+            self.last.vehicle_hud_created = true;
+        }
+
+        let _ = self.set_bool(player, &format!("{HUD_VEHICLE_ROOT_CLIP}._visible"), true);
+
+        let hp_fill_path = format!("{HUD_VEHICLE_ROOT_CLIP}.hp_fill");
+        let _ = self.invoke_raw(player, &format!("{hp_fill_path}.clear"), &[]);
+        let hp_w = (BAR_W * (f64::from(cur.hp_pct) / 100.0)).max(0.0);
+        if hp_w > 0.5 {
+            let hp_color = if cur.hp_critical { 0xE83838 } else { 0x48D058 };
+            let _ = self.draw_boss_card_polygon(
+                player,
+                &hp_fill_path,
+                hp_color,
+                95.0,
+                None,
+                &[
+                    (BAR_X, HP_BAR_Y),
+                    (BAR_X + hp_w, HP_BAR_Y),
+                    (BAR_X + hp_w, HP_BAR_Y + HP_BAR_H),
+                    (BAR_X, HP_BAR_Y + HP_BAR_H),
+                ],
+            );
+        }
+
+        let boost_fill_path = format!("{HUD_VEHICLE_ROOT_CLIP}.boost_fill");
+        let _ = self.invoke_raw(player, &format!("{boost_fill_path}.clear"), &[]);
+        let boost_w = (BAR_W * (f64::from(cur.boost_pct) / 100.0)).max(0.0);
+        if boost_w > 0.5 {
+            let boost_color = if cur.boost_active { 0xFFD100 } else { 0x33D6FF };
+            let _ = self.draw_boss_card_polygon(
+                player,
+                &boost_fill_path,
+                boost_color,
+                95.0,
+                None,
+                &[
+                    (BAR_X, BOOST_BAR_Y),
+                    (BAR_X + boost_w, BOOST_BAR_Y),
+                    (BAR_X + boost_w, BOOST_BAR_Y + BOOST_BAR_H),
+                    (BAR_X, BOOST_BAR_Y + BOOST_BAR_H),
+                ],
+            );
+        }
+
+        let _ = self.set_string(
+            player,
+            &format!("{HUD_VEHICLE_ROOT_CLIP}.header_tf.htmlText"),
+            &format_willow_compact_html(&cur.header_text, 14, "#D6F5F5", "left"),
+        );
+        let hp_hex = if cur.hp_critical { "#FF5555" } else { "#FFFFFF" };
+        let _ = self.set_string(
+            player,
+            &format!("{HUD_VEHICLE_ROOT_CLIP}.hp_tf.htmlText"),
+            &format_willow_compact_html(&cur.hp_text, 14, hp_hex, "right"),
+        );
+        let boost_hex = if cur.boost_active { "#FFD100" } else { "#6ED4FF" };
+        let _ = self.set_string(
+            player,
+            &format!("{HUD_VEHICLE_ROOT_CLIP}.boost_tf.htmlText"),
+            &format_willow_body_html(&cur.boost_text, 12, boost_hex, "left"),
+        );
+        let _ = self.set_string(
+            player,
+            &format!("{HUD_VEHICLE_ROOT_CLIP}.turret_tf.htmlText"),
+            &format_willow_body_html(&cur.turret_text, 12, "#FF8A38", "right"),
+        );
+        let _ = self.set_string(
+            player,
+            &format!("{HUD_VEHICLE_ROOT_CLIP}.prompt_tf.htmlText"),
+            &format_willow_body_html(&cur.prompt_text, 11, "#A4E8F3", "center"),
+        );
+
+        self.last.vehicle_hud_visible = Some(true);
+        self.last.vehicle_hud_key = Some(cur);
         Ok(())
     }
 
