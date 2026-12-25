@@ -127,6 +127,14 @@ pub enum Sm3VertexFactoryKind {
 /// Safe cap on dynamic point/spot lights evaluated per SM3-rendered batch (`UNVERIFIED`).
 pub const SM3_MAX_DYNAMIC_LIGHTS: usize = 32;
 
+/// Default CSM-to-static-shadow distance fade start (uu) aligned to OpenWillow's directional
+/// shadow frustum (`DIRECTIONAL_SHADOW_HALF_EXTENT_UU = 3600 uu`) inside BL2's cooked
+/// `WholeSceneDynamicShadowRadius = 5000 uu` (`UNVERIFIED` against live `Borderlands2.exe`).
+pub const DEFAULT_CSM_SHADOW_FADE_START_UU: f32 = 3_200.0;
+
+/// Default CSM-to-static-shadow distance fade transition width (uu; `UNVERIFIED`).
+pub const DEFAULT_CSM_SHADOW_FADE_RANGE_UU: f32 = 1_000.0;
+
 /// Summary statistics emitted when `Sm3RuntimeScene` binds a loaded map's materials.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Sm3BindStats {
@@ -1017,6 +1025,115 @@ pub struct StaticSm3ExtraLocations {
     pub occ_vis_loc: Option<u32>,
 }
 
+/// Returns `true` when `compiled` declares BOTH `bEnableDistanceShadowFading` (`Bool`) and
+/// `DistanceFadeParameters` (`Float4`) so UE3's whole-scene CSM distance fade can smoothly
+/// replace baked static `ShadowTexture` inside the dynamic shadow radius.
+pub fn ps_supports_distance_shadow_fading(compiled: &CompiledSm3Shader) -> bool {
+    let has_bool = compiled.param_map.iter().any(|p| {
+        p.reg_set == Sm3ParamRegSet::Bool
+            && p.name.eq_ignore_ascii_case("bEnableDistanceShadowFading")
+    });
+    let has_params = compiled.param_map.iter().any(|p| {
+        p.reg_set == Sm3ParamRegSet::Float4
+            && p.name.eq_ignore_ascii_case("DistanceFadeParameters")
+    });
+    has_bool && has_params
+}
+
+/// Adapts compiled BL2 SM3 `LightAttenuationTexture` samples from OpenWillow's linear
+/// `vec4(vis, vis, vis, vis)` resolve buffer into UE3's expected `sqrt`-encoded
+/// `LightAttenuationTexture` layout (`vec4(1, 1, 1, sqrt(vis))` when `bEnableDistanceShadowFading`
+/// + `DistanceFadeParameters` are present so `Square(la).rgb * lerp(Square(la).a, static_sdf, fade)`
+/// equals exact linear `lerp(vis, static_sdf, fade)` without squaring penumbras or double-shadowing
+/// CSM by stale static SDF inside the CSM radius; or `sqrt(vec4(vis))` when distance fade is absent
+/// so `Square(la)` equals exact linear `vis`; `UNVERIFIED` against live `Borderlands2.exe`).
+pub fn rewrite_light_attenuation_samples(wgsl: &str, compiled_ps: &CompiledSm3Shader) -> String {
+    let Some(la_param) = compiled_ps.param_map.iter().find(|p| {
+        p.reg_set == Sm3ParamRegSet::Sampler
+            && p.name.eq_ignore_ascii_case("LightAttenuationTexture")
+    }) else {
+        return wgsl.to_string();
+    };
+    let slot = la_param.base_index;
+    let prefixes = [
+        format!("textureSample(t_s{slot}, smp_s{slot},"),
+        format!("textureSampleLevel(t_s{slot}, smp_s{slot},"),
+        format!("textureSampleBias(t_s{slot}, smp_s{slot},"),
+        format!("textureSampleGrad(t_s{slot}, smp_s{slot},"),
+    ];
+    let bytes = wgsl.as_bytes();
+    let mut out = String::with_capacity(wgsl.len() + 256);
+    let mut cursor = 0usize;
+    let mut replaced = false;
+
+    while cursor < wgsl.len() {
+        let rest = &wgsl[cursor..];
+        let next_match = prefixes
+            .iter()
+            .filter_map(|pfx| rest.find(pfx.as_str()).map(|rel| (rel, pfx.len())))
+            .min_by_key(|&(rel, _)| rel);
+        let Some((rel, pfx_len)) = next_match else {
+            out.push_str(rest);
+            break;
+        };
+        let match_start = cursor + rel;
+        let open_paren = match rest[rel..rel + pfx_len].find('(') {
+            Some(p) => match_start + p,
+            None => {
+                out.push_str(&wgsl[cursor..match_start + pfx_len]);
+                cursor = match_start + pfx_len;
+                continue;
+            }
+        };
+        let mut depth = 0usize;
+        let mut i = open_paren;
+        let mut close_paren = None;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'(' => depth += 1,
+                b')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        close_paren = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        let Some(end_paren) = close_paren else {
+            out.push_str(&wgsl[cursor..]);
+            break;
+        };
+        out.push_str(&wgsl[cursor..match_start]);
+        out.push_str("_ow_decode_light_atten(");
+        out.push_str(&wgsl[match_start..=end_paren]);
+        out.push(')');
+        cursor = end_paren + 1;
+        replaced = true;
+    }
+
+    if !replaced {
+        return wgsl.to_string();
+    }
+    let helper = if ps_supports_distance_shadow_fading(compiled_ps) {
+        "fn _ow_decode_light_atten(raw: vec4<f32>) -> vec4<f32> {\n\
+         \x20   return vec4<f32>(1.0, 1.0, 1.0, sqrt(clamp(raw.w, 0.0, 1.0)));\n\
+         }\n"
+    } else {
+        "fn _ow_decode_light_atten(raw: vec4<f32>) -> vec4<f32> {\n\
+         \x20   return sqrt(clamp(raw, vec4<f32>(0.0), vec4<f32>(1.0)));\n\
+         }\n"
+    };
+    if let Some(frag_pos) = out.find("@fragment\n") {
+        out.insert_str(frag_pos, helper);
+        out
+    } else {
+        wgsl.to_string()
+    }
+}
+
 /// Wraps a compiled static-mesh SM3 fragment shader emitted by [`crate::sm3_wgsl::emit_wgsl`] so:
 /// 1. `BasePassTextureLm` reads per-instance `LightMapScale[0..1]` (`v.l2.xyz` / `v.l3.xyz`,
 ///    falling back to `sm3_c.c[..]` when an instance has `LightMode != Texture`), eliminating
@@ -1040,7 +1157,7 @@ pub fn wrap_static_sm3_ps_wgsl(
     // Stay strictly below WebGPU's guaranteed 16 inter-stage shader locations.
     const MAX_EXTRA_LOC: u32 = 14;
 
-    let mut wrapped = compiled_ps.wgsl.clone();
+    let mut wrapped = rewrite_light_attenuation_samples(&compiled_ps.wgsl, compiled_ps);
     let mut extra_fields = String::new();
     let mut changed = false;
 
@@ -1109,7 +1226,7 @@ pub fn wrap_static_sm3_ps_wgsl(
     }
 
     if !changed {
-        return (compiled_ps.wgsl.clone(), StaticSm3ExtraLocations::default());
+        return (wrapped, StaticSm3ExtraLocations::default());
     }
 
     if let Some(fs_in_pos) = wrapped.find("struct FsIn {\n") {
@@ -1126,7 +1243,10 @@ pub fn wrap_static_sm3_ps_wgsl(
         );
         (wrapped, extras)
     } else {
-        (compiled_ps.wgsl.clone(), StaticSm3ExtraLocations::default())
+        (
+            rewrite_light_attenuation_samples(&compiled_ps.wgsl, compiled_ps),
+            StaticSm3ExtraLocations::default(),
+        )
     }
 }
 
@@ -1699,6 +1819,8 @@ pub fn pack_sm3_constants(
         0.0
     };
 
+    let has_dist_fade = ps_supports_distance_shadow_fading(compiled);
+
     for param in &compiled.param_map {
         let base = usize::from(param.base_index);
         let count = usize::from(param.num_registers).max(1);
@@ -1825,9 +1947,18 @@ pub fn pack_sm3_constants(
                         .vectors
                         .iter()
                         .find(|(n, _)| n.eq_ignore_ascii_case("DistanceFadeParameters"))
-                        .map(|&(_, v)| v)
-                        .unwrap_or([0.0, 0.0, 0.0, 0.0]);
-                    set_c(&mut c_regs, base, cooked);
+                        .map(|&(_, v)| v);
+                    let fade = match cooked {
+                        Some(v) if v[0].is_finite() && v[1].is_finite() && v[1] > 0.0 => v,
+                        _ if frame.receive_dynamic_shadows => [
+                            DEFAULT_CSM_SHADOW_FADE_START_UU,
+                            1.0 / DEFAULT_CSM_SHADOW_FADE_RANGE_UU,
+                            0.0,
+                            0.0,
+                        ],
+                        _ => [0.0, 0.0, 0.0, 0.0],
+                    };
+                    set_c(&mut c_regs, base, fade);
                 } else if param.name.eq_ignore_ascii_case("RimShaderColor")
                     || param.name.eq_ignore_ascii_case("RimShader_Color")
                 {
@@ -1931,7 +2062,9 @@ pub fn pack_sm3_constants(
             }
             Sm3ParamRegSet::Bool => {
                 if base < b_regs.len() {
-                    b_regs[base] = if param.name.eq_ignore_ascii_case("bReceiveDynamicShadows")
+                    b_regs[base] = if (param.name.eq_ignore_ascii_case("bReceiveDynamicShadows")
+                        || (has_dist_fade
+                            && param.name.eq_ignore_ascii_case("bEnableDistanceShadowFading")))
                         && frame.receive_dynamic_shadows
                     {
                         1
@@ -3935,7 +4068,7 @@ pub fn wrap_terrain_layer_ps_wgsl(compiled_ps: &CompiledSm3Shader) -> Option<(St
         .filter_map(|i| i.wgsl_location)
         .max()
         .map_or(0, |m| m + 1);
-    let mut wrapped = compiled_ps.wgsl.clone();
+    let mut wrapped = rewrite_light_attenuation_samples(&compiled_ps.wgsl, compiled_ps);
     if let Some(fs_in_pos) = wrapped.find("struct FsIn {\n") {
         let insert_at = fs_in_pos + "struct FsIn {\n".len();
         wrapped.insert_str(
@@ -5392,9 +5525,10 @@ fn build_skinned_sm3_pipeline_safe(
         label: Some("sm3 skinned adapter vs"),
         source: wgpu::ShaderSource::Wgsl(vs_wgsl.into()),
     });
+    let fs_wgsl = rewrite_light_attenuation_samples(&compiled_ps.wgsl, compiled_ps);
     let fs_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("sm3 skinned compiled ps"),
-        source: wgpu::ShaderSource::Wgsl(compiled_ps.wgsl.as_str().into()),
+        source: wgpu::ShaderSource::Wgsl(fs_wgsl.into()),
     });
 
     let uniform_entries: Vec<wgpu::BindGroupLayoutEntry> = if uniform_bytes > 0 {
