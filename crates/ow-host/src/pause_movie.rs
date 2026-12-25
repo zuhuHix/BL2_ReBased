@@ -2827,6 +2827,20 @@ impl PauseMovieState {
         self.quit_confirm = PauseSaveQuitConfirm::closed();
     }
 
+    /// Resets transient pause, options sub-tab, and quit-confirm state on map transition while
+    /// preserving persistent user options, config path, network mode, and quit target
+    /// (**UNVERIFIED** host lifecycle helper so menus never reopen stuck on a sub-tab).
+    pub fn reset_for_map_transition(&mut self, map_label: impl Into<String>) {
+        self.pause.open = false;
+        self.pause.selected = 0;
+        self.pause.map_label = map_label.into();
+        self.pause.status_note = None;
+        self.page = PauseMoviePage::Root;
+        self.options_menu.category = OptionsCategory::Gameplay;
+        self.options_menu.selected = 0;
+        self.quit_confirm = PauseSaveQuitConfirm::closed();
+    }
+
     /// Opens the interactive Options submenu directly (ensuring `pause.open = true`).
     pub fn open_options(&mut self) {
         self.pause.open = true;

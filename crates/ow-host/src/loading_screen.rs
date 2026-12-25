@@ -2579,6 +2579,30 @@ impl LoadingProgress {
         }
     }
 
+    /// Resets progress, ready/cancelled flags, and map card metadata for a clean map transition
+    /// (e.g. `Glacial_P` -> `SouthernShelf_P` -> `Ice_P` -> `Sanctuary_P`).
+    /// **UNVERIFIED** host lifecycle helper.
+    pub fn reset_for_map(&self, map_name: &str) {
+        let card = MapLoadingCard::for_map(map_name);
+        let tips = card.tips.iter().map(|&s| s.to_string()).collect();
+        let tip_start_index = LoadingTipCarousel::deterministic_load_seed(&card.package_stem, 0);
+        self.permille.store(0, Ordering::Relaxed);
+        self.cancelled.store(false, Ordering::Relaxed);
+        self.ready.store(false, Ordering::Relaxed);
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.map_title = card.title;
+        guard.subtitle = card.region_subtitle;
+        guard.stage_text = "Loading...".to_string();
+        guard.fraction = 0.0;
+        guard.tips = tips;
+        guard.tip_start_index = tip_start_index;
+        guard.tip_rotate_sec = DEFAULT_LOADING_TIP_ROTATE_SEC;
+        guard.accent_rgba = card.accent_rgba;
+    }
+
     pub fn set_stage(&self, fraction: f32, stage_text: impl Into<String>) {
         let clamped = clamp_unit_fraction(fraction);
         let permille = fraction_to_permille(clamped);

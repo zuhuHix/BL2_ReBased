@@ -529,6 +529,10 @@ pub fn normalize_boss_slug(raw: &str) -> String {
             return "captain_flynt".to_string();
         }
         "sirhammerlock" | "hammerlock" | "hammerlockr" => return "sir_hammerlock".to_string(),
+        "claptrap" | "cl4ptp" | "cl4ptr4p" | "interplanetaryninjassassinclaptrap" => {
+            return "claptrap".to_string();
+        }
+        "maya" | "siren" => return "maya".to_string(),
         "badmaw" | "badmaw2" => return "bad_maw".to_string(),
         "midgemong" => return "midge_mong".to_string(),
         "docmercy" => return "doc_mercy".to_string(),
@@ -628,6 +632,8 @@ fn preferred_dynamic_packages_for_boss(boss_slug: &str) -> &'static [&'static st
     match boss_slug {
         "knuckle_dragger" => &["Glacial_Dynamic.upk"],
         "boom_bewm" | "captain_flynt" | "sir_hammerlock" => &["SouthernShelf_Dynamic.upk"],
+        "claptrap" => &["Glacial_Dynamic.upk", "SouthernShelf_Dynamic.upk"],
+        "maya" => &["Startup.upk", "Glacial_Dynamic.upk"],
         "bad_maw" | "midge_mong" => &["Ice_Dynamic.upk", "Glacial_Dynamic.upk"],
         "doc_mercy" => &["Frost_Dynamic.upk"],
         "warden" => &["DamTop_Dynamic.upk", "Dam_Dynamic.upk"],
