@@ -544,11 +544,15 @@ fn live_step_hold_e_direct_equip_preserves_favorite_mark_and_tap_has_zero_double
         None,
     );
 
-    // Step 1 frame idle so aim updates and verify dynamic prompt advertises Hold [E] Equip.
+    // Step 1 frame idle so aim updates and verify dynamic prompt preserves the item name
+    // while advertising Hold [E] Equip.
     let s_aim = world.step(&[], FRAME_60).expect("aim step");
-    assert_eq!(
-        s_aim.interact_prompt.as_deref(),
-        Some("[E] Pick Up | Hold [E] Equip")
+    let aim_prompt = s_aim.interact_prompt.as_deref().unwrap_or_default();
+    assert!(
+        aim_prompt.starts_with("[E] Pick up ")
+            && aim_prompt.contains("Direct-Equip Shotgun")
+            && aim_prompt.ends_with(" | Hold [E] Equip"),
+        "expected item-named Hold [E] Equip prompt, got {aim_prompt:?}"
     );
 
     // Press and HOLD [E] via live InputCollector -> PlayWorld::step across >= 0.30 s (20 ticks @ 60 Hz).

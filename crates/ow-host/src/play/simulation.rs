@@ -3875,9 +3875,20 @@ impl Simulation for PlayWorld {
                 let eye = [f64::from(view.eye[0]), f64::from(view.eye[1]), f64::from(view.eye[2])];
                 let loot_aim = world_loot_aim;
                 if let Some((LootAimTarget::Pickup(_), prompt)) = &loot_aim {
-                    self.aimed_ground_loot_prompt_and_progress()
+                    if let Some(hold_tail) = self
+                        .aimed_ground_loot_prompt_and_progress()
                         .0
-                        .or_else(|| Some(prompt.clone()))
+                        .as_deref()
+                        .and_then(|hint| hint.split_once(" | ").map(|(_, tail)| tail))
+                    {
+                        if !prompt.contains(hold_tail) {
+                            Some(format!("{prompt} | {hold_tail}"))
+                        } else {
+                            Some(prompt.clone())
+                        }
+                    } else {
+                        Some(prompt.clone())
+                    }
                 } else if let Some(prompt) = self
                     .sanctuary_mission
                     .as_ref()
