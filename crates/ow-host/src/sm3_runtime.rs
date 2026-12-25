@@ -1148,6 +1148,35 @@ pub fn generate_adapter_vs_wgsl_with_semantics(
     )
 }
 
+/// Returns `true` when a compiled SM3 pixel shader declares `CameraWorldPos` in its `CTAB` float4
+/// parameters, signaling that UE3's paired `TBasePassVertexShader` packs `TranslatedWorldPosition`
+/// (`world - camera_pos`) into `TEXCOORD4.xyz` (`clip.w` in `.w`) instead of clip-space `ScreenPosition`
+/// (`UNVERIFIED` against live `Borderlands2.exe`; structural match to cooked `TBasePassVertexShader`).
+#[inline]
+fn ps_uses_camera_world_pos(compiled_ps: &CompiledSm3Shader) -> bool {
+    compiled_ps.param_map.iter().any(|p| {
+        p.reg_set == Sm3ParamRegSet::Float4 && p.name.eq_ignore_ascii_case("CameraWorldPos")
+    })
+}
+
+/// Computes UE3's `TranslatedViewProjectionMatrix = view_proj * Translate(+camera_pos)` so that
+/// multiplying `vec4(world - camera_pos, 1.0)` reproduces exact clip coordinates `view_proj * vec4(world, 1.0)`
+/// while `TexCoord4/7.xyz + CameraWorldPos.xyz` reconstructs exact world-space coordinates (`UNVERIFIED`).
+#[inline]
+fn translated_view_proj(vp: Mat4, cam: [f32; 3]) -> Mat4 {
+    if !cam.iter().all(|v| v.is_finite()) {
+        return vp;
+    }
+    let mut out = vp;
+    for r in 0..4 {
+        out.cols[3][r] = vp.cols[0][r] * cam[0]
+            + vp.cols[1][r] * cam[1]
+            + vp.cols[2][r] * cam[2]
+            + vp.cols[3][r];
+    }
+    out
+}
+
 /// Like [`generate_adapter_vs_wgsl_with_semantics`], additionally emitting per-instance
 /// `LightMapScale[0..1]` and `ShadowMode::Occluded` sky/sun visibility varyings matching
 /// [`wrap_static_sm3_ps_wgsl`].
@@ -1158,6 +1187,7 @@ pub fn generate_adapter_vs_wgsl_with_extras(
     semantics: Sm3AdapterSemantics,
     extras: StaticSm3ExtraLocations,
 ) -> String {
+    let bp_tc4_translated_world = ps_uses_camera_world_pos(compiled_ps);
     let mut loc_semantics: BTreeMap<u32, (Sm3Semantic, u8)> = BTreeMap::new();
     for inp in &compiled_ps.inputs {
         if let Some(loc) = inp.wgsl_location {
@@ -1270,13 +1300,16 @@ pub fn generate_adapter_vs_wgsl_with_extras(
          \x20   let sun_len = length(globals.sun_dir.xyz);\n\
          \x20   let sun_u = select(vec3<f32>(0.0, 0.0, 1.0), globals.sun_dir.xyz / max(sun_len, 1e-6), sun_len > 1e-6);\n\
          \x20   let ts_sun = vec3<f32>(dot(wt, sun_u), dot(wb, sun_u), dot(wn, sun_u));\n\
+         \x20   let inst_exp = select(1.0, globals.params.x, globals.params.x > 0.0);\n\
          \x20   let raw_s0 = unpack4x8unorm(v.samples.x).zyx;\n\
          \x20   let raw_s1 = unpack4x8unorm(v.samples.y).zyx;\n\
          \x20   let lin_s0 = select(vec3<f32>(0.0), pow(max(raw_s0, vec3<f32>(1e-6)), vec3<f32>(2.2)), raw_s0 > vec3<f32>(0.0));\n\
          \x20   let lin_s1 = select(vec3<f32>(0.0), pow(max(raw_s1, vec3<f32>(1e-6)), vec3<f32>(2.2)), raw_s1 > vec3<f32>(0.0));\n\
-         \x20   let vlm0 = lin_s0 * v.l2.xyz;\n\
-         \x20   let vlm1 = lin_s1 * v.l3.xyz;\n\
-         \x20   let vlm_dom_luma = dot(vlm1, vec3<f32>(0.30, 0.59, 0.11));\n\
+         \x20   let vlm0 = lin_s0 * v.l2.xyz * inst_exp;\n\
+         \x20   let vlm1 = lin_s1 * v.l3.xyz * inst_exp;\n\
+         \x20   let vlm0_luma = dot(vlm0, vec3<f32>(0.30, 0.59, 0.11));\n\
+         \x20   let vlm1_luma = dot(vlm1, vec3<f32>(0.30, 0.59, 0.11));\n\
+         \x20   let vlm_dom_alpha = clamp(vlm1_luma / max(vlm0_luma + vlm1_luma, 1e-6), 0.0, 1.0);\n\
          \x20   let vlm_sum = vlm0 + vlm1;\n\
          \x20   let raw_vc = unpack4x8unorm(v.samples.z).zyxw;\n\
          \x20   let has_vc = (v.samples.w & 1u) != 0u;\n\
@@ -1308,7 +1341,7 @@ pub fn generate_adapter_vs_wgsl_with_extras(
                     "vec4<f32>(lm_uv.x, lm_uv.y, sh_uv.x, sh_uv.y)"
                 }
                 (Sm3Semantic::TexCoord, 2, Sm3AdapterMode::BasePassVertexLm) => {
-                    "vec4<f32>(vlm_sum.x, vlm_sum.y, vlm_sum.z, vlm_dom_luma)"
+                    "vec4<f32>(vlm_sum.x, vlm_sum.y, vlm_sum.z, vlm_dom_alpha)"
                 }
                 (Sm3Semantic::TexCoord, 2, Sm3AdapterMode::AdditiveSunLight) => {
                     "vec4<f32>(lm_uv.x, lm_uv.y, sh_uv.x, sh_uv.y)"
@@ -1317,6 +1350,9 @@ pub fn generate_adapter_vs_wgsl_with_extras(
                 (Sm3Semantic::TexCoord, 3, _) => "vec4<f32>(ts_cam.x, ts_cam.y, ts_cam.z, 1.0)",
                 (Sm3Semantic::TexCoord, 4, Sm3AdapterMode::AdditiveSunLight) => {
                     "vec4<f32>(ts_sun.x, ts_sun.y, ts_sun.z, 1.0)"
+                }
+                (Sm3Semantic::TexCoord, 4, _) if bp_tc4_translated_world => {
+                    "vec4<f32>(world.x - globals.camera_pos.x, world.y - globals.camera_pos.y, world.z - globals.camera_pos.z, clip.w)"
                 }
                 (Sm3Semantic::TexCoord, 4, _) => "clip",
                 (Sm3Semantic::TexCoord, 5, Sm3AdapterMode::AdditiveSunLight) => {
@@ -1328,7 +1364,7 @@ pub fn generate_adapter_vs_wgsl_with_extras(
                 }
                 (Sm3Semantic::TexCoord, 6, _) => "vec4<f32>(ts_sun.x, ts_sun.y, ts_sun.z, 0.0)",
                 (Sm3Semantic::TexCoord, 7, Sm3AdapterMode::AdditiveSunLight) => {
-                    "vec4<f32>(world.x, world.y, world.z, clip.w)"
+                    "vec4<f32>(world.x - globals.camera_pos.x, world.y - globals.camera_pos.y, world.z - globals.camera_pos.z, clip.w)"
                 }
                 (Sm3Semantic::TexCoord, 7, _) => "vec4<f32>(0.0, 0.0, 0.0, 1.0)",
                 _ => "vec4<f32>(0.0, 0.0, 0.0, 1.0)",
@@ -1337,10 +1373,7 @@ pub fn generate_adapter_vs_wgsl_with_extras(
         let _ = writeln!(out, "    out.o{loc} = {expr};");
     }
     if extras.lm_scale_0_loc.is_some() || extras.lm_scale_1_loc.is_some() {
-        out.push_str(
-            "    let inst_exp = select(1.0, globals.params.x, globals.params.x > 0.0);\n\
-             \x20   let has_tex_lm_flag = select(0.0, 1.0, v.l2.w > 1.5);\n",
-        );
+        out.push_str("    let has_tex_lm_flag = select(0.0, 1.0, v.l2.w > 1.5);\n");
         if extras.lm_scale_0_loc.is_some() {
             out.push_str("    out.o_lms0 = vec4<f32>(v.l2.xyz * inst_exp, has_tex_lm_flag);\n");
         }
@@ -1842,8 +1875,9 @@ pub fn pack_sm3_constants(
                         ],
                     );
                 } else if param.name.eq_ignore_ascii_case("ViewProjectionMatrix") {
+                    let tvp = translated_view_proj(frame.view_proj, frame.camera_pos);
                     for col in 0..count.min(4) {
-                        set_c(&mut c_regs, base + col, frame.view_proj.cols[col]);
+                        set_c(&mut c_regs, base + col, tvp.cols[col]);
                     }
                 } else if param.name.eq_ignore_ascii_case("InvViewProjectionMatrix") {
                     for col in 0..count.min(4) {
@@ -3922,6 +3956,7 @@ pub fn generate_terrain_adapter_vs_wgsl_with_semantics(
     weight_location: Option<u32>,
     semantics: Sm3AdapterSemantics,
 ) -> String {
+    let bp_tc4_translated_world = ps_uses_camera_world_pos(compiled_ps);
     let mut loc_semantics: BTreeMap<u32, (Sm3Semantic, u8)> = BTreeMap::new();
     for inp in &compiled_ps.inputs {
         if let Some(loc) = inp.wgsl_location {
@@ -4030,13 +4065,18 @@ pub fn generate_terrain_adapter_vs_wgsl_with_semantics(
             (Sm3Semantic::TexCoord, 4, Sm3AdapterMode::AdditiveSunLight) => {
                 "vec4<f32>(ts_sun.x, ts_sun.y, ts_sun.z, 1.0)"
             }
+            (Sm3Semantic::TexCoord, 4, _) if bp_tc4_translated_world => {
+                "vec4<f32>(world.x - t_globals.camera_pos_layer.x, world.y - t_globals.camera_pos_layer.y, world.z - t_globals.camera_pos_layer.z, clip.w)"
+            }
             (Sm3Semantic::TexCoord, 4, _) => "clip",
             (Sm3Semantic::TexCoord, 5, _) => "vec4<f32>(ts_up.x, ts_up.y, ts_up.z, 1.0)",
             (Sm3Semantic::TexCoord, 6, Sm3AdapterMode::AdditiveSunLight) => {
                 "vec4<f32>(ts_cam.x, ts_cam.y, ts_cam.z, 0.0)"
             }
             (Sm3Semantic::TexCoord, 6, _) => "vec4<f32>(ts_sun.x, ts_sun.y, ts_sun.z, 0.0)",
-            (Sm3Semantic::TexCoord, 7, _) => "vec4<f32>(world.x, world.y, world.z, clip.w)",
+            (Sm3Semantic::TexCoord, 7, _) => {
+                "vec4<f32>(world.x - t_globals.camera_pos_layer.x, world.y - t_globals.camera_pos_layer.y, world.z - t_globals.camera_pos_layer.z, clip.w)"
+            }
             _ => "vec4<f32>(0.0, 0.0, 0.0, 1.0)",
         };
         let _ = writeln!(out, "    out.o{loc} = {expr};");
@@ -5087,6 +5127,7 @@ pub fn generate_skinned_adapter_vs_wgsl(
     compiled_ps: &CompiledSm3Shader,
     mode: Sm3AdapterMode,
 ) -> String {
+    let bp_tc4_translated_world = ps_uses_camera_world_pos(compiled_ps);
     let mut loc_semantics: BTreeMap<u32, (Sm3Semantic, u8)> = BTreeMap::new();
     let mut has_color0 = false;
     let mut has_color1 = false;
@@ -5189,13 +5230,18 @@ pub fn generate_skinned_adapter_vs_wgsl(
             (Sm3Semantic::TexCoord, 4, Sm3AdapterMode::AdditiveSunLight) => {
                 "vec4<f32>(ts_sun.x, ts_sun.y, ts_sun.z, 1.0)"
             }
+            (Sm3Semantic::TexCoord, 4, _) if bp_tc4_translated_world => {
+                "vec4<f32>(world.x - globals.camera_pos.x, world.y - globals.camera_pos.y, world.z - globals.camera_pos.z, clip.w)"
+            }
             (Sm3Semantic::TexCoord, 4, _) => "clip",
             (Sm3Semantic::TexCoord, 5, _) => "vec4<f32>(ts_up.x, ts_up.y, ts_up.z, 1.0)",
             (Sm3Semantic::TexCoord, 6, Sm3AdapterMode::AdditiveSunLight) => {
                 "vec4<f32>(ts_cam.x, ts_cam.y, ts_cam.z, 0.0)"
             }
             (Sm3Semantic::TexCoord, 6, _) => "vec4<f32>(ts_sun.x, ts_sun.y, ts_sun.z, 0.0)",
-            (Sm3Semantic::TexCoord, 7, _) => "vec4<f32>(world.x, world.y, world.z, clip.w)",
+            (Sm3Semantic::TexCoord, 7, _) => {
+                "vec4<f32>(world.x - globals.camera_pos.x, world.y - globals.camera_pos.y, world.z - globals.camera_pos.z, clip.w)"
+            }
             _ => "vec4<f32>(0.0, 0.0, 0.0, 1.0)",
         };
         let _ = writeln!(out, "    out.o{loc} = {expr};");
@@ -6781,7 +6827,9 @@ mod tests {
         let adapter_vs = generate_adapter_vs_wgsl(&sun_ps, Sm3AdapterMode::AdditiveSunLight, false);
         assert!(adapter_vs.contains("out.o0 = vec4<f32>(ts_sun.x, ts_sun.y, ts_sun.z, 1.0);"));
         assert!(adapter_vs.contains("out.o1 = vec4<f32>(ts_cam.x, ts_cam.y, ts_cam.z, 0.0);"));
-        assert!(adapter_vs.contains("out.o2 = vec4<f32>(world.x, world.y, world.z, clip.w);"));
+        assert!(adapter_vs.contains(
+            "out.o2 = vec4<f32>(world.x - globals.camera_pos.x, world.y - globals.camera_pos.y, world.z - globals.camera_pos.z, clip.w);"
+        ));
 
         let (_, _, has_b, total_bytes) = sm3_constants_layout(&sun_ps).unwrap();
         assert!(has_b);
@@ -8092,5 +8140,168 @@ fn fs_main(inp: FsIn) -> FsOut {\n\
             block_on(scope.pop()).is_none(),
             "wrapped static SM3 VS/PS shaders must pass wgpu Naga validation"
         );
+    }
+
+    #[test]
+    fn translated_world_pos_and_vertex_lm_alpha_dom_contract() {
+        // 1. BasePass declaring `CameraWorldPos` packs `TranslatedWorldPosition` (`world - cam`)
+        //    into `TexCoord4.xyz` and `clip.w` into `.w` across static, terrain, and skinned VS.
+        let mut bp_world_pos = compile_sm3_to_wgsl(&build_synthetic_ps_bytecode()).unwrap();
+        bp_world_pos.inputs = vec![
+            crate::sm3_wgsl::Sm3InputSemantic {
+                semantic: Sm3Semantic::TexCoord,
+                usage_index: 4,
+                reg: 0,
+                write_mask: 0xF,
+                wgsl_location: Some(0),
+            },
+            crate::sm3_wgsl::Sm3InputSemantic {
+                semantic: Sm3Semantic::TexCoord,
+                usage_index: 2,
+                reg: 1,
+                write_mask: 0xF,
+                wgsl_location: Some(1),
+            },
+        ];
+        bp_world_pos.param_map = vec![Sm3ParamBinding {
+            name: "CameraWorldPos".into(),
+            reg_set: Sm3ParamRegSet::Float4,
+            base_index: 10,
+            num_registers: 1,
+        }];
+
+        let static_vs = generate_adapter_vs_wgsl(
+            &bp_world_pos,
+            Sm3AdapterMode::BasePassVertexLm,
+            false,
+        );
+        assert!(static_vs.contains(
+            "out.o0 = vec4<f32>(world.x - globals.camera_pos.x, world.y - globals.camera_pos.y, world.z - globals.camera_pos.z, clip.w);"
+        ));
+        assert!(static_vs.contains(
+            "let vlm_dom_alpha = clamp(vlm1_luma / max(vlm0_luma + vlm1_luma, 1e-6), 0.0, 1.0);"
+        ));
+        assert!(static_vs.contains("out.o1 = vec4<f32>(vlm_sum.x, vlm_sum.y, vlm_sum.z, vlm_dom_alpha);"));
+
+        let terrain_vs = generate_terrain_adapter_vs_wgsl(
+            &bp_world_pos,
+            Sm3AdapterMode::BasePassTextureLm,
+            None,
+        );
+        assert!(terrain_vs.contains(
+            "out.o0 = vec4<f32>(world.x - t_globals.camera_pos_layer.x, world.y - t_globals.camera_pos_layer.y, world.z - t_globals.camera_pos_layer.z, clip.w);"
+        ));
+
+        let skinned_vs =
+            generate_skinned_adapter_vs_wgsl(&bp_world_pos, Sm3AdapterMode::BasePassNoLm);
+        assert!(skinned_vs.contains(
+            "out.o0 = vec4<f32>(world.x - globals.camera_pos.x, world.y - globals.camera_pos.y, world.z - globals.camera_pos.z, clip.w);"
+        ));
+
+        // 2. Without `CameraWorldPos`, BasePass `TexCoord4` stays clip-space `ScreenPosition`.
+        bp_world_pos.param_map.clear();
+        let static_clip_vs = generate_adapter_vs_wgsl(
+            &bp_world_pos,
+            Sm3AdapterMode::BasePassTextureLm,
+            false,
+        );
+        assert!(static_clip_vs.contains("out.o0 = clip;"));
+
+        // 3. `ViewProjectionMatrix` in `pack_sm3_constants` encodes `TranslatedViewProjectionMatrix`
+        //    so `tvp * vec4(world - cam, 1.0) == vp * vec4(world, 1.0)`.
+        let vp = Mat4 {
+            cols: [
+                [1.5, 0.25, 0.0, 0.0],
+                [-0.5, 2.0, 0.1, 0.0],
+                [0.0, -0.3, 1.0, 1.0],
+                [10.0, -20.0, 5.0, 12.0],
+            ],
+        };
+        let cam = [100.0f32, -40.0, 25.0];
+        let world = [142.0f32, 18.0, 77.0];
+        let mut sun_ps = compile_sm3_to_wgsl(&build_synthetic_ps_bytecode()).unwrap();
+        sun_ps.const_buffer_len = 4;
+        sun_ps.const_slots_used = vec![0, 1, 2, 3];
+        sun_ps.param_map = vec![Sm3ParamBinding {
+            name: "ViewProjectionMatrix".into(),
+            reg_set: Sm3ParamRegSet::Float4,
+            base_index: 0,
+            num_registers: 4,
+        }];
+        let mut frame = Sm3FrameUniforms {
+            view_proj: vp,
+            inv_view_proj: Mat4::IDENTITY,
+            viewport_size: [1280, 720],
+            near_plane: crate::camera::NEAR,
+            camera_pos: cam,
+            sun_dir: [0.0, 0.0, 1.0],
+            sun_color: [1.0; 3],
+            sky_upper: [0.2; 3],
+            sky_lower: [0.1; 3],
+            raw_sky_upper: [0.2; 3],
+            raw_sky_lower: [0.1; 3],
+            lightmap_tint: [1.0; 3],
+            tod_specular_tint: [1.0; 3],
+            sdf_shadow_params: [-0.45, 10.0, 2.0],
+            rim_color: [0.0; 3],
+            exposure: 1.0,
+            time_sec: 0.0,
+            receive_dynamic_shadows: false,
+            sky_time_of_day_override: None,
+            sky_brightness_override: None,
+            cloud_brightness_override: None,
+            cloud_cap_opacity_override: None,
+            sun_spot_brightness_override: None,
+            enable_aurora_override: None,
+            sky_horizon_color_multiplier_override: None,
+        };
+        let mut buf = vec![0u8; 4 * 16];
+        pack_sm3_constants(
+            &sun_ps,
+            &Sm3UniformExpressionSet::default(),
+            &Sm3MaterialData::default(),
+            &frame,
+            &Sm3BatchUniforms::default(),
+            &mut buf,
+        );
+        let mut tvp = Mat4::IDENTITY;
+        for c in 0..4 {
+            for r in 0..4 {
+                let off = (c * 4 + r) * 4;
+                tvp.cols[c][r] = f32::from_le_bytes([
+                    buf[off],
+                    buf[off + 1],
+                    buf[off + 2],
+                    buf[off + 3],
+                ]);
+            }
+        }
+        let mul_v4 = |m: Mat4, p: [f32; 4]| -> [f32; 4] {
+            let mut out = [0.0f32; 4];
+            for r in 0..4 {
+                out[r] = m.cols[0][r] * p[0]
+                    + m.cols[1][r] * p[1]
+                    + m.cols[2][r] * p[2]
+                    + m.cols[3][r] * p[3];
+            }
+            out
+        };
+        let expected = mul_v4(vp, [world[0], world[1], world[2], 1.0]);
+        let translated = mul_v4(
+            tvp,
+            [world[0] - cam[0], world[1] - cam[1], world[2] - cam[2], 1.0],
+        );
+        for k in 0..4 {
+            assert!(
+                (expected[k] - translated[k]).abs() < 1e-3,
+                "TranslatedViewProjectionMatrix lane {k}: expected {}, got {}",
+                expected[k],
+                translated[k]
+            );
+        }
+        // Non-finite camera_pos falls back safely to untranslated `view_proj`.
+        frame.camera_pos = [f32::NAN, 0.0, 0.0];
+        let fallback_tvp = translated_view_proj(vp, frame.camera_pos);
+        assert_eq!(fallback_tvp.cols, vp.cols);
     }
 }

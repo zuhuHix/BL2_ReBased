@@ -4680,8 +4680,7 @@ impl Lighting {
         // (`B / B_lm`), preventing 3x electric-cyan `DominantBouncemap` oversaturation on high-sun
         // maps like `Glacial_P` (`B = 3.0`) while staying exact at `B <= 1.0` (`UNVERIFIED` live).
         let (raw_d_tod, s_tod) = lights.dominant_lightmap_tod();
-        let d_tod_inv_b = if sun.brightness.is_finite() && sun.brightness > 1.0 { 1.0 / sun.brightness } else { 1.0 };
-        let d_tod = raw_d_tod.map(|c| c * d_tod_inv_b);
+        let d_tod = normalize_dominant_lightmap_tod(raw_d_tod, sun.brightness);
         fog.lightmap_tint = Some(d_tod);
         fog.tod_specular_tint = Some(s_tod);
         fog.sdf_shadow_params = lights.sun_tod.sdf_shadow_params();
@@ -4781,8 +4780,7 @@ impl Lighting {
         };
         let mut fog = FogParams::from_scene_with_daynight(lights, exposure, Some(sample), sampled_sky);
         let (raw_d_tod, s_tod) = lights.sun_tod.dominant_lightmap_tod(sun_brightness);
-        let d_tod_inv_b = if sun_brightness.is_finite() && sun_brightness > 1.0 { 1.0 / sun_brightness } else { 1.0 };
-        let d_tod = raw_d_tod.map(|c| c * d_tod_inv_b);
+        let d_tod = normalize_dominant_lightmap_tod(raw_d_tod, sun_brightness);
         fog.lightmap_tint = Some(d_tod);
         fog.tod_specular_tint = Some(s_tod);
         fog.sdf_shadow_params = lights.sun_tod.sdf_shadow_params();
@@ -8063,6 +8061,33 @@ struct DynamicInstanceSlot {
     instance_index: usize,
 }
 
+/// Scales `daynight::compute_dominant_lightmap_tod`'s `B^2 / B_lm` output back to linear `B / B_lm`
+/// when `sun_brightness > 1.0` so high-sun maps like `Glacial_P` (`B = 3.0`) avoid 3x dominant
+/// bounce oversaturation while staying exact for `B <= 1.0` (`UNVERIFIED` live).
+fn normalize_dominant_lightmap_tod(raw_d_tod: [f32; 3], sun_brightness: f32) -> [f32; 3] {
+    let inv_b = if sun_brightness.is_finite() && sun_brightness > 1.0 { 1.0 / sun_brightness } else { 1.0 };
+    raw_d_tod.map(|c| c * inv_b)
+}
+
+/// Evaluates `f` with an ASCII-lowercased view of `key`, using zero heap allocations for keys up
+/// to 256 bytes (the hot path for dynamic actor visibility lookups).
+fn with_ascii_lowercase_key<R>(key: &str, f: impl FnOnce(&str) -> R) -> R {
+    if !key.bytes().any(|b| b.is_ascii_uppercase()) {
+        return f(key);
+    }
+    let mut stack = [0u8; 256];
+    if key.len() <= stack.len() {
+        for (dst, &src) in stack.iter_mut().zip(key.as_bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        if let Ok(lower) = std::str::from_utf8(&stack[..key.len()]) {
+            return f(lower);
+        }
+    }
+    let owned = key.to_ascii_lowercase();
+    f(&owned)
+}
+
 /// Returns `true` when the upper 3x3 linear basis of `m` is degenerate zero-scaled (as written
 /// by `DrawPlan` for actor-level `bHidden = true` dynamic `InterpActor` slots).
 fn is_zero_scaled_world(m: &Mat4) -> bool {
@@ -10736,7 +10761,8 @@ impl SceneRenderer {
     }
 
     fn bind_actor_visibility_alias(&mut self, alias: String, key: ExportKey) {
-        let keys = self.actor_visibility_keys.entry(alias).or_default();
+        let normalized = alias.to_ascii_lowercase();
+        let keys = self.actor_visibility_keys.entry(normalized).or_default();
         if !keys.contains(&key) {
             keys.push(key);
         }
@@ -10837,9 +10863,18 @@ impl SceneRenderer {
     /// for actor-level `bHidden = true` placements and sets `initially_hidden = p.is_hidden()`.
     /// Returns the number of dynamic placements registered.
     pub fn register_dynamic_actors_from_scene(&mut self, scene: &crate::scene::Scene) -> usize {
-        let mut short_name_counts: DetMap<String, usize> = DetMap::new();
-        let mut entries: Vec<(ExportKey, String, Option<String>, Option<String>, Option<[[f32; 4]; 4]>, bool)> =
-            Vec::new();
+        // Track distinct lowercased `actor_path`s per lowercased `short_name`:
+        // `Some(first_actor_path_lower)` = unique actor (even with multiple components),
+        // `None` = ambiguous across >= 2 distinct actors (do not bind short-name alias).
+        let mut short_name_owner: DetMap<String, Option<String>> = DetMap::new();
+        let mut entries: Vec<(
+            ExportKey,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<[[f32; 4]; 4]>,
+            bool,
+        )> = Vec::new();
         for (key, p) in scene.placements.iter() {
             if !self.dynamic_instances.contains_key(key) {
                 continue;
@@ -10850,8 +10885,20 @@ impl SceneRenderer {
                 .as_deref()
                 .and_then(|ap| ap.rsplit('.').next())
                 .map(str::to_string);
-            if let Some(ref sn) = short_name {
-                *short_name_counts.entry(sn.clone()).or_insert(0) += 1;
+            if let (Some(ap), Some(sn)) = (actor_path.as_deref(), short_name.as_deref()) {
+                let sn_lower = sn.to_ascii_lowercase();
+                let ap_lower = ap.to_ascii_lowercase();
+                match short_name_owner.get_mut(&sn_lower) {
+                    None => {
+                        short_name_owner.insert(sn_lower, Some(ap_lower));
+                    }
+                    Some(slot @ Some(_)) => {
+                        if slot.as_deref() != Some(ap_lower.as_str()) {
+                            *slot = None;
+                        }
+                    }
+                    Some(None) => {}
+                }
             }
             let world_cols = crate::draw::world_affine(&p.pose)
                 .map(|aff| crate::draw::Instance::new(&aff).world.cols);
@@ -10870,7 +10917,9 @@ impl SceneRenderer {
                     self.bind_actor_visibility_alias(ap, key);
                 }
                 if let Some(sn) = short_name
-                    && short_name_counts.get(&sn).copied() == Some(1)
+                    && short_name_owner
+                        .get(&sn.to_ascii_lowercase())
+                        .is_some_and(Option::is_some)
                 {
                     self.bind_actor_visibility_alias(sn, key);
                 }
@@ -10880,56 +10929,86 @@ impl SceneRenderer {
         registered
     }
 
-    /// Toggles visibility of a registered dynamic actor (`actor_path`) in O(1) with zero per-frame
-    /// heap allocations. Changes are flushed cleanly to the GPU instance buffer at the start of the
-    /// next `encode*` pass with zero bind-group rebuilds.
+    /// Toggles visibility of a registered dynamic actor (`actor_path`, ASCII case-insensitive) in
+    /// O(1) with zero per-frame heap allocations for paths up to 256 bytes. Changes are flushed
+    /// cleanly to the GPU instance buffer at the start of the next `encode*` pass with zero
+    /// bind-group rebuilds.
     ///
     /// Returns `true` if `actor_path` resolved to at least one dynamic placement, or `false` if
     /// unknown (safe no-op).
     pub fn set_actor_visibility(&mut self, actor_path: &str, visible: bool) -> bool {
-        let Some(keys) = self.actor_visibility_keys.get(actor_path) else {
-            return false;
-        };
-        let n = keys.len();
-        if n == 0 {
-            return false;
-        }
-        // Fast O(1) zero-allocation path for single-key actors (the common case).
-        if n == 1 {
-            let key = keys[0];
-            return self.apply_slot_visibility_state(key, visible);
-        }
-        let mut matched = false;
-        for i in 0..n {
-            let key = self.actor_visibility_keys[actor_path][i];
-            matched |= self.apply_slot_visibility_state(key, visible);
-        }
-        matched
+        with_ascii_lowercase_key(actor_path, |lower| {
+            let Some(keys) = self.actor_visibility_keys.get(lower) else {
+                return false;
+            };
+            let n = keys.len();
+            if n == 0 {
+                return false;
+            }
+            // Fast O(1) zero-allocation path for single-key actors (the common case).
+            if n == 1 {
+                let key = keys[0];
+                return self.apply_slot_visibility_state(key, visible);
+            }
+            let mut matched = false;
+            for i in 0..n {
+                let Some(key) = self
+                    .actor_visibility_keys
+                    .get(lower)
+                    .and_then(|ks| ks.get(i))
+                    .copied()
+                else {
+                    break;
+                };
+                matched |= self.apply_slot_visibility_state(key, visible);
+            }
+            matched
+        })
     }
 
-    /// Returns the current visibility state for a registered dynamic `actor_path`, or `None` if
-    /// unregistered.
+    /// Returns the aggregated current visibility state across all dynamic components registered
+    /// under `actor_path` (ASCII case-insensitive): `Some(true)` if any component slot is visible,
+    /// `Some(false)` if registered with slots and all are hidden, or `None` if unregistered.
     pub fn is_actor_visible(&self, actor_path: &str) -> Option<bool> {
-        let key = self.actor_visibility_keys.get(actor_path)?.first().copied()?;
-        self.dynamic_instances
-            .get(&key)?
-            .first()
-            .map(|s| s.visible)
+        with_ascii_lowercase_key(actor_path, |lower| {
+            let keys = self.actor_visibility_keys.get(lower)?;
+            let mut found_slot = false;
+            for key in keys {
+                if let Some(slots) = self.dynamic_instances.get(key) {
+                    for slot in slots {
+                        found_slot = true;
+                        if slot.visible {
+                            return Some(true);
+                        }
+                    }
+                }
+            }
+            found_slot.then_some(false)
+        })
     }
 
-    /// Returns whether a registered dynamic `actor_path` was initially hidden (`bHidden = true`),
-    /// or `None` if unregistered.
+    /// Returns whether all dynamic components registered under `actor_path` (ASCII
+    /// case-insensitive) were initially hidden (`bHidden = true`), or `None` if unregistered.
     pub fn is_actor_initially_hidden(&self, actor_path: &str) -> Option<bool> {
-        let key = self.actor_visibility_keys.get(actor_path)?.first().copied()?;
-        self.dynamic_instances
-            .get(&key)?
-            .first()
-            .map(|s| s.initially_hidden)
+        with_ascii_lowercase_key(actor_path, |lower| {
+            let keys = self.actor_visibility_keys.get(lower)?;
+            let mut found_slot = false;
+            for key in keys {
+                if let Some(slots) = self.dynamic_instances.get(key) {
+                    for slot in slots {
+                        found_slot = true;
+                        if !slot.initially_hidden {
+                            return Some(false);
+                        }
+                    }
+                }
+            }
+            found_slot.then_some(true)
+        })
     }
 
     /// Resets every registered dynamic placement back to its `initially_hidden` visibility state.
     pub fn reset_actor_visibility(&mut self) {
-        let mut dirty_any = false;
         for (&key, slots) in self.dynamic_instances.iter_mut() {
             let mut key_changed = false;
             for slot in slots.iter_mut() {
@@ -10942,10 +11021,8 @@ impl SceneRenderer {
             }
             if key_changed && !self.dirty_visibility_keys.contains(&key) {
                 self.dirty_visibility_keys.push(key);
-                dirty_any = true;
             }
         }
-        let _ = dirty_any;
     }
 
     /// Flushes any staged [`Self::set_actor_visibility`] changes to the GPU instance buffer with
@@ -13409,6 +13486,7 @@ pub struct SceneDrawer {
     post_process_lut: Option<TextureAsset>,
     dynamic_lights: Vec<DynamicLight>,
     terrain_meshes: Vec<TerrainMesh>,
+    terrain_sm3_data: Option<Vec<Vec<Option<crate::draw::Sm3MaterialData>>>>,
     bsp_batches: Vec<BspSurfaceBatch>,
     bsp_materials: DetMap<String, BspMaterialPaths>,
     textures: TextureSource,
@@ -13444,6 +13522,7 @@ impl SceneDrawer {
             post_process_lut: None,
             dynamic_lights: Vec::new(),
             terrain_meshes: Vec::new(),
+            terrain_sm3_data: None,
             bsp_batches: Vec::new(),
             bsp_materials: DetMap::new(),
             textures,
@@ -13494,6 +13573,16 @@ impl SceneDrawer {
     /// Uploads decoded terrain meshes into a [`TerrainRenderer`] drawn in the main scene pass (lane V4).
     pub fn with_terrain(mut self, meshes: Vec<TerrainMesh>) -> SceneDrawer {
         self.terrain_meshes = meshes;
+        self
+    }
+
+    /// Supplies per-`(mesh, layer)` cooked [`crate::draw::Sm3MaterialData`] so [`SceneDrawer`] binds
+    /// multi-texture `FTerrainVertexFactory` SM3 shaders with real cooked secondary textures (`UNVERIFIED`).
+    pub fn with_terrain_sm3_data(
+        mut self,
+        data: Vec<Vec<Option<crate::draw::Sm3MaterialData>>>,
+    ) -> SceneDrawer {
+        self.terrain_sm3_data = Some(data);
         self
     }
 
@@ -13571,6 +13660,7 @@ impl Drawer for SceneDrawer {
         }
         let scene_fmt = renderer.scene_color_format();
         let terrain_meshes = std::mem::take(&mut self.terrain_meshes);
+        let terrain_sm3_data = self.terrain_sm3_data.take();
         let (uploaded_terrain_meshes, uploaded_terrain_tris) = if !terrain_meshes.is_empty() {
             let terrain = TerrainRenderer::from_meshes(
                 device,
@@ -13582,6 +13672,70 @@ impl Drawer for SceneDrawer {
             .map_err(|e| format!("uploading terrain: {e}"))?;
             let stats = terrain.stats();
             renderer.set_terrain(Some(terrain));
+            let textures = &mut self.textures;
+            let mut sm3_tex_cache: DetMap<(String, bool), Option<wgpu::TextureView>> = DetMap::new();
+            let _ = renderer.bind_terrain_sm3(
+                device,
+                queue,
+                terrain_sm3_data.as_deref(),
+                |path, srgb| {
+                    let key = (path.to_string(), srgb);
+                    if let Some(cached) = sm3_tex_cache.get(&key) {
+                        return cached.clone();
+                    }
+                    let view = (textures)(path).ok().and_then(|asset| {
+                        let mip = asset.mips.first()?;
+                        if mip.width == 0
+                            || mip.height == 0
+                            || mip.rgba.len() < (mip.width as usize).saturating_mul(mip.height as usize).saturating_mul(4)
+                        {
+                            return None;
+                        }
+                        let tex_fmt = if srgb {
+                            wgpu::TextureFormat::Rgba8UnormSrgb
+                        } else {
+                            wgpu::TextureFormat::Rgba8Unorm
+                        };
+                        let tex = device.create_texture(&wgpu::TextureDescriptor {
+                            label: Some("terrain sm3 secondary texture"),
+                            size: wgpu::Extent3d {
+                                width: mip.width,
+                                height: mip.height,
+                                depth_or_array_layers: 1,
+                            },
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format: tex_fmt,
+                            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                                | wgpu::TextureUsages::COPY_DST,
+                            view_formats: &[],
+                        });
+                        queue.write_texture(
+                            wgpu::TexelCopyTextureInfo {
+                                texture: &tex,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d::ZERO,
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            &mip.rgba,
+                            wgpu::TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(mip.width.saturating_mul(4)),
+                                rows_per_image: Some(mip.height),
+                            },
+                            wgpu::Extent3d {
+                                width: mip.width,
+                                height: mip.height,
+                                depth_or_array_layers: 1,
+                            },
+                        );
+                        Some(tex.create_view(&wgpu::TextureViewDescriptor::default()))
+                    });
+                    sm3_tex_cache.insert(key, view.clone());
+                    view
+                },
+            );
             renderer.sync_terrain_dynamic_lights_and_twilight(queue);
             (stats.meshes, stats.triangles)
         } else {
@@ -19131,6 +19285,216 @@ mod perf_gpu_tests {
             r.encode_bind_group_rebuilds(),
             rebuilds_before,
             "set_actor_visibility toggles must perform ZERO encode bind-group rebuilds"
+        );
+        assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+    }
+
+    #[test]
+    fn normalize_dominant_lightmap_tod_scales_high_sun_linearly() {
+        let high_raw = [0.9f32, 0.6, 0.3];
+        let want_scaled = [0.3f32, 0.2, 0.1];
+        let scaled = normalize_dominant_lightmap_tod(high_raw, 3.0);
+        for (got, want) in scaled.iter().zip(want_scaled) {
+            assert!((*got - want).abs() < 1e-6, "got {got}, want {want}");
+        }
+        let base = [0.4f32, 0.5, 0.6];
+        assert_eq!(normalize_dominant_lightmap_tod(base, 1.0), base);
+        assert_eq!(normalize_dominant_lightmap_tod(base, 0.5), base);
+        assert_eq!(normalize_dominant_lightmap_tod(base, f32::NAN), base);
+    }
+
+    #[test]
+    fn actor_visibility_case_insensitive_multicomponent_and_aggregation() {
+        use crate::draw::{DynamicInstanceRef, Instance, MeshData, SectionRange, Vertex};
+        use crate::frame::Placement as FramePlacement;
+        use crate::material::Blend;
+        use crate::scene::{
+            ActorPose, ComponentPose, ExportKey, HiddenFlags, Placement as ScenePlacement, Pose,
+            Scene, SceneAssets,
+        };
+        use ow_core::units::Rotator;
+
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()
+        .or_else(|| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        });
+        let Some(adapter) = adapter else {
+            return;
+        };
+        let Ok((device, queue)) =
+            block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        else {
+            return;
+        };
+        let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&errors);
+        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+            if let Ok(mut list) = sink.lock() {
+                list.push(e.to_string());
+            }
+        }));
+
+        let quad = MeshData {
+            path: "Synth.Tri".into(),
+            vertices: vec![
+                Vertex { position: [0.0, -40.0, -40.0], normal: [-1.0, 0.0, 0.0], uv: [0.0, 0.0], lightmap_uv: [0.0, 0.0] },
+                Vertex { position: [0.0,  40.0, -40.0], normal: [-1.0, 0.0, 0.0], uv: [1.0, 0.0], lightmap_uv: [1.0, 0.0] },
+                Vertex { position: [0.0,   0.0,  40.0], normal: [-1.0, 0.0, 0.0], uv: [0.5, 1.0], lightmap_uv: [0.5, 1.0] },
+            ],
+            indices: vec![0, 1, 2],
+            sections: vec![SectionRange { first_index: 0, index_count: 3 }],
+            lightmap_uvs: false,
+        };
+        let mat = constant_slot("Synth.Red", [1.0, 0.1, 0.1], Blend::Opaque);
+        let aff = FramePlacement::new([120.0, 0.0, 0.0], Rotator::default(), 1.0, [1.0; 3])
+            .affine()
+            .unwrap();
+        let vis_inst = Instance::new(&aff);
+        let mut hid_inst = vis_inst;
+        hid_inst.world = zero_scaled_world_at(&vis_inst.world);
+
+        let k_door0 = ExportKey { level: 0, export: 10 };
+        let k_door1 = ExportKey { level: 0, export: 11 };
+        let k_sh_a = ExportKey { level: 0, export: 20 };
+        let k_sh_b = ExportKey { level: 0, export: 21 };
+
+        let mut dyn_map = DetMap::new();
+        dyn_map.insert(k_door0, vec![DynamicInstanceRef { batch: 0, instance: 0 }]);
+        dyn_map.insert(k_door1, vec![DynamicInstanceRef { batch: 0, instance: 1 }]);
+        dyn_map.insert(k_sh_a, vec![DynamicInstanceRef { batch: 0, instance: 2 }]);
+        dyn_map.insert(k_sh_b, vec![DynamicInstanceRef { batch: 0, instance: 3 }]);
+
+        let plan = DrawPlan {
+            meshes: vec![quad],
+            slots: vec![mat],
+            lightings: Vec::new(),
+            batches: vec![Batch {
+                key: BatchKey {
+                    mesh: 0,
+                    section: 0,
+                    material: Some(0),
+                    lighting: None,
+                    two_sided: true,
+                    mirrored: false,
+                },
+                instances: vec![hid_inst, vis_inst, vis_inst, vis_inst],
+                bounds: None,
+            }],
+            dynamic_placements: dyn_map,
+            stats: Default::default(),
+        };
+
+        let make_scene_placement = |comp_path: &str, hidden: bool| ScenePlacement {
+            path: comp_path.to_string(),
+            owner_class: "Engine.InterpActor".to_string(),
+            mesh: "Synth.Tri".to_string(),
+            pose: Pose::Attached {
+                actor: ActorPose {
+                    location: [120.0, 0.0, 0.0],
+                    rotation: Rotator::default(),
+                    draw_scale: 1.0,
+                    draw_scale3d: [1.0, 1.0, 1.0],
+                },
+                component: ComponentPose {
+                    translation: [0.0, 0.0, 0.0],
+                    rotation: Rotator::default(),
+                    scale: 1.0,
+                    scale3d: [1.0, 1.0, 1.0],
+                },
+            },
+            hidden: HiddenFlags {
+                hidden_game: false,
+                owner_hidden: hidden,
+            },
+            materials: Vec::new(),
+        };
+        let mut scene = Scene::empty("VisCaseTest", SceneAssets::new(std::path::PathBuf::new()));
+        // 1. Multi-component actor `LevelA.PersistentLevel.Door_Unique` (2 components, one hidden, one visible)
+        //    must retain its unique short-name alias `Door_Unique` and aggregate visibility cleanly.
+        // 2. Two distinct actors sharing short name `SharedProp` must NOT alias `SharedProp`
+        //    (anti-aliasing guard), while remaining independently controllable via full/component paths.
+        scene.placements.insert(
+            k_door0,
+            make_scene_placement("LevelA.PersistentLevel.Door_Unique.StaticMeshComponent_0", true),
+        );
+        scene.placements.insert(
+            k_door1,
+            make_scene_placement("LevelA.PersistentLevel.Door_Unique.StaticMeshComponent_1", false),
+        );
+        scene.placements.insert(
+            k_sh_a,
+            make_scene_placement("LevelA.PersistentLevel.SharedProp.StaticMeshComponent_0", false),
+        );
+        scene.placements.insert(
+            k_sh_b,
+            make_scene_placement("LevelB.PersistentLevel.SharedProp.StaticMeshComponent_0", false),
+        );
+
+        let mut r = SceneRenderer::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &plan,
+            Lighting::viewer(),
+            &mut |_| Err("no textures".to_string()),
+        )
+        .expect("build SceneRenderer");
+        let registered = r.register_dynamic_actors_from_scene(&scene);
+        assert_eq!(registered, 4);
+
+        // Multi-component actor keeps its unique short-name alias & ASCII case-insensitive lookup.
+        // Component 10 is hidden, component 11 is visible -> aggregated visible = true, initially_hidden = false.
+        assert_eq!(r.is_actor_visible("door_unique"), Some(true));
+        assert_eq!(r.is_actor_visible("DOOR_UNIQUE"), Some(true));
+        assert_eq!(r.is_actor_initially_hidden("DOOR_UNIQUE"), Some(false));
+        assert_eq!(
+            r.is_actor_initially_hidden(
+                "LEVELA.PERSISTENTLEVEL.DOOR_UNIQUE.STATICMESHCOMPONENT_0"
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            r.is_actor_visible("levela.persistentlevel.door_unique.staticmeshcomponent_0"),
+            Some(false)
+        );
+
+        // Hiding via mixed-case short-name hides BOTH components.
+        assert!(r.set_actor_visibility("dOoR_uNiQuE", false));
+        assert_eq!(r.is_actor_visible("Door_Unique"), Some(false));
+        assert_eq!(
+            r.is_actor_visible("LevelA.PersistentLevel.Door_Unique.StaticMeshComponent_1"),
+            Some(false)
+        );
+
+        // Unhiding ONLY component 10 flips aggregated actor visibility back to `true` even while
+        // component 11 stays hidden (proves `any()` aggregation rather than first-slot-only).
+        assert!(r.set_actor_visibility(
+            "LevelA.PersistentLevel.Door_Unique.StaticMeshComponent_0",
+            true
+        ));
+        assert_eq!(r.is_actor_visible("Door_Unique"), Some(true));
+
+        // Distinct actors sharing short name `SharedProp` must NOT alias `"SharedProp"` or `"sharedprop"`.
+        assert_eq!(r.is_actor_visible("SharedProp"), None);
+        assert!(!r.set_actor_visibility("sharedprop", false));
+        assert!(r.set_actor_visibility("LEVELA.PERSISTENTLEVEL.SHAREDPROP", false));
+        assert_eq!(
+            r.is_actor_visible("levela.persistentlevel.sharedprop"),
+            Some(false)
+        );
+        assert_eq!(
+            r.is_actor_visible("levelb.persistentlevel.sharedprop"),
+            Some(true)
         );
         assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
     }
