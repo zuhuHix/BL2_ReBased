@@ -153,13 +153,13 @@ fn ink_distance_profile_custom_floor_and_nan_inf_safety() {
 
 #[test]
 fn ink_1393_sobel_kernel_and_layout_defaults_unchanged() {
-    // Preserve #1393 <=1080p 2px tap stride, >1080p proportional scaling, smoothstep floor 0.10,
-    // and uniform buffer byte sizes bit-identically.
+    // Preserve #1393 1080p 2px tap stride, proportional scaling across 720p..4K (Wave 38,
+    // UNVERIFIED vs live BL2 720p), smoothstep floor 0.10, and uniform buffer byte sizes.
     assert_eq!(WILLOW_INK_TEXEL_OFFSET, 2);
     assert_eq!(WILLOW_INK_SMOOTHSTEP_LO, 0.10);
     assert_eq!(INK_PARAMS_BYTES, 32);
     assert_eq!(INK_PASS_PARAMS_BYTES, 48);
-    assert_eq!(willow_ink_tap_stride(1280, 720), (2, 2));
+    assert_eq!(willow_ink_tap_stride(1280, 720), (1, 1));
     assert_eq!(willow_ink_tap_stride(1920, 1080), (2, 2));
     assert_eq!(willow_ink_tap_stride(2560, 1440), (3, 3));
     assert_eq!(willow_ink_tap_stride(3840, 2160), (4, 4));

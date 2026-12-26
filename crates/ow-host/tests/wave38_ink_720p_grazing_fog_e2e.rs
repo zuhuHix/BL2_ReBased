@@ -32,9 +32,11 @@ fn wave38_proportional_tap_stride_scales_below_1080p_and_clamps_extremes() {
     assert_eq!(willow_ink_tap_stride(2560, 1440), (3, 3));
     assert_eq!(willow_ink_tap_stride(3840, 2160), (4, 4));
 
-    // Ultrawide / asymmetric aspect ratios scale X and Y independently.
+    // Ultrawide / asymmetric aspect ratios scale X and Y independently; `.5` ties round-to-even
+    // matching WGSL `round()` (`2.0 * 2400 / 1920 = 2.5 -> 2`, `2.0 * 1350 / 1080 = 2.5 -> 2`).
     assert_eq!(willow_ink_tap_stride(2560, 1080), (3, 2));
     assert_eq!(willow_ink_tap_stride(1280, 1080), (1, 2));
+    assert_eq!(willow_ink_tap_stride(2400, 1350), (2, 2));
 
     // Zero, tiny, and huge dimensions clamp cleanly to `[1, 16]` with zero overflow.
     assert_eq!(willow_ink_tap_stride(0, 0), (1, 1));
@@ -200,6 +202,7 @@ fn wave38_grazing_gate_suppresses_shallow_snow_slopes_while_preserving_90deg_cre
         "4-tap 90-degree crease must stay crisp at normal_weight=1.0, got {crease_edge_4}"
     );
 
+    assert!(BL2_INK_HELPERS_WGSL.contains("fn compute_bl2_ink_alpha_grazing("));
     assert!(BL2_INK_HELPERS_WGSL.contains("fn compute_bl2_ink_alpha_4tap_grazing("));
 }
 

@@ -325,7 +325,11 @@ fn ink_height_fog_ray_factor(
     fog_height_uu: f32,
     height_falloff: f32,
 ) -> f32 {
-    if (height_falloff < 0.0) {
+    if (!(height_falloff >= 0.0)
+        || !(height_falloff <= 1e30)
+        || !(camera_z_uu <= 1e30 && camera_z_uu >= -1e30)
+        || !(pixel_z_uu <= 1e30 && pixel_z_uu >= -1e30)
+        || !(fog_height_uu <= 1e30 && fog_height_uu >= -1e30)) {
         return 1.0;
     }
     let z_lo = min(camera_z_uu, pixel_z_uu);
@@ -469,11 +473,10 @@ fn compute_bl2_ink_alpha_4tap(
 // `Startup.upk` + `ORACLE-LIVE-3`): 8-tap one-sided relative-depth 3x3 Sobel at proportional
 // resolution-scaled `TexelOffset` (`HFilterAxisCoeff = 2.0`, `HFilterDiagCoeff = 5.0`,
 // `VFilterAxisCoeff = 1.2`, `VFilterDiagCoeff = 1.2`, `SobelPower = 1.0`, `FarDist = 65000.0`),
-// world `smoothstep(0.10, 1.00, g)`. When `normal_weight > 0.0`, applies optional reverse-Z
-// grazing-convexity anti-blob gating (`ink_grazing_gate` / `ink_pair_convexity`, `UNVERIFIED`
-// host calibration) to suppress smudgy blobs on shallow snow slopes while keeping 90-degree
-// corners crisp; when `normal_weight == 0.0` (e.g. `compute_bl2_ink_factor_exact`), the exact
-// depth-only path is bit-identical.
+// world `smoothstep(0.10, 1.00, g)`, with zero invented grazing or distance-fade gates so
+// existing callers with `DEFAULT_NORMAL_INK_WEIGHT = 1.0` stay bit-identical.
+// For opt-in reverse-Z grazing-convexity anti-blob gating (`UNVERIFIED`), call
+// `compute_bl2_ink_alpha_grazing` or `compute_bl2_ink_alpha_tuned`.
 fn compute_bl2_ink_alpha(
     c: vec2<i32>,
     max_c: vec2<i32>,
@@ -487,7 +490,7 @@ fn compute_bl2_ink_alpha(
     normal_weight: f32,
     detail_weight: f32,
 ) -> f32 {
-    let _unused = inv_fx + inv_fy + detail_weight;
+    let _unused = inv_fx + inv_fy + normal_weight + detail_weight;
     if (!(near_plane > 1e-4) || near_plane >= 65000.0) {
         return 0.0;
     }
@@ -518,21 +521,6 @@ fn compute_bl2_ink_alpha(
 
     // One-sided direct reverse-Z depth ratio: closer neighbors clamp to 0 so ink only strokes foreground sides.
     let d_sky = max(near_plane * (1.0 / 65536.0), 1e-10);
-    var grazing_gate = 1.0;
-    if (normal_weight > 1e-4) {
-        let curv_hv = max(
-            ink_pair_convexity(d_c, d_l, d_r, d_sky),
-            ink_pair_convexity(d_c, d_t, d_b, d_sky),
-        );
-        let curv_diag = max(
-            ink_pair_convexity(d_c, d_tl, d_br, d_sky),
-            ink_pair_convexity(d_c, d_tr, d_bl, d_sky),
-        );
-        grazing_gate = ink_grazing_gate(max(curv_hv, curv_diag), normal_weight);
-        if (grazing_gate <= 1e-4) {
-            return 0.0;
-        }
-    }
     let rel_tl = ink_rel_depth_one_sided(d_c, d_tl, d_sky);
     let rel_t  = ink_rel_depth_one_sided(d_c, d_t,  d_sky);
     let rel_tr = ink_rel_depth_one_sided(d_c, d_tr, d_sky);
@@ -549,8 +537,7 @@ fn compute_bl2_ink_alpha(
            - (1.2 * rel_tl + 1.2 * rel_t + 1.2 * rel_tr);
     let g = sqrt(gx * gx + gy * gy);
     let edge = smoothstep(0.10, 1.00, g);
-    let gated_edge = select(edge, edge * grazing_gate, normal_weight > 1e-4);
-    return clamp(gated_edge * strength, 0.0, 1.0);
+    return clamp(edge * strength, 0.0, 1.0);
 }
 
 // Exact BL2 multiplicative comic ink (`factor = 1.0 - edge` reaching exact `0.0` pure jet black
@@ -740,6 +727,82 @@ fn compute_bl2_ink_alpha_4tap_grazing(
 
     let gx = 12.0 * (rel_r - rel_l);
     let gy = 3.6 * (rel_b - rel_t);
+    let g = sqrt(gx * gx + gy * gy);
+    let edge = smoothstep(0.10, 1.00, g);
+    let gated_edge = select(edge, edge * grazing_gate, normal_weight > 1e-4);
+    return clamp(gated_edge * strength, 0.0, 1.0);
+}
+
+// Opt-in 8-tap one-sided relative-depth 3x3 Sobel comic ink with reverse-Z grazing-convexity
+// anti-blob gate (`normal_weight > 0.0` suppresses shallow snow-slope blobs while preserving
+// crisp 90-degree corners; `normal_weight == 0.0` matches `compute_bl2_ink_alpha` bit-identically;
+// `UNVERIFIED` host calibration).
+fn compute_bl2_ink_alpha_grazing(
+    c: vec2<i32>,
+    max_c: vec2<i32>,
+    d_c: f32,
+    width: f32,
+    height: f32,
+    near_plane: f32,
+    strength: f32,
+    normal_weight: f32,
+) -> f32 {
+    if (!(near_plane > 1e-4) || near_plane >= 65000.0) {
+        return 0.0;
+    }
+    let d_sky_cutoff = near_plane * (1.0 / 65000.0);
+    if (!(d_c > 1e-6) || d_c <= d_sky_cutoff || strength <= 1e-4) {
+        return 0.0;
+    }
+
+    let s = ink_tap_stride(max(width, f32(max_c.x + 1)), max(height, f32(max_c.y + 1)));
+    let d_tl = ink_load_depth(c + vec2<i32>(-s.x, -s.y), max_c);
+    let d_t  = ink_load_depth(c + vec2<i32>(   0, -s.y), max_c);
+    let d_tr = ink_load_depth(c + vec2<i32>( s.x, -s.y), max_c);
+    let d_l  = ink_load_depth(c + vec2<i32>(-s.x,    0), max_c);
+    let d_r  = ink_load_depth(c + vec2<i32>( s.x,    0), max_c);
+    let d_bl = ink_load_depth(c + vec2<i32>(-s.x,  s.y), max_c);
+    let d_b  = ink_load_depth(c + vec2<i32>(   0,  s.y), max_c);
+    let d_br = ink_load_depth(c + vec2<i32>( s.x,  s.y), max_c);
+
+    let d_min = min(
+        min(min(d_tl, d_t), min(d_tr, d_l)),
+        min(min(d_r, d_bl), min(d_b, d_br)),
+    );
+    if (d_min > 1e-6 && d_min >= d_c * 0.993) {
+        return 0.0;
+    }
+
+    let d_sky = max(near_plane * (1.0 / 65536.0), 1e-10);
+    var grazing_gate = 1.0;
+    if (normal_weight > 1e-4) {
+        let curv_hv = max(
+            ink_pair_convexity(d_c, d_l, d_r, d_sky),
+            ink_pair_convexity(d_c, d_t, d_b, d_sky),
+        );
+        let curv_diag = max(
+            ink_pair_convexity(d_c, d_tl, d_br, d_sky),
+            ink_pair_convexity(d_c, d_tr, d_bl, d_sky),
+        );
+        grazing_gate = ink_grazing_gate(max(curv_hv, curv_diag), normal_weight);
+        if (grazing_gate <= 1e-4) {
+            return 0.0;
+        }
+    }
+
+    let rel_tl = ink_rel_depth_one_sided(d_c, d_tl, d_sky);
+    let rel_t  = ink_rel_depth_one_sided(d_c, d_t,  d_sky);
+    let rel_tr = ink_rel_depth_one_sided(d_c, d_tr, d_sky);
+    let rel_l  = ink_rel_depth_one_sided(d_c, d_l,  d_sky);
+    let rel_r  = ink_rel_depth_one_sided(d_c, d_r,  d_sky);
+    let rel_bl = ink_rel_depth_one_sided(d_c, d_bl, d_sky);
+    let rel_b  = ink_rel_depth_one_sided(d_c, d_b,  d_sky);
+    let rel_br = ink_rel_depth_one_sided(d_c, d_br, d_sky);
+
+    let gx = (5.0 * rel_tr + 2.0 * rel_r + 5.0 * rel_br)
+           - (5.0 * rel_tl + 2.0 * rel_l + 5.0 * rel_bl);
+    let gy = (1.2 * rel_bl + 1.2 * rel_b + 1.2 * rel_br)
+           - (1.2 * rel_tl + 1.2 * rel_t + 1.2 * rel_tr);
     let g = sqrt(gx * gx + gy * gy);
     let edge = smoothstep(0.10, 1.00, g);
     let gated_edge = select(edge, edge * grazing_gate, normal_weight > 1e-4);
@@ -1013,13 +1076,13 @@ impl InkLiveOverrides {
 /// `1440p -> (3, 3)`, `4K -> (4, 4)`; **UNVERIFIED** vs live BL2 720p `TexelOffset`).
 pub fn willow_ink_tap_stride(width: u32, height: u32) -> (i32, i32) {
     let sx = (2.0 * (f64::from(width) / f64::from(WILLOW_INK_REF_WIDTH)))
-        .round()
+        .round_ties_even()
         .clamp(
             f64::from(WILLOW_INK_MIN_TEXEL_OFFSET),
             f64::from(WILLOW_INK_MAX_TEXEL_OFFSET),
         ) as i32;
     let sy = (2.0 * (f64::from(height) / f64::from(WILLOW_INK_REF_HEIGHT)))
-        .round()
+        .round_ties_even()
         .clamp(
             f64::from(WILLOW_INK_MIN_TEXEL_OFFSET),
             f64::from(WILLOW_INK_MAX_TEXEL_OFFSET),
