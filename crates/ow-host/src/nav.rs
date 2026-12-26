@@ -50,13 +50,188 @@ pub const RECORD: &str =
     "docs/decisions/2026-11/2026-11-16-78-host-path-stand-in-over-the-navigation-mesh-h-nav.md";
 
 /// How far above a point a floor may be and still count as under it, uu: the pawn's `MaxStepHeight` (35, read live,
-/// `movement::mover::MovementParams::maya`). A host choice for the stand-in.
-pub const STEP_UP: f64 = 35.0;
+/// `movement::mover::MovementParams::maya`). Applying it as the NPC/companion nav-edge step-up cap is a host stand-in
+/// (**UNVERIFIED** against running `Borderlands2.exe`; AI-assisted (Antigravity / remote zuhuPC worker)).
+pub const MAX_NAV_STEP_UP_UU: f64 = 35.0;
+
+/// Legacy alias for [`MAX_NAV_STEP_UP_UU`] (`35.0 uu`).
+pub const STEP_UP: f64 = MAX_NAV_STEP_UP_UU;
+
+/// Maximum safe vertical ledge drop-down height (uu) for bipedal jumpers / bandits / humanoid
+/// companions (**UNVERIFIED** host stand-in against running `Borderlands2.exe`;
+/// AI-assisted (Antigravity / remote zuhuPC worker)).
+pub const MAX_NAV_DROP_DOWN_UU: f64 = 180.0;
+
+/// Maximum safe vertical ledge drop-down height (uu) for wheeled / non-jumping companions such as
+/// Claptrap (**UNVERIFIED** host stand-in against running `Borderlands2.exe`;
+/// AI-assisted (Antigravity / remote zuhuPC worker)).
+pub const MAX_NAV_DROP_DOWN_WHEEL_UU: f64 = 64.0;
+
+/// Minimum surface normal Z (`|n.z|`, ~45.6 deg) treated as a continuous walkable slope/ramp on
+/// navigation edges and triangles (**UNVERIFIED** for AI navmesh traversal; matches H4 collision
+/// and `BL2_WALKABLE_FLOOR_Z`).
+pub const NAV_WALKABLE_FLOOR_Z: f64 = 0.70;
 
 /// Maximum triangle expansions allowed in [`NavMap::find_path`] A* before aborting with
 /// [`NavError::NoPath`] so malformed or huge meshes never stall or loop infinitely
 /// (**UNVERIFIED** host safety bound; AI-assisted (Antigravity / Gemini 4 Neon Medium)).
 pub const MAX_NAVMESH_ASTAR_EXPANSIONS: usize = 8192;
+
+/// Hard upper cap on A* node expansions in [`find_path_astar`] so caller-supplied budgets can
+/// never hang (**UNVERIFIED** host safety bound; AI-assisted (Antigravity / remote zuhuPC worker)).
+const MAX_ASTAR_EXPANSIONS_HARD_CAP: usize = 65_536;
+
+/// Hard per-segment and total floor-sample bounds in [`NavPath::check_collision`] so extreme
+/// finite coordinates cannot cause unbounded trace loops (**UNVERIFIED** host safety bound).
+const MAX_COLLISION_SEGMENT_STEPS: usize = 16_384;
+const MAX_COLLISION_TOTAL_SAMPLES: usize = 65_536;
+const MAX_NAV_PATH_WAYPOINTS: usize = 65_536;
+
+/// Bounds for [`smooth_nav_path_waypoints`] so smoothing is strictly O(n) and panic-free
+/// (**UNVERIFIED** host safety bound).
+const MAX_SMOOTH_WAYPOINTS: usize = 16_384;
+const MAX_SMOOTH_LOOKAHEAD: usize = 32;
+
+/// Companion / NPC locomotion capability profile governing step-up and ledge-drop traversal limits
+/// (**UNVERIFIED** host stand-in against running `Borderlands2.exe`;
+/// AI-assisted (Antigravity / remote zuhuPC worker)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavAgentKind {
+    /// Bipedal humanoid or creature that can step up `<= 35 uu` risers and drop safely up to
+    /// `180 uu` (bandits, Marauders, Bullymongs, Sanctuary citizens; **UNVERIFIED**).
+    Bipedal,
+    /// Single-wheel / non-jumping companion (Claptrap) that climbs `<= 35 uu` steps and gentle
+    /// ramps, but refuses drops deeper than `64 uu` (**UNVERIFIED**).
+    Wheeled,
+}
+
+/// Vertical step-up, ledge drop-down, slope, and iteration bounds for navigation pathing and
+/// path smoothing (**UNVERIFIED** host stand-in against running `Borderlands2.exe`;
+/// AI-assisted (Antigravity / remote zuhuPC worker)).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NavTraversalLimits {
+    /// Maximum sheer step-up rise (uu) across a non-walkable riser/ledge (default `35.0 uu`).
+    pub max_step_up_uu: f64,
+    /// Maximum safe vertical drop-down height (uu) across a steep ledge (`180.0` bipedal / `64.0` wheeled).
+    pub max_drop_down_uu: f64,
+    /// Minimum slope normal Z (`0.0..=1.0`, default `0.70`) considered a walkable continuous ramp.
+    pub walkable_floor_z: f64,
+    /// Bounded A* triangle/node expansion limit (`>= 1`).
+    pub max_expansions: usize,
+}
+
+impl Default for NavTraversalLimits {
+    fn default() -> Self {
+        Self::bipedal()
+    }
+}
+
+impl NavTraversalLimits {
+    /// Default traversal limits for bipedal NPCs and enemies (`step_up <= 35 uu`, `drop <= 180 uu`; **UNVERIFIED**).
+    pub fn bipedal() -> Self {
+        Self {
+            max_step_up_uu: MAX_NAV_STEP_UP_UU,
+            max_drop_down_uu: MAX_NAV_DROP_DOWN_UU,
+            walkable_floor_z: NAV_WALKABLE_FLOOR_Z,
+            max_expansions: MAX_NAVMESH_ASTAR_EXPANSIONS,
+        }
+    }
+
+    /// Traversal limits for wheeled companions like Claptrap (`step_up <= 35 uu`, `drop <= 64 uu`; **UNVERIFIED**).
+    pub fn wheeled() -> Self {
+        Self {
+            max_step_up_uu: MAX_NAV_STEP_UP_UU,
+            max_drop_down_uu: MAX_NAV_DROP_DOWN_WHEEL_UU,
+            walkable_floor_z: NAV_WALKABLE_FLOOR_Z,
+            max_expansions: MAX_NAVMESH_ASTAR_EXPANSIONS,
+        }
+    }
+
+    /// Selects traversal limits for `agent` (**UNVERIFIED** host stand-in).
+    pub fn for_agent(agent: NavAgentKind) -> Self {
+        match agent {
+            NavAgentKind::Bipedal => Self::bipedal(),
+            NavAgentKind::Wheeled => Self::wheeled(),
+        }
+    }
+
+    /// True when every float field is finite and within valid non-negative bounds and `max_expansions >= 1`.
+    pub fn is_valid(&self) -> bool {
+        self.max_step_up_uu.is_finite()
+            && self.max_step_up_uu >= 0.0
+            && self.max_drop_down_uu.is_finite()
+            && self.max_drop_down_uu >= 0.0
+            && self.walkable_floor_z.is_finite()
+            && (0.0..=1.0).contains(&self.walkable_floor_z)
+            && self.max_expansions >= 1
+    }
+
+    /// Returns a sanitized copy with all fields clamped to finite safe bounds (**UNVERIFIED**).
+    pub fn sanitized(self) -> Self {
+        let walkable = if self.walkable_floor_z.is_finite() {
+            self.walkable_floor_z.clamp(0.0, 1.0)
+        } else {
+            NAV_WALKABLE_FLOOR_Z
+        };
+        Self {
+            max_step_up_uu: sanitize_non_neg(self.max_step_up_uu, MAX_NAV_STEP_UP_UU, 512.0),
+            max_drop_down_uu: sanitize_non_neg(
+                self.max_drop_down_uu,
+                MAX_NAV_DROP_DOWN_UU,
+                2000.0,
+            ),
+            walkable_floor_z: walkable,
+            max_expansions: self.max_expansions.clamp(1, MAX_ASTAR_EXPANSIONS_HARD_CAP),
+        }
+    }
+
+    /// Returns `true` when moving by planar distance `planar_dist_uu` and signed vertical delta
+    /// `dz_uu` respects step-up (`<= max_step_up_uu`), safe drop-down (`<= max_drop_down_uu`), or
+    /// continuous walkable slope (`normal_z >= walkable_floor_z`; **UNVERIFIED** host stand-in).
+    pub fn allows_step_delta(&self, planar_dist_uu: f64, dz_uu: f64) -> bool {
+        if !planar_dist_uu.is_finite() || planar_dist_uu < 0.0 || !dz_uu.is_finite() {
+            return false;
+        }
+        let lim = self.sanitized();
+        if dz_uu > 0.0 && dz_uu <= lim.max_step_up_uu + 1e-6 {
+            return true;
+        }
+        if dz_uu < 0.0 && (-dz_uu) <= lim.max_drop_down_uu + 1e-6 {
+            return true;
+        }
+        if dz_uu == 0.0 {
+            return true;
+        }
+        // Outside discrete step/drop bounds: permit only if the chord itself is a gentle walkable ramp.
+        let slope_sq = planar_dist_uu * planar_dist_uu + dz_uu * dz_uu;
+        if !slope_sq.is_finite() || slope_sq <= 1e-12 {
+            return false;
+        }
+        let slope_len = sqrt_f64(slope_sq);
+        if !slope_len.is_finite() || slope_len <= 1e-12 {
+            return false;
+        }
+        let normal_z = planar_dist_uu / slope_len;
+        normal_z >= lim.walkable_floor_z - 1e-9
+    }
+
+    /// Returns `true` when transitioning directly from `from` to `to` stays within these traversal
+    /// limits (**UNVERIFIED** host stand-in). Non-finite coordinates return `false`.
+    pub fn allows_vertical_transition(&self, from: V3, to: V3) -> bool {
+        if !is_finite_v3(from) || !is_finite_v3(to) {
+            return false;
+        }
+        let dx = to[0] - from[0];
+        let dy = to[1] - from[1];
+        let dz = to[2] - from[2];
+        let dxy_sq = dx * dx + dy * dy;
+        if !dx.is_finite() || !dy.is_finite() || !dz.is_finite() || !dxy_sq.is_finite() {
+            return false;
+        }
+        let dxy = if dxy_sq > 0.0 { sqrt_f64(dxy_sq) } else { 0.0 };
+        self.allows_step_delta(dxy, dz)
+    }
+}
 
 /// Which point a query could not place.
 #[non_exhaustive]
@@ -142,11 +317,37 @@ impl NavPath {
             || radius <= 0.0
             || !half_height.is_finite()
             || half_height <= 0.0
+            || !self.run_radius.is_finite()
+            || self.run_radius <= 0.0
             || radius > self.run_radius
             || self.waypoints.is_empty()
+            || self.waypoints.len() > MAX_NAV_PATH_WAYPOINTS
             || !self.waypoints.iter().flatten().all(|x| x.is_finite())
         {
             return Err(NavError::InvalidInput);
+        }
+        let lift = half_height + 2.0 * SKIN;
+        if !lift.is_finite() {
+            return Err(NavError::InvalidInput);
+        }
+        // Pre-validate every segment length and lifted coordinate before issuing any world trace.
+        let mut pre_samples = 0usize;
+        for w in self.waypoints.windows(2) {
+            let seg_len = dist(w[0], w[1]);
+            if !seg_len.is_finite()
+                || !(w[0][2] + lift).is_finite()
+                || !(w[1][2] + lift).is_finite()
+            {
+                return Err(NavError::InvalidInput);
+            }
+            let raw_steps = (seg_len / 10.0).ceil();
+            if !raw_steps.is_finite() || raw_steps > MAX_COLLISION_SEGMENT_STEPS as f64 {
+                return Err(NavError::InvalidInput);
+            }
+            pre_samples = pre_samples.saturating_add((raw_steps.max(1.0)) as usize);
+            if pre_samples > MAX_COLLISION_TOTAL_SAMPLES {
+                return Err(NavError::InvalidInput);
+            }
         }
         let ray = Shape::Cylinder {
             radius: 0.0,
@@ -157,7 +358,12 @@ impl NavPath {
             half_height,
         };
         let check_floor = |p: V3| {
-            let hit = world.trace(&ray, [p[0], p[1], p[2] + 2.0], [p[0], p[1], p[2] - 2.0]);
+            let z_hi = p[2] + 2.0;
+            let z_lo = p[2] - 2.0;
+            if !z_hi.is_finite() || !z_lo.is_finite() {
+                return Err(NavError::InvalidInput);
+            }
+            let hit = world.trace(&ray, [p[0], p[1], z_hi], [p[0], p[1], z_lo]);
             if !hit.blocked()
                 || hit.start_solid
                 || (hit.end[2] - p[2]).abs() > 1.0
@@ -172,15 +378,32 @@ impl NavPath {
         };
         check_floor(self.waypoints[0])?;
         let first = self.waypoints[0];
-        let standing = [first[0], first[1], first[2] + half_height + 2.0 * SKIN];
+        let first_z = first[2] + lift;
+        if !first_z.is_finite() {
+            return Err(NavError::InvalidInput);
+        }
+        let standing = [first[0], first[1], first_z];
         let hit = world.trace(&pawn, standing, standing);
         if hit.blocked() || hit.start_solid {
             return Err(NavError::CollisionUnsupported(
                 "blocked or start-solid pawn placement",
             ));
         }
+        let mut total_samples = 0usize;
         for w in self.waypoints.windows(2) {
-            let steps = (dist(w[0], w[1]) / 10.0).ceil().max(1.0) as usize;
+            let seg_len = dist(w[0], w[1]);
+            if !seg_len.is_finite() {
+                return Err(NavError::InvalidInput);
+            }
+            let raw_steps = (seg_len / 10.0).ceil();
+            if !raw_steps.is_finite() || raw_steps > MAX_COLLISION_SEGMENT_STEPS as f64 {
+                return Err(NavError::InvalidInput);
+            }
+            let steps = (raw_steps.max(1.0)) as usize;
+            total_samples = total_samples.saturating_add(steps);
+            if total_samples > MAX_COLLISION_TOTAL_SAMPLES {
+                return Err(NavError::InvalidInput);
+            }
             for i in 1..=steps {
                 let t = i as f64 / steps as f64;
                 check_floor([
@@ -189,12 +412,12 @@ impl NavPath {
                     w[0][2] + (w[1][2] - w[0][2]) * t,
                 ])?;
             }
-            let lift = half_height + 2.0 * SKIN;
-            let hit = world.trace(
-                &pawn,
-                [w[0][0], w[0][1], w[0][2] + lift],
-                [w[1][0], w[1][1], w[1][2] + lift],
-            );
+            let z0 = w[0][2] + lift;
+            let z1 = w[1][2] + lift;
+            if !z0.is_finite() || !z1.is_finite() {
+                return Err(NavError::InvalidInput);
+            }
+            let hit = world.trace(&pawn, [w[0][0], w[0][1], z0], [w[1][0], w[1][1], z1]);
             if hit.blocked() || hit.start_solid {
                 return Err(NavError::CollisionUnsupported(
                     "blocked or start-solid pawn sweep",
@@ -202,6 +425,22 @@ impl NavPath {
             }
         }
         Ok(())
+    }
+
+    /// Returns `true` when this path has at least one finite waypoint and every consecutive
+    /// segment satisfies `limits` (**UNVERIFIED** host stand-in).
+    pub fn validate_vertical_limits(&self, limits: &NavTraversalLimits) -> bool {
+        validate_path_vertical_limits(&self.waypoints, limits)
+    }
+
+    /// Returns a smoothed copy of [`Self::waypoints`] that collapses redundant collinear waypoints
+    /// without violating `limits` or cutting corners/stair risers (**UNVERIFIED** host stand-in).
+    pub fn smooth_waypoints(
+        &self,
+        limits: &NavTraversalLimits,
+        max_deviation_uu: f64,
+    ) -> Vec<V3> {
+        smooth_nav_path_waypoints(&self.waypoints, limits, max_deviation_uu)
     }
 }
 
@@ -231,17 +470,63 @@ fn dist(a: V3, b: V3) -> f64 {
 }
 
 /// The triangle's floor height under plan point (x, y), when the point is inside it (barycentric, a small tolerance).
+/// Rejects non-finite coordinates, degenerate/zero-area triangles, and non-finite interpolated heights.
 fn floor_at(t: [V3; 3], x: f64, y: f64) -> Option<f64> {
     let [a, b, c] = t;
+    if !x.is_finite()
+        || !y.is_finite()
+        || !is_finite_v3(a)
+        || !is_finite_v3(b)
+        || !is_finite_v3(c)
+    {
+        return None;
+    }
     let det = (b[1] - c[1]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[1] - c[1]);
-    if det.abs() < 1e-12 {
+    if !det.is_finite() || det.abs() < 1e-12 {
         return None;
     }
     let l1 = ((b[1] - c[1]) * (x - c[0]) + (c[0] - b[0]) * (y - c[1])) / det;
     let l2 = ((c[1] - a[1]) * (x - c[0]) + (a[0] - c[0]) * (y - c[1])) / det;
     let l3 = 1.0 - l1 - l2;
+    if !l1.is_finite() || !l2.is_finite() || !l3.is_finite() {
+        return None;
+    }
     let tol = -1e-6;
-    (l1 >= tol && l2 >= tol && l3 >= tol).then(|| l1 * a[2] + l2 * b[2] + l3 * c[2])
+    if !(l1 >= tol && l2 >= tol && l3 >= tol) {
+        return None;
+    }
+    let z = l1 * a[2] + l2 * b[2] + l3 * c[2];
+    z.is_finite().then_some(z)
+}
+
+/// Unsigned Z component (`|n.z|`) of a triangle's unit surface normal, or `None` for non-finite or
+/// degenerate zero-area triangles (**UNVERIFIED** host helper).
+fn tri_normal_z(corners: [V3; 3]) -> Option<f64> {
+    let [a, b, c] = corners;
+    if !is_finite_v3(a) || !is_finite_v3(b) || !is_finite_v3(c) {
+        return None;
+    }
+    let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+    let nx = ab[1] * ac[2] - ab[2] * ac[1];
+    let ny = ab[2] * ac[0] - ab[0] * ac[2];
+    let nz = ab[0] * ac[1] - ab[1] * ac[0];
+    let mag_sq = nx * nx + ny * ny + nz * nz;
+    if !mag_sq.is_finite() || mag_sq <= 1e-18 {
+        return None;
+    }
+    let mag = sqrt_f64(mag_sq);
+    if !mag.is_finite() || mag <= 1e-12 {
+        return None;
+    }
+    let out = (nz / mag).abs();
+    out.is_finite().then_some(out.clamp(0.0, 1.0))
+}
+
+fn tri_z_bounds(corners: [V3; 3]) -> (f64, f64) {
+    let z_min = corners[0][2].min(corners[1][2]).min(corners[2][2]);
+    let z_max = corners[0][2].max(corners[1][2]).max(corners[2][2]);
+    (z_min, z_max)
 }
 
 /// An `f64` that orders with `total_cmp`, for the open set.
@@ -300,6 +585,9 @@ impl NavMap {
 
     /// The triangle range and radius and height of the run of mesh `m` fit for `radius` (module documentation).
     fn run(&self, m: usize, radius: f64) -> Option<(usize, usize, f64, f64)> {
+        if !radius.is_finite() || radius <= 0.0 {
+            return None;
+        }
         let mesh = &self.meshes.get(m)?.1;
         let mut starts: Vec<(usize, f64, f64)> = mesh
             .path_sizes
@@ -318,7 +606,9 @@ impl NavMap {
             let end = starts.get(i + 1).map_or(mesh.polys.len(), |n| n.0);
             if start < end
                 && end <= mesh.polys.len()
+                && r.is_finite()
                 && r >= radius
+                && h.is_finite()
                 && h > 0.0
                 && best.is_none_or(|b| r < b.2)
             {
@@ -332,7 +622,11 @@ impl NavMap {
         let p = mesh.polys.get(t)?;
         let mut out = [[0.0; 3]; 3];
         for (k, c) in out.iter_mut().enumerate() {
-            *c = v(*mesh.vertices.get(usize::from(p.verts[k]))?);
+            let pt = v(*mesh.vertices.get(usize::from(p.verts[k]))?);
+            if !is_finite_v3(pt) {
+                return None;
+            }
+            *c = pt;
         }
         Some(out)
     }
@@ -353,14 +647,22 @@ impl NavMap {
             usize::try_from(g.x_cells).ok()?,
             usize::try_from(g.y_cells).ok()?,
         );
+        let origin_x = f64::from(g.origin[0]);
+        let origin_y = f64::from(g.origin[1]);
         let cell_x = f64::from(g.cell_size[0]);
         let cell_y = f64::from(g.cell_size[1]);
-        if !cell_x.is_finite() || cell_x <= 0.0 || !cell_y.is_finite() || cell_y <= 0.0 {
+        if !origin_x.is_finite()
+            || !origin_y.is_finite()
+            || !cell_x.is_finite()
+            || cell_x <= 0.0
+            || !cell_y.is_finite()
+            || cell_y <= 0.0
+        {
             return None;
         }
-        let fx = (p[0] - f64::from(g.origin[0])) / cell_x;
-        let fy = (p[1] - f64::from(g.origin[1])) / cell_y;
-        if !(fx >= 0.0 && fy >= 0.0) || x_cells == 0 || y_cells == 0 {
+        let fx = (p[0] - origin_x) / cell_x;
+        let fy = (p[1] - origin_y) / cell_y;
+        if !fx.is_finite() || !fy.is_finite() || !(fx >= 0.0 && fy >= 0.0) || x_cells == 0 || y_cells == 0 {
             return None;
         }
         let (cx, cy) = (floor_index(fx, x_cells), floor_index(fy, y_cells));
@@ -382,7 +684,15 @@ impl NavMap {
             let Some(z) = Self::corners(mesh, ti).and_then(|c| floor_at(c, p[0], p[1])) else {
                 continue;
             };
-            if z <= p[2] + STEP_UP && p[2] - z <= height && best.is_none_or(|b| z > b.0) {
+            let dz_below = p[2] - z;
+            let z_cap = p[2] + MAX_NAV_STEP_UP_UU;
+            if z.is_finite()
+                && dz_below.is_finite()
+                && z_cap.is_finite()
+                && z <= z_cap
+                && dz_below <= height
+                && best.is_none_or(|b| z > b.0)
+            {
                 best = Some((z, u32::from(t)));
             }
         }
@@ -395,16 +705,22 @@ impl NavMap {
 
     fn centroid(mesh: &NavMesh, t: usize) -> V3 {
         Self::corners(mesh, t).map_or([0.0; 3], |[a, b, c]| {
-            [
-                (a[0] + b[0] + c[0]) / 3.0,
-                (a[1] + b[1] + c[1]) / 3.0,
-                (a[2] + b[2] + c[2]) / 3.0,
-            ]
+            let cx = a[0] / 3.0 + b[0] / 3.0 + c[0] / 3.0;
+            let cy = a[1] / 3.0 + b[1] / 3.0 + c[1] / 3.0;
+            let cz = a[2] / 3.0 + b[2] / 3.0 + c[2] / 3.0;
+            if cx.is_finite() && cy.is_finite() && cz.is_finite() {
+                [cx, cy, cz]
+            } else {
+                [0.0; 3]
+            }
         })
     }
 
     /// The portal from triangle `a` into its neighbour `b` (the shared edge's two vertices).
     fn portal(mesh: &NavMesh, a: usize, b: usize) -> Option<(V3, V3)> {
+        if a == b {
+            return None;
+        }
         let p = mesh.polys.get(a)?;
         let k = p
             .neighbours
@@ -412,6 +728,9 @@ impl NavMap {
             .position(|&n| usize::from(n) == b && n != NONE)?;
         let va = v(*mesh.vertices.get(usize::from(p.verts[k]))?);
         let vb = v(*mesh.vertices.get(usize::from(p.verts[(k + 1) % 3]))?);
+        if !is_finite_v3(va) || !is_finite_v3(vb) {
+            return None;
+        }
         let other = mesh.polys.get(b)?;
         if p.verts[k] == p.verts[(k + 1) % 3]
             || !(0..3).any(|j| {
@@ -425,10 +744,36 @@ impl NavMap {
         Some((va, vb))
     }
 
-    /// A path from `start` to `end` for a pawn of `radius` (module documentation).
+    /// A path from `start` to `end` for a pawn of `radius` using default bipedal vertical limits
+    /// (`step_up <= 35 uu`, `drop <= 180 uu`; module documentation).
     pub fn find_path(&self, start: V3, end: V3, radius: f64) -> Result<NavPath, NavError> {
+        self.find_path_with_limits(start, end, radius, &NavTraversalLimits::bipedal())
+    }
+
+    /// A path from `start` to `end` for `agent` (`Bipedal` vs `Wheeled` Claptrap drop-down limits;
+    /// **UNVERIFIED** host stand-in).
+    pub fn find_path_for_agent(
+        &self,
+        start: V3,
+        end: V3,
+        radius: f64,
+        agent: NavAgentKind,
+    ) -> Result<NavPath, NavError> {
+        self.find_path_with_limits(start, end, radius, &NavTraversalLimits::for_agent(agent))
+    }
+
+    /// A path from `start` to `end` for a pawn of `radius` enforcing explicit step-up, drop-down,
+    /// slope, and expansion `limits` across all loaded sub-level meshes (**UNVERIFIED** host stand-in).
+    pub fn find_path_with_limits(
+        &self,
+        start: V3,
+        end: V3,
+        radius: f64,
+        limits: &NavTraversalLimits,
+    ) -> Result<NavPath, NavError> {
         if !radius.is_finite()
             || radius <= 0.0
+            || !limits.is_valid()
             || !start.iter().chain(end.iter()).all(|v| v.is_finite())
         {
             return Err(NavError::InvalidInput);
@@ -436,38 +781,83 @@ impl NavMap {
         if (0..self.meshes.len()).all(|m| self.run(m, radius).is_none()) {
             return Err(NavError::NoRunFits(radius));
         }
-        let s = self
+
+        // Multi-mesh hardening: when overlapping sub-level meshes share a boundary, try every
+        // mesh that holds BOTH endpoints in deterministic map order before falling back to an
+        // across-mesh NotYet refusal.
+        let mut first_shared_err: Option<NavError> = None;
+        for m in 0..self.meshes.len() {
+            let (Some(s), Some(e)) = (
+                self.locate_on(m, start, radius),
+                self.locate_on(m, end, radius),
+            ) else {
+                continue;
+            };
+            let Some((lo, hi, run_radius, _)) = self.run(m, radius) else {
+                continue;
+            };
+            let mesh = &self.meshes[m].1;
+            match Self::search_with_limits(
+                mesh,
+                lo,
+                hi,
+                s.triangle as usize,
+                e.triangle as usize,
+                s.on_floor[2],
+                e.on_floor[2],
+                limits,
+            ) {
+                Ok(triangles) => {
+                    let waypoints =
+                        Self::floor_waypoints(mesh, &triangles, s.on_floor, e.on_floor)?;
+                    if waypoints.is_empty()
+                        || !waypoints.iter().flatten().all(|c| c.is_finite())
+                    {
+                        if first_shared_err.is_none() {
+                            first_shared_err = Some(NavError::NoPath);
+                        }
+                        continue;
+                    }
+                    let length: f64 = waypoints.windows(2).map(|w| dist(w[0], w[1])).sum();
+                    if !length.is_finite() {
+                        if first_shared_err.is_none() {
+                            first_shared_err = Some(NavError::NoPath);
+                        }
+                        continue;
+                    }
+                    return Ok(NavPath {
+                        mesh: m,
+                        run_radius,
+                        triangles: triangles.iter().map(|&t| t as u32).collect(),
+                        waypoints,
+                        length,
+                    });
+                }
+                Err(err) => {
+                    if first_shared_err.is_none() {
+                        first_shared_err = Some(err);
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_shared_err {
+            return Err(err);
+        }
+
+        let _s = self
             .locate(start, radius)
             .ok_or(NavError::OffMesh(Which::Start, start))?;
-        let e = match self.locate_on(s.mesh, end, radius) {
-            Some(e) => e,
-            None => {
-                return Err(match self.locate(end, radius) {
-                    Some(_) => NavError::NotYet(NotYet::not_read(
-                        "a path across navigation meshes (ConnectedMeshes is not typed)",
-                        RECORD,
-                    )),
-                    None => NavError::OffMesh(Which::End, end),
-                });
-            }
-        };
-        let (lo, hi, run_radius, _) = self
-            .run(s.mesh, radius)
-            .ok_or(NavError::NoRunFits(radius))?;
-        let mesh = &self.meshes[s.mesh].1;
-        let triangles = Self::search(mesh, lo, hi, s.triangle as usize, e.triangle as usize)?;
-        let waypoints = Self::floor_waypoints(mesh, &triangles, s.on_floor, e.on_floor)?;
-        let length = waypoints.windows(2).map(|w| dist(w[0], w[1])).sum();
-        Ok(NavPath {
-            mesh: s.mesh,
-            run_radius,
-            triangles: triangles.iter().map(|&t| t as u32).collect(),
-            waypoints,
-            length,
-        })
+        match self.locate(end, radius) {
+            Some(_) => Err(NavError::NotYet(NotYet::not_read(
+                "a path across navigation meshes (ConnectedMeshes is not typed)",
+                RECORD,
+            ))),
+            None => Err(NavError::OffMesh(Which::End, end)),
+        }
     }
 
-    /// A* over the run's triangles (module documentation).
+    /// A* over the run's triangles using default bipedal traversal limits (module documentation).
+    #[cfg(test)]
     fn search(
         mesh: &NavMesh,
         lo: usize,
@@ -475,35 +865,114 @@ impl NavMap {
         from: usize,
         to: usize,
     ) -> Result<Vec<usize>, NavError> {
-        let usable = |t: usize| {
-            let p = &mesh.polys[t];
-            Self::corners(mesh, t).is_some_and(|c| {
-                floor_at(c, Self::centroid(mesh, t)[0], Self::centroid(mesh, t)[1]).is_some()
-            }) && (p.poly_data == NONE
+        let start_z = Self::centroid(mesh, from)[2];
+        let end_z = Self::centroid(mesh, to)[2];
+        Self::search_with_limits(
+            mesh,
+            lo,
+            hi,
+            from,
+            to,
+            start_z,
+            end_z,
+            &NavTraversalLimits::bipedal(),
+        )
+    }
+
+    /// Bounded A* over `[lo, hi)` enforcing step-up (`<= max_step_up_uu`), safe drop-down
+    /// (`<= max_drop_down_uu`), walkable slope checks, degenerate-polygon exclusion, and strict
+    /// expansion/pop iteration caps (**UNVERIFIED** host stand-in).
+    #[allow(clippy::too_many_arguments)]
+    fn search_with_limits(
+        mesh: &NavMesh,
+        lo: usize,
+        hi: usize,
+        from: usize,
+        to: usize,
+        start_floor_z: f64,
+        end_floor_z: f64,
+        limits: &NavTraversalLimits,
+    ) -> Result<Vec<usize>, NavError> {
+        if lo >= hi
+            || hi > mesh.polys.len()
+            || from < lo
+            || from >= hi
+            || to < lo
+            || to >= hi
+            || !start_floor_z.is_finite()
+            || !end_floor_z.is_finite()
+        {
+            return Err(NavError::NoPath);
+        }
+        let lim = limits.sanitized();
+        let max_exp = lim.max_expansions.min(MAX_NAVMESH_ASTAR_EXPANSIONS);
+        let max_pops = max_exp.saturating_mul(8).max(max_exp);
+
+        let usable = |t: usize| -> Option<([V3; 3], f64)> {
+            let p = mesh.polys.get(t)?;
+            let corners = Self::corners(mesh, t)?;
+            let nz = tri_normal_z(corners)?;
+            let c = Self::centroid(mesh, t);
+            floor_at(corners, c[0], c[1])?;
+            let obstacle_free = p.poly_data == NONE
                 || mesh
                     .poly_data
                     .get(usize::from(p.poly_data))
-                    .is_some_and(|d| d.obstacles.iter().all(|&o| o == NONE)))
+                    .is_some_and(|d| d.obstacles.iter().all(|&o| o == NONE));
+            obstacle_free.then_some((corners, nz))
         };
-        if !usable(from) || !usable(to) {
+
+        let Some((_, from_nz)) = usable(from) else {
+            return Err(NavError::NotYet(NotYet::not_read(
+                "degenerate or obstacle-bearing navigation triangle",
+                RECORD,
+            )));
+        };
+        if usable(to).is_none() {
             return Err(NavError::NotYet(NotYet::not_read(
                 "degenerate or obstacle-bearing navigation triangle",
                 RECORD,
             )));
         }
+
+        if from == to {
+            if from_nz < lim.walkable_floor_z {
+                let dz = end_floor_z - start_floor_z;
+                if dz > lim.max_step_up_uu + 1e-6 || (-dz) > lim.max_drop_down_uu + 1e-6 {
+                    return Err(NavError::NoPath);
+                }
+            }
+            return Ok(vec![from]);
+        }
+
         let goal = Self::centroid(mesh, to);
+        let start_h = dist(Self::centroid(mesh, from), goal);
+        if !start_h.is_finite() {
+            return Err(NavError::NoPath);
+        }
+
         let n = hi - lo;
         let mut cost = vec![f64::INFINITY; n];
         let mut came = vec![usize::MAX; n];
         let mut closed = vec![false; n];
+        // Tracks (origin_low_z, origin_high_z) across any unbroken chain of steep (|n.z| < walkable)
+        // riser/drop triangles so stacked sheer faces cannot bypass max_step_up_uu or max_drop_down_uu.
+        let mut steep_origin: Vec<Option<(f64, f64)>> = vec![None; n];
         let mut open = BinaryHeap::new();
         let mut expansions = 0usize;
+        let mut pops = 0usize;
+
         cost[from - lo] = 0.0;
-        open.push(Reverse((
-            Cost(dist(Self::centroid(mesh, from), goal)),
-            from,
-        )));
+        if from_nz < lim.walkable_floor_z {
+            steep_origin[from - lo] = Some((start_floor_z, start_floor_z));
+        }
+        open.push(Reverse((Cost(start_h), from)));
+
         while let Some(Reverse((_, t))) = open.pop() {
+            pops += 1;
+            if pops > max_pops {
+                return Err(NavError::NoPath);
+            }
             if closed[t - lo] {
                 continue;
             }
@@ -528,21 +997,61 @@ impl NavMap {
                 path.reverse();
                 return Ok(path);
             }
-            if expansions >= MAX_NAVMESH_ASTAR_EXPANSIONS {
+            if expansions >= max_exp {
                 return Err(NavError::NoPath);
             }
+
             let here = Self::centroid(mesh, t);
+            let t_origin = steep_origin[t - lo];
             for &nb in &mesh.polys[t].neighbours {
                 let u = usize::from(nb);
-                if nb == NONE
-                    || u < lo
-                    || u >= hi
-                    || closed[u - lo]
-                    || !usable(u)
-                    || Self::portal(mesh, t, u).is_none()
-                {
+                if nb == NONE || u < lo || u >= hi || u == t || closed[u - lo] {
                     continue;
                 }
+                let Some((u_corners, u_nz)) = usable(u) else {
+                    continue;
+                };
+                let Some((va, vb)) = Self::portal(mesh, t, u) else {
+                    continue;
+                };
+
+                let u_walkable = u_nz >= lim.walkable_floor_z;
+                let portal_z_min = va[2].min(vb[2]);
+                let portal_z_max = va[2].max(vb[2]);
+                let (u_z_min, u_z_max) = tri_z_bounds(u_corners);
+
+                let next_origin = match (t_origin, u_walkable) {
+                    // Walkable floor/ramp to walkable floor/ramp across shared edge.
+                    (None, true) => None,
+                    // Entering a steep riser/ledge/drop triangle from a walkable surface.
+                    (None, false) => {
+                        let rise = (u_z_max - portal_z_min).max(0.0);
+                        let drop = (portal_z_max - u_z_min).max(0.0);
+                        if rise > lim.max_step_up_uu + 1e-6 || drop > lim.max_drop_down_uu + 1e-6 {
+                            continue;
+                        }
+                        Some((portal_z_min, portal_z_max))
+                    }
+                    // Continuing along an unbroken steep riser/ledge chain (e.g. diagonal of a step quad).
+                    (Some((orig_low, orig_high)), false) => {
+                        let rise = (u_z_max - orig_low).max(0.0);
+                        let drop = (orig_high - u_z_min).max(0.0);
+                        if rise > lim.max_step_up_uu + 1e-6 || drop > lim.max_drop_down_uu + 1e-6 {
+                            continue;
+                        }
+                        Some((orig_low, orig_high))
+                    }
+                    // Exiting a steep riser/ledge onto a walkable tread/floor.
+                    (Some((orig_low, orig_high)), true) => {
+                        let rise = (portal_z_max - orig_low).max(0.0);
+                        let drop = (orig_high - portal_z_min).max(0.0);
+                        if rise > lim.max_step_up_uu + 1e-6 || drop > lim.max_drop_down_uu + 1e-6 {
+                            continue;
+                        }
+                        None
+                    }
+                };
+
                 let there = Self::centroid(mesh, u);
                 let step_cost = dist(here, there);
                 let h = dist(there, goal);
@@ -554,6 +1063,7 @@ impl NavMap {
                 if c.is_finite() && f.is_finite() && c < cost[u - lo] {
                     cost[u - lo] = c;
                     came[u - lo] = t;
+                    steep_origin[u - lo] = next_origin;
                     open.push(Reverse((Cost(f), u)));
                 }
             }
@@ -568,9 +1078,16 @@ impl NavMap {
         start: V3,
         end: V3,
     ) -> Result<Vec<V3>, NavError> {
+        if !is_finite_v3(start) || !is_finite_v3(end) {
+            return Err(NavError::InvalidInput);
+        }
         let mut out = vec![start];
         for (i, &t) in corridor.iter().enumerate() {
-            out.push(Self::centroid(mesh, t));
+            let c = Self::centroid(mesh, t);
+            if !is_finite_v3(c) {
+                return Err(NavError::NoPath);
+            }
+            out.push(c);
             if let Some(&next) = corridor.get(i + 1) {
                 let (a, b) = Self::portal(mesh, t, next).ok_or_else(|| {
                     NavError::NotYet(NotYet::not_read(
@@ -578,11 +1095,15 @@ impl NavMap {
                         RECORD,
                     ))
                 })?;
-                out.push([
-                    (a[0] + b[0]) / 2.0,
-                    (a[1] + b[1]) / 2.0,
-                    (a[2] + b[2]) / 2.0,
-                ]);
+                let mid = [
+                    a[0] * 0.5 + b[0] * 0.5,
+                    a[1] * 0.5 + b[1] * 0.5,
+                    a[2] * 0.5 + b[2] * 0.5,
+                ];
+                if !is_finite_v3(mid) {
+                    return Err(NavError::NoPath);
+                }
+                out.push(mid);
             }
         }
         out.push(end);
@@ -606,12 +1127,23 @@ pub struct NavLocomotion {
 /// How near the path's end the pawn must be to have arrived: within the run's radius in plan and the run's height
 /// vertically. A host choice.
 pub(crate) fn arrived(path: &NavPath, at: V3) -> bool {
-    let Some(end) = path.waypoints.last() else {
+    let Some(&end) = path.waypoints.last() else {
         return false;
     };
-    let (dx, dy) = (at[0] - end[0], at[1] - end[1]);
-    let plan = sqrt_f64(dx * dx + dy * dy);
-    plan <= path.run_radius && (at[2] - end[2]).abs() <= 220.0
+    if !is_finite_v3(at)
+        || !is_finite_v3(end)
+        || !path.run_radius.is_finite()
+        || path.run_radius <= 0.0
+    {
+        return false;
+    }
+    let (dx, dy, dz) = (at[0] - end[0], at[1] - end[1], at[2] - end[2]);
+    let plan_sq = dx * dx + dy * dy;
+    if !plan_sq.is_finite() || !dz.is_finite() {
+        return false;
+    }
+    let plan = sqrt_f64(plan_sq);
+    plan.is_finite() && plan <= path.run_radius && dz.abs() <= 220.0
 }
 
 impl NavLocomotion {
@@ -930,7 +1462,9 @@ pub fn wrap_yaw_rad(rad: f64) -> f64 {
         return 0.0;
     }
     let shifted = (rad + PI).rem_euclid(TAU) - PI;
-    if shifted <= -PI {
+    if !shifted.is_finite() {
+        0.0
+    } else if shifted <= -PI {
         PI
     } else {
         shifted
@@ -1001,7 +1535,149 @@ pub fn clamp_terrain_z_step(
 
     let desired_delta = (target_z - cur).clamp(-down_cap, up_cap);
     let rate_limit = speed_cap * dt;
-    cur + desired_delta.clamp(-rate_limit, rate_limit)
+    let next = cur + desired_delta.clamp(-rate_limit, rate_limit);
+    if next.is_finite() { next } else { cur }
+}
+
+/// Validates and smoothly steps a terrain Z transition while rejecting sheer climbs above
+/// `limits.max_step_up_uu` (`35 uu`) or unsafe drops deeper than `limits.max_drop_down_uu`
+/// (`180 uu` bipedal / `64 uu` wheeled) on non-walkable slopes (**UNVERIFIED** host stand-in;
+/// AI-assisted (Antigravity / remote zuhuPC worker)).
+///
+/// Returns `None` when any coordinate/input is non-finite or the transition violates `limits`, so
+/// callers cannot slowly smooth a pawn up a sheer 120 uu cliff or off a pit over multiple ticks.
+pub fn step_terrain_z_guarded(
+    current_z: f64,
+    target_z: f64,
+    planar_step_uu: f64,
+    limits: &NavTraversalLimits,
+    max_z_speed_uu: f64,
+    dt_sec: f64,
+) -> Option<f64> {
+    if !current_z.is_finite()
+        || !target_z.is_finite()
+        || !planar_step_uu.is_finite()
+        || planar_step_uu < 0.0
+        || !limits.is_valid()
+    {
+        return None;
+    }
+    let dz = target_z - current_z;
+    if !dz.is_finite() || !limits.allows_step_delta(planar_step_uu, dz) {
+        return None;
+    }
+    let lim = limits.sanitized();
+    Some(clamp_terrain_z_step(
+        current_z,
+        target_z,
+        lim.max_step_up_uu.max(dz.abs()),
+        lim.max_drop_down_uu.max(dz.abs()),
+        max_z_speed_uu,
+        dt_sec,
+    ))
+}
+
+/// Returns `true` when `waypoints` is non-empty, every coordinate is finite, and every consecutive
+/// segment satisfies `limits` (**UNVERIFIED** host stand-in;
+/// AI-assisted (Antigravity / remote zuhuPC worker)).
+pub fn validate_path_vertical_limits(waypoints: &[V3], limits: &NavTraversalLimits) -> bool {
+    if waypoints.is_empty() || !limits.is_valid() {
+        return false;
+    }
+    if !waypoints.iter().all(|&p| is_finite_v3(p)) {
+        return false;
+    }
+    waypoints
+        .windows(2)
+        .all(|w| limits.allows_vertical_transition(w[0], w[1]))
+}
+
+/// Smooths a 3D waypoint polyline by removing redundant near-collinear intermediate waypoints only
+/// when the resulting chord stays within `limits` (`max_step_up_uu`, `max_drop_down_uu`,
+/// `walkable_floor_z`) and within `max_deviation_uu` both laterally and vertically of every
+/// skipped intermediate waypoint (**UNVERIFIED** host stand-in;
+/// AI-assisted (Antigravity / remote zuhuPC worker)).
+///
+/// - Filters non-finite waypoints safely; returns an empty `Vec` on empty or all-non-finite input.
+/// - Preserves exact start and end endpoints, doorway corners, stair risers, and ledge edges.
+/// - Strictly bounded to O(n) via `MAX_SMOOTH_WAYPOINTS` and `MAX_SMOOTH_LOOKAHEAD`.
+pub fn smooth_nav_path_waypoints(
+    waypoints: &[V3],
+    limits: &NavTraversalLimits,
+    max_deviation_uu: f64,
+) -> Vec<V3> {
+    let lim = limits.sanitized();
+    let max_dev = sanitize_non_neg(max_deviation_uu, 4.0, 64.0);
+
+    let mut clean: Vec<V3> = Vec::with_capacity(waypoints.len().min(MAX_SMOOTH_WAYPOINTS));
+    for &p in waypoints.iter().take(MAX_SMOOTH_WAYPOINTS) {
+        if !is_finite_v3(p) {
+            continue;
+        }
+        if clean.last().is_some_and(|&prev| {
+            let d = dist(prev, p);
+            !d.is_finite() || d <= 1e-6
+        }) {
+            continue;
+        }
+        clean.push(p);
+    }
+    if clean.len() <= 2 {
+        return clean;
+    }
+
+    let mut out = Vec::with_capacity(clean.len());
+    out.push(clean[0]);
+    let mut anchor = 0usize;
+
+    while anchor + 1 < clean.len() {
+        let mut furthest = anchor + 1;
+        let max_cand = (anchor + MAX_SMOOTH_LOOKAHEAD).min(clean.len() - 1);
+        for cand in (anchor + 2)..=max_cand {
+            let a = clean[anchor];
+            let b = clean[cand];
+            if !lim.allows_vertical_transition(a, b) {
+                break;
+            }
+            let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            let ab_sq = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
+            if !ab_sq.is_finite() || ab_sq <= 1e-12 {
+                continue;
+            }
+            let mut chord_valid = true;
+            for mid in &clean[(anchor + 1)..cand] {
+                let ap = [mid[0] - a[0], mid[1] - a[1], mid[2] - a[2]];
+                let dot = ap[0] * ab[0] + ap[1] * ab[1] + ap[2] * ab[2];
+                if !dot.is_finite() {
+                    chord_valid = false;
+                    break;
+                }
+                let t = (dot / ab_sq).clamp(0.0, 1.0);
+                let proj = [a[0] + ab[0] * t, a[1] + ab[1] * t, a[2] + ab[2] * t];
+                let lat_dx = mid[0] - proj[0];
+                let lat_dy = mid[1] - proj[1];
+                let lat_sq = lat_dx * lat_dx + lat_dy * lat_dy;
+                let dz_err = (mid[2] - proj[2]).abs();
+                if !lat_sq.is_finite()
+                    || !dz_err.is_finite()
+                    || lat_sq > max_dev * max_dev + 1e-9
+                    || dz_err > max_dev + 1e-9
+                {
+                    chord_valid = false;
+                    break;
+                }
+            }
+            if chord_valid {
+                furthest = cand;
+            } else {
+                break;
+            }
+        }
+        out.push(clean[furthest]);
+        anchor = furthest;
+    }
+
+    out
 }
 
 /// Neighbor pawn descriptor for planar local separation (`UNVERIFIED`).
@@ -1167,11 +1843,24 @@ impl Default for PatrolLoopConfig {
         Self {
             walk_speed_uu: DEFAULT_PATROL_WALK_SPEED_UU,
             max_turn_rate_rad_per_sec: DEFAULT_PATROL_TURN_RATE_RAD_PER_SEC,
-            max_step_up_uu: STEP_UP,
+            max_step_up_uu: MAX_NAV_STEP_UP_UU,
             max_step_down_uu: DEFAULT_MAX_STEP_DOWN_UU,
             max_z_speed_uu: DEFAULT_MAX_Z_SPEED_UU,
             closed_loop: true,
             min_speed_turn_scale: 0.25,
+        }
+    }
+}
+
+impl PatrolLoopConfig {
+    /// Patrol configuration tuned to `agent`'s step-up (`35 uu`) and drop-down (`180 uu` bipedal /
+    /// `64 uu` wheeled) capabilities (**UNVERIFIED** host stand-in).
+    pub fn for_agent(agent: NavAgentKind) -> Self {
+        let lim = NavTraversalLimits::for_agent(agent);
+        Self {
+            max_step_up_uu: lim.max_step_up_uu,
+            max_step_down_uu: lim.max_drop_down_uu,
+            ..Self::default()
         }
     }
 }
@@ -1368,8 +2057,14 @@ impl PatrolLoopState {
         let vx = cos_f64(self.yaw_rad) * eff_speed + sep_x;
         let vy = sin_f64(self.yaw_rad) * eff_speed + sep_y;
 
-        self.position[0] += vx * dt;
-        self.position[1] += vy * dt;
+        let next_x = self.position[0] + vx * dt;
+        let next_y = self.position[1] + vy * dt;
+        if next_x.is_finite() {
+            self.position[0] = next_x;
+        }
+        if next_y.is_finite() {
+            self.position[1] = next_y;
+        }
         self.position[2] = clamp_terrain_z_step(
             self.position[2],
             ground_z,
@@ -1508,8 +2203,10 @@ pub fn step_smoothed_path_motion(input: &SmoothedPathStepInput<'_>) -> SmoothedP
 
     let vx = fwd_vx + sep[0];
     let vy = fwd_vy + sep[1];
-    let next_x = pos[0] + vx * dt;
-    let next_y = pos[1] + vy * dt;
+    let raw_next_x = pos[0] + vx * dt;
+    let raw_next_y = pos[1] + vy * dt;
+    let next_x = if raw_next_x.is_finite() { raw_next_x } else { pos[0] };
+    let next_y = if raw_next_y.is_finite() { raw_next_y } else { pos[1] };
     let target_z = input
         .target_ground_z
         .filter(|z| z.is_finite())
@@ -1729,6 +2426,23 @@ pub struct AStarConfig {
     pub wall_clearance_penalty_weight: f64,
     /// Optional upper bound on accumulated path cost (`f64::INFINITY` = unbounded).
     pub max_path_cost_uu: f64,
+    /// Hard minimum lateral wall clearance (uu); when `> 0.0`, nodes with measured
+    /// `0 < wall_clearance_uu < min_wall_clearance_uu` are refused (impassably narrow doorway;
+    /// **UNVERIFIED** host stand-in).
+    pub min_wall_clearance_uu: f64,
+    /// Maximum sheer step-up height (uu) across a non-walkable riser when
+    /// `enforce_vertical_limits` is `true` (default `35.0 uu`; **UNVERIFIED** host stand-in).
+    pub max_step_up_uu: f64,
+    /// Maximum safe vertical ledge drop-down height (uu) across a non-walkable drop
+    /// (`180.0 uu` bipedal / `64.0 uu` wheeled; **UNVERIFIED** host stand-in).
+    pub max_drop_down_uu: f64,
+    /// Minimum slope normal Z (`dxy / sqrt(dxy^2 + dz^2)`, default `0.70`) treated as a
+    /// continuous walkable ramp rather than a sheer step or drop (**UNVERIFIED** host stand-in).
+    pub walkable_floor_z: f64,
+    /// When `true`, hard-rejects edges whose upward climb exceeds `max_step_up_uu` on non-walkable
+    /// slopes (enabled by [`AStarConfig::bipedal`], [`AStarConfig::wheeled`],
+    /// [`AStarConfig::for_agent`], and [`AStarConfig::from_limits`]; **UNVERIFIED** host stand-in).
+    pub enforce_vertical_limits: bool,
 }
 
 impl Default for AStarConfig {
@@ -1742,7 +2456,45 @@ impl Default for AStarConfig {
             desired_wall_clearance_uu: 0.0,
             wall_clearance_penalty_weight: 4.0,
             max_path_cost_uu: f64::INFINITY,
+            min_wall_clearance_uu: 0.0,
+            max_step_up_uu: MAX_NAV_STEP_UP_UU,
+            max_drop_down_uu: MAX_NAV_DROP_DOWN_UU,
+            walkable_floor_z: NAV_WALKABLE_FLOOR_Z,
+            enforce_vertical_limits: false,
         }
+    }
+}
+
+impl AStarConfig {
+    /// Hardened A* configuration enforcing `limits` (`max_step_up_uu`, `max_drop_down_uu`,
+    /// `walkable_floor_z`, `max_expansions`; **UNVERIFIED** host stand-in).
+    pub fn from_limits(limits: NavTraversalLimits) -> Self {
+        let lim = limits.sanitized();
+        Self {
+            max_expansions: lim.max_expansions,
+            max_step_up_uu: lim.max_step_up_uu,
+            max_drop_down_uu: lim.max_drop_down_uu,
+            walkable_floor_z: lim.walkable_floor_z,
+            enforce_vertical_limits: true,
+            ..Self::default()
+        }
+    }
+
+    /// Hardened A* configuration for bipedal NPCs/bandits (`step_up <= 35 uu`, `drop <= 180 uu`;
+    /// **UNVERIFIED** host stand-in).
+    pub fn bipedal() -> Self {
+        Self::from_limits(NavTraversalLimits::bipedal())
+    }
+
+    /// Hardened A* configuration for wheeled companions like Claptrap (`step_up <= 35 uu`,
+    /// `drop <= 64 uu`; **UNVERIFIED** host stand-in).
+    pub fn wheeled() -> Self {
+        Self::from_limits(NavTraversalLimits::wheeled())
+    }
+
+    /// Hardened A* configuration for `agent` (**UNVERIFIED** host stand-in).
+    pub fn for_agent(agent: NavAgentKind) -> Self {
+        Self::from_limits(NavTraversalLimits::for_agent(agent))
     }
 }
 
@@ -1825,7 +2577,8 @@ pub fn find_path_astar(
         };
     }
 
-    let max_expansions = cfg.max_expansions.max(1);
+    let max_expansions = cfg.max_expansions.clamp(1, MAX_ASTAR_EXPANSIONS_HARD_CAP);
+    let max_pops = max_expansions.saturating_mul(16).max(max_expansions);
     let steep_threshold = sanitize_non_neg(
         cfg.steep_climb_threshold_uu,
         DEFAULT_STEEP_CLIMB_THRESHOLD_UU,
@@ -1842,7 +2595,15 @@ pub fn find_path_astar(
         1_000.0,
     );
     let desired_clearance = sanitize_non_neg(cfg.desired_wall_clearance_uu, 0.0, 2000.0);
+    let min_clearance = sanitize_non_neg(cfg.min_wall_clearance_uu, 0.0, 2000.0);
     let clearance_weight = sanitize_non_neg(cfg.wall_clearance_penalty_weight, 4.0, 1000.0);
+    let max_step_up = sanitize_non_neg(cfg.max_step_up_uu, MAX_NAV_STEP_UP_UU, 512.0);
+    let max_drop_down = sanitize_non_neg(cfg.max_drop_down_uu, MAX_NAV_DROP_DOWN_UU, 2000.0);
+    let walkable_z = if cfg.walkable_floor_z.is_finite() {
+        cfg.walkable_floor_z.clamp(0.0, 1.0)
+    } else {
+        NAV_WALKABLE_FLOOR_Z
+    };
     let max_path_cost = if cfg.max_path_cost_uu.is_finite() && cfg.max_path_cost_uu > 0.0 {
         cfg.max_path_cost_uu
     } else {
@@ -1850,20 +2611,29 @@ pub fn find_path_astar(
     };
 
     let goal_pos = goal.position;
+    let start_h = dist(start.position, goal_pos);
+    if !start_h.is_finite() {
+        return AStarPathResult::default();
+    }
+
     let mut g_score: BTreeMap<usize, f64> = BTreeMap::new();
     let mut came_from: BTreeMap<usize, usize> = BTreeMap::new();
     let mut closed: BTreeSet<usize> = BTreeSet::new();
     let mut open: BinaryHeap<Reverse<(Cost, usize)>> = BinaryHeap::new();
 
     g_score.insert(start_node, 0.0);
-    let start_h = dist(start.position, goal_pos);
     open.push(Reverse((Cost(start_h), start_node)));
 
     // Tracks (node_id, 3D dist to goal, g_cost) for deterministic disconnected fallback.
     let mut best_reachable: (usize, f64, f64) = (start_node, start_h, 0.0);
     let mut expanded_nodes = 0usize;
+    let mut pops = 0usize;
 
     while let Some(Reverse((_, u))) = open.pop() {
+        pops += 1;
+        if pops > max_pops {
+            break;
+        }
         if !closed.insert(u) {
             continue;
         }
@@ -1910,11 +2680,42 @@ pub fn find_path_astar(
             if !is_finite_v3(nb_node.position) {
                 continue;
             }
+            if min_clearance > 0.0
+                && nb_node.wall_clearance_uu > 0.0
+                && nb_node.wall_clearance_uu < min_clearance
+            {
+                continue;
+            }
             let base_step = dist(u_pos, nb_node.position);
             if !base_step.is_finite() {
                 continue;
             }
             let dz = nb_node.position[2] - u_pos[2];
+            if !dz.is_finite() {
+                continue;
+            }
+            let dxy = dist_xy(u_pos, nb_node.position);
+            let slope_normal_z = if base_step > 1e-12 {
+                (dxy / base_step).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let is_steep_slope = slope_normal_z < walkable_z - 1e-9;
+
+            // Enforce safe drop-down threshold across non-walkable ledges (180 uu bipedal / 64 uu wheeled).
+            if dz < 0.0 && is_steep_slope && (-dz) > max_drop_down + 1e-6 {
+                continue;
+            }
+
+            // When vertical limits are strictly enforced, refuse sheer ledges > max_step_up (35 uu).
+            if cfg.enforce_vertical_limits
+                && dz > 0.0
+                && is_steep_slope
+                && dz > max_step_up + 1e-6
+            {
+                continue;
+            }
+
             let climb_penalty = if dz > steep_threshold {
                 if cfg.forbid_steep_climbs {
                     continue;
@@ -2108,11 +2909,12 @@ pub fn sample_path_lookahead(
         let seg_len = dist_xy(prev_pt, next_pt);
         if seg_len >= remaining && seg_len > 1e-6 {
             let t = (remaining / seg_len).clamp(0.0, 1.0);
-            return [
+            let interp = [
                 prev_pt[0] + (next_pt[0] - prev_pt[0]) * t,
                 prev_pt[1] + (next_pt[1] - prev_pt[1]) * t,
                 prev_pt[2] + (next_pt[2] - prev_pt[2]) * t,
             ];
+            return if is_finite_v3(interp) { interp } else { prev_pt };
         }
         remaining = (remaining - seg_len).max(0.0);
         prev_idx = next_idx;
@@ -2134,10 +2936,12 @@ pub struct WallClearanceHint {
 }
 
 impl WallClearanceHint {
-    /// Creates a wall-clearance hint with sanitized non-negative distance.
+    /// Creates a wall-clearance hint with sanitized normal and non-negative distance.
     pub fn new(normal_xy: [f64; 2], distance_uu: f64) -> Self {
+        let nx = if normal_xy[0].is_finite() { normal_xy[0] } else { 0.0 };
+        let ny = if normal_xy[1].is_finite() { normal_xy[1] } else { 0.0 };
         Self {
-            normal_xy,
+            normal_xy: [nx, ny],
             distance_uu: sanitize_non_neg(distance_uu, 0.0, 2000.0),
         }
     }
@@ -2231,10 +3035,23 @@ impl Default for PathSteeringConfig {
             min_turn_speed_scale: 0.35,
             desired_wall_clearance_uu: DEFAULT_WALL_CLEARANCE_UU,
             max_wall_push_uu_per_sec: DEFAULT_MAX_WALL_PUSH_UU_PER_SEC,
-            max_step_up_uu: STEP_UP,
+            max_step_up_uu: MAX_NAV_STEP_UP_UU,
             max_step_down_uu: DEFAULT_MAX_STEP_DOWN_UU,
             max_z_speed_uu: DEFAULT_MAX_Z_SPEED_UU,
             closed_loop: false,
+        }
+    }
+}
+
+impl PathSteeringConfig {
+    /// Steering configuration tuned to `agent`'s step-up (`35 uu`) and drop-down (`180 uu` bipedal
+    /// / `64 uu` wheeled) capabilities (**UNVERIFIED** host stand-in).
+    pub fn for_agent(agent: NavAgentKind) -> Self {
+        let lim = NavTraversalLimits::for_agent(agent);
+        Self {
+            max_step_up_uu: lim.max_step_up_uu,
+            max_step_down_uu: lim.max_drop_down_uu,
+            ..Self::default()
         }
     }
 }
@@ -2416,8 +3233,10 @@ pub fn steer_along_path(
 
     let vx = fwd_vx + wall_xy[0] + sep_x;
     let vy = fwd_vy + wall_xy[1] + sep_y;
-    let next_x = pos[0] + vx * dt;
-    let next_y = pos[1] + vy * dt;
+    let raw_next_x = pos[0] + vx * dt;
+    let raw_next_y = pos[1] + vy * dt;
+    let next_x = if raw_next_x.is_finite() { raw_next_x } else { pos[0] };
+    let next_y = if raw_next_y.is_finite() { raw_next_y } else { pos[1] };
     let ground_z = target_ground_z
         .filter(|z| z.is_finite())
         .unwrap_or(lookahead_point[2]);
@@ -2540,6 +3359,18 @@ pub const DEFAULT_STUCK_NUDGE_SPEED_UU_S: f64 = 140.0;
 /// Maximum consecutive lateral nudges before escalating to a repath request (**UNVERIFIED**).
 pub const DEFAULT_STUCK_MAX_NUDGES: u32 = 3;
 
+/// Default minimum cooldown (seconds) between consecutive A* replans triggered by
+/// [`NavStuckDetector`] so blocked pawns never thrash pathfinding every frame (**UNVERIFIED** host
+/// stand-in; AI-assisted (Antigravity / remote zuhuPC worker)).
+pub const DEFAULT_STUCK_REPLAN_COOLDOWN_SEC: f64 = 1.0;
+
+/// Default maximum replan escalations allowed before emitting [`StuckRecoveryAction::UnreachableAbort`]
+/// (**UNVERIFIED** host stand-in; AI-assisted (Antigravity / remote zuhuPC worker)).
+pub const DEFAULT_STUCK_MAX_REPATHS: u32 = 1;
+
+/// Upper bound (seconds) on configurable replan cooldown (**UNVERIFIED** host safety bound).
+pub const MAX_STUCK_REPLAN_COOLDOWN_SEC: f64 = 60.0;
+
 /// Configuration for [`NavStuckDetector`] (**UNVERIFIED** host stand-in).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StuckRecoveryConfig {
@@ -2573,9 +3404,10 @@ pub enum StuckRecoveryAction {
     UnreachableAbort,
 }
 
-/// Deterministic stuck-detection and recovery-nudge controller for companions (Claptrap) and
-/// enemies traversing stairs, ship ramps, and uneven terrain (**UNVERIFIED** host stand-in;
-/// AI-assisted (Antigravity / Gemini 4 Neon Medium)).
+/// Deterministic stuck-detection, local obstacle sidestep, and cooldown-bounded replanning
+/// controller for companions (Claptrap) and enemies traversing stairs, narrow doorways, ship
+/// ramps, and uneven terrain (**UNVERIFIED** host stand-in;
+/// AI-assisted (Antigravity / Gemini 4 Neon Medium; Wave 9B hardening: Antigravity / remote zuhuPC worker)).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NavStuckDetector {
     anchor_pos: Option<V3>,
@@ -2583,6 +3415,10 @@ pub struct NavStuckDetector {
     nudge_attempts: u32,
     repath_attempts: u32,
     last_side_sign: f64,
+    replan_cooldown_sec: f64,
+    replan_cooldown_remaining_sec: f64,
+    max_repaths: u32,
+    total_replans_triggered: u32,
 }
 
 impl Default for NavStuckDetector {
@@ -2592,7 +3428,8 @@ impl Default for NavStuckDetector {
 }
 
 impl NavStuckDetector {
-    /// Creates an idle stuck detector with zero accumulated stall time.
+    /// Creates an idle stuck detector with zero accumulated stall time and default replan cooldown
+    /// ([`DEFAULT_STUCK_REPLAN_COOLDOWN_SEC`]).
     pub fn new() -> Self {
         Self {
             anchor_pos: None,
@@ -2600,16 +3437,123 @@ impl NavStuckDetector {
             nudge_attempts: 0,
             repath_attempts: 0,
             last_side_sign: -1.0,
+            replan_cooldown_sec: DEFAULT_STUCK_REPLAN_COOLDOWN_SEC,
+            replan_cooldown_remaining_sec: 0.0,
+            max_repaths: DEFAULT_STUCK_MAX_REPATHS,
+            total_replans_triggered: 0,
         }
     }
 
-    /// Resets anchor position, stall timer, and nudge/repath counters cleanly (e.g. on new goal).
+    /// Configures the minimum cooldown (seconds) enforced between consecutive A* replans
+    /// (sanitized into `0.0..=MAX_STUCK_REPLAN_COOLDOWN_SEC`; **UNVERIFIED** host stand-in).
+    pub fn with_replan_cooldown_sec(mut self, cooldown_sec: f64) -> Self {
+        self.replan_cooldown_sec = sanitize_non_neg(
+            cooldown_sec,
+            DEFAULT_STUCK_REPLAN_COOLDOWN_SEC,
+            MAX_STUCK_REPLAN_COOLDOWN_SEC,
+        );
+        self.replan_cooldown_remaining_sec =
+            self.replan_cooldown_remaining_sec.min(self.replan_cooldown_sec);
+        self
+    }
+
+    /// Configures how many cooldown-gated repath escalations are allowed before emitting
+    /// [`StuckRecoveryAction::UnreachableAbort`] (**UNVERIFIED** host stand-in).
+    pub fn with_max_repaths(mut self, max_repaths: u32) -> Self {
+        self.max_repaths = max_repaths;
+        self
+    }
+
+    /// Configured replan cooldown duration in seconds (**UNVERIFIED**).
+    pub fn replan_cooldown_sec(&self) -> f64 {
+        self.replan_cooldown_sec
+    }
+
+    /// Remaining cooldown (seconds) before another replan may fire (`0.0` = ready; **UNVERIFIED**).
+    pub fn replan_cooldown_remaining_sec(&self) -> f64 {
+        self.replan_cooldown_remaining_sec
+    }
+
+    /// True when the replan cooldown has elapsed so an A* replan is permitted (**UNVERIFIED**).
+    pub fn can_replan(&self) -> bool {
+        self.replan_cooldown_remaining_sec <= 0.0
+    }
+
+    /// Total cooldown-accepted replans triggered since construction or [`Self::reset`].
+    pub fn total_replans_triggered(&self) -> u32 {
+        self.total_replans_triggered
+    }
+
+    /// Advances only the replan cooldown timer by sanitized `dt_sec`.
+    pub fn tick_cooldown(&mut self, dt_sec: f64) {
+        let dt = sanitize_patrol_dt(dt_sec);
+        if dt > 0.0 {
+            let cur = sanitize_non_neg(
+                self.replan_cooldown_remaining_sec,
+                0.0,
+                MAX_STUCK_REPLAN_COOLDOWN_SEC,
+            );
+            self.replan_cooldown_remaining_sec = (cur - dt).max(0.0);
+        }
+    }
+
+    /// Records that a replan just executed, arming the replan cooldown and clearing accumulated
+    /// stall elapsed time so the fresh path gets a full observation window (**UNVERIFIED**).
+    pub fn mark_replanned(&mut self) {
+        self.replan_cooldown_remaining_sec = sanitize_non_neg(
+            self.replan_cooldown_sec,
+            DEFAULT_STUCK_REPLAN_COOLDOWN_SEC,
+            MAX_STUCK_REPLAN_COOLDOWN_SEC,
+        );
+        self.elapsed_sec = 0.0;
+        self.total_replans_triggered = self.total_replans_triggered.saturating_add(1);
+    }
+
+    /// Cooldown-gated [`find_path_astar`] wrapper: returns `None` immediately without invoking A*
+    /// while [`Self::replan_cooldown_remaining_sec`] is still active, or invokes A* once and arms
+    /// the replan cooldown (**UNVERIFIED** host stand-in).
+    pub fn try_replan_astar(
+        &mut self,
+        graph: &AiMoveNodeGraph,
+        start_node: usize,
+        goal_node: usize,
+        cfg: &AStarConfig,
+    ) -> Option<AStarPathResult> {
+        if !self.can_replan() {
+            return None;
+        }
+        self.mark_replanned();
+        Some(find_path_astar(graph, start_node, goal_node, cfg))
+    }
+
+    /// Cooldown-gated [`NavMap::find_path_with_limits`] wrapper: returns `None` immediately while
+    /// replan cooldown is active so blocked pawns never thrash triangle-mesh A* every frame
+    /// (**UNVERIFIED** host stand-in).
+    pub fn try_replan_navmesh(
+        &mut self,
+        nav_map: &NavMap,
+        start: V3,
+        end: V3,
+        radius: f64,
+        limits: &NavTraversalLimits,
+    ) -> Option<Result<NavPath, NavError>> {
+        if !self.can_replan() {
+            return None;
+        }
+        self.mark_replanned();
+        Some(nav_map.find_path_with_limits(start, end, radius, limits))
+    }
+
+    /// Resets anchor position, stall timer, cooldown, and nudge/repath counters cleanly (e.g. on
+    /// a brand-new goal), while preserving configured `replan_cooldown_sec` and `max_repaths`.
     pub fn reset(&mut self) {
         self.anchor_pos = None;
         self.elapsed_sec = 0.0;
         self.nudge_attempts = 0;
         self.repath_attempts = 0;
         self.last_side_sign = -1.0;
+        self.replan_cooldown_remaining_sec = 0.0;
+        self.total_replans_triggered = 0;
     }
 
     /// Number of lateral recovery nudges emitted since the last progress or reset.
@@ -2628,8 +3572,40 @@ impl NavStuckDetector {
         self.nudge_attempts > 0 || self.repath_attempts > 0
     }
 
+    fn compute_sidestep_velocity(&mut self, desired_dir_xy: [f64; 2], nudge_speed: f64) -> [f64; 2] {
+        if !self.last_side_sign.is_finite() || self.last_side_sign == 0.0 {
+            self.last_side_sign = -1.0;
+        }
+        self.last_side_sign = -self.last_side_sign;
+        let (ux, uy) = if desired_dir_xy[0].is_finite() && desired_dir_xy[1].is_finite() {
+            let len_sq =
+                desired_dir_xy[0] * desired_dir_xy[0] + desired_dir_xy[1] * desired_dir_xy[1];
+            if len_sq.is_finite() && len_sq > 1e-10 {
+                let inv = 1.0 / sqrt_f64(len_sq);
+                (desired_dir_xy[0] * inv, desired_dir_xy[1] * inv)
+            } else {
+                (1.0, 0.0)
+            }
+        } else {
+            (1.0, 0.0)
+        };
+        let vx = -uy * self.last_side_sign * nudge_speed;
+        let vy = ux * self.last_side_sign * nudge_speed;
+        [
+            if vx.is_finite() { vx } else { 0.0 },
+            if vy.is_finite() { vy } else { 0.0 },
+        ]
+    }
+
     /// Advances stuck detection by `dt_sec` and returns a deterministic [`StuckRecoveryAction`].
-    /// Non-finite coordinates, direction vectors, or `dt_sec <= 0.0` are safely ignored.
+    ///
+    /// - Measures horizontal (XY) progress over `cfg.stuck_window_sec` (default `0.75 s`), so
+    ///   in-place vertical jitter cannot mask a stuck pawn.
+    /// - Emits alternating perpendicular obstacle-sidestep nudges up to `cfg.max_nudges`, then
+    ///   escalates to [`StuckRecoveryAction::RepathRequested`] gated by `replan_cooldown_sec` so
+    ///   A* never thrashes every frame; if a stall recurs while cooldown is active, emits a
+    ///   bounded lateral sidestep instead of firing another immediate replan.
+    /// - Non-finite coordinates, direction vectors, or `dt_sec <= 0.0` are safely ignored.
     pub fn update(
         &mut self,
         current_pos: V3,
@@ -2638,6 +3614,24 @@ impl NavStuckDetector {
         cfg: &StuckRecoveryConfig,
         dt_sec: f64,
     ) -> StuckRecoveryAction {
+        self.elapsed_sec = sanitize_non_neg(self.elapsed_sec, 0.0, 60.0);
+        self.replan_cooldown_sec = sanitize_non_neg(
+            self.replan_cooldown_sec,
+            DEFAULT_STUCK_REPLAN_COOLDOWN_SEC,
+            MAX_STUCK_REPLAN_COOLDOWN_SEC,
+        );
+        self.replan_cooldown_remaining_sec = sanitize_non_neg(
+            self.replan_cooldown_remaining_sec,
+            0.0,
+            MAX_STUCK_REPLAN_COOLDOWN_SEC,
+        );
+
+        let dt = sanitize_patrol_dt(dt_sec);
+        if dt > 0.0 {
+            self.replan_cooldown_remaining_sec =
+                (self.replan_cooldown_remaining_sec - dt).max(0.0);
+        }
+
         if !is_attempting_move || !is_finite_v3(current_pos) {
             self.anchor_pos = if is_finite_v3(current_pos) {
                 Some(current_pos)
@@ -2648,7 +3642,6 @@ impl NavStuckDetector {
             return StuckRecoveryAction::Clear;
         }
 
-        let dt = sanitize_patrol_dt(dt_sec);
         if dt <= 0.0 {
             return StuckRecoveryAction::Clear;
         }
@@ -2682,35 +3675,32 @@ impl NavStuckDetector {
 
         if self.nudge_attempts < cfg.max_nudges {
             self.nudge_attempts = self.nudge_attempts.saturating_add(1);
-            self.last_side_sign = -self.last_side_sign;
-            let (ux, uy) = if desired_dir_xy[0].is_finite() && desired_dir_xy[1].is_finite() {
-                let len_sq =
-                    desired_dir_xy[0] * desired_dir_xy[0] + desired_dir_xy[1] * desired_dir_xy[1];
-                if len_sq.is_finite() && len_sq > 1e-10 {
-                    let inv = 1.0 / sqrt_f64(len_sq);
-                    (desired_dir_xy[0] * inv, desired_dir_xy[1] * inv)
-                } else {
-                    (1.0, 0.0)
-                }
-            } else {
-                (1.0, 0.0)
-            };
-            // Perpendicular lateral nudge alternating left/right.
-            let vx = -uy * self.last_side_sign * nudge_speed;
-            let vy = ux * self.last_side_sign * nudge_speed;
+            let velocity_xy = self.compute_sidestep_velocity(desired_dir_xy, nudge_speed);
             return StuckRecoveryAction::Nudge {
-                velocity_xy: [vx, vy],
+                velocity_xy,
                 attempt: self.nudge_attempts,
             };
         }
 
-        if self.repath_attempts == 0 {
-            self.repath_attempts = 1;
-            self.nudge_attempts = 0;
-            StuckRecoveryAction::RepathRequested
-        } else {
-            StuckRecoveryAction::UnreachableAbort
+        if self.repath_attempts < self.max_repaths {
+            if self.replan_cooldown_remaining_sec <= 0.0 {
+                self.repath_attempts = self.repath_attempts.saturating_add(1);
+                self.nudge_attempts = 0;
+                self.replan_cooldown_remaining_sec = self.replan_cooldown_sec;
+                self.total_replans_triggered = self.total_replans_triggered.saturating_add(1);
+                return StuckRecoveryAction::RepathRequested;
+            }
+            // Replan cooldown still active: emit a bounded local obstacle sidestep instead of
+            // thrashing A* back-to-back.
+            self.nudge_attempts = self.nudge_attempts.saturating_add(1);
+            let velocity_xy = self.compute_sidestep_velocity(desired_dir_xy, nudge_speed);
+            return StuckRecoveryAction::Nudge {
+                velocity_xy,
+                attempt: self.nudge_attempts,
+            };
         }
+
+        StuckRecoveryAction::UnreachableAbort
     }
 }
 
