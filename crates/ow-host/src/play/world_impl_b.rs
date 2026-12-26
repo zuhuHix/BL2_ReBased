@@ -1197,6 +1197,8 @@ impl PlayWorld {
         if xp == 0 {
             return;
         }
+        let prev_need = xp_required_for_next_level(self.player_level).max(1) as f32;
+        let prev_frac = ((self.player_experience.max(0) as f32) / prev_need).clamp(0.0, 1.0);
         self.player_experience = self.player_experience.saturating_add(i64::from(xp));
         if emit_floating_popup {
             if self.xp_popups.len() >= 6 {
@@ -1222,6 +1224,9 @@ impl PlayWorld {
                 break;
             }
         }
+        let new_need = xp_required_for_next_level(self.player_level).max(1) as f32;
+        let new_frac = ((self.player_experience.max(0) as f32) / new_need).clamp(0.0, 1.0);
+        self.notify_wave17_xp_gain(prev_frac, new_frac, xp, leveled_up, self.player_level);
         if let Some(mission) = self.sanctuary_mission.as_mut() {
             let need = xp_required_for_next_level(self.player_level).max(1);
             let pct = ((self.player_experience.max(0) * 100) / need).clamp(0, 99) as u8;
@@ -7688,6 +7693,9 @@ impl PlayWorld {
                 }) {
                     merge_coat(&mut best, StatusEffectKind::Burn, 1.0);
                 }
+                if let Some(aura_elem) = enemy.effective_attack_element() {
+                    merge_coat(&mut best, status_from_ai_dot(aura_elem), 1.0);
+                }
                 let canonical_name = world_enemy_target_name(entity_id);
                 for lookup in [canonical_name.as_str(), actor_id.as_str()] {
                     if let Some(obj) = self.target_registry.find_by_name(lookup) {
@@ -9157,8 +9165,16 @@ impl PlayWorld {
             }
         }
 
-        // 3. EarlyCampaign objective beacons & story turn-in targets.
+        // 3. Wave 16 (#1390) 4-map First-Hour chapter 3D mission markers + EarlyCampaign beacons.
         if let Some(ec) = self.early_campaign.as_ref() {
+            for marker in ec.active_chapter_world_mission_markers(eye, bob_phase) {
+                if out.len() >= MAX_WORLD_MISSION_MARKERS {
+                    break;
+                }
+                if marker.world_pos.iter().all(|c| c.is_finite()) {
+                    out.push(marker);
+                }
+            }
             let is_turn_in = early_tracker.is_some_and(|t| t.turn_in);
             let default_label = early_tracker
                 .map(|t| t.mission.clone())
@@ -9171,6 +9187,14 @@ impl PlayWorld {
                     continue;
                 }
                 let pos = [beacon.position[0], beacon.position[1], beacon.position[2] + 92.0];
+                let already_near = out.iter().any(|m| {
+                    let dx = m.world_pos[0] - pos[0];
+                    let dy = m.world_pos[1] - pos[1];
+                    dx * dx + dy * dy < 64.0 * 64.0
+                });
+                if already_near {
+                    continue;
+                }
                 let kind = if is_turn_in {
                     WorldMissionMarkerKind::ReadyTurnIn
                 } else {

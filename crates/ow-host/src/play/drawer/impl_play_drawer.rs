@@ -93,6 +93,60 @@ thread_local! {
         const { RefCell::new(BTreeMap::new()) };
     static WAVE14_DRAWER_STATE_MAP: RefCell<BTreeMap<usize, DrawerWave14Entry>> =
         const { RefCell::new(BTreeMap::new()) };
+    static WAVE17_DRAWER_STATE_MAP: RefCell<BTreeMap<usize, DrawerWave17Entry>> =
+        const { RefCell::new(BTreeMap::new()) };
+}
+
+/// ABA-safe `Weak`-liveness-pruned per-[`PlayDrawer`] Wave 17C–20C live state (`UNVERIFIED`).
+pub(super) struct DrawerWave17Entry {
+    owner: std::rc::Weak<RefCell<PlayDrawReport>>,
+    pub(super) boss_bars: Vec<crate::overlay::BossHealthBarView>,
+    pub(super) skill_buffs: Vec<crate::overlay::HudBuffIconEntry>,
+    pub(super) xp_gain_pulse: crate::overlay::XpBarGainPulse,
+    pub(super) player_level: u32,
+    pub(super) music_signals: crate::audio::cues::MusicIntensitySignals,
+    pub(super) dialogue_duck_hint: bool,
+    pub(super) dialogue_duck: crate::audio::DialogueDuckEnvelope,
+    pub(super) last_dialogue_duck_gain: f32,
+    pub(super) headless_music_machine: crate::audio::cues::DynamicMusicStateMachine,
+    pub(super) last_music_state: crate::audio::cues::MusicIntensityState,
+    pub(super) kiosk_visual: Option<crate::fast_travel_station::FastTravelKioskVisualOutput>,
+    pub(super) inspect_rim_light: Option<crate::inventory_scene::InspectRimLight>,
+    pub(super) total_vfx_dispatched: usize,
+    pub(super) total_skinned_fx_applied: usize,
+    pub(super) graphics_toggles: (bool, bool, bool, crate::pause_movie::ShadowQualityPreset),
+}
+
+impl DrawerWave17Entry {
+    fn new(report: &Rc<RefCell<PlayDrawReport>>) -> Self {
+        Self {
+            owner: Rc::downgrade(report),
+            boss_bars: Vec::new(),
+            skill_buffs: Vec::new(),
+            xp_gain_pulse: crate::overlay::XpBarGainPulse::new(),
+            player_level: 1,
+            music_signals: crate::audio::cues::MusicIntensitySignals::default(),
+            dialogue_duck_hint: false,
+            dialogue_duck: crate::audio::DialogueDuckEnvelope::new(),
+            last_dialogue_duck_gain: 1.0,
+            headless_music_machine: crate::audio::cues::DynamicMusicStateMachine::new(),
+            last_music_state: crate::audio::cues::MusicIntensityState::Explore,
+            kiosk_visual: None,
+            inspect_rim_light: None,
+            total_vfx_dispatched: 0,
+            total_skinned_fx_applied: 0,
+            graphics_toggles: (
+                true,
+                true,
+                true,
+                crate::pause_movie::ShadowQualityPreset::High,
+            ),
+        }
+    }
+
+    fn is_live_for(&self, report: &Rc<RefCell<PlayDrawReport>>) -> bool {
+        self.owner.strong_count() > 0 && std::ptr::eq(self.owner.as_ptr(), Rc::as_ptr(report))
+    }
 }
 
 /// ABA-safe `Weak`-liveness-pruned per-[`PlayDrawer`] Wave 14C + 15C live state (`UNVERIFIED`).
@@ -148,6 +202,20 @@ pub(super) fn read_wave14_drawer_markers(
             .filter(|entry| entry.is_live_for(report))
             .map(|entry| entry.world_mission_markers.clone())
             .unwrap_or_default()
+    })
+}
+
+pub(super) fn read_wave17_drawer_boss_bars(
+    report: &Rc<RefCell<PlayDrawReport>>,
+    key: usize,
+) -> (Vec<crate::overlay::BossHealthBarView>, u32) {
+    WAVE17_DRAWER_STATE_MAP.with(|map| {
+        let guard = map.borrow();
+        guard
+            .get(&key)
+            .filter(|entry| entry.is_live_for(report))
+            .map(|entry| (entry.boss_bars.clone(), entry.player_level.max(1)))
+            .unwrap_or_else(|| (Vec::new(), 1))
     })
 }
 
@@ -3523,6 +3591,253 @@ impl PlayDrawer {
         })
     }
 
+    pub(super) fn with_wave17_drawer_mut<R>(
+        &self,
+        f: impl FnOnce(&mut DrawerWave17Entry) -> R,
+    ) -> R {
+        let key = Rc::as_ptr(&self.report) as usize;
+        WAVE17_DRAWER_STATE_MAP.with(|map| {
+            let mut guard = map.borrow_mut();
+            guard.retain(|_, entry| entry.owner.strong_count() > 0);
+            let needs_fresh = guard
+                .get(&key)
+                .is_none_or(|entry| !entry.is_live_for(&self.report));
+            if needs_fresh {
+                guard.insert(key, DrawerWave17Entry::new(&self.report));
+            }
+            if let Some(entry) = guard.get_mut(&key) {
+                f(entry)
+            } else {
+                let mut fallback = DrawerWave17Entry::new(&self.report);
+                f(&mut fallback)
+            }
+        })
+    }
+
+    pub(super) fn with_wave17_drawer_ref<R>(
+        &self,
+        f: impl FnOnce(Option<&DrawerWave17Entry>) -> R,
+    ) -> R {
+        let key = Rc::as_ptr(&self.report) as usize;
+        WAVE17_DRAWER_STATE_MAP.with(|map| {
+            let guard = map.borrow();
+            let live = guard
+                .get(&key)
+                .filter(|entry| entry.is_live_for(&self.report));
+            f(live)
+        })
+    }
+
+    /// Number of live (non-dropped) per-drawer Wave 17C–20C state entries on the current thread
+    /// after pruning dead `Weak` owners (`UNVERIFIED` diagnostic helper).
+    pub fn live_wave17_drawer_state_entries() -> usize {
+        WAVE17_DRAWER_STATE_MAP.with(|map| {
+            let mut guard = map.borrow_mut();
+            guard.retain(|_, entry| entry.owner.strong_count() > 0);
+            guard.len()
+        })
+    }
+
+    /// Ingests one frame's [`super::super::wave17_20_glue::Wave17BridgeFrame`] into [`PlayDrawer`]:
+    /// dispatches Wave 20 VFX spawners into `self.vfx_state`, updates dual boss bars, Maya
+    /// 10-skill buff strip, XP gain pulse, dynamic music signals, kiosk visual state, 3D inspect
+    /// rim light, and graphics toggle telemetry (`UNVERIFIED` host stand-in).
+    pub(super) fn ingest_wave17_bridge_frame(
+        &mut self,
+        frame: super::super::wave17_20_glue::Wave17BridgeFrame,
+    ) {
+        let spawned_vfx =
+            draw_world::dispatch_wave17_vfx_events(&mut self.vfx_state, &frame.vfx_events);
+        self.with_wave17_drawer_mut(|entry| {
+            entry.boss_bars = frame.boss_bars;
+            entry.skill_buffs = frame.skill_buffs;
+            entry.xp_gain_pulse = frame.xp_gain_pulse;
+            entry.player_level = frame.player_level.max(1);
+            entry.music_signals = frame.music_signals;
+            entry.dialogue_duck_hint = frame.dialogue_duck_hint;
+            entry.kiosk_visual = frame.kiosk_visual;
+            entry.inspect_rim_light = frame.inspect_rim_light;
+            entry.total_vfx_dispatched = entry.total_vfx_dispatched.saturating_add(spawned_vfx);
+            entry.graphics_toggles = (
+                frame.ssao_enabled,
+                frame.bloom_enabled,
+                frame.ink_outlines_enabled,
+                frame.shadow_quality,
+            );
+        });
+    }
+
+    /// Evaluates GPU [`crate::anim::gpu::SkinnedMesh`] elemental death dissolve & hit-flash
+    /// parameters `(dissolve_vec4, hit_flash_vec4)` for `actor_id` from live drawer dissolve &
+    /// hit-reaction flash states (`#1406`; `UNVERIFIED`).
+    pub fn eval_actor_skinned_fx_params(&self, actor_id: &str) -> ([f32; 4], [f32; 4]) {
+        self.with_wave14_drawer_ref(|e| {
+            let Some(st) = e else {
+                return ([0.0; 4], [0.0; 4]);
+            };
+            let dissolve = st.dissolve_states.get(actor_id).map_or([0.0; 4], |d| {
+                let (rim, _) = d.to_dissolve_uniforms();
+                crate::anim::gpu::sanitize_dissolve_params(d.progress, [rim[0], rim[1], rim[2]])
+            });
+            let flash = st.hit_flashes.get(actor_id).map_or([0.0; 4], |f| {
+                if f.is_active() {
+                    let rgb = f.emissive_boost_rgb();
+                    crate::anim::gpu::sanitize_hit_flash_params(f.flash_intensity, rgb)
+                } else {
+                    [0.0; 4]
+                }
+            });
+            (dissolve, flash)
+        })
+    }
+
+    /// Drives [`crate::anim::gpu::SkinnedMesh::set_death_dissolve`] and
+    /// [`crate::anim::gpu::SkinnedMesh::set_hit_flash`] directly from live drawer hit-reaction
+    /// flashes & elemental death dissolve states for `actor_id` (`#1406`; `UNVERIFIED`).
+    pub fn apply_live_skinned_fx_to_mesh(
+        &self,
+        actor_id: &str,
+        mesh: &mut crate::anim::gpu::SkinnedMesh,
+    ) -> ([f32; 4], [f32; 4]) {
+        let (dissolve, flash) = self.eval_actor_skinned_fx_params(actor_id);
+        mesh.set_death_dissolve(dissolve[3], [dissolve[0], dissolve[1], dissolve[2]]);
+        mesh.set_hit_flash(flash[3], [flash[0], flash[1], flash[2]]);
+        if dissolve[3] > 0.0 || flash[3] > 0.0 {
+            self.with_wave17_drawer_mut(|entry| {
+                entry.total_skinned_fx_applied = entry.total_skinned_fx_applied.saturating_add(1);
+            });
+        }
+        (mesh.death_dissolve(), mesh.hit_flash())
+    }
+
+    /// Applies Pause Graphics Toggles (`ssao_enabled`, `bloom_enabled`, `ink_outlines_enabled`,
+    /// `shadow_quality`) from `self.user_options` directly onto `self.renderer`'s
+    /// [`crate::postprocess::PostProcessPass`] (`#1399`; `UNVERIFIED`).
+    pub(super) fn sync_wave17_graphics_toggles_to_renderer(&mut self) {
+        let opts = self.user_options.sanitized();
+        if let Some(renderer) = self.renderer.as_mut() {
+            let pp = renderer.post_process_mut();
+            pp.set_ssao_enabled(opts.ssao_enabled);
+            pp.set_bloom_enabled(opts.bloom_enabled);
+            let mut overrides = crate::postprocess::PostProcessLiveOverrides::default();
+            if !opts.ink_outlines_enabled {
+                overrides.ink_overrides = Some(crate::postprocess::InkLiveOverrides {
+                    ink_strength: Some(0.0),
+                    depth_threshold_scale: None,
+                    normal_threshold_scale: None,
+                    far_fade_start_uu: None,
+                    far_fade_end_uu: None,
+                });
+            }
+            if !opts.ssao_enabled {
+                overrides.ssao_strength = Some(0.0);
+            }
+            if !opts.bloom_enabled {
+                overrides.bloom_intensity = Some(0.0);
+            }
+            if !overrides.is_empty() {
+                pp.set_live_overrides(overrides);
+            } else {
+                pp.set_live_overrides(crate::postprocess::PostProcessLiveOverrides::default());
+            }
+        }
+        self.with_wave17_drawer_mut(|entry| {
+            entry.graphics_toggles = (
+                opts.ssao_enabled,
+                opts.bloom_enabled,
+                opts.ink_outlines_enabled,
+                opts.shadow_quality,
+            );
+        });
+    }
+
+    /// Returns the drawer's active dual boss health/shield/status bars (`#1419`; `UNVERIFIED`).
+    pub fn active_boss_health_bars(&self) -> Vec<crate::overlay::BossHealthBarView> {
+        self.with_wave17_drawer_ref(|e| e.map_or_else(Vec::new, |st| st.boss_bars.clone()))
+    }
+
+    /// Returns the drawer's active Maya 10-skill buff strip (`#1419`; `UNVERIFIED`).
+    pub fn active_skill_buff_strip(&self) -> Vec<crate::overlay::HudBuffIconEntry> {
+        self.with_wave17_drawer_ref(|e| e.map_or_else(Vec::new, |st| st.skill_buffs.clone()))
+    }
+
+    /// Returns the drawer's active XP bar gain pulse (`#1419`; `UNVERIFIED`).
+    pub fn active_xp_bar_gain_pulse(&self) -> crate::overlay::XpBarGainPulse {
+        self.with_wave17_drawer_ref(|e| {
+            e.map_or_else(crate::overlay::XpBarGainPulse::new, |st| {
+                st.xp_gain_pulse.clone()
+            })
+        })
+    }
+
+    /// Returns the drawer's active [`crate::audio::cues::MusicIntensityState`] (`#1420`).
+    pub fn active_music_intensity_state(&self) -> crate::audio::cues::MusicIntensityState {
+        if let Some(audio) = self.audio.as_ref() {
+            return audio.music_intensity_state();
+        }
+        self.with_wave17_drawer_ref(|e| {
+            e.map_or(
+                crate::audio::cues::MusicIntensityState::Explore,
+                |st| st.last_music_state,
+            )
+        })
+    }
+
+    /// Returns the active `-4.5 dB` ECHO/Dialogue priority ducking gain (`#1420`; `UNVERIFIED`).
+    pub fn active_dialogue_duck_gain(&self) -> f32 {
+        self.with_wave17_drawer_ref(|e| e.map_or(1.0, |st| st.last_dialogue_duck_gain))
+    }
+
+    /// Returns the most recent Fast Travel kiosk animator visual output (`#1401`).
+    pub fn active_kiosk_visual_output(
+        &self,
+    ) -> Option<crate::fast_travel_station::FastTravelKioskVisualOutput> {
+        self.with_wave17_drawer_ref(|e| e.and_then(|st| st.kiosk_visual))
+    }
+
+    /// Returns the active 3D Inspect rarity rim light (`#1413`).
+    pub fn active_inspect_rim_light(&self) -> Option<crate::inventory_scene::InspectRimLight> {
+        self.with_wave17_drawer_ref(|e| e.and_then(|st| st.inspect_rim_light))
+    }
+
+    /// Returns the active Pause Graphics Toggles `(ssao, bloom, ink_outlines, shadow_quality)` (`#1399`).
+    pub fn active_graphics_toggles(
+        &self,
+    ) -> (bool, bool, bool, crate::pause_movie::ShadowQualityPreset) {
+        self.with_wave17_drawer_ref(|e| {
+            e.map_or(
+                (
+                    self.user_options.ssao_enabled,
+                    self.user_options.bloom_enabled,
+                    self.user_options.ink_outlines_enabled,
+                    self.user_options.shadow_quality,
+                ),
+                |st| st.graphics_toggles,
+            )
+        })
+    }
+
+    /// Returns the current elapsed seconds fed into `WorldPickupMeshLayer::set_beam_fx_elapsed_s`
+    /// (`#1407`; `UNVERIFIED`).
+    pub fn loot_beam_fx_elapsed_s(&self) -> f32 {
+        self.world_pickups.beam_fx_elapsed_s()
+    }
+
+    /// Diagnostic counters `(wave20_vfx_dispatched, skinned_fx_applied, active_boss_bars,
+    /// active_skill_buffs)` for E2E verification (`UNVERIFIED`).
+    pub fn wave17_drawer_diagnostics(&self) -> (usize, usize, usize, usize) {
+        self.with_wave17_drawer_ref(|e| {
+            e.map_or((0, 0, 0, 0), |st| {
+                (
+                    st.total_vfx_dispatched,
+                    st.total_skinned_fx_applied,
+                    st.boss_bars.len(),
+                    st.skill_buffs.len(),
+                )
+            })
+        })
+    }
+
     /// Read-only access to the drawer's manufacturer-tuned [`crate::viewmodel::FiringGlowImpulse`].
     pub fn firing_glow_impulse(&self) -> &crate::viewmodel::FiringGlowImpulse {
         &self.firing_glow_impulse
@@ -3751,6 +4066,7 @@ impl PlayDrawer {
         if let Some(bridge) = self.action_bridge.as_ref() {
             bridge.set_user_options(&sanitized);
         }
+        self.sync_wave17_graphics_toggles_to_renderer();
         if self.last_applied_options_rev == 0 {
             self.last_applied_options_rev = 1;
         }

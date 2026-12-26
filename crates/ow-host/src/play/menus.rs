@@ -1597,6 +1597,7 @@ impl PlayWorld {
                         self.saved_campaign_state = Some(normalized.campaign.clone());
                         if self.early_campaign.is_some() {
                             self.rebuild_early_campaign_for_current_map();
+                            let _ = self.sanitize_active_campaign_for_reload();
                         }
                     }
                 }

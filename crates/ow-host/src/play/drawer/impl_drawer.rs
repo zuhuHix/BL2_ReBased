@@ -1023,6 +1023,16 @@ impl Drawer for PlayDrawer {
             arms.begin_draw_raise();
         }
         self.tick_wave14_drawer_state(clamped_vfx_dt, snapshot.boss_intro_card.as_ref());
+        if let Some(w17_frame) = self
+            .action_bridge
+            .as_ref()
+            .and_then(super::super::wave17_20_glue::take_wave17_bridge_frame)
+        {
+            self.ingest_wave17_bridge_frame(w17_frame);
+        }
+        // Wave 18B (#1407): animate rarity-differentiated loot beams, crown glints, and hover/spin.
+        self.world_pickups
+            .set_beam_fx_elapsed_s(self.vfx_sim_time.as_secs_f32());
         let audio_dt = match self.audio_sim_time.replace(snapshot.sim_time) {
             Some(prev) => {
                 let raw = snapshot.sim_time.saturating_sub(prev).as_secs_f32();
@@ -1032,6 +1042,13 @@ impl Drawer for PlayDrawer {
         };
         let mut sound_volume_shelter_target: Option<f32> = None;
         let mut spatial_dispatched_count = 0usize;
+        let (w17_music_sig, w17_duck_hint) = self.with_wave17_drawer_ref(|e| {
+            e.map_or((Default::default(), false), |st| {
+                (st.music_signals, st.dialogue_duck_hint)
+            })
+        });
+        let mut w17_audio_music_update: Option<(crate::audio::cues::MusicIntensityState, bool)> =
+            None;
         if let Some(audio) = &mut self.audio {
             audio.tick_cue_cooldowns(audio_dt);
             audio.set_zone_music(snapshot.zone_music_track);
@@ -1214,7 +1231,9 @@ impl Drawer for PlayDrawer {
                         .or_else(|| self.weapons.as_ref().map(LoadoutVisuals::active_family))
                         .unwrap_or(WeaponFamily::Pistol);
                     let _ = audio.trigger_weapon_dry_fire(family);
-                } else if PlayAudioCue::WAVE14_SYNTH_CUES.contains(&cue) {
+                } else if PlayAudioCue::WAVE14_SYNTH_CUES.contains(&cue)
+                    || PlayAudioCue::WAVE20_SYNTH_CUES.contains(&cue)
+                {
                     let _ = audio.trigger_with_synth_fallback(cue);
                 } else {
                     let _ = audio.trigger_cue(cue);
@@ -1269,7 +1288,50 @@ impl Drawer for PlayDrawer {
                     self.played_eye_rip_cinematic_events.insert(key);
                 }
             }
+            // Wave 20 (#1420): always advance dynamic music state machine when any signal is
+            // active OR while decaying out of Combat / BossFight / VictoryStinger / AmbientTension
+            // so post-combat cooldown & victory stinger timers always decay cleanly back to
+            // `Explore` (`UNVERIFIED`).
+            if audio.music_intensity_state() != crate::audio::cues::MusicIntensityState::Explore
+                || w17_music_sig.boss_active
+                || w17_music_sig.boss_defeated
+                || w17_music_sig.combat_active
+                || w17_music_sig.tension_active
+            {
+                let _ = audio
+                    .music_intensity_machine_mut()
+                    .update(w17_music_sig, audio_dt);
+            }
+            let live_music_state = audio.music_intensity_state();
+            let dialogue_active = audio.engine().active_dialog().is_some()
+                || audio.engine().has_pending_dialog_audio()
+                || w17_duck_hint;
+            w17_audio_music_update = Some((live_music_state, dialogue_active));
             self.report.borrow_mut().audio = Some(audio.stats());
+        }
+        if let Some((live_music_state, dialogue_active)) = w17_audio_music_update {
+            self.with_wave17_drawer_mut(|entry| {
+                entry.last_music_state = live_music_state;
+                entry.last_dialogue_duck_gain = entry.dialogue_duck.step(dialogue_active, audio_dt);
+            });
+        } else {
+            // Headless / no-audio-device fallback: step persistent `DynamicMusicStateMachine` &
+            // `DialogueDuckEnvelope` across frames so Combat/BossFight/VictoryStinger cooldowns
+            // decay cleanly back to `Explore` (`#1420`).
+            let step_dt = if audio_dt.is_finite() && audio_dt > 0.0 {
+                audio_dt
+            } else {
+                1.0 / 60.0
+            };
+            self.with_wave17_drawer_mut(|entry| {
+                let _ = entry
+                    .headless_music_machine
+                    .update(entry.music_signals, step_dt);
+                entry.last_music_state = entry.headless_music_machine.state();
+                entry.last_dialogue_duck_gain = entry
+                    .dialogue_duck
+                    .step(entry.dialogue_duck_hint, step_dt);
+            });
         }
         if spatial_dispatched_count > 0 {
             self.with_wave14_drawer_mut(|entry| {
@@ -3042,6 +3104,22 @@ impl Drawer for PlayDrawer {
                 } else {
                     let _ = ui.clear_world_mission_markers();
                 }
+                let (w17_boss_bars, w17_player_level) = {
+                    let key = Rc::as_ptr(&self.report) as usize;
+                    super::impl_play_drawer::read_wave17_drawer_boss_bars(&self.report, key)
+                };
+                if self.hud_booted
+                    && self.boss_intro_card.is_none()
+                    && self.front_end_menu.is_none()
+                    && self.pause_menu.is_none()
+                    && self.inventory_ui.is_none()
+                    && self.vendor_ui.is_none()
+                    && !w17_boss_bars.is_empty()
+                {
+                    let _ = ui.sync_boss_bars(w17_player_level, &w17_boss_bars);
+                } else {
+                    let _ = ui.clear_boss_bars();
+                }
                 if self.inv_presentation.is_closing_fade(self.inventory_ui.is_some()) {
                     ui.encode_inventory_closing_fade(
                         encoder,
@@ -3270,6 +3348,30 @@ impl Drawer for PlayDrawer {
                     crate::down::ElementalScreenFxState::inactive()
                 };
                 let w14_markers = self.active_world_mission_markers();
+                let (w17_boss_bars, w17_skill_buffs, w17_xp_pulse, w17_player_level) =
+                    self.with_wave17_drawer_ref(|e| {
+                        e.map_or(
+                            (
+                                Vec::new(),
+                                Vec::new(),
+                                crate::overlay::XpBarGainPulse::new(),
+                                1u32,
+                            ),
+                            |st| {
+                                (
+                                    st.boss_bars.clone(),
+                                    st.skill_buffs.clone(),
+                                    st.xp_gain_pulse.clone(),
+                                    st.player_level.max(1),
+                                )
+                            },
+                        )
+                    });
+                let has_w17_hud = !boss_card_active
+                    && self.hud_booted
+                    && (!w17_boss_bars.is_empty()
+                        || !w17_skill_buffs.is_empty()
+                        || w17_xp_pulse.is_active());
                 if has_wd3_scope
                     || (!bl2_minimap_ready && self.minimap.is_some())
                     || self.hitmarker.is_some()
@@ -3279,10 +3381,22 @@ impl Drawer for PlayDrawer {
                     || self.boss_intro_card.is_some()
                     || elemental_fx_state.is_active()
                     || (!boss_card_active && self.hud_booted && !w14_markers.is_empty())
+                    || has_w17_hud
                 {
                     let mut wd3 = OverlayRenderer::new();
                     if !boss_card_active && self.hud_booted && !w14_markers.is_empty() {
                         wd3.push_world_mission_markers(size, &vp, &w14_markers);
+                    }
+                    if !boss_card_active && self.hud_booted {
+                        if !w17_boss_bars.is_empty() {
+                            wd3.push_boss_health_bars(size, w17_player_level, &w17_boss_bars);
+                        }
+                        if !w17_skill_buffs.is_empty() {
+                            wd3.push_skill_buff_strip(size, &w17_skill_buffs);
+                        }
+                        if w17_xp_pulse.is_active() {
+                            wd3.push_xp_bar_gain_pulse(size, &w17_xp_pulse);
+                        }
                     }
                     if elemental_fx_state.is_active() {
                         wd3.push_elemental_screen_fx(size, &elemental_fx_state);
