@@ -922,6 +922,18 @@ pub(in crate::play) fn draw_world(
     );
     let mut draw_vfx = false;
     if let Some(vfx) = vfx_renderer.as_mut() {
+        // Wave 40: keep front-end `Menumap` podium frames strictly neutral on direct `draw_world`
+        // callers (e.g. screenshot capture) while preserving live `PlayDrawer::encode` fog, decal
+        // lighting, and soft-particle feathering on gameplay maps.
+        if menu_podium_avatar.is_some() {
+            sync_vfx_renderer_atmosphere_and_decal_lighting(
+                vfx,
+                crate::vfx::VfxAtmosphereFog::default(),
+                crate::vfx::VfxDecalLighting::default(),
+                0.0,
+                0.0,
+            );
+        }
         let [_, right_d, up_d] = rotator_axes(view.rotation);
         let right = [right_d[0] as f32, right_d[1] as f32, right_d[2] as f32];
         let up = [up_d[0] as f32, up_d[1] as f32, up_d[2] as f32];
@@ -1706,5 +1718,444 @@ pub(super) fn dispatch_wave17_vfx_events(
         }
     }
     spawned
+}
+
+// ------------------------------------------------------------------------------------------------
+// Wave 40: Live VFX HeightFog, persistent surface decal sun/sky/shadow lighting, and soft-particle
+// feathering wire-up (`#1531` -> `PlayDrawer`).
+//
+// AI-assisted (Antigravity / Gemini 4 Neon). Status: **UNVERIFIED** host-side VFX atmospheric &
+// surface decal lighting attenuation (AGENTS.md rules 4 & 7).
+// ------------------------------------------------------------------------------------------------
+
+/// Maximum per-channel linear sun irradiance forwarded to persistent surface decals so HDR sun
+/// spikes never blow out snow footprints or bullet holes (**UNVERIFIED** host-side clamp).
+const LIVE_VFX_DECAL_MAX_SUN_CHANNEL: f32 = 2.0;
+
+/// Maximum per-channel linear sky/ground hemisphere irradiance forwarded to persistent surface
+/// decals (**UNVERIFIED** host-side clamp).
+const LIVE_VFX_DECAL_MAX_HEMI_CHANNEL: f32 = 1.5;
+
+/// Minimum ambient floor multiplier applied to persistent surface decals in deep cliff/indoor
+/// shadow so decals remain legible without turning pitch black (**UNVERIFIED** host tuning).
+const LIVE_VFX_DECAL_MIN_AMBIENT_FLOOR: f32 = 0.14;
+
+fn sanitize_vfx_rgb_scaled(rgb: [f32; 3], scale: f32, max_channel: f32) -> [f32; 3] {
+    let s = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        0.0
+    };
+    let cap = if max_channel.is_finite() && max_channel > 0.0 {
+        max_channel
+    } else {
+        0.0
+    };
+    [
+        if rgb[0].is_finite() {
+            (rgb[0] * s).clamp(0.0, cap)
+        } else {
+            0.0
+        },
+        if rgb[1].is_finite() {
+            (rgb[1] * s).clamp(0.0, cap)
+        } else {
+            0.0
+        },
+        if rgb[2].is_finite() {
+            (rgb[2] * s).clamp(0.0, cap)
+        } else {
+            0.0
+        },
+    ]
+}
+
+fn rgb_peak_f32(rgb: [f32; 3]) -> f32 {
+    let r = if rgb[0].is_finite() && rgb[0] > 0.0 { rgb[0] } else { 0.0 };
+    let g = if rgb[1].is_finite() && rgb[1] > 0.0 { rgb[1] } else { 0.0 };
+    let b = if rgb[2].is_finite() && rgb[2] > 0.0 { rgb[2] } else { 0.0 };
+    r.max(g).max(b)
+}
+
+/// Builds a finite-guarded [`crate::vfx::VfxAtmosphereFog`] from the live frame's [`Lighting`]
+/// (which already reflects `DayNightCycle` progression and biome atmosphere tinting), optional
+/// [`crate::lighting::SceneLights`] active classic/exponential `HeightFog` components, and
+/// `camera_eye`.
+///
+/// Returns clean identity [`crate::vfx::VfxAtmosphereFog::default()`] (`T = 1.0`) on `Menumap`,
+/// untitled/empty map names, non-finite camera positions, or scenes with no active height fog.
+///
+/// **Status: UNVERIFIED** host-side VFX atmospheric fog wire-up.
+pub(in crate::play) fn build_live_vfx_atmosphere_fog(
+    map_name: &str,
+    lighting: &Lighting,
+    scene_lights: Option<&crate::lighting::SceneLights>,
+    camera_eye: [f32; 3],
+) -> crate::vfx::VfxAtmosphereFog {
+    if map_name.trim().is_empty() || is_front_end_menu_map(map_name) {
+        return crate::vfx::VfxAtmosphereFog::default();
+    }
+    if !camera_eye.iter().all(|c| c.is_finite()) {
+        return crate::vfx::VfxAtmosphereFog::default();
+    }
+    if lighting.fog.has_scene_fog
+        && let Some(layer) = lighting.fog.bl2_active_fog
+    {
+        let clean = layer.sanitized();
+        if clean.max_opacity > 0.0 && clean.density > 0.0 {
+            return crate::vfx::VfxAtmosphereFog {
+                color_rgb: clean.color,
+                max_opacity: clean.max_opacity,
+                density: clean.density,
+                height_z: clean.height,
+                height_falloff: clean.height_falloff,
+                start_distance: clean.start,
+                extinction_distance: if clean.is_slab {
+                    clean.extinction_distance
+                } else {
+                    0.0
+                },
+                is_slab: clean.is_slab,
+            }
+            .sanitized();
+        }
+    }
+    if lighting.fog.max_opacity.is_finite()
+        && lighting.fog.max_opacity > 0.0
+        && lighting.fog.density.is_finite()
+        && lighting.fog.density > 0.0
+    {
+        return crate::vfx::VfxAtmosphereFog {
+            color_rgb: lighting.fog.color,
+            max_opacity: lighting.fog.max_opacity,
+            density: lighting.fog.density,
+            height_z: lighting.fog.height,
+            height_falloff: lighting.fog.height_falloff,
+            start_distance: lighting.fog.start,
+            extinction_distance: if lighting.fog.is_slab {
+                lighting.fog.extinction_distance
+            } else {
+                0.0
+            },
+            is_slab: lighting.fog.is_slab,
+        }
+        .sanitized();
+    }
+    if let Some(lights) = scene_lights {
+        let active_fogs = lights.active_height_fogs();
+        let chosen = active_fogs
+            .iter()
+            .find(|hf| hf.density.is_finite() && hf.density > 0.0)
+            .or_else(|| {
+                lights
+                    .height_fog
+                    .as_ref()
+                    .filter(|hf| !hf.kismet_activated && hf.density.is_finite() && hf.density > 0.0)
+            });
+        if let Some(hf) = chosen {
+            let brightness = if hf.brightness.is_finite() && hf.brightness > 0.0 {
+                hf.brightness
+            } else {
+                1.0
+            };
+            let color_rgb = [
+                hf.color[0] * brightness,
+                hf.color[1] * brightness,
+                hf.color[2] * brightness,
+            ];
+            let max_opacity = hf
+                .max_opacity
+                .filter(|v| v.is_finite())
+                .map_or(1.0, |v| v.clamp(0.0, 1.0));
+            let is_slab = !hf.is_exponential;
+            let height_falloff = if hf.is_exponential {
+                hf.height_falloff
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .unwrap_or(0.0002)
+            } else {
+                0.0
+            };
+            let extinction_distance = if is_slab
+                && hf.extinction_distance.is_finite()
+                && hf.extinction_distance > 0.0
+            {
+                hf.extinction_distance
+            } else {
+                0.0
+            };
+            return crate::vfx::VfxAtmosphereFog {
+                color_rgb,
+                max_opacity,
+                density: hf.density,
+                height_z: hf.height,
+                height_falloff,
+                start_distance: hf.start_distance,
+                extinction_distance,
+                is_slab,
+            }
+            .sanitized();
+        }
+    }
+    crate::vfx::VfxAtmosphereFog::default()
+}
+
+/// Builds a finite-guarded [`crate::vfx::VfxDecalLighting`] from live [`Lighting`] /
+/// [`crate::lighting::SceneLights`] sun direction/irradiance, upper/lower sky hemisphere bounce,
+/// and indoor/outdoor `weather_exposure` attenuation (`1.0` = sunlit exterior, `0.0` = sheltered
+/// interior / deep cliff shadow).
+///
+/// Returns clean identity [`crate::vfx::VfxDecalLighting::default()`] (`enabled = false`) on
+/// `Menumap`, untitled/empty scenes, or unlit scenes.
+///
+/// **Status: UNVERIFIED** clean-room host-side lighting attenuation for persistent surface decals
+/// (`BulletHole`, `ScorchRing`, `BloodSplat`, `IceCrack`, `SnowFootprint`).
+pub(in crate::play) fn build_live_vfx_decal_lighting(
+    map_name: &str,
+    lighting: &Lighting,
+    scene_lights: Option<&crate::lighting::SceneLights>,
+    weather_exposure: f32,
+) -> crate::vfx::VfxDecalLighting {
+    if map_name.trim().is_empty() || is_front_end_menu_map(map_name) {
+        return crate::vfx::VfxDecalLighting::default();
+    }
+    let exposure_01 = if weather_exposure.is_finite() {
+        weather_exposure.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let scene_exposure = if lighting.exposure.is_finite() && lighting.exposure > 0.0 {
+        lighting.exposure.clamp(0.15, 2.5)
+    } else {
+        1.0
+    };
+
+    let sun_dir = {
+        let sd = lighting.sun_direction;
+        let len_sq = f64::from(sd[0]) * f64::from(sd[0])
+            + f64::from(sd[1]) * f64::from(sd[1])
+            + f64::from(sd[2]) * f64::from(sd[2]);
+        if sd.iter().all(|c| c.is_finite()) && len_sq.is_finite() && len_sq > 1e-6 {
+            sd
+        } else if let Some(sun) = scene_lights.and_then(|l| l.sun.as_ref()) {
+            let toward = sun.toward();
+            if toward.iter().all(|c| c.is_finite()) {
+                [toward[0] as f32, toward[1] as f32, toward[2] as f32]
+            } else {
+                [0.0, 0.0, 1.0]
+            }
+        } else {
+            [0.0, 0.0, 1.0]
+        }
+    };
+
+    let mut sun_rgb =
+        sanitize_vfx_rgb_scaled(lighting.sun, scene_exposure, LIVE_VFX_DECAL_MAX_SUN_CHANNEL);
+    if rgb_peak_f32(sun_rgb) <= 1e-5
+        && let Some(sun) = scene_lights.and_then(|l| l.sun.as_ref())
+    {
+        sun_rgb = sanitize_vfx_rgb_scaled(
+            sun.color,
+            sun.brightness.max(0.0),
+            LIVE_VFX_DECAL_MAX_SUN_CHANNEL,
+        );
+    }
+
+    let mut sky_rgb = sanitize_vfx_rgb_scaled(
+        lighting.sky_upper,
+        scene_exposure,
+        LIVE_VFX_DECAL_MAX_HEMI_CHANNEL,
+    );
+    let mut ground_rgb = sanitize_vfx_rgb_scaled(
+        lighting.sky_lower,
+        scene_exposure,
+        LIVE_VFX_DECAL_MAX_HEMI_CHANNEL,
+    );
+    if rgb_peak_f32(sky_rgb) <= 1e-5
+        && let Some(sky) = scene_lights.and_then(|l| l.sky.as_ref())
+    {
+        sky_rgb = sanitize_vfx_rgb_scaled(
+            sky.color,
+            sky.brightness.max(0.0),
+            LIVE_VFX_DECAL_MAX_HEMI_CHANNEL,
+        );
+    }
+    if rgb_peak_f32(ground_rgb) <= 1e-5
+        && let Some(sky) = scene_lights.and_then(|l| l.sky.as_ref())
+    {
+        ground_rgb = sanitize_vfx_rgb_scaled(
+            sky.lower_color,
+            sky.lower_brightness.max(0.0),
+            LIVE_VFX_DECAL_MAX_HEMI_CHANNEL,
+        );
+    }
+
+    if rgb_peak_f32(sun_rgb) <= 1e-5
+        && rgb_peak_f32(sky_rgb) <= 1e-5
+        && rgb_peak_f32(ground_rgb) <= 1e-5
+    {
+        return crate::vfx::VfxDecalLighting::default();
+    }
+
+    // Attenuate exterior sky/ground hemisphere softly when sheltered indoors so decals inside
+    // Claptrap's Place or Sanctuary interiors match ambient shadow depth (UNVERIFIED host tuning).
+    let sky_indoor_scale = 0.45 + 0.55 * exposure_01;
+    let ground_indoor_scale = 0.55 + 0.45 * exposure_01;
+    sky_rgb = [
+        sky_rgb[0] * sky_indoor_scale,
+        sky_rgb[1] * sky_indoor_scale,
+        sky_rgb[2] * sky_indoor_scale,
+    ];
+    ground_rgb = [
+        ground_rgb[0] * ground_indoor_scale,
+        ground_rgb[1] * ground_indoor_scale,
+        ground_rgb[2] * ground_indoor_scale,
+    ];
+
+    crate::vfx::VfxDecalLighting {
+        sun_dir,
+        sun_color_rgb: sun_rgb,
+        sky_color_rgb: sky_rgb,
+        ground_color_rgb: ground_rgb,
+        shadow_visibility: exposure_01,
+        min_ambient_floor: LIVE_VFX_DECAL_MIN_AMBIENT_FLOOR,
+        enabled: true,
+    }
+    .sanitized()
+}
+
+/// Computes live `(soft_range_uu, near_fade_start_uu)` soft-particle feathering parameters from
+/// `ambient_vfx` via [`crate::ambient_vfx::recommended_weather_soft_particle_params`], returning
+/// `(0.0, 0.0)` on `Menumap`, untitled scenes, or when no ambient weather state is attached
+/// (**UNVERIFIED** host-side soft-particle approximation).
+pub(in crate::play) fn build_live_vfx_soft_particle_params(
+    map_name: &str,
+    ambient_vfx: Option<&AmbientVfxState>,
+) -> (f32, f32) {
+    if map_name.trim().is_empty() || is_front_end_menu_map(map_name) {
+        return (0.0, 0.0);
+    }
+    let Some(ambient) = ambient_vfx else {
+        return (0.0, 0.0);
+    };
+    crate::ambient_vfx::recommended_weather_soft_particle_params(
+        ambient.weather_mode(),
+        ambient.effective_outdoor_exposure(),
+    )
+}
+
+/// Pushes resolved atmospheric fog, persistent decal lighting, and soft-particle feathering
+/// parameters into [`VfxRenderer`] right before world VFX uniform upload.
+pub(in crate::play) fn sync_vfx_renderer_atmosphere_and_decal_lighting(
+    vfx: &mut VfxRenderer,
+    fog: crate::vfx::VfxAtmosphereFog,
+    decal: crate::vfx::VfxDecalLighting,
+    soft_range_uu: f32,
+    near_fade_start_uu: f32,
+) {
+    vfx.set_atmosphere_fog(fog);
+    vfx.set_decal_lighting(decal);
+    vfx.set_soft_particle_range(soft_range_uu, near_fade_start_uu);
+}
+
+impl PlayDrawer {
+    /// Builds a finite-guarded [`crate::vfx::VfxAtmosphereFog`] from live [`Lighting`], optional
+    /// [`crate::lighting::SceneLights`], and `camera_eye` (`Menumap` and untitled scenes return
+    /// exact `T = 1.0` identity; **UNVERIFIED** host wire-up).
+    pub fn build_live_vfx_atmosphere_fog(
+        map_name: &str,
+        lighting: &Lighting,
+        scene_lights: Option<&crate::lighting::SceneLights>,
+        camera_eye: [f32; 3],
+    ) -> crate::vfx::VfxAtmosphereFog {
+        build_live_vfx_atmosphere_fog(map_name, lighting, scene_lights, camera_eye)
+    }
+
+    /// Builds a finite-guarded [`crate::vfx::VfxDecalLighting`] from live [`Lighting`], optional
+    /// [`crate::lighting::SceneLights`], and indoor/outdoor `weather_exposure` (`Menumap` and
+    /// untitled scenes return exact `[1.0, 1.0, 1.0]` identity; **UNVERIFIED** host wire-up).
+    pub fn build_live_vfx_decal_lighting(
+        map_name: &str,
+        lighting: &Lighting,
+        scene_lights: Option<&crate::lighting::SceneLights>,
+        weather_exposure: f32,
+    ) -> crate::vfx::VfxDecalLighting {
+        build_live_vfx_decal_lighting(map_name, lighting, scene_lights, weather_exposure)
+    }
+
+    /// Builds live `(soft_range_uu, near_fade_start_uu)` soft-particle feathering parameters via
+    /// [`crate::ambient_vfx::recommended_weather_soft_particle_params`] (`(0.0, 0.0)` on `Menumap`
+    /// or untitled scenes; **UNVERIFIED** host wire-up).
+    pub fn build_live_vfx_soft_particle_params(
+        map_name: &str,
+        ambient_vfx: Option<&AmbientVfxState>,
+    ) -> (f32, f32) {
+        build_live_vfx_soft_particle_params(map_name, ambient_vfx)
+    }
+
+    /// Resolves the live `(VfxAtmosphereFog, VfxDecalLighting, (soft_range_uu, near_fade_start_uu))`
+    /// tuple for this [`PlayDrawer`]'s active map, `SceneLights`, `AmbientVfxState`, `lighting`,
+    /// and `camera_eye` without requiring a GPU device (pure-CPU; **UNVERIFIED**).
+    pub fn resolve_live_vfx_frame_params(
+        &self,
+        lighting: &Lighting,
+        camera_eye: [f32; 3],
+    ) -> (
+        crate::vfx::VfxAtmosphereFog,
+        crate::vfx::VfxDecalLighting,
+        (f32, f32),
+    ) {
+        let active_lights = self
+            .bounded_pp_lights
+            .as_deref()
+            .or_else(|| self.day_night.as_ref().map(|dn| dn.base_lights.as_ref()));
+        let weather_exposure = self
+            .ambient_vfx
+            .as_ref()
+            .map_or(1.0, AmbientVfxState::effective_outdoor_exposure);
+        let fog = build_live_vfx_atmosphere_fog(&self.map_name, lighting, active_lights, camera_eye);
+        let decal =
+            build_live_vfx_decal_lighting(&self.map_name, lighting, active_lights, weather_exposure);
+        let soft = build_live_vfx_soft_particle_params(&self.map_name, self.ambient_vfx.as_ref());
+        (fog, decal, soft)
+    }
+
+    /// Resolves and pushes live atmospheric fog, persistent decal lighting, and soft-particle
+    /// feathering into the attached [`VfxRenderer`] (no-op on GPU when headless; **UNVERIFIED**).
+    pub fn sync_live_vfx_renderer_atmosphere(
+        &mut self,
+        lighting: &Lighting,
+        camera_eye: [f32; 3],
+    ) -> (
+        crate::vfx::VfxAtmosphereFog,
+        crate::vfx::VfxDecalLighting,
+        (f32, f32),
+    ) {
+        let (fog, decal, (soft_range_uu, near_fade_start_uu)) =
+            self.resolve_live_vfx_frame_params(lighting, camera_eye);
+        if let Some(vfx) = self.vfx_renderer.as_mut() {
+            sync_vfx_renderer_atmosphere_and_decal_lighting(
+                vfx,
+                fog,
+                decal,
+                soft_range_uu,
+                near_fade_start_uu,
+            );
+        }
+        (fog, decal, (soft_range_uu, near_fade_start_uu))
+    }
+
+    /// Resets attached [`VfxRenderer`] atmospheric fog, decal lighting, and soft-particle
+    /// feathering back to exact identity defaults (called on map transition / reload).
+    pub fn reset_vfx_atmosphere_and_decal_lighting(&mut self) {
+        if let Some(vfx) = self.vfx_renderer.as_mut() {
+            sync_vfx_renderer_atmosphere_and_decal_lighting(
+                vfx,
+                crate::vfx::VfxAtmosphereFog::default(),
+                crate::vfx::VfxDecalLighting::default(),
+                0.0,
+                0.0,
+            );
+        }
+    }
 }
 
