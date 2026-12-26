@@ -47,6 +47,13 @@ const MAX_DISK_CACHE_BLOB_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SM3_BYTECODE_BYTES: usize = 1024 * 1024;
 /// Hard safety cap on parsed `GlobalShaderCache` / `ShaderCache` entry counts.
 const MAX_SHADER_CACHE_ENTRIES: usize = 500_000;
+/// Hard safety cap on SM3 control-flow block nesting depth (`if`/`rep`/`loop`).
+const MAX_CONTROL_FLOW_DEPTH: usize = 64;
+/// Hard upper bounds on SM3 register indices emitted to WGSL (`UNVERIFIED` defensive caps).
+const MAX_SM3_TEMP_REG: u16 = 64;
+const MAX_SM3_IO_REG: u16 = 32;
+const MAX_SM3_COLOR_OUT_REG: u16 = 8;
+const MAX_SM3_SAMPLER_REG: u16 = 32;
 
 const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A_PRIME: u64 = 0x0100_0000_01b3;
@@ -748,6 +755,9 @@ pub fn parse_ctab_comment(blob: &[u8]) -> Vec<Sm3ParamBinding> {
         return Vec::new();
     };
     let count = count as usize;
+    if count > 65_536 {
+        return Vec::new();
+    }
     let info_offset = info_offset as usize;
     let Some(table_bytes) = count.checked_mul(20) else {
         return Vec::new();
@@ -758,7 +768,7 @@ pub fn parse_ctab_comment(blob: &[u8]) -> Vec<Sm3ParamBinding> {
     if table_end > blob.len() {
         return Vec::new();
     }
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::with_capacity(count.min(blob.len() / 20));
     for i in 0..count {
         let entry = info_offset + i * 20;
         let Some(name_off) = read_u32(entry) else {
@@ -1019,6 +1029,13 @@ pub fn decode_sm3(bytecode: &[u8]) -> Result<DecodedSm3Shader, Sm3Error> {
                     });
                 }
                 let dst = parse_dst_param(args, &mut cursor, pos)?;
+                if dst.reg_type != Sm3RegType::Const || u32::from(dst.reg_num) >= MAX_CONST_ARRAY_LEN
+                {
+                    return Err(Sm3Error::RegisterOutOfBounds {
+                        reg_kind: "c",
+                        index: dst.reg_num,
+                    });
+                }
                 if cursor + 4 > args.len() {
                     return Err(Sm3Error::Truncated {
                         token_index: pos,
@@ -1044,6 +1061,12 @@ pub fn decode_sm3(bytecode: &[u8]) -> Result<DecodedSm3Shader, Sm3Error> {
                     });
                 }
                 let dst = parse_dst_param(args, &mut cursor, pos)?;
+                if dst.reg_type != Sm3RegType::ConstInt || dst.reg_num >= 16 {
+                    return Err(Sm3Error::RegisterOutOfBounds {
+                        reg_kind: "i",
+                        index: dst.reg_num,
+                    });
+                }
                 if cursor + 4 > args.len() {
                     return Err(Sm3Error::Truncated {
                         token_index: pos,
@@ -1069,6 +1092,12 @@ pub fn decode_sm3(bytecode: &[u8]) -> Result<DecodedSm3Shader, Sm3Error> {
                     });
                 }
                 let dst = parse_dst_param(args, &mut cursor, pos)?;
+                if dst.reg_type != Sm3RegType::ConstBool || dst.reg_num >= 16 {
+                    return Err(Sm3Error::RegisterOutOfBounds {
+                        reg_kind: "b",
+                        index: dst.reg_num,
+                    });
+                }
                 let val = *args.get(cursor).ok_or(Sm3Error::Truncated {
                     token_index: pos,
                     need: 1,
@@ -1094,7 +1123,12 @@ pub fn decode_sm3(bytecode: &[u8]) -> Result<DecodedSm3Shader, Sm3Error> {
                     46 => Sm3Inst::Mova(dst, s0),
                     91 => Sm3Inst::Dsx(dst, s0),
                     92 => Sm3Inst::Dsy(dst, s0),
-                    _ => unreachable!(),
+                    _ => {
+                        return Err(Sm3Error::UnsupportedOpcode {
+                            token_index: pos,
+                            opcode,
+                        });
+                    }
                 };
                 instructions.push(inst);
             }
@@ -1122,7 +1156,12 @@ pub fn decode_sm3(bytecode: &[u8]) -> Result<DecodedSm3Shader, Sm3Error> {
                     32 => Sm3Inst::Pow(dst, s0, s1),
                     33 => Sm3Inst::Crs(dst, s0, s1),
                     94 => Sm3Inst::Setp(Sm3CmpOp::from_control(control), dst, s0, s1),
-                    _ => unreachable!(),
+                    _ => {
+                        return Err(Sm3Error::UnsupportedOpcode {
+                            token_index: pos,
+                            opcode,
+                        });
+                    }
                 };
                 instructions.push(inst);
             }
@@ -1138,7 +1177,12 @@ pub fn decode_sm3(bytecode: &[u8]) -> Result<DecodedSm3Shader, Sm3Error> {
                     80 => Sm3Inst::Cnd(dst, s0, s1, s2),
                     88 => Sm3Inst::Cmp(dst, s0, s1, s2),
                     90 => Sm3Inst::Dp2Add(dst, s0, s1, s2),
-                    _ => unreachable!(),
+                    _ => {
+                        return Err(Sm3Error::UnsupportedOpcode {
+                            token_index: pos,
+                            opcode,
+                        });
+                    }
                 };
                 instructions.push(inst);
             }
@@ -1302,6 +1346,12 @@ fn is_src_uniform(src: &Sm3Src) -> bool {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoopKind {
+    Rep,
+    Loop,
+}
+
 #[derive(Debug, Clone, Copy)]
 enum PreScanFrame {
     If {
@@ -1309,6 +1359,7 @@ enum PreScanFrame {
         has_else: bool,
     },
     Loop {
+        kind: LoopKind,
         start_idx: usize,
         nonuniform: bool,
         had_nonuniform_break: bool,
@@ -1339,6 +1390,11 @@ fn analyze_control_flow(insts: &[Sm3Inst]) -> Result<Vec<bool>, Sm3Error> {
 
         match inst {
             Sm3Inst::If(cond) => {
+                if stack.len() >= MAX_CONTROL_FLOW_DEPTH {
+                    return Err(Sm3Error::UnbalancedControlFlow(format!(
+                        "control-flow nesting depth exceeds {MAX_CONTROL_FLOW_DEPTH} at instruction {idx}"
+                    )));
+                }
                 let nu = cur_nu || !is_src_uniform(cond);
                 stack.push(PreScanFrame::If {
                     nonuniform: nu,
@@ -1346,6 +1402,11 @@ fn analyze_control_flow(insts: &[Sm3Inst]) -> Result<Vec<bool>, Sm3Error> {
                 });
             }
             Sm3Inst::Ifc(_, s0, s1) => {
+                if stack.len() >= MAX_CONTROL_FLOW_DEPTH {
+                    return Err(Sm3Error::UnbalancedControlFlow(format!(
+                        "control-flow nesting depth exceeds {MAX_CONTROL_FLOW_DEPTH} at instruction {idx}"
+                    )));
+                }
                 let nu = cur_nu || !(is_src_uniform(s0) && is_src_uniform(s1));
                 stack.push(PreScanFrame::If {
                     nonuniform: nu,
@@ -1371,23 +1432,36 @@ fn analyze_control_flow(insts: &[Sm3Inst]) -> Result<Vec<bool>, Sm3Error> {
                 }
             },
             Sm3Inst::Rep(cnt) => {
+                if stack.len() >= MAX_CONTROL_FLOW_DEPTH {
+                    return Err(Sm3Error::UnbalancedControlFlow(format!(
+                        "control-flow nesting depth exceeds {MAX_CONTROL_FLOW_DEPTH} at instruction {idx}"
+                    )));
+                }
                 let nu = cur_nu || !is_src_uniform(cnt);
                 stack.push(PreScanFrame::Loop {
+                    kind: LoopKind::Rep,
                     start_idx: idx,
                     nonuniform: nu,
                     had_nonuniform_break: false,
                 });
             }
             Sm3Inst::Loop(_, cnt) => {
+                if stack.len() >= MAX_CONTROL_FLOW_DEPTH {
+                    return Err(Sm3Error::UnbalancedControlFlow(format!(
+                        "control-flow nesting depth exceeds {MAX_CONTROL_FLOW_DEPTH} at instruction {idx}"
+                    )));
+                }
                 let nu = cur_nu || !is_src_uniform(cnt);
                 stack.push(PreScanFrame::Loop {
+                    kind: LoopKind::Loop,
                     start_idx: idx,
                     nonuniform: nu,
                     had_nonuniform_break: false,
                 });
             }
-            Sm3Inst::Endrep | Sm3Inst::Endloop => match stack.pop() {
+            Sm3Inst::Endrep => match stack.pop() {
                 Some(PreScanFrame::Loop {
+                    kind: LoopKind::Rep,
                     start_idx,
                     had_nonuniform_break,
                     ..
@@ -1400,49 +1474,89 @@ fn analyze_control_flow(insts: &[Sm3Inst]) -> Result<Vec<bool>, Sm3Error> {
                 }
                 _ => {
                     return Err(Sm3Error::UnbalancedControlFlow(format!(
-                        "unexpected endrep/endloop at instruction {idx}"
+                        "unexpected endrep at instruction {idx}"
+                    )));
+                }
+            },
+            Sm3Inst::Endloop => match stack.pop() {
+                Some(PreScanFrame::Loop {
+                    kind: LoopKind::Loop,
+                    start_idx,
+                    had_nonuniform_break,
+                    ..
+                }) => {
+                    if had_nonuniform_break {
+                        for flag in &mut nonuniform[start_idx..=idx] {
+                            *flag = true;
+                        }
+                    }
+                }
+                _ => {
+                    return Err(Sm3Error::UnbalancedControlFlow(format!(
+                        "unexpected endloop at instruction {idx}"
                     )));
                 }
             },
             Sm3Inst::Break => {
-                if cur_nu {
-                    for frame in stack.iter_mut().rev() {
-                        if let PreScanFrame::Loop {
-                            had_nonuniform_break,
-                            ..
-                        } = frame
-                        {
-                            *had_nonuniform_break = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            Sm3Inst::Breakc(_, s0, s1) => {
-                let br_nu = cur_nu || !(is_src_uniform(s0) && is_src_uniform(s1));
-                if br_nu {
-                    for frame in stack.iter_mut().rev() {
-                        if let PreScanFrame::Loop {
-                            had_nonuniform_break,
-                            ..
-                        } = frame
-                        {
-                            *had_nonuniform_break = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            Sm3Inst::Breakp(_) => {
+                let mut found_loop = false;
                 for frame in stack.iter_mut().rev() {
                     if let PreScanFrame::Loop {
                         had_nonuniform_break,
                         ..
                     } = frame
                     {
+                        found_loop = true;
+                        if cur_nu {
+                            *had_nonuniform_break = true;
+                        }
+                        break;
+                    }
+                }
+                if !found_loop {
+                    return Err(Sm3Error::UnbalancedControlFlow(format!(
+                        "break outside loop at instruction {idx}"
+                    )));
+                }
+            }
+            Sm3Inst::Breakc(_, s0, s1) => {
+                let br_nu = cur_nu || !(is_src_uniform(s0) && is_src_uniform(s1));
+                let mut found_loop = false;
+                for frame in stack.iter_mut().rev() {
+                    if let PreScanFrame::Loop {
+                        had_nonuniform_break,
+                        ..
+                    } = frame
+                    {
+                        found_loop = true;
+                        if br_nu {
+                            *had_nonuniform_break = true;
+                        }
+                        break;
+                    }
+                }
+                if !found_loop {
+                    return Err(Sm3Error::UnbalancedControlFlow(format!(
+                        "breakc outside loop at instruction {idx}"
+                    )));
+                }
+            }
+            Sm3Inst::Breakp(_) => {
+                let mut found_loop = false;
+                for frame in stack.iter_mut().rev() {
+                    if let PreScanFrame::Loop {
+                        had_nonuniform_break,
+                        ..
+                    } = frame
+                    {
+                        found_loop = true;
                         *had_nonuniform_break = true;
                         break;
                     }
+                }
+                if !found_loop {
+                    return Err(Sm3Error::UnbalancedControlFlow(format!(
+                        "breakp outside loop at instruction {idx}"
+                    )));
                 }
             }
             _ => {}
@@ -1487,9 +1601,8 @@ impl UsageSummary {
     fn note_rel(&mut self, rel: Option<Sm3RelAddr>) {
         if let Some(r) = rel {
             match r.reg_type {
-                Sm3RegType::AddrOrTex => self.uses_addr_a0 = true,
                 Sm3RegType::Loop => self.uses_loop_al = true,
-                _ => {}
+                _ => self.uses_addr_a0 = true,
             }
         }
     }
@@ -1504,9 +1617,21 @@ impl UsageSummary {
         self.note_rel(rel);
         match rt {
             Sm3RegType::Temp => {
+                if num >= MAX_SM3_TEMP_REG {
+                    return Err(Sm3Error::RegisterOutOfBounds {
+                        reg_kind: "r",
+                        index: num,
+                    });
+                }
                 self.temps.insert(num);
             }
             Sm3RegType::Input => {
+                if num >= MAX_SM3_IO_REG {
+                    return Err(Sm3Error::RegisterOutOfBounds {
+                        reg_kind: "v",
+                        index: num,
+                    });
+                }
                 self.inputs.insert(num);
             }
             Sm3RegType::Const => {
@@ -1533,6 +1658,12 @@ impl UsageSummary {
                 if stage == Sm3Stage::Vertex {
                     self.uses_addr_a0 = true;
                 } else {
+                    if num >= MAX_SM3_IO_REG {
+                        return Err(Sm3Error::RegisterOutOfBounds {
+                            reg_kind: "t",
+                            index: num,
+                        });
+                    }
                     self.inputs.insert(num);
                 }
             }
@@ -1542,9 +1673,22 @@ impl UsageSummary {
                 }
             }
             Sm3RegType::AttrOut => {
-                self.outputs.insert(num.saturating_add(12));
+                let mapped = num.saturating_add(12);
+                if mapped >= MAX_SM3_IO_REG {
+                    return Err(Sm3Error::RegisterOutOfBounds {
+                        reg_kind: "oD",
+                        index: num,
+                    });
+                }
+                self.outputs.insert(mapped);
             }
             Sm3RegType::Output => {
+                if num >= MAX_SM3_IO_REG {
+                    return Err(Sm3Error::RegisterOutOfBounds {
+                        reg_kind: "o",
+                        index: num,
+                    });
+                }
                 self.outputs.insert(num);
             }
             Sm3RegType::ConstInt => {
@@ -1559,12 +1703,24 @@ impl UsageSummary {
                 }
             }
             Sm3RegType::ColorOut => {
+                if num >= MAX_SM3_COLOR_OUT_REG {
+                    return Err(Sm3Error::RegisterOutOfBounds {
+                        reg_kind: "oC",
+                        index: num,
+                    });
+                }
                 self.color_outs.insert(num);
             }
             Sm3RegType::DepthOut => {
                 self.uses_depth_out = true;
             }
             Sm3RegType::Sampler => {
+                if num >= MAX_SM3_SAMPLER_REG {
+                    return Err(Sm3Error::RegisterOutOfBounds {
+                        reg_kind: "s",
+                        index: num,
+                    });
+                }
                 self.samplers.entry(num).or_insert(Sm3SamplerDim::Tex2D);
             }
             Sm3RegType::ConstBool => {
@@ -1582,6 +1738,12 @@ impl UsageSummary {
                 self.uses_loop_al = true;
             }
             Sm3RegType::Misc => {
+                if stage != Sm3Stage::Fragment {
+                    return Err(Sm3Error::UnsupportedRegisterType {
+                        token_index: 0,
+                        reg_type: 17,
+                    });
+                }
                 if num == 0 {
                     self.uses_vpos = true;
                 } else {
@@ -1637,15 +1799,28 @@ impl UsageSummary {
             s.inline_defb_map.insert(reg, val);
         }
 
+        let stage = shader.stage;
         for decl in &shader.declarations {
             match *decl {
                 Sm3Decl::Input {
                     reg_type, reg_num, ..
                 } => match reg_type {
                     Sm3RegType::Input | Sm3RegType::AddrOrTex => {
+                        if reg_num >= MAX_SM3_IO_REG {
+                            return Err(Sm3Error::RegisterOutOfBounds {
+                                reg_kind: "v",
+                                index: reg_num,
+                            });
+                        }
                         s.inputs.insert(reg_num);
                     }
                     Sm3RegType::Misc => {
+                        if stage != Sm3Stage::Fragment {
+                            return Err(Sm3Error::UnsupportedRegisterType {
+                                token_index: 0,
+                                reg_type: 17,
+                            });
+                        }
                         if reg_num == 0 {
                             s.uses_vpos = true;
                         } else {
@@ -1655,15 +1830,26 @@ impl UsageSummary {
                     _ => {}
                 },
                 Sm3Decl::Output { reg_num, .. } => {
+                    if reg_num >= MAX_SM3_IO_REG {
+                        return Err(Sm3Error::RegisterOutOfBounds {
+                            reg_kind: "o",
+                            index: reg_num,
+                        });
+                    }
                     s.outputs.insert(reg_num);
                 }
                 Sm3Decl::Sampler { slot, dim } => {
+                    if slot >= MAX_SM3_SAMPLER_REG {
+                        return Err(Sm3Error::RegisterOutOfBounds {
+                            reg_kind: "s",
+                            index: slot,
+                        });
+                    }
                     s.samplers.insert(slot, dim);
                 }
             }
         }
 
-        let stage = shader.stage;
         for inst in &shader.instructions {
             match *inst {
                 Sm3Inst::Nop
@@ -1672,6 +1858,11 @@ impl UsageSummary {
                 | Sm3Inst::Endrep
                 | Sm3Inst::Endloop
                 | Sm3Inst::Break => {}
+                Sm3Inst::Mova(d, s0) => {
+                    s.uses_addr_a0 = true;
+                    s.note_reg(stage, d.reg_type, d.reg_num, d.rel)?;
+                    s.note_reg(stage, s0.reg_type, s0.reg_num, s0.rel)?;
+                }
                 Sm3Inst::Mov(d, s0)
                 | Sm3Inst::Rcp(d, s0)
                 | Sm3Inst::Rsq(d, s0)
@@ -1683,11 +1874,16 @@ impl UsageSummary {
                 | Sm3Inst::Abs(d, s0)
                 | Sm3Inst::Nrm(d, s0)
                 | Sm3Inst::SinCos(d, s0)
-                | Sm3Inst::Mova(d, s0)
                 | Sm3Inst::Dsx(d, s0)
                 | Sm3Inst::Dsy(d, s0) => {
                     s.note_reg(stage, d.reg_type, d.reg_num, d.rel)?;
                     s.note_reg(stage, s0.reg_type, s0.reg_num, s0.rel)?;
+                }
+                Sm3Inst::Setp(_, d, s0, s1) => {
+                    s.uses_pred_p0 = true;
+                    s.note_reg(stage, d.reg_type, d.reg_num, d.rel)?;
+                    s.note_reg(stage, s0.reg_type, s0.reg_num, s0.rel)?;
+                    s.note_reg(stage, s1.reg_type, s1.reg_num, s1.rel)?;
                 }
                 Sm3Inst::Add(d, s0, s1)
                 | Sm3Inst::Sub(d, s0, s1)
@@ -1700,8 +1896,7 @@ impl UsageSummary {
                 | Sm3Inst::Sge(d, s0, s1)
                 | Sm3Inst::Dst(d, s0, s1)
                 | Sm3Inst::Pow(d, s0, s1)
-                | Sm3Inst::Crs(d, s0, s1)
-                | Sm3Inst::Setp(_, d, s0, s1) => {
+                | Sm3Inst::Crs(d, s0, s1) => {
                     s.note_reg(stage, d.reg_type, d.reg_num, d.rel)?;
                     s.note_reg(stage, s0.reg_type, s0.reg_num, s0.rel)?;
                     s.note_reg(stage, s1.reg_type, s1.reg_num, s1.rel)?;
@@ -1742,6 +1937,12 @@ impl UsageSummary {
                     coord,
                     sampler,
                 } => {
+                    if sampler.reg_type != Sm3RegType::Sampler {
+                        return Err(Sm3Error::UnsupportedRegisterType {
+                            token_index: 0,
+                            reg_type: 10,
+                        });
+                    }
                     s.note_reg(stage, dst.reg_type, dst.reg_num, dst.rel)?;
                     s.note_reg(stage, coord.reg_type, coord.reg_num, coord.rel)?;
                     s.note_reg(stage, sampler.reg_type, sampler.reg_num, sampler.rel)?;
@@ -1753,6 +1954,12 @@ impl UsageSummary {
                     ddx,
                     ddy,
                 } => {
+                    if sampler.reg_type != Sm3RegType::Sampler {
+                        return Err(Sm3Error::UnsupportedRegisterType {
+                            token_index: 0,
+                            reg_type: 10,
+                        });
+                    }
                     s.note_reg(stage, dst.reg_type, dst.reg_num, dst.rel)?;
                     s.note_reg(stage, coord.reg_type, coord.reg_num, coord.rel)?;
                     s.note_reg(stage, sampler.reg_type, sampler.reg_num, sampler.rel)?;
@@ -3319,13 +3526,28 @@ pub enum Sm3UniformExpr {
 
 impl Sm3UniformExpr {
     /// Evaluates this uniform expression to a finite `vec4<f32>` using `params`, game `time`,
-    /// and `real_time` (`UNVERIFIED` against live `Borderlands2.exe`).
+    /// and `real_time`, bounded to `MAX_UNIFORM_EXPR_DEPTH` so degenerate/adversarial expression
+    /// graphs never overflow the call stack (`UNVERIFIED` against live `Borderlands2.exe`).
     pub fn eval_vec4(
         &self,
         params: &dyn Sm3UniformParamLookup,
         time: f32,
         real_time: f32,
     ) -> [f32; 4] {
+        self.eval_vec4_bounded(params, time, real_time, 0)
+    }
+
+    fn eval_vec4_bounded(
+        &self,
+        params: &dyn Sm3UniformParamLookup,
+        time: f32,
+        real_time: f32,
+        depth: usize,
+    ) -> [f32; 4] {
+        if depth >= MAX_UNIFORM_EXPR_DEPTH {
+            return [0.0; 4];
+        }
+        let next_depth = depth + 1;
         let sanitize = |v: f32| if v.is_finite() { v } else { 0.0 };
         let map4 = |a: [f32; 4], f: fn(f32) -> f32| {
             [
@@ -3367,7 +3589,7 @@ impl Sm3UniformExpr {
                 [t, t, t, t]
             }
             Sm3UniformExpr::Sine { input, is_cosine } => {
-                let v = input.eval_vec4(params, time, real_time);
+                let v = input.eval_vec4_bounded(params, time, real_time, next_depth);
                 // UE3 FMaterialUniformExpressionSine evaluates sin/cos(2 * pi * x) (`UNVERIFIED`).
                 let tau = std::f64::consts::TAU;
                 if *is_cosine {
@@ -3387,18 +3609,25 @@ impl Sm3UniformExpr {
                 }
             }
             Sm3UniformExpr::Periodic(x) | Sm3UniformExpr::Frac(x) => {
-                let v = x.eval_vec4(params, time, real_time);
+                let v = x.eval_vec4_bounded(params, time, real_time, next_depth);
                 map4(v, |c| c - c.floor())
             }
-            Sm3UniformExpr::Floor(x) => map4(x.eval_vec4(params, time, real_time), f32::floor),
-            Sm3UniformExpr::Ceil(x) => map4(x.eval_vec4(params, time, real_time), f32::ceil),
-            Sm3UniformExpr::Abs(x) => map4(x.eval_vec4(params, time, real_time), f32::abs),
-            Sm3UniformExpr::Saturate(x) => {
-                map4(x.eval_vec4(params, time, real_time), |c| c.clamp(0.0, 1.0))
+            Sm3UniformExpr::Floor(x) => {
+                map4(x.eval_vec4_bounded(params, time, real_time, next_depth), f32::floor)
             }
+            Sm3UniformExpr::Ceil(x) => {
+                map4(x.eval_vec4_bounded(params, time, real_time, next_depth), f32::ceil)
+            }
+            Sm3UniformExpr::Abs(x) => {
+                map4(x.eval_vec4_bounded(params, time, real_time, next_depth), f32::abs)
+            }
+            Sm3UniformExpr::Saturate(x) => map4(
+                x.eval_vec4_bounded(params, time, real_time, next_depth),
+                |c| c.clamp(0.0, 1.0),
+            ),
             Sm3UniformExpr::Fmod(a, b) => {
-                let va = a.eval_vec4(params, time, real_time);
-                let vb = b.eval_vec4(params, time, real_time);
+                let va = a.eval_vec4_bounded(params, time, real_time, next_depth);
+                let vb = b.eval_vec4_bounded(params, time, real_time, next_depth);
                 let mut out = [0.0; 4];
                 for i in 0..4 {
                     out[i] = if vb[i].abs() > 1e-8 {
@@ -3410,19 +3639,19 @@ impl Sm3UniformExpr {
                 out
             }
             Sm3UniformExpr::Max(a, b) => {
-                let va = a.eval_vec4(params, time, real_time);
-                let vb = b.eval_vec4(params, time, real_time);
+                let va = a.eval_vec4_bounded(params, time, real_time, next_depth);
+                let vb = b.eval_vec4_bounded(params, time, real_time, next_depth);
                 [
-                    va[0].max(vb[0]),
-                    va[1].max(vb[1]),
-                    va[2].max(vb[2]),
-                    va[3].max(vb[3]),
+                    sanitize(va[0].max(vb[0])),
+                    sanitize(va[1].max(vb[1])),
+                    sanitize(va[2].max(vb[2])),
+                    sanitize(va[3].max(vb[3])),
                 ]
             }
             Sm3UniformExpr::Clamp { input, min, max } => {
-                let vi = input.eval_vec4(params, time, real_time);
-                let vmin = min.eval_vec4(params, time, real_time);
-                let vmax = max.eval_vec4(params, time, real_time);
+                let vi = input.eval_vec4_bounded(params, time, real_time, next_depth);
+                let vmin = min.eval_vec4_bounded(params, time, real_time, next_depth);
+                let vmax = max.eval_vec4_bounded(params, time, real_time, next_depth);
                 let mut out = [0.0; 4];
                 for i in 0..4 {
                     let lo = vmin[i].min(vmax[i]);
@@ -3436,8 +3665,8 @@ impl Sm3UniformExpr {
                 b,
                 num_components_a,
             } => {
-                let va = a.eval_vec4(params, time, real_time);
-                let vb = b.eval_vec4(params, time, real_time);
+                let va = a.eval_vec4_bounded(params, time, real_time, next_depth);
+                let vb = b.eval_vec4_bounded(params, time, real_time, next_depth);
                 let na = (*num_components_a as usize).min(4);
                 let mut out = [0.0; 4];
                 for i in 0..4 {
@@ -3446,8 +3675,8 @@ impl Sm3UniformExpr {
                 out
             }
             Sm3UniformExpr::FoldedMath { a, b, op } => {
-                let va = a.eval_vec4(params, time, real_time);
-                let vb = b.eval_vec4(params, time, real_time);
+                let va = a.eval_vec4_bounded(params, time, real_time, next_depth);
+                let vb = b.eval_vec4_bounded(params, time, real_time, next_depth);
                 let mut out = [0.0; 4];
                 for i in 0..4 {
                     out[i] = sanitize(match op {
@@ -3536,7 +3765,9 @@ impl RefShaderCacheIndex {
             .find_map(|(i, exp)| {
                 let cls = pkg.path_of(exp.class).ok()?;
                 if cls == "Engine.ShaderCache" || cls.ends_with(".ShaderCache") {
-                    Some((i as i32 + 1, exp.offset as usize, exp.size as usize))
+                    let off = usize::try_from(exp.offset).ok()?;
+                    let sz = usize::try_from(exp.size).ok()?;
+                    Some((i as i32 + 1, off, sz))
                 } else {
                     None
                 }
@@ -3647,7 +3878,7 @@ impl RefShaderCacheIndex {
                     "unreasonable VertexFactoryCRCMap count: {num_vf}"
                 )));
             }
-            vertex_factory_crcs.reserve(num_vf);
+            vertex_factory_crcs.reserve(num_vf.min(r.remaining() / 12));
             for _ in 0..num_vf {
                 let name = r.fname(&pkg.names)?;
                 let crc = r.u32()?;
@@ -3660,7 +3891,7 @@ impl RefShaderCacheIndex {
                     "unreasonable MaterialShaderMaps count: {num_mats}"
                 )));
             }
-            material_maps.reserve(num_mats);
+            material_maps.reserve(num_mats.min(r.remaining() / 48));
             for _ in 0..num_mats {
                 let static_params = parse_static_parameter_set(&mut r, &pkg.names)?;
                 let base_material_id = static_params.base_material_id;
@@ -4254,7 +4485,7 @@ impl GlobalShaderCache {
                 "unreasonable GlobalShaderCache type count: {num_types}"
             )));
         }
-        let mut shader_type_crcs = Vec::with_capacity(num_types);
+        let mut shader_type_crcs = Vec::with_capacity(num_types.min(r.remaining() / 8));
         for _ in 0..num_types {
             let name = r.fstring()?;
             let crc = r.u32()?;
@@ -4267,7 +4498,7 @@ impl GlobalShaderCache {
                 "unreasonable GlobalShaderCache shader count: {num_shaders}"
             )));
         }
-        let mut shaders = Vec::with_capacity(num_shaders);
+        let mut shaders = Vec::with_capacity(num_shaders.min(r.remaining() / 24));
         for _ in 0..num_shaders {
             let shader_type = r.fstring()?;
             let shader_id = r.guid()?;
@@ -4349,8 +4580,12 @@ pub fn extract_package_material_guids(pkg: &Package) -> Vec<MapMaterialRef> {
         let Ok(tagged) = read_tagged(pkg, export_index, 4, &NoArrayTyper) else {
             continue;
         };
-        let start = exp.offset as usize;
-        let size = exp.size as usize;
+        let Ok(start) = usize::try_from(exp.offset) else {
+            continue;
+        };
+        let Ok(size) = usize::try_from(exp.size) else {
+            continue;
+        };
         if start.saturating_add(size) > pkg.data.len() || tagged.end > size {
             continue;
         }
@@ -4595,7 +4830,7 @@ pub fn decode_compiled_shader_blob(raw: &[u8]) -> Option<CompiledSm3Shader> {
     if in_cnt > 128 {
         return None;
     }
-    let mut inputs = Vec::with_capacity(in_cnt);
+    let mut inputs = Vec::with_capacity(in_cnt.min(payload.len().saturating_sub(pos) / 10));
     for _ in 0..in_cnt {
         let semantic = Sm3Semantic::from_u8(take_u8(&mut pos)?);
         let usage_index = take_u8(&mut pos)?;
@@ -4616,7 +4851,7 @@ pub fn decode_compiled_shader_blob(raw: &[u8]) -> Option<CompiledSm3Shader> {
     if out_cnt > 128 {
         return None;
     }
-    let mut outputs = Vec::with_capacity(out_cnt);
+    let mut outputs = Vec::with_capacity(out_cnt.min(payload.len().saturating_sub(pos) / 11));
     for _ in 0..out_cnt {
         let semantic = Sm3Semantic::from_u8(take_u8(&mut pos)?);
         let usage_index = take_u8(&mut pos)?;
@@ -4639,7 +4874,7 @@ pub fn decode_compiled_shader_blob(raw: &[u8]) -> Option<CompiledSm3Shader> {
     if c_cnt > MAX_CONST_ARRAY_LEN as usize {
         return None;
     }
-    let mut const_slots_used = Vec::with_capacity(c_cnt);
+    let mut const_slots_used = Vec::with_capacity(c_cnt.min(payload.len().saturating_sub(pos) / 2));
     for _ in 0..c_cnt {
         const_slots_used.push(take_u16(&mut pos)?);
     }
@@ -4648,7 +4883,7 @@ pub fn decode_compiled_shader_blob(raw: &[u8]) -> Option<CompiledSm3Shader> {
     if def_cnt > MAX_CONST_ARRAY_LEN as usize {
         return None;
     }
-    let mut inline_defs = Vec::with_capacity(def_cnt);
+    let mut inline_defs = Vec::with_capacity(def_cnt.min(payload.len().saturating_sub(pos) / 18));
     for _ in 0..def_cnt {
         let slot = take_u16(&mut pos)?;
         let vals = [
@@ -4664,7 +4899,7 @@ pub fn decode_compiled_shader_blob(raw: &[u8]) -> Option<CompiledSm3Shader> {
     if smp_cnt > 64 {
         return None;
     }
-    let mut samplers_used = Vec::with_capacity(smp_cnt);
+    let mut samplers_used = Vec::with_capacity(smp_cnt.min(payload.len().saturating_sub(pos) / 11));
     for _ in 0..smp_cnt {
         let slot = take_u16(&mut pos)?;
         let dim = Sm3SamplerDim::from_u8(take_u8(&mut pos)?)?;
@@ -4687,7 +4922,7 @@ pub fn decode_compiled_shader_blob(raw: &[u8]) -> Option<CompiledSm3Shader> {
     if b_cnt > 64 {
         return None;
     }
-    let mut bool_regs_used = Vec::with_capacity(b_cnt);
+    let mut bool_regs_used = Vec::with_capacity(b_cnt.min(payload.len().saturating_sub(pos) / 2));
     for _ in 0..b_cnt {
         bool_regs_used.push(take_u16(&mut pos)?);
     }
@@ -4696,7 +4931,7 @@ pub fn decode_compiled_shader_blob(raw: &[u8]) -> Option<CompiledSm3Shader> {
     if i_cnt > 64 {
         return None;
     }
-    let mut int_regs_used = Vec::with_capacity(i_cnt);
+    let mut int_regs_used = Vec::with_capacity(i_cnt.min(payload.len().saturating_sub(pos) / 2));
     for _ in 0..i_cnt {
         int_regs_used.push(take_u16(&mut pos)?);
     }
@@ -4705,7 +4940,7 @@ pub fn decode_compiled_shader_blob(raw: &[u8]) -> Option<CompiledSm3Shader> {
     if p_cnt > 4096 {
         return None;
     }
-    let mut param_map = Vec::with_capacity(p_cnt);
+    let mut param_map = Vec::with_capacity(p_cnt.min(payload.len().saturating_sub(pos) / 9));
     for _ in 0..p_cnt {
         let name = take_str(&mut pos)?;
         let reg_set = Sm3ParamRegSet::from_u8(take_u8(&mut pos)?)?;

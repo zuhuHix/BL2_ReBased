@@ -104,6 +104,9 @@ impl CachedGpuTexture {
         max_dimension: u32,
         prefer_bc: bool,
     ) -> Option<(Self, bool)> {
+        if max_dimension == 0 {
+            return None;
+        }
         match gpu_tex {
             GpuTexture::Compressed(compressed) => {
                 let from_tfc = !compressed.cache_name.is_empty();
@@ -116,7 +119,7 @@ impl CachedGpuTexture {
                     };
                     let mut mips = Vec::with_capacity(chain.len());
                     for idx in chain {
-                        let m = &compressed.mips[idx];
+                        let m = compressed.mips.get(idx)?;
                         mips.push(CachedTextureMip {
                             width: m.width,
                             height: m.height,
@@ -148,13 +151,16 @@ impl CachedGpuTexture {
     }
 
     fn from_rgba_asset(asset: TextureAsset, max_dimension: u32) -> Option<Self> {
+        if max_dimension == 0 {
+            return None;
+        }
         let chain = mip_chain(&asset, max_dimension);
         if chain.is_empty() {
             return None;
         }
         let mut mips = Vec::with_capacity(chain.len());
         for idx in chain {
-            let m = &asset.mips[idx];
+            let m = asset.mips.get(idx)?;
             if Self::validate_rgba_len(m.width, m.height, m.rgba.len()).is_none() {
                 return None;
             }
@@ -318,8 +324,17 @@ impl GpuTextureDiskCache {
         stamps
     }
 
-    fn pack_path(&self, pack_key: &str) -> PathBuf {
-        self.dir.join(format!("{pack_key}.owtx"))
+    fn is_valid_pack_key(pack_key: &str) -> bool {
+        !pack_key.is_empty()
+            && pack_key.len() <= 128
+            && pack_key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    }
+
+    fn pack_path(&self, pack_key: &str) -> Option<PathBuf> {
+        Self::is_valid_pack_key(pack_key)
+            .then(|| self.dir.join(format!("{pack_key}.owtx")))
     }
 
     /// Loads a validated texture/lightmap pack from disk. Returns `None` on missing file, corrupt
@@ -330,7 +345,7 @@ impl GpuTextureDiskCache {
         pack_key: &str,
         expected_stamps: &[SourceFileStamp],
     ) -> Option<DetMap<String, CachedGpuTexture>> {
-        let path = self.pack_path(pack_key);
+        let path = self.pack_path(pack_key)?;
         let meta = std::fs::metadata(&path).ok()?;
         if !meta.is_file() || meta.len() < 16 || meta.len() > MAX_TEXTURE_CACHE_FILE_BYTES as u64 {
             return None;
@@ -387,12 +402,16 @@ impl GpuTextureDiskCache {
         if manifest_count == 0 || manifest_count > MAX_TEXTURE_CACHE_MANIFEST {
             return None;
         }
-        let mut stored_stamps = Vec::with_capacity(manifest_count);
+        let mut stored_stamps =
+            Vec::with_capacity(manifest_count.min(body.len().saturating_sub(pos) / 24));
         for _ in 0..manifest_count {
             let stamp_path = read_str(&mut pos, 4096)?;
             let len = read_u64(&mut pos)?;
             let mtime_secs = read_u64(&mut pos)?;
             let mtime_nanos = read_u32(&mut pos)?;
+            if mtime_nanos >= 1_000_000_000 {
+                return None;
+            }
             stored_stamps.push(SourceFileStamp {
                 path: stamp_path,
                 len,
@@ -433,7 +452,7 @@ impl GpuTextureDiskCache {
             if mip_count == 0 || mip_count > MAX_TEXTURE_CACHE_MIPS {
                 return None;
             }
-            let mut mips = Vec::with_capacity(mip_count);
+            let mut mips = Vec::with_capacity(mip_count.min(body.len().saturating_sub(pos) / 12));
             for _ in 0..mip_count {
                 let width = read_u32(&mut pos)?;
                 let height = read_u32(&mut pos)?;
@@ -473,6 +492,9 @@ impl GpuTextureDiskCache {
         stamps: &[SourceFileStamp],
         entries: &DetMap<String, CachedGpuTexture>,
     ) -> Result<PathBuf, String> {
+        let Some(target) = self.pack_path(pack_key) else {
+            return Err("invalid texture pack cache key".into());
+        };
         if stamps.is_empty() {
             return Err("cannot save texture pack with empty source manifest".into());
         }
@@ -495,9 +517,16 @@ impl GpuTextureDiskCache {
 
         let payload_est: usize = sorted_entries
             .iter()
-            .map(|(k, v)| k.len() + 32 + v.total_payload_bytes())
-            .sum();
-        let mut out = Vec::with_capacity(64 + sorted_stamps.len() * 64 + payload_est);
+            .fold(0usize, |acc, (k, v)| {
+                acc.saturating_add(k.len())
+                    .saturating_add(32)
+                    .saturating_add(v.total_payload_bytes())
+            });
+        let cap_est = 64usize
+            .saturating_add(sorted_stamps.len().saturating_mul(64))
+            .saturating_add(payload_est)
+            .min(MAX_TEXTURE_CACHE_FILE_BYTES);
+        let mut out = Vec::with_capacity(cap_est);
         out.extend_from_slice(TEXTURE_CACHE_MAGIC);
         out.extend_from_slice(&TEXTURE_CACHE_VERSION.to_le_bytes());
         out.extend_from_slice(&0u64.to_le_bytes()); // checksum placeholder
@@ -560,7 +589,6 @@ impl GpuTextureDiskCache {
         calc = fnv1a_64_update(calc, &out[16..]);
         out[8..16].copy_from_slice(&calc.to_le_bytes());
 
-        let target = self.pack_path(pack_key);
         let seq = TEX_CACHE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
         let tmp = self.dir.join(format!("{pack_key}.owtx.tmp.{pid}.{seq}"));
@@ -662,6 +690,14 @@ pub fn clear_device_resource_cache() {
         let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
         guard.clear();
     }
+}
+
+/// Number of device sessions currently retained in the process-wide shader/pipeline cache
+/// (`<= DEVICE_RESOURCE_CACHE_CAPACITY`; **UNVERIFIED** host diagnostic).
+pub fn device_resource_cache_len() -> usize {
+    DEVICE_RESOURCE_CACHE.get().map_or(0, |cache| {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).len()
+    })
 }
 
 /// Total number of scene WGSL `ShaderModule` compilations performed in this process.
@@ -1636,9 +1672,21 @@ pub(super) struct StagedTexture {
     pub(super) mip_copies: Vec<StagedMipCopy>,
 }
 
-pub(super) fn align_up_usize(value: usize, align: usize) -> usize {
-    debug_assert!(align > 0 && align.is_power_of_two());
-    (value + align - 1) & !(align - 1)
+pub(super) fn checked_align_up_usize(value: usize, align: usize) -> Option<usize> {
+    if align <= 1 {
+        return Some(value);
+    }
+    if align.is_power_of_two() {
+        let mask = align - 1;
+        value.checked_add(mask).map(|v| v & !mask)
+    } else {
+        let rem = value % align;
+        if rem == 0 {
+            Some(value)
+        } else {
+            value.checked_add(align - rem)
+        }
+    }
 }
 
 pub(super) fn stage_one_texture(job: PendingTextureUpload, supports_bc: bool) -> Option<StagedTexture> {
@@ -1651,6 +1699,9 @@ pub(super) fn stage_one_texture(job: PendingTextureUpload, supports_bc: bool) ->
     } = job;
     let first = tex.mips.first()?;
     let (base_w, base_h) = (first.width, first.height);
+    if base_w == 0 || base_h == 0 {
+        return None;
+    }
     let can_bc = supports_bc
         && !luma_as_alpha
         && matches!(tex.format, CachedTextureFormat::Bc1 | CachedTextureFormat::Bc3)
@@ -1686,29 +1737,33 @@ pub(super) fn stage_one_texture(job: PendingTextureUpload, supports_bc: bool) ->
             if mip.data.len() != expected {
                 return None;
             }
-            raw_upload_bytes += mip.data.len() as u64;
+            raw_upload_bytes = raw_upload_bytes.checked_add(mip.data.len() as u64)?;
             let blocks_x = mip.width.div_ceil(4) as usize;
             let blocks_y = mip.height.div_ceil(4) as usize;
-            let padded_bpr = align_up_usize(blocks_x * block_bytes, align_bpr);
-            total_staged = align_up_usize(total_staged, STAGING_OFFSET_ALIGN) + padded_bpr * blocks_y;
+            let unpadded_bpr = blocks_x.checked_mul(block_bytes)?;
+            let padded_bpr = checked_align_up_usize(unpadded_bpr, align_bpr)?;
+            let mip_staged = padded_bpr.checked_mul(blocks_y)?;
+            total_staged = checked_align_up_usize(total_staged, STAGING_OFFSET_ALIGN)?
+                .checked_add(mip_staged)?;
         }
         let mut staged_bytes = Vec::with_capacity(total_staged);
         let mut mip_copies = Vec::with_capacity(tex.mips.len());
         for (level, mip) in tex.mips.iter().enumerate() {
-            let aligned_off = align_up_usize(staged_bytes.len(), STAGING_OFFSET_ALIGN);
+            let aligned_off = checked_align_up_usize(staged_bytes.len(), STAGING_OFFSET_ALIGN)?;
             staged_bytes.resize(aligned_off, 0u8);
             let blocks_x = mip.width.div_ceil(4) as usize;
             let blocks_y = mip.height.div_ceil(4) as usize;
-            let unpadded_bpr = blocks_x * block_bytes;
-            let padded_bpr = align_up_usize(unpadded_bpr, align_bpr);
+            let unpadded_bpr = blocks_x.checked_mul(block_bytes)?;
+            let padded_bpr = checked_align_up_usize(unpadded_bpr, align_bpr)?;
             if unpadded_bpr == padded_bpr {
                 staged_bytes.extend_from_slice(&mip.data);
             } else {
-                let row_pad = padded_bpr - unpadded_bpr;
+                let row_pad = padded_bpr.checked_sub(unpadded_bpr)?;
                 for row in 0..blocks_y {
-                    let src_start = row * unpadded_bpr;
-                    staged_bytes.extend_from_slice(&mip.data[src_start..src_start + unpadded_bpr]);
-                    staged_bytes.resize(staged_bytes.len() + row_pad, 0u8);
+                    let src_start = row.checked_mul(unpadded_bpr)?;
+                    let src_end = src_start.checked_add(unpadded_bpr)?;
+                    staged_bytes.extend_from_slice(mip.data.get(src_start..src_end)?);
+                    staged_bytes.resize(staged_bytes.len().checked_add(row_pad)?, 0u8);
                 }
             }
             mip_copies.push(StagedMipCopy {
@@ -1716,8 +1771,8 @@ pub(super) fn stage_one_texture(job: PendingTextureUpload, supports_bc: bool) ->
                 rel_offset: aligned_off,
                 bytes_per_row: u32::try_from(padded_bpr).ok()?,
                 rows_per_image: u32::try_from(blocks_y).ok()?,
-                copy_width: (blocks_x as u32) * 4,
-                copy_height: (blocks_y as u32) * 4,
+                copy_width: u32::try_from(blocks_x).ok()?.checked_mul(4)?,
+                copy_height: u32::try_from(blocks_y).ok()?.checked_mul(4)?,
             });
         }
         return Some(StagedTexture {
@@ -1775,25 +1830,29 @@ pub(super) fn stage_one_texture(job: PendingTextureUpload, supports_bc: bool) ->
     let mut raw_upload_bytes = 0u64;
     let mut total_staged = 0usize;
     for (w, h, rgba) in &rgba_mips {
-        raw_upload_bytes += rgba.len() as u64;
-        let padded_bpr = align_up_usize((*w as usize) * 4, align_bpr);
-        total_staged = align_up_usize(total_staged, STAGING_OFFSET_ALIGN) + padded_bpr * (*h as usize);
+        raw_upload_bytes = raw_upload_bytes.checked_add(rgba.len() as u64)?;
+        let unpadded_bpr = (*w as usize).checked_mul(4)?;
+        let padded_bpr = checked_align_up_usize(unpadded_bpr, align_bpr)?;
+        let mip_staged = padded_bpr.checked_mul(*h as usize)?;
+        total_staged = checked_align_up_usize(total_staged, STAGING_OFFSET_ALIGN)?
+            .checked_add(mip_staged)?;
     }
     let mut staged_bytes = Vec::with_capacity(total_staged);
     let mut mip_copies = Vec::with_capacity(rgba_mips.len());
     for (level, (w, h, rgba)) in rgba_mips.into_iter().enumerate() {
-        let aligned_off = align_up_usize(staged_bytes.len(), STAGING_OFFSET_ALIGN);
+        let aligned_off = checked_align_up_usize(staged_bytes.len(), STAGING_OFFSET_ALIGN)?;
         staged_bytes.resize(aligned_off, 0u8);
-        let unpadded_bpr = (w as usize) * 4;
-        let padded_bpr = align_up_usize(unpadded_bpr, align_bpr);
+        let unpadded_bpr = (w as usize).checked_mul(4)?;
+        let padded_bpr = checked_align_up_usize(unpadded_bpr, align_bpr)?;
         if unpadded_bpr == padded_bpr {
             staged_bytes.extend_from_slice(&rgba);
         } else {
-            let row_pad = padded_bpr - unpadded_bpr;
+            let row_pad = padded_bpr.checked_sub(unpadded_bpr)?;
             for row in 0..(h as usize) {
-                let src_start = row * unpadded_bpr;
-                staged_bytes.extend_from_slice(&rgba[src_start..src_start + unpadded_bpr]);
-                staged_bytes.resize(staged_bytes.len() + row_pad, 0u8);
+                let src_start = row.checked_mul(unpadded_bpr)?;
+                let src_end = src_start.checked_add(unpadded_bpr)?;
+                staged_bytes.extend_from_slice(rgba.get(src_start..src_end)?);
+                staged_bytes.resize(staged_bytes.len().checked_add(row_pad)?, 0u8);
             }
         }
         mip_copies.push(StagedMipCopy {
@@ -1880,6 +1939,60 @@ pub(super) fn flush_texture_batch(
         return;
     }
 
+    let upload_direct_write_texture = |item: &StagedTexture,
+                                       finished_views: &mut [Option<(wgpu::TextureView, bool)>],
+                                       upload: &mut UploadStats| {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("scene texture"),
+            size: wgpu::Extent3d {
+                width: item.width,
+                height: item.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: item.mip_level_count,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: item.format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        for mc in &item.mip_copies {
+            let Some(mip_bytes) = (mc.bytes_per_row as usize).checked_mul(mc.rows_per_image as usize) else {
+                return;
+            };
+            let Some(end) = mc.rel_offset.checked_add(mip_bytes) else {
+                return;
+            };
+            let Some(slice) = item.staged_bytes.get(mc.rel_offset..end) else {
+                return;
+            };
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: mc.mip_level,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                slice,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(mc.bytes_per_row),
+                    rows_per_image: Some(mc.rows_per_image),
+                },
+                wgpu::Extent3d {
+                    width: mc.copy_width,
+                    height: mc.copy_height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        upload.texture_bytes = upload.texture_bytes.saturating_add(item.raw_upload_bytes);
+        upload.textures += 1;
+        if let Some(slot) = finished_views.get_mut(item.tex_id) {
+            *slot = Some((texture.create_view(&Default::default()), item.opaque));
+        }
+    };
+
     let chunk_limit = max_buffer.min(TEXTURE_STAGING_BATCH_BYTES as u64) as usize;
     let mut idx = 0usize;
     while idx < staged_ok.len() {
@@ -1889,53 +2002,18 @@ pub(super) fn flush_texture_batch(
         let mut offsets = Vec::new();
         while idx < staged_ok.len() {
             let item = &staged_ok[idx];
-            let aligned_base = align_up_usize(total_bytes, STAGING_OFFSET_ALIGN);
-            let next_total = aligned_base.saturating_add(item.staged_bytes.len());
+            let Some(aligned_base) = checked_align_up_usize(total_bytes, STAGING_OFFSET_ALIGN) else {
+                break;
+            };
+            let Some(next_total) = aligned_base.checked_add(item.staged_bytes.len()) else {
+                break;
+            };
             if !offsets.is_empty() && next_total > chunk_limit {
                 break;
             }
-            if offsets.is_empty() && (next_total as u64) > max_buffer {
+            if offsets.is_empty() && ((next_total as u64) > max_buffer || max_buffer < 4) {
                 // Single texture exceeds max_buffer_size; fall back cleanly to queue.write_texture per mip.
-                let texture = device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("scene texture"),
-                    size: wgpu::Extent3d {
-                        width: item.width,
-                        height: item.height,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: item.mip_level_count,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: item.format,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                    view_formats: &[],
-                });
-                for mc in &item.mip_copies {
-                    let mip_bytes = (mc.bytes_per_row as usize) * (mc.rows_per_image as usize);
-                    queue.write_texture(
-                        wgpu::TexelCopyTextureInfo {
-                            texture: &texture,
-                            mip_level: mc.mip_level,
-                            origin: wgpu::Origin3d::ZERO,
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        &item.staged_bytes[mc.rel_offset..mc.rel_offset + mip_bytes],
-                        wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(mc.bytes_per_row),
-                            rows_per_image: Some(mc.rows_per_image),
-                        },
-                        wgpu::Extent3d {
-                            width: mc.copy_width,
-                            height: mc.copy_height,
-                            depth_or_array_layers: 1,
-                        },
-                    );
-                }
-                upload.texture_bytes += item.raw_upload_bytes;
-                upload.textures += 1;
-                finished_views[item.tex_id] =
-                    Some((texture.create_view(&Default::default()), item.opaque));
+                upload_direct_write_texture(item, finished_views, upload);
                 idx += 1;
                 break;
             }
@@ -1944,26 +2022,52 @@ pub(super) fn flush_texture_batch(
             idx += 1;
         }
         if offsets.is_empty() {
+            if idx == start {
+                upload_direct_write_texture(&staged_ok[idx], finished_views, upload);
+                idx += 1;
+            }
             continue;
         }
-        let buf_size = align_up_usize(total_bytes.max(4), wgpu::COPY_BUFFER_ALIGNMENT as usize) as u64;
+        let Some(buf_size_usize) =
+            checked_align_up_usize(total_bytes.max(4), wgpu::COPY_BUFFER_ALIGNMENT as usize)
+        else {
+            for item in &staged_ok[start..start + offsets.len()] {
+                upload_direct_write_texture(item, finished_views, upload);
+            }
+            continue;
+        };
+        let buf_size = buf_size_usize as u64;
         let staging = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("texture upload staging"),
             size: buf_size,
             usage: wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: true,
         });
-        {
-            let mut mapped = staging
-                .get_mapped_range_mut(..)
-                .expect("mapped staging buffer");
-            for (item, &base) in staged_ok[start..start + offsets.len()].iter().zip(&offsets) {
-                mapped
-                    .slice(base..base + item.staged_bytes.len())
-                    .copy_from_slice(&item.staged_bytes);
+        let mapped_ok = {
+            if let Ok(mut mapped) = staging.get_mapped_range_mut(..) {
+                let mut ok = true;
+                for (item, &base) in staged_ok[start..start + offsets.len()].iter().zip(&offsets) {
+                    if let Some(end) = base.checked_add(item.staged_bytes.len())
+                        && end <= buf_size_usize
+                    {
+                        mapped.slice(base..end).copy_from_slice(&item.staged_bytes);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                ok
+            } else {
+                false
             }
-        }
+        };
         staging.unmap();
+        if !mapped_ok {
+            for item in &staged_ok[start..start + offsets.len()] {
+                upload_direct_write_texture(item, finished_views, upload);
+            }
+            continue;
+        }
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("batched texture upload"),
@@ -1988,7 +2092,7 @@ pub(super) fn flush_texture_batch(
                     wgpu::TexelCopyBufferInfo {
                         buffer: &staging,
                         layout: wgpu::TexelCopyBufferLayout {
-                            offset: (base + mc.rel_offset) as u64,
+                            offset: (base.saturating_add(mc.rel_offset)) as u64,
                             bytes_per_row: Some(mc.bytes_per_row),
                             rows_per_image: Some(mc.rows_per_image),
                         },
@@ -2006,10 +2110,11 @@ pub(super) fn flush_texture_batch(
                     },
                 );
             }
-            upload.texture_bytes += item.raw_upload_bytes;
+            upload.texture_bytes = upload.texture_bytes.saturating_add(item.raw_upload_bytes);
             upload.textures += 1;
-            finished_views[item.tex_id] =
-                Some((texture.create_view(&Default::default()), item.opaque));
+            if let Some(slot) = finished_views.get_mut(item.tex_id) {
+                *slot = Some((texture.create_view(&Default::default()), item.opaque));
+            }
         }
         queue.submit([encoder.finish()]);
     }
@@ -2056,15 +2161,19 @@ pub(super) fn upload_cached_cube_texture(
         return None;
     }
 
-    let first_fmt = cached_faces[0].format;
-    let first_w = cached_faces[0].mips[0].width;
-    let first_h = cached_faces[0].mips[0].height;
+    let first = cached_faces.first()?;
+    let first_mip = first.mips.first()?;
+    let first_fmt = first.format;
+    let first_w = first_mip.width;
+    let first_h = first_mip.height;
     let uniform_square = first_w > 0
         && first_w == first_h
+        && first_w <= cube_max_dim
         && cached_faces.iter().all(|f| {
             f.format == first_fmt
-                && f.mips[0].width == first_w
-                && f.mips[0].height == first_h
+                && f.mips
+                    .first()
+                    .is_some_and(|m| m.width == first_w && m.height == first_h)
         });
     if !uniform_square {
         return None;
@@ -2079,23 +2188,32 @@ pub(super) fn upload_cached_cube_texture(
         let block_bytes = match first_fmt {
             CachedTextureFormat::Bc1 => 8usize,
             CachedTextureFormat::Bc3 => 16usize,
-            CachedTextureFormat::Rgba8 => unreachable!(),
+            CachedTextureFormat::Rgba8 => return None,
         };
-        let min_mips = cached_faces.iter().map(|f| f.mips.len()).min().unwrap_or(1);
+        let min_mips = cached_faces.iter().map(|f| f.mips.len()).min().unwrap_or(0);
         let mut usable_mips = 0usize;
         let mut expected_w = first_w;
         let mut expected_h = first_h;
         for m in 0..min_mips {
-            let mw = cached_faces[0].mips[m].width;
-            let mh = cached_faces[0].mips[m].height;
+            let Some(m0) = first.mips.get(m) else {
+                break;
+            };
+            let mw = m0.width;
+            let mh = m0.height;
             if mw != expected_w || mh != expected_h || mw < 4 || mh < 4 || mw != mh || mw % 4 != 0 {
                 break;
             }
-            let expected_len = ((mw as usize) / 4) * ((mh as usize) / 4) * block_bytes;
-            if cached_faces
-                .iter()
-                .all(|f| f.mips[m].width == mw && f.mips[m].height == mh && f.mips[m].data.len() == expected_len)
-            {
+            let Some(expected_len) = ((mw as usize) / 4)
+                .checked_mul((mh as usize) / 4)
+                .and_then(|blocks| blocks.checked_mul(block_bytes))
+            else {
+                break;
+            };
+            if cached_faces.iter().all(|f| {
+                f.mips
+                    .get(m)
+                    .is_some_and(|fm| fm.width == mw && fm.height == mh && fm.data.len() == expected_len)
+            }) {
                 usable_mips += 1;
                 expected_w = (mw / 2).max(1);
                 expected_h = (mh / 2).max(1);
@@ -2109,7 +2227,7 @@ pub(super) fn upload_cached_cube_texture(
                 (CachedTextureFormat::Bc1, false) => wgpu::TextureFormat::Bc1RgbaUnorm,
                 (CachedTextureFormat::Bc3, true) => wgpu::TextureFormat::Bc3RgbaUnormSrgb,
                 (CachedTextureFormat::Bc3, false) => wgpu::TextureFormat::Bc3RgbaUnorm,
-                (CachedTextureFormat::Rgba8, _) => unreachable!(),
+                (CachedTextureFormat::Rgba8, _) => return None,
             };
             let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
             let tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -2218,6 +2336,7 @@ pub(super) fn upload_cached_cube_texture(
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
+    let rgba_bpr = side.checked_mul(4)?;
     for (layer, pixels) in rgba_faces.iter().enumerate() {
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
@@ -2233,7 +2352,7 @@ pub(super) fn upload_cached_cube_texture(
             pixels,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(side * 4),
+                bytes_per_row: Some(rgba_bpr),
                 rows_per_image: Some(side),
             },
             wgpu::Extent3d {
@@ -2284,10 +2403,9 @@ pub(super) fn plan_arena_chunks(
         }
         let need_new = match chunks.last() {
             None => true,
-            Some(last) => {
-                let off = align_up_usize(last.total_bytes, ARENA_SLICE_ALIGN as usize);
-                off.saturating_add(len) > limit
-            }
+            Some(last) => checked_align_up_usize(last.total_bytes, ARENA_SLICE_ALIGN as usize)
+                .and_then(|off| off.checked_add(len))
+                .is_none_or(|end| end > limit),
         };
         if need_new {
             chunks.push(ArenaChunkPlan {
@@ -2295,18 +2413,37 @@ pub(super) fn plan_arena_chunks(
                 placements: Vec::new(),
             });
         }
-        let arena_idx = chunks.len() - 1;
-        let chunk = chunks.last_mut().expect("chunk exists");
-        let off = align_up_usize(chunk.total_bytes, ARENA_SLICE_ALIGN as usize);
+        let arena_idx = chunks.len().saturating_sub(1);
+        let Some(chunk) = chunks.last_mut() else {
+            slices.push(ArenaSlice {
+                arena: 0,
+                range: 0..0,
+            });
+            continue;
+        };
+        let Some(off) = checked_align_up_usize(chunk.total_bytes, ARENA_SLICE_ALIGN as usize) else {
+            slices.push(ArenaSlice {
+                arena: arena_idx,
+                range: 0..0,
+            });
+            continue;
+        };
+        let Some(end) = off.checked_add(len) else {
+            slices.push(ArenaSlice {
+                arena: arena_idx,
+                range: 0..0,
+            });
+            continue;
+        };
         chunk.placements.push(ArenaPlacement {
             item_idx,
             offset: off,
             len,
         });
-        chunk.total_bytes = off + len;
+        chunk.total_bytes = end;
         slices.push(ArenaSlice {
             arena: arena_idx,
-            range: (off as u64)..((off + len) as u64),
+            range: (off as u64)..(end as u64),
         });
     }
     (chunks, slices)
@@ -2334,7 +2471,11 @@ where
     };
     if worker_count <= 1 {
         for p in &plan.placements {
-            pack_item(p.item_idx, &mut buf[p.offset..p.offset + p.len]);
+            if let Some(end) = p.offset.checked_add(p.len)
+                && let Some(dst) = buf.get_mut(p.offset..end)
+            {
+                pack_item(p.item_idx, dst);
+            }
         }
         return buf;
     }
@@ -2343,20 +2484,28 @@ where
     let mut base_offset = 0usize;
     let mut tasks: Vec<(usize, &mut [u8], &[ArenaPlacement])> = Vec::with_capacity(worker_count);
     for group in plan.placements.chunks(chunk_items) {
-        let group_end = group.last().map_or(base_offset, |p| p.offset + p.len);
-        let take = group_end - base_offset;
+        let group_end = group
+            .last()
+            .and_then(|p| p.offset.checked_add(p.len))
+            .unwrap_or(base_offset)
+            .min(plan.total_bytes);
+        let take = group_end.saturating_sub(base_offset).min(remaining.len());
         let (head, tail) = remaining.split_at_mut(take);
         tasks.push((base_offset, head, group));
         remaining = tail;
-        base_offset = group_end;
+        base_offset = base_offset.saturating_add(take);
     }
     std::thread::scope(|scope| {
         let pack_ref = &pack_item;
         for (slice_base, slice, group) in tasks {
             scope.spawn(move || {
                 for p in group {
-                    let rel = p.offset - slice_base;
-                    pack_ref(p.item_idx, &mut slice[rel..rel + p.len]);
+                    if let Some(rel) = p.offset.checked_sub(slice_base)
+                        && let Some(end) = rel.checked_add(p.len)
+                        && let Some(dst) = slice.get_mut(rel..end)
+                    {
+                        pack_ref(p.item_idx, dst);
+                    }
                 }
             });
         }
@@ -2521,8 +2670,19 @@ pub(super) struct DynamicInstanceSlot {
 /// when `sun_brightness > 1.0` so high-sun maps like `Glacial_P` (`B = 3.0`) avoid 3x dominant
 /// bounce oversaturation while staying exact for `B <= 1.0` (`UNVERIFIED` live).
 pub(super) fn normalize_dominant_lightmap_tod(raw_d_tod: [f32; 3], sun_brightness: f32) -> [f32; 3] {
-    let inv_b = if sun_brightness.is_finite() && sun_brightness > 1.0 { 1.0 / sun_brightness } else { 1.0 };
-    raw_d_tod.map(|c| c * inv_b)
+    let inv_b = if sun_brightness.is_finite() && sun_brightness > 1.0 {
+        1.0 / sun_brightness
+    } else {
+        1.0
+    };
+    raw_d_tod.map(|c| {
+        if c.is_finite() {
+            let scaled = c * inv_b;
+            if scaled.is_finite() { scaled } else { 0.0 }
+        } else {
+            0.0
+        }
+    })
 }
 
 /// Evaluates `f` with an ASCII-lowercased view of `key`, using zero heap allocations for keys up
@@ -2547,6 +2707,9 @@ pub(super) fn with_ascii_lowercase_key<R>(key: &str, f: impl FnOnce(&str) -> R) 
 /// Returns `true` when the upper 3x3 linear basis of `m` is degenerate zero-scaled (as written
 /// by `DrawPlan` for actor-level `bHidden = true` dynamic `InterpActor` slots).
 pub(super) fn is_zero_scaled_world(m: &Mat4) -> bool {
+    if !m.is_finite() {
+        return true;
+    }
     let mut mag_sq = 0.0f32;
     for c in 0..3 {
         for r in 0..3 {
@@ -2554,7 +2717,7 @@ pub(super) fn is_zero_scaled_world(m: &Mat4) -> bool {
             mag_sq += v * v;
         }
     }
-    mag_sq <= 1e-12
+    !mag_sq.is_finite() || mag_sq <= 1e-12
 }
 
 /// Builds a degenerate zero-scaled matrix preserving `origin` (`cols[3]`) so a hidden dynamic
@@ -2594,8 +2757,19 @@ pub(super) fn scene_copy_uniform_bytes(near_plane: f32, size: (u32, u32)) -> [u8
     out
 }
 
-pub(super) fn aabb_intersects_sphere(min: [f32; 3], max: [f32; 3], center: [f32; 3], radius: f32) -> bool {
-    if !radius.is_finite() || radius <= 0.0 {
+/// Tests whether a finite axis-aligned bounding box `[min, max]` intersects a finite sphere
+/// `(center, radius)`. Rejects non-finite coordinates, non-positive/non-finite radii, and
+/// inverted AABB extents (`min[i] > max[i]`) safely (`UNVERIFIED` host culling utility).
+pub fn aabb_intersects_sphere(min: [f32; 3], max: [f32; 3], center: [f32; 3], radius: f32) -> bool {
+    if !radius.is_finite()
+        || radius <= 0.0
+        || !min.iter().all(|v| v.is_finite())
+        || !max.iter().all(|v| v.is_finite())
+        || !center.iter().all(|v| v.is_finite())
+        || min[0] > max[0]
+        || min[1] > max[1]
+        || min[2] > max[2]
+    {
         return false;
     }
     let mut dist_sq = 0.0f64;
@@ -2613,7 +2787,8 @@ pub(super) fn aabb_intersects_sphere(min: [f32; 3], max: [f32; 3], center: [f32;
         dist_sq += d * d;
     }
     let r = f64::from(radius);
-    dist_sq.is_finite() && dist_sq <= r * r
+    let r_sq = r * r;
+    dist_sq.is_finite() && r_sq.is_finite() && dist_sq <= r_sq
 }
 
 /// Resize-invariant fullscreen pass bind groups cached across steady-state frames in
