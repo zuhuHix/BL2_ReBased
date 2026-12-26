@@ -3121,6 +3121,7 @@ pub struct PlayDrawer {
 mod draw_world;
 mod impl_drawer;
 mod impl_play_drawer;
+mod wave21_25_drawer_glue;
 #[cfg(test)]
 mod tests;
 

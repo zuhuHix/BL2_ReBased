@@ -3,9 +3,13 @@
 
 use super::*;
 use super::draw_world::{
-    POST_PROCESS_TELEPORT_SNAP_UU, POST_PROCESS_UPLOAD_EPSILON,
-    apply_live_post_process_to_renderer, blend_post_process_settings,
-    doorway_post_process_blend_alpha, post_process_settings_approx_eq,
+    POST_PROCESS_TELEPORT_SNAP_UU, apply_live_post_process_to_renderer,
+    apply_live_post_process_to_renderer_with_target, blend_post_process_settings,
+    post_process_settings_approx_eq, sync_ink_distance_profile_to_renderer,
+};
+use super::wave21_25_drawer_glue::{
+    PP_VOLUME_UPLOAD_DELTA_THRESHOLD, live_wave21_25_drawer_state_entries,
+    with_wave21_25_drawer_mut, with_wave21_25_drawer_ref,
 };
 
 /// Bounded per-drawer ephemeral Wave 9C VFX & screen-edge FX side state keyed by
@@ -1140,11 +1144,15 @@ impl PlayDrawer {
     }
 
     /// Resets per-camera bounded `PostProcessVolume` doorway transition state so the next finite
-    /// camera evaluation snaps cleanly on map load, reload, or Fast Travel (Wave 12; **UNVERIFIED**).
+    /// camera evaluation snaps cleanly on map load, reload, or Fast Travel (Wave 12 / Wave 23B
+    /// `#1446`; **UNVERIFIED**).
     pub fn reset_camera_post_process_transition(&mut self) {
         self.last_camera_post_process = None;
         with_drawer_wave9c_state(&self.report, |state| {
             state.last_pp_eye = None;
+        });
+        with_wave21_25_drawer_mut(&self.report, |w21| {
+            w21.reset_post_process_transition();
         });
     }
 
@@ -1255,6 +1263,7 @@ impl PlayDrawer {
             }
             pp.sanitized()
         };
+        let target_vol = crate::postprocess::PostProcessVolumeTarget::from_post_process_settings(&target_pp);
 
         let prev_eye = with_drawer_wave9c_state(&self.report, |state| {
             let prev = state.last_pp_eye;
@@ -1274,27 +1283,134 @@ impl PlayDrawer {
             !dist_sq.is_finite() || dist_sq > guard * guard
         });
 
-        let next_pp = match (self.last_camera_post_process.as_ref(), dt_sec) {
-            (None, _) | (_, None) => target_pp,
-            (Some(_), Some(_)) if teleported => target_pp,
-            (Some(current), Some(dt)) => {
-                if post_process_settings_approx_eq(current, &target_pp, POST_PROCESS_UPLOAD_EPSILON)
-                {
-                    return false;
+        // Wave 23B (#1446) Live Ordering Trap #4: drive `PostProcessVolumeBlender` smoothly
+        // toward `lights.post_process_for_camera(eye)` and ONLY upload to `SceneRenderer` when
+        // `max_delta > PP_VOLUME_UPLOAD_DELTA_THRESHOLD` (`1e-4`), preserving ZERO hot-path GPU
+        // uploads once settled (**UNVERIFIED**).
+        let prev_uploaded_pp = self.last_camera_post_process.clone();
+        let upload_decision: Option<(PostProcessSettings, crate::postprocess::PostProcessVolumeTarget)> =
+            with_wave21_25_drawer_mut(&self.report, |w21| {
+                let snap_now = !w21.pp_blender_initialized || dt_sec.is_none() || teleported;
+                if snap_now {
+                    w21.pp_volume_blender.snap_to(target_vol);
+                    w21.pp_blender_initialized = true;
+                    w21.pp_aux_current = Some(target_pp.clone());
+                    let cur_vol = w21.pp_volume_blender.current();
+                    let vol_delta = w21
+                        .last_uploaded_pp_target
+                        .map_or(f32::INFINITY, |prev| prev.max_delta(&cur_vol));
+                    let aux_changed = prev_uploaded_pp.as_ref().is_none_or(|prev| {
+                        !post_process_settings_approx_eq(
+                            prev,
+                            &target_pp,
+                            PP_VOLUME_UPLOAD_DELTA_THRESHOLD,
+                        )
+                    });
+                    if vol_delta > PP_VOLUME_UPLOAD_DELTA_THRESHOLD || aux_changed {
+                        w21.last_uploaded_pp_target = Some(cur_vol);
+                        w21.pp_blender_uploads = w21.pp_blender_uploads.saturating_add(1);
+                        return Some((target_pp.clone(), cur_vol));
+                    }
+                    return None;
                 }
-                let alpha = doorway_post_process_blend_alpha(dt);
-                if alpha <= 0.0 {
-                    return false;
-                }
-                blend_post_process_settings(current, &target_pp, alpha)
-            }
-        };
 
-        if let Some(prev) = self.last_camera_post_process.as_ref()
-            && post_process_settings_approx_eq(prev, &next_pp, POST_PROCESS_UPLOAD_EPSILON)
-        {
+                let dt = dt_sec.unwrap_or(0.0);
+                if !dt.is_finite() || dt <= 0.0 {
+                    return None;
+                }
+                let clamped_dt = dt.min(0.25);
+                w21.pp_volume_blender.set_target(target_vol);
+
+                // Fast settled check: if both blender & auxiliary settings already converged within
+                // `1e-4` of the target AND match the last uploaded snapshot, zero GPU upload!
+                let cur_aux_ref = w21.pp_aux_current.as_ref().or(prev_uploaded_pp.as_ref());
+                let aux_settled_before = cur_aux_ref.is_some_and(|cur| {
+                    post_process_settings_approx_eq(
+                        cur,
+                        &target_pp,
+                        PP_VOLUME_UPLOAD_DELTA_THRESHOLD,
+                    )
+                });
+                if w21.pp_volume_blender.is_settled(PP_VOLUME_UPLOAD_DELTA_THRESHOLD)
+                    && aux_settled_before
+                {
+                    let already_uploaded_close = w21.last_uploaded_pp_target.is_some_and(|prev| {
+                        prev.max_delta(&target_vol) <= PP_VOLUME_UPLOAD_DELTA_THRESHOLD
+                    }) && prev_uploaded_pp.as_ref().is_some_and(|prev| {
+                        post_process_settings_approx_eq(
+                            prev,
+                            &target_pp,
+                            PP_VOLUME_UPLOAD_DELTA_THRESHOLD,
+                        )
+                    });
+                    if already_uploaded_close {
+                        w21.pp_volume_blender.snap_to(target_vol);
+                        w21.pp_aux_current = Some(target_pp.clone());
+                        return None;
+                    }
+                }
+
+                // Advance `PostProcessVolumeBlender` smoothly and apply identical exponential alpha
+                // to auxiliary `PostProcessSettings` fields (tonemapper_scale, rim_shader_color, etc.).
+                let prev_blender_vol = w21.pp_volume_blender.current();
+                let mut next_vol = w21.pp_volume_blender.update(clamped_dt);
+                // Guard against `f32` ULP quantization fixed-points on large `dof_focus_distance`
+                // (e.g. 900 uu where 1 ULP = 6.1e-5 > alpha * 1e-4) stalling convergence.
+                let blender_stalled_at_ulp = next_vol == prev_blender_vol && next_vol != target_vol;
+                if blender_stalled_at_ulp
+                    || w21.pp_volume_blender.is_settled(PP_VOLUME_UPLOAD_DELTA_THRESHOLD)
+                {
+                    w21.pp_volume_blender.snap_to(target_vol);
+                    next_vol = target_vol;
+                }
+                let dur = w21.pp_volume_blender.blend_duration_secs();
+                let aux_alpha = if dur <= 1e-6 {
+                    1.0
+                } else {
+                    let exp_arg = -(f64::from(clamped_dt) / f64::from(dur)).min(80.0);
+                    (1.0 - ow_core::num::exp_f64(exp_arg)).clamp(0.0, 1.0) as f32
+                };
+                let mut next_pp = match cur_aux_ref {
+                    Some(cur) => blend_post_process_settings(cur, &target_pp, aux_alpha),
+                    None => target_pp.clone(),
+                };
+                next_vol.apply_to_settings(&mut next_pp);
+
+                // Cleanly snap auxiliary settings once within `1e-4` tolerance so exponential tails
+                // terminate deterministically with zero residual drift.
+                if w21.pp_volume_blender.is_settled(PP_VOLUME_UPLOAD_DELTA_THRESHOLD)
+                    && post_process_settings_approx_eq(
+                        &next_pp,
+                        &target_pp,
+                        PP_VOLUME_UPLOAD_DELTA_THRESHOLD,
+                    )
+                {
+                    next_pp = target_pp.clone();
+                }
+                w21.pp_aux_current = Some(next_pp.clone());
+
+                let vol_delta = w21
+                    .last_uploaded_pp_target
+                    .map_or(f32::INFINITY, |prev| prev.max_delta(&next_vol));
+                let aux_changed = prev_uploaded_pp.as_ref().is_none_or(|prev| {
+                    !post_process_settings_approx_eq(
+                        prev,
+                        &next_pp,
+                        PP_VOLUME_UPLOAD_DELTA_THRESHOLD,
+                    )
+                });
+                if vol_delta > PP_VOLUME_UPLOAD_DELTA_THRESHOLD || aux_changed {
+                    w21.last_uploaded_pp_target = Some(next_vol);
+                    w21.pp_blender_uploads = w21.pp_blender_uploads.saturating_add(1);
+                    Some((next_pp, next_vol))
+                } else {
+                    None
+                }
+            });
+
+        let Some((next_pp, next_vol)) = upload_decision else {
             return false;
-        }
+        };
 
         let prev_rim = self.lighting.rim_color();
         let target_rim = next_pp.rim_shader_color.or(self.base_rim_color);
@@ -1304,7 +1420,7 @@ impl PlayDrawer {
             self.lighting = next_lighting;
         }
         if let Some(renderer) = self.renderer.as_mut() {
-            apply_live_post_process_to_renderer(renderer, &next_pp);
+            apply_live_post_process_to_renderer_with_target(renderer, &next_pp, next_vol);
             if rim_changed {
                 renderer.set_lighting(self.lighting);
             }
@@ -2145,7 +2261,9 @@ impl PlayDrawer {
         spawned
     }
 
-    /// Dispatches Captain Flynt's sweeping incendiary fire-wave burst (`spawn_flynt_fire_wave_burst`; **UNVERIFIED**).
+    /// Dispatches Captain Flynt's sweeping incendiary fire-wave burst (`spawn_flynt_fire_wave_burst`)
+    /// coordinated with Wave 24's 360-degree fire-nova ring (`spawn_flynt_fire_nova_ring`; `#1449`;
+    /// **UNVERIFIED**).
     pub fn dispatch_flynt_fire_wave_burst(
         &mut self,
         origin_uu: [f32; 3],
@@ -2155,7 +2273,11 @@ impl PlayDrawer {
         let spawned = self
             .vfx_state
             .spawn_flynt_fire_wave_burst(origin_uu, forward, radius_uu);
-        if spawned {
+        let nova_spawned = with_wave21_25_drawer_mut(&self.report, |w21| {
+            w21.dispatch_flynt_fire_nova(&mut self.vfx_state, origin_uu, radius_uu, 1.0)
+        });
+        let any = spawned || nova_spawned;
+        if any {
             let _ = self.transient_lights.spawn_elemental_burst(
                 origin_uu,
                 [1.0, 0.38, 0.08],
@@ -2164,7 +2286,7 @@ impl PlayDrawer {
                 0.38,
             );
         }
-        spawned
+        any
     }
 
     /// Uploads decoded BSP surface batches and their pre-resolved material paths into a [`BspRenderer`] drawn in
@@ -3836,6 +3958,429 @@ impl PlayDrawer {
                 )
             })
         })
+    }
+
+    // --------------------------------------------------------------------------------------------
+    // Wave 21C–25C Mega Live Integration Glue accessors & triggers (UNVERIFIED host glue)
+    // --------------------------------------------------------------------------------------------
+
+    /// Number of live (non-dropped) per-drawer Wave 21C–25C state entries on the current thread
+    /// after pruning dead `Weak` owners (`UNVERIFIED` diagnostic helper).
+    pub fn live_wave21_25_drawer_state_entries() -> usize {
+        live_wave21_25_drawer_state_entries()
+    }
+
+    /// Sets the drawer's active camera eye and rotation directly (useful for headless E2E tests
+    /// and deterministic frame stepping; **UNVERIFIED**).
+    pub fn set_live_view_pose(&mut self, eye: [f32; 3], rotation: Rotator) {
+        if eye.iter().all(|c| c.is_finite()) {
+            self.view = Some(ViewPose {
+                eye,
+                rotation,
+                fly: false,
+            });
+        }
+    }
+
+    /// Steps Wave 21B locomotion blend, upper-body recoil additive, and viewmodel tactile inertia
+    /// directly using `self.view` and explicit gameplay stance flags (`#1425`; **UNVERIFIED**).
+    pub fn step_wave21_anim_and_viewmodel(
+        &mut self,
+        family: WeaponFamily,
+        sprinting: bool,
+        ads_blend: f32,
+        fired: bool,
+        dt_sec: f32,
+    ) {
+        let mut snap = Snapshot::default();
+        snap.player_sprinting = sprinting;
+        snap.active_ads_blend = ads_blend;
+        if fired {
+            snap.shot_vfx.push(crate::sim::ShotVfxEvent {
+                end_point: [0.0; 3],
+                hit_normal: None,
+                weapon_family: family,
+                primary_pellet: true,
+            });
+        }
+        let view = self.view;
+        with_wave21_25_drawer_mut(&self.report, |w| {
+            w.step_anim_and_viewmodel(&snap, view, family, dt_sec);
+        });
+    }
+
+    /// Returns the latest live 8-way [`crate::anim::locomotion::LocomotionSample`] (`#1425`).
+    pub fn wave21_locomotion_sample(&self) -> crate::anim::locomotion::LocomotionSample {
+        with_wave21_25_drawer_ref(&self.report, |w| {
+            w.map_or_else(
+                crate::anim::locomotion::LocomotionSample::default,
+                |st| st.last_locomotion_sample,
+            )
+        })
+    }
+
+    /// Returns the latest live [`crate::anim::locomotion::RecoilAdditiveSample`] (`#1425`).
+    pub fn wave21_recoil_additive_sample(&self) -> crate::anim::locomotion::RecoilAdditiveSample {
+        with_wave21_25_drawer_ref(&self.report, |w| {
+            w.map_or_else(
+                crate::anim::locomotion::RecoilAdditiveSample::default,
+                |st| st.last_recoil_sample,
+            )
+        })
+    }
+
+    /// Applies the drawer's live [`crate::anim::locomotion::UpperBodyRecoilAdditive`] overlay onto
+    /// `locals` while preserving root bone index `0` bit-for-bit (`#1425`; **UNVERIFIED**).
+    pub fn apply_wave21_recoil_to_locals(
+        &self,
+        skeleton: &crate::anim::pose::Skeleton,
+        locals: &mut [crate::anim::pose::Local],
+        upper_body_mask: &[f64],
+    ) -> usize {
+        with_wave21_25_drawer_ref(&self.report, |w| {
+            w.map_or(0, |st| {
+                st.recoil_additive
+                    .apply_to_locals(skeleton, locals, upper_body_mask)
+            })
+        })
+    }
+
+    /// Triggers an explicit Wave 21B directional death-launch impulse for `actor_id` (`#1425`;
+    /// **UNVERIFIED**).
+    pub fn trigger_wave21_death_impulse(
+        &mut self,
+        actor_id: &str,
+        kind: crate::anim::death_impulse::DeathLaunchKind,
+        hit_dir_world: [f32; 3],
+        mass_kg: f32,
+        damage_scale: f32,
+    ) -> crate::anim::death_impulse::DeathImpulseState {
+        with_wave21_25_drawer_mut(&self.report, |w| {
+            w.trigger_death_impulse(actor_id, kind, hit_dir_world, mass_kg, damage_scale)
+        })
+    }
+
+    /// Advances all active Wave 21B death-launch impulses by `dt_sec` (`#1425`; **UNVERIFIED**).
+    pub fn step_wave21_death_impulses(&mut self, dt_sec: f32) {
+        with_wave21_25_drawer_mut(&self.report, |w| {
+            if dt_sec.is_finite() && dt_sec > 0.0 {
+                for state in w.active_death_impulses.values_mut() {
+                    w.death_impulse_solver.step(state, dt_sec);
+                }
+            }
+        });
+    }
+
+    /// Returns the active [`crate::anim::death_impulse::DeathImpulseState`] for `actor_id`, if any.
+    pub fn wave21_death_impulse(
+        &self,
+        actor_id: &str,
+    ) -> Option<crate::anim::death_impulse::DeathImpulseState> {
+        with_wave21_25_drawer_ref(&self.report, |w| {
+            w.and_then(|st| st.active_death_impulses.get(actor_id).copied())
+        })
+    }
+
+    /// Evaluates coordinated `(Option<DeathImpulseState>, dissolve_vec4, hit_flash_vec4)` for
+    /// `actor_id`, combining Wave 21B [`crate::anim::death_impulse::DeathImpulseSolver`] (e.g.
+    /// `CryoShatter` shatter-dissolve ramp) with `#1406` live dissolve & hit-flash states
+    /// (**UNVERIFIED**).
+    pub fn eval_wave21_actor_death_and_fx(
+        &self,
+        actor_id: &str,
+    ) -> (
+        Option<crate::anim::death_impulse::DeathImpulseState>,
+        [f32; 4],
+        [f32; 4],
+    ) {
+        let (base_dissolve, base_flash) = self.eval_actor_skinned_fx_params(actor_id);
+        with_wave21_25_drawer_ref(&self.report, |w| {
+            let Some(st) = w else {
+                return (None, base_dissolve, base_flash);
+            };
+            let impulse = st.active_death_impulses.get(actor_id).copied();
+            let (dissolve, flash) =
+                st.coordinate_death_impulse_with_skinned_fx(actor_id, base_dissolve, base_flash);
+            (impulse, dissolve, flash)
+        })
+    }
+
+    /// Drives `#1406` [`crate::anim::gpu::SkinnedMesh::set_death_dissolve`] and
+    /// [`crate::anim::gpu::SkinnedMesh::set_hit_flash`] coordinated with live Wave 21B
+    /// `DeathImpulseSolver` shatter/death states for `actor_id` (**UNVERIFIED**).
+    pub fn apply_wave21_death_impulse_and_skinned_fx(
+        &self,
+        actor_id: &str,
+        mesh: &mut crate::anim::gpu::SkinnedMesh,
+    ) -> ([f32; 4], [f32; 4]) {
+        let (_, dissolve, flash) = self.eval_wave21_actor_death_and_fx(actor_id);
+        mesh.set_death_dissolve(dissolve[3], [dissolve[0], dissolve[1], dissolve[2]]);
+        mesh.set_hit_flash(flash[3], [flash[0], flash[1], flash[2]]);
+        if dissolve[3] > 0.0 || flash[3] > 0.0 {
+            self.with_wave17_drawer_mut(|entry| {
+                entry.total_skinned_fx_applied = entry.total_skinned_fx_applied.saturating_add(1);
+            });
+        }
+        (mesh.death_dissolve(), mesh.hit_flash())
+    }
+
+    /// Returns the latest live [`crate::viewmodel::tactile::ViewmodelTactileOffset`] (`#1425`).
+    pub fn wave21_viewmodel_tactile_offset(&self) -> crate::viewmodel::tactile::ViewmodelTactileOffset {
+        with_wave21_25_drawer_ref(&self.report, |w| {
+            w.map_or_else(
+                crate::viewmodel::tactile::ViewmodelTactileOffset::default,
+                |st| st.last_tactile_offset,
+            )
+        })
+    }
+
+    /// Returns the active weapon's [`crate::viewmodel::tactile::ViewmodelWeaponInertia`] (`#1425`).
+    pub fn wave21_viewmodel_inertia(&self) -> crate::viewmodel::tactile::ViewmodelWeaponInertia {
+        with_wave21_25_drawer_ref(&self.report, |w| {
+            w.map_or_else(
+                || crate::viewmodel::tactile::viewmodel_family_inertia(WeaponFamily::Pistol),
+                |st| st.active_viewmodel_inertia(),
+            )
+        })
+    }
+
+    /// Returns the 5 live Sanctuary neon/hologram sign flicker samples when on `Sanctuary_P` (`#1427`).
+    pub fn wave21_sanctuary_signs(
+        &self,
+    ) -> Option<[crate::ambient_vfx::SanctuarySignFlickerSample; 5]> {
+        with_wave21_25_drawer_ref(&self.report, |w| w.and_then(|st| st.sanctuary_signs))
+    }
+
+    /// Returns the live Southern Shelf `(FlyntShipEmbers, LiarsBergChimneySmoke)` samples when on
+    /// `SouthernShelf_P` (`#1427`).
+    pub fn wave21_coastal_plumes(
+        &self,
+    ) -> Option<(
+        crate::ambient_vfx::CoastalEmberSmokeSample,
+        crate::ambient_vfx::CoastalEmberSmokeSample,
+    )> {
+        with_wave21_25_drawer_ref(&self.report, |w| w.and_then(|st| st.coastal_plumes))
+    }
+
+    /// Returns the live ground-level wind-drift snow sheet sample on arctic maps (`Ice_P`,
+    /// `Glacial_P`, `SouthernShelf_P`, `TundraExpress_P`; `#1427`).
+    pub fn wave21_wind_drift_snow(&self) -> Option<crate::ambient_vfx::WindDriftSnowSample> {
+        with_wave21_25_drawer_ref(&self.report, |w| w.and_then(|st| st.wind_drift_snow))
+    }
+
+    /// Returns the live `(NpcIdleBehaviorState, NpcIdleGazeAngles)` for tracked story NPC
+    /// `actor_id` (`#1427`).
+    pub fn wave21_npc_idle_state(
+        &self,
+        actor_id: &str,
+    ) -> Option<(
+        crate::story_actors::NpcIdleBehaviorState,
+        crate::story_actors::NpcIdleGazeAngles,
+    )> {
+        with_wave21_25_drawer_ref(&self.report, |w| w.and_then(|st| st.npc_idle_state(actor_id)))
+    }
+
+    /// Returns the count of currently tracked story NPC idle liveliness controllers (`#1427`).
+    pub fn wave21_tracked_npc_count(&self) -> usize {
+        with_wave21_25_drawer_ref(&self.report, |w| {
+            w.map_or(0, |st| st.npc_idle_controllers.len())
+        })
+    }
+
+    /// Dispatches Wave 24 surface-typed bullet impact VFX into `self.vfx_state` (`#1449`; **UNVERIFIED**).
+    pub fn dispatch_wave24_surface_bullet_impact(
+        &mut self,
+        pos: [f32; 3],
+        normal: [f32; 3],
+        surface: crate::vfx::ImpactSurfaceKind,
+    ) -> bool {
+        with_wave21_25_drawer_mut(&self.report, |w| {
+            w.dispatch_surface_bullet_impact(&mut self.vfx_state, pos, normal, surface)
+        })
+    }
+
+    /// Dispatches Wave 24 per-element muzzle flash VFX into `self.vfx_state` (`#1449`; **UNVERIFIED**).
+    pub fn dispatch_wave24_elemental_muzzle_flash(
+        &mut self,
+        pos: [f32; 3],
+        dir: [f32; 3],
+        element: VfxElement,
+    ) -> bool {
+        with_wave21_25_drawer_mut(&self.report, |w| {
+            w.dispatch_elemental_muzzle_flash(&mut self.vfx_state, pos, dir, element)
+        })
+    }
+
+    /// Dispatches Wave 24 Boom & Bewm mortar telegraph ring VFX into `self.vfx_state` (`#1449`; **UNVERIFIED**).
+    pub fn dispatch_wave24_boss_mortar_telegraph(
+        &mut self,
+        center: [f32; 3],
+        radius_uu: f32,
+        urgency_01: f32,
+    ) -> bool {
+        with_wave21_25_drawer_mut(&self.report, |w| {
+            w.dispatch_boss_mortar_telegraph(&mut self.vfx_state, center, radius_uu, urgency_01)
+        })
+    }
+
+    /// Dispatches Wave 24 Captain Flynt 360-degree fire-nova ring VFX into `self.vfx_state` (`#1449`; **UNVERIFIED**).
+    pub fn dispatch_wave24_flynt_fire_nova(
+        &mut self,
+        center: [f32; 3],
+        radius_uu: f32,
+        intensity: f32,
+    ) -> bool {
+        with_wave21_25_drawer_mut(&self.report, |w| {
+            w.dispatch_flynt_fire_nova(&mut self.vfx_state, center, radius_uu, intensity)
+        })
+    }
+
+    /// Dispatches Wave 24 Bullymong hurled-boulder midair shatter VFX into `self.vfx_state` (`#1449`; **UNVERIFIED**).
+    pub fn dispatch_wave24_boulder_midair_shatter(
+        &mut self,
+        center: [f32; 3],
+        incoming_dir: [f32; 3],
+        scale: f32,
+    ) -> bool {
+        with_wave21_25_drawer_mut(&self.report, |w| {
+            w.dispatch_boulder_midair_shatter(&mut self.vfx_state, center, incoming_dir, scale)
+        })
+    }
+
+    /// Returns `(surface_impacts, elem_muzzles, mortar_telegraphs, flynt_novas, boulder_shatters)`
+    /// dispatched through Wave 24 VFX glue (`#1449`; **UNVERIFIED**).
+    pub fn wave24_vfx_dispatch_counts(&self) -> (usize, usize, usize, usize, usize) {
+        with_wave21_25_drawer_ref(&self.report, |w| {
+            w.map_or((0, 0, 0, 0, 0), |st| st.wave24_vfx_counts())
+        })
+    }
+
+    /// Returns the most recently evaluated Wave 24 air-absorption LPF cutoff in Hz (`#1447`).
+    pub fn wave24_last_air_absorption_lpf_hz(&self) -> f32 {
+        with_wave21_25_drawer_ref(&self.report, |w| {
+            w.map_or(
+                crate::audio::AIR_ABSORPTION_MAX_LPF_HZ,
+                |st| st.last_air_absorption_lpf_hz,
+            )
+        })
+    }
+
+    /// Evaluates Wave 24 spatial air-absorption LPF cutoff (Hz) from this drawer's active camera
+    /// eye (defaulting to `[0, 0, 0]` before first view) to `source_pos_uu` (`#1447`; **UNVERIFIED**).
+    pub fn wave24_eval_distance_lpf_hz(&mut self, source_pos_uu: [f32; 3]) -> f32 {
+        let listener_eye = self.view.map_or([0.0; 3], |v| v.eye);
+        with_wave21_25_drawer_mut(&self.report, |w| {
+            w.evaluate_distance_air_absorption_lpf_hz(listener_eye, source_pos_uu)
+        })
+    }
+
+    /// Returns the active Wave 24 [`crate::audio::VehicleEngineAudioParams`] while driving an
+    /// Outrunner or Bandit Technical (`None` when on foot; `#1447`).
+    pub fn wave24_vehicle_engine_audio(&self) -> Option<crate::audio::VehicleEngineAudioParams> {
+        with_wave21_25_drawer_ref(&self.report, |w| {
+            w.and_then(|st| st.active_vehicle_engine_audio)
+        })
+    }
+
+    /// Drives Wave 24 [`crate::audio::VehicleEngineAudioParams`] (`Outrunner` / `BanditTechnical`)
+    /// directly from `(chassis_label, speed_uu, boost_active, dt_sec)` (passing an empty
+    /// `chassis_label` clears engine audio back to `None`; `#1447`; **UNVERIFIED**).
+    pub fn update_wave24_vehicle_engine_audio(
+        &mut self,
+        chassis_label: &str,
+        speed_uu: f32,
+        boost_active: bool,
+        dt_sec: f32,
+    ) -> Option<crate::audio::VehicleEngineAudioParams> {
+        let view = self.view;
+        with_wave21_25_drawer_mut(&self.report, |w| {
+            if chassis_label.trim().is_empty() {
+                return w.update_vehicle_engine_audio(None, view, dt_sec);
+            }
+            let hud = crate::sim::DrivingVehicleHudSnapshot {
+                chassis_label: chassis_label.to_string(),
+                turret_label: String::new(),
+                speed_uu,
+                boost_fuel: if boost_active { 0.8 } else { 1.0 },
+                boost_active,
+                health: 1000.0,
+                max_health: 1000.0,
+            };
+            w.update_vehicle_engine_audio(Some(&hud), view, dt_sec)
+        })
+    }
+
+    /// Returns the active Wave 23B [`crate::ink::InkDistanceProfile`] (`#1446`).
+    pub fn ink_distance_profile(&self) -> crate::ink::InkDistanceProfile {
+        with_wave21_25_drawer_ref(&self.report, |w| {
+            w.map_or_else(
+                crate::ink::InkDistanceProfile::default,
+                |st| st.ink_distance_profile,
+            )
+        })
+    }
+
+    /// Updates the drawer's Wave 23B [`crate::ink::InkDistanceProfile`] (sanitized) and syncs
+    /// far-ink dissolve uniforms immediately when `SceneRenderer` is attached (`#1446`; **UNVERIFIED**).
+    pub fn set_ink_distance_profile(&mut self, profile: crate::ink::InkDistanceProfile) {
+        let clean = profile.sanitized();
+        with_wave21_25_drawer_mut(&self.report, |w| {
+            w.set_ink_distance_profile(clean);
+            if self.renderer.is_some() {
+                w.ink_profile_dirty = false;
+            }
+        });
+        if let Some(renderer) = self.renderer.as_mut() {
+            sync_ink_distance_profile_to_renderer(renderer, clean);
+        }
+    }
+
+    /// Evaluates the drawer's active [`crate::ink::InkDistanceProfile`] comic ink attenuation
+    /// weight in `[far_floor, 1.0]` at linear distance `distance_uu` (`#1446`).
+    pub fn evaluate_ink_distance_weight(&self, distance_uu: f32) -> f32 {
+        self.ink_distance_profile()
+            .evaluate_ink_distance_weight(distance_uu)
+    }
+
+    /// Attenuates a Sobel comic ink edge alpha in `[0.0, 1.0]` at linear distance `distance_uu`
+    /// using the drawer's active [`crate::ink::InkDistanceProfile`] (`#1446`).
+    pub fn attenuate_ink_edge_at_distance(&self, edge: f32, distance_uu: f32) -> f32 {
+        self.ink_distance_profile().attenuate_edge(edge, distance_uu)
+    }
+
+    /// Returns `(current_target, destination_target, is_settled_1e4)` for the live Wave 23B
+    /// [`crate::postprocess::PostProcessVolumeBlender`] (`#1446`).
+    pub fn pp_volume_blender_state(
+        &self,
+    ) -> (
+        crate::postprocess::PostProcessVolumeTarget,
+        crate::postprocess::PostProcessVolumeTarget,
+        bool,
+    ) {
+        with_wave21_25_drawer_ref(&self.report, |w| {
+            w.map_or_else(
+                || {
+                    let def = crate::postprocess::PostProcessVolumeTarget::default();
+                    (def, def, true)
+                },
+                |st| {
+                    (
+                        st.pp_volume_blender.current(),
+                        st.pp_volume_blender.target(),
+                        st.pp_volume_blender
+                            .is_settled(PP_VOLUME_UPLOAD_DELTA_THRESHOLD),
+                    )
+                },
+            )
+        })
+    }
+
+    /// Updates the exponential crossfade duration (seconds) on the drawer's live
+    /// [`crate::postprocess::PostProcessVolumeBlender`] (`#1446`; **UNVERIFIED**).
+    pub fn set_pp_volume_blend_duration_secs(&mut self, duration_secs: f32) {
+        with_wave21_25_drawer_mut(&self.report, |w| {
+            w.pp_volume_blender.set_blend_duration(duration_secs);
+        });
     }
 
     /// Read-only access to the drawer's manufacturer-tuned [`crate::viewmodel::FiringGlowImpulse`].
