@@ -40,6 +40,10 @@ use crate::inventory::{
     InventoryPanelFocus, InventorySortMode as StockInventorySortMode, InventoryStatRowView,
     ItemMark,
 };
+pub use crate::inventory::{
+    BackpackFilterCategory, EquipLevelLockBadge, can_equip_at_level, equip_level_lock_badge,
+    filter_backpack_cards, total_backpack_value_from_cards, total_trash_sell_value_from_cards,
+};
 use crate::loadout::WeaponFamily;
 use crate::ui::{ClipBounds, Menu3dTilt, RuffleMoviePlayer};
 
@@ -1367,6 +1371,81 @@ pub fn collect_trash_item_ids_from_cards(cards: &[InventoryItemCardView]) -> Bul
 /// Collects all unequipped backpack items tagged [`ItemMark::Junk`] from `view` (`UNVERIFIED`).
 pub fn collect_bulk_sell_trash(view: &InventoryOverlayView) -> BulkSellTrashSummary {
     collect_trash_item_ids_from_cards(&view.backpack_rows)
+}
+
+/// Summary of total backpack value and sellable trash value for quick-filter footers
+/// (`UNVERIFIED` host helper; saturating `u64` totals).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BackpackValueSummary {
+    pub total_count: usize,
+    pub trash_count: usize,
+    pub total_value: u64,
+    pub trash_value: u64,
+}
+
+/// Computes saturating backpack total value and trash sell value for `cards` (`UNVERIFIED`).
+pub fn summarize_backpack_values(cards: &[InventoryItemCardView]) -> BackpackValueSummary {
+    let total_count = cards.len();
+    let mut trash_count = 0usize;
+    for card in cards {
+        if !card.equipped && card.mark == ItemMark::Junk {
+            trash_count += 1;
+        }
+    }
+    BackpackValueSummary {
+        total_count,
+        trash_count,
+        total_value: total_backpack_value_from_cards(cards),
+        trash_value: total_trash_sell_value_from_cards(cards),
+    }
+}
+
+/// Formats a `u64` credit amount with thousands commas and leading `$` without truncating
+/// values above `u32::MAX` (`UNVERIFIED` host footer helper).
+pub fn format_credits_u64_with_commas(credits: u64) -> String {
+    let digits = credits.to_string();
+    let len = digits.len();
+    let mut out = String::with_capacity(len + len / 3 + 1);
+    out.push('$');
+    for (idx, ch) in digits.chars().enumerate() {
+        if idx > 0 && (len - idx) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Formats the backpack quick-filter category tag (`"FILTER [ALL]"`, `"FILTER [SHIELDS]"`, etc.;
+/// `UNVERIFIED` host UI label).
+pub fn format_backpack_quick_filter_tag(category: BackpackFilterCategory) -> String {
+    format!("FILTER [{}]", category.label())
+}
+
+/// Formats a concise backpack value & trash sell-value footer line (`UNVERIFIED` host UI label).
+pub fn format_backpack_value_footer(cards: &[InventoryItemCardView]) -> String {
+    let s = summarize_backpack_values(cards);
+    format!(
+        "Value {} | Trash ({}) {}",
+        format_credits_u64_with_commas(s.total_value),
+        s.trash_count,
+        format_credits_u64_with_commas(s.trash_value),
+    )
+}
+
+/// Returns the [`EquipLevelLockBadge`] for `card` evaluated at `player_level` (`UNVERIFIED`).
+pub fn card_level_lock_badge(
+    card: &InventoryItemCardView,
+    player_level: u32,
+) -> EquipLevelLockBadge {
+    equip_level_lock_badge(card.level, player_level)
+}
+
+/// Formats a lock badge tag (`"LOCKED · requires Lv X"`) when `item_level > player_level`,
+/// or `None` when equippable (`UNVERIFIED` host UI helper; never bypasses equip locks).
+pub fn format_level_lock_card_tag(item_level: u32, player_level: u32) -> Option<String> {
+    let badge = equip_level_lock_badge(item_level, player_level);
+    badge.label.map(|label| format!("LOCKED · {label}"))
 }
 
 /// Computes dynamic backpack slot capacity for a Crazy Earl Backpack SDU upgrade tier (`0..=9`),

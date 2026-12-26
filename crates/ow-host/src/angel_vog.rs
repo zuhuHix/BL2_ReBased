@@ -1007,6 +1007,404 @@ impl AngelVogState {
     }
 }
 
+// =================================================================================================
+// Wave 25B #1: AngelTransmissionPacingGuard (Stem Dedup, Smooth Fade Envelope & Audio-Only Fallback)
+// AI-assisted (Antigravity / Gemini Helium).
+//
+// Status: UNVERIFIED host pacing/fade tunings (`AGENTS.md` rules 4 & 7).
+// =================================================================================================
+
+/// Default bounded history ring capacity for consecutive VoG stem deduplication (`UNVERIFIED`).
+pub const DEFAULT_VOG_DEDUP_HISTORY_CAP: usize = 8;
+
+/// Default cooldown window (seconds) during which an identical VoG stem is suppressed (`UNVERIFIED`).
+pub const DEFAULT_VOG_DEDUP_COOLDOWN_SEC: f32 = 2.0;
+
+/// Default portrait fade-in duration (seconds) (`UNVERIFIED`).
+pub const DEFAULT_VOG_GUARD_FADE_IN_SEC: f32 = 0.35;
+
+/// Default portrait full-opacity hold duration (seconds) (`UNVERIFIED`).
+pub const DEFAULT_VOG_GUARD_HOLD_SEC: f32 = 2.5;
+
+/// Default portrait fade-out duration (seconds) (`UNVERIFIED`).
+pub const DEFAULT_VOG_GUARD_FADE_OUT_SEC: f32 = 0.45;
+
+/// Maximum history ring size allowed in [`AngelPacingConfig`] (`UNVERIFIED`).
+pub const MAX_VOG_DEDUP_HISTORY_CAP: usize = 64;
+
+/// Maximum single-step delta (seconds) accepted by [`AngelTransmissionPacingGuard::tick`].
+const MAX_GUARD_STEP_SEC: f32 = 120.0;
+
+/// Current lifecycle phase of [`AngelTransmissionPacingGuard`] (`UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AngelTransmissionPhase {
+    #[default]
+    Idle,
+    FadeIn,
+    Hold,
+    FadeOut,
+}
+
+/// Active media presentation path for an Angel VoG transmission (`UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AngelMediaMode {
+    /// Decodable Bink video portrait is available alongside audio.
+    BinkVideo,
+    /// Bink media is unavailable; play dialogue audio without forcing a broken video portrait.
+    #[default]
+    AudioOnlyFallback,
+}
+
+/// Outcome returned by [`AngelTransmissionPacingGuard::trigger`] (`UNVERIFIED`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransmissionTriggerResult {
+    /// Transmission accepted and fade envelope started.
+    Accepted { media_mode: AngelMediaMode },
+    /// Rapid or reloaded duplicate stem suppressed within the active window or cooldown ring.
+    Deduplicated { stem: String },
+    /// Stem was empty, malformed, or rejected by [`derive_vog_movie_stem`].
+    RejectedInvalidStem,
+}
+
+/// Timing and deduplication configuration for [`AngelTransmissionPacingGuard`] (`UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AngelPacingConfig {
+    pub history_cap: usize,
+    pub dedup_cooldown_sec: f32,
+    pub fade_in_sec: f32,
+    pub hold_sec: f32,
+    pub fade_out_sec: f32,
+}
+
+impl Default for AngelPacingConfig {
+    fn default() -> Self {
+        Self {
+            history_cap: DEFAULT_VOG_DEDUP_HISTORY_CAP,
+            dedup_cooldown_sec: DEFAULT_VOG_DEDUP_COOLDOWN_SEC,
+            fade_in_sec: DEFAULT_VOG_GUARD_FADE_IN_SEC,
+            hold_sec: DEFAULT_VOG_GUARD_HOLD_SEC,
+            fade_out_sec: DEFAULT_VOG_GUARD_FADE_OUT_SEC,
+        }
+    }
+}
+
+impl AngelPacingConfig {
+    /// Returns a strictly finite, bounded configuration copy (`UNVERIFIED`).
+    pub fn sanitized(&self) -> Self {
+        Self {
+            history_cap: self.history_cap.clamp(1, MAX_VOG_DEDUP_HISTORY_CAP),
+            dedup_cooldown_sec: sanitize_non_neg(
+                self.dedup_cooldown_sec,
+                60.0,
+                DEFAULT_VOG_DEDUP_COOLDOWN_SEC,
+            ),
+            fade_in_sec: sanitize_non_neg(self.fade_in_sec, 10.0, DEFAULT_VOG_GUARD_FADE_IN_SEC),
+            hold_sec: sanitize_non_neg(self.hold_sec, 120.0, DEFAULT_VOG_GUARD_HOLD_SEC),
+            fade_out_sec: sanitize_non_neg(self.fade_out_sec, 10.0, DEFAULT_VOG_GUARD_FADE_OUT_SEC),
+        }
+    }
+}
+
+fn smoothstep_unit(t: f32) -> f32 {
+    if !t.is_finite() {
+        return 0.0;
+    }
+    let u = t.clamp(0.0, 1.0);
+    (u * u * (3.0 - 2.0 * u)).clamp(0.0, 1.0)
+}
+
+/// Pacing, deduplication, smooth fade envelope, and audio-only fallback guard for Angel VoG
+/// transmissions (`UNVERIFIED` host tuning; strictly `Send + Sync`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AngelTransmissionPacingGuard {
+    config: AngelPacingConfig,
+    history: VecDeque<(String, f64)>,
+    clock_sec: f64,
+    active_stem: Option<String>,
+    phase: AngelTransmissionPhase,
+    phase_elapsed_sec: f32,
+    fade_out_start_opacity: f32,
+    media_mode: AngelMediaMode,
+    dedup_suppressed_count: u64,
+    accepted_count: u64,
+}
+
+impl Default for AngelTransmissionPacingGuard {
+    fn default() -> Self {
+        Self::new(AngelPacingConfig::default())
+    }
+}
+
+impl AngelTransmissionPacingGuard {
+    /// Creates a new idle pacing guard with sanitized `config` (`UNVERIFIED`).
+    pub fn new(config: AngelPacingConfig) -> Self {
+        let cfg = config.sanitized();
+        Self {
+            config: cfg,
+            history: VecDeque::with_capacity(cfg.history_cap),
+            clock_sec: 0.0,
+            active_stem: None,
+            phase: AngelTransmissionPhase::Idle,
+            phase_elapsed_sec: 0.0,
+            fade_out_start_opacity: 0.0,
+            media_mode: AngelMediaMode::AudioOnlyFallback,
+            dedup_suppressed_count: 0,
+            accepted_count: 0,
+        }
+    }
+
+    /// Creates a pacing guard using default `UNVERIFIED` timings.
+    pub fn with_defaults() -> Self {
+        Self::default()
+    }
+
+    /// Attempts to start a transmission for `event_or_stem`.
+    ///
+    /// - Rejects invalid/path-traversal stems via [`derive_vog_movie_stem`].
+    /// - Suppresses duplicates if the normalized stem matches the active transmission or appears
+    ///   inside the bounded recent history ring within `dedup_cooldown_sec`.
+    /// - Selects [`AngelMediaMode::BinkVideo`] when `bink_available` is `true`, or
+    ///   [`AngelMediaMode::AudioOnlyFallback`] when Bink media is unavailable (`UNVERIFIED`).
+    pub fn trigger(
+        &mut self,
+        event_or_stem: &str,
+        bink_available: bool,
+    ) -> TransmissionTriggerResult {
+        let Some(stem) = derive_vog_movie_stem(Some(event_or_stem)) else {
+            return TransmissionTriggerResult::RejectedInvalidStem;
+        };
+
+        let is_active_dup = self.phase != AngelTransmissionPhase::Idle
+            && self
+                .active_stem
+                .as_deref()
+                .is_some_and(|cur| cur.eq_ignore_ascii_case(&stem));
+        let cooldown = f64::from(self.config.dedup_cooldown_sec);
+        let is_recent_dup = self.history.iter().any(|(prev, triggered_at)| {
+            prev.eq_ignore_ascii_case(&stem) && (self.clock_sec - *triggered_at) <= cooldown
+        });
+
+        if is_active_dup || is_recent_dup {
+            self.dedup_suppressed_count = self.dedup_suppressed_count.saturating_add(1);
+            return TransmissionTriggerResult::Deduplicated { stem };
+        }
+
+        while self.history.len() >= self.config.history_cap {
+            self.history.pop_front();
+        }
+        self.history.push_back((stem.clone(), self.clock_sec));
+
+        let media_mode = if bink_available {
+            AngelMediaMode::BinkVideo
+        } else {
+            AngelMediaMode::AudioOnlyFallback
+        };
+        self.active_stem = Some(stem);
+        self.media_mode = media_mode;
+        self.phase_elapsed_sec = 0.0;
+        self.fade_out_start_opacity = 0.0;
+        self.phase = if self.config.fade_in_sec > 0.0 {
+            AngelTransmissionPhase::FadeIn
+        } else if self.config.hold_sec > 0.0 {
+            AngelTransmissionPhase::Hold
+        } else if self.config.fade_out_sec > 0.0 {
+            self.fade_out_start_opacity = 1.0;
+            AngelTransmissionPhase::FadeOut
+        } else {
+            self.active_stem = None;
+            AngelTransmissionPhase::Idle
+        };
+        self.accepted_count = self.accepted_count.saturating_add(1);
+        TransmissionTriggerResult::Accepted { media_mode }
+    }
+
+    /// Transitions an active transmission smoothly into fade-out from its current opacity.
+    pub fn request_fade_out(&mut self) {
+        if matches!(
+            self.phase,
+            AngelTransmissionPhase::FadeIn | AngelTransmissionPhase::Hold
+        ) {
+            let cur_opacity = self.opacity();
+            if self.config.fade_out_sec > 0.0 && cur_opacity > 0.0 {
+                self.fade_out_start_opacity = cur_opacity;
+                self.phase_elapsed_sec = 0.0;
+                self.phase = AngelTransmissionPhase::FadeOut;
+            } else {
+                self.phase = AngelTransmissionPhase::Idle;
+                self.phase_elapsed_sec = 0.0;
+                self.fade_out_start_opacity = 0.0;
+                self.active_stem = None;
+            }
+        }
+    }
+
+    /// Advances the guard clock and smooth fade-in/hold/fade-out envelope by `dt_sec`.
+    ///
+    /// Strictly ignores non-finite (`NaN`, `Inf`) or non-positive (`<= 0.0`) deltas and clamps
+    /// extreme spikes to `MAX_GUARD_STEP_SEC`. Returns the updated transmission opacity
+    /// (`0.0..=1.0`).
+    pub fn tick(&mut self, dt_sec: f32) -> f32 {
+        if !dt_sec.is_finite() || dt_sec <= 0.0 {
+            return self.opacity();
+        }
+        let mut remaining = dt_sec.min(MAX_GUARD_STEP_SEC);
+        self.clock_sec += f64::from(remaining);
+
+        // Guard loop runs at most 4 phase transitions (`FadeIn -> Hold -> FadeOut -> Idle`).
+        for _ in 0..4 {
+            if remaining <= 0.0 || self.phase == AngelTransmissionPhase::Idle {
+                break;
+            }
+            match self.phase {
+                AngelTransmissionPhase::Idle => break,
+                AngelTransmissionPhase::FadeIn => {
+                    let dur = self.config.fade_in_sec;
+                    let left = (dur - self.phase_elapsed_sec).max(0.0);
+                    if remaining < left {
+                        self.phase_elapsed_sec += remaining;
+                        remaining = 0.0;
+                    } else {
+                        remaining -= left;
+                        self.phase_elapsed_sec = 0.0;
+                        if self.config.hold_sec > 0.0 {
+                            self.phase = AngelTransmissionPhase::Hold;
+                        } else if self.config.fade_out_sec > 0.0 {
+                            self.fade_out_start_opacity = 1.0;
+                            self.phase = AngelTransmissionPhase::FadeOut;
+                        } else {
+                            self.phase = AngelTransmissionPhase::Idle;
+                            self.active_stem = None;
+                        }
+                    }
+                }
+                AngelTransmissionPhase::Hold => {
+                    let dur = self.config.hold_sec;
+                    let left = (dur - self.phase_elapsed_sec).max(0.0);
+                    if remaining < left {
+                        self.phase_elapsed_sec += remaining;
+                        remaining = 0.0;
+                    } else {
+                        remaining -= left;
+                        self.phase_elapsed_sec = 0.0;
+                        if self.config.fade_out_sec > 0.0 {
+                            self.fade_out_start_opacity = 1.0;
+                            self.phase = AngelTransmissionPhase::FadeOut;
+                        } else {
+                            self.phase = AngelTransmissionPhase::Idle;
+                            self.active_stem = None;
+                        }
+                    }
+                }
+                AngelTransmissionPhase::FadeOut => {
+                    let dur = self.config.fade_out_sec;
+                    let left = (dur - self.phase_elapsed_sec).max(0.0);
+                    if remaining < left {
+                        self.phase_elapsed_sec += remaining;
+                        remaining = 0.0;
+                    } else {
+                        remaining -= left;
+                        self.phase_elapsed_sec = 0.0;
+                        self.fade_out_start_opacity = 0.0;
+                        self.phase = AngelTransmissionPhase::Idle;
+                        self.active_stem = None;
+                    }
+                }
+            }
+        }
+        self.opacity()
+    }
+
+    /// Smooth transmission envelope opacity in `0.0..=1.0` (`UNVERIFIED` smoothstep curve).
+    pub fn opacity(&self) -> f32 {
+        let raw = match self.phase {
+            AngelTransmissionPhase::Idle => 0.0,
+            AngelTransmissionPhase::FadeIn => {
+                if self.config.fade_in_sec <= 1.0e-6 {
+                    1.0
+                } else {
+                    smoothstep_unit(self.phase_elapsed_sec / self.config.fade_in_sec)
+                }
+            }
+            AngelTransmissionPhase::Hold => 1.0,
+            AngelTransmissionPhase::FadeOut => {
+                if self.config.fade_out_sec <= 1.0e-6 {
+                    0.0
+                } else {
+                    let out = 1.0 - smoothstep_unit(self.phase_elapsed_sec / self.config.fade_out_sec);
+                    sanitize_unit(self.fade_out_start_opacity, 1.0) * out
+                }
+            }
+        };
+        sanitize_unit(raw, 0.0)
+    }
+
+    /// Effective portrait render opacity (`0.0` during [`AngelMediaMode::AudioOnlyFallback`] or
+    /// [`AngelTransmissionPhase::Idle`], otherwise matches [`Self::opacity`]).
+    pub fn portrait_opacity(&self) -> f32 {
+        if self.media_mode == AngelMediaMode::AudioOnlyFallback {
+            0.0
+        } else {
+            self.opacity()
+        }
+    }
+
+    /// Returns `true` when the active (or last triggered) transmission is in audio-only fallback
+    /// mode because Bink media was unavailable.
+    pub const fn is_audio_only_fallback(&self) -> bool {
+        matches!(self.media_mode, AngelMediaMode::AudioOnlyFallback)
+    }
+
+    /// Returns `true` when a live video portrait should be drawn on screen this frame.
+    pub fn should_render_portrait(&self) -> bool {
+        self.media_mode == AngelMediaMode::BinkVideo && self.opacity() > 0.0
+    }
+
+    /// Returns `true` while dialogue audio should continue playing (including audio-only fallback).
+    pub const fn should_play_audio(&self) -> bool {
+        !matches!(self.phase, AngelTransmissionPhase::Idle)
+    }
+
+    pub const fn media_mode(&self) -> AngelMediaMode {
+        self.media_mode
+    }
+
+    pub const fn phase(&self) -> AngelTransmissionPhase {
+        self.phase
+    }
+
+    pub fn active_stem(&self) -> Option<&str> {
+        self.active_stem.as_deref()
+    }
+
+    pub fn history_len(&self) -> usize {
+        self.history.len()
+    }
+
+    pub const fn history_cap(&self) -> usize {
+        self.config.history_cap
+    }
+
+    pub const fn dedup_suppressed_count(&self) -> u64 {
+        self.dedup_suppressed_count
+    }
+
+    pub const fn accepted_count(&self) -> u64 {
+        self.accepted_count
+    }
+
+    /// Clears active transmission state and dedup history (e.g. map transition / new game).
+    pub fn reset(&mut self) {
+        self.history.clear();
+        self.active_stem = None;
+        self.phase = AngelTransmissionPhase::Idle;
+        self.phase_elapsed_sec = 0.0;
+        self.fade_out_start_opacity = 0.0;
+        self.media_mode = AngelMediaMode::AudioOnlyFallback;
+        self.dedup_suppressed_count = 0;
+        self.accepted_count = 0;
+    }
+}
+
 // ------------------------------------------------------------------------------------------------ WGSL Shader
 
 /// Screen-space `Part_VoG_Echo` translucent cyan-blue hologram WGSL shader.

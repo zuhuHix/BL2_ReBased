@@ -1313,6 +1313,768 @@ impl PlayerVitalsState {
     }
 }
 
+// =================================================================================================
+// Wave 25B #1: PlayerCombatStatsBreakdown (Base + Maya Skills + Class Mod + Relic + Badass 14-Stat)
+// AI-assisted (Antigravity / Gemini Helium).
+//
+// Status: UNVERIFIED host stand-in combat stat aggregation (`AGENTS.md` rules 4 & 7).
+// All percentage caps, stacking rules (additive within each multiplier bucket, inverse scaling for
+// delay/reload/spread/recoil), and floor bounds are finite-guarded clean-room host stand-ins.
+// =================================================================================================
+
+/// Maximum bonus percentage accepted from any single modifier source (`UNVERIFIED`).
+pub const MAX_SOURCE_BONUS_PCT: f32 = 1000.0;
+
+/// Minimum non-zero reload duration (seconds) after inverse reload-speed scaling so downstream
+/// callers never encounter division-by-zero (`UNVERIFIED`).
+pub const MIN_RELOAD_DURATION_SEC: f32 = 0.05;
+
+/// Maximum effective fire rate (rounds per second) cap (`UNVERIFIED`).
+pub const MAX_EFFECTIVE_FIRE_RATE_RPS: f32 = 500.0;
+
+/// Maximum numeric stat value cap for health, damage, shield capacity, and recharge rate
+/// (`UNVERIFIED`).
+pub const MAX_EFFECTIVE_STAT_VALUE: f32 = 1.0e9;
+
+/// Maximum shield recharge delay (seconds) (`UNVERIFIED`).
+pub const MAX_SHIELD_DELAY_SEC: f32 = 60.0;
+
+/// Additive percentage modifiers (`15.0` = `+15%`) contributed by one source such as Maya's
+/// skill trees, an equipped Class Mod, or an equipped Relic (`UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct CombatModifierSource {
+    pub max_health_pct: f32,
+    pub shield_capacity_pct: f32,
+    pub shield_recharge_rate_pct: f32,
+    pub shield_recharge_delay_pct: f32,
+    pub gun_damage_pct: f32,
+    pub gun_accuracy_pct: f32,
+    pub recoil_reduction_pct: f32,
+    pub fire_rate_pct: f32,
+    pub reload_speed_pct: f32,
+    pub elemental_effect_chance_pct: f32,
+    pub elemental_effect_damage_pct: f32,
+    pub crit_damage_pct: f32,
+    pub grenade_damage_pct: f32,
+    pub melee_damage_pct: f32,
+}
+
+impl CombatModifierSource {
+    /// Returns a copy with every field guaranteed finite and clamped to `0.0..=MAX_SOURCE_BONUS_PCT`.
+    pub fn sanitized(&self) -> Self {
+        Self {
+            max_health_pct: sanitize_pct(self.max_health_pct, MAX_SOURCE_BONUS_PCT),
+            shield_capacity_pct: sanitize_pct(self.shield_capacity_pct, MAX_SOURCE_BONUS_PCT),
+            shield_recharge_rate_pct: sanitize_pct(
+                self.shield_recharge_rate_pct,
+                MAX_SOURCE_BONUS_PCT,
+            ),
+            shield_recharge_delay_pct: sanitize_pct(
+                self.shield_recharge_delay_pct,
+                MAX_SOURCE_BONUS_PCT,
+            ),
+            gun_damage_pct: sanitize_pct(self.gun_damage_pct, MAX_SOURCE_BONUS_PCT),
+            gun_accuracy_pct: sanitize_pct(self.gun_accuracy_pct, MAX_SOURCE_BONUS_PCT),
+            recoil_reduction_pct: sanitize_pct(self.recoil_reduction_pct, MAX_SOURCE_BONUS_PCT),
+            fire_rate_pct: sanitize_pct(self.fire_rate_pct, MAX_SOURCE_BONUS_PCT),
+            reload_speed_pct: sanitize_pct(self.reload_speed_pct, MAX_SOURCE_BONUS_PCT),
+            elemental_effect_chance_pct: sanitize_pct(
+                self.elemental_effect_chance_pct,
+                MAX_SOURCE_BONUS_PCT,
+            ),
+            elemental_effect_damage_pct: sanitize_pct(
+                self.elemental_effect_damage_pct,
+                MAX_SOURCE_BONUS_PCT,
+            ),
+            crit_damage_pct: sanitize_pct(self.crit_damage_pct, MAX_SOURCE_BONUS_PCT),
+            grenade_damage_pct: sanitize_pct(self.grenade_damage_pct, MAX_SOURCE_BONUS_PCT),
+            melee_damage_pct: sanitize_pct(self.melee_damage_pct, MAX_SOURCE_BONUS_PCT),
+        }
+    }
+}
+
+/// Complete 14-stat Badass Rank percentage bonus bundle (the 13 stats in [`BadassRankBonuses`]
+/// plus `recoil_reduction_pct`; `UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Badass14StatBonuses {
+    pub enabled: bool,
+    pub max_health_pct: f32,
+    pub shield_capacity_pct: f32,
+    pub shield_recharge_rate_pct: f32,
+    pub shield_recharge_delay_pct: f32,
+    pub gun_damage_pct: f32,
+    pub gun_accuracy_pct: f32,
+    pub recoil_reduction_pct: f32,
+    pub fire_rate_pct: f32,
+    pub reload_speed_pct: f32,
+    pub elemental_effect_chance_pct: f32,
+    pub elemental_effect_damage_pct: f32,
+    pub critical_hit_damage_pct: f32,
+    pub grenade_damage_pct: f32,
+    pub melee_damage_pct: f32,
+}
+
+impl Default for Badass14StatBonuses {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_health_pct: 0.0,
+            shield_capacity_pct: 0.0,
+            shield_recharge_rate_pct: 0.0,
+            shield_recharge_delay_pct: 0.0,
+            gun_damage_pct: 0.0,
+            gun_accuracy_pct: 0.0,
+            recoil_reduction_pct: 0.0,
+            fire_rate_pct: 0.0,
+            reload_speed_pct: 0.0,
+            elemental_effect_chance_pct: 0.0,
+            elemental_effect_damage_pct: 0.0,
+            critical_hit_damage_pct: 0.0,
+            grenade_damage_pct: 0.0,
+            melee_damage_pct: 0.0,
+        }
+    }
+}
+
+impl Badass14StatBonuses {
+    /// Total number of Badass Rank stats represented by this bundle (`14`).
+    pub const STAT_COUNT: usize = 14;
+
+    /// Builds a 14-stat bundle from an existing [`BadassRankBonuses`] sheet plus recoil reduction.
+    pub fn from_bar_and_recoil(bar: &BadassRankBonuses, recoil_reduction_pct: f32) -> Self {
+        let s = bar.sanitized();
+        Self {
+            enabled: s.enabled,
+            max_health_pct: s.max_health_pct,
+            shield_capacity_pct: s.shield_capacity_pct,
+            shield_recharge_rate_pct: s.shield_recharge_rate_pct,
+            shield_recharge_delay_pct: s.shield_recharge_delay_pct,
+            gun_damage_pct: s.gun_damage_pct,
+            gun_accuracy_pct: s.gun_accuracy_pct,
+            recoil_reduction_pct: sanitize_pct(recoil_reduction_pct, MAX_BAR_BONUS_PCT),
+            fire_rate_pct: s.fire_rate_pct,
+            reload_speed_pct: s.reload_speed_pct,
+            elemental_effect_chance_pct: s.elemental_effect_chance_pct,
+            elemental_effect_damage_pct: s.elemental_effect_damage_pct,
+            critical_hit_damage_pct: s.critical_hit_damage_pct,
+            grenade_damage_pct: s.grenade_damage_pct,
+            melee_damage_pct: s.melee_damage_pct,
+        }
+    }
+
+    /// Returns a copy with all 14 percentage bonuses sanitized to `0.0..=MAX_BAR_BONUS_PCT`.
+    pub fn sanitized(&self) -> Self {
+        Self {
+            enabled: self.enabled,
+            max_health_pct: sanitize_pct(self.max_health_pct, MAX_BAR_BONUS_PCT),
+            shield_capacity_pct: sanitize_pct(self.shield_capacity_pct, MAX_BAR_BONUS_PCT),
+            shield_recharge_rate_pct: sanitize_pct(
+                self.shield_recharge_rate_pct,
+                MAX_BAR_BONUS_PCT,
+            ),
+            shield_recharge_delay_pct: sanitize_pct(
+                self.shield_recharge_delay_pct,
+                MAX_BAR_BONUS_PCT,
+            ),
+            gun_damage_pct: sanitize_pct(self.gun_damage_pct, MAX_BAR_BONUS_PCT),
+            gun_accuracy_pct: sanitize_pct(self.gun_accuracy_pct, MAX_BAR_BONUS_PCT),
+            recoil_reduction_pct: sanitize_pct(self.recoil_reduction_pct, MAX_BAR_BONUS_PCT),
+            fire_rate_pct: sanitize_pct(self.fire_rate_pct, MAX_BAR_BONUS_PCT),
+            reload_speed_pct: sanitize_pct(self.reload_speed_pct, MAX_BAR_BONUS_PCT),
+            elemental_effect_chance_pct: sanitize_pct(
+                self.elemental_effect_chance_pct,
+                MAX_BAR_BONUS_PCT,
+            ),
+            elemental_effect_damage_pct: sanitize_pct(
+                self.elemental_effect_damage_pct,
+                MAX_BAR_BONUS_PCT,
+            ),
+            critical_hit_damage_pct: sanitize_pct(
+                self.critical_hit_damage_pct,
+                MAX_BAR_BONUS_PCT,
+            ),
+            grenade_damage_pct: sanitize_pct(self.grenade_damage_pct, MAX_BAR_BONUS_PCT),
+            melee_damage_pct: sanitize_pct(self.melee_damage_pct, MAX_BAR_BONUS_PCT),
+        }
+    }
+
+    /// Converts the effective bonuses into a [`CombatModifierSource`] (all zeros when disabled).
+    pub fn to_effective_source(&self) -> CombatModifierSource {
+        if !self.enabled {
+            return CombatModifierSource::default();
+        }
+        let s = self.sanitized();
+        CombatModifierSource {
+            max_health_pct: s.max_health_pct,
+            shield_capacity_pct: s.shield_capacity_pct,
+            shield_recharge_rate_pct: s.shield_recharge_rate_pct,
+            shield_recharge_delay_pct: s.shield_recharge_delay_pct,
+            gun_damage_pct: s.gun_damage_pct,
+            gun_accuracy_pct: s.gun_accuracy_pct,
+            recoil_reduction_pct: s.recoil_reduction_pct,
+            fire_rate_pct: s.fire_rate_pct,
+            reload_speed_pct: s.reload_speed_pct,
+            elemental_effect_chance_pct: s.elemental_effect_chance_pct,
+            elemental_effect_damage_pct: s.elemental_effect_damage_pct,
+            crit_damage_pct: s.critical_hit_damage_pct,
+            grenade_damage_pct: s.grenade_damage_pct,
+            melee_damage_pct: s.melee_damage_pct,
+        }
+    }
+
+    /// Returns all 14 Badass Rank stats as `(label, effective_pct)` pairs (zeros when disabled).
+    pub fn effective_entries(&self) -> [(&'static str, f32); 14] {
+        let s = self.to_effective_source();
+        [
+            ("Maximum Health", s.max_health_pct),
+            ("Shield Capacity", s.shield_capacity_pct),
+            ("Shield Recharge Rate", s.shield_recharge_rate_pct),
+            ("Shield Recharge Delay", s.shield_recharge_delay_pct),
+            ("Gun Damage", s.gun_damage_pct),
+            ("Gun Accuracy", s.gun_accuracy_pct),
+            ("Recoil Reduction", s.recoil_reduction_pct),
+            ("Fire Rate", s.fire_rate_pct),
+            ("Reload Speed", s.reload_speed_pct),
+            ("Elemental Effect Chance", s.elemental_effect_chance_pct),
+            ("Elemental Effect Damage", s.elemental_effect_damage_pct),
+            ("Critical Hit Damage", s.crit_damage_pct),
+            ("Grenade Damage", s.grenade_damage_pct),
+            ("Melee Damage", s.melee_damage_pct),
+        ]
+    }
+}
+
+/// Base weapon, shield, health, elemental, grenade, and melee stats fed into
+/// [`PlayerCombatStatsBreakdown::compute`] (`UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BaseEquipmentStats {
+    pub max_health: f32,
+    pub gun_damage: f32,
+    pub fire_rate_rps: f32,
+    pub reload_duration_sec: f32,
+    pub crit_multiplier: f32,
+    pub shield_capacity: f32,
+    pub shield_recharge_rate: f32,
+    pub shield_recharge_delay_sec: f32,
+    /// Base status effect chance in `0.0..=1.0`.
+    pub elemental_effect_chance: f32,
+    pub elemental_effect_damage_dps: f32,
+    pub grenade_damage: f32,
+    pub melee_damage: f32,
+}
+
+impl Default for BaseEquipmentStats {
+    fn default() -> Self {
+        Self {
+            max_health: MAYA_BASE_HEALTH_L1,
+            gun_damage: 20.0,
+            fire_rate_rps: 4.5,
+            reload_duration_sec: 2.2,
+            crit_multiplier: 2.0,
+            shield_capacity: 60.0,
+            shield_recharge_rate: 12.0,
+            shield_recharge_delay_sec: 3.5,
+            elemental_effect_chance: 0.12,
+            elemental_effect_damage_dps: 14.0,
+            grenade_damage: 90.0,
+            melee_damage: 25.0,
+        }
+    }
+}
+
+impl BaseEquipmentStats {
+    /// Returns a strictly finite, non-negative sanitized copy of base equipment stats.
+    pub fn sanitized(&self) -> Self {
+        Self {
+            max_health: sanitize_pos_f32(
+                self.max_health,
+                MAYA_BASE_HEALTH_L1,
+                MAX_EFFECTIVE_STAT_VALUE,
+            ),
+            gun_damage: sanitize_non_neg_f32(self.gun_damage, 0.0, MAX_EFFECTIVE_STAT_VALUE),
+            fire_rate_rps: sanitize_non_neg_f32(
+                self.fire_rate_rps,
+                0.0,
+                MAX_EFFECTIVE_FIRE_RATE_RPS,
+            ),
+            reload_duration_sec: sanitize_pos_f32(
+                self.reload_duration_sec,
+                MIN_RELOAD_DURATION_SEC,
+                MAX_SHIELD_DELAY_SEC,
+            )
+            .max(MIN_RELOAD_DURATION_SEC),
+            crit_multiplier: sanitize_pos_f32(self.crit_multiplier, 1.0, 100.0),
+            shield_capacity: sanitize_non_neg_f32(
+                self.shield_capacity,
+                0.0,
+                MAX_EFFECTIVE_STAT_VALUE,
+            ),
+            shield_recharge_rate: sanitize_non_neg_f32(
+                self.shield_recharge_rate,
+                0.0,
+                MAX_EFFECTIVE_STAT_VALUE,
+            ),
+            shield_recharge_delay_sec: sanitize_non_neg_f32(
+                self.shield_recharge_delay_sec,
+                0.0,
+                MAX_SHIELD_DELAY_SEC,
+            ),
+            elemental_effect_chance: sanitize_non_neg_f32(self.elemental_effect_chance, 0.0, 1.0),
+            elemental_effect_damage_dps: sanitize_non_neg_f32(
+                self.elemental_effect_damage_dps,
+                0.0,
+                MAX_EFFECTIVE_STAT_VALUE,
+            ),
+            grenade_damage: sanitize_non_neg_f32(
+                self.grenade_damage,
+                0.0,
+                MAX_EFFECTIVE_STAT_VALUE,
+            ),
+            melee_damage: sanitize_non_neg_f32(self.melee_damage, 0.0, MAX_EFFECTIVE_STAT_VALUE),
+        }
+    }
+}
+
+/// One row showing the exact source-by-source breakdown for a single stat (`UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StatContributionLine {
+    pub stat_name: &'static str,
+    pub base_value: f32,
+    pub skill_pct: f32,
+    pub class_mod_pct: f32,
+    pub relic_pct: f32,
+    pub badass_pct: f32,
+    pub effective_value: f32,
+    /// `true` when positive percentage bonuses reduce the effective value via `1 / (1 + sum/100)`.
+    pub inverse_scaling: bool,
+}
+
+fn safe_direct_scale(base: f32, total_pct: f32, max_out: f32) -> f32 {
+    let pct = if total_pct.is_finite() && total_pct > 0.0 {
+        total_pct
+    } else {
+        0.0
+    };
+    let mult = 1.0 + pct / 100.0;
+    let out = base * mult;
+    if out.is_finite() && out >= 0.0 {
+        out.min(max_out)
+    } else {
+        base.clamp(0.0, max_out)
+    }
+}
+
+fn safe_inverse_scale(base: f32, total_pct: f32, min_out: f32, max_out: f32) -> f32 {
+    let pct = if total_pct.is_finite() && total_pct > 0.0 {
+        total_pct
+    } else {
+        0.0
+    };
+    let denom = (1.0 + pct / 100.0).max(1.0);
+    let out = base / denom;
+    if out.is_finite() && out >= 0.0 {
+        out.clamp(min_out, max_out)
+    } else {
+        base.clamp(min_out, max_out)
+    }
+}
+
+fn sum_pct4(a: f32, b: f32, c: f32, d: f32) -> f32 {
+    let total = a + b + c + d;
+    if total.is_finite() && total > 0.0 {
+        total
+    } else {
+        0.0
+    }
+}
+
+/// Deterministic, finite-guarded combat stat breakdown aggregating base weapon/shield stats +
+/// Maya skill modifiers + Class Mod + Relic + Badass 14-stat bonuses (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlayerCombatStatsBreakdown {
+    pub base: BaseEquipmentStats,
+    pub maya_skills: CombatModifierSource,
+    pub class_mod: CombatModifierSource,
+    pub relic: CombatModifierSource,
+    pub badass_14: Badass14StatBonuses,
+    pub effective_max_health: f32,
+    pub effective_gun_damage: f32,
+    pub effective_fire_rate_rps: f32,
+    pub effective_reload_duration_sec: f32,
+    pub effective_crit_multiplier: f32,
+    pub effective_gun_accuracy_spread_mult: f32,
+    pub effective_recoil_mult: f32,
+    pub effective_shield_capacity: f32,
+    pub effective_shield_recharge_rate: f32,
+    pub effective_shield_recharge_delay_sec: f32,
+    pub effective_elemental_effect_chance: f32,
+    pub effective_elemental_effect_damage_dps: f32,
+    pub effective_grenade_damage: f32,
+    pub effective_melee_damage: f32,
+    pub effective_dps_estimate: f32,
+}
+
+impl PlayerCombatStatsBreakdown {
+    /// Aggregates base equipment stats with Maya skills, Class Mod, Relic, and all 14 Badass Rank
+    /// bonuses with zero division-by-zero or NaN/Inf leaks (`UNVERIFIED`).
+    pub fn compute(
+        base: &BaseEquipmentStats,
+        maya_skills: &CombatModifierSource,
+        class_mod: &CombatModifierSource,
+        relic: &CombatModifierSource,
+        badass_14: &Badass14StatBonuses,
+    ) -> Self {
+        let b = base.sanitized();
+        let sk = maya_skills.sanitized();
+        let cm = class_mod.sanitized();
+        let rl = relic.sanitized();
+        let bar = badass_14.sanitized();
+        let br = bar.to_effective_source();
+
+        let effective_max_health = safe_direct_scale(
+            b.max_health,
+            sum_pct4(sk.max_health_pct, cm.max_health_pct, rl.max_health_pct, br.max_health_pct),
+            MAX_EFFECTIVE_STAT_VALUE,
+        );
+        let effective_gun_damage = safe_direct_scale(
+            b.gun_damage,
+            sum_pct4(sk.gun_damage_pct, cm.gun_damage_pct, rl.gun_damage_pct, br.gun_damage_pct),
+            MAX_EFFECTIVE_STAT_VALUE,
+        );
+        let effective_fire_rate_rps = safe_direct_scale(
+            b.fire_rate_rps,
+            sum_pct4(sk.fire_rate_pct, cm.fire_rate_pct, rl.fire_rate_pct, br.fire_rate_pct),
+            MAX_EFFECTIVE_FIRE_RATE_RPS,
+        );
+        let effective_reload_duration_sec = safe_inverse_scale(
+            b.reload_duration_sec,
+            sum_pct4(sk.reload_speed_pct, cm.reload_speed_pct, rl.reload_speed_pct, br.reload_speed_pct),
+            MIN_RELOAD_DURATION_SEC,
+            MAX_SHIELD_DELAY_SEC,
+        );
+        let effective_crit_multiplier = safe_direct_scale(
+            b.crit_multiplier,
+            sum_pct4(sk.crit_damage_pct, cm.crit_damage_pct, rl.crit_damage_pct, br.crit_damage_pct),
+            100.0,
+        );
+        let effective_gun_accuracy_spread_mult = safe_inverse_scale(
+            1.0,
+            sum_pct4(sk.gun_accuracy_pct, cm.gun_accuracy_pct, rl.gun_accuracy_pct, br.gun_accuracy_pct),
+            0.0,
+            1.0,
+        );
+        let effective_recoil_mult = safe_inverse_scale(
+            1.0,
+            sum_pct4(
+                sk.recoil_reduction_pct,
+                cm.recoil_reduction_pct,
+                rl.recoil_reduction_pct,
+                br.recoil_reduction_pct,
+            ),
+            0.0,
+            1.0,
+        );
+        let effective_shield_capacity = safe_direct_scale(
+            b.shield_capacity,
+            sum_pct4(
+                sk.shield_capacity_pct,
+                cm.shield_capacity_pct,
+                rl.shield_capacity_pct,
+                br.shield_capacity_pct,
+            ),
+            MAX_EFFECTIVE_STAT_VALUE,
+        );
+        let effective_shield_recharge_rate = safe_direct_scale(
+            b.shield_recharge_rate,
+            sum_pct4(
+                sk.shield_recharge_rate_pct,
+                cm.shield_recharge_rate_pct,
+                rl.shield_recharge_rate_pct,
+                br.shield_recharge_rate_pct,
+            ),
+            MAX_EFFECTIVE_STAT_VALUE,
+        );
+        let effective_shield_recharge_delay_sec = safe_inverse_scale(
+            b.shield_recharge_delay_sec,
+            sum_pct4(
+                sk.shield_recharge_delay_pct,
+                cm.shield_recharge_delay_pct,
+                rl.shield_recharge_delay_pct,
+                br.shield_recharge_delay_pct,
+            ),
+            0.0,
+            MAX_SHIELD_DELAY_SEC,
+        );
+        let effective_elemental_effect_chance = safe_direct_scale(
+            b.elemental_effect_chance,
+            sum_pct4(
+                sk.elemental_effect_chance_pct,
+                cm.elemental_effect_chance_pct,
+                rl.elemental_effect_chance_pct,
+                br.elemental_effect_chance_pct,
+            ),
+            1.0,
+        );
+        let effective_elemental_effect_damage_dps = safe_direct_scale(
+            b.elemental_effect_damage_dps,
+            sum_pct4(
+                sk.elemental_effect_damage_pct,
+                cm.elemental_effect_damage_pct,
+                rl.elemental_effect_damage_pct,
+                br.elemental_effect_damage_pct,
+            ),
+            MAX_EFFECTIVE_STAT_VALUE,
+        );
+        let effective_grenade_damage = safe_direct_scale(
+            b.grenade_damage,
+            sum_pct4(
+                sk.grenade_damage_pct,
+                cm.grenade_damage_pct,
+                rl.grenade_damage_pct,
+                br.grenade_damage_pct,
+            ),
+            MAX_EFFECTIVE_STAT_VALUE,
+        );
+        let effective_melee_damage = safe_direct_scale(
+            b.melee_damage,
+            sum_pct4(
+                sk.melee_damage_pct,
+                cm.melee_damage_pct,
+                rl.melee_damage_pct,
+                br.melee_damage_pct,
+            ),
+            MAX_EFFECTIVE_STAT_VALUE,
+        );
+        let raw_dps = effective_gun_damage * effective_fire_rate_rps;
+        let effective_dps_estimate = if raw_dps.is_finite() && raw_dps >= 0.0 {
+            raw_dps.min(MAX_EFFECTIVE_STAT_VALUE)
+        } else {
+            0.0
+        };
+
+        Self {
+            base: b,
+            maya_skills: sk,
+            class_mod: cm,
+            relic: rl,
+            badass_14: bar,
+            effective_max_health,
+            effective_gun_damage,
+            effective_fire_rate_rps,
+            effective_reload_duration_sec,
+            effective_crit_multiplier,
+            effective_gun_accuracy_spread_mult,
+            effective_recoil_mult,
+            effective_shield_capacity,
+            effective_shield_recharge_rate,
+            effective_shield_recharge_delay_sec,
+            effective_elemental_effect_chance,
+            effective_elemental_effect_damage_dps,
+            effective_grenade_damage,
+            effective_melee_damage,
+            effective_dps_estimate,
+        }
+    }
+
+    /// Returns `true` when every effective stat output is finite and non-negative.
+    pub fn is_all_finite(&self) -> bool {
+        let vals = [
+            self.effective_max_health,
+            self.effective_gun_damage,
+            self.effective_fire_rate_rps,
+            self.effective_reload_duration_sec,
+            self.effective_crit_multiplier,
+            self.effective_gun_accuracy_spread_mult,
+            self.effective_recoil_mult,
+            self.effective_shield_capacity,
+            self.effective_shield_recharge_rate,
+            self.effective_shield_recharge_delay_sec,
+            self.effective_elemental_effect_chance,
+            self.effective_elemental_effect_damage_dps,
+            self.effective_grenade_damage,
+            self.effective_melee_damage,
+            self.effective_dps_estimate,
+        ];
+        vals.iter().all(|v| v.is_finite() && *v >= 0.0)
+    }
+
+    /// Returns the 14 per-stat contribution breakdown rows in deterministic display order.
+    pub fn lines(&self) -> Vec<StatContributionLine> {
+        let sk = self.maya_skills;
+        let cm = self.class_mod;
+        let rl = self.relic;
+        let br = self.badass_14.to_effective_source();
+        vec![
+            StatContributionLine {
+                stat_name: "Maximum Health",
+                base_value: self.base.max_health,
+                skill_pct: sk.max_health_pct,
+                class_mod_pct: cm.max_health_pct,
+                relic_pct: rl.max_health_pct,
+                badass_pct: br.max_health_pct,
+                effective_value: self.effective_max_health,
+                inverse_scaling: false,
+            },
+            StatContributionLine {
+                stat_name: "Shield Capacity",
+                base_value: self.base.shield_capacity,
+                skill_pct: sk.shield_capacity_pct,
+                class_mod_pct: cm.shield_capacity_pct,
+                relic_pct: rl.shield_capacity_pct,
+                badass_pct: br.shield_capacity_pct,
+                effective_value: self.effective_shield_capacity,
+                inverse_scaling: false,
+            },
+            StatContributionLine {
+                stat_name: "Shield Recharge Rate",
+                base_value: self.base.shield_recharge_rate,
+                skill_pct: sk.shield_recharge_rate_pct,
+                class_mod_pct: cm.shield_recharge_rate_pct,
+                relic_pct: rl.shield_recharge_rate_pct,
+                badass_pct: br.shield_recharge_rate_pct,
+                effective_value: self.effective_shield_recharge_rate,
+                inverse_scaling: false,
+            },
+            StatContributionLine {
+                stat_name: "Shield Recharge Delay",
+                base_value: self.base.shield_recharge_delay_sec,
+                skill_pct: sk.shield_recharge_delay_pct,
+                class_mod_pct: cm.shield_recharge_delay_pct,
+                relic_pct: rl.shield_recharge_delay_pct,
+                badass_pct: br.shield_recharge_delay_pct,
+                effective_value: self.effective_shield_recharge_delay_sec,
+                inverse_scaling: true,
+            },
+            StatContributionLine {
+                stat_name: "Gun Damage",
+                base_value: self.base.gun_damage,
+                skill_pct: sk.gun_damage_pct,
+                class_mod_pct: cm.gun_damage_pct,
+                relic_pct: rl.gun_damage_pct,
+                badass_pct: br.gun_damage_pct,
+                effective_value: self.effective_gun_damage,
+                inverse_scaling: false,
+            },
+            StatContributionLine {
+                stat_name: "Gun Accuracy Spread",
+                base_value: 1.0,
+                skill_pct: sk.gun_accuracy_pct,
+                class_mod_pct: cm.gun_accuracy_pct,
+                relic_pct: rl.gun_accuracy_pct,
+                badass_pct: br.gun_accuracy_pct,
+                effective_value: self.effective_gun_accuracy_spread_mult,
+                inverse_scaling: true,
+            },
+            StatContributionLine {
+                stat_name: "Recoil Multiplier",
+                base_value: 1.0,
+                skill_pct: sk.recoil_reduction_pct,
+                class_mod_pct: cm.recoil_reduction_pct,
+                relic_pct: rl.recoil_reduction_pct,
+                badass_pct: br.recoil_reduction_pct,
+                effective_value: self.effective_recoil_mult,
+                inverse_scaling: true,
+            },
+            StatContributionLine {
+                stat_name: "Fire Rate",
+                base_value: self.base.fire_rate_rps,
+                skill_pct: sk.fire_rate_pct,
+                class_mod_pct: cm.fire_rate_pct,
+                relic_pct: rl.fire_rate_pct,
+                badass_pct: br.fire_rate_pct,
+                effective_value: self.effective_fire_rate_rps,
+                inverse_scaling: false,
+            },
+            StatContributionLine {
+                stat_name: "Reload Duration",
+                base_value: self.base.reload_duration_sec,
+                skill_pct: sk.reload_speed_pct,
+                class_mod_pct: cm.reload_speed_pct,
+                relic_pct: rl.reload_speed_pct,
+                badass_pct: br.reload_speed_pct,
+                effective_value: self.effective_reload_duration_sec,
+                inverse_scaling: true,
+            },
+            StatContributionLine {
+                stat_name: "Critical Hit Multiplier",
+                base_value: self.base.crit_multiplier,
+                skill_pct: sk.crit_damage_pct,
+                class_mod_pct: cm.crit_damage_pct,
+                relic_pct: rl.crit_damage_pct,
+                badass_pct: br.crit_damage_pct,
+                effective_value: self.effective_crit_multiplier,
+                inverse_scaling: false,
+            },
+            StatContributionLine {
+                stat_name: "Elemental Effect Chance",
+                base_value: self.base.elemental_effect_chance,
+                skill_pct: sk.elemental_effect_chance_pct,
+                class_mod_pct: cm.elemental_effect_chance_pct,
+                relic_pct: rl.elemental_effect_chance_pct,
+                badass_pct: br.elemental_effect_chance_pct,
+                effective_value: self.effective_elemental_effect_chance,
+                inverse_scaling: false,
+            },
+            StatContributionLine {
+                stat_name: "Elemental Effect Damage",
+                base_value: self.base.elemental_effect_damage_dps,
+                skill_pct: sk.elemental_effect_damage_pct,
+                class_mod_pct: cm.elemental_effect_damage_pct,
+                relic_pct: rl.elemental_effect_damage_pct,
+                badass_pct: br.elemental_effect_damage_pct,
+                effective_value: self.effective_elemental_effect_damage_dps,
+                inverse_scaling: false,
+            },
+            StatContributionLine {
+                stat_name: "Grenade Damage",
+                base_value: self.base.grenade_damage,
+                skill_pct: sk.grenade_damage_pct,
+                class_mod_pct: cm.grenade_damage_pct,
+                relic_pct: rl.grenade_damage_pct,
+                badass_pct: br.grenade_damage_pct,
+                effective_value: self.effective_grenade_damage,
+                inverse_scaling: false,
+            },
+            StatContributionLine {
+                stat_name: "Melee Damage",
+                base_value: self.base.melee_damage,
+                skill_pct: sk.melee_damage_pct,
+                class_mod_pct: cm.melee_damage_pct,
+                relic_pct: rl.melee_damage_pct,
+                badass_pct: br.melee_damage_pct,
+                effective_value: self.effective_melee_damage,
+                inverse_scaling: false,
+            },
+        ]
+    }
+
+    /// Formats deterministic single-platform summary strings using `ow_core::fmt::fmt_f`
+    /// (`UNVERIFIED` UI readout).
+    pub fn format_summary_lines(&self) -> Vec<String> {
+        vec![
+            format!(
+                "RoF: {}/s | Reload: {}s | Crit: {}x | DPS: {}",
+                fmt_f(f64::from(self.effective_fire_rate_rps), 2),
+                fmt_f(f64::from(self.effective_reload_duration_sec), 2),
+                fmt_f(f64::from(self.effective_crit_multiplier), 2),
+                fmt_f(f64::from(self.effective_dps_estimate), 1),
+            ),
+            format!(
+                "Shield: {} (Rate {}/s, Delay {}s)",
+                fmt_f(f64::from(self.effective_shield_capacity), 1),
+                fmt_f(f64::from(self.effective_shield_recharge_rate), 1),
+                fmt_f(f64::from(self.effective_shield_recharge_delay_sec), 2),
+            ),
+            format!(
+                "Elem Chance: {}% | Elem DPS: {} | Recoil: {}x",
+                fmt_f(f64::from(self.effective_elemental_effect_chance * 100.0), 1),
+                fmt_f(f64::from(self.effective_elemental_effect_damage_dps), 1),
+                fmt_f(f64::from(self.effective_recoil_mult), 3),
+            ),
+        ]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
