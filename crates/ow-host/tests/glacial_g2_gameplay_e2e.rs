@@ -251,18 +251,37 @@ fn d1_glacial_seeds_white_fade_dispatches_kismet_mission_and_collision_toggles_a
         !sim.collision_world().is_source_enabled(1),
         "Kismet DynamicBlockingVolume collision toggle must disable matching CollisionWorld source"
     );
-    // Snapshot publishes eye-rip telemetry fields cleanly: dispatching `Ep1_Clap_KillYou`
-    // completes the Eye-Rip ambush, blinds Claptrap, and enables `eye_sparks_active`!
+    // During the Act 1 / Act 2 opening cinematic, premature `Ep1_Clap_KillYou` commands must be
+    // blocked so Claptrap stays sighted and `p1.init` HUD bootup is never skipped.
     assert!(!snap.hide_rotating_fan);
     assert!(
-        snap.eye_sparks_active,
-        "KismetMissionCommand(Ep1_Clap_KillYou) must blind Claptrap and publish eye_sparks_active=true"
+        !snap.eye_sparks_active,
+        "Premature KismetMissionCommand(Ep1_Clap_KillYou) during Act1SnowWake must NOT blind Claptrap"
     );
     assert_eq!(snap.eye_rip_color_scale, None);
 
     // Second step must NOT re-seed white camera fade.
     let _ = sim.step(&[], FRAME_60).expect("step 2");
     assert_eq!(seeded_alphas.borrow().len(), 1);
+
+    // Once the opening cinematic has completed, dispatching `Ep1_Clap_KillYou` completes the
+    // Eye-Rip ambush, blinds Claptrap, and publishes `eye_sparks_active=true`.
+    sim.early_campaign_mut().expect("early campaign").skip_opening_cinematic();
+    mission_cmds.borrow_mut().push(KismetMissionCommand {
+        op_class: "WillowSeqAct_MissionAction".to_string(),
+        op_name: "SynthKismet_1".to_string(),
+        action: "Complete".to_string(),
+        mission_path: Some("Ep1_Clap_KillYou".to_string()),
+        objective_name: None,
+        event_name: Some("Ep1_Clap_KillYou".to_string()),
+    });
+    let snap3 = sim.step(&[], FRAME_60).expect("step 3");
+    assert!(!snap3.hide_rotating_fan);
+    assert!(
+        snap3.eye_sparks_active,
+        "Post-opening KismetMissionCommand(Ep1_Clap_KillYou) must blind Claptrap and publish eye_sparks_active=true"
+    );
+    assert_eq!(snap3.eye_rip_color_scale, None);
 
     // Bidirectional VO dedup & floor probe height contract.
     let mut ctrl = EarlyCampaignController::for_map(

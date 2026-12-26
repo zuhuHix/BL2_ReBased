@@ -206,6 +206,18 @@ fn ch1_kismet_blindsided_complete_and_partial_reload_sanitize_unlock_exit() {
         LevelTravelPortalSet::for_map_builtin("Glacial_P"),
     );
 
+    // Opening-act guard: a spurious `complete` during `Act1SnowWake` must be ignored.
+    assert!(!ctrl.apply_kismet_mission_command(
+        "complete",
+        Some("M_Ep2_Henchman"),
+        None,
+        None,
+        &mut doors
+    ));
+    assert!(!ctrl.save_state().has_story_flag(FLAG_GLACIAL_EXIT_UNLOCKED));
+
+    // Once opening completes, `M_Ep2_Henchman` completion unlocks the exit gate & container.
+    ctrl.skip_opening_cinematic();
     assert!(ctrl.apply_kismet_mission_command(
         "complete",
         Some("M_Ep2_Henchman"),
