@@ -80,13 +80,16 @@ pub type ActorStep = Rc<dyn Fn(&mut Vm, ObjRef, f32) -> Result<(), VmError>>;
 /// [`World::tick`] after the actor tick loop in `ParityMode::Off` only (`Reference` unchanged).
 pub type WorldTickHook = Rc<dyn Fn(&mut Vm, f32) -> Result<(), VmError>>;
 
+/// Maximum number of per-world-tick hooks registered on a [`Vm`] (`ParityMode::Off`; UNVERIFIED host safety cap).
+pub const MAX_WORLD_TICK_HOOKS: usize = 128;
+
 #[derive(Default)]
 struct WorldTickHooks {
     hooks: Vec<(&'static str, WorldTickHook)>,
 }
 
-/// Registers a named per-tick hook run by [`World::tick`] in `ParityMode::Off` (deduplicated by `key`).
-/// No-op in `ParityMode::Reference`.
+/// Registers a named per-tick hook run by [`World::tick`] in `ParityMode::Off` (deduplicated by `key`, bounded by
+/// [`MAX_WORLD_TICK_HOOKS`]). No-op in `ParityMode::Reference`.
 pub fn add_tick_hook(vm: &mut Vm, key: &'static str, hook: WorldTickHook) -> Result<(), VmError> {
     if vm.parity != ParityMode::Off {
         return Ok(());
@@ -99,6 +102,12 @@ pub fn add_tick_hook(vm: &mut Vm, key: &'static str, hook: WorldTickHook) -> Res
         .try_borrow_mut()
         .map_err(|_| VmError::ServiceBorrowed("ow_world::world::WorldTickHooks"))?;
     if !guard.hooks.iter().any(|(k, _)| *k == key) {
+        if guard.hooks.len() >= MAX_WORLD_TICK_HOOKS {
+            return Err(VmError::Registration {
+                key: key.to_string(),
+                reason: "WorldTickHooks capacity exceeded",
+            });
+        }
         guard.hooks.push((key, hook));
     }
     Ok(())
@@ -109,12 +118,16 @@ pub fn add_tick_hook(vm: &mut Vm, key: &'static str, hook: WorldTickHook) -> Res
 /// halts the batch immediately before any subsequent callback runs. No-op in `ParityMode::Reference`.
 pub type CallbackStopCheck = Rc<dyn Fn(&Vm) -> Option<VmError>>;
 
+/// Maximum number of callback stop checks registered on a [`Vm`] (`ParityMode::Off`; UNVERIFIED host safety cap).
+pub const MAX_CALLBACK_STOP_CHECKS: usize = 128;
+
 #[derive(Default)]
 struct CallbackStopChecks {
     checks: Vec<(&'static str, CallbackStopCheck)>,
 }
 
-/// Registers a named Off-only callback stop check (deduplicated by `key`). No-op in `ParityMode::Reference`.
+/// Registers a named Off-only callback stop check (deduplicated by `key`, bounded by [`MAX_CALLBACK_STOP_CHECKS`]).
+/// No-op in `ParityMode::Reference`.
 pub fn add_callback_stop_check(
     vm: &mut Vm,
     key: &'static str,
@@ -131,6 +144,12 @@ pub fn add_callback_stop_check(
         .try_borrow_mut()
         .map_err(|_| VmError::ServiceBorrowed("ow_world::world::CallbackStopChecks"))?;
     if !guard.checks.iter().any(|(k, _)| *k == key) {
+        if guard.checks.len() >= MAX_CALLBACK_STOP_CHECKS {
+            return Err(VmError::Registration {
+                key: key.to_string(),
+                reason: "CallbackStopChecks capacity exceeded",
+            });
+        }
         guard.checks.push((key, check));
     }
     Ok(())
@@ -167,6 +186,15 @@ pub fn run_tick_hooks(vm: &mut Vm, dt: f32) -> Result<(), VmError> {
     if vm.parity != ParityMode::Off {
         return Ok(());
     }
+    if !(dt.is_finite() && dt >= 0.0) {
+        return Err(VmError::Script {
+            function: "ow_world::world::run_tick_hooks".to_string(),
+            message: format!(
+                "tick delta must be finite and not negative, got {}",
+                ow_core::fmt::fmt_g(f64::from(dt), 9)
+            ),
+        });
+    }
     check_callback_stop(vm)?;
     let Some(svc) = vm.service::<WorldTickHooks>() else {
         return Ok(());
@@ -195,6 +223,9 @@ pub fn run_tick_hooks(vm: &mut Vm, dt: f32) -> Result<(), VmError> {
     Ok(())
 }
 
+/// Maximum number of root `Engine.Sequence` objects retained in [`GameSequences`] (UNVERIFIED host safety cap).
+pub const MAX_GAME_SEQUENCES: usize = 4_096;
+
 /// Root `Engine.Sequence` (`Main_Sequence`) objects retained from loaded levels' `PersistentLevel.GameSequences[]`
 /// (persistent level first, then streaming sublevels in load order; UNVERIFIED in game). Stored as a VM service so
 /// natives such as `WorldInfo.GetGameSequence()` and Kismet bring-up hooks can read them from `&Vm`.
@@ -214,9 +245,9 @@ impl GameSequences {
         self.sequences.first().copied()
     }
 
-    /// Appends `seq` if not already recorded.
+    /// Appends `seq` if not already recorded and below [`MAX_GAME_SEQUENCES`].
     pub fn push_unique(&mut self, seq: ObjRef) {
-        if !self.sequences.contains(&seq) {
+        if self.sequences.len() < MAX_GAME_SEQUENCES && !self.sequences.contains(&seq) {
             self.sequences.push(seq);
         }
     }
@@ -316,6 +347,27 @@ fn record_capped_diag(map: &mut ow_core::DetMap<String, usize>, key: String) {
 pub struct LivePlayTickPolicy {
     /// Per-class / per-reason diagnostic counters recorded during live-play ticks (`"<class>:<reason>" -> count`).
     pub deferred_actor_ticks: ow_core::DetMap<String, usize>,
+}
+
+impl LivePlayTickPolicy {
+    /// Clears all recorded live-play diagnostic counters.
+    pub fn clear(&mut self) {
+        self.deferred_actor_ticks.clear();
+    }
+}
+
+/// Clears live-play actor-tick diagnostics recorded on `vm` (`ParityMode::Off` only; no-op in `Reference` or when
+/// [`LivePlayTickPolicy`] is not enabled).
+pub fn clear_live_play_tick_diagnostics(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(());
+    }
+    if let Some(svc) = vm.service::<LivePlayTickPolicy>() {
+        svc.try_borrow_mut()
+            .map_err(|_| VmError::ServiceBorrowed("ow_world::world::LivePlayTickPolicy"))?
+            .clear();
+    }
+    Ok(())
 }
 
 /// Enables [`LivePlayTickPolicy`] on `vm` in `ParityMode::Off`. Refuses under `ParityMode::Reference`.
@@ -530,7 +582,7 @@ impl World {
             .try_borrow_mut()
             .map_err(|_| VmError::ServiceBorrowed("GameSequences"))?;
         for seq in sequences {
-            if !self.game_sequences.contains(&seq) {
+            if self.game_sequences.len() < MAX_GAME_SEQUENCES && !self.game_sequences.contains(&seq) {
                 self.game_sequences.push(seq);
                 svc.push_unique(seq);
             }
@@ -568,6 +620,9 @@ impl World {
         // alternative is spawn step 11's newly-spawned list, which in public UE3 ticks such actors in the same frame.
         let plan = self.tick_plan()?;
         let step = self.vm.clock.advance(real_dt);
+        if self.vm.parity == ParityMode::Off && !(step.dt.is_finite() && step.dt >= 0.0) {
+            return Err(WorldError::BadDelta(step.dt));
+        }
         if let Some(wi) = world_info {
             let (t, r) = (
                 self.vm.clock.time_seconds(),
@@ -601,7 +656,10 @@ impl World {
                     }
                 }
             }
-            index += 1;
+            let Some(next) = index.checked_add(1) else {
+                break;
+            };
+            index = next;
         }
         run_tick_hooks(&mut self.vm, step.dt)?;
         Ok(step)
@@ -895,6 +953,16 @@ impl World {
             return Ok(());
         }
         let life = float(&self.vm.space, actor, "LifeSpan")?;
+        if self.vm.parity == ParityMode::Off && !life.is_finite() {
+            return Err(VmError::Script {
+                function: "World::tick".to_string(),
+                message: format!(
+                    "{}.LifeSpan is not finite",
+                    ow_attr::eval::class_path(&self.vm.space, actor)
+                ),
+            }
+            .into());
+        }
         if life != 0.0 {
             let left = life - dt;
             set_field(&mut self.vm.space, actor, "LifeSpan", Value::Float(left))?;

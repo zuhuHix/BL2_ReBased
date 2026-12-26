@@ -63,6 +63,18 @@ const DEFAULT_AIR_CONTROL: f32 = 0.11;
 pub const DEFAULT_CAPSULE_RADIUS: f32 = 42.0;
 /// Fallback capsule half-height, uu, when `CylinderComponent`/`CollisionHeight` is absent (UNVERIFIED).
 pub const DEFAULT_CAPSULE_HALF_HEIGHT: f32 = 80.0;
+/// Minimum non-degenerate capsule extent (radius or half-height), uu (UNVERIFIED host safety clamp).
+pub const MIN_CAPSULE_EXTENT: f32 = 0.1;
+/// Maximum capsule extent (radius or half-height), uu, preventing coordinate overflow (UNVERIFIED host safety clamp).
+pub const MAX_CAPSULE_EXTENT: f32 = 10_000.0;
+/// Maximum `MaxStepHeight`, uu, preventing floor-snap probe overflow (UNVERIFIED host safety clamp).
+pub const MAX_SAFE_STEP_HEIGHT: f32 = 10_000.0;
+/// Maximum effective gravity acceleration magnitude, uu/s^2 (UNVERIFIED host safety clamp).
+pub const MAX_SAFE_GRAVITY_Z: f32 = 100_000.0;
+/// Maximum `TerminalVelocity`, uu/s (UNVERIFIED host safety clamp).
+pub const MAX_SAFE_TERMINAL_VELOCITY: f32 = 100_000.0;
+/// Minimum unit-normal Z required for walkable floors/ramps so degenerate zero normals never qualify (UNVERIFIED).
+const MIN_WALKABLE_NORMAL_Z: f32 = 1e-4;
 /// Extra downward floor-snap probe margin beyond `MaxStepHeight`, uu (host tuning; UNVERIFIED).
 const FLOOR_SNAP_EXTRA: f32 = 2.0;
 /// `Mesh.RootMotionMode == RMM_Accel` (section 4).
@@ -539,7 +551,10 @@ pub fn perform_physics_rotating(vm: &mut Vm, actor: ObjRef, dt: f32) -> Result<(
         .into());
     }
     if !(dt.is_finite() && dt >= 0.0) {
-        return Err(script(WHAT, format!("delta must be finite and not negative, got {dt}")));
+        return Err(script(
+            WHAT,
+            format!("delta must be finite and not negative, got {}", ow_core::fmt::fmt_g(f64::from(dt), 9)),
+        ));
     }
     require_resident(vm, actor, WHAT, "actor")?;
     if is_destroyed(&vm.space, actor)? {
@@ -787,8 +802,16 @@ fn validate_sweep_hit(hit: CapsuleSweepHit, what: &str) -> Result<CapsuleSweepHi
     if !hit.fraction.is_finite() || !finite_vec3(hit.end) || !finite_vec3(hit.normal) {
         return Err(script(what, "collision provider returned non-finite sweep result"));
     }
+    // Canonicalize unit impact normal so non-unit or degenerate normals from a provider cannot skew ramp
+    // projections, walkable-floor checks, or wall-slide math (UNVERIFIED host safety guard).
+    let normal = if hit.hit {
+        normalize_3d(hit.normal).unwrap_or([0.0, 0.0, 0.0])
+    } else {
+        [0.0, 0.0, 0.0]
+    };
     Ok(CapsuleSweepHit {
         fraction: hit.fraction.clamp(0.0, 1.0),
+        normal,
         ..hit
     })
 }
@@ -797,7 +820,19 @@ fn validate_floor_hit(hit: FloorTraceHit, what: &str) -> Result<FloorTraceHit, V
     if !hit.floor_z.is_finite() || !finite_vec3(hit.normal) {
         return Err(script(what, "collision provider returned non-finite floor result"));
     }
-    Ok(hit)
+    // Normalize floor normal; reject degenerate zero/near-zero normals as non-walkable (UNVERIFIED host safety guard).
+    match normalize_3d(hit.normal) {
+        Some(unit) => Ok(FloorTraceHit {
+            floor_z: hit.floor_z,
+            normal: unit,
+            walkable: hit.walkable,
+        }),
+        None => Ok(FloorTraceHit {
+            floor_z: hit.floor_z,
+            normal: [0.0, 0.0, 0.0],
+            walkable: false,
+        }),
+    }
 }
 
 fn is_object_resident(vm: &Vm, o: ObjRef) -> bool {
@@ -813,7 +848,8 @@ fn is_object_resident(vm: &Vm, o: ObjRef) -> bool {
 }
 
 /// Reads positive finite `(radius, half_height)` from `CylinderComponent` / `CollisionComponent` (when resident)
-/// or directly from `pawn`, falling back to `(DEFAULT_CAPSULE_RADIUS, DEFAULT_CAPSULE_HALF_HEIGHT)` (UNVERIFIED).
+/// or directly from `pawn`, falling back to `(DEFAULT_CAPSULE_RADIUS, DEFAULT_CAPSULE_HALF_HEIGHT)` and clamping to
+/// `MIN_CAPSULE_EXTENT..=MAX_CAPSULE_EXTENT` (UNVERIFIED host safety bounds).
 fn read_pawn_capsule(vm: &Vm, pawn: ObjRef, what: &str) -> Result<(f32, f32), VmError> {
     for comp_name in ["CylinderComponent", "CollisionComponent"] {
         if let Some(comp) = opt_object(vm, pawn, comp_name, what)?
@@ -822,15 +858,20 @@ fn read_pawn_capsule(vm: &Vm, pawn: ObjRef, what: &str) -> Result<(f32, f32), Vm
             let r = opt_float(vm, comp, "CollisionRadius", 0.0, what)?;
             let h = opt_float(vm, comp, "CollisionHeight", 0.0, what)?;
             if r > 0.0 && h > 0.0 {
-                return Ok((r, h));
+                return Ok((
+                    r.clamp(MIN_CAPSULE_EXTENT, MAX_CAPSULE_EXTENT),
+                    h.clamp(MIN_CAPSULE_EXTENT, MAX_CAPSULE_EXTENT),
+                ));
             }
         }
     }
     let r = opt_float(vm, pawn, "CollisionRadius", 0.0, what)?;
     let h = opt_float(vm, pawn, "CollisionHeight", 0.0, what)?;
+    let radius = if r > 0.0 { r } else { DEFAULT_CAPSULE_RADIUS };
+    let half_height = if h > 0.0 { h } else { DEFAULT_CAPSULE_HALF_HEIGHT };
     Ok((
-        if r > 0.0 { r } else { DEFAULT_CAPSULE_RADIUS },
-        if h > 0.0 { h } else { DEFAULT_CAPSULE_HALF_HEIGHT },
+        radius.clamp(MIN_CAPSULE_EXTENT, MAX_CAPSULE_EXTENT),
+        half_height.clamp(MIN_CAPSULE_EXTENT, MAX_CAPSULE_EXTENT),
     ))
 }
 
@@ -890,11 +931,15 @@ fn try_step_up_3d(
     if net_horiz < f64::from(ZERO_MOVE_EPS) || net_horiz < 0.25 * across_len.min(1.0) {
         return Ok(None);
     }
-    let Some(raw_floor) = provider.find_floor(over.end, radius, half_height, lifted + FLOOR_SNAP_EXTRA) else {
+    let probe_drop = lifted + FLOOR_SNAP_EXTRA;
+    if !probe_drop.is_finite() || probe_drop <= 0.0 {
+        return Ok(None);
+    }
+    let Some(raw_floor) = provider.find_floor(over.end, radius, half_height, probe_drop) else {
         return Ok(None);
     };
     let floor = validate_floor_hit(raw_floor, what)?;
-    if !floor.walkable || floor.normal[2] < walkable_floor_z {
+    if !floor.walkable || floor.normal[2] < walkable_floor_z || floor.normal[2] <= MIN_WALKABLE_NORMAL_Z {
         return Ok(None);
     }
     let target_z = floor.floor_z + half_height;
@@ -940,7 +985,8 @@ fn preflight_walking_3d(
     let ground_speed = opt_float(vm, pawn, "GroundSpeed", 0.0, what)?;
     let accel_rate = opt_float(vm, pawn, "AccelRate", 0.0, what)?;
     let braking_decel = opt_float(vm, pawn, "BrakingDeceleration", 0.0, what)?.max(0.0);
-    let max_step_height = opt_float(vm, pawn, "MaxStepHeight", DEFAULT_MAX_STEP_HEIGHT, what)?.max(0.0);
+    let max_step_height = opt_float(vm, pawn, "MaxStepHeight", DEFAULT_MAX_STEP_HEIGHT, what)?
+        .clamp(0.0, MAX_SAFE_STEP_HEIGHT);
     let walkable_floor_z = opt_float(vm, pawn, "WalkableFloorZ", DEFAULT_WALKABLE_FLOOR_Z, what)?.clamp(0.0, 1.0);
     let (radius, half_height) = read_pawn_capsule(vm, pawn, what)?;
 
@@ -1032,7 +1078,10 @@ fn preflight_walking_3d(
                     move_rem[1] * remain_frac,
                     move_rem[2] * remain_frac,
                 ];
-                if hit.normal[2] >= walkable_floor_z && hit.normal[2] > 1e-4 {
+                if !finite_vec3(left) {
+                    return Err(script(what, "walking remaining move delta is not finite"));
+                }
+                if hit.normal[2] >= walkable_floor_z && hit.normal[2] > MIN_WALKABLE_NORMAL_Z {
                     // Walkable ramp: redirect horizontal remainder along the ramp plane.
                     let rise = -(f64::from(hit.normal[0]) * f64::from(left[0])
                         + f64::from(hit.normal[1]) * f64::from(left[1]))
@@ -1081,6 +1130,9 @@ fn preflight_walking_3d(
                     vel[0] = (f64::from(vel[0]) - f64::from(wall_n[0]) * into_vel) as f32;
                     vel[1] = (f64::from(vel[1]) - f64::from(wall_n[1]) * into_vel) as f32;
                 }
+                if !slide[0].is_finite() || !slide[1].is_finite() || !finite_vec3(vel) {
+                    return Err(script(what, "walking wall-slide produced non-finite vector"));
+                }
                 if corner_blocked {
                     vel[0] = 0.0;
                     vel[1] = 0.0;
@@ -1095,7 +1147,7 @@ fn preflight_walking_3d(
         let max_drop = max_step_height + FLOOR_SNAP_EXTRA;
         if let Some(raw_floor) = provider.find_floor(loc, radius, half_height, max_drop) {
             let floor = validate_floor_hit(raw_floor, what)?;
-            if floor.walkable && floor.normal[2] >= walkable_floor_z {
+            if floor.walkable && floor.normal[2] >= walkable_floor_z && floor.normal[2] > MIN_WALKABLE_NORMAL_Z {
                 let snapped_z = floor.floor_z + half_height;
                 if !snapped_z.is_finite() {
                     return Err(script(what, "snapped floor Z is not finite"));
@@ -1168,10 +1220,11 @@ fn preflight_falling_3d(
         opt_float(vm, pawn, "CustomGravityScaling", 1.0, what)?
     };
     let world_gravity_z = read_world_gravity_z(vm, pawn, what)?;
-    let gravity_z = (f64::from(world_gravity_z) * f64::from(gravity_scale)) as f32;
-    if !gravity_z.is_finite() {
+    let raw_gravity_z = (f64::from(world_gravity_z) * f64::from(gravity_scale)) as f32;
+    if !raw_gravity_z.is_finite() {
         return Err(script(what, "effective gravity acceleration is not finite"));
     }
+    let gravity_z = raw_gravity_z.clamp(-MAX_SAFE_GRAVITY_Z, MAX_SAFE_GRAVITY_Z);
 
     let physics_volume = opt_object(vm, pawn, "PhysicsVolume", what)?;
     let mut fluid_friction = DEFAULT_FLUID_FRICTION;
@@ -1181,7 +1234,7 @@ fn preflight_falling_3d(
         fluid_friction = opt_float(vm, pv, "FluidFriction", DEFAULT_FLUID_FRICTION, what)?.max(0.0);
         let tv = opt_float(vm, pv, "TerminalVelocity", DEFAULT_TERMINAL_VELOCITY, what)?;
         if tv > 0.0 {
-            terminal_velocity = tv;
+            terminal_velocity = tv.min(MAX_SAFE_TERMINAL_VELOCITY);
         }
     }
 
@@ -1243,7 +1296,7 @@ fn preflight_falling_3d(
             if !hit.hit {
                 break;
             }
-            if hit.normal[2] >= walkable_floor_z {
+            if hit.normal[2] >= walkable_floor_z && hit.normal[2] > MIN_WALKABLE_NORMAL_Z {
                 vel[2] = 0.0;
                 floor_normal = hit.normal;
                 final_physics = landing_physics;
@@ -1261,6 +1314,9 @@ fn preflight_falling_3d(
                 move_rem[1] * remain_frac,
                 move_rem[2] * remain_frac,
             ];
+            if !finite_vec3(left) {
+                return Err(script(what, "falling remaining move delta is not finite"));
+            }
             let slide = along_plane_3d(left, hit_n);
             let corner_blocked = slide_normals.iter().any(|w| {
                 f64::from(slide[0]) * f64::from(w[0])
@@ -1322,7 +1378,7 @@ fn fixed_turn(current: i32, desired: i32, delta_rate: i32) -> i32 {
     if cur == des {
         return cur;
     }
-    let step = delta_rate.abs();
+    let step = delta_rate.saturating_abs();
     if cur > des {
         if cur - des < 32768 {
             cur -= (cur - des).min(step);
@@ -1568,7 +1624,13 @@ fn preflight_post_physics(
     let move_timer = if let Some(ctrl) = controller {
         require_resident(vm, ctrl, what, "Pawn.Controller")?;
         match scalar_prop_opt(vm, ctrl, "MoveTimer", what)? {
-            Some((p, PropKind::Float, Value::Float(t))) if t.is_finite() => Some((ctrl, p, t - dt)),
+            Some((p, PropKind::Float, Value::Float(t))) if t.is_finite() => {
+                let next = t - dt;
+                if !next.is_finite() {
+                    return Err(script(what, "Controller.MoveTimer became non-finite"));
+                }
+                Some((ctrl, p, next))
+            }
             Some((_, PropKind::Float, Value::Float(_))) => {
                 return Err(script(what, "Controller.MoveTimer is not finite"));
             }
@@ -1680,7 +1742,10 @@ pub fn perform_physics_walking(vm: &mut Vm, pawn: ObjRef, dt: f32) -> Result<(),
         .into());
     }
     if !(dt.is_finite() && dt >= 0.0) {
-        return Err(script(WHAT, format!("delta must be finite and not negative, got {dt}")));
+        return Err(script(
+            WHAT,
+            format!("delta must be finite and not negative, got {}", ow_core::fmt::fmt_g(f64::from(dt), 9)),
+        ));
     }
     require_resident(vm, pawn, WHAT, "pawn")?;
     if is_destroyed(&vm.space, pawn)? {
@@ -1726,7 +1791,10 @@ pub fn perform_physics_falling(vm: &mut Vm, pawn: ObjRef, dt: f32) -> Result<(),
         .into());
     }
     if !(dt.is_finite() && dt >= 0.0) {
-        return Err(script(WHAT, format!("delta must be finite and not negative, got {dt}")));
+        return Err(script(
+            WHAT,
+            format!("delta must be finite and not negative, got {}", ow_core::fmt::fmt_g(f64::from(dt), 9)),
+        ));
     }
     require_resident(vm, pawn, WHAT, "pawn")?;
     if is_destroyed(&vm.space, pawn)? {
@@ -1775,7 +1843,10 @@ pub fn perform_physics_nav_mesh_walking(vm: &mut Vm, pawn: ObjRef, dt: f32) -> R
         .into());
     }
     if !(dt.is_finite() && dt >= 0.0) {
-        return Err(script(WHAT, format!("delta must be finite and not negative, got {dt}")));
+        return Err(script(
+            WHAT,
+            format!("delta must be finite and not negative, got {}", ow_core::fmt::fmt_g(f64::from(dt), 9)),
+        ));
     }
     require_resident(vm, pawn, WHAT, "pawn")?;
     if is_destroyed(&vm.space, pawn)? {
