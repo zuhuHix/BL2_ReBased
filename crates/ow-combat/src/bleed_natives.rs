@@ -31,6 +31,10 @@
 //! `WillowGameInfo.ResetAI` moved to `crate::reset_ai` (lane `IMPL-RESET-AI-AND-CLEAR-DEN-STATS`,
 //! `docs/verification/NATIVE_RESET_AI_AND_SHIELD_DEPLETED.md` §2).
 
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::rc::Rc;
+
 use ow_core::detmap::{DetMap, DetSet};
 use ow_core::{NotYet, ParityMode};
 use ow_object::ids::{FuncId, ObjRef, PropAddr, PropId, StructId};
@@ -109,6 +113,118 @@ pub const CLEAR_STATUS_SOUNDS_HEADLESS_LINE: &str = "harness input: StatusEffect
 pub const REFRESH_GEAR_LIKENESS_HEADLESS_LINE: &str = "harness input: WillowPawn.RefreshPawnGearLikenessComponents \
      skipped holstered gear likeness mesh refresh (headless presentation stand-in, hub ruling L14-R6 extending \
      2026-12-04-05; UNVERIFIED)";
+pub const HEADLESS_DYING_SCREAM_INPUT: &str = "harness input: the world turns on headless DyingScream audio-stop \
+     stand-in for TryFullBodyGib (clears active DyingScream without Wwise audio device; UNVERIFIED)";
+pub const GIB_DYING_SCREAM_HEADLESS_LINE: &str = "harness input: TryFullBodyGib cleared active GearboxPawn.DyingScream \
+     without Wwise audio stop (headless DyingScream stand-in; UNVERIFIED)";
+
+/// Maximum number of structured events retained by [`OffPresentationTelemetry`] (FIFO drop-oldest when full).
+pub const MAX_PRESENTATION_TELEMETRY_EVENTS: usize = 256;
+
+/// Bounded, deterministic presentation/audio event recorded in `ParityMode::Off` when [`OffPresentationTelemetry`] is
+/// installed on the VM (UNVERIFIED in the running game; never recorded in `ParityMode::Reference`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OffPresentationEvent {
+    SetHidden { actor: ObjRef, hidden: bool },
+    StopSounds { pawn: ObjRef },
+    PlayUiAkEvent { event: Option<ObjRef> },
+    SetShadowCasting { pawn: ObjRef, cast_shadows: bool, component_count: usize },
+    StopTalking { component: ObjRef, forced: bool, had_live_line: bool },
+    DyingScreamStopped { pawn: ObjRef, source_component: Option<ObjRef>, ak_playing_id: i32 },
+}
+
+/// Bounded ring-like telemetry log for `ParityMode::Off` presentation/audio stand-ins (UNVERIFIED in game).
+/// Installed via [`enable_off_presentation_telemetry`]; records zero heap writes, zero RNG draws, and zero log lines.
+#[derive(Debug, Clone, Default)]
+pub struct OffPresentationTelemetry {
+    events: VecDeque<OffPresentationEvent>,
+    dropped: u64,
+}
+
+impl OffPresentationTelemetry {
+    /// Records one event, dropping the oldest entry if [`MAX_PRESENTATION_TELEMETRY_EVENTS`] is reached.
+    fn record(&mut self, event: OffPresentationEvent) {
+        if self.events.len() >= MAX_PRESENTATION_TELEMETRY_EVENTS {
+            self.events.pop_front();
+            self.dropped = self.dropped.saturating_add(1);
+        }
+        self.events.push_back(event);
+    }
+
+    /// Returns a deterministic snapshot of retained events in oldest-to-newest order.
+    pub fn snapshot(&self) -> Vec<OffPresentationEvent> {
+        self.events.iter().copied().collect()
+    }
+
+    /// Number of events currently retained.
+    pub fn len(&self) -> usize {
+        self.events.len()
+    }
+
+    /// Whether no events are currently retained.
+    pub fn is_empty(&self) -> bool {
+        self.events.is_empty()
+    }
+
+    /// Number of oldest events dropped after reaching [`MAX_PRESENTATION_TELEMETRY_EVENTS`].
+    pub fn dropped(&self) -> u64 {
+        self.dropped
+    }
+
+    /// Clears retained events and resets the dropped counter.
+    pub fn clear(&mut self) {
+        self.events.clear();
+        self.dropped = 0;
+    }
+}
+
+/// Installs [`OffPresentationTelemetry`] in `ParityMode::Off`. Refuses in `Reference` or if already installed.
+pub fn enable_off_presentation_telemetry(vm: &mut Vm) -> Result<Rc<RefCell<OffPresentationTelemetry>>, VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(VmError::Registration {
+            key: "OffPresentationTelemetry".to_string(),
+            reason: "presentation telemetry is an Off-only service; Reference binds nothing",
+        });
+    }
+    vm.add_service(OffPresentationTelemetry::default())
+}
+
+/// Records an [`OffPresentationEvent`] when in `ParityMode::Off` and [`OffPresentationTelemetry`] is installed.
+pub(crate) fn record_presentation_event(vm: &Vm, event: OffPresentationEvent) {
+    if vm.parity != ParityMode::Off {
+        return;
+    }
+    if let Some(tel) = vm.service::<OffPresentationTelemetry>() {
+        if let Ok(mut guard) = tel.try_borrow_mut() {
+            guard.record(event);
+        }
+    }
+}
+
+/// Explicit Off-only VM service enabling headless clearing of active `GearboxPawn.DyingScream` during
+/// `WillowPawn.TryFullBodyGib` without a Wwise audio device (UNVERIFIED in game; kept separate from
+/// [`HeadlessPresentation`] so `2026-12-04-05` alone continues to refuse active `DyingScream`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HeadlessDyingScream;
+
+/// Enables [`HeadlessDyingScream`] in `ParityMode::Off`, logging [`HEADLESS_DYING_SCREAM_INPUT`].
+/// Refuses in `Reference` or if already enabled.
+pub fn enable_headless_dying_scream(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(VmError::Registration {
+            key: "HeadlessDyingScream".to_string(),
+            reason: "headless DyingScream stop is an Off harness setting; Reference binds nothing",
+        });
+    }
+    vm.add_service(HeadlessDyingScream)?;
+    vm.log.push(HEADLESS_DYING_SCREAM_INPUT.to_string());
+    Ok(())
+}
+
+/// Whether [`HeadlessDyingScream`] is active in `ParityMode::Off`.
+pub(crate) fn headless_dying_scream(vm: &Vm) -> bool {
+    vm.parity == ParityMode::Off && vm.service::<HeadlessDyingScream>().is_some()
+}
 
 /// Number of zeroed `OngoingEffectInfo` structs `ClearAllStatusEffects` refills `OngoingEffects` with (§5.1).
 pub const ONGOING_EFFECT_SLOTS: usize = 7;
@@ -1161,6 +1277,7 @@ fn stop_sounds(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     }
     if headless_presentation(c.vm) {
         c.vm.log.push(STOP_SOUNDS_HEADLESS_LINE.to_string());
+        record_presentation_event(c.vm, OffPresentationEvent::StopSounds { pawn: me });
         return Ok(Value::None);
     }
     Err(NotYet::not_ported("WillowPawn.StopSounds: AkComponent audio stop", RECORD).into())
@@ -2067,6 +2184,13 @@ pub(crate) fn commit_set_hidden(vm: &mut Vm, plan: SetHiddenPlan) -> Result<(), 
     }
     if plan.log_headless {
         vm.log.push(SET_HIDDEN_HEADLESS_LINE.to_string());
+        record_presentation_event(
+            vm,
+            OffPresentationEvent::SetHidden {
+                actor: plan.target,
+                hidden: plan.new_hidden,
+            },
+        );
     }
     vm.space
         .write(plan.target, PropAddr::scalar(plan.p_hidden), Value::Bool(plan.new_hidden))?;
@@ -2112,6 +2236,7 @@ pub(crate) fn apply_play_ui_ak_event_presentation(vm: &mut Vm, event: Option<Obj
     }
     if headless_presentation(vm) {
         vm.log.push(PLAY_UI_AK_EVENT_HEADLESS_LINE.to_string());
+        record_presentation_event(vm, OffPresentationEvent::PlayUiAkEvent { event });
         return Ok(Value::None);
     }
     Err(NotYet::not_ported("WillowPlayerController.PlayUIAkEvent: Wwise UI audio", RECORD_SETLOC).into())
