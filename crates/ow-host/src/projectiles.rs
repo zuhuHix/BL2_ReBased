@@ -5233,6 +5233,367 @@ pub fn rocket_splash_damage_falloff(
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Wave 17 #2: Residual elemental hazard pools (fire patch, acid puddle, electric field, slag slick)
+// ---------------------------------------------------------------------------------------------------------------
+//
+// AI-assisted (Antigravity / remote zuhuPC worker).
+// All pool lifetimes, radii, tick intervals, and damage values below are **UNVERIFIED** host stand-in tunings.
+
+/// Hard cap on simultaneously active residual elemental hazard pools (**UNVERIFIED** host bound).
+pub const MAX_ACTIVE_HAZARD_POOLS: usize = 128;
+
+/// Maximum `dt` accepted by [`ElementalHazardField::step`] before clamping (**UNVERIFIED** hitch guard).
+pub const MAX_HAZARD_POOL_STEP_DT_S: f64 = 10.0;
+
+/// Maximum tick events emitted by a single hazard pool in a single step (**UNVERIFIED** host bound).
+pub const MAX_HAZARD_POOL_TICKS_PER_STEP: u32 = 32;
+
+/// Residual surface hazard pool left behind by elemental barrels or ordnance (**UNVERIFIED** host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ElementalHazardKind {
+    FirePatch,
+    AcidPuddle,
+    ElectricField,
+    SlagSlick,
+}
+
+impl ElementalHazardKind {
+    /// All four residual hazard archetypes in canonical order.
+    pub const ALL: [Self; 4] = [
+        Self::FirePatch,
+        Self::AcidPuddle,
+        Self::ElectricField,
+        Self::SlagSlick,
+    ];
+
+    /// Maps a [`DamageElement`] to its residual ground hazard pool (`Normal` / `Explosive` leave no pool).
+    pub const fn from_damage_element(elem: DamageElement) -> Option<Self> {
+        match elem {
+            DamageElement::Fire => Some(Self::FirePatch),
+            DamageElement::Corrosive => Some(Self::AcidPuddle),
+            DamageElement::Shock => Some(Self::ElectricField),
+            DamageElement::Slag => Some(Self::SlagSlick),
+            DamageElement::Normal | DamageElement::Explosive => None,
+        }
+    }
+
+    /// Corresponding [`DamageElement`].
+    pub const fn damage_element(self) -> DamageElement {
+        match self {
+            Self::FirePatch => DamageElement::Fire,
+            Self::AcidPuddle => DamageElement::Corrosive,
+            Self::ElectricField => DamageElement::Shock,
+            Self::SlagSlick => DamageElement::Slag,
+        }
+    }
+
+    /// Human-readable canonical label for HUD and diagnostics.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::FirePatch => "Fire Patch",
+            Self::AcidPuddle => "Acid Puddle",
+            Self::ElectricField => "Electric Field",
+            Self::SlagSlick => "Slag Slick",
+        }
+    }
+
+    /// Default pool lifetime in seconds (**UNVERIFIED** host tuning).
+    pub const fn default_duration_s(self) -> f64 {
+        match self {
+            Self::FirePatch => 6.0,
+            Self::AcidPuddle => 7.0,
+            Self::ElectricField => 4.5,
+            Self::SlagSlick => 8.0,
+        }
+    }
+
+    /// Default tick cadence in seconds (**UNVERIFIED** host tuning; aligned near DOT `0.33 s` clock).
+    pub const fn default_tick_interval_s(self) -> f64 {
+        match self {
+            Self::FirePatch => 0.35,
+            Self::AcidPuddle => 0.40,
+            Self::ElectricField => 0.30,
+            Self::SlagSlick => 0.50,
+        }
+    }
+
+    /// Default pool radius in uu (**UNVERIFIED** host tuning).
+    pub const fn default_radius_uu(self) -> f64 {
+        match self {
+            Self::FirePatch => 210.0,
+            Self::AcidPuddle => 195.0,
+            Self::ElectricField => 225.0,
+            Self::SlagSlick => 220.0,
+        }
+    }
+
+    /// Default damage per tick (**UNVERIFIED** host tuning).
+    pub const fn default_damage_per_tick(self) -> f64 {
+        match self {
+            Self::FirePatch => 16.0,
+            Self::AcidPuddle => 15.0,
+            Self::ElectricField => 18.0,
+            Self::SlagSlick => 6.0,
+        }
+    }
+}
+
+/// One active lingering elemental hazard pool (**UNVERIFIED** host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ElementalHazardPool {
+    pub id: u64,
+    pub kind: ElementalHazardKind,
+    pub origin: V3,
+    pub radius_uu: f64,
+    pub damage_per_tick: f64,
+    pub tick_interval_s: f64,
+    pub remaining_s: f64,
+    pub max_lifetime_s: f64,
+    pub tick_accum_s: f64,
+    pub total_ticks_emitted: u32,
+    pub source_id: Option<u64>,
+}
+
+impl ElementalHazardPool {
+    /// Creates a validated hazard pool, returning `None` if any numeric argument is non-finite or non-positive.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        id: u64,
+        kind: ElementalHazardKind,
+        origin: V3,
+        radius_uu: f64,
+        damage_per_tick: f64,
+        tick_interval_s: f64,
+        lifetime_s: f64,
+        source_id: Option<u64>,
+    ) -> Option<Self> {
+        if !(is_finite(origin)
+            && radius_uu.is_finite()
+            && radius_uu > 0.0
+            && damage_per_tick.is_finite()
+            && damage_per_tick >= 0.0
+            && tick_interval_s.is_finite()
+            && tick_interval_s > 0.0
+            && lifetime_s.is_finite()
+            && lifetime_s > 0.0)
+        {
+            return None;
+        }
+        Some(Self {
+            id,
+            kind,
+            origin,
+            radius_uu,
+            damage_per_tick,
+            tick_interval_s,
+            remaining_s: lifetime_s,
+            max_lifetime_s: lifetime_s,
+            tick_accum_s: 0.0,
+            total_ticks_emitted: 0,
+            source_id,
+        })
+    }
+
+    /// Creates a hazard pool from a [`DamageElement`] using default **UNVERIFIED** tick cadence when `elem` spawns
+    /// a residual pool.
+    pub fn from_element(
+        id: u64,
+        elem: DamageElement,
+        origin: V3,
+        radius_uu: f64,
+        damage_per_tick: f64,
+        lifetime_s: f64,
+        source_id: Option<u64>,
+    ) -> Option<Self> {
+        let kind = ElementalHazardKind::from_damage_element(elem)?;
+        Self::new(
+            id,
+            kind,
+            origin,
+            radius_uu,
+            damage_per_tick,
+            kind.default_tick_interval_s(),
+            lifetime_s,
+            source_id,
+        )
+    }
+
+    pub const fn element(&self) -> DamageElement {
+        self.kind.damage_element()
+    }
+
+    pub fn is_expired(&self) -> bool {
+        !(self.remaining_s.is_finite() && self.remaining_s > 0.0)
+    }
+
+    /// Normalized remaining lifetime in `0.0..=1.0` for visual fadeout.
+    pub fn life_fraction(&self) -> f64 {
+        if !(self.max_lifetime_s.is_finite() && self.max_lifetime_s > 0.0 && self.remaining_s.is_finite()) {
+            return 0.0;
+        }
+        (self.remaining_s / self.max_lifetime_s).clamp(0.0, 1.0)
+    }
+
+    /// True when `point` lies horizontally inside `radius_uu` and vertically within `vertical_half_height_uu`.
+    pub fn contains_point(&self, point: V3, vertical_half_height_uu: f64) -> bool {
+        if !(is_finite(point)
+            && is_finite(self.origin)
+            && self.radius_uu.is_finite()
+            && self.radius_uu > 0.0
+            && vertical_half_height_uu.is_finite()
+            && vertical_half_height_uu >= 0.0)
+        {
+            return false;
+        }
+        let dz = (point[2] - self.origin[2]).abs();
+        if dz > vertical_half_height_uu {
+            return false;
+        }
+        let dx = point[0] - self.origin[0];
+        let dy = point[1] - self.origin[1];
+        let horiz_sq = dx * dx + dy * dy;
+        horiz_sq.is_finite() && horiz_sq <= self.radius_uu * self.radius_uu
+    }
+}
+
+/// One periodic tick event emitted by an active [`ElementalHazardPool`] (**UNVERIFIED** host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HazardPoolTickEvent {
+    pub pool_id: u64,
+    pub kind: ElementalHazardKind,
+    pub element: DamageElement,
+    pub origin: V3,
+    pub radius_uu: f64,
+    pub damage: f64,
+    pub tick_index: u32,
+}
+
+/// Bounded, `Send + Sync` simulation container managing residual elemental hazard pools
+/// (**UNVERIFIED** host stand-in).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ElementalHazardField {
+    pools: Vec<ElementalHazardPool>,
+    next_id: u64,
+}
+
+impl ElementalHazardField {
+    pub const fn new() -> Self {
+        Self {
+            pools: Vec::new(),
+            next_id: 1,
+        }
+    }
+
+    pub fn active(&self) -> &[ElementalHazardPool] {
+        &self.pools
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.pools.len()
+    }
+
+    pub fn clear(&mut self) {
+        self.pools.clear();
+    }
+
+    /// Spawns a new [`ElementalHazardPool`], evicting the soonest-to-expire pool when at
+    /// [`MAX_ACTIVE_HAZARD_POOLS`]. Returns `None` if any parameter is non-finite or non-positive.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn(
+        &mut self,
+        kind: ElementalHazardKind,
+        origin: V3,
+        radius_uu: f64,
+        damage_per_tick: f64,
+        tick_interval_s: f64,
+        lifetime_s: f64,
+        source_id: Option<u64>,
+    ) -> Option<u64> {
+        let id = if self.next_id == 0 { 1 } else { self.next_id };
+        let pool = ElementalHazardPool::new(
+            id,
+            kind,
+            origin,
+            radius_uu,
+            damage_per_tick,
+            tick_interval_s,
+            lifetime_s,
+            source_id,
+        )?;
+        self.next_id = id.saturating_add(1);
+        if self.pools.len() >= MAX_ACTIVE_HAZARD_POOLS {
+            let mut evict_idx = 0usize;
+            for (i, p) in self.pools.iter().enumerate().skip(1) {
+                if p.remaining_s < self.pools[evict_idx].remaining_s {
+                    evict_idx = i;
+                }
+            }
+            self.pools.swap_remove(evict_idx);
+        }
+        self.pools.push(pool);
+        Some(id)
+    }
+
+    /// Convenience helper spawning a default-tuned pool from a [`DamageElement`] (`Normal` / `Explosive` return `None`).
+    pub fn spawn_from_element(&mut self, elem: DamageElement, origin: V3, source_id: Option<u64>) -> Option<u64> {
+        let kind = ElementalHazardKind::from_damage_element(elem)?;
+        self.spawn(
+            kind,
+            origin,
+            kind.default_radius_uu(),
+            kind.default_damage_per_tick(),
+            kind.default_tick_interval_s(),
+            kind.default_duration_s(),
+            source_id,
+        )
+    }
+
+    /// Advances all active pools by `dt_s` seconds (NaN/Inf/`<= 0.0` are safe no-ops), returning all tick events
+    /// emitted during this step and pruning expired pools.
+    pub fn step(&mut self, dt_s: f64) -> Vec<HazardPoolTickEvent> {
+        if !(dt_s.is_finite() && dt_s > 0.0) {
+            return Vec::new();
+        }
+        let step = dt_s.min(MAX_HAZARD_POOL_STEP_DT_S);
+        let mut events = Vec::new();
+
+        for pool in &mut self.pools {
+            if pool.is_expired() || !(pool.tick_interval_s.is_finite() && pool.tick_interval_s > 0.0) {
+                pool.remaining_s = 0.0;
+                continue;
+            }
+            let effective_dt = step.min(pool.remaining_s);
+            pool.tick_accum_s += effective_dt;
+            pool.remaining_s = (pool.remaining_s - step).max(0.0);
+
+            let mut emitted_this_step = 0u32;
+            while pool.tick_accum_s + 1e-9 >= pool.tick_interval_s
+                && emitted_this_step < MAX_HAZARD_POOL_TICKS_PER_STEP
+            {
+                pool.tick_accum_s = (pool.tick_accum_s - pool.tick_interval_s).max(0.0);
+                pool.total_ticks_emitted = pool.total_ticks_emitted.saturating_add(1);
+                emitted_this_step = emitted_this_step.saturating_add(1);
+                events.push(HazardPoolTickEvent {
+                    pool_id: pool.id,
+                    kind: pool.kind,
+                    element: pool.element(),
+                    origin: pool.origin,
+                    radius_uu: pool.radius_uu,
+                    damage: pool.damage_per_tick,
+                    tick_index: pool.total_ticks_emitted,
+                });
+            }
+            if pool.remaining_s <= 1e-9 {
+                pool.remaining_s = 0.0;
+            }
+        }
+
+        self.pools.retain(|p| !p.is_expired());
+        events
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
