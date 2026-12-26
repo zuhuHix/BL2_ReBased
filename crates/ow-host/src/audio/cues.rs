@@ -4530,6 +4530,28 @@ impl PlayAudioBridge {
         dt: f32,
         suppress_generic_chest_open: bool,
     ) -> usize {
+        let default_surface = snap.footstep_surface;
+        self.sync_snapshot_with_options_and_surfaces(
+            snap,
+            dt,
+            suppress_generic_chest_open,
+            |_| default_surface,
+        )
+    }
+
+    /// Variant of [`Self::sync_snapshot_with_options`] that resolves each moving NPC / enemy /
+    /// Claptrap actor's floor surface via `resolve_actor_surface` (single-stepped once per frame;
+    /// **UNVERIFIED** host stride/distance/voice-cap tunings).
+    pub fn sync_snapshot_with_options_and_surfaces<F>(
+        &mut self,
+        snap: &Snapshot,
+        dt: f32,
+        suppress_generic_chest_open: bool,
+        resolve_actor_surface: F,
+    ) -> usize
+    where
+        F: FnMut(&StoryActorDrawInstance) -> FootstepSurface,
+    {
         let _ = self.poll_async_decodes();
         self.last_frame_cues.clear();
         self.last_reload_notifies.clear();
@@ -4697,12 +4719,11 @@ impl PlayAudioBridge {
         // 12. Spatialized surface-matched footsteps for moving story NPCs, Claptrap, and enemies
         //     (distance-culled, voice-capped, teleport-guarded; UNVERIFIED).
         if let Some(listener) = self.last_listener {
-            let default_surface = snap.footstep_surface;
             let _ = self.update_npc_footsteps_with_surface(
                 &snap.story_actors,
                 &listener,
                 dt,
-                |_| default_surface,
+                resolve_actor_surface,
             );
         } else {
             self.npc_footsteps.clear();

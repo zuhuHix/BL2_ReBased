@@ -3135,9 +3135,7 @@ pub(super) use draw_world::{
 #[cfg(test)]
 use crate::anim::arms::INTRO_CAMERA_MIN_FEET_CLEARANCE_UU;
 #[cfg(test)]
-pub(super) use draw_world::{
-    inspect_view_params_for_item, render_projectile_visual_frame_with_muzzle,
-};
+pub(super) use draw_world::inspect_view_params_for_item;
 #[cfg(test)]
 use draw_world::{
     PLAYER_CAPSULE_HALF_HEIGHT_UU, TITLE_CARD_EYE_HEIGHT_FRACTION, TITLE_CARD_REARED_HEIGHT_MUL,
