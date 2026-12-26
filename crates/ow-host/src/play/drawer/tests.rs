@@ -1405,3 +1405,84 @@ use super::*;
         assert_eq!(sub_hl, Some(("Angel".to_string(), "Headless line".to_string())));
         assert!(dur_hl.is_none());
     }
+
+    #[test]
+    fn wave21_25_drawer_glue_send_sync_vehicle_snapshot_and_boulder_shatter() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<super::wave21_25_drawer_glue::Wave21To25DrawerState>();
+
+        let mut drawer = PlayDrawer::new_headless(Rc::new(RefCell::new(PlayDrawReport::default())))
+            .with_map_name("Ice_P");
+        let mut snap = Snapshot::default();
+        snap.sim_time = Duration::from_secs_f32(0.05);
+        snap.driving_vehicle_hud = Some(crate::sim::DrivingVehicleHudSnapshot {
+            chassis_label: "Outrunner".to_string(),
+            turret_label: "MG".to_string(),
+            speed_uu: 850.0,
+            boost_fuel: 0.75,
+            boost_active: true,
+            health: 950.0,
+            max_health: 1000.0,
+        });
+        drawer.snapshot(&snap);
+        let outrunner = drawer
+            .wave24_vehicle_engine_audio()
+            .expect("live Snapshot driving_vehicle_hud must drive Outrunner engine audio");
+        assert!(outrunner.boost_active);
+        assert!(outrunner.rpm_pitch_hz > crate::audio::OUTRUNNER_IDLE_RPM_HZ);
+
+        snap.sim_time = Duration::from_secs_f32(0.10);
+        snap.driving_vehicle_hud = Some(crate::sim::DrivingVehicleHudSnapshot {
+            chassis_label: "Bandit Technical".to_string(),
+            turret_label: "Barrel".to_string(),
+            speed_uu: 620.0,
+            boost_fuel: 1.0,
+            boost_active: false,
+            health: 1400.0,
+            max_health: 1500.0,
+        });
+        drawer.snapshot(&snap);
+        let tech = drawer
+            .wave24_vehicle_engine_audio()
+            .expect("live Snapshot driving_vehicle_hud must drive BanditTechnical engine audio");
+        assert!(!tech.boost_active);
+        assert!(tech.rpm_pitch_hz < outrunner.rpm_pitch_hz);
+
+        // Exiting vehicle clears engine audio.
+        snap.sim_time = Duration::from_secs_f32(0.15);
+        snap.driving_vehicle_hud = None;
+        drawer.snapshot(&snap);
+        assert!(drawer.wave24_vehicle_engine_audio().is_none());
+
+        // Live boulder midair shatter detection + Big Bertha mortar telegraph cadence.
+        let mut w21 = super::wave21_25_drawer_glue::Wave21To25DrawerState::new();
+        let mut vfx = VfxState::new();
+        let shell = crate::projectiles::CannonShellVisualSample {
+            id: 42,
+            pos: [300.0, 0.0, 220.0],
+            prev_pos: [280.0, 0.0, 240.0],
+            vel: [120.0, 0.0, -180.0],
+            radius_uu: 18.0,
+            blast_radius_uu: 320.0,
+            age_s: 0.25,
+        };
+        w21.step_boss_mortar_telegraphs(&mut vfx, &[shell], Some(140.0), 0.016);
+        assert_eq!(w21.boss_mortar_telegraphs_spawned, 1);
+
+        let rock = crate::projectiles::ThrownRockVisualSample {
+            id: 7,
+            pos: [220.0, 20.0, 140.0],
+            prev_pos: [230.0, 20.0, 142.0],
+            vel: [-320.0, 0.0, -25.0],
+            radius_uu: 24.0,
+            tumble_angles_rad: [0.2, 0.4, 0.1],
+            age_s: 0.2,
+            is_ice_rock: true,
+            dust_trail_points: [[230.0, 20.0, 142.0]; 3],
+        };
+        w21.track_thrown_rocks_for_midair_shatter(&mut vfx, &[rock], false);
+        assert_eq!(w21.boulder_shatters_spawned, 0);
+        // Rock vanishes midair on frame player shoots -> spawns midair boulder shatter!
+        w21.track_thrown_rocks_for_midair_shatter(&mut vfx, &[], true);
+        assert_eq!(w21.boulder_shatters_spawned, 1);
+    }

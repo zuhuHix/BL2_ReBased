@@ -142,6 +142,18 @@ impl Drawer for PlayDrawer {
         renderer
             .post_process_mut()
             .set_world_dof_and_bloom_from_settings(&pp);
+        // Wave 23B (#1446): forward active InkDistanceProfile fade bounds onto PostProcessPass
+        // when explicitly configured (preserving cooked defaults on untouched drawers).
+        let pending_ink_profile = super::wave21_25_drawer_glue::with_wave21_25_drawer_ref(
+            &self.report,
+            |w| w.filter(|st| st.ink_profile_dirty).map(|st| st.ink_distance_profile),
+        );
+        if let Some(ink_prof) = pending_ink_profile {
+            super::draw_world::sync_ink_distance_profile_to_renderer(&mut renderer, ink_prof);
+            super::wave21_25_drawer_glue::with_wave21_25_drawer_mut(&self.report, |w| {
+                w.ink_profile_dirty = false;
+            });
+        }
         // Wave 9C (#1338): forward cooked `SceneLights::light_shafts` into `PostProcessPass`
         // (clearing cleanly to disabled defaults on maps without light shafts).
         let initial_light_shafts = self.active_scene_light_shafts().unwrap_or_default();
@@ -1233,6 +1245,7 @@ impl Drawer for PlayDrawer {
                     let _ = audio.trigger_weapon_dry_fire(family);
                 } else if PlayAudioCue::WAVE14_SYNTH_CUES.contains(&cue)
                     || PlayAudioCue::WAVE20_SYNTH_CUES.contains(&cue)
+                    || PlayAudioCue::WAVE24_SYNTH_CUES.contains(&cue)
                 {
                     let _ = audio.trigger_with_synth_fallback(cue);
                 } else {
@@ -1528,6 +1541,42 @@ impl Drawer for PlayDrawer {
         {
             let vfx_elem = snapshot.vfx_element_hint.unwrap_or(VfxElement::Kinetic);
             for ev in &snapshot.shot_vfx {
+                if ev.primary_pellet {
+                    let shot_dir = [
+                        ev.end_point[0] - muzzle[0],
+                        ev.end_point[1] - muzzle[1],
+                        ev.end_point[2] - muzzle[2],
+                    ];
+                    let _ = super::wave21_25_drawer_glue::with_wave21_25_drawer_mut(
+                        &self.report,
+                        |w21| {
+                            w21.dispatch_elemental_muzzle_flash(
+                                &mut self.vfx_state,
+                                muzzle,
+                                shot_dir,
+                                vfx_elem,
+                            )
+                        },
+                    );
+                }
+                if let Some(normal) = ev.hit_normal {
+                    let (surface, _) = classify_impact_surface_and_decal(
+                        None,
+                        snapshot.footstep_surface,
+                        &self.map_name,
+                    );
+                    let _ = super::wave21_25_drawer_glue::with_wave21_25_drawer_mut(
+                        &self.report,
+                        |w21| {
+                            w21.dispatch_surface_bullet_impact(
+                                &mut self.vfx_state,
+                                ev.end_point,
+                                normal,
+                                surface,
+                            )
+                        },
+                    );
+                }
                 if !self.vfx_state.spawn_elemental_shot_fx(
                     muzzle,
                     ev.end_point,
@@ -2130,6 +2179,83 @@ impl Drawer for PlayDrawer {
         self.podium_maya
             .set_active_vault_hunter(snapshot.active_podium_class);
         self.pending_story_actors = snapshot.story_actors.clone();
+        // Wave 21C–25C Mega Live Drawer Glue: drive locomotion/recoil/viewmodel tactile inertia,
+        // directional death-launch impulses, living atmosphere (Sanctuary signs, Southern Shelf
+        // coastal plumes, arctic wind-drift snow), 10 named story NPC idle schedules, Wave 24
+        // boss mortar telegraph rings & midair boulder shatters, spatial distance air-absorption
+        // LPF, and live Outrunner/BanditTechnical engine audio params (`UNVERIFIED`).
+        {
+            let active_family = snapshot
+                .loadout_hud
+                .as_ref()
+                .map(|h| h.weapon_family)
+                .or_else(|| self.weapons.as_ref().map(LoadoutVisuals::active_family))
+                .unwrap_or(WeaponFamily::Pistol);
+            let melee_active = snapshot.combat_viewmodel_pose.melee_t.is_finite()
+                && snapshot.combat_viewmodel_pose.melee_t > 0.05;
+            let player_eye_uu = self
+                .view
+                .map(|v| v.eye)
+                .filter(|eye| eye.iter().all(|c| c.is_finite()));
+            let player_fired_or_hit = snapshot.shot.is_some_and(|s| s.this_frame)
+                || !snapshot.shot_vfx.is_empty()
+                || snapshot.hitmarker.is_some();
+            super::wave21_25_drawer_glue::with_wave21_25_drawer_mut(&self.report, |w21| {
+                w21.step_anim_and_viewmodel(snapshot, self.view, active_family, clamped_vfx_dt);
+                w21.step_death_impulses(
+                    &self.pending_story_actors,
+                    self.view,
+                    active_family,
+                    snapshot.vfx_element_hint,
+                    melee_active,
+                    clamped_vfx_dt,
+                );
+                w21.step_atmosphere(
+                    &self.map_name,
+                    self.ambient_vfx.as_ref(),
+                    snapshot.weather_exposure,
+                    clamped_vfx_dt,
+                );
+                w21.step_npc_idle_liveliness(
+                    &mut self.pending_story_actors,
+                    player_eye_uu,
+                    clamped_vfx_dt,
+                );
+                w21.step_boss_mortar_telegraphs(
+                    &mut self.vfx_state,
+                    &self.pending_cannon_shells,
+                    player_eye_uu.map(|e| e[2]),
+                    clamped_vfx_dt,
+                );
+                w21.track_thrown_rocks_for_midair_shatter(
+                    &mut self.vfx_state,
+                    &self.pending_thrown_rocks,
+                    player_fired_or_hit,
+                );
+                if let Some(eye) = player_eye_uu {
+                    for sfx in &snapshot.story_world_sfx_events {
+                        if sfx.position_uu.iter().all(|c| c.is_finite()) {
+                            let _ = w21.evaluate_distance_air_absorption_lpf_hz(eye, sfx.position_uu);
+                        }
+                    }
+                    for &(center, _, _) in &snapshot.elemental_bursts {
+                        if center.iter().all(|c| c.is_finite()) {
+                            let _ = w21.evaluate_distance_air_absorption_lpf_hz(eye, center);
+                        }
+                    }
+                    for ev in &snapshot.shot_vfx {
+                        if ev.end_point.iter().all(|c| c.is_finite()) {
+                            let _ = w21.evaluate_distance_air_absorption_lpf_hz(eye, ev.end_point);
+                        }
+                    }
+                }
+                let _ = w21.update_vehicle_engine_audio(
+                    snapshot.driving_vehicle_hud.as_ref(),
+                    self.view,
+                    clamped_vfx_dt,
+                );
+            });
+        }
         self.story_actors.set_claptrap_blinded(snapshot.claptrap_blinded);
         // Apply per-actor `StoryActorPoseOverride`s (`anim_time_override`, `pitch_deg`, `roll_deg`,
         // `combat_role`, `held_prop`) every frame and clear stale overrides for departed actors so
@@ -2522,7 +2648,18 @@ impl Drawer for PlayDrawer {
         }
         self.poll_and_sync_loadout_visuals(device, queue, scene_fmt);
         let lighting = apply_biome_atmosphere_to_lighting(self.lighting, self.biome_atmosphere);
-        let feel_offset = interp_feel_offset;
+        let feel_offset = super::wave21_25_drawer_glue::with_wave21_25_drawer_ref(
+            &self.report,
+            |w| {
+                w.map_or(interp_feel_offset, |st| {
+                    super::wave21_25_drawer_glue::compose_viewmodel_feel_with_tactile(
+                        interp_feel_offset,
+                        st.last_tactile_offset,
+                        st.last_recoil_sample,
+                    )
+                })
+            },
+        );
         let mut combat_viewmodel_pose = self.combat_viewmodel_pose;
         combat_viewmodel_pose.ads_blend = interp_ads_blend;
         let has_3d_viewmodel =
@@ -2614,6 +2751,15 @@ impl Drawer for PlayDrawer {
         let mut newly_ingested_extras_soundscape = None;
         let mut newly_ingested_look_at_controls = Vec::new();
         let renderer = self.renderer.as_mut().ok_or("the scene is not attached")?;
+        if let Some(ink_prof) = super::wave21_25_drawer_glue::with_wave21_25_drawer_ref(
+            &self.report,
+            |w| w.filter(|st| st.ink_profile_dirty).map(|st| st.ink_distance_profile),
+        ) {
+            super::draw_world::sync_ink_distance_profile_to_renderer(renderer, ink_prof);
+            super::wave21_25_drawer_glue::with_wave21_25_drawer_mut(&self.report, |w| {
+                w.ink_profile_dirty = false;
+            });
+        }
         renderer
             .post_process_mut()
             .set_down_post_process(self.down_post_process);
@@ -2722,6 +2868,11 @@ impl Drawer for PlayDrawer {
             render_alpha,
             &mut self.interp_story_actors_scratch,
         );
+        super::wave21_25_drawer_glue::with_wave21_25_drawer_ref(&self.report, |w| {
+            if let Some(st) = w {
+                st.apply_death_impulses_to_draw_instances(&mut self.interp_story_actors_scratch);
+            }
+        });
         draw_world(
             device,
             queue,

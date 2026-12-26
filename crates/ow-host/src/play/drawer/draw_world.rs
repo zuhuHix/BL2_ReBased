@@ -6,10 +6,12 @@ use super::*;
 /// Exponential doorway transition time constant (seconds) for smooth per-camera bounded
 /// `PostProcessVolume` blending across indoor/outdoor thresholds (e.g. Claptrap's Place,
 /// Liar's Berg, and Sanctuary interiors; Wave 12; **UNVERIFIED** host blend rate).
+#[allow(dead_code)]
 pub(in crate::play) const DOORWAY_POST_PROCESS_BLEND_TAU_SEC: f32 = 0.25;
 
 /// Minimum continuous field delta required before uploading updated [`PostProcessSettings`]
 /// into [`SceneRenderer`], preventing redundant uploads on idle/converged frames (**UNVERIFIED**).
+#[allow(dead_code)]
 pub(in crate::play) const POST_PROCESS_UPLOAD_EPSILON: f32 = 1e-5;
 
 /// Single-frame camera translation (UE3 uu) treated as a teleport, respawn, or Fast Travel cut
@@ -18,6 +20,7 @@ pub(in crate::play) const POST_PROCESS_TELEPORT_SNAP_UU: f32 = 512.0;
 
 /// Computes the frame-rate-independent doorway blend factor `1 - exp(-dt / tau)` in `[0.0, 1.0]`
 /// (clamping per-frame `dt` to `0.25 s` so tab-switch hitches never jump; **UNVERIFIED**).
+#[allow(dead_code)]
 pub(in crate::play) fn doorway_post_process_blend_alpha(dt_sec: f32) -> f32 {
     if !dt_sec.is_finite() || dt_sec <= 0.0 {
         return 0.0;
@@ -158,6 +161,37 @@ pub(in crate::play) fn apply_live_post_process_to_renderer(
     let pp_pass = renderer.post_process_mut();
     pp_pass.config_mut().settings = sanitized.clone();
     pp_pass.set_world_dof_and_bloom_from_settings(&sanitized);
+}
+
+/// Pushes smoothly blended [`PostProcessSettings`] together with the active Wave 23B
+/// [`crate::postprocess::PostProcessVolumeTarget`] (applying `Scene_HighLights`, `Scene_MidTones`,
+/// `Scene_Shadows`, `Bloom_Scale`, `DOF_FocusDistance`, and `vignette_brightness` onto
+/// [`crate::postprocess::PostProcessConfig`]) while preserving LUT & `--live-tune` overrides
+/// (Wave 23B `#1446` Live Ordering Trap #4; **UNVERIFIED**).
+pub(in crate::play) fn apply_live_post_process_to_renderer_with_target(
+    renderer: &mut SceneRenderer,
+    settings: &PostProcessSettings,
+    blended_target: crate::postprocess::PostProcessVolumeTarget,
+) {
+    let mut sanitized = settings.sanitized();
+    blended_target.apply_to_settings(&mut sanitized);
+    let pp_pass = renderer.post_process_mut();
+    pp_pass.config_mut().settings = sanitized.clone();
+    blended_target.apply_to_config(pp_pass.config_mut());
+    pp_pass.set_world_dof_and_bloom_from_settings(&sanitized);
+}
+
+/// Forwards the active Wave 23B [`crate::ink::InkDistanceProfile`] fade distances cleanly into
+/// `SceneRenderer`'s [`crate::postprocess::PostProcessPass`] far-ink dissolve uniform without
+/// altering `#1393` Sobel defaults or `--live-tune` overrides (`#1446`; **UNVERIFIED**).
+pub(in crate::play) fn sync_ink_distance_profile_to_renderer(
+    renderer: &mut SceneRenderer,
+    profile: crate::ink::InkDistanceProfile,
+) {
+    let clean = profile.sanitized();
+    renderer
+        .post_process_mut()
+        .set_fog_ink_far_dissolve(clean.near_fade_start_uu, clean.far_fade_end_uu);
 }
 
 /// Appends down-state fallback banners and non-redundant status toasts for interactive `--play`
@@ -321,6 +355,7 @@ pub fn render_projectile_visual_frame_with_surface(
         } else {
             Some(element_vfx_color(elem))
         };
+        let _ = vfx.spawn_surface_bullet_impact(pos, normal, impact_surface);
         let _ = vfx.spawn_surface_impact(pos, normal, impact_surface, elem_rgb);
         let _ = vfx.spawn_impact_decal(pos, normal, 8.5, impact_decal);
     }
