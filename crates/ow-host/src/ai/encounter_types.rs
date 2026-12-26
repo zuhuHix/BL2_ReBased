@@ -64,6 +64,9 @@ pub enum FirstHourEnemySubtype {
     /// Three Horns Divide (`Ice_P`) Bandit Technical vehicle-raider (`PopPoint_130` style orbiting/strafing
     /// MG bursts + telegraphed rocket volley with vulnerable cooldown window; `UNVERIFIED`).
     BanditTechnical,
+    /// Three Horns (`Ice_P` / `Frost_P`) Nomad shield-bearer boss Bad Maw: heavy shotgun push, high poise,
+    /// boss stagger immunity & `< 50%` HP enraged phase (`UNVERIFIED`).
+    BadMaw,
 }
 
 /// Three Horns Divide (`Ice_P`) Bandit Technical vehicle-raider combat phase (`UNVERIFIED` host stand-in).
@@ -136,6 +139,9 @@ pub struct FlyntBossState {
     pub aura_tick_accum_sec: f32,
     pub engaged_sec: f32,
     pub charge_shockwave_cooldown_sec: f32,
+    /// Monotonic count of readable phase transitions (`PerchJump`, `FlameCloakActive`,
+    /// `FlameCloakCooldownVulnerable`; `UNVERIFIED`).
+    pub phase_transition_count: u32,
 }
 
 impl Default for FlyntBossState {
@@ -148,6 +154,7 @@ impl Default for FlyntBossState {
             aura_tick_accum_sec: 0.0,
             engaged_sec: 0.0,
             charge_shockwave_cooldown_sec: 0.0,
+            phase_transition_count: 0,
         }
     }
 }
@@ -159,6 +166,8 @@ pub enum BossTelegraphKind {
     BigBerthaCannon,
     BewmGrenade,
     FlyntFlameCloak,
+    /// Captain Flynt Flame Cloak vented and entered its post-cloak vulnerable cooldown window (`UNVERIFIED`).
+    FlyntCloakCooldown,
     FlyntPerchJump,
     BullymongLeap,
     BullymongBoulder,
@@ -400,6 +409,9 @@ pub fn infer_first_hour_subtype(
     if archetype == WorldEnemyKind::BossKnuckleDragger {
         return FirstHourEnemySubtype::KnuckleDragger;
     }
+    if has_token("bad_maw") || has_token("badmaw") {
+        return FirstHourEnemySubtype::BadMaw;
+    }
     if has_token("technical") || has_token("bandit_vehicle") || has_token("poppoint_130") {
         return FirstHourEnemySubtype::BanditTechnical;
     }
@@ -529,6 +541,11 @@ pub enum EnemyCombatAction {
     CoverPeek {
         peeking: bool,
         timer_sec: f32,
+    },
+    /// Ranged enemy ducked into cover to reload an empty magazine before peeking on a new flank (`UNVERIFIED`).
+    ReloadingInCover {
+        remaining_sec: f32,
+        total_sec: f32,
     },
     /// Boom Big Bertha visible artillery telegraph windup before launching an arcing explosive shell (`UNVERIFIED`).
     CannonTelegraph {
@@ -692,6 +709,16 @@ pub struct WorldEnemyInstance {
     pub patrol_wait_sec: f32,
     /// Post-leash re-aggro grace timer (seconds) preventing immediate thrashing after returning home (`UNVERIFIED`).
     pub leash_reaggro_grace_sec: f32,
+    /// Magazine capacity for ranged enemies (`0` for pure melee / turret / vehicle phases; `UNVERIFIED`).
+    pub mag_capacity: u32,
+    /// Rounds remaining in the current magazine before triggering a cover-reload pause (`UNVERIFIED`).
+    pub mag_rounds_remaining: u32,
+    /// Remaining cover-reload duration in seconds (`> 0.0` holds fire while reloading; `UNVERIFIED`).
+    pub reload_remaining_sec: f32,
+    /// Monotonic count of flanking strafe direction switches executed during combat (`UNVERIFIED`).
+    pub flank_switch_count: u32,
+    /// Ensures a killed enemy emits at most one `DeathCry` vocal bark on the fatal transition (`UNVERIFIED`).
+    pub death_bark_emitted: bool,
 }
 
 /// Specification for spawning a scripted story enemy or boss directly into [`WorldEncounterDirector`]
@@ -747,12 +774,57 @@ impl WorldEnemyInstance {
         self.is_alive() && matches!(self.combat_action, EnemyCombatAction::ThrowRock { .. })
     }
 
-    /// True while a ranged bandit (e.g. Marauder) is actively crouched / taking cover between peek bursts (`UNVERIFIED`).
+    /// True while a ranged bandit (e.g. Marauder) is actively crouched / taking cover or reloading in cover
+    /// between peek bursts (`UNVERIFIED`).
     pub fn is_crouched_in_cover(&self) -> bool {
         self.is_alive()
             && self.state == WorldEnemyAiState::StrafeCover
-            && !self.cover_peeking
-            && matches!(self.subtype, FirstHourEnemySubtype::BanditMarauder | FirstHourEnemySubtype::Standard)
+            && (!self.cover_peeking || self.is_reloading())
+            && matches!(
+                self.subtype,
+                FirstHourEnemySubtype::BanditMarauder
+                    | FirstHourEnemySubtype::BanditBruiser
+                    | FirstHourEnemySubtype::BadMaw
+                    | FirstHourEnemySubtype::Standard
+            )
+    }
+
+    /// True while this ranged enemy is actively pausing in cover to reload its magazine (`UNVERIFIED`).
+    pub fn is_reloading(&self) -> bool {
+        self.is_alive()
+            && (self.reload_remaining_sec > 0.0
+                || matches!(self.combat_action, EnemyCombatAction::ReloadingInCover { .. }))
+    }
+
+    /// True while this enemy is currently immune to stagger/flinch (either on post-stagger cooldown immunity
+    /// or while Captain Flynt's Flame Cloak is active; `UNVERIFIED`).
+    pub fn is_stagger_immune(&self) -> bool {
+        self.stagger_immunity_sec > 0.0 || self.is_flynt_flame_cloak_active()
+    }
+
+    /// True while this enemy is executing an interruptible telegraphed attack windup (`MeleeWindup`,
+    /// `LeapWindup`, unreleased `ThrowRock`, `CannonTelegraph`, `GrenadeWindup`, `TechnicalVolleyTelegraph`).
+    pub fn is_winding_up_attack(&self) -> bool {
+        self.is_alive()
+            && matches!(
+                self.combat_action,
+                EnemyCombatAction::MeleeWindup { .. }
+                    | EnemyCombatAction::LeapWindup { .. }
+                    | EnemyCombatAction::ThrowRock { released: false, .. }
+                    | EnemyCombatAction::CannonTelegraph { .. }
+                    | EnemyCombatAction::GrenadeWindup { .. }
+                    | EnemyCombatAction::TechnicalVolleyTelegraph { .. }
+            )
+    }
+
+    /// Differentiated archetype stagger/crit-flinch profile (`UNVERIFIED` host stand-in).
+    pub fn stagger_profile(&self) -> ArchetypeStaggerProfile {
+        archetype_stagger_profile(self.archetype, self.subtype, self.is_boss)
+    }
+
+    /// Per-archetype clean-room vocal bark voice profile (`UNVERIFIED`).
+    pub fn voice_profile(&self) -> EnemyBarkVoiceProfile {
+        EnemyBarkVoiceProfile::for_enemy(self)
     }
 
     /// True while Captain Flynt's Incendiary Flame Cloak is active (temporary 100% fire damage immunity; `UNVERIFIED`).
@@ -792,18 +864,8 @@ impl WorldEnemyInstance {
 
     /// Subtype-aware `(stagger_damage_threshold_frac, stagger_duration_sec, stagger_immunity_sec)` (`UNVERIFIED`).
     pub fn effective_stagger_params(&self) -> (f32, f32, f32) {
-        let profile = self.archetype.combat_profile();
-        match self.subtype {
-            FirstHourEnemySubtype::BanditBruiser => (0.45, 0.45, 5.0),
-            FirstHourEnemySubtype::BanditMidget => (0.14, 0.50, 1.8),
-            FirstHourEnemySubtype::BoomTurret => (0.40, 0.50, 5.0),
-            FirstHourEnemySubtype::BanditTechnical => (0.65, 0.40, 6.0),
-            _ => (
-                profile.stagger_damage_threshold_frac,
-                profile.stagger_duration_sec,
-                profile.stagger_immunity_sec,
-            ),
-        }
+        let p = self.stagger_profile();
+        (p.body_threshold_frac, p.body_stagger_sec, p.immunity_cooldown_sec)
     }
 
     /// True for non-flying ground enemy classes that must remain collision-swept onto walkable floors every tick.
@@ -820,6 +882,7 @@ impl WorldEnemyInstance {
         match self.subtype {
             FirstHourEnemySubtype::BanditMidget => (22.0, 44.0),
             FirstHourEnemySubtype::BanditBruiser => (44.0, 92.0),
+            FirstHourEnemySubtype::BadMaw => (46.0, 94.0),
             FirstHourEnemySubtype::BanditTechnical => (110.0, 72.0),
             _ => self.archetype.collision_cylinder_uu(),
         }
@@ -949,6 +1012,7 @@ impl WorldEnemyInstance {
                     (EnemyAnimClipKind::Idle, alive_t)
                 }
             }
+            EnemyCombatAction::ReloadingInCover { .. } => (EnemyAnimClipKind::Idle, alive_t),
             EnemyCombatAction::CannonTelegraph { remaining_sec, total_sec, .. } => {
                 (EnemyAnimClipKind::MeleeWindup, (total_sec - remaining_sec).max(0.0))
             }
@@ -1096,6 +1160,7 @@ impl WorldEnemyInstance {
             .map(|s| s.clamp(10.0, MAX_BLUEPRINT_MOVE_SPEED_UU))
             .unwrap_or_else(|| match self.subtype {
                 FirstHourEnemySubtype::BanditBruiser => 260.0,
+                FirstHourEnemySubtype::BadMaw => 270.0,
                 FirstHourEnemySubtype::BanditMidget => 540.0,
                 FirstHourEnemySubtype::BewmGrenadier => 420.0,
                 FirstHourEnemySubtype::BoomOnFoot => 360.0,
@@ -1183,6 +1248,9 @@ pub struct WorldEncounterStepReport {
     pub boss_telegraphs: Vec<BossTelegraphEvent>,
     /// Multi-wave reinforcement events triggered during this step (Liar's Berg, Flynt's Ship, etc.; `UNVERIFIED`).
     pub wave_pacing_events: Vec<WavePacingEvent>,
+    /// Throttled, cooldown-gated, per-archetype combat vocal bark intents emitted during this step
+    /// (strictly bounded to [`MAX_PENDING_BARKS`]; `UNVERIFIED` host stand-in).
+    pub combat_barks: Vec<EnemyCombatBarkEvent>,
     pub xp_awarded: u32,
 }
 

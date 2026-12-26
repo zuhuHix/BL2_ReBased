@@ -21,6 +21,7 @@ pub struct WorldEncounterDirector {
     total_xp_awarded: u64,
     pending_sfx_events: Vec<crate::early_campaign::StoryWorldSfxEvent>,
     multi_wave_encounters: Vec<MultiWaveRuntimeState>,
+    bark_coordinator: CombatBarkCoordinator,
 }
 
 impl WorldEncounterDirector {
@@ -94,6 +95,7 @@ impl WorldEncounterDirector {
             total_xp_awarded: 0,
             pending_sfx_events: Vec::new(),
             multi_wave_encounters: Vec::new(),
+            bark_coordinator: CombatBarkCoordinator::new(),
         }
     }
 
@@ -101,6 +103,44 @@ impl WorldEncounterDirector {
     /// (e.g. Knuckle Dragger `< 50%` enrage roar or creature death vocal during `apply_damage`).
     pub fn drain_pending_sfx_events(&mut self) -> Vec<crate::early_campaign::StoryWorldSfxEvent> {
         std::mem::take(&mut self.pending_sfx_events)
+    }
+
+    /// Inspects queued enemy combat vocal bark intents not yet drained by `step_with_collision` or
+    /// [`Self::drain_pending_combat_barks`] (strictly capped at [`MAX_PENDING_BARKS`]; `UNVERIFIED`).
+    pub fn pending_combat_barks(&self) -> &[EnemyCombatBarkEvent] {
+        self.bark_coordinator.pending()
+    }
+
+    /// Drains all queued enemy combat vocal bark intents (`<= MAX_PENDING_BARKS`; `UNVERIFIED`).
+    pub fn drain_pending_combat_barks(&mut self) -> Vec<EnemyCombatBarkEvent> {
+        self.bark_coordinator.drain_pending()
+    }
+
+    /// Read-only access to the director's squad/per-enemy [`CombatBarkCoordinator`] (`UNVERIFIED`).
+    pub fn bark_coordinator(&self) -> &CombatBarkCoordinator {
+        &self.bark_coordinator
+    }
+
+    /// Configures squad-wide and per-enemy combat vocal bark cooldowns in seconds (builder style;
+    /// ignores NaN/Inf/negative inputs cleanly; `UNVERIFIED`).
+    pub fn with_bark_cooldowns(mut self, global_sec: f32, per_enemy_sec: f32) -> Self {
+        let _ = self.bark_coordinator.set_cooldowns(global_sec, per_enemy_sec);
+        self
+    }
+
+    /// Updates squad-wide and per-enemy combat vocal bark cooldowns in seconds (rejects NaN/Inf/negative;
+    /// `UNVERIFIED`).
+    pub fn set_bark_cooldowns(&mut self, global_sec: f32, per_enemy_sec: f32) -> bool {
+        self.bark_coordinator.set_cooldowns(global_sec, per_enemy_sec)
+    }
+
+    /// Attempts to emit a throttled combat vocal bark intent for `entity_id`, enforcing dead-enemy
+    /// rejection, global & per-enemy cooldowns, and [`MAX_PENDING_BARKS`] (`UNVERIFIED`).
+    pub fn emit_combat_bark_for_enemy(&mut self, entity_id: u64, kind: EnemyCombatBarkKind) -> bool {
+        let Some(enemy) = self.enemies.get(&entity_id) else {
+            return false;
+        };
+        self.bark_coordinator.try_emit(enemy, kind, false)
     }
 
     /// Sets the encounter enemy level (clamped to `>= 1`; HOST STAND-IN scaling, UNVERIFIED in game).
@@ -272,6 +312,7 @@ impl WorldEncounterDirector {
             &spawn_id,
             dn_hint,
         );
+        let is_boss = is_boss || subtype == FirstHourEnemySubtype::BadMaw;
         let boom_turret_mounted = subtype == FirstHourEnemySubtype::BoomTurret;
         let flynt_state = (subtype == FirstHourEnemySubtype::CaptainFlynt).then(FlyntBossState::default);
         let technical_state = (subtype == FirstHourEnemySubtype::BanditTechnical).then(|| BanditTechnicalState {
@@ -280,6 +321,8 @@ impl WorldEncounterDirector {
         });
         let eff_max_hp = if subtype == FirstHourEnemySubtype::BanditBruiser && spec.max_hp_override.is_none() {
             max_hp * 1.85
+        } else if subtype == FirstHourEnemySubtype::BadMaw && spec.max_hp_override.is_none() {
+            max_hp * 2.20
         } else if subtype == FirstHourEnemySubtype::BanditMidget && spec.max_hp_override.is_none() {
             max_hp * 0.75
         } else if subtype == FirstHourEnemySubtype::BanditTechnical && spec.max_hp_override.is_none() {
@@ -287,6 +330,7 @@ impl WorldEncounterDirector {
         } else {
             max_hp
         };
+        let mag_capacity = default_mag_capacity_for_enemy(spec.archetype, subtype);
 
         let inst = WorldEnemyInstance {
             entity_id,
@@ -354,6 +398,11 @@ impl WorldEncounterDirector {
             patrol_waypoint_index: 0,
             patrol_wait_sec: 0.0,
             leash_reaggro_grace_sec: 0.0,
+            mag_capacity,
+            mag_rounds_remaining: mag_capacity,
+            reload_remaining_sec: 0.0,
+            flank_switch_count: 0,
+            death_bark_emitted: false,
         };
         self.enemies.insert(entity_id, inst);
         Some(entity_id)
@@ -612,6 +661,8 @@ impl WorldEncounterDirector {
             });
             let eff_max_hp = if subtype == FirstHourEnemySubtype::BanditBruiser {
                 max_hp * 1.85
+            } else if subtype == FirstHourEnemySubtype::BadMaw {
+                max_hp * 2.20
             } else if subtype == FirstHourEnemySubtype::BanditMidget {
                 max_hp * 0.75
             } else if subtype == FirstHourEnemySubtype::BanditTechnical {
@@ -619,13 +670,17 @@ impl WorldEncounterDirector {
             } else {
                 max_hp
             };
+            let mag_capacity = default_mag_capacity_for_enemy(sp.archetype, subtype);
 
             let inst = WorldEnemyInstance {
                 entity_id,
                 spawn_id: sp.id.clone(),
                 level_name: sp.level_name.clone(),
                 archetype: sp.archetype,
-                is_boss: sp.is_boss || sp.archetype.is_boss() || sp.blueprint.as_ref().is_some_and(|b| b.is_champion),
+                is_boss: sp.is_boss
+                    || sp.archetype.is_boss()
+                    || subtype == FirstHourEnemySubtype::BadMaw
+                    || sp.blueprint.as_ref().is_some_and(|b| b.is_champion),
                 enemy_level: level,
                 home_location: loc,
                 location: loc,
@@ -686,6 +741,11 @@ impl WorldEncounterDirector {
                 patrol_waypoint_index: 0,
                 patrol_wait_sec: 0.0,
                 leash_reaggro_grace_sec: 0.0,
+                mag_capacity,
+                mag_rounds_remaining: mag_capacity,
+                reload_remaining_sec: 0.0,
+                flank_switch_count: 0,
+                death_bark_emitted: false,
             };
             self.enemies.insert(entity_id, inst);
             spawned.push(entity_id);
@@ -737,6 +797,12 @@ impl WorldEncounterDirector {
         };
         enemy.subtype = subtype;
         enemy.boom_turret_mounted = subtype == FirstHourEnemySubtype::BoomTurret;
+        if subtype == FirstHourEnemySubtype::BadMaw {
+            enemy.is_boss = true;
+        }
+        enemy.mag_capacity = default_mag_capacity_for_enemy(enemy.archetype, subtype);
+        enemy.mag_rounds_remaining = enemy.mag_capacity;
+        enemy.reload_remaining_sec = 0.0;
         if subtype == FirstHourEnemySubtype::CaptainFlynt && enemy.flynt_state.is_none() {
             enemy.flynt_state = Some(FlyntBossState::default());
         }
@@ -911,9 +977,16 @@ impl WorldEncounterDirector {
         enemy.boom_turret_mounted = false;
         enemy.subtype = FirstHourEnemySubtype::BoomOnFoot;
         enemy.boom_dismount_reason = Some(reason);
+        enemy.mag_capacity = default_mag_capacity_for_enemy(enemy.archetype, enemy.subtype);
+        enemy.mag_rounds_remaining = enemy.mag_capacity;
+        enemy.reload_remaining_sec = 0.0;
+        enemy.attack_cooldown_sec = enemy.attack_cooldown_sec.min(0.45);
         if matches!(enemy.combat_action, EnemyCombatAction::CannonTelegraph { .. }) {
             enemy.combat_action = EnemyCombatAction::Approaching;
         }
+        let _ = self
+            .bark_coordinator
+            .try_emit(enemy, EnemyCombatBarkKind::BossPhaseShift, false);
         true
     }
 
@@ -934,8 +1007,12 @@ impl WorldEncounterDirector {
         state.cloak_remaining_sec = FLYNT_FLAME_CLOAK_DURATION_SEC;
         state.cloak_cooldown_sec = 0.0;
         state.aura_tick_accum_sec = 0.0;
+        state.phase_transition_count = state.phase_transition_count.saturating_add(1);
         enemy.active_dots.retain(|d| d.kind != ElementalDotKind::Fire);
         enemy.provoked = true;
+        let _ = self
+            .bark_coordinator
+            .try_emit(enemy, EnemyCombatBarkKind::BossPhaseShift, false);
         true
     }
 
@@ -948,12 +1025,13 @@ impl WorldEncounterDirector {
         raw_damage: f32,
         element: Option<ElementalDotKind>,
     ) -> Option<WorldEnemyDamageOutcome> {
-        self.apply_damage_detailed(entity_id, raw_damage, element, false)
+        self.apply_damage_with_impact(entity_id, raw_damage, element, EnemyHitImpactKind::BodyHit)
     }
 
     /// Applies direct or elemental damage with explicit critical-hit flag (`is_crit`).
     /// On `BanditPsycho`, critical hits trigger immediate stagger (unless stagger-immune);
-    /// on `BanditBruiser`, high stagger resistance requires heavy burst damage (`>= 45%` max HP);
+    /// on Bullymongs, face crits recoil and interrupt windups;
+    /// on `BanditBruiser` & bosses, high poise + stagger cooldown immunity prevent stunlock;
     /// on `BossCaptainFlynt`, active Flame Cloak grants temporary 100% Fire immunity (`UNVERIFIED`).
     pub fn apply_damage_detailed(
         &mut self,
@@ -962,11 +1040,30 @@ impl WorldEncounterDirector {
         element: Option<ElementalDotKind>,
         is_crit: bool,
     ) -> Option<WorldEnemyDamageOutcome> {
+        let impact = if is_crit {
+            EnemyHitImpactKind::CriticalHit
+        } else {
+            EnemyHitImpactKind::BodyHit
+        };
+        self.apply_damage_with_impact(entity_id, raw_damage, element, impact)
+    }
+
+    /// Applies direct or elemental damage with an explicit [`EnemyHitImpactKind`] (`BodyHit`,
+    /// `CriticalHit`, `ShotgunBlast`, `ExplosiveHeavy`, `MeleeImpact`), differentiating archetype
+    /// hit-stagger / crit-flinch resistance, boss stagger-cooldown immunity, and combat vocal barks
+    /// (`UNVERIFIED` host stand-in).
+    pub fn apply_damage_with_impact(
+        &mut self,
+        entity_id: u64,
+        raw_damage: f32,
+        element: Option<ElementalDotKind>,
+        impact: EnemyHitImpactKind,
+    ) -> Option<WorldEnemyDamageOutcome> {
         if !raw_damage.is_finite() || raw_damage <= 0.0 {
             return None;
         }
         let is_slagged = self.enemies.get(&entity_id)?.is_slagged();
-        self.apply_damage_with_slag_and_crit(entity_id, raw_damage, element, is_slagged, is_crit)
+        self.apply_damage_with_slag_and_impact(entity_id, raw_damage, element, is_slagged, impact)
     }
 
     fn apply_damage_with_slag(
@@ -976,16 +1073,22 @@ impl WorldEncounterDirector {
         element: Option<ElementalDotKind>,
         is_slagged: bool,
     ) -> Option<WorldEnemyDamageOutcome> {
-        self.apply_damage_with_slag_and_crit(entity_id, raw_damage, element, is_slagged, false)
+        self.apply_damage_with_slag_and_impact(
+            entity_id,
+            raw_damage,
+            element,
+            is_slagged,
+            EnemyHitImpactKind::BodyHit,
+        )
     }
 
-    fn apply_damage_with_slag_and_crit(
+    fn apply_damage_with_slag_and_impact(
         &mut self,
         entity_id: u64,
         raw_damage: f32,
         element: Option<ElementalDotKind>,
         is_slagged: bool,
-        is_crit: bool,
+        impact: EnemyHitImpactKind,
     ) -> Option<WorldEnemyDamageOutcome> {
         if !raw_damage.is_finite() || raw_damage <= 0.0 {
             return None;
@@ -1090,8 +1193,16 @@ impl WorldEncounterDirector {
             enemy.cryo_slow_factor = 0.0;
             enemy.burst_shots_remaining = 0;
             enemy.burst_shot_timer_sec = 0.0;
+            enemy.reload_remaining_sec = 0.0;
             enemy.attack_cooldown_sec = 0.0;
             enemy.death_elapsed_sec = 0.0;
+            if !enemy.death_bark_emitted {
+                enemy.death_bark_emitted = true;
+                let _ = self
+                    .bark_coordinator
+                    .try_emit(enemy, EnemyCombatBarkKind::DeathCry, true);
+            }
+            self.bark_coordinator.clear_enemy(entity_id);
             if enemy.is_bullymong_family() {
                 let pos = [enemy.location[0] as f32, enemy.location[1] as f32, enemy.location[2] as f32];
                 self.pending_sfx_events.push(crate::early_campaign::StoryWorldSfxEvent {
@@ -1149,8 +1260,8 @@ impl WorldEncounterDirector {
             if enemy.fired_behavior_events.len() < 64 {
                 enemy.fired_behavior_events.extend(dmg_hooks);
             }
-            // Knuckle Dragger `< 50%` HP enrage: speed boost, faster attack cadence, exempt from
-            // `injured_crawl`, and roar SFX (single unified path).
+            // Knuckle Dragger `< 50%` HP enrage: speed boost, faster attack/rock/leap cadence, exempt from
+            // `injured_crawl`, roar SFX, and `BossPhaseShift` bark (single unified path).
             if (enemy.archetype == WorldEnemyKind::BossKnuckleDragger
                 || enemy.boss_id.as_deref() == Some("knuckle_dragger"))
                 && !enemy.enraged
@@ -1158,6 +1269,8 @@ impl WorldEncounterDirector {
             {
                 enemy.enraged = true;
                 enemy.injured_crawl = false;
+                enemy.boulder_cooldown_sec = enemy.boulder_cooldown_sec.min(0.60);
+                enemy.leap_cooldown_sec = enemy.leap_cooldown_sec.min(1.20);
                 let pos = [enemy.location[0] as f32, enemy.location[1] as f32, enemy.location[2] as f32];
                 self.pending_sfx_events.push(crate::early_campaign::StoryWorldSfxEvent {
                     event_name: "Ak_Play_Mon_BMong_Vox_Roar",
@@ -1165,6 +1278,16 @@ impl WorldEncounterDirector {
                     gain: 0.96,
                     max_distance_uu: 4_200.0,
                 });
+                let _ = self
+                    .bark_coordinator
+                    .try_emit(enemy, EnemyCombatBarkKind::BossPhaseShift, false);
+            }
+            // Bad Maw `< 50%` HP enraged shotgun push phase (`UNVERIFIED` host boss phase).
+            if enemy.subtype == FirstHourEnemySubtype::BadMaw && !enemy.enraged && hp_frac_after < 0.50 {
+                enemy.enraged = true;
+                let _ = self
+                    .bark_coordinator
+                    .try_emit(enemy, EnemyCombatBarkKind::BossPhaseShift, false);
             }
             // Cooked `BodyClass_PrimalBeast*.InjuredHealthPct = 0.20`: non-boss Bullymongs drop into
             // injured crawl at <= 20% HP; boss enemies (Knuckle Dragger) are strictly exempt.
@@ -1186,31 +1309,39 @@ impl WorldEncounterDirector {
                 enemy.boom_turret_mounted = false;
                 enemy.subtype = FirstHourEnemySubtype::BoomOnFoot;
                 enemy.boom_dismount_reason = Some(BoomDismountReason::TurretHealthThreshold);
+                enemy.mag_capacity = default_mag_capacity_for_enemy(enemy.archetype, enemy.subtype);
+                enemy.mag_rounds_remaining = enemy.mag_capacity;
+                enemy.reload_remaining_sec = 0.0;
+                enemy.attack_cooldown_sec = enemy.attack_cooldown_sec.min(0.45);
                 if matches!(enemy.combat_action, EnemyCombatAction::CannonTelegraph { .. }) {
                     enemy.combat_action = EnemyCombatAction::Approaching;
                 }
+                let _ = self
+                    .bark_coordinator
+                    .try_emit(enemy, EnemyCombatBarkKind::BossPhaseShift, false);
             }
-            // Heavy-hit stagger / flinch interrupt (UNVERIFIED host threshold; Slag lowers threshold by 25%;
-            // Bandit Psychos stagger reliably on critical hits while Bandit Bruisers resist stagger).
-            let (stagger_frac, stagger_dur, stagger_imm) = enemy.effective_stagger_params();
-            let slag_stagger_scale = if is_slagged { 0.75 } else { 1.0 };
-            let threshold = enemy.max_hp * stagger_frac * slag_stagger_scale;
-            let psycho_crit_stagger = is_crit
-                && matches!(enemy.subtype, FirstHourEnemySubtype::BanditPsycho)
-                && total_damage > 0.0;
-            if (psycho_crit_stagger || (total_damage >= threshold && threshold > 0.0))
-                && !enemy.is_phaselocked()
-                && enemy.stagger_immunity_sec <= 0.0
+            // Archetype-differentiated hit-stagger & crit-flinch interrupt (`UNVERIFIED` host tuning;
+            // Psychos power through light body hits & flinch briefly on crits/shotguns; Bullymongs recoil
+            // on face crits; Bosses enforce stagger cooldown immunity + Flame Cloak poise so players cannot
+            // stunlock Knuckle Dragger or Captain Flynt).
+            let stagger_prof = enemy.stagger_profile();
+            if !enemy.is_phaselocked()
+                && !enemy.is_stagger_immune()
                 && !matches!(enemy.combat_action, EnemyCombatAction::Leaping { .. })
+                && let Some(dur) = evaluate_stagger_trigger(
+                    stagger_prof,
+                    enemy.max_hp,
+                    total_damage,
+                    is_slagged,
+                    impact,
+                )
             {
-                let dur = stagger_dur
-                    .clamp(BL2_STAGGER_REST_TIME_MIN_SEC, BL2_STAGGER_REST_TIME_MAX_SEC);
-                enemy.stagger_remaining_sec = dur;
-                enemy.stagger_immunity_sec = stagger_imm;
-                enemy.anim_elapsed_sec = 0.0;
-                enemy.burst_shots_remaining = 0;
-                enemy.burst_shot_timer_sec = 0.0;
-                enemy.combat_action = EnemyCombatAction::Staggered { remaining_sec: dur };
+                let _ = interrupt_enemy_for_stagger(enemy, dur, stagger_prof.immunity_cooldown_sec);
+            }
+            if total_damage >= (enemy.max_hp * 0.05).max(5.0) || impact != EnemyHitImpactKind::BodyHit {
+                let _ = self
+                    .bark_coordinator
+                    .try_emit(enemy, EnemyCombatBarkKind::TakingFire, false);
             }
         }
 
@@ -1235,23 +1366,11 @@ impl WorldEncounterDirector {
         let Some(enemy) = self.enemies.get_mut(&entity_id) else {
             return false;
         };
-        if !enemy.is_alive() || enemy.is_phaselocked() || enemy.stagger_immunity_sec > 0.0 {
+        if !enemy.is_alive() || enemy.is_phaselocked() || enemy.is_stagger_immune() {
             return false;
         }
-        let profile = enemy.archetype.combat_profile();
-        let clamped = duration_sec.clamp(0.1, BL2_STAGGER_REST_TIME_MAX_SEC);
-        if matches!(enemy.combat_action, EnemyCombatAction::Leaping { .. }) {
-            // Interrupted mid-flight: cancel leap landing slam and drop cleanly under normal gravity.
-            enemy.airborne = true;
-            enemy.vertical_velocity_uu_s = enemy.vertical_velocity_uu_s.min(0.0);
-        }
-        enemy.stagger_remaining_sec = clamped;
-        enemy.stagger_immunity_sec = profile.stagger_immunity_sec;
-        enemy.anim_elapsed_sec = 0.0;
-        enemy.burst_shots_remaining = 0;
-        enemy.burst_shot_timer_sec = 0.0;
-        enemy.combat_action = EnemyCombatAction::Staggered { remaining_sec: clamped };
-        enemy.provoked = true;
+        let imm = enemy.stagger_profile().immunity_cooldown_sec;
+        let _ = interrupt_enemy_for_stagger(enemy, duration_sec, imm);
         true
     }
 
@@ -1284,15 +1403,11 @@ impl WorldEncounterDirector {
                 applied = true;
             }
         }
-        if flinch_sec.is_finite() && flinch_sec > 0.0 && enemy.stagger_immunity_sec <= 0.0 {
-            let profile = enemy.archetype.combat_profile();
+        if flinch_sec.is_finite() && flinch_sec > 0.0 && !enemy.is_stagger_immune() {
+            let imm = enemy.stagger_profile().immunity_cooldown_sec;
             let clamped = flinch_sec.clamp(0.12, BL2_STAGGER_REST_TIME_MAX_SEC);
-            enemy.stagger_remaining_sec = enemy.stagger_remaining_sec.max(clamped);
-            enemy.stagger_immunity_sec = profile.stagger_immunity_sec;
-            enemy.anim_elapsed_sec = 0.0;
-            enemy.combat_action = EnemyCombatAction::Staggered {
-                remaining_sec: enemy.stagger_remaining_sec,
-            };
+            let dur = enemy.stagger_remaining_sec.max(clamped);
+            let _ = interrupt_enemy_for_stagger(enemy, dur, imm);
             applied = true;
         }
         applied
@@ -1431,10 +1546,11 @@ impl WorldEncounterDirector {
             enemy.knockback_velocity_uu_s = [0.0; 3];
             enemy.vertical_velocity_uu_s = 0.0;
             enemy.airborne = false;
-            // Phaselock immediately interrupts melee windups, leaps, bursts, and stagger.
+            // Phaselock immediately interrupts melee windups, leaps, bursts, reloads, and stagger.
             enemy.stagger_remaining_sec = 0.0;
             enemy.burst_shots_remaining = 0;
             enemy.burst_shot_timer_sec = 0.0;
+            enemy.reload_remaining_sec = 0.0;
             enemy.combat_action = EnemyCombatAction::Phaselocked;
             enemy.provoked = true;
             return true;
@@ -1682,6 +1798,7 @@ impl WorldEncounterDirector {
             return report;
         }
         let dt_sec = dt_sec.min(MAX_ENCOUNTER_STEP_DT_SEC);
+        self.bark_coordinator.tick(dt_sec);
         if !self.pending_sfx_events.is_empty() {
             report.world_sfx_events.extend(self.pending_sfx_events.drain(..));
         }
@@ -1936,7 +2053,9 @@ impl WorldEncounterDirector {
             })
             .map(|e| e.encounter_tag.as_deref().map(str::to_ascii_lowercase))
             .collect();
-        // Precompute Bullymong pack positions & adult leap/boulder telegraph flags for pack flanking + separation (`UNVERIFIED`).
+        // Precompute Bullymong pack positions & adult leap/boulder telegraph flags for pack flanking (`UNVERIFIED`),
+        // plus the full melee-rusher squad snapshot and deterministic angular surround slots around the player
+        // so Psychos, Midgets, Bullymongs, and Skags fan out cleanly instead of stacking on identical coordinates (`UNVERIFIED`).
         let bullymong_pack_snapshot: Vec<(u64, WorldEnemyKind, [f64; 3], bool)> = self
             .enemies
             .values()
@@ -1954,6 +2073,47 @@ impl WorldEncounterDirector {
                 (e.entity_id, e.archetype, e.location, adult_telegraphing)
             })
             .collect();
+        let melee_squad_snapshot: Vec<(u64, [f64; 3])> = self
+            .enemies
+            .values()
+            .filter(|e| {
+                e.is_alive()
+                    && ((!e.archetype.is_ranged() && !e.is_bandit_technical())
+                        || e.subtype == FirstHourEnemySubtype::BoomOnFoot)
+            })
+            .map(|e| (e.entity_id, e.location))
+            .collect();
+        let active_melee_rushers: Vec<(u64, [f64; 3])> = self
+            .enemies
+            .values()
+            .filter(|e| {
+                e.is_alive()
+                    && e.state == WorldEnemyAiState::RushMelee
+                    && ((!e.archetype.is_ranged() && !e.is_bandit_technical())
+                        || e.subtype == FirstHourEnemySubtype::BoomOnFoot)
+                    && dist_2d(e.location, player_location) <= MELEE_ANGULAR_SLOT_ENGAGE_RADIUS_UU
+            })
+            .map(|e| (e.entity_id, e.location))
+            .collect();
+        let melee_rush_count = active_melee_rushers.len();
+        let melee_rush_centroid = if melee_rush_count > 0 {
+            let inv = 1.0 / (melee_rush_count as f64);
+            let mut sx = 0.0_f64;
+            let mut sy = 0.0_f64;
+            let mut sz = 0.0_f64;
+            for &(_, loc) in &active_melee_rushers {
+                sx += loc[0];
+                sy += loc[1];
+                sz += loc[2];
+            }
+            [sx * inv, sy * inv, sz * inv]
+        } else {
+            player_location
+        };
+        let mut melee_slot_index_by_id: DetMap<u64, usize> = DetMap::new();
+        for (slot_idx, &(eid, _)) in active_melee_rushers.iter().enumerate() {
+            melee_slot_index_by_id.insert(eid, slot_idx);
+        }
         let player_eye = [
             player_location[0],
             player_location[1],
@@ -1997,20 +2157,35 @@ impl WorldEncounterDirector {
                     next.boom_turret_mounted = false;
                     next.subtype = FirstHourEnemySubtype::BoomOnFoot;
                     next.boom_dismount_reason = Some(BoomDismountReason::BewmDefeated);
+                    next.mag_capacity = default_mag_capacity_for_enemy(next.archetype, next.subtype);
+                    next.mag_rounds_remaining = next.mag_capacity;
+                    next.reload_remaining_sec = 0.0;
+                    next.attack_cooldown_sec = next.attack_cooldown_sec.min(0.45);
                     if matches!(next.combat_action, EnemyCombatAction::CannonTelegraph { .. }) {
                         next.combat_action = EnemyCombatAction::Approaching;
                     }
+                    let _ = self
+                        .bark_coordinator
+                        .try_emit(&next, EnemyCombatBarkKind::BossPhaseShift, false);
                 } else if d_player <= 260.0 && next.health_fraction() < 0.85 {
                     next.boom_turret_mounted = false;
                     next.subtype = FirstHourEnemySubtype::BoomOnFoot;
                     next.boom_dismount_reason = Some(BoomDismountReason::CloseRangePressure);
+                    next.mag_capacity = default_mag_capacity_for_enemy(next.archetype, next.subtype);
+                    next.mag_rounds_remaining = next.mag_capacity;
+                    next.reload_remaining_sec = 0.0;
+                    next.attack_cooldown_sec = next.attack_cooldown_sec.min(0.45);
                     if matches!(next.combat_action, EnemyCombatAction::CannonTelegraph { .. }) {
                         next.combat_action = EnemyCombatAction::Approaching;
                     }
+                    let _ = self
+                        .bark_coordinator
+                        .try_emit(&next, EnemyCombatBarkKind::BossPhaseShift, false);
                 }
             }
             // Captain Flynt Flame Cloak phase & cooldown vulnerability timer progression (`UNVERIFIED`).
             let flynt_base_attack_dmg = next.attack_damage();
+            let mut flynt_entered_cooldown = false;
             if let Some(ref mut fs) = next.flynt_state {
                 fs.charge_shockwave_cooldown_sec = (fs.charge_shockwave_cooldown_sec - dt_sec).max(0.0);
                 if next.state != WorldEnemyAiState::Idle && next.state != WorldEnemyAiState::LeashReturn {
@@ -2046,6 +2221,8 @@ impl WorldEncounterDirector {
                             fs.phase = FlyntPhase::FlameCloakCooldownVulnerable;
                             fs.cloak_cooldown_sec = FLYNT_FLAME_CLOAK_COOLDOWN_SEC;
                             fs.aura_tick_accum_sec = 0.0;
+                            fs.phase_transition_count = fs.phase_transition_count.saturating_add(1);
+                            flynt_entered_cooldown = true;
                             if matches!(next.combat_action, EnemyCombatAction::FlameCloakCharge { .. }) {
                                 next.combat_action = EnemyCombatAction::Approaching;
                             }
@@ -2059,6 +2236,27 @@ impl WorldEncounterDirector {
                     }
                     FlyntPhase::PerchIntro | FlyntPhase::NormalCombat => {}
                 }
+            }
+            if flynt_entered_cooldown {
+                report.boss_telegraphs.push(BossTelegraphEvent {
+                    attacker_id: next.entity_id,
+                    kind: BossTelegraphKind::FlyntCloakCooldown,
+                    origin: [
+                        next.location[0] as f32,
+                        next.location[1] as f32,
+                        next.location[2] as f32,
+                    ],
+                    target: [
+                        player_location[0] as f32,
+                        player_location[1] as f32,
+                        player_location[2] as f32,
+                    ],
+                    radius_uu: FLYNT_FLAME_AURA_RADIUS_UU as f32,
+                    windup_sec: FLYNT_FLAME_CLOAK_COOLDOWN_SEC,
+                });
+                let _ = self
+                    .bark_coordinator
+                    .try_emit(&next, EnemyCombatBarkKind::BossPhaseShift, false);
             }
             if next.cryo_slow_remaining_sec > 0.0 {
                 next.cryo_slow_remaining_sec = (next.cryo_slow_remaining_sec - dt_sec).max(0.0);
@@ -2233,6 +2431,8 @@ impl WorldEncounterDirector {
                         next.cover_peek_timer_sec = BL2_BANDIT_COVER_FIRE_MIN_SEC;
                         next.leash_reaggro_grace_sec = LEASH_REAGGRO_GRACE_SEC;
                         next.patrol_wait_sec = 0.0;
+                        next.reload_remaining_sec = 0.0;
+                        next.mag_rounds_remaining = next.mag_capacity;
                     } else if let Some(world) = collision {
                         let step_dist = (speed * dt_f64).min(horiz_home);
                         if let Some((ux, uy)) = unit_dir_2d(next.location, next.home_location) {
@@ -2554,7 +2754,11 @@ impl WorldEncounterDirector {
                                 }
                             }
                         }
-                        next.boulder_cooldown_sec = next.archetype.boulder_cooldown_sec();
+                        next.boulder_cooldown_sec = if next.enraged {
+                            (next.archetype.boulder_cooldown_sec() * 0.75).max(2.0)
+                        } else {
+                            next.archetype.boulder_cooldown_sec()
+                        };
                     }
                     if elapsed_sec + 1e-4 >= total_sec {
                         next.combat_action = EnemyCombatAction::Approaching;
@@ -2623,7 +2827,9 @@ impl WorldEncounterDirector {
                         }
                         next.boom_cannon_cooldown_sec = BOOM_CANNON_COOLDOWN_SEC;
                         next.attack_cooldown_sec = BOOM_CANNON_COOLDOWN_SEC * 0.5;
-                        next.combat_action = EnemyCombatAction::Approaching;
+                        next.combat_action = EnemyCombatAction::MeleeRecovery {
+                            remaining_sec: BOOM_CANNON_RECOIL_RECOVERY_SEC,
+                        };
                     }
                 } else if let EnemyCombatAction::GrenadeWindup {
                     mut remaining_sec,
@@ -2788,6 +2994,51 @@ impl WorldEncounterDirector {
                         }
                         next.combat_action = EnemyCombatAction::Approaching;
                     }
+                } else if let EnemyCombatAction::ReloadingInCover {
+                    mut remaining_sec,
+                    total_sec,
+                } = next.combat_action
+                {
+                    // Ranged enemy ducked into cover to reload an empty magazine before peeking from a new flank (`UNVERIFIED`).
+                    next.cover_peeking = false;
+                    if let Some((ux, uy)) = unit_dir_2d(next.location, player_location) {
+                        next.yaw_deg = yaw_deg_from_xy(ux, uy);
+                        let drift_speed = next.effective_move_speed_uu() * 0.20;
+                        let step_dist = drift_speed * dt_f64 * f64::from(next.strafe_dir);
+                        let delta_xy = [-uy * step_dist, ux * step_dist];
+                        if let Some(world) = collision {
+                            let (moved, hit_wall) =
+                                move_enemy_horizontal_with_slide(world, &shape, next.location, delta_xy);
+                            next.location = moved;
+                            if hit_wall {
+                                next.strafe_dir = -next.strafe_dir;
+                                next.flank_switch_count = next.flank_switch_count.saturating_add(1);
+                            }
+                        } else {
+                            next.location[0] += delta_xy[0];
+                            next.location[1] += delta_xy[1];
+                        }
+                    }
+                    remaining_sec -= dt_sec;
+                    next.reload_remaining_sec = remaining_sec.max(0.0);
+                    if remaining_sec > 0.0 {
+                        next.combat_action = EnemyCombatAction::ReloadingInCover {
+                            remaining_sec,
+                            total_sec,
+                        };
+                    } else {
+                        next.reload_remaining_sec = 0.0;
+                        next.mag_rounds_remaining = next.mag_capacity;
+                        next.strafe_dir = -next.strafe_dir;
+                        next.flank_switch_count = next.flank_switch_count.saturating_add(1);
+                        next.cover_peeking = true;
+                        next.cover_peek_timer_sec = BL2_BANDIT_COVER_FIRE_MIN_SEC;
+                        next.attack_cooldown_sec = next.attack_cooldown_sec.min(0.25);
+                        next.combat_action = EnemyCombatAction::CoverPeek {
+                            peeking: true,
+                            timer_sec: next.cover_peek_timer_sec,
+                        };
+                    }
                 } else if let EnemyCombatAction::MeleeRecovery { mut remaining_sec } = next.combat_action {
                     if let Some((ux, uy)) = unit_dir_2d(next.location, player_location) {
                         next.yaw_deg = yaw_deg_from_xy(ux, uy);
@@ -2816,6 +3067,9 @@ impl WorldEncounterDirector {
                                 };
                                 next.combat_action = EnemyCombatAction::Approaching;
                                 next.time_since_los_sec = 0.0;
+                                let _ = self
+                                    .bark_coordinator
+                                    .try_emit(&next, EnemyCombatBarkKind::AggroSpotted, false);
                                 if next.is_bullymong_family() {
                                     report.world_sfx_events.push(crate::early_campaign::StoryWorldSfxEvent {
                                         event_name: "Ak_Play_Mon_BMong_Vox_Roar",
@@ -2944,7 +3198,25 @@ impl WorldEncounterDirector {
                                     };
                                 }
                             } else {
-                                let pursue_target = if has_los {
+                                let slot_target = if has_los && melee_rush_count >= 2 {
+                                    melee_slot_index_by_id
+                                        .get(&next.entity_id)
+                                        .and_then(|&slot_idx| {
+                                            let slot_radius = (attack_range * 0.80).clamp(72.0, 140.0);
+                                            compute_melee_angular_slot(
+                                                player_location,
+                                                melee_rush_centroid,
+                                                slot_idx,
+                                                melee_rush_count,
+                                                slot_radius,
+                                            )
+                                        })
+                                } else {
+                                    None
+                                };
+                                let pursue_target = if let Some(slot_pos) = slot_target {
+                                    slot_pos
+                                } else if has_los {
                                     player_location
                                 } else {
                                     next.last_known_player_pos.unwrap_or(player_location)
@@ -2977,7 +3249,13 @@ impl WorldEncounterDirector {
                                             (ux, uy)
                                         };
                                         next.yaw_deg = yaw_deg_from_xy(move_ux, move_uy);
-                                        let desired_gap = if has_los { attack_range * 0.85 } else { 24.0 };
+                                        let desired_gap = if slot_target.is_some() {
+                                            16.0
+                                        } else if has_los {
+                                            attack_range * 0.85
+                                        } else {
+                                            24.0
+                                        };
                                         if horiz_target > desired_gap {
                                             let speed_mult = if next.archetype.can_throw_boulder()
                                                 && !next.injured_crawl
@@ -2990,6 +3268,9 @@ impl WorldEncounterDirector {
                                                 && cur_dist <= 800.0
                                             {
                                                 // Bandit Psycho sprint-rush surge (`UNVERIFIED`).
+                                                let _ = self
+                                                    .bark_coordinator
+                                                    .try_emit(&next, EnemyCombatBarkKind::MeleeCharge, false);
                                                 1.18
                                             } else {
                                                 1.0
@@ -3021,7 +3302,7 @@ impl WorldEncounterDirector {
                                             cur_dist = dist_3d(next.location, player_location);
                                         }
                                     }
-                                } else if let Some((ux, uy)) = unit_dir_2d(next.location, player_location) {
+                                } else if let Some((ux, uy)) = unit_dir_2d(next.location, pursue_target) {
                                     let (move_ux, move_uy) = if let Some(flank_sign) = monglet_flank_sign {
                                         let bx = ux * 0.60 - uy * 0.80 * flank_sign;
                                         let by = uy * 0.60 + ux * 0.80 * flank_sign;
@@ -3031,8 +3312,9 @@ impl WorldEncounterDirector {
                                         (ux, uy)
                                     };
                                     next.yaw_deg = yaw_deg_from_xy(move_ux, move_uy);
-                                    let horiz_dist = dist_2d(next.location, player_location);
-                                    if horiz_dist > attack_range {
+                                    let horiz_dist = dist_2d(next.location, pursue_target);
+                                    let stop_threshold = if slot_target.is_some() { 16.0 } else { attack_range };
+                                    if horiz_dist > stop_threshold {
                                         let speed_mult = if next.archetype.can_throw_boulder()
                                             && !next.injured_crawl
                                             && cur_dist <= attack_range * 2.5
@@ -3042,11 +3324,18 @@ impl WorldEncounterDirector {
                                             && cur_dist <= 800.0
                                         {
                                             // Bandit Psycho sprint-rush surge (`UNVERIFIED`).
+                                            let _ = self
+                                                .bark_coordinator
+                                                .try_emit(&next, EnemyCombatBarkKind::MeleeCharge, false);
                                             1.18
                                         } else {
                                             1.0
                                         };
-                                        let desired_gap = attack_range * 0.85;
+                                        let desired_gap = if slot_target.is_some() {
+                                            16.0
+                                        } else {
+                                            attack_range * 0.85
+                                        };
                                         let max_move = (horiz_dist - desired_gap).max(0.0);
                                         let step_dist = (eff_speed * speed_mult * dt_f64).min(max_move);
                                         next.location = [
@@ -3108,6 +3397,9 @@ impl WorldEncounterDirector {
                                             remaining_sec: profile.melee_windup_sec,
                                             total_sec: profile.melee_windup_sec,
                                         };
+                                        let _ = self
+                                            .bark_coordinator
+                                            .try_emit(&next, EnemyCombatBarkKind::MeleeCharge, false);
                                     }
                                 } else if post_los
                                     && profile.can_leap
@@ -3122,6 +3414,9 @@ impl WorldEncounterDirector {
                                         remaining_sec: profile.leap_launch_windup_sec,
                                         target: player_location,
                                     };
+                                    let _ = self
+                                        .bark_coordinator
+                                        .try_emit(&next, EnemyCombatBarkKind::MeleeCharge, false);
                                     report.boss_telegraphs.push(BossTelegraphEvent {
                                         attacker_id: next.entity_id,
                                         kind: BossTelegraphKind::BullymongLeap,
@@ -3248,11 +3543,15 @@ impl WorldEncounterDirector {
                                 if let Some(ref mut fs) = next.flynt_state {
                                     fs.has_jumped_from_perch = true;
                                     fs.phase = FlyntPhase::NormalCombat;
+                                    fs.phase_transition_count = fs.phase_transition_count.saturating_add(1);
                                 }
                                 next.combat_action = EnemyCombatAction::LeapWindup {
                                     remaining_sec: 0.45,
                                     target: player_location,
                                 };
+                                let _ = self
+                                    .bark_coordinator
+                                    .try_emit(&next, EnemyCombatBarkKind::BossPhaseShift, false);
                                 report.boss_telegraphs.push(BossTelegraphEvent {
                                     attacker_id: next.entity_id,
                                     kind: BossTelegraphKind::FlyntPerchJump,
@@ -3283,12 +3582,16 @@ impl WorldEncounterDirector {
                                     fs.cloak_remaining_sec = FLYNT_FLAME_CLOAK_DURATION_SEC;
                                     fs.cloak_cooldown_sec = 0.0;
                                     fs.aura_tick_accum_sec = 0.0;
+                                    fs.phase_transition_count = fs.phase_transition_count.saturating_add(1);
                                 }
                                 next.active_dots.retain(|d| d.kind != ElementalDotKind::Fire);
                                 next.combat_action = EnemyCombatAction::FlameCloakCharge {
                                     remaining_sec: 2.2,
                                     target: player_location,
                                 };
+                                let _ = self
+                                    .bark_coordinator
+                                    .try_emit(&next, EnemyCombatBarkKind::BossPhaseShift, false);
                                 report.boss_telegraphs.push(BossTelegraphEvent {
                                     attacker_id: next.entity_id,
                                     kind: BossTelegraphKind::FlyntFlameCloak,
@@ -3310,6 +3613,9 @@ impl WorldEncounterDirector {
                                     remaining_sec: 1.5,
                                     target: player_location,
                                 };
+                                let _ = self
+                                    .bark_coordinator
+                                    .try_emit(&next, EnemyCombatBarkKind::MeleeCharge, false);
                             } else if next.is_bandit_technical() {
                                 // Three Horns Divide (`Ice_P`) Bandit Technical vehicle-raider (`PopPoint_130` style):
                                 // orbits/strafes around player firing MG bursts, telegraphs a 3-rocket volley, then
@@ -3418,6 +3724,11 @@ impl WorldEncounterDirector {
                                                 }
                                             }
                                         }
+                                        if next.is_technical_vulnerable_window() {
+                                            let _ = self
+                                                .bark_coordinator
+                                                .try_emit(&next, EnemyCombatBarkKind::BossPhaseShift, false);
+                                        }
                                     }
                                     TechnicalRaiderPhase::OrbitStrafe => {
                                         let volley_ready = next
@@ -3436,6 +3747,9 @@ impl WorldEncounterDirector {
                                                 target: player_location,
                                                 blast_radius_uu: TECHNICAL_ROCKET_BLAST_RADIUS_UU,
                                             };
+                                            let _ = self
+                                                .bark_coordinator
+                                                .try_emit(&next, EnemyCombatBarkKind::BossPhaseShift, false);
                                             report.boss_telegraphs.push(BossTelegraphEvent {
                                                 attacker_id: next.entity_id,
                                                 kind: BossTelegraphKind::TechnicalRocketVolley,
@@ -3498,6 +3812,7 @@ impl WorldEncounterDirector {
                             next.strafe_timer_sec -= dt_sec;
                             if next.strafe_timer_sec <= 0.0 {
                                 next.strafe_dir = -next.strafe_dir;
+                                next.flank_switch_count = next.flank_switch_count.saturating_add(1);
                                 next.strafe_timer_sec = 1.4 + self.next_unit_f32() * 1.1;
                             }
                             if has_los {
@@ -3506,6 +3821,9 @@ impl WorldEncounterDirector {
                                     next.cover_peeking = !next.cover_peeking;
                                     if next.cover_peeking {
                                         next.cover_peek_timer_sec = BL2_BANDIT_COVER_FIRE_MIN_SEC;
+                                        // Peek out on the opposite flank after dipping behind cover (`UNVERIFIED`).
+                                        next.strafe_dir = -next.strafe_dir;
+                                        next.flank_switch_count = next.flank_switch_count.saturating_add(1);
                                     } else {
                                         // Brief open-field cover-reposition pause (UNVERIFIED; cooked cover-slot idle is 6..12 s).
                                         next.cover_peek_timer_sec = 1.2;
@@ -3518,14 +3836,18 @@ impl WorldEncounterDirector {
                                 next.burst_shot_timer_sec = 0.0;
                             }
 
-                            let attack_range = if next.subtype == FirstHourEnemySubtype::BanditBruiser {
+                            let is_shotgun_heavy = matches!(
+                                next.subtype,
+                                FirstHourEnemySubtype::BanditBruiser | FirstHourEnemySubtype::BadMaw
+                            );
+                            let attack_range = if is_shotgun_heavy {
                                 750.0
                             } else {
                                 f64::from(next.archetype.attack_range_uu())
                             };
                             let speed = next.effective_move_speed_uu();
-                            let (min_pref, max_pref) = if next.subtype == FirstHourEnemySubtype::BanditBruiser {
-                                // Bandit Bruiser advances steadily into close-mid shotgun push range (`UNVERIFIED`).
+                            let (min_pref, max_pref) = if is_shotgun_heavy {
+                                // Bandit Bruiser / Bad Maw advances steadily into close-mid shotgun push range (`UNVERIFIED`).
                                 (160.0, 420.0)
                             } else {
                                 (
@@ -3561,6 +3883,7 @@ impl WorldEncounterDirector {
                                                 next.location = flanked;
                                                 if flank_wall {
                                                     next.strafe_dir = -next.strafe_dir;
+                                                    next.flank_switch_count = next.flank_switch_count.saturating_add(1);
                                                 }
                                             }
                                         } else {
@@ -3574,6 +3897,7 @@ impl WorldEncounterDirector {
                                             next.location = flanked;
                                             if flank_wall {
                                                 next.strafe_dir = -next.strafe_dir;
+                                                next.flank_switch_count = next.flank_switch_count.saturating_add(1);
                                             }
                                         }
                                     }
@@ -3595,6 +3919,7 @@ impl WorldEncounterDirector {
                                     next.location = moved;
                                     if hit_wall && dist_player >= min_pref && dist_player <= max_pref {
                                         next.strafe_dir = -next.strafe_dir;
+                                        next.flank_switch_count = next.flank_switch_count.saturating_add(1);
                                     }
                                 }
                             } else if let Some((ux, uy)) = unit_dir_2d(next.location, player_location) {
@@ -3654,6 +3979,9 @@ impl WorldEncounterDirector {
                                     fuse_time_sec: BEWM_GRENADE_FUSE_SEC,
                                     blast_radius_uu: BEWM_GRENADE_BLAST_RADIUS_UU,
                                 };
+                                let _ = self
+                                    .bark_coordinator
+                                    .try_emit(&next, EnemyCombatBarkKind::ThrowingGrenade, false);
                                 report.boss_telegraphs.push(BossTelegraphEvent {
                                     attacker_id: next.entity_id,
                                     kind: BossTelegraphKind::BewmGrenade,
@@ -3691,9 +4019,23 @@ impl WorldEncounterDirector {
                                 });
                                 next.attack_cooldown_sec = next.archetype.attack_cooldown_sec();
                                 next.combat_action = EnemyCombatAction::MeleeRecovery { remaining_sec: 0.45 };
-                            } else if post_dist <= attack_range
-                                && (next.cover_peeking || next.subtype == FirstHourEnemySubtype::BanditBruiser)
-                            {
+                            } else if next.mag_capacity > 0 && next.mag_rounds_remaining == 0 {
+                                // Empty magazine after an interrupted reload (e.g. stagger/Phaselock): cleanly
+                                // re-enter cover-reload instead of firing a phantom round on zero ammo (`UNVERIFIED`).
+                                let reload_sec = default_reload_duration_sec(next.archetype, next.subtype);
+                                next.burst_shots_remaining = 0;
+                                next.burst_shot_timer_sec = 0.0;
+                                next.reload_remaining_sec = reload_sec;
+                                next.cover_peeking = false;
+                                next.cover_peek_timer_sec = reload_sec;
+                                next.combat_action = EnemyCombatAction::ReloadingInCover {
+                                    remaining_sec: reload_sec,
+                                    total_sec: reload_sec,
+                                };
+                                let _ = self
+                                    .bark_coordinator
+                                    .try_emit(&next, EnemyCombatBarkKind::Reloading, false);
+                            } else if post_dist <= attack_range && (next.cover_peeking || is_shotgun_heavy) {
                                 let mut fire_now = false;
                                 if next.burst_shots_remaining > 0 {
                                     next.burst_shot_timer_sec -= dt_sec;
@@ -3708,8 +4050,8 @@ impl WorldEncounterDirector {
                                         }
                                     }
                                 } else if next.attack_cooldown_sec <= 0.0 {
-                                    // Bruiser fires single heavy multi-pellet shotgun blasts; Marauder fires 3..5 round bursts.
-                                    let burst_total = if next.subtype == FirstHourEnemySubtype::BanditBruiser {
+                                    // Bruiser / Bad Maw fires single heavy multi-pellet shotgun blasts; Marauder fires 3..5 round bursts.
+                                    let burst_total = if is_shotgun_heavy {
                                         1
                                     } else if next.archetype == WorldEnemyKind::MarauderRanged {
                                         let span = BL2_BANDIT_BURST_COUNT_MAX - BL2_BANDIT_BURST_COUNT_MIN + 1;
@@ -3722,13 +4064,14 @@ impl WorldEncounterDirector {
                                     if next.burst_shots_remaining > 0 {
                                         next.burst_shot_timer_sec =
                                             profile.ranged_burst_shot_interval_sec.max(0.05);
-                                    } else if next.subtype == FirstHourEnemySubtype::BanditBruiser {
+                                    } else if is_shotgun_heavy {
                                         next.attack_cooldown_sec = 1.35;
                                     } else {
                                         next.attack_cooldown_sec = profile.ranged_burst_pause_sec.max(0.1);
                                     }
                                 }
 
+                                let mut started_cover_reload = false;
                                 if fire_now {
                                     let muzzle = [next.location[0], next.location[1], next.location[2] + 64.0];
                                     let aim_target =
@@ -3746,12 +4089,11 @@ impl WorldEncounterDirector {
                                         } else {
                                             EnemyProjectileKind::StandardBullet
                                         };
-                                        let pellet_spreads: &[f64] =
-                                            if next.subtype == FirstHourEnemySubtype::BanditBruiser {
-                                                &[-0.10, -0.05, 0.0, 0.05, 0.10]
-                                            } else {
-                                                &[0.0]
-                                            };
+                                        let pellet_spreads: &[f64] = if is_shotgun_heavy {
+                                            &[-0.10, -0.05, 0.0, 0.05, 0.10]
+                                        } else {
+                                            &[0.0]
+                                        };
                                         let base_dmg = next.attack_damage();
                                         let per_pellet_dmg = if pellet_spreads.len() > 1 {
                                             (base_dmg * 0.45).max(4.0)
@@ -3789,9 +4131,31 @@ impl WorldEncounterDirector {
                                             });
                                         }
                                     }
+                                    if next.mag_capacity > 0 {
+                                        next.mag_rounds_remaining = next.mag_rounds_remaining.saturating_sub(1);
+                                        if next.mag_rounds_remaining == 0 {
+                                            let reload_sec =
+                                                default_reload_duration_sec(next.archetype, next.subtype);
+                                            next.burst_shots_remaining = 0;
+                                            next.burst_shot_timer_sec = 0.0;
+                                            next.reload_remaining_sec = reload_sec;
+                                            next.cover_peeking = false;
+                                            next.cover_peek_timer_sec = reload_sec;
+                                            next.combat_action = EnemyCombatAction::ReloadingInCover {
+                                                remaining_sec: reload_sec,
+                                                total_sec: reload_sec,
+                                            };
+                                            let _ = self
+                                                .bark_coordinator
+                                                .try_emit(&next, EnemyCombatBarkKind::Reloading, false);
+                                            started_cover_reload = true;
+                                        }
+                                    }
                                 }
 
-                                if next.burst_shots_remaining > 0 {
+                                if started_cover_reload {
+                                    // Keep `EnemyCombatAction::ReloadingInCover` active.
+                                } else if next.burst_shots_remaining > 0 {
                                     next.combat_action = EnemyCombatAction::RangedBurst {
                                         shots_remaining: next.burst_shots_remaining,
                                         shot_timer_sec: next.burst_shot_timer_sec,
@@ -3814,8 +4178,11 @@ impl WorldEncounterDirector {
                 }
             }
 
-            // 3d-bis. Bullymong pack horizontal separation so pack members never stack onto the exact same pixel (`UNVERIFIED`).
-            if next.is_bullymong_family()
+            // 3d-bis. Melee squad horizontal separation (Psychos, Midgets, Bullymongs, Skags, Boom-on-foot)
+            // so rushing melee squads never stack onto the exact same pixel (`UNVERIFIED`).
+            let is_melee_squad_member = (!next.archetype.is_ranged() && !next.is_bandit_technical())
+                || next.subtype == FirstHourEnemySubtype::BoomOnFoot;
+            if is_melee_squad_member
                 && !next.is_phaselocked()
                 && !matches!(
                     next.combat_action,
@@ -3826,14 +4193,14 @@ impl WorldEncounterDirector {
             {
                 let mut sep_x = 0.0_f64;
                 let mut sep_y = 0.0_f64;
-                for &(other_id, _, other_loc, _) in &bullymong_pack_snapshot {
+                for &(other_id, other_loc) in &melee_squad_snapshot {
                     if other_id == next.entity_id {
                         continue;
                     }
                     let dx = next.location[0] - other_loc[0];
                     let dy = next.location[1] - other_loc[1];
                     let d2 = dx * dx + dy * dy;
-                    if d2 < BULLYMONG_PACK_MIN_SEPARATION_UU * BULLYMONG_PACK_MIN_SEPARATION_UU {
+                    if d2 < MELEE_SQUAD_MIN_SEPARATION_UU * MELEE_SQUAD_MIN_SEPARATION_UU {
                         let d = sqrt_f64(d2);
                         let (nx, ny) = if d > 1e-3 {
                             (dx / d, dy / d)
@@ -3842,15 +4209,15 @@ impl WorldEncounterDirector {
                             let angle = (next.entity_id as f64) * 2.399_963_229_728_653;
                             (cos_f64(angle), sin_f64(angle))
                         };
-                        let strength = (BULLYMONG_PACK_MIN_SEPARATION_UU - d) / BULLYMONG_PACK_MIN_SEPARATION_UU;
+                        let strength = (MELEE_SQUAD_MIN_SEPARATION_UU - d) / MELEE_SQUAD_MIN_SEPARATION_UU;
                         sep_x += nx * strength;
                         sep_y += ny * strength;
                     }
                 }
                 let sep_len = sqrt_f64(sep_x * sep_x + sep_y * sep_y);
                 if sep_len > 1e-4 {
-                    let push = (BULLYMONG_PACK_SEPARATION_SPEED_UU_S * dt_f64)
-                        .min(BULLYMONG_PACK_MIN_SEPARATION_UU * 0.5);
+                    let push = (MELEE_SQUAD_SEPARATION_SPEED_UU_S * dt_f64)
+                        .min(MELEE_SQUAD_MIN_SEPARATION_UU * 0.5);
                     let delta = [(sep_x / sep_len) * push, (sep_y / sep_len) * push];
                     if let Some(world) = collision {
                         let (moved, _) =
@@ -3989,6 +4356,9 @@ impl WorldEncounterDirector {
                     enemy.combat_action = EnemyCombatAction::Approaching;
                     enemy.last_known_player_pos = Some(player_location);
                     enemy.time_since_los_sec = 0.0;
+                    let _ = self
+                        .bark_coordinator
+                        .try_emit(enemy, EnemyCombatBarkKind::AggroSpotted, false);
                 }
             }
         }
@@ -3999,6 +4369,9 @@ impl WorldEncounterDirector {
             report.spawned_ids.extend_from_slice(&ev.spawned_entity_ids);
         }
         report.wave_pacing_events = wave_events;
+
+        // 6. Drain throttled, bounded combat vocal bark intents emitted during damage and step (`<= MAX_PENDING_BARKS`).
+        report.combat_barks = self.bark_coordinator.drain_pending();
 
         report
     }
