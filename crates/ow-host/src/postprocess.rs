@@ -80,13 +80,56 @@ pub const BLOOM_BLUR_STEP_SCALE: f32 = 1.35;
 /// approximation).
 pub const BLOOM_WIDE_BLUR_STEP_SCALE: f32 = 1.65;
 
-/// Default additive blend weight for the `1/8`-resolution wide bloom octave (**UNVERIFIED** host
-/// approximation).
+/// Default relative blend weight for the `1/8`-resolution wide bloom octave before
+/// energy-conserving normalization (`wide = w / (1 + w)`, `quarter = 1 / (1 + w)`; **UNVERIFIED**
+/// host approximation).
 pub const DEFAULT_BLOOM_WIDE_OCTAVE_WEIGHT: f32 = 0.45;
 
 /// Maximum finite clamp for the `1/8`-resolution wide bloom octave blend weight (**UNVERIFIED**
 /// safety clamp).
 pub const MAX_BLOOM_WIDE_OCTAVE_WEIGHT: f32 = 2.0;
+
+/// Computes safe `((quarter_w, quarter_h), (eighth_w, eighth_h))` dual-octave bloom mip
+/// dimensions for any `(scene_width, scene_height)` — including `0`, tiny (`< 8`), and odd
+/// viewports — guaranteeing every mip dimension is `>= 1` with zero divide-by-zero or panic.
+pub fn bloom_mip_sizes(scene_width: u32, scene_height: u32) -> ((u32, u32), (u32, u32)) {
+    let qw = (scene_width / 4).max(1);
+    let qh = (scene_height / 4).max(1);
+    let ew = (qw / 2).max(1);
+    let eh = (qh / 2).max(1);
+    ((qw, qh), (ew, eh))
+}
+
+/// Computes energy-conserving `(quarter_weight, wide_weight)` dual-octave bloom blend weights for
+/// a raw `wide_bloom_weight` (**UNVERIFIED** host approximation):
+/// - When `wide_bloom_weight <= 0.0` (or non-finite): returns `(1.0, 0.0)` (bit-identical `1/4`-only).
+/// - Otherwise `w = wide_bloom_weight.clamp(0.0, MAX_BLOOM_WIDE_OCTAVE_WEIGHT)`:
+///   `wide = w / (1.0 + w)`, `quarter = 1.0 - wide`, guaranteeing `quarter + wide == 1.0` so
+///   uniform bright snow highlights never blow out while localized emitters gain wide soft halos.
+pub fn dual_octave_bloom_weights(wide_bloom_weight: f32) -> (f32, f32) {
+    if !wide_bloom_weight.is_finite() || wide_bloom_weight <= 0.0 {
+        return (1.0, 0.0);
+    }
+    let w = wide_bloom_weight.clamp(0.0, MAX_BLOOM_WIDE_OCTAVE_WEIGHT);
+    let wide = w / (1.0 + w);
+    (1.0 - wide, wide)
+}
+
+/// Computes the `1/8`-resolution wide Gaussian bloom blur step multiplier from cooked UE3
+/// `DOF_BlurBloomKernelSize` / `DOF_BlurKernelSize` (**UNVERIFIED** host approximation:
+/// returns [`BLOOM_WIDE_BLUR_STEP_SCALE`] (`1.65`) at default `<= 16.0` and scales smoothly up to
+/// `2.15` at BL2's cooked `200.0`, clamped finite to `1.0..=2.5`).
+pub fn bloom_wide_step_scale_for_kernel(dof_blur_kernel_size: f32) -> f32 {
+    if !dof_blur_kernel_size.is_finite() {
+        return BLOOM_WIDE_BLUR_STEP_SCALE;
+    }
+    let k = dof_blur_kernel_size.clamp(0.0, 512.0);
+    if k <= 16.0 {
+        return BLOOM_WIDE_BLUR_STEP_SCALE;
+    }
+    let t = ((k - 16.0) / (200.0 - 16.0)).clamp(0.0, 1.5);
+    (BLOOM_WIDE_BLUR_STEP_SCALE + 0.50 * t).clamp(1.0, 2.5)
+}
 
 /// Upper linear HDR radiance clamp for the quarter-res bright-extract pass (**UNVERIFIED**).
 pub const BLOOM_GATHER_MAX_BRIGHT: f32 = 12.0;
@@ -381,14 +424,16 @@ fn fs_blur(in: VsOut) -> @location(0) vec4<f32> {
     return vec4<f32>(max(sum, vec3<f32>(0.0)), 1.0);
 }
 
-// Pass 7 (dual-octave wide bloom): bilinearly upsample the 1/8-res wide bloom octave and scale by
-// the finite-clamped octave weight (`params.dir_exp_clamp.z`) for additive blend onto the 1/4-res
-// bloom target (UNVERIFIED host approximation).
+// Pass 7 (dual-octave wide bloom): bilinearly upsample the 1/8-res wide bloom octave and apply
+// energy-conserving weighting (`mix_alpha = w / (1.0 + w)`) for `One + (1 - src.a) * dst` blend
+// onto the 1/4-res bloom target, keeping total weight == 1.0 on uniform snow highlights while
+// extending wide soft halos around localized emitters (UNVERIFIED host approximation).
 @fragment
 fn fs_bloom_upsample_add(in: VsOut) -> @location(0) vec4<f32> {
     let wide = sanitize_hdr(textureSampleLevel(src_tex, linear_sampler, in.uv, 0.0).rgb);
     let weight = clamp(params.dir_exp_clamp.z, 0.0, 2.0);
-    return vec4<f32>(min(wide * weight, vec3<f32>(params.dir_exp_clamp.w)), 0.0);
+    let mix_alpha = weight / (1.0 + weight);
+    return vec4<f32>(min(wide * mix_alpha, vec3<f32>(params.dir_exp_clamp.w)), mix_alpha);
 }
 "#;
 
@@ -1530,6 +1575,18 @@ fn resolve_shader_wgsl_for_format(output_is_srgb: bool) -> String {
     format!(
         "const OUTPUT_IS_SRGB: bool = {flag};\n{RESOLVE_SHADER_PREFIX}\n{BL2_INK_HELPERS_WGSL}\n{BL2_FOREGROUND_INK_HELPERS_WGSL}\n{RESOLVE_SHADER_ENTRY}"
     )
+}
+
+/// Returns the WGSL source strings for all shaders owned by `postprocess.rs`
+/// (`BLOOM_SHADER`, `SSAO_SHADER`, and both sRGB and linear variants of `RESOLVE_SHADER`)
+/// so callers and integration tests can validate every shader module via `wgpu` / Naga.
+pub fn postprocess_wgsl_sources() -> [(&'static str, String); 4] {
+    [
+        ("postprocess_bloom", BLOOM_SHADER.to_string()),
+        ("postprocess_ssao", SSAO_SHADER.to_string()),
+        ("postprocess_resolve_srgb", resolve_shader_wgsl_for_format(true)),
+        ("postprocess_resolve_unorm", resolve_shader_wgsl_for_format(false)),
+    ]
 }
 
 /// Composes the unified HDR resolve WGSL shader for an sRGB swapchain (`Rgba8UnormSrgb`).
@@ -3556,7 +3613,7 @@ impl PostProcessPass {
                         blend: Some(wgpu::BlendState {
                             color: wgpu::BlendComponent {
                                 src_factor: wgpu::BlendFactor::One,
-                                dst_factor: wgpu::BlendFactor::One,
+                                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
                                 operation: wgpu::BlendOperation::Add,
                             },
                             alpha: wgpu::BlendComponent::REPLACE,
@@ -4781,6 +4838,9 @@ impl PostProcessPass {
 
             let wide_weight = self.config.effective_wide_bloom_weight();
             if wide_weight > 1e-4 {
+                let wide_step = bloom_wide_step_scale_for_kernel(
+                    self.config.settings.sanitized().dof_blur_kernel_size,
+                );
                 let wide_down_bytes = pack_bloom_params(
                     (bw, bh),
                     0.1,
@@ -4793,7 +4853,7 @@ impl PostProcessPass {
                     (ww, wh),
                     0.1,
                     0.01,
-                    [BLOOM_WIDE_BLUR_STEP_SCALE / ww.max(1) as f32, 0.0],
+                    [wide_step / ww.max(1) as f32, 0.0],
                     1.0,
                     BLOOM_GATHER_MAX_BRIGHT,
                 );
@@ -4801,7 +4861,7 @@ impl PostProcessPass {
                     (ww, wh),
                     0.1,
                     0.01,
-                    [0.0, BLOOM_WIDE_BLUR_STEP_SCALE / wh.max(1) as f32],
+                    [0.0, wide_step / wh.max(1) as f32],
                     1.0,
                     BLOOM_GATHER_MAX_BRIGHT,
                 );
@@ -5137,10 +5197,8 @@ impl PostProcessPass {
     }
 
     fn build_targets(&self, device: &wgpu::Device, width: u32, height: u32) -> Targets {
-        let bloom_width = (width / 4).max(1);
-        let bloom_height = (height / 4).max(1);
-        let bloom_wide_width = (bloom_width / 2).max(1);
-        let bloom_wide_height = (bloom_height / 2).max(1);
+        let ((bloom_width, bloom_height), (bloom_wide_width, bloom_wide_height)) =
+            bloom_mip_sizes(width, height);
         let ssao_width = (width / 2).max(1);
         let ssao_height = (height / 2).max(1);
 
