@@ -33,6 +33,10 @@ const MATERIAL_BYTES: usize = 272;
 const INSTANCE_BYTES: u64 = 176;
 const VERTEX_LIGHT_BYTES: u64 = 16;
 
+/// Serializes headless `wgpu` device creation and GPU readback across parallel tests so
+/// Windows CI WARP software adapters never race on concurrent adapter/device init.
+static GPU_LOCK: Mutex<()> = Mutex::new(());
+
 type ValidationErrors = Arc<Mutex<Vec<String>>>;
 
 fn headless_gpu() -> Option<(wgpu::Device, wgpu::Queue, ValidationErrors)> {
@@ -790,6 +794,7 @@ fn pack_dynamic_lights_capped_64_preserves_top_64_of_112_synthetic_indoor_lights
 
 #[test]
 fn fs_sm3_dynamic_lights_gpu_64_light_budget_reaches_slot_40_and_caps_at_64() {
+    let _gpu_guard = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(harness) = Sm3DynamicLightHarness::new() else {
         eprintln!("Skipping GPU test: no headless wgpu adapter available");
         return;
@@ -867,6 +872,7 @@ fn fs_sm3_dynamic_lights_gpu_64_light_budget_reaches_slot_40_and_caps_at_64() {
 
 #[test]
 fn fs_sm3_dynamic_lights_gpu_has_lm_skips_baked_static_and_scales_unlightmapped() {
+    let _gpu_guard = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(harness) = Sm3DynamicLightHarness::new() else {
         eprintln!("Skipping GPU test: no headless wgpu adapter available");
         return;
