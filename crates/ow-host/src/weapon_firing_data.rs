@@ -80,6 +80,30 @@ pub const DEFAULT_TEDIORE_SPLASH_RADIUS_UU: f64 = 120.0;
 /// Default Dahl ADS burst round count when a Dahl weapon omits `AutomaticBurstCount` (host fallback, UNVERIFIED).
 pub const DEFAULT_DAHL_ADS_BURST_COUNT: i32 = 3;
 
+/// Minimum sanitized projectile lifetime in seconds (host numeric guard, UNVERIFIED).
+pub const MIN_PROJECTILE_LIFETIME_S: f64 = 0.05;
+
+/// Strict maximum sanitized projectile lifetime in seconds so no projectile leaks indefinitely (host guard, UNVERIFIED).
+pub const MAX_PROJECTILE_LIFETIME_S: f64 = 12.0;
+
+/// Strict maximum sanitized splash explosion radius in uu (host numeric guard, UNVERIFIED).
+pub const MAX_SPLASH_RADIUS_UU: f64 = 2_000.0;
+
+/// Strict maximum absolute `AirFriction` magnitude (`1/s`) admitted into simulation (host numeric guard, UNVERIFIED).
+pub const MAX_AIR_FRICTION_ABS: f64 = 200.0;
+
+/// Strict maximum projectile gravity multiplier (`* 1000 uu/s^2`) admitted into simulation (host guard, UNVERIFIED).
+pub const MAX_GRAVITY_SCALE: f64 = 10.0;
+
+/// Strict maximum trace / projectile range in uu (host numeric guard, UNVERIFIED).
+pub const MAX_PROJECTILE_RANGE_UU: f64 = 1_000_000.0;
+
+/// Default fuse / lifetime for a Tediore reload-thrown weapon projectile in seconds (host bound, UNVERIFIED).
+pub const DEFAULT_TEDIORE_THROW_LIFETIME_S: f64 = 6.0;
+
+/// Clean-room Maliwan elemental status proc chance bonus multiplier (`+30%`; `UNVERIFIED` host tuning).
+pub const MALIWAN_ELEMENTAL_PROC_BONUS_SCALE: f64 = 1.30;
+
 /// Small files at or below 256 KiB include a full FNV-1a content fingerprint in cache keys so rapid in-place
 /// same-size synthetic rewrites within one filesystem `mtime` clock tick never collide (host cache tuning
 /// constant, UNVERIFIED).
@@ -221,6 +245,51 @@ impl Default for SplashSpec {
     }
 }
 
+impl SplashSpec {
+    /// Returns a finite, bounds-clamped copy of this splash spec, or `None` when `radius` is non-finite or `<= 0.0`
+    /// (`UNVERIFIED` host physics safety guard).
+    pub fn sanitized(self) -> Option<Self> {
+        if !(self.radius.is_finite() && self.radius > 0.0) {
+            return None;
+        }
+        let max_r = if self.falloff.max_damage_radius.is_finite() {
+            self.falloff.max_damage_radius.clamp(0.0, 1.0)
+        } else {
+            0.2
+        };
+        let min_r = if self.falloff.min_damage_radius.is_finite() {
+            self.falloff.min_damage_radius.clamp(max_r, 1.0)
+        } else {
+            max_r.max(0.8)
+        };
+        let min_pct = if self.falloff.min_damage_percent.is_finite() {
+            self.falloff.min_damage_percent.clamp(0.0, 1.0)
+        } else {
+            0.2
+        };
+        Some(Self {
+            radius: self.radius.clamp(1.0, MAX_SPLASH_RADIUS_UU),
+            damage_scale: if self.damage_scale.is_finite() && self.damage_scale >= 0.0 {
+                self.damage_scale.clamp(0.0, 100.0)
+            } else {
+                0.0
+            },
+            full_damage: self.full_damage,
+            falloff: Falloff {
+                max_damage_radius: max_r,
+                min_damage_radius: min_r,
+                min_damage_percent: min_pct,
+            },
+            momentum: if self.momentum.is_finite() && self.momentum >= 0.0 {
+                self.momentum.clamp(0.0, 200_000.0)
+            } else {
+                0.0
+            },
+            element: self.element,
+        })
+    }
+}
+
 /// Elemental status effect specification attached to a weapon's hits (`StatusEffectDefinition` + card evaluation).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StatusEffectSpec {
@@ -312,6 +381,44 @@ impl TedioreThrowSpec {
     /// Enabled Tediore reload-throw defaults matching `WEAPON_PROJECTILES.md:61,73`.
     pub fn default_enabled() -> Self {
         Self { enabled: true, ..Self::default() }
+    }
+
+    /// Returns a finite, bounds-clamped copy of this Tediore throw specification (`UNVERIFIED` host physics guard).
+    pub fn sanitized(self) -> Self {
+        Self {
+            enabled: self.enabled,
+            speed: if self.speed.is_finite() && self.speed > 0.0 {
+                self.speed.clamp(50.0, 250_000.0)
+            } else {
+                DEFAULT_TEDIORE_THROW_SPEED_UU_S
+            },
+            gravity_scale: if self.gravity_scale.is_finite() && self.gravity_scale >= 0.0 {
+                self.gravity_scale.clamp(0.0, MAX_GRAVITY_SCALE)
+            } else {
+                DEFAULT_TEDIORE_GRAVITY_SCALE
+            },
+            splash_radius: if self.splash_radius.is_finite() && self.splash_radius > 0.0 {
+                self.splash_radius.clamp(1.0, MAX_SPLASH_RADIUS_UU)
+            } else {
+                DEFAULT_TEDIORE_SPLASH_RADIUS_UU
+            },
+            direct_fraction: if self.direct_fraction.is_finite() {
+                self.direct_fraction.clamp(0.0, 1.0)
+            } else {
+                0.5
+            },
+            splash_fraction: if self.splash_fraction.is_finite() {
+                self.splash_fraction.clamp(0.0, 1.0)
+            } else {
+                0.5
+            },
+            upward_velocity_bonus: if self.upward_velocity_bonus.is_finite() {
+                self.upward_velocity_bonus.clamp(-5_000.0, 5_000.0)
+            } else {
+                0.0
+            },
+            full_damage: self.full_damage,
+        }
     }
 }
 
@@ -429,6 +536,212 @@ impl WeaponFiringProfile {
             zoom_fire_interval_scale: 1.0,
             zoom_spread_scale: 1.0,
         }
+    }
+
+    /// Clean-room Torgue accelerating gyrojet profile (`LightBullet` with negative `air_friction`, zero gravity,
+    /// `DamageElement::Explosive`, and explosive splash radius; `UNVERIFIED` host preset).
+    pub fn torgue_gyrojet(
+        speed_uu_s: f64,
+        air_friction: f64,
+        splash_radius_uu: f64,
+        splash_damage_scale: f64,
+    ) -> Self {
+        let speed = if speed_uu_s.is_finite() && speed_uu_s > 0.0 {
+            speed_uu_s.clamp(100.0, 250_000.0)
+        } else {
+            1_000.0
+        };
+        let friction = if air_friction.is_finite() {
+            air_friction.clamp(-MAX_AIR_FRICTION_ABS, -0.5)
+        } else {
+            -10.0
+        };
+        let radius = if splash_radius_uu.is_finite() && splash_radius_uu > 0.0 {
+            splash_radius_uu.clamp(1.0, MAX_SPLASH_RADIUS_UU)
+        } else {
+            100.0
+        };
+        let scale = if splash_damage_scale.is_finite() && splash_damage_scale >= 0.0 {
+            splash_damage_scale.clamp(0.0, 10.0)
+        } else {
+            1.0
+        };
+        Self {
+            fire_kind: WeaponFireKind::LightBullet,
+            speed_uu_s: speed,
+            air_friction: friction,
+            gravity_scale: 0.0,
+            element: DamageElement::Explosive,
+            impact_splash: Some(SplashSpec {
+                radius,
+                damage_scale: scale,
+                full_damage: false,
+                falloff: Falloff {
+                    max_damage_radius: 0.3,
+                    min_damage_radius: 0.9,
+                    min_damage_percent: 0.6,
+                },
+                momentum: 10_000.0,
+                element: DamageElement::Explosive,
+            }),
+            ..Self::default_hitscan()
+        }
+    }
+
+    /// Clean-room Maliwan elemental splash projectile profile (`LightBullet` carrying `element`, full-damage
+    /// elemental impact splash, and optional elemental status spec; `UNVERIFIED` host preset).
+    pub fn maliwan_elemental_splash(
+        element: DamageElement,
+        speed_uu_s: f64,
+        splash_radius_uu: f64,
+        splash_damage_scale: f64,
+        status: Option<StatusEffectSpec>,
+    ) -> Self {
+        let elem = if element.has_status_effect() {
+            element
+        } else {
+            DamageElement::Fire
+        };
+        let speed = if speed_uu_s.is_finite() && speed_uu_s > 0.0 {
+            speed_uu_s.clamp(100.0, 250_000.0)
+        } else {
+            DEFAULT_LIGHT_BULLET_SPEED_UU_S
+        };
+        let radius = if splash_radius_uu.is_finite() && splash_radius_uu > 0.0 {
+            splash_radius_uu.clamp(1.0, MAX_SPLASH_RADIUS_UU)
+        } else {
+            106.0
+        };
+        let scale = if splash_damage_scale.is_finite() && splash_damage_scale >= 0.0 {
+            splash_damage_scale.clamp(0.0, 10.0)
+        } else {
+            0.80
+        };
+        Self {
+            fire_kind: WeaponFireKind::LightBullet,
+            speed_uu_s: speed,
+            air_friction: 0.0,
+            gravity_scale: 0.0,
+            element: elem,
+            impact_splash: Some(SplashSpec {
+                radius,
+                damage_scale: scale,
+                full_damage: true,
+                falloff: Falloff::default(),
+                momentum: 0.0,
+                element: elem,
+            }),
+            status,
+            zoomed_recoil_anim_scale: 0.9,
+            ..Self::default_hitscan()
+        }
+    }
+
+    /// Returns a finite, strictly bounds-clamped copy of this firing profile (`UNVERIFIED` host physics guard).
+    pub fn sanitized(&self) -> Self {
+        let mut out = self.clone();
+        out.speed_uu_s = match out.fire_kind {
+            WeaponFireKind::InstantHit | WeaponFireKind::Beam => {
+                if out.speed_uu_s.is_finite() && out.speed_uu_s >= 0.0 {
+                    out.speed_uu_s.min(250_000.0)
+                } else {
+                    0.0
+                }
+            }
+            WeaponFireKind::LightBullet => {
+                if out.speed_uu_s.is_finite() && out.speed_uu_s > 0.0 {
+                    out.speed_uu_s.min(250_000.0)
+                } else {
+                    DEFAULT_LIGHT_BULLET_SPEED_UU_S
+                }
+            }
+            WeaponFireKind::RocketProjectile => {
+                if out.speed_uu_s.is_finite() && out.speed_uu_s > 0.0 {
+                    out.speed_uu_s.min(250_000.0)
+                } else {
+                    DEFAULT_ROCKET_SPEED_UU_S
+                }
+            }
+        };
+        out.air_friction = if out.air_friction.is_finite() {
+            out.air_friction.clamp(-MAX_AIR_FRICTION_ABS, MAX_AIR_FRICTION_ABS)
+        } else {
+            0.0
+        };
+        out.gravity_scale = if out.gravity_scale.is_finite() && out.gravity_scale >= 0.0 {
+            out.gravity_scale.clamp(0.0, MAX_GRAVITY_SCALE)
+        } else {
+            0.0
+        };
+        for a in &mut out.acceleration_uu_s2 {
+            if !a.is_finite() {
+                *a = 0.0;
+            } else {
+                *a = a.clamp(-50_000.0, 50_000.0);
+            }
+        }
+        out.trace_extent_uu = if out.trace_extent_uu.is_finite() && out.trace_extent_uu >= 0.0 {
+            out.trace_extent_uu.clamp(0.0, 250.0)
+        } else {
+            0.0
+        };
+        out.max_range_uu = if out.max_range_uu.is_finite() && out.max_range_uu > 0.0 {
+            out.max_range_uu.clamp(1.0, MAX_PROJECTILE_RANGE_UU)
+        } else {
+            DEFAULT_MAX_RANGE_UU
+        };
+        out.max_lifetime_s = if out.max_lifetime_s.is_finite() && out.max_lifetime_s > 0.0 {
+            out.max_lifetime_s.clamp(MIN_PROJECTILE_LIFETIME_S, MAX_PROJECTILE_LIFETIME_S)
+        } else {
+            DEFAULT_PROJECTILE_LIFETIME_S
+        };
+        out.impact_splash = out.impact_splash.and_then(SplashSpec::sanitized);
+        out.status = out.status.and_then(|mut st| {
+            if !st.element.has_status_effect() || !st.duration_s.is_finite() || st.duration_s <= 0.0 {
+                return None;
+            }
+            st.duration_s = st.duration_s.clamp(0.05, 60.0);
+            st.dps = if st.dps.is_finite() && st.dps >= 0.0 { st.dps } else { 0.0 };
+            st.base_chance = if st.base_chance.is_finite() {
+                st.base_chance.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            Some(st)
+        });
+        out.split_after_s = out.split_after_s.and_then(|(delay, count, spread)| {
+            if delay.is_finite() && delay >= 0.0 && count > 0 && spread.is_finite() && spread >= 0.0 {
+                Some((delay.clamp(0.0, out.max_lifetime_s), count.min(32), spread.clamp(0.0, 180.0)))
+            } else {
+                None
+            }
+        });
+        out.quirks.tediore_reload_throw = out.quirks.tediore_reload_throw.sanitized();
+        out.reload_complete_percent = if out.reload_complete_percent.is_finite()
+            && out.reload_complete_percent > 0.0
+            && out.reload_complete_percent <= 1.0
+        {
+            out.reload_complete_percent
+        } else {
+            0.75
+        };
+        out.zoomed_recoil_anim_scale = if out.zoomed_recoil_anim_scale.is_finite() {
+            out.zoomed_recoil_anim_scale.clamp(0.0, 2.0)
+        } else {
+            0.1
+        };
+        out.zoom_fire_interval_scale =
+            if out.zoom_fire_interval_scale.is_finite() && out.zoom_fire_interval_scale > 0.0 {
+                out.zoom_fire_interval_scale.clamp(0.05, 4.0)
+            } else {
+                1.0
+            };
+        out.zoom_spread_scale = if out.zoom_spread_scale.is_finite() && out.zoom_spread_scale > 0.0 {
+            out.zoom_spread_scale.clamp(0.05, 4.0)
+        } else {
+            1.0
+        };
+        out
     }
 }
 

@@ -52,7 +52,9 @@ use crate::movement::geom::{V3, add, dot, is_finite, length, normalize, scale, s
 use crate::vfx::VfxElement;
 use crate::weapon::{MAX_HOST_PELLETS, PawnShotHit, PawnTarget, TraceTarget, apply_spread_to_aim, ray_intersect_shape};
 use crate::weapon_firing_data::{
-    DamageElement, SplashSpec, StatusEffectSpec, TedioreThrowSpec, WeaponFireKind, WeaponFiringProfile,
+    DEFAULT_TEDIORE_THROW_LIFETIME_S, DamageElement, MAX_AIR_FRICTION_ABS, MAX_GRAVITY_SCALE,
+    MAX_PROJECTILE_LIFETIME_S, MAX_SPLASH_RADIUS_UU, MIN_PROJECTILE_LIFETIME_S, SplashSpec, StatusEffectSpec,
+    TedioreThrowSpec, WeaponFireKind, WeaponFiringProfile,
 };
 
 /// Hard cap on simultaneously simulated projectiles in [`ProjectileWorld`] (host memory/CPU bound, UNVERIFIED).
@@ -64,6 +66,19 @@ pub const MAX_ACTIVE_EFFECTS_PER_TARGET: usize = 16;
 /// Finite velocity safety cap in uu/s for accelerating negative-`AirFriction` projectiles (live gyrojets reached
 /// `120_000 uu/s` uncapped in `WEAPON_PROJECTILES.md:59`; cap is a host numeric guard, UNVERIFIED).
 pub const MAX_PROJECTILE_SPEED_UU_S: f64 = 250_000.0;
+
+/// Maximum `dt` accepted per [`ProjectileWorld::step`] call before clamping (host hitch guard, UNVERIFIED).
+pub const MAX_PROJECTILE_STEP_DT_S: f64 = 30.0;
+
+/// Maximum substep size used when a single [`ProjectileWorld::step`] call exceeds `0.10 s` (host hitch guard, UNVERIFIED).
+pub const MAX_PROJECTILE_SUBSTEP_S: f64 = 0.05;
+
+/// Default fixed physics tick (`1 / 60 s`) for [`ProjectileWorld::step_fixed`] guaranteeing identical trajectories
+/// across `60 Hz`, `144 Hz`, and `240 Hz` framerates including accelerating gyrojets (`UNVERIFIED` host step).
+pub const PROJECTILE_FIXED_STEP_S: f64 = 1.0 / 60.0;
+
+/// Upper bound on fixed substeps executed in a single [`ProjectileWorld::step_fixed`] call (`UNVERIFIED` host guard).
+pub const MAX_PROJECTILE_FIXED_STEPS_PER_CALL: usize = 600;
 
 /// Base UE3/BL2 gravity acceleration for thrown/arcing projectiles, uu/s^2 (live Tediore pistol throw measured `vz`
 /// slope `-850 = 0.85 * 1000`, `WEAPON_PROJECTILES.md:61`).
@@ -513,6 +528,59 @@ pub enum ProjectileVisualStyle {
     BulletTracer,
 }
 
+/// Clean-room elemental & manufacturer projectile trail rendering metadata derived from a live projectile or
+/// [`ProjectileRenderSample`] (`UNVERIFIED` host visual classification).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ElementalTrailMetadata {
+    pub element: DamageElement,
+    pub visual_style: ProjectileVisualStyle,
+    /// Distinct sRGB core trail tint `[r, g, b]` in `0.0..=1.0`.
+    pub trail_rgb: [f32; 3],
+    /// Outer emissive glow intensity multiplier (`>= 0.0`).
+    pub glow_intensity: f32,
+    /// Suggested world-space ribbon width in uu (`> 0.0`).
+    pub trail_width_uu: f32,
+    /// True when this projectile carries a distinct elemental splash aura (e.g. Maliwan elemental bolts).
+    pub has_elemental_splash_aura: bool,
+    /// True when this projectile leaves a rocket/gyrojet exhaust smoke trail (e.g. Torgue gyrojets & rockets).
+    pub has_smoke_trail: bool,
+}
+
+/// Computes distinct [`ElementalTrailMetadata`] for a projectile's element, visual style, and splash capability
+/// (`UNVERIFIED` host visual metadata).
+pub const fn elemental_trail_metadata_for(
+    element: DamageElement,
+    visual_style: ProjectileVisualStyle,
+    has_splash: bool,
+) -> ElementalTrailMetadata {
+    let trail_rgb = match element {
+        DamageElement::Fire => [1.0, 0.36, 0.08],
+        DamageElement::Shock => [0.18, 0.72, 1.0],
+        DamageElement::Corrosive => [0.35, 0.96, 0.16],
+        DamageElement::Slag => [0.72, 0.18, 1.0],
+        DamageElement::Explosive => [1.0, 0.68, 0.12],
+        DamageElement::Normal => [1.0, 0.92, 0.72],
+    };
+    let (glow_intensity, trail_width_uu, has_smoke_trail) = match visual_style {
+        ProjectileVisualStyle::TorgueGyrojet => (2.4, 5.5, true),
+        ProjectileVisualStyle::Rocket => (2.2, 8.0, true),
+        ProjectileVisualStyle::TedioreThrow => (1.8, 6.0, true),
+        ProjectileVisualStyle::ElementalPlasma => (2.0, 4.5, false),
+        ProjectileVisualStyle::BulletTracer => (1.0, 1.6, false),
+    };
+    let has_elemental_splash_aura =
+        element.has_status_effect() && (has_splash || matches!(visual_style, ProjectileVisualStyle::ElementalPlasma));
+    ElementalTrailMetadata {
+        element,
+        visual_style,
+        trail_rgb,
+        glow_intensity,
+        trail_width_uu,
+        has_elemental_splash_aura,
+        has_smoke_trail,
+    }
+}
+
 /// True when `profile` launches a Torgue-style rocket-propelled gyrojet or explosive round
 /// (`WeaponFireKind::LightBullet` with accelerating negative `air_friction < 0.0` or
 /// `DamageElement::Explosive`; `UNVERIFIED` host visual classification).
@@ -582,6 +650,11 @@ impl ActiveProjectile {
                 }
             }
         }
+    }
+
+    /// Returns distinct elemental & manufacturer trail metadata for this in-flight projectile (`UNVERIFIED`).
+    pub fn elemental_trail_metadata(&self) -> ElementalTrailMetadata {
+        elemental_trail_metadata_for(self.element, self.visual_style(), self.splash.is_some())
     }
 }
 
@@ -657,6 +730,19 @@ impl ProjectileRenderSample {
                 }
             }
         }
+    }
+
+    /// Returns distinct elemental & manufacturer trail metadata for this render sample (`UNVERIFIED`).
+    pub fn elemental_trail_metadata(&self) -> ElementalTrailMetadata {
+        let style = self.visual_style();
+        let has_splash = matches!(
+            style,
+            ProjectileVisualStyle::TorgueGyrojet
+                | ProjectileVisualStyle::Rocket
+                | ProjectileVisualStyle::TedioreThrow
+                | ProjectileVisualStyle::ElementalPlasma
+        );
+        elemental_trail_metadata_for(self.element, style, has_splash)
     }
 }
 
@@ -1128,6 +1214,8 @@ pub struct ProjectileWorld {
     /// `instigator_self_damage_scale` (`WillowProjectile.bCauseRadiusDamageToInstigator` + `WillowPawn.AdjustDamage`)
     /// plus full radial knockback (default `false` for backwards compatibility with existing host tests).
     allow_instigator_self_damage: bool,
+    /// Residual time accumulator for [`ProjectileWorld::step_fixed`] (`UNVERIFIED` host fixed-step accumulator).
+    fixed_accum_s: f64,
 }
 
 impl ProjectileWorld {
@@ -1136,6 +1224,7 @@ impl ProjectileWorld {
             next_id: 1,
             projectiles: Vec::new(),
             allow_instigator_self_damage: false,
+            fixed_accum_s: 0.0,
         }
     }
 
@@ -1442,6 +1531,7 @@ impl ProjectileWorld {
 
     pub fn clear(&mut self) {
         self.projectiles.clear();
+        self.fixed_accum_s = 0.0;
     }
 
     fn alloc_id(&mut self) -> u64 {
@@ -1556,20 +1646,26 @@ impl ProjectileWorld {
             0.0
         };
         let range = if profile.max_range_uu.is_finite() && profile.max_range_uu > 0.0 {
-            profile.max_range_uu
+            profile.max_range_uu.min(crate::weapon_firing_data::MAX_PROJECTILE_RANGE_UU)
         } else {
             crate::weapon_firing_data::DEFAULT_MAX_RANGE_UU
         };
         let lifetime = if profile.max_lifetime_s.is_finite() && profile.max_lifetime_s > 0.0 {
-            profile.max_lifetime_s
+            profile.max_lifetime_s.clamp(MIN_PROJECTILE_LIFETIME_S, MAX_PROJECTILE_LIFETIME_S)
         } else {
             crate::weapon_firing_data::DEFAULT_PROJECTILE_LIFETIME_S
         };
+        let clean_spread = if spread_degrees.is_finite() && spread_degrees > 0.0 {
+            spread_degrees.min(180.0)
+        } else {
+            0.0
+        };
+        let clean_splash = profile.impact_splash.and_then(SplashSpec::sanitized);
 
         report.pellet_directions.reserve(count);
 
         for pellet_index in 0..count {
-            let offset = sample_pellet_offset(&profile.pattern, spread_degrees, pattern_index, rng);
+            let offset = sample_pellet_offset(&profile.pattern, clean_spread, pattern_index, rng);
             let dir = apply_spread_to_aim(view, offset);
             report.pellet_directions.push(dir);
 
@@ -1590,7 +1686,7 @@ impl ProjectileWorld {
                     let mut explosion_vfx = None;
                     let (end_point, direct_hit) = match hit {
                         Some(TraceTarget::Pawn(ph)) => {
-                            if let Some(spec) = profile.impact_splash {
+                            if let Some(spec) = clean_splash {
                                 evaluate_splash_impl(
                                     id,
                                     ProjectileKind::LightBullet,
@@ -1632,7 +1728,7 @@ impl ProjectileWorld {
                             )
                         }
                         Some(TraceTarget::World(wh)) => {
-                            if let Some(spec) = profile.impact_splash {
+                            if let Some(spec) = clean_splash {
                                 evaluate_splash_impl(
                                     id,
                                     ProjectileKind::LightBullet,
@@ -1704,9 +1800,13 @@ impl ProjectileWorld {
                         pos: origin,
                         prev_pos: origin,
                         vel: scale(dir, speed),
-                        air_friction: if profile.air_friction.is_finite() { profile.air_friction } else { 0.0 },
-                        gravity_uu_s2: if profile.gravity_scale.is_finite() {
-                            profile.gravity_scale * GRAVITY_BASE_UU_S2
+                        air_friction: if profile.air_friction.is_finite() {
+                            profile.air_friction.clamp(-MAX_AIR_FRICTION_ABS, MAX_AIR_FRICTION_ABS)
+                        } else {
+                            0.0
+                        },
+                        gravity_uu_s2: if profile.gravity_scale.is_finite() && profile.gravity_scale >= 0.0 {
+                            profile.gravity_scale.clamp(0.0, MAX_GRAVITY_SCALE) * GRAVITY_BASE_UU_S2
                         } else {
                             0.0
                         },
@@ -1716,13 +1816,13 @@ impl ProjectileWorld {
                             [0.0; 3]
                         },
                         trace_extent_uu: if profile.trace_extent_uu.is_finite() && profile.trace_extent_uu > 0.0 {
-                            profile.trace_extent_uu
+                            profile.trace_extent_uu.clamp(0.0, 250.0)
                         } else {
                             0.0
                         },
                         damage,
                         element: profile.element,
-                        splash: profile.impact_splash,
+                        splash: clean_splash,
                         status: profile.status,
                         max_bounces: profile.max_bounces,
                         bounces_done: 0,
@@ -1731,8 +1831,8 @@ impl ProjectileWorld {
                         split_after_s: profile.split_after_s,
                         owner_pawn,
                         splash_damage_override: None,
-                        splash_only: kind == ProjectileKind::Rocket && profile.impact_splash.is_some(),
-                        cause_radius_damage_to_instigator: profile.impact_splash.is_some(),
+                        splash_only: kind == ProjectileKind::Rocket && clean_splash.is_some(),
+                        cause_radius_damage_to_instigator: clean_splash.is_some(),
                         instigator_self_damage_scale: DEFAULT_ROCKET_SELF_DAMAGE_SCALE,
                     };
                     report.spawned_ids.push(self.push_bounded(proj));
@@ -1757,42 +1857,70 @@ impl ProjectileWorld {
         status: Option<StatusEffectSpec>,
         owner_pawn: Option<ObjRef>,
     ) -> Option<u64> {
-        if !spec.enabled || rounds_left <= 0 || !is_finite(origin) || !(card_damage.is_finite() && card_damage >= 0.0) {
+        self.spawn_tediore_throw_with_scale_and_fuse(
+            spec,
+            origin,
+            direction,
+            rounds_left,
+            card_damage,
+            DEFAULT_TEDIORE_THROW_LIFETIME_S,
+            element,
+            status,
+            owner_pawn,
+        )
+    }
+
+    /// Launches a Tediore reload-throw projectile whose total explosion damage scales linearly as
+    /// `remaining_ammo * per_bullet_scale`, with an explicit bounded fuse lifetime `fuse_s` so the thrown gun
+    /// detonates with explosive splash on either impact OR fuse expiry (`UNVERIFIED` host fuse extension of live
+    /// `WEAPON_PROJECTILES.md:61,73`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_tediore_throw_with_scale_and_fuse(
+        &mut self,
+        spec: &TedioreThrowSpec,
+        origin: V3,
+        direction: V3,
+        remaining_ammo: i32,
+        per_bullet_scale: f64,
+        fuse_s: f64,
+        element: DamageElement,
+        status: Option<StatusEffectSpec>,
+        owner_pawn: Option<ObjRef>,
+    ) -> Option<u64> {
+        if !spec.enabled
+            || remaining_ammo <= 0
+            || !is_finite(origin)
+            || !(per_bullet_scale.is_finite() && per_bullet_scale >= 0.0)
+        {
             return None;
         }
         let dir = normalize(direction)?;
-        let speed = if spec.speed.is_finite() && spec.speed > 0.0 {
-            spec.speed.min(MAX_PROJECTILE_SPEED_UU_S)
-        } else {
-            crate::weapon_firing_data::DEFAULT_TEDIORE_THROW_SPEED_UU_S
-        };
-        let total_damage = card_damage * f64::from(rounds_left);
-        let direct_frac = if spec.direct_fraction.is_finite() {
-            spec.direct_fraction.clamp(0.0, 1.0)
-        } else {
-            0.5
-        };
-        let splash_frac = if spec.splash_fraction.is_finite() {
-            spec.splash_fraction.clamp(0.0, 1.0)
-        } else {
-            0.5
-        };
-        let direct_damage = total_damage * direct_frac;
-        let splash_damage = total_damage * splash_frac;
-        let splash_radius = if spec.splash_radius.is_finite() && spec.splash_radius > 0.0 {
-            spec.splash_radius
-        } else {
-            crate::weapon_firing_data::DEFAULT_TEDIORE_SPLASH_RADIUS_UU
-        };
+        let clean = spec.sanitized();
+        let total_damage = per_bullet_scale * f64::from(remaining_ammo);
+        if !total_damage.is_finite() || total_damage < 0.0 {
+            return None;
+        }
+        let direct_damage = total_damage * clean.direct_fraction;
+        let splash_damage = total_damage * clean.splash_fraction;
         let throw_element = if element == DamageElement::Normal {
             DamageElement::Explosive
         } else {
             element
         };
-        let mut vel = scale(dir, speed);
-        if spec.upward_velocity_bonus.is_finite() {
-            vel[2] += spec.upward_velocity_bonus;
+        let mut vel = scale(dir, clean.speed.min(MAX_PROJECTILE_SPEED_UU_S));
+        vel[2] += clean.upward_velocity_bonus;
+        let speed_mag = length(vel);
+        if !speed_mag.is_finite() {
+            return None;
         }
+        if speed_mag > MAX_PROJECTILE_SPEED_UU_S {
+            vel = scale(vel, MAX_PROJECTILE_SPEED_UU_S / speed_mag);
+        }
+        let lifetime = if fuse_s.is_finite() && fuse_s > 0.0 {
+            fuse_s.clamp(MIN_PROJECTILE_LIFETIME_S, MAX_PROJECTILE_LIFETIME_S)
+        } else {
+            DEFAULT_TEDIORE_THROW_LIFETIME_S
+        };
         let id = self.alloc_id();
         let proj = ActiveProjectile {
             id,
@@ -1801,19 +1929,15 @@ impl ProjectileWorld {
             prev_pos: origin,
             vel,
             air_friction: 0.0,
-            gravity_uu_s2: if spec.gravity_scale.is_finite() {
-                spec.gravity_scale * GRAVITY_BASE_UU_S2
-            } else {
-                crate::weapon_firing_data::DEFAULT_TEDIORE_GRAVITY_SCALE * GRAVITY_BASE_UU_S2
-            },
+            gravity_uu_s2: clean.gravity_scale * GRAVITY_BASE_UU_S2,
             acceleration_uu_s2: [0.0; 3],
             trace_extent_uu: 0.0,
             damage: direct_damage,
             element: throw_element,
             splash: Some(SplashSpec {
-                radius: splash_radius,
+                radius: clean.splash_radius,
                 damage_scale: 1.0,
-                full_damage: spec.full_damage,
+                full_damage: clean.full_damage,
                 falloff: EXPLOSIVE_FALLOFF,
                 momentum: 0.0,
                 element: throw_element,
@@ -1822,7 +1946,7 @@ impl ProjectileWorld {
             max_bounces: 0,
             bounces_done: 0,
             age_s: 0.0,
-            max_lifetime_s: 6.0,
+            max_lifetime_s: lifetime,
             split_after_s: None,
             owner_pawn,
             splash_damage_override: Some(splash_damage),
@@ -1831,6 +1955,29 @@ impl ProjectileWorld {
             instigator_self_damage_scale: DEFAULT_TEDIORE_SELF_DAMAGE_SCALE,
         };
         Some(self.push_bounded(proj))
+    }
+
+    /// Launches a Tediore reload-throw projectile directly from a [`crate::weapon::TedioreThrowRequest`],
+    /// supporting both remaining-ammo throws (`rounds_left > 0`) and an optional explicit fuse lifetime (`UNVERIFIED`).
+    pub fn spawn_tediore_throw_from_request(
+        &mut self,
+        req: &crate::weapon::TedioreThrowRequest,
+        origin: V3,
+        direction: V3,
+        fuse_s: Option<f64>,
+        owner_pawn: Option<ObjRef>,
+    ) -> Option<u64> {
+        self.spawn_tediore_throw_with_scale_and_fuse(
+            &req.spec,
+            origin,
+            direction,
+            req.rounds_left,
+            req.card_damage,
+            fuse_s.unwrap_or(DEFAULT_TEDIORE_THROW_LIFETIME_S),
+            req.element,
+            req.status,
+            owner_pawn,
+        )
     }
 
     /// Launches Boom's arcing explosive **Big Bertha** cannon shell (`ProjectileKind::CannonShell`) from `origin`
@@ -1957,12 +2104,127 @@ impl ProjectileWorld {
         self.step_impl(dt, collision_world, pawn_targets, target_pair_crit, rng)
     }
 
+    /// Advances active projectiles using a deterministic fixed-timestep accumulator (`fixed_dt`, e.g.
+    /// [`PROJECTILE_FIXED_STEP_S`]) so `60 Hz`, `144 Hz`, and `240 Hz` framerates produce identical trajectories
+    /// across ballistic arcs, Tediore throws, bounces, splits, AND accelerating Torgue gyrojets (`UNVERIFIED`).
+    pub fn step_fixed(
+        &mut self,
+        dt: f64,
+        fixed_dt: f64,
+        collision_world: &CollisionWorld,
+        pawn_targets: &[PawnTarget],
+        rng: &mut GameRng,
+    ) -> ProjectileStepReport {
+        self.step_fixed_impl(dt, fixed_dt, collision_world, pawn_targets, target_pair_plain, rng)
+    }
+
+    /// Fixed-timestep variant of [`Self::step_with_crit`] guaranteeing identical trajectories across `60 Hz`,
+    /// `144 Hz`, and `240 Hz` framerates (`UNVERIFIED`).
+    pub fn step_fixed_with_crit(
+        &mut self,
+        dt: f64,
+        fixed_dt: f64,
+        collision_world: &CollisionWorld,
+        pawn_targets: &[PawnCritTarget],
+        rng: &mut GameRng,
+    ) -> ProjectileStepReport {
+        self.step_fixed_impl(dt, fixed_dt, collision_world, pawn_targets, target_pair_crit, rng)
+    }
+
+    fn step_fixed_impl<T, F>(
+        &mut self,
+        dt: f64,
+        fixed_dt: f64,
+        collision_world: &CollisionWorld,
+        pawn_targets: &[T],
+        as_target: F,
+        rng: &mut GameRng,
+    ) -> ProjectileStepReport
+    where
+        F: Fn(&T) -> (&PawnTarget, &[([f32; 3], f32)]),
+    {
+        let mut combined = ProjectileStepReport::default();
+        if !(dt.is_finite() && dt > 0.0) {
+            return combined;
+        }
+        let h = if fixed_dt.is_finite() && fixed_dt > 0.0 {
+            fixed_dt.clamp(1e-4, MAX_PROJECTILE_SUBSTEP_S)
+        } else {
+            PROJECTILE_FIXED_STEP_S
+        };
+        if !self.fixed_accum_s.is_finite() || self.fixed_accum_s < 0.0 {
+            self.fixed_accum_s = 0.0;
+        }
+        self.fixed_accum_s = (self.fixed_accum_s + dt.min(MAX_PROJECTILE_STEP_DT_S)).min(MAX_PROJECTILE_STEP_DT_S);
+        let eps = 1e-9;
+        let mut ticks = 0usize;
+        while self.fixed_accum_s + eps >= h && ticks < MAX_PROJECTILE_FIXED_STEPS_PER_CALL {
+            self.fixed_accum_s = (self.fixed_accum_s - h).max(0.0);
+            ticks += 1;
+            let sub = self.step_single_impl(h, collision_world, pawn_targets, &as_target, rng);
+            combined.direct_hits.extend(sub.direct_hits);
+            combined.splash_hits.extend(sub.splash_hits);
+            combined.explosions.extend(sub.explosions);
+            combined.bounced_ids.extend(sub.bounced_ids);
+            combined.split_parent_ids.extend(sub.split_parent_ids);
+            combined.expired_ids.extend(sub.expired_ids);
+            if self.projectiles.is_empty() {
+                break;
+            }
+        }
+        combined.render_samples.reserve(self.projectiles.len());
+        for p in &self.projectiles {
+            combined.render_samples.push(render_sample_of(p));
+        }
+        combined
+    }
+
     fn step_impl<T, F>(
         &mut self,
         dt: f64,
         collision_world: &CollisionWorld,
         pawn_targets: &[T],
         as_target: F,
+        rng: &mut GameRng,
+    ) -> ProjectileStepReport
+    where
+        F: Fn(&T) -> (&PawnTarget, &[([f32; 3], f32)]),
+    {
+        if !(dt.is_finite() && dt > 0.0) {
+            return ProjectileStepReport::default();
+        }
+        let clamped_dt = dt.min(MAX_PROJECTILE_STEP_DT_S);
+        if clamped_dt <= 0.100_001 {
+            return self.step_single_impl(clamped_dt, collision_world, pawn_targets, &as_target, rng);
+        }
+        let mut combined = ProjectileStepReport::default();
+        let mut rem = clamped_dt;
+        let mut substeps = 0usize;
+        while rem > 1e-9 && substeps < MAX_PROJECTILE_FIXED_STEPS_PER_CALL && !self.projectiles.is_empty() {
+            let chunk = rem.min(MAX_PROJECTILE_SUBSTEP_S);
+            rem -= chunk;
+            substeps += 1;
+            let sub = self.step_single_impl(chunk, collision_world, pawn_targets, &as_target, rng);
+            combined.direct_hits.extend(sub.direct_hits);
+            combined.splash_hits.extend(sub.splash_hits);
+            combined.explosions.extend(sub.explosions);
+            combined.bounced_ids.extend(sub.bounced_ids);
+            combined.split_parent_ids.extend(sub.split_parent_ids);
+            combined.expired_ids.extend(sub.expired_ids);
+        }
+        combined.render_samples.reserve(self.projectiles.len());
+        for p in &self.projectiles {
+            combined.render_samples.push(render_sample_of(p));
+        }
+        combined
+    }
+
+    fn step_single_impl<T, F>(
+        &mut self,
+        dt: f64,
+        collision_world: &CollisionWorld,
+        pawn_targets: &[T],
+        as_target: &F,
         rng: &mut GameRng,
     ) -> ProjectileStepReport
     where
@@ -1978,7 +2240,12 @@ impl ProjectileWorld {
         let mut spawned_children: Vec<ActiveProjectile> = Vec::new();
 
         for mut p in current {
+            if !is_finite(p.pos) || !is_finite(p.vel) || !p.age_s.is_finite() || !p.max_lifetime_s.is_finite() {
+                report.expired_ids.push(p.id);
+                continue;
+            }
             p.prev_pos = p.pos;
+            let prev_vel = p.vel;
 
             // 1. AirFriction (`WEAPON_PROJECTILES.md:59`, confirmed live): vel *= (1 - F * dt), clamped to finite cap.
             // Positive drag clamps at 0.0 so a large dt hitch never reverses projectile direction.
@@ -2006,7 +2273,15 @@ impl ProjectileWorld {
                 p.vel = scale(p.vel, MAX_PROJECTILE_SPEED_UU_S / speed);
             }
 
-            let next_pos = add(p.prev_pos, scale(p.vel, dt));
+            // Use exact trapezoidal position integration (`0.5 * (prev_vel + vel) * dt`) when `air_friction == 0.0`
+            // so parabolic gravity and constant-acceleration trajectories are framerate-exact across 60/144/240 Hz
+            // (`UNVERIFIED` host integrator); keep semi-implicit Euler for non-zero `AirFriction` light bullets.
+            let step_vel = if p.air_friction == 0.0 {
+                scale(add(prev_vel, p.vel), 0.5)
+            } else {
+                p.vel
+            };
+            let next_pos = add(p.prev_pos, scale(step_vel, dt));
             if !is_finite(next_pos) {
                 report.expired_ids.push(p.id);
                 continue;
@@ -2022,7 +2297,7 @@ impl ProjectileWorld {
                 sweep_segment_impl(
                     collision_world,
                     pawn_targets,
-                    &as_target,
+                    as_target,
                     p.prev_pos,
                     dir,
                     seg_len,
@@ -2078,7 +2353,7 @@ impl ProjectileWorld {
                                 self.allow_instigator_self_damage && p.cause_radius_damage_to_instigator,
                                 p.instigator_self_damage_scale,
                                 pawn_targets,
-                                &as_target,
+                                as_target,
                                 &mut report.splash_hits,
                             );
                             report.explosions.push(ExplosionVfxEvent {
@@ -2123,7 +2398,7 @@ impl ProjectileWorld {
                                 self.allow_instigator_self_damage && p.cause_radius_damage_to_instigator,
                                 p.instigator_self_damage_scale,
                                 pawn_targets,
-                                &as_target,
+                                as_target,
                                 &mut report.splash_hits,
                             );
                             report.explosions.push(ExplosionVfxEvent {
@@ -2184,7 +2459,7 @@ impl ProjectileWorld {
                         max_bounces: p.max_bounces.saturating_sub(p.bounces_done),
                         bounces_done: 0,
                         age_s: 0.0,
-                        max_lifetime_s: (p.max_lifetime_s - p.age_s).max(0.5),
+                        max_lifetime_s: (p.max_lifetime_s - p.age_s).clamp(0.5, MAX_PROJECTILE_LIFETIME_S),
                         split_after_s: None,
                         owner_pawn: p.owner_pawn,
                         splash_damage_override: p.splash_damage_override,
@@ -2197,8 +2472,35 @@ impl ProjectileWorld {
                 continue;
             }
 
-            // 5. Lifetime expiry.
-            if p.age_s >= p.max_lifetime_s {
+            // 5. Lifetime / fuse expiry: Tediore thrown weapons detonate with explosive splash on fuse expiry
+            //    (`UNVERIFIED` host fuse detonation).
+            if p.age_s + 1e-9 >= p.max_lifetime_s {
+                if p.kind == ProjectileKind::ThrownWeapon
+                    && let Some(spec) = p.splash
+                {
+                    let splash_dmg = p.splash_damage_override.unwrap_or(p.damage * spec.damage_scale);
+                    evaluate_splash_impl(
+                        p.id,
+                        p.kind,
+                        next_pos,
+                        &spec,
+                        splash_dmg,
+                        p.status,
+                        p.owner_pawn,
+                        self.allow_instigator_self_damage && p.cause_radius_damage_to_instigator,
+                        p.instigator_self_damage_scale,
+                        pawn_targets,
+                        as_target,
+                        &mut report.splash_hits,
+                    );
+                    report.explosions.push(ExplosionVfxEvent {
+                        origin: next_pos,
+                        normal: [0.0, 0.0, 1.0],
+                        radius: spec.radius,
+                        element: spec.element,
+                        kind: p.kind,
+                    });
+                }
                 report.expired_ids.push(p.id);
                 continue;
             }
@@ -3325,12 +3627,12 @@ impl Default for GrenadeSpec {
 }
 
 impl GrenadeSpec {
-    /// Returns a finite, non-negative sanitized copy of this grenade spec.
+    /// Returns a finite, non-negative, bounds-clamped copy of this grenade spec (`UNVERIFIED` host guard).
     pub fn sanitized(self) -> Self {
         Self {
             damage: if self.damage.is_finite() && self.damage > 0.0 { self.damage } else { 0.0 },
             blast_radius_uu: if self.blast_radius_uu.is_finite() && self.blast_radius_uu > 0.0 {
-                self.blast_radius_uu
+                self.blast_radius_uu.clamp(0.0, MAX_SPLASH_RADIUS_UU as f32)
             } else {
                 0.0
             },
@@ -4227,6 +4529,7 @@ impl GrenadePool {
 
             let mut detonate_immediately = false;
             if !g.landed {
+                let prev_vel = g.vel;
                 match g.spec.delivery {
                     GrenadeDelivery::Homing => {
                         let nearest = target_positions
@@ -4275,11 +4578,24 @@ impl GrenadePool {
                 }
                 g.vel = clamp_grenade_vel_f3(g.vel);
 
+                // Exact trapezoidal displacement for ballistic gravity arcs keeps 60/144/240 Hz parabolic flight
+                // consistent (`UNVERIFIED` host integrator).
+                let step_vel = match g.spec.delivery {
+                    GrenadeDelivery::Lobbed
+                    | GrenadeDelivery::Mirv
+                    | GrenadeDelivery::Standard
+                    | GrenadeDelivery::Rubberized => [
+                        0.5 * (prev_vel[0] + g.vel[0]),
+                        0.5 * (prev_vel[1] + g.vel[1]),
+                        0.5 * (prev_vel[2] + g.vel[2]),
+                    ],
+                    GrenadeDelivery::Homing | GrenadeDelivery::Longbow => g.vel,
+                };
                 let prev = g.pos;
                 let next = [
-                    prev[0] + g.vel[0] * step_dt,
-                    prev[1] + g.vel[1] * step_dt,
-                    prev[2] + g.vel[2] * step_dt,
+                    prev[0] + step_vel[0] * step_dt,
+                    prev[1] + step_vel[1] * step_dt,
+                    prev[2] + step_vel[2] * step_dt,
                 ];
                 if !is_finite_f3(next) {
                     continue;
@@ -4375,7 +4691,7 @@ impl GrenadePool {
                         g.vel = [0.0, 0.0, 0.0];
                         g.landed = true;
                     }
-                } else if g.vel[2] < 0.0 && prev[2] >= self.floor_z - 1.0 && next[2] <= self.floor_z {
+                } else if g.vel[2] < 0.0 && prev[2] >= self.floor_z - 1.0 && next[2] <= self.floor_z + 1e-3 {
                     g.pos = [next[0], next[1], self.floor_z];
                     g.vel[0] *= friction;
                     g.vel[1] *= friction;
