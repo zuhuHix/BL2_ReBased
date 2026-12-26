@@ -2625,7 +2625,7 @@ impl EarlyCampaignController {
     }
 
     pub(super) fn advance_hud_timers(&mut self, dt: f32) {
-        if dt <= 0.0 {
+        if !dt.is_finite() || dt <= 0.0 {
             return;
         }
         if self.world_discovery_remaining_sec > 0.0 {
@@ -4865,7 +4865,7 @@ impl EarlyCampaignController {
         let yaw_units = (f64::from(look_yaw) * 65536.0 / std::f64::consts::TAU) as i32;
         let fade_alpha = (1.0 - cs.elapsed_sec / 0.5).clamp(0.0, 1.0);
         Some(DirectorCameraState {
-            view_target: matinee_camera_sentinel_obj_ref(),
+            view_target: matinee_camera_sentinel_obj_ref()?,
             camera_group: match cs.active_camera_index {
                 0 => "Camera".to_string(),
                 1 => "Camera2".to_string(),

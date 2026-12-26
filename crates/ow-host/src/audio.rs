@@ -1177,7 +1177,11 @@ fn decode_plain_wav(bytes: &[u8]) -> Result<PcmClip, AudioError> {
                 samples.push(sanitize_sample(raw));
             }
         }
-        _ => unreachable!(),
+        (fmt, bits) => {
+            return Err(AudioError::InvalidPcm(format!(
+                "unsupported WAV format/bit-depth pair ({fmt:#06x}, {bits}-bit)"
+            )));
+        }
     }
 
     Ok(PcmClip { sample_rate, channels, samples })
